@@ -31,6 +31,7 @@
 #define XNAP_DEC_NONE           0
 #define XNAP_DEC_GZIP           1
 #define XNAP_DEC_BR             2
+#define XNAP_DEC_BAD            3   /* uninspectable: run fail policy */
 
 /* value types */
 #define XNAP_VT_NULL    0x00

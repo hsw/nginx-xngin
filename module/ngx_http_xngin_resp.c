@@ -328,7 +328,12 @@ ngx_http_xngin_resp_eligible(ngx_http_request_t *r,
 }
 
 
-/* response Content-Encoding → XNAP_DEC_*; name kept for the NOTIFY */
+/* response Content-Encoding → XNAP_DEC_*; name kept for the NOTIFY.
+   Only an exact single token is decodable: stacked codings
+   ("gzip, gzip"), a second Content-Encoding header, or an unknown
+   token yield XNAP_DEC_BAD — the wire bytes the client decodes can't
+   be reproduced for the agent, so the caller runs the fail policy
+   rather than forwarding raw bytes nobody inspected. */
 static unsigned
 ngx_http_xngin_content_enc(ngx_http_request_t *r,
     ngx_http_xngin_ctx_t *ctx)
@@ -337,6 +342,8 @@ ngx_http_xngin_content_enc(ngx_http_request_t *r,
     ngx_table_elt_t  *h;
     ngx_uint_t        i;
     ngx_str_t        *v;
+    unsigned          enc = XNAP_DEC_NONE;
+    ngx_uint_t        seen = 0;
 
     part = &r->headers_out.headers.part;
     h = part->elts;
@@ -352,12 +359,18 @@ ngx_http_xngin_content_enc(ngx_http_request_t *r,
         }
 
         if (h[i].key.len != sizeof("content-encoding") - 1
+            || h[i].hash == 0
             || ngx_strncasecmp(h[i].key.data,
                                (u_char *) "content-encoding",
                                h[i].key.len) != 0)
         {
             continue;
         }
+
+        if (seen) {
+            return XNAP_DEC_BAD;   /* second Content-Encoding header */
+        }
+        seen = 1;
 
         v = &h[i].value;
         ctx->dec_name = *v;
@@ -369,19 +382,27 @@ ngx_http_xngin_content_enc(ngx_http_request_t *r,
             || (v->len == 7
                 && ngx_strncasecmp(v->data, (u_char *) "deflate", 7) == 0))
         {
-            return XNAP_DEC_GZIP;
+            enc = XNAP_DEC_GZIP;
+            continue;
         }
 
         if (v->len == 2
             && ngx_strncasecmp(v->data, (u_char *) "br", 2) == 0)
         {
-            return XNAP_DEC_BR;
+            enc = XNAP_DEC_BR;
+            continue;
         }
 
-        return XNAP_DEC_NONE;   /* unknown encoding: leave bytes alone */
+        if (v->len == 8
+            && ngx_strncasecmp(v->data, (u_char *) "identity", 8) == 0)
+        {
+            continue;   /* no transform: wire bytes are the plaintext */
+        }
+
+        return XNAP_DEC_BAD;
     }
 
-    return XNAP_DEC_NONE;
+    return enc;
 }
 
 
@@ -440,6 +461,13 @@ ngx_http_xngin_header_filter(ngx_http_request_t *r)
         rctx = ngx_http_xngin_resp_ctx_new(r, ctx);
         if (rctx != NULL) {
             ctx->decompress = ngx_http_xngin_content_enc(r, ctx);
+            if (ctx->decompress == XNAP_DEC_BAD) {
+                /* Content-Encoding the engine can't decode exactly:
+                   what the client receives is uninspectable — run the
+                   fail policy, never forward the bytes blind */
+                ngx_http_xngin_resp_fail(rctx, "content-enc");
+                return NGX_OK;
+            }
             /* stream body frames only when a body is coming:
                CL > 0 or unknown (chunked); CL == 0 means none */
             rctx->body_stream = (r->headers_out.content_length_n != 0);

@@ -30,6 +30,36 @@ class H(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(payload)
             return
+        elif self.path in ("/gzip2", "/gzip-tail", "/br-tail",
+                           "/ce-list", "/ce-dup"):
+            # adversarial compressed bodies for the response-decoder
+            # parser-differential tests
+            import gzip
+            import brotli
+            enc = "gzip"
+            if self.path == "/gzip2":
+                # multi-member gzip: clients decode the whole series
+                payload = (gzip.compress(b"benign member one ")
+                           + gzip.compress(b"HIDDEN-SECOND-MEMBER"))
+            elif self.path == "/gzip-tail":
+                payload = gzip.compress(b"member one") + b"GARBAGE-TAIL"
+            elif self.path == "/br-tail":
+                payload = brotli.compress(b"brotli body") + b"TRAILER"
+                enc = "br"
+            else:
+                payload = gzip.compress(b"stacked encodings")
+            self.send_response(200)
+            self.send_header("content-type", "application/octet-stream")
+            if self.path == "/ce-list":
+                self.send_header("content-encoding", "gzip, gzip")
+            else:
+                self.send_header("content-encoding", enc)
+            if self.path == "/ce-dup":
+                self.send_header("content-encoding", "gzip")
+            self.send_header("content-length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
         elif self.path in ("/gzip", "/br"):
             # compressed wire body: the agent should see plaintext
             import gzip

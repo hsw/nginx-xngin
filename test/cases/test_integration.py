@@ -1631,6 +1631,84 @@ def test_resp_brotli_inspect(stack):
     assert json.loads(_br.decompress(body))["path"] == "/br"
 
 
+def test_resp_gzip_multimember_allow(stack):
+    """multi-member gzip: the agent sees EVERY member's plaintext."""
+    import gzip as _gz
+    rules = {"default": {"action": "allow"},
+             "res_default": {"action": "allow"},
+             "rules": [], "res_rules": [
+                 {"match": {"body_contains": "benign member one"},
+                  "verdict": {"action": "allow"}}]}
+    s = stack(agents_rules=[rules], loc_extra=RESPOND).start()
+    st, hdrs, body = s.request("/gzip2")
+    assert st == 200
+    hdrs = {k.lower(): v for k, v in hdrs.items()}
+    assert hdrs.get("content-encoding") == "gzip"
+    # the client decodes the whole member series
+    assert _gz.decompress(body) == b"benign member one HIDDEN-SECOND-MEMBER"
+    time.sleep(0.6)
+    ln = (s.agents[0].stats() or {}).get("last_body") or ""
+    assert "benign member one" in ln and "HIDDEN-SECOND-MEMBER" in ln
+
+
+def test_resp_gzip_multimember_deny(stack):
+    """a rule matching only the SECOND gzip member still denies."""
+    rules = {"default": {"action": "allow"},
+             "res_default": {"action": "allow"},
+             "rules": [], "res_rules": [
+                 {"match": {"body_contains": "HIDDEN-SECOND-MEMBER"},
+                  "verdict": {"action": "deny", "status": 403,
+                              "body": "blocked",
+                              "content_type": "text/plain"}}]}
+    s = stack(agents_rules=[rules], loc_extra=RESPOND).start()
+    st, _, body = s.request("/gzip2")
+    assert st == 403
+    assert body == b"blocked"
+
+
+def test_resp_gzip_trailing_junk(stack):
+    """garbage after the last gzip member: undecodable → fail policy."""
+    rules = {"default": {"action": "allow"},
+             "res_default": {"action": "allow"},
+             "rules": []}
+    s = stack(agents_rules=[rules], fail="close", loc_extra=RESPOND).start()
+    st, _, _ = s.request("/gzip-tail")
+    assert st == 503
+
+
+def test_resp_br_trailing(stack):
+    """bytes after the brotli stream end: undecodable → fail policy."""
+    rules = {"default": {"action": "allow"},
+             "res_default": {"action": "allow"},
+             "rules": []}
+    s = stack(agents_rules=[rules], fail="close", loc_extra=RESPOND).start()
+    st, _, _ = s.request("/br-tail")
+    assert st == 503
+
+
+def test_resp_ce_stacked_fail_close(stack):
+    """'gzip, gzip' and a second Content-Encoding header are
+    uninspectable: fail-close denies instead of forwarding raw bytes."""
+    rules = {"default": {"action": "allow"},
+             "res_default": {"action": "allow"},
+             "rules": []}
+    s = stack(agents_rules=[rules], fail="close", loc_extra=RESPOND).start()
+    assert s.request("/ce-list")[0] == 503
+    assert s.request("/ce-dup")[0] == 503
+
+
+def test_resp_ce_stacked_fail_open(stack):
+    """fail-open releases the uninspectable response untouched."""
+    import gzip as _gz
+    rules = {"default": {"action": "allow"},
+             "res_default": {"action": "allow"},
+             "rules": []}
+    s = stack(agents_rules=[rules], fail="open", loc_extra=RESPOND).start()
+    st, _, body = s.request("/ce-list")
+    assert st == 200
+    assert _gz.decompress(body) == b"stacked encodings"
+
+
 def test_resp_local_inspect(stack):
     """nginx-generated (local) responses reach the agent too."""
     rules = {"default": {"action": "allow"},

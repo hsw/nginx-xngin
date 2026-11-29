@@ -4,11 +4,27 @@
 #include <brotli/decode.h>
 
 
+/* nonzero if any buf in the chain still holds undecoded input */
+static ngx_int_t
+ngx_http_xngin_chain_data(ngx_chain_t *cl)
+{
+    for (; cl; cl = cl->next) {
+        if (cl->buf && cl->buf->last > cl->buf->pos) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+
 /* inflate an entire buffered chain into one pool buffer.
    enc: XNAP_DEC_GZIP (gzip + deflate via zlib autodetect) or
    XNAP_DEC_BR.  out->len > cap fails with NGX_BUSY — the caller
    bypasses inspection and passes the original chain through, while
-   NGX_ERROR (corrupt input) runs the fail policy. */
+   NGX_ERROR (corrupt input, or undecodable bytes past the stream end)
+   runs the fail policy.  A gzip body is a series of members: every
+   member is decoded — the client's decoder sees them all, so the
+   agent must too. */
 ngx_int_t
 ngx_http_xngin_inflate(ngx_http_request_t *r, ngx_chain_t *in,
     ngx_str_t *out, unsigned enc, size_t cap)
@@ -49,6 +65,13 @@ ngx_http_xngin_inflate(ngx_http_request_t *r, ngx_chain_t *in,
                 return NGX_ERROR;
             }
             if (res == BROTLI_DECODER_RESULT_SUCCESS) {
+                /* bytes past the stream end are undecodable — the
+                   client may still act on them, so this body is
+                   uninspectable: error, not partial plaintext */
+                if (avail_in > 0 || ngx_http_xngin_chain_data(cl->next)) {
+                    BrotliDecoderDestroyInstance(st);
+                    return NGX_ERROR;
+                }
                 break;
             }
         }
@@ -72,6 +95,7 @@ ngx_http_xngin_inflate(ngx_http_request_t *r, ngx_chain_t *in,
     {
         z_stream  z;
         int       zrc = Z_OK;
+        int       mid = 1;   /* a member is still mid-decode */
 
         ngx_memzero(&z, sizeof(z));
         if (inflateInit2(&z, 15 + 32) != Z_OK) {
@@ -89,30 +113,40 @@ ngx_http_xngin_inflate(ngx_http_request_t *r, ngx_chain_t *in,
             z.avail_in = (uInt) (cl->buf->last - cl->buf->pos);
 
             while (z.avail_in > 0) {
+                if (z.avail_out == 0) {
+                    inflateEnd(&z);
+                    return NGX_BUSY;
+                }
                 zrc = inflate(&z, Z_NO_FLUSH);
                 if (zrc == Z_STREAM_END) {
-                    goto done;
+                    /* next member of the series — inflateReset keeps
+                       next_out/avail_out but zeroes total_out, so the
+                       length below comes from the pointer diff */
+                    if (inflateReset(&z) != Z_OK) {
+                        inflateEnd(&z);
+                        return NGX_ERROR;
+                    }
+                    mid = 0;
+                    continue;
                 }
+                mid = 1;
                 if (zrc != Z_OK) {
                     inflateEnd(&z);
                     return NGX_ERROR;
                 }
-                if (z.avail_out == 0 && z.avail_in > 0) {
-                    inflateEnd(&z);
-                    return NGX_BUSY;
-                }
             }
         }
 
-        /* input consumed without STREAM_END */
-        zrc = inflate(&z, Z_FINISH);
-        if (zrc != Z_STREAM_END) {
-            inflateEnd(&z);
-            return (z.avail_out == 0) ? NGX_BUSY : NGX_ERROR;
+        if (mid) {
+            /* input consumed without STREAM_END */
+            zrc = inflate(&z, Z_FINISH);
+            if (zrc != Z_STREAM_END) {
+                inflateEnd(&z);
+                return (z.avail_out == 0) ? NGX_BUSY : NGX_ERROR;
+            }
         }
 
-done:
-        out->len = z.total_out;
+        out->len = z.next_out - out->data;
         inflateEnd(&z);
     }
 
