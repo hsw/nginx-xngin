@@ -517,7 +517,7 @@ def main():
                     help="comma-separated lane filter")
     args = ap.parse_args()
 
-    root = subprocess.run(["mktemp", "-d", "/tmp/xngin-bench-XXXX"],
+    root = subprocess.run(["mktemp", "-d", "/tmp/xngin-bench-XXXXXX"],
                           capture_output=True, text=True).stdout.strip()
     os.makedirs(os.path.join(root, "logs"), exist_ok=True)
 

@@ -54,7 +54,7 @@ http {{
     server {{
         listen {p_off};
         listen {ps_off} ssl;
-        listen {ps_off} quic;
+        {q_off}
         ssl_certificate {cert};
         ssl_certificate_key {key};
         http2 on;
@@ -64,7 +64,7 @@ http {{
     server {{
         listen {p_on};
         listen {ps_on} ssl;
-        listen {ps_on} quic;
+        {q_on}
         ssl_certificate {cert};
         ssl_certificate_key {key};
         http2 on;
@@ -310,7 +310,7 @@ def main():
                  "`http2 on`; see stacklib.HAVE_H2")
     have_h3 = HAVE_AIOQUIC and stacklib.HAVE_H3
 
-    root = subprocess.run(["mktemp", "-d", "/tmp/xngin-fpbench-XXXX"],
+    root = subprocess.run(["mktemp", "-d", "/tmp/xngin-fpbench-XXXXXX"],
                           capture_output=True, text=True).stdout.strip()
     os.makedirs(os.path.join(root, "logs"), exist_ok=True)
 
@@ -323,7 +323,12 @@ def main():
     ports = {k: stacklib.free_port()
              for k in ("p_off", "ps_off", "p_on", "ps_on")}
     conf = CONF.format(module_so=stacklib.MODULE_SO, root=root,
-                       cert=cert, key=key, **ports)
+                       cert=cert, key=key,
+                       q_off=(f"listen {ports['ps_off']} quic;"
+                              if stacklib.HAVE_H3 else ""),
+                       q_on=(f"listen {ports['ps_on']} quic;"
+                             if stacklib.HAVE_H3 else ""),
+                       **ports)
     conf_path = os.path.join(root, "nginx.conf")
     with open(conf_path, "w") as f:
         f.write(conf)
