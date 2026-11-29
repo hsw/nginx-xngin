@@ -394,6 +394,8 @@ typedef struct {
     ngx_str_t                 ja4one_raw;
     ngx_str_t                 quic_tp;   /* raw QUIC transport params ext */
     ngx_str_t                 quic_tps;  /* ordered param-id list */
+    int64_t                   ts_ch_us;  /* ClientHello arrival, µs (JA4L) */
+    ngx_str_t                 ja4l;      /* "rtt/2_ttl" from CH→Finished */
     unsigned                  tlsfp:1;   /* hello was captured for
                                             xngin_tls_inspect */
     unsigned                  h2fp:1;    /* conn wants the h2 recv tee */

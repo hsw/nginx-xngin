@@ -244,3 +244,35 @@ python3 -m pytest test/cases -q
   on the no-QUIC build (this broke CI on the h2fp PR). fp tests gate
   on `stacklib.HAVE_H2` / `HAVE_H3` / `HAVE_CURL_H3` (nginx -V +
   curl --version detection at harness import).
+- JA4+ suite (ja4one / ja4h / ja4t / ja4l) ports FoxIO semantics —
+  the repo is FoxIO-licensed, so the C was reimplemented from the
+  spec behaviors, not lifted:
+  - JA4one drops psk (0x0029 — OpenSSL's `TLSEXT_TYPE_psk`, not
+    `TLSEXT_TYPE_pre_shared_key`) and padding (0x0015) from BOTH the
+    count and hash; its _c section excludes sig_algs entirely
+    (unlike JA4_c's `exts_sigalgs` input).
+  - JA4H names hash must be LOWERCASE: `h[i].key` on h1 is wire case —
+    use `h[i].lowcase_key` (NULL on h2 → fall back to key, which h2
+    already sends lowercase). `r->headers_in` has NO `accept_language`
+    slot — find it by name in the walk.
+  - `ngx_snprintf` has no `%s`-with-precision gotcha resolved by
+    emitting fixed 12-byte pieces with `ngx_cpymem` — and `a[12]`-style
+    scratch buffers need EXACT write accounting: a "0000\0" memcpy of
+    5 bytes into a[8..11] once stack-smashed the worker (signal 5,
+    only when Accept-Language was present — the is_cr strncasecmp bug
+    had masked it).
+  - JA4T needs `TCP_SAVE_SYN` on the LISTEN socket (capture is
+    listener-scoped: one server's `xngin_tcp_inspect` captures every
+    server sharing the address) + `TCP_SAVED_SYN` per accepted conn in
+    the ls->handler wrap (h2fp.c; self-defined sockopt values 27/28,
+    gated `#if (NGX_LINUX)` — `ls->protocol != 0` rejects MPTCP on
+    nginx >= 1.29.7). Parser (ja4t.c) is pure bytes, always compiled.
+    EOL kind 0 and post-EOL kinds LIST but MSS/wscale only count
+    pre-EOL; absent sections render "00".
+  - `r->http_major`/`http_minor` are unset (0/0) on h2/h3 requests —
+    fingerprint version digits come from `r->http_version`; tests
+    infer the version for "0.0" notifies from h2-fp/h3-fp presence.
+  - JA4L spec times the TCP handshake — unreachable from userspace;
+    we emit `rtt_us/2_ttl` from CH→client-Finished (msg_cb
+    timestamps, `ngx_gettimeofday` for real µs — `ngx_time_t` has no
+    `usec` field) + `IP_TTL`/`IPV6_UNICAST_HOPS` getsockopt.

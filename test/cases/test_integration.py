@@ -1851,7 +1851,6 @@ def test_tls_inspect_without_h2(stack):
     assert "h2-fp" not in n
 
 
-
 # ---- JA4H (per-request HTTP fingerprint) ----
 
 import ja4h

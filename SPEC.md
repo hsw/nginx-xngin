@@ -177,6 +177,7 @@ v1 is `http-request`:
 | `ja4h`        | STR          | JA4H request fingerprint `method+version+c/r+count+lang_header-hash_cookie-hash_pair-hash` (e.g. `ge11cn04enus_...`); always present |
 | `ja4h-raw`    | STR          | unhashed JA4H components `a_header-names_cookie-names_cookie-pairs` for debugging |
 | `ja4t`        | STR          | JA4T client TCP-stack fingerprint `window_option-kinds_mss_wscale` (e.g. `65535_2-4-8-1-3_1460_7`); Linux only — present when `xngin_tcp_inspect` is on and the kernel captured the SYN. Absent under SYN cookies, AF_UNIX, QUIC, MPTCP, or an L4 proxy (then it fingerprints the proxy's SYN) |
+| `ja4l`        | STR          | JA4L-style latency/TTL `rtt_us/2_ttl` (e.g. `37_64`). NOTE: the spec times the TCP handshake, which userspace cannot see — this uses ClientHello→client-Finished (≈ one RTT + client Finished computation) and the socket receive TTL. Same presence rule as `ja4` |
 | `request-id`  | STR          | engine request id, for log correlation    |
 | `vars`        | KVL          | nginx variables captured via `xngin_var` (e.g. `$ssl_client_s_dn`, GeoIP, userid) |
 | `body-len`    | UINT32       | declared Content-Length when known        |

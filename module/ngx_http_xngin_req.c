@@ -294,6 +294,11 @@ ngx_http_xngin_build_notify(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
                                          hello->ja4one.data,
                                          hello->ja4one.len);
                 }
+                if (hello->ja4l.len) {
+                    ngx_xnap_wbuf_kv_str(wb, "ja4l",
+                                         hello->ja4l.data,
+                                         hello->ja4l.len);
+                }
                 if (hello->ch_raw.len) {
                     ngx_xnap_wbuf_kv_name(wb, "ch-raw");
                     ngx_xnap_wbuf_u8(wb, XNAP_VT_BIN);

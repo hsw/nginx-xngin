@@ -67,6 +67,8 @@ static ngx_int_t ngx_http_xngin_var_ja4(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, uintptr_t data);
 static ngx_int_t ngx_http_xngin_var_ja4one(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, uintptr_t data);
+static ngx_int_t ngx_http_xngin_var_ja4l(ngx_http_request_t *r,
+    ngx_http_variable_value_t *v, uintptr_t data);
 static ngx_int_t ngx_http_xngin_var_h2fp(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, uintptr_t data);
 static ngx_int_t ngx_http_xngin_var_h3fp(ngx_http_request_t *r,
@@ -337,6 +339,10 @@ static ngx_http_variable_t ngx_http_xngin_vars[] = {
 
     { ngx_string("xngin_ja4one"), NULL,
       ngx_http_xngin_var_ja4one, 0,
+      NGX_HTTP_VAR_NOCACHEABLE, 0 },
+
+    { ngx_string("xngin_ja4l"), NULL,
+      ngx_http_xngin_var_ja4l, 0,
       NGX_HTTP_VAR_NOCACHEABLE, 0 },
 
     { ngx_string("xngin_h2fp"), NULL,
@@ -2045,6 +2051,27 @@ ngx_http_xngin_var_ja4one(ngx_http_request_t *r,
 
     v->data = hello->ja4one.data;
     v->len = hello->ja4one.len;
+    v->valid = 1;
+    v->no_cacheable = 0;
+    v->not_found = 0;
+    return NGX_OK;
+}
+
+
+static ngx_int_t
+ngx_http_xngin_var_ja4l(ngx_http_request_t *r,
+    ngx_http_variable_value_t *v, uintptr_t data)
+{
+    ngx_http_xngin_hello_t *hello;
+
+    hello = ngx_http_xngin_tls_hello(r->connection);
+    if (hello == NULL || !hello->tlsfp || hello->ja4l.len == 0) {
+        v->not_found = 1;
+        return NGX_OK;
+    }
+
+    v->data = hello->ja4l.data;
+    v->len = hello->ja4l.len;
     v->valid = 1;
     v->no_cacheable = 0;
     v->not_found = 0;

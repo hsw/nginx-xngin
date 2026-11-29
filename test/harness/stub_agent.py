@@ -271,6 +271,7 @@ class Conn:
                     "ja4h": kd.get("ja4h"),
                     "ja4h-raw": kd.get("ja4h-raw"),
                     "ja4t": kd.get("ja4t"),
+                    "ja4l": kd.get("ja4l"),
                     "sni": kd.get("sni"),
                     "tls-version": kd.get("tls-version"),
                     "alpn": kd.get("alpn"),

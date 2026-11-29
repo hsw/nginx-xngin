@@ -33,10 +33,11 @@ GET / ──► nginx ──NOTIFY──► agent ──VERDICT──► allow �
   with `cache-ttl` — repeat traffic skips the wire entirely
 - **Body inspection**: flag-gated, capped, streamed as BODY frames
 - **TLS fingerprinting**: `xngin_tls_inspect` captures the ClientHello —
-  raw `ch-raw` plus engine JA4 in the NOTIFY (a `q` transport char on
-  QUIC, plus the client's QUIC transport params as `quic-tp`/`quic-tps`);
-  the `ja4-fp` example agent recomputes JA4/JA4_r and returns them as
-  headers and `$xngin_*` vars
+  raw `ch-raw` plus engine JA4 and JA4one (dynamic extensions dropped:
+  stable across resumption) in the NOTIFY (a `q` transport char on
+  QUIC, plus the client's QUIC transport params as `quic-tp`/`quic-tps`),
+  as `$xngin_ja4`/`$xngin_ja4one` vars; the `ja4-fp` example agent
+  recomputes JA4/JA4_r and returns them as headers and `$xngin_*` vars
 - **HTTP/2 + HTTP/3 fingerprinting**: `xngin_h2_inspect` tees the first
   bytes off each connection (no nginx patches — installed through
   `c->ssl->handler` on TLS and `ls->handler` for h2c/QUIC streams) and
@@ -44,6 +45,13 @@ GET / ──► nginx ──NOTIFY──► agent ──VERDICT──► allow �
   `settings|window_update|priorities|pseudo_header_order`) and `h3-fp`
   (`settings|pseudo_header_order`), in the NOTIFY and as
   `$xngin_h2fp`/`$xngin_h3fp` vars
+- **JA4H / JA4T / JA4L**: every request's `ja4h` (JA4H: method/version/
+  header-order/cookie fingerprint) + `ja4h-raw` ride the NOTIFY along
+  with `$xngin_ja4h`. On Linux, `xngin_tcp_inspect` sets `TCP_SAVE_SYN`
+  on the listener and emits `ja4t` (the client's TCP-stack fingerprint)
+  + `$xngin_ja4t` — no nginx patch, unlike the FoxIO module this is
+  derived from. `ja4l` (+`$xngin_ja4l`) approximates JA4L from the
+  TLS CH→Finished span and the socket TTL
 - **Optional mTLS to agents**: `ssl on` in the agent group — engine
   verifies agent certs and can present its own for mutual auth; FIPS-
   capable stacks on every SDK (OpenSSL FIPS / boringcrypto / aws-lc-rs)

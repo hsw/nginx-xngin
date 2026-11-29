@@ -7,6 +7,7 @@
 #include <openssl/sha.h>
 #include <openssl/evp.h>
 #include <ctype.h>
+#include <netinet/in.h>
 
 
 #define XNAP_CH_CAP  16384
@@ -76,6 +77,8 @@ static int  ngx_http_xngin_ssl_servername(ngx_ssl_conn_t *s, int *ad,
 static ngx_http_xngin_hello_t *ngx_http_xngin_hello_new(ngx_connection_t *c,
     SSL *s);
 static void ngx_http_xngin_ja4(SSL *s, ngx_connection_t *c,
+    ngx_http_xngin_hello_t *h);
+static void ngx_http_xngin_ja4l(ngx_connection_t *c,
     ngx_http_xngin_hello_t *h);
 static ngx_int_t ngx_http_xngin_denied(ngx_http_xngin_hello_t *h,
     ngx_array_t *deny, ngx_array_t *groups);
@@ -147,8 +150,11 @@ ngx_http_xngin_msg_cb(int write_p, int version, int content_type,
             return;
         }
         h = ngx_http_xngin_tls_hello(c);
-        if (h != NULL && h->h2fp) {
-            ngx_http_xngin_h2fp_ssl_hook(c);
+        if (h != NULL) {
+            if (h->h2fp) {
+                ngx_http_xngin_h2fp_ssl_hook(c);
+            }
+            ngx_http_xngin_ja4l(c, h);
         }
         return;
     }
@@ -175,6 +181,67 @@ ngx_http_xngin_msg_cb(int write_p, int version, int content_type,
     ngx_memcpy(h->ch_raw.data, buf, len);
     h->ch_raw.len = len;
     h->rec_ver = (uint16_t) version;
+
+    {
+        struct timeval tv;
+
+        ngx_gettimeofday(&tv);
+        h->ts_ch_us = (int64_t) tv.tv_sec * 1000000 + tv.tv_usec;
+    }
+}
+
+
+/* JA4L: the spec times the TCP handshake, which a userspace module
+   cannot see — CH→client-Finished is the closest observable span (one
+   network RTT plus the client's Finished computation), halved per the
+   spec's one-way convention and paired with the receive-side TTL.
+   Works for QUIC too: c is the session conn, whose UDP socket still
+   answers the IP_TTL / IPV6_UNICAST_HOPS getsockopt */
+static void
+ngx_http_xngin_ja4l(ngx_connection_t *c, ngx_http_xngin_hello_t *h)
+{
+    u_char          *p;
+    int              ttl = 0;
+    int64_t          rtt_us;
+    socklen_t        optlen;
+    struct timeval   tv;
+
+    if (h->ts_ch_us == 0 || c->pool == NULL) {
+        return;
+    }
+
+    ngx_gettimeofday(&tv);
+    rtt_us = (int64_t) tv.tv_sec * 1000000 + tv.tv_usec - h->ts_ch_us;
+    if (rtt_us < 0) {
+        return;
+    }
+
+    optlen = sizeof(ttl);
+#if (NGX_HAVE_INET6)
+    if (c->sockaddr && c->sockaddr->sa_family == AF_INET6) {
+        if (getsockopt(c->fd, IPPROTO_IPV6, IPV6_UNICAST_HOPS,
+                       &ttl, &optlen)
+            == -1)
+        {
+            ttl = 0;
+        }
+    } else
+#endif
+    {
+        if (getsockopt(c->fd, IPPROTO_IP, IP_TTL, &ttl, &optlen) == -1) {
+            ttl = 0;
+        }
+    }
+
+    p = ngx_pnalloc(c->pool, 32);
+    if (p == NULL) {
+        return;
+    }
+
+    h->ja4l.data = p;
+    h->ja4l.len = ngx_snprintf(p, 32, "%uA_%ud",
+                             (ngx_atomic_uint_t) (rtt_us / 2),
+                             (unsigned) ttl) - p;
 }
 
 
