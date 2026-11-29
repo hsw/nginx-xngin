@@ -1982,6 +1982,62 @@ def test_resp_gzip_over_cap_bypasses(stack):
     assert _gz.decompress(body) == b"P" * (200 * 1024)
 
 
+def test_response_oversize_fail_declared(stack):
+    """xngin_res_oversize fail: a declared over-cap Content-Length runs
+    the fail policy instead of bypassing inspection."""
+    rules = {"default": {"action": "allow"},
+             "res_default": {"action": "allow"},
+             "rules": []}
+    s = stack(agents_rules=[rules],
+              loc_extra="xngin_response on; xngin_res_body_max 1k;"
+                        " xngin_res_oversize fail;").start()
+    st, _, _ = s.request("/big")         # 512KB declared body
+    assert st == 503
+    time.sleep(0.3)
+    assert "err=oversize" in s.access_log()
+
+
+def test_response_oversize_fail_undeclared(stack):
+    """a body with no declared length that grows past the cap
+    mid-download fails closed too."""
+    rules = {"default": {"action": "allow"},
+             "res_default": {"action": "allow"},
+             "rules": []}
+    s = stack(agents_rules=[rules],
+              loc_extra="xngin_response on; xngin_res_body_max 1k;"
+                        " xngin_res_oversize fail;").start()
+    st, _, _ = s.request("/nolength")    # 8KB close-delimited body
+    assert st == 503
+
+
+def test_response_oversize_fail_gzip(stack):
+    """inflated plaintext over the cap fails closed: 503, not the
+    agent's deny (the body is released by the fail policy, not a
+    verdict)."""
+    rules = {"default": {"action": "allow"},
+             "res_default": {"action": "deny", "status": 500},
+             "rules": []}
+    s = stack(agents_rules=[rules],
+              loc_extra="xngin_response on; xngin_res_body_max 64k;"
+                        " xngin_res_oversize fail;").start()
+    st, _, _ = s.request("/gzip-big")    # inflates to 200KB
+    assert st == 503
+
+
+def test_response_oversize_fail_open(stack):
+    """xngin_fail open + res_oversize fail: the fail policy releases
+    the response — 'fail' composes with, not overrides, xngin_fail."""
+    rules = {"default": {"action": "allow"},
+             "res_default": {"action": "deny", "status": 500},
+             "rules": []}
+    s = stack(agents_rules=[rules], fail="open",
+              loc_extra="xngin_response on; xngin_res_body_max 1k;"
+                        " xngin_res_oversize fail;").start()
+    st, _, body = s.request("/big")
+    assert st == 200
+    assert body == b"B" * (512 * 1024)
+
+
 # ---- HTTP/2 connection fingerprint (Akamai format) ----
 
 H2_SETTINGS = [(h2.S_TABLE, 8192), (h2.S_STREAMS, 100),

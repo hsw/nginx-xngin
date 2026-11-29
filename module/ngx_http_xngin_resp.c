@@ -292,6 +292,8 @@ ngx_http_xngin_mem_chain(ngx_http_request_t *r, ngx_str_t *s)
 
 /* ---------- header filter ---------- */
 
+/* 1 = hold for inspection, 0 = pass through, -1 = declared length is
+   over res_body_max under xngin_res_oversize=fail (fail policy) */
 static ngx_int_t
 ngx_http_xngin_resp_eligible(ngx_http_request_t *r,
     ngx_http_xngin_ctx_t *ctx, ngx_http_xngin_loc_conf_t *lcf)
@@ -309,11 +311,6 @@ ngx_http_xngin_resp_eligible(ngx_http_request_t *r,
         return 0;
     }
 
-    /* declared length already over the cap: no inspection at all */
-    if (r->headers_out.content_length_n > (off_t) lcf->res_body_max) {
-        return 0;
-    }
-
     /* upstream AND local responses are inspected — the only exclusion
        is content the module itself generated (own_resp above) */
     if (lcf->group == NULL) {
@@ -324,7 +321,18 @@ ngx_http_xngin_resp_eligible(ngx_http_request_t *r,
                                 ? lcf->response_group : lcf->group;
 
     /* hold only if some ready conn negotiated RESP */
-    return ngx_http_xngin_conn_pick_caps(g, XNAP_CAP_RESP) != NULL;
+    if (ngx_http_xngin_conn_pick_caps(g, XNAP_CAP_RESP) == NULL) {
+        return 0;
+    }
+
+    /* declared length already over the cap: the body can never be
+       inspected in full — xngin_res_oversize picks pass-through vs
+       the fail policy */
+    if (r->headers_out.content_length_n > (off_t) lcf->res_body_max) {
+        return (lcf->res_oversize == XNAP_RESOVER_FAIL) ? -1 : 0;
+    }
+
+    return 1;
 }
 
 
@@ -440,6 +448,7 @@ ngx_http_xngin_header_filter(ngx_http_request_t *r)
 {
     ngx_http_xngin_ctx_t      *ctx, *rctx;
     ngx_http_xngin_loc_conf_t *lcf;
+    ngx_int_t                  rc;
 
     ctx = ngx_http_get_module_ctx(r, ngx_http_xngin_module);
 
@@ -449,8 +458,23 @@ ngx_http_xngin_header_filter(ngx_http_request_t *r)
 
     lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
 
-    if (lcf->response && !ctx->resp_sent
-        && ngx_http_xngin_resp_eligible(r, ctx, lcf))
+    rc = (lcf->response && !ctx->resp_sent)
+         ? ngx_http_xngin_resp_eligible(r, ctx, lcf) : 0;
+
+    if (rc < 0) {
+        /* declared Content-Length over res_body_max under
+           xngin_res_oversize=fail: never inspectable — run the fail
+           policy instead of releasing uninspected bytes */
+        rctx = ngx_http_xngin_resp_ctx_new(r, ctx);
+        if (rctx == NULL) {
+            ngx_http_xngin_res_hdr_apply(r, ctx);
+            return ngx_http_xngin_next_header(r);
+        }
+        ngx_http_xngin_resp_fail(rctx, "oversize");
+        return NGX_OK;
+    }
+
+    if (rc > 0)
     {
         /*
          * Early dispatch: the http-response NOTIFY (headers + status)
@@ -722,6 +746,13 @@ ngx_http_xngin_resp_collect(ngx_http_request_t *r,
             rctx->body_stream = 0;
         }
 
+        if (rctx != NULL && lcf->res_oversize == XNAP_RESOVER_FAIL) {
+            /* xngin_res_oversize=fail: the uninspected tail must not
+               reach the client — run the fail policy */
+            ngx_http_xngin_resp_fail(rctx, "oversize");
+            return NGX_OK;
+        }
+
         ctx->resp_pass = 1;
         r->buffered &= ~NGX_HTTP_XNGIN_BUFFERED;
         ngx_http_xngin_resp_release(ctx, ctx->resp_held);
@@ -761,9 +792,10 @@ ngx_http_xngin_resp_collect(ngx_http_request_t *r,
             rctx->body_stream = 0;
             send_last = 0;
         } else if (irc == NGX_BUSY) {
-            /* decoded plaintext exceeds res_body_max: same bypass as
-               the undeclared-length over-cap path, not a failure —
-               release the original compressed bytes untouched */
+            /* decoded plaintext exceeds res_body_max: same over-cap
+               policy as the undeclared-length path — pass releases
+               the original compressed bytes untouched, fail runs the
+               fail policy */
             if (rctx->conn != NULL) {
                 ngx_http_xngin_conn_send(rctx->conn, XNAP_FRAME_ABORT, 0,
                                          rctx->stream_id,
@@ -772,6 +804,10 @@ ngx_http_xngin_resp_collect(ngx_http_request_t *r,
                 rctx->conn = NULL;
             }
             rctx->body_stream = 0;
+            if (lcf->res_oversize == XNAP_RESOVER_FAIL) {
+                ngx_http_xngin_resp_fail(rctx, "oversize");
+                return NGX_OK;
+            }
             rctx->state = XNAP_ST_DONE;
             if (rctx->timer && rctx->timer->timer_set) {
                 ngx_del_timer(rctx->timer);

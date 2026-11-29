@@ -343,7 +343,11 @@ A response whose declared Content-Length already exceeds
 sent at all. When the length is undeclared (e.g. chunked) and the body
 grows past the cap mid-download, the engine sends `ABORT` for the
 stream and releases the response uninspected rather than letting an
-agent redact half a payload and leak the rest.
+agent redact half a payload and leak the rest. The same release covers
+a compressed body whose inflated plaintext exceeds the cap.
+`xngin_res_oversize fail` replaces all three releases with the
+`xngin_fail` policy — `503` under `fail close`, pass-through under
+`fail open` — for operators who want over-cap responses fail-closed.
 
 The response VERDICT uses the same fields as §4.3 with these differences:
 

@@ -29,6 +29,8 @@ static char *ngx_http_xngin_fail_mode(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
 static char *ngx_http_xngin_body_uninspectable(ngx_conf_t *cf,
     ngx_command_t *cmd, void *conf);
+static char *ngx_http_xngin_res_oversize(ngx_conf_t *cf,
+    ngx_command_t *cmd, void *conf);
 static char *ngx_http_xngin_cache_key_set(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
 static char *ngx_http_xngin_tls_deny_add(ngx_conf_t *cf, ngx_command_t *cmd,
@@ -197,6 +199,13 @@ static ngx_command_t ngx_http_xngin_commands[] = {
       ngx_conf_set_size_slot,
       NGX_HTTP_LOC_CONF_OFFSET,
       offsetof(ngx_http_xngin_loc_conf_t, res_body_max),
+      NULL },
+
+    { ngx_string("xngin_res_oversize"),
+      NGX_HTTP_LOC_CONF|NGX_CONF_TAKE1,
+      ngx_http_xngin_res_oversize,
+      NGX_HTTP_LOC_CONF_OFFSET,
+      offsetof(ngx_http_xngin_loc_conf_t, res_oversize),
       NULL },
 
     { ngx_string("xngin_cache_key"),
@@ -456,6 +465,7 @@ ngx_http_xngin_create_loc_conf(ngx_conf_t *cf)
     lcf->upload_drain = NGX_CONF_UNSET;
     lcf->response = NGX_CONF_UNSET;
     lcf->res_body_max = NGX_CONF_UNSET_SIZE;
+    lcf->res_oversize = NGX_CONF_UNSET_UINT;
     lcf->cache_key = NGX_CONF_UNSET_PTR;
     lcf->internal_req = NGX_CONF_UNSET;
 
@@ -486,6 +496,8 @@ ngx_http_xngin_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
     ngx_conf_merge_value(conf->response, prev->response, 0);
     ngx_conf_merge_size_value(conf->res_body_max, prev->res_body_max,
                               64 * 1024);
+    ngx_conf_merge_uint_value(conf->res_oversize, prev->res_oversize,
+                              XNAP_RESOVER_PASS);
     ngx_conf_merge_ptr_value(conf->cache_key, prev->cache_key, NULL);
 
     if (conf->vars == NULL) {
@@ -1143,6 +1155,28 @@ ngx_http_xngin_body_uninspectable(ngx_conf_t *cf, ngx_command_t *cmd,
         lcf->body_uninspect = XNAP_BODYUNSPEC_PASS;
     } else {
         return "expected deny|pass";
+    }
+
+    return NGX_CONF_OK;
+}
+
+
+static char *
+ngx_http_xngin_res_oversize(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
+{
+    ngx_http_xngin_loc_conf_t *lcf = conf;
+    ngx_str_t                 *value = cf->args->elts;
+
+    if (lcf->res_oversize != NGX_CONF_UNSET_UINT) {
+        return "is duplicate";
+    }
+
+    if (ngx_strcmp(value[1].data, "pass") == 0) {
+        lcf->res_oversize = XNAP_RESOVER_PASS;
+    } else if (ngx_strcmp(value[1].data, "fail") == 0) {
+        lcf->res_oversize = XNAP_RESOVER_FAIL;
+    } else {
+        return "expected pass|fail";
     }
 
     return NGX_CONF_OK;

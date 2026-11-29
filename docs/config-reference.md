@@ -42,7 +42,8 @@ xngin_ban_zone bans:1m;         # shm zone for CONTROL-pushed bans;
 | `xngin_upload_drain on\|off` | on | `on` (default) reads the client upload to completion before answering a verdict, preserving keep-alive. `off` answers deny/redirect verdicts that arrive mid-upload immediately and closes the connection (keep-alive off + lingering close) |
 | `xngin_cache_key $expr` | — | engine-side cache key template (complex value, e.g. `$binary_remote_addr`) |
 | `xngin_response on\|off` | off | hold the upstream response and send a second `http-response` NOTIFY (status + headers + body) for agent inspection. Requires the agent to negotiate `CAP_RESP` — otherwise the response passes through |
-| `xngin_res_body_max 64k` | 64k | response body capture cap for `http-response`; larger bodies bypass the round-trip entirely (never truncated) |
+| `xngin_res_body_max 64k` | 64k | response body capture cap for `http-response`; larger bodies follow `xngin_res_oversize` (never truncated) |
+| `xngin_res_oversize pass\|fail` | pass | policy for responses over `xngin_res_body_max` — declared Content-Length, undeclared-length bodies growing past the cap mid-download, and compressed bodies whose inflated plaintext exceeds the cap. `pass`: release uninspected. `fail`: run the `xngin_fail` policy (503 under `fail close`, pass-through under `fail open`) |
 | `xngin_var <name> <complex>` | — | repeatable; evaluates an nginx variable/expression per request and ships it as `vars` in both NOTIFYs (e.g. `xngin_var tenant $ssl_client_s_dn;`) |
 | `xngin_header_include <name> …` | — | header allowlist for NOTIFY `headers`/`req-headers` KVLs (repeatable; when set, only listed names are sent) |
 | `xngin_header_exclude <name> …` | — | header blocklist (repeatable); use to strip `cookie`, `authorization`, etc. before they cross to remote agents |

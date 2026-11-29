@@ -45,7 +45,8 @@ client ──► nginx worker ──► [access phase] ngx_http_xngin_module
   status + headers + body to the agent; the VERDICT applies `res-*`
   ops/deny, the held chain is emitted, and the request re-finalizes.
   Bodies over `xngin_res_body_max` are passed through uninspected
-  instead of truncated.
+  instead of truncated, unless `xngin_res_oversize fail` applies the
+  `xngin_fail` policy.
 - **Verdict cache** (`ngx_http_xngin_cache.c`) — optional shm zone
   (`xngin_cache_zone`) rbtree + LRU queue keyed by an engine-side
   `xngin_cache_key` template; agents opt a verdict in with `cache-ttl`.

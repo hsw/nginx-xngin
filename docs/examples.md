@@ -103,6 +103,7 @@ location / {
     xngin_enable on; xngin_group waf;
     xngin_response on;          # second round-trip
     xngin_res_body_max 64k;     # body cap; over this → pass uninspected
+                                # (xngin_res_oversize fail → 503 instead)
     proxy_pass http://backend;
 }
 ```
@@ -123,7 +124,8 @@ Semantics:
 - `action deny` on a response stream discards the held response and
   emits `status`/`body`/`content-type`, exactly like a request deny.
 - Responses larger than `xngin_res_body_max` bypass inspection —
-  never truncated-and-redacted.
+  never truncated-and-redacted — unless `xngin_res_oversize fail`
+  routes them to the `xngin_fail` policy instead.
 - Timeout/agent-down follows `xngin_fail` (headers haven't been sent,
   so `close` still yields 503).
 - Requires the agent to negotiate capability bit 8 (`CAP_RESP`); agents

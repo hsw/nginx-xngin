@@ -17,6 +17,17 @@ class H(BaseHTTPRequestHandler):
         if self.path == "/big":
             # fixed-size plain response for byte-exact assertions
             payload = b"B" * (512 * 1024)
+        elif self.path == "/nolength":
+            # no Content-Length, close-delimited: exercises the
+            # undeclared-length over-cap path in the response filter
+            payload = b"N" * (8 * 1024)
+            self.send_response(200)
+            self.send_header("content-type", "application/octet-stream")
+            self.send_header("connection", "close")
+            self.end_headers()
+            self.wfile.write(payload)
+            self.close_connection = True
+            return
         elif self.path == "/gzip-big":
             # plaintext far above res_body_max but tiny on the wire:
             # inflate should hit the cap and bypass, not fail the request

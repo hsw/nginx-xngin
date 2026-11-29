@@ -3,6 +3,12 @@
 ## [Unreleased]
 
 ### Added
+- `xngin_res_oversize pass|fail` (default `pass`): policy for responses
+  over `xngin_res_body_max`. `fail` runs the `xngin_fail` policy (503
+  under `fail close`) instead of releasing uninspected bytes on all
+  three over-cap paths — declared Content-Length, undeclared-length
+  bodies growing past the cap mid-download, and compressed bodies
+  whose inflated plaintext exceeds the cap
 - `xngin_h2_inspect on` (server context): connection-level HTTP/2 and
   HTTP/3 fingerprinting without nginx patches. The module tees
   connection bytes off `c->recv` (installed at client-Finished for TLS,

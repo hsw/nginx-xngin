@@ -107,6 +107,10 @@
 #define XNAP_BODYUNSPEC_DENY 0
 #define XNAP_BODYUNSPEC_PASS 1
 
+/* xngin_res_oversize: response bodies exceeding xngin_res_body_max */
+#define XNAP_RESOVER_PASS 0
+#define XNAP_RESOVER_FAIL 1
+
 extern ngx_module_t ngx_http_xngin_module;
 
 /* ---------- codec ---------- */
@@ -444,6 +448,7 @@ typedef struct {
     ngx_flag_t                upload_drain;
     ngx_flag_t                response;
     size_t                    res_body_max;
+    ngx_uint_t                res_oversize;  /* XNAP_RESOVER_* */
     ngx_http_complex_value_t *cache_key;   /* engine-side cache key tpl */
     ngx_array_t              *vars;        /* ngx_http_xngin_named_cv_t */
     ngx_array_t              *hdr_include; /* ngx_str_t (lowercase) */
