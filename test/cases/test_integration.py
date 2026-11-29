@@ -2164,6 +2164,45 @@ def test_control_ban_ip_ttl(stack):
     assert s.request("/")[0] == 200
 
 
+def test_control_ban_ip_ttl_widen(stack):
+    """a ttl wider than 2^32 must saturate at the cap, not wrap —
+    2^32+1 would have truncated to ~1s in uint32."""
+    rules = {"default": {"action": "allow"}, "rules": [
+        {"match": {"uri_contains": "/ban"},
+         "verdict": {"action": "allow"},
+         "behavior": {"control": {"op": "ban-ip", "ip": "127.0.0.1",
+                                  "ttl": 4294967297}}}]}
+    s = stack(agents_rules=[rules]).start()
+    assert s.request("/ban")[0] == 200
+    time.sleep(0.3)
+    assert s.request("/")[0] == 403
+    time.sleep(1.6)                     # > truncated 1s, < clamped day
+    assert s.request("/")[0] == 403
+
+
+def test_control_ban_local_cap(stack):
+    """the local (no ban_zone) store enforces its cap BEFORE alloc:
+    >XNAP_BAN_LOCAL_CAP pushes evict the soonest-expiring entries and
+    the store stays functional."""
+    flood = [{"op": "ban-ip",
+              "ip": "10.%d.%d.%d" % (i >> 16, (i >> 8) & 0xff, i & 0xff),
+              "ttl": 60}
+             for i in range(1200)]
+    rules = {"default": {"action": "allow"}, "rules": [
+        {"match": {"uri_contains": "/flood"},
+         "verdict": {"action": "allow"},
+         "behavior": {"control": flood}},
+        {"match": {"uri_contains": "/banme"},
+         "verdict": {"action": "allow"},
+         "behavior": {"control": {"op": "ban-ip", "ip": "127.0.0.1",
+                                  "ttl": 60}}}]}
+    s = stack(agents_rules=[rules]).start()
+    assert s.request("/flood")[0] == 200
+    assert s.request("/banme")[0] == 200
+    time.sleep(0.7)
+    assert s.request("/")[0] == 403     # cap eviction kept the store live
+
+
 def test_control_ban_ja4(stack):
     """ban-ja4 aborts the next ClientHello carrying that JA4."""
     rules = {"default": {"action": "allow"}, "rules": [

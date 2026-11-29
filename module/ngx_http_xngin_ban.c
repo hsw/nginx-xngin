@@ -23,17 +23,21 @@ typedef struct {
 typedef struct {
     ngx_rbtree_t       rbtree;
     ngx_rbtree_node_t  sentinel;
-    ngx_queue_t        queue;
+    ngx_queue_t        queue;           /* expire-ascending: head is
+                                           the soonest to expire */
     ngx_uint_t         nentries;
 } ngx_xngin_ban_store_t;
 
 typedef struct {
     ngx_xngin_ban_store_t  stores[2];   /* XNAP_BAN_IP / XNAP_BAN_JA4 */
+    uintptr_t              tag;         /* kind marker, verified on
+                                           inherited-zone reuse */
 } ngx_xngin_ban_shctx_t;
 
 #define XNAP_BAN_MAX_KEY     256
 #define XNAP_BAN_LOCAL_CAP   1024
 #define XNAP_BAN_TTL_MAX     86400      /* one day; bounds zone pinning */
+#define XNAP_BAN_TAG         0x786e626e /* "xnbn" */
 
 
 static ngx_xngin_ban_shctx_t ngx_xngin_ban_local;
@@ -113,16 +117,19 @@ ngx_xngin_ban_store(ngx_http_xngin_main_conf_t *mmcf, ngx_uint_t kind,
 }
 
 
+/* the rbtree orders equal-hash nodes by (key, group) — the same
+   sequence the insert comparator applies, so find is a directed
+   descent */
 static ngx_xngin_ban_node_t *
-ngx_xngin_ban_find(ngx_xngin_ban_store_t *st, ngx_rbtree_node_t *node,
-    ngx_rbtree_node_t *sentinel, uint32_t hash, u_char *key, uint16_t len,
-    u_char *group, uint16_t glen)
+ngx_xngin_ban_find(ngx_xngin_ban_store_t *st, uint32_t hash,
+    u_char *key, uint16_t len, u_char *group, uint16_t glen)
 {
-    ngx_xngin_ban_node_t *n;
+    ngx_rbtree_node_t        *node;
+    ngx_xngin_ban_node_t     *n;
+    ngx_int_t                 rc;
 
-    while (node != sentinel) {
-        n = (ngx_xngin_ban_node_t *) node;
-
+    node = st->rbtree.root;
+    while (node != &st->sentinel) {
         if (hash < node->key) {
             node = node->left;
             continue;
@@ -131,25 +138,46 @@ ngx_xngin_ban_find(ngx_xngin_ban_store_t *st, ngx_rbtree_node_t *node,
             node = node->right;
             continue;
         }
-        if (n->key_len == len && n->group_len == glen
-            && ngx_memcmp(n->data, key, len) == 0
-            && ngx_memcmp(n->data + n->key_len, group, glen) == 0)
-        {
+
+        n = (ngx_xngin_ban_node_t *) node;
+        rc = ngx_memn2cmp(key, n->data, len, n->key_len);
+        if (rc == 0) {
+            rc = ngx_memn2cmp(group, n->data + n->key_len,
+                              glen, n->group_len);
+        }
+        if (rc == 0) {
             return n;
         }
-        /* equal hash collision: walk both subtrees */
-        {
-            ngx_xngin_ban_node_t *m;
-            m = ngx_xngin_ban_find(st, node->left, sentinel,
-                                   hash, key, len, group, glen);
-            if (m) {
-                return m;
-            }
-            node = node->right;
-        }
+        node = (rc < 0) ? node->left : node->right;
     }
 
     return NULL;
+}
+
+
+/* insert keeping the queue sorted by expire ascending — the head is
+   always the soonest to expire */
+static void
+ngx_xngin_ban_queue_insert(ngx_xngin_ban_store_t *st,
+    ngx_xngin_ban_node_t *n)
+{
+    ngx_queue_t           *q;
+    ngx_xngin_ban_node_t  *o;
+
+    for (q = ngx_queue_head(&st->queue);
+         q != ngx_queue_sentinel(&st->queue);
+         q = ngx_queue_next(q))
+    {
+        o = ngx_queue_data(q, ngx_xngin_ban_node_t, queue);
+        if (o->expire > n->expire) {
+            break;
+        }
+    }
+
+    /* insert_before(q): insert_after(prev(q)) is tempting but the macro
+       expands (h)->next/(h)->prev three times — a mutated lvalue as h
+       self-links the node */
+    ngx_queue_insert_before(q, &n->queue);
 }
 
 
@@ -168,51 +196,35 @@ ngx_xngin_ban_node_free(ngx_xngin_ban_store_t *st,
 }
 
 
-/* reap every expired entry — the queue is insertion-ordered and
-   expire = inserted + ttl varies across entries, so an early bail on
-   the first live node would leak expired ones parked behind it */
+/* reap expired entries — the queue is expire-ascending so the pass
+   stops at the first live node */
 static void
 ngx_xngin_ban_expire(ngx_xngin_ban_store_t *st, ngx_slab_pool_t *shpool)
 {
-    ngx_queue_t           *q, *nq;
+    ngx_queue_t           *q;
     ngx_xngin_ban_node_t  *n;
     time_t                 now = ngx_time();
 
-    for (q = ngx_queue_head(&st->queue);
-         q != ngx_queue_sentinel(&st->queue);
-         q = nq)
-    {
-        nq = ngx_queue_next(q);
+    while (!ngx_queue_empty(&st->queue)) {
+        q = ngx_queue_head(&st->queue);
         n = ngx_queue_data(q, ngx_xngin_ban_node_t, queue);
-        if (n->expire <= now) {
-            ngx_xngin_ban_node_free(st, shpool, n);
+        if (n->expire > now) {
+            return;
         }
+        ngx_xngin_ban_node_free(st, shpool, n);
     }
 }
 
 
-/* drop the soonest-expiring entry (zone-full fallback) */
+/* drop the soonest-expiring entry — the queue head (zone-full and
+   local-cap fallback) */
 static void
 ngx_xngin_ban_evict_one(ngx_xngin_ban_store_t *st, ngx_slab_pool_t *shpool)
 {
-    ngx_queue_t           *q, *victim = NULL;
-    ngx_xngin_ban_node_t  *n;
-    time_t                 min = NGX_MAX_TIME_T_VALUE;
-
-    for (q = ngx_queue_head(&st->queue);
-         q != ngx_queue_sentinel(&st->queue);
-         q = ngx_queue_next(q))
-    {
-        n = ngx_queue_data(q, ngx_xngin_ban_node_t, queue);
-        if (n->expire < min) {
-            min = n->expire;
-            victim = q;
-        }
-    }
-
-    if (victim) {
+    if (!ngx_queue_empty(&st->queue)) {
         ngx_xngin_ban_node_free(st, shpool,
-            ngx_queue_data(victim, ngx_xngin_ban_node_t, queue));
+            ngx_queue_data(ngx_queue_head(&st->queue),
+                           ngx_xngin_ban_node_t, queue));
     }
 }
 
@@ -224,6 +236,12 @@ ngx_http_xngin_ban_zone_init(ngx_shm_zone_t *shm_zone, void *data)
     ngx_slab_pool_t       *shpool;
 
     if (data) {
+        /* inherited zone across reload — verify the ctx is really a
+           ban ctx before trusting it */
+        sh = data;
+        if (sh->tag != XNAP_BAN_TAG) {
+            return NGX_ERROR;
+        }
         shm_zone->data = data;
         return NGX_OK;
     }
@@ -234,6 +252,7 @@ ngx_http_xngin_ban_zone_init(ngx_shm_zone_t *shm_zone, void *data)
         return NGX_ERROR;
     }
 
+    sh->tag = XNAP_BAN_TAG;
     ngx_xngin_ban_store_init(&sh->stores[0]);
     ngx_xngin_ban_store_init(&sh->stores[1]);
     shm_zone->data = sh;
@@ -244,13 +263,14 @@ ngx_http_xngin_ban_zone_init(ngx_shm_zone_t *shm_zone, void *data)
 
 void
 ngx_http_xngin_ban_add(ngx_http_xngin_main_conf_t *mmcf, ngx_uint_t kind,
-    ngx_str_t *key, uint32_t ttl, ngx_http_xngin_group_t *group)
+    ngx_str_t *key, uint64_t ttl, ngx_http_xngin_group_t *group)
 {
     ngx_xngin_ban_store_t *st;
     ngx_xngin_ban_node_t  *n;
     ngx_slab_pool_t       *shpool;
     uint32_t               hash;
     size_t                 size;
+    ngx_uint_t             added = 0;
 
     if (key == NULL || key->len == 0 || key->len > XNAP_BAN_MAX_KEY
         || group == NULL)
@@ -258,7 +278,9 @@ ngx_http_xngin_ban_add(ngx_http_xngin_main_conf_t *mmcf, ngx_uint_t kind,
         return;
     }
 
-    ttl = ngx_min(ttl, XNAP_BAN_TTL_MAX);
+    /* widen before clamp — a >2^32 ttl must saturate the cap, not
+       wrap to a small value */
+    ttl = ngx_min(ttl, (uint64_t) XNAP_BAN_TTL_MAX);
 
     st = ngx_xngin_ban_store(mmcf, kind, &shpool);
     hash = ngx_crc32_long(key->data, key->len);
@@ -269,38 +291,33 @@ ngx_http_xngin_ban_add(ngx_http_xngin_main_conf_t *mmcf, ngx_uint_t kind,
 
     ngx_xngin_ban_expire(st, shpool);
 
-    n = ngx_xngin_ban_find(st, st->rbtree.root, &st->sentinel,
-                           hash, key->data, key->len,
+    n = ngx_xngin_ban_find(st, hash, key->data, key->len,
                            group->name.data, (uint16_t) group->name.len);
     if (n) {
         n->expire = ngx_time() + ttl;
         ngx_queue_remove(&n->queue);
-        ngx_queue_insert_head(&st->queue, &n->queue);
+        ngx_xngin_ban_queue_insert(st, n);
         goto done;
     }
 
     size = offsetof(ngx_xngin_ban_node_t, data) + key->len
            + group->name.len;
-    n = shpool ? ngx_slab_alloc_locked(shpool, size) : ngx_alloc(size,
-                                                               ngx_cycle->log);
+
+    /* local fallback cap: evict the soonest-expiring entry BEFORE
+       allocating so the cap bounds even a never-failing ngx_alloc */
+    if (!shpool && st->nentries >= XNAP_BAN_LOCAL_CAP) {
+        ngx_xngin_ban_evict_one(st, shpool);
+    }
+
+    n = shpool ? ngx_slab_alloc_locked(shpool, size)
+               : ngx_alloc(size, ngx_cycle->log);
     if (n == NULL && shpool) {
         /* zone full: evict the soonest-expiring entry and retry */
         ngx_xngin_ban_evict_one(st, shpool);
         n = ngx_slab_alloc_locked(shpool, size);
     }
     if (n == NULL) {
-        /* local fallback cap: evict oldest */
-        if (!shpool && st->nentries >= XNAP_BAN_LOCAL_CAP
-            && !ngx_queue_empty(&st->queue))
-        {
-            ngx_xngin_ban_node_free(st, shpool,
-                ngx_queue_data(ngx_queue_last(&st->queue),
-                               ngx_xngin_ban_node_t, queue));
-            n = ngx_alloc(size, ngx_cycle->log);
-        }
-        if (n == NULL) {
-            goto done;
-        }
+        goto done;
     }
 
     n->node.key = hash;
@@ -311,18 +328,21 @@ ngx_http_xngin_ban_add(ngx_http_xngin_main_conf_t *mmcf, ngx_uint_t kind,
     ngx_memcpy(n->data + key->len, group->name.data, group->name.len);
 
     ngx_rbtree_insert(&st->rbtree, &n->node);
-    ngx_queue_insert_head(&st->queue, &n->queue);
+    ngx_xngin_ban_queue_insert(st, n);
     st->nentries++;
-
-    ngx_log_error(NGX_LOG_NOTICE, ngx_cycle->log, 0,
-                  "xngin: %s ban added for \"%V\" by group \"%V\" "
-                  "(ttl %uD)",
-                  kind == XNAP_BAN_IP ? "ip" : "ja4", key, &group->name,
-                  ttl);
+    added = 1;
 
 done:
     if (shpool) {
         ngx_shmtx_unlock(&shpool->mutex);
+    }
+
+    if (added) {
+        ngx_log_error(NGX_LOG_NOTICE, ngx_cycle->log, 0,
+                      "xngin: %s ban added for \"%V\" by group \"%V\" "
+                      "(ttl %uL)",
+                      kind == XNAP_BAN_IP ? "ip" : "ja4", key,
+                      &group->name, ttl);
     }
 }
 
@@ -349,8 +369,11 @@ ngx_http_xngin_ban_check(ngx_http_xngin_main_conf_t *mmcf, ngx_uint_t kind,
 
     st = ngx_xngin_ban_store(mmcf, kind, &shpool);
 
-    /* local store is worker-private — the unlocked read cannot race */
-    if (!shpool && st->nentries == 0) {
+    /* unlocked fast path: the local store cannot race; for the shm
+       store a racy zero just means taking the lock anyway, and a racy
+       nonzero means we lock to double-check — either way no ban is
+       skipped for longer than a race window */
+    if (st->nentries == 0) {
         return 0;
     }
 
@@ -367,8 +390,7 @@ ngx_http_xngin_ban_check(ngx_http_xngin_main_conf_t *mmcf, ngx_uint_t kind,
             continue;
         }
 
-        n = ngx_xngin_ban_find(st, st->rbtree.root, &st->sentinel,
-                               hash, key->data, key->len,
+        n = ngx_xngin_ban_find(st, hash, key->data, key->len,
                                gp[i]->name.data,
                                (uint16_t) gp[i]->name.len);
         if (n == NULL) {
@@ -434,7 +456,7 @@ ngx_http_xngin_control(ngx_http_xngin_conn_t *c, u_char *payload,
 
     if (op.len == 6 && ngx_memcmp(op.data, "ban-ip", 6) == 0) {
         if (ip.len) {
-            ngx_http_xngin_ban_add(mmcf, XNAP_BAN_IP, &ip, (uint32_t) ttl,
+            ngx_http_xngin_ban_add(mmcf, XNAP_BAN_IP, &ip, ttl,
                                    c->agent->group);
         }
         return NGX_OK;
@@ -443,7 +465,7 @@ ngx_http_xngin_control(ngx_http_xngin_conn_t *c, u_char *payload,
     if (op.len == 7 && ngx_memcmp(op.data, "ban-ja4", 7) == 0) {
         if (ja4.len) {
             ngx_http_xngin_ban_add(mmcf, XNAP_BAN_JA4, &ja4,
-                                   (uint32_t) ttl, c->agent->group);
+                                   ttl, c->agent->group);
         }
         return NGX_OK;
     }

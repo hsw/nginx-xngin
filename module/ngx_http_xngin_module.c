@@ -1052,8 +1052,10 @@ ngx_http_xngin_cache_zone(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
         return "invalid zone size (min 80k)";
     }
 
+    /* per-kind tag: a same-named zone of the other kind (or another
+       module) errors out instead of silently sharing the segment */
     mmcf->cache_zone = ngx_shared_memory_add(cf, &name, size,
-                                             &ngx_http_xngin_module);
+                                             &ngx_http_xngin_cache_zone);
     if (mmcf->cache_zone == NULL) {
         return NGX_CONF_ERROR;
     }
@@ -1096,7 +1098,7 @@ ngx_http_xngin_ban_zone_set(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     }
 
     mmcf->ban_zone = ngx_shared_memory_add(cf, &name, size,
-                                           &ngx_http_xngin_module);
+                                           &ngx_http_xngin_ban_zone_set);
     if (mmcf->ban_zone == NULL) {
         return NGX_CONF_ERROR;
     }

@@ -486,6 +486,8 @@ typedef struct {
     ngx_uint_t                nhit;
     ngx_uint_t                nmiss;
     ngx_uint_t                nentries;
+    uintptr_t                 tag;        /* kind marker, verified on
+                                             inherited-zone reuse */
 } ngx_http_xngin_cache_shctx_t;
 
 /* ---------- conn layer ---------- */
@@ -650,7 +652,7 @@ void        ngx_http_xngin_cache_drop(ngx_http_xngin_main_conf_t *mmcf,
 ngx_int_t   ngx_http_xngin_ban_zone_init(ngx_shm_zone_t *shm_zone,
                 void *data);
 void        ngx_http_xngin_ban_add(ngx_http_xngin_main_conf_t *mmcf,
-                ngx_uint_t kind, ngx_str_t *key, uint32_t ttl,
+                ngx_uint_t kind, ngx_str_t *key, uint64_t ttl,
                 ngx_http_xngin_group_t *group);
 ngx_int_t   ngx_http_xngin_ban_check(ngx_http_xngin_main_conf_t *mmcf,
                 ngx_uint_t kind, ngx_str_t *key, ngx_array_t *groups);

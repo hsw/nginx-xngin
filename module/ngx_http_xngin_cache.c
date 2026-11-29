@@ -6,6 +6,8 @@
 #define XNAP_CACHE_REASON_MAX  1024
 #define XNAP_CACHE_BODY_MAX    (64 * 1024)
 #define XNAP_CACHE_NODE_MAX    (80 * 1024)
+#define XNAP_CACHE_TTL_MAX     86400
+#define XNAP_CACHE_TAG         0x786e6361  /* "xnca" */
 
 
 /* node->data layout:
@@ -36,14 +38,61 @@ typedef struct {
 } ngx_http_xngin_cache_node_t;
 
 
+/* equal-hash ordering shared by insert + find: lexicographic on the
+   stored "key|group" blob, ties broken on the (key_len, group_len)
+   split — a total order, so equal-crc32 nodes have a unique slot and
+   find is a directed descent instead of a two-subtree walk */
+static ngx_int_t
+ngx_http_xngin_cache_cmp(ngx_http_xngin_cache_node_t *n,
+    u_char *kdata, size_t klen, u_char *gdata, size_t glen)
+{
+    u_char   fb;
+    size_t   i, nlen = (size_t) n->key_len + n->group_len;
+    size_t   flen = klen + glen, m = ngx_min(nlen, flen);
+
+    for (i = 0; i < m; i++) {
+        fb = (i < klen) ? kdata[i] : gdata[i - klen];
+        if (fb != n->data[i]) {
+            return (fb < n->data[i]) ? -1 : 1;
+        }
+    }
+
+    if (flen != nlen) {
+        return (flen > nlen) ? 1 : -1;
+    }
+    if (klen != n->key_len) {
+        return (klen > n->key_len) ? 1 : -1;
+    }
+
+    return 0;
+}
+
+
 static void
 ngx_http_xngin_cache_rbtree_insert(ngx_rbtree_node_t *temp,
     ngx_rbtree_node_t *node, ngx_rbtree_node_t *sentinel)
 {
-    ngx_rbtree_node_t **p;
+    ngx_rbtree_node_t            **p;
+    ngx_http_xngin_cache_node_t  *n, *t;
+    ngx_int_t                     rc;
 
     for ( ;; ) {
-        p = (node->key < temp->key) ? &temp->left : &temp->right;
+        n = (ngx_http_xngin_cache_node_t *) node;
+        t = (ngx_http_xngin_cache_node_t *) temp;
+
+        if (node->key != temp->key) {
+            p = (node->key < temp->key) ? &temp->left : &temp->right;
+        } else {
+            rc = ngx_memn2cmp(n->data, t->data,
+                              (size_t) n->key_len + n->group_len,
+                              (size_t) t->key_len + t->group_len);
+            if (rc == 0) {
+                if (n->key_len != t->key_len) {
+                    rc = (n->key_len < t->key_len) ? -1 : 1;
+                }
+            }
+            p = (rc < 0) ? &temp->left : &temp->right;
+        }
 
         if (*p == sentinel) {
             break;
@@ -71,50 +120,36 @@ ngx_http_xngin_cache_sh(ngx_http_xngin_main_conf_t *mmcf)
 }
 
 
-/* find the node whose stored (group, key) pair byte-matches among the
-   nodes sharing tree key `key_h` — the node identity is the group name
-   PLUS the key bytes, so different groups can hold entries for the
-   same key side by side (crc32 collisions also insert equal tree keys;
-   rbtree rotations can park them in either subtree, so an equal-key
-   node requires walking both children).  Caller holds the slab mutex. */
+/* find the node whose stored (key, group) pair byte-matches — the
+   rbtree orders equal-hash nodes by the same comparator used here,
+   so this is a directed descent.  Caller holds the slab mutex. */
 static ngx_http_xngin_cache_node_t *
 ngx_http_xngin_cache_find(ngx_http_xngin_cache_shctx_t *sh,
     ngx_rbtree_node_t *node, uint64_t key_h, u_char *kdata, size_t klen,
     u_char *gdata, size_t glen)
 {
-    ngx_http_xngin_cache_node_t *n, *f;
+    ngx_http_xngin_cache_node_t *n;
+    ngx_int_t                    rc;
 
-    if (node == sh->rbtree.sentinel) {
-        return NULL;
+    while (node != sh->rbtree.sentinel) {
+        if ((ngx_rbtree_key_t) key_h < node->key) {
+            node = node->left;
+            continue;
+        }
+        if ((ngx_rbtree_key_t) key_h > node->key) {
+            node = node->right;
+            continue;
+        }
+
+        n = (ngx_http_xngin_cache_node_t *) node;
+        rc = ngx_http_xngin_cache_cmp(n, kdata, klen, gdata, glen);
+        if (rc == 0) {
+            return n;
+        }
+        node = (rc < 0) ? node->left : node->right;
     }
 
-    if ((ngx_rbtree_key_t) key_h < node->key) {
-        return ngx_http_xngin_cache_find(sh, node->left, key_h,
-                                         kdata, klen, gdata, glen);
-    }
-
-    if ((ngx_rbtree_key_t) key_h > node->key) {
-        return ngx_http_xngin_cache_find(sh, node->right, key_h,
-                                         kdata, klen, gdata, glen);
-    }
-
-    n = (ngx_http_xngin_cache_node_t *) node;
-
-    if (n->key_len == klen && n->group_len == glen
-        && ngx_memcmp(n->data, kdata, klen) == 0
-        && ngx_memcmp(n->data + n->key_len, gdata, glen) == 0)
-    {
-        return n;
-    }
-
-    f = ngx_http_xngin_cache_find(sh, node->left, key_h, kdata, klen,
-                                  gdata, glen);
-    if (f) {
-        return f;
-    }
-
-    return ngx_http_xngin_cache_find(sh, node->right, key_h, kdata, klen,
-                                     gdata, glen);
+    return NULL;
 }
 
 
@@ -275,8 +310,10 @@ ngx_http_xngin_cache_lookup(ngx_http_request_t *r,
     gdata = (group != NULL) ? group->data : (u_char *) "";
     glen = (group != NULL) ? group->len : 0;
 
-    tail = NULL;
-    tail_cap = 0;
+    /* optimistic staging buffer — most entries fit in one locked
+       round instead of a grow-and-retry second pass */
+    tail = ngx_pnalloc(r->pool, 512);
+    tail_cap = (tail != NULL) ? 512 : 0;
 
     for (tries = 0; tries < 3; tries++) {
 
@@ -416,6 +453,8 @@ ngx_http_xngin_cache_store(ngx_http_request_t *r,
     {
         return;
     }
+
+    ttl = ngx_min(ttl, XNAP_CACHE_TTL_MAX);
 
     action = ctx->deny_status ? ctx->deny_status : (ngx_int_t) NGX_DECLINED;
 
@@ -603,7 +642,12 @@ ngx_http_xngin_cache_zone_init(ngx_shm_zone_t *shm_zone, void *data)
     ngx_slab_pool_t              *shpool;
 
     if (data) {
-        /* inherited zone across reload */
+        /* inherited zone across reload — verify the ctx is really a
+           cache ctx before trusting it */
+        sh = data;
+        if (sh->tag != XNAP_CACHE_TAG) {
+            return NGX_ERROR;
+        }
         shm_zone->data = data;
         return NGX_OK;
     }
@@ -614,6 +658,8 @@ ngx_http_xngin_cache_zone_init(ngx_shm_zone_t *shm_zone, void *data)
     if (sh == NULL) {
         return NGX_ERROR;
     }
+
+    sh->tag = XNAP_CACHE_TAG;
 
     ngx_rbtree_init(&sh->rbtree, &sh->sentinel,
                     ngx_http_xngin_cache_rbtree_insert);
