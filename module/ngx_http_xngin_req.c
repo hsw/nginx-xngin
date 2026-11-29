@@ -1424,6 +1424,181 @@ ngx_http_xngin_parse_hdr_set(ngx_http_request_t *r,
 }
 
 
+/* canonical name -> headers_in dedicated slot.  Same coverage as
+   ngx_http_headers_in[] (static inside nginx, unreachable here) */
+typedef struct {
+    ngx_str_t  name;
+    size_t     off;
+} ngx_http_xngin_hdr_slot_t;
+
+static ngx_http_xngin_hdr_slot_t ngx_http_xngin_hdr_in_slots[] = {
+    { ngx_string("host"), offsetof(ngx_http_headers_in_t, host) },
+    { ngx_string("connection"),
+      offsetof(ngx_http_headers_in_t, connection) },
+    { ngx_string("if-modified-since"),
+      offsetof(ngx_http_headers_in_t, if_modified_since) },
+    { ngx_string("if-unmodified-since"),
+      offsetof(ngx_http_headers_in_t, if_unmodified_since) },
+    { ngx_string("if-match"), offsetof(ngx_http_headers_in_t, if_match) },
+    { ngx_string("if-none-match"),
+      offsetof(ngx_http_headers_in_t, if_none_match) },
+    { ngx_string("user-agent"),
+      offsetof(ngx_http_headers_in_t, user_agent) },
+    { ngx_string("referer"), offsetof(ngx_http_headers_in_t, referer) },
+    { ngx_string("content-length"),
+      offsetof(ngx_http_headers_in_t, content_length) },
+    { ngx_string("content-range"),
+      offsetof(ngx_http_headers_in_t, content_range) },
+    { ngx_string("content-type"),
+      offsetof(ngx_http_headers_in_t, content_type) },
+    { ngx_string("range"), offsetof(ngx_http_headers_in_t, range) },
+    { ngx_string("if-range"), offsetof(ngx_http_headers_in_t, if_range) },
+    { ngx_string("transfer-encoding"),
+      offsetof(ngx_http_headers_in_t, transfer_encoding) },
+    { ngx_string("te"), offsetof(ngx_http_headers_in_t, te) },
+    { ngx_string("expect"), offsetof(ngx_http_headers_in_t, expect) },
+    { ngx_string("upgrade"), offsetof(ngx_http_headers_in_t, upgrade) },
+#if (NGX_HTTP_GZIP || NGX_HTTP_HEADERS)
+    { ngx_string("accept-encoding"),
+      offsetof(ngx_http_headers_in_t, accept_encoding) },
+    { ngx_string("via"), offsetof(ngx_http_headers_in_t, via) },
+#endif
+    { ngx_string("authorization"),
+      offsetof(ngx_http_headers_in_t, authorization) },
+    { ngx_string("proxy-authorization"),
+      offsetof(ngx_http_headers_in_t, proxy_authorization) },
+    { ngx_string("keep-alive"),
+      offsetof(ngx_http_headers_in_t, keep_alive) },
+#if (NGX_HTTP_X_FORWARDED_FOR)
+    { ngx_string("x-forwarded-for"),
+      offsetof(ngx_http_headers_in_t, x_forwarded_for) },
+#endif
+#if (NGX_HTTP_REALIP)
+    { ngx_string("x-real-ip"),
+      offsetof(ngx_http_headers_in_t, x_real_ip) },
+#endif
+#if (NGX_HTTP_HEADERS)
+    { ngx_string("accept"), offsetof(ngx_http_headers_in_t, accept) },
+    { ngx_string("accept-language"),
+      offsetof(ngx_http_headers_in_t, accept_language) },
+#endif
+#if (NGX_HTTP_DAV)
+    { ngx_string("depth"), offsetof(ngx_http_headers_in_t, depth) },
+    { ngx_string("destination"),
+      offsetof(ngx_http_headers_in_t, destination) },
+    { ngx_string("overwrite"),
+      offsetof(ngx_http_headers_in_t, overwrite) },
+    { ngx_string("date"), offsetof(ngx_http_headers_in_t, date) },
+#endif
+    { ngx_string("cookie"), offsetof(ngx_http_headers_in_t, cookie) },
+    { ngx_null_string, 0 }
+};
+
+
+/* keep headers_in dedicated slots, ->next chains, and derived scalars
+   consistent with a list mutation.  old = elt being suppressed
+   (NULL on a pure add), new = elt taking the slot (NULL on removal);
+   a multi-header chain keeps surviving links */
+static void
+ngx_http_xngin_hdr_in_sync(ngx_http_request_t *r, ngx_str_t *name,
+    ngx_table_elt_t *old, ngx_table_elt_t *new)
+{
+    ngx_uint_t         i;
+    ngx_table_elt_t  **slot, *p;
+
+    for (i = 0; ngx_http_xngin_hdr_in_slots[i].name.len; i++) {
+        if (name->len == ngx_http_xngin_hdr_in_slots[i].name.len
+            && ngx_strncasecmp(name->data,
+                               ngx_http_xngin_hdr_in_slots[i].name.data,
+                               name->len)
+               == 0)
+        {
+            slot = (ngx_table_elt_t **)
+                   ((u_char *) &r->headers_in
+                    + ngx_http_xngin_hdr_in_slots[i].off);
+
+            if (new) {
+                *slot = new;
+            } else if (*slot == old) {
+                *slot = old->next;
+            } else if (*slot) {
+                /* interior chain link — splice it out */
+                for (p = *slot; p->next; p = p->next) {
+                    if (p->next == old) {
+                        p->next = old->next;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if (name->len == sizeof("host") - 1
+        && ngx_strncasecmp(name->data, (u_char *) "host", name->len)
+           == 0)
+    {
+        /* $host reads headers_in.server, not the header elt — keep the
+           normalized (port-stripped, lowercase) copy in step so a
+           rewritten Host propagates to proxy_pass upstream names */
+        u_char *p;
+        size_t  n = 0;
+
+        if (new == NULL || new->value.len == 0) {
+            r->headers_in.server.len = 0;
+            r->headers_in.server.data = NULL;
+        } else {
+            while (n < new->value.len && new->value.data[n] != ':') {
+                n++;
+            }
+            p = ngx_pnalloc(r->pool, n);
+            if (p != NULL) {
+                r->headers_in.server.len = n;
+                r->headers_in.server.data = p;
+                ngx_strlow(p, new->value.data, n);
+            }
+        }
+
+    } else if (name->len == sizeof("content-length") - 1
+        && ngx_strncasecmp(name->data, (u_char *) "content-length",
+                           name->len) == 0)
+    {
+        r->headers_in.content_length_n =
+            new ? ngx_atoof(new->value.data, new->value.len) : -1;
+
+    } else if (name->len == sizeof("transfer-encoding") - 1
+               && ngx_strncasecmp(name->data,
+                                  (u_char *) "transfer-encoding",
+                                  name->len) == 0)
+    {
+        r->headers_in.chunked =
+            new && new->value.len == sizeof("chunked") - 1
+            && ngx_strncasecmp(new->value.data, (u_char *) "chunked",
+                               new->value.len) == 0;
+
+    } else if (name->len == sizeof("connection") - 1
+               && ngx_strncasecmp(name->data, (u_char *) "connection",
+                                  name->len) == 0)
+    {
+        r->headers_in.connection_type = 0;
+        if (new) {
+            if (new->value.len == sizeof("close") - 1
+                && ngx_strncasecmp(new->value.data, (u_char *) "close",
+                                   new->value.len) == 0)
+            {
+                r->headers_in.connection_type = NGX_HTTP_CONNECTION_CLOSE;
+            } else if (new->value.len == sizeof("keep-alive") - 1
+                       && ngx_strncasecmp(new->value.data,
+                                          (u_char *) "keep-alive",
+                                          new->value.len) == 0)
+            {
+                r->headers_in.connection_type =
+                    NGX_HTTP_CONNECTION_KEEP_ALIVE;
+            }
+        }
+    }
+}
+
+
 static void
 ngx_http_xngin_parse_hdr_unset(ngx_http_request_t *r,
     u_char *data, size_t len, uint64_t count)
@@ -1489,7 +1664,10 @@ ngx_http_xngin_hdr_set(ngx_http_request_t *r, ngx_str_t *name,
             }
             ngx_memcpy(h[i].value.data, value->data, value->len);
             h[i].value.len = value->len;
-            h[i].hash = 1;
+            h[i].hash = ngx_hash_key_lc(
+                h[i].lowcase_key ? h[i].lowcase_key : h[i].key.data,
+                h[i].key.len);
+            ngx_http_xngin_hdr_in_sync(r, name, &h[i], &h[i]);
             return NGX_OK;
         }
     }
@@ -1500,7 +1678,6 @@ ngx_http_xngin_hdr_set(ngx_http_request_t *r, ngx_str_t *name,
     }
 
     ngx_strlow(low, name->data, name->len);
-    new->hash = 1;
     if (ngx_http_xngin_pool_copy(r->pool, &new->key,
                                  name->data, name->len) != NGX_OK
         || ngx_http_xngin_pool_copy(r->pool, &new->value,
@@ -1510,8 +1687,14 @@ ngx_http_xngin_hdr_set(ngx_http_request_t *r, ngx_str_t *name,
         new->key.len = 0;
         return NGX_ERROR;
     }
+    /* real lookup hash — headers_in consumers compare against
+       ngx_hash_key_lc values, a placeholder 1 breaks them */
+    new->hash = ngx_hash_key_lc(low, name->len);
     new->lowcase_key = low;
     new->next = NULL;
+    r->headers_in.count++;
+
+    ngx_http_xngin_hdr_in_sync(r, name, NULL, new);
 
     return NGX_OK;
 }
@@ -1523,6 +1706,13 @@ ngx_http_xngin_hdr_unset(ngx_http_request_t *r, ngx_str_t *name)
     ngx_list_part_t   *part;
     ngx_table_elt_t   *h;
     ngx_uint_t         i;
+
+    if (ngx_http_xngin_hdr_sane(name, NULL) != NGX_OK) {
+        ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+                      "xngin: dropping unsafe agent hdr-unset "
+                      "(name %V)", name);
+        return;
+    }
 
     part = &r->headers_in.headers.part;
     h = part->elts;
@@ -1540,8 +1730,15 @@ ngx_http_xngin_hdr_unset(ngx_http_request_t *r, ngx_str_t *name)
         if (h[i].key.len == name->len
             && ngx_strncasecmp(h[i].key.data, name->data, name->len) == 0)
         {
+            /* mark-suppress (not memmove-compact): elt addresses must
+               stay stable for ->next chains and headers_in slots —
+               the sync splices it out of both */
+            ngx_http_xngin_hdr_in_sync(r, name, &h[i], NULL);
             h[i].hash = 0;
             h[i].key.len = 0;
+            if (r->headers_in.count) {
+                r->headers_in.count--;
+            }
         }
     }
 }

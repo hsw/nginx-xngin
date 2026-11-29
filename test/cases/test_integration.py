@@ -157,6 +157,44 @@ def test_header_mutation(stack):
     assert "x-secret" not in bh
 
 
+def test_header_unset_dedicated_slots(stack):
+    """hdr_unset on dedicated-slot headers clears headers_in.<slot> —
+    a $http_-var-driven proxy header must not leak the old value."""
+    rules = {"default": {"action": "allow",
+                         "hdr_unset": ["user-agent", "cookie"]},
+             "rules": []}
+    s = stack(agents_rules=[rules],
+              loc_extra="proxy_set_header x-echo-ua $http_user_agent;"
+                        " proxy_set_header x-echo-ck $http_cookie;",
+              sub="hdr-unset-slot").start()
+    st, _, body = s.request("/", headers={
+        "user-agent": "xngin-test-ua", "cookie": "a=b"})
+    assert st == 200
+    bh = json.loads(body)["headers"]
+    assert "user-agent" not in bh
+    assert "cookie" not in bh
+    # dedicated slots cleared → the var-derived copies resolve empty
+    # (empty proxy_set_header values are omitted entirely)
+    assert "x-echo-ua" not in bh
+    assert "x-echo-ck" not in bh
+
+
+def test_header_set_dedicated_slots(stack):
+    """hdr_set on a dedicated-slot header updates headers_in.<slot> —
+    $http_ vars (and upstream proxy_set_header) see the new value."""
+    rules = {"default": {"action": "allow",
+                         "hdr_set": {"user-agent": "rewritten-ua"}},
+             "rules": []}
+    s = stack(agents_rules=[rules],
+              loc_extra="proxy_set_header x-echo-ua $http_user_agent;",
+              sub="hdr-set-slot").start()
+    st, _, body = s.request("/", headers={"user-agent": "orig-ua"})
+    assert st == 200
+    bh = json.loads(body)["headers"]
+    assert bh.get("user-agent") == "rewritten-ua"
+    assert bh.get("x-echo-ua") == "rewritten-ua"
+
+
 def test_vars_exposed(stack):
     s = stack(agents_rules=[ALLOW]).start()
     s.request("/")
