@@ -232,11 +232,15 @@ class Conn:
                 xnap.VT_UINT32, xnap.enc_varint(16384)))
             p += xnap.enc_kv("max-streams", xnap.Raw(
                 xnap.VT_UINT32, xnap.enc_varint(256)))
+            caps = (xnap.CAP_BODY | xnap.CAP_ASYNC | xnap.CAP_VCACHE
+                    | xnap.CAP_RESP | xnap.CAP_PUSH)
+            # rules.no_resp_cap: hello without RESP — the engine must
+            # treat this as "response inspection not negotiated", not
+            # a saturated conn (resp side falls back to pass-through)
+            if self.rules.get("no_resp_cap"):
+                caps &= ~xnap.CAP_RESP
             p += xnap.enc_kv("capabilities", xnap.Raw(
-                xnap.VT_UINT32,
-                xnap.enc_varint(xnap.CAP_BODY | xnap.CAP_ASYNC
-                                | xnap.CAP_VCACHE | xnap.CAP_RESP
-                                | xnap.CAP_PUSH)))
+                xnap.VT_UINT32, xnap.enc_varint(caps)))
             p += xnap.enc_kv("agent-id", "xnap-stub/1")
             # rules.control_before_hello: protocol violation on purpose —
             # CONTROL must only take effect once AGENT_HELLO is in
@@ -477,6 +481,11 @@ class Conn:
             "res_default", {"action": "allow"})
         behavior = (rule or {}).get("behavior", {})
 
+        if behavior.get("stall"):
+            # same as request-side stall: stop reading, hold the conn —
+            # response streams stay open and the resp group saturates
+            self.stalled = True
+            return None
         if behavior.get("drop"):
             return None
         if behavior.get("delay_ms"):

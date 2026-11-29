@@ -1444,7 +1444,9 @@ ngx_http_xngin_init(ngx_conf_t *cf)
 
     *h = ngx_http_xngin_handler;
 
-    ngx_http_xngin_filters_init();
+    /* the response header/body filters install from the separate
+       ngx_http_xngin_filter_module (HTTP_FILTER) postconfiguration —
+       ordering against the stock filter chain only works from there */
     ngx_http_xngin_stream_filter_init();
 
     for (v = ngx_http_xngin_vars; v->name.len; v++) {

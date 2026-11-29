@@ -287,12 +287,17 @@ class Stack:
         sblocks = server_blocks(self) if callable(server_blocks) \
             else (server_blocks or "")
         groups = ""
-        for gname, addrs in (extra_groups or {}).items():
+        for gname, spec in (extra_groups or {}).items():
+            extra = ""
+            if isinstance(spec, dict):
+                extra = spec.get("extra", "")
+                spec = spec["servers"]
             srvs = "\n        ".join(
                 f"server {a if isinstance(a, str) else self.agents[a].addr};"
-                for a in addrs)
+                for a in spec)
             groups += (f"\n    xngin_agent_group {gname} {{\n"
-                       f"        {srvs}\n        keepalive 1;\n    }}\n")
+                       f"        {srvs}\n        {extra}\n"
+                       f"        keepalive 1;\n    }}\n")
 
         main = f"""
     xngin_agent_group waf {{

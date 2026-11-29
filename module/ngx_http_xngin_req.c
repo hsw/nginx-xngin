@@ -555,7 +555,7 @@ ngx_http_xngin_send_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
 /* upper bound for the encoded NOTIFY payload — cheap over-estimate so
    the frame can be encoded straight into a send pkt without a staging
    copy; a miss just falls back to the pool wbuf + copy path */
-static size_t
+size_t
 ngx_http_xngin_notify_bound(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
 {
     ngx_list_part_t           *part;

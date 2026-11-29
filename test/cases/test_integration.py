@@ -1151,6 +1151,108 @@ def test_response_timeout_fail_open(stack):
     assert json.loads(body)["path"] == "/"
 
 
+def test_resp_conn_saturated_runs_fail_policy(stack):
+    """RESP-negotiated conns exist but none usable → step fail policy
+    (fail=close 503), not silent pass-through.  The resp group is
+    capped at one stream; a stalled agent holds it across req2."""
+    rules = {"default": {"action": "allow"},
+             "res_default": {"action": "allow"},
+             "rules": [], "res_rules": [
+                 {"match": {},
+                  "behavior": {"stall": True},
+                  "verdict": {"action": "allow"}}]}
+    s = stack(agents_rules=[ALLOW, rules],
+              loc_extra="xngin_response on; xngin_res_body_max 64k;"
+                        " xngin_response_group resp;",
+              extra_groups={"resp": {"servers": [1],
+                                     "extra": "max_streams 1"}},
+              timeout="2s", fail="close",
+              sub="resp-sat").start()
+
+    # req1's response holds the resp group's single stream while the
+    # agent stalls; it eventually 503s on the verdict timeout
+    import threading
+    r1 = {}
+    t = threading.Thread(
+        target=lambda: r1.setdefault("rc", s.request("/")))
+    t.start()
+    time.sleep(0.5)               # let req1's resp stream register
+
+    st2, _, _ = s.request("/")    # resp group saturated → instant 503
+    assert st2 == 503
+
+    t.join(timeout=6)
+    assert r1["rc"][0] == 503
+
+
+def test_resp_conn_saturated_fail_open(stack):
+    """same saturation under fail=open → response passes through."""
+    rules = {"default": {"action": "allow"},
+             "res_default": {"action": "allow"},
+             "rules": [], "res_rules": [
+                 {"match": {},
+                  "behavior": {"stall": True},
+                  "verdict": {"action": "allow"}}]}
+    s = stack(agents_rules=[ALLOW, rules],
+              loc_extra="xngin_response on; xngin_res_body_max 64k;"
+                        " xngin_response_group resp;",
+              extra_groups={"resp": {"servers": [1],
+                                     "extra": "max_streams 1"}},
+              timeout="2s", fail="open",
+              sub="resp-sat-open").start()
+
+    import threading
+    r1 = {}
+    t = threading.Thread(
+        target=lambda: r1.setdefault("rc", s.request("/")))
+    t.start()
+    time.sleep(0.5)
+
+    st2, _, body2 = s.request("/")
+    assert st2 == 200
+    assert json.loads(body2)["path"] == "/"
+
+    t.join(timeout=6)
+    assert r1["rc"][0] == 200     # open: req1's held resp releases too
+
+
+def test_resp_no_resp_cap_passthrough(stack):
+    """agent never negotiated RESP → response passes through untouched
+    (not a saturated conn — the feature is simply not offered)."""
+    rules = {"default": {"action": "allow"},
+             "res_default": {"action": "deny", "status": 500},
+             "no_resp_cap": True,
+             "rules": []}
+    s = stack(agents_rules=[rules], loc_extra=RESPOND,
+              sub="resp-nocap").start()
+    st, _, body = s.request("/")
+    assert st == 200
+    assert json.loads(body)["path"] == "/"
+    time.sleep(0.7)
+    assert s.agents[0].stats().get("res_notifies", 0) == 0
+
+
+def test_res_deny_content_type_no_dup(stack):
+    """deny content-type goes through res_hdr_set_one — dedicated slot
+    only, not slot + headers-list copy (two CT lines on the wire)."""
+    rules = {"default": {"action": "allow"},
+             "res_default": {"action": "deny", "status": 418,
+                             "body": "no tea",
+                             "content_type": "text/plain"},
+             "rules": []}
+    s = stack(agents_rules=[rules], loc_extra=RESPOND,
+              sub="resp-ct").start()
+    conn = http.client.HTTPConnection("127.0.0.1", s.listen_port,
+                                      timeout=5)
+    conn.request("GET", "/")
+    r = conn.getresponse()
+    cts = r.headers.get_all("content-type")
+    body = r.read()
+    conn.close()
+    assert r.status == 418 and body == b"no tea"
+    assert cts == ["text/plain"]
+
+
 # ---- Phase 3: ja4-fp example agent ----
 
 GO = os.environ.get("XNGIN_GO", "go")

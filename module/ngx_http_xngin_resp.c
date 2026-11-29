@@ -38,6 +38,61 @@ ngx_http_xngin_filters_init(void)
 }
 
 
+/*
+ * The output filters install from a SEPARATE ngx_module_t declared
+ * HTTP_FILTER in module/config: an HTTP module's postconfiguration
+ * runs before the stock filter modules', so installing there is
+ * clobbered by ngx_http_header_filter/ngx_http_write_filter in static
+ * builds (they overwrite the top pointers) and lands above
+ * copy_filter in dynamic builds (in_file bufs never materialize).
+ * As an HTTP_FILTER module ordered before ngx_http_copy_filter_module
+ * we sit directly below it — file-backed bodies arrive as memory.
+ */
+
+static ngx_int_t
+ngx_http_xngin_filter_postconfig(ngx_conf_t *cf)
+{
+    ngx_http_xngin_filters_init();
+    return NGX_OK;
+}
+
+
+static ngx_http_module_t ngx_http_xngin_filter_module_ctx = {
+    NULL,                                  /* preconfiguration */
+    ngx_http_xngin_filter_postconfig,      /* postconfiguration */
+
+    NULL,                                  /* create main configuration */
+    NULL,                                  /* init main configuration */
+
+    NULL,                                  /* create server configuration */
+    NULL,                                  /* merge server configuration */
+
+    NULL,                                  /* create location configuration */
+    NULL                                   /* merge location configuration */
+};
+
+
+static ngx_command_t ngx_http_xngin_filter_commands[] = {
+    ngx_null_command
+};
+
+
+ngx_module_t ngx_http_xngin_filter_module = {
+    NGX_MODULE_V1,
+    &ngx_http_xngin_filter_module_ctx,     /* module context */
+    ngx_http_xngin_filter_commands,        /* module directives */
+    NGX_HTTP_MODULE,                       /* module type */
+    NULL,                                  /* init master */
+    NULL,                                  /* init module */
+    NULL,                                  /* init process */
+    NULL,                                  /* init thread */
+    NULL,                                  /* exit thread */
+    NULL,                                  /* exit process */
+    NULL,                                  /* exit master */
+    NGX_MODULE_V1_PADDING
+};
+
+
 /* ---------- response header set/unset ---------- */
 
 static void
@@ -106,6 +161,62 @@ ngx_http_xngin_res_hdr_set_one(ngx_http_request_t *r, ngx_str_t *name,
         return NGX_ERROR;
     }
 
+    /*
+     * Dedicated-slot names: the header filter emits
+     * headers_out.content_type / content_length_n itself — a parallel
+     * headers-list entry duplicates the header on the wire (upstream
+     * keeps them in the slots, so the list walk below can also never
+     * find and replace them).  Suppress any stray list copy and set
+     * only the slot.
+     */
+    if ((name->len == sizeof("content-type") - 1
+         && ngx_strncasecmp(name->data, (u_char *) "content-type",
+                            name->len) == 0)
+        || (name->len == sizeof("content-length") - 1
+            && ngx_strncasecmp(name->data, (u_char *) "content-length",
+                               name->len) == 0))
+    {
+        ngx_str_t nv;
+
+        part = &r->headers_out.headers.part;
+        h = part->elts;
+
+        for (i = 0; ; i++) {
+            if (i >= part->nelts) {
+                if (part->next == NULL) {
+                    break;
+                }
+                part = part->next;
+                h = part->elts;
+                i = 0;
+            }
+
+            if (h[i].key.len == name->len
+                && ngx_strncasecmp(h[i].key.data, name->data, name->len)
+                   == 0)
+            {
+                h[i].hash = 0;
+            }
+        }
+
+        if (ngx_http_xngin_pool_copy(r->pool, &nv,
+                                   value->data, value->len)
+            != NGX_OK)
+        {
+            return NGX_ERROR;
+        }
+
+        if (name->len == sizeof("content-type") - 1) {
+            r->headers_out.content_type = nv;
+            r->headers_out.content_type_len = nv.len;
+        } else {
+            off_t n = ngx_atoof(nv.data, nv.len);
+            r->headers_out.content_length_n = (n == NGX_ERROR) ? -1 : n;
+        }
+
+        return NGX_OK;
+    }
+
     part = &r->headers_out.headers.part;
     h = part->elts;
 
@@ -129,7 +240,7 @@ ngx_http_xngin_res_hdr_set_one(ngx_http_request_t *r, ngx_str_t *name,
             ngx_memcpy(h[i].value.data, value->data, value->len);
             h[i].value.len = value->len;
             h[i].hash = 1;
-            goto special;
+            return NGX_OK;
         }
     }
 
@@ -159,23 +270,6 @@ ngx_http_xngin_res_hdr_set_one(ngx_http_request_t *r, ngx_str_t *name,
     ngx_memcpy(new->value.data, value->data, value->len);
     new->lowcase_key = low;
     new->next = NULL;
-
-special:
-
-    if (name->len == sizeof("content-length") - 1
-        && ngx_strncasecmp(name->data, (u_char *) "content-length",
-                           name->len) == 0)
-    {
-        off_t n = ngx_atoof(value->data, value->len);
-        r->headers_out.content_length_n = (n == NGX_ERROR) ? -1 : n;
-
-    } else if (name->len == sizeof("content-type") - 1
-               && ngx_strncasecmp(name->data, (u_char *) "content-type",
-                                  name->len) == 0)
-    {
-        r->headers_out.content_type = *value;
-        r->headers_out.content_type_len = value->len;
-    }
 
     return NGX_OK;
 }
@@ -305,8 +399,31 @@ ngx_http_xngin_mem_chain(ngx_http_request_t *r, ngx_str_t *s)
 
 /* ---------- header filter ---------- */
 
+/* any group conn that ever completed hello advertising RESP — without
+   one the step can't run at all (agent doesn't do response inspection),
+   vs conns that negotiated it but can't serve right now */
+static ngx_int_t
+ngx_http_xngin_resp_negotiated(ngx_http_xngin_group_t *g)
+{
+    ngx_uint_t              i;
+    ngx_http_xngin_agent_t *a = g->agents.elts;
+    ngx_http_xngin_conn_t  *c;
+
+    for (i = 0; i < g->agents.nelts; i++) {
+        for (c = a[i].conns; c; c = c->next) {
+            if (c->agent_caps & XNAP_CAP_RESP) {
+                return 1;
+            }
+        }
+    }
+
+    return 0;
+}
+
+
 /* 1 = hold for inspection, 0 = pass through, -1 = declared length is
-   over res_body_max under xngin_res_oversize=fail (fail policy) */
+   over res_body_max under xngin_res_oversize=fail, -2 = RESP agents
+   exist but none can serve (both negatives run the fail policy) */
 static ngx_int_t
 ngx_http_xngin_resp_eligible(ngx_http_request_t *r,
     ngx_http_xngin_ctx_t *ctx, ngx_http_xngin_loc_conf_t *lcf)
@@ -333,9 +450,11 @@ ngx_http_xngin_resp_eligible(ngx_http_request_t *r,
     ngx_http_xngin_group_t *g = lcf->response_group
                                 ? lcf->response_group : lcf->group;
 
-    /* hold only if some ready conn negotiated RESP */
+    /* hold only if some ready conn negotiated RESP — conns that did
+       but can't serve (down, saturated, over the send-queue hwm) run
+       the fail policy instead of silently skipping inspection */
     if (ngx_http_xngin_conn_pick_caps(g, XNAP_CAP_RESP) == NULL) {
-        return 0;
+        return ngx_http_xngin_resp_negotiated(g) ? -2 : 0;
     }
 
     /* declared length already over the cap: the body can never be
@@ -475,9 +594,10 @@ ngx_http_xngin_header_filter(ngx_http_request_t *r)
          ? ngx_http_xngin_resp_eligible(r, ctx, lcf) : 0;
 
     if (rc < 0) {
-        /* declared Content-Length over res_body_max under
-           xngin_res_oversize=fail: never inspectable — run the fail
-           policy instead of releasing uninspected bytes */
+        /* never inspectable — rc -1: declared Content-Length over
+           res_body_max under xngin_res_oversize=fail; rc -2: RESP
+           conns exist but none usable.  Run the fail policy instead
+           of releasing uninspected bytes */
         rctx = ngx_http_xngin_resp_ctx_new(r, ctx);
         if (rctx == NULL) {
             ngx_http_xngin_res_hdr_apply(r, ctx);
@@ -485,7 +605,8 @@ ngx_http_xngin_header_filter(ngx_http_request_t *r)
         }
         /* filter context: the fail policy releases inline; upstream's
            own finalize completes the request — no resp_finish here */
-        return ngx_http_xngin_resp_fail(rctx, "oversize");
+        return ngx_http_xngin_resp_fail(rctx,
+                   rc == -1 ? "oversize" : "down");
     }
 
     if (rc > 0)
@@ -523,6 +644,9 @@ ngx_http_xngin_header_filter(ngx_http_request_t *r)
         ctx->resp_hold = 1;
         ctx->resp_held_tail = &ctx->resp_held;
         r->buffered |= NGX_HTTP_XNGIN_BUFFERED;
+        /* held bodies must be memory bufs — copy_filter only reads
+           in_file ranges when a filter asked for it */
+        r->filter_need_in_memory = 1;
         return NGX_OK;
     }
 
@@ -1026,6 +1150,40 @@ ngx_http_xngin_resp_send_body(ngx_http_xngin_ctx_t *rctx)
 }
 
 
+/* resp_notify fast-path bound: the request-side bound plus the
+   headers_out "headers" KVL the response message adds */
+static size_t
+ngx_http_xngin_resp_notify_bound(ngx_http_request_t *r,
+    ngx_http_xngin_ctx_t *ctx)
+{
+    ngx_list_part_t  *part;
+    ngx_table_elt_t  *h;
+    ngx_uint_t        i;
+    size_t            bound;
+
+    bound = ngx_http_xngin_notify_bound(r, ctx);
+
+    part = &r->headers_out.headers.part;
+    h = part->elts;
+    for (i = 0; ; i++) {
+        if (i >= part->nelts) {
+            if (part->next == NULL) {
+                break;
+            }
+            part = part->next;
+            h = part->elts;
+            i = 0;
+        }
+        if (h[i].hash == 0) {
+            continue;
+        }
+        bound += h[i].key.len + h[i].value.len + 24;
+    }
+
+    return bound + 256;
+}
+
+
 static ngx_int_t
 ngx_http_xngin_resp_dispatch(ngx_http_xngin_ctx_t *rctx)
 {
@@ -1034,7 +1192,12 @@ ngx_http_xngin_resp_dispatch(ngx_http_xngin_ctx_t *rctx)
     ngx_http_xngin_loc_conf_t *lcf;
     ngx_http_xngin_conn_t     *conn;
     ngx_xnap_wbuf_t            wb;
+    ngx_xnap_pkt_t            *pkt;
+    u_char                    *buf;
+    off_t                      blen;
     int64_t                    t0;
+    size_t                     bound;
+    ngx_int_t                  rc, sent_notify = 0;
     uint32_t                   flags = 0;
 
     t0 = ngx_http_xngin_now_us();
@@ -1055,49 +1218,81 @@ ngx_http_xngin_resp_dispatch(ngx_http_xngin_ctx_t *rctx)
     conn->next_sid += 2;
     rctx->frame_id = 0;
 
-    ngx_xnap_wbuf_init(&wb, r->pool, 2048);
-    if (ngx_http_xngin_resp_notify(r, ctx, &wb,
-                                   rctx->body_stream
-                                   ? r->headers_out.content_length_n
-                                   : (off_t) ctx->resp_held_len, 0)
-        != NGX_OK)
-    {
-        return NGX_ERROR;
-    }
-
-    if (ngx_http_xngin_frame_fits(conn, rctx->stream_id, rctx->frame_id,
-                                  wb.pos - wb.start) != NGX_OK)
-    {
-        /* over the negotiated frame cap: drop the optional bulk field
-           (req-headers) and re-encode; if it still doesn't fit, fail
-           locally — emitting it would get the conn killed */
-        ngx_xnap_wbuf_init(&wb, r->pool, 2048);
-        if (ngx_http_xngin_resp_notify(r, ctx, &wb,
-                                       rctx->body_stream
-                                       ? r->headers_out.content_length_n
-                                       : (off_t) ctx->resp_held_len, 1)
-                != NGX_OK
-            || ngx_http_xngin_frame_fits(conn, rctx->stream_id,
-                    rctx->frame_id, wb.pos - wb.start) != NGX_OK)
-        {
-            return NGX_ERROR;
-        }
-    }
+    blen = rctx->body_stream ? r->headers_out.content_length_n
+                             : (off_t) ctx->resp_held_len;
 
     if (rctx->body_stream || ctx->resp_held_len) {
         flags |= XNAP_FL_NOTIFY_HAS_BODY;
     }
 
-    ngx_http_xngin_stream_add(conn, rctx->stream_id, rctx);
+    /* fast path: encode the NOTIFY straight into a send pkt — no
+       staging buffer, no payload memcpy */
+    bound = ngx_http_xngin_resp_notify_bound(r, ctx);
+    buf = ngx_http_xngin_conn_pkt_reserve(conn, bound, &pkt);
+    if (buf) {
+        ngx_xnap_wbuf_init_fixed(&wb, buf, buf + bound);
+        if (ngx_http_xngin_resp_notify(r, ctx, &wb, blen, 0) == NGX_OK
+            && ngx_http_xngin_frame_fits(conn, rctx->stream_id,
+                                         rctx->frame_id,
+                                         wb.pos - buf) == NGX_OK)
+        {
+            ngx_http_xngin_stream_add(conn, rctx->stream_id, rctx);
 
-    if (ngx_http_xngin_conn_queue(conn, XNAP_FRAME_NOTIFY, flags,
-                                 rctx->stream_id, rctx->frame_id++,
-                                 wb.start, wb.pos - wb.start)
-        != NGX_OK)
-    {
-        ngx_http_xngin_stream_del(conn, rctx->stream_id);
-        rctx->conn = NULL;
-        return NGX_ERROR;
+            rc = ngx_http_xngin_conn_pkt_commit(conn, pkt,
+                        XNAP_FRAME_NOTIFY, flags,
+                        rctx->stream_id, rctx->frame_id++,
+                        wb.pos - buf);
+            if (rc == NGX_OK) {
+                sent_notify = 1;
+            } else {
+                ngx_http_xngin_stream_del(conn, rctx->stream_id);
+                rctx->conn = NULL;
+                return rc;
+            }
+        } else {
+            /* bound miss, encode error, or over-cap frame — the pool
+               path re-encodes (slim if needed) */
+            ngx_http_xngin_pkt_discard(conn, pkt);
+        }
+    }
+
+    if (!sent_notify) {
+        ngx_xnap_wbuf_init(&wb, r->pool, 2048);
+        if (ngx_http_xngin_resp_notify(r, ctx, &wb, blen, 0)
+            != NGX_OK)
+        {
+            return NGX_ERROR;
+        }
+
+        if (ngx_http_xngin_frame_fits(conn, rctx->stream_id,
+                                      rctx->frame_id,
+                                      wb.pos - wb.start) != NGX_OK)
+        {
+            /* over the negotiated frame cap: drop the optional bulk
+               field (req-headers) and re-encode; if it still doesn't
+               fit, fail locally — emitting it would get the conn
+               killed */
+            ngx_xnap_wbuf_init(&wb, r->pool, 2048);
+            if (ngx_http_xngin_resp_notify(r, ctx, &wb, blen, 1)
+                    != NGX_OK
+                || ngx_http_xngin_frame_fits(conn, rctx->stream_id,
+                        rctx->frame_id, wb.pos - wb.start) != NGX_OK)
+            {
+                return NGX_ERROR;
+            }
+        }
+
+        ngx_http_xngin_stream_add(conn, rctx->stream_id, rctx);
+
+        if (ngx_http_xngin_conn_queue(conn, XNAP_FRAME_NOTIFY, flags,
+                                     rctx->stream_id, rctx->frame_id++,
+                                     wb.start, wb.pos - wb.start)
+            != NGX_OK)
+        {
+            ngx_http_xngin_stream_del(conn, rctx->stream_id);
+            rctx->conn = NULL;
+            return NGX_ERROR;
+        }
     }
 
     if (!rctx->body_stream && ctx->resp_held_len

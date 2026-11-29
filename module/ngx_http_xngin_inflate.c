@@ -17,6 +17,33 @@ ngx_http_xngin_chain_data(ngx_chain_t *cl)
 }
 
 
+/* double out's buffer (bounded by cap) and move produced bytes over;
+   NULL when already at cap (caller reports NGX_BUSY) or OOM */
+static u_char *
+ngx_http_xngin_inflate_grow(ngx_http_request_t *r, ngx_str_t *out,
+    size_t *have, size_t cap)
+{
+    u_char *nb;
+    size_t  nh;
+
+    nh = (*have < cap / 2) ? *have * 2 : cap;
+    if (nh <= *have) {
+        return NULL;
+    }
+
+    nb = ngx_pnalloc(r->pool, nh);
+    if (nb == NULL) {
+        return NULL;
+    }
+
+    ngx_memcpy(nb, out->data, out->len);
+    out->data = nb;
+    *have = nh;
+
+    return nb + out->len;
+}
+
+
 /* inflate an entire buffered chain into one pool buffer.
    enc: XNAP_DEC_GZIP (gzip + deflate via zlib autodetect) or
    XNAP_DEC_BR.  out->len > cap fails with NGX_BUSY — the caller
@@ -24,15 +51,31 @@ ngx_http_xngin_chain_data(ngx_chain_t *cl)
    NGX_ERROR (corrupt input, or undecodable bytes past the stream end)
    runs the fail policy.  A gzip body is a series of members: every
    member is decoded — the client's decoder sees them all, so the
-   agent must too. */
+   agent must too.  The output buffer seeds at the compressed size and
+   grows geometrically — preallocating cap up front multiplies
+   res_body_max by every held response. */
 ngx_int_t
 ngx_http_xngin_inflate(ngx_http_request_t *r, ngx_chain_t *in,
     ngx_str_t *out, unsigned enc, size_t cap)
 {
     ngx_chain_t *cl;
+    u_char      *np;
+    size_t       have, insz = 0;
 
     out->len = 0;
-    out->data = ngx_pnalloc(r->pool, cap ? cap : 1);
+
+    for (cl = in; cl; cl = cl->next) {
+        if (cl->buf) {
+            insz += cl->buf->last - cl->buf->pos;
+        }
+    }
+
+    have = insz ? insz : 1024;
+    if (have > cap) {
+        have = cap ? cap : 1;
+    }
+
+    out->data = ngx_pnalloc(r->pool, have);
     if (out->data == NULL) {
         return NGX_ERROR;
     }
@@ -42,7 +85,7 @@ ngx_http_xngin_inflate(ngx_http_request_t *r, ngx_chain_t *in,
         BrotliDecoderResult res = BROTLI_DECODER_RESULT_SUCCESS;
         const uint8_t      *next_in = NULL;
         uint8_t            *next_out = out->data;
-        size_t              avail_in = 0, avail_out = cap;
+        size_t              avail_in = 0, avail_out = have;
 
         st = BrotliDecoderCreateInstance(NULL, NULL, NULL);
         if (st == NULL) {
@@ -58,37 +101,53 @@ ngx_http_xngin_inflate(ngx_http_request_t *r, ngx_chain_t *in,
             if (avail_in == 0) {
                 continue;
             }
-            res = BrotliDecoderDecompressStream(st, &avail_in, &next_in,
-                                                &avail_out, &next_out, NULL);
-            if (res == BROTLI_DECODER_RESULT_ERROR) {
-                BrotliDecoderDestroyInstance(st);
-                return NGX_ERROR;
-            }
-            if (res == BROTLI_DECODER_RESULT_SUCCESS) {
-                /* bytes past the stream end are undecodable — the
-                   client may still act on them, so this body is
-                   uninspectable: error, not partial plaintext */
-                if (avail_in > 0 || ngx_http_xngin_chain_data(cl->next)) {
+
+            for (;;) {
+                res = BrotliDecoderDecompressStream(st, &avail_in,
+                                                    &next_in,
+                                                    &avail_out,
+                                                    &next_out, NULL);
+                out->len = next_out - out->data;
+                if (res == BROTLI_DECODER_RESULT_ERROR) {
                     BrotliDecoderDestroyInstance(st);
                     return NGX_ERROR;
                 }
-                break;
+                if (res == BROTLI_DECODER_RESULT_SUCCESS) {
+                    goto br_done;
+                }
+                if (res == BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT) {
+                    np = ngx_http_xngin_inflate_grow(r, out, &have, cap);
+                    if (np == NULL) {
+                        BrotliDecoderDestroyInstance(st);
+                        return (have == cap) ? NGX_BUSY : NGX_ERROR;
+                    }
+                    next_out = (uint8_t *) np;
+                    avail_out = have - out->len;
+                    continue;
+                }
+                break;   /* NEEDS_MORE_INPUT: next chain link */
             }
         }
 
-        if (res == BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT) {
-            /* truncated compressed body */
+br_done:
+
+        if (res == BROTLI_DECODER_RESULT_SUCCESS) {
+            /* bytes past the stream end are undecodable — the
+               client may still act on them, so this body is
+               uninspectable: error, not partial plaintext */
+            if (avail_in > 0
+                || ngx_http_xngin_chain_data(cl ? cl->next : NULL))
+            {
+                BrotliDecoderDestroyInstance(st);
+                return NGX_ERROR;
+            }
             BrotliDecoderDestroyInstance(st);
-            return NGX_ERROR;
-        }
-        if (res == BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT) {
-            BrotliDecoderDestroyInstance(st);
-            return NGX_BUSY;
+            return NGX_OK;
         }
 
+        /* input consumed without SUCCESS: truncated compressed body */
         BrotliDecoderDestroyInstance(st);
-        out->len = next_out - out->data;
-        return NGX_OK;
+        return NGX_ERROR;
     }
 
     /* gzip / deflate: windowBits 15+32 autodetects zlib and gzip */
@@ -103,7 +162,7 @@ ngx_http_xngin_inflate(ngx_http_request_t *r, ngx_chain_t *in,
         }
 
         z.next_out = out->data;
-        z.avail_out = (uInt) cap;
+        z.avail_out = (uInt) have;
 
         for (cl = in; cl; cl = cl->next) {
             if (cl->buf == NULL) {
@@ -114,10 +173,16 @@ ngx_http_xngin_inflate(ngx_http_request_t *r, ngx_chain_t *in,
 
             while (z.avail_in > 0) {
                 if (z.avail_out == 0) {
-                    inflateEnd(&z);
-                    return NGX_BUSY;
+                    np = ngx_http_xngin_inflate_grow(r, out, &have, cap);
+                    if (np == NULL) {
+                        inflateEnd(&z);
+                        return (have == cap) ? NGX_BUSY : NGX_ERROR;
+                    }
+                    z.next_out = np;
+                    z.avail_out = (uInt) (have - out->len);
                 }
                 zrc = inflate(&z, Z_NO_FLUSH);
+                out->len = z.next_out - out->data;
                 if (zrc == Z_STREAM_END) {
                     /* next member of the series — inflateReset keeps
                        next_out/avail_out but zeroes total_out, so the
@@ -139,10 +204,28 @@ ngx_http_xngin_inflate(ngx_http_request_t *r, ngx_chain_t *in,
 
         if (mid) {
             /* input consumed without STREAM_END */
-            zrc = inflate(&z, Z_FINISH);
-            if (zrc != Z_STREAM_END) {
+            for (;;) {
+                if (z.avail_out == 0) {
+                    np = ngx_http_xngin_inflate_grow(r, out, &have, cap);
+                    if (np == NULL) {
+                        inflateEnd(&z);
+                        return (have == cap) ? NGX_BUSY : NGX_ERROR;
+                    }
+                    z.next_out = np;
+                    z.avail_out = (uInt) (have - out->len);
+                }
+                zrc = inflate(&z, Z_FINISH);
+                out->len = z.next_out - out->data;
+                if (zrc == Z_STREAM_END) {
+                    break;
+                }
+                if (z.avail_out == 0
+                    && (zrc == Z_OK || zrc == Z_BUF_ERROR))
+                {
+                    continue;   /* full — grow on the next pass */
+                }
                 inflateEnd(&z);
-                return (z.avail_out == 0) ? NGX_BUSY : NGX_ERROR;
+                return NGX_ERROR;
             }
         }
 
