@@ -266,8 +266,9 @@ python3 -m pytest test/cases -q
   on `stacklib.HAVE_H2` / `HAVE_H3` / `HAVE_CURL_H3` (nginx -V +
   curl --version detection at harness import).
 - JA4+ suite (ja4one / ja4h / ja4t / ja4l) ports FoxIO semantics —
-  the repo is FoxIO-licensed, so the C was reimplemented from the
-  spec behaviors, not lifted:
+  FoxIO's reference implementations are FoxIO-License-1.1 (source-
+  available, not OSS), so the C here was reimplemented from the spec
+  behaviors, not lifted:
   - JA4one drops psk (0x0029 — OpenSSL's `TLSEXT_TYPE_psk`, not
     `TLSEXT_TYPE_pre_shared_key`) and padding (0x0015) from BOTH the
     count and hash; its _c section excludes sig_algs entirely
@@ -320,3 +321,27 @@ python3 -m pytest test/cases -q
   pass streams a body_max prefix + LAST|TRUNCATED. Agents with body
   rules must treat `body-truncated`/TRUNCATED as deny — engine-local
   refusals set `own_resp` so xngin_response doesn't re-inspect them.
+- stacklib `Stack(root, agents_rules, ...)` takes a list of RULE DICTS —
+  a malformed spec (e.g. a tuple) lands in rules.json and the stub's
+  `run()` crashes on `rules.get` right after `conns += 1`: stats then
+  show conns climbing (engine reconnects on the handshake deadline)
+  with `engine_hello`/`notifies` stuck at None/0 — looks exactly like
+  an engine-side handshake bug but isn't.
+- Version-gated nginx APIs in use: `ngx_http_validate_host` gained a
+  4th (port) arg in 1.29.4; `clcf->predicate_locations` is >=1.31.5;
+  `headers_in.proxy_authorization` >=1.29.7; `headers_in.count`
+  >=1.29.8. All sites are `nginx_version >=` `#if`d — keep the pattern
+  when adding more.
+- `NGX_SSL` vs `NGX_HTTP_SSL`: stream/mail-SSL-only builds have
+  OpenSSL + ngx_ssl_t but no `ngx_http_ssl_module` symbol — gating
+  http-side SSL code on `NGX_SSL` compiles but dlopen-fails on the
+  missing ctx_index. Everything touching http ssl confs/ctx_index uses
+  `NGX_HTTP_SSL`; pure OpenSSL code (h2fp ssl_wrap, ja4h EVP) uses
+  `NGX_SSL`.
+- h2 PRIORITY self-dependency (sid==dep) is a protocol error on
+  nginx <=1.30.x (conn killed before HEADERS) but ignored entirely on
+  >=1.31 (dep tree removed) — tests exercising PRIORITY must use
+  sid != dep to be version-portable.
+- `ngx_ssl_cleanup_ctx` is the pool-cleanup for an `ngx_ssl_t` created
+  by `ngx_ssl_create` — without it each reload leaks the group's
+  OpenSSL heap ctx.

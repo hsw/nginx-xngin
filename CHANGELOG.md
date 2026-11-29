@@ -85,6 +85,32 @@
   rate-limit refill window; `hdr-set`/`vars` are sent only on uncached
   denies since both make a verdict uncacheable; rate buckets are keyed
   by raw `netip.Addr` bytes and sharded across 64 lock shards
+- **wire-format**: `h2-fp` settings pairs are now `;`-separated
+  (canonical Akamai: `1:8192;3:100|15663105|...`) — was `,`. Agents
+  parsing the field must update
+- **JA4 semantics** (engine, oracle, and Go `ComputeJA4` in lockstep):
+  JA4 is computed from the raw ClientHello bytes — unknown extensions
+  (ECH `0xfe0d`, ALPS `0x44cd`) now count, so values change for modern
+  browsers. Version char is `supported_versions` max falling back to
+  the CH `legacy_version` field (was: record-layer version, which
+  reported `t13` for TLS <=1.2 clients). ALPN is the first advertised
+  value verbatim — empty renders `00`, GREASE renders its hex pair
+- JA4_r/JA4one_r emit the `_sigalgs` section only when signature
+  algorithms are present (was a fixed fourth section)
+- JA4L on Linux uses `TCP_INFO` RTT and the saved-SYN IP TTL when
+  `xngin_tcp_inspect` is on (was CH→Finished span + socket TTL)
+- JA4T keeps the option kinds parsed before a malformed/truncated
+  option instead of discarding the fingerprint
+- `xngin_response` with an agent that negotiated no `CAP_RESP` now
+  passes the response through (documented "not negotiated" semantics)
+  instead of applying the fail policy; a saturated conn still fails per
+  `xngin_fail`
+- module build now requires zlib + libbrotlidec (configure-time probe
+  with `BROTLI_INC`/`BROTLI_LIB` overrides). TLS features need
+  `--with-http_ssl_module` + OpenSSL >= 1.1.1 — other TLS stacks
+  (BoringSSL/AWS-LC/LibreSSL) build and run with those directives
+  disabled and a config-time warning. Verified on nginx 1.29.3/1.30.2
+  (dynamic + static `--add-module`) and 1.31.8
 
 ### Fixed
 - Rust SDK AGENT_HELLO advertised a hardcoded `max-streams` 256 instead
@@ -98,3 +124,30 @@
 - Deny overrides now clear upstream `headers_out.status_line`
 - Response-stream fail-close returns 503 (consistent with request side)
 - BODY frames no longer exceed negotiated `max-frame-size`
+- Worker crash (SIGSEGV) in the ban store under a control-flood of
+  local-cap bans — a self-linked queue node led to a double rbtree
+  delete in the expiry path
+- `hdr-unset` marked request headers removed but left the dedicated
+  `headers_in` slots (`host`, `user-agent`, `authorization`, …) live —
+  `$http_*` vars and proxy directives kept seeing the stripped value
+  upstream; `hdr-set` didn't maintain dedicated slots, `->next` chains,
+  or `headers_in.server` either
+- Duplicate `Content-Type`/`Content-Length` headers when `res-hdr-set`
+  or a deny `content-type` touched the dedicated slots
+- A per-request allocation failure killed the whole shared agent conn
+  (verdict parse `NGX_ERROR` tore the conn down and could leave held
+  responses hanging)
+- Response pass-through when agent conns existed but were all
+  saturated — now distinguished from "no conns" and follows
+  `xngin_fail`
+- `SSL_CTX` for `ssl on` agent groups was leaked on every config cycle
+- Agent-supplied header names/values are validated against CR/LF/NUL
+  injection (`hdr-set`, `res-hdr-set`, redirect `Location`); a redirect
+  verdict whose location is dropped answers 500 instead of emitting an
+  empty `Location`
+- Verdict cache + ban store: equal-hash rbtree nodes were scanned via a
+  two-subtree walk; expiry queues are now sorted so expire stops at the
+  first live entry and eviction is O(1)
+- TLS features compiled under `NGX_SSL` alone referenced
+  `ngx_http_ssl_module` — the module failed to load on
+  stream/mail-SSL-only builds

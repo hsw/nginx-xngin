@@ -167,17 +167,17 @@ v1 is `http-request`:
 | `tls-version` | STR          | negotiated version, when `tls`            |
 | `sni`         | STR          | client SNI, when `tls` and sent           |
 | `alpn`        | STR          | negotiated ALPN, when `tls` and selected  |
-| `ja4`         | STR          | JA4 fingerprint of the ClientHello (`q` transport char over QUIC); present when `xngin_tls_inspect` captured it. Agents MAY ignore it and fingerprint `ch-raw` with any scheme |
+| `ja4`         | STR          | JA4 fingerprint of the ClientHello (`q` transport char over QUIC); present when `xngin_tls_inspect` captured it. Agents MAY ignore it and fingerprint `ch-raw` with any scheme. Version char rule (FoxIO): `supported_versions` max, else the CH `legacy_version` field — record-layer version is never used |
 | `ja4one`      | STR          | JA4one fingerprint of the ClientHello — JA4 with the "dynamic" extensions (pre_shared_key `0x0029`, padding `0x0015`) dropped from the extension count and hash; same presence rule as `ja4`. Stable across fresh vs resumed handshakes |
 | `ch-raw`      | BIN          | raw ClientHello handshake message (incl. 4-byte handshake header); present when `xngin_tls_inspect` captured it — canonical material for arbitrary TLS fingerprinting |
 | `quic-tp`     | BIN          | raw QUIC transport-parameters extension body (TLS ext `0x0039`) from the ClientHello; present on QUIC handshakes when `xngin_tls_inspect` captured it |
 | `quic-tps`    | STR          | comma-separated transport-parameter ids in wire order (e.g. `0,1,3,57`); same presence rule as `quic-tp` |
-| `h2-fp`       | STR          | HTTP/2 connection fingerprint in Akamai format `settings|window_update|priorities|pseudo_header_order` (e.g. `1:65536,4:6291456|15663105|0|m,a,s,p`); present on HTTP/2 connections when `xngin_h2_inspect` captured it |
+| `h2-fp`       | STR          | HTTP/2 connection fingerprint in Akamai format `settings|window_update|priorities|pseudo_header_order` (e.g. `1:65536;4:6291456|15663105|0|m,a,s,p`) — `id:value` pairs are `;`-separated, priority entries `,`-separated; present on HTTP/2 connections when `xngin_h2_inspect` captured it |
 | `h3-fp`       | STR          | HTTP/3 fingerprint `settings|pseudo_header_order` from the client control stream and first request field section; present on HTTP/3 connections when `xngin_h2_inspect` captured it |
 | `ja4h`        | STR          | JA4H request fingerprint `method+version+c/r+count+lang_header-hash_cookie-hash_pair-hash` (e.g. `ge11cn04enus_...`); always present |
 | `ja4h-raw`    | STR          | unhashed JA4H components `a_header-names_cookie-names_cookie-pairs` for debugging |
 | `ja4t`        | STR          | JA4T client TCP-stack fingerprint `window_option-kinds_mss_wscale` (e.g. `65535_2-4-8-1-3_1460_7`); Linux only — present when `xngin_tcp_inspect` is on and the kernel captured the SYN. Absent under SYN cookies, AF_UNIX, QUIC, MPTCP, or an L4 proxy (then it fingerprints the proxy's SYN) |
-| `ja4l`        | STR          | JA4L-style latency/TTL `rtt_us/2_ttl` (e.g. `37_64`). NOTE: the spec times the TCP handshake, which userspace cannot see — this uses ClientHello→client-Finished (≈ one RTT + client Finished computation) and the socket receive TTL. Same presence rule as `ja4` |
+| `ja4l`        | STR          | JA4L-style latency/TTL `rtt_us/2_ttl` (e.g. `37_64`). NOTE: the spec times the TCP handshake, which userspace cannot see. RTT is `TCP_INFO.tcpi_rtt` on Linux when `xngin_tcp_inspect` captured the SYN, else ClientHello→client-Finished (≈ one RTT + client Finished computation); TTL is the saved-SYN IP header TTL under `xngin_tcp_inspect`, else the socket receive TTL. Same presence rule as `ja4` |
 | `request-id`  | STR          | engine request id, for log correlation    |
 | `vars`        | KVL          | nginx variables captured via `xngin_var` (e.g. `$ssl_client_s_dn`, GeoIP, userid) |
 | `body-len`    | UINT32       | declared Content-Length when known        |
@@ -243,6 +243,16 @@ KV payload:
 
 A VERDICT with no `action` is a protocol error and MUST be treated as `deny 500`
 in blocking mode (fail-closed semantics inside the agent decision itself).
+
+Deny and redirect are terminal answers: the engine owns the response and
+ends the request — the upstream exchange is never started for a request
+deny, and a held response is discarded for a response deny. If the client
+upload is still in flight when the terminal verdict lands, the engine
+either drains the remainder to keep the connection alive
+(`xngin_upload_drain on`, the default) or answers immediately and closes
+the connection (`xngin_upload_drain off`). Agents therefore cannot rely on
+the request body reaching upstream after a deny — under `fail open` an
+in-flight upload continues to upstream even though the agent saw it denied.
 
 ### 4.4 HELLO / DISCON / PING
 

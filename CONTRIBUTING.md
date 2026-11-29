@@ -22,6 +22,27 @@ export XNGIN_MODULE_SO=/path/to/objs/ngx_http_xngin_module.so
 python3 -m pytest test/cases -q
 ```
 
+## Build matrix to check before merging
+
+- **nginx versions**: compiles on mainline >= 1.29 / stable >= 1.30 —
+  version-gated APIs live behind `nginx_version >=` `#if`s (see
+  `ngx_http_xngin_req.c`/`tls.c`). Test at least one older tree before
+  touching those sites.
+- **feature configs**: the module must compile with
+  `--without-http_ssl_module` (all OpenSSL surfaces are `#if (NGX_SSL)`
+  guarded) and with `--with-stream_ssl_module` alone (`NGX_SSL` but no
+  `NGX_HTTP_SSL` — tls.c falls to stubs).
+- **static build**: `--add-module` must land the HTTP_FILTER module in
+  the right chain slot; run the suite once with `XNGIN_MODULE_SO=""`
+  against a static binary.
+- **sanitizers** (recommended for C changes):
+  `./configure --add-dynamic-module=... \
+  --with-cc-opt="-fsanitize=address,undefined -fno-omit-frame-pointer \
+  -DNGX_DEBUG_PALLOC=1 -I/opt/homebrew/include" \
+  --with-ld-opt="-fsanitize=address,undefined -L/opt/homebrew/lib"`
+  then run the full suite — pool violations (`NGX_DEBUG_PALLOC`
+  poisons freed pool memory) and UB surface in the error log.
+
 ## Rules
 
 - **`SPEC.md` is normative.** Any wire-format change updates the spec,

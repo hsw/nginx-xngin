@@ -25,6 +25,14 @@ xngin_ban_zone bans:1m;         # shm zone for CONTROL-pushed bans;
                                 # without it bans are per-worker
 ```
 
+## HTTP context
+
+| directive | default | notes |
+|---|---|---|
+| `xngin_agent_group name { … }` | — | named pool of agent servers (see §Agent group directives); shareable across vhosts |
+| `xngin_cache_zone name:size` | — | shm zone for the verdict cache; without it `cache-ttl` verdicts are not stored |
+| `xngin_ban_zone name:size` | — | shm zone for CONTROL-pushed bans (cross-worker); without it bans are per-worker |
+
 ## Location / server context
 
 | directive | default | notes |
@@ -56,6 +64,12 @@ must precede upstream delivery, so upstream streaming can't start
 early). `proxy_request_buffering off` therefore doesn't avoid the
 capture buffer on inspected locations — it only takes effect for
 uninspected requests, or after an `allow` releases the body upstream.
+
+**`satisfy any` interaction**: deny/redirect verdicts are finalized by
+the module itself — they do not return 403 to the access-phase checker,
+so another `satisfy` grant (e.g. `allow`/`auth_basic` under
+`satisfy any`) cannot rescue a denied request. This is intentional WAF
+semantics: an agent deny is terminal.
 
 ## Agent group directives
 

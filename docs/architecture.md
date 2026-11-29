@@ -92,4 +92,7 @@ client ──► nginx worker ──► [access phase] ngx_http_xngin_module
   weight unit. Agents can be local (UDS, ~0.1 ms RTT) or remote (TCP).
 - Streams cap (`max-streams`, negotiated) bounds per-conn concurrency;
   excess requests shed per fail policy after timeout.
-- Every nginx worker has its own pool — no locks anywhere on the hot path.
+- Every nginx worker has its own pool — no locks on the hot path until a
+  shared zone is configured: `xngin_cache_zone` / `xngin_ban_zone`
+  lookups and stores take nginx's per-zone slab mutex briefly
+  (expire-ordered queues keep the hold O(1)).

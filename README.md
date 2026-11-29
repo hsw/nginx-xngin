@@ -101,6 +101,10 @@ zero-dependency codec.
 ## Quick start
 
 ```sh
+# requires: nginx mainline >= 1.29 or stable >= 1.30 (verified on
+#   1.29.3 / 1.30.2 / 1.31.8); --with-http_ssl_module + OpenSSL >= 1.1.1
+#   for TLS fingerprinting and agent mTLS (BoringSSL/AWS-LC/LibreSSL
+#   builds work but lose those features with a config-time warning)
 # deps: zlib + libbrotlidec dev packages
 #   macOS: brew install brotli   Debian/Ubuntu: apt-get install zlib1g-dev libbrotli-dev
 #   custom brotli prefix: BROTLI_INC=<dir>/include BROTLI_LIB="-L<dir>/lib" ./configure ...
