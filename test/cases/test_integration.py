@@ -987,6 +987,52 @@ def test_res_hdr_mutation(stack):
     assert "x-backend-tag" not in hdrs
 
 
+def test_agent_header_injection_rejected(stack):
+    """audit low: agent-supplied header names/values carrying CR/LF/NUL
+    (or ':' in a name) are dropped, not emitted — a compromised agent
+    could otherwise split upstream requests or downstream responses."""
+    rules = {"default": {"action": "allow",
+                         "hdr_set": {"x-good": "yes",
+                                     "x-evil": "a\r\nX-Injected: 1",
+                                     "x:bad": "v"},
+                         "res_hdr_set": {"x-good-res": "yes",
+                                         "x-evil-res": "a\r\nX-Split: 1"}},
+             "rules": []}
+    s = stack(agents_rules=[rules]).start()
+    st, hdrs, body = s.request("/")
+    assert st == 200
+    bh = json.loads(body)["headers"]
+    assert bh.get("x-good") == "yes"
+    assert "x-evil" not in bh
+    assert "x-injected" not in bh
+    assert "x:bad" not in bh
+    assert hdrs.get("x-good-res") == "yes"
+    assert hdrs.get("x-evil-res") is None
+    assert hdrs.get("x-split") is None
+
+    # deny content-type gets the same check (value dropped → default)
+    # (sub= gives each stack a private root — shared roots race the
+    # agent-start probe on stale stats files)
+    rules = {"default": {"action": "deny", "status": 403,
+                         "content_type": "text/plain\r\nX-Bad: v"},
+             "rules": []}
+    s2 = stack(agents_rules=[rules], sub="d1").start()
+    st, hdrs, _ = s2.request("/")
+    assert st == 403
+    assert hdrs.get("x-bad") is None
+
+    # an unsafe redirect location drops the header → the verdict is
+    # malformed and fails closed (500), never an empty/injected Location
+    rules = {"default": {"action": "redirect",
+                         "location": "https://ok/\r\nX-Bad: v"},
+             "rules": []}
+    s3 = stack(agents_rules=[rules], sub="d2").start()
+    st, hdrs, _ = s3.request("/")
+    assert st == 500
+    assert hdrs.get("x-bad") is None
+    assert hdrs.get("location") is None
+
+
 def test_res_body_blind(stack):
     """res-body replaces the upstream response body (no inspection)."""
     rules = {"default": {"action": "allow",
@@ -1574,6 +1620,87 @@ def test_status_discards_body(stack):
     # exactly one response: /status's JSON, nothing smuggled through
     assert data.count(b"HTTP/1.1 ") == 1
     assert b"\"groups\"" in data
+
+
+def test_send_queue_high_water_fails_pick(stack):
+    """H-12 regression: a conn the agent stopped reading must not grow
+    the engine send queue without bound.  Once out_bytes crosses the
+    group send_queue high-water, pick treats the conn as busy and later
+    requests fail fast (err=down) instead of queueing until the verdict
+    timeout — before this, a stalled reader pinned requests and memory
+    for the full drain of every queued frame."""
+    rules = {"rcvbuf": 1024,           # engine queue fills after ~2 frames
+             "default": {"action": "allow"}, "rules": [
+        {"match": {"uri_contains": "/stall"},
+         "behavior": {"stall": True}}]}
+    blocks = "location = /status { xngin_status; }"
+    s = stack(agents_rules=[rules], timeout="100ms", loc_blocks=blocks,
+              group_extra="send_queue 2k;").start()
+
+    s.request("/stall")   # agent stops reading; request itself times out
+
+    # ~15KB of headers per request → ~17KB NOTIFYs: the socket buffers
+    # fill within a couple and the rest backs up in out_bytes
+    pad = {"x-pad-%d" % i: "y" * 3000 for i in range(5)}
+    out = 0
+    for _ in range(10):
+        s.request("/", headers=pad)
+        st, _, body = s.request("/status")
+        conns = json.loads(body)["groups"][0]["agents"][0]["conns"]
+        out = conns[0]["out_bytes"] if conns else 0
+        if out >= 2048:
+            break
+    assert out >= 2048
+
+    # once over high-water, dispatches fail at pick (err=down), not on
+    # the 100ms verdict timer (err=timeout)
+    s.request("/")
+    assert "err=down" in s.access_log()
+
+
+def test_group_max_streams_caps_pick(stack):
+    """group-level max_streams was parsed but never applied to conns
+    (per-server only).  With `max_streams 1` the second concurrent
+    request can't pick the conn and fails fast (err=down)."""
+    import threading
+    rules = {"default": {"action": "allow"}, "rules": [
+        {"match": {"uri_contains": "/slow"},
+         "verdict": {"action": "allow"},
+         "behavior": {"delay_ms": 800}}]}
+    s = stack(agents_rules=[rules], timeout="2s",
+              group_extra="max_streams 1;").start()
+    got = {}
+
+    def hit(path):
+        st, _, _ = s.request(path)
+        got[path] = st
+
+    a = threading.Thread(target=hit, args=("/slow",))
+    b = threading.Thread(target=hit, args=("/fast",))
+    a.start()
+    time.sleep(0.3)   # /slow holds the only stream slot
+    b.start()
+    a.join()
+    b.join()
+    assert got["/slow"] == 200
+    assert got["/fast"] == 503
+    assert "err=down" in s.access_log()
+
+
+def test_async_shed_counter(stack):
+    """async steps that can't dispatch (agent down) count into the
+    group's shed counter; status exposes it plus per-conn out_bytes."""
+    blocks = "location = /status { xngin_status; }"
+    s = stack(agents_rules=[ALLOW], loc_blocks=blocks,
+              loc_extra="xngin_mode async;").start()
+    s.agents[0].kill()
+    time.sleep(0.6)   # conn noticed down (FIN read) before the request
+    st, _, _ = s.request("/")
+    assert st == 200   # async sheds the notify, never blocks
+    st, _, body = s.request("/status")
+    j = json.loads(body)
+    assert j["groups"][0]["shed"] >= 1
+    assert "out_bytes" in j["groups"][0]["agents"][0]["conns"][0]
 
 
 def test_xngin_internal_off(stack):

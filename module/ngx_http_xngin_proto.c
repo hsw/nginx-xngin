@@ -272,6 +272,20 @@ ngx_xnap_rbuf_need(ngx_xnap_rbuf_t *rb, size_t n)
 }
 
 
+/* same bound for wire-declared 64-bit lengths: compare BEFORE the
+   size_t cast — on ILP32 a >4G varint must fail, not wrap to a small n */
+static ngx_int_t
+ngx_xnap_rbuf_need64(ngx_xnap_rbuf_t *rb, uint64_t n)
+{
+    if (n > (uint64_t) (rb->end - rb->pos)) {
+        rb->err = 1;
+        return NGX_ERROR;
+    }
+
+    return NGX_OK;
+}
+
+
 ngx_int_t
 ngx_xnap_rbuf_val(ngx_xnap_rbuf_t *rb, ngx_xnap_val_t *v)
 {
@@ -323,7 +337,7 @@ ngx_xnap_rbuf_val(ngx_xnap_rbuf_t *rb, ngx_xnap_val_t *v)
     case XNAP_VT_BIN:
     case XNAP_VT_KVL:
         n = ngx_xnap_rbuf_varint(rb);
-        if (rb->err || ngx_xnap_rbuf_need(rb, (size_t) n) != NGX_OK) {
+        if (rb->err || ngx_xnap_rbuf_need64(rb, n) != NGX_OK) {
             return NGX_ERROR;
         }
         v->s.data = rb->pos;
@@ -379,7 +393,7 @@ ngx_xnap_rbuf_kv(ngx_xnap_rbuf_t *rb, ngx_str_t *name, ngx_xnap_val_t *v)
     }
 
     n = ngx_xnap_rbuf_varint(rb);
-    if (rb->err || ngx_xnap_rbuf_need(rb, (size_t) n) != NGX_OK) {
+    if (rb->err || ngx_xnap_rbuf_need64(rb, n) != NGX_OK) {
         return NGX_ERROR;
     }
 
@@ -397,7 +411,7 @@ ngx_xnap_rbuf_strlist_next(ngx_xnap_rbuf_t *rb, ngx_str_t *s)
     uint64_t n;
 
     n = ngx_xnap_rbuf_varint(rb);
-    if (rb->err || ngx_xnap_rbuf_need(rb, (size_t) n) != NGX_OK) {
+    if (rb->err || ngx_xnap_rbuf_need64(rb, n) != NGX_OK) {
         return NGX_ERROR;
     }
 

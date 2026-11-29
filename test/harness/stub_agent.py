@@ -35,6 +35,7 @@ import asyncio
 import ipaddress
 import json
 import os
+import socket
 import sys
 
 import xnap
@@ -176,13 +177,25 @@ class Conn:
     def __init__(self, rules):
         self.rules = rules
         self.buf = b""
+        self.stalled = False   # behavior.stall: stop reading, keep open
         self.streams = {}   # sid -> {kvs, headers, bodies, msg}
         self.next_fid = {}
 
     async def run(self, reader, writer):
         stats.conns += 1
         try:
+            rcvbuf = self.rules.get("rcvbuf")
+            if rcvbuf:
+                # shrink our receive buffer so a stalled read backs the
+                # engine's send queue up after a few frames, not MBs
+                sock = writer.get_extra_info("socket")
+                if sock is not None:
+                    sock.setsockopt(socket.SOL_SOCKET,
+                                    socket.SO_RCVBUF, int(rcvbuf))
             while True:
+                if self.stalled:
+                    await asyncio.sleep(0.05)
+                    continue
                 data = await reader.read(65536)
                 if not data:
                     return
@@ -405,6 +418,11 @@ class Conn:
             "default", {"action": "allow"})
         behavior = (rule or {}).get("behavior", {})
 
+        if behavior.get("stall"):
+            # stop reading entirely — the engine's send queue must bound
+            # itself rather than buffer against a dead-reader forever
+            self.stalled = True
+            return None
         if behavior.get("drop"):
             return None
         if behavior.get("abort"):

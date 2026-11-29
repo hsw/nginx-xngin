@@ -206,6 +206,7 @@ ngx_http_xngin_conn_init_worker(ngx_http_xngin_main_conf_t *mmcf,
                 rev->handler = ngx_http_xngin_resolve_timer;
                 rev->data = &g[i];
                 rev->log = cycle->log;
+                rev->cancelable = 1;
                 g[i].resolve_timer = rev;
                 ngx_add_timer(rev, 1000);
             } else {
@@ -233,19 +234,30 @@ ngx_http_xngin_conn_init_worker(ngx_http_xngin_main_conf_t *mmcf,
                 c->streams = ngx_pcalloc(cycle->pool,
                             c->streams_cap * sizeof(ngx_xnap_stream_t));
                 c->rbuf = ngx_alloc(XNAP_RBUF_SIZE, cycle->log);
+                c->timer = ngx_pcalloc(cycle->pool, sizeof(ngx_event_t));
+
+                if (c->streams == NULL || c->rbuf == NULL
+                    || c->timer == NULL)
+                {
+                    if (c->rbuf) {
+                        ngx_free(c->rbuf);
+                    }
+                    return NGX_ERROR;
+                }
+
                 c->rpos = c->rlast = c->rbuf;
                 c->next_sid = 1;
                 c->max_streams = a[j].max_streams
                                  ? a[j].max_streams
-                                 : XNAP_DEFAULT_MAX_STREAM;
+                                 : g[i].max_streams;
                 c->max_frame = XNAP_DEFAULT_MAX_FRAME;
                 c->ssl = g[i].ssl_on;
                 c->down = 1;
 
-                c->timer = ngx_pcalloc(cycle->pool, sizeof(ngx_event_t));
                 c->timer->handler = ngx_http_xngin_conn_timer;
                 c->timer->data = c;
                 c->timer->log = cycle->log;
+                c->timer->cancelable = 1;   /* don't stall graceful exit */
 
                 c->next = a[j].conns;
                 a[j].conns = c;
@@ -318,6 +330,10 @@ ngx_http_xngin_conn_connect(ngx_http_xngin_conn_t *c)
     pc->connection->data = c;
     pc->connection->read->handler = ngx_http_xngin_conn_read;
     pc->connection->write->handler = ngx_http_xngin_conn_write;
+
+    /* connect + TLS handshake + AGENT_HELLO deadline: a conn that never
+       reaches ready must be recycled, not pinned open forever */
+    ngx_add_timer(c->timer, XNAP_CONNECT_TIMEOUT);
 
     if (rc == NGX_OK) {
         ngx_http_xngin_conn_write(pc->connection->write);
@@ -460,10 +476,88 @@ ngx_http_xngin_conn_queue(ngx_http_xngin_conn_t *c, u_char type,
 
     pkt->pos = pkt->data;
     pkt->last = p;
+    pkt->frame = pkt->data;
     pkt->next = NULL;
+
+    if (c->out == NULL) {
+        c->write_since = ngx_current_msec;
+    }
+    c->out_bytes += pkt->last - pkt->pos;
 
     *c->out_tail = pkt;
     c->out_tail = &pkt->next;
+
+    return NGX_OK;
+}
+
+
+/* conn-scoped control frames (PING) may jump the data queue — every
+   pkt is a whole frame, so prepending keeps frame boundaries intact */
+ngx_int_t
+ngx_http_xngin_conn_queue_head(ngx_http_xngin_conn_t *c, u_char type,
+    uint32_t flags, uint64_t sid, uint64_t fid, u_char *payload,
+    size_t len)
+{
+    ngx_xnap_pkt_t *pkt;
+    size_t          flen, hlen;
+    u_char         *p;
+
+    if (c->down || c->pc.connection == NULL) {
+        return NGX_ERROR;
+    }
+
+    flen = 1 + 4 + ngx_xnap_varint_len(sid) + ngx_xnap_varint_len(fid);
+
+    if (len > XNAP_MAX_FRAME_HARD - flen || flen + len > c->max_frame) {
+        return NGX_ERROR;
+    }
+
+    flen += len;
+    hlen = ngx_xnap_varint_len(flen);
+
+    pkt = ngx_http_xngin_pkt_get(c, hlen + flen);
+    if (pkt == NULL) {
+        return NGX_ERROR;
+    }
+
+    p = pkt->data;
+    p = xnap_enc_varint(p, flen);
+    *p++ = type;
+    *p++ = (u_char) (flags >> 24);
+    *p++ = (u_char) (flags >> 16);
+    *p++ = (u_char) (flags >> 8);
+    *p++ = (u_char) flags;
+    p = xnap_enc_varint(p, sid);
+    p = xnap_enc_varint(p, fid);
+
+    if (len) {
+        p = ngx_cpymem(p, payload, len);
+    }
+
+    pkt->pos = pkt->data;
+    pkt->last = p;
+    pkt->frame = pkt->data;
+
+    if (c->out == NULL) {
+        c->write_since = ngx_current_msec;
+    }
+    c->out_bytes += pkt->last - pkt->pos;
+
+    if (c->out && c->out->pos != c->out->frame) {
+        /* head pkt is mid-write — the PING must land AFTER it or its
+           bytes interleave inside the frame and desync the conn */
+        pkt->next = c->out->next;
+        c->out->next = pkt;
+        if (c->out_tail == &c->out->next) {
+            c->out_tail = &pkt->next;
+        }
+    } else {
+        pkt->next = c->out;
+        c->out = pkt;
+        if (c->out_tail == &c->out) {
+            c->out_tail = &pkt->next;
+        }
+    }
 
     return NGX_OK;
 }
@@ -539,6 +633,7 @@ ngx_http_xngin_conn_queue_ref(ngx_http_xngin_conn_t *c, u_char type,
 
     pkt->pos = pkt->data;
     pkt->last = p;
+    pkt->frame = pkt->data;
     pkt->owner = NULL;
     pkt->next = NULL;
 
@@ -550,9 +645,15 @@ ngx_http_xngin_conn_queue_ref(ngx_http_xngin_conn_t *c, u_char type,
 
     ext->pos = payload;
     ext->last = payload + len;
+    ext->frame = payload;
     ext->cap = 0;
     ext->owner = owner;
     ext->next = NULL;
+
+    if (c->out == NULL) {
+        c->write_since = ngx_current_msec;
+    }
+    c->out_bytes += (pkt->last - pkt->pos) + (ext->last - ext->pos);
 
     *c->out_tail = pkt;
     c->out_tail = &pkt->next;
@@ -594,6 +695,7 @@ ngx_http_xngin_conn_materialize(ngx_http_xngin_conn_t *c, ngx_pool_t *owner)
 
         np->pos = np->data;
         np->last = ngx_cpymem(np->data, pkt->pos, n);
+        np->frame = np->data;
         np->cap = n;
         np->owner = NULL;
         np->next = pkt->next;
@@ -679,6 +781,7 @@ ngx_http_xngin_conn_pkt_commit(ngx_http_xngin_conn_t *c, ngx_xnap_pkt_t *pkt,
     p = payload - ngx_xnap_varint_len(flen) - 1 - 4
         - ngx_xnap_varint_len(sid) - ngx_xnap_varint_len(fid);
     pkt->pos = p;
+    pkt->frame = p;
 
     p = xnap_enc_varint(p, flen);
     *p++ = type;
@@ -691,6 +794,11 @@ ngx_http_xngin_conn_pkt_commit(ngx_http_xngin_conn_t *c, ngx_xnap_pkt_t *pkt,
 
     pkt->last = payload + payload_len;
     pkt->next = NULL;
+
+    if (c->out == NULL) {
+        c->write_since = ngx_current_msec;
+    }
+    c->out_bytes += pkt->last - pkt->pos;
 
     *c->out_tail = pkt;
     c->out_tail = &pkt->next;
@@ -714,12 +822,12 @@ ngx_http_xngin_conn_flush(ngx_http_xngin_conn_t *c)
     ssize_t           n;
     ngx_xnap_pkt_t   *pkt;
     ngx_connection_t *nc = c->pc.connection;
-    struct iovec      iov[32];
+    struct iovec      iov[NGX_IOVS_PREALLOCATE];   /* ≤ IOV_MAX on Solaris */
     ngx_iovec_t       vec;
     ngx_uint_t        i;
 
     vec.iovs = iov;
-    vec.nalloc = 32;
+    vec.nalloc = NGX_IOVS_PREALLOCATE;
 
     if (c->ssl) {
         /* TLS conns can't writev — drain the pkt queue through
@@ -738,6 +846,7 @@ ngx_http_xngin_conn_flush(ngx_http_xngin_conn_t *c)
             }
 
             pkt->pos += n;
+            c->out_bytes -= n;
             if (pkt->pos < pkt->last) {
                 nc->write->ready = 0;
                 return NGX_AGAIN;
@@ -757,7 +866,7 @@ ngx_http_xngin_conn_flush(ngx_http_xngin_conn_t *c)
         /* gather the whole out queue into one writev */
         vec.count = 0;
         vec.size = 0;
-        for (pkt = c->out; pkt && vec.count < 32; pkt = pkt->next) {
+        for (pkt = c->out; pkt && vec.count < vec.nalloc; pkt = pkt->next) {
             iov[vec.count].iov_base = pkt->pos;
             iov[vec.count].iov_len = pkt->last - pkt->pos;
             vec.size += pkt->last - pkt->pos;
@@ -780,6 +889,8 @@ ngx_http_xngin_conn_flush(ngx_http_xngin_conn_t *c)
         if (n == NGX_AGAIN) {
             return NGX_AGAIN;
         }
+
+        c->out_bytes -= n;
 
         /* consume n bytes across the pkt queue */
         while (c->out && n > 0) {
@@ -1010,6 +1121,11 @@ ngx_http_xngin_conn_write(ngx_event_t *ev)
             != NGX_OK)
         {
             ngx_http_xngin_conn_close(c);
+            return;
+        }
+        if (c->down || c->pc.connection != nc) {
+            /* conn_send reports OK even when the inline flush closed
+               the conn — nc is freed below this point */
             return;
         }
         /* conn_send flushed already; just ensure watch */
@@ -1304,6 +1420,14 @@ ngx_http_xngin_conn_read(ngx_event_t *ev)
                 ngx_http_xngin_conn_close(c);
                 return;
             }
+            if (c->down || c->pc.connection != nc) {
+                /* a frame handler closed the conn inline (PING->PONG
+                   flush error, verdict->resume flush error) — nc is
+                   freed, its pool and c->ssl gone; touching it here is
+                   a UAF on mTLS (ngx_ssl_recv writes into the dead
+                   pool's SSL*) */
+                return;
+            }
             continue;
         }
 
@@ -1342,6 +1466,17 @@ ngx_http_xngin_conn_close(ngx_http_xngin_conn_t *c)
     c->ssl_ready = 0;
 
     if (c->pc.connection) {
+#if (NGX_SSL)
+        /* ngx_close_connection never frees the SSL* — ngx_ssl_shutdown
+           does — so a hard teardown leaked one SSL* per mTLS conn.
+           close_notify is pointless on a conn already being discarded */
+        if (c->pc.connection->ssl
+            && c->pc.connection->ssl->connection)
+        {
+            SSL_free(c->pc.connection->ssl->connection);
+            c->pc.connection->ssl->connection = NULL;
+        }
+#endif
         if (c->pc.connection->pool) {
             ngx_destroy_pool(c->pc.connection->pool);
             c->pc.connection->pool = NULL;
@@ -1356,6 +1491,8 @@ ngx_http_xngin_conn_close(ngx_http_xngin_conn_t *c)
     }
     c->out = NULL;
     c->out_tail = &c->out;
+    c->out_bytes = 0;
+    c->write_since = 0;
 
     for (i = 0; i < XNAP_PKT_NCLASS; i++) {
         for (pkt = c->free_pkts[i]; pkt; pkt = next) {
@@ -1417,6 +1554,30 @@ ngx_http_xngin_conn_timer(ngx_event_t *ev)
         return;
     }
 
+    if (!c->ready) {
+        /* connect / TLS / AGENT_HELLO deadline expired — without this
+           a conn that connects but never completes hello is pinned
+           open forever */
+        ngx_log_error(NGX_LOG_WARN, ngx_cycle->log, 0,
+                      "xngin: agent %V handshake deadline, closing",
+                      &c->agent->url_text);
+        ngx_http_xngin_conn_close(c);
+        return;
+    }
+
+    /* drain timeout: the agent stopped reading without dying — recycle
+       rather than buffering requests against it forever */
+    if (c->out_bytes > 0
+        && (ngx_msec_t) (ngx_current_msec - c->write_since)
+           > XNAP_DRAIN_TIMEOUT)
+    {
+        ngx_log_error(NGX_LOG_WARN, ngx_cycle->log, 0,
+                      "xngin: agent %V send queue stalled (%uz bytes), "
+                      "closing", &c->agent->url_text, c->out_bytes);
+        ngx_http_xngin_conn_close(c);
+        return;
+    }
+
     if (c->missed_pongs >= XNAP_MAX_PONG_MISSES) {
         ngx_log_error(NGX_LOG_WARN, ngx_cycle->log, 0,
                       "xngin: agent %V missed pongs, closing",
@@ -1434,12 +1595,20 @@ ngx_http_xngin_conn_timer(ngx_event_t *ev)
     c->ping_sent_at = ngx_current_msec;
     c->missed_pongs++;
 
-    if (ngx_http_xngin_conn_send(c, XNAP_FRAME_PING, 0, 0, 0,
-                               payload, p - payload)
+    /* PING goes out at the head of the queue — behind a stalled backlog
+       every keepalive misses and the conn needs 2x ping_interval to
+       recycle */
+    if (ngx_http_xngin_conn_queue_head(c, XNAP_FRAME_PING, 0, 0, 0,
+                                       payload, p - payload)
         != NGX_OK)
     {
         ngx_http_xngin_conn_close(c);
         return;
+    }
+
+    ngx_http_xngin_conn_flush_conn(c);
+    if (c->down) {
+        return;   /* flush killed it */
     }
 
     ngx_add_timer(c->timer, c->agent->group->ping_interval);
@@ -1448,11 +1617,24 @@ ngx_http_xngin_conn_timer(ngx_event_t *ev)
 
 /* ---------- pick a connection ---------- */
 
+/* per-conn send-queue high-water: bytes still owed to the wire.  A
+   slow agent must not grow the queue without bound — above this, pick
+   treats the conn as busy and the fail policy takes over */
+static ngx_inline size_t
+ngx_http_xngin_out_hwm(ngx_http_xngin_conn_t *c)
+{
+    return c->agent->group->send_queue
+           ? c->agent->group->send_queue
+           : 4 * c->max_frame * c->max_streams;
+}
+
+
 /* usable-for-pick test shared by the hash and least-loaded paths */
 static ngx_inline ngx_int_t
 ngx_http_xngin_conn_usable(ngx_http_xngin_conn_t *c, uint32_t caps)
 {
     return c->ready && !c->down && c->nstreams < c->max_streams
+           && c->out_bytes < ngx_http_xngin_out_hwm(c)
            && (c->agent_caps & caps) == caps;
 }
 

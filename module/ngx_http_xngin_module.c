@@ -791,7 +791,10 @@ ngx_http_xngin_agent_conf(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
             } else if (ngx_strncmp(value[i].data, "max_streams=", 12) == 0) {
                 a->max_streams = ngx_atoi(value[i].data + 12,
                                           value[i].len - 12);
-                if (a->max_streams == (ngx_uint_t) NGX_ERROR) {
+                if (a->max_streams == (ngx_uint_t) NGX_ERROR
+                    || a->max_streams == 0
+                    || a->max_streams > XNAP_STREAM_TABLE_CAP)
+                {
                     return "invalid max_streams";
                 }
             } else if (ngx_strcmp(value[i].data, "backup") == 0) {
@@ -864,9 +867,20 @@ ngx_http_xngin_agent_conf(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 
     if (ngx_strcmp(value[0].data, "max_streams") == 0) {
         g->max_streams = ngx_atoi(value[1].data, value[1].len);
-        if (g->max_streams == (ngx_uint_t) NGX_ERROR || g->max_streams == 0) {
+        if (g->max_streams == (ngx_uint_t) NGX_ERROR || g->max_streams == 0
+            || g->max_streams > XNAP_STREAM_TABLE_CAP)
+        {
             return "invalid max_streams";
         }
+        return NGX_CONF_OK;
+    }
+
+    if (ngx_strcmp(value[0].data, "send_queue") == 0) {
+        ssize_t sz = ngx_parse_size(&value[1]);
+        if (sz == NGX_ERROR || sz == 0) {
+            return "invalid send_queue";
+        }
+        g->send_queue = (size_t) sz;
         return NGX_CONF_OK;
     }
 
@@ -1573,6 +1587,9 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
         ctx->cache_status = XNAP_CACHE_BYPASS;
 
         ctx->timer = ngx_pcalloc(r->pool, sizeof(ngx_event_t));
+        if (ctx->timer == NULL) {
+            return NGX_HTTP_INTERNAL_SERVER_ERROR;
+        }
         ctx->timer->handler = ngx_http_xngin_timeout;
         ctx->timer->data = ctx;
         ctx->timer->log = r->connection->log;
@@ -1808,9 +1825,15 @@ ngx_http_xngin_advance(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
         if (rc != NGX_OK) {
             ngx_str_set(&ctx->error, "down");
             ctx->cache_status = XNAP_CACHE_BYPASS;
-            if (ctx->async
-                || ngx_http_xngin_step_fail(lcf, ctx) == XNAP_FAIL_OPEN)
-            {
+            if (ctx->async) {
+                /* shed the notify — every conn is full, down, or over
+                   its send-queue high-water; count it for status */
+                ((ngx_http_xngin_step_t *) lcf->steps->elts)
+                    [ctx->step].group->shed++;
+                ctx->step++;   /* async can't block — move on */
+                continue;
+            }
+            if (ngx_http_xngin_step_fail(lcf, ctx) == XNAP_FAIL_OPEN) {
                 ctx->step++;   /* step can't block — move on */
                 continue;
             }

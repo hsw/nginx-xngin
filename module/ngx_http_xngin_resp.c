@@ -99,6 +99,13 @@ ngx_http_xngin_res_hdr_set_one(ngx_http_request_t *r, ngx_str_t *name,
     ngx_uint_t        i;
     u_char           *low;
 
+    if (ngx_http_xngin_hdr_sane(name, value) != NGX_OK) {
+        ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+                      "xngin: dropping unsafe agent res-hdr-set "
+                      "(name %V)", name);
+        return NGX_ERROR;
+    }
+
     part = &r->headers_out.headers.part;
     h = part->elts;
 
@@ -151,6 +158,7 @@ ngx_http_xngin_res_hdr_set_one(ngx_http_request_t *r, ngx_str_t *name,
     }
     ngx_memcpy(new->value.data, value->data, value->len);
     new->lowcase_key = low;
+    new->next = NULL;
 
 special:
 
@@ -1291,24 +1299,21 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
     while ((rc = ngx_xnap_rbuf_kv(&rb, &name, &v)) == NGX_OK) {
 
         if (name.len == 6 && ngx_memcmp(name.data, "action", 6) == 0) {
-            action.data = ngx_pnalloc(r->pool, v.s.len);
-            ngx_memcpy(action.data, v.s.data, v.s.len);
-            action.len = v.s.len;
+            (void) ngx_http_xngin_pool_copy(r->pool, &action,
+                                            v.s.data, v.s.len);
         }
         else if (name.len == 6 && ngx_memcmp(name.data, "status", 6) == 0) {
             status = (ngx_int_t) v.i;
         }
         else if (name.len == 4 && ngx_memcmp(name.data, "body", 4) == 0) {
-            body.data = ngx_pnalloc(r->pool, v.s.len);
-            ngx_memcpy(body.data, v.s.data, v.s.len);
-            body.len = v.s.len;
+            (void) ngx_http_xngin_pool_copy(r->pool, &body,
+                                            v.s.data, v.s.len);
         }
         else if (name.len == 12
                  && ngx_memcmp(name.data, "content-type", 12) == 0)
         {
-            ctype.data = ngx_pnalloc(r->pool, v.s.len);
-            ngx_memcpy(ctype.data, v.s.data, v.s.len);
-            ctype.len = v.s.len;
+            (void) ngx_http_xngin_pool_copy(r->pool, &ctype,
+                                            v.s.data, v.s.len);
         }
         else if (name.len == 11
                  && ngx_memcmp(name.data, "res-hdr-set", 11) == 0)
@@ -1324,19 +1329,19 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
         else if (name.len == 8
                  && ngx_memcmp(name.data, "res-body", 8) == 0)
         {
-            res_body.data = ngx_pnalloc(r->pool, v.s.len);
-            ngx_memcpy(res_body.data, v.s.data, v.s.len);
-            res_body.len = v.s.len;
+            (void) ngx_http_xngin_pool_copy(r->pool, &res_body,
+                                            v.s.data, v.s.len);
         }
         else if (name.len == 4 && ngx_memcmp(name.data, "vars", 4) == 0) {
             /* response vars land on the parent ctx → $xngin_<name> */
             ngx_http_xngin_parse_vars(r, ctx, v.sub, v.sub_len);
         }
         else if (name.len == 6 && ngx_memcmp(name.data, "reason", 6) == 0) {
-            reason.data = ngx_pnalloc(r->pool, v.s.len);
-            ngx_memcpy(reason.data, v.s.data, v.s.len);
-            reason.len = v.s.len;
-            ctx->reason = reason;
+            if (ngx_http_xngin_pool_copy(r->pool, &reason,
+                                         v.s.data, v.s.len) == NGX_OK)
+            {
+                ctx->reason = reason;
+            }
         }
         else if (name.len == 5 && ngx_memcmp(name.data, "score", 5) == 0) {
             ctx->score = v.i;
@@ -1366,7 +1371,11 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
 
         out = ngx_http_xngin_mem_chain(r, &body);
         if (out == NULL) {
-            return NGX_ERROR;
+            /* per-request alloc failure must not kill the shared agent
+               conn — answer via the fail path and keep parsing */
+            (void) ngx_http_xngin_resp_fail(rctx, "error");
+            ngx_http_xngin_resp_finish(ctx);
+            return NGX_OK;
         }
 
         ctx->res_body_set = 1;   /* release path clears C-L/ETag */
@@ -1416,7 +1425,11 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
     }
 
     if (out == NULL) {
-        return NGX_ERROR;
+        /* same: alloc failure in a per-request verdict must not kill
+           the shared agent conn nor hang the held request */
+        (void) ngx_http_xngin_resp_fail(rctx, "error");
+        ngx_http_xngin_resp_finish(ctx);
+        return NGX_OK;
     }
 
     ngx_http_xngin_resp_release(ctx, out);

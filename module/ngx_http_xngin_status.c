@@ -22,12 +22,12 @@ ngx_http_xngin_status_bound(ngx_http_xngin_main_conf_t *mmcf)
 
     g = mmcf->groups->elts;
     for (i = 0; i < mmcf->groups->nelts; i++) {
-        n += g[i].name.len + 32;
+        n += g[i].name.len + 64;
         a = g[i].agents.elts;
         for (j = 0; j < g[i].agents.nelts; j++) {
-            n += a[j].url_text.len + 64;
+            n += a[j].url_text.len + 96;
             for (c = a[j].conns; c; c = c->next) {
-                n += 160;
+                n += 192;
             }
         }
     }
@@ -107,8 +107,9 @@ ngx_http_xngin_status_handler(ngx_http_request_t *r)
             if (gi++) {
                 *p++ = ',';
             }
-            p = ngx_sprintf(p, "{\"name\":\"%V\",\"agents\":[",
-                          &g[i].name);
+            p = ngx_sprintf(p, "{\"name\":\"%V\",\"shed\":%ui,"
+                               "\"agents\":[",
+                          &g[i].name, g[i].shed);
             a = g[i].agents.elts;
             for (j = 0; j < g[i].agents.nelts; j++) {
                 if (j) {
@@ -123,11 +124,12 @@ ngx_http_xngin_status_handler(ngx_http_request_t *r)
                     p = ngx_sprintf(p,
                         "{\"ready\":%s,\"down\":%s,\"ssl\":%s,"
                         "\"streams\":%ui,\"max_streams\":%ui,"
-                        "\"rtt_ms\":%M,\"missed_pongs\":%ui}",
+                        "\"out_bytes\":%uz,\"rtt_ms\":%M,"
+                        "\"missed_pongs\":%ui}",
                         c->ready ? "true" : "false",
                         c->down ? "true" : "false",
                         c->ssl ? "true" : "false",
-                        c->nstreams, c->max_streams,
+                        c->nstreams, c->max_streams, c->out_bytes,
                         c->last_rtt, c->missed_pongs);
                 }
                 p = ngx_cpymem(p, "]}", sizeof("]}") - 1);

@@ -1329,7 +1329,7 @@ ngx_http_xngin_parse_vars(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
     u_char *data, size_t len)
 {
     ngx_xnap_rbuf_t        rb;
-    ngx_str_t              name;
+    ngx_str_t              name, vn, vv;
     ngx_xnap_val_t         v;
     ngx_http_xngin_var_t  *kv;
 
@@ -1350,18 +1350,56 @@ ngx_http_xngin_parse_vars(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
             }
         }
 
+        if (ngx_http_xngin_pool_copy(r->pool, &vn, name.data, name.len)
+                != NGX_OK
+            || ngx_http_xngin_pool_copy(r->pool, &vv, v.s.data, v.s.len)
+                != NGX_OK)
+        {
+            return;
+        }
+
         kv = ngx_array_push(ctx->vars);
         if (kv == NULL) {
             return;
         }
 
-        kv->name.len = name.len;
-        kv->name.data = ngx_pnalloc(r->pool, name.len);
-        ngx_memcpy(kv->name.data, name.data, name.len);
-        kv->value.len = v.s.len;
-        kv->value.data = ngx_pnalloc(r->pool, v.s.len);
-        ngx_memcpy(kv->value.data, v.s.data, v.s.len);
+        kv->name = vn;
+        kv->value = vv;
     }
+}
+
+
+/* Agent-supplied header sanity: a compromised agent must not smuggle
+   CR/LF/NUL (header or response splitting) or ':' in a name (h2-style
+   pseudo headers) into emitted headers.  name may be NULL when only a
+   value is checked (e.g. deny location/content-type). */
+ngx_int_t
+ngx_http_xngin_hdr_sane(ngx_str_t *name, ngx_str_t *value)
+{
+    ngx_uint_t i;
+
+    if (name) {
+        if (name->len == 0) {
+            return NGX_ERROR;
+        }
+        for (i = 0; i < name->len; i++) {
+            if (name->data[i] == '\r' || name->data[i] == '\n'
+                || name->data[i] == '\0' || name->data[i] == ':')
+            {
+                return NGX_ERROR;
+            }
+        }
+    }
+    if (value) {
+        for (i = 0; i < value->len; i++) {
+            if (value->data[i] == '\r' || value->data[i] == '\n'
+                || value->data[i] == '\0')
+            {
+                return NGX_ERROR;
+            }
+        }
+    }
+    return NGX_OK;
 }
 
 
@@ -1416,6 +1454,13 @@ ngx_http_xngin_hdr_set(ngx_http_request_t *r, ngx_str_t *name,
     ngx_uint_t         i;
     u_char            *low;
 
+    if (ngx_http_xngin_hdr_sane(name, value) != NGX_OK) {
+        ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+                      "xngin: dropping unsafe agent hdr-set "
+                      "(name %V)", name);
+        return NGX_ERROR;
+    }
+
     low = ngx_pnalloc(r->pool, name->len);
     if (low == NULL) {
         return NGX_ERROR;
@@ -1439,6 +1484,9 @@ ngx_http_xngin_hdr_set(ngx_http_request_t *r, ngx_str_t *name,
             && ngx_strncasecmp(h[i].key.data, name->data, name->len) == 0)
         {
             h[i].value.data = ngx_pnalloc(r->pool, value->len);
+            if (h[i].value.data == NULL) {
+                return NGX_ERROR;
+            }
             ngx_memcpy(h[i].value.data, value->data, value->len);
             h[i].value.len = value->len;
             h[i].hash = 1;
@@ -1453,13 +1501,17 @@ ngx_http_xngin_hdr_set(ngx_http_request_t *r, ngx_str_t *name,
 
     ngx_strlow(low, name->data, name->len);
     new->hash = 1;
-    new->key.len = name->len;
-    new->key.data = ngx_pnalloc(r->pool, name->len);
-    ngx_memcpy(new->key.data, name->data, name->len);
-    new->value.len = value->len;
-    new->value.data = ngx_pnalloc(r->pool, value->len);
-    ngx_memcpy(new->value.data, value->data, value->len);
+    if (ngx_http_xngin_pool_copy(r->pool, &new->key,
+                                 name->data, name->len) != NGX_OK
+        || ngx_http_xngin_pool_copy(r->pool, &new->value,
+                                    value->data, value->len) != NGX_OK)
+    {
+        new->hash = 0;   /* half-filled entry must be skipped */
+        new->key.len = 0;
+        return NGX_ERROR;
+    }
     new->lowcase_key = low;
+    new->next = NULL;
 
     return NGX_OK;
 }
@@ -1500,7 +1552,7 @@ ngx_http_xngin_parse_res_hdr_set(ngx_http_request_t *r,
     ngx_http_xngin_ctx_t *ctx, u_char *data, size_t len)
 {
     ngx_xnap_rbuf_t        rb;
-    ngx_str_t              name;
+    ngx_str_t              name, vn, vv;
     ngx_xnap_val_t         v;
     ngx_http_xngin_var_t  *kv;
 
@@ -1511,6 +1563,14 @@ ngx_http_xngin_parse_res_hdr_set(ngx_http_request_t *r,
     while (ngx_xnap_rbuf_kv(&rb, &name, &v) == NGX_OK) {
         if (v.type != XNAP_VT_STR) {
             continue;
+        }
+
+        if (ngx_http_xngin_pool_copy(r->pool, &vn, name.data, name.len)
+                != NGX_OK
+            || ngx_http_xngin_pool_copy(r->pool, &vv, v.s.data, v.s.len)
+                != NGX_OK)
+        {
+            return;
         }
 
         if (ctx->res_hdr_set == NULL) {
@@ -1526,12 +1586,8 @@ ngx_http_xngin_parse_res_hdr_set(ngx_http_request_t *r,
             return;
         }
 
-        kv->name.len = name.len;
-        kv->name.data = ngx_pnalloc(r->pool, name.len);
-        ngx_memcpy(kv->name.data, name.data, name.len);
-        kv->value.len = v.s.len;
-        kv->value.data = ngx_pnalloc(r->pool, v.s.len);
-        ngx_memcpy(kv->value.data, v.s.data, v.s.len);
+        kv->name = vn;
+        kv->value = vv;
     }
 }
 
@@ -1566,9 +1622,12 @@ ngx_http_xngin_parse_res_hdr_unset(ngx_http_request_t *r,
             return;
         }
 
-        name->len = s.len;
-        name->data = ngx_pnalloc(r->pool, s.len);
-        ngx_memcpy(name->data, s.data, s.len);
+        if (ngx_http_xngin_pool_copy(r->pool, name, s.data, s.len)
+            != NGX_OK)
+        {
+            ctx->res_hdr_unset->nelts--;
+            return;
+        }
     }
 }
 
@@ -1705,32 +1764,33 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
     while ((rc = ngx_xnap_rbuf_kv(&rb, &name, &v)) == NGX_OK) {
 
         if (name.len == 6 && ngx_memcmp(name.data, "action", 6) == 0) {
-            action.data = ngx_pnalloc(r->pool, v.s.len);
-            ngx_memcpy(action.data, v.s.data, v.s.len);
-            action.len = v.s.len;
+            (void) ngx_http_xngin_pool_copy(r->pool, &action,
+                                            v.s.data, v.s.len);
         }
         else if (name.len == 6 && ngx_memcmp(name.data, "status", 6) == 0) {
             status = (ngx_int_t) v.i;
         }
         else if (name.len == 4 && ngx_memcmp(name.data, "body", 4) == 0) {
-            ctx->deny_body.data = ngx_pnalloc(r->pool, v.s.len);
-            ngx_memcpy(ctx->deny_body.data, v.s.data, v.s.len);
-            ctx->deny_body.len = v.s.len;
+            (void) ngx_http_xngin_pool_copy(r->pool, &ctx->deny_body,
+                                            v.s.data, v.s.len);
         }
         else if (name.len == 12
                  && ngx_memcmp(name.data, "content-type", 12) == 0)
         {
-            ctx->deny_ctype.data = ngx_pnalloc(r->pool, v.s.len);
-            ngx_memcpy(ctx->deny_ctype.data, v.s.data, v.s.len);
-            ctx->deny_ctype.len = v.s.len;
+            if (ngx_http_xngin_hdr_sane(NULL, &v.s) == NGX_OK) {
+                (void) ngx_http_xngin_pool_copy(r->pool, &ctx->deny_ctype,
+                                                v.s.data, v.s.len);
+            }
         }
         else if (name.len == 8
                  && ngx_memcmp(name.data, "location", 8) == 0)
         {
-            location.data = ngx_pnalloc(r->pool, v.s.len);
-            ngx_memcpy(location.data, v.s.data, v.s.len);
-            location.len = v.s.len;
-            mutable = 1;
+            if (ngx_http_xngin_hdr_sane(NULL, &v.s) == NGX_OK
+                && ngx_http_xngin_pool_copy(r->pool, &location,
+                                            v.s.data, v.s.len) == NGX_OK)
+            {
+                mutable = 1;
+            }
         }
         else if (name.len == 7
                  && ngx_memcmp(name.data, "hdr-set", 7) == 0)
@@ -1747,11 +1807,12 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
         else if (name.len == 8
                  && ngx_memcmp(name.data, "req-body", 8) == 0)
         {
-            ctx->req_body.data = ngx_pnalloc(r->pool, v.s.len);
-            ngx_memcpy(ctx->req_body.data, v.s.data, v.s.len);
-            ctx->req_body.len = v.s.len;
-            ctx->req_body_set = 1;
-            mutable = 1;
+            if (ngx_http_xngin_pool_copy(r->pool, &ctx->req_body,
+                                         v.s.data, v.s.len) == NGX_OK)
+            {
+                ctx->req_body_set = 1;
+                mutable = 1;
+            }
         }
         else if (name.len == 11
                  && ngx_memcmp(name.data, "res-hdr-set", 11) == 0)
@@ -1766,11 +1827,12 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
         else if (name.len == 8
                  && ngx_memcmp(name.data, "res-body", 8) == 0)
         {
-            ctx->res_body.data = ngx_pnalloc(r->pool, v.s.len);
-            ngx_memcpy(ctx->res_body.data, v.s.data, v.s.len);
-            ctx->res_body.len = v.s.len;
-            ctx->res_body_set = 1;
-            mutable = 1;
+            if (ngx_http_xngin_pool_copy(r->pool, &ctx->res_body,
+                                         v.s.data, v.s.len) == NGX_OK)
+            {
+                ctx->res_body_set = 1;
+                mutable = 1;
+            }
         }
         else if (name.len == 4 && ngx_memcmp(name.data, "vars", 4) == 0) {
             ngx_http_xngin_parse_vars(r, ctx, v.sub, v.sub_len);
@@ -1787,9 +1849,8 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
             /* accepted for forward-compat; engine key is authoritative */
         }
         else if (name.len == 6 && ngx_memcmp(name.data, "reason", 6) == 0) {
-            ctx->reason.data = ngx_pnalloc(r->pool, v.s.len);
-            ngx_memcpy(ctx->reason.data, v.s.data, v.s.len);
-            ctx->reason.len = v.s.len;
+            (void) ngx_http_xngin_pool_copy(r->pool, &ctx->reason,
+                                            v.s.data, v.s.len);
         }
         else if (name.len == 5 && ngx_memcmp(name.data, "score", 5) == 0) {
             ctx->score = v.i;
@@ -1885,18 +1946,23 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
         return NGX_OK;
     }
 
-    if (action.len == 8 && ngx_memcmp(action.data, "redirect", 8) == 0) {
+    if (action.len == 8 && ngx_memcmp(action.data, "redirect", 8) == 0
+        && location.len)
+    {
         ngx_table_elt_t  *loch;
 
         loch = ngx_list_push(&r->headers_out.headers);
         if (loch == NULL) {
+            /* per-request alloc failure must not kill the shared agent
+               conn — NGX_OK here, the request got its 500 */
             ngx_http_xngin_resume(r, NGX_HTTP_INTERNAL_SERVER_ERROR);
-            return NGX_ERROR;
+            return NGX_OK;
         }
 
         loch->hash = 1;
         ngx_str_set(&loch->key, "Location");
         loch->value = location;
+        loch->next = NULL;
         r->headers_out.location = loch;
 
         if (status != NGX_HTTP_MOVED_PERMANENTLY

@@ -78,6 +78,8 @@
 
 /* mTLS handshake bound for agent conns (SSL is client-side here) */
 #define XNAP_SSL_HANDSHAKE_TIMEOUT  10000
+#define XNAP_CONNECT_TIMEOUT        10000
+#define XNAP_DRAIN_TIMEOUT          30000
 
 /* our bit in r->buffered (0x01/0x02/0x04 are SSI/SUB/COPY, 0x10+ lowlevel) */
 #define NGX_HTTP_XNGIN_BUFFERED 0x08
@@ -179,6 +181,8 @@ typedef struct ngx_xnap_pkt_s {
     struct ngx_xnap_pkt_s *next;
     u_char                *pos;
     u_char                *last;
+    u_char                *frame;    /* frame start — pos != frame means
+                                        the head pkt is mid-write */
     size_t                 cap;      /* bytes allocated in data[] */
     ngx_pool_t            *owner;    /* non-NULL: pos..last is borrowed
                                         memory owned by this pool and
@@ -210,6 +214,8 @@ struct ngx_http_xngin_conn_s {
 
     ngx_xnap_pkt_t         *out;
     ngx_xnap_pkt_t        **out_tail;
+    size_t                  out_bytes;   /* bytes still owed to the wire */
+    ngx_msec_t              write_since; /* out went empty->non-empty */
     ngx_xnap_pkt_t         *free_pkts[XNAP_PKT_NCLASS];
     ngx_uint_t              nfree_pkts[XNAP_PKT_NCLASS];
 
@@ -263,6 +269,10 @@ struct ngx_http_xngin_group_s {
     ngx_uint_t               keepalive;
     ngx_msec_t               ping_interval;
     ngx_uint_t               max_streams;
+    size_t                   send_queue;  /* per-conn out_bytes high-water
+                                             (0 = 4*max_frame*max_streams) */
+    ngx_uint_t               shed;        /* async notifies dropped at the
+                                             high-water mark */
 
     ngx_http_complex_value_t *balance_cv; /* hash pick expr (NULL: least-
                                              loaded pick) */
@@ -503,6 +513,12 @@ ngx_int_t   ngx_http_xngin_conn_queue(ngx_http_xngin_conn_t *c, u_char type,
                 uint32_t flags, uint64_t sid, uint64_t fid,
                 u_char *payload, size_t len);
 
+/* head-of-queue variant for conn-scoped control frames (PING): inserted
+   behind any partially-written head pkt, never inside a frame */
+ngx_int_t   ngx_http_xngin_conn_queue_head(ngx_http_xngin_conn_t *c,
+                u_char type, uint32_t flags, uint64_t sid, uint64_t fid,
+                u_char *payload, size_t len);
+
 /* zero-copy variant: payload is borrowed memory owned by `owner` (a
    request pool); queued pkts are materialized into owned copies by
    conn_materialize() before that pool can die */
@@ -574,6 +590,7 @@ void        ngx_http_xngin_parse_res_hdr_set(ngx_http_request_t *r,
 void        ngx_http_xngin_parse_res_hdr_unset(ngx_http_request_t *r,
                 ngx_http_xngin_ctx_t *ctx, u_char *data, size_t len,
                 uint64_t count);
+ngx_int_t   ngx_http_xngin_hdr_sane(ngx_str_t *name, ngx_str_t *value);
 
 /* ---------- response layer ---------- */
 
@@ -670,6 +687,22 @@ ngx_http_xngin_now_us(void)
     struct timeval tv;
     ngx_gettimeofday(&tv);
     return (int64_t) tv.tv_sec * 1000000 + tv.tv_usec;
+}
+
+/* pool-alloc + copy into an ngx_str_t; len=0 + NGX_ERROR on OOM —
+   verdict parsers must never memcpy into an unchecked ngx_pnalloc */
+static ngx_inline ngx_int_t
+ngx_http_xngin_pool_copy(ngx_pool_t *pool, ngx_str_t *dst,
+    u_char *src, size_t len)
+{
+    dst->data = ngx_pnalloc(pool, len);
+    if (dst->data == NULL) {
+        dst->len = 0;
+        return NGX_ERROR;
+    }
+    ngx_memcpy(dst->data, src, len);
+    dst->len = len;
+    return NGX_OK;
 }
 
 /* QUIC varint: 2-bit length prefix; (uint64_t)-1 on truncation */
