@@ -2913,10 +2913,12 @@ def test_h2fp_cleartext(stack):
 def test_h2fp_priority_cap(stack):
     """PRIORITY text is bound-checked per entry: 22 short + 1 longer
     entry fill pri[] to exactly 232 bytes; a following max-size entry
-    (sid=dep=2147483647 -> 27 chars + comma) must be dropped, not
-    written 4 bytes past pri[256] into pri_len."""
+    (sid=2147483645 dep=2147483647 -> 27 chars + comma) must be dropped,
+    not written 4 bytes past pri[256] into pri_len.  (sid != dep on
+    purpose: self-dependency is an h2 protocol error — nginx <=1.30.x
+    kills the conn before HEADERS; >=1.31 ignores PRIORITY entirely)"""
     prios = [(5, True, 0, 200)] * 22 + [(5555, True, 0, 200)]
-    big = (2147483647, True, 2147483647, 256)
+    big = (2147483645, True, 2147483647, 256)
     s = stack(agents_rules=[ALLOW],
               srv_extra="xngin_h2_inspect on; http2 on;").start()
     sock = h2.connect("127.0.0.1", s.listen_port, use_ssl=False)

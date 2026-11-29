@@ -1465,8 +1465,10 @@ static ngx_http_xngin_hdr_slot_t ngx_http_xngin_hdr_in_slots[] = {
 #endif
     { ngx_string("authorization"),
       offsetof(ngx_http_headers_in_t, authorization) },
+#if (nginx_version >= 1029007)
     { ngx_string("proxy-authorization"),
       offsetof(ngx_http_headers_in_t, proxy_authorization) },
+#endif
     { ngx_string("keep-alive"),
       offsetof(ngx_http_headers_in_t, keep_alive) },
 #if (NGX_HTTP_X_FORWARDED_FOR)
@@ -1692,7 +1694,9 @@ ngx_http_xngin_hdr_set(ngx_http_request_t *r, ngx_str_t *name,
     new->hash = ngx_hash_key_lc(low, name->len);
     new->lowcase_key = low;
     new->next = NULL;
+#if (nginx_version >= 1029008)
     r->headers_in.count++;
+#endif
 
     ngx_http_xngin_hdr_in_sync(r, name, NULL, new);
 
@@ -1736,9 +1740,11 @@ ngx_http_xngin_hdr_unset(ngx_http_request_t *r, ngx_str_t *name)
             ngx_http_xngin_hdr_in_sync(r, name, &h[i], NULL);
             h[i].hash = 0;
             h[i].key.len = 0;
+#if (nginx_version >= 1029008)
             if (r->headers_in.count) {
                 r->headers_in.count--;
             }
+#endif
         }
     }
 }

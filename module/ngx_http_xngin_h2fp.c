@@ -136,7 +136,9 @@ static void     ngx_http_xngin_ls_handler(ngx_connection_t *c);
 static ngx_uint_t ngx_http_xngin_syn_eligible(ngx_listening_t *ls);
 static void     ngx_http_xngin_syn_read(ngx_connection_t *c);
 #endif
+#if (NGX_SSL)
 static void     ngx_http_xngin_ssl_wrap(ngx_connection_t *c);
+#endif
 static ngx_http_xngin_h2fp_t *ngx_http_xngin_h2fp_new(ngx_connection_t *c,
                     ngx_uint_t proto);
 static void     ngx_http_xngin_h2fp_ord(ngx_http_xngin_h2fp_t *f, u_char ch);
@@ -247,6 +249,8 @@ ngx_http_xngin_h2fp_attach(ngx_connection_t *c)
 }
 
 
+#if (NGX_SSL)
+
 /* ClientHello cb marked hello->h2fp; the Finished inbound handshake
    msg is the earliest point where c->ssl->handler is already assigned
    (nginx sets it after the first SSL_do_handshake) — swap it so we
@@ -296,6 +300,15 @@ ngx_http_xngin_ssl_wrap(ngx_connection_t *c)
         handler(c);
     }
 }
+
+#else  /* !(NGX_SSL) */
+
+void
+ngx_http_xngin_h2fp_ssl_hook(ngx_connection_t *c)
+{
+}
+
+#endif /* NGX_SSL */
 
 
 static ssize_t
@@ -1302,9 +1315,13 @@ ngx_http_xngin_h2fp_init(ngx_cycle_t *cycle)
                 if (xscf && xscf->tcp_inspect) {
                     wsyn = 1;
                 }
+#if (NGX_HTTP_SSL)
                 if (!addr6[a].conf.ssl) {
                     clr = 1;
                 }
+#else
+                clr = 1;
+#endif
             }
         } else
 #endif
@@ -1319,9 +1336,13 @@ ngx_http_xngin_h2fp_init(ngx_cycle_t *cycle)
                 if (xscf && xscf->tcp_inspect) {
                     wsyn = 1;
                 }
+#if (NGX_HTTP_SSL)
                 if (!addr[a].conf.ssl) {
                     clr = 1;
                 }
+#else
+                clr = 1;
+#endif
             }
         }
 

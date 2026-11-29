@@ -50,6 +50,13 @@ xngin_ban_zone bans:1m;         # shm zone for CONTROL-pushed bans;
 | `xngin_internal on\|off` | on | `off` skips xngin on subrequests and internal redirects (`r->internal`) — prevents double-counting rate-limit decisions on `error_page`/`try_files` hops |
 | `xngin_status` | — | takes no arguments — installs a JSON status content handler on its location (worker, group, conn, and verdict-cache counters). Usage: `location = /xngin-status { xngin_status; }` |
 
+**`proxy_request_buffering` interaction**: when `xngin_body_inspect` is
+on, the engine performs its own buffered body read (the agent verdict
+must precede upstream delivery, so upstream streaming can't start
+early). `proxy_request_buffering off` therefore doesn't avoid the
+capture buffer on inspected locations — it only takes effect for
+uninspected requests, or after an `allow` releases the body upstream.
+
 ## Agent group directives
 
 | directive | default | notes |
@@ -79,6 +86,7 @@ Requires nginx built `--with-http_ssl_module` and OpenSSL >= 1.1.1.
 |---|---|---|
 | `xngin_tls_inspect on\|off` | off | capture the ClientHello on this server's SSL_CTX: raw bytes and a computed JA4 are stored per connection and forwarded in the NOTIFY (`ch-raw`, `ja4`). Set on the **default server** of each `listen` — the callback runs before SNI switching |
 | `xngin_h2_inspect on\|off` | off | capture the HTTP/2 connection fingerprint (`h2-fp`, Akamai format: SETTINGS pairs, connection WINDOW_UPDATE, PRIORITY frames, pseudo-header order) and the HTTP/3 fingerprint (`h3-fp`: control-stream SETTINGS + pseudo-header order) by teeing connection bytes. Independent of `xngin_tls_inspect`; covers TLS (h2 via ALPN), cleartext h2c prior-knowledge, and QUIC listeners. Set on the **default server** of each `listen` |
+| `xngin_tcp_inspect on\|off` | off | Linux only: sets `TCP_SAVE_SYN` on the listener and reads `TCP_SAVED_SYN` per accepted connection — emits the client's TCP-stack fingerprint `ja4t` (`$xngin_ja4t`, NOTIFY `ja4t`) and the SYN-TTL-derived half of `ja4l`. One server's flag covers every server sharing the `listen` address. Independent of `xngin_tls_inspect` (works on cleartext too) |
 | `xngin_tls_deny <ja4>` | — | repeatable; aborts the TLS handshake (`illegal_parameter` alert) when the computed JA4 matches. Local/synchronous — no agent round-trip |
 
 ## Variables
@@ -95,6 +103,8 @@ Requires nginx built `--with-http_ssl_module` and OpenSSL >= 1.1.1.
 | `$xngin_agent_us` | rtt minus attributed recv time ≈ agent-side wait (agent CPU + propagation + wakeup), microseconds |
 | `$xngin_cache` | hit / miss / bypass / disabled |
 | `$xngin_ja4` | JA4 fingerprint of the ClientHello, when `xngin_tls_inspect` is on |
+| `$xngin_ja4t` | JA4T TCP-stack fingerprint from the saved SYN, when `xngin_tcp_inspect` is on (Linux) |
+| `$xngin_ja4l` | JA4L latency/TTL measurement, when `xngin_tls_inspect` (TLS CH→Finished span) and/or `xngin_tcp_inspect` (SYN TTL) contributed |
 | `$xngin_h2fp` | HTTP/2 connection fingerprint (Akamai format), when `xngin_h2_inspect` captured it |
 | `$xngin_h3fp` | HTTP/3 fingerprint, when `xngin_h2_inspect` captured it |
 | `$xngin_agent` | agent URL that served the last decision (failover-visible in access log) |

@@ -45,7 +45,7 @@ except OSError:
     HAVE_CURL_H3 = False
 
 NGINX_CONF = """\
-load_module {module_so};
+{load_module}
 error_log {root}/logs/error.log {loglevel};
 pid {root}/nginx.pid;
 worker_processes 1;
@@ -219,7 +219,9 @@ class Stack:
                  agent_tls=True, client_cert=True, wrong_ca=False,
                  loc_blocks="", server_hosts=None, server_suffix=None,
                  group_extra="", extra_groups=None,
-                 loc_group="xngin_group waf;", server_blocks=None):
+                 loc_group="xngin_group waf;", server_blocks=None,
+                 module_so=None):
+        self.module_so = MODULE_SO if module_so is None else module_so
         if sub:
             root = os.path.join(root, sub)
         self.root = root
@@ -311,7 +313,9 @@ class Stack:
 {main_extra}"""
         with open(self.conf, "w") as f:
             f.write(NGINX_CONF.format(
-                module_so=MODULE_SO, root=root, loglevel=loglevel,
+                load_module=("load_module %s;" % self.module_so
+                             if self.module_so else ""),
+                root=root, loglevel=loglevel,
                 backend_port=self.backend_port,
                 listen_port=self.listen_port, listen_opts=listen_opts,
                 srv_extra=srv_extra,

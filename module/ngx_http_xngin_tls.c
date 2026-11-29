@@ -1,6 +1,9 @@
 #include "ngx_http_xngin_module.h"
 
-#if (NGX_SSL) && defined(SSL_CLIENT_HELLO_SUCCESS)
+/* NGX_HTTP_SSL (not just NGX_SSL): a stream_ssl/mail_ssl-only build has
+   OpenSSL and ngx_ssl_t but no ngx_http_ssl_module — referencing its
+   ctx_index below would dlopen-fail the .so */
+#if (NGX_HTTP_SSL) && defined(SSL_CLIENT_HELLO_SUCCESS)
 
 #include <ngx_event_openssl.h>
 #include <ngx_http_ssl_module.h>
@@ -1051,8 +1054,13 @@ ngx_http_xngin_tls_pick(ngx_connection_t *c, ngx_array_t *servers,
 
         /* validate + lowercase exactly like ngx_http_ssl_servername
            does before its own virtual-server match */
+#if (nginx_version >= 1029004)
         if (ngx_http_validate_host(&host, NULL, c->pool, 1) == NGX_OK
             && host.len != 0)
+#else
+        if (ngx_http_validate_host(&host, c->pool, 1) == NGX_OK
+            && host.len != 0)
+#endif
         {
             cscf = ngx_http_xngin_find_vserver(c, &host);
             if (cscf) {
@@ -1306,9 +1314,11 @@ ngx_http_xngin_tls_collect_one(ngx_conf_t *cf, ngx_array_t *groups,
         ngx_http_xngin_tls_collect_one(cf, groups, *clcfp);
     }
 #endif
+#if (nginx_version >= 1031005)
     for (clcfp = clcf->predicate_locations; clcfp && *clcfp; clcfp++) {
         ngx_http_xngin_tls_collect_one(cf, groups, *clcfp);
     }
+#endif
 }
 
 
@@ -1332,9 +1342,11 @@ ngx_http_xngin_tls_collect_server(ngx_conf_t *cf, ngx_array_t *groups,
         ngx_http_xngin_tls_collect_one(cf, groups, *clcfp);
     }
 #endif
+#if (nginx_version >= 1031005)
     for (clcfp = pclcf->predicate_locations; clcfp && *clcfp; clcfp++) {
         ngx_http_xngin_tls_collect_one(cf, groups, *clcfp);
     }
+#endif
     for (clcfp = cscf->named_locations; clcfp && *clcfp; clcfp++) {
         ngx_http_xngin_tls_collect_one(cf, groups, *clcfp);
     }
@@ -1527,12 +1539,49 @@ raw_cb:
     return NGX_OK;
 }
 
-#else /* !(NGX_SSL && SSL_CLIENT_HELLO_SUCCESS) */
+#else /* !(NGX_HTTP_SSL && SSL_CLIENT_HELLO_SUCCESS) */
 
 
 ngx_int_t
 ngx_http_xngin_tls_init(ngx_conf_t *cf)
 {
+    /* xngin_tls_inspect / xngin_tls_deny still parse under this stub —
+       warn once instead of silently dead directives.  Lands here when
+       nginx lacks --with-http_ssl_module, the TLS lib is OpenSSL <
+       1.1.1, or the stack is BoringSSL/AWS-LC/LibreSSL (no
+       SSL_CTX_set_client_hello_cb — JA4/JA4L capture and tls_deny are
+       disabled there) */
+    ngx_http_core_main_conf_t  *cmcf;
+    ngx_http_core_srv_conf_t  **cscfp;
+    ngx_http_xngin_srv_conf_t  *xscf;
+    ngx_uint_t                  s;
+
+    cmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_core_module);
+    cscfp = cmcf->servers.elts;
+
+    for (s = 0; s < cmcf->servers.nelts; s++) {
+        xscf = cscfp[s]->ctx->srv_conf[ngx_http_xngin_module.ctx_index];
+        if (xscf == NULL) {
+            continue;
+        }
+        if (xscf->tls_inspect == 1 || xscf->tls_deny != NULL) {
+            ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
+                               "xngin: TLS fingerprinting directives "
+                               "configured but "
+#if (NGX_HTTP_SSL)
+                               "the TLS library lacks "
+                               "SSL_CTX_set_client_hello_cb (BoringSSL/"
+                               "AWS-LC/LibreSSL or OpenSSL < 1.1.1) — "
+#else
+                               "nginx was built without "
+                               "--with-http_ssl_module — "
+#endif
+                               "JA4/JA4L capture and xngin_tls_deny "
+                               "are disabled");
+            break;
+        }
+    }
+
     return NGX_OK;
 }
 
@@ -1544,4 +1593,4 @@ ngx_http_xngin_tls_hello(ngx_connection_t *c)
 }
 
 
-#endif /* NGX_SSL && SSL_CLIENT_HELLO_SUCCESS */
+#endif /* NGX_HTTP_SSL && SSL_CLIENT_HELLO_SUCCESS */

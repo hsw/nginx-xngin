@@ -55,7 +55,8 @@ GET / ──► nginx ──NOTIFY──► agent ──VERDICT──► allow �
 - **Optional mTLS to agents**: `ssl on` in the agent group — engine
   verifies agent certs and can present its own for mutual auth; FIPS-
   capable stacks on every SDK (OpenSSL FIPS / boringcrypto / aws-lc-rs)
-- **No C dependencies**: pure nginx APIs
+- **Tiny dependency footprint**: zlib + libbrotlidec (response-body
+  inflate for inspection); everything else is pure nginx APIs
 
 ## Prior art
 
@@ -100,6 +101,10 @@ zero-dependency codec.
 ## Quick start
 
 ```sh
+# deps: zlib + libbrotlidec dev packages
+#   macOS: brew install brotli   Debian/Ubuntu: apt-get install zlib1g-dev libbrotli-dev
+#   custom brotli prefix: BROTLI_INC=<dir>/include BROTLI_LIB="-L<dir>/lib" ./configure ...
+
 # build module against nginx source
 ./configure --add-dynamic-module=$PWD/module && make modules
 

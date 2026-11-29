@@ -12,6 +12,8 @@
 
 #include "ngx_http_xngin_module.h"
 
+#if (NGX_SSL)
+
 #include <openssl/evp.h>
 #include <ctype.h>
 
@@ -429,3 +431,15 @@ ngx_http_xngin_ja4h(ngx_http_request_t *r, ngx_str_t *fp, ngx_str_t *raw)
 
     return NGX_OK;
 }
+
+#else  /* !(NGX_SSL) */
+
+/* no OpenSSL in this build: JA4H is disabled, the ja4h/ja4h-raw NOTIFY
+   fields are simply absent (emit guards on ja4h.len) */
+ngx_int_t
+ngx_http_xngin_ja4h(ngx_http_request_t *r, ngx_str_t *fp, ngx_str_t *raw)
+{
+    return NGX_DECLINED;
+}
+
+#endif /* NGX_SSL */

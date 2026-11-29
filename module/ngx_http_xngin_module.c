@@ -949,7 +949,8 @@ ngx_http_xngin_group_arg(ngx_conf_t *cf, ngx_str_t *field, ngx_uint_t ispath)
 static char *
 ngx_http_xngin_group_ssl(ngx_conf_t *cf, ngx_http_xngin_group_t *g)
 {
-    ngx_ssl_t *ssl;
+    ngx_ssl_t           *ssl;
+    ngx_pool_cleanup_t  *cln;
 
     if (!g->ssl_on) {
         if (g->ssl_cert.len || g->ssl_key.len || g->ssl_trusted.len
@@ -997,6 +998,14 @@ ngx_http_xngin_group_ssl(ngx_conf_t *cf, ngx_http_xngin_group_t *g)
 
     /* client mode: handshake must fail on an unverifiable agent cert */
     SSL_CTX_set_verify(ssl->ctx, SSL_VERIFY_PEER, NULL);
+
+    /* free the OpenSSL heap ctx with the config pool (reload cycle) */
+    cln = ngx_pool_cleanup_add(cf->pool, 0);
+    if (cln == NULL) {
+        return NGX_CONF_ERROR;
+    }
+    cln->handler = ngx_ssl_cleanup_ctx;
+    cln->data = ssl;
 
     g->ssl = ssl;
     return NGX_CONF_OK;
