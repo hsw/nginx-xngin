@@ -336,6 +336,11 @@ ngx_http_xngin_build_notify(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
         if (fp && fp->len) {
             ngx_xnap_wbuf_kv_str(wb, "h3-fp", fp->data, fp->len);
         }
+
+        fp = ngx_http_xngin_ja4t_get(r->connection);
+        if (fp && fp->len) {
+            ngx_xnap_wbuf_kv_str(wb, "ja4t", fp->data, fp->len);
+        }
     }
 
     /* JA4H: per-request HTTP fingerprint, always computed — it is the
@@ -555,7 +560,9 @@ ngx_http_xngin_notify_bound(ngx_http_request_t *r)
     }
 #endif
 
-    bound += 1024;   /* h2-fp / h3-fp strings */
+    bound += 1024;   /* h2-fp / h3-fp / ja4t strings + ja4h fixed part;
+                        ja4h-raw names/cookies re-count the header bytes
+                        already added above */
 
     return bound;
 }

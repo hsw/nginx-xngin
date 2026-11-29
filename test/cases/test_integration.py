@@ -1926,6 +1926,38 @@ def test_ja4h_h2(stack):
     assert want[4] == "c" and want[5] == "n"   # cookie yes, referer no
 
 
+# ---- JA4T (client TCP-stack fingerprint; Linux TCP_SAVE_SYN) ----
+
+requires_ja4t = pytest.mark.skipif(
+    not stacklib.HAVE_JA4T, reason="TCP_SAVE_SYN is Linux-only")
+
+
+@requires_ja4t
+def test_ja4t(stack):
+    """xngin_tcp_inspect captures the client's SYN -> ja4t in notify."""
+    s = stack(agents_rules=[ALLOW],
+              srv_extra="xngin_tcp_inspect on;").start()
+    st, _, _ = s.request("/")
+    assert st == 200
+    n = _last_notify(s.agents[0])
+    jt = n.get("ja4t")
+    assert jt and re.match(r"^\d+_[0-9-]+_\d+_\d+$", jt)
+    kinds = jt.split("_")[1].split("-")
+    assert "2" in kinds                # MSS option is always sent
+    h = (s.agents[0].stats() or {}).get("hello") or {}
+    assert h.get("ja4t") == jt
+
+
+@requires_ja4t
+def test_ja4t_off(stack):
+    """without xngin_tcp_inspect there is no ja4t field."""
+    s = stack(agents_rules=[ALLOW]).start()
+    st, _, _ = s.request("/")
+    assert st == 200
+    n = _last_notify(s.agents[0])
+    assert "ja4t" not in n
+
+
 @requires_h3
 def test_h3fp_quic(stack):
     """QUIC listener: h3 stream tee yields h3-fp; the hello carries a

@@ -15,6 +15,7 @@ if test -n "$ngx_module_link"; then
                     $ngx_addon_dir/ngx_http_xngin_inflate.c \
                     $ngx_addon_dir/ngx_http_xngin_h2fp.c \
                     $ngx_addon_dir/ngx_http_xngin_ja4h.c \
+                    $ngx_addon_dir/ngx_http_xngin_ja4t.c \
                     $ngx_addon_dir/ngx_http_xngin_status.c"
     ngx_module_deps="$ngx_addon_dir/ngx_http_xngin_module.h"
     . auto/module
@@ -32,6 +33,7 @@ else
         $ngx_addon_dir/ngx_http_xngin_inflate.c \
         $ngx_addon_dir/ngx_http_xngin_h2fp.c \
         $ngx_addon_dir/ngx_http_xngin_ja4h.c \
+        $ngx_addon_dir/ngx_http_xngin_ja4t.c \
         $ngx_addon_dir/ngx_http_xngin_status.c"
     CORE_LIBS="$CORE_LIBS -lz -lbrotlidec"
     NGX_ADDON_DEPS="$NGX_ADDON_DEPS \

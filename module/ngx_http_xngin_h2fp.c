@@ -23,6 +23,20 @@
 #include <ngx_event_quic.h>
 #endif
 
+#if (NGX_LINUX)
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+
+/* stock nginx has no autoconf probe for these (FoxIO's lives in their
+   core patch) — the numbers are kernel ABI since 2.6.x */
+#ifndef TCP_SAVE_SYN
+#define TCP_SAVE_SYN    27
+#endif
+#ifndef TCP_SAVED_SYN
+#define TCP_SAVED_SYN   28
+#endif
+#endif
+
 
 #define XNAP_FP_CAP      8192   /* buffered cleartext per conn */
 #define XNAP_FP_H3_CAP   2048   /* per h3 stream: SETTINGS / first HEADERS
@@ -81,12 +95,15 @@ struct ngx_http_xngin_h2fp_s {
     unsigned                  trunc:1;  /* h3 HEADERS larger than buf */
 
     ngx_str_t                 fp;       /* result */
+    ngx_str_t                 ja4t;     /* JA4T from the conn's SYN */
 };
 
 
 typedef struct {
     ngx_listening_t          *ls;
     void                    (*handler)(ngx_connection_t *c);
+    unsigned                  tee:1;    /* wrap conns for the h2/h3 tee */
+    unsigned                  syn:1;    /* conn SYNs are being saved */
 } ngx_http_xngin_ls_wrap_t;
 
 
@@ -106,6 +123,10 @@ static void     ngx_http_xngin_h3_stream(ngx_connection_t *c,
 static void     ngx_http_xngin_qpack(ngx_http_xngin_h2fp_t *agg, u_char *p,
                     u_char *end);
 static void     ngx_http_xngin_ls_handler(ngx_connection_t *c);
+#if (NGX_LINUX)
+static ngx_uint_t ngx_http_xngin_syn_eligible(ngx_listening_t *ls);
+static void     ngx_http_xngin_syn_read(ngx_connection_t *c);
+#endif
 static void     ngx_http_xngin_ssl_wrap(ngx_connection_t *c);
 static ngx_http_xngin_h2fp_t *ngx_http_xngin_h2fp_new(ngx_connection_t *c,
                     ngx_uint_t proto);
@@ -1030,14 +1051,15 @@ static void
 ngx_http_xngin_ls_handler(ngx_connection_t *c)
 {
     ngx_uint_t                 i;
-    ngx_http_xngin_ls_wrap_t  *w;
+    ngx_http_xngin_ls_wrap_t  *w = NULL, *elts;
     void                     (*handler)(ngx_connection_t *c) = NULL;
 
     if (ngx_http_xngin_ls_wraps) {
-        w = ngx_http_xngin_ls_wraps->elts;
+        elts = ngx_http_xngin_ls_wraps->elts;
         for (i = 0; i < ngx_http_xngin_ls_wraps->nelts; i++) {
-            if (w[i].ls == c->listening) {
-                handler = w[i].handler;
+            if (elts[i].ls == c->listening) {
+                w = &elts[i];
+                handler = w->handler;
                 break;
             }
         }
@@ -1045,7 +1067,7 @@ ngx_http_xngin_ls_handler(ngx_connection_t *c)
 
 #if (NGX_QUIC)
     if (c->listening->quic) {
-        if (c->quic) {
+        if (c->quic && (w == NULL || w->tee)) {
             /* stream conn: tee the quic stream recv; the fingerprint
                aggregates on the session conn's pool ctx */
             ngx_http_xngin_h2fp_t  *f, *agg;
@@ -1085,7 +1107,15 @@ ngx_http_xngin_ls_handler(ngx_connection_t *c)
     } else
 #endif
     {
-        ngx_http_xngin_h2fp_attach(c);
+        if (w == NULL || w->tee) {
+            ngx_http_xngin_h2fp_attach(c);
+        }
+
+#if (NGX_LINUX)
+        if (w && w->syn) {
+            ngx_http_xngin_syn_read(c);
+        }
+#endif
     }
 
 #if (NGX_QUIC)
@@ -1096,6 +1126,65 @@ next:
         handler(c);
     }
 }
+
+
+#if (NGX_LINUX)
+
+/* the exclusions FoxIO's ngx_tcp_save_syn_eligible enumerates */
+static ngx_uint_t
+ngx_http_xngin_syn_eligible(ngx_listening_t *ls)
+{
+    if (ls->type != SOCK_STREAM) {
+        return 0;
+    }
+
+#if (nginx_version >= 1029007)
+    /* MPTCP ("listen ... multipath") rejects TCP_SAVE_SYN */
+    if (ls->protocol != 0) {
+        return 0;
+    }
+#endif
+
+#if (NGX_QUIC)
+    if (ls->quic) {
+        return 0;
+    }
+#endif
+
+    if (ls->sockaddr != NULL && ls->sockaddr->sa_family == AF_UNIX) {
+        return 0;
+    }
+
+    return 1;
+}
+
+
+/* the kernel hands back the client's raw SYN (IP header included) —
+   parse it onto the conn ctx; nothing is emitted when the SYN was
+   eaten by SYN cookies or never reached us (L4 proxy in front) */
+static void
+ngx_http_xngin_syn_read(ngx_connection_t *c)
+{
+    u_char                   pkt[512];
+    socklen_t                n;
+    ngx_http_xngin_h2fp_t   *f;
+
+    n = sizeof(pkt);
+    if (getsockopt(c->fd, IPPROTO_TCP, TCP_SAVED_SYN, pkt, &n) == -1
+        || n == 0)
+    {
+        return;
+    }
+
+    f = ngx_http_xngin_h2fp_new(c, XNFP_H2);
+    if (f == NULL) {
+        return;
+    }
+
+    (void) ngx_http_xngin_ja4t_parse(pkt, n, c->pool, &f->ja4t);
+}
+
+#endif /* NGX_LINUX */
 
 
 /* init_module hook: listeners exist (ngx_http_optimize_servers runs
@@ -1111,7 +1200,7 @@ ngx_http_xngin_h2fp_init(ngx_cycle_t *cycle)
 #endif
     ngx_http_xngin_srv_conf_t     *xscf;
     ngx_http_xngin_ls_wrap_t      *w;
-    ngx_uint_t                     i, a, want, clr;
+    ngx_uint_t                     i, a, want, clr, wsyn;
 
     ngx_http_xngin_ls_wraps = NULL;
 
@@ -1131,6 +1220,7 @@ ngx_http_xngin_h2fp_init(ngx_cycle_t *cycle)
 
         want = 0;
         clr = 0;
+        wsyn = 0;
 
 #if (NGX_HAVE_INET6)
         if (ls[i].sockaddr->sa_family == AF_INET6) {
@@ -1140,6 +1230,9 @@ ngx_http_xngin_h2fp_init(ngx_cycle_t *cycle)
                        ->srv_conf[ngx_http_xngin_module.ctx_index];
                 if (xscf && xscf->h2_inspect) {
                     want = 1;
+                }
+                if (xscf && xscf->tcp_inspect) {
+                    wsyn = 1;
                 }
                 if (!addr6[a].conf.ssl) {
                     clr = 1;
@@ -1155,27 +1248,46 @@ ngx_http_xngin_h2fp_init(ngx_cycle_t *cycle)
                 if (xscf && xscf->h2_inspect) {
                     want = 1;
                 }
+                if (xscf && xscf->tcp_inspect) {
+                    wsyn = 1;
+                }
                 if (!addr[a].conf.ssl) {
                     clr = 1;
                 }
             }
         }
 
-        if (!want) {
-            continue;
-        }
-
+        /* TLS addrs are covered by the ssl->handler swap instead —
+           wrapping ngx_recv at init would only see ciphertext; on QUIC
+           listeners the stream conns dispatch through ls->handler */
 #if (NGX_QUIC)
-        if (!ls[i].quic && !clr) {
-            /* TLS addrs are covered by the ssl->handler swap instead —
-               wrapping ngx_recv at init would only see ciphertext */
-            continue;
+        want = want && (ls[i].quic || clr);
+#else
+        want = want && clr;
+#endif
+
+#if (NGX_LINUX)
+        wsyn = wsyn && ngx_http_xngin_syn_eligible(&ls[i]);
+        if (wsyn) {
+            int one = 1;
+
+            if (setsockopt(ls[i].fd, IPPROTO_TCP, TCP_SAVE_SYN,
+                           &one, sizeof(one))
+                == -1)
+            {
+                ngx_log_error(NGX_LOG_WARN, cycle->log, ngx_errno,
+                              "xngin: setsockopt(TCP_SAVE_SYN) %V "
+                              "failed, ignored", &ls[i].addr_text);
+                wsyn = 0;
+            }
         }
 #else
-        if (!clr) {
+        wsyn = 0;
+#endif
+
+        if (!want && !wsyn) {
             continue;
         }
-#endif
 
         if (ngx_http_xngin_ls_wraps == NULL) {
             ngx_http_xngin_ls_wraps =
@@ -1193,6 +1305,8 @@ ngx_http_xngin_h2fp_init(ngx_cycle_t *cycle)
 
         w->ls = &ls[i];
         w->handler = ls[i].handler;
+        w->tee = want;
+        w->syn = wsyn;
         ls[i].handler = ngx_http_xngin_ls_handler;
     }
 
@@ -1212,6 +1326,19 @@ ngx_http_xngin_h2fp_get(ngx_connection_t *c)
         return NULL;
     }
     return &f->fp;
+}
+
+
+ngx_str_t *
+ngx_http_xngin_ja4t_get(ngx_connection_t *c)
+{
+    ngx_http_xngin_h2fp_t *f;
+
+    f = ngx_http_xngin_h2fp_find(c);
+    if (f == NULL || f->ja4t.len == 0) {
+        return NULL;
+    }
+    return &f->ja4t;
 }
 
 

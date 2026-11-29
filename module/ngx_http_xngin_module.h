@@ -378,6 +378,7 @@ typedef struct {
 typedef struct {
     ngx_flag_t                tls_inspect;
     ngx_flag_t                h2_inspect;
+    ngx_flag_t                tcp_inspect;
     ngx_array_t              *tls_deny;   /* ngx_str_t, JA4 fingerprints */
 } ngx_http_xngin_srv_conf_t;
 
@@ -571,6 +572,9 @@ ngx_str_t  *ngx_http_xngin_h3fp_get(ngx_connection_t *c);
 
 ngx_int_t   ngx_http_xngin_ja4h(ngx_http_request_t *r, ngx_str_t *fp,
                 ngx_str_t *raw);
+ngx_int_t   ngx_http_xngin_ja4t_parse(u_char *pkt, size_t len,
+                ngx_pool_t *pool, ngx_str_t *out);
+ngx_str_t  *ngx_http_xngin_ja4t_get(ngx_connection_t *c);
 
 /* ---------- cache ---------- */
 

@@ -73,6 +73,8 @@ static ngx_int_t ngx_http_xngin_var_h3fp(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, uintptr_t data);
 static ngx_int_t ngx_http_xngin_var_ja4h(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, uintptr_t data);
+static ngx_int_t ngx_http_xngin_var_ja4t(ngx_http_request_t *r,
+    ngx_http_variable_value_t *v, uintptr_t data);
 static ngx_int_t ngx_http_xngin_var_prefix(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, uintptr_t data);
 static ngx_int_t ngx_http_xngin_var_agent(ngx_http_request_t *r,
@@ -205,6 +207,13 @@ static ngx_command_t ngx_http_xngin_commands[] = {
       ngx_conf_set_flag_slot,
       NGX_HTTP_SRV_CONF_OFFSET,
       offsetof(ngx_http_xngin_srv_conf_t, h2_inspect),
+      NULL },
+
+    { ngx_string("xngin_tcp_inspect"),
+      NGX_HTTP_SRV_CONF|NGX_CONF_FLAG,
+      ngx_conf_set_flag_slot,
+      NGX_HTTP_SRV_CONF_OFFSET,
+      offsetof(ngx_http_xngin_srv_conf_t, tcp_inspect),
       NULL },
 
     { ngx_string("xngin_var"),
@@ -342,6 +351,10 @@ static ngx_http_variable_t ngx_http_xngin_vars[] = {
       ngx_http_xngin_var_ja4h, 0,
       NGX_HTTP_VAR_NOCACHEABLE, 0 },
 
+    { ngx_string("xngin_ja4t"), NULL,
+      ngx_http_xngin_var_ja4t, 0,
+      NGX_HTTP_VAR_NOCACHEABLE, 0 },
+
     { ngx_string("xngin_agent"), NULL,
       ngx_http_xngin_var_agent, 0,
       NGX_HTTP_VAR_NOCACHEABLE, 0 },
@@ -383,6 +396,7 @@ ngx_http_xngin_create_srv_conf(ngx_conf_t *cf)
 
     xscf->tls_inspect = NGX_CONF_UNSET;
     xscf->h2_inspect = NGX_CONF_UNSET;
+    xscf->tcp_inspect = NGX_CONF_UNSET;
 
     return xscf;
 }
@@ -396,6 +410,7 @@ ngx_http_xngin_merge_srv_conf(ngx_conf_t *cf, void *parent, void *child)
 
     ngx_conf_merge_value(conf->tls_inspect, prev->tls_inspect, 0);
     ngx_conf_merge_value(conf->h2_inspect, prev->h2_inspect, 0);
+    ngx_conf_merge_value(conf->tcp_inspect, prev->tcp_inspect, 0);
 
     if (conf->tls_deny == NULL) {
         conf->tls_deny = prev->tls_deny;
@@ -2092,6 +2107,26 @@ ngx_http_xngin_var_ja4h(ngx_http_request_t *r,
 
     v->data = fp.data;
     v->len = fp.len;
+    v->valid = 1;
+    v->no_cacheable = 0;
+    v->not_found = 0;
+    return NGX_OK;
+}
+
+
+static ngx_int_t
+ngx_http_xngin_var_ja4t(ngx_http_request_t *r,
+    ngx_http_variable_value_t *v, uintptr_t data)
+{
+    ngx_str_t *fp = ngx_http_xngin_ja4t_get(r->connection);
+
+    if (fp == NULL || fp->len == 0) {
+        v->not_found = 1;
+        return NGX_OK;
+    }
+
+    v->data = fp->data;
+    v->len = fp->len;
     v->valid = 1;
     v->no_cacheable = 0;
     v->not_found = 0;

@@ -262,7 +262,7 @@ class Conn:
             kd = dict(kvs)
             if "ja4" in kd or "ch-raw" in kd or "h2-fp" in kd \
                     or "h3-fp" in kd or "quic-tp" in kd \
-                    or "ja4one" in kd or "ja4h" in kd:
+                    or "ja4one" in kd or "ja4h" in kd or "ja4t" in kd:
                 ch_raw = kd.get("ch-raw") or b""
                 quic_tp = kd.get("quic-tp") or b""
                 stats.hello = {
@@ -270,6 +270,7 @@ class Conn:
                     "ja4one": kd.get("ja4one"),
                     "ja4h": kd.get("ja4h"),
                     "ja4h-raw": kd.get("ja4h-raw"),
+                    "ja4t": kd.get("ja4t"),
                     "sni": kd.get("sni"),
                     "tls-version": kd.get("tls-version"),
                     "alpn": kd.get("alpn"),
