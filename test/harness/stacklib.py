@@ -34,6 +34,7 @@ def _nginx_v():
 _v = _nginx_v()
 HAVE_H2 = "http_v2_module" in _v      # http2 on / h2c listeners
 HAVE_H3 = "http_v3_module" in _v      # listen quic / HTTP-3
+HAVE_AUTH = "http_auth_request_module" in _v  # auth_request directive
 HAVE_JA4T = sys.platform == "linux"   # TCP_SAVE_SYN / TCP_SAVED_SYN
 
 try:

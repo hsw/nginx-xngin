@@ -21,7 +21,7 @@ static ngx_http_output_body_filter_pt   ngx_http_xngin_next_body;
 
 static void    ngx_http_xngin_resp_timeout(ngx_event_t *ev);
 static ngx_int_t ngx_http_xngin_resp_dispatch(ngx_http_xngin_ctx_t *rctx);
-void           ngx_http_xngin_resp_fail(ngx_http_xngin_ctx_t *rctx,
+ngx_int_t      ngx_http_xngin_resp_fail(ngx_http_xngin_ctx_t *rctx,
                    const char *err);
 static ngx_int_t ngx_http_xngin_resp_collect(ngx_http_request_t *r,
                    ngx_http_xngin_ctx_t *ctx, ngx_chain_t *in);
@@ -205,15 +205,16 @@ ngx_http_xngin_res_hdr_apply(ngx_http_request_t *r,
 /*
  * resp_release emits the response the agent (or fail policy) decided on.
  * `body` is the chain to send; verdict-time res-* ops on the parent ctx
- * are applied here so every release path behaves the same.
+ * are applied here so every release path behaves the same.  Returns the
+ * next body filter's rc so filter-context callers can propagate it.
  */
-void
+ngx_int_t
 ngx_http_xngin_resp_release(ngx_http_xngin_ctx_t *ctx, ngx_chain_t *body)
 {
     ngx_http_request_t *r = ctx->r;
 
     if (ctx->resp_sent) {
-        return;
+        return NGX_OK;
     }
 
     ctx->resp_hold = 0;
@@ -234,7 +235,7 @@ ngx_http_xngin_resp_release(ngx_http_xngin_ctx_t *ctx, ngx_chain_t *body)
     r->buffered &= ~NGX_HTTP_XNGIN_BUFFERED;
 
     ngx_http_xngin_next_header(r);
-    ngx_http_xngin_next_body(r, body);
+    return ngx_http_xngin_next_body(r, body);
 }
 
 
@@ -244,8 +245,12 @@ ngx_http_xngin_resp_release(ngx_http_xngin_ctx_t *ctx, ngx_chain_t *body)
  * diverted it into ngx_http_set_write_handler, so the request is still
  * alive and waiting.  With the bit cleared, this completes it (or re-arms
  * the writer when c->buffered still holds unsent bytes).
+ *
+ * EVENT-CONTEXT ONLY: verdicts, timers and conn failures may call this —
+ * never from inside a header/body filter, where finalizing frees the
+ * request while upstream is still on the stack (use-after-free).
  */
-static void
+void
 ngx_http_xngin_resp_finish(ngx_http_xngin_ctx_t *ctx)
 {
     ngx_http_request_t *r = ctx->r;
@@ -470,8 +475,9 @@ ngx_http_xngin_header_filter(ngx_http_request_t *r)
             ngx_http_xngin_res_hdr_apply(r, ctx);
             return ngx_http_xngin_next_header(r);
         }
-        ngx_http_xngin_resp_fail(rctx, "oversize");
-        return NGX_OK;
+        /* filter context: the fail policy releases inline; upstream's
+           own finalize completes the request — no resp_finish here */
+        return ngx_http_xngin_resp_fail(rctx, "oversize");
     }
 
     if (rc > 0)
@@ -489,8 +495,7 @@ ngx_http_xngin_header_filter(ngx_http_request_t *r)
                 /* Content-Encoding the engine can't decode exactly:
                    what the client receives is uninspectable — run the
                    fail policy, never forward the bytes blind */
-                ngx_http_xngin_resp_fail(rctx, "content-enc");
-                return NGX_OK;
+                return ngx_http_xngin_resp_fail(rctx, "content-enc");
             }
             /* stream body frames only when a body is coming:
                CL > 0 or unknown (chunked); CL == 0 means none */
@@ -734,13 +739,16 @@ ngx_http_xngin_resp_collect(ngx_http_request_t *r,
             ctx->resp_held_tail = &nl->next;
         }
 
-        /* the agent saw a partial stream: close it out */
+        /* the agent saw a partial stream: close it out — del + detach
+           first: a failing send may close the conn synchronously and
+           re-enter through conn_failed */
         if (rctx != NULL && rctx->conn != NULL) {
-            ngx_http_xngin_conn_send(rctx->conn, XNAP_FRAME_ABORT, 0,
+            ngx_http_xngin_conn_t *conn = rctx->conn;
+            ngx_http_xngin_stream_del(conn, rctx->stream_id);
+            rctx->conn = NULL;
+            ngx_http_xngin_conn_send(conn, XNAP_FRAME_ABORT, 0,
                                    rctx->stream_id, rctx->frame_id++,
                                    NULL, 0);
-            ngx_http_xngin_stream_del(rctx->conn, rctx->stream_id);
-            rctx->conn = NULL;
         }
         if (rctx != NULL) {
             rctx->body_stream = 0;
@@ -749,14 +757,11 @@ ngx_http_xngin_resp_collect(ngx_http_request_t *r,
         if (rctx != NULL && lcf->res_oversize == XNAP_RESOVER_FAIL) {
             /* xngin_res_oversize=fail: the uninspected tail must not
                reach the client — run the fail policy */
-            ngx_http_xngin_resp_fail(rctx, "oversize");
-            return NGX_OK;
+            return ngx_http_xngin_resp_fail(rctx, "oversize");
         }
 
         ctx->resp_pass = 1;
-        r->buffered &= ~NGX_HTTP_XNGIN_BUFFERED;
-        ngx_http_xngin_resp_release(ctx, ctx->resp_held);
-        return NGX_OK;
+        return ngx_http_xngin_resp_release(ctx, ctx->resp_held);
     }
 
     if (!last) {
@@ -797,33 +802,32 @@ ngx_http_xngin_resp_collect(ngx_http_request_t *r,
                the original compressed bytes untouched, fail runs the
                fail policy */
             if (rctx->conn != NULL) {
-                ngx_http_xngin_conn_send(rctx->conn, XNAP_FRAME_ABORT, 0,
+                ngx_http_xngin_conn_t *conn = rctx->conn;
+                ngx_http_xngin_stream_del(conn, rctx->stream_id);
+                rctx->conn = NULL;
+                ngx_http_xngin_conn_send(conn, XNAP_FRAME_ABORT, 0,
                                          rctx->stream_id,
                                          rctx->frame_id++, NULL, 0);
-                ngx_http_xngin_stream_del(rctx->conn, rctx->stream_id);
-                rctx->conn = NULL;
             }
             rctx->body_stream = 0;
             if (lcf->res_oversize == XNAP_RESOVER_FAIL) {
-                ngx_http_xngin_resp_fail(rctx, "oversize");
-                return NGX_OK;
+                return ngx_http_xngin_resp_fail(rctx, "oversize");
             }
             rctx->state = XNAP_ST_DONE;
             if (rctx->timer && rctx->timer->timer_set) {
                 ngx_del_timer(rctx->timer);
             }
             ctx->resp_pass = 1;
-            ngx_http_xngin_resp_release(ctx, ctx->resp_held);
-            ngx_http_xngin_resp_finish(ctx);
-            return NGX_OK;
+            /* filter context: release inline; upstream finalize
+               completes the request */
+            return ngx_http_xngin_resp_release(ctx, ctx->resp_held);
         } else {
             /* NGX_ERROR = corrupt compressed input: fail policy */
             ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
                           "xngin: response inflate failed (rc=%i)", irc);
             rctx->body_stream = 0;
             rctx->stream_failed = 1;
-            ngx_http_xngin_resp_fail(rctx, "inflate");
-            return NGX_OK;
+            return ngx_http_xngin_resp_fail(rctx, "inflate");
         }
 
     } else if (rctx != NULL && rctx->body_stream && rctx->conn != NULL) {
@@ -850,8 +854,7 @@ ngx_http_xngin_resp_collect(ngx_http_request_t *r,
     if (rctx->stream_failed) {
         /* conn died / timed out mid-download; the body is fully
            buffered now, so the fail policy can run safely */
-        ngx_http_xngin_resp_fail(rctx, "down");
-        return NGX_OK;
+        return ngx_http_xngin_resp_fail(rctx, "down");
     }
 
     if (rctx->state == XNAP_ST_DONE) {
@@ -890,7 +893,8 @@ ngx_http_xngin_resp_notify(ngx_http_request_t *r,
     ngx_xnap_wbuf_varint(wb, r->headers_out.status);
 
     v = ngx_snprintf(vbuf, sizeof(vbuf), "%d.%d",
-                     r->http_major, r->http_minor);
+                     (int) (r->http_version / 1000),
+                     (int) (r->http_version % 1000));
     ngx_xnap_wbuf_kv_str(wb, "http-version", vbuf, v - vbuf);
 
     ngx_xnap_wbuf_kv_str(wb, "method",
@@ -1108,11 +1112,12 @@ ngx_http_xngin_resp_timeout(ngx_event_t *ev)
         /* response still downloading — the verdict wait hasn't really
            started; defer to last_buf in resp_collect */
         if (rctx->conn) {
-            ngx_http_xngin_conn_send(rctx->conn, XNAP_FRAME_ABORT, 0,
+            ngx_http_xngin_conn_t *conn = rctx->conn;
+            ngx_http_xngin_stream_del(conn, rctx->stream_id);
+            rctx->conn = NULL;
+            ngx_http_xngin_conn_send(conn, XNAP_FRAME_ABORT, 0,
                                      rctx->stream_id, rctx->frame_id++,
                                      NULL, 0);
-            ngx_http_xngin_stream_del(rctx->conn, rctx->stream_id);
-            rctx->conn = NULL;
         }
         rctx->body_stream = 0;
         rctx->stream_failed = 1;
@@ -1120,10 +1125,11 @@ ngx_http_xngin_resp_timeout(ngx_event_t *ev)
     }
 
     if (rctx->conn) {
-        ngx_http_xngin_conn_send(rctx->conn, XNAP_FRAME_ABORT, 0,
-                                 rctx->stream_id, rctx->frame_id++, NULL, 0);
-        ngx_http_xngin_stream_del(rctx->conn, rctx->stream_id);
+        ngx_http_xngin_conn_t *conn = rctx->conn;
+        ngx_http_xngin_stream_del(conn, rctx->stream_id);
         rctx->conn = NULL;
+        ngx_http_xngin_conn_send(conn, XNAP_FRAME_ABORT, 0,
+                                 rctx->stream_id, rctx->frame_id++, NULL, 0);
     }
 
     if (!rctx->retried) {
@@ -1133,7 +1139,8 @@ ngx_http_xngin_resp_timeout(ngx_event_t *ev)
         }
     }
 
-    ngx_http_xngin_resp_fail(rctx, "timeout");
+    (void) ngx_http_xngin_resp_fail(rctx, "timeout");
+    ngx_http_xngin_resp_finish(rctx->parent);
 }
 
 
@@ -1161,12 +1168,19 @@ ngx_http_xngin_resp_conn_failed(ngx_http_xngin_ctx_t *rctx)
         }
     }
 
-    ngx_http_xngin_resp_fail(rctx, "down");
+    (void) ngx_http_xngin_resp_fail(rctx, "down");
+    ngx_http_xngin_resp_finish(rctx->parent);
 }
 
 
-/* fail policy on the response path */
-void
+/*
+ * fail policy on the response path.  Releases (fail open) or emits the
+ * fail-close 503 and returns the release rc for filter-context callers.
+ * Event-context callers (timers, conn failures, verdicts, replacements)
+ * must additionally call ngx_http_xngin_resp_finish() — finalizing from
+ * inside a filter frees the request under its caller.
+ */
+ngx_int_t
 ngx_http_xngin_resp_fail(ngx_http_xngin_ctx_t *rctx, const char *err)
 {
     ngx_http_xngin_ctx_t      *ctx = rctx->parent;
@@ -1186,9 +1200,7 @@ ngx_http_xngin_resp_fail(ngx_http_xngin_ctx_t *rctx, const char *err)
     ctx->error = rctx->error;
 
     if (lcf->fail == XNAP_FAIL_OPEN) {
-        ngx_http_xngin_resp_release(ctx, ctx->resp_held);
-        ngx_http_xngin_resp_finish(ctx);
-        return;
+        return ngx_http_xngin_resp_release(ctx, ctx->resp_held);
     }
 
     /* headers never reached the wire: same fail-close reply as the
@@ -1199,9 +1211,8 @@ ngx_http_xngin_resp_fail(ngx_http_xngin_ctx_t *rctx, const char *err)
     ngx_str_set(&body, "503 Service Unavailable\n");
 
     ctx->res_body_set = 1;   /* release path clears C-L/ETag */
-    ngx_http_xngin_resp_release(ctx,
+    return ngx_http_xngin_resp_release(ctx,
         ngx_http_xngin_mem_chain(r, &body));
-    ngx_http_xngin_resp_finish(ctx);
 }
 
 
@@ -1345,7 +1356,8 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
     if (action.len != 5 || ngx_memcmp(action.data, "allow", 5) != 0) {
         ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
                       "xngin: malformed resp verdict action \"%V\"", &action);
-        ngx_http_xngin_resp_fail(rctx, "proto");
+        (void) ngx_http_xngin_resp_fail(rctx, "proto");
+        ngx_http_xngin_resp_finish(ctx);
         return NGX_OK;
     }
 
@@ -1433,14 +1445,21 @@ ngx_http_xngin_resp_abort(ngx_http_xngin_ctx_t *ctx)
         ngx_del_timer(rctx->timer);
     }
 
-    if (rctx->conn && rctx->state == XNAP_ST_SENT) {
-        ngx_http_xngin_conn_send(rctx->conn, XNAP_FRAME_ABORT,
-                                 0, rctx->stream_id, rctx->frame_id++,
-                                 NULL, 0);
-    }
-
     if (rctx->conn) {
-        ngx_http_xngin_stream_del(rctx->conn, rctx->stream_id);
+        ngx_http_xngin_conn_t *conn = rctx->conn;
+        ngx_int_t              st = rctx->state;
+
+        /* drop the stream + mark dead BEFORE the best-effort ABORT: a
+           send failure fails every queued stream — including this one —
+           and would re-enter the request through conn_failed while it
+           is being torn down */
+        rctx->state = XNAP_ST_ABORTED;
+        ngx_http_xngin_stream_del(conn, rctx->stream_id);
+        if (st == XNAP_ST_SENT) {
+            ngx_http_xngin_conn_send(conn, XNAP_FRAME_ABORT,
+                                     0, rctx->stream_id,
+                                     rctx->frame_id++, NULL, 0);
+        }
     }
 
     rctx->state = XNAP_ST_ABORTED;

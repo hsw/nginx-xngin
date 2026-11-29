@@ -49,6 +49,8 @@ static char *ngx_http_xngin_group_arg(ngx_conf_t *cf, ngx_str_t *field,
 
 static ngx_int_t ngx_http_xngin_handler(ngx_http_request_t *r);
 static void ngx_http_xngin_body_post(ngx_http_request_t *r);
+static ngx_int_t ngx_http_xngin_terminal(ngx_http_request_t *r,
+    ngx_http_xngin_ctx_t *ctx);
 static void ngx_http_xngin_req_cleanup(void *data);
 static void ngx_http_xngin_launch(ngx_http_request_t *r,
     ngx_http_xngin_ctx_t *ctx, ngx_http_xngin_loc_conf_t *lcf);
@@ -468,6 +470,10 @@ ngx_http_xngin_create_loc_conf(ngx_conf_t *cf)
     lcf->res_oversize = NGX_CONF_UNSET_UINT;
     lcf->cache_key = NGX_CONF_UNSET_PTR;
     lcf->internal_req = NGX_CONF_UNSET;
+    lcf->steps = NGX_CONF_UNSET_PTR;
+    lcf->vars = NGX_CONF_UNSET_PTR;
+    lcf->hdr_include = NGX_CONF_UNSET_PTR;
+    lcf->hdr_exclude = NGX_CONF_UNSET_PTR;
 
     return lcf;
 }
@@ -500,15 +506,9 @@ ngx_http_xngin_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
                               XNAP_RESOVER_PASS);
     ngx_conf_merge_ptr_value(conf->cache_key, prev->cache_key, NULL);
 
-    if (conf->vars == NULL) {
-        conf->vars = prev->vars;
-    }
-    if (conf->hdr_include == NULL) {
-        conf->hdr_include = prev->hdr_include;
-    }
-    if (conf->hdr_exclude == NULL) {
-        conf->hdr_exclude = prev->hdr_exclude;
-    }
+    ngx_conf_merge_ptr_value(conf->vars, prev->vars, NULL);
+    ngx_conf_merge_ptr_value(conf->hdr_include, prev->hdr_include, NULL);
+    ngx_conf_merge_ptr_value(conf->hdr_exclude, prev->hdr_exclude, NULL);
     ngx_conf_merge_value(conf->internal_req, prev->internal_req, 1);
     ngx_conf_merge_ptr_value(conf->steps, prev->steps, NULL);
     ngx_conf_merge_str_value(conf->response_group_name,
@@ -1194,7 +1194,7 @@ ngx_http_xngin_group_set(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     ngx_uint_t                 i;
     ngx_msec_t                 msec;
 
-    if (lcf->steps == NULL) {
+    if (lcf->steps == NULL || lcf->steps == NGX_CONF_UNSET_PTR) {
         lcf->steps = ngx_array_create(cf->pool, 2,
                                       sizeof(ngx_http_xngin_step_t));
         if (lcf->steps == NULL) {
@@ -1327,7 +1327,7 @@ ngx_http_xngin_var_add(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
         return "empty variable name";
     }
 
-    if (lcf->vars == NULL) {
+    if (lcf->vars == NULL || lcf->vars == NGX_CONF_UNSET_PTR) {
         lcf->vars = ngx_array_create(cf->pool, 4,
                                      sizeof(ngx_http_xngin_named_cv_t));
         if (lcf->vars == NULL) {
@@ -1376,7 +1376,7 @@ ngx_http_xngin_header_add(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 
     a = (ngx_array_t **) ((u_char *) lcf + cmd->offset);
 
-    if (*a == NULL) {
+    if (*a == NULL || *a == NGX_CONF_UNSET_PTR) {
         *a = ngx_array_create(cf->pool, 4, sizeof(ngx_str_t));
         if (*a == NULL) {
             return NGX_CONF_ERROR;
@@ -1533,17 +1533,34 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
         return NGX_DECLINED;
     }
 
-    /* agent-pushed IP bans only bind groups this location consults */
+    ctx = ngx_http_get_module_ctx(r, ngx_http_xngin_module);
+
+    /* resumed after verdict/timeout: return stored rc — a resolved
+       request must not be re-checked against bans that its own
+       verdict's control frames just pushed — but a module answer
+       finalizes here, it never returns through the checker */
+    if (ctx != NULL && ctx->state == XNAP_ST_DONE) {
+        if (ctx->terminal) {
+            return ngx_http_xngin_terminal(r, ctx);
+        }
+        return ctx->status;
+    }
+
+    /* agent-pushed IP bans only bind groups this location consults;
+       a ban is a hard deny — finalize it here rather than returning
+       403 through the checker, where `satisfy any` can soften it */
     mmcf = ngx_http_get_module_main_conf(r, ngx_http_xngin_module);
     if (mmcf && lcf->groups
         && ngx_http_xngin_ban_check(mmcf, XNAP_BAN_IP,
                                     &r->connection->addr_text,
                                     lcf->groups))
     {
-        return NGX_HTTP_FORBIDDEN;
+        if (ngx_http_discard_request_body(r) != NGX_OK) {
+            return NGX_HTTP_INTERNAL_SERVER_ERROR;
+        }
+        ngx_http_finalize_request(r, NGX_HTTP_FORBIDDEN);
+        return NGX_DONE;
     }
-
-    ctx = ngx_http_get_module_ctx(r, ngx_http_xngin_module);
 
     if (ctx == NULL) {
         ctx = ngx_pcalloc(r->pool, sizeof(ngx_http_xngin_ctx_t));
@@ -1568,11 +1585,6 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
         cln->data = ctx;
 
         ngx_http_set_ctx(r, ctx, ngx_http_xngin_module);
-    }
-
-    /* resumed after verdict/timeout: return stored rc */
-    if (ctx->state == XNAP_ST_DONE) {
-        return ctx->status;
     }
 
     /* already dispatched, awaiting verdict (or fire-and-forget) */
@@ -1605,18 +1617,20 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
                 ngx_str_set(&ctx->action, "deny");
                 ctx->deny_status = cstatus;
                 ctx->own_resp = 1;
+                ctx->status = cstatus;
                 if (ctx->deny_body.len) {
-                    /* cached deny carries its own body: proceed to the
-                       content phase so deny_content can emit it */
-                    r->content_handler = ngx_http_xngin_deny_content;
-                    return NGX_DECLINED;
+                    /* cached deny carries its own body — emit and
+                       finalize here; DECLINED would expose it to
+                       try_files fallbacks */
+                    return ngx_http_xngin_terminal(r, ctx);
                 }
                 /* the unread client body must still be consumed or the
                    next keep-alive request desynchronizes */
                 if (ngx_http_discard_request_body(r) != NGX_OK) {
                     return NGX_HTTP_INTERNAL_SERVER_ERROR;
                 }
-                return cstatus;
+                ngx_http_finalize_request(r, cstatus);
+                return NGX_DONE;
             }
         }
     }
@@ -1689,8 +1703,16 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
             }
 
             if (ctx->state == XNAP_ST_DONE) {
-                ctx->body_stream = 0;
                 ctx->in_handler = 0;
+                if (!(ctx->async && ctx->status == NGX_DECLINED
+                      && ctx->conn != NULL))
+                {
+                    ctx->body_stream = 0;
+                }
+                /* an async step that dispatched a HAS_BODY notify keeps
+                   body_stream: the content phase reads the body through
+                   the same filter, which streams the declared BODY
+                   frames instead of leaving a dangling agent stream */
                 return ctx->status;
             }
 
@@ -1710,7 +1732,9 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
              * handler drives resumption itself.  Either way the outcome
              * now lives in ctx: decide the return code from it.
              */
-            if (ctx->state == XNAP_ST_DONE) {
+            if (ctx->state == XNAP_ST_DONE && ctx->terminal) {
+                rc = ngx_http_xngin_terminal(r, ctx);
+            } else if (ctx->state == XNAP_ST_DONE) {
                 rc = ctx->status;         /* dispatch failed inline */
             } else if (rc == NGX_AGAIN || rc == NGX_DONE) {
                 rc = NGX_DONE;            /* body read still in flight */
@@ -1768,7 +1792,13 @@ ngx_http_xngin_advance(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
         ctx->async = (ngx_http_xngin_step_mode(lcf, ctx)
                       == XNAP_MODE_ASYNC);
 
-        if (!ctx->async && !ctx->counted) {
+        /* while body_stream the in-flight body read pins the request;
+           taking the suspend ref here would leave count>1 when nginx
+           itself raises a 400/413 mid-read — the request would leak
+           (cleanups never run: no ABORT, no stream_del, stream slot
+           pinned).  body_post takes it once the read completed and the
+           verdict wait begins */
+        if (!ctx->async && !ctx->counted && !ctx->body_stream) {
             r->main->count++;
             ctx->counted = 1;
         }
@@ -1791,15 +1821,12 @@ ngx_http_xngin_advance(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
 
         if (!ctx->async) {
             /*
-             * Streaming dispatch: the verdict wait can't start until the
-             * whole upload has been forwarded, so the verdict timer is
-             * armed in body_post instead of here.  Body_post always runs
-             * (read complete, or conn_failed/timeout defers there too).
+             * Bound the whole upload+verdict window: a timeout during
+             * body_stream flags stream_failed and body_post resolves the
+             * request — the body can't be replayed on a fresh conn.
              */
-            if (!ctx->body_stream) {
-                ngx_add_timer(ctx->timer,
-                              ngx_http_xngin_step_timeout(lcf, ctx));
-            }
+            ngx_add_timer(ctx->timer,
+                          ngx_http_xngin_step_timeout(lcf, ctx));
             r->read_event_handler = ngx_http_test_reading;
             return 1;
         }
@@ -1863,33 +1890,64 @@ ngx_http_xngin_body_post(ngx_http_request_t *r)
         ctx->cache_status = XNAP_CACHE_BYPASS;
     }
 
+    /*
+     * The read completed: a blocking step still waiting on the agent
+     * takes its suspend ref + verdict timer now (deferred from advance
+     * while body_stream was set, so an nginx-raised read failure closes
+     * the request cleanly instead of leaking it).  Covers both the
+     * event-driven path and an inline read that completed inside the
+     * phase handler.
+     */
+    if (ctx->dispatched && !ctx->async && ctx->state == XNAP_ST_SENT) {
+        r->read_event_handler = ngx_http_test_reading;
+        if (!ctx->counted) {
+            r->main->count++;
+            ctx->counted = 1;
+        }
+        if (!ctx->timer->timer_set) {
+            ngx_add_timer(ctx->timer,
+                          ngx_http_xngin_step_timeout(lcf, ctx));
+        }
+    }
+
     if (ctx->in_handler) {
         /* invoked inline inside the phase handler; the handler picks up
            ctx state and returns the right code — no re-entrant run_phases */
         return;
     }
 
-    /* invoked from the body-read event: drive resumption where needed */
+    /* invoked from the body-read event: drive resumption where needed —
+       posted so downstream phases can post subrequests (auth_request)
+       back through the request conn handler */
     if (ctx->async || ctx->state == XNAP_ST_DONE) {
         r->write_event_handler = ngx_http_core_run_phases;
-        ngx_http_core_run_phases(r);
+        ngx_post_event(r->connection->write, &ngx_posted_events);
         return;
-    }
-
-    /* blocking && SENT: suspended until the verdict arrives */
-    if (ctx->dispatched) {
-        r->read_event_handler = ngx_http_test_reading;
-        if (!ctx->async && ctx->state == XNAP_ST_SENT
-            && !ctx->timer->timer_set)
-        {
-            ngx_add_timer(ctx->timer,
-                          ngx_http_xngin_step_timeout(lcf, ctx));
-        }
     }
 }
 
 
 /* ---------- resume ---------- */
+
+/* emit the module's own answer and finalize the request directly —
+   bypasses the access checker (satisfy any softening) and the
+   precontent phase (try_files/named fallbacks, mirror) that a stored
+   status returned through run_phases would leak the denied request to */
+static ngx_int_t
+ngx_http_xngin_terminal(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
+{
+    ngx_int_t  rc;
+
+    if (ctx->deny_body.len) {
+        rc = ngx_http_xngin_deny_content(r);
+    } else {
+        rc = ctx->status;
+    }
+
+    ngx_http_finalize_request(r, rc);
+    return NGX_DONE;
+}
+
 
 void
 ngx_http_xngin_resume(ngx_http_request_t *r, ngx_int_t status)
@@ -1897,17 +1955,27 @@ ngx_http_xngin_resume(ngx_http_request_t *r, ngx_int_t status)
     ngx_http_xngin_ctx_t *ctx;
 
     ctx = ngx_http_get_module_ctx(r, ngx_http_xngin_module);
-    if (ctx == NULL) {
+    if (ctx == NULL || ctx->state == XNAP_ST_ABORTED) {
+        /* ABORTED: request teardown is in progress — never resume it
+           (a fail_streams re-entry from ctx_abort's own ABORT send) */
         return;
+    }
+
+    /* the verdict wait is resolved — drop a still-armed timer before
+       it can fire a stale timeout into a resumed request */
+    if (ctx->timer && ctx->timer->timer_set) {
+        ngx_del_timer(ctx->timer);
     }
 
     ctx->status = status;
     ctx->state = XNAP_ST_DONE;
 
     /* the module is answering the request itself — the response it
-       generates must not be offered to xngin_response inspection */
+       generates must not be offered to xngin_response inspection, and
+       the answer must not re-enter the phase machine */
     if (status != NGX_DECLINED && status != NGX_DONE) {
         ctx->own_resp = 1;
+        ctx->terminal = 1;
     }
 
     if (ctx->counted) {
@@ -1938,8 +2006,20 @@ ngx_http_xngin_resume(ngx_http_request_t *r, ngx_int_t status)
         r->lingering_close = 1;
     }
 
+    if (ctx->terminal) {
+        (void) ngx_http_xngin_terminal(r, ctx);
+        return;
+    }
+
+    /*
+     * Resume runs from foreign events (agent conn read/write, timers,
+     * conn close): post the resumption instead of running phases here.
+     * The posted write event re-enters through ngx_http_request_handler,
+     * which also runs posted requests — a synchronous run_phases from a
+     * foreign event left auth_request/mirror subrequests parked forever.
+     */
     r->write_event_handler = ngx_http_core_run_phases;
-    ngx_http_core_run_phases(r);
+    ngx_post_event(r->connection->write, &ngx_posted_events);
 }
 
 

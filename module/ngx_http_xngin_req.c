@@ -226,11 +226,13 @@ ngx_http_xngin_build_notify(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
     ngx_xnap_wbuf_kv_str(wb, "uri", r->unparsed_uri.data,
                        r->unparsed_uri.len);
 
-    /* http-version */
+    /* http-version — http_major/minor are 0/0 on h2/h3; http_version
+       carries the real version (1000/1001/2000/3000/9) */
     {
         u_char vbuf[8];
         u_char *v = ngx_snprintf(vbuf, sizeof(vbuf), "%d.%d",
-                                 r->http_major, r->http_minor);
+                                 (int) (r->http_version / 1000),
+                                 (int) (r->http_version % 1000));
         ngx_xnap_wbuf_kv_str(wb, "http-version", vbuf, v - vbuf);
     }
 
@@ -610,7 +612,7 @@ static ngx_http_request_body_filter_pt ngx_http_xngin_next_body_filter;
 static ngx_int_t
 ngx_http_xngin_request_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
 {
-    ngx_int_t                  rc, qrc;
+    ngx_int_t                  qrc;
     ngx_chain_t               *cl;
     ngx_buf_t                 *b;
     ngx_http_xngin_ctx_t      *ctx;
@@ -622,18 +624,21 @@ ngx_http_xngin_request_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
     int64_t                    t0;
     unsigned                   last, over;
 
-    rc = ngx_http_xngin_next_body_filter(r, in);
-    if (rc != NGX_OK) {
-        return rc;
-    }
-
     ctx = ngx_http_get_module_ctx(r, ngx_http_xngin_module);
     if (ctx == NULL || !ctx->body_track) {
-        return rc;
+        return ngx_http_xngin_next_body_filter(r, in);
     }
 
     lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
 
+    /*
+     * Inspect BEFORE handing "in" to the save filter: when rb->buf
+     * fills and spills to a temp file, ngx_http_request_body_save_filter
+     * marks every buf written (pos = last) — after it runs, the bytes
+     * are gone from the chain.  Count and stream first; on the 413
+     * path the read is being failed anyway, so the save filter is
+     * skipped entirely.
+     */
     if (lcf->body_uninspect == XNAP_BODYUNSPEC_DENY) {
         /* bodies with a declared length >cap never get here (refused
            in the phase handler); chunked/undeclared lengths can only
@@ -657,11 +662,12 @@ ngx_http_xngin_request_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
                 ngx_del_timer(ctx->timer);
             }
             if (ctx->conn && ctx->state == XNAP_ST_SENT) {
-                ngx_http_xngin_conn_send(ctx->conn, XNAP_FRAME_ABORT, 0,
+                ngx_http_xngin_conn_t *conn = ctx->conn;
+                ngx_http_xngin_stream_del(conn, ctx->stream_id);
+                ctx->conn = NULL;
+                ngx_http_xngin_conn_send(conn, XNAP_FRAME_ABORT, 0,
                                        ctx->stream_id, ctx->frame_id++,
                                        NULL, 0);
-                ngx_http_xngin_stream_del(ctx->conn, ctx->stream_id);
-                ctx->conn = NULL;
             }
             ctx->state = XNAP_ST_DONE;
             ctx->status = NGX_HTTP_REQUEST_ENTITY_TOO_LARGE;
@@ -677,13 +683,10 @@ ngx_http_xngin_request_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
         }
     }
 
-    if (!ctx->body_stream) {
-        return rc;
-    }
-
-    conn = ctx->conn;
+    conn = (ctx->body_stream) ? ctx->conn : NULL;
     if (conn == NULL) {
-        return rc;   /* stream_failed: drain the upload, resolve later */
+        /* no streaming (or stream_failed): drain via the save filter */
+        return ngx_http_xngin_next_body_filter(r, in);
     }
 
     chunk_max = conn->max_frame;
@@ -709,7 +712,7 @@ ngx_http_xngin_request_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
                                               ctx->frame_id++, NULL, 0)
                     != NGX_OK)
                 {
-                    return rc;
+                    goto done;
                 }
                 ctx->body_stream = 0;
             }
@@ -746,7 +749,7 @@ ngx_http_xngin_request_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
             }
 
             if (qrc != NGX_OK) {
-                return rc;   /* conn_failed will resolve the request */
+                goto done;   /* conn_failed will resolve the request */
             }
 
             ctx->body_fwd += n;
@@ -762,13 +765,15 @@ ngx_http_xngin_request_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
         }
     }
 
+done:
+
     ctx->enc_us += ngx_http_xngin_now_us() - t0;
 
     t0 = ngx_http_xngin_now_us();
     ngx_http_xngin_conn_flush_conn(conn);
     ctx->sys_us += ngx_http_xngin_now_us() - t0;
 
-    return rc;
+    return ngx_http_xngin_next_body_filter(r, in);
 }
 
 
@@ -912,15 +917,21 @@ ngx_http_xngin_ctx_abort(ngx_http_xngin_ctx_t *ctx)
         ngx_http_xngin_resp_abort(ctx);
     }
 
-    if (ctx->conn && ctx->state == XNAP_ST_SENT) {
-        /* best-effort ABORT with empty payload */
-        ngx_http_xngin_conn_send(ctx->conn, XNAP_FRAME_ABORT,
-                                 0, ctx->stream_id, ctx->frame_id++,
-                                 NULL, 0);
-    }
-
     if (ctx->conn) {
-        ngx_http_xngin_stream_del(ctx->conn, ctx->stream_id);
+        ngx_http_xngin_conn_t *conn = ctx->conn;
+        ngx_int_t              st = ctx->state;
+
+        /* drop the stream + mark dead BEFORE the best-effort ABORT: a
+           send failure fails every queued stream — including this one —
+           and would re-enter this request through conn_failed while it
+           is being torn down */
+        ctx->state = XNAP_ST_ABORTED;
+        ngx_http_xngin_stream_del(conn, ctx->stream_id);
+        if (st == XNAP_ST_SENT) {
+            ngx_http_xngin_conn_send(conn, XNAP_FRAME_ABORT,
+                                     0, ctx->stream_id, ctx->frame_id++,
+                                     NULL, 0);
+        }
     }
 
     /*
@@ -1001,14 +1012,21 @@ ngx_http_xngin_timeout(ngx_event_t *ev)
     ngx_http_xngin_ctx_t   *ctx = ev->data;
     ngx_http_request_t     *r = ctx->r;
 
+    if (ctx->state != XNAP_ST_SENT) {
+        /* stale timer: the verdict wait already resolved — re-running
+           fail/resume would re-enter phases on a live request */
+        return;
+    }
+
     ctx->state = XNAP_ST_TIMEDOUT;
     ngx_str_set(&ctx->error, "timeout");
 
     if (ctx->conn) {
-        ngx_http_xngin_conn_send(ctx->conn, XNAP_FRAME_ABORT, 0,
-                                 ctx->stream_id, ctx->frame_id++, NULL, 0);
-        ngx_http_xngin_stream_del(ctx->conn, ctx->stream_id);
+        ngx_http_xngin_conn_t *conn = ctx->conn;
+        ngx_http_xngin_stream_del(conn, ctx->stream_id);
         ctx->conn = NULL;
+        ngx_http_xngin_conn_send(conn, XNAP_FRAME_ABORT, 0,
+                                 ctx->stream_id, ctx->frame_id++, NULL, 0);
     }
 
     if (ctx->body_stream && !ctx->body_read) {
@@ -1090,6 +1108,12 @@ ngx_http_xngin_fail(ngx_http_xngin_ctx_t *ctx, const char *err)
     ngx_http_request_t        *r = ctx->r;
 
     lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
+
+    /* the wait is over — a still-armed timer would fire later and
+       re-enter phases on the resolved request (duplicate upstream) */
+    if (ctx->timer && ctx->timer->timer_set) {
+        ngx_del_timer(ctx->timer);
+    }
 
     ctx->state = XNAP_ST_DONE;
 
@@ -1771,13 +1795,10 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
                             &ngx_http_xngin_cur_step(lcf, ctx)->group->name);
         }
 
-        if (ctx->deny_body.len) {
-            /* proceed to content phase; our content handler emits body */
-            r->content_handler = ngx_http_xngin_deny_content;
-            ngx_http_xngin_resume(r, NGX_DECLINED);
-        } else {
-            ngx_http_xngin_resume(r, ctx->deny_status);
-        }
+        /* deny is terminal: resume finalizes it directly (deny_content
+           emits the custom body) — DECLINED through phases leaked it to
+           try_files fallbacks, named locations and mirror subrequests */
+        ngx_http_xngin_resume(r, ctx->deny_status);
         return NGX_OK;
     }
 

@@ -109,7 +109,7 @@ ngx_http_xngin_stream_del(ngx_http_xngin_conn_t *c, uint64_t sid)
     ngx_uint_t          i, g, j, r, cap, idx;
     ngx_xnap_stream_t  *st = NULL;
 
-    if (c->streams == NULL) {
+    if (c == NULL || c->streams == NULL) {
         return;
     }
 

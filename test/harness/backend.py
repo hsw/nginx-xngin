@@ -10,10 +10,23 @@ import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
+HITS = {"n": 0}
+
+
 class H(BaseHTTPRequestHandler):
     def _reply(self):
         n = int(self.headers.get("content-length", 0))
         body = self.rfile.read(n).decode(errors="replace") if n else ""
+        if self.path == "/__hits__":
+            # request-count probe: not itself counted
+            payload = json.dumps({"hits": HITS["n"]}).encode()
+            self.send_response(200)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+        HITS["n"] += 1
         if self.path == "/big":
             # fixed-size plain response for byte-exact assertions
             payload = b"B" * (512 * 1024)
@@ -33,6 +46,19 @@ class H(BaseHTTPRequestHandler):
             # inflate should hit the cap and bypass, not fail the request
             import gzip
             payload = gzip.compress(b"P" * (200 * 1024))
+            self.send_response(200)
+            self.send_header("content-type", "application/octet-stream")
+            self.send_header("content-encoding", "gzip")
+            self.send_header("x-backend-tag", "backend")
+            self.send_header("content-length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+        elif self.path == "/gzip-corrupt":
+            # Content-Encoding: gzip with undecodable bytes: the
+            # response inflater errors and runs the fail policy from
+            # inside the body filter
+            payload = b"GARBAGE-NOT-GZIP" * 32
             self.send_response(200)
             self.send_header("content-type", "application/octet-stream")
             self.send_header("content-encoding", "gzip")

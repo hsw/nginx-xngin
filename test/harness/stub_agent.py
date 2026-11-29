@@ -387,6 +387,7 @@ class Conn:
             return await self.decide_res(sid, st)
 
         kvs, headers = st["kvs"], st["headers"]
+        stats.last_body = b"".join(st["bodies"]).decode(errors="replace")
         rule = None
         for r in self.rules.get("rules", []):
             if match_rule(r, kvs, headers):

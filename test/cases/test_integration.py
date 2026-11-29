@@ -58,6 +58,80 @@ def test_deny_custom_body(stack):
     assert body == b"legal block"
 
 
+def test_deny_body_no_try_files_fallback(stack):
+    """H-6 regression: a deny carrying a body must not fall through
+    try_files to a named fallback — resuming NGX_DECLINED through the
+    phases used to let the fallback serve the denied request."""
+    rules = {"default": {"action": "allow"}, "rules": [
+        {"match": {"uri_contains": "/evil"},
+         "verdict": {"action": "deny", "status": 403,
+                     "reason": "blocked", "body": "denied by xngin",
+                     "content_type": "text/plain"}}]}
+    s = stack(agents_rules=[rules],
+              loc_extra="try_files /definitely-not-there @fb;",
+              loc_blocks="location @fb { return 200 'fb-served'; }"
+              ).start()
+    st, _, body = s.request("/evil")
+    assert st == 403 and body == b"denied by xngin"
+    st, _, _ = s.request("/innocent")
+    assert st == 200
+
+
+def test_deny_no_satisfy_any_soften(stack):
+    """M-12 regression: a plain deny is a hard answer — `satisfy any`
+    plus another access module granting access must not soften it."""
+    rules = {"default": {"action": "allow"}, "rules": [
+        {"match": {"uri_contains": "/evil"},
+         "verdict": {"action": "deny", "status": 403,
+                     "reason": "blocked"}}]}
+    s = stack(agents_rules=[rules],
+              loc_extra="satisfy any; allow 127.0.0.1; deny all;"
+              ).start()
+    st, _, _ = s.request("/evil")
+    assert st == 403
+    st, _, _ = s.request("/innocent")
+    assert st == 200
+
+
+def test_ban_no_satisfy_any_soften(stack):
+    """M-12 regression: an agent-pushed IP ban is a hard deny too."""
+    rules = {"default": {"action": "allow"}, "rules": [
+        {"match": {"uri_contains": "/ban"},
+         "verdict": {"action": "allow"},
+         "behavior": {"control": {"op": "ban-ip", "ip": "127.0.0.1",
+                                  "ttl": 60}}}]}
+    s = stack(agents_rules=[rules],
+              loc_extra="satisfy any; allow 127.0.0.1; deny all;"
+              ).start()
+    assert s.request("/ban")[0] == 200
+    time.sleep(0.3)
+    assert s.request("/innocent")[0] == 403
+
+
+def test_cached_deny_no_fallback(stack):
+    """H-6 regression on the cached-deny path: a cached deny with a body
+    must also finalize directly, not DECLINED into phases."""
+    rules = {"default": {"action": "allow"}, "rules": [
+        {"match": {"uri_contains": "/evil"},
+         "verdict": {"action": "deny", "status": 403,
+                     "reason": "blocked", "body": "cached deny body",
+                     "content_type": "text/plain", "cache_ttl": 60}}]}
+    s = stack(agents_rules=[rules],
+              main_extra="xngin_cache_zone vc:1m;",
+              loc_extra="xngin_cache_key $remote_addr; "
+                        "try_files /definitely-not-there @fb;",
+              loc_blocks="location @fb { return 200 'fb-served'; }"
+              ).start()
+    st, _, body = s.request("/evil")
+    assert st == 403 and body == b"cached deny body"
+    time.sleep(0.7)
+    # second hit is served from the verdict cache
+    notifies = s.agents[0].stats().get("notifies", 0)
+    st, _, body = s.request("/evil")
+    assert st == 403 and body == b"cached deny body"
+    assert s.agents[0].stats().get("notifies", 0) == notifies
+
+
 def test_redirect(stack):
     rules = {"default": {"action": "allow"}, "rules": [
         {"match": {"uri_contains": "/redir"},
@@ -97,6 +171,25 @@ def test_async_mode(stack):
     s = stack(agents_rules=[rules], loc_extra="xngin_mode async;").start()
     st, _, _ = s.request("/")
     assert st == 200  # request proceeded despite deny verdict
+
+
+def test_async_body_inspect_streams(stack):
+    """M-4 regression: async + body inspect declared HAS_BODY on the
+    NOTIFY but the body was never read — no BODY frames, no ABORT, one
+    dangling agent stream per request.  The content-phase body read now
+    streams them through the same filter."""
+    s = stack(agents_rules=[ALLOW],
+              loc_extra="xngin_mode async; xngin_body_inspect on; "
+                        "xngin_body_max 16k;").start()
+    st, _, _ = s.request("/post", method="POST",
+                         data=b"async inspected body",
+                         headers={"content-type": "text/plain"})
+    assert st == 200
+    assert _chunked_post(s.listen_port, "/post",
+                         b"async chunked body") == 200
+    time.sleep(0.7)
+    st = s.agents[0].stats()
+    assert st["bodies"] >= 2 and st["body_bytes"] > 0
 
 
 def test_timeout_fail_close(stack):
@@ -141,6 +234,120 @@ def test_agent_down_fail_close(stack):
     time.sleep(0.3)
     st, _, _ = s.request("/")
     assert st == 503
+
+
+@pytest.mark.skipif(not stacklib.HAVE_AUTH,
+                    reason="nginx built without auth_request_module")
+def test_auth_request_after_verdict(stack):
+    """H-9 regression: resumption is posted through the request conn,
+    so auth_request's posted subrequest runs — inline run_phases from
+    the agent conn event left it parked forever (request hung until
+    client timeout)."""
+    s = stack(agents_rules=[ALLOW],
+              loc_extra="auth_request /authz;",
+              loc_blocks="location = /authz { return 204; }").start()
+    st, _, _ = s.request("/")
+    assert st == 200
+
+
+def test_client_abort_pending_stream_clean(stack):
+    """M-2 regression: a client abort while a stream is pending tears
+    the request down through ctx_abort — the best-effort ABORT and any
+       fail_streams re-entry must not resume or corrupt the request."""
+    rules = {"default": {"action": "allow"}, "rules": [
+        {"match": {"uri_contains": "/post"},
+         "verdict": {"action": "allow"},
+         "behavior": {"delay_ms": 800}}]}
+    s = stack(agents_rules=[rules]).start()
+    sock = socket.create_connection(("127.0.0.1", s.listen_port), 5)
+    sock.sendall(b"POST /post HTTP/1.1\r\nHost: x\r\n"
+                 b"Content-Length: 3\r\n\r\nabc")
+    time.sleep(0.3)   # verdict wait in flight
+    sock.close()
+    s.agents[0].kill()  # make the pending ABORT send fail too
+    time.sleep(0.7)
+    el = s.error_log()
+    assert "request count is zero" not in el
+    assert "exited on signal" not in el
+    st, _, _ = s.request("/")
+    assert st == 503   # agent dead + fail close — request still works
+
+
+def test_conn_fail_no_duplicate_upstream(stack):
+    """H-8 regression: an agent conn dying mid-verdict resolves the
+    request once — the still-armed verdict timer used to fire later and
+    re-enter phases on the live request, replaying the upstream POST."""
+    import threading
+    rules = {"default": {"action": "allow"}, "rules": [
+        {"match": {"uri_contains": "/post"},
+         "verdict": {"action": "allow"},
+         "behavior": {"delay_ms": 600}}]}
+    s = stack(agents_rules=[rules], timeout="200ms", fail="open").start()
+    _, _, body = s.request("/__hits__")
+    base = json.loads(body)["hits"]
+
+    def kill():
+        time.sleep(0.2)   # mid-verdict
+        s.agents[0].kill()
+
+    t = threading.Thread(target=kill)
+    t.start()
+    st, _, _ = s.request("/post", method="POST",
+                         data=b"amount=100&to=attacker",
+                         headers={"content-type": "text/plain"})
+    assert st == 200
+    t.join()
+    time.sleep(0.7)   # past xngin_timeout — the stale timer fired if left
+    st, _, body = s.request("/__hits__")
+    assert st == 200
+    assert json.loads(body)["hits"] == base + 1
+
+
+def test_nested_location_inherits_xngin(stack):
+    """H-5 regression: steps/vars/hdr lists are NGX_CONF_UNSET_PTR
+    inherited — a nested location with no xngin directives used to end
+    up with steps=NULL and bypass inspection entirely."""
+    rules = {"default": {"action": "allow"}, "rules": [
+        {"match": {"uri_contains": "/evil"},
+         "verdict": {"action": "deny", "status": 403, "reason": "nest"}}]}
+    s = stack(agents_rules=[rules],
+              loc_extra="location /inner/ { proxy_pass http://backend; }"
+              ).start()
+    st, _, _ = s.request("/inner/evil")
+    assert st == 403
+    st, _, _ = s.request("/inner/ok")
+    assert st == 200
+
+
+def test_if_block_inherits_xngin(stack):
+    """H-5 regression: an 'if' block inside an xngin location creates an
+    implicit child loc conf — when the condition matches, the request
+    ran under steps=NULL (uninspected)."""
+    rules = {"default": {"action": "allow"}, "rules": [
+        {"match": {"uri_contains": "/evil"},
+         "verdict": {"action": "deny", "status": 403, "reason": "if"}}]}
+    s = stack(agents_rules=[rules],
+              loc_extra="if ($http_mark) { proxy_pass http://backend; }"
+              ).start()
+    st, _, _ = s.request("/evil", headers={"mark": "1"})
+    assert st == 403
+    st, _, _ = s.request("/evil")          # if not taken: outer conf
+    assert st == 403
+
+
+def test_limit_except_inherits_xngin(stack):
+    """H-5 regression: limit_except's child loc conf must inherit steps
+    too — non-GET requests under it ran uninspected."""
+    rules = {"default": {"action": "allow"}, "rules": [
+        {"match": {"uri_contains": "/evil"},
+         "verdict": {"action": "deny", "status": 403, "reason": "le"}}]}
+    s = stack(agents_rules=[rules],
+              loc_extra="limit_except GET { }").start()
+    st, _, _ = s.request("/evil", method="POST", data=b"x=1",
+                         headers={"content-type": "text/plain"})
+    assert st == 403
+    st, _, _ = s.request("/evil")          # GET: outer conf
+    assert st == 403
 
 
 def test_body_inspect(stack):
@@ -207,6 +414,97 @@ def test_chunked_body_over_cap_deny(stack):
               loc_extra="xngin_body_inspect on; xngin_body_max 16;").start()
     assert _chunked_post(s.listen_port, "/post",
                          b"0123456789abcdefTAIL") == 413
+
+
+def test_chunked_body_tempfile_spill_deny(stack):
+    """H-1 regression: a chunked body that spills the read buffer to a
+    temp file still trips the cap — the save filter used to consume the
+    bufs before xngin counted them, so neither inspection nor the 413
+    fired (the audit's 80,029-byte bypass)."""
+    s = stack(agents_rules=[ALLOW],
+              loc_extra="xngin_body_inspect on; xngin_body_max 16k;"
+              ).start()
+    assert _chunked_post(s.listen_port, "/post", b"u" * 80029) == 413
+
+
+def test_chunked_body_tempfile_spill_pass(stack):
+    """H-1 regression: under pass the agent receives the real prefix
+    (not the drained bufs) plus the TRUNCATED signal."""
+    rules = {"default": {"action": "allow"}, "rules": [
+        {"match": {"uri_contains": "/post", "body_contains": "union select"},
+         "verdict": {"action": "deny", "status": 403,
+                     "reason": "body sqli"}}]}
+    s = stack(agents_rules=[rules],
+              loc_extra="xngin_body_inspect on; xngin_body_max 16k; "
+                        "xngin_body_uninspectable pass;").start()
+    marker = b"x=1 union select inside the prefix "
+    body = marker + b"u" * 80000
+    assert _chunked_post(s.listen_port, "/post", body) == 403
+    time.sleep(0.7)
+    st = s.agents[0].stats()
+    assert st["body_trunc"] == 1
+    assert st["last_body"].startswith(marker.decode())
+    assert st["body_bytes"] == 16 * 1024    # exactly the capped prefix
+
+
+def _bad_chunked_post(port, path, delay_first=False):
+    """Raw POST whose chunked body carries a malformed chunk-size line —
+    nginx's own chunked filter raises 400 while the streamed upload is
+    in flight (before xngin's filter even sees the bytes)."""
+    sock = socket.create_connection(("127.0.0.1", port), 5)
+    try:
+        sock.sendall(
+            b"POST " + path.encode() + b" HTTP/1.1\r\n"
+            b"Host: 127.0.0.1\r\n"
+            b"Transfer-Encoding: chunked\r\n"
+            b"Content-Type: text/plain\r\n\r\n")
+        if delay_first:
+            time.sleep(0.3)   # let the stream dispatch happen first
+        sock.sendall(b"ZZZZ not-a-chunk-size\r\n")
+        return sock.recv(65535)
+    finally:
+        sock.close()
+
+
+def test_streamed_upload_nginx_abort_no_leak(stack):
+    """H-4 regression: an nginx-raised 400 mid-upload must free the
+    request and release its agent stream — the counted suspend ref used
+    to pin count>1 so request cleanups never ran and the stream leaked
+    (status streams counter never decreased; leaked slots eventually
+    starve max_streams)."""
+    blocks = "location = /status { xngin_status; }"
+    s = stack(agents_rules=[ALLOW], loc_blocks=blocks,
+              loc_extra="xngin_body_inspect on; xngin_body_max 16k;"
+              ).start()
+    # event path: bad chunk arrives after the dispatch is in flight
+    r1 = _bad_chunked_post(s.listen_port, "/post", delay_first=True)
+    assert b"400" in r1.split(b"\r\n", 1)[0]
+    # inline path: bad chunk arrives together with the headers
+    r2 = _bad_chunked_post(s.listen_port, "/post")
+    assert b"400" in r2.split(b"\r\n", 1)[0]
+    time.sleep(0.7)
+    st, _, body = s.request("/status")
+    assert st == 200
+    conns = json.loads(body)["groups"][0]["agents"][0]["conns"]
+    assert all(c["streams"] == 0 for c in conns)
+    st, _, _ = s.request("/")
+    assert st == 200
+
+
+def test_inline_body_verdict_drop_times_out(stack):
+    """M-3 regression: a body small enough to complete inline inside the
+    handler must still arm the verdict timer — a dropped verdict used to
+    leave the request suspended forever (timer was only armed on the
+    event-driven body_post path)."""
+    rules = {"default": {"action": "allow"}, "rules": [
+        {"match": {"uri_contains": "/post"},
+         "behavior": {"drop": True}}]}
+    s = stack(agents_rules=[rules],
+              loc_extra="xngin_body_inspect on; xngin_body_max 16k;"
+              ).start()
+    st, _, _ = s.request("/post", method="POST", data=b"hi",
+                         headers={"content-type": "text/plain"})
+    assert st == 503   # fail close after xngin_timeout
 
 
 def test_body_over_cap_pass(stack):
@@ -284,6 +582,51 @@ def test_h2_body_inspect_no_content_length(stack):
     time.sleep(0.7)
     st = s.agents[0].stats()
     assert st["bodies"] >= 1 and st["body_bytes"] > 0
+
+
+@requires_h2
+def test_h2_http_version_notify(stack):
+    """M-18 regression: the notify's http-version must come from
+    r->http_version — http_major/minor are 0/0 on h2 (it sent '0.0')."""
+    h2_conn = pytest.importorskip("h2.connection")
+    h2_conf = pytest.importorskip("h2.config")
+    h2_ev = pytest.importorskip("h2.events")
+
+    def h2_get(path):
+        conn = h2_conn.H2Connection(
+            config=h2_conf.H2Configuration(client_side=True,
+                                           header_encoding="utf-8"))
+        conn.initiate_connection()
+        conn.send_headers(
+            1, [(":method", "GET"), (":scheme", "http"),
+                (":authority", "127.0.0.1"), (":path", path)],
+            end_stream=True)
+        sock = socket.create_connection(("127.0.0.1", s.listen_port), 5)
+        try:
+            sock.sendall(conn.data_to_send())
+            done = False
+            while not done:
+                data = sock.recv(65535)
+                if not data:
+                    break
+                for ev in conn.receive_data(data):
+                    if isinstance(ev, (h2_ev.StreamEnded,
+                                       h2_ev.StreamReset)):
+                        done = True
+                out = conn.data_to_send()
+                if out:
+                    sock.sendall(out)
+        finally:
+            sock.close()
+
+    s = stack(agents_rules=[ALLOW], srv_extra="http2 on;").start()
+    h2_get("/")
+    time.sleep(0.7)
+    assert s.agents[0].stats()["last_notify"]["http-version"] == "2.0"
+    st, _, _ = s.request("/")   # h1 comparison
+    assert st == 200
+    time.sleep(0.7)
+    assert s.agents[0].stats()["last_notify"]["http-version"] == "1.1"
 
 
 @pytest.fixture(scope="module")
@@ -1152,6 +1495,35 @@ def test_xngin_status_endpoint(stack):
     assert j["cache"]["enabled"] is True
 
 
+def test_status_discards_body(stack):
+    """M-11 regression: xngin_status must drain the request body — an
+    undrained body used to be parsed as a smuggled next request on the
+    keep-alive conn (two responses for one status request)."""
+    blocks = "location = /status { xngin_status; }"
+    s = stack(agents_rules=[ALLOW], loc_blocks=blocks).start()
+    sock = socket.create_connection(("127.0.0.1", s.listen_port), 5)
+    sock.settimeout(2)
+    try:
+        sock.sendall(
+            b"GET /status HTTP/1.1\r\nHost: x\r\n"
+            b"Content-Length: 40\r\nConnection: keep-alive\r\n\r\n"
+            b"GET /smuggled HTTP/1.1\r\nHost: y\r\n\r\n")
+        data = b""
+        try:
+            while len(data) < 65536:
+                chunk = sock.recv(65535)
+                if not chunk:
+                    break
+                data += chunk
+        except socket.timeout:
+            pass
+    finally:
+        sock.close()
+    # exactly one response: /status's JSON, nothing smuggled through
+    assert data.count(b"HTTP/1.1 ") == 1
+    assert b"\"groups\"" in data
+
+
 def test_xngin_internal_off(stack):
     """xngin_internal off: internal redirects skip the agent."""
     blocks = ("error_page 404 = @nf;\n"
@@ -1980,6 +2352,75 @@ def test_resp_gzip_over_cap_bypasses(stack):
     assert hdrs.get("content-encoding") == "gzip"
     import gzip as _gz
     assert _gz.decompress(body) == b"P" * (200 * 1024)
+
+
+def _keepalive_gets(conn, path, n):
+    out = []
+    for _ in range(n):
+        conn.request("GET", path,
+                     headers={"Accept-Encoding": "gzip"})
+        r = conn.getresponse()
+        out.append((r.status, r.read()))
+    return out
+
+
+def test_resp_over_cap_release_no_inline_finalize(stack):
+    """C-1 regression: releasing an over-cap held response from inside
+    the body filter must not call ngx_http_finalize_request — upstream
+    is still on the stack and would reuse the freed request."""
+    rules = {"default": {"action": "allow"},
+             "res_default": {"action": "deny", "status": 500},
+             "rules": []}
+    s = stack(agents_rules=[rules], loc_extra=RESPOND).start()
+    conn = http.client.HTTPConnection("127.0.0.1", s.listen_port,
+                                      timeout=5)
+    for st, body in _keepalive_gets(conn, "/gzip-big", 5):
+        assert st == 200
+        import gzip as _gz
+        assert _gz.decompress(body) == b"P" * (200 * 1024)
+    # the connection and worker are still healthy afterwards — a normal
+    # inspected request gets the agent's verdict (deny 500)
+    conn.request("GET", "/")
+    r = conn.getresponse()
+    assert r.status == 500
+    r.read()
+    conn.close()
+    assert "http finalize non-active request" not in s.error_log()
+
+
+def test_resp_gzip_corrupt_no_inline_finalize(stack):
+    """C-1 regression, fail-close variant: a corrupt gzip body runs the
+    fail policy (503) from the body filter — again no inline finalize."""
+    rules = {"default": {"action": "allow"},
+             "res_default": {"action": "deny", "status": 500},
+             "rules": []}
+    s = stack(agents_rules=[rules], loc_extra=RESPOND).start()
+    conn = http.client.HTTPConnection("127.0.0.1", s.listen_port,
+                                      timeout=5)
+    for st, _ in _keepalive_gets(conn, "/gzip-corrupt", 5):
+        assert st == 503
+    conn.request("GET", "/gzip-big")
+    r = conn.getresponse()
+    assert r.status == 200       # over-cap bypass still works on this conn
+    r.read()
+    conn.close()
+    assert "http finalize non-active request" not in s.error_log()
+
+
+def test_resp_gzip_corrupt_fail_open(stack):
+    """fail-open: the corrupt compressed bytes pass through untouched —
+    the client sees the upstream's broken gzip verbatim."""
+    rules = {"default": {"action": "allow"},
+             "res_default": {"action": "deny", "status": 500},
+             "rules": []}
+    s = stack(agents_rules=[rules], fail="open", loc_extra=RESPOND).start()
+    conn = http.client.HTTPConnection("127.0.0.1", s.listen_port,
+                                      timeout=5)
+    st, body = _keepalive_gets(conn, "/gzip-corrupt", 1)[0]
+    assert st == 200
+    assert body == b"GARBAGE-NOT-GZIP" * 32
+    conn.close()
+    assert "http finalize non-active request" not in s.error_log()
 
 
 def test_response_oversize_fail_declared(stack):

@@ -57,6 +57,13 @@ ngx_http_xngin_status_handler(ngx_http_request_t *r)
         return NGX_HTTP_NOT_ALLOWED;
     }
 
+    /* consume any client body — an undrained request body on the
+       keep-alive conn is parsed as the next request (smuggling) */
+    rc = ngx_http_discard_request_body(r);
+    if (rc != NGX_OK) {
+        return rc;
+    }
+
     mmcf = ngx_http_get_module_main_conf(r, ngx_http_xngin_module);
 
     if (mmcf->cache_zone) {

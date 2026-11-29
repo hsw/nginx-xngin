@@ -322,6 +322,11 @@ struct ngx_http_xngin_ctx_s {
                                                 the upload is in flight:
                                                 answer now, drop the body
                                                 read, close the conn */
+    unsigned                  terminal:1;      /* the module answers the
+                                                request itself — finalize
+                                                directly, never re-enter
+                                                phases (access softening,
+                                                try_files, mirror bypass) */
     unsigned                  in_handler:1;
     unsigned                  retried:1;
     unsigned                  dispatched:1;
@@ -573,8 +578,9 @@ ngx_int_t   ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
                 ngx_http_xngin_ctx_t *ctx, uint64_t sid,
                 u_char *payload, size_t len);
 void        ngx_http_xngin_resp_conn_failed(ngx_http_xngin_ctx_t *ctx);
-void        ngx_http_xngin_resp_release(ngx_http_xngin_ctx_t *ctx,
+ngx_int_t   ngx_http_xngin_resp_release(ngx_http_xngin_ctx_t *ctx,
                 ngx_chain_t *body);
+void        ngx_http_xngin_resp_finish(ngx_http_xngin_ctx_t *ctx);
 void        ngx_http_xngin_resp_abort(ngx_http_xngin_ctx_t *ctx);
 
 /* ---------- tls ---------- */
@@ -633,7 +639,7 @@ void        ngx_http_xngin_req_repl_done(ngx_http_xngin_ctx_t *ctx);
 void        ngx_http_xngin_resp_repl_done(ngx_http_xngin_ctx_t *ctx);
 void        ngx_http_xngin_fail(ngx_http_xngin_ctx_t *ctx,
                 const char *err);
-void        ngx_http_xngin_resp_fail(ngx_http_xngin_ctx_t *ctx,
+ngx_int_t   ngx_http_xngin_resp_fail(ngx_http_xngin_ctx_t *ctx,
                 const char *err);
 ngx_int_t   ngx_http_xngin_cache_zone_init(ngx_shm_zone_t *shm_zone,
                 void *data);

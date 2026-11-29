@@ -178,7 +178,9 @@ ngx_http_xngin_repl_body(ngx_http_xngin_conn_t *c,
         ctx->repl_wait = 0;
         ngx_str_set(&ctx->error, "repl-too-big");
         if (ctx->is_resp) {
-            ngx_http_xngin_resp_fail(ctx, "repl");
+            /* agent-event context: release + finalize like a verdict */
+            (void) ngx_http_xngin_resp_fail(ctx, "repl");
+            ngx_http_xngin_resp_finish(ctx->parent);
         } else {
             ngx_http_xngin_fail(ctx, "repl");
         }
