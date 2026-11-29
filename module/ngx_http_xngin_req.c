@@ -195,9 +195,21 @@ ngx_http_xngin_emit_vars(ngx_http_request_t *r, ngx_xnap_wbuf_t *wb,
 }
 
 
+/* request-scoped JA4H pair — computed once per request and cached on
+   ctx, so notify_bound and every (re-)encode share the result */
+static void
+ngx_http_xngin_req_ja4h(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
+{
+    if (!ctx->ja4h_done) {
+        ctx->ja4h_done = 1;
+        (void) ngx_http_xngin_ja4h(r, &ctx->ja4h, &ctx->ja4h_raw);
+    }
+}
+
+
 ngx_int_t
 ngx_http_xngin_build_notify(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
-    ngx_xnap_wbuf_t *wb)
+    ngx_xnap_wbuf_t *wb, unsigned slim)
 {
     struct sockaddr        *sa;
     ngx_http_xngin_loc_conf_t *lcf;
@@ -301,7 +313,7 @@ ngx_http_xngin_build_notify(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
                                          hello->ja4l.data,
                                          hello->ja4l.len);
                 }
-                if (hello->ch_raw.len) {
+                if (!slim && hello->ch_raw.len) {
                     ngx_xnap_wbuf_kv_name(wb, "ch-raw");
                     ngx_xnap_wbuf_u8(wb, XNAP_VT_BIN);
                     ngx_xnap_wbuf_varint(wb, hello->ch_raw.len);
@@ -313,7 +325,7 @@ ngx_http_xngin_build_notify(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
                                          hello->quic_tps.data,
                                          hello->quic_tps.len);
                 }
-                if (hello->quic_tp.len) {
+                if (!slim && hello->quic_tp.len) {
                     ngx_xnap_wbuf_kv_name(wb, "quic-tp");
                     ngx_xnap_wbuf_u8(wb, XNAP_VT_BIN);
                     ngx_xnap_wbuf_varint(wb, hello->quic_tp.len);
@@ -350,35 +362,43 @@ ngx_http_xngin_build_notify(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
         }
     }
 
-    /* JA4H: per-request HTTP fingerprint, always computed — it is the
-       request-level counterpart of the conn-level h2/h3 fps */
-    {
-        ngx_str_t  ja4h, ja4h_raw;
-
-        if (ngx_http_xngin_ja4h(r, &ja4h, &ja4h_raw) == NGX_OK) {
-            ngx_xnap_wbuf_kv_str(wb, "ja4h", ja4h.data, ja4h.len);
-            ngx_xnap_wbuf_kv_str(wb, "ja4h-raw",
-                                 ja4h_raw.data, ja4h_raw.len);
+    /* JA4H: per-request HTTP fingerprint — computed once per request
+       (cached on ctx); the request-level counterpart of the conn-level
+       h2/h3 fps */
+    if (ctx) {
+        ngx_http_xngin_req_ja4h(r, ctx);
+        if (ctx->ja4h.len) {
+            ngx_xnap_wbuf_kv_str(wb, "ja4h", ctx->ja4h.data,
+                                 ctx->ja4h.len);
+            if (!slim && ctx->ja4h_raw.len) {
+                ngx_xnap_wbuf_kv_str(wb, "ja4h-raw",
+                                     ctx->ja4h_raw.data,
+                                     ctx->ja4h_raw.len);
+            }
         }
     }
 
-    /* request-id: nginx>=1.31 generates $request_id lazily, so we
-       synthesize our own correlation id: conn number + per-worker seq */
+    /* request-id: shared NOTIFY correlation id — nginx>=1.31 generates
+       $request_id lazily, so we synthesize conn number + per-worker seq
+       and mint it once per request: retries and sequential steps re-emit
+       the stored id (SPEC: the id identifies the request) */
     {
-        u_char           idb[32];
-        ngx_str_t        id;
         static ngx_uint_t seq;
 
-        id.data = idb;
-        id.len = ngx_snprintf(idb, sizeof(idb), "%uAi-%ui",
-                              r->connection->number, ++seq) - idb;
-        ngx_xnap_wbuf_kv_str(wb, "request-id", id.data, id.len);
-
-        if (ctx && ctx->request_id.data == NULL) {
-            ctx->request_id.data = ngx_pnalloc(r->pool, id.len);
-            if (ctx->request_id.data) {
-                ngx_memcpy(ctx->request_id.data, id.data, id.len);
-                ctx->request_id.len = id.len;
+        if (ctx) {
+            if (ctx->request_id.data == NULL) {
+                ctx->request_id.data = ngx_pnalloc(r->pool, 32);
+                if (ctx->request_id.data) {
+                    ctx->request_id.len
+                        = ngx_snprintf(ctx->request_id.data, 32, "%uA-%ui",
+                                       r->connection->number, ++seq)
+                          - ctx->request_id.data;
+                }
+            }
+            if (ctx->request_id.len) {
+                ngx_xnap_wbuf_kv_str(wb, "request-id",
+                                     ctx->request_id.data,
+                                     ctx->request_id.len);
             }
         }
     }
@@ -406,7 +426,11 @@ ngx_http_xngin_build_notify(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
     }
 
     /* operator-configured variable forwarding */
-    return ngx_http_xngin_emit_vars(r, wb, lcf);
+    if (ngx_http_xngin_emit_vars(r, wb, lcf) != NGX_OK || wb->err) {
+        return NGX_ERROR;
+    }
+
+    return NGX_OK;
 }
 
 
@@ -532,7 +556,7 @@ ngx_http_xngin_send_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
    the frame can be encoded straight into a send pkt without a staging
    copy; a miss just falls back to the pool wbuf + copy path */
 static size_t
-ngx_http_xngin_notify_bound(ngx_http_request_t *r)
+ngx_http_xngin_notify_bound(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
 {
     ngx_list_part_t           *part;
     ngx_table_elt_t           *h;
@@ -578,16 +602,39 @@ ngx_http_xngin_notify_bound(ngx_http_request_t *r)
 
         hello = ngx_http_xngin_tls_hello(r->connection);
         if (hello) {
-            bound += hello->ja4.len + hello->ja4one.len
+            bound += hello->ja4.len + hello->ja4one.len + hello->ja4l.len
                      + hello->ch_raw.len
                      + hello->quic_tp.len + hello->quic_tps.len;
         }
     }
 #endif
 
-    bound += 1024;   /* h2-fp / h3-fp / ja4t strings + ja4h fixed part;
-                        ja4h-raw names/cookies re-count the header bytes
-                        already added above */
+    /* conn-level fingerprints at their real size — the old flat slack
+       undercounted ja4h-raw, which re-emits every header name, every
+       cookie name, and every cookie name=value pair */
+    {
+        ngx_str_t *fp;
+
+        fp = ngx_http_xngin_h2fp_get(r->connection);
+        if (fp) {
+            bound += fp->len;
+        }
+        fp = ngx_http_xngin_h3fp_get(r->connection);
+        if (fp) {
+            bound += fp->len;
+        }
+        fp = ngx_http_xngin_ja4t_get(r->connection);
+        if (fp) {
+            bound += fp->len;
+        }
+    }
+
+    if (ctx) {
+        ngx_http_xngin_req_ja4h(r, ctx);
+        bound += ctx->ja4h.len + ctx->ja4h_raw.len;
+    }
+
+    bound += 512;   /* kv name/type/len overhead */
 
     return bound;
 }
@@ -787,6 +834,21 @@ ngx_http_xngin_stream_filter_init(void)
 
 /* ---------- dispatch ---------- */
 
+/* receivers MUST reject frames over the negotiated max-frame-size —
+   an over-cap NOTIFY kills the agent conn and every co-tenant stream
+   on it, so a frame that doesn't fit is never emitted at all */
+ngx_int_t
+ngx_http_xngin_frame_fits(ngx_http_xngin_conn_t *conn, uint64_t sid,
+    uint64_t fid, size_t payload_len)
+{
+    size_t flen;
+
+    flen = 1 + 4 + ngx_xnap_varint_len(sid) + ngx_xnap_varint_len(fid);
+
+    return (flen + payload_len <= conn->max_frame) ? NGX_OK : NGX_ERROR;
+}
+
+
 ngx_int_t
 ngx_http_xngin_dispatch(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
 {
@@ -833,11 +895,15 @@ ngx_http_xngin_dispatch(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
 
     /* fast path: encode the NOTIFY straight into a send pkt — no
        staging buffer, no payload memcpy */
-    bound = ngx_http_xngin_notify_bound(r);
+    bound = ngx_http_xngin_notify_bound(r, ctx);
     buf = ngx_http_xngin_conn_pkt_reserve(conn, bound, &pkt);
     if (buf) {
         ngx_xnap_wbuf_init_fixed(&wb, buf, buf + bound);
-        if (ngx_http_xngin_build_notify(r, ctx, &wb) == NGX_OK) {
+        if (ngx_http_xngin_build_notify(r, ctx, &wb, 0) == NGX_OK
+            && ngx_http_xngin_frame_fits(conn, ctx->stream_id,
+                                         ctx->frame_id,
+                                         wb.pos - buf) == NGX_OK)
+        {
             ngx_http_xngin_stream_add(conn, ctx->stream_id, ctx);
 
             rc = ngx_http_xngin_conn_pkt_commit(conn, pkt,
@@ -852,15 +918,32 @@ ngx_http_xngin_dispatch(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
                 return rc;
             }
         } else {
-            /* bound miss or encode error — retry via the pool path */
+            /* bound miss, encode error, or over-cap frame — the pool
+               path re-encodes (slim if needed) */
             ngx_http_xngin_pkt_discard(conn, pkt);
         }
     }
 
     if (!sent_notify) {
         ngx_xnap_wbuf_init(&wb, r->pool, 2048);
-        if (ngx_http_xngin_build_notify(r, ctx, &wb) != NGX_OK) {
+        if (ngx_http_xngin_build_notify(r, ctx, &wb, 0) != NGX_OK) {
             return NGX_ERROR;
+        }
+
+        if (ngx_http_xngin_frame_fits(conn, ctx->stream_id, ctx->frame_id,
+                                      wb.pos - wb.start) != NGX_OK)
+        {
+            /* over the negotiated frame cap: drop the optional bulk
+               fields (ch-raw, ja4h-raw, quic-tp) and re-encode; if it
+               still doesn't fit, fail the step locally — emitting it
+               would get the conn killed by the agent */
+            ngx_xnap_wbuf_init(&wb, r->pool, 2048);
+            if (ngx_http_xngin_build_notify(r, ctx, &wb, 1) != NGX_OK
+                || ngx_http_xngin_frame_fits(conn, ctx->stream_id,
+                        ctx->frame_id, wb.pos - wb.start) != NGX_OK)
+            {
+                return NGX_ERROR;
+            }
         }
 
         ngx_http_xngin_stream_add(conn, ctx->stream_id, ctx);

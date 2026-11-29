@@ -255,7 +255,7 @@ class Frame:
         return msg, list(r.kv_iter())
 
 
-def feed(buf: bytes):
+def feed(buf: bytes, max_frame=None):
     """(frames, leftover) — parse complete frames from buf."""
     frames = []
     pos = 0
@@ -280,6 +280,9 @@ def feed(buf: bytes):
             return frames, buf[start:]
         if flen < 6:
             raise ProtoError(f"bad frame len {flen}")
+        if max_frame and flen > max_frame:
+            raise ProtoError(
+                f"frame len {flen} over max-frame-size {max_frame}")
         if end - pos < flen:
             return frames, buf[start:]
         p = pos

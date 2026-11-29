@@ -120,6 +120,9 @@ typedef struct {
     u_char      *pos;
     u_char      *end;
     ngx_pool_t  *pool;
+    unsigned     err:1;    /* sticky: any failed write poisons the wbuf —
+                            a partially-written kv is corrupt payload,
+                            never silently commit it */
 } ngx_xnap_wbuf_t;
 
 typedef struct {
@@ -354,6 +357,10 @@ struct ngx_http_xngin_ctx_s {
     uint32_t                  cache_ttl;
 
     ngx_str_t                 request_id; /* shared NOTIFY correlation id */
+    ngx_str_t                 ja4h;       /* request-scoped JA4H pair,
+                                             computed once per request */
+    ngx_str_t                 ja4h_raw;
+    unsigned                  ja4h_done:1;
 
     /* verdict-time mutations */
     ngx_str_t                 req_body;
@@ -544,7 +551,10 @@ ngx_uint_t  ngx_http_xngin_step_fail(ngx_http_xngin_loc_conf_t *lcf,
 ngx_uint_t  ngx_http_xngin_step_mode(ngx_http_xngin_loc_conf_t *lcf,
                 ngx_http_xngin_ctx_t *ctx);
 ngx_int_t   ngx_http_xngin_build_notify(ngx_http_request_t *r,
-                ngx_http_xngin_ctx_t *ctx, ngx_xnap_wbuf_t *wb);
+                ngx_http_xngin_ctx_t *ctx, ngx_xnap_wbuf_t *wb,
+                unsigned slim);
+ngx_int_t   ngx_http_xngin_frame_fits(ngx_http_xngin_conn_t *conn,
+                uint64_t sid, uint64_t fid, size_t payload_len);
 unsigned    ngx_http_xngin_hdr_pass(ngx_http_xngin_loc_conf_t *lcf,
                 ngx_str_t *key);
 ngx_int_t   ngx_http_xngin_emit_headers(ngx_xnap_wbuf_t *wb,

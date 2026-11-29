@@ -350,6 +350,58 @@ def test_limit_except_inherits_xngin(stack):
     assert st == 403
 
 
+def test_oversize_notify_fails_locally(stack):
+    """H-2 regression: a NOTIFY that can't fit the negotiated
+    max-frame-size even after dropping optional fields must fail the
+    step locally — emitting it would make the agent kill the conn and
+    every co-tenant stream on it."""
+    s = stack(agents_rules=[ALLOW],
+              srv_extra="large_client_header_buffers 4 32k;").start()
+    st, _, _ = s.request("/", headers={"x-pad": "x" * 20000})
+    assert st == 503             # fail=close default; agent saw nothing
+    st, _, _ = s.request("/")    # the agent conn survived
+    assert st == 200
+    time.sleep(0.7)
+    # notifies: the start() health probe + the healthy second request —
+    # the 20KB one was never emitted to the agent
+    assert s.agents[0].stats()["notifies"] == 2
+
+
+def test_oversize_notify_slims_and_passes(stack):
+    """H-2 regression: when the payload only barely exceeds
+    max-frame-size, dispatch drops the optional bulk fields
+    (ja4h-raw/ch-raw/quic-tp) and re-encodes — the request is still
+    inspected.  A big cookie doubles as NOTIFY bulk: it ships once in
+    the headers KVL and again in ja4h-raw."""
+    s = stack(agents_rules=[ALLOW],
+              srv_extra="large_client_header_buffers 4 32k;").start()
+    cookie = "sess=" + "y" * 8100
+    st, _, _ = s.request("/", headers={"cookie": cookie})
+    assert st == 200
+    time.sleep(0.7)
+    ntf = s.agents[0].stats()["last_notify"]
+    assert ntf["ja4h"]
+    assert "ja4h-raw" not in ntf      # slim path re-encoded it away
+    assert any(h[0] == "cookie" and h[1].startswith("sess=yyyy")
+               for h in ntf["headers"])
+
+
+def test_cookie_notify_bound_not_truncated(stack):
+    """H-3 regression: ja4h-raw re-emits every cookie name=value pair
+    but the fast-path bound didn't count them — a ~2KB cookie produced
+    a silently truncated NOTIFY frame that killed the agent conn."""
+    s = stack(agents_rules=[ALLOW]).start()
+    cookie = "sess=" + "y" * 2000
+    st, _, _ = s.request("/", headers={"cookie": cookie})
+    assert st == 200
+    st, _, _ = s.request("/")         # conn survived -> co-tenant ok
+    assert st == 200
+    time.sleep(0.7)
+    ntf = s.agents[0].stats()["last_notify"]
+    assert ntf["ja4h-raw"]
+    assert ntf["ja4h"]
+
+
 def test_body_inspect(stack):
     rules = {"default": {"action": "allow"}, "rules": [
         {"match": {"uri_contains": "/post", "body_contains": "evil"},
@@ -1725,6 +1777,23 @@ def test_chain_all_allow(stack):
     assert st == 200
     time.sleep(0.7)
     assert s.agents[1].stats().get("notifies", 0) >= 1
+
+
+def test_request_id_stable_across_steps(stack):
+    """request-id lows: the NOTIFY request-id is minted once per request
+    — sequential chain steps re-emit the same id (SPEC: it identifies
+    the request, not the stream).  Also covers the '%uAi' format bug
+    that emitted a literal 'i' in the id."""
+    s = stack(agents_rules=[ALLOW, ALLOW],
+              extra_groups={"auth": [0], "waf2": [1]},
+              loc_group=CHAIN2).start()
+    st, _, _ = s.request("/")
+    assert st == 200
+    time.sleep(0.7)
+    rid1 = s.agents[0].stats()["last_notify"]["request-id"]
+    rid2 = s.agents[1].stats()["last_notify"]["request-id"]
+    assert rid1 == rid2
+    assert all(c.isdigit() or c == "-" for c in rid1)
 
 
 def test_chain_step_fail_open(stack):

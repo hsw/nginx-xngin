@@ -874,7 +874,8 @@ ngx_http_xngin_resp_collect(ngx_http_request_t *r,
    Content-Length (>0), 0 when none/unknown */
 static ngx_int_t
 ngx_http_xngin_resp_notify(ngx_http_request_t *r,
-    ngx_http_xngin_ctx_t *ctx, ngx_xnap_wbuf_t *wb, off_t body_len)
+    ngx_http_xngin_ctx_t *ctx, ngx_xnap_wbuf_t *wb, off_t body_len,
+    unsigned slim)
 {
     ngx_http_xngin_loc_conf_t *lcf;
     ngx_str_t                  msg = ngx_string("http-response");
@@ -925,10 +926,12 @@ ngx_http_xngin_resp_notify(ngx_http_request_t *r,
 
     /* request context the response-side message lacks by default:
        filtered request headers, JA4, and operator vars let a stateless
-       agent correlate this response with the caller */
-    if (ngx_http_xngin_emit_headers(wb, "req-headers",
-                                    &r->headers_in.headers, lcf)
-        != NGX_OK)
+       agent correlate this response with the caller — optional bulk,
+       first to go when the frame is over the negotiated cap */
+    if (!slim
+        && ngx_http_xngin_emit_headers(wb, "req-headers",
+                                       &r->headers_in.headers, lcf)
+           != NGX_OK)
     {
         return NGX_ERROR;
     }
@@ -966,7 +969,7 @@ ngx_http_xngin_resp_notify(ngx_http_request_t *r,
                              ctx->dec_name.len);
     }
 
-    return NGX_OK;
+    return wb->err ? NGX_ERROR : NGX_OK;
 }
 
 
@@ -1048,10 +1051,29 @@ ngx_http_xngin_resp_dispatch(ngx_http_xngin_ctx_t *rctx)
     if (ngx_http_xngin_resp_notify(r, ctx, &wb,
                                    rctx->body_stream
                                    ? r->headers_out.content_length_n
-                                   : (off_t) ctx->resp_held_len)
+                                   : (off_t) ctx->resp_held_len, 0)
         != NGX_OK)
     {
         return NGX_ERROR;
+    }
+
+    if (ngx_http_xngin_frame_fits(conn, rctx->stream_id, rctx->frame_id,
+                                  wb.pos - wb.start) != NGX_OK)
+    {
+        /* over the negotiated frame cap: drop the optional bulk field
+           (req-headers) and re-encode; if it still doesn't fit, fail
+           locally — emitting it would get the conn killed */
+        ngx_xnap_wbuf_init(&wb, r->pool, 2048);
+        if (ngx_http_xngin_resp_notify(r, ctx, &wb,
+                                       rctx->body_stream
+                                       ? r->headers_out.content_length_n
+                                       : (off_t) ctx->resp_held_len, 1)
+                != NGX_OK
+            || ngx_http_xngin_frame_fits(conn, rctx->stream_id,
+                    rctx->frame_id, wb.pos - wb.start) != NGX_OK)
+        {
+            return NGX_ERROR;
+        }
     }
 
     if (rctx->body_stream || ctx->resp_held_len) {

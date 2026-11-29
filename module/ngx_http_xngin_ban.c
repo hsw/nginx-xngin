@@ -316,7 +316,7 @@ ngx_http_xngin_ban_add(ngx_http_xngin_main_conf_t *mmcf, ngx_uint_t kind,
 
     ngx_log_error(NGX_LOG_NOTICE, ngx_cycle->log, 0,
                   "xngin: %s ban added for \"%V\" by group \"%V\" "
-                  "(ttl %ui)",
+                  "(ttl %uD)",
                   kind == XNAP_BAN_IP ? "ip" : "ja4", key, &group->name,
                   ttl);
 

@@ -2075,7 +2075,7 @@ ngx_http_xngin_var_score(ngx_http_request_t *r,
         return NGX_ERROR;
     }
 
-    v->len = ngx_sprintf(p, "%i", ctx->score) - p;
+    v->len = ngx_sprintf(p, "%L", ctx->score) - p;
     v->data = p;
     v->valid = 1;
     v->no_cacheable = 0;

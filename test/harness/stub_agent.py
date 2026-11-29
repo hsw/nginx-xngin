@@ -187,7 +187,9 @@ class Conn:
                 if not data:
                     return
                 self.buf += data
-                frames, self.buf = xnap.feed(self.buf)
+                # receivers MUST reject frames over the negotiated
+                # max-frame-size — same conn-drop the real SDKs do
+                frames, self.buf = xnap.feed(self.buf, max_frame=16384)
                 for fr in frames:
                     out = await self.handle(fr)
                     if out is not None:

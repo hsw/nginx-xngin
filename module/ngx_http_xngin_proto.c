@@ -6,8 +6,9 @@ ngx_xnap_wbuf_init(ngx_xnap_wbuf_t *wb, ngx_pool_t *pool, size_t cap)
 {
     wb->start = ngx_palloc(pool, cap);
     wb->pos = wb->start;
-    wb->end = wb->start + cap;
+    wb->end = wb->start ? wb->start + cap : wb->start;
     wb->pool = pool;
+    wb->err = (wb->start == NULL);
 }
 
 
@@ -20,6 +21,7 @@ ngx_xnap_wbuf_init_fixed(ngx_xnap_wbuf_t *wb, u_char *start, u_char *end)
     wb->pos = start;
     wb->end = end;
     wb->pool = NULL;
+    wb->err = 0;
 }
 
 
@@ -29,11 +31,16 @@ ngx_xnap_wbuf_ensure(ngx_xnap_wbuf_t *wb, size_t n)
     size_t   size, used;
     u_char  *p;
 
+    if (wb->err) {
+        return NGX_ERROR;
+    }
+
     if ((size_t) (wb->end - wb->pos) >= n) {
         return NGX_OK;
     }
 
     if (wb->pool == NULL) {
+        wb->err = 1;
         return NGX_ERROR;   /* fixed buffer: no growth allowed */
     }
 
@@ -46,6 +53,7 @@ ngx_xnap_wbuf_ensure(ngx_xnap_wbuf_t *wb, size_t n)
 
     p = ngx_palloc(wb->pool, size);
     if (p == NULL) {
+        wb->err = 1;
         return NGX_ERROR;
     }
 

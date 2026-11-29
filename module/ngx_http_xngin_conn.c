@@ -429,7 +429,7 @@ ngx_http_xngin_conn_queue(ngx_http_xngin_conn_t *c, u_char type,
 
     flen = 1 + 4 + ngx_xnap_varint_len(sid) + ngx_xnap_varint_len(fid);
 
-    if (len > XNAP_MAX_FRAME_HARD - flen) {
+    if (len > XNAP_MAX_FRAME_HARD - flen || flen + len > c->max_frame) {
         ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
                       "xngin: refusing to send %uz byte %d frame to %V",
                       len, type, &c->agent->url_text);
@@ -512,7 +512,7 @@ ngx_http_xngin_conn_queue_ref(ngx_http_xngin_conn_t *c, u_char type,
 
     flen = 1 + 4 + ngx_xnap_varint_len(sid) + ngx_xnap_varint_len(fid);
 
-    if (len > XNAP_MAX_FRAME_HARD - flen) {
+    if (len > XNAP_MAX_FRAME_HARD - flen || flen + len > c->max_frame) {
         ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
                       "xngin: refusing to send %uz byte %d frame to %V",
                       len, type, &c->agent->url_text);
@@ -665,6 +665,14 @@ ngx_http_xngin_conn_pkt_commit(ngx_http_xngin_conn_t *c, ngx_xnap_pkt_t *pkt,
     payload = pkt->data + XNAP_PKT_HEADROOM;
     flen = 1 + 4 + ngx_xnap_varint_len(sid) + ngx_xnap_varint_len(fid)
            + payload_len;
+
+    if (flen > c->max_frame) {
+        ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
+                      "xngin: refusing to send %uz byte %d frame to %V",
+                      flen, type, &c->agent->url_text);
+        ngx_http_xngin_pkt_put(c, pkt);
+        return NGX_ERROR;
+    }
 
     /* whole header is written back-to-front into the headroom gap:
        flen varint lands first, so back up the total header size */
