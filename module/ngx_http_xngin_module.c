@@ -27,6 +27,8 @@ static char *ngx_http_xngin_mode(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
 static char *ngx_http_xngin_fail_mode(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
+static char *ngx_http_xngin_body_uninspectable(ngx_conf_t *cf,
+    ngx_command_t *cmd, void *conf);
 static char *ngx_http_xngin_cache_key_set(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
 static char *ngx_http_xngin_tls_deny_add(ngx_conf_t *cf, ngx_command_t *cmd,
@@ -160,6 +162,13 @@ static ngx_command_t ngx_http_xngin_commands[] = {
       ngx_conf_set_size_slot,
       NGX_HTTP_LOC_CONF_OFFSET,
       offsetof(ngx_http_xngin_loc_conf_t, body_max),
+      NULL },
+
+    { ngx_string("xngin_body_uninspectable"),
+      NGX_HTTP_LOC_CONF|NGX_CONF_TAKE1,
+      ngx_http_xngin_body_uninspectable,
+      NGX_HTTP_LOC_CONF_OFFSET,
+      offsetof(ngx_http_xngin_loc_conf_t, body_uninspect),
       NULL },
 
     { ngx_string("xngin_body_replace"),
@@ -442,6 +451,7 @@ ngx_http_xngin_create_loc_conf(ngx_conf_t *cf)
     lcf->fail = NGX_CONF_UNSET_UINT;
     lcf->body_inspect = NGX_CONF_UNSET;
     lcf->body_max = NGX_CONF_UNSET_SIZE;
+    lcf->body_uninspect = NGX_CONF_UNSET_UINT;
     lcf->body_replace = NGX_CONF_UNSET;
     lcf->upload_drain = NGX_CONF_UNSET;
     lcf->response = NGX_CONF_UNSET;
@@ -469,6 +479,8 @@ ngx_http_xngin_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
     ngx_conf_merge_uint_value(conf->fail, prev->fail, XNAP_FAIL_CLOSE);
     ngx_conf_merge_value(conf->body_inspect, prev->body_inspect, 0);
     ngx_conf_merge_size_value(conf->body_max, prev->body_max, 64 * 1024);
+    ngx_conf_merge_uint_value(conf->body_uninspect, prev->body_uninspect,
+                              XNAP_BODYUNSPEC_DENY);
     ngx_conf_merge_value(conf->body_replace, prev->body_replace, 1);
     ngx_conf_merge_value(conf->upload_drain, prev->upload_drain, 1);
     ngx_conf_merge_value(conf->response, prev->response, 0);
@@ -1114,6 +1126,29 @@ ngx_http_xngin_fail_mode(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 }
 
 
+static char *
+ngx_http_xngin_body_uninspectable(ngx_conf_t *cf, ngx_command_t *cmd,
+    void *conf)
+{
+    ngx_http_xngin_loc_conf_t *lcf = conf;
+    ngx_str_t                 *value = cf->args->elts;
+
+    if (lcf->body_uninspect != NGX_CONF_UNSET_UINT) {
+        return "is duplicate";
+    }
+
+    if (ngx_strcmp(value[1].data, "deny") == 0) {
+        lcf->body_uninspect = XNAP_BODYUNSPEC_DENY;
+    } else if (ngx_strcmp(value[1].data, "pass") == 0) {
+        lcf->body_uninspect = XNAP_BODYUNSPEC_PASS;
+    } else {
+        return "expected deny|pass";
+    }
+
+    return NGX_CONF_OK;
+}
+
+
 /* xngin_group name [timeout=T] [fail=open|close] [mode=blocking|async]
    — repeatable: each line is one sequential step */
 static char *
@@ -1552,79 +1587,119 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
         }
     }
 
-    /* optional body capture */
+    /* optional body capture — also covers bodies without a declared
+       length (h1 chunked, h2/h3 DATA frames): those stream through the
+       same body filter and are cut off at xngin_body_max */
     if (lcf->body_inspect && !ctx->body_read
-        && r->headers_in.content_length_n > 0
-        && r->headers_in.content_length_n <= (off_t) lcf->body_max
-        && r->request_body == NULL)
+        && r->request_body == NULL
+        && (r->headers_in.content_length_n > 0 || r->headers_in.chunked))
     {
-        /* one contiguous capture buf is only needed when the agent may
-           replace the body upstream; xngin_body_replace off also turns
-           the streaming filter's zero-copy BODY frames into copies */
-        if (lcf->body_replace) {
-            r->request_body_in_single_buf = 1;
-        }
-        r->request_body_in_persistent_file = 0;
-        r->request_body_in_clean_file = 0;
+        unsigned over_cap;
 
-        /*
-         * Early dispatch: the NOTIFY goes out before the upload is
-         * buffered; BODY frames stream through the request body filter
-         * as chunks arrive, overlapping the upload with agent analysis.
-         * If dispatch fails inline (state DONE) the body is skipped
-         * entirely — same as any other early deny.
-         * Sequential groups can't stream: each step needs the whole
-         * body, so the chain waits for the buffered read to finish.
-         */
-        if (lcf->steps->nelts == 1) {
-            ctx->body_stream = 1;
-            ctx->in_handler = 1;
-            ngx_http_xngin_launch(r, ctx, lcf);
+        over_cap = r->headers_in.content_length_n > (off_t) lcf->body_max;
+
+        if (over_cap && lcf->body_uninspect == XNAP_BODYUNSPEC_DENY) {
+            /* declared body already over the inspection cap: refuse
+               before any round-trip — the unread upload is drained so
+               the keep-alive conn does not desynchronize */
+            ctx->own_resp = 1;
+            if (ngx_http_discard_request_body(r) != NGX_OK) {
+                return NGX_HTTP_INTERNAL_SERVER_ERROR;
+            }
+            return NGX_HTTP_REQUEST_ENTITY_TOO_LARGE;
         }
 
-        if (ctx->state == XNAP_ST_DONE) {
-            ctx->body_stream = 0;
+        /* under pass, sequential steps can't stream a capped prefix
+           and a >cap body can never be captured in full: fall through
+           to a headers-only notify (body-truncated marks it) instead
+           of buffering a body the agent never sees */
+        if (!over_cap || lcf->steps->nelts == 1) {
+
+            /* one contiguous capture buf is only needed when the agent
+               may replace the body upstream — and only when the whole
+               body is known to fit it (single-buf mode is never entered
+               for chunked reads or bodies past body_max, so forcing the
+               flag there would borrow read buffers that get recycled
+               mid-upload) */
+            if (lcf->body_replace
+                && !r->headers_in.chunked
+                && r->headers_in.content_length_n > 0
+                && r->headers_in.content_length_n <= (off_t) lcf->body_max)
+            {
+                r->request_body_in_single_buf = 1;
+            }
+            r->request_body_in_persistent_file = 0;
+            r->request_body_in_clean_file = 0;
+
+            /* the request body filter enforces the cap from here on:
+               under body_uninspectable=deny a body that grows past
+               body_max fails the read outright with 413 (chunked and
+               undeclared lengths can't be checked up front); under
+               pass the BODY stream truncates at the cap instead */
+            ctx->body_track = 1;
+
+            /*
+             * Early dispatch: the NOTIFY goes out before the upload is
+             * buffered; BODY frames stream through the request body
+             * filter as chunks arrive, overlapping the upload with
+             * agent analysis.  If dispatch fails inline (state DONE)
+             * the body is skipped entirely — same as any other early
+             * deny.  Sequential groups can't stream: each step needs
+             * the whole body, so the chain waits for the buffered read
+             * to finish.
+             */
+            if (lcf->steps->nelts == 1) {
+                ctx->body_stream = 1;
+                ctx->in_handler = 1;
+                ngx_http_xngin_launch(r, ctx, lcf);
+            }
+
+            if (ctx->state == XNAP_ST_DONE) {
+                ctx->body_stream = 0;
+                ctx->in_handler = 0;
+                return ctx->status;
+            }
+
+            rc = ngx_http_read_client_request_body(r,
+                                                 ngx_http_xngin_body_post);
             ctx->in_handler = 0;
-            return ctx->status;
-        }
 
-        rc = ngx_http_read_client_request_body(r, ngx_http_xngin_body_post);
-        ctx->in_handler = 0;
+            if (rc >= NGX_HTTP_SPECIAL_RESPONSE) {
+                return rc;
+            }
 
-        if (rc >= NGX_HTTP_SPECIAL_RESPONSE) {
+            /*
+             * Body post handler semantics: it IS the continuation — the
+             * machinery never re-enters phases.  For NGX_OK the post
+             * handler already ran inline (dispatch may have happened);
+             * for NGX_DONE/AGAIN the read completes later and the post
+             * handler drives resumption itself.  Either way the outcome
+             * now lives in ctx: decide the return code from it.
+             */
+            if (ctx->state == XNAP_ST_DONE) {
+                rc = ctx->status;         /* dispatch failed inline */
+            } else if (rc == NGX_AGAIN || rc == NGX_DONE) {
+                rc = NGX_DONE;            /* body read still in flight */
+            } else if (ctx->async) {
+                rc = NGX_DECLINED;        /* body consumed; fire+forget */
+            } else {
+                rc = NGX_DONE;            /* suspended: awaiting verdict */
+            }
+
+            /*
+             * ngx_http_read_client_request_body() takes a request
+             * reference that stock callers get released when the
+             * content-phase checker finalizes NGX_DONE.  The
+             * access-phase checker does not finalize NGX_DONE — our
+             * handler is re-entered on the verdict path instead — so
+             * release the reference here or the request ends with
+             * count 2, keepalive never re-arms, and the next request on
+             * this connection stalls in test_reading.
+             */
+            r->main->count--;
+
             return rc;
         }
-
-        /*
-         * Body post handler semantics: it IS the continuation — the
-         * machinery never re-enters phases.  For NGX_OK the post handler
-         * already ran inline (dispatch may have happened); for
-         * NGX_DONE/AGAIN the read completes later and the post handler
-         * drives resumption itself.  Either way the outcome now lives in
-         * ctx: decide the return code from it.
-         */
-        if (ctx->state == XNAP_ST_DONE) {
-            rc = ctx->status;         /* dispatch failed inline */
-        } else if (rc == NGX_AGAIN || rc == NGX_DONE) {
-            rc = NGX_DONE;            /* body read still in flight */
-        } else if (ctx->async) {
-            rc = NGX_DECLINED;        /* body consumed; fire-and-forget */
-        } else {
-            rc = NGX_DONE;            /* suspended: awaiting verdict */
-        }
-
-        /*
-         * ngx_http_read_client_request_body() takes a request reference
-         * that stock callers get released when the content-phase checker
-         * finalizes NGX_DONE.  The access-phase checker does not finalize
-         * NGX_DONE — our handler is re-entered on the verdict path
-         * instead — so release the reference here or the request ends
-         * with count 2, keepalive never re-arms, and the next request on
-         * this connection stalls in test_reading.
-         */
-        r->main->count--;
-
-        return rc;
     }
 
     ctx->body_read = 1;
@@ -1731,6 +1806,7 @@ ngx_http_xngin_body_post(ngx_http_request_t *r)
 
     ctx->body_read = 1;
     ctx->body_stream = 0;
+    ctx->body_track = 0;
     lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
 
     if (ctx->req_body_set && ctx->state == XNAP_ST_DONE) {
@@ -1822,6 +1898,7 @@ ngx_http_xngin_resume(ngx_http_request_t *r, ngx_int_t status)
          * lingering close → the response goes out, then the conn dies.
          */
         ctx->body_stream = 0;
+        ctx->body_track = 0;
         r->read_event_handler = ngx_http_test_reading;
         r->keepalive = 0;
         r->lingering_close = 1;

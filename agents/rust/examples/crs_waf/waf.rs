@@ -136,6 +136,11 @@ impl CrsWaf {
         if let Some(i) = tx.intervention() {
             return self.deny_of(i, &tx, profile);
         }
+        if req.body_truncated {
+            // phase-2 rules can't be fully evaluated on a truncated
+            // body — deny fail-closed instead of scoring a prefix
+            return Verdict::deny(403, "crs-waf: request body truncated");
+        }
         if !req.body.is_empty() {
             let _ = tx.append_request_body(&req.body);
         }
@@ -195,6 +200,10 @@ impl AgentHandler for CrsWaf {
     async fn early_verdict(&self, req: &Request) -> Option<Verdict> {
         if req.msg != "http-request" {
             return None;
+        }
+        if req.body_truncated {
+            return Some(Verdict::deny(403,
+                "crs-waf: request body truncated"));
         }
         let (profile, waf) = self.engine_for(req).ok()?;
         let mut tx = self.tx_request(waf, req, false).ok()?;

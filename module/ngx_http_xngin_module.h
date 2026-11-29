@@ -102,6 +102,10 @@
 #define XNAP_MODE_BLOCKING 0
 #define XNAP_MODE_ASYNC    1
 
+/* xngin_body_uninspectable: bodies exceeding the capture cap */
+#define XNAP_BODYUNSPEC_DENY 0
+#define XNAP_BODYUNSPEC_PASS 1
+
 extern ngx_module_t ngx_http_xngin_module;
 
 /* ---------- codec ---------- */
@@ -291,6 +295,15 @@ struct ngx_http_xngin_ctx_s {
     unsigned                  async:1;
     unsigned                  body_wait:1;
     unsigned                  body_read:1;
+    unsigned                  body_track:1;    /* body read is ours:
+                                                enforce body_max mid-read */
+    unsigned                  body_capped:1;   /* body exceeded body_max:
+                                                stream truncated / read
+                                                refused at the cap */
+    size_t                    body_seen;       /* body bytes observed by
+                                                the request body filter */
+    size_t                    body_fwd;        /* body bytes forwarded to
+                                                the agent (pass-mode cap) */
     unsigned                  body_stream:1;   /* NOTIFY sent, BODY frames
                                                 stream via the request
                                                 body filter (req) or
@@ -425,6 +438,7 @@ typedef struct {
     ngx_uint_t                fail;
     ngx_flag_t                body_inspect;
     size_t                    body_max;
+    ngx_uint_t                body_uninspect;  /* XNAP_BODYUNSPEC_* */
     ngx_flag_t                body_replace;
     ngx_flag_t                upload_drain;
     ngx_flag_t                response;

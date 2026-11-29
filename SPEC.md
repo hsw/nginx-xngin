@@ -181,7 +181,7 @@ v1 is `http-request`:
 | `request-id`  | STR          | engine request id, for log correlation    |
 | `vars`        | KVL          | nginx variables captured via `xngin_var` (e.g. `$ssl_client_s_dn`, GeoIP, userid) |
 | `body-len`    | UINT32       | declared Content-Length when known        |
-| `body-truncated` | TRUE      | present when body exceeded capture cap    |
+| `body-truncated` | TRUE      | present when the body was not — or will not be — captured in full: it exceeded `xngin_body_max`, or no capture ran at all |
 
 `headers` is filtered by `xngin_header_include` / `xngin_header_exclude`
 when configured — sensitive values such as `cookie` and `authorization`
@@ -192,6 +192,19 @@ only cross the wire when the operator allows them.
 Payload is raw body bytes. Chunks are arbitrary; `LAST` flag marks the end.
 An agent MAY return a VERDICT before `LAST` (headers-only decision), in which
 case the engine stops sending BODY frames for that stream.
+
+Bodies without a declared length (HTTP/1.1 `Transfer-Encoding: chunked`,
+HTTP/2 and HTTP/3 DATA without `content-length`) stream through the same
+BODY frames — `HAS_BODY` is set on the NOTIFY, `body-len` simply stays
+absent. `xngin_body_max` applies to them mid-stream: under
+`xngin_body_uninspectable deny` (the default) the engine fails the read
+with `413` once the body grows past the cap (a declared over-cap length is
+refused up front, before the NOTIFY); under `pass` the engine forwards the
+first `body_max` bytes and closes the body with `LAST|TRUNCATED`, so the
+agent can decide on a partial body it is told about. `body-truncated` in
+the NOTIFY flags the cases known up front; `TRUNCATED` on the last BODY
+frame flags truncation discovered mid-stream. Agents with body rules
+SHOULD treat either as a deny signal.
 
 In the agent→engine direction, BODY frames carry a streamed replacement
 body after a `body-stream` VERDICT (§4.3): the stream stays open, the

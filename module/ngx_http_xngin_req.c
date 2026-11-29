@@ -389,13 +389,16 @@ ngx_http_xngin_build_notify(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
     {
         unsigned has_body;
 
-        has_body = ngx_http_xngin_body_in_mem(r);
+        has_body = ctx->body_stream || ngx_http_xngin_body_in_mem(r);
 
         if (lcf->body_inspect
-            && (r->headers_in.content_length_n > 0 || r->headers_in.chunked)
-            && !has_body)
+            && (r->headers_in.content_length_n > (off_t) lcf->body_max
+                || ((r->headers_in.content_length_n > 0
+                     || r->headers_in.chunked)
+                    && !has_body)))
         {
-            /* body exists but was not captured */
+            /* body exists but was not — or will not be — captured in
+               full: over the capture cap, or not captured at all */
             ngx_xnap_wbuf_kv_bool(wb, "body-truncated", 1);
         }
     }
@@ -434,11 +437,13 @@ ngx_http_xngin_body_in_mem(ngx_http_request_t *r)
 ngx_int_t
 ngx_http_xngin_send_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
 {
-    ngx_http_request_body_t *rb = r->request_body;
-    ngx_chain_t             *cl;
-    size_t                   chunk_max, n, remaining = 0;
-    u_char                  *pos;
-    uint32_t                 flags;
+    ngx_http_request_body_t     *rb = r->request_body;
+    ngx_http_xngin_loc_conf_t   *lcf;
+    ngx_chain_t                 *cl;
+    size_t                       chunk_max, n, remaining = 0;
+    u_char                      *pos;
+    uint32_t                     flags;
+    unsigned                     trunc = 0;
 
     if (rb == NULL) {
         return NGX_OK;
@@ -471,6 +476,14 @@ ngx_http_xngin_send_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
         return NGX_OK;
     }
 
+    lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
+    if (remaining > lcf->body_max) {
+        /* buffered read ran past the cap (client_body_buffer_size was
+           raised above body_max): ship the prefix, flag it truncated */
+        trunc = 1;
+        remaining = lcf->body_max;
+    }
+
     /* frame payload must fit the negotiated max-frame-size */
     chunk_max = ctx->conn->max_frame;
     chunk_max = (chunk_max > 64) ? chunk_max - 32 : chunk_max;
@@ -484,13 +497,18 @@ ngx_http_xngin_send_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
 
         pos = cl->buf->pos;
 
-        while (pos < cl->buf->last) {
+        while (pos < cl->buf->last && remaining) {
             n = cl->buf->last - pos;
             if (n > chunk_max) {
                 n = chunk_max;
             }
+            if (n > remaining) {
+                n = remaining;
+            }
             remaining -= n;
-            flags = remaining ? 0 : XNAP_FL_BODY_LAST;
+            flags = remaining ? 0
+                              : (XNAP_FL_BODY_LAST
+                                 | (trunc ? XNAP_FL_BODY_TRUNCATED : 0));
 
             if (ngx_http_xngin_conn_queue_ref(ctx->conn, XNAP_FRAME_BODY,
                                               flags, ctx->stream_id,
@@ -592,16 +610,17 @@ static ngx_http_request_body_filter_pt ngx_http_xngin_next_body_filter;
 static ngx_int_t
 ngx_http_xngin_request_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
 {
-    ngx_int_t               rc, qrc;
-    ngx_chain_t            *cl;
-    ngx_buf_t              *b;
-    ngx_http_xngin_ctx_t   *ctx;
-    ngx_http_xngin_conn_t  *conn;
-    size_t                  chunk_max, n;
-    u_char                 *pos;
-    uint32_t                flags;
-    int64_t                 t0;
-    unsigned                last;
+    ngx_int_t                  rc, qrc;
+    ngx_chain_t               *cl;
+    ngx_buf_t                 *b;
+    ngx_http_xngin_ctx_t      *ctx;
+    ngx_http_xngin_conn_t     *conn;
+    ngx_http_xngin_loc_conf_t *lcf;
+    size_t                     chunk_max, n, want, give, avail;
+    u_char                    *pos;
+    uint32_t                   flags;
+    int64_t                    t0;
+    unsigned                   last, over;
 
     rc = ngx_http_xngin_next_body_filter(r, in);
     if (rc != NGX_OK) {
@@ -609,7 +628,56 @@ ngx_http_xngin_request_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
     }
 
     ctx = ngx_http_get_module_ctx(r, ngx_http_xngin_module);
-    if (ctx == NULL || !ctx->body_stream) {
+    if (ctx == NULL || !ctx->body_track) {
+        return rc;
+    }
+
+    lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
+
+    if (lcf->body_uninspect == XNAP_BODYUNSPEC_DENY) {
+        /* bodies with a declared length >cap never get here (refused
+           in the phase handler); chunked/undeclared lengths can only
+           be caught mid-read, so count what actually arrives and fail
+           the read like client_max_body_size does */
+        for (cl = in; cl; cl = cl->next) {
+            b = cl->buf;
+            if (b) {
+                ctx->body_seen += b->last - b->pos;
+            }
+        }
+
+        if (ctx->body_seen > lcf->body_max) {
+            ctx->body_track = 0;
+            ctx->body_stream = 0;
+            ctx->body_capped = 1;
+
+            /* tear down the verdict wait now — the request is being
+               finalized out from under the normal resume path */
+            if (ctx->timer && ctx->timer->timer_set) {
+                ngx_del_timer(ctx->timer);
+            }
+            if (ctx->conn && ctx->state == XNAP_ST_SENT) {
+                ngx_http_xngin_conn_send(ctx->conn, XNAP_FRAME_ABORT, 0,
+                                       ctx->stream_id, ctx->frame_id++,
+                                       NULL, 0);
+                ngx_http_xngin_stream_del(ctx->conn, ctx->stream_id);
+                ctx->conn = NULL;
+            }
+            ctx->state = XNAP_ST_DONE;
+            ctx->status = NGX_HTTP_REQUEST_ENTITY_TOO_LARGE;
+            ctx->own_resp = 1;
+            if (ctx->counted) {
+                r->main->count--;
+                ctx->counted = 0;
+            }
+
+            /* the client may keep uploading past the refusal */
+            r->lingering_close = 1;
+            return NGX_HTTP_REQUEST_ENTITY_TOO_LARGE;
+        }
+    }
+
+    if (!ctx->body_stream) {
         return rc;
     }
 
@@ -623,7 +691,7 @@ ngx_http_xngin_request_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
 
     t0 = ngx_http_xngin_now_us();
 
-    for (cl = in; cl; cl = cl->next) {
+    for (cl = in; cl && ctx->body_stream; cl = cl->next) {
         b = cl->buf;
         if (b == NULL || b->in_file) {
             continue;
@@ -649,11 +717,22 @@ ngx_http_xngin_request_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
         }
 
         while (pos < b->last) {
-            n = b->last - pos;
-            if (n > chunk_max) {
-                n = chunk_max;
-            }
-            flags = (last && pos + n == b->last) ? XNAP_FL_BODY_LAST : 0;
+            /* xngin_body_uninspectable=pass: forward at most body_max
+               bytes, then close the stream truncated */
+            avail = (lcf->body_max > ctx->body_fwd)
+                    ? lcf->body_max - ctx->body_fwd : 0;
+
+            want = b->last - pos;
+            give = (avail < chunk_max) ? avail : chunk_max;
+            n = (want < give) ? want : give;
+
+            /* cap — not max-frame-size — bound the frame and data
+               remains: this is the last frame the agent gets */
+            over = want > give && give == avail;
+
+            flags = over ? (XNAP_FL_BODY_LAST | XNAP_FL_BODY_TRUNCATED)
+                         : ((last && pos + n == b->last)
+                            ? XNAP_FL_BODY_LAST : 0);
 
             if (r->request_body_in_single_buf) {
                 qrc = ngx_http_xngin_conn_queue_ref(
@@ -670,10 +749,16 @@ ngx_http_xngin_request_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
                 return rc;   /* conn_failed will resolve the request */
             }
 
+            ctx->body_fwd += n;
+            pos += n;
+
             if (flags & XNAP_FL_BODY_LAST) {
                 ctx->body_stream = 0;
+                if (flags & XNAP_FL_BODY_TRUNCATED) {
+                    ctx->body_capped = 1;
+                }
+                break;
             }
-            pos += n;
         }
     }
 

@@ -11,6 +11,15 @@ import time
 
 import pytest
 
+import h2fp as h2
+import stacklib
+
+requires_h2 = pytest.mark.skipif(
+    not stacklib.HAVE_H2, reason="nginx built without http_v2")
+requires_h3 = pytest.mark.skipif(
+    not (stacklib.HAVE_H3 and stacklib.HAVE_CURL_H3),
+    reason="needs nginx http_v3/QUIC + curl --http3")
+
 
 ALLOW = {"default": {"action": "allow", "score": 0, "reason": "clean",
                      "vars": {"rule": "default-allow"}},
@@ -148,6 +157,164 @@ def test_body_inspect(stack):
     st, _, _ = s.request("/post", method="POST", data=b"harmless",
                          headers={"content-type": "text/plain"})
     assert st == 200
+
+
+def _chunked_post(port, path, body):
+    """h1 POST over Transfer-Encoding: chunked (no Content-Length)."""
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        c.request("POST", path, body=body, encode_chunked=True,
+                  headers={"content-type": "text/plain"})
+        r = c.getresponse()
+        status = r.status
+        r.read()
+        return status
+    finally:
+        c.close()
+
+
+def test_chunked_body_inspect(stack):
+    """chunked h1 bodies reach the agent — undeclared lengths used to
+    skip capture entirely (headers-only notify, body never inspected)."""
+    rules = {"default": {"action": "allow"}, "rules": [
+        {"match": {"uri_contains": "/post", "body_contains": "union select"},
+         "verdict": {"action": "deny", "status": 403,
+                     "reason": "body sqli"}}]}
+    s = stack(agents_rules=[rules],
+              loc_extra="xngin_body_inspect on; xngin_body_max 16k;").start()
+    assert _chunked_post(s.listen_port, "/post",
+                         b"x=1 union select password") == 403
+    assert _chunked_post(s.listen_port, "/post", b"harmless") == 200
+    time.sleep(0.7)
+    st = s.agents[0].stats()
+    assert st["bodies"] >= 1 and st["body_bytes"] > 0
+
+
+def test_body_over_cap_declared_deny(stack):
+    """default policy: declared Content-Length over the cap -> 413."""
+    s = stack(agents_rules=[ALLOW],
+              loc_extra="xngin_body_inspect on; xngin_body_max 16;").start()
+    st, _, _ = s.request("/post", method="POST",
+                         data=b"0123456789abcdefTAIL",
+                         headers={"content-type": "text/plain"})
+    assert st == 413
+
+
+def test_chunked_body_over_cap_deny(stack):
+    """default policy: a chunked body that grows past the cap mid-read
+    is refused with 413 — it can't be checked up front."""
+    s = stack(agents_rules=[ALLOW],
+              loc_extra="xngin_body_inspect on; xngin_body_max 16;").start()
+    assert _chunked_post(s.listen_port, "/post",
+                         b"0123456789abcdefTAIL") == 413
+
+
+def test_body_over_cap_pass(stack):
+    """xngin_body_uninspectable pass: the agent gets the capped prefix
+    plus a truncated signal to decide on."""
+    s = stack(agents_rules=[ALLOW],
+              loc_extra="xngin_body_inspect on; xngin_body_max 16; "
+                        "xngin_body_uninspectable pass;").start()
+    # chunked first: truncation is discovered mid-stream (TRUNCATED on
+    # the last BODY frame); the declare-over-cap request carries the
+    # body-truncated field in the notify itself
+    assert _chunked_post(s.listen_port, "/post",
+                         b"0123456789abcdefTAIL") == 200
+    st, _, _ = s.request("/post", method="POST",
+                         data=b"0123456789abcdefTAIL",
+                         headers={"content-type": "text/plain"})
+    assert st == 200
+    time.sleep(0.7)
+    stats = s.agents[0].stats()
+    assert stats["body_bytes"] == 32          # two 16-byte prefixes
+    assert stats["body_trunc"] == 2
+    assert stats["last_notify"].get("body-truncated") is True
+
+
+@requires_h2
+def test_h2_body_inspect_no_content_length(stack):
+    """h2 DATA frames with no content-length: the body streams to the
+    agent — same undeclared-length hole, over h2."""
+    h2_conn = pytest.importorskip("h2.connection")
+    h2_conf = pytest.importorskip("h2.config")
+    h2_ev = pytest.importorskip("h2.events")
+
+    def post(path, body):
+        conn = h2_conn.H2Connection(
+            config=h2_conf.H2Configuration(client_side=True,
+                                           header_encoding="utf-8"))
+        conn.initiate_connection()
+        conn.send_headers(
+            1, [(":method", "POST"), (":scheme", "http"),
+                (":authority", "127.0.0.1"), (":path", path)],
+            end_stream=False)
+        conn.send_data(1, body, end_stream=True)
+        sock = socket.create_connection(("127.0.0.1", s.listen_port), 5)
+        status = None
+        try:
+            sock.sendall(conn.data_to_send())
+            done = False
+            while not done:
+                data = sock.recv(65535)
+                if not data:
+                    break
+                for ev in conn.receive_data(data):
+                    if isinstance(ev, h2_ev.ResponseReceived):
+                        for k, v in ev.headers:
+                            if k == ":status":
+                                status = int(v)
+                    if isinstance(ev, (h2_ev.StreamEnded,
+                                       h2_ev.StreamReset)):
+                        done = True
+                out = conn.data_to_send()
+                if out:
+                    sock.sendall(out)
+        finally:
+            sock.close()
+        return status
+
+    rules = {"default": {"action": "allow"}, "rules": [
+        {"match": {"uri_contains": "/post", "body_contains": "union select"},
+         "verdict": {"action": "deny", "status": 403,
+                     "reason": "body sqli"}}]}
+    s = stack(agents_rules=[rules], srv_extra="http2 on;",
+              loc_extra="xngin_body_inspect on; xngin_body_max 16k;").start()
+    assert post("/post", b"x=1 union select password") == 403
+    assert post("/post", b"harmless") == 200
+    time.sleep(0.7)
+    st = s.agents[0].stats()
+    assert st["bodies"] >= 1 and st["body_bytes"] > 0
+
+
+@pytest.fixture(scope="module")
+def miniwaf_bin():
+    """release-build the mini_waf example agent; skip when cargo or
+    the toolchain is missing."""
+    repo = os.path.abspath(os.path.join(os.path.dirname(__file__),
+                                        "..", ".."))
+    bindir = os.path.join(repo, "agents", "rust")
+    try:
+        r = subprocess.run(
+            ["cargo", "build", "--release", "--example", "mini_waf"],
+            cwd=bindir, capture_output=True, text=True, timeout=600)
+    except OSError:
+        pytest.skip("cargo unavailable")
+    b = os.path.join(bindir, "target", "release", "examples", "mini_waf")
+    if r.returncode != 0 or not os.path.exists(b):
+        pytest.skip("mini_waf build failed")
+    return b
+
+
+def test_chunked_body_miniwaf(stack, miniwaf_bin):
+    """the reported PoC end to end: a chunked POST carrying a body-sqli
+    payload is denied by the shipped regex WAF."""
+    s = stack(agents_rules=[ALLOW],
+              loc_extra="xngin_body_inspect on; xngin_body_max 16k;",
+              go_agent=[miniwaf_bin, "--listen", "{listen}",
+                        "--threshold", "80"]).start()
+    assert _chunked_post(s.listen_port, "/post",
+                         b"x=1 union select password") == 403
+    assert _chunked_post(s.listen_port, "/post", b"harmless") == 200
 
 
 def test_verdict_cache(stack):
@@ -1730,15 +1897,6 @@ def test_resp_gzip_over_cap_bypasses(stack):
 
 
 # ---- HTTP/2 connection fingerprint (Akamai format) ----
-
-import h2fp as h2
-import stacklib
-
-requires_h2 = pytest.mark.skipif(
-    not stacklib.HAVE_H2, reason="nginx built without http_v2")
-requires_h3 = pytest.mark.skipif(
-    not (stacklib.HAVE_H3 and stacklib.HAVE_CURL_H3),
-    reason="needs nginx http_v3/QUIC + curl --http3")
 
 H2_SETTINGS = [(h2.S_TABLE, 8192), (h2.S_STREAMS, 100),
                (h2.S_WINDOW, 6291456), (h2.S_FRAME, 16384),

@@ -276,3 +276,26 @@ python3 -m pytest test/cases -q
     we emit `rtt_us/2_ttl` from CH→client-Finished (msg_cb
     timestamps, `ngx_gettimeofday` for real µs — `ngx_time_t` has no
     `usec` field) + `IP_TTL`/`IPV6_UNICAST_HOPS` getsockopt.
+- `ngx_http_top_request_body_filter` runs AFTER the length/chunked
+  decoders and BEFORE save_filter — the `in` chain carries decoded
+  body bytes (h1 chunked framing is already stripped; h2/h3 deliver
+  decoded DATA). Chaining at `top` is the right seam for body
+  inspection. A filter error >= NGX_HTTP_SPECIAL_RESPONSE (e.g. 413)
+  aborts the body read like client_max_body_size does — tear the ctx
+  down yourself first (del_timer guarded on timer_set, ABORT +
+  stream_del, release ctx->counted, state=DONE, lingering_close=1).
+- `request_body_in_single_buf` is only meaningful for declared-length
+  non-chunked bodies that fit client_body_buffer_size — never set it
+  for chunked/undeclared reads or over-cap bodies; the flag switches
+  the streaming filter to zero-copy borrows of buffers that get
+  recycled mid-upload there.
+- Tests: `http.client` `request(..., encode_chunked=True)` sends a
+  real h1 chunked POST; hyper-h2 is pip-installed for h2c clients;
+  `go_agent=[bin, "--listen", "{listen}"]` slots a foreign agent
+  binary into a stack() lane (mini_waf fixture builds via
+  `cargo build --release --example mini_waf`).
+- `xngin_body_uninspectable deny|pass` (default deny): over-cap bodies
+  → 413 (up front when declared, mid-read for chunked/undeclared);
+  pass streams a body_max prefix + LAST|TRUNCATED. Agents with body
+  rules must treat `body-truncated`/TRUNCATED as deny — engine-local
+  refusals set `own_resp` so xngin_response doesn't re-inspect them.

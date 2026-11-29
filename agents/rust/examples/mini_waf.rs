@@ -97,6 +97,11 @@ impl AgentHandler for MiniWaf {
     /// verdict can go out at NOTIFY time — body rules never run on that
     /// stream (the engine stops sending BODY after the verdict).
     async fn early_verdict(&self, req: &Request) -> Option<Verdict> {
+        if req.body_truncated {
+            // engine already knows the capture is incomplete — a
+            // truncated body can hide a payload past the cap, deny
+            return Some(Verdict::deny(403, "waf-early: body truncated"));
+        }
         let (score, hits) = self.score_headers(req);
         if score < self.threshold {
             return None;
@@ -111,6 +116,12 @@ impl AgentHandler for MiniWaf {
     async fn handle(&self, req: &Request) -> Verdict {
         let mut score: i64 = 0;
         let mut hits: Vec<&'static str> = Vec::new();
+
+        if req.body_truncated {
+            // body rules can't be fully evaluated on a partial body —
+            // fail closed instead of scoring a prefix clean
+            return Verdict::deny(403, "waf: body truncated");
+        }
 
         for rule in &self.rules {
             if let Some(s) = Self::subject(rule, req) {

@@ -56,6 +56,7 @@ class Stats:
         self.controls = 0
         self.engine_hello = None
         self.last_body = None
+        self.body_trunc = 0
 
 
 stats = Stats()
@@ -245,6 +246,8 @@ class Conn:
             if st is not None:
                 st["bodies"].append(fr.payload)
                 stats.bodies += 1
+                if fr.flags & xnap.FL_BODY_TRUNCATED:
+                    stats.body_trunc += 1
                 if fr.flags & xnap.FL_BODY_LAST:
                     v = await self.decide(fr.sid)
                     if v is not None:
