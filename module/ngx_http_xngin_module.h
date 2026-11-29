@@ -632,6 +632,7 @@ ngx_int_t   ngx_http_xngin_ja4h(ngx_http_request_t *r, ngx_str_t *fp,
 ngx_int_t   ngx_http_xngin_ja4t_parse(u_char *pkt, size_t len,
                 ngx_pool_t *pool, ngx_str_t *out);
 ngx_str_t  *ngx_http_xngin_ja4t_get(ngx_connection_t *c);
+ngx_int_t   ngx_http_xngin_syn_ttl(ngx_connection_t *c);
 
 /* ---------- cache ---------- */
 

@@ -60,7 +60,7 @@ def compute_ja4t(pkt: bytes):
     while opt < opt_end:
         kind = tcp[opt]
         if len(kinds) == 40:
-            return None
+            break                     # kinds seen still fingerprint
         kinds.append(kind)
         if kind == 0:
             eol = True
@@ -70,10 +70,10 @@ def compute_ja4t(pkt: bytes):
             opt += 1
             continue
         if opt_end - opt < 2:
-            return None
+            break
         olen = tcp[opt + 1]
         if olen < 2 or olen > opt_end - opt:
-            return None
+            break                     # truncated option — keep kinds
         if not eol and kind == 2 and olen == 4:
             mss = (tcp[opt + 2] << 8) | tcp[opt + 3]
         if not eol and kind == 3 and olen == 3:

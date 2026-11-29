@@ -125,7 +125,7 @@ ngx_http_xngin_ja4t_parse(u_char *pkt, size_t len, ngx_pool_t *pool,
 
     for (opt = tcp + 20, opt_end = tcp + tcp_hlen; opt < opt_end; ) {
         if (nkinds == XNAP_JA4T_MAX_KINDS) {
-            return NGX_DECLINED;
+            break;   /* kinds seen still fingerprint */
         }
 
         kind = *opt;
@@ -143,12 +143,12 @@ ngx_http_xngin_ja4t_parse(u_char *pkt, size_t len, ngx_pool_t *pool,
         }
 
         if (opt_end - opt < 2) {
-            return NGX_DECLINED;
+            break;
         }
 
         olen = opt[1];
         if (olen < 2 || (size_t) (opt_end - opt) < olen) {
-            return NGX_DECLINED;
+            break;   /* truncated option — keep the kinds already read */
         }
 
         /* kinds after EOL stay in the list; MSS / wscale do not */

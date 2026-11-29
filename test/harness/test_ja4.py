@@ -79,7 +79,7 @@ def test_ja4_no_ext():
     j, jr = ja4.compute_ja4(build_ch([0x1301], {}))
     assert j[:10] == "t12i010000"               # legacy ver, no SNI/ALPN
     assert j.endswith("_000000000000")          # empty ext list → zeros
-    assert jr == "t12i010000_1301__"            # 4 fixed sections, empty tail
+    assert jr == "t12i010000_1301_"             # sig section absent
 
 
 def test_ja4_ext_sig_edges():
@@ -95,13 +95,13 @@ def test_ja4_ext_sig_edges():
         [0x1301], {0x0017: b"", 0x002b: sv}))
     assert j == f"t13i010200_{ja4._hash12('1301')}" \
                f"_{ja4._hash12('0017,002b')}"
-    assert jr == "t13i010200_1301_0017,002b_"   # empty sig section
+    assert jr == "t13i010200_1301_0017,002b"    # sig section absent
 
     # only SNI+ALPN: counted in _a but sorted ext list is empty → zeros
     j, jr = ja4.compute_ja4(build_ch(
         [0x1301], {0x0000: sni, 0x0010: alpn}))
     assert j == f"t12d0102h2_{ja4._hash12('1301')}_000000000000"
-    assert jr == "t12d0102h2_1301__"            # both lists empty
+    assert jr == "t12d0102h2_1301_"             # sig section absent
 
 
 def test_ja4_versions():
@@ -121,12 +121,16 @@ def test_ja4_versions():
         j, _ = ja4.compute_ja4(build_ch([0x1301], exts))
         assert j[:3] == want, f"{exts}: {j[:10]}"
 
-    # spec: no supported_versions → record-layer Protocol Version wins
-    # over the CH legacy_version (here 0x0303 → would be "12")
-    j, _ = ja4.compute_ja4(build_ch([0x1301], {}), record_ver=0x0301)
+    # spec: no supported_versions → the CH legacy_version is used
+    # (FoxIO/Wireshark semantics; the record version is not part of
+    # the fingerprint)
+    ch = bytearray(build_ch([0x1301], {}))
+    ch[4], ch[5] = 0x03, 0x01                      # legacy_version = 1.0
+    j, _ = ja4.compute_ja4(bytes(ch))
     assert j[:3] == "t10"
-    j, _ = ja4.compute_ja4(build_ch([0x1301], {0x002b: sv(0x0304)}),
-                           record_ver=0x0301)
+    ch = bytearray(build_ch([0x1301], {0x002b: sv(0x0304)}))
+    ch[4], ch[5] = 0x03, 0x01
+    j, _ = ja4.compute_ja4(bytes(ch))
     assert j[:3] == "t13"      # supported_versions still wins
 
 
@@ -139,14 +143,14 @@ def test_ja4_count_caps():
 
 
 def test_ja4_alpn_edges():
-    """first proto only; 2-byte GREASE skipped; non-alnum → hex nibbles."""
+    """first proto only; GREASE hex-encodes; non-alnum → hex nibbles."""
     def alpn_list(*protos):
         l = b"".join(bytes([len(p)]) + p for p in protos)
         return u16s(len(l)) + l
 
     cases = [
         (alpn_list(b"h2", b"http/1.1"), "h2"),   # first only
-        (alpn_list(b"\x1a\x1a", b"h2"), "h2"),   # GREASE skipped
+        (alpn_list(b"\x1a\x1a", b"h2"), "1a"),   # GREASE → hex
         (alpn_list(b"\xff\x80"), "f0"),          # hex nibbles
         (None, "00"),                            # no ALPN ext
     ]
@@ -211,7 +215,7 @@ def test_ja4one_no_dynamic():
     o, orr = ja4.compute_ja4one(build_ch(
         [0x1301], {0x0029: b"\x00" * 8, 0x0015: b""}))
     assert o == f"t12i010000_{ja4._hash12('1301')}_000000000000"
-    assert orr == "t12i010000_1301__"
+    assert orr == "t12i010000_1301_"
 
 
 def test_ja4_bad():

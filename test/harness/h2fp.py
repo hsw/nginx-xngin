@@ -23,7 +23,7 @@ S_TABLE, S_PUSH, S_STREAMS, S_WINDOW, S_FRAME, S_HDR_LIST = range(1, 7)
 
 def akamai_fp(settings, window_update, priorities, order):
     """Canonical fingerprint from the frames a client sent."""
-    s = ",".join(f"{i}:{v}" for i, v in settings)
+    s = ";".join(f"{i}:{v}" for i, v in settings)
     p = ",".join(f"{sid}:{int(ex)}:{dep}:{w}"
                  for sid, ex, dep, w in priorities) or "0"
     letters = order.split(",") if isinstance(order, str) else order

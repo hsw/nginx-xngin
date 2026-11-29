@@ -174,13 +174,15 @@ func parseClientHello(ch []byte) (*parsedCH, error) {
 		return nil, err
 	}
 
+	// the extension block is optional — a CH that ends after the
+	// compression methods still fingerprints (empty ext lists)
 	extLen, err := r.u16()
 	if err != nil {
-		return nil, errBadCH
+		return pc, nil
 	}
 	extBytes, err := r.bytes(int(extLen))
 	if err != nil {
-		return nil, errBadCH
+		return pc, nil
 	}
 
 	er := &chReader{b: extBytes}
@@ -201,28 +203,20 @@ func parseClientHello(ch []byte) (*parsedCH, error) {
 		case 0x0000: // server_name — spec flags 'd' on mere presence
 			pc.sniSeen = true
 		case 0x0010: // ALPN — counts toward extTotal, excluded from JA4_c
+			// spec: first+last char of the FIRST value — an empty first
+			// value stays "00"; GREASE hex-encodes ('1a'), it does not
+			// skip to the next value
 			if len(data) >= 3 {
 				listLen := int(data[0])<<8 | int(data[1])
-				pos := 2
-			alpnLoop:
-				for pos < len(data) && pos < 2+listLen {
-					pl := int(data[pos])
-					pos++
-					if pl > 0 && pos+pl <= len(data) {
-						if pl == 2 && isGREASE(binary.BigEndian.Uint16(data[pos:])) {
-							pos += pl
-							continue
-						}
-						first, lastc := data[pos], data[pos+pl-1]
-						if isAlnum(first) && isAlnum(lastc) {
-							pc.alpn[0], pc.alpn[1] = first, lastc
-						} else {
-							pc.alpn[0] = "0123456789abcdef"[first>>4]
-							pc.alpn[1] = "0123456789abcdef"[lastc&0x0f]
-						}
-						break alpnLoop
+				pl := int(data[2])
+				if pl > 0 && pl <= listLen && 3+pl <= len(data) {
+					first, lastc := data[3], data[3+pl-1]
+					if isAlnum(first) && isAlnum(lastc) {
+						pc.alpn[0], pc.alpn[1] = first, lastc
+					} else {
+						pc.alpn[0] = "0123456789abcdef"[first>>4]
+						pc.alpn[1] = "0123456789abcdef"[lastc&0x0f]
 					}
-					pos += pl
 				}
 			}
 		case 0x002b: // supported_versions
@@ -263,7 +257,7 @@ func parseClientHello(ch []byte) (*parsedCH, error) {
 	return pc, nil
 }
 
-func (pc *parsedCH) head(extCount int) string {
+func (pc *parsedCH) head(extCount int, transport byte) string {
 	sniChar := byte('i')
 	if pc.sniSeen {
 		sniChar = 'd'
@@ -276,7 +270,8 @@ func (pc *parsedCH) head(extCount int) string {
 		ec = 99
 	}
 
-	return fmt.Sprintf("t%c%c%c%02d%02d%c%c",
+	return fmt.Sprintf("%c%c%c%c%02d%02d%c%c",
+		transport,
 		ja4Version(pc.highest)[0], ja4Version(pc.highest)[1], sniChar,
 		cc, ec, pc.alpn[0], pc.alpn[1])
 }
@@ -285,8 +280,14 @@ func (pc *parsedCH) head(extCount int) string {
 // ClientHello handshake message (4-byte handshake header included).
 //
 //	ja4  = a_b_c           e.g. t13d1516h2_8daaf6152771_b1da8ab2d16f
-//	ja4r = a_ciphers_exts_sigalgs   (unhashed, four fixed sections)
+//	ja4r = a_ciphers_exts[_sigalgs]  (sigalgs section only when present)
 func ComputeJA4(ch []byte) (ja4 string, ja4r string, err error) {
+	return ComputeJA4Transport(ch, 't')
+}
+
+// ComputeJA4Transport is ComputeJA4 with an explicit JA4_a transport
+// char: 't' TLS over TCP, 'q' QUIC, 'd' DTLS.
+func ComputeJA4Transport(ch []byte, transport byte) (ja4 string, ja4r string, err error) {
 	pc, err := parseClientHello(ch)
 	if err != nil {
 		return "", "", err
@@ -295,7 +296,7 @@ func ComputeJA4(ch []byte) (ja4 string, ja4r string, err error) {
 	sort.Slice(pc.ciphers, func(i, j int) bool { return pc.ciphers[i] < pc.ciphers[j] })
 	sort.Slice(pc.exts, func(i, j int) bool { return pc.exts[i] < pc.exts[j] })
 
-	a := pc.head(pc.extTotal)
+	a := pc.head(pc.extTotal, transport)
 
 	bRaw := hex4list(pc.ciphers)
 	eRaw := hex4list(pc.exts)
@@ -313,9 +314,12 @@ func ComputeJA4(ch []byte) (ja4 string, ja4r string, err error) {
 		cHash = sha12(cIn)
 	}
 
-	// JA4_r is four fixed sections: a_ciphers_extensions_sigalgs
+	// JA4_r: a_ciphers_extensions + _sigalgs only when sig-algs exist
 	ja4 = fmt.Sprintf("%s_%s_%s", a, sha12(bRaw), cHash)
-	ja4r = fmt.Sprintf("%s_%s_%s_%s", a, bRaw, eRaw, dRaw)
+	ja4r = fmt.Sprintf("%s_%s_%s", a, bRaw, eRaw)
+	if len(dRaw) > 0 {
+		ja4r += "_" + string(dRaw)
+	}
 	return ja4, ja4r, nil
 }
 
@@ -325,6 +329,12 @@ func ComputeJA4(ch []byte) (ja4 string, ja4r string, err error) {
 // across fresh vs resumed handshakes. JA4one_c hashes the extension
 // list alone; signature algorithms never join it.
 func ComputeJA4One(ch []byte) (ja4one string, ja4oner string, err error) {
+	return ComputeJA4OneTransport(ch, 't')
+}
+
+// ComputeJA4OneTransport is ComputeJA4One with an explicit JA4_a
+// transport char ('q' for QUIC handshakes).
+func ComputeJA4OneTransport(ch []byte, transport byte) (ja4one string, ja4oner string, err error) {
 	pc, err := parseClientHello(ch)
 	if err != nil {
 		return "", "", err
@@ -333,13 +343,16 @@ func ComputeJA4One(ch []byte) (ja4one string, ja4oner string, err error) {
 	sort.Slice(pc.ciphers, func(i, j int) bool { return pc.ciphers[i] < pc.ciphers[j] })
 	sort.Slice(pc.extOne, func(i, j int) bool { return pc.extOne[i] < pc.extOne[j] })
 
-	a := pc.head(len(pc.extOne))
+	a := pc.head(len(pc.extOne), transport)
 
 	bRaw := hex4list(pc.ciphers)
 	oRaw := hex4list(pc.extOne)
 	dRaw := hex4list(pc.sigAlgs)
 
 	ja4one = fmt.Sprintf("%s_%s_%s", a, sha12(bRaw), sha12(oRaw))
-	ja4oner = fmt.Sprintf("%s_%s_%s_%s", a, bRaw, oRaw, dRaw)
+	ja4oner = fmt.Sprintf("%s_%s_%s", a, bRaw, oRaw)
+	if len(dRaw) > 0 {
+		ja4oner += "_" + string(dRaw)
+	}
 	return ja4one, ja4oner, nil
 }

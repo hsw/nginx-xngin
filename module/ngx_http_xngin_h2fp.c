@@ -42,6 +42,7 @@
 #define XNAP_FP_H3_CAP   2048   /* per h3 stream: SETTINGS / first HEADERS
                                    prefix (pseudo-headers lead the block) */
 #define XNAP_FP_SET_CAP  512    /* settings "id:val,..." text */
+#define XNAP_FP_HBLK_CAP 65536  /* assembled header block cap */
 #define XNAP_FP_PRI_CAP  256    /* "sid:excl:dep:weight,..." text */
 #define XNAP_FP_ORD_CAP  128    /* "m,a,s,p" text */
 #define XNAP_FP_MAX_SETTINGS   32
@@ -96,6 +97,14 @@ struct ngx_http_xngin_h2fp_s {
 
     ngx_str_t                 fp;       /* result */
     ngx_str_t                 ja4t;     /* JA4T from the conn's SYN */
+    ngx_int_t                 syn_ttl;  /* TTL/hop-limit from the saved SYN */
+
+    u_char                    dyn[64];  /* dyn-table name letters, newest
+                                           first (HPACK idx 62 = dyn[0]) */
+    unsigned                  dyn_n;
+    u_char                   *hblk;     /* header block across fragments */
+    size_t                    hblk_len;
+    size_t                    hblk_cap;
 };
 
 
@@ -193,6 +202,7 @@ ngx_http_xngin_h2fp_new(ngx_connection_t *c, ngx_uint_t proto)
 
         f = cln->data;
         ngx_memzero(f, sizeof(ngx_http_xngin_h2fp_t));
+        f->syn_ttl = -1;
         cln->handler = ngx_http_xngin_h2fp_cleanup;
     }
 
@@ -537,17 +547,47 @@ ngx_http_xngin_name_letter(u_char *p, size_t n)
 }
 
 
-/* HPACK-lite over one header-block fragment: only pseudo-header order
-   matters; everything else is skipped field-line by field-line */
+/* assemble one header block across HEADERS/CONTINUATION fragments so a
+   field line split at a fragment boundary parses whole */
+static ngx_int_t
+ngx_http_xngin_hblk_add(ngx_connection_t *c, ngx_http_xngin_h2fp_t *f,
+    u_char *p, size_t n)
+{
+    size_t   cap;
+    u_char  *nb;
+
+    if (f->hblk_len + n > XNAP_FP_HBLK_CAP) {
+        return NGX_ERROR;
+    }
+
+    if (f->hblk_cap < f->hblk_len + n) {
+        cap = f->hblk_cap ? f->hblk_cap : 4096;
+        while (cap < f->hblk_len + n) {
+            cap *= 2;
+        }
+        nb = ngx_pnalloc(c->pool, cap);
+        if (nb == NULL) {
+            return NGX_ERROR;
+        }
+        ngx_memcpy(nb, f->hblk, f->hblk_len);
+        f->hblk = nb;
+        f->hblk_cap = cap;
+    }
+
+    ngx_memcpy(f->hblk + f->hblk_len, p, n);
+    f->hblk_len += n;
+    return NGX_OK;
+}
+
+
+/* HPACK-lite over one assembled header block: only pseudo-header order
+   matters; everything else is skipped field-line by field-line.  The
+   dynamic table (f->dyn, newest first) persists across fragments. */
 static void
 ngx_http_xngin_hpack(ngx_http_xngin_h2fp_t *f, u_char *p, u_char *end)
 {
     uint64_t  idx, d;
     u_char    b, letter;
-    u_char    dyn[64];        /* letters of dyn entries 62..125 */
-    unsigned  dyn_next = 0;
-
-    ngx_memzero(dyn, sizeof(dyn));
 
     while (p < end) {
         b = *p;
@@ -558,7 +598,7 @@ ngx_http_xngin_hpack(ngx_http_xngin_h2fp_t *f, u_char *p, u_char *end)
             }
             if (idx > 61) {
                 d = idx - 62;
-                letter = (d < sizeof(dyn)) ? dyn[d] : 0;
+                letter = (d < f->dyn_n) ? f->dyn[d] : 0;
             } else {
                 letter = ngx_http_xngin_h2_letter(idx);
             }
@@ -571,6 +611,9 @@ ngx_http_xngin_hpack(ngx_http_xngin_h2fp_t *f, u_char *p, u_char *end)
         if ((b & 0xe0) == 0x20) {             /* dyn table size update */
             if (ngx_http_xngin_pfx_int(&p, end, 5, &idx) != NGX_OK) {
                 return;
+            }
+            if (idx == 0) {
+                f->dyn_n = 0;
             }
             continue;
         }
@@ -590,20 +633,22 @@ ngx_http_xngin_hpack(ngx_http_xngin_h2fp_t *f, u_char *p, u_char *end)
             letter = ngx_http_xngin_h2_letter(idx);
         } else {
             d = idx - 62;
-            letter = (d < sizeof(dyn)) ? dyn[d] : 0;
+            letter = (d < f->dyn_n) ? f->dyn[d] : 0;
         }
 
         if (letter) {
             ngx_http_xngin_h2fp_ord(f, letter);
         }
 
-        /* literal-with-incremental-indexing appends the name to the
-           dynamic table — remember pseudo names for later refs */
+        /* literal-with-incremental-indexing prepends the name to the
+           dynamic table (HPACK idx 62 = newest) — the slot is occupied
+           even for non-pseudo names */
         if (b & 0x40) {
-            if (letter && dyn_next < sizeof(dyn)) {
-                dyn[dyn_next] = letter;
+            ngx_memmove(f->dyn + 1, f->dyn, sizeof(f->dyn) - 1);
+            f->dyn[0] = letter;
+            if (f->dyn_n < sizeof(f->dyn)) {
+                f->dyn_n++;
             }
-            dyn_next++;
         }
 
         if (ngx_http_xngin_lit_skip(&p, end, 7) != NGX_OK) {  /* value */
@@ -622,8 +667,11 @@ ngx_http_xngin_h2fp_frame(ngx_connection_t *c, ngx_http_xngin_h2fp_t *f,
     if (f->seen_headers) {
         /* only CONTINUATION payloads still matter */
         if (f->ftype == 0x9 && f->cont_needed) {
-            ngx_http_xngin_hpack(f, p, p + n);
-            if (f->fflags & 0x4) {
+            if (ngx_http_xngin_hblk_add(c, f, p, n) != NGX_OK) {
+                ngx_http_xngin_h2fp_done(c, f);
+            } else if (f->fflags & 0x4) {
+                ngx_http_xngin_hpack(f, f->hblk, f->hblk + f->hblk_len);
+                f->hblk_len = 0;
                 ngx_http_xngin_h2fp_done(c, f);
             }
         }
@@ -652,7 +700,7 @@ ngx_http_xngin_h2fp_frame(ngx_connection_t *c, ngx_http_xngin_h2fp_t *f,
                                   (uint32_t) id, v) - tmp;
                 if (f->set_len + 1 + tl <= XNAP_FP_SET_CAP) {
                     if (f->set_len) {
-                        f->set[f->set_len++] = ',';
+                        f->set[f->set_len++] = ';';
                     }
                     ngx_memcpy(f->set + f->set_len, tmp, tl);
                     f->set_len += tl;
@@ -699,6 +747,7 @@ ngx_http_xngin_h2fp_frame(ngx_connection_t *c, ngx_http_xngin_h2fp_t *f,
 
             f->seen_headers = 1;
             f->cont_needed = !(f->fflags & 0x4);
+            f->hblk_len = 0;                     /* fresh header block */
 
             if (f->fflags & 0x8) {               /* PADDED */
                 if (n < 1) {
@@ -715,9 +764,15 @@ ngx_http_xngin_h2fp_frame(ngx_connection_t *c, ngx_http_xngin_h2fp_t *f,
                 n -= 5;
             }
             if (pad < n) {
-                ngx_http_xngin_hpack(f, p, p + n - pad);
-            }
-            if (f->fflags & 0x4) {
+                if (f->fflags & 0x4) {
+                    ngx_http_xngin_hpack(f, p, p + n - pad);
+                    ngx_http_xngin_h2fp_done(c, f);
+                } else if (ngx_http_xngin_hblk_add(c, f, p, n - pad)
+                           != NGX_OK)
+                {
+                    ngx_http_xngin_h2fp_done(c, f);
+                }
+            } else if (f->fflags & 0x4) {
                 ngx_http_xngin_h2fp_done(c, f);
             }
         }
@@ -1011,7 +1066,7 @@ ngx_http_xngin_h3_stream(ngx_connection_t *c, ngx_http_xngin_h2fp_t *f)
                                       id, v) - tmp;
                     if (agg->set_len + 1 + tl <= XNAP_FP_SET_CAP) {
                         if (agg->set_len) {
-                            agg->set[agg->set_len++] = ',';
+                            agg->set[agg->set_len++] = ';';
                         }
                         ngx_memcpy(agg->set + agg->set_len, tmp, tl);
                         agg->set_len += tl;
@@ -1169,6 +1224,10 @@ ngx_http_xngin_syn_read(ngx_connection_t *c)
     socklen_t                n;
     ngx_http_xngin_h2fp_t   *f;
 
+    if (c->fd == (ngx_socket_t) -1) {
+        return;
+    }
+
     n = sizeof(pkt);
     if (getsockopt(c->fd, IPPROTO_TCP, TCP_SAVED_SYN, pkt, &n) == -1
         || n == 0)
@@ -1179,6 +1238,15 @@ ngx_http_xngin_syn_read(ngx_connection_t *c)
     f = ngx_http_xngin_h2fp_new(c, XNFP_H2);
     if (f == NULL) {
         return;
+    }
+
+    /* IP header TTL (v4) / hop limit (v6) — JA4L prefers the SYN's own
+       value over the conn's current getsockopt TTL */
+    if (n > 0) {
+        switch (pkt[0] >> 4) {
+        case 4: if (n > 8) { f->syn_ttl = pkt[8]; } break;
+        case 6: if (n > 7) { f->syn_ttl = pkt[7]; } break;
+        }
     }
 
     (void) ngx_http_xngin_ja4t_parse(pkt, n, c->pool, &f->ja4t);
@@ -1267,8 +1335,7 @@ ngx_http_xngin_h2fp_init(ngx_cycle_t *cycle)
 #endif
 
 #if (NGX_LINUX)
-        wsyn = wsyn && ngx_http_xngin_syn_eligible(&ls[i]);
-        if (wsyn) {
+        if (wsyn && ngx_http_xngin_syn_eligible(&ls[i])) {
             int one = 1;
 
             if (setsockopt(ls[i].fd, IPPROTO_TCP, TCP_SAVE_SYN,
@@ -1280,6 +1347,17 @@ ngx_http_xngin_h2fp_init(ngx_cycle_t *cycle)
                               "failed, ignored", &ls[i].addr_text);
                 wsyn = 0;
             }
+        } else {
+            int zero = 0;
+
+            /* TCP_SAVE_SYN survives reload on the inherited listen
+               fd — clear it when tcp_inspect went away (harmless
+               when it was never set) */
+            if (ngx_http_xngin_syn_eligible(&ls[i])) {
+                (void) setsockopt(ls[i].fd, IPPROTO_TCP, TCP_SAVE_SYN,
+                                  &zero, sizeof(zero));
+            }
+            wsyn = 0;
         }
 #else
         wsyn = 0;
@@ -1339,6 +1417,19 @@ ngx_http_xngin_ja4t_get(ngx_connection_t *c)
         return NULL;
     }
     return &f->ja4t;
+}
+
+
+ngx_int_t
+ngx_http_xngin_syn_ttl(ngx_connection_t *c)
+{
+    ngx_http_xngin_h2fp_t *f;
+
+    f = ngx_http_xngin_h2fp_find(c);
+    if (f == NULL) {
+        return -1;
+    }
+    return f->syn_ttl;
 }
 
 

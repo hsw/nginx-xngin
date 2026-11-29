@@ -190,7 +190,7 @@ func TestComputeJA4_ALPN(t *testing.T) {
 		want  string // last 2 chars of ja4_a
 	}{
 		{"first-only", list([]byte("h2"), []byte("http/1.1")), "h2"},
-		{"grease-skip", list([]byte{0x1a, 0x1a}, []byte("h2")), "h2"},
+		{"grease-first", list([]byte{0x1a, 0x1a}, []byte("h2")), "1a"},
 		{"non-alnum", list([]byte{0xff, 0x80}), "f0"},
 		{"empty-list", nil, "00"},
 	} {
@@ -244,7 +244,7 @@ func TestComputeJA4_SNIOnly(t *testing.T) {
 	if ja4[len(ja4)-12:] != "000000000000" {
 		t.Fatalf("expected zero-hash tail, got %q", ja4)
 	}
-	if ja4r != "t12d0102h2_1301__" {
+	if ja4r != "t12d0102h2_1301_" {
 		t.Fatalf("ja4r %q", ja4r)
 	}
 }
@@ -263,7 +263,7 @@ func TestComputeJA4_NoExt(t *testing.T) {
 	if ja4[len(ja4)-12:] != "000000000000" {
 		t.Fatalf("expected zero-hash tail, got %q", ja4)
 	}
-	if ja4r != "t12i010000_1301__" {
+	if ja4r != "t12i010000_1301_" {
 		t.Fatalf("ja4r %q", ja4r)
 	}
 }

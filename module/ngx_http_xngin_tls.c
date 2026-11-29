@@ -8,9 +8,13 @@
 #include <openssl/evp.h>
 #include <ctype.h>
 #include <netinet/in.h>
+#if (NGX_LINUX)
+#include <netinet/tcp.h>
+#include <stddef.h>
+#endif
 
 
-#define XNAP_CH_CAP  16384
+#define XNAP_CH_CAP  65536
 
 /* JA4one drops the "dynamic" extensions that vary between fresh and
    resumed handshakes: pre_shared_key (0x0029) and padding (0x0015) */
@@ -169,8 +173,22 @@ ngx_http_xngin_msg_cb(int write_p, int version, int content_type,
     }
 
     h = ngx_http_xngin_hello_new(c, ssl);
-    if (h == NULL || h->ch_raw.data) {
-        return;   /* keep the first ClientHello (HRR sends a second) */
+    if (h == NULL) {
+        return;
+    }
+
+    {
+        struct timeval tv;
+
+        /* every ClientHello restarts the JA4L span — an HRR second
+           hello replaces the first one's timestamp; the first CH
+           bytes stay authoritative for JA4 */
+        ngx_gettimeofday(&tv);
+        h->ts_ch_us = (int64_t) tv.tv_sec * 1000000 + tv.tv_usec;
+    }
+
+    if (h->ch_raw.data) {
+        return;
     }
 
     h->ch_raw.data = ngx_pnalloc(c->pool, len);
@@ -181,28 +199,22 @@ ngx_http_xngin_msg_cb(int write_p, int version, int content_type,
     ngx_memcpy(h->ch_raw.data, buf, len);
     h->ch_raw.len = len;
     h->rec_ver = (uint16_t) version;
-
-    {
-        struct timeval tv;
-
-        ngx_gettimeofday(&tv);
-        h->ts_ch_us = (int64_t) tv.tv_sec * 1000000 + tv.tv_usec;
-    }
 }
 
 
-/* JA4L: the spec times the TCP handshake, which a userspace module
-   cannot see — CH→client-Finished is the closest observable span (one
-   network RTT plus the client's Finished computation), halved per the
-   spec's one-way convention and paired with the receive-side TTL.
-   Works for QUIC too: c is the session conn, whose UDP socket still
-   answers the IP_TTL / IPV6_UNICAST_HOPS getsockopt */
+/* JA4L: on Linux the kernel's own RTT estimate (TCP_INFO.tcpi_rtt)
+   times the real SYN↔SYN/ACK exchange; elsewhere CH→client-Finished
+   is the closest observable span.  Both are halved per the spec's
+   one-way convention and paired with the receive-side TTL — the
+   saved SYN's own IP TTL when TCP_SAVE_SYN captured one, else the
+   conn's getsockopt TTL (UDP sockets answer it too, so QUIC works). */
 static void
 ngx_http_xngin_ja4l(ngx_connection_t *c, ngx_http_xngin_hello_t *h)
 {
     u_char          *p;
     int              ttl = 0;
-    int64_t          rtt_us;
+    ngx_int_t        syn_ttl;
+    int64_t          rtt_us = -1;
     socklen_t        optlen;
     struct timeval   tv;
 
@@ -210,26 +222,51 @@ ngx_http_xngin_ja4l(ngx_connection_t *c, ngx_http_xngin_hello_t *h)
         return;
     }
 
-    ngx_gettimeofday(&tv);
-    rtt_us = (int64_t) tv.tv_sec * 1000000 + tv.tv_usec - h->ts_ch_us;
+#if (NGX_LINUX)
+    {
+        struct tcp_info  ti;
+
+        optlen = sizeof(ti);
+        if (c->fd != (ngx_socket_t) -1
+            && getsockopt(c->fd, IPPROTO_TCP, TCP_INFO, &ti, &optlen)
+               != -1
+            && optlen >= offsetof(struct tcp_info, tcpi_rtt)
+                         + sizeof(ti.tcpi_rtt))
+        {
+            rtt_us = (int64_t) ti.tcpi_rtt;
+        }
+    }
+#endif
+
     if (rtt_us < 0) {
-        return;
+        ngx_gettimeofday(&tv);
+        rtt_us = (int64_t) tv.tv_sec * 1000000 + tv.tv_usec - h->ts_ch_us;
+        if (rtt_us < 0) {
+            return;
+        }
     }
 
-    optlen = sizeof(ttl);
+    syn_ttl = ngx_http_xngin_syn_ttl(c);
+    if (syn_ttl >= 0) {
+        ttl = (int) syn_ttl;
+    } else {
+        optlen = sizeof(ttl);
 #if (NGX_HAVE_INET6)
-    if (c->sockaddr && c->sockaddr->sa_family == AF_INET6) {
-        if (getsockopt(c->fd, IPPROTO_IPV6, IPV6_UNICAST_HOPS,
-                       &ttl, &optlen)
-            == -1)
-        {
-            ttl = 0;
-        }
-    } else
+        if (c->sockaddr && c->sockaddr->sa_family == AF_INET6) {
+            if (getsockopt(c->fd, IPPROTO_IPV6, IPV6_UNICAST_HOPS,
+                           &ttl, &optlen)
+                == -1)
+            {
+                ttl = 0;
+            }
+        } else
 #endif
-    {
-        if (getsockopt(c->fd, IPPROTO_IP, IP_TTL, &ttl, &optlen) == -1) {
-            ttl = 0;
+        {
+            if (getsockopt(c->fd, IPPROTO_IP, IP_TTL, &ttl, &optlen)
+                == -1)
+            {
+                ttl = 0;
+            }
         }
     }
 
@@ -332,139 +369,312 @@ ngx_http_xngin_ja4(SSL *s, ngx_connection_t *c, ngx_http_xngin_hello_t *h)
     uint16_t            *sig_algs = NULL;
     size_t               sig_count = 0;
 
-    /* spec: version comes from supported_versions; else the record-layer
-       Protocol Version — the ClientHello legacy_version is ignored.
-       rec_ver is captured by the msg cb; QUIC has no record layer, so
-       legacy_version is the fallback there. */
-    highest_ver = h->rec_ver
-                  ? h->rec_ver
-                  : (uint16_t) SSL_client_hello_get0_legacy_version(s);
+    /* JA4 fingerprints the wire bytes: the OpenSSL client-hello API
+       reports only the extensions it knows (ECH 0xfe0d, ALPS 0x44cd
+       and friends are silently dropped), skewing both the extension
+       count and the JA4_c list — so ch_raw is byte-parsed here and
+       the API is kept only as a fallback for a missing capture. */
+    if (h->ch_raw.data != NULL && h->ch_raw.len >= 4 + 38
+        && h->ch_raw.data[0] == SSL3_MT_CLIENT_HELLO)
+    {
+        u_char  *bp, *be;
+        size_t   u, clen;
+        u_char  *sv = NULL, *al = NULL, *sg = NULL;
+        size_t   sv_len = 0, al_len = 0, sg_len = 0;
 
-    cipher_len = SSL_client_hello_get0_ciphers(s, &cipher_bytes);
-    if (cipher_len >= 2) {
-        ciphers = ngx_pnalloc(c->pool, (cipher_len / 2) * sizeof(uint16_t));
-        if (ciphers == NULL) {
-            return;
+        bp = h->ch_raw.data + 4;
+        be = h->ch_raw.data + h->ch_raw.len;
+
+        /* spec: supported_versions wins; else the ClientHello
+           legacy_version (FoxIO/Wireshark semantics — the record
+           version is not part of the fingerprint) */
+        highest_ver = ((uint16_t) bp[0] << 8) | bp[1];
+        bp += 2 + 32;                                /* ver + random */
+
+        if ((size_t) (be - bp) < 1) {
+            goto parsed;
         }
-        for (i = 0; i + 1 < cipher_len; i += 2) {
-            uint16_t cs = ((uint16_t) cipher_bytes[i] << 8)
-                          | cipher_bytes[i + 1];
-            if (!ngx_http_xngin_is_grease(cs)) {
-                ciphers[cipher_count++] = cs;
+        u = bp[0];
+        bp += 1;
+        if ((size_t) (be - bp) < u) {
+            goto parsed;
+        }
+        bp += u;                                     /* session id */
+
+        if ((size_t) (be - bp) < 2) {
+            goto parsed;
+        }
+        clen = ((size_t) bp[0] << 8) | bp[1];
+        bp += 2;
+        if ((size_t) (be - bp) < clen) {
+            goto parsed;
+        }
+        if (clen >= 2) {
+            ciphers = ngx_pnalloc(c->pool,
+                                  (clen / 2) * sizeof(uint16_t));
+            if (ciphers == NULL) {
+                return;
+            }
+            for (i = 0; i + 1 < clen; i += 2) {
+                uint16_t cs = ((uint16_t) bp[i] << 8) | bp[i + 1];
+                if (!ngx_http_xngin_is_grease(cs)) {
+                    ciphers[cipher_count++] = cs;
+                }
             }
         }
-    }
+        bp += clen;
 
-    if (SSL_client_hello_get1_extensions_present(s, &ext_list, &ext_len) == 1) {
-        extensions = ngx_pnalloc(c->pool, ext_len * sizeof(uint16_t));
-        ext_one = ngx_pnalloc(c->pool, ext_len * sizeof(uint16_t));
+        if (bp >= be) {
+            goto parsed;
+        }
+        u = bp[0];
+        bp += 1;
+        if ((size_t) (be - bp) < u) {
+            goto parsed;
+        }
+        bp += u;                                     /* compression */
+
+        if ((size_t) (be - bp) < 2) {
+            goto parsed;
+        }
+        u = ((size_t) bp[0] << 8) | bp[1];
+        bp += 2;
+        if ((size_t) (be - bp) < u) {
+            u = be - bp;
+        }
+        be = bp + u;                                 /* bound ext block */
+
+        extensions = ngx_pnalloc(c->pool,
+                                 (u / 4 + 1) * sizeof(uint16_t));
+        ext_one = ngx_pnalloc(c->pool, (u / 4 + 1) * sizeof(uint16_t));
         if (extensions == NULL || ext_one == NULL) {
-            OPENSSL_free(ext_list);
             return;
         }
-        for (i = 0; i < ext_len; i++) {
-            uint16_t et = (uint16_t) ext_list[i];
+
+        while ((size_t) (be - bp) >= 4) {
+            u_char   *ed;
+            size_t    el;
+            uint16_t  et;
+
+            et = ((uint16_t) bp[0] << 8) | bp[1];
+            el = ((size_t) bp[2] << 8) | bp[3];
+            ed = bp + 4;
+            if ((size_t) (be - ed) < el) {
+                break;
+            }
+            bp = ed + el;
+
             if (ngx_http_xngin_is_grease(et)) {
                 continue;
             }
             ext_total++;
 
-            /* SNI and ALPN count toward JA4_a but are excluded from JA4_c */
-            if (et != TLSEXT_TYPE_server_name
-                && et != TLSEXT_TYPE_application_layer_protocol_negotiation)
-            {
-                extensions[ext_filtered++] = et;
+            if (et == TLSEXT_TYPE_server_name) {
+                sni_char = 'd';
+                continue;
+            }
+            if (et == TLSEXT_TYPE_application_layer_protocol_negotiation) {
+                al = ed;
+                al_len = el;
+                continue;
+            }
 
-                /* JA4one additionally drops the dynamic extensions from
-                   both its count and its hash */
-                if (et != XNAP_JA4_EXT_PSK && et != XNAP_JA4_EXT_PAD) {
-                    ext_one[ext_one_count++] = et;
+            if (et == TLSEXT_TYPE_supported_versions) {
+                sv = ed;
+                sv_len = el;
+            } else if (et == TLSEXT_TYPE_signature_algorithms) {
+                sg = ed;
+                sg_len = el;
+            }
+
+            /* SNI and ALPN count toward JA4_a but are excluded
+               from JA4_c */
+            extensions[ext_filtered++] = et;
+            if (et != XNAP_JA4_EXT_PSK && et != XNAP_JA4_EXT_PAD) {
+                ext_one[ext_one_count++] = et;
+            }
+        }
+
+        if (sv != NULL && sv_len >= 3) {
+            size_t    list_len = sv[0];
+            uint16_t  max_v = 0;
+
+            for (i = 1; i + 1 < sv_len && i < 1 + list_len; i += 2) {
+                uint16_t v = ((uint16_t) sv[i] << 8) | sv[i + 1];
+                if (!ngx_http_xngin_is_grease(v) && v > max_v) {
+                    max_v = v;
+                }
+            }
+            if (max_v > 0) {
+                highest_ver = max_v;
+            }
+        }
+
+        if (al != NULL && al_len >= 3) {
+            /* spec: first+last char of the FIRST ALPN value — an empty
+               first value stays "00"; GREASE hex-encodes rather than
+               skipping to the next value */
+            size_t list_len = ((size_t) al[0] << 8) | al[1];
+            size_t plen = al[2];
+
+            if (plen > 0 && plen <= list_len && 3 + plen <= al_len) {
+                u_char first = al[3];
+                u_char last  = al[3 + plen - 1];
+
+                if (isalnum(first) && isalnum(last)) {
+                    alpn_chars[0] = first;
+                    alpn_chars[1] = last;
+                } else {
+                    static const char hex[] = "0123456789abcdef";
+                    alpn_chars[0] = (u_char) hex[(first >> 4) & 0x0f];
+                    alpn_chars[1] = (u_char) hex[last & 0x0f];
                 }
             }
         }
-        OPENSSL_free(ext_list);
-    }
 
-    /* spec: presence of the SNI extension flags 'd' */
-    if (SSL_client_hello_get0_ext(s, TLSEXT_TYPE_server_name, &ext_data,
-                                  &ext_data_len) == 1)
-    {
-        sni_char = 'd';
-    }
+        if (sg != NULL && sg_len >= 2) {
+            size_t list_len = ((size_t) sg[0] << 8) | sg[1];
 
-    if (SSL_client_hello_get0_ext(s, TLSEXT_TYPE_supported_versions,
-                                  &ext_data, &ext_data_len) == 1
-        && ext_data_len >= 3)
-    {
-        size_t   list_len = ext_data[0];
-        uint16_t max_v = 0;
-
-        for (i = 1; i + 1 < ext_data_len && i < 1 + list_len; i += 2) {
-            uint16_t v = ((uint16_t) ext_data[i] << 8) | ext_data[i + 1];
-            if (!ngx_http_xngin_is_grease(v) && v > max_v) {
-                max_v = v;
+            sig_algs = ngx_pnalloc(c->pool,
+                                   (sg_len / 2) * sizeof(uint16_t));
+            if (sig_algs == NULL) {
+                return;
+            }
+            for (i = 2; i + 1 < sg_len && i < 2 + list_len; i += 2) {
+                uint16_t sa = ((uint16_t) sg[i] << 8) | sg[i + 1];
+                if (!ngx_http_xngin_is_grease(sa)) {
+                    sig_algs[sig_count++] = sa;
+                }
             }
         }
-        if (max_v > 0) {
-            highest_ver = max_v;
-        }
-    }
 
-    if (SSL_client_hello_get0_ext(s,
-            TLSEXT_TYPE_application_layer_protocol_negotiation,
-            &ext_data, &ext_data_len) == 1
-        && ext_data_len >= 3)
-    {
-        size_t list_len = ((size_t) ext_data[0] << 8) | ext_data[1];
-        size_t pos = 2;
+parsed:
+        ;
 
-        while (pos < ext_data_len && pos < 2 + list_len) {
-            size_t proto_len = ext_data[pos++];
+    } else {
 
-            if (proto_len > 0 && pos + proto_len <= ext_data_len) {
-                if (proto_len == 2) {
-                    uint16_t g = ((uint16_t) ext_data[pos] << 8)
-                                 | ext_data[pos + 1];
-                    if (ngx_http_xngin_is_grease(g)) {
-                        pos += proto_len;
-                        continue;
-                    }
+        highest_ver = (uint16_t) SSL_client_hello_get0_legacy_version(s);
+
+        cipher_len = SSL_client_hello_get0_ciphers(s, &cipher_bytes);
+        if (cipher_len >= 2) {
+            ciphers = ngx_pnalloc(c->pool,
+                                  (cipher_len / 2) * sizeof(uint16_t));
+            if (ciphers == NULL) {
+                return;
+            }
+            for (i = 0; i + 1 < cipher_len; i += 2) {
+                uint16_t cs = ((uint16_t) cipher_bytes[i] << 8)
+                              | cipher_bytes[i + 1];
+                if (!ngx_http_xngin_is_grease(cs)) {
+                    ciphers[cipher_count++] = cs;
                 }
+            }
+        }
 
+        if (SSL_client_hello_get1_extensions_present(s, &ext_list,
+                                                   &ext_len)
+            == 1)
+        {
+            extensions = ngx_pnalloc(c->pool, ext_len * sizeof(uint16_t));
+            ext_one = ngx_pnalloc(c->pool, ext_len * sizeof(uint16_t));
+            if (extensions == NULL || ext_one == NULL) {
+                OPENSSL_free(ext_list);
+                return;
+            }
+            for (i = 0; i < ext_len; i++) {
+                uint16_t et = (uint16_t) ext_list[i];
+                if (ngx_http_xngin_is_grease(et)) {
+                    continue;
+                }
+                ext_total++;
+
+                /* SNI and ALPN count toward JA4_a but are excluded
+                   from JA4_c */
+                if (et != TLSEXT_TYPE_server_name
+                    && et != TLSEXT_TYPE_application_layer_protocol_negotiation)
                 {
-                    u_char first = ext_data[pos];
-                    u_char last  = ext_data[pos + proto_len - 1];
+                    extensions[ext_filtered++] = et;
 
-                    if (isalnum(first) && isalnum(last)) {
-                        alpn_chars[0] = first;
-                        alpn_chars[1] = last;
-                    } else {
-                        static const char hex[] = "0123456789abcdef";
-                        alpn_chars[0] = (u_char) hex[(first >> 4) & 0x0f];
-                        alpn_chars[1] = (u_char) hex[last & 0x0f];
+                    /* JA4one additionally drops the dynamic extensions
+                       from both its count and its hash */
+                    if (et != XNAP_JA4_EXT_PSK && et != XNAP_JA4_EXT_PAD) {
+                        ext_one[ext_one_count++] = et;
                     }
                 }
-                break;
             }
-            pos += proto_len;
+            OPENSSL_free(ext_list);
         }
-    }
 
-    if (SSL_client_hello_get0_ext(s, TLSEXT_TYPE_signature_algorithms,
-                                  &ext_data, &ext_data_len) == 1
-        && ext_data_len >= 2)
-    {
-        size_t list_len = ((size_t) ext_data[0] << 8) | ext_data[1];
-
-        sig_algs = ngx_pnalloc(c->pool,
-                               (ext_data_len / 2) * sizeof(uint16_t));
-        if (sig_algs == NULL) {
-            return;
+        /* spec: presence of the SNI extension flags 'd' */
+        if (SSL_client_hello_get0_ext(s, TLSEXT_TYPE_server_name,
+                                      &ext_data, &ext_data_len)
+            == 1)
+        {
+            sni_char = 'd';
         }
-        for (i = 2; i + 1 < ext_data_len && i < 2 + list_len; i += 2) {
-            uint16_t sa = ((uint16_t) ext_data[i] << 8) | ext_data[i + 1];
-            if (!ngx_http_xngin_is_grease(sa)) {
-                sig_algs[sig_count++] = sa;
+
+        if (SSL_client_hello_get0_ext(s, TLSEXT_TYPE_supported_versions,
+                                      &ext_data, &ext_data_len)
+            == 1
+            && ext_data_len >= 3)
+        {
+            size_t   list_len = ext_data[0];
+            uint16_t max_v = 0;
+
+            for (i = 1; i + 1 < ext_data_len && i < 1 + list_len; i += 2) {
+                uint16_t v = ((uint16_t) ext_data[i] << 8)
+                             | ext_data[i + 1];
+                if (!ngx_http_xngin_is_grease(v) && v > max_v) {
+                    max_v = v;
+                }
+            }
+            if (max_v > 0) {
+                highest_ver = max_v;
+            }
+        }
+
+        if (SSL_client_hello_get0_ext(s,
+                TLSEXT_TYPE_application_layer_protocol_negotiation,
+                &ext_data, &ext_data_len)
+            == 1
+            && ext_data_len >= 3)
+        {
+            size_t list_len = ((size_t) ext_data[0] << 8) | ext_data[1];
+            size_t plen = ext_data[2];
+
+            if (plen > 0 && plen <= list_len && 3 + plen <= ext_data_len) {
+                u_char first = ext_data[3];
+                u_char last  = ext_data[3 + plen - 1];
+
+                if (isalnum(first) && isalnum(last)) {
+                    alpn_chars[0] = first;
+                    alpn_chars[1] = last;
+                } else {
+                    static const char hex[] = "0123456789abcdef";
+                    alpn_chars[0] = (u_char) hex[(first >> 4) & 0x0f];
+                    alpn_chars[1] = (u_char) hex[last & 0x0f];
+                }
+            }
+        }
+
+        if (SSL_client_hello_get0_ext(s, TLSEXT_TYPE_signature_algorithms,
+                                      &ext_data, &ext_data_len)
+            == 1
+            && ext_data_len >= 2)
+        {
+            size_t list_len = ((size_t) ext_data[0] << 8) | ext_data[1];
+
+            sig_algs = ngx_pnalloc(c->pool,
+                                   (ext_data_len / 2) * sizeof(uint16_t));
+            if (sig_algs == NULL) {
+                return;
+            }
+            for (i = 2; i + 1 < ext_data_len && i < 2 + list_len; i += 2) {
+                uint16_t sa = ((uint16_t) ext_data[i] << 8)
+                              | ext_data[i + 1];
+                if (!ngx_http_xngin_is_grease(sa)) {
+                    sig_algs[sig_count++] = sa;
+                }
             }
         }
     }
@@ -594,8 +804,10 @@ ngx_http_xngin_ja4(SSL *s, ngx_connection_t *c, ngx_http_xngin_hello_t *h)
         h->ja4.data[h->ja4.len] = '\0';
     }
 
-    /* JA4_r is four fixed sections: a_ciphers_extensions_sigalgs */
-    raw_len = 10 + 1 + b_len + 1 + e_len + 1 + d_len;
+    /* JA4_r: a_ciphers_extensions + _sigalgs only when sig_algs are
+       present (FoxIO reference behavior — the trailing section is
+       not a fixed empty slot) */
+    raw_len = 10 + 1 + b_len + 1 + e_len + (d_len ? 1 + d_len : 0);
     h->ja4_raw.data = ngx_pnalloc(c->pool, raw_len + 1);
     if (h->ja4_raw.data) {
         p = h->ja4_raw.data;
@@ -608,8 +820,8 @@ ngx_http_xngin_ja4(SSL *s, ngx_connection_t *c, ngx_http_xngin_hello_t *h)
         if (e_len) {
             p = ngx_cpymem(p, e_raw, e_len);
         }
-        *p++ = '_';
         if (d_len) {
+            *p++ = '_';
             p = ngx_cpymem(p, d_raw, d_len);
         }
         *p = '\0';
@@ -628,7 +840,7 @@ ngx_http_xngin_ja4(SSL *s, ngx_connection_t *c, ngx_http_xngin_hello_t *h)
         h->ja4one.data[h->ja4one.len] = '\0';
     }
 
-    raw_len = 10 + 1 + b_len + 1 + o_len + 1 + d_len;
+    raw_len = 10 + 1 + b_len + 1 + o_len + (d_len ? 1 + d_len : 0);
     h->ja4one_raw.data = ngx_pnalloc(c->pool, raw_len + 1);
     if (h->ja4one_raw.data) {
         p = h->ja4one_raw.data;
@@ -641,8 +853,8 @@ ngx_http_xngin_ja4(SSL *s, ngx_connection_t *c, ngx_http_xngin_hello_t *h)
         if (o_len) {
             p = ngx_cpymem(p, o_raw, o_len);
         }
-        *p++ = '_';
         if (d_len) {
+            *p++ = '_';
             p = ngx_cpymem(p, d_raw, d_len);
         }
         *p = '\0';
@@ -866,7 +1078,10 @@ ngx_http_xngin_denied(ngx_http_xngin_hello_t *h, ngx_array_t *deny,
     ngx_http_xngin_main_conf_t  *mmcf;
 
     if (h == NULL || h->ja4.len == 0) {
-        return 0;
+        /* configured deny rules cannot be evaluated without the
+           fingerprint — fail closed so an alloc-failure DoS cannot
+           bypass a JA4 deny */
+        return (deny != NULL && deny->nelts) ? 1 : 0;
     }
 
     /* agent-pushed JA4 bans bind the groups this server's locations
