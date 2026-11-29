@@ -228,6 +228,15 @@ python3 -m pytest test/cases -q
   Engine (tls.c), test/harness/ja4.py oracle, and Go ComputeJA4 must
   stay in lockstep — ch-raw lacks the record header so agents/oracle
   keep the legacy fallback (equal on all conforming clients).
+- `ngx_del_timer` is unconditional — it rbtree-deletes whether or not
+  the event was ever armed. Guard it on `ev->timer_set`, NEVER
+  `!ev->timedout`: `timedout` latches 1 after the first expiry and stays
+  0 before the first `ngx_add_timer`, so `!timedout` is true exactly in
+  the "never armed" window where del_timer null-derefs in
+  `ngx_rbtree_min`. conn_close once crashed the worker on the first
+  agent-conn failure of a worker's lifetime (mTLS wrong-CA loop);
+  symptom was a client-side ECONNRESET racing the worker respawn, and
+  `test_mtls_*` error logs show "exited on signal" when it regresses.
 - CI builds nginx with `--with-http_ssl_module --with-http_v2_module`
   only (ubuntu OpenSSL 3.0 has no QUIC API, so no v3). Any static
   function whose call sites are all `#if (NGX_QUIC)`-guarded MUST have

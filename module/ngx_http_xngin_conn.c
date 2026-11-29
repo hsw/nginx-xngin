@@ -1363,7 +1363,7 @@ ngx_http_xngin_conn_close(ngx_http_xngin_conn_t *c)
     /* fail in-flight streams, then wipe the table */
     ngx_http_xngin_conn_fail_streams(c);
 
-    if (!c->timer->timedout) {
+    if (c->timer->timer_set) {
         ngx_del_timer(c->timer);
     }
     ngx_add_timer(c->timer, XNAP_RECONNECT_DELAY);
