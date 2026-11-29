@@ -1852,6 +1852,80 @@ def test_tls_inspect_without_h2(stack):
 
 
 
+# ---- JA4H (per-request HTTP fingerprint) ----
+
+import ja4h
+
+JA4_HVER = {"1.0": 1000, "1.1": 1001, "2.0": 2000, "3.0": 3000}
+
+
+def _ja4h_want(n):
+    """oracle ja4h over exactly the headers the notify carried — the
+    'headers' KVL is headers_in order, which is what ja4h digests."""
+    hv = n["http-version"]
+    if hv == "0.0":
+        # nginx leaves http_major/minor unset on h2/h3 requests
+        hv = "3.0" if n.get("h3-fp") else "2.0"
+    j, jr = ja4h.compute_ja4h(
+        n["method"], JA4_HVER[hv],
+        [tuple(h) for h in n.get("headers") or []])
+    return j, jr
+
+
+def test_ja4h_http1(stack):
+    """ja4h over an h1 request with cookie/referer/lang matches oracle;
+    ja4h-raw carries the unhashed input sections."""
+    s = stack(agents_rules=[ALLOW]).start()
+    st, _, _ = s.request("/p", headers={
+        "Cookie": "a-b=1; a=2",
+        "Referer": "https://ref/",
+        "Accept-Language": "en-US,en;q=0.9",
+        "X-Trace": "t1",
+    })
+    assert st == 200
+    n = _last_notify(s.agents[0])
+    want, want_raw = _ja4h_want(n)
+    assert n.get("ja4h") == want
+    assert n.get("ja4h-raw") == want_raw
+    assert want[4] == "c" and want[5] == "r"   # cookie + referer seen
+
+
+def test_ja4h_cookieless(stack):
+    """no cookie/referer -> 'nn' flags and zero-hashed tail sections."""
+    s = stack(agents_rules=[ALLOW]).start()
+    st, _, _ = s.request("/", headers={"X-T": "1"})
+    assert st == 200
+    n = _last_notify(s.agents[0])
+    want, _ = _ja4h_want(n)
+    assert n.get("ja4h") == want
+    assert want[4:6] == "nn"
+    assert want.endswith("_000000000000_000000000000")
+
+
+@requires_h2
+def test_ja4h_h2(stack):
+    """ja4h over h2: pseudo headers are not in headers_in, regular
+    headers fingerprint in wire order; version digits are '20'."""
+    s = stack(agents_rules=[ALLOW], ssl=True,
+              srv_extra="xngin_h2_inspect on; http2 on;").start()
+    extra = [("cookie", "sid=9; theme=dark"),
+             ("accept-language", "fr-CA"),
+             ("x-trace", "t1")]
+    sock = h2.connect("127.0.0.1", s.listen_port, use_ssl=True)
+    try:
+        h2.h2_handshake(sock, H2_SETTINGS, H2_WINDOW, H2_PRIOS,
+                        order=H2_ORDER, scheme="https",
+                        authority="127.0.0.1", extra=extra)
+    finally:
+        sock.close()
+    n = _last_notify(s.agents[0])
+    want, want_raw = _ja4h_want(n)
+    assert n.get("ja4h") == want
+    assert n.get("ja4h-raw") == want_raw
+    assert want[2:4] == "20"           # http/2 version digits
+    assert want[4] == "c" and want[5] == "n"   # cookie yes, referer no
+
+
 @requires_h3
 def test_h3fp_quic(stack):
     """QUIC listener: h3 stream tee yields h3-fp; the hello carries a

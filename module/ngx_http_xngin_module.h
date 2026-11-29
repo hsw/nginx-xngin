@@ -567,6 +567,11 @@ void        ngx_http_xngin_h2fp_ssl_hook(ngx_connection_t *c);
 ngx_str_t  *ngx_http_xngin_h2fp_get(ngx_connection_t *c);
 ngx_str_t  *ngx_http_xngin_h3fp_get(ngx_connection_t *c);
 
+/* ---------- fingerprints (ja4h.c / ja4t.c / h2fp.c) ---------- */
+
+ngx_int_t   ngx_http_xngin_ja4h(ngx_http_request_t *r, ngx_str_t *fp,
+                ngx_str_t *raw);
+
 /* ---------- cache ---------- */
 
 ngx_int_t   ngx_http_xngin_cache_lookup(ngx_http_request_t *r,

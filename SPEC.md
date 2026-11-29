@@ -174,6 +174,8 @@ v1 is `http-request`:
 | `quic-tps`    | STR          | comma-separated transport-parameter ids in wire order (e.g. `0,1,3,57`); same presence rule as `quic-tp` |
 | `h2-fp`       | STR          | HTTP/2 connection fingerprint in Akamai format `settings|window_update|priorities|pseudo_header_order` (e.g. `1:65536,4:6291456|15663105|0|m,a,s,p`); present on HTTP/2 connections when `xngin_h2_inspect` captured it |
 | `h3-fp`       | STR          | HTTP/3 fingerprint `settings|pseudo_header_order` from the client control stream and first request field section; present on HTTP/3 connections when `xngin_h2_inspect` captured it |
+| `ja4h`        | STR          | JA4H request fingerprint `method+version+c/r+count+lang_header-hash_cookie-hash_pair-hash` (e.g. `ge11cn04enus_...`); always present |
+| `ja4h-raw`    | STR          | unhashed JA4H components `a_header-names_cookie-names_cookie-pairs` for debugging |
 | `request-id`  | STR          | engine request id, for log correlation    |
 | `vars`        | KVL          | nginx variables captured via `xngin_var` (e.g. `$ssl_client_s_dn`, GeoIP, userid) |
 | `body-len`    | UINT32       | declared Content-Length when known        |

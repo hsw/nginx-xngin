@@ -1,0 +1,431 @@
+/*
+ * JA4H — per-request HTTP fingerprint (FoxIO technical_details/JA4H.md):
+ *   a  = method(2) + version(2) + cookie c/n + referer r/n
+ *        + header count(2) + accept-language(4)
+ *   b  = sha12 of comma-joined header names in wire order
+ *        (cookie/referer excluded — they flag in _a instead)
+ *   c  = sha12 of comma-joined cookie names, sorted by name
+ *   d  = sha12 of comma-joined cookie name=value pairs, same sort
+ * Computed at NOTIFY-build time from r->headers_in, which preserves
+ * wire order for h1/h2/h3 — no capture machinery needed.
+ */
+
+#include "ngx_http_xngin_module.h"
+
+#include <openssl/evp.h>
+#include <ctype.h>
+
+
+#define XNAP_JA4H_FP_LEN   (12 + 1 + 12 + 1 + 12 + 1 + 12)
+
+
+typedef struct {
+    ngx_str_t   pair;      /* name[=value] */
+    size_t      name_len;  /* name portion before '=' */
+} ngx_http_xngin_ja4h_ck_t;
+
+
+/* method → 2-char code; unknown methods that still parse map to "00" */
+static const struct {
+    const char *name;
+    u_char      code[2];
+} ngx_http_xngin_ja4h_methods[] = {
+    { "ACL",               { 'a', 'c' } },
+    { "BASELINE-CONTROL",  { 'b', 'a' } },
+    { "BIND",              { 'b', 'i' } },
+    { "CHECKIN",           { 'c', 'n' } },
+    { "CHECKOUT",          { 'c', 't' } },
+    { "CONNECT",           { 'c', 'o' } },
+    { "COPY",              { 'c', 'y' } },
+    { "DELETE",            { 'd', 'e' } },
+    { "GET",               { 'g', 'e' } },
+    { "HEAD",              { 'h', 'e' } },
+    { "LABEL",             { 'l', 'a' } },
+    { "LINK",              { 'l', 'i' } },
+    { "LOCK",              { 'l', 'o' } },
+    { "MERGE",             { 'm', 'e' } },
+    { "MKACTIVITY",        { 'm', 'a' } },
+    { "MKCALENDAR",        { 'm', 'c' } },
+    { "MKCOL",             { 'm', 'l' } },
+    { "MKREDIRECTREF",     { 'm', 'r' } },
+    { "MKWORKSPACE",       { 'm', 'w' } },
+    { "MOVE",              { 'm', 'o' } },
+    { "M-SEARCH",          { 'm', 's' } },
+    { "NOTIFY",            { 'n', 'o' } },
+    { "OPTIONS",           { 'o', 'p' } },
+    { "PATCH",             { 'p', 'a' } },
+    { "POST",              { 'p', 'o' } },
+    { "PRI",               { 'p', 'r' } },
+    { "PROPFIND",          { 'p', 'f' } },
+    { "PROPPATCH",         { 'p', 'p' } },
+    { "PURGE",             { 'p', 'r' } },
+    { "PUT",               { 'p', 'u' } },
+    { "REBIND",            { 'r', 'b' } },
+    { "REPORT",            { 'r', 'p' } },
+    { "SEARCH",            { 's', 'e' } },
+    { "SUBSCRIBE",         { 's', 'u' } },
+    { "TRACE",             { 't', 'r' } },
+    { "UNBIND",            { 'u', 'b' } },
+    { "UNCHECKOUT",        { 'u', 'c' } },
+    { "UNLINK",            { 'u', 'i' } },
+    { "UNLOCK",            { 'u', 'o' } },
+    { "UNSUBSCRIBE",       { 'u', 'n' } },
+    { "UPDATE",            { 'u', 'p' } },
+    { "UPDATEREDIRECTREF", { 'u', 'r' } },
+    { "VERSION-CONTROL",   { 'v', 'e' } },
+};
+
+
+static void
+ngx_http_xngin_ja4h_sha12(const u_char *data, size_t len, u_char out[13])
+{
+    static const char hex[] = "0123456789abcdef";
+    u_char        digest[SHA256_DIGEST_LENGTH];
+    unsigned int  dlen = SHA256_DIGEST_LENGTH;
+    size_t        i;
+
+    if (len == 0) {
+        ngx_memcpy(out, "000000000000", 13);
+        return;
+    }
+
+    EVP_Digest(data, len, digest, &dlen, EVP_sha256(), NULL);
+
+    for (i = 0; i < 6; i++) {
+        out[i * 2]     = (u_char) hex[(digest[i] >> 4) & 0x0f];
+        out[i * 2 + 1] = (u_char) hex[digest[i] & 0x0f];
+    }
+    out[12] = '\0';
+}
+
+
+static ngx_uint_t
+ngx_http_xngin_ja4h_is_cr(ngx_table_elt_t *h)
+{
+    if (h->key.len == sizeof("cookie") - 1
+        && ngx_strncasecmp(h->key.data, (u_char *) "cookie",
+                           sizeof("cookie") - 1) == 0)
+    {
+        return 1;
+    }
+
+    if (h->key.len == sizeof("referer") - 1
+        && ngx_strncasecmp(h->key.data, (u_char *) "referer",
+                           sizeof("referer") - 1) == 0)
+    {
+        return 1;
+    }
+
+    return 0;
+}
+
+
+/* first 4 chars of the primary Accept-Language tag: letters lowercase,
+   any other byte (digits included) becomes two lowercase hex digits so
+   they can't be confused with hex nibbles; ' ' and '-' are skipped,
+   ',' / ';' terminate; right-padded with '0' */
+static void
+ngx_http_xngin_ja4h_lang(ngx_str_t *val, u_char out[4])
+{
+    static const u_char hex[] = "0123456789abcdef";
+    size_t  i, n;
+
+    ngx_memcpy(out, "0000", 4);
+
+    for (i = 0, n = 0; n < 4 && i < val->len; i++) {
+        u_char c = val->data[i];
+
+        if (c == ',' || c == ';') {
+            break;
+        }
+
+        if (c == '-' || c == ' ' || c == '\t' || c == '\n' || c == '\r'
+            || c == '\f' || c == '\v')
+        {
+            continue;
+        }
+
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
+            out[n++] = (u_char) ngx_tolower(c);
+            continue;
+        }
+
+        if (n < 4) {
+            out[n++] = (u_char) hex[(c >> 4) & 0x0f];
+        }
+        if (n < 4) {
+            out[n++] = (u_char) hex[c & 0x0f];
+        }
+    }
+}
+
+
+/* cookies are split on ';' with leading whitespace trimmed; a field
+   with no '=' has the whole text as its name */
+static ngx_int_t
+ngx_http_xngin_ja4h_cookie(ngx_pool_t *pool, ngx_array_t *list,
+    u_char *start, u_char *end, size_t *fields_len, size_t *pairs_len)
+{
+    ngx_http_xngin_ja4h_ck_t  *item;
+    u_char                    *eq;
+
+    while (start < end && isspace(*start)) {
+        start++;
+    }
+
+    item = ngx_array_push(list);
+    if (item == NULL) {
+        return NGX_ERROR;
+    }
+
+    item->pair.len = end - start;
+    item->pair.data = start;
+
+    eq = ngx_strlchr(start, end, '=');
+    item->name_len = eq ? (size_t) (eq - start) : item->pair.len;
+
+    *fields_len += item->name_len + 1;
+    *pairs_len += item->pair.len + 1;
+
+    return NGX_OK;
+}
+
+
+/* sort by the cookie NAME, not the full pair: "a-b=1; a=2" → "a,a-b"
+   ('-' sorts before '=') */
+static int ngx_libc_cdecl
+ngx_http_xngin_ja4h_cmp(const void *one, const void *two)
+{
+    const ngx_http_xngin_ja4h_ck_t  *a = one;
+    const ngx_http_xngin_ja4h_ck_t  *b = two;
+    size_t  n;
+    int     rc;
+
+    n = ngx_min(a->name_len, b->name_len);
+    rc = ngx_strncmp(a->pair.data, b->pair.data, n);
+    if (rc != 0) {
+        return rc;
+    }
+
+    return (a->name_len > b->name_len) - (a->name_len < b->name_len);
+}
+
+
+ngx_int_t
+ngx_http_xngin_ja4h(ngx_http_request_t *r, ngx_str_t *fp, ngx_str_t *raw)
+{
+    ngx_list_part_t           *part;
+    ngx_table_elt_t           *h, *ck, *lang;
+    ngx_http_xngin_ja4h_ck_t  *items;
+    ngx_array_t               *list;
+    ngx_uint_t                 i, n_headers;
+    size_t                     hn_len, cf_len, cp_len, len;
+    u_char                     a[12], *p, *start, *end;
+    u_char                     bh[13], ch[13], dh[13];
+    ngx_str_t                  hn, cf, cp;
+
+    fp->data = NULL;
+    fp->len = 0;
+    if (raw) {
+        raw->data = NULL;
+        raw->len = 0;
+    }
+
+    /* ---- JA4H_a ---- */
+
+    a[0] = '0';
+    a[1] = '0';
+    for (i = 0;
+         i < sizeof(ngx_http_xngin_ja4h_methods)
+             / sizeof(ngx_http_xngin_ja4h_methods[0]);
+         i++)
+    {
+        size_t nl = ngx_strlen(ngx_http_xngin_ja4h_methods[i].name);
+        if (r->method_name.len == nl
+            && ngx_strncasecmp(r->method_name.data,
+                               (u_char *) ngx_http_xngin_ja4h_methods[i].name,
+                               nl) == 0)
+        {
+            a[0] = ngx_http_xngin_ja4h_methods[i].code[0];
+            a[1] = ngx_http_xngin_ja4h_methods[i].code[1];
+            break;
+        }
+    }
+
+    a[2] = (u_char) ('0' + r->http_version / 1000);
+    a[3] = (u_char) ('0' + r->http_version % 1000);
+    a[4] = r->headers_in.cookie ? 'c' : 'n';
+    a[5] = r->headers_in.referer ? 'r' : 'n';
+
+    n_headers = 0;
+    hn_len = 0;
+    lang = NULL;
+    part = &r->headers_in.headers.part;
+    h = part->elts;
+    for (i = 0; /* void */; i++) {
+        if (i >= part->nelts) {
+            if (part->next == NULL) {
+                break;
+            }
+            part = part->next;
+            h = part->elts;
+            i = 0;
+        }
+        if (ngx_http_xngin_ja4h_is_cr(&h[i])) {
+            continue;
+        }
+        /* nginx has no dedicated accept_language slot — spot the first
+           one in the wire-order walk.  JA4H digests lowercased names
+           (h1 keys arrive in wire case; use lowcase_key) */
+        if (lang == NULL && h[i].key.len == 15
+            && ngx_strncasecmp(h[i].key.data, (u_char *) "accept-language",
+                               15) == 0)
+        {
+            lang = &h[i];
+        }
+        n_headers++;
+        hn_len += h[i].key.len + 1;
+    }
+
+    i = (n_headers > 99) ? 99 : n_headers;
+    a[6] = (u_char) ('0' + i / 10);
+    a[7] = (u_char) ('0' + i % 10);
+
+    if (lang) {
+        ngx_http_xngin_ja4h_lang(&lang->value, a + 8);
+    } else {
+        ngx_memcpy(a + 8, "0000", 4);
+    }
+
+    /* ---- JA4H_b: header names, wire order ---- */
+
+    hn.data = ngx_pnalloc(r->pool, hn_len + 1);
+    if (hn.data == NULL) {
+        return NGX_ERROR;
+    }
+
+    p = hn.data;
+    part = &r->headers_in.headers.part;
+    h = part->elts;
+    for (i = 0; /* void */; i++) {
+        if (i >= part->nelts) {
+            if (part->next == NULL) {
+                break;
+            }
+            part = part->next;
+            h = part->elts;
+            i = 0;
+        }
+        if (ngx_http_xngin_ja4h_is_cr(&h[i])) {
+            continue;
+        }
+        if (p != hn.data) {
+            *p++ = ',';
+        }
+        {
+            u_char *name = h[i].lowcase_key ? h[i].lowcase_key
+                                          : h[i].key.data;
+            p = ngx_cpymem(p, name, h[i].key.len);
+        }
+    }
+    hn.len = p - hn.data;
+    *p = '\0';
+
+    /* ---- JA4H_c / JA4H_d: sorted cookie names / name=value pairs ---- */
+
+    cf_len = 0;
+    cp_len = 0;
+    list = ngx_array_create(r->pool, 8, sizeof(ngx_http_xngin_ja4h_ck_t));
+    if (list == NULL) {
+        return NGX_ERROR;
+    }
+
+    for (ck = r->headers_in.cookie; ck; ck = ck->next) {
+        start = ck->value.data;
+        end = start + ck->value.len;
+        for (p = start; p < end; p++) {
+            if (*p == ';') {
+                if (ngx_http_xngin_ja4h_cookie(r->pool, list, start, p,
+                                               &cf_len, &cp_len)
+                    != NGX_OK)
+                {
+                    return NGX_ERROR;
+                }
+                start = p + 1;
+            }
+        }
+        if (ngx_http_xngin_ja4h_cookie(r->pool, list, start, end,
+                                       &cf_len, &cp_len)
+            != NGX_OK)
+        {
+            return NGX_ERROR;
+        }
+    }
+
+    ngx_qsort(list->elts, list->nelts, sizeof(ngx_http_xngin_ja4h_ck_t),
+              ngx_http_xngin_ja4h_cmp);
+
+    cf.data = ngx_pnalloc(r->pool, cf_len + 1);
+    cp.data = ngx_pnalloc(r->pool, cp_len + 1);
+    if (cf.data == NULL || cp.data == NULL) {
+        return NGX_ERROR;
+    }
+
+    items = list->elts;
+    p = cf.data;
+    end = cp.data;
+    for (i = 0; i < list->nelts; i++) {
+        if (p != cf.data) {
+            *p++ = ',';
+        }
+        p = ngx_cpymem(p, items[i].pair.data, items[i].name_len);
+
+        if (end != cp.data) {
+            *end++ = ',';
+        }
+        end = ngx_cpymem(end, items[i].pair.data, items[i].pair.len);
+    }
+    cf.len = p - cf.data;
+    *p = '\0';
+    cp.len = end - cp.data;
+    *end = '\0';
+
+    ngx_http_xngin_ja4h_sha12(hn.data, hn.len, bh);
+    ngx_http_xngin_ja4h_sha12(cf.data, cf.len, ch);
+    ngx_http_xngin_ja4h_sha12(cp.data, cp.len, dh);
+
+    /* ---- emit ---- */
+
+    fp->data = ngx_pnalloc(r->pool, XNAP_JA4H_FP_LEN + 1);
+    if (fp->data == NULL) {
+        return NGX_ERROR;
+    }
+    p = ngx_cpymem(fp->data, a, 12);
+    *p++ = '_';
+    p = ngx_cpymem(p, bh, 12);
+    *p++ = '_';
+    p = ngx_cpymem(p, ch, 12);
+    *p++ = '_';
+    p = ngx_cpymem(p, dh, 12);
+    *p = '\0';
+    fp->len = p - fp->data;
+
+    if (raw) {
+        len = 12 + 1 + hn.len + 1 + cf.len + 1 + cp.len;
+        raw->data = ngx_pnalloc(r->pool, len + 1);
+        if (raw->data == NULL) {
+            return NGX_ERROR;
+        }
+        p = ngx_cpymem(raw->data, a, 12);
+        *p++ = '_';
+        p = ngx_cpymem(p, hn.data, hn.len);
+        *p++ = '_';
+        p = ngx_cpymem(p, cf.data, cf.len);
+        *p++ = '_';
+        p = ngx_cpymem(p, cp.data, cp.len);
+        *p = '\0';
+        raw->len = p - raw->data;
+    }
+
+    return NGX_OK;
+}

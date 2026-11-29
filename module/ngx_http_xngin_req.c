@@ -338,6 +338,18 @@ ngx_http_xngin_build_notify(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
         }
     }
 
+    /* JA4H: per-request HTTP fingerprint, always computed — it is the
+       request-level counterpart of the conn-level h2/h3 fps */
+    {
+        ngx_str_t  ja4h, ja4h_raw;
+
+        if (ngx_http_xngin_ja4h(r, &ja4h, &ja4h_raw) == NGX_OK) {
+            ngx_xnap_wbuf_kv_str(wb, "ja4h", ja4h.data, ja4h.len);
+            ngx_xnap_wbuf_kv_str(wb, "ja4h-raw",
+                                 ja4h_raw.data, ja4h_raw.len);
+        }
+    }
+
     /* request-id: nginx>=1.31 generates $request_id lazily, so we
        synthesize our own correlation id: conn number + per-worker seq */
     {
