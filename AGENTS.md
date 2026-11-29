@@ -245,6 +245,19 @@ python3 -m pytest test/cases -q
   agent-conn failure of a worker's lifetime (mTLS wrong-CA loop);
   symptom was a client-side ECONNRESET racing the worker respawn, and
   `test_mtls_*` error logs show "exited on signal" when it regresses.
+- `ngx_queue_insert_after(h, x)` is an alias for insert_head and its
+  macro body references `h` THREE times while mutating it — never pass
+  a mutable expression like `ngx_queue_prev(q)` as `h`: step 2 writes
+  `q->prev = x`, then step 3 reads the NEW `q->prev` so `x->prev = x`
+  (self-link) and step 4 writes `x->next = x`. Node detaches as a
+  self-loop, later node_free double-rbtree_deletes → SIGSEGV at 0x8
+  in `ngx_rbtree_min` (left==NULL after the first delete zeroed links).
+  To insert before q use `ngx_queue_insert_before(q, x)` (= insert_tail;
+  reads `(h)->prev` only before writing it) or a temp for `h`.
+- The ban/cache rbtrees key on crc32 but order equal-hash nodes by
+  (key, group) in the insert comparator — with a tiebreak the order is
+  total and find is a directed descent; WITHOUT a tiebreak rotations
+  park equal-hash nodes on either side and you must subtree-walk.
 - CI builds nginx with `--with-http_ssl_module --with-http_v2_module`
   only (ubuntu OpenSSL 3.0 has no QUIC API, so no v3). Any static
   function whose call sites are all `#if (NGX_QUIC)`-guarded MUST have
