@@ -218,16 +218,24 @@ python3 -m pytest test/cases -q
   (uni after `seen_settings`, bidi after `seen_headers`) and every
   stream restores `c->recv` on `XFPS_DONE`/`XFPS_BAD` — keep both or
   warm h3 requests regain a per-request buffer + tee.
-- JA4 conformance is tracked against FoxIO technical_details/JA4.md:
-  version = supported_versions > record-layer Protocol Version
-  (msg_cb `version` → `hello->rec_ver`; CH legacy_version ignored,
-  kept only as QUIC fallback where no record exists); 'd' on mere
-  SNI-ext presence; JA4_c is `000000000000` when the sorted ext list
-  (SNI/ALPN excluded) is empty — sig_algs only join via `_` when
-  present; JA4_r is FOUR fixed sections `a_ciphers_exts_sigalgs`.
-  Engine (tls.c), test/harness/ja4.py oracle, and Go ComputeJA4 must
-  stay in lockstep — ch-raw lacks the record header so agents/oracle
-  keep the legacy fallback (equal on all conforming clients).
+- JA4 conformance is tracked against FoxIO technical_details/JA4.md
+  plus the FoxIO python/rust references + Wireshark (the spec text is
+  ambiguous on several edges):
+  version = supported_versions > CH legacy_version (record version is
+  NOT part of the fingerprint — OpenSSL's msg-cb `version` arg and
+  `SSL_client_hello_get0_legacy_version` disagree for TLS≤1.2);
+  'd' on mere SNI-ext presence; JA4_c is `000000000000` when the
+  sorted ext list (SNI/ALPN excluded) is empty — sig_algs only join
+  via `_` when present; JA4_r drops the `_sigalgs` section entirely
+  when no sig-algs exist; ALPN takes the FIRST value verbatim — empty
+  → `00`, GREASE → hex (`1a`), never skips to the next value.
+  Engine JA4 byte-parses `hello->ch_raw` (the OpenSSL API drops
+  unknown exts like ECH/ALPS → wrong counts); engine tls.c,
+  test/harness/ja4.py oracle, and Go ComputeJA4 must stay in
+  lockstep. JA4H header-name case and Accept-Language digits remain
+  an open conformance question (AGENTS-md history vs audit-FoxIO
+  references disagree) — currently lowercase/digit-bearing as
+  shipped.
 - `ngx_del_timer` is unconditional — it rbtree-deletes whether or not
   the event was ever armed. Guard it on `ev->timer_set`, NEVER
   `!ev->timedout`: `timedout` latches 1 after the first expiry and stays
