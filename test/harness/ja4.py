@@ -1,16 +1,22 @@
 """JA4 TLS client fingerprint — independent reference implementation.
 
 Pure byte-level parser (no ssl module) written straight from the JA4
-spec, used as a third-party oracle against the C engine's ja4 field
-and the Go SDK's ComputeJA4. Input is a handshake message: 4-byte
-handshake header + ClientHello body (what the engine captures via
-SSL_CTX_set_msg_callback and ships as the "ch-raw" NOTIFY field).
+spec (technical_details/JA4.md), used as a third-party oracle against
+the C engine's ja4 field and the Go SDK's ComputeJA4. Input is a
+handshake message: 4-byte handshake header + ClientHello body (what
+the engine captures via SSL_CTX_set_msg_callback and ships as the
+"ch-raw" NOTIFY field).
 
-Returns (ja4, ja4_r) matching the engine's wire format:
+Returns (ja4, ja4_r) matching the spec wire format:
 
     ja4   = ja4_a "_" sha256[:12](sorted cipher list)
                 "_" sha256[:12](sorted ext list "_" sig-alg list)
     ja4_r = ja4_a "_" cipher list "_" ext list "_" sig-alg list
+
+The record-layer version is not part of ch-raw, so the oracle falls
+back to the ClientHello legacy_version unless record_ver is passed;
+the engine prefers the real record version when its msg cb captured
+one. transport lets callers emit the 'q' JA4_a char for QUIC.
 """
 
 import hashlib
@@ -18,7 +24,8 @@ import hashlib
 EXT_SNI, EXT_SIGALGS, EXT_ALPN, EXT_SUPVERS = 0x0000, 0x000d, 0x0010, 0x002b
 
 _VERSION_MAP = {0x0304: "13", 0x0303: "12", 0x0302: "11", 0x0301: "10",
-                0x0300: "s3", 0xfeff: "d1", 0xfefd: "d2", 0xfefc: "d3"}
+                0x0300: "s3", 0x0002: "s2",
+                0xfeff: "d1", 0xfefd: "d2", 0xfefc: "d3"}
 
 
 def _is_grease(v):
@@ -26,7 +33,7 @@ def _is_grease(v):
 
 
 def _hash12(s):
-    # engine quirk: empty input maps to all-zero hash, not sha256("")
+    # spec: an empty list maps to all-zero hash, not sha256("")
     return hashlib.sha256(s.encode()).hexdigest()[:12] if s else "0" * 12
 
 
@@ -69,7 +76,7 @@ def parse_ch(raw):
     return {"ver": legacy_ver, "ciphers": ciphers, "exts": exts}
 
 
-def compute_ja4(raw):
+def compute_ja4(raw, transport="t", record_ver=None):
     """Compute (ja4, ja4_r) from a raw client_hello handshake message."""
     ch = parse_ch(raw)
     exts = ch["exts"]
@@ -79,7 +86,9 @@ def compute_ja4(raw):
                        if not _is_grease(e) and e not in (EXT_SNI, EXT_ALPN))
     ext_total = sum(1 for e in exts if not _is_grease(e))
 
-    highest = ch["ver"]
+    # spec: supported_versions wins; else the record-layer Protocol
+    # Version — the ClientHello legacy_version is ignored.
+    highest = record_ver if record_ver else ch["ver"]
     sv = exts.get(EXT_SUPVERS)
     if sv and len(sv) >= 3:
         n = sv[0]
@@ -89,7 +98,7 @@ def compute_ja4(raw):
             highest = cand
     ver = _VERSION_MAP.get(highest, "00")
 
-    sni = "d" if exts.get(EXT_SNI) else "i"
+    sni = "d" if EXT_SNI in exts else "i"
 
     alpn = "00"
     adata = exts.get(EXT_ALPN)
@@ -119,15 +128,21 @@ def compute_ja4(raw):
         sigs = [_u16(sdata, i) for i in range(2, min(2 + n, len(sdata) - 1), 2)
                 if not _is_grease(_u16(sdata, i))]
 
-    ja4_a = (f"t{ver}{sni}{min(len(ciphers), 99):02d}"
+    ja4_a = (f"{transport}{ver}{sni}{min(len(ciphers), 99):02d}"
              f"{min(ext_total, 99):02d}{alpn}")
 
     b_raw = ",".join(f"{c:04x}" for c in ciphers)
-    c_raw = ",".join(f"{e:04x}" for e in ext_types)
-    if sigs:
-        if ext_types:
-            c_raw += "_"
-        c_raw += ",".join(f"{s:04x}" for s in sigs)
+    e_raw = ",".join(f"{e:04x}" for e in ext_types)
+    s_raw = ",".join(f"{s:04x}" for s in sigs)
 
-    return (f"{ja4_a}_{_hash12(b_raw)}_{_hash12(c_raw)}",
-            f"{ja4_a}_{b_raw}_{c_raw}")
+    # spec: sig-algs appended with a '_' delimiter only when present;
+    # an empty sorted extension list yields 000000000000 regardless.
+    if ext_types:
+        c_in = f"{e_raw}_{s_raw}" if sigs else e_raw
+        c_hash = _hash12(c_in)
+    else:
+        c_hash = "0" * 12
+
+    # JA4_r is four fixed sections: a_ciphers_extensions_sigalgs
+    return (f"{ja4_a}_{_hash12(b_raw)}_{c_hash}",
+            f"{ja4_a}_{b_raw}_{e_raw}_{s_raw}")

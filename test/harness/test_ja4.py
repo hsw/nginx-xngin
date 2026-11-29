@@ -78,8 +78,30 @@ def test_ja4_no_ext():
     """No extension block: '00' fields + zero-hash tails."""
     j, jr = ja4.compute_ja4(build_ch([0x1301], {}))
     assert j[:10] == "t12i010000"               # legacy ver, no SNI/ALPN
-    assert j.endswith("_000000000000")          # empty ext+sig list quirk
-    assert jr == "t12i010000_1301_"             # raw mirrors the same
+    assert j.endswith("_000000000000")          # empty ext list → zeros
+    assert jr == "t12i010000_1301__"            # 4 fixed sections, empty tail
+
+
+def test_ja4_ext_sig_edges():
+    """Asymmetric ext/sig lists per spec: exts w/o sigs → no trailing
+    underscore in the hash input; an ext list that only held SNI/ALPN
+    sorts to empty → JA4_c is 000000000000."""
+    sv = bytes([2]) + u16s(0x0304)
+    alpn = u16s(3) + bytes([2]) + b"h2"
+    sni = bytes([0, 5, 0, 0, 2]) + b"hi"
+
+    # counted exts, no sig_algs: hash input ends without '_'
+    j, jr = ja4.compute_ja4(build_ch(
+        [0x1301], {0x0017: b"", 0x002b: sv}))
+    assert j == f"t13i010200_{ja4._hash12('1301')}" \
+               f"_{ja4._hash12('0017,002b')}"
+    assert jr == "t13i010200_1301_0017,002b_"   # empty sig section
+
+    # only SNI+ALPN: counted in _a but sorted ext list is empty → zeros
+    j, jr = ja4.compute_ja4(build_ch(
+        [0x1301], {0x0000: sni, 0x0010: alpn}))
+    assert j == f"t12d0102h2_{ja4._hash12('1301')}_000000000000"
+    assert jr == "t12d0102h2_1301__"            # both lists empty
 
 
 def test_ja4_versions():
@@ -92,11 +114,20 @@ def test_ja4_versions():
         ({0x002b: sv(0x7777)}, "t00"),
         ({0x002b: sv(0x0303, 0x0304)}, "t13"),          # max wins
         ({0x002b: sv(0x0a0a, 0x0304, 0xfafa)}, "t13"),  # GREASE filtered
+        ({0x002b: sv(0x0002)}, "ts2"),                 # SSL 2.0 row
         ({}, "t12"),                                   # legacy fallback
     ]
     for exts, want in cases:
         j, _ = ja4.compute_ja4(build_ch([0x1301], exts))
         assert j[:3] == want, f"{exts}: {j[:10]}"
+
+    # spec: no supported_versions → record-layer Protocol Version wins
+    # over the CH legacy_version (here 0x0303 → would be "12")
+    j, _ = ja4.compute_ja4(build_ch([0x1301], {}), record_ver=0x0301)
+    assert j[:3] == "t10"
+    j, _ = ja4.compute_ja4(build_ch([0x1301], {0x002b: sv(0x0304)}),
+                           record_ver=0x0301)
+    assert j[:3] == "t13"      # supported_versions still wins
 
 
 def test_ja4_count_caps():
@@ -126,10 +157,11 @@ def test_ja4_alpn_edges():
 
 
 def test_ja4_empty_sni():
-    """server_name present-but-empty: counts as ext, flags 'i'."""
+    """spec flags 'd' on mere presence of the server_name extension —
+    even a present-but-empty one."""
     exts = {0x0000: b"", 0x002b: bytes([2]) + u16s(0x0304)}
     j, _ = ja4.compute_ja4(build_ch([0x1301], exts))
-    assert j[:10] == "t13i010200"
+    assert j[:10] == "t13d010200"
 
 
 def test_ja4_bad():

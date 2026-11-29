@@ -218,6 +218,16 @@ python3 -m pytest test/cases -q
   (uni after `seen_settings`, bidi after `seen_headers`) and every
   stream restores `c->recv` on `XFPS_DONE`/`XFPS_BAD` — keep both or
   warm h3 requests regain a per-request buffer + tee.
+- JA4 conformance is tracked against FoxIO technical_details/JA4.md:
+  version = supported_versions > record-layer Protocol Version
+  (msg_cb `version` → `hello->rec_ver`; CH legacy_version ignored,
+  kept only as QUIC fallback where no record exists); 'd' on mere
+  SNI-ext presence; JA4_c is `000000000000` when the sorted ext list
+  (SNI/ALPN excluded) is empty — sig_algs only join via `_` when
+  present; JA4_r is FOUR fixed sections `a_ciphers_exts_sigalgs`.
+  Engine (tls.c), test/harness/ja4.py oracle, and Go ComputeJA4 must
+  stay in lockstep — ch-raw lacks the record header so agents/oracle
+  keep the legacy fallback (equal on all conforming clients).
 - CI builds nginx with `--with-http_ssl_module --with-http_v2_module`
   only (ubuntu OpenSSL 3.0 has no QUIC API, so no v3). Any static
   function whose call sites are all `#if (NGX_QUIC)`-guarded MUST have

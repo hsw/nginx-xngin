@@ -3,9 +3,15 @@
 // message including its 4-byte header).
 //
 // The implementation intentionally mirrors ngx_http_xngin_ja4() in the
-// nginx module, including its "000000000000" empty-list hash quirk, so an
-// agent-computed JA4 matches the engine's own "ja4" NOTIFY field and
+// nginx module, following the FoxIO spec (technical_details/JA4.md), so
+// an agent-computed JA4 matches the engine's own "ja4" NOTIFY field and
 // $xngin_ja4 variable for the same ClientHello.
+//
+// One caveat: ch-raw carries only the handshake message, not the TLS
+// record header, so the record-layer "Protocol Version" the spec prefers
+// as the version fallback is not visible here — the CH legacy_version is
+// used instead (identical on all conforming clients). The engine uses
+// the real record version when its msg callback captured one.
 package xngin
 
 import (
@@ -54,6 +60,8 @@ func ja4Version(ver uint16) string {
 		return "10"
 	case 0x0300:
 		return "s3"
+	case 0x0002:
+		return "s2"
 	case 0xfeff:
 		return "d1"
 	case 0xfefd:
@@ -102,7 +110,7 @@ func isAlnum(c byte) bool {
 // ClientHello handshake message (4-byte handshake header included).
 //
 //	ja4  = a_b_c           e.g. t13d1516h2_8daaf6152771_b1da8ab2d16f
-//	ja4r = a_b-ciphers_c-exts_sigalgs (unhashed)
+//	ja4r = a_ciphers_exts_sigalgs   (unhashed, four fixed sections)
 func ComputeJA4(ch []byte) (ja4 string, ja4r string, err error) {
 	if len(ch) < 4 || ch[0] != 0x01 { // client_hello msg type
 		return "", "", errBadCH
@@ -186,10 +194,8 @@ func ComputeJA4(ch []byte) (ja4 string, ja4r string, err error) {
 		extTotal++
 
 		switch etype {
-		case 0x0000: // server_name
-			if len(data) > 0 {
-				sniSeen = true
-			}
+		case 0x0000: // server_name — spec flags 'd' on mere presence
+			sniSeen = true
 		case 0x0010: // ALPN — counts toward extTotal, excluded from JA4_c
 			if len(data) >= 3 {
 				listLen := int(data[0])<<8 | int(data[1])
@@ -267,15 +273,23 @@ func ComputeJA4(ch []byte) (ja4 string, ja4r string, err error) {
 		cc, ec, alpn[0], alpn[1])
 
 	bRaw := hex4list(ciphers)
-	cRaw := hex4list(exts)
-	if len(sigAlgs) > 0 {
-		if len(cRaw) > 0 {
-			cRaw = append(cRaw, '_')
+	eRaw := hex4list(exts)
+	dRaw := hex4list(sigAlgs)
+
+	// spec: sig-algs are appended with a '_' delimiter only when present;
+	// an empty sorted extension list yields 000000000000 regardless.
+	cHash := "000000000000"
+	if len(exts) > 0 {
+		cIn := eRaw
+		if len(sigAlgs) > 0 {
+			cIn = append(cIn, '_')
+			cIn = append(cIn, dRaw...)
 		}
-		cRaw = append(cRaw, hex4list(sigAlgs)...)
+		cHash = sha12(cIn)
 	}
 
-	ja4 = fmt.Sprintf("%s_%s_%s", a, sha12(bRaw), sha12(cRaw))
-	ja4r = fmt.Sprintf("%s_%s_%s", a, bRaw, cRaw)
+	// JA4_r is four fixed sections: a_ciphers_extensions_sigalgs
+	ja4 = fmt.Sprintf("%s_%s_%s", a, sha12(bRaw), cHash)
+	ja4r = fmt.Sprintf("%s_%s_%s_%s", a, bRaw, eRaw, dRaw)
 	return ja4, ja4r, nil
 }

@@ -383,6 +383,8 @@ typedef struct {
 
 typedef struct {
     ngx_str_t                 ch_raw;    /* raw ClientHello handshake msg */
+    uint16_t                  rec_ver;   /* record-layer version of the CH
+                                            record (JA4 "Protocol Version") */
     ngx_str_t                 ja4;       /* 36-char JA4 fingerprint */
     ngx_str_t                 ja4_raw;   /* unhashed JA4_r, debugging */
     ngx_str_t                 quic_tp;   /* raw QUIC transport params ext */

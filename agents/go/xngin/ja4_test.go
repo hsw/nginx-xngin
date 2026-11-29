@@ -97,6 +97,7 @@ func TestComputeJA4_Versions(t *testing.T) {
 		{"sv-11", map[uint16][]byte{0x002b: svOf(0x0302)}, "t11"},
 		{"sv-10", map[uint16][]byte{0x002b: svOf(0x0301)}, "t10"},
 		{"sv-s3", map[uint16][]byte{0x002b: svOf(0x0300)}, "ts3"},
+		{"sv-s2", map[uint16][]byte{0x002b: svOf(0x0002)}, "ts2"},
 		{"sv-unknown", map[uint16][]byte{0x002b: svOf(0x7777)}, "t00"},
 		{"sv-max-wins", map[uint16][]byte{0x002b: svOf(0x0303, 0x0304)}, "t13"},
 		// GREASE in supported_versions is filtered, not picked as max
@@ -169,8 +170,8 @@ func TestComputeJA4_ALPN(t *testing.T) {
 	}
 }
 
-// TestComputeJA4_EmptySNI: server_name present but with no data still
-// counts as an extension but flags 'i' (no SNI sent).
+// TestComputeJA4_EmptySNI: spec flags 'd' on mere presence of the
+// server_name extension — even a present-but-empty one.
 func TestComputeJA4_EmptySNI(t *testing.T) {
 	exts := map[uint16][]byte{
 		0x0000: {},                         // empty SNI
@@ -180,8 +181,32 @@ func TestComputeJA4_EmptySNI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ja4[:10] != "t13i0102"+"00" {
+	if ja4[:10] != "t13d0102"+"00" {
 		t.Fatalf("ja4_a %q", ja4[:10])
+	}
+}
+
+// TestComputeJA4_SNIOnly: a hello whose extensions are only SNI+ALPN
+// counts them in _a but sorts to an empty extension list → JA4_c is
+// 000000000000 and JA4_r has two empty trailing sections.
+func TestComputeJA4_SNIOnly(t *testing.T) {
+	alpn := append(u16s(3), 2, 'h', '2')
+	exts := map[uint16][]byte{
+		0x0000: {0, 5, 0, 0, 2, 'h', 'i'},
+		0x0010: alpn,
+	}
+	ja4, ja4r, err := ComputeJA4(buildCH([]uint16{0x1301}, exts))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ja4[:10] != "t12d0102h2" {
+		t.Fatalf("ja4_a %q", ja4[:10])
+	}
+	if ja4[len(ja4)-12:] != "000000000000" {
+		t.Fatalf("expected zero-hash tail, got %q", ja4)
+	}
+	if ja4r != "t12d0102h2_1301__" {
+		t.Fatalf("ja4r %q", ja4r)
 	}
 }
 
@@ -199,7 +224,9 @@ func TestComputeJA4_NoExt(t *testing.T) {
 	if ja4[len(ja4)-12:] != "000000000000" {
 		t.Fatalf("expected zero-hash tail, got %q", ja4)
 	}
-	_ = ja4r
+	if ja4r != "t12i010000_1301__" {
+		t.Fatalf("ja4r %q", ja4r)
+	}
 }
 
 func TestComputeJA4_Bad(t *testing.T) {
