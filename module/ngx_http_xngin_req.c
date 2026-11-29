@@ -1488,6 +1488,7 @@ ngx_http_xngin_apply_req_body(ngx_http_request_t *r,
         ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
                       "xngin: agent sent req-body despite "
                       "xngin_body_replace off");
+        return;
     }
 
     b = ngx_calloc_buf(r->pool);
@@ -1709,6 +1710,13 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
      */
     lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
     final_step = (ctx->step + 1 >= lcf->steps->nelts);
+
+    if (bstream && !lcf->body_replace) {
+        ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+                      "xngin: agent sent body-stream despite "
+                      "xngin_body_replace off");
+        bstream = 0;
+    }
 
     /* apply */
     if (action.len == 5 && ngx_memcmp(action.data, "allow", 5) == 0) {

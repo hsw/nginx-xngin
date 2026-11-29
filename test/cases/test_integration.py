@@ -917,21 +917,29 @@ def test_body_replace_off(stack):
 
 def test_body_replace_off_contract_violation(stack):
     """xngin_body_replace off is a contract; an agent that breaks it
-    still gets its req-body applied (with a logged warning)."""
+    gets its replacement ignored (with a logged warning) and the
+    upstream receives the original body — req-body and body-stream
+    forms alike."""
     rules = {"default": {"action": "allow"}, "rules": [
         {"match": {"uri_contains": "/repl"},
-         "verdict": {"action": "allow", "req_body": "FORGED"}}]}
+         "verdict": {"action": "allow", "req_body": "FORGED"}},
+        {"match": {"uri_contains": "/stream"},
+         "verdict": {"action": "allow", "body_stream": True},
+         "behavior": {"stream_body": "FORGED-STREAM"}}]}
     s = stack(agents_rules=[rules],
               loc_extra="xngin_body_inspect on; xngin_body_max 1m; "
                         "xngin_body_replace off;").start()
 
-    conn = http.client.HTTPConnection("127.0.0.1", s.listen_port, timeout=5)
-    conn.request("POST", "/repl", b"original")
-    resp = conn.getresponse()
-    data = json.loads(resp.read())
-    conn.close()
-    assert resp.status == 200
-    assert data["body"] == "FORGED"
+    for uri in ("/repl", "/stream"):
+        conn = http.client.HTTPConnection("127.0.0.1", s.listen_port,
+                                          timeout=5)
+        conn.request("POST", uri, b"original")
+        resp = conn.getresponse()
+        data = json.loads(resp.read())
+        conn.close()
+        assert resp.status == 200
+        assert data["body"] == "original"
+
     assert "xngin_body_replace off" in s.error_log()
 
 
