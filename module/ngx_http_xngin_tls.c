@@ -11,6 +11,11 @@
 
 #define XNAP_CH_CAP  16384
 
+/* JA4one drops the "dynamic" extensions that vary between fresh and
+   resumed handshakes: pre_shared_key (0x0029) and padding (0x0015) */
+#define XNAP_JA4_EXT_PSK   0x0029
+#define XNAP_JA4_EXT_PAD   0x0015
+
 /*
  * nginx >= 1.29.2 installs ngx_ssl_client_hello_callback() as the ctx
  * client_hello_cb and keeps the real work behind an ngx_ssl_client_hello_arg
@@ -242,6 +247,7 @@ ngx_http_xngin_ja4(SSL *s, ngx_connection_t *c, ngx_http_xngin_hello_t *h)
     u_char               sni_char = 'i';
     u_char               alpn_chars[2] = {'0', '0'};
     u_char               ver_chars[2];
+    u_char               tchar = 't';
     u_char               ja4_a[11], b_hash[13], c_hash[13];
     u_char              *p;
     u_char              *b_raw = NULL, *e_raw = NULL, *d_raw = NULL;
@@ -251,6 +257,11 @@ ngx_http_xngin_ja4(SSL *s, ngx_connection_t *c, ngx_http_xngin_hello_t *h)
     size_t               cipher_count = 0;
     uint16_t            *extensions = NULL;
     size_t               ext_total = 0, ext_filtered = 0;
+    uint16_t            *ext_one = NULL;
+    size_t               ext_one_count = 0;
+    u_char              *o_raw = NULL;
+    size_t               o_len = 0;
+    u_char               o_hash[13], ja4one_a[11];
     uint16_t            *sig_algs = NULL;
     size_t               sig_count = 0;
 
@@ -279,7 +290,8 @@ ngx_http_xngin_ja4(SSL *s, ngx_connection_t *c, ngx_http_xngin_hello_t *h)
 
     if (SSL_client_hello_get1_extensions_present(s, &ext_list, &ext_len) == 1) {
         extensions = ngx_pnalloc(c->pool, ext_len * sizeof(uint16_t));
-        if (extensions == NULL) {
+        ext_one = ngx_pnalloc(c->pool, ext_len * sizeof(uint16_t));
+        if (extensions == NULL || ext_one == NULL) {
             OPENSSL_free(ext_list);
             return;
         }
@@ -295,6 +307,12 @@ ngx_http_xngin_ja4(SSL *s, ngx_connection_t *c, ngx_http_xngin_hello_t *h)
                 && et != TLSEXT_TYPE_application_layer_protocol_negotiation)
             {
                 extensions[ext_filtered++] = et;
+
+                /* JA4one additionally drops the dynamic extensions from
+                   both its count and its hash */
+                if (et != XNAP_JA4_EXT_PSK && et != XNAP_JA4_EXT_PAD) {
+                    ext_one[ext_one_count++] = et;
+                }
             }
         }
         OPENSSL_free(ext_list);
@@ -392,26 +410,35 @@ ngx_http_xngin_ja4(SSL *s, ngx_connection_t *c, ngx_http_xngin_hello_t *h)
         qsort(extensions, ext_filtered, sizeof(uint16_t),
               ngx_http_xngin_cmp_u16);
     }
+    if (ext_one_count > 1) {
+        qsort(ext_one, ext_one_count, sizeof(uint16_t),
+              ngx_http_xngin_cmp_u16);
+    }
 
     ngx_http_xngin_map_version(highest_ver, ver_chars);
 
-    {
-        u_char tchar = 't';
-
 #if (NGX_QUIC)
-        if (c->listening != NULL && c->listening->quic) {
-            tchar = 'q';
-        }
+    if (c->listening != NULL && c->listening->quic) {
+        tchar = 'q';
+    }
 #endif
 
-        ngx_snprintf(ja4_a, sizeof(ja4_a) - 1, "%c%c%c%c%02ui%02ui%c%c",
-                     tchar,
-                     ver_chars[0], ver_chars[1], sni_char,
-                     (ngx_uint_t) (cipher_count > 99 ? 99 : cipher_count),
-                     (ngx_uint_t) (ext_total > 99 ? 99 : ext_total),
-                     alpn_chars[0], alpn_chars[1]);
-        ja4_a[10] = '\0';
-    }
+    ngx_snprintf(ja4_a, sizeof(ja4_a) - 1, "%c%c%c%c%02ui%02ui%c%c",
+                 tchar,
+                 ver_chars[0], ver_chars[1], sni_char,
+                 (ngx_uint_t) (cipher_count > 99 ? 99 : cipher_count),
+                 (ngx_uint_t) (ext_total > 99 ? 99 : ext_total),
+                 alpn_chars[0], alpn_chars[1]);
+    ja4_a[10] = '\0';
+
+    /* JA4one_a: same head but the extension count is the JA4one list */
+    ngx_snprintf(ja4one_a, sizeof(ja4one_a) - 1, "%c%c%c%c%02ui%02ui%c%c",
+                 tchar,
+                 ver_chars[0], ver_chars[1], sni_char,
+                 (ngx_uint_t) (cipher_count > 99 ? 99 : cipher_count),
+                 (ngx_uint_t) (ext_one_count > 99 ? 99 : ext_one_count),
+                 alpn_chars[0], alpn_chars[1]);
+    ja4one_a[10] = '\0';
 
     if (cipher_count) {
         b_raw = ngx_pnalloc(c->pool, cipher_count * 5);
@@ -426,6 +453,21 @@ ngx_http_xngin_ja4(SSL *s, ngx_connection_t *c, ngx_http_xngin_hello_t *h)
             p = ngx_snprintf(p, 5, "%04xd", ciphers[i]);
         }
         b_len = p - b_raw;
+    }
+
+    if (ext_one_count) {
+        o_raw = ngx_pnalloc(c->pool, ext_one_count * 5);
+        if (o_raw == NULL) {
+            return;
+        }
+        p = o_raw;
+        for (i = 0; i < ext_one_count; i++) {
+            if (i) {
+                *p++ = ',';
+            }
+            p = ngx_snprintf(p, 5, "%04xd", ext_one[i]);
+        }
+        o_len = p - o_raw;
     }
 
     if (ext_filtered) {
@@ -505,6 +547,39 @@ ngx_http_xngin_ja4(SSL *s, ngx_connection_t *c, ngx_http_xngin_hello_t *h)
         }
         *p = '\0';
         h->ja4_raw.len = raw_len;
+    }
+
+    /* JA4one_c hashes the filtered extension list alone — sig_algs do
+       not join it (unlike JA4_c); empty list is 000000000000 */
+    ngx_http_xngin_sha256_hex12(o_raw, o_len, o_hash);
+
+    h->ja4one.data = ngx_pnalloc(c->pool, 37);
+    if (h->ja4one.data) {
+        h->ja4one.len = ngx_snprintf(h->ja4one.data, 37, "%s_%s_%s",
+                                     ja4one_a, b_hash, o_hash)
+                        - h->ja4one.data;
+        h->ja4one.data[h->ja4one.len] = '\0';
+    }
+
+    raw_len = 10 + 1 + b_len + 1 + o_len + 1 + d_len;
+    h->ja4one_raw.data = ngx_pnalloc(c->pool, raw_len + 1);
+    if (h->ja4one_raw.data) {
+        p = h->ja4one_raw.data;
+        p = ngx_cpymem(p, ja4one_a, 10);
+        *p++ = '_';
+        if (b_len) {
+            p = ngx_cpymem(p, b_raw, b_len);
+        }
+        *p++ = '_';
+        if (o_len) {
+            p = ngx_cpymem(p, o_raw, o_len);
+        }
+        *p++ = '_';
+        if (d_len) {
+            p = ngx_cpymem(p, d_raw, d_len);
+        }
+        *p = '\0';
+        h->ja4one_raw.len = raw_len;
     }
 }
 

@@ -22,6 +22,7 @@ one. transport lets callers emit the 'q' JA4_a char for QUIC.
 import hashlib
 
 EXT_SNI, EXT_SIGALGS, EXT_ALPN, EXT_SUPVERS = 0x0000, 0x000d, 0x0010, 0x002b
+EXT_PSK, EXT_PAD = 0x0029, 0x0015
 
 _VERSION_MAP = {0x0304: "13", 0x0303: "12", 0x0302: "11", 0x0301: "10",
                 0x0300: "s3", 0x0002: "s2",
@@ -146,3 +147,66 @@ def compute_ja4(raw, transport="t", record_ver=None):
     # JA4_r is four fixed sections: a_ciphers_extensions_sigalgs
     return (f"{ja4_a}_{_hash12(b_raw)}_{c_hash}",
             f"{ja4_a}_{b_raw}_{e_raw}_{s_raw}")
+
+
+def compute_ja4one(raw, transport="t", record_ver=None):
+    """Compute (ja4one, ja4one_r) — JA4 with the dynamic extensions
+    (pre_shared_key, padding) dropped from the extension count and hash.
+    JA4one_c hashes the extension list alone: sig_algs do not join it."""
+    ch = parse_ch(raw)
+    exts = ch["exts"]
+
+    ciphers = sorted(c for c in ch["ciphers"] if not _is_grease(c))
+    ext_one = sorted(e for e in exts
+                     if not _is_grease(e)
+                     and e not in (EXT_SNI, EXT_ALPN, EXT_PSK, EXT_PAD))
+
+    highest = record_ver if record_ver else ch["ver"]
+    sv = exts.get(EXT_SUPVERS)
+    if sv and len(sv) >= 3:
+        n = sv[0]
+        vals = [_u16(sv, i) for i in range(1, min(1 + n, len(sv) - 1), 2)]
+        cand = max((v for v in vals if not _is_grease(v)), default=0)
+        if cand:
+            highest = cand
+    ver = _VERSION_MAP.get(highest, "00")
+
+    sni = "d" if EXT_SNI in exts else "i"
+
+    alpn = "00"
+    adata = exts.get(EXT_ALPN)
+    if adata and len(adata) >= 3:
+        end = 2 + _u16(adata, 0)
+        pos = 2
+        while pos < len(adata) and pos < end:
+            plen = adata[pos]
+            pos += 1
+            if plen and pos + plen <= len(adata):
+                p = adata[pos:pos + plen]
+                if plen == 2 and _is_grease(_u16(p, 0)):
+                    pos += plen
+                    continue
+                f, l = p[0], p[-1]
+                if chr(f).isalnum() and chr(l).isalnum():
+                    alpn = chr(f) + chr(l)
+                else:
+                    alpn = f"{f >> 4:x}{l & 0x0f:x}"
+                break
+            pos += plen
+
+    sigs = []
+    sdata = exts.get(EXT_SIGALGS)
+    if sdata and len(sdata) >= 2:
+        n = _u16(sdata, 0)
+        sigs = [_u16(sdata, i) for i in range(2, min(2 + n, len(sdata) - 1), 2)
+                if not _is_grease(_u16(sdata, i))]
+
+    ja4one_a = (f"{transport}{ver}{sni}{min(len(ciphers), 99):02d}"
+                f"{min(len(ext_one), 99):02d}{alpn}")
+
+    b_raw = ",".join(f"{c:04x}" for c in ciphers)
+    o_raw = ",".join(f"{e:04x}" for e in ext_one)
+    s_raw = ",".join(f"{s:04x}" for s in sigs)
+
+    return (f"{ja4one_a}_{_hash12(b_raw)}_{_hash12(o_raw)}",
+            f"{ja4one_a}_{b_raw}_{o_raw}_{s_raw}")

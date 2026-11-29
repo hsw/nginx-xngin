@@ -289,6 +289,11 @@ ngx_http_xngin_build_notify(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
                     ngx_xnap_wbuf_kv_str(wb, "ja4", hello->ja4.data,
                                          hello->ja4.len);
                 }
+                if (hello->ja4one.len) {
+                    ngx_xnap_wbuf_kv_str(wb, "ja4one",
+                                         hello->ja4one.data,
+                                         hello->ja4one.len);
+                }
                 if (hello->ch_raw.len) {
                     ngx_xnap_wbuf_kv_name(wb, "ch-raw");
                     ngx_xnap_wbuf_u8(wb, XNAP_VT_BIN);
@@ -531,7 +536,8 @@ ngx_http_xngin_notify_bound(ngx_http_request_t *r)
 
         hello = ngx_http_xngin_tls_hello(r->connection);
         if (hello) {
-            bound += hello->ja4.len + hello->ch_raw.len
+            bound += hello->ja4.len + hello->ja4one.len
+                     + hello->ch_raw.len
                      + hello->quic_tp.len + hello->quic_tps.len;
         }
     }

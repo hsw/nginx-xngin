@@ -168,6 +168,7 @@ v1 is `http-request`:
 | `sni`         | STR          | client SNI, when `tls` and sent           |
 | `alpn`        | STR          | negotiated ALPN, when `tls` and selected  |
 | `ja4`         | STR          | JA4 fingerprint of the ClientHello (`q` transport char over QUIC); present when `xngin_tls_inspect` captured it. Agents MAY ignore it and fingerprint `ch-raw` with any scheme |
+| `ja4one`      | STR          | JA4one fingerprint of the ClientHello — JA4 with the "dynamic" extensions (pre_shared_key `0x0029`, padding `0x0015`) dropped from the extension count and hash; same presence rule as `ja4`. Stable across fresh vs resumed handshakes |
 | `ch-raw`      | BIN          | raw ClientHello handshake message (incl. 4-byte handshake header); present when `xngin_tls_inspect` captured it — canonical material for arbitrary TLS fingerprinting |
 | `quic-tp`     | BIN          | raw QUIC transport-parameters extension body (TLS ext `0x0039`) from the ClientHello; present on QUIC handshakes when `xngin_tls_inspect` captured it |
 | `quic-tps`    | STR          | comma-separated transport-parameter ids in wire order (e.g. `0,1,3,57`); same presence rule as `quic-tp` |

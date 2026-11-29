@@ -1,11 +1,12 @@
 // ja4-fp is an example xngin agent: TLS client fingerprinting. For every
 // request arriving over a connection whose ClientHello the engine captured
-// (xngin_tls_inspect), it computes JA4 + JA4_r from the raw ClientHello
-// ("ch-raw" NOTIFY field) itself and surfaces them three ways:
+// (xngin_tls_inspect), it computes JA4 + JA4one + JA4_r from the raw
+// ClientHello ("ch-raw" NOTIFY field) itself and surfaces them three ways:
 //
 //   - upstream request headers:  x-ja4, x-ja4-raw        (hdr-set)
 //   - client response headers:   x-ja4, x-ja4-raw        (res-hdr-set)
 //   - nginx vars:                $xngin_agent_ja4, $xngin_agent_ja4_r
+//                                $xngin_agent_ja4one
 //                                $xngin_ja4_match        (vars)
 //
 // Plain HTTP requests (no ch-raw) pass through with a plain allow.
@@ -38,11 +39,19 @@ func (fp) Handle(_ context.Context, r *xngin.Request) (*xngin.Verdict, error) {
 			Vars:   map[string]string{"ja4_match": "err"},
 		}, nil
 	}
+	ja4one, _, err := xngin.ComputeJA4One(raw)
+	if err != nil {
+		return &xngin.Verdict{
+			Action: "allow",
+			Vars:   map[string]string{"ja4_match": "err"},
+		}, nil
+	}
 
 	v := xngin.Allow()
 	v.Vars = map[string]string{
-		"agent_ja4":   ja4,
-		"agent_ja4_r": ja4r,
+		"agent_ja4":    ja4,
+		"agent_ja4_r":  ja4r,
+		"agent_ja4one": ja4one,
 	}
 	if engine := r.Get("ja4"); engine != "" {
 		if engine == ja4 {

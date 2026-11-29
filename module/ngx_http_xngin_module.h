@@ -387,6 +387,10 @@ typedef struct {
                                             record (JA4 "Protocol Version") */
     ngx_str_t                 ja4;       /* 36-char JA4 fingerprint */
     ngx_str_t                 ja4_raw;   /* unhashed JA4_r, debugging */
+    ngx_str_t                 ja4one;    /* JA4one: JA4 minus the
+                                            "dynamic" extensions
+                                            (psk, padding) */
+    ngx_str_t                 ja4one_raw;
     ngx_str_t                 quic_tp;   /* raw QUIC transport params ext */
     ngx_str_t                 quic_tps;  /* ordered param-id list */
     unsigned                  tlsfp:1;   /* hello was captured for

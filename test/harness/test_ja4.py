@@ -164,6 +164,56 @@ def test_ja4_empty_sni():
     assert j[:10] == "t13d010200"
 
 
+def test_ja4one_dynamic_exts():
+    """JA4one drops pre_shared_key (0x0029) + padding (0x0015) from both
+    the extension count and the hashed list; sig_algs stay out of its
+    JA4one_c entirely."""
+    sv = bytes([2]) + u16s(0x0304)
+    sig = u16s(2) + u16s(0x0403)
+    exts = {0x002b: sv, 0x000d: sig, 0x0017: b"",
+            0x0029: b"\x00" * 8, 0x0015: b"\x00" * 4}
+
+    j, jr = ja4.compute_ja4(build_ch([0x1301], exts))
+    assert j[:10] == "t13i010500"                 # JA4 counts all 5 exts
+
+    o, orr = ja4.compute_ja4one(build_ch([0x1301], exts))
+    assert o[:10] == "t13i010300"                 # JA4one counts only 3
+    _, b_raw, c_raw = orr.split("_", 2)
+    assert b_raw == "1301"
+    ext_part, sig_part = c_raw.split("_")
+    assert ext_part == "000d,0017,002b"           # psk + padding gone
+    assert sig_part == "0403"
+    # JA4one_c hashes the ext list alone (no _sigalgs suffix)
+    assert o == f"t13i010300_{ja4._hash12('1301')}" \
+               f"_{ja4._hash12('000d,0017,002b')}"
+
+
+def test_ja4one_no_dynamic():
+    """Without dynamic exts JA4one still differs from JA4 when SNI/ALPN
+    are present (they are counted in JA4_a but not JA4one_a) and when
+    sig_algs exist (they join JA4_c but not JA4one_c)."""
+    sv = bytes([2]) + u16s(0x0304)
+    alpn = u16s(3) + bytes([2]) + b"h2"
+    sni = bytes([0, 5, 0, 0, 2]) + b"hi"
+    sig = u16s(2) + u16s(0x0403)
+
+    exts = {0x0000: sni, 0x0010: alpn, 0x002b: sv, 0x000d: sig}
+    j, _ = ja4.compute_ja4(build_ch([0x1301], exts))
+    o, orr = ja4.compute_ja4one(build_ch([0x1301], exts))
+
+    assert j[:10] == "t13d0104h2"                 # 4 counted exts
+    assert o[:10] == "t13d0102h2"                 # SNI/ALPN not counted
+    assert j != o
+    assert o == f"t13d0102h2_{ja4._hash12('1301')}" \
+               f"_{ja4._hash12('000d,002b')}"
+
+    # dynamic-only exts → empty JA4one list → zero hash, zero ext count
+    o, orr = ja4.compute_ja4one(build_ch(
+        [0x1301], {0x0029: b"\x00" * 8, 0x0015: b""}))
+    assert o == f"t12i010000_{ja4._hash12('1301')}_000000000000"
+    assert orr == "t12i010000_1301__"
+
+
 def test_ja4_bad():
     for bad in (b"", None, b"\x02\x00\x00\x00", b"\x01\x00\x00\x09\x03\x03"):
         with pytest.raises(ValueError):

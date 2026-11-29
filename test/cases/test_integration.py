@@ -357,6 +357,12 @@ def test_tls_inspect(stack):
         f"engine ja4 {hello['ja4']} != oracle {oracle_ja4}"
     assert oracle_ja4r[:10] == hello["ja4"][:10]
 
+    # JA4one too — dynamic exts dropped from count and hash
+    oracle_one, oracle_oner = ja4_oracle.compute_ja4one(raw)
+    assert oracle_one == hello["ja4one"], \
+        f"engine ja4one {hello['ja4one']} != oracle {oracle_one}"
+    assert oracle_oner[:10] == hello["ja4one"][:10]
+
 
 def test_tls_deny(stack):
     """xngin_tls_deny aborts the handshake for a matching JA4."""
@@ -1843,6 +1849,7 @@ def test_tls_inspect_without_h2(stack):
     n = _last_notify(s.agents[0])
     assert n.get("ja4")
     assert "h2-fp" not in n
+
 
 
 @requires_h3

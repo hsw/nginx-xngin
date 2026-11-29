@@ -874,6 +874,10 @@ ngx_http_xngin_resp_notify(ngx_http_request_t *r,
             ngx_xnap_wbuf_kv_str(wb, "ja4", hello->ja4.data,
                                  hello->ja4.len);
         }
+        if (hello && hello->ja4one.len) {
+            ngx_xnap_wbuf_kv_str(wb, "ja4one", hello->ja4one.data,
+                                 hello->ja4one.len);
+        }
     }
 #endif
 

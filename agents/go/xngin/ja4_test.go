@@ -83,6 +83,45 @@ func TestComputeJA4(t *testing.T) {
 	}
 }
 
+// TestComputeJA4One: dynamic extensions (psk, padding) drop from the
+// JA4one count and hash; sig_algs never join JA4one_c.
+func TestComputeJA4One(t *testing.T) {
+	sv := append([]byte{2}, u16s(0x0304)...)
+	sig := append(u16s(2), u16s(0x0403)...)
+
+	ch := buildCH([]uint16{0x1301}, map[uint16][]byte{
+		0x002b: sv,
+		0x000d: sig,
+		0x0017: nil,
+		0x0029: make([]byte, 8), // pre_shared_key — dynamic
+		0x0015: make([]byte, 4), // padding — dynamic
+	})
+
+	ja4, _, err := ComputeJA4(ch)
+	if err != nil {
+		t.Fatalf("ComputeJA4: %v", err)
+	}
+	if ja4[:10] != "t13i010500" {
+		t.Fatalf("ja4_a = %q", ja4[:10])
+	}
+
+	one, oner, err := ComputeJA4One(ch)
+	if err != nil {
+		t.Fatalf("ComputeJA4One: %v", err)
+	}
+	if one[:10] != "t13i010300" {
+		t.Fatalf("ja4one_a = %q (ja4one %q)", one[:10], one)
+	}
+	want := "t13i010300_" + sha12([]byte("1301")) +
+		"_" + sha12([]byte("000d,0017,002b"))
+	if one != want {
+		t.Fatalf("ja4one %q want %q", one, want)
+	}
+	if oner != "t13i010300_1301_000d,0017,002b_0403" {
+		t.Fatalf("ja4oner %q", oner)
+	}
+}
+
 // TestComputeJA4_Versions covers the version map + supported_versions
 // overrides: GREASE filtered, max wins, legacy_version fallback.
 func TestComputeJA4_Versions(t *testing.T) {
