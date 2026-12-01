@@ -112,8 +112,9 @@ jobs:
             echo "== UBSan reports (count, site)"
             sed -E 's/^[^:]*error\.log://; s#^.*/module/#module/#; s/ 0x[0-9a-f]+//g' ubsan.txt \
               | sort | uniq -c | sort -rn
-            echo "== tests"
-            sed 's#/logs/error\.log:.*##; s#^.*/##' ubsan.txt | sort -u
+            sed 's#^.*/pytest/##; s#/.*##' ubsan.txt | sort -u > ubsan-tests.txt
+            echo "== tests ($(wc -l < ubsan-tests.txt), first 20)"
+            head -20 ubsan-tests.txt
             rc=1
           fi
           [ "$rc" = 0 ] && echo "no sanitizer reports"
