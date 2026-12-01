@@ -442,6 +442,9 @@ typedef struct {
     ngx_str_t                 quic_tps;  /* ordered param-id list */
     int64_t                   ts_ch_us;  /* ClientHello arrival, µs (JA4L) */
     ngx_str_t                 ja4l;      /* "rtt/2_ttl" from CH→Finished */
+    void                     *ja4_parse; /* ngx_http_xngin_ja4_parse_t:
+                                            parse-once state shared by
+                                            the lazy ja4/ja4one emits */
     ngx_uint_t                fp_skip;   /* XFP_SKIP_* — asked-for fps
                                             that couldn't be produced */
     unsigned                  tlsfp:1;   /* hello was captured for
@@ -458,6 +461,11 @@ typedef struct {
 #define XFP_SKIP_JA4      0x02   /* ja4/ja4one: no ch_raw to parse */
 #define XFP_SKIP_JA4L     0x04   /* ja4l: Finished hook shadowed */
 #define XFP_SKIP_QUIC_TP  0x08   /* quic-tp/quic-tps: CH unavailable */
+
+/* want-mask bits for ngx_http_xngin_ja4_ensure: which fingerprints to
+   emit on first read (parse is shared; emit is per-fingerprint) */
+#define XNAP_JA4_JA4      0x01
+#define XNAP_JA4_JA4ONE   0x02
 
 /* one leg of a sequential group chain: `xngin_group name [params]` */
 typedef struct {
@@ -641,7 +649,7 @@ void        ngx_http_xngin_resp_abort(ngx_http_xngin_ctx_t *ctx);
 ngx_int_t   ngx_http_xngin_tls_init(ngx_conf_t *cf);
 ngx_http_xngin_hello_t *ngx_http_xngin_tls_hello(ngx_connection_t *c);
 void        ngx_http_xngin_ja4_ensure(ngx_connection_t *c,
-                ngx_http_xngin_hello_t *h);
+                ngx_http_xngin_hello_t *h, ngx_uint_t want);
 
 /* ---------- h2/h3 fingerprint ---------- */
 

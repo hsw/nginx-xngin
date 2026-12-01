@@ -30,6 +30,7 @@ import ssl
 import statistics
 import subprocess
 import sys
+import threading
 import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -152,6 +153,43 @@ def run_pair(wpid, ports, conns):
              "cpu_per_conn": c / conns} for t, c in acc]
 
 
+def blast(wpid, port, dur, threads):
+    """`threads` workers churning handshake+GET for `dur` wall seconds.
+    Returns sustained conns/s, worker CPU utilization %, and p50/p99
+    handshake latency — the saturation metrics a sequential sampler
+    can't see."""
+    res = []
+    deadline = time.monotonic() + dur
+
+    def churn():
+        n, lat = 0, []
+        while time.monotonic() < deadline:
+            try:
+                lat.append(hs_once(port))
+                n += 1
+            except OSError:
+                pass
+        res.append((n, lat))
+
+    c0 = proc_cpu_us(wpid)
+    t0 = time.monotonic()
+    ths = [threading.Thread(target=churn) for _ in range(threads)]
+    for t in ths:
+        t.start()
+    for t in ths:
+        t.join()
+    wall = time.monotonic() - t0
+    cpu = proc_cpu_us(wpid) - c0
+
+    conns = sum(n for n, _ in res)
+    lats = [l for _, ls in res for l in ls]
+    return {"conns": conns,
+            "conns_per_s": conns / wall,
+            "cpu_pct": cpu / (wall * 1e6) * 100,
+            "cpu_per_conn": cpu / conns if conns else 0,
+            "hs_p50": q(lats, .5), "hs_p99": q(lats, .99)}
+
+
 class Lane:
     def __init__(self, name, nginx_bin, srv_block, load_module=""):
         self.name = name
@@ -216,6 +254,10 @@ def main():
                     help="ngx_http_xngin_module.so for the xngin lane")
     ap.add_argument("--conns", type=int, default=400)
     ap.add_argument("--rounds", type=int, default=2)
+    ap.add_argument("--stress", type=int, default=0, metavar="SECS",
+                    help="sustained-load mode: SECS seconds per blast "
+                         "instead of the sequential sampler")
+    ap.add_argument("--threads", type=int, default=48)
     args = ap.parse_args()
 
     bins = dict(kv.split("=", 1) for kv in args.nginx.split(","))
@@ -247,36 +289,74 @@ def main():
             print(f"--- {lane.name} (ports {ports[0]}/{ports[1]}) ---")
             off_r, on_r = [], []
             for _ in range(args.rounds):
-                off, on = run_pair(wpid, ports, args.conns)
+                if args.stress:
+                    off = blast(wpid, ports[0], args.stress,
+                                args.threads)
+                    on = blast(wpid, ports[1], args.stress,
+                               args.threads)
+                    print(f"  off {off['conns_per_s']:6.0f} c/s "
+                          f"{off['cpu_pct']:5.1f}%cpu "
+                          f"p50 {off['hs_p50']:6.0f} p99 {off['hs_p99']:6.0f}us"
+                          f"   on {on['conns_per_s']:6.0f} c/s "
+                          f"{on['cpu_pct']:5.1f}%cpu "
+                          f"p50 {on['hs_p50']:6.0f} p99 {on['hs_p99']:6.0f}us"
+                          f"   (d {on['conns_per_s'] - off['conns_per_s']:+5.0f} c/s)",
+                          flush=True)
+                else:
+                    off, on = run_pair(wpid, ports, args.conns)
+                    print(f"  off hs {off['hs_us']:7.0f}us "
+                          f"cpu/conn {off['cpu_per_conn']:5.0f}   "
+                          f"on hs {on['hs_us']:7.0f}us "
+                          f"cpu/conn {on['cpu_per_conn']:5.0f}   "
+                          f"(d {on['cpu_per_conn'] - off['cpu_per_conn']:+5.0f})",
+                          flush=True)
                 off_r.append(off); on_r.append(on)
-                print(f"  off hs {off['hs_us']:7.0f}us "
-                      f"cpu/conn {off['cpu_per_conn']:5.0f}   "
-                      f"on hs {on['hs_us']:7.0f}us "
-                      f"cpu/conn {on['cpu_per_conn']:5.0f}   "
-                      f"(d {on['cpu_per_conn'] - off['cpu_per_conn']:+5.0f})",
-                      flush=True)
             def med(key):
                 return (statistics.median(r[key] for r in off_r),
                         statistics.median(r[key] for r in on_r))
-            (o_hs, x_hs) = med("hs_us")
-            (o_cp, x_cp) = med("cpu_per_conn")
-            results[lane.name] = {
-                "off": {"hs_us": o_hs, "cpu_per_conn": o_cp},
-                "on": {"hs_us": x_hs, "cpu_per_conn": x_cp},
-                "d_cpu": x_cp - o_cp, "d_hs": x_hs - o_hs,
-            }
+            if args.stress:
+                (o_cs, x_cs) = med("conns_per_s")
+                (o_cp, x_cp) = med("cpu_per_conn")
+                (o_p99, x_p99) = med("hs_p99")
+                results[lane.name] = {
+                    "off": {"conns_per_s": o_cs, "cpu_per_conn": o_cp,
+                            "hs_p99": o_p99},
+                    "on": {"conns_per_s": x_cs, "cpu_per_conn": x_cp,
+                           "hs_p99": x_p99},
+                    "d_cps": x_cs - o_cs, "d_cpu": x_cp - o_cp,
+                }
+            else:
+                (o_hs, x_hs) = med("hs_us")
+                (o_cp, x_cp) = med("cpu_per_conn")
+                results[lane.name] = {
+                    "off": {"hs_us": o_hs, "cpu_per_conn": o_cp},
+                    "on": {"hs_us": x_hs, "cpu_per_conn": x_cp},
+                    "d_cpu": x_cp - o_cp, "d_hs": x_hs - o_hs,
+                }
         finally:
             stop_lane(root, proc)
 
-    print("\n=== summary (median worker cpu/conn, us) ===")
-    base = results.get("vanilla", {}).get("off", {}).get("cpu_per_conn")
-    for name, r in results.items():
-        vs = f"{r['off']['cpu_per_conn'] - base:+5.0f}" if base else "    -"
-        print(f"{name:8s} off {r['off']['cpu_per_conn']:5.0f} "
-              f"(vs vanilla {vs})   "
-              f"on {r['on']['cpu_per_conn']:5.0f} "
-              f"(on-off {r['d_cpu']:+5.0f})   "
-              f"dhs {r['d_hs']:+5.0f}us")
+    if args.stress:
+        print("\n=== summary (median sustained) ===")
+        for name, r in results.items():
+            print(f"{name:8s} off {r['off']['conns_per_s']:6.0f} c/s "
+                  f"({r['off']['cpu_per_conn']:4.0f}us cpu/conn)   "
+                  f"on {r['on']['conns_per_s']:6.0f} c/s "
+                  f"({r['on']['cpu_per_conn']:4.0f}us cpu/conn)   "
+                  f"rate d {r['d_cps']:+5.0f} c/s   "
+                  f"cpu d {r['d_cpu']:+4.0f}us")
+    else:
+        print("\n=== summary (median worker cpu/conn, us) ===")
+        base = results.get("vanilla", {}).get("off", {}) \
+                 .get("cpu_per_conn")
+        for name, r in results.items():
+            vs = (f"{r['off']['cpu_per_conn'] - base:+5.0f}"
+                  if base else "    -")
+            print(f"{name:8s} off {r['off']['cpu_per_conn']:5.0f} "
+                  f"(vs vanilla {vs})   "
+                  f"on {r['on']['cpu_per_conn']:5.0f} "
+                  f"(on-off {r['d_cpu']:+5.0f})   "
+                  f"dhs {r['d_hs']:+5.0f}us")
     out = os.path.join(work, "bench_fp_compare.json")
     with open(out, "w") as f:
         json.dump(results, f, indent=2)

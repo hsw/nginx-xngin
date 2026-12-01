@@ -2282,7 +2282,7 @@ ngx_http_xngin_var_ja4(ngx_http_request_t *r,
     ngx_http_xngin_hello_t *hello;
 
     hello = ngx_http_xngin_tls_hello(r->connection);
-    ngx_http_xngin_ja4_ensure(r->connection, hello);
+    ngx_http_xngin_ja4_ensure(r->connection, hello, XNAP_JA4_JA4);
     if (hello == NULL || !hello->tlsfp || hello->ja4.len == 0) {
         v->not_found = 1;
         return NGX_OK;
@@ -2304,7 +2304,7 @@ ngx_http_xngin_var_ja4one(ngx_http_request_t *r,
     ngx_http_xngin_hello_t *hello;
 
     hello = ngx_http_xngin_tls_hello(r->connection);
-    ngx_http_xngin_ja4_ensure(r->connection, hello);
+    ngx_http_xngin_ja4_ensure(r->connection, hello, XNAP_JA4_JA4ONE);
     if (hello == NULL || !hello->tlsfp || hello->ja4one.len == 0) {
         v->not_found = 1;
         return NGX_OK;
