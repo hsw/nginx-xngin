@@ -94,6 +94,8 @@ tmp/
 # conversation/summary dumps — must never be published
 history_*.md
 *.history
+# local working notes — kept in the working tree only, never committed
+AGENTS.md
 
 # ---------- fuzzing ----------
 corpus/
