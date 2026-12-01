@@ -8,16 +8,25 @@ stored either. Fixed: expired entries are reclaimed first; the live
 entry and the new one are both cache hits.
 """
 
+import os
 import re
 import time
 
-BODY = 8000
+# Node pages must be whole-page slab allocs or the zone-full trigger
+# below is page-size dependent: > pagesize/2 forces ngx_slab's page
+# path on every supported platform (16384 on Apple Silicon, 4096 on
+# Linux).  The zone then fits exactly 9 nodes + the slab metadata
+# page + one small-alloc page — storing the 10th node MUST evict.
+PAGE = os.sysconf("SC_PAGESIZE")
+BODY = PAGE // 2 + 1024
+NODE = BODY + 512                      # struct + key/group + tail slack
+ZONE = PAGE * (9 * (-(-NODE // PAGE)) + 2)
 
 
 def _rules():
     rules = [{"match": {"header": {"x-key": "L"}},
-              "verdict": {"action": "deny", "status": 451, "body": "live",
-                          "cache_ttl": 60}}]
+              "verdict": {"action": "deny", "status": 451,
+                          "body": "l" * BODY, "cache_ttl": 60}}]
     for i in range(8):
         rules.append({"match": {"header": {"x-key": f"E{i}"}},
                       "verdict": {"action": "deny", "status": 452,
@@ -30,7 +39,7 @@ def _rules():
 
 def test_expired_entries_reclaimed_before_live_tail(stack):
     s = stack(agents_rules=[_rules()], timeout="1s",
-              main_extra="xngin_cache_zone vc:80k;",
+              main_extra=f"xngin_cache_zone vc:{ZONE // 1024}k;",
               loc_extra="xngin_cache_key $http_x_key;").start()
 
     def get(k):
