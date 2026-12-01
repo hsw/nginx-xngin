@@ -24,6 +24,7 @@ extern ngx_module_t ngx_http_slice_filter_module __attribute__((weak));
 
 
 static ngx_int_t ngx_http_xngin_early_hints_filter(ngx_http_request_t *r);
+static void    ngx_http_xngin_resp_terminate(ngx_http_request_t *r);
 static void    ngx_http_xngin_resp_timeout(ngx_event_t *ev);
 static void    ngx_http_xngin_resp_finalize_ev(ngx_event_t *ev);
 static ngx_int_t ngx_http_xngin_resp_dispatch(ngx_http_xngin_ctx_t *rctx);
@@ -690,7 +691,26 @@ ngx_http_xngin_resp_abort_ev(ngx_event_t *ev)
 {
     ngx_http_xngin_ctx_t *rctx = ev->data;
 
-    ngx_http_finalize_request(rctx->parent->r, NGX_ERROR);
+    ngx_http_xngin_resp_terminate(rctx->parent->r);
+}
+
+
+/* EVENT-CONTEXT ONLY — the same contexts as resp_finish.  An NGX_ERROR
+   finalize while a producer write handler exists only parks the close
+   on a posted terminate_handler, which the next client conn event
+   drains; edge-triggered I/O may never deliver one (an already-
+   writable socket gives no write edge), leaving the conn pinned until
+   upstream EOF or keepalive timeout.  Post the write event so the
+   queued terminate runs on the next loop turn.  Only post while a
+   producer handler exists — without one terminate closes inline and
+   the event's conn dies with it. */
+static void
+ngx_http_xngin_resp_terminate(ngx_http_request_t *r)
+{
+    if (r->main->write_event_handler != NULL) {
+        ngx_post_event(r->connection->write, &ngx_posted_events);
+    }
+    ngx_http_finalize_request(r, NGX_ERROR);
 }
 
 
@@ -764,7 +784,7 @@ ngx_http_xngin_resp_finish(ngx_http_xngin_ctx_t *ctx)
                of pinning it until upstream EOF (and terminate's own
                handler force-resets count, reaping the request) */
             ctx->resp_counted = 0;
-            ngx_http_finalize_request(r, NGX_ERROR);
+            ngx_http_xngin_resp_terminate(r);
         }
         /* no terminal answer: if upstream is still running its own
            finalize completes the request — drop the hold ref so that
@@ -861,6 +881,39 @@ ngx_http_xngin_resp_eligible(ngx_http_request_t *r,
        so the hold is bypassed entirely rather than buffered to EOF */
     if (r->upstream && !r->upstream->buffering) {
         return 0;
+    }
+
+    /* inherently-streamed content types: SSE is an unbounded event
+       stream the client must see live, and gRPC bodies are
+       length-prefixed-message frames whose semantics complete only in
+       the trailers — both are uninspectable as buffered entities, so
+       pass through like !buffering rather than holding to EOF */
+    {
+        ngx_str_t *ct = &r->headers_out.content_type;
+
+        if (ct->len == sizeof("text/event-stream") - 1
+            && ngx_strncasecmp(ct->data, (u_char *) "text/event-stream",
+                               ct->len) == 0)
+        {
+            return 0;
+        }
+
+        if (ct->len > sizeof("application/grpc") - 1
+            && ngx_strncasecmp(ct->data, (u_char *) "application/grpc",
+                               sizeof("application/grpc") - 1) == 0
+            && (ct->data[sizeof("application/grpc") - 1] == '+'
+                || ct->data[sizeof("application/grpc") - 1] == '-'
+                || ct->data[sizeof("application/grpc") - 1] == ';'))
+        {
+            return 0;
+        }
+
+        if (ct->len == sizeof("application/grpc") - 1
+            && ngx_strncasecmp(ct->data, (u_char *) "application/grpc",
+                               ct->len) == 0)
+        {
+            return 0;
+        }
     }
 
     /* a sliced response reassembles through subrequests whose bodies
@@ -1314,6 +1367,13 @@ ngx_http_xngin_resp_dec_feed(ngx_http_request_t *r,
         /* decoded plaintext exceeds res_body_max: same over-cap policy
            as the undeclared-length path — pass releases the original
            compressed bytes untouched, fail runs the fail policy */
+        if (rctx->repl_wait) {
+            /* the stream carries a streamed replacement — deleting it
+               or its timer would lose the incoming BODY frames.  The
+               original is being discarded anyway, so the decoded cap
+               is moot; let collect drop the tail for repl_done */
+            return NGX_BUSY;
+        }
         if (rctx->conn != NULL) {
             conn = rctx->conn;
             ngx_http_xngin_stream_del(conn, rctx->stream_id);
@@ -1330,8 +1390,13 @@ ngx_http_xngin_resp_dec_feed(ngx_http_request_t *r,
         if (rctx->timer && rctx->timer->timer_set) {
             ngx_del_timer(rctx->timer);
         }
-        ctx->resp_pass = 1;
-        return ngx_http_xngin_resp_release_filter(ctx, ctx->resp_held);
+        /* dec_feed can be called mid-chain: part of "in" may still be
+           unconsumed.  Leave resp_pass to the caller so it can forward
+           the remainder of "in" after the held release — dropping it
+           truncates the wire stream (a downstream inflater like
+           ngx_http_gunzip sees a terminal marker with an unfinished
+           stream and errors the request out). */
+        return NGX_BUSY;
     }
 
     /* NGX_ERROR = corrupt compressed input: fail policy */
@@ -1509,6 +1574,40 @@ ngx_http_xngin_resp_collect(ngx_http_request_t *r,
             } else {
                 rc = ngx_http_xngin_resp_dec_feed(r, ctx, rctx,
                     data, n, nb->last_buf || nb->last_in_chain, lcf);
+                if (rc == NGX_BUSY) {
+                    if (rctx->repl_wait) {
+                        /* a streamed replacement is already inbound on
+                           the agent stream: the original must never
+                           reach the client — drop held, swallow the
+                           rest, and let repl_done emit the replacement
+                           (same ordering as the wire-cap check below) */
+                        cl->buf->pos = cl->buf->last;
+                        if (cl->buf->in_file) {
+                            cl->buf->file_pos = cl->buf->file_last;
+                        }
+                        ctx->resp_hold = 0;
+                        ctx->res_done = 1;
+                        return NGX_OK;
+                    }
+                    /* decoded-size over-cap mid-chain: release the held
+                       prefix, then hand the rest of "in" downstream —
+                       cl is consumed (its data is in held + the decoder)
+                       so the pass starts at cl->next */
+                    cl->buf->pos = cl->buf->last;
+                    if (cl->buf->in_file) {
+                        cl->buf->file_pos = cl->buf->file_last;
+                    }
+                    ctx->resp_pass = 1;
+                    rc = ngx_http_xngin_resp_release_filter(ctx,
+                                                          ctx->resp_held);
+                    if (rc != NGX_ERROR && rc < NGX_HTTP_SPECIAL_RESPONSE
+                        && cl->next != NULL)
+                    {
+                        rc = ngx_http_xngin_next_body(r, cl->next);
+                    }
+                    return (rc >= NGX_HTTP_SPECIAL_RESPONSE)
+                           ? NGX_ERROR : rc;
+                }
                 if (rc != NGX_OK) {
                     return rc;
                 }
@@ -1636,6 +1735,16 @@ ngx_http_xngin_resp_collect(ngx_http_request_t *r,
                policy as the undeclared-length path — pass releases
                the original compressed bytes untouched, fail runs the
                fail policy */
+            if (rctx->repl_wait) {
+                /* the stream carries a streamed replacement — deleting
+                   it or its timer would lose the incoming BODY frames.
+                   The original is being discarded anyway; res_done
+                   under res_body_set swallows the tail while repl_done
+                   produces the streamed body */
+                ctx->resp_hold = 0;
+                ctx->res_done = 1;
+                return NGX_OK;
+            }
             if (rctx->conn != NULL) {
                 ngx_http_xngin_conn_t *conn = rctx->conn;
                 ngx_http_xngin_stream_del(conn, rctx->stream_id);
@@ -2121,7 +2230,11 @@ ngx_http_xngin_resp_timeout(ngx_event_t *ev)
     }
 
     rc = ngx_http_xngin_resp_fail(rctx, "timeout");
-    if (rc == NGX_ERROR || rc >= NGX_HTTP_SPECIAL_RESPONSE) {
+    if (rc == NGX_ERROR) {
+        ngx_http_xngin_resp_terminate(rctx->parent->r);
+        return;
+    }
+    if (rc >= NGX_HTTP_SPECIAL_RESPONSE) {
         ngx_http_finalize_request(rctx->parent->r, rc);
         return;
     }
@@ -2156,7 +2269,11 @@ ngx_http_xngin_resp_conn_failed(ngx_http_xngin_ctx_t *rctx)
     }
 
     rc = ngx_http_xngin_resp_fail(rctx, "down");
-    if (rc == NGX_ERROR || rc >= NGX_HTTP_SPECIAL_RESPONSE) {
+    if (rc == NGX_ERROR) {
+        ngx_http_xngin_resp_terminate(rctx->parent->r);
+        return;
+    }
+    if (rc >= NGX_HTTP_SPECIAL_RESPONSE) {
         ngx_http_finalize_request(rctx->parent->r, rc);
         return;
     }
@@ -2381,7 +2498,11 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
         }
 
         rc = ngx_http_xngin_resp_release(ctx, out);
-        if (rc == NGX_ERROR || rc >= NGX_HTTP_SPECIAL_RESPONSE) {
+        if (rc == NGX_ERROR) {
+            ngx_http_xngin_resp_terminate(r);
+            return NGX_OK;
+        }
+        if (rc >= NGX_HTTP_SPECIAL_RESPONSE) {
             ngx_http_finalize_request(r, rc);
             return NGX_OK;
         }
@@ -2428,7 +2549,11 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
         }
 
         rc = ngx_http_xngin_resp_release(ctx, out);
-        if (rc == NGX_ERROR || rc >= NGX_HTTP_SPECIAL_RESPONSE) {
+        if (rc == NGX_ERROR) {
+            ngx_http_xngin_resp_terminate(r);
+            return NGX_OK;
+        }
+        if (rc >= NGX_HTTP_SPECIAL_RESPONSE) {
             ngx_http_finalize_request(r, rc);
             return NGX_OK;
         }
@@ -2485,7 +2610,11 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
     }
 
     rc = ngx_http_xngin_resp_release(ctx, out);
-    if (rc == NGX_ERROR || rc >= NGX_HTTP_SPECIAL_RESPONSE) {
+    if (rc == NGX_ERROR) {
+        ngx_http_xngin_resp_terminate(r);
+        return NGX_OK;
+    }
+    if (rc >= NGX_HTTP_SPECIAL_RESPONSE) {
         ngx_http_finalize_request(r, rc);
         return NGX_OK;
     }
@@ -2511,7 +2640,11 @@ ngx_http_xngin_resp_repl_done(ngx_http_xngin_ctx_t *rctx)
             /* per-request alloc failure: release the held original —
                a bare return parks the request on the count ref forever */
             rc = ngx_http_xngin_resp_release(ctx, ctx->resp_held);
-            if (rc == NGX_ERROR || rc >= NGX_HTTP_SPECIAL_RESPONSE) {
+            if (rc == NGX_ERROR) {
+                ngx_http_xngin_resp_terminate(r);
+                return;
+            }
+            if (rc >= NGX_HTTP_SPECIAL_RESPONSE) {
                 ngx_http_finalize_request(r, rc);
                 return;
             }
@@ -2527,7 +2660,11 @@ ngx_http_xngin_resp_repl_done(ngx_http_xngin_ctx_t *rctx)
 
     ctx->res_body_set = 1;   /* release clears C-L/ETag */
     rc = ngx_http_xngin_resp_release(ctx, rctx->repl);
-    if (rc == NGX_ERROR || rc >= NGX_HTTP_SPECIAL_RESPONSE) {
+    if (rc == NGX_ERROR) {
+        ngx_http_xngin_resp_terminate(r);
+        return;
+    }
+    if (rc >= NGX_HTTP_SPECIAL_RESPONSE) {
         ngx_http_finalize_request(r, rc);
         return;
     }

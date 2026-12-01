@@ -12,7 +12,7 @@ import time
 
 from resp_path_util import (chunk, http_resp, raw_backend,  # noqa: F401
                             raw_exchange, repl_agent_cmd, rules,
-                            slow_handler, xloc)
+                            slow_handler, split_responses, xloc)
 
 SSE_HEAD = (b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
             b"Cache-Control: no-cache\r\nConnection: close\r\n\r\n")
@@ -253,3 +253,74 @@ def test_oversize_fail_releases_keepalive_conn(stack, raw_backend):
     buf, eof, t = _pinned(s, "/of")
     assert buf.startswith(b"HTTP/1.1 503"), buf[:80]
     assert eof, (t, buf[-120:])
+
+
+# ---- unbounded-content-type bypass + mid-body over-cap pass ----
+
+def test_sse_content_type_not_held(stack, raw_backend):
+    """Issue #11: `text/event-stream` is an unbounded stream — the hold
+    must not apply even though stock proxy buffering still batches the
+    delivery.  After the fix: a res-default deny never sees it and the
+    events pass through."""
+    body = b"data: e0\n\n" * 3
+    resp = (b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+            b"Content-Length: " + str(len(body)).encode() +
+            b"\r\nConnection: close\r\n\r\n" + body)
+    be = raw_backend({"/sse": resp})
+    blocks = xloc("/sse", f"proxy_pass http://{be.addr};")
+    r = rules(res_default={"action": "deny", "status": 403,
+                           "body": "NOPE"})
+    s = stack(agents_rules=[r], loc_blocks=blocks).start()
+    buf, eof, t = raw_exchange(s.listen_port, _get("/sse"),
+                             timeout=4.0)
+    assert buf.startswith(b"HTTP/1.1 200"), buf[:80]
+    assert body in buf, buf
+
+
+def test_grpc_content_type_not_held(stack, raw_backend):
+    """Issue #11: `application/grpc*` bodies are LPM frames whose
+    semantics complete in trailers — uninspectable as a buffered
+    entity.  After the fix: a res-default deny does not fire and the
+    body passes through."""
+    body = b"\x00\x00\x00\x00\x05hello" * 3
+    resp = (b"HTTP/1.1 200 OK\r\nContent-Type: application/grpc+proto\r\n"
+            b"Content-Length: " + str(len(body)).encode() +
+            b"\r\nConnection: close\r\n\r\n" + body)
+    be = raw_backend({"/grpc": resp})
+    blocks = xloc("/grpc", f"proxy_pass http://{be.addr};")
+    r = rules(res_default={"action": "deny", "status": 403,
+                           "body": "NOPE"})
+    s = stack(agents_rules=[r], loc_blocks=blocks).start()
+    buf, eof, t = raw_exchange(s.listen_port, _get("/grpc"),
+                             timeout=4.0)
+    assert buf.startswith(b"HTTP/1.1 200"), buf[:80]
+    assert body in buf, buf
+
+
+def test_decoded_oversize_pass_keeps_full_wire(stack, raw_backend):
+    """A compressed response whose decoded size trips res_body_max while
+    the current "in" chain still has unconsumed bufs must release the
+    held prefix and forward the wire remainder — the old code dropped
+    the rest of "in", truncating the stream for the client (and
+    erroring a downstream inflater such as gunzip on)."""
+    import gzip
+    import os
+    plain = os.urandom(20000)                 # ~1:1 compression
+    wire = gzip.compress(plain)
+    chunks = [wire[i:i + 2048] for i in range(0, len(wire), 2048)]
+    resp = (b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n"
+            b"Content-Type: application/octet-stream\r\n"
+            b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            + b"".join(chunk(c) for c in chunks) + b"0\r\n\r\n")
+    be = raw_backend({"/gz": resp})
+    # decoded cap trips at ~4 kB while ~16 kB of wire is still queued
+    blocks = xloc("/gz", f"proxy_pass http://{be.addr};",
+                  extra="xngin_res_oversize pass;").replace(
+        "xngin_res_body_max 64k;", "xngin_res_body_max 4k;")
+    s = stack(agents_rules=[rules()], loc_blocks=blocks).start()
+    buf, eof, t = raw_exchange(s.listen_port, _get("/gz"),
+                             timeout=5.0)
+    assert buf.startswith(b"HTTP/1.1 200"), buf[:80]
+    rs, _ = split_responses(buf)
+    assert rs and gzip.decompress(rs[0][2]) == plain, \
+        (len(rs[0][2]) if rs else None, len(wire))

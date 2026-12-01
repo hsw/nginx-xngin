@@ -15,19 +15,24 @@ import time
 # Node pages must be whole-page slab allocs or the zone-full trigger
 # below is page-size dependent: > pagesize/2 forces ngx_slab's page
 # path on every supported platform (16384 on Apple Silicon, 4096 on
-# Linux).  The zone then fits exactly 9 nodes + the slab metadata
-# page + one small-alloc page — storing the 10th node MUST evict.
+# Linux).  The zone then fits exactly NODES node pages + the slab
+# metadata page + one small-alloc page — storing the next node MUST
+# evict.  The module enforces an 80k zone minimum, which on 4k-page
+# hosts means the zone holds more nodes than on 16k-page hosts.
 PAGE = os.sysconf("SC_PAGESIZE")
 BODY = PAGE // 2 + 1024
 NODE = BODY + 512                      # struct + key/group + tail slack
-ZONE = PAGE * (9 * (-(-NODE // PAGE)) + 2)
+NODE_PAGES = -(-NODE // PAGE)
+MIN_ZONE = 80 * 1024                   # xngin_cache_zone minimum
+NODES = max(9, (MIN_ZONE // PAGE - 2) // NODE_PAGES)
+ZONE = PAGE * (NODES * NODE_PAGES + 2)
 
 
 def _rules():
     rules = [{"match": {"header": {"x-key": "L"}},
               "verdict": {"action": "deny", "status": 451,
                           "body": "l" * BODY, "cache_ttl": 60}}]
-    for i in range(8):
+    for i in range(NODES - 1):
         rules.append({"match": {"header": {"x-key": f"E{i}"}},
                       "verdict": {"action": "deny", "status": 452,
                                   "body": "e" * BODY, "cache_ttl": 1}})
@@ -46,7 +51,7 @@ def test_expired_entries_reclaimed_before_live_tail(stack):
         return s.request("/a", headers={"x-key": k})[0]
 
     assert get("L") == 451
-    for i in range(8):
+    for i in range(NODES - 1):
         assert get(f"E{i}") == 452
     time.sleep(2.2)                      # E0..E7 expire, L stays live
     assert get("N") == 453               # store into a full zone
