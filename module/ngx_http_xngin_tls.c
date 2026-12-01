@@ -72,8 +72,13 @@ typedef struct {
 #endif
 
 
-static int  ngx_http_xngin_tls_ex_index = -1;
-
+/* hello storage: SSL_set_app_data (ex_data slot 0, reserved for the
+   application).  NOT SSL_get_ex_new_index — when nginx and this .so
+   link separate copies of the TLS library (static AWS-LC/BoringSSL)
+   each copy keeps its own ex-index counter, so a dynamically allocated
+   index can collide with one nginx already owns (e.g.
+   ngx_ssl_connection_index) and ex_data slots get type-confused.
+   Slot 0 can never be handed out dynamically, so it cannot collide. */
 static void ngx_http_xngin_msg_cb(int write_p, int version,
     int content_type, const void *buf, size_t len, SSL *ssl, void *arg);
 static int  ngx_http_xngin_ch_cb(SSL *s, int *al, void *arg);
@@ -101,13 +106,11 @@ static ngx_http_xngin_tls_srv_t *ngx_http_xngin_tls_pick(
 ngx_http_xngin_hello_t *
 ngx_http_xngin_tls_hello(ngx_connection_t *c)
 {
-    if (c->ssl == NULL || c->ssl->connection == NULL
-        || ngx_http_xngin_tls_ex_index == -1)
-    {
+    if (c->ssl == NULL || c->ssl->connection == NULL) {
         return NULL;
     }
 
-    return SSL_get_ex_data(c->ssl->connection, ngx_http_xngin_tls_ex_index);
+    return SSL_get_app_data(c->ssl->connection);
 }
 
 
@@ -116,11 +119,7 @@ ngx_http_xngin_hello_new(ngx_connection_t *c, SSL *s)
 {
     ngx_http_xngin_hello_t *h;
 
-    if (ngx_http_xngin_tls_ex_index == -1) {
-        return NULL;
-    }
-
-    h = SSL_get_ex_data(s, ngx_http_xngin_tls_ex_index);
+    h = SSL_get_app_data(s);
     if (h) {
         return h;
     }
@@ -130,7 +129,7 @@ ngx_http_xngin_hello_new(ngx_connection_t *c, SSL *s)
         return NULL;
     }
 
-    SSL_set_ex_data(s, ngx_http_xngin_tls_ex_index, h);
+    SSL_set_app_data(s, h);
     return h;
 }
 
@@ -1456,16 +1455,6 @@ ngx_http_xngin_tls_init(ngx_conf_t *cf)
     ngx_http_xngin_tls_arg_t   *targ;
 #endif
 
-    if (ngx_http_xngin_tls_ex_index == -1) {
-        ngx_http_xngin_tls_ex_index =
-            SSL_get_ex_new_index(0, NULL, NULL, NULL, NULL);
-        if (ngx_http_xngin_tls_ex_index == -1) {
-            ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
-                               "xngin: SSL_get_ex_new_index() failed");
-            return NGX_ERROR;
-        }
-    }
-
     cmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_core_module);
     cscfp = cmcf->servers.elts;
 
@@ -1548,7 +1537,7 @@ ngx_http_xngin_tls_init(ngx_conf_t *cf)
     /* xngin_tls_inspect / xngin_tls_deny still parse under this stub —
        warn once instead of silently dead directives.  Lands here when
        nginx lacks --with-http_ssl_module, the TLS lib is OpenSSL <
-       1.1.1, or the stack is BoringSSL/AWS-LC/LibreSSL (no
+       1.1.1, or the stack is BoringSSL/LibreSSL/AWS-LC < 1.56 (no
        SSL_CTX_set_client_hello_cb — JA4/JA4L capture and tls_deny are
        disabled there) */
     ngx_http_core_main_conf_t  *cmcf;
@@ -1571,7 +1560,8 @@ ngx_http_xngin_tls_init(ngx_conf_t *cf)
 #if (NGX_HTTP_SSL)
                                "the TLS library lacks "
                                "SSL_CTX_set_client_hello_cb (BoringSSL/"
-                               "AWS-LC/LibreSSL or OpenSSL < 1.1.1) — "
+                               "LibreSSL/AWS-LC < 1.56 or OpenSSL < "
+                               "1.1.1) — "
 #else
                                "nginx was built without "
                                "--with-http_ssl_module — "

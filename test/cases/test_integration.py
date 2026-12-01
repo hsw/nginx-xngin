@@ -3105,7 +3105,7 @@ def test_h3fp_quic(stack):
     fp = hello["h3-fp"]
     assert fp, "no h3-fp captured"
     settings, _, order = fp.rpartition("|")
-    assert re.match(r"^[0-9]+:[0-9]+(,[0-9]+:[0-9]+)*$", settings), fp
+    assert re.match(r"^[0-9]+:[0-9]+(;[0-9]+:[0-9]+)*$", settings), fp
     assert re.match(r"^[msap](,[msap])*$", order), fp
     assert not hello["h2-fp"]
 

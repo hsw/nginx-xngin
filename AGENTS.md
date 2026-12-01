@@ -147,8 +147,28 @@ python3 -m pytest test/cases -q
 - QUIC: `ls->handler` (ngx_http_init_connection) dispatches BOTH the
   session conn (c->quic==NULL) and stream conns (c->quic =
   ngx_quic_stream_t*, ->parent = session conn). Stream conns inherit
-  `sc->ssl = c->ssl`, so a hello stored via SSL ex_data is reachable
+  `sc->ssl = c->ssl`, so a hello stored via SSL app_data is reachable
   from r->connection on h3 requests.
+- NEVER allocate an ex_data index in the module (SSL_get_ex_new_index /
+  SSL_CTX_get_ex_new_index): when nginx and the .so link separate copies
+  of the TLS lib (e.g. static AWS-LC via --with-ld-opt .a paths on BOTH
+  link lines), each copy keeps its own ex-index counter — the .so's
+  index 1 collided with ngx_ssl_connection_index == 1, SSL_get_ex_data
+  returned the ngx_connection_t as a hello_t, and h->h2fp writes landed
+  at c+0x90 == c->quic (SIGSEGV at +0x38 in ngx_http_xngin_h3fp_get).
+  SSL_set_app_data/SSL_get_app_data (reserved slot 0, never dynamically
+  allocated) is collision-proof; nothing in nginx/AWS-LC claims it.
+  Reading/set ex_data with an index nginx allocated is still safe (per-
+  object storage) — only per-class index ALLOCATION is global state.
+- AWS-LC lane: `test/awslc/build.sh` builds nginx+module against latest
+  AWS-LC (v5.15.0 resolved) into /tmp/nginx-awslc, floors at v1.58.0
+  (v1.56-1.57 defines SSL_CLIENT_HELLO_SUCCESS but lacks
+  SSL_client_hello_get0_legacy_version/get1_extensions_present →
+  compile break; <1.56 stubs out all TLS fp). QUIC=0 drops v3. Lane is
+  green: full suite passes incl. h3fp (q-JA4, quic-tp).
+- h3-fp SETTINGS pairs are `;`-separated (`6:123;1:0|m,s,a,p`), matching
+  the Akamai h2 oracle in h2fp.py — a `,` regex in test_h3fp_quic was a
+  latent bug (never ran; no QUIC build existed before these lanes).
 - Hello field gating scope: capture flags (hello->tlsfp / ->h2fp) must
   come from the SSL_CTX owner (default server of the listen) — the ctx
   that installed the callback — NOT the request's routed/sni-picked
