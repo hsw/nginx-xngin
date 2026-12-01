@@ -1017,6 +1017,15 @@ ngx_http_xngin_dispatch(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
         return NGX_BUSY;
     }
 
+    /* an earlier async step's stream may still occupy its slot — only
+       one (conn, sid) pair is tracked on ctx, so del it before
+       overwriting: an orphaned slot points at the ctx after the
+       request pool is gone (conn_free_worker/fail_streams UAF) */
+    if (ctx->conn) {
+        ngx_http_xngin_stream_del(ctx->conn, ctx->stream_id);
+        ctx->conn = NULL;
+    }
+
     has_body = lcf->body_inspect
                && (ctx->body_stream || ngx_http_xngin_body_in_mem(r));
 

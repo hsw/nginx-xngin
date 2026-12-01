@@ -2068,6 +2068,14 @@ ngx_http_xngin_resp_dispatch(ngx_http_xngin_ctx_t *rctx)
         return NGX_BUSY;
     }
 
+    /* same invariant as req-side dispatch: only one (conn, sid) pair
+       is tracked — a stale slot left behind would point at the rctx
+       after the request pool is gone */
+    if (rctx->conn) {
+        ngx_http_xngin_stream_del(rctx->conn, rctx->stream_id);
+        rctx->conn = NULL;
+    }
+
     rctx->conn = conn;
     rctx->stream_id = conn->next_sid;
     conn->next_sid += 2;
