@@ -1779,11 +1779,14 @@ def test_send_queue_high_water_fails_pick(stack):
 
     s.request("/stall")   # agent stops reading; request itself times out
 
-    # ~15KB of headers per request → ~17KB NOTIFYs: the socket buffers
-    # fill within a couple and the rest backs up in out_bytes
+    # ~15KB of headers per request → ~17KB NOTIFYs.  A stalled reader
+    # still absorbs a lot before the engine sees EAGAIN: asyncio drains
+    # ~64KB into userspace, plus peer rcvbuf, plus (linux) the sender's
+    # unix-socket sndbuf ~220KB — ~290KB slack total vs ~70KB on macOS.
+    # Loop well past the slack; 60 × 17KB ≈ 1MB.
     pad = {"x-pad-%d" % i: "y" * 3000 for i in range(5)}
     out = 0
-    for _ in range(10):
+    for _ in range(60):
         s.request("/", headers=pad)
         st, _, body = s.request("/status")
         conns = json.loads(body)["groups"][0]["agents"][0]["conns"]
