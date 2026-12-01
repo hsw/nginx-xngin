@@ -85,7 +85,7 @@ jobs:
           # detect_odr_violation=0: a dynamic module's generated
           # *_modules.c defines ngx_module_names/ngx_modules again, which
           # ASan reports as an ODR violation at load_module time.
-          ASAN_OPTIONS: log_path=${{ github.workspace }}/asan-logs/asan:detect_leaks=0:detect_odr_violation=0:abort_on_error=0
+          ASAN_OPTIONS: log_path=${{ env.ASAN_LOG_DIR }}/asan:detect_leaks=0:detect_odr_violation=0:abort_on_error=0
         run: |
           mkdir -p "$ASAN_LOG_DIR"
           python3 -m pytest test/cases -q
@@ -101,4 +101,4 @@ jobs:
         if: failure()
         with:
           name: asan-logs
-          path: asan-logs/
+          path: ${{ env.ASAN_LOG_DIR }}
