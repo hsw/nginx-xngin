@@ -337,7 +337,12 @@ ngx_http_xngin_map_version(uint16_t ver, u_char out[2])
 static void
 ngx_http_xngin_sha256_hex12(const u_char *data, size_t len, u_char out[13])
 {
-    static const char hex[] = "0123456789abcdef";
+    static const char   hex[] = "0123456789abcdef";
+    static EVP_MD      *md;
+    static EVP_MD_CTX  *mdctx;
+#if (OPENSSL_VERSION_NUMBER >= 0x30000000L)
+    static int          fetch_tried;
+#endif
     u_char        digest[SHA256_DIGEST_LENGTH];
     unsigned int  dlen = SHA256_DIGEST_LENGTH;
     size_t        i;
@@ -347,7 +352,29 @@ ngx_http_xngin_sha256_hex12(const u_char *data, size_t len, u_char out[13])
         return;
     }
 
-    EVP_Digest(data, len, digest, &dlen, EVP_sha256(), NULL);
+    /* EVP_Digest(EVP_sha256()) pays an implicit provider fetch plus a
+       ctx alloc on every call under OpenSSL 3 — fetch the MD once per
+       worker and reuse the ctx (workers are single-threaded).  <3.0,
+       LibreSSL, BoringSSL/AWS-LC have no provider model (and no
+       EVP_MD_fetch symbol); EVP_sha256() stays the fallback there. */
+#if (OPENSSL_VERSION_NUMBER >= 0x30000000L)
+    if (!fetch_tried) {
+        fetch_tried = 1;
+        md = EVP_MD_fetch(NULL, "SHA2-256", NULL);
+    }
+#endif
+    if (mdctx == NULL) {
+        mdctx = EVP_MD_CTX_new();
+    }
+
+    if (mdctx) {
+        (void) EVP_DigestInit_ex(mdctx, md ? md : EVP_sha256(), NULL);
+        (void) EVP_DigestUpdate(mdctx, data, len);
+        (void) EVP_DigestFinal_ex(mdctx, digest, &dlen);
+    } else {
+        EVP_Digest(data, len, digest, &dlen,
+                   md ? md : EVP_sha256(), NULL);
+    }
 
     for (i = 0; i < 6; i++) {
         out[i * 2]     = (u_char) hex[(digest[i] >> 4) & 0x0f];

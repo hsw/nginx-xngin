@@ -193,6 +193,17 @@ python3 -m pytest test/cases -q
   first, which raced backup picks (backup agent got a notify+verdict,
   test_backup_failover flaked in CI). notify counts in tests are now
   exact — none include a probe request.
+- `test/bench/bench_ja4.py` measures `xngin_tls_inspect` (JA4) cost per
+  handshake: off/on ports, interleaved blocks, wall median + worker
+  CPU/conn via /proc/<wpid>/stat (needs Linux). Result: ~+20µs CPU/conn
+  on both OpenSSL 3.5.9 and AWS-LC 5.15.0 (≈1-2% of the ~1ms handshake).
+  EVP_MD_CTX reuse in tls.c's sha256_hex12 (same pattern as ja4h.c)
+  removed ~80µs/conn of OpenSSL-3 provider-fetch+ctx-alloc that
+  EVP_Digest(EVP_sha256()) paid per call — AWS-LC never had that cost
+  (no provider model), which is why JA4 first appeared cheaper there.
+  Remote bench host: ssh akauffman@10.1.1.19 (Alpine, no sudo —
+  ~/awslc-tools venv has cmake/ninja, ~/go-sdk, ~/bashpkg/bin/bash,
+  lanes at ~/xngin-build-ossl and ~/xngin-build-awslc).
 - A stalled agent reader still absorbs ~290KB on Linux before the
   engine sees EAGAIN (asyncio's 64KB userspace drain + peer rcvbuf +
   the SENDER's unix-socket sk_sndbuf ~220KB — Linux AF_UNIX has a real
