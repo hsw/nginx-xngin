@@ -275,6 +275,97 @@ ngx_http_xngin_res_hdr_set_one(ngx_http_request_t *r, ngx_str_t *name,
 }
 
 
+/*
+ * Module-generated bodies (deny page, fail-close 503, res-body
+ * replacement) carry none of the upstream's representation: its
+ * encoding, cookies, cache policy, disposition, type, validators and
+ * trailers describe bytes the client never receives.  Drop them once —
+ * before any agent res-hdr ops, so verdict mutations still apply.
+ */
+static ngx_int_t
+ngx_http_xngin_resp_entity_name(ngx_str_t *name)
+{
+    static const char *names[] = {
+        "content-encoding", "content-language", "content-location",
+        "content-md5", "content-range", "content-disposition",
+        "content-length", "content-type", "etag", "last-modified",
+        "set-cookie", "cache-control", "expires", "pragma", "vary",
+        "trailer", "www-authenticate", "proxy-authenticate",
+        "accept-ranges", "link", "location", "refresh", NULL
+    };
+    ngx_uint_t i;
+
+    for (i = 0; names[i]; i++) {
+        size_t n = ngx_strlen(names[i]);
+        if (name->len == n
+            && ngx_strncasecmp(name->data, (u_char *) names[i], n) == 0)
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+
+static void
+ngx_http_xngin_resp_entity_scrub(ngx_http_request_t *r,
+    ngx_http_xngin_ctx_t *ctx)
+{
+    ngx_list_part_t  *part;
+    ngx_table_elt_t  *h;
+    ngx_uint_t        i;
+
+    if (ctx->entity_scrubbed) {
+        return;
+    }
+    ctx->entity_scrubbed = 1;
+
+    part = &r->headers_out.headers.part;
+    h = part->elts;
+
+    for (i = 0; ; i++) {
+        if (i >= part->nelts) {
+            if (part->next == NULL) {
+                break;
+            }
+            part = part->next;
+            h = part->elts;
+            i = 0;
+        }
+
+        if (h[i].hash && ngx_http_xngin_resp_entity_name(&h[i].key)) {
+            h[i].hash = 0;
+            h[i].key.len = 0;
+        }
+    }
+
+    /* dedicated slots the header filter emits / lookups consult */
+    r->headers_out.content_encoding = NULL;
+    r->headers_out.location = NULL;
+    r->headers_out.refresh = NULL;
+    r->headers_out.content_range = NULL;
+    r->headers_out.accept_ranges = NULL;
+    r->headers_out.www_authenticate = NULL;
+    r->headers_out.proxy_authenticate = NULL;
+    r->headers_out.expires = NULL;
+    r->headers_out.etag = NULL;
+    r->headers_out.cache_control = NULL;
+    r->headers_out.link = NULL;
+
+    r->headers_out.content_type.len = 0;
+    r->headers_out.content_type_len = 0;
+    r->headers_out.charset.len = 0;
+    r->headers_out.charset.data = NULL;
+    r->headers_out.content_type_hash = 0;
+
+    /* upstream trailers announced or already collected */
+    r->headers_out.trailers.part.nelts = 0;
+    r->headers_out.trailers.part.next = NULL;
+    r->headers_out.trailers.last = &r->headers_out.trailers.part;
+    r->expect_trailers = 0;
+}
+
+
 /* apply res_hdr_set + res_hdr_unset stored on ctx */
 ngx_int_t
 ngx_http_xngin_res_hdr_apply(ngx_http_request_t *r,
@@ -323,12 +414,16 @@ ngx_http_xngin_resp_release(ngx_http_xngin_ctx_t *ctx, ngx_chain_t *body)
     ctx->resp_sent = 1;
     ctx->res_done = 1;   /* stray filter calls must not re-emit res_body */
 
-    ngx_http_xngin_res_hdr_apply(r, ctx);
-
     if (ctx->res_body_set) {
+        /* module-generated body — upstream representation headers go
+           first so res-hdr ops below apply to the emitted response */
+        ngx_http_xngin_resp_entity_scrub(r, ctx);
         ngx_http_clear_content_length(r);
         ngx_http_clear_etag(r);
+        ngx_http_clear_last_modified(r);
     }
+
+    ngx_http_xngin_res_hdr_apply(r, ctx);
 
     if (body == NULL) {
         body = ctx->resp_held;
@@ -399,9 +494,11 @@ ngx_http_xngin_mem_chain(ngx_http_request_t *r, ngx_str_t *s)
 
 /* ---------- header filter ---------- */
 
-/* any group conn that ever completed hello advertising RESP — without
-   one the step can't run at all (agent doesn't do response inspection),
-   vs conns that negotiated it but can't serve right now */
+/* pick_caps failed: -2 = the group can't serve — conns that
+   negotiated RESP but are down/saturated, or agents that never
+   completed hello at all (a dead group is a down agent, not a
+   RESP-less one); 0 = some agent hello'd without RESP — it really
+   can't inspect */
 static ngx_int_t
 ngx_http_xngin_resp_negotiated(ngx_http_xngin_group_t *g)
 {
@@ -411,13 +508,13 @@ ngx_http_xngin_resp_negotiated(ngx_http_xngin_group_t *g)
 
     for (i = 0; i < g->agents.nelts; i++) {
         for (c = a[i].conns; c; c = c->next) {
-            if (c->agent_caps & XNAP_CAP_RESP) {
-                return 1;
+            if (c->ready) {
+                return (c->agent_caps & XNAP_CAP_RESP) ? -2 : 0;
             }
         }
     }
 
-    return 0;
+    return -2;
 }
 
 
@@ -454,7 +551,7 @@ ngx_http_xngin_resp_eligible(ngx_http_request_t *r,
        but can't serve (down, saturated, over the send-queue hwm) run
        the fail policy instead of silently skipping inspection */
     if (ngx_http_xngin_conn_pick_caps(g, XNAP_CAP_RESP) == NULL) {
-        return ngx_http_xngin_resp_negotiated(g) ? -2 : 0;
+        return ngx_http_xngin_resp_negotiated(g);
     }
 
     /* declared length already over the cap: the body can never be
@@ -630,8 +727,10 @@ ngx_http_xngin_header_filter(ngx_http_request_t *r)
                CL > 0 or unknown (chunked); CL == 0 means none */
             rctx->body_stream = (r->headers_out.content_length_n != 0);
             if (ngx_http_xngin_resp_dispatch(rctx) != NGX_OK) {
-                ctx->resp_ctx = NULL;
-                rctx = NULL;
+                /* NOTIFY couldn't be sent — the response is
+                   uninspectable; run the fail policy rather than
+                   releasing the bytes blind */
+                return ngx_http_xngin_resp_fail(rctx, "down");
             }
         }
 
@@ -650,12 +749,14 @@ ngx_http_xngin_header_filter(ngx_http_request_t *r)
         return NGX_OK;
     }
 
-    ngx_http_xngin_res_hdr_apply(r, ctx);
-
     if (ctx->res_body_set) {
+        ngx_http_xngin_resp_entity_scrub(r, ctx);
         ngx_http_clear_content_length(r);
         ngx_http_clear_etag(r);
+        ngx_http_clear_last_modified(r);
     }
+
+    ngx_http_xngin_res_hdr_apply(r, ctx);
 
     return ngx_http_xngin_next_header(r);
 }
@@ -1573,6 +1674,16 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
         }
     }
 
+    /* a module-generated body (deny, res-body, streamed replacement)
+       voids the upstream's representation headers — scrub them before
+       any res-hdr ops so agent mutations still apply */
+    if ((action.len == 4 && ngx_memcmp(action.data, "deny", 4) == 0)
+        || res_body.data != NULL || bstream)
+    {
+        ctx->res_body_set = 1;
+        ngx_http_xngin_resp_entity_scrub(r, ctx);
+    }
+
     /* resp verdict res-hdr ops apply first, parent's second (parent wins
        on conflict — it was the request-time decision) */
     ngx_http_xngin_res_hdr_apply(r, rctx);
@@ -1597,7 +1708,6 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
             return NGX_OK;
         }
 
-        ctx->res_body_set = 1;   /* release path clears C-L/ETag */
         ngx_http_xngin_resp_release(ctx, out);
         ngx_http_xngin_resp_finish(ctx);
         return NGX_OK;

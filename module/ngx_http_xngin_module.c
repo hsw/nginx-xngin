@@ -1628,6 +1628,7 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
         }
 
         ctx->r = r;
+        ctx->steps = lcf->steps;
         ctx->async = (lcf->mode == XNAP_MODE_ASYNC);
         ctx->cache_status = XNAP_CACHE_BYPASS;
 
@@ -1938,6 +1939,12 @@ ngx_http_xngin_body_post(ngx_http_request_t *r)
     ctx->body_track = 0;
     lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
 
+    if (lcf->steps != ctx->steps) {
+        /* request moved off its xngin location (error_page/internal
+           redirect) — no chain to resolve here */
+        return;
+    }
+
     if (ctx->req_body_set && ctx->state == XNAP_ST_DONE) {
         /* early verdict replaced the body while the upload was in
            flight; safe to swap rb->bufs now that the read is done */
@@ -2078,6 +2085,15 @@ ngx_http_xngin_resume(ngx_http_request_t *r, ngx_int_t status)
         (void) ngx_http_xngin_terminal(r, ctx);
         return;
     }
+
+    /*
+     * The verdict wait installed test_reading; restore the stock
+     * "headers done" handler before re-entering phases — upstream init
+     * under proxy_ignore_client_abort or *_store leaves whatever handler
+     * it finds, and test_reading would 499 (terminate_request, UAF) a
+     * proxying request whose client went away.
+     */
+    r->read_event_handler = ngx_http_block_reading;
 
     /*
      * Resume runs from foreign events (agent conn read/write, timers,

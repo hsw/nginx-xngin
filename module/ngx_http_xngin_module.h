@@ -351,6 +351,12 @@ struct ngx_http_xngin_ctx_s {
     unsigned                  dispatched:1;
     unsigned                  counted:1;   /* r->main->count ref held */
     ngx_uint_t                step;      /* chain position (lcf->steps) */
+    ngx_array_t              *steps;     /* the lcf->steps this chain was
+                                            dispatched under — a
+                                            mismatch at verdict/timeout
+                                            means the request moved off
+                                            its xngin location
+                                            (error_page redirect) */
 
     int64_t                   sent_at;    /* µs, from ngx_timeofday */
     int64_t                   agent_rtt;  /* µs */
@@ -388,6 +394,9 @@ struct ngx_http_xngin_ctx_s {
     unsigned                  req_body_set:1;
     unsigned                  res_body_set:1;
     unsigned                  res_done:1;    /* replacement body emitted */
+    unsigned                  entity_scrubbed:1; /* upstream representation
+                                            headers already dropped for a
+                                            module-generated body */
 
     /* streamed replacement: verdict asked for BODY frames back on the
        same stream; the agent streams the new body and terminates with

@@ -504,14 +504,22 @@ ngx_http_xngin_body_in_mem(ngx_http_request_t *r)
     }
 
     for (cl = rb->bufs; cl; cl = cl->next) {
-        if (cl->buf && !cl->buf->in_file
-            && cl->buf->last > cl->buf->pos)
+        if (cl->buf == NULL) {
+            continue;
+        }
+        if (cl->buf->in_file
+            ? cl->buf->file_last > cl->buf->file_pos
+            : cl->buf->last > cl->buf->pos)
         {
             return 1;
         }
     }
 
-    if (rb->buf && !rb->buf->in_file && rb->buf->last > rb->buf->pos) {
+    if (rb->buf
+        && (rb->buf->in_file
+            ? rb->buf->file_last > rb->buf->file_pos
+            : rb->buf->last > rb->buf->pos))
+    {
         return 1;
     }
 
@@ -525,8 +533,9 @@ ngx_http_xngin_send_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
     ngx_http_request_body_t     *rb = r->request_body;
     ngx_http_xngin_loc_conf_t   *lcf;
     ngx_chain_t                 *cl;
-    size_t                       chunk_max, n, remaining = 0;
-    u_char                      *pos;
+    size_t                       chunk_max, n, flen, remaining = 0;
+    ssize_t                      nrd;
+    u_char                      *pos, *last;
     uint32_t                     flags;
     unsigned                     trunc = 0;
 
@@ -536,8 +545,10 @@ ngx_http_xngin_send_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
 
     /* single contiguous buf: normalize into a one-link chain */
     if (rb->bufs == NULL) {
-        if (rb->buf == NULL || rb->buf->in_file
-            || rb->buf->last == rb->buf->pos)
+        if (rb->buf == NULL
+            || (rb->buf->in_file
+                ? rb->buf->file_last == rb->buf->file_pos
+                : rb->buf->last == rb->buf->pos))
         {
             return NGX_OK;
         }
@@ -552,9 +563,12 @@ ngx_http_xngin_send_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
 
     /* count bytes so LAST lands on the final chunk */
     for (cl = rb->bufs; cl; cl = cl->next) {
-        if (cl->buf && !cl->buf->in_file && cl->buf->last > cl->buf->pos) {
-            remaining += cl->buf->last - cl->buf->pos;
+        if (cl->buf == NULL) {
+            continue;
         }
+        remaining += cl->buf->in_file
+                     ? (size_t) (cl->buf->file_last - cl->buf->file_pos)
+                     : (size_t) (cl->buf->last - cl->buf->pos);
     }
 
     if (remaining == 0) {
@@ -574,16 +588,39 @@ ngx_http_xngin_send_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
     chunk_max = (chunk_max > 64) ? chunk_max - 32 : chunk_max;
 
     for (cl = rb->bufs; cl && remaining; cl = cl->next) {
-        if (cl->buf == NULL || cl->buf->in_file
-            || cl->buf->last == cl->buf->pos)
-        {
+        if (cl->buf == NULL) {
             continue;
         }
 
         pos = cl->buf->pos;
+        last = cl->buf->last;
 
-        while (pos < cl->buf->last && remaining) {
-            n = cl->buf->last - pos;
+        if (cl->buf->in_file) {
+            /* client_body_in_file_only: the body lives in a temp file —
+               read the window back (bounded by remaining/body_max) so
+               the agent sees the same bytes a memory buffer would carry */
+            flen = (size_t) (cl->buf->file_last - cl->buf->file_pos);
+            if (flen > remaining) {
+                flen = remaining;
+            }
+            pos = ngx_pnalloc(r->pool, flen ? flen : 1);
+            if (pos == NULL) {
+                return NGX_ERROR;
+            }
+            nrd = ngx_read_file(cl->buf->file, pos, flen,
+                                cl->buf->file_pos);
+            if (nrd == NGX_ERROR) {
+                return NGX_ERROR;
+            }
+            last = pos + nrd;
+        }
+
+        if (pos >= last) {
+            continue;
+        }
+
+        while (pos < last && remaining) {
+            n = last - pos;
             if (n > chunk_max) {
                 n = chunk_max;
             }
@@ -1162,12 +1199,22 @@ ngx_http_xngin_step_mode(ngx_http_xngin_loc_conf_t *lcf,
 void
 ngx_http_xngin_timeout(ngx_event_t *ev)
 {
-    ngx_http_xngin_ctx_t   *ctx = ev->data;
-    ngx_http_request_t     *r = ctx->r;
+    ngx_http_xngin_ctx_t      *ctx = ev->data;
+    ngx_http_request_t        *r = ctx->r;
+    ngx_http_xngin_loc_conf_t *lcf;
 
     if (ctx->state != XNAP_ST_SENT) {
         /* stale timer: the verdict wait already resolved — re-running
            fail/resume would re-enter phases on a live request */
+        return;
+    }
+
+    if (ctx->body_stream && !ctx->body_read) {
+        /* the step timer bounds the verdict wait, not the upload —
+           client_body_timeout already bounds the read.  The agent is
+           still being fed BODY frames; leave the stream live and let
+           body_post arm the real verdict timer when the read ends,
+           instead of failing an upload for being slow. */
         return;
     }
 
@@ -1182,11 +1229,10 @@ ngx_http_xngin_timeout(ngx_event_t *ev)
                                  ctx->stream_id, ctx->frame_id++, NULL, 0);
     }
 
-    if (ctx->body_stream && !ctx->body_read) {
-        /* upload still in flight — can't replay the stream on a fresh
-           conn; drain the body, body_post resolves the request */
-        ctx->body_stream = 0;
-        ctx->stream_failed = 1;
+    lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
+    if (lcf->steps != ctx->steps) {
+        /* error_page/internal redirect already moved the request off
+           its xngin location — it is no longer ours to resolve */
         return;
     }
 
@@ -1194,9 +1240,6 @@ ngx_http_xngin_timeout(ngx_event_t *ev)
         ctx->retried = 1;
         if (ngx_http_xngin_dispatch(r, ctx) == NGX_OK) {
             if (!ctx->async) {
-                ngx_http_xngin_loc_conf_t *lcf;
-                lcf = ngx_http_get_module_loc_conf(r,
-                                                   ngx_http_xngin_module);
                 ngx_add_timer(ctx->timer,
                               ngx_http_xngin_step_timeout(lcf, ctx));
             }
@@ -1242,6 +1285,17 @@ ngx_http_xngin_ctx_conn_failed(ngx_http_xngin_ctx_t *ctx, uint64_t sid)
         return;
     }
 
+    {
+        ngx_http_xngin_loc_conf_t *lcf;
+
+        lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
+        if (lcf->steps != ctx->steps) {
+            /* request moved off its xngin location (error_page) —
+               resolving it now would re-enter foreign phases */
+            return;
+        }
+    }
+
     if (!ctx->retried) {
         ctx->retried = 1;
         if (ngx_http_xngin_dispatch(r, ctx) == NGX_OK) {
@@ -1271,6 +1325,12 @@ ngx_http_xngin_fail(ngx_http_xngin_ctx_t *ctx, const char *err)
     ctx->state = XNAP_ST_DONE;
 
     if (ctx->async) {
+        return;
+    }
+
+    if (lcf->steps != ctx->steps) {
+        /* request moved off its xngin location (error_page/internal
+           redirect) — resolving it would re-enter foreign phases */
         return;
     }
 
@@ -1317,6 +1377,10 @@ ngx_http_xngin_req_repl_done(ngx_http_xngin_ctx_t *ctx)
     ctx->req_body_set = 1;
 
     lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
+    if (lcf->steps != ctx->steps) {
+        /* request left its xngin location — drop the replacement */
+        return;
+    }
     final_step = (ctx->step + 1 >= lcf->steps->nelts);
 
     if (!final_step) {
@@ -1412,6 +1476,13 @@ ngx_http_xngin_parse_vars(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
             continue;
         }
 
+        /* values surface as $xngin_<name> — a CR/LF/NUL in one splits
+           headers wherever the variable is used (add_header,
+           proxy_set_header); same check hdr-set and Location get */
+        if (ngx_http_xngin_hdr_sane(&name, &v.s) != NGX_OK) {
+            continue;
+        }
+
         if (ctx->vars == NULL) {
             ctx->vars = ngx_array_create(r->pool, 4,
                                          sizeof(ngx_http_xngin_var_t));
@@ -1473,6 +1544,24 @@ ngx_http_xngin_hdr_sane(ngx_str_t *name, ngx_str_t *value)
 }
 
 
+static ngx_int_t
+ngx_http_xngin_hdr_framing(ngx_str_t *name)
+{
+    /* hop framing headers must not be agent-rewritten piecemeal: the
+       body bytes are fixed upstream of the verdict, so changing
+       content-length/transfer-encoding alone desyncs the wire
+       (request smuggling toward the next hop).  Internal rewrites
+       (req_body replace) bypass this and fix both sides together. */
+    return (name->len == sizeof("content-length") - 1
+            && ngx_strncasecmp(name->data, (u_char *) "content-length",
+                               name->len) == 0)
+        || (name->len == sizeof("transfer-encoding") - 1
+            && ngx_strncasecmp(name->data,
+                               (u_char *) "transfer-encoding",
+                               name->len) == 0);
+}
+
+
 static void
 ngx_http_xngin_parse_hdr_set(ngx_http_request_t *r,
     u_char *data, size_t len)
@@ -1487,6 +1576,12 @@ ngx_http_xngin_parse_hdr_set(ngx_http_request_t *r,
 
     while (ngx_xnap_rbuf_kv(&rb, &name, &v) == NGX_OK) {
         if (v.type != XNAP_VT_STR) {
+            continue;
+        }
+        if (ngx_http_xngin_hdr_framing(&name)) {
+            ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+                          "xngin: ignoring agent hdr-set of framing "
+                          "header %V", &name);
             continue;
         }
         ngx_http_xngin_hdr_set(r, &name, &v.s);
@@ -1687,6 +1782,12 @@ ngx_http_xngin_parse_hdr_unset(ngx_http_request_t *r,
         if (ngx_xnap_rbuf_strlist_next(&rb, &s) != NGX_OK) {
             return;
         }
+        if (ngx_http_xngin_hdr_framing(&s)) {
+            ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+                          "xngin: ignoring agent hdr-unset of framing "
+                          "header %V", &s);
+            continue;
+        }
         ngx_http_xngin_hdr_unset(r, &s);
     }
 }
@@ -1777,9 +1878,10 @@ ngx_http_xngin_hdr_set(ngx_http_request_t *r, ngx_str_t *name,
 static void
 ngx_http_xngin_hdr_unset(ngx_http_request_t *r, ngx_str_t *name)
 {
-    ngx_list_part_t   *part;
-    ngx_table_elt_t   *h;
-    ngx_uint_t         i;
+    ngx_list_part_t   *part, *lp, *wp;
+    ngx_table_elt_t   *h, *last, *w;
+    ngx_table_elt_t  **slot;
+    ngx_uint_t         i, j;
 
     if (ngx_http_xngin_hdr_sane(name, NULL) != NGX_OK) {
         ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
@@ -1804,17 +1906,54 @@ ngx_http_xngin_hdr_unset(ngx_http_request_t *r, ngx_str_t *name)
         if (h[i].key.len == name->len
             && ngx_strncasecmp(h[i].key.data, name->data, name->len) == 0)
         {
-            /* mark-suppress (not memmove-compact): elt addresses must
-               stay stable for ->next chains and headers_in slots —
-               the sync splices it out of both */
+            /*
+             * Remove the elt outright: upstream request builders skip
+             * headers only via their conf hide-hash — a mark-suppressed
+             * elt misses that lookup and is still emitted as
+             * ": <value>" (the suppressed secret reaching upstream).
+             * Swap in the list tail, shrink the last part, and repoint
+             * the slots/->next chains that referenced the moved elt.
+             */
             ngx_http_xngin_hdr_in_sync(r, name, &h[i], NULL);
-            h[i].hash = 0;
-            h[i].key.len = 0;
+
+            lp = r->headers_in.headers.last;
+            last = (ngx_table_elt_t *) lp->elts + lp->nelts - 1;
+
+            if (last != &h[i]) {
+                h[i] = *last;
+
+                for (j = 0; ngx_http_xngin_hdr_in_slots[j].name.len; j++) {
+                    slot = (ngx_table_elt_t **)
+                           ((u_char *) &r->headers_in
+                            + ngx_http_xngin_hdr_in_slots[j].off);
+                    if (*slot == last) {
+                        *slot = &h[i];
+                    }
+                }
+
+                for (wp = &r->headers_in.headers.part; wp;
+                     wp = wp->next)
+                {
+                    w = wp->elts;
+                    for (j = 0; j < wp->nelts; j++) {
+                        if (w[j].next == last) {
+                            w[j].next = &h[i];
+                        }
+                    }
+                }
+            }
+
+            lp->nelts--;
 #if (nginx_version >= 1029008)
             if (r->headers_in.count) {
                 r->headers_in.count--;
             }
 #endif
+
+            /* the swapped-in elt may share the name — rescan */
+            part = &r->headers_in.headers.part;
+            h = part->elts;
+            i = (ngx_uint_t) -1;
         }
     }
 }
@@ -2032,6 +2171,17 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
         ngx_del_timer(ctx->timer);
     }
 
+    lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
+    if (lcf->steps != ctx->steps) {
+        /* error_page/internal redirect moved the request off the
+           location that dispatched this step — the verdict is stale */
+        ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+                      "xngin: late verdict dropped, request left its "
+                      "xngin location");
+        ctx->status = NGX_DECLINED;
+        return NGX_OK;
+    }
+
     rb.pos = payload;
     rb.end = payload + len;
     rb.err = 0;
@@ -2151,7 +2301,6 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
      * and closes the connection instead of draining the body to keep it
      * alive.  Resume treats early_close as "run phases now".
      */
-    lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
     final_step = (ctx->step + 1 >= lcf->steps->nelts);
 
     if (bstream && !lcf->body_replace) {

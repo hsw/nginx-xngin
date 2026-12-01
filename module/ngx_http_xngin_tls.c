@@ -1643,7 +1643,9 @@ ngx_http_xngin_tls_init(ngx_conf_t *cf)
 
     for (s = 0; s < cmcf->servers.nelts; s++) {
         xscf = cscfp[s]->ctx->srv_conf[ngx_http_xngin_module.ctx_index];
-        if (xscf == NULL || (!xscf->tls_inspect && !xscf->h2_inspect)) {
+        if (xscf == NULL || (!xscf->tls_inspect && !xscf->h2_inspect
+                             && xscf->tls_deny == NULL))
+        {
             continue;
         }
 
