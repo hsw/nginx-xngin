@@ -400,9 +400,10 @@ def test_oversize_notify_fails_locally(stack):
     st, _, _ = s.request("/")    # the agent conn survived
     assert st == 200
     time.sleep(0.7)
-    # notifies: the start() health probe + the healthy second request —
-    # the 20KB one was never emitted to the agent
-    assert s.agents[0].stats()["notifies"] == 2
+    # notifies: only the healthy second request — the 20KB one was
+    # never emitted to the agent (the start() probe hits the
+    # xngin-less /__xngin_probe__ location and dispatches nothing)
+    assert s.agents[0].stats()["notifies"] == 1
 
 
 def test_oversize_notify_slims_and_passes(stack):
@@ -3044,6 +3045,45 @@ def test_ja4h_h2(stack):
     assert n.get("ja4h-raw") == want_raw
     assert want[2:4] == "20"           # http/2 version digits
     assert want[4] == "c" and want[5] == "n"   # cookie yes, referer no
+
+
+def test_ja4h_raw_cookie_excluded(stack):
+    """M-9: a location that can't send cookie to the agent gets no
+    ja4h-raw at all — _c/_d are the cookie name=value pairs verbatim.
+    ja4h (the digest) still emits, spec-conformant over all inputs."""
+    s = stack(agents_rules=[ALLOW],
+              loc_extra="xngin_header_exclude cookie;").start()
+    st, _, _ = s.request("/", headers={
+        "Cookie": "session=sekrit; theme=dark",
+        "X-Trace": "t1",
+    })
+    assert st == 200
+    n = _last_notify(s.agents[0])
+    assert n.get("ja4h")                 # digest still emitted
+    assert "ja4h-raw" not in n           # raw would leak cookie pairs
+    assert "cookie" not in [h[0] for h in n["headers"]]
+
+
+def test_ja4h_raw_redacts_names(stack):
+    """M-9: excluded non-cookie header names redact out of the raw _b
+    section while _c/_d still carry the cookie data."""
+    s = stack(agents_rules=[ALLOW],
+              loc_extra="xngin_header_exclude x-secret;").start()
+    st, _, _ = s.request("/", headers={
+        "Cookie": "session=sekrit",
+        "X-Secret": "s3cr3t",
+        "X-Trace": "t1",
+    })
+    assert st == 200
+    n = _last_notify(s.agents[0])
+    raw = n.get("ja4h-raw")
+    assert raw
+    a, b, c, d = raw.split("_")
+    assert len(a) == 12                  # a section intact
+    assert "x-secret" not in b.split(",")
+    assert "x-trace" in b.split(",")
+    assert "session" in c.split(",")     # cookie name still fingerprinted
+    assert "session=sekrit" in d.split(",")
 
 
 # ---- JA4T (client TCP-stack fingerprint; Linux TCP_SAVE_SYN) ----

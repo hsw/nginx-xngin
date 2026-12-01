@@ -6,6 +6,7 @@
 
 static void ngx_http_xngin_conn_read(ngx_event_t *ev);
 static void ngx_http_xngin_conn_write(ngx_event_t *ev);
+static void ngx_http_xngin_conn_posted_flush(ngx_event_t *ev);
 static void ngx_http_xngin_conn_timer(ngx_event_t *ev);
 static void ngx_http_xngin_conn_close(ngx_http_xngin_conn_t *c);
 static void ngx_http_xngin_conn_connect(ngx_http_xngin_conn_t *c);
@@ -259,6 +260,10 @@ ngx_http_xngin_conn_init_worker(ngx_http_xngin_main_conf_t *mmcf,
                 c->timer->log = cycle->log;
                 c->timer->cancelable = 1;   /* don't stall graceful exit */
 
+                c->post_ev.handler = ngx_http_xngin_conn_posted_flush;
+                c->post_ev.data = c;
+                c->post_ev.log = cycle->log;
+
                 c->next = a[j].conns;
                 a[j].conns = c;
 
@@ -396,10 +401,25 @@ ngx_http_xngin_pkt_get(ngx_http_xngin_conn_t *c, size_t cap)
 }
 
 
+#define XNAP_EXT_FREE_MAX   32
+
 static void
 ngx_http_xngin_pkt_put(ngx_http_xngin_conn_t *c, ngx_xnap_pkt_t *pkt)
 {
     ngx_uint_t  i;
+
+    if (pkt->cap == 0) {
+        /* header-only descriptor pkt (zero-copy queue_ref): freelist
+           it too — every BODY frame was a malloc+free otherwise */
+        if (c->nfree_ext < XNAP_EXT_FREE_MAX) {
+            pkt->next = c->free_ext;
+            c->free_ext = pkt;
+            c->nfree_ext++;
+            return;
+        }
+        ngx_free(pkt);
+        return;
+    }
 
     for (i = 0; i < XNAP_PKT_NCLASS; i++) {
         if (pkt->cap == ngx_xnap_pkt_class_cap[i]) {
@@ -637,10 +657,16 @@ ngx_http_xngin_conn_queue_ref(ngx_http_xngin_conn_t *c, u_char type,
     pkt->owner = NULL;
     pkt->next = NULL;
 
-    ext = ngx_alloc(sizeof(ngx_xnap_pkt_t), ngx_cycle->log);
-    if (ext == NULL) {
-        ngx_http_xngin_pkt_put(c, pkt);
-        return NGX_ERROR;
+    ext = c->free_ext;
+    if (ext) {
+        c->free_ext = ext->next;
+        c->nfree_ext--;
+    } else {
+        ext = ngx_alloc(sizeof(ngx_xnap_pkt_t), ngx_cycle->log);
+        if (ext == NULL) {
+            ngx_http_xngin_pkt_put(c, pkt);
+            return NGX_ERROR;
+        }
     }
 
     ext->pos = payload;
@@ -705,7 +731,7 @@ ngx_http_xngin_conn_materialize(ngx_http_xngin_conn_t *c, ngx_pool_t *owner)
         }
 
         *pp = np;
-        ngx_free(pkt);
+        ngx_http_xngin_pkt_put(c, pkt);   /* cap==0 → free_ext */
         pkt = np;
     }
 }
@@ -816,6 +842,30 @@ ngx_http_xngin_conn_flush_conn(ngx_http_xngin_conn_t *c)
 }
 
 
+/* posted flush for the dispatch/stream paths: a request's enqueues
+   drain in one writev at the end of the event-loop pass instead of a
+   writev per dispatch.  post_ev is module-owned — pc.connection->write
+   dies with conn_close, which a posted-event UAF would follow. */
+static void
+ngx_http_xngin_conn_posted_flush(ngx_event_t *ev)
+{
+    ngx_http_xngin_conn_t *c = ev->data;
+
+    if (!c->down && c->pc.connection && c->out) {
+        ngx_http_xngin_conn_write(c->pc.connection->write);
+    }
+}
+
+
+void
+ngx_http_xngin_conn_post(ngx_http_xngin_conn_t *c)
+{
+    if (!c->down && c->pc.connection && c->out) {
+        ngx_post_event(&c->post_ev, &ngx_posted_events);
+    }
+}
+
+
 static ngx_int_t
 ngx_http_xngin_conn_flush(ngx_http_xngin_conn_t *c)
 {
@@ -830,11 +880,38 @@ ngx_http_xngin_conn_flush(ngx_http_xngin_conn_t *c)
     vec.nalloc = NGX_IOVS_PREALLOCATE;
 
     if (c->ssl) {
-        /* TLS conns can't writev — drain the pkt queue through
-           ngx_ssl_send (nc->send) one record at a time */
+        /* TLS conns can't writev — coalesce queued pkts into sbuf so
+           one nc->send carries a whole batch (one SSL record) instead
+           of a record per pkt.  sbuf is sized to the negotiated frame
+           cap (16k default ≈ TLS record max) and allocated lazily. */
+        if (c->sbuf == NULL) {
+            c->sbuf = ngx_alloc(c->max_frame, ngx_cycle->log);
+            if (c->sbuf == NULL) {
+                return NGX_ERROR;
+            }
+        }
+
         while (c->out) {
-            pkt = c->out;
-            n = nc->send(nc, pkt->pos, pkt->last - pkt->pos);
+            size_t  fill = 0;
+
+            for (pkt = c->out; pkt && fill < c->max_frame;
+                 pkt = pkt->next)
+            {
+                size_t avail = pkt->last - pkt->pos;
+                size_t chunk = ngx_min(avail, c->max_frame - fill);
+
+                ngx_memcpy(c->sbuf + fill, pkt->pos, chunk);
+                fill += chunk;
+                if (chunk < avail) {
+                    break;   /* sbuf full mid-pkt */
+                }
+            }
+
+            if (fill == 0) {
+                return NGX_ERROR;   /* empty pkt queued — desync */
+            }
+
+            n = nc->send(nc, c->sbuf, fill);
 
             if (n == NGX_ERROR) {
                 return NGX_ERROR;
@@ -845,18 +922,24 @@ ngx_http_xngin_conn_flush(ngx_http_xngin_conn_t *c)
                 return NGX_AGAIN;
             }
 
-            pkt->pos += n;
             c->out_bytes -= n;
-            if (pkt->pos < pkt->last) {
-                nc->write->ready = 0;
-                return NGX_AGAIN;
-            }
 
-            c->out = pkt->next;
-            if (c->out == NULL) {
-                c->out_tail = &c->out;
+            /* consume n bytes across the pkt queue */
+            while (c->out && n > 0) {
+                pkt = c->out;
+                i = pkt->last - pkt->pos;
+                if (n < (ssize_t) i) {
+                    pkt->pos += n;
+                    nc->write->ready = 0;
+                    return NGX_AGAIN;
+                }
+                n -= i;
+                c->out = pkt->next;
+                if (c->out == NULL) {
+                    c->out_tail = &c->out;
+                }
+                ngx_http_xngin_pkt_put(c, pkt);
             }
-            ngx_http_xngin_pkt_put(c, pkt);
         }
 
         return NGX_OK;
@@ -1463,6 +1546,10 @@ ngx_http_xngin_conn_close(ngx_http_xngin_conn_t *c)
     c->hello_sent = 0;
     c->missed_pongs = 0;
 
+    if (c->post_ev.posted) {
+        ngx_delete_posted_event(&c->post_ev);
+    }
+
     c->ssl_ready = 0;
 
     if (c->pc.connection) {
@@ -1502,6 +1589,13 @@ ngx_http_xngin_conn_close(ngx_http_xngin_conn_t *c)
         c->free_pkts[i] = NULL;
         c->nfree_pkts[i] = 0;
     }
+
+    for (pkt = c->free_ext; pkt; pkt = next) {
+        next = pkt->next;
+        ngx_free(pkt);
+    }
+    c->free_ext = NULL;
+    c->nfree_ext = 0;
 
     c->rpos = c->rlast = c->rbuf;
 

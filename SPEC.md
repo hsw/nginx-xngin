@@ -175,7 +175,7 @@ v1 is `http-request`:
 | `h2-fp`       | STR          | HTTP/2 connection fingerprint in Akamai format `settings|window_update|priorities|pseudo_header_order` (e.g. `1:65536;4:6291456|15663105|0|m,a,s,p`) — `id:value` pairs are `;`-separated, priority entries `,`-separated; present on HTTP/2 connections when `xngin_h2_inspect` captured it |
 | `h3-fp`       | STR          | HTTP/3 fingerprint `settings|pseudo_header_order` from the client control stream and first request field section; present on HTTP/3 connections when `xngin_h2_inspect` captured it |
 | `ja4h`        | STR          | JA4H request fingerprint `method+version+c/r+count+lang_header-hash_cookie-hash_pair-hash` (e.g. `ge11cn04enus_...`); always present |
-| `ja4h-raw`    | STR          | unhashed JA4H components `a_header-names_cookie-names_cookie-pairs` for debugging |
+| `ja4h-raw`    | STR          | unhashed JA4H components `a_header-names_cookie-names_cookie-pairs` for debugging; honors `xngin_header_include`/`xngin_header_exclude` — excluded names redact out of `_b`, and the field is absent entirely when `cookie` is excluded (its `_c`/`_d` sections are the cookie name=value pairs verbatim) |
 | `ja4t`        | STR          | JA4T client TCP-stack fingerprint `window_option-kinds_mss_wscale` (e.g. `65535_2-4-8-1-3_1460_7`); Linux only — present when `xngin_tcp_inspect` is on and the kernel captured the SYN. Absent under SYN cookies, AF_UNIX, QUIC, MPTCP, or an L4 proxy (then it fingerprints the proxy's SYN) |
 | `ja4l`        | STR          | JA4L-style latency/TTL `rtt_us/2_ttl` (e.g. `37_64`). NOTE: the spec times the TCP handshake, which userspace cannot see. RTT is `TCP_INFO.tcpi_rtt` on Linux when `xngin_tcp_inspect` captured the SYN, else ClientHello→client-Finished (≈ one RTT + client Finished computation); TTL is the saved-SYN IP header TTL under `xngin_tcp_inspect`, else the socket receive TTL. Same presence rule as `ja4` |
 | `request-id`  | STR          | engine request id, for log correlation    |
@@ -185,7 +185,9 @@ v1 is `http-request`:
 
 `headers` is filtered by `xngin_header_include` / `xngin_header_exclude`
 when configured — sensitive values such as `cookie` and `authorization`
-only cross the wire when the operator allows them.
+only cross the wire when the operator allows them. `ja4h-raw` follows
+the same gate (excluded names redact out; `cookie` excluded → the field
+is omitted); `ja4h` itself is a hash and is emitted either way.
 
 ### 4.2 BODY
 
@@ -324,7 +326,12 @@ BODY frames while the upstream download continues (the engine keeps a
 buffered copy for release/deny). It is a separate stream and gets its
 own VERDICT. Both upstream-proxied and nginx-generated (local) responses
 are inspected; only the module's own decision pages (deny, redirect,
-fail-close) are excluded. When the wire body is compressed
+fail-close) are excluded. Response inspection covers the main request
+only — subrequest output (SSI includes, addition-module bodies, `mirror`
+subrequests) passes to the client uninspected, and the agent sees the
+pre-SSI template. Whether subrequests are inspected at the *request*
+(access) phase is governed by `xngin_internal` (default on). When the
+wire body is compressed
 (`Content-Encoding: gzip`, `deflate`, or `br`), the held copy is
 inflated and the agent receives plaintext BODY frames with a
 `decompressed` field naming the wire encoding; the client still gets

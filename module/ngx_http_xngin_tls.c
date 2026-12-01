@@ -446,9 +446,9 @@ ngx_http_xngin_ja4(SSL *s, ngx_connection_t *c, ngx_http_xngin_hello_t *h)
         }
         be = bp + u;                                 /* bound ext block */
 
-        extensions = ngx_pnalloc(c->pool,
-                                 (u / 4 + 1) * sizeof(uint16_t));
-        ext_one = ngx_pnalloc(c->pool, (u / 4 + 1) * sizeof(uint16_t));
+        extensions = ngx_palloc(c->pool,
+                                (u / 4 + 1) * sizeof(uint16_t));
+        ext_one = ngx_palloc(c->pool, (u / 4 + 1) * sizeof(uint16_t));
         if (extensions == NULL || ext_one == NULL) {
             return;
         }
@@ -577,8 +577,8 @@ parsed:
                                                    &ext_len)
             == 1)
         {
-            extensions = ngx_pnalloc(c->pool, ext_len * sizeof(uint16_t));
-            ext_one = ngx_pnalloc(c->pool, ext_len * sizeof(uint16_t));
+            extensions = ngx_palloc(c->pool, ext_len * sizeof(uint16_t));
+            ext_one = ngx_palloc(c->pool, ext_len * sizeof(uint16_t));
             if (extensions == NULL || ext_one == NULL) {
                 OPENSSL_free(ext_list);
                 return;

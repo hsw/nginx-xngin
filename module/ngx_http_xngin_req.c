@@ -154,7 +154,7 @@ ngx_http_xngin_emit_vars(ngx_http_request_t *r, ngx_xnap_wbuf_t *wb,
         return NGX_OK;
     }
 
-    vals = ngx_pnalloc(r->pool, lcf->vars->nelts * sizeof(ngx_str_t));
+    vals = ngx_palloc(r->pool, lcf->vars->nelts * sizeof(ngx_str_t));
     if (vals == NULL) {
         return NGX_ERROR;
     }
@@ -817,7 +817,7 @@ done:
     ctx->enc_us += ngx_http_xngin_now_us() - t0;
 
     t0 = ngx_http_xngin_now_us();
-    ngx_http_xngin_conn_flush_conn(conn);
+    ngx_http_xngin_conn_post(conn);
     ctx->sys_us += ngx_http_xngin_now_us() - t0;
 
     return ngx_http_xngin_next_body_filter(r, in);
@@ -971,9 +971,10 @@ ngx_http_xngin_dispatch(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
 
     ctx->enc_us += ngx_http_xngin_now_us() - t0;
 
-    /* one writev for NOTIFY + all queued BODY frames */
+    /* NOTIFY + queued BODY frames flush at end of the event pass —
+       every dispatch in the batch shares one writev */
     t1 = ngx_http_xngin_now_us();
-    ngx_http_xngin_conn_flush_conn(conn);
+    ngx_http_xngin_conn_post(conn);
     ctx->sys_us += ngx_http_xngin_now_us() - t1;
 
     ctx->state = XNAP_ST_SENT;

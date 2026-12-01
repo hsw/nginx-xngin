@@ -341,12 +341,19 @@ ngx_http_xngin_h2fp_recv(ngx_connection_t *c, u_char *buf, size_t size)
         }
     }
 
-    /* nothing more to learn — drop the tee for the rest of the conn */
+    /* nothing more to learn — drop the tee for the rest of the conn;
+       the capture buffer (up to 8k) is a large-pool alloc — free it
+       now rather than pinning it until the connection closes */
     if ((f->state == XFPS_BAD || f->state == XFPS_DONE)
         && c->recv == ngx_http_xngin_h2fp_recv)
     {
         c->recv = saved;
         f->saved = NULL;
+        if (f->buf) {
+            ngx_pfree(c->pool, f->buf);
+            f->buf = NULL;
+            f->cap = 0;
+        }
     }
 
     return n;

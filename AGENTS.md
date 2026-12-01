@@ -187,6 +187,17 @@ python3 -m pytest test/cases -q
   fails there on missing src files). Use
   `XNGIN_MODULE_SO=/tmp/nginx-src/nginx-1.31.8/objs/ngx_http_xngin_module.so`,
   not the stacklib default.
+- Stack.wait_ready probes `location = /__xngin_probe__` (a `return 204`
+  with no xngin_enable) — NEVER `location /`: probing the xngin path
+  dispatches a real NOTIFY to whichever agent conn finished its hello
+  first, which raced backup picks (backup agent got a notify+verdict,
+  test_backup_failover flaked in CI). notify counts in tests are now
+  exact — none include a probe request.
+- A stalled agent reader still absorbs ~290KB on Linux before the
+  engine sees EAGAIN (asyncio's 64KB userspace drain + peer rcvbuf +
+  the SENDER's unix-socket sk_sndbuf ~220KB — Linux AF_UNIX has a real
+  send buffer, macOS ~70KB slack). Buffer-fill tests must pump >>300KB;
+  nginx has no SO_SNDBUF knob for outbound agent conns.
 - stub_agent serializes `handle()` per conn: a `delay_ms` verdict
   blocks every stream queued behind it on that conn — later verdicts
   land in notify order, not delay order. Use this to order same-key

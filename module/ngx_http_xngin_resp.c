@@ -899,7 +899,7 @@ ngx_http_xngin_resp_collect(ngx_http_request_t *r,
     if (!last) {
         if (rctx != NULL && rctx->body_stream && rctx->conn != NULL) {
             t0 = ngx_http_xngin_now_us();
-            ngx_http_xngin_conn_flush_conn(rctx->conn);
+            ngx_http_xngin_conn_post(rctx->conn);
             rctx->sys_us += ngx_http_xngin_now_us() - t0;
         }
         return NGX_OK;
@@ -924,7 +924,7 @@ ngx_http_xngin_resp_collect(ngx_http_request_t *r,
         if (irc == NGX_OK) {
             ngx_http_xngin_resp_stream_send(rctx, dec.data, dec.len, 1);
             t0 = ngx_http_xngin_now_us();
-            ngx_http_xngin_conn_flush_conn(rctx->conn);
+            ngx_http_xngin_conn_post(rctx->conn);
             rctx->sys_us += ngx_http_xngin_now_us() - t0;
             rctx->body_stream = 0;
             send_last = 0;
@@ -969,7 +969,7 @@ ngx_http_xngin_resp_collect(ngx_http_request_t *r,
             ngx_http_xngin_resp_stream_send(rctx, NULL, 0, 1);
         }
         t0 = ngx_http_xngin_now_us();
-        ngx_http_xngin_conn_flush_conn(rctx->conn);
+        ngx_http_xngin_conn_post(rctx->conn);
         rctx->sys_us += ngx_http_xngin_now_us() - t0;
     }
     if (rctx != NULL) {
@@ -1144,7 +1144,7 @@ ngx_http_xngin_resp_send_body(ngx_http_xngin_ctx_t *rctx)
         }
     }
 
-    ngx_http_xngin_conn_flush_conn(rctx->conn);
+    ngx_http_xngin_conn_post(rctx->conn);
 
     return NGX_OK;
 }
@@ -1306,7 +1306,7 @@ ngx_http_xngin_resp_dispatch(ngx_http_xngin_ctx_t *rctx)
     rctx->enc_us += ngx_http_xngin_now_us() - t0;
 
     t0 = ngx_http_xngin_now_us();
-    ngx_http_xngin_conn_flush_conn(conn);
+    ngx_http_xngin_conn_post(conn);
     rctx->sys_us += ngx_http_xngin_now_us() - t0;
 
     rctx->state = XNAP_ST_SENT;

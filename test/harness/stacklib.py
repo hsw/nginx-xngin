@@ -79,6 +79,10 @@ http {{
             {loc_extra}
             proxy_pass http://backend;
         }}
+        # readiness probe path — no xngin_enable, so wait_ready's
+        # request can't dispatch a NOTIFY to whichever agent conn
+        # happens to finish its hello first (races backup picks)
+        location = /__xngin_probe__ {{ return 204; }}
         {loc_blocks}
     }}
     {server_blocks}
@@ -400,7 +404,7 @@ class Stack:
                                + os.path.join(self.root, "logs", "error.log"))
         for _ in range(100):
             try:
-                self.request("/")
+                self.request("/__xngin_probe__")
                 return
             except Exception:
                 time.sleep(0.1)

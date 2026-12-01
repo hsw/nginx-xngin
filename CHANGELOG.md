@@ -111,8 +111,30 @@
   (BoringSSL/AWS-LC/LibreSSL) build and run with those directives
   disabled and a config-time warning. Verified on nginx 1.29.3/1.30.2
   (dynamic + static `--add-module`) and 1.31.8
+- Agent-conn flushes from request/response dispatch now coalesce on the
+  posted-events queue (one writev per event-loop pass instead of one
+  per dispatch); NOTIFY delivery is end-of-pass rather than inline
+- TLS agent conns coalesce queued packets into a staging buffer sized
+  to the negotiated frame cap — one `nc->send` per batch (~one TLS
+  record) instead of one record per packet
+- Zero-copy BODY descriptors recycle through a per-conn freelist
+  instead of malloc+free per frame
+- JA4H digests reuse a per-worker `EVP_MD_CTX` (and a fetched
+  `EVP_MD` on OpenSSL 3) instead of three implicit
+  `EVP_Digest(EVP_sha256())` allocations per request
 
 ### Fixed
+- `ja4h-raw` honors `xngin_header_include`/`xngin_header_exclude`:
+  excluded header names redact out of the `_b` name list, and a
+  location whose `cookie` can't reach the agent emits no `ja4h-raw`
+  at all — the `_c`/`_d` sections are the cookie `name=value` pairs
+  verbatim. The `ja4h` digest is unchanged (spec-conformant over all
+  inputs; a hash is not a plaintext leak)
+- The h2/h3 recv-tee buffer (~8KB per fingerprinted conn) is freed
+  when parsing reaches DONE/BAD instead of lingering until conn close
+- Typed request/connection arrays (`ngx_str_t`, `ngx_uint_t`, hello
+  ext table) are allocated via aligned `ngx_palloc` instead of
+  `ngx_pnalloc` — undefined-behavior risk on strict-alignment CPUs
 - Rust SDK AGENT_HELLO advertised a hardcoded `max-streams` 256 instead
   of `Server::max_streams`; `-ttl` on edge-guard previously cached
   allow verdicts, silently disabling the rate limiter for repeat keys

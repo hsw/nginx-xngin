@@ -203,6 +203,9 @@ struct ngx_http_xngin_conn_s {
     ngx_http_xngin_conn_t  *next;
 
     ngx_event_t            *timer;      /* ping / reconnect timer */
+    ngx_event_t             post_ev;    /* posted flush event (module-
+                                           owned: outlives conn_close,
+                                           unlike pc.connection->write) */
 
     ngx_xnap_stream_t      *streams;
     ngx_uint_t              streams_cap;
@@ -218,10 +221,13 @@ struct ngx_http_xngin_conn_s {
     ngx_msec_t              write_since; /* out went empty->non-empty */
     ngx_xnap_pkt_t         *free_pkts[XNAP_PKT_NCLASS];
     ngx_uint_t              nfree_pkts[XNAP_PKT_NCLASS];
+    ngx_xnap_pkt_t         *free_ext;    /* cap==0 zero-copy descriptors */
+    ngx_uint_t              nfree_ext;
 
     u_char                 *rbuf;
     u_char                 *rpos;
     u_char                 *rlast;
+    u_char                 *sbuf;        /* TLS send-coalesce staging */
 
     ngx_msec_t              ping_sent_at;
     ngx_msec_t              last_rtt;
@@ -510,7 +516,8 @@ ngx_int_t   ngx_http_xngin_conn_send(ngx_http_xngin_conn_t *c, u_char type,
                 uint32_t flags, uint64_t sid, uint64_t fid,
                 u_char *payload, size_t len);
 
-/* queue-only variant: caller must end the batch with conn_flush_conn() */
+/* queue-only variant: caller must end the batch with conn_flush_conn()
+   or conn_post() */
 ngx_int_t   ngx_http_xngin_conn_queue(ngx_http_xngin_conn_t *c, u_char type,
                 uint32_t flags, uint64_t sid, uint64_t fid,
                 u_char *payload, size_t len);
@@ -542,6 +549,7 @@ ngx_int_t   ngx_http_xngin_conn_pkt_commit(ngx_http_xngin_conn_t *c,
                 uint64_t sid, uint64_t fid, size_t payload_len);
 
 void        ngx_http_xngin_conn_flush_conn(ngx_http_xngin_conn_t *c);
+void        ngx_http_xngin_conn_post(ngx_http_xngin_conn_t *c);
 void        ngx_http_xngin_pkt_discard(ngx_http_xngin_conn_t *c,
                 ngx_xnap_pkt_t *pkt);
 void        ngx_http_xngin_stream_add(ngx_http_xngin_conn_t *c, uint64_t sid,

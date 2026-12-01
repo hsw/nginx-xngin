@@ -81,7 +81,12 @@ static const struct {
 static void
 ngx_http_xngin_ja4h_sha12(const u_char *data, size_t len, u_char out[13])
 {
-    static const char hex[] = "0123456789abcdef";
+    static const char   hex[] = "0123456789abcdef";
+    static EVP_MD      *md;
+    static EVP_MD_CTX  *mdctx;
+#if (OPENSSL_VERSION_NUMBER >= 0x30000000L)
+    static int          fetch_tried;
+#endif
     u_char        digest[SHA256_DIGEST_LENGTH];
     unsigned int  dlen = SHA256_DIGEST_LENGTH;
     size_t        i;
@@ -91,7 +96,29 @@ ngx_http_xngin_ja4h_sha12(const u_char *data, size_t len, u_char out[13])
         return;
     }
 
-    EVP_Digest(data, len, digest, &dlen, EVP_sha256(), NULL);
+    /* EVP_Digest(EVP_sha256()) pays an implicit provider fetch plus a
+       ctx alloc on every call under OpenSSL 3 — fetch the MD once per
+       worker and reuse the ctx (workers are single-threaded).  <3.0,
+       LibreSSL, BoringSSL/AWS-LC have no provider model (and no
+       EVP_MD_fetch symbol); EVP_sha256() stays the fallback there. */
+#if (OPENSSL_VERSION_NUMBER >= 0x30000000L)
+    if (!fetch_tried) {
+        fetch_tried = 1;
+        md = EVP_MD_fetch(NULL, "SHA2-256", NULL);
+    }
+#endif
+    if (mdctx == NULL) {
+        mdctx = EVP_MD_CTX_new();
+    }
+
+    if (mdctx) {
+        (void) EVP_DigestInit_ex(mdctx, md ? md : EVP_sha256(), NULL);
+        (void) EVP_DigestUpdate(mdctx, data, len);
+        (void) EVP_DigestFinal_ex(mdctx, digest, &dlen);
+    } else {
+        EVP_Digest(data, len, digest, &dlen,
+                   md ? md : EVP_sha256(), NULL);
+    }
 
     for (i = 0; i < 6; i++) {
         out[i * 2]     = (u_char) hex[(digest[i] >> 4) & 0x0f];
@@ -413,20 +440,83 @@ ngx_http_xngin_ja4h(ngx_http_request_t *r, ngx_str_t *fp, ngx_str_t *raw)
     fp->len = p - fp->data;
 
     if (raw) {
-        len = 12 + 1 + hn.len + 1 + cf.len + 1 + cp.len;
-        raw->data = ngx_pnalloc(r->pool, len + 1);
-        if (raw->data == NULL) {
-            return NGX_ERROR;
+        /* ja4h-raw honors the same include/exclude gate as the headers
+           KVL — excluded names redact out of _b, and a location whose
+           cookie can't go to the agent gets no ja4h-raw at all: _c/_d
+           are the cookie name=value pairs verbatim.  The ja4h digest
+           stays spec-conformant over all inputs either way. */
+        ngx_http_xngin_loc_conf_t *lcf;
+        ngx_str_t                  ck = ngx_string("cookie");
+        size_t                     rb_len = 0;
+
+        lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
+
+        if (ngx_http_xngin_hdr_pass(lcf, &ck)) {
+
+            part = &r->headers_in.headers.part;
+            h = part->elts;
+            for (i = 0; /* void */; i++) {
+                if (i >= part->nelts) {
+                    if (part->next == NULL) {
+                        break;
+                    }
+                    part = part->next;
+                    h = part->elts;
+                    i = 0;
+                }
+                if (ngx_http_xngin_ja4h_is_cr(&h[i])
+                    || !ngx_http_xngin_hdr_pass(lcf, &h[i].key))
+                {
+                    continue;
+                }
+                rb_len += h[i].key.len + 1;
+            }
+
+            len = 12 + 1 + (rb_len ? rb_len - 1 : 0) + 1 + cf.len
+                  + 1 + cp.len;
+            raw->data = ngx_pnalloc(r->pool, len + 1);
+            if (raw->data == NULL) {
+                return NGX_ERROR;
+            }
+
+            p = ngx_cpymem(raw->data, a, 12);
+            *p++ = '_';
+
+            start = p;
+            part = &r->headers_in.headers.part;
+            h = part->elts;
+            for (i = 0; /* void */; i++) {
+                if (i >= part->nelts) {
+                    if (part->next == NULL) {
+                        break;
+                    }
+                    part = part->next;
+                    h = part->elts;
+                    i = 0;
+                }
+                if (ngx_http_xngin_ja4h_is_cr(&h[i])
+                    || !ngx_http_xngin_hdr_pass(lcf, &h[i].key))
+                {
+                    continue;
+                }
+                if (p != start) {
+                    *p++ = ',';
+                }
+                {
+                    u_char *name = h[i].lowcase_key ? h[i].lowcase_key
+                                                  : h[i].key.data;
+                    p = ngx_cpymem(p, name, h[i].key.len);
+                }
+            }
+
+            *p++ = '_';
+            p = ngx_cpymem(p, cf.data, cf.len);
+            *p++ = '_';
+            p = ngx_cpymem(p, cp.data, cp.len);
+            *p = '\0';
+            raw->len = p - raw->data;
         }
-        p = ngx_cpymem(raw->data, a, 12);
-        *p++ = '_';
-        p = ngx_cpymem(p, hn.data, hn.len);
-        *p++ = '_';
-        p = ngx_cpymem(p, cf.data, cf.len);
-        *p++ = '_';
-        p = ngx_cpymem(p, cp.data, cp.len);
-        *p = '\0';
-        raw->len = p - raw->data;
+        /* cookie excluded → raw stays {NULL,0} → ja4h-raw not emitted */
     }
 
     return NGX_OK;
