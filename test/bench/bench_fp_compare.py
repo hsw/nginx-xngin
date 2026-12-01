@@ -8,6 +8,11 @@ Lanes (each gets its own nginx conf, run sequentially on one worker):
            handshake (unconditional); `ja3|ja4 off` only gates the
            lazy ngx_ssl_ja4() at $http_ssl_ja4 access.  off port =
            capture only, on port = capture + lazy compute.
+  standalone our patch-free ssl-fingerprint/ dynamic module on the
+           VANILLA binary via load_module + --fp-so; off port =
+           `ja4 off` (msg_cb ch_raw capture only), on port =
+           `return 200 "$http_ssl_ja4"` (lazy parse+emit — same
+           shape as phuslu's lazy model)
   xngin    our dynamic module; off port = plain, on port =
            `xngin_tls_inspect on` + `return 200 "$xngin_ja4"` —
            ch_raw capture at handshake + lazy JA4 compute on the
@@ -17,7 +22,8 @@ Metric: nginx worker CPU per conn (/proc/<wpid>/stat utime+stime)
 plus handshake wall median.  Absolute cpu/conn on each "off" port vs
 vanilla's isolates capture-side cost; on-vs-off isolates compute.
 
-Usage: bench_fp_compare.py --nginx vanilla=/path/nginx,phuslu=/p/n,xngin=/p/n
+Usage: bench_fp_compare.py --nginx vanilla=/path/nginx,phuslu=/p/n[,standalone=/p/n]
+      [--fp-so /path/ngx_http_ssl_fingerprint_module.so]
       [--module-so /path/ngx_http_xngin_module.so] [--conns 400] [--rounds 2]
 """
 
@@ -69,6 +75,18 @@ SRV_PHUSLU = """\
     server {{
         listen {p1} ssl;
         ja3 off;
+        ja4 off;
+        location / {{ return 200 "ok\\n"; }}
+    }}
+    server {{
+        listen {p2} ssl;
+        location / {{ return 200 "$http_ssl_ja4\\n"; }}
+    }}
+"""
+
+SRV_STANDALONE = """\
+    server {{
+        listen {p1} ssl;
         ja4 off;
         location / {{ return 200 "ok\\n"; }}
     }}
@@ -252,6 +270,10 @@ def main():
                          "vanilla/phuslu/xngin lanes")
     ap.add_argument("--module-so", default="",
                     help="ngx_http_xngin_module.so for the xngin lane")
+    ap.add_argument("--fp-so", default="",
+                    help="ngx_http_ssl_fingerprint_module.so for the "
+                         "standalone lane (loaded on the same nginx "
+                         "binary given for it — normally vanilla's)")
     ap.add_argument("--conns", type=int, default=400)
     ap.add_argument("--rounds", type=int, default=2)
     ap.add_argument("--stress", type=int, default=0, metavar="SECS",
@@ -266,6 +288,11 @@ def main():
         lanes.append(Lane("vanilla", bins["vanilla"], SRV_VANILLA))
     if "phuslu" in bins:
         lanes.append(Lane("phuslu", bins["phuslu"], SRV_PHUSLU))
+    if "standalone" in bins:
+        if not args.fp_so:
+            sys.exit("standalone lane needs --fp-so")
+        lanes.append(Lane("standalone", bins["standalone"],
+                          SRV_STANDALONE, load_module=args.fp_so))
     if "xngin" in bins:
         so = args.module_so or stacklib.MODULE_SO
         lanes.append(Lane("xngin", bins["xngin"], SRV_XNGIN,

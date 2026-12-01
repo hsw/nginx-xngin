@@ -3,6 +3,8 @@
 ## Layout
 - `SPEC.md` — XNAP wire protocol spec (normative, read first)
 - `module/` — ngx_http_xngin_module (C, no external deps)
+- `ssl-fingerprint/` — standalone patch-free JA4/h2 fingerprint .so
+  pair (phuslu/nginx-ssl-fingerprint parity minus JA3); see gotchas
 - `agents/go/` — xngin-go SDK + `cmd/edge-guard` (ACL + rate-limit agent)
 - `agents/rust/` — xngin-rs SDK + `examples/mini_waf.rs` (regex WAF
   agent) + `examples/crs_waf/` (OWASP CRS agent via zentinel-modsec;
@@ -227,6 +229,40 @@ python3 -m pytest test/cases -q
   walk as h3fp_get). Note: musl lacks linux/mman.h — ~/linuxhdr +
   ~/gccwrap/gcc (ABSOLUTE /usr/bin/gcc, never bare `gcc`: wrapper
   on PATH would self-recurse) inject -I for in-tree openssl builds.
+- `ssl-fingerprint/` — standalone, patch-free .so pair with phuslu
+  feature parity minus JA3: ngx_http_ssl_fingerprint_module
+  (`ja4` directive, `$http_ssl_{ja4,greased}`, `$http2_fingerprint`)
+  + ngx_stream_ssl_fingerprint_preread_module (`ja4`,
+  `$stream_ssl_{ja4,greased}`; `#if (NGX_STREAM_SSL)` guarded).
+  Core (`ngx_ssl_fingerprint.c`): msg_cb captures first raw CH into
+  c->pool via SSL app_data slot 0; lazy JA4 parse+SHA256 (EVP_MD_CTX
+  reuse) on first var read. `ngx_ssl_fp_h2.c` (h2 recv tee + emit,
+  http .so only). Build: repeat vanilla ./configure args exactly +
+  `--add-dynamic-module=<repo>/ssl-fingerprint`; stream .so needs
+  `--with-stream --with-stream_ssl_module`. `make modules` after
+  re-configure descends into in-tree openssl because
+  .openssl/include/openssl/ssl.h depends on objs/Makefile —
+  `find ../openssl-*/.openssl -exec touch {} +` skips the rebuild
+  (musl's missing linux/mman.h workaround then isn't even needed).
+  Cross-.so trap: shared ngx_ssl_fingerprint.o calls
+  ngx_ssl_fp_h2_hook which lives only in the http .so — declare it
+  `extern ... __attribute__((weak))` so the stream .so resolves NULL,
+  and split the cb into ngx_ssl_fp_msg_cb / _h2 variants chosen per
+  setter (msg_cb_set vs msg_cb_set_h2) so a stream ctx can NEVER
+  install the h2 tee even if -Wl,-E interposition binds the weak ref
+  to the http .so's def when both are loaded.
+- `test/bench/fp_parity.py` — byte-identical check vs phuslu lanes
+  (pyssl t13/t12, s_client -quiet, curl h1/h2, greased-ch): PASS 6/6,
+  incl. h2fp `3:100;4:65536;2:0|1048510465|0|m,s,a,p`. GREASE probe
+  (`grease_tls12.py`) is a ~370-line pure-Python TLS 1.2 client
+  (RSA kx + inline AES-128-CBC) that GENERATES a CH leading with
+  GREASE 0x0a0a cipher + 0x1a1a group — wire-level CH injection can
+  never work (modified hello desyncs the TLS1.3 transcript →
+  bad_record_mac), and Go/pyssl refuse to emit arbitrary codepoints.
+- Standalone-vs-phuslu stress (48thr 15s x2 runs, ~1020 c/s
+  saturated): phuslu on-off +15/+26us cpu/conn (-16/-26 c/s),
+  standalone +3/+17us (-3/-19 c/s), vanilla baseline ±7us —
+  equivalent output at equal-or-lower cost, no source patches.
 - A stalled agent reader still absorbs ~290KB on Linux before the
   engine sees EAGAIN (asyncio's 64KB userspace drain + peer rcvbuf +
   the SENDER's unix-socket sk_sndbuf ~220KB — Linux AF_UNIX has a real

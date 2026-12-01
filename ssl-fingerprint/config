@@ -1,0 +1,62 @@
+#
+# Standalone SSL fingerprint modules — JA4 + HTTP/2 fingerprint,
+# no nginx/OpenSSL source patches required.
+#
+#   dynamic: ./configure --add-dynamic-module=<dir>
+#   static:  ./configure --add-module=<dir>
+#
+# Produces:
+#   ngx_http_ssl_fingerprint_module           ($http_ssl_greased,
+#                                              $http_ssl_ja4,
+#                                              $http2_fingerprint)
+#   ngx_stream_ssl_fingerprint_preread_module ($stream_ssl_greased,
+#                                              $stream_ssl_ja4;
+#                                              only when built
+#                                              --with-stream and the
+#                                              stream ssl module is on)
+#
+
+ngx_addon_name=ngx_ssl_fingerprint_modules
+
+if test -n "$ngx_module_link"; then
+
+    ngx_module_type=HTTP
+    ngx_module_name=ngx_http_ssl_fingerprint_module
+    ngx_module_srcs="$ngx_addon_dir/src/ngx_ssl_fingerprint.c \
+                     $ngx_addon_dir/src/ngx_ssl_fp_h2.c \
+                     $ngx_addon_dir/src/ngx_http_ssl_fingerprint_module.c"
+    ngx_module_deps="$ngx_addon_dir/src/ngx_ssl_fingerprint.h"
+    . auto/module
+
+    if [ $STREAM_SSL = YES ]; then
+        ngx_module_type=STREAM
+        ngx_module_name=ngx_stream_ssl_fingerprint_preread_module
+        ngx_module_srcs="$ngx_addon_dir/src/ngx_ssl_fingerprint.c \
+                         $ngx_addon_dir/src/ngx_stream_ssl_fingerprint_preread_module.c"
+        ngx_module_deps="$ngx_addon_dir/src/ngx_ssl_fingerprint.h"
+        . auto/module
+    fi
+
+else
+
+    HTTP_MODULES="$HTTP_MODULES ngx_http_ssl_fingerprint_module"
+
+    NGX_ADDON_SRCS="$NGX_ADDON_SRCS \
+        $ngx_addon_dir/src/ngx_ssl_fingerprint.c \
+        $ngx_addon_dir/src/ngx_ssl_fp_h2.c \
+        $ngx_addon_dir/src/ngx_http_ssl_fingerprint_module.c"
+
+    NGX_ADDON_DEPS="$NGX_ADDON_DEPS \
+        $ngx_addon_dir/src/ngx_ssl_fingerprint.h"
+
+    if [ $STREAM_SSL = YES ]; then
+        echo "[+] ngx_stream_ssl_fingerprint_preread_module included"
+        STREAM_MODULES="$STREAM_MODULES \
+            ngx_stream_ssl_fingerprint_preread_module"
+        NGX_ADDON_SRCS="$NGX_ADDON_SRCS \
+            $ngx_addon_dir/src/ngx_stream_ssl_fingerprint_preread_module.c"
+    else
+        echo "[-] ngx_stream_ssl_fingerprint_preread_module will not be compiled"
+    fi
+
+fi
