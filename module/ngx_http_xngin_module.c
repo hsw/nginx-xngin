@@ -2312,15 +2312,20 @@ ngx_http_xngin_resume(ngx_http_request_t *r, ngx_int_t status)
             return;
         }
 
-        (void) ngx_http_xngin_terminal(r, ctx);
-
-        /* the subrequest finalize only posts the parent into
-           posted_requests — from this foreign event nothing else
-           drives ngx_http_run_posted_requests, so the parent (and the
-           whole SSI page) would stall until client timeout */
         if (r != r->main) {
-            ngx_post_event(r->connection->write, &ngx_posted_events);
+            ngx_connection_t *c = r->connection;
+
+            /* the subrequest finalize only posts the parent into
+               posted_requests — from this foreign event nothing else
+               drives ngx_http_run_posted_requests, so the parent (and
+               the whole SSI page) would stall until client timeout.
+               terminal frees r — the captured conn carries the post */
+            (void) ngx_http_xngin_terminal(r, ctx);
+            ngx_post_event(c->write, &ngx_posted_events);
+            return;
         }
+
+        (void) ngx_http_xngin_terminal(r, ctx);
         return;
     }
 

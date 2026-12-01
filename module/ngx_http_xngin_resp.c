@@ -695,6 +695,27 @@ ngx_http_xngin_resp_abort_ev(ngx_event_t *ev)
 }
 
 
+/* EVENT-CONTEXT finalize that can reach ngx_http_terminate_request on
+   a request whose upstream is still live (error rc's directly, any
+   other via c->error).  terminate's cleanup sweep fires a still-armed
+   upstream_cleanup whose nested finalize drops a count ref — at
+   count==1 the request pool frees mid-sweep (ASan: UAF on cln->next).
+   Stock paths never see this: they reach terminate through
+   ngx_http_upstream_finalize_request, which disarms the hook first.
+   A spare ref while an upstream finalize is pending keeps the pool
+   alive — terminate_handler's count force-reset reaps it, and on a
+   clean close upstream's own pending finalize consumes it. */
+static void
+ngx_http_xngin_resp_finalize(ngx_http_request_t *r, ngx_int_t rc)
+{
+    if (r->upstream != NULL && r->upstream->cleanup != NULL) {
+        r->main->count++;
+    }
+
+    ngx_http_finalize_request(r, rc);
+}
+
+
 /* EVENT-CONTEXT ONLY — the same contexts as resp_finish.  An NGX_ERROR
    finalize while a producer write handler exists only parks the close
    on a posted terminate_handler, which the next client conn event
@@ -710,7 +731,7 @@ ngx_http_xngin_resp_terminate(ngx_http_request_t *r)
     if (r->main->write_event_handler != NULL) {
         ngx_post_event(r->connection->write, &ngx_posted_events);
     }
-    ngx_http_finalize_request(r, NGX_ERROR);
+    ngx_http_xngin_resp_finalize(r, NGX_ERROR);
 }
 
 
@@ -723,7 +744,7 @@ ngx_http_xngin_resp_finalize_ev(ngx_event_t *ev)
     ngx_http_xngin_ctx_t *rctx = ev->data;
 
     rctx->parent->resp_counted = 0;
-    ngx_http_finalize_request(rctx->parent->r, NGX_OK);
+    ngx_http_xngin_resp_finalize(rctx->parent->r, NGX_OK);
 }
 
 
@@ -795,14 +816,14 @@ ngx_http_xngin_resp_finish(ngx_http_xngin_ctx_t *ctx)
             if (r->upstream != NULL && r->upstream->cleanup != NULL) {
                 r->main->count--;
             } else {
-                ngx_http_finalize_request(r, NGX_OK);
+                ngx_http_xngin_resp_finalize(r, NGX_OK);
             }
         }
         return;
     }
 
     ctx->resp_counted = 0;
-    ngx_http_finalize_request(r, NGX_OK);
+    ngx_http_xngin_resp_finalize(r, NGX_OK);
 }
 
 
@@ -2235,7 +2256,7 @@ ngx_http_xngin_resp_timeout(ngx_event_t *ev)
         return;
     }
     if (rc >= NGX_HTTP_SPECIAL_RESPONSE) {
-        ngx_http_finalize_request(rctx->parent->r, rc);
+        ngx_http_xngin_resp_finalize(rctx->parent->r, rc);
         return;
     }
     ngx_http_xngin_resp_finish(rctx->parent);
@@ -2274,7 +2295,7 @@ ngx_http_xngin_resp_conn_failed(ngx_http_xngin_ctx_t *rctx)
         return;
     }
     if (rc >= NGX_HTTP_SPECIAL_RESPONSE) {
-        ngx_http_finalize_request(rctx->parent->r, rc);
+        ngx_http_xngin_resp_finalize(rctx->parent->r, rc);
         return;
     }
     ngx_http_xngin_resp_finish(rctx->parent);
@@ -2484,7 +2505,7 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
             ctx->resp_sent = 1;
             ctx->res_body_set = 0;
             ctx->resp_counted = 0;
-            ngx_http_finalize_request(r, r->headers_out.status);
+            ngx_http_xngin_resp_finalize(r, r->headers_out.status);
             return NGX_OK;
         }
 
@@ -2503,7 +2524,7 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
             return NGX_OK;
         }
         if (rc >= NGX_HTTP_SPECIAL_RESPONSE) {
-            ngx_http_finalize_request(r, rc);
+            ngx_http_xngin_resp_finalize(r, rc);
             return NGX_OK;
         }
         ngx_http_xngin_resp_finish(ctx);
@@ -2554,7 +2575,7 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
             return NGX_OK;
         }
         if (rc >= NGX_HTTP_SPECIAL_RESPONSE) {
-            ngx_http_finalize_request(r, rc);
+            ngx_http_xngin_resp_finalize(r, rc);
             return NGX_OK;
         }
         ngx_http_xngin_resp_finish(ctx);
@@ -2615,7 +2636,7 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
         return NGX_OK;
     }
     if (rc >= NGX_HTTP_SPECIAL_RESPONSE) {
-        ngx_http_finalize_request(r, rc);
+        ngx_http_xngin_resp_finalize(r, rc);
         return NGX_OK;
     }
     ngx_http_xngin_resp_finish(ctx);
@@ -2645,7 +2666,7 @@ ngx_http_xngin_resp_repl_done(ngx_http_xngin_ctx_t *rctx)
                 return;
             }
             if (rc >= NGX_HTTP_SPECIAL_RESPONSE) {
-                ngx_http_finalize_request(r, rc);
+                ngx_http_xngin_resp_finalize(r, rc);
                 return;
             }
             ngx_http_xngin_resp_finish(ctx);
@@ -2665,7 +2686,7 @@ ngx_http_xngin_resp_repl_done(ngx_http_xngin_ctx_t *rctx)
         return;
     }
     if (rc >= NGX_HTTP_SPECIAL_RESPONSE) {
-        ngx_http_finalize_request(r, rc);
+        ngx_http_xngin_resp_finalize(r, rc);
         return;
     }
     ngx_http_xngin_resp_finish(ctx);
