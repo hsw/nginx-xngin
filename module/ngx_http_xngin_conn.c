@@ -4,6 +4,10 @@
 #define XNAP_RBUF_MAX       (1024 * 1024)
 
 
+/* single-threaded worker: plain counter, no atomics needed */
+ngx_atomic_uint_t  ngx_http_xngin_borrowed_pkts = 0;
+
+
 static void ngx_http_xngin_conn_read(ngx_event_t *ev);
 static void ngx_http_xngin_conn_write(ngx_event_t *ev);
 static void ngx_http_xngin_conn_posted_flush(ngx_event_t *ev);
@@ -570,6 +574,8 @@ ngx_http_xngin_conn_queue(ngx_http_xngin_conn_t *c, u_char type,
         c->write_since = ngx_current_msec;
     }
     c->out_bytes += pkt->last - pkt->pos;
+    pkt->charge = sizeof(ngx_xnap_pkt_t) + pkt->cap;
+    c->out_mem += pkt->charge;
 
     *c->out_tail = pkt;
     c->out_tail = &pkt->next;
@@ -629,6 +635,8 @@ ngx_http_xngin_conn_queue_head(ngx_http_xngin_conn_t *c, u_char type,
         c->write_since = ngx_current_msec;
     }
     c->out_bytes += pkt->last - pkt->pos;
+    pkt->charge = sizeof(ngx_xnap_pkt_t) + pkt->cap;
+    c->out_mem += pkt->charge;
 
     if (c->out && c->out->pos != c->out->frame) {
         /* head pkt is mid-write — the PING must land AFTER it or its
@@ -747,6 +755,11 @@ ngx_http_xngin_conn_queue_ref(ngx_http_xngin_conn_t *c, u_char type,
         c->write_since = ngx_current_msec;
     }
     c->out_bytes += (pkt->last - pkt->pos) + (ext->last - ext->pos);
+    pkt->charge = sizeof(ngx_xnap_pkt_t) + pkt->cap;
+    ext->charge = sizeof(ngx_xnap_pkt_t) + len;
+    c->out_mem += pkt->charge + ext->charge;
+    c->nborrowed++;
+    ngx_http_xngin_borrowed_pkts++;
 
     *c->out_tail = pkt;
     c->out_tail = &pkt->next;
@@ -759,12 +772,17 @@ ngx_http_xngin_conn_queue_ref(ngx_http_xngin_conn_t *c, u_char type,
 
 /* Convert queued pkts that borrow memory from `owner` into owned copies,
    in place.  Runs from request cleanup while the pool is still valid
-   (cleanups precede block/large frees in ngx_destroy_pool). */
+   (cleanups precede block/large frees in ngx_destroy_pool).  O(1) when
+   nothing is borrowed — the common case skips the queue walk entirely */
 void
 ngx_http_xngin_conn_materialize(ngx_http_xngin_conn_t *c, ngx_pool_t *owner)
 {
     ngx_xnap_pkt_t  **pp, *pkt, *np;
     size_t            n;
+
+    if (c->nborrowed == 0) {
+        return;
+    }
 
     for (pp = &c->out; (pkt = *pp) != NULL; pp = &pkt->next) {
 
@@ -781,8 +799,12 @@ ngx_http_xngin_conn_materialize(ngx_http_xngin_conn_t *c, ngx_pool_t *owner)
             ngx_log_error(NGX_LOG_CRIT, ngx_cycle->log, 0,
                           "xngin: materialize alloc failed (%uz), "
                           "truncating borrowed pkt", n);
+            c->out_mem -= pkt->charge - sizeof(ngx_xnap_pkt_t);
+            pkt->charge = sizeof(ngx_xnap_pkt_t);
             pkt->pos = pkt->last;
             pkt->owner = NULL;
+            c->nborrowed--;
+            ngx_http_xngin_borrowed_pkts--;
             continue;
         }
 
@@ -790,6 +812,7 @@ ngx_http_xngin_conn_materialize(ngx_http_xngin_conn_t *c, ngx_pool_t *owner)
         np->last = ngx_cpymem(np->data, pkt->pos, n);
         np->frame = np->data;
         np->cap = n;
+        np->charge = sizeof(ngx_xnap_pkt_t) + n;
         np->owner = NULL;
         np->next = pkt->next;
 
@@ -798,6 +821,9 @@ ngx_http_xngin_conn_materialize(ngx_http_xngin_conn_t *c, ngx_pool_t *owner)
         }
 
         *pp = np;
+        c->out_mem += np->charge - pkt->charge;
+        c->nborrowed--;
+        ngx_http_xngin_borrowed_pkts--;
         ngx_http_xngin_pkt_put(c, pkt);   /* cap==0 → free_ext */
         pkt = np;
     }
@@ -892,6 +918,8 @@ ngx_http_xngin_conn_pkt_commit(ngx_http_xngin_conn_t *c, ngx_xnap_pkt_t *pkt,
         c->write_since = ngx_current_msec;
     }
     c->out_bytes += pkt->last - pkt->pos;
+    pkt->charge = sizeof(ngx_xnap_pkt_t) + pkt->cap;
+    c->out_mem += pkt->charge;
 
     *c->out_tail = pkt;
     c->out_tail = &pkt->next;
@@ -1005,6 +1033,11 @@ ngx_http_xngin_conn_flush(ngx_http_xngin_conn_t *c)
                 if (c->out == NULL) {
                     c->out_tail = &c->out;
                 }
+                c->out_mem -= pkt->charge;
+                if (pkt->owner) {
+                    c->nborrowed--;
+                    ngx_http_xngin_borrowed_pkts--;
+                }
                 ngx_http_xngin_pkt_put(c, pkt);
             }
         }
@@ -1054,6 +1087,11 @@ ngx_http_xngin_conn_flush(ngx_http_xngin_conn_t *c)
             c->out = pkt->next;
             if (c->out == NULL) {
                 c->out_tail = &c->out;
+            }
+            c->out_mem -= pkt->charge;
+            if (pkt->owner) {
+                c->nborrowed--;
+                ngx_http_xngin_borrowed_pkts--;
             }
             ngx_http_xngin_pkt_put(c, pkt);
         }
@@ -1641,11 +1679,16 @@ ngx_http_xngin_conn_close(ngx_http_xngin_conn_t *c)
 
     for (pkt = c->out; pkt; pkt = next) {
         next = pkt->next;
+        if (pkt->owner) {
+            ngx_http_xngin_borrowed_pkts--;
+        }
         ngx_free(pkt);
     }
     c->out = NULL;
     c->out_tail = &c->out;
     c->out_bytes = 0;
+    c->out_mem = 0;
+    c->nborrowed = 0;
     c->write_since = 0;
 
     for (i = 0; i < XNAP_PKT_NCLASS; i++) {
@@ -1778,9 +1821,11 @@ ngx_http_xngin_conn_timer(ngx_event_t *ev)
 
 /* ---------- pick a connection ---------- */
 
-/* per-conn send-queue high-water: bytes still owed to the wire.  A
-   slow agent must not grow the queue without bound — above this, pick
-   treats the conn as busy and the fail policy takes over */
+/* per-conn send-queue high-water: allocated bytes held by queued pkts
+   (wire-byte counting would under-charge ~12x — a 16k-class pkt holding
+   a 1k frame still costs its full cap).  A slow agent must not grow the
+   queue without bound — above this, pick treats the conn as busy and
+   the fail policy takes over */
 static ngx_inline size_t
 ngx_http_xngin_out_hwm(ngx_http_xngin_conn_t *c)
 {
@@ -1795,7 +1840,7 @@ static ngx_inline ngx_int_t
 ngx_http_xngin_conn_usable(ngx_http_xngin_conn_t *c, uint32_t caps)
 {
     return c->ready && !c->down && c->nstreams < c->max_streams
-           && c->out_bytes < ngx_http_xngin_out_hwm(c)
+           && c->out_mem < ngx_http_xngin_out_hwm(c)
            && (c->agent_caps & caps) == caps;
 }
 

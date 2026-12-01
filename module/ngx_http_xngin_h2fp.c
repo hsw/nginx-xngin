@@ -119,6 +119,14 @@ typedef struct {
 } ngx_http_xngin_ls_wrap_t;
 
 
+/* JA4T-only ctx: conns that save SYNs but never tee an h2 stream get
+   this slim node instead of a full ngx_http_xngin_h2fp_t */
+typedef struct {
+    ngx_str_t                 ja4t;
+    ngx_int_t                 syn_ttl;
+} ngx_http_xngin_syn_t;
+
+
 static ngx_array_t *ngx_http_xngin_ls_wraps;   /* ngx_http_xngin_ls_wrap_t */
 
 static void     ngx_http_xngin_h2fp_cleanup(void *data);
@@ -148,6 +156,7 @@ static void     ngx_http_xngin_h2fp_ord(ngx_http_xngin_h2fp_t *f, u_char ch);
 static void     ngx_http_xngin_h2fp_done(ngx_connection_t *c,
                     ngx_http_xngin_h2fp_t *f);
 static void     ngx_http_xngin_h3_agg_done(ngx_http_xngin_h2fp_t *agg);
+static ngx_uint_t ngx_http_xngin_addr_wants(ngx_http_addr_conf_t *conf);
 static ngx_int_t ngx_http_xngin_pfx_int(u_char **pp, u_char *end,
                     unsigned pfx, uint64_t *out);
 static ngx_int_t ngx_http_xngin_lit_skip(u_char **pp, u_char *end,
@@ -165,6 +174,13 @@ static void
 ngx_http_xngin_h2fp_cleanup(void *data)
 {
     /* everything lives in the connection pool; nothing to free */
+    (void) data;
+}
+
+
+static void
+ngx_http_xngin_syn_cleanup(void *data)
+{
     (void) data;
 }
 
@@ -188,11 +204,31 @@ ngx_http_xngin_h2fp_find(ngx_connection_t *c)
 }
 
 
+static ngx_http_xngin_syn_t *
+ngx_http_xngin_syn_find(ngx_connection_t *c)
+{
+    ngx_pool_cleanup_t *cln;
+
+    if (c->pool == NULL) {
+        return NULL;
+    }
+
+    for (cln = c->pool->cleanup; cln; cln = cln->next) {
+        if (cln->handler == ngx_http_xngin_syn_cleanup) {
+            return cln->data;
+        }
+    }
+
+    return NULL;
+}
+
+
 static ngx_http_xngin_h2fp_t *
 ngx_http_xngin_h2fp_new(ngx_connection_t *c, ngx_uint_t proto)
 {
     ngx_pool_cleanup_t       *cln;
     ngx_http_xngin_h2fp_t    *f;
+    ngx_http_xngin_syn_t     *syn;
 
     f = ngx_http_xngin_h2fp_find(c);
     if (f == NULL) {
@@ -209,6 +245,13 @@ ngx_http_xngin_h2fp_new(ngx_connection_t *c, ngx_uint_t proto)
         ngx_memzero(f, sizeof(ngx_http_xngin_h2fp_t));
         f->syn_ttl = -1;
         cln->handler = ngx_http_xngin_h2fp_cleanup;
+
+        /* a slim syn ctx from an earlier JA4T-only pass folds in */
+        syn = ngx_http_xngin_syn_find(c);
+        if (syn) {
+            f->ja4t = syn->ja4t;
+            f->syn_ttl = syn->syn_ttl;
+        }
     }
 
     f->proto = proto;
@@ -1266,9 +1309,12 @@ ngx_http_xngin_syn_read(ngx_connection_t *c)
 {
     u_char                   pkt[512];
     socklen_t                n;
+    ngx_int_t                ttl;
+    ngx_pool_cleanup_t      *cln;
     ngx_http_xngin_h2fp_t   *f;
+    ngx_http_xngin_syn_t    *syn;
 
-    if (c->fd == (ngx_socket_t) -1) {
+    if (c->fd == (ngx_socket_t) -1 || c->pool == NULL) {
         return;
     }
 
@@ -1279,24 +1325,136 @@ ngx_http_xngin_syn_read(ngx_connection_t *c)
         return;
     }
 
-    f = ngx_http_xngin_h2fp_new(c, XNFP_H2);
-    if (f == NULL) {
-        return;
-    }
-
     /* IP header TTL (v4) / hop limit (v6) — JA4L prefers the SYN's own
        value over the conn's current getsockopt TTL */
+    ttl = -1;
     if (n > 0) {
         switch (pkt[0] >> 4) {
-        case 4: if (n > 8) { f->syn_ttl = pkt[8]; } break;
-        case 6: if (n > 7) { f->syn_ttl = pkt[7]; } break;
+        case 4: if (n > 8) { ttl = pkt[8]; } break;
+        case 6: if (n > 7) { ttl = pkt[7]; } break;
         }
     }
 
+    /* the tee already parked a full ctx here when it ran — use it;
+       JA4T-only conns get the slim node instead */
+    f = ngx_http_xngin_h2fp_find(c);
+    if (f == NULL) {
+        syn = ngx_http_xngin_syn_find(c);
+        if (syn == NULL) {
+            cln = ngx_pool_cleanup_add(c->pool,
+                                       sizeof(ngx_http_xngin_syn_t));
+            if (cln == NULL) {
+                return;
+            }
+            syn = cln->data;
+            syn->ja4t.data = NULL;
+            syn->ja4t.len = 0;
+            cln->handler = ngx_http_xngin_syn_cleanup;
+        }
+
+        syn->syn_ttl = ttl;
+        (void) ngx_http_xngin_ja4t_parse(pkt, n, c->pool, &syn->ja4t);
+        return;
+    }
+
+    f->syn_ttl = ttl;
     (void) ngx_http_xngin_ja4t_parse(pkt, n, c->pool, &f->ja4t);
 }
 
 #endif /* NGX_LINUX */
+
+
+/* walk a hash's packed buckets calling fn on each value */
+static void
+ngx_http_xngin_each_hash(ngx_hash_t *hash, unsigned *flags)
+{
+    ngx_hash_elt_t              *e;
+    ngx_uint_t                   i;
+    ngx_http_core_srv_conf_t    *cscf;
+    ngx_http_xngin_srv_conf_t   *xscf;
+
+    if (hash == NULL) {
+        return;
+    }
+
+    for (i = 0; i < hash->size; i++) {
+        e = hash->buckets[i];
+        if (e == NULL) {
+            continue;
+        }
+
+        while (e->value) {
+            cscf = e->value;
+            xscf = cscf->ctx->srv_conf[ngx_http_xngin_module.ctx_index];
+            if (xscf != NULL) {
+                if (xscf->h2_inspect) {
+                    *flags |= 1;
+                }
+                if (xscf->tcp_inspect) {
+                    *flags |= 2;
+                }
+            }
+
+            e = (ngx_hash_elt_t *)
+                ((u_char *) e
+                 + ngx_align(sizeof(void *) + sizeof(u_short) + e->len,
+                             sizeof(void *)));
+        }
+    }
+}
+
+
+/* bitmask of the inspect flags (bit0 h2_inspect, bit1 tcp_inspect)
+   wanted by ANY server bound to the addr — the runtime conf only
+   exposes default_server, so name/regex vhosts must be walked via
+   virtual_names or their flags are silently ignored */
+static ngx_uint_t
+ngx_http_xngin_addr_wants(ngx_http_addr_conf_t *conf)
+{
+    unsigned                    flags = 0;
+    ngx_http_virtual_names_t   *vn;
+    ngx_http_server_name_t     *sn;
+    ngx_http_xngin_srv_conf_t  *xscf;
+    ngx_uint_t                  i;
+
+    xscf = conf->default_server->ctx
+           ->srv_conf[ngx_http_xngin_module.ctx_index];
+    if (xscf != NULL) {
+        flags |= xscf->h2_inspect ? 1 : 0;
+        flags |= xscf->tcp_inspect ? 2 : 0;
+    }
+
+    vn = conf->virtual_names;
+    if (vn == NULL || flags == 3) {
+        return flags;
+    }
+
+    ngx_http_xngin_each_hash(&vn->names.hash, &flags);
+    if (vn->names.wc_head) {
+        ngx_http_xngin_each_hash(&vn->names.wc_head->hash, &flags);
+    }
+    if (vn->names.wc_tail) {
+        ngx_http_xngin_each_hash(&vn->names.wc_tail->hash, &flags);
+    }
+
+#if (NGX_PCRE)
+    sn = vn->regex;
+    for (i = 0; i < vn->nregex; i++) {
+        xscf = sn[i].server->ctx
+               ->srv_conf[ngx_http_xngin_module.ctx_index];
+        if (xscf != NULL) {
+            if (xscf->h2_inspect) {
+                flags |= 1;
+            }
+            if (xscf->tcp_inspect) {
+                flags |= 2;
+            }
+        }
+    }
+#endif
+
+    return flags;
+}
 
 
 /* init_module hook: listeners exist (ngx_http_optimize_servers runs
@@ -1310,7 +1468,6 @@ ngx_http_xngin_h2fp_init(ngx_cycle_t *cycle)
 #if (NGX_HAVE_INET6)
     ngx_http_in6_addr_t           *addr6;
 #endif
-    ngx_http_xngin_srv_conf_t     *xscf;
     ngx_http_xngin_ls_wrap_t      *w;
     ngx_uint_t                     i, a, want, clr, wsyn;
 
@@ -1338,12 +1495,11 @@ ngx_http_xngin_h2fp_init(ngx_cycle_t *cycle)
         if (ls[i].sockaddr->sa_family == AF_INET6) {
             addr6 = hport->addrs;
             for (a = 0; a < hport->naddrs; a++) {
-                xscf = addr6[a].conf.default_server->ctx
-                       ->srv_conf[ngx_http_xngin_module.ctx_index];
-                if (xscf && xscf->h2_inspect) {
+                unsigned f = ngx_http_xngin_addr_wants(&addr6[a].conf);
+                if (f & 1) {
                     want = 1;
                 }
-                if (xscf && xscf->tcp_inspect) {
+                if (f & 2) {
                     wsyn = 1;
                 }
 #if (NGX_HTTP_SSL)
@@ -1359,12 +1515,11 @@ ngx_http_xngin_h2fp_init(ngx_cycle_t *cycle)
         {
             addr = hport->addrs;
             for (a = 0; a < hport->naddrs; a++) {
-                xscf = addr[a].conf.default_server->ctx
-                       ->srv_conf[ngx_http_xngin_module.ctx_index];
-                if (xscf && xscf->h2_inspect) {
+                unsigned f = ngx_http_xngin_addr_wants(&addr[a].conf);
+                if (f & 1) {
                     want = 1;
                 }
-                if (xscf && xscf->tcp_inspect) {
+                if (f & 2) {
                     wsyn = 1;
                 }
 #if (NGX_HTTP_SSL)
@@ -1387,7 +1542,12 @@ ngx_http_xngin_h2fp_init(ngx_cycle_t *cycle)
 #endif
 
 #if (NGX_LINUX)
-        if (wsyn && ngx_http_xngin_syn_eligible(&ls[i])) {
+        /* `nginx -t` runs init_module without opening the listen
+           sockets — ls[i].fd is -1 and the setsockopt would emit a
+           bogus WARN */
+        if (wsyn && !ngx_test_config
+            && ngx_http_xngin_syn_eligible(&ls[i]))
+        {
             int one = 1;
 
             if (setsockopt(ls[i].fd, IPPROTO_TCP, TCP_SAVE_SYN,
@@ -1405,7 +1565,9 @@ ngx_http_xngin_h2fp_init(ngx_cycle_t *cycle)
             /* TCP_SAVE_SYN survives reload on the inherited listen
                fd — clear it when tcp_inspect went away (harmless
                when it was never set) */
-            if (ngx_http_xngin_syn_eligible(&ls[i])) {
+            if (!ngx_test_config
+                && ngx_http_xngin_syn_eligible(&ls[i]))
+            {
                 (void) setsockopt(ls[i].fd, IPPROTO_TCP, TCP_SAVE_SYN,
                                   &zero, sizeof(zero));
             }
@@ -1462,26 +1624,35 @@ ngx_http_xngin_h2fp_get(ngx_connection_t *c)
 ngx_str_t *
 ngx_http_xngin_ja4t_get(ngx_connection_t *c)
 {
-    ngx_http_xngin_h2fp_t *f;
+    ngx_http_xngin_h2fp_t  *f;
+    ngx_http_xngin_syn_t   *syn;
 
     f = ngx_http_xngin_h2fp_find(c);
-    if (f == NULL || f->ja4t.len == 0) {
+    if (f) {
+        return f->ja4t.len ? &f->ja4t : NULL;
+    }
+
+    syn = ngx_http_xngin_syn_find(c);
+    if (syn == NULL || syn->ja4t.len == 0) {
         return NULL;
     }
-    return &f->ja4t;
+    return &syn->ja4t;
 }
 
 
 ngx_int_t
 ngx_http_xngin_syn_ttl(ngx_connection_t *c)
 {
-    ngx_http_xngin_h2fp_t *f;
+    ngx_http_xngin_h2fp_t  *f;
+    ngx_http_xngin_syn_t   *syn;
 
     f = ngx_http_xngin_h2fp_find(c);
-    if (f == NULL) {
-        return -1;
+    if (f) {
+        return f->syn_ttl;
     }
-    return f->syn_ttl;
+
+    syn = ngx_http_xngin_syn_find(c);
+    return syn ? syn->syn_ttl : -1;
 }
 
 

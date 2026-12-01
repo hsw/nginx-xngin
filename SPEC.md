@@ -177,7 +177,7 @@ v1 is `http-request`:
 | `ja4h`        | STR          | JA4H request fingerprint `method+version+c/r+count+lang_header-hash_cookie-hash_pair-hash` (e.g. `ge11cn04enus_...`); always present |
 | `ja4h-raw`    | STR          | unhashed JA4H components `a_header-names_cookie-names_cookie-pairs` for debugging; honors `xngin_header_include`/`xngin_header_exclude` — excluded names redact out of `_b`, and the field is absent entirely when `cookie` is excluded (its `_c`/`_d` sections are the cookie name=value pairs verbatim) |
 | `ja4t`        | STR          | JA4T client TCP-stack fingerprint `window_option-kinds_mss_wscale` (e.g. `65535_2-4-8-1-3_1460_7`); Linux only — present when `xngin_tcp_inspect` is on and the kernel captured the SYN. Absent under SYN cookies, AF_UNIX, QUIC, MPTCP, or an L4 proxy (then it fingerprints the proxy's SYN) |
-| `ja4l`        | STR          | JA4L-style latency/TTL `rtt_us/2_ttl` (e.g. `37_64`). NOTE: the spec times the TCP handshake, which userspace cannot see. RTT is `TCP_INFO.tcpi_rtt` on Linux when `xngin_tcp_inspect` captured the SYN, else ClientHello→client-Finished (≈ one RTT + client Finished computation); TTL is the saved-SYN IP header TTL under `xngin_tcp_inspect`, else the socket receive TTL. Same presence rule as `ja4` |
+| `ja4l`        | STR          | JA4L-style latency/TTL `rtt_us/2_ttl` (e.g. `37_64`). NOTE: the spec times the TCP handshake, which userspace cannot see. RTT is `TCP_INFO.tcpi_rtt` on Linux when `xngin_tcp_inspect` captured the SYN, else ClientHello→client-Finished (≈ one RTT + client Finished computation); TTL is the saved-SYN IP header TTL under `xngin_tcp_inspect`, else `00` (a socket's own TTL is its *outbound* value — the client's receive TTL is unobservable without a saved SYN). Under an L4 proxy both halves describe the proxy's hop, not the end client. Same presence rule as `ja4` |
 | `request-id`  | STR          | engine request id, for log correlation    |
 | `vars`        | KVL          | nginx variables captured via `xngin_var` (e.g. `$ssl_client_s_dn`, GeoIP, userid) |
 | `fp-skipped`  | STR          | comma-joined names of fingerprints that were configured but could not be produced — `ch-raw`, `ja4` (covers `ja4one`), `ja4l`, `quic-tp`, `h2-fp`, `h3-fp`. Causes: a capture window overflow (h2 >8KB, h3 >2KB, CH >64KB), or the ctx-level TLS message callback being shadowed by nginx's per-SSL QUIC openssl-compat callback (then `ch-raw,ja4,ja4l` are listed and `quic-tp` is still captured via the `SSL_client_hello` accessor). Lets agents distinguish "absent" from "lost". |
@@ -336,7 +336,10 @@ wire body is compressed
 (`Content-Encoding: gzip`, `deflate`, or `br`), the held copy is
 inflated and the agent receives plaintext BODY frames with a
 `decompressed` field naming the wire encoding; the client still gets
-the compressed bytes.
+the compressed bytes. Any other `Content-Encoding` — `zstd`, `br2`,
+stacked values, etc. — is undecodable: the body is uninspectable and
+the fail policy applies (fail close answers `503`, fail open passes
+the wire bytes through uninspected).
 
 | name          | type    | notes                                        |
 |---------------|---------|----------------------------------------------|

@@ -181,6 +181,7 @@ typedef struct ngx_xnap_pkt_s {
     u_char                *frame;    /* frame start — pos != frame means
                                         the head pkt is mid-write */
     size_t                 cap;      /* bytes allocated in data[] */
+    size_t                 charge;   /* bytes charged to conn->out_mem */
     ngx_pool_t            *owner;    /* non-NULL: pos..last is borrowed
                                         memory owned by this pool and
                                         must be materialized before the
@@ -215,6 +216,8 @@ struct ngx_http_xngin_conn_s {
     ngx_xnap_pkt_t         *out;
     ngx_xnap_pkt_t        **out_tail;
     size_t                  out_bytes;   /* bytes still owed to the wire */
+    size_t                  out_mem;     /* allocated bytes held by out */
+    ngx_uint_t              nborrowed;   /* queued pkts with owner set */
     ngx_msec_t              write_since; /* out went empty->non-empty */
     ngx_xnap_pkt_t         *free_pkts[XNAP_PKT_NCLASS];
     ngx_uint_t              nfree_pkts[XNAP_PKT_NCLASS];
@@ -406,6 +409,9 @@ struct ngx_http_xngin_ctx_s {
     /* held upstream response is compressed: agent gets the inflated
        copy, the client gets the original wire bytes */
     unsigned                  decompress;    /* XNAP_DEC_* */
+    void                     *dec;           /* incremental decoder
+                                                (ngx_http_xngin_dec_t) */
+    size_t                    dec_len;       /* inflated bytes emitted */
 
     /* http-response round-trip (see ngx_http_xngin_resp.c) */
     unsigned                  is_resp:1;     /* this ctx is a resp stream */
@@ -568,6 +574,10 @@ void        ngx_http_xngin_conn_materialize(ngx_http_xngin_conn_t *c,
 void        ngx_http_xngin_group_materialize(ngx_http_xngin_group_t *g,
                 ngx_pool_t *owner);
 
+/* total borrowed pkts queued across all conns — request cleanup skips
+   the whole materialize sweep when this is 0 (the common case) */
+extern ngx_atomic_uint_t  ngx_http_xngin_borrowed_pkts;
+
 /* encode-in-place: reserve `cap` payload bytes in a fresh pkt; the
    returned pkt's data[] starts XNAP_PKT_HEADROOM before the write ptr.
    Commit finishes the frame header in place and queues the pkt. */
@@ -625,6 +635,8 @@ ngx_int_t   ngx_http_xngin_emit_headers(ngx_xnap_wbuf_t *wb,
 ngx_int_t   ngx_http_xngin_emit_vars(ngx_http_request_t *r,
                 ngx_xnap_wbuf_t *wb, ngx_http_xngin_loc_conf_t *lcf);
 ngx_int_t   ngx_http_xngin_send_body(ngx_http_request_t *r,
+                ngx_http_xngin_ctx_t *ctx);
+void        ngx_http_xngin_req_ja4h(ngx_http_request_t *r,
                 ngx_http_xngin_ctx_t *ctx);
 void        ngx_http_xngin_apply_req_body(ngx_http_request_t *r,
                 ngx_http_xngin_ctx_t *ctx);
@@ -713,6 +725,16 @@ ngx_int_t   ngx_http_xngin_repl_body(ngx_http_xngin_conn_t *c,
 ngx_int_t   ngx_http_xngin_inflate(ngx_http_request_t *r,
                 ngx_chain_t *in, ngx_str_t *out, unsigned enc,
                 size_t cap);
+
+/* incremental decode for a streamed held body: dec_new builds the
+   state (pool-lifetime, zlib/brotli handle freed by pool cleanup);
+   dec_feed consumes compressed input and hands each produced
+   plaintext chunk to emit() in a fresh pool buffer */
+void       *ngx_http_xngin_dec_new(ngx_http_request_t *r, unsigned enc);
+ngx_int_t   ngx_http_xngin_dec_feed(void *dec, ngx_http_request_t *r,
+                const u_char *in, size_t in_len, unsigned last,
+                ngx_int_t (*emit)(void *data, u_char *p, size_t n),
+                void *edata, size_t cap, size_t *total);
 void        ngx_http_xngin_req_repl_done(ngx_http_xngin_ctx_t *ctx);
 void        ngx_http_xngin_resp_repl_done(ngx_http_xngin_ctx_t *ctx);
 void        ngx_http_xngin_fail(ngx_http_xngin_ctx_t *ctx,

@@ -103,6 +103,12 @@ ngx_http_xngin_ja4t_parse(u_char *pkt, size_t len, ngx_pool_t *pool,
                 return NGX_DECLINED;
             }
         }
+
+        /* no extension headers: only the 40-byte fixed header was
+           checked — the TCP header itself may be truncated */
+        if (off + 20 > len) {
+            return NGX_DECLINED;
+        }
         break;
 
     default:

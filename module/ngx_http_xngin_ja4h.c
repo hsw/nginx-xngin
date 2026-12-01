@@ -282,7 +282,9 @@ ngx_http_xngin_ja4h(ngx_http_request_t *r, ngx_str_t *fp, ngx_str_t *raw)
     }
 
     a[2] = (u_char) ('0' + r->http_version / 1000);
-    a[3] = (u_char) ('0' + r->http_version % 1000);
+    /* minor is one digit: a version like HTTP/1.10 would smear ':'
+       ('0'+10) into the fingerprint — clamp it */
+    a[3] = (u_char) ('0' + ngx_min(r->http_version % 1000, 9));
     a[4] = r->headers_in.cookie ? 'c' : 'n';
     a[5] = r->headers_in.referer ? 'r' : 'n';
 

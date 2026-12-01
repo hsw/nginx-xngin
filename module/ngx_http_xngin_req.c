@@ -205,7 +205,7 @@ ngx_http_xngin_emit_vars(ngx_http_request_t *r, ngx_xnap_wbuf_t *wb,
 
 /* request-scoped JA4H pair — computed once per request and cached on
    ctx, so notify_bound and every (re-)encode share the result */
-static void
+void
 ngx_http_xngin_req_ja4h(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
 {
     if (!ctx->ja4h_done) {
@@ -1168,9 +1168,10 @@ ngx_http_xngin_ctx_abort(ngx_http_xngin_ctx_t *ctx)
      * handlers run while the pool is still valid.  The frames may sit
      * on any conn of any group (a retry may have picked another conn,
      * or ctx->conn was already detached by a verdict), so sweep them
-     * all rather than just ctx->conn.
+     * all rather than just ctx->conn.  The global borrowed count
+     * keeps this O(1) in the common no-borrow case.
      */
-    if (ctx->r) {
+    if (ctx->r && ngx_http_xngin_borrowed_pkts != 0) {
         mmcf = ngx_http_cycle_get_module_main_conf(ngx_cycle,
                                                  ngx_http_xngin_module);
         if (mmcf->groups) {

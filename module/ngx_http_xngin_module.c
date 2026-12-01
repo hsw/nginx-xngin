@@ -2190,6 +2190,62 @@ ngx_http_xngin_terminal(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
 }
 
 
+/* has the client already gone?  Mirrors the detection in
+   ngx_http_test_reading without installing a handler — a parked
+   request resolved by a foreign event (agent conn fail, timeout)
+   for a dead client should log 499, not the fail/deny status */
+static ngx_int_t
+ngx_http_xngin_client_gone(ngx_http_request_t *r)
+{
+    ngx_connection_t  *c = r->connection;
+    ngx_event_t       *rev = c->read;
+    char               buf[1];
+    ssize_t            n;
+
+    if (c->error || rev->eof || rev->error) {
+        return 1;
+    }
+
+    /* multiplexed: MSG_PEEK on the shared conn could consume a sibling
+       stream's bytes — only the conn-level checks above apply */
+#if (NGX_HTTP_V2)
+    if (r->stream) {
+        return 0;
+    }
+#endif
+
+#if (NGX_HTTP_V3)
+    if (c->quic) {
+        return 0;
+    }
+#endif
+
+#if (NGX_HAVE_KQUEUE)
+    if ((ngx_event_flags & NGX_USE_KQUEUE_EVENT) && rev->pending_eof) {
+        return 1;
+    }
+#endif
+
+#if (NGX_HAVE_EPOLLRDHUP)
+    if ((ngx_event_flags & NGX_USE_EPOLL_EVENT) && ngx_use_epoll_rdhup
+        && rev->pending_eof)
+    {
+        return 1;
+    }
+#endif
+
+    n = recv(c->fd, buf, 1, MSG_PEEK);
+    if (n == 0) {
+        return 1;
+    }
+    if (n < 0 && ngx_socket_errno != NGX_EAGAIN) {
+        return 1;
+    }
+
+    return 0;
+}
+
+
 void
 ngx_http_xngin_resume(ngx_http_request_t *r, ngx_int_t status)
 {
@@ -2248,6 +2304,14 @@ ngx_http_xngin_resume(ngx_http_request_t *r, ngx_int_t status)
     }
 
     if (ctx->terminal) {
+        if (ngx_http_xngin_client_gone(r)) {
+            /* fail/deny resolved from a foreign event for a client
+               that already left: emitting a 503 is wasted work and
+               mislabels the log — record the close as 499 instead */
+            ngx_http_finalize_request(r, NGX_HTTP_CLIENT_CLOSED_REQUEST);
+            return;
+        }
+
         (void) ngx_http_xngin_terminal(r, ctx);
 
         /* the subrequest finalize only posts the parent into
@@ -2576,13 +2640,73 @@ ngx_http_xngin_var_h3fp(ngx_http_request_t *r,
 }
 
 
+/* var eval without an xngin ctx still gets a per-request cache slot —
+   a JA4H costs three SHA-256 digests and log_format can read the var
+   several times per request.  Stashed as a marked pool-cleanup node,
+   same pattern as persist_save. */
+typedef struct {
+    ngx_str_t  fp;
+    unsigned   done:1;
+} ngx_http_xngin_ja4h_cache_t;
+
+static void
+ngx_http_xngin_ja4h_cache_noop(void *data)
+{
+}
+
+static ngx_http_xngin_ja4h_cache_t *
+ngx_http_xngin_ja4h_cache(ngx_http_request_t *r)
+{
+    ngx_pool_cleanup_t            *cln;
+    ngx_http_xngin_ja4h_cache_t   *jc;
+
+    for (cln = r->pool->cleanup; cln; cln = cln->next) {
+        if (cln->handler == ngx_http_xngin_ja4h_cache_noop) {
+            return cln->data;
+        }
+    }
+
+    jc = ngx_pcalloc(r->pool, sizeof(ngx_http_xngin_ja4h_cache_t));
+    if (jc == NULL) {
+        return NULL;
+    }
+    cln = ngx_pool_cleanup_add(r->pool, 0);
+    if (cln == NULL) {
+        return NULL;
+    }
+    cln->handler = ngx_http_xngin_ja4h_cache_noop;
+    cln->data = jc;
+    return jc;
+}
+
+
 static ngx_int_t
 ngx_http_xngin_var_ja4h(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, uintptr_t data)
 {
-    ngx_str_t  fp;
+    ngx_str_t                    fp;
+    ngx_http_xngin_ctx_t        *ctx;
+    ngx_http_xngin_ja4h_cache_t *jc;
 
-    if (ngx_http_xngin_ja4h(r, &fp, NULL) != NGX_OK || fp.len == 0) {
+    ctx = ngx_http_get_module_ctx(r, ngx_http_xngin_module);
+
+    if (ctx != NULL) {
+        ngx_http_xngin_req_ja4h(r, ctx);
+        fp = ctx->ja4h;
+    } else {
+        jc = ngx_http_xngin_ja4h_cache(r);
+        if (jc == NULL) {
+            v->not_found = 1;
+            return NGX_OK;
+        }
+        if (!jc->done) {
+            jc->done = 1;
+            (void) ngx_http_xngin_ja4h(r, &jc->fp, NULL);
+        }
+        fp = jc->fp;
+    }
+
+    if (fp.len == 0) {
         v->not_found = 1;
         return NGX_OK;
     }

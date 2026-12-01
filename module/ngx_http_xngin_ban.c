@@ -156,7 +156,9 @@ ngx_xngin_ban_find(ngx_xngin_ban_store_t *st, uint32_t hash,
 
 
 /* insert keeping the queue sorted by expire ascending — the head is
-   always the soonest to expire */
+   always the soonest to expire.  Scanned from the TAIL: a fresh ban
+   almost always carries the latest expire, so the common case is
+   one comparison instead of an O(N) walk under the shm mutex */
 static void
 ngx_xngin_ban_queue_insert(ngx_xngin_ban_store_t *st,
     ngx_xngin_ban_node_t *n)
@@ -164,20 +166,17 @@ ngx_xngin_ban_queue_insert(ngx_xngin_ban_store_t *st,
     ngx_queue_t           *q;
     ngx_xngin_ban_node_t  *o;
 
-    for (q = ngx_queue_head(&st->queue);
+    for (q = ngx_queue_last(&st->queue);
          q != ngx_queue_sentinel(&st->queue);
-         q = ngx_queue_next(q))
+         q = ngx_queue_prev(q))
     {
         o = ngx_queue_data(q, ngx_xngin_ban_node_t, queue);
-        if (o->expire > n->expire) {
+        if (o->expire <= n->expire) {
             break;
         }
     }
 
-    /* insert_before(q): insert_after(prev(q)) is tempting but the macro
-       expands (h)->next/(h)->prev three times — a mutated lvalue as h
-       self-links the node */
-    ngx_queue_insert_before(q, &n->queue);
+    ngx_queue_insert_after(q, &n->queue);
 }
 
 
@@ -294,7 +293,10 @@ ngx_http_xngin_ban_add(ngx_http_xngin_main_conf_t *mmcf, ngx_uint_t kind,
     n = ngx_xngin_ban_find(st, hash, key->data, key->len,
                            group->name.data, (uint16_t) group->name.len);
     if (n) {
-        n->expire = ngx_time() + ttl;
+        /* a re-ban extends, never shortens — an agent racing its own
+           refresh must not weaken an operator's longer ban */
+        n->expire = ngx_max(n->expire,
+                            ngx_time() + (time_t) ttl);
         ngx_queue_remove(&n->queue);
         ngx_xngin_ban_queue_insert(st, n);
         goto done;
@@ -384,6 +386,11 @@ ngx_http_xngin_ban_check(ngx_http_xngin_main_conf_t *mmcf, ngx_uint_t kind,
     if (shpool) {
         ngx_shmtx_lock(&shpool->mutex);
     }
+
+    /* expired nodes are otherwise reaped only in ban_add — without
+       this, once a single ban has ever existed nentries stays >0 and
+       every request takes the shm lock forever */
+    ngx_xngin_ban_expire(st, shpool);
 
     for (i = 0; i < groups->nelts; i++) {
         if (gp[i] == NULL) {

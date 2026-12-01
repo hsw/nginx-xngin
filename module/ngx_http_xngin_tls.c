@@ -233,7 +233,6 @@ ngx_http_xngin_ja4l(ngx_connection_t *c, ngx_http_xngin_hello_t *h)
     int              ttl = 0;
     ngx_int_t        syn_ttl;
     int64_t          rtt_us = -1;
-    socklen_t        optlen;
     struct timeval   tv;
 
     if (h->ts_ch_us == 0 || c->pool == NULL) {
@@ -243,6 +242,7 @@ ngx_http_xngin_ja4l(ngx_connection_t *c, ngx_http_xngin_hello_t *h)
 #if (NGX_LINUX)
     {
         struct tcp_info  ti;
+        socklen_t        optlen;
 
         optlen = sizeof(ti);
         if (c->fd != (ngx_socket_t) -1
@@ -264,39 +264,26 @@ ngx_http_xngin_ja4l(ngx_connection_t *c, ngx_http_xngin_hello_t *h)
         }
     }
 
+    /* the receive TTL is only observable from the saved SYN —
+       getsockopt(IP_TTL) on the accepted socket returns OUR outbound
+       TTL, which would be bogus data in a client fingerprint */
     syn_ttl = ngx_http_xngin_syn_ttl(c);
-    if (syn_ttl >= 0) {
-        ttl = (int) syn_ttl;
-    } else {
-        optlen = sizeof(ttl);
-#if (NGX_HAVE_INET6)
-        if (c->sockaddr && c->sockaddr->sa_family == AF_INET6) {
-            if (getsockopt(c->fd, IPPROTO_IPV6, IPV6_UNICAST_HOPS,
-                           &ttl, &optlen)
-                == -1)
-            {
-                ttl = 0;
-            }
-        } else
-#endif
-        {
-            if (getsockopt(c->fd, IPPROTO_IP, IP_TTL, &ttl, &optlen)
-                == -1)
-            {
-                ttl = 0;
-            }
-        }
-    }
 
     p = ngx_pnalloc(c->pool, 32);
     if (p == NULL) {
         return;
     }
 
+    if (syn_ttl >= 0) {
+        ttl = (int) syn_ttl;
+        h->ja4l.len = ngx_snprintf(p, 32, "%uA_%ud",
+                                   (ngx_atomic_uint_t) (rtt_us / 2),
+                                   (unsigned) ttl) - p;
+    } else {
+        h->ja4l.len = ngx_snprintf(p, 32, "%uA_00",
+                                   (ngx_atomic_uint_t) (rtt_us / 2)) - p;
+    }
     h->ja4l.data = p;
-    h->ja4l.len = ngx_snprintf(p, 32, "%uA_%ud",
-                             (ngx_atomic_uint_t) (rtt_us / 2),
-                             (unsigned) ttl) - p;
 }
 
 
@@ -874,6 +861,9 @@ ngx_http_xngin_ja4_emit(ngx_connection_t *c, ngx_http_xngin_hello_t *h,
         h->ja4.len = ngx_snprintf(h->ja4.data, 37, "%s_%s_%s",
                                   ps->a, ps->b, c_hash) - h->ja4.data;
         h->ja4.data[h->ja4.len] = '\0';
+        /* produced after all (accessor fallback — ch_raw was over-cap
+           or the msg cb was shadowed): unmark it */
+        h->fp_skip &= ~XFP_SKIP_JA4;
     }
 }
 
@@ -1324,8 +1314,11 @@ ngx_http_xngin_ssl_servername(ngx_ssl_conn_t *s, int *ad, void *arg)
                hello time: a static tls_deny list, or groups that an
                agent ban-ja4 push could target.  tls_inspect emission
                and $xngin_ja4* vars compute on first read via
-               ngx_http_xngin_ja4_ensure — off the handshake path. */
-            if (h->ja4.data == NULL && h->ch_raw.data
+               ngx_http_xngin_ja4_ensure — off the handshake path.
+               ch_raw absent (compat-shadowed cb or over-cap hello)
+               doesn't block it here: ja4_parse's SSL_client_hello
+               accessor fallback is still valid inside the cb */
+            if (h->ja4.data == NULL
                 && ((ts->deny && ts->deny->nelts)
                     || (ts->groups && ts->groups->nelts)))
             {
@@ -1385,8 +1378,9 @@ ngx_http_xngin_ch_cb(SSL *s, int *al, void *arg)
             h->h2fp = tctx->h2;
 
             /* same lazy gate as the arg path — JA4 computed at hello
-               only when the deny check needs it */
-            if (h->ja4.data == NULL && h->ch_raw.data
+               only when the deny check needs it; no ch_raw still falls
+               back to the SSL_client_hello accessors inside the cb */
+            if (h->ja4.data == NULL
                 && ((ts->deny && ts->deny->nelts)
                     || (ts->groups && ts->groups->nelts)))
             {
@@ -1728,7 +1722,7 @@ ngx_http_xngin_tls_init(ngx_conf_t *cf)
     ngx_http_core_main_conf_t  *cmcf;
     ngx_http_core_srv_conf_t  **cscfp;
     ngx_http_xngin_srv_conf_t  *xscf;
-    ngx_uint_t                  s;
+    ngx_uint_t                  s, has_ssl;
 
     cmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_core_module);
     cscfp = cmcf->servers.elts;
@@ -1738,7 +1732,24 @@ ngx_http_xngin_tls_init(ngx_conf_t *cf)
         if (xscf == NULL) {
             continue;
         }
-        if (xscf->tls_inspect == 1 || xscf->tls_deny != NULL) {
+
+#if (NGX_HTTP_SSL)
+        {
+            ngx_http_ssl_srv_conf_t  *sscf;
+
+            sscf = cscfp[s]->ctx
+                   ->srv_conf[ngx_http_ssl_module.ctx_index];
+            has_ssl = (sscf != NULL && sscf->ssl.ctx != NULL);
+        }
+#else
+        has_ssl = 0;
+#endif
+
+        /* h2_inspect on a cleartext-only server still tees the raw
+           stream — only TLS listeners lose it on this build */
+        if (xscf->tls_inspect == 1 || xscf->tls_deny != NULL
+            || (has_ssl && xscf->h2_inspect == 1))
+        {
             ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
                                "xngin: TLS fingerprinting directives "
                                "configured but "
@@ -1752,7 +1763,12 @@ ngx_http_xngin_tls_init(ngx_conf_t *cf)
                                "--with-http_ssl_module — "
 #endif
                                "JA4/JA4L capture and xngin_tls_deny "
-                               "are disabled");
+                               "are disabled%s",
+                               (has_ssl && xscf->h2_inspect == 1)
+                                   ? "; xngin_h2_inspect on TLS "
+                                     "listeners is disabled (cleartext "
+                                     "listeners still tee)"
+                                   : "");
             break;
         }
     }

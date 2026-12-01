@@ -37,6 +37,13 @@ ngx_http_xngin_inflate_grow(ngx_http_request_t *r, ngx_str_t *out,
     }
 
     ngx_memcpy(nb, out->data, out->len);
+
+    /* the superseded buffer is a leak until pool teardown — peak is
+       ~2x cap across the doubling series.  ngx_pfree only releases
+       LARGE allocs (small ones stay until the pool dies), which is
+       exactly where the peak lives; it declines anything else */
+    (void) ngx_pfree(r->pool, out->data);
+
     out->data = nb;
     *have = nh;
 
@@ -237,6 +244,226 @@ br_done:
 }
 
 
+/* ---------- incremental decode (streamed held bodies) ---------- */
+
+#define XNAP_DEC_CHUNK   16384
+
+typedef struct {
+    unsigned    enc;       /* XNAP_DEC_GZIP / XNAP_DEC_BR */
+    z_stream    z;         /* used when enc == XNAP_DEC_GZIP */
+    void       *st;        /* BrotliDecoderState* when XNAP_DEC_BR */
+    unsigned    mid:1;     /* gzip: a member is mid-decode */
+    unsigned    ended:1;   /* br: terminal SUCCESS seen */
+} ngx_http_xngin_dec_t;
+
+
+static void
+ngx_http_xngin_dec_cleanup(void *data)
+{
+    ngx_http_xngin_dec_t *d = data;
+
+    if (d->enc == XNAP_DEC_BR) {
+        if (d->st) {
+            BrotliDecoderDestroyInstance(d->st);
+        }
+    } else {
+        inflateEnd(&d->z);
+    }
+}
+
+
+void *
+ngx_http_xngin_dec_new(ngx_http_request_t *r, unsigned enc)
+{
+    ngx_pool_cleanup_t     *cln;
+    ngx_http_xngin_dec_t   *d;
+
+    cln = ngx_pool_cleanup_add(r->pool, sizeof(ngx_http_xngin_dec_t));
+    if (cln == NULL) {
+        return NULL;
+    }
+
+    d = cln->data;
+    ngx_memzero(d, sizeof(ngx_http_xngin_dec_t));
+    d->enc = enc;
+
+    if (enc == XNAP_DEC_BR) {
+        d->st = BrotliDecoderCreateInstance(NULL, NULL, NULL);
+        if (d->st == NULL) {
+            return NULL;
+        }
+    } else if (inflateInit2(&d->z, 15 + 32) != Z_OK) {
+        return NULL;
+    }
+
+    cln->handler = ngx_http_xngin_dec_cleanup;
+    return d;
+}
+
+
+/* feed in[..in_len) of compressed input; each produced chunk arrives
+   at emit() in a freshly pool-allocated buffer — the callback may
+   retain (queue-borrow) it.  last=1 ends the input: a stream still
+   mid-decode is a truncation error.  *total counts produced bytes and
+   NGX_BUSY fires when it would exceed cap — same over-cap policy as
+   the whole-body path.  NGX_ERROR: corrupt input, or bytes past the
+   stream end (undecodable — uninspectable, never partial) */
+ngx_int_t
+ngx_http_xngin_dec_feed(void *dec, ngx_http_request_t *r,
+    const u_char *in, size_t in_len, unsigned last,
+    ngx_int_t (*emit)(void *data, u_char *p, size_t n), void *edata,
+    size_t cap, size_t *total)
+{
+    ngx_http_xngin_dec_t *d = dec;
+    u_char               *np;
+    size_t                produced;
+    ngx_int_t             rc;
+
+    if (d->enc == XNAP_DEC_BR) {
+        BrotliDecoderResult   res = BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT;
+        const uint8_t        *next_in = in;
+        uint8_t              *next_out;
+        size_t                avail_in = in_len, avail_out;
+
+        for (;;) {
+            if (d->ended) {
+                return (avail_in > 0) ? NGX_ERROR : NGX_OK;
+            }
+
+            if (avail_in == 0
+                && res != BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT)
+            {
+                /* NEEDS_MORE_INPUT — normal mid-stream; pending
+                   OUTPUT means the decoder still holds produced
+                   bytes and must be drained with no new input */
+                return last ? NGX_ERROR : NGX_OK;
+            }
+
+            np = ngx_pnalloc(r->pool, XNAP_DEC_CHUNK);
+            if (np == NULL) {
+                return NGX_ERROR;
+            }
+            next_out = np;
+            avail_out = XNAP_DEC_CHUNK;
+
+            res = BrotliDecoderDecompressStream(d->st, &avail_in,
+                                                &next_in, &avail_out,
+                                                &next_out, NULL);
+            produced = XNAP_DEC_CHUNK - avail_out;
+
+            if (res == BROTLI_DECODER_RESULT_ERROR) {
+                return NGX_ERROR;
+            }
+
+            if (produced) {
+                *total += produced;
+                if (*total > cap) {
+                    return NGX_BUSY;
+                }
+                rc = emit(edata, np, produced);
+                if (rc != NGX_OK) {
+                    return rc;
+                }
+            }
+
+            if (res == BROTLI_DECODER_RESULT_SUCCESS) {
+                d->ended = 1;
+                if (avail_in > 0) {
+                    return NGX_ERROR;   /* trailing garbage */
+                }
+                return NGX_OK;
+            }
+            /* NEEDS_MORE_INPUT / NEEDS_MORE_OUTPUT: loop */
+        }
+    }
+
+    /* gzip / deflate — members continue until input ends */
+    {
+        z_stream   *z = &d->z;
+        int         zrc;
+
+        z->next_in = (u_char *) in;
+        z->avail_in = (uInt) in_len;
+
+        while (z->avail_in > 0) {
+            np = ngx_pnalloc(r->pool, XNAP_DEC_CHUNK);
+            if (np == NULL) {
+                return NGX_ERROR;
+            }
+            z->next_out = np;
+            z->avail_out = XNAP_DEC_CHUNK;
+
+            zrc = inflate(z, Z_NO_FLUSH);
+            produced = XNAP_DEC_CHUNK - z->avail_out;
+
+            if (produced) {
+                *total += produced;
+                if (*total > cap) {
+                    return NGX_BUSY;
+                }
+                rc = emit(edata, np, produced);
+                if (rc != NGX_OK) {
+                    return rc;
+                }
+            }
+
+            if (zrc == Z_STREAM_END) {
+                /* next member of the series */
+                if (inflateReset(z) != Z_OK) {
+                    return NGX_ERROR;
+                }
+                d->mid = 0;
+                continue;
+            }
+            d->mid = 1;
+            if (zrc != Z_OK) {
+                return NGX_ERROR;
+            }
+        }
+
+        if (last && d->mid) {
+            /* input consumed without STREAM_END — finish like the
+               whole path: truncated gzip is undecodable */
+            for (;;) {
+                np = ngx_pnalloc(r->pool, XNAP_DEC_CHUNK);
+                if (np == NULL) {
+                    return NGX_ERROR;
+                }
+                z->next_out = np;
+                z->avail_out = XNAP_DEC_CHUNK;
+
+                zrc = inflate(z, Z_FINISH);
+                produced = XNAP_DEC_CHUNK - z->avail_out;
+
+                if (produced) {
+                    *total += produced;
+                    if (*total > cap) {
+                        return NGX_BUSY;
+                    }
+                    rc = emit(edata, np, produced);
+                    if (rc != NGX_OK) {
+                        return rc;
+                    }
+                }
+
+                if (zrc == Z_STREAM_END) {
+                    d->mid = 0;
+                    break;
+                }
+                if (z->avail_out == 0
+                    && (zrc == Z_OK || zrc == Z_BUF_ERROR))
+                {
+                    continue;
+                }
+                return NGX_ERROR;
+            }
+        }
+    }
+
+    return NGX_OK;
+}
+
+
 /* append an agent-pushed BODY frame to the replacement accumulator;
    on FL_BODY_LAST hand off to the direction-specific finalizer */
 ngx_int_t
@@ -280,7 +507,24 @@ ngx_http_xngin_repl_body(ngx_http_xngin_conn_t *c,
         nl = ngx_alloc_chain_link(r->pool);
         data = ngx_pnalloc(r->pool, len);
         if (nb == NULL || nl == NULL || data == NULL) {
-            return NGX_ERROR;
+            /* per-request alloc failure must not kill the shared agent
+               conn — drop this stream and run the request's fail
+               policy, same as the oversize path */
+            ngx_http_xngin_stream_del(c, ctx->stream_id);
+            ctx->conn = NULL;
+            ctx->repl_wait = 0;
+            ngx_str_set(&ctx->error, "repl-alloc");
+            if (ctx->is_resp) {
+                rc = ngx_http_xngin_resp_fail(ctx, "repl");
+                if (rc == NGX_ERROR || rc >= NGX_HTTP_SPECIAL_RESPONSE) {
+                    ngx_http_finalize_request(r, rc);
+                    return NGX_OK;
+                }
+                ngx_http_xngin_resp_finish(ctx->parent);
+            } else {
+                ngx_http_xngin_fail(ctx, "repl");
+            }
+            return NGX_OK;
         }
         ngx_memcpy(data, payload, len);
         nb->pos = data;

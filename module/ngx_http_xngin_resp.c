@@ -19,6 +19,9 @@ static ngx_http_output_header_filter_pt ngx_http_xngin_next_header;
 static ngx_http_output_header_filter_pt ngx_http_xngin_next_hints;
 static ngx_http_output_body_filter_pt   ngx_http_xngin_next_body;
 
+/* resolves NULL when the running nginx lacks --with-http_slice_module */
+extern ngx_module_t ngx_http_slice_filter_module __attribute__((weak));
+
 
 static ngx_int_t ngx_http_xngin_early_hints_filter(ngx_http_request_t *r);
 static void    ngx_http_xngin_resp_timeout(ngx_event_t *ev);
@@ -28,6 +31,10 @@ ngx_int_t      ngx_http_xngin_resp_fail(ngx_http_xngin_ctx_t *rctx,
                    const char *err);
 static ngx_int_t ngx_http_xngin_resp_collect(ngx_http_request_t *r,
                    ngx_http_xngin_ctx_t *ctx, ngx_chain_t *in);
+static ngx_int_t ngx_http_xngin_resp_dec_feed(ngx_http_request_t *r,
+                   ngx_http_xngin_ctx_t *ctx, ngx_http_xngin_ctx_t *rctx,
+                   u_char *data, size_t n, unsigned last,
+                   ngx_http_xngin_loc_conf_t *lcf);
 
 
 void
@@ -841,6 +848,8 @@ static ngx_int_t
 ngx_http_xngin_resp_eligible(ngx_http_request_t *r,
     ngx_http_xngin_ctx_t *ctx, ngx_http_xngin_loc_conf_t *lcf)
 {
+    ngx_http_xngin_group_t  *g;
+
     if (ctx->resp_ctx || ctx->res_body_set || r->header_only
         || r->method == NGX_HTTP_HEAD || ctx->own_resp)
     {
@@ -851,6 +860,19 @@ ngx_http_xngin_resp_eligible(ngx_http_request_t *r,
        no) can't be held — the client must see chunks as they arrive,
        so the hold is bypassed entirely rather than buffered to EOF */
     if (r->upstream && !r->upstream->buffering) {
+        return 0;
+    }
+
+    /* a sliced response reassembles through subrequests whose bodies
+       enter the chain at postpone — below our filter — so the hold
+       only ever sees slice 1 and its release collides with the slice
+       filter's sync markers ("zero size buf in writer"); uninspectable
+       like a streaming body: pass through */
+    if (&ngx_http_slice_filter_module != NULL
+        && ngx_http_get_module_ctx(r->main,
+                                   ngx_http_slice_filter_module)
+           != NULL)
+    {
         return 0;
     }
 
@@ -867,8 +889,7 @@ ngx_http_xngin_resp_eligible(ngx_http_request_t *r,
         return 0;
     }
 
-    ngx_http_xngin_group_t *g = lcf->response_group
-                                ? lcf->response_group : lcf->group;
+    g = lcf->response_group ? lcf->response_group : lcf->group;
 
     /* hold only if some ready conn negotiated RESP — conns that did
        but can't serve (down, saturated, over the send-queue hwm) run
@@ -1238,6 +1259,90 @@ ngx_http_xngin_resp_stream_send(ngx_http_xngin_ctx_t *rctx,
 }
 
 
+/* emit() for the incremental decoder: each plaintext chunk arrives in
+   a fresh request-pool buffer — stream_send borrows it, stable until
+   request cleanup like the resp_held copy */
+static ngx_int_t
+ngx_http_xngin_resp_dec_emit(void *data, u_char *p, size_t n)
+{
+    ngx_http_xngin_ctx_t *rctx = data;
+
+    if (rctx->conn == NULL) {
+        /* conn died mid-stream — stop producing; conn_failed resolves */
+        return NGX_ABORT;
+    }
+
+    ngx_http_xngin_resp_stream_send(rctx, p, n, 0);
+    return NGX_OK;
+}
+
+
+/* feed a collected wire chunk through the incremental decoder (created
+   on first use); the last flag ends input so a truncated stream is a
+   decode error, and NGX_BUSY applies the res_body_max over-cap policy —
+   both mirror the last_buf whole-inflate semantics */
+static ngx_int_t
+ngx_http_xngin_resp_dec_feed(ngx_http_request_t *r,
+    ngx_http_xngin_ctx_t *ctx, ngx_http_xngin_ctx_t *rctx,
+    u_char *data, size_t n, unsigned last,
+    ngx_http_xngin_loc_conf_t *lcf)
+{
+    ngx_http_xngin_conn_t  *conn;
+    ngx_int_t               irc;
+
+    if (ctx->dec == NULL) {
+        ctx->dec = ngx_http_xngin_dec_new(r, ctx->decompress);
+        if (ctx->dec == NULL) {
+            rctx->body_stream = 0;
+            rctx->stream_failed = 1;
+            return ngx_http_xngin_resp_fail_filter(rctx, "inflate");
+        }
+    }
+
+    irc = ngx_http_xngin_dec_feed(ctx->dec, r, data, n, last,
+                                  ngx_http_xngin_resp_dec_emit, rctx,
+                                  lcf->res_body_max, &ctx->dec_len);
+
+    if (irc == NGX_OK || irc == NGX_ABORT) {
+        /* NGX_ABORT: emit found the conn gone — conn_failed already
+           flagged stream_failed; collect keeps buffering for the
+           client-side release */
+        return NGX_OK;
+    }
+
+    if (irc == NGX_BUSY) {
+        /* decoded plaintext exceeds res_body_max: same over-cap policy
+           as the undeclared-length path — pass releases the original
+           compressed bytes untouched, fail runs the fail policy */
+        if (rctx->conn != NULL) {
+            conn = rctx->conn;
+            ngx_http_xngin_stream_del(conn, rctx->stream_id);
+            rctx->conn = NULL;
+            ngx_http_xngin_conn_send(conn, XNAP_FRAME_ABORT, 0,
+                                   rctx->stream_id, rctx->frame_id++,
+                                   NULL, 0);
+        }
+        rctx->body_stream = 0;
+        if (lcf->res_oversize == XNAP_RESOVER_FAIL) {
+            return ngx_http_xngin_resp_fail_filter(rctx, "oversize");
+        }
+        rctx->state = XNAP_ST_DONE;
+        if (rctx->timer && rctx->timer->timer_set) {
+            ngx_del_timer(rctx->timer);
+        }
+        ctx->resp_pass = 1;
+        return ngx_http_xngin_resp_release_filter(ctx, ctx->resp_held);
+    }
+
+    /* NGX_ERROR = corrupt compressed input: fail policy */
+    ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+                  "xngin: response inflate failed (rc=%i)", irc);
+    rctx->body_stream = 0;
+    rctx->stream_failed = 1;
+    return ngx_http_xngin_resp_fail_filter(rctx, "inflate");
+}
+
+
 static ngx_int_t
 ngx_http_xngin_resp_collect(ngx_http_request_t *r,
     ngx_http_xngin_ctx_t *ctx, ngx_chain_t *in)
@@ -1256,6 +1361,7 @@ ngx_http_xngin_resp_collect(ngx_http_request_t *r,
         return ngx_http_xngin_next_body(r, in);
     }
 
+    lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
     rctx = ctx->resp_ctx;
 
     if (r->upstream != NULL && r->upstream->cleanup == NULL
@@ -1392,13 +1498,21 @@ ngx_http_xngin_resp_collect(ngx_http_request_t *r,
         ctx->resp_held_len += n;
 
         /* stream this chunk to the agent while the download continues;
-           compressed bodies are inflated whole at last_buf instead */
-        if (rctx != NULL && rctx->body_stream && rctx->conn != NULL
-            && ctx->decompress == XNAP_DEC_NONE)
-        {
+           a compressed wire body feeds the incremental decoder — BODY
+           frames carry plaintext, matching the NOTIFY's decompressed
+           label */
+        if (rctx != NULL && rctx->body_stream && rctx->conn != NULL) {
             t0 = ngx_http_xngin_t0();
-            ngx_http_xngin_resp_stream_send(rctx, data, n,
-                nb->last_buf || nb->last_in_chain);
+            if (ctx->decompress == XNAP_DEC_NONE) {
+                ngx_http_xngin_resp_stream_send(rctx, data, n,
+                    nb->last_buf || nb->last_in_chain);
+            } else {
+                rc = ngx_http_xngin_resp_dec_feed(r, ctx, rctx,
+                    data, n, nb->last_buf || nb->last_in_chain, lcf);
+                if (rc != NGX_OK) {
+                    return rc;
+                }
+            }
             if (t0) {
                 rctx->enc_us += ngx_http_xngin_now_us() - t0;
             }
@@ -1410,8 +1524,6 @@ ngx_http_xngin_resp_collect(ngx_http_request_t *r,
             last = 1;
         }
     }
-
-    lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
 
     if (ctx->resp_held_len > lcf->res_body_max) {
         if (rctx != NULL && rctx->repl_wait) {
@@ -1488,20 +1600,30 @@ ngx_http_xngin_resp_collect(ngx_http_request_t *r,
     if (rctx != NULL && rctx->body_stream && rctx->conn != NULL
         && ctx->decompress != XNAP_DEC_NONE)
     {
-        /* compressed body: the agent's BODY frames carry inflated
-           plaintext; the wire bytes stay compressed */
-        ngx_str_t   dec = ngx_null_string;
+        /* compressed body: plaintext already streamed incrementally —
+           the empty feed runs the truncation check, then the LAST flag
+           goes out on an empty frame; the wire bytes stay compressed */
         ngx_int_t   irc;
 
         t0 = ngx_http_xngin_t0();
-        irc = ngx_http_xngin_inflate(r, ctx->resp_held, &dec,
-                                     ctx->decompress, lcf->res_body_max);
+        if (ctx->dec == NULL) {
+            /* no data bufs ever arrived — nothing to finish */
+            irc = NGX_OK;
+        } else {
+            irc = ngx_http_xngin_dec_feed(ctx->dec, r, NULL, 0, 1,
+                        ngx_http_xngin_resp_dec_emit, rctx,
+                        lcf->res_body_max, &ctx->dec_len);
+        }
         if (t0) {
             rctx->enc_us += ngx_http_xngin_now_us() - t0;
         }
 
-        if (irc == NGX_OK) {
-            ngx_http_xngin_resp_stream_send(rctx, dec.data, dec.len, 1);
+        if (irc == NGX_ABORT) {
+            /* conn died mid-emit — conn_failed resolves via
+               stream_failed; nothing more to send */
+            rctx->body_stream = 0;
+        } else if (irc == NGX_OK) {
+            ngx_http_xngin_resp_stream_send(rctx, NULL, 0, 1);
             t0 = ngx_http_xngin_t0();
             ngx_http_xngin_conn_post(rctx->conn);
             if (t0) {
@@ -2386,6 +2508,14 @@ ngx_http_xngin_resp_repl_done(ngx_http_xngin_ctx_t *rctx)
         ngx_str_t empty = ngx_null_string;
         rctx->repl = ngx_http_xngin_mem_chain(r, &empty);
         if (rctx->repl == NULL) {
+            /* per-request alloc failure: release the held original —
+               a bare return parks the request on the count ref forever */
+            rc = ngx_http_xngin_resp_release(ctx, ctx->resp_held);
+            if (rc == NGX_ERROR || rc >= NGX_HTTP_SPECIAL_RESPONSE) {
+                ngx_http_finalize_request(r, rc);
+                return;
+            }
+            ngx_http_xngin_resp_finish(ctx);
             return;
         }
     } else {
