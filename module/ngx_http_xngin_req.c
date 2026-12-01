@@ -221,6 +221,7 @@ ngx_http_xngin_build_notify(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
 {
     struct sockaddr        *sa;
     ngx_http_xngin_loc_conf_t *lcf;
+    ngx_str_t                  scheme;
 
     /* message name */
     ngx_str_t msg = ngx_string("http-request");
@@ -230,12 +231,26 @@ ngx_http_xngin_build_notify(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
         return NGX_ERROR;
     }
 
+    scheme = r->schema;
+
     lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
+
+    /* r->schema is only set for absolute-form request lines (and h2/h3);
+       ordinary HTTP/1.x still has a scheme the agent needs to see */
+    if (scheme.len == 0) {
+#if (NGX_HTTP_SSL)
+        if (r->connection->ssl) {
+            ngx_str_set(&scheme, "https");
+        } else
+#endif
+        {
+            ngx_str_set(&scheme, "http");
+        }
+    }
 
     ngx_xnap_wbuf_kv_str(wb, "method",
                        r->method_name.data, r->method_name.len);
-    ngx_xnap_wbuf_kv_str(wb, "scheme",
-                       r->schema.data, r->schema.len);
+    ngx_xnap_wbuf_kv_str(wb, "scheme", scheme.data, scheme.len);
 
     if (r->headers_in.host) {
         ngx_xnap_wbuf_kv_str(wb, "host",
@@ -243,8 +258,28 @@ ngx_http_xngin_build_notify(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
                              r->headers_in.host->value.len);
     }
 
-    ngx_xnap_wbuf_kv_str(wb, "uri", r->unparsed_uri.data,
-                       r->unparsed_uri.len);
+    if (r != r->main) {
+        /* sr->unparsed_uri is the PARENT's request target — emit the
+           subrequest's effective uri (+args) or rules match the outer
+           page instead of the included location */
+        if (r->args.len) {
+            u_char *u = ngx_pnalloc(r->pool,
+                                    r->uri.len + 1 + r->args.len);
+            if (u == NULL) {
+                return NGX_ERROR;
+            }
+            ngx_memcpy(u, r->uri.data, r->uri.len);
+            u[r->uri.len] = '?';
+            ngx_memcpy(u + r->uri.len + 1, r->args.data, r->args.len);
+            ngx_xnap_wbuf_kv_str(wb, "uri", u,
+                                 r->uri.len + 1 + r->args.len);
+        } else {
+            ngx_xnap_wbuf_kv_str(wb, "uri", r->uri.data, r->uri.len);
+        }
+    } else {
+        ngx_xnap_wbuf_kv_str(wb, "uri", r->unparsed_uri.data,
+                           r->unparsed_uri.len);
+    }
 
     /* http-version — http_major/minor are 0/0 on h2/h3; http_version
        carries the real version (1000/1001/2000/3000/9) */
@@ -668,7 +703,9 @@ ngx_http_xngin_notify_bound(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
         bound += lcf->vars->nelts * 280;
     }
 
-    bound += r->unparsed_uri.len + r->method_name.len + r->schema.len;
+    bound += (r != r->main ? r->uri.len + 1 + r->args.len
+                          : r->unparsed_uri.len)
+             + r->method_name.len + r->schema.len;
     if (r->headers_in.host) {
         bound += r->headers_in.host->value.len;
     }
@@ -1252,11 +1289,12 @@ ngx_http_xngin_timeout(ngx_event_t *ev)
 
 
 void
-ngx_http_xngin_ctx_conn_failed(ngx_http_xngin_ctx_t *ctx, uint64_t sid)
+ngx_http_xngin_ctx_conn_failed(ngx_http_xngin_conn_t *c,
+    ngx_http_xngin_ctx_t *ctx, uint64_t sid)
 {
     ngx_http_request_t *r = ctx->r;
 
-    if (ctx->stream_id != sid) {
+    if (ctx->stream_id != sid || ctx->conn != c) {
         /* stale stream from an earlier chain step — the ctx moved on */
         return;
     }
@@ -2153,8 +2191,13 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
     unsigned                   final_step;
     ngx_int_t                  rc;
 
-    if (ctx->state != XNAP_ST_SENT || ctx->stream_id != sid) {
-        return NGX_OK;        /* stale frame for an earlier chain step */
+    if (ctx->state != XNAP_ST_SENT || ctx->stream_id != sid
+        || ctx->conn != c)
+    {
+        /* stale frame: an earlier step's stream — e.g. an async step's
+           late verdict landing after the chain moved to another conn's
+           stream (stream ids collide across connections) */
+        return NGX_OK;
     }
 
     if (ctx->sent_at) {

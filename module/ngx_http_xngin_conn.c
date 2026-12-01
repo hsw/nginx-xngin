@@ -14,7 +14,8 @@ static void ngx_http_xngin_conn_fail_streams(ngx_http_xngin_conn_t *c);
 static ngx_int_t ngx_http_xngin_conn_flush(ngx_http_xngin_conn_t *c);
 static void ngx_http_xngin_resolve_timer(ngx_event_t *ev);
 
-void ngx_http_xngin_ctx_conn_failed(ngx_http_xngin_ctx_t *ctx,
+void ngx_http_xngin_ctx_conn_failed(ngx_http_xngin_conn_t *c,
+    ngx_http_xngin_ctx_t *ctx,
     uint64_t sid);
 
 
@@ -280,8 +281,74 @@ void
 ngx_http_xngin_conn_free_worker(ngx_http_xngin_main_conf_t *mmcf,
     ngx_cycle_t *cycle)
 {
-    /* worker exit: OS reclaims sockets and the cycle pool */
-    return;
+    ngx_uint_t               i, j, k;
+    ngx_http_xngin_group_t  *g;
+    ngx_http_xngin_agent_t  *a;
+    ngx_http_xngin_conn_t   *c;
+    ngx_connection_t        *nc;
+
+    /*
+     * Worker exit.  The conn timers are cancelable so a graceful
+     * shutdown doesn't wait on them — but canceling leaves the agent
+     * sockets open: ngx_close_connections then trips "open socket #N
+     * left in connection" (+ "aborting" under debug_points).  Close
+     * every conn here instead.  Stream ctxs are request-owned and get
+     * reaped by the request teardown — don't re-enter request code.
+     */
+    if (mmcf->groups == NULL) {
+        return;
+    }
+
+    g = mmcf->groups->elts;
+
+    for (i = 0; i < mmcf->groups->nelts; i++) {
+        a = g[i].agents.elts;
+
+        for (j = 0; j < g[i].agents.nelts; j++) {
+
+            for (c = a[j].conns; c; c = c->next) {
+
+                if (c->timer->timer_set) {
+                    ngx_del_timer(c->timer);
+                }
+
+                if (c->post_ev.posted) {
+                    ngx_delete_posted_event(&c->post_ev);
+                }
+
+                for (k = 0; k < c->streams_cap; k++) {
+                    if (c->streams[k].ctx) {
+                        c->streams[k].ctx->conn = NULL;
+                        c->streams[k].ctx = NULL;
+                    }
+                    c->streams[k].id = 0;
+                }
+                c->nstreams = 0;
+
+                nc = c->pc.connection;
+                if (nc) {
+#if (NGX_SSL)
+                    if (nc->ssl && nc->ssl->connection) {
+                        SSL_free(nc->ssl->connection);
+                        nc->ssl->connection = NULL;
+                    }
+#endif
+                    if (nc->pool) {
+                        ngx_destroy_pool(nc->pool);
+                        nc->pool = NULL;
+                    }
+                    ngx_close_connection(nc);
+                    c->pc.connection = NULL;
+                }
+
+                ngx_free(c->rbuf);
+                c->rbuf = NULL;
+                c->down = 1;
+            }
+
+            a[j].conns = NULL;
+        }
+    }
 }
 
 
@@ -1327,7 +1394,7 @@ ngx_http_xngin_conn_frame(ngx_http_xngin_conn_t *c, u_char type,
         ctx = ngx_http_xngin_stream_find(c, sid);
         if (ctx) {
             ngx_http_xngin_stream_del(c, sid);
-            ngx_http_xngin_ctx_conn_failed(ctx, sid);
+            ngx_http_xngin_ctx_conn_failed(c, ctx, sid);
         }
         return NGX_OK;
 
@@ -1623,7 +1690,7 @@ ngx_http_xngin_conn_fail_streams(ngx_http_xngin_conn_t *c)
             c->streams[i].ctx = NULL;
 
             if (ctx) {
-                ngx_http_xngin_ctx_conn_failed(ctx, id);
+                ngx_http_xngin_ctx_conn_failed(c, ctx, id);
             }
         }
     }

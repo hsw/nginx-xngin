@@ -95,12 +95,111 @@ ngx_module_t ngx_http_xngin_filter_module = {
 
 /* ---------- response header set/unset ---------- */
 
+/*
+ * Dedicated headers_out elt-pointer slots: the header filter (and the
+ * relative-Location rewrite) emits these names from the slot, not just
+ * from the headers list, so list suppression alone leaves them on the
+ * wire.  `generated` marks slots stock fills in itself when NULL
+ * (Server/Date) — unset must point them at a suppressed elt instead.
+ */
+typedef struct {
+    ngx_str_t    name;
+    uintptr_t    off;
+    ngx_uint_t   generated;
+} ngx_http_xngin_res_slot_t;
+
+static ngx_http_xngin_res_slot_t  ngx_http_xngin_res_slots[] = {
+    { ngx_string("server"),   offsetof(ngx_http_headers_out_t, server), 1 },
+    { ngx_string("date"),     offsetof(ngx_http_headers_out_t, date), 1 },
+    { ngx_string("location"), offsetof(ngx_http_headers_out_t, location), 0 },
+    { ngx_string("refresh"),  offsetof(ngx_http_headers_out_t, refresh), 0 },
+    { ngx_string("etag"),     offsetof(ngx_http_headers_out_t, etag), 0 },
+    { ngx_string("last-modified"),
+      offsetof(ngx_http_headers_out_t, last_modified), 0 },
+    { ngx_string("expires"),  offsetof(ngx_http_headers_out_t, expires), 0 },
+    { ngx_string("cache-control"),
+      offsetof(ngx_http_headers_out_t, cache_control), 0 },
+    { ngx_string("content-range"),
+      offsetof(ngx_http_headers_out_t, content_range), 0 },
+    { ngx_string("accept-ranges"),
+      offsetof(ngx_http_headers_out_t, accept_ranges), 0 },
+    { ngx_string("content-encoding"),
+      offsetof(ngx_http_headers_out_t, content_encoding), 0 },
+    { ngx_string("www-authenticate"),
+      offsetof(ngx_http_headers_out_t, www_authenticate), 0 },
+    { ngx_string("proxy-authenticate"),
+      offsetof(ngx_http_headers_out_t, proxy_authenticate), 0 },
+    { ngx_string("link"),     offsetof(ngx_http_headers_out_t, link), 0 }
+};
+
+
+static ngx_table_elt_t **
+ngx_http_xngin_res_slot(ngx_http_request_t *r, ngx_str_t *name)
+{
+    ngx_http_xngin_res_slot_t  *s;
+    ngx_uint_t                  i;
+
+    for (i = 0; i < sizeof(ngx_http_xngin_res_slots)
+                    / sizeof(ngx_http_xngin_res_slot_t); i++)
+    {
+        s = &ngx_http_xngin_res_slots[i];
+
+        if (s->name.len == name->len
+            && ngx_strncasecmp(s->name.data, name->data, name->len) == 0)
+        {
+            return (ngx_table_elt_t **)
+                       ((char *) &r->headers_out + s->off);
+        }
+    }
+
+    return NULL;
+}
+
+
+static ngx_uint_t
+ngx_http_xngin_res_slot_generated(ngx_str_t *name)
+{
+    ngx_http_xngin_res_slot_t  *s;
+    ngx_uint_t                  i;
+
+    for (i = 0; i < sizeof(ngx_http_xngin_res_slots)
+                    / sizeof(ngx_http_xngin_res_slot_t); i++)
+    {
+        s = &ngx_http_xngin_res_slots[i];
+
+        if (s->name.len == name->len
+            && ngx_strncasecmp(s->name.data, name->data, name->len) == 0)
+        {
+            return s->generated;
+        }
+    }
+
+    return 0;
+}
+
+
+/* point a dedicated slot at the just-set elt when it has no owner yet
+   (keeps stock's generated Server/Date quiet, keeps Location rewrite
+   and the multi-header chains consistent) */
+static void
+ngx_http_xngin_res_slot_set(ngx_http_request_t *r, ngx_str_t *name,
+    ngx_table_elt_t *elt)
+{
+    ngx_table_elt_t  **slot;
+
+    slot = ngx_http_xngin_res_slot(r, name);
+    if (slot != NULL && *slot == NULL) {
+        *slot = elt;
+    }
+}
+
+
 static void
 ngx_http_xngin_res_hdr_unset_one(ngx_http_request_t *r, ngx_str_t *name)
 {
-    ngx_list_part_t  *part;
-    ngx_table_elt_t  *h;
-    ngx_uint_t        i;
+    ngx_list_part_t   *part;
+    ngx_table_elt_t   *h, *dead, **slot;
+    ngx_uint_t         i;
 
     part = &r->headers_out.headers.part;
     h = part->elts;
@@ -129,18 +228,51 @@ ngx_http_xngin_res_hdr_unset_one(ngx_http_request_t *r, ngx_str_t *name)
                            name->len) == 0)
     {
         ngx_http_clear_content_length(r);
+        return;
+    }
 
-    } else if (name->len == sizeof("etag") - 1
-               && ngx_strncasecmp(name->data, (u_char *) "etag",
-                                  name->len) == 0)
+    if (name->len == sizeof("content-type") - 1
+        && ngx_strncasecmp(name->data, (u_char *) "content-type",
+                           name->len) == 0)
     {
+        ngx_str_null(&r->headers_out.content_type);
+        r->headers_out.content_type_len = 0;
+        ngx_str_null(&r->headers_out.charset);
+        r->headers_out.override_charset = NULL;
+        r->headers_out.content_type_lowcase = NULL;
+        r->headers_out.content_type_hash = 0;
+        return;
+    }
+
+    slot = ngx_http_xngin_res_slot(r, name);
+    if (slot == NULL) {
+        return;
+    }
+
+    if (name->len == sizeof("etag") - 1) {
         ngx_http_clear_etag(r);
 
-    } else if (name->len == sizeof("last-modified") - 1
-               && ngx_strncasecmp(name->data, (u_char *) "last-modified",
-                                  name->len) == 0)
-    {
+    } else if (name->len == sizeof("last-modified") - 1) {
         ngx_http_clear_last_modified(r);
+    }
+
+    if (ngx_http_xngin_res_slot_generated(name)) {
+        /*
+         * NULL slot → the header filter emits a generated Server/Date.
+         * Leave a suppressed elt in the slot to keep both quiet.  When
+         * the slot already points at a list elt the walk above killed it.
+         */
+        if (*slot == NULL) {
+            dead = ngx_list_push(&r->headers_out.headers);
+            if (dead == NULL) {
+                return;
+            }
+            ngx_memzero(dead, sizeof(ngx_table_elt_t));
+            *slot = dead;
+        }
+
+    } else {
+        *slot = NULL;
     }
 }
 
@@ -149,10 +281,10 @@ static ngx_int_t
 ngx_http_xngin_res_hdr_set_one(ngx_http_request_t *r, ngx_str_t *name,
     ngx_str_t *value)
 {
-    ngx_list_part_t  *part;
-    ngx_table_elt_t  *h, *new;
-    ngx_uint_t        i;
-    u_char           *low;
+    ngx_list_part_t   *part;
+    ngx_table_elt_t   *h, *new;
+    ngx_uint_t         i;
+    u_char            *low;
 
     if (ngx_http_xngin_hdr_sane(name, value) != NGX_OK) {
         ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
@@ -209,6 +341,11 @@ ngx_http_xngin_res_hdr_set_one(ngx_http_request_t *r, ngx_str_t *name,
         if (name->len == sizeof("content-type") - 1) {
             r->headers_out.content_type = nv;
             r->headers_out.content_type_len = nv.len;
+            /* stale upstream charset would be appended to the wire form */
+            ngx_str_null(&r->headers_out.charset);
+            r->headers_out.override_charset = NULL;
+            r->headers_out.content_type_lowcase = NULL;
+            r->headers_out.content_type_hash = 0;
         } else {
             off_t n = ngx_atoof(nv.data, nv.len);
             r->headers_out.content_length_n = (n == NGX_ERROR) ? -1 : n;
@@ -240,6 +377,7 @@ ngx_http_xngin_res_hdr_set_one(ngx_http_request_t *r, ngx_str_t *name,
             ngx_memcpy(h[i].value.data, value->data, value->len);
             h[i].value.len = value->len;
             h[i].hash = 1;
+            ngx_http_xngin_res_slot_set(r, name, &h[i]);
             return NGX_OK;
         }
     }
@@ -270,6 +408,8 @@ ngx_http_xngin_res_hdr_set_one(ngx_http_request_t *r, ngx_str_t *name,
     ngx_memcpy(new->value.data, value->data, value->len);
     new->lowcase_key = low;
     new->next = NULL;
+
+    ngx_http_xngin_res_slot_set(r, name, new);
 
     return NGX_OK;
 }

@@ -534,12 +534,35 @@ ngx_http_xngin_cache_store(ngx_http_request_t *r,
 
     n = ngx_slab_alloc_locked(shpool, size);
 
-    if (n == NULL && !ngx_queue_empty(&sh->queue)) {
-        /* force-evict LRU tail and retry once */
+    while (n == NULL && !ngx_queue_empty(&sh->queue)) {
+        /*
+         * reclaim the oldest expired entry first — the queue is
+         * recency-ordered, not expiry-ordered, so expired entries can
+         * sit behind a live tail; only when nothing is expired does
+         * the live LRU tail go
+         */
         ngx_queue_t                 *q = ngx_queue_last(&sh->queue);
-        ngx_http_xngin_cache_node_t *victim;
+        ngx_http_xngin_cache_node_t *victim = NULL;
+        time_t                       now = ngx_time();
 
-        victim = ngx_queue_data(q, ngx_http_xngin_cache_node_t, queue);
+        for (; q != ngx_queue_sentinel(&sh->queue);
+             q = ngx_queue_prev(q))
+        {
+            ngx_http_xngin_cache_node_t *cand;
+
+            cand = ngx_queue_data(q, ngx_http_xngin_cache_node_t, queue);
+
+            if (cand->expire <= now) {
+                victim = cand;
+                break;
+            }
+        }
+
+        if (victim == NULL) {
+            victim = ngx_queue_data(ngx_queue_last(&sh->queue),
+                                    ngx_http_xngin_cache_node_t, queue);
+        }
+
         ngx_http_xngin_cache_node_free(sh, shpool, victim);
 
         n = ngx_slab_alloc_locked(shpool, size);

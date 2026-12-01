@@ -1437,6 +1437,23 @@ ngx_http_xngin_status_loc(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 }
 
 
+/* access-phase handlers are skipped for subrequests entirely
+   (ngx_http_core_access_phase: r != r->main jumps to the next phase),
+   so this preaccess hook is the only way an xngin location reached
+   through an SSI include / auth_request / internal subrequest gets
+   inspected.  Main requests still flow through the access phase so
+   satisfy-any and stock access modules keep their ordering. */
+static ngx_int_t
+ngx_http_xngin_subrequest_handler(ngx_http_request_t *r)
+{
+    if (r == r->main) {
+        return NGX_DECLINED;
+    }
+
+    return ngx_http_xngin_handler(r);
+}
+
+
 /* ---------- init ---------- */
 
 static ngx_int_t
@@ -1454,6 +1471,13 @@ ngx_http_xngin_init(ngx_conf_t *cf)
     }
 
     *h = ngx_http_xngin_handler;
+
+    h = ngx_array_push(&cmcf->phases[NGX_HTTP_PREACCESS_PHASE].handlers);
+    if (h == NULL) {
+        return NGX_ERROR;
+    }
+
+    *h = ngx_http_xngin_subrequest_handler;
 
     /* the response header/body filters install from the separate
        ngx_http_xngin_filter_module (HTTP_FILTER) postconfiguration —
@@ -1996,6 +2020,11 @@ ngx_http_xngin_body_post(ngx_http_request_t *r)
        back through the request conn handler */
     if (ctx->async || ctx->state == XNAP_ST_DONE) {
         r->write_event_handler = ngx_http_core_run_phases;
+        if (r != r->main) {
+            /* see ngx_http_xngin_resume: a posted conn event alone
+               cannot reach a suspended subrequest */
+            (void) ngx_http_post_request(r, NULL);
+        }
         ngx_post_event(r->connection->write, &ngx_posted_events);
         return;
     }
@@ -2083,6 +2112,14 @@ ngx_http_xngin_resume(ngx_http_request_t *r, ngx_int_t status)
 
     if (ctx->terminal) {
         (void) ngx_http_xngin_terminal(r, ctx);
+
+        /* the subrequest finalize only posts the parent into
+           posted_requests — from this foreign event nothing else
+           drives ngx_http_run_posted_requests, so the parent (and the
+           whole SSI page) would stall until client timeout */
+        if (r != r->main) {
+            ngx_post_event(r->connection->write, &ngx_posted_events);
+        }
         return;
     }
 
@@ -2103,11 +2140,15 @@ ngx_http_xngin_resume(ngx_http_request_t *r, ngx_int_t status)
      * foreign event left auth_request/mirror subrequests parked forever.
      */
     r->write_event_handler = ngx_http_core_run_phases;
+    if (r != r->main) {
+        /* a suspended subrequest is not c->data and has no conn event
+           of its own: park it on the main request's posted_requests
+           so the write event's ngx_http_run_posted_requests picks it
+           up — posting the conn event alone leaves it parked forever */
+        (void) ngx_http_post_request(r, NULL);
+    }
     ngx_post_event(r->connection->write, &ngx_posted_events);
 }
-
-
-/* ---------- variables ---------- */
 
 static ngx_http_xngin_ctx_t *
 ngx_http_xngin_get_ctx(ngx_http_request_t *r, ngx_http_variable_value_t *v)
