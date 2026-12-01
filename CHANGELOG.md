@@ -55,6 +55,11 @@
 - `ja4-fp` Go example agent: JA4/JA4_r recomputed from `ch-raw` via new
   `xngin.ComputeJA4`, surfaced as request/response headers and
   `$xngin_*` variables
+- `fp-skipped` NOTIFY field (STR, comma-joined): names fingerprints
+  that were configured but could not be produced — `ch-raw`, `ja4`,
+  `ja4l`, `quic-tp`, `h2-fp`, `h3-fp` — so agents can distinguish
+  "absent" from "lost" (capture-window overflow or a shadowed TLS
+  msg callback under QUIC openssl-compat)
 - `docs/examples.md`, verdict-field table in `docs/config-reference.md`
 - Optional TLS/mTLS on engine↔agent links: `ssl on` in the agent group
   makes the engine a TLS client — verifies the agent cert against
@@ -122,6 +127,26 @@
 - JA4H digests reuse a per-worker `EVP_MD_CTX` (and a fetched
   `EVP_MD` on OpenSSL 3) instead of three implicit
   `EVP_Digest(EVP_sha256())` allocations per request
+- JA4 is computed only when something can consume it
+  (`xngin_tls_inspect`, a static `xngin_tls_deny`, or a reachable
+  group a ban-ja4 push could target) — an h2-inspect-only conn with
+  no groups/deny skips the byte-parse + hashes; the never-emitted
+  `ja4_raw`/`ja4one_raw` debug strings were dropped entirely
+- The TLS message callback detaches per-conn at client Finished —
+  post-handshake records (NewSessionTicket, KeyUpdate) no longer
+  dispatch through it for the conn's remaining lifetime
+- `quic-tp`/`quic-tps` are recovered via the `SSL_client_hello`
+  accessor on QUIC openssl-compat builds (nginx's per-SSL compat
+  message callback shadows the ctx callback — ch-raw/JA4/JA4L are
+  unrecoverable there and are reported via `fp-skipped` instead)
+- Single-server listeners skip the SNI→vserver validate+hash walk
+  per handshake
+- `$xngin_encode_us`/`$xngin_syscall_us`/`$xngin_agent_rtt_us`/
+  `$xngin_agent_us` only cost their ~7 clock reads per request when
+  at least one is referenced in config (auto-detected at startup)
+- Verdict-cache expiry sweeps the whole LRU queue every 64th call —
+  expired entries parked behind a live tail are reaped periodically
+  instead of only under eviction pressure
 
 ### Fixed
 - `ja4h-raw` honors `xngin_header_include`/`xngin_header_exclude`:
@@ -173,3 +198,11 @@
 - TLS features compiled under `NGX_SSL` alone referenced
   `ngx_http_ssl_module` — the module failed to load on
   stream/mail-SSL-only builds
+- Latent NULL-deref in the <1.29.2-style client_hello_cb fallback:
+  chaining into `ngx_ssl_client_hello_callback` fetched the absent
+  ex_data arg and dereferenced `cb->servername` — the path now returns
+  `SSL_CLIENT_HELLO_SUCCESS` (nginx's SNI still runs via its own
+  tlsext_servername_callback)
+- `res-body` swallow loop now advances `file_pos` for `in_file`
+  buffers — a forwarded chain would have re-emitted the file range
+  from the start

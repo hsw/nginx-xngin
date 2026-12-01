@@ -362,6 +362,55 @@ ngx_http_xngin_build_notify(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
         }
     }
 
+    /* fp-skipped: fingerprints the operator asked for that could not
+       be produced (capture window overflow, CH over the cap, or a
+       shadowed msg cb under QUIC openssl-compat) — lets the agent
+       distinguish "absent" from "lost" */
+    {
+        u_char                     skb[64], *e = skb;
+        ngx_http_xngin_hello_t    *hello = NULL;
+        static const struct {
+            ngx_uint_t  bit;
+            ngx_str_t   name;
+        } skips[] = {
+            { XFP_SKIP_CH,      ngx_string("ch-raw") },
+            { XFP_SKIP_JA4,     ngx_string("ja4") },
+            { XFP_SKIP_JA4L,    ngx_string("ja4l") },
+            { XFP_SKIP_QUIC_TP, ngx_string("quic-tp") },
+        };
+        ngx_uint_t                 i;
+
+#if (NGX_SSL)
+        hello = ngx_http_xngin_tls_hello(r->connection);
+#endif
+        if (hello && hello->tlsfp) {
+            for (i = 0; i < 4; i++) {
+                if (hello->fp_skip & skips[i].bit) {
+                    if (e != skb) {
+                        *e++ = ',';
+                    }
+                    e = ngx_cpymem(e, skips[i].name.data,
+                                   skips[i].name.len);
+                }
+            }
+        }
+        if (ngx_http_xngin_h2fp_skipped(r->connection)) {
+            if (e != skb) {
+                *e++ = ',';
+            }
+            e = ngx_cpymem(e, "h2-fp", 5);
+        }
+        if (ngx_http_xngin_h3fp_skipped(r->connection)) {
+            if (e != skb) {
+                *e++ = ',';
+            }
+            e = ngx_cpymem(e, "h3-fp", 5);
+        }
+        if (e != skb) {
+            ngx_xnap_wbuf_kv_str(wb, "fp-skipped", skb, e - skb);
+        }
+    }
+
     /* JA4H: per-request HTTP fingerprint — computed once per request
        (cached on ctx); the request-level counterpart of the conn-level
        h2/h3 fps */
@@ -739,7 +788,7 @@ ngx_http_xngin_request_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
     chunk_max = conn->max_frame;
     chunk_max = (chunk_max > 64) ? chunk_max - 32 : chunk_max;
 
-    t0 = ngx_http_xngin_now_us();
+    t0 = ngx_http_xngin_t0();
 
     for (cl = in; cl && ctx->body_stream; cl = cl->next) {
         b = cl->buf;
@@ -814,11 +863,15 @@ ngx_http_xngin_request_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
 
 done:
 
-    ctx->enc_us += ngx_http_xngin_now_us() - t0;
+    if (t0) {
+        ctx->enc_us += ngx_http_xngin_now_us() - t0;
+    }
 
-    t0 = ngx_http_xngin_now_us();
+    t0 = ngx_http_xngin_t0();
     ngx_http_xngin_conn_post(conn);
-    ctx->sys_us += ngx_http_xngin_now_us() - t0;
+    if (t0) {
+        ctx->sys_us += ngx_http_xngin_now_us() - t0;
+    }
 
     return ngx_http_xngin_next_body_filter(r, in);
 }
@@ -864,7 +917,7 @@ ngx_http_xngin_dispatch(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
     unsigned                    has_body = 0;
     unsigned                    sent_notify = 0;
 
-    t0 = ngx_http_xngin_now_us();
+    t0 = ngx_http_xngin_t0();
 
     lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
 
@@ -969,16 +1022,20 @@ ngx_http_xngin_dispatch(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
         }
     }
 
-    ctx->enc_us += ngx_http_xngin_now_us() - t0;
+    if (t0) {
+        ctx->enc_us += ngx_http_xngin_now_us() - t0;
+    }
 
     /* NOTIFY + queued BODY frames flush at end of the event pass —
        every dispatch in the batch shares one writev */
-    t1 = ngx_http_xngin_now_us();
+    t1 = ngx_http_xngin_t0();
     ngx_http_xngin_conn_post(conn);
-    ctx->sys_us += ngx_http_xngin_now_us() - t1;
+    if (t1) {
+        ctx->sys_us += ngx_http_xngin_now_us() - t1;
+    }
 
     ctx->state = XNAP_ST_SENT;
-    ctx->sent_at = ngx_http_xngin_now_us();
+    ctx->sent_at = ngx_http_xngin_t0();
 
     return NGX_OK;
 }
@@ -1949,9 +2006,11 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
         return NGX_OK;        /* stale frame for an earlier chain step */
     }
 
-    ctx->agent_rtt = ngx_http_xngin_now_us() - ctx->sent_at;
-    ctx->sys_us += ctx->rx_us;
-    ctx->agent_us = ctx->agent_rtt - ctx->rx_us;
+    if (ctx->sent_at) {
+        ctx->agent_rtt = ngx_http_xngin_now_us() - ctx->sent_at;
+        ctx->sys_us += ctx->rx_us;
+        ctx->agent_us = ctx->agent_rtt - ctx->rx_us;
+    }
 
     ngx_http_xngin_stream_del(c, ctx->stream_id);
     ctx->conn = NULL;

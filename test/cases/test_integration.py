@@ -2941,6 +2941,25 @@ def test_h2fp_priority_cap(stack):
 
 
 @requires_h2
+def test_h2fp_skip_marks_notify(stack):
+    """an h2 conn that overflows the 8KB fp window pre-HEADERS gets
+    fp-skipped=h2-fp on the notify instead of a fingerprint."""
+    s = stack(agents_rules=[ALLOW],
+              srv_extra="xngin_h2_inspect on; http2 on;").start()
+    sock = h2.connect("127.0.0.1", s.listen_port, use_ssl=False)
+    try:
+        flood = [(2 * i + 5, False, 0, 16) for i in range(700)]
+        h2.h2_handshake(sock, H2_SETTINGS, H2_WINDOW, flood,
+                        order=H2_ORDER, scheme="http",
+                        authority="127.0.0.1")
+    finally:
+        sock.close()
+    n = _last_notify(s.agents[0])
+    assert "h2-fp" not in n
+    assert "h2-fp" in (n.get("fp-skipped") or "").split(",")
+
+
+@requires_h2
 def test_h2fp_http1_none(stack):
     """an http/1.1 request on an h2-enabled server carries no h2-fp."""
     s = stack(agents_rules=[ALLOW], ssl=True,

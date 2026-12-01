@@ -1469,6 +1469,51 @@ ngx_http_xngin_init(ngx_conf_t *cf)
         nv->data = v->data;
     }
 
+    /* the ~7 wall-clock reads per inspected request only pay off when
+       a $xngin_*_us timing var is actually referenced — cmcf->variables
+       holds every config-indexed var (xngin_var captures resolve
+       through compile_complex_value → get_variable_index too) */
+    {
+        static const ngx_str_t  tvars[] = {
+            ngx_string("xngin_encode_us"),
+            ngx_string("xngin_syscall_us"),
+            ngx_string("xngin_agent_rtt_us"),
+            ngx_string("xngin_agent_us"),
+        };
+        static const ngx_str_t  jvars[] = {
+            ngx_string("xngin_ja4"),
+            ngx_string("xngin_ja4one"),
+        };
+        ngx_http_xngin_main_conf_t  *mmcf;
+        ngx_uint_t                   i, j;
+
+        mmcf = ngx_http_conf_get_module_main_conf(cf,
+                                                  ngx_http_xngin_module);
+        if (mmcf && cmcf->variables.elts) {
+            v = cmcf->variables.elts;
+            for (i = 0; i < cmcf->variables.nelts; i++) {
+                for (j = 0; j < 4; j++) {
+                    if (v[i].name.len == tvars[j].len
+                        && ngx_memcmp(v[i].name.data, tvars[j].data,
+                                      tvars[j].len) == 0)
+                    {
+                        mmcf->timing = 1;
+                        break;
+                    }
+                }
+                for (j = 0; j < 2; j++) {
+                    if (v[i].name.len == jvars[j].len
+                        && ngx_memcmp(v[i].name.data, jvars[j].data,
+                                      jvars[j].len) == 0)
+                    {
+                        mmcf->ja4_var = 1;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     if (ngx_http_xngin_tls_init(cf) != NGX_OK) {
         return NGX_ERROR;
     }

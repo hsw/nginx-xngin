@@ -180,6 +180,7 @@ v1 is `http-request`:
 | `ja4l`        | STR          | JA4L-style latency/TTL `rtt_us/2_ttl` (e.g. `37_64`). NOTE: the spec times the TCP handshake, which userspace cannot see. RTT is `TCP_INFO.tcpi_rtt` on Linux when `xngin_tcp_inspect` captured the SYN, else ClientHello→client-Finished (≈ one RTT + client Finished computation); TTL is the saved-SYN IP header TTL under `xngin_tcp_inspect`, else the socket receive TTL. Same presence rule as `ja4` |
 | `request-id`  | STR          | engine request id, for log correlation    |
 | `vars`        | KVL          | nginx variables captured via `xngin_var` (e.g. `$ssl_client_s_dn`, GeoIP, userid) |
+| `fp-skipped`  | STR          | comma-joined names of fingerprints that were configured but could not be produced — `ch-raw`, `ja4` (covers `ja4one`), `ja4l`, `quic-tp`, `h2-fp`, `h3-fp`. Causes: a capture window overflow (h2 >8KB, h3 >2KB, CH >64KB), or the ctx-level TLS message callback being shadowed by nginx's per-SSL QUIC openssl-compat callback (then `ch-raw,ja4,ja4l` are listed and `quic-tp` is still captured via the `SSL_client_hello` accessor). Lets agents distinguish "absent" from "lost". |
 | `body-len`    | UINT32       | declared Content-Length when known        |
 | `body-truncated` | TRUE      | present when the body was not — or will not be — captured in full: it exceeded `xngin_body_max`, or no capture ran at all |
 

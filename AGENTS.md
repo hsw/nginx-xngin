@@ -376,3 +376,36 @@ python3 -m pytest test/cases -q
 - `ngx_ssl_cleanup_ctx` is the pool-cleanup for an `ngx_ssl_t` created
   by `ngx_ssl_create` — without it each reload leaks the group's
   OpenSSL heap ctx.
+- QUIC + vanilla OpenSSL <3.5 (`NGX_QUIC_OPENSSL_COMPAT`, defined in
+  `ngx_event_quic.h` — include it under `#if (NGX_QUIC)` or the macro
+  is invisible): nginx installs `ngx_quic_compat_message_callback`
+  per-SSL (`ngx_event_quic_openssl_compat.c`), which SHADOWS our
+  ctx-level `SSL_CTX_set_msg_callback` — and OpenSSL has no msg-cb
+  getter to chain it. ch_raw/JA4/JA4L are unrecoverable there → the
+  hello marks `fp_skip` (emitted as the `fp-skipped` NOTIFY field);
+  `quic-tp`/`quic-tps` ARE still reachable via
+  `SSL_client_hello_get0_ext(s, 0x39, ...)` inside the hello cb.
+- TLS msg cb is detached per-conn at client Finished
+  (`SSL_set_msg_callback(ssl, NULL)`) — the ctx cb stays installed for
+  future conns; only the per-SSL copy drops, so post-handshake records
+  (NST, KeyUpdate) stop dispatching for that conn's lifetime.
+- "Was a variable referenced in config?" → `cmcf->variables` (indexed
+  vars — every `ngx_http_get_variable_index` caller lands there, incl.
+  `ngx_http_compile_complex_value` inside `xngin_var`), NOT
+  `cmcf->variables_keys` (all DEFINED vars). Used at postconfig to
+  gate the ~7 `gettimeofday`s/req on `$xngin_*_us` presence
+  (`mmcf->timing`) and JA4 compute on `$xngin_ja4{,one}` (`ja4_var`).
+- JA4 consumer gate (tls.c): JA4 is computed only when
+  `tctx->tls || ts->deny || ts->groups || mmcf->ja4_var` — the deny
+  term keeps fail-closed intact (`denied` treats absent JA4 as deny
+  only when static rules exist). Groups term covers ban-ja4 pushes
+  (agent sends just the ja4 string; hello must have computed it).
+- Posted-events for agent conns use a module-owned `ngx_event_t`
+  embedded in the conn struct (`post_ev`) — NEVER post `pc.connection
+  ->write`: the posted queue calls `ev->handler` after the nginx
+  connection is freed on close (UAF). `conn_close` must
+  `ngx_delete_posted_event` if `post_ev.posted`.
+- `ngx_queue` expiry sweeps: the verdict-cache queue is recency-
+  ordered (LRU), not expiry-ordered — tail-only early-stop strands
+  expired nodes behind a live tail. Every 64th expire call walks the
+  whole queue (`sweep_ctr`); save `ngx_queue_next` BEFORE freeing.

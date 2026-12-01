@@ -171,18 +171,37 @@ ngx_http_xngin_cache_expire_locked(ngx_http_xngin_cache_shctx_t *sh,
     ngx_slab_pool_t *shpool)
 {
     ngx_http_xngin_cache_node_t *n;
-    ngx_queue_t                 *q;
+    ngx_queue_t                 *q, *qn;
     time_t                       now = ngx_time();
 
+    /* fast path: the LRU tail is the most likely to be expired */
     while (!ngx_queue_empty(&sh->queue)) {
         q = ngx_queue_last(&sh->queue);
         n = ngx_queue_data(q, ngx_http_xngin_cache_node_t, queue);
 
         if (n->expire > now) {
-            return;
+            break;
         }
 
         ngx_http_xngin_cache_node_free(sh, shpool, n);
+    }
+
+    /* but the queue is recency-ordered, not expiry-ordered — an expired
+       node parked behind a live tail survives until eviction pressure.
+       Amortize a full-queue sweep: every 64th call walks all entries */
+    if ((++sh->sweep_ctr & 63) != 0) {
+        return;
+    }
+
+    for (q = ngx_queue_head(&sh->queue); q != ngx_queue_sentinel(&sh->queue);
+         q = qn)
+    {
+        qn = ngx_queue_next(q);
+        n = ngx_queue_data(q, ngx_http_xngin_cache_node_t, queue);
+
+        if (n->expire <= now) {
+            ngx_http_xngin_cache_node_free(sh, shpool, n);
+        }
     }
 }
 

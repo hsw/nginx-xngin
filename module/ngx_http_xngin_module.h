@@ -419,6 +419,11 @@ typedef struct {
     ngx_array_t              *groups;     /* ngx_http_xngin_group_t */
     ngx_shm_zone_t           *cache_zone;
     ngx_shm_zone_t           *ban_zone;
+    unsigned                  timing:1;   /* a $xngin_*_us var is
+                                             configured → measure */
+    unsigned                  ja4_var:1;  /* a $xngin_ja4* var is
+                                             configured → JA4 has a
+                                             consumer on every conn */
 } ngx_http_xngin_main_conf_t;
 
 typedef struct {
@@ -433,19 +438,29 @@ typedef struct {
     uint16_t                  rec_ver;   /* record-layer version of the CH
                                             record (JA4 "Protocol Version") */
     ngx_str_t                 ja4;       /* 36-char JA4 fingerprint */
-    ngx_str_t                 ja4_raw;   /* unhashed JA4_r, debugging */
     ngx_str_t                 ja4one;    /* JA4one: JA4 minus the
                                             "dynamic" extensions
                                             (psk, padding) */
-    ngx_str_t                 ja4one_raw;
     ngx_str_t                 quic_tp;   /* raw QUIC transport params ext */
     ngx_str_t                 quic_tps;  /* ordered param-id list */
     int64_t                   ts_ch_us;  /* ClientHello arrival, µs (JA4L) */
     ngx_str_t                 ja4l;      /* "rtt/2_ttl" from CH→Finished */
+    ngx_uint_t                fp_skip;   /* XFP_SKIP_* — asked-for fps
+                                            that couldn't be produced */
     unsigned                  tlsfp:1;   /* hello was captured for
                                             xngin_tls_inspect */
     unsigned                  h2fp:1;    /* conn wants the h2 recv tee */
 } ngx_http_xngin_hello_t;
+
+/* fp-skipped bits: fingerprints the operator asked for (inspect
+   directive on) that the engine could not produce — emitted as the
+   `fp-skipped` NOTIFY field so the agent can tell "absent" from
+   "skipped" */
+#define XFP_SKIP_CH       0x01   /* ch-raw (and ja4): CH over capture cap,
+                                    or msg cb shadowed (QUIC compat) */
+#define XFP_SKIP_JA4      0x02   /* ja4/ja4one: no ch_raw to parse */
+#define XFP_SKIP_JA4L     0x04   /* ja4l: Finished hook shadowed */
+#define XFP_SKIP_QUIC_TP  0x08   /* quic-tp/quic-tps: CH unavailable */
 
 /* one leg of a sequential group chain: `xngin_group name [params]` */
 typedef struct {
@@ -492,6 +507,8 @@ typedef struct {
     ngx_uint_t                nhit;
     ngx_uint_t                nmiss;
     ngx_uint_t                nentries;
+    ngx_uint_t                sweep_ctr;  /* expire-call count → periodic
+                                             full-queue sweep */
     uintptr_t                 tag;        /* kind marker, verified on
                                              inherited-zone reuse */
 } ngx_http_xngin_cache_shctx_t;
@@ -634,6 +651,8 @@ void        ngx_http_xngin_h2fp_attach(ngx_connection_t *c);
 void        ngx_http_xngin_h2fp_ssl_hook(ngx_connection_t *c);
 ngx_str_t  *ngx_http_xngin_h2fp_get(ngx_connection_t *c);
 ngx_str_t  *ngx_http_xngin_h3fp_get(ngx_connection_t *c);
+ngx_uint_t  ngx_http_xngin_h2fp_skipped(ngx_connection_t *c);
+ngx_uint_t  ngx_http_xngin_h3fp_skipped(ngx_connection_t *c);
 
 /* ---------- fingerprints (ja4h.c / ja4t.c / h2fp.c) ---------- */
 
@@ -700,6 +719,22 @@ ngx_http_xngin_now_us(void)
     struct timeval tv;
     ngx_gettimeofday(&tv);
     return (int64_t) tv.tv_sec * 1000000 + tv.tv_usec;
+}
+
+/* gated variant: the ~7 clock reads per inspected request only pay
+   when a $xngin_*_us var is actually configured (mmcf->timing).
+   Pair "if (t0)" before accumulating; a zero t0 means skip. */
+static ngx_inline int64_t
+ngx_http_xngin_t0(void)
+{
+    ngx_http_xngin_main_conf_t *mmcf;
+
+    mmcf = ngx_http_cycle_get_module_main_conf(ngx_cycle,
+                                               ngx_http_xngin_module);
+    if (mmcf == NULL || !mmcf->timing) {
+        return 0;
+    }
+    return ngx_http_xngin_now_us();
 }
 
 /* pool-alloc + copy into an ngx_str_t; len=0 + NGX_ERROR on OOM —

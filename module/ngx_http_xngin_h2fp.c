@@ -94,6 +94,9 @@ struct ngx_http_xngin_h2fp_s {
     unsigned                  done:1;
     unsigned                  h3_is_control:1;
     unsigned                  trunc:1;  /* h3 HEADERS larger than buf */
+    unsigned                  fp_skip:1;  /* window exceeded → no fp;
+                                             on h3 stream ctxs set on
+                                             the session agg instead */
 
     ngx_str_t                 fp;       /* result */
     ngx_str_t                 ja4t;     /* JA4T from the conn's SYN */
@@ -337,7 +340,15 @@ ngx_http_xngin_h2fp_recv(ngx_connection_t *c, u_char *buf, size_t size)
         ngx_http_xngin_h2fp_feed(c, f);
 
         if (m < (size_t) n && f->state != XFPS_DONE) {
-            f->state = XFPS_BAD;   /* fingerprint window exceeded */
+            /* fingerprint window exceeded → no fp: mark it on the
+               durable ctx (h3 stream ctxs are transient — the agent
+               learns about them through the session agg) */
+            if (f->agg) {
+                f->agg->fp_skip = 1;
+            } else {
+                f->fp_skip = 1;
+            }
+            f->state = XFPS_BAD;
         }
     }
 
@@ -845,6 +856,13 @@ ngx_http_xngin_h2fp_feed(ngx_connection_t *c, ngx_http_xngin_h2fp_t *f)
             f->pos   += 9;
 
             if (f->need > f->cap - f->pos) {
+                /* a single frame bigger than the remaining window →
+                   no fp: same fp-skipped mark as byte overflow */
+                if (f->agg) {
+                    f->agg->fp_skip = 1;
+                } else {
+                    f->fp_skip = 1;
+                }
                 f->state = XFPS_BAD;   /* frame won't fit the window */
                 return;
             }
@@ -1037,6 +1055,12 @@ ngx_http_xngin_h3_stream(ngx_connection_t *c, ngx_http_xngin_h2fp_t *f)
 
             if (f->need > f->cap - f->pos) {
                 if (f->h3_is_control || f->ftype != 0x01) {
+                    /* control SETTINGS / non-HEADERS over the stream
+                       window → no fp; mark the session agg so the
+                       agent gets an fp-skipped, not silence */
+                    if (agg) {
+                        agg->fp_skip = 1;
+                    }
                     f->state = XFPS_BAD;
                     return;
                 }
@@ -1484,5 +1508,40 @@ ngx_http_xngin_h3fp_get(ngx_connection_t *c)
     return &agg->fp;
 #else
     return NULL;
+#endif
+}
+
+
+/* fp was asked for (xngin_h2_inspect on the ctx owner) but the capture
+   window overflowed before it could be produced — the notify should
+   carry an fp-skipped signal rather than silent absence */
+ngx_uint_t
+ngx_http_xngin_h2fp_skipped(ngx_connection_t *c)
+{
+    ngx_http_xngin_h2fp_t *f = ngx_http_xngin_h2fp_find(c);
+    return (f && f->fp_skip) ? 1 : 0;
+}
+
+
+ngx_uint_t
+ngx_http_xngin_h3fp_skipped(ngx_connection_t *c)
+{
+#if (NGX_QUIC)
+    ngx_connection_t       *pc;
+    ngx_http_xngin_h2fp_t  *agg;
+
+    if (c->quic == NULL) {
+        return 0;
+    }
+
+    pc = ((ngx_quic_stream_t *) c->quic)->parent;
+    if (pc == NULL) {
+        return 0;
+    }
+
+    agg = ngx_http_xngin_h2fp_find(pc);
+    return (agg && agg->fp_skip) ? 1 : 0;
+#else
+    return 0;
 #endif
 }

@@ -7,6 +7,9 @@
 
 #include <ngx_event_openssl.h>
 #include <ngx_http_ssl_module.h>
+#if (NGX_QUIC)
+#include <ngx_event_quic.h>
+#endif
 #include <openssl/sha.h>
 #include <openssl/evp.h>
 #include <ctype.h>
@@ -162,10 +165,15 @@ ngx_http_xngin_msg_cb(int write_p, int version, int content_type,
             }
             ngx_http_xngin_ja4l(c, h);
         }
+
+        /* post-handshake messages (NewSessionTicket, KeyUpdate) have
+           nothing for us — drop the per-SSL cb copy so the rest of
+           the conn's lifetime skips this dispatch entirely */
+        SSL_set_msg_callback(ssl, NULL);
         return;
     }
 
-    if (p[0] != SSL3_MT_CLIENT_HELLO || len > XNAP_CH_CAP) {
+    if (p[0] != SSL3_MT_CLIENT_HELLO) {
         return;
     }
 
@@ -190,6 +198,14 @@ ngx_http_xngin_msg_cb(int write_p, int version, int content_type,
     }
 
     if (h->ch_raw.data) {
+        return;
+    }
+
+    if (len > XNAP_CH_CAP) {
+        /* ClientHello over the capture cap: no ch_raw (and no ja4 —
+           it byte-parses ch_raw).  ja4l still works: the Finished
+           hook only needs the timestamp above. */
+        h->fp_skip |= XFP_SKIP_CH | XFP_SKIP_JA4 | XFP_SKIP_QUIC_TP;
         return;
     }
 
@@ -358,7 +374,7 @@ ngx_http_xngin_ja4(SSL *s, ngx_connection_t *c, ngx_http_xngin_hello_t *h)
     u_char              *p;
     u_char              *b_raw = NULL, *e_raw = NULL, *d_raw = NULL;
     u_char              *c_in;
-    size_t               b_len = 0, e_len = 0, d_len = 0, c_len, raw_len;
+    size_t               b_len = 0, e_len = 0, d_len = 0, c_len;
     uint16_t            *ciphers = NULL;
     size_t               cipher_count = 0;
     uint16_t            *extensions = NULL;
@@ -806,30 +822,6 @@ parsed:
         h->ja4.data[h->ja4.len] = '\0';
     }
 
-    /* JA4_r: a_ciphers_extensions + _sigalgs only when sig_algs are
-       present (FoxIO reference behavior — the trailing section is
-       not a fixed empty slot) */
-    raw_len = 10 + 1 + b_len + 1 + e_len + (d_len ? 1 + d_len : 0);
-    h->ja4_raw.data = ngx_pnalloc(c->pool, raw_len + 1);
-    if (h->ja4_raw.data) {
-        p = h->ja4_raw.data;
-        p = ngx_cpymem(p, ja4_a, 10);
-        *p++ = '_';
-        if (b_len) {
-            p = ngx_cpymem(p, b_raw, b_len);
-        }
-        *p++ = '_';
-        if (e_len) {
-            p = ngx_cpymem(p, e_raw, e_len);
-        }
-        if (d_len) {
-            *p++ = '_';
-            p = ngx_cpymem(p, d_raw, d_len);
-        }
-        *p = '\0';
-        h->ja4_raw.len = raw_len;
-    }
-
     /* JA4one_c hashes the filtered extension list alone — sig_algs do
        not join it (unlike JA4_c); empty list is 000000000000 */
     ngx_http_xngin_sha256_hex12(o_raw, o_len, o_hash);
@@ -841,74 +833,28 @@ parsed:
                         - h->ja4one.data;
         h->ja4one.data[h->ja4one.len] = '\0';
     }
-
-    raw_len = 10 + 1 + b_len + 1 + o_len + (d_len ? 1 + d_len : 0);
-    h->ja4one_raw.data = ngx_pnalloc(c->pool, raw_len + 1);
-    if (h->ja4one_raw.data) {
-        p = h->ja4one_raw.data;
-        p = ngx_cpymem(p, ja4one_a, 10);
-        *p++ = '_';
-        if (b_len) {
-            p = ngx_cpymem(p, b_raw, b_len);
-        }
-        *p++ = '_';
-        if (o_len) {
-            p = ngx_cpymem(p, o_raw, o_len);
-        }
-        if (d_len) {
-            *p++ = '_';
-            p = ngx_cpymem(p, d_raw, d_len);
-        }
-        *p = '\0';
-        h->ja4one_raw.len = raw_len;
-    }
 }
 
 
 #if (NGX_QUIC)
 /* QUIC transport parameters live in TLS extension 0x0039 inside the
-   captured ClientHello: extract the raw ext body + ordered param-id
-   list.  Wire params are {varint id, varint len, value} tuples */
+   ClientHello.  Wire params are {varint id, varint len, value} tuples —
+   keep the raw ext body plus the ordered param-id list.  Caller paths:
+   ch_raw byte-walk (normal) and the SSL_client_hello accessor (QUIC
+   openssl-compat, where the per-SSL msg cb is shadowed and ch_raw
+   never fills). */
 static void
-ngx_http_xngin_quic_tp(ngx_connection_t *c, ngx_http_xngin_hello_t *h)
+ngx_http_xngin_quic_tp_parse(ngx_connection_t *c,
+    ngx_http_xngin_hello_t *h, u_char *p, size_t n)
 {
-    u_char   *p, *end, *e;
-    size_t    n, cap;
+    u_char   *e;
+    size_t    cap;
     uint64_t  v;
 
-    if (h->quic_tp.data || h->ch_raw.len < 4 + 2 + 32 + 1) {
+    if (h->quic_tp.data) {
         return;
     }
 
-    p = h->ch_raw.data + 4;
-    end = h->ch_raw.data + h->ch_raw.len;
-
-    p += 2 + 32;                                /* version + random */
-    if (p >= end || p + 1 + p[0] > end) { return; }
-    p += 1 + p[0];                              /* session id */
-    if (p + 2 > end) { return; }
-    n = ((size_t) p[0] << 8) | p[1];
-    if (p + 2 + n + 1 > end) { return; }
-    p += 2 + n + 1 + p[2 + n];                  /* ciphers + comp */
-    if (p + 2 > end) { return; }
-    n = ((size_t) p[0] << 8) | p[1];
-    p += 2;
-    if (p + n > end) { return; }
-    e = p + n;                                  /* extensions range */
-
-    while (p + 4 <= e) {
-        uint16_t  et = ((uint16_t) p[0] << 8) | p[1];
-        n = ((size_t) p[2] << 8) | p[3];
-        p += 4;
-        if (p + n > e) { return; }
-        if (et == 0x0039) {
-            goto found;
-        }
-        p += n;
-    }
-    return;
-
-found:
     h->quic_tp.data = ngx_pnalloc(c->pool, n);
     if (h->quic_tp.data == NULL) {
         return;
@@ -946,6 +892,72 @@ found:
                                        "%uL", id) - h->quic_tps.data;
     }
 }
+
+
+static void
+ngx_http_xngin_quic_tp(ngx_connection_t *c, ngx_http_xngin_hello_t *h)
+{
+    u_char   *p, *end, *e;
+    size_t    n;
+
+    if (h->quic_tp.data || h->ch_raw.len < 4 + 2 + 32 + 1) {
+        return;
+    }
+
+    p = h->ch_raw.data + 4;
+    end = h->ch_raw.data + h->ch_raw.len;
+
+    p += 2 + 32;                                /* version + random */
+    if (p >= end || p + 1 + p[0] > end) { return; }
+    p += 1 + p[0];                              /* session id */
+    if (p + 2 > end) { return; }
+    n = ((size_t) p[0] << 8) | p[1];
+    if (p + 2 + n + 1 > end) { return; }
+    p += 2 + n + 1 + p[2 + n];                  /* ciphers + comp */
+    if (p + 2 > end) { return; }
+    n = ((size_t) p[0] << 8) | p[1];
+    p += 2;
+    if (p + n > end) { return; }
+    e = p + n;                                  /* extensions range */
+
+    while (p + 4 <= e) {
+        uint16_t  et = ((uint16_t) p[0] << 8) | p[1];
+        n = ((size_t) p[2] << 8) | p[3];
+        p += 4;
+        if (p + n > e) { return; }
+        if (et == 0x0039) {
+            ngx_http_xngin_quic_tp_parse(c, h, p, n);
+            return;
+        }
+        p += n;
+    }
+}
+
+
+#if (NGX_QUIC_OPENSSL_COMPAT)
+/* QUIC on OpenSSL without the QUIC API (NGX_QUIC_OPENSSL_COMPAT):
+   nginx installs its own ngx_quic_compat_message_callback per-SSL,
+   shadowing the ctx-level msg cb — and no getter exists to chain it.
+   ch_raw/JA4/JA4L are unrecoverable here (mark them skipped); the TP
+   extension IS still reachable through the SSL_client_hello accessors
+   while the hello cb runs. */
+static void
+ngx_http_xngin_quic_compat_hello(SSL *s, ngx_connection_t *c,
+    ngx_http_xngin_hello_t *h)
+{
+    const unsigned char  *p = NULL;
+    size_t                len = 0;
+
+    h->fp_skip |= XFP_SKIP_CH | XFP_SKIP_JA4 | XFP_SKIP_JA4L;
+
+    if (SSL_client_hello_get0_ext(s, 0x0039, &p, &len) == 1 && p) {
+        ngx_http_xngin_quic_tp_parse(c, h, (u_char *) p, len);
+    } else {
+        h->fp_skip |= XFP_SKIP_QUIC_TP;
+    }
+}
+#endif /* NGX_QUIC_OPENSSL_COMPAT */
+
 #endif /* NGX_QUIC */
 
 
@@ -1048,6 +1060,11 @@ ngx_http_xngin_tls_pick(ngx_connection_t *c, ngx_array_t *servers,
     ngx_str_t                  host;
     ngx_uint_t                 i;
 
+    /* single-server listener: SNI can't change the pick — skip the
+       validate + virtual-name hash/regex walk per handshake */
+    if (servers->nelts <= 1) {
+        return &ts[0];
+    }
     if (sni != NULL && sni->len != 0 && sni->data != NULL) {
         host = *sni;
 
@@ -1133,6 +1150,7 @@ ngx_http_xngin_ssl_servername(ngx_ssl_conn_t *s, int *ad, void *arg)
     ngx_http_xngin_tls_arg_t  *targ = NULL;
     ngx_http_xngin_tls_srv_t  *ts;
     ngx_http_xngin_hello_t    *h = NULL;
+    ngx_http_xngin_main_conf_t *mmcf;
     ngx_str_t                 sni, *sp;
 
     c = ngx_ssl_get_connection(s);
@@ -1141,9 +1159,6 @@ ngx_http_xngin_ssl_servername(ngx_ssl_conn_t *s, int *ad, void *arg)
                                    ngx_ssl_client_hello_arg_index);
 
         h = ngx_http_xngin_hello_new(c, s);
-        if (h != NULL && h->ja4.data == NULL) {
-            ngx_http_xngin_ja4(s, c, h);
-        }
     }
 
     if (targ && c != NULL && c->pool != NULL) {
@@ -1161,11 +1176,31 @@ ngx_http_xngin_ssl_servername(ngx_ssl_conn_t *s, int *ad, void *arg)
         if (h != NULL) {
             h->tlsfp = targ->tls;
             h->h2fp = targ->h2;
-#if (NGX_QUIC)
-            if (c->listening != NULL && c->listening->quic
-                && h->ch_raw.data)
+
+            /* JA4 consumers: tls_inspect emission, the static deny
+               list, a group a ban-ja4 push could target, or a
+               $xngin_ja4{,one} var anywhere in config — skip the
+               byte-parse+hash on conns that have none (e.g. h2-only
+               inspect with no reachable groups) */
+            mmcf = ngx_http_cycle_get_module_main_conf(ngx_cycle,
+                                                       ngx_http_xngin_module);
+            if (h->ja4.data == NULL && h->ch_raw.data
+                && (targ->tls || (ts->deny && ts->deny->nelts)
+                    || (ts->groups && ts->groups->nelts)
+                    || (mmcf && mmcf->ja4_var)))
             {
-                ngx_http_xngin_quic_tp(c, h);
+                ngx_http_xngin_ja4(s, c, h);
+            }
+#if (NGX_QUIC)
+            if (c->listening != NULL && c->listening->quic) {
+                if (h->ch_raw.data) {
+                    ngx_http_xngin_quic_tp(c, h);
+                }
+#if (NGX_QUIC_OPENSSL_COMPAT)
+                else {
+                    ngx_http_xngin_quic_compat_hello(s, c, h);
+                }
+#endif
             }
 #endif
         }
@@ -1193,16 +1228,13 @@ ngx_http_xngin_ch_cb(SSL *s, int *al, void *arg)
     ngx_http_xngin_tls_srv_t *ts;
     ngx_connection_t         *c;
     ngx_http_xngin_hello_t   *h = NULL;
+    ngx_http_xngin_main_conf_t *mmcf;
     ngx_str_t                 sni, *sp = NULL;
 
     c = ngx_ssl_get_connection(s);
 
     if (c != NULL && c->pool != NULL) {
         h = ngx_http_xngin_hello_new(c, s);
-
-        if (h != NULL && h->ja4.data == NULL) {
-            ngx_http_xngin_ja4(s, c, h);
-        }
 
         if (ngx_http_xngin_hello_sni(s, &sni) == NGX_OK) {
             sp = &sni;
@@ -1212,11 +1244,28 @@ ngx_http_xngin_ch_cb(SSL *s, int *al, void *arg)
         if (h != NULL) {
             h->tlsfp = tctx->tls;
             h->h2fp = tctx->h2;
-#if (NGX_QUIC)
-            if (c->listening != NULL && c->listening->quic
-                && h->ch_raw.data)
+
+            /* same consumer gate as the arg path — no byte-parse on
+               conns with no JA4 consumer */
+            mmcf = ngx_http_cycle_get_module_main_conf(ngx_cycle,
+                                                       ngx_http_xngin_module);
+            if (h->ja4.data == NULL && h->ch_raw.data
+                && (tctx->tls || (ts->deny && ts->deny->nelts)
+                    || (ts->groups && ts->groups->nelts)
+                    || (mmcf && mmcf->ja4_var)))
             {
-                ngx_http_xngin_quic_tp(c, h);
+                ngx_http_xngin_ja4(s, c, h);
+            }
+#if (NGX_QUIC)
+            if (c->listening != NULL && c->listening->quic) {
+                if (h->ch_raw.data) {
+                    ngx_http_xngin_quic_tp(c, h);
+                }
+#if (NGX_QUIC_OPENSSL_COMPAT)
+                else {
+                    ngx_http_xngin_quic_compat_hello(s, c, h);
+                }
+#endif
             }
 #endif
         }
@@ -1226,13 +1275,11 @@ ngx_http_xngin_ch_cb(SSL *s, int *al, void *arg)
         }
     }
 
-#if (NGX_XNGIN_TLS_ARG)
-    /* unreachable in practice: the arg path is installed instead;
-       kept for the saved==NULL fallback so nginx's SNI still runs */
-    return ngx_ssl_client_hello_callback(s, al, NULL);
-#else
+    /* nginx's own SNI still runs via the tlsext_servername_callback
+       it installs — chaining into ngx_ssl_client_hello_callback would
+       fetch the (absent) arg slot and NULL-deref cb->servername, which
+       is exactly the case this fallback covers */
     return SSL_CLIENT_HELLO_SUCCESS;
-#endif
 }
 
 
