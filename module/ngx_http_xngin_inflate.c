@@ -250,6 +250,7 @@ ngx_http_xngin_repl_body(ngx_http_xngin_conn_t *c,
     ngx_buf_t                 *nb;
     u_char                    *data;
     size_t                     cap;
+    ngx_int_t                  rc;
 
     lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
     cap = ctx->is_resp ? lcf->res_body_max : lcf->body_max;
@@ -262,7 +263,11 @@ ngx_http_xngin_repl_body(ngx_http_xngin_conn_t *c,
         ngx_str_set(&ctx->error, "repl-too-big");
         if (ctx->is_resp) {
             /* agent-event context: release + finalize like a verdict */
-            (void) ngx_http_xngin_resp_fail(ctx, "repl");
+            rc = ngx_http_xngin_resp_fail(ctx, "repl");
+            if (rc == NGX_ERROR || rc >= NGX_HTTP_SPECIAL_RESPONSE) {
+                ngx_http_finalize_request(r, rc);
+                return NGX_OK;
+            }
             ngx_http_xngin_resp_finish(ctx->parent);
         } else {
             ngx_http_xngin_fail(ctx, "repl");
@@ -292,6 +297,15 @@ ngx_http_xngin_repl_body(ngx_http_xngin_conn_t *c,
     }
 
     if (!(flags & XNAP_FL_BODY_LAST)) {
+        /* xngin_timeout bounds the gap between replacement frames, not
+           the whole streamed body — re-arm per frame so a slow agent
+           isn't judged dead mid-replacement */
+        if (ctx->timer) {
+            if (ctx->timer->timer_set) {
+                ngx_del_timer(ctx->timer);
+            }
+            ngx_add_timer(ctx->timer, lcf->timeout);
+        }
         return NGX_OK;
     }
 

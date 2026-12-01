@@ -81,9 +81,6 @@
 #define XNAP_CONNECT_TIMEOUT        10000
 #define XNAP_DRAIN_TIMEOUT          30000
 
-/* our bit in r->buffered (0x01/0x02/0x04 are SSI/SUB/COPY, 0x10+ lowlevel) */
-#define NGX_HTTP_XNGIN_BUFFERED 0x08
-
 /* verdict cache results */
 #define XNAP_CACHE_DISABLED 0
 #define XNAP_CACHE_MISS     1
@@ -415,6 +412,7 @@ struct ngx_http_xngin_ctx_s {
     unsigned                  resp_hold:1;   /* headers held for verdict */
     unsigned                  resp_pass:1;   /* cap exceeded: passthrough */
     unsigned                  resp_sent:1;   /* output released */
+    unsigned                  resp_counted:1;/* hold's r->main->count ref */
     unsigned                  own_resp:1;    /* module generated this
                                                 response — never inspect */
     ngx_http_xngin_ctx_t     *parent;        /* req ctx, when is_resp */
@@ -597,7 +595,12 @@ ngx_int_t   ngx_http_xngin_advance(ngx_http_request_t *r,
                 ngx_http_xngin_ctx_t *ctx,
                 ngx_http_xngin_loc_conf_t *lcf);
 void        ngx_http_xngin_ctx_abort(ngx_http_xngin_ctx_t *ctx);
+ngx_http_xngin_ctx_t *ngx_http_xngin_ctx_new(ngx_http_request_t *r);
+void        ngx_http_xngin_persist_save(ngx_http_request_t *r,
+                ngx_http_xngin_ctx_t *ctx);
 void        ngx_http_xngin_timeout(ngx_event_t *ev);
+void        ngx_http_xngin_hdr_unset(ngx_http_request_t *r,
+                                           ngx_str_t *name);
 ngx_int_t   ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c,
                 ngx_http_xngin_ctx_t *ctx, uint64_t sid,
                 u_char *payload, size_t len);

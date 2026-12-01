@@ -113,105 +113,105 @@ static ngx_command_t ngx_http_xngin_commands[] = {
       NULL },
 
     { ngx_string("xngin_enable"),
-      NGX_HTTP_LOC_CONF|NGX_CONF_FLAG,
+      NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_FLAG,
       ngx_conf_set_flag_slot,
       NGX_HTTP_LOC_CONF_OFFSET,
       offsetof(ngx_http_xngin_loc_conf_t, enable),
       NULL },
 
     { ngx_string("xngin_group"),
-      NGX_HTTP_LOC_CONF|NGX_CONF_1MORE,
+      NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_1MORE,
       ngx_http_xngin_group_set,
       NGX_HTTP_LOC_CONF_OFFSET,
       0,
       NULL },
 
     { ngx_string("xngin_response_group"),
-      NGX_HTTP_LOC_CONF|NGX_CONF_TAKE1,
+      NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_TAKE1,
       ngx_conf_set_str_slot,
       NGX_HTTP_LOC_CONF_OFFSET,
       offsetof(ngx_http_xngin_loc_conf_t, response_group_name),
       NULL },
 
     { ngx_string("xngin_mode"),
-      NGX_HTTP_LOC_CONF|NGX_CONF_TAKE1,
+      NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_TAKE1,
       ngx_http_xngin_mode,
       NGX_HTTP_LOC_CONF_OFFSET,
       offsetof(ngx_http_xngin_loc_conf_t, mode),
       NULL },
 
     { ngx_string("xngin_timeout"),
-      NGX_HTTP_LOC_CONF|NGX_CONF_TAKE1,
+      NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_TAKE1,
       ngx_conf_set_msec_slot,
       NGX_HTTP_LOC_CONF_OFFSET,
       offsetof(ngx_http_xngin_loc_conf_t, timeout),
       NULL },
 
     { ngx_string("xngin_fail"),
-      NGX_HTTP_LOC_CONF|NGX_CONF_TAKE1,
+      NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_TAKE1,
       ngx_http_xngin_fail_mode,
       NGX_HTTP_LOC_CONF_OFFSET,
       offsetof(ngx_http_xngin_loc_conf_t, fail),
       NULL },
 
     { ngx_string("xngin_body_inspect"),
-      NGX_HTTP_LOC_CONF|NGX_CONF_FLAG,
+      NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_FLAG,
       ngx_conf_set_flag_slot,
       NGX_HTTP_LOC_CONF_OFFSET,
       offsetof(ngx_http_xngin_loc_conf_t, body_inspect),
       NULL },
 
     { ngx_string("xngin_body_max"),
-      NGX_HTTP_LOC_CONF|NGX_CONF_TAKE1,
+      NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_TAKE1,
       ngx_conf_set_size_slot,
       NGX_HTTP_LOC_CONF_OFFSET,
       offsetof(ngx_http_xngin_loc_conf_t, body_max),
       NULL },
 
     { ngx_string("xngin_body_uninspectable"),
-      NGX_HTTP_LOC_CONF|NGX_CONF_TAKE1,
+      NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_TAKE1,
       ngx_http_xngin_body_uninspectable,
       NGX_HTTP_LOC_CONF_OFFSET,
       offsetof(ngx_http_xngin_loc_conf_t, body_uninspect),
       NULL },
 
     { ngx_string("xngin_body_replace"),
-      NGX_HTTP_LOC_CONF|NGX_CONF_FLAG,
+      NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_FLAG,
       ngx_conf_set_flag_slot,
       NGX_HTTP_LOC_CONF_OFFSET,
       offsetof(ngx_http_xngin_loc_conf_t, body_replace),
       NULL },
 
     { ngx_string("xngin_upload_drain"),
-      NGX_HTTP_LOC_CONF|NGX_CONF_FLAG,
+      NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_FLAG,
       ngx_conf_set_flag_slot,
       NGX_HTTP_LOC_CONF_OFFSET,
       offsetof(ngx_http_xngin_loc_conf_t, upload_drain),
       NULL },
 
     { ngx_string("xngin_response"),
-      NGX_HTTP_LOC_CONF|NGX_CONF_FLAG,
+      NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_FLAG,
       ngx_conf_set_flag_slot,
       NGX_HTTP_LOC_CONF_OFFSET,
       offsetof(ngx_http_xngin_loc_conf_t, response),
       NULL },
 
     { ngx_string("xngin_res_body_max"),
-      NGX_HTTP_LOC_CONF|NGX_CONF_TAKE1,
+      NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_TAKE1,
       ngx_conf_set_size_slot,
       NGX_HTTP_LOC_CONF_OFFSET,
       offsetof(ngx_http_xngin_loc_conf_t, res_body_max),
       NULL },
 
     { ngx_string("xngin_res_oversize"),
-      NGX_HTTP_LOC_CONF|NGX_CONF_TAKE1,
+      NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_TAKE1,
       ngx_http_xngin_res_oversize,
       NGX_HTTP_LOC_CONF_OFFSET,
       offsetof(ngx_http_xngin_loc_conf_t, res_oversize),
       NULL },
 
     { ngx_string("xngin_cache_key"),
-      NGX_HTTP_LOC_CONF|NGX_CONF_TAKE1,
+      NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_TAKE1,
       ngx_http_xngin_cache_key_set,
       NGX_HTTP_LOC_CONF_OFFSET,
       0,
@@ -239,35 +239,35 @@ static ngx_command_t ngx_http_xngin_commands[] = {
       NULL },
 
     { ngx_string("xngin_var"),
-      NGX_HTTP_LOC_CONF|NGX_CONF_TAKE2,
+      NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_TAKE2,
       ngx_http_xngin_var_add,
       NGX_HTTP_LOC_CONF_OFFSET,
       0,
       NULL },
 
     { ngx_string("xngin_header_include"),
-      NGX_HTTP_LOC_CONF|NGX_CONF_TAKE1,
+      NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_TAKE1,
       ngx_http_xngin_header_add,
       NGX_HTTP_LOC_CONF_OFFSET,
       offsetof(ngx_http_xngin_loc_conf_t, hdr_include),
       NULL },
 
     { ngx_string("xngin_internal"),
-      NGX_HTTP_LOC_CONF|NGX_CONF_FLAG,
+      NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_FLAG,
       ngx_conf_set_flag_slot,
       NGX_HTTP_LOC_CONF_OFFSET,
       offsetof(ngx_http_xngin_loc_conf_t, internal_req),
       NULL },
 
     { ngx_string("xngin_status"),
-      NGX_HTTP_LOC_CONF|NGX_CONF_NOARGS,
+      NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_NOARGS,
       ngx_http_xngin_status_loc,
       NGX_HTTP_LOC_CONF_OFFSET,
       0,
       NULL },
 
     { ngx_string("xngin_header_exclude"),
-      NGX_HTTP_LOC_CONF|NGX_CONF_TAKE1,
+      NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_TAKE1,
       ngx_http_xngin_header_add,
       NGX_HTTP_LOC_CONF_OFFSET,
       offsetof(ngx_http_xngin_loc_conf_t, hdr_exclude),
@@ -1591,6 +1591,117 @@ ngx_http_xngin_req_cleanup(void *data)
 }
 
 
+/* verdict response mutations that must survive an internal redirect:
+   ngx_http_internal_redirect() zeroes r->ctx, so a hop after the
+   verdict (try_files, error_page) loses the agent's res-hdr ops and
+   res-body.  The payloads themselves live on r->pool already — this
+   node only keeps a findable copy of the pointers. */
+typedef struct {
+    ngx_array_t              *res_hdr_set;
+    ngx_array_t              *res_hdr_unset;
+    ngx_str_t                 res_body;
+    unsigned                  res_body_set:1;
+} ngx_http_xngin_persist_t;
+
+
+static void
+ngx_http_xngin_persist_noop(void *data)
+{
+    /* presence is the point — the handler address IS the marker */
+}
+
+
+static ngx_http_xngin_persist_t *
+ngx_http_xngin_persist_find(ngx_http_request_t *r)
+{
+    ngx_pool_cleanup_t *cln;
+
+    for (cln = r->pool->cleanup; cln; cln = cln->next) {
+        if (cln->handler == ngx_http_xngin_persist_noop) {
+            return cln->data;
+        }
+    }
+    return NULL;
+}
+
+
+void
+ngx_http_xngin_persist_save(ngx_http_request_t *r,
+    ngx_http_xngin_ctx_t *ctx)
+{
+    ngx_pool_cleanup_t       *cln;
+    ngx_http_xngin_persist_t *p;
+
+    p = ngx_http_xngin_persist_find(r);
+
+    if (p == NULL) {
+        p = ngx_pcalloc(r->pool, sizeof(ngx_http_xngin_persist_t));
+        if (p == NULL) {
+            return;
+        }
+        cln = ngx_pool_cleanup_add(r->pool, 0);
+        if (cln == NULL) {
+            return;
+        }
+        cln->handler = ngx_http_xngin_persist_noop;
+        cln->data = p;
+    }
+
+    p->res_hdr_set = ctx->res_hdr_set;
+    p->res_hdr_unset = ctx->res_hdr_unset;
+    p->res_body = ctx->res_body;
+    p->res_body_set = ctx->res_body_set;
+}
+
+
+/* allocate + register the request ctx — shared by the phase handler
+   and the header filter (local `return` answers never reach the
+   handler but their responses are still inspectable) */
+ngx_http_xngin_ctx_t *
+ngx_http_xngin_ctx_new(ngx_http_request_t *r)
+{
+    ngx_http_xngin_ctx_t  *ctx;
+    ngx_http_cleanup_t    *cln;
+
+    ctx = ngx_pcalloc(r->pool, sizeof(ngx_http_xngin_ctx_t));
+    if (ctx == NULL) {
+        return NULL;
+    }
+
+    ctx->r = r;
+
+    ctx->timer = ngx_pcalloc(r->pool, sizeof(ngx_event_t));
+    if (ctx->timer == NULL) {
+        return NULL;
+    }
+    ctx->timer->handler = ngx_http_xngin_timeout;
+    ctx->timer->data = ctx;
+    ctx->timer->log = r->connection->log;
+
+    cln = ngx_http_cleanup_add(r, 0);
+    if (cln == NULL) {
+        return NULL;
+    }
+    cln->handler = ngx_http_xngin_req_cleanup;
+    cln->data = ctx;
+
+    ngx_http_set_ctx(r, ctx, ngx_http_xngin_module);
+
+    {
+        ngx_http_xngin_persist_t *p = ngx_http_xngin_persist_find(r);
+
+        if (p != NULL) {
+            ctx->res_hdr_set = p->res_hdr_set;
+            ctx->res_hdr_unset = p->res_hdr_unset;
+            ctx->res_body = p->res_body;
+            ctx->res_body_set = p->res_body_set;
+        }
+    }
+
+    return ctx;
+}
+
+
 /* ---------- phase handler ---------- */
 
 static ngx_int_t
@@ -1599,7 +1710,6 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
     ngx_http_xngin_loc_conf_t  *lcf;
     ngx_http_xngin_main_conf_t *mmcf;
     ngx_http_xngin_ctx_t       *ctx;
-    ngx_http_cleanup_t         *cln;
     ngx_int_t                   rc;
     ngx_str_t                   key;
     ngx_int_t                   cstatus;
@@ -1610,10 +1720,42 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
         return NGX_DECLINED;
     }
 
-    /* xngin_internal off: skip internal redirects and subrequests
-       (auth_request double-counting a rate limiter, e.g.) */
+    /* xngin_internal off: the REQUEST stays uninspected on internal
+       redirects and subrequests (auth_request double-counting a rate
+       limiter, e.g.) — but response inspection still applies, so a
+       resolved ctx is planted for the header filter to pick up */
     if (!lcf->internal_req && (r->internal || r != r->main)) {
+        if (!lcf->response) {
+            return NGX_DECLINED;
+        }
+
+        ctx = ngx_http_get_module_ctx(r, ngx_http_xngin_module);
+        if (ctx == NULL) {
+            ctx = ngx_http_xngin_ctx_new(r);
+            if (ctx == NULL) {
+                return NGX_HTTP_INTERNAL_SERVER_ERROR;
+            }
+            ctx->state = XNAP_ST_DONE;
+            ctx->status = NGX_DECLINED;
+        }
         return NGX_DECLINED;
+    }
+
+    /* upstream must never see the client's Range while response
+       inspection is on: a 206 window would be inspected alone and
+       content split across allowed windows still reassembles client-
+       side.  The headers_in.range slot survives the elt removal —
+       nginx's own range filter restores the client-facing 206/416
+       semantics on release. */
+    if (lcf->response && r->headers_in.range) {
+        ngx_str_t         range = ngx_string("range");
+        ngx_table_elt_t  *saved = r->headers_in.range;
+
+        ngx_http_xngin_hdr_unset(r, &range);
+        /* the swapped-out elt keeps its bytes in the dead zone past
+           nelts; nothing pushes onto headers_in again, so repointing
+           the slot at it stays valid for the whole request */
+        r->headers_in.range = saved;
     }
 
     ctx = ngx_http_get_module_ctx(r, ngx_http_xngin_module);
@@ -1646,32 +1788,14 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
     }
 
     if (ctx == NULL) {
-        ctx = ngx_pcalloc(r->pool, sizeof(ngx_http_xngin_ctx_t));
+        ctx = ngx_http_xngin_ctx_new(r);
         if (ctx == NULL) {
             return NGX_HTTP_INTERNAL_SERVER_ERROR;
         }
 
-        ctx->r = r;
         ctx->steps = lcf->steps;
         ctx->async = (lcf->mode == XNAP_MODE_ASYNC);
         ctx->cache_status = XNAP_CACHE_BYPASS;
-
-        ctx->timer = ngx_pcalloc(r->pool, sizeof(ngx_event_t));
-        if (ctx->timer == NULL) {
-            return NGX_HTTP_INTERNAL_SERVER_ERROR;
-        }
-        ctx->timer->handler = ngx_http_xngin_timeout;
-        ctx->timer->data = ctx;
-        ctx->timer->log = r->connection->log;
-
-        cln = ngx_http_cleanup_add(r, 0);
-        if (cln == NULL) {
-            return NGX_HTTP_INTERNAL_SERVER_ERROR;
-        }
-        cln->handler = ngx_http_xngin_req_cleanup;
-        cln->data = ctx;
-
-        ngx_http_set_ctx(r, ctx, ngx_http_xngin_module);
     }
 
     /* already dispatched, awaiting verdict (or fire-and-forget) */
@@ -1876,8 +2000,14 @@ ngx_http_xngin_advance(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
 
         ctx->retried = 0;
         ctx->stream_failed = 0;
-        ctx->async = (ngx_http_xngin_step_mode(lcf, ctx)
-                      == XNAP_MODE_ASYNC);
+        /* observe-only under filter_finalize: a filter-triggered
+           special response (e.g. the not_modified filter's 412) maps
+           its error_page hop's NGX_DONE back to NGX_ERROR — the unwind
+           then terminates any request still parked on a verdict.  All
+           steps must run fire-and-forget so the hop completes inline */
+        ctx->async = (r->main->filter_finalize
+                      || ngx_http_xngin_step_mode(lcf, ctx)
+                         == XNAP_MODE_ASYNC);
 
         /* while body_stream the in-flight body read pins the request;
            taking the suspend ref here would leave count>1 when nginx
@@ -1917,10 +2047,14 @@ ngx_http_xngin_advance(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
              * Bound the whole upload+verdict window: a timeout during
              * body_stream flags stream_failed and body_post resolves the
              * request — the body can't be replayed on a fresh conn.
+             * block_reading, not test_reading: test_reading 499s a
+             * half-closed client even under ignore_client_abort (a FIN
+             * can't be told from a close), while a truly dead client
+             * still aborts at upstream init's broken-connection check.
              */
             ngx_add_timer(ctx->timer,
                           ngx_http_xngin_step_timeout(lcf, ctx));
-            r->read_event_handler = ngx_http_test_reading;
+            r->read_event_handler = ngx_http_block_reading;
             return 1;
         }
 
@@ -1998,7 +2132,10 @@ ngx_http_xngin_body_post(ngx_http_request_t *r)
      * phase handler.
      */
     if (ctx->dispatched && !ctx->async && ctx->state == XNAP_ST_SENT) {
-        r->read_event_handler = ngx_http_test_reading;
+        /* block_reading, not test_reading — same reasoning as in
+           advance: the wait must not 499 a half-closed client that
+           upstream (ignore_client_abort) would keep serving */
+        r->read_event_handler = ngx_http_block_reading;
         if (!ctx->counted) {
             r->main->count++;
             ctx->counted = 1;

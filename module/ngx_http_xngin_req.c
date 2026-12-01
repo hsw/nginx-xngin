@@ -9,13 +9,13 @@ static ngx_int_t ngx_http_xngin_chain_next(ngx_http_request_t *r,
 static ngx_int_t ngx_http_xngin_body_in_mem(ngx_http_request_t *r);
 static ngx_int_t ngx_http_xngin_hdr_set(ngx_http_request_t *r,
                 ngx_str_t *name, ngx_str_t *value);
-static void  ngx_http_xngin_hdr_unset(ngx_http_request_t *r,
+void         ngx_http_xngin_hdr_unset(ngx_http_request_t *r,
                 ngx_str_t *name);
 void         ngx_http_xngin_apply_req_body(ngx_http_request_t *r,
                 ngx_http_xngin_ctx_t *ctx);
 
-
 /* ---------- NOTIFY construction ---------- */
+
 
 /* include/exclude gate for one header name (headers_in keys are already
    lowercase; configured names are stored lowercase too) */
@@ -258,10 +258,11 @@ ngx_http_xngin_build_notify(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
                              r->headers_in.host->value.len);
     }
 
-    if (r != r->main) {
-        /* sr->unparsed_uri is the PARENT's request target — emit the
-           subrequest's effective uri (+args) or rules match the outer
-           page instead of the included location */
+    if (r != r->main || r->internal) {
+        /* sr->unparsed_uri is the PARENT's request target, and after
+           any internal redirect (try_files, error_page, index,
+           rewrite...last) unparsed_uri still names hop 0 — emit the
+           effective uri (+args) or rules match the wrong location */
         if (r->args.len) {
             u_char *u = ngx_pnalloc(r->pool,
                                     r->uri.len + 1 + r->args.len);
@@ -703,8 +704,8 @@ ngx_http_xngin_notify_bound(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
         bound += lcf->vars->nelts * 280;
     }
 
-    bound += (r != r->main ? r->uri.len + 1 + r->args.len
-                          : r->unparsed_uri.len)
+    bound += ((r != r->main || r->internal)
+              ? r->uri.len + 1 + r->args.len : r->unparsed_uri.len)
              + r->method_name.len + r->schema.len;
     if (r->headers_in.host) {
         bound += r->headers_in.host->value.len;
@@ -1913,7 +1914,7 @@ ngx_http_xngin_hdr_set(ngx_http_request_t *r, ngx_str_t *name,
 }
 
 
-static void
+void
 ngx_http_xngin_hdr_unset(ngx_http_request_t *r, ngx_str_t *name)
 {
     ngx_list_part_t   *part, *lp, *wp;
@@ -2332,6 +2333,11 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
     }
 
     ctx->action = action;
+
+    /* res-hdr ops / res-body must survive an internal redirect: the
+       hop zeroes r->ctx but a later ctx still owes the client these
+       mutations */
+    ngx_http_xngin_persist_save(r, ctx);
 
     if (ctx->async) {
         /* request already proceeded; store outcome for logging only */
