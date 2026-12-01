@@ -42,3 +42,85 @@ jobs:
           XNGIN_NGINX_BIN: ${{ github.workspace }}/install/sbin/nginx
           XNGIN_MODULE_SO: ${{ github.workspace }}/nginx-1.31.8/objs/ngx_http_xngin_module.so
         run: python3 -m pytest test/cases -q
+
+  # Memory-error job following the nginx development guide,
+  # "Debugging memory issues":
+  # https://nginx.org/en/docs/dev/development_guide.html#debug_memory
+  #   --with-cc-opt='-fsanitize=address -DNGX_DEBUG_PALLOC=1'
+  #   --with-ld-opt=-fsanitize=address
+  # NGX_DEBUG_PALLOC=1 sends every pool allocation to the system
+  # allocator, so ASan sees exact buffer bounds and use-after-free of
+  # pool memory (destroyed request/connection pools).
+  # UBSan is added on top; -fno-sanitize=alignment because nginx core
+  # does unaligned loads/stores by design (HTTP/2 framing).
+  integration-asan:
+    runs-on: ubuntu-latest
+    env:
+      ASAN_LOG_DIR: ${{ github.workspace }}/asan-logs
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with: { python-version: '3.12' }
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libpcre2-dev zlib1g-dev libssl-dev libbrotli-dev
+      - name: build nginx + module (ASan, UBSan, NGX_DEBUG_PALLOC)
+        run: |
+          curl -fsSL https://nginx.org/download/nginx-1.31.8.tar.gz | tar xz
+          cd nginx-1.31.8
+          ./configure --add-dynamic-module=$GITHUB_WORKSPACE/module \
+                      --with-http_ssl_module --with-http_v2_module \
+                      --with-debug \
+                      --with-cc-opt='-fsanitize=address,undefined -fno-sanitize=alignment -DNGX_DEBUG_PALLOC=1 -fno-omit-frame-pointer -g' \
+                      --with-ld-opt='-fsanitize=address,undefined' \
+                      --prefix=$PWD/../install
+          make -j"$(nproc)" && make install
+      - run: pip install pytest brotli
+      - name: integration tests under ASan + UBSan
+        env:
+          XNGIN_NGINX_BIN: ${{ github.workspace }}/install/sbin/nginx
+          XNGIN_MODULE_SO: ${{ github.workspace }}/nginx-1.31.8/objs/ngx_http_xngin_module.so
+          # Reports go to files: nginx redirects worker stderr into each
+          # test's error.log, where a report would not fail the job.
+          # detect_leaks=0: nginx deliberately exits without freeing
+          # its cycle/worker pools, which LeakSanitizer reports as leaks.
+          # detect_odr_violation=0: a dynamic module's generated
+          # *_modules.c defines ngx_module_names/ngx_modules again, which
+          # ASan reports as an ODR violation at load_module time.
+          ASAN_OPTIONS: log_path=${{ env.ASAN_LOG_DIR }}/asan:detect_leaks=0:detect_odr_violation=0:abort_on_error=0
+          # UBSan (gcc's libubsan) initializes on its first report, after
+          # nginx's setproctitle has overwritten /proc/self/environ, so
+          # UBSAN_OPTIONS is never read: reports go to the worker's
+          # stderr = each test's error.log under --basetemp; checked below.
+        run: |
+          mkdir -p "$ASAN_LOG_DIR"
+          python3 -m pytest test/cases -q --basetemp="$ASAN_LOG_DIR/pytest"
+      - name: fail on sanitizer reports
+        if: always()
+        run: |
+          rc=0
+          if ls "$ASAN_LOG_DIR"/asan.* >/dev/null 2>&1; then
+            for f in "$ASAN_LOG_DIR"/asan.*; do echo "== $f"; cat "$f"; done
+            rc=1
+          fi
+          g=0
+          grep -r "runtime error:" "$ASAN_LOG_DIR/pytest" --include=error.log > ubsan.txt || g=$?
+          if [ "$g" -gt 1 ]; then
+            echo "cannot scan $ASAN_LOG_DIR/pytest for UBSan reports"
+            rc=1
+          elif [ "$g" = 0 ]; then
+            echo "== UBSan reports (count, site)"
+            sed -E 's/^[^:]*error\.log://; s#^.*/module/#module/#; s/ 0x[0-9a-f]+//g' ubsan.txt \
+              | sort | uniq -c | sort -rn
+            sed 's#^.*/pytest/##; s#/.*##' ubsan.txt | sort -u > ubsan-tests.txt
+            echo "== tests ($(wc -l < ubsan-tests.txt), first 20)"
+            head -20 ubsan-tests.txt
+            rc=1
+          fi
+          [ "$rc" = 0 ] && echo "no sanitizer reports"
+          exit $rc
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: asan-logs
+          path: ${{ env.ASAN_LOG_DIR }}

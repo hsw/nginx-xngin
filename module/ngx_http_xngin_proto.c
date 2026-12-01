@@ -81,6 +81,11 @@ ngx_xnap_wbuf_u8(ngx_xnap_wbuf_t *wb, u_char b)
 ngx_int_t
 ngx_xnap_wbuf_bytes(ngx_xnap_wbuf_t *wb, const void *p, size_t n)
 {
+    /* empty fields often have data == NULL; memcpy(NULL, 0) is UB */
+    if (n == 0) {
+        return NGX_OK;
+    }
+
     if (ngx_xnap_wbuf_ensure(wb, n) != NGX_OK) {
         return NGX_ERROR;
     }

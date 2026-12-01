@@ -383,7 +383,9 @@ ngx_http_xngin_cache_lookup(ngx_http_request_t *r,
             continue;
         }
 
-        ngx_memcpy(tail, n->data + n->key_len + n->group_len, tail_len);
+        if (tail_len) {
+            ngx_memcpy(tail, n->data + n->key_len + n->group_len, tail_len);
+        }
 
         sh->nhit++;
         ngx_shmtx_unlock(&shpool->mutex);
@@ -578,12 +580,16 @@ fill:
 
     p = n->data + n->key_len + n->group_len;
 
-    ngx_memcpy(p, ctx->reason.data, rlen);
-    p += rlen;
-    ngx_memcpy(p, ctx->deny_body.data, ctx->deny_body.len);
-    p += ctx->deny_body.len;
-    ngx_memcpy(p, ctx->deny_ctype.data, ctlen);
-    p += ctlen;
+    /* empty strings may have data == NULL: skip, memcpy(NULL, 0) is UB */
+    if (rlen) {
+        p = ngx_cpymem(p, ctx->reason.data, rlen);
+    }
+    if (ctx->deny_body.len) {
+        p = ngx_cpymem(p, ctx->deny_body.data, ctx->deny_body.len);
+    }
+    if (ctlen) {
+        p = ngx_cpymem(p, ctx->deny_ctype.data, ctlen);
+    }
 
     /* res-hdr-set blob */
     *p++ = (u_char) ((ctx->res_hdr_set ? ctx->res_hdr_set->nelts : 0)
