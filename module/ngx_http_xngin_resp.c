@@ -1089,6 +1089,7 @@ ngx_http_xngin_resp_notify(ngx_http_request_t *r,
         ngx_http_xngin_hello_t *hello;
 
         hello = ngx_http_xngin_tls_hello(r->connection);
+        ngx_http_xngin_ja4_ensure(r->connection, hello);
         if (hello && hello->ja4.len) {
             ngx_xnap_wbuf_kv_str(wb, "ja4", hello->ja4.data,
                                  hello->ja4.len);

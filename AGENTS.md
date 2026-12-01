@@ -204,6 +204,24 @@ python3 -m pytest test/cases -q
   Remote bench host: ssh akauffman@10.1.1.19 (Alpine, no sudo —
   ~/awslc-tools venv has cmake/ninja, ~/go-sdk, ~/bashpkg/bin/bash,
   lanes at ~/xngin-build-ossl and ~/xngin-build-awslc).
+- `test/bench/bench_fp_compare.py` benches our JA4 vs
+  phuslu/nginx-ssl-fingerprint (nginx+openssl source patches) on
+  identical nginx-1.31.9 + openssl-3.6.2 (in-tree build, both lanes
+  same version; remote lanes under ~/xngin-build-phuslu/install-*).
+  Their ja_data serialize runs UNCONDITIONALLY in nginx's
+  client_hello cb (~+5µs/conn even with `ja3 off; ja4 off` — flags
+  only gate lazy ngx_ssl_ja4 at $http_ssl_ja4 access, ~<10µs).
+  Ours now lazy too: cb keeps only ch_raw capture (~5µs); JA4 is
+  eager ONLY when a hello-time deny can fire (tls_deny or reachable
+  groups), else ngx_http_xngin_ja4_ensure() byte-parses on first
+  read (notify encode, $xngin_ja4*, res-notify). Post-lazy: both
+  impls ≈ +10-15µs/conn total, within noise of each other;
+  byte-identical JA4 strings. Lazy-alloc trap: h lives on the
+  SESSION ssl's app_data — an h3 stream conn's pool dies with the
+  stream, so ensure() resolves c->quic->parent for allocs (same
+  walk as h3fp_get). Note: musl lacks linux/mman.h — ~/linuxhdr +
+  ~/gccwrap/gcc (ABSOLUTE /usr/bin/gcc, never bare `gcc`: wrapper
+  on PATH would self-recurse) inject -I for in-tree openssl builds.
 - A stalled agent reader still absorbs ~290KB on Linux before the
   engine sees EAGAIN (asyncio's 64KB userspace drain + peer rcvbuf +
   the SENDER's unix-socket sk_sndbuf ~220KB — Linux AF_UNIX has a real

@@ -596,7 +596,7 @@ ngx_http_xngin_ja4(SSL *s, ngx_connection_t *c, ngx_http_xngin_hello_t *h)
 parsed:
         ;
 
-    } else {
+    } else if (s != NULL) {
 
         highest_ver = (uint16_t) SSL_client_hello_get0_legacy_version(s);
 
@@ -722,6 +722,10 @@ parsed:
                 }
             }
         }
+    } else {
+        /* lazy path (s == NULL) with no ch_raw — nothing to parse;
+           emit no fingerprint rather than a zero-count bogus one */
+        return;
     }
 
     if (cipher_count > 1) {
@@ -860,6 +864,38 @@ parsed:
                         - h->ja4one.data;
         h->ja4one.data[h->ja4one.len] = '\0';
     }
+}
+
+
+/* lazy JA4: the ClientHello cb only captures ch_raw unless a ban can
+   fire at hello time (deny list / reachable groups) — the byte-parse
+   + hashes run on first consumer read (notify encode, $xngin_ja4*)
+   instead of inside the handshake.  ch_raw-only: the SSL_client_hello
+   accessor fallback is cb-scope and never valid here.
+   h lives on the SESSION ssl's app_data — an h3 request arrives on a
+   stream conn whose pool dies with the stream, so allocs must go to
+   the parent conn's pool. */
+void
+ngx_http_xngin_ja4_ensure(ngx_connection_t *c, ngx_http_xngin_hello_t *h)
+{
+    if (h == NULL || h->ja4.data != NULL || h->ch_raw.data == NULL) {
+        return;
+    }
+
+#if (NGX_QUIC)
+    if (c->quic) {
+        c = ((ngx_quic_stream_t *) c->quic)->parent;
+        if (c == NULL) {
+            return;
+        }
+    }
+#endif
+
+    if (c->pool == NULL) {
+        return;
+    }
+
+    ngx_http_xngin_ja4(NULL, c, h);
 }
 
 
@@ -1177,7 +1213,6 @@ ngx_http_xngin_ssl_servername(ngx_ssl_conn_t *s, int *ad, void *arg)
     ngx_http_xngin_tls_arg_t  *targ = NULL;
     ngx_http_xngin_tls_srv_t  *ts;
     ngx_http_xngin_hello_t    *h = NULL;
-    ngx_http_xngin_main_conf_t *mmcf;
     ngx_str_t                 sni, *sp;
 
     c = ngx_ssl_get_connection(s);
@@ -1204,17 +1239,14 @@ ngx_http_xngin_ssl_servername(ngx_ssl_conn_t *s, int *ad, void *arg)
             h->tlsfp = targ->tls;
             h->h2fp = targ->h2;
 
-            /* JA4 consumers: tls_inspect emission, the static deny
-               list, a group a ban-ja4 push could target, or a
-               $xngin_ja4{,one} var anywhere in config — skip the
-               byte-parse+hash on conns that have none (e.g. h2-only
-               inspect with no reachable groups) */
-            mmcf = ngx_http_cycle_get_module_main_conf(ngx_cycle,
-                                                       ngx_http_xngin_module);
+            /* JA4 stays LAZY unless the deny check below needs it at
+               hello time: a static tls_deny list, or groups that an
+               agent ban-ja4 push could target.  tls_inspect emission
+               and $xngin_ja4* vars compute on first read via
+               ngx_http_xngin_ja4_ensure — off the handshake path. */
             if (h->ja4.data == NULL && h->ch_raw.data
-                && (targ->tls || (ts->deny && ts->deny->nelts)
-                    || (ts->groups && ts->groups->nelts)
-                    || (mmcf && mmcf->ja4_var)))
+                && ((ts->deny && ts->deny->nelts)
+                    || (ts->groups && ts->groups->nelts)))
             {
                 ngx_http_xngin_ja4(s, c, h);
             }
@@ -1255,7 +1287,6 @@ ngx_http_xngin_ch_cb(SSL *s, int *al, void *arg)
     ngx_http_xngin_tls_srv_t *ts;
     ngx_connection_t         *c;
     ngx_http_xngin_hello_t   *h = NULL;
-    ngx_http_xngin_main_conf_t *mmcf;
     ngx_str_t                 sni, *sp = NULL;
 
     c = ngx_ssl_get_connection(s);
@@ -1272,14 +1303,11 @@ ngx_http_xngin_ch_cb(SSL *s, int *al, void *arg)
             h->tlsfp = tctx->tls;
             h->h2fp = tctx->h2;
 
-            /* same consumer gate as the arg path — no byte-parse on
-               conns with no JA4 consumer */
-            mmcf = ngx_http_cycle_get_module_main_conf(ngx_cycle,
-                                                       ngx_http_xngin_module);
+            /* same lazy gate as the arg path — JA4 computed at hello
+               only when the deny check needs it */
             if (h->ja4.data == NULL && h->ch_raw.data
-                && (tctx->tls || (ts->deny && ts->deny->nelts)
-                    || (ts->groups && ts->groups->nelts)
-                    || (mmcf && mmcf->ja4_var)))
+                && ((ts->deny && ts->deny->nelts)
+                    || (ts->groups && ts->groups->nelts)))
             {
                 ngx_http_xngin_ja4(s, c, h);
             }
@@ -1654,6 +1682,13 @@ ngx_http_xngin_hello_t *
 ngx_http_xngin_tls_hello(ngx_connection_t *c)
 {
     return NULL;
+}
+
+
+void
+ngx_http_xngin_ja4_ensure(ngx_connection_t *c, ngx_http_xngin_hello_t *h)
+{
+    /* no TLS capture on this build — nothing to compute */
 }
 
 

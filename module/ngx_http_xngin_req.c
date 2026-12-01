@@ -298,6 +298,7 @@ ngx_http_xngin_build_notify(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
             ngx_http_xngin_hello_t *hello;
 
             hello = ngx_http_xngin_tls_hello(r->connection);
+            ngx_http_xngin_ja4_ensure(r->connection, hello);
             if (hello && hello->tlsfp) {
                 if (hello->ja4.len) {
                     ngx_xnap_wbuf_kv_str(wb, "ja4", hello->ja4.data,
@@ -650,6 +651,7 @@ ngx_http_xngin_notify_bound(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
         bound += 256;   /* tls-version / sni / alpn strings */
 
         hello = ngx_http_xngin_tls_hello(r->connection);
+        ngx_http_xngin_ja4_ensure(r->connection, hello);
         if (hello) {
             bound += hello->ja4.len + hello->ja4one.len + hello->ja4l.len
                      + hello->ch_raw.len

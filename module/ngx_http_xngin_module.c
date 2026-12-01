@@ -1480,10 +1480,6 @@ ngx_http_xngin_init(ngx_conf_t *cf)
             ngx_string("xngin_agent_rtt_us"),
             ngx_string("xngin_agent_us"),
         };
-        static const ngx_str_t  jvars[] = {
-            ngx_string("xngin_ja4"),
-            ngx_string("xngin_ja4one"),
-        };
         ngx_http_xngin_main_conf_t  *mmcf;
         ngx_uint_t                   i, j;
 
@@ -1498,15 +1494,6 @@ ngx_http_xngin_init(ngx_conf_t *cf)
                                       tvars[j].len) == 0)
                     {
                         mmcf->timing = 1;
-                        break;
-                    }
-                }
-                for (j = 0; j < 2; j++) {
-                    if (v[i].name.len == jvars[j].len
-                        && ngx_memcmp(v[i].name.data, jvars[j].data,
-                                      jvars[j].len) == 0)
-                    {
-                        mmcf->ja4_var = 1;
                         break;
                     }
                 }
@@ -2295,6 +2282,7 @@ ngx_http_xngin_var_ja4(ngx_http_request_t *r,
     ngx_http_xngin_hello_t *hello;
 
     hello = ngx_http_xngin_tls_hello(r->connection);
+    ngx_http_xngin_ja4_ensure(r->connection, hello);
     if (hello == NULL || !hello->tlsfp || hello->ja4.len == 0) {
         v->not_found = 1;
         return NGX_OK;
@@ -2316,6 +2304,7 @@ ngx_http_xngin_var_ja4one(ngx_http_request_t *r,
     ngx_http_xngin_hello_t *hello;
 
     hello = ngx_http_xngin_tls_hello(r->connection);
+    ngx_http_xngin_ja4_ensure(r->connection, hello);
     if (hello == NULL || !hello->tlsfp || hello->ja4one.len == 0) {
         v->not_found = 1;
         return NGX_OK;

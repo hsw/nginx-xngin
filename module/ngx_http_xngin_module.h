@@ -421,9 +421,6 @@ typedef struct {
     ngx_shm_zone_t           *ban_zone;
     unsigned                  timing:1;   /* a $xngin_*_us var is
                                              configured → measure */
-    unsigned                  ja4_var:1;  /* a $xngin_ja4* var is
-                                             configured → JA4 has a
-                                             consumer on every conn */
 } ngx_http_xngin_main_conf_t;
 
 typedef struct {
@@ -643,6 +640,8 @@ void        ngx_http_xngin_resp_abort(ngx_http_xngin_ctx_t *ctx);
 
 ngx_int_t   ngx_http_xngin_tls_init(ngx_conf_t *cf);
 ngx_http_xngin_hello_t *ngx_http_xngin_tls_hello(ngx_connection_t *c);
+void        ngx_http_xngin_ja4_ensure(ngx_connection_t *c,
+                ngx_http_xngin_hello_t *h);
 
 /* ---------- h2/h3 fingerprint ---------- */
 
