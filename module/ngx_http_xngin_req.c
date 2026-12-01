@@ -123,11 +123,19 @@ ngx_http_xngin_emit_headers(ngx_xnap_wbuf_t *wb, const char *kvl_name,
             continue;
         }
 
+        /* lowcase_key is not set on headers_out entries nginx creates
+           itself (ETag, WWW-Authenticate, ...): lower-case key in place */
         if (ngx_xnap_wbuf_varint(wb, h[i].key.len) != NGX_OK
-            || ngx_xnap_wbuf_bytes(wb,
-                    h[i].lowcase_key ? h[i].lowcase_key : h[i].key.data,
-                    h[i].key.len) != NGX_OK
-            || ngx_xnap_wbuf_u8(wb, XNAP_VT_STR) != NGX_OK
+            || ngx_xnap_wbuf_bytes(wb, h[i].key.data, h[i].key.len)
+               != NGX_OK)
+        {
+            return NGX_ERROR;
+        }
+
+        ngx_strlow(wb->pos - h[i].key.len, wb->pos - h[i].key.len,
+                   h[i].key.len);
+
+        if (ngx_xnap_wbuf_u8(wb, XNAP_VT_STR) != NGX_OK
             || ngx_xnap_wbuf_varint(wb, h[i].value.len) != NGX_OK
             || ngx_xnap_wbuf_bytes(wb, h[i].value.data, h[i].value.len)
                != NGX_OK)
