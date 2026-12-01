@@ -42,3 +42,63 @@ jobs:
           XNGIN_NGINX_BIN: ${{ github.workspace }}/install/sbin/nginx
           XNGIN_MODULE_SO: ${{ github.workspace }}/nginx-1.31.8/objs/ngx_http_xngin_module.so
         run: python3 -m pytest test/cases -q
+
+  # Memory-error job following the nginx development guide,
+  # "Debugging memory issues":
+  # https://nginx.org/en/docs/dev/development_guide.html#debug_memory
+  #   --with-cc-opt='-fsanitize=address -DNGX_DEBUG_PALLOC=1'
+  #   --with-ld-opt=-fsanitize=address
+  # NGX_DEBUG_PALLOC=1 sends every pool allocation to the system
+  # allocator, so ASan sees exact buffer bounds and use-after-free of
+  # pool memory (destroyed request/connection pools).
+  integration-asan:
+    runs-on: ubuntu-latest
+    env:
+      ASAN_LOG_DIR: ${{ github.workspace }}/asan-logs
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with: { python-version: '3.12' }
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libpcre2-dev zlib1g-dev libssl-dev libbrotli-dev
+      - name: build nginx + module (ASan, NGX_DEBUG_PALLOC)
+        run: |
+          curl -fsSL https://nginx.org/download/nginx-1.31.8.tar.gz | tar xz
+          cd nginx-1.31.8
+          ./configure --add-dynamic-module=$GITHUB_WORKSPACE/module \
+                      --with-http_ssl_module --with-http_v2_module \
+                      --with-debug \
+                      --with-cc-opt='-fsanitize=address -DNGX_DEBUG_PALLOC=1 -fno-omit-frame-pointer -g' \
+                      --with-ld-opt=-fsanitize=address \
+                      --prefix=$PWD/../install
+          make -j"$(nproc)" && make install
+      - run: pip install pytest brotli
+      - name: integration tests under ASan
+        env:
+          XNGIN_NGINX_BIN: ${{ github.workspace }}/install/sbin/nginx
+          XNGIN_MODULE_SO: ${{ github.workspace }}/nginx-1.31.8/objs/ngx_http_xngin_module.so
+          # Reports go to files: nginx redirects worker stderr into each
+          # test's error.log, where a report would not fail the job.
+          # detect_leaks=0: nginx deliberately exits without freeing
+          # its cycle/worker pools, which LeakSanitizer reports as leaks.
+          # detect_odr_violation=0: a dynamic module's generated
+          # *_modules.c defines ngx_module_names/ngx_modules again, which
+          # ASan reports as an ODR violation at load_module time.
+          ASAN_OPTIONS: log_path=${{ github.workspace }}/asan-logs/asan:detect_leaks=0:detect_odr_violation=0:abort_on_error=0
+        run: |
+          mkdir -p "$ASAN_LOG_DIR"
+          python3 -m pytest test/cases -q
+      - name: fail on AddressSanitizer reports
+        if: always()
+        run: |
+          if ls "$ASAN_LOG_DIR"/asan.* >/dev/null 2>&1; then
+            for f in "$ASAN_LOG_DIR"/asan.*; do echo "== $f"; cat "$f"; done
+            exit 1
+          fi
+          echo "no AddressSanitizer reports"
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: asan-logs
+          path: asan-logs/
