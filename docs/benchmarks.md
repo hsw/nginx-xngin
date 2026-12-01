@@ -192,6 +192,69 @@ Reading the deltas:
   WINDOW_UPDATE + PRIORITY + first HEADERS) then restores `c->recv`;
   h1 bytes hit the early-BAD path immediately.
 
+## Standalone `ssl-fingerprint` module vs phuslu/nginx-ssl-fingerprint
+
+`test/bench/bench_fp_compare.py` compares three lanes on identical
+nginx-1.31.9 + openssl-3.6.2 (both in-tree builds, same versions,
+on a remote Alpine Linux host):
+
+- **vanilla** — unpatched binary, control lane: defines what "zero
+  fingerprint cost" looks like in this measurement
+- **phuslu** — nginx+openssl source-patched build
+- **standalone** — the same vanilla binary plus our
+  `ngx_http_ssl_fingerprint_module.so` via `load_module`
+
+Each lane serves two ports: **off** (`ja4 off`, fixed body — a plain
+handshake) and **on** (`return 200 "$http_ssl_ja4"` — forces CH capture,
+lazy JA4 parse, SHA256, emit per connection). The on−off delta isolates
+the fingerprinting cost.
+
+**Sequential mode** (single connection at a time, wall-clock handshake
+µs + worker CPU/conn from `/proc/<wpid>/stat`) has a ~±50µs noise floor
+from scheduling jitter — useful only for detecting gross regressions.
+All lanes, including the control, sat inside it (deltas ±75µs, handshake
+wall deltas ≤2µs).
+
+**Stress mode** (48 threads, 15s blasts, worker pinned ~97.5% CPU) is
+the honest signal: saturated CPU means every extra µs of per-connection
+work directly subtracts throughput. Two runs:
+
+| lane | run 1 on−off | run 2 on−off |
+|---|---|---|
+| vanilla (control) | −6µs, +7c/s | +7µs, −7c/s |
+| phuslu | **+26µs, −26c/s** | **+15µs, −16c/s** |
+| standalone | +3µs, −3c/s | +17µs, −19c/s |
+
+(Absolute scale: ~1020 c/s saturated, ~950µs CPU/conn per full
+handshake+request; p50 wall latency ~45ms is pure queueing — 48
+in-flight conns ÷ throughput — identical on every port.)
+
+Reading it:
+
+- **Both implementations cost ~1–2% under saturation** (~10–20µs of the
+  ~950µs handshake CPU) — equal-or-lower for the standalone module, and
+  never visible as latency (`dhs` ≈ 0), only as CPU burn.
+- The structural difference is where the cost sits: phuslu's OpenSSL
+  patch serializes `fp_ja_data` inside the client_hello callback on
+  **every** handshake — even with `ja3 off; ja4 off` (the flags only
+  gate the lazy string compute at variable access). Ours pays only a
+  ~5µs raw-hello memcpy at handshake time; everything else is deferred
+  to first variable read, so `ja4 off` is ~free.
+- `test/bench/fp_parity.py` verifies the outputs, not just the cost:
+  6/6 byte-identical JA4/`greased`/h2-fingerprint strings vs the phuslu
+  lane across pyssl t13/t12, s_client, curl h1+h2, and a GREASE-led
+  ClientHello (`grease_tls12.py`, a pure-Python TLS 1.2 client — Go and
+  pyssl refuse to emit arbitrary codepoints, and wire-level injection
+  desyncs the TLS 1.3 transcript).
+
+```sh
+python3 test/bench/bench_fp_compare.py \
+    --nginx vanilla=<nginx>,phuslu=<nginx>,standalone=<nginx> \
+    --fp-so <ngx_http_ssl_fingerprint_module.so> [--stress 15]
+python3 test/bench/fp_parity.py \
+    --nginx phuslu=<nginx>,standalone=<nginx> --fp-so <module.so>
+```
+
 ## Caveats
 
 - Loopback only — a remote agent adds real network RTT on top.

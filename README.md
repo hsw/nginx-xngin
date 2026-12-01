@@ -93,6 +93,7 @@ zero-dependency codec.
 |---|---|
 | `SPEC.md` | XNAP wire protocol (v1) |
 | `module/` | the nginx module (C) |
+| `ssl-fingerprint/` | standalone patch-free JA4/h2 fingerprint module pair — phuslu/nginx-ssl-fingerprint parity without source patches |
 | `agents/go/` | `xngin-go` SDK + **edge-guard** (IP ACL + rate limit) and **ja4-fp** (JA4 fingerprint → headers + vars) agents |
 | `agents/rust/` | `xngin-rs` SDK + **mini-waf** (regex rules + anomaly score) and **crs-waf** (OWASP CRS via `zentinel-modsec`, per-vhost rulesets) agents |
 | `test/` | pytest harness, scriptable stub agent (3rd impl), conformance vectors, benches, fuzz targets |
@@ -130,6 +131,44 @@ http {
 ```
 
 See `AGENTS.md` for build/test commands and `docs/` for details.
+
+## Standalone TLS fingerprinting (`ssl-fingerprint/`)
+
+A self-contained, **patch-free** alternative to
+[phuslu/nginx-ssl-fingerprint](https://github.com/phuslu/nginx-ssl-fingerprint)
+for anyone who only wants JA4 / HTTP2 fingerprints as nginx variables:
+no nginx or OpenSSL source patches, no agent machinery — loads into a
+stock nginx binary with `load_module`.
+
+- `$http_ssl_ja4`, `$http_ssl_greased`, `$http2_fingerprint` (Akamai
+  `settings|window_update|priorities|pseudo_header_order`) behind a
+  `ja4` directive; stream flavor provides `$stream_ssl_ja4` and
+  `$stream_ssl_greased`
+- Feature parity with phuslu's build **except JA3**; output verified
+  byte-identical across TLS 1.2/1.3, h1/h2, and GREASE ClientHellos by
+  `test/bench/fp_parity.py` (6/6 matches)
+- Same-or-lower CPU cost under saturation (~1–2% of handshake CPU):
+  phuslu's patch serializes fingerprint data on every handshake even
+  when disabled — this module defers everything but a single memcpy to
+  the first variable read, so `ja4 off` is ~free. Numbers and
+  methodology in `docs/benchmarks.md`
+
+```sh
+# build against nginx source (stock ./configure args plus:)
+./configure --add-dynamic-module=$PWD/ssl-fingerprint \
+            --with-http_ssl_module --with-http_v2_module && make modules
+# add --with-stream --with-stream_ssl_module for the stream .so
+
+load_module objs/ngx_http_ssl_fingerprint_module.so;
+http {
+    server {
+        listen 443 ssl;
+        http2 on;
+        ja4 on;
+        location / { return 200 "$http_ssl_ja4 $http2_fingerprint\n"; }
+    }
+}
+```
 
 ## License
 
