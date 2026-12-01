@@ -1,0 +1,46 @@
+"""RP-12 residual: 412 whose error_page target holds the response.
+
+A precondition failure on a static file (If-Unmodified-Since older
+than the mtime) makes not_modified finalize the request with 412; error_page sends it
+to a location with xngin_response on. The agent sees the response
+NOTIFY and allows it, but the client gets 0 bytes and the connection
+closes (access log: 412). Same without xngin on the target: 412 with
+the custom page. Fixed: 412 with the custom page. Pre-existing (also
+at 57114cc).
+"""
+
+from resp_path_util import raw_exchange, rules, xloc
+
+IUS = "Mon, 01 Jan 2001 00:00:00 GMT"
+
+
+def _run(stack, tmp_path, target_xngin):
+    www = tmp_path / "www" / "p"
+    www.mkdir(parents=True)
+    (www / "f").write_bytes(b"ORIGIN\n")
+    (tmp_path / "www" / "e412.html").write_bytes(b"CUSTOM-412\n")
+    # static target (stock nginx cannot serve a 412 error_page through
+    # proxy_pass); etag off keeps RP-1 (#8) out of the picture
+    target = f"alias {tmp_path}/www/e412.html; etag off;"
+    # source: plain static file (no xngin; etag off keeps it simple)
+    blocks = (f"location /p/ {{ root {tmp_path}/www; etag off; "
+              f"error_page 412 /e412; }}\n"
+              + (xloc("= /e412", target) if target_xngin
+                 else f"location = /e412 {{ {target} }}\n"))
+    s = stack(agents_rules=[rules()], loc_blocks=blocks).start()
+    buf, _, _ = raw_exchange(
+        s.listen_port,
+        (f"GET /p/f HTTP/1.1\r\nHost: example.test\r\n"
+         f"If-Unmodified-Since: {IUS}\r\nConnection: close\r\n\r\n").encode())
+    return buf
+
+
+def test_412_error_page_control(stack, tmp_path):
+    buf = _run(stack, tmp_path, target_xngin=False)
+    assert buf.startswith(b"HTTP/1.1 412") and b"CUSTOM-412" in buf
+
+
+def test_412_error_page_target_under_xngin_response(stack, tmp_path):
+    buf = _run(stack, tmp_path, target_xngin=True)
+    assert buf.startswith(b"HTTP/1.1 412"), buf[:80]
+    assert b"CUSTOM-412" in buf
