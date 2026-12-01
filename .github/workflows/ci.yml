@@ -52,7 +52,9 @@ jobs:
   # allocator, so ASan sees exact buffer bounds and use-after-free of
   # pool memory (destroyed request/connection pools).
   # UBSan is added on top; -fno-sanitize=alignment because nginx core
-  # does unaligned loads/stores by design (HTTP/2 framing).
+  # does unaligned loads/stores by design (HTTP/2 framing), and
+  # -fno-sanitize=nonnull-attribute because core also does
+  # memcpy(dst, NULL, 0) for empty strings (e.g. proxy vars.uri).
   integration-asan:
     runs-on: ubuntu-latest
     env:
@@ -71,7 +73,7 @@ jobs:
           ./configure --add-dynamic-module=$GITHUB_WORKSPACE/module \
                       --with-http_ssl_module --with-http_v2_module \
                       --with-debug \
-                      --with-cc-opt='-fsanitize=address,undefined -fno-sanitize=alignment -DNGX_DEBUG_PALLOC=1 -fno-omit-frame-pointer -g' \
+                      --with-cc-opt='-fsanitize=address,undefined -fno-sanitize=alignment -fno-sanitize=nonnull-attribute -DNGX_DEBUG_PALLOC=1 -fno-omit-frame-pointer -g' \
                       --with-ld-opt='-fsanitize=address,undefined' \
                       --prefix=$PWD/../install
           make -j"$(nproc)" && make install
