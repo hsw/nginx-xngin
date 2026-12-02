@@ -1244,6 +1244,20 @@ ngx_http_xngin_step_mode(ngx_http_xngin_loc_conf_t *lcf,
 
 /* ---------- timeout / failure ---------- */
 
+/* the request left the location that dispatched ctx (error_page or
+   another internal redirect).  Comparing steps alone misses a target
+   that shares the steps array (same location, or a server-level
+   xngin_group every location inherits); the redirect also zeroed
+   r->ctx, so r's module ctx is now the target's own (or NULL) and a
+   late event for ctx must not resolve it. */
+static ngx_inline ngx_uint_t
+ngx_http_xngin_ctx_moved(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
+    ngx_http_xngin_loc_conf_t *lcf)
+{
+    return lcf->steps != ctx->steps
+           || ngx_http_get_module_ctx(r, ngx_http_xngin_module) != ctx;
+}
+
 void
 ngx_http_xngin_timeout(ngx_event_t *ev)
 {
@@ -1278,7 +1292,7 @@ ngx_http_xngin_timeout(ngx_event_t *ev)
     }
 
     lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
-    if (lcf->steps != ctx->steps) {
+    if (ngx_http_xngin_ctx_moved(r, ctx, lcf)) {
         /* error_page/internal redirect already moved the request off
            its xngin location — it is no longer ours to resolve */
         return;
@@ -1338,7 +1352,7 @@ ngx_http_xngin_ctx_conn_failed(ngx_http_xngin_conn_t *c,
         ngx_http_xngin_loc_conf_t *lcf;
 
         lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
-        if (lcf->steps != ctx->steps) {
+        if (ngx_http_xngin_ctx_moved(r, ctx, lcf)) {
             /* request moved off its xngin location (error_page) —
                resolving it now would re-enter foreign phases */
             return;
@@ -1377,7 +1391,7 @@ ngx_http_xngin_fail(ngx_http_xngin_ctx_t *ctx, const char *err)
         return;
     }
 
-    if (lcf->steps != ctx->steps) {
+    if (ngx_http_xngin_ctx_moved(r, ctx, lcf)) {
         /* request moved off its xngin location (error_page/internal
            redirect) — resolving it would re-enter foreign phases */
         return;
@@ -1426,7 +1440,7 @@ ngx_http_xngin_req_repl_done(ngx_http_xngin_ctx_t *ctx)
     ctx->req_body_set = 1;
 
     lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
-    if (lcf->steps != ctx->steps) {
+    if (ngx_http_xngin_ctx_moved(r, ctx, lcf)) {
         /* request left its xngin location — drop the replacement */
         return;
     }
@@ -2226,7 +2240,7 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
     }
 
     lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
-    if (lcf->steps != ctx->steps) {
+    if (ngx_http_xngin_ctx_moved(r, ctx, lcf)) {
         /* error_page/internal redirect moved the request off the
            location that dispatched this step — the verdict is stale */
         ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,

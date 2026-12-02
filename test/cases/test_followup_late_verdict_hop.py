@@ -132,3 +132,64 @@ def test_late_verdict_after_body_error_uri_hop(stack):
     """H-4 / RP-2, URI error_page target. After the fix: no worker
     crash, both clients get the /fallback body (status stays 400/413)."""
     _run(stack, "/fallback")
+
+
+# The error_page target is itself inspected and shares the dispatching
+# location's steps (same location, or a server-level xngin_group that
+# every location inherits).  The original stream's late allow must not
+# resolve the target's own pending inspection: the target's deny wins.
+
+SHARED_STEPS_RULES = {
+    "default": {"action": "allow"},
+    "rules": [{"match": {"uri_contains": "/fb"},
+               "verdict": {"action": "deny", "status": 403},
+               "behavior": {"delay_ms": 1500}},
+              {"match": {"uri_contains": "/u/"},
+               "verdict": {"action": "allow"},
+               "behavior": {"early": True,
+                            "delay_ms": AGENT_DELAY_MS}}]}
+
+
+def _run_shared_steps(stack, loc, srv_extra, target, req):
+    be = SlowBackend()
+    try:
+        loc = loc.format(port=be.port)
+        s = stack(agents_rules=[SHARED_STEPS_RULES], loc_blocks=loc,
+                  srv_extra=srv_extra).start()
+        st, _, _ = s.request(target)
+        assert st == 403, f"control: {target} requested directly got {st}"
+        out = {}
+        _send(s.listen_port, req, out, "hop")
+        got = out.get("hop", b"")
+        assert b"fallback\n" not in got, (
+            f"late verdict of the original request resolved the hop "
+            f"target: {got[:80]!r}")
+        assert b" 403 " in got.split(b"\r\n")[0], got[:80]
+    finally:
+        be.close()
+
+
+def test_late_verdict_hop_target_server_level_group(stack):
+    """Server-level xngin_group: /v/fb inherits the same steps as /u/.
+    After a 413 hop the original stream's late allow (0.4 s) must be
+    dropped; /v/fb gets its own verdict (deny 403 at 1.5 s), the same
+    answer as when /v/fb is requested directly."""
+    loc = ("location /u/ {{ xngin_enable on; xngin_timeout 3s; "
+           "xngin_fail close; xngin_body_inspect on; "
+           "client_max_body_size 16; error_page 400 413 /v/fb; "
+           "proxy_pass http://backend; }}\n"
+           "location /v/ {{ xngin_enable on; xngin_timeout 3s; "
+           "xngin_fail close; proxy_pass http://127.0.0.1:{port}; }}\n")
+    _run_shared_steps(stack, loc, "xngin_group waf;", "/v/fb", BIG_CHUNK)
+
+
+def test_late_verdict_hop_target_same_location(stack):
+    """error_page target /u/fb lives in the same xngin location as the
+    failed request.  After a 400 hop the original stream's late allow
+    must be dropped; /u/fb gets its own verdict (deny 403), the same
+    answer as when /u/fb is requested directly."""
+    loc = ("location /u/ {{ xngin_enable on; xngin_group waf; "
+           "xngin_timeout 3s; xngin_fail close; xngin_body_inspect on; "
+           "client_max_body_size 16; error_page 400 413 /u/fb; "
+           "proxy_pass http://127.0.0.1:{port}; }}\n")
+    _run_shared_steps(stack, loc, "", "/u/fb", BAD_CHUNK)
