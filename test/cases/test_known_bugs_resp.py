@@ -102,9 +102,6 @@ def _ranged(c, req):
         DOC[a:b + 1], reason="Partial Content"))
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "internal-off-range: expected no secret from 206 windows; "
-    "actual the xngin_internal off hop forwards Range upstream"))
 def test_internal_off_hop_range_windows_do_not_bypass(stack, raw_backend):
     """try_files hop into an `xngin_internal off` location that keeps
     response inspection: two 206 windows must not reassemble a body the

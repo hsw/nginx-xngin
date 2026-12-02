@@ -57,12 +57,45 @@ ngx_http_xngin_hdr_pass(ngx_http_xngin_loc_conf_t *lcf, ngx_str_t *key)
 }
 
 
+/* response NOTIFY "headers": the agent needs content-type,
+   content-encoding and content-length to classify and decode the body,
+   so the request-side include/exclude lists never drop them */
+static ngx_str_t  ngx_http_xngin_resp_keep[] = {
+    ngx_string("content-type"),
+    ngx_string("content-encoding"),
+    ngx_string("content-length"),
+};
+
+
+static unsigned
+ngx_http_xngin_hdr_keep(ngx_http_xngin_loc_conf_t *lcf, ngx_str_t *key,
+    unsigned resp)
+{
+    ngx_uint_t  i;
+
+    for (i = 0; resp && i < sizeof(ngx_http_xngin_resp_keep)
+                            / sizeof(ngx_str_t); i++)
+    {
+        if (key->len == ngx_http_xngin_resp_keep[i].len
+            && ngx_strncasecmp(key->data, ngx_http_xngin_resp_keep[i].data,
+                               key->len) == 0)
+        {
+            return 1;
+        }
+    }
+
+    return ngx_http_xngin_hdr_pass(lcf, key);
+}
+
+
 /* shared two-pass KVL header emitter (http-request "headers" and
    http-response "headers"/"req-headers"): exact payload length first,
-   then entries straight into wb — no staging buffer, no copy */
+   then entries straight into wb — no staging buffer, no copy.
+   `resp` keeps the headers response classification needs regardless
+   of xngin_header_include/exclude */
 ngx_int_t
 ngx_http_xngin_emit_headers(ngx_xnap_wbuf_t *wb, const char *kvl_name,
-    ngx_list_t *list, ngx_http_xngin_loc_conf_t *lcf)
+    ngx_list_t *list, ngx_http_xngin_loc_conf_t *lcf, unsigned resp)
 {
     ngx_list_part_t  *part;
     ngx_table_elt_t  *h;
@@ -86,7 +119,7 @@ ngx_http_xngin_emit_headers(ngx_xnap_wbuf_t *wb, const char *kvl_name,
             continue;
         }
 
-        if (!ngx_http_xngin_hdr_pass(lcf, &h[i].key)) {
+        if (!ngx_http_xngin_hdr_keep(lcf, &h[i].key, resp)) {
             continue;
         }
 
@@ -119,7 +152,7 @@ ngx_http_xngin_emit_headers(ngx_xnap_wbuf_t *wb, const char *kvl_name,
             continue;
         }
 
-        if (!ngx_http_xngin_hdr_pass(lcf, &h[i].key)) {
+        if (!ngx_http_xngin_hdr_keep(lcf, &h[i].key, resp)) {
             continue;
         }
 
@@ -294,7 +327,7 @@ ngx_http_xngin_build_notify(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
 
     /* request headers as a filtered KVL */
     if (ngx_http_xngin_emit_headers(wb, "headers", &r->headers_in.headers,
-                                    lcf) != NGX_OK)
+                                    lcf, 0) != NGX_OK)
     {
         return NGX_ERROR;
     }
@@ -620,8 +653,7 @@ ngx_http_xngin_send_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
     }
 
     /* frame payload must fit the negotiated max-frame-size */
-    chunk_max = ctx->conn->max_frame;
-    chunk_max = (chunk_max > 64) ? chunk_max - 32 : chunk_max;
+    chunk_max = ngx_http_xngin_chunk_max(ctx->conn);
 
     for (cl = rb->bufs; cl && remaining; cl = cl->next) {
         if (cl->buf == NULL) {
@@ -872,8 +904,7 @@ ngx_http_xngin_request_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
         return ngx_http_xngin_next_body_filter(r, in);
     }
 
-    chunk_max = conn->max_frame;
-    chunk_max = (chunk_max > 64) ? chunk_max - 32 : chunk_max;
+    chunk_max = ngx_http_xngin_chunk_max(conn);
 
     t0 = ngx_http_xngin_t0();
 
@@ -1011,7 +1042,7 @@ ngx_http_xngin_dispatch(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
     {
         ngx_http_xngin_step_t *st;
         st = ((ngx_http_xngin_step_t *) lcf->steps->elts) + ctx->step;
-        conn = ngx_http_xngin_pick(st->group, 0, r);
+        conn = ngx_http_xngin_pick(st->group, 0, r, 0);
     }
     if (conn == NULL) {
         return NGX_BUSY;
@@ -1164,7 +1195,10 @@ ngx_http_xngin_ctx_abort(ngx_http_xngin_ctx_t *ctx)
            is being torn down */
         ctx->state = XNAP_ST_ABORTED;
         ngx_http_xngin_stream_del(conn, ctx->stream_id);
-        if (st == XNAP_ST_SENT) {
+        /* an async stream still owes BODY frames (LAST never went out:
+           the content handler discarded the body, or the client went
+           away mid-upload) — tell the agent instead of leaving it open */
+        if (st == XNAP_ST_SENT || (ctx->async && ctx->body_stream)) {
             ngx_http_xngin_conn_send(conn, XNAP_FRAME_ABORT,
                                      0, ctx->stream_id, ctx->frame_id++,
                                      NULL, 0);

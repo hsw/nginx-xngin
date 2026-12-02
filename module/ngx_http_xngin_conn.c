@@ -1835,13 +1835,53 @@ ngx_http_xngin_out_hwm(ngx_http_xngin_conn_t *c)
 }
 
 
-/* usable-for-pick test shared by the hash and least-loaded paths */
+/* usable-for-pick test shared by the hash and least-loaded paths.
+   A tap (async response copy, tap_qmax != 0: its send-queue limit, see
+   XNAP_TAP_QUEUE_MIN) takes only spare capacity: it skips a conn whose
+   agent lags (queued bytes over tap_qmax) or that is half full of
+   streams — taps paced by slow clients must never use up the slots
+   request inspection needs (a max-streams 1 conn admits no tap at
+   all).  Checked here, not after the pick, so one such conn doesn't
+   shed taps other conns have room for */
 static ngx_inline ngx_int_t
-ngx_http_xngin_conn_usable(ngx_http_xngin_conn_t *c, uint32_t caps)
+ngx_http_xngin_conn_usable(ngx_http_xngin_conn_t *c, uint32_t caps,
+    size_t tap_qmax)
 {
+    if (tap_qmax && (c->out_bytes > tap_qmax
+                     || c->nstreams >= c->max_streams / 2))
+    {
+        return 0;
+    }
+
     return c->ready && !c->down && c->nstreams < c->max_streams
            && c->out_mem < ngx_http_xngin_out_hwm(c)
            && (c->agent_caps & caps) == caps;
+}
+
+
+/*
+ * Least-loaded order: open streams (each weighted as its share of the
+ * send-queue high-water mark) plus bytes still queued, relative to the
+ * conn's high-water mark.  Stream counts alone don't balance: an async
+ * tap stream leaves the table when its request ends, usually before the
+ * agent read it, so a backlogged conn would show 0 streams and keep
+ * winning the pick while the other conns sit idle.
+ */
+static ngx_inline ngx_int_t
+ngx_http_xngin_conn_lighter(ngx_http_xngin_conn_t *c,
+    ngx_http_xngin_conn_t *best)
+{
+    uint64_t  hc, hb, lc, lb;
+
+    hc = ngx_http_xngin_out_hwm(c);
+    hb = ngx_http_xngin_out_hwm(best);
+
+    lc = (uint64_t) c->nstreams * (hc / ngx_max(c->max_streams, 1))
+         + c->out_bytes;
+    lb = (uint64_t) best->nstreams * (hb / ngx_max(best->max_streams, 1))
+         + best->out_bytes;
+
+    return lc * hb < lb * hc;
 }
 
 
@@ -1849,7 +1889,7 @@ ngx_http_xngin_conn_usable(ngx_http_xngin_conn_t *c, uint32_t caps)
    primary conn can serve */
 static ngx_http_xngin_conn_t *
 ngx_http_xngin_pick_tier(ngx_http_xngin_group_t *g, uint32_t caps,
-    ngx_str_t *key, ngx_uint_t backup)
+    ngx_str_t *key, ngx_uint_t backup, size_t tap_qmax)
 {
     ngx_uint_t              i;
     ngx_http_xngin_agent_t *a = g->agents.elts;
@@ -1870,7 +1910,7 @@ ngx_http_xngin_pick_tier(ngx_http_xngin_group_t *g, uint32_t caps,
             }
 
             for (c = a[i].conns; c; c = c->next) {
-                if (ngx_http_xngin_conn_usable(c, caps)) {
+                if (ngx_http_xngin_conn_usable(c, caps, tap_qmax)) {
                     break;
                 }
             }
@@ -1895,13 +1935,10 @@ ngx_http_xngin_pick_tier(ngx_http_xngin_group_t *g, uint32_t caps,
         }
 
         for (c = ba->conns; c; c = c->next) {
-            if (!ngx_http_xngin_conn_usable(c, caps)) {
+            if (!ngx_http_xngin_conn_usable(c, caps, tap_qmax)) {
                 continue;
             }
-            if (best == NULL
-                || (uint64_t) c->nstreams * best->max_streams
-                   < (uint64_t) best->nstreams * c->max_streams)
-            {
+            if (best == NULL || ngx_http_xngin_conn_lighter(c, best)) {
                 best = c;
             }
         }
@@ -1914,13 +1951,10 @@ ngx_http_xngin_pick_tier(ngx_http_xngin_group_t *g, uint32_t caps,
             continue;
         }
         for (c = a[i].conns; c; c = c->next) {
-            if (!ngx_http_xngin_conn_usable(c, caps)) {
+            if (!ngx_http_xngin_conn_usable(c, caps, tap_qmax)) {
                 continue;
             }
-            if (best == NULL
-                || (uint64_t) c->nstreams * best->max_streams
-                   < (uint64_t) best->nstreams * c->max_streams)
-            {
+            if (best == NULL || ngx_http_xngin_conn_lighter(c, best)) {
                 best = c;
             }
         }
@@ -1932,28 +1966,31 @@ ngx_http_xngin_pick_tier(ngx_http_xngin_group_t *g, uint32_t caps,
 
 static ngx_http_xngin_conn_t *
 ngx_http_xngin_pick_key(ngx_http_xngin_group_t *g, uint32_t caps,
-    ngx_str_t *key)
+    ngx_str_t *key, size_t tap_qmax)
 {
     ngx_http_xngin_conn_t *c;
 
-    c = ngx_http_xngin_pick_tier(g, caps, key, 0);
+    c = ngx_http_xngin_pick_tier(g, caps, key, 0, tap_qmax);
     if (c) {
         return c;
     }
-    return ngx_http_xngin_pick_tier(g, caps, key, 1);
+    return ngx_http_xngin_pick_tier(g, caps, key, 1, tap_qmax);
 }
 
 
 ngx_http_xngin_conn_t *
 ngx_http_xngin_conn_pick_caps(ngx_http_xngin_group_t *g, uint32_t caps)
 {
-    return ngx_http_xngin_pick_key(g, caps, NULL);
+    return ngx_http_xngin_pick_key(g, caps, NULL, 0);
 }
 
 
+/* tap_qmax != 0: pick for an async response tap admitted only while
+   the conn's send queue is within tap_qmax (spare capacity only, see
+   ngx_http_xngin_conn_usable) */
 ngx_http_xngin_conn_t *
 ngx_http_xngin_pick(ngx_http_xngin_group_t *g, uint32_t caps,
-    ngx_http_request_t *r)
+    ngx_http_request_t *r, size_t tap_qmax)
 {
     ngx_str_t key;
 
@@ -1961,17 +1998,17 @@ ngx_http_xngin_pick(ngx_http_xngin_group_t *g, uint32_t caps,
         && ngx_http_complex_value(r, g->balance_cv, &key) == NGX_OK
         && key.len)
     {
-        return ngx_http_xngin_pick_key(g, caps, &key);
+        return ngx_http_xngin_pick_key(g, caps, &key, tap_qmax);
     }
 
-    return ngx_http_xngin_pick_key(g, caps, NULL);
+    return ngx_http_xngin_pick_key(g, caps, NULL, tap_qmax);
 }
 
 
 ngx_http_xngin_conn_t *
 ngx_http_xngin_conn_pick(ngx_http_xngin_group_t *g)
 {
-    return ngx_http_xngin_pick_key(g, 0, NULL);
+    return ngx_http_xngin_pick_key(g, 0, NULL, 0);
 }
 
 

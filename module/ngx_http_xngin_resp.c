@@ -38,6 +38,17 @@ static ngx_int_t ngx_http_xngin_resp_dec_feed(ngx_http_request_t *r,
                    ngx_http_xngin_ctx_t *ctx, ngx_http_xngin_ctx_t *rctx,
                    u_char *data, size_t n, unsigned last,
                    ngx_http_xngin_loc_conf_t *lcf);
+static ngx_http_xngin_ctx_t *ngx_http_xngin_tap_start(ngx_http_request_t *r,
+                   ngx_http_xngin_loc_conf_t *lcf);
+static void ngx_http_xngin_tap_body(ngx_http_request_t *r,
+                   ngx_http_xngin_ctx_t *rctx, ngx_chain_t *in);
+static void ngx_http_xngin_tap_drop(ngx_http_xngin_ctx_t *rctx);
+static void ngx_http_xngin_tap_finish(ngx_http_xngin_ctx_t *rctx,
+                   ngx_uint_t send_abort);
+static ngx_int_t ngx_http_xngin_tap_commit(ngx_http_xngin_ctx_t *rctx,
+                   uint32_t flags);
+static ngx_int_t ngx_http_xngin_tap_last(ngx_http_xngin_ctx_t *rctx,
+                   uint32_t fl);
 
 
 void
@@ -56,7 +67,8 @@ ngx_http_xngin_filters_init(void)
 
 /* a 103 carries upstream headers to the client BEFORE the response
    verdict lands — res-hdr ops can never apply to what already went
-   out, so under xngin_response the early hints are suppressed */
+   out, so under xngin_response on the early hints are suppressed.  An
+   async tap's verdict changes nothing: its 103s pass */
 static ngx_int_t
 ngx_http_xngin_early_hints_filter(ngx_http_request_t *r)
 {
@@ -64,7 +76,7 @@ ngx_http_xngin_early_hints_filter(ngx_http_request_t *r)
 
     lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
 
-    if (lcf->response) {
+    if (lcf->response == XNAP_RESP_ON) {
         return NGX_OK;
     }
 
@@ -884,6 +896,58 @@ ngx_http_xngin_resp_negotiated(ngx_http_xngin_group_t *g)
 }
 
 
+/* the group whose agents see responses */
+static ngx_inline ngx_http_xngin_group_t *
+ngx_http_xngin_resp_group(ngx_http_xngin_loc_conf_t *lcf)
+{
+    return lcf->response_group ? lcf->response_group : lcf->group;
+}
+
+
+/* a new tap's per-conn send-queue limit: XNAP_TAP_QUEUE_WINDOWS full
+   windows of this location's res_body_max, at least XNAP_TAP_QUEUE_MIN
+   (see there) — a 64k window keeps the fixed 4 MiB, a 1m window
+   admits taps up to 8 MiB of backlog */
+static ngx_inline size_t
+ngx_http_xngin_tap_qmax(ngx_http_xngin_loc_conf_t *lcf)
+{
+    if (lcf->res_body_max > NGX_MAX_SIZE_T_VALUE / XNAP_TAP_QUEUE_WINDOWS) {
+        return NGX_MAX_SIZE_T_VALUE;
+    }
+
+    return ngx_max((size_t) XNAP_TAP_QUEUE_MIN,
+                   XNAP_TAP_QUEUE_WINDOWS * lcf->res_body_max);
+}
+
+
+/* responses neither mode inspects: a resp stream already exists,
+   a verdict replaced the body or output was already released, the
+   module generated the response (also when an error_page renders
+   the module's deny), or there is no body (HEAD, or a status without
+   one).  HEAD: header_only is set by the bottom header filter only,
+   so check the method.  `ctx` may be NULL (response-only tap) */
+static ngx_uint_t
+ngx_http_xngin_resp_skip(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
+{
+    ngx_uint_t  st = r->headers_out.status;
+
+    if (ctx && (ctx->resp_ctx || ctx->own_resp || ctx->res_body_set
+                || ctx->resp_sent))
+    {
+        return 1;
+    }
+
+    if (r->header_only || r->method == NGX_HTTP_HEAD
+        || st < NGX_HTTP_OK || st == NGX_HTTP_NO_CONTENT
+        || st == NGX_HTTP_NOT_MODIFIED)
+    {
+        return 1;
+    }
+
+    return ngx_http_xngin_redirected_own_resp(r);
+}
+
+
 /* 1 = hold for inspection, 0 = pass through, -1 = declared length is
    over res_body_max under xngin_res_oversize=fail, -2 = RESP agents
    exist but none can serve (both negatives run the fail policy) */
@@ -893,8 +957,12 @@ ngx_http_xngin_resp_eligible(ngx_http_request_t *r,
 {
     ngx_http_xngin_group_t  *g;
 
-    if (ctx->resp_ctx || ctx->res_body_set || r->header_only
-        || r->method == NGX_HTTP_HEAD || ctx->own_resp)
+    /* upstream AND local responses are inspected — the only exclusion
+       is content the module itself generated (resp_skip).  Hold mode
+       belongs to request inspection: locations without xngin_enable
+       on + xngin_group hold nothing */
+    if (!lcf->enable || lcf->group == NULL
+        || ngx_http_xngin_resp_skip(r, ctx))
     {
         return 0;
     }
@@ -960,20 +1028,14 @@ ngx_http_xngin_resp_eligible(ngx_http_request_t *r,
         return 0;
     }
 
-    if (r->headers_out.status < NGX_HTTP_OK
-        || r->headers_out.status == NGX_HTTP_NO_CONTENT
-        || r->headers_out.status == NGX_HTTP_NOT_MODIFIED)
+    /* hold mode holds every type unless xngin_response_types is set */
+    if (lcf->res_types_set
+        && ngx_http_test_content_type(r, &lcf->res_types) == NULL)
     {
         return 0;
     }
 
-    /* upstream AND local responses are inspected — the only exclusion
-       is content the module itself generated (own_resp above) */
-    if (lcf->group == NULL) {
-        return 0;
-    }
-
-    g = lcf->response_group ? lcf->response_group : lcf->group;
+    g = ngx_http_xngin_resp_group(lcf);
 
     /* hold only if some ready conn negotiated RESP — conns that did
        but can't serve (down, saturated, over the send-queue hwm) run
@@ -1115,21 +1177,22 @@ ngx_http_xngin_header_filter(ngx_http_request_t *r)
 
     lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
 
-    /* a local `return`/`rewrite`-phase answer (or any path that never
-       ran an xngin phase handler) still owns an inspectable response
-       — plant the ctx here rather than skipping the hold entirely */
-    if (ctx == NULL) {
-        if (!lcf->response) {
-            return ngx_http_xngin_next_header(r);
-        }
+    if (lcf->response == XNAP_RESP_ASYNC) {
+        ctx = ngx_http_xngin_tap_start(r, lcf);
 
+    } else if (ctx == NULL && lcf->response == XNAP_RESP_ON) {
+        /* a local `return`/`rewrite`-phase answer (or any path that
+           never ran an xngin phase handler) still owns an inspectable
+           response — plant the ctx here rather than skipping the hold
+           entirely */
         ctx = ngx_http_xngin_ctx_new(r);
-        if (ctx == NULL) {
-            return ngx_http_xngin_next_header(r);
-        }
     }
 
-    rc = (lcf->response && !ctx->resp_sent)
+    if (ctx == NULL) {
+        return ngx_http_xngin_next_header(r);
+    }
+
+    rc = (lcf->response == XNAP_RESP_ON)
          ? ngx_http_xngin_resp_eligible(r, ctx, lcf) : 0;
 
     if (rc < 0) {
@@ -1265,6 +1328,13 @@ ngx_http_xngin_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
         return ngx_http_xngin_next_body(r, in);
     }
 
+    /* async tap: copy a prefix to the agent, pass everything on */
+    if (ctx->resp_ctx && ctx->resp_ctx->tap && !ctx->resp_ctx->tap_done
+        && in)
+    {
+        ngx_http_xngin_tap_body(r, ctx->resp_ctx, in);
+    }
+
     /* response round-trip buffering */
     if (ctx->resp_hold) {
         return ngx_http_xngin_resp_collect(r, ctx, in);
@@ -1309,6 +1379,352 @@ ngx_http_xngin_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
 }
 
 
+/* ---------- async response tap (xngin_response async) ---------- */
+
+/*
+ * The tap sends the http-response NOTIFY (flag ASYNC) from the header
+ * filter and copies the first res_body_max body bytes as BODY frames
+ * from the body filter, while every buffer passes on unchanged.  It
+ * never holds, never decompresses (the agent decodes), ignores the
+ * verdict and has no timer or fail policy.  A request without a
+ * request step gets a minimal ctx here (response-only configuration).
+ * Returns the request's ctx (NULL when it has none).
+ */
+static ngx_http_xngin_ctx_t *
+ngx_http_xngin_tap_start(ngx_http_request_t *r,
+    ngx_http_xngin_loc_conf_t *lcf)
+{
+    ngx_http_xngin_ctx_t   *ctx, *rctx;
+    ngx_http_xngin_group_t *g;
+
+    ctx = ngx_http_get_module_ctx(r, ngx_http_xngin_module);
+
+    g = ngx_http_xngin_resp_group(lcf);
+    if (g == NULL || ngx_http_xngin_resp_skip(r, ctx)) {
+        return ctx;
+    }
+
+    /* Range: the client's Range never reaches the upstream server
+       (the access handler strips it), so a 206 here is a window an
+       upstream sent on its own (or for a Range the operator forwards)
+       and is tapped as what the client gets: status 206, its own
+       length.  A Range request nginx answers itself is tapped too —
+       skipping it would let one client header hide the body:
+       resp_dispatch claims no length for it (see there).
+       ngx_http_not_modified_filter runs BEFORE this filter: a local
+       304 arrives here as 304, a 412 as its own error page */
+
+    /* no Content-Type never matches a type list (`*` taps it) */
+    if (ngx_http_test_content_type(r, &lcf->res_types) == NULL) {
+        return ctx;
+    }
+
+    if (ctx == NULL) {
+        ctx = ngx_http_xngin_ctx_new(r);
+        if (ctx == NULL) {
+            return NULL;
+        }
+    }
+
+    rctx = ngx_http_xngin_resp_ctx_new(r, ctx);
+    if (rctx == NULL) {
+        return ctx;
+    }
+
+    rctx->tap = 1;
+    rctx->body_stream = (r->headers_out.content_length_n != 0);
+
+    if (ngx_http_xngin_resp_dispatch(rctx) != NGX_OK) {
+        /* no conn that negotiated the tap's caps and has spare
+           capacity, or encode failure: skip, never fail */
+        ctx->resp_ctx = NULL;
+        g->tap_dropped++;
+        return ctx;
+    }
+
+    g->tap_sent++;
+    return ctx;
+}
+
+
+/* drop a half-filled tap frame (stream ends, aborts or its conn
+   died): the pkt was never queued, so it is plain ngx_alloc memory —
+   free it directly rather than into a possibly dead conn's freelist */
+static void
+ngx_http_xngin_tap_drop(ngx_http_xngin_ctx_t *rctx)
+{
+    if (rctx->tap_pkt) {
+        ngx_free(rctx->tap_pkt);
+        rctx->tap_pkt = NULL;
+    }
+}
+
+
+/*
+ * Every way a tap ends comes through here: LAST queued, an agent
+ * verdict, the conn failing, or a local failure (`send_abort`: the agent
+ * got no LAST, so tell it the stream is gone).  The engine needs
+ * nothing back once LAST is queued (the verdict is optional — an
+ * agent sends one only to stop a tap early), so the stream slot is
+ * freed now rather than at request end.  A tap that still holds
+ * rctx->conn is therefore open on the agent: resp_abort ABORTs it.
+ */
+static void
+ngx_http_xngin_tap_finish(ngx_http_xngin_ctx_t *rctx, ngx_uint_t send_abort)
+{
+    ngx_http_xngin_conn_t *conn = rctx->conn;
+
+    ngx_http_xngin_tap_drop(rctx);
+
+    if (rctx->timer && rctx->timer->timer_set) {
+        ngx_del_timer(rctx->timer);
+    }
+
+    rctx->tap_done = 1;
+    rctx->state = XNAP_ST_DONE;
+
+    if (conn == NULL) {
+        return;
+    }
+
+    rctx->conn = NULL;
+    ngx_http_xngin_stream_del(conn, rctx->stream_id);
+
+    if (send_abort) {
+        /* queue, not send: this may run inside the body filter */
+        (void) ngx_http_xngin_conn_queue(conn, XNAP_FRAME_ABORT, 0,
+                                         rctx->stream_id, rctx->frame_id++,
+                                         NULL, 0);
+    }
+
+    ngx_http_xngin_conn_post(conn);
+}
+
+
+/* queue the tap's terminal BODY frame (`fl`: LAST, maybe TRUNCATED)
+   and finish the tap; on error the caller finishes it with ABORT */
+static ngx_int_t
+ngx_http_xngin_tap_last(ngx_http_xngin_ctx_t *rctx, uint32_t fl)
+{
+    ngx_http_xngin_conn_t *conn = rctx->conn;
+
+    if (rctx->tap_pkt) {
+        if (ngx_http_xngin_tap_commit(rctx, fl) != NGX_OK) {
+            return NGX_ERROR;
+        }
+
+    } else if (ngx_http_xngin_conn_queue(conn, XNAP_FRAME_BODY, fl,
+                   rctx->stream_id, rctx->frame_id++, NULL, 0)
+               != NGX_OK)
+    {
+        return NGX_ERROR;
+    }
+
+    /* conn was picked from the group tap_start counted on */
+    if (fl & XNAP_FL_BODY_TRUNCATED) {
+        conn->agent->group->tap_trunc++;
+    }
+
+    ngx_http_xngin_tap_finish(rctx, 0);
+    return NGX_OK;
+}
+
+
+/* queue the pending tap frame with `flags` */
+static ngx_int_t
+ngx_http_xngin_tap_commit(ngx_http_xngin_ctx_t *rctx, uint32_t flags)
+{
+    ngx_xnap_pkt_t  *pkt = rctx->tap_pkt;
+
+    rctx->tap_pkt = NULL;
+
+    /* commit frees the pkt itself on error */
+    return ngx_http_xngin_conn_pkt_commit(rctx->conn, pkt, XNAP_FRAME_BODY,
+                                          flags, rctx->stream_id,
+                                          rctx->frame_id++, rctx->tap_fill);
+}
+
+
+/*
+ * Copy the tapped prefix of the body into BODY frames.  Bytes are
+ * packed into one send pkt up to the frame cap (max_frame - 32) across
+ * bufs and across body-filter calls, so small proxy buffers cost a
+ * frame per ~max_frame bytes instead of one per buf.  Bytes are copied
+ * (upstream recycles its buffers once the write filter consumed them);
+ * file ranges are read straight into the pkt.  A frame goes out when
+ * the next byte finds it full, on the terminal buf (LAST, or
+ * LAST|TRUNCATED at the cap), or at the end of a call that carried a
+ * flush buf (unbuffered/streaming responses).  An unfinished frame is
+ * dropped when the stream aborts.
+ */
+static void
+ngx_http_xngin_tap_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *rctx,
+    ngx_chain_t *in)
+{
+    ngx_http_xngin_loc_conf_t *lcf;
+    ngx_http_xngin_conn_t     *conn = rctx->conn;
+    ngx_chain_t               *cl;
+    ngx_buf_t                 *b;
+    size_t                     chunk_max, room, n, want, left, est, k;
+    off_t                      fpos, cl_n;
+    ssize_t                    got;
+    uint32_t                   fl;
+    unsigned                   last, chain_last, flush;
+    u_char                    *mpos, *p;
+
+    /* conn != NULL: every path that clears it either finishes the tap
+       (tap_done) or detaches resp_ctx, and the body filter calls us
+       for neither */
+
+    lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
+
+    chunk_max = ngx_http_xngin_chunk_max(conn);
+
+    /* bytes this call carries, and whether the body ends in it: sizes
+       a new pkt so small bodies don't take a max_frame pkt */
+    left = 0;
+    chain_last = 0;
+    flush = 0;
+    for (cl = in; cl; cl = cl->next) {
+        b = cl->buf;
+        if (b == NULL) {
+            continue;
+        }
+        if (ngx_buf_in_memory(b)) {
+            left += b->last - b->pos;
+        } else if (b->in_file) {
+            left += (size_t) (b->file_last - b->file_pos);
+        }
+        chain_last |= b->last_buf || b->last_in_chain;
+        flush |= b->flush;
+    }
+
+    cl_n = r->headers_out.content_length_n;
+
+    for (cl = in; cl && !rctx->tap_done; cl = cl->next) {
+        b = cl->buf;
+        if (b == NULL) {
+            continue;
+        }
+
+        last = b->last_buf || b->last_in_chain;
+        room = (lcf->res_body_max > rctx->tap_len)
+               ? lcf->res_body_max - rctx->tap_len : 0;
+
+        if (ngx_buf_in_memory(b)) {
+            n = b->last - b->pos;
+        } else if (b->in_file) {
+            n = (size_t) (b->file_last - b->file_pos);
+        } else {
+            n = 0;
+        }
+
+        if (n > room) {
+            /* cap reached inside this buf: send what fits, then stop */
+            fl = XNAP_FL_BODY_LAST | XNAP_FL_BODY_TRUNCATED;
+            want = room;
+        } else {
+            fl = last ? XNAP_FL_BODY_LAST : 0;
+            want = n;
+        }
+
+        mpos = b->pos;
+        fpos = b->file_pos;
+
+        while (want) {
+            /* a full frame ships only once more bytes need room, so
+               the terminal flags can still ride on it */
+            if (rctx->tap_pkt && rctx->tap_fill == rctx->tap_pcap
+                && ngx_http_xngin_tap_commit(rctx, 0) != NGX_OK)
+            {
+                goto failed;
+            }
+
+            if (rctx->tap_pkt == NULL) {
+                /* expected bytes still to come: this call's when the
+                   body ends here, else the declared remainder (at
+                   least this call's), else unknown — a full frame */
+                if (chain_last) {
+                    est = left;
+                } else if (cl_n >= 0) {
+                    est = (cl_n > (off_t) rctx->tap_len)
+                          ? (size_t) (cl_n - rctx->tap_len) : 0;
+                    est = ngx_max(est, left);
+                } else {
+                    est = chunk_max;
+                }
+
+                rctx->tap_pcap = ngx_min(chunk_max, ngx_min(room, est));
+                rctx->tap_fill = 0;
+
+                if (ngx_http_xngin_conn_pkt_reserve(conn, rctx->tap_pcap,
+                                                    &rctx->tap_pkt)
+                    == NULL)
+                {
+                    rctx->tap_pkt = NULL;
+                    goto failed;
+                }
+            }
+
+            p = rctx->tap_pkt->data + XNAP_PKT_HEADROOM + rctx->tap_fill;
+            k = ngx_min(want, rctx->tap_pcap - rctx->tap_fill);
+
+            if (ngx_buf_in_memory(b)) {
+                ngx_memcpy(p, mpos, k);
+                mpos += k;
+
+            } else {
+                /* file-backed (static file, proxy temp file, cache):
+                   read the prefix straight into the frame.  This is a
+                   blocking pread in the event loop, outside aio/aio
+                   threads: at most res_body_max per response, but a
+                   cold page cache stalls the worker for its duration */
+                got = ngx_read_file(b->file, p, k, fpos);
+                if (got <= 0) {
+                    goto failed;
+                }
+                k = (size_t) got;
+                fpos += got;
+            }
+
+            rctx->tap_fill += k;
+            rctx->tap_len += k;
+            want -= k;
+            room -= k;
+            left -= k;
+        }
+
+        if (fl == 0) {
+            continue;
+        }
+
+        if (ngx_http_xngin_tap_last(rctx, fl) != NGX_OK) {
+            goto failed;
+        }
+    }
+
+    if (flush && rctx->tap_pkt && rctx->tap_fill
+        && ngx_http_xngin_tap_commit(rctx, 0) != NGX_OK)
+    {
+        goto failed;
+    }
+
+    /* tap_last already posted (and released conn) when the tap ended */
+    if (!rctx->tap_done) {
+        ngx_http_xngin_conn_post(conn);
+    }
+
+    return;
+
+failed:
+
+    /* read, alloc or queue failure, or the conn died under us
+       (conn_failed may already have run): the agent has no LAST —
+       ABORT the stream and free its slot */
+    ngx_http_xngin_tap_finish(rctx, 1);
+}
+
+
 /* ---------- http-response round-trip ---------- */
 
 /* queue one response-body chunk as BODY frames on the open resp stream */
@@ -1320,8 +1736,7 @@ ngx_http_xngin_resp_stream_send(ngx_http_xngin_ctx_t *rctx,
     size_t                 chunk_max, n;
     uint32_t               flags;
 
-    chunk_max = conn->max_frame;
-    chunk_max = (chunk_max > 64) ? chunk_max - 32 : chunk_max;
+    chunk_max = ngx_http_xngin_chunk_max(conn);
 
     if (len == 0) {
         if (last) {
@@ -1860,7 +2275,8 @@ ngx_http_xngin_resp_collect(ngx_http_request_t *r,
 
 
 /* build the http-response NOTIFY payload; body_len is the declared
-   Content-Length (>0), 0 when none/unknown */
+   Content-Length (>0), 0 when none/unknown, -1 when the declared one
+   is not what the BODY frames carry (content-length omitted too) */
 static ngx_int_t
 ngx_http_xngin_resp_notify(ngx_http_request_t *r,
     ngx_http_xngin_ctx_t *ctx, ngx_xnap_wbuf_t *wb, off_t body_len,
@@ -1906,22 +2322,24 @@ ngx_http_xngin_resp_notify(ngx_http_request_t *r,
         ngx_xnap_wbuf_kv_ip(wb, "src-ip", r->connection->sockaddr);
     }
 
-    /* response headers as a filtered KVL */
+    /* response headers as a filtered KVL (the classification headers
+       are kept whatever xngin_header_include/exclude say) */
     if (ngx_http_xngin_emit_headers(wb, "headers", &r->headers_out.headers,
-                                    lcf) != NGX_OK)
+                                    lcf, 1) != NGX_OK)
     {
         return NGX_ERROR;
     }
 
     /* Content-Type/Content-Length live in dedicated headers_out slots,
        never in the headers list — emit them explicitly or the agent
-       can't see them */
+       can't see them.  No content-length when body_len < 0: the BODY
+       frames carry a range window, not the declared body */
     if (r->headers_out.content_type.len) {
         ngx_xnap_wbuf_kv_str(wb, "content-type",
                              r->headers_out.content_type.data,
                              r->headers_out.content_type.len);
     }
-    if (r->headers_out.content_length_n >= 0) {
+    if (r->headers_out.content_length_n >= 0 && body_len >= 0) {
         ngx_xnap_wbuf_kv_name(wb, "content-length");
         ngx_xnap_wbuf_u8(wb, XNAP_VT_UINT32);
         ngx_xnap_wbuf_varint(wb,
@@ -1934,7 +2352,7 @@ ngx_http_xngin_resp_notify(ngx_http_request_t *r,
        first to go when the frame is over the negotiated cap */
     if (!slim
         && ngx_http_xngin_emit_headers(wb, "req-headers",
-                                       &r->headers_in.headers, lcf)
+                                       &r->headers_in.headers, lcf, 0)
            != NGX_OK)
     {
         return NGX_ERROR;
@@ -1989,8 +2407,7 @@ ngx_http_xngin_resp_send_body(ngx_http_xngin_ctx_t *rctx,
     u_char                *pos;
     uint32_t               flags;
 
-    chunk_max = rctx->conn->max_frame;
-    chunk_max = (chunk_max > 64) ? chunk_max - 32 : chunk_max;
+    chunk_max = ngx_http_xngin_chunk_max(rctx->conn);
 
     remaining = len;
 
@@ -2027,15 +2444,16 @@ ngx_http_xngin_resp_send_body(ngx_http_xngin_ctx_t *rctx,
 /* resp_notify fast-path bound: the request-side bound plus the
    headers_out "headers" KVL the response message adds */
 static size_t
-ngx_http_xngin_resp_notify_bound(ngx_http_request_t *r,
-    ngx_http_xngin_ctx_t *ctx)
+ngx_http_xngin_resp_notify_bound(ngx_http_request_t *r)
 {
     ngx_list_part_t  *part;
     ngx_table_elt_t  *h;
     ngx_uint_t        i;
     size_t            bound;
 
-    bound = ngx_http_xngin_notify_bound(r, ctx);
+    /* no ctx: resp_notify never emits ja4h/ja4h-raw, so the request-
+       side bound must not compute JA4H just to size them */
+    bound = ngx_http_xngin_notify_bound(r, NULL);
 
     part = &r->headers_out.headers.part;
     h = part->elts;
@@ -2053,6 +2471,9 @@ ngx_http_xngin_resp_notify_bound(ngx_http_request_t *r,
         }
         bound += h[i].key.len + h[i].value.len + 24;
     }
+
+    /* content-type / content-length fields */
+    bound += r->headers_out.content_type.len + 24 + NGX_OFF_T_LEN + 24;
 
     return bound + 256;
 }
@@ -2074,17 +2495,23 @@ ngx_http_xngin_resp_dispatch(ngx_http_xngin_ctx_t *rctx)
     ngx_int_t                  rc, sent_notify = 0;
     ngx_str_t                  dec;
     ngx_chain_t               *dec_chain;
-    uint32_t                   flags = 0;
+    uint32_t                   flags = 0, caps;
 
     t0 = ngx_http_xngin_t0();
 
     lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
 
-    {
-        ngx_http_xngin_group_t *g = lcf->response_group
-                                    ? lcf->response_group : lcf->group;
-        conn = ngx_http_xngin_pick(g, XNAP_CAP_RESP, r);
+    /* a tap goes only to a conn that negotiated everything it
+       sends — the ASYNC NOTIFY flag and, with a body, BODY frames —
+       and has spare capacity (see ngx_http_xngin_conn_usable) */
+    caps = XNAP_CAP_RESP;
+    if (rctx->tap) {
+        caps |= XNAP_CAP_ASYNC | (rctx->body_stream ? XNAP_CAP_BODY : 0);
     }
+
+    conn = ngx_http_xngin_pick(ngx_http_xngin_resp_group(lcf), caps, r,
+                               rctx->tap ? ngx_http_xngin_tap_qmax(lcf)
+                                         : 0);
     if (conn == NULL) {
         return NGX_BUSY;
     }
@@ -2129,13 +2556,33 @@ ngx_http_xngin_resp_dispatch(ngx_http_xngin_ctx_t *rctx)
           : rctx->body_stream ? r->headers_out.content_length_n
                               : (off_t) ctx->resp_held_len;
 
+    /* a Range request nginx answers itself: the range header filter
+       runs after this header filter (still 200 + full length here),
+       the range body filter before the body filter, so the tap copies
+       the window (or a multipart body), not the declared body.  Claim
+       no length at all (the access handler took Range out of the
+       request headers the upstream server and req-headers see) */
+    if (rctx->tap && r->headers_in.range && r->allow_ranges
+        && r->headers_out.status == NGX_HTTP_OK)
+    {
+        blen = -1;
+    }
+
+    if (blen > (off_t) NGX_MAX_UINT32_VALUE) {
+        blen = 0;                 /* UINT32 field: omit when larger */
+    }
+
     if (rctx->body_stream || ctx->resp_held_len) {
         flags |= XNAP_FL_NOTIFY_HAS_BODY;
     }
 
+    if (rctx->tap) {
+        flags |= XNAP_FL_NOTIFY_ASYNC;
+    }
+
     /* fast path: encode the NOTIFY straight into a send pkt — no
        staging buffer, no payload memcpy */
-    bound = ngx_http_xngin_resp_notify_bound(r, ctx);
+    bound = ngx_http_xngin_resp_notify_bound(r);
     buf = ngx_http_xngin_conn_pkt_reserve(conn, bound, &pkt);
     if (buf) {
         ngx_xnap_wbuf_init_fixed(&wb, buf, buf + bound);
@@ -2227,8 +2674,15 @@ ngx_http_xngin_resp_dispatch(ngx_http_xngin_ctx_t *rctx)
     rctx->sent_at = ngx_http_xngin_t0();
 
     /* for streamed bodies the verdict wait starts when the LAST frame
-       goes out (resp_collect arms the timer there) */
-    if (!rctx->body_stream) {
+       goes out (resp_collect arms the timer there); a tap never waits */
+    if (rctx->tap) {
+        if (!rctx->body_stream) {
+            /* no body: the NOTIFY is everything */
+            ngx_http_xngin_tap_finish(rctx, 0);
+        } else {
+            ngx_add_timer(rctx->timer, XNAP_TAP_DEADLINE);
+        }
+    } else if (!rctx->body_stream) {
         ngx_add_timer(rctx->timer, lcf->timeout);
     }
 
@@ -2243,6 +2697,17 @@ ngx_http_xngin_resp_timeout(ngx_event_t *ev)
     ngx_http_xngin_ctx_t *rctx = ev->data;
 
     if (rctx->state != XNAP_ST_SENT) {
+        return;
+    }
+
+    if (rctx->tap) {
+        /* tap deadline: end it with the prefix the agent already has */
+        if (ngx_http_xngin_tap_last(rctx, XNAP_FL_BODY_LAST
+                                          | XNAP_FL_BODY_TRUNCATED)
+            != NGX_OK)
+        {
+            ngx_http_xngin_tap_finish(rctx, 1);
+        }
         return;
     }
 
@@ -2298,6 +2763,12 @@ ngx_http_xngin_resp_conn_failed(ngx_http_xngin_ctx_t *rctx)
     ngx_int_t  rc;
 
     rctx->conn = NULL;
+
+    if (rctx->tap) {
+        /* agent gone or agent ABORT: nothing to retry, nothing held */
+        ngx_http_xngin_tap_finish(rctx, 0);
+        return;
+    }
 
     if (rctx->state != XNAP_ST_SENT) {
         return;
@@ -2395,6 +2866,15 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
     ngx_chain_t            *out;
     ngx_http_xngin_loc_conf_t *lcf;
     unsigned                 bstream = 0;
+
+    if (rctx->tap) {
+        /* async tap: the verdict is informational — it only stops the
+           copy early; drop the stream */
+        if (rctx->conn == c && rctx->stream_id == sid) {
+            ngx_http_xngin_tap_finish(rctx, 0);
+        }
+        return NGX_OK;
+    }
 
     if (rctx->state != XNAP_ST_SENT || rctx->stream_id != sid) {
         return NGX_OK;
@@ -2748,6 +3228,8 @@ ngx_http_xngin_resp_abort(ngx_http_xngin_ctx_t *ctx)
         ngx_del_timer(rctx->timer);
     }
 
+    ngx_http_xngin_tap_drop(rctx);
+
     if (rctx->conn) {
         ngx_http_xngin_conn_t *conn = rctx->conn;
         ngx_int_t              st = rctx->state;
@@ -2758,6 +3240,8 @@ ngx_http_xngin_resp_abort(ngx_http_xngin_ctx_t *ctx)
            is being torn down */
         rctx->state = XNAP_ST_ABORTED;
         ngx_http_xngin_stream_del(conn, rctx->stream_id);
+        /* a tap still holding its conn never queued LAST (tap_finish
+           clears conn on every other end) */
         if (st == XNAP_ST_SENT) {
             ngx_http_xngin_conn_send(conn, XNAP_FRAME_ABORT,
                                      0, rctx->stream_id,

@@ -1,0 +1,222 @@
+"""Helpers for the response-tap / min_waf tests: a scriptable HTTP/1.1
+backend (Content-Length, chunked or close-delimited bodies, optional
+mid-body stall/close), stub-stats polling and the /status group view."""
+
+import json
+import os
+import socket
+import subprocess
+import threading
+import time
+
+import pytest
+
+# nginx error_log level for these stacks; MINWAF_LOGLEVEL=debug when
+# chasing a failure (some tests assert on warn-level messages)
+LOGLEVEL = os.environ.get("MINWAF_LOGLEVEL", "warn")
+
+# xngin_bypass value: everything but form POSTs skips the request steps
+WAF_SKIP_MAP = """map "$request_method:$content_type" $waf_skip {
+    "~^POST:(application/x-www-form-urlencoded|multipart/form-data)" 0;
+    default 1;
+}"""
+
+
+class Backend:
+    """routes: {path: dict(status=200, headers={...}, body=b"...",
+    mode="cl"|"chunked"|"close", chunk=4096, head_delay=0.0, delay=0.0,
+    pace=0.0, cut=None)}.  The body goes out in `chunk`-byte writes.
+    `cut`: close the connection after that many body bytes (premature
+    close). `head_delay`: sleep before the status line. `delay`: sleep
+    before the body. `pace`: sleep after every chunk. Unknown path ->
+    404."""
+
+    def __init__(self, routes):
+        self.routes = routes
+        self.hits = []
+        self.req_headers = []     # per hit, lower-case header dict
+        self.sock = socket.socket()
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(64)
+        self.port = self.sock.getsockname()[1]
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def _loop(self):
+        while True:
+            try:
+                c, _ = self.sock.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._serve, args=(c,),
+                             daemon=True).start()
+
+    def _read_req(self, c, buf):
+        while b"\r\n\r\n" not in buf:
+            d = c.recv(65536)
+            if not d:
+                return None, b""
+            buf += d
+        head, rest = buf.split(b"\r\n\r\n", 1)
+        lines = head.decode("latin-1").split("\r\n")
+        method, path, _ = lines[0].split(" ", 2)
+        hdrs = {}
+        for l in lines[1:]:
+            k, v = l.split(":", 1)
+            hdrs[k.strip().lower()] = v.strip()
+        n = int(hdrs.get("content-length", "0"))
+        while len(rest) < n:
+            d = c.recv(65536)
+            if not d:
+                break
+            rest += d
+        return (method, path, hdrs, rest[:n]), rest[n:]
+
+    def _serve(self, c):
+        buf = b""
+        try:
+            c.settimeout(10)
+            while True:
+                req, buf = self._read_req(c, buf)
+                if req is None:
+                    return
+                method, path, hdrs, body = req
+                self.hits.append((method, path, body))
+                self.req_headers.append(hdrs)
+                rt = self.routes.get(path.split("?")[0])
+                if rt is None:
+                    c.sendall(b"HTTP/1.1 404 Not Found\r\n"
+                              b"Content-Length: 0\r\n\r\n")
+                    continue
+                if not self._reply(c, method, rt):
+                    return
+        except OSError:
+            pass
+        finally:
+            c.close()
+
+    def _reply(self, c, method, rt):
+        if rt.get("head_delay"):
+            time.sleep(rt["head_delay"])
+        status = rt.get("status", 200)
+        body = rt.get("body", b"")
+        mode = rt.get("mode", "cl")
+        head = [f"HTTP/1.1 {status} X"]
+        for k, v in rt.get("headers", {}).items():
+            head.append(f"{k}: {v}")
+        if mode == "cl":
+            head.append(f"Content-Length: {len(body)}")
+        elif mode == "chunked":
+            head.append("Transfer-Encoding: chunked")
+        else:
+            head.append("Connection: close")
+        c.sendall(("\r\n".join(head) + "\r\n\r\n").encode("latin-1"))
+        if method == "HEAD" or status in (204, 304):
+            return mode != "close"
+        if rt.get("delay"):
+            time.sleep(rt["delay"])
+        cut = rt.get("cut")
+        data = body if cut is None else body[:cut]
+        step = rt.get("chunk", 4096)
+        for i in range(0, len(data), step):
+            part = data[i:i + step]
+            if mode == "chunked":
+                c.sendall(b"%x\r\n" % len(part) + part + b"\r\n")
+            else:
+                c.sendall(part)
+            if rt.get("pace"):
+                time.sleep(rt["pace"])
+        if cut is not None:
+            return False
+        if mode == "chunked":
+            c.sendall(b"0\r\n\r\n")
+        return mode != "close"
+
+    def close(self):
+        self.sock.close()
+
+
+def wait_stats(agent, pred, timeout=5.0):
+    """poll stub stats until pred(stats) is true; returns the last stats"""
+    end = time.time() + timeout
+    st = agent.stats()
+    while time.time() < end:
+        st = agent.stats()
+        try:
+            if pred(st):
+                return st
+        except (KeyError, TypeError, IndexError):
+            pass
+        time.sleep(0.1)
+    return st
+
+
+def res_streams(agent, uri_part=None):
+    st = agent.stats()
+    out = st.get("res_streams", [])
+    if uri_part is not None:
+        out = [x for x in out if uri_part in (x.get("uri") or "")]
+    return out
+
+
+def raw_get(port, path, method="GET", headers=None, timeout=5):
+    """one request on a fresh connection; returns (status, headers,
+    body, elapsed) — reads a Content-Length or close-delimited body"""
+    t0 = time.time()
+    c = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+    h = {"Host": "example.test", "Connection": "close"}
+    h.update(headers or {})
+    req = f"{method} {path} HTTP/1.1\r\n" + "".join(
+        f"{k}: {v}\r\n" for k, v in h.items()) + "\r\n"
+    c.sendall(req.encode())
+    buf = b""
+    try:
+        while True:
+            d = c.recv(65536)
+            if not d:
+                break
+            buf += d
+    except socket.timeout:
+        pass
+    c.close()
+    head, _, body = buf.partition(b"\r\n\r\n")
+    lines = head.decode("latin-1").split("\r\n")
+    status = int(lines[0].split()[1]) if lines and lines[0] else 0
+    hdrs = {}
+    for l in lines[1:]:
+        if ":" in l:
+            k, v = l.split(":", 1)
+            hdrs[k.strip().lower()] = v.strip()
+    if hdrs.get("transfer-encoding") == "chunked":
+        out, rest = b"", body
+        while rest:
+            ln, _, rest = rest.partition(b"\r\n")
+            n = int(ln.split(b";")[0] or b"0", 16)
+            if n == 0:
+                break
+            out += rest[:n]
+            rest = rest[n + 2:]
+        body = out
+    return status, hdrs, body, time.time() - t0
+
+
+def group_stat(s, name="waf"):
+    """one agent group from the stack's `location = /status` endpoint"""
+    st, _, body = s.request("/status")
+    assert st == 200
+    return next(g for g in json.loads(body)["groups"] if g["name"] == name)
+
+
+def cargo_example(name, timeout=900):
+    """release-build an agents/rust example; skip without cargo"""
+    repo = os.path.abspath(os.path.join(os.path.dirname(__file__),
+                                        "..", ".."))
+    d = os.path.join(repo, "agents", "rust")
+    try:
+        r = subprocess.run(
+            ["cargo", "build", "--release", "--example", name],
+            cwd=d, capture_output=True, text=True, timeout=timeout)
+    except OSError:
+        pytest.skip("cargo unavailable")
+    assert r.returncode == 0, r.stderr[-2000:]
+    return os.path.join(d, "target", "release", "examples", name)
