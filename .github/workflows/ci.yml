@@ -52,9 +52,11 @@ jobs:
   # allocator, so ASan sees exact buffer bounds and use-after-free of
   # pool memory (destroyed request/connection pools).
   # UBSan is added on top; -fno-sanitize=alignment because nginx core
-  # does unaligned loads/stores by design (HTTP/2 framing), and
-  # -fno-sanitize=nonnull-attribute because core also does
-  # memcpy(dst, NULL, 0) for empty strings (e.g. proxy vars.uri).
+  # does unaligned loads/stores by design (HTTP/2 framing).
+  # nonnull-attribute stays on: nginx core does memcpy(dst, NULL, 0)
+  # for empty strings (e.g. proxy vars.uri), so reports from core
+  # sources (src/...) are listed but do not fail the job; reports in
+  # module/ do. UBSAN_OPTIONS suppressions cannot be used (see below).
   integration-asan:
     runs-on: ubuntu-latest
     env:
@@ -73,7 +75,7 @@ jobs:
           ./configure --add-dynamic-module=$GITHUB_WORKSPACE/module \
                       --with-http_ssl_module --with-http_v2_module \
                       --with-debug \
-                      --with-cc-opt='-fsanitize=address,undefined -fno-sanitize=alignment -fno-sanitize=nonnull-attribute -DNGX_DEBUG_PALLOC=1 -fno-omit-frame-pointer -g' \
+                      --with-cc-opt='-fsanitize=address,undefined -fno-sanitize=alignment -DNGX_DEBUG_PALLOC=1 -fno-omit-frame-pointer -g' \
                       --with-ld-opt='-fsanitize=address,undefined' \
                       --prefix=$PWD/../install
           make -j"$(nproc)" && make install
@@ -111,13 +113,19 @@ jobs:
             echo "cannot scan $ASAN_LOG_DIR/pytest for UBSan reports"
             rc=1
           elif [ "$g" = 0 ]; then
-            echo "== UBSan reports (count, site)"
             sed -E 's/^[^:]*error\.log://; s#^.*/module/#module/#; s/ 0x[0-9a-f]+//g' ubsan.txt \
-              | sort | uniq -c | sort -rn
-            sed 's#^.*/pytest/##; s#/.*##' ubsan.txt | sort -u > ubsan-tests.txt
-            echo "== tests ($(wc -l < ubsan-tests.txt), first 20)"
-            head -20 ubsan-tests.txt
-            rc=1
+              > ubsan-sites.txt
+            echo "== UBSan reports (count, site)"
+            sort ubsan-sites.txt | uniq -c | sort -rn
+            if grep -q '^module/' ubsan-sites.txt; then
+              grep '/module/' ubsan.txt | sed 's#^.*/pytest/##; s#/.*##' \
+                | sort -u > ubsan-tests.txt
+              echo "== tests with module reports ($(wc -l < ubsan-tests.txt), first 20)"
+              head -20 ubsan-tests.txt
+              rc=1
+            else
+              echo "UBSan: nginx core sites only (not this module), not failing"
+            fi
           fi
           [ "$rc" = 0 ] && echo "no sanitizer reports"
           exit $rc

@@ -2941,6 +2941,55 @@ def test_h2fp_priority_cap(stack):
 
 
 @requires_h2
+@pytest.mark.parametrize("split", ["half", "empty_fragments"])
+def test_h2fp_header_block_across_continuation(stack, split):
+    """A header block split over HEADERS + CONTINUATION frames is
+    gathered by the h2 tee (hblk_add) and still fingerprinted. "half":
+    HEADERS without END_HEADERS carrying half the block, then a
+    CONTINUATION with the rest. "empty_fragments": an empty HEADERS and
+    an empty CONTINUATION before the one with the block. Under UBSan
+    (nonnull-attribute) the first fragment must not memcpy from or into
+    a NULL buffer with length 0."""
+    s = stack(agents_rules=[ALLOW],
+              srv_extra="xngin_h2_inspect on; http2 on;").start()
+    block = h2.headers_block(H2_ORDER, scheme="http",
+                             authority="127.0.0.1")
+    if split == "half":
+        cut = len(block) // 2
+        frames = [h2.frame(h2.HEADERS, 0x1, 3, block[:cut]),
+                  h2.frame(h2.CONTINUATION, 0x4, 3, block[cut:])]
+    else:
+        frames = [h2.frame(h2.HEADERS, 0x1, 3, b""),
+                  h2.frame(h2.CONTINUATION, 0x0, 3, b""),
+                  h2.frame(h2.CONTINUATION, 0x4, 3, block)]
+    sock = h2.connect("127.0.0.1", s.listen_port, use_ssl=False)
+    try:
+        sock.sendall(h2.PREFACE + h2.settings_frame(H2_SETTINGS)
+                     + h2.window_update(0, H2_WINDOW) + b"".join(frames))
+        sock.settimeout(5)
+        out = b""
+        while b"\x00\x00\x00\x03" not in out:     # response on stream 3
+            chunk = sock.recv(65535)
+            if not chunk:
+                break
+            out += chunk
+    finally:
+        sock.close()
+    if split == "half":
+        n = _last_notify(s.agents[0])
+        assert n.get("h2-fp") == h2.akamai_fp(H2_SETTINGS, H2_WINDOW, [],
+                                              H2_ORDER)
+    else:
+        # nginx refuses the empty-fragment stream itself; the worker
+        # survives and the next h2 connection is fingerprinted
+        _h2_request(s, use_ssl=False)
+        n = _last_notify(s.agents[0])
+        assert n.get("h2-fp") == h2.akamai_fp(H2_SETTINGS, H2_WINDOW,
+                                              H2_PRIOS, H2_ORDER)
+    assert "exited on signal" not in s.error_log()
+
+
+@requires_h2
 def test_h2fp_skip_marks_notify(stack):
     """an h2 conn that overflows the 8KB fp window pre-HEADERS gets
     fp-skipped=h2-fp on the notify instead of a fingerprint."""
