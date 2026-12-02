@@ -1,0 +1,123 @@
+name: dist
+# Per-distro module builds + packages (.deb/.rpm/.apk) with provenance
+# attestation.  Each cell runs packaging/build.sh inside the distro image;
+# see docs/packaging.md for the lane model.
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    paths:
+      - 'packaging/**'
+      - '.github/workflows/dist.yml'
+      - 'module/**'
+      - 'ssl-fingerprint/**'
+      - 'common/**'
+  workflow_dispatch:
+    inputs:
+      distros:
+        description: 'comma-separated target subset (e.g. debian13,alpine3.24); empty = all'
+        default: ''
+      skip_smoke:
+        description: 'skip in-container load+smoke validation'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # ---------- amd64 ----------
+          - {name: debian12-amd64,    image: 'debian:12-slim',      target: debian12,    arch: amd64, runner: 'ubuntu-24.04'}
+          - {name: debian13-amd64,    image: 'debian:13-slim',      target: debian13,    arch: amd64, runner: 'ubuntu-24.04'}
+          - {name: ubuntu22.04-amd64, image: 'ubuntu:22.04',        target: ubuntu22.04, arch: amd64, runner: 'ubuntu-24.04'}
+          - {name: ubuntu24.04-amd64, image: 'ubuntu:24.04',        target: ubuntu24.04, arch: amd64, runner: 'ubuntu-24.04'}
+          - {name: ubuntu26.04-amd64, image: 'ubuntu:26.04',        target: ubuntu26.04, arch: amd64, runner: 'ubuntu-24.04'}
+          - {name: ubuntu26.10-amd64, image: 'ubuntu:26.10',        target: ubuntu26.10, arch: amd64, runner: 'ubuntu-24.04'}
+          - {name: almalinux9-amd64,  image: 'almalinux:9',         target: almalinux9,  arch: amd64, runner: 'ubuntu-24.04'}
+          - {name: almalinux10-amd64, image: 'almalinux:10',        target: almalinux10, arch: amd64, runner: 'ubuntu-24.04'}
+          - {name: alpine3.22-amd64,  image: 'alpine:3.22',         target: alpine3.22,  arch: amd64, runner: 'ubuntu-24.04'}
+          - {name: alpine3.23-amd64,  image: 'alpine:3.23',         target: alpine3.23,  arch: amd64, runner: 'ubuntu-24.04'}
+          - {name: alpine3.24-amd64,  image: 'alpine:3.24',         target: alpine3.24,  arch: amd64, runner: 'ubuntu-24.04'}
+          # ---------- arm64 ----------
+          - {name: debian13-arm64,    image: 'debian:13-slim',      target: debian13,    arch: arm64, runner: 'ubuntu-24.04-arm'}
+          - {name: ubuntu24.04-arm64, image: 'ubuntu:24.04',        target: ubuntu24.04, arch: arm64, runner: 'ubuntu-24.04-arm'}
+          - {name: almalinux9-arm64,  image: 'almalinux:9',         target: almalinux9,  arch: arm64, runner: 'ubuntu-24.04-arm'}
+          - {name: alpine3.24-arm64,  image: 'alpine:3.24',         target: alpine3.24,  arch: arm64, runner: 'ubuntu-24.04-arm'}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: build + validate + package in distro image
+        if: github.event_name != 'workflow_dispatch' || inputs.distros == '' || contains(format(',{0},', inputs.distros), format(',{0},', matrix.target))
+        env:
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.arch }}
+          SKIP_SMOKE: ${{ inputs.skip_smoke || '0' }}
+        run: |
+          docker run --rm --platform "linux/${ARCH}" \
+            --volume "$GITHUB_WORKSPACE:/src:ro" --workdir /src \
+            --volume "$RUNNER_TEMP/dist:/out" \
+            --env TARGET --env SKIP_SMOKE --env CI=1 \
+            --env DEBIAN_FRONTEND=noninteractive \
+            "${{ matrix.image }}" \
+            sh -c 'command -v bash >/dev/null 2>&1 || apk add -q bash 2>/dev/null || true;
+                   exec bash /src/packaging/build.sh'
+
+      - name: attest build provenance
+        if: github.event_name != 'pull_request' && hashFiles(format('{0}/dist/*', runner.temp)) != ''
+        uses: actions/attest@v4
+        with:
+          subject-path: ${{ runner.temp }}/dist/*
+
+      - uses: actions/upload-artifact@v7
+        if: github.event_name != 'workflow_dispatch' || inputs.distros == '' || contains(format(',{0},', inputs.distros), format(',{0},', matrix.target))
+        with:
+          name: dist-${{ matrix.name }}
+          path: ${{ runner.temp }}/dist/
+          if-no-files-found: error
+
+  release:
+    name: upload release assets
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
+
+      - name: generate checksums
+        working-directory: dist
+        run: sha256sum -- * > SHA256SUMS
+
+      - name: create release and upload assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$RELEASE_TAG" > /dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" dist/* --clobber
+          else
+            gh release create "$RELEASE_TAG" dist/* \
+              --verify-tag --title "$RELEASE_TAG" --generate-notes
+          fi

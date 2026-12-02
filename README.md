@@ -274,6 +274,28 @@ RUN_TESTS=0 test/awslc/build.sh         # build only, prints env exports
 AWSLC_TAG=v1.62.0 QUIC=0 test/awslc/build.sh   # pinned tag, no h3
 ```
 
+## Prebuilt packages
+
+The `dist` workflow ships `.deb`/`.rpm`/`.apk` packages and bare `.so`s
+for Debian 12/13, Ubuntu 22.04–26.10, AlmaLinux 9/10, and Alpine
+3.22–3.24 (amd64 + arm64), with per-artifact provenance attestation and
+`SHA256SUMS` on `v*` releases:
+
+- **distro packages** install onto the stock `apt/dnf/apk install
+  nginx`: the ssl-fingerprint pair works on every supported distro;
+  `ngx_http_xngin` requires the distro's nginx ≥ 1.29/1.30 (currently
+  Ubuntu 26.10, Alpine 3.24+/edge).
+- **nginx.org packages** target `nginx.org` mainline+stable binary
+  packages (`--with-compat`) on deb/rpm distros.
+
+Every module is `nginx -t` validated inside its distro container plus a
+live TLS smoke check and a wrong-version negative control. The xngin
+and ssl-fingerprint packages are mutually exclusive (they conflict via
+package metadata — both claim the same per-connection SSL storage slot,
+so they must never be `load_module`'d together); pick one per nginx
+instance. Lane model, floors, and reproduce-locally instructions:
+`docs/packaging.md`. Verify artifacts with `gh attestation verify <file>`.
+
 ## Standalone TLS fingerprinting (`ssl-fingerprint/`)
 
 A self-contained, **patch-free** alternative to
@@ -349,7 +371,8 @@ and patch-free TLS/TCP/h2/h3 fingerprint visibility.
 | `agents/go/` | `xngin-go` SDK + **edge-guard** (IP ACL + rate limit) and **ja4-fp** (JA4 fingerprint → headers + vars) agents |
 | `agents/rust/` | `xngin-rs` SDK + **mini-waf** (regex rules + anomaly score) and **crs-waf** (OWASP CRS via `zentinel-modsec`, per-vhost rulesets) agents |
 | `test/` | pytest harness, scriptable stub agent (3rd impl), conformance vectors, benches, fuzz targets |
-| `docs/` | architecture, latency analysis, benchmarks, config reference, examples, multi-vhost policies |
+| `packaging/` | `dist` workflow driver — per-distro container builds, smoke validation, .deb/.rpm/.apk packaging |
+| `docs/` | architecture, latency analysis, benchmarks, config reference, examples, multi-vhost policies, packaging |
 
 See `AGENTS.md` for build/test commands.
 

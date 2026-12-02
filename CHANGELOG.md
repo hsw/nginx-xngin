@@ -3,6 +3,25 @@
 ## [Unreleased]
 
 ### Added
+- `dist` workflow + `packaging/` scripts: per-distro container builds
+  producing `.deb`/`.rpm`/`.apk` packages and bare `.so`s for Debian
+  12/13, Ubuntu 22.04–26.10, AlmaLinux 9/10, and Alpine 3.22–3.24
+  (amd64 + arm64). Two lanes per cell: the distro lane replays the
+  distro's own `nginx -V` args so modules load into the stock packaged
+  nginx (ssl-fingerprint pair everywhere; `ngx_http_xngin` where the
+  distro nginx is ≥ 1.29/1.30 — today Ubuntu 26.10 and Alpine 3.24+),
+  and nginx.org mainline+stable lanes build `--with-compat` for
+  nginx.org package users. Every artifact is `nginx -t` + live TLS
+  smoke validated in-container (wrong-version negative control
+  included), `actions/attest`-attested, and released with
+  `SHA256SUMS` on `v*` tags. The two module families are mutually
+  exclusive — packages declare the opposing family as a conflict
+  (`Conflicts:` on deb/rpm, `!` depends on apk) because
+  `ngx_http_xngin` and the `ssl-fingerprint` pair both claim SSL
+  app_data slot 0 and the single ctx `SSL_CTX_set_msg_callback`;
+  co-loaded they type-confuse each other's hello structs and workers
+  SIGSEGV. Smoke validates each family in isolation. See
+  `docs/packaging.md`
 - `xngin_res_oversize pass|fail` (default `pass`): policy for responses
   over `xngin_res_body_max`. `fail` runs the `xngin_fail` policy (503
   under `fail close`) instead of releasing uninspected bytes on all
