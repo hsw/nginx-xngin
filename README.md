@@ -1,122 +1,137 @@
-# xngin
+# xngin (external engine for nginx)
 
 [![CI](https://github.com/ne4u/nginx-xngin/actions/workflows/ci.yml/badge.svg)](https://github.com/ne4u/nginx-xngin/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0%20%2B%20Commons%20Clause-blue)](LICENSE)
 
-Engine and agent offload protocol for nginx traffic decisions. An http 
-module (`ngx_http_xngin_module`) offloads request allow/deny/mutate 
-decisions to N external agents — local (Unix sockets) or remote (TCP) — 
-over **XNAP**, a custom low-latency multiplexed binary protocol. Use it
-for WAF, ACL, rate limiting, bot detection, auth, fraud scoring, 
-anything.
+**Programmable traffic decisions for nginx.** `ngx_http_xngin_module`
+offloads allow/deny/mutate decisions to external agents — written in
+any language, running out-of-process, hot-updatable without touching
+nginx — over **XNAP**, a multiplexed binary protocol carried on Unix
+sockets or TCP. A blocking decision costs about **5µs** against a
+native agent; async observation and cache hits are indistinguishable
+from baseline.
 
 ```
-GET / ──► nginx ──NOTIFY──► agent ──VERDICT──► allow → upstream
+GET /api ──► nginx ──NOTIFY──► agent ──VERDICT──► allow ──► upstream
+                 (multiplexed frames)            deny / redirect / mutate
 ```
+
+Use it for WAF, bot mitigation, ACLs, rate limiting, auth, fraud
+scoring — anywhere the decision logic changes faster than nginx
+config, or is easier to express in Go, Rust, or Python than in C or
+`nginx.conf`.
+
+## Why
+
+HAProxy has SPOE, Envoy has ext_proc, Fastly has a closed commercial
+module. nginx has `auth_request` (headers-only, one subrequest per
+decision), njs (in-process, single-threaded JS), and proxy-wasm
+(in-process sandbox). There is no open, spec'd, mutation-capable
+decision-offload protocol for nginx — XNAP is that, on a ~400-line
+zero-dependency codec with Go, Rust, and Python implementations kept
+in lockstep by shared conformance vectors.
+
+The fingerprints are a second story: JA4 / JA4H / JA4T / JA4L and
+h2/h3 (Akamai-format) client fingerprints on a **stock, unpatched
+nginx binary** — previously this required patching nginx and OpenSSL
+sources ([phuslu/nginx-ssl-fingerprint](https://github.com/phuslu/nginx-ssl-fingerprint))
+or a FoxIO nginx patch (JA4T).
 
 ## Features
 
-- **Multiplexed persistent conns**: many requests share one conn per
-  worker↔agent; stream-id demux; ~1 local RTT per decision
-- **Scale to N agents**: `xngin_agent_group` of mixed UDS/TCP servers,
-  weights, keepalive conns, PING/PONG health checks, automatic failover
-  and stream replay
-- **Blocking + async modes**: enforce on the request path, or observe
-  (detect/monitor) with zero added latency
-- **Full verdicts**: allow, deny (status + custom body), redirect,
-  request header set/unset before upstream, request body replacement,
-  response header set/unset and body replacement, `$xngin_*` variables
-- **Two-stage response handling**: blind verdict-time `res-*` ops, or a
-  held `http-response` round-trip where the agent inspects the real
-  upstream response before it's released (`xngin_response`)
-- **Verdict cache**: shm zone keyed by `xngin_cache_key`; agents opt in
-  with `cache-ttl` — repeat traffic skips the wire entirely
-- **Body inspection**: flag-gated, capped, streamed as BODY frames
-- **TLS fingerprinting**: `xngin_tls_inspect` captures the ClientHello —
-  raw `ch-raw` plus engine JA4 and JA4one (dynamic extensions dropped:
-  stable across resumption) in the NOTIFY (a `q` transport char on
-  QUIC, plus the client's QUIC transport params as `quic-tp`/`quic-tps`),
-  as `$xngin_ja4`/`$xngin_ja4one` vars; the `ja4-fp` example agent
-  recomputes JA4/JA4_r and returns them as headers and `$xngin_*` vars
-- **HTTP/2 + HTTP/3 fingerprinting**: `xngin_h2_inspect` tees the first
-  bytes off each connection (no nginx patches — installed through
-  `c->ssl->handler` on TLS and `ls->handler` for h2c/QUIC streams) and
-  produces `h2-fp` (Akamai format:
-  `settings|window_update|priorities|pseudo_header_order`) and `h3-fp`
-  (`settings|pseudo_header_order`), in the NOTIFY and as
-  `$xngin_h2fp`/`$xngin_h3fp` vars
-- **JA4H / JA4T / JA4L**: every request's `ja4h` (JA4H: method/version/
-  header-order/cookie fingerprint) + `ja4h-raw` ride the NOTIFY along
-  with `$xngin_ja4h`. On Linux, `xngin_tcp_inspect` sets `TCP_SAVE_SYN`
-  on the listener and emits `ja4t` (the client's TCP-stack fingerprint)
-  + `$xngin_ja4t` — no nginx patch, unlike the FoxIO module this is
-  derived from. `ja4l` (+`$xngin_ja4l`) approximates JA4L from the
-  TLS CH→Finished span and the socket TTL
-- **Optional mTLS to agents**: `ssl on` in the agent group — engine
-  verifies agent certs and can present its own for mutual auth; FIPS-
-  capable stacks on every SDK (OpenSSL FIPS / boringcrypto / aws-lc-rs)
-- **Tiny dependency footprint**: zlib + libbrotlidec (response-body
-  inflate for inspection); everything else is pure nginx APIs
+- **Decide in any language.** Agents are ordinary processes speaking
+  XNAP — no nginx API, no C, no Lua. The NOTIFY carries rich context:
+  method/URI/headers, src+dst IP:port, TLS version/SNI/ALPN, every
+  fingerprint, a request-id for log correlation, plus arbitrary nginx
+  variables via `xngin_var` (e.g. `$ssl_client_s_dn` → per-tenant
+  policy). SDKs for Go and Rust; a Python stub in `test/harness/` is
+  the third reference implementation.
+- **Mutate, don't just filter.** Verdicts allow, deny (status +
+  custom body), or redirect — and can set/unset request headers,
+  replace the request body, set/unset response headers, replace the
+  response body, and return `$xngin_<name>` variables for logs,
+  headers, and downstream config. `satisfy any` cannot rescue a deny.
+- **Fingerprint clients without patches.** `xngin_tls_inspect`
+  captures the raw ClientHello plus computed JA4 and JA4one (stable
+  across resumption), QUIC transport params on h3. `xngin_h2_inspect`
+  produces Akamai-format h2 and h3 fingerprints over TLS, h2c, and
+  QUIC. `xngin_tcp_inspect` adds JA4T + JA4L from the saved SYN
+  (Linux). JA4H rides every request. All of it lands in the NOTIFY
+  and as `$xngin_ja4*` / `$xngin_h2fp` / `$xngin_h3fp` / `$xngin_ja4t`
+  / `$xngin_ja4l` variables; `fp-skipped` distinguishes "absent" from
+  "lost". JA4 output is byte-identical to phuslu's patched build
+  (verified across TLS 1.2/1.3, h1/h2, GREASE hellos).
+- **Push enforcement back to the edge.** Agents send CONTROL ops —
+  `ban-ip` (403 at access phase), `ban-ja4` (**abort matching
+  ClientHellos mid-handshake**, no request ever forms), `cache-drop` —
+  scoped to the pushing agent group, with TTLs, optionally in a
+  cross-worker shm zone. Plus static `xngin_tls_deny <ja4>` for
+  handshake-time denies with no agent round-trip.
+- **Stream bodies, verdict early.** Request and response bodies flow
+  as BODY frames while the transfer is still in flight — upload and
+  analysis overlap instead of serializing. An agent can return a
+  verdict before `LAST` (headers-only decisions skip the body); the
+  engine stops forwarding. Caps, truncation signalling, and chunked/
+  undeclared-length bodies are all handled; `body-stream` lets an
+  agent stream a replacement body back for payloads bigger than one
+  frame.
+- **Hold and inspect responses.** `xngin_response` holds the upstream
+  response and runs a second `http-response` round-trip — the agent
+  sees real status/headers/body and can rewrite or deny before
+  anything reaches the client. gzip/deflate/br bodies are inflated so
+  the agent sees plaintext while the client still gets the wire
+  bytes. Oversize and uninspectable shapes have explicit pass/fail
+  policies, not silent truncation.
+- **Scale and fail deliberately.** `xngin_agent_group` pools UDS/TCP
+  agents with weights, `backup` servers, DNS `resolve`, keepalive
+  conns, PING/PONG health checks, automatic failover with stream
+  replay, and optional hash balancing for sticky agent affinity.
+  `xngin_fail open|close` (default **closed** → 503) and per-step
+  `timeout=`/`fail=`/`mode=` overrides put the degradation policy in
+  your hands. A shared-memory verdict cache (`xngin_cache_key` +
+  agent `cache-ttl`) removes repeat decisions from the wire entirely.
+- **Privacy controls built in.** `xngin_header_include` /
+  `xngin_header_exclude` decide which headers ever cross to an agent
+  — `cookie` and `authorization` stay inside nginx unless you say
+  otherwise.
+- **Observe the engine itself.** `$xngin_agent_rtt_us` split into
+  encode/syscall/agent-side microseconds, `$xngin_cache`,
+  `$xngin_error`, `$xngin_agent` (failover-visible in the access log),
+  `$xngin_reason`/`$xngin_score`, and a JSON `xngin_status` handler
+  exposing per-worker/group/conn counters.
+- **Optional mTLS to agents.** `ssl on` in the agent group — engine
+  verifies agent certs and can present its own; FIPS-capable stacks
+  on every SDK (OpenSSL FIPS / boringcrypto / aws-lc-rs).
+- **Tiny footprint.** zlib + libbrotlidec (response-body inflate);
+  everything else is pure nginx APIs — no Lua runtime, no wasm
+  sandbox, no protobuf.
 
-## Prior art
+## Performance
 
-Offloading traffic decisions to an external agent is a proven pattern —
-nginx was just missing an open implementation of it:
+Measured on loopback, macOS arm64, nginx 1.31.8; methodology and
+per-lane tables in [docs/benchmarks.md](docs/benchmarks.md).
 
-- **HAProxy [SPOE/SPOP](https://github.com/haproxy/haproxy/blob/master/doc/SPOE.txt)**
-  — the model XNAP follows: multiplexed binary frames over persistent
-  conns, `set-var` actions back to the engine. Production-proven
-  (`coraza-spoa`, `spoa-server`), but HAProxy-only.
-- **Envoy [`ext_proc`](https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/ext_proc_filter)**
-  — the same idea over gRPC bidi-streams, including streamed body
-  modes. Capable, but pulls in an h2 + HPACK + protobuf stack.
-- **Fastly (Signal Sciences) [Next-Gen WAF](https://www.fastly.com/documentation/guides/next-gen-waf/deployment-types/module-agent-deployment/nginx-module/about-the-nginx-module/)**
-  — a commercial nginx C module doing request→agent RPC over UDS/TCP
-  for allow/block/rate-limit verdicts. Validates the architecture at
-  scale, but closed-source and WAF-specific.
-- **ICAP (RFC 3507)** — request/response content adaptation; mostly AV
-  scanning, heavyweight, no multiplexing.
-- **In-process alternatives** — [`ngx_wasm_module`](https://github.com/Kong/ngx_wasm_module)
-  (proxy-wasm), njs, `auth_request` subrequests: either no agent at
-  all or headers-only decisions.
+| lane | added latency vs baseline | throughput |
+|---|---|---|
+| blocking, C agent (~1µs CPU) | **+0µs** — round-trip ≈5µs | 63k vs 64k rps baseline |
+| blocking, Go agent | +12µs | ~55k rps |
+| blocking, Go agent **mTLS** | +17µs | ~54k rps |
+| async (detect/monitor) | free (noise) | baseline |
+| verdict cache hit | free (noise) | baseline |
+| response inspection | ≈ blocking (streamed overlap) | ~38k rps |
 
-**The gap**: no open, spec'd, mutation-capable offload protocol for
-nginx. XNAP combines what none of the above do together — streamed
-bodies with early verdicts, full request/response mutation, agent
-output as first-class `$xngin_*` variables for logs and headers, and
-TLS ClientHello/JA4 + h2/h3 fingerprint visibility — on a ~400-line
-zero-dependency codec.
-
-## Repo
-
-| path | what |
-|---|---|
-| `SPEC.md` | XNAP wire protocol (v1) |
-| `module/` | the nginx module (C) |
-| `ssl-fingerprint/` | standalone patch-free JA4/h2 fingerprint module pair — phuslu/nginx-ssl-fingerprint parity without source patches |
-| `agents/go/` | `xngin-go` SDK + **edge-guard** (IP ACL + rate limit) and **ja4-fp** (JA4 fingerprint → headers + vars) agents |
-| `agents/rust/` | `xngin-rs` SDK + **mini-waf** (regex rules + anomaly score) and **crs-waf** (OWASP CRS via `zentinel-modsec`, per-vhost rulesets) agents |
-| `test/` | pytest harness, scriptable stub agent (3rd impl), conformance vectors, benches, fuzz targets |
-| `docs/` | architecture, latency analysis, benchmarks, config reference, examples, multi-vhost policies |
+Fingerprinting cost: JA4 + vhost pick + ban check ≈ **4µs per TLS
+handshake** (6µs on QUIC) — ~1–2% of handshake CPU, equal or lower
+than the source-patched alternative. When `ja4`-style capture is
+configured but unused, the deferred-parse design keeps it ~free.
 
 ## Quick start
 
 ```sh
-# requires: nginx mainline >= 1.29 or stable >= 1.30 (verified on
-#   1.29.3 / 1.30.2 / 1.31.8); --with-http_ssl_module + OpenSSL >= 1.1.1
-#   for TLS fingerprinting and agent mTLS (BoringSSL/AWS-LC/LibreSSL
-#   builds work but lose those features with a config-time warning)
-# deps: zlib + libbrotlidec dev packages
-#   macOS: brew install brotli   Debian/Ubuntu: apt-get install zlib1g-dev libbrotli-dev
-#   custom brotli prefix: BROTLI_INC=<dir>/include BROTLI_LIB="-L<dir>/lib" ./configure ...
-
-# build module against nginx source
-./configure --add-dynamic-module=$PWD/module && make modules
-
 # nginx.conf
 load_module objs/ngx_http_xngin_module.so;
 http {
-    xngin_agent_group waf { server unix:/run/waf.sock; }
+    xngin_agent_group waf { server unix:/run/xngin/waf.sock; }
     server {
         location / {
             xngin_enable on; xngin_group waf;
@@ -124,21 +139,148 @@ http {
         }
     }
 }
-
-# run an agent
-(cd agents/go   && go run ./cmd/edge-guard -listen unix:/run/waf.sock -rate 50)
-(cd agents/rust && cargo run --example mini_waf -- --listen unix:/run/waf.sock)
 ```
 
-See `AGENTS.md` for build/test commands and `docs/` for details.
+```sh
+# run an agent
+(cd agents/go   && go run ./cmd/edge-guard -listen unix:/run/xngin/waf.sock -rate 50)
+(cd agents/rust && cargo run --example mini_waf -- --listen unix:/run/xngin/waf.sock)
+```
+
+Build steps for the module are below; the full directive and verdict
+reference is [docs/config-reference.md](docs/config-reference.md).
+
+## Writing an agent
+
+An agent accepts a connection, completes the XNAP handshake, and
+answers NOTIFY streams with VERDICTs. With the Go SDK that's ~20
+lines:
+
+```go
+package main
+
+import (
+	"context"
+	"log"
+	"strings"
+
+	"github.com/xngin/xngin-go/xngin"
+)
+
+func main() {
+	srv := &xngin.Server{Handler: xngin.HandlerFunc(
+		func(ctx context.Context, r *xngin.Request) (*xngin.Verdict, error) {
+			if strings.Contains(r.Get("uri"), "..") {
+				return xngin.Deny(403, "traversal"), nil
+			}
+			v := xngin.Allow()
+			v.Vars = map[string]string{"score": "0"} // → $xngin_score
+			return v, nil
+		}),
+	}
+	log.Fatal(srv.ListenAndServe("unix:/run/xngin/waf.sock"))
+}
+```
+
+`r.Fields` carries the full NOTIFY context — `src-ip`, `sni`,
+`alpn`, `ja4`, `h2-fp`, `ja4t`, `vars`, `body-len`, and more (§4.1 of
+[SPEC.md](SPEC.md)); `r.Header` is the filtered header multi-map and
+`r.Body` accumulates streamed BODY frames. `EarlyHandler` agents can
+verdict before the body finishes arriving, and `Server.PushControl`
+sends ban/cache-drop ops on the push channel.
+
+The Rust SDK (`agents/rust/`) exposes the same surface; the Python
+stub (`test/harness/stub_agent.py`) is a readable minimal
+implementation — XNAP is small enough to implement from the spec in
+an afternoon.
+
+## Compiling
+
+### Requirements
+
+- nginx **mainline ≥ 1.29 or stable ≥ 1.30** (verified on
+  1.29.3 / 1.30.2 / 1.31.8), built or configured from source
+- zlib + brotli dev packages:
+  `brew install brotli` (macOS) /
+  `apt-get install zlib1g-dev libbrotli-dev` (Debian/Ubuntu).
+  Custom brotli prefix:
+  `BROTLI_INC=<dir>/include BROTLI_LIB="-L<dir>/lib" ./configure ...`
+- `--with-http_ssl_module` + **OpenSSL ≥ 1.1.1** for TLS
+  fingerprinting and agent mTLS. BoringSSL/AWS-LC/LibreSSL builds
+  work but degrade gracefully (config-time warning, fingerprinting
+  off; see the AWS-LC subsection below — it's the fully-supported
+  alternative).
+- `--with-http_v2_module` for h2 fingerprints,
+  `--with-http_v3_module` for QUIC/h3.
+
+### Build
+
+```sh
+curl -sO https://nginx.org/download/nginx-<VER>.tar.gz
+tar xzf nginx-<VER>.tar.gz && cd nginx-<VER>
+
+./configure --add-dynamic-module=/path/to/repo/module \
+            --with-http_ssl_module --with-http_v2_module
+            # macOS Homebrew pcre2/brotli:
+            # --with-cc-opt="-I/opt/homebrew/include" \
+            # --with-ld-opt="-L/opt/homebrew/lib"
+
+make modules      # → objs/ngx_http_xngin_module.so
+make              # a matching nginx binary for testing
+```
+
+The `.so` must be built against the same nginx version **and** the
+same `./configure` arguments as the binary that loads it — re-running
+`./configure` with different args changes the module signature and
+`load_module` fails with "module is not binary compatible". On
+macOS, `rm` an already-loaded `.so` before copying a new build over
+it (overwriting in place invalidates the loaded code signature).
+
+Then `load_module objs/ngx_http_xngin_module.so;` in `nginx.conf`.
+
+### Building against AWS-LC
+
+AWS-LC is a fully supported TLS backend — the CI lane is green
+including h3/QUIC fingerprints — and gets you FIPS-capable crypto
+for the agent links. Two requirements: AWS-LC **≥ v1.58.0** (earlier
+tags either fail to compile or silently stub out TLS fingerprinting)
+and a fresh nginx source tree (never reuse an OpenSSL-configured
+one — configure-arg mismatches break the module signature).
+
+```sh
+# 1. build AWS-LC (needs cmake, a C toolchain, Go and Perl for codegen)
+cmake -S aws-lc -B aws-lc-build -DCMAKE_BUILD_TYPE=Release \
+      -DBUILD_TESTING=OFF -DCMAKE_INSTALL_PREFIX=$PWD/awslc-install
+cmake --build aws-lc-build --target install -j
+
+# 2. configure nginx + module against it — static .a paths plus a -L
+#    so nginx's openssl feature check doesn't resolve a system libssl
+./configure --add-dynamic-module=/path/to/repo/module \
+    --with-http_ssl_module --with-http_v2_module --with-http_v3_module \
+    --with-cc-opt="-I$PWD/awslc-install/include" \
+    --with-ld-opt="-L$PWD/awslc-install/lib \
+                   $PWD/awslc-install/lib/libssl.a \
+                   $PWD/awslc-install/lib/libcrypto.a"
+make modules && make
+```
+
+`test/awslc/build.sh` automates the whole lane — resolves and builds
+the latest AWS-LC v1.x tag, builds nginx + module, and runs the
+integration suite against it:
+
+```sh
+test/awslc/build.sh                     # build + run tests
+RUN_TESTS=0 test/awslc/build.sh         # build only, prints env exports
+AWSLC_TAG=v1.62.0 QUIC=0 test/awslc/build.sh   # pinned tag, no h3
+```
 
 ## Standalone TLS fingerprinting (`ssl-fingerprint/`)
 
 A self-contained, **patch-free** alternative to
 [phuslu/nginx-ssl-fingerprint](https://github.com/phuslu/nginx-ssl-fingerprint)
-for anyone who only wants JA4 / HTTP2 fingerprints as nginx variables:
-no nginx or OpenSSL source patches, no agent machinery — loads into a
-stock nginx binary with `load_module`.
+for anyone who only wants JA4 / HTTP2 fingerprints as nginx
+variables: no nginx or OpenSSL source patches, no agent machinery —
+loads into a stock nginx binary with `load_module`.
 
 - `$http_ssl_ja4`, `$http_ssl_greased`, `$http2_fingerprint` (Akamai
   `settings|window_update|priorities|pseudo_header_order`) behind a
@@ -169,6 +311,47 @@ http {
     }
 }
 ```
+
+## Prior art
+
+Offloading traffic decisions to an external agent is a proven pattern —
+nginx was just missing an open implementation of it:
+
+- **HAProxy [SPOE/SPOP](https://github.com/haproxy/haproxy/blob/master/doc/SPOE.txt)**
+  — the model XNAP follows: multiplexed binary frames over persistent
+  conns, `set-var` actions back to the engine. Production-proven
+  (`coraza-spoa`, `spoa-server`), but HAProxy-only.
+- **Envoy [`ext_proc`](https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/ext_proc_filter)**
+  — the same idea over gRPC bidi-streams, including streamed body
+  modes. Capable, but pulls in an h2 + HPACK + protobuf stack.
+- **Fastly (Signal Sciences) [Next-Gen WAF](https://www.fastly.com/documentation/guides/next-gen-waf/deployment-types/module-agent-deployment/nginx-module/about-the-nginx-module/)**
+  — a commercial nginx C module doing request→agent RPC over UDS/TCP
+  for allow/block/rate-limit verdicts. Validates the architecture at
+  scale, but closed-source and WAF-specific.
+- **ICAP (RFC 3507)** — request/response content adaptation; mostly AV
+  scanning, heavyweight, no multiplexing.
+- **In-process alternatives** — [`ngx_wasm_module`](https://github.com/Kong/ngx_wasm_module)
+  (proxy-wasm), njs, `auth_request` subrequests: either no agent at
+  all or headers-only decisions.
+
+XNAP combines what none of the above do together — streamed bodies
+with early verdicts, full request/response mutation, agent output as
+first-class `$xngin_*` variables, agent-pushed handshake-level bans,
+and patch-free TLS/TCP/h2/h3 fingerprint visibility.
+
+## Repo
+
+| path | what |
+|---|---|
+| `SPEC.md` | XNAP wire protocol (v1) |
+| `module/` | the nginx module (C) |
+| `ssl-fingerprint/` | standalone patch-free JA4/h2 fingerprint module pair — phuslu/nginx-ssl-fingerprint parity without source patches |
+| `agents/go/` | `xngin-go` SDK + **edge-guard** (IP ACL + rate limit) and **ja4-fp** (JA4 fingerprint → headers + vars) agents |
+| `agents/rust/` | `xngin-rs` SDK + **mini-waf** (regex rules + anomaly score) and **crs-waf** (OWASP CRS via `zentinel-modsec`, per-vhost rulesets) agents |
+| `test/` | pytest harness, scriptable stub agent (3rd impl), conformance vectors, benches, fuzz targets |
+| `docs/` | architecture, latency analysis, benchmarks, config reference, examples, multi-vhost policies |
+
+See `AGENTS.md` for build/test commands.
 
 ## License
 
