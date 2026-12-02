@@ -41,7 +41,7 @@ jobs:
       - env:
           XNGIN_NGINX_BIN: ${{ github.workspace }}/install/sbin/nginx
           XNGIN_MODULE_SO: ${{ github.workspace }}/nginx-1.31.8/objs/ngx_http_xngin_module.so
-        run: python3 -m pytest test/cases -q
+        run: python3 -m pytest test/cases -q -rfExX
 
   # Memory-error job following the nginx development guide,
   # "Debugging memory issues":
@@ -103,7 +103,7 @@ jobs:
           # stderr = each test's error.log under --basetemp; checked below.
         run: |
           mkdir -p "$ASAN_LOG_DIR"
-          python3 -m pytest test/cases -q --basetemp="$ASAN_LOG_DIR/pytest"
+          python3 -m pytest test/cases -q -rfExX --basetemp="$ASAN_LOG_DIR/pytest"
       - name: fail on sanitizer reports
         if: always()
         run: |
