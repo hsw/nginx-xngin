@@ -1,0 +1,350 @@
+"""Known bugs at af9bf62: request lifecycle, agent connection and
+protocol. Each test is xfail(strict): when the bug is fixed the test
+XPASSes and CI fails until the marker is removed."""
+
+import os
+import socket
+import sys
+import time
+import zlib
+
+import pytest
+
+import stacklib
+from resp_path_util import (chunk, raw_backend, rules,  # noqa: F401
+                            slow_handler, split_responses, xloc)
+
+
+def _log_lines(s):
+    return s.access_log().splitlines()
+
+
+def _read_until_eof(sock, timeout):
+    """Read until EOF or *timeout*. Returns (bytes, eof)."""
+    buf, deadline = b"", time.monotonic() + timeout
+    while True:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return buf, False
+        sock.settimeout(left)
+        try:
+            d = sock.recv(65536)
+        except socket.timeout:
+            return buf, False
+        except ConnectionResetError:
+            return buf, True
+        if not d:
+            return buf, True
+        buf += d
+
+
+# ---------------------------------------------------------------- N-1
+
+GONE_RULES = {"default": {"action": "allow"}, "rules": [
+    {"match": {"uri_contains": "/slowdeny"}, "behavior": {"delay_ms": 300},
+     "verdict": {"action": "deny", "status": 403}},
+    {"match": {"uri_contains": "/hang"}, "behavior": {"drop": True}},
+]}
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    "N-1: client gone before a deny/fail-close verdict: expected "
+    "request finalized (log line, fd closed), actual request "
+    "leaked in CLOSE-WAIT with no log line"))
+@pytest.mark.parametrize("client", ["close", "shutwr"])
+@pytest.mark.parametrize("path", ["/slowdeny", "/hang"],
+                         ids=["deny", "failclose"])
+def test_client_gone_before_terminal_verdict_finalizes(stack, path, client):
+    """A client that closes (or half-closes) before a deny or fail-close
+    verdict arrives: the request must still finalize, close the client
+    conn and write its access-log line."""
+    s = stack(agents_rules=[GONE_RULES], fail="close").start()
+    n0 = len(_log_lines(s))
+    c = socket.create_connection(("127.0.0.1", s.listen_port), timeout=3)
+    c.sendall(f"GET {path} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+    if client == "close":
+        c.close()
+    else:
+        c.shutdown(socket.SHUT_WR)
+        _, eof = _read_until_eof(c, 3.0)
+        c.close()
+        assert eof, "server never closed the half-closed connection"
+    deadline = time.monotonic() + 3.0
+    while len(_log_lines(s)) == n0 and time.monotonic() < deadline:
+        time.sleep(0.1)
+    assert len(_log_lines(s)) > n0, "no access-log line for the request"
+
+
+# -------------------------------------------------------- ffee870-ref
+
+_NEXT_LOC = "location = /next { return 200 \"SECOND\\n\"; }\n"
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    "ffee870-ref: body-less response deny while upstream still "
+    "sends: expected pipelined request answered, actual spare "
+    "request ref leaks the conn and it is never answered"))
+def test_nobody_response_deny_releases_conn(stack, raw_backend):
+    """Early status-only response deny (nginx 403 page) while the
+    upstream is still sending: the conn must be released so the
+    pipelined next request is answered."""
+    total, pieces = 400000, 8
+    head = (b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n"
+            b"Content-Length: %d\r\nConnection: close\r\n\r\n" % total)
+    be = raw_backend({"/ed": slow_handler(
+        head, [b"z" * (total // pieces)] * pieces, 0.2)})
+    blocks = xloc("/ed", f"proxy_pass http://{be.addr};").replace(
+        "xngin_res_body_max 64k;", "xngin_res_body_max 1m;") + _NEXT_LOC
+    r = rules(res_rules=[{"match": {}, "behavior": {"early": True},
+                          "verdict": {"action": "deny", "status": 403}}])
+    s = stack(agents_rules=[r], loc_blocks=blocks).start()
+    c = socket.create_connection(("127.0.0.1", s.listen_port), timeout=3)
+    c.sendall(b"GET /ed HTTP/1.1\r\nHost: a\r\n\r\n"
+              b"GET /next HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+    buf, eof = _read_until_eof(c, 5.0)
+    c.close()
+    assert buf.startswith(b"HTTP/1.1 403"), buf[:40]
+    assert b"SECOND" in buf and eof, \
+        f"pipelined request not answered (eof={eof})"
+
+
+# ----------------------------------------------------------- tls-ping
+
+# stub_agent wrapper: prints PING per keepalive PING, stops reading for
+# PAUSE seconds at the first http-response NOTIFY (transport paused too,
+# so nothing is drained in the background), and prints PROTO-ERROR when
+# the frame stream desyncs.
+_PAUSE_AGENT = r'''
+import asyncio, sys
+sys.path.insert(0, HARNESS)
+import stub_agent as sa, xnap
+
+PAUSE = float(sys.argv.pop(1))
+_feed = xnap.feed
+
+
+def feed(buf, max_frame=None):
+    try:
+        frames, rest = _feed(buf, max_frame=max_frame)
+    except xnap.ProtoError as e:
+        print("PROTO-ERROR", e, flush=True)
+        raise
+    for fr in frames:
+        if fr.type not in range(1, 11):
+            print("PROTO-ERROR bad frame type", fr.type, flush=True)
+    return frames, rest
+
+
+xnap.feed = feed
+_run = sa.Conn.run
+_handle = sa.Conn.handle
+
+
+async def run(self, reader, writer):
+    self.w = writer
+    return await _run(self, reader, writer)
+
+
+async def handle(self, fr):
+    if fr.type == xnap.FT_PING:
+        print("PING", flush=True)
+    if (fr.type == xnap.FT_NOTIFY and not getattr(self, "_paused", False)
+            and fr.notify_msg()[0] == "http-response"):
+        self._paused = True
+        self.stalled = True
+        self.w.transport.pause_reading()
+
+        def resume():
+            self.stalled = False
+            self.w.transport.resume_reading()
+        asyncio.get_running_loop().call_later(PAUSE, resume)
+    return await _handle(self, fr)
+
+sa.Conn.run = run
+sa.Conn.handle = handle
+asyncio.run(sa.main())
+'''
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    "tls-ping: PING queued while a materialized BODY pkt heads "
+    "the send queue: expected PING after the frame, actual PING "
+    "inside the BODY frame (agent stream desync)"))
+def test_ping_not_inside_materialized_body_frame(stack, tmp_path):
+    """A held 512 KiB response whose agent stops reading; the request
+    times out (queued borrowed BODY pkts are materialized) and a
+    keepalive PING fires before the agent resumes: frames stay intact."""
+    harness = os.path.dirname(stacklib.__file__)
+    script = tmp_path / "pause_agent.py"
+    script.write_text(f"HARNESS = {harness!r}\n" + _PAUSE_AGENT)
+    r = rules(rcvbuf=4096)
+    # a static file queues the whole body before the first write, so the
+    # send queue always stalls mid-frame. The request goes out right
+    # after a PING; from there it ends ~0.6s in (300ms timeout + one
+    # retry) and materializes the queue, the next PING fires at ~1s, the
+    # agent resumes at 1.6s and the PING after that is not due before 2s.
+    (tmp_path / "big").write_bytes(b"z" * 524288)
+    blocks = ("location = /big { xngin_enable on; xngin_group pg; "
+              "xngin_timeout 300ms; xngin_fail close; xngin_response on; "
+              f"xngin_res_body_max 1m; root {tmp_path}; }}\n")
+    s = stack(agents_rules=[r], loc_blocks=blocks, timeout="2s",
+              extra_groups={"pg": {"servers": [0],
+                                   "extra": "ping_interval 1s;"}})
+    a = s.agents[0]
+    a.cmd = [sys.executable, str(script), "1.6", "--listen", "{listen}",
+             "--rules", a.rules_file, "--stats", a.stats_file]
+    s.start()
+    log = os.path.join(s.root, "agent0.log")
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        with open(log) as f:
+            if "PING" in f.read():
+                break
+        time.sleep(0.01)
+    st, _, _ = s.request("/big")
+    assert st == 503, st
+    time.sleep(2.5)
+    with open(log) as f:
+        errs = [ln for ln in f if "PROTO-ERROR" in ln]
+    assert not errs, errs
+
+
+# -------------------------------------------------------- #10-6-mixed
+
+_NOCAP = {"default": {"action": "allow"}, "res_default": {"action": "allow"},
+          "no_resp_cap": True, "rules": [], "res_rules": []}
+_DENY_RES = {"default": {"action": "allow"},
+             "res_default": {"action": "deny", "status": 403},
+             "rules": [], "res_rules": []}
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    "#10-6-mixed: response group {no-RESP agent, RESP agent} with "
+    "the RESP agent dead under xngin_fail close: expected 503, "
+    "actual 200 with the uninspected body"))
+def test_mixed_resp_group_resp_agent_dead_fails_closed(stack):
+    """Response group mixing an agent without RESP and one with RESP:
+    once the RESP agent is gone no conn can inspect responses, so fail
+    close must answer 503, not pass the body uninspected."""
+    up = stacklib.free_port()
+    upstream = (f"server {{ listen 127.0.0.1:{up}; "
+                f"location /small {{ return 200 \"small\\n\"; }} }}\n")
+    loc = (f"location /u/ {{ xngin_enable on; xngin_group waf; "
+           f"xngin_timeout 2s; xngin_fail close; xngin_response on; "
+           f"xngin_res_body_max 64k; xngin_response_group resp; "
+           f"proxy_pass http://127.0.0.1:{up}/; }}\n")
+    s = stack(agents_rules=[_NOCAP, _DENY_RES], server_blocks=upstream,
+              extra_groups={"resp": [0, 1]}, loc_blocks=loc).start()
+    assert s.request("/u/small")[0] == 403      # RESP agent inspects
+    s.agents[1].kill()
+    time.sleep(0.5)
+    st, _, body = s.request("/u/small")
+    assert b"small" not in body, f"uninspected body passed ({st})"
+    assert st == 503, st
+
+
+# --------------------------------------------------------- res-hdr-cl
+
+_HDR_RULES = {"default": {"action": "allow"}, "rules": [
+    {"match": {"uri_contains": "/u/cl"},
+     "verdict": {"action": "allow",
+                 "res_hdr_set": {"content-length": "3"}}},
+    {"match": {"uri_contains": "/u/te"},
+     "verdict": {"action": "allow",
+                 "res_hdr_set": {"transfer-encoding": "chunked"}}},
+], "res_default": {"action": "allow"}, "res_rules": []}
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    "res-hdr-cl: agent res-hdr-set content-length/transfer-encoding:"
+    " expected wire framing matching the body, actual agent CL/TE "
+    "on the wire (response splitting / CL+TE)"))
+@pytest.mark.parametrize("resp", ["off", "on"])
+@pytest.mark.parametrize("hdr", ["cl", "te"])
+def test_res_hdr_set_framing_headers_keep_wire_framing(stack, hdr, resp):
+    """An agent res-hdr-set of Content-Length / Transfer-Encoding must
+    not break client framing: two pipelined responses both parse with
+    the real body, and CL and TE never appear together."""
+    up = stacklib.free_port()
+    upstream = (f"server {{ listen 127.0.0.1:{up}; location / {{ "
+                f"return 200 \"upstream\\n\"; }} }}\n")
+    loc = (f"location /u/ {{ xngin_enable on; xngin_group waf; "
+           f"xngin_timeout 2s; xngin_response {resp}; "
+           f"proxy_pass http://127.0.0.1:{up}/; }}\n")
+    s = stack(agents_rules=[_HDR_RULES], server_blocks=upstream,
+              loc_blocks=loc).start()
+    c = socket.create_connection(("127.0.0.1", s.listen_port), timeout=3)
+    c.sendall(f"GET /u/{hdr} HTTP/1.1\r\nHost: x\r\n\r\n"
+              f"GET /u/plain HTTP/1.1\r\nHost: x\r\n"
+              f"Connection: close\r\n\r\n".encode())
+    buf, _ = _read_until_eof(c, 3.0)
+    c.close()
+    resps, tail = split_responses(buf)
+    assert resps, buf[:200]
+    for st, hdrs, body in resps:
+        assert not ("content-length" in hdrs and "transfer-encoding" in hdrs),\
+            f"CL {hdrs['content-length']} + TE {hdrs['transfer-encoding']}"
+        assert len(hdrs.get("transfer-encoding", [])) <= 1, hdrs
+    assert [(st, body) for st, _, body in resps] == \
+        [(200, b"upstream\n")] * 2 and not tail, (resps, tail[:60])
+
+
+# ----------------------------------------------------------- L-18-amp
+
+def _worker_pids(s):
+    with open(os.path.join(s.root, "nginx.pid")) as f:
+        master = f.read().strip()
+    pids = []
+    for p in os.listdir("/proc"):
+        if not p.isdigit():
+            continue
+        try:
+            with open(f"/proc/{p}/status") as f:
+                st = f.read()
+        except OSError:
+            continue
+        if f"\nPPid:\t{master}\n" in st:
+            pids.append(p)
+    return pids
+
+
+def _vm_hwm_kib(pid):
+    with open(f"/proc/{pid}/status") as f:
+        for ln in f:
+            if ln.startswith("VmHWM:"):
+                return int(ln.split()[1])
+    return 0
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"),
+                    reason="reads /proc")
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    "L-18-amp: gzip response of 6000 empty deflate chunks (6 B "
+    "decoded): expected worker RSS bounded, actual 16 KiB "
+    "request-pool alloc per decode call (+27 MB plain, +75 MB ASan)"))
+def test_decoder_memory_bounded_on_empty_chunks(stack, raw_backend):
+    """The incremental decoder must not allocate a fresh 16 KiB buffer
+    per call: 6000 chunks that each decode to nothing must not grow the
+    worker's peak RSS by more than a few MB."""
+    co = zlib.compressobj(6, zlib.DEFLATED, 31)
+    pieces = [co.compress(b"hello\n") + co.flush(zlib.Z_SYNC_FLUSH)]
+    pieces += [b"\x00\x00\x00\xff\xff"] * 6000     # empty stored blocks
+    pieces.append(co.flush())
+    wire = b"".join(chunk(p) for p in pieces) + b"0\r\n\r\n"
+
+    def h(c, _req):
+        c.sendall(b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n"
+                  b"Content-Type: text/plain\r\n"
+                  b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                  + wire)
+
+    be = raw_backend({"/gz": h})
+    s = stack(agents_rules=[rules()], timeout="10s",
+              loc_blocks=xloc("/gz", f"proxy_pass http://{be.addr};",
+                              timeout="10s")).start()
+    w = _worker_pids(s)
+    base = {p: _vm_hwm_kib(p) for p in w}
+    st, _, _ = s.request("/gz")
+    assert st == 200
+    grow = max(_vm_hwm_kib(p) - base[p] for p in w)
+    assert grow < 16 * 1024, f"worker VmHWM grew {grow} KiB"
