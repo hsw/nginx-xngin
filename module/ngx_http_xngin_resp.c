@@ -18,6 +18,7 @@
 static ngx_http_output_header_filter_pt ngx_http_xngin_next_header;
 static ngx_http_output_header_filter_pt ngx_http_xngin_next_hints;
 static ngx_http_output_body_filter_pt   ngx_http_xngin_next_body;
+static ngx_uint_t                       ngx_http_xngin_store_warned;
 
 /* resolves NULL when the running nginx lacks --with-http_slice_module */
 extern ngx_module_t ngx_http_slice_filter_module __attribute__((weak));
@@ -1195,9 +1196,20 @@ ngx_http_xngin_header_filter(ngx_http_request_t *r)
 
         /* proxy_store would write the upstream body to disk as it
            arrives — before any verdict; a denied body must never
-           reach the store, so the write path is disarmed while held */
-        if (r->upstream) {
+           reach the store, so the write path is disarmed while held.
+           It cannot be re-armed on allow: p->cacheable is fixed right
+           after send_header and the rename only fires inside
+           process_request at upstream_done — *_store is dead for any
+           held response, allowed or denied */
+        if (r->upstream && r->upstream->store) {
             r->upstream->store = 0;
+            if (!ngx_http_xngin_store_warned) {
+                ngx_http_xngin_store_warned = 1;
+                ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+                              "xngin: *_store is disabled while a response "
+                              "is held for verdict; allowed held responses "
+                              "are not stored either");
+            }
         }
 
         ctx->resp_hold = 1;

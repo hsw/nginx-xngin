@@ -71,6 +71,18 @@ so another `satisfy` grant (e.g. `allow`/`auth_basic` under
 `satisfy any`) cannot rescue a denied request. This is intentional WAF
 semantics: an agent deny is terminal.
 
+**`*_store` interaction**: `xngin_response` is incompatible with
+`proxy_store`/`fastcgi_store`/`uwsgi_store`/`scgi_store` on the same
+location. nginx would write the upstream body to disk as it arrives —
+before the response verdict — so the engine disarms `u->store` when a
+response is held (a denied body must never reach the store). The disarm
+cannot be undone on `allow`: the pipe's `cacheable` flag is fixed when
+the response starts and the store decision is not revisited, so *no*
+held response is stored — allowed ones included. A one-time warning is
+logged per worker the first time this bites. Responses that are never
+held (agent unreachable under `xngin_fail open`, `CAP_RESP` not
+negotiated, `xngin_response` off) still store normally.
+
 ## Agent group directives
 
 | directive | default | notes |
