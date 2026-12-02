@@ -71,12 +71,31 @@ def test_ja4h_inspect_server_off_location_on(stack):
 
 
 def test_ja4h_inspect_off_big_cookie_conn_survives(stack):
-    """the NOTIFY bound must agree with the encoder when ja4h is off"""
+    """the NOTIFY bound must agree with the encoder when ja4h is off:
+    a truncated frame would never parse at the agent, and a broken one
+    would cost the agent conn (a reconnect raises conns)"""
     s = stack(agents_rules=[ALLOW],
               loc_extra="xngin_ja4h_inspect off;").start()
+    a = s.agents[0]
     st, _, _ = s.request("/a", headers={"Cookie": "sess=" + "y" * 2000})
     assert st == 200
+    n = _notify_for(a, "/a")
+    assert "ja4h" not in n
+    conns = a.stats()["conns"]
     st, _, _ = s.request("/b")
     assert st == 200
-    n = _notify_for(s.agents[0], "/b")
-    assert "ja4h" not in n
+    _notify_for(a, "/b")
+    assert a.stats()["conns"] == conns
+
+
+def test_ja4h_inspect_off_var_read_before_notify(stack):
+    """an xngin_var reading $xngin_ja4h computes it on the request ctx
+    while the NOTIFY is built; ja4h/ja4h-raw still stay out"""
+    s = stack(agents_rules=[ALLOW],
+              loc_extra="xngin_ja4h_inspect off; "
+                        "xngin_var j $xngin_ja4h;").start()
+    st, _, _ = s.request("/v", headers=HDRS)
+    assert st == 200
+    n = _notify_for(s.agents[0], "/v")
+    assert "ja4h" not in n and "ja4h-raw" not in n
+    assert dict(n["vars"]).get("j") == _want(n)[0]
