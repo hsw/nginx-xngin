@@ -188,7 +188,8 @@ v1 is `http-request`:
 when configured — sensitive values such as `cookie` and `authorization`
 only cross the wire when the operator allows them. `ja4h-raw` follows
 the same gate (excluded names redact out; `cookie` excluded → the field
-is omitted); `ja4h` itself is a hash and is emitted either way.
+is omitted); `ja4h` itself is a hash and is emitted whether or not
+`cookie` is excluded.
 `xngin_ja4h_inspect off` drops both fields.
 
 ### 4.2 BODY
