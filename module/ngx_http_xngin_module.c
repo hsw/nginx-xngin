@@ -161,6 +161,13 @@ static ngx_command_t ngx_http_xngin_commands[] = {
       offsetof(ngx_http_xngin_loc_conf_t, body_inspect),
       NULL },
 
+    { ngx_string("xngin_ja4h_inspect"),
+      NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_FLAG,
+      ngx_conf_set_flag_slot,
+      NGX_HTTP_LOC_CONF_OFFSET,
+      offsetof(ngx_http_xngin_loc_conf_t, ja4h_inspect),
+      NULL },
+
     { ngx_string("xngin_body_max"),
       NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_TAKE1,
       ngx_conf_set_size_slot,
@@ -461,6 +468,7 @@ ngx_http_xngin_create_loc_conf(ngx_conf_t *cf)
     lcf->timeout = NGX_CONF_UNSET_MSEC;
     lcf->fail = NGX_CONF_UNSET_UINT;
     lcf->body_inspect = NGX_CONF_UNSET;
+    lcf->ja4h_inspect = NGX_CONF_UNSET;
     lcf->body_max = NGX_CONF_UNSET_SIZE;
     lcf->body_uninspect = NGX_CONF_UNSET_UINT;
     lcf->body_replace = NGX_CONF_UNSET;
@@ -494,6 +502,7 @@ ngx_http_xngin_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
     ngx_conf_merge_msec_value(conf->timeout, prev->timeout, 50);
     ngx_conf_merge_uint_value(conf->fail, prev->fail, XNAP_FAIL_CLOSE);
     ngx_conf_merge_value(conf->body_inspect, prev->body_inspect, 0);
+    ngx_conf_merge_value(conf->ja4h_inspect, prev->ja4h_inspect, 1);
     ngx_conf_merge_size_value(conf->body_max, prev->body_max, 64 * 1024);
     ngx_conf_merge_uint_value(conf->body_uninspect, prev->body_uninspect,
                               XNAP_BODYUNSPEC_DENY);

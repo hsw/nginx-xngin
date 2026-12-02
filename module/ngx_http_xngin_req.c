@@ -459,8 +459,9 @@ ngx_http_xngin_build_notify(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
 
     /* JA4H: per-request HTTP fingerprint — computed once per request
        (cached on ctx); the request-level counterpart of the conn-level
-       h2/h3 fps */
-    if (ctx) {
+       h2/h3 fps.  xngin_ja4h_inspect off leaves it out of the NOTIFY;
+       $xngin_ja4h still computes on read */
+    if (ctx && lcf->ja4h_inspect) {
         ngx_http_xngin_req_ja4h(r, ctx);
         if (ctx->ja4h.len) {
             ngx_xnap_wbuf_kv_str(wb, "ja4h", ctx->ja4h.data,
@@ -765,7 +766,7 @@ ngx_http_xngin_notify_bound(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
         }
     }
 
-    if (ctx) {
+    if (ctx && lcf->ja4h_inspect) {
         ngx_http_xngin_req_ja4h(r, ctx);
         bound += ctx->ja4h.len + ctx->ja4h_raw.len;
     }

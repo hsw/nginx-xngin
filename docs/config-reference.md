@@ -44,6 +44,7 @@ xngin_ban_zone bans:1m;         # shm zone for CONTROL-pushed bans;
 | `xngin_timeout 50ms` | 50ms | verdict wait bound |
 | `xngin_fail open\|close` | close | timeout/down: open=proceed, close=503 |
 | `xngin_body_inspect on\|off` | off | capture request body for agent |
+| `xngin_ja4h_inspect on\|off` | on | send the per-request JA4H fingerprint (`ja4h`, `ja4h-raw`) in the request NOTIFY. `off` skips computing it for the NOTIFY (three SHA-256 and a cookie sort per request) and drops both fields; `$xngin_ja4h` still computes when read. Use `off` behind another proxy, where the fingerprint describes that proxy |
 | `xngin_body_max 64k` | 64k | capture cap, applied to declared and streamed (chunked/undeclared) bodies alike; over-cap bodies follow `xngin_body_uninspectable`. Also raises `client_body_buffer_size` so the body stays in memory |
 | `xngin_body_uninspectable deny\|pass` | deny | policy for request bodies that can't be captured in full. `deny`: declared-over-cap → 413 up front; a chunked/undeclared body that grows past `xngin_body_max` → 413 mid-upload. `pass`: the agent gets the first `xngin_body_max` bytes and a `body-truncated`/`BODY TRUNCATED` signal to decide on |
 | `xngin_body_replace on\|off` | on | contract that the agent may send `req-body`. `on` keeps the body in one contiguous buffer (`request_body_in_single_buf`) so it can be swapped; `off` skips that allocation and streams BODY frames as copies — a violating `req-body` is still applied, with a warning |

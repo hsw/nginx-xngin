@@ -82,6 +82,7 @@ defaults.
 | `xngin_var <name> <complex>` | arbitrary KVs in the NOTIFY `vars` field — the policy-token mechanism below |
 | `xngin_cache_key` | engine-side verdict-cache key template |
 | `xngin_header_include` / `xngin_header_exclude` | per-vhost header hygiene toward the agent |
+| `xngin_ja4h_inspect` | per-request JA4H in the NOTIFY; `off` on vhosts behind another proxy |
 | `xngin_internal` | skip subrequests/internal redirects |
 
 ## Telling the agent which policy applies
