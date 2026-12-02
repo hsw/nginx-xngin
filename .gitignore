@@ -10,6 +10,7 @@
 .env.*
 *.pem
 *.key
+!packaging/keys/*.key
 *.crt
 *.cert
 *.cer

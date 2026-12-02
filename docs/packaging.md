@@ -26,12 +26,17 @@ Each cell builds up to three targets:
 The distro lane replays the distro's `nginx -V` arguments verbatim so
 the module signature matches the packaged binary. When that can't run
 (flags whose feature probes need more than the container offers —
-e.g. Alpine's `--with-file-aio`), and the distro build used
-`--with-compat`, it falls back to the canonical compat configure:
-the compat signature is fixed for a given nginx version, so the
-resulting `.so` still loads into the distro binary. Distro tarballs
-are GPG-verified (`nginx.org/keys/*` plus vendored
-`packaging/keys/mdounin.key` for pre-1.23 releases).
+e.g. Alpine's `--with-file-aio`, which needs `linux-headers` for
+`linux/aio_abi.h`), and the distro build used `--with-compat`, it falls
+back to the canonical compat configure: the compat signature is fixed
+for a given nginx version, so the resulting `.so` still loads into the
+distro binary. For non-compat distro builds the produced signature is
+verified against the installed binary's (`strings | grep '^8,'`); on
+mismatch it retries once with the compat-block ABI defines
+(`-DNGX_HTTP_HEADERS` et al.) injected via `--with-cc-opt` — covers
+distros like Alpine <3.23 that set compat-block bits without
+`--with-compat`. Distro tarballs are GPG-verified (`nginx.org/keys/*`
+plus vendored `packaging/keys/mdounin.key` for pre-1.23 releases).
 
 ## Version floors (verified empirically)
 

@@ -80,12 +80,18 @@ install_deps() {
             apt-get install -y -qq --no-install-recommends \
                 build-essential curl ca-certificates gnupg xz-utils \
                 libpcre2-dev zlib1g-dev libssl-dev libbrotli-dev \
-                libxml2 libxslt1-dev libgd-dev libgeoip-dev libperl-dev \
                 dpkg-dev procps nginx openssl
-            # distro splits stream into a module pkg our stream fp needs
-            apt-get install -y -qq --no-install-recommends libnginx-mod-stream || true
-            # old distro nginx (e.g. ubuntu 22.04's 1.18) links PCRE1
-            apt-get install -y -qq --no-install-recommends libpcre3-dev || true
+            # extras so the distro `nginx -V` replay's =dynamic modules
+            # (xslt/gd/geoip/perl) configure; absent candidates degrade to
+            # the compat fallback.  libxml2 was renamed on Ubuntu 26.x and
+            # libpcre3-dev only exists on PCRE1-era distros.
+            local p
+            for p in libxml2 libxml2-16 libxslt1-dev libgd-dev \
+                     libgeoip-dev libperl-dev libnginx-mod-stream \
+                     libpcre3-dev; do
+                apt-get install -y -qq --no-install-recommends "$p" \
+                    >/dev/null 2>&1 || true
+            done
             ;;
         rpm)
             dnf install -y -q epel-release || true
@@ -108,6 +114,9 @@ install_deps() {
                 openssl-dev brotli-dev nginx openssl coreutils xz procps \
                 libxslt-dev gd-dev geoip-dev perl-dev
             apk add -q nginx-mod-stream || true
+            # nginx <3.23 lacks --with-compat, so the -V replay must pass
+            # --with-file-aio's probe — needs linux/aio_abi.h
+            apk add -q linux-headers || true
             ;;
     esac
 }
@@ -167,14 +176,21 @@ fetch_nginx() {
 configure_distro() {
     # replay the distro's own args (module signature replication); module
     # lists (--add-(dynamic-)module) aren't part of the signature and are
-    # replaced by ours
+    # replaced by ours.  EXTRA_CC_OPT is merged into --with-cc-opt (used
+    # by the signature-fix retry to inject ABI defines).
     local dir="$1"; shift
     local addons=("$@")
     eval "set -- $CONFARGS"
-    local args=() a
+    local args=() ccopt="" a
     for a in "$@"; do
-        case "$a" in --add-module=*|--add-dynamic-module=*) ;; *) args+=("$a");; esac
+        case "$a" in
+            --add-module=*|--add-dynamic-module=*) ;;
+            --with-cc-opt=*) ccopt="${a#--with-cc-opt=}" ;;
+            *) args+=("$a") ;;
+        esac
     done
+    [ -n "$ccopt${EXTRA_CC_OPT:-}" ] \
+        && args+=(--with-cc-opt="$ccopt ${EXTRA_CC_OPT:-}")
     ( cd "$dir" && ./configure "${args[@]}" "${addons[@]}" ) && return 0
 
     # fallback: some distro flags can't replay here (--with-file-aio's
@@ -304,6 +320,31 @@ build_target() {
     fi
 
     ( cd "$dir" && make -k modules -j"$(nproc)" ) || true
+
+    # distro-lane signature check: load_module compares the .so's
+    # NGX_MODULE_SIGNATURE string against the binary's.  Some distros set
+    # compat-block ABI bits WITHOUT --with-compat (alpine <3.23 defines
+    # NGX_HTTP_HEADERS in the binary); retry once injecting those defines
+    # via --with-cc-opt (cc-opt doesn't affect the signature itself).
+    if [ "$lane" = distro ]; then
+        local want got
+        want=$(strings "$NGINX_BIN" 2>/dev/null | grep -E '^8,[0-9]+,[0-9]+' | head -1)
+        got=$(strings "$dir/objs/ngx_http_ssl_fingerprint_module.so" 2>/dev/null \
+              | grep -E '^8,[0-9]+,[0-9]+' | head -1)
+        if [ -n "$want" ] && [ -n "$got" ] && [ "$want" != "$got" ]; then
+            warn "module sig $got != binary $want — retry with ABI defines"
+            EXTRA_CC_OPT="-DNGX_HTTP_GZIP -DNGX_HTTP_DAV -DNGX_HTTP_REALIP \
+                -DNGX_HTTP_X_FORWARDED_FOR -DNGX_HTTP_HEADERS \
+                -DNGX_HTTP_UPSTREAM_ZONE -DNGX_STREAM_UPSTREAM_ZONE" \
+                configure_distro "$dir" "${addons[@]}" \
+                || die "configure retry (distro) nginx-$ver"
+            ( cd "$dir" && make -k modules -j"$(nproc)" ) || true
+            got=$(strings "$dir/objs/ngx_http_ssl_fingerprint_module.so" \
+                  | grep -E '^8,[0-9]+,[0-9]+' | head -1)
+            [ "$want" = "$got" ] \
+                || die "module signature $got still != binary $want"
+        fi
+    fi
 
     local required=(ngx_http_ssl_fingerprint_module) m
     if [ "$lane" != distro ] || [ "$VDN" -ge "$XNGIN_FLOOR" ]; then
