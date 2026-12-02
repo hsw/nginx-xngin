@@ -19,6 +19,7 @@ static ngx_http_output_header_filter_pt ngx_http_xngin_next_header;
 static ngx_http_output_header_filter_pt ngx_http_xngin_next_hints;
 static ngx_http_output_body_filter_pt   ngx_http_xngin_next_body;
 static ngx_uint_t                       ngx_http_xngin_store_warned;
+static ngx_uint_t                       ngx_http_xngin_slice_warned;
 
 /* resolves NULL when the running nginx lacks --with-http_slice_module */
 extern ngx_module_t ngx_http_slice_filter_module __attribute__((weak));
@@ -942,12 +943,20 @@ ngx_http_xngin_resp_eligible(ngx_http_request_t *r,
        enter the chain at postpone — below our filter — so the hold
        only ever sees slice 1 and its release collides with the slice
        filter's sync markers ("zero size buf in writer"); uninspectable
-       like a streaming body: pass through */
+       like a streaming body: pass through under every fail mode —
+       xngin_fail governs agent health, not structural
+       uninspectability */
     if (&ngx_http_slice_filter_module != NULL
         && ngx_http_get_module_ctx(r->main,
                                    ngx_http_slice_filter_module)
            != NULL)
     {
+        if (!ngx_http_xngin_slice_warned) {
+            ngx_http_xngin_slice_warned = 1;
+            ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+                          "xngin: sliced responses bypass xngin_response "
+                          "inspection (incl. under xngin_fail close)");
+        }
         return 0;
     }
 

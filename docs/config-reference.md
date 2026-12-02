@@ -83,6 +83,23 @@ logged per worker the first time this bites. Responses that are never
 held (agent unreachable under `xngin_fail open`, `CAP_RESP` not
 negotiated, `xngin_response` off) still store normally.
 
+**Uninspectable response shapes** (`xngin_response`): some responses
+cannot be held for a verdict and pass through uninspected under *every*
+fail mode — `xngin_fail` governs agent health (timeout/down), not
+structural uninspectability:
+
+- streamed responses (`proxy_buffering off`, `X-Accel-Buffering: no`)
+- `text/event-stream` (SSE) and `application/grpc*` bodies
+- responses assembled by the `slice` module: subrequest bodies re-enter
+  the chain below the response filter, so only slice 1 could ever be
+  held. A one-time warning is logged per worker when a sliced response
+  is bypassed. Slice *subrequests* are still inspected on the request
+  path under `xngin_internal on` — only response bodies bypass
+
+Uninspectable-but-failable cases run the fail policy instead:
+Content-Encodings the engine cannot decode, dead/saturated RESP conns,
+and bodies over `xngin_res_body_max` under `xngin_res_oversize fail`.
+
 ## Agent group directives
 
 | directive | default | notes |
