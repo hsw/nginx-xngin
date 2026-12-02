@@ -53,8 +53,10 @@ jobs:
   # pool memory (destroyed request/connection pools).
   # UBSan is added on top; -fno-sanitize=alignment because nginx core
   # does unaligned loads/stores by design (HTTP/2 framing), and
-  # -fno-sanitize=nonnull-attribute because core also does
-  # memcpy(dst, NULL, 0) for empty strings (e.g. proxy vars.uri).
+  # -fno-sanitize=nonnull-attribute for nginx core only, which does
+  # memcpy(dst, NULL, 0) for empty strings (e.g. proxy vars.uri). The
+  # module objects are rebuilt with that check on, so the same UB in
+  # module code still fails the job.
   integration-asan:
     runs-on: ubuntu-latest
     env:
@@ -77,6 +79,11 @@ jobs:
                       --with-ld-opt='-fsanitize=address,undefined' \
                       --prefix=$PWD/../install
           make -j"$(nproc)" && make install
+          # module only: nonnull-attribute back on
+          cflags=$(sed -n 's/^CFLAGS = *//p' objs/Makefile \
+                   | sed 's/-fno-sanitize=nonnull-attribute//')
+          rm -f objs/addon/module/*.o objs/ngx_http_xngin_module.so
+          make -f objs/Makefile modules CFLAGS="$cflags"
       - run: pip install pytest brotli
       - name: integration tests under ASan + UBSan
         env:

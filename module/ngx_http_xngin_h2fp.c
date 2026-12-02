@@ -634,6 +634,10 @@ ngx_http_xngin_hblk_add(ngx_connection_t *c, ngx_http_xngin_h2fp_t *f,
         return NGX_ERROR;
     }
 
+    if (n == 0) {
+        return NGX_OK;      /* empty fragment; hblk may still be NULL */
+    }
+
     if (f->hblk_cap < f->hblk_len + n) {
         cap = f->hblk_cap ? f->hblk_cap : 4096;
         while (cap < f->hblk_len + n) {
@@ -643,7 +647,9 @@ ngx_http_xngin_hblk_add(ngx_connection_t *c, ngx_http_xngin_h2fp_t *f,
         if (nb == NULL) {
             return NGX_ERROR;
         }
-        ngx_memcpy(nb, f->hblk, f->hblk_len);
+        if (f->hblk_len) {
+            ngx_memcpy(nb, f->hblk, f->hblk_len);
+        }
         f->hblk = nb;
         f->hblk_cap = cap;
     }
