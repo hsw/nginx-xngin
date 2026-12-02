@@ -2453,8 +2453,10 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
                                             v.s.data, v.s.len);
         }
         else if (name.len == 6 && ngx_memcmp(name.data, "reason", 6) == 0) {
-            if (ngx_http_xngin_pool_copy(r->pool, &reason,
-                                         v.s.data, v.s.len) == NGX_OK)
+            /* surfaces as $xngin_reason: same CR/LF/NUL check as vars */
+            if (ngx_http_xngin_hdr_sane(NULL, &v.s) == NGX_OK
+                && ngx_http_xngin_pool_copy(r->pool, &reason,
+                                            v.s.data, v.s.len) == NGX_OK)
             {
                 ctx->reason = reason;
             }

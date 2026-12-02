@@ -2328,8 +2328,12 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
             /* accepted for forward-compat; engine key is authoritative */
         }
         else if (name.len == 6 && ngx_memcmp(name.data, "reason", 6) == 0) {
-            (void) ngx_http_xngin_pool_copy(r->pool, &ctx->reason,
-                                            v.s.data, v.s.len);
+            /* surfaces as $xngin_reason (and is replayed from the
+               verdict cache): same CR/LF/NUL check as vars */
+            if (ngx_http_xngin_hdr_sane(NULL, &v.s) == NGX_OK) {
+                (void) ngx_http_xngin_pool_copy(r->pool, &ctx->reason,
+                                                v.s.data, v.s.len);
+            }
         }
         else if (name.len == 5 && ngx_memcmp(name.data, "score", 5) == 0) {
             ctx->score = v.i;
