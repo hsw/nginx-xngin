@@ -134,3 +134,69 @@ fn feed_accepts_max_sized_frame() {
     assert_eq!(feed(&mut buf).unwrap().len(), 1);
     assert!(buf.is_empty());
 }
+
+#[test]
+fn str_with_invalid_utf8_decodes_lossily() {
+    // a header value with a raw 0xff byte (latin-1 cookie, broken
+    // upstream) must not make the whole NOTIFY undecodable
+    let mut payload = Vec::new();
+    enc_varint(&mut payload, "http-response".len() as u64);
+    payload.extend_from_slice(b"http-response");
+    let mut hdr = Vec::new();
+    enc_varint(&mut hdr, 10);
+    hdr.extend_from_slice(b"set-cookie");
+    hdr.push(0x09);
+    enc_varint(&mut hdr, 3);
+    hdr.extend_from_slice(&[b'a', 0xff, b'b']);
+    enc_varint(&mut payload, 7);
+    payload.extend_from_slice(b"headers");
+    payload.push(0x0b);
+    enc_varint(&mut payload, hdr.len() as u64);
+    payload.extend_from_slice(&hdr);
+
+    let (msg, kvs) = parse_notify(&payload).expect("lossy, not an error");
+    assert_eq!(msg, "http-response");
+    match &kvs[0].1 {
+        Value::Kvl(p) => assert_eq!(p[0].1, Value::Str("a\u{fffd}b".into())),
+        v => panic!("unexpected {v:?}"),
+    }
+
+    let mut b = vec![0x09];
+    enc_varint(&mut b, 2);
+    b.extend_from_slice(&[0xc3, 0x28]);
+    let v = Reader::new(&b).value().unwrap();
+    assert_eq!(v, Value::Str("\u{fffd}(".into()));
+}
+
+#[test]
+fn verdict_encoding_matches_the_generic_codec() {
+    use crate::server::Verdict;
+    let mut generic = Vec::new();
+    enc_kv(&mut generic, "action", &Value::Str("allow".into()));
+    assert_eq!(Verdict::allow().marshal(), generic);
+    assert_eq!(ALLOW_PAYLOAD, &generic[..]);
+
+    for sid in [1u64, 127, 128, 300_001] {
+        let want = {
+            // reference two-pass marshal
+            let mut body = vec![FT_VERDICT];
+            body.extend_from_slice(&FL_FIN.to_be_bytes());
+            enc_varint(&mut body, sid);
+            enc_varint(&mut body, 0);
+            body.extend_from_slice(&generic);
+            let mut out = Vec::new();
+            enc_varint(&mut out, body.len() as u64);
+            out.extend_from_slice(&body);
+            out
+        };
+        let mut out = vec![0xee];
+        push_allow_verdict(&mut out, sid);
+        assert_eq!(&out[1..], &want[..], "sid {sid}");
+        assert_eq!(Frame::new(FT_VERDICT, FL_FIN, sid, 0, generic.clone())
+                       .marshal(), want);
+    }
+    // a non-trivial verdict still takes the generic path
+    let d = Verdict::deny(403, "x").marshal();
+    assert_eq!(Reader::new(&d).kv_list().unwrap()[0].1,
+               Value::Str("deny".into()));
+}

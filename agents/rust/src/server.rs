@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -12,6 +13,7 @@ use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::TlsAcceptor;
 
 use crate::proto::*;
+use crate::sink::{BodySink, Flow, NotifyView};
 
 /// One offload decision request.
 #[derive(Debug, Default)]
@@ -88,6 +90,27 @@ impl Verdict {
             reason: Some(reason.into()),
             ..Default::default()
         }
+    }
+
+    /// A bare `allow` (the common tap/monitoring answer), sent from a
+    /// pre-encoded frame. The destructure names every field (no `..`):
+    /// a new field must be added here or the build breaks, so it can
+    /// never be dropped from an allow by this fast path.
+    fn is_plain_allow(&self) -> bool {
+        let Verdict {
+            action, status, body, content_type, location, set_headers,
+            unset_headers, req_body, res_set_headers, res_unset_headers,
+            res_body, vars, cache_ttl, body_stream, reason, score,
+        } = self;
+        action == "allow"
+            && status.is_none() && body.is_none()
+            && content_type.is_none() && location.is_none()
+            && set_headers.is_empty() && unset_headers.is_empty()
+            && req_body.is_none() && res_set_headers.is_empty()
+            && res_unset_headers.is_empty() && res_body.is_none()
+            && vars.is_empty() && cache_ttl.is_none()
+            && !body_stream && reason.is_none()
+            && score.is_none()
     }
 
     pub fn marshal(&self) -> Vec<u8> {
@@ -172,6 +195,20 @@ pub trait AgentHandler: Send + Sync + 'static {
     /// frames and calls [`handle`](Self::handle) at LAST. `req.body`
     /// is always empty at this point.
     async fn early_verdict(&self, _req: &Request) -> Option<Verdict> {
+        None
+    }
+
+    /// Opt-in streaming path for ASYNC NOTIFYs that carry HAS_BODY
+    /// (e.g. the engine's response tap). Return a [`BodySink`] to take
+    /// the stream off the [`handle`](Self::handle) path: no
+    /// [`Request`] is built, BODY frames go to the sink in place on the
+    /// connection's read loop, and the SDK answers a plain `allow` at
+    /// [`Flow::Stop`] or after [`BodySink::finish`] — except once LAST
+    /// arrived on an `http-response` tap, which needs no verdict (the
+    /// engine frees the stream once LAST is queued). `None`
+    /// (the default) keeps the regular path. Called inline on the read
+    /// loop: keep it cheap. See [`crate::sink`].
+    fn body_sink(&self, _view: &NotifyView) -> Option<Box<dyn BodySink>> {
         None
     }
 }
@@ -268,29 +305,43 @@ async fn writer<W>(mut wr: W, mut rx: mpsc::UnboundedReceiver<Vec<u8>>,
 where
     W: AsyncWrite + Unpin,
 {
+    // coalescing buffer for a backlog; keeps its capacity across writes
+    // (an I/O batch size, unrelated to any body or tap size)
     let mut out = Vec::with_capacity(64 * 1024);
     while let Some(first) = rx.recv().await {
-        out.extend_from_slice(&first);
-        while let Ok(next) = rx.try_recv() {
-            out.extend_from_slice(&next);
-        }
-        if wr.write_all(&out).await.is_err()
+        // a lone batch (the read loop sends one per pass) goes out as
+        // is; only a backlog is coalesced
+        let buf: &[u8] = match rx.try_recv() {
+            Err(_) => &first,
+            Ok(next) => {
+                out.clear();
+                out.extend_from_slice(&first);
+                out.extend_from_slice(&next);
+                while let Ok(more) = rx.try_recv() {
+                    out.extend_from_slice(&more);
+                }
+                &out
+            }
+        };
+        if wr.write_all(buf).await.is_err()
             || wr.flush().await.is_err()
         {
             let _ = stop.send(());
             return;
         }
-        out.clear();
     }
-}
-
-fn send_frame(wtx: &mpsc::UnboundedSender<Vec<u8>>, f: &Frame) {
-    let _ = wtx.send(f.marshal());
 }
 
 fn send_verdict(wtx: &mpsc::UnboundedSender<Vec<u8>>, sid: u64,
                 v: Verdict) {
-    send_frame(wtx, &Frame::new(FT_VERDICT, FL_FIN, sid, 0, v.marshal()));
+    let mut out = Vec::new();
+    if v.is_plain_allow() {
+        push_allow_verdict(&mut out, sid);
+    } else {
+        encode_frame_into(&mut out, FT_VERDICT, FL_FIN, sid, 0,
+                          &v.marshal());
+    }
+    let _ = wtx.send(out);
 }
 
 /// Headers-only stream: run `handle` on its own task, bounded by the
@@ -350,6 +401,93 @@ where
     send_verdict(&wtx, sid, v);
 }
 
+/// Inline sink work (wall time since the last yield) after which the
+/// read loop hands the verdicts it has so far to the writer and yields,
+/// so a burst of tap frames (a 64 KiB read holds several compressed
+/// responses, ~25 us each to decode and scan) does not hold the runtime
+/// thread from other connections and the writer. Time, not bytes: a
+/// byte budget small enough for gzip yields several times per plain
+/// page, and each yield costs a reschedule (measured +7% CPU per
+/// identity tap at 16 KiB). The clock is read every SINK_CHECK_FRAMES
+/// sink frames (1: a frame can carry an arbitrary amount of decode work
+/// when the decoded window is large, and the read costs ~25 ns); frames
+/// keep their order. The SDK does not know a
+/// handler's decode window: one frame's cost is the sink's (e.g. min_waf
+/// decodes at most its decoded cap per stream), so the gap between
+/// clock reads grows with what a sink does per frame.
+#[cfg(not(test))]
+const SINK_BUDGET: Duration = Duration::from_micros(200);
+#[cfg(test)]
+const SINK_BUDGET: Duration = Duration::ZERO;
+pub(crate) const SINK_CHECK_FRAMES: usize = 1;
+
+/// A body-sink stream; sinks are owned by the read loop alone (no lock).
+struct SinkSlot {
+    sink: Box<dyn BodySink>,
+    /// answer BODY_LAST with a verdict. False for an `http-response`
+    /// tap: the engine frees its stream once LAST is queued, so only a
+    /// Stop before LAST is answered (it makes the engine stop copying).
+    verdict_at_last: bool,
+}
+
+type Sinks = HashMap<u64, SinkSlot>;
+
+/// Offer an ASYNC | HAS_BODY NOTIFY to [`AgentHandler::body_sink`];
+/// true when a sink took the stream. Anything else (other flags, a
+/// payload the view rejects, no sink) goes to the regular parser,
+/// which decides on its own.
+fn open_sink<H: AgentHandler>(handler: &H, sinks: &mut Sinks,
+                              max_sinks: usize, sid: u64, flags: u32,
+                              payload: &[u8]) -> bool {
+    const TAP: u32 = FL_NOTIFY_ASYNC | FL_NOTIFY_HAS_BODY;
+    if flags & TAP != TAP {
+        return false;
+    }
+    let Ok(view) = NotifyView::parse(payload, flags) else { return false };
+    let Some(sink) = handler.body_sink(&view) else { return false };
+    if sinks.len() >= max_sinks && !sinks.contains_key(&sid) {
+        // the engine keeps at most max-streams streams open: beyond
+        // that a sink is stale (its stream ended with neither LAST nor
+        // ABORT); drop the oldest — engine sids only grow
+        if let Some(&old) = sinks.keys().min() {
+            sinks.remove(&old);
+        }
+    }
+    let verdict_at_last = view.msg() != MSG_HTTP_RESPONSE;
+    sinks.insert(sid, SinkSlot { sink, verdict_at_last });
+    true
+}
+
+/// Feed one BODY frame to the sink of `sid`, ending it at Stop or
+/// LAST (with the verdict, if any, appended to `out`); false when the
+/// stream has no sink.
+fn feed_sink(sinks: &mut Sinks, out: &mut Vec<u8>, sid: u64, flags: u32,
+             payload: &[u8]) -> bool {
+    let Some(slot) = sinks.get_mut(&sid) else { return false };
+    let flow = if payload.is_empty() {
+        Flow::Continue
+    } else {
+        slot.sink.chunk(payload)
+    };
+    let last = flags & FL_BODY_LAST != 0;
+    if flow == Flow::Continue && !last {
+        return true;
+    }
+    let Some(slot) = sinks.remove(&sid) else { return true };
+    let answer = if flow == Flow::Stop {
+        // a Stop on the LAST frame follows the LAST rule: no verdict
+        // for a freed response tap
+        slot.verdict_at_last || !last
+    } else {
+        slot.sink.finish(flags & FL_BODY_TRUNCATED != 0);
+        slot.verdict_at_last
+    };
+    if answer {
+        push_allow_verdict(out, sid);
+    }
+    true
+}
+
 pub(crate) async fn conn<H>(sock: Box<dyn Io>, handler: Arc<H>,
                             agent_id: Arc<String>, max_streams: u32,
                             max_frame: u32, tls: Option<Arc<ServerConfig>>)
@@ -374,9 +512,23 @@ where
 
     let sem = Arc::new(Semaphore::new(max_streams.max(1) as usize));
     let streams: Streams = Arc::new(Mutex::new(HashMap::new()));
+    let mut sinks: Sinks = HashMap::new();
+    let max_sinks = max_streams.max(1) as usize;
+    // frames produced by one read pass, handed to the writer at once
+    let mut out: Vec<u8> = Vec::new();
+    // read batch size, not a body or tap bound: frames are bounded by
+    // max-frame-size and a sink sees one BODY frame at a time
     let mut buf = BytesMut::with_capacity(64 * 1024);
+    // sink (bytes, frames) since the last yield
+    let mut since = Instant::now();
+    let mut frames = 0usize;
 
     loop {
+        // keep reads large: after split_to the buffer's spare capacity
+        // shrinks pass by pass; reserve reclaims the (unshared) block
+        if buf.capacity() - buf.len() < 16 * 1024 {
+            buf.reserve(64 * 1024);
+        }
         // writer death (srx resolves) or read failure ends the conn
         let read = tokio::select! {
             r = rd.read_buf(&mut buf) => r,
@@ -389,8 +541,8 @@ where
         }
 
         // walk complete frames over the buffer front without copying;
-        // split_to + freeze moves the consumed prefix into a refcounted
-        // chunk the dispatcher can slice at zero cost.
+        // split_to detaches the consumed prefix (no copy), payloads are
+        // borrowed from it, and `buf` keeps only the partial tail
         let mut spans = Vec::new();
         let mut off = 0usize;
         loop {
@@ -407,11 +559,22 @@ where
         if off == 0 {
             continue;
         }
-        let chunk = buf.split_to(off).freeze();
+        let chunk = buf.split_to(off);
 
+        let mut discon = false;
         for (base, h) in spans {
+            if frames >= SINK_CHECK_FRAMES {
+                frames = 0;
+                if since.elapsed() >= SINK_BUDGET {
+                    if !out.is_empty() {
+                        let _ = wtx.send(std::mem::take(&mut out));
+                    }
+                    tokio::task::yield_now().await;
+                    since = Instant::now();
+                }
+            }
             let payload =
-                chunk.slice(base + h.payload.start..base + h.payload.end);
+                &chunk[base + h.payload.start..base + h.payload.end];
             match h.typ {
                 FT_ENGINE_HELLO => {
                     let mut p = Vec::new();
@@ -425,20 +588,27 @@ where
                                          | CAP_RESP | CAP_PUSH) as u64));
                     enc_kv(&mut p, "agent-id",
                            &Value::Str(agent_id.as_str().to_string()));
-                    send_frame(&wtx,
-                               &Frame::new(FT_AGENT_HELLO, 0, 0, 0, p));
+                    encode_frame_into(&mut out, FT_AGENT_HELLO, 0, 0, 0, &p);
                 }
                 FT_PING => {
-                    send_frame(&wtx, &Frame::new(FT_PONG, 0, h.sid, h.fid,
-                                                 payload.to_vec()));
+                    encode_frame_into(&mut out, FT_PONG, 0, h.sid, h.fid,
+                                      payload);
                 }
                 FT_ABORT => {
-                    streams.lock().unwrap().remove(&h.sid);
+                    if sinks.remove(&h.sid).is_none() {
+                        streams.lock().unwrap().remove(&h.sid);
+                    }
                 }
                 FT_BODY => {
+                    if feed_sink(&mut sinks, &mut out, h.sid, h.flags,
+                                 payload)
+                    {
+                        frames += 1;
+                        continue;
+                    }
                     let mut map = streams.lock().unwrap();
                     if let Some(slot) = map.get_mut(&h.sid) {
-                        slot.body.extend_from_slice(&payload);
+                        slot.body.extend_from_slice(payload);
                         if h.flags & FL_BODY_LAST != 0 {
                             let truncated =
                                 h.flags & FL_BODY_TRUNCATED != 0;
@@ -450,7 +620,13 @@ where
                     }
                 }
                 FT_NOTIFY => {
-                    let req = match parse_notify(&payload) {
+                    if open_sink(&*handler, &mut sinks, max_sinks, h.sid,
+                                 h.flags, payload)
+                    {
+                        frames += 1;
+                        continue;
+                    }
+                    let req = match parse_notify(payload) {
                         Ok((msg, kvs)) => build_request(msg, kvs, h.flags),
                         Err(_) => continue,
                     };
@@ -471,9 +647,18 @@ where
                         ));
                     }
                 }
-                FT_DISCON => return,
+                FT_DISCON => {
+                    discon = true;
+                    break;
+                }
                 _ => {}
             }
+        }
+        if !out.is_empty() {
+            let _ = wtx.send(std::mem::take(&mut out));
+        }
+        if discon {
+            return;
         }
     }
 }
