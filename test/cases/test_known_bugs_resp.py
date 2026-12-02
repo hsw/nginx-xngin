@@ -40,7 +40,7 @@ def _inject_be(raw_backend, size=None):
 
 # ---- Range on a held response ----
 
-@pytest.mark.xfail(strict=True, reason=(
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
     "REG-range: expected 206 with only the 5-byte window; "
     "actual 206 CL 5 then the whole held body (response splitting)"))
 @pytest.mark.parametrize("kind", ["proxy", "static"])
@@ -66,7 +66,7 @@ def test_range_last_header_held_response_framing(stack, raw_backend,
     assert resps[0][2] == INJECT[:5], wire[:300]
 
 
-@pytest.mark.xfail(strict=True, reason=(
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
     "#11-7: expected 206 when Range is not the last request header; "
     "actual 200 full body (stale headers_in.range after hdr_unset)"))
 def test_range_not_last_header_honoured(stack, raw_backend):
@@ -102,7 +102,7 @@ def _ranged(c, req):
         DOC[a:b + 1], reason="Partial Content"))
 
 
-@pytest.mark.xfail(strict=True, reason=(
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
     "internal-off-range: expected no secret from 206 windows; "
     "actual the xngin_internal off hop forwards Range upstream"))
 def test_internal_off_hop_range_windows_do_not_bypass(stack, raw_backend):
@@ -131,7 +131,7 @@ def test_internal_off_hop_range_windows_do_not_bypass(stack, raw_backend):
 
 # ---- 416 on the filter-context release paths ----
 
-@pytest.mark.xfail(strict=True, reason=(
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
     "416-filter: expected 416 then /next; "
     "actual empty reply, conn closed (oversize-fail filter-context release)"))
 def test_unsatisfiable_range_oversize_fail_open_416(stack, raw_backend):
@@ -148,7 +148,7 @@ def test_unsatisfiable_range_oversize_fail_open_416(stack, raw_backend):
     assert [r[0] for r in resps] == [416, 200], wire[:300]
 
 
-@pytest.mark.xfail(strict=True, reason=(
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
     "416-filter: expected 416 then /next; "
     "actual empty reply, conn closed (decoded over-cap filter release)"))
 def test_unsatisfiable_range_decoded_overcap_416(stack, raw_backend):
@@ -172,7 +172,7 @@ def test_unsatisfiable_range_decoded_overcap_416(stack, raw_backend):
 
 # ---- verdict status override / deny headers ----
 
-@pytest.mark.xfail(strict=True, reason=(
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
     "#11-2: expected header-only 204/304 then /next; "
     "actual the held upstream body follows the header-only response"))
 @pytest.mark.parametrize("status", [204, 304])
@@ -190,7 +190,7 @@ def test_allow_status_header_only_drops_held_body(stack, raw_backend,
     assert [r[0] for r in resps] == [status, 200], wire[:300]
 
 
-@pytest.mark.xfail(strict=True, reason=(
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
     "N-4: expected a 403 deny page without upstream headers; "
     "actual X-Upstream-Secret kept"))
 def test_nobody_deny_drops_upstream_headers(stack, raw_backend):
@@ -211,7 +211,7 @@ def test_nobody_deny_drops_upstream_headers(stack, raw_backend):
 
 # ---- streaming ----
 
-@pytest.mark.xfail(strict=True, reason=(
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
     "#11-9: expected SSE with a CT parameter not held (200); "
     "actual held and denied (exact CT length match)"))
 @pytest.mark.parametrize("ct", [b"text/event-stream; charset=utf-8",
@@ -282,7 +282,7 @@ def _die_agent_cmd(tmp_path):
     return [sys.executable, script, "--listen", "{listen}"]
 
 
-@pytest.mark.xfail(strict=True, reason=(
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
     "#11-11: expected no original body after a replacement verdict; "
     "actual fail open releases the original on stall/disconnect"))
 @pytest.mark.parametrize("how", ["stall", "disconnect"])
@@ -307,7 +307,7 @@ def test_abandoned_replacement_fail_open_no_original(stack, raw_backend,
 
 
 
-@pytest.mark.xfail(strict=True, reason=(
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
     "#11-11: expected no original after a capped early replacement stalls; "
     "actual truncated original, broken chunking"))
 def test_capped_early_replacement_stall_fail_open_no_original(
