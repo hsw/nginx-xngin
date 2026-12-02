@@ -3,6 +3,9 @@
 ## [Unreleased]
 
 ### Added
+- `xngin_ja4h_inspect on|off` (server, location; default `on`): `off`
+  leaves `ja4h` and `ja4h-raw` out of the request NOTIFY and skips
+  computing them for it. `$xngin_ja4h` still computes when read
 - `dist` workflow + `packaging/` scripts: per-distro container builds
   producing `.deb`/`.rpm`/`.apk` packages and bare `.so`s for Debian
   12/13, Ubuntu 22.04–26.10, AlmaLinux 9/10, and Alpine 3.22–3.24

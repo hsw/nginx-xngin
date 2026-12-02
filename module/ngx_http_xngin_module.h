@@ -503,6 +503,7 @@ typedef struct {
     ngx_msec_t                timeout;
     ngx_uint_t                fail;
     ngx_flag_t                body_inspect;
+    ngx_flag_t                ja4h_inspect;
     size_t                    body_max;
     ngx_uint_t                body_uninspect;  /* XNAP_BODYUNSPEC_* */
     ngx_flag_t                body_replace;

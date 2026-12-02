@@ -174,7 +174,7 @@ v1 is `http-request`:
 | `quic-tps`    | STR          | comma-separated transport-parameter ids in wire order (e.g. `0,1,3,57`); same presence rule as `quic-tp` |
 | `h2-fp`       | STR          | HTTP/2 connection fingerprint in Akamai format `settings|window_update|priorities|pseudo_header_order` (e.g. `1:65536;4:6291456|15663105|0|m,a,s,p`) — `id:value` pairs are `;`-separated, priority entries `,`-separated; present on HTTP/2 connections when `xngin_h2_inspect` captured it |
 | `h3-fp`       | STR          | HTTP/3 fingerprint `settings|pseudo_header_order` from the client control stream and first request field section; present on HTTP/3 connections when `xngin_h2_inspect` captured it |
-| `ja4h`        | STR          | JA4H request fingerprint `method+version+c/r+count+lang_header-hash_cookie-hash_pair-hash` (e.g. `ge11cn04enus_...`); always present |
+| `ja4h`        | STR          | JA4H request fingerprint `method+version+c/r+count+lang_header-hash_cookie-hash_pair-hash` (e.g. `ge11cn04enus_...`); present unless `xngin_ja4h_inspect off` |
 | `ja4h-raw`    | STR          | unhashed JA4H components `a_header-names_cookie-names_cookie-pairs` for debugging; honors `xngin_header_include`/`xngin_header_exclude` — excluded names redact out of `_b`, and the field is absent entirely when `cookie` is excluded (its `_c`/`_d` sections are the cookie name=value pairs verbatim) |
 | `ja4t`        | STR          | JA4T client TCP-stack fingerprint `window_option-kinds_mss_wscale` (e.g. `65535_2-4-8-1-3_1460_7`); Linux only — present when `xngin_tcp_inspect` is on and the kernel captured the SYN. Absent under SYN cookies, AF_UNIX, QUIC, MPTCP, or an L4 proxy (then it fingerprints the proxy's SYN) |
 | `ja4l`        | STR          | JA4L-style latency/TTL `rtt_us/2_ttl` (e.g. `37_64`). NOTE: the spec times the TCP handshake, which userspace cannot see. RTT is `TCP_INFO.tcpi_rtt` on Linux when `xngin_tcp_inspect` captured the SYN, else ClientHello→client-Finished (≈ one RTT + client Finished computation); TTL is the saved-SYN IP header TTL under `xngin_tcp_inspect`, else `00` (a socket's own TTL is its *outbound* value — the client's receive TTL is unobservable without a saved SYN). Under an L4 proxy both halves describe the proxy's hop, not the end client. Same presence rule as `ja4` |
@@ -188,7 +188,9 @@ v1 is `http-request`:
 when configured — sensitive values such as `cookie` and `authorization`
 only cross the wire when the operator allows them. `ja4h-raw` follows
 the same gate (excluded names redact out; `cookie` excluded → the field
-is omitted); `ja4h` itself is a hash and is emitted either way.
+is omitted); `ja4h` itself is a hash and is emitted whether or not
+`cookie` is excluded.
+`xngin_ja4h_inspect off` drops both fields.
 
 ### 4.2 BODY
 
