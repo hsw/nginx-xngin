@@ -17,3 +17,14 @@ rustls-pemfile = "2"
 serde_json = "1"
 rcgen = "0.13"
 zentinel-modsec = "0.5"
+# min_waf example: response decoding + literal matching
+aho-corasick = "1"
+memchr = "2"
+# zlib-rs inflates ~2x faster than the default miniz_oxide; its "std"
+# feature turns on runtime CPU detection (SIMD inflate + crc32) --
+# without it flate2 pulls zlib-rs in no_std mode and gzip pays ~50 us
+# per 32 KiB page instead of ~23 us
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+zlib-rs = { version = "0.6", features = ["std"] }
+zstd = "0.13"
+brotli = "9"
