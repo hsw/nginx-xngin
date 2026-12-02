@@ -370,6 +370,42 @@ a compressed body whose inflated plaintext exceeds the cap.
 `xngin_fail` policy — `503` under `fail close`, pass-through under
 `fail open` — for operators who want over-cap responses fail-closed.
 
+#### 4.5.1 Body encoding: who decompresses
+
+What the agent receives in response BODY frames depends on the mode. The
+NOTIFY always says which case applies:
+
+| mode | wire body compressed by the upstream (`gzip`/`deflate`/`br`) | other codings (`zstd`, stacked, ...) |
+|---|---|---|
+| `xngin_response on` (hold) | the engine inflates it; BODY frames carry plaintext and the NOTIFY has `decompressed: <coding>`; `xngin_res_body_max` counts inflated bytes | uninspectable: the fail policy applies |
+| `xngin_response async` (tap) | **not** inflated: BODY frames carry the wire bytes, no `decompressed` field; `xngin_res_body_max` counts wire bytes; the agent decodes | same: wire bytes, the agent decodes or skips |
+
+Agent rule: if `decompressed` is present, the body is plaintext;
+otherwise a non-identity `content-encoding` in `headers` means the
+BODY frames carry the encoded wire bytes. The response NOTIFY always
+carries `content-type`, `content-encoding` and `content-length` in
+`headers` when the response has them, regardless of
+`xngin_header_include`/`xngin_header_exclude`. Compression that nginx
+itself applies (`gzip on`, a brotli filter) runs after the xngin
+filters: in both modes the agent sees that body as plaintext and no
+`content-encoding` header.
+
+#### 4.5.2 Async response tap (`xngin_response async`)
+
+The engine copies the first `xngin_res_body_max` bytes of the response
+to the agent without holding it; the client is never delayed. The
+NOTIFY has flags `ASYNC` (+`HAS_BODY` when a body follows), BODY frames
+are packed up to the frame size, and the stream ends with `LAST`, or
+`LAST|TRUNCATED` when the cap (or a 10 s tap deadline) cut it. The
+engine frees the stream once `LAST` is queued: a verdict is optional, a
+verdict sent before `LAST` only stops the copy, and one sent after
+`LAST` is ignored. If the request ends before `LAST` (client gone, read
+failure, conn loss) the engine sends `ABORT`. Taps are best effort: a
+tap is shed (not queued) when no agent conn has the `RESP`+`ASYNC`
+(+`BODY`) capabilities and room for it. An upstream `206` is tapped as
+the window it is; a range window served by nginx itself carries no
+`body-len`/`content-length` claim.
+
 The response VERDICT uses the same fields as §4.3 with these differences:
 
 - `action allow` (default): `res-hdr-set`/`res-hdr-unset`/`res-body`
