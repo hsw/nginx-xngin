@@ -171,16 +171,17 @@ ORIG = b'{"marker": "ORIGINAL-UPSTREAM-BODY"}\n'
 
 
 def test_slow_replacement_stream_not_undone(stack, raw_backend, tmp_path):
-    """Item 12 / RP-18a: body-stream replacement in 6 frames 150ms apart
-    under xngin_timeout 500ms (every gap below the timeout), fail open.
-    After the fix: the client gets the replacement, never the original
-    (today: the original after a whole-replacement timeout)."""
+    """Item 12 / RP-18a: body-stream replacement in 10 frames 150ms
+    apart under xngin_timeout 800ms (every gap below the timeout, the
+    ~1.5 s whole stream above it), fail open.  After the fix: the
+    client gets the replacement, never the original (today: the
+    original after a whole-replacement timeout)."""
     be = raw_backend({"/rp": http_resp(200, {"Content-Type": "text/plain"},
                                        ORIG)})
     blocks = xloc("/rp", f"proxy_pass http://{be.addr};",
-                  extra="xngin_fail open;", timeout="500ms")
+                  extra="xngin_fail open;", timeout="800ms")
     s = stack(agents_rules=[rules()], loc_blocks=blocks,
-              go_agent=repl_agent_cmd(tmp_path, "last", 6, 150)).start()
+              go_agent=repl_agent_cmd(tmp_path, "last", 10, 150)).start()
     st, _, body = s.request("/rp")
     assert b"ORIGINAL-UPSTREAM-BODY" not in body, (st, body)
     assert body.startswith(b"REDACTED-PART-0"), (st, body)
