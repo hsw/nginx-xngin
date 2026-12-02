@@ -21,21 +21,22 @@ def _log_lines(s):
 
 def _read_until_eof(sock, timeout):
     """Read until EOF or *timeout*. Returns (bytes, eof)."""
-    buf, deadline = b"", time.monotonic() + timeout
+    buf = bytearray()
+    deadline = time.monotonic() + timeout
     while True:
         left = deadline - time.monotonic()
         if left <= 0:
-            return buf, False
+            return bytes(buf), False
         sock.settimeout(left)
         try:
             d = sock.recv(65536)
         except socket.timeout:
-            return buf, False
+            return bytes(buf), False
         except ConnectionResetError:
-            return buf, True
+            return bytes(buf), True
         if not d:
-            return buf, True
-        buf += d
+            return bytes(buf), True
+        buf.extend(d)
 
 
 # ---------------------------------------------------------------- N-1
