@@ -28,7 +28,9 @@ GET / ──► nginx ──NOTIFY──► agent ──VERDICT──► allow �
   response header set/unset and body replacement, `$xngin_*` variables
 - **Two-stage response handling**: blind verdict-time `res-*` ops, or a
   held `http-response` round-trip where the agent inspects the real
-  upstream response before it's released (`xngin_response`)
+  upstream response before it's released (`xngin_response on`), or an
+  async response tap that copies the first bytes to the agent without
+  delaying the client (`xngin_response async`)
 - **Verdict cache**: shm zone keyed by `xngin_cache_key`; agents opt in
   with `cache-ttl` — repeat traffic skips the wire entirely
 - **Body inspection**: flag-gated, capped, streamed as BODY frames
@@ -95,7 +97,7 @@ zero-dependency codec.
 | `module/` | the nginx module (C) |
 | `ssl-fingerprint/` | standalone patch-free JA4/h2 fingerprint module pair — phuslu/nginx-ssl-fingerprint parity without source patches |
 | `agents/go/` | `xngin-go` SDK + **edge-guard** (IP ACL + rate limit) and **ja4-fp** (JA4 fingerprint → headers + vars) agents |
-| `agents/rust/` | `xngin-rs` SDK + **mini-waf** (regex rules + anomaly score) and **crs-waf** (OWASP CRS via `zentinel-modsec`, per-vhost rulesets) agents |
+| `agents/rust/` | `xngin-rs` SDK + **mini-waf** (regex rules + anomaly score), **crs-waf** (OWASP CRS via `zentinel-modsec`, per-vhost rulesets) and **min_waf** (monitoring WAF on the async response tap) agents |
 | `test/` | pytest harness, scriptable stub agent (3rd impl), conformance vectors, benches, fuzz targets |
 | `docs/` | architecture, latency analysis, benchmarks, config reference, examples, multi-vhost policies |
 

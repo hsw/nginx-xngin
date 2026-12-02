@@ -300,3 +300,59 @@ Notes:
 - `zentinel-modsec` is young; its measured CRS gaps (a handful of inert
   operators, `XML:` targets flattened) are documented in its README —
   read them before relying on it for a boundary that matters.
+
+## 10. Async response tap (min_waf example)
+
+A monitoring WAF that never delays the client: request bodies go to the
+agent only for form POSTs, and the first 64 KiB of every text response
+is copied to the agent after the client already has it. The agent is
+`agents/rust/examples/min_waf` (two rules: a phrase list on response
+bodies, an argument name in POST bodies; matches are logged, the
+verdict is always allow).
+
+```nginx
+http {
+    xngin_agent_group waf {
+        server 127.0.0.1:9000;
+    }
+
+    # inspect form POSTs; every other request skips the request steps
+    map "$request_method:$content_type" $waf_skip {
+        "~^POST:(application/x-www-form-urlencoded|multipart/form-data)" 0;
+        default 1;
+    }
+
+    server {
+        location / {
+            xngin_enable on; xngin_group waf; xngin_mode async;
+            xngin_bypass $waf_skip;
+            xngin_body_inspect on; xngin_body_max 128k;
+
+            xngin_response async;            # copy, never hold
+            xngin_res_body_max 64k;          # wire bytes copied per response
+            xngin_response_types text/html text/plain application/json;
+
+            proxy_pass http://backend;
+        }
+    }
+}
+```
+
+```sh
+cargo build --release --example min_waf     # see the example's README for CPU flags
+min_waf --listen 127.0.0.1:9000 --pm-file phrases.txt --events - \
+        --max-decoded 65536 --tap-max 65536 --threads 2
+```
+
+Notes:
+
+- Compressed responses are copied as they are on the wire
+  (`content-encoding` is always in the NOTIFY); `min_waf` decodes gzip,
+  deflate, br and zstd itself, one coding per response. `--max-decoded`
+  (decoded bytes scanned) is independent of `xngin_res_body_max` (wire
+  bytes copied). See SPEC §4.5.1.
+- A copy that does not fit the agent conn's queue is dropped, not
+  queued (`tap_dropped` in `xngin_status`); one cut at the cap or the
+  10 s tap deadline ends `LAST|TRUNCATED` (`tap_trunc`).
+- Responses nginx compresses itself (`gzip on`) are copied before
+  compression.

@@ -3,6 +3,27 @@
 ## [Unreleased]
 
 ### Added
+- `xngin_response async`: an async response tap. The engine copies the
+  first `xngin_res_body_max` wire bytes of the response to the agent
+  (NOTIFY flags `ASYNC`+`HAS_BODY`, BODY frames, `LAST` or
+  `LAST|TRUNCATED`) without holding it; the client is never delayed. No
+  verdict is needed; the stream is freed at `LAST`, a 10 s deadline cuts
+  slow responses, and a tap is dropped rather than queued when no agent
+  conn has room. Compressed bodies are sent as they are (the agent
+  decodes); SPEC §4.5.1 and §4.5.2. `xngin_status` counts `tap_sent`,
+  `tap_trunc`, `tap_dropped` per group
+- `xngin_response_types mime ...`: Content-Types to inspect (`*` = all).
+  Default for `async`: `text/html text/plain application/json`; hold
+  mode keeps inspecting every type unless the list is set
+- `xngin_bypass value ...` (location): skip the request steps when any
+  value is non-empty and not `0`, like `proxy_cache_bypass`; checked
+  after the IP ban; counted as `bypassed` in `xngin_status`. Response
+  inspection does not depend on it
+- Rust SDK: streaming body sinks for async streams: an agent can scan
+  BODY frames as they arrive instead of buffering the whole body
+- `min_waf` Rust example: a minimal monitoring WAF on the async tap (a
+  phrase list on decoded response bodies, an argument name in POST
+  bodies; JSON-lines events, always allow)
 - `xngin_res_oversize pass|fail` (default `pass`): policy for responses
   over `xngin_res_body_max`. `fail` runs the `xngin_fail` policy (503
   under `fail close`) instead of releasing uninspected bytes on all
