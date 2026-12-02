@@ -8,9 +8,12 @@ The config model splits cleanly along that line:
   a named conn pool of agent servers, shared by every vhost that
   references it;
 - **the policy wiring** is all location-conf — every `xngin_*`
-  directive except the group/cache/ban-zone definitions is legal in
-  `http{}`, `server{}`, and `location{}`, and inherits downward
-  (http → server → location), so each vhost picks its own group,
+  directive except the `http{}`-only group/cache/ban-zone definitions
+  and the `server{}`-only TLS knobs (`xngin_tls_inspect`,
+  `xngin_h2_inspect`, `xngin_tcp_inspect`, `xngin_tls_deny`; §below) is
+  legal in `server{}` and `location{}` only — not `http{}`, there is no
+  http-wide policy default — and inherits downward (server → location),
+  so each vhost picks its own group,
   timeouts, fail mode, body handling, cache key, and forwarded vars;
 - **the rules themselves live in the agent**. The engine ships enough
   per-request context (`host`, `sni`, `uri`, TLS info, plus arbitrary
@@ -71,7 +74,7 @@ defaults.
 
 | knob | per-vhost use |
 |---|---|
-| `xngin_enable` | opt a vhost in/out; `on` at `http{}` would blanket-enable |
+| `xngin_enable` | opt a vhost/location in or out — `on` at `server{}` covers all its locations |
 | `xngin_group name [timeout=] [fail=] [mode=]` | pick the fleet; **repeatable** = sequential decision chain, each step with its own overrides |
 | `xngin_mode` / `xngin_timeout` / `xngin_fail` | enforce vs. observe posture, latency bound, blast radius when the agent is down |
 | `xngin_body_inspect` / `xngin_body_max` / `xngin_body_replace` | request-body capture per vhost |
