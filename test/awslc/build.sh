@@ -44,9 +44,14 @@ if [ "$floor" != "v1.58.0" ]; then
 fi
 echo "== AWS-LC $AWSLC_TAG"
 
-# --- 2. fetch, build + install AWS-LC, unless an install is already
-#        there (CI restores awslc-install from its cache)
-if [ ! -f "$WORK/awslc-install/lib/libssl.a" ]; then
+# --- 2. fetch, build + install AWS-LC, unless an install of the same
+#        tag is already there (CI restores awslc-install from its cache).
+#        The tag is stamped into the install dir so a reused $WORK with
+#        another AWSLC_TAG rebuilds instead of testing the old library.
+STAMP="$WORK/awslc-install/.awslc-tag"
+if [ ! -f "$WORK/awslc-install/lib/libssl.a" ] \
+   || [ "$(cat "$STAMP" 2>/dev/null)" != "$AWSLC_TAG" ]; then
+    rm -rf "$WORK/awslc-install" "$WORK/aws-lc-build"
     if [ ! -d "$WORK/aws-lc-$AWSLC_TAG" ]; then
         curl -fsSL \
             "https://github.com/aws/aws-lc/archive/refs/tags/$AWSLC_TAG.tar.gz" \
@@ -62,6 +67,7 @@ if [ ! -f "$WORK/awslc-install/lib/libssl.a" ]; then
         -DCMAKE_INSTALL_PREFIX="$WORK/awslc-install"
     "$CMAKE" --build "$WORK/aws-lc-build" --target install \
         -j"$(sysctl -n hw.ncpu 2>/dev/null || nproc)"
+    echo "$AWSLC_TAG" > "$STAMP"
 fi
 
 # --- 3. fresh nginx tree — never reuse an OpenSSL-configured tree:
