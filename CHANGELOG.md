@@ -118,6 +118,10 @@
   denied 403, and the verdict carries `waf_decode=capped`; content past
   the cap is not inspected. The cap is `--max-decoded BYTES` (default
   1 MiB; 0 is refused). Undecodable bodies are still denied 403
+- `xngin_header_include` and `xngin_header_exclude` take several names
+  per directive (`xngin_header_exclude cookie authorization;`); one-name
+  and repeated directives work as before; a name that is not a header
+  token (`cookie,`) is a config error
 - Go SDK fast path: frame payloads are scanned, not copied (retained
   bytes copy once — decoded `net.IP` values are now owned), marshal
   buffers are pooled, and a per-conn writer batches frames through
