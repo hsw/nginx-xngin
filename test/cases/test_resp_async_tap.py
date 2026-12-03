@@ -1860,11 +1860,14 @@ def test_tap_backlog_ping_keeps_framing(stack, agent):
         be.close()
 
 
-@pytest.mark.parametrize("ms", [1, 2, 3])
-def test_tap_only_group_uses_every_stream(stack, ms):
+@pytest.mark.parametrize("ms,hold", [(1, False), (2, False), (3, False),
+                                     (2, True)])
+def test_tap_only_group_uses_every_stream(stack, ms, hold):
     """a group no location uses for request inspection or hold leaves
     no streams to reserve: taps take every stream, so max-streams 1
-    still taps (one at a time) and 2 or 3 take two concurrent taps"""
+    still taps (one at a time) and 2 or 3 take two concurrent taps.  A
+    location holding responses for that group keeps half the streams
+    for the hold again"""
     ct = {"Content-Type": "text/html"}
     src = HTML * 20
     be = Backend({"/r/p": {"headers": ct, "body": HTML},
@@ -1876,7 +1879,11 @@ def test_tap_only_group_uses_every_stream(stack, ms):
                       "location /r/ { xngin_response async; "
                       "xngin_response_group taps; "
                       f"proxy_pass http://127.0.0.1:{be.port}; }}\n"
-                      "location = /status { xngin_status; }\n")).start()
+                      + ("location /h/ { xngin_enable on; xngin_group waf; "
+                         "xngin_response on; xngin_response_group taps; "
+                         f"proxy_pass http://127.0.0.1:{be.port}; }}\n"
+                         if hold else "")
+                      + "location = /status { xngin_status; }\n")).start()
         for _ in range(3):
             assert raw_get(s.listen_port, "/r/p")[2] == HTML
         assert group_stat(s, "taps")["tap_sent"] == 3
@@ -1889,8 +1896,9 @@ def test_tap_only_group_uses_every_stream(stack, ms):
         t.join()
         assert out["r"][2] == src
         g = group_stat(s, "taps")
-        assert g["tap_sent"] == (4 if ms == 1 else 5), g
-        assert g["tap_dropped"] == (1 if ms == 1 else 0), g
+        half = ms == 1 or hold
+        assert g["tap_sent"] == (4 if half else 5), g
+        assert g["tap_dropped"] == (1 if half else 0), g
         assert s.request("/")[0] == 200     # request inspection: waf
     finally:
         be.close()
