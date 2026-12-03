@@ -16,6 +16,12 @@
   zlib or libbrotlidec
 
 ### Added
+- SDK `decode_prefix`/`Request::decoded_prefix` (Rust) and
+  `DecodePrefix`/`Request.DecodedPrefix` (Go): the first `cap` decoded
+  bytes of a response body and a truncated flag instead of `OverCap`.
+  Decoding stops at the cap, so anything past it (corrupt data
+  included) may go unseen; only corruption detected before the cap is
+  an error, as in `decode_body`/`DecodeBody`, which are unchanged
 - `xngin_ja4h_inspect on|off` (server, location; default `on`): `off`
   leaves `ja4h` and `ja4h-raw` out of the request NOTIFY and skips
   computing them for it. `$xngin_ja4h` still computes when read
@@ -107,6 +113,11 @@
   SECURITY.md, CONTRIBUTING.md, CI workflow, issue/PR templates
 
 ### Changed
+- crs_waf example: a coded response body that decodes past the cap is
+  inspected up to the cap (phase 4 on the decoded prefix) instead of
+  denied 403, and the verdict carries `waf_decode=capped`; content past
+  the cap is not inspected. The cap is `--max-decoded BYTES` (default
+  1 MiB; 0 is refused). Undecodable bodies are still denied 403
 - Go SDK fast path: frame payloads are scanned, not copied (retained
   bytes copy once — decoded `net.IP` values are now owned), marshal
   buffers are pooled, and a per-conn writer batches frames through
