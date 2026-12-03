@@ -97,7 +97,7 @@ def headers_block(order, scheme="https", authority="127.0.0.1",
 def h2_handshake(sock, settings, window_inc, priorities,
                  order="m,a,s,p", scheme="https",
                  authority="127.0.0.1", sid=3, path_idx=IDX_PATH,
-                 extra=None):
+                 extra=None, timeout=5):
     """Send preface + frames + one GET request; return bytes read back."""
     parts = [PREFACE, settings_frame(settings)]
     if window_inc:
@@ -110,7 +110,7 @@ def h2_handshake(sock, settings, window_inc, priorities,
     sock.sendall(b"".join(parts))
 
     out = b""
-    sock.settimeout(5)
+    sock.settimeout(timeout)
     try:
         while True:
             chunk = sock.recv(65535)
@@ -124,8 +124,8 @@ def h2_handshake(sock, settings, window_inc, priorities,
     return out
 
 
-def connect(host, port, use_ssl=True):
-    s = socket.create_connection((host, port), timeout=5)
+def connect(host, port, use_ssl=True, timeout=5):
+    s = socket.create_connection((host, port), timeout=timeout)
     if not use_ssl:
         return s
     ctx = _ssl.SSLContext(_ssl.PROTOCOL_TLS_CLIENT)

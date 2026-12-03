@@ -465,6 +465,8 @@ typedef struct {
     unsigned                  tlsfp:1;   /* hello was captured for
                                             xngin_tls_inspect */
     unsigned                  h2fp:1;    /* conn wants the h2 recv tee */
+    unsigned                  h2fp_defer:1; /* first-call read deferral
+                                            armed on the rbio */
 } ngx_http_xngin_hello_t;
 
 /* fp-skipped bits: fingerprints the operator asked for (inspect

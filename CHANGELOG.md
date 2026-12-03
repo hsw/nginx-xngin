@@ -211,6 +211,13 @@
   requests (each up to `xngin_timeout`) for its first attempt, up to
   the 10 s handshake deadline. `xngin_status` counts them per group
   in `held` and `held_timeout`
+- `$xngin_h2fp` and the `h2-fp` NOTIFY field were empty on some TLS h2
+  connections: when the client's Finished was already in the socket
+  during the first handshake call, nginx completed the handshake and
+  read the h2 preface before the fingerprint capture was attached.
+  On servers with `xngin_h2_inspect`, a TLS connection that negotiates
+  h2 (without accepted 0-RTT) now returns to the event loop once
+  before the first handshake call reads the client's reply
 - SDK `decode_body`/`DecodeBody` match their doc: trailing bytes
   after a zlib or raw `deflate` stream (Rust, Go) or a `br` stream
   (Rust) are undecodable; a valid zlib `deflate` body over the cap is
