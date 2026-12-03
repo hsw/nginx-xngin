@@ -1960,6 +1960,22 @@ ngx_http_xngin_out_hwm(ngx_http_xngin_conn_t *c)
 }
 
 
+/* taps keep the send queue under half its high-water mark, counting
+   `pkt` (a tap frame about to be queued) when given: the other half
+   stays with request inspection, whose picks need out_mem < the mark */
+ngx_uint_t
+ngx_http_xngin_conn_tap_room(ngx_http_xngin_conn_t *c, ngx_xnap_pkt_t *pkt)
+{
+    size_t  mem = c->out_mem;
+
+    if (pkt) {
+        mem += sizeof(ngx_xnap_pkt_t) + pkt->cap;
+    }
+
+    return mem < ngx_http_xngin_out_hwm(c) / 2;
+}
+
+
 /* usable-for-pick test shared by the hash and least-loaded paths.
    A tap (tap_qmax != 0) takes spare capacity only: queued bytes within
    tap_qmax and under half the send-queue mark, and under half the
@@ -1970,7 +1986,7 @@ ngx_http_xngin_conn_usable(ngx_http_xngin_conn_t *c, uint32_t caps,
     size_t tap_qmax)
 {
     if (tap_qmax && (c->out_bytes > tap_qmax
-                     || c->out_mem >= ngx_http_xngin_out_hwm(c) / 2
+                     || !ngx_http_xngin_conn_tap_room(c, NULL)
                      || (c->agent->group->blocking
                          && c->nstreams >= c->max_streams / 2)))
     {

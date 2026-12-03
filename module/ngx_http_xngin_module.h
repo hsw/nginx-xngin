@@ -117,7 +117,8 @@
 /* a new tap is admitted only while the conn's send queue is at most
    max(XNAP_TAP_QUEUE_MIN, XNAP_TAP_QUEUE_WINDOWS * res_body_max): a
    slow agent sheds taps instead of growing a backlog.  Checked once
-   per tap; open taps may pass it by one window each */
+   per tap; open taps may pass it by one window each.  Every tap frame
+   also stays under half the send-queue mark (conn_tap_room) */
 #define XNAP_TAP_QUEUE_MIN      (4 * 1024 * 1024)
 #define XNAP_TAP_QUEUE_WINDOWS  8
 
@@ -312,8 +313,9 @@ struct ngx_http_xngin_group_s {
     ngx_uint_t               tap_sent;    /* async response taps opened */
     ngx_uint_t               tap_trunc;   /* ... ended LAST|TRUNCATED: cut
                                              at res_body_max, at
-                                             XNAP_TAP_DEADLINE or at the
-                                             first file-backed buf */
+                                             XNAP_TAP_DEADLINE, at the
+                                             first file-backed buf or at
+                                             half the send queue */
     ngx_uint_t               tap_dropped; /* ... shed, never opened: no
                                              conn with caps and room, or
                                              NOTIFY encode failure */
@@ -593,6 +595,8 @@ ngx_http_xngin_conn_t *ngx_http_xngin_conn_pick_caps(
                 ngx_http_xngin_group_t *g, uint32_t caps);
 ngx_http_xngin_conn_t *ngx_http_xngin_pick(ngx_http_xngin_group_t *g,
                 uint32_t caps, ngx_http_request_t *r, size_t tap_qmax);
+ngx_uint_t  ngx_http_xngin_conn_tap_room(ngx_http_xngin_conn_t *c,
+                ngx_xnap_pkt_t *pkt);
 /* headroom reserved in every pkt for the frame-length varint + frame
    header fields (flen varint ≤9, type 1, flags 4, sid varint ≤9,
    fid varint ≤9) */

@@ -1508,11 +1508,20 @@ ngx_http_xngin_tap_finish(ngx_http_xngin_ctx_t *rctx, ngx_uint_t send_abort)
 
 
 /* queue the tap's terminal BODY frame (`fl`: LAST, maybe TRUNCATED)
-   and finish the tap; on error the caller finishes it with ABORT */
+   and finish the tap; on error the caller finishes it with ABORT.  A
+   pending frame past half the send queue is dropped: the LAST goes out
+   empty, TRUNCATED */
 static ngx_int_t
 ngx_http_xngin_tap_last(ngx_http_xngin_ctx_t *rctx, uint32_t fl)
 {
     ngx_http_xngin_conn_t *conn = rctx->conn;
+
+    if (rctx->tap_pkt
+        && !ngx_http_xngin_conn_tap_room(conn, rctx->tap_pkt))
+    {
+        ngx_http_xngin_tap_drop(rctx);
+        fl |= XNAP_FL_BODY_TRUNCATED;
+    }
 
     if (rctx->tap_pkt) {
         if (ngx_http_xngin_tap_commit(rctx, fl) != NGX_OK) {
@@ -1559,8 +1568,9 @@ ngx_http_xngin_tap_commit(ngx_http_xngin_ctx_t *rctx, uint32_t flags)
  * file-backed buf (sendfile) would need a disk read nginx doesn't do
  * here, so the copy ends there.  A frame goes out when full and more
  * bytes follow, on the terminal buf (LAST, or LAST|TRUNCATED at the cap
- * or a file-backed buf), or after a flush buf.  An unfinished frame is
- * dropped on abort.
+ * or a file-backed buf), or after a flush buf.  The copy also ends
+ * LAST|TRUNCATED where a frame would take the send queue to half its
+ * mark.  An unfinished frame is dropped on abort.
  */
 static void
 ngx_http_xngin_tap_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *rctx,
@@ -1646,13 +1656,24 @@ ngx_http_xngin_tap_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *rctx,
         while (want) {
             /* a full frame ships only once more bytes need room, so
                the terminal flags can still ride on it */
-            if (rctx->tap_pkt && rctx->tap_fill == rctx->tap_pcap
-                && ngx_http_xngin_tap_commit(rctx, 0) != NGX_OK)
-            {
-                goto failed;
+            if (rctx->tap_pkt && rctx->tap_fill == rctx->tap_pcap) {
+                if (!ngx_http_xngin_conn_tap_room(conn, rctx->tap_pkt)) {
+                    fl = XNAP_FL_BODY_LAST | XNAP_FL_BODY_TRUNCATED;
+                    break;
+                }
+
+                if (ngx_http_xngin_tap_commit(rctx, 0) != NGX_OK) {
+                    goto failed;
+                }
             }
 
             if (rctx->tap_pkt == NULL) {
+                /* the send queue is at half its mark: stop the copy */
+                if (!ngx_http_xngin_conn_tap_room(conn, NULL)) {
+                    fl = XNAP_FL_BODY_LAST | XNAP_FL_BODY_TRUNCATED;
+                    break;
+                }
+
                 /* expected bytes still to come: this call's when the
                    body ends here, else the declared remainder (at
                    least this call's), else unknown — a full frame */
@@ -1701,7 +1722,11 @@ ngx_http_xngin_tap_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *rctx,
     }
 
     if (flush && rctx->tap_pkt && rctx->tap_fill
-        && ngx_http_xngin_tap_commit(rctx, 0) != NGX_OK)
+        && (ngx_http_xngin_conn_tap_room(conn, rctx->tap_pkt)
+            ? ngx_http_xngin_tap_commit(rctx, 0)
+            : ngx_http_xngin_tap_last(rctx, XNAP_FL_BODY_LAST
+                                            | XNAP_FL_BODY_TRUNCATED))
+           != NGX_OK)
     {
         goto failed;
     }

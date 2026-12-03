@@ -331,6 +331,57 @@ def test_tap_backlog_leaves_request_inspection_room(stack):
         be.close()
 
 
+def test_tap_open_taps_stop_at_half_the_send_queue(stack):
+    """taps already open when the agent stalls end LAST|TRUNCATED where
+    a frame would take the send queue to half its mark: many concurrent
+    taps behind a stalled agent never make request inspection on the
+    same group fail at pick (err=down, 503); the request waits for the
+    agent as without taps"""
+    src = _b64(256 * 1024)
+    rules = dict(ALLOW, rcvbuf=1024, res_rules=[{
+        "match": {"uri_contains": "/t/stall"},
+        "behavior": {"stall_ms": 4000}}])
+    ct = {"Content-Type": "text/html"}
+    # the body delay opens every tap before any of them copies
+    be = Backend({"/t/stall": {"headers": ct, "body": HTML},
+                  "/t/big": {"headers": ct, "body": src, "delay": 1.0,
+                             "chunk": 65536}})
+    try:
+        s = stack(agents_rules=[rules], timeout="15s",
+                  group_extra="send_queue 512k;", loc_blocks=_loc(
+                      be.port, "xngin_response async; "
+                      "xngin_res_body_max 256k;")).start()
+        assert raw_get(s.listen_port, "/t/stall")[0] == 200
+        _one(s, "/t/stall")            # the agent stops reading now
+        n = 16
+        res = []
+        th = [threading.Thread(target=lambda: res.append(
+            raw_get(s.listen_port, "/t/big", timeout=10)))
+            for _ in range(n)]
+        for t in th:
+            t.start()
+        for t in th:
+            t.join()
+        assert [(r[0], r[2] == src) for r in res] == [(200, True)] * n
+        g = group_stat(s)
+        assert raw_get(s.listen_port, "/x", timeout=20)[0] == 200, (
+            s.access_log()[-600:])
+        assert "err=down" not in s.access_log()
+        assert g["tap_sent"] == n + 1 and g["tap_dropped"] == 0, g
+        assert g["tap_trunc"] > 0, g
+        q = g["agents"][0]["conns"][0]["out_bytes"]
+        assert q < 512 * 1024 // 2, q
+        _, rs = _one(s, "/t/big", timeout=30, n=n)
+        assert len(rs) == n and not any(r["aborted"] for r in rs), rs
+        assert sum(r["trunc"] for r in rs) == g["tap_trunc"], rs
+        for r in rs:
+            assert r["sha"] == hashlib.sha256(src[:r["len"]]).hexdigest()
+            assert r["last"] and (r["trunc"] or r["len"] == len(src)), r
+        assert s.agents[0].stats()["conns"] == 1
+    finally:
+        be.close()
+
+
 # ---- async tap ------------------------------------------------------
 
 def _tap(stack, routes, extra="", agents_rules=None, path="/t/",
@@ -1302,13 +1353,14 @@ def test_tap_slow_clients_never_starve_requests(stack):
     """taps paced by clients that don't read hold their stream slots:
     they may take at most half a conn's max-streams, so request
     inspection keeps working, and a deadline ends them with what the
-    agent already has (LAST|TRUNCATED)"""
+    agent already has (LAST|TRUNCATED).  The send queue is large enough
+    that its half mark does not cut them first"""
     src = _big_html() * 40          # ~8 MiB: beyond loopback buffering
     be, s = _tap(stack, {"/t/slow": {"headers": {"Content-Type":
                                                  "text/html"},
                                      "body": src}},
                  extra="xngin_res_body_max 7m;",
-                 group_extra="max_streams 4;")
+                 group_extra="max_streams 4; send_queue 64m;")
     cs = []
     try:
         for _ in range(4):
@@ -1521,7 +1573,8 @@ def test_tap_queue_limit_scales_with_window(stack):
     max(4 MiB, 8 * res_body_max): with a 1m window and the agent stalled,
     ~8 taps' worth of backlog queue up (the fixed 4 MiB limit admitted
     ~4), later taps are shed, and once the agent reads again every
-    admitted tap arrives whole and in order"""
+    admitted tap arrives whole and in order.  The send queue is large
+    enough that its half mark does not cut them first"""
     src = _b64(3 * MIB)
     rules = dict(ALLOW, res_rules=[{"match": {"uri_contains": "/t/stall"},
                                     "behavior": {"stall_ms": 6000}}],
@@ -1529,7 +1582,8 @@ def test_tap_queue_limit_scales_with_window(stack):
     ct = {"Content-Type": "text/html"}
     be, s = _tap(stack, {"/t/stall": {"headers": ct, "body": HTML},
                          "/t/big": {"headers": ct, "body": src}},
-                 extra="xngin_res_body_max 1m;", agents_rules=[rules])
+                 extra="xngin_res_body_max 1m;", agents_rules=[rules],
+                 group_extra="send_queue 32m;")
     try:
         st, _, _, _ = raw_get(s.listen_port, "/t/stall")
         assert st == 200
