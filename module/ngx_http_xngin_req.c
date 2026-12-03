@@ -1190,9 +1190,9 @@ ngx_http_xngin_ctx_abort(ngx_http_xngin_ctx_t *ctx)
            is being torn down */
         ctx->state = XNAP_ST_ABORTED;
         ngx_http_xngin_stream_del(conn, ctx->stream_id);
-        /* an async step is DONE right after dispatch, but while
-           body_stream its stream still owes BODY LAST: the content
-           phase discarded the body or the client left mid-upload */
+        /* an async step is DONE right after dispatch; if body_stream
+           is still set, its stream never got BODY LAST (the content
+           phase discarded the body or the client left mid-upload) */
         if (st == XNAP_ST_SENT || (ctx->async && ctx->body_stream)) {
             ngx_http_xngin_conn_send(conn, XNAP_FRAME_ABORT,
                                      0, ctx->stream_id, ctx->frame_id++,
