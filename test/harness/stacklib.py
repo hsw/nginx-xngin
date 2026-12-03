@@ -250,7 +250,8 @@ class Stack:
                  loc_blocks="", server_hosts=None, server_suffix=None,
                  group_extra="", extra_groups=None,
                  loc_group="xngin_group waf;", server_blocks=None,
-                 module_so=None, backend_delay=0, agent_ready=True):
+                 module_so=None, backend_delay=0, agent_ready=True,
+                 keepalive=1):
         self.module_so = MODULE_SO if module_so is None else module_so
         if sub:
             root = os.path.join(root, sub)
@@ -352,7 +353,7 @@ class Stack:
         {servers}
         {group_extra}
         {tls_conf}
-        keepalive 1;
+        keepalive {keepalive};
         ping_interval 60s;
     }}
 {groups}
