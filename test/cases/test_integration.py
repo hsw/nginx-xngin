@@ -3086,6 +3086,79 @@ def test_tls_inspect_without_h2(stack):
     assert "h2-fp" not in n
 
 
+def _nginx_worker_pid(s):
+    with open(os.path.join(s.root, "nginx.pid")) as f:
+        master = f.read().strip()
+    pids = []
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                stat = f.read()
+        except OSError:
+            continue
+        if stat.rsplit(")", 1)[1].split()[1] == master:
+            pids.append(int(pid))
+    assert len(pids) == 1, f"workers of {master}: {pids}"
+    return pids[0]
+
+
+@requires_h2
+def test_h2fp_tls_handshake_done_in_first_call(stack):
+    """Every TLS h2 connection gets an h2 fingerprint, also when the
+    client's Finished is already in the socket when the server's first
+    SSL_do_handshake() call reads again. The handshake then completes in
+    that first call, nginx never sets c->ssl->handler, and the h2 tee,
+    which is installed through that handler, is skipped. On loopback
+    this happens when the client is woken on the worker's CPU after the
+    server flight is written and runs before the worker's next read.
+    Forced here: the worker is SCHED_IDLE, so the client's wakeup
+    preempts it, and the client is pinned to the worker's CPU."""
+    if not hasattr(os, "sched_setaffinity") or \
+            not hasattr(os, "SCHED_IDLE"):
+        pytest.skip("needs sched_setaffinity and SCHED_IDLE")
+    s = stack(agents_rules=[ALLOW], ssl=True,
+              main_extra="log_format h2fp '$connection $xngin_h2fp';",
+              loc_extra="access_log logs/h2fp.log h2fp;",
+              srv_extra="xngin_tls_inspect on; xngin_h2_inspect on; "
+                        "http2 on;").start()
+    worker = _nginx_worker_pid(s)
+    mask = os.sched_getaffinity(0)
+    cpu = max(mask)
+    try:
+        os.sched_setaffinity(worker, {cpu})
+        os.sched_setscheduler(worker, os.SCHED_IDLE, os.sched_param(0))
+        ok = (os.sched_getaffinity(worker) == {cpu} and
+              os.sched_getscheduler(worker) == os.SCHED_IDLE)
+    except OSError as e:
+        pytest.skip(f"cannot pin the nginx worker: {e}")
+    if not ok:
+        pytest.skip("nginx worker affinity/policy did not stick")
+
+    n = 20
+    os.sched_setaffinity(0, {cpu})
+    try:
+        for _ in range(n):
+            _h2_request(s, use_ssl=True)
+    finally:
+        os.sched_setaffinity(0, mask)
+
+    path = os.path.join(s.root, "logs", "h2fp.log")
+    deadline = time.time() + 5
+    lines = []
+    while time.time() < deadline:
+        with open(path) as f:
+            lines = f.read().splitlines()
+        if len(lines) >= n:
+            break
+        time.sleep(0.05)
+    assert len(lines) == n
+    want = h2.akamai_fp(H2_SETTINGS, H2_WINDOW, H2_PRIOS, H2_ORDER)
+    miss = [ln for ln in lines if ln.split(" ", 1)[1] != want]
+    assert not miss, f"{len(miss)}/{n} conns without h2 fp: {miss[:5]}"
+
+
 # ---- JA4H (per-request HTTP fingerprint) ----
 
 import ja4h
