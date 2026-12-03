@@ -123,21 +123,27 @@ def test_response_server_level_no_warning(stack):
     assert rc == 0 and NO_EFFECT not in err, err
 
 
-def test_tap_passes_early_hints(stack, raw_backend):
+@pytest.mark.parametrize("step", ["", "xngin_enable on;"],
+                         ids=["tap_only", "request_step"])
+def test_tap_passes_early_hints(stack, raw_backend, step):
     """the tap holds nothing and its verdict changes nothing, so an
-    upstream 103 reaches the client (hold mode suppresses it)"""
+    upstream 103 reaches the client byte for byte as with
+    xngin_response off (hold mode suppresses it)"""
     resp = (b"HTTP/1.1 103 Early Hints\r\nLink: </s.css>; rel=preload\r\n"
             b"\r\n" + http_resp(200, {"Content-Type": "text/html"}, HTML))
-    be = raw_backend({"/t/eh": resp})
-    s = stack(agents_rules=[ALLOW], loc_blocks=(
-        "location /t/ { xngin_group waf; xngin_response async; "
-        f"early_hints 1; proxy_pass http://{be.addr}; }}\n")).start()
-    wire, _, _ = raw_exchange(s.listen_port, (
-        b"GET /t/eh HTTP/1.1\r\nHost: example.test\r\n"
-        b"Connection: close\r\n\r\n"))
-    assert b"103 Early Hints" in wire, wire[:300]
-    assert wire.endswith(HTML), wire[-100:]
-    _, rs = _one(s, "/t/eh")
+    be = raw_backend({"/off/eh": resp, "/async/eh": resp})
+    locs = "".join(
+        f"location /{m}/ {{ xngin_group waf; {step} xngin_response {m}; "
+        f"early_hints 1; proxy_pass http://{be.addr}; }}\n"
+        for m in ("off", "async"))
+    s = stack(agents_rules=[ALLOW], loc_blocks=locs).start()
+    off = _wire_no_date(s.listen_port, "/off/eh")
+    assert off.startswith(b"HTTP/1.1 103 Early Hints\r\n"), off[:300]
+    assert b"Link: </s.css>; rel=preload" in off, off[:300]
+    assert off.endswith(HTML), off[-100:]
+    tap = _wire_no_date(s.listen_port, "/async/eh")
+    assert tap == off, (off, tap)
+    _, rs = _one(s, "/async/eh")
     assert len(rs) == 1 and rs[0]["len"] == len(HTML), rs
 
 
