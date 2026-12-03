@@ -16,7 +16,7 @@ import pytest
 from resp_tap_util import (LOGLEVEL, Backend, group_stat, raw_get,
                          res_streams, wait_stats)
 from resp_path_util import http_resp, raw_backend, raw_exchange  # noqa
-from stacklib import NGINX_BIN
+from stacklib import HAVE_SLICE, NGINX_BIN, free_port
 
 ALLOW = {"default": {"action": "allow"}, "rules": []}
 
@@ -1689,3 +1689,36 @@ def test_tap_log_vars_same_as_off(stack):
         assert r["cache"] != "-" and r["agent"] != "-", r
     finally:
         be.close()
+
+
+@pytest.mark.skipif(not HAVE_SLICE, reason="nginx without slice module")
+def test_tap_skips_sliced_responses(stack, tmp_path):
+    """slices after the first arrive as subrequests the tap never sees,
+    so a sliced response is not tapped (as hold bypasses it), with one
+    warning; the same file unsliced is tapped whole"""
+    d = tmp_path / "www"
+    d.mkdir()
+    data = bytes(range(256)) * 16
+    (d / "f.html").write_bytes(data)
+    p = free_port()
+    s = stack(agents_rules=[ALLOW], server_blocks=(
+        f"server {{ listen 127.0.0.1:{p}; access_log off; "
+        f"location / {{ root {d}; }} }}"), loc_blocks=(
+        "location /sl/ { xngin_group waf; xngin_response async; "
+        "xngin_res_body_max 3000; slice 1024; "
+        "proxy_set_header Range $slice_range; "
+        f"proxy_pass http://127.0.0.1:{p}/; }}\n"
+        "location /un/ { xngin_group waf; xngin_response async; "
+        f"proxy_pass http://127.0.0.1:{p}/; }}\n"
+        "location = /status { xngin_status; }\n")).start()
+    for _ in range(2):
+        st, _, body, _ = raw_get(s.listen_port, "/sl/f.html")
+        assert st == 200 and body == data
+    assert raw_get(s.listen_port, "/un/f.html")[2] == data
+    _, (r,) = _one(s, "/un/f.html")
+    assert r["len"] == len(data) and r["last"] and not r["trunc"], r
+    time.sleep(0.3)
+    assert res_streams(s.agents[0], "/sl/") == []
+    g = group_stat(s)
+    assert g["tap_sent"] == 1 and g["tap_dropped"] == 0, g
+    assert s.error_log().count("sliced responses bypass") == 1

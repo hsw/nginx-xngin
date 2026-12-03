@@ -939,6 +939,28 @@ ngx_http_xngin_resp_skip(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
 }
 
 
+/* a sliced response: neither held nor tapped (warns once) */
+static ngx_uint_t
+ngx_http_xngin_resp_sliced(ngx_http_request_t *r)
+{
+    if (&ngx_http_slice_filter_module == NULL
+        || ngx_http_get_module_ctx(r->main, ngx_http_slice_filter_module)
+           == NULL)
+    {
+        return 0;
+    }
+
+    if (!ngx_http_xngin_slice_warned) {
+        ngx_http_xngin_slice_warned = 1;
+        ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+                      "xngin: sliced responses bypass xngin_response "
+                      "inspection (incl. under xngin_fail close)");
+    }
+
+    return 1;
+}
+
+
 /* 1 = hold for inspection, 0 = pass through, -1 = declared length is
    over res_body_max under xngin_res_oversize=fail, -2 = RESP agents
    exist but none can serve (both negatives run the fail policy) */
@@ -1003,17 +1025,7 @@ ngx_http_xngin_resp_eligible(ngx_http_request_t *r,
        like a streaming body: pass through under every fail mode —
        xngin_fail governs agent health, not structural
        uninspectability */
-    if (&ngx_http_slice_filter_module != NULL
-        && ngx_http_get_module_ctx(r->main,
-                                   ngx_http_slice_filter_module)
-           != NULL)
-    {
-        if (!ngx_http_xngin_slice_warned) {
-            ngx_http_xngin_slice_warned = 1;
-            ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
-                          "xngin: sliced responses bypass xngin_response "
-                          "inspection (incl. under xngin_fail close)");
-        }
+    if (ngx_http_xngin_resp_sliced(r)) {
         return 0;
     }
 
@@ -1299,7 +1311,9 @@ ngx_http_xngin_tap_start(ngx_http_request_t *r,
     ctx = ngx_http_get_module_ctx(r, ngx_http_xngin_module);
 
     g = ngx_http_xngin_resp_group(lcf);
-    if (g == NULL || ngx_http_xngin_resp_skip(r, ctx)) {
+    if (g == NULL || ngx_http_xngin_resp_skip(r, ctx)
+        || ngx_http_xngin_resp_sliced(r))
+    {
         return ctx;
     }
 
