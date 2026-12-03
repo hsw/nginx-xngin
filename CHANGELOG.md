@@ -22,8 +22,8 @@
   `ASYNC`, BODY frames, `LAST` or `LAST|TRUNCATED`) while the response
   goes to the client unchanged; the upstream request is unchanged too
   (`Range` forwarded). No verdict is awaited; a tap is skipped when no
-  agent conn has room, cut at 10 s, and ends where file-backed body
-  bytes start (`sendfile on`). Works without `xngin_enable`; stops with
+  agent conn has room, cut at 10 s or at half the conn's send queue,
+  and ends where file-backed body bytes start (`sendfile on`). Works without `xngin_enable`; stops with
   `xngin_response off`. SPEC §4.5.1, config-reference "Async response
   tap"
 - `xngin_response_types mime ...` (http, server, location; default
@@ -233,6 +233,10 @@
   (a materialized BODY frame, or a TLS record waiting for a write
   retry) could land inside that frame and break the conn's framing;
   PINGs now go in at frame boundaries
+- A TLS agent conn with more than one TLS record of frames queued sent
+  one record and then waited for an unrelated event (TCP agents): the
+  queue drained at a few dozen KB/s. The engine now writes on while
+  the socket takes data
 - SDK `decode_body`/`DecodeBody` match their doc: trailing bytes
   after a zlib or raw `deflate` stream (Rust, Go) or a `br` stream
   (Rust) are undecodable; a valid zlib `deflate` body over the cap is

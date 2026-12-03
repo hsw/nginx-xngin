@@ -3,7 +3,8 @@
 Version: **2**
 
 Version 2 changed `http-response` BODY semantics: frames now carry the
-response's wire bytes (compressed when `Content-Encoding` applies) and the
+response body undecoded (compressed when `Content-Encoding` applies; §4.5
+says where the body is captured) and the
 `decompressed` NOTIFY field is removed. See §4.5. `http-response`
 `content-length` and `body-len` are UINT64 (were UINT32).
 
@@ -142,7 +143,7 @@ Frame-specific flags (bits 8+):
 | NOTIFY | 8   | HAS_BODY     | BODY frames follow                       |
 | NOTIFY | 9   | ASYNC        | verdict must not block the request       |
 | BODY   | 8   | LAST         | final body chunk                         |
-| BODY   | 9   | TRUNCATED    | body exceeded capture cap; this is partial |
+| BODY   | 9   | TRUNCATED    | the body is partial: it exceeded the capture cap or, in a response tap, the copy stopped early (§4.5.1) |
 
 ### 3.4 Stream and frame ids
 
@@ -275,7 +276,7 @@ in-flight upload continues to upstream even though the agent saw it denied.
 |------------------|--------|-------------------------------------|
 | `version`        | UINT64 | protocol version, currently 2       |
 | `max-frame-size` | UINT64 | receiver cap, bytes                 |
-| `max-streams`    | UINT64 | max concurrent streams on this conn |
+| `max-streams`    | UINT64 | max concurrent streams on this conn (a response tap's stream counts until its `LAST` is queued, §4.5.1) |
 | `engine-id`      | STR    | free-form, e.g. `nginx/1.27.2 w3`   |
 | `capabilities`   | UINT64 | bitmask: 1=BODY 2=ASYNC 4=VCACHE 8=RESP 16=PUSH |
 
@@ -344,7 +345,8 @@ own stream, in one of two modes:
 Both upstream-proxied and nginx-generated (local) responses are covered.
 Not covered: the module's own answers (deny, redirect, fail-close, IP ban
 403, cached deny, 413 for an over-cap request body) and the page an
-`error_page` hop serves for them; responses without a body (HEAD, 1xx,
+`error_page` hop serves for them; responses whose body a request VERDICT
+replaced (`res-body`, `body-stream`); responses without a body (HEAD, 1xx,
 204, 304); responses assembled by the `slice` module; responses whose
 Content-Type `xngin_response_types` excludes (default: every type, in
 both modes). Main request only —
@@ -393,7 +395,7 @@ engine used to enforce:
 | `src-ip`      | IPV4 / IPV6 | client address; absent for a non-IP client (Unix socket) |
 | `headers`     | KVL     | response headers, lower-cased names; filtered by `xngin_header_include`/`xngin_header_exclude` except `content-encoding`, which is always sent when present at capture |
 | `content-type`| STR     | response Content-Type, when set; not filtered |
-| `content-length` | UINT64 | response Content-Length, when known; not filtered; absent for a range nginx answers itself in a tap |
+| `content-length` | UINT64 | response Content-Length, when known; not filtered; absent in a tap when the request carries `Range` and the response is a `200` nginx could range itself |
 | `req-headers` | KVL     | request headers (filtered), for correlation; dropped when the NOTIFY would exceed `max-frame-size` |
 | `ja4`         | STR     | client JA4, when the ClientHello was captured (`xngin_tls_inspect`) |
 | `ja4one`      | STR     | client JA4one, same rule as `ja4`            |
@@ -449,10 +451,12 @@ upstream request are those of `xngin_response off` — the client's
 The stream ends with:
 
 - `LAST`: the whole body was copied.
+- the NOTIFY alone (no `HAS_BODY`): the response declared an empty body.
 - `LAST|TRUNCATED`: the agent has a prefix. The body is longer than
   `xngin_res_body_max`, the tap was still open 10 s after the NOTIFY (a
-  slow client paces it), or the next body bytes are file-backed (sendfile;
-  the engine reads no file for a tap).
+  slow client paces it), the next body bytes are file-backed (sendfile;
+  the engine reads no file for a tap), or the next frame would take the
+  conn's send queue to half its `send_queue` mark.
 - `ABORT`: the request ended before the copy did (client gone, upstream
   error), or the engine failed to queue a frame.
 - no further frame: the agent sent a VERDICT (it stops the copy), or the
@@ -460,7 +464,8 @@ The stream ends with:
 
 A VERDICT is optional. Before `LAST` it only stops the copy; after `LAST`
 it is ignored; no verdict field applies to the response. The engine frees
-the stream once `LAST` is queued. `xngin_timeout`, `xngin_fail` and
+the stream once `LAST` is queued, so while that `LAST` waits to be sent
+the agent can see more open streams than `max-streams`. `xngin_timeout`, `xngin_fail` and
 `xngin_res_oversize` do not apply.
 
 Taps are best effort. A tap opens only on a ready conn that negotiated
@@ -468,7 +473,9 @@ Taps are best effort. A tap opens only on a ready conn that negotiated
 stream — at most half of `max-streams` when the group also serves request
 inspection or hold — and a send queue within both
 max(4 MiB, 8 × `xngin_res_body_max`) and half the group's `send_queue`
-mark. Otherwise the tap is skipped, never queued or retried. Every other
+mark. Otherwise the tap is skipped, never queued or retried. An open tap
+stops (`LAST|TRUNCATED`) where its next frame would reach that half
+mark, so taps leave the other half to request inspection. Every other
 frame on the conn is sent ahead of queued tap frames, at frame
 boundaries.
 
@@ -477,7 +484,8 @@ nginx answers from a full response; for such a Range, BODY frames carry
 what the client gets (one window or a multipart body), and neither
 `content-length` nor `body-len` is sent. Exception: a filter that defers
 its header to the body (`image_filter`, `xslt`) leaves the earlier status,
-and the stream ends with `ABORT`.
+and the BODY frames carry its input, not its output. When that filter
+fails and answers with its own error, the stream ends with `ABORT`.
 
 ## 5. Connection state machine
 
@@ -535,7 +543,8 @@ engine connect → ENGINE_HELLO → AGENT_HELLO → READY
 - Connect/write/read failure on a conn: conn marked down; in-flight streams are
   replayed on another ready conn in the same group (new stream-id, frame-id
   reset), at most once per stream. If no conn is ready, the location's
-  `xngin_fail` policy applies to affected requests.
+  `xngin_fail` policy applies to affected requests. Async response taps
+  (§4.5.1) are not replayed; their streams just end.
 - Missed `xngin_ping_interval` PONGs (2 consecutive) ⇒ conn marked down and
   re-established.
 - Version/handshake failure ⇒ conn permanently disabled until worker reload.

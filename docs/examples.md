@@ -94,9 +94,10 @@ below instead.
 
 ## 5. Response inspection (http-response round-trip)
 
-`xngin_response` holds the upstream response — headers are not sent —
+`xngin_response on` holds the upstream response — headers are not sent —
 and sends the agent a second `http-response` NOTIFY with status,
 headers, and buffered body. The second VERDICT applies `res-*` fields.
+For a copy that never holds the response, see §10.
 
 ```nginx
 location / {
