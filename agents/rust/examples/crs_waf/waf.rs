@@ -7,10 +7,6 @@ use std::collections::HashMap;
 use xngin_rs::{AgentHandler, Request, Value, Verdict};
 use zentinel_modsec::{ModSecurity, Transaction};
 
-/// Decoded-size bound for response bodies (XNAP v2: BODY frames carry
-/// wire bytes — the decoded plaintext is unbounded without this).
-const RES_DECODE_CAP: usize = 1024 * 1024;
-
 /// One xngin WAF agent: a map of named rulesets ("profiles"), each an
 /// independent ModSecurity engine built from its own conf file — a full
 /// CRS tree or a tuned subset. nginx blocks pick a profile by shipping
@@ -22,6 +18,10 @@ pub struct CrsWaf {
     pub policy_var: String,
     /// Profile used when the var is absent or empty.
     pub default_profile: Option<String>,
+    /// Decoded-size bound for coded response bodies (XNAP v2: BODY
+    /// frames carry wire bytes — the decoded plaintext is unbounded
+    /// without this). Phase 4 sees at most this many decoded bytes.
+    pub max_decoded: usize,
 }
 
 impl CrsWaf {
@@ -182,13 +182,17 @@ impl CrsWaf {
         if tx.process_response_headers().is_err() {
             return Verdict::deny(500, "crs-waf: response phase error");
         }
+        let mut capped = false;
         if !req.body.is_empty() {
             // XNAP v2: body holds the wire bytes — decode per
-            // content-encoding. Undecodable bodies fail closed: a WAF
-            // must not pass bytes it couldn't inspect.
-            match req.decoded_body(RES_DECODE_CAP) {
-                Ok(plain) => {
+            // content-encoding. A body that decodes past max_decoded is
+            // inspected up to the cap (as SecResponseBodyLimitAction
+            // ProcessPartial) and marked waf_decode=capped. Undecodable
+            // bodies fail closed.
+            match req.decoded_prefix(self.max_decoded) {
+                Ok((plain, truncated)) => {
                     let _ = tx.append_response_body(&plain);
+                    capped = truncated;
                 }
                 Err(e) => {
                     return Verdict::deny(403, &format!("crs-waf: {e}"));
@@ -198,10 +202,14 @@ impl CrsWaf {
         if tx.process_response_body().is_err() {
             return Verdict::deny(500, "crs-waf: response body phase error");
         }
-        match tx.intervention() {
+        let mut v = match tx.intervention() {
             Some(i) => self.deny_of(i, &tx, profile),
             None => self.allow_of(&tx, profile),
+        };
+        if capped {
+            v.vars.push(("waf_decode".into(), "capped".into()));
         }
+        v
     }
 }
 

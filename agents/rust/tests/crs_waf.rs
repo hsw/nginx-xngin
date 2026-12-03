@@ -47,6 +47,7 @@ fn waf(profiles: &[(&str, &str)], default: Option<&str>) -> CrsWaf {
         rulesets,
         policy_var: "waf_profile".into(),
         default_profile: default.map(str::to_string),
+        max_decoded: MIB,
     }
 }
 
@@ -267,4 +268,26 @@ async fn undecodable_response_bodies_deny() {
                 "{what}: {:?}", d.reason);
         assert_eq!(var(&d, "waf_decode"), None, "{what}");
     }
+}
+
+#[tokio::test]
+async fn max_decoded_sets_the_cap() {
+    // a 4 KiB cap: a hit past 4 KiB is not seen, one ending at the cap is
+    let mut w = waf(&[("resp", RESP_RULES)], None);
+    w.max_decoded = 4096;
+    let a = w.handle(&coded(&gz(&page(16384, Some(8000))), "gzip")).await;
+    assert_eq!(a.action, "allow", "{:?}", a.reason);
+    assert_eq!(var(&a, "waf_decode"), Some("capped"));
+
+    let d = w
+        .handle(&coded(&gz(&page(16384, Some(4096 - 6))), "gzip"))
+        .await;
+    assert_eq!(d.action, "deny", "{:?}", d.reason);
+    assert_eq!(var(&d, "waf_rules"), Some("5"));
+    assert_eq!(var(&d, "waf_decode"), Some("capped"));
+
+    // a body of exactly the cap is not cut
+    let a = w.handle(&coded(&gz(&page(4096, None)), "gzip")).await;
+    assert_eq!(a.action, "allow", "{:?}", a.reason);
+    assert_eq!(var(&a, "waf_decode"), None);
 }
