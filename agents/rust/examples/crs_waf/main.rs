@@ -17,7 +17,9 @@
 //! Response-phase rules (phases 3+4, CRS RESPONSE-9xx data-leak rules)
 //! run on `http-response` streams for vhosts with `xngin_response on`.
 //! Body rules need `xngin_body_inspect on` plus `SecRequestBodyAccess
-//! On` in the profile conf.
+//! On` in the profile conf. Coded response bodies are decoded up to
+//! --max-decoded bytes (default 1 MiB): phase 4 sees that prefix, and
+//! the verdict on a body cut there carries `waf_decode=capped`.
 
 mod waf;
 
@@ -31,10 +33,14 @@ use zentinel_modsec::ModSecurity;
 
 use waf::CrsWaf;
 
+/// Default --max-decoded: 1 MiB of decoded response body.
+const DEFAULT_MAX_DECODED: usize = 1 << 20;
+
 fn usage() -> ! {
     eprintln!(
         "usage: crs_waf --listen ADDR --profile NAME=CONF [--profile ...] \\\n\
          \x20      [--policy-var waf_profile] [--default-profile NAME] \\\n\
+         \x20      [--max-decoded BYTES] \\\n\
          \x20      [--tls-cert P --tls-key P [--tls-client-ca P]]"
     );
     exit(2);
@@ -46,6 +52,7 @@ async fn main() -> std::io::Result<()> {
     let mut profiles: Vec<(String, String)> = Vec::new();
     let mut policy_var = "waf_profile".to_string();
     let mut default_profile = None;
+    let mut max_decoded = DEFAULT_MAX_DECODED;
     let mut cert = None;
     let mut key = None;
     let mut client_ca = None;
@@ -77,6 +84,18 @@ async fn main() -> std::io::Result<()> {
             }
             "--default-profile" => {
                 default_profile = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--max-decoded" => {
+                let Some(v) = args.get(i + 1) else { usage() };
+                // 0 would leave every coded body uninspected
+                max_decoded = match v.parse() {
+                    Ok(n) if n > 0 => n,
+                    _ => {
+                        eprintln!("bad --max-decoded '{v}': want a byte count > 0");
+                        usage();
+                    }
+                };
                 i += 1;
             }
             "--tls-cert" => {
@@ -126,7 +145,12 @@ async fn main() -> std::io::Result<()> {
         "crs-waf listening on {listen} ({} profiles, policy var '{policy_var}')",
         rulesets.len()
     );
-    let mut srv = Server::new(CrsWaf { rulesets, policy_var, default_profile });
+    let mut srv = Server::new(CrsWaf {
+        rulesets,
+        policy_var,
+        default_profile,
+        max_decoded,
+    });
     srv.agent_id = "crs-waf/1.0".into();
     if let Some(c) = cert {
         srv.tls = Some(xngin_rs::tls::server_config(

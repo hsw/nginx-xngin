@@ -16,6 +16,12 @@
   zlib or libbrotlidec
 
 ### Added
+- SDK `decode_prefix`/`Request::decoded_prefix` (Rust) and
+  `DecodePrefix`/`Request.DecodedPrefix` (Go): the first `cap` decoded
+  bytes of a response body and a truncated flag instead of `OverCap`.
+  Decoding stops at the cap, so anything past it (corrupt data
+  included) may go unseen; only corruption detected before the cap is
+  an error, as in `decode_body`/`DecodeBody`, which are unchanged
 - `xngin_ja4h_inspect on|off` (server, location; default `on`): `off`
   leaves `ja4h` and `ja4h-raw` out of the request NOTIFY and skips
   computing them for it. `$xngin_ja4h` still computes when read
@@ -107,6 +113,15 @@
   SECURITY.md, CONTRIBUTING.md, CI workflow, issue/PR templates
 
 ### Changed
+- crs_waf example: a coded response body that decodes past the cap is
+  inspected up to the cap (phase 4 on the decoded prefix) instead of
+  denied 403, and the verdict carries `waf_decode=capped`; content past
+  the cap is not inspected. The cap is `--max-decoded BYTES` (default
+  1 MiB; 0 is refused). Undecodable bodies are still denied 403
+- `xngin_header_include` and `xngin_header_exclude` take several names
+  per directive (`xngin_header_exclude cookie authorization;`); one-name
+  and repeated directives work as before; a name that is not a header
+  token (`cookie,`) is a config error
 - Go SDK fast path: frame payloads are scanned, not copied (retained
   bytes copy once — decoded `net.IP` values are now owned), marshal
   buffers are pooled, and a per-conn writer batches frames through
@@ -196,6 +211,37 @@
   requests (each up to `xngin_timeout`) for its first attempt, up to
   the 10 s handshake deadline. `xngin_status` counts them per group
   in `held` and `held_timeout`
+- SDK `decode_body`/`DecodeBody` match their doc: trailing bytes
+  after a zlib or raw `deflate` stream (Rust, Go) or a `br` stream
+  (Rust) are undecodable; a valid zlib `deflate` body over the cap is
+  `OverCap`, not undecodable (Rust); an empty body with a supported
+  coding decodes to empty — HEAD, 204, 304 (both; Go `br`/`zstd`
+  already did). Go `deflate` falls back to raw deflate on any zlib
+  error except over-cap, so a raw stream that starts with a valid
+  zlib header decodes, as in Rust
+- Rust SDK refuses large-window brotli streams (not RFC 7932) and
+  builds `zstd` without default features, dropping the pre-1.0
+  (legacy) frame decoders; a crate that enables `zstd/legacy` in the
+  same build, or linking the system libzstd (`pkg-config`), brings
+  them back
+- Rust SDK: `brotli` 7 → 9 — a corrupt `br` stream (nonzero fill bits
+  after the last meta-block, commands past a meta-block's length) is
+  undecodable; `flate2` uses the zlib-rs backend — a deflate
+  back-reference before the output start is undecodable instead of
+  zero-filled
+- Go SDK `DecodeBody`, as in Rust: reserved gzip header flags in any
+  member and a non-ASCII case variant of the coding token (`gzİp`)
+  are undecodable; a zlib header with FDICT is not taken as zlib (no
+  preset dictionaries), so the body is tried as raw deflate; a body
+  whose valid output passes the cap is `OverCap`, also with bytes
+  after the stream. A corrupt body past the cap may be either
+  `OverCap` or undecodable; both reject
+- Both SDKs: a `zstd` frame needing a window over 8 MB (RFC 9659) is
+  undecodable; a no-limit cap (`usize::MAX`, `math.MaxInt64`) no
+  longer wraps to an empty decoded body
+- Go SDK: `andybalholm/brotli` v1.1.0 → v1.2.7 — a truncated `br`
+  body is undecodable instead of its decoded prefix; fixes
+  GO-2026-6888
 - The `http-response` NOTIFY always carries `content-encoding` in
   `headers` (every value, in order), whatever
   `xngin_header_include`/`xngin_header_exclude` say, when the response
