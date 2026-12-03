@@ -254,6 +254,47 @@ def test_hold_mode_response_group_without_xngin_group(stack):
         be.close()
 
 
+# ---- async changes nothing the client gets -------------------------
+
+def _wire_no_date(port, path):
+    wire, _, _ = raw_exchange(port, (
+        f"GET {path} HTTP/1.1\r\nHost: example.test\r\n"
+        "Connection: close\r\n\r\n").encode())
+    return b"\r\n".join(ln for ln in wire.split(b"\r\n")
+                        if not ln.lower().startswith(b"date:"))
+
+
+@pytest.mark.parametrize("target", [
+    "xngin_response_group waf;",
+    "xngin_enable on; xngin_group waf; xngin_internal off;"])
+def test_tap_hop_same_response_as_off(stack, target):
+    """after an internal redirect from an inspected location, the
+    request verdict's response mutations land (or not) the same with
+    xngin_response off and async in the target location"""
+    rules = {"default": {"action": "allow"}, "rules": [{
+        "match": {"uri_contains": "/x"},
+        "verdict": {"action": "allow", "res_hdr_set": {"x-mark": "1"},
+                    "res_body": "replaced"}}]}
+    be = Backend({p: {"headers": {"Content-Type": "text/html"},
+                      "body": HTML} for p in ("/off/x", "/async/x")})
+    try:
+        locs = "".join(
+            f"location /{m}/ {{ xngin_enable on; xngin_group waf; "
+            f"xngin_timeout 2s; try_files /nonexistent @{m}; }}\n"
+            f"location @{m} {{ xngin_response {m}; {target} "
+            f"proxy_pass http://127.0.0.1:{be.port}; }}\n"
+            for m in ("off", "async"))
+        s = stack(agents_rules=[rules], loc_blocks=locs).start()
+        off = _wire_no_date(s.listen_port, "/off/x")
+        tap = _wire_no_date(s.listen_port, "/async/x")
+        assert off.startswith(b"HTTP/1.1 200"), off[:200]
+        assert tap == off, (off, tap)
+        _, rs = _one(s, "/async/x")
+        assert len(rs) == 1 and rs[0]["len"] == len(HTML), rs
+    finally:
+        be.close()
+
+
 # ---- async tap ------------------------------------------------------
 
 def _tap(stack, routes, extra="", agents_rules=None, path="/t/",

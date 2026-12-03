@@ -1822,6 +1822,27 @@ ngx_http_xngin_ctx_new(ngx_http_request_t *r)
 }
 
 
+/* a ctx for the tap alone: none exists with xngin_response off, so it
+   must not pick up response mutations an earlier hop persisted */
+ngx_http_xngin_ctx_t *
+ngx_http_xngin_tap_ctx_new(ngx_http_request_t *r)
+{
+    ngx_http_xngin_ctx_t  *ctx;
+
+    ctx = ngx_http_xngin_ctx_new(r);
+    if (ctx == NULL) {
+        return NULL;
+    }
+
+    ctx->res_hdr_set = NULL;
+    ctx->res_hdr_unset = NULL;
+    ngx_str_null(&ctx->res_body);
+    ctx->res_body_set = 0;
+
+    return ctx;
+}
+
+
 /* ---------- phase handler ---------- */
 
 static ngx_int_t
@@ -1861,10 +1882,10 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
 
     /* xngin_internal off: the REQUEST stays uninspected on internal
        redirects and subrequests (auth_request double-counting a rate
-       limiter, e.g.) — but response inspection still applies, so a
-       resolved ctx is planted for the header filter to pick up */
+       limiter, e.g.) — but hold mode still applies, so a resolved ctx
+       is planted for the header filter to pick up */
     if (!lcf->internal_req && (r->internal || r != r->main)) {
-        if (!lcf->response) {
+        if (lcf->response != XNAP_RESP_ON) {
             return NGX_DECLINED;
         }
 
@@ -1903,7 +1924,10 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
                                     lcf->groups))
     {
         /* the 403 page is the module's own answer: never tapped */
-        if (ctx == NULL && lcf->response != XNAP_RESP_OFF) {
+        if (ctx == NULL && lcf->response == XNAP_RESP_ASYNC) {
+            ctx = ngx_http_xngin_tap_ctx_new(r);
+
+        } else if (ctx == NULL && lcf->response == XNAP_RESP_ON) {
             ctx = ngx_http_xngin_ctx_new(r);
             if (ctx == NULL) {
                 return NGX_HTTP_INTERNAL_SERVER_ERROR;

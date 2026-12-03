@@ -1312,7 +1312,7 @@ ngx_http_xngin_tap_start(ngx_http_request_t *r,
     }
 
     if (ctx == NULL) {
-        ctx = ngx_http_xngin_ctx_new(r);
+        ctx = ngx_http_xngin_tap_ctx_new(r);
         if (ctx == NULL) {
             return NULL;
         }
