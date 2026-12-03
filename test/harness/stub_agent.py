@@ -417,6 +417,10 @@ class Conn:
                       "content_type": kd.get("content-type"),
                       "content_length": kd.get("content-length"),
                       "body_len": kd.get("body-len"),
+                      "size_types": {k: v for k, v in
+                                     fr.notify_types().items()
+                                     if k in ("content-length",
+                                              "body-len")},
                       "len": 0, "sha": "", "last": False, "trunc": False,
                       "aborted": False, "frames": 0,
                       "keys": sorted(kd)}

@@ -1631,3 +1631,27 @@ def test_tap_backlog_request_frames_keep_framing(stack, agent):
         assert group_stat(s)["tap_dropped"] == 0
     finally:
         be.close()
+
+
+def test_tap_size_fields_over_4g(stack):
+    """a declared length over 4 GiB goes out as UINT64 (content-length
+    and body-len) instead of overflowing a UINT32; smaller ones stay
+    UINT32"""
+    big = 5 * 1024 ** 3
+    ct = {"Content-Type": "text/html"}
+    be, s = _tap(stack, {
+        "/t/h": {"headers": dict(ct, **{"Content-Length": str(big)}),
+                 "mode": "close", "body": HTML, "cut": len(HTML)},
+        "/t/p": {"headers": ct, "body": HTML}})
+    try:
+        raw_get(s.listen_port, "/t/h", timeout=2)
+        assert raw_get(s.listen_port, "/t/p")[0] == 200
+        _one(s, "/t/h")
+        _, (p,) = _one(s, "/t/p")
+        (h,) = res_streams(s.agents[0], "/t/h")
+        assert h["content_length"] == big and h["body_len"] == big, h
+        assert h["size_types"] == {"content-length": 6, "body-len": 6}, h
+        assert p["content_length"] == p["body_len"] == len(HTML), p
+        assert p["size_types"] == {"content-length": 5, "body-len": 5}, p
+    finally:
+        be.close()

@@ -168,6 +168,7 @@ class Reader:
         self.need(1)
         t = self.data[self.pos]
         self.pos += 1
+        self.vt = t
         if t == VT_NULL:
             return None
         if t == VT_TRUE:
@@ -253,6 +254,19 @@ class Frame:
         msg = r.data[r.pos:r.pos + n].decode()
         r.pos += n
         return msg, list(r.kv_iter())
+
+    def notify_types(self):
+        """{name: value type tag} of the NOTIFY's top-level fields"""
+        r = Reader(self.payload)
+        n = r.varint()
+        r.need(n)
+        r.pos += n
+        out = {}
+        while True:
+            kv = r.kv()
+            if kv is None:
+                return out
+            out[kv[0]] = r.vt
 
 
 def feed(buf: bytes, max_frame=None):
