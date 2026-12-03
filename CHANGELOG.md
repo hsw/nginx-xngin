@@ -183,6 +183,13 @@
   instead of only under eviction pressure
 
 ### Fixed
+- `$xngin_h2fp` and the `h2-fp` NOTIFY field were empty on some TLS h2
+  connections: when the client's Finished was already in the socket
+  during the first handshake call, nginx completed the handshake and
+  read the h2 preface before the fingerprint capture was attached.
+  On servers with `xngin_h2_inspect`, a TLS connection that negotiates
+  h2 (without accepted 0-RTT) now returns to the event loop once
+  before the first handshake call reads the client's reply
 - `ja4h-raw` honors `xngin_header_include`/`xngin_header_exclude`:
   excluded header names redact out of the `_b` name list, and a
   location whose `cookie` can't reach the agent emits no `ja4h-raw`
