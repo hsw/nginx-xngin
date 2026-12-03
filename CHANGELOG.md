@@ -198,6 +198,19 @@
   instead of only under eviction pressure
 
 ### Fixed
+- Requests that arrive while no agent conn of the group is ready
+  and one is still connecting (worker start, every reload) wait up
+  to `xngin_timeout` for a conn, then get the normal verdict timeout,
+  instead of running the `xngin_fail` policy at once: `fail close` no
+  longer answers 503 and `fail open` no longer passes them
+  uninspected in that window. At most the connecting conns'
+  configured `max_streams` requests wait; a ready but full conn still
+  sheds by policy. A conn whose last attempt failed before
+  AGENT_HELLO holds no requests, so a refused agent still fails fast;
+  an agent that accepts TCP but never sends AGENT_HELLO holds
+  requests (each up to `xngin_timeout`) for its first attempt, up to
+  the 10 s handshake deadline. `xngin_status` counts them per group
+  in `held` and `held_timeout`
 - `$xngin_h2fp` and the `h2-fp` NOTIFY field were empty on some TLS h2
   connections: when the client's Finished was already in the socket
   during the first handshake call, nginx completed the handshake and

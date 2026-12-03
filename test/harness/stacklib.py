@@ -124,6 +124,16 @@ def _alive(pid):
         return True
 
 
+def wait_gone(pids, timeout=5.0):
+    """Wait until none of pids is alive; False on timeout."""
+    deadline = time.monotonic() + timeout
+    while any(_alive(p) for p in pids):
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.05)
+    return True
+
+
 class Agent:
     def __init__(self, root, idx, rules, tcp=False, tls=None):
         self.idx = idx
@@ -565,6 +575,24 @@ class Stack:
             sock.close()
         head, _, body = data.partition(b"\r\n\r\n")
         return int(head.split(None, 2)[1]), body
+
+    def status(self):
+        """xngin_status of the worker as parsed JSON (one worker:
+        worker_processes 1; after a reload the old worker may answer
+        until it exits)."""
+        st, body = self._ready_status()
+        if st != 200:
+            raise RuntimeError(f"xngin_status {st}: {body!r:.300}")
+        return json.loads(body)
+
+    def master_pid(self):
+        with open(os.path.join(self.root, "nginx.pid")) as f:
+            return int(f.read().strip())
+
+    def worker_pids(self):
+        out = subprocess.run(["pgrep", "-P", str(self.master_pid())],
+                             capture_output=True, text=True).stdout
+        return {int(p) for p in out.split()}
 
     def access_log(self):
         with open(os.path.join(self.root, "logs", "access.log")) as f:

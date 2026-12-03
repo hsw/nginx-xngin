@@ -2006,6 +2006,50 @@ def test_resolve_rediscovery(stack):
     assert st == 200, "agent never came up after DNS change"
 
 
+def test_reresolve_of_connecting_conn_still_holds(stack):
+    """A conn to an address DNS drops (connected, no AGENT_HELLO yet) is
+    closed by the re-resolve: that is not a failed attempt, so its
+    attempt at the new address holds requests again during the
+    agent's slow HELLO instead of failing them at once."""
+    state = {"n": 0}
+
+    def answer():
+        state["n"] += 1
+        # the first resolution (A + AAAA query) answers 127.0.0.2
+        return "127.0.0.2" if state["n"] <= 2 else "127.0.0.1"
+
+    dns = _DnsStub(answer)
+    s = stack(agents_rules=[dict(ALLOW, hello_delay=1.0)], tcp_agents=True,
+              server_hosts=["agent.test"], server_suffix=[" resolve"],
+              group_extra="resolve_interval 5s;",
+              main_extra=f"resolver 127.0.0.1:{dns.port} valid=1s;",
+              timeout="3s", loglevel="notice", agent_ready=False)
+    # listens but never accepts: the connect completes, HELLO never comes
+    silent = socket.socket()
+    try:
+        silent.bind(("127.0.0.2", s.agents[0].port))
+        silent.listen(8)
+        s.start()
+
+        # second notice: the move off the silent address
+        deadline = time.monotonic() + 20
+        while s.error_log().count("re-resolved to") < 2:
+            assert time.monotonic() < deadline, "no second re-resolve"
+            time.sleep(0.05)
+        held0 = s.status()["groups"][0]["held"]
+
+        st = None
+        deadline = time.monotonic() + 8
+        while st != 200:
+            assert time.monotonic() < deadline, f"never 200 (last {st})"
+            st, _, _ = s.request("/")
+            time.sleep(0.05)
+        assert s.status()["groups"][0]["held"] > held0, \
+            "the attempt at the new address held nothing"
+    finally:
+        silent.close()
+
+
 # ---- sequential groups ----
 
 DENY403 = {"default": {"action": "deny", "status": 403,
