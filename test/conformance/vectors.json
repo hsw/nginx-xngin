@@ -1,6 +1,6 @@
 {
   "protocol": "XNAP",
-  "version": 1,
+  "version": 2,
   "vectors": [
     {
       "name": "uvarint-0",

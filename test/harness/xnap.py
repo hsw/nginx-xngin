@@ -1,14 +1,14 @@
 """XNAP (xngin Agent Protocol) reference implementation.
 
 Minimal, dependency-free codec + frame IO used by the test stub agent and
-the conformance test suite. Implements SPEC.md version 1.
+the conformance test suite. Implements SPEC.md version 2.
 """
 
 import ipaddress
 import os
 import struct
 
-VERSION = 1
+VERSION = 2
 
 # frame types
 FT_ENGINE_HELLO = 0x01

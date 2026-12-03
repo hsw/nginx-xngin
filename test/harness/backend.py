@@ -43,7 +43,8 @@ class H(BaseHTTPRequestHandler):
             return
         elif self.path == "/gzip-big":
             # plaintext far above res_body_max but tiny on the wire:
-            # inflate should hit the cap and bypass, not fail the request
+            # under XNAP v2 the wire cap doesn't trip — the body reaches
+            # the agent, whose decoded-size cap is the bomb bound
             import gzip
             payload = gzip.compress(b"P" * (200 * 1024))
             self.send_response(200)
@@ -56,8 +57,8 @@ class H(BaseHTTPRequestHandler):
             return
         elif self.path == "/gzip-corrupt":
             # Content-Encoding: gzip with undecodable bytes: the
-            # response inflater errors and runs the fail policy from
-            # inside the body filter
+            # agent can't decode the wire body — its res_undecodable
+            # policy decides
             payload = b"GARBAGE-NOT-GZIP" * 32
             self.send_response(200)
             self.send_header("content-type", "application/octet-stream")
@@ -69,8 +70,8 @@ class H(BaseHTTPRequestHandler):
             return
         elif self.path in ("/gzip2", "/gzip-tail", "/br-tail",
                            "/ce-list", "/ce-dup"):
-            # adversarial compressed bodies for the response-decoder
-            # parser-differential tests
+            # adversarial compressed bodies for the agent-side
+            # decode/undecodable tests
             import gzip
             import brotli
             enc = "gzip"
@@ -98,7 +99,7 @@ class H(BaseHTTPRequestHandler):
             self.wfile.write(payload)
             return
         elif self.path in ("/gzip", "/br"):
-            # compressed wire body: the agent should see plaintext
+            # compressed wire body: the agent decodes to plaintext
             import gzip
             import brotli
             plain = json.dumps({

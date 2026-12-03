@@ -67,13 +67,16 @@ def test_res_body_drops_content_encoding(stack):
     assert "content-encoding" not in h, h
 
 
-def test_content_enc_fail_503_drops_content_encoding(stack):
-    """Item 5 / RP-7 (new 503 path): an undecodable stacked
-    `Content-Encoding: gzip, gzip` fails closed with a plaintext 503.
-    After the fix: that 503 does not carry the rejected encoding."""
-    s = _gzip_stack(stack, rules())
+def test_undecodable_deny_drops_content_encoding(stack):
+    """Item 5 / RP-7 (XNAP v2): an undecodable stacked
+    `Content-Encoding: gzip, gzip` trips the agent's res_undecodable
+    policy — the plaintext deny page does not carry the rejected
+    encoding."""
+    s = _gzip_stack(stack, rules(
+        res_undecodable={"action": "deny", "status": 403,
+                         "body": "BLOCKED\n"}))
     st, h, body = _get(s, "/ce-list")
-    assert st == 503
+    assert st == 403 and body == b"BLOCKED\n"
     assert "content-encoding" not in h, (h, body)
 
 

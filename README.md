@@ -79,10 +79,11 @@ or a FoxIO nginx patch (JA4T).
 - **Hold and inspect responses.** `xngin_response` holds the upstream
   response and runs a second `http-response` round-trip — the agent
   sees real status/headers/body and can rewrite or deny before
-  anything reaches the client. gzip/deflate/br bodies are inflated so
-  the agent sees plaintext while the client still gets the wire
-  bytes. Oversize and uninspectable shapes have explicit pass/fail
-  policies, not silent truncation.
+  anything reaches the client. BODY frames carry the exact wire bytes
+  the client receives; SDK helpers decode gzip/deflate/br/zstd with a
+  bounded output size, so agents inspect byte-identical input and own
+  the undecodable policy. Oversize and uninspectable shapes have
+  explicit pass/fail policies, not silent truncation.
 - **Scale and fail deliberately.** `xngin_agent_group` pools UDS/TCP
   agents with weights, `backup` servers, DNS `resolve`, keepalive
   conns, PING/PONG health checks, automatic failover with stream
@@ -103,9 +104,8 @@ or a FoxIO nginx patch (JA4T).
 - **Optional mTLS to agents.** `ssl on` in the agent group — engine
   verifies agent certs and can present its own; FIPS-capable stacks
   on every SDK (OpenSSL FIPS / boringcrypto / aws-lc-rs).
-- **Tiny footprint.** zlib + libbrotlidec (response-body inflate);
-  everything else is pure nginx APIs — no Lua runtime, no wasm
-  sandbox, no protobuf.
+- **Tiny footprint.** No external libraries — pure nginx APIs, no Lua
+  runtime, no wasm sandbox, no protobuf.
 
 ## Performance
 
@@ -201,11 +201,6 @@ an afternoon.
 
 - nginx **mainline ≥ 1.29 or stable ≥ 1.30** (verified on
   1.29.3 / 1.30.2 / 1.31.8), built or configured from source
-- zlib + brotli dev packages:
-  `brew install brotli` (macOS) /
-  `apt-get install zlib1g-dev libbrotli-dev` (Debian/Ubuntu).
-  Custom brotli prefix:
-  `BROTLI_INC=<dir>/include BROTLI_LIB="-L<dir>/lib" ./configure ...`
 - `--with-http_ssl_module` + **OpenSSL ≥ 1.1.1** for TLS
   fingerprinting and agent mTLS. BoringSSL/AWS-LC/LibreSSL builds
   work but degrade gracefully (config-time warning, fingerprinting
@@ -222,7 +217,7 @@ tar xzf nginx-<VER>.tar.gz && cd nginx-<VER>
 
 ./configure --add-dynamic-module=/path/to/repo/module \
             --with-http_ssl_module --with-http_v2_module
-            # macOS Homebrew pcre2/brotli:
+            # macOS Homebrew pcre2:
             # --with-cc-opt="-I/opt/homebrew/include" \
             # --with-ld-opt="-L/opt/homebrew/lib"
 

@@ -1,6 +1,10 @@
 # XNAP — xngin Agent Protocol
 
-Version: **1**
+Version: **2**
+
+Version 2 changed `http-response` BODY semantics: frames now carry the
+response's wire bytes (compressed when `Content-Encoding` applies) and the
+`decompressed` NOTIFY field is removed. See §4.5.
 
 XNAP is a framed, multiplexed binary protocol between an nginx worker (the
 *engine*) and a traffic-decision agent (the *agent*), modelled on HAProxy SPOP.
@@ -265,7 +269,7 @@ in-flight upload continues to upstream even though the agent saw it denied.
 
 | name             | type   | notes                               |
 |------------------|--------|-------------------------------------|
-| `version`        | UINT32 | protocol version, currently 1       |
+| `version`        | UINT32 | protocol version, currently 2       |
 | `max-frame-size` | UINT32 | receiver cap, bytes                 |
 | `max-streams`    | UINT32 | max concurrent streams on this conn |
 | `engine-id`      | STR    | free-form, e.g. `nginx/1.27.2 w3`   |
@@ -273,7 +277,7 @@ in-flight upload continues to upstream even though the agent saw it denied.
 
 `AGENT_HELLO`: same fields (`agent-id` instead of `engine-id`), plus the
 agent MAY set `capabilities` lower than offered — the engine must honour the
-intersection. Version mismatch (agent cannot serve version 1) ⇒ DISCON.
+intersection. Version mismatch (agent cannot serve version 2) ⇒ DISCON.
 
 `DISCON` KV: `code` UINT32 (0=normal, 1=protocol error, 2=overloaded),
 `reason` STR.
@@ -333,15 +337,28 @@ fail-close) are excluded. Response inspection covers the main request
 only — subrequest output (SSI includes, addition-module bodies, `mirror`
 subrequests) passes to the client uninspected, and the agent sees the
 pre-SSI template. Whether subrequests are inspected at the *request*
-(access) phase is governed by `xngin_internal` (default on). When the
-wire body is compressed
-(`Content-Encoding: gzip`, `deflate`, or `br`), the held copy is
-inflated and the agent receives plaintext BODY frames with a
-`decompressed` field naming the wire encoding; the client still gets
-the compressed bytes. Any other `Content-Encoding` — `zstd`, `br2`,
-stacked values, etc. — is undecodable: the body is uninspectable and
-the fail policy applies (fail close answers `503`, fail open passes
-the wire bytes through uninspected).
+(access) phase is governed by `xngin_internal` (default on). BODY frames
+always carry the response's **wire bytes** — exactly the bytes the
+client receives, byte for byte. When `Content-Encoding` applies, the
+agent therefore receives the *compressed* body and the `content-encoding`
+header (present in `headers` like any other) is what describes it. The
+engine never decodes: it cannot tell a decodable encoding from an
+undecodable one, so no Content-Encoding value — `gzip`, `br`, `zstd`,
+stacked values, a duplicated header, or garbage — triggers any engine
+policy by itself.
+
+An agent that inspects bodies decodes itself, and owns the policies the
+engine used to enforce:
+
+- It MUST bound the decoded size. `xngin_res_body_max` caps wire bytes
+  only; a small compressed body may decode to far more (decompression
+  bombs), and the wire cap does not bound the plaintext.
+- It MUST treat as undecodable: an encoding it doesn't support, stacked
+  or duplicated `Content-Encoding` values, corrupt or truncated
+  compressed data, and trailing bytes past the compressed stream's end.
+- It SHOULD deny (or otherwise refuse) what it cannot inspect — the
+  fail-closed posture for uninspectable bodies is now the agent's
+  responsibility, not the engine's.
 
 | name          | type    | notes                                        |
 |---------------|---------|----------------------------------------------|
@@ -352,8 +369,7 @@ the wire bytes through uninspected).
 | `req-headers` | KVL     | request headers (filtered), for correlation  |
 | `ja4`         | STR     | client JA4, when `xngin_tls_inspect` ran     |
 | `vars`        | KVL     | the same `xngin_var` set as the request      |
-| `decompressed`| STR     | wire Content-Encoding when BODY frames carry the inflated body (`gzip`, `deflate`, `br`) |
-| `body-len`    | UINT32  | declared Content-Length when known           |
+| `body-len`    | UINT32  | declared Content-Length when known (wire bytes) |
 | `request-id`  | STR     | same id as the matching `http-request`       |
 
 Response BODY frames follow with `LAST` on the final chunk (or a lone
@@ -366,9 +382,9 @@ A response whose declared Content-Length already exceeds
 sent at all. When the length is undeclared (e.g. chunked) and the body
 grows past the cap mid-download, the engine sends `ABORT` for the
 stream and releases the response uninspected rather than letting an
-agent redact half a payload and leak the rest. The same release covers
-a compressed body whose inflated plaintext exceeds the cap.
-`xngin_res_oversize fail` replaces all three releases with the
+agent redact half a payload and leak the rest. The cap counts wire
+bytes — including for a compressed body.
+`xngin_res_oversize fail` replaces both releases with the
 `xngin_fail` policy — `503` under `fail close`, pass-through under
 `fail open` — for operators who want over-cap responses fail-closed.
 

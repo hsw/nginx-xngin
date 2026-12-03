@@ -34,10 +34,6 @@ ngx_int_t      ngx_http_xngin_resp_fail(ngx_http_xngin_ctx_t *rctx,
                    const char *err);
 static ngx_int_t ngx_http_xngin_resp_collect(ngx_http_request_t *r,
                    ngx_http_xngin_ctx_t *ctx, ngx_chain_t *in);
-static ngx_int_t ngx_http_xngin_resp_dec_feed(ngx_http_request_t *r,
-                   ngx_http_xngin_ctx_t *ctx, ngx_http_xngin_ctx_t *rctx,
-                   u_char *data, size_t n, unsigned last,
-                   ngx_http_xngin_loc_conf_t *lcf);
 
 
 void
@@ -993,83 +989,6 @@ ngx_http_xngin_resp_eligible(ngx_http_request_t *r,
 }
 
 
-/* response Content-Encoding → XNAP_DEC_*; name kept for the NOTIFY.
-   Only an exact single token is decodable: stacked codings
-   ("gzip, gzip"), a second Content-Encoding header, or an unknown
-   token yield XNAP_DEC_BAD — the wire bytes the client decodes can't
-   be reproduced for the agent, so the caller runs the fail policy
-   rather than forwarding raw bytes nobody inspected. */
-static unsigned
-ngx_http_xngin_content_enc(ngx_http_request_t *r,
-    ngx_http_xngin_ctx_t *ctx)
-{
-    ngx_list_part_t  *part;
-    ngx_table_elt_t  *h;
-    ngx_uint_t        i;
-    ngx_str_t        *v;
-    unsigned          enc = XNAP_DEC_NONE;
-    ngx_uint_t        seen = 0;
-
-    part = &r->headers_out.headers.part;
-    h = part->elts;
-
-    for (i = 0; ; i++) {
-        if (i >= part->nelts) {
-            if (part->next == NULL) {
-                break;
-            }
-            part = part->next;
-            h = part->elts;
-            i = 0;
-        }
-
-        if (h[i].key.len != sizeof("content-encoding") - 1
-            || h[i].hash == 0
-            || ngx_strncasecmp(h[i].key.data,
-                               (u_char *) "content-encoding",
-                               h[i].key.len) != 0)
-        {
-            continue;
-        }
-
-        if (seen) {
-            return XNAP_DEC_BAD;   /* second Content-Encoding header */
-        }
-        seen = 1;
-
-        v = &h[i].value;
-        ctx->dec_name = *v;
-
-        if ((v->len == 4 && ngx_strncasecmp(v->data, (u_char *) "gzip", 4)
-             == 0)
-            || (v->len == 6
-                && ngx_strncasecmp(v->data, (u_char *) "x-gzip", 6) == 0)
-            || (v->len == 7
-                && ngx_strncasecmp(v->data, (u_char *) "deflate", 7) == 0))
-        {
-            enc = XNAP_DEC_GZIP;
-            continue;
-        }
-
-        if (v->len == 2
-            && ngx_strncasecmp(v->data, (u_char *) "br", 2) == 0)
-        {
-            enc = XNAP_DEC_BR;
-            continue;
-        }
-
-        if (v->len == 8
-            && ngx_strncasecmp(v->data, (u_char *) "identity", 8) == 0)
-        {
-            continue;   /* no transform: wire bytes are the plaintext */
-        }
-
-        return XNAP_DEC_BAD;
-    }
-
-    return enc;
-}
-
 
 /* spawn the response-inspection stream ctx + timer */
 static ngx_http_xngin_ctx_t *
@@ -1158,14 +1077,6 @@ ngx_http_xngin_header_filter(ngx_http_request_t *r)
          */
         rctx = ngx_http_xngin_resp_ctx_new(r, ctx);
         if (rctx != NULL) {
-            ctx->decompress = ngx_http_xngin_content_enc(r, ctx);
-            if (ctx->decompress == XNAP_DEC_BAD) {
-                /* Content-Encoding the engine can't decode exactly:
-                   what the client receives is uninspectable — run the
-                   fail policy, never forward the bytes blind */
-                return ngx_http_xngin_resp_fail_filter(rctx,
-                           "content-enc");
-            }
             /* stream body frames only when a body is coming:
                CL > 0 or unknown (chunked); CL == 0 means none */
             rctx->body_stream = (r->headers_out.content_length_n != 0
@@ -1354,102 +1265,6 @@ ngx_http_xngin_resp_stream_send(ngx_http_xngin_ctx_t *rctx,
 }
 
 
-/* emit() for the incremental decoder: each plaintext chunk arrives in
-   a fresh request-pool buffer — stream_send borrows it, stable until
-   request cleanup like the resp_held copy */
-static ngx_int_t
-ngx_http_xngin_resp_dec_emit(void *data, u_char *p, size_t n)
-{
-    ngx_http_xngin_ctx_t *rctx = data;
-
-    if (rctx->conn == NULL) {
-        /* conn died mid-stream — stop producing; conn_failed resolves */
-        return NGX_ABORT;
-    }
-
-    ngx_http_xngin_resp_stream_send(rctx, p, n, 0);
-    return NGX_OK;
-}
-
-
-/* feed a collected wire chunk through the incremental decoder (created
-   on first use); the last flag ends input so a truncated stream is a
-   decode error, and NGX_BUSY applies the res_body_max over-cap policy —
-   both mirror the last_buf whole-inflate semantics */
-static ngx_int_t
-ngx_http_xngin_resp_dec_feed(ngx_http_request_t *r,
-    ngx_http_xngin_ctx_t *ctx, ngx_http_xngin_ctx_t *rctx,
-    u_char *data, size_t n, unsigned last,
-    ngx_http_xngin_loc_conf_t *lcf)
-{
-    ngx_http_xngin_conn_t  *conn;
-    ngx_int_t               irc;
-
-    if (ctx->dec == NULL) {
-        ctx->dec = ngx_http_xngin_dec_new(r, ctx->decompress);
-        if (ctx->dec == NULL) {
-            rctx->body_stream = 0;
-            rctx->stream_failed = 1;
-            return ngx_http_xngin_resp_fail_filter(rctx, "inflate");
-        }
-    }
-
-    irc = ngx_http_xngin_dec_feed(ctx->dec, r, data, n, last,
-                                  ngx_http_xngin_resp_dec_emit, rctx,
-                                  lcf->res_body_max, &ctx->dec_len);
-
-    if (irc == NGX_OK || irc == NGX_ABORT) {
-        /* NGX_ABORT: emit found the conn gone — conn_failed already
-           flagged stream_failed; collect keeps buffering for the
-           client-side release */
-        return NGX_OK;
-    }
-
-    if (irc == NGX_BUSY) {
-        /* decoded plaintext exceeds res_body_max: same over-cap policy
-           as the undeclared-length path — pass releases the original
-           compressed bytes untouched, fail runs the fail policy */
-        if (rctx->repl_wait) {
-            /* the stream carries a streamed replacement — deleting it
-               or its timer would lose the incoming BODY frames.  The
-               original is being discarded anyway, so the decoded cap
-               is moot; let collect drop the tail for repl_done */
-            return NGX_BUSY;
-        }
-        if (rctx->conn != NULL) {
-            conn = rctx->conn;
-            ngx_http_xngin_stream_del(conn, rctx->stream_id);
-            rctx->conn = NULL;
-            ngx_http_xngin_conn_send(conn, XNAP_FRAME_ABORT, 0,
-                                   rctx->stream_id, rctx->frame_id++,
-                                   NULL, 0);
-        }
-        rctx->body_stream = 0;
-        if (lcf->res_oversize == XNAP_RESOVER_FAIL) {
-            return ngx_http_xngin_resp_fail_filter(rctx, "oversize");
-        }
-        rctx->state = XNAP_ST_DONE;
-        if (rctx->timer && rctx->timer->timer_set) {
-            ngx_del_timer(rctx->timer);
-        }
-        /* dec_feed can be called mid-chain: part of "in" may still be
-           unconsumed.  Leave resp_pass to the caller so it can forward
-           the remainder of "in" after the held release — dropping it
-           truncates the wire stream (a downstream inflater like
-           ngx_http_gunzip sees a terminal marker with an unfinished
-           stream and errors the request out). */
-        return NGX_BUSY;
-    }
-
-    /* NGX_ERROR = corrupt compressed input: fail policy */
-    ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
-                  "xngin: response inflate failed (rc=%i)", irc);
-    rctx->body_stream = 0;
-    rctx->stream_failed = 1;
-    return ngx_http_xngin_resp_fail_filter(rctx, "inflate");
-}
-
-
 static ngx_int_t
 ngx_http_xngin_resp_collect(ngx_http_request_t *r,
     ngx_http_xngin_ctx_t *ctx, ngx_chain_t *in)
@@ -1605,55 +1420,13 @@ ngx_http_xngin_resp_collect(ngx_http_request_t *r,
         ctx->resp_held_len += n;
 
         /* stream this chunk to the agent while the download continues;
-           a compressed wire body feeds the incremental decoder — BODY
-           frames carry plaintext, matching the NOTIFY's decompressed
-           label */
+           BODY frames carry the wire bytes — the same bytes the held
+           copy releases to the client, so what the agent inspects is
+           byte-identical to what the client decodes */
         if (rctx != NULL && rctx->body_stream && rctx->conn != NULL) {
             t0 = ngx_http_xngin_t0();
-            if (ctx->decompress == XNAP_DEC_NONE) {
-                ngx_http_xngin_resp_stream_send(rctx, data, n,
-                    nb->last_buf || nb->last_in_chain);
-            } else {
-                rc = ngx_http_xngin_resp_dec_feed(r, ctx, rctx,
-                    data, n, nb->last_buf || nb->last_in_chain, lcf);
-                if (rc == NGX_BUSY) {
-                    if (rctx->repl_wait) {
-                        /* a streamed replacement is already inbound on
-                           the agent stream: the original must never
-                           reach the client — drop held, swallow the
-                           rest, and let repl_done emit the replacement
-                           (same ordering as the wire-cap check below) */
-                        cl->buf->pos = cl->buf->last;
-                        if (cl->buf->in_file) {
-                            cl->buf->file_pos = cl->buf->file_last;
-                        }
-                        ctx->resp_hold = 0;
-                        ctx->res_done = 1;
-                        return NGX_OK;
-                    }
-                    /* decoded-size over-cap mid-chain: release the held
-                       prefix, then hand the rest of "in" downstream —
-                       cl is consumed (its data is in held + the decoder)
-                       so the pass starts at cl->next */
-                    cl->buf->pos = cl->buf->last;
-                    if (cl->buf->in_file) {
-                        cl->buf->file_pos = cl->buf->file_last;
-                    }
-                    ctx->resp_pass = 1;
-                    rc = ngx_http_xngin_resp_release_filter(ctx,
-                                                          ctx->resp_held);
-                    if (rc != NGX_ERROR && rc < NGX_HTTP_SPECIAL_RESPONSE
-                        && cl->next != NULL)
-                    {
-                        rc = ngx_http_xngin_next_body(r, cl->next);
-                    }
-                    return (rc >= NGX_HTTP_SPECIAL_RESPONSE)
-                           ? NGX_ERROR : rc;
-                }
-                if (rc != NGX_OK) {
-                    return rc;
-                }
-            }
+            ngx_http_xngin_resp_stream_send(rctx, data, n,
+                nb->last_buf || nb->last_in_chain);
             if (t0) {
                 rctx->enc_us += ngx_http_xngin_now_us() - t0;
             }
@@ -1738,86 +1511,7 @@ ngx_http_xngin_resp_collect(ngx_http_request_t *r,
     /* body complete: the stream is fully delivered */
     ctx->resp_body_done = 1;
 
-    if (rctx != NULL && rctx->body_stream && rctx->conn != NULL
-        && ctx->decompress != XNAP_DEC_NONE)
-    {
-        /* compressed body: plaintext already streamed incrementally —
-           the empty feed runs the truncation check, then the LAST flag
-           goes out on an empty frame; the wire bytes stay compressed */
-        ngx_int_t   irc;
-
-        t0 = ngx_http_xngin_t0();
-        if (ctx->dec == NULL) {
-            /* no data bufs ever arrived — nothing to finish */
-            irc = NGX_OK;
-        } else {
-            irc = ngx_http_xngin_dec_feed(ctx->dec, r, NULL, 0, 1,
-                        ngx_http_xngin_resp_dec_emit, rctx,
-                        lcf->res_body_max, &ctx->dec_len);
-        }
-        if (t0) {
-            rctx->enc_us += ngx_http_xngin_now_us() - t0;
-        }
-
-        if (irc == NGX_ABORT) {
-            /* conn died mid-emit — conn_failed resolves via
-               stream_failed; nothing more to send */
-            rctx->body_stream = 0;
-        } else if (irc == NGX_OK) {
-            ngx_http_xngin_resp_stream_send(rctx, NULL, 0, 1);
-            t0 = ngx_http_xngin_t0();
-            ngx_http_xngin_conn_post(rctx->conn);
-            if (t0) {
-                rctx->sys_us += ngx_http_xngin_now_us() - t0;
-            }
-            rctx->body_stream = 0;
-            send_last = 0;
-        } else if (irc == NGX_BUSY) {
-            /* decoded plaintext exceeds res_body_max: same over-cap
-               policy as the undeclared-length path — pass releases
-               the original compressed bytes untouched, fail runs the
-               fail policy */
-            if (rctx->repl_wait) {
-                /* the stream carries a streamed replacement — deleting
-                   it or its timer would lose the incoming BODY frames.
-                   The original is being discarded anyway; res_done
-                   under res_body_set swallows the tail while repl_done
-                   produces the streamed body */
-                ctx->resp_hold = 0;
-                ctx->res_done = 1;
-                return NGX_OK;
-            }
-            if (rctx->conn != NULL) {
-                ngx_http_xngin_conn_t *conn = rctx->conn;
-                ngx_http_xngin_stream_del(conn, rctx->stream_id);
-                rctx->conn = NULL;
-                ngx_http_xngin_conn_send(conn, XNAP_FRAME_ABORT, 0,
-                                         rctx->stream_id,
-                                         rctx->frame_id++, NULL, 0);
-            }
-            rctx->body_stream = 0;
-            if (lcf->res_oversize == XNAP_RESOVER_FAIL) {
-                return ngx_http_xngin_resp_fail_filter(rctx, "oversize");
-            }
-            rctx->state = XNAP_ST_DONE;
-            if (rctx->timer && rctx->timer->timer_set) {
-                ngx_del_timer(rctx->timer);
-            }
-            ctx->resp_pass = 1;
-            /* filter context: release inline; upstream finalize
-               completes the request */
-            return ngx_http_xngin_resp_release_filter(ctx,
-                                                      ctx->resp_held);
-        } else {
-            /* NGX_ERROR = corrupt compressed input: fail policy */
-            ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
-                          "xngin: response inflate failed (rc=%i)", irc);
-            rctx->body_stream = 0;
-            rctx->stream_failed = 1;
-            return ngx_http_xngin_resp_fail_filter(rctx, "inflate");
-        }
-
-    } else if (rctx != NULL && rctx->body_stream && rctx->conn != NULL) {
+    if (rctx != NULL && rctx->body_stream && rctx->conn != NULL) {
         if (send_last) {
             /* the final buf carried no data — the LAST flag still
                has to reach the agent */
@@ -1968,13 +1662,6 @@ ngx_http_xngin_resp_notify(ngx_http_request_t *r,
         ngx_xnap_wbuf_varint(wb, body_len);
     }
 
-    /* compressed wire body: the BODY frames carry the inflated bytes,
-       this field names the encoding the client actually receives */
-    if (ctx->decompress && ctx->dec_name.len) {
-        ngx_xnap_wbuf_kv_str(wb, "decompressed", ctx->dec_name.data,
-                             ctx->dec_name.len);
-    }
-
     return wb->err ? NGX_ERROR : NGX_OK;
 }
 
@@ -2072,8 +1759,6 @@ ngx_http_xngin_resp_dispatch(ngx_http_xngin_ctx_t *rctx)
     int64_t                    t0;
     size_t                     bound;
     ngx_int_t                  rc, sent_notify = 0;
-    ngx_str_t                  dec;
-    ngx_chain_t               *dec_chain;
     uint32_t                   flags = 0;
 
     t0 = ngx_http_xngin_t0();
@@ -2102,32 +1787,10 @@ ngx_http_xngin_resp_dispatch(ngx_http_xngin_ctx_t *rctx)
     conn->next_sid += 2;
     rctx->frame_id = 0;
 
-    dec.data = NULL;
-    dec.len = 0;
-    dec_chain = NULL;
-
-    if (!rctx->body_stream && ctx->resp_held_len
-        && ctx->decompress != XNAP_DEC_NONE)
-    {
-        /* a retry after the first stream died: resp_held still holds
-           the compressed wire form — BODY frames must carry the
-           inflated bytes the NOTIFY's `decompressed` label promises,
-           or the agent's body rules scan raw gzip */
-        if (ngx_http_xngin_inflate(r, ctx->resp_held, &dec,
-                                   ctx->decompress, lcf->res_body_max)
-            != NGX_OK)
-        {
-            return NGX_ERROR;
-        }
-        dec_chain = ngx_http_xngin_mem_chain(r, &dec);
-        if (dec_chain == NULL) {
-            return NGX_ERROR;
-        }
-    }
-
-    blen = dec.data ? (off_t) dec.len
-          : rctx->body_stream ? r->headers_out.content_length_n
-                              : (off_t) ctx->resp_held_len;
+    /* a retry after the first stream died resends resp_held verbatim —
+       the held copy is already the wire form BODY frames carry */
+    blen = rctx->body_stream ? r->headers_out.content_length_n
+                             : (off_t) ctx->resp_held_len;
 
     if (rctx->body_stream || ctx->resp_held_len) {
         flags |= XNAP_FL_NOTIFY_HAS_BODY;
@@ -2204,9 +1867,8 @@ ngx_http_xngin_resp_dispatch(ngx_http_xngin_ctx_t *rctx)
     }
 
     if (!rctx->body_stream && ctx->resp_held_len
-        && ngx_http_xngin_resp_send_body(rctx,
-            dec_chain ? dec_chain : ctx->resp_held,
-            dec.data ? dec.len : ctx->resp_held_len) != NGX_OK)
+        && ngx_http_xngin_resp_send_body(rctx, ctx->resp_held,
+                                         ctx->resp_held_len) != NGX_OK)
     {
         ngx_http_xngin_stream_del(conn, rctx->stream_id);
         rctx->conn = NULL;

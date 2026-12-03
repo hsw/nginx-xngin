@@ -77,16 +77,16 @@ def test_resp_group_never_connected_fails_closed(stack, tmp_path):
     assert st == 503
 
 
-def test_resp_fail_503_drops_upstream_headers(stack):
-    """NEW-fail-paths: the fail-close 503 for an uninspectable
+def test_resp_undecodable_deny_drops_upstream_headers(stack):
+    """XNAP v2: the agent's res_undecodable deny for an undecodable
     (corrupt gzip) response must not keep the upstream's
     Content-Encoding, Set-Cookie or Cache-Control."""
     up = stacklib.free_port()
     s = stack(agents_rules=[ALLOW], server_blocks=_upstream(up),
               loc_blocks=_loc(up)).start()
     st, hdrs, _ = s.request("/u/ce-garbage")
-    assert st == 503
+    assert st == 403                       # res_undecodable default deny
     h = {k.lower(): v for k, v in hdrs.items()}
     leaked = {k: h[k] for k in ("content-encoding", "set-cookie",
                                 "cache-control") if k in h}
-    assert not leaked, f"503 carries upstream headers: {leaked}"
+    assert not leaked, f"deny page carries upstream headers: {leaked}"

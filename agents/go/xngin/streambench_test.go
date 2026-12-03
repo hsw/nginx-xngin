@@ -55,7 +55,7 @@ func connect(t *testing.T, srv *xngin.Server) net.Conn {
 	t.Cleanup(func() { c.Close() })
 	c.Write((&xngin.Frame{Type: xngin.FrameEngineHello,
 		Payload: xngin.KVPairs(
-			xngin.Pair{Name: "version", Value: uint32(1)})}).Marshal())
+			xngin.Pair{Name: "version", Value: uint32(xngin.Version)})}).Marshal())
 	readFrames(t, c, 1) // drain AGENT_HELLO
 	return c
 }

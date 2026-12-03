@@ -7,6 +7,10 @@ use std::collections::HashMap;
 use xngin_rs::{AgentHandler, Request, Value, Verdict};
 use zentinel_modsec::{ModSecurity, Transaction};
 
+/// Decoded-size bound for response bodies (XNAP v2: BODY frames carry
+/// wire bytes — the decoded plaintext is unbounded without this).
+const RES_DECODE_CAP: usize = 1024 * 1024;
+
 /// One xngin WAF agent: a map of named rulesets ("profiles"), each an
 /// independent ModSecurity engine built from its own conf file — a full
 /// CRS tree or a tuned subset. nginx blocks pick a profile by shipping
@@ -179,7 +183,17 @@ impl CrsWaf {
             return Verdict::deny(500, "crs-waf: response phase error");
         }
         if !req.body.is_empty() {
-            let _ = tx.append_response_body(&req.body);
+            // XNAP v2: body holds the wire bytes — decode per
+            // content-encoding. Undecodable bodies fail closed: a WAF
+            // must not pass bytes it couldn't inspect.
+            match req.decoded_body(RES_DECODE_CAP) {
+                Ok(plain) => {
+                    let _ = tx.append_response_body(&plain);
+                }
+                Err(e) => {
+                    return Verdict::deny(403, &format!("crs-waf: {e}"));
+                }
+            }
         }
         if tx.process_response_body().is_err() {
             return Verdict::deny(500, "crs-waf: response body phase error");

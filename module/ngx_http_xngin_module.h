@@ -9,7 +9,7 @@
 #include <ngx_event_openssl.h>
 #endif
 
-#define XNAP_VERSION 1
+#define XNAP_VERSION 2
 
 /* frame types */
 #define XNAP_FRAME_ENGINE_HELLO 0x01
@@ -26,12 +26,6 @@
 /* CONTROL ops target these ban stores */
 #define XNAP_BAN_IP             0
 #define XNAP_BAN_JA4            1
-
-/* held response content-encoding */
-#define XNAP_DEC_NONE           0
-#define XNAP_DEC_GZIP           1
-#define XNAP_DEC_BR             2
-#define XNAP_DEC_BAD            3   /* uninspectable: run fail policy */
 
 /* value types */
 #define XNAP_VT_NULL    0x00
@@ -389,7 +383,6 @@ struct ngx_http_xngin_ctx_s {
     ngx_str_t                 res_body;
     ngx_array_t              *res_hdr_set;   /* ngx_http_xngin_var_t */
     ngx_array_t              *res_hdr_unset; /* ngx_str_t */
-    ngx_str_t                 dec_name;      /* content-encoding seen */
 
     unsigned                  req_body_set:1;
     unsigned                  res_body_set:1;
@@ -405,13 +398,6 @@ struct ngx_http_xngin_ctx_s {
     ngx_chain_t              *repl;
     ngx_chain_t             **repl_tail;
     size_t                    repl_len;
-
-    /* held upstream response is compressed: agent gets the inflated
-       copy, the client gets the original wire bytes */
-    unsigned                  decompress;    /* XNAP_DEC_* */
-    void                     *dec;           /* incremental decoder
-                                                (ngx_http_xngin_dec_t) */
-    size_t                    dec_len;       /* inflated bytes emitted */
 
     /* http-response round-trip (see ngx_http_xngin_resp.c) */
     unsigned                  is_resp:1;     /* this ctx is a resp stream */
@@ -718,24 +704,11 @@ ngx_int_t   ngx_http_xngin_ban_check(ngx_http_xngin_main_conf_t *mmcf,
 ngx_int_t   ngx_http_xngin_control(ngx_http_xngin_conn_t *c,
                 u_char *payload, size_t len);
 
-/* ---------- streamed replacement / decompress ---------- */
+/* ---------- streamed replacement ---------- */
 
 ngx_int_t   ngx_http_xngin_repl_body(ngx_http_xngin_conn_t *c,
                 ngx_http_xngin_ctx_t *ctx, uint32_t flags,
                 u_char *payload, size_t len);
-ngx_int_t   ngx_http_xngin_inflate(ngx_http_request_t *r,
-                ngx_chain_t *in, ngx_str_t *out, unsigned enc,
-                size_t cap);
-
-/* incremental decode for a streamed held body: dec_new builds the
-   state (pool-lifetime, zlib/brotli handle freed by pool cleanup);
-   dec_feed consumes compressed input and hands each produced
-   plaintext chunk to emit() in a fresh pool buffer */
-void       *ngx_http_xngin_dec_new(ngx_http_request_t *r, unsigned enc);
-ngx_int_t   ngx_http_xngin_dec_feed(void *dec, ngx_http_request_t *r,
-                const u_char *in, size_t in_len, unsigned last,
-                ngx_int_t (*emit)(void *data, u_char *p, size_t n),
-                void *edata, size_t cap, size_t *total);
 void        ngx_http_xngin_req_repl_done(ngx_http_xngin_ctx_t *ctx);
 void        ngx_http_xngin_resp_repl_done(ngx_http_xngin_ctx_t *ctx);
 void        ngx_http_xngin_fail(ngx_http_xngin_ctx_t *ctx,

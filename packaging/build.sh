@@ -79,7 +79,7 @@ install_deps() {
             apt-get update -qq
             apt-get install -y -qq --no-install-recommends \
                 build-essential curl ca-certificates gnupg xz-utils \
-                libpcre2-dev zlib1g-dev libssl-dev libbrotli-dev \
+                libpcre2-dev zlib1g-dev libssl-dev \
                 dpkg-dev procps nginx openssl
             # extras so the distro `nginx -V` replay's =dynamic modules
             # (xslt/gd/geoip/perl) configure; absent candidates degrade to
@@ -106,12 +106,10 @@ install_deps() {
             dnf install -y -q nginx-mod-stream || true  # split-out stream core
             dnf install -y -q pcre-devel || true        # old EPEL nginx links PCRE1
             dnf install -y -q redhat-rpm-config || true # nginx -V replays may need -specs
-            dnf install -y -q brotli-devel \
-                || warn "brotli-devel missing: xngin module cannot build"
             ;;
         apk)
             apk add -q bash alpine-sdk curl gnupg pcre2-dev zlib-dev \
-                openssl-dev brotli-dev nginx openssl coreutils xz procps \
+                openssl-dev nginx openssl coreutils xz procps \
                 libxslt-dev gd-dev geoip-dev perl-dev
             apk add -q nginx-mod-stream || true
             # nginx <3.23 lacks --with-compat, so the -V replay must pass
@@ -243,9 +241,9 @@ write_buildinfo() {
         echo "--- cc"; cc --version 2>/dev/null | head -1 || true
         echo "--- packages"
         case "$FAMILY" in
-            deb) dpkg-query -W nginx nginx-common libssl-dev libbrotli-dev zlib1g-dev libpcre2-dev 2>/dev/null || true ;;
-            rpm) rpm -q nginx openssl-devel brotli-devel zlib-devel pcre2-devel 2>/dev/null || true ;;
-            apk) apk info -v nginx openssl-dev brotli-dev zlib-dev pcre2-dev 2>/dev/null || true ;;
+            deb) dpkg-query -W nginx nginx-common libssl-dev zlib1g-dev libpcre2-dev 2>/dev/null || true ;;
+            rpm) rpm -q nginx openssl-devel zlib-devel pcre2-devel 2>/dev/null || true ;;
+            apk) apk info -v nginx openssl-dev zlib-dev pcre2-dev 2>/dev/null || true ;;
         esac
     } > "$OUT/buildinfo-${lane}-${TARGET}-${ARCH}.txt"
 }
@@ -478,11 +476,6 @@ stage_files() {  # $1 stage root, $2 module base, $3 so path
 # $1 = module base.  Stream core is only a separate package on distro
 # builds (nginx.org links it statically).
 mod_dep() {
-    case "$FAMILY:$1" in
-        deb:ngx_http_xngin_module) echo "libbrotli1" ;;
-        rpm:ngx_http_xngin_module) echo "brotli" ;;
-        apk:ngx_http_xngin_module) echo "so:libbrotlidec.so.1" ;;
-    esac
     [ "$lane" != distro ] && return 0
     case "$FAMILY:$1" in
         deb:ngx_stream_ssl_fingerprint_preread_module) echo "libnginx-mod-stream" ;;

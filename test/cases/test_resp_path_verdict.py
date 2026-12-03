@@ -29,19 +29,18 @@ def _retry_case(stack, path):
 
 
 def test_retry_after_timeout_gzip_not_allowed(stack):
-    """Item 6 / RP-9: after a verdict timeout the retry stream sends the
-    compressed wire bytes labelled `decompressed`, so the body rule no
-    longer matches and the response is allowed. After the fix: 403 or
-    the fail-close 503, never the 200 with the marker."""
+    """Item 6 / RP-9: after a verdict timeout the retry stream resends
+    the held wire bytes verbatim — the agent decodes again and the body
+    rule re-matches: 403 or the fail-close 503, never the marker 200."""
     st, _, body = _retry_case(stack, "/gzip")
-    assert st != 200, (st, body[:60])
+    assert st in (403, 503), (st, body[:60])
 
 
 def test_retry_after_timeout_br_not_allowed(stack):
-    """Item 6 / RP-9: same for a brotli upstream. After the fix: 403 or
-    503, never 200."""
+    """Item 6 / RP-9: same for a brotli upstream: 403 or 503, never
+    200."""
     st, _, body = _retry_case(stack, "/br")
-    assert st != 200, (st, body[:60])
+    assert st in (403, 503), (st, body[:60])
 
 
 def _notify(stack):
@@ -73,6 +72,24 @@ def test_response_notify_has_content_length(stack):
     cl = lr["headers"].get("content-length") \
         or [lr["kvs"].get("content-length")]
     assert cl and cl[0] not in (None, ""), lr
+
+
+def test_response_notify_wire_no_decompressed(stack):
+    """XNAP v2 wire contract: no `decompressed` field in the NOTIFY,
+    content-encoding stays in the headers KVL, and BODY frames are the
+    exact wire bytes the client received."""
+    s = stack(agents_rules=[rules()],
+              loc_blocks=xloc("= /gzip", "proxy_pass http://backend;")
+              ).start()
+    st, _, body = _get(s, "/gzip")
+    assert st == 200
+    lr = wait_stat(s.agents[0], "last_response",
+                   lambda v: v and v.get("uri") == "/gzip")
+    assert lr, "no http-response NOTIFY"
+    assert "decompressed" not in lr["kvs"], lr["kvs"]
+    assert lr["headers"].get("content-encoding") == ["gzip"], lr
+    wire = wait_stat(s.agents[0], "last_body_wire", bool)
+    assert bytes.fromhex(wire) == body
 
 
 def test_response_redirect_verdict(stack):

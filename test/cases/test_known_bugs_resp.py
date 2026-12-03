@@ -2,7 +2,6 @@
 the bug is fixed the test XPASSes and CI fails until the marker is
 removed."""
 
-import gzip
 import os
 import re
 import sys
@@ -144,28 +143,6 @@ def test_unsatisfiable_range_oversize_fail_open_416(stack, raw_backend):
     s = stack(agents_rules=[rules()], loc_blocks=blocks).start()
     wire, _, _ = raw_exchange(s.listen_port, _pipe(
         "/f", hdrs="Host: example.test\r\nRange: bytes=99999999-\r\n"))
-    resps, _ = split_responses(wire)
-    assert [r[0] for r in resps] == [416, 200], wire[:300]
-
-
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "416-filter: expected 416 then /next; "
-    "actual empty reply, conn closed (decoded over-cap filter release)"))
-def test_unsatisfiable_range_decoded_overcap_416(stack, raw_backend):
-    """gzip body whose decoded size trips res_body_max (oversize pass):
-    an unsatisfiable Range must still get the 416."""
-    body = gzip.compress(b"Z" * 20000)
-    be = raw_backend({"/g": http_resp(
-        200, {"Content-Type": "text/plain", "Content-Encoding": "gzip"},
-        body)})
-    blocks = (xloc("= /g", f"proxy_force_ranges on; "
-                           f"proxy_pass http://{be.addr};",
-                   extra="xngin_res_oversize pass;")
-              .replace("xngin_res_body_max 64k;", "xngin_res_body_max 4k;")
-              + NEXT)
-    s = stack(agents_rules=[rules()], loc_blocks=blocks).start()
-    wire, _, _ = raw_exchange(s.listen_port, _pipe(
-        "/g", hdrs="Host: example.test\r\nRange: bytes=999999-\r\n"))
     resps, _ = split_responses(wire)
     assert [r[0] for r in resps] == [416, 200], wire[:300]
 

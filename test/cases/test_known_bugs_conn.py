@@ -6,12 +6,11 @@ import os
 import socket
 import sys
 import time
-import zlib
 
 import pytest
 
 import stacklib
-from resp_path_util import (chunk, raw_backend, rules,  # noqa: F401
+from resp_path_util import (raw_backend, rules,  # noqa: F401
                             slow_handler, split_responses, xloc)
 
 
@@ -288,64 +287,3 @@ def test_res_hdr_set_framing_headers_keep_wire_framing(stack, hdr, resp):
         assert len(hdrs.get("transfer-encoding", [])) <= 1, hdrs
     assert [(st, body) for st, _, body in resps] == \
         [(200, b"upstream\n")] * 2 and not tail, (resps, tail[:60])
-
-
-# ----------------------------------------------------------- L-18-amp
-
-def _worker_pids(s):
-    with open(os.path.join(s.root, "nginx.pid")) as f:
-        master = f.read().strip()
-    pids = []
-    for p in os.listdir("/proc"):
-        if not p.isdigit():
-            continue
-        try:
-            with open(f"/proc/{p}/status") as f:
-                st = f.read()
-        except OSError:
-            continue
-        if f"\nPPid:\t{master}\n" in st:
-            pids.append(p)
-    return pids
-
-
-def _vm_hwm_kib(pid):
-    with open(f"/proc/{pid}/status") as f:
-        for ln in f:
-            if ln.startswith("VmHWM:"):
-                return int(ln.split()[1])
-    return 0
-
-
-@pytest.mark.skipif(not sys.platform.startswith("linux"),
-                    reason="reads /proc")
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "L-18-amp: gzip response of 6000 empty deflate chunks (6 B "
-    "decoded): expected worker RSS bounded, actual 16 KiB "
-    "request-pool alloc per decode call (+27 MB plain, +75 MB ASan)"))
-def test_decoder_memory_bounded_on_empty_chunks(stack, raw_backend):
-    """The incremental decoder must not allocate a fresh 16 KiB buffer
-    per call: 6000 chunks that each decode to nothing must not grow the
-    worker's peak RSS by more than a few MB."""
-    co = zlib.compressobj(6, zlib.DEFLATED, 31)
-    pieces = [co.compress(b"hello\n") + co.flush(zlib.Z_SYNC_FLUSH)]
-    pieces += [b"\x00\x00\x00\xff\xff"] * 6000     # empty stored blocks
-    pieces.append(co.flush())
-    wire = b"".join(chunk(p) for p in pieces) + b"0\r\n\r\n"
-
-    def h(c, _req):
-        c.sendall(b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n"
-                  b"Content-Type: text/plain\r\n"
-                  b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
-                  + wire)
-
-    be = raw_backend({"/gz": h})
-    s = stack(agents_rules=[rules()], timeout="10s",
-              loc_blocks=xloc("/gz", f"proxy_pass http://{be.addr};",
-                              timeout="10s")).start()
-    w = _worker_pids(s)
-    base = {p: _vm_hwm_kib(p) for p in w}
-    st, _, _ = s.request("/gz")
-    assert st == 200
-    grow = max(_vm_hwm_kib(p) - base[p] for p in w)
-    assert grow < 16 * 1024, f"worker VmHWM grew {grow} KiB"

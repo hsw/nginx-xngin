@@ -298,23 +298,20 @@ def test_grpc_content_type_not_held(stack, raw_backend):
     assert body in buf, buf
 
 
-def test_decoded_oversize_pass_keeps_full_wire(stack, raw_backend):
-    """A compressed response whose decoded size trips res_body_max while
-    the current "in" chain still has unconsumed bufs must release the
-    held prefix and forward the wire remainder — the old code dropped
-    the rest of "in", truncating the stream for the client (and
-    erroring a downstream inflater such as gunzip on)."""
-    import gzip
+def test_wire_oversize_pass_keeps_full_wire(stack, raw_backend):
+    """A wire body that trips res_body_max mid-download while the
+    current "in" chain still has unconsumed bufs must release the held
+    prefix and forward the remainder — the old code dropped the rest of
+    "in", truncating the stream for the client."""
     import os
-    plain = os.urandom(20000)                 # ~1:1 compression
-    wire = gzip.compress(plain)
-    chunks = [wire[i:i + 2048] for i in range(0, len(wire), 2048)]
-    resp = (b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n"
+    plain = os.urandom(20000)
+    chunks = [plain[i:i + 2048] for i in range(0, len(plain), 2048)]
+    resp = (b"HTTP/1.1 200 OK\r\n"
             b"Content-Type: application/octet-stream\r\n"
             b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
             + b"".join(chunk(c) for c in chunks) + b"0\r\n\r\n")
     be = raw_backend({"/gz": resp})
-    # decoded cap trips at ~4 kB while ~16 kB of wire is still queued
+    # wire cap trips at ~4 kB while ~16 kB is still queued
     blocks = xloc("/gz", f"proxy_pass http://{be.addr};",
                   extra="xngin_res_oversize pass;").replace(
         "xngin_res_body_max 64k;", "xngin_res_body_max 4k;")
@@ -323,5 +320,5 @@ def test_decoded_oversize_pass_keeps_full_wire(stack, raw_backend):
                              timeout=5.0)
     assert buf.startswith(b"HTTP/1.1 200"), buf[:80]
     rs, _ = split_responses(buf)
-    assert rs and gzip.decompress(rs[0][2]) == plain, \
-        (len(rs[0][2]) if rs else None, len(wire))
+    assert rs and rs[0][2] == plain, \
+        (len(rs[0][2]) if rs else None, len(plain))

@@ -185,5 +185,5 @@ frame("control-cache-drop", xnap.FT_CONTROL, 0, 2, 0,
 
 out = os.path.join(os.path.dirname(__file__), "vectors.json")
 with open(out, "w") as f:
-    json.dump({"protocol": "XNAP", "version": 1, "vectors": V}, f, indent=2)
+    json.dump({"protocol": "XNAP", "version": 2, "vectors": V}, f, indent=2)
 print(f"wrote {len(V)} vectors -> {out}")

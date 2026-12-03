@@ -57,6 +57,9 @@ class Stats:
         self.controls = 0
         self.engine_hello = None
         self.last_body = None
+        self.last_body_wire = None
+        self.last_undecodable = None
+        self.body_undecodable = 0
         self.body_trunc = 0
 
 
@@ -83,6 +86,57 @@ def load_rules(path):
         return {"default": {"action": "allow"}, "rules": []}
     with open(path) as f:
         return json.load(f)
+
+
+def decode_body(headers, wire, cap=64 * 1024 * 1024):
+    """Decode a response wire body per its content-encoding header.
+
+    XNAP v2: BODY frames carry the wire bytes — the same bytes the client
+    decodes. Mirrors the agent-side contract from SPEC §4.5: exactly one
+    Content-Encoding header carrying a single token; corrupt, truncated,
+    trailing-garbage, or over-cap output all mean undecodable.
+    Returns (decoded, None) or (None, reason)."""
+    encs = headers.get("content-encoding", [])
+    if not encs:
+        return wire, None
+    if len(encs) != 1:
+        return None, "dup-content-encoding"
+    enc = encs[0].strip().lower()
+    if "," in enc:
+        return None, "stacked-content-encoding"
+    try:
+        if enc in ("gzip", "x-gzip"):
+            import gzip
+            out = gzip.decompress(wire)   # walks the full member series
+        elif enc == "deflate":
+            import zlib
+            try:
+                d = zlib.decompressobj()
+                out = d.decompress(wire)
+            except zlib.error:
+                d = zlib.decompressobj(-15)
+                out = d.decompress(wire)
+            if not d.eof or d.unused_data:
+                return None, "deflate-tail"
+        elif enc == "br":
+            import brotli
+            out = brotli.decompress(wire)
+        elif enc == "zstd":
+            try:
+                import zstandard
+            except ImportError:
+                return None, "no-zstd"
+            out = zstandard.ZstdDecompressor().decompress(
+                wire, max_output_size=cap + 1)
+        elif enc == "identity":
+            out = wire
+        else:
+            return None, f"unknown-encoding:{enc}"
+    except Exception as e:
+        return None, f"decode-error:{type(e).__name__}"
+    if len(out) > cap:
+        return None, "over-decoded-cap"
+    return out, None
 
 
 def match_rule(rule, kvs, headers):
@@ -226,8 +280,11 @@ class Conn:
             except Exception:
                 stats.engine_hello = {}
             p = bytearray()
+            # rules.hello_version: answer a wrong protocol version —
+            # the engine must reject the conn and run the fail policy
             p += xnap.enc_kv("version", xnap.Raw(
-                xnap.VT_UINT32, xnap.enc_varint(xnap.VERSION)))
+                xnap.VT_UINT32, xnap.enc_varint(
+                    self.rules.get("hello_version", xnap.VERSION))))
             p += xnap.enc_kv("max-frame-size", xnap.Raw(
                 xnap.VT_UINT32, xnap.enc_varint(16384)))
             p += xnap.enc_kv("max-streams", xnap.Raw(
@@ -450,11 +507,29 @@ class Conn:
 
     async def decide_res(self, sid, st):
         """Verdict for an http-response stream: rules under "res_rules",
-        fallback "res_default"."""
+        fallback "res_default".  BODY frames carry wire bytes (XNAP v2):
+        decode per content-encoding before body_contains matching; an
+        undecodable body answers with the "res_undecodable" verdict
+        (default deny 403)."""
         kvs, headers = st["kvs"], st["headers"]
-        body = b"".join(st["bodies"])
-        stats.last_body = body.decode(errors="replace")
+        wire = b"".join(st["bodies"])
+        stats.last_body_wire = wire.hex()
+        cap = self.rules.get("decode_max", 64 * 1024 * 1024)
+        body, dec_err = decode_body(headers, wire, cap)
         kd = dict(kvs)
+
+        if dec_err is not None:
+            stats.body_undecodable += 1
+            stats.last_body = None
+            stats.last_undecodable = dec_err
+            verdict = self.rules.get(
+                "res_undecodable", {"action": "deny", "status": 403,
+                                    "reason": f"undecodable:{dec_err}"})
+            stats.verdicts += 1
+            return xnap.enc_frame(xnap.FT_VERDICT, xnap.FL_FIN, sid, 0,
+                                  build_verdict(verdict))
+
+        stats.last_body = body.decode(errors="replace")
 
         rule = None
         for r in self.rules.get("res_rules", []):

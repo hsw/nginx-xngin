@@ -92,7 +92,7 @@ module it depends on:
 
 Dependencies are pinned: distro packages require the distro nginx
 package (deb `nginx-common (= ver)`, rpm `nginx(abi) = ver`, apk
-`nginx~=ver`); xngin packages add the brotli runtime dep; stream-fp
+`nginx~=ver`); stream-fp
 distro packages add `libnginx-mod-stream` / `nginx-mod-stream` /
 `so:` deps where the distro splits stream into a separate package.
 

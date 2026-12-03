@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+### Changed (breaking)
+- **XNAP protocol version 2.** The engine no longer decompresses
+  response bodies: `http-response` BODY frames carry the exact wire
+  bytes the client receives, the `decompressed` field is gone, and
+  `xngin_res_body_max`/`xngin_res_oversize` now bound wire bytes.
+  Decode (gzip/deflate/br/zstd), the decoded-size bound, and the
+  undecodable policy moved to the agents — see SPEC §4.5. HELLO
+  `version` is now `2`; v1 agents are rejected at handshake and the
+  `xngin_fail` policy answers their requests. SDK decode helpers:
+  `decode_body`/`Request::decoded_body` (Rust),
+  `DecodeBody`/`Request.DecodedBody` (Go). The module no longer links
+  zlib or libbrotlidec
+
 ### Added
 - `xngin_ja4h_inspect on|off` (server, location; default `on`): `off`
   leaves `ja4h` and `ja4h-raw` out of the request NOTIFY and skips
@@ -27,10 +40,9 @@
   `docs/packaging.md`
 - `xngin_res_oversize pass|fail` (default `pass`): policy for responses
   over `xngin_res_body_max`. `fail` runs the `xngin_fail` policy (503
-  under `fail close`) instead of releasing uninspected bytes on all
-  three over-cap paths — declared Content-Length, undeclared-length
-  bodies growing past the cap mid-download, and compressed bodies
-  whose inflated plaintext exceeds the cap
+  under `fail close`) instead of releasing uninspected bytes on both
+  over-cap paths — declared Content-Length and undeclared-length
+  bodies growing past the cap mid-download
 - `xngin_h2_inspect on` (server context): connection-level HTTP/2 and
   HTTP/3 fingerprinting without nginx patches. The module tees
   connection bytes off `c->recv` (installed at client-Finished for TLS,

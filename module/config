@@ -9,46 +9,12 @@ ngx_addon_name=ngx_http_xngin_module
 # (static builds: header/write filters overwrite the top pointers; both
 # build modes: in_file bufs reach us unmaterialized and get dropped).
 
-# zlib via the ZLIB token: resolves through auto/lib/zlib (system lib
-# or --with-zlib= source build) in both dynamic and static link modes.
-XNGIN_LIBS="ZLIB"
-
-# brotli has no auto/lib probe — test-compile libbrotlidec directly.
-# BROTLI_INC / BROTLI_LIB override for non-standard prefixes
-# (e.g. FreeBSD /usr/local, custom builds).
-ngx_feature="brotli decoder library"
-ngx_feature_name=
-ngx_feature_run=no
-ngx_feature_incs="#include <brotli/decode.h>"
-ngx_feature_path="$BROTLI_INC"
-ngx_feature_libs="$BROTLI_LIB -lbrotlidec"
-ngx_feature_test="BrotliDecoderState *s;
-                  s = BrotliDecoderCreateInstance(NULL, NULL, NULL);
-                  BrotliDecoderDestroyInstance(s);"
-. auto/feature
-
-if [ $ngx_found != yes ]; then
-    cat << END
-
-$0: error: ngx_http_xngin_module requires the brotli decoder library.
-  macOS:          brew install brotli
-  Debian/Ubuntu:  apt-get install libbrotli-dev
-  Custom prefix:  BROTLI_INC=<dir>/include BROTLI_LIB="-L<dir>/lib"
-
-END
-    exit 1
-fi
-
-XNGIN_INCS="$BROTLI_INC"
-XNGIN_LIBS="$XNGIN_LIBS $ngx_feature_libs"
-
 if test -n "$ngx_module_link"; then
     ngx_module_type=HTTP_FILTER
     ngx_module_name="ngx_http_xngin_module ngx_http_xngin_filter_module"
     ngx_module_order="ngx_http_xngin_module \
                       ngx_http_xngin_filter_module \
                       ngx_http_copy_filter_module"
-    ngx_module_libs="$XNGIN_LIBS"
     ngx_module_srcs="$ngx_addon_dir/ngx_http_xngin_module.c \
                     $ngx_addon_dir/ngx_http_xngin_proto.c \
                     $ngx_addon_dir/ngx_http_xngin_conn.c \
@@ -57,22 +23,16 @@ if test -n "$ngx_module_link"; then
                     $ngx_addon_dir/ngx_http_xngin_tls.c \
                     $ngx_addon_dir/ngx_http_xngin_cache.c \
                     $ngx_addon_dir/ngx_http_xngin_ban.c \
-                    $ngx_addon_dir/ngx_http_xngin_inflate.c \
+                    $ngx_addon_dir/ngx_http_xngin_repl.c \
                     $ngx_addon_dir/ngx_http_xngin_h2fp.c \
                     $ngx_addon_dir/ngx_http_xngin_ja4h.c \
                     $ngx_addon_dir/ngx_http_xngin_ja4t.c \
                     $ngx_addon_dir/ngx_http_xngin_status.c"
-    if test -n "$XNGIN_INCS"; then
-        ngx_module_incs="$XNGIN_INCS"
-    fi
     ngx_module_deps="$ngx_addon_dir/ngx_http_xngin_module.h"
     . auto/module
 else
     HTTP_MODULES="$HTTP_MODULES ngx_http_xngin_module"
     HTTP_FILTER_MODULES="$HTTP_FILTER_MODULES ngx_http_xngin_filter_module"
-    # force the auto/lib/zlib probe so CORE_LIBS gains -lz even with
-    # --without-http_gzip_module
-    USE_ZLIB=YES
     NGX_ADDON_SRCS="$NGX_ADDON_SRCS \
         $ngx_addon_dir/ngx_http_xngin_module.c \
         $ngx_addon_dir/ngx_http_xngin_proto.c \
@@ -82,15 +42,11 @@ else
         $ngx_addon_dir/ngx_http_xngin_tls.c \
         $ngx_addon_dir/ngx_http_xngin_cache.c \
         $ngx_addon_dir/ngx_http_xngin_ban.c \
-        $ngx_addon_dir/ngx_http_xngin_inflate.c \
+        $ngx_addon_dir/ngx_http_xngin_repl.c \
         $ngx_addon_dir/ngx_http_xngin_h2fp.c \
         $ngx_addon_dir/ngx_http_xngin_ja4h.c \
         $ngx_addon_dir/ngx_http_xngin_ja4t.c \
         $ngx_addon_dir/ngx_http_xngin_status.c"
-    CORE_LIBS="$CORE_LIBS $ngx_feature_libs"
-    if test -n "$XNGIN_INCS"; then
-        CORE_INCS="$CORE_INCS $XNGIN_INCS"
-    fi
     NGX_ADDON_DEPS="$NGX_ADDON_DEPS \
         $ngx_addon_dir/ngx_http_xngin_module.h"
 fi

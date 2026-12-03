@@ -1,9 +1,9 @@
-//! XNAP wire codec (SPEC.md v1): varints, typed values, KV payloads, frames.
+//! XNAP wire codec (SPEC.md v2): varints, typed values, KV payloads, frames.
 
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 /// Default `max-frame-size` (SPEC.md §3).
 pub const DEFAULT_MAX_FRAME: u32 = 16384;
 

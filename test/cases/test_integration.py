@@ -2353,10 +2353,11 @@ def test_control_unknown_op(stack):
     assert s.request("/")[0] == 200
 
 
-# ---- Phase 4: decompression, local responses, streamed replacement ----
+# ---- Phase 4: agent-side decode, local responses, streamed replacement ----
 
 def test_resp_gzip_inspect(stack):
-    """gzip wire body: agent inspects the inflated plaintext."""
+    """gzip wire body: BODY frames carry wire bytes; the agent decodes
+    and inspects the plaintext."""
     import gzip as _gz
     rules = {"default": {"action": "allow"},
              "res_default": {"action": "deny", "status": 500},
@@ -2370,12 +2371,15 @@ def test_resp_gzip_inspect(stack):
     assert hdrs.get("content-encoding") == "gzip"
     assert json.loads(_gz.decompress(body))["path"] == "/gzip"
     time.sleep(0.6)
-    ln = (s.agents[0].stats() or {}).get("last_body") or ""
-    assert '"path": "/gzip"' in ln         # BODY frames were inflated
+    stt = s.agents[0].stats() or {}
+    ln = stt.get("last_body") or ""
+    assert '"path": "/gzip"' in ln         # agent decoded the wire body
+    wire = stt.get("last_body_wire") or ""
+    assert bytes.fromhex(wire) == body     # byte-identical to client's
 
 
 def test_resp_brotli_inspect(stack):
-    """brotli wire body: agent inspects the inflated plaintext."""
+    """brotli wire body: the agent decodes and inspects the plaintext."""
     import brotli as _br
     rules = {"default": {"action": "allow"},
              "res_default": {"action": "deny", "status": 500},
@@ -2391,7 +2395,7 @@ def test_resp_brotli_inspect(stack):
 
 
 def test_resp_gzip_multimember_allow(stack):
-    """multi-member gzip: the agent sees EVERY member's plaintext."""
+    """multi-member gzip: the agent decodes EVERY member's plaintext."""
     import gzip as _gz
     rules = {"default": {"action": "allow"},
              "res_default": {"action": "allow"},
@@ -2411,7 +2415,7 @@ def test_resp_gzip_multimember_allow(stack):
 
 
 def test_resp_gzip_multimember_deny(stack):
-    """a rule matching only the SECOND gzip member still denies."""
+    """a rule matching only the SECOND decoded gzip member denies."""
     rules = {"default": {"action": "allow"},
              "res_default": {"action": "allow"},
              "rules": [], "res_rules": [
@@ -2426,43 +2430,48 @@ def test_resp_gzip_multimember_deny(stack):
 
 
 def test_resp_gzip_trailing_junk(stack):
-    """garbage after the last gzip member: undecodable → fail policy."""
+    """garbage after the last gzip member: the agent can't decode the
+    wire body — the res_undecodable verdict denies (default 403)."""
     rules = {"default": {"action": "allow"},
              "res_default": {"action": "allow"},
              "rules": []}
-    s = stack(agents_rules=[rules], fail="close", loc_extra=RESPOND).start()
+    s = stack(agents_rules=[rules], loc_extra=RESPOND).start()
     st, _, _ = s.request("/gzip-tail")
-    assert st == 503
+    assert st == 403
+    time.sleep(0.6)
+    assert (s.agents[0].stats() or {}).get("body_undecodable") == 1
 
 
 def test_resp_br_trailing(stack):
-    """bytes after the brotli stream end: undecodable → fail policy."""
+    """bytes after the brotli stream end: undecodable to the agent —
+    the res_undecodable verdict denies."""
     rules = {"default": {"action": "allow"},
              "res_default": {"action": "allow"},
              "rules": []}
-    s = stack(agents_rules=[rules], fail="close", loc_extra=RESPOND).start()
+    s = stack(agents_rules=[rules], loc_extra=RESPOND).start()
     st, _, _ = s.request("/br-tail")
-    assert st == 503
+    assert st == 403
 
 
-def test_resp_ce_stacked_fail_close(stack):
+def test_resp_ce_stacked_undecodable_deny(stack):
     """'gzip, gzip' and a second Content-Encoding header are
-    uninspectable: fail-close denies instead of forwarding raw bytes."""
+    undecodable: the agent's res_undecodable policy denies."""
     rules = {"default": {"action": "allow"},
              "res_default": {"action": "allow"},
              "rules": []}
-    s = stack(agents_rules=[rules], fail="close", loc_extra=RESPOND).start()
-    assert s.request("/ce-list")[0] == 503
-    assert s.request("/ce-dup")[0] == 503
+    s = stack(agents_rules=[rules], loc_extra=RESPOND).start()
+    assert s.request("/ce-list")[0] == 403
+    assert s.request("/ce-dup")[0] == 403
 
 
-def test_resp_ce_stacked_fail_open(stack):
-    """fail-open releases the uninspectable response untouched."""
+def test_resp_ce_stacked_undecodable_allow(stack):
+    """res_undecodable allow releases the raw wire body untouched."""
     import gzip as _gz
     rules = {"default": {"action": "allow"},
-             "res_default": {"action": "allow"},
+             "res_default": {"action": "deny", "status": 500},
+             "res_undecodable": {"action": "allow"},
              "rules": []}
-    s = stack(agents_rules=[rules], fail="open", loc_extra=RESPOND).start()
+    s = stack(agents_rules=[rules], loc_extra=RESPOND).start()
     st, _, body = s.request("/ce-list")
     assert st == 200
     assert _gz.decompress(body) == b"stacked encodings"
@@ -2718,19 +2727,34 @@ def test_streamed_req_replace_true(stack):
     assert json.loads(body)["body"] == "TRUE-REPL"
 
 
-def test_resp_gzip_over_cap_bypasses(stack):
-    """decoded body over res_body_max passes the original compressed
-    response through instead of failing closed."""
+def test_resp_gzip_wire_cap_counts_wire_bytes(stack):
+    """v2: res_body_max bounds WIRE bytes. /gzip-big decodes to 200KB
+    but ships ~200B on the wire — under the 64k cap, so the response is
+    inspected and the agent's res_default deny applies."""
     rules = {"default": {"action": "allow"},
              "res_default": {"action": "deny", "status": 500},
              "rules": []}
     s = stack(agents_rules=[rules], loc_extra=RESPOND).start()
-    st, hdrs, body = s.request("/gzip-big")
-    assert st == 200                     # bypass, not 503
-    hdrs = {k.lower(): v for k, v in hdrs.items()}
-    assert hdrs.get("content-encoding") == "gzip"
-    import gzip as _gz
-    assert _gz.decompress(body) == b"P" * (200 * 1024)
+    st, _, _ = s.request("/gzip-big")
+    assert st == 500                     # inspected: agent's deny
+    time.sleep(0.6)
+    stt = s.agents[0].stats() or {}
+    wire = stt.get("last_body_wire") or ""
+    assert 0 < len(wire) // 2 < 4096     # the small wire body reached it
+    assert (stt.get("last_body") or "") == "P" * (200 * 1024)
+
+
+def test_resp_wire_over_cap_bypasses(stack):
+    """a wire body over res_body_max bypasses inspection untouched."""
+    rules = {"default": {"action": "allow"},
+             "res_default": {"action": "deny", "status": 500},
+             "rules": []}
+    s = stack(agents_rules=[rules], loc_extra=RESPOND).start()
+    st, _, body = s.request("/big")
+    assert st == 200                     # bypass, not inspected
+    assert body == b"B" * (512 * 1024)
+    time.sleep(0.6)
+    assert (s.agents[0].stats() or {}).get("res_notifies", 0) == 0
 
 
 def _keepalive_gets(conn, path, n):
@@ -2753,10 +2777,9 @@ def test_resp_over_cap_release_no_inline_finalize(stack):
     s = stack(agents_rules=[rules], loc_extra=RESPOND).start()
     conn = http.client.HTTPConnection("127.0.0.1", s.listen_port,
                                       timeout=5)
-    for st, body in _keepalive_gets(conn, "/gzip-big", 5):
+    for st, body in _keepalive_gets(conn, "/big", 5):
         assert st == 200
-        import gzip as _gz
-        assert _gz.decompress(body) == b"P" * (200 * 1024)
+        assert body == b"B" * (512 * 1024)
     # the connection and worker are still healthy afterwards — a normal
     # inspected request gets the agent's verdict (deny 500)
     conn.request("GET", "/")
@@ -2767,9 +2790,9 @@ def test_resp_over_cap_release_no_inline_finalize(stack):
     assert "http finalize non-active request" not in s.error_log()
 
 
-def test_resp_gzip_corrupt_no_inline_finalize(stack):
-    """C-1 regression, fail-close variant: a corrupt gzip body runs the
-    fail policy (503) from the body filter — again no inline finalize."""
+def test_resp_gzip_corrupt_agent_deny(stack):
+    """corrupt gzip: the agent's res_undecodable verdict denies (403);
+    the connection and worker stay healthy on keep-alive."""
     rules = {"default": {"action": "allow"},
              "res_default": {"action": "deny", "status": 500},
              "rules": []}
@@ -2777,22 +2800,23 @@ def test_resp_gzip_corrupt_no_inline_finalize(stack):
     conn = http.client.HTTPConnection("127.0.0.1", s.listen_port,
                                       timeout=5)
     for st, _ in _keepalive_gets(conn, "/gzip-corrupt", 5):
-        assert st == 503
-    conn.request("GET", "/gzip-big")
+        assert st == 403
+    conn.request("GET", "/big")
     r = conn.getresponse()
-    assert r.status == 200       # over-cap bypass still works on this conn
+    assert r.status == 200       # wire over-cap bypass still works
     r.read()
     conn.close()
     assert "http finalize non-active request" not in s.error_log()
 
 
-def test_resp_gzip_corrupt_fail_open(stack):
-    """fail-open: the corrupt compressed bytes pass through untouched —
-    the client sees the upstream's broken gzip verbatim."""
+def test_resp_gzip_corrupt_undecodable_allow(stack):
+    """res_undecodable allow: the corrupt compressed bytes pass through
+    untouched — the client sees the upstream's broken gzip verbatim."""
     rules = {"default": {"action": "allow"},
              "res_default": {"action": "deny", "status": 500},
+             "res_undecodable": {"action": "allow"},
              "rules": []}
-    s = stack(agents_rules=[rules], fail="open", loc_extra=RESPOND).start()
+    s = stack(agents_rules=[rules], loc_extra=RESPOND).start()
     conn = http.client.HTTPConnection("127.0.0.1", s.listen_port,
                                       timeout=5)
     st, body = _keepalive_gets(conn, "/gzip-corrupt", 1)[0]
@@ -2831,17 +2855,22 @@ def test_response_oversize_fail_undeclared(stack):
 
 
 def test_response_oversize_fail_gzip(stack):
-    """inflated plaintext over the cap fails closed: 503, not the
-    agent's deny (the body is released by the fail policy, not a
-    verdict)."""
+    """the wire cap bounds wire bytes: the 200KB-inflating /gzip-big is
+    ~200B on the wire — under cap, so it reaches the agent. The bomb
+    bound is the agent's decoded cap (rules.decode_max): over it the
+    res_undecodable policy answers (default deny 403)."""
     rules = {"default": {"action": "allow"},
              "res_default": {"action": "deny", "status": 500},
+             "decode_max": 1024,
              "rules": []}
     s = stack(agents_rules=[rules],
               loc_extra="xngin_response on; xngin_res_body_max 64k;"
                         " xngin_res_oversize fail;").start()
-    st, _, _ = s.request("/gzip-big")    # inflates to 200KB
-    assert st == 503
+    st, _, _ = s.request("/gzip-big")
+    assert st == 403                     # agent's undecodable deny
+    time.sleep(0.6)
+    assert (s.agents[0].stats() or {}).get("last_undecodable") \
+        == "over-decoded-cap"
 
 
 def test_response_oversize_fail_open(stack):
@@ -2856,6 +2885,20 @@ def test_response_oversize_fail_open(stack):
     st, _, body = s.request("/big")
     assert st == 200
     assert body == b"B" * (512 * 1024)
+
+
+def test_v1_agent_hello_rejected(stack):
+    """XNAP v2 handshake: an agent answering AGENT_HELLO with version 1
+    is rejected — the conn drops and requests run the fail policy
+    (fail close → 503 on both the request and response side)."""
+    rules = {"default": {"action": "allow"},
+             "res_default": {"action": "allow"},
+             "hello_version": 1,
+             "rules": []}
+    s = stack(agents_rules=[rules], fail="close",
+              loc_extra="xngin_response on;").start()
+    assert s.request("/x")[0] == 503       # request-side inspection
+    assert s.request("/gzip")[0] == 503    # response-side inspection
 
 
 # ---- HTTP/2 connection fingerprint (Akamai format) ----

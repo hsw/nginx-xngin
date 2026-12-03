@@ -9,7 +9,7 @@ import (
 	"net"
 )
 
-const Version = 1
+const Version = 2
 
 // Frame types.
 const (
