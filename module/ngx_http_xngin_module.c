@@ -625,6 +625,10 @@ ngx_http_xngin_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
             }
 
             ngx_http_xngin_group_resolver(cf, st[s].group);
+
+            if (conf->enable) {
+                st[s].group->blocking = 1;
+            }
         }
 
         /* groups the CONTROL bans of these steps can affect; a tap
@@ -662,6 +666,10 @@ ngx_http_xngin_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
             return NGX_CONF_ERROR;
         }
         ngx_http_xngin_group_resolver(cf, conf->response_group);
+
+        if (conf->enable && conf->response == XNAP_RESP_ON) {
+            conf->response_group->blocking = 1;
+        }
     }
 
     /* warn, don't fail: nested locations may complete the config.

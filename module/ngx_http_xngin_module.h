@@ -317,6 +317,10 @@ struct ngx_http_xngin_group_s {
                                              conn with caps and room, or
                                              NOTIFY encode failure */
 
+    unsigned                 blocking:1;  /* serves request inspection
+                                             or hold: taps leave it half
+                                             the streams */
+
     ngx_http_complex_value_t *balance_cv; /* hash pick expr (NULL: least-
                                              loaded pick) */
     ngx_msec_t               resolve_interval; /* DNS refresh cadence */

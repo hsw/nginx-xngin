@@ -1149,9 +1149,10 @@ def test_tap_skips_own_deny_error_page(stack, target):
 
 
 def test_tap_max_streams_one(stack):
-    """a conn that negotiated max-streams 1 admits no tap (half of 1
-    rounds down to 0): the one slot stays with request inspection,
-    which keeps working while the untapped response streams"""
+    """on a group that also serves request inspection, a conn that
+    negotiated max-streams 1 admits no tap (half of 1 rounds down to
+    0): the one slot stays with request inspection, which keeps working
+    while the untapped response streams"""
     src = HTML * 20
     be, s = _tap(stack, {"/t/p": {"headers": {"Content-Type": "text/html"},
                                   "body": src, "chunk": 256,
@@ -1858,3 +1859,38 @@ def test_tap_backlog_ping_keeps_framing(stack, agent):
     finally:
         be.close()
 
+
+@pytest.mark.parametrize("ms", [1, 2, 3])
+def test_tap_only_group_uses_every_stream(stack, ms):
+    """a group no location uses for request inspection or hold leaves
+    no streams to reserve: taps take every stream, so max-streams 1
+    still taps (one at a time) and 2 or 3 take two concurrent taps"""
+    ct = {"Content-Type": "text/html"}
+    src = HTML * 20
+    be = Backend({"/r/p": {"headers": ct, "body": HTML},
+                  "/r/slow": {"headers": ct, "body": src, "chunk": 256,
+                              "pace": 0.1}})
+    try:
+        s = stack(agents_rules=[ALLOW, dict(ALLOW, max_streams=ms)],
+                  extra_groups={"taps": [1]}, loc_blocks=(
+                      "location /r/ { xngin_response async; "
+                      "xngin_response_group taps; "
+                      f"proxy_pass http://127.0.0.1:{be.port}; }}\n"
+                      "location = /status { xngin_status; }\n")).start()
+        for _ in range(3):
+            assert raw_get(s.listen_port, "/r/p")[2] == HTML
+        assert group_stat(s, "taps")["tap_sent"] == 3
+        out = {}
+        t = threading.Thread(target=lambda: out.update(
+            r=raw_get(s.listen_port, "/r/slow", timeout=10)))
+        t.start()
+        time.sleep(0.3)                 # /r/slow is mid-body now
+        assert raw_get(s.listen_port, "/r/p")[2] == HTML
+        t.join()
+        assert out["r"][2] == src
+        g = group_stat(s, "taps")
+        assert g["tap_sent"] == (4 if ms == 1 else 5), g
+        assert g["tap_dropped"] == (1 if ms == 1 else 0), g
+        assert s.request("/")[0] == 200     # request inspection: waf
+    finally:
+        be.close()

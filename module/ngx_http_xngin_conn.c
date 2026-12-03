@@ -1962,15 +1962,17 @@ ngx_http_xngin_out_hwm(ngx_http_xngin_conn_t *c)
 
 /* usable-for-pick test shared by the hash and least-loaded paths.
    A tap (tap_qmax != 0) takes spare capacity only: queued bytes within
-   tap_qmax and under half the send-queue mark, under half the streams,
-   so taps never use up the room request inspection needs */
+   tap_qmax and under half the send-queue mark, and under half the
+   streams of a group that also serves blocking steps, so taps never
+   use up the room request inspection needs */
 static ngx_inline ngx_int_t
 ngx_http_xngin_conn_usable(ngx_http_xngin_conn_t *c, uint32_t caps,
     size_t tap_qmax)
 {
     if (tap_qmax && (c->out_bytes > tap_qmax
                      || c->out_mem >= ngx_http_xngin_out_hwm(c) / 2
-                     || c->nstreams >= c->max_streams / 2))
+                     || (c->agent->group->blocking
+                         && c->nstreams >= c->max_streams / 2)))
     {
         return 0;
     }
