@@ -1,7 +1,7 @@
 """Where xngin_response takes effect: hold mode needs xngin_enable on and
 a group, so elsewhere it leaves the request, the config load and the TLS
-ban scope as they are with xngin_response off; xngin_enable off also
-stops an inherited tap."""
+ban scope as with xngin_response off; request picks count open streams
+as without taps; xngin_enable off also stops an inherited tap."""
 
 import socket
 import ssl
@@ -181,3 +181,23 @@ def test_tap_stops_where_enable_off(stack):
     finally:
         be.close()
 
+
+def test_request_pick_counts_streams_only(stack):
+    """least-loaded request picks compare open streams: at equal streams
+    the first agent wins even with bytes still queued to it"""
+    stall = {"default": {"action": "allow"}, "rules": [
+        {"match": {"uri_contains": "/stall"},
+         "behavior": {"stall": True}}]}
+    s = stack(agents_rules=[stall, ALLOW], timeout="200ms", fail="open",
+              loc_extra="xngin_body_inspect on; xngin_body_max 4m; "
+                        "client_max_body_size 8m;").start()
+    s.request("/stall")                 # agent 0 stops reading
+    # times out on agent 0 too, its body still queued there
+    s.request("/big", method="POST", data=b"x" * (3 << 20))
+    time.sleep(0.6)
+    a1 = s.agents[1].stats()["notifies"]
+    s.request("/x")
+    time.sleep(0.6)
+    assert s.agents[1].stats()["notifies"] == a1 == 0
+    log = s.access_log().strip().splitlines()
+    assert "err=timeout" in log[-1], log[-3:]

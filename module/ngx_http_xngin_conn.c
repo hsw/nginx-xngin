@@ -1957,15 +1957,21 @@ ngx_http_xngin_conn_usable(ngx_http_xngin_conn_t *c, uint32_t caps,
 }
 
 
-/* least-loaded order: open streams (each weighted as its share of the
-   send-queue high-water mark) plus queued bytes, relative to that mark.
-   Streams alone don't balance: a finished tap leaves the table before
-   the agent read it, so a backlogged conn would keep winning */
+/* least-loaded order.  Request picks: open streams per max_streams.
+   Tap picks: streams (each weighted as its share of the send-queue
+   high-water mark) plus queued bytes, relative to that mark — a
+   finished tap leaves the table before the agent read it, so streams
+   alone would keep a backlogged conn winning */
 static ngx_inline ngx_int_t
 ngx_http_xngin_conn_lighter(ngx_http_xngin_conn_t *c,
-    ngx_http_xngin_conn_t *best)
+    ngx_http_xngin_conn_t *best, size_t tap_qmax)
 {
     uint64_t  hc, hb, lc, lb;
+
+    if (tap_qmax == 0) {
+        return (uint64_t) c->nstreams * best->max_streams
+               < (uint64_t) best->nstreams * c->max_streams;
+    }
 
     hc = ngx_http_xngin_out_hwm(c);
     hb = ngx_http_xngin_out_hwm(best);
@@ -2032,7 +2038,9 @@ ngx_http_xngin_pick_tier(ngx_http_xngin_group_t *g, uint32_t caps,
             if (!ngx_http_xngin_conn_usable(c, caps, tap_qmax)) {
                 continue;
             }
-            if (best == NULL || ngx_http_xngin_conn_lighter(c, best)) {
+            if (best == NULL
+                || ngx_http_xngin_conn_lighter(c, best, tap_qmax))
+            {
                 best = c;
             }
         }
@@ -2048,7 +2056,9 @@ ngx_http_xngin_pick_tier(ngx_http_xngin_group_t *g, uint32_t caps,
             if (!ngx_http_xngin_conn_usable(c, caps, tap_qmax)) {
                 continue;
             }
-            if (best == NULL || ngx_http_xngin_conn_lighter(c, best)) {
+            if (best == NULL
+                || ngx_http_xngin_conn_lighter(c, best, tap_qmax))
+            {
                 best = c;
             }
         }
