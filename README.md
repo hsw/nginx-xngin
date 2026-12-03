@@ -95,7 +95,8 @@ or a FoxIO nginx patch (JA4T).
 - **Privacy controls built in.** `xngin_header_include` /
   `xngin_header_exclude` decide which headers ever cross to an agent
   — `cookie` and `authorization` stay inside nginx unless you say
-  otherwise.
+  otherwise. The response's `content-encoding` (as present when xngin
+  captures the response) always goes, so the agent can decode the body.
 - **Observe the engine itself.** `$xngin_agent_rtt_us` split into
   encode/syscall/agent-side microseconds, `$xngin_cache`,
   `$xngin_error`, `$xngin_agent` (failover-visible in the access log),
@@ -236,9 +237,11 @@ Then `load_module objs/ngx_http_xngin_module.so;` in `nginx.conf`.
 
 ### Building against AWS-LC
 
-AWS-LC is a fully supported TLS backend — the CI lane is green
-including h3/QUIC fingerprints — and gets you FIPS-capable crypto
-for the agent links. Two requirements: AWS-LC **≥ v1.58.0** (earlier
+AWS-LC is a fully supported TLS backend — CI builds nginx + module
+against a pinned AWS-LC tag with HTTP/3 enabled and runs the
+integration suite (the h3 tests need an HTTP/3-capable curl and
+skip on the runners) — and gets you FIPS-capable crypto for the
+agent links. Two requirements: AWS-LC **≥ v1.58.0** (earlier
 tags either fail to compile or silently stub out TLS fingerprinting)
 and a fresh nginx source tree (never reuse an OpenSSL-configured
 one — configure-arg mismatches break the module signature).
@@ -261,13 +264,14 @@ make modules && make
 ```
 
 `test/awslc/build.sh` automates the whole lane — resolves and builds
-the latest AWS-LC v1.x tag, builds nginx + module, and runs the
-integration suite against it:
+the latest AWS-LC release tag (`AWSLC_TAG` pins one; CI pins the
+tag in `.github/workflows/ci.yml`), builds nginx + module, and runs
+the integration suite against it:
 
 ```sh
 test/awslc/build.sh                     # build + run tests
 RUN_TESTS=0 test/awslc/build.sh         # build only, prints env exports
-AWSLC_TAG=v1.62.0 QUIC=0 test/awslc/build.sh   # pinned tag, no h3
+AWSLC_TAG=v5.15.0 QUIC=0 test/awslc/build.sh   # pinned tag, no h3
 ```
 
 ## Prebuilt packages

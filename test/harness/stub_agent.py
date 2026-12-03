@@ -279,6 +279,10 @@ class Conn:
                 stats.engine_hello = kvs_json(fr.kvs())
             except Exception:
                 stats.engine_hello = {}
+            # rules.hello_delay: answer late — the conn is not ready
+            # until AGENT_HELLO is in
+            if self.rules.get("hello_delay"):
+                await asyncio.sleep(float(self.rules["hello_delay"]))
             p = bytearray()
             # rules.hello_version: answer a wrong protocol version —
             # the engine must reject the conn and run the fail policy

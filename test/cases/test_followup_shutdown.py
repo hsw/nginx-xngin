@@ -69,6 +69,7 @@ def test_reload_closes_agent_conns(stack):
     assert old
     os.kill(master, signal.SIGHUP)
     assert _wait_gone(old), "old worker did not exit after reload"
+    s.wait_ready()   # the new worker's agent conn
     assert s.request("/")[0] == 200
     alerts = _alerts(s)
     assert not alerts, "\n".join(alerts)

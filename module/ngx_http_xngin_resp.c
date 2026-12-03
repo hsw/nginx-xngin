@@ -1600,9 +1600,10 @@ ngx_http_xngin_resp_notify(ngx_http_request_t *r,
         ngx_xnap_wbuf_kv_ip(wb, "src-ip", r->connection->sockaddr);
     }
 
-    /* response headers as a filtered KVL */
+    /* response headers as a filtered KVL; content-encoding bypasses
+       the filters */
     if (ngx_http_xngin_emit_headers(wb, "headers", &r->headers_out.headers,
-                                    lcf) != NGX_OK)
+                                    lcf, 1) != NGX_OK)
     {
         return NGX_ERROR;
     }
@@ -1628,7 +1629,7 @@ ngx_http_xngin_resp_notify(ngx_http_request_t *r,
        first to go when the frame is over the negotiated cap */
     if (!slim
         && ngx_http_xngin_emit_headers(wb, "req-headers",
-                                       &r->headers_in.headers, lcf)
+                                       &r->headers_in.headers, lcf, 0)
            != NGX_OK)
     {
         return NGX_ERROR;

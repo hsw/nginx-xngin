@@ -5,6 +5,7 @@ Requires:
   XNGIN_MODULE_SO  module .so    (default /tmp/nginx-1.31.8/objs/...so)
 """
 
+import itertools
 import json
 import os
 import signal
@@ -79,15 +80,30 @@ http {{
             {loc_extra}
             proxy_pass http://backend;
         }}
-        # readiness probe path — no xngin_enable, so wait_ready's
+        # readiness probe path — no xngin_enable, so wait_nginx's
         # request can't dispatch a NOTIFY to whichever agent conn
         # happens to finish its hello first (races backup picks)
         location = /__xngin_probe__ {{ return 204; }}
         {loc_blocks}
     }}
+    # harness-only: wait_agents reads the worker's agent conns here. A
+    # server of its own on a unix socket, so tests' default servers,
+    # server_names and TLS settings on the main listen don't apply.
+    server {{
+        listen unix:{ready_sock};
+        access_log off;
+        location = /__xngin_ready__ {{
+            xngin_enable off;
+            xngin_status;
+        }}
+    }}
     {server_blocks}
 }}
 """
+
+
+# process-wide: two live stacks in one test must not share a socket name
+_sock_seq = itertools.count()
 
 
 def free_port():
@@ -96,6 +112,16 @@ def free_port():
     p = s.getsockname()[1]
     s.close()
     return p
+
+
+def _alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
 
 
 class Agent:
@@ -224,15 +250,23 @@ class Stack:
                  loc_blocks="", server_hosts=None, server_suffix=None,
                  group_extra="", extra_groups=None,
                  loc_group="xngin_group waf;", server_blocks=None,
-                 module_so=None):
+                 module_so=None, backend_delay=0, agent_ready=True):
         self.module_so = MODULE_SO if module_so is None else module_so
         if sub:
             root = os.path.join(root, sub)
         self.root = root
         self.ssl = ssl
         self.http_ready = http_ready
+        # agent_ready=False: the stack's agents never finish HELLO on
+        # purpose (TLS or version mismatch), so start() must not wait
+        # for their conns
+        self.agent_ready = agent_ready
+        self.backend_delay = backend_delay
         self.listen_port = free_port()
         self.backend_port = free_port()
+        # /tmp, not root: AF_UNIX sun_path limit (see Agent)
+        self.ready_sock = (f"/tmp/xngin-{os.getpid()}-ready-"
+                           f"{next(_sock_seq)}.sock")
         os.makedirs(os.path.join(root, "logs"), exist_ok=True)
 
         listen_opts = ""
@@ -262,11 +296,17 @@ class Stack:
                        for i, r in enumerate(agents_rules)]
         if go_agent:
             self.agents[0].cmd = go_agent
+        # agent addresses wait_agents expects in xngin_status: the ones
+        # written into the config as is; a TCP agent whose address is
+        # replaced by a server_hosts hostname is not waited for
+        self.wait_addrs = set()
         lines = []
         for i, a in enumerate(self.agents):
             addr = a.addr
             if server_hosts and server_hosts[i] and a.tcp:
                 addr = f"{server_hosts[i]}:{a.port}"
+            else:
+                self.wait_addrs.add(addr)
             sfx = server_suffix[i] if server_suffix else ""
             lines.append(f"server {addr}{sfx};")
         servers = "\n        ".join(lines)
@@ -298,9 +338,11 @@ class Stack:
             if isinstance(spec, dict):
                 extra = spec.get("extra", "")
                 spec = spec["servers"]
-            srvs = "\n        ".join(
-                f"server {a if isinstance(a, str) else self.agents[a].addr};"
-                for a in spec)
+            addrs = [a if isinstance(a, str) else self.agents[a].addr
+                     for a in spec]
+            self.wait_addrs.update(
+                a for a in addrs if a in {x.addr for x in self.agents})
+            srvs = "\n        ".join(f"server {a};" for a in addrs)
             groups += (f"\n    xngin_agent_group {gname} {{\n"
                        f"        {srvs}\n        {extra}\n"
                        f"        keepalive 1;\n    }}\n")
@@ -322,6 +364,7 @@ class Stack:
                 root=root, loglevel=loglevel,
                 backend_port=self.backend_port,
                 listen_port=self.listen_port, listen_opts=listen_opts,
+                ready_sock=self.ready_sock,
                 srv_extra=srv_extra,
                 timeout=timeout, fail=fail,
                 loc_extra=loc_extra, loc_blocks=loc_blocks,
@@ -354,10 +397,11 @@ class Stack:
 
     def start(self):
         blog = open(os.path.join(self.root, "backend.log"), "w")
-        self.procs.append(subprocess.Popen(
-            [sys.executable, os.path.join(HARNESS, "backend.py"),
-             str(self.backend_port)],
-            stdout=blog, stderr=blog))
+        argv = [sys.executable, os.path.join(HARNESS, "backend.py"),
+                str(self.backend_port)]
+        if self.backend_delay:
+            argv.append(str(self.backend_delay))
+        self.procs.append(subprocess.Popen(argv, stdout=blog, stderr=blog))
         for a in self.agents:
             a.start(self.root)
         for _ in range(3):
@@ -365,8 +409,8 @@ class Stack:
                 [NGINX_BIN, "-c", self.conf, "-p", self.root],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
             try:
-                self.wait_ready()
-                return self
+                self.wait_nginx()
+                break
             except RuntimeError:
                 # free_port() race: the probe socket is closed before
                 # nginx binds, so another process can grab the port —
@@ -377,6 +421,12 @@ class Stack:
                     bind_failed = False
                 if not bind_failed:
                     raise
+                # the failed nginx bound the readiness socket and left
+                # the file behind: the next one would fail on it
+                try:
+                    os.unlink(self.ready_sock)
+                except OSError:
+                    pass
                 old, self.listen_port = self.listen_port, free_port()
                 with open(self.conf) as f:
                     conf = f.read()
@@ -388,9 +438,24 @@ class Stack:
                                     f"listen {self.listen_port} ")
                 with open(self.conf, "w") as f:
                     f.write(conf)
+        else:
+            raise RuntimeError("nginx could not bind after 3 ports; see "
+                               + os.path.join(self.root, "logs", "error.log"))
+        self.wait_backend()
+        self.wait_agents()
         return self
 
     def wait_ready(self):
+        """nginx answers, the backend listens and every harness agent
+        has a ready conn in the worker (for the first request after a
+        start or a reload). Relies on worker_processes 1; after a
+        reload, call it only once the old worker has exited, or the old
+        worker may answer the status request."""
+        self.wait_nginx()
+        self.wait_backend()
+        self.wait_agents()
+
+    def wait_nginx(self):
         if not self.http_ready:
             # handshake-level tests can't complete an HTTP probe
             for _ in range(100):
@@ -411,6 +476,96 @@ class Stack:
         raise RuntimeError("nginx did not come up; see "
                            + os.path.join(self.root, "logs", "error.log"))
 
+    def wait_backend(self, timeout=20.0):
+        deadline = time.monotonic() + timeout
+        backend = self.procs[0]
+        while True:
+            try:
+                socket.create_connection(
+                    ("127.0.0.1", self.backend_port), 1).close()
+                return
+            except OSError:
+                pass
+            if backend.poll() is not None:
+                raise RuntimeError("backend exited; see " + os.path.join(
+                    self.root, "backend.log"))
+            if time.monotonic() > deadline:
+                raise RuntimeError(
+                    f"backend not listening on {self.backend_port} "
+                    f"after {timeout}s")
+            time.sleep(0.02)
+
+    def wait_agents(self, timeout=20.0):
+        """Poll xngin_status until each (group, agent) entry naming one
+        of this stack's agents has a ready conn. Other entries (dead
+        sockets, hostnames) are not waited for. The deadline covers the
+        engine's handshake deadline plus a reconnect. One worker
+        answers (worker_processes 1); after a reload the old worker may
+        answer until it exits."""
+        mine = self.wait_addrs
+        if not (self.agent_ready and mine):
+            return
+        deadline = time.monotonic() + timeout
+        last = None
+        while True:
+            for a in self.agents:
+                if a.addr in mine and a.proc.poll() is not None:
+                    raise RuntimeError(
+                        f"agent{a.idx} exited ({a.proc.returncode}); see "
+                        + os.path.join(self.root, f"agent{a.idx}.log"))
+            missing = None
+            try:
+                st, body = self._ready_status()
+                last = body.decode(errors="replace")
+                if st == 200:
+                    groups = json.loads(body)["groups"]
+                    seen = {a["addr"] for g in groups for a in g["agents"]}
+                    missing = sorted(mine - seen)
+                    pending = [
+                        f"{g['name']}/{a['addr']}"
+                        for g in groups
+                        for a in g["agents"]
+                        if a["addr"] in mine
+                        and not any(c["ready"] for c in a["conns"])]
+                    if not (missing or pending):
+                        return
+                    last = "not ready: " + ", ".join(pending)
+                else:
+                    last = f"status {st}: {last}"
+            except Exception as e:
+                last = repr(e)
+            if missing:
+                # the status lists every configured agent: a miss means
+                # its addr text no longer matches, not a slow start
+                raise RuntimeError(
+                    "agents not in any xngin_status group: "
+                    + ", ".join(missing) + f" (status: {body!r:.300})")
+            if time.monotonic() > deadline:
+                raise RuntimeError(
+                    f"agent conns not ready after {timeout}s ({last}); "
+                    "pass agent_ready=False for agents that never finish "
+                    "HELLO on purpose; see "
+                    + os.path.join(self.root, "logs", "error.log"))
+            time.sleep(0.02)
+
+    def _ready_status(self):
+        sock = socket.socket(socket.AF_UNIX)
+        sock.settimeout(5)
+        try:
+            sock.connect(self.ready_sock)
+            sock.sendall(b"GET /__xngin_ready__ HTTP/1.0\r\n"
+                         b"Host: localhost\r\n\r\n")
+            data = b""
+            while True:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                data += chunk
+        finally:
+            sock.close()
+        head, _, body = data.partition(b"\r\n\r\n")
+        return int(head.split(None, 2)[1]), body
+
     def access_log(self):
         with open(os.path.join(self.root, "logs", "access.log")) as f:
             return f.read()
@@ -420,13 +575,15 @@ class Stack:
             return f.read()
 
     def stop(self):
+        master = None
         try:
             pidfile = os.path.join(self.root, "nginx.pid")
             if os.path.exists(pidfile):
                 with open(pidfile) as f:
-                    os.kill(int(f.read().strip()), signal.SIGQUIT)
+                    master = int(f.read().strip())
+                os.kill(master, signal.SIGQUIT)
         except Exception:
-            pass
+            master = None
         for a in self.agents:
             if a.proc:
                 a.proc.terminate()
@@ -437,3 +594,18 @@ class Stack:
                 p.wait(timeout=3)
             except Exception:
                 p.kill()
+                try:
+                    p.wait(timeout=3)   # reap: a zombie still passes _alive()
+                except Exception:
+                    pass
+        # agents leave their unix socket files behind; nginx removes the
+        # ready socket itself when the master exits, so unlink it only
+        # when no master is left to do that (failed or killed start)
+        socks = [a.sock for a in self.agents if not a.tcp]
+        if master is None or not _alive(master):
+            socks.append(self.ready_sock)
+        for path in socks:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
