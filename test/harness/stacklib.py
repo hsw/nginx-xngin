@@ -224,13 +224,14 @@ class Stack:
                  loc_blocks="", server_hosts=None, server_suffix=None,
                  group_extra="", extra_groups=None,
                  loc_group="xngin_group waf;", server_blocks=None,
-                 module_so=None):
+                 module_so=None, backend_delay=0):
         self.module_so = MODULE_SO if module_so is None else module_so
         if sub:
             root = os.path.join(root, sub)
         self.root = root
         self.ssl = ssl
         self.http_ready = http_ready
+        self.backend_delay = backend_delay
         self.listen_port = free_port()
         self.backend_port = free_port()
         os.makedirs(os.path.join(root, "logs"), exist_ok=True)
@@ -354,10 +355,11 @@ class Stack:
 
     def start(self):
         blog = open(os.path.join(self.root, "backend.log"), "w")
-        self.procs.append(subprocess.Popen(
-            [sys.executable, os.path.join(HARNESS, "backend.py"),
-             str(self.backend_port)],
-            stdout=blog, stderr=blog))
+        argv = [sys.executable, os.path.join(HARNESS, "backend.py"),
+                str(self.backend_port)]
+        if self.backend_delay:
+            argv.append(str(self.backend_delay))
+        self.procs.append(subprocess.Popen(argv, stdout=blog, stderr=blog))
         for a in self.agents:
             a.start(self.root)
         for _ in range(3):
