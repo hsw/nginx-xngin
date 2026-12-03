@@ -618,7 +618,7 @@ unsigned    ngx_http_xngin_hdr_pass(ngx_http_xngin_loc_conf_t *lcf,
                 ngx_str_t *key);
 ngx_int_t   ngx_http_xngin_emit_headers(ngx_xnap_wbuf_t *wb,
                 const char *kvl_name, ngx_list_t *list,
-                ngx_http_xngin_loc_conf_t *lcf);
+                ngx_http_xngin_loc_conf_t *lcf, ngx_uint_t coding);
 ngx_int_t   ngx_http_xngin_emit_vars(ngx_http_request_t *r,
                 ngx_xnap_wbuf_t *wb, ngx_http_xngin_loc_conf_t *lcf);
 ngx_int_t   ngx_http_xngin_send_body(ngx_http_request_t *r,
