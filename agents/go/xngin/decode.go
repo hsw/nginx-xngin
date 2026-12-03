@@ -74,18 +74,23 @@ func inflate(wire []byte, cap int64) ([]byte, error) {
 	// FDICT: a preset dictionary the client doesn't have; zlib.NewReader
 	// takes one with DICTID 1 (an empty dictionary). Not zlib: try raw.
 	fdict := len(wire) > 1 && wire[1]&0x20 != 0
-	if r, err := zlib.NewReader(src); err == nil && !fdict {
-		out, err := readCapped(r, cap)
-		if err == nil {
-			return whole(out, src)
-		}
-		if e, ok := err.(*DecodeError); ok && e.OverCap {
-			return nil, err
+	if !fdict {
+		if r, err := zlib.NewReader(src); err == nil {
+			out, err := readCapped(r, cap)
+			r.Close()
+			if err == nil {
+				return whole(out, src)
+			}
+			if e, ok := err.(*DecodeError); ok && e.OverCap {
+				return nil, err
+			}
 		}
 	}
 	// not a zlib stream: raw deflate
 	src.Reset(wire)
-	out, err := readCapped(flate.NewReader(src), cap)
+	fr := flate.NewReader(src)
+	defer fr.Close()
+	out, err := readCapped(fr, cap)
 	if err != nil {
 		return nil, err
 	}
