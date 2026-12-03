@@ -114,6 +114,16 @@ def free_port():
     return p
 
 
+def _alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
 class Agent:
     def __init__(self, root, idx, rules, tcp=False, tls=None):
         self.idx = idx
@@ -564,13 +574,15 @@ class Stack:
             return f.read()
 
     def stop(self):
+        master = None
         try:
             pidfile = os.path.join(self.root, "nginx.pid")
             if os.path.exists(pidfile):
                 with open(pidfile) as f:
-                    os.kill(int(f.read().strip()), signal.SIGQUIT)
+                    master = int(f.read().strip())
+                os.kill(master, signal.SIGQUIT)
         except Exception:
-            pass
+            master = None
         for a in self.agents:
             if a.proc:
                 a.proc.terminate()
@@ -581,3 +593,14 @@ class Stack:
                 p.wait(timeout=3)
             except Exception:
                 p.kill()
+        # agents leave their unix socket files behind; nginx removes the
+        # ready socket itself when the master exits, so unlink it only
+        # when no master is left to do that (failed or killed start)
+        socks = [a.sock for a in self.agents if not a.tcp]
+        if master is None or not _alive(master):
+            socks.append(self.ready_sock)
+        for path in socks:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
