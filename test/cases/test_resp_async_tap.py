@@ -1872,6 +1872,71 @@ def test_tap_tls_agent_queue_drains(stack):
         be.close()
 
 
+@pytest.mark.parametrize("mode", ["blocking", "async"])
+def test_tap_backlog_request_bodies_keep_framing(stack, mode):
+    """request bodies of two frames each (borrowed from the request
+    pool) queued while a tap backlog waits on a stalled agent go ahead
+    of it at frame boundaries; with xngin_mode async the requests
+    finish first and their queued frames are copied out of the request
+    pool in place.  Every body and every tap still arrives whole on the
+    one conn"""
+    src = _b64(400 * 1024)
+    body = _b64(2 * FRAME + 1000)
+    # the tail of the second BODY frame decides: a desynced or reordered
+    # body would miss it
+    rules = dict(ALLOW, rcvbuf=4096, rules=[{
+        "match": {"body_contains": body[-40:].decode()},
+        "verdict": {"action": "deny", "status": 403}}], res_rules=[{
+        "match": {"uri_contains": "/t/stall"},
+        "behavior": {"stall_ms": 2500}}])
+    ct = {"Content-Type": "text/html"}
+    be, s = _tap(stack, {"/t/stall": {"headers": ct, "body": HTML},
+                         "/t/big": {"headers": ct, "body": src}},
+                 extra="xngin_res_body_max 1m;", agents_rules=[rules],
+                 timeout="8s", loc_extra=f"xngin_mode {mode}; "
+                 "xngin_body_inspect on;")
+    req = (b"POST /x HTTP/1.1\r\nHost: example.test\r\n"
+           b"Content-Type: text/plain\r\nConnection: close\r\n"
+           b"Content-Length: %d\r\n\r\n" % len(body) + body)
+    try:
+        assert raw_get(s.listen_port, "/t/stall")[0] == 200
+        _one(s, "/t/stall")            # the agent stops reading now
+        n = 6
+        for _ in range(n):
+            st, _, got, _ = raw_get(s.listen_port, "/t/big")
+            assert st == 200 and got == src
+        res = []
+
+        def post():
+            w, eof, _ = raw_exchange(s.listen_port, req, timeout=30)
+            res.append(w.split(b" ", 2)[1] if eof else w[:100])
+        th = [threading.Thread(target=post) for _ in range(8)]
+        for t in th:
+            t.start()
+            time.sleep(0.05)
+        for t in th:
+            t.join()
+        # blocking: every body reached the agent whole (deny); async:
+        # the requests never waited
+        want_st = b"403" if mode == "blocking" else b"200"
+        assert res == [want_st] * 8, (res, s.access_log()[-600:])
+        _, rs = _one(s, "/t/big", timeout=30, n=n)
+        want = hashlib.sha256(src).hexdigest()
+        assert len(rs) == n, rs
+        for r in rs:
+            assert r["len"] == len(src) and r["last"], r
+            assert r["sha"] == want and not r["aborted"], r
+        # async: the agent still matched every body (its verdicts go
+        # unused)
+        # (the stalling /t/stall tap gets none)
+        st = wait_stats(s.agents[0], lambda x: x["verdicts"] >= 8 + n)
+        assert st["notifies"] == 9 + n and st["verdicts"] == 8 + n, st
+        assert st["conns"] == 1 and st["aborts"] == 0, st
+        assert "closing" not in s.error_log(), s.error_log()[-600:]
+    finally:
+        be.close()
+
+
 def test_tap_size_fields_uint64(stack):
     """content-length and body-len are always UINT64: a declared length
     over 4 GiB does not overflow and a small one gets the same tag"""
