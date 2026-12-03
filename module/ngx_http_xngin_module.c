@@ -1851,6 +1851,7 @@ ngx_http_xngin_tap_ctx_new(ngx_http_request_t *r)
     ctx->res_hdr_unset = NULL;
     ngx_str_null(&ctx->res_body);
     ctx->res_body_set = 0;
+    ctx->tap_only = 1;
 
     return ctx;
 }
@@ -2569,7 +2570,8 @@ ngx_http_xngin_var_score(ngx_http_request_t *r,
     ngx_http_xngin_ctx_t *ctx = ngx_http_xngin_get_ctx(r, v);
     u_char *p;
 
-    if (ctx == NULL) {
+    if (ctx == NULL || ctx->tap_only) {
+        v->not_found = 1;
         return NGX_OK;
     }
 
@@ -2688,7 +2690,7 @@ ngx_http_xngin_var_cache(ngx_http_request_t *r,
     };
     ngx_str_t s;
 
-    if (ctx == NULL) {
+    if (ctx == NULL || ctx->tap_only) {
         v->not_found = 1;
         return NGX_OK;
     }

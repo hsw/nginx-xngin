@@ -1655,3 +1655,37 @@ def test_tap_size_fields_over_4g(stack):
         assert p["size_types"] == {"content-length": 5, "body-len": 5}, p
     finally:
         be.close()
+
+
+def test_tap_log_vars_same_as_off(stack):
+    """a tap alone decides nothing: every $xngin_* log variable reads
+    as with xngin_response off; a tapped request that ran its request
+    step keeps that step's values"""
+    vs = ("action score reason error agent_rtt_us encode_us syscall_us "
+          "agent_us cache agent").split()
+    fmt = " ".join(f"{v}=$xngin_{v}" for v in vs)
+    be = Backend({f"/{p}/a": {"headers": {"Content-Type": "text/html"},
+                              "body": HTML} for p in ("o", "a", "r")})
+    loc = ("location /{p}/ {{ xngin_enable {e}; xngin_group waf; "
+           "xngin_response {m}; access_log logs/xv.log xv; "
+           "proxy_pass http://127.0.0.1:%d; }}\n" % be.port)
+    try:
+        s = stack(agents_rules=[ALLOW],
+                  main_extra=f"log_format xv '$uri {fmt}';",
+                  loc_blocks=loc.format(p="o", e="off", m="off")
+                  + loc.format(p="a", e="off", m="async")
+                  + loc.format(p="r", e="on", m="async")).start()
+        for p in ("o", "a", "r"):
+            assert raw_get(s.listen_port, f"/{p}/a")[2] == HTML
+        _one(s, "/a/a")
+        _one(s, "/r/a")
+        time.sleep(0.3)
+        with open(os.path.join(s.root, "logs", "xv.log")) as f:
+            lines = dict(l.split(" ", 1) for l in f.read().splitlines())
+        assert lines["/a/a"] == lines["/o/a"], lines
+        assert "score=- " in lines["/a/a"] and "cache=- " in lines["/a/a"]
+        r = dict(kv.split("=", 1) for kv in lines["/r/a"].split())
+        assert r["action"] == "allow" and r["score"] != "-", r
+        assert r["cache"] != "-" and r["agent"] != "-", r
+    finally:
+        be.close()
