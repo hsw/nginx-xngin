@@ -550,10 +550,11 @@ ngx_http_xngin_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
     ngx_http_xngin_loc_conf_t  *conf = child;
     ngx_http_xngin_main_conf_t *mmcf;
     ngx_http_core_loc_conf_t   *clcf;
-    ngx_uint_t                  resp_here;
+    ngx_uint_t                  resp_here, enable_here, tap;
 
-    /* before the merge: was xngin_response written in this location */
+    /* before the merge: written at this level */
     resp_here = (conf->response != NGX_CONF_UNSET_UINT);
+    enable_here = (conf->enable != NGX_CONF_UNSET);
 
     ngx_conf_merge_value(conf->enable, prev->enable, 0);
     ngx_conf_merge_str_value(conf->group_name, prev->group_name, "");
@@ -569,6 +570,13 @@ ngx_http_xngin_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
     ngx_conf_merge_value(conf->upload_drain, prev->upload_drain, 1);
     ngx_conf_merge_uint_value(conf->response, prev->response,
                               XNAP_RESP_OFF);
+
+    /* xngin_enable off stops an inherited tap, as it stops hold mode */
+    if (enable_here && !conf->enable && !resp_here
+        && conf->response == XNAP_RESP_ASYNC)
+    {
+        conf->response = XNAP_RESP_OFF;
+    }
 
     /* xngin_response_types unset at every level: all types, as "*" */
     if (conf->res_types_keys == NULL && prev->res_types_keys == NULL
@@ -600,7 +608,9 @@ ngx_http_xngin_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
     /* resolve group names → group pointers */
     mmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_xngin_module);
 
-    if ((conf->enable || conf->response != XNAP_RESP_OFF) && conf->steps) {
+    tap = (conf->response == XNAP_RESP_ASYNC);
+
+    if ((conf->enable || tap) && conf->steps) {
         ngx_http_xngin_step_t   *st = conf->steps->elts;
         ngx_uint_t               s;
 
@@ -617,18 +627,21 @@ ngx_http_xngin_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
             ngx_http_xngin_group_resolver(cf, st[s].group);
         }
 
-        /* groups the CONTROL bans of these steps can affect */
-        conf->groups = ngx_array_create(cf->pool, conf->steps->nelts,
-                                        sizeof(ngx_http_xngin_group_t *));
-        if (conf->groups == NULL) {
-            return NGX_CONF_ERROR;
-        }
-        for (s = 0; s < conf->steps->nelts; s++) {
-            ngx_http_xngin_group_t **gp = ngx_array_push(conf->groups);
-            if (gp == NULL) {
+        /* groups the CONTROL bans of these steps can affect; a tap
+           alone binds no bans */
+        if (conf->enable) {
+            conf->groups = ngx_array_create(cf->pool, conf->steps->nelts,
+                                            sizeof(ngx_http_xngin_group_t *));
+            if (conf->groups == NULL) {
                 return NGX_CONF_ERROR;
             }
-            *gp = st[s].group;
+            for (s = 0; s < conf->steps->nelts; s++) {
+                ngx_http_xngin_group_t **gp = ngx_array_push(conf->groups);
+                if (gp == NULL) {
+                    return NGX_CONF_ERROR;
+                }
+                *gp = st[s].group;
+            }
         }
 
         conf->group = st[0].group;
@@ -637,8 +650,8 @@ ngx_http_xngin_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
 
     /* xngin_response_group needs no xngin_group */
     if (conf->response_group_name.len
-        && (conf->response != XNAP_RESP_OFF
-            || (conf->enable && conf->steps)))
+        && (tap || (conf->enable
+                    && (conf->steps || conf->response == XNAP_RESP_ON))))
     {
         conf->response_group = ngx_http_xngin_group_find(mmcf,
                                    &conf->response_group_name);
@@ -656,7 +669,7 @@ ngx_http_xngin_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
     clcf = ngx_http_conf_get_module_loc_conf(cf, ngx_http_core_module);
 
     if (resp_here && conf->response != XNAP_RESP_OFF && clcf->name.len) {
-        if (conf->group == NULL && conf->response_group == NULL) {
+        if (conf->steps == NULL && conf->response_group_name.len == 0) {
             ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
                                "xngin: \"xngin_response\" has no effect "
                                "in this location: no \"xngin_group\" or "
@@ -1861,10 +1874,13 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
        held: a 206 window would be inspected alone and windows still
        reassemble client-side.  The headers_in.range slot survives the
        elt removal, so nginx's range filter still answers the client.
-       Before the request-inspection checks (xngin_internal off hops);
-       main request only.  Async leaves the upstream request alone */
-    if (lcf->response == XNAP_RESP_ON && r->headers_in.range
-        && r == r->main)
+       Only where hold applies; before the xngin_internal off return,
+       whose hops are held too.  Main request only: a subrequest is
+       never held and shares the main request's header list.  Async
+       leaves the upstream request alone */
+    if (lcf->response == XNAP_RESP_ON && lcf->enable
+        && (lcf->group || lcf->response_group)
+        && r->headers_in.range && r == r->main)
     {
         ngx_str_t         range = ngx_string("range");
         ngx_table_elt_t  *saved = r->headers_in.range;
