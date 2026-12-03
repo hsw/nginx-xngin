@@ -206,6 +206,9 @@ typedef struct ngx_xnap_pkt_s {
                                         memory owned by this pool and
                                         must be materialized before the
                                         pool dies (cap==0, never cached) */
+    unsigned               tap:1;     /* part of a tap frame */
+    unsigned               cont:1;    /* continues the previous pkt's
+                                         frame (not a frame start) */
     u_char                 data[];
 } ngx_xnap_pkt_t;
 
@@ -243,7 +246,8 @@ struct ngx_http_xngin_conn_s {
     size_t                  out_bytes;   /* bytes still owed to the wire */
     size_t                  out_mem;     /* allocated bytes held by out */
     ngx_uint_t              nborrowed;   /* queued pkts with owner set */
-    ngx_msec_t              write_since; /* out went empty->non-empty */
+    size_t                  out_req;     /* out_bytes of non-tap frames */
+    ngx_msec_t              write_since; /* out_req went 0 -> non-0 */
     ngx_xnap_pkt_t         *free_pkts[XNAP_PKT_NCLASS];
     ngx_uint_t              nfree_pkts[XNAP_PKT_NCLASS];
     ngx_xnap_pkt_t         *free_ext;    /* cap==0 zero-copy descriptors */

@@ -1755,3 +1755,106 @@ def test_tap_status_set_below_the_tap(stack, tmp_path, ep):
     assert s.agents[0].stats()["aborts"] == 0
     g = group_stat(s)
     assert g["tap_sent"] == 1 and g["tap_dropped"] == 0, g
+
+
+def test_tap_backlog_keeps_the_conn(stack):
+    """a tap backlog the agent reads slowly but steadily keeps the send
+    queue non-empty for longer than the 30 s drain timeout; requests
+    still get through ahead of it, so the conn is not recycled and the
+    inspected requests on it keep getting verdicts"""
+    src = _b64(256 * 1024)
+    rules = dict(ALLOW, rcvbuf=4096, read_bps=300_000)
+    be, s = _tap(stack, {"/t/big": {"headers": {"Content-Type": "text/html"},
+                                    "body": src}},
+                 extra="xngin_res_body_max 256k;", agents_rules=[rules],
+                 timeout="5s", group_extra="ping_interval 1s;")
+    stop = time.monotonic() + 36
+    pulled = []
+
+    def puller():
+        while time.monotonic() < stop:
+            pulled.append(raw_get(s.listen_port, "/t/big")[0])
+    th = [threading.Thread(target=puller) for _ in range(2)]
+    try:
+        for t in th:
+            t.start()
+        res = []
+        while time.monotonic() < stop:
+            res.append(raw_get(s.listen_port, "/x", timeout=10)[0])
+            time.sleep(0.5)
+        for t in th:
+            t.join()
+        g = group_stat(s)
+        assert g["tap_dropped"] > 0, g      # the backlog stayed full
+        assert set(pulled) == {200}
+        assert res and set(res) == {200}, (res, s.access_log()[-600:])
+        assert "send queue stalled" not in s.error_log()
+        assert s.agents[0].stats()["conns"] == 1
+    finally:
+        stop = 0
+        for t in th:
+            t.join()
+        be.close()
+
+
+def test_tap_backlog_on_stalled_agent_recycled(stack):
+    """an agent that stops reading with only tap frames queued still
+    has its conn recycled: by missed pongs, not the drain timeout"""
+    rules = dict(ALLOW, rcvbuf=4096, res_rules=[{
+        "match": {"uri_contains": "/t/stall"}, "behavior": {"stall": True}}])
+    ct = {"Content-Type": "text/html"}
+    src = _b64(256 * 1024)
+    be, s = _tap(stack, {"/t/stall": {"headers": ct, "body": HTML},
+                         "/t/big": {"headers": ct, "body": src}},
+                 extra="xngin_res_body_max 256k;", agents_rules=[rules],
+                 group_extra="ping_interval 1s;")
+    try:
+        assert raw_get(s.listen_port, "/t/stall")[0] == 200
+        _one(s, "/t/stall")            # the agent stops reading now
+        for _ in range(4):
+            assert raw_get(s.listen_port, "/t/big")[2] == src
+        t0 = time.monotonic()
+        while "missed pongs" not in s.error_log():
+            assert time.monotonic() - t0 < 10, s.error_log()[-600:]
+            time.sleep(0.2)
+        assert "send queue stalled" not in s.error_log()
+        wait_stats(s.agents[0], lambda x: x["conns"] >= 2)
+    finally:
+        be.close()
+
+
+@pytest.mark.parametrize("agent", ["tls", "tcp"])
+def test_tap_backlog_ping_keeps_framing(stack, agent):
+    """keepalive PINGs queued while the agent is stalled behind a tap
+    backlog go in at a frame boundary — after a half-written frame and
+    after the bytes of a TLS record awaiting its retry — so the conn
+    survives the stall and every tap arrives whole"""
+    src = _b64((128 if agent == "tcp" else 400) * 1024)
+    rules = dict(ALLOW, rcvbuf=4096, res_rules=[{
+        "match": {"uri_contains": "/t/stall"},
+        "behavior": {"stall_ms": 1600}}])
+    ct = {"Content-Type": "text/html"}
+    be, s = _tap(stack, {"/t/stall": {"headers": ct, "body": HTML},
+                         "/t/big": {"headers": ct, "body": src}},
+                 extra="xngin_res_body_max 1m;", agents_rules=[rules],
+                 group_extra="ping_interval 1s;", mtls=agent == "tls",
+                 tcp_agents=agent == "tcp")
+    try:
+        for n in (4, 8, 12):
+            pings = s.agents[0].stats()["pings"]
+            assert raw_get(s.listen_port, "/t/stall")[0] == 200
+            _one(s, "/t/stall", n=n // 4)   # the agent stops reading now
+            for _ in range(4):
+                assert raw_get(s.listen_port, "/t/big")[2] == src
+            _, rs = _one(s, "/t/big", timeout=30, n=n)
+            st = wait_stats(s.agents[0], lambda x: x["pings"] > pings)
+        want = hashlib.sha256(src).hexdigest()
+        assert len(rs) == 12, rs
+        for r in rs:
+            assert r["len"] == len(src) and r["last"], r
+            assert r["sha"] == want and not r["aborted"], r
+        assert st["conns"] == 1 and st["aborts"] == 0, st
+        assert "closing" not in s.error_log(), s.error_log()[-600:]
+    finally:
+        be.close()
+

@@ -258,9 +258,13 @@ class Conn:
                 if self.stalled or time.monotonic() < self.stall_until:
                     await asyncio.sleep(0.05)
                     continue
-                data = await reader.read(65536)
+                # rules.read_bps: read slowly but steadily (4 KiB reads)
+                bps = self.rules.get("read_bps")
+                data = await reader.read(4096 if bps else 65536)
                 if not data:
                     return
+                if bps:
+                    await asyncio.sleep(len(data) / bps)
                 self.buf += data
                 # receivers MUST reject frames over the negotiated
                 # max-frame-size — same conn-drop the real SDKs do

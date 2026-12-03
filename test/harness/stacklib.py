@@ -349,13 +349,16 @@ class Stack:
                        f"        {srvs}\n        {extra}\n"
                        f"        keepalive 1;\n    }}\n")
 
+        # group_extra may set its own ping_interval
+        ping = ("" if "ping_interval" in group_extra
+                else "ping_interval 60s;")
         main = f"""
     xngin_agent_group waf {{
         {servers}
         {group_extra}
         {tls_conf}
         keepalive {keepalive};
-        ping_interval 60s;
+        {ping}
     }}
 {groups}
 {main_extra}"""
