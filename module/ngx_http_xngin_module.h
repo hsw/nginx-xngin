@@ -237,6 +237,9 @@ struct ngx_http_xngin_conn_s {
     unsigned                down:1;
     unsigned                ssl:1;        /* group requires TLS */
     unsigned                ssl_ready:1;  /* TLS handshake complete */
+    unsigned                attempt_failed:1; /* last attempt ended
+                                             before AGENT_HELLO: later
+                                             attempts hold no requests */
 };
 
 #define XNAP_MAX_ADDRS          8
@@ -288,6 +291,16 @@ struct ngx_http_xngin_group_s {
     ngx_str_t                ssl_key;
     ngx_str_t                ssl_trusted; /* CA verifying agent certs */
     ngx_str_t                ssl_server_name; /* SNI + verify hostname */
+
+    /* per-worker: requests held while no conn of the group is ready
+       and one is still connecting; woken by wake_ev */
+    ngx_queue_t              waiting;     /* ngx_http_xngin_ctx_t.wait_q */
+    ngx_uint_t               nwaiting;
+    ngx_event_t              wake_ev;     /* posted when a conn gets
+                                             ready or an attempt ends */
+    ngx_uint_t               held;        /* requests ever held */
+    ngx_uint_t               held_timeout; /* of them: xngin_timeout ran
+                                             out while still held */
 };
 
 typedef struct {
@@ -345,6 +358,9 @@ struct ngx_http_xngin_ctx_s {
     unsigned                  dispatched:1;
     unsigned                  counted:1;   /* r->main->count ref held */
     ngx_uint_t                step;      /* chain position (lcf->steps) */
+    ngx_queue_t               wait_q;    /* on wait_group->waiting */
+    ngx_http_xngin_group_t   *wait_group; /* held for a connecting conn
+                                            of this group (NULL: not) */
     ngx_array_t              *steps;     /* the lcf->steps this chain was
                                             dispatched under — a
                                             mismatch at verdict/timeout
@@ -529,6 +545,9 @@ ngx_http_xngin_conn_t *ngx_http_xngin_conn_pick_caps(
                 ngx_http_xngin_group_t *g, uint32_t caps);
 ngx_http_xngin_conn_t *ngx_http_xngin_pick(ngx_http_xngin_group_t *g,
                 uint32_t caps, ngx_http_request_t *r);
+ngx_uint_t  ngx_http_xngin_group_ready(ngx_http_xngin_group_t *g);
+ngx_uint_t  ngx_http_xngin_group_pending_slots(ngx_http_xngin_group_t *g);
+ngx_uint_t  ngx_http_xngin_group_can_hold(ngx_http_xngin_group_t *g);
 /* headroom reserved in every pkt for the frame-length varint + frame
    header fields (flen varint ≤9, type 1, flags 4, sid varint ≤9,
    fid varint ≤9) */
@@ -592,6 +611,10 @@ ngx_int_t   ngx_http_xngin_advance(ngx_http_request_t *r,
                 ngx_http_xngin_ctx_t *ctx,
                 ngx_http_xngin_loc_conf_t *lcf);
 void        ngx_http_xngin_ctx_abort(ngx_http_xngin_ctx_t *ctx);
+void        ngx_http_xngin_park(ngx_http_xngin_ctx_t *ctx,
+                ngx_http_xngin_group_t *g);
+void        ngx_http_xngin_unpark(ngx_http_xngin_ctx_t *ctx);
+void        ngx_http_xngin_group_wake_handler(ngx_event_t *ev);
 ngx_http_xngin_ctx_t *ngx_http_xngin_ctx_new(ngx_http_request_t *r);
 void        ngx_http_xngin_persist_save(ngx_http_request_t *r,
                 ngx_http_xngin_ctx_t *ctx);

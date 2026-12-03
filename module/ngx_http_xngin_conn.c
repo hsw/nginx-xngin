@@ -17,6 +17,7 @@ static void ngx_http_xngin_conn_connect(ngx_http_xngin_conn_t *c);
 static void ngx_http_xngin_conn_fail_streams(ngx_http_xngin_conn_t *c);
 static ngx_int_t ngx_http_xngin_conn_flush(ngx_http_xngin_conn_t *c);
 static void ngx_http_xngin_resolve_timer(ngx_event_t *ev);
+static void ngx_http_xngin_group_wake(ngx_http_xngin_group_t *g);
 
 void ngx_http_xngin_ctx_conn_failed(ngx_http_xngin_conn_t *c,
     ngx_http_xngin_ctx_t *ctx,
@@ -203,6 +204,12 @@ ngx_http_xngin_conn_init_worker(ngx_http_xngin_main_conf_t *mmcf,
 
     for (i = 0; i < mmcf->groups->nelts; i++) {
 
+        ngx_queue_init(&g[i].waiting);
+        g[i].nwaiting = 0;
+        g[i].wake_ev.handler = ngx_http_xngin_group_wake_handler;
+        g[i].wake_ev.data = &g[i];
+        g[i].wake_ev.log = cycle->log;
+
         if (g[i].has_resolve) {
             if (g[i].resolver && g[i].resolver->connections.nelts) {
                 rev = ngx_pcalloc(cycle->pool, sizeof(ngx_event_t));
@@ -289,7 +296,9 @@ ngx_http_xngin_conn_free_worker(ngx_http_xngin_main_conf_t *mmcf,
     ngx_http_xngin_group_t  *g;
     ngx_http_xngin_agent_t  *a;
     ngx_http_xngin_conn_t   *c;
+    ngx_http_xngin_ctx_t    *ctx;
     ngx_connection_t        *nc;
+    ngx_queue_t             *q;
 
     /*
      * Worker exit.  The conn timers are cancelable so a graceful
@@ -306,6 +315,20 @@ ngx_http_xngin_conn_free_worker(ngx_http_xngin_main_conf_t *mmcf,
     g = mmcf->groups->elts;
 
     for (i = 0; i < mmcf->groups->nelts; i++) {
+
+        /* held requests: unlink only, as for stream ctxs below */
+        if (g[i].wake_ev.posted) {
+            ngx_delete_posted_event(&g[i].wake_ev);
+        }
+
+        while (!ngx_queue_empty(&g[i].waiting)) {
+            q = ngx_queue_head(&g[i].waiting);
+            ngx_queue_remove(q);
+            ctx = ngx_queue_data(q, ngx_http_xngin_ctx_t, wait_q);
+            ctx->wait_group = NULL;
+        }
+        g[i].nwaiting = 0;
+
         a = g[i].agents.elts;
 
         for (j = 0; j < g[i].agents.nelts; j++) {
@@ -394,6 +417,7 @@ ngx_http_xngin_conn_connect(ngx_http_xngin_conn_t *c)
         ngx_log_error(NGX_LOG_ERR, pc->log, 0,
                       "xngin: connect to agent %V failed", &c->agent->url_text);
         c->down = 1;
+        c->attempt_failed = 1;
         ngx_add_timer(c->timer, XNAP_RECONNECT_DELAY);
         return;
     }
@@ -1383,8 +1407,11 @@ ngx_http_xngin_conn_frame(ngx_http_xngin_conn_t *c, u_char type,
 
         c->ready = 1;
         c->down = 0;
+        c->attempt_failed = 0;
         c->missed_pongs = 0;
         ngx_add_timer(c->timer, c->agent->group->ping_interval);
+
+        ngx_http_xngin_group_wake(c->agent->group);
 
         ngx_log_error(NGX_LOG_INFO, ngx_cycle->log, 0,
                       "xngin: agent %V ready (max_streams=%ui)",
@@ -1646,6 +1673,12 @@ ngx_http_xngin_conn_close(ngx_http_xngin_conn_t *c)
         return;
     }
 
+    if (!c->ready) {
+        /* the attempt never reached AGENT_HELLO: until one does, this
+           conn's reconnects are not worth holding requests for */
+        c->attempt_failed = 1;
+    }
+
     c->down = 1;
     c->ready = 0;
     c->hello_sent = 0;
@@ -1716,6 +1749,10 @@ ngx_http_xngin_conn_close(ngx_http_xngin_conn_t *c)
         ngx_del_timer(c->timer);
     }
     ngx_add_timer(c->timer, XNAP_RECONNECT_DELAY);
+
+    /* requests held for this conn: keep as many as the group's other
+       pending conns can take, fail the rest by policy */
+    ngx_http_xngin_group_wake(c->agent->group);
 }
 
 
@@ -1816,6 +1853,83 @@ ngx_http_xngin_conn_timer(ngx_event_t *ev)
     }
 
     ngx_add_timer(c->timer, c->agent->group->ping_interval);
+}
+
+
+/* ---------- requests held for connecting conns ---------- */
+
+/* a conn that is still on its way to AGENT_HELLO (connect, TLS, HELLO
+   sent) and whose previous attempt did not fail */
+static ngx_inline ngx_uint_t
+ngx_http_xngin_conn_pending(ngx_http_xngin_conn_t *c)
+{
+    return !c->ready && !c->down && c->pc.connection != NULL
+           && !c->attempt_failed;
+}
+
+
+/* some conn of the group, in either tier, is ready: pick() serves
+   from it or the group is saturated — nothing to hold for */
+ngx_uint_t
+ngx_http_xngin_group_ready(ngx_http_xngin_group_t *g)
+{
+    ngx_uint_t              i;
+    ngx_http_xngin_agent_t *a = g->agents.elts;
+    ngx_http_xngin_conn_t  *c;
+
+    for (i = 0; i < g->agents.nelts; i++) {
+        for (c = a[i].conns; c; c = c->next) {
+            if (c->ready && !c->down) {
+                return 1;
+            }
+        }
+    }
+
+    return 0;
+}
+
+
+/* stream slots (configured max_streams) the group's pending conns will
+   offer once ready: the bound on held requests */
+ngx_uint_t
+ngx_http_xngin_group_pending_slots(ngx_http_xngin_group_t *g)
+{
+    ngx_uint_t              i, n = 0;
+    ngx_http_xngin_agent_t *a = g->agents.elts;
+    ngx_http_xngin_conn_t  *c;
+
+    for (i = 0; i < g->agents.nelts; i++) {
+        for (c = a[i].conns; c; c = c->next) {
+            if (ngx_http_xngin_conn_pending(c)) {
+                n += c->max_streams;
+            }
+        }
+    }
+
+    return n;
+}
+
+
+/* a request that found no usable conn may wait for one: only when no
+   conn of the group is ready (a ready but full or backed-up conn sheds
+   by policy as before) and a pending conn has a slot left for it */
+ngx_uint_t
+ngx_http_xngin_group_can_hold(ngx_http_xngin_group_t *g)
+{
+    return !ngx_http_xngin_group_ready(g)
+           && ngx_http_xngin_group_pending_slots(g) > g->nwaiting;
+}
+
+
+/* posted, not inline: AGENT_HELLO is handled inside conn_read ->
+   conn_parse, and dispatching there could flush or close the conn
+   under the parser */
+static void
+ngx_http_xngin_group_wake(ngx_http_xngin_group_t *g)
+{
+    if (!ngx_queue_empty(&g->waiting)) {
+        ngx_post_event(&g->wake_ev, &ngx_posted_events);
+    }
 }
 
 
@@ -1983,6 +2097,7 @@ ngx_http_xngin_resolve_done(ngx_resolver_ctx_t *rctx)
     ngx_http_xngin_agent_t *a = rctx->data;
     ngx_http_xngin_conn_t  *c;
     ngx_uint_t              i, j, n = 0, changed, found;
+    unsigned                failed;
     struct sockaddr        *sa;
     struct sockaddr_storage newss[XNAP_MAX_ADDRS];
     socklen_t               newlen[XNAP_MAX_ADDRS];
@@ -2063,7 +2178,11 @@ ngx_http_xngin_resolve_done(ngx_resolver_ctx_t *rctx)
                 }
             }
             if (i == n) {
+                /* moving to another address is not a failed attempt:
+                   the next one may hold requests again */
+                failed = c->attempt_failed;
                 ngx_http_xngin_conn_close(c);
+                c->attempt_failed = failed;
             }
         }
     }

@@ -183,6 +183,19 @@
   instead of only under eviction pressure
 
 ### Fixed
+- Requests that arrive while no agent conn of the group is ready
+  and one is still connecting (worker start, every reload) wait up
+  to `xngin_timeout` for a conn, then get the normal verdict timeout,
+  instead of running the `xngin_fail` policy at once: `fail close` no
+  longer answers 503 and `fail open` no longer passes them
+  uninspected in that window. At most the connecting conns'
+  configured `max_streams` requests wait; a ready but full conn still
+  sheds by policy. A conn whose last attempt failed before
+  AGENT_HELLO holds no requests, so a refused agent still fails fast;
+  an agent that accepts TCP but never sends AGENT_HELLO holds
+  requests (each up to `xngin_timeout`) for its first attempt, up to
+  the 10 s handshake deadline. `xngin_status` counts them per group
+  in `held` and `held_timeout`
 - `ja4h-raw` honors `xngin_header_include`/`xngin_header_exclude`:
   excluded header names redact out of the `_b` name list, and a
   location whose `cookie` can't reach the agent emits no `ja4h-raw`

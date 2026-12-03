@@ -22,7 +22,7 @@ ngx_http_xngin_status_bound(ngx_http_xngin_main_conf_t *mmcf)
 
     g = mmcf->groups->elts;
     for (i = 0; i < mmcf->groups->nelts; i++) {
-        n += g[i].name.len + 64;
+        n += g[i].name.len + 128;
         a = g[i].agents.elts;
         for (j = 0; j < g[i].agents.nelts; j++) {
             n += a[j].url_text.len + 96;
@@ -108,8 +108,10 @@ ngx_http_xngin_status_handler(ngx_http_request_t *r)
                 *p++ = ',';
             }
             p = ngx_sprintf(p, "{\"name\":\"%V\",\"shed\":%ui,"
+                               "\"held\":%ui,\"held_timeout\":%ui,"
                                "\"agents\":[",
-                          &g[i].name, g[i].shed);
+                          &g[i].name, g[i].shed, g[i].held,
+                          g[i].held_timeout);
             a = g[i].agents.elts;
             for (j = 0; j < g[i].agents.nelts; j++) {
                 if (j) {

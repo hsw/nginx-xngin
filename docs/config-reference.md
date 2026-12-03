@@ -41,8 +41,8 @@ xngin_ban_zone bans:1m;         # shm zone for CONTROL-pushed bans;
 | `xngin_group name [timeout=] [fail=] [mode=]` | — | which `xngin_agent_group` to use. **Repeatable**: sequential decision chain — each step runs in order, `allow` advances, `deny`/`redirect` is terminal. Per-step `timeout=`, `fail=`, `mode=` override the location defaults |
 | `xngin_response_group name` | — | group used for `http-response` streams (defaults to the request `xngin_group`) |
 | `xngin_mode blocking\|async` | blocking | async = fire-and-forget, verdict logged only |
-| `xngin_timeout 50ms` | 50ms | verdict wait bound |
-| `xngin_fail open\|close` | close | timeout/down: open=proceed, close=503 |
+| `xngin_timeout 50ms` | 50ms | verdict wait bound. Also bounds the wait for an agent conn that is still connecting when none of the group is ready (worker start, reload): a held request waits up to `xngin_timeout` for a conn, then the normal verdict timeout applies |
+| `xngin_fail open\|close` | close | timeout/down: open=proceed, close=503. A request that arrives while no conn of the group is ready and one is still connecting waits for it (up to `xngin_timeout`, at most the connecting conns' configured `max_streams` requests) before this applies; when no conn can become ready (agent refused, handshake failed) it applies at once |
 | `xngin_body_inspect on\|off` | off | capture request body for agent |
 | `xngin_ja4h_inspect on\|off` | on | send the per-request JA4H fingerprint (`ja4h`, `ja4h-raw`) in the request NOTIFY. `off` skips computing it for the NOTIFY (three SHA-256 and a cookie sort per request) and drops both fields; `$xngin_ja4h` still computes when read. Use `off` behind another proxy, where the fingerprint describes that proxy |
 | `xngin_body_max 64k` | 64k | capture cap, applied to declared and streamed (chunked/undeclared) bodies alike; over-cap bodies follow `xngin_body_uninspectable`. Also raises `client_body_buffer_size` so the body stays in memory |
@@ -57,7 +57,7 @@ xngin_ban_zone bans:1m;         # shm zone for CONTROL-pushed bans;
 | `xngin_header_include <name> …` | — | header allowlist for NOTIFY `headers`/`req-headers` KVLs (repeatable; when set, only listed names are sent) |
 | `xngin_header_exclude <name> …` | — | header blocklist (repeatable); use to strip `cookie`, `authorization`, etc. before they cross to remote agents |
 | `xngin_internal on\|off` | on | governs access-phase inspection of subrequests and internal redirects: `on` (default) inspects them like main requests; `off` skips them (`r->internal`, `r != r->main`) — prevents double-counting rate-limit decisions on `error_page`/`try_files` hops. Subrequest *output* is never response-inspected regardless (see `xngin_response`) |
-| `xngin_status` | — | takes no arguments — installs a JSON status content handler on its location (worker, group, conn, and verdict-cache counters). Usage: `location = /xngin-status { xngin_status; }` |
+| `xngin_status` | — | takes no arguments — installs a JSON status content handler on its location (worker, group, conn, and verdict-cache counters). Per group: `shed` (async notifies dropped), `held` (requests held for a connecting conn), `held_timeout` (held requests whose `xngin_timeout` ran out while held). Usage: `location = /xngin-status { xngin_status; }` |
 
 **`proxy_request_buffering` interaction**: when `xngin_body_inspect` is
 on, the engine performs its own buffered body read (the agent verdict
