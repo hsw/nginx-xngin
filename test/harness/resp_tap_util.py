@@ -144,7 +144,8 @@ def wait_stats(agent, pred, timeout=5.0):
 
 def res_streams(agent, uri_part=None):
     st = agent.stats()
-    out = st.get("res_streams", [])
+    assert st, "stub stats unreadable"    # {} would pass absence checks
+    out = st["res_streams"]
     if uri_part is not None:
         out = [x for x in out if uri_part in (x.get("uri") or "")]
     return out

@@ -459,10 +459,14 @@ def test_tap_open_taps_stop_at_half_the_send_queue(stack):
 def _tap(stack, routes, extra="", agents_rules=None, path="/t/",
          main_extra="", **kw):
     be = Backend(routes)
-    s = stack(agents_rules=agents_rules or [ALLOW], main_extra=main_extra,
-              **kw,
-              loc_blocks=_loc(be.port, "xngin_response async; " + extra,
-                              path)).start()
+    try:
+        s = stack(agents_rules=agents_rules or [ALLOW],
+                  main_extra=main_extra, **kw,
+                  loc_blocks=_loc(be.port, "xngin_response async; " + extra,
+                                  path)).start()
+    except BaseException:
+        be.close()
+        raise
     return be, s
 
 
@@ -526,7 +530,7 @@ def test_tap_never_waits_for_agent(stack):
     try:
         st, _, body, el = raw_get(s.listen_port, "/t/slow")
         assert st == 200 and body == HTML * 100
-        assert el < 0.5, el
+        assert el < 1.5, el             # the agent answers after 2 s
         stats, rs = _one(s, "/t/slow")
         assert rs and rs[0]["last"] and rs[0]["len"] == len(HTML) * 100
         time.sleep(2.2)
@@ -978,7 +982,7 @@ def test_tap_stream_released_at_last_without_verdict(stack):
     be, s = _tap(stack, {"/t/slow": {"headers": {"Content-Type":
                                                  "text/html"},
                                      "body": src, "chunk": 16384,
-                                     "pace": 0.15}},
+                                     "pace": 0.3}},
                  extra="xngin_res_body_max 64k;", agents_rules=[rules])
     res = {}
 
@@ -988,7 +992,10 @@ def test_tap_stream_released_at_last_without_verdict(stack):
     t = threading.Thread(target=get)
     t.start()
     try:
-        time.sleep(1.0)                 # past the 64k cap, body still going
+        # past the 64k cap (~1.2 s), the body still going (~3 s)
+        end = time.monotonic() + 2.5
+        while group_stat(s)["tap_trunc"] == 0 and time.monotonic() < end:
+            time.sleep(0.05)
         assert t.is_alive()
         g = group_stat(s)
         assert g["tap_trunc"] == 1, g
@@ -1075,19 +1082,36 @@ def test_tap_unbuffered_stream_not_held(stack):
     src = b"a" * 1000 + b"b" * 1000
     be, s = _tap(stack, {"/t/st": {"headers": {"Content-Type": "text/html"},
                                    "body": src, "mode": "chunked",
-                                   "chunk": 1000, "pace": 1.5}},
+                                   "chunk": 1000, "pace": 3.0}},
                  extra="proxy_buffering off;")
     try:
         out = {}
-        t = threading.Thread(target=lambda: out.update(
-            r=raw_get(s.listen_port, "/t/st")))
+
+        def get():
+            # the client too gets the first chunk before the second
+            c = socket.create_connection(("127.0.0.1", s.listen_port), 10)
+            c.sendall(b"GET /t/st HTTP/1.1\r\nHost: x\r\n"
+                      b"Connection: close\r\n\r\n")
+            t0, buf = time.monotonic(), b""
+            while b"a" * 1000 not in buf:
+                d = c.recv(65536)
+                assert d, buf
+                buf += d
+            out["first"] = time.monotonic() - t0
+            while d:
+                d = c.recv(65536)
+                buf += d
+            c.close()
+            out["r"] = buf
+        t = threading.Thread(target=get)
         t.start()
         st = wait_stats(s.agents[0], lambda x: any(
-            r["len"] >= 1000 for r in x["res_streams"]), timeout=1.2)
+            r["len"] >= 1000 for r in x["res_streams"]), timeout=2.5)
         mid = [r for r in st["res_streams"] if r["uri"] == "/t/st"]
         assert mid and mid[0]["len"] == 1000 and not mid[0]["last"], mid
         t.join()
-        assert out["r"][2] == src
+        assert out["first"] < 2.0, out["first"]
+        assert b"b" * 1000 in out["r"] and out["r"].endswith(b"0\r\n\r\n")
         _, rs = _one(s, "/t/st")
         assert rs[0]["len"] == len(src) and rs[0]["last"]
     finally:
@@ -1099,11 +1123,15 @@ def test_tap_unbuffered_stream_not_held(stack):
 FRAME = 16384 - 32          # stub max-frame-size minus the frame header
 
 
+@pytest.mark.parametrize("mode", ["cl", "chunked", "close"])
 @pytest.mark.parametrize("n", [65535, 65536, 65537, 4 * FRAME])
-def test_tap_cap_boundaries(stack, n):
+def test_tap_cap_boundaries(stack, n, mode):
+    """the cap holds at and around 64k and on frame boundaries, whether
+    the length is declared or not (an undeclared one sizes every frame
+    to the frame cap)"""
     src = (_big_html() * 2)[:n]
     be, s = _tap(stack, {"/t/b": {"headers": {"Content-Type": "text/html"},
-                                  "body": src}},
+                                  "body": src, "mode": mode}},
                  extra="xngin_res_body_max 64k;")
     try:
         st, _, body, _ = raw_get(s.listen_port, "/t/b")
@@ -1111,6 +1139,36 @@ def test_tap_cap_boundaries(stack, n):
         r = _check_prefix(s, "/t/b", src)
         tapped = min(n, 65536)
         assert r["frames"] == -(-tapped // FRAME), r["frames"]
+    finally:
+        be.close()
+
+
+def test_tap_notify_over_frame_cap(stack):
+    """a tap NOTIFY over the frame cap drops req-headers (the big
+    Cookie) and is sent; one that still does not fit (response headers
+    alone past the cap) is skipped and counted, and the client gets its
+    response either way"""
+    ct = {"Content-Type": "text/html"}
+    many = {f"X-H{i}": "v" * 200 for i in range(100)}     # ~21 KB
+    be, s = _tap(stack, {"/t/ck": {"headers": ct, "body": HTML},
+                         "/t/hd": {"headers": dict(ct, **many),
+                                   "body": HTML}},
+                 extra="proxy_buffer_size 64k; proxy_buffers 4 64k; "
+                       "proxy_busy_buffers_size 64k;",
+                 srv_extra="large_client_header_buffers 4 64k;")
+    try:
+        st, _, body, _ = raw_get(s.listen_port, "/t/ck",
+                                 headers={"Cookie": "c=" + "x" * 20000})
+        assert st == 200 and body == HTML
+        _, (r,) = _one(s, "/t/ck")
+        assert r["last"] and r["len"] == len(HTML), r
+        assert "req-headers" not in r["keys"] and "uri" in r["keys"], r
+        st, h, body, _ = raw_get(s.listen_port, "/t/hd")
+        assert st == 200 and body == HTML and h["x-h99"] == "v" * 200
+        time.sleep(0.6)
+        assert res_streams(s.agents[0], "/t/hd") == []
+        g = group_stat(s)
+        assert g["tap_sent"] == 1 and g["tap_dropped"] == 1, g
     finally:
         be.close()
 
@@ -1136,6 +1194,22 @@ def test_tap_empty_bodies(stack):
         assert not ec["trunc"]
         assert s.agents[0].stats()["aborts"] == 0
         assert group_stat(s)["agents"][0]["conns"][0]["streams"] == 0
+    finally:
+        be.close()
+
+
+def test_tap_window_zero(stack):
+    """xngin_res_body_max 0 taps headers only: the NOTIFY announces the
+    body, which ends at once LAST|TRUNCATED with no bytes"""
+    be, s = _tap(stack, {"/t/z": {"headers": {"Content-Type": "text/html"},
+                                  "body": HTML}},
+                 extra="xngin_res_body_max 0;")
+    try:
+        assert raw_get(s.listen_port, "/t/z")[2] == HTML
+        _, (r,) = _one(s, "/t/z")
+        assert r["has_body"] and r["last"] and r["trunc"], r
+        assert r["len"] == 0 and r["body_len"] == len(HTML), r
+        assert group_stat(s)["tap_trunc"] == 1
     finally:
         be.close()
 
@@ -1307,14 +1381,14 @@ def test_tap_max_streams_one(stack):
     src = HTML * 20
     be, s = _tap(stack, {"/t/p": {"headers": {"Content-Type": "text/html"},
                                   "body": src, "chunk": 256,
-                                  "pace": 0.1}},
+                                  "pace": 0.3}},
                  group_extra="max_streams 1;")
     out = {}
     t = threading.Thread(target=lambda: out.update(
         r=raw_get(s.listen_port, "/t/p", timeout=10)))
     t.start()
     try:
-        time.sleep(0.2)                 # /t/p is mid-body now
+        time.sleep(0.5)                 # /t/p is mid-body now (~1.8 s)
         assert s.request("/")[0] == 200     # inspected (fail close)
         t.join()
         assert out["r"][0] == 200 and out["r"][2] == src
@@ -1405,6 +1479,36 @@ def test_tap_early_mutating_verdict_changes_nothing(stack, verdict):
         g = group_stat(s)
         assert g["tap_sent"] == 1 and g["tap_trunc"] == 0, g
         assert g["agents"][0]["conns"][0]["streams"] == 0, g
+        assert "signal" not in s.error_log()
+    finally:
+        be.close()
+
+
+def test_tap_agent_abort_stops_copy(stack):
+    """an agent ABORT on an open tap ends it like a verdict: no more
+    BODY, no LAST, no ABORT back, the slot is freed, the conn stays and
+    the client gets the whole response"""
+    src = _big_html()
+    rules = dict(ALLOW, res_rules=[{"match": {"uri_contains": "/t/ab"},
+                                    "behavior": {"early": True,
+                                                 "abort": True}}])
+    be, s = _tap(stack, {"/t/ab": {"headers": {"Content-Type": "text/html"},
+                                   "body": src, "chunk": 8192,
+                                   "pace": 0.03}},
+                 extra="xngin_res_body_max 1m;", agents_rules=[rules])
+    try:
+        st, _, body, _ = raw_get(s.listen_port, "/t/ab", timeout=10)
+        assert st == 200 and body == src
+        time.sleep(0.7)
+        stats = s.agents[0].stats()
+        (r,) = res_streams(s.agents[0], "/t/ab")
+        assert not r["last"] and not r["aborted"], r
+        assert stats["aborts"] == 0 and stats["conns"] == 1, stats
+        assert stats["body_bytes"] < 64 * 1024, stats["body_bytes"]
+        g = group_stat(s)
+        assert g["tap_sent"] == 1 and g["tap_trunc"] == 0, g
+        assert g["agents"][0]["conns"][0]["streams"] == 0, g
+        assert s.request("/")[0] == 200
         assert "signal" not in s.error_log()
     finally:
         be.close()
@@ -1596,7 +1700,7 @@ def test_tap_skips_conn_without_room(stack):
             r["last"] for r in x["res_streams"]) == 4)
         assert len(res_streams(s.agents[1], "/t/p")) == 4
         time.sleep(0.7)
-        assert s.agents[0].stats().get("res_notifies", 0) == 0
+        assert s.agents[0].stats()["res_notifies"] == 0
         g = group_stat(s)
         assert g["tap_sent"] == 4 and g["tap_dropped"] == 0, g
         # request inspection still uses the max-streams 1 agent
@@ -1623,8 +1727,8 @@ def test_tap_needs_async_and_body_caps(stack):
         wait_stats(s.agents[2], lambda x: sum(
             r["last"] for r in x["res_streams"]) == 3)
         time.sleep(0.7)
-        assert s.agents[0].stats().get("res_notifies", 0) == 0
-        assert s.agents[1].stats().get("res_notifies", 0) == 0
+        assert s.agents[0].stats()["res_notifies"] == 0
+        assert s.agents[1].stats()["res_notifies"] == 0
         assert len(res_streams(s.agents[2], "/t/p")) == 3
         assert group_stat(s)["tap_dropped"] == 0
     finally:
@@ -1647,7 +1751,7 @@ def test_tap_needs_async_and_body_caps(stack):
     try:
         assert raw_get(s.listen_port, "/t/p")[0] == 200
         time.sleep(0.7)
-        assert s.agents[0].stats().get("res_notifies", 0) == 0
+        assert s.agents[0].stats()["res_notifies"] == 0
         g = group_stat(s)
         assert g["tap_sent"] == 0 and g["tap_dropped"] == 1, g
     finally:
@@ -1701,7 +1805,7 @@ def test_tap_queue_limit_scales_with_window(stack):
     enough that its half mark does not cut them first"""
     src = _b64(3 * MIB)
     rules = dict(ALLOW, res_rules=[{"match": {"uri_contains": "/t/stall"},
-                                    "behavior": {"stall_ms": 6000}}],
+                                    "behavior": {"stall_ms": 9000}}],
                  rcvbuf=4096)
     ct = {"Content-Type": "text/html"}
     be, s = _tap(stack, {"/t/stall": {"headers": ct, "body": HTML},
@@ -1717,7 +1821,7 @@ def test_tap_queue_limit_scales_with_window(stack):
         for _ in range(n):
             st, _, body, _ = raw_get(s.listen_port, "/t/big", timeout=15)
             assert st == 200 and body == src
-        assert time.time() - t0 < 4.5   # all queued inside the stall
+        assert time.time() - t0 < 7.0   # all queued inside the stall
         g = group_stat(s)
         sent = g["tap_sent"] - 1
         assert sent >= 8, g
@@ -1736,17 +1840,21 @@ def test_tap_queue_limit_scales_with_window(stack):
         be.close()
 
 
-def _inspected_under_load(s, path, secs):
-    """24 clients pull `path` while one client sends request-inspected
-    requests in a row: (statuses, inspected count, median latency s)"""
+def _inspected_under_load(s, path, secs, size):
+    """24 clients pull `path` (`size` bytes) while one client sends
+    request-inspected requests in a row: (statuses, inspected count,
+    median latency s, failed pulls)"""
     stop = time.time() + secs
+    bad = []
 
     def pull():
         while time.time() < stop:
             try:
-                raw_get(s.listen_port, path, timeout=10)
-            except OSError:
-                pass
+                st, _, body, _ = raw_get(s.listen_port, path, timeout=10)
+                if st != 200 or len(body) != size:
+                    bad.append((st, len(body)))
+            except OSError as e:
+                bad.append(repr(e))
     th = [threading.Thread(target=pull) for _ in range(24)]
     for t in th:
         t.start()
@@ -1759,7 +1867,7 @@ def _inspected_under_load(s, path, secs):
     for t in th:
         t.join()
     lat.sort()
-    return sts, len(lat), lat[len(lat) // 2]
+    return sts, len(lat), lat[len(lat) // 2], bad
 
 
 @pytest.mark.parametrize("groups", ["shared", "separate"])
@@ -1783,8 +1891,12 @@ def test_tap_load_leaves_request_inspection_alone(stack, groups):
                               + loc % ("tap", rg, "async", be.port)
                               + "location = /status { xngin_status; }\n")
                   ).start()
-        off, n_off, lat_off = _inspected_under_load(s, "/off/", 5)
-        tap, n_tap, lat_tap = _inspected_under_load(s, "/tap/", 5)
+        off, n_off, lat_off, bad = _inspected_under_load(s, "/off/", 5,
+                                                         len(big))
+        assert bad == [], bad[:5]
+        tap, n_tap, lat_tap, bad = _inspected_under_load(s, "/tap/", 5,
+                                                         len(big))
+        assert bad == [], bad[:5]
         g = group_stat(s, "req" if groups == "shared" else "resp")
         assert g["tap_sent"] > 0, g
         bad_off = n_off - off.get(200, 0)
@@ -2224,7 +2336,7 @@ def test_tap_only_group_uses_every_stream(stack, ms, hold):
     src = HTML * 20
     be = Backend({"/r/p": {"headers": ct, "body": HTML},
                   "/r/slow": {"headers": ct, "body": src, "chunk": 256,
-                              "pace": 0.1}})
+                              "pace": 0.25}})
     try:
         s = stack(agents_rules=[ALLOW, dict(ALLOW, max_streams=ms)],
                   extra_groups={"taps": [1]}, loc_blocks=(
@@ -2243,7 +2355,7 @@ def test_tap_only_group_uses_every_stream(stack, ms, hold):
         t = threading.Thread(target=lambda: out.update(
             r=raw_get(s.listen_port, "/r/slow", timeout=10)))
         t.start()
-        time.sleep(0.3)                 # /r/slow is mid-body now
+        time.sleep(0.5)                 # /r/slow is mid-body now (~1.5 s)
         assert raw_get(s.listen_port, "/r/p")[2] == HTML
         t.join()
         assert out["r"][2] == src

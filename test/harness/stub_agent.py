@@ -479,6 +479,11 @@ class Conn:
         behavior = rule.get("behavior", {})
         if behavior.get("delay_ms"):
             await asyncio.sleep(behavior["delay_ms"] / 1000)
+        if behavior.get("abort"):
+            # ABORT instead of a verdict (counted with verdicts, as in
+            # decide)
+            stats.verdicts += 1
+            return xnap.enc_frame(xnap.FT_ABORT, 0, sid, 0, b"")
         stats.verdicts += 1
         payload = build_verdict(verdict)
         return (xnap.enc_frame(xnap.FT_VERDICT, xnap.FL_FIN, sid, 0,
