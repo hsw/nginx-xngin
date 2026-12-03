@@ -857,15 +857,19 @@ ngx_http_xngin_request_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
 
         if (ctx->body_seen > lcf->body_max) {
             ctx->body_track = 0;
-            ctx->body_stream = 0;
             ctx->body_capped = 1;
 
             /* tear down the verdict wait now — the request is being
-               finalized out from under the normal resume path */
+               finalized out from under the normal resume path.  An
+               async step is DONE but its stream still owes the LAST
+               it will never get: ABORT it as well */
             if (ctx->timer && ctx->timer->timer_set) {
                 ngx_del_timer(ctx->timer);
             }
-            if (ctx->conn && ctx->state == XNAP_ST_SENT) {
+            if (ctx->conn
+                && (ctx->state == XNAP_ST_SENT
+                    || (ctx->async && ctx->body_stream)))
+            {
                 ngx_http_xngin_conn_t *conn = ctx->conn;
                 ngx_http_xngin_stream_del(conn, ctx->stream_id);
                 ctx->conn = NULL;
@@ -873,6 +877,7 @@ ngx_http_xngin_request_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
                                        ctx->stream_id, ctx->frame_id++,
                                        NULL, 0);
             }
+            ctx->body_stream = 0;
             ctx->state = XNAP_ST_DONE;
             ctx->status = NGX_HTTP_REQUEST_ENTITY_TOO_LARGE;
             ctx->own_resp = 1;
@@ -1185,7 +1190,10 @@ ngx_http_xngin_ctx_abort(ngx_http_xngin_ctx_t *ctx)
            is being torn down */
         ctx->state = XNAP_ST_ABORTED;
         ngx_http_xngin_stream_del(conn, ctx->stream_id);
-        if (st == XNAP_ST_SENT) {
+        /* an async step is DONE right after dispatch, but while
+           body_stream its stream still owes BODY LAST: the content
+           phase discarded the body or the client left mid-upload */
+        if (st == XNAP_ST_SENT || (ctx->async && ctx->body_stream)) {
             ngx_http_xngin_conn_send(conn, XNAP_FRAME_ABORT,
                                      0, ctx->stream_id, ctx->frame_id++,
                                      NULL, 0);

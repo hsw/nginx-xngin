@@ -198,6 +198,11 @@
   instead of only under eviction pressure
 
 ### Fixed
+- `xngin_mode async` with `xngin_body_inspect on` no longer leaves the
+  agent stream open when no BODY `LAST` follows the NOTIFY: a body the
+  content handler discards (static files), a client that leaves
+  mid-upload, or a chunked body past `xngin_body_max` under
+  `xngin_body_uninspectable deny` (413) now ends the stream with ABORT
 - SDK `decode_body`/`DecodeBody` match their doc: trailing bytes
   after a zlib or raw `deflate` stream (Rust, Go) or a `br` stream
   (Rust) are undecodable; a valid zlib `deflate` body over the cap is
