@@ -2,8 +2,8 @@
 # AWS-LC lane: build nginx + ngx_http_xngin_module against AWS-LC and run
 # the integration suite against that build.
 #
-#   test/awslc/build.sh            # latest AWS-LC v1.x tag, build + test
-#   AWSLC_TAG=v1.62.0 ./build.sh   # pinned tag
+#   test/awslc/build.sh            # latest AWS-LC release tag, build + test
+#   AWSLC_TAG=v5.15.0 ./build.sh   # pinned tag (CI pins one in ci.yml)
 #   RUN_TESTS=0 ./build.sh         # build only; prints env exports
 #   QUIC=0 ./build.sh              # drop --with-http_v3_module
 #
@@ -23,7 +23,7 @@ CMAKE="${CMAKE:-cmake}"
 
 mkdir -p "$WORK"
 
-# --- 1. resolve + fetch AWS-LC (only vN.N.N tags; FIPS tags are
+# --- 1. resolve the AWS-LC tag (only vN.N.N tags; FIPS tags are
 #        AWS-LC-FIPS-* and are filtered out by the glob + regex)
 if [ "$AWSLC_TAG" = latest ]; then
     AWSLC_TAG=$(git ls-remote --tags https://github.com/aws/aws-lc.git \
@@ -44,15 +44,20 @@ if [ "$floor" != "v1.58.0" ]; then
 fi
 echo "== AWS-LC $AWSLC_TAG"
 
-if [ ! -d "$WORK/aws-lc-$AWSLC_TAG" ]; then
-    curl -fsSL \
-        "https://github.com/aws/aws-lc/archive/refs/tags/$AWSLC_TAG.tar.gz" \
-        | tar -xz -C "$WORK"
-    mv "$WORK/aws-lc-${AWSLC_TAG#v}" "$WORK/aws-lc-$AWSLC_TAG"
-fi
-
-# --- 2. build + install AWS-LC
-if [ ! -f "$WORK/awslc-install/lib/libssl.a" ]; then
+# --- 2. fetch, build + install AWS-LC, unless an install of the same
+#        tag is already there (CI restores awslc-install from its cache).
+#        The tag is stamped into the install dir so a reused $WORK with
+#        another AWSLC_TAG rebuilds instead of testing the old library.
+STAMP="$WORK/awslc-install/.awslc-tag"
+if [ ! -f "$WORK/awslc-install/lib/libssl.a" ] \
+   || [ "$(cat "$STAMP" 2>/dev/null)" != "$AWSLC_TAG" ]; then
+    rm -rf "$WORK/awslc-install" "$WORK/aws-lc-build"
+    if [ ! -d "$WORK/aws-lc-$AWSLC_TAG" ]; then
+        curl -fsSL \
+            "https://github.com/aws/aws-lc/archive/refs/tags/$AWSLC_TAG.tar.gz" \
+            | tar -xz -C "$WORK"
+        mv "$WORK/aws-lc-${AWSLC_TAG#v}" "$WORK/aws-lc-$AWSLC_TAG"
+    fi
     GEN_ARGS=()
     if command -v ninja >/dev/null; then GEN_ARGS=(-G Ninja); fi
     "$CMAKE" -S "$WORK/aws-lc-$AWSLC_TAG" -B "$WORK/aws-lc-build" \
@@ -62,6 +67,7 @@ if [ ! -f "$WORK/awslc-install/lib/libssl.a" ]; then
         -DCMAKE_INSTALL_PREFIX="$WORK/awslc-install"
     "$CMAKE" --build "$WORK/aws-lc-build" --target install \
         -j"$(sysctl -n hw.ncpu 2>/dev/null || nproc)"
+    echo "$AWSLC_TAG" > "$STAMP"
 fi
 
 # --- 3. fresh nginx tree — never reuse an OpenSSL-configured tree:
@@ -103,7 +109,18 @@ make install
 
 NGINX_BIN="$WORK/install/sbin/nginx"
 MODULE_SO="$WORK/nginx-$NGINX_VER/objs/ngx_http_xngin_module.so"
-"$NGINX_BIN" -V
+# fail if the build fell back to another TLS library (a stray system
+# OpenSSL on the include/library path) or lost HTTP/3
+vout=$("$NGINX_BIN" -V 2>&1)
+printf '%s\n' "$vout"
+if ! grep -q '^built with .*AWS-LC' <<<"$vout"; then
+    echo "nginx is not built with AWS-LC" >&2
+    exit 1
+fi
+if [ "$QUIC" = 1 ] && ! grep -q -- '--with-http_v3_module' <<<"$vout"; then
+    echo "nginx is built without http_v3_module (QUIC=1)" >&2
+    exit 1
+fi
 
 if [ "$RUN_TESTS" = 1 ]; then
     exec env XNGIN_NGINX_BIN="$NGINX_BIN" XNGIN_MODULE_SO="$MODULE_SO" \

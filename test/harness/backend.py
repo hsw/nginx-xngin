@@ -7,6 +7,7 @@ Single-threaded is fine — tests are sequential.
 
 import json
 import sys
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
@@ -138,4 +139,7 @@ class H(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) > 2:
+        # test-only startup delay: bind late, as a slow start would
+        time.sleep(float(sys.argv[2]))
     ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
