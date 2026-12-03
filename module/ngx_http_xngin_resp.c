@@ -96,7 +96,9 @@ ngx_http_xngin_early_hints_filter(ngx_http_request_t *r)
  * builds (they overwrite the top pointers) and lands above
  * copy_filter in dynamic builds (in_file bufs never materialize).
  * As an HTTP_FILTER module ordered before ngx_http_copy_filter_module
- * we sit directly below it — file-backed bodies arrive as memory.
+ * we sit directly below it, so copy_filter reads file-backed bodies into
+ * memory when a filter asks (hold sets filter_need_in_memory).  A tap
+ * does not ask: with sendfile it still sees file bufs.
  */
 
 static ngx_int_t

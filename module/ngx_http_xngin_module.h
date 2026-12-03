@@ -311,8 +311,9 @@ struct ngx_http_xngin_group_s {
                                              high-water mark */
     ngx_uint_t               tap_sent;    /* async response taps opened */
     ngx_uint_t               tap_trunc;   /* ... ended LAST|TRUNCATED: cut
-                                             at res_body_max or at
-                                             XNAP_TAP_DEADLINE */
+                                             at res_body_max, at
+                                             XNAP_TAP_DEADLINE or at the
+                                             first file-backed buf */
     ngx_uint_t               tap_dropped; /* ... shed, never opened: no
                                              conn with caps and room, or
                                              NOTIFY encode failure */
