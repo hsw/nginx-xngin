@@ -40,49 +40,51 @@ func (e *DecodeError) Error() string {
 	return "xngin: undecodable body: " + e.Why
 }
 
-func readCapped(r io.Reader, cap int64) ([]byte, error) {
+// readCapped returns the first cap bytes r yields, truncated when it
+// yields more.
+func readCapped(r io.Reader, cap int64) ([]byte, bool, error) {
 	limit := cap
 	if limit < math.MaxInt64 { // cap+1 would wrap
 		limit++
 	}
 	out, err := io.ReadAll(io.LimitReader(r, limit))
-	// past the cap is OverCap even if the same read also failed
+	// past the cap is truncated even if the same read also failed;
+	// DecodeBody may pass a negative cap
 	if int64(len(out)) > cap {
-		return nil, &DecodeError{OverCap: true, Cap: cap}
+		return out[:max(cap, 0)], true, nil
 	}
 	if err != nil {
-		return nil, &DecodeError{Why: err.Error()}
+		return nil, false, &DecodeError{Why: err.Error()}
 	}
-	return out, nil
+	return out, false, nil
 }
 
 // whole returns out decoded from src: bytes past the end of the
-// compressed stream make it undecodable.
-func whole(out []byte, src *bytes.Reader) ([]byte, error) {
-	if src.Len() != 0 {
-		return nil, &DecodeError{
+// compressed stream make it undecodable. A truncated decoding stopped
+// before the stream's end: nothing to check.
+func whole(out []byte, truncated bool, src *bytes.Reader) ([]byte, bool,
+	error) {
+	if !truncated && src.Len() != 0 {
+		return nil, false, &DecodeError{
 			Why: "trailing bytes after the compressed stream"}
 	}
-	return out, nil
+	return out, truncated, nil
 }
 
 // inflate decodes a "deflate" body: zlib first, raw deflate (RFC 1951)
 // when the zlib reading is undecodable. flate reads a bytes.Reader one
 // byte at a time, so src.Len() is what follows the stream.
-func inflate(wire []byte, cap int64) ([]byte, error) {
+func inflate(wire []byte, cap int64) ([]byte, bool, error) {
 	src := bytes.NewReader(wire)
 	// FDICT: a preset dictionary the client doesn't have; zlib.NewReader
 	// takes one with DICTID 1 (an empty dictionary). Not zlib: try raw.
 	fdict := len(wire) > 1 && wire[1]&0x20 != 0
 	if !fdict {
 		if r, err := zlib.NewReader(src); err == nil {
-			out, err := readCapped(r, cap)
+			out, truncated, err := readCapped(r, cap)
 			r.Close()
 			if err == nil {
-				return whole(out, src)
-			}
-			if e, ok := err.(*DecodeError); ok && e.OverCap {
-				return nil, err
+				return whole(out, truncated, src)
 			}
 		}
 	}
@@ -90,11 +92,11 @@ func inflate(wire []byte, cap int64) ([]byte, error) {
 	src.Reset(wire)
 	fr := flate.NewReader(src)
 	defer fr.Close()
-	out, err := readCapped(fr, cap)
+	out, truncated, err := readCapped(fr, cap)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return whole(out, src)
+	return whole(out, truncated, src)
 }
 
 // gzipMembers reads the members of a gzip body one after another.
@@ -147,11 +149,12 @@ func asciiLower(s string) string {
 }
 
 // DecodeBody decodes wire per a single Content-Encoding token, bounding
-// the decoded output at cap bytes. An empty token or "identity" passes
-// the bytes through unchanged. Anything that doesn't decode exactly —
-// unknown token, stacked values, corrupt, truncated, or trailing bytes
-// — is a *DecodeError. An empty wire with a supported coding decodes
-// to an empty body (HEAD, 204, 304).
+// the decoded output at cap bytes: past the cap is a *DecodeError with
+// OverCap set. An empty token or "identity" passes the bytes through
+// unchanged. Anything that doesn't decode exactly — unknown token,
+// stacked values, corrupt, truncated, or trailing bytes — is a
+// *DecodeError. An empty wire with a supported coding decodes to an
+// empty body (HEAD, 204, 304).
 //
 // A gzip body is a series of members: every member is decoded, like the
 // client's decoder. A gzip FNAME or FCOMMENT field of 512 bytes or
@@ -160,9 +163,42 @@ func asciiLower(s string) string {
 // FDICT is not zlib (no preset dictionaries). A zstd frame needing a
 // window over 8 MB is undecodable (RFC 9659).
 func DecodeBody(enc string, wire []byte, cap int64) ([]byte, error) {
+	out, truncated, err := decodePrefix(enc, wire, cap)
+	return wholeBody(out, truncated, err, cap)
+}
+
+// wholeBody is DecodeBody's view of a prefix: past the cap is OverCap.
+func wholeBody(out []byte, truncated bool, err error, cap int64) ([]byte,
+	error) {
+	if err != nil {
+		return nil, err
+	}
+	if truncated {
+		return nil, &DecodeError{OverCap: true, Cap: cap}
+	}
+	return out, nil
+}
+
+// DecodePrefix is DecodeBody for a body that may decode past cap: the
+// first cap decoded bytes and truncated set instead of an OverCap
+// error, which it never returns. Decoding stops at the cap, so
+// corruption or trailing bytes after that point may go unseen; only
+// corruption detected before the cap is a *DecodeError, as in
+// DecodeBody. A body of at most cap decoded bytes, an empty one, and an
+// "identity" or empty-token one (passed through whole, whatever its
+// size) come back with truncated false. A cap below 0 is taken as 0.
+func DecodePrefix(enc string, wire []byte, cap int64) (body []byte,
+	truncated bool, err error) {
+	return decodePrefix(enc, wire, max(cap, 0))
+}
+
+// decodePrefix is DecodePrefix without the cap clamp: DecodeBody keeps
+// reporting a negative cap as OverCap.
+func decodePrefix(enc string, wire []byte, cap int64) (body []byte,
+	truncated bool, err error) {
 	enc = strings.TrimSpace(enc)
 	if strings.Contains(enc, ",") {
-		return nil, &DecodeError{Why: "stacked content-encoding"}
+		return nil, false, &DecodeError{Why: "stacked content-encoding"}
 	}
 	src := bytes.NewReader(wire)
 	token := asciiLower(enc)
@@ -170,7 +206,7 @@ func DecodeBody(enc string, wire []byte, cap int64) ([]byte, error) {
 		switch token {
 		case "gzip", "x-gzip", "deflate", "br", "zstd":
 			// HEAD, 204, 304 and empty upstream bodies keep the header
-			return []byte{}, nil
+			return []byte{}, false, nil
 		}
 	}
 	switch token {
@@ -187,14 +223,15 @@ func DecodeBody(enc string, wire []byte, cap int64) ([]byte, error) {
 		r, err := zstd.NewReader(src, zstd.WithDecoderMaxWindow(8<<20),
 			zstd.WithDecoderConcurrency(1))
 		if err != nil {
-			return nil, &DecodeError{Why: err.Error()}
+			return nil, false, &DecodeError{Why: err.Error()}
 		}
 		defer r.Close()
 		return readCapped(r.IOReadCloser(), cap)
 	case "identity", "":
-		return append([]byte(nil), wire...), nil
+		return append([]byte(nil), wire...), false, nil
 	default:
-		return nil, &DecodeError{Why: "unsupported content-encoding: " + enc}
+		return nil, false, &DecodeError{
+			Why: "unsupported content-encoding: " + enc}
 	}
 }
 
@@ -205,13 +242,28 @@ func DecodeBody(enc string, wire []byte, cap int64) ([]byte, error) {
 // Exactly one header value carrying one token is decodable; anything
 // else is a *DecodeError.
 func (r *Request) DecodedBody(cap int64) ([]byte, error) {
+	out, truncated, err := r.decodedPrefix(cap)
+	return wholeBody(out, truncated, err, cap)
+}
+
+// DecodedPrefix is DecodedBody as DecodePrefix: the first cap decoded
+// bytes and truncated set for a body that decodes past cap. A cap below
+// 0 is taken as 0.
+func (r *Request) DecodedPrefix(cap int64) (body []byte, truncated bool,
+	err error) {
+	return r.decodedPrefix(max(cap, 0))
+}
+
+// decodedPrefix is DecodedPrefix without the cap clamp, for DecodedBody.
+func (r *Request) decodedPrefix(cap int64) (body []byte, truncated bool,
+	err error) {
 	vals := r.Header["content-encoding"]
 	switch len(vals) {
 	case 0:
-		return append([]byte(nil), r.Body...), nil
+		return append([]byte(nil), r.Body...), false, nil
 	case 1:
-		return DecodeBody(vals[0], r.Body, cap)
+		return decodePrefix(vals[0], r.Body, cap)
 	default:
-		return nil, &DecodeError{Why: "duplicated content-encoding"}
+		return nil, false, &DecodeError{Why: "duplicated content-encoding"}
 	}
 }
