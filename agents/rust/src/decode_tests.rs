@@ -515,7 +515,8 @@ fn br_feeds(wire: &[u8]) -> Vec<(String, Result<Vec<u8>, DecodeError>)> {
     let mut v = vec![("whole".into(), decode_body(Some("br"), wire, CAP))];
     for max_in in [7, 3, 1] {
         v.push((format!("{max_in} byte slices"),
-                crate::decode::unbrotli_sliced(wire, CAP, max_in)));
+                crate::decode::whole_body(
+                    crate::decode::unbrotli_sliced(wire, CAP, max_in), CAP)));
     }
     v
 }

@@ -40,51 +40,67 @@ impl fmt::Display for DecodeError {
 
 impl std::error::Error for DecodeError {}
 
-fn read_capped<R: Read>(r: R, cap: usize) -> Result<Vec<u8>, DecodeError> {
+/// Decoded bytes, at most the cap, and whether the decoded body goes
+/// past the cap (truncated).
+type Prefix = (Vec<u8>, bool);
+
+/// The first `cap` bytes `r` yields, truncated when it yields more.
+fn read_capped<R: Read>(r: R, cap: usize) -> Result<Prefix, DecodeError> {
     let mut out = Vec::new();
     let n = r
         .take((cap as u64).saturating_add(1))
         .read_to_end(&mut out)
         .map_err(|e| DecodeError::Undecodable(e.to_string()))?;
     if n > cap {
-        return Err(DecodeError::OverCap { cap });
+        out.truncate(cap);
+        return Ok((out, true));
     }
-    Ok(out)
+    Ok((out, false))
 }
 
-/// `out` decoded from the first `used` bytes of `wire`: bytes past the
-/// end of the compressed stream make it undecodable.
-fn whole(out: Vec<u8>, used: u64, wire: &[u8]) -> Result<Vec<u8>, DecodeError> {
-    if used != wire.len() as u64 {
+/// `dec` decoded from the first `used` bytes of `wire`: bytes past the
+/// end of the compressed stream make it undecodable. A truncated
+/// decoding stopped before the stream's end: nothing to check.
+fn whole(dec: Prefix, used: u64, wire: &[u8]) -> Result<Prefix, DecodeError> {
+    if !dec.1 && used != wire.len() as u64 {
         return Err(DecodeError::Undecodable(
             "trailing bytes after the compressed stream".into(),
         ));
     }
-    Ok(out)
+    Ok(dec)
 }
 
-fn inflate(wire: &[u8], cap: usize) -> Result<Vec<u8>, DecodeError> {
-    let mut d = flate2::read::ZlibDecoder::new(wire);
-    match read_capped(&mut d, cap) {
-        Ok(out) => whole(out, d.total_in(), wire),
-        // not a zlib stream: raw deflate
-        Err(DecodeError::Undecodable(_)) => {
-            let mut d = flate2::read::DeflateDecoder::new(wire);
-            let out = read_capped(&mut d, cap)?;
-            whole(out, d.total_in(), wire)
-        }
-        Err(e) => Err(e),
+/// `decode_body`'s view of a prefix: past the cap is `OverCap`.
+pub(crate) fn whole_body(dec: Result<Prefix, DecodeError>, cap: usize)
+    -> Result<Vec<u8>, DecodeError>
+{
+    match dec? {
+        (_, true) => Err(DecodeError::OverCap { cap }),
+        (out, false) => Ok(out),
     }
 }
 
-fn unbrotli(wire: &[u8], cap: usize) -> Result<Vec<u8>, DecodeError> {
+fn inflate(wire: &[u8], cap: usize) -> Result<Prefix, DecodeError> {
+    let mut d = flate2::read::ZlibDecoder::new(wire);
+    match read_capped(&mut d, cap) {
+        Ok(dec) => whole(dec, d.total_in(), wire),
+        // not a zlib stream: raw deflate
+        Err(_) => {
+            let mut d = flate2::read::DeflateDecoder::new(wire);
+            let dec = read_capped(&mut d, cap)?;
+            whole(dec, d.total_in(), wire)
+        }
+    }
+}
+
+fn unbrotli(wire: &[u8], cap: usize) -> Result<Prefix, DecodeError> {
     // the decoder takes under 4 GiB of input per call
     unbrotli_sliced(wire, cap, 1 << 31)
 }
 
 /// [`unbrotli`] feeding the decoder at most `max_in` bytes per call.
 pub(crate) fn unbrotli_sliced(wire: &[u8], cap: usize, max_in: usize)
-    -> Result<Vec<u8>, DecodeError>
+    -> Result<Prefix, DecodeError>
 {
     use brotli::{BrotliDecompressStream, BrotliResult, BrotliState, HeapAlloc};
     // new_strict: RFC 7932 windows only (`brotli::Decompressor` also
@@ -113,13 +129,16 @@ pub(crate) fn unbrotli_sliced(wire: &[u8], cap: usize, max_in: usize)
             &mut st,
         );
         rest = &rest[in_off..];
-        if out_off > cap - out.len() {
-            return Err(DecodeError::OverCap { cap });
+        let room = cap - out.len();
+        if out_off > room {
+            out.extend_from_slice(&buf[..room]);
+            return Ok((out, true));
         }
         out.extend_from_slice(&buf[..out_off]);
         match r {
             BrotliResult::ResultSuccess => {
-                return whole(out, (wire.len() - rest.len()) as u64, wire);
+                let used = (wire.len() - rest.len()) as u64;
+                return whole((out, false), used, wire);
             }
             BrotliResult::NeedsMoreOutput => {}
             BrotliResult::NeedsMoreInput if !rest.is_empty() => {}
@@ -134,7 +153,8 @@ pub(crate) fn unbrotli_sliced(wire: &[u8], cap: usize, max_in: usize)
 }
 
 /// Decode `wire` per a single `Content-Encoding` token, bounding the
-/// decoded output at `cap` bytes. `None` (no such header) and `identity`
+/// decoded output at `cap` bytes: past the cap is
+/// [`DecodeError::OverCap`]. `None` (no such header) and `identity`
 /// pass the bytes through unchanged. Anything that doesn't decode
 /// exactly — unknown token, stacked values, corrupt, truncated, or
 /// trailing bytes — is [`DecodeError::Undecodable`]. An empty `wire`
@@ -148,8 +168,23 @@ pub(crate) fn unbrotli_sliced(wire: &[u8], cap: usize, max_in: usize)
 pub fn decode_body(enc: Option<&str>, wire: &[u8], cap: usize)
     -> Result<Vec<u8>, DecodeError>
 {
+    whole_body(decode_prefix(enc, wire, cap), cap)
+}
+
+/// [`decode_body`] for a body that may decode past `cap`: returns
+/// `(prefix, truncated)`, the first `cap` decoded bytes and `true`
+/// instead of [`DecodeError::OverCap`], which this never returns.
+/// Decoding stops at the cap, so corruption or trailing bytes after
+/// that point may go unseen; only corruption detected before the cap is
+/// [`DecodeError::Undecodable`], as in [`decode_body`]. A body of at
+/// most `cap` decoded bytes, an empty one, and a `None` or `identity`
+/// one (passed through whole, whatever its size) come back with
+/// `false`.
+pub fn decode_prefix(enc: Option<&str>, wire: &[u8], cap: usize)
+    -> Result<(Vec<u8>, bool), DecodeError>
+{
     let enc = match enc {
-        None => return Ok(wire.to_vec()),
+        None => return Ok((wire.to_vec(), false)),
         Some(e) => e.trim(),
     };
 
@@ -160,7 +195,7 @@ pub fn decode_body(enc: Option<&str>, wire: &[u8], cap: usize)
 
     match enc.to_ascii_lowercase().as_str() {
         // HEAD, 204, 304 and empty upstream bodies keep the header
-        "gzip" | "x-gzip" | "deflate" | "br" | "zstd" if wire.is_empty() => Ok(Vec::new()),
+        "gzip" | "x-gzip" | "deflate" | "br" | "zstd" if wire.is_empty() => Ok((Vec::new(), false)),
         "gzip" | "x-gzip" => {
             read_capped(flate2::read::MultiGzDecoder::new(wire), cap)
         }
@@ -173,7 +208,7 @@ pub fn decode_body(enc: Option<&str>, wire: &[u8], cap: usize)
             d.window_log_max(23).map_err(undec)?;
             read_capped(d, cap)
         }
-        "identity" | "" => Ok(wire.to_vec()),
+        "identity" | "" => Ok((wire.to_vec(), false)),
         other => Err(DecodeError::Undecodable(format!(
             "unsupported content-encoding: {other}"))),
     }
@@ -187,9 +222,18 @@ impl Request {
     /// Exactly one header value carrying one token is decodable;
     /// anything else is [`DecodeError::Undecodable`].
     pub fn decoded_body(&self, cap: usize) -> Result<Vec<u8>, DecodeError> {
+        whole_body(self.decoded_prefix(cap), cap)
+    }
+
+    /// [`decoded_body`](Self::decoded_body) as [`decode_prefix`]:
+    /// `(prefix, truncated)`, the first `cap` decoded bytes and `true`
+    /// for a body that decodes past `cap`.
+    pub fn decoded_prefix(&self, cap: usize)
+        -> Result<(Vec<u8>, bool), DecodeError>
+    {
         match self.headers.get("content-encoding").map(Vec::as_slice) {
-            None | Some([]) => Ok(self.body.clone()),
-            Some([enc]) => decode_body(Some(enc), &self.body, cap),
+            None | Some([]) => Ok((self.body.clone(), false)),
+            Some([enc]) => decode_prefix(Some(enc), &self.body, cap),
             Some(_) => Err(DecodeError::Undecodable(
                 "duplicated content-encoding".into())),
         }
