@@ -12,9 +12,16 @@ regex = "1"
 async-trait = "0.1"
 tokio-rustls = "0.26"
 rustls-pemfile = "2"
-flate2 = "1"
-brotli = "7"
-zstd = "0.13"
+# zlib-rs: rejects back-references before the output start, like C
+# zlib (miniz_oxide, the default backend, zero-fills them). flate2
+# prefers it over miniz_oxide when both are enabled.
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs", "runtime_detection"] }
+brotli = "9"
+# no default features: "legacy" decodes pre-1.0 frames, which the zstd
+# content coding (RFC 8878) is not. Features unify: a crate enabling
+# zstd's "legacy", or a build linking the system libzstd (zstd-sys
+# "pkg-config" feature, ZSTD_SYS_USE_PKG_CONFIG=1), brings them back.
+zstd = { version = "0.13", default-features = false }
 
 [dev-dependencies]
 serde_json = "1"
