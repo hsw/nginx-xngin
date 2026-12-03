@@ -133,3 +133,39 @@ jobs:
         with:
           name: asan-logs
           path: ${{ env.ASAN_LOG_DIR }}
+
+  # Same suite against nginx + module built with AWS-LC (static) via
+  # test/awslc/build.sh, including --with-http_v3_module: AWS-LC has
+  # the QUIC TLS API. The runner's curl has no HTTP/3, so the h3 tests
+  # skip themselves (stacklib.HAVE_CURL_H3).
+  # AWSLC_TAG is pinned for reproducible runs; to bump it, change the
+  # tag here (the cache key follows). The script's default, used
+  # locally, is the latest AWS-LC release tag.
+  integration-awslc:
+    runs-on: ubuntu-latest
+    env:
+      AWSLC_TAG: v5.15.0
+      NGINX_VER: 1.31.8
+      XNGIN_AWSLC_WORK: ${{ github.workspace }}/awslc-work
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with: { python-version: '3.12' }
+      # Go: AWS-LC codegen on a cache miss, and the suite builds the
+      # Go example agents
+      - uses: actions/setup-go@v6
+        with: { go-version: '1.22', cache: false }
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libpcre2-dev zlib1g-dev cmake ninja-build
+      # No restore-keys: build.sh reuses any install it finds, so a
+      # partial match would test a different AWS-LC tag.
+      - uses: actions/cache@v6
+        with:
+          path: ${{ env.XNGIN_AWSLC_WORK }}/awslc-install
+          key: awslc-${{ runner.os }}-${{ runner.arch }}-${{ env.AWSLC_TAG }}
+      - run: pip install pytest brotli
+      - name: build nginx + module against AWS-LC, run integration tests
+        env:
+          PYTEST_ADDOPTS: -rfExX
+        run: test/awslc/build.sh

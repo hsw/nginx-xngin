@@ -2,8 +2,8 @@
 # AWS-LC lane: build nginx + ngx_http_xngin_module against AWS-LC and run
 # the integration suite against that build.
 #
-#   test/awslc/build.sh            # latest AWS-LC v1.x tag, build + test
-#   AWSLC_TAG=v1.62.0 ./build.sh   # pinned tag
+#   test/awslc/build.sh            # latest AWS-LC release tag, build + test
+#   AWSLC_TAG=v5.15.0 ./build.sh   # pinned tag (CI pins one in ci.yml)
 #   RUN_TESTS=0 ./build.sh         # build only; prints env exports
 #   QUIC=0 ./build.sh              # drop --with-http_v3_module
 #
