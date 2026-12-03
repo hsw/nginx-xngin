@@ -450,6 +450,10 @@ struct ngx_http_xngin_ctx_s {
     unsigned                  tap_done:1;    /* tap sent LAST (or gave up) */
     unsigned                  tap_only:1;    /* planted for a tap: no
                                                 request step decided */
+    unsigned                  tap_pending:1; /* NOTIFY in tap_pkt, not
+                                                queued yet (tap_open) */
+    ngx_uint_t                tap_status;    /* status it was encoded
+                                                with */
     size_t                    tap_len;       /* bytes copied to the agent */
     ngx_xnap_pkt_t           *tap_pkt;       /* BODY frame being filled
                                                 across body-filter calls

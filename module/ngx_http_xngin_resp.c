@@ -21,6 +21,10 @@ static ngx_http_output_body_filter_pt   ngx_http_xngin_next_body;
 static ngx_uint_t                       ngx_http_xngin_store_warned;
 static ngx_uint_t                       ngx_http_xngin_slice_warned;
 
+/* offset of the status varint in an http-response NOTIFY payload */
+#define XNAP_RESP_STATUS_OFF                                              \
+    (1 + sizeof("http-response") - 1 + 1 + sizeof("status") - 1 + 1)
+
 /* resolves NULL when the running nginx lacks --with-http_slice_module */
 extern ngx_module_t ngx_http_slice_filter_module __attribute__((weak));
 
@@ -39,6 +43,10 @@ static ngx_http_xngin_ctx_t *ngx_http_xngin_tap_start(ngx_http_request_t *r,
 static void ngx_http_xngin_tap_body(ngx_http_request_t *r,
                    ngx_http_xngin_ctx_t *rctx, ngx_chain_t *in);
 static void ngx_http_xngin_tap_drop(ngx_http_xngin_ctx_t *rctx);
+static void ngx_http_xngin_tap_open(ngx_http_request_t *r,
+    ngx_http_xngin_ctx_t *ctx, ngx_int_t rc);
+static ngx_int_t ngx_http_xngin_tap_pend(ngx_http_xngin_ctx_t *rctx,
+    ngx_xnap_pkt_t *pkt, size_t len);
 static void ngx_http_xngin_tap_finish(ngx_http_xngin_ctx_t *rctx,
                    ngx_uint_t send_abort);
 static ngx_int_t ngx_http_xngin_tap_commit(ngx_http_xngin_ctx_t *rctx,
@@ -1221,7 +1229,13 @@ ngx_http_xngin_header_filter(ngx_http_request_t *r)
 
     ngx_http_xngin_res_hdr_apply(r, ctx);
 
-    return ngx_http_xngin_next_header(r);
+    rc = ngx_http_xngin_next_header(r);
+
+    if (ctx->resp_ctx && ctx->resp_ctx->tap_pending) {
+        ngx_http_xngin_tap_open(r, ctx, rc);
+    }
+
+    return rc;
 }
 
 
@@ -1348,8 +1362,94 @@ ngx_http_xngin_tap_start(ngx_http_request_t *r,
         return ctx;
     }
 
-    g->tap_sent++;
+    /* the NOTIFY waits in tap_pkt for tap_open */
     return ctx;
+}
+
+
+/*
+ * Runs once the header filters below ours are done (`rc`: theirs).
+ * The status they left is the one the client gets: it goes into the
+ * pending NOTIFY, which is queued now.  A header that did not go out
+ * (a special response follows, or a filter finalized the request and
+ * dropped our ctx) is not tapped here; the response that replaces it
+ * passes the header filter again.
+ */
+static void
+ngx_http_xngin_tap_open(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
+    ngx_int_t rc)
+{
+    ngx_http_xngin_ctx_t   *rctx = ctx->resp_ctx;
+    ngx_http_xngin_conn_t  *conn = rctx->conn;
+    ngx_xnap_pkt_t         *pkt = rctx->tap_pkt;
+    ngx_xnap_wbuf_t         wb;
+    ngx_uint_t              st = r->headers_out.status;
+    uint32_t                flags;
+
+    rctx->tap_pending = 0;
+    rctx->tap_pkt = NULL;
+
+    if (rc == NGX_ERROR || rc > NGX_OK
+        || ngx_http_get_module_ctx(r, ngx_http_xngin_module) != ctx
+        || ngx_xnap_varint_len(st) != ngx_xnap_varint_len(rctx->tap_status))
+    {
+        goto drop;
+    }
+
+    if (conn->down || conn->pc.connection == NULL) {
+        conn->agent->group->tap_dropped++;
+        goto drop;
+    }
+
+    ngx_xnap_wbuf_init_fixed(&wb, pkt->data + XNAP_PKT_HEADROOM
+                                  + XNAP_RESP_STATUS_OFF,
+                             pkt->data + XNAP_PKT_HEADROOM + rctx->tap_fill);
+    ngx_xnap_wbuf_varint(&wb, st);
+
+    flags = XNAP_FL_NOTIFY_ASYNC
+            | (rctx->body_stream ? XNAP_FL_NOTIFY_HAS_BODY : 0);
+
+    ngx_http_xngin_stream_add(conn, rctx->stream_id, rctx);
+
+    /* commit frees the pkt itself on error */
+    if (ngx_http_xngin_conn_pkt_commit(conn, pkt,
+                                       XNAP_FRAME_NOTIFY | XNAP_FRAME_TAP,
+                                       flags, rctx->stream_id,
+                                       rctx->frame_id++, rctx->tap_fill)
+        != NGX_OK)
+    {
+        ngx_http_xngin_stream_del(conn, rctx->stream_id);
+        conn->agent->group->tap_dropped++;
+        pkt = NULL;
+        goto drop;
+    }
+
+    conn->agent->group->tap_sent++;
+    ngx_http_xngin_conn_post(conn);
+
+    rctx->state = XNAP_ST_SENT;
+    rctx->sent_at = ngx_http_xngin_t0();
+    rctx->tap_fill = 0;
+
+    if (!rctx->body_stream) {
+        /* no body: the NOTIFY is everything */
+        ngx_http_xngin_tap_finish(rctx, 0);
+    } else {
+        ngx_add_timer(rctx->timer, XNAP_TAP_DEADLINE);
+    }
+
+    return;
+
+drop:
+
+    if (pkt) {
+        ngx_free(pkt);
+    }
+
+    rctx->conn = NULL;
+    rctx->tap_done = 1;
+    rctx->state = XNAP_ST_DONE;
+    ctx->resp_ctx = NULL;
 }
 
 
@@ -2160,6 +2260,20 @@ ngx_http_xngin_resp_notify_bound(ngx_http_request_t *r)
 }
 
 
+/* keep a tap's encoded NOTIFY for tap_open */
+static ngx_int_t
+ngx_http_xngin_tap_pend(ngx_http_xngin_ctx_t *rctx, ngx_xnap_pkt_t *pkt,
+    size_t len)
+{
+    rctx->tap_pkt = pkt;
+    rctx->tap_fill = len;
+    rctx->tap_status = rctx->r->headers_out.status;
+    rctx->tap_pending = 1;
+
+    return NGX_OK;
+}
+
+
 static ngx_int_t
 ngx_http_xngin_resp_dispatch(ngx_http_xngin_ctx_t *rctx)
 {
@@ -2242,6 +2356,10 @@ ngx_http_xngin_resp_dispatch(ngx_http_xngin_ctx_t *rctx)
                                          rctx->frame_id,
                                          wb.pos - buf) == NGX_OK)
         {
+            if (rctx->tap) {
+                return ngx_http_xngin_tap_pend(rctx, pkt, wb.pos - buf);
+            }
+
             ngx_http_xngin_stream_add(conn, rctx->stream_id, rctx);
 
             rc = ngx_http_xngin_conn_pkt_commit(conn, pkt,
@@ -2288,6 +2406,16 @@ ngx_http_xngin_resp_dispatch(ngx_http_xngin_ctx_t *rctx)
             }
         }
 
+        if (rctx->tap) {
+            buf = ngx_http_xngin_conn_pkt_reserve(conn, wb.pos - wb.start,
+                                                  &pkt);
+            if (buf == NULL) {
+                return NGX_ERROR;
+            }
+            ngx_memcpy(buf, wb.start, wb.pos - wb.start);
+            return ngx_http_xngin_tap_pend(rctx, pkt, wb.pos - wb.start);
+        }
+
         ngx_http_xngin_stream_add(conn, rctx->stream_id, rctx);
 
         if (ngx_http_xngin_conn_queue(conn, XNAP_FRAME_NOTIFY | ftap, flags,
@@ -2324,15 +2452,8 @@ ngx_http_xngin_resp_dispatch(ngx_http_xngin_ctx_t *rctx)
     rctx->sent_at = ngx_http_xngin_t0();
 
     /* for streamed bodies the verdict wait starts when the LAST frame
-       goes out (resp_collect arms the timer there); a tap never waits */
-    if (rctx->tap) {
-        if (!rctx->body_stream) {
-            /* no body: the NOTIFY is everything */
-            ngx_http_xngin_tap_finish(rctx, 0);
-        } else {
-            ngx_add_timer(rctx->timer, XNAP_TAP_DEADLINE);
-        }
-    } else if (!rctx->body_stream) {
+       goes out (resp_collect arms the timer there) */
+    if (!rctx->body_stream) {
         ngx_add_timer(rctx->timer, lcf->timeout);
     }
 

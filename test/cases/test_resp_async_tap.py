@@ -1015,12 +1015,14 @@ def test_tap_local_range_response_claims_no_length(stack, tmp_path):
     assert len(rs) == 3, rs
     win, whole, plain = rs
     for r, src in ((win, HTML[:10]), (whole, HTML)):
+        assert r["status"] == 206, r
         assert r["last"] and not r["trunc"] and not r["aborted"], r
         assert r["len"] == len(src), r
         assert r["sha"] == hashlib.sha256(src).hexdigest()
         assert r["body_len"] is None, r
         assert r["content_length"] is None, r
         assert "content-length" not in r["headers"], r
+    assert plain["status"] == 200, plain
     assert plain["len"] == plain["body_len"] == len(HTML), plain
     assert plain["content_length"] == len(HTML), plain
     g = group_stat(s)
@@ -1722,3 +1724,34 @@ def test_tap_skips_sliced_responses(stack, tmp_path):
     g = group_stat(s)
     assert g["tap_sent"] == 1 and g["tap_dropped"] == 0, g
     assert s.error_log().count("sliced responses bypass") == 1
+
+
+@pytest.mark.parametrize("ep", ["", "error_page 416 /e416.html;"])
+def test_tap_status_set_below_the_tap(stack, tmp_path, ep):
+    """an unsatisfiable Range on a static file: nginx's range filter,
+    which runs after the tap's header filter, turns the 200 into a 416
+    answer — the agent sees one stream with status 416 and the page the
+    client gets (nginx's or the error_page one), no stream for the 200
+    and no ABORT"""
+    d = tmp_path / "www"
+    d.mkdir()
+    (d / "f.html").write_bytes(b"F" * 100)
+    (d / "e416.html").write_bytes(b"CUSTOM416")
+    s = stack(agents_rules=[ALLOW], loc_blocks=(
+        f"location = /e416.html {{ root {d}; xngin_group waf; "
+        "xngin_response async; }\n"
+        f"location /f {{ root {d}; xngin_group waf; "
+        f"xngin_response async; {ep} }}\n"
+        "location = /status { xngin_status; }\n")).start()
+    st, _, body, _ = raw_get(s.listen_port, "/f.html",
+                             headers={"Range": "bytes=500-600"})
+    assert st == 416
+    assert (body == b"CUSTOM416") if ep else (b"416" in body)
+    _, rs = _one(s, "/f.html")
+    (r,) = res_streams(s.agents[0])
+    assert r["status"] == 416 and r["last"] and not r["aborted"], r
+    assert r["len"] == len(body), r
+    assert r["sha"] == hashlib.sha256(body).hexdigest(), r
+    assert s.agents[0].stats()["aborts"] == 0
+    g = group_stat(s)
+    assert g["tap_sent"] == 1 and g["tap_dropped"] == 0, g
