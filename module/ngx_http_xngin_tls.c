@@ -279,8 +279,6 @@ ngx_http_xngin_h2fp_defer(ngx_connection_t *c, SSL *ssl)
     }
 #endif
 
-    h->h2fp_defer = 1;
-
     rbio = SSL_get_rbio(ssl);
     if (rbio == NULL) {
         return;
@@ -305,6 +303,10 @@ ngx_http_xngin_h2fp_defer(ngx_connection_t *c, SSL *ssl)
 
     BIO_set_callback_arg(rbio, (char *) c);
     BIO_set_callback_ex(rbio, ngx_http_xngin_rbio_cb);
+
+    /* set only once armed: if the rbio could not take the callback,
+       the next outbound message of the first call tries again */
+    h->h2fp_defer = 1;
 }
 
 
@@ -340,7 +342,7 @@ ngx_http_xngin_rbio_cb(BIO *b, int oper, const char *argp, size_t len,
         return ret;
     }
 
-    n = recv(c->fd, (char *) &ch, 1, MSG_PEEK|MSG_DONTWAIT);
+    n = recv(c->fd, (char *) &ch, 1, MSG_PEEK);
 
     if (n == 0) {
         return ret;

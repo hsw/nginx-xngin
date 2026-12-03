@@ -3090,6 +3090,8 @@ def test_tls_inspect_without_h2(stack):
 def _nginx_worker_pid(s):
     with open(os.path.join(s.root, "nginx.pid")) as f:
         master = f.read().strip()
+    if not os.path.isfile(f"/proc/{master}/stat"):
+        pytest.skip("needs /proc/<pid>/stat to find the nginx worker")
     pids = []
     for pid in os.listdir("/proc"):
         if not pid.isdigit():
