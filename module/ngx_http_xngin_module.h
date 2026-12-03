@@ -104,6 +104,23 @@
 #define XNAP_RESOVER_PASS 0
 #define XNAP_RESOVER_FAIL 1
 
+/* xngin_response off|on|async: async = tap (copy a prefix to the agent
+   while the response streams on, never hold) */
+#define XNAP_RESP_OFF   0
+#define XNAP_RESP_ON    1
+#define XNAP_RESP_ASYNC 2
+
+/* a new tap is admitted only while the conn's send queue is at most
+   max(XNAP_TAP_QUEUE_MIN, XNAP_TAP_QUEUE_WINDOWS * res_body_max): a
+   slow agent sheds taps instead of growing a backlog.  Checked once
+   per tap; open taps may pass it by one window each */
+#define XNAP_TAP_QUEUE_MIN      (4 * 1024 * 1024)
+#define XNAP_TAP_QUEUE_WINDOWS  8
+
+/* a tap still open after this long (ms; a slow client paces it) is
+   ended with LAST|TRUNCATED, freeing its stream slot */
+#define XNAP_TAP_DEADLINE   10000
+
 extern ngx_module_t ngx_http_xngin_module;
 
 /* ---------- codec ---------- */
@@ -273,6 +290,13 @@ struct ngx_http_xngin_group_s {
                                              (0 = 4*max_frame*max_streams) */
     ngx_uint_t               shed;        /* async notifies dropped at the
                                              high-water mark */
+    ngx_uint_t               tap_sent;    /* async response taps opened */
+    ngx_uint_t               tap_trunc;   /* ... ended LAST|TRUNCATED: cut
+                                             at res_body_max or at
+                                             XNAP_TAP_DEADLINE */
+    ngx_uint_t               tap_dropped; /* ... shed, never opened: no
+                                             conn with caps and room, or
+                                             NOTIFY encode failure */
 
     ngx_http_complex_value_t *balance_cv; /* hash pick expr (NULL: least-
                                              loaded pick) */
@@ -407,6 +431,14 @@ struct ngx_http_xngin_ctx_s {
     unsigned                  resp_counted:1;/* hold's r->main->count ref */
     unsigned                  own_resp:1;    /* module generated this
                                                 response — never inspect */
+    unsigned                  tap:1;         /* resp ctx is an async tap */
+    unsigned                  tap_done:1;    /* tap sent LAST (or gave up) */
+    size_t                    tap_len;       /* bytes copied to the agent */
+    ngx_xnap_pkt_t           *tap_pkt;       /* BODY frame being filled
+                                                across body-filter calls
+                                                (malloc'd, not queued) */
+    size_t                    tap_fill;      /* ... payload bytes in it */
+    size_t                    tap_pcap;      /* ... its payload capacity */
     ngx_http_xngin_ctx_t     *parent;        /* req ctx, when is_resp */
     ngx_http_xngin_ctx_t     *resp_ctx;      /* resp ctx, when !is_resp */
     ngx_chain_t              *resp_held;
@@ -494,7 +526,9 @@ typedef struct {
     ngx_uint_t                body_uninspect;  /* XNAP_BODYUNSPEC_* */
     ngx_flag_t                body_replace;
     ngx_flag_t                upload_drain;
-    ngx_flag_t                response;
+    ngx_uint_t                response;      /* XNAP_RESP_* */
+    ngx_array_t              *res_types_keys;
+    ngx_hash_t                res_types;     /* async tap types */
     size_t                    res_body_max;
     ngx_uint_t                res_oversize;  /* XNAP_RESOVER_* */
     ngx_http_complex_value_t *cache_key;   /* engine-side cache key tpl */
@@ -528,7 +562,7 @@ ngx_http_xngin_conn_t *ngx_http_xngin_conn_pick(ngx_http_xngin_group_t *g);
 ngx_http_xngin_conn_t *ngx_http_xngin_conn_pick_caps(
                 ngx_http_xngin_group_t *g, uint32_t caps);
 ngx_http_xngin_conn_t *ngx_http_xngin_pick(ngx_http_xngin_group_t *g,
-                uint32_t caps, ngx_http_request_t *r);
+                uint32_t caps, ngx_http_request_t *r, size_t tap_qmax);
 /* headroom reserved in every pkt for the frame-length varint + frame
    header fields (flen varint ≤9, type 1, flags 4, sid varint ≤9,
    fid varint ≤9) */
@@ -564,6 +598,13 @@ void        ngx_http_xngin_group_materialize(ngx_http_xngin_group_t *g,
 /* total borrowed pkts queued across all conns — request cleanup skips
    the whole materialize sweep when this is 0 (the common case) */
 extern ngx_atomic_uint_t  ngx_http_xngin_borrowed_pkts;
+
+/* BODY payload per frame: max_frame less slack for the frame header */
+static ngx_inline size_t
+ngx_http_xngin_chunk_max(ngx_http_xngin_conn_t *c)
+{
+    return (c->max_frame > 64) ? c->max_frame - 32 : c->max_frame;
+}
 
 /* encode-in-place: reserve `cap` payload bytes in a fresh pkt; the
    returned pkt's data[] starts XNAP_PKT_HEADROOM before the write ptr.
@@ -726,6 +767,7 @@ ngx_int_t   ngx_http_xngin_status_handler(ngx_http_request_t *r);
 
 extern ngx_str_t ngx_http_xngin_uri_arg_sep;
 void ngx_http_xngin_resume(ngx_http_request_t *r, ngx_int_t status);
+ngx_uint_t  ngx_http_xngin_redirected_own_resp(ngx_http_request_t *r);
 
 /* wall-clock µs for agent-RTT measurement (cached time quantizes) */
 static ngx_inline int64_t

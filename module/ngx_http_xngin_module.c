@@ -89,6 +89,23 @@ static ngx_int_t ngx_http_xngin_var_agent(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, uintptr_t data);
 
 
+static ngx_conf_enum_t  ngx_http_xngin_response_modes[] = {
+    { ngx_string("off"),   XNAP_RESP_OFF },
+    { ngx_string("on"),    XNAP_RESP_ON },
+    { ngx_string("async"), XNAP_RESP_ASYNC },
+    { ngx_null_string, 0 }
+};
+
+
+/* types xngin_response async taps */
+static ngx_str_t  ngx_http_xngin_tap_default_types[] = {
+    ngx_string("text/html"),
+    ngx_string("text/plain"),
+    ngx_string("application/json"),
+    ngx_null_string
+};
+
+
 static ngx_command_t ngx_http_xngin_commands[] = {
 
     { ngx_string("xngin_agent_group"),
@@ -197,11 +214,11 @@ static ngx_command_t ngx_http_xngin_commands[] = {
       NULL },
 
     { ngx_string("xngin_response"),
-      NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_FLAG,
-      ngx_conf_set_flag_slot,
+      NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_TAKE1,
+      ngx_conf_set_enum_slot,
       NGX_HTTP_LOC_CONF_OFFSET,
       offsetof(ngx_http_xngin_loc_conf_t, response),
-      NULL },
+      &ngx_http_xngin_response_modes },
 
     { ngx_string("xngin_res_body_max"),
       NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_TAKE1,
@@ -473,7 +490,7 @@ ngx_http_xngin_create_loc_conf(ngx_conf_t *cf)
     lcf->body_uninspect = NGX_CONF_UNSET_UINT;
     lcf->body_replace = NGX_CONF_UNSET;
     lcf->upload_drain = NGX_CONF_UNSET;
-    lcf->response = NGX_CONF_UNSET;
+    lcf->response = NGX_CONF_UNSET_UINT;
     lcf->res_body_max = NGX_CONF_UNSET_SIZE;
     lcf->res_oversize = NGX_CONF_UNSET_UINT;
     lcf->cache_key = NGX_CONF_UNSET_PTR;
@@ -508,7 +525,16 @@ ngx_http_xngin_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
                               XNAP_BODYUNSPEC_DENY);
     ngx_conf_merge_value(conf->body_replace, prev->body_replace, 1);
     ngx_conf_merge_value(conf->upload_drain, prev->upload_drain, 1);
-    ngx_conf_merge_value(conf->response, prev->response, 0);
+    ngx_conf_merge_uint_value(conf->response, prev->response,
+                              XNAP_RESP_OFF);
+
+    if (ngx_http_merge_types(cf, &conf->res_types_keys, &conf->res_types,
+                             &prev->res_types_keys, &prev->res_types,
+                             ngx_http_xngin_tap_default_types)
+        != NGX_CONF_OK)
+    {
+        return NGX_CONF_ERROR;
+    }
     ngx_conf_merge_size_value(conf->res_body_max, prev->res_body_max,
                               64 * 1024);
     ngx_conf_merge_uint_value(conf->res_oversize, prev->res_oversize,
@@ -523,8 +549,9 @@ ngx_http_xngin_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
     ngx_conf_merge_str_value(conf->response_group_name,
                              prev->response_group_name, "");
 
-    /* resolve group names → group pointers */
-    if (conf->enable && conf->steps) {
+    /* resolve group names → group pointers (a response-only tap
+       names its group with xngin_group too) */
+    if ((conf->enable || conf->response != XNAP_RESP_OFF) && conf->steps) {
         ngx_http_xngin_step_t   *st = conf->steps->elts;
         ngx_http_xngin_group_t  *g = NULL;
         ngx_uint_t               s;
@@ -1629,6 +1656,33 @@ ngx_http_xngin_req_cleanup(void *data)
 }
 
 
+/* an internal redirect clears the module ctx, but the cleanups of
+   earlier ctxs survive: did one of this request's (not a subrequest's)
+   answer it itself (ban, deny, 413)?  Then the page is that answer */
+ngx_uint_t
+ngx_http_xngin_redirected_own_resp(ngx_http_request_t *r)
+{
+    ngx_http_cleanup_t   *cln;
+    ngx_http_xngin_ctx_t *c;
+
+    if (!r->internal) {
+        return 0;
+    }
+
+    for (cln = r->cleanup; cln; cln = cln->next) {
+        if (cln->handler != ngx_http_xngin_req_cleanup) {
+            continue;
+        }
+        c = cln->data;
+        if (c && c->r == r && c->own_resp) {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+
 /* verdict response mutations that must survive an internal redirect:
    ngx_http_internal_redirect() zeroes r->ctx, so a hop after the
    verdict (try_files, error_page) loses the agent's res-hdr ops and
@@ -1754,6 +1808,23 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
 
     lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
 
+    /* upstream must never see the client's Range while response
+       inspection is on: a 206 window would be inspected alone and
+       windows still reassemble client-side.  The headers_in.range slot
+       survives the elt removal, so nginx's range filter still answers
+       the client.  Before the request-inspection checks (response-only
+       taps, xngin_internal off hops); main request only */
+    if (lcf->response && r->headers_in.range && r == r->main) {
+        ngx_str_t         range = ngx_string("range");
+        ngx_table_elt_t  *saved = r->headers_in.range;
+
+        ngx_http_xngin_hdr_unset(r, &range);
+        /* the swapped-out elt keeps its bytes in the dead zone past
+           nelts; nothing pushes onto headers_in again, so repointing
+           the slot at it stays valid for the whole request */
+        r->headers_in.range = saved;
+    }
+
     if (!lcf->enable || lcf->steps == NULL || lcf->steps->nelts == 0) {
         return NGX_DECLINED;
     }
@@ -1779,23 +1850,6 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
         return NGX_DECLINED;
     }
 
-    /* upstream must never see the client's Range while response
-       inspection is on: a 206 window would be inspected alone and
-       content split across allowed windows still reassembles client-
-       side.  The headers_in.range slot survives the elt removal —
-       nginx's own range filter restores the client-facing 206/416
-       semantics on release. */
-    if (lcf->response && r->headers_in.range) {
-        ngx_str_t         range = ngx_string("range");
-        ngx_table_elt_t  *saved = r->headers_in.range;
-
-        ngx_http_xngin_hdr_unset(r, &range);
-        /* the swapped-out elt keeps its bytes in the dead zone past
-           nelts; nothing pushes onto headers_in again, so repointing
-           the slot at it stays valid for the whole request */
-        r->headers_in.range = saved;
-    }
-
     ctx = ngx_http_get_module_ctx(r, ngx_http_xngin_module);
 
     /* resumed after verdict/timeout: return stored rc — a resolved
@@ -1818,6 +1872,16 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
                                     &r->connection->addr_text,
                                     lcf->groups))
     {
+        /* the 403 page is the module's own answer: never tapped */
+        if (ctx == NULL && lcf->response != XNAP_RESP_OFF) {
+            ctx = ngx_http_xngin_ctx_new(r);
+            if (ctx == NULL) {
+                return NGX_HTTP_INTERNAL_SERVER_ERROR;
+            }
+        }
+        if (ctx) {
+            ctx->own_resp = 1;
+        }
         if (ngx_http_discard_request_body(r) != NGX_OK) {
             return NGX_HTTP_INTERNAL_SERVER_ERROR;
         }
