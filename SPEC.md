@@ -338,16 +338,16 @@ only — subrequest output (SSI includes, addition-module bodies, `mirror`
 subrequests) passes to the client uninspected, and the agent sees the
 pre-SSI template. Whether subrequests are inspected at the *request*
 (access) phase is governed by `xngin_internal` (default on). BODY frames
-always carry the response's **wire bytes** — exactly the bytes the
-client receives, byte for byte (under nginx `gzip on`, the body before
-that compression). When `Content-Encoding` applies, the
-agent therefore receives the *compressed* body and the `content-encoding`
-header is what describes it: `headers` always carries the
-Content-Encoding present when the xngin filter captures the response
-(from the upstream, `gzip_static` or the content handler) — every value,
-in order — regardless of `xngin_header_include`/`xngin_header_exclude`.
-One added later by `add_header` or a filter that runs after xngin's is
-not seen. The
+carry the response body as the xngin filter captures it, undecoded: for
+a body from the upstream, `gzip_static` or the content handler these are
+the **wire bytes** the client receives. When that body has a
+`Content-Encoding`, the agent receives the *compressed* body, and
+`headers` always carries that Content-Encoding — every value, in order —
+regardless of `xngin_header_include`/`xngin_header_exclude`. Encoding
+applied after the capture is not seen: under nginx `gzip on` the agent
+gets the body before that compression (and no `content-encoding`), and a
+`Content-Encoding` added by `add_header` or another filter that runs
+after xngin's is not sent. The
 engine never decodes: it cannot tell a decodable encoding from an
 undecodable one, so no Content-Encoding value — `gzip`, `br`, `zstd`,
 stacked values, a duplicated header, or garbage — triggers any engine
