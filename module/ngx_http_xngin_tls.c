@@ -84,6 +84,9 @@ typedef struct {
    Slot 0 can never be handed out dynamically, so it cannot collide. */
 static void ngx_http_xngin_msg_cb(int write_p, int version,
     int content_type, const void *buf, size_t len, SSL *ssl, void *arg);
+static void ngx_http_xngin_h2fp_defer(ngx_connection_t *c, SSL *ssl);
+static long ngx_http_xngin_rbio_cb(BIO *b, int oper, const char *argp,
+    size_t len, int argi, long argl, int ret, size_t *processed);
 static int  ngx_http_xngin_ch_cb(SSL *s, int *al, void *arg);
 #if (NGX_XNGIN_TLS_ARG)
 static int  ngx_http_xngin_ssl_servername(ngx_ssl_conn_t *s, int *ad,
@@ -140,7 +143,8 @@ ngx_http_xngin_hello_new(ngx_connection_t *c, SSL *s)
 /* raw ClientHello capture: msg_callback sees full handshake messages
    (4-byte header included) before the state machine consumes them.
    The client's Finished is the earliest point where nginx has already
-   assigned c->ssl->handler — swap it there to install the h2 recv tee */
+   assigned c->ssl->handler (the server flight arms a read deferral
+   that guarantees it) — swap it there to install the h2 recv tee */
 static void
 ngx_http_xngin_msg_cb(int write_p, int version, int content_type,
     const void *buf, size_t len, SSL *ssl, void *arg)
@@ -149,7 +153,15 @@ ngx_http_xngin_msg_cb(int write_p, int version, int content_type,
     ngx_connection_t       *c;
     ngx_http_xngin_hello_t *h;
 
-    if (write_p || content_type != SSL3_RT_HANDSHAKE || len == 0) {
+    if (content_type != SSL3_RT_HANDSHAKE || len == 0) {
+        return;
+    }
+
+    if (write_p) {
+        c = ngx_ssl_get_connection(ssl);
+        if (c != NULL) {
+            ngx_http_xngin_h2fp_defer(c, ssl);
+        }
         return;
     }
 
@@ -217,6 +229,137 @@ ngx_http_xngin_msg_cb(int write_p, int version, int content_type,
     ngx_memcpy(h->ch_raw.data, buf, len);
     h->ch_raw.len = len;
     h->rec_ver = (uint16_t) version;
+}
+
+
+/* nginx assigns c->ssl->handler only when the first ngx_ssl_handshake()
+   call returns NGX_AGAIN.  If the client's Finished is already in the
+   socket when that call reads again after sending the server flight,
+   the handshake completes inside it, nginx runs
+   ngx_http_ssl_handshake_handler() directly and h2 reads the preface
+   before the Finished hook can install the tee.  Called for each
+   outbound handshake message: arm a one-shot rbio callback that fails
+   the next read of the first call with a retry (unless the peer has
+   already closed), so the Finished is always processed with the
+   handler assigned. */
+static void
+ngx_http_xngin_h2fp_defer(ngx_connection_t *c, SSL *ssl)
+{
+    BIO                    *rbio;
+    unsigned int            alen;
+    const unsigned char    *alpn;
+    ngx_http_xngin_hello_t *h;
+
+    if (c->ssl == NULL || c->ssl->handler != NULL) {
+        return;
+    }
+
+#if (NGX_QUIC)
+    if (c->listening != NULL && c->listening->quic) {
+        return;
+    }
+#endif
+
+    h = ngx_http_xngin_tls_hello(c);
+    if (h == NULL || !h->h2fp || h->h2fp_defer) {
+        return;
+    }
+
+    /* nginx starts h2 on TLS only for ALPN "h2" */
+    SSL_get0_alpn_selected(ssl, &alpn, &alen);
+    if (alen != 2 || alpn[0] != 'h' || alpn[1] != '2') {
+        return;
+    }
+
+#ifdef SSL_READ_EARLY_DATA_SUCCESS
+    /* accepted 0-RTT delivers the preface before the Finished: the tee
+       cannot see it, a deferral would only delay the early data */
+    if (SSL_get_early_data_status(ssl) == SSL_EARLY_DATA_ACCEPTED) {
+        return;
+    }
+#endif
+
+    rbio = SSL_get_rbio(ssl);
+    if (rbio == NULL) {
+        return;
+    }
+
+    /* never displace a callback someone else set on the rbio; AWS-LC
+       has no getter for the callback itself, only for its arg */
+    if (BIO_get_callback_arg(rbio) != NULL) {
+        return;
+    }
+
+#ifndef OPENSSL_IS_AWSLC
+    if (BIO_get_callback_ex(rbio) != NULL) {
+        return;
+    }
+#ifndef OPENSSL_NO_DEPRECATED_3_0
+    if (BIO_get_callback(rbio) != NULL) {
+        return;
+    }
+#endif
+#endif
+
+    BIO_set_callback_arg(rbio, (char *) c);
+    BIO_set_callback_ex(rbio, ngx_http_xngin_rbio_cb);
+
+    /* set only once armed: if the rbio could not take the callback,
+       the next outbound message of the first call tries again */
+    h->h2fp_defer = 1;
+}
+
+
+static long
+ngx_http_xngin_rbio_cb(BIO *b, int oper, const char *argp, size_t len,
+    int argi, long argl, int ret, size_t *processed)
+{
+    u_char             ch;
+    ssize_t            n;
+    ngx_err_t          err;
+    ngx_connection_t  *c;
+
+    if (oper != BIO_CB_READ) {
+        return ret;
+    }
+
+    c = (ngx_connection_t *) BIO_get_callback_arg(b);
+
+    BIO_set_callback_ex(b, NULL);
+    BIO_set_callback_arg(b, NULL);
+
+    /* retry only while still inside the first ngx_ssl_handshake() call */
+    if (c == NULL || c->ssl->handler != NULL || c->ssl->handshaked) {
+        return ret;
+    }
+
+    /* the client's answer to the flight sent in this call arrives after
+       the event that started the call, so the event loop reports it
+       with a new read event.  A FIN or error that was already in the
+       socket before the call brings no new event: let the real read
+       report it, or the connection would wait for the timeout */
+    if (c->read->eof || c->read->pending_eof) {
+        return ret;
+    }
+
+    n = recv(c->fd, (char *) &ch, 1, MSG_PEEK);
+
+    if (n == 0) {
+        return ret;
+    }
+
+    if (n == -1) {
+        err = ngx_socket_errno;
+
+        if (err != NGX_EAGAIN) {
+            return ret;
+        }
+    }
+
+    BIO_clear_retry_flags(b);
+    BIO_set_retry_read(b);
+
+    return -1;
 }
 
 
