@@ -595,21 +595,23 @@ def test_tap_skips_head_204_304(stack):
         be.close()
 
 
-def test_tap_range_not_forwarded_upstream(stack):
-    """a response-only tap (no xngin_enable) still keeps the client's
-    Range away from the upstream server: the tap copies what nginx
-    sends the client, never an upstream window of the client's choice"""
+def test_tap_range_forwarded_upstream(stack):
+    """async leaves the upstream request alone: the client's Range
+    reaches the upstream server, its 206 reaches the client and the tap
+    carries that window"""
     src = HTML * 50
-    be, s = _tap(stack, {"/t/p": {"headers": {"Content-Type": "text/html"},
-                                  "body": src}})
+    be, s = _tap(stack, {"/t/p": {"status": 206, "headers": {
+        "Content-Type": "text/html",
+        "Content-Range": f"bytes 0-9/{len(src)}"}, "body": src[:10]}})
     try:
         st, _, body, _ = raw_get(s.listen_port, "/t/p",
                                  headers={"Range": "bytes=0-9"})
-        assert st in (200, 206), st
-        assert body == (src[:10] if st == 206 else src)
-        assert "range" not in be.req_headers[-1], be.req_headers[-1]
+        assert st == 206 and body == src[:10], (st, body)
+        assert be.req_headers[-1].get("range") == "bytes=0-9", \
+            be.req_headers[-1]
         _, rs = _one(s, "/t/p")
-        assert len(rs) == 1 and rs[0]["len"] == len(body), rs
+        assert len(rs) == 1 and rs[0]["status"] == 206, rs
+        assert rs[0]["len"] == rs[0]["content_length"] == 10, rs
         assert rs[0]["sha"] == hashlib.sha256(body).hexdigest()
     finally:
         be.close()

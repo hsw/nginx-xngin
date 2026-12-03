@@ -1836,13 +1836,15 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
 
     lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
 
-    /* upstream must never see the client's Range while response
-       inspection is on: a 206 window would be inspected alone and
-       windows still reassemble client-side.  The headers_in.range slot
-       survives the elt removal, so nginx's range filter still answers
-       the client.  Before the request-inspection checks (response-only
-       taps, xngin_internal off hops); main request only */
-    if (lcf->response && r->headers_in.range && r == r->main) {
+    /* upstream must never see the client's Range while responses are
+       held: a 206 window would be inspected alone and windows still
+       reassemble client-side.  The headers_in.range slot survives the
+       elt removal, so nginx's range filter still answers the client.
+       Before the request-inspection checks (xngin_internal off hops);
+       main request only.  Async leaves the upstream request alone */
+    if (lcf->response == XNAP_RESP_ON && r->headers_in.range
+        && r == r->main)
+    {
         ngx_str_t         range = ngx_string("range");
         ngx_table_elt_t  *saved = r->headers_in.range;
 

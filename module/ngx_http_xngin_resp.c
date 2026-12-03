@@ -1303,9 +1303,8 @@ ngx_http_xngin_tap_start(ngx_http_request_t *r,
         return ctx;
     }
 
-    /* a 206 from upstream is tapped as the window it is (the client's
-       Range is stripped in the access handler); a Range nginx answers
-       itself is tapped too, with no length claim (resp_dispatch) */
+    /* a 206 from upstream is tapped as the window it is; a Range nginx
+       answers itself is tapped too, with no length claim (resp_dispatch) */
 
     /* no Content-Type never matches a type list (`*` taps it) */
     if (ngx_http_test_content_type(r, &lcf->res_types) == NULL) {
