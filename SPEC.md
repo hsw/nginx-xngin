@@ -338,10 +338,16 @@ only — subrequest output (SSI includes, addition-module bodies, `mirror`
 subrequests) passes to the client uninspected, and the agent sees the
 pre-SSI template. Whether subrequests are inspected at the *request*
 (access) phase is governed by `xngin_internal` (default on). BODY frames
-always carry the response's **wire bytes** — exactly the bytes the
-client receives, byte for byte. When `Content-Encoding` applies, the
-agent therefore receives the *compressed* body and the `content-encoding`
-header (present in `headers` like any other) is what describes it. The
+carry the response body as the xngin filter captures it, undecoded: for
+a body from the upstream, `gzip_static` or the content handler these are
+the **wire bytes** the client receives. When that body has a
+`Content-Encoding`, the agent receives the *compressed* body, and
+`headers` always carries that Content-Encoding — every value, in order —
+regardless of `xngin_header_include`/`xngin_header_exclude`. Encoding
+applied after the capture is not seen: under nginx `gzip on` the agent
+gets the body before that compression (and no `content-encoding`), and a
+`Content-Encoding` added by `add_header` or another filter that runs
+after xngin's is not sent. The
 engine never decodes: it cannot tell a decodable encoding from an
 undecodable one, so no Content-Encoding value — `gzip`, `br`, `zstd`,
 stacked values, a duplicated header, or garbage — triggers any engine
@@ -365,7 +371,7 @@ engine used to enforce:
 | `uri`         | STR     | original request URI                         |
 | `method`      | STR     | original request method                      |
 | `status`      | INT32   | upstream response status                     |
-| `headers`     | KVL     | response headers, lower-cased names          |
+| `headers`     | KVL     | response headers, lower-cased names; filtered by `xngin_header_include`/`xngin_header_exclude` except `content-encoding`, which is always sent when present at capture |
 | `req-headers` | KVL     | request headers (filtered), for correlation  |
 | `ja4`         | STR     | client JA4, when `xngin_tls_inspect` ran     |
 | `vars`        | KVL     | the same `xngin_var` set as the request      |

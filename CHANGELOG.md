@@ -214,6 +214,14 @@
 - Go SDK: `andybalholm/brotli` v1.1.0 → v1.2.7 — a truncated `br`
   body is undecodable instead of its decoded prefix; fixes
   GO-2026-6888
+- The `http-response` NOTIFY always carries `content-encoding` in
+  `headers` (every value, in order), whatever
+  `xngin_header_include`/`xngin_header_exclude` say, when the response
+  has one as the xngin filter captures it (one added later by
+  `add_header` is not seen). A filter that left
+  it out made agents treat the compressed wire bytes as plaintext, so
+  body inspection silently missed what the client would decode.
+  Request-side filtering is unchanged
 - `ja4h-raw` honors `xngin_header_include`/`xngin_header_exclude`:
   excluded header names redact out of the `_b` name list, and a
   location whose `cookie` can't reach the agent emits no `ja4h-raw`
