@@ -262,12 +262,84 @@ def test_hold_mode_response_group_without_xngin_group(stack):
 
 # ---- async changes nothing the client gets -------------------------
 
-def _wire_no_date(port, path):
-    wire, _, _ = raw_exchange(port, (
-        f"GET {path} HTTP/1.1\r\nHost: example.test\r\n"
-        "Connection: close\r\n\r\n").encode())
+def _wire_no_date(port, path, method="GET", headers=None):
+    """the whole response (read to EOF) without its Date header"""
+    wire, eof, _ = raw_exchange(port, (
+        f"{method} {path} HTTP/1.1\r\nHost: example.test\r\n"
+        + "".join(f"{k}: {v}\r\n" for k, v in (headers or {}).items())
+        + "Connection: close\r\n\r\n").encode(), timeout=10)
+    assert eof, (path, wire[-200:])
     return b"\r\n".join(ln for ln in wire.split(b"\r\n")
                         if not ln.lower().startswith(b"date:"))
+
+
+# shape: (location, method, path, request headers)
+WIRE_CASES = {
+    "static": ("s", "GET", "p.html", {}),
+    "static_sendfile": ("sf", "GET", "p.html", {}),
+    "static_head": ("s", "HEAD", "p.html", {}),
+    "range_206": ("s", "GET", "p.html", {"Range": "bytes=0-9"}),
+    "range_416": ("s", "GET", "p.html", {"Range": "bytes=900000-"}),
+    "not_modified_304": ("s", "GET", "p.html", {"If-None-Match": "*"}),
+    "precondition_412": ("s", "GET", "p.html", {"If-Match": '"nope"'}),
+    "upstream_cl": ("u", "GET", "cl", {}),
+    "upstream_gzip": ("u", "GET", "gz", {}),
+    "upstream_chunked": ("u", "GET", "ch", {}),
+    "upstream_close": ("u", "GET", "close", {}),
+    "upstream_head": ("u", "HEAD", "cl", {}),
+    "upstream_206": ("u", "GET", "cl", {"Range": "bytes=5-20"}),
+    "temp_file": ("u", "GET", "big", {}),
+}
+
+
+@pytest.mark.parametrize("case", sorted(WIRE_CASES))
+def test_tap_wire_same_as_off(stack, tmp_path, case):
+    """the client gets the same bytes (status line, headers, body, EOF)
+    from identical locations with xngin_response off and async"""
+    d = tmp_path / "www"
+    d.mkdir()
+    (d / "p.html").write_bytes(HTML * 20)
+    ct = {"Content-Type": "text/html"}
+    big = _b64(1024 * 1024)
+    be = Backend({
+        "/cl": {"headers": ct, "body": HTML * 20},
+        "/gz": {"headers": dict(ct, **{"Content-Encoding": "gzip"}),
+                "body": gzip.compress(HTML * 20)},
+        # one upstream write: the client's chunk sizes follow how nginx
+        # reads the upstream, which must not vary between the two runs
+        "/ch": {"headers": ct, "body": HTML * 20, "mode": "chunked",
+                "chunk": 1 << 20},
+        "/close": {"headers": ct, "body": HTML * 20, "mode": "close"},
+        "/big": {"headers": ct, "body": big, "chunk": 65536}})
+    locs = "".join(
+        f"location /{m}/s/ {{ alias {d}/; sendfile off; "
+        f"types {{ text/html html; }} xngin_group waf; "
+        f"xngin_response {m}; }}\n"
+        f"location /{m}/sf/ {{ alias {d}/; sendfile on; "
+        f"types {{ text/html html; }} xngin_group waf; "
+        f"xngin_response {m}; }}\n"
+        f"location /{m}/u/ {{ xngin_group waf; xngin_response {m}; "
+        "proxy_buffer_size 4k; proxy_buffers 2 4k; "
+        "proxy_busy_buffers_size 4k; "
+        f"proxy_pass http://127.0.0.1:{be.port}/; }}\n"
+        for m in ("off", "async"))
+    loc, method, path, hdrs = WIRE_CASES[case]
+    try:
+        s = stack(agents_rules=[ALLOW], loc_blocks=locs
+                  + "location = /status { xngin_status; }\n").start()
+        off = _wire_no_date(s.listen_port, f"/off/{loc}/{path}", method,
+                            hdrs)
+        tap = _wire_no_date(s.listen_port, f"/async/{loc}/{path}", method,
+                            hdrs)
+        assert off.startswith(b"HTTP/1.1 "), off[:200]
+        assert tap == off, (off[:600], tap[:600])
+        g = group_stat(s)
+        assert g["tap_dropped"] == 0, g
+        # every shape with a body was tapped
+        tapped = method == "GET" and case != "not_modified_304"
+        assert g["tap_sent"] == int(tapped), g
+    finally:
+        be.close()
 
 
 @pytest.mark.parametrize("target", [
