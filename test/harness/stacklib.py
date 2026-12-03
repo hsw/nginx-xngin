@@ -296,8 +296,9 @@ class Stack:
                        for i, r in enumerate(agents_rules)]
         if go_agent:
             self.agents[0].cmd = go_agent
-        # own agent addresses written into the config as is: each must
-        # show up in xngin_status for wait_agents
+        # agent addresses wait_agents expects in xngin_status: the ones
+        # written into the config as is; a TCP agent whose address is
+        # replaced by a server_hosts hostname is not waited for
         self.wait_addrs = set()
         lines = []
         for i, a in enumerate(self.agents):
@@ -593,6 +594,10 @@ class Stack:
                 p.wait(timeout=3)
             except Exception:
                 p.kill()
+                try:
+                    p.wait(timeout=3)   # reap: a zombie still passes _alive()
+                except Exception:
+                    pass
         # agents leave their unix socket files behind; nginx removes the
         # ready socket itself when the master exits, so unlink it only
         # when no master is left to do that (failed or killed start)
