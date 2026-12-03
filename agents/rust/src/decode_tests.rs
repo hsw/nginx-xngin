@@ -507,6 +507,68 @@ fn stacked_codings_undecodable() {
     }
 }
 
+// ---- corrupt brotli streams ----
+
+/// `wire` through `decode_body` (whole input in one decoder call) and
+/// fed in 7, 3 and 1 byte slices.
+fn br_feeds(wire: &[u8]) -> Vec<(String, Result<Vec<u8>, DecodeError>)> {
+    let mut v = vec![("whole".into(), decode_body(Some("br"), wire, CAP))];
+    for max_in in [7, 3, 1] {
+        v.push((format!("{max_in} byte slices"),
+                crate::decode::unbrotli_sliced(wire, CAP, max_in)));
+    }
+    v
+}
+
+fn want_br_undecodable(wire: &[u8], what: &str) {
+    for (feed, r) in br_feeds(wire) {
+        want_undecodable(r, &format!("{what}, {feed}"));
+    }
+}
+
+fn want_br_ok(wire: &[u8], p: &[u8]) {
+    for (feed, r) in br_feeds(wire) {
+        assert_eq!(r.unwrap(), p, "{feed}");
+    }
+}
+
+#[test]
+fn brotli_nonzero_final_padding_undecodable() {
+    // "body": WBITS 22, an uncompressed meta-block, then ISLAST and
+    // ISLASTEMPTY (03) and six zero fill bits
+    let mut wire = b"\x8b\x01\x80body\x03".to_vec();
+    want_br_ok(&wire, b"body");
+    // a set fill bit: RFC 7932 section 9.2 makes the stream invalid
+    // (libbrotli: PADDING_2)
+    wire[7] |= 0x04;
+    want_br_undecodable(&wire, "nonzero padding");
+}
+
+#[test]
+fn brotli_commands_past_the_meta_block_undecodable() {
+    // the 96-byte payload below, brotli crate 9.1.3 encoder, quality 1,
+    // lgwin 22: one meta-block, MLEN 96 (MLEN-1 starts at bit 7 of
+    // byte 0), then an empty last meta-block
+    let p = b"<p>7zz6<p>7.example.com6zz2zz2abc5abc2<p>1host-1row \
+              4.example.com9.example.com5.example.com5row ";
+    let mut wire = vec![
+        0x8b, 0x2f, 0x00, 0x00, 0x80, 0xaa, 0xaa, 0xaa, 0xea, 0xff, 0x74, 0xd5,
+        0xc3, 0xc5, 0x04, 0x40, 0x05, 0x4c, 0xd5, 0xc0, 0x00, 0x14, 0xf4, 0x74,
+        0x57, 0x15, 0x10, 0x00, 0x3b, 0x98, 0x82, 0x08, 0xa8, 0x19, 0x80, 0x2a,
+        0x30, 0x38, 0xe1, 0x2e, 0x57, 0xcf, 0x71, 0x18, 0x60, 0x80, 0x01, 0x62,
+        0xb0, 0x31, 0xe6, 0xd8, 0x22, 0xd5, 0xc5, 0xeb, 0x05, 0x64, 0xbd, 0x2d,
+        0xe9, 0x6e, 0xc3, 0x5f, 0x25, 0xb1, 0x91, 0x01, 0x06, 0xb8, 0x75, 0x49,
+        0xad, 0x0b, 0x17, 0xaf, 0xf1, 0xb1, 0xef, 0x3f, 0xe2, 0xb4, 0x15, 0x4e,
+        0xd2, 0xbd, 0x7e, 0xee, 0xab, 0x90, 0x82, 0x66, 0xda, 0x0a, 0x03,
+    ];
+    assert_eq!(p.len(), 96);
+    want_br_ok(&wire, p);
+    // MLEN 95: the commands write one byte past the meta-block
+    // (libbrotli: BLOCK_LENGTH_2)
+    wire[0] ^= 0x80;
+    want_br_undecodable(&wire, "MLEN one short");
+}
+
 // ---- deflate back-references before the output start ----
 
 #[test]
