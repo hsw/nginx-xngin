@@ -457,6 +457,24 @@ def test_body_inspect(stack):
     assert st == 200
 
 
+def test_request_body_len_uint64(stack):
+    """request body-len is UINT64 whatever its value"""
+    s = stack(agents_rules=[ALLOW],
+              loc_extra="xngin_body_inspect on;").start()
+    st, _, _ = s.request("/post", method="POST", data=b"x" * 10,
+                         headers={"content-type": "text/plain"})
+    assert st == 200
+    end = time.time() + 3
+    while True:
+        stats = s.agents[0].stats()
+        if stats["last_size_types"] or time.time() > end:
+            break
+        time.sleep(0.1)
+    assert stats["last_notify"]["body-len"] == 10
+    assert stats["last_size_types"] == {"body-len": 6}
+    assert stats["size_not_u64"] == 0
+
+
 def _chunked_post(port, path, body):
     """h1 POST over Transfer-Encoding: chunked (no Content-Length)."""
     c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)

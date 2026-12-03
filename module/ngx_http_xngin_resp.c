@@ -2052,17 +2052,6 @@ ngx_http_xngin_resp_collect(ngx_http_request_t *r,
 }
 
 
-/* a size field: UINT32 when it fits, else UINT64 */
-static void
-ngx_http_xngin_kv_size(ngx_xnap_wbuf_t *wb, const char *name, uint64_t v)
-{
-    ngx_xnap_wbuf_kv_name(wb, name);
-    ngx_xnap_wbuf_u8(wb, v > NGX_MAX_UINT32_VALUE ? XNAP_VT_UINT64
-                                                  : XNAP_VT_UINT32);
-    ngx_xnap_wbuf_varint(wb, v);
-}
-
-
 /* build the http-response NOTIFY payload; body_len is the declared
    Content-Length (>0), 0 when none/unknown, -1 when the declared one
    is not what the BODY frames carry (content-length omitted too) */
@@ -2129,8 +2118,8 @@ ngx_http_xngin_resp_notify(ngx_http_request_t *r,
                              r->headers_out.content_type.len);
     }
     if (r->headers_out.content_length_n >= 0 && body_len >= 0) {
-        ngx_http_xngin_kv_size(wb, "content-length",
-                               (uint64_t) r->headers_out.content_length_n);
+        ngx_xnap_wbuf_kv_uint(wb, "content-length",
+                              (uint64_t) r->headers_out.content_length_n);
     }
 
     /* request context the response-side message lacks by default:
@@ -2168,7 +2157,7 @@ ngx_http_xngin_resp_notify(ngx_http_request_t *r,
     }
 
     if (body_len > 0) {
-        ngx_http_xngin_kv_size(wb, "body-len", (uint64_t) body_len);
+        ngx_xnap_wbuf_kv_uint(wb, "body-len", (uint64_t) body_len);
     }
 
     return wb->err ? NGX_ERROR : NGX_OK;

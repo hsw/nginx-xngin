@@ -113,6 +113,10 @@
   SECURITY.md, CONTRIBUTING.md, CI workflow, issue/PR templates
 
 ### Changed
+- **wire-format**: `http-response` `content-length` and `body-len` are
+  UINT64 (were UINT32; request `body-len` already was): a length over
+  4 GiB no longer overflows the tag or drops `body-len`. The Rust and
+  Go SDKs decode either tag to the same value
 - crs_waf example: a coded response body that decodes past the cap is
   inspected up to the cap (phase 4 on the decoded prefix) instead of
   denied 403, and the verdict carries `waf_decode=capped`; content past

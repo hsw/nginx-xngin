@@ -4,7 +4,8 @@ Version: **2**
 
 Version 2 changed `http-response` BODY semantics: frames now carry the
 response's wire bytes (compressed when `Content-Encoding` applies) and the
-`decompressed` NOTIFY field is removed. See §4.5.
+`decompressed` NOTIFY field is removed. See §4.5. `http-response`
+`content-length` and `body-len` are UINT64 (were UINT32).
 
 XNAP is a framed, multiplexed binary protocol between an nginx worker (the
 *engine*) and a traffic-decision agent (the *agent*), modelled on HAProxy SPOP.
@@ -185,7 +186,7 @@ v1 is `http-request`:
 | `request-id`  | STR          | engine request id, for log correlation    |
 | `vars`        | KVL          | nginx variables captured via `xngin_var` (e.g. `$ssl_client_s_dn`, GeoIP, userid) |
 | `fp-skipped`  | STR          | comma-joined names of fingerprints that were configured but could not be produced — `ch-raw`, `ja4` (covers `ja4one`), `ja4l`, `quic-tp`, `h2-fp`, `h3-fp`. Causes: a capture window overflow (h2 >8KB, h3 >2KB, CH >64KB), or the ctx-level TLS message callback being shadowed by nginx's per-SSL QUIC openssl-compat callback (then `ch-raw,ja4,ja4l` are listed and `quic-tp` is still captured via the `SSL_client_hello` accessor). Lets agents distinguish "absent" from "lost". |
-| `body-len`    | UINT32       | declared Content-Length when known        |
+| `body-len`    | UINT64       | declared Content-Length when known        |
 | `body-truncated` | TRUE      | present when the body was not — or will not be — captured in full: it exceeded `xngin_body_max`, or no capture ran at all |
 
 `headers` is filtered by `xngin_header_include` / `xngin_header_exclude`
@@ -370,12 +371,13 @@ engine used to enforce:
 |---------------|---------|----------------------------------------------|
 | `uri`         | STR     | original request URI                         |
 | `method`      | STR     | original request method                      |
-| `status`      | INT32   | upstream response status                     |
+| `status`      | UINT32  | upstream response status                     |
 | `headers`     | KVL     | response headers, lower-cased names; filtered by `xngin_header_include`/`xngin_header_exclude` except `content-encoding`, which is always sent when present at capture |
 | `req-headers` | KVL     | request headers (filtered), for correlation  |
 | `ja4`         | STR     | client JA4, when `xngin_tls_inspect` ran     |
 | `vars`        | KVL     | the same `xngin_var` set as the request      |
-| `body-len`    | UINT32  | declared Content-Length when known (wire bytes) |
+| `content-length` | UINT64 | response Content-Length; absent when BODY frames carry a range window |
+| `body-len`    | UINT64  | declared Content-Length when known (wire bytes) |
 | `request-id`  | STR     | same id as the matching `http-request`       |
 
 Response BODY frames follow with `LAST` on the final chunk (or a lone

@@ -65,6 +65,9 @@ class Stats:
         self.body_undecodable = 0
         self.body_trunc = 0
         self.req_last = 0       # request streams that saw BODY LAST
+        # NOTIFY size fields (body-len, content-length) not tagged UINT64
+        self.size_not_u64 = 0
+        self.last_size_types = None   # {name: tag} of the last NOTIFY
         # per http-response stream log (last 200): async flag, response
         # headers, tapped/held body length + sha256, LAST/TRUNCATED/ABORT
         self.res_streams = []
@@ -376,6 +379,11 @@ class Conn:
                 raise
             headers = xnap.headers_dict(kvs)
             kd = dict(kvs)
+            size_types = {k: v for k, v in fr.notify_types().items()
+                          if k in ("content-length", "body-len")}
+            stats.last_size_types = size_types
+            stats.size_not_u64 += sum(v != xnap.VT_UINT64
+                                      for v in size_types.values())
             if "ja4" in kd or "ch-raw" in kd or "h2-fp" in kd \
                     or "h3-fp" in kd or "quic-tp" in kd \
                     or "ja4one" in kd or "ja4h" in kd or "ja4t" in kd:
@@ -421,10 +429,7 @@ class Conn:
                       "content_type": kd.get("content-type"),
                       "content_length": kd.get("content-length"),
                       "body_len": kd.get("body-len"),
-                      "size_types": {k: v for k, v in
-                                     fr.notify_types().items()
-                                     if k in ("content-length",
-                                              "body-len")},
+                      "size_types": size_types,
                       "len": 0, "sha": "", "last": False, "trunc": False,
                       "aborted": False, "frames": 0,
                       "keys": sorted(kd)}

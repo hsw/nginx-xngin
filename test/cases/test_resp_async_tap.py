@@ -1662,10 +1662,9 @@ def test_tap_backlog_request_frames_keep_framing(stack, agent):
         be.close()
 
 
-def test_tap_size_fields_over_4g(stack):
-    """a declared length over 4 GiB goes out as UINT64 (content-length
-    and body-len) instead of overflowing a UINT32; smaller ones stay
-    UINT32"""
+def test_tap_size_fields_uint64(stack):
+    """content-length and body-len are always UINT64: a declared length
+    over 4 GiB does not overflow and a small one gets the same tag"""
     big = 5 * 1024 ** 3
     ct = {"Content-Type": "text/html"}
     be, s = _tap(stack, {
@@ -1681,7 +1680,8 @@ def test_tap_size_fields_over_4g(stack):
         assert h["content_length"] == big and h["body_len"] == big, h
         assert h["size_types"] == {"content-length": 6, "body-len": 6}, h
         assert p["content_length"] == p["body_len"] == len(HTML), p
-        assert p["size_types"] == {"content-length": 5, "body-len": 5}, p
+        assert p["size_types"] == {"content-length": 6, "body-len": 6}, p
+        assert s.agents[0].stats()["size_not_u64"] == 0
     finally:
         be.close()
 
