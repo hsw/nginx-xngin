@@ -862,6 +862,7 @@ ngx_http_xngin_request_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
 
             /* tear down the verdict wait now — the request is being
                finalized out from under the normal resume path */
+            ngx_http_xngin_unpark(ctx);
             if (ctx->timer && ctx->timer->timer_set) {
                 ngx_del_timer(ctx->timer);
             }
@@ -1167,6 +1168,8 @@ ngx_http_xngin_ctx_abort(ngx_http_xngin_ctx_t *ctx)
     ngx_http_xngin_group_t      *g;
     ngx_uint_t                   i;
 
+    ngx_http_xngin_unpark(ctx);
+
     if (ctx->timer && ctx->timer->timer_set) {
         ngx_del_timer(ctx->timer);
     }
@@ -1279,6 +1282,148 @@ ngx_http_xngin_ctx_moved(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
            || ngx_http_get_module_ctx(r, ngx_http_xngin_module) != ctx;
 }
 
+
+/* ---------- held requests (no conn ready yet) ---------- */
+
+/*
+ * A blocking step whose group has no ready conn but a conn still on
+ * its way to AGENT_HELLO waits for it instead of failing at once
+ * (ngx_http_xngin_group_can_hold).  The request is held on the group's
+ * list in state SENT with no conn; the step timer bounds the wait.  The
+ * live exits unlink it: the wake (dispatch or fail), the timer, request
+ * teardown (ctx_abort) and worker exit (conn_free_worker).  The unparks
+ * in fail(), resume() and on the request body cap 413 are defensive: a
+ * held request reaches those only through one of the exits above.
+ */
+void
+ngx_http_xngin_park(ngx_http_xngin_ctx_t *ctx, ngx_http_xngin_group_t *g)
+{
+    /* an earlier async step's stream still on ctx: dispatch dels it
+       before reusing the slot, a held ctx has to do it here */
+    if (ctx->conn) {
+        ngx_http_xngin_stream_del(ctx->conn, ctx->stream_id);
+        ctx->conn = NULL;
+    }
+
+    ngx_queue_insert_tail(&g->waiting, &ctx->wait_q);
+    g->nwaiting++;
+    ctx->wait_group = g;
+    ctx->state = XNAP_ST_SENT;
+
+    ngx_log_debug2(NGX_LOG_DEBUG_HTTP, ctx->r->connection->log, 0,
+                   "xngin: request held for a connecting conn of "
+                   "group \"%V\" (%ui held)", &g->name, g->nwaiting);
+}
+
+
+void
+ngx_http_xngin_unpark(ngx_http_xngin_ctx_t *ctx)
+{
+    if (ctx->wait_group == NULL) {
+        return;
+    }
+
+    ngx_queue_remove(&ctx->wait_q);
+    ctx->wait_group->nwaiting--;
+    ctx->wait_group = NULL;
+}
+
+
+/* take a ctx off the wait list; 0 when it is no longer ours to
+   resolve: it left the wait (not SENT) or its xngin location (the
+   still-armed timer retires it) */
+static ngx_uint_t
+ngx_http_xngin_held_take(ngx_http_xngin_ctx_t *ctx)
+{
+    ngx_http_xngin_loc_conf_t *lcf;
+
+    ngx_http_xngin_unpark(ctx);
+
+    lcf = ngx_http_get_module_loc_conf(ctx->r, ngx_http_xngin_module);
+
+    return ctx->state == XNAP_ST_SENT
+           && !ngx_http_xngin_ctx_moved(ctx->r, ctx, lcf);
+}
+
+
+static void
+ngx_http_xngin_held_fail(ngx_http_xngin_ctx_t *ctx, const char *why)
+{
+    ngx_log_debug1(NGX_LOG_DEBUG_HTTP, ctx->r->connection->log, 0,
+                   "xngin: held request fails by policy: %s", why);
+
+    ngx_str_set(&ctx->error, "down");
+    ctx->cache_status = XNAP_CACHE_BYPASS;
+    ngx_http_xngin_fail(ctx, "down");
+}
+
+
+/*
+ * Posted when a conn of the group got ready or a conn attempt ended.
+ * Still no ready conn: keep the oldest held requests, as many as the
+ * pending conns have slots, and fail the newest by policy.  A ready
+ * conn: dispatch the held requests in arrival order; those it can't
+ * take fail by policy like any request finding every ready conn full.
+ * Each round takes the list end afresh and runs at most the count at
+ * entry: fail -> resume may finalize a request (and unlink others)
+ * inline, and a fail-open step may hold again on the next step.
+ */
+void
+ngx_http_xngin_group_wake_handler(ngx_event_t *ev)
+{
+    ngx_http_xngin_group_t    *g = ev->data;
+    ngx_http_xngin_ctx_t      *ctx;
+    ngx_http_xngin_loc_conf_t *lcf;
+    ngx_uint_t                 n, slots;
+    ngx_int_t                  rc;
+
+    if (!ngx_http_xngin_group_ready(g)) {
+        slots = ngx_http_xngin_group_pending_slots(g);
+
+        for (n = g->nwaiting; n && g->nwaiting > slots; n--) {
+            ctx = ngx_queue_data(ngx_queue_last(&g->waiting),
+                                 ngx_http_xngin_ctx_t, wait_q);
+            if (ngx_http_xngin_held_take(ctx)) {
+                ngx_http_xngin_held_fail(ctx, slots
+                                         ? "more held than pending slots"
+                                         : "no conn of the group can "
+                                           "become ready");
+            }
+        }
+
+        return;
+    }
+
+    for (n = g->nwaiting; n && !ngx_queue_empty(&g->waiting); n--) {
+
+        ctx = ngx_queue_data(ngx_queue_head(&g->waiting),
+                             ngx_http_xngin_ctx_t, wait_q);
+        if (!ngx_http_xngin_held_take(ctx)) {
+            continue;
+        }
+
+        rc = ngx_http_xngin_dispatch(ctx->r, ctx);
+
+        if (rc == NGX_OK) {
+            /* the hold is over: the verdict gets a full step timeout.
+               del first — ngx_add_timer ignores a change of less than
+               NGX_TIMER_LAZY_DELAY on an armed timer */
+            lcf = ngx_http_get_module_loc_conf(ctx->r,
+                                               ngx_http_xngin_module);
+            if (ctx->timer->timer_set) {
+                ngx_del_timer(ctx->timer);
+            }
+            ngx_add_timer(ctx->timer, ngx_http_xngin_step_timeout(lcf, ctx));
+            continue;
+        }
+
+        ngx_http_xngin_held_fail(ctx, rc == NGX_BUSY
+                                      ? "every ready conn is full"
+                                      : "dispatch failed");
+    }
+}
+
+
 void
 ngx_http_xngin_timeout(ngx_event_t *ev)
 {
@@ -1299,6 +1444,13 @@ ngx_http_xngin_timeout(ngx_event_t *ev)
            body_post arm the real verdict timer when the read ends,
            instead of failing an upload for being slow. */
         return;
+    }
+
+    /* held for a connecting conn that did not get ready in time: the
+       retry below re-picks once but never holds again */
+    if (ctx->wait_group) {
+        ctx->wait_group->held_timeout++;
+        ngx_http_xngin_unpark(ctx);
     }
 
     ctx->state = XNAP_ST_TIMEDOUT;
@@ -1399,6 +1551,8 @@ ngx_http_xngin_fail(ngx_http_xngin_ctx_t *ctx, const char *err)
     ngx_http_request_t        *r = ctx->r;
 
     lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
+
+    ngx_http_xngin_unpark(ctx);
 
     /* the wait is over — a still-armed timer would fire later and
        re-enter phases on the resolved request (duplicate upstream) */

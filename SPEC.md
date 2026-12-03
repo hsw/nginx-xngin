@@ -469,7 +469,32 @@ engine connect → ENGINE_HELLO → AGENT_HELLO → READY
   replayed on another ready conn in the same group (new stream-id, frame-id
   reset), at most once per stream. If no conn is ready, the location's
   `xngin_fail` policy applies to affected requests.
+- No conn of the group ready (either tier), but one still connecting
+  (TCP/TLS handshake or HELLO sent: worker start, reload): a new dispatch of
+  a blocking step, first or later in a chain, waits for it instead of
+  failing at once and goes out on the first conn that becomes ready. A held
+  request waits up to `xngin_timeout` for a conn, then the normal verdict
+  timeout applies (a full `xngin_timeout`, one retry). When the hold runs
+  out the `xngin_fail` policy applies (`$xngin_error` `timeout`); when no
+  connecting conn is left it applies at once (`down`). At most as many
+  requests wait as the connecting conns' configured `max_streams`; when a
+  connecting conn fails, the newest held requests over the rest's slots
+  fail first. Not held: a request that finds a ready conn full (shed by
+  policy as before), async steps, response streams, in-flight streams of a
+  failed conn and the timeout/conn-failure retries.
+- A conn whose last attempt ended before AGENT_HELLO (refused, TLS or
+  version failure, handshake deadline) holds no requests on its reconnects
+  until it is ready again, so a refused agent fails fast. An agent that
+  accepts TCP but never sends AGENT_HELLO (or a blackholed address) holds
+  requests during its first attempt, up to the 10 s connect/handshake
+  deadline, at every worker start and reload and on the first reconnect
+  after a ready conn closed; each of them waits its `xngin_timeout`. When
+  the group's last ready conn closes (agent restart), requests fail by
+  policy during the 1 s reconnect delay; the reconnect holds them unless it
+  is refused.
+- `xngin_status` counts per group `held` (requests held) and
+  `held_timeout` (held requests whose `xngin_timeout` ran out while held).
 - Missed `xngin_ping_interval` PONGs (2 consecutive) ⇒ conn marked down and
   re-established.
-- Version/handshake failure ⇒ conn permanently disabled until worker reload.
+- Version/handshake failure ⇒ conn closed and retried after 1 s.
 - Request cancelled by client ⇒ engine sends ABORT for the stream (best effort).
