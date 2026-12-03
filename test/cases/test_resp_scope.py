@@ -1,7 +1,7 @@
 """Where xngin_response takes effect: hold mode needs xngin_enable on and
 a group, so elsewhere it leaves the request, the config load and the TLS
 ban scope as with xngin_response off; request picks count open streams
-as without taps; xngin_enable off also stops an inherited tap."""
+as without taps; a tap does not depend on xngin_enable."""
 
 import socket
 import ssl
@@ -117,10 +117,13 @@ def _tls_get(port, sni, path="/"):
     return int(data.split(b" ", 2)[1])
 
 
-@pytest.mark.parametrize("mode", ["on", "async"])
+@pytest.mark.parametrize("mode", ["on", "async", "inherited"])
 def test_response_without_enable_binds_no_ja4_ban(stack, mode):
     """a server whose locations only name a group for responses
     (xngin_enable off) is out of that group's ban-ja4 scope"""
+    srv, loc = "", f"xngin_group waf; xngin_response {mode};"
+    if mode == "inherited":
+        srv, loc = "xngin_group waf; xngin_response async;", ""
     rules = {"default": {"action": "allow"}, "rules": [
         {"match": {"uri_contains": "/banja4"},
          "verdict": {"action": "allow"},
@@ -134,10 +137,10 @@ def test_response_without_enable_binds_no_ja4_ban(stack, mode):
         server_name b.example;
         ssl_certificate {s.cert};
         ssl_certificate_key {s.key};
+        {srv}
         location / {{
             xngin_enable off;
-            xngin_group waf;
-            xngin_response {mode};
+            {loc}
             proxy_pass http://backend;
         }}
     }}"""
@@ -153,31 +156,36 @@ def test_response_without_enable_binds_no_ja4_ban(stack, mode):
     assert _tls_get(s.listen_port, "b.example") == 200
 
 
-def test_tap_stops_where_enable_off(stack):
-    """xngin_enable off stops an inherited xngin_response async (also in
-    nested locations); written next to it, the location taps without
-    request inspection; xngin_enable unset taps"""
+def test_tap_independent_of_enable(stack):
+    """xngin_enable is request inspection only: an inherited
+    xngin_response async still taps under xngin_enable off, without a
+    request NOTIFY; xngin_response off stops it (also nested)"""
+    paths = ("/r/a", "/r/n/a", "/r/n/m/a", "/t/a")
     be = Backend({p: {"headers": {"Content-Type": "text/html"},
-                      "body": BODY}
-                  for p in ("/r/a", "/r/n/a", "/s/a", "/t/a")})
+                      "body": BODY} for p in paths})
     pp = f"proxy_pass http://127.0.0.1:{be.port};"
     try:
         s = stack(agents_rules=[ALLOW],
-                  srv_extra="xngin_group waf; xngin_response async;",
+                  srv_extra="xngin_enable on; xngin_group waf; "
+                            "xngin_response async;",
                   loc_blocks=(
                       f"location /r/ {{ xngin_enable off; {pp} "
-                      f"location /r/n/ {{ {pp} }} }}\n"
-                      f"location /s/ {{ xngin_enable off; "
-                      f"xngin_response async; {pp} }}\n"
+                      f"location /r/n/ {{ xngin_response off; {pp} "
+                      f"location /r/n/m/ {{ {pp} }} }} }}\n"
                       f"location /t/ {{ {pp} }}\n")).start()
-        for p in ("/r/a", "/r/n/a", "/s/a", "/t/a"):
+        for p in paths:
             st, _, body, _ = raw_get(s.listen_port, p)
             assert st == 200 and body == BODY, (p, st)
         wait_stats(s.agents[0], lambda x: len(x["res_streams"]) >= 2)
         time.sleep(0.6)
-        uris = sorted(r["uri"] for r in res_streams(s.agents[0])
-                      if r["uri"][:3] in ("/r/", "/s/", "/t/"))
-        assert uris == ["/s/a", "/t/a"], uris
+        st = s.agents[0].stats()
+        rs = sorted((r["uri"], r["len"], r["last"])
+                    for r in res_streams(s.agents[0])
+                    if r["uri"][:3] in ("/r/", "/t/"))
+        assert rs == [("/r/a", len(BODY), True),
+                      ("/t/a", len(BODY), True)], rs
+        # request inspection only where xngin_enable is on
+        assert st["notifies"] - st["res_notifies"] == 1, st
     finally:
         be.close()
 

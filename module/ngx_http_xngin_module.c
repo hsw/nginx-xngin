@@ -550,11 +550,10 @@ ngx_http_xngin_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
     ngx_http_xngin_loc_conf_t  *conf = child;
     ngx_http_xngin_main_conf_t *mmcf;
     ngx_http_core_loc_conf_t   *clcf;
-    ngx_uint_t                  resp_here, enable_here, tap;
+    ngx_uint_t                  resp_here, tap;
 
-    /* before the merge: written at this level */
+    /* before the merge: was xngin_response written in this location */
     resp_here = (conf->response != NGX_CONF_UNSET_UINT);
-    enable_here = (conf->enable != NGX_CONF_UNSET);
 
     ngx_conf_merge_value(conf->enable, prev->enable, 0);
     ngx_conf_merge_str_value(conf->group_name, prev->group_name, "");
@@ -570,13 +569,6 @@ ngx_http_xngin_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
     ngx_conf_merge_value(conf->upload_drain, prev->upload_drain, 1);
     ngx_conf_merge_uint_value(conf->response, prev->response,
                               XNAP_RESP_OFF);
-
-    /* xngin_enable off stops an inherited tap, as it stops hold mode */
-    if (enable_here && !conf->enable && !resp_here
-        && conf->response == XNAP_RESP_ASYNC)
-    {
-        conf->response = XNAP_RESP_OFF;
-    }
 
     /* xngin_response_types unset at every level: all types, as "*" */
     if (conf->res_types_keys == NULL && prev->res_types_keys == NULL
