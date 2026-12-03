@@ -339,9 +339,15 @@ subrequests) passes to the client uninspected, and the agent sees the
 pre-SSI template. Whether subrequests are inspected at the *request*
 (access) phase is governed by `xngin_internal` (default on). BODY frames
 always carry the response's **wire bytes** — exactly the bytes the
-client receives, byte for byte. When `Content-Encoding` applies, the
+client receives, byte for byte (under nginx `gzip on`, the body before
+that compression). When `Content-Encoding` applies, the
 agent therefore receives the *compressed* body and the `content-encoding`
-header (present in `headers` like any other) is what describes it. The
+header is what describes it: `headers` always carries the
+Content-Encoding present when the xngin filter captures the response
+(from the upstream, `gzip_static` or the content handler) — every value,
+in order — regardless of `xngin_header_include`/`xngin_header_exclude`.
+One added later by `add_header` or a filter that runs after xngin's is
+not seen. The
 engine never decodes: it cannot tell a decodable encoding from an
 undecodable one, so no Content-Encoding value — `gzip`, `br`, `zstd`,
 stacked values, a duplicated header, or garbage — triggers any engine
@@ -365,7 +371,7 @@ engine used to enforce:
 | `uri`         | STR     | original request URI                         |
 | `method`      | STR     | original request method                      |
 | `status`      | INT32   | upstream response status                     |
-| `headers`     | KVL     | response headers, lower-cased names          |
+| `headers`     | KVL     | response headers, lower-cased names; filtered by `xngin_header_include`/`xngin_header_exclude` except `content-encoding`, which is always sent when present at capture |
 | `req-headers` | KVL     | request headers (filtered), for correlation  |
 | `ja4`         | STR     | client JA4, when `xngin_tls_inspect` ran     |
 | `vars`        | KVL     | the same `xngin_var` set as the request      |
