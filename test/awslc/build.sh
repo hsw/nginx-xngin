@@ -23,7 +23,7 @@ CMAKE="${CMAKE:-cmake}"
 
 mkdir -p "$WORK"
 
-# --- 1. resolve + fetch AWS-LC (only vN.N.N tags; FIPS tags are
+# --- 1. resolve the AWS-LC tag (only vN.N.N tags; FIPS tags are
 #        AWS-LC-FIPS-* and are filtered out by the glob + regex)
 if [ "$AWSLC_TAG" = latest ]; then
     AWSLC_TAG=$(git ls-remote --tags https://github.com/aws/aws-lc.git \
@@ -44,15 +44,15 @@ if [ "$floor" != "v1.58.0" ]; then
 fi
 echo "== AWS-LC $AWSLC_TAG"
 
-if [ ! -d "$WORK/aws-lc-$AWSLC_TAG" ]; then
-    curl -fsSL \
-        "https://github.com/aws/aws-lc/archive/refs/tags/$AWSLC_TAG.tar.gz" \
-        | tar -xz -C "$WORK"
-    mv "$WORK/aws-lc-${AWSLC_TAG#v}" "$WORK/aws-lc-$AWSLC_TAG"
-fi
-
-# --- 2. build + install AWS-LC
+# --- 2. fetch, build + install AWS-LC, unless an install is already
+#        there (CI restores awslc-install from its cache)
 if [ ! -f "$WORK/awslc-install/lib/libssl.a" ]; then
+    if [ ! -d "$WORK/aws-lc-$AWSLC_TAG" ]; then
+        curl -fsSL \
+            "https://github.com/aws/aws-lc/archive/refs/tags/$AWSLC_TAG.tar.gz" \
+            | tar -xz -C "$WORK"
+        mv "$WORK/aws-lc-${AWSLC_TAG#v}" "$WORK/aws-lc-$AWSLC_TAG"
+    fi
     GEN_ARGS=()
     if command -v ninja >/dev/null; then GEN_ARGS=(-G Ninja); fi
     "$CMAKE" -S "$WORK/aws-lc-$AWSLC_TAG" -B "$WORK/aws-lc-build" \
@@ -103,7 +103,18 @@ make install
 
 NGINX_BIN="$WORK/install/sbin/nginx"
 MODULE_SO="$WORK/nginx-$NGINX_VER/objs/ngx_http_xngin_module.so"
-"$NGINX_BIN" -V
+# fail if the build fell back to another TLS library (a stray system
+# OpenSSL on the include/library path) or lost HTTP/3
+vout=$("$NGINX_BIN" -V 2>&1)
+printf '%s\n' "$vout"
+if ! grep -q '^built with .*AWS-LC' <<<"$vout"; then
+    echo "nginx is not built with AWS-LC" >&2
+    exit 1
+fi
+if [ "$QUIC" = 1 ] && ! grep -q -- '--with-http_v3_module' <<<"$vout"; then
+    echo "nginx is built without http_v3_module (QUIC=1)" >&2
+    exit 1
+fi
 
 if [ "$RUN_TESTS" = 1 ]; then
     exec env XNGIN_NGINX_BIN="$NGINX_BIN" XNGIN_MODULE_SO="$MODULE_SO" \

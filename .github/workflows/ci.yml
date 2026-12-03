@@ -158,14 +158,34 @@ jobs:
       - run: |
           sudo apt-get update
           sudo apt-get install -y libpcre2-dev zlib1g-dev cmake ninja-build
-      # No restore-keys: build.sh reuses any install it finds, so a
-      # partial match would test a different AWS-LC tag.
-      - uses: actions/cache@v6
+      # ImageOS (ubuntu24, ...) is a runner variable, not in the env
+      # context: expose it for the cache key so an image switch
+      # rebuilds AWS-LC.
+      - id: image
+        run: echo "os=${ImageOS:-unknown}" >> "$GITHUB_OUTPUT"
+      # Restore and save are separate steps so a test failure does not
+      # discard a finished AWS-LC build. No restore-keys: build.sh
+      # reuses any install it finds, so a partial match would test a
+      # different AWS-LC tag or build recipe.
+      - id: awslc-cache
+        uses: actions/cache/restore@v6
         with:
           path: ${{ env.XNGIN_AWSLC_WORK }}/awslc-install
-          key: awslc-${{ runner.os }}-${{ runner.arch }}-${{ env.AWSLC_TAG }}
-      - run: pip install pytest brotli
-      - name: build nginx + module against AWS-LC, run integration tests
+          key: awslc-${{ runner.os }}-${{ steps.image.outputs.os }}-${{ runner.arch }}-${{ env.AWSLC_TAG }}-${{ hashFiles('test/awslc/build.sh') }}
+      - name: build nginx + module against AWS-LC
+        shell: bash
         env:
-          PYTEST_ADDOPTS: -rfExX
-        run: test/awslc/build.sh
+          RUN_TESTS: 0
+        run: |
+          test/awslc/build.sh | tee "$RUNNER_TEMP/awslc-build.log"
+          sed -n 's/^export \(XNGIN_[A-Z_]*\)="\(.*\)"$/\1=\2/p' \
+              "$RUNNER_TEMP/awslc-build.log" > "$RUNNER_TEMP/awslc.env"
+          [ "$(wc -l < "$RUNNER_TEMP/awslc.env")" -eq 2 ]
+          cat "$RUNNER_TEMP/awslc.env" >> "$GITHUB_ENV"
+      - if: steps.awslc-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.XNGIN_AWSLC_WORK }}/awslc-install
+          key: ${{ steps.awslc-cache.outputs.cache-primary-key }}
+      - run: pip install pytest brotli
+      - run: python3 -m pytest test/cases -q -rfExX
