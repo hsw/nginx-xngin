@@ -1375,7 +1375,7 @@ def test_mtls_wrong_ca(stack):
     """engine trusts an unrelated CA: agent cert rejected, conn drops,
     fail-close -> 503."""
     s = stack(agents_rules=[ALLOW], mtls=True, wrong_ca=True,
-              timeout="500ms", fail="close").start()
+              timeout="500ms", fail="close", agent_ready=False).start()
     st, _, _ = s.request("/")
     assert st == 503
 
@@ -1384,7 +1384,7 @@ def test_mtls_no_client_cert(stack):
     """engine presents no client cert but agent requires one:
     handshake fails -> fail-close 503."""
     s = stack(agents_rules=[ALLOW], mtls=True, client_cert=False,
-              timeout="500ms", fail="close").start()
+              timeout="500ms", fail="close", agent_ready=False).start()
     st, _, _ = s.request("/")
     assert st == 503
 
@@ -1393,7 +1393,7 @@ def test_mtls_plaintext_agent(stack):
     """engine TLS on, agent TLS off: ClientHello is garbage to the
     agent -> conn drops -> fail-close 503."""
     s = stack(agents_rules=[ALLOW], mtls=True, agent_tls=False,
-              timeout="500ms", fail="close").start()
+              timeout="500ms", fail="close", agent_ready=False).start()
     st, _, _ = s.request("/")
     assert st == 503
 
@@ -2895,7 +2895,7 @@ def test_v1_agent_hello_rejected(stack):
              "res_default": {"action": "allow"},
              "hello_version": 1,
              "rules": []}
-    s = stack(agents_rules=[rules], fail="close",
+    s = stack(agents_rules=[rules], fail="close", agent_ready=False,
               loc_extra="xngin_response on;").start()
     assert s.request("/x")[0] == 503       # request-side inspection
     assert s.request("/gzip")[0] == 503    # response-side inspection

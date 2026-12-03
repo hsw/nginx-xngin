@@ -190,6 +190,14 @@
   On servers with `xngin_h2_inspect`, a TLS connection that negotiates
   h2 (without accepted 0-RTT) now returns to the event loop once
   before the first handshake call reads the client's reply
+- The `http-response` NOTIFY always carries `content-encoding` in
+  `headers` (every value, in order), whatever
+  `xngin_header_include`/`xngin_header_exclude` say, when the response
+  has one as the xngin filter captures it (one added later by
+  `add_header` is not seen). A filter that left
+  it out made agents treat the compressed wire bytes as plaintext, so
+  body inspection silently missed what the client would decode.
+  Request-side filtering is unchanged
 - `ja4h-raw` honors `xngin_header_include`/`xngin_header_exclude`:
   excluded header names redact out of the `_b` name list, and a
   location whose `cookie` can't reach the agent emits no `ja4h-raw`
