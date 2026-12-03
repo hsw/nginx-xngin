@@ -295,6 +295,36 @@ def test_tap_hop_same_response_as_off(stack, target):
         be.close()
 
 
+def test_tap_backlog_leaves_request_inspection_room(stack):
+    """taps queue at most half the group's send queue, so a tap backlog
+    behind a slow agent never makes request inspection fail at pick
+    (err=down, 503): the request waits for the agent as without taps"""
+    src = _big_html()[:60000]
+    rules = dict(ALLOW, rcvbuf=1024, res_rules=[{
+        "match": {"uri_contains": "/t/stall"},
+        "behavior": {"stall_ms": 2500}}])
+    ct = {"Content-Type": "text/html"}
+    be = Backend({"/t/stall": {"headers": ct, "body": HTML},
+                  "/t/big": {"headers": ct, "body": src}})
+    try:
+        s = stack(agents_rules=[rules], timeout="8s",
+                  group_extra="send_queue 512k;", loc_blocks=_loc(
+                      be.port, "xngin_response async; "
+                      "xngin_res_body_max 64k;")).start()
+        assert raw_get(s.listen_port, "/t/stall")[0] == 200
+        _one(s, "/t/stall")            # the agent stops reading now
+        for _ in range(40):            # ~2.4 MB of taps
+            st, _, body, _ = raw_get(s.listen_port, "/t/big")
+            assert st == 200 and body == src
+        g = group_stat(s)
+        assert g["tap_dropped"] > 0, g
+        st, _, _ = s.request("/")
+        assert st == 200, s.access_log()[-400:]
+        assert "err=down" not in s.access_log()
+    finally:
+        be.close()
+
+
 # ---- async tap ------------------------------------------------------
 
 def _tap(stack, routes, extra="", agents_rules=None, path="/t/",
