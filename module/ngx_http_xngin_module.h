@@ -528,7 +528,7 @@ typedef struct {
     ngx_flag_t                upload_drain;
     ngx_uint_t                response;      /* XNAP_RESP_* */
     ngx_array_t              *res_types_keys;
-    ngx_hash_t                res_types;     /* async tap types */
+    ngx_hash_t                res_types;     /* empty: every type */
     size_t                    res_body_max;
     ngx_uint_t                res_oversize;  /* XNAP_RESOVER_* */
     ngx_http_complex_value_t *cache_key;   /* engine-side cache key tpl */

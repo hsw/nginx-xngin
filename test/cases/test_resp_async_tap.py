@@ -90,14 +90,22 @@ NO_GROUP = "no \"xngin_group\" or \"xngin_response_group\""
 
 def test_response_needs_a_group(stack):
     """xngin_response written in a location that has neither
-    xngin_group nor xngin_response_group (own or inherited) is a config
-    error in both modes; an unknown group is an error too"""
+    xngin_group nor xngin_response_group (own or inherited) loads with a
+    warning in both modes and neither taps nor holds; an unknown group
+    is an error"""
     for mode in ("async", "on"):
         s = stack(agents_rules=[ALLOW], sub="nogrp-" + mode, loc_blocks=(
-            f"location /a/ {{ xngin_response {mode}; return 200; }}\n"))
+            "location /a/ { xngin_enable on; "
+            f"xngin_response {mode}; return 200 ok; }}\n"))
         rc, err = _nginx_t(s)
-        assert rc != 0, (mode, err)
-        assert "[emerg]" in err and NO_GROUP in err, (mode, err)
+        assert rc == 0, (mode, err)
+        assert "[warn]" in err and NO_GROUP in err, (mode, err)
+        s.start()
+        st, _, body, _ = raw_get(s.listen_port, "/a/x")
+        assert st == 200 and body == b"ok", (mode, st, body)
+        time.sleep(0.6)                   # stub stats flush every 0.5 s
+        stats = s.agents[0].stats()
+        assert stats["notifies"] == 0, (mode, stats)
     s2 = stack(agents_rules=[ALLOW], sub="badrg", loc_blocks=(
         "location /a/ { xngin_response async; "
         "xngin_response_group nope; return 200; }\n"))
@@ -437,7 +445,8 @@ def test_tap_mime_filter(stack):
         "/t/json": {"headers": {"Content-Type": "application/json"},
                     "body": b"{}"},
     }
-    be, s = _tap(stack, routes)
+    be, s = _tap(stack, routes, "xngin_response_types text/html "
+                 "text/plain application/json;")
     try:
         for u in routes:
             assert raw_get(s.listen_port, u)[0] == 200
@@ -445,6 +454,23 @@ def test_tap_mime_filter(stack):
         time.sleep(0.7)
         uris = [r["uri"] for r in res_streams(s.agents[0])]
         assert sorted(uris) == ["/t/html", "/t/json"]
+    finally:
+        be.close()
+
+
+def test_tap_types_default_all(stack):
+    """without xngin_response_types the tap takes every type, a
+    response without Content-Type too (same default as hold mode)"""
+    routes = {"/t/png": {"headers": {"Content-Type": "image/png"},
+                         "body": BIG[:1000]},
+              "/t/noct": {"body": b"no type"}}
+    be, s = _tap(stack, routes)
+    try:
+        for u in routes:
+            assert raw_get(s.listen_port, u)[0] == 200
+        _one(s, "/t/", n=2)
+        uris = sorted(r["uri"] for r in res_streams(s.agents[0]))
+        assert uris == ["/t/noct", "/t/png"]
     finally:
         be.close()
 
@@ -497,9 +523,7 @@ def test_hold_mode_types_filter(stack):
 
 
 def test_hold_mode_types_http_level(stack):
-    """xngin_response_types in http{} reaches hold-mode locations: the
-    merge fills every parent with the default list, so only an explicit
-    directive may count as set"""
+    """xngin_response_types in http{} reaches hold-mode locations"""
     routes = {"/t/png": {"headers": {"Content-Type": "image/png"},
                          "body": BIG[:1000]},
               "/t/html": {"headers": {"Content-Type": "text/html"},

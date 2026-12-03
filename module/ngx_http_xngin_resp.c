@@ -949,8 +949,8 @@ ngx_http_xngin_resp_eligible(ngx_http_request_t *r,
     ngx_http_xngin_group_t  *g;
 
     /* upstream and local responses are inspected, except what
-       resp_skip excludes.  Hold mode needs request inspection */
-    if (!lcf->enable || lcf->group == NULL
+       resp_skip excludes.  Hold mode needs xngin_enable on */
+    if (!lcf->enable || ngx_http_xngin_resp_group(lcf) == NULL
         || ngx_http_xngin_resp_skip(r, ctx))
     {
         return 0;
@@ -1014,6 +1014,10 @@ ngx_http_xngin_resp_eligible(ngx_http_request_t *r,
                           "xngin: sliced responses bypass xngin_response "
                           "inspection (incl. under xngin_fail close)");
         }
+        return 0;
+    }
+
+    if (ngx_http_test_content_type(r, &lcf->res_types) == NULL) {
         return 0;
     }
 
