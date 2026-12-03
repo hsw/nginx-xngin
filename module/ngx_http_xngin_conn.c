@@ -1181,10 +1181,10 @@ ngx_http_xngin_conn_flush(ngx_http_xngin_conn_t *c)
 
             c->out_busy = 0;
 
-            if (ngx_http_xngin_out_consume(c, n)) {
-                nc->write->ready = 0;
-                return NGX_AGAIN;
-            }
+            /* SSL_write took the whole batch (no partial writes), even
+               one that ended mid-pkt: the socket may take more, and no
+               write event would come for the rest — keep going */
+            (void) ngx_http_xngin_out_consume(c, n);
         }
 
         return NGX_OK;

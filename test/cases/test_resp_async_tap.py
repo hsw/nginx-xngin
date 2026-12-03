@@ -1672,7 +1672,7 @@ def test_tap_load_leaves_request_inspection_alone(stack, groups):
         be.close()
 
 
-@pytest.mark.parametrize("agent", ["unix", "tcp", "tls"])
+@pytest.mark.parametrize("agent", ["unix", "tcp", "tls", "tls-tcp"])
 def test_tap_backlog_request_frames_keep_framing(stack, agent):
     """request frames queued while a tap backlog waits on a stalled
     agent go ahead of it at frame boundaries (behind a half-written tap
@@ -1680,7 +1680,8 @@ def test_tap_backlog_request_frames_keep_framing(stack, agent):
     the step timeout, and every tap arrives whole on the same conn.  TCP:
     the agent's small window drains slowly, so tap bytes the socket took
     ahead of the requests would hold them past the step timeout"""
-    src = _b64((128 if agent == "tcp" else 400) * 1024)
+    tcp = agent in ("tcp", "tls-tcp")
+    src = _b64((128 if tcp else 400) * 1024)
     rules = dict(ALLOW, rcvbuf=4096, res_rules=[{
         "match": {"uri_contains": "/t/stall"},
         "behavior": {"stall_ms": 2500}}])
@@ -1688,8 +1689,8 @@ def test_tap_backlog_request_frames_keep_framing(stack, agent):
     be, s = _tap(stack, {"/t/stall": {"headers": ct, "body": HTML},
                          "/t/big": {"headers": ct, "body": src}},
                  extra="xngin_res_body_max 1m;", agents_rules=[rules],
-                 timeout="8s", tcp_agents=agent == "tcp",
-                 mtls=agent == "tls")
+                 timeout="8s", tcp_agents=tcp,
+                 mtls=agent.startswith("tls"))
     try:
         assert raw_get(s.listen_port, "/t/stall")[0] == 200
         _one(s, "/t/stall")            # the agent stops reading now
@@ -1718,6 +1719,29 @@ def test_tap_backlog_request_frames_keep_framing(stack, agent):
         a = s.agents[0].stats()
         assert a["conns"] == 1 and a["aborts"] == 0, a
         assert group_stat(s)["tap_dropped"] == 0
+    finally:
+        be.close()
+
+
+def test_tap_tls_agent_queue_drains(stack):
+    """over TLS (TCP) a write that carries a whole batch ending mid-frame
+    leaves the socket writable: the engine keeps writing instead of
+    waiting for a write event that never comes, so a tap far larger
+    than one TLS record reaches an agent that reads freely at once"""
+    src = _b64(2 * MIB)
+    be, s = _tap(stack, {"/t/big": {"headers": {"Content-Type":
+                                                "text/html"},
+                                    "body": src, "chunk": 65536}},
+                 extra="xngin_res_body_max 2m;", mtls=True,
+                 tcp_agents=True)
+    try:
+        t0 = time.monotonic()
+        assert raw_get(s.listen_port, "/t/big")[2] == src
+        _, rs = _one(s, "/t/big", timeout=20)
+        assert time.monotonic() - t0 < 6, rs
+        assert len(rs) == 1 and rs[0]["last"], rs
+        assert rs[0]["len"] == len(src) and not rs[0]["trunc"], rs
+        assert rs[0]["sha"] == hashlib.sha256(src).hexdigest()
     finally:
         be.close()
 
