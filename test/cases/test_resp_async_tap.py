@@ -1789,6 +1789,8 @@ def test_tap_load_leaves_request_inspection_alone(stack, groups):
         assert g["tap_sent"] > 0, g
         bad_off = n_off - off.get(200, 0)
         bad_tap = n_tap - tap.get(200, 0)
+        # the baseline itself must inspect, or the compare proves nothing
+        assert n_off >= 20 and bad_off <= max(2, n_off // 20), (off, g)
         assert n_tap >= 20 and bad_tap <= bad_off + max(2, n_tap // 20), (
             off, tap, g)
         assert lat_tap <= 2 * lat_off + 0.02, (lat_off, lat_tap, off, tap)
@@ -2047,14 +2049,21 @@ def test_tap_backlog_keeps_the_conn(stack):
     try:
         for t in th:
             t.start()
-        res = []
+        res, run, longest = [], None, 0.0
         while time.monotonic() < stop:
             res.append(raw_get(s.listen_port, "/x", timeout=10)[0])
+            now = time.monotonic()
+            q = group_stat(s)["agents"][0]["conns"][0]["out_bytes"]
+            run = (run or now) if q else None
+            longest = max(longest, now - run) if run else longest
             time.sleep(0.5)
         for t in th:
             t.join()
         g = group_stat(s)
         assert g["tap_dropped"] > 0, g      # the backlog stayed full
+        # the queue was never seen empty for longer than the 30 s drain
+        # timeout
+        assert longest > 30, longest
         assert set(pulled) == {200}
         assert res and set(res) == {200}, (res, s.access_log()[-600:])
         assert "send queue stalled" not in s.error_log()
@@ -2087,7 +2096,16 @@ def test_tap_backlog_on_stalled_agent_recycled(stack):
             assert time.monotonic() - t0 < 10, s.error_log()[-600:]
             time.sleep(0.2)
         assert "send queue stalled" not in s.error_log()
-        wait_stats(s.agents[0], lambda x: x["conns"] >= 2)
+        st = wait_stats(s.agents[0], lambda x: x["conns"] >= 2)
+        assert st["conns"] >= 2, st
+        # the new conn carries taps again
+        n = sum(r["last"] or r["aborted"]
+                for r in res_streams(s.agents[0], "/t/big"))
+        assert raw_get(s.listen_port, "/t/big")[2] == src
+        _, rs = _one(s, "/t/big", n=n + 1)
+        r = rs[-1]
+        assert r["last"] and r["len"] == len(src), r
+        assert r["sha"] == hashlib.sha256(src).hexdigest(), r
     finally:
         be.close()
 
@@ -2117,6 +2135,7 @@ def test_tap_backlog_ping_keeps_framing(stack, agent):
                 assert raw_get(s.listen_port, "/t/big")[2] == src
             _, rs = _one(s, "/t/big", timeout=30, n=n)
             st = wait_stats(s.agents[0], lambda x: x["pings"] > pings)
+            assert st["pings"] > pings, (pings, st)
         want = hashlib.sha256(src).hexdigest()
         assert len(rs) == 12, rs
         for r in rs:
