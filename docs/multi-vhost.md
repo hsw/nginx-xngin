@@ -42,7 +42,7 @@ http {
         xngin_body_inspect on;
         xngin_var policy "tenant-a";            # agent reads vars.policy
         xngin_cache_key "a|$uri$is_args$args";  # per-vhost keyspace
-        xngin_header_exclude cookie;
+        xngin_header_exclude cookie authorization;
         proxy_pass http://backend_a;
     }
 

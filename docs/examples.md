@@ -294,9 +294,23 @@ Notes:
   arrives; without one an untagged request is denied 500 (fail-closed).
   A var naming an unloaded profile is denied 500 likewise.
 - The verdict carries `vars` `waf_profile` + `waf_rules` (matched rule
-  ids) and `score` (accumulated anomaly score) — under
+  ids), `waf_decode=capped` on an allow or rule verdict for a response
+  body cut at the decode cap, and `score` (accumulated anomaly score) — under
   `SecRuleEngine DetectionOnly` requests are allowed but `waf_rules`
   still lists what would have fired.
+- Response bodies arrive as wire bytes; the agent decodes
+  `Content-Encoding` (gzip/deflate/br/zstd) itself, up to
+  `--max-decoded BYTES` (default 1 MiB; 0 is refused). The cap applies
+  to coded bodies only — a plain body, already bounded by
+  `xngin_res_body_max`, is scanned whole. A coded body that decodes
+  past the cap is inspected up to it, as
+  `SecResponseBodyLimitAction ProcessPartial` does: a rule hit in that
+  prefix denies, and the allow or deny verdict carries
+  `waf_decode=capped`. Content past the cap is not inspected; a large
+  `--max-decoded` inspects bodies whole, at the memory cost of holding
+  the decoded body. An undecodable body
+  (unsupported or stacked coding, corrupt, truncated, trailing bytes)
+  is denied 403.
 - `zentinel-modsec` is young; its measured CRS gaps (a handful of inert
   operators, `XML:` targets flattened) are documented in its README —
   read them before relying on it for a boundary that matters.
