@@ -848,7 +848,6 @@ ngx_http_xngin_conn_queue_ref(ngx_http_xngin_conn_t *c, u_char type,
     ngx_xnap_pkt_t  *pkt, *ext;
     size_t           flen, hlen;
     u_char          *p;
-    ngx_uint_t       tap;
 
     if (len == 0 || payload == NULL) {
         return ngx_http_xngin_conn_queue(c, type, flags, sid, fid,
@@ -858,9 +857,6 @@ ngx_http_xngin_conn_queue_ref(ngx_http_xngin_conn_t *c, u_char type,
     if (c->down || c->pc.connection == NULL) {
         return NGX_ERROR;
     }
-
-    tap = type & XNAP_FRAME_TAP;
-    type &= ~XNAP_FRAME_TAP;
 
     flen = 1 + 4 + ngx_xnap_varint_len(sid) + ngx_xnap_varint_len(fid);
 
@@ -920,7 +916,7 @@ ngx_http_xngin_conn_queue_ref(ngx_http_xngin_conn_t *c, u_char type,
     ngx_http_xngin_borrowed_pkts++;
 
     pkt->next = ext;
-    ngx_http_xngin_out_link(c, pkt, ext, tap);
+    ngx_http_xngin_out_link(c, pkt, ext, 0);
 
     return NGX_OK;
 }

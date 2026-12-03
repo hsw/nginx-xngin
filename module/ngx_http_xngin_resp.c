@@ -45,13 +45,13 @@ static void ngx_http_xngin_tap_body(ngx_http_request_t *r,
 static void ngx_http_xngin_tap_drop(ngx_http_xngin_ctx_t *rctx);
 static void ngx_http_xngin_tap_open(ngx_http_request_t *r,
     ngx_http_xngin_ctx_t *ctx, ngx_int_t rc);
-static ngx_int_t ngx_http_xngin_tap_pend(ngx_http_xngin_ctx_t *rctx,
+static void ngx_http_xngin_tap_pend(ngx_http_xngin_ctx_t *rctx,
     ngx_xnap_pkt_t *pkt, size_t len);
 static void ngx_http_xngin_tap_finish(ngx_http_xngin_ctx_t *rctx,
                    ngx_uint_t send_abort);
 static ngx_int_t ngx_http_xngin_tap_commit(ngx_http_xngin_ctx_t *rctx,
                    uint32_t flags);
-static ngx_int_t ngx_http_xngin_tap_last(ngx_http_xngin_ctx_t *rctx,
+static void ngx_http_xngin_tap_last(ngx_http_xngin_ctx_t *rctx,
                    uint32_t fl);
 
 
@@ -1258,8 +1258,8 @@ ngx_http_xngin_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
     }
 
     /* async tap: copy a prefix to the agent, pass everything on */
-    if (ctx->resp_ctx && ctx->resp_ctx->tap && !ctx->resp_ctx->tap_done
-        && in)
+    if (ctx->resp_ctx && ctx->resp_ctx->tap
+        && ctx->resp_ctx->state == XNAP_ST_SENT && in)
     {
         ngx_http_xngin_tap_body(r, ctx->resp_ctx, in);
     }
@@ -1337,9 +1337,6 @@ ngx_http_xngin_tap_start(ngx_http_request_t *r,
         return ctx;
     }
 
-    /* a 206 from upstream is tapped as the window it is; a Range nginx
-       answers itself is tapped too, with no length claim (resp_dispatch) */
-
     /* no Content-Type never matches a type list (`*` taps it) */
     if (ngx_http_test_content_type(r, &lcf->res_types) == NULL) {
         return ctx;
@@ -1414,17 +1411,14 @@ ngx_http_xngin_tap_open(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
 {
     ngx_http_xngin_ctx_t   *rctx = ctx->resp_ctx;
     ngx_http_xngin_conn_t  *conn = rctx->conn;
-    ngx_xnap_pkt_t         *pkt = rctx->tap_pkt;
+    ngx_xnap_pkt_t         *pkt;
     ngx_xnap_wbuf_t         wb;
-    ngx_uint_t              st = r->headers_out.status;
     uint32_t                flags;
 
     rctx->tap_pending = 0;
-    rctx->tap_pkt = NULL;
 
     if (rc == NGX_ERROR || rc > NGX_OK
-        || ngx_http_get_module_ctx(r, ngx_http_xngin_module) != ctx
-        || ngx_xnap_varint_len(st) != ngx_xnap_varint_len(rctx->tap_status))
+        || ngx_http_get_module_ctx(r, ngx_http_xngin_module) != ctx)
     {
         goto drop;
     }
@@ -1434,10 +1428,13 @@ ngx_http_xngin_tap_open(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
         goto drop;
     }
 
+    pkt = rctx->tap_pkt;
+    rctx->tap_pkt = NULL;
+
     ngx_xnap_wbuf_init_fixed(&wb, pkt->data + XNAP_PKT_HEADROOM
                                   + XNAP_RESP_STATUS_OFF,
                              pkt->data + XNAP_PKT_HEADROOM + rctx->tap_fill);
-    ngx_xnap_wbuf_varint(&wb, st);
+    ngx_xnap_wbuf_varint(&wb, r->headers_out.status);
 
     flags = XNAP_FL_NOTIFY_ASYNC
             | (rctx->body_stream ? XNAP_FL_NOTIFY_HAS_BODY : 0);
@@ -1453,7 +1450,6 @@ ngx_http_xngin_tap_open(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
     {
         ngx_http_xngin_stream_del(conn, rctx->stream_id);
         conn->agent->group->tap_dropped++;
-        pkt = NULL;
         goto drop;
     }
 
@@ -1475,13 +1471,8 @@ ngx_http_xngin_tap_open(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
 
 drop:
 
-    if (pkt) {
-        ngx_free(pkt);
-    }
-
     rctx->conn = NULL;
-    rctx->tap_done = 1;
-    rctx->state = XNAP_ST_DONE;
+    ngx_http_xngin_tap_finish(rctx, 0);
     ctx->resp_ctx = NULL;
 }
 
@@ -1516,7 +1507,6 @@ ngx_http_xngin_tap_finish(ngx_http_xngin_ctx_t *rctx, ngx_uint_t send_abort)
         ngx_del_timer(rctx->timer);
     }
 
-    rctx->tap_done = 1;
     rctx->state = XNAP_ST_DONE;
 
     if (conn == NULL) {
@@ -1539,10 +1529,9 @@ ngx_http_xngin_tap_finish(ngx_http_xngin_ctx_t *rctx, ngx_uint_t send_abort)
 
 
 /* queue the tap's terminal BODY frame (`fl`: LAST, maybe TRUNCATED)
-   and finish the tap; on error the caller finishes it with ABORT.  A
-   pending frame past half the send queue is dropped: the LAST goes out
-   empty, TRUNCATED */
-static ngx_int_t
+   and finish the tap, with ABORT when that fails.  A pending frame past
+   half the send queue is dropped: the LAST goes out empty, TRUNCATED */
+static void
 ngx_http_xngin_tap_last(ngx_http_xngin_ctx_t *rctx, uint32_t fl)
 {
     ngx_http_xngin_conn_t *conn = rctx->conn;
@@ -1556,7 +1545,7 @@ ngx_http_xngin_tap_last(ngx_http_xngin_ctx_t *rctx, uint32_t fl)
 
     if (rctx->tap_pkt) {
         if (ngx_http_xngin_tap_commit(rctx, fl) != NGX_OK) {
-            return NGX_ERROR;
+            goto failed;
         }
 
     } else if (ngx_http_xngin_conn_queue(conn,
@@ -1564,7 +1553,7 @@ ngx_http_xngin_tap_last(ngx_http_xngin_ctx_t *rctx, uint32_t fl)
                    rctx->stream_id, rctx->frame_id++, NULL, 0)
                != NGX_OK)
     {
-        return NGX_ERROR;
+        goto failed;
     }
 
     /* conn was picked from the group tap_start counted on */
@@ -1573,7 +1562,12 @@ ngx_http_xngin_tap_last(ngx_http_xngin_ctx_t *rctx, uint32_t fl)
     }
 
     ngx_http_xngin_tap_finish(rctx, 0);
-    return NGX_OK;
+    return;
+
+failed:
+
+    /* the agent has no LAST */
+    ngx_http_xngin_tap_finish(rctx, 1);
 }
 
 
@@ -1618,7 +1612,7 @@ ngx_http_xngin_tap_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *rctx,
     u_char                    *mpos, *p;
 
     /* conn != NULL: every path that clears it either finishes the tap
-       (tap_done) or detaches resp_ctx, and the body filter calls us
+       (state DONE) or detaches resp_ctx, and the body filter calls us
        for neither */
 
     lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
@@ -1647,7 +1641,7 @@ ngx_http_xngin_tap_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *rctx,
 
     cl_n = r->headers_out.content_length_n;
 
-    for (cl = in; cl && !rctx->tap_done; cl = cl->next) {
+    for (cl = in; cl && rctx->state == XNAP_ST_SENT; cl = cl->next) {
         b = cl->buf;
         if (b == NULL) {
             continue;
@@ -1661,12 +1655,8 @@ ngx_http_xngin_tap_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *rctx,
             n = b->last - b->pos;
 
         } else if (b->in_file && b->file_last > b->file_pos) {
-            if (ngx_http_xngin_tap_last(rctx, XNAP_FL_BODY_LAST
-                                              | XNAP_FL_BODY_TRUNCATED)
-                != NGX_OK)
-            {
-                goto failed;
-            }
+            ngx_http_xngin_tap_last(rctx, XNAP_FL_BODY_LAST
+                                          | XNAP_FL_BODY_TRUNCATED);
             break;
 
         } else {
@@ -1743,27 +1733,23 @@ ngx_http_xngin_tap_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *rctx,
             left -= k;
         }
 
-        if (fl == 0) {
-            continue;
+        if (fl) {
+            ngx_http_xngin_tap_last(rctx, fl);
         }
+    }
 
-        if (ngx_http_xngin_tap_last(rctx, fl) != NGX_OK) {
+    if (flush && rctx->tap_pkt && rctx->tap_fill) {
+        if (!ngx_http_xngin_conn_tap_room(conn, rctx->tap_pkt)) {
+            ngx_http_xngin_tap_last(rctx, XNAP_FL_BODY_LAST
+                                          | XNAP_FL_BODY_TRUNCATED);
+
+        } else if (ngx_http_xngin_tap_commit(rctx, 0) != NGX_OK) {
             goto failed;
         }
     }
 
-    if (flush && rctx->tap_pkt && rctx->tap_fill
-        && (ngx_http_xngin_conn_tap_room(conn, rctx->tap_pkt)
-            ? ngx_http_xngin_tap_commit(rctx, 0)
-            : ngx_http_xngin_tap_last(rctx, XNAP_FL_BODY_LAST
-                                            | XNAP_FL_BODY_TRUNCATED))
-           != NGX_OK)
-    {
-        goto failed;
-    }
-
     /* tap_last already posted (and released conn) when the tap ended */
-    if (!rctx->tap_done) {
+    if (rctx->state == XNAP_ST_SENT) {
         ngx_http_xngin_conn_post(conn);
     }
 
@@ -2130,6 +2116,9 @@ ngx_http_xngin_resp_notify(ngx_http_request_t *r,
         return NGX_ERROR;
     }
 
+    /* status stays the first field: tap_open rewrites it in place at
+       XNAP_RESP_STATUS_OFF (a tapped status, 200-999, is always a
+       2-byte varint) */
     ngx_xnap_wbuf_kv_name(wb, "status");
     ngx_xnap_wbuf_u8(wb, XNAP_VT_UINT32);
     ngx_xnap_wbuf_varint(wb, r->headers_out.status);
@@ -2305,16 +2294,13 @@ ngx_http_xngin_resp_notify_bound(ngx_http_request_t *r)
 
 
 /* keep a tap's encoded NOTIFY for tap_open */
-static ngx_int_t
+static void
 ngx_http_xngin_tap_pend(ngx_http_xngin_ctx_t *rctx, ngx_xnap_pkt_t *pkt,
     size_t len)
 {
     rctx->tap_pkt = pkt;
     rctx->tap_fill = len;
-    rctx->tap_status = rctx->r->headers_out.status;
     rctx->tap_pending = 1;
-
-    return NGX_OK;
 }
 
 
@@ -2333,7 +2319,6 @@ ngx_http_xngin_resp_dispatch(ngx_http_xngin_ctx_t *rctx)
     size_t                     bound;
     ngx_int_t                  rc, sent_notify = 0;
     uint32_t                   flags = 0, caps;
-    u_char                     ftap = 0;
 
     t0 = ngx_http_xngin_t0();
 
@@ -2384,11 +2369,6 @@ ngx_http_xngin_resp_dispatch(ngx_http_xngin_ctx_t *rctx)
         flags |= XNAP_FL_NOTIFY_HAS_BODY;
     }
 
-    if (rctx->tap) {
-        flags |= XNAP_FL_NOTIFY_ASYNC;
-        ftap = XNAP_FRAME_TAP;
-    }
-
     /* fast path: encode the NOTIFY straight into a send pkt — no
        staging buffer, no payload memcpy */
     bound = ngx_http_xngin_resp_notify_bound(r);
@@ -2401,13 +2381,14 @@ ngx_http_xngin_resp_dispatch(ngx_http_xngin_ctx_t *rctx)
                                          wb.pos - buf) == NGX_OK)
         {
             if (rctx->tap) {
-                return ngx_http_xngin_tap_pend(rctx, pkt, wb.pos - buf);
+                ngx_http_xngin_tap_pend(rctx, pkt, wb.pos - buf);
+                return NGX_OK;
             }
 
             ngx_http_xngin_stream_add(conn, rctx->stream_id, rctx);
 
             rc = ngx_http_xngin_conn_pkt_commit(conn, pkt,
-                        XNAP_FRAME_NOTIFY | ftap, flags,
+                        XNAP_FRAME_NOTIFY, flags,
                         rctx->stream_id, rctx->frame_id++,
                         wb.pos - buf);
             if (rc == NGX_OK) {
@@ -2457,12 +2438,13 @@ ngx_http_xngin_resp_dispatch(ngx_http_xngin_ctx_t *rctx)
                 return NGX_ERROR;
             }
             ngx_memcpy(buf, wb.start, wb.pos - wb.start);
-            return ngx_http_xngin_tap_pend(rctx, pkt, wb.pos - wb.start);
+            ngx_http_xngin_tap_pend(rctx, pkt, wb.pos - wb.start);
+            return NGX_OK;
         }
 
         ngx_http_xngin_stream_add(conn, rctx->stream_id, rctx);
 
-        if (ngx_http_xngin_conn_queue(conn, XNAP_FRAME_NOTIFY | ftap, flags,
+        if (ngx_http_xngin_conn_queue(conn, XNAP_FRAME_NOTIFY, flags,
                                      rctx->stream_id, rctx->frame_id++,
                                      wb.start, wb.pos - wb.start)
             != NGX_OK)
@@ -2517,12 +2499,8 @@ ngx_http_xngin_resp_timeout(ngx_event_t *ev)
 
     if (rctx->tap) {
         /* tap deadline: end it with the prefix the agent already has */
-        if (ngx_http_xngin_tap_last(rctx, XNAP_FL_BODY_LAST
-                                          | XNAP_FL_BODY_TRUNCATED)
-            != NGX_OK)
-        {
-            ngx_http_xngin_tap_finish(rctx, 1);
-        }
+        ngx_http_xngin_tap_last(rctx, XNAP_FL_BODY_LAST
+                                      | XNAP_FL_BODY_TRUNCATED);
         return;
     }
 
