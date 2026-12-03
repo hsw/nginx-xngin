@@ -446,45 +446,67 @@ def test_tap_prefix_truncated_cl_chunked_close(stack):
         be.close()
 
 
-def test_tap_body_over_proxy_buffers_temp_file(stack):
+@pytest.mark.parametrize("sendfile", ["off", "on"])
+def test_tap_body_over_proxy_buffers_temp_file(stack, sendfile):
     """upstream faster than the client: the proxied body spills to a
-    temp file and reaches the tap as in_file bufs"""
+    temp file.  sendfile off: nginx reads it back into memory and the tap
+    copies the whole prefix; sendfile on: the copy ends at the first
+    file-backed buf (LAST|TRUNCATED), the tap never reads the file"""
     src = _big_html() * 40          # ~8 MiB: beyond loopback buffering
     be, s = _tap(stack, {"/t/tf": {"headers": {"Content-Type": "text/html"},
                                    "body": src}},
                  extra="proxy_buffers 4 4k; proxy_buffer_size 4k; "
                        "proxy_max_temp_file_size 10m; "
-                       "proxy_temp_file_write_size 8k;",
+                       f"proxy_temp_file_write_size 8k; sendfile {sendfile};"
+                       " xngin_res_body_max 16m;",
                  loglevel=LOGLEVEL)
     try:
         c = _slow_client(s.listen_port, "/t/tf")
         time.sleep(1.0)            # let nginx spill to the temp file
         assert _drain(c) == src
-        _check_prefix(s, "/t/tf", src)
         # the proxied body went through a temp file (warn level)
         assert "buffered to a temporary file" in s.error_log()
+        if sendfile == "off":
+            _check_prefix(s, "/t/tf", src, cap=16 << 20)
+            return
+        _, rs = _one(s, "/t/tf")
+        assert len(rs) == 1, rs
+        r = rs[0]
+        assert r["last"] and r["trunc"] and not r["aborted"], r
+        assert r["len"] < len(src), r["len"]
+        assert r["sha"] == hashlib.sha256(src[:r["len"]]).hexdigest()
+        assert group_stat(s)["tap_trunc"] == 1
     finally:
         be.close()
 
 
-def test_tap_static_file_sendfile(stack, tmp_path):
+@pytest.mark.parametrize("sendfile", ["off", "on"])
+def test_tap_static_file_sendfile(stack, tmp_path, sendfile):
+    """sendfile off: nginx reads the file into memory, the tap copies the
+    prefix; sendfile on: the body stays in the file and the tap sends
+    headers and an empty LAST|TRUNCATED, reading nothing"""
     d = tmp_path / "www"
     d.mkdir()
     src = _big_html()
     (d / "p.html").write_bytes(src)
     s = stack(agents_rules=[ALLOW], loc_blocks=(
-        f"location /s/ {{ alias {d}/; sendfile on; "
+        f"location /s/ {{ alias {d}/; sendfile {sendfile}; "
         "types { text/html html; } "
-        "xngin_group waf; xngin_response async; }\n")).start()
+        "xngin_group waf; xngin_response async; }\n"
+        "location = /status { xngin_status; }\n")).start()
     for _ in range(8):          # ETag/Last-Modified: RP-1 regression too
         st, _, body, _ = raw_get(s.listen_port, "/s/p.html")
         assert st == 200 and body == src
     _, rs = _one(s, "/s/p.html", n=8)
     assert len(rs) == 8
+    n = 64 * 1024 if sendfile == "off" else 0
     for r in rs:
-        assert r["len"] == 64 * 1024 and r["trunc"] and r["last"]
-        assert r["sha"] == hashlib.sha256(src[:65536]).hexdigest()
+        assert r["len"] == n and r["trunc"] and r["last"], r
+        assert not r["aborted"]
+        assert r["sha"] == hashlib.sha256(src[:n]).hexdigest()
         assert r["headers"].get("etag")
+    g = group_stat(s)
+    assert g["tap_sent"] == 8 and g["tap_trunc"] == 8, g
     assert "signal" not in s.error_log()
 
 
@@ -1239,9 +1261,10 @@ def test_tap_agent_killed_mid_tap(stack):
         be.close()
 
 
-def test_tap_file_read_failure_sends_abort(stack, tmp_path):
-    """the tap cannot read the file-backed body (truncated under a
-    cached descriptor): the agent gets ABORT, not a stream left open"""
+def test_tap_never_reads_file_backed_body(stack, tmp_path):
+    """the tap does not read a file-backed body: truncated under a cached
+    descriptor, the file fails nginx's sendfile, while the tap has
+    already ended with an empty LAST|TRUNCATED (no read, no ABORT)"""
     d = tmp_path / "www"
     d.mkdir()
     f = d / "p.html"
@@ -1260,9 +1283,12 @@ def test_tap_file_read_failure_sends_abort(stack, tmp_path):
     raw_get(s.listen_port, "/s/p.html")
     _, rs = _one(s, "/s/p.html", n=2)
     assert len(rs) == 2, rs
-    assert rs[0]["last"] and not rs[0]["aborted"]
-    assert rs[1]["aborted"] and not rs[1]["last"], rs[1]
+    for r in rs:
+        assert r["last"] and r["trunc"] and r["len"] == 0, r
+        assert not r["aborted"]
+    assert s.agents[0].stats()["aborts"] == 0
     assert group_stat(s)["agents"][0]["conns"][0]["streams"] == 0
+    assert "was truncated" in s.error_log()   # nginx's own sendfile
     assert "signal" not in s.error_log()
 
 

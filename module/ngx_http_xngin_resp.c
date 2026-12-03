@@ -1553,10 +1553,12 @@ ngx_http_xngin_tap_commit(ngx_http_xngin_ctx_t *rctx, uint32_t flags)
 
 /*
  * Copy the tapped prefix into BODY frames, packed up to the frame cap
- * across bufs and body-filter calls (memory copied, file ranges read
- * into the pkt).  A frame goes out when full and more bytes follow, on
- * the terminal buf (LAST, or LAST|TRUNCATED at the cap), or after a
- * flush buf.  An unfinished frame is dropped on abort.
+ * across bufs and body-filter calls.  Only memory bufs are copied: a
+ * file-backed buf (sendfile) would need a disk read nginx doesn't do
+ * here, so the copy ends there.  A frame goes out when full and more
+ * bytes follow, on the terminal buf (LAST, or LAST|TRUNCATED at the cap
+ * or a file-backed buf), or after a flush buf.  An unfinished frame is
+ * dropped on abort.
  */
 static void
 ngx_http_xngin_tap_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *rctx,
@@ -1567,8 +1569,7 @@ ngx_http_xngin_tap_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *rctx,
     ngx_chain_t               *cl;
     ngx_buf_t                 *b;
     size_t                     chunk_max, room, n, want, left, est, k;
-    off_t                      fpos, cl_n;
-    ssize_t                    got;
+    off_t                      cl_n;
     uint32_t                   fl;
     unsigned                   last, chain_last, flush;
     u_char                    *mpos, *p;
@@ -1593,8 +1594,9 @@ ngx_http_xngin_tap_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *rctx,
         }
         if (ngx_buf_in_memory(b)) {
             left += b->last - b->pos;
-        } else if (b->in_file) {
-            left += (size_t) (b->file_last - b->file_pos);
+        } else if (b->in_file && b->file_last > b->file_pos) {
+            chain_last = 1;     /* the copy ends here */
+            break;
         }
         chain_last |= b->last_buf || b->last_in_chain;
         flush |= b->flush;
@@ -1614,8 +1616,16 @@ ngx_http_xngin_tap_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *rctx,
 
         if (ngx_buf_in_memory(b)) {
             n = b->last - b->pos;
-        } else if (b->in_file) {
-            n = (size_t) (b->file_last - b->file_pos);
+
+        } else if (b->in_file && b->file_last > b->file_pos) {
+            if (ngx_http_xngin_tap_last(rctx, XNAP_FL_BODY_LAST
+                                              | XNAP_FL_BODY_TRUNCATED)
+                != NGX_OK)
+            {
+                goto failed;
+            }
+            break;
+
         } else {
             n = 0;
         }
@@ -1630,7 +1640,6 @@ ngx_http_xngin_tap_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *rctx,
         }
 
         mpos = b->pos;
-        fpos = b->file_pos;
 
         while (want) {
             /* a full frame ships only once more bytes need room, so
@@ -1670,20 +1679,8 @@ ngx_http_xngin_tap_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *rctx,
             p = rctx->tap_pkt->data + XNAP_PKT_HEADROOM + rctx->tap_fill;
             k = ngx_min(want, rctx->tap_pcap - rctx->tap_fill);
 
-            if (ngx_buf_in_memory(b)) {
-                ngx_memcpy(p, mpos, k);
-                mpos += k;
-
-            } else {
-                /* file-backed: blocking pread of at most res_body_max
-                   per response, outside aio */
-                got = ngx_read_file(b->file, p, k, fpos);
-                if (got <= 0) {
-                    goto failed;
-                }
-                k = (size_t) got;
-                fpos += got;
-            }
+            ngx_memcpy(p, mpos, k);
+            mpos += k;
 
             rctx->tap_fill += k;
             rctx->tap_len += k;
@@ -1716,7 +1713,7 @@ ngx_http_xngin_tap_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *rctx,
 
 failed:
 
-    /* read, alloc or queue failure, or the conn died under us
+    /* alloc or queue failure, or the conn died under us
        (conn_failed may already have run): the agent has no LAST —
        ABORT the stream and free its slot */
     ngx_http_xngin_tap_finish(rctx, 1);
