@@ -57,12 +57,32 @@ ngx_http_xngin_hdr_pass(ngx_http_xngin_loc_conf_t *lcf, ngx_str_t *key)
 }
 
 
+/* the filter gate for emit_headers: with "coding" set (http-response
+   "headers") content-encoding always passes — the agent decodes the
+   BODY frames by it, so a filter hiding it would make the agent
+   inspect compressed bytes as plaintext */
+static unsigned
+ngx_http_xngin_hdr_emit(ngx_http_xngin_loc_conf_t *lcf, ngx_str_t *key,
+    ngx_uint_t coding)
+{
+    if (coding
+        && key->len == sizeof("content-encoding") - 1
+        && ngx_strncasecmp(key->data, (u_char *) "content-encoding",
+                           key->len) == 0)
+    {
+        return 1;
+    }
+
+    return ngx_http_xngin_hdr_pass(lcf, key);
+}
+
+
 /* shared two-pass KVL header emitter (http-request "headers" and
    http-response "headers"/"req-headers"): exact payload length first,
    then entries straight into wb — no staging buffer, no copy */
 ngx_int_t
 ngx_http_xngin_emit_headers(ngx_xnap_wbuf_t *wb, const char *kvl_name,
-    ngx_list_t *list, ngx_http_xngin_loc_conf_t *lcf)
+    ngx_list_t *list, ngx_http_xngin_loc_conf_t *lcf, ngx_uint_t coding)
 {
     ngx_list_part_t  *part;
     ngx_table_elt_t  *h;
@@ -86,7 +106,7 @@ ngx_http_xngin_emit_headers(ngx_xnap_wbuf_t *wb, const char *kvl_name,
             continue;
         }
 
-        if (!ngx_http_xngin_hdr_pass(lcf, &h[i].key)) {
+        if (!ngx_http_xngin_hdr_emit(lcf, &h[i].key, coding)) {
             continue;
         }
 
@@ -119,7 +139,7 @@ ngx_http_xngin_emit_headers(ngx_xnap_wbuf_t *wb, const char *kvl_name,
             continue;
         }
 
-        if (!ngx_http_xngin_hdr_pass(lcf, &h[i].key)) {
+        if (!ngx_http_xngin_hdr_emit(lcf, &h[i].key, coding)) {
             continue;
         }
 
@@ -294,7 +314,7 @@ ngx_http_xngin_build_notify(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
 
     /* request headers as a filtered KVL */
     if (ngx_http_xngin_emit_headers(wb, "headers", &r->headers_in.headers,
-                                    lcf) != NGX_OK)
+                                    lcf, 0) != NGX_OK)
     {
         return NGX_ERROR;
     }
