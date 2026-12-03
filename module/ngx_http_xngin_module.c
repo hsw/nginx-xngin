@@ -253,7 +253,7 @@ static ngx_command_t ngx_http_xngin_commands[] = {
       NULL },
 
     { ngx_string("xngin_header_include"),
-      NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_TAKE1,
+      NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_1MORE,
       ngx_http_xngin_header_add,
       NGX_HTTP_LOC_CONF_OFFSET,
       offsetof(ngx_http_xngin_loc_conf_t, hdr_include),
@@ -274,7 +274,7 @@ static ngx_command_t ngx_http_xngin_commands[] = {
       NULL },
 
     { ngx_string("xngin_header_exclude"),
-      NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_TAKE1,
+      NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_1MORE,
       ngx_http_xngin_header_add,
       NGX_HTTP_LOC_CONF_OFFSET,
       offsetof(ngx_http_xngin_loc_conf_t, hdr_exclude),
@@ -1393,20 +1393,33 @@ ngx_http_xngin_var_add(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 }
 
 
-/* xngin_header_include/exclude <name>: allowlist for request/response
+/* RFC 9110 tchar: a header field-name character */
+static ngx_uint_t
+ngx_http_xngin_is_tchar(u_char c)
+{
+    static u_char  punct[] = "!#$%&'*+-.^_`|~";
+
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        || (c >= '0' && c <= '9'))
+    {
+        return 1;
+    }
+
+    return ngx_strlchr(punct, punct + sizeof(punct) - 1, c) != NULL;
+}
+
+
+/* xngin_header_include/exclude <name> ...: allowlist for request/response
    headers forwarded to the agent (Cookie/Authorization hygiene) */
 static char *
 ngx_http_xngin_header_add(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 {
     ngx_http_xngin_loc_conf_t *lcf = conf;
     ngx_str_t                 *value, *f;
+    ngx_uint_t                 i, j;
     ngx_array_t              **a;
 
     value = cf->args->elts;
-
-    if (value[1].len == 0) {
-        return "empty header name";
-    }
 
     a = (ngx_array_t **) ((u_char *) lcf + cmd->offset);
 
@@ -1417,17 +1430,33 @@ ngx_http_xngin_header_add(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
         }
     }
 
-    f = ngx_array_push(*a);
-    if (f == NULL) {
-        return NGX_CONF_ERROR;
-    }
+    for (i = 1; i < cf->args->nelts; i++) {
 
-    f->len = value[1].len;
-    f->data = ngx_pnalloc(cf->pool, value[1].len);
-    if (f->data == NULL) {
-        return NGX_CONF_ERROR;
+        if (value[i].len == 0) {
+            return "empty header name";
+        }
+
+        for (j = 0; j < value[i].len; j++) {
+            if (!ngx_http_xngin_is_tchar(value[i].data[j])) {
+                ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                                   "xngin: invalid header name \"%V\"",
+                                   &value[i]);
+                return NGX_CONF_ERROR;
+            }
+        }
+
+        f = ngx_array_push(*a);
+        if (f == NULL) {
+            return NGX_CONF_ERROR;
+        }
+
+        f->len = value[i].len;
+        f->data = ngx_pnalloc(cf->pool, value[i].len);
+        if (f->data == NULL) {
+            return NGX_CONF_ERROR;
+        }
+        ngx_strlow(f->data, value[i].data, value[i].len);
     }
-    ngx_strlow(f->data, value[1].data, value[1].len);
 
     return NGX_CONF_OK;
 }
