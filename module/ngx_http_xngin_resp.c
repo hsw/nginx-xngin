@@ -1381,7 +1381,8 @@ ngx_http_xngin_tap_finish(ngx_http_xngin_ctx_t *rctx, ngx_uint_t send_abort)
 
     if (send_abort) {
         /* queue, not send: this may run inside the body filter */
-        (void) ngx_http_xngin_conn_queue(conn, XNAP_FRAME_ABORT, 0,
+        (void) ngx_http_xngin_conn_queue(conn,
+                                         XNAP_FRAME_ABORT | XNAP_FRAME_TAP, 0,
                                          rctx->stream_id, rctx->frame_id++,
                                          NULL, 0);
     }
@@ -1402,7 +1403,8 @@ ngx_http_xngin_tap_last(ngx_http_xngin_ctx_t *rctx, uint32_t fl)
             return NGX_ERROR;
         }
 
-    } else if (ngx_http_xngin_conn_queue(conn, XNAP_FRAME_BODY, fl,
+    } else if (ngx_http_xngin_conn_queue(conn,
+                   XNAP_FRAME_BODY | XNAP_FRAME_TAP, fl,
                    rctx->stream_id, rctx->frame_id++, NULL, 0)
                != NGX_OK)
     {
@@ -1428,7 +1430,8 @@ ngx_http_xngin_tap_commit(ngx_http_xngin_ctx_t *rctx, uint32_t flags)
     rctx->tap_pkt = NULL;
 
     /* commit frees the pkt itself on error */
-    return ngx_http_xngin_conn_pkt_commit(rctx->conn, pkt, XNAP_FRAME_BODY,
+    return ngx_http_xngin_conn_pkt_commit(rctx->conn, pkt,
+                                          XNAP_FRAME_BODY | XNAP_FRAME_TAP,
                                           flags, rctx->stream_id,
                                           rctx->frame_id++, rctx->tap_fill);
 }
@@ -2151,6 +2154,7 @@ ngx_http_xngin_resp_dispatch(ngx_http_xngin_ctx_t *rctx)
     size_t                     bound;
     ngx_int_t                  rc, sent_notify = 0;
     uint32_t                   flags = 0, caps;
+    u_char                     ftap = 0;
 
     t0 = ngx_http_xngin_t0();
 
@@ -2207,6 +2211,7 @@ ngx_http_xngin_resp_dispatch(ngx_http_xngin_ctx_t *rctx)
 
     if (rctx->tap) {
         flags |= XNAP_FL_NOTIFY_ASYNC;
+        ftap = XNAP_FRAME_TAP;
     }
 
     /* fast path: encode the NOTIFY straight into a send pkt — no
@@ -2223,7 +2228,7 @@ ngx_http_xngin_resp_dispatch(ngx_http_xngin_ctx_t *rctx)
             ngx_http_xngin_stream_add(conn, rctx->stream_id, rctx);
 
             rc = ngx_http_xngin_conn_pkt_commit(conn, pkt,
-                        XNAP_FRAME_NOTIFY, flags,
+                        XNAP_FRAME_NOTIFY | ftap, flags,
                         rctx->stream_id, rctx->frame_id++,
                         wb.pos - buf);
             if (rc == NGX_OK) {
@@ -2268,7 +2273,7 @@ ngx_http_xngin_resp_dispatch(ngx_http_xngin_ctx_t *rctx)
 
         ngx_http_xngin_stream_add(conn, rctx->stream_id, rctx);
 
-        if (ngx_http_xngin_conn_queue(conn, XNAP_FRAME_NOTIFY, flags,
+        if (ngx_http_xngin_conn_queue(conn, XNAP_FRAME_NOTIFY | ftap, flags,
                                      rctx->stream_id, rctx->frame_id++,
                                      wb.start, wb.pos - wb.start)
             != NGX_OK)
@@ -2871,7 +2876,8 @@ ngx_http_xngin_resp_abort(ngx_http_xngin_ctx_t *ctx)
         /* a tap still holding its conn never queued LAST (tap_finish
            clears conn on every other end) */
         if (st == XNAP_ST_SENT) {
-            ngx_http_xngin_conn_send(conn, XNAP_FRAME_ABORT,
+            ngx_http_xngin_conn_send(conn, XNAP_FRAME_ABORT
+                                     | (rctx->tap ? XNAP_FRAME_TAP : 0),
                                      0, rctx->stream_id,
                                      rctx->frame_id++, NULL, 0);
         }

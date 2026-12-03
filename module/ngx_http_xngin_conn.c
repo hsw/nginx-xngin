@@ -522,6 +522,94 @@ ngx_http_xngin_pkt_discard(ngx_http_xngin_conn_t *c, ngx_xnap_pkt_t *pkt)
 }
 
 
+/* bound the tap bytes the kernel holds ahead of request frames */
+static void
+ngx_http_xngin_tap_lowat(ngx_http_xngin_conn_t *c)
+{
+#ifdef TCP_NOTSENT_LOWAT
+    int  v = XNAP_TAP_NOTSENT_LOWAT;
+
+    if (c->tap_lowat) {
+        return;
+    }
+
+    c->tap_lowat = 1;
+
+#if (NGX_HAVE_UNIX_DOMAIN)
+    if (c->pc.sockaddr->sa_family == AF_UNIX) {
+        return;
+    }
+#endif
+
+    if (setsockopt(c->pc.connection->fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT,
+                   (const void *) &v, sizeof(int))
+        == -1)
+    {
+        ngx_log_error(NGX_LOG_WARN, ngx_cycle->log, ngx_socket_errno,
+                      "xngin: setsockopt(TCP_NOTSENT_LOWAT) to %V failed",
+                      &c->agent->url_text);
+    }
+#endif
+}
+
+
+/* link one frame (pkts first..last) into the out queue.  A tap frame
+   goes to the tail; any other frame goes ahead of the queued tap
+   frames not yet on the wire (a tap frame is one pkt, so that is a
+   frame boundary).  No tap frames queued: a plain tail append */
+static void
+ngx_http_xngin_out_link(ngx_http_xngin_conn_t *c, ngx_xnap_pkt_t *first,
+    ngx_xnap_pkt_t *last, ngx_uint_t tap)
+{
+    ngx_xnap_pkt_t  **link, **pp;
+    size_t            busy, off;
+
+    if (c->out == NULL) {
+        c->write_since = ngx_current_msec;
+    }
+
+    if (tap) {
+        if (c->tap_link == NULL) {
+            c->tap_link = c->out_tail;
+            ngx_http_xngin_tap_lowat(c);
+        }
+        link = c->out_tail;
+
+    } else if (c->tap_link == NULL) {
+        link = c->out_tail;
+
+    } else {
+        /* step over tap pkts already partly sent: a mid-write head,
+           or the bytes of a TLS record awaiting its retry */
+        busy = c->out_busy;
+        if (c->out && c->out->pos != c->out->frame) {
+            busy = ngx_max(busy, (size_t) (c->out->last - c->out->pos));
+        }
+
+        link = c->tap_link;
+        off = 0;
+
+        for (pp = &c->out; pp != link && off < busy; pp = &(*pp)->next) {
+            off += (*pp)->last - (*pp)->pos;
+        }
+
+        while (off < busy && *link) {
+            off += (*link)->last - (*link)->pos;
+            link = &(*link)->next;
+        }
+
+        c->tap_link = &last->next;
+    }
+
+    last->next = *link;
+    *link = first;
+
+    if (c->out_tail == link) {
+        c->out_tail = &last->next;
+    }
+}
+
+
 ngx_int_t
 ngx_http_xngin_conn_queue(ngx_http_xngin_conn_t *c, u_char type,
     uint32_t flags, uint64_t sid, uint64_t fid, u_char *payload, size_t len)
@@ -529,10 +617,14 @@ ngx_http_xngin_conn_queue(ngx_http_xngin_conn_t *c, u_char type,
     ngx_xnap_pkt_t *pkt;
     size_t          flen, hlen;
     u_char         *p;
+    ngx_uint_t      tap;
 
     if (c->down || c->pc.connection == NULL) {
         return NGX_ERROR;
     }
+
+    tap = type & XNAP_FRAME_TAP;
+    type &= ~XNAP_FRAME_TAP;
 
     flen = 1 + 4 + ngx_xnap_varint_len(sid) + ngx_xnap_varint_len(fid);
 
@@ -568,17 +660,12 @@ ngx_http_xngin_conn_queue(ngx_http_xngin_conn_t *c, u_char type,
     pkt->pos = pkt->data;
     pkt->last = p;
     pkt->frame = pkt->data;
-    pkt->next = NULL;
 
-    if (c->out == NULL) {
-        c->write_since = ngx_current_msec;
-    }
     c->out_bytes += pkt->last - pkt->pos;
     pkt->charge = sizeof(ngx_xnap_pkt_t) + pkt->cap;
     c->out_mem += pkt->charge;
 
-    *c->out_tail = pkt;
-    c->out_tail = &pkt->next;
+    ngx_http_xngin_out_link(c, pkt, pkt, tap);
 
     return NGX_OK;
 }
@@ -689,6 +776,7 @@ ngx_http_xngin_conn_queue_ref(ngx_http_xngin_conn_t *c, u_char type,
     ngx_xnap_pkt_t  *pkt, *ext;
     size_t           flen, hlen;
     u_char          *p;
+    ngx_uint_t       tap;
 
     if (len == 0 || payload == NULL) {
         return ngx_http_xngin_conn_queue(c, type, flags, sid, fid,
@@ -698,6 +786,9 @@ ngx_http_xngin_conn_queue_ref(ngx_http_xngin_conn_t *c, u_char type,
     if (c->down || c->pc.connection == NULL) {
         return NGX_ERROR;
     }
+
+    tap = type & XNAP_FRAME_TAP;
+    type &= ~XNAP_FRAME_TAP;
 
     flen = 1 + 4 + ngx_xnap_varint_len(sid) + ngx_xnap_varint_len(fid);
 
@@ -730,7 +821,6 @@ ngx_http_xngin_conn_queue_ref(ngx_http_xngin_conn_t *c, u_char type,
     pkt->last = p;
     pkt->frame = pkt->data;
     pkt->owner = NULL;
-    pkt->next = NULL;
 
     ext = c->free_ext;
     if (ext) {
@@ -749,11 +839,7 @@ ngx_http_xngin_conn_queue_ref(ngx_http_xngin_conn_t *c, u_char type,
     ext->frame = payload;
     ext->cap = 0;
     ext->owner = owner;
-    ext->next = NULL;
 
-    if (c->out == NULL) {
-        c->write_since = ngx_current_msec;
-    }
     c->out_bytes += (pkt->last - pkt->pos) + (ext->last - ext->pos);
     pkt->charge = sizeof(ngx_xnap_pkt_t) + pkt->cap;
     ext->charge = sizeof(ngx_xnap_pkt_t) + len;
@@ -761,10 +847,8 @@ ngx_http_xngin_conn_queue_ref(ngx_http_xngin_conn_t *c, u_char type,
     c->nborrowed++;
     ngx_http_xngin_borrowed_pkts++;
 
-    *c->out_tail = pkt;
-    c->out_tail = &pkt->next;
-    *c->out_tail = ext;
-    c->out_tail = &ext->next;
+    pkt->next = ext;
+    ngx_http_xngin_out_link(c, pkt, ext, tap);
 
     return NGX_OK;
 }
@@ -818,6 +902,10 @@ ngx_http_xngin_conn_materialize(ngx_http_xngin_conn_t *c, ngx_pool_t *owner)
 
         if (c->out_tail == &pkt->next) {
             c->out_tail = &np->next;
+        }
+
+        if (c->tap_link == &pkt->next) {
+            c->tap_link = &np->next;
         }
 
         *pp = np;
@@ -880,8 +968,12 @@ ngx_http_xngin_conn_pkt_commit(ngx_http_xngin_conn_t *c, ngx_xnap_pkt_t *pkt,
     u_char type, uint32_t flags, uint64_t sid, uint64_t fid,
     size_t payload_len)
 {
-    size_t   flen;
-    u_char  *payload, *p;
+    size_t      flen;
+    u_char     *payload, *p;
+    ngx_uint_t  tap;
+
+    tap = type & XNAP_FRAME_TAP;
+    type &= ~XNAP_FRAME_TAP;
 
     payload = pkt->data + XNAP_PKT_HEADROOM;
     flen = 1 + 4 + ngx_xnap_varint_len(sid) + ngx_xnap_varint_len(fid)
@@ -912,17 +1004,12 @@ ngx_http_xngin_conn_pkt_commit(ngx_http_xngin_conn_t *c, ngx_xnap_pkt_t *pkt,
     p = xnap_enc_varint(p, fid);
 
     pkt->last = payload + payload_len;
-    pkt->next = NULL;
 
-    if (c->out == NULL) {
-        c->write_since = ngx_current_msec;
-    }
     c->out_bytes += pkt->last - pkt->pos;
     pkt->charge = sizeof(ngx_xnap_pkt_t) + pkt->cap;
     c->out_mem += pkt->charge;
 
-    *c->out_tail = pkt;
-    c->out_tail = &pkt->next;
+    ngx_http_xngin_out_link(c, pkt, pkt, tap);
 
     return NGX_OK;
 }
@@ -1013,10 +1100,13 @@ ngx_http_xngin_conn_flush(ngx_http_xngin_conn_t *c)
             }
 
             if (n == NGX_AGAIN) {
+                /* SSL_write is retried with these bytes */
+                c->out_busy = fill;
                 nc->write->ready = 0;
                 return NGX_AGAIN;
             }
 
+            c->out_busy = 0;
             c->out_bytes -= n;
 
             /* consume n bytes across the pkt queue */
@@ -1030,8 +1120,12 @@ ngx_http_xngin_conn_flush(ngx_http_xngin_conn_t *c)
                 }
                 n -= i;
                 c->out = pkt->next;
+                if (c->tap_link == &pkt->next) {
+                    c->tap_link = &c->out;
+                }
                 if (c->out == NULL) {
                     c->out_tail = &c->out;
+                    c->tap_link = NULL;
                 }
                 c->out_mem -= pkt->charge;
                 if (pkt->owner) {
@@ -1085,8 +1179,12 @@ ngx_http_xngin_conn_flush(ngx_http_xngin_conn_t *c)
             }
             n -= i;
             c->out = pkt->next;
+            if (c->tap_link == &pkt->next) {
+                c->tap_link = &c->out;
+            }
             if (c->out == NULL) {
                 c->out_tail = &c->out;
+                c->tap_link = NULL;
             }
             c->out_mem -= pkt->charge;
             if (pkt->owner) {
@@ -1686,6 +1784,9 @@ ngx_http_xngin_conn_close(ngx_http_xngin_conn_t *c)
     }
     c->out = NULL;
     c->out_tail = &c->out;
+    c->tap_link = NULL;
+    c->out_busy = 0;
+    c->tap_lowat = 0;
     c->out_bytes = 0;
     c->out_mem = 0;
     c->nborrowed = 0;

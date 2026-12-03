@@ -23,6 +23,10 @@
 #define XNAP_FRAME_PONG         0x09
 #define XNAP_FRAME_CONTROL      0x0A
 
+/* or'ed into the type passed to the conn queue functions (never sent):
+   a frame of an async response tap, queued behind request frames */
+#define XNAP_FRAME_TAP          0x80
+
 /* CONTROL ops target these ban stores */
 #define XNAP_BAN_IP             0
 #define XNAP_BAN_JA4            1
@@ -116,6 +120,11 @@
    per tap; open taps may pass it by one window each */
 #define XNAP_TAP_QUEUE_MIN      (4 * 1024 * 1024)
 #define XNAP_TAP_QUEUE_WINDOWS  8
+
+/* a conn that carried a tap keeps at most this many unsent bytes in
+   its TCP socket: tap bytes the kernel holds can't be overtaken by
+   request frames */
+#define XNAP_TAP_NOTSENT_LOWAT  (64 * 1024)
 
 /* a tap still open after this long (ms; a slow client paces it) is
    ended with LAST|TRUNCATED, freeing its stream slot */
@@ -226,6 +235,11 @@ struct ngx_http_xngin_conn_s {
 
     ngx_xnap_pkt_t         *out;
     ngx_xnap_pkt_t        **out_tail;
+    ngx_xnap_pkt_t        **tap_link;    /* non-NULL: queued tap frames
+                                            start here; other frames
+                                            are linked in ahead */
+    size_t                  out_busy;    /* head bytes of a TLS record
+                                            that must be resent as is */
     size_t                  out_bytes;   /* bytes still owed to the wire */
     size_t                  out_mem;     /* allocated bytes held by out */
     ngx_uint_t              nborrowed;   /* queued pkts with owner set */
@@ -254,6 +268,7 @@ struct ngx_http_xngin_conn_s {
     unsigned                down:1;
     unsigned                ssl:1;        /* group requires TLS */
     unsigned                ssl_ready:1;  /* TLS handshake complete */
+    unsigned                tap_lowat:1;  /* TCP_NOTSENT_LOWAT set */
 };
 
 #define XNAP_MAX_ADDRS          8

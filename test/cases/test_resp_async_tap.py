@@ -1521,3 +1521,113 @@ def test_tap_queue_limit_scales_with_window(stack):
         assert "signal" not in s.error_log()
     finally:
         be.close()
+
+
+def _inspected_under_load(s, path, secs):
+    """24 clients pull `path` while one client sends request-inspected
+    requests in a row: (statuses, inspected count, median latency s)"""
+    stop = time.time() + secs
+
+    def pull():
+        while time.time() < stop:
+            try:
+                raw_get(s.listen_port, path, timeout=10)
+            except OSError:
+                pass
+    th = [threading.Thread(target=pull) for _ in range(24)]
+    for t in th:
+        t.start()
+    time.sleep(1.0)
+    sts, lat = {}, []
+    while time.time() < stop - 0.5:
+        st, _, _, el = raw_get(s.listen_port, "/x", timeout=5)
+        sts[st] = sts.get(st, 0) + 1
+        lat.append(el)
+    for t in th:
+        t.join()
+    lat.sort()
+    return sts, len(lat), lat[len(lat) // 2]
+
+
+@pytest.mark.parametrize("groups", ["shared", "separate"])
+def test_tap_load_leaves_request_inspection_alone(stack, groups):
+    """taps on the group that also inspects requests (default 50ms
+    timeout, fail close) add no 503 and no latency to request
+    inspection: tap frames queue behind request frames.  Baseline: the
+    same load from an `xngin_response off` location"""
+    big = bytes(range(256)) * 4096         # 1 MiB
+    be = Backend({"/big": {"headers": {"Content-Type": "text/html"},
+                           "body": big, "chunk": 65536}})
+    rg = ("xngin_group req;" if groups == "shared"
+          else "xngin_response_group resp;")
+    loc = ("location /%s/ { xngin_enable off; %s xngin_response %s; "
+           "xngin_res_body_max 1m; proxy_pass http://127.0.0.1:%d/big; }\n")
+    try:
+        s = stack(agents_rules=[ALLOW, ALLOW], timeout="50ms", fail="close",
+                  extra_groups={"req": [0], "resp": [1]},
+                  loc_group="xngin_group req;",
+                  loc_blocks=(loc % ("off", rg, "off", be.port)
+                              + loc % ("tap", rg, "async", be.port)
+                              + "location = /status { xngin_status; }\n")
+                  ).start()
+        off, n_off, lat_off = _inspected_under_load(s, "/off/", 5)
+        tap, n_tap, lat_tap = _inspected_under_load(s, "/tap/", 5)
+        g = group_stat(s, "req" if groups == "shared" else "resp")
+        assert g["tap_sent"] > 0, g
+        bad_off = n_off - off.get(200, 0)
+        bad_tap = n_tap - tap.get(200, 0)
+        assert n_tap >= 20 and bad_tap <= bad_off + max(2, n_tap // 20), (
+            off, tap, g)
+        assert lat_tap <= 2 * lat_off + 0.02, (lat_off, lat_tap, off, tap)
+    finally:
+        be.close()
+
+
+@pytest.mark.parametrize("agent", ["unix", "tcp", "tls"])
+def test_tap_backlog_request_frames_keep_framing(stack, agent):
+    """request frames queued while a tap backlog waits on a stalled
+    agent go ahead of it at frame boundaries (behind a half-written tap
+    frame or a pending TLS record): every request gets its verdict within
+    the step timeout, and every tap arrives whole on the same conn.  TCP:
+    the agent's small window drains slowly, so tap bytes the socket took
+    ahead of the requests would hold them past the step timeout"""
+    src = _b64((128 if agent == "tcp" else 400) * 1024)
+    rules = dict(ALLOW, rcvbuf=4096, res_rules=[{
+        "match": {"uri_contains": "/t/stall"},
+        "behavior": {"stall_ms": 2500}}])
+    ct = {"Content-Type": "text/html"}
+    be, s = _tap(stack, {"/t/stall": {"headers": ct, "body": HTML},
+                         "/t/big": {"headers": ct, "body": src}},
+                 extra="xngin_res_body_max 1m;", agents_rules=[rules],
+                 timeout="8s", tcp_agents=agent == "tcp",
+                 mtls=agent == "tls")
+    try:
+        assert raw_get(s.listen_port, "/t/stall")[0] == 200
+        _one(s, "/t/stall")            # the agent stops reading now
+        n = 6
+        for _ in range(n):
+            st, _, body, _ = raw_get(s.listen_port, "/t/big")
+            assert st == 200 and body == src
+        res = []
+
+        def inspected():
+            res.append(raw_get(s.listen_port, "/x", timeout=30)[0])
+        th = [threading.Thread(target=inspected) for _ in range(8)]
+        for t in th:
+            t.start()
+            time.sleep(0.05)
+        for t in th:
+            t.join()
+        assert res == [200] * 8, (res, s.access_log()[-600:])
+        assert "err=timeout" not in s.access_log(), s.access_log()[-600:]
+        _, rs = _one(s, "/t/big", timeout=30, n=n)
+        want = hashlib.sha256(src).hexdigest()
+        assert len(rs) == n, rs
+        for r in rs:
+            assert r["len"] == len(src) and r["last"], r
+            assert r["sha"] == want and not r["aborted"], r
+        a = s.agents[0].stats()
+        assert a["conns"] == 1 and a["aborts"] == 0, a
+        assert group_stat(s)["tap_dropped"] == 0
+    finally:
+        be.close()
