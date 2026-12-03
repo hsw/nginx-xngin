@@ -1321,8 +1321,12 @@ static ngx_http_xngin_ctx_t *
 ngx_http_xngin_tap_start(ngx_http_request_t *r,
     ngx_http_xngin_loc_conf_t *lcf)
 {
-    ngx_http_xngin_ctx_t   *ctx, *rctx;
-    ngx_http_xngin_group_t *g;
+    size_t                      vlen;
+    ngx_int_t                   rc;
+    ngx_http_xngin_ctx_t       *ctx, *rctx;
+    ngx_http_xngin_group_t     *g;
+    ngx_http_variable_value_t  *saved;
+    ngx_http_core_main_conf_t  *cmcf;
 
     ctx = ngx_http_get_module_ctx(r, ngx_http_xngin_module);
 
@@ -1356,7 +1360,34 @@ ngx_http_xngin_tap_start(ngx_http_request_t *r,
     rctx->tap = 1;
     rctx->body_stream = (r->headers_out.content_length_n != 0);
 
-    if (ngx_http_xngin_resp_dispatch(rctx) != NGX_OK) {
+    /* the NOTIFY's xngin_var values and the pick key are evaluated now;
+       nginx caches what it evaluates, and the access log must still
+       read every variable as with xngin_response off */
+    saved = NULL;
+    vlen = 0;
+
+    if ((lcf->vars && lcf->vars->nelts) || g->balance_cv) {
+        cmcf = ngx_http_get_module_main_conf(r, ngx_http_core_module);
+        vlen = cmcf->variables.nelts * sizeof(ngx_http_variable_value_t);
+
+        saved = ngx_alloc(vlen, r->connection->log);
+        if (saved == NULL) {
+            ctx->resp_ctx = NULL;
+            g->tap_dropped++;
+            return ctx;
+        }
+
+        ngx_memcpy(saved, r->variables, vlen);
+    }
+
+    rc = ngx_http_xngin_resp_dispatch(rctx);
+
+    if (saved) {
+        ngx_memcpy(r->variables, saved, vlen);
+        ngx_free(saved);
+    }
+
+    if (rc != NGX_OK) {
         /* no conn that negotiated the tap's caps and has spare
            capacity, or encode failure: skip, never fail */
         ctx->resp_ctx = NULL;

@@ -1804,6 +1804,40 @@ def test_tap_log_vars_same_as_off(stack):
         be.close()
 
 
+def test_tap_vars_and_key_leave_log_as_off(stack):
+    """a tap evaluates xngin_var values and the group's balance key in
+    the header filter; variables nginx caches then must not reach the
+    access log with header-time values: a map over a header add_header
+    sets later logs the same with xngin_response off and async"""
+    be = Backend({f"/{p}/a": {"headers": {"Content-Type": "text/html"},
+                              "body": HTML} for p in ("o", "a")})
+    loc = ("location /{p}/ {{ xngin_group waf; xngin_response {m}; "
+           "xngin_var late $late; add_header X-Late yes; "
+           "access_log logs/lv.log lv; "
+           "proxy_pass http://127.0.0.1:%d; }}\n" % be.port)
+    try:
+        s = stack(agents_rules=[ALLOW], group_extra="balance hash $lk;",
+                  main_extra=(
+                      "map $sent_http_x_late $late { '' none; "
+                      "default $sent_http_x_late; }\n"
+                      "map $sent_http_x_late $lk { '' none; "
+                      "default $sent_http_x_late; }\n"
+                      "log_format lv '$uri $late $lk';"),
+                  loc_blocks=loc.format(p="o", m="off")
+                  + loc.format(p="a", m="async")).start()
+        for p in ("o", "a"):
+            assert raw_get(s.listen_port, f"/{p}/a")[2] == HTML
+        _, (r,) = _one(s, "/a/a")
+        assert r["last"] and "vars" in r["keys"], r
+        time.sleep(0.3)
+        with open(os.path.join(s.root, "logs", "lv.log")) as f:
+            lines = dict(l.split(" ", 1) for l in f.read().splitlines())
+        assert lines["/o/a"] == "yes yes", lines
+        assert lines["/a/a"] == lines["/o/a"], lines
+    finally:
+        be.close()
+
+
 @pytest.mark.skipif(not HAVE_SLICE, reason="nginx without slice module")
 def test_tap_skips_sliced_responses(stack, tmp_path):
     """slices after the first arrive as subrequests the tap never sees,
