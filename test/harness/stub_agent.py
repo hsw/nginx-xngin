@@ -481,8 +481,9 @@ class Conn:
             await asyncio.sleep(behavior["delay_ms"] / 1000)
         stats.verdicts += 1
         payload = build_verdict(verdict)
-        return xnap.enc_frame(xnap.FT_VERDICT, xnap.FL_FIN, sid, 0,
-                              payload)
+        return (xnap.enc_frame(xnap.FT_VERDICT, xnap.FL_FIN, sid, 0,
+                               payload)
+                + self.enc_stream_body(sid, behavior))
 
     def enc_controls(self, controls):
         """Append agent-pushed CONTROL frames (even control sid 2)."""

@@ -1358,6 +1358,58 @@ def test_tap_early_verdict_stops_copy(stack):
         be.close()
 
 
+@pytest.mark.parametrize("verdict", ["deny", "stream_body"])
+def test_tap_early_mutating_verdict_changes_nothing(stack, verdict):
+    """a tap verdict before LAST that would deny or rewrite a held
+    response only stops the copy: the client gets the bytes it gets with
+    xngin_response off, the $xngin_* log variables read the same, and
+    no further BODY reaches the agent"""
+    src = _big_html()
+    v = {"deny": {"action": "deny", "status": 403, "body": "denied",
+                  "res_hdr_set": {"x-mark": "1"}, "res_body": "replaced",
+                  "reason": "early", "score": 9},
+         "stream_body": {"action": "allow", "body_stream": "true",
+                         "res_hdr_unset": ["content-type"],
+                         "reason": "early", "score": 9}}[verdict]
+    rules = dict(ALLOW, res_rules=[{
+        "match": {"uri_contains": "/async/ev"}, "verdict": v,
+        "behavior": {"early": True, "stream_body": "streamed"}}])
+    vs = "action score reason error cache agent".split()
+    fmt = " ".join(f"{x}=$xngin_{x}" for x in vs)
+    be = Backend({f"/{m}/ev": {"headers": {"Content-Type": "text/html"},
+                               "body": src, "chunk": 8192, "pace": 0.03}
+                  for m in ("off", "async")})
+    locs = "".join(
+        f"location /{m}/ {{ xngin_group waf; xngin_response {m}; "
+        "xngin_res_body_max 1m; access_log logs/ev.log ev; "
+        f"proxy_pass http://127.0.0.1:{be.port}; }}\n"
+        for m in ("off", "async"))
+    try:
+        s = stack(agents_rules=[rules], main_extra=f"log_format ev "
+                  f"'$uri $status $body_bytes_sent {fmt}';",
+                  loc_blocks=locs
+                  + "location = /status { xngin_status; }\n").start()
+        off = _wire_no_date(s.listen_port, "/off/ev")
+        tap = _wire_no_date(s.listen_port, "/async/ev")
+        assert off.startswith(b"HTTP/1.1 200") and off.endswith(src)
+        assert tap == off, (off[:400], tap[:400])
+        time.sleep(0.7)
+        st = s.agents[0].stats()
+        (r,) = res_streams(s.agents[0], "/async/ev")
+        assert not r["last"] and not r["aborted"], r
+        assert st["verdicts"] == 1 and st["aborts"] == 0, st
+        assert st["body_bytes"] < 64 * 1024, st["body_bytes"]
+        with open(os.path.join(s.root, "logs", "ev.log")) as f:
+            lines = dict(l.split(" ", 1) for l in f.read().splitlines())
+        assert lines["/async/ev"] == lines["/off/ev"], lines
+        g = group_stat(s)
+        assert g["tap_sent"] == 1 and g["tap_trunc"] == 0, g
+        assert g["agents"][0]["conns"][0]["streams"] == 0, g
+        assert "signal" not in s.error_log()
+    finally:
+        be.close()
+
+
 def test_tap_agent_killed_mid_tap(stack):
     """the agent dies while a tap is mid-body (a half-filled frame may
     be pending): the response completes, later taps are dropped"""
