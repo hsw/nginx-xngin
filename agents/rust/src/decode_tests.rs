@@ -1,6 +1,6 @@
 //! decode_body unit tests (SPEC §4.5 agent-side contract).
 
-use crate::decode::{decode_body, DecodeError};
+use crate::decode::{decode_body, decode_prefix, DecodeError};
 use crate::server::Request;
 
 const CAP: usize = 1024;
@@ -712,4 +712,161 @@ fn zstd_window_over_8_mib_undecodable() {
     want_undecodable(
         decode_body(Some("zstd"), &zst_single_segment(n + 1), 2 * n),
         "single segment, 8 MiB + 1");
+}
+
+// ---- decoded prefix of an over-cap body ----
+
+fn want_prefix(r: Result<(Vec<u8>, bool), DecodeError>, want: &[u8],
+               truncated: bool, what: &str)
+{
+    match r {
+        Ok((v, t)) if v == want && t == truncated => {}
+        Ok((v, t)) => panic!("{what}: want {} bytes truncated={truncated}, \
+                              got {} bytes truncated={t}",
+                             want.len(), v.len()),
+        Err(e) => panic!("{what}: want {} bytes, got {e:?}", want.len()),
+    }
+}
+
+fn want_prefix_undecodable(r: Result<(Vec<u8>, bool), DecodeError>,
+                           what: &str)
+{
+    match r {
+        Err(DecodeError::Undecodable(_)) => {}
+        Ok((v, t)) => panic!("{what}: want Undecodable, got Ok({} bytes, \
+                              truncated={t})", v.len()),
+        Err(e) => panic!("{what}: want Undecodable, got {e:?}"),
+    }
+}
+
+#[test]
+fn prefix_of_each_coding_around_the_cap() {
+    let p = page();
+    let n = p.len();
+    for (what, enc, wire) in codings(&p) {
+        want_prefix(decode_prefix(Some(enc), &wire, n - 1), &p[..n - 1],
+                    true, &format!("{what} cap n-1"));
+        want_prefix(decode_prefix(Some(enc), &wire, n), &p, false,
+                    &format!("{what} cap n"));
+        want_prefix(decode_prefix(Some(enc), &wire, n + 1), &p, false,
+                    &format!("{what} cap n+1"));
+        want_prefix(decode_prefix(Some(enc), &wire, 100), &p[..100], true,
+                    &format!("{what} cap 100"));
+        want_prefix(decode_prefix(Some(enc), &wire, 0), b"", true,
+                    &format!("{what} cap 0"));
+    }
+}
+
+#[test]
+fn prefix_of_a_brotli_body_over_many_output_buffers() {
+    // the cap falls inside a later decoder output buffer
+    let p = page().repeat(50);
+    let wire = br(&p);
+    for cap in [16384 + 1000, 100_000, p.len() - 1] {
+        want_prefix(decode_prefix(Some("br"), &wire, cap), &p[..cap], true,
+                    &format!("cap {cap}"));
+        // the decoder fed one byte per call reaches the cap in between
+        want_prefix(crate::decode::unbrotli_sliced(&wire, cap, 1),
+                    &p[..cap], true, &format!("cap {cap}, 1 byte slices"));
+    }
+    want_prefix(decode_prefix(Some("br"), &wire, p.len()), &p, false,
+                "cap n");
+}
+
+#[test]
+fn prefix_of_an_over_cap_zlib_body() {
+    // the zlib reading's cap must not turn into a raw-deflate retry
+    let p = vec![b'P'; CAP * 4];
+    want_prefix(decode_prefix(Some("deflate"), &zlib(&p), CAP), &p[..CAP],
+                true, "zlib");
+}
+
+#[test]
+fn prefix_ignores_bytes_past_the_cap() {
+    // decoding stops at the cap: trailing bytes after the stream are
+    // not read, as decode_body reports OverCap for them
+    let p = b"body";
+    for (what, enc, mut wire) in codings(p) {
+        wire.push(b'X');
+        want_prefix(decode_prefix(Some(enc), &wire, p.len() - 1),
+                    &p[..p.len() - 1], true, what);
+    }
+}
+
+#[test]
+fn prefix_of_an_undecodable_body_undecodable() {
+    let p = page();
+    for (what, enc, wire) in codings(&p) {
+        let mut w = wire.clone();
+        w.push(b'X');
+        want_prefix_undecodable(decode_prefix(Some(enc), &w, 1 << 20),
+                                &format!("{what} trailing"));
+        for n in [1, wire.len() / 2, wire.len() - 1] {
+            want_prefix_undecodable(
+                decode_prefix(Some(enc), &wire[..n], 1 << 20),
+                &format!("{what} cut to {n}"));
+        }
+    }
+    let wire = gz(&p);
+    for enc in ["br2", "compress", "gzip, gzip", "gzip,br"] {
+        want_prefix_undecodable(decode_prefix(Some(enc), &wire, CAP), enc);
+    }
+    want_prefix_undecodable(decode_prefix(Some("gzip"), b"not-gzip", CAP),
+                            "not gzip");
+}
+
+#[test]
+fn prefix_of_an_empty_coded_body_is_empty() {
+    for enc in ["gzip", "x-gzip", "deflate", "br", "zstd"] {
+        for cap in [0, CAP] {
+            want_prefix(decode_prefix(Some(enc), b"", cap), b"", false,
+                        &format!("{enc} cap {cap}"));
+        }
+    }
+    want_prefix_undecodable(decode_prefix(Some("br2"), b"", CAP), "br2");
+}
+
+#[test]
+fn prefix_of_a_plain_body_is_the_whole_body() {
+    // the cap bounds decoding only, as in decode_body
+    let p = page();
+    for enc in [None, Some("identity"), Some("")] {
+        want_prefix(decode_prefix(enc, &p, 100), &p, false,
+                    &format!("{enc:?}"));
+    }
+}
+
+#[test]
+fn prefix_with_no_limit_cap() {
+    let p = page();
+    for (what, enc, wire) in codings(&p) {
+        want_prefix(decode_prefix(Some(enc), &wire, usize::MAX), &p, false,
+                    what);
+    }
+}
+
+#[test]
+fn request_decoded_prefix_header_rules() {
+    use std::collections::HashMap;
+
+    let p = page();
+    let mut req = Request {
+        body: p.clone(),
+        ..Default::default()
+    };
+    want_prefix(req.decoded_prefix(100), &p, false, "no header");
+
+    req.headers = HashMap::from([(
+        "content-encoding".to_string(),
+        vec!["gzip".into()],
+    )]);
+    req.body = gz(&p);
+    want_prefix(req.decoded_prefix(100), &p[..100], true, "gzip");
+    want_prefix(req.decoded_prefix(p.len()), &p, false, "gzip cap n");
+
+    req.headers = HashMap::from([(
+        "content-encoding".to_string(),
+        vec!["gzip".into(), "gzip".into()],
+    )]);
+    want_prefix_undecodable(req.decoded_prefix(CAP), "duplicated");
 }

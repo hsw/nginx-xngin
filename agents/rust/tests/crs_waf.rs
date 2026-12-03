@@ -151,3 +151,120 @@ async fn response_body_rules_deny() {
     assert_eq!(d.status, Some(403));
     assert_eq!(w.handle(&resp(b"benign")).await.action, "allow");
 }
+
+// ---- coded response bodies past the decode cap ----
+
+/// 1 MiB: the decode cap of `waf()`.
+const MIB: usize = 1 << 20;
+
+fn gz(d: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut e = flate2::write::GzEncoder::new(Vec::new(),
+                                              flate2::Compression::default());
+    e.write_all(d).unwrap();
+    e.finish().unwrap()
+}
+
+/// `len` bytes of page rows, `secret` at byte offset `secret_at`.
+fn page(len: usize, secret_at: Option<usize>) -> Vec<u8> {
+    let mut v = Vec::new();
+    let mut i = 0;
+    while v.len() < len {
+        v.extend_from_slice(
+            format!("<li>row {i} at host-{i}.example.com</li>\n").as_bytes());
+        i += 1;
+    }
+    v.truncate(len);
+    if let Some(at) = secret_at {
+        v[at..at + 6].copy_from_slice(b"secret");
+    }
+    v
+}
+
+/// An `http-response` on the `resp` profile; no `content-encoding`
+/// header when `ce` is empty.
+fn coded(body: &[u8], ce: &str) -> Request {
+    let mut r = req("/x", Some("resp"));
+    r.msg = "http-response".into();
+    r.body = body.to_vec();
+    if !ce.is_empty() {
+        r.headers.insert("content-encoding".into(), vec![ce.into()]);
+    }
+    r
+}
+
+fn var<'a>(v: &'a xngin_rs::Verdict, name: &str) -> Option<&'a str> {
+    v.vars
+        .iter()
+        .find(|(k, _)| k == name)
+        .map(|(_, v)| v.as_str())
+}
+
+#[tokio::test]
+async fn large_coded_page_is_inspected_up_to_the_cap() {
+    // a 2 MiB page decodes past the cap: phase 4 sees the first MiB,
+    // like SecResponseBodyLimitAction ProcessPartial
+    let w = waf(&[("resp", RESP_RULES)], None);
+    let a = w.handle(&coded(&gz(&page(2 * MIB, None)), "gzip")).await;
+    assert_eq!(a.action, "allow", "{:?}", a.reason);
+    assert_eq!(var(&a, "waf_decode"), Some("capped"));
+
+    let d = w
+        .handle(&coded(&gz(&page(2 * MIB, Some(1000))), "gzip"))
+        .await;
+    assert_eq!(d.action, "deny");
+    assert_eq!(d.status, Some(403));
+    assert_eq!(var(&d, "waf_rules"), Some("5"), "{:?}", d.reason);
+    assert_eq!(var(&d, "waf_decode"), Some("capped"));
+}
+
+#[tokio::test]
+async fn hit_past_the_decode_cap_is_not_seen() {
+    // the limit of prefix inspection: what decodes past the cap is not
+    // scanned
+    let w = waf(&[("resp", RESP_RULES)], None);
+    let at = MIB + MIB / 2;
+    let a = w.handle(&coded(&gz(&page(2 * MIB, Some(at))), "gzip")).await;
+    assert_eq!(a.action, "allow", "{:?}", a.reason);
+    assert_eq!(var(&a, "waf_decode"), Some("capped"));
+}
+
+#[tokio::test]
+async fn plain_body_is_scanned_past_the_decode_cap() {
+    // the cap bounds decoding only: a body that is not coded is scanned
+    // whole
+    let w = waf(&[("resp", RESP_RULES)], None);
+    let p = page(2 * MIB, Some(MIB + MIB / 2));
+    for ce in ["", "identity"] {
+        let d = w.handle(&coded(&p, ce)).await;
+        assert_eq!(d.action, "deny", "{ce:?}");
+        assert_eq!(var(&d, "waf_rules"), Some("5"), "{ce:?}");
+        assert_eq!(var(&d, "waf_decode"), None, "{ce:?}");
+    }
+}
+
+#[tokio::test]
+async fn undecodable_response_bodies_deny() {
+    // fail close: a coded body that does not decode exactly within the
+    // cap is not passed
+    let w = waf(&[("resp", RESP_RULES)], None);
+    let p = page(50_000, None);
+    let z = gz(&p);
+    let mut trailing = z.clone();
+    trailing.extend_from_slice(b"TRAILING");
+    for (what, wire, ce) in [
+        ("corrupt", b"not gzip at all".to_vec(), "gzip"),
+        ("cut", z[..z.len() / 2].to_vec(), "gzip"),
+        ("trailing bytes", trailing, "gzip"),
+        ("unsupported", z.clone(), "compress"),
+        ("stacked", z.clone(), "gzip, br"),
+    ] {
+        let d = w.handle(&coded(&wire, ce)).await;
+        assert_eq!(d.action, "deny", "{what}");
+        assert_eq!(d.status, Some(403), "{what}");
+        assert!(d.reason.as_deref().unwrap_or("")
+                    .starts_with("crs-waf: undecodable"),
+                "{what}: {:?}", d.reason);
+        assert_eq!(var(&d, "waf_decode"), None, "{what}");
+    }
+}

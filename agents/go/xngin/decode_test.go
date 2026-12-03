@@ -554,3 +554,192 @@ func TestDecodeZstdWindowOver8MiB(t *testing.T) {
 	out, err = DecodeBody("zstd", zstdSingleSegment(n+1), int64(2*n))
 	wantUndecodable(t, out, err)
 }
+
+// ---- decoded prefix of an over-cap body ----
+
+func wantPrefix(t *testing.T, out []byte, truncated bool, err error,
+	want []byte, wantTruncated bool) {
+	t.Helper()
+	if err != nil {
+		t.Fatalf("want %d bytes, got %v", len(want), err)
+	}
+	if !bytes.Equal(out, want) || truncated != wantTruncated {
+		t.Fatalf("want %d bytes truncated=%v, got %d bytes truncated=%v",
+			len(want), wantTruncated, len(out), truncated)
+	}
+}
+
+func wantPrefixUndecodable(t *testing.T, out []byte, truncated bool,
+	err error) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("want undecodable DecodeError, got ok %d bytes, "+
+			"truncated=%v", len(out), truncated)
+	}
+	undecodable(t, err)
+}
+
+func TestDecodePrefixAroundCap(t *testing.T) {
+	p := page()
+	n := int64(len(p))
+	for _, c := range codings(t, p) {
+		t.Run(c.what, func(t *testing.T) {
+			for _, tc := range []struct {
+				cap       int64
+				want      []byte
+				truncated bool
+			}{
+				{n - 1, p[:n-1], true},
+				{n, p, false},
+				{n + 1, p, false},
+				{100, p[:100], true},
+				{0, []byte{}, true},
+			} {
+				out, tr, err := DecodePrefix(c.enc, c.wire, tc.cap)
+				if err != nil || !bytes.Equal(out, tc.want) ||
+					tr != tc.truncated {
+					t.Fatalf("cap %d: want %d bytes truncated=%v, "+
+						"got %d bytes truncated=%v, %v", tc.cap,
+						len(tc.want), tc.truncated, len(out), tr, err)
+				}
+			}
+		})
+	}
+}
+
+// A long brotli body cut at caps well inside the decoded stream.
+func TestDecodePrefixBrotliManyBuffers(t *testing.T) {
+	p := bytes.Repeat(page(), 50)
+	wire := brEnc(t, p)
+	for _, cap := range []int{16384 + 1000, 100000, len(p) - 1} {
+		out, tr, err := DecodePrefix("br", wire, int64(cap))
+		wantPrefix(t, out, tr, err, p[:cap], true)
+	}
+	out, tr, err := DecodePrefix("br", wire, int64(len(p)))
+	wantPrefix(t, out, tr, err, p, false)
+}
+
+// The zlib reading's cap must not turn into a raw-deflate retry.
+func TestDecodePrefixZlibOverCap(t *testing.T) {
+	p := bytes.Repeat([]byte("P"), testCap*4)
+	out, tr, err := DecodePrefix("deflate", zlibEnc(t, p), testCap)
+	wantPrefix(t, out, tr, err, p[:testCap], true)
+}
+
+// Decoding stops at the cap: trailing bytes after the stream are not
+// read, as DecodeBody reports OverCap for them.
+func TestDecodePrefixIgnoresBytesPastCap(t *testing.T) {
+	p := []byte("body")
+	for _, c := range codings(t, p) {
+		t.Run(c.what, func(t *testing.T) {
+			wire := append(append([]byte(nil), c.wire...), 'X')
+			out, tr, err := DecodePrefix(c.enc, wire, int64(len(p)-1))
+			wantPrefix(t, out, tr, err, p[:len(p)-1], true)
+		})
+	}
+}
+
+func TestDecodePrefixUndecodable(t *testing.T) {
+	p := page()
+	for _, c := range codings(t, p) {
+		t.Run(c.what, func(t *testing.T) {
+			wire := append(append([]byte(nil), c.wire...), 'X')
+			out, tr, err := DecodePrefix(c.enc, wire, 1<<20)
+			wantPrefixUndecodable(t, out, tr, err)
+			for _, n := range []int{1, len(c.wire) / 2, len(c.wire) - 1} {
+				out, tr, err := DecodePrefix(c.enc, c.wire[:n], 1<<20)
+				wantPrefixUndecodable(t, out, tr, err)
+			}
+		})
+	}
+	wire := gz(t, p)
+	for _, enc := range []string{"br2", "compress", "gzip, gzip", "gzip,br"} {
+		out, tr, err := DecodePrefix(enc, wire, testCap)
+		wantPrefixUndecodable(t, out, tr, err)
+	}
+	out, tr, err := DecodePrefix("gzip", []byte("not-gzip"), testCap)
+	wantPrefixUndecodable(t, out, tr, err)
+}
+
+func TestDecodePrefixEmptyCodedBody(t *testing.T) {
+	for _, enc := range []string{"gzip", "x-gzip", "deflate", "br", "zstd"} {
+		for _, cap := range []int64{0, testCap} {
+			t.Run(fmt.Sprintf("%s/cap%d", enc, cap), func(t *testing.T) {
+				out, tr, err := DecodePrefix(enc, nil, cap)
+				wantPrefix(t, out, tr, err, []byte{}, false)
+			})
+		}
+	}
+	out, tr, err := DecodePrefix("br2", nil, testCap)
+	wantPrefixUndecodable(t, out, tr, err)
+}
+
+// The cap bounds decoding only, as in DecodeBody.
+func TestDecodePrefixPlainBody(t *testing.T) {
+	p := page()
+	for _, enc := range []string{"", "identity"} {
+		out, tr, err := DecodePrefix(enc, p, 100)
+		wantPrefix(t, out, tr, err, p, false)
+	}
+}
+
+// A cap below 0 is cap 0: the stream is checked up to its first decoded
+// byte. DecodeBody keeps reporting OverCap for it.
+func TestDecodePrefixNegativeCap(t *testing.T) {
+	p := page()
+	for _, c := range codings(t, p) {
+		t.Run(c.what, func(t *testing.T) {
+			for _, cap := range []int64{-1, math.MinInt64} {
+				out, tr, err := DecodePrefix(c.enc, c.wire, cap)
+				wantPrefix(t, out, tr, err, []byte{}, true)
+				r := &Request{
+					Header: map[string][]string{
+						"content-encoding": {c.enc}},
+					Body: c.wire,
+				}
+				out, tr, err = r.DecodedPrefix(cap)
+				wantPrefix(t, out, tr, err, []byte{}, true)
+			}
+		})
+	}
+	for _, c := range codings(t, nil) {
+		out, tr, err := DecodePrefix(c.enc, c.wire, -1)
+		wantPrefix(t, out, tr, err, []byte{}, false)
+	}
+	for _, enc := range []string{"gzip", "deflate", "br", "zstd"} {
+		out, tr, err := DecodePrefix(enc, []byte("not a coded body"), -1)
+		wantPrefixUndecodable(t, out, tr, err)
+	}
+	_, err := DecodeBody("gzip", gz(t, p), -1)
+	if e, ok := err.(*DecodeError); !ok || !e.OverCap || e.Cap != -1 {
+		t.Fatalf("DecodeBody cap -1: want OverCap, got %v", err)
+	}
+}
+
+func TestDecodePrefixNoLimitCap(t *testing.T) {
+	p := page()
+	for _, c := range codings(t, p) {
+		t.Run(c.what, func(t *testing.T) {
+			out, tr, err := DecodePrefix(c.enc, c.wire, math.MaxInt64)
+			wantPrefix(t, out, tr, err, p, false)
+		})
+	}
+}
+
+func TestRequestDecodedPrefix(t *testing.T) {
+	p := page()
+	r := &Request{Body: p}
+	out, tr, err := r.DecodedPrefix(100)
+	wantPrefix(t, out, tr, err, p, false)
+
+	r.Header = map[string][]string{"content-encoding": {"gzip"}}
+	r.Body = gz(t, p)
+	out, tr, err = r.DecodedPrefix(100)
+	wantPrefix(t, out, tr, err, p[:100], true)
+	out, tr, err = r.DecodedPrefix(int64(len(p)))
+	wantPrefix(t, out, tr, err, p, false)
+
+	r.Header = map[string][]string{"content-encoding": {"gzip", "gzip"}}
+	out, tr, err = r.DecodedPrefix(testCap)
+	wantPrefixUndecodable(t, out, tr, err)
+}
