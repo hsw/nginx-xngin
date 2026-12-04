@@ -367,12 +367,16 @@ impl<H: AgentHandler> Server<H> {
     }
 
     /// `addr` = "unix:/path" or "tcp:host:port" / "tcp:port".
+    ///
+    /// A socket already at a `unix:` path (left by an earlier run) is
+    /// removed before binding. Anything else there, a symlink included,
+    /// is left alone and `listen` returns an error naming the path.
     pub async fn listen(self, addr: &str) -> std::io::Result<()> {
         let cfg = self.conn_cfg();
         let handler = Arc::new(self.handler);
 
         if let Some(path) = addr.strip_prefix("unix:") {
-            let _ = std::fs::remove_file(path);
+            remove_stale_socket(path)?;
             let l = UnixListener::bind(path)?;
             loop {
                 let (sock, _) = l.accept().await?;
@@ -389,6 +393,25 @@ impl<H: AgentHandler> Server<H> {
                 tokio::spawn(conn(Box::new(sock), handler.clone(), cfg.clone()));
             }
         }
+    }
+}
+
+/// Clear `path` for a bind: remove it if it is a socket, do nothing if
+/// it does not exist, and refuse anything else. `symlink_metadata` does
+/// not follow a symlink, so a link to a socket is refused too.
+fn remove_stale_socket(path: &str) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    use std::os::unix::fs::FileTypeExt;
+
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_socket() => std::fs::remove_file(path)
+            .map_err(|e| Error::new(e.kind(), format!("unix:{path}: {e}"))),
+        Ok(_) => Err(Error::new(
+            ErrorKind::AlreadyExists,
+            format!("unix:{path}: exists and is not a socket"),
+        )),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(Error::new(e.kind(), format!("unix:{path}: {e}"))),
     }
 }
 

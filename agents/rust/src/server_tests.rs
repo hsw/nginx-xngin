@@ -1,6 +1,7 @@
 //! Server-level tests over tokio duplex streams: handshake, head-of-line
 //! independence, the early-verdict path, body sinks and the tap budget.
 
+use std::os::unix::fs::FileTypeExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -2114,4 +2115,76 @@ async fn conn_close_ends_streams_awaiting_last() {
         .unwrap();
     assert_eq!(n, 0, "unexpected frames after close");
     assert!(!handled.load(Ordering::SeqCst), "handle ran without LAST");
+}
+
+/// A fresh, empty directory for one test's unix socket path.
+fn listen_dir(name: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir()
+        .join(format!("xngin-listen-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+/// `listen("unix:…")` must not delete what is not a socket: a regular
+/// file, or a symlink (even one to a socket), stays as it was and the
+/// error names the path.
+#[tokio::test]
+async fn unix_listen_refuses_a_path_that_is_not_a_socket() {
+    let d = listen_dir("refuse");
+    let file = d.join("file");
+    std::fs::write(&file, b"keep me").unwrap();
+    let sock = d.join("sock");
+    let _l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    let to_file = d.join("to-file");
+    std::os::unix::fs::symlink(&file, &to_file).unwrap();
+    let to_sock = d.join("to-sock");
+    std::os::unix::fs::symlink(&sock, &to_sock).unwrap();
+
+    for p in [&file, &to_file, &to_sock] {
+        let addr = format!("unix:{}", p.display());
+        // Bound the wait: a listen that took the path serves forever.
+        let r = tokio::time::timeout(
+            Duration::from_secs(2),
+            Server::new(EchoHeader).listen(&addr),
+        )
+        .await;
+        let e = r
+            .unwrap_or_else(|_| panic!("{addr}: listen took the path"))
+            .unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists, "{addr}");
+        assert!(e.to_string().contains(&addr), "{addr}: {e}");
+    }
+    assert_eq!(std::fs::read(&file).unwrap(), b"keep me");
+    for l in [&to_file, &to_sock] {
+        assert!(std::fs::symlink_metadata(l).unwrap().is_symlink());
+    }
+    assert!(std::fs::symlink_metadata(&sock).unwrap().file_type().is_socket());
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// A socket left by an earlier run is removed, and the new listener
+/// takes its path.
+#[tokio::test]
+async fn unix_listen_replaces_a_stale_socket() {
+    let d = listen_dir("stale");
+    let sock = d.join("sock");
+    // std does not unlink on drop: the file outlives its listener.
+    drop(std::os::unix::net::UnixListener::bind(&sock).unwrap());
+    assert!(tokio::net::UnixStream::connect(&sock).await.is_err());
+
+    let addr = format!("unix:{}", sock.display());
+    let srv = tokio::spawn(async move { Server::new(EchoHeader).listen(&addr).await });
+    let mut up = false;
+    for _ in 0..200 {
+        if tokio::net::UnixStream::connect(&sock).await.is_ok() {
+            up = true;
+            break;
+        }
+        assert!(!srv.is_finished(), "listen ended: {:?}", srv.await);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    srv.abort();
+    assert!(up, "no listener took the stale socket's path");
+    std::fs::remove_dir_all(&d).unwrap();
 }
