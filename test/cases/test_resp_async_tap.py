@@ -2778,19 +2778,21 @@ def test_tap_flush_without_queue_room_truncates(stack):
     """a flushed buf (proxy_buffering off) whose pending frame would take
     the send queue past the tap share ends the copy LAST|TRUNCATED and
     drops that frame.  send_queue 16k on a group that also inspects
-    requests leaves taps 8k: the NOTIFY (4k pkt class) fits, the first
-    frame of a body of unknown length (16k class) never does.  The
+    requests leaves taps 8k.  A tap stages only the bytes at hand, so
+    each flush queues a frame of what came; with the agent not reading
+    (a small rcvbuf, so the kernel cannot absorb the body) the queue
+    soon passes the tap share.  The
     agent stops reading for a while after a primer request, and the
     LAST|TRUNCATED is still there when it reads again; the client gets
     every byte"""
-    src = _big_html()[:3000]
+    src = _big_html()
     ct = {"Content-Type": "text/html"}
-    rules = dict(ALLOW, res_rules=[{"match": {"uri_contains": "/t/prime"},
+    rules = dict(ALLOW, rcvbuf=1024, res_rules=[{"match": {"uri_contains": "/t/prime"},
                                     "behavior": {"stall_ms": 1500}}])
     be, s = _tap(stack, {"/t/prime": {"headers": ct, "body": HTML},
                          "/t/fl": {"headers": ct, "body": src,
-                                   "mode": "chunked", "chunk": 300,
-                                   "pace": 0.05}},
+                                   "mode": "chunked", "chunk": 8000,
+                                   "pace": 0.02}},
                  extra="xngin_res_body_max 1m; proxy_buffering off;",
                  agents_rules=[rules], group_extra="send_queue 16k;")
     try:
