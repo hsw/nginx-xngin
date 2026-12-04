@@ -2131,7 +2131,12 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
     /* optional body capture — also covers bodies without a declared
        length (h1 chunked, h2/h3 DATA frames): those stream through the
        same body filter and are cut off at xngin_body_max */
-    if (lcf->body_inspect && !ctx->body_read
+    /* a subrequest inherits the parent's Content-Length (or chunked)
+       but never reads a body of its own (nginx runs the post handler
+       at once): no over-cap 413 and no capture for it — the NOTIFY
+       goes headers-only, flagged body-truncated.  HAS_BODY there would
+       promise BODY frames that never come */
+    if (lcf->body_inspect && !ctx->body_read && r == r->main
         && r->request_body == NULL
         && (r->headers_in.content_length_n > 0 || r->headers_in.chunked))
     {

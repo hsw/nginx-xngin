@@ -2621,8 +2621,10 @@ def test_tap_only_group_uses_the_whole_send_queue(stack, group):
     """a group no location uses for request inspection or hold leaves
     its taps the whole send queue: behind a stalled agent a 1.5 MiB tap
     fits a 2m send_queue whole.  On a group that also inspects requests
-    the same tap stops LAST|TRUNCATED at half the mark"""
-    src = _b64(3 * MIB // 2)
+    the same tap stops LAST|TRUNCATED at half the mark.  There the
+    body is 3 MiB: the kernel takes part of the queue into the socket
+    buffers, so a body just over the mark could still fit whole"""
+    src = _b64(3 * MIB // 2 if group == "taps" else 3 * MIB)
     rules = dict(ALLOW, rcvbuf=1024, res_rules=[{
         "match": {"uri_contains": "/r/stall"},
         # the whole /r/big tap must be queued while the agent still
@@ -2643,7 +2645,7 @@ def test_tap_only_group_uses_the_whole_send_queue(stack, group):
     try:
         s = stack(**kw, loc_blocks=(
             f"location /r/ {{ xngin_response async; "
-            f"xngin_response_group {g}; xngin_res_body_max 2m; "
+            f"xngin_response_group {g}; xngin_res_body_max 4m; "
             f"proxy_pass http://127.0.0.1:{be.port}; }}\n"
             "location = /status { xngin_status; }\n")).start()
         assert raw_get(s.listen_port, "/r/stall")[0] == 200
