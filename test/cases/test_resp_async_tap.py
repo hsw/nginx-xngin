@@ -2666,3 +2666,235 @@ def test_tap_only_group_uses_the_whole_send_queue(stack, group):
             assert gs["tap_trunc"] == 1, gs
     finally:
         be.close()
+
+
+# ---- a tap that ends without LAST, a flush without queue room, a
+# ---- declared length over many body-filter calls
+
+def _tap_counts(s):
+    g = group_stat(s)
+    return {k: g[k] for k in ("tap_sent", "tap_trunc", "tap_dropped")}
+
+
+def _conn_streams(s):
+    return [c["streams"] for c in group_stat(s)["agents"][0]["conns"]]
+
+
+def _no_stray_frames(st):
+    """no BODY or ABORT reached the agent after its stream ended (LAST
+    or ABORT): the stub pops a stream at either"""
+    assert st["orphan_bodies"] == 0 and st["orphan_aborts"] == 0, st
+
+
+def _next_tap_works(s, uri, body, frame=FRAME):
+    """a later tap on the same (only) conn completes"""
+    st, _, got, _ = raw_get(s.listen_port, uri)
+    assert st == 200 and got == body
+    _, rs = _one(s, uri)
+    assert len(rs) == 1, rs
+    r = rs[0]
+    assert r["last"] and r["lasts"] == 1 and not r["trunc"], r
+    assert r["len"] == len(body), r
+    assert r["sha"] == hashlib.sha256(body).hexdigest(), r
+    assert r["max_payload"] <= frame, r
+
+
+def _prefix_ok(r, src):
+    """the agent's bytes are the body's first r["len"] bytes, in order
+    (the stub logs no digest for a stream without BODY frames)"""
+    want = hashlib.sha256(src[:r["len"]]).hexdigest() if r["frames"] else ""
+    assert r["sha"] == want, r
+
+
+def _aborted(r, src):
+    assert r["aborted"] and not r["last"] and r["lasts"] == 0, r
+    assert not r["trunc"] and r["len"] < len(src), r
+    _prefix_ok(r, src)
+
+
+@pytest.mark.parametrize("how", ["client_gone", "client_gone_cached",
+                                 "upstream_cut"])
+def test_tap_abort_frees_the_stream(stack, tmp_path, how):
+    """the request ends before the copy does: the agent gets ABORT, no
+    LAST and no BODY after it, the engine waits for no verdict and the
+    stream slot is freed, so the next tap on the one conn completes; the
+    tap counts in tap_sent only.
+    client_gone: the client closes mid-body.  client_gone_cached: the
+    same with proxy_ignore_client_abort and proxy_cache, so nginx reads
+    the upstream body to the end for the cache: still ABORT, not LAST.
+    Once the client write fails nginx passes no more body down the
+    filter chain, so the tap never sees the last buf; the request ends
+    at upstream EOF.  upstream_cut: the upstream closes early"""
+    src = _big_html() * 4
+    ct = {"Content-Type": "text/html"}
+    extra, main = "xngin_res_body_max 4m;", ""
+    route = {"headers": ct, "body": src, "chunk": 16384, "pace": 0.05}
+    if how == "client_gone_cached":
+        main = f"proxy_cache_path {tmp_path}/cache keys_zone=tc:1m;"
+        extra += (" proxy_ignore_client_abort on; proxy_cache tc;"
+                  " proxy_cache_valid 200 1m;")
+    if how == "upstream_cut":
+        route = {"headers": ct, "body": src, "cut": 30000}
+    be, s = _tap(stack, {"/t/ab": route,
+                         "/t/ok": {"headers": ct, "body": HTML}},
+                 extra=extra, main_extra=main)
+    try:
+        if how == "upstream_cut":
+            st, _, body, _ = raw_get(s.listen_port, "/t/ab")
+            assert st == 200 and body == src[:len(body)]
+        else:
+            c = socket.socket()
+            c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            c.connect(("127.0.0.1", s.listen_port))
+            c.sendall(b"GET /t/ab HTTP/1.1\r\nHost: x\r\n\r\n")
+            assert c.recv(1000).startswith(b"HTTP/1.1 200")
+            time.sleep(0.3)
+            c.close()
+        stats, rs = _one(s, "/t/ab", timeout=15)
+        assert len(rs) == 1, rs
+        _aborted(rs[0], src)
+        assert stats["aborts"] == 1 and stats["verdicts"] == 0, stats
+        if how == "client_gone_cached":
+            assert "/t/ab" in be.done      # read to the end for the cache
+        assert _conn_streams(s) == [0]
+        _next_tap_works(s, "/t/ok", HTML)
+        stats = s.agents[0].stats()
+        assert stats["verdicts"] == 1, stats    # /t/ok's, at its LAST
+        _no_stray_frames(stats)
+        assert _tap_counts(s) == {"tap_sent": 2, "tap_trunc": 0,
+                                  "tap_dropped": 0}
+        log = s.error_log()
+        assert "alert" not in log and "signal" not in log, log[-600:]
+    finally:
+        be.close()
+
+
+@pytest.mark.parametrize("end", ["full_frame", "last_frame"])
+def test_tap_abort_when_a_frame_cannot_be_queued(stack, end):
+    """the engine fails to queue a tap frame: the agent gets ABORT and
+    no LAST, the stream slot is freed and the next tap on the conn
+    completes.  Trigger: the agent answers the NOTIFY with a second
+    AGENT_HELLO that lowers max-frame-size to 1024 while the first body
+    frame, sized under 16k, is still being packed, so queuing it is
+    refused.  full_frame: the frame fills up mid-body; last_frame: the
+    body (12000 bytes) ends inside it.  The client gets every byte"""
+    src = _big_html() if end == "full_frame" else _big_html()[:12000]
+    ct = {"Content-Type": "text/html"}
+    gate = threading.Event()
+    rules = dict(ALLOW, res_rules=[{"match": {"uri_contains": "/t/rh"},
+                                    "behavior": {"rehello": {
+                                        "max_frame": 1024}}}])
+    # 10000 bytes: two full 4k proxy buffers reach the body filter
+    # before the agent lowers the frame size, the rest after it
+    be, s = _tap(stack, {"/t/rh": {"headers": ct, "body": src,
+                                   "gate": (10000, gate)},
+                         "/t/ok": {"headers": ct, "body": HTML * 40}},
+                 extra="xngin_res_body_max 1m; proxy_max_temp_file_size 0;",
+                 agents_rules=[rules])
+    out = {}
+    t = threading.Thread(target=lambda: out.update(
+        r=raw_get(s.listen_port, "/t/rh", timeout=10)))
+    t.start()
+    try:
+        wait_stats(s.agents[0], lambda x: x["rehellos"] == 1)
+        time.sleep(0.2)             # the engine has read the AGENT_HELLO
+        gate.set()
+        t.join(10)
+        st, _, body, _ = out["r"]
+        assert st == 200 and body == src
+        stats, rs = _one(s, "/t/rh")
+        assert len(rs) == 1, rs
+        _aborted(rs[0], src)
+        assert stats["aborts"] == 1 and stats["verdicts"] == 0, stats
+        assert "refusing to send" in s.error_log()
+        assert _conn_streams(s) == [0]
+        # later frames fit the lowered size
+        _next_tap_works(s, "/t/ok", HTML * 40, frame=1024 - 32)
+        stats = s.agents[0].stats()
+        assert stats["verdicts"] == 1 and stats["rehellos"] == 1, stats
+        _no_stray_frames(stats)
+        assert _tap_counts(s) == {"tap_sent": 2, "tap_trunc": 0,
+                                  "tap_dropped": 0}
+        log = s.error_log()
+        assert "alert" not in log and "signal" not in log, log[-600:]
+    finally:
+        gate.set()
+        t.join(10)
+        be.close()
+
+
+def test_tap_flush_without_queue_room_truncates(stack):
+    """a flushed buf (proxy_buffering off) whose pending frame would take
+    the send queue past the tap share ends the copy LAST|TRUNCATED and
+    drops that frame.  send_queue 16k on a group that also inspects
+    requests leaves taps 8k: the NOTIFY (4k pkt class) fits, the first
+    frame of a body of unknown length (16k class) never does.  The
+    agent is stalled meanwhile and gets the LAST|TRUNCATED once it
+    reads again; the client gets every byte"""
+    src = _big_html()[:3000]
+    ct = {"Content-Type": "text/html"}
+    rules = dict(ALLOW, res_rules=[{"match": {"uri_contains": "/t/prime"},
+                                    "behavior": {"stall_ms": 1500}}])
+    be, s = _tap(stack, {"/t/prime": {"headers": ct, "body": HTML},
+                         "/t/fl": {"headers": ct, "body": src,
+                                   "mode": "chunked", "chunk": 300,
+                                   "pace": 0.05}},
+                 extra="xngin_res_body_max 1m; proxy_buffering off;",
+                 agents_rules=[rules], group_extra="send_queue 16k;")
+    try:
+        assert raw_get(s.listen_port, "/t/prime")[2] == HTML
+        _one(s, "/t/prime")             # the agent stops reading now
+        st, _, body, _ = raw_get(s.listen_port, "/t/fl")
+        assert st == 200 and body == src
+        stats, rs = _one(s, "/t/fl", timeout=8)
+        assert len(rs) == 1, rs
+        r = rs[0]
+        assert r["last"] and r["trunc"] and r["lasts"] == 1, r
+        assert not r["aborted"] and r["len"] < len(src), r
+        _prefix_ok(r, src)
+        assert stats["aborts"] == 0, stats
+        _no_stray_frames(stats)
+        assert _conn_streams(s) == [0]
+        assert _tap_counts(s) == {"tap_sent": 2, "tap_trunc": 1,
+                                  "tap_dropped": 0}
+    finally:
+        be.close()
+
+
+@pytest.mark.parametrize("buffering", ["on", "off"])
+def test_tap_declared_length_over_many_calls(stack, buffering):
+    """a 400k Content-Length body from a slow upstream reaches the body
+    filter over many calls, and the tap sizes each new frame from the
+    declared remainder.  The agent gets every byte in order, in frames
+    within max-frame-size (packed full when buffered: no flush bufs),
+    and one LAST; the client gets the body byte-exact"""
+    src = _big_html() * 2
+    be, s = _tap(stack, {"/t/cl": {"headers": {"Content-Type": "text/html"},
+                                   "body": src, "chunk": 5000,
+                                   "pace": 0.01}},
+                 extra=f"xngin_res_body_max 1m; proxy_buffering {buffering};"
+                       " proxy_max_temp_file_size 0;")
+    try:
+        st, hdrs, body, _ = raw_get(s.listen_port, "/t/cl", timeout=10)
+        assert st == 200 and body == src
+        assert hdrs["content-length"] == str(len(src))
+        stats, rs = _one(s, "/t/cl", timeout=8)
+        assert len(rs) == 1, rs
+        r = rs[0]
+        assert r["body_len"] == r["content_length"] == len(src), r
+        assert r["last"] and r["lasts"] == 1, r
+        assert not r["trunc"] and not r["aborted"], r
+        assert r["len"] == len(src), r
+        assert r["sha"] == hashlib.sha256(src).hexdigest(), r
+        assert r["max_payload"] <= FRAME, r
+        full = -(-len(src) // FRAME)
+        if buffering == "on":
+            assert r["frames"] == full, r
+        else:
+            assert r["frames"] >= full, r
+        assert stats["aborts"] == 0, stats
+        _no_stray_frames(stats)
+        assert _tap_counts(s) == {"tap_sent": 1, "tap_trunc": 0,
+                                  "tap_dropped": 0}
+    finally:
+        be.close()
