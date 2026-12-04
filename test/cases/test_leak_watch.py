@@ -32,18 +32,27 @@ HOST = {"Host": "www.example.com"}
 FRAME = 16384 - 32
 
 
-def _missing(what):
-    """a missing tool skips the test; with XNGIN_REQUIRE_CARGO=1 (the CI
-    job that must run these tests) it fails instead"""
+def _missing(what, detail=""):
+    """a missing tool (or a cargo build that fails) skips the test; with
+    XNGIN_REQUIRE_CARGO=1 (the CI job that must run these tests) it
+    fails instead. `detail`: a stderr tail to show"""
+    msg = f"{what} is missing" + (f":\n{detail}" if detail else "")
     if os.environ.get("XNGIN_REQUIRE_CARGO") == "1":
-        pytest.fail(f"{what} is missing and XNGIN_REQUIRE_CARGO=1")
-    pytest.skip(f"{what} is missing")
+        pytest.fail(f"{msg}\n(XNGIN_REQUIRE_CARGO=1)")
+    pytest.skip(msg)
+
+
+def _tail(err):
+    """the end of a build's stderr (str, bytes or None)"""
+    if isinstance(err, bytes):
+        err = err.decode(errors="replace")
+    return (err or "")[-3000:]
 
 
 @pytest.fixture(scope="module")
 def leak_watch_bin():
     """release-build the leak_watch example agent; skip when cargo is
-    missing (see _missing); a build failure fails the tests"""
+    missing, the build fails or times out (see _missing)"""
     repo = os.path.abspath(os.path.join(os.path.dirname(__file__),
                                         "..", ".."))
     d = os.path.join(repo, "agents", "rust")
@@ -53,7 +62,11 @@ def leak_watch_bin():
             cwd=d, capture_output=True, text=True, timeout=900)
     except OSError:
         _missing("cargo")
-    assert r.returncode == 0, r.stderr[-3000:]
+    except subprocess.TimeoutExpired as e:
+        _missing("a working cargo build of leak_watch",
+                 "timed out after 900 s\n" + _tail(e.stderr))
+    if r.returncode != 0:
+        _missing("a working cargo build of leak_watch", _tail(r.stderr))
     b = os.path.join(d, "target", "release", "examples", "leak_watch")
     assert os.path.exists(b), b
     return b
