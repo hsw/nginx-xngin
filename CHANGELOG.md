@@ -298,6 +298,12 @@
   instead of only under eviction pressure
 
 ### Fixed
+- A request body replaced by the agent (`req-body`) could not be resent
+  when nginx retried the request on the next upstream server
+  (`proxy_next_upstream`, or a stale keepalive upstream conn): the
+  retry sent from a NULL buffer start, failing with a 502 on plain
+  upstreams and crashing the worker on TLS upstreams. The replacement
+  now rewinds like any other request body
 - JA4H: the cookie field count had no cap. A Cookie of `;` is one
   field per byte, each one pushed into a doubling array and sorted, so
   any client could buy a large sort and pool allocation per request.

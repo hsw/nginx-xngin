@@ -2411,8 +2411,12 @@ ngx_http_xngin_apply_req_body(ngx_http_request_t *r,
         return;
     }
 
-    b->pos = ctx->req_body.data;
+    /* start/end too: an upstream retry rewinds every request buf to
+       its start (ngx_http_upstream_reinit) */
+    b->start = ctx->req_body.data;
+    b->pos = b->start;
     b->last = ctx->req_body.data + ctx->req_body.len;
+    b->end = b->last;
     b->memory = 1;
     b->last_buf = 1;
     b->last_in_chain = 1;
