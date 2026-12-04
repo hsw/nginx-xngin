@@ -198,6 +198,22 @@
   instead of only under eviction pressure
 
 ### Fixed
+- A subrequest to a location with `xngin_body_inspect on` (a `mirror`
+  with `mirror_request_body off`, `auth_request`)
+  inherits the parent's `Content-Length` but never reads a body. Its
+  NOTIFY announced `HAS_BODY` with no BODY frames to follow, so the
+  agent waited until `xngin_timeout` ABORTed the stream and the step
+  was retried. The NOTIFY is now headers-only with `body-truncated`
+- Two sequential steps that both answered `body-stream` sent the
+  concatenation of both replacements upstream, and the second
+  replacement was capped against `xngin_body_max` together with the
+  first. Each step's replacement now replaces the body on its own
+- When nginx failed a request-body read part-way (a malformed chunk
+  400, a chunk over `client_max_body_size` 413) and
+  `error_page` sent the request to a location with
+  `xngin_body_inspect on`, the agent there got the saved prefix as a
+  complete body. It is now flagged: `body-truncated` in the NOTIFY and
+  `TRUNCATED` on the last BODY frame
 - Requests that arrive while no agent conn of the group is ready
   and one is still connecting (worker start, every reload) wait up
   to `xngin_timeout` for a conn, then get the normal verdict timeout,

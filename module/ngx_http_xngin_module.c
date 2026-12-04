@@ -1909,8 +1909,12 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
         /* under pass, sequential steps can't stream a capped prefix
            and a >cap body can never be captured in full: fall through
            to a headers-only notify (body-truncated marks it) instead
-           of buffering a body the agent never sees */
-        if (!over_cap || lcf->steps->nelts == 1) {
+           of buffering a body the agent never sees.  A subrequest
+           has no body of its own to read (nginx runs the post handler
+           at once, without reading), so it gets the headers-only
+           notify too — HAS_BODY there would promise BODY frames that
+           never come */
+        if ((!over_cap || lcf->steps->nelts == 1) && r == r->main) {
 
             /* one contiguous capture buf is only needed when the agent
                may replace the body upstream — and only when the whole
