@@ -62,7 +62,7 @@ http {
 
 All vhosts referencing `fleet` share the same persistent conns —
 `keepalive` conns per worker per weight unit, multiplexed by stream id
-(256 streams/conn default). There is no per-vhost conn overhead and no
+(4096 streams/conn default). There is no per-vhost conn overhead and no
 head-of-line queueing between vhosts at the conn level.
 
 ## Per-vhost knobs
