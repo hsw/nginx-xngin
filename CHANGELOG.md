@@ -274,6 +274,11 @@
   instead of only under eviction pressure
 
 ### Fixed
+- An `xngin_response on` deny without a body (nginx renders the
+  status page) that came while the upstream was still sending took one
+  request ref that nothing released, so the client connection stayed
+  open after the upstream finished: a pipelined or keep-alive request
+  on it was never answered
 - Go SDK: each stream's context was cancelled only on ABORT. As a
   child of the conn's context it stayed registered there, so a
   long-lived engine conn kept one entry per stream it ever carried.

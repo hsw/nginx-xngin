@@ -80,10 +80,6 @@ def test_client_gone_before_terminal_verdict_finalizes(stack, path, client):
 _NEXT_LOC = "location = /next { return 200 \"SECOND\\n\"; }\n"
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "ffee870-ref: body-less response deny while upstream still "
-    "sends: expected pipelined request answered, actual spare "
-    "request ref leaks the conn and it is never answered"))
 def test_nobody_response_deny_releases_conn(stack, raw_backend):
     """Early status-only response deny (nginx 403 page) while the
     upstream is still sending: the conn must be released so the
