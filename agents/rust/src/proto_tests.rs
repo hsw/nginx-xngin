@@ -151,3 +151,67 @@ fn feed_accepts_max_sized_frame() {
     assert_eq!(feed(&mut buf).unwrap().len(), 1);
     assert!(buf.is_empty());
 }
+
+/// KVL nesting cap (SPEC §3.2); a payload's KVL value is level 1.
+const KVL_DEPTH: usize = 32;
+
+/// A KVL `levels` deep, innermost holding one STR.
+fn nested_kvl(levels: usize) -> Value {
+    let mut v = Value::Kvl(vec![("k".into(), Value::Str("v".into()))]);
+    for _ in 1..levels {
+        v = Value::Kvl(vec![("k".into(), v)]);
+    }
+    v
+}
+
+fn nested_notify(levels: usize) -> Vec<u8> {
+    let mut p = Vec::new();
+    enc_varint(&mut p, 12);
+    p.extend_from_slice(b"http-request");
+    enc_kv(&mut p, "headers", &nested_kvl(levels));
+    p
+}
+
+fn too_deep<T: std::fmt::Debug>(r: Result<T, ProtoError>) -> bool {
+    matches!(r, Err(ProtoError(m)) if m.contains("deep"))
+}
+
+#[test]
+fn kvl_depth_cap_value() {
+    let mut b = Vec::new();
+    enc_value(&mut b, &nested_kvl(KVL_DEPTH));
+    assert_eq!(Reader::new(&b).value().unwrap(), nested_kvl(KVL_DEPTH));
+
+    let mut b = Vec::new();
+    enc_value(&mut b, &nested_kvl(KVL_DEPTH + 1));
+    assert!(too_deep(Reader::new(&b).value()));
+}
+
+#[test]
+fn kvl_depth_cap_payload() {
+    assert!(parse_notify(&nested_notify(KVL_DEPTH)).is_ok());
+    assert!(too_deep(parse_notify(&nested_notify(KVL_DEPTH + 1))));
+
+    for (levels, ok) in [(KVL_DEPTH, true), (KVL_DEPTH + 1, false)] {
+        let mut p = Vec::new();
+        enc_kv(&mut p, "action", &Value::Str("allow".into()));
+        enc_kv(&mut p, "vars", &nested_kvl(levels));
+        let kvs = Frame::new(FT_VERDICT, FL_FIN, 1, 0, p).kvs();
+        assert_eq!(kvs.is_ok(), ok, "{levels} levels");
+        if !ok {
+            assert!(too_deep(kvs));
+        }
+    }
+}
+
+/// Stack guard: a NOTIFY nested exactly to the cap decodes on a small
+/// (2 MiB) thread even in a debug build.
+#[test]
+fn kvl_depth_cap_fits_small_stack() {
+    let payload = nested_notify(KVL_DEPTH);
+    let t = std::thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(move || parse_notify(&payload).map(|_| ()))
+        .unwrap();
+    assert!(t.join().unwrap().is_ok());
+}

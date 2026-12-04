@@ -1,6 +1,7 @@
 package xngin
 
 import (
+	"errors"
 	"net"
 	"testing"
 )
@@ -140,6 +141,43 @@ func TestUintTagsDecodeAlike(t *testing.T) {
 		v, ok := PairsGet(pairs, "body-len")
 		if !ok || v != c.v {
 			t.Fatalf("tag %#x: got %#v", c.tag, v)
+		}
+	}
+}
+
+// kvlDepth is the KVL nesting cap (SPEC §3.2); a payload's KVL value is
+// level 1.
+const kvlDepth = 32
+
+// nestedKVL is a KVL levels deep, innermost holding one STR.
+func nestedKVL(levels int) []Pair {
+	v := []Pair{{"k", "v"}}
+	for i := 1; i < levels; i++ {
+		v = []Pair{{"k", v}}
+	}
+	return v
+}
+
+func TestKVLDepthCap(t *testing.T) {
+	for _, tc := range []struct {
+		levels int
+		ok     bool
+	}{{kvlDepth, true}, {kvlDepth + 1, false}} {
+		val, err := appendValue(nil, nestedKVL(tc.levels))
+		if err != nil {
+			t.Fatal(err)
+		}
+		d := &decoder{buf: val}
+		if _, err := d.value(); (err == nil) != tc.ok ||
+			(err != nil && !errors.Is(err, ErrProtocol)) {
+			t.Fatalf("value %d levels: err=%v", tc.levels, err)
+		}
+
+		payload := KVPairs(Pair{"action", "allow"},
+			Pair{"vars", nestedKVL(tc.levels)})
+		if _, err := ParseKV(payload); (err == nil) != tc.ok ||
+			(err != nil && !errors.Is(err, ErrProtocol)) {
+			t.Fatalf("payload %d levels: err=%v", tc.levels, err)
 		}
 	}
 }
