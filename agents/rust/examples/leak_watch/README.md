@@ -218,12 +218,12 @@ to match. Give the taps a group of their own, as
 Every `--stats-interval` seconds, on stderr:
 
 ```text
-leak_watch: stats responses=N truncated=N decode_partial=N decode_error=N unsupported=N no_encoding=N sniffed=N hits=N events_dropped=N taps_skipped=N write_errors=N
+leak_watch: stats responses=N truncated=N decode_partial=N decode_error=N unsupported=N no_encoding=N sniffed=N hits=N events_dropped=N aborted=N taps_skipped=N write_errors=N
 ```
 
 | counter | counts |
 |---|---|
-| `responses` | taps that ended: the last frame, a hit, the cap, the end of decoding or an unsupported coding, and taps without a body (`Content-Length: 0`). Not a tap the engine aborted or the conn lost, nor a skipped one |
+| `responses` | taps that ended: the last frame, a hit, the cap, the end of decoding or an unsupported coding, and taps without a body (`Content-Length: 0`). Not a tap that ended early (`aborted`), nor a skipped one |
 | `truncated` | responses not scanned whole (see Decoding and sizes) |
 | `decode_partial` | coded bodies corrupt after some output (a body the engine cut counts as `truncated` instead) |
 | `decode_error` | coded bodies corrupt before any output (a body the engine cut counts as `truncated` instead) |
@@ -232,6 +232,7 @@ leak_watch: stats responses=N truncated=N decode_partial=N decode_error=N unsupp
 | `sniffed` | of those, bodies decoded by their magic bytes, counted when sniffed |
 | `hits` | hits, logged or dropped |
 | `events_dropped` | events lost to a full queue |
+| `aborted` | taps that ended before their last frame: the engine aborted them, the conn was lost, or the agent stopped. Their bodies were not scanned whole and they are not in `responses` |
 | `taps_skipped` | taps the SDK skipped because their conn had no tap slot free: not scanned at all. When it grows, raise `--tap-max` |
 | `write_errors` | failed event writes or flushes; the first is reported on stderr |
 

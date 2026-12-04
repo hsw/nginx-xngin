@@ -58,6 +58,9 @@ pub struct Counters {
     pub hits: u64,
     /// events lost to a full queue
     pub events_dropped: u64,
+    /// taps whose sink was dropped before their end (ABORT, a repeated
+    /// NOTIFY, a lost conn, shutdown): not in `responses`
+    pub aborted: u64,
 }
 
 impl fmt::Display for Counters {
@@ -66,7 +69,7 @@ impl fmt::Display for Counters {
         write!(
             f,
             "responses={} truncated={} decode_partial={} decode_error={} unsupported={} \
-             no_encoding={} sniffed={} hits={} events_dropped={}",
+             no_encoding={} sniffed={} hits={} events_dropped={} aborted={}",
             self.responses,
             self.truncated,
             self.decode_partial,
@@ -75,7 +78,8 @@ impl fmt::Display for Counters {
             self.no_encoding,
             self.sniffed,
             self.hits,
-            self.events_dropped
+            self.events_dropped,
+            self.aborted
         )
     }
 }
@@ -92,6 +96,7 @@ struct Atomics {
     sniffed: AtomicU64,
     hits: AtomicU64,
     events_dropped: AtomicU64,
+    aborted: AtomicU64,
 }
 
 /// Add one.
@@ -120,6 +125,7 @@ impl Atomics {
             sniffed: self.sniffed.load(Relaxed),
             hits: self.hits.load(Relaxed),
             events_dropped: self.events_dropped.load(Relaxed),
+            aborted: self.aborted.load(Relaxed),
         }
     }
 }
@@ -284,6 +290,8 @@ struct Sink {
     cur: Cursor,
     /// a body byte arrived
     got_body: bool,
+    /// counted in `responses`: a drop before that is an abort
+    ended: bool,
 }
 
 /// A decoder for `ce`, None if unsupported.
@@ -307,7 +315,8 @@ fn decoder(ce: &str, max_decoded: usize) -> Option<StreamDecoder> {
 impl Sink {
     /// The tap is over: count it and write the event of a hit.
     /// `engine_cut`: the engine cut the tap (BODY `LAST|TRUNCATED`).
-    fn end(&self, engine_cut: bool, o: Outcome) {
+    fn end(&mut self, engine_cut: bool, o: Outcome) {
+        self.ended = true;
         let c = &self.w.c;
         let truncated = engine_cut || self.cur.cut || o == Outcome::Capped;
         if truncated {
@@ -384,7 +393,8 @@ impl Sink {
     }
 
     /// A tap with an unsupported coding ends unscanned.
-    fn unsupported(&self) {
+    fn unsupported(&mut self) {
+        self.ended = true;
         let c = &self.w.c;
         inc(&c.unsupported);
         // last, as in `end`
@@ -416,6 +426,16 @@ impl Sink {
             Progress::Done(o) => self.end(engine_cut, o),
         }
         Flow::Stop
+    }
+}
+
+/// A sink the SDK drops without an end: after `Flow::Stop` (counted by
+/// then) or the tap's end before `LAST` (not counted yet: `aborted`).
+impl Drop for Sink {
+    fn drop(&mut self) {
+        if !self.ended {
+            inc(&self.w.c.aborted);
+        }
     }
 }
 
@@ -482,6 +502,7 @@ impl AgentHandler for Watch {
                 hit: None,
             },
             got_body: false,
+            ended: false,
         }))
     }
 

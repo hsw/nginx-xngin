@@ -457,7 +457,7 @@ def test_stats_line(stack, tmp_path, leak_watch_bin):
         st = _stats(s)
         for k in ("truncated", "decode_partial", "decode_error",
                   "unsupported", "sniffed", "events_dropped",
-                  "taps_skipped", "write_errors"):
+                  "aborted", "taps_skipped", "write_errors"):
             assert st[k] == 0, st
         assert st["no_encoding"] == 1, st
     finally:

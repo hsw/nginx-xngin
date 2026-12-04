@@ -207,7 +207,8 @@ fn sink_hit_stops_at_once_with_the_event() {
         assert_eq!(e["encoding"], "");
         assert_eq!(e["truncated"], false);
         let c = w.counters();
-        assert_eq!((c.responses, c.hits, c.truncated), (1, 1, 0));
+        // a Stop drops the sink without finish: counted, not aborted
+        assert_eq!((c.responses, c.hits, c.truncated, c.aborted), (1, 1, 0, 0));
 
         // gzip, fed in odd sizes
         let mut big = body.clone();
@@ -656,9 +657,10 @@ fn sink_decoded_cap_stops_scanning() {
                 c.truncated,
                 c.decode_partial,
                 c.decode_error,
-                c.hits
+                c.hits,
+                c.aborted
             ),
-            (1, 1, 0, 0, 0),
+            (1, 1, 0, 0, 0, 0),
             "{ce}"
         );
     }
@@ -918,10 +920,11 @@ fn sink_cap_is_the_same_for_identity_and_coded() {
 }
 
 #[test]
-fn sink_dropped_without_finish_is_not_counted() {
+fn sink_dropped_without_finish_counts_as_aborted() {
     // ABORT, a repeated NOTIFY or a closed connection drop the sink with
-    // no finish: the tap is not counted in `responses` (nor anywhere but
-    // `no_encoding`/`sniffed`, counted when the tap starts)
+    // no finish: the tap counts as `aborted`, not in `responses` (nor
+    // anywhere else but `no_encoding`/`sniffed`, counted when the tap
+    // starts)
     let (w, rx) = pm_watch();
     for (enc, body) in [("", page(5_000)), ("gzip", gz(&page(50_000)))] {
         let mut s = w.body_sink(&view(enc)).unwrap();
@@ -940,5 +943,5 @@ fn sink_dropped_without_finish_is_not_counted() {
         ),
         (0, 0, 0, 0, 0)
     );
-    assert_eq!(c.no_encoding, 1);
+    assert_eq!((c.aborted, c.no_encoding), (2, 1));
 }

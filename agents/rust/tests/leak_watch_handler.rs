@@ -288,7 +288,8 @@ fn unsupported_encoding_counted() {
     assert!(sink(&w, &Notify::ce("compress"), b"SQL syntax error", 1000));
     assert!(rx.try_recv().is_err());
     let c = w.counters();
-    assert_eq!((c.unsupported, c.responses), (1, 1));
+    // stopped at the first byte: counted, not aborted
+    assert_eq!((c.unsupported, c.responses, c.aborted), (1, 1, 0));
 }
 
 #[tokio::test]
