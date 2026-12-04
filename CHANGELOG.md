@@ -371,3 +371,8 @@
 - `res-body` swallow loop now advances `file_pos` for `in_file`
   buffers — a forwarded chain would have re-emitted the file range
   from the start
+- Go SDK: when an engine conn closed while a stream was still open (a
+  body awaiting `LAST`, or a handler blocked on its context), the
+  conn goroutine waited for that stream before cancelling the conn's
+  context, so it never returned and its goroutines leaked. The conn
+  now cancels its streams first, then stops the writer and waits
