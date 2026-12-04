@@ -1283,6 +1283,10 @@ void
 ngx_http_xngin_async_arm(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
     ngx_msec_t timeout)
 {
+    /* saved first: when the event can't be had now, a later arm (the
+       body filter's, at LAST) still has the configured deadline */
+    ctx->atimeout = timeout;
+
     if (ctx->atimer == NULL) {
         ctx->atimer = ngx_pcalloc(r->pool, sizeof(ngx_event_t));
         if (ctx->atimer == NULL) {
@@ -1297,7 +1301,6 @@ ngx_http_xngin_async_arm(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
         ngx_del_timer(ctx->atimer);   /* not lazy: the new deadline wins */
     }
 
-    ctx->atimeout = timeout;
     ngx_add_timer(ctx->atimer, timeout);
 }
 
