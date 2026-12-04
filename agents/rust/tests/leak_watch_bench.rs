@@ -209,9 +209,9 @@ fn scan_cost_per_page() {
             &page,
             None,
         ));
-        cases.push((format!("  hit 1 KiB in"), re_list(n), &early, Some(0)));
+        cases.push(("  hit 1 KiB in".into(), re_list(n), &early, Some(0)));
         cases.push((
-            format!("  hit 1 KiB before the end"),
+            "  hit 1 KiB before the end".into(),
             re_list(n),
             &late,
             Some(0),
