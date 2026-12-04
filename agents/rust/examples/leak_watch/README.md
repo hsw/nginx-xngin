@@ -227,7 +227,7 @@ leak_watch: stats responses=N truncated=N decode_partial=N decode_error=N unsupp
 | `truncated` | responses not scanned whole (see Decoding and sizes) |
 | `decode_partial` | coded bodies corrupt after some output (a body the engine cut counts as `truncated` instead) |
 | `decode_error` | coded bodies corrupt before any output (a body the engine cut counts as `truncated` instead) |
-| `unsupported` | responses with a list of codings or an unknown one, not scanned; only taps that deliver body bytes (an empty one counts only in `responses`, and in `truncated` when cut) |
+| `unsupported` | responses with a list of codings or an unknown one, not scanned, an empty body included; never in `truncated` |
 | `no_encoding` | taps without `Content-Encoding`, counted when the tap starts |
 | `sniffed` | of those, bodies decoded by their magic bytes, counted when sniffed |
 | `hits` | hits, logged or dropped |
