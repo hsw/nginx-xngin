@@ -141,6 +141,10 @@ impl Matcher {
             .case_insensitive(icase)
             .build()
             .map_err(|e| e.to_string())?;
+        let window = match longest_match(&pats, icase) {
+            Some(n) => window.min(n.saturating_add(CTX_MAX)),
+            None => window,
+        };
         Ok(Matcher {
             engine: Engine::Re { set, window },
             pats,
@@ -173,8 +177,19 @@ impl Matcher {
         )
     }
 
+    /// Bytes a [`Scan`] keeps between pieces, for tests.
+    #[doc(hidden)]
+    #[allow(dead_code)]
+    pub fn kept(&self) -> usize {
+        self.keep()
+    }
+
     /// Bytes a [`Scan`] keeps between pieces: the longest phrase minus
-    /// one, or the regex window.
+    /// one; for regexes the window, or less when every line has a
+    /// longest match: that plus [`CTX_MAX`] (a match that ends up to
+    /// one character before the piece's end looked ahead past it, so it
+    /// is searched again with the new piece). Either way a scan finds
+    /// what one with the whole window would.
     fn keep(&self) -> usize {
         match self.engine {
             Engine::Pm { max_len, .. } => max_len - 1,
@@ -191,7 +206,12 @@ impl Matcher {
                 PmSearch::Ac(ac) => ac.find(&win[from..]),
             }
             .map(|m| m.pattern().as_usize()),
-            Engine::Re { set, .. } => set.matches_at(win, from).iter().next(),
+            // is_match_at stops at the first match and skips the
+            // all-patterns search, which most windows (no hit) never need
+            Engine::Re { set, .. } => set
+                .is_match_at(win, from)
+                .then(|| set.matches_at(win, from).iter().next())
+                .flatten(),
         }
     }
 
@@ -239,6 +259,23 @@ pub struct Scan {
 
 /// Most bytes of look-behind context: one UTF-8 character.
 const CTX_MAX: usize = 4;
+
+/// The longest match, in bytes, any of `pats` can make, if each has
+/// one (no `*`, `+` or open `{n,}`). Parsed as `RegexSet` parses them
+/// for bytes; a pattern this cannot parse counts as unbounded.
+fn longest_match(pats: &[String], icase: bool) -> Option<usize> {
+    let mut longest = 0;
+    for p in pats {
+        let hir = regex_syntax::ParserBuilder::new()
+            .case_insensitive(icase)
+            .utf8(false)
+            .build()
+            .parse(p)
+            .ok()?;
+        longest = longest.max(hir.properties().maximum_len()?);
+    }
+    Some(longest)
+}
 
 impl Scan {
     /// Search the next piece together with the tail of what came

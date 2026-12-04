@@ -25,6 +25,8 @@ zstd = { version = "0.13", default-features = false }
 
 [dev-dependencies]
 aho-corasick = "1"
+# leak_watch: the longest match of a --re-file line
+regex-syntax = "0.8"
 serde_json = "1"
 rcgen = "0.13"
 zentinel-modsec = "0.5"

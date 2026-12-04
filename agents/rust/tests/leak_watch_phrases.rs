@@ -488,12 +488,80 @@ fn re_piece_end_is_the_end_of_the_text() {
     assert_eq!(m.first(b"xx END of it"), None);
 }
 
+/// A list whose every line has a longest match keeps only that (plus
+/// one character) between pieces, not the whole `--re-window`, and finds
+/// what the whole window finds. The oracle is the same list plus a line
+/// that never matches here and has no longest match, so it keeps the
+/// window.
+#[test]
+fn re_bounded_list_keeps_less_and_finds_the_same() {
+    let lists = [
+        "ORA-\\d{5}\nfatal error\n",
+        "(?:^|[^a-z0-9-])shop\\.example(?:[^a-z0-9-]|$)\n",
+        // assertions that look past the match's end
+        "ab\\B\n\\bcd\\b\n(?m)^ef$\n",
+        "é{2}x\n\\bkey=\\w{1,3}\\b\n",
+    ];
+    let never = "\u{1}.*\u{1}\n";
+    let tokens: &[&[u8]] = &[
+        b"ORA-",
+        b"12345",
+        b"1",
+        b"fatal",
+        b" error",
+        b"FATAL",
+        b"shop.example",
+        b"-",
+        b" ",
+        b"\n",
+        b"ab",
+        b"Ab",
+        b"cd",
+        b"ef",
+        "é".as_bytes(),
+        b"\xc3",
+        b"\xa9",
+        b"x",
+        b"key=",
+        b"zz",
+    ];
+    let mut x: u64 = 5;
+    let mut hits = 0;
+    for icase in [false, true] {
+        for list in lists {
+            let m = Matcher::re(list, icase, RE_WINDOW).unwrap();
+            let oracle = Matcher::re(&format!("{list}{never}"), icase, RE_WINDOW).unwrap();
+            assert!(m.kept() < 64, "{list}: keeps {}", m.kept());
+            assert_eq!(oracle.kept(), RE_WINDOW);
+            for round in 0..300 {
+                let mut body = Vec::new();
+                for _ in 0..(5 + round % 60) {
+                    body.extend_from_slice(tokens[(lcg(&mut x) >> 33) as usize % tokens.len()]);
+                }
+                for sizes in [&[1usize][..], &[2, 3], &[5, 1, 11], &[7]] {
+                    let want = scan_chunks(&oracle, &body, sizes);
+                    hits += want.is_some() as usize;
+                    assert_eq!(
+                        scan_chunks(&m, &body, sizes),
+                        want,
+                        "{list} icase {icase} {sizes:?}: {:?}",
+                        String::from_utf8_lossy(&body)
+                    );
+                }
+            }
+        }
+    }
+    assert!(hits > 1000, "{hits} hits");
+}
+
 #[test]
 fn re_scan_reserves_no_more_than_the_decoded_cap() {
     // a 1 MiB window under a 64 KiB --max-decoded: the first piece
     // reserves room for the whole cap, not for the window, and the
-    // rest of the budget, fed in small pieces, never grows the buffer
-    let m = Matcher::re("secret\n", false, RE_WINDOW_MAX).unwrap();
+    // rest of the budget, fed in small pieces, never grows the buffer.
+    // The line has no longest match, so the scan keeps the window.
+    let m = Matcher::re("secret[a-z]*\n", false, RE_WINDOW_MAX).unwrap();
+    assert_eq!(m.kept(), RE_WINDOW_MAX);
     let (max, piece) = (64 << 10, [b'x'; 100]);
     let mut s = m.stream_capped(max);
     assert_eq!(s.feed(&m, &piece), None);

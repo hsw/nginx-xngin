@@ -67,7 +67,8 @@ fn sink_scan_buffer_is_bounded_by_the_decoded_cap() {
     // than this tap's --max-decoded (the whole window, a default) fails.
     const MAX: usize = 4 << 10;
     const FRAME: usize = 100;
-    let m = Matcher::re("secret\n", false, RE_WINDOW_MAX).unwrap();
+    // no longest match, so the scan keeps the whole window
+    let m = Matcher::re("secret[a-z]*\n", false, RE_WINDOW_MAX).unwrap();
     let (w, _rx) = watch_with(m, MAX);
     let body = vec![b'x'; 2 * MAX];
     let v = view("");
