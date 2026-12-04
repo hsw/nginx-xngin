@@ -65,6 +65,10 @@ class Stats:
         self.body_undecodable = 0
         self.body_trunc = 0
         self.req_last = 0       # request streams that saw BODY LAST
+        # BODY/ABORT frames for a sid with no open stream: e.g. a frame
+        # after the stream's LAST or ABORT
+        self.orphan_bodies = 0
+        self.orphan_aborts = 0
         # NOTIFY size fields (body-len, content-length) not tagged UINT64
         self.size_not_u64 = 0
         self.last_size_types = None   # {name: tag} of the last NOTIFY
@@ -349,7 +353,9 @@ class Conn:
         if fr.type == xnap.FT_ABORT:
             stats.aborts += 1
             st = self.streams.pop(fr.sid, None)
-            if st is not None and st.get("log") is not None:
+            if st is None:
+                stats.orphan_aborts += 1
+            elif st.get("log") is not None:
                 st["log"]["aborted"] = True
                 stats.res_aborted += 1
                 stats.res_open -= 1
@@ -358,6 +364,8 @@ class Conn:
         if fr.type == xnap.FT_BODY:
             stats.body_bytes += len(fr.payload)
             st = self.streams.get(fr.sid)
+            if st is None:
+                stats.orphan_bodies += 1
             if st is not None:
                 st["bodies"].append(fr.payload)
                 stats.bodies += 1
@@ -366,11 +374,14 @@ class Conn:
                     st["sha"].update(fr.payload)
                     lg["len"] += len(fr.payload)
                     lg["frames"] += 1
+                    lg["max_payload"] = max(lg["max_payload"],
+                                            len(fr.payload))
                     lg["sha"] = st["sha"].hexdigest()
                     if fr.flags & xnap.FL_BODY_LAST:
                         lg["last"] = True
                         stats.res_last += 1
                         stats.res_open -= 1
+                        lg["lasts"] += 1
                     if fr.flags & xnap.FL_BODY_TRUNCATED:
                         lg["trunc"] = True
                         stats.res_trunc += 1
@@ -445,8 +456,8 @@ class Conn:
                       "body_len": kd.get("body-len"),
                       "size_types": size_types,
                       "len": 0, "sha": "", "last": False, "trunc": False,
-                      "aborted": False, "frames": 0,
-                      "keys": sorted(kd)}
+                      "aborted": False, "frames": 0, "max_payload": 0,
+                      "lasts": 0, "keys": sorted(kd)}
                 self.streams[fr.sid]["log"] = lg
                 self.streams[fr.sid]["sha"] = hashlib.sha256()
                 stats.res_streams.append(lg)

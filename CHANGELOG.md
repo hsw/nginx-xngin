@@ -26,6 +26,9 @@
 - `xngin_tap_timeout <time>` (server, location; 1ms–10m, default 10s):
   how long an async response tap may stay open before it ends
   `LAST|TRUNCATED` (was a fixed 10 s)
+- CI `coverage` job: gcov/gcovr line, function and branch coverage
+  of `module/` from the integration suite, in the job summary and
+  as an HTML/Cobertura artifact
 - `xngin_response async`: a passive response tap. The engine copies
   the first `xngin_res_body_max` body bytes to the agent (NOTIFY
   `ASYNC`, BODY frames, `LAST` or `LAST|TRUNCATED`) while the response
@@ -387,3 +390,8 @@
 - `res-body` swallow loop now advances `file_pos` for `in_file`
   buffers — a forwarded chain would have re-emitted the file range
   from the start
+- Go SDK: when an engine conn closed while a stream was still open (a
+  body awaiting `LAST`, or a handler blocked on its context), the
+  conn goroutine waited for that stream before cancelling the conn's
+  context, so it never returned and its goroutines leaked. The conn
+  now cancels its streams first, then stops the writer and waits

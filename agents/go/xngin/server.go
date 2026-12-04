@@ -417,11 +417,12 @@ func (s *Server) serveConn(c net.Conn) {
 	s.conns[wq] = struct{}{}
 	s.connsMu.Unlock()
 
-	// teardown order (LIFO): cancel handlers -> stop writer -> wait for
-	// stream goroutines -> close the socket.
-	defer connCancel()
-	defer wq.close()
+	// teardown order: cancel handlers -> stop writer -> wait for stream
+	// goroutines -> close the socket. Defers run LIFO, so they are
+	// listed in reverse.
 	defer wg.Wait()
+	defer wq.close()
+	defer connCancel()
 	defer func() {
 		s.connsMu.Lock()
 		delete(s.conns, wq)
