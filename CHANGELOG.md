@@ -18,9 +18,10 @@
 - KVL values nest at most 32 levels deep (SPEC §3.2); a deeper frame
   is malformed. The Rust and Go SDK decoders return a protocol error
   for it instead of recursing once per level (a deep enough NOTIFY
-  overflowed the Rust decoder's stack). The engine closes an agent
-  conn whose AGENT_HELLO, VERDICT or CONTROL nests deeper, as for a
-  bad frame header; it never recursed into KVLs
+  overflowed the Rust decoder's stack); a Rust tap's `NotifyView`
+  refuses it too, so such a tap never reaches `body_sink`. The engine
+  closes an agent conn whose AGENT_HELLO, VERDICT or CONTROL nests
+  deeper, as for a bad frame header; it never recursed into KVLs
 - Config bounds checked at load: `server ... weight=` is 1–256;
   `xngin_timeout` and the per-step `timeout=` are 1ms–10m (`0` was
   accepted); the agent conns every worker opens (`keepalive` ×

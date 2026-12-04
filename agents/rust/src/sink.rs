@@ -69,7 +69,9 @@
 
 use bytes::Bytes;
 
-use crate::proto::{ProtoError, Reader, ValueRef, FL_NOTIFY_ASYNC, FL_NOTIFY_HAS_BODY};
+use crate::proto::{
+    ProtoError, Reader, ValueRef, FL_NOTIFY_ASYNC, FL_NOTIFY_HAS_BODY, MAX_KVL_DEPTH,
+};
 
 /// What a [`BodySink`] wants after a chunk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,15 +163,20 @@ pub trait BodySink: Send {
     fn finish(self: Box<Self>, truncated: bool);
 }
 
-/// Walk one typed value without allocating, a KVL's entries
-/// recursively: [`NotifyView`] validates the whole payload once, so
-/// later lookups can decode shallowly and cannot fail.
-fn validate(r: &mut Reader<'_>) -> Result<(), ProtoError> {
+/// Walk one typed value that sits inside `depth` enclosing KVLs,
+/// without allocating, a KVL's entries recursively: [`NotifyView`]
+/// validates the whole payload once, so later lookups can decode
+/// shallowly and cannot fail. A KVL nested past [`MAX_KVL_DEPTH`]
+/// fails, as in the owned decoder.
+fn validate(r: &mut Reader<'_>, depth: usize) -> Result<(), ProtoError> {
     if let ValueRef::Kvl(b) = r.value_ref()? {
+        if depth >= MAX_KVL_DEPTH {
+            return Err(ProtoError("kvl nested too deep"));
+        }
         let mut inner = Reader::new(b);
         while !inner.eof() {
             inner.take_len()?;
-            validate(&mut inner)?;
+            validate(&mut inner, depth + 1)?;
         }
     }
     Ok(())
@@ -257,9 +264,10 @@ impl NotifyView {
     }
 
     /// Validate the payload: the msg name UTF-8 (the engine defines
-    /// it), every value well-formed. KV names stay bytes, unchecked, as
-    /// the owned decoder accepts any (SPEC §2): a NOTIFY it takes is
-    /// never refused here. Returns where the msg name and the KVs start.
+    /// it), every value well-formed, KVLs nested at most
+    /// [`MAX_KVL_DEPTH`] deep. KV names stay bytes, unchecked, as the
+    /// owned decoder accepts any (SPEC §2): a NOTIFY it takes is never
+    /// refused here, and one it refuses is refused here too. Returns where the msg name and the KVs start.
     fn layout(payload: &[u8]) -> Result<(usize, usize), ProtoError> {
         let mut r = Reader::new(payload);
         let msg = r.take_len()?;
@@ -267,7 +275,7 @@ impl NotifyView {
         let (msg_start, kv_start) = (r.pos - msg.len(), r.pos);
         while !r.eof() {
             r.take_len()?;
-            validate(&mut r)?;
+            validate(&mut r, 0)?;
         }
         Ok((msg_start, kv_start))
     }

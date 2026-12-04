@@ -202,7 +202,7 @@ fn feed_accepts_max_sized_frame() {
 const KVL_DEPTH: usize = MAX_KVL_DEPTH;
 
 /// A KVL `levels` deep, innermost holding one STR.
-fn nested_kvl(levels: usize) -> Value {
+pub(crate) fn nested_kvl(levels: usize) -> Value {
     let mut v = Value::Kvl(vec![("k".into(), Value::Str("v".into()))]);
     for _ in 1..levels {
         v = Value::Kvl(vec![("k".into(), v)]);
@@ -259,15 +259,21 @@ fn kvl_depth_cap_payload() {
 }
 
 /// Stack guard: a NOTIFY nested exactly to the cap decodes on a small
-/// (2 MiB) thread even in a debug build.
+/// (2 MiB) thread even in a debug build, owned and as a tap's borrowed
+/// NotifyView.
 #[test]
 fn kvl_depth_cap_fits_small_stack() {
     let payload = nested_notify(KVL_DEPTH);
     let t = std::thread::Builder::new()
         .stack_size(2 << 20)
-        .spawn(move || parse_notify(&payload).map(|_| ()))
+        .spawn(move || {
+            let view = crate::sink::NotifyView::parse(&payload, 0).map(|_| ());
+            (parse_notify(&payload).map(|_| ()), view)
+        })
         .unwrap();
-    assert!(t.join().unwrap().is_ok());
+    let (owned, view) = t.join().unwrap();
+    assert!(owned.is_ok());
+    assert!(view.is_ok());
 }
 
 #[test]
@@ -314,7 +320,7 @@ fn verdict_encoding_matches_the_generic_codec() {
 // validation of a tap's NotifyView may overflow it. In release the
 // payload fills a default-size frame; a debug build spends more stack
 // per level, so it checks a shallower nesting. Either way it is past
-// MAX_KVL_DEPTH, so the owned decoder refuses it.
+// MAX_KVL_DEPTH, so both refuse it.
 #[test]
 fn notify_nested_kvl_fits_worker_stack() {
     let fits = |p: &[u8]| {
@@ -354,5 +360,5 @@ fn notify_nested_kvl_fits_worker_stack() {
         .join()
         .unwrap();
     assert!(too_deep(r.0));
-    assert_eq!(r.1.unwrap(), 1);
+    assert!(too_deep(r.1));
 }
