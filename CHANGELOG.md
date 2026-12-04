@@ -280,6 +280,11 @@
   milliseconds. Both now probe a 32-node window above the LRU tail.
   The cache and ban zones also set `log_nomem` off, so a full zone no
   longer logs a CRIT `ngx_slab_alloc() failed` for every store
+- `xngin_body_uninspectable deny` now also applies to requests served
+  from the verdict cache: a body past `xngin_body_max` gets the 413,
+  declared up front or chunked mid-upload, instead of being proxied
+  uninspected under a cached allow. A declared over-cap body on a
+  cached deny gets the 413 too, rather than the cached status
 - A subrequest to a location with `xngin_body_inspect on` (a `mirror`
   with `mirror_request_body off`, `auth_request`)
   inherits the parent's `Content-Length` but never reads a body. Its

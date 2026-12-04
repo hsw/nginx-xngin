@@ -388,8 +388,10 @@ struct ngx_http_xngin_ctx_s {
     unsigned                  async:1;
     unsigned                  body_wait:1;
     unsigned                  body_read:1;
-    unsigned                  body_track:1;    /* body read is ours:
-                                                enforce body_max mid-read */
+    unsigned                  body_track:1;    /* enforce body_max mid-read
+                                                (our read, or the content
+                                                handler's after a cached
+                                                allow) */
     unsigned                  body_capped:1;   /* body exceeded body_max:
                                                 stream truncated / read
                                                 refused at the cap */
