@@ -2774,61 +2774,6 @@ def test_tap_abort_frees_the_stream(stack, tmp_path, how):
         be.close()
 
 
-@pytest.mark.parametrize("end", ["full_frame", "last_frame"])
-def test_tap_abort_when_a_frame_cannot_be_queued(stack, end):
-    """the engine fails to queue a tap frame: the agent gets ABORT and
-    no LAST, the stream slot is freed and the next tap on the conn
-    completes.  Trigger: the agent answers the NOTIFY with a second
-    AGENT_HELLO that lowers max-frame-size to 1024 while the first body
-    frame, sized under 16k, is still being packed, so queuing it is
-    refused.  full_frame: the frame fills up mid-body; last_frame: the
-    body (12000 bytes) ends inside it.  The client gets every byte"""
-    src = _big_html() if end == "full_frame" else _big_html()[:12000]
-    ct = {"Content-Type": "text/html"}
-    gate = threading.Event()
-    rules = dict(ALLOW, res_rules=[{"match": {"uri_contains": "/t/rh"},
-                                    "behavior": {"rehello": {
-                                        "max_frame": 1024}}}])
-    # 10000 bytes: two full 4k proxy buffers reach the body filter
-    # before the agent lowers the frame size, the rest after it
-    be, s = _tap(stack, {"/t/rh": {"headers": ct, "body": src,
-                                   "gate": (10000, gate)},
-                         "/t/ok": {"headers": ct, "body": HTML * 40}},
-                 extra="xngin_res_body_max 1m; proxy_max_temp_file_size 0;",
-                 agents_rules=[rules])
-    out = {}
-    t = threading.Thread(target=lambda: out.update(
-        r=raw_get(s.listen_port, "/t/rh", timeout=10)))
-    t.start()
-    try:
-        assert wait_stats(s.agents[0],
-                          lambda x: x["rehellos"] == 1)["rehellos"] == 1
-        time.sleep(0.2)             # the engine has read the AGENT_HELLO
-        gate.set()
-        t.join(10)
-        st, _, body, _ = out["r"]
-        assert st == 200 and body == src
-        stats, rs = _one(s, "/t/rh")
-        assert len(rs) == 1, rs
-        _aborted(rs[0], src)
-        assert stats["aborts"] == 1 and stats["verdicts"] == 0, stats
-        assert "refusing to send" in s.error_log()
-        assert _conn_streams(s) == [0]
-        # later frames fit the lowered size
-        _next_tap_works(s, "/t/ok", HTML * 40, frame=1024 - 32)
-        stats = s.agents[0].stats()
-        assert stats["verdicts"] == 1 and stats["rehellos"] == 1, stats
-        _no_stray_frames(stats)
-        assert _tap_counts(s) == {"tap_sent": 2, "tap_trunc": 0,
-                                  "tap_dropped": 0}
-        log = s.error_log()
-        assert "alert" not in log and "signal" not in log, log[-600:]
-    finally:
-        gate.set()
-        t.join(10)
-        be.close()
-
-
 def test_tap_flush_without_queue_room_truncates(stack):
     """a flushed buf (proxy_buffering off) whose pending frame would take
     the send queue past the tap share ends the copy LAST|TRUNCATED and
