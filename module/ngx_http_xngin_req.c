@@ -2654,11 +2654,19 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
     {
         /* an async step's verdict: the request already went on, so
            only the log fields are taken — the request and response
-           stay as nginx made them */
+           stay as nginx made them.  It may land before or after a
+           response verdict: the agent time adds up as the response
+           verdict's does, so the total is the same in either order,
+           and a landed response verdict keeps its RTT, as it keeps
+           its action */
         if (ctx->sent_at) {
-            ctx->agent_rtt = ngx_http_xngin_now_us() - ctx->sent_at;
+            int64_t  rtt = ngx_http_xngin_now_us() - ctx->sent_at;
+
+            if (!ctx->resp_logged) {
+                ctx->agent_rtt = rtt;
+            }
             ctx->sys_us += ctx->rx_us;
-            ctx->agent_us = ctx->agent_rtt - ctx->rx_us;
+            ctx->agent_us += rtt - ctx->rx_us;
         }
 
         ngx_http_xngin_async_release(ctx, 0);

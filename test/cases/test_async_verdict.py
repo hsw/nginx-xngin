@@ -78,6 +78,19 @@ def _vlog(s):
         return f.read()
 
 
+TLOG_MAIN = ("log_format xngintlog 'rtt=$xngin_agent_rtt_us "
+             "agent=$xngin_agent_us';")
+TLOG_LOC = "access_log logs/time.log xngintlog;"
+
+
+def _tlog(s):
+    """(rtt, agent) in µs from the single line of the timing log"""
+    with open(os.path.join(s.root, "logs", "time.log")) as f:
+        line = f.read().strip()
+    kv = dict(w.split("=", 1) for w in line.split())
+    return int(kv["rtt"]), int(kv["agent"])
+
+
 def test_async_verdict_logged_and_slot_freed(stack):
     """the verdict lands while the request is in flight: the slot is
     free at once, the log carries the verdict, and none of its effects
@@ -347,8 +360,9 @@ def test_async_verdict_does_not_overwrite_response_verdict(stack):
     """xngin_response on with an async request step: the response
     verdict lands first and decides what the client gets.  The async
     request verdict that lands later, while the response is still being
-    sent, must leave the logged action, reason and score alone; its
-    vars are still added"""
+    sent, must leave the logged action, reason, score and RTT alone; its
+    vars are still added, and its agent time adds to the response
+    verdict's as it would had it landed first"""
     late_req = {"default": {"action": "allow"},
                 "rules": [{"match": {},
                            "behavior": {"delay_ms": 800},
@@ -356,16 +370,18 @@ def test_async_verdict_does_not_overwrite_response_verdict(stack):
                                        "reason": "late-req", "score": 5,
                                        "vars": {"tag": "req"}}}]}
     resp = {"default": {"action": "allow"}, "rules": [],
-            "res_default": {"action": "allow", "reason": "resp-ok",
-                            "score": 1}}
+            "res_rules": [{"match": {}, "behavior": {"delay_ms": 300},
+                           "verdict": {"action": "allow",
+                                       "reason": "resp-ok",
+                                       "score": 1}}]}
     s = stack(agents_rules=[late_req, resp],
               extra_groups={"areq": [0], "resp": [1]},
               loc_group="xngin_group areq mode=async;",
-              main_extra=VLOG_MAIN,
+              main_extra=VLOG_MAIN + "\n    " + TLOG_MAIN,
               loc_extra="xngin_response on; xngin_response_group resp;\n"
                         "            xngin_res_body_max 1m;\n"
                         "            limit_rate 200k;\n            "
-                        + VLOG_LOC,
+                        + VLOG_LOC + "\n            " + TLOG_LOC,
               timeout="5s").start()
     t0 = time.time()
     st, _, body = s.request("/big")
@@ -379,6 +395,12 @@ def test_async_verdict_does_not_overwrite_response_verdict(stack):
     vlog = _vlog(s)
     assert "act=allow score=1 reason=resp-ok" in vlog, vlog
     assert "tag=req" in vlog, vlog
+    rtt, agent = _tlog(s)
+    # the RTT is the response verdict's (~300ms), not the late request
+    # verdict's (~800ms)
+    assert 250_000 <= rtt < 700_000, (rtt, agent)
+    # both verdicts' agent time: ~300ms + ~800ms
+    assert agent >= 1_000_000, (rtt, agent)
 
 
 def _typed(tag, inner):
