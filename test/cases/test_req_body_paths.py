@@ -5,10 +5,14 @@ after nginx failed the body read part-way.
 """
 
 import json
+import shutil
 import socket
+import subprocess
 import time
 
 import pytest
+
+import stacklib
 
 ALLOW = {"default": {"action": "allow"}, "rules": []}
 
@@ -73,7 +77,36 @@ def test_chained_streamed_replacements_do_not_concatenate(stack):
                             headers={"content-type": "text/plain"})
     assert st == 200
     assert json.loads(body)["body"] == "SECOND-REPL"
-    assert _stats(s.agents[1])["last_body"] == "FIRST-REPL"
+    stats = _stats(s.agents[1])
+    assert stats["last_body"] == "FIRST-REPL"
+    # a completely read (and replaced) body is not flagged partial
+    assert "body-truncated" not in stats["last_notify"]
+    assert stats.get("body_trunc", 0) == 0, stats
+
+
+@pytest.mark.skipif(not stacklib.HAVE_H2 or shutil.which("curl") is None,
+                    reason="needs nginx http_v2 and curl")
+def test_chained_h2_body_not_truncated(stack):
+    """Control: an h2 POST without content-length, read in full and
+    sent to the second step as a buffered body, is not flagged
+    partial."""
+    s = stack(agents_rules=[ALLOW, ALLOW],
+              extra_groups={"s1": [0], "s2": [1]},
+              loc_group="xngin_group s1;\n            xngin_group s2;",
+              loc_extra="xngin_body_inspect on;",
+              srv_extra="http2 on;").start()
+    rc = subprocess.run(
+        ["curl", "-s", "--http2-prior-knowledge", "-o", "/dev/null",
+         "-w", "%{http_code} %{http_version}", "-H", "Content-Length:",
+         "-H", "Transfer-Encoding:", "--data-binary", "@-",
+         s.url("/p")],
+        input=b"h2-body-" * 4, capture_output=True, timeout=10)
+    assert rc.stdout == b"200 2", rc
+    for a in s.agents:
+        stats = _stats(a)
+        assert stats["last_body"] == "h2-body-" * 4
+        assert "body-truncated" not in stats["last_notify"]
+        assert stats.get("body_trunc", 0) == 0, stats
 
 
 def test_chained_streamed_replacements_cap_counts_each_step(stack):

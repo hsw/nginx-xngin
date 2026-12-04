@@ -589,9 +589,9 @@ ngx_http_xngin_body_in_mem(ngx_http_request_t *r)
 
 
 /* the body read stopped part-way: nginx failed it (bad chunk 400,
-   client_max_body_size 413, body timeout 408) and error_page kept the
-   request alive.  rb then holds only the prefix saved so far; nginx
-   itself treats a body as read once rest is 0 and the last buf saved */
+   client_max_body_size 413) and error_page kept the request alive.
+   rb then holds only the prefix saved so far; nginx itself treats a
+   body as read once rest is 0 and the last buf saved */
 static ngx_int_t
 ngx_http_xngin_body_partial(ngx_http_request_t *r)
 {
