@@ -76,6 +76,32 @@ def test_subrequest_with_parent_body_still_sends_it(stack):
     assert stats.get("body_bytes", 0) == len(b"parent-body"), stats
     assert "body-truncated" not in stats["last_notify"], stats
 
+
+def test_subrequest_inherited_over_cap_length_is_not_refused(stack):
+    """A parent POST whose Content-Length is over the subrequest
+    location's xngin_body_max: the subrequest has no body, so the
+    default xngin_body_uninspectable deny must not answer it 413.  It
+    is inspected headers-only, flagged body-truncated."""
+    loc = ("location /m/ { mirror /insp; mirror_request_body off; "
+           "proxy_pass http://backend; }\n"
+           "location = /insp { internal; xngin_enable on; "
+           "xngin_group sub; xngin_body_inspect on; xngin_body_max 16; "
+           "xngin_timeout 1s; xngin_fail open; "
+           "proxy_pass_request_body off; "
+           "proxy_set_header Content-Length ''; "
+           "proxy_pass http://backend; }\n")
+    s = stack(agents_rules=[ALLOW, ALLOW],
+              extra_groups={"sub": [1]}, loc_blocks=loc).start()
+    data = b"x" * 64
+    st, _, body = s.request("/m/x", method="POST", data=data,
+                            headers={"content-type": "text/plain"})
+    assert st == 200
+    assert json.loads(body)["body"] == data.decode()
+    stats = _stats(s.agents[1], settle=1.0)
+    assert stats.get("notifies", 0) == 1, stats
+    assert stats["last_notify"].get("body-truncated") is True
+    assert stats.get("bodies", 0) == 0, stats
+
 # ---- chained streamed replacements ----
 
 def _stream_repl(text):

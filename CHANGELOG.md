@@ -230,7 +230,9 @@
   inherits the parent's `Content-Length` but never reads a body. Its
   NOTIFY announced `HAS_BODY` with no BODY frames to follow, so the
   agent waited until `xngin_timeout` ABORTed the stream and the step
-  was retried. The NOTIFY is now headers-only with `body-truncated`
+  was retried. With a parent body over `xngin_body_max`, the default
+  `xngin_body_uninspectable deny` answered the subrequest 413. The
+  NOTIFY is now headers-only with `body-truncated`, and no 413
 - Two sequential steps that both answered `body-stream` sent the
   concatenation of both replacements upstream, and the second
   replacement was capped against `xngin_body_max` together with the

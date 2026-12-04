@@ -2038,7 +2038,12 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
     /* optional body capture — also covers bodies without a declared
        length (h1 chunked, h2/h3 DATA frames): those stream through the
        same body filter and are cut off at xngin_body_max */
-    if (lcf->body_inspect && !ctx->body_read
+    /* a subrequest inherits the parent's Content-Length (or chunked)
+       but never reads a body of its own (nginx runs the post handler
+       at once): no over-cap 413 and no capture for it — the NOTIFY
+       goes headers-only, flagged body-truncated.  HAS_BODY there would
+       promise BODY frames that never come */
+    if (lcf->body_inspect && !ctx->body_read && r == r->main
         && r->request_body == NULL
         && (r->headers_in.content_length_n > 0 || r->headers_in.chunked))
     {
@@ -2060,12 +2065,8 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
         /* under pass, sequential steps can't stream a capped prefix
            and a >cap body can never be captured in full: fall through
            to a headers-only notify (body-truncated marks it) instead
-           of buffering a body the agent never sees.  A subrequest
-           has no body of its own to read (nginx runs the post handler
-           at once, without reading), so it gets the headers-only
-           notify too — HAS_BODY there would promise BODY frames that
-           never come */
-        if ((!over_cap || lcf->steps->nelts == 1) && r == r->main) {
+           of buffering a body the agent never sees */
+        if (!over_cap || lcf->steps->nelts == 1) {
 
             /* one contiguous capture buf is only needed when the agent
                may replace the body upstream — and only when the whole
