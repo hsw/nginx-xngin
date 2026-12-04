@@ -2652,15 +2652,57 @@ ngx_http_xngin_parse_res_hdr_unset(ngx_http_request_t *r,
 }
 
 
+/* first elt named name in the request's header list, or NULL */
+static ngx_table_elt_t *
+ngx_http_xngin_hdr_first(ngx_http_request_t *r, ngx_str_t *name)
+{
+    ngx_uint_t         i;
+    ngx_list_part_t   *part;
+    ngx_table_elt_t   *h;
+
+    for (part = &r->headers_in.headers.part; part; part = part->next) {
+        h = part->elts;
+        for (i = 0; i < part->nelts; i++) {
+            if (h[i].key.len == name->len
+                && ngx_strncasecmp(h[i].key.data, name->data, name->len)
+                   == 0)
+            {
+                return &h[i];
+            }
+        }
+    }
+
+    return NULL;
+}
+
+
+/*
+ * Swap in the agent's request body and rewrite the framing headers to
+ * match: no Transfer-Encoding, Content-Length = the new length (none
+ * for an empty body).  Everything this needs is allocated first —
+ * the subrequest's own header list, the new buf, a private body
+ * object for a subrequest, the Content-Length value and elt, and the
+ * relocation scratch for both removals — so a failure leaves the body
+ * and its framing as they were, and nothing after the swap can fail.
+ *
+ * A subrequest starts with its parent's request_body pointer: writing
+ * the new body through it would replace the parent's body, and every
+ * later subrequest's, with this one's.  Such a subrequest gets its own
+ * copy of the body object first.
+ */
 void
 ngx_http_xngin_apply_req_body(ngx_http_request_t *r,
     ngx_http_xngin_ctx_t *ctx)
 {
-    ngx_http_request_body_t   *rb = r->request_body;
+    ngx_http_request_body_t   *rb = r->request_body, *own;
     ngx_http_xngin_loc_conf_t *lcf;
+    ngx_http_request_t        *pr;
     ngx_chain_t               *cl;
     ngx_buf_t                 *b;
-    ngx_str_t                  cl_val, name;
+    ngx_str_t                  cl_val, cl_key, te_name, cl_name;
+    ngx_uint_t                 n, gone;
+    ngx_table_elt_t           *h, **map;
+    ngx_table_elt_t           *stack_map[2 * NGX_HTTP_XNGIN_HDR_STACK];
 
     if (rb == NULL) {
         ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
@@ -2677,6 +2719,9 @@ ngx_http_xngin_apply_req_body(ngx_http_request_t *r,
         return;
     }
 
+    ngx_str_set(&te_name, "transfer-encoding");
+    ngx_str_set(&cl_name, "content-length");
+
     /* the framing headers change with the body: a subrequest that
        cannot get its own header list keeps both as they are */
     if (ngx_http_xngin_hdr_own(r) != NGX_OK) {
@@ -2689,6 +2734,76 @@ ngx_http_xngin_apply_req_body(ngx_http_request_t *r,
         return;
     }
 
+    own = NULL;
+
+    for (pr = r->parent; pr; pr = pr->parent) {
+        if (pr->request_body == rb) {
+            own = ngx_palloc(r->pool, sizeof(ngx_http_request_body_t));
+            if (own == NULL) {
+                ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                              "xngin: no memory for the subrequest's own "
+                              "request body, req-body ignored");
+                return;
+            }
+
+            *own = *rb;
+            break;
+        }
+    }
+
+    ngx_str_null(&cl_val);
+    ngx_str_null(&cl_key);
+
+    if (ctx->req_body.len) {
+        cl_val.data = ngx_pnalloc(r->pool, NGX_OFF_T_LEN);
+        if (cl_val.data == NULL) {
+            return;
+        }
+        cl_val.len = ngx_snprintf(cl_val.data, NGX_OFF_T_LEN, "%O",
+                                 (off_t) ctx->req_body.len) - cl_val.data;
+
+        if (ngx_http_xngin_hdr_first(r, &cl_name) == NULL) {
+            if (ngx_http_xngin_pool_copy(r->pool, &cl_key, cl_name.data,
+                                         cl_name.len)
+                != NGX_OK)
+            {
+                return;
+            }
+        }
+    }
+
+    /* the removals below only shrink the list: room for the elts there
+       are now, plus the Content-Length about to be added */
+    n = ngx_http_xngin_hdr_count(r, &te_name, &gone);
+
+    map = ngx_http_xngin_hdr_scratch(r, n + 1, stack_map);
+    if (map == NULL) {
+        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                      "xngin: no memory for the req-body framing headers, "
+                      "req-body ignored");
+        return;
+    }
+
+    if (cl_key.len) {
+        /* the last step that can fail; the new elt stays out of the
+           headers_in slot until the swap below */
+        h = ngx_list_push(&r->headers_in.headers);
+        if (h == NULL) {
+            return;
+        }
+
+        h->next = NULL;
+        h->key = cl_key;
+        h->lowcase_key = cl_key.data;
+        h->hash = ngx_hash_key(cl_key.data, cl_key.len);
+        h->value = cl_val;
+#if (nginx_version >= 1029008)
+        r->headers_in.count++;
+#endif
+    }
+
+    /* publish: nothing below can fail */
+
     b->pos = ctx->req_body.data;
     b->last = ctx->req_body.data + ctx->req_body.len;
     b->memory = 1;
@@ -2698,34 +2813,31 @@ ngx_http_xngin_apply_req_body(ngx_http_request_t *r,
     cl->buf = b;
     cl->next = NULL;
 
+    if (own) {
+        r->request_body = own;
+        rb = own;
+    }
+
     rb->bufs = cl;
     rb->buf = NULL;
 
-    /* rewrite framing headers to match the new body */
-    ngx_str_set(&name, "transfer-encoding");
-    ngx_http_xngin_hdr_unset(r, &name);
+    n = ngx_http_xngin_hdr_count(r, &te_name, &gone);
+    ngx_http_xngin_hdr_remove(r, &te_name, n, gone, map);
     r->headers_in.chunked = 0;
 
-    ngx_str_set(&name, "content-length");
-
     if (ctx->req_body.len == 0) {
-        ngx_http_xngin_hdr_unset(r, &name);
+        n = ngx_http_xngin_hdr_count(r, &cl_name, &gone);
+        ngx_http_xngin_hdr_remove(r, &cl_name, n, gone, map);
         r->headers_in.content_length_n = -1;
         return;
     }
 
-    cl_val.data = ngx_pnalloc(r->pool, NGX_OFF_T_LEN);
-    if (cl_val.data == NULL) {
-        return;
+    /* there or pushed above; the removal may have moved it */
+    h = ngx_http_xngin_hdr_first(r, &cl_name);
+    if (h) {
+        h->value = cl_val;
     }
-    cl_val.len = ngx_snprintf(cl_val.data, NGX_OFF_T_LEN, "%O",
-                             (off_t) ctx->req_body.len) - cl_val.data;
-
-    if (ngx_http_xngin_hdr_set(r, &name, &cl_val) == NGX_OK
-        && r->headers_in.content_length)
-    {
-        r->headers_in.content_length->value = cl_val;
-    }
+    r->headers_in.content_length = h;
     r->headers_in.content_length_n = (off_t) ctx->req_body.len;
 }
 

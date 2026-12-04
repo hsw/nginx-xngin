@@ -492,3 +492,10 @@
   which the subrequest shares, and could crash the worker. Removal now
   keeps the surviving headers in order, and a subrequest gets its own
   copy of the header list before a verdict changes it
+- A `req-body` replacement on an inspected subrequest (`xngin_internal
+  on`) replaced the body of the parent request, which the subrequest
+  shares: later subrequests sent the new body upstream framed with the
+  original length. The subrequest now gets its own body. A replacement
+  that runs out of memory leaves the body and its `Content-Length` /
+  `Transfer-Encoding` headers as they were, instead of sending the new
+  body under the old framing

@@ -304,6 +304,87 @@ def test_push_after_unset_trims_parts(stack, raw_backend, pads, te_at):
     assert "exited on signal" not in s.error_log()
 
 
+def _ssi_page(seen):
+    """raw backend route: an SSI page with an inspected include that
+    rewrites its body and a plain include after it; the request body it
+    received goes to *seen*"""
+    def h(c, req):
+        seen.append(req.body)
+        c.sendall(http_resp(
+            200, {"Content-Type": "text/html"},
+            b'<A><!--# include virtual="/sec/a" wait="yes" -->'
+            b'</A><B><!--# include virtual="/plain/b" --></B>\n'))
+    return h
+
+
+def _dechunk(head, body):
+    if b"transfer-encoding: chunked" not in head.lower():
+        return body
+    out = b""
+    while True:
+        size, _, body = body.partition(b"\r\n")
+        n = int(size, 16)
+        if n == 0:
+            return out
+        out += body[:n]
+        body = body[n + 2:]
+
+
+# pads past 64 headers take the relocation scratch off the stack
+@pytest.mark.parametrize("chunked,pads", [(False, 0), (True, 0),
+                                          (True, 70)])
+def test_subrequest_body_rewrite_leaves_parent_body(stack, raw_backend,
+                                                    chunked, pads):
+    """A subrequest starts with its parent's request body object. A
+    req-body rewrite on an inspected SSI include replaces the include's
+    body only: the parent's upstream got the client's body, and the
+    include created after the rewrite still sends the client's body,
+    framed for the client's length."""
+    seen = []
+    be = raw_backend({"/": _echo_list_body, "/page/": _ssi_page(seen)})
+    rules = {"default": {"action": "allow"},
+             "rules": [{"match": {"uri_contains": "/sec/"},
+                        "verdict": {"action": "allow",
+                                    "req_body": "REPLACED"}}]}
+    loc = (f"location /page/ {{ ssi on; proxy_pass http://{be.addr}; }}\n"
+           + _loc("/sec/", "xngin_body_replace on; "
+                  f"proxy_pass http://{be.addr};")
+           + _loc("/plain/", f"proxy_pass http://{be.addr};", xngin=False))
+    s = stack(agents_rules=[rules], loc_blocks=loc).start()
+    if chunked:
+        framing, payload = "Transfer-Encoding: chunked", \
+            "5\r\nhello\r\n0\r\n\r\n"
+    else:
+        framing, payload = "Content-Length: 5", "hello"
+    pad = "".join(f"{k}: {v}\r\n" for k, v in _pad(pads))
+    req = (f"POST /page/p HTTP/1.1\r\nHost: x\r\nConnection: close\r\n"
+           f"{pad}{framing}\r\n\r\n{payload}").encode()
+    for _ in range(3):
+        c = socket.create_connection(("127.0.0.1", s.listen_port),
+                                     timeout=5)
+        c.sendall(req)
+        data = b""
+        while True:
+            d = c.recv(65536)
+            if not d:
+                break
+            data += d
+        c.close()
+        head, _, body = data.partition(b"\r\n\r\n")
+        assert b" 200 " in head.split(b"\r\n", 1)[0], head
+        body = _dechunk(head, body).decode()
+        sub = json.loads(_between(body, "<A>", "</A>"))
+        sib = json.loads(_between(body, "<B>", "</B>"))
+        assert seen.pop() == b"hello"
+        assert sub["body"] == "REPLACED"
+        assert ["content-length", "8"] in sub["h"]
+        assert not [h for h in sub["h"] if h[0] == "transfer-encoding"]
+        assert sib["body"] == "hello", "the include rewrote the parent's body"
+        assert ["content-length", "5"] in sib["h"]
+        assert not [h for h in sib["h"] if h[0] == "transfer-encoding"]
+    assert "exited on signal" not in s.error_log()
+
+
 def _scgi_env(c):
     buf = b""
     while b":" not in buf:
