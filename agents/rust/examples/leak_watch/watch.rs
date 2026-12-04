@@ -442,7 +442,7 @@ impl AgentHandler for Watch {
             sniffing: encoding.is_empty().then(Vec::new),
             encoding,
             cur: Cursor {
-                scan: self.0.m.stream(),
+                scan: self.0.m.stream_capped(self.0.max_decoded),
                 seen: 0,
                 cut: false,
                 hit: None,

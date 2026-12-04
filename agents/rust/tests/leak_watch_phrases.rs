@@ -8,7 +8,7 @@ mod common;
 mod phrases;
 
 use common::{chunk_cycle, lcg};
-use phrases::{load, ListOpts, Matcher, RE_WINDOW};
+use phrases::{load, ListOpts, Matcher, RE_WINDOW, RE_WINDOW_MAX};
 
 /// No suffix of one phrase is a prefix of another (ASCII case folded):
 /// a chunked scan reports the same phrase as a whole-buffer one.
@@ -452,13 +452,37 @@ fn re_look_behind_sees_the_character_before_the_window() {
 
 #[test]
 fn re_piece_end_is_the_end_of_the_text() {
-    // the documented false positive: `\b` and `$` see the end of a piece
-    // as the end of the text, so a match can fire before the next piece
-    // would have ruled it out. Pinned.
+    // the documented false positive: `\b`, `$` and `\z` see the end of a
+    // piece as the end of the text, so a match can fire before the next
+    // piece would have ruled it out. Pinned.
     let m = Matcher::re("ORA-\\d{3}\\b\n", false, RE_WINDOW).unwrap();
     let mut s = m.stream();
     assert_eq!(s.feed(&m, b"xx ORA-123"), Some(0));
     assert_eq!(m.first(b"xx ORA-12345"), None);
+    let m = Matcher::re("END\\z\n", false, RE_WINDOW).unwrap();
+    let mut s = m.stream();
+    assert_eq!(s.feed(&m, b"xx END"), Some(0));
+    assert_eq!(m.first(b"xx END of it"), None);
+}
+
+#[test]
+fn re_scan_reserves_no_more_than_the_decoded_cap() {
+    // a 1 MiB window under a 64 KiB --max-decoded: the first piece
+    // reserves room for the whole cap, not for the window, and the
+    // rest of the budget, fed in small pieces, never grows the buffer
+    let m = Matcher::re("secret\n", false, RE_WINDOW_MAX).unwrap();
+    let (max, piece) = (64 << 10, [b'x'; 100]);
+    let mut s = m.stream_capped(max);
+    assert_eq!(s.feed(&m, &piece), None);
+    let cap = s.capacity();
+    assert!(cap <= max + piece.len() + 64, "capacity {cap}");
+    let mut fed = piece.len();
+    while fed < max {
+        let n = piece.len().min(max - fed);
+        assert_eq!(s.feed(&m, &piece[..n]), None);
+        fed += n;
+        assert_eq!(s.capacity(), cap, "grew at {fed}");
+    }
 }
 
 #[test]

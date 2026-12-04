@@ -20,8 +20,8 @@ use regex::bytes::{RegexBuilder, RegexSet, RegexSetBuilder};
 /// crossing into it may start in.
 pub const RE_WINDOW: usize = 4096;
 
-/// Largest `--re-window` (1 MiB): every regex scan keeps that many bytes
-/// per tap.
+/// Largest `--re-window` (1 MiB): a regex scan keeps up to that many
+/// bytes per tap, and never more than `--max-decoded`.
 pub const RE_WINDOW_MAX: usize = 1 << 20;
 
 /// `--pm-icase`, `--re-icase` and `--re-window`.
@@ -165,9 +165,17 @@ impl Matcher {
 
     /// Start a scan of one body.
     pub fn stream(&self) -> Scan {
+        self.stream_capped(usize::MAX)
+    }
+
+    /// Start a scan of one body that is fed at most `max` bytes in all
+    /// (`--max-decoded`): its buffer never holds more, so it reserves
+    /// no more, however large the `--re-window`.
+    pub fn stream_capped(&self, max: usize) -> Scan {
         Scan {
             win: Vec::new(),
             ctx: 0,
+            max,
         }
     }
 }
@@ -182,6 +190,8 @@ pub struct Scan {
     /// `win[..ctx]` is look-behind context only: it lies before the
     /// regex window, so no match may start there
     ctx: usize,
+    /// most bytes fed in all
+    max: usize,
 }
 
 /// Most bytes of look-behind context: one UTF-8 character.
@@ -200,14 +210,16 @@ impl Scan {
     /// match (`\b`, `\B`, `$`; in Unicode mode a word boundary next to a
     /// multi-byte character), which may be in the next piece; a longer
     /// one only when it starts late enough. Look-behind (`^`, `\b`) sees
-    /// the whole character before the window. Look-ahead (`$`, `\b`)
-    /// sees the end of the piece as the end of the text.
+    /// the whole character before the window. Look-ahead (`$`, `\z`,
+    /// `\b`, `\B`) sees the end of the piece as the end of the text.
     pub fn feed(&mut self, m: &Matcher, data: &[u8]) -> Option<usize> {
         let win = &mut self.win;
         if win.is_empty() {
             // room for the tail too: a body of same-sized pieces grows the
-            // buffer once
-            win.reserve(data.len().saturating_add(m.keep()).saturating_add(CTX_MAX));
+            // buffer once. It never holds more than was fed, so never more
+            // than the cap.
+            let room = data.len().saturating_add(m.keep()).saturating_add(CTX_MAX);
+            win.reserve(room.min(self.max.max(data.len())));
         }
         match m.engine {
             Engine::Pm { icase: true, .. } => win.extend(data.iter().map(u8::to_ascii_lowercase)),
@@ -232,6 +244,13 @@ impl Scan {
             self.ctx = ctx;
         }
         None
+    }
+
+    /// The buffer's capacity, for tests.
+    #[doc(hidden)]
+    #[allow(dead_code)]
+    pub fn capacity(&self) -> usize {
+        self.win.capacity()
     }
 }
 

@@ -94,9 +94,9 @@ the match (`\b`, `\B`, `$`; in Unicode mode a word boundary next to a
 multi-byte character), which may be in the next piece. Count bytes, not
 characters: fixed text counts too, and a Unicode `.` can take 4 bytes.
 Keep bounded repeats under the window (`.{0,N}` with N below it) or
-raise `--re-window`. `$` and `\b` treat the end of a piece as the end
-of the text, so `ORA-\d{3}\b` can fire on `ORA-123` when `45` follows
-in the next piece.
+raise `--re-window`. `$`, `\z`, `\b` and `\B` treat the end of a piece
+as the end of the text, so `ORA-\d{3}\b` can fire on `ORA-123` when
+`45` follows in the next piece.
 
 Regexes cost more than phrases, in two ways:
 
