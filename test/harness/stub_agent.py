@@ -28,6 +28,16 @@ garbage (send malformed bytes instead of a frame), raw_hex (send these
 exact bytes instead of a verdict); response rules also take stall_ms
 (stop reading the conn for that long, then resume).
 
+Misbehaving-agent hooks (top-level rules keys):
+  "hello_seq": [{...}, ...]  per accepted conn, in order: AGENT_HELLO
+      overrides "max_frame", "max_streams"; "close": close the conn
+      right after AGENT_HELLO; "hello_again": {max_frame, max_streams}
+      sends a second AGENT_HELLO right after the first
+  "ping_burst": {"count": N, "size": S, "stall": bool}  on SIGUSR1 every
+      live conn sends N PINGs carrying S data bytes (after it stops
+      reading when "stall"), then a frame of unassigned type 0x63 as an
+      end marker (the engine logs "unknown frame type 99")
+
 Stats file is refreshed every 0.5s: {"notifies": N, "verdicts": N, ...}
 """
 
@@ -74,6 +84,7 @@ class Stats:
 
 
 stats = Stats()
+live_conns = set()
 
 
 def _j(v):
@@ -245,9 +256,65 @@ class Conn:
         self.stall_until = 0.0  # behavior.stall_ms: ... then resume
         self.streams = {}   # sid -> {kvs, headers, bodies, msg}
         self.next_fid = {}
+        self.w = None
+        self.close_after = False   # hello_seq "close"
+
+    def hello_frame(self, max_frame=16384, max_streams=None):
+        p = bytearray()
+        # rules.hello_version: answer a wrong protocol version —
+        # the engine must reject the conn and run the fail policy
+        p += xnap.enc_kv("version", xnap.Raw(
+            xnap.VT_UINT32, xnap.enc_varint(
+                self.rules.get("hello_version", xnap.VERSION))))
+        p += xnap.enc_kv("max-frame-size", xnap.Raw(
+            xnap.VT_UINT32, xnap.enc_varint(max_frame)))
+        # rules.max_streams: a lower per-agent stream limit (the
+        # engine honours the smaller of its own and the agent's)
+        if max_streams is None:
+            max_streams = self.rules.get("max_streams", 256)
+        p += xnap.enc_kv("max-streams", xnap.Raw(
+            xnap.VT_UINT32, xnap.enc_varint(max_streams)))
+        caps = (xnap.CAP_BODY | xnap.CAP_ASYNC | xnap.CAP_VCACHE
+                | xnap.CAP_RESP | xnap.CAP_PUSH)
+        # rules.no_resp_cap: hello without RESP — the engine must
+        # treat this as "response inspection not negotiated", not
+        # a saturated conn (resp side falls back to pass-through)
+        if self.rules.get("no_resp_cap"):
+            caps &= ~xnap.CAP_RESP
+        # rules.drop_caps: clear these capability bits too (e.g.
+        # RESP without ASYNC/BODY — the engine must not send it
+        # what it did not negotiate)
+        caps &= ~self.rules.get("drop_caps", 0)
+        p += xnap.enc_kv("capabilities", xnap.Raw(
+            xnap.VT_UINT32, xnap.enc_varint(caps)))
+        p += xnap.enc_kv("agent-id", "xnap-stub/1")
+        return xnap.enc_frame(xnap.FT_AGENT_HELLO, 0, 0, 0, bytes(p))
+
+    async def ping_burst(self, burst):
+        """rules.ping_burst (on SIGUSR1): a PING flood, then an end
+        marker frame of an unassigned type."""
+        if self.w is None or self.w.is_closing():
+            return
+        if burst.get("stall"):
+            self.stalled = True
+            self.w.transport.pause_reading()
+        data = b"p" * int(burst.get("size", 8))
+        ping = xnap.enc_frame(xnap.FT_PING, 0, 0, 0,
+                              xnap.enc_kv("data", data))
+        try:
+            for _ in range(int(burst.get("count", 1))):
+                self.w.write(ping)
+                await self.w.drain()
+            self.w.write(xnap.enc_frame(0x63, 0, 0, 0, b""))
+            await self.w.drain()
+        except (ConnectionResetError, BrokenPipeError):
+            pass
 
     async def run(self, reader, writer):
         stats.conns += 1
+        self.seq = stats.conns - 1
+        self.w = writer
+        live_conns.add(self)
         try:
             rcvbuf = self.rules.get("rcvbuf")
             if rcvbuf:
@@ -277,12 +344,16 @@ class Conn:
                     if out is not None:
                         writer.write(out)
                         await writer.drain()
+                    if self.close_after:
+                        writer.close()
+                        return
                     if fr.type == xnap.FT_DISCON:
                         writer.close()
                         return
         except (xnap.ProtoError, ConnectionResetError, BrokenPipeError):
             pass
         finally:
+            live_conns.discard(self)
             try:
                 writer.close()
             except Exception:
@@ -298,40 +369,20 @@ class Conn:
             # until AGENT_HELLO is in
             if self.rules.get("hello_delay"):
                 await asyncio.sleep(float(self.rules["hello_delay"]))
-            p = bytearray()
-            # rules.hello_version: answer a wrong protocol version —
-            # the engine must reject the conn and run the fail policy
-            p += xnap.enc_kv("version", xnap.Raw(
-                xnap.VT_UINT32, xnap.enc_varint(
-                    self.rules.get("hello_version", xnap.VERSION))))
-            p += xnap.enc_kv("max-frame-size", xnap.Raw(
-                xnap.VT_UINT32, xnap.enc_varint(16384)))
-            # rules.max_streams: a lower per-agent stream limit (the
-            # engine honours the smaller of its own and the agent's)
-            p += xnap.enc_kv("max-streams", xnap.Raw(
-                xnap.VT_UINT32, xnap.enc_varint(
-                    self.rules.get("max_streams", 256))))
-            caps = (xnap.CAP_BODY | xnap.CAP_ASYNC | xnap.CAP_VCACHE
-                    | xnap.CAP_RESP | xnap.CAP_PUSH)
-            # rules.no_resp_cap: hello without RESP — the engine must
-            # treat this as "response inspection not negotiated", not
-            # a saturated conn (resp side falls back to pass-through)
-            if self.rules.get("no_resp_cap"):
-                caps &= ~xnap.CAP_RESP
-            # rules.drop_caps: clear these capability bits too (e.g.
-            # RESP without ASYNC/BODY — the engine must not send it
-            # what it did not negotiate)
-            caps &= ~self.rules.get("drop_caps", 0)
-            p += xnap.enc_kv("capabilities", xnap.Raw(
-                xnap.VT_UINT32, xnap.enc_varint(caps)))
-            p += xnap.enc_kv("agent-id", "xnap-stub/1")
+            seq = self.rules.get("hello_seq", [])
+            ov = seq[self.seq] if self.seq < len(seq) else {}
+            hello = self.hello_frame(ov.get("max_frame", 16384),
+                                     ov.get("max_streams"))
+            if "hello_again" in ov:
+                ag = ov["hello_again"]
+                hello += self.hello_frame(ag.get("max_frame", 16384),
+                                          ag.get("max_streams"))
+            self.close_after = bool(ov.get("close"))
             # rules.control_before_hello: protocol violation on purpose —
             # CONTROL must only take effect once AGENT_HELLO is in
             pre = self.enc_controls(
                 self.rules.get("control_before_hello", []))
-            return (pre
-                    + xnap.enc_frame(xnap.FT_AGENT_HELLO, 0, 0, 0,
-                                     bytes(p)))
+            return pre + hello
 
         if fr.type == xnap.FT_PING:
             stats.pings += 1
@@ -700,6 +751,15 @@ async def main():
 
     if args.stats:
         asyncio.create_task(stats_writer(args.stats))
+
+    if rules.get("ping_burst"):
+        import signal
+
+        def burst():
+            for c in list(live_conns):
+                asyncio.ensure_future(c.ping_burst(rules["ping_burst"]))
+        asyncio.get_running_loop().add_signal_handler(signal.SIGUSR1,
+                                                      burst)
 
     print(f"stub-agent listening on {args.listen}", flush=True)
     async with srv:
