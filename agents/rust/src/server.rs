@@ -1,27 +1,54 @@
 //! XNAP agent server: listener, handshake, stream demux, verdict writeback.
 
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, UnixListener};
-use tokio::sync::{mpsc, oneshot, Semaphore};
+use tokio::sync::oneshot::error::TryRecvError;
+use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::TlsAcceptor;
 
 use crate::proto::*;
+use crate::sink::{BodySink, Flow, NotifyView};
 
-/// One offload decision request.
+/// One NOTIFY stream, as [`AgentHandler::handle`] gets it.
+///
+/// An `http-response` NOTIFY flagged ASYNC is a response tap (SPEC
+/// §4.5.1): the engine copies the body without waiting for the agent.
+/// Its stream ends with BODY `LAST` or `LAST|TRUNCATED` (`handle` runs
+/// then), with the NOTIFY alone when the response has no body (`handle`
+/// runs at once), with `ABORT` (no `handle` call), or with no further
+/// frame after the agent's verdict or a conn failure. A verdict is
+/// optional and only stops the copy: [`AgentHandler::early_verdict`] or
+/// a [`BodySink`] returning [`Flow::Stop`] can do that; the verdict
+/// `handle` returns comes after the copy ended, and the engine ignores
+/// it. A tap that finds no tap slot free is skipped; see
+/// [`crate::sink`].
 #[derive(Debug, Default)]
 pub struct Request {
+    /// The NOTIFY message name: "http-request", or "http-response"
+    /// (response inspection or a tap).
     pub msg: String,
     pub fields: HashMap<String, Value>,
     /// lowercased header name -> values
     pub headers: HashMap<String, Vec<String>>,
+    /// The BODY frames, concatenated (empty without HAS_BODY).
     pub body: Vec<u8>,
+    /// The engine flagged the NOTIFY ASYNC.
     pub async_mode: bool,
+    /// The body is not complete: the NOTIFY carried `body-truncated`
+    /// (over `xngin_body_max`, or no capture ran at all, so `body` may
+    /// be empty; SPEC §4.1), or the last BODY frame was
+    /// `LAST|TRUNCATED` (`body` is a prefix: over the cap or, in a
+    /// response tap, the copy stopped early, SPEC §4.5.1). An agent with
+    /// body rules SHOULD treat it as a deny signal (SPEC §4.2).
     pub body_truncated: bool,
 }
 
@@ -88,6 +115,47 @@ impl Verdict {
             reason: Some(reason.into()),
             ..Default::default()
         }
+    }
+
+    /// A bare `allow` (the common tap/monitoring answer), sent with a
+    /// pre-encoded payload. The destructure names every field (no `..`):
+    /// a new field must be added here or the build breaks, so it can
+    /// never be dropped from an allow by this fast path.
+    pub(crate) fn is_plain_allow(&self) -> bool {
+        let Verdict {
+            action,
+            status,
+            body,
+            content_type,
+            location,
+            set_headers,
+            unset_headers,
+            req_body,
+            res_set_headers,
+            res_unset_headers,
+            res_body,
+            vars,
+            cache_ttl,
+            body_stream,
+            reason,
+            score,
+        } = self;
+        action == "allow"
+            && status.is_none()
+            && body.is_none()
+            && content_type.is_none()
+            && location.is_none()
+            && set_headers.is_empty()
+            && unset_headers.is_empty()
+            && req_body.is_none()
+            && res_set_headers.is_empty()
+            && res_unset_headers.is_empty()
+            && res_body.is_none()
+            && vars.is_empty()
+            && cache_ttl.is_none()
+            && !body_stream
+            && reason.is_none()
+            && score.is_none()
     }
 
     pub fn marshal(&self) -> Vec<u8> {
@@ -170,8 +238,24 @@ pub trait AgentHandler: Send + Sync + 'static {
     /// Return `Some` to answer immediately and close the stream (the
     /// engine stops sending BODY); `None` keeps accumulating BODY
     /// frames and calls [`handle`](Self::handle) at LAST. `req.body`
-    /// is always empty at this point.
+    /// is always empty at this point. It also runs for a buffered
+    /// response tap with a body, where `Some` stops the engine's copy;
+    /// not for a tap that ended (ABORT, a repeated NOTIFY) before the
+    /// call. A verdict for a stream that ended meanwhile is still sent;
+    /// the engine ignores it. A panic here ends the stream with no
+    /// verdict: its BODY frames are dropped and `handle` never runs.
     async fn early_verdict(&self, _req: &Request) -> Option<Verdict> {
+        None
+    }
+
+    /// Opt-in streaming path for response taps with a body. Return a
+    /// [`BodySink`] to get the tap's BODY frames as they arrive instead
+    /// of a buffered [`handle`](Self::handle) call; `None` (the default)
+    /// keeps `handle`. Offered only a tap that got a tap slot; never a
+    /// body-less tap or any other stream. Called inline on the
+    /// connection's read loop: keep it cheap. The rules (slots,
+    /// endings, verdicts, panics) are in [`crate::sink`].
+    fn body_sink(&self, _view: &NotifyView) -> Option<Box<dyn BodySink>> {
         None
     }
 }
@@ -190,16 +274,64 @@ pub fn control_frame(op: &str, fields: &[(&str, Value)]) -> Vec<u8> {
     Frame::new(FT_CONTROL, 0, 2, 0, payload).marshal()
 }
 
-/// XNAP server.
+/// XNAP server. Build it with [`Server::new`], then set its fields.
 pub struct Server<H> {
     pub handler: H,
     pub agent_id: String,
+    /// Per connection: request streams whose handler calls run at
+    /// once (more wait for a slot); advertised as `max-streams`.
     pub max_streams: u32,
+    /// Per connection: tap slots for response taps (an `http-response`
+    /// NOTIFY flagged ASYNC). `None` (the default) means twice
+    /// `max_streams`; `Some(0)` means one, as `max_streams` 0 does.
+    /// Taps never take a `max_streams` slot, so they never hold the
+    /// slots request inspection waits for.
+    ///
+    /// The budget counts taps that are buffered or inside
+    /// [`early_verdict`](AgentHandler::early_verdict) or
+    /// [`handle`](AgentHandler::handle), which can outlast the stream
+    /// on the engine's side (it frees a tap once it queues LAST), so it
+    /// is wider than the engine's open-stream count. A tap that finds
+    /// no slot free is skipped (see [`crate::sink`]) and counted in
+    /// [`ServerStats::taps_skipped`]; raise the budget if that count
+    /// grows. The engine never replays a tap.
+    pub max_tap_streams: Option<u32>,
     pub max_frame: u32,
     /// TLS on the listener (engine connects as the TLS client).
     /// Build via [`crate::tls::server_config`]; with a client CA it
     /// becomes mutual TLS.
     pub tls: Option<Arc<ServerConfig>>,
+    stats: Arc<ServerStats>,
+}
+
+/// Counters of one [`Server`], summed over its connections. Get it
+/// with [`Server::stats`] before [`Server::listen`].
+#[derive(Debug, Default)]
+pub struct ServerStats {
+    taps_skipped: AtomicU64,
+}
+
+impl ServerStats {
+    /// Response taps skipped because their connection had no tap slot
+    /// free (see [`Server::max_tap_streams`]): no handler call, a plain
+    /// `allow` that stops the copy, their BODY frames discarded.
+    pub fn taps_skipped(&self) -> u64 {
+        self.taps_skipped.load(Ordering::Relaxed)
+    }
+
+    fn count_skipped_tap(&self) {
+        self.taps_skipped.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// What a connection needs from its [`Server`], tap budget resolved.
+pub(crate) struct ConnCfg {
+    agent_id: String,
+    max_streams: u32,
+    max_tap_streams: u32,
+    max_frame: u32,
+    tls: Option<Arc<ServerConfig>>,
+    stats: Arc<ServerStats>,
 }
 
 impl<H: AgentHandler> Server<H> {
@@ -208,26 +340,43 @@ impl<H: AgentHandler> Server<H> {
             handler,
             agent_id: "xngin-rs/1".into(),
             max_streams: 256,
+            max_tap_streams: None,
             max_frame: DEFAULT_MAX_FRAME,
             tls: None,
+            stats: Arc::default(),
         }
+    }
+
+    /// The server's counters; a shared handle that stays live after
+    /// [`listen`](Self::listen) consumes the server.
+    pub fn stats(&self) -> Arc<ServerStats> {
+        self.stats.clone()
+    }
+
+    pub(crate) fn conn_cfg(&self) -> Arc<ConnCfg> {
+        Arc::new(ConnCfg {
+            agent_id: self.agent_id.clone(),
+            max_streams: self.max_streams,
+            max_tap_streams: self
+                .max_tap_streams
+                .unwrap_or(self.max_streams.saturating_mul(2)),
+            max_frame: self.max_frame,
+            tls: self.tls.clone(),
+            stats: self.stats.clone(),
+        })
     }
 
     /// `addr` = "unix:/path" or "tcp:host:port" / "tcp:port".
     pub async fn listen(self, addr: &str) -> std::io::Result<()> {
+        let cfg = self.conn_cfg();
         let handler = Arc::new(self.handler);
-        let agent_id = Arc::new(self.agent_id);
-        let (max_streams, max_frame, tls) =
-            (self.max_streams, self.max_frame, self.tls);
 
         if let Some(path) = addr.strip_prefix("unix:") {
             let _ = std::fs::remove_file(path);
             let l = UnixListener::bind(path)?;
             loop {
                 let (sock, _) = l.accept().await?;
-                tokio::spawn(conn(Box::new(sock), handler.clone(),
-                                  agent_id.clone(), max_streams,
-                                  max_frame, tls.clone()));
+                tokio::spawn(conn(Box::new(sock), handler.clone(), cfg.clone()));
             }
         } else {
             let a = addr.strip_prefix("tcp:").unwrap_or(addr);
@@ -237,9 +386,7 @@ impl<H: AgentHandler> Server<H> {
             loop {
                 let (sock, _) = l.accept().await?;
                 let _ = sock.set_nodelay(true);
-                tokio::spawn(conn(Box::new(sock), handler.clone(),
-                                  agent_id.clone(), max_streams,
-                                  max_frame, tls.clone()));
+                tokio::spawn(conn(Box::new(sock), handler.clone(), cfg.clone()));
             }
         }
     }
@@ -248,12 +395,24 @@ impl<H: AgentHandler> Server<H> {
 /// Body accumulator for a stream awaiting LAST. The Request itself is
 /// owned by the stream task, so nothing here is held across an await
 /// and no per-stream lock can stall the read loop.
-struct Slot {
+pub(crate) struct Slot {
     body: Vec<u8>,
-    done: oneshot::Sender<(Vec<u8>, bool)>,
+    done: oneshot::Sender<Body>,
+    /// A buffered tap's slot. Kept here, not in the task, so that an
+    /// ABORT or a repeated NOTIFY frees it at once; the task takes it
+    /// for its `early_verdict` call (see [`stream_task`]), and gets it
+    /// at LAST to hold through `handle`.
+    tap: Option<OwnedSemaphorePermit>,
 }
 
-type Streams = Arc<Mutex<HashMap<u64, Slot>>>;
+/// What a stream task gets at LAST.
+struct Body {
+    data: Vec<u8>,
+    truncated: bool,
+    tap: Option<OwnedSemaphorePermit>,
+}
+
+pub(crate) type Streams = Arc<Mutex<HashMap<u64, Slot>>>;
 
 /// Object-safe stream type for plaintext or TLS connections.
 pub trait Io: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
@@ -284,99 +443,353 @@ where
     }
 }
 
-fn send_frame(wtx: &mpsc::UnboundedSender<Vec<u8>>, f: &Frame) {
-    let _ = wtx.send(f.marshal());
-}
-
 fn send_verdict(wtx: &mpsc::UnboundedSender<Vec<u8>>, sid: u64,
                 v: Verdict) {
-    send_frame(wtx, &Frame::new(FT_VERDICT, FL_FIN, sid, 0, v.marshal()));
+    let mut out = Vec::new();
+    if v.is_plain_allow() {
+        push_allow_verdict(&mut out, sid);
+    } else {
+        encode_frame_into(&mut out, FT_VERDICT, FL_FIN, sid, 0, &v.marshal());
+    }
+    let _ = wtx.send(out);
 }
 
-/// Headers-only stream: run `handle` on its own task, bounded by the
-/// max-streams semaphore so one slow handler stalls only itself.
-async fn decide_task<H>(handler: Arc<H>,
-                        wtx: mpsc::UnboundedSender<Vec<u8>>,
-                        sem: Arc<Semaphore>, req: Request, sid: u64)
-where
+/// The request slot for one handler call: waited for on a request
+/// stream (`sem` set), so one slow handler stalls only itself; none
+/// for a tap, which holds its own tap slot.
+async fn request_slot(sem: Option<&Semaphore>) -> Option<SemaphorePermit<'_>> {
+    match sem {
+        Some(s) => Some(
+            s.acquire()
+                .await
+                .expect("the request semaphore is never closed"),
+        ),
+        None => None,
+    }
+}
+
+/// Headers-only stream: run `handle` on its own task. `sem` is the
+/// request semaphore of a request stream; a tap brings its `tap` slot.
+async fn decide_task<H>(
+    handler: Arc<H>,
+    wtx: mpsc::UnboundedSender<Vec<u8>>,
+    sem: Option<Arc<Semaphore>>,
+    tap: Option<OwnedSemaphorePermit>,
+    req: Request,
+    sid: u64,
+) where
     H: AgentHandler,
 {
-    let _permit = match sem.acquire_owned().await {
-        Ok(p) => p,
-        Err(_) => return,
+    let v = {
+        let _slot = request_slot(sem.as_deref()).await;
+        handler.handle(&req).await
     };
-    let v = handler.handle(&req).await;
+    // free the slot before the verdict goes out: whoever reads the
+    // verdict finds it free
+    drop(tap);
     send_verdict(&wtx, sid, v);
+}
+
+/// End a body-carrying stream's Slot from its task. Closing the
+/// receiver marks the Slot as this task's: a stream that replaced it
+/// on the sid has an open one.
+fn remove_own_slot(streams: &Streams, sid: u64, rx: &mut oneshot::Receiver<Body>) {
+    rx.close();
+    let Ok(mut map) = streams.lock() else { return };
+    if map.get(&sid).is_some_and(|s| s.done.is_closed()) {
+        map.remove(&sid);
+    }
+}
+
+/// Held through `early_verdict`: if the call panics, the task's Slot
+/// goes with it, so the read loop stops buffering a body no task will
+/// read, and a tap's body is not buffered past its freed slot.
+struct UnwindSlot<'a> {
+    streams: &'a Streams,
+    sid: u64,
+    rx: &'a mut oneshot::Receiver<Body>,
+}
+
+impl Drop for UnwindSlot<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            remove_own_slot(self.streams, self.sid, self.rx);
+        }
+    }
 }
 
 /// Body-carrying stream: the task owns the Request; the body arrives
 /// through the oneshot at LAST. `early_verdict` may answer first.
-async fn stream_task<H>(handler: Arc<H>, streams: Streams,
-                        wtx: mpsc::UnboundedSender<Vec<u8>>,
-                        sem: Arc<Semaphore>, mut req: Request,
-                        rx: oneshot::Receiver<(Vec<u8>, bool)>, sid: u64)
-where
+///
+/// A tap (`sem` None) holds its tap slot through `early_verdict`: the
+/// task takes it out of the stream's Slot for the call, so an ABORT
+/// during the call cannot free it, and puts it back after. A tap that
+/// ended before the call gets none. The read loop takes a Slot out of
+/// the map only to send its body at LAST or to drop it, so with the
+/// map locked and `rx` still empty the Slot at `sid` is this stream's.
+async fn stream_task<H>(
+    handler: Arc<H>,
+    streams: Streams,
+    wtx: mpsc::UnboundedSender<Vec<u8>>,
+    sem: Option<Arc<Semaphore>>,
+    mut req: Request,
+    mut rx: oneshot::Receiver<Body>,
+    sid: u64,
+) where
     H: AgentHandler,
 {
-    {
-        let _permit = match sem.clone().acquire_owned().await {
-            Ok(p) => p,
-            Err(_) => return,
+    let mut tap = None;
+    // the body, when LAST came before the task took it from `rx`
+    let mut last = None;
+    if sem.is_none() {
+        let mut map = streams.lock().unwrap();
+        match rx.try_recv() {
+            Err(TryRecvError::Empty) => tap = map.get_mut(&sid).and_then(|s| s.tap.take()),
+            // the body carries the slot
+            Ok(b) => last = Some(b),
+            // an ABORT or a repeated NOTIFY ended it, freeing the slot
+            Err(TryRecvError::Closed) => return,
+        }
+    }
+    let early = {
+        let _slot = request_slot(sem.as_deref()).await;
+        // dropped before `tap`: on a panic the body buffer goes first
+        let _unwind = UnwindSlot {
+            streams: &streams,
+            sid,
+            rx: &mut rx,
         };
-        if let Some(v) = handler.early_verdict(&req).await {
-            streams.lock().unwrap().remove(&sid);
-            send_verdict(&wtx, sid, v);
-            return;
+        handler.early_verdict(&req).await
+    };
+    if let Some(v) = early {
+        // end this stream, then free a tap's slot, before the verdict
+        // goes out: the Slot and any body that came during the call go
+        // first, so the read loop never buffers past a freed slot
+        remove_own_slot(&streams, sid, &mut rx);
+        drop(rx);
+        drop((tap, last));
+        send_verdict(&wtx, sid, v);
+        return;
+    }
+    if let Some(slot) = tap {
+        // back into the Slot, where an ABORT frees it at once, or along
+        // with the body that came during the call
+        let mut map = streams.lock().unwrap();
+        match rx.try_recv() {
+            Err(TryRecvError::Empty) => {
+                if let Some(s) = map.get_mut(&sid) {
+                    s.tap = Some(slot);
+                }
+            }
+            Ok(mut b) => {
+                b.tap = Some(slot);
+                last = Some(b);
+            }
+            Err(TryRecvError::Closed) => return,
         }
     }
-    match rx.await {
-        Ok((body, truncated)) => {
-            req.body = body;
-            req.body_truncated |= truncated;
-        }
-        Err(_) => {
-            // aborted or conn died before LAST
-            streams.lock().unwrap().remove(&sid);
-            return;
-        }
-    }
+    let b = match last {
+        Some(b) => b,
+        None => match rx.await {
+            Ok(b) => b,
+            // an ABORT or a repeated NOTIFY removed the Slot, freeing a
+            // tap's slot with it
+            Err(_) => return,
+        },
+    };
+    req.body = b.data;
+    req.body_truncated |= b.truncated;
     let v = {
-        let _permit = match sem.acquire_owned().await {
-            Ok(p) => p,
-            Err(_) => return,
-        };
+        let _slot = request_slot(sem.as_deref()).await;
         handler.handle(&req).await
     };
+    drop(b.tap);
     send_verdict(&wtx, sid, v);
 }
 
-pub(crate) async fn conn<H>(sock: Box<dyn Io>, handler: Arc<H>,
-                            agent_id: Arc<String>, max_streams: u32,
-                            max_frame: u32, tls: Option<Arc<ServerConfig>>)
+/// A tap's body sink; sinks are owned by the read loop alone (no lock).
+struct OpenSink {
+    sink: Box<dyn BodySink>,
+    /// the tap's slot, freed when the sink ends
+    _tap: OwnedSemaphorePermit,
+}
+
+/// A conn's open sinks. When the conn ends, each is dropped on its own
+/// (see [`end_sink`]): a `Drop` that panics leaves the others to drop.
+#[derive(Default)]
+struct Sinks(HashMap<u64, OpenSink>);
+
+impl Drop for Sinks {
+    fn drop(&mut self) {
+        for (_, sink) in self.0.drain() {
+            end_sink(sink);
+        }
+    }
+}
+
+/// A response tap: an `http-response` NOTIFY flagged ASYNC (SPEC
+/// §4.5.1). Only the msg name is read; the rest is parsed later.
+fn is_tap(flags: u32, payload: &[u8]) -> bool {
+    flags & FL_NOTIFY_ASYNC != 0
+        && Reader::new(payload).take_len().ok() == Some(MSG_HTTP_RESPONSE.as_bytes())
+}
+
+/// Run sink code, catching a panic (None) so that it ends only its own
+/// stream: the caller drops the sink.
+fn guarded<T>(f: impl FnOnce() -> T) -> Option<T> {
+    std::panic::catch_unwind(AssertUnwindSafe(f)).ok()
+}
+
+/// Drop an ended sink, freeing its tap slot; a panicking `Drop` is
+/// caught too.
+fn end_sink(sink: OpenSink) {
+    let _ = guarded(move || drop(sink));
+}
+
+/// End whatever `sid` had (ABORT, or a NOTIFY reusing the sid): an open
+/// sink is dropped, a buffered stream's task wakes to nothing. A tap
+/// slot either held is free when this returns.
+fn end_stream(sinks: &mut Sinks, streams: &Streams, sid: u64) {
+    if let Some(old) = sinks.0.remove(&sid) {
+        end_sink(old);
+    }
+    streams.lock().unwrap().remove(&sid);
+}
+
+/// Feed one BODY frame to the sink of `sid`; false when the sid has no
+/// sink. The sink ends at LAST, at [`Flow::Stop`] or on a panic; a
+/// stop before LAST appends the allow that stops the copy to `out`.
+fn feed_sink(sinks: &mut Sinks, out: &mut Vec<u8>, sid: u64, flags: u32, payload: &[u8]) -> bool {
+    let Entry::Occupied(mut e) = sinks.0.entry(sid) else {
+        return false;
+    };
+    let last = flags & FL_BODY_LAST != 0;
+    // an empty frame (e.g. a bare LAST|TRUNCATED) is no chunk
+    let flow = if payload.is_empty() {
+        Some(Flow::Continue)
+    } else {
+        guarded(|| e.get_mut().sink.chunk(payload))
+    };
+    match flow {
+        Some(Flow::Continue) if !last => {}
+        Some(Flow::Continue) => {
+            // no verdict: the engine freed the tap once it queued LAST
+            let OpenSink { sink, _tap } = e.remove();
+            let _ = guarded(move || sink.finish(flags & FL_BODY_TRUNCATED != 0));
+        }
+        // Stop or a panic
+        Some(Flow::Stop) | None => {
+            end_sink(e.remove());
+            if !last {
+                push_allow_verdict(out, sid);
+            }
+        }
+    }
+    true
+}
+
+/// Read batch size of a connection, not a body or tap bound: frames are
+/// bounded by max-frame-size and a sink sees one BODY frame at a time.
+const READ_CHUNK: usize = 64 * 1024;
+/// Spare read capacity below which the buffer grows by [`READ_CHUNK`].
+const READ_LOW_WATER: usize = 16 * 1024;
+
+/// What [`admit_tap`] left for the read loop to do with a tap.
+enum TapAdmit {
+    /// Nothing: skipped, given a sink, or ended by a `body_sink` panic.
+    Done,
+    /// The buffered path, holding the tap's slot.
+    Buffered(OwnedSemaphorePermit),
+}
+
+/// Admit a response tap at its NOTIFY (`notify` = its payload). It
+/// takes a slot now, never waiting (the read loop must not block), or
+/// is skipped: a plain allow stops the engine's copy, and its BODY
+/// frames find no stream. A tap with a body is then offered a sink.
+fn admit_tap<H: AgentHandler>(
+    handler: &H,
+    tap_sem: &Arc<Semaphore>,
+    stats: &ServerStats,
+    sinks: &mut Sinks,
+    out: &mut Vec<u8>,
+    h: &FrameHdr,
+    notify: Bytes,
+) -> TapAdmit {
+    let Ok(permit) = tap_sem.clone().try_acquire_owned() else {
+        stats.count_skipped_tap();
+        push_allow_verdict(out, h.sid);
+        return TapAdmit::Done;
+    };
+    if h.flags & FL_NOTIFY_HAS_BODY == 0 {
+        return TapAdmit::Buffered(permit);
+    }
+    // a malformed NOTIFY goes on to the buffered path, which drops it
+    let Ok(view) = NotifyView::shared(notify, h.flags) else {
+        return TapAdmit::Buffered(permit);
+    };
+    match guarded(|| handler.body_sink(&view)) {
+        Some(Some(sink)) => {
+            sinks.0.insert(h.sid, OpenSink { sink, _tap: permit });
+            TapAdmit::Done
+        }
+        // declined: the buffered path
+        Some(None) => TapAdmit::Buffered(permit),
+        // panicked: the tap ends, its slot freed
+        None => {
+            push_allow_verdict(out, h.sid);
+            TapAdmit::Done
+        }
+    }
+}
+
+pub(crate) async fn conn<H>(sock: Box<dyn Io>, handler: Arc<H>, cfg: Arc<ConnCfg>)
 where
     H: AgentHandler,
 {
-    let sock: Box<dyn Io> = match tls {
-        Some(cfg) => {
-            match TlsAcceptor::from(cfg).accept(sock).await {
+    let tap_sem = Arc::new(Semaphore::new(cfg.max_tap_streams.max(1) as usize));
+    conn_with_streams(sock, handler, cfg, Streams::default(), tap_sem).await
+}
+
+/// [`conn`] over a given map of buffered streams and tap slots, so a
+/// test can look at what the read loop holds.
+pub(crate) async fn conn_with_streams<H>(
+    sock: Box<dyn Io>,
+    handler: Arc<H>,
+    cfg: Arc<ConnCfg>,
+    streams: Streams,
+    tap_sem: Arc<Semaphore>,
+) where
+    H: AgentHandler,
+{
+    let sock: Box<dyn Io> = match cfg.tls.clone() {
+        Some(tls) => {
+            match TlsAcceptor::from(tls).accept(sock).await {
                 Ok(s) => Box::new(s),
                 Err(_) => return,    // TLS handshake failed: drop conn
             }
         }
         None => sock,
     };
-
     let (mut rd, wr) = tokio::io::split(sock);
 
     let (wtx, wrx) = mpsc::unbounded_channel::<Vec<u8>>();
     let (stx, mut srx) = oneshot::channel::<()>();
     tokio::spawn(writer(wr, wrx, stx));
 
-    let sem = Arc::new(Semaphore::new(max_streams.max(1) as usize));
-    let streams: Streams = Arc::new(Mutex::new(HashMap::new()));
-    let mut buf = BytesMut::with_capacity(64 * 1024);
+    // request streams and response taps have separate slots, so taps
+    // never hold the slots request inspection waits for
+    let sem = Arc::new(Semaphore::new(cfg.max_streams.max(1) as usize));
+    let mut sinks = Sinks::default();
+    // frames produced by one read pass, handed to the writer at once
+    let mut out: Vec<u8> = Vec::new();
+    let mut buf = BytesMut::with_capacity(READ_CHUNK);
 
     loop {
+        // keep reads large: after split_to the buffer's spare capacity
+        // shrinks pass by pass; reserve reclaims the (unshared) block
+        if buf.capacity() - buf.len() < READ_LOW_WATER {
+            buf.reserve(READ_CHUNK);
+        }
         // writer death (srx resolves) or read failure ends the conn
         let read = tokio::select! {
             r = rd.read_buf(&mut buf) => r,
@@ -389,12 +802,12 @@ where
         }
 
         // walk complete frames over the buffer front without copying;
-        // split_to + freeze moves the consumed prefix into a refcounted
-        // chunk the dispatcher can slice at zero cost.
+        // split_to detaches the consumed prefix (no copy), payloads are
+        // borrowed from it, and `buf` keeps only the partial tail
         let mut spans = Vec::new();
         let mut off = 0usize;
         loop {
-            match next_frame(&buf[off..], max_frame) {
+            match next_frame(&buf[off..], cfg.max_frame) {
                 Ok(Some(h)) => {
                     let base = off;
                     off += h.total;
@@ -407,73 +820,117 @@ where
         if off == 0 {
             continue;
         }
+        // frozen, so a NotifyView can share it without a copy
         let chunk = buf.split_to(off).freeze();
 
+        let mut discon = false;
         for (base, h) in spans {
-            let payload =
-                chunk.slice(base + h.payload.start..base + h.payload.end);
+            let range = base + h.payload.start..base + h.payload.end;
+            let payload = &chunk[range.clone()];
             match h.typ {
                 FT_ENGINE_HELLO => {
                     let mut p = Vec::new();
                     enc_kv(&mut p, "version", &Value::Uint(VERSION as u64));
-                    enc_kv(&mut p, "max-frame-size",
-                           &Value::Uint(max_frame as u64));
-                    enc_kv(&mut p, "max-streams",
-                           &Value::Uint(max_streams as u64));
-                    enc_kv(&mut p, "capabilities",
-                           &Value::Uint((CAP_BODY | CAP_ASYNC | CAP_VCACHE
-                                         | CAP_RESP | CAP_PUSH) as u64));
-                    enc_kv(&mut p, "agent-id",
-                           &Value::Str(agent_id.as_str().to_string()));
-                    send_frame(&wtx,
-                               &Frame::new(FT_AGENT_HELLO, 0, 0, 0, p));
+                    enc_kv(&mut p, "max-frame-size", &Value::Uint(cfg.max_frame as u64));
+                    enc_kv(&mut p, "max-streams", &Value::Uint(cfg.max_streams as u64));
+                    enc_kv(
+                        &mut p,
+                        "capabilities",
+                        &Value::Uint(
+                            (CAP_BODY | CAP_ASYNC | CAP_VCACHE | CAP_RESP | CAP_PUSH) as u64,
+                        ),
+                    );
+                    enc_kv(&mut p, "agent-id", &Value::Str(cfg.agent_id.clone()));
+                    encode_frame_into(&mut out, FT_AGENT_HELLO, 0, 0, 0, &p);
                 }
                 FT_PING => {
-                    send_frame(&wtx, &Frame::new(FT_PONG, 0, h.sid, h.fid,
-                                                 payload.to_vec()));
+                    encode_frame_into(&mut out, FT_PONG, 0, h.sid, h.fid, payload);
                 }
-                FT_ABORT => {
-                    streams.lock().unwrap().remove(&h.sid);
-                }
+                FT_ABORT => end_stream(&mut sinks, &streams, h.sid),
                 FT_BODY => {
+                    if feed_sink(&mut sinks, &mut out, h.sid, h.flags, payload) {
+                        continue;
+                    }
                     let mut map = streams.lock().unwrap();
                     if let Some(slot) = map.get_mut(&h.sid) {
-                        slot.body.extend_from_slice(&payload);
+                        slot.body.extend_from_slice(payload);
                         if h.flags & FL_BODY_LAST != 0 {
                             let truncated =
                                 h.flags & FL_BODY_TRUNCATED != 0;
                             if let Some(slot) = map.remove(&h.sid) {
-                                let _ =
-                                    slot.done.send((slot.body, truncated));
+                                let _ = slot.done.send(Body {
+                                    data: slot.body,
+                                    truncated,
+                                    tap: slot.tap,
+                                });
                             }
                         }
                     }
                 }
                 FT_NOTIFY => {
-                    let req = match parse_notify(&payload) {
+                    // a repeated NOTIFY replaces what the sid had, and
+                    // its tap slot is free before this one takes one
+                    end_stream(&mut sinks, &streams, h.sid);
+                    let tap = if is_tap(h.flags, payload) {
+                        let notify = chunk.slice(range);
+                        match admit_tap(
+                            &*handler, &tap_sem, &cfg.stats, &mut sinks, &mut out, &h, notify,
+                        ) {
+                            TapAdmit::Done => continue,
+                            TapAdmit::Buffered(permit) => Some(permit),
+                        }
+                    } else {
+                        None
+                    };
+                    let req = match parse_notify(payload) {
                         Ok((msg, kvs)) => build_request(msg, kvs, h.flags),
                         Err(_) => continue,
                     };
+                    // a request stream waits for a request slot per
+                    // handler call; a tap holds its tap slot instead
+                    let req_sem = tap.is_none().then(|| sem.clone());
                     if h.flags & FL_NOTIFY_HAS_BODY != 0 {
                         let (tx, rx) = oneshot::channel();
                         streams.lock().unwrap().insert(
                             h.sid,
-                            Slot { body: Vec::new(), done: tx },
+                            Slot {
+                                body: Vec::new(),
+                                done: tx,
+                                tap,
+                            },
                         );
                         tokio::spawn(stream_task(
-                            handler.clone(), streams.clone(),
-                            wtx.clone(), sem.clone(), req, rx, h.sid,
+                            handler.clone(),
+                            streams.clone(),
+                            wtx.clone(),
+                            req_sem,
+                            req,
+                            rx,
+                            h.sid,
                         ));
                     } else {
                         tokio::spawn(decide_task(
-                            handler.clone(), wtx.clone(), sem.clone(),
-                            req, h.sid,
+                            handler.clone(),
+                            wtx.clone(),
+                            req_sem,
+                            tap,
+                            req,
+                            h.sid,
                         ));
                     }
                 }
-                FT_DISCON => return,
+                FT_DISCON => {
+                    discon = true;
+                    break;
+                }
                 _ => {}
             }
+        }
+        if !out.is_empty() {
+            let _ = wtx.send(std::mem::take(&mut out));
+        }
+        if discon {
+            return;
         }
     }
 }
