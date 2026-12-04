@@ -254,8 +254,8 @@ noted:
 | zstd | 36 |
 | identity, hit 1 KiB in | 3.6 |
 
-An identity body comes in two BODY frames of up to 16 KiB less 32
-bytes; the hit row stops in the first. The page is synthetic text that
+An identity body comes in BODY frames of 16 KiB less 32 bytes: two
+full ones and a 64-byte rest; the hit row stops in the first. The page is synthetic text that
 compresses well, so each coded body is a few KiB in one frame and the
 time is mostly decoding; real pages differ. NOTIFY parsing and socket
 I/O are not included. To measure on your machine, in the shell where

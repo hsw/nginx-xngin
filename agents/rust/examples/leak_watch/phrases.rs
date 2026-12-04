@@ -173,7 +173,7 @@ pub struct Scan {
     /// the tail of what was fed, then the new piece: the bytes searched
     /// (ASCII-lowercased for `--pm-icase`). Between pieces only the tail
     /// stays; the buffer is reused, so a piece costs no allocation once
-    /// it has grown to the largest one.
+    /// it has room for the tail and the largest piece.
     win: Vec<u8>,
     /// `win[..ctx]` is look-behind context only: it lies before the
     /// regex window, so no match may start there
@@ -197,6 +197,11 @@ impl Scan {
     /// (`$`, `\b`) sees the end of the piece as the end of the text.
     pub fn feed(&mut self, m: &Matcher, data: &[u8]) -> Option<usize> {
         let win = &mut self.win;
+        if win.is_empty() {
+            // room for the tail too: a body of same-sized pieces grows the
+            // buffer once
+            win.reserve(data.len() + m.keep() + CTX_MAX);
+        }
         match m.engine {
             Engine::Pm { icase: true, .. } => win.extend(data.iter().map(u8::to_ascii_lowercase)),
             _ => win.extend_from_slice(data),

@@ -311,16 +311,20 @@ pub fn drive(
     size: usize,
     truncated: bool,
 ) -> (usize, bool) {
-    drive_pieces(
-        w,
-        v,
-        &body.chunks(size.max(1)).collect::<Vec<_>>(),
-        truncated,
-    )
+    drive_iter(w, v, body.chunks(size.max(1)), truncated)
 }
 
 /// [`drive`] with the frames given.
 pub fn drive_pieces(w: &Watch, v: &NotifyView, pieces: &[&[u8]], truncated: bool) -> (usize, bool) {
+    drive_iter(w, v, pieces.iter().copied(), truncated)
+}
+
+fn drive_iter<'a>(
+    w: &Watch,
+    v: &NotifyView,
+    pieces: impl IntoIterator<Item = &'a [u8]>,
+    truncated: bool,
+) -> (usize, bool) {
     let mut s = w.body_sink(v).expect("a sink for a response tap");
     let mut n = 0;
     for c in pieces {
