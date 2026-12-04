@@ -290,6 +290,9 @@ struct ngx_http_xngin_conn_s {
 
     int64_t                 rx_us;      /* µs inside recv this read event */
 
+    time_t                  ctl_sec;    /* CONTROL budget second ... */
+    ngx_uint_t              nctl;       /* ... and the ops applied in it */
+
     unsigned                ready:1;
     unsigned                hello_sent:1;
     unsigned                down:1;
@@ -345,6 +348,12 @@ struct ngx_http_xngin_group_s {
     ngx_uint_t               tap_dropped; /* ... shed, never opened: no
                                              conn with caps and room, or
                                              NOTIFY encode failure */
+    ngx_uint_t               control_rate;  /* CONTROL ops a conn applies
+                                             per second; 0: no limit */
+    ngx_uint_t               control_dropped; /* CONTROL ops over
+                                             control_rate, and bans the
+                                             store had no room for */
+    time_t                   control_log; /* last control_dropped log */
 
     unsigned                 blocking:1;  /* serves request inspection
                                              or hold: taps leave it half
@@ -830,7 +839,7 @@ void        ngx_http_xngin_cache_drop(ngx_http_xngin_main_conf_t *mmcf,
 
 ngx_int_t   ngx_http_xngin_ban_zone_init(ngx_shm_zone_t *shm_zone,
                 void *data);
-void        ngx_http_xngin_ban_add(ngx_http_xngin_main_conf_t *mmcf,
+ngx_int_t   ngx_http_xngin_ban_add(ngx_http_xngin_main_conf_t *mmcf,
                 ngx_uint_t kind, ngx_str_t *key, uint64_t ttl,
                 ngx_http_xngin_group_t *group);
 ngx_int_t   ngx_http_xngin_ban_check(ngx_http_xngin_main_conf_t *mmcf,

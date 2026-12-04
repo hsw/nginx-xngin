@@ -13,8 +13,8 @@ import time
 import pytest
 
 from resp_path_util import http_resp, raw_backend, raw_exchange  # noqa
-from resp_tap_util import (Backend, group_stat, raw_get, res_streams,
-                           wait_stats)
+from resp_tap_util import (FRAME, Backend, group_stat, raw_get,
+                           res_streams, wait_stats)
 from stacklib import HAVE_SLICE, free_port
 
 ALLOW = {"default": {"action": "allow"}, "rules": []}
@@ -1181,9 +1181,6 @@ def test_tap_unbuffered_stream_not_held(stack):
 
 
 # ---- tap boundaries and endings --------------------------------------
-
-FRAME = 16384 - 32          # stub max-frame-size minus the frame header
-
 
 @pytest.mark.parametrize("mode", ["cl", "chunked", "close"])
 @pytest.mark.parametrize("n", [65535, 65536, 65537, 4 * FRAME])
