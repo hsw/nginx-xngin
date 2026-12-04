@@ -60,18 +60,23 @@ static ALLOC: Largest = Largest;
 #[test]
 fn sink_scan_buffer_is_bounded_by_the_decoded_cap() {
     // a 1 MiB window under a 4 KiB --max-decoded, an identity body fed
-    // in 100-byte frames up to the cap: an uncapped scan would reserve
-    // the whole window on the first frame
+    // in 100-byte frames past the cap. The scan reserves room for the
+    // cap on the first frame and never grows (the bound of
+    // re_scan_reserves_no_more_than_the_decoded_cap); nothing else on
+    // the sink path asks for as much. A scan capped at anything larger
+    // than this tap's --max-decoded (the whole window, a default) fails.
     const MAX: usize = 4 << 10;
+    const FRAME: usize = 100;
     let m = Matcher::re("secret\n", false, RE_WINDOW_MAX).unwrap();
     let (w, _rx) = watch_with(m, MAX);
     let body = vec![b'x'; 2 * MAX];
     let v = view("");
     COUNTING.with(|c| c.set(true));
-    let (_, stopped) = drive(&w, &v, &body, 100, false);
+    let (_, stopped) = drive(&w, &v, &body, FRAME, false);
     COUNTING.with(|c| c.set(false));
     assert!(stopped, "the cap ends the scan");
     let largest = LARGEST.with(Cell::get);
-    assert!(largest <= 64 << 10, "largest block {largest}");
+    assert!(largest <= MAX + FRAME + 64, "largest block {largest}");
+    assert!(largest >= MAX, "no block for the scan: {largest}");
     assert_eq!(w.counters().truncated, 1);
 }
