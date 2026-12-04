@@ -194,8 +194,9 @@ func main() {
 verdict before the body finishes arriving, and `Server.PushControl`
 sends ban/cache-drop ops on the push channel.
 
-The Rust SDK (`agents/rust/`) exposes the same surface; the Python
-stub (`test/harness/stub_agent.py`) is a readable minimal
+The Rust SDK (`agents/rust/`) exposes the same surface, plus
+streaming body sinks for response taps and a separate tap budget;
+the Python stub (`test/harness/stub_agent.py`) is a readable minimal
 implementation — XNAP is small enough to implement from the spec in
 an afternoon.
 

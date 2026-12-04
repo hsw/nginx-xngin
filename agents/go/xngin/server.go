@@ -10,9 +10,19 @@ import (
 	"sync"
 )
 
-// Request is one offload decision request delivered to a Handler.
+// Request is one NOTIFY stream delivered to a Handler.
+//
+// An "http-response" NOTIFY flagged ASYNC is a response tap (SPEC
+// §4.5.1): the engine copies the body without waiting for the agent.
+// Its stream ends with BODY LAST or LAST|TRUNCATED (Handle runs then),
+// with the NOTIFY alone when the response has no body (Handle runs at
+// once), with ABORT (no Handle call), or with no further frame after
+// the agent's verdict or a conn failure. A verdict is optional and only
+// stops the copy: a non-nil EarlyVerdict does that; the verdict Handle
+// returns comes after the copy ended, and the engine ignores it.
 type Request struct {
-	// Msg is the NOTIFY message name ("http-request").
+	// Msg is the NOTIFY message name: "http-request", or
+	// "http-response" (response inspection or a tap).
 	Msg string
 	// Fields are the flat KV fields of the NOTIFY message.
 	Fields map[string]Value
@@ -22,7 +32,12 @@ type Request struct {
 	Body []byte
 	// Async is true when the engine flagged NOTIFY ASYNC.
 	Async bool
-	// BodyTruncated reports the engine could not capture the full body.
+	// BodyTruncated reports the body is not complete: the NOTIFY
+	// carried body-truncated (over xngin_body_max, or no capture ran at
+	// all, so Body may be empty; SPEC §4.1), or the last BODY frame was
+	// LAST|TRUNCATED (Body is a prefix: over the cap or, in a response
+	// tap, the copy stopped early, SPEC §4.5.1). An agent with body
+	// rules SHOULD treat it as a deny signal (SPEC §4.2).
 	BodyTruncated bool
 }
 
@@ -160,7 +175,8 @@ type Handler interface {
 // connection's read loop. A non-nil verdict is sent immediately and the
 // stream is closed (the engine stops sending BODY); nil keeps
 // accumulating BODY frames and calls Handle at LAST, as today.
-// req.Body is always empty at this point.
+// req.Body is always empty at this point. It also fires for a response
+// tap with a body, where a non-nil verdict stops the engine's copy.
 type EarlyHandler interface {
 	EarlyVerdict(ctx context.Context, req *Request) (*Verdict, error)
 }
