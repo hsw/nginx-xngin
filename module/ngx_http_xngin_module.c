@@ -2352,7 +2352,12 @@ ngx_http_xngin_advance(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
             return 1;
         }
 
-        ctx->step++;   /* async step: fire-and-forget, keep walking */
+        /* async step: fire-and-forget, keep walking.  The stream stays
+           on ctx until its verdict (logged only) or the step timeout
+           frees the slot; a later dispatch dels it first */
+        ngx_http_xngin_async_arm(r, ctx,
+                                 ngx_http_xngin_step_timeout(lcf, ctx));
+        ctx->step++;
     }
 
     ctx->state = XNAP_ST_DONE;

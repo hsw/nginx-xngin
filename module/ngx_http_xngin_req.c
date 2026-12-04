@@ -975,6 +975,14 @@ ngx_http_xngin_request_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
 
 done:
 
+    if (!ctx->body_stream && ctx->stream_async && ctx->conn == conn
+        && ctx->state == XNAP_ST_DONE)
+    {
+        /* an async stream got its LAST: the agent's answer is due
+           from now on */
+        ngx_http_xngin_async_arm(r, ctx, ctx->atimeout);
+    }
+
     if (t0) {
         ctx->enc_us += ngx_http_xngin_now_us() - t0;
     }
@@ -1047,8 +1055,7 @@ ngx_http_xngin_dispatch(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
        overwriting: an orphaned slot points at the ctx after the
        request pool is gone (conn_free_worker/fail_streams UAF) */
     if (ctx->conn) {
-        ngx_http_xngin_stream_del(ctx->conn, ctx->stream_id);
-        ctx->conn = NULL;
+        ngx_http_xngin_async_drop(ctx);
     }
 
     has_body = lcf->body_inspect
@@ -1156,6 +1163,7 @@ ngx_http_xngin_dispatch(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
     }
 
     ctx->state = XNAP_ST_SENT;
+    ctx->stream_async = ctx->async;
     ctx->sent_at = ngx_http_xngin_t0();
 
     return NGX_OK;
@@ -1163,6 +1171,95 @@ ngx_http_xngin_dispatch(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
 
 
 /* ---------- abort / cleanup ---------- */
+
+/* a later step takes ctx over from an earlier async step's stream:
+   free the slot without an ABORT (the agent may still answer; the
+   verdict then finds no stream) and stop its timer */
+void
+ngx_http_xngin_async_drop(ngx_http_xngin_ctx_t *ctx)
+{
+    ngx_http_xngin_stream_del(ctx->conn, ctx->stream_id);
+    ctx->conn = NULL;
+    ctx->stream_async = 0;
+
+    if (ctx->atimer && ctx->atimer->timer_set) {
+        ngx_del_timer(ctx->atimer);
+    }
+}
+
+
+/* an async step's stream is done with: free its slot.  ABORT tells
+   the agent to stop (timeout); a verdict needs no ABORT */
+void
+ngx_http_xngin_async_release(ngx_http_xngin_ctx_t *ctx, ngx_uint_t abort)
+{
+    ngx_http_xngin_conn_t  *conn = ctx->conn;
+
+    if (ctx->atimer && ctx->atimer->timer_set) {
+        ngx_del_timer(ctx->atimer);
+    }
+
+    ngx_http_xngin_stream_del(conn, ctx->stream_id);
+    ctx->conn = NULL;
+    ctx->stream_async = 0;
+
+    if (abort) {
+        ngx_http_xngin_conn_send(conn, XNAP_FRAME_ABORT, 0, ctx->stream_id,
+                                 ctx->frame_id++, NULL, 0);
+    }
+}
+
+
+/* an async step's stream has no verdict wait of its own: this timer
+   frees its slot when the agent does not answer.  Kept apart from
+   ctx->timer, which a later blocking step and resume() own */
+static void
+ngx_http_xngin_async_timeout(ngx_event_t *ev)
+{
+    ngx_http_xngin_ctx_t  *ctx = ev->data;
+
+    if (!ctx->stream_async || ctx->conn == NULL
+        || ctx->state != XNAP_ST_DONE)
+    {
+        return;
+    }
+
+    if (ctx->body_stream
+        && ngx_http_get_module_ctx(ctx->r, ngx_http_xngin_module) == ctx)
+    {
+        /* the upload still feeds the stream: the request body filter
+           re-arms when it sends LAST.  A ctx left behind by an
+           internal redirect never sees its filter again: release */
+        return;
+    }
+
+    ngx_http_xngin_async_release(ctx, 1);
+    ngx_str_set(&ctx->error, "timeout");
+}
+
+
+void
+ngx_http_xngin_async_arm(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
+    ngx_msec_t timeout)
+{
+    if (ctx->atimer == NULL) {
+        ctx->atimer = ngx_pcalloc(r->pool, sizeof(ngx_event_t));
+        if (ctx->atimer == NULL) {
+            return;   /* the slot frees at request end, as before */
+        }
+        ctx->atimer->handler = ngx_http_xngin_async_timeout;
+        ctx->atimer->data = ctx;
+        ctx->atimer->log = r->connection->log;
+    }
+
+    if (ctx->atimer->timer_set) {
+        ngx_del_timer(ctx->atimer);   /* not lazy: the new deadline wins */
+    }
+
+    ctx->atimeout = timeout;
+    ngx_add_timer(ctx->atimer, timeout);
+}
+
 
 void
 ngx_http_xngin_ctx_abort(ngx_http_xngin_ctx_t *ctx)
@@ -1175,6 +1272,10 @@ ngx_http_xngin_ctx_abort(ngx_http_xngin_ctx_t *ctx)
 
     if (ctx->timer && ctx->timer->timer_set) {
         ngx_del_timer(ctx->timer);
+    }
+
+    if (ctx->atimer && ctx->atimer->timer_set) {
+        ngx_del_timer(ctx->atimer);
     }
 
     if (ctx->resp_ctx) {
@@ -1307,8 +1408,7 @@ ngx_http_xngin_park(ngx_http_xngin_ctx_t *ctx, ngx_http_xngin_group_t *g)
     /* an earlier async step's stream still on ctx: dispatch dels it
        before reusing the slot, a held ctx has to do it here */
     if (ctx->conn) {
-        ngx_http_xngin_stream_del(ctx->conn, ctx->stream_id);
-        ctx->conn = NULL;
+        ngx_http_xngin_async_drop(ctx);
     }
 
     ngx_queue_insert_tail(&g->waiting, &ctx->wait_q);
@@ -2379,6 +2479,42 @@ ngx_http_xngin_chain_next(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
 }
 
 
+/* the log fields of a verdict: $xngin_action, $xngin_reason,
+   $xngin_score and the vars */
+static void
+ngx_http_xngin_verdict_log(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
+    u_char *payload, size_t len)
+{
+    ngx_xnap_rbuf_t  rb;
+    ngx_str_t        name;
+    ngx_xnap_val_t   v;
+
+    rb.pos = payload;
+    rb.end = payload + len;
+    rb.err = 0;
+
+    while (ngx_xnap_rbuf_kv(&rb, &name, &v) == NGX_OK) {
+
+        if (name.len == 6 && ngx_memcmp(name.data, "action", 6) == 0) {
+            (void) ngx_http_xngin_pool_copy(r->pool, &ctx->action,
+                                            v.s.data, v.s.len);
+        }
+        else if (name.len == 6 && ngx_memcmp(name.data, "reason", 6) == 0) {
+            if (ngx_http_xngin_hdr_sane(NULL, &v.s) == NGX_OK) {
+                (void) ngx_http_xngin_pool_copy(r->pool, &ctx->reason,
+                                                v.s.data, v.s.len);
+            }
+        }
+        else if (name.len == 5 && ngx_memcmp(name.data, "score", 5) == 0) {
+            ctx->score = v.i;
+        }
+        else if (name.len == 4 && ngx_memcmp(name.data, "vars", 4) == 0) {
+            ngx_http_xngin_parse_vars(r, ctx, v.sub, v.sub_len);
+        }
+    }
+}
+
+
 ngx_int_t
 ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
     uint64_t sid, u_char *payload, size_t len)
@@ -2396,6 +2532,23 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
     unsigned                   bstream = 0;
     unsigned                   final_step;
     ngx_int_t                  rc;
+
+    if (ctx->state == XNAP_ST_DONE && ctx->stream_async
+        && ctx->stream_id == sid && ctx->conn == c)
+    {
+        /* an async step's verdict: the request already went on, so
+           only the log fields are taken — the request and response
+           stay as nginx made them */
+        if (ctx->sent_at) {
+            ctx->agent_rtt = ngx_http_xngin_now_us() - ctx->sent_at;
+            ctx->sys_us += ctx->rx_us;
+            ctx->agent_us = ctx->agent_rtt - ctx->rx_us;
+        }
+
+        ngx_http_xngin_async_release(ctx, 0);
+        ngx_http_xngin_verdict_log(r, ctx, payload, len);
+        return NGX_OK;
+    }
 
     if (ctx->state != XNAP_ST_SENT || ctx->stream_id != sid
         || ctx->conn != c)

@@ -381,6 +381,9 @@ struct ngx_http_xngin_ctx_s {
     uint64_t                  stream_id;
     uint64_t                  frame_id;
     ngx_event_t              *timer;
+    ngx_event_t              *atimer;     /* async step's stream: frees
+                                             its slot if no verdict */
+    ngx_msec_t                atimeout;
 
     ngx_int_t                 status;     /* rc returned when resumed */
     ngx_uint_t                state;
@@ -401,6 +404,12 @@ struct ngx_http_xngin_ctx_s {
                                                 stream via the request
                                                 body filter (req) or
                                                 resp_collect (resp) */
+    unsigned                  stream_async:1;  /* the stream on ctx->conn
+                                                is an async step's: the
+                                                chain moved on (state
+                                                DONE) but its verdict is
+                                                still read, log fields
+                                                only */
     unsigned                  stream_failed:1; /* agent conn died while
                                                 streaming; resolve in
                                                 body_post/resp_collect */
@@ -701,6 +710,11 @@ ngx_int_t   ngx_http_xngin_advance(ngx_http_request_t *r,
                 ngx_http_xngin_ctx_t *ctx,
                 ngx_http_xngin_loc_conf_t *lcf);
 void        ngx_http_xngin_ctx_abort(ngx_http_xngin_ctx_t *ctx);
+void        ngx_http_xngin_async_release(ngx_http_xngin_ctx_t *ctx,
+                ngx_uint_t abort);
+void        ngx_http_xngin_async_drop(ngx_http_xngin_ctx_t *ctx);
+void        ngx_http_xngin_async_arm(ngx_http_request_t *r,
+                ngx_http_xngin_ctx_t *ctx, ngx_msec_t timeout);
 void        ngx_http_xngin_park(ngx_http_xngin_ctx_t *ctx,
                 ngx_http_xngin_group_t *g);
 void        ngx_http_xngin_unpark(ngx_http_xngin_ctx_t *ctx);

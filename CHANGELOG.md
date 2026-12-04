@@ -274,6 +274,11 @@
   instead of only under eviction pressure
 
 ### Fixed
+- `xngin_mode async`: the agent's verdict was dropped and its stream
+  slot stayed taken until the request ended, so under load async
+  steps were shed. The verdict now fills the log variables and frees
+  the slot; an agent that does not answer gets an ABORT at
+  `xngin_timeout`
 - Go SDK: each stream's context was cancelled only on ABORT. As a
   child of the conn's context it stayed registered there, so a
   long-lived engine conn kept one entry per stream it ever carried.
