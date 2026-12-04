@@ -1,5 +1,5 @@
 //! Server-level tests over tokio duplex streams: handshake, head-of-line
-//! independence, and the early-verdict path.
+//! independence, the early-verdict path, body sinks and the tap budget.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -7,12 +7,14 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 
 use crate::proto::*;
 use crate::server::*;
+use crate::sink::*;
 
-fn notify_payload(msg: &str, kvs: &[(&str, Value)]) -> Vec<u8> {
+/// A NOTIFY payload: the msg name, then the KVs.
+pub(crate) fn notify_payload(msg: &str, kvs: &[(&str, Value)]) -> Vec<u8> {
     let mut p = Vec::new();
     enc_varint(&mut p, msg.len() as u64);
     p.extend_from_slice(msg.as_bytes());
@@ -27,20 +29,20 @@ async fn send(c: &mut DuplexStream, f: &Frame) {
 }
 
 /// Read frames until one matches `want`; returns every frame seen so
-/// callers can assert on ordering.
+/// callers can assert on ordering, including the frames that arrived
+/// behind the match (reading on to a frame boundary), so a negative
+/// check never misses one.
 async fn read_through(c: &mut DuplexStream, want_typ: u8, want_sid: u64) -> Vec<Frame> {
     let mut buf = Vec::new();
     let mut out = Vec::new();
+    let mut found = false;
     tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
+        while !found || !buf.is_empty() {
             let n = c.read_buf(&mut buf).await.unwrap();
             assert!(n > 0, "conn closed waiting for type {want_typ}");
             for f in feed(&mut buf).unwrap() {
-                let done = f.typ == want_typ && f.sid == want_sid;
+                found |= f.typ == want_typ && f.sid == want_sid;
                 out.push(f);
-                if done {
-                    return;
-                }
             }
         }
     })
@@ -49,17 +51,39 @@ async fn read_through(c: &mut DuplexStream, want_typ: u8, want_sid: u64) -> Vec<
     out
 }
 
+/// The one verdict for `sid` among `fs`.
+fn verdict_for(fs: &[Frame], sid: u64) -> &Frame {
+    let mut v = fs.iter().filter(|f| f.typ == FT_VERDICT && f.sid == sid);
+    let f = v.next().unwrap_or_else(|| panic!("no verdict for {sid}"));
+    assert!(v.next().is_none(), "two verdicts for {sid}");
+    f
+}
+
 fn spawn_conn<H: AgentHandler>(handler: H) -> DuplexStream {
+    spawn_server(server_with(handler, 256, None)).0
+}
+
+/// A [`Server`] with the given stream budgets.
+fn server_with<H: AgentHandler>(
+    handler: H,
+    max_streams: u32,
+    max_tap_streams: Option<u32>,
+) -> Server<H> {
+    let mut srv = Server::new(handler);
+    srv.agent_id = "test-agent/1".into();
+    srv.max_streams = max_streams;
+    srv.max_tap_streams = max_tap_streams;
+    srv
+}
+
+/// Run one connection of `srv` over a duplex, as the listener would:
+/// the client end and the server's counters.
+fn spawn_server<H: AgentHandler>(srv: Server<H>) -> (DuplexStream, Arc<ServerStats>) {
     let (client, server) = tokio::io::duplex(64 * 1024);
-    tokio::spawn(conn(
-        Box::new(server),
-        Arc::new(handler),
-        Arc::new("test-agent/1".to_string()),
-        256,
-        DEFAULT_MAX_FRAME,
-        None,
-    ));
-    client
+    let stats = srv.stats();
+    let cfg = srv.conn_cfg();
+    tokio::spawn(conn(Box::new(server), Arc::new(srv.handler), cfg));
+    (client, stats)
 }
 
 async fn handshake(c: &mut DuplexStream) {
@@ -156,8 +180,8 @@ async fn non_utf8_header_value_reaches_handler() {
     p[at + 3] = 0xe9; // Latin-1 'é', invalid UTF-8 on its own
     send(&mut c, &Frame::new(FT_NOTIFY, 0, 1, 0, p)).await;
 
-    let f = read_through(&mut c, FT_VERDICT, 1).await.pop().unwrap();
-    let kvs = f.kvs().unwrap();
+    let fs = read_through(&mut c, FT_VERDICT, 1).await;
+    let kvs = verdict_for(&fs, 1).kvs().unwrap();
     assert_eq!(
         kvs.iter().find(|(k, _)| k == "reason"),
         Some(&("reason".to_string(), Value::Str("caf\u{FFFD}".into())))
@@ -197,8 +221,8 @@ async fn early_verdict_precedes_body() {
     )
     .await;
 
-    let f = read_through(&mut c, FT_VERDICT, 1).await.remove(0);
-    let kvs = f.kvs().unwrap();
+    let fs = read_through(&mut c, FT_VERDICT, 1).await;
+    let kvs = verdict_for(&fs, 1).kvs().unwrap();
     assert_eq!(
         kvs.iter().find(|(k, _)| k == "reason"),
         Some(&("reason".to_string(), Value::Str("early".into())))
@@ -214,6 +238,1815 @@ async fn early_verdict_precedes_body() {
     for f in read_through(&mut c, FT_PONG, 0).await {
         assert_ne!(f.typ, FT_VERDICT, "verdict for a decided stream");
     }
+}
+
+// ---------- streaming body sinks ----------
+
+#[derive(Debug, PartialEq)]
+enum Ev {
+    Open(String),
+    Chunk(Vec<u8>),
+    Finish(bool),
+    Drop,
+}
+
+type Log = Arc<std::sync::Mutex<Vec<Ev>>>;
+
+/// Records every call. A chunk "panic" panics in `chunk`; after a
+/// chunk "panic-finish", `finish` panics.
+struct Rec {
+    log: Log,
+    stop_on: Option<&'static [u8]>,
+    panic_finish: bool,
+}
+
+impl Rec {
+    fn new(log: &Log, stop_on: Option<&'static [u8]>) -> Box<Self> {
+        Box::new(Rec {
+            log: log.clone(),
+            stop_on,
+            panic_finish: false,
+        })
+    }
+}
+
+impl BodySink for Rec {
+    fn chunk(&mut self, data: &[u8]) -> Flow {
+        self.log.lock().unwrap().push(Ev::Chunk(data.to_vec()));
+        assert_ne!(data, b"panic", "sink chunk panics");
+        self.panic_finish |= data == b"panic-finish";
+        match self.stop_on {
+            Some(s) if data == s => Flow::Stop,
+            _ => Flow::Continue,
+        }
+    }
+
+    fn finish(self: Box<Self>, truncated: bool) {
+        self.log.lock().unwrap().push(Ev::Finish(truncated));
+        assert!(!self.panic_finish, "sink finish panics");
+    }
+}
+
+impl Drop for Rec {
+    fn drop(&mut self) {
+        self.log.lock().unwrap().push(Ev::Drop);
+    }
+}
+
+/// A sink for every tap the server offers (uri "/boom" makes
+/// `body_sink` panic); every other stream goes to `handle`, which answers
+/// deny so a misrouted stream is visible in its verdict.
+struct Sinker {
+    log: Log,
+    stop_on: Option<&'static [u8]>,
+}
+
+#[async_trait]
+impl AgentHandler for Sinker {
+    async fn handle(&self, req: &Request) -> Verdict {
+        Verdict::deny(403, &format!("handle:{}:{}", req.msg, req.body.len()))
+    }
+
+    fn body_sink(&self, view: &NotifyView) -> Option<Box<dyn BodySink>> {
+        let uri = view.get_str("uri").unwrap_or("");
+        assert_ne!(uri, "/boom", "body_sink panics");
+        self.log.lock().unwrap().push(Ev::Open(uri.into()));
+        Some(Rec::new(&self.log, self.stop_on))
+    }
+}
+
+fn sinker(stop_on: Option<&'static [u8]>) -> (Sinker, Log) {
+    let log: Log = Default::default();
+    (
+        Sinker {
+            log: log.clone(),
+            stop_on,
+        },
+        log,
+    )
+}
+
+const TAP: u32 = FL_NOTIFY_ASYNC | FL_NOTIFY_HAS_BODY;
+
+fn resp_notify(sid: u64, uri: &str, flags: u32) -> Frame {
+    Frame::new(
+        FT_NOTIFY,
+        flags,
+        sid,
+        0,
+        notify_payload("http-response", &[("uri", Value::Str(uri.into()))]),
+    )
+}
+
+fn req_notify(sid: u64, uri: &str, flags: u32) -> Frame {
+    Frame::new(
+        FT_NOTIFY,
+        flags,
+        sid,
+        0,
+        notify_payload("http-request", &[("uri", Value::Str(uri.into()))]),
+    )
+}
+
+/// A response tap with a body, uri "/{sid}".
+fn tap(sid: u64) -> Frame {
+    resp_notify(sid, &format!("/{sid}"), TAP)
+}
+
+fn body(sid: u64, flags: u32, fid: u64, data: &[u8]) -> Frame {
+    Frame::new(FT_BODY, flags, sid, fid, data.to_vec())
+}
+
+fn abort(sid: u64) -> Frame {
+    Frame::new(FT_ABORT, 0, sid, 0, Vec::new())
+}
+
+fn is_plain_allow(f: &Frame) -> bool {
+    let kvs = f.kvs().unwrap();
+    kvs == vec![("action".to_string(), Value::Str("allow".into()))]
+}
+
+fn reason(f: &Frame) -> Option<Value> {
+    f.kvs()
+        .unwrap()
+        .into_iter()
+        .find(|(k, _)| k == "reason")
+        .map(|kv| kv.1)
+}
+
+/// A raw STR KV whose bytes need not be UTF-8.
+fn raw_str_kv(out: &mut Vec<u8>, k: &str, v: &[u8]) {
+    enc_varint(out, k.len() as u64);
+    out.extend_from_slice(k.as_bytes());
+    out.push(0x09);
+    enc_varint(out, v.len() as u64);
+    out.extend_from_slice(v);
+}
+
+/// PING/PONG round trip: every frame the agent wrote before the PONG.
+async fn settle(c: &mut DuplexStream) -> Vec<Frame> {
+    send(c, &Frame::new(FT_PING, 0, 0, 0, b"p".to_vec())).await;
+    read_through(c, FT_PONG, 0).await
+}
+
+fn verdict_sids(fs: &[Frame]) -> Vec<u64> {
+    fs.iter()
+        .filter(|f| f.typ == FT_VERDICT)
+        .map(|f| f.sid)
+        .collect()
+}
+
+/// Poll `cond` until it holds (state another task updates).
+async fn wait_for(what: &str, cond: impl Fn() -> bool) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !cond() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+}
+
+#[tokio::test]
+async fn sink_gets_every_chunk_in_order_and_no_verdict() {
+    // frames packed into one stream of bytes and cut at odd offsets, so
+    // frames straddle reads and several land in one read pass
+    let (h, log) = sinker(None);
+    let mut c = spawn_conn(h);
+    handshake(&mut c).await;
+
+    let chunks: Vec<Vec<u8>> = (0..40u8)
+        .map(|i| vec![i; 1 + usize::from(i) * 97])
+        .collect();
+    let mut wire = tap(1).marshal();
+    for (i, ch) in chunks.iter().enumerate() {
+        let last = if i + 1 == chunks.len() {
+            FL_BODY_LAST
+        } else {
+            0
+        };
+        wire.extend(body(1, last, i as u64, ch).marshal());
+    }
+    for piece in wire.chunks(777) {
+        c.write_all(piece).await.unwrap();
+    }
+    let fs = settle(&mut c).await;
+    assert_eq!(
+        verdict_sids(&fs),
+        Vec::<u64>::new(),
+        "a tap needs no verdict"
+    );
+    let mut want = vec![Ev::Open("/1".into())];
+    want.extend(chunks.into_iter().map(Ev::Chunk));
+    want.extend([Ev::Finish(false), Ev::Drop]);
+    assert_eq!(*log.lock().unwrap(), want);
+}
+
+#[tokio::test]
+async fn sink_last_truncated_finishes_truncated() {
+    let (h, log) = sinker(None);
+    let mut c = spawn_conn(h);
+    handshake(&mut c).await;
+
+    send(&mut c, &tap(1)).await;
+    send(&mut c, &body(1, 0, 0, b"ab")).await;
+    // an empty frame is no chunk
+    send(&mut c, &body(1, 0, 1, b"")).await;
+    send(&mut c, &body(1, FL_BODY_LAST | FL_BODY_TRUNCATED, 2, b"cd")).await;
+    let fs = settle(&mut c).await;
+    assert_eq!(verdict_sids(&fs), Vec::<u64>::new());
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec![
+            Ev::Open("/1".into()),
+            Ev::Chunk(b"ab".to_vec()),
+            Ev::Chunk(b"cd".to_vec()),
+            Ev::Finish(true),
+            Ev::Drop
+        ]
+    );
+}
+
+#[tokio::test]
+async fn sink_abort_drops_without_finish_or_verdict() {
+    let (h, log) = sinker(None);
+    let mut c = spawn_conn(h);
+    handshake(&mut c).await;
+
+    send(&mut c, &tap(1)).await;
+    send(&mut c, &body(1, 0, 0, b"ab")).await;
+    send(&mut c, &abort(1)).await;
+    // a stray BODY for the aborted sid reaches no sink
+    send(&mut c, &body(1, FL_BODY_LAST, 1, b"late")).await;
+    let fs = settle(&mut c).await;
+    assert_eq!(verdict_sids(&fs), Vec::<u64>::new());
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec![Ev::Open("/1".into()), Ev::Chunk(b"ab".to_vec()), Ev::Drop]
+    );
+}
+
+#[tokio::test]
+async fn sink_stop_answers_at_once_and_ignores_late_body() {
+    let (h, log) = sinker(Some(b"stop"));
+    let mut c = spawn_conn(h);
+    handshake(&mut c).await;
+
+    send(&mut c, &tap(1)).await;
+    send(&mut c, &body(1, 0, 0, b"stop")).await;
+    // the allow comes before LAST was ever sent: it stops the copy
+    let fs = read_through(&mut c, FT_VERDICT, 1).await;
+    assert!(is_plain_allow(verdict_for(&fs, 1)));
+    // frames the engine had already queued: ignored, no second verdict
+    send(&mut c, &body(1, 0, 1, b"more")).await;
+    send(&mut c, &body(1, FL_BODY_LAST, 2, b"x")).await;
+    let fs = settle(&mut c).await;
+    assert_eq!(verdict_sids(&fs), Vec::<u64>::new(), "second verdict");
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec![Ev::Open("/1".into()), Ev::Chunk(b"stop".to_vec()), Ev::Drop]
+    );
+}
+
+/// Taps get sinks and no verdict; every other stream, an async request
+/// body included, is buffered for `handle` without a `body_sink` call.
+#[tokio::test]
+async fn sink_streams_interleave_and_others_use_handle() {
+    let (h, log) = sinker(None);
+    let mut c = spawn_conn(h);
+    handshake(&mut c).await;
+
+    send(&mut c, &tap(1)).await;
+    send(&mut c, &tap(3)).await;
+    // not ASYNC (response hold): the verdict matters, so `handle`
+    send(&mut c, &resp_notify(5, "/5", FL_NOTIFY_HAS_BODY)).await;
+    // an async request body: buffered, as without sinks
+    send(&mut c, &req_notify(7, "/7", TAP)).await;
+    let mut out = Vec::new();
+    for sid in [3u64, 1, 5, 7] {
+        out.extend(body(sid, FL_BODY_LAST, 0, format!("b{sid}").as_bytes()).marshal());
+    }
+    c.write_all(&out).await.unwrap(); // one write, one read pass
+
+    let mut fs = read_verdicts(&mut c, &[5, 7]).await;
+    fs.extend(settle(&mut c).await);
+    let mut sids = verdict_sids(&fs);
+    sids.sort_unstable();
+    assert_eq!(sids, vec![5, 7]);
+    assert_eq!(
+        reason(verdict_for(&fs, 5)),
+        Some(Value::Str("handle:http-response:2".into()))
+    );
+    assert_eq!(
+        reason(verdict_for(&fs, 7)),
+        Some(Value::Str("handle:http-request:2".into()))
+    );
+    let log = log.lock().unwrap();
+    let opened: Vec<&Ev> = log.iter().filter(|e| matches!(e, Ev::Open(_))).collect();
+    assert_eq!(opened, vec![&Ev::Open("/1".into()), &Ev::Open("/3".into())]);
+    assert_eq!(
+        log.iter()
+            .filter(|e| matches!(e, Ev::Finish(false)))
+            .count(),
+        2
+    );
+    assert!(log.contains(&Ev::Chunk(b"b3".to_vec())));
+}
+
+#[tokio::test]
+async fn conn_close_drops_open_sinks() {
+    let (h, log) = sinker(None);
+    let mut c = spawn_conn(h);
+    handshake(&mut c).await;
+    send(&mut c, &tap(1)).await;
+    settle(&mut c).await;
+    drop(c);
+    wait_for("sink drop on conn close", || {
+        log.lock().unwrap().contains(&Ev::Drop)
+    })
+    .await;
+    assert!(!log
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|e| matches!(e, Ev::Finish(_))));
+}
+
+/// A sink whose `Drop` logs, then panics (unless already unwinding).
+struct DropPanics(Log);
+
+impl BodySink for DropPanics {
+    fn chunk(&mut self, _data: &[u8]) -> Flow {
+        Flow::Continue
+    }
+
+    fn finish(self: Box<Self>, _truncated: bool) {}
+}
+
+impl Drop for DropPanics {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().push(Ev::Drop);
+        if !std::thread::panicking() {
+            panic!("sink drop panics");
+        }
+    }
+}
+
+struct DropPanicker(Log);
+
+#[async_trait]
+impl AgentHandler for DropPanicker {
+    async fn handle(&self, _req: &Request) -> Verdict {
+        Verdict::allow()
+    }
+
+    fn body_sink(&self, _view: &NotifyView) -> Option<Box<dyn BodySink>> {
+        Some(Box::new(DropPanics(self.0.clone())))
+    }
+}
+
+/// A conn that closes drops each open sink on its own: one whose `Drop`
+/// panics does not keep the others from being dropped. A `Drop` that
+/// panics at ABORT sends no verdict either.
+#[tokio::test]
+async fn conn_close_drops_every_sink_when_a_drop_panics() {
+    let log: Log = Default::default();
+    let mut c = spawn_conn(DropPanicker(log.clone()));
+    handshake(&mut c).await;
+    for sid in (1u64..16).step_by(2) {
+        send(&mut c, &tap(sid)).await;
+    }
+    send(&mut c, &abort(1)).await;
+    let fs = settle(&mut c).await;
+    assert_eq!(verdict_sids(&fs), Vec::<u64>::new());
+    assert_eq!(log.lock().unwrap().len(), 1, "the aborted sink dropped");
+    drop(c);
+    wait_for("every sink dropped on conn close", || {
+        log.lock().unwrap().len() == 8
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn sink_stop_on_last_frame_sends_no_verdict() {
+    // the engine freed the tap at LAST: a Stop on that very frame gets
+    // no verdict and no finish
+    let (h, log) = sinker(Some(b"stop"));
+    let mut c = spawn_conn(h);
+    handshake(&mut c).await;
+
+    send(&mut c, &tap(1)).await;
+    send(&mut c, &body(1, FL_BODY_LAST, 0, b"stop")).await;
+    let fs = settle(&mut c).await;
+    assert_eq!(verdict_sids(&fs), Vec::<u64>::new());
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec![Ev::Open("/1".into()), Ev::Chunk(b"stop".to_vec()), Ev::Drop]
+    );
+}
+
+/// A repeated NOTIFY drops the open sink first; at a budget of one it
+/// takes the slot the old sink held, so it is not skipped.
+#[tokio::test]
+async fn repeated_notify_replaces_the_open_sink() {
+    let (h, log) = sinker(None);
+    let (mut c, stats) = spawn_server(server_with(h, 256, Some(1)));
+    handshake(&mut c).await;
+
+    send(&mut c, &resp_notify(1, "/old", TAP)).await;
+    send(&mut c, &resp_notify(1, "/new", TAP)).await;
+    send(&mut c, &body(1, FL_BODY_LAST, 0, b"ab")).await;
+    let fs = settle(&mut c).await;
+    assert_eq!(verdict_sids(&fs), Vec::<u64>::new());
+    assert_eq!(stats.taps_skipped(), 0);
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec![
+            Ev::Open("/old".into()),
+            Ev::Drop,
+            Ev::Open("/new".into()),
+            Ev::Chunk(b"ab".to_vec()),
+            Ev::Finish(false),
+            Ev::Drop
+        ]
+    );
+}
+
+#[tokio::test]
+async fn discon_flushes_frames_of_the_same_read_pass() {
+    let (h, _log) = sinker(None);
+    let mut c = spawn_conn(h);
+    handshake(&mut c).await;
+
+    let mut out = Frame::new(FT_PING, 0, 0, 0, b"p".to_vec()).marshal();
+    out.extend(Frame::new(FT_DISCON, 0, 0, 0, Vec::new()).marshal());
+    c.write_all(&out).await.unwrap();
+    read_through(&mut c, FT_PONG, 0).await;
+}
+
+#[tokio::test]
+async fn non_utf8_str_reaches_sinks() {
+    // the view keeps STR values as bytes: a tap NOTIFY carrying invalid
+    // UTF-8 still opens its sink
+    let (h, log) = sinker(None);
+    let mut c = spawn_conn(h);
+    handshake(&mut c).await;
+    let mut p = notify_payload("http-response", &[("uri", Value::Str("/1".into()))]);
+    raw_str_kv(&mut p, "x", b"\xff\xfe");
+    send(&mut c, &Frame::new(FT_NOTIFY, TAP, 1, 0, p)).await;
+    send(&mut c, &body(1, FL_BODY_LAST, 0, b"ab")).await;
+    settle(&mut c).await;
+    assert_eq!(log.lock().unwrap()[0], Ev::Open("/1".into()));
+    assert!(log.lock().unwrap().contains(&Ev::Finish(false)));
+}
+
+/// What [`RawSinker`] saw at `body_sink`: the `x-name` header bytes
+/// and the top-level field names.
+type SinkSeen = Arc<std::sync::Mutex<Option<(Option<Vec<u8>>, Vec<Vec<u8>>)>>>;
+
+/// Opens a sink for every tap, recording what it read from the view;
+/// `handle` answers deny, so a tap that missed `body_sink` shows.
+struct RawSinker {
+    log: Log,
+    seen: SinkSeen,
+}
+
+#[async_trait]
+impl AgentHandler for RawSinker {
+    async fn handle(&self, _req: &Request) -> Verdict {
+        Verdict::deny(403, "handle")
+    }
+
+    fn body_sink(&self, view: &NotifyView) -> Option<Box<dyn BodySink>> {
+        let names = view.fields().map(|(k, _)| k.to_vec()).collect();
+        *self.seen.lock().unwrap() = Some((view.header("x-name").map(<[u8]>::to_vec), names));
+        Some(Rec::new(&self.log, None))
+    }
+}
+
+#[tokio::test]
+async fn non_utf8_header_and_name_reach_sinks() {
+    // a header value and a top-level KV name that are not UTF-8: the
+    // owned decoder takes such a NOTIFY (lossily), so the view does too,
+    // and the sink reads the header's bytes as the engine sent them
+    let log: Log = Default::default();
+    let seen: SinkSeen = Default::default();
+    let mut c = spawn_conn(RawSinker {
+        log: log.clone(),
+        seen: seen.clone(),
+    });
+    handshake(&mut c).await;
+    let mut p = notify_payload(
+        "http-response",
+        &[
+            ("uri", Value::Str("/1".into())),
+            (
+                "headers",
+                Value::Kvl(vec![("x-name".into(), Value::Str("cafX".into()))]),
+            ),
+        ],
+    );
+    let at = p.windows(4).position(|w| w == b"cafX").unwrap();
+    p[at + 3] = 0xe9;
+    raw_str_kv(&mut p, "nX", b"v");
+    let at = p.windows(2).position(|w| w == b"nX").unwrap();
+    p[at + 1] = 0xff;
+    send(&mut c, &Frame::new(FT_NOTIFY, TAP, 1, 0, p)).await;
+    send(&mut c, &body(1, FL_BODY_LAST, 0, b"ab")).await;
+    let fs = settle(&mut c).await;
+    assert_eq!(verdict_sids(&fs), Vec::<u64>::new(), "went to handle");
+    let (header, names) = seen.lock().unwrap().take().expect("no body_sink");
+    assert_eq!(header.as_deref(), Some(&b"caf\xe9"[..]));
+    assert_eq!(
+        String::from_utf8_lossy(header.as_deref().unwrap()),
+        "caf\u{FFFD}"
+    );
+    assert!(names.contains(&b"n\xff".to_vec()), "{names:?}");
+    assert_eq!(
+        *log.lock().unwrap(),
+        [Ev::Chunk(b"ab".to_vec()), Ev::Finish(false), Ev::Drop]
+    );
+}
+
+#[tokio::test]
+async fn sink_burst_keeps_frame_order() {
+    // a burst of interleaved tap frames in large reads: every chunk
+    // reaches its sink in wire order, and both sinks finish
+    let (h, log) = sinker(None);
+    let mut c = spawn_conn(h);
+    handshake(&mut c).await;
+
+    let mut out = Vec::new();
+    for sid in [1u64, 3] {
+        out.extend(tap(sid).marshal());
+    }
+    for i in 0..200u32 {
+        let sid = if i % 2 == 0 { 1 } else { 3 };
+        let flags = if i >= 198 { FL_BODY_LAST } else { 0 };
+        out.extend(body(sid, flags, u64::from(i / 2), &[i as u8; 1024]).marshal());
+    }
+    c.write_all(&out).await.unwrap();
+    let fs = settle(&mut c).await;
+    assert_eq!(verdict_sids(&fs), Vec::<u64>::new());
+    let log = log.lock().unwrap();
+    let order: Vec<u8> = log
+        .iter()
+        .filter_map(|e| match e {
+            Ev::Chunk(d) => Some(d[0]),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(order, (0..200u32).map(|i| i as u8).collect::<Vec<_>>());
+    assert_eq!(log.iter().filter(|e| **e == Ev::Finish(false)).count(), 2);
+}
+
+struct Echo;
+
+#[async_trait]
+impl AgentHandler for Echo {
+    async fn handle(&self, req: &Request) -> Verdict {
+        let mut v = Verdict::allow();
+        match req.get("uri").unwrap_or("") {
+            "/vars" => v.vars.push(("k".into(), "v".into())),
+            "/ttl" => v.cache_ttl = Some(5),
+            "/res-hdr" => v.res_set_headers.push(("x-a".into(), "1".into())),
+            "/score" => v.score = Some(7),
+            "/plain" => {}
+            u => {
+                v.reason = Some(format!("{u}|{}", req.header("user-agent").unwrap_or("")));
+            }
+        }
+        v
+    }
+}
+
+#[test]
+fn only_a_bare_allow_is_plain() {
+    // anything else takes the generic verdict encoding
+    assert!(Verdict::allow().is_plain_allow());
+    let mut v = Verdict::allow();
+    v.reason = Some("r".into());
+    assert!(!v.is_plain_allow());
+    assert!(!Verdict::deny(403, "x").is_plain_allow());
+}
+
+#[tokio::test]
+async fn allow_with_extra_fields_keeps_them() {
+    // only a bare allow takes the pre-encoded payload
+    let mut c = spawn_conn(Echo);
+    handshake(&mut c).await;
+    let cases = [
+        ("/vars", "vars"),
+        ("/ttl", "cache-ttl"),
+        ("/res-hdr", "res-hdr-set"),
+        ("/score", "score"),
+        ("/plain", ""),
+    ];
+    for (i, (uri, field)) in cases.iter().enumerate() {
+        let sid = 2 * i as u64 + 1;
+        send(&mut c, &req_notify(sid, uri, 0)).await;
+        let fs = read_through(&mut c, FT_VERDICT, sid).await;
+        let f = verdict_for(&fs, sid);
+        let keys: Vec<String> = f.kvs().unwrap().into_iter().map(|kv| kv.0).collect();
+        if field.is_empty() {
+            assert_eq!(keys, vec!["action"], "{uri}");
+        } else {
+            assert_eq!(keys, vec!["action", *field], "{uri}");
+        }
+    }
+}
+
+// ---------- tap budget: taps never starve request inspection ----------
+
+type Entered = Arc<std::sync::Mutex<Vec<String>>>;
+
+/// Buffered `handle` parks every http-response until the gate closes;
+/// taps whose uri starts with "/sink" get a sink instead. Records every
+/// uri that reaches `handle`.
+struct Parked {
+    gate: Arc<Semaphore>,
+    entered: Entered,
+    log: Log,
+}
+
+#[async_trait]
+impl AgentHandler for Parked {
+    async fn handle(&self, req: &Request) -> Verdict {
+        let uri = req.get("uri").unwrap_or("").to_string();
+        self.entered.lock().unwrap().push(uri.clone());
+        if req.msg == "http-response" {
+            // closed gate: acquire fails at once
+            let _ = self.gate.acquire().await;
+        }
+        let mut v = Verdict::allow();
+        v.reason = Some(uri);
+        v
+    }
+
+    fn body_sink(&self, view: &NotifyView) -> Option<Box<dyn BodySink>> {
+        let uri = view.get_str("uri")?;
+        if !uri.starts_with("/sink") {
+            return None;
+        }
+        self.log.lock().unwrap().push(Ev::Open(uri.into()));
+        Some(Rec::new(&self.log, None))
+    }
+}
+
+fn parked() -> (Parked, Arc<Semaphore>, Entered, Log) {
+    let gate = Arc::new(Semaphore::new(0));
+    let entered: Entered = Default::default();
+    let log: Log = Default::default();
+    let h = Parked {
+        gate: gate.clone(),
+        entered: entered.clone(),
+        log: log.clone(),
+    };
+    (h, gate, entered, log)
+}
+
+fn has(entered: &Entered, uri: &str) -> bool {
+    entered.lock().unwrap().iter().any(|u| u == uri)
+}
+
+/// Read frames until a verdict arrived for every sid in `want`; returns
+/// every frame read.
+async fn read_verdicts(c: &mut DuplexStream, want: &[u64]) -> Vec<Frame> {
+    let mut buf = Vec::new();
+    let mut out = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !want.iter().all(|s| verdict_sids(&out).contains(s)) {
+            let n = c.read_buf(&mut buf).await.unwrap();
+            assert!(n > 0, "conn closed waiting for verdicts {want:?}");
+            out.extend(feed(&mut buf).unwrap());
+        }
+    })
+    .await
+    .expect("timed out waiting for verdicts");
+    out
+}
+
+/// With `max_streams` N, N taps parked in `handle` (one with a body,
+/// one body-less) must not delay a request NOTIFY's verdict.
+#[tokio::test]
+async fn parked_taps_do_not_delay_request_verdicts() {
+    let (h, gate, entered, _log) = parked();
+    let (mut c, stats) = spawn_server(server_with(h, 2, Some(2)));
+    handshake(&mut c).await;
+
+    send(&mut c, &resp_notify(1, "/tap1", TAP)).await;
+    send(&mut c, &body(1, FL_BODY_LAST, 0, b"x")).await;
+    send(&mut c, &resp_notify(3, "/tap3", FL_NOTIFY_ASYNC)).await;
+    wait_for("both taps in handle", || {
+        has(&entered, "/tap1") && has(&entered, "/tap3")
+    })
+    .await;
+
+    send(&mut c, &req_notify(5, "/req5", 0)).await;
+    let fs = read_through(&mut c, FT_VERDICT, 5).await;
+    assert_eq!(verdict_sids(&fs), vec![5]);
+    send(&mut c, &req_notify(7, "/req7", FL_NOTIFY_HAS_BODY)).await;
+    send(&mut c, &body(7, FL_BODY_LAST, 0, b"y")).await;
+    let fs = read_through(&mut c, FT_VERDICT, 7).await;
+    assert_eq!(verdict_sids(&fs), vec![7]);
+
+    // a third tap is over budget: skipped with a plain allow
+    send(&mut c, &resp_notify(9, "/tap9", TAP)).await;
+    send(&mut c, &body(9, FL_BODY_LAST, 0, b"z")).await;
+    let fs = read_through(&mut c, FT_VERDICT, 9).await;
+    assert!(is_plain_allow(verdict_for(&fs, 9)));
+    assert_eq!(stats.taps_skipped(), 1);
+
+    gate.close();
+    let mut fs = read_verdicts(&mut c, &[1, 3]).await;
+    // the budget is free again: a new tap is handled as before
+    send(&mut c, &resp_notify(11, "/tap11", TAP)).await;
+    send(&mut c, &body(11, FL_BODY_LAST, 0, b"w")).await;
+    fs.extend(read_through(&mut c, FT_VERDICT, 11).await);
+    let mut sids = verdict_sids(&fs);
+    sids.sort_unstable();
+    assert_eq!(sids, vec![1, 3, 11]);
+    assert!(!has(&entered, "/tap9"), "a skipped tap reached handle");
+    assert_eq!(stats.taps_skipped(), 1);
+}
+
+/// Open sink taps and parked buffered taps share the tap budget and
+/// leave every request slot free.
+#[tokio::test]
+async fn sink_and_parked_taps_do_not_delay_request_verdicts() {
+    let (h, gate, entered, log) = parked();
+    let (mut c, stats) = spawn_server(server_with(h, 2, Some(2)));
+    handshake(&mut c).await;
+
+    send(&mut c, &resp_notify(1, "/sink1", TAP)).await;
+    send(&mut c, &body(1, 0, 0, b"a")).await;
+    send(&mut c, &resp_notify(3, "/tap3", TAP)).await;
+    send(&mut c, &body(3, FL_BODY_LAST, 0, b"b")).await;
+    wait_for("tap in handle", || has(&entered, "/tap3")).await;
+
+    send(&mut c, &req_notify(5, "/req5", 0)).await;
+    send(&mut c, &req_notify(7, "/req7", 0)).await;
+    let mut sids = verdict_sids(&read_verdicts(&mut c, &[5, 7]).await);
+    sids.sort_unstable();
+    assert_eq!(sids, vec![5, 7]);
+
+    // both tap slots are taken: a third tap, sink or not, is skipped
+    send(&mut c, &resp_notify(9, "/sink9", TAP)).await;
+    send(&mut c, &body(9, FL_BODY_LAST, 0, b"c")).await;
+    let fs = read_through(&mut c, FT_VERDICT, 9).await;
+    assert!(is_plain_allow(verdict_for(&fs, 9)));
+    assert_eq!(stats.taps_skipped(), 1);
+    assert!(!log.lock().unwrap().contains(&Ev::Open("/sink9".into())));
+
+    // the sink tap ends: its slot is free for the next tap
+    send(&mut c, &body(1, FL_BODY_LAST, 1, b"d")).await;
+    send(&mut c, &resp_notify(11, "/sink11", TAP)).await;
+    let fs = settle(&mut c).await;
+    assert_eq!(verdict_sids(&fs), Vec::<u64>::new());
+    assert!(log.lock().unwrap().contains(&Ev::Open("/sink11".into())));
+    assert_eq!(stats.taps_skipped(), 1);
+    gate.close();
+    read_through(&mut c, FT_VERDICT, 3).await;
+}
+
+/// Taps take no request slot: one request slot, three parked taps.
+#[tokio::test]
+async fn taps_never_take_a_request_slot() {
+    let (h, gate, entered, _log) = parked();
+    let (mut c, stats) = spawn_server(server_with(h, 1, Some(3)));
+    handshake(&mut c).await;
+
+    send(&mut c, &resp_notify(1, "/tap1", TAP)).await;
+    send(&mut c, &body(1, FL_BODY_LAST, 0, b"x")).await;
+    send(&mut c, &resp_notify(3, "/tap3", FL_NOTIFY_ASYNC)).await;
+    send(&mut c, &resp_notify(5, "/tap5", TAP)).await;
+    send(&mut c, &body(5, FL_BODY_LAST, 0, b"y")).await;
+    wait_for("three taps in handle", || {
+        has(&entered, "/tap1") && has(&entered, "/tap3") && has(&entered, "/tap5")
+    })
+    .await;
+
+    send(&mut c, &req_notify(7, "/req7", 0)).await;
+    let fs = read_through(&mut c, FT_VERDICT, 7).await;
+    assert_eq!(verdict_sids(&fs), vec![7]);
+    assert_eq!(stats.taps_skipped(), 0);
+    gate.close();
+    read_verdicts(&mut c, &[1, 3, 5]).await;
+}
+
+/// Over budget, a buffered tap is skipped at NOTIFY time: a plain allow,
+/// no `handle` call, its BODY frames discarded; the counter shows it.
+#[tokio::test]
+async fn over_budget_buffered_tap_is_skipped_and_counted() {
+    let (h, gate, entered, _log) = parked();
+    let (mut c, stats) = spawn_server(server_with(h, 4, Some(1)));
+    handshake(&mut c).await;
+    assert_eq!(stats.taps_skipped(), 0);
+
+    send(&mut c, &resp_notify(1, "/tap1", TAP)).await;
+    send(&mut c, &body(1, FL_BODY_LAST, 0, b"x")).await;
+    wait_for("tap in handle", || has(&entered, "/tap1")).await;
+
+    send(&mut c, &resp_notify(3, "/tap3", TAP)).await;
+    send(&mut c, &body(3, 0, 0, b"a")).await;
+    send(&mut c, &body(3, FL_BODY_LAST, 1, b"b")).await;
+    send(&mut c, &resp_notify(5, "/tap5", FL_NOTIFY_ASYNC)).await;
+    let mut fs = read_verdicts(&mut c, &[3, 5]).await;
+    assert_eq!(stats.taps_skipped(), 2);
+
+    // request inspection is unaffected
+    send(&mut c, &req_notify(7, "/req7", 0)).await;
+    fs.extend(read_through(&mut c, FT_VERDICT, 7).await);
+
+    gate.close();
+    fs.extend(read_through(&mut c, FT_VERDICT, 1).await);
+    // the tap slot came back with tap 1's verdict
+    send(&mut c, &resp_notify(9, "/tap9", TAP)).await;
+    send(&mut c, &body(9, FL_BODY_LAST, 0, b"y")).await;
+    fs.extend(read_through(&mut c, FT_VERDICT, 9).await);
+    fs.extend(settle(&mut c).await);
+
+    assert_eq!(verdict_sids(&fs), vec![3, 5, 7, 1, 9]);
+    assert!(is_plain_allow(verdict_for(&fs, 3)) && is_plain_allow(verdict_for(&fs, 5)));
+    assert_eq!(
+        reason(verdict_for(&fs, 9)),
+        Some(Value::Str("/tap9".into()))
+    );
+    assert!(!has(&entered, "/tap3") && !has(&entered, "/tap5"));
+    assert_eq!(stats.taps_skipped(), 2);
+}
+
+/// Over budget, a new sink tap is refused (and counted); open sinks are
+/// never evicted to make room.
+#[tokio::test]
+async fn over_budget_sink_tap_is_refused_without_eviction() {
+    let (h, log) = sinker(None);
+    let (mut c, stats) = spawn_server(server_with(h, 256, Some(2)));
+    handshake(&mut c).await;
+
+    for sid in [1u64, 3, 5] {
+        send(&mut c, &tap(sid)).await;
+    }
+    for sid in [1u64, 3, 5] {
+        send(
+            &mut c,
+            &body(sid, FL_BODY_LAST, 0, format!("b{sid}").as_bytes()),
+        )
+        .await;
+    }
+    let fs = settle(&mut c).await;
+    assert_eq!(verdict_sids(&fs), vec![5], "the refused tap's allow");
+    assert_eq!(stats.taps_skipped(), 1);
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec![
+            Ev::Open("/1".into()),
+            Ev::Open("/3".into()),
+            Ev::Chunk(b"b1".to_vec()),
+            Ev::Finish(false),
+            Ev::Drop,
+            Ev::Chunk(b"b3".to_vec()),
+            Ev::Finish(false),
+            Ev::Drop
+        ]
+    );
+
+    // both sinks ended: the budget is free again
+    send(&mut c, &tap(7)).await;
+    send(&mut c, &body(7, FL_BODY_LAST, 0, b"b7")).await;
+    settle(&mut c).await;
+    let log = log.lock().unwrap();
+    assert!(log.contains(&Ev::Open("/7".into())));
+    assert!(log.contains(&Ev::Chunk(b"b7".to_vec())));
+    assert_eq!(stats.taps_skipped(), 1);
+}
+
+/// An open sink tap holds only its tap slot: with one request slot,
+/// request NOTIFYs are answered while the sink is still open.
+#[tokio::test]
+async fn open_sink_tap_leaves_the_request_slot_free() {
+    let (h, log) = sinker(None);
+    let (mut c, stats) = spawn_server(server_with(h, 1, Some(2)));
+    handshake(&mut c).await;
+
+    send(&mut c, &tap(1)).await;
+    send(&mut c, &body(1, 0, 0, b"a")).await;
+    send(&mut c, &req_notify(3, "/req3", 0)).await;
+    send(&mut c, &req_notify(5, "/req5", FL_NOTIFY_HAS_BODY)).await;
+    send(&mut c, &body(5, FL_BODY_LAST, 0, b"x")).await;
+    let mut sids = verdict_sids(&read_verdicts(&mut c, &[3, 5]).await);
+    sids.sort_unstable();
+    assert_eq!(sids, vec![3, 5]);
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec![Ev::Open("/1".into()), Ev::Chunk(b"a".to_vec())],
+        "the sink is still open"
+    );
+
+    send(&mut c, &body(1, FL_BODY_LAST, 1, b"b")).await;
+    let fs = settle(&mut c).await;
+    assert_eq!(verdict_sids(&fs), Vec::<u64>::new());
+    assert!(log.lock().unwrap().contains(&Ev::Finish(false)));
+    assert_eq!(stats.taps_skipped(), 0);
+}
+
+/// A sink tap gives its slot back at ABORT, at Stop and at LAST.
+#[tokio::test]
+async fn sink_tap_slot_is_released_at_abort_stop_and_last() {
+    let (h, log) = sinker(Some(b"stop"));
+    let (mut c, stats) = spawn_server(server_with(h, 256, Some(1)));
+    handshake(&mut c).await;
+
+    send(&mut c, &tap(1)).await;
+    send(&mut c, &abort(1)).await;
+    send(&mut c, &tap(3)).await;
+    send(&mut c, &body(3, 0, 0, b"stop")).await;
+    send(&mut c, &tap(5)).await;
+    send(&mut c, &body(5, FL_BODY_LAST, 0, b"x")).await;
+    send(&mut c, &tap(7)).await;
+    let fs = settle(&mut c).await;
+    // only the Stop before LAST is answered
+    assert_eq!(verdict_sids(&fs), vec![3]);
+    let opened: Vec<String> = log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|e| match e {
+            Ev::Open(u) => Some(u.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(opened, vec!["/1", "/3", "/5", "/7"]);
+    assert_eq!(stats.taps_skipped(), 0);
+}
+
+// ---------- compatibility: no sink, behaviour as before ----------
+
+/// Echoes what `handle` saw; records the uris it was called for.
+struct Seen {
+    calls: Entered,
+}
+
+#[async_trait]
+impl AgentHandler for Seen {
+    async fn handle(&self, req: &Request) -> Verdict {
+        let uri = req.get("uri").unwrap_or("").to_string();
+        self.calls.lock().unwrap().push(uri.clone());
+        assert_ne!(uri, "/panic", "handler panics");
+        let mut v = Verdict::allow();
+        v.reason = Some(format!(
+            "{}|{uri}|{}|{}|{}",
+            req.msg,
+            String::from_utf8_lossy(&req.body),
+            req.body_truncated,
+            req.async_mode
+        ));
+        v
+    }
+}
+
+fn reason_str(f: &Frame) -> String {
+    match reason(f) {
+        Some(Value::Str(s)) => s,
+        r => panic!("reason {r:?}"),
+    }
+}
+
+#[tokio::test]
+async fn buffered_request_body_is_unchanged() {
+    let calls: Entered = Default::default();
+    let mut c = spawn_conn(Seen {
+        calls: calls.clone(),
+    });
+    handshake(&mut c).await;
+
+    send(&mut c, &req_notify(1, "/a", FL_NOTIFY_HAS_BODY)).await;
+    send(&mut c, &body(1, 0, 0, b"ab")).await;
+    send(&mut c, &body(1, 0, 1, b"")).await;
+    send(&mut c, &body(1, FL_BODY_LAST | FL_BODY_TRUNCATED, 2, b"cd")).await;
+    let fs = read_through(&mut c, FT_VERDICT, 1).await;
+    let f = verdict_for(&fs, 1);
+    assert_eq!(reason_str(f), "http-request|/a|abcd|true|false");
+
+    send(&mut c, &req_notify(3, "/b", FL_NOTIFY_HAS_BODY)).await;
+    send(&mut c, &body(3, FL_BODY_LAST, 0, b"x")).await;
+    let fs = read_through(&mut c, FT_VERDICT, 3).await;
+    let f = verdict_for(&fs, 3);
+    assert_eq!(reason_str(f), "http-request|/b|x|false|false");
+}
+
+#[tokio::test]
+async fn buffered_response_tap_is_unchanged() {
+    // a handler without a sink: the tap's body is buffered and `handle`
+    // runs at LAST, its verdict written as before; ABORT means no call
+    let calls: Entered = Default::default();
+    let (mut c, stats) = spawn_server(server_with(
+        Seen {
+            calls: calls.clone(),
+        },
+        256,
+        Some(1),
+    ));
+    handshake(&mut c).await;
+
+    send(&mut c, &resp_notify(1, "/t1", TAP)).await;
+    send(&mut c, &body(1, 0, 0, b"ab")).await;
+    send(&mut c, &body(1, FL_BODY_LAST | FL_BODY_TRUNCATED, 1, b"cd")).await;
+    let fs = read_through(&mut c, FT_VERDICT, 1).await;
+    assert_eq!(
+        reason_str(verdict_for(&fs, 1)),
+        "http-response|/t1|abcd|true|true"
+    );
+
+    send(&mut c, &resp_notify(3, "/t3", TAP)).await;
+    send(&mut c, &body(3, FL_BODY_LAST, 0, b"x")).await;
+    let fs = read_through(&mut c, FT_VERDICT, 3).await;
+    assert_eq!(
+        reason_str(verdict_for(&fs, 3)),
+        "http-response|/t3|x|false|true"
+    );
+
+    send(&mut c, &resp_notify(5, "/t5", TAP)).await;
+    send(&mut c, &body(5, 0, 0, b"ab")).await;
+    send(&mut c, &abort(5)).await;
+    // a stray LAST after the ABORT reaches nothing
+    send(&mut c, &body(5, FL_BODY_LAST, 1, b"late")).await;
+    // a body-less tap afterwards: it finds the one slot free, and its
+    // verdict anchors "nothing for 5"
+    send(&mut c, &resp_notify(7, "/t7", FL_NOTIFY_ASYNC)).await;
+    let mut fs = read_through(&mut c, FT_VERDICT, 7).await;
+    fs.extend(settle(&mut c).await);
+    assert_eq!(verdict_sids(&fs), vec![7]);
+    assert_eq!(
+        reason_str(verdict_for(&fs, 7)),
+        "http-response|/t7||false|true"
+    );
+    assert_eq!(*calls.lock().unwrap(), vec!["/t1", "/t3", "/t7"]);
+    assert_eq!(stats.taps_skipped(), 0);
+}
+
+// ---------- tap slots: freed on time, never lost ----------
+
+/// ABORT frees a buffered tap's slot in the same read pass: a tap that
+/// follows the ABORT in one write is not skipped.
+#[tokio::test]
+async fn buffered_tap_abort_frees_its_slot_at_once() {
+    let calls: Entered = Default::default();
+    let (mut c, stats) = spawn_server(server_with(
+        Seen {
+            calls: calls.clone(),
+        },
+        256,
+        Some(1),
+    ));
+    handshake(&mut c).await;
+
+    send(&mut c, &resp_notify(1, "/old", TAP)).await;
+    send(&mut c, &body(1, 0, 0, b"a")).await;
+    settle(&mut c).await;
+    let mut w = abort(1).marshal();
+    w.extend(resp_notify(3, "/new", TAP).marshal());
+    w.extend(body(3, FL_BODY_LAST, 0, b"x").marshal());
+    c.write_all(&w).await.unwrap();
+    let fs = read_through(&mut c, FT_VERDICT, 3).await;
+    assert_eq!(
+        reason_str(verdict_for(&fs, 3)),
+        "http-response|/new|x|false|true"
+    );
+    assert_eq!(stats.taps_skipped(), 0);
+    assert_eq!(*calls.lock().unwrap(), vec!["/new"]);
+}
+
+/// A tap with no slot free gets the plain allow (pre-encoded payload),
+/// which stops the engine's copy; its BODY frames reach nothing.
+#[tokio::test]
+async fn skipped_tap_gets_a_plain_allow() {
+    let (h, log) = sinker(None);
+    let (mut c, stats) = spawn_server(server_with(h, 256, Some(1)));
+    handshake(&mut c).await;
+
+    send(&mut c, &resp_notify(1, "/1", TAP)).await;
+    send(&mut c, &resp_notify(3, "/3", TAP)).await;
+    send(&mut c, &body(3, FL_BODY_LAST, 0, b"skipped")).await;
+    send(&mut c, &resp_notify(5, "/5", FL_NOTIFY_ASYNC)).await;
+    let fs = settle(&mut c).await;
+    assert_eq!(verdict_sids(&fs), vec![3, 5]);
+    assert!(is_plain_allow(verdict_for(&fs, 3)));
+    assert!(is_plain_allow(verdict_for(&fs, 5)));
+    assert_eq!(stats.taps_skipped(), 2);
+    assert_eq!(*log.lock().unwrap(), vec![Ev::Open("/1".into())]);
+}
+
+/// A repeated NOTIFY on a buffered stream replaces it: the new stream
+/// gets its body and its verdict, the old one nothing.
+#[tokio::test]
+async fn repeated_buffered_notify_keeps_the_new_stream() {
+    let calls: Entered = Default::default();
+    let mut c = spawn_conn(Seen {
+        calls: calls.clone(),
+    });
+    handshake(&mut c).await;
+
+    send(&mut c, &req_notify(1, "/old", FL_NOTIFY_HAS_BODY)).await;
+    send(&mut c, &req_notify(1, "/new", FL_NOTIFY_HAS_BODY)).await;
+    // let the replaced stream's task see that it was replaced
+    settle(&mut c).await;
+    send(&mut c, &body(1, FL_BODY_LAST, 0, b"x")).await;
+    let fs = read_through(&mut c, FT_VERDICT, 1).await;
+    assert_eq!(
+        reason_str(verdict_for(&fs, 1)),
+        "http-request|/new|x|false|false"
+    );
+    assert_eq!(*calls.lock().unwrap(), vec!["/new"]);
+}
+
+/// A repeated tap NOTIFY at a budget of one takes the slot the stream it
+/// replaces held: it is not skipped.
+#[tokio::test]
+async fn repeated_buffered_tap_notify_is_not_skipped() {
+    let calls: Entered = Default::default();
+    let (mut c, stats) = spawn_server(server_with(
+        Seen {
+            calls: calls.clone(),
+        },
+        256,
+        Some(1),
+    ));
+    handshake(&mut c).await;
+
+    send(&mut c, &resp_notify(1, "/old", TAP)).await;
+    settle(&mut c).await;
+    send(&mut c, &resp_notify(1, "/new", TAP)).await;
+    send(&mut c, &body(1, FL_BODY_LAST, 0, b"x")).await;
+    let fs = read_through(&mut c, FT_VERDICT, 1).await;
+    assert_eq!(
+        reason_str(verdict_for(&fs, 1)),
+        "http-response|/new|x|false|true"
+    );
+    assert_eq!(stats.taps_skipped(), 0);
+}
+
+/// An early verdict on a tap frees its slot: the next tap is handled,
+/// not skipped, and BODY frames after the verdict are ignored.
+#[tokio::test]
+async fn early_verdict_on_a_tap_frees_its_slot() {
+    let (mut c, stats) = spawn_server(server_with(Early, 256, Some(1)));
+    handshake(&mut c).await;
+
+    for sid in [1u64, 3] {
+        send(&mut c, &resp_notify(sid, "/t", TAP)).await;
+        let fs = read_through(&mut c, FT_VERDICT, sid).await;
+        assert_eq!(
+            reason(verdict_for(&fs, sid)),
+            Some(Value::Str("early".into()))
+        );
+        send(&mut c, &body(sid, FL_BODY_LAST, 0, b"late")).await;
+    }
+    let fs = settle(&mut c).await;
+    assert_eq!(verdict_sids(&fs), Vec::<u64>::new());
+    assert_eq!(stats.taps_skipped(), 0);
+}
+
+/// The engine ends a tap with an empty BODY `LAST|TRUNCATED`: the sink
+/// finishes truncated, gets no verdict, and frees its slot.
+#[tokio::test]
+async fn empty_last_truncated_finishes_a_sink() {
+    let (h, log) = sinker(None);
+    let (mut c, stats) = spawn_server(server_with(h, 256, Some(1)));
+    handshake(&mut c).await;
+
+    send(&mut c, &resp_notify(1, "/1", TAP)).await;
+    send(&mut c, &body(1, 0, 0, b"ab")).await;
+    send(&mut c, &body(1, FL_BODY_LAST | FL_BODY_TRUNCATED, 1, b"")).await;
+    send(&mut c, &resp_notify(3, "/3", TAP)).await;
+    let fs = settle(&mut c).await;
+    assert_eq!(verdict_sids(&fs), Vec::<u64>::new());
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec![
+            Ev::Open("/1".into()),
+            Ev::Chunk(b"ab".to_vec()),
+            Ev::Finish(true),
+            Ev::Drop,
+            Ev::Open("/3".into())
+        ]
+    );
+    assert_eq!(stats.taps_skipped(), 0);
+}
+
+/// `max_tap_streams: None` gives taps twice `max_streams` slots.
+#[tokio::test]
+async fn default_tap_budget_is_twice_max_streams() {
+    let (h, log) = sinker(None);
+    let (mut c, stats) = spawn_server(server_with(h, 1, None));
+    handshake(&mut c).await;
+
+    for sid in [1u64, 3, 5] {
+        send(&mut c, &resp_notify(sid, &format!("/{sid}"), TAP)).await;
+    }
+    let fs = settle(&mut c).await;
+    assert_eq!(verdict_sids(&fs), vec![5]);
+    assert_eq!(stats.taps_skipped(), 1);
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec![Ev::Open("/1".into()), Ev::Open("/3".into())]
+    );
+}
+
+/// `max_tap_streams: Some(0)` means one slot, as `max_streams` 0 does.
+#[tokio::test]
+async fn zero_tap_budget_means_one_slot() {
+    let (h, log) = sinker(None);
+    let (mut c, stats) = spawn_server(server_with(h, 256, Some(0)));
+    handshake(&mut c).await;
+
+    send(&mut c, &resp_notify(1, "/1", TAP)).await;
+    send(&mut c, &resp_notify(3, "/3", TAP)).await;
+    settle(&mut c).await;
+    assert_eq!(stats.taps_skipped(), 1);
+    assert_eq!(*log.lock().unwrap(), vec![Ev::Open("/1".into())]);
+}
+
+/// A malformed tap NOTIFY gives back the slot it took.
+#[tokio::test]
+async fn malformed_tap_notify_frees_its_slot() {
+    let (h, log) = sinker(None);
+    let (mut c, stats) = spawn_server(server_with(h, 256, Some(1)));
+    handshake(&mut c).await;
+
+    let mut bad = notify_payload("http-response", &[]);
+    bad.extend_from_slice(&[1, b'k', 0x7f]); // unknown value type
+    send(&mut c, &Frame::new(FT_NOTIFY, TAP, 1, 0, bad)).await;
+    send(&mut c, &body(1, FL_BODY_LAST, 0, b"x")).await;
+    send(&mut c, &resp_notify(3, "/3", TAP)).await;
+    send(&mut c, &body(3, FL_BODY_LAST, 0, b"y")).await;
+    let fs = settle(&mut c).await;
+    assert_eq!(verdict_sids(&fs), Vec::<u64>::new());
+    assert_eq!(stats.taps_skipped(), 0);
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec![
+            Ev::Open("/3".into()),
+            Ev::Chunk(b"y".to_vec()),
+            Ev::Finish(false),
+            Ev::Drop
+        ]
+    );
+}
+
+/// A tap whose handler panics frees its slot.
+#[tokio::test]
+async fn handler_panic_frees_the_tap_slot() {
+    let calls: Entered = Default::default();
+    let (mut c, stats) = spawn_server(server_with(
+        Seen {
+            calls: calls.clone(),
+        },
+        256,
+        Some(1),
+    ));
+    handshake(&mut c).await;
+
+    send(&mut c, &resp_notify(1, "/panic", TAP)).await;
+    send(&mut c, &body(1, FL_BODY_LAST, 0, b"x")).await;
+    wait_for("the panicking handler", || {
+        calls.lock().unwrap().contains(&"/panic".to_string())
+    })
+    .await;
+    send(&mut c, &resp_notify(3, "/t3", TAP)).await;
+    send(&mut c, &body(3, FL_BODY_LAST, 0, b"y")).await;
+    let fs = read_through(&mut c, FT_VERDICT, 3).await;
+    assert_eq!(verdict_sids(&fs), vec![3]);
+    assert_eq!(
+        reason_str(verdict_for(&fs, 3)),
+        "http-response|/t3|y|false|true"
+    );
+    assert_eq!(stats.taps_skipped(), 0);
+}
+
+/// The tap budget is per connection; the counter sums over them.
+#[tokio::test]
+async fn tap_budget_is_per_conn_and_stats_sum_over_conns() {
+    let (h, log) = sinker(None);
+    let srv = server_with(h, 256, Some(1));
+    let stats = srv.stats();
+    let cfg = srv.conn_cfg();
+    let handler = Arc::new(srv.handler);
+    let mut cs = Vec::new();
+    for _ in 0..2 {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(conn(Box::new(server), handler.clone(), cfg.clone()));
+        cs.push(client);
+    }
+    for (i, c) in cs.iter_mut().enumerate() {
+        handshake(c).await;
+        send(c, &resp_notify(1, &format!("/c{i}"), TAP)).await;
+        send(c, &resp_notify(3, "/over", TAP)).await;
+        settle(c).await;
+    }
+    assert_eq!(stats.taps_skipped(), 2);
+    let log = log.lock().unwrap();
+    assert!(log.contains(&Ev::Open("/c0".into())) && log.contains(&Ev::Open("/c1".into())));
+    assert!(!log.contains(&Ev::Open("/over".into())));
+}
+
+// ---------- a panicking sink ends only its own stream ----------
+
+/// A sink whose `chunk` panics is dropped: its stream gets the allow a
+/// Stop would, its slot is free, and the conn serves other streams.
+#[tokio::test]
+async fn sink_chunk_panic_ends_only_its_stream() {
+    let (h, log) = sinker(None);
+    let (mut c, stats) = spawn_server(server_with(h, 256, Some(1)));
+    handshake(&mut c).await;
+
+    send(&mut c, &resp_notify(1, "/1", TAP)).await;
+    send(&mut c, &body(1, 0, 0, b"panic")).await;
+    send(&mut c, &req_notify(3, "/req3", 0)).await;
+    let fs = read_verdicts(&mut c, &[1, 3]).await;
+    assert!(is_plain_allow(verdict_for(&fs, 1)));
+    send(&mut c, &body(1, FL_BODY_LAST, 1, b"late")).await;
+    send(&mut c, &resp_notify(5, "/5", TAP)).await;
+    send(&mut c, &body(5, FL_BODY_LAST, 0, b"x")).await;
+    let fs = settle(&mut c).await;
+    assert_eq!(verdict_sids(&fs), Vec::<u64>::new());
+    assert_eq!(stats.taps_skipped(), 0);
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec![
+            Ev::Open("/1".into()),
+            Ev::Chunk(b"panic".to_vec()),
+            Ev::Drop,
+            Ev::Open("/5".into()),
+            Ev::Chunk(b"x".to_vec()),
+            Ev::Finish(false),
+            Ev::Drop
+        ]
+    );
+}
+
+/// A `body_sink` that panics: the tap is answered allow and dropped, its
+/// slot is free, and the conn serves other streams.
+#[tokio::test]
+async fn body_sink_panic_ends_only_its_stream() {
+    let (h, log) = sinker(None);
+    let (mut c, stats) = spawn_server(server_with(h, 256, Some(1)));
+    handshake(&mut c).await;
+
+    send(&mut c, &resp_notify(1, "/boom", TAP)).await;
+    send(&mut c, &body(1, FL_BODY_LAST, 0, b"x")).await;
+    send(&mut c, &req_notify(3, "/req3", 0)).await;
+    let fs = read_verdicts(&mut c, &[1, 3]).await;
+    assert!(is_plain_allow(verdict_for(&fs, 1)));
+    send(&mut c, &resp_notify(5, "/5", TAP)).await;
+    let fs = settle(&mut c).await;
+    assert_eq!(verdict_sids(&fs), Vec::<u64>::new());
+    assert_eq!(stats.taps_skipped(), 0);
+    assert_eq!(*log.lock().unwrap(), vec![Ev::Open("/5".into())]);
+}
+
+/// A sink whose `finish` panics at LAST: no verdict (none is due), the
+/// slot is free, and the conn serves other streams.
+#[tokio::test]
+async fn sink_finish_panic_ends_only_its_stream() {
+    let (h, log) = sinker(None);
+    let (mut c, stats) = spawn_server(server_with(h, 256, Some(1)));
+    handshake(&mut c).await;
+
+    send(&mut c, &resp_notify(1, "/1", TAP)).await;
+    send(&mut c, &body(1, FL_BODY_LAST, 0, b"panic-finish")).await;
+    send(&mut c, &req_notify(3, "/req3", 0)).await;
+    let fs = read_verdicts(&mut c, &[3]).await;
+    assert_eq!(verdict_sids(&fs), vec![3]);
+    send(&mut c, &resp_notify(5, "/5", TAP)).await;
+    let fs = settle(&mut c).await;
+    assert_eq!(verdict_sids(&fs), Vec::<u64>::new());
+    assert_eq!(stats.taps_skipped(), 0);
+    let log = log.lock().unwrap();
+    assert!(log.contains(&Ev::Finish(false)), "{log:?}");
+    assert_eq!(log.last(), Some(&Ev::Open("/5".into())));
+}
+
+// ---------- request slots ----------
+
+/// Request streams wait for a `max_streams` slot: with one slot, a
+/// second request is answered only once the first handler returns.
+#[tokio::test]
+async fn request_streams_wait_for_a_request_slot() {
+    let gate = Arc::new(Notify::new());
+    let (mut c, _stats) = spawn_server(server_with(Gated { gate: gate.clone() }, 1, None));
+    handshake(&mut c).await;
+
+    send(&mut c, &req_notify(1, "/slow", 0)).await;
+    send(&mut c, &req_notify(3, "/fast", FL_NOTIFY_HAS_BODY)).await;
+    send(&mut c, &body(3, FL_BODY_LAST, 0, b"x")).await;
+    let fs = settle(&mut c).await;
+    assert_eq!(
+        verdict_sids(&fs),
+        Vec::<u64>::new(),
+        "sid 3 ran without a slot"
+    );
+    gate.notify_waiters();
+    let fs = read_verdicts(&mut c, &[1, 3]).await;
+    assert_eq!(verdict_sids(&fs), vec![1, 3]);
+}
+
+/// `early_verdict` for "/old" waits on a gate and answers; any other
+/// stream gets `handle` at LAST.
+struct LateEarly {
+    gate: Arc<Semaphore>,
+}
+
+#[async_trait]
+impl AgentHandler for LateEarly {
+    async fn handle(&self, req: &Request) -> Verdict {
+        let mut v = Verdict::allow();
+        v.reason = Some(format!(
+            "{}|{}",
+            req.get("uri").unwrap_or(""),
+            String::from_utf8_lossy(&req.body)
+        ));
+        v
+    }
+
+    async fn early_verdict(&self, req: &Request) -> Option<Verdict> {
+        if req.get("uri") != Some("/old") {
+            return None;
+        }
+        // closed gate: acquire fails at once
+        let _ = self.gate.acquire().await;
+        let mut v = Verdict::allow();
+        v.reason = Some("early".into());
+        Some(v)
+    }
+}
+
+/// A replaced stream's late early verdict leaves the stream that
+/// replaced it on the sid alone: it still gets its body and `handle`.
+#[tokio::test]
+async fn late_early_verdict_leaves_the_replacing_stream() {
+    let gate = Arc::new(Semaphore::new(0));
+    let mut c = spawn_conn(LateEarly { gate: gate.clone() });
+    handshake(&mut c).await;
+
+    send(&mut c, &req_notify(1, "/old", FL_NOTIFY_HAS_BODY)).await;
+    settle(&mut c).await;
+    send(&mut c, &req_notify(1, "/new", FL_NOTIFY_HAS_BODY)).await;
+    settle(&mut c).await;
+    gate.close();
+    let fs = read_through(&mut c, FT_VERDICT, 1).await;
+    assert_eq!(
+        reason(verdict_for(&fs, 1)),
+        Some(Value::Str("early".into()))
+    );
+    send(&mut c, &body(1, FL_BODY_LAST, 0, b"x")).await;
+    let fs = read_through(&mut c, FT_VERDICT, 1).await;
+    assert_eq!(
+        reason(verdict_for(&fs, 1)),
+        Some(Value::Str("/new|x".into()))
+    );
+}
+
+// ---------- a tap inside early_verdict holds its slot ----------
+
+/// `early_verdict` records "in:{uri}" and panics for a uri starting
+/// "/panic"; for a uri starting "/park" it waits on a gate, records
+/// "out:{uri}", and answers "early" when the uri ends "/stop" (None
+/// otherwise). `handle` answers "{uri}|{body}".
+struct ParkedEarly {
+    gate: Arc<Semaphore>,
+    entered: Entered,
+}
+
+#[async_trait]
+impl AgentHandler for ParkedEarly {
+    async fn handle(&self, req: &Request) -> Verdict {
+        let mut v = Verdict::allow();
+        v.reason = Some(format!(
+            "{}|{}",
+            req.get("uri").unwrap_or(""),
+            String::from_utf8_lossy(&req.body)
+        ));
+        v
+    }
+
+    async fn early_verdict(&self, req: &Request) -> Option<Verdict> {
+        let uri = req.get("uri").unwrap_or("").to_string();
+        self.entered.lock().unwrap().push(format!("in:{uri}"));
+        assert!(!uri.starts_with("/panic"), "early_verdict panics");
+        if !uri.starts_with("/park") {
+            return None;
+        }
+        // closed gate: acquire fails at once
+        let _ = self.gate.acquire().await;
+        self.entered.lock().unwrap().push(format!("out:{uri}"));
+        if !uri.ends_with("/stop") {
+            return None;
+        }
+        let mut v = Verdict::allow();
+        v.reason = Some("early".into());
+        Some(v)
+    }
+}
+
+/// A [`ParkedEarly`] conn with a tap budget of one: the client end, the
+/// gate, the calls and the counters.
+async fn parked_early() -> (DuplexStream, Arc<Semaphore>, Entered, Arc<ServerStats>) {
+    let gate = Arc::new(Semaphore::new(0));
+    let entered: Entered = Default::default();
+    let h = ParkedEarly {
+        gate: gate.clone(),
+        entered: entered.clone(),
+    };
+    let (mut c, stats) = spawn_server(server_with(h, 256, Some(1)));
+    handshake(&mut c).await;
+    (c, gate, entered, stats)
+}
+
+/// An `early_verdict` that panics before LAST takes its stream's body
+/// buffer with it: the read loop holds nothing more for that sid, so a
+/// tap's buffer never outlives the slot that bounded it. Request
+/// streams go the same way.
+#[tokio::test]
+async fn early_verdict_panic_drops_the_body_buffer() {
+    let gate = Arc::new(Semaphore::new(0));
+    let entered: Entered = Default::default();
+    let srv = server_with(
+        ParkedEarly {
+            gate,
+            entered: entered.clone(),
+        },
+        256,
+        Some(1),
+    );
+    let stats = srv.stats();
+    let cfg = srv.conn_cfg();
+    let streams = Streams::default();
+    let (mut c, server) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(conn_with_streams(
+        Box::new(server),
+        Arc::new(srv.handler),
+        cfg,
+        streams.clone(),
+        Arc::new(Semaphore::new(1)),
+    ));
+    handshake(&mut c).await;
+
+    send(&mut c, &resp_notify(1, "/panic", TAP)).await;
+    send(&mut c, &req_notify(5, "/panic-req", FL_NOTIFY_HAS_BODY)).await;
+    wait_for("both early_verdict calls", || {
+        has(&entered, "in:/panic") && has(&entered, "in:/panic-req")
+    })
+    .await;
+    // the panicking tap's slot is free: the next tap is admitted
+    send(&mut c, &resp_notify(3, "/t3", TAP)).await;
+    send(&mut c, &body(3, FL_BODY_LAST, 0, b"y")).await;
+    let fs = read_through(&mut c, FT_VERDICT, 3).await;
+    assert_eq!(reason_str(verdict_for(&fs, 3)), "/t3|y");
+    assert_eq!(stats.taps_skipped(), 0);
+    // and nothing buffers the ended streams' bodies
+    send(&mut c, &body(1, 0, 0, b"more")).await;
+    send(&mut c, &body(5, 0, 0, b"more")).await;
+    let fs = settle(&mut c).await;
+    assert_eq!(verdict_sids(&fs), Vec::<u64>::new());
+    let map = streams.lock().unwrap();
+    assert!(!map.contains_key(&1), "the panicked tap still buffers");
+    assert!(!map.contains_key(&5), "the panicked request still buffers");
+}
+
+/// ABORT during a tap's `early_verdict` does not free its slot while
+/// the call runs: the budget bounds handler calls. The slot is free
+/// once the call returns.
+#[tokio::test]
+async fn abort_during_early_verdict_keeps_the_slot_until_it_returns() {
+    let (mut c, gate, entered, stats) = parked_early().await;
+
+    send(&mut c, &resp_notify(1, "/park", TAP)).await;
+    wait_for("early_verdict entered", || has(&entered, "in:/park")).await;
+    send(&mut c, &abort(1)).await;
+    send(&mut c, &resp_notify(3, "/3", TAP)).await;
+    let fs = settle(&mut c).await;
+    assert_eq!(verdict_sids(&fs), vec![3]);
+    assert!(is_plain_allow(verdict_for(&fs, 3)));
+    assert_eq!(stats.taps_skipped(), 1);
+    assert!(!has(&entered, "in:/3"), "two calls at a budget of one");
+
+    gate.close();
+    wait_for("early_verdict returned", || has(&entered, "out:/park")).await;
+    send(&mut c, &resp_notify(5, "/5", TAP)).await;
+    send(&mut c, &body(5, FL_BODY_LAST, 0, b"x")).await;
+    let fs = read_through(&mut c, FT_VERDICT, 5).await;
+    assert_eq!(verdict_sids(&fs), vec![5], "a verdict for the aborted tap");
+    assert_eq!(reason(verdict_for(&fs, 5)), Some(Value::Str("/5|x".into())));
+    assert_eq!(stats.taps_skipped(), 1);
+}
+
+/// NOTIFY, ABORT and the next tap in one read pass: the aborted tap's
+/// task has not run, so it never calls `early_verdict`, and its slot is
+/// free at once.
+#[tokio::test]
+async fn abort_before_early_verdict_frees_the_slot_at_once() {
+    let (mut c, _gate, entered, stats) = parked_early().await;
+
+    let mut w = resp_notify(1, "/park", TAP).marshal();
+    w.extend(abort(1).marshal());
+    w.extend(resp_notify(3, "/3", TAP).marshal());
+    w.extend(body(3, FL_BODY_LAST, 0, b"x").marshal());
+    c.write_all(&w).await.unwrap();
+    let fs = read_through(&mut c, FT_VERDICT, 3).await;
+    assert_eq!(reason(verdict_for(&fs, 3)), Some(Value::Str("/3|x".into())));
+    assert_eq!(stats.taps_skipped(), 0);
+    assert!(!has(&entered, "in:/park"), "early_verdict for an ended tap");
+}
+
+/// LAST during a tap's `early_verdict`: the slot stays held through
+/// `handle` (None) or until the early verdict is queued (Some); the
+/// next tap after that verdict is not skipped.
+#[tokio::test]
+async fn last_during_early_verdict_holds_the_slot_to_the_verdict() {
+    for (uri, want) in [("/park", "/park|x"), ("/park/stop", "early")] {
+        let (mut c, gate, entered, stats) = parked_early().await;
+
+        send(&mut c, &resp_notify(1, uri, TAP)).await;
+        wait_for("early_verdict entered", || {
+            has(&entered, &format!("in:{uri}"))
+        })
+        .await;
+        send(&mut c, &body(1, FL_BODY_LAST, 0, b"x")).await;
+        send(&mut c, &resp_notify(3, "/3", TAP)).await;
+        let fs = settle(&mut c).await;
+        assert_eq!(verdict_sids(&fs), vec![3], "{uri}");
+        assert_eq!(stats.taps_skipped(), 1, "{uri}");
+
+        gate.close();
+        let fs = read_through(&mut c, FT_VERDICT, 1).await;
+        assert_eq!(
+            reason(verdict_for(&fs, 1)),
+            Some(Value::Str(want.into())),
+            "{uri}"
+        );
+        send(&mut c, &resp_notify(5, "/5", TAP)).await;
+        send(&mut c, &body(5, FL_BODY_LAST, 0, b"y")).await;
+        let fs = read_through(&mut c, FT_VERDICT, 5).await;
+        assert_eq!(
+            reason(verdict_for(&fs, 5)),
+            Some(Value::Str("/5|y".into())),
+            "{uri}"
+        );
+        assert_eq!(stats.taps_skipped(), 1, "{uri}");
+    }
+}
+
+/// After an `early_verdict` that answers None, a buffered tap holds its
+/// slot again until `handle` returns.
+#[tokio::test]
+async fn buffered_tap_holds_its_slot_after_early_verdict() {
+    let (mut c, _gate, entered, stats) = parked_early().await;
+
+    send(&mut c, &resp_notify(1, "/1", TAP)).await;
+    wait_for("early_verdict entered", || has(&entered, "in:/1")).await;
+    send(&mut c, &resp_notify(3, "/3", TAP)).await;
+    let fs = settle(&mut c).await;
+    assert_eq!(verdict_sids(&fs), vec![3]);
+    assert_eq!(stats.taps_skipped(), 1);
+
+    send(&mut c, &body(1, FL_BODY_LAST, 0, b"x")).await;
+    let fs = read_through(&mut c, FT_VERDICT, 1).await;
+    assert_eq!(reason(verdict_for(&fs, 1)), Some(Value::Str("/1|x".into())));
+    send(&mut c, &resp_notify(5, "/5", TAP)).await;
+    send(&mut c, &body(5, FL_BODY_LAST, 0, b"y")).await;
+    let fs = read_through(&mut c, FT_VERDICT, 5).await;
+    assert_eq!(reason(verdict_for(&fs, 5)), Some(Value::Str("/5|y".into())));
+    assert_eq!(stats.taps_skipped(), 1);
+}
+
+/// An early verdict on a buffered tap ends its stream before its slot
+/// is free: when the verdict arrives the read loop holds no body buffer
+/// for that sid, a BODY frame sent during the call included, later BODY
+/// frames buffer nothing, and the next tap is admitted.
+#[tokio::test]
+async fn early_verdict_drops_the_body_buffer_before_the_slot() {
+    let gate = Arc::new(Semaphore::new(0));
+    let entered: Entered = Default::default();
+    let srv = server_with(
+        ParkedEarly {
+            gate: gate.clone(),
+            entered: entered.clone(),
+        },
+        256,
+        Some(1),
+    );
+    let stats = srv.stats();
+    let cfg = srv.conn_cfg();
+    let streams = Streams::default();
+    let (mut c, server) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(conn_with_streams(
+        Box::new(server),
+        Arc::new(srv.handler),
+        cfg,
+        streams.clone(),
+        Arc::new(Semaphore::new(1)),
+    ));
+    handshake(&mut c).await;
+
+    send(&mut c, &resp_notify(1, "/park/stop", TAP)).await;
+    wait_for("early_verdict entered", || has(&entered, "in:/park/stop")).await;
+    send(&mut c, &body(1, 0, 0, b"during")).await;
+    settle(&mut c).await;
+    assert!(
+        streams.lock().unwrap().contains_key(&1),
+        "the parked tap buffers"
+    );
+
+    gate.close();
+    let fs = read_through(&mut c, FT_VERDICT, 1).await;
+    assert_eq!(
+        reason(verdict_for(&fs, 1)),
+        Some(Value::Str("early".into()))
+    );
+    assert!(
+        !streams.lock().unwrap().contains_key(&1),
+        "the tap's body buffer outlived its verdict"
+    );
+    send(&mut c, &body(1, 0, 1, b"late")).await;
+    send(&mut c, &resp_notify(3, "/3", TAP)).await;
+    send(&mut c, &body(3, FL_BODY_LAST, 0, b"y")).await;
+    let fs = read_through(&mut c, FT_VERDICT, 3).await;
+    assert_eq!(verdict_sids(&fs), vec![3]);
+    assert_eq!(reason(verdict_for(&fs, 3)), Some(Value::Str("/3|y".into())));
+    assert_eq!(stats.taps_skipped(), 0);
+    assert!(
+        !streams.lock().unwrap().contains_key(&1),
+        "a BODY frame after the verdict buffered"
+    );
+}
+
+/// An early verdict on a buffered tap frees its slot only once its
+/// Slot is out of the map. The test holds the map's lock, as the read
+/// loop does on another worker: until it lets go, the slot stays taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn early_verdict_frees_the_tap_slot_after_the_body_buffer() {
+    let gate = Arc::new(Semaphore::new(0));
+    let entered: Entered = Default::default();
+    let srv = server_with(
+        ParkedEarly {
+            gate: gate.clone(),
+            entered: entered.clone(),
+        },
+        256,
+        Some(1),
+    );
+    let cfg = srv.conn_cfg();
+    let streams = Streams::default();
+    let tap_sem = Arc::new(Semaphore::new(1));
+    let (mut c, server) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(conn_with_streams(
+        Box::new(server),
+        Arc::new(srv.handler),
+        cfg,
+        streams.clone(),
+        tap_sem.clone(),
+    ));
+    handshake(&mut c).await;
+    send(&mut c, &resp_notify(1, "/park/stop", TAP)).await;
+    wait_for("early_verdict entered", || has(&entered, "in:/park/stop")).await;
+    assert_eq!(tap_sem.available_permits(), 0);
+
+    // this thread blocks, the conn's tasks run on the workers
+    let freed_with_slot_in_map = {
+        let map = streams.lock().unwrap();
+        gate.close();
+        let t0 = std::time::Instant::now();
+        while !has(&entered, "out:/park/stop") {
+            if t0.elapsed() > Duration::from_secs(2) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let t1 = std::time::Instant::now();
+        let mut freed = false;
+        while !freed && t1.elapsed() < Duration::from_millis(100) {
+            freed = tap_sem.available_permits() == 1;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        freed && map.contains_key(&1)
+    };
+    assert!(
+        has(&entered, "out:/park/stop"),
+        "early_verdict never returned"
+    );
+    assert!(
+        !freed_with_slot_in_map,
+        "the tap slot was freed while its body buffer was in the map"
+    );
+
+    let fs = read_through(&mut c, FT_VERDICT, 1).await;
+    assert_eq!(
+        reason(verdict_for(&fs, 1)),
+        Some(Value::Str("early".into()))
+    );
+    wait_for("the tap slot freed", || tap_sem.available_permits() == 1).await;
+    assert!(!streams.lock().unwrap().contains_key(&1));
 }
 
 struct Waiting {
