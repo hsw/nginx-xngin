@@ -585,6 +585,46 @@ def test_empty_bodies_counted(stack, tmp_path, leak_watch_bin):
         be.close()
 
 
+def _stats_json(s):
+    """the agent's last complete JSON stats line, {} before one"""
+    with open(os.path.join(s.root, "agent0.log")) as f:
+        lines = [x for x in f.read().splitlines(keepends=True)
+                 if x.startswith("{") and x.endswith("\n")]
+    return json.loads(lines[-1]) if lines else {}
+
+
+def test_stats_json(stack, tmp_path, leak_watch_bin):
+    """--stats-json: the stats as one JSON object per line, with the
+    hits of each list entry that hit; no text stats line"""
+    routes = {"/a": _route("text/html", _page(b"SQL syntax error")),
+              "/b": _route("text/html",
+                           _page(b"Traceback (most recent call last)"))}
+    be = Backend(routes)
+    try:
+        s, ev = _start(stack, tmp_path, leak_watch_bin, be, "--pm-file", PM,
+                       extra=("--stats-json",))
+        for u in ("/a", "/b", "/a"):
+            assert raw_get(s.listen_port, "/w" + u, headers=HOST)[0] == 200
+        end = time.time() + 10
+        st = _stats_json(s)
+        while st.get("responses") != 3 and time.time() < end:
+            time.sleep(0.2)
+            st = _stats_json(s)
+        assert st.get("responses") == 3 and st["hits"] == 3, st
+        assert len(_events(ev, 3)) == 3
+        assert st["pattern_hits"] == [
+            {"matched": "SQL syntax error", "hits": 2},
+            {"matched": "Traceback (most recent call last)", "hits": 1}], st
+        for k in ("truncated", "decode_partial", "decode_error",
+                  "unsupported", "sniffed", "events_dropped", "aborted",
+                  "taps_skipped", "write_errors"):
+            assert st[k] == 0, (k, st)
+        assert st["no_encoding"] == 3 and st["ts"] > 0, st
+        assert _stats(s) == {}, "a text stats line too"
+    finally:
+        be.close()
+
+
 def test_tap_max(stack, tmp_path, leak_watch_bin):
     """--tap-max 1: with one tap open on the agent's only conn, a second
     one is skipped (taps_skipped) and never scanned; both clients get

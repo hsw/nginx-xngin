@@ -40,6 +40,7 @@ cargo run --release --example leak_watch -- \
 | `--events PATH\|-` | `-` | event log, appended to (created with mode 0640, less the umask); `-` is stdout |
 | `--max-decoded N` | 65536 | decoded bytes scanned per response |
 | `--stats-interval S` | 60 | seconds between stats lines on stderr; `0`: none |
+| `--stats-json` | off | the stats line as one JSON object, with hits per list entry |
 | `--threads N` | 2 | tokio worker threads |
 | `--tap-max N` | twice the SDK's `Server::max_streams` | tap slots per agent conn (`Server::max_tap_streams`) |
 
@@ -283,6 +284,15 @@ leak_watch: stats responses=N truncated=N decode_partial=N decode_error=N unsupp
 | `aborted` | taps that ended before their last frame: the engine aborted them, the conn was lost, or the agent stopped. Their bodies were not scanned whole and they are not in `responses` |
 | `taps_skipped` | taps the SDK skipped because their conn had no tap slot free: not scanned at all. When it grows, raise `--tap-max` |
 | `write_errors` | failed event writes or flushes; the first is reported on stderr |
+
+With `--stats-json` the line is one JSON object instead (keys sorted),
+with the same counters, `ts` (Unix time) and `pattern_hits`: the hits
+of each list entry that hit since the start, in list order, each named
+as in an event's `matched`:
+
+```json
+{"aborted":0,"decode_error":0,"decode_partial":0,"events_dropped":0,"hits":3,"no_encoding":3,"pattern_hits":[{"hits":2,"matched":"SQL syntax error"},{"hits":1,"matched":"Traceback (most recent call last)"}],"responses":3,"sniffed":0,"taps_skipped":0,"truncated":0,"ts":1764680000.5,"unsupported":0,"write_errors":0}
+```
 
 ## Build
 

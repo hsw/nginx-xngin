@@ -4,7 +4,7 @@
 //!
 //!   leak_watch --listen unix:/run/leak_watch.sock --pm-file phrases.txt \
 //!              [--pm-icase] [--events PATH|-] [--max-decoded N] \
-//!              [--stats-interval S] [--threads N] [--tap-max N]
+//!              [--stats-interval S] [--stats-json] [--threads N] [--tap-max N]
 //!   leak_watch --listen ADDR --re-file regexes.txt [--re-icase] \
 //!              [--re-window N] [...]
 //!
@@ -135,7 +135,7 @@ fn usage() -> ! {
         "usage: leak_watch --listen ADDR (--pm-file FILE [--pm-icase] |\n\
          \x20                 --re-file FILE [--re-icase] [--re-window {}])\n\
          \x20      [--events PATH|-] [--max-decoded {}] [--stats-interval {}]\n\
-         \x20      [--threads {}] [--tap-max N]",
+         \x20      [--stats-json] [--threads {}] [--tap-max N]",
         phrases::RE_WINDOW,
         DEFAULT_MAX_DECODED,
         DEFAULT_STATS_INTERVAL,
@@ -158,13 +158,14 @@ struct Opts {
     events: String,
     max_decoded: usize,
     stats_interval: u64,
+    stats_json: bool,
     threads: usize,
     tap_max: Option<u32>,
 }
 
 fn parse_args(args: &[String]) -> Opts {
     let (mut listen, mut pm_file, mut re_file, mut re_window) = (None, None, None, None);
-    let (mut pm_icase, mut re_icase) = (false, false);
+    let (mut pm_icase, mut re_icase, mut stats_json) = (false, false, false);
     let mut events = "-".to_string();
     let (mut max_decoded, mut stats_interval, mut threads) =
         (DEFAULT_MAX_DECODED, DEFAULT_STATS_INTERVAL, DEFAULT_THREADS);
@@ -175,6 +176,7 @@ fn parse_args(args: &[String]) -> Opts {
         match flag.as_str() {
             "--pm-icase" => pm_icase = true,
             "--re-icase" => re_icase = true,
+            "--stats-json" => stats_json = true,
             "--listen" => listen = Some(val()),
             "--pm-file" => pm_file = Some(val()),
             "--re-file" => re_file = Some(val()),
@@ -216,6 +218,7 @@ fn parse_args(args: &[String]) -> Opts {
         events,
         max_decoded,
         stats_interval,
+        stats_json,
         threads,
         tap_max,
     }
@@ -269,6 +272,7 @@ fn main() {
         }
     });
 
+    let pats = m.patterns().to_vec();
     let watch = Watch::new(m, o.max_decoded, tx);
     // the stats need the counters only: a Watch kept here would keep
     // the event queue open, and the writer could never be joined
@@ -277,16 +281,31 @@ fn main() {
     srv.agent_id = "leak-watch/1.0".into();
     srv.max_tap_streams = o.tap_max;
     let stats = srv.stats();
-    let stats_line = {
-        let (counts, stats) = (counts.clone(), stats.clone());
-        move || {
-            say!(
-                "leak_watch: stats {} taps_skipped={} write_errors={}",
-                counts.counters(),
-                stats.taps_skipped(),
-                WRITE_ERRORS.load(Relaxed)
-            );
+    let stats_json = o.stats_json;
+    let stats_line = move || {
+        let (c, skipped, errors) = (
+            counts.counters(),
+            stats.taps_skipped(),
+            WRITE_ERRORS.load(Relaxed),
+        );
+        if !stats_json {
+            say!("leak_watch: stats {c} taps_skipped={skipped} write_errors={errors}");
+            return;
         }
+        let mut v = c.json();
+        v["ts"] = watch::now().into();
+        v["taps_skipped"] = skipped.into();
+        v["write_errors"] = errors.into();
+        // the entries that hit so far, in list order
+        v["pattern_hits"] = counts
+            .pattern_hits()
+            .iter()
+            .zip(&pats)
+            .filter(|(n, _)| **n > 0)
+            .map(|(n, p)| serde_json::json!({"matched": p, "hits": n}))
+            .collect::<Vec<_>>()
+            .into();
+        say!("{}", watch::json_line(&v));
     };
 
     // a small fixed runtime: the default (a thread per core) mostly

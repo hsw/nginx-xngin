@@ -63,6 +63,24 @@ pub struct Counters {
     pub aborted: u64,
 }
 
+impl Counters {
+    /// The counters as a JSON object, keyed as in the stats line.
+    pub fn json(&self) -> Value {
+        json!({
+            "responses": self.responses,
+            "truncated": self.truncated,
+            "decode_partial": self.decode_partial,
+            "decode_error": self.decode_error,
+            "unsupported": self.unsupported,
+            "no_encoding": self.no_encoding,
+            "sniffed": self.sniffed,
+            "hits": self.hits,
+            "events_dropped": self.events_dropped,
+            "aborted": self.aborted,
+        })
+    }
+}
+
 impl fmt::Display for Counters {
     /// `name=value` pairs, for the stats line.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -97,6 +115,8 @@ struct Atomics {
     hits: AtomicU64,
     events_dropped: AtomicU64,
     aborted: AtomicU64,
+    /// hits per list entry, by index (logged or dropped)
+    pattern_hits: Vec<AtomicU64>,
 }
 
 /// Add one.
@@ -139,6 +159,15 @@ impl CountersHandle {
     pub fn counters(&self) -> Counters {
         self.0.snapshot()
     }
+
+    /// Hits per list entry, by index: `patterns()[i]` had `[i]` hits.
+    pub fn pattern_hits(&self) -> Vec<u64> {
+        self.0
+            .pattern_hits
+            .iter()
+            .map(|h| h.load(Relaxed))
+            .collect()
+    }
 }
 
 struct Inner {
@@ -158,10 +187,13 @@ impl Watch {
     /// queue, one JSON line per hit.
     pub fn new(m: Matcher, max_decoded: usize, events: SyncSender<String>) -> Watch {
         Watch(Arc::new(Inner {
-            m,
             max_decoded,
             events,
-            c: Arc::default(),
+            c: Arc::new(Atomics {
+                pattern_hits: m.patterns().iter().map(|_| AtomicU64::new(0)).collect(),
+                ..Atomics::default()
+            }),
+            m,
         }))
     }
 
@@ -243,7 +275,7 @@ fn lossy(b: Option<&[u8]>) -> Cow<'_, str> {
     String::from_utf8_lossy(b.unwrap_or(b""))
 }
 
-fn now() -> f64 {
+pub fn now() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
@@ -253,7 +285,7 @@ fn now() -> f64 {
 /// One JSON line. serde_json escapes quotes, backslashes and control
 /// characters; U+0085, U+2028 and U+2029 are escaped as well, since
 /// some JSON-lines readers split lines on them.
-fn json_line(v: &Value) -> String {
+pub fn json_line(v: &Value) -> String {
     let s = v.to_string();
     if !s.contains(['\u{85}', '\u{2028}', '\u{2029}']) {
         return s;
@@ -361,6 +393,7 @@ impl Sink {
     fn emit(&self, i: usize, truncated: bool) {
         let w = &self.w;
         inc(&w.c.hits);
+        inc(&w.c.pattern_hits[i]);
         let v = &self.view;
         let mut ev = json!({
             "ts": now(),
