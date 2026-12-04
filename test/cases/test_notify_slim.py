@@ -83,12 +83,15 @@ def test_notify_under_cap_keeps_ja4h_raw(stack):
 
 
 def test_big_client_hello_drops_ch_raw(stack):
-    """a ~20 KiB ClientHello: ch-raw alone exceeds the cap — the NOTIFY
-    goes out slim, with ja4 but without ch-raw"""
-    s = stack(agents_rules=[ALLOW], ssl=True,
+    """a ~10 KiB ClientHello against an 8 KiB max-frame-size: ch-raw
+    alone exceeds the cap — the NOTIFY goes out slim, with ja4 but
+    without ch-raw.  The agent lowers the cap instead of the hello
+    growing past 16 KiB: some TLS libraries refuse a bigger hello"""
+    rules = dict(ALLOW, hello_seq=[{"max_frame": 8192}] * 16)
+    s = stack(agents_rules=[rules], ssl=True,
               srv_extra="xngin_tls_inspect on;").start()
     a = s.agents[0]
-    assert _tls_get(s, "/h", 20000) == 200
+    assert _tls_get(s, "/h", 10000) == 200
     n = _notify_for(a, "/h")
     assert n["ja4"]
     assert n["alpn"] == "http/1.1"
