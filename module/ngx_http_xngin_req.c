@@ -776,7 +776,10 @@ ngx_http_xngin_notify_bound(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
             h = part->elts;
             i = 0;
         }
-        if (h[i].hash == 0) {
+        /* only what emit_headers puts on the wire: an excluded header
+           would size (and charge to the send queue) a pkt far over
+           the encoded frame */
+        if (h[i].hash == 0 || !ngx_http_xngin_hdr_pass(lcf, &h[i].key)) {
             continue;
         }
         bound += h[i].key.len + h[i].value.len + 24;

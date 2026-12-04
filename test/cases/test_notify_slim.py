@@ -151,3 +151,33 @@ def test_async_body_slim_over_cap_sends_no_body(stack):
     assert st["notifies"] == 2                  # /before and /after
     assert st["bodies"] == 0 and st["orphan_bodies"] == 0, st
 
+
+def test_excluded_header_not_charged_to_send_queue(stack):
+    """a header xngin_header_exclude keeps off the wire must not size
+    the NOTIFY's send pkt: a 20 KiB excluded header would charge each
+    queued NOTIFY over 20 KiB against send_queue and shed async steps
+    while a few KiB are queued"""
+    rules = dict(ALLOW, rcvbuf=4096,
+                 rules=[{"match": {"uri_contains": "/stall"},
+                         "verdict": {"action": "allow"},
+                         "behavior": {"stall": True}}])
+    s = stack(agents_rules=[rules], srv_extra=BIG_HDRS,
+              group_extra="send_queue 256k;",
+              loc_extra="xngin_mode async; "
+                        "xngin_header_exclude x-pad;").start()
+    assert s.request("/stall")[0] == 200
+    _notify_for(s.agents[0], "/stall")
+
+    def conn():
+        return s.status()["groups"][0]["agents"][0]["conns"][0]
+
+    for _ in range(200):                 # back the conn's queue up
+        if conn()["out_bytes"] > 0:
+            break
+        assert s.request("/fill", headers={"x-fill": "f" * 12000})[0] \
+            == 200
+    assert conn()["out_bytes"] > 0
+    shed = s.status()["groups"][0]["shed"]
+    for _ in range(20):
+        assert s.request("/pad", headers={"x-pad": "p" * 20000})[0] == 200
+    assert s.status()["groups"][0]["shed"] == shed

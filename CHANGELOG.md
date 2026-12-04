@@ -481,4 +481,7 @@
   `ch-raw`/`quic-tp`/`ja4h-raw` alone exceed the cap. When even the
   slim NOTIFY of an async step with `xngin_body_inspect on` is over
   the cap, the step is shed without streaming the request body as
-  BODY frames on a stream the agent never got a NOTIFY for
+  BODY frames on a stream the agent never got a NOTIFY for. Headers
+  that `xngin_header_include`/`xngin_header_exclude` keep out of the
+  NOTIFY no longer size its send packet, so a large excluded header
+  no longer counts against `send_queue` and sheds async steps
