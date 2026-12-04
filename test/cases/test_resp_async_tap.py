@@ -2141,6 +2141,73 @@ def test_tap_vars_and_key_leave_log_as_off(stack):
         be.close()
 
 
+def test_tap_keeps_request_id(stack):
+    """$request_id is generated once per request: in a location without
+    a request step, the tap's NOTIFY var, the add_header value and the
+    access log carry the same id"""
+    be = Backend({"/rid/a": {"headers": {"Content-Type": "text/html"},
+                             "body": HTML}})
+    try:
+        s = stack(agents_rules=[ALLOW],
+                  main_extra="log_format rid '$uri $request_id';",
+                  loc_blocks=(
+                      "location /rid/ { xngin_response async; "
+                      "xngin_response_group waf; xngin_var rid $request_id; "
+                      "add_header X-Rid $request_id; "
+                      "access_log logs/rid.log rid; "
+                      f"proxy_pass http://127.0.0.1:{be.port}; }}\n")).start()
+        st, hdrs, body, _ = raw_get(s.listen_port, "/rid/a")
+        assert st == 200 and body == HTML
+        rid = hdrs.get("x-rid", "")
+        assert len(rid) == 32 and int(rid, 16) >= 0, hdrs
+        stats, (r,) = _one(s, "/rid/a")
+        assert r["last"] and "vars" in r["keys"], r
+        assert stats["notifies"] == stats["res_notifies"] == 1, stats
+        lr = stats["last_response"]
+        assert lr["uri"] == "/rid/a", lr
+        assert dict(lr["kvs"]["vars"]).get("rid") == rid, (lr, rid)
+        time.sleep(0.3)
+        with open(os.path.join(s.root, "logs", "rid.log")) as f:
+            assert f.read().splitlines() == [f"/rid/a {rid}"]
+    finally:
+        be.close()
+
+
+def test_tap_var_map_leaves_location_captures(stack):
+    """a regex map the tap evaluates (xngin_var) runs a match of its
+    own: the regex location's $1, read later by add_header and logged
+    through that header, stays what xngin_response off gives"""
+    be = Backend({f"/{p}/rx/part": {"headers": {"Content-Type":
+                                                "text/html"},
+                                    "body": HTML} for p in ("o", "a")})
+    loc = ("location ~ ^/{p}/rx/(.+)$ {{ xngin_group waf; "
+           "xngin_response {m}; xngin_var m $rxm; add_header X-Part $1; "
+           "access_log logs/rx.log rx; "
+           "proxy_pass http://127.0.0.1:%d; }}\n" % be.port)
+    try:
+        s = stack(agents_rules=[ALLOW], main_extra=(
+                      "map $uri $rxm { ~^/(.)/(rx)/ $2; default no; }\n"
+                      "log_format rx '$uri $sent_http_x_part';"),
+                  loc_blocks=loc.format(p="o", m="off")
+                  + loc.format(p="a", m="async")
+                  + "location = /status { xngin_status; }\n").start()
+        got = {}
+        for p in ("o", "a"):
+            st, hdrs, body, _ = raw_get(s.listen_port, f"/{p}/rx/part")
+            assert st == 200 and body == HTML
+            got[p] = hdrs.get("x-part")
+        assert got == {"o": "part", "a": "part"}, got
+        stats, (r,) = _one(s, "/a/rx/part")
+        assert r["last"], r
+        assert dict(stats["last_response"]["kvs"]["vars"]).get("m") == "rx"
+        time.sleep(0.3)
+        with open(os.path.join(s.root, "logs", "rx.log")) as f:
+            lines = f.read().splitlines()
+        assert lines == ["/o/rx/part part", "/a/rx/part part"], lines
+    finally:
+        be.close()
+
+
 @pytest.mark.skipif(not HAVE_SLICE, reason="nginx without slice module")
 def test_tap_skips_sliced_responses(stack, tmp_path):
     """slices after the first arrive as subrequests the tap never sees,

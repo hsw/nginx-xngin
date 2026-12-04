@@ -1321,12 +1321,19 @@ static ngx_http_xngin_ctx_t *
 ngx_http_xngin_tap_start(ngx_http_request_t *r,
     ngx_http_xngin_loc_conf_t *lcf)
 {
-    size_t                      vlen;
-    ngx_int_t                   rc;
-    ngx_http_xngin_ctx_t       *ctx, *rctx;
-    ngx_http_xngin_group_t     *g;
-    ngx_http_variable_value_t  *saved;
-    ngx_http_core_main_conf_t  *cmcf;
+    size_t                       vlen, clen;
+    ngx_int_t                    rc, rid;
+    ngx_http_xngin_ctx_t        *ctx, *rctx;
+    ngx_http_xngin_group_t      *g;
+    ngx_http_variable_value_t   *saved, ridv;
+    ngx_http_core_main_conf_t   *cmcf;
+    ngx_http_xngin_main_conf_t  *mmcf;
+#if (NGX_PCRE)
+    int                         *caps;
+    u_char                      *caps_data;
+    ngx_uint_t                   ncaps;
+    unsigned                     caps_realloc;
+#endif
 
     ctx = ngx_http_get_module_ctx(r, ngx_http_xngin_module);
 
@@ -1358,16 +1365,41 @@ ngx_http_xngin_tap_start(ngx_http_request_t *r,
     rctx->body_stream = (r->headers_out.content_length_n != 0);
 
     /* the NOTIFY's xngin_var values and the pick key are evaluated now;
-       nginx caches what it evaluates, and the access log must still
-       read every variable as with xngin_response off */
+       nginx caches what it evaluates and a regex map overwrites the
+       location's captures ($1..), so both are restored after: later
+       header filters and the access log read every variable as with
+       xngin_response off.  Except $request_id: generated once, it
+       stays the id the NOTIFY carries */
     saved = NULL;
     vlen = 0;
+    clen = 0;
+    rid = NGX_ERROR;
+    ngx_memzero(&ridv, sizeof(ngx_http_variable_value_t));
+#if (NGX_PCRE)
+    caps = NULL;
+    caps_data = NULL;
+    ncaps = 0;
+    caps_realloc = 0;
+#endif
 
     if ((lcf->vars && lcf->vars->nelts) || g->balance_cv) {
         cmcf = ngx_http_get_module_main_conf(r, ngx_http_core_module);
+        mmcf = ngx_http_get_module_main_conf(r, ngx_http_xngin_module);
         vlen = cmcf->variables.nelts * sizeof(ngx_http_variable_value_t);
+        rid = mmcf->request_id_index;
 
-        saved = ngx_alloc(vlen, r->connection->log);
+#if (NGX_PCRE)
+        caps = r->captures;
+        caps_data = r->captures_data;
+        ncaps = r->ncaptures;
+        caps_realloc = r->realloc_captures;
+
+        if (caps) {
+            clen = cmcf->ncaptures * sizeof(int);
+        }
+#endif
+
+        saved = ngx_alloc(vlen + clen, r->connection->log);
         if (saved == NULL) {
             ctx->resp_ctx = NULL;
             g->tap_dropped++;
@@ -1375,12 +1407,38 @@ ngx_http_xngin_tap_start(ngx_http_request_t *r,
         }
 
         ngx_memcpy(saved, r->variables, vlen);
+
+#if (NGX_PCRE)
+        if (clen) {
+            ngx_memcpy((u_char *) saved + vlen, caps, clen);
+        }
+#endif
     }
 
     rc = ngx_http_xngin_resp_dispatch(rctx);
 
     if (saved) {
+        if (!saved[rid].valid && r->variables[rid].valid) {
+            ridv = r->variables[rid];
+        }
+
         ngx_memcpy(r->variables, saved, vlen);
+
+        if (ridv.valid) {
+            r->variables[rid] = ridv;
+        }
+
+#if (NGX_PCRE)
+        if (clen) {
+            ngx_memcpy(caps, (u_char *) saved + vlen, clen);
+        }
+
+        r->captures = caps;
+        r->captures_data = caps_data;
+        r->ncaptures = ncaps;
+        r->realloc_captures = caps_realloc;
+#endif
+
         ngx_free(saved);
     }
 

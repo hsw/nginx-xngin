@@ -479,6 +479,8 @@ typedef struct {
     ngx_array_t              *groups;     /* ngx_http_xngin_group_t */
     ngx_shm_zone_t           *cache_zone;
     ngx_shm_zone_t           *ban_zone;
+    ngx_int_t                 request_id_index; /* $request_id: a tap
+                                             keeps it once generated */
     unsigned                  timing:1;   /* a $xngin_*_us var is
                                              configured → measure */
 } ngx_http_xngin_main_conf_t;

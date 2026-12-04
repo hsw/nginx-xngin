@@ -1631,6 +1631,21 @@ ngx_http_xngin_init(ngx_conf_t *cf)
         }
     }
 
+    /* a tap restores the variables it evaluated (tap_start), except
+       $request_id: generated once, it must stay the id the NOTIFY
+       carries */
+    {
+        static ngx_str_t             rid = ngx_string("request_id");
+        ngx_http_xngin_main_conf_t  *mmcf;
+
+        mmcf = ngx_http_conf_get_module_main_conf(cf,
+                                                  ngx_http_xngin_module);
+        mmcf->request_id_index = ngx_http_get_variable_index(cf, &rid);
+        if (mmcf->request_id_index == NGX_ERROR) {
+            return NGX_ERROR;
+        }
+    }
+
     if (ngx_http_xngin_tls_init(cf) != NGX_OK) {
         return NGX_ERROR;
     }
