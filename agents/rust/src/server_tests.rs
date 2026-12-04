@@ -2256,3 +2256,39 @@ async fn unix_listen_binds_an_abstract_address() {
     handshake(&mut c).await;
     srv.abort();
 }
+
+/// Between the probe and the unlink the stale socket is checked again:
+/// only the same socket (dev and inode) is removed, not a file or a new
+/// server's socket put in its place.
+#[test]
+fn stale_socket_is_removed_only_while_unchanged() {
+    let d = listen_dir("recheck");
+    let sock = d.join("sock");
+    let p = sock.to_str().unwrap();
+    let bind = || drop(std::os::unix::net::UnixListener::bind(&sock).unwrap());
+
+    bind();
+    let probed = std::fs::symlink_metadata(&sock).unwrap();
+    still_the_socket(p, &probed).unwrap();
+
+    // a new socket at the path: another inode (the old one is moved
+    // aside, not freed, so its number cannot be reused)
+    std::fs::rename(&sock, d.join("old")).unwrap();
+    bind();
+    let e = still_the_socket(p, &probed).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists, "{e}");
+    assert!(e.to_string().contains(p), "{e}");
+
+    // a regular file at the path
+    let probed = std::fs::symlink_metadata(&sock).unwrap();
+    std::fs::remove_file(&sock).unwrap();
+    std::fs::write(&sock, b"x").unwrap();
+    let e = still_the_socket(p, &probed).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists, "{e}");
+
+    // gone: the lstat error, with the path
+    std::fs::remove_file(&sock).unwrap();
+    let e = still_the_socket(p, &probed).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}");
+    std::fs::remove_dir_all(&d).unwrap();
+}

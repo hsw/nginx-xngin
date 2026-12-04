@@ -411,8 +411,8 @@ async fn remove_stale_socket(path: &str) -> std::io::Result<()> {
     use std::os::unix::fs::FileTypeExt;
 
     let with_path = |e: Error| Error::new(e.kind(), format!("unix:{path}: {e}"));
-    match std::fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_socket() => {}
+    let probed = match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_socket() => m,
         Ok(_) => {
             return Err(Error::new(
                 ErrorKind::AlreadyExists,
@@ -421,7 +421,7 @@ async fn remove_stale_socket(path: &str) -> std::io::Result<()> {
         }
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(with_path(e)),
-    }
+    };
     // non-blocking: a server whose backlog is full fails the connect
     // (EAGAIN) rather than stall it, and is refused all the same
     match tokio::net::UnixStream::connect(path).await {
@@ -430,9 +430,29 @@ async fn remove_stale_socket(path: &str) -> std::io::Result<()> {
             format!("unix:{path}: in use by a running server"),
         )),
         Err(e) if e.kind() == ErrorKind::ConnectionRefused => {
+            still_the_socket(path, &probed)?;
             std::fs::remove_file(path).map_err(with_path)
         }
         Err(e) => Err(with_path(e)),
+    }
+}
+
+/// `path` is still the socket `probed` described: the one that refused
+/// the connect. A file or socket put in its place since (a new server's)
+/// gets `AlreadyExists`, so it is not removed.
+pub(crate) fn still_the_socket(path: &str, probed: &std::fs::Metadata) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    let m = std::fs::symlink_metadata(path)
+        .map_err(|e| Error::new(e.kind(), format!("unix:{path}: {e}")))?;
+    if m.file_type().is_socket() && (m.dev(), m.ino()) == (probed.dev(), probed.ino()) {
+        Ok(())
+    } else {
+        Err(Error::new(
+            ErrorKind::AlreadyExists,
+            format!("unix:{path}: replaced while it was checked"),
+        ))
     }
 }
 
