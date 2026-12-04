@@ -145,9 +145,7 @@ func TestUintTagsDecodeAlike(t *testing.T) {
 	}
 }
 
-// kvlDepth is the KVL nesting cap (SPEC §3.2); a payload's KVL value is
-// level 1.
-const kvlDepth = 32
+const kvlDepth = MaxKVLDepth
 
 // nestedKVL is a KVL levels deep, innermost holding one STR.
 func nestedKVL(levels int) []Pair {

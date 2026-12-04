@@ -68,6 +68,11 @@ const (
 // DefaultMaxFrame is the SPEC default max-frame-size.
 const DefaultMaxFrame = 16384
 
+// MaxKVLDepth is the deepest KVL nesting the decoder accepts (SPEC
+// §3.2); a payload's KVL value is level 1. A deeper frame is
+// ErrProtocol.
+const MaxKVLDepth = 32
+
 // maxVarintLen is the longest valid varint encoding of a uint64.
 const maxVarintLen = 10
 
@@ -203,8 +208,9 @@ func KVMap(m map[string]Value) []Pair {
 // ---------- decoding ----------
 
 type decoder struct {
-	buf []byte
-	pos int
+	buf   []byte
+	pos   int
+	depth int // KVLs enclosing the values decoded here
 }
 
 func (d *decoder) varint() (uint64, error) {
@@ -313,11 +319,14 @@ func (d *decoder) value() (Value, error) {
 		copy(out, b)
 		return out, nil
 	case VTKVL:
+		if d.depth >= MaxKVLDepth {
+			return nil, ErrProtocol
+		}
 		b, err := d.lenBytes()
 		if err != nil {
 			return nil, err
 		}
-		sub := &decoder{buf: b}
+		sub := &decoder{buf: b, depth: d.depth + 1}
 		var pairs []Pair
 		for {
 			name, v, err := sub.kv()
