@@ -5,7 +5,7 @@ location's xngin_fail policy instead of the verdict."""
 
 import xnap
 
-KVL_DEPTH = 32   # SPEC §3.2; `vars` itself is level 1
+KVL_DEPTH = xnap.MAX_KVL_DEPTH   # `vars` itself is level 1
 
 
 def nested_kvl(levels):

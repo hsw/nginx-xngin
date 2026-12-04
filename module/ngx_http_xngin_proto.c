@@ -426,3 +426,59 @@ ngx_xnap_rbuf_strlist_next(ngx_xnap_rbuf_t *rb, ngx_str_t *s)
 
     return NGX_OK;
 }
+
+
+/*
+ * KVL nesting cap (SPEC §3.2): NGX_ERROR when a KV payload holds a KVL
+ * nested deeper than XNAP_MAX_KVL_DEPTH, a top-level KVL value being
+ * level 1.  The walk keeps an explicit stack of parent ends instead of
+ * recursing.  Only depth is checked: an entry that does not parse ends
+ * the walk of its KVL (or of the payload), and the payload's own parser
+ * handles it as before.
+ */
+
+ngx_int_t
+ngx_xnap_kvl_depth_check(u_char *payload, size_t len)
+{
+    u_char           *ends[XNAP_MAX_KVL_DEPTH];
+    ngx_str_t         name;
+    ngx_uint_t        depth;
+    ngx_xnap_val_t    v;
+    ngx_xnap_rbuf_t   rb;
+
+    rb.pos = payload;
+    rb.end = payload + len;
+    rb.err = 0;
+
+    depth = 0;   /* KVLs enclosing the entries rb walks */
+
+    for ( ;; ) {
+
+        if (ngx_xnap_rbuf_kv(&rb, &name, &v) == NGX_OK) {
+
+            if (v.type != XNAP_VT_KVL) {
+                continue;
+            }
+
+            if (depth == XNAP_MAX_KVL_DEPTH) {
+                return NGX_ERROR;
+            }
+
+            /* rb.pos is already past the child: resume there later */
+            ends[depth++] = rb.end;
+            rb.pos = v.sub;
+            rb.end = v.sub + v.sub_len;
+            continue;
+        }
+
+        /* end of this KVL, or an entry that does not parse */
+
+        if (depth == 0) {
+            return NGX_OK;
+        }
+
+        rb.pos = rb.end;
+        rb.end = ends[--depth];
+        rb.err = 0;
+    }
+}

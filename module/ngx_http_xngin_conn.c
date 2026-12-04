@@ -1493,6 +1493,19 @@ ngx_http_xngin_conn_frame(ngx_http_xngin_conn_t *c, u_char type,
     ngx_xnap_val_t         v;
     uint64_t               ver = 0;
 
+    /* the KV frames the engine decodes: a KVL past the nesting cap
+       makes the frame malformed (SPEC §3.2), like a bad header */
+    if ((type == XNAP_FRAME_AGENT_HELLO || type == XNAP_FRAME_VERDICT
+         || type == XNAP_FRAME_CONTROL)
+        && ngx_xnap_kvl_depth_check(payload, len) != NGX_OK)
+    {
+        ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
+                      "xngin: KVL nested deeper than %d levels in "
+                      "frame type %d from %V",
+                      XNAP_MAX_KVL_DEPTH, (int) type, &c->agent->url_text);
+        return NGX_ERROR;
+    }
+
     switch (type) {
 
     case XNAP_FRAME_AGENT_HELLO:
