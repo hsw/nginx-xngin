@@ -261,7 +261,7 @@ ngx_http_xngin_ban_zone_init(ngx_shm_zone_t *shm_zone, void *data)
 
 
 /* NGX_DECLINED: no room for the ban (zone full, nothing of its kind to
-   evict); NGX_ERROR: bad key */
+   evict); NGX_ERROR: bad key, or out of memory for the local store */
 ngx_int_t
 ngx_http_xngin_ban_add(ngx_http_xngin_main_conf_t *mmcf, ngx_uint_t kind,
     ngx_str_t *key, uint64_t ttl, ngx_http_xngin_group_t *group)
@@ -322,7 +322,9 @@ ngx_http_xngin_ban_add(ngx_http_xngin_main_conf_t *mmcf, ngx_uint_t kind,
         n = ngx_slab_alloc_locked(shpool, size);
     }
     if (n == NULL) {
-        rc = NGX_DECLINED;
+        /* shm: the zone is full; local: ngx_alloc failed (out of
+           memory, already logged) */
+        rc = shpool ? NGX_DECLINED : NGX_ERROR;
         goto done;
     }
 
