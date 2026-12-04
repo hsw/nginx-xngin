@@ -1995,9 +1995,10 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
     /* a declared body already over the inspection cap is refused
        before any round-trip or cache lookup: a cached verdict was
        never made on this body.  The unread upload is drained so the
-       keep-alive conn does not desynchronize */
+       keep-alive conn does not desynchronize.  Not for a subrequest:
+       it inherits the parent's Content-Length but has no body */
     if (lcf->body_inspect && lcf->body_uninspect == XNAP_BODYUNSPEC_DENY
-        && !ctx->body_read && r->request_body == NULL
+        && !ctx->body_read && r == r->main && r->request_body == NULL
         && r->headers_in.content_length_n > (off_t) lcf->body_max)
     {
         ctx->own_resp = 1;
