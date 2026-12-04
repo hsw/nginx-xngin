@@ -177,3 +177,11 @@ async fn early_verdict_precedes_body() {
         assert_ne!(f.typ, FT_VERDICT, "verdict for a decided stream");
     }
 }
+
+#[test]
+fn default_max_streams_matches_engine_default() {
+    // the engine uses the smaller of its max_streams (default 4096) and
+    // this one: a lower SDK default would cap every conn's open taps
+    assert_eq!(DEFAULT_MAX_STREAMS, 4096);
+    assert_eq!(Server::new(Early).max_streams, DEFAULT_MAX_STREAMS);
+}

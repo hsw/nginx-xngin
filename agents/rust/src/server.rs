@@ -190,10 +190,17 @@ pub fn control_frame(op: &str, fields: &[(&str, Value)]) -> Vec<u8> {
     Frame::new(FT_CONTROL, 0, 2, 0, payload).marshal()
 }
 
+/// Default AGENT_HELLO `max-streams`: the engine's default, so a conn
+/// can keep that many response taps open at once.
+pub const DEFAULT_MAX_STREAMS: u32 = 4096;
+
 /// XNAP server.
 pub struct Server<H> {
     pub handler: H,
     pub agent_id: String,
+    /// AGENT_HELLO `max-streams`, also the handler concurrency per conn
+    /// (default [`DEFAULT_MAX_STREAMS`]). The engine uses the smaller of
+    /// this and its own `max_streams`.
     pub max_streams: u32,
     pub max_frame: u32,
     /// TLS on the listener (engine connects as the TLS client).
@@ -207,7 +214,7 @@ impl<H: AgentHandler> Server<H> {
         Server {
             handler,
             agent_id: "xngin-rs/1".into(),
-            max_streams: 256,
+            max_streams: DEFAULT_MAX_STREAMS,
             max_frame: DEFAULT_MAX_FRAME,
             tls: None,
         }
