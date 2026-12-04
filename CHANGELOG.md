@@ -279,6 +279,11 @@
   any client could buy a large sort and pool allocation per request.
   JA4H_c/d now cover at most the first 256 fields in wire order, and
   the array is sized once
+- `xngin_body_uninspectable deny` now also applies to requests served
+  from the verdict cache: a body past `xngin_body_max` gets the 413,
+  declared up front or chunked mid-upload, instead of being proxied
+  uninspected under a cached allow. A declared over-cap body on a
+  cached deny gets the 413 too, rather than the cached status
 - A subrequest to a location with `xngin_body_inspect on` (a `mirror`
   with `mirror_request_body off`, `auth_request`)
   inherits the parent's `Content-Length` but never reads a body. Its
