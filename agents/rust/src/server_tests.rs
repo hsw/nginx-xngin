@@ -1,6 +1,7 @@
 //! Server-level tests over tokio duplex streams: handshake, head-of-line
 //! independence, the early-verdict path, body sinks and the tap budget.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -148,6 +149,43 @@ async fn slow_handler_does_not_stall_others() {
 
     gate.notify_waiters();
     read_through(&mut c, FT_VERDICT, 1).await;
+}
+
+struct EchoHeader;
+
+#[async_trait]
+impl AgentHandler for EchoHeader {
+    async fn handle(&self, req: &Request) -> Verdict {
+        let mut v = Verdict::allow();
+        v.reason = req.header("x-name").map(str::to_string);
+        v
+    }
+}
+
+/// A header value that is not valid UTF-8 must not cost the request
+/// its inspection: the NOTIFY reaches the handler, decoded lossily.
+#[tokio::test]
+async fn non_utf8_header_value_reaches_handler() {
+    let mut c = spawn_conn(EchoHeader);
+    handshake(&mut c).await;
+
+    let mut p = notify_payload(
+        "http-request",
+        &[(
+            "headers",
+            Value::Kvl(vec![("x-name".into(), Value::Str("cafX".into()))]),
+        )],
+    );
+    let at = p.windows(4).position(|w| w == b"cafX").unwrap();
+    p[at + 3] = 0xe9; // Latin-1 'é', invalid UTF-8 on its own
+    send(&mut c, &Frame::new(FT_NOTIFY, 0, 1, 0, p)).await;
+
+    let fs = read_through(&mut c, FT_VERDICT, 1).await;
+    let kvs = verdict_for(&fs, 1).kvs().unwrap();
+    assert_eq!(
+        kvs.iter().find(|(k, _)| k == "reason"),
+        Some(&("reason".to_string(), Value::Str("caf\u{FFFD}".into())))
+    );
 }
 
 struct Early;
@@ -1941,4 +1979,71 @@ async fn early_verdict_frees_the_tap_slot_after_the_body_buffer() {
     );
     wait_for("the tap slot freed", || tap_sem.available_permits() == 1).await;
     assert!(!streams.lock().unwrap().contains_key(&1));
+}
+
+struct Waiting {
+    started: tokio::sync::mpsc::UnboundedSender<()>,
+    handled: Arc<AtomicBool>,
+    // dropped with the handler: once the conn and every stream task
+    // holding the handler's Arc are gone
+    _alive: tokio::sync::mpsc::Sender<()>,
+}
+
+#[async_trait]
+impl AgentHandler for Waiting {
+    async fn handle(&self, _req: &Request) -> Verdict {
+        self.handled.store(true, Ordering::SeqCst);
+        Verdict::allow()
+    }
+
+    async fn early_verdict(&self, _req: &Request) -> Option<Verdict> {
+        let _ = self.started.send(());
+        None
+    }
+}
+
+/// A conn that ends while a stream still waits for BODY LAST must end
+/// that stream: its task exits, and the writer and socket close.
+#[tokio::test]
+async fn conn_close_ends_streams_awaiting_last() {
+    let (started_tx, mut started) = tokio::sync::mpsc::unbounded_channel();
+    let (alive_tx, mut alive) = tokio::sync::mpsc::channel::<()>(1);
+    let handled = Arc::new(AtomicBool::new(false));
+    let mut c = spawn_conn(Waiting {
+        started: started_tx,
+        handled: handled.clone(),
+        _alive: alive_tx,
+    });
+    handshake(&mut c).await;
+
+    send(
+        &mut c,
+        &Frame::new(
+            FT_NOTIFY,
+            FL_NOTIFY_HAS_BODY,
+            1,
+            0,
+            notify_payload("http-request", &[("method", Value::Str("POST".into()))]),
+        ),
+    )
+    .await;
+    send(&mut c, &Frame::new(FT_BODY, 0, 1, 0, b"partial".to_vec())).await;
+    tokio::time::timeout(Duration::from_secs(2), started.recv())
+        .await
+        .expect("stream task never started")
+        .expect("handler dropped before the stream started");
+
+    // engine closes its side; the conn's read loop sees EOF
+    c.shutdown().await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), alive.recv())
+        .await
+        .expect("stream task still alive after the conn closed");
+    let mut rest = Vec::new();
+    let n = tokio::time::timeout(Duration::from_secs(2), c.read_to_end(&mut rest))
+        .await
+        .expect("conn write half still open after the conn closed")
+        .unwrap();
+    assert_eq!(n, 0, "unexpected frames after close");
+    assert!(!handled.load(Ordering::SeqCst), "handle ran without LAST");
 }

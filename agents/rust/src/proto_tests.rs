@@ -124,6 +124,53 @@ fn strlist_count_exceeding_elements_is_err() {
     assert!(Reader::new(&wire).value().is_err());
 }
 
+/// Replace the last byte of the one occurrence of `ascii` in `wire`
+/// with 0xE9, a Latin-1 'é' that is not valid UTF-8 on its own.
+fn break_utf8(wire: &mut [u8], ascii: &[u8]) {
+    let at = wire
+        .windows(ascii.len())
+        .position(|w| w == ascii)
+        .expect("placeholder not in wire");
+    wire[at + ascii.len() - 1] = 0xe9;
+}
+
+#[test]
+fn str_invalid_utf8_decodes_lossily() {
+    let mut wire = Vec::new();
+    enc_value(&mut wire, &Value::Str("cafX".into()));
+    break_utf8(&mut wire, b"cafX");
+    assert_eq!(
+        Reader::new(&wire).value().unwrap(),
+        Value::Str("caf\u{FFFD}".into())
+    );
+}
+
+#[test]
+fn strlist_invalid_utf8_decodes_lossily() {
+    let mut wire = Vec::new();
+    enc_value(&mut wire, &Value::StrList(vec!["ok".into(), "cafX".into()]));
+    break_utf8(&mut wire, b"cafX");
+    assert_eq!(
+        Reader::new(&wire).value().unwrap(),
+        Value::StrList(vec!["ok".into(), "caf\u{FFFD}".into()])
+    );
+}
+
+#[test]
+fn kv_name_invalid_utf8_decodes_lossily() {
+    // a header name is client bytes too (ignore_invalid_headers off)
+    let mut wire = Vec::new();
+    enc_value(
+        &mut wire,
+        &Value::Kvl(vec![("x-cafX".into(), Value::Str("v".into()))]),
+    );
+    break_utf8(&mut wire, b"x-cafX");
+    assert_eq!(
+        Reader::new(&wire).value().unwrap(),
+        Value::Kvl(vec![("x-caf\u{FFFD}".into(), Value::Str("v".into()))])
+    );
+}
+
 #[test]
 fn feed_rejects_oversized_frame() {
     // header alone declaring DEFAULT_MAX_FRAME + 1 must fail immediately

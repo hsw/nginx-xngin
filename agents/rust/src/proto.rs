@@ -121,11 +121,10 @@ impl<'a> ValueRef<'a> {
         }
     }
 
-    /// Owned copy, exactly what [`Reader::value`] returns: a STR or
-    /// STRLIST item that is not UTF-8 fails, and so does a KVL with a
-    /// malformed entry or a key that is not UTF-8.
+    /// Owned copy, exactly what [`Reader::value`] returns: a STR,
+    /// STRLIST item or KVL key that is not UTF-8 is decoded lossily
+    /// (U+FFFD); a KVL with a malformed entry fails.
     pub fn to_value(&self) -> Result<Value, ProtoError> {
-        let utf8 = |b: &[u8]| String::from_utf8(b.to_vec()).map_err(|_| ProtoError("utf8"));
         Ok(match *self {
             ValueRef::Null => Value::Null,
             ValueRef::Bool(b) => Value::Bool(b),
@@ -133,7 +132,7 @@ impl<'a> ValueRef<'a> {
             ValueRef::Uint(u) => Value::Uint(u),
             ValueRef::Ipv4(a) => Value::Ipv4(a),
             ValueRef::Ipv6(a) => Value::Ipv6(a),
-            ValueRef::Str(b) => Value::Str(utf8(b)?),
+            ValueRef::Str(b) => Value::Str(lossy(b)),
             ValueRef::Bin(b) => Value::Bin(b.to_vec()),
             ValueRef::Kvl(b) => Value::Kvl(Reader::new(b).kv_list()?),
             ValueRef::StrList(b) => {
@@ -143,7 +142,7 @@ impl<'a> ValueRef<'a> {
                 let remaining = (b.len() - r.pos) as u64;
                 let mut out = Vec::with_capacity(n.min(remaining) as usize);
                 for _ in 0..n {
-                    out.push(utf8(r.take_len()?)?);
+                    out.push(lossy(r.take_len()?));
                 }
                 Value::StrList(out)
             }
@@ -225,6 +224,14 @@ pub fn enc_kv(dst: &mut Vec<u8>, name: &str, v: &Value) {
 }
 
 // ---------- decode ----------
+
+/// STR bytes carrying request or response data (header names and
+/// values, URI) are passed as received and need not be UTF-8: decode
+/// invalid sequences as U+FFFD rather than failing the whole frame,
+/// which would leave the request uninspected.
+fn lossy(b: &[u8]) -> String {
+    String::from_utf8_lossy(b).into_owned()
+}
 
 pub struct Reader<'a> {
     pub buf: &'a [u8],
@@ -337,7 +344,8 @@ impl<'a> Reader<'a> {
 
     /// Next (name, value) or None at end of payload.
     pub fn kv(&mut self) -> Result<(String, Value), ProtoError> {
-        let name = String::from_utf8(self.take_len()?.to_vec()).map_err(|_| ProtoError("utf8"))?;
+        // a header name inside a KVL is wire bytes too
+        let name = lossy(self.take_len()?);
         let v = self.value()?;
         Ok((name, v))
     }

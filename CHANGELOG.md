@@ -165,6 +165,9 @@
   an `error_page` hop serves after a module answer (ban, deny,
   redirect, fail-close, 413), upstream-served ones included;
   `$xngin_action` on a ban 403 is `-` (was `allow`)
+- Rust SDK: a STR or STRLIST value, or a KV name, that is not valid
+  UTF-8 is decoded lossily (U+FFFD) instead of failing the frame, so a
+  client's non-UTF-8 header no longer leaves its request uninspected
 - `nginx -t` warns in a location where `xngin_response` has no
   effect: no `xngin_group`/`xngin_response_group`, or `on` without
   `xngin_enable on` or without `xngin_group`
@@ -263,6 +266,20 @@
 - Rust SDK: a NOTIFY repeated on an open stream's sid ends the old
   stream; before, the old stream's task removed the new one, which
   then never got a verdict
+- An agent that sent PINGs without reading their PONGs grew its conn's
+  send queue by one PONG per PING, without bound (2000 PINGs of 8 KB
+  queued 16 MB). The engine now keeps at most one PONG queued
+  per conn and queues none while the conn is over its `send_queue` mark
+- An AGENT_HELLO `max-frame-size` too small for any frame (e.g. 6) left
+  the conn unusable, and the lowered value outlived the conn: no
+  reconnect of it became ready again until a reload. A `max-frame-size`
+  below 1024 now fails the handshake, and a conn's negotiated
+  `max-frame-size`, `max-streams` and capabilities reset when it closes
+- A second AGENT_HELLO on a ready conn renegotiated its limits under
+  live streams and reset its missed-PONG count. It now closes the conn
+  as a protocol error
+- SPEC §3.4 claimed `frame-id` enables replay detection; the engine
+  does not check received frame-ids, and the spec now says so
 - An `xngin_response on` allow verdict that sets status 204 or 304 no
   longer writes a body after the headers: the held body, a `res-body`
   replacement, and upstream bytes that arrive after an early verdict
@@ -397,6 +414,10 @@
   ex_data arg and dereferenced `cb->servername` — the path now returns
   `SSL_CLIENT_HELLO_SUCCESS` (nginx's SNI still runs via its own
   tlsext_servername_callback)
+- Rust SDK: when an engine conn closed while a buffered stream still
+  waited for `LAST`, its task never woke and leaked with its request,
+  its body and the conn's write half. The conn now ends its open
+  streams when it stops reading
 - `res-body` swallow loop now advances `file_pos` for `in_file`
   buffers — a forwarded chain would have re-emitted the file range
   from the start
