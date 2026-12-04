@@ -283,7 +283,7 @@ in-flight upload continues to upstream even though the agent saw it denied.
 |------------------|--------|-------------------------------------|
 | `version`        | UINT64 | protocol version, currently 2       |
 | `max-frame-size` | UINT64 | receiver cap, bytes                 |
-| `max-streams`    | UINT64 | max concurrent streams on this conn (a response tap's stream counts until its `LAST` is queued, §4.5.1) |
+| `max-streams`    | UINT64 | max concurrent streams on this conn (a response tap's stream counts until its `LAST` is queued, §4.5.1). The engine sends its configured `max_streams` (default 4096) |
 | `engine-id`      | STR    | free-form, e.g. `nginx/1.27.2 w3`   |
 | `capabilities`   | UINT64 | bitmask: 1=BODY 2=ASYNC 4=VCACHE 8=RESP 16=PUSH |
 
@@ -340,6 +340,14 @@ Bans live in the shared `xngin_ban_zone` when configured (visible to all
 workers) and otherwise in per-worker memory. Entries expire at `ttl`;
 the effective lifetime is capped at 86400 seconds.
 Unknown `op` values are logged and ignored.
+
+With `control_rate` set on the agent group, the engine applies at most
+that many CONTROL frames per conn per second and drops the rest (no
+limit by default). A ban the store has no room for is dropped too: a full
+store evicts the soonest-expiring ban of the same kind (`ban-ip` or
+`ban-ja4`), and with none to evict the new ban is not stored. Dropped ops
+are counted per group in `xngin_status` (`control_dropped`) and logged at
+`warn`, at most once a second per group.
 
 ### 4.5 NOTIFY — `http-response`
 
@@ -466,11 +474,13 @@ The stream ends with:
 - `LAST`: the whole body was copied.
 - the NOTIFY alone (no `HAS_BODY`): the response declared an empty body.
 - `LAST|TRUNCATED`: the agent has a prefix. The body is longer than
-  `xngin_res_body_max`, the tap was still open 10 s after the NOTIFY (a
-  slow client paces it), the next body bytes are file-backed (sendfile;
-  the engine reads no file for a tap), or the next frame would take the
-  conn's send queue to its `send_queue` mark (half of it when the group
-  also serves request inspection or hold).
+  `xngin_res_body_max`, the tap was still open `xngin_tap_timeout`
+  (default 10s) after the NOTIFY (a slow upstream or client paces it;
+  the last BODY carries `LAST|TRUNCATED`, possibly empty, and the client
+  response goes on unchanged), the next body bytes are file-backed
+  (sendfile; the engine reads no file for a tap), or the next frame
+  would take the conn's send queue to its `send_queue` mark (half of it
+  when the group also serves request inspection or hold).
 - `ABORT`: the request ended before the copy did (client gone, upstream
   error), or the engine failed to queue a frame.
 - no further frame: the agent sent a VERDICT (it stops the copy), or the
@@ -517,7 +527,7 @@ engine connect → ENGINE_HELLO → AGENT_HELLO → READY
   request order.
 - After AGENT_HELLO the negotiated `max-streams` and `max-frame-size` are the
   **minimum** of both advertised values. They hold for that conn only: a
-  reconnect negotiates from the engine's configured values again.
+  reconnect negotiates afresh from the engine's configured values.
 
 ## 6. Agent verdict semantics
 
