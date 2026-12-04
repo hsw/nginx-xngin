@@ -323,10 +323,10 @@ def test_max_decoded(stack, tmp_path, leak_watch_bin):
         be.close()
 
 
-def _run(tmp_path, binary, *args):
+def _run(tmp_path, binary, *args, **kw):
     return subprocess.run([binary, "--listen",
                            f"unix:{tmp_path}/lw.sock", *args],
-                          capture_output=True, text=True, timeout=10)
+                          capture_output=True, text=True, timeout=10, **kw)
 
 
 def test_startup_errors(tmp_path, leak_watch_bin):
@@ -442,11 +442,24 @@ def test_stop_writes_every_queued_event(stack, tmp_path, leak_watch_bin,
     """SIGTERM or SIGINT: the agent stops listening, writes every event
     still queued and exits 0, once the events output takes them"""
     n = 400                     # ~140 KB of events: more than a pipe holds
-    be = Backend({"/p": _route("text/html", _page(b"SQL syntax error"))})
-    rd = None
+    gate = threading.Event()
+    be = Backend({"/p": _route("text/html", _page(b"SQL syntax error")),
+                  "/open": dict(_route("text/html", b"<p>row</p>" * 2000),
+                                gate=(100, gate))})
+    rd, t = None, None
     try:
         s, rd = _stalled_writer(stack, tmp_path, leak_watch_bin, be, n)
         proc = s.agents[0].proc
+        # a tap held open mid-body: the stop aborts it, so only a stats
+        # line printed after the stop counts it
+        t = threading.Thread(target=raw_get, args=(s.listen_port, "/w/open"),
+                             kwargs=dict(headers=HOST, timeout=15))
+        t.start()
+        end = time.time() + 5
+        while "/open" not in be.hits and time.time() < end:
+            time.sleep(0.05)
+        time.sleep(0.5)             # the engine's NOTIFY follows the head
+        assert _stats(s)["aborted"] == 0
         proc.send_signal(sig)
         # unread, the FIFO keeps the writer blocked: the agent waits for
         # it instead of exiting with events still queued
@@ -460,8 +473,11 @@ def test_stop_writes_every_queued_event(stack, tmp_path, leak_watch_bin,
         # the last stats line comes after the writer is done
         st = _stats(s)
         assert (st["hits"], st["events_dropped"], st["write_errors"],
-                st["lost"]) == (n, 0, 0, 0), st
+                st["lost"], st["aborted"]) == (n, 0, 0, 0, 1), st
     finally:
+        gate.set()
+        if t is not None:
+            t.join(15)
         if rd is not None:
             os.close(rd)
         be.close()
@@ -566,11 +582,10 @@ def test_sighup_reopens_events(stack, tmp_path, leak_watch_bin):
 def test_events_file_mode(tmp_path, leak_watch_bin):
     """an events file the agent creates is 0640 less the umask; an
     existing one keeps its mode (the agent opens it, then fails to
-    listen)"""
+    listen). The agent runs with umask 022, which would leave 0644 if
+    it asked for the default 0666, whatever the test's own umask"""
     pm = tmp_path / "pm.txt"
     pm.write_text(PM)
-    old = os.umask(0)
-    os.umask(old)
     new = tmp_path / "new.jsonl"
     kept = tmp_path / "kept.jsonl"
     kept.write_text("")
@@ -578,9 +593,10 @@ def test_events_file_mode(tmp_path, leak_watch_bin):
     for ev in (new, kept):
         r = _run(tmp_path, leak_watch_bin, "--pm-file", str(pm),
                  "--events", str(ev),
-                 "--listen", f"unix:{tmp_path}/no-such-dir/lw.sock")
+                 "--listen", f"unix:{tmp_path}/no-such-dir/lw.sock",
+                 preexec_fn=lambda: os.umask(0o022))
         assert r.returncode == 1, (ev, r.returncode, r.stderr)
-    assert new.stat().st_mode & 0o777 == 0o640 & ~old, oct(new.stat().st_mode)
+    assert new.stat().st_mode & 0o777 == 0o640, oct(new.stat().st_mode)
     assert kept.stat().st_mode & 0o777 == 0o644, oct(kept.stat().st_mode)
 
 

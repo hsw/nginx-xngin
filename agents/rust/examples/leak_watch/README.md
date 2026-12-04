@@ -219,7 +219,9 @@ can lose lines written during the copy.
 
 Events hold client addresses and full URIs, query strings included.
 A file the agent creates gets mode 0640 (less the umask); an existing
-one keeps its mode.
+one keeps its mode. A default ACL on the directory replaces the umask
+for new files and can give others access: keep the events directory
+free of default ACLs (`getfacl -d DIR` lists none).
 
 ## Service
 
