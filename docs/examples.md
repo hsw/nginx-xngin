@@ -359,7 +359,10 @@ Notes:
   compression.
 - `xngin_status` per group: `tap_sent` (taps opened), `tap_trunc`
   (ended `LAST|TRUNCATED`: the cap, the 10 s limit, file-backed bytes or
-  the send-queue mark), `tap_dropped` (skipped: no agent room).
+  the send-queue mark), `tap_dropped` (skipped, never queued: no ready
+  conn with the caps and a free stream, a NOTIFY that does not fit the
+  conn's tap share of the send queue, or a multi-range response nginx
+  builds itself).
 - The separate group keeps tap bytes off the conns that carry blocking
   request inspection. One shared group works too (request frames go
   first), but an agent that reads its conn in order sees request frames
