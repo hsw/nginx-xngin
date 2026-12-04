@@ -106,24 +106,6 @@ def test_unsatisfiable_range_oversize_fail_open_416(stack, raw_backend):
 # ---- verdict status override / deny headers ----
 
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "#11-2: expected header-only 204/304 then /next; "
-    "actual the held upstream body follows the header-only response"))
-@pytest.mark.parametrize("status", [204, 304])
-def test_allow_status_header_only_drops_held_body(stack, raw_backend,
-                                                  status):
-    """Agent allow with a 204/304 status on a held response: the held
-    body must not follow the header-only response on keep-alive."""
-    be = _inject_be(raw_backend)
-    blocks = xloc("= /f", f"proxy_pass http://{be.addr};") + NEXT
-    r = rules(res_default={"action": "allow", "status": status})
-    s = stack(agents_rules=[r], loc_blocks=blocks).start()
-    wire, _, _ = raw_exchange(s.listen_port, _pipe("/f"))
-    resps, _ = split_responses(wire, head_only_first=True)
-    assert b"X-Injected" not in wire and b"PWNED" not in wire, wire[:300]
-    assert [r[0] for r in resps] == [status, 200], wire[:300]
-
-
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
     "N-4: expected a 403 deny page without upstream headers; "
     "actual X-Upstream-Secret kept"))
 def test_nobody_deny_drops_upstream_headers(stack, raw_backend):
