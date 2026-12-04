@@ -6,6 +6,9 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 pub const VERSION: u32 = 2;
 /// Default `max-frame-size` (SPEC.md §3).
 pub const DEFAULT_MAX_FRAME: u32 = 16384;
+/// Deepest KVL nesting a decoder accepts (SPEC.md §3.2); a payload's
+/// KVL value is level 1. Bounds the decoder's recursion.
+pub const MAX_KVL_DEPTH: usize = 32;
 
 // frame types
 pub const FT_ENGINE_HELLO: u8 = 0x01;
@@ -185,6 +188,11 @@ impl<'a> Reader<'a> {
     }
 
     pub fn value(&mut self) -> Result<Value, ProtoError> {
+        self.value_in(0)
+    }
+
+    /// Decode a value that sits inside `depth` enclosing KVLs.
+    fn value_in(&mut self, depth: usize) -> Result<Value, ProtoError> {
         let t = *self.take(1)?.first().unwrap();
         match t {
             0x00 => Ok(Value::Null),
@@ -214,12 +222,15 @@ impl<'a> Reader<'a> {
                 Ok(Value::Bin(self.take(n)?.to_vec()))
             }
             0x0b => {
+                if depth >= MAX_KVL_DEPTH {
+                    return Err(ProtoError("kvl nested too deep"));
+                }
                 let n = self.varint()? as usize;
                 let sub = self.take(n)?;
                 let mut r = Reader::new(sub);
                 let mut out = Vec::new();
                 while !r.eof() {
-                    let (k, v) = r.kv()?;
+                    let (k, v) = r.kv_in(depth + 1)?;
                     out.push((k, v));
                 }
                 Ok(Value::Kvl(out))
@@ -245,10 +256,14 @@ impl<'a> Reader<'a> {
 
     /// Next (name, value) or None at end of payload.
     pub fn kv(&mut self) -> Result<(String, Value), ProtoError> {
+        self.kv_in(0)
+    }
+
+    fn kv_in(&mut self, depth: usize) -> Result<(String, Value), ProtoError> {
         let n = self.varint()? as usize;
         let name = String::from_utf8(self.take(n)?.to_vec())
             .map_err(|_| ProtoError("utf8"))?;
-        let v = self.value()?;
+        let v = self.value_in(depth)?;
         Ok((name, v))
     }
 

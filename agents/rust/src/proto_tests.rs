@@ -152,8 +152,7 @@ fn feed_accepts_max_sized_frame() {
     assert!(buf.is_empty());
 }
 
-/// KVL nesting cap (SPEC §3.2); a payload's KVL value is level 1.
-const KVL_DEPTH: usize = 32;
+const KVL_DEPTH: usize = MAX_KVL_DEPTH;
 
 /// A KVL `levels` deep, innermost holding one STR.
 fn nested_kvl(levels: usize) -> Value {
