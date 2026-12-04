@@ -22,8 +22,8 @@ ngx_http_xngin_status_bound(ngx_http_xngin_main_conf_t *mmcf)
 
     g = mmcf->groups->elts;
     for (i = 0; i < mmcf->groups->nelts; i++) {
-        /* 6 counters, each a key of at most 16 chars + a number */
-        n += g[i].name.len + 64 + 6 * (16 + NGX_INT_T_LEN);
+        /* 7 counters, each a key of at most 16 chars + a number */
+        n += g[i].name.len + 64 + 7 * (16 + NGX_INT_T_LEN);
         a = g[i].agents.elts;
         for (j = 0; j < g[i].agents.nelts; j++) {
             n += a[j].url_text.len + 96;
@@ -112,10 +112,12 @@ ngx_http_xngin_status_handler(ngx_http_request_t *r)
                                "\"held\":%ui,\"held_timeout\":%ui,"
                                "\"tap_sent\":%ui,\"tap_trunc\":%ui,"
                                "\"tap_dropped\":%ui,"
+                               "\"control_dropped\":%ui,"
                                "\"agents\":[",
                           &g[i].name, g[i].shed, g[i].held,
                           g[i].held_timeout, g[i].tap_sent,
-                          g[i].tap_trunc, g[i].tap_dropped);
+                          g[i].tap_trunc, g[i].tap_dropped,
+                          g[i].control_dropped);
             a = g[i].agents.elts;
             for (j = 0; j < g[i].agents.nelts; j++) {
                 if (j) {
