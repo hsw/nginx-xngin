@@ -139,6 +139,9 @@
   an `error_page` hop serves after a module answer (ban, deny,
   redirect, fail-close, 413), upstream-served ones included;
   `$xngin_action` on a ban 403 is `-` (was `allow`)
+- Rust SDK: a STR or STRLIST value, or a KV name, that is not valid
+  UTF-8 is decoded lossily (U+FFFD) instead of failing the frame, so a
+  client's non-UTF-8 header no longer leaves its request uninspected
 - `nginx -t` warns in a location where `xngin_response` has no
   effect: no `xngin_group`/`xngin_response_group`, or `on` without
   `xngin_enable on` or without `xngin_group`
