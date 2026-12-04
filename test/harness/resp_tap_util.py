@@ -7,6 +7,10 @@ import socket
 import threading
 import time
 
+# BODY payload per frame: an agent's 16 KiB max frame (the stub's, and
+# the SDK's default) less the frame header
+FRAME = 16384 - 32
+
 
 class Backend:
     """routes: {path: dict(status=200, headers={...}, body=b"...",

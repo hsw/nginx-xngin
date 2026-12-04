@@ -26,6 +26,11 @@
   compiles
 
 ### Added
+- `control_rate n|off` (`xngin_agent_group`, default `off`): the most
+  CONTROL frames a conn applies per second; the rest are dropped and
+  counted in `control_dropped`. Each ban is applied under the ban
+  zone's mutex, which every worker's ban lookups share, so a flooding
+  agent can serialise them; without a limit nothing changes
 - Rust SDK body sinks for response taps: `AgentHandler::body_sink`
   returns a `BodySink` that gets a tap's BODY frames as they arrive
   (`chunk`, `finish` at `LAST` with the truncated flag, a plain drop on
@@ -39,6 +44,13 @@
   Sinks run inline on the conn's read loop, so they must stay cheap.
   Every other stream, async request bodies included, stays buffered.
   The Go SDK keeps its buffered API
+- `leak_watch` Rust example agent: monitors `xngin_response async`
+  taps for data leaks. Searches each decoded body, across BODY-frame
+  boundaries, for phrases (`--pm-file`, Aho-Corasick) or regexes
+  (`--re-file`, one `RegexSet`) and writes one JSON line per hit, with
+  the client IP and the request's `X-Request-ID`. Every verdict is
+  `allow`; a hit stops the copy. Shows `BodySink`, `StreamDecoder` and
+  `Flow::Stop`; docs/examples.md §11
 - Rust SDK tap budget: response taps take slots from
   `Server::max_tap_streams` (default `None` = twice `max_streams`: a
   tap holds its slot until its handler returns, past the point where
@@ -279,6 +291,9 @@
   STR or BIN value was parsed as KV entries, so an agent bug could
   apply headers it never meant to send; a field of the wrong type is
   now ignored
+- A ban that a full ban store had no room for was lost without a
+  trace. It is now counted in `xngin_status` (`control_dropped`, per
+  group) and logged at `warn` at most once a second
 - `xngin_body_uninspectable deny` now also applies to requests served
   from the verdict cache: a body past `xngin_body_max` gets the 413,
   declared up front or chunked mid-upload, instead of being proxied
