@@ -466,8 +466,8 @@ The stream ends with:
 A VERDICT is optional. Before `LAST` it only stops the copy; after `LAST`
 it is ignored; no verdict field applies to the response. The engine frees
 the stream once `LAST` is queued, so while that `LAST` waits to be sent
-the agent can see more open streams than `max-streams`. `xngin_timeout`, `xngin_fail` and
-`xngin_res_oversize` do not apply.
+the agent can see more open streams than `max-streams`. `xngin_timeout`,
+`xngin_fail` and `xngin_res_oversize` do not apply.
 
 Taps are best effort. A tap opens only on a ready conn that negotiated
 `RESP` and `ASYNC` (and `BODY` when a body follows) and has room: a free

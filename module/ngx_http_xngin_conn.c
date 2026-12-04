@@ -522,7 +522,8 @@ ngx_http_xngin_pkt_discard(ngx_http_xngin_conn_t *c, ngx_xnap_pkt_t *pkt)
 }
 
 
-/* bound the tap bytes the kernel holds ahead of request frames */
+/* bound the tap bytes the kernel holds ahead of request frames: once
+   per conn, before its first tap frame is queued */
 static void
 ngx_http_xngin_tap_lowat(ngx_http_xngin_conn_t *c)
 {
@@ -608,7 +609,6 @@ ngx_http_xngin_out_link(ngx_http_xngin_conn_t *c, ngx_xnap_pkt_t *first,
     if (tap) {
         if (c->tap_link == NULL) {
             c->tap_link = c->out_tail;
-            ngx_http_xngin_tap_lowat(c);
         }
         link = c->out_tail;
 
@@ -737,6 +737,10 @@ ngx_http_xngin_conn_queue(ngx_http_xngin_conn_t *c, u_char type,
     pkt->charge = sizeof(ngx_xnap_pkt_t) + pkt->cap;
     c->out_mem += pkt->charge;
 
+    if (tap) {
+        ngx_http_xngin_tap_lowat(c);
+    }
+
     ngx_http_xngin_out_link(c, pkt, pkt, tap);
 
     return NGX_OK;
@@ -750,9 +754,9 @@ ngx_http_xngin_conn_queue_head(ngx_http_xngin_conn_t *c, u_char type,
     uint32_t flags, uint64_t sid, uint64_t fid, u_char *payload,
     size_t len)
 {
-    ngx_xnap_pkt_t  *pkt, **link;
-    size_t           flen, hlen;
-    u_char          *p;
+    ngx_xnap_pkt_t *pkt, **link;
+    size_t          flen, hlen;
+    u_char         *p;
 
     if (c->down || c->pc.connection == NULL) {
         return NGX_ERROR;
@@ -1078,6 +1082,10 @@ ngx_http_xngin_conn_pkt_commit(ngx_http_xngin_conn_t *c, ngx_xnap_pkt_t *pkt,
     c->out_bytes += pkt->last - pkt->pos;
     pkt->charge = sizeof(ngx_xnap_pkt_t) + pkt->cap;
     c->out_mem += pkt->charge;
+
+    if (tap) {
+        ngx_http_xngin_tap_lowat(c);
+    }
 
     ngx_http_xngin_out_link(c, pkt, pkt, tap);
 

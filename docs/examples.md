@@ -342,7 +342,7 @@ http {
         location /files/ {
             xngin_response async;               # tap without request inspection
             xngin_response_group monitor;
-            sendfile off;                       # file bodies reach the tap in memory
+            sendfile off;                       # file bodies reach the tap
             root /srv;
         }
 
@@ -357,8 +357,9 @@ Notes:
   in the NOTIFY); the agent decodes and bounds the decoded size (SPEC
   §4.5). A body nginx compresses itself (`gzip on`) is copied before
   compression.
-- `xngin_status` counts per group `tap_dropped` (skipped: no agent room)
-  and `tap_trunc` (cut at the cap, the 10 s limit or file-backed bytes).
+- `xngin_status` per group: `tap_sent` (taps opened), `tap_trunc`
+  (ended `LAST|TRUNCATED`: the cap, the 10 s limit, file-backed bytes or
+  the send-queue mark), `tap_dropped` (skipped: no agent room).
 - The separate group keeps tap bytes off the conns that carry blocking
   request inspection. One shared group works too (request frames go
   first), but an agent that reads its conn in order sees request frames

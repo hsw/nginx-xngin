@@ -649,8 +649,8 @@ ngx_http_xngin_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
         && (tap || (conf->enable
                     && (conf->steps || conf->response == XNAP_RESP_ON))))
     {
-        conf->response_group = ngx_http_xngin_group_find(mmcf,
-                                   &conf->response_group_name);
+        conf->response_group =
+            ngx_http_xngin_group_find(mmcf, &conf->response_group_name);
         if (conf->response_group == NULL) {
             ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
                                "xngin: unknown agent group \"%V\"",
@@ -1565,11 +1565,13 @@ ngx_http_xngin_subrequest_handler(ngx_http_request_t *r)
 static ngx_int_t
 ngx_http_xngin_init(ngx_conf_t *cf)
 {
-    ngx_http_handler_pt       *h;
-    ngx_http_core_main_conf_t *cmcf;
-    ngx_http_variable_t       *v, *nv;
+    ngx_http_handler_pt        *h;
+    ngx_http_core_main_conf_t  *cmcf;
+    ngx_http_xngin_main_conf_t *mmcf;
+    ngx_http_variable_t        *v, *nv;
 
     cmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_core_module);
+    mmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_xngin_module);
 
     h = ngx_array_push(&cmcf->phases[NGX_HTTP_ACCESS_PHASE].handlers);
     if (h == NULL) {
@@ -1610,12 +1612,9 @@ ngx_http_xngin_init(ngx_conf_t *cf)
             ngx_string("xngin_agent_rtt_us"),
             ngx_string("xngin_agent_us"),
         };
-        ngx_http_xngin_main_conf_t  *mmcf;
-        ngx_uint_t                   i, j;
+        ngx_uint_t              i, j;
 
-        mmcf = ngx_http_conf_get_module_main_conf(cf,
-                                                  ngx_http_xngin_module);
-        if (mmcf && cmcf->variables.elts) {
+        if (cmcf->variables.elts) {
             v = cmcf->variables.elts;
             for (i = 0; i < cmcf->variables.nelts; i++) {
                 for (j = 0; j < 4; j++) {
@@ -1635,11 +1634,8 @@ ngx_http_xngin_init(ngx_conf_t *cf)
        $request_id: generated once, it must stay the id the NOTIFY
        carries */
     {
-        static ngx_str_t             rid = ngx_string("request_id");
-        ngx_http_xngin_main_conf_t  *mmcf;
+        static ngx_str_t  rid = ngx_string("request_id");
 
-        mmcf = ngx_http_conf_get_module_main_conf(cf,
-                                                  ngx_http_xngin_module);
         mmcf->request_id_index = ngx_http_get_variable_index(cf, &rid);
         if (mmcf->request_id_index == NGX_ERROR) {
             return NGX_ERROR;

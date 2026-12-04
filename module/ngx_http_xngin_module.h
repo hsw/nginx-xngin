@@ -23,8 +23,9 @@
 #define XNAP_FRAME_PONG         0x09
 #define XNAP_FRAME_CONTROL      0x0A
 
-/* or'ed into the type passed to the conn queue functions (never sent):
-   a frame of an async response tap, queued behind request frames */
+/* a frame of an async response tap, queued behind request frames:
+   or'ed into the type passed to conn_queue, conn_send or
+   conn_pkt_commit, which strip it (the other queue functions don't) */
 #define XNAP_FRAME_TAP          0x80
 
 /* CONTROL ops target these ban stores */
@@ -466,9 +467,11 @@ struct ngx_http_xngin_ctx_s {
     unsigned                  tap_pending:1; /* NOTIFY in tap_pkt, not
                                                 queued yet (tap_open) */
     size_t                    tap_len;       /* bytes copied to the agent */
-    ngx_xnap_pkt_t           *tap_pkt;       /* BODY frame being filled
-                                                across body-filter calls
-                                                (malloc'd, not queued) */
+    ngx_xnap_pkt_t           *tap_pkt;       /* malloc'd, not queued:
+                                                the pending NOTIFY until
+                                                tap_open, then the BODY
+                                                frame being filled across
+                                                body-filter calls */
     size_t                    tap_fill;      /* ... payload bytes in it */
     size_t                    tap_pcap;      /* ... its payload capacity */
     ngx_http_xngin_ctx_t     *parent;        /* req ctx, when is_resp */
@@ -482,8 +485,8 @@ typedef struct {
     ngx_array_t              *groups;     /* ngx_http_xngin_group_t */
     ngx_shm_zone_t           *cache_zone;
     ngx_shm_zone_t           *ban_zone;
-    ngx_int_t                 request_id_index; /* $request_id: a tap
-                                             keeps it once generated */
+    /* $request_id: a tap keeps it once generated */
+    ngx_int_t                 request_id_index;
     unsigned                  timing:1;   /* a $xngin_*_us var is
                                              configured → measure */
 } ngx_http_xngin_main_conf_t;

@@ -44,15 +44,15 @@ static void ngx_http_xngin_tap_body(ngx_http_request_t *r,
                    ngx_http_xngin_ctx_t *rctx, ngx_chain_t *in);
 static void ngx_http_xngin_tap_drop(ngx_http_xngin_ctx_t *rctx);
 static void ngx_http_xngin_tap_open(ngx_http_request_t *r,
-    ngx_http_xngin_ctx_t *ctx, ngx_int_t rc);
+                   ngx_http_xngin_ctx_t *ctx, ngx_int_t rc);
 static void ngx_http_xngin_tap_pend(ngx_http_xngin_ctx_t *rctx,
-    ngx_xnap_pkt_t *pkt, size_t len);
+                   ngx_xnap_pkt_t *pkt, size_t len);
 static void ngx_http_xngin_tap_finish(ngx_http_xngin_ctx_t *rctx,
                    ngx_uint_t send_abort);
 static ngx_int_t ngx_http_xngin_tap_commit(ngx_http_xngin_ctx_t *rctx,
                    uint32_t flags);
 static void ngx_http_xngin_tap_last(ngx_http_xngin_ctx_t *rctx,
-                   uint32_t fl);
+                   uint32_t flags);
 
 
 void
@@ -1310,6 +1310,98 @@ ngx_http_xngin_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
 
 /* ---------- async response tap (xngin_response async) ---------- */
 
+/* request state that evaluating the tap's xngin_var values and pick
+   key can change, kept by tap_vars_save for tap_vars_restore */
+typedef struct {
+    ngx_http_variable_value_t  *vars;      /* r->variables, then the
+                                              captures' contents */
+    size_t                      vlen;
+    size_t                      clen;
+#if (NGX_PCRE)
+    int                        *captures;
+    u_char                     *captures_data;
+    ngx_uint_t                  ncaptures;
+    unsigned                    realloc_captures:1;
+#endif
+} ngx_http_xngin_tap_vars_t;
+
+
+static ngx_int_t
+ngx_http_xngin_tap_vars_save(ngx_http_request_t *r,
+    ngx_http_xngin_tap_vars_t *sv)
+{
+    ngx_http_core_main_conf_t  *cmcf;
+
+    cmcf = ngx_http_get_module_main_conf(r, ngx_http_core_module);
+
+    sv->vlen = cmcf->variables.nelts * sizeof(ngx_http_variable_value_t);
+    sv->clen = 0;
+
+#if (NGX_PCRE)
+    sv->captures = r->captures;
+    sv->captures_data = r->captures_data;
+    sv->ncaptures = r->ncaptures;
+    sv->realloc_captures = r->realloc_captures;
+
+    if (r->captures) {
+        sv->clen = cmcf->ncaptures * sizeof(int);
+    }
+#endif
+
+    sv->vars = ngx_alloc(sv->vlen + sv->clen, r->connection->log);
+    if (sv->vars == NULL) {
+        return NGX_ERROR;
+    }
+
+    ngx_memcpy(sv->vars, r->variables, sv->vlen);
+
+#if (NGX_PCRE)
+    if (sv->clen) {
+        ngx_memcpy((u_char *) sv->vars + sv->vlen, sv->captures, sv->clen);
+    }
+#endif
+
+    return NGX_OK;
+}
+
+
+static void
+ngx_http_xngin_tap_vars_restore(ngx_http_request_t *r,
+    ngx_http_xngin_tap_vars_t *sv)
+{
+    ngx_int_t                    rid;
+    ngx_uint_t                   keep;
+    ngx_http_variable_value_t    ridv;
+    ngx_http_xngin_main_conf_t  *mmcf;
+
+    mmcf = ngx_http_get_module_main_conf(r, ngx_http_xngin_module);
+    rid = mmcf->request_id_index;
+
+    /* $request_id generated during the dispatch stays */
+    ridv = r->variables[rid];
+    keep = !sv->vars[rid].valid && ridv.valid;
+
+    ngx_memcpy(r->variables, sv->vars, sv->vlen);
+
+    if (keep) {
+        r->variables[rid] = ridv;
+    }
+
+#if (NGX_PCRE)
+    if (sv->clen) {
+        ngx_memcpy(sv->captures, (u_char *) sv->vars + sv->vlen, sv->clen);
+    }
+
+    r->captures = sv->captures;
+    r->captures_data = sv->captures_data;
+    r->ncaptures = sv->ncaptures;
+    r->realloc_captures = sv->realloc_captures;
+#endif
+
+    ngx_free(sv->vars);
+}
+
+
 /*
  * The tap sends the http-response NOTIFY (flag ASYNC) here and copies
  * the first res_body_max wire bytes as BODY frames from the body
@@ -1321,19 +1413,10 @@ static ngx_http_xngin_ctx_t *
 ngx_http_xngin_tap_start(ngx_http_request_t *r,
     ngx_http_xngin_loc_conf_t *lcf)
 {
-    size_t                       vlen, clen;
-    ngx_int_t                    rc, rid;
-    ngx_http_xngin_ctx_t        *ctx, *rctx;
-    ngx_http_xngin_group_t      *g;
-    ngx_http_variable_value_t   *saved, ridv;
-    ngx_http_core_main_conf_t   *cmcf;
-    ngx_http_xngin_main_conf_t  *mmcf;
-#if (NGX_PCRE)
-    int                         *caps;
-    u_char                      *caps_data;
-    ngx_uint_t                   ncaps;
-    unsigned                     caps_realloc;
-#endif
+    ngx_int_t                   rc;
+    ngx_http_xngin_ctx_t       *ctx, *rctx;
+    ngx_http_xngin_group_t     *g;
+    ngx_http_xngin_tap_vars_t   sv;
 
     ctx = ngx_http_get_module_ctx(r, ngx_http_xngin_module);
 
@@ -1370,87 +1453,33 @@ ngx_http_xngin_tap_start(ngx_http_request_t *r,
        header filters and the access log read every variable as with
        xngin_response off.  Except $request_id: generated once, it
        stays the id the NOTIFY carries */
-    saved = NULL;
-    vlen = 0;
-    clen = 0;
-    rid = NGX_ERROR;
-    ngx_memzero(&ridv, sizeof(ngx_http_variable_value_t));
-#if (NGX_PCRE)
-    caps = NULL;
-    caps_data = NULL;
-    ncaps = 0;
-    caps_realloc = 0;
-#endif
+    sv.vars = NULL;
 
-    if ((lcf->vars && lcf->vars->nelts) || g->balance_cv) {
-        cmcf = ngx_http_get_module_main_conf(r, ngx_http_core_module);
-        mmcf = ngx_http_get_module_main_conf(r, ngx_http_xngin_module);
-        vlen = cmcf->variables.nelts * sizeof(ngx_http_variable_value_t);
-        rid = mmcf->request_id_index;
-
-#if (NGX_PCRE)
-        caps = r->captures;
-        caps_data = r->captures_data;
-        ncaps = r->ncaptures;
-        caps_realloc = r->realloc_captures;
-
-        if (caps) {
-            clen = cmcf->ncaptures * sizeof(int);
-        }
-#endif
-
-        saved = ngx_alloc(vlen + clen, r->connection->log);
-        if (saved == NULL) {
-            ctx->resp_ctx = NULL;
-            g->tap_dropped++;
-            return ctx;
-        }
-
-        ngx_memcpy(saved, r->variables, vlen);
-
-#if (NGX_PCRE)
-        if (clen) {
-            ngx_memcpy((u_char *) saved + vlen, caps, clen);
-        }
-#endif
+    if (((lcf->vars && lcf->vars->nelts) || g->balance_cv)
+        && ngx_http_xngin_tap_vars_save(r, &sv) != NGX_OK)
+    {
+        goto dropped;
     }
 
     rc = ngx_http_xngin_resp_dispatch(rctx);
 
-    if (saved) {
-        if (!saved[rid].valid && r->variables[rid].valid) {
-            ridv = r->variables[rid];
-        }
-
-        ngx_memcpy(r->variables, saved, vlen);
-
-        if (ridv.valid) {
-            r->variables[rid] = ridv;
-        }
-
-#if (NGX_PCRE)
-        if (clen) {
-            ngx_memcpy(caps, (u_char *) saved + vlen, clen);
-        }
-
-        r->captures = caps;
-        r->captures_data = caps_data;
-        r->ncaptures = ncaps;
-        r->realloc_captures = caps_realloc;
-#endif
-
-        ngx_free(saved);
+    if (sv.vars) {
+        ngx_http_xngin_tap_vars_restore(r, &sv);
     }
 
     if (rc != NGX_OK) {
         /* no conn that negotiated the tap's caps and has spare
            capacity, or encode failure: skip, never fail */
-        ctx->resp_ctx = NULL;
-        g->tap_dropped++;
-        return ctx;
+        goto dropped;
     }
 
     /* the NOTIFY waits in tap_pkt for tap_open */
+    return ctx;
+
+dropped:
+
+    ctx->resp_ctx = NULL;
+    g->tap_dropped++;
     return ctx;
 }
 
@@ -1557,7 +1586,7 @@ ngx_http_xngin_tap_drop(ngx_http_xngin_ctx_t *rctx)
 static void
 ngx_http_xngin_tap_finish(ngx_http_xngin_ctx_t *rctx, ngx_uint_t send_abort)
 {
-    ngx_http_xngin_conn_t *conn = rctx->conn;
+    ngx_http_xngin_conn_t  *conn = rctx->conn;
 
     ngx_http_xngin_tap_drop(rctx);
 
@@ -1586,29 +1615,29 @@ ngx_http_xngin_tap_finish(ngx_http_xngin_ctx_t *rctx, ngx_uint_t send_abort)
 }
 
 
-/* queue the tap's terminal BODY frame (`fl`: LAST, maybe TRUNCATED)
+/* queue the tap's terminal BODY frame (`flags`: LAST, maybe TRUNCATED)
    and finish the tap, with ABORT when that fails.  A pending frame past
    the tap share of the send queue (conn_tap_room) is dropped: the LAST
    goes out empty, TRUNCATED */
 static void
-ngx_http_xngin_tap_last(ngx_http_xngin_ctx_t *rctx, uint32_t fl)
+ngx_http_xngin_tap_last(ngx_http_xngin_ctx_t *rctx, uint32_t flags)
 {
-    ngx_http_xngin_conn_t *conn = rctx->conn;
+    ngx_http_xngin_conn_t  *conn = rctx->conn;
 
     if (rctx->tap_pkt
         && !ngx_http_xngin_conn_tap_room(conn, rctx->tap_pkt))
     {
         ngx_http_xngin_tap_drop(rctx);
-        fl |= XNAP_FL_BODY_TRUNCATED;
+        flags |= XNAP_FL_BODY_TRUNCATED;
     }
 
     if (rctx->tap_pkt) {
-        if (ngx_http_xngin_tap_commit(rctx, fl) != NGX_OK) {
+        if (ngx_http_xngin_tap_commit(rctx, flags) != NGX_OK) {
             goto failed;
         }
 
     } else if (ngx_http_xngin_conn_queue(conn,
-                   XNAP_FRAME_BODY | XNAP_FRAME_TAP, fl,
+                   XNAP_FRAME_BODY | XNAP_FRAME_TAP, flags,
                    rctx->stream_id, rctx->frame_id++, NULL, 0)
                != NGX_OK)
     {
@@ -1616,7 +1645,7 @@ ngx_http_xngin_tap_last(ngx_http_xngin_ctx_t *rctx, uint32_t fl)
     }
 
     /* conn was picked from the group tap_start counted on */
-    if (fl & XNAP_FL_BODY_TRUNCATED) {
+    if (flags & XNAP_FL_BODY_TRUNCATED) {
         conn->agent->group->tap_trunc++;
     }
 
@@ -1660,15 +1689,15 @@ static void
 ngx_http_xngin_tap_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *rctx,
     ngx_chain_t *in)
 {
-    ngx_http_xngin_loc_conf_t *lcf;
-    ngx_http_xngin_conn_t     *conn = rctx->conn;
-    ngx_chain_t               *cl;
-    ngx_buf_t                 *b;
-    size_t                     chunk_max, room, n, want, left, est, k;
-    off_t                      cl_n;
-    uint32_t                   fl;
-    unsigned                   last, chain_last, flush;
-    u_char                    *mpos, *p;
+    ngx_http_xngin_loc_conf_t  *lcf;
+    ngx_http_xngin_conn_t      *conn = rctx->conn;
+    ngx_chain_t                *cl;
+    ngx_buf_t                  *b;
+    size_t                      chunk_max, room, n, want, left, est, k;
+    off_t                       declared;
+    uint32_t                    fl;
+    unsigned                    last, chain_last, flush;
+    u_char                     *mpos, *p;
 
     /* conn != NULL: every path that clears it either finishes the tap
        (state DONE) or detaches resp_ctx, and the body filter calls us
@@ -1698,7 +1727,7 @@ ngx_http_xngin_tap_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *rctx,
         flush |= b->flush;
     }
 
-    cl_n = r->headers_out.content_length_n;
+    declared = r->headers_out.content_length_n;
 
     for (cl = in; cl && rctx->state == XNAP_ST_SENT; cl = cl->next) {
         b = cl->buf;
@@ -1759,9 +1788,9 @@ ngx_http_xngin_tap_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *rctx,
                    least this call's), else unknown — a full frame */
                 if (chain_last) {
                     est = left;
-                } else if (cl_n >= 0) {
-                    est = (cl_n > (off_t) rctx->tap_len)
-                          ? (size_t) (cl_n - rctx->tap_len) : 0;
+                } else if (declared >= 0) {
+                    est = (declared > (off_t) rctx->tap_len)
+                          ? (size_t) (declared - rctx->tap_len) : 0;
                     est = ngx_max(est, left);
                 } else {
                     est = chunk_max;
@@ -2352,7 +2381,8 @@ ngx_http_xngin_resp_notify_bound(ngx_http_request_t *r)
 }
 
 
-/* keep a tap's encoded NOTIFY for tap_open */
+/* keep a tap's encoded NOTIFY in tap_pkt (tap_fill: its length) for
+   tap_open, which queues it; tap_pkt then holds BODY frames */
 static void
 ngx_http_xngin_tap_pend(ngx_http_xngin_ctx_t *rctx, ngx_xnap_pkt_t *pkt,
     size_t len)

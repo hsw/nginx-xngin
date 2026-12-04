@@ -23,9 +23,10 @@
   goes to the client unchanged; the upstream request is unchanged too
   (`Range` forwarded). No verdict is awaited; a tap is skipped when no
   agent conn has room, cut at 10 s or at the conn's send-queue mark
-  (half of it on a group that also inspects requests), and ends where file-backed body bytes start (`sendfile on`). Works without `xngin_enable`; stops with
-  `xngin_response off`. SPEC §4.5.1, config-reference "Async response
-  tap"
+  (half of it on a group that also inspects requests), and ends where
+  file-backed body bytes start (`sendfile on`). Works without
+  `xngin_enable`; stops with `xngin_response off`. SPEC §4.5.1,
+  config-reference "Async response tap"
 - `xngin_response_types mime ...` (http, server, location; default
   `*`): Content-Types held or tapped
 - `xngin_response_group` works without `xngin_group` (tap; hold with
