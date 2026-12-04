@@ -11,9 +11,10 @@
 //! Defaults: see `usage`. A bad command line or list exits with status
 //! 2; failing to open --events, start the runtime or listen, with 1.
 //! SIGTERM or SIGINT: stop listening, write the queued events and exit
-//! 0; if the writer is not done in 5 s (or on a second signal), exit 1
-//! with the events still queued counted as `lost`.
-//! SIGHUP: reopen --events (after a rotation renamed it).
+//! 0; if the writer is not done 5 s after the signal (or on a second
+//! signal), exit 1 with the events possibly lost counted as `lost`.
+//! SIGHUP: reopen --events (after a rotation renamed it). All three are
+//! handled from the start, before the lists load.
 //!
 //! nginx copies response bodies to the agent with `xngin_response
 //! async` (a tap: the client never waits for the agent). Each body is
@@ -41,9 +42,11 @@ use std::io::{BufWriter, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{sync_channel, RecvTimeoutError};
-use std::time::Duration;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use tokio::signal::unix::{signal, SignalKind};
+use tokio::sync::Notify;
 use xngin_rs::Server;
 
 use phrases::ListOpts;
@@ -101,53 +104,27 @@ fn open_events(path: &str) -> std::io::Result<std::fs::File> {
         .open(path)
 }
 
-/// Events the writer has written out (or failed to: see
-/// `write_errors`); the rest of the hits not dropped are still queued.
+/// Events the writer has handed to the output in a batch it finished
+/// (or failed to: see `write_errors`).
 static WRITTEN: AtomicU64 = AtomicU64::new(0);
 
-/// Events still queued when a stop gave up waiting for the writer.
+/// Events possibly lost when a stop gave up waiting for the writer: the
+/// ones still queued, plus the writer's unfinished batch (some of which
+/// may have reached the output).
 static LOST: AtomicU64 = AtomicU64::new(0);
 
-/// How long a stop waits for the writer to write the queued events.
+/// How long a stop waits for the writer, from the first stop signal.
 const STOP_WAIT: Duration = Duration::from_secs(5);
 
-/// After SIGTERM or SIGINT: wait for the writer, at most [`STOP_WAIT`];
-/// a second SIGTERM or SIGINT ends the wait at once. False: it did not
-/// finish.
-fn wait_for_writer(writer: &std::thread::JoinHandle<()>) -> bool {
-    // the agent's runtime is gone: a small one for the signals
-    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    else {
-        return writer.is_finished();
-    };
-    rt.block_on(async {
-        async fn next(s: &mut Option<tokio::signal::unix::Signal>) {
-            match s {
-                Some(s) => {
-                    s.recv().await;
-                }
-                None => std::future::pending().await,
-            }
-        }
-        let (mut term, mut int) = (
-            signal(SignalKind::terminate()).ok(),
-            signal(SignalKind::interrupt()).ok(),
-        );
-        let deadline = tokio::time::sleep(STOP_WAIT);
-        tokio::pin!(deadline);
-        while !writer.is_finished() {
-            tokio::select! {
-                _ = &mut deadline => return false,
-                _ = next(&mut term) => return false,
-                _ = next(&mut int) => return false,
-                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
-            }
-        }
-        true
-    })
-}
+/// How long after [`STOP_WAIT`] (or after a second stop signal) the
+/// watchdog ends the process, whatever main is blocked on.
+const STOP_MARGIN: Duration = Duration::from_millis(500);
+
+/// The first SIGTERM or SIGINT: when it came, and its name.
+static STOP: OnceLock<(Instant, &'static str)> = OnceLock::new();
+
+/// Set by a second SIGTERM or SIGINT: stop waiting for the writer.
+static HURRY: AtomicBool = AtomicBool::new(false);
 
 /// Set on SIGHUP: the writer reopens --events.
 static REOPEN: AtomicBool = AtomicBool::new(false);
@@ -159,6 +136,87 @@ const WRITER_TICK: Duration = Duration::from_millis(100);
 /// flushes and looks at [`REOPEN`]: a queue that never runs empty still
 /// lets a rotation through.
 const WRITER_BATCH: u64 = 256;
+
+/// Handle SIGTERM, SIGINT and SIGHUP from now on, on a thread of their
+/// own; called before anything slow, so a reload or a stop during
+/// startup does not kill the agent (SIGHUP's default action would).
+/// SIGHUP sets [`REOPEN`]. The first SIGTERM or SIGINT sets [`STOP`] and
+/// wakes `stop`; a later one sets [`HURRY`]. The thread writes nothing,
+/// so a stuck stderr cannot hold it, and it is the stop's watchdog: it
+/// exits 1 [`STOP_WAIT`] plus [`STOP_MARGIN`] after the first stop
+/// signal, or [`STOP_MARGIN`] after a second one.
+fn handle_signals(stop: Arc<Notify>) {
+    async fn until(t: Option<tokio::time::Instant>) {
+        match t {
+            Some(t) => tokio::time::sleep_until(t).await,
+            None => std::future::pending().await,
+        }
+    }
+    let (ok_tx, ok_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let rt = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt,
+            Err(e) => return drop(ok_tx.send(Err(e))),
+        };
+        rt.block_on(async move {
+            let (mut term, mut int, mut hup) = match (|| {
+                Ok((
+                    signal(SignalKind::terminate())?,
+                    signal(SignalKind::interrupt())?,
+                    signal(SignalKind::hangup())?,
+                ))
+            })() {
+                Ok(s) => {
+                    let _ = ok_tx.send(Ok(()));
+                    s
+                }
+                Err(e) => return drop(ok_tx.send(Err(e))),
+            };
+            let mut exit_at = None;
+            loop {
+                let name = tokio::select! {
+                    _ = hup.recv() => {
+                        REOPEN.store(true, Relaxed);
+                        continue;
+                    }
+                    _ = term.recv() => "SIGTERM",
+                    _ = int.recv() => "SIGINT",
+                    _ = until(exit_at) => std::process::exit(1),
+                };
+                let now = tokio::time::Instant::now();
+                if STOP.set((now.into_std(), name)).is_ok() {
+                    exit_at = Some(now + STOP_WAIT + STOP_MARGIN);
+                    stop.notify_one();
+                } else {
+                    HURRY.store(true, Relaxed);
+                    exit_at = exit_at.min(Some(now + STOP_MARGIN));
+                }
+            }
+        })
+    });
+    match ok_rx.recv() {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => fail(&format!("signals: {e}")),
+        Err(_) => fail("signals: the signal thread ended"),
+    }
+}
+
+/// After the first SIGTERM or SIGINT: wait for the writer until
+/// [`STOP_WAIT`] after the signal, or a second one. False: it did not
+/// finish.
+fn wait_for_writer(writer: &std::thread::JoinHandle<()>) -> bool {
+    let since = STOP.get().map_or_else(Instant::now, |s| s.0);
+    while !writer.is_finished() {
+        if HURRY.load(Relaxed) || since.elapsed() >= STOP_WAIT {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    true
+}
 
 /// SIGHUP: write out what the old file still has buffered, then go on in
 /// a fresh open of `path` (a rotation renamed the old one). If the open
@@ -288,6 +346,8 @@ fn main() {
         })
         .collect();
     let o = parse_args(&args);
+    let stop = Arc::new(Notify::new());
+    handle_signals(stop.clone());
     // startup errors exit here, before anything listens
     let m = phrases::load(o.pm_file.as_deref(), o.re_file.as_deref(), &o.lists)
         .unwrap_or_else(|e| die(&e));
@@ -379,18 +439,6 @@ fn main() {
         .unwrap_or_else(|e| fail(&format!("runtime: {e}")));
     let periodic = stats_line.clone();
     rt.block_on(async move {
-        // before the listening line: from then on a SIGTERM or SIGINT
-        // stops the agent cleanly
-        let on = |k| signal(k).unwrap_or_else(|e| fail(&format!("signals: {e}")));
-        let (mut term, mut int) = (on(SignalKind::terminate()), on(SignalKind::interrupt()));
-        // SIGHUP reopens --events (a no-op for stdout); unhandled, it
-        // would kill the agent
-        let mut hup = on(SignalKind::hangup());
-        tokio::spawn(async move {
-            while hup.recv().await.is_some() {
-                REOPEN.store(true, Relaxed);
-            }
-        });
         if o.stats_interval > 0 {
             let every = Duration::from_secs(o.stats_interval);
             tokio::spawn(async move {
@@ -412,8 +460,12 @@ fn main() {
                     fail(&format!("{}: {e}", o.listen));
                 }
             }
-            _ = term.recv() => say!("leak_watch: SIGTERM, stopping"),
-            _ = int.recv() => say!("leak_watch: SIGINT, stopping"),
+            // a diagnostic that blocks (stderr on a full pipe) is
+            // bounded by the signal thread's watchdog
+            _ = stop.notified() => say!(
+                "leak_watch: {}, stopping",
+                STOP.get().map_or("a signal", |s| s.1)
+            ),
         }
     });
     // stops accepting and ends every conn and sink (a tap still open
@@ -434,7 +486,7 @@ fn main() {
     }
     if !finished {
         say!(
-            "leak_watch: the event writer did not finish; {} events lost",
+            "leak_watch: the event writer did not finish; at most {} events lost",
             LOST.load(Relaxed)
         );
         std::process::exit(1);

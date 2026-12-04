@@ -203,11 +203,15 @@ after each one.
 SIGTERM or SIGINT stops the agent cleanly: it stops listening, ends its
 conns (a tap still open counts as `aborted`), writes every event still
 queued, prints a last stats line (unless `--stats-interval 0`) and
-exits 0. It waits up to 5 s for the writer: when the events output is
-stuck (a full disk, a pipe nobody reads), or on a second SIGTERM or
-SIGINT, it exits 1 at once, and the events still queued are lost and
-counted as `lost` in the last stats line. Events still queued when it
-is killed (SIGKILL) or crashes are lost uncounted.
+exits 0. It waits for the writer up to 5 s after the signal. When the
+events output is stuck (a full disk, a pipe nobody reads), or on a
+second SIGTERM or SIGINT, it gives up and exits 1. The events it may
+not have written are counted as `lost` in the last stats line; that is
+an upper bound, since the writer's last batch counts whole even if part
+of it went out. If stderr is stuck too, the stats line and the messages
+may not get out, but the agent still exits 1 half a second later.
+Events still queued when it is killed (SIGKILL) or crashes are lost
+uncounted.
 
 SIGHUP reopens `--events PATH`: after a rotation renamed the file, the
 agent writes what it still buffers to the renamed one and goes on in a
@@ -260,6 +264,13 @@ nginx then names `server unix:/run/leak_watch/leak.sock;` in the
 agent group. The stats lines go to the journal; `systemctl reload`
 reopens the events file.
 
+The unit is `Type=simple`, so systemd counts the agent as started
+before it has loaded its lists and opened its socket, and a reload or
+a stop can come during that time. The agent handles SIGHUP, SIGTERM
+and SIGINT before it loads anything, so neither kills it uncleanly: a
+reload then at most reopens the file just opened, and a stop during
+startup takes effect once it is up.
+
 ## Scaling
 
 Sinks run inline on their connection's read loop: one agent conn
@@ -291,7 +302,7 @@ leak_watch: stats responses=N truncated=N decode_partial=N decode_error=N unsupp
 | `aborted` | taps that ended before their last frame: the engine aborted them, the conn was lost, or the agent stopped. Their bodies were not scanned whole and they are not in `responses` |
 | `taps_skipped` | taps the SDK skipped because their conn had no tap slot free: not scanned at all. When it grows, raise `--tap-max` |
 | `write_errors` | failed event writes or flushes; the first is reported on stderr |
-| `lost` | events still queued when a stop gave up on the writer (see Events); 0 otherwise |
+| `lost` | at most this many events lost when a stop gave up on the writer (see Events); 0 otherwise |
 
 With `--stats-json` the line is one JSON object instead (keys sorted),
 with the same counters, `ts` (Unix time) and `pattern_hits`: the hits

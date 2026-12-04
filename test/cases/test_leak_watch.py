@@ -483,12 +483,14 @@ def test_stop_writes_every_queued_event(stack, tmp_path, leak_watch_bin,
         be.close()
 
 
-@pytest.mark.parametrize("second", [False, True], ids=["wait", "second"])
+@pytest.mark.parametrize("second", [None, 0.5, 0.0],
+                         ids=["wait", "second", "pair"])
 def test_stop_gives_up_on_a_stuck_writer(stack, tmp_path, leak_watch_bin,
                                          second):
     """the events output never takes the queued events: the stop waits
-    5 s for the writer (or until a second SIGTERM), then exits 1 with
-    the events still queued counted as lost"""
+    5 s for the writer (or until a second SIGTERM or SIGINT, even one
+    right behind the first), then exits 1 with the events possibly
+    lost counted as lost"""
     n = 400
     be = Backend({"/p": _route("text/html", _page(b"SQL syntax error"))})
     rd = None
@@ -497,22 +499,51 @@ def test_stop_gives_up_on_a_stuck_writer(stack, tmp_path, leak_watch_bin,
         proc = s.agents[0].proc
         t0 = time.time()
         proc.send_signal(signal.SIGTERM)
-        if second:
-            time.sleep(0.5)
+        if second is not None:
+            time.sleep(second)
             assert proc.poll() is None
-            proc.send_signal(signal.SIGTERM)
+            proc.send_signal(signal.SIGINT)
         assert proc.wait(timeout=8) == 1
         took = time.time() - t0
-        assert (took < 2.0) if second else (4.5 < took < 6.5), took
+        assert ((took < 2.0) if second is not None
+                else (4.5 < took < 6.5)), took
         st = _stats(s)
         assert st["hits"] == n and 0 < st["lost"] <= n, st
-        # what reached the pipe plus what was counted lost covers every
-        # event (a batch half in the pipe counts as lost whole)
+        # lost is an upper bound: what reached the pipe plus what was
+        # counted lost covers every event (a batch half in the pipe
+        # counts as lost whole)
         whole = [x for x in _read_all(rd).split(b"\n")[:-1]]
         assert len(whole) + st["lost"] >= n, (len(whole), st)
     finally:
         if rd is not None:
             os.close(rd)
+        be.close()
+
+
+def test_stop_bounded_with_stderr_stuck(stack, tmp_path, leak_watch_bin):
+    """events (stdout) and stderr share a pipe nobody reads: the stop
+    diagnostic and the stats lines block as well as the writer, yet the
+    agent exits 1 within the stop's bound"""
+    n = 400
+    be = Backend({"/p": _route("text/html", _page(b"SQL syntax error"))})
+    out = tmp_path / "out.fifo"
+    os.mkfifo(out)
+    rd = os.open(out, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        s, _ = _start(stack, tmp_path, leak_watch_bin, be, "--pm-file", PM,
+                      extra=("--events", "-"),
+                      wrap=("sh", "-c", 'exec "$@" >"$0" 2>&1', str(out)))
+        for _ in range(n):
+            assert raw_get(s.listen_port, "/w/p", headers=HOST)[0] == 200
+        time.sleep(1.0)             # the writer fills the pipe and blocks
+        proc = s.agents[0].proc
+        assert proc.poll() is None
+        t0 = time.time()
+        proc.send_signal(signal.SIGTERM)
+        assert proc.wait(timeout=10) == 1
+        assert time.time() - t0 < 6.5, time.time() - t0
+    finally:
+        os.close(rd)
         be.close()
 
 
@@ -577,6 +608,35 @@ def test_sighup_reopens_events(stack, tmp_path, leak_watch_bin):
         assert s.agents[0].proc.poll() is None
     finally:
         be.close()
+
+
+def test_signals_during_startup(tmp_path, leak_watch_bin):
+    """a SIGHUP while the lists load (a reload right after systemd
+    started the agent) does not kill it, and a SIGTERM then stops it
+    once it is up"""
+    pm = tmp_path / "pm.fifo"
+    os.mkfifo(pm)
+    sock = tmp_path / "lw.sock"
+    proc = subprocess.Popen(
+        [leak_watch_bin, "--listen", f"unix:{sock}", "--pm-file", str(pm),
+         "--events", str(tmp_path / "ev.jsonl"), "--stats-interval", "0"],
+        stderr=subprocess.PIPE, text=True)
+    try:
+        # opening the FIFO blocks the load until the list is written
+        time.sleep(0.5)
+        proc.send_signal(signal.SIGHUP)
+        time.sleep(0.3)
+        assert proc.poll() is None, "SIGHUP during startup killed it"
+        proc.send_signal(signal.SIGTERM)
+        with open(pm, "w") as f:
+            f.write(PM)
+        _, err = proc.communicate(timeout=10)
+        assert proc.returncode == 0, (proc.returncode, err)
+        assert "listening on" in err and "SIGTERM, stopping" in err, err
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
 
 
 def test_events_file_mode(tmp_path, leak_watch_bin):
