@@ -15,6 +15,8 @@ import os
 import socket
 import time
 
+import pytest
+
 import xnap
 
 
@@ -275,6 +277,69 @@ def test_async_upload_timer_outlives_error_page_hop(stack):
             sock.close()
     finally:
         hang.close()
+    assert "exited on signal" not in s.error_log()
+
+
+def _recv_response(sock):
+    """status and body length of one Content-Length response"""
+    data = b""
+    while b"\r\n\r\n" not in data:
+        chunk = sock.recv(65536)
+        if not chunk:
+            break
+        data += chunk
+    head, _, body = data.partition(b"\r\n\r\n")
+    n = 0
+    for line in head.split(b"\r\n")[1:]:
+        k, _, v = line.partition(b":")
+        if k.strip().lower() == b"content-length":
+            n = int(v)
+    while len(body) < n:
+        chunk = sock.recv(65536)
+        if not chunk:
+            break
+        body += chunk
+    return int(head.split(None, 2)[1]), len(body)
+
+
+@pytest.mark.parametrize("withhold", [False, True],
+                         ids=["body-sent", "body-withheld"])
+def test_async_discarded_body_released_at_timeout(stack, withhold):
+    """async + body inspection on a static location: nginx discards the
+    request body (at once when it came with the headers, or reading it
+    in the background), so the body filter never sends BODY LAST.  The
+    timer must free the slot at the step timeout while the slow
+    response is still being sent, instead of re-arming until it ends"""
+    blocks = ("location = /static.bin { xngin_enable on;\n"
+              "  xngin_group waf; xngin_mode async;\n"
+              "  xngin_body_inspect on; xngin_timeout 200ms;\n"
+              "  limit_rate 64k; }")
+    s = stack(agents_rules=[ALLOW], loc_blocks=blocks).start()
+    size = 256 * 1024
+    os.makedirs(os.path.join(s.root, "html"), exist_ok=True)
+    with open(os.path.join(s.root, "html", "static.bin"), "wb") as f:
+        f.write(b"s" * size)
+    sock = socket.create_connection(("127.0.0.1", s.listen_port),
+                                    timeout=10)
+    try:
+        t0 = time.time()
+        sock.sendall(b"GET /static.bin HTTP/1.1\r\nHost: x\r\n"
+                     b"Content-Length: 5\r\nConnection: close\r\n\r\n"
+                     + (b"" if withhold else b"xxxxx"))
+        assert _wait(lambda: _streams(s) == 1)
+        assert _wait(lambda: s.agents[0].stats().get("aborts", 0) >= 1,
+                     deadline=1.5), \
+            "stream of a discarded body not ABORTed at the timeout"
+        t_abort = time.time() - t0
+        assert _streams(s) == 0
+        st, n = _recv_response(sock)
+        t_end = time.time() - t0
+    finally:
+        sock.close()
+    assert st == 200 and n == size
+    # the slot was freed while the response was still being sent
+    assert t_end - t_abort > 1.0, (t_abort, t_end)
+    assert s.agents[0].stats().get("verdicts", 0) == 0
     assert "exited on signal" not in s.error_log()
 
 

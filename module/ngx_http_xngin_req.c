@@ -852,7 +852,7 @@ ngx_http_xngin_request_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
     u_char                    *pos;
     uint32_t                   flags;
     int64_t                    t0;
-    unsigned                   last, over;
+    unsigned                   last, over, qfail;
 
     ctx = ngx_http_get_module_ctx(r, ngx_http_xngin_module);
     if (ctx == NULL || !ctx->body_track) {
@@ -926,6 +926,7 @@ ngx_http_xngin_request_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
     }
 
     chunk_max = ngx_http_xngin_chunk_max(conn);
+    qfail = 0;
 
     t0 = ngx_http_xngin_t0();
 
@@ -947,6 +948,7 @@ ngx_http_xngin_request_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
                                               ctx->frame_id++, NULL, 0)
                     != NGX_OK)
                 {
+                    qfail = 1;
                     goto done;
                 }
                 ctx->body_stream = 0;
@@ -984,6 +986,7 @@ ngx_http_xngin_request_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
             }
 
             if (qrc != NGX_OK) {
+                qfail = 1;
                 goto done;   /* conn_failed will resolve the request */
             }
 
@@ -1002,8 +1005,16 @@ ngx_http_xngin_request_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
 
 done:
 
-    if (!ctx->body_stream && ctx->stream_async && ctx->conn == conn
-        && ctx->state == XNAP_ST_DONE)
+    if (qfail && ctx->stream_async && ctx->state == XNAP_ST_DONE) {
+        /* an async stream that lost a frame never gets its full body
+           or its LAST: stop feeding it, and its timer, still armed
+           from dispatch, frees the slot.  A blocking stream keeps
+           body_stream: its verdict timer and conn_failed defer to
+           body_post while it is set */
+        ctx->body_stream = 0;
+
+    } else if (!ctx->body_stream && ctx->stream_async && ctx->conn == conn
+               && ctx->state == XNAP_ST_DONE)
     {
         /* an async stream got its LAST: the agent's answer is due
            from now on */
@@ -1243,6 +1254,37 @@ ngx_http_xngin_async_release(ngx_http_xngin_ctx_t *ctx, ngx_uint_t abort)
 }
 
 
+/* can the rest of the request body still pass the request body
+   filter?  Not once nginx discards it: an HTTP/1 discard either
+   finishes at once (content_length_n drops to 0) or runs in the
+   background (discard_body), an HTTP/2 one skips the DATA frames
+   (skip_data), and a response under way with no body read started
+   (HTTP/3 discards by ignoring the body) never reads it.  Nor once a
+   started read is over (rest 0): the filter saw the last buf then,
+   and a stream still open missed its LAST */
+static ngx_uint_t
+ngx_http_xngin_body_feedable(ngx_http_request_t *r)
+{
+    if (r->request_body) {
+        return r->request_body->rest != 0;
+    }
+
+    if (r->discard_body || r->header_sent
+        || r->headers_in.content_length_n == 0)
+    {
+        return 0;
+    }
+
+#if (NGX_HTTP_V2)
+    if (r->stream && r->stream->skip_data) {
+        return 0;
+    }
+#endif
+
+    return 1;
+}
+
+
 /* an async step's stream has no verdict wait of its own: this timer
    frees its slot when the agent does not answer.  Kept apart from
    ctx->timer, which a later blocking step and resume() own */
@@ -1258,7 +1300,8 @@ ngx_http_xngin_async_timeout(ngx_event_t *ev)
     }
 
     if (ctx->body_stream
-        && ngx_http_get_module_ctx(ctx->r, ngx_http_xngin_module) == ctx)
+        && ngx_http_get_module_ctx(ctx->r, ngx_http_xngin_module) == ctx
+        && ngx_http_xngin_body_feedable(ctx->r))
     {
         /* the upload still feeds the stream: the request body filter
            re-arms with a fresh deadline when it sends LAST.  Check
