@@ -15,6 +15,12 @@
   `decode_body`/`Request::decoded_body` (Rust),
   `DecodeBody`/`Request.DecodedBody` (Go). The module no longer links
   zlib or libbrotlidec
+- Config bounds checked at load: `server ... weight=` is 1–256;
+  `xngin_timeout` and the per-step `timeout=` are 1ms–10m (`0` was
+  accepted); the agent conns every worker opens (`keepalive` ×
+  `weight` summed over all servers of all groups) must stay below
+  `worker_connections`. Each check fails `nginx -t` instead of starting
+  workers that exhaust memory or connection slots
 
 ### Added
 - `xngin_response async`: a passive response tap. The engine copies
@@ -230,6 +236,11 @@
   declared up front or chunked mid-upload, instead of being proxied
   uninspected under a cached allow. A declared over-cap body on a
   cached deny gets the 413 too, rather than the cached status
+- An `xngin_response on` allow verdict that sets status 204 or 304 no
+  longer writes a body after the headers: the held body, a `res-body`
+  replacement, and upstream bytes that arrive after an early verdict
+  are dropped. Before, the next response on the keep-alive
+  connection started with those bytes
 - A subrequest (e.g. `mirror`) into an `xngin_response on` location
   no longer strips `Range`: it removed it from the header list the
   subrequest shares with the main request
