@@ -2024,6 +2024,50 @@ def test_resolve_rediscovery(stack):
     assert st == 200, "agent never came up after DNS change"
 
 
+def test_reresolve_of_connecting_conn_still_holds(stack):
+    """A conn to an address DNS drops (connected, no AGENT_HELLO yet) is
+    closed by the re-resolve: that is not a failed attempt, so its
+    attempt at the new address holds requests again during the
+    agent's slow HELLO instead of failing them at once."""
+    state = {"n": 0}
+
+    def answer():
+        state["n"] += 1
+        # the first resolution (A + AAAA query) answers 127.0.0.2
+        return "127.0.0.2" if state["n"] <= 2 else "127.0.0.1"
+
+    dns = _DnsStub(answer)
+    s = stack(agents_rules=[dict(ALLOW, hello_delay=1.0)], tcp_agents=True,
+              server_hosts=["agent.test"], server_suffix=[" resolve"],
+              group_extra="resolve_interval 5s;",
+              main_extra=f"resolver 127.0.0.1:{dns.port} valid=1s;",
+              timeout="3s", loglevel="notice", agent_ready=False)
+    # listens but never accepts: the connect completes, HELLO never comes
+    silent = socket.socket()
+    try:
+        silent.bind(("127.0.0.2", s.agents[0].port))
+        silent.listen(8)
+        s.start()
+
+        # second notice: the move off the silent address
+        deadline = time.monotonic() + 20
+        while s.error_log().count("re-resolved to") < 2:
+            assert time.monotonic() < deadline, "no second re-resolve"
+            time.sleep(0.05)
+        held0 = s.status()["groups"][0]["held"]
+
+        st = None
+        deadline = time.monotonic() + 8
+        while st != 200:
+            assert time.monotonic() < deadline, f"never 200 (last {st})"
+            st, _, _ = s.request("/")
+            time.sleep(0.05)
+        assert s.status()["groups"][0]["held"] > held0, \
+            "the attempt at the new address held nothing"
+    finally:
+        silent.close()
+
+
 # ---- sequential groups ----
 
 DENY403 = {"default": {"action": "deny", "status": 403,
@@ -2930,13 +2974,14 @@ H2_ORDER = "p,s,a,m"                     # exercise order tracking
 
 
 def _h2_request(s, use_ssl, settings=H2_SETTINGS, window=H2_WINDOW,
-                prios=H2_PRIOS, order=H2_ORDER):
+                prios=H2_PRIOS, order=H2_ORDER, timeout=5):
     scheme = "https" if use_ssl else "http"
-    sock = h2.connect("127.0.0.1", s.listen_port, use_ssl=use_ssl)
+    sock = h2.connect("127.0.0.1", s.listen_port, use_ssl=use_ssl,
+                      timeout=timeout)
     try:
         h2.h2_handshake(sock, settings, window, prios,
                         order=order, scheme=scheme,
-                        authority="127.0.0.1")
+                        authority="127.0.0.1", timeout=timeout)
     finally:
         sock.close()
 
@@ -3102,6 +3147,147 @@ def test_tls_inspect_without_h2(stack):
     n = _last_notify(s.agents[0])
     assert n.get("ja4")
     assert "h2-fp" not in n
+
+
+def _nginx_worker_pid(s):
+    with open(os.path.join(s.root, "nginx.pid")) as f:
+        master = f.read().strip()
+    if not os.path.isfile(f"/proc/{master}/stat"):
+        pytest.skip("needs /proc/<pid>/stat to find the nginx worker")
+    pids = []
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                stat = f.read()
+        except OSError:
+            continue
+        if stat.rsplit(")", 1)[1].split()[1] == master:
+            pids.append(int(pid))
+    assert len(pids) == 1, f"workers of {master}: {pids}"
+    return pids[0]
+
+
+def _pin_worker_idle(s):
+    """Pin the nginx worker to one CPU at SCHED_IDLE; return that CPU.
+    A client pinned to the same CPU then preempts the worker on every
+    wakeup and runs before the worker's next read."""
+    if not hasattr(os, "sched_setaffinity") or \
+            not hasattr(os, "SCHED_IDLE"):
+        pytest.skip("needs sched_setaffinity and SCHED_IDLE")
+    worker = _nginx_worker_pid(s)
+    cpu = max(os.sched_getaffinity(0))
+    try:
+        os.sched_setaffinity(worker, {cpu})
+        os.sched_setscheduler(worker, os.SCHED_IDLE, os.sched_param(0))
+        ok = (os.sched_getaffinity(worker) == {cpu} and
+              os.sched_getscheduler(worker) == os.SCHED_IDLE)
+    except OSError as e:
+        pytest.skip(f"cannot pin the nginx worker: {e}")
+    if not ok:
+        pytest.skip("nginx worker affinity/policy did not stick")
+    return cpu
+
+
+@requires_h2
+def test_h2fp_tls_handshake_done_in_first_call(stack):
+    """Every inspected TLS h2 connection (no 0-RTT) gets an h2
+    fingerprint, also when the client's Finished is already in the
+    socket when the server's first SSL_do_handshake() call reads again.
+    The handshake then completes in that first call, nginx never sets
+    c->ssl->handler, and the h2 capture, which is installed through
+    that handler, is skipped. On loopback this happens when the client
+    is woken on the worker's CPU after the server flight is written and
+    runs before the worker's next read. Forced here: the worker is
+    SCHED_IDLE, so the client's wakeup preempts it, and the client is
+    pinned to the worker's CPU."""
+    s = stack(agents_rules=[ALLOW], ssl=True,
+              main_extra="log_format h2fp '$connection $xngin_h2fp';",
+              loc_extra="access_log logs/h2fp.log h2fp;",
+              srv_extra="xngin_tls_inspect on; xngin_h2_inspect on; "
+                        "http2 on;").start()
+    cpu = _pin_worker_idle(s)
+
+    # a SCHED_IDLE worker on a loaded CPU can take seconds per conn:
+    # generous timeouts keep the outcome a pass/fail, not a timeout
+    n = 20
+    mask = os.sched_getaffinity(0)
+    os.sched_setaffinity(0, {cpu})
+    try:
+        for _ in range(n):
+            _h2_request(s, use_ssl=True, timeout=30)
+    finally:
+        os.sched_setaffinity(0, mask)
+
+    path = os.path.join(s.root, "logs", "h2fp.log")
+    deadline = time.time() + 30
+    lines = []
+    while time.time() < deadline:
+        with open(path) as f:
+            lines = f.read().splitlines()
+        if len(lines) >= n:
+            break
+        time.sleep(0.05)
+    assert len(lines) == n
+    want = h2.akamai_fp(H2_SETTINGS, H2_WINDOW, H2_PRIOS, H2_ORDER)
+    miss = [ln for ln in lines if ln.split(" ", 1)[1] != want]
+    assert not miss, f"{len(miss)}/{n} conns without h2 fp: {miss[:5]}"
+
+
+@requires_h2
+def test_h2fp_tls_fin_after_client_hello(stack):
+    """A client that sends a ClientHello offering h2 and then shuts down
+    its write side is closed at once, not after client_header_timeout:
+    holding back the first handshake read for the h2 fingerprint must
+    not hide a FIN that was already in the socket before that read.
+    Pinned like the test above, so the FIN is queued before the worker
+    reads the ClientHello."""
+    s = stack(agents_rules=[ALLOW], ssl=True, loglevel="info",
+              srv_extra="xngin_tls_inspect on; xngin_h2_inspect on; "
+                        "http2 on; client_header_timeout 10s;").start()
+    cpu = _pin_worker_idle(s)
+
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    ctx.set_alpn_protocols(["h2"])
+
+    n = 5
+    took = []
+    mask = os.sched_getaffinity(0)
+    os.sched_setaffinity(0, {cpu})
+    try:
+        for _ in range(n):
+            out = ssl.MemoryBIO()
+            tls = ctx.wrap_bio(ssl.MemoryBIO(), out,
+                               server_hostname="localhost")
+            with pytest.raises(ssl.SSLWantReadError):
+                tls.do_handshake()
+            hello = out.read()
+            sock = socket.create_connection(("127.0.0.1", s.listen_port),
+                                            timeout=30)
+            try:
+                sock.sendall(hello)
+                sock.shutdown(socket.SHUT_WR)
+                t0 = time.time()
+                try:
+                    while sock.recv(65536):
+                        pass
+                except ConnectionResetError:
+                    pass
+                took.append(round(time.time() - t0, 2))
+            finally:
+                sock.close()
+            # one held conn is enough: stop before paying for the rest
+            if took[-1] >= 5:
+                break
+    finally:
+        os.sched_setaffinity(0, mask)
+
+    assert all(t < 5 for t in took), f"close after FIN took {took} s"
+    with open(os.path.join(s.root, "logs", "error.log")) as f:
+        assert "timed out" not in f.read()
 
 
 # ---- JA4H (per-request HTTP fingerprint) ----

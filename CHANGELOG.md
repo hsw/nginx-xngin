@@ -236,6 +236,31 @@
   one record and then waited for an unrelated event (TCP agents): the
   queue drained at a few dozen KB/s. The engine now writes on while
   the socket takes data
+- Requests that arrive while no agent conn of the group is ready
+  and one is still connecting (worker start, every reload) wait up
+  to `xngin_timeout` for a conn, then get the normal verdict timeout,
+  instead of running the `xngin_fail` policy at once: `fail close` no
+  longer answers 503 and `fail open` no longer passes them
+  uninspected in that window. At most the connecting conns'
+  configured `max_streams` requests wait; a ready but full conn still
+  sheds by policy. A conn whose last attempt failed before
+  AGENT_HELLO holds no requests, so a refused agent still fails fast;
+  an agent that accepts TCP but never sends AGENT_HELLO holds
+  requests (each up to `xngin_timeout`) for its first attempt, up to
+  the 10 s handshake deadline. `xngin_status` counts them per group
+  in `held` and `held_timeout`
+- `$xngin_h2fp` and the `h2-fp` NOTIFY field were empty on some TLS h2
+  connections: when the client's Finished was already in the socket
+  during the first handshake call, nginx completed the handshake and
+  read the h2 preface before the fingerprint capture was attached.
+  On servers with `xngin_h2_inspect`, a TLS connection that negotiates
+  h2 (without accepted 0-RTT) now returns to the event loop once
+  before the first handshake call reads the client's reply
+- `xngin_mode async` with `xngin_body_inspect on` no longer leaves the
+  agent stream open when no BODY `LAST` follows the NOTIFY: a body the
+  content handler discards (static files), a client that leaves
+  mid-upload, or a chunked body past `xngin_body_max` under
+  `xngin_body_uninspectable deny` (413) now ends the stream with ABORT
 - SDK `decode_body`/`DecodeBody` match their doc: trailing bytes
   after a zlib or raw `deflate` stream (Rust, Go) or a `br` stream
   (Rust) are undecodable; a valid zlib `deflate` body over the cap is

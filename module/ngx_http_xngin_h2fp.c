@@ -9,6 +9,9 @@
  *    callback swaps c->ssl->handler on the client's Finished — our
  *    swap runs right after nginx assigns c->recv = ngx_ssl_recv and
  *    before the first app-data read, so we wrap the recv fn there.
+ *    ngx_http_xngin_h2fp_defer() in tls.c makes the first handshake
+ *    call return before it reads the Finished, so nginx has assigned
+ *    c->ssl->handler by then.
  *  - h2c / h3 streams: ls->handler swapped for inspected addrs.  Both
  *    TCP accepts and QUIC stream conns dispatch through it; QUIC
  *    stream conns already have c->recv = ngx_quic_stream_recv.
@@ -299,8 +302,9 @@ ngx_http_xngin_h2fp_attach(ngx_connection_t *c)
 
 /* ClientHello cb marked hello->h2fp; the Finished inbound handshake
    msg is the earliest point where c->ssl->handler is already assigned
-   (nginx sets it after the first SSL_do_handshake) — swap it so we
-   wrap c->recv once it becomes ngx_ssl_recv */
+   (nginx sets it once the first SSL_do_handshake returns WANT_READ,
+   which ngx_http_xngin_h2fp_defer() in tls.c forces for ALPN h2) —
+   swap it so we wrap c->recv once it becomes ngx_ssl_recv */
 void
 ngx_http_xngin_h2fp_ssl_hook(ngx_connection_t *c)
 {

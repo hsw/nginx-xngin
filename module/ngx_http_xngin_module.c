@@ -2176,14 +2176,16 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
 
 /* walk the step chain from ctx->step: dispatch each step, skipping
    fail-open/async steps that can't block the request.  Returns 1 when
-   suspended on a blocking step; 0 when the chain resolved inline
-   (ctx->state DONE, ctx->status set — count ref NOT released, callers
-   own it) */
+   suspended on a blocking step (or, for an early body_stream launch,
+   undone: ctx->state NEW, dispatched 0 — the body is read buffered
+   first); 0 when the chain resolved inline (ctx->state DONE,
+   ctx->status set — count ref NOT released, callers own it) */
 ngx_int_t
 ngx_http_xngin_advance(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
     ngx_http_xngin_loc_conf_t *lcf)
 {
-    ngx_int_t rc;
+    ngx_int_t                rc;
+    ngx_http_xngin_group_t  *g;
 
     while (ctx->step < lcf->steps->nelts) {
 
@@ -2211,14 +2213,34 @@ ngx_http_xngin_advance(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
 
         rc = ngx_http_xngin_dispatch(r, ctx);
 
-        if (rc != NGX_OK) {
+        g = ((ngx_http_xngin_step_t *) lcf->steps->elts)[ctx->step].group;
+
+        if (rc == NGX_BUSY && !ctx->async
+            && ngx_http_xngin_group_can_hold(g))
+        {
+            /* no conn of the group ready, but one still connecting
+               (worker start, reload): wait for it — the step timer
+               below bounds the wait — instead of failing at once */
+
+            if (ctx->body_stream) {
+                /* early dispatch has no conn to stream BODY frames to:
+                   undo it — the body is buffered and the chain
+                   launches from body_post, where it may hold */
+                ctx->body_stream = 0;
+                ctx->dispatched = 0;
+                return 1;
+            }
+
+            ngx_http_xngin_park(ctx, g);
+            g->held++;
+
+        } else if (rc != NGX_OK) {
             ngx_str_set(&ctx->error, "down");
             ctx->cache_status = XNAP_CACHE_BYPASS;
             if (ctx->async) {
                 /* shed the notify — every conn is full, down, or over
                    its send-queue high-water; count it for status */
-                ((ngx_http_xngin_step_t *) lcf->steps->elts)
-                    [ctx->step].group->shed++;
+                g->shed++;
                 ctx->step++;   /* async can't block — move on */
                 continue;
             }
@@ -2446,6 +2468,8 @@ ngx_http_xngin_resume(ngx_http_request_t *r, ngx_int_t status)
            (a fail_streams re-entry from ctx_abort's own ABORT send) */
         return;
     }
+
+    ngx_http_xngin_unpark(ctx);
 
     /* the verdict wait is resolved — drop a still-armed timer before
        it can fire a stale timeout into a resumed request */
