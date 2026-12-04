@@ -146,6 +146,8 @@ def test_hold_mode_needs_request_inspection(stack):
     in that location"""
     for sub, loc in (
             ("rgonly", "xngin_response on; xngin_response_group waf;"),
+            ("rgenable", "xngin_enable on; xngin_response on; "
+                         "xngin_response_group waf;"),
             ("noenable", "xngin_group waf; xngin_response on;"),
             ("enoff", "xngin_enable off; xngin_group waf; "
                       "xngin_response on;")):
@@ -223,10 +225,10 @@ def test_tap_response_group_without_xngin_group(stack):
         be.close()
 
 
-def test_hold_mode_response_group_without_xngin_group(stack):
-    """hold mode with xngin_response_group in place of xngin_group:
-    responses are held and inspected by that group (a response deny
-    reaches the client); no request step, so no request NOTIFY"""
+def test_hold_mode_response_group_needs_xngin_group(stack):
+    """hold mode needs xngin_group, as before: with only
+    xngin_response_group it loads with a warning and neither holds nor
+    inspects (no response deny, no NOTIFY; Range: test_resp_scope)"""
     rules = dict(ALLOW, res_default={"action": "allow"}, res_rules=[{
         "match": {"uri_contains": "/h/deny"},
         "verdict": {"action": "deny", "status": 403}}])
@@ -238,17 +240,16 @@ def test_hold_mode_response_group_without_xngin_group(stack):
             "xngin_response_group waf; xngin_timeout 2s; "
             f"proxy_pass http://127.0.0.1:{be.port}; }}\n"))
         rc, err = s.nginx_t()
-        assert rc == 0 and NO_EFFECT not in err, err
+        assert rc == 0, err
+        assert ("[warn]" in err and "\"xngin_response on\" " + NO_EFFECT
+                in err and "\"xngin_group\"" in err), err
         s.start()
         st, _, body, _ = raw_get(s.listen_port, "/h/p")
         assert st == 200 and body == HTML
-        st, _, _, _ = raw_get(s.listen_port, "/h/deny")
-        assert st == 403
-        stats = wait_stats(s.agents[0], lambda x: x["res_notifies"] >= 2)
-        uris = [r.get("uri") for r in stats["res_streams"]]
-        assert uris == ["/h/p", "/h/deny"], uris
-        assert not any(r["async"] for r in stats["res_streams"])
-        assert stats["notifies"] == stats["res_notifies"] == 2
+        st, _, body, _ = raw_get(s.listen_port, "/h/deny")
+        assert st == 200 and body == HTML
+        time.sleep(0.6)                   # stub stats flush every 0.5 s
+        assert s.agents[0].stats()["notifies"] == 0
     finally:
         be.close()
 

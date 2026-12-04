@@ -981,8 +981,9 @@ ngx_http_xngin_resp_eligible(ngx_http_request_t *r,
     ngx_http_xngin_group_t  *g;
 
     /* upstream and local responses are inspected, except what
-       resp_skip excludes.  Hold mode needs xngin_enable on */
-    if (!lcf->enable || ngx_http_xngin_resp_group(lcf) == NULL
+       resp_skip excludes.  Hold mode needs xngin_enable on and
+       xngin_group (xngin_response_group may name another group) */
+    if (!lcf->enable || lcf->group == NULL
         || ngx_http_xngin_resp_skip(r, ctx))
     {
         return 0;

@@ -36,7 +36,7 @@ RANGE_CASES = {
     "hold": ("", "xngin_enable on; xngin_group waf; xngin_response on;",
              False),
     "hold_response_group": ("", "xngin_enable on; xngin_response on; "
-                                "xngin_response_group waf;", False),
+                                "xngin_response_group waf;", True),
     # async never holds: Range reaches the upstream, with or without a
     # request step
     "async_enable": ("", "xngin_enable on; xngin_group waf; "

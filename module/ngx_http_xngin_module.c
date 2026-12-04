@@ -644,10 +644,9 @@ ngx_http_xngin_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
         conf->group_name = st[0].group_name;
     }
 
-    /* xngin_response_group needs no xngin_group */
+    /* a tap needs no xngin_group; hold mode does, as before */
     if (conf->response_group_name.len
-        && (tap || (conf->enable
-                    && (conf->steps || conf->response == XNAP_RESP_ON))))
+        && (tap || (conf->enable && conf->steps)))
     {
         conf->response_group =
             ngx_http_xngin_group_find(mmcf, &conf->response_group_name);
@@ -680,6 +679,13 @@ ngx_http_xngin_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
                                "xngin: \"xngin_response on\" has no "
                                "effect in this location: it needs "
                                "\"xngin_enable on\" (\"xngin_response "
+                               "async\" taps without it)");
+
+        } else if (conf->response == XNAP_RESP_ON && conf->steps == NULL) {
+            ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
+                               "xngin: \"xngin_response on\" has no "
+                               "effect in this location: it needs "
+                               "\"xngin_group\" (\"xngin_response "
                                "async\" taps without it)");
         }
     }
@@ -1890,8 +1896,7 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
        whose hops are held too.  Main request only: a subrequest is
        never held and shares the main request's header list.  Async
        leaves the upstream request alone */
-    if (lcf->response == XNAP_RESP_ON && lcf->enable
-        && (lcf->group || lcf->response_group)
+    if (lcf->response == XNAP_RESP_ON && lcf->enable && lcf->group
         && r->headers_in.range && r == r->main)
     {
         ngx_str_t         range = ngx_string("range");

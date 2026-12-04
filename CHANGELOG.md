@@ -29,8 +29,8 @@
   config-reference "Async response tap"
 - `xngin_response_types mime ...` (http, server, location; default
   `*`): Content-Types held or tapped
-- `xngin_response_group` works without `xngin_group` (tap; hold with
-  `xngin_enable on`)
+- `xngin_response_group` works without `xngin_group` for
+  `xngin_response async` (hold mode still needs `xngin_group`)
 - `xngin_status` per group: `tap_sent`, `tap_trunc`, `tap_dropped`
 - SDK `decode_prefix`/`Request::decoded_prefix` (Rust) and
   `DecodePrefix`/`Request.DecodedPrefix` (Go): the first `cap` decoded
@@ -135,7 +135,7 @@
   `$xngin_action` on a ban 403 is `-` (was `allow`)
 - `nginx -t` warns in a location where `xngin_response` has no
   effect: no `xngin_group`/`xngin_response_group`, or `on` without
-  `xngin_enable on`
+  `xngin_enable on` or without `xngin_group`
 - **wire-format**: `http-response` `content-length` and `body-len` are
   UINT64 (were UINT32; request `body-len` already was): a length over
   4 GiB no longer overflows the tag or drops `body-len`. The Rust and
