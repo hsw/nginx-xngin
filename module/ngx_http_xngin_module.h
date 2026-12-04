@@ -140,9 +140,10 @@
    request frames */
 #define XNAP_TAP_NOTSENT_LOWAT  (64 * 1024)
 
-/* a tap still open after this long (ms; a slow client paces it) is
-   ended with LAST|TRUNCATED, freeing its stream slot */
-#define XNAP_TAP_DEADLINE   10000
+/* xngin_tap_timeout default (ms): a tap still open after this long (a
+   slow upstream or client paces it) ends LAST|TRUNCATED, freeing its
+   stream slot */
+#define XNAP_TAP_TIMEOUT    10000
 
 extern ngx_module_t ngx_http_xngin_module;
 
@@ -333,7 +334,7 @@ struct ngx_http_xngin_group_s {
     ngx_uint_t               tap_sent;    /* async response taps opened */
     ngx_uint_t               tap_trunc;   /* ... ended LAST|TRUNCATED: cut
                                              at res_body_max, at
-                                             XNAP_TAP_DEADLINE, at the
+                                             xngin_tap_timeout, at the
                                              first file-backed buf or at
                                              the tap share of the send
                                              queue */
@@ -600,6 +601,7 @@ typedef struct {
     ngx_flag_t                body_replace;
     ngx_flag_t                upload_drain;
     ngx_uint_t                response;      /* XNAP_RESP_* */
+    ngx_msec_t                tap_timeout;   /* xngin_tap_timeout */
     ngx_array_t              *res_types_keys;
     ngx_hash_t                res_types;     /* empty: every type */
     size_t                    res_body_max;

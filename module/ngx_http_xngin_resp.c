@@ -1515,11 +1515,12 @@ static void
 ngx_http_xngin_tap_open(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
     ngx_int_t rc)
 {
-    ngx_http_xngin_ctx_t   *rctx = ctx->resp_ctx;
-    ngx_http_xngin_conn_t  *conn = rctx->conn;
-    ngx_xnap_pkt_t         *pkt;
-    ngx_xnap_wbuf_t         wb;
-    uint32_t                flags;
+    ngx_http_xngin_ctx_t       *rctx = ctx->resp_ctx;
+    ngx_http_xngin_conn_t      *conn = rctx->conn;
+    ngx_http_xngin_loc_conf_t  *lcf;
+    ngx_xnap_pkt_t             *pkt;
+    ngx_xnap_wbuf_t             wb;
+    uint32_t                    flags;
 
     rctx->tap_pending = 0;
 
@@ -1578,7 +1579,8 @@ ngx_http_xngin_tap_open(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
         /* no body: the NOTIFY is everything */
         ngx_http_xngin_tap_finish(rctx, 0);
     } else {
-        ngx_add_timer(rctx->timer, XNAP_TAP_DEADLINE);
+        lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
+        ngx_add_timer(rctx->timer, lcf->tap_timeout);
     }
 
     return;
