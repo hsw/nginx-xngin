@@ -54,7 +54,7 @@ worker_processes 1;
 daemon on;
 master_process on;
 
-events {{ worker_connections 512; }}
+events {{ worker_connections {worker_connections}; }}
 
 http {{
     log_format xnginlog '$status act=$xngin_action score=$xngin_score '
@@ -271,7 +271,7 @@ class Stack:
                  group_extra="", extra_groups=None,
                  loc_group="xngin_group waf;", server_blocks=None,
                  module_so=None, backend_delay=0, agent_ready=True,
-                 keepalive=1):
+                 keepalive=1, worker_connections=512):
         self.module_so = MODULE_SO if module_so is None else module_so
         if sub:
             root = os.path.join(root, sub)
@@ -386,6 +386,7 @@ class Stack:
                 load_module=("load_module %s;" % self.module_so
                              if self.module_so else ""),
                 root=root, loglevel=loglevel,
+                worker_connections=worker_connections,
                 backend_port=self.backend_port,
                 listen_port=self.listen_port, listen_opts=listen_opts,
                 ready_sock=self.ready_sock,

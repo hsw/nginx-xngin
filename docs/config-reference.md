@@ -10,7 +10,7 @@ xngin_agent_group waf {
     server agent.svc.local:7777 resolve;    # re-resolved periodically
     keepalive 2;          # conns per worker per weight unit (default 2)
     ping_interval 10s;    # health/RTT probe (default 10s, min 1s)
-    max_streams 256;      # default per-conn cap, min'd with agent's
+    max_streams 4096;     # default per-conn cap, min'd with agent's
     balance hash $binary_remote_addr;  # sticky pick by request key
     resolve_interval 30s;                  # DNS re-resolution period
     ssl on;                        # optional TLS to agents (engine = client)
@@ -44,7 +44,7 @@ xngin_ban_zone bans:1m;         # shm zone for CONTROL-pushed bans;
 | `xngin_timeout 50ms` | 50ms | verdict wait bound, 1ms–10m. Also bounds the wait for an agent conn that is still connecting when none of the group is ready (worker start, reload): a held request waits up to `xngin_timeout` for a conn, then the normal verdict timeout applies |
 | `xngin_fail open\|close` | close | timeout/down: open=proceed, close=503. A request that arrives while no conn of the group is ready and one is still connecting waits for it (up to `xngin_timeout`, at most the connecting conns' configured `max_streams` requests) before this applies; when no conn can become ready (agent refused, handshake failed) it applies at once |
 | `xngin_body_inspect on\|off` | off | capture request body for agent |
-| `xngin_ja4h_inspect on\|off` | on | send the per-request JA4H fingerprint (`ja4h`, `ja4h-raw`) in the request NOTIFY. `off` skips computing it for the NOTIFY (three SHA-256 and a cookie sort per request) and drops both fields; `$xngin_ja4h` still computes when read. Use `off` behind another proxy, where the fingerprint describes that proxy |
+| `xngin_ja4h_inspect on\|off` | on | send the per-request JA4H fingerprint (`ja4h`, `ja4h-raw`) in the request NOTIFY. `off` skips computing it for the NOTIFY (three SHA-256 and a cookie sort per request) and drops both fields; `$xngin_ja4h` still computes when read. Use `off` behind another proxy, where the fingerprint describes that proxy. The cookie parts (JA4H_c/d) cover at most the first 256 cookie fields in wire order: the count is client-controlled and every field is sorted |
 | `xngin_body_max 64k` | 64k | capture cap, applied to declared and streamed (chunked/undeclared) bodies alike; over-cap bodies follow `xngin_body_uninspectable`. Also raises `client_body_buffer_size` so the body stays in memory |
 | `xngin_body_uninspectable deny\|pass` | deny | policy for request bodies that can't be captured in full. `deny`: declared-over-cap → 413 up front; a chunked/undeclared body that grows past `xngin_body_max` → 413 mid-upload. `pass`: the agent gets the first `xngin_body_max` bytes and a `body-truncated`/`BODY TRUNCATED` signal to decide on |
 | `xngin_body_replace on\|off` | on | contract that the agent may send `req-body`. `on` keeps the body in one contiguous buffer (`request_body_in_single_buf`) so it can be swapped; `off` skips that allocation and streams BODY frames as copies — a violating `req-body` is still applied, with a warning |
@@ -52,13 +52,14 @@ xngin_ban_zone bans:1m;         # shm zone for CONTROL-pushed bans;
 | `xngin_cache_key $expr` | — | engine-side cache key template (complex value, e.g. `$binary_remote_addr`) |
 | `xngin_response off\|on\|async` | off | send the response to the agent as a second `http-response` stream (status + headers + body). `on` (hold): hold the response until the agent's verdict, which may rewrite or deny it; needs `xngin_enable on` and `xngin_group`. `async` (tap): copy the first `xngin_res_body_max` body bytes to the agent while the response goes to the client unchanged; no verdict is awaited (see *Async response tap*). BODY frames carry the body undecoded, before nginx's own later output filters (`gzip`, `gunzip`, `sub_filter`, SSI, …) — agents decode `Content-Encoding` themselves and own the undecodable/over-decoded-size policy (SPEC §4.5). Requires the agent to negotiate `CAP_RESP` (a tap also `CAP_ASYNC`, and `CAP_BODY` for a body) — otherwise the response passes through (taps count `tap_dropped`). Main-request responses only: subrequest output (SSI includes, addition-module bodies, `mirror` subrequests) is not inspected — the agent sees the pre-SSI template. `nginx -t` warns in a location where it has no effect (no group; `on` without `xngin_enable on` or without `xngin_group`) |
 | `xngin_response_types mime …` | `*` | Content-Types sent to the agent in both modes (http, server, location). `*` (default) = every response, also one without Content-Type; a list never matches a response without Content-Type. A response of another type is neither held nor tapped |
+| `xngin_tap_timeout <time>` | 10s | `xngin_response async`: a tap still open this long after its NOTIFY ends `LAST\|TRUNCATED` with the bytes already sent, freeing its stream; the client response is not affected. 1ms–10m (server, location) |
 | `xngin_res_body_max 64k` | 64k | response body capture cap for `http-response`, applied to WIRE bytes (before any `Content-Encoding` decode — the decoded-size bound is the agent's job). Hold: larger bodies follow `xngin_res_oversize` (never truncated). Async: the bytes copied per response; a longer body ends the copy with `LAST\|TRUNCATED` |
 | `xngin_res_oversize pass\|fail` | pass | hold mode: policy for responses over `xngin_res_body_max` — declared Content-Length and undeclared-length bodies growing past the cap mid-download. `pass`: release uninspected. `fail`: run the `xngin_fail` policy (503 under `fail close`, pass-through under `fail open`) |
 | `xngin_var <name> <complex>` | — | repeatable; evaluates an nginx variable/expression per request and ships it as `vars` in both NOTIFYs (e.g. `xngin_var tenant $ssl_client_s_dn;`). In a location without a request step, an async tap evaluates them when the response header is sent and does not keep the values for the rest of the request, except `$request_id`; a third-party variable that generates a new value on each evaluation can differ between the tap and the log |
 | `xngin_header_include <name> …` | — | header allowlist for NOTIFY `headers`/`req-headers` KVLs (several names per directive, repeatable; when set, only listed names are sent; a level with its own list replaces the inherited one). The response `headers` KVL always carries `content-encoding` when the response has one, listed or not — the agent needs it to decode the body; one added by `add_header` or a filter after xngin is not seen (SPEC §4.5) |
 | `xngin_header_exclude <name> …` | — | header blocklist (several names per directive, repeatable; a level with its own list replaces the inherited one); use to strip `cookie`, `authorization`, etc. before they cross to remote agents. Excluding `content-encoding` does not remove it from the response `headers` KVL when the response has one (limits: SPEC §4.5) |
 | `xngin_internal on\|off` | on | governs access-phase inspection of subrequests and internal redirects: `on` (default) inspects them like main requests; `off` skips them (`r->internal`, `r != r->main`) — prevents double-counting rate-limit decisions on `error_page`/`try_files` hops. Subrequest *output* is never response-inspected regardless (see `xngin_response`) |
-| `xngin_status` | — | takes no arguments — installs a JSON status content handler on its location (worker, group, conn, and verdict-cache counters). Per group: `shed` (async notifies dropped), `held` (requests held for a connecting conn), `held_timeout` (held requests whose `xngin_timeout` ran out while held), `tap_sent`/`tap_trunc`/`tap_dropped` (async response taps, see *Async response tap*). Usage: `location = /xngin-status { xngin_status; }` |
+| `xngin_status` | — | takes no arguments — installs a JSON status content handler on its location (worker, group, conn, and verdict-cache counters). Per group: `shed` (async notifies dropped), `held` (requests held for a connecting conn), `held_timeout` (held requests whose `xngin_timeout` ran out while held), `tap_sent`/`tap_trunc`/`tap_dropped` (async response taps, see *Async response tap*), `control_dropped` (agent CONTROL ops dropped: over `control_rate`, or a ban the ban store had no room for). Usage: `location = /xngin-status { xngin_status; }` |
 
 **`proxy_request_buffering` interaction**: when `xngin_body_inspect` is
 on, the engine performs its own buffered body read (the agent verdict
@@ -121,7 +122,8 @@ neither. `async` does neither.
   `xngin_response off`.
 - The stream ends `LAST`, or `LAST|TRUNCATED` when the agent has only a
   prefix: the body is longer than `xngin_res_body_max`, the tap was open
-  10 s (fixed; `xngin_timeout` does not apply), file-backed bytes
+  `xngin_tap_timeout` (default 10s; `xngin_timeout` does not apply),
+  file-backed bytes
   follow, or the conn's send queue reached its `send_queue` mark (half
   of it on a group that also serves request inspection or hold).
   `ABORT` when the request ends first. A verdict only stops the copy;
@@ -134,7 +136,7 @@ neither. `async` does neither.
   the file into memory itself; the only option for cache hits) or, for
   proxied responses, `proxy_max_temp_file_size 0`.
 - Streamed responses (`proxy_buffering off`, SSE) are tapped as they
-  flow, up to the cap or the 10 s limit. Not tapped: responses
+  flow, up to the cap or `xngin_tap_timeout`. Not tapped: responses
   assembled by `slice` (warned once per worker), subrequest output, the
   module's own answers and their `error_page` pages, HEAD/1xx/204/304,
   and a multi-range request nginx answers itself (`multipart/byteranges`,
@@ -156,6 +158,13 @@ neither. `async` does neither.
 - An agent that reads one conn in order still sees request frames behind
   the tap bytes already in its receive buffer. With heavy taps and tight
   `xngin_timeout`, give taps their own group (`xngin_response_group`).
+- Capacity: a tap holds a stream from the response header to its
+  `LAST`, so a worker keeps at most `keepalive` × `weight` ×
+  `max_streams` taps open per server (half of that on a group that also
+  serves request inspection or hold), with `max_streams` the smaller of
+  the group's and the agent's. Defaults: 2 × 4096. An open tap's
+  staging buffer grows with the body bytes it has not sent yet (up to one
+  frame); it is not a whole frame up front.
 - `xngin_status` per group: `tap_sent` (taps opened), `tap_trunc`
   (ended `LAST|TRUNCATED`), `tap_dropped` (skipped).
 
@@ -163,13 +172,14 @@ neither. `async` does neither.
 
 | directive | default | notes |
 |---|---|---|
-| `server <addr>` | — | `unix:/path` or `host:port`; `weight=` (1–256), `max_streams=`, `backup`, `resolve` params. `backup` conns are only used when no primary agent is ready. `resolve` re-resolves the hostname on `resolve_interval` via the nginx `resolver` |
+| `server <addr>` | — | `unix:/path` or `host:port`; `weight=` (1–256), `max_streams=` (1–65536, overrides the group's), `backup`, `resolve` params. `backup` conns are only used when no primary agent is ready. `resolve` re-resolves the hostname on `resolve_interval` via the nginx `resolver` |
 | `balance hash <complex>` | — | sticky pick by a per-request key (e.g. `balance hash $binary_remote_addr;`): the key maps to an **agent**, then a live conn on it — `keepalive` conns of one agent share its bucket and a downed agent only remaps its own keys |
 | `resolve_interval <t>` | 30s | re-resolution period for `resolve` servers |
 | `keepalive n` | 2 | conns per worker per weight unit (1–64). Every worker opens `keepalive` × `weight` conns per server, summed over all groups; the sum must stay below `worker_connections` (`nginx -t` fails otherwise) |
+| `control_rate n\|off` | off | the most agent CONTROL frames (bans, unbans) a conn applies per second; the rest are dropped and counted in `xngin_status` `control_dropped`. Each ban is applied under the ban zone's mutex, which every worker's ban lookups share. The limit is per conn: an agent's total is `n` × its conns (`keepalive` × `weight` per worker) |
 | `ping_interval t` | 10s | health/RTT probe (min 1s) |
-| `max_streams n` | 256 | per-conn cap, min'd with the agent's |
-| `send_queue <size>` | 4 × max-frame-size × max_streams | per-conn cap on memory held by queued frames (allocated packet size, not payload bytes): a conn over it takes no new stream (blocking requests run `xngin_fail`, async ones are shed) and answers no agent PING |
+| `max_streams n` | 4096 | per-conn cap on open streams, 1–65536. Sent in ENGINE_HELLO; the conn uses the smaller of it and the agent's AGENT_HELLO `max-streams`. Each conn's stream table has a power of two ≥ 2 × `max_streams` slots of 16 B: 128 KiB at 4096 |
+| `send_queue <size>` | 4 × max-frame-size × max_streams, at most 32 MiB | per-conn cap on memory held by queued frames (allocated packet size, not payload bytes): a conn over it takes no new stream (blocking requests run `xngin_fail`, async ones are shed) and answers no agent PING |
 | `ssl on` | off | TLS transport to agents (§SPEC 1.1); engine connects as the TLS client |
 | `ssl_trusted_certificate <path>` | — | CA bundle verifying agent certs. **Required** with `ssl on`; the handshake fails on unverifiable agent certs |
 | `ssl_certificate <path>` | — | engine client certificate → mutual TLS. Requires `ssl_certificate_key` |
@@ -247,7 +257,11 @@ CONTROL frames on even sid 2 — no stream, no reply, local enforcement:
 | `ban-ja4` | `ja4`, `ttl` | TLS ClientHello carrying the JA4 is aborted — only on servers whose locations use the pushing group (requires `xngin_tls_inspect` there) |
 | `cache-drop` | `key` | evicts the verdict-cache entry for the raw `xngin_cache_key` value — only when the entry was stored by the pushing group |
 
-CONTROL frames are ignored until the conn's AGENT_HELLO completes.
+CONTROL frames are ignored until the conn's AGENT_HELLO completes. With
+`control_rate` set, a conn applies at most that many CONTROL frames per
+second and drops the rest; a ban the store has no room for is dropped too (a full store evicts the soonest-expiring ban
+of the same kind first). Dropped ops count in `xngin_status`
+`control_dropped` and are logged at `warn`, at most once a second.
 
 Bans live in `xngin_ban_zone` when configured (cross-worker) or
 per-worker otherwise; they expire at `ttl` (capped at one day).
