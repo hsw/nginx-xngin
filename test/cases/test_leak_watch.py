@@ -1,0 +1,469 @@
+"""nginx + xngin (async response tap) + the leak_watch example agent end
+to end: phrases (--pm-file) or regexes (--re-file) found in tapped
+response bodies, any Content-Encoding, one JSON event line per hit.
+The agent only watches: every response reaches the client as is."""
+
+import gzip
+import json
+import os
+import re
+import subprocess
+import threading
+import time
+
+import pytest
+
+from resp_tap_util import FRAME, Backend, raw_get
+
+ALLOW = {"default": {"action": "allow"}, "rules": []}
+
+PM = "# leak phrases\nSQL syntax error\nTraceback (most recent call last)\n"
+RE = "# database errors\nORA-\\d{5}\n(?i)fatal error\n"
+
+LOC = """xngin_response async; xngin_response_group waf;
+    xngin_res_body_max 64k;
+    xngin_response_types text/plain text/html application/json
+                         application/javascript text/javascript;
+    xngin_header_include content-type host x-request-id;"""
+
+HOST = {"Host": "www.example.com"}
+
+
+def _missing(what, detail=""):
+    """a missing tool (or a cargo build that fails) skips the test; with
+    XNGIN_REQUIRE_CARGO=1 (the CI job that must run these tests) it
+    fails instead. `detail`: a stderr tail to show"""
+    msg = f"{what} is missing" + (f":\n{detail}" if detail else "")
+    if os.environ.get("XNGIN_REQUIRE_CARGO") == "1":
+        pytest.fail(f"{msg}\n(XNGIN_REQUIRE_CARGO=1)")
+    pytest.skip(msg)
+
+
+def _tail(err):
+    """the end of a build's stderr (str, bytes or None)"""
+    if isinstance(err, bytes):
+        err = err.decode(errors="replace")
+    return (err or "")[-3000:]
+
+
+@pytest.fixture(scope="module")
+def leak_watch_bin():
+    """release-build the leak_watch example agent; skip when cargo is
+    missing, the build fails or times out (see _missing)"""
+    repo = os.path.abspath(os.path.join(os.path.dirname(__file__),
+                                        "..", ".."))
+    d = os.path.join(repo, "agents", "rust")
+    try:
+        r = subprocess.run(
+            ["cargo", "build", "--release", "--example", "leak_watch"],
+            cwd=d, capture_output=True, text=True, timeout=900)
+    except OSError:
+        _missing("cargo")
+    except subprocess.TimeoutExpired as e:
+        _missing("a working cargo build of leak_watch",
+                 "timed out after 900 s\n" + _tail(e.stderr))
+    if r.returncode != 0:
+        _missing("a working cargo build of leak_watch", _tail(r.stderr))
+    b = os.path.join(d, "target", "release", "examples", "leak_watch")
+    assert os.path.exists(b), b
+    return b
+
+
+@pytest.fixture(scope="module")
+def codecs():
+    """(brotli.compress, zstd compress); skip when an encoder is
+    missing (see _missing)"""
+    try:
+        import brotli
+    except ImportError:
+        _missing("the Python brotli module")
+    try:
+        import zstandard
+    except ImportError:
+        _missing("the Python zstandard module")
+    return brotli.compress, zstandard.ZstdCompressor().compress
+
+
+def _page(text):
+    return (b"<html><body><h1>Error</h1><pre>" + text + b"</pre>"
+            + b"x" * 3000 + b"</body></html>")
+
+
+def _noise(n):
+    """pseudo-random lower-case text, barely compressible (the Rust
+    tests' noise())"""
+    x, out = 7, bytearray()
+    for _ in range(n):
+        x = (x * 6364136223846793005 + 1) & 0xFFFFFFFFFFFFFFFF
+        out.append(b"abcdefghijklmnopqrstuvwxyz .<>/"[(x >> 59) % 31])
+    return bytes(out)
+
+
+def _route(ct, body, ce=None):
+    h = {"Content-Type": ct}
+    if ce:
+        h["Content-Encoding"] = ce
+    return {"headers": h, "body": body}
+
+
+def _pm_routes(codecs):
+    br, zst = codecs
+    p = _page(b"You have an error in your SQL syntax error near '1'")
+    tb = b'{"err":"Traceback (most recent call last): x"}'
+    # 48 KB of noise with the phrase near its end: each coding
+    # compresses it to 20-60 KB, more than one BODY frame, all of it
+    # within the 64k tap and the default --max-decoded
+    big = _noise(47_000) + b" SQL syntax error " + _noise(1_000)
+    r = {
+        "/plain": _route("text/html", p),
+        "/gz": _route("text/html", gzip.compress(p), "gzip"),
+        "/json": _route("application/json", tb),
+        "/json-br": _route("application/json", br(tb), "br"),
+        "/json-zst": _route("application/json", zst(tb), "zstd"),
+        "/big-gz": _route("text/plain", gzip.compress(big), "gzip"),
+        "/big-br": _route("text/plain", br(big), "br"),
+        "/big-zst": _route("text/plain", zst(big), "zstd"),
+        # the phrase across the first BODY frame boundary
+        "/straddle": _route("text/plain", b"z" * (FRAME - 8)
+                            + b" SQL syntax error " + b"z" * 10000),
+        "/clean": _route("text/html", b"<p>nothing here</p>"),
+        # not a listed type: never tapped
+        "/img": _route("image/png", b"\x89PNG SQL syntax error"),
+        # past the 64k raw tap
+        "/big": _route("text/plain", b"y" * 100000 + b" SQL syntax error"),
+        # inside the tap of a body the tap cuts
+        "/late": _route("text/plain", b"z" * 30000 + b" SQL syntax error "
+                        + b"z" * 100000),
+    }
+    for u in ("/big-gz", "/big-br", "/big-zst"):
+        n = len(r[u]["body"])
+        assert FRAME < 20 * 1024 < n < 60 * 1024, (u, n)
+    return r
+
+
+def _start(stack, tmp_path, binary, be, flag, text, extra=()):
+    lst = tmp_path / "list.txt"
+    lst.write_text(text)
+    ev = tmp_path / "events.jsonl"
+    s = stack(agents_rules=[ALLOW],
+              go_agent=[binary, "--listen", "{listen}", flag, str(lst),
+                        "--events", str(ev), "--stats-interval", "1",
+                        *extra],
+              loc_blocks=(f"location /w/ {{ {LOC}\n    "
+                          f"proxy_pass http://127.0.0.1:{be.port}/; }}\n"))
+    return s.start(), ev
+
+
+def _events(ev, n, timeout=5.0):
+    """the complete event lines (ending in a newline) once there are `n`
+    (or at the timeout), each one parsed: a line that is not JSON fails"""
+    end = time.time() + timeout
+    out = []
+    while time.time() < end:
+        if ev.exists():
+            out = [json.loads(line) for line in
+                   ev.read_text().splitlines(keepends=True)
+                   if line.endswith("\n")]
+            if len(out) >= n:
+                break
+        time.sleep(0.1)
+    return out
+
+
+def _stats(s):
+    """the agent's last complete stats line (ending in a newline) as
+    {counter: value}, {} before one: a line caught mid-write is ignored"""
+    with open(os.path.join(s.root, "agent0.log")) as f:
+        lines = [x for x in f.read().splitlines(keepends=True)
+                 if x.startswith("leak_watch: stats ") and x.endswith("\n")]
+    if not lines:
+        return {}
+    return {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", lines[-1])}
+
+
+def _wait_stats(s, want, timeout=10.0):
+    """the stats once every counter in `want` reached its value (or at
+    the timeout)"""
+    end = time.time() + timeout
+    st = _stats(s)
+    while time.time() < end:
+        st = _stats(s)
+        if st and all(st.get(k, -1) >= v for k, v in want.items()):
+            break
+        time.sleep(0.2)
+    return st
+
+
+def _settled(s, ev, responses, hits):
+    """the events once the agent counted `responses` ended taps and
+    `hits` hits: no tap is still on its way, so no event can follow"""
+    st = _wait_stats(s, {"responses": responses, "hits": hits})
+    assert st.get("responses") == responses, st
+    assert st.get("hits") == hits, st
+    return _events(ev, hits)
+
+
+def test_pm_hits_in_every_encoding(stack, tmp_path, leak_watch_bin,
+                                   codecs):
+    routes = _pm_routes(codecs)
+    be = Backend(routes)
+    try:
+        s, ev = _start(stack, tmp_path, leak_watch_bin, be, "--pm-file", PM)
+        for u in routes:
+            h = dict(HOST)
+            if u != "/plain":
+                h["X-Request-ID"] = "rid" + u
+            st, _, body, _ = raw_get(s.listen_port, "/w" + u, headers=h)
+            assert st == 200 and body == routes[u]["body"], u
+        sql, tb = "SQL syntax error", "Traceback (most recent call last)"
+        want = {"/w/plain": sql, "/w/gz": sql, "/w/json": tb,
+                "/w/json-br": tb, "/w/json-zst": tb, "/w/big-gz": sql,
+                "/w/big-br": sql, "/w/big-zst": sql, "/w/straddle": sql,
+                "/w/late": sql}
+        # every route is tapped but /img
+        got = _settled(s, ev, len(routes) - 1, len(want))
+        assert len(got) == len(want), got
+        assert {e["uri"]: e["matched"] for e in got} == want
+        for e in got:
+            assert e["kind"] == "pm"
+            assert e["host"] == "www.example.com"
+            assert e["client_ip"] == "127.0.0.1"
+            assert e["status"] == 200
+            assert e["method"] == "GET"
+            assert "rule" not in e and "msg" not in e
+            if e["uri"] == "/w/plain":
+                assert "x_request_id" not in e, e
+            else:
+                assert e["x_request_id"] == "rid" + e["uri"][2:], e
+        by = {e["uri"]: e for e in got}
+        for u, enc in [("/w/gz", "gzip"), ("/w/json-br", "br"),
+                       ("/w/json-zst", "zstd"), ("/w/big-gz", "gzip"),
+                       ("/w/big-br", "br"), ("/w/big-zst", "zstd"),
+                       ("/w/plain", ""), ("/w/straddle", "")]:
+            assert by[u]["encoding"] == enc, by[u]
+            assert by[u]["truncated"] is False, by[u]
+        assert by["/w/plain"]["ct"] == "text/html"
+        assert by["/w/json"]["ct"] == "application/json"
+        # the hit stops the tap of /late (130 KB body, 64k tap) before
+        # BODY LAST, whose TRUNCATED flag the event would report
+        assert by["/w/late"]["truncated"] is False
+    finally:
+        be.close()
+
+
+def test_re_list(stack, tmp_path, leak_watch_bin):
+    ora = _page(b"java.sql.SQLException: ORA-00933: SQL command not "
+                b"properly ended")
+    routes = {
+        "/ora": _route("text/html", gzip.compress(ora), "gzip"),
+        "/fatal": _route("text/plain", b"PHP FATAL ERROR: Uncaught Exception"),
+        # the regex is exact case: no hit
+        "/lower": _route("text/plain", b"ora-00933 in lower case"),
+    }
+    be = Backend(routes)
+    try:
+        s, ev = _start(stack, tmp_path, leak_watch_bin, be, "--re-file", RE)
+        for u in routes:
+            st, _, body, _ = raw_get(s.listen_port, "/w" + u, headers=HOST)
+            assert st == 200 and body == routes[u]["body"], u
+        got = _settled(s, ev, 3, 2)
+        assert {e["uri"]: (e["kind"], e["matched"]) for e in got} == {
+            "/w/ora": ("re", "ORA-\\d{5}"),
+            "/w/fatal": ("re", "(?i)fatal error")}
+    finally:
+        be.close()
+
+
+@pytest.mark.parametrize("flag,text,body,matched", [
+    ("--pm-icase", "sql syntax error\n", b"SQL Syntax ERROR at line 1",
+     ("pm", "sql syntax error")),
+    ("--re-icase", "ora-\\d{5}\n", b"ORA-00933: SQL command",
+     ("re", "ora-\\d{5}")),
+])
+def test_icase_flags(stack, tmp_path, leak_watch_bin, flag, text, body,
+                     matched):
+    routes = {"/p": _route("text/html", _page(body))}
+    be = Backend(routes)
+    try:
+        kind = "--pm-file" if flag == "--pm-icase" else "--re-file"
+        s, ev = _start(stack, tmp_path, leak_watch_bin, be, kind, text,
+                       extra=(flag,))
+        st, _, _, _ = raw_get(s.listen_port, "/w/p", headers=HOST)
+        assert st == 200
+        got = _settled(s, ev, 1, 1)
+        assert [(e["kind"], e["matched"]) for e in got] == [matched]
+    finally:
+        be.close()
+
+
+def test_max_decoded(stack, tmp_path, leak_watch_bin):
+    """--max-decoded 1024: a phrase 2 KB into the body is past the cap,
+    one 500 bytes in is found"""
+    routes = {
+        "/far": _route("text/plain", b"x" * 2048 + b" SQL syntax error"),
+        "/near": _route("text/plain", b"x" * 500 + b" SQL syntax error "
+                        + b"x" * 2048),
+    }
+    be = Backend(routes)
+    try:
+        s, ev = _start(stack, tmp_path, leak_watch_bin, be, "--pm-file", PM,
+                       extra=("--max-decoded", "1024"))
+        for u in routes:
+            st, _, _, _ = raw_get(s.listen_port, "/w" + u, headers=HOST)
+            assert st == 200
+        got = _settled(s, ev, 2, 1)
+        assert [e["uri"] for e in got] == ["/w/near"]
+        # both bodies arrive in one frame that goes past the cap
+        assert got[0]["truncated"] is True
+        assert _stats(s)["truncated"] == 2
+    finally:
+        be.close()
+
+
+def _run(tmp_path, binary, *args):
+    return subprocess.run([binary, "--listen",
+                           f"unix:{tmp_path}/lw.sock", *args],
+                          capture_output=True, text=True, timeout=10)
+
+
+def test_startup_errors(tmp_path, leak_watch_bin):
+    pm = tmp_path / "pm.txt"
+    pm.write_text(PM)
+    re_ok = tmp_path / "re.txt"
+    re_ok.write_text(RE)
+    bad = tmp_path / "bad.txt"
+    bad.write_text("# c\nORA-\\d{5}\nunclosed(\n")
+    missing = str(tmp_path / "missing.txt")
+    for args, names in [
+        # exactly one list: both, or neither, is an error
+        (("--pm-file", str(pm), "--re-file", str(re_ok)),
+         ["--pm-file", "--re-file"]),
+        ((), ["--pm-file", "--re-file"]),
+        # a bad regex names its line, a missing file its path
+        (("--re-file", str(bad)), ["line 3"]),
+        (("--pm-file", missing), [missing]),
+        # a switch of the other list kind
+        (("--pm-file", str(pm), "--re-icase"), ["--re-icase"]),
+        (("--pm-file", str(pm), "--re-window", "100"), ["--re-window"]),
+        # --re-window is at most 1 MiB
+        (("--re-file", str(re_ok), "--re-window", "1048577"),
+         ["--re-window is at most 1048576"]),
+        (("--re-file", str(re_ok), "--re-window", "18446744073709551615"),
+         ["--re-window is at most 1048576"]),
+        (("--re-file", str(re_ok), "--pm-icase"), ["--pm-icase"]),
+        # numbers
+        (("--pm-file", str(pm), "--max-decoded", "0"), ["--max-decoded"]),
+        (("--pm-file", str(pm), "--max-decoded", "abc"), ["--max-decoded"]),
+        (("--pm-file", str(pm), "--no-such-flag", "1"), ["usage"]),
+    ]:
+        r = _run(tmp_path, leak_watch_bin, *args)
+        assert r.returncode == 2, (args, r.returncode, r.stderr)
+        for n in names:
+            assert n in r.stderr, (args, r.stderr)
+    # an argument that is not UTF-8 is a usage error, not a panic
+    for arg in [b"\xff", b"--events\xff"]:
+        r = _run(tmp_path, leak_watch_bin, "--pm-file", str(pm), arg)
+        assert r.returncode == 2, (arg, r.returncode, r.stderr)
+        assert "panicked" not in r.stderr and "UTF-8" in r.stderr, \
+            (arg, r.stderr)
+    # exactly 1 MiB passes the --re-window check (made before the one
+    # of --max-decoded): only --max-decoded 0 is reported
+    r = _run(tmp_path, leak_watch_bin, "--re-file", str(re_ok),
+             "--re-window", "1048576", "--max-decoded", "0")
+    assert r.returncode == 2, r.stderr
+    assert "--max-decoded" in r.stderr and "--re-window" not in r.stderr, \
+        r.stderr
+    # an I/O failure exits 1: an events file that cannot be opened, an
+    # address it cannot listen on
+    nodir = tmp_path / "no-such-dir"
+    for args in [("--pm-file", str(pm), "--events", str(nodir / "ev.jsonl")),
+                 ("--pm-file", str(pm), "--listen", f"unix:{nodir}/lw.sock")]:
+        r = _run(tmp_path, leak_watch_bin, *args)
+        assert r.returncode == 1, (args, r.returncode, r.stderr)
+        assert str(nodir) in r.stderr, (args, r.stderr)
+
+
+def test_stats_line(stack, tmp_path, leak_watch_bin):
+    """--stats-interval prints the counters, the SDK's skipped taps
+    among them"""
+    routes = {"/p": _route("text/html",
+                           _page(b"Traceback (most recent call last)"))}
+    be = Backend(routes)
+    try:
+        s, ev = _start(stack, tmp_path, leak_watch_bin, be, "--pm-file", PM)
+        st, _, _, _ = raw_get(s.listen_port, "/w/p", headers=HOST)
+        assert st == 200
+        assert len(_settled(s, ev, 1, 1)) == 1
+        st = _stats(s)
+        for k in ("truncated", "decode_partial", "decode_error",
+                  "unsupported", "sniffed", "events_dropped",
+                  "taps_skipped", "write_errors"):
+            assert st[k] == 0, st
+        assert st["no_encoding"] == 1, st
+    finally:
+        be.close()
+
+
+def test_tap_max(stack, tmp_path, leak_watch_bin):
+    """--tap-max 1: with one tap open on the agent's only conn, a second
+    one is skipped (taps_skipped) and never scanned; both clients get
+    their whole response"""
+    gate = threading.Event()
+    # the phrase comes after the gate: the admitted tap cannot hit and
+    # close before the second one opens
+    body = b"<p>row</p>" * 2000 + b" SQL syntax error "
+    routes = {u: dict(_route("text/html", body), gate=(100, gate))
+              for u in ("/a", "/b")}
+    be = Backend(routes)
+    threads, got = [], {}
+
+    def get(u):
+        got[u] = raw_get(s.listen_port, "/w" + u, headers=HOST, timeout=15)
+
+    try:
+        s, ev = _start(stack, tmp_path, leak_watch_bin, be, "--pm-file", PM,
+                       extra=("--tap-max", "1"))
+        for u in routes:
+            t = threading.Thread(target=get, args=(u,))
+            t.start()
+            threads.append(t)
+        # both responses are held mid-body at the backend: both taps are
+        # open (the engine sends a tap's NOTIFY with the response head)
+        st = _wait_stats(s, {"taps_skipped": 1})
+        assert st.get("taps_skipped") == 1, st
+        gate.set()
+        for t in threads:
+            t.join(15)
+        for u in routes:
+            assert u in got, u
+            st, _, b, _ = got[u]
+            assert st == 200 and b == body, (u, st, len(b))
+        # only the admitted tap is scanned: one hit, one ended tap
+        evs = _settled(s, ev, 1, 1)
+        assert len(evs) == 1, evs
+        assert evs[0]["uri"] in ("/w/a", "/w/b"), evs
+        assert evs[0]["matched"] == "SQL syntax error", evs
+        st = _stats(s)
+        assert (st.get("responses"), st.get("taps_skipped")) == (1, 1), st
+    finally:
+        gate.set()
+        for t in threads:
+            t.join(15)
+        be.close()
+
+
+def test_agent_down_traffic_unaffected(stack, tmp_path, leak_watch_bin):
+    routes = {"/plain": _route("text/html", _page(b"SQL syntax error"))}
+    be = Backend(routes)
+    try:
+        s, _ = _start(stack, tmp_path, leak_watch_bin, be, "--pm-file", PM)
+        s.agents[0].proc.kill()
+        s.agents[0].proc.wait()
+        for _ in range(3):
+            st, _, body, el = raw_get(s.listen_port, "/w/plain",
+                                      headers=HOST)
+            assert st == 200 and body == routes["/plain"]["body"]
+            assert el < 1.0, el            # never waits on a dead agent
+        assert "signal" not in s.error_log()
+    finally:
+        be.close()

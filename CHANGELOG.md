@@ -39,6 +39,13 @@
   Sinks run inline on the conn's read loop, so they must stay cheap.
   Every other stream, async request bodies included, stays buffered.
   The Go SDK keeps its buffered API
+- `leak_watch` Rust example agent: monitors `xngin_response async`
+  taps for data leaks. Searches each decoded body, across BODY-frame
+  boundaries, for phrases (`--pm-file`, Aho-Corasick) or regexes
+  (`--re-file`, one `RegexSet`) and writes one JSON line per hit, with
+  the client IP and the request's `X-Request-ID`. Every verdict is
+  `allow`; a hit stops the copy. Shows `BodySink`, `StreamDecoder` and
+  `Flow::Stop`; docs/examples.md §11
 - Rust SDK tap budget: response taps take slots from
   `Server::max_tap_streams` (default `None` = twice `max_streams`: a
   tap holds its slot until its handler returns, past the point where
