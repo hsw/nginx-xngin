@@ -474,3 +474,8 @@
   conn goroutine waited for that stream before cancelling the conn's
   context, so it never returned and its goroutines leaked. The conn
   now cancels its streams first, then stops the writer and waits
+- A request NOTIFY over the negotiated max frame size was encoded
+  three times (twice in full, then slim) and left up to ~140 KiB per
+  request in the request pool for the whole upstream wait. The slim
+  NOTIFY is now encoded straight into the send packet, at once when
+  `ch-raw`/`quic-tp`/`ja4h-raw` alone exceed the cap

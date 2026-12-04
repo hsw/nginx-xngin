@@ -1,0 +1,126 @@
+"""Over-cap request NOTIFY: the optional bulk fields (ch-raw, quic-tp,
+ja4h-raw) are dropped when the full NOTIFY can't fit the negotiated
+max-frame-size (the stub agent's 16 KiB), and kept when it fits.
+
+Covers both dispatch branches: the bulk fields alone over the cap
+(slim encoded straight away: a padded ClientHello) and the full NOTIFY
+over the cap with the bulk fields under it (slim re-encode after the
+full one)."""
+
+import http.client
+import ssl
+import time
+
+ALLOW = {"default": {"action": "allow"}, "rules": []}
+
+BIG_HDRS = "large_client_header_buffers 4 32k;"
+
+
+def _notify_for(agent, uri, timeout=2.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        n = (agent.stats() or {}).get("last_notify") or {}
+        if n.get("uri") == uri:
+            return n
+        time.sleep(0.05)
+    raise AssertionError(f"no NOTIFY for {uri}")
+
+
+def _tls_get(s, path, alpn_pad, headers=None):
+    """GET over TLS with a ClientHello padded by ~alpn_pad bytes of
+    ALPN names; http/1.1 last so nginx still selects it"""
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    protos = [f"x{i:04d}" + "p" * 245 for i in range(alpn_pad // 251)]
+    ctx.set_alpn_protocols(protos + ["http/1.1"])
+    c = http.client.HTTPSConnection("127.0.0.1", s.listen_port,
+                                    context=ctx, timeout=5)
+    try:
+        c.request("GET", path, headers=headers or {})
+        r = c.getresponse()
+        r.read()
+        return r.status
+    finally:
+        c.close()
+
+
+def _conn_survived(s, a, conns):
+    st, _, _ = s.request("/after")
+    assert st == 200
+    _notify_for(a, "/after")
+    assert a.stats()["conns"] == conns
+
+
+def test_cookie_over_cap_drops_ja4h_raw(stack):
+    """~9 KiB of cookies: the cookie ships in the headers KVL and again
+    in ja4h-raw, so the full NOTIFY is over the cap while ja4h-raw alone
+    is not — the slim NOTIFY still reaches the agent"""
+    s = stack(agents_rules=[ALLOW], srv_extra=BIG_HDRS).start()
+    a = s.agents[0]
+    cookie = "; ".join(f"c{i}=" + "v" * 890 for i in range(10))
+    st, _, _ = s.request("/c", headers={"Cookie": cookie})
+    assert st == 200
+    n = _notify_for(a, "/c")
+    assert n["ja4h"]
+    assert "ja4h-raw" not in n
+    assert any(h[0] == "cookie" and h[1] == cookie for h in n["headers"])
+    _conn_survived(s, a, a.stats()["conns"])
+
+
+def test_notify_under_cap_keeps_ja4h_raw(stack):
+    """a cookie that makes the fast-path bound exceed the cap while the
+    encoded NOTIFY still fits: ja4h-raw must stay"""
+    s = stack(agents_rules=[ALLOW], srv_extra=BIG_HDRS).start()
+    a = s.agents[0]
+    cookie = "sess=" + "y" * 7500
+    st, _, _ = s.request("/k", headers={"Cookie": cookie})
+    assert st == 200
+    n = _notify_for(a, "/k")
+    assert n["ja4h"]
+    assert "sess=" + "y" * 7500 in n["ja4h-raw"]
+    _conn_survived(s, a, a.stats()["conns"])
+
+
+def test_big_client_hello_drops_ch_raw(stack):
+    """a ~20 KiB ClientHello: ch-raw alone exceeds the cap — the NOTIFY
+    goes out slim, with ja4 but without ch-raw"""
+    s = stack(agents_rules=[ALLOW], ssl=True,
+              srv_extra="xngin_tls_inspect on;").start()
+    a = s.agents[0]
+    assert _tls_get(s, "/h", 20000) == 200
+    n = _notify_for(a, "/h")
+    assert n["ja4"]
+    assert n["alpn"] == "http/1.1"
+    assert "ch-raw" not in n
+    assert "fp-skipped" not in n
+    _conn_survived(s, a, a.stats()["conns"])
+
+
+def test_client_hello_and_cookie_over_cap(stack):
+    """ch-raw and ja4h-raw each under the cap, the full NOTIFY over it:
+    both bulk fields are dropped, the fingerprints stay"""
+    s = stack(agents_rules=[ALLOW], ssl=True,
+              srv_extra="xngin_tls_inspect on; " + BIG_HDRS).start()
+    a = s.agents[0]
+    cookie = "sess=" + "y" * 5000
+    assert _tls_get(s, "/hc", 6000, headers={"Cookie": cookie}) == 200
+    n = _notify_for(a, "/hc")
+    assert n["ja4"] and n["ja4h"]
+    assert "ch-raw" not in n
+    assert "ja4h-raw" not in n
+    assert any(h[0] == "cookie" and h[1] == cookie for h in n["headers"])
+
+
+def test_client_hello_under_cap_keeps_ch_raw(stack):
+    """a ~8 KiB ClientHello fits: ch-raw is sent in full"""
+    s = stack(agents_rules=[ALLOW], ssl=True,
+              srv_extra="xngin_tls_inspect on;").start()
+    a = s.agents[0]
+    assert _tls_get(s, "/u", 8000) == 200
+    n = _notify_for(a, "/u")
+    assert n["ja4"]
+    raw = bytes.fromhex(n["ch-raw"]["bin"])
+    assert raw[0] == 0x01                      # client_hello msg type
+    assert int.from_bytes(raw[1:4], "big") == len(raw) - 4
+    assert len(raw) > 8000
