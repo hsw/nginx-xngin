@@ -89,8 +89,9 @@ new piece with the last `--re-window` bytes in front of it (and the
 character before them, for `\b` and `^`), so a match that crosses into
 a piece is found when it starts at most `--re-window` bytes before it.
 Put as a limit on length: a match of at most `--re-window` + 1 bytes is
-always found, unless it ends in an assertion on the byte after it
-(`\b`, `\B`, `$`), which may need the next piece. Count bytes, not
+always found, unless it ends in an assertion that needs bytes beyond
+the match (`\b`, `\B`, `$`; in Unicode mode a word boundary next to a
+multi-byte character), which may be in the next piece. Count bytes, not
 characters: fixed text counts too, and a Unicode `.` can take 4 bytes.
 Keep bounded repeats under the window (`.{0,N}` with N below it) or
 raise `--re-window`. `$` and `\b` treat the end of a piece as the end
@@ -139,12 +140,15 @@ scanned whole: the engine cut the copy (BODY `LAST|TRUNCATED`, see
 or decoded output went past `--max-decoded`, for identity and coded
 bodies alike (a body of exactly `--max-decoded` bytes is whole). The
 engine's flag comes with the last frame, so a tap that stops early (a
-hit, an unsupported coding, a corrupt stream) never sees it. The event
-of a hit therefore usually says `false`, even when the response was
-longer than `xngin_res_body_max`; it says `true` when the hit lies in
-the piece that went past `--max-decoded`, or in bytes held until the
-last frame of a cut tap (decoder output, or a body that ended inside a
-gzip/zstd magic prefix).
+hit, an unsupported coding, a corrupt stream) never sees it. Nor does
+a stop on the last frame itself (a hit or a decode end inside the
+`LAST|TRUNCATED` frame): the tap ends before the flag reaches it, so
+neither the event nor the counter carries it. The event of a hit
+therefore usually says `false`, even when the response was longer than
+`xngin_res_body_max`; it says `true` when the hit lies in the piece
+that went past `--max-decoded`, or in bytes held until the last frame
+of a cut tap (decoder output, or a body that ended inside a gzip/zstd
+magic prefix).
 
 ## Events
 
@@ -223,7 +227,7 @@ leak_watch: stats responses=N truncated=N decode_partial=N decode_error=N unsupp
 | `truncated` | responses not scanned whole (see Decoding and sizes) |
 | `decode_partial` | coded bodies corrupt after some output (a body the engine cut counts as `truncated` instead) |
 | `decode_error` | coded bodies corrupt before any output (a body the engine cut counts as `truncated` instead) |
-| `unsupported` | responses with a list of codings or an unknown one, not scanned |
+| `unsupported` | responses with a list of codings or an unknown one, not scanned; only taps that deliver body bytes (an empty one counts only in `responses`, and in `truncated` when cut) |
 | `no_encoding` | taps without `Content-Encoding`, counted when the tap starts |
 | `sniffed` | of those, bodies decoded by their magic bytes, counted when sniffed |
 | `hits` | hits, logged or dropped |

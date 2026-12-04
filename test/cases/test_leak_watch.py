@@ -171,10 +171,11 @@ def _events(ev, n, timeout=5.0):
 
 
 def _stats(s):
-    """the agent's last stats line as {counter: value}, {} before one"""
+    """the agent's last complete stats line (ending in a newline) as
+    {counter: value}, {} before one: a line caught mid-write is ignored"""
     with open(os.path.join(s.root, "agent0.log")) as f:
-        lines = [x for x in f.read().splitlines()
-                 if x.startswith("leak_watch: stats ")]
+        lines = [x for x in f.read().splitlines(keepends=True)
+                 if x.startswith("leak_watch: stats ") and x.endswith("\n")]
     if not lines:
         return {}
     return {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", lines[-1])}
@@ -405,20 +406,25 @@ def test_stats_line(stack, tmp_path, leak_watch_bin):
 
 def test_tap_max(stack, tmp_path, leak_watch_bin):
     """--tap-max 1: with one tap open on the agent's only conn, a second
-    one is skipped (taps_skipped) and never scanned"""
+    one is skipped (taps_skipped) and never scanned; both clients get
+    their whole response"""
     gate = threading.Event()
-    body = b"<p>Fatal row</p>" * 2000
+    # the phrase comes after the gate: the admitted tap cannot hit and
+    # close before the second one opens
+    body = b"<p>row</p>" * 2000 + b" SQL syntax error "
     routes = {u: dict(_route("text/html", body), gate=(100, gate))
               for u in ("/a", "/b")}
     be = Backend(routes)
-    threads = []
+    threads, got = [], {}
+
+    def get(u):
+        got[u] = raw_get(s.listen_port, "/w" + u, headers=HOST, timeout=15)
+
     try:
-        s, _ = _start(stack, tmp_path, leak_watch_bin, be, "--pm-file", PM,
-                      extra=("--tap-max", "1"))
+        s, ev = _start(stack, tmp_path, leak_watch_bin, be, "--pm-file", PM,
+                       extra=("--tap-max", "1"))
         for u in routes:
-            t = threading.Thread(target=raw_get, args=(s.listen_port,
-                                                       "/w" + u),
-                                 kwargs={"headers": HOST, "timeout": 15})
+            t = threading.Thread(target=get, args=(u,))
             t.start()
             threads.append(t)
         # both responses are held mid-body at the backend: both taps are
@@ -428,7 +434,16 @@ def test_tap_max(stack, tmp_path, leak_watch_bin):
         gate.set()
         for t in threads:
             t.join(15)
-        st = _wait_stats(s, {"responses": 1})
+        for u in routes:
+            assert u in got, u
+            st, _, b, _ = got[u]
+            assert st == 200 and b == body, (u, st, len(b))
+        # only the admitted tap is scanned: one hit, one ended tap
+        evs = _settled(s, ev, 1, 1)
+        assert len(evs) == 1, evs
+        assert evs[0]["uri"] in ("/w/a", "/w/b"), evs
+        assert evs[0]["matched"] == "SQL syntax error", evs
+        st = _stats(s)
         assert (st.get("responses"), st.get("taps_skipped")) == (1, 1), st
     finally:
         gate.set()

@@ -196,11 +196,12 @@ impl Scan {
     /// longest phrase minus one). A regex match that crosses into the
     /// new piece is found when it starts at most the window (in bytes)
     /// before it: always when the match is at most window + 1 bytes
-    /// long, unless it ends in an assertion on the byte after it (`\b`,
-    /// `\B`, `$`), which may need the next piece; a longer one only when
-    /// it starts late enough. Look-behind (`^`, `\b`) sees the whole
-    /// character before the window. Look-ahead (`$`, `\b`) sees the end
-    /// of the piece as the end of the text.
+    /// long, unless it ends in an assertion that needs bytes beyond the
+    /// match (`\b`, `\B`, `$`; in Unicode mode a word boundary next to a
+    /// multi-byte character), which may be in the next piece; a longer
+    /// one only when it starts late enough. Look-behind (`^`, `\b`) sees
+    /// the whole character before the window. Look-ahead (`$`, `\b`)
+    /// sees the end of the piece as the end of the text.
     pub fn feed(&mut self, m: &Matcher, data: &[u8]) -> Option<usize> {
         let win = &mut self.win;
         if win.is_empty() {

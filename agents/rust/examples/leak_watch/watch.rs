@@ -22,7 +22,8 @@
 
 use std::borrow::Cow;
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use std::sync::mpsc::SyncSender;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -47,7 +48,8 @@ pub struct Counters {
     pub decode_partial: u64,
     /// coded bodies corrupt before any output (not a cut tap)
     pub decode_error: u64,
-    /// responses with a list of codings or an unknown one, not scanned
+    /// responses with body bytes and a list of codings or an unknown
+    /// one, not scanned
     pub unsupported: u64,
     /// taps without Content-Encoding, counted when the tap starts
     pub no_encoding: u64,
@@ -98,10 +100,19 @@ fn inc(c: &AtomicU64) {
     c.fetch_add(1, Relaxed);
 }
 
+/// Count a finished tap in `responses`, after its other counters. The
+/// `Release` pairs with the `Acquire` load in [`Atomics::snapshot`]: a
+/// reader that sees this tap in `responses` sees its other increments too.
+fn inc_responses(c: &Atomics) {
+    c.responses.fetch_add(1, Release);
+}
+
 impl Atomics {
     fn snapshot(&self) -> Counters {
+        // first, and `Acquire`: see [`inc_responses`]
+        let responses = self.responses.load(Acquire);
         Counters {
-            responses: self.responses.load(Relaxed),
+            responses,
             truncated: self.truncated.load(Relaxed),
             decode_partial: self.decode_partial.load(Relaxed),
             decode_error: self.decode_error.load(Relaxed),
@@ -288,8 +299,8 @@ impl Sink {
         if let Some(i) = self.cur.hit {
             self.emit(i, truncated);
         }
-        // last: a reader that sees this tap in `responses` sees its hit too
-        inc(&c.responses);
+        // last: see `inc_responses`
+        inc_responses(c);
     }
 
     /// Write the event of a hit on pattern `i`.
@@ -355,7 +366,7 @@ impl Sink {
             let c = &self.w.c;
             inc(&c.unsupported);
             // last, as in `end`
-            inc(&c.responses);
+            inc_responses(c);
             return Flow::Stop;
         };
         let p = {
