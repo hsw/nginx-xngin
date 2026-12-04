@@ -2,6 +2,7 @@ package xngin
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"testing"
 	"time"
@@ -358,6 +359,37 @@ func TestPushControlBroadcast(t *testing.T) {
 	}
 	if got, _ := PairsGet(pairs, "action"); got != "allow" {
 		t.Fatalf("post-broadcast verdict action = %v", got)
+	}
+}
+
+// TestAgentHelloMaxStreams: AGENT_HELLO advertises Server.MaxStreams,
+// DefaultMaxStreams (the engine's default) when unset — the engine
+// uses the smaller of the two, so a lower default would cap every
+// conn's open taps.
+func TestAgentHelloMaxStreams(t *testing.T) {
+	if DefaultMaxStreams != 4096 {
+		t.Fatalf("DefaultMaxStreams = %d", DefaultMaxStreams)
+	}
+	for _, tc := range []struct {
+		set  uint32
+		want uint64
+	}{{0, DefaultMaxStreams}, {77, 77}} {
+		srv := &Server{Handler: earlyHandler{}, MaxStreams: tc.set}
+		a, b := net.Pipe()
+		go srv.serveConn(b)
+		go a.Write((&Frame{Type: FrameEngineHello,
+			Payload: KVPairs(Pair{"version", uint32(Version)})}).Marshal())
+		fs := readThrough(t, a, FrameAgentHello)
+		pairs, err := ParseKV(fs[len(fs)-1].Payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, _ := PairsGet(pairs, "max-streams")
+		if fmt.Sprint(got) != fmt.Sprint(tc.want) {
+			t.Fatalf("MaxStreams %d: AGENT_HELLO max-streams = %v, want %d",
+				tc.set, got, tc.want)
+		}
+		a.Close()
 	}
 }
 
