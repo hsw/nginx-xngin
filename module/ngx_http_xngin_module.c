@@ -1600,10 +1600,19 @@ ngx_http_xngin_check_conns(ngx_conf_t *cf)
     ngx_http_xngin_main_conf_t  *mmcf;
 
     mmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_xngin_module);
-    if (mmcf == NULL || mmcf->groups == NULL
-        || cf->cycle->conf_ctx[ngx_events_module.index] == NULL)
-    {
-        return NGX_OK;   /* events{} after http{}: nothing to compare */
+    if (mmcf == NULL || mmcf->groups == NULL) {
+        return NGX_OK;
+    }
+
+    if (cf->cycle->conf_ctx[ngx_events_module.index] == NULL) {
+        /* events{} after http{}: worker_connections is not parsed yet,
+           and no later hook can fail the load without ending the master
+           on reload (init_module failure is fatal) */
+        ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
+                           "xngin: \"events\" follows \"http\", agent "
+                           "connections are not checked against "
+                           "worker_connections");
+        return NGX_OK;
     }
 
     ecf = ngx_event_get_conf(cf->cycle->conf_ctx, ngx_event_core_module);

@@ -89,3 +89,16 @@ def test_step_timeout_out_of_range_rejected(stack, value):
 def test_step_timeout_at_cap_accepted(stack):
     _ok(stack(agents_rules=[rules()],
               loc_group="xngin_group waf timeout=10m;"))
+
+
+def test_agent_conns_unchecked_when_events_follows_http(stack):
+    # worker_connections is parsed after http{}: the load passes with a
+    # warning instead of a silent skip
+    s = stack(agents_rules=[rules()], main_extra=_group(256, 2))
+    conf = open(s.conf).read()
+    ev = "events { worker_connections 512; }"
+    assert ev in conf
+    with open(s.conf, "w") as f:
+        f.write(conf.replace(ev, "") + "\n" + ev + "\n")
+    out = _ok(s)
+    assert '"events" follows "http"' in out.stderr, out.stderr
