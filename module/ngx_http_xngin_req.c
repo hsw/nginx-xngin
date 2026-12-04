@@ -2215,6 +2215,21 @@ ngx_http_xngin_hdr_unset(ngx_http_request_t *r, ngx_str_t *name)
             }
 
             lp->nelts--;
+
+            if (lp->nelts == 0 && lp != &r->headers_in.headers.part) {
+                /* the last part is empty now: make its predecessor the
+                   list tail, or the next removal would take the elt
+                   before this part's array and wrap nelts */
+                for (wp = &r->headers_in.headers.part; wp->next != lp;
+                     wp = wp->next)
+                {
+                    /* void */
+                }
+
+                wp->next = NULL;
+                r->headers_in.headers.last = wp;
+            }
+
 #if (nginx_version >= 1029008)
             if (r->headers_in.count) {
                 r->headers_in.count--;

@@ -482,3 +482,8 @@
   conn goroutine waited for that stream before cancelling the conn's
   context, so it never returned and its goroutines leaked. The conn
   now cancels its streams first, then stops the writer and waits
+- A verdict `hdr-unset` that removed enough request headers to empty
+  the last part of nginx's header list (more than 20 headers) left the
+  list's tail on the empty part; the next removal read before that
+  part's array and the worker crashed. The tail now moves back to the
+  previous part
