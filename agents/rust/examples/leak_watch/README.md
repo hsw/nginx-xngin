@@ -38,7 +38,7 @@ cargo run --release --example leak_watch -- \
 | `--re-icase` | off | every regex is case-insensitive unless it says `(?-i)` |
 | `--re-window N` | 4096 | bytes before a new piece of body that a regex match may start in; at most 1048576 (1 MiB) |
 | `--events PATH\|-` | `-` | event log, appended to (created with mode 0640, less the umask); `-` is stdout |
-| `--max-decoded N` | 65536 | decoded bytes scanned per response |
+| `--max-decoded N` | 262144 | decoded bytes scanned per response |
 | `--stats-interval S` | 60 | seconds between stats lines on stderr; `0`: none |
 | `--stats-json` | off | the stats line as one JSON object, with hits per list entry |
 | `--threads N` | 2 | tokio worker threads |
@@ -131,9 +131,13 @@ Two sizes bound a response, independently:
 | `xngin_res_body_max` | nginx | raw (still coded) bytes the engine copies per response |
 | `--max-decoded` | leak_watch | decoded bytes scanned per response; identity bodies too |
 
-A coded body decodes to several times its raw size, so set
-`--max-decoded` to at least `xngin_res_body_max`, and higher if you
-want all of a compressed copy scanned.
+A coded body decodes to several times its raw size, so a cap equal to
+`xngin_res_body_max` scans only the start of a compressed copy. Set
+`--max-decoded` to at least the largest decoded size of a copy of
+`xngin_res_body_max` raw bytes, and never below `xngin_res_body_max`
+itself. The default, 256 KiB, covers a 64k copy that decodes to four
+times its size. The scan's CPU time per response grows roughly
+linearly with the decoded bytes it scans.
 
 `truncated` (in the event and as a counter) means the body was not
 scanned whole: the engine cut the copy (BODY `LAST|TRUNCATED`, see

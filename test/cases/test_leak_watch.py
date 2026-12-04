@@ -323,6 +323,32 @@ def test_max_decoded(stack, tmp_path, leak_watch_bin):
         be.close()
 
 
+def test_default_max_decoded(stack, tmp_path, leak_watch_bin):
+    """no --max-decoded: a gzip copy well within the 64k tap that
+    decodes to ~200 KB is scanned whole (default 256 KiB); a phrase
+    300 KB in lies past the cap"""
+    routes = {
+        "/deep": _route("text/plain", gzip.compress(
+            b"x" * 200_000 + b" SQL syntax error " + b"x" * 1000), "gzip"),
+        "/deeper": _route("text/plain", gzip.compress(
+            b"x" * 300_000 + b" SQL syntax error " + b"x" * 1000), "gzip"),
+    }
+    for u in routes:
+        assert len(routes[u]["body"]) < 4096, u
+    be = Backend(routes)
+    try:
+        s, ev = _start(stack, tmp_path, leak_watch_bin, be, "--pm-file", PM)
+        for u in routes:
+            st, _, _, _ = raw_get(s.listen_port, "/w" + u, headers=HOST)
+            assert st == 200
+        got = _settled(s, ev, 2, 1)
+        assert [e["uri"] for e in got] == ["/w/deep"]
+        assert got[0]["truncated"] is False
+        assert _stats(s)["truncated"] == 1
+    finally:
+        be.close()
+
+
 def _run(tmp_path, binary, *args, **kw):
     return subprocess.run([binary, "--listen",
                            f"unix:{tmp_path}/lw.sock", *args],

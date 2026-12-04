@@ -23,8 +23,8 @@ use tap::{drive, drive_pieces, event, pm, pm_watch, view, watch_with, Notify, LI
 use xngin_rs::decode::{Outcome, Progress, StreamDecoder};
 use xngin_rs::{enc_varint, AgentHandler, Flow, NotifyView, FL_NOTIFY_ASYNC, FL_NOTIFY_HAS_BODY};
 
-/// `--max-decoded` values the cap-dependent cases run with: the default
-/// 64 KiB and 1 MiB (several decode steps per push).
+/// `--max-decoded` values the cap-dependent cases run with: 64 KiB and
+/// 1 MiB (several decode steps per push).
 const DECODED: [usize; 2] = [MAX_DECODED, 1 << 20];
 
 // ---------- the scan behind the push decoder ----------
@@ -728,7 +728,7 @@ fn decode(ce: &str, data: &[u8], cap: usize, size: usize) -> (Vec<u8>, Outcome) 
 fn sink_small_raw_tap_inflates_past_the_default_cap() {
     // the raw tap (xngin_res_body_max 64k: compressed bytes) inflates to
     // ~500 KiB: a hit at 300 KiB decoded is found with --max-decoded
-    // 1 MiB and lies past the default cap of 64 KiB
+    // 1 MiB and lies past a cap of 64 KiB (and the default, 256 KiB)
     let tap = 64 * 1024;
     let mut p = page(4 << 20);
     p.splice(

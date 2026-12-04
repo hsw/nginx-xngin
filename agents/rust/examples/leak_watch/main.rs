@@ -27,7 +27,7 @@
 //! Two sizes, independent of each other:
 //! - the engine's `xngin_res_body_max`: raw (still coded) bytes the
 //!   engine copies; set in nginx, not here;
-//! - --max-decoded: decoded bytes scanned per response (default 64 KiB).
+//! - --max-decoded: decoded bytes scanned per response (default 256 KiB).
 //!
 //! --tap-max sets the SDK's tap budget per connection
 //! (`Server::max_tap_streams`, default twice `max_streams`); a tap
@@ -61,8 +61,9 @@ macro_rules! say {
     }};
 }
 
-/// Default --max-decoded: 64 KiB of decoded body per response.
-const DEFAULT_MAX_DECODED: usize = 64 * 1024;
+/// Default --max-decoded: 256 KiB of decoded body per response (the
+/// README says how to size it).
+const DEFAULT_MAX_DECODED: usize = 256 * 1024;
 
 /// Default --stats-interval, in seconds.
 const DEFAULT_STATS_INTERVAL: u64 = 60;
