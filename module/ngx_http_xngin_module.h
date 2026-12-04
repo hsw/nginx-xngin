@@ -118,7 +118,8 @@
    max(XNAP_TAP_QUEUE_MIN, XNAP_TAP_QUEUE_WINDOWS * res_body_max): a
    slow agent sheds taps instead of growing a backlog.  Checked once
    per tap; open taps may pass it by one window each.  Every tap frame
-   also stays under half the send-queue mark (conn_tap_room) */
+   also stays under the send-queue mark, under half of it on a group
+   that also serves blocking steps (conn_tap_room) */
 #define XNAP_TAP_QUEUE_MIN      (4 * 1024 * 1024)
 #define XNAP_TAP_QUEUE_WINDOWS  8
 
@@ -315,14 +316,16 @@ struct ngx_http_xngin_group_s {
                                              at res_body_max, at
                                              XNAP_TAP_DEADLINE, at the
                                              first file-backed buf or at
-                                             half the send queue */
+                                             the tap share of the send
+                                             queue */
     ngx_uint_t               tap_dropped; /* ... shed, never opened: no
                                              conn with caps and room, or
                                              NOTIFY encode failure */
 
     unsigned                 blocking:1;  /* serves request inspection
                                              or hold: taps leave it half
-                                             the streams */
+                                             the streams and half the
+                                             send queue */
 
     ngx_http_complex_value_t *balance_cv; /* hash pick expr (NULL: least-
                                              loaded pick) */

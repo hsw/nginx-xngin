@@ -121,8 +121,10 @@ are decided before the response's Content-Type is known, so
 - The stream ends `LAST`, or `LAST|TRUNCATED` when the agent has only a
   prefix: the body is longer than `xngin_res_body_max`, the tap was open
   10 s (fixed; `xngin_timeout` does not apply), file-backed bytes
-  follow, or the conn's send queue reached half its `send_queue` mark. `ABORT` when the request ends first. A verdict only stops the
-  copy; `xngin_fail` and `xngin_res_oversize` do not apply.
+  follow, or the conn's send queue reached its `send_queue` mark (half
+  of it on a group that also serves request inspection or hold).
+  `ABORT` when the request ends first. A verdict only stops the copy;
+  `xngin_fail` and `xngin_res_oversize` do not apply.
 - The copy takes only bytes nginx holds in memory; it never reads a
   file. With `sendfile on` (plaintext) a static file gives no body bytes,
   nor does a `proxy_cache`/`fastcgi_cache`/`uwsgi_cache` hit, and a
@@ -138,16 +140,16 @@ are decided before the response's Content-Type is known, so
   (+ `CAP_BODY` for a body), a free stream and send-queue room;
   otherwise it is skipped, never queued. No tap opens past
   max(4 MiB, 8 × `xngin_res_body_max`) queued bytes, and an open tap ends
-  `LAST|TRUNCATED` where its next frame would reach half the
-  `send_queue` mark, leaving the other half to request inspection (with
-  a large `xngin_res_body_max` or an agent announcing few streams, raise
-  `send_queue` so whole windows fit). On a
-  group that also serves request inspection or hold, at most half the
-  streams carry open taps (a tap's stream is freed when its `LAST` is
-  queued, before the agent reads it); a group used only by taps lends
-  them every stream. Other frames are sent ahead of queued tap frames,
-  and a TCP conn that carried a tap keeps at most 64 KiB unsent in its
-  socket (`TCP_NOTSENT_LOWAT`, where the OS has it).
+  `LAST|TRUNCATED` where its next frame would reach the `send_queue`
+  mark. On a group that also serves request inspection or hold, taps
+  stop at half that mark, leaving the other half to request inspection,
+  and at most half the streams carry open taps (a tap's stream is freed
+  when its `LAST` is queued, before the agent reads it); a group used
+  only by taps lends them every stream and the whole send queue. With a
+  large `xngin_res_body_max` or an agent announcing few streams, raise
+  `send_queue` so whole windows fit. Other frames are sent ahead of
+  queued tap frames, and a TCP conn that carried a tap keeps at most
+  64 KiB unsent in its socket (`TCP_NOTSENT_LOWAT`, where the OS has it).
 - An agent that reads one conn in order still sees request frames behind
   the tap bytes already in its receive buffer. With heavy taps and tight
   `xngin_timeout`, give taps their own group (`xngin_response_group`).

@@ -1588,7 +1588,8 @@ ngx_http_xngin_tap_finish(ngx_http_xngin_ctx_t *rctx, ngx_uint_t send_abort)
 
 /* queue the tap's terminal BODY frame (`fl`: LAST, maybe TRUNCATED)
    and finish the tap, with ABORT when that fails.  A pending frame past
-   half the send queue is dropped: the LAST goes out empty, TRUNCATED */
+   the tap share of the send queue (conn_tap_room) is dropped: the LAST
+   goes out empty, TRUNCATED */
 static void
 ngx_http_xngin_tap_last(ngx_http_xngin_ctx_t *rctx, uint32_t fl)
 {
@@ -1652,8 +1653,8 @@ ngx_http_xngin_tap_commit(ngx_http_xngin_ctx_t *rctx, uint32_t flags)
  * here, so the copy ends there.  A frame goes out when full and more
  * bytes follow, on the terminal buf (LAST, or LAST|TRUNCATED at the cap
  * or a file-backed buf), or after a flush buf.  The copy also ends
- * LAST|TRUNCATED where a frame would take the send queue to half its
- * mark.  An unfinished frame is dropped on abort.
+ * LAST|TRUNCATED where a frame would take the send queue past the tap
+ * share of it (conn_tap_room).  An unfinished frame is dropped on abort.
  */
 static void
 ngx_http_xngin_tap_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *rctx,
@@ -1747,7 +1748,7 @@ ngx_http_xngin_tap_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *rctx,
             }
 
             if (rctx->tap_pkt == NULL) {
-                /* the send queue is at half its mark: stop the copy */
+                /* the send queue is at the tap share: stop the copy */
                 if (!ngx_http_xngin_conn_tap_room(conn, NULL)) {
                     fl = XNAP_FL_BODY_LAST | XNAP_FL_BODY_TRUNCATED;
                     break;

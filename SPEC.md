@@ -456,7 +456,8 @@ The stream ends with:
   `xngin_res_body_max`, the tap was still open 10 s after the NOTIFY (a
   slow client paces it), the next body bytes are file-backed (sendfile;
   the engine reads no file for a tap), or the next frame would take the
-  conn's send queue to half its `send_queue` mark.
+  conn's send queue to its `send_queue` mark (half of it when the group
+  also serves request inspection or hold).
 - `ABORT`: the request ended before the copy did (client gone, upstream
   error), or the engine failed to queue a frame.
 - no further frame: the agent sent a VERDICT (it stops the copy), or the
@@ -470,12 +471,13 @@ the agent can see more open streams than `max-streams`. `xngin_timeout`, `xngin_
 
 Taps are best effort. A tap opens only on a ready conn that negotiated
 `RESP` and `ASYNC` (and `BODY` when a body follows) and has room: a free
-stream — at most half of `max-streams` when the group also serves request
-inspection or hold — and a send queue within both
-max(4 MiB, 8 × `xngin_res_body_max`) and half the group's `send_queue`
-mark. Otherwise the tap is skipped, never queued or retried. An open tap
-stops (`LAST|TRUNCATED`) where its next frame would reach that half
-mark, so taps leave the other half to request inspection. Every other
+stream and a send queue within max(4 MiB, 8 × `xngin_res_body_max`)
+and the group's `send_queue` mark. Otherwise the tap is skipped, never
+queued or retried. An open tap stops (`LAST|TRUNCATED`) where its next
+frame would reach that mark. When the group also serves request
+inspection or hold, taps take at most half of `max-streams` and stop at
+half the mark, so they leave the other half to request inspection; a
+group only taps use gives them every stream and the whole mark. Every other
 frame on the conn is sent ahead of queued tap frames, at frame
 boundaries.
 

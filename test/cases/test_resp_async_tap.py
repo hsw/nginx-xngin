@@ -2433,3 +2433,56 @@ def test_tap_only_group_uses_every_stream(stack, ms, hold):
         assert s.request("/")[0] == 200     # request inspection: waf
     finally:
         be.close()
+
+
+
+@pytest.mark.parametrize("group", ["taps", "shared"])
+def test_tap_only_group_uses_the_whole_send_queue(stack, group):
+    """a group no location uses for request inspection or hold leaves
+    its taps the whole send queue: behind a stalled agent a 1.5 MiB tap
+    fits a 2m send_queue whole.  On a group that also inspects requests
+    the same tap stops LAST|TRUNCATED at half the mark"""
+    src = _b64(3 * MIB // 2)
+    rules = dict(ALLOW, rcvbuf=1024, res_rules=[{
+        "match": {"uri_contains": "/r/stall"},
+        "behavior": {"stall_ms": 3000}}])
+    ct = {"Content-Type": "text/html"}
+    be = Backend({"/r/stall": {"headers": ct, "body": HTML},
+                  "/r/big": {"headers": ct, "body": src}})
+    sq = "send_queue 2m;"
+    if group == "taps":
+        kw = dict(agents_rules=[ALLOW, rules],
+                  extra_groups={"taps": {"servers": [1], "extra": sq}})
+        g, a = "taps", 1
+    else:
+        kw = dict(agents_rules=[rules], group_extra=sq)
+        g, a = "waf", 0
+    try:
+        s = stack(**kw, loc_blocks=(
+            f"location /r/ {{ xngin_response async; "
+            f"xngin_response_group {g}; xngin_res_body_max 2m; "
+            f"proxy_pass http://127.0.0.1:{be.port}; }}\n"
+            "location = /status { xngin_status; }\n")).start()
+        assert raw_get(s.listen_port, "/r/stall")[0] == 200
+        wait_stats(s.agents[a], lambda x: any(
+            "/r/stall" in (r.get("uri") or "") and r["last"]
+            for r in x["res_streams"]))     # the agent stops reading now
+        st, _, body, _ = raw_get(s.listen_port, "/r/big", timeout=10)
+        assert st == 200 and body == src
+        st = wait_stats(s.agents[a], lambda x: any(
+            "/r/big" in (r.get("uri") or "") and (r["last"] or r["aborted"])
+            for r in x["res_streams"]), 15)
+        (r,) = [r for r in st["res_streams"]
+                if "/r/big" in (r.get("uri") or "")]
+        assert r["last"] and not r["aborted"], r
+        assert r["sha"] == hashlib.sha256(src[:r["len"]]).hexdigest(), r
+        gs = group_stat(s, g)
+        assert gs["tap_sent"] == 2 and gs["tap_dropped"] == 0, gs
+        if group == "taps":
+            assert r["len"] == len(src) and not r["trunc"], r
+            assert gs["tap_trunc"] == 0, gs
+        else:
+            assert r["trunc"] and 0 < r["len"] < len(src), r
+            assert gs["tap_trunc"] == 1, gs
+    finally:
+        be.close()
