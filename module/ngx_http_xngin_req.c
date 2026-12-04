@@ -1216,7 +1216,13 @@ ngx_http_xngin_async_drop(ngx_http_xngin_ctx_t *ctx)
 
 
 /* an async step's stream is done with: free its slot.  ABORT tells
-   the agent to stop (timeout); a verdict needs no ABORT */
+   the agent to stop (timeout); a verdict needs no ABORT.
+
+   The ABORT send is the last thing done here, and a caller that sends
+   one must not touch ctx or the request afterwards: a failed write
+   closes the conn and fails its other streams inline, and when one of
+   them is this request's held response the failure can finalize the
+   request and free its pool, ctx included */
 void
 ngx_http_xngin_async_release(ngx_http_xngin_ctx_t *ctx, ngx_uint_t abort)
 {
@@ -1260,8 +1266,11 @@ ngx_http_xngin_async_timeout(ngx_event_t *ev)
         return;
     }
 
-    ngx_http_xngin_async_release(ctx, 1);
     ngx_str_set(&ctx->error, "timeout");
+
+    /* last statement: the ABORT can finalize this request (see
+       ngx_http_xngin_async_release) */
+    ngx_http_xngin_async_release(ctx, 1);
 }
 
 
