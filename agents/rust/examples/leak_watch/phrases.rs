@@ -1,0 +1,268 @@
+//! The phrase list: exactly one of
+//! - `--pm-file`: literal phrases (Aho-Corasick, like ModSecurity's
+//!   `@pmFromFile`), exact case unless `--pm-icase` (ASCII folding);
+//! - `--re-file`: regexes in one `RegexSet` (like `@rx`), searched over
+//!   the original bytes; inline flags work per line, `--re-icase`
+//!   makes every line case-insensitive unless it says `(?-i)`.
+//!
+//! One pattern per line; blank lines and `#` comments are skipped and
+//! surrounding whitespace is trimmed. A hit reports the pattern's index:
+//! `patterns()[i]` is the line as written in the file.
+//!
+//! [`Scan`] searches a body that arrives in pieces: it keeps a tail of
+//! what it was fed, so a phrase split across pieces is still found; a
+//! regex match only when it fits the `--re-window` (see [`Scan::feed`]).
+
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
+use regex::bytes::{RegexBuilder, RegexSet, RegexSetBuilder};
+
+/// Default `--re-window`: bytes before a new piece that a regex match
+/// crossing into it may start in.
+pub const RE_WINDOW: usize = 4096;
+
+/// Largest `--re-window` (1 MiB): a regex scan keeps up to that many
+/// bytes per tap, and never more than `--max-decoded`.
+pub const RE_WINDOW_MAX: usize = 1 << 20;
+
+/// `--pm-icase`, `--re-icase` and `--re-window`.
+pub struct ListOpts {
+    pub pm_icase: bool,
+    pub re_icase: bool,
+    pub re_window: usize,
+}
+
+impl Default for ListOpts {
+    fn default() -> Self {
+        ListOpts {
+            pm_icase: false,
+            re_icase: false,
+            re_window: RE_WINDOW,
+        }
+    }
+}
+
+#[derive(Clone)]
+enum Engine {
+    Pm {
+        ac: AhoCorasick,
+        /// phrases and windows are ASCII-lowercased, and the automaton
+        /// is case-sensitive: its own case-insensitive mode would give up
+        /// its fastest (packed SIMD) prefilter
+        icase: bool,
+        max_len: usize,
+    },
+    Re {
+        set: RegexSet,
+        window: usize,
+    },
+}
+
+/// A compiled phrase list. Cheap to clone.
+#[derive(Clone)]
+pub struct Matcher {
+    engine: Engine,
+    pats: Vec<String>,
+}
+
+/// The list's lines with their 1-based line numbers.
+fn lines(text: &str) -> Vec<(usize, &str)> {
+    text.lines()
+        .enumerate()
+        .map(|(i, l)| (i + 1, l.trim()))
+        .filter(|(_, l)| !l.is_empty() && !l.starts_with('#'))
+        .collect()
+}
+
+impl Matcher {
+    /// A `--pm-file` list; `icase`: `--pm-icase`.
+    pub fn pm(text: &str, icase: bool) -> Result<Matcher, String> {
+        let pats: Vec<String> = lines(text).iter().map(|(_, l)| l.to_string()).collect();
+        if pats.is_empty() {
+            return Err("no phrases in the list".into());
+        }
+        let keys: Vec<String> = if icase {
+            pats.iter().map(|p| p.to_ascii_lowercase()).collect()
+        } else {
+            pats.clone()
+        };
+        let ac = AhoCorasickBuilder::new()
+            .match_kind(MatchKind::LeftmostFirst)
+            .build(&keys)
+            .map_err(|e| e.to_string())?;
+        let max_len = keys.iter().map(String::len).max().expect("a phrase");
+        Ok(Matcher {
+            engine: Engine::Pm { ac, icase, max_len },
+            pats,
+        })
+    }
+
+    /// A `--re-file` list; `icase`: `--re-icase`; `window`:
+    /// `--re-window`.
+    pub fn re(text: &str, icase: bool, window: usize) -> Result<Matcher, String> {
+        let ls = lines(text);
+        if ls.is_empty() {
+            return Err("no regexes in the list".into());
+        }
+        // one by one first, to name the line of a bad one
+        for (n, l) in &ls {
+            RegexBuilder::new(l)
+                .case_insensitive(icase)
+                .build()
+                .map_err(|e| format!("line {n}: {e}"))?;
+        }
+        let pats: Vec<String> = ls.iter().map(|(_, l)| l.to_string()).collect();
+        let set = RegexSetBuilder::new(&pats)
+            .case_insensitive(icase)
+            .build()
+            .map_err(|e| e.to_string())?;
+        Ok(Matcher {
+            engine: Engine::Re { set, window },
+            pats,
+        })
+    }
+
+    /// "pm" or "re": the event's `kind`.
+    pub fn kind(&self) -> &'static str {
+        match self.engine {
+            Engine::Pm { .. } => "pm",
+            Engine::Re { .. } => "re",
+        }
+    }
+
+    /// The list's lines, as written in the file.
+    pub fn patterns(&self) -> &[String] {
+        &self.pats
+    }
+
+    /// Bytes a [`Scan`] keeps between pieces: the longest phrase minus
+    /// one, or the regex window.
+    fn keep(&self) -> usize {
+        match self.engine {
+            Engine::Pm { max_len, .. } => max_len - 1,
+            Engine::Re { window, .. } => window,
+        }
+    }
+
+    /// The first hit in `win[from..]` (`win` already lowercased for
+    /// `--pm-icase`); `win[..from]` is look-behind context for regexes.
+    fn find(&self, win: &[u8], from: usize) -> Option<usize> {
+        match &self.engine {
+            Engine::Pm { ac, .. } => ac.find(&win[from..]).map(|m| m.pattern().as_usize()),
+            Engine::Re { set, .. } => set.matches_at(win, from).iter().next(),
+        }
+    }
+
+    /// `hay` scanned as one piece: for phrases the leftmost hit (at one
+    /// start, the earlier line); for regexes the lowest line that
+    /// matches anywhere. A [`Scan`] fed in pieces reports the first
+    /// piece's window that has a hit, leftmost within that window, so
+    /// with nested or overlapping phrases it may name another line
+    /// (`abcdefgh`/`cd` over `abcd` + `efgh` reports `cd`).
+    #[allow(dead_code)]
+    pub fn first(&self, hay: &[u8]) -> Option<usize> {
+        self.stream().feed(self, hay)
+    }
+
+    /// Start a scan of one body.
+    pub fn stream(&self) -> Scan {
+        self.stream_capped(usize::MAX)
+    }
+
+    /// Start a scan of one body that is fed at most `max` bytes in all
+    /// (`--max-decoded`): its buffer never holds more, so it reserves
+    /// no more, however large the `--re-window`.
+    pub fn stream_capped(&self, max: usize) -> Scan {
+        Scan {
+            win: Vec::new(),
+            ctx: 0,
+            max,
+        }
+    }
+}
+
+/// One body's scan, fed piece by piece.
+pub struct Scan {
+    /// the tail of what was fed, then the new piece: the bytes searched
+    /// (ASCII-lowercased for `--pm-icase`). Between pieces only the tail
+    /// stays; the buffer is reused, so a piece costs no allocation once
+    /// it has room for the tail and the largest piece.
+    win: Vec<u8>,
+    /// `win[..ctx]` is look-behind context only: it lies before the
+    /// regex window, so no match may start there
+    ctx: usize,
+    /// most bytes fed in all
+    max: usize,
+}
+
+/// Most bytes of look-behind context: one UTF-8 character.
+const CTX_MAX: usize = 4;
+
+impl Scan {
+    /// Search the next piece together with the tail of what came
+    /// before. Returns the index of the pattern hit, if any; after a
+    /// hit the scan is over.
+    ///
+    /// A phrase split across pieces is always found (the tail is the
+    /// longest phrase minus one). A regex match that crosses into the
+    /// new piece is found when it starts at most the window (in bytes)
+    /// before it: always when the match is at most window + 1 bytes
+    /// long, unless it ends in an assertion that needs bytes beyond the
+    /// match (`\b`, `\B`, `$`; in Unicode mode a word boundary next to a
+    /// multi-byte character), which may be in the next piece; a longer
+    /// one only when it starts late enough. Look-behind (`^`, `\b`) sees
+    /// the whole character before the window. Look-ahead (`$`, `\z`,
+    /// `\b`, `\B`) sees the end of the piece as the end of the text.
+    pub fn feed(&mut self, m: &Matcher, data: &[u8]) -> Option<usize> {
+        let win = &mut self.win;
+        if win.is_empty() {
+            // room for the tail too: a body of same-sized pieces grows the
+            // buffer once. It never holds more than was fed, so never more
+            // than the cap.
+            let room = data.len().saturating_add(m.keep()).saturating_add(CTX_MAX);
+            win.reserve(room.min(self.max.max(data.len())));
+        }
+        match m.engine {
+            Engine::Pm { icase: true, .. } => win.extend(data.iter().map(u8::to_ascii_lowercase)),
+            _ => win.extend_from_slice(data),
+        }
+        if let Some(i) = m.find(win, self.ctx) {
+            return Some(i);
+        }
+        let keep = m.keep();
+        if win.len() > keep {
+            // a regex scan keeps the character before the window too,
+            // for \b and ^: one byte, or back to a UTF-8 lead byte
+            let start = win.len() - keep;
+            let mut ctx = 0;
+            if matches!(m.engine, Engine::Re { .. }) {
+                ctx = 1;
+                while ctx < CTX_MAX.min(start) && win[start - ctx] & 0xc0 == 0x80 {
+                    ctx += 1;
+                }
+            }
+            win.drain(..start - ctx);
+            self.ctx = ctx;
+        }
+        None
+    }
+
+    /// The buffer's capacity, for tests.
+    #[doc(hidden)]
+    #[allow(dead_code)]
+    pub fn capacity(&self) -> usize {
+        self.win.capacity()
+    }
+}
+
+/// Load the one list given: `pm_file` (`--pm-file`) or `re_file`
+/// (`--re-file`).
+pub fn load(pm_file: Option<&str>, re_file: Option<&str>, o: &ListOpts) -> Result<Matcher, String> {
+    let read = |p: &str| std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}"));
+    match (pm_file, re_file) {
+        (Some(p), None) => Matcher::pm(&read(p)?, o.pm_icase).map_err(|e| format!("{p}: {e}")),
+        (None, Some(p)) => {
+            Matcher::re(&read(p)?, o.re_icase, o.re_window).map_err(|e| format!("{p}: {e}"))
+        }
+        _ => Err("exactly one of --pm-file and --re-file is required".into()),
+    }
+}

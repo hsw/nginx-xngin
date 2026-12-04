@@ -911,6 +911,20 @@ ngx_http_xngin_agent_conf(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
         return NGX_CONF_OK;
     }
 
+    if (ngx_strcmp(value[0].data, "control_rate") == 0) {
+        if (value[1].len == 3 && ngx_strncmp(value[1].data, "off", 3) == 0) {
+            g->control_rate = 0;
+            return NGX_CONF_OK;
+        }
+        g->control_rate = ngx_atoi(value[1].data, value[1].len);
+        if (g->control_rate == (ngx_uint_t) NGX_ERROR
+            || g->control_rate == 0)
+        {
+            return "invalid control_rate";
+        }
+        return NGX_CONF_OK;
+    }
+
     if (ngx_strcmp(value[0].data, "ping_interval") == 0) {
         g->ping_interval = ngx_parse_time(&value[1], 0);
         if (g->ping_interval == (ngx_msec_t) NGX_ERROR
