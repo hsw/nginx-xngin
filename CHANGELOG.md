@@ -14,6 +14,12 @@
   `decode_body`/`Request::decoded_body` (Rust),
   `DecodeBody`/`Request.DecodedBody` (Go). The module no longer links
   zlib or libbrotlidec
+- Config bounds checked at load: `server ... weight=` is 1–256;
+  `xngin_timeout` and the per-step `timeout=` are 1ms–10m (`0` was
+  accepted); the agent conns every worker opens (`keepalive` ×
+  `weight` summed over all servers of all groups) must stay below
+  `worker_connections`. Each check fails `nginx -t` instead of starting
+  workers that exhaust memory or connection slots
 
 ### Added
 - SDK `decode_prefix`/`Request::decoded_prefix` (Rust) and

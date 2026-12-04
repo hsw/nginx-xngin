@@ -67,6 +67,9 @@
 #define XNAP_STREAM_TABLE_CAP   512
 #define XNAP_PKT_NCLASS         3   /* freelist size classes */
 #define XNAP_RBUF_SIZE          65536
+#define XNAP_MAX_WEIGHT         256  /* server weight= upper bound */
+#define XNAP_MAX_TIMEOUT        600000 /* step timeout bound, ms: covers a
+                                        streamed upload + verdict */
 #define XNAP_MAX_PONG_MISSES    2
 #define XNAP_RECONNECT_DELAY    1000
 
