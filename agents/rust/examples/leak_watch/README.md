@@ -223,7 +223,7 @@ leak_watch: stats responses=N truncated=N decode_partial=N decode_error=N unsupp
 
 | counter | counts |
 |---|---|
-| `responses` | taps that got a sink and ended: the last frame, a hit, the cap, the end of decoding or an unsupported coding. Not a tap the engine aborted or the conn lost, nor a skipped one |
+| `responses` | taps that ended: the last frame, a hit, the cap, the end of decoding or an unsupported coding, and taps without a body (`Content-Length: 0`). Not a tap the engine aborted or the conn lost, nor a skipped one |
 | `truncated` | responses not scanned whole (see Decoding and sizes) |
 | `decode_partial` | coded bodies corrupt after some output (a body the engine cut counts as `truncated` instead) |
 | `decode_error` | coded bodies corrupt before any output (a body the engine cut counts as `truncated` instead) |

@@ -419,6 +419,29 @@ def test_stats_line(stack, tmp_path, leak_watch_bin):
         be.close()
 
 
+def test_empty_bodies_counted(stack, tmp_path, leak_watch_bin):
+    """an empty body is counted, its coding too, whether the engine
+    sends it as a NOTIFY alone (Content-Length: 0) or with an empty
+    LAST (chunked)"""
+    routes = {}
+    for mode in ("cl", "chunked"):
+        routes[f"/{mode}"] = dict(_route("text/html", b""), mode=mode)
+        routes[f"/{mode}-x"] = dict(_route("text/html", b"", "compress"),
+                                    mode=mode)
+    be = Backend(routes)
+    try:
+        s, ev = _start(stack, tmp_path, leak_watch_bin, be, "--pm-file", PM)
+        for u in routes:
+            st, _, body, _ = raw_get(s.listen_port, "/w" + u, headers=HOST)
+            assert st == 200 and body == b"", (u, st, body)
+        assert _settled(s, ev, 4, 0) == []
+        st = _stats(s)
+        assert (st["unsupported"], st["no_encoding"], st["truncated"]) \
+            == (2, 2, 0), st
+    finally:
+        be.close()
+
+
 def test_tap_max(stack, tmp_path, leak_watch_bin):
     """--tap-max 1: with one tap open on the agent's only conn, a second
     one is skipped (taps_skipped) and never scanned; both clients get
