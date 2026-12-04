@@ -52,6 +52,12 @@ python3 -m pytest test/cases -q
   hot path.
 - All tests must pass; add coverage for new verdict fields,
   capabilities, or directives.
+- The CI `coverage` job reports line, function and branch coverage of
+  `module/` in its job summary; the HTML report is in the `coverage`
+  artifact. Locally: configure nginx with
+  `--with-cc-opt='--coverage -O0 -g' --with-ld-opt='--coverage'`, run
+  `test/cases`, then `gcovr --root . --filter module/ --object-directory
+  <nginx>/objs/addon/module --html-details coverage/index.html`.
 - Never commit secrets, `.env` files, certs/keys, or `history_*.md`.
   `.gitignore` covers the usual cases — double-check `git status`
   before pushing.
