@@ -15,8 +15,9 @@ client ──► nginx worker ──► [access phase] ngx_http_xngin_module
                               hdr-set / hdr-unset / req-body /
                               res-hdr-* / res-body / vars / cache-ttl
                  │
-                 │   (optional) xngin_response: response held,
-                 │   second http-response NOTIFY → VERDICT → release
+                 │   (optional) xngin_response on: response held,
+                 │   second http-response NOTIFY → VERDICT → release;
+                 │   xngin_response async: body prefix copied, not held
 ```
 
 ## Pieces
@@ -46,7 +47,10 @@ client ──► nginx worker ──► [access phase] ngx_http_xngin_module
   ops/deny, the held chain is emitted, and the request re-finalizes.
   Bodies over `xngin_res_body_max` are passed through uninspected
   instead of truncated, unless `xngin_res_oversize fail` applies the
-  `xngin_fail` policy.
+  `xngin_fail` policy. With `xngin_response async` the filters hold
+  nothing: the header filter sends an `ASYNC` NOTIFY and the body
+  filter copies the first `xngin_res_body_max` bytes as BODY frames
+  while every buffer passes on unchanged (SPEC §4.5.1).
 - **Verdict cache** (`ngx_http_xngin_cache.c`) — optional shm zone
   (`xngin_cache_zone`) rbtree + LRU queue keyed by an engine-side
   `xngin_cache_key` template; agents opt a verdict in with `cache-ttl`.
@@ -78,10 +82,12 @@ client ──► nginx worker ──► [access phase] ngx_http_xngin_module
    (redirect), mutate `r->headers_in` (hdr-set/unset), swap the captured
    request body (req-body), stash vars, and arm response mutations
    (res-hdr-*, res-body) for the output filters.
-6. Optional second round-trip (`xngin_response`): response headers/body
-   held → `http-response` NOTIFY + BODY frames → response VERDICT →
-   emit mutated/denied/held response.
-7. Failure paths: conn death → stream replay on another conn (once);
+6. Optional second round-trip (`xngin_response on`): response
+   headers/body held → `http-response` NOTIFY + BODY frames → response
+   VERDICT → emit mutated/denied/held response. `xngin_response async`
+   copies a body prefix instead and awaits nothing.
+7. Failure paths: conn death → stream replay on another conn (once;
+   response taps are not replayed);
    timeout → `xngin_fail open|close`; agent `ABORT` → same as conn death.
    Request cleanup sends `ABORT` best-effort.
 

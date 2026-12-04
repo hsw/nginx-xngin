@@ -3,8 +3,10 @@
 Version: **2**
 
 Version 2 changed `http-response` BODY semantics: frames now carry the
-response's wire bytes (compressed when `Content-Encoding` applies) and the
-`decompressed` NOTIFY field is removed. See §4.5.
+response body undecoded (compressed when `Content-Encoding` applies; §4.5
+says where the body is captured) and the
+`decompressed` NOTIFY field is removed. See §4.5. `http-response`
+`content-length` and `body-len` are UINT64 (were UINT32).
 
 XNAP is a framed, multiplexed binary protocol between an nginx worker (the
 *engine*) and a traffic-decision agent (the *agent*), modelled on HAProxy SPOP.
@@ -83,6 +85,9 @@ Every value in a KV payload is: `type: u8` then the encoding below.
 | 0x0B | KVL     | varint byte-len + nested KV entries (§3.2) |
 | 0x0C | STRLIST | varint count + count × STR                 |
 
+UINT32 and UINT64 share one encoding; the engine and the SDKs accept either
+tag for an unsigned field.
+
 ## 3. Frame layout
 
 ```
@@ -138,7 +143,7 @@ Frame-specific flags (bits 8+):
 | NOTIFY | 8   | HAS_BODY     | BODY frames follow                       |
 | NOTIFY | 9   | ASYNC        | verdict must not block the request       |
 | BODY   | 8   | LAST         | final body chunk                         |
-| BODY   | 9   | TRUNCATED    | body is partial: it exceeded the capture cap, or the read failed part-way |
+| BODY   | 9   | TRUNCATED    | the body is partial: it exceeded the capture cap, the request-body read failed part-way, or, in a response tap, the copy stopped early (§4.5.1) |
 
 ### 3.4 Stream and frame ids
 
@@ -161,12 +166,12 @@ v1 is `http-request`:
 | `scheme`      | STR          | `http` or `https`                         |
 | `host`        | STR          | Host header value, may be empty           |
 | `uri`         | STR          | original request URI incl. args           |
-| `http-version`| STR          | `1.0`, `1.1`, `2`                         |
+| `http-version`| STR          | `1.0`, `1.1`, `2.0`, `3.0`                |
 | `headers`     | KVL          | lower-cased names; one entry per value    |
 | `src-ip`      | IPV4 / IPV6  |                                           |
-| `src-port`    | UINT32       |                                           |
+| `src-port`    | UINT64       |                                           |
 | `dst-ip`      | IPV4 / IPV6  | local address, best effort                |
-| `dst-port`    | UINT32       |                                           |
+| `dst-port`    | UINT64       |                                           |
 | `tls`         | TRUE / FALSE |                                           |
 | `tls-version` | STR          | negotiated version, when `tls`            |
 | `sni`         | STR          | client SNI, when `tls` and sent           |
@@ -185,7 +190,7 @@ v1 is `http-request`:
 | `request-id`  | STR          | engine request id, for log correlation    |
 | `vars`        | KVL          | nginx variables captured via `xngin_var` (e.g. `$ssl_client_s_dn`, GeoIP, userid) |
 | `fp-skipped`  | STR          | comma-joined names of fingerprints that were configured but could not be produced — `ch-raw`, `ja4` (covers `ja4one`), `ja4l`, `quic-tp`, `h2-fp`, `h3-fp`. Causes: a capture window overflow (h2 >8KB, h3 >2KB, CH >64KB), or the ctx-level TLS message callback being shadowed by nginx's per-SSL QUIC openssl-compat callback (then `ch-raw,ja4,ja4l` are listed and `quic-tp` is still captured via the `SSL_client_hello` accessor). Lets agents distinguish "absent" from "lost". |
-| `body-len`    | UINT32       | declared Content-Length when known        |
+| `body-len`    | UINT64       | declared Content-Length when known        |
 | `body-truncated` | TRUE      | present when the body was not — or will not be — captured in full: it exceeded `xngin_body_max`, no capture ran at all (e.g. a subrequest, which never reads a body), or only a prefix was read before nginx failed the read and `error_page` sent the request here |
 
 `headers` is filtered by `xngin_header_include` / `xngin_header_exclude`
@@ -269,11 +274,11 @@ in-flight upload continues to upstream even though the agent saw it denied.
 
 | name             | type   | notes                               |
 |------------------|--------|-------------------------------------|
-| `version`        | UINT32 | protocol version, currently 2       |
-| `max-frame-size` | UINT32 | receiver cap, bytes                 |
-| `max-streams`    | UINT32 | max concurrent streams on this conn |
+| `version`        | UINT64 | protocol version, currently 2       |
+| `max-frame-size` | UINT64 | receiver cap, bytes                 |
+| `max-streams`    | UINT64 | max concurrent streams on this conn (a response tap's stream counts until its `LAST` is queued, §4.5.1) |
 | `engine-id`      | STR    | free-form, e.g. `nginx/1.27.2 w3`   |
-| `capabilities`   | UINT32 | bitmask: 1=BODY 2=ASYNC 4=VCACHE 8=RESP 16=PUSH |
+| `capabilities`   | UINT64 | bitmask: 1=BODY 2=ASYNC 4=VCACHE 8=RESP 16=PUSH |
 
 `AGENT_HELLO`: same fields (`agent-id` instead of `engine-id`), plus the
 agent MAY set `capabilities` lower than offered — the engine must honour the
@@ -325,33 +330,47 @@ Unknown `op` values are logged and ignored.
 
 ### 4.5 NOTIFY — `http-response`
 
-Second defined message (requires capability bit 8, `RESP`). When enabled
-(`xngin_response on`), the engine holds the response headers and sends
-an `http-response` NOTIFY as soon as they are available — before
-anything reaches the client. Body bytes then stream to the agent as
-BODY frames while the upstream download continues (the engine keeps a
-buffered copy for release/deny). It is a separate stream and gets its
-own VERDICT. Both upstream-proxied and nginx-generated (local) responses
-are inspected; only the module's own decision pages (deny, redirect,
-fail-close) are excluded. Response inspection covers the main request
-only — subrequest output (SSI includes, addition-module bodies, `mirror`
-subrequests) passes to the client uninspected, and the agent sees the
-pre-SSI template. Whether subrequests are inspected at the *request*
-(access) phase is governed by `xngin_internal` (default on). BODY frames
-carry the response body as the xngin filter captures it, undecoded: for
-a body from the upstream, `gzip_static` or the content handler these are
-the **wire bytes** the client receives. When that body has a
-`Content-Encoding`, the agent receives the *compressed* body, and
-`headers` always carries that Content-Encoding — every value, in order —
-regardless of `xngin_header_include`/`xngin_header_exclude`. Encoding
-applied after the capture is not seen: under nginx `gzip on` the agent
-gets the body before that compression (and no `content-encoding`), and a
-`Content-Encoding` added by `add_header` or another filter that runs
-after xngin's is not sent. The
-engine never decodes: it cannot tell a decodable encoding from an
-undecodable one, so no Content-Encoding value — `gzip`, `br`, `zstd`,
-stacked values, a duplicated header, or garbage — triggers any engine
-policy by itself.
+Second defined message (requires capability bit 8, `RESP`). It runs on its
+own stream, in one of two modes:
+
+- **hold** (`xngin_response on`, with `xngin_enable on`): the engine holds
+  the response headers and sends the NOTIFY as soon as they are available —
+  before anything reaches the client. Body bytes then stream to the agent
+  as BODY frames while the upstream download continues (the engine keeps a
+  buffered copy for release/deny), and the stream gets its own VERDICT.
+- **tap** (`xngin_response async`): the NOTIFY carries `ASYNC`, the engine
+  copies a prefix of the body to the agent, and the response goes to the
+  client as it would without the tap (§4.5.1).
+
+Both upstream-proxied and nginx-generated (local) responses are covered.
+Not covered: the module's own answers (deny, redirect, fail-close, IP ban
+403, cached deny, 413 for an over-cap request body) and the page an
+`error_page` hop serves for them; responses whose body a request VERDICT
+replaced (`res-body`, `body-stream`); responses without a body (HEAD, 1xx,
+204, 304); responses assembled by the `slice` module; responses whose
+Content-Type `xngin_response_types` excludes (default: every type, in
+both modes). Main request only —
+subrequest output (SSI includes, addition-module bodies, `mirror`
+subrequests) passes to the client unseen, and the agent sees the pre-SSI
+template. Whether subrequests are inspected at the *request* (access)
+phase is governed by `xngin_internal` (default on).
+
+BODY frames carry the body as it enters the xngin filter, undecoded: what
+the upstream, `gzip_static` or the content handler produced, before
+nginx's later output filters (`add_header`/`expires`, `gunzip`,
+`addition`, `sub_filter`, SSI, `charset`, `gzip`). Where those leave the
+body alone, these are the wire bytes the client receives. `headers` is
+captured at the same point: a header that `add_header` or a later filter
+adds is not sent. When the body has a `Content-Encoding`, the agent
+receives the *compressed* body, and `headers` always carries that
+Content-Encoding — every value, in order — regardless of
+`xngin_header_include`/`xngin_header_exclude`. Under nginx `gzip on` the
+agent gets the body before that compression (and no `content-encoding`);
+under `gunzip on` it gets the compressed body the client receives
+decompressed. The engine never decodes: it cannot tell a decodable
+encoding from an undecodable one, so no Content-Encoding value — `gzip`,
+`br`, `zstd`, stacked values, a duplicated header, or garbage — triggers
+any engine policy by itself.
 
 An agent that inspects bodies decodes itself, and owns the policies the
 engine used to enforce:
@@ -368,20 +387,27 @@ engine used to enforce:
 
 | name          | type    | notes                                        |
 |---------------|---------|----------------------------------------------|
-| `uri`         | STR     | original request URI                         |
+| `status`      | UINT32  | response status; in a tap, the status the client gets |
+| `http-version`| STR     | request HTTP version, as in `http-request`   |
 | `method`      | STR     | original request method                      |
-| `status`      | INT32   | upstream response status                     |
+| `uri`         | STR     | original request URI incl. args              |
+| `request-id`  | STR     | same id as the matching `http-request`; absent when the request had none |
+| `src-ip`      | IPV4 / IPV6 | client address; absent for a non-IP client (Unix socket) |
 | `headers`     | KVL     | response headers, lower-cased names; filtered by `xngin_header_include`/`xngin_header_exclude` except `content-encoding`, which is always sent when present at capture |
-| `req-headers` | KVL     | request headers (filtered), for correlation  |
-| `ja4`         | STR     | client JA4, when `xngin_tls_inspect` ran     |
+| `content-type`| STR     | response Content-Type, when set; not filtered |
+| `content-length` | UINT64 | response Content-Length, when known; not filtered; absent in a tap when the request carries `Range` and the response is a `200` nginx could range itself |
+| `req-headers` | KVL     | request headers (filtered), for correlation; dropped when the NOTIFY would exceed `max-frame-size` |
+| `ja4`         | STR     | client JA4, when the ClientHello was captured (`xngin_tls_inspect`) |
+| `ja4one`      | STR     | client JA4one, same rule as `ja4`            |
 | `vars`        | KVL     | the same `xngin_var` set as the request      |
-| `body-len`    | UINT32  | declared Content-Length when known (wire bytes) |
-| `request-id`  | STR     | same id as the matching `http-request`       |
+| `body-len`    | UINT64  | declared Content-Length when known (wire bytes); absent like `content-length` |
 
 Response BODY frames follow with `LAST` on the final chunk (or a lone
 `body-len`-less NOTIFY when the response was empty). As with
 `http-request`, an agent MAY verdict before `LAST`; the engine then
 stops sending BODY frames.
+
+From here up to §4.5.1 the text applies to hold mode only.
 
 A response whose declared Content-Length already exceeds
 `xngin_res_body_max` is never inspected — no `http-response` stream is
@@ -411,6 +437,58 @@ The response VERDICT uses the same fields as §4.3 with these differences:
 Timeout/error policy follows `xngin_fail`: `open` releases the buffered
 response unmodified, `closed` emits 503 (headers haven't been sent yet,
 so this is still possible — unlike mid-stream failures).
+
+#### 4.5.1 Async response tap (`xngin_response async`)
+
+The engine sends the NOTIFY with `ASYNC` (+`HAS_BODY` unless the response
+declares an empty body) once the response headers have passed nginx's
+header filters, then copies the first `xngin_res_body_max` body bytes as
+BODY frames, packed up to the frame size, while the response streams to
+the client. Nothing waits for the agent: the client response and the
+upstream request are those of `xngin_response off` — the client's
+`Range` is forwarded, and an upstream `206` is tapped as that window.
+
+The stream ends with:
+
+- `LAST`: the whole body was copied.
+- the NOTIFY alone (no `HAS_BODY`): the response declared an empty body.
+- `LAST|TRUNCATED`: the agent has a prefix. The body is longer than
+  `xngin_res_body_max`, the tap was still open 10 s after the NOTIFY (a
+  slow client paces it), the next body bytes are file-backed (sendfile;
+  the engine reads no file for a tap), or the next frame would take the
+  conn's send queue to its `send_queue` mark (half of it when the group
+  also serves request inspection or hold).
+- `ABORT`: the request ended before the copy did (client gone, upstream
+  error), or the engine failed to queue a frame.
+- no further frame: the agent sent a VERDICT (it stops the copy), or the
+  conn failed (taps are not replayed).
+
+A VERDICT is optional. Before `LAST` it only stops the copy; after `LAST`
+it is ignored; no verdict field applies to the response. The engine frees
+the stream once `LAST` is queued, so while that `LAST` waits to be sent
+the agent can see more open streams than `max-streams`. `xngin_timeout`,
+`xngin_fail` and `xngin_res_oversize` do not apply.
+
+Taps are best effort. A tap opens only on a ready conn that negotiated
+`RESP` and `ASYNC` (and `BODY` when a body follows) and has room: a free
+stream and a send queue within max(4 MiB, 8 × `xngin_res_body_max`)
+and the group's `send_queue` mark. Otherwise the tap is skipped, never
+queued or retried. An open tap stops (`LAST|TRUNCATED`) where its next
+frame would reach that mark. When the group also serves request
+inspection or hold, taps take at most half of `max-streams` and stop at
+half the mark, so they leave the other half to request inspection; a
+group only taps use gives them every stream and the whole mark. Every other
+frame on the conn is sent ahead of queued tap frames, at frame
+boundaries.
+
+`status` is the one the client gets, e.g. `416`, or `206` for a Range
+nginx answers from a full response; for such a Range, BODY frames carry
+the window the client gets, and neither `content-length` nor
+`body-len` is sent. A multi-range request nginx answers with a
+`multipart/byteranges` body is not tapped. Exception: a filter that defers
+its header to the body (`image_filter`, `xslt`) leaves the earlier status,
+and the BODY frames carry its input, not its output. When that filter
+fails and answers with its own error, the stream ends with `ABORT`.
 
 ## 5. Connection state machine
 
@@ -468,7 +546,8 @@ engine connect → ENGINE_HELLO → AGENT_HELLO → READY
 - Connect/write/read failure on a conn: conn marked down; in-flight streams are
   replayed on another ready conn in the same group (new stream-id, frame-id
   reset), at most once per stream. If no conn is ready, the location's
-  `xngin_fail` policy applies to affected requests.
+  `xngin_fail` policy applies to affected requests. Async response taps
+  (§4.5.1) are not replayed; their streams just end.
 - No conn of the group ready (either tier), but one still connecting
   (TCP/TLS handshake or HELLO sent: worker start, reload): a new dispatch of
   a blocking step, first or later in a chain, waits for it instead of

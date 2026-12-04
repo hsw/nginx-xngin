@@ -36,6 +36,7 @@ _v = _nginx_v()
 HAVE_H2 = "http_v2_module" in _v      # http2 on / h2c listeners
 HAVE_H3 = "http_v3_module" in _v      # listen quic / HTTP-3
 HAVE_AUTH = "http_auth_request_module" in _v  # auth_request directive
+HAVE_SLICE = "http_slice_module" in _v  # slice directive
 HAVE_JA4T = sys.platform == "linux"   # TCP_SAVE_SYN / TCP_SAVED_SYN
 
 try:
@@ -260,7 +261,8 @@ class Stack:
                  loc_blocks="", server_hosts=None, server_suffix=None,
                  group_extra="", extra_groups=None,
                  loc_group="xngin_group waf;", server_blocks=None,
-                 module_so=None, backend_delay=0, agent_ready=True):
+                 module_so=None, backend_delay=0, agent_ready=True,
+                 keepalive=1):
         self.module_so = MODULE_SO if module_so is None else module_so
         if sub:
             root = os.path.join(root, sub)
@@ -357,13 +359,16 @@ class Stack:
                        f"        {srvs}\n        {extra}\n"
                        f"        keepalive 1;\n    }}\n")
 
+        # group_extra may set its own ping_interval
+        ping = ("" if "ping_interval" in group_extra
+                else "ping_interval 60s;")
         main = f"""
     xngin_agent_group waf {{
         {servers}
         {group_extra}
         {tls_conf}
-        keepalive 1;
-        ping_interval 60s;
+        keepalive {keepalive};
+        {ping}
     }}
 {groups}
 {main_extra}"""
@@ -601,6 +606,12 @@ class Stack:
     def error_log(self):
         with open(os.path.join(self.root, "logs", "error.log")) as f:
             return f.read()
+
+    def nginx_t(self):
+        """(returncode, stderr) of `nginx -t` on this stack's config"""
+        p = subprocess.run([NGINX_BIN, "-t", "-c", self.conf, "-p", self.root],
+                           capture_output=True, text=True)
+        return p.returncode, p.stderr
 
     def stop(self):
         master = None

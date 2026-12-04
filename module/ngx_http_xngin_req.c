@@ -664,8 +664,7 @@ ngx_http_xngin_send_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
     }
 
     /* frame payload must fit the negotiated max-frame-size */
-    chunk_max = ctx->conn->max_frame;
-    chunk_max = (chunk_max > 64) ? chunk_max - 32 : chunk_max;
+    chunk_max = ngx_http_xngin_chunk_max(ctx->conn);
 
     for (cl = rb->bufs; cl && remaining; cl = cl->next) {
         if (cl->buf == NULL) {
@@ -922,8 +921,7 @@ ngx_http_xngin_request_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
         return ngx_http_xngin_next_body_filter(r, in);
     }
 
-    chunk_max = conn->max_frame;
-    chunk_max = (chunk_max > 64) ? chunk_max - 32 : chunk_max;
+    chunk_max = ngx_http_xngin_chunk_max(conn);
 
     t0 = ngx_http_xngin_t0();
 
@@ -1061,7 +1059,7 @@ ngx_http_xngin_dispatch(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
     {
         ngx_http_xngin_step_t *st;
         st = ((ngx_http_xngin_step_t *) lcf->steps->elts) + ctx->step;
-        conn = ngx_http_xngin_pick(st->group, 0, r);
+        conn = ngx_http_xngin_pick(st->group, 0, r, 0);
     }
     if (conn == NULL) {
         return NGX_BUSY;

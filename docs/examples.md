@@ -94,9 +94,10 @@ below instead.
 
 ## 5. Response inspection (http-response round-trip)
 
-`xngin_response` holds the upstream response — headers are not sent —
+`xngin_response on` holds the upstream response — headers are not sent —
 and sends the agent a second `http-response` NOTIFY with status,
 headers, and buffered body. The second VERDICT applies `res-*` fields.
+For a copy that never holds the response, see §10.
 
 ```nginx
 location / {
@@ -314,3 +315,56 @@ Notes:
 - `zentinel-modsec` is young; its measured CRS gaps (a handful of inert
   operators, `XML:` targets flattened) are documented in its README —
   read them before relying on it for a boundary that matters.
+
+## 10. Async response tap
+
+`xngin_response async` copies the first `xngin_res_body_max` body bytes
+of each response to the agent while the response goes to the client
+unchanged. The agent gets an `http-response` NOTIFY flagged `ASYNC`,
+BODY frames, and `LAST` (whole body) or `LAST|TRUNCATED` (a prefix). A
+verdict is optional and only stops the copy.
+
+```nginx
+http {
+    xngin_agent_group waf     { server unix:/run/xngin/waf.sock; }
+    xngin_agent_group monitor { server unix:/run/xngin/monitor.sock; }
+
+    server {
+        location / {
+            xngin_enable on; xngin_group waf;   # blocking request inspection
+            xngin_response async;               # copy, never hold
+            xngin_response_group monitor;       # taps on their own conns
+            xngin_response_types text/html text/plain application/json;
+            xngin_res_body_max 256k;            # bytes copied per response
+            proxy_pass http://backend;
+        }
+
+        location /files/ {
+            xngin_response async;               # tap without request inspection
+            xngin_response_group monitor;
+            sendfile off;                       # file bodies reach the tap
+            root /srv;
+        }
+
+        location = /xngin-status { xngin_status; }
+    }
+}
+```
+
+Notes:
+
+- Compressed upstream bodies are copied as sent (`content-encoding` is
+  in the NOTIFY); the agent decodes and bounds the decoded size (SPEC
+  §4.5). A body nginx compresses itself (`gzip on`) is copied before
+  compression.
+- `xngin_status` per group: `tap_sent` (taps opened), `tap_trunc`
+  (ended `LAST|TRUNCATED`: the cap, the 10 s limit, file-backed bytes or
+  the send-queue mark), `tap_dropped` (skipped, never queued: no ready
+  conn with the caps and a free stream, a NOTIFY that does not fit the
+  conn's tap share of the send queue, or a multi-range response nginx
+  builds itself).
+- The separate group keeps tap bytes off the conns that carry blocking
+  request inspection. One shared group works too (request frames go
+  first), but an agent that reads its conn in order sees request frames
+  behind the tap bytes it has already received.
+- `xngin_enable off` does not stop a tap; `xngin_response off` does.
