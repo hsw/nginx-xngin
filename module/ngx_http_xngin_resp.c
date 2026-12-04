@@ -27,6 +27,7 @@ static ngx_uint_t                       ngx_http_xngin_slice_warned;
 
 /* resolves NULL when the running nginx lacks --with-http_slice_module */
 extern ngx_module_t ngx_http_slice_filter_module __attribute__((weak));
+extern ngx_module_t ngx_http_range_body_filter_module;
 
 
 static ngx_int_t ngx_http_xngin_early_hints_filter(ngx_http_request_t *r);
@@ -1485,6 +1486,23 @@ dropped:
 }
 
 
+/* nginx's range filter answered a multi-range request with a
+   multipart/byteranges 206 built from a 200 (an upstream's own 206
+   never gets the range ctx) */
+static ngx_uint_t
+ngx_http_xngin_tap_multirange(ngx_http_request_t *r)
+{
+    ngx_str_t  *ct = &r->headers_out.content_type;
+
+    return r->headers_out.status == NGX_HTTP_PARTIAL_CONTENT
+           && ngx_http_get_module_ctx(r, ngx_http_range_body_filter_module)
+              != NULL
+           && ct->len >= sizeof("multipart/byteranges") - 1
+           && ngx_strncasecmp(ct->data, (u_char *) "multipart/byteranges",
+                              sizeof("multipart/byteranges") - 1) == 0;
+}
+
+
 /*
  * Runs once the header filters below ours are done (`rc`: theirs).
  * The status they left is the one the client gets: it goes into the
@@ -1512,9 +1530,13 @@ ngx_http_xngin_tap_open(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
     }
 
     /* the NOTIFY takes the tap share of the send queue like any tap
-       frame (conn_tap_room); the pick saw the queue without it */
+       frame (conn_tap_room); the pick saw the queue without it.  A
+       multipart/byteranges body nginx's range filter built below us
+       would follow a NOTIFY with the original Content-Type and no
+       boundary: not tapped */
     if (conn->down || conn->pc.connection == NULL
-        || !ngx_http_xngin_conn_tap_room(conn, rctx->tap_pkt))
+        || !ngx_http_xngin_conn_tap_room(conn, rctx->tap_pkt)
+        || ngx_http_xngin_tap_multirange(r))
     {
         conn->agent->group->tap_dropped++;
         goto drop;
@@ -2452,7 +2474,8 @@ ngx_http_xngin_resp_dispatch(ngx_http_xngin_ctx_t *rctx)
                              : (off_t) ctx->resp_held_len;
 
     /* a Range nginx answers itself: still 200 + full length here, but
-       the body filter sees the window (or multipart): claim no length */
+       the body filter sees the window (a multipart one is not tapped,
+       tap_open): claim no length */
     if (rctx->tap && r->headers_in.range && r->allow_ranges
         && r->headers_out.status == NGX_HTTP_OK)
     {

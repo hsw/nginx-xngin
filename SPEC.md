@@ -483,8 +483,9 @@ boundaries.
 
 `status` is the one the client gets, e.g. `416`, or `206` for a Range
 nginx answers from a full response; for such a Range, BODY frames carry
-what the client gets (one window or a multipart body), and neither
-`content-length` nor `body-len` is sent. Exception: a filter that defers
+the window the client gets, and neither `content-length` nor
+`body-len` is sent. A multi-range request nginx answers with a
+`multipart/byteranges` body is not tapped. Exception: a filter that defers
 its header to the body (`image_filter`, `xslt`) leaves the earlier status,
 and the BODY frames carry its input, not its output. When that filter
 fails and answers with its own error, the stream ends with `ABORT`.

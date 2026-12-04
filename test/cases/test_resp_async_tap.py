@@ -1227,6 +1227,43 @@ def test_tap_window_zero(stack):
         be.close()
 
 
+def test_tap_skips_local_multipart_range(stack, tmp_path):
+    """a multi-range request nginx answers itself becomes
+    multipart/byteranges below the tap, after its NOTIFY carried the
+    file's own Content-Type: not tapped (tap_dropped), the client gets
+    the multipart 206.  An upstream's own multipart 206 is tapped"""
+    d = tmp_path / "www"
+    d.mkdir()
+    (d / "p.html").write_bytes(HTML)
+    mp = (b"--B\r\nContent-Type: text/html\r\n"
+          b"Content-Range: bytes 0-4/100\r\n\r\n<html\r\n--B--\r\n")
+    be = Backend({"/u/mp": {"status": 206, "body": mp, "headers": {
+        "Content-Type": "multipart/byteranges; boundary=B"}}})
+    try:
+        s = stack(agents_rules=[ALLOW], loc_blocks=(
+            f"location /s/ {{ alias {d}/; types {{ text/html html; }} "
+            "xngin_group waf; xngin_response async; }\n"
+            "location /u/ { xngin_group waf; xngin_response async; "
+            f"proxy_pass http://127.0.0.1:{be.port}; }}\n"
+            "location = /status { xngin_status; }\n")).start()
+        st, h, body, _ = raw_get(s.listen_port, "/s/p.html",
+                                 headers={"Range": "bytes=0-4,10-14"})
+        assert st == 206, st
+        assert h["content-type"].startswith("multipart/byteranges"), h
+        assert HTML[:5] in body and HTML[10:15] in body, body
+        st, _, body, _ = raw_get(s.listen_port, "/u/mp",
+                                 headers={"Range": "bytes=0-4,10-14"})
+        assert st == 206 and body == mp
+        _, (r,) = _one(s, "/u/mp")
+        assert r["status"] == 206 and r["len"] == len(mp), r
+        assert r["content_type"] == "multipart/byteranges; boundary=B", r
+        assert res_streams(s.agents[0], "/s/") == []
+        g = group_stat(s)
+        assert g["tap_sent"] == 1 and g["tap_dropped"] == 1, g
+    finally:
+        be.close()
+
+
 def test_tap_local_range_response_claims_no_length(stack, tmp_path):
     """a Range request nginx answers itself is tapped — one client
     header must not hide the body — but the range filters cut it after

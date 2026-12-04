@@ -135,7 +135,9 @@ are decided before the response's Content-Type is known, so
 - Streamed responses (`proxy_buffering off`, SSE) are tapped as they
   flow, up to the cap or the 10 s limit. Not tapped: responses
   assembled by `slice` (warned once per worker), subrequest output, the
-  module's own answers and their `error_page` pages, HEAD/1xx/204/304.
+  module's own answers and their `error_page` pages, HEAD/1xx/204/304,
+  and a multi-range request nginx answers itself (`multipart/byteranges`,
+  counted in `tap_dropped`).
 - Best effort: a tap needs a ready conn with `CAP_RESP` + `CAP_ASYNC`
   (+ `CAP_BODY` for a body), a free stream and send-queue room;
   otherwise it is skipped, never queued. No tap opens past
