@@ -246,3 +246,57 @@ def test_subrequest_unset_leaves_parent_headers(stack, raw_backend,
             want.append(["x-added", "1"])
         assert sub == want
     assert "exited on signal" not in s.error_log()
+
+
+def _echo_list_body(c, req):
+    """raw backend route: header lines and body as JSON"""
+    c.sendall(http_resp(200, {"Content-Type": "application/json"},
+                        json.dumps({"h": _hlist(req.raw),
+                                    "body": req.body.decode()})))
+
+
+# Host and Connection come first, so 18 pads fill the first part; the
+# Transfer-Encoding position decides whether its removal empties the
+# second part (last) or slides it into the first (first)
+@pytest.mark.parametrize("pads,te_at", [(3, "last"), (18, "last"),
+                                        (18, "first"), (30, "first")])
+def test_push_after_unset_trims_parts(stack, raw_backend, pads, te_at):
+    """A req-body rewrite unsets Transfer-Encoding and then adds
+    Content-Length: the add goes to the list's tail as the removal left
+    it, so a part the removal emptied must be gone from the list."""
+    be = raw_backend({"/": _echo_list_body})
+    rules = {"default": {"action": "allow"},
+             "rules": [{"match": {"uri_contains": "/rb/"},
+                        "verdict": {"action": "allow",
+                                    "req_body": "REPLACED"}}]}
+    inner = ("xngin_body_inspect on; xngin_body_max 16k; "
+             "xngin_body_replace on; "
+             "add_header X-CL $http_content_length always; "
+             f"proxy_pass http://{be.addr};")
+    s = stack(agents_rules=[rules], loc_blocks=_loc("/rb/", inner)).start()
+    pad = _pad(pads)
+    te = [("Transfer-Encoding", "chunked")]
+    hdrs = te + pad if te_at == "first" else pad + te
+    lines = "".join(f"{k}: {v}\r\n" for k, v in hdrs)
+    req = (f"POST /rb/t HTTP/1.1\r\nHost: x\r\nConnection: close\r\n"
+           f"{lines}\r\n5\r\nhello\r\n0\r\n\r\n").encode()
+    for _ in range(3):
+        c = socket.create_connection(("127.0.0.1", s.listen_port),
+                                     timeout=5)
+        c.sendall(req)
+        data = b""
+        while True:
+            d = c.recv(65536)
+            if not d:
+                break
+            data += d
+        c.close()
+        head, _, body = data.partition(b"\r\n\r\n")
+        assert b" 200 " in head.split(b"\r\n", 1)[0], head
+        assert b"\r\nX-CL: 8\r\n" in head + b"\r\n", head
+        got = json.loads(body)
+        assert got["body"] == "REPLACED"
+        assert [h for h in got["h"] if h[0].startswith("x-p")] == \
+            [[k, v] for k, v in pad]
+        assert not [h for h in got["h"] if h[0] == "transfer-encoding"]
+    assert "exited on signal" not in s.error_log()
