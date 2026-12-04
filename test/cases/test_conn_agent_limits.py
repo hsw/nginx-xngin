@@ -99,7 +99,7 @@ def test_hello_values_reset_on_reconnect(stack):
           "the agent's second conn")
     c = _wait(lambda: [c for c in _conns(s) if c["ready"]], 8,
               "a ready conn")[0]
-    assert c["max_streams"] == 256, c
+    assert c["max_streams"] == 4096, c
     # a NOTIFY over the first HELLO's 2048-byte cap
     st, _, _ = s.request("/" + "u" * 3000)
     assert st == 200, st
@@ -114,5 +114,5 @@ def test_second_agent_hello_not_applied(stack):
               loc_blocks=STATUS).start()
     c = _wait(lambda: [c for c in _conns(s) if c["ready"]], 8,
               "a ready conn")[0]
-    assert c["max_streams"] == 256, c
+    assert c["max_streams"] == 4096, c
     assert "second AGENT_HELLO" in s.error_log()
