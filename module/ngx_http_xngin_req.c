@@ -1261,8 +1261,13 @@ ngx_http_xngin_async_timeout(ngx_event_t *ev)
         && ngx_http_get_module_ctx(ctx->r, ngx_http_xngin_module) == ctx)
     {
         /* the upload still feeds the stream: the request body filter
-           re-arms when it sends LAST.  A ctx left behind by an
-           internal redirect never sees its filter again: release */
+           re-arms with a fresh deadline when it sends LAST.  Check
+           again later all the same: a later internal redirect (an
+           error_page after nginx fails the body read) leaves this ctx
+           behind, its filter never runs again and nothing else would
+           free the slot before the request ends.  The checks above
+           stop the re-arming once the slot is freed */
+        ngx_add_timer(ev, ctx->atimeout);
         return;
     }
 

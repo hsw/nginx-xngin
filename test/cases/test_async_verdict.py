@@ -11,8 +11,11 @@ The request is kept in flight by a POST whose body has not arrived yet
 body), so the slot can be checked while the request is still alive.
 """
 
+import os
 import socket
 import time
+
+import xnap
 
 
 def _streams(s):
@@ -60,12 +63,26 @@ DENY_WITH_EFFECTS = {
     "rules": []}
 
 
+# reason and vars are not in the harness log format: a second log
+# carries them for the locations that need them
+VLOG_MAIN = ("log_format xnginvlog 'act=$xngin_action score=$xngin_score "
+             "reason=$xngin_reason tag=$xngin_tag';")
+VLOG_LOC = ("access_log logs/access.log xnginlog;\n"
+            "            access_log logs/vars.log xnginvlog;")
+
+
+def _vlog(s):
+    with open(os.path.join(s.root, "logs", "vars.log")) as f:
+        return f.read()
+
+
 def test_async_verdict_logged_and_slot_freed(stack):
     """the verdict lands while the request is in flight: the slot is
     free at once, the log carries the verdict, and none of its effects
     reach the request or the response"""
     s = stack(agents_rules=[DENY_WITH_EFFECTS], timeout="5s",
-              loc_extra="xngin_mode async;").start()
+              main_extra=VLOG_MAIN,
+              loc_extra="xngin_mode async;\n            " + VLOG_LOC).start()
     sock = _open_post(s.listen_port, "/a")
     try:
         assert _wait(lambda: s.agents[0].stats().get("verdicts", 0) >= 1)
@@ -78,6 +95,8 @@ def test_async_verdict_logged_and_slot_freed(stack):
     time.sleep(0.2)
     log = s.access_log()
     assert "act=deny" in log and "score=77" in log, log
+    vlog = _vlog(s)
+    assert "reason=would-block" in vlog and "tag=seen" in vlog, vlog
 
 
 def test_async_verdict_does_not_change_request_headers(stack):
@@ -184,17 +203,78 @@ def test_async_tail_after_blocking_step_times_out(stack):
 def test_async_body_stream_left_by_redirect_is_released(stack):
     """async + body inspection, then try_files hops to a location with
     no xngin: the old ctx's stream never gets LAST.  Its timer must
-    release it (ABORT) without reading the new location's config"""
+    release it (ABORT) while the request is still alive, here held in
+    the fallback's body read, without reading the new location's
+    config.  Request cleanup would also ABORT it, but only once the
+    request ends"""
     blocks = ("location = /up { xngin_enable on; xngin_group waf;\n"
               "  xngin_mode async; xngin_body_inspect on;\n"
               "  xngin_timeout 200ms; try_files /nonexistent @fb; }\n"
               "location @fb { proxy_pass http://backend; }")
     s = stack(agents_rules=[ALLOW], loc_blocks=blocks).start()
-    st, _, _ = s.request("/up", method="POST", data=b"x" * 1000,
-                         headers={"content-type": "text/plain"})
+    sock = _open_post(s.listen_port, "/up")
+    try:
+        assert _wait(lambda: s.agents[0].stats().get("aborts", 0) >= 1), \
+            "stream left by the redirect not ABORTed while the request lives"
+        assert _streams(s) == 0
+    finally:
+        st, _ = _finish_post(sock)
     assert st == 200
-    assert _wait(lambda: s.agents[0].stats().get("aborts", 0) >= 1)
-    assert _streams(s) == 0
+    assert "exited on signal" not in s.error_log()
+
+
+class HangBackend:
+    """A listener that never accepts: nginx connects (the kernel
+    completes the handshake), sends its request and waits for an answer
+    that never comes, which keeps the request alive until close()"""
+
+    def __init__(self):
+        self.sock = socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(16)
+        self.port = self.sock.getsockname()[1]
+
+    def close(self):
+        self.sock.close()
+
+
+def test_async_upload_timer_outlives_error_page_hop(stack):
+    """async + body inspection on a chunked upload: the step timer
+    fires while the body still streams (the ctx is current, so it may
+    not release yet), then a chunk over client_max_body_size makes
+    nginx answer 413 through error_page.  The hop leaves the old ctx
+    behind without LAST; the timer must keep checking and free the slot
+    while the fallback is still running"""
+    hang = HangBackend()
+    try:
+        blocks = ("location = /ch { xngin_enable on; xngin_group waf;\n"
+                  "  xngin_mode async; xngin_body_inspect on;\n"
+                  "  xngin_timeout 200ms; client_max_body_size 64;\n"
+                  "  error_page 413 = @fb; proxy_pass http://backend; }\n"
+                  "location @fb { proxy_pass_request_body off;\n"
+                  f"  proxy_read_timeout 10s;\n"
+                  f"  proxy_pass http://127.0.0.1:{hang.port}; }}")
+        s = stack(agents_rules=[ALLOW], loc_blocks=blocks).start()
+        sock = socket.create_connection(("127.0.0.1", s.listen_port),
+                                        timeout=5)
+        try:
+            sock.sendall(b"POST /ch HTTP/1.1\r\nHost: x\r\n"
+                         b"Transfer-Encoding: chunked\r\n\r\n"
+                         b"a\r\n0123456789\r\n")
+            assert _wait(lambda: _streams(s) == 1)
+            # past the step timeout with the upload still running
+            time.sleep(0.6)
+            assert s.agents[0].stats().get("aborts", 0) == 0
+            assert _streams(s) == 1
+            sock.sendall(b"80\r\n" + b"B" * 128 + b"\r\n")
+            assert _wait(lambda: s.agents[0].stats().get("aborts", 0)
+                         >= 1), \
+                "stream left by the error_page hop not ABORTed"
+            assert _streams(s) == 0
+        finally:
+            sock.close()
+    finally:
+        hang.close()
     assert "exited on signal" not in s.error_log()
 
 
