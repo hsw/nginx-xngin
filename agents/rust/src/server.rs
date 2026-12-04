@@ -508,7 +508,9 @@ where
                         ACCEPT_PAUSE.as_millis()
                     );
                 }
-                tokio::time::sleep(ACCEPT_PAUSE).await;
+                // on the blocking pool, not tokio::time: a runtime built
+                // without enable_time() has no timer, and its sleep panics
+                let _ = tokio::task::spawn_blocking(|| std::thread::sleep(ACCEPT_PAUSE)).await;
             }
         }
     }

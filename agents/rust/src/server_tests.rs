@@ -2168,3 +2168,65 @@ async fn accept_errors_do_not_end_the_listener() {
     assert!(!task.is_finished());
     task.abort();
 }
+
+/// The pause after an accept error needs no timer: a runtime built
+/// with `enable_io()` alone goes through it and serves the next conn.
+#[test]
+fn accept_pause_runs_without_a_timer() {
+    use std::collections::VecDeque;
+    use std::io::Error;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()
+        .unwrap();
+    let (done, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        rt.block_on(async {
+            let srv = server_with(
+                Gated {
+                    gate: Arc::new(Notify::new()),
+                },
+                256,
+                None,
+            );
+            let (stats, cfg) = (srv.stats(), srv.conn_cfg());
+            let (mut client, server) = tokio::io::duplex(64 * 1024);
+            let mut script: VecDeque<std::io::Result<Box<dyn Io>>> = VecDeque::from([
+                Err(Error::from_raw_os_error(24)), // EMFILE
+                Ok(Box::new(server) as Box<dyn Io>),
+            ]);
+            let accept = move || {
+                let next = script.pop_front();
+                async move {
+                    match next {
+                        Some(r) => r,
+                        None => std::future::pending().await,
+                    }
+                }
+            };
+            tokio::spawn(accept_loop(accept, Arc::new(srv.handler), cfg));
+            // handshake() and read_through() time out with tokio::time
+            let mut hello = Vec::new();
+            enc_kv(&mut hello, "version", &Value::Uint(VERSION as u64));
+            send(&mut client, &Frame::new(FT_ENGINE_HELLO, 0, 0, 0, hello)).await;
+            let mut buf = Vec::new();
+            loop {
+                assert!(client.read_buf(&mut buf).await.unwrap() > 0, "conn closed");
+                if feed(&mut buf)
+                    .unwrap()
+                    .iter()
+                    .any(|f| f.typ == FT_AGENT_HELLO)
+                {
+                    break;
+                }
+            }
+            done.send(stats.accept_errors()).unwrap();
+        });
+    });
+    // no timer in that runtime: the deadline is kept out here
+    let errors = wait
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the conn after the accept error is served");
+    assert_eq!(errors, 1);
+}
