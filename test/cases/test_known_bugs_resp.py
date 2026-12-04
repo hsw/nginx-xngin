@@ -79,7 +79,10 @@ def test_range_not_last_header_honoured(stack, raw_backend):
         "/f", hdrs="Range: bytes=0-4\r\nHost: example.test\r\n"
                    "Accept: */*\r\n"))
     resps, _ = split_responses(wire)
-    assert resps and resps[0][0] == 206, wire[:300]
+    # a fix of the pointer alone turns the 200 into REG-range's 206 +
+    # whole held body: the framing must hold too
+    assert b"X-Injected" not in wire, wire[:300]
+    assert [r[0] for r in resps] == [206, 200], wire[:300]
     assert resps[0][2] == INJECT[:5], wire[:300]
 
 
