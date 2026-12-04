@@ -28,6 +28,9 @@
   counted in `control_dropped`. Each ban is applied under the ban
   zone's mutex, which every worker's ban lookups share, so a flooding
   agent can serialise them; without a limit nothing changes
+- CI `coverage` job: gcov/gcovr line, function and branch coverage
+  of `module/` from the integration suite, in the job summary and
+  as an HTML/Cobertura artifact
 - `xngin_response async`: a passive response tap. The engine copies
   the first `xngin_res_body_max` body bytes to the agent (NOTIFY
   `ASYNC`, BODY frames, `LAST` or `LAST|TRUNCATED`) while the response
@@ -376,3 +379,8 @@
 - `res-body` swallow loop now advances `file_pos` for `in_file`
   buffers — a forwarded chain would have re-emitted the file range
   from the start
+- Go SDK: when an engine conn closed while a stream was still open (a
+  body awaiting `LAST`, or a handler blocked on its context), the
+  conn goroutine waited for that stream before cancelling the conn's
+  context, so it never returned and its goroutines leaked. The conn
+  now cancels its streams first, then stops the writer and waits
