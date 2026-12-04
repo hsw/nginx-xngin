@@ -28,24 +28,35 @@ NODES = max(9, (MIN_ZONE // PAGE - 2) // NODE_PAGES)
 ZONE = PAGE * (NODES * NODE_PAGES + 2)
 
 
+def _deny(key, status, ttl):
+    return {"match": {"header": {"x-key": key}},
+            "verdict": {"action": "deny", "status": status,
+                        "body": key[0].lower() * BODY, "cache_ttl": ttl}}
+
+
 def _rules():
-    rules = [{"match": {"header": {"x-key": "L"}},
-              "verdict": {"action": "deny", "status": 451,
-                          "body": "l" * BODY, "cache_ttl": 60}}]
-    for i in range(NODES - 1):
-        rules.append({"match": {"header": {"x-key": f"E{i}"}},
-                      "verdict": {"action": "deny", "status": 452,
-                                  "body": "e" * BODY, "cache_ttl": 1}})
-    rules.append({"match": {"header": {"x-key": "N"}},
-                  "verdict": {"action": "deny", "status": 453,
-                              "body": "n" * BODY, "cache_ttl": 60}})
+    rules = [_deny("L", 451, 60)]
+    rules += [_deny(f"E{i}", 452, 1) for i in range(NODES - 1)]
+    rules += [_deny("N", 453, 60)]
     return {"default": {"action": "allow"}, "rules": rules}
 
 
+def _cache_stack(stack, rules):
+    return stack(agents_rules=[rules], timeout="1s",
+                 main_extra=f"xngin_cache_zone vc:{ZONE // 1024}k;",
+                 loc_extra="xngin_cache_key $http_x_key;").start()
+
+
+def _hit(s, key, status):
+    """one request for key: True on a cache hit (status counters, so no
+    race with the access log)"""
+    before = s.status()["cache"]["hits"]
+    assert s.request("/a", headers={"x-key": key})[0] == status
+    return s.status()["cache"]["hits"] == before + 1
+
+
 def test_expired_entries_reclaimed_before_live_tail(stack):
-    s = stack(agents_rules=[_rules()], timeout="1s",
-              main_extra=f"xngin_cache_zone vc:{ZONE // 1024}k;",
-              loc_extra="xngin_cache_key $http_x_key;").start()
+    s = _cache_stack(stack, _rules())
 
     def get(k):
         return s.request("/a", headers={"x-key": k})[0]
@@ -65,20 +76,53 @@ def test_expired_entries_reclaimed_before_live_tail(stack):
     assert "cache=hit" in last["453"], "new entry N was not stored"
 
 
-def test_full_zone_stores_log_no_crit(stack):
-    """a miss-heavy key space keeps the zone full: every store evicts
-    the LRU tail and retries.  That is the steady state, not an error —
-    no "ngx_slab_alloc() failed" CRIT per store, and new keys still go
-    in (the newest is a hit)"""
-    s = stack(agents_rules=[_rules()], timeout="1s",
-              main_extra=f"xngin_cache_zone vc:{ZONE // 1024}k;",
-              loc_extra="xngin_cache_key $http_x_key;").start()
-    for _ in range(3):
-        for i in range(NODES - 1):
-            assert s.request("/a", headers={"x-key": f"E{i}"})[0] == 452
-        assert s.request("/a", headers={"x-key": "L"})[0] == 451
-        assert s.request("/a", headers={"x-key": "N"})[0] == 453
-    assert s.request("/a", headers={"x-key": "N"})[0] == 453
+def test_full_zone_evicts_lru_tail_without_crit(stack):
+    """live entries only: a store into a full zone evicts the LRU tail,
+    the oldest key, and keeps every newer one.  A full zone is the
+    steady state of a miss-heavy key space, not an error: no
+    "ngx_slab_alloc() failed" CRIT per store"""
+    keys = [f"K{i}" for i in range(NODES)]
+    rules = {"default": {"action": "allow"},
+             "rules": [_deny(k, 452, 60) for k in keys] + [_deny("N", 453, 60)]}
+    s = _cache_stack(stack, rules)
+    for k in keys:                       # fills the zone exactly
+        assert not _hit(s, k, 452)
+    assert s.status()["cache"]["entries"] == NODES
+    assert not _hit(s, "N", 453)         # evicts K0
+    assert s.status()["cache"]["entries"] == NODES
+    assert _hit(s, "N", 453), "new entry N was not stored"
+    for k in keys[1:]:
+        assert _hit(s, k, 452), f"live entry {k} was evicted"
+    assert not _hit(s, "K0", 452), "the LRU tail K0 was not the victim"
     time.sleep(0.3)
     assert "no memory" not in s.error_log()
-    assert "cache=hit" in s.access_log().splitlines()[-1]
+
+
+def test_expired_entry_near_tail_reclaimed_before_live_one(stack):
+    """an expired entry parked just above a live LRU tail (inside the
+    window a store probes) is freed on the next store, before the zone
+    is full, and its space then takes a new entry: no live entry is
+    evicted"""
+    fills = [f"F{i}" for i in range(NODES - 3)]
+    rules = {"default": {"action": "allow"},
+             "rules": [_deny("L", 451, 60), _deny("E0", 452, 1)]
+             + [_deny(k, 454, 60) for k in fills]
+             + [_deny("N", 453, 60), _deny("M", 455, 60)]}
+    s = _cache_stack(stack, rules)
+    assert not _hit(s, "L", 451)         # LRU tail, live
+    assert not _hit(s, "E0", 452)        # next above it, expires
+    for k in fills:
+        assert not _hit(s, k, 454)
+    assert s.status()["cache"]["entries"] == NODES - 1   # one node free
+    time.sleep(2.2)
+    assert not _hit(s, "N", 453)         # fits without eviction
+    assert s.status()["cache"]["entries"] == NODES - 1, \
+        "the store did not reclaim the expired entry above the tail"
+    assert not _hit(s, "M", 455)         # takes E0's space
+    assert s.status()["cache"]["entries"] == NODES
+    for k, st in [("L", 451)] + [(k, 454) for k in fills] \
+            + [("N", 453), ("M", 455)]:
+        assert _hit(s, k, st), f"live entry {k} was evicted"
+    time.sleep(0.3)
+    assert "no memory" not in s.error_log()
+
