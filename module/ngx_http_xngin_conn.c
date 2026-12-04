@@ -546,6 +546,166 @@ ngx_http_xngin_pkt_discard(ngx_http_xngin_conn_t *c, ngx_xnap_pkt_t *pkt)
 }
 
 
+/* bound the tap bytes the kernel holds ahead of request frames: once
+   per conn, before its first tap frame is queued */
+static void
+ngx_http_xngin_tap_lowat(ngx_http_xngin_conn_t *c)
+{
+#ifdef TCP_NOTSENT_LOWAT
+    int  v = XNAP_TAP_NOTSENT_LOWAT;
+
+    if (c->tap_lowat) {
+        return;
+    }
+
+    c->tap_lowat = 1;
+
+#if (NGX_HAVE_UNIX_DOMAIN)
+    if (c->pc.sockaddr->sa_family == AF_UNIX) {
+        return;
+    }
+#endif
+
+    if (setsockopt(c->pc.connection->fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT,
+                   (const void *) &v, sizeof(int))
+        == -1)
+    {
+        ngx_log_error(NGX_LOG_WARN, ngx_cycle->log, ngx_socket_errno,
+                      "xngin: setsockopt(TCP_NOTSENT_LOWAT) to %V failed",
+                      &c->agent->url_text);
+    }
+#endif
+}
+
+
+/* the first frame start at or after `link` that no partly sent bytes
+   precede: past a mid-write head pkt, the bytes of a TLS record
+   awaiting its retry, and the rest of a frame split over pkts */
+static ngx_xnap_pkt_t **
+ngx_http_xngin_out_boundary(ngx_http_xngin_conn_t *c, ngx_xnap_pkt_t **link)
+{
+    ngx_xnap_pkt_t  **pp;
+    size_t            busy, off;
+
+    busy = c->out_busy;
+    if (c->out && c->out->pos != c->out->frame) {
+        busy = ngx_max(busy, (size_t) (c->out->last - c->out->pos));
+    }
+
+    off = 0;
+
+    for (pp = &c->out; pp != link && off < busy; pp = &(*pp)->next) {
+        off += (*pp)->last - (*pp)->pos;
+    }
+
+    while (*link && (off < busy || (*link)->cont)) {
+        off += (*link)->last - (*link)->pos;
+        link = &(*link)->next;
+    }
+
+    return link;
+}
+
+
+/* link one frame (pkts first..last) into the out queue.  A tap frame
+   goes to the tail; any other frame goes ahead of the queued tap
+   frames not yet on the wire (a tap frame is one pkt, so that is a
+   frame boundary).  No tap frames queued: a plain tail append.  The
+   drain clock (write_since) runs while non-tap bytes are queued */
+static void
+ngx_http_xngin_out_link(ngx_http_xngin_conn_t *c, ngx_xnap_pkt_t *first,
+    ngx_xnap_pkt_t *last, ngx_uint_t tap)
+{
+    ngx_xnap_pkt_t  **link, *p;
+    size_t            n;
+
+    n = 0;
+
+    for (p = first; /* void */; p = p->next) {
+        p->tap = tap ? 1 : 0;
+        p->cont = (p != first);
+        n += p->last - p->pos;
+        if (p == last) {
+            break;
+        }
+    }
+
+    if (tap) {
+        if (c->tap_link == NULL) {
+            c->tap_link = c->out_tail;
+        }
+        link = c->out_tail;
+
+    } else {
+        if (c->out_req == 0) {
+            c->write_since = ngx_current_msec;
+        }
+        c->out_req += n;
+
+        if (c->tap_link == NULL) {
+            link = c->out_tail;
+
+        } else {
+            link = ngx_http_xngin_out_boundary(c, c->tap_link);
+            c->tap_link = &last->next;
+        }
+    }
+
+    last->next = *link;
+    *link = first;
+
+    if (c->out_tail == link) {
+        c->out_tail = &last->next;
+    }
+}
+
+
+/* drop `n` written bytes off the queue head; 1: stopped mid-pkt */
+static ngx_uint_t
+ngx_http_xngin_out_consume(ngx_http_xngin_conn_t *c, size_t n)
+{
+    ngx_xnap_pkt_t  *pkt;
+    size_t           i;
+
+    c->out_bytes -= n;
+
+    while (c->out && n > 0) {
+        pkt = c->out;
+        i = pkt->last - pkt->pos;
+
+        if (n < i) {
+            pkt->pos += n;
+            if (!pkt->tap) {
+                c->out_req -= n;
+            }
+            return 1;
+        }
+
+        n -= i;
+        if (!pkt->tap) {
+            c->out_req -= i;
+        }
+
+        c->out = pkt->next;
+        if (c->tap_link == &pkt->next) {
+            c->tap_link = &c->out;
+        }
+        if (c->out == NULL) {
+            c->out_tail = &c->out;
+            c->tap_link = NULL;
+        }
+        c->out_mem -= pkt->charge;
+        if (pkt->owner) {
+            c->nborrowed--;
+            ngx_http_xngin_borrowed_pkts--;
+        }
+        ngx_http_xngin_pkt_put(c, pkt);
+    }
+
+    return 0;
+}
+
+
 ngx_int_t
 ngx_http_xngin_conn_queue(ngx_http_xngin_conn_t *c, u_char type,
     uint32_t flags, uint64_t sid, uint64_t fid, u_char *payload, size_t len)
@@ -553,10 +713,14 @@ ngx_http_xngin_conn_queue(ngx_http_xngin_conn_t *c, u_char type,
     ngx_xnap_pkt_t *pkt;
     size_t          flen, hlen;
     u_char         *p;
+    ngx_uint_t      tap;
 
     if (c->down || c->pc.connection == NULL) {
         return NGX_ERROR;
     }
+
+    tap = type & XNAP_FRAME_TAP;
+    type &= ~XNAP_FRAME_TAP;
 
     flen = 1 + 4 + ngx_xnap_varint_len(sid) + ngx_xnap_varint_len(fid);
 
@@ -592,30 +756,29 @@ ngx_http_xngin_conn_queue(ngx_http_xngin_conn_t *c, u_char type,
     pkt->pos = pkt->data;
     pkt->last = p;
     pkt->frame = pkt->data;
-    pkt->next = NULL;
 
-    if (c->out == NULL) {
-        c->write_since = ngx_current_msec;
-    }
     c->out_bytes += pkt->last - pkt->pos;
     pkt->charge = sizeof(ngx_xnap_pkt_t) + pkt->cap;
     c->out_mem += pkt->charge;
 
-    *c->out_tail = pkt;
-    c->out_tail = &pkt->next;
+    if (tap) {
+        ngx_http_xngin_tap_lowat(c);
+    }
+
+    ngx_http_xngin_out_link(c, pkt, pkt, tap);
 
     return NGX_OK;
 }
 
 
-/* conn-scoped control frames (PING) may jump the data queue — every
-   pkt is a whole frame, so prepending keeps frame boundaries intact */
+/* conn-scoped control frames (PING) jump the data queue, to its
+   first frame boundary (see ngx_http_xngin_out_boundary) */
 ngx_int_t
 ngx_http_xngin_conn_queue_head(ngx_http_xngin_conn_t *c, u_char type,
     uint32_t flags, uint64_t sid, uint64_t fid, u_char *payload,
     size_t len)
 {
-    ngx_xnap_pkt_t *pkt;
+    ngx_xnap_pkt_t *pkt, **link;
     size_t          flen, hlen;
     u_char         *p;
 
@@ -655,27 +818,27 @@ ngx_http_xngin_conn_queue_head(ngx_http_xngin_conn_t *c, u_char type,
     pkt->last = p;
     pkt->frame = pkt->data;
 
-    if (c->out == NULL) {
+    if (c->out_req == 0) {
         c->write_since = ngx_current_msec;
     }
+    c->out_req += pkt->last - pkt->pos;
     c->out_bytes += pkt->last - pkt->pos;
     pkt->charge = sizeof(ngx_xnap_pkt_t) + pkt->cap;
     c->out_mem += pkt->charge;
+    pkt->tap = 0;
+    pkt->cont = 0;
 
-    if (c->out && c->out->pos != c->out->frame) {
-        /* head pkt is mid-write — the PING must land AFTER it or its
-           bytes interleave inside the frame and desync the conn */
-        pkt->next = c->out->next;
-        c->out->next = pkt;
-        if (c->out_tail == &c->out->next) {
-            c->out_tail = &pkt->next;
-        }
-    } else {
-        pkt->next = c->out;
-        c->out = pkt;
-        if (c->out_tail == &c->out) {
-            c->out_tail = &pkt->next;
-        }
+    link = ngx_http_xngin_out_boundary(c, &c->out);
+
+    pkt->next = *link;
+    *link = pkt;
+
+    if (c->out_tail == link) {
+        c->out_tail = &pkt->next;
+    }
+
+    if (c->tap_link == link) {
+        c->tap_link = &pkt->next;
     }
 
     return NGX_OK;
@@ -754,7 +917,6 @@ ngx_http_xngin_conn_queue_ref(ngx_http_xngin_conn_t *c, u_char type,
     pkt->last = p;
     pkt->frame = pkt->data;
     pkt->owner = NULL;
-    pkt->next = NULL;
 
     ext = c->free_ext;
     if (ext) {
@@ -773,11 +935,7 @@ ngx_http_xngin_conn_queue_ref(ngx_http_xngin_conn_t *c, u_char type,
     ext->frame = payload;
     ext->cap = 0;
     ext->owner = owner;
-    ext->next = NULL;
 
-    if (c->out == NULL) {
-        c->write_since = ngx_current_msec;
-    }
     c->out_bytes += (pkt->last - pkt->pos) + (ext->last - ext->pos);
     pkt->charge = sizeof(ngx_xnap_pkt_t) + pkt->cap;
     ext->charge = sizeof(ngx_xnap_pkt_t) + len;
@@ -785,10 +943,8 @@ ngx_http_xngin_conn_queue_ref(ngx_http_xngin_conn_t *c, u_char type,
     c->nborrowed++;
     ngx_http_xngin_borrowed_pkts++;
 
-    *c->out_tail = pkt;
-    c->out_tail = &pkt->next;
-    *c->out_tail = ext;
-    c->out_tail = &ext->next;
+    pkt->next = ext;
+    ngx_http_xngin_out_link(c, pkt, ext, 0);
 
     return NGX_OK;
 }
@@ -838,10 +994,16 @@ ngx_http_xngin_conn_materialize(ngx_http_xngin_conn_t *c, ngx_pool_t *owner)
         np->cap = n;
         np->charge = sizeof(ngx_xnap_pkt_t) + n;
         np->owner = NULL;
+        np->tap = pkt->tap;
+        np->cont = pkt->cont;
         np->next = pkt->next;
 
         if (c->out_tail == &pkt->next) {
             c->out_tail = &np->next;
+        }
+
+        if (c->tap_link == &pkt->next) {
+            c->tap_link = &np->next;
         }
 
         *pp = np;
@@ -904,8 +1066,12 @@ ngx_http_xngin_conn_pkt_commit(ngx_http_xngin_conn_t *c, ngx_xnap_pkt_t *pkt,
     u_char type, uint32_t flags, uint64_t sid, uint64_t fid,
     size_t payload_len)
 {
-    size_t   flen;
-    u_char  *payload, *p;
+    size_t      flen;
+    u_char     *payload, *p;
+    ngx_uint_t  tap;
+
+    tap = type & XNAP_FRAME_TAP;
+    type &= ~XNAP_FRAME_TAP;
 
     payload = pkt->data + XNAP_PKT_HEADROOM;
     flen = 1 + 4 + ngx_xnap_varint_len(sid) + ngx_xnap_varint_len(fid)
@@ -936,17 +1102,16 @@ ngx_http_xngin_conn_pkt_commit(ngx_http_xngin_conn_t *c, ngx_xnap_pkt_t *pkt,
     p = xnap_enc_varint(p, fid);
 
     pkt->last = payload + payload_len;
-    pkt->next = NULL;
 
-    if (c->out == NULL) {
-        c->write_since = ngx_current_msec;
-    }
     c->out_bytes += pkt->last - pkt->pos;
     pkt->charge = sizeof(ngx_xnap_pkt_t) + pkt->cap;
     c->out_mem += pkt->charge;
 
-    *c->out_tail = pkt;
-    c->out_tail = &pkt->next;
+    if (tap) {
+        ngx_http_xngin_tap_lowat(c);
+    }
+
+    ngx_http_xngin_out_link(c, pkt, pkt, tap);
 
     return NGX_OK;
 }
@@ -993,7 +1158,6 @@ ngx_http_xngin_conn_flush(ngx_http_xngin_conn_t *c)
     ngx_connection_t *nc = c->pc.connection;
     struct iovec      iov[NGX_IOVS_PREALLOCATE];   /* ≤ IOV_MAX on Solaris */
     ngx_iovec_t       vec;
-    ngx_uint_t        i;
 
     vec.iovs = iov;
     vec.nalloc = NGX_IOVS_PREALLOCATE;
@@ -1037,33 +1201,18 @@ ngx_http_xngin_conn_flush(ngx_http_xngin_conn_t *c)
             }
 
             if (n == NGX_AGAIN) {
+                /* SSL_write is retried with these bytes */
+                c->out_busy = fill;
                 nc->write->ready = 0;
                 return NGX_AGAIN;
             }
 
-            c->out_bytes -= n;
+            c->out_busy = 0;
 
-            /* consume n bytes across the pkt queue */
-            while (c->out && n > 0) {
-                pkt = c->out;
-                i = pkt->last - pkt->pos;
-                if (n < (ssize_t) i) {
-                    pkt->pos += n;
-                    nc->write->ready = 0;
-                    return NGX_AGAIN;
-                }
-                n -= i;
-                c->out = pkt->next;
-                if (c->out == NULL) {
-                    c->out_tail = &c->out;
-                }
-                c->out_mem -= pkt->charge;
-                if (pkt->owner) {
-                    c->nborrowed--;
-                    ngx_http_xngin_borrowed_pkts--;
-                }
-                ngx_http_xngin_pkt_put(c, pkt);
-            }
+            /* SSL_write took the whole batch (no partial writes), even
+               one that ended mid-pkt: the socket may take more, and no
+               write event would come for the rest — keep going */
+            (void) ngx_http_xngin_out_consume(c, n);
         }
 
         return NGX_OK;
@@ -1097,33 +1246,8 @@ ngx_http_xngin_conn_flush(ngx_http_xngin_conn_t *c)
             return NGX_AGAIN;
         }
 
-        c->out_bytes -= n;
-
-        /* consume n bytes across the pkt queue */
-        while (c->out && n > 0) {
-            pkt = c->out;
-            i = pkt->last - pkt->pos;
-            if (n < (ssize_t) i) {
-                pkt->pos += n;
-                return NGX_AGAIN;
-            }
-            n -= i;
-            c->out = pkt->next;
-            if (c->out == NULL) {
-                c->out_tail = &c->out;
-            }
-            c->out_mem -= pkt->charge;
-            if (pkt->owner) {
-                c->nborrowed--;
-                ngx_http_xngin_borrowed_pkts--;
-            }
-            ngx_http_xngin_pkt_put(c, pkt);
-        }
-
-        if (n > 0) {
-            /* writev sent more than queued: keep looping only if
-               more pkts remain */
-            continue;
+        if (ngx_http_xngin_out_consume(c, n)) {
+            return NGX_AGAIN;
         }
     }
 
@@ -1719,7 +1843,11 @@ ngx_http_xngin_conn_close(ngx_http_xngin_conn_t *c)
     }
     c->out = NULL;
     c->out_tail = &c->out;
+    c->tap_link = NULL;
+    c->out_busy = 0;
+    c->tap_lowat = 0;
     c->out_bytes = 0;
+    c->out_req = 0;
     c->out_mem = 0;
     c->nborrowed = 0;
     c->write_since = 0;
@@ -1807,8 +1935,9 @@ ngx_http_xngin_conn_timer(ngx_event_t *ev)
     }
 
     /* drain timeout: the agent stopped reading without dying — recycle
-       rather than buffering requests against it forever */
-    if (c->out_bytes > 0
+       rather than buffering requests against it forever.  Queued tap
+       frames alone don't count (a stalled agent misses pongs) */
+    if (c->out_req > 0
         && (ngx_msec_t) (ngx_current_msec - c->write_since)
            > XNAP_DRAIN_TIMEOUT)
     {
@@ -1949,13 +2078,76 @@ ngx_http_xngin_out_hwm(ngx_http_xngin_conn_t *c)
 }
 
 
-/* usable-for-pick test shared by the hash and least-loaded paths */
-static ngx_inline ngx_int_t
-ngx_http_xngin_conn_usable(ngx_http_xngin_conn_t *c, uint32_t caps)
+/* taps keep the send queue under its high-water mark, counting `pkt`
+   (a tap frame about to be queued) when given.  On a group that also
+   serves blocking steps they keep it under half the mark: the other
+   half stays with request inspection or hold, whose picks need
+   out_mem < the mark */
+ngx_uint_t
+ngx_http_xngin_conn_tap_room(ngx_http_xngin_conn_t *c, ngx_xnap_pkt_t *pkt)
 {
+    size_t  mem, hwm;
+
+    mem = c->out_mem;
+
+    if (pkt) {
+        mem += sizeof(ngx_xnap_pkt_t) + pkt->cap;
+    }
+
+    hwm = ngx_http_xngin_out_hwm(c);
+
+    return mem < (c->agent->group->blocking ? hwm / 2 : hwm);
+}
+
+
+/* usable-for-pick test shared by the hash and least-loaded paths.
+   A tap (tap_qmax != 0) takes spare capacity only: queued bytes within
+   tap_qmax and the tap share of the send queue (conn_tap_room), and
+   under half the streams of a group that also serves blocking steps,
+   so taps never use up the room request inspection needs */
+static ngx_inline ngx_int_t
+ngx_http_xngin_conn_usable(ngx_http_xngin_conn_t *c, uint32_t caps,
+    size_t tap_qmax)
+{
+    if (tap_qmax && (c->out_bytes > tap_qmax
+                     || !ngx_http_xngin_conn_tap_room(c, NULL)
+                     || (c->agent->group->blocking
+                         && c->nstreams >= c->max_streams / 2)))
+    {
+        return 0;
+    }
+
     return c->ready && !c->down && c->nstreams < c->max_streams
            && c->out_mem < ngx_http_xngin_out_hwm(c)
            && (c->agent_caps & caps) == caps;
+}
+
+
+/* least-loaded order.  Request picks: open streams per max_streams.
+   Tap picks: streams (each weighted as its share of the send-queue
+   high-water mark) plus queued bytes, relative to that mark — a
+   finished tap leaves the table before the agent read it, so streams
+   alone would keep a backlogged conn winning */
+static ngx_inline ngx_int_t
+ngx_http_xngin_conn_lighter(ngx_http_xngin_conn_t *c,
+    ngx_http_xngin_conn_t *best, size_t tap_qmax)
+{
+    uint64_t  hc, hb, lc, lb;
+
+    if (tap_qmax == 0) {
+        return (uint64_t) c->nstreams * best->max_streams
+               < (uint64_t) best->nstreams * c->max_streams;
+    }
+
+    hc = ngx_http_xngin_out_hwm(c);
+    hb = ngx_http_xngin_out_hwm(best);
+
+    lc = (uint64_t) c->nstreams * (hc / ngx_max(c->max_streams, 1))
+         + c->out_bytes;
+    lb = (uint64_t) best->nstreams * (hb / ngx_max(best->max_streams, 1))
+         + best->out_bytes;
+
+    return lc * hb < lb * hc;
 }
 
 
@@ -1963,7 +2155,7 @@ ngx_http_xngin_conn_usable(ngx_http_xngin_conn_t *c, uint32_t caps)
    primary conn can serve */
 static ngx_http_xngin_conn_t *
 ngx_http_xngin_pick_tier(ngx_http_xngin_group_t *g, uint32_t caps,
-    ngx_str_t *key, ngx_uint_t backup)
+    ngx_str_t *key, ngx_uint_t backup, size_t tap_qmax)
 {
     ngx_uint_t              i;
     ngx_http_xngin_agent_t *a = g->agents.elts;
@@ -1984,7 +2176,7 @@ ngx_http_xngin_pick_tier(ngx_http_xngin_group_t *g, uint32_t caps,
             }
 
             for (c = a[i].conns; c; c = c->next) {
-                if (ngx_http_xngin_conn_usable(c, caps)) {
+                if (ngx_http_xngin_conn_usable(c, caps, tap_qmax)) {
                     break;
                 }
             }
@@ -2009,12 +2201,11 @@ ngx_http_xngin_pick_tier(ngx_http_xngin_group_t *g, uint32_t caps,
         }
 
         for (c = ba->conns; c; c = c->next) {
-            if (!ngx_http_xngin_conn_usable(c, caps)) {
+            if (!ngx_http_xngin_conn_usable(c, caps, tap_qmax)) {
                 continue;
             }
             if (best == NULL
-                || (uint64_t) c->nstreams * best->max_streams
-                   < (uint64_t) best->nstreams * c->max_streams)
+                || ngx_http_xngin_conn_lighter(c, best, tap_qmax))
             {
                 best = c;
             }
@@ -2028,12 +2219,11 @@ ngx_http_xngin_pick_tier(ngx_http_xngin_group_t *g, uint32_t caps,
             continue;
         }
         for (c = a[i].conns; c; c = c->next) {
-            if (!ngx_http_xngin_conn_usable(c, caps)) {
+            if (!ngx_http_xngin_conn_usable(c, caps, tap_qmax)) {
                 continue;
             }
             if (best == NULL
-                || (uint64_t) c->nstreams * best->max_streams
-                   < (uint64_t) best->nstreams * c->max_streams)
+                || ngx_http_xngin_conn_lighter(c, best, tap_qmax))
             {
                 best = c;
             }
@@ -2046,28 +2236,29 @@ ngx_http_xngin_pick_tier(ngx_http_xngin_group_t *g, uint32_t caps,
 
 static ngx_http_xngin_conn_t *
 ngx_http_xngin_pick_key(ngx_http_xngin_group_t *g, uint32_t caps,
-    ngx_str_t *key)
+    ngx_str_t *key, size_t tap_qmax)
 {
     ngx_http_xngin_conn_t *c;
 
-    c = ngx_http_xngin_pick_tier(g, caps, key, 0);
+    c = ngx_http_xngin_pick_tier(g, caps, key, 0, tap_qmax);
     if (c) {
         return c;
     }
-    return ngx_http_xngin_pick_tier(g, caps, key, 1);
+    return ngx_http_xngin_pick_tier(g, caps, key, 1, tap_qmax);
 }
 
 
 ngx_http_xngin_conn_t *
 ngx_http_xngin_conn_pick_caps(ngx_http_xngin_group_t *g, uint32_t caps)
 {
-    return ngx_http_xngin_pick_key(g, caps, NULL);
+    return ngx_http_xngin_pick_key(g, caps, NULL, 0);
 }
 
 
+/* tap_qmax != 0: pick for an async response tap (see conn_usable) */
 ngx_http_xngin_conn_t *
 ngx_http_xngin_pick(ngx_http_xngin_group_t *g, uint32_t caps,
-    ngx_http_request_t *r)
+    ngx_http_request_t *r, size_t tap_qmax)
 {
     ngx_str_t key;
 
@@ -2075,17 +2266,17 @@ ngx_http_xngin_pick(ngx_http_xngin_group_t *g, uint32_t caps,
         && ngx_http_complex_value(r, g->balance_cv, &key) == NGX_OK
         && key.len)
     {
-        return ngx_http_xngin_pick_key(g, caps, &key);
+        return ngx_http_xngin_pick_key(g, caps, &key, tap_qmax);
     }
 
-    return ngx_http_xngin_pick_key(g, caps, NULL);
+    return ngx_http_xngin_pick_key(g, caps, NULL, tap_qmax);
 }
 
 
 ngx_http_xngin_conn_t *
 ngx_http_xngin_conn_pick(ngx_http_xngin_group_t *g)
 {
-    return ngx_http_xngin_pick_key(g, 0, NULL);
+    return ngx_http_xngin_pick_key(g, 0, NULL, 0);
 }
 
 

@@ -166,10 +166,6 @@ asyncio.run(sa.main())
 '''
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "tls-ping: PING queued while a materialized BODY pkt heads "
-    "the send queue: expected PING after the frame, actual PING "
-    "inside the BODY frame (agent stream desync)"))
 def test_ping_not_inside_materialized_body_frame(stack, tmp_path):
     """A held 512 KiB response whose agent stops reading; the request
     times out (queued borrowed BODY pkts are materialized) and a

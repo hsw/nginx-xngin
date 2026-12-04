@@ -124,3 +124,22 @@ func TestKVLNested(t *testing.T) {
 		t.Fatalf("nested kvl: %v", ps)
 	}
 }
+
+func TestUintTagsDecodeAlike(t *testing.T) {
+	// UINT32 and UINT64 both decode to uint64
+	for _, c := range []struct {
+		tag byte
+		v   uint64
+	}{{VTUint32, 1234}, {VTUint64, 1234}, {VTUint64, 5 << 30}} {
+		b := append([]byte{8}, "body-len"...)
+		b = appendVarint(append(b, c.tag), c.v)
+		pairs, err := ParseKV(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v, ok := PairsGet(pairs, "body-len")
+		if !ok || v != c.v {
+			t.Fatalf("tag %#x: got %#v", c.tag, v)
+		}
+	}
+}
