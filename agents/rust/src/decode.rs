@@ -5,11 +5,127 @@
 //! agent decodes itself and owns the policies the engine used to
 //! enforce: bounded decoded size (decompression bombs) and an
 //! undecodable verdict for anything that doesn't decode exactly.
+//!
+//! [`decode_body`] and [`decode_prefix`] decode a whole held body in
+//! one call; [`StreamDecoder`] decodes a body pushed in pieces as they
+//! arrive. Both apply the same rules: one coding token, no trailing
+//! bytes, no truncation, the zstd and brotli window limits.
+//! [`StreamDecoder`] never decodes a body [`decode_body`] refuses, and
+//! refuses a few crafted bodies it may decode; past the cap the two may
+//! differ on a corrupt body (see there).
+//!
+//! A handler that holds the whole [`Request`] uses
+//! [`Request::decoded_body`] or [`Request::decoded_prefix`]; any other
+//! buffered body goes to [`decode_body`]. [`StreamDecoder`] is for a
+//! body that arrives in pieces, as in a [`BodySink`](crate::sink::BodySink)
+//! or an agent that reads BODY frames itself: memory bounded whatever
+//! the body size, and the consumer can stop early. The wire bytes it holds itself are bounded: a gzip header
+//! or trailer part in a fixed 10-byte buffer (header fields are parsed
+//! as they arrive, not gathered), a `deflate` body's first byte, and,
+//! for a `deflate` body that starts like zlib, up to 64 KiB of input
+//! until it is known whether to read it as zlib or raw.
 
 use std::fmt;
 use std::io::Read;
 
 use crate::server::Request;
+
+pub use crate::stream_decode::{
+    Out, Outcome, Progress, StreamDecoder, DEFAULT_OVERLAP, MAX_OVERLAP,
+};
+
+/// A content coding this module decodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Encoding {
+    /// `gzip`, also `x-gzip`
+    Gzip,
+    /// `deflate`, zlib-wrapped or raw
+    Deflate,
+    /// `br`
+    Br,
+    /// `zstd`
+    Zstd,
+}
+
+impl Encoding {
+    /// The coding's `content-encoding` token, lower case (`gzip` for
+    /// `x-gzip` too).
+    pub fn name(self) -> &'static str {
+        match self {
+            Encoding::Gzip => "gzip",
+            Encoding::Deflate => "deflate",
+            Encoding::Br => "br",
+            Encoding::Zstd => "zstd",
+        }
+    }
+}
+
+/// Why [`StreamDecoder::new`] refused a `content-encoding` value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CodingError {
+    /// a coding this module does not decode: the token, trimmed and
+    /// ASCII lower case
+    Unknown(String),
+    /// a list of tokens (any comma): stacked codings, as
+    /// [`decode_body`] refuses them
+    Multiple,
+}
+
+impl fmt::Display for CodingError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CodingError::Unknown(c) => write!(f, "unknown coding: {c}"),
+            CodingError::Multiple => f.write_str("more than one coding"),
+        }
+    }
+}
+
+impl std::error::Error for CodingError {}
+
+/// The coding rule both decoders share: exactly one token, trimmed,
+/// compared ASCII case-insensitively. Any comma is a list (stacked
+/// codings, even `identity, gzip`): [`CodingError::Multiple`]. `None`
+/// for `identity` and an empty value.
+pub(crate) fn coding(value: &str) -> Result<Option<Encoding>, CodingError> {
+    let t = value.trim();
+    if t.contains(',') {
+        return Err(CodingError::Multiple);
+    }
+    Ok(Some(match t.to_ascii_lowercase().as_str() {
+        "gzip" | "x-gzip" => Encoding::Gzip,
+        "deflate" => Encoding::Deflate,
+        "br" => Encoding::Br,
+        "zstd" => Encoding::Zstd,
+        "identity" | "" => return Ok(None),
+        other => return Err(CodingError::Unknown(other.into())),
+    }))
+}
+
+/// RFC 9659: zstd content coding windows are at most 8 MB (the library
+/// default allows 128 MiB); a frame asking for more is undecodable.
+pub(crate) const ZSTD_WINDOW_LOG_MAX: u32 = 23;
+
+/// Most input one brotli call takes: the decoder takes under 4 GiB per
+/// call.
+pub(crate) const BR_IN_MAX: usize = 1 << 31;
+
+/// The brotli decoder state both decoders use.
+pub(crate) type BrState = brotli::BrotliState<
+    brotli::HeapAlloc<u8>,
+    brotli::HeapAlloc<u32>,
+    brotli::HeapAlloc<brotli::HuffmanCode>,
+>;
+
+/// A brotli state for the `br` coding: RFC 7932 windows (16 MiB) only.
+/// `new_strict` refuses large-window streams (up to a 1 GiB window),
+/// which `brotli::Decompressor` and `BrotliState::new` take.
+pub(crate) fn brotli_strict() -> BrState {
+    BrState::new_strict(
+        brotli::HeapAlloc::default(),
+        brotli::HeapAlloc::default(),
+        brotli::HeapAlloc::default(),
+    )
+}
 
 /// Why a wire body can't be inspected.
 #[derive(Debug)]
@@ -94,22 +210,15 @@ fn inflate(wire: &[u8], cap: usize) -> Result<Prefix, DecodeError> {
 }
 
 fn unbrotli(wire: &[u8], cap: usize) -> Result<Prefix, DecodeError> {
-    // the decoder takes under 4 GiB of input per call
-    unbrotli_sliced(wire, cap, 1 << 31)
+    unbrotli_sliced(wire, cap, BR_IN_MAX)
 }
 
 /// [`unbrotli`] feeding the decoder at most `max_in` bytes per call.
 pub(crate) fn unbrotli_sliced(wire: &[u8], cap: usize, max_in: usize)
     -> Result<Prefix, DecodeError>
 {
-    use brotli::{BrotliDecompressStream, BrotliResult, BrotliState, HeapAlloc};
-    // new_strict: RFC 7932 windows only (`brotli::Decompressor` also
-    // takes large-window streams)
-    let mut st = BrotliState::new_strict(
-        HeapAlloc::default(),
-        HeapAlloc::default(),
-        HeapAlloc::default(),
-    );
+    use brotli::{BrotliDecompressStream, BrotliResult};
+    let mut st = brotli_strict();
     let mut out = Vec::new();
     let mut buf = vec![0u8; 16384];
     let mut rest = wire;
@@ -183,34 +292,34 @@ pub fn decode_body(enc: Option<&str>, wire: &[u8], cap: usize)
 pub fn decode_prefix(enc: Option<&str>, wire: &[u8], cap: usize)
     -> Result<(Vec<u8>, bool), DecodeError>
 {
-    let enc = match enc {
-        None => return Ok((wire.to_vec(), false)),
-        Some(e) => e.trim(),
+    let enc = match enc.map(coding) {
+        None | Some(Ok(None)) => return Ok((wire.to_vec(), false)),
+        Some(Ok(Some(e))) => e,
+        Some(Err(CodingError::Unknown(other))) => {
+            return Err(DecodeError::Undecodable(format!(
+                "unsupported content-encoding: {other}"
+            )));
+        }
+        Some(Err(CodingError::Multiple)) => {
+            return Err(DecodeError::Undecodable("stacked content-encoding".into()));
+        }
     };
 
-    if enc.contains(',') {
-        return Err(DecodeError::Undecodable(
-            "stacked content-encoding".into()));
+    // HEAD, 204, 304 and empty upstream bodies keep the header
+    if wire.is_empty() {
+        return Ok((Vec::new(), false));
     }
 
-    match enc.to_ascii_lowercase().as_str() {
-        // HEAD, 204, 304 and empty upstream bodies keep the header
-        "gzip" | "x-gzip" | "deflate" | "br" | "zstd" if wire.is_empty() => Ok((Vec::new(), false)),
-        "gzip" | "x-gzip" => {
-            read_capped(flate2::read::MultiGzDecoder::new(wire), cap)
-        }
-        "deflate" => inflate(wire, cap),
-        "br" => unbrotli(wire, cap),
-        "zstd" => {
+    match enc {
+        Encoding::Gzip => read_capped(flate2::read::MultiGzDecoder::new(wire), cap),
+        Encoding::Deflate => inflate(wire, cap),
+        Encoding::Br => unbrotli(wire, cap),
+        Encoding::Zstd => {
             let undec = |e: std::io::Error| DecodeError::Undecodable(e.to_string());
             let mut d = zstd::stream::Decoder::new(wire).map_err(undec)?;
-            // RFC 9659: zstd content coding windows are at most 8 MB
-            d.window_log_max(23).map_err(undec)?;
+            d.window_log_max(ZSTD_WINDOW_LOG_MAX).map_err(undec)?;
             read_capped(d, cap)
         }
-        "identity" | "" => Ok((wire.to_vec(), false)),
-        other => Err(DecodeError::Undecodable(format!(
-            "unsupported content-encoding: {other}"))),
     }
 }
 
