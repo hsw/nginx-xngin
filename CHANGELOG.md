@@ -274,6 +274,10 @@
   instead of only under eviction pressure
 
 ### Fixed
+- Go SDK: each stream's context was cancelled only on ABORT. As a
+  child of the conn's context it stayed registered there, so a
+  long-lived engine conn kept one entry per stream it ever carried.
+  The context now ends when the stream does.
 - Rust SDK: an `early_verdict` that panics ends its stream at once;
   the SDK no longer buffers the rest of its body until `LAST` (for a
   tap, past the freed tap slot)
