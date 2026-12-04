@@ -197,7 +197,8 @@ pipeline needs one, add a field in `Sink::emit` (`watch.rs`) or map
 
 Events go to a writer thread through a queue of 16384 lines. When it is
 full the event is dropped (`events_dropped`); a scan never waits for
-the log. The thread flushes each time its queue runs empty.
+the log. The thread writes in batches of at most 256 lines and flushes
+after each one.
 
 SIGTERM or SIGINT stops the agent cleanly: it stops listening, ends its
 conns (a tap still open counts as `aborted`), writes every event still
@@ -211,9 +212,10 @@ is killed (SIGKILL) or crashes are lost uncounted.
 SIGHUP reopens `--events PATH`: after a rotation renamed the file, the
 agent writes what it still buffers to the renamed one and goes on in a
 new file at the path (a reopen that fails keeps the old file, and says
-so on stderr). In logrotate, rename and send SIGHUP in `postrotate`
-rather than use `copytruncate`, which can lose lines written during
-the copy.
+so on stderr). The writer reopens between batches, so a queue that
+never runs empty does not hold the rotation back. In logrotate, rename
+and send SIGHUP in `postrotate` rather than use `copytruncate`, which
+can lose lines written during the copy.
 
 Events hold client addresses and full URIs, query strings included.
 A file the agent creates gets mode 0640 (less the umask); an existing

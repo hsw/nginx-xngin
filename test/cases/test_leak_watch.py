@@ -418,14 +418,21 @@ def _stalled_writer(stack, tmp_path, binary, be, n):
     return s, rd
 
 
-def _read_all(rd):
-    os.set_blocking(rd, True)
+def _read_all(rd, timeout=10.0):
+    """what the FIFO's writers write until they all close it; fails
+    after `timeout` instead of hanging on a writer that never closes"""
     data = b""
-    while True:
-        d = os.read(rd, 65536)
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        try:
+            d = os.read(rd, 65536)
+        except BlockingIOError:     # open, nothing to read yet
+            time.sleep(0.01)
+            continue
         if not d:
             return data
         data += d
+    pytest.fail(f"FIFO still open after {timeout}s ({len(data)} bytes read)")
 
 
 @pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT],
@@ -487,6 +494,42 @@ def test_stop_gives_up_on_a_stuck_writer(stack, tmp_path, leak_watch_bin,
         # event (a batch half in the pipe counts as lost whole)
         whole = [x for x in _read_all(rd).split(b"\n")[:-1]]
         assert len(whole) + st["lost"] >= n, (len(whole), st)
+    finally:
+        if rd is not None:
+            os.close(rd)
+        be.close()
+
+
+def test_sighup_reopens_events_under_backlog(stack, tmp_path,
+                                             leak_watch_bin):
+    """a SIGHUP while the queue never runs empty: the writer reopens
+    between batches, so the queued events go on in the new file rather
+    than all into the renamed one"""
+    n = 1000
+    be = Backend({"/p": _route("text/html", _page(b"SQL syntax error"))})
+    rd = None
+    try:
+        s, rd = _stalled_writer(stack, tmp_path, leak_watch_bin, be, n)
+        # take one pipe's worth: the writer moves on to the backlog and
+        # blocks again in the middle of taking it from the queue
+        head = b""
+        end = time.monotonic() + 5
+        while len(head) < 65536 and time.monotonic() < end:
+            try:
+                head += os.read(rd, 65536 - len(head))
+            except BlockingIOError:
+                time.sleep(0.01)
+        time.sleep(0.5)
+        ev = tmp_path / "events.jsonl"
+        os.rename(ev, tmp_path / "events.jsonl.1")
+        s.agents[0].proc.send_signal(signal.SIGHUP)
+        time.sleep(0.2)
+        # no more hits: what the new file gets comes from the backlog
+        old = (head + _read_all(rd)).decode().splitlines()
+        new = _events(ev, n - len(old))
+        assert len(old) + len(new) == n, (len(old), len(new))
+        assert len(new) > 0, "the whole backlog went to the renamed file"
+        assert s.agents[0].proc.poll() is None
     finally:
         if rd is not None:
             os.close(rd)

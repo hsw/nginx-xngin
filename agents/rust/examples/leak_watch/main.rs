@@ -155,6 +155,11 @@ static REOPEN: AtomicBool = AtomicBool::new(false);
 /// How often the idle writer looks at [`REOPEN`].
 const WRITER_TICK: Duration = Duration::from_millis(100);
 
+/// The most event lines the writer takes from the queue before it
+/// flushes and looks at [`REOPEN`]: a queue that never runs empty still
+/// lets a rotation through.
+const WRITER_BATCH: u64 = 256;
+
 /// SIGHUP: write out what the old file still has buffered, then go on in
 /// a fresh open of `path` (a rotation renamed the old one). If the open
 /// fails, keep writing to the old file.
@@ -304,7 +309,8 @@ fn main() {
                 Ok(line) => {
                     put(&mut w, line);
                     let mut n = 1;
-                    while let Ok(more) = rx.try_recv() {
+                    while n < WRITER_BATCH {
+                        let Ok(more) = rx.try_recv() else { break };
                         put(&mut w, more);
                         n += 1;
                     }
