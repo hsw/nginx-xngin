@@ -397,6 +397,26 @@ def test_tap_backlog_leaves_request_inspection_room(stack):
         be.close()
 
 
+def test_tap_notify_counts_against_send_queue(stack):
+    """the NOTIFY takes the tap share of the send queue like the BODY
+    frames: with send_queue 4k its pkt (a 4 KiB class) never fits under
+    half the mark of a group that also inspects requests, so the tap is
+    dropped; the client and request inspection see xngin_response off"""
+    be, s = _tap(stack, {"/t/p": {"headers": {"Content-Type": "text/html"},
+                                  "body": HTML}},
+                 extra="xngin_enable on;", group_extra="send_queue 4k;")
+    try:
+        st, _, body, _ = raw_get(s.listen_port, "/t/p")
+        assert st == 200 and body == HTML
+        assert s.request("/")[0] == 200
+        stats = wait_stats(s.agents[0], lambda x: x["notifies"] >= 2)
+        assert stats["res_notifies"] == 0, stats
+        g = group_stat(s)
+        assert g["tap_sent"] == 0 and g["tap_dropped"] == 1, g
+    finally:
+        be.close()
+
+
 def test_tap_open_taps_stop_at_half_the_send_queue(stack):
     """taps already open when the agent stalls end LAST|TRUNCATED where
     a frame would take the send queue to half its mark: many concurrent

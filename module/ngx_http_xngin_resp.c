@@ -1511,7 +1511,11 @@ ngx_http_xngin_tap_open(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
         goto drop;
     }
 
-    if (conn->down || conn->pc.connection == NULL) {
+    /* the NOTIFY takes the tap share of the send queue like any tap
+       frame (conn_tap_room); the pick saw the queue without it */
+    if (conn->down || conn->pc.connection == NULL
+        || !ngx_http_xngin_conn_tap_room(conn, rctx->tap_pkt))
+    {
         conn->agent->group->tap_dropped++;
         goto drop;
     }
