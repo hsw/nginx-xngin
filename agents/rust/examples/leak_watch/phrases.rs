@@ -221,11 +221,17 @@ impl Matcher {
             }
             .map(|m| m.pattern().as_usize()),
             // is_match_at stops at the first match and skips the
-            // all-patterns search, which most windows (no hit) never need
-            Engine::Re { set, .. } => set
-                .is_match_at(win, from)
-                .then(|| set.matches_at(win, from).iter().next())
-                .flatten(),
+            // all-patterns search, which most windows (no hit) never need;
+            // with one line, its yes is the answer
+            Engine::Re { set, .. } => {
+                if !set.is_match_at(win, from) {
+                    None
+                } else if set.len() == 1 {
+                    Some(0)
+                } else {
+                    set.matches_at(win, from).iter().next()
+                }
+            }
         }
     }
 
