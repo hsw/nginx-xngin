@@ -149,7 +149,9 @@ neither. `async` does neither.
   `proxy_max_temp_file_size 0` covers only the spill, and not for a
   cacheable response, which goes to the cache temp file regardless.
   Under TLS without kTLS (HTTP/2 and HTTP/3 included) nginx already
-  reads file bodies into memory, so nothing changes there.
+  reads file bodies into memory, so nothing changes there, and the same
+  holds for a response a body-rewriting filter handles (`gzip`,
+  `gunzip`, `sub_filter`, `ssi`, `charset` recoding).
 - Streamed responses (`proxy_buffering off`, SSE) are tapped as they
   flow, up to the cap or `xngin_tap_timeout`. Not tapped: responses
   assembled by `slice` (warned once per worker), subrequest output, the
