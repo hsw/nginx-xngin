@@ -19,6 +19,7 @@
 
 
 #define XNAP_JA4H_FP_LEN   (12 + 1 + 12 + 1 + 12 + 1 + 12)
+#define XNAP_JA4H_COOKIE_MAX  256    /* cookie fields hashed into c/d */
 
 
 typedef struct {
@@ -198,6 +199,10 @@ ngx_http_xngin_ja4h_cookie(ngx_pool_t *pool, ngx_array_t *list,
     ngx_http_xngin_ja4h_ck_t  *item;
     u_char                    *eq;
 
+    if (list->nelts >= XNAP_JA4H_COOKIE_MAX) {
+        return NGX_OK;          /* past the cap: the first fields only */
+    }
+
     while (start < end && isspace(*start)) {
         start++;
     }
@@ -247,7 +252,7 @@ ngx_http_xngin_ja4h(ngx_http_request_t *r, ngx_str_t *fp, ngx_str_t *raw)
     ngx_table_elt_t           *h, *ck, *lang;
     ngx_http_xngin_ja4h_ck_t  *items;
     ngx_array_t               *list;
-    ngx_uint_t                 i, n_headers;
+    ngx_uint_t                 i, n_headers, nck;
     size_t                     hn_len, cf_len, cp_len, len;
     u_char                     a[12], *p, *start, *end;
     u_char                     bh[13], ch[13], dh[13];
@@ -366,7 +371,26 @@ ngx_http_xngin_ja4h(ngx_http_request_t *r, ngx_str_t *fp, ngx_str_t *raw)
 
     cf_len = 0;
     cp_len = 0;
-    list = ngx_array_create(r->pool, 8, sizeof(ngx_http_xngin_ja4h_ck_t));
+
+    /* the field count is client-controlled (a Cookie of ';' is one field
+       per byte): cap it, and size the array once instead of doubling.
+       Past the cap JA4H_c/d cover the first XNAP_JA4H_COOKIE_MAX fields
+       in wire order */
+    nck = 0;
+    for (ck = r->headers_in.cookie; ck && nck < XNAP_JA4H_COOKIE_MAX;
+         ck = ck->next)
+    {
+        nck++;
+        for (p = ck->value.data;
+             p < ck->value.data + ck->value.len && nck < XNAP_JA4H_COOKIE_MAX;
+             p++)
+        {
+            nck += (*p == ';');
+        }
+    }
+
+    list = ngx_array_create(r->pool, nck ? nck : 1,
+                            sizeof(ngx_http_xngin_ja4h_ck_t));
     if (list == NULL) {
         return NGX_ERROR;
     }
