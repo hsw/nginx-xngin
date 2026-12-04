@@ -41,7 +41,7 @@ cargo run --release --example leak_watch -- \
 | `--max-decoded N` | 65536 | decoded bytes scanned per response |
 | `--stats-interval S` | 60 | seconds between stats lines on stderr; `0`: none |
 | `--threads N` | 2 | tokio worker threads |
-| `--tap-max N` | 512 (twice the SDK's `Server::max_streams`, 256) | tap slots per agent conn (`Server::max_tap_streams`) |
+| `--tap-max N` | twice the SDK's `Server::max_streams` | tap slots per agent conn (`Server::max_tap_streams`) |
 
 Exactly one of `--pm-file` and `--re-file` is required. A bad start
 exits with status 2 before anything listens: both lists or neither, an
@@ -49,6 +49,8 @@ unreadable (named by its path) or empty list, a bad regex (named by its
 line number), a switch of the other list kind (`--pm-icase` with
 `--re-file`, `--re-icase` or `--re-window` with `--pm-file`), a
 malformed number, `--re-window` above 1 MiB, or `--max-decoded 0`.
+An events file that cannot be opened, a runtime that cannot start or
+an address it cannot listen on exits with status 1.
 
 ## Lists
 
@@ -255,12 +257,12 @@ noted:
 | identity, hit 1 KiB in | 3.6 |
 
 An identity body comes in BODY frames of 16 KiB less 32 bytes: two
-full ones and a 64-byte rest; the hit row stops in the first. The page is synthetic text that
-compresses well, so each coded body is a few KiB in one frame and the
-time is mostly decoding; real pages differ. NOTIFY parsing and socket
-I/O are not included. To measure on your machine, in the shell where
-you exported `RUSTFLAGS` as in Build:
+full ones and a 64-byte rest; the hit row stops in the first. The page
+is synthetic text that compresses well, so each coded body is a few
+KiB in one frame and the time is mostly decoding; real pages differ.
+NOTIFY parsing and socket I/O are not included. To measure on your
+machine, in the shell where you exported `RUSTFLAGS` as in Build:
 
 ```sh
-cargo test --release --test leak_watch_handler -- --ignored --nocapture --exact cost_per_tap
+cargo test --release --test leak_watch_bench -- --ignored --nocapture --exact cost_per_tap
 ```

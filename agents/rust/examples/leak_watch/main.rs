@@ -3,10 +3,13 @@
 //! leakages" response rules, in monitoring mode.
 //!
 //!   leak_watch --listen unix:/run/leak_watch.sock --pm-file phrases.txt \
-//!              [--pm-icase] [--events PATH|-] [--max-decoded 65536] \
-//!              [--stats-interval 60] [--threads 2] [--tap-max N]
+//!              [--pm-icase] [--events PATH|-] [--max-decoded N] \
+//!              [--stats-interval S] [--threads N] [--tap-max N]
 //!   leak_watch --listen ADDR --re-file regexes.txt [--re-icase] \
-//!              [--re-window 4096] [...]
+//!              [--re-window N] [...]
+//!
+//! Defaults: see `usage`. A bad command line or list exits with status
+//! 2; failing to open --events, start the runtime or listen, with 1.
 //!
 //! nginx copies response bodies to the agent with `xngin_response
 //! async` (a tap: the client never waits for the agent). Each body is
@@ -43,6 +46,12 @@ use watch::Watch;
 /// Default --max-decoded: 64 KiB of decoded body per response.
 const DEFAULT_MAX_DECODED: usize = 64 * 1024;
 
+/// Default --stats-interval, in seconds.
+const DEFAULT_STATS_INTERVAL: u64 = 60;
+
+/// Default --threads: tokio worker threads.
+const DEFAULT_THREADS: usize = 2;
+
 /// Event lines queued for the writer thread; more are dropped.
 const EVENT_QUEUE: usize = 16 * 1024;
 
@@ -66,17 +75,28 @@ fn put(w: &mut impl Write, mut line: String) {
     }
 }
 
+/// A bad command line or list: exit 2.
 fn die(msg: &str) -> ! {
     eprintln!("leak_watch: {msg}");
     std::process::exit(2);
 }
 
+/// An I/O or runtime failure (events file, runtime, listen): exit 1.
+fn fail(msg: &str) -> ! {
+    eprintln!("leak_watch: {msg}");
+    std::process::exit(1);
+}
+
 fn usage() -> ! {
     eprintln!(
         "usage: leak_watch --listen ADDR (--pm-file FILE [--pm-icase] |\n\
-         \x20                 --re-file FILE [--re-icase] [--re-window 4096])\n\
-         \x20      [--events PATH|-] [--max-decoded 65536] [--stats-interval 60]\n\
-         \x20      [--threads 2] [--tap-max N]"
+         \x20                 --re-file FILE [--re-icase] [--re-window {}])\n\
+         \x20      [--events PATH|-] [--max-decoded {}] [--stats-interval {}]\n\
+         \x20      [--threads {}] [--tap-max N]",
+        phrases::RE_WINDOW,
+        DEFAULT_MAX_DECODED,
+        DEFAULT_STATS_INTERVAL,
+        DEFAULT_THREADS
     );
     std::process::exit(2);
 }
@@ -103,7 +123,8 @@ fn parse_args(args: &[String]) -> Opts {
     let (mut listen, mut pm_file, mut re_file, mut re_window) = (None, None, None, None);
     let (mut pm_icase, mut re_icase) = (false, false);
     let mut events = "-".to_string();
-    let (mut max_decoded, mut stats_interval, mut threads) = (DEFAULT_MAX_DECODED, 60, 2);
+    let (mut max_decoded, mut stats_interval, mut threads) =
+        (DEFAULT_MAX_DECODED, DEFAULT_STATS_INTERVAL, DEFAULT_THREADS);
     let mut tap_max = None;
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -132,8 +153,9 @@ fn parse_args(args: &[String]) -> Opts {
     }
     if re_window.is_some_and(|w| w > phrases::RE_WINDOW_MAX) {
         die(&format!(
-            "--re-window is at most {} (1 MiB)",
-            phrases::RE_WINDOW_MAX
+            "--re-window is at most {} ({} MiB)",
+            phrases::RE_WINDOW_MAX,
+            phrases::RE_WINDOW_MAX >> 20
         ));
     }
     if max_decoded == 0 {
@@ -171,7 +193,7 @@ fn main() {
         Box::new(std::io::stdout())
     } else {
         let f = OpenOptions::new().create(true).append(true).open(&o.events);
-        Box::new(f.unwrap_or_else(|e| die(&format!("{}: {e}", o.events))))
+        Box::new(f.unwrap_or_else(|e| fail(&format!("{}: {e}", o.events))))
     };
     std::thread::spawn(move || {
         let mut w = BufWriter::new(out);
@@ -188,7 +210,7 @@ fn main() {
 
     let watch = Watch::new(m, o.max_decoded, tx);
     let mut srv = Server::new(watch.clone());
-    srv.agent_id = "leak_watch/0.1".into();
+    srv.agent_id = "leak-watch/1.0".into();
     srv.max_tap_streams = o.tap_max;
     let stats = srv.stats();
 
@@ -198,7 +220,7 @@ fn main() {
         .worker_threads(o.threads.max(1))
         .enable_all()
         .build()
-        .unwrap_or_else(|e| die(&format!("runtime: {e}")));
+        .unwrap_or_else(|e| fail(&format!("runtime: {e}")));
     rt.block_on(async move {
         if o.stats_interval > 0 {
             let every = Duration::from_secs(o.stats_interval);
@@ -221,7 +243,7 @@ fn main() {
             o.listen
         );
         if let Err(e) = srv.listen(&o.listen).await {
-            die(&format!("{}: {e}", o.listen));
+            fail(&format!("{}: {e}", o.listen));
         }
     });
 }

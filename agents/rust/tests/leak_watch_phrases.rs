@@ -2,9 +2,12 @@
 //! and `--re-file` (regexes, one `RegexSet`), whole-buffer and chunked.
 
 #[allow(dead_code)]
+mod common;
+#[allow(dead_code)]
 #[path = "../examples/leak_watch/phrases.rs"]
 mod phrases;
 
+use common::{chunk_cycle, lcg};
 use phrases::{load, ListOpts, Matcher, RE_WINDOW};
 
 /// No suffix of one phrase is a prefix of another (ASCII case folded):
@@ -16,20 +19,13 @@ fn pm(icase: bool) -> Matcher {
     Matcher::pm(LIST, icase).unwrap()
 }
 
-/// feed `data` to a fresh scan in pieces of `sizes` (cycled)
+/// feed `data` to a fresh scan in pieces of `sizes` (cycled), up to
+/// the first hit
 fn scan_chunks(m: &Matcher, data: &[u8], sizes: &[usize]) -> Option<usize> {
     let mut s = m.stream();
-    let mut pos = 0;
-    let mut i = 0;
-    while pos < data.len() {
-        let n = sizes[i % sizes.len()].min(data.len() - pos);
-        if let Some(hit) = s.feed(m, &data[pos..pos + n]) {
-            return Some(hit);
-        }
-        pos += n;
-        i += 1;
-    }
-    None
+    chunk_cycle(data, sizes)
+        .into_iter()
+        .find_map(|piece| s.feed(m, piece))
 }
 
 // ---------- the --pm-file list ----------
@@ -120,10 +116,7 @@ fn pm_first_is_leftmost_first_for_small_and_large_lists() {
             for n in [0usize, 1, 2, 5, 17, 64, 300] {
                 for _ in 0..50 {
                     let hay: Vec<u8> = (0..n)
-                        .map(|_| {
-                            x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
-                            b"abAB.erERxk0179"[(x >> 59) as usize % 15]
-                        })
+                        .map(|_| b"abAB.erERxk0179"[(lcg(&mut x) >> 59) as usize % 15])
                         .collect();
                     assert_eq!(
                         m.first(&hay),
@@ -225,8 +218,7 @@ fn pm_chunked_scan_agrees_with_whole_buffer() {
         for round in 0..400 {
             let mut body = Vec::new();
             for _ in 0..(5 + round % 40) {
-                x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
-                body.extend_from_slice(tokens[(x >> 33) as usize % tokens.len()]);
+                body.extend_from_slice(tokens[(lcg(&mut x) >> 33) as usize % tokens.len()]);
             }
             // the oracle is a naive search, not the scan under test
             let whole = naive_first(m.patterns(), &body, icase);
@@ -485,10 +477,7 @@ fn re_chunked_scan_agrees_with_the_whole_buffer() {
         b"be", b"gin", b"zz", b" ",
     ];
     let mut x: u64 = 11;
-    let mut next = |n: usize| {
-        x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
-        (x >> 33) as usize % n
-    };
+    let mut next = |n: usize| (lcg(&mut x) >> 33) as usize % n;
     let (mut hits, mut misses) = (0, 0);
     for round in 0..600 {
         let body: Vec<u8> = (0..(4 + round % 30))

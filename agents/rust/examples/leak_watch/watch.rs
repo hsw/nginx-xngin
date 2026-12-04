@@ -11,10 +11,9 @@
 //! engine sends it whatever `xngin_header_include`/`exclude` say). A
 //! body without one (an upstream that compresses without saying so, or
 //! a `proxy_hide_header Content-Encoding`) that starts with the gzip or
-//! zstd magic is decoded as such (`sniffed`);
-//! `no_encoding` counts taps without the header. Exactly one coding is
-//! decoded: a list (`gzip, br`, or repeated header lines) is
-//! `unsupported` and not scanned.
+//! zstd magic is decoded as such (`sniffed`); `no_encoding` counts taps
+//! without the header. Exactly one coding is decoded: a list (`gzip,
+//! br`, or repeated header lines) is `unsupported` and not scanned.
 //!
 //! Sinks run inline on the connection's read loop: the work per frame
 //! is a decode step and a scan, and an event is handed to the writer
@@ -44,12 +43,19 @@ pub struct Counters {
     /// of those, bodies not scanned whole: the engine cut the tap, or
     /// decoded output went past --max-decoded
     pub truncated: u64,
+    /// coded bodies corrupt after some output (not a cut tap)
     pub decode_partial: u64,
+    /// coded bodies corrupt before any output (not a cut tap)
     pub decode_error: u64,
+    /// responses with a list of codings or an unknown one, not scanned
     pub unsupported: u64,
+    /// taps without Content-Encoding, counted when the tap starts
     pub no_encoding: u64,
+    /// of those, bodies decoded by their magic bytes
     pub sniffed: u64,
+    /// hits, logged or dropped
     pub hits: u64,
+    /// events lost to a full queue
     pub events_dropped: u64,
 }
 
@@ -116,7 +122,7 @@ struct Inner {
     c: Atomics,
 }
 
-/// The handler. Cheap to clone; every sink holds a clone.
+/// The handler. Cheap to clone; every sink shares its state.
 #[derive(Clone)]
 pub struct Watch(Arc<Inner>);
 
@@ -142,7 +148,16 @@ const MAGIC: [(&[u8], &str); 2] = [
     (&[0x28, 0xb5, 0x2f, 0xfd], "zstd"),
 ];
 /// The longest [`MAGIC`].
-const SNIFF_LEN: usize = 4;
+const SNIFF_LEN: usize = {
+    let (mut n, mut i) = (0, 0);
+    while i < MAGIC.len() {
+        if MAGIC[i].0.len() > n {
+            n = MAGIC[i].0.len();
+        }
+        i += 1;
+    }
+    n
+};
 
 enum Sniff {
     Is(&'static str),
@@ -152,7 +167,7 @@ enum Sniff {
 }
 
 /// The coding a body announces by its first bytes.
-fn sniff(b: &[u8]) -> Sniff {
+fn sniff_magic(b: &[u8]) -> Sniff {
     if let Some((_, e)) = MAGIC.iter().find(|(m, _)| b.starts_with(m)) {
         Sniff::Is(e)
     } else if MAGIC.iter().any(|(m, _)| m.starts_with(b)) {
@@ -212,9 +227,16 @@ impl Cursor {
     }
 }
 
+/// The decoder's output callback: each new piece of output goes to
+/// [`Cursor::take`] under `--max-decoded`.
+fn taker<'a>(cur: &'a mut Cursor, w: &'a Inner) -> impl FnMut(&[u8], usize) -> bool + 'a {
+    let (m, max) = (&w.m, w.max_decoded);
+    move |b, at| cur.take(m, max, &b[at..])
+}
+
 /// The sink of one response tap.
 struct Sink {
-    w: Watch,
+    w: Arc<Inner>,
     view: NotifyView,
     /// the event's `encoding`: Content-Encoding as sent (repeated values
     /// joined with ","), or the sniffed coding
@@ -248,11 +270,11 @@ fn decoder(ce: &str, max_decoded: usize) -> Option<StreamDecoder> {
 }
 
 impl Sink {
-    /// The tap is over: count it and write the event of a hit. `flag`:
-    /// the engine cut the tap (BODY `LAST|TRUNCATED`).
-    fn end(&self, flag: bool, o: Outcome) {
-        let c = &self.w.0.c;
-        let truncated = flag || self.cur.cut || o == Outcome::Capped;
+    /// The tap is over: count it and write the event of a hit.
+    /// `engine_cut`: the engine cut the tap (BODY `LAST|TRUNCATED`).
+    fn end(&self, engine_cut: bool, o: Outcome) {
+        let c = &self.w.c;
+        let truncated = engine_cut || self.cur.cut || o == Outcome::Capped;
         inc(&c.responses);
         if truncated {
             inc(&c.truncated);
@@ -260,8 +282,8 @@ impl Sink {
         match o {
             // a cut tap ends a coded stream mid-way, before or after some
             // output: truncated, not partial or error
-            Outcome::Partial if !flag => inc(&c.decode_partial),
-            Outcome::Error if !flag => inc(&c.decode_error),
+            Outcome::Partial if !engine_cut => inc(&c.decode_partial),
+            Outcome::Error if !engine_cut => inc(&c.decode_error),
             _ => {}
         }
         if let Some(i) = self.cur.hit {
@@ -271,7 +293,7 @@ impl Sink {
 
     /// Write the event of a hit on pattern `i`.
     fn emit(&self, i: usize, truncated: bool) {
-        let w = &self.w.0;
+        let w = &self.w;
         inc(&w.c.hits);
         let v = &self.view;
         let mut ev = json!({
@@ -308,16 +330,16 @@ impl Sink {
     fn sniff(&mut self, mut held: Vec<u8>, data: &[u8]) -> Flow {
         let n = held.len();
         held.extend_from_slice(&data[..data.len().min(SNIFF_LEN - n)]);
-        match sniff(&held) {
+        match sniff_magic(&held) {
             // all of `data` is held: no magic is longer than SNIFF_LEN
             Sniff::NeedMore => {
                 self.sniffing = Some(held);
                 return Flow::Continue;
             }
             Sniff::Is(e) => {
-                self.dec = decoder(e, self.w.0.max_decoded);
+                self.dec = decoder(e, self.w.max_decoded);
                 self.encoding = e.into();
-                inc(&self.w.0.c.sniffed);
+                inc(&self.w.c.sniffed);
             }
             Sniff::Not => {}
         }
@@ -328,20 +350,22 @@ impl Sink {
     /// Decode and scan raw pieces, in order.
     fn feed(&mut self, pieces: &[&[u8]]) -> Flow {
         let Some(dec) = &mut self.dec else {
-            let c = &self.w.0.c;
+            let c = &self.w.c;
             inc(&c.responses);
             inc(&c.unsupported);
             return Flow::Stop;
         };
-        let (m, max) = (&self.w.0.m, self.w.0.max_decoded);
-        let cur = &mut self.cur;
-        let mut p = Progress::More;
-        for d in pieces.iter().filter(|d| !d.is_empty()) {
-            p = dec.push(d, &mut |b: &[u8], at: usize| cur.take(m, max, &b[at..]));
-            if p != Progress::More {
-                break;
+        let p = {
+            let mut out = taker(&mut self.cur, &self.w);
+            let mut p = Progress::More;
+            for d in pieces.iter().filter(|d| !d.is_empty()) {
+                p = dec.push(d, &mut out);
+                if p != Progress::More {
+                    break;
+                }
             }
-        }
+            p
+        };
         match p {
             Progress::More => return Flow::Continue,
             // a hit or the cap: the decode itself went well
@@ -375,9 +399,7 @@ impl BodySink for Sink {
         }
         // an unsupported coding stopped at its first byte
         let Some(dec) = &mut self.dec else { return };
-        let (m, max) = (&self.w.0.m, self.w.0.max_decoded);
-        let cur = &mut self.cur;
-        let o = dec.finish(&mut |b: &[u8], at: usize| cur.take(m, max, &b[at..]));
+        let o = dec.finish(&mut taker(&mut self.cur, &self.w));
         self.end(truncated, o);
     }
 }
@@ -399,7 +421,7 @@ impl AgentHandler for Watch {
             inc(&self.0.c.no_encoding);
         }
         Some(Box::new(Sink {
-            w: self.clone(),
+            w: Arc::clone(&self.0),
             view: view.clone(),
             dec: decoder(&encoding, self.0.max_decoded),
             sniffing: encoding.is_empty().then(Vec::new),

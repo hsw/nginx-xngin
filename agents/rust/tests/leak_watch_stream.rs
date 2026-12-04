@@ -8,20 +8,24 @@ mod common;
 #[path = "../examples/leak_watch/phrases.rs"]
 mod phrases;
 #[allow(dead_code)]
+#[path = "common/tap.rs"]
+mod tap;
+#[allow(dead_code)]
 #[path = "../examples/leak_watch/watch.rs"]
 mod watch;
 
 use common::{
-    br, chunk_cycle, drive, drive_pieces, encode, event, flushed_between, gz, header, noise, page,
-    pm, pm_watch, raw_deflate, valid_then_corrupt, view, watch_with, zlib, zst, Notify, LIST,
+    br, chunk_cycle, encode, flushed_between, gz, header, noise, page, valid_then_corrupt, zlib,
+    zst, FRAME, MAX_DECODED,
 };
 use phrases::{Matcher, RE_WINDOW};
+use tap::{drive, drive_pieces, event, pm, pm_watch, view, watch_with, Notify, LIST};
 use xngin_rs::decode::{Outcome, Progress, StreamDecoder};
 use xngin_rs::{enc_varint, AgentHandler, Flow, NotifyView, FL_NOTIFY_ASYNC, FL_NOTIFY_HAS_BODY};
 
 /// `--max-decoded` values the cap-dependent cases run with: the default
 /// 64 KiB and 1 MiB (several decode steps per push).
-const DECODED: [usize; 2] = [64 * 1024, 1 << 20];
+const DECODED: [usize; 2] = [MAX_DECODED, 1 << 20];
 
 // ---------- the scan behind the push decoder ----------
 
@@ -34,18 +38,14 @@ fn window_scan_through_the_decoder() {
         30_000..30_000,
         b"Traceback (most RECENT call last)".iter().copied(),
     );
-    for (ce, data) in [
-        ("gzip", gz(&p)),
-        ("br", br(&p)),
-        ("deflate", zlib(&p)),
-        ("zstd", zst(&p)),
-    ] {
+    for enc in ["gzip", "br", "zlib", "zstd"] {
+        let (ce, data) = (header(enc), encode(enc, &p));
         for (sizes, cap) in [
-            (&[1usize][..], 64 * 1024),
-            (&[7, 3, 1001], 64 * 1024),
-            (&[7, 3, 1001], 1 << 20),
-            (&[4096], 64 * 1024),
-            (&[4096], 1 << 20),
+            (&[1usize][..], DECODED[0]),
+            (&[7, 3, 1001], DECODED[0]),
+            (&[7, 3, 1001], DECODED[1]),
+            (&[4096], DECODED[0]),
+            (&[4096], DECODED[1]),
         ] {
             let mut d = StreamDecoder::new(ce, cap).unwrap();
             let mut s = m.stream();
@@ -70,49 +70,62 @@ fn many_unfinished_streams_interleave() {
         // many streams open at once on one thread, fed in turns:
         // every stream must find its own hit, also when it spans two
         // pushes' output (each scan carries its own tail)
+        /// One open stream: its decoder and scan, the coded body and how
+        /// far it was fed, the page, the output so far and the hit.
+        struct Stream {
+            d: StreamDecoder,
+            s: phrases::Scan,
+            data: Vec<u8>,
+            pos: usize,
+            page: Vec<u8>,
+            got: Vec<u8>,
+            found: Option<usize>,
+        }
         let m = pm();
-        let encs = ["gzip", "deflate", "br", "zstd", ""];
+        let encs = ["gzip", "zlib", "br", "zstd", ""];
         let mut st = Vec::new();
         for i in 0..25 {
             let mut p = page(6_000 + 37 * i);
             let at = 1_000 + 13 * i;
             p.splice(at..at, b"FATAL Error".iter().copied());
-            let ce = encs[i % encs.len()];
-            let data = match ce {
-                "gzip" => gz(&p),
-                "deflate" => zlib(&p),
-                "br" => br(&p),
-                "zstd" => zst(&p),
-                _ => p.clone(),
-            };
-            let d = StreamDecoder::new(ce, cap).unwrap();
-            st.push((d, m.stream(), data, 0usize, p, Vec::new(), None));
+            let enc = encs[i % encs.len()];
+            st.push(Stream {
+                d: StreamDecoder::new(header(enc), cap).unwrap(),
+                s: m.stream(),
+                data: encode(enc, &p),
+                pos: 0,
+                page: p,
+                got: Vec::new(),
+                found: None,
+            });
         }
         let mut active = st.len();
         let mut round = 0usize;
         while active > 0 {
             active = 0;
-            for (i, (d, s, data, pos, _, got, found)) in st.iter_mut().enumerate() {
-                if *pos >= data.len() || found.is_some() {
+            for (i, t) in st.iter_mut().enumerate() {
+                if t.pos >= t.data.len() || t.found.is_some() {
                     continue;
                 }
                 active += 1;
-                let n = (1 + (i * 7 + round * 13) % 97).min(data.len() - *pos);
-                let r = d.push(&data[*pos..*pos + n], &mut |b: &[u8], at: usize| {
-                    got.extend_from_slice(&b[at..]);
-                    *found = s.feed(&m, &b[at..]);
-                    found.is_none()
-                });
-                *pos += n;
+                let n = (1 + (i * 7 + round * 13) % 97).min(t.data.len() - t.pos);
+                let (got, s, found) = (&mut t.got, &mut t.s, &mut t.found);
+                let r =
+                    t.d.push(&t.data[t.pos..t.pos + n], &mut |b: &[u8], at: usize| {
+                        got.extend_from_slice(&b[at..]);
+                        *found = s.feed(&m, &b[at..]);
+                        found.is_none()
+                    });
+                t.pos += n;
                 assert!(matches!(r, Progress::More | Progress::Stopped), "{i}");
             }
             round += 1;
         }
-        for (i, (_, _, _, _, p, got, found)) in st.iter().enumerate() {
-            assert_eq!(*found, Some(2), "{i}");
+        for (i, t) in st.iter().enumerate() {
+            assert_eq!(t.found, Some(2), "{i}");
             // the output up to the hit is exactly the stream's own page
-            assert!(got.len() >= 1_000 + 13 * i + 11, "{i}: {}", got.len());
-            assert!(p.starts_with(got), "{i}");
+            assert!(t.got.len() >= 1_000 + 13 * i + 11, "{i}: {}", t.got.len());
+            assert!(t.page.starts_with(&t.got), "{i}");
         }
     }
 }
@@ -129,7 +142,8 @@ fn hit_split_between_two_pushes() {
         // not zstd: a 20 KB page is one zstd block, decoded whole or not
         // at all, so no raw cut ends a push inside the hit (the frame
         // boundary tests cut zstd at a flushed block end instead)
-        for (ce, data) in [("gzip", gz(&p)), ("deflate", zlib(&p)), ("br", br(&p))] {
+        for enc in ["gzip", "zlib", "br"] {
+            let (ce, data) = (header(enc), encode(enc, &p));
             // find a raw cut whose first push ends inside the hit
             let mut hits = 0;
             for cut in (1..data.len()).step_by(3) {
@@ -267,7 +281,7 @@ fn sink_phrase_across_a_frame_boundary_in_every_coding() {
         let a = [page(5_000), b"xx SQL syn".to_vec()].concat();
         let b = [b"tax error yy".to_vec(), page(3_000)].concat();
         for (enc, wire, cut) in split_bodies(&a, &b) {
-            let (w, rx) = watch_with(m.clone(), 64 * 1024);
+            let (w, rx) = watch_with(m.clone(), MAX_DECODED);
             let (n, stopped) = drive_pieces(
                 &w,
                 &Notify::ce(header(enc)).view(),
@@ -301,7 +315,7 @@ fn sink_long_phrase_across_a_frame_boundary_in_every_coding() {
         let a = [page(5_000), long.as_bytes()[..150].to_vec()].concat();
         let b = [long.as_bytes()[150..].to_vec(), page(3_000)].concat();
         for (enc, wire, cut) in split_bodies(&a, &b) {
-            let (w, rx) = watch_with(m.clone(), 64 * 1024);
+            let (w, rx) = watch_with(m.clone(), MAX_DECODED);
             let (n, stopped) = drive_pieces(
                 &w,
                 &Notify::ce(header(enc)).view(),
@@ -330,7 +344,7 @@ fn sink_identity_phrase_across_many_small_frames() {
         body.extend_from_slice(b"Traceback (most recent call last):");
         body.extend(page(1_000));
         for size in [1, 2, 5, 13] {
-            let (w, rx) = watch_with(m.clone(), 64 * 1024);
+            let (w, rx) = watch_with(m.clone(), MAX_DECODED);
             let (n, stopped) = drive(&w, &view(""), &body, size, false);
             assert!(stopped, "{} {size}", m.kind());
             assert_eq!(
@@ -360,7 +374,7 @@ fn sink_regex_beyond_the_window_is_a_known_miss() {
     ] {
         for (enc, wire, cut) in split_bodies(a, &tail) {
             let m = Matcher::re(text, false, window).unwrap();
-            let (w, rx) = watch_with(m, 64 * 1024);
+            let (w, rx) = watch_with(m, MAX_DECODED);
             let (_, stopped) = drive_pieces(
                 &w,
                 &Notify::ce(header(enc)).view(),
@@ -497,15 +511,10 @@ fn sink_hit_before_a_corrupt_block_is_found_in_any_split() {
         let mut p = page(6_000);
         p.splice(5_000..5_000, b"SQL syntax error".iter().copied());
         let mut n = 0;
-        for (ce, enc) in [
-            ("gzip", "gzip"),
-            ("deflate", "zlib"),
-            ("deflate", "deflate"),
-            ("zstd", "zstd"),
-        ] {
+        for enc in ["gzip", "zlib", "deflate", "zstd"] {
             let data = valid_then_corrupt(enc, &p);
             for size in [data.len(), data.len() - 1, 1000, 7, 1] {
-                let (_, stopped) = drive(&w, &view(ce), &data, size, false);
+                let (_, stopped) = drive(&w, &view(header(enc)), &data, size, false);
                 assert!(stopped, "{enc} {size}");
                 assert_eq!(event(&rx)["matched"], "SQL syntax error", "{enc} {size}");
                 n += 1;
@@ -578,20 +587,16 @@ fn sink_clean_page_finishes_with_counters() {
     for dec in DECODED {
         let (w, rx) = watch_with(pm(), dec);
         let p = page(32 * 1024);
-        for (ce, data) in [
-            ("", p.clone()),
-            ("gzip", gz(&p)),
-            ("br", br(&p)),
-            ("zstd", zst(&p)),
-        ] {
-            let (_, stopped) = drive(&w, &view(ce), &data, 16 * 1024 - 32, false);
+        for ce in ["", "gzip", "br", "zstd"] {
+            let data = encode(ce, &p);
+            let (_, stopped) = drive(&w, &view(ce), &data, FRAME, false);
             assert!(!stopped, "{ce:?}");
         }
         assert!(rx.try_recv().is_err());
         // truncated tap of a compressed body: the engine's cut explains the
         // partial decode, so it counts as truncated only
         let data = gz(&noise(300_000));
-        drive(&w, &view("gzip"), &data[..20_000], 16 * 1024 - 32, true);
+        drive(&w, &view("gzip"), &data[..20_000], FRAME, true);
         let c = w.counters();
         assert_eq!(
             (c.responses, c.truncated, c.decode_partial, c.hits),
@@ -636,12 +641,8 @@ fn sink_decoded_cap_stops_scanning() {
     // (Capped: not partial, not an error) that leaves the body truncated.
     let mut p = vec![b'q'; 70 * 1024];
     p.extend_from_slice(b" Fatal error ");
-    for (ce, data) in [
-        ("gzip", gz(&p)),
-        ("br", br(&p)),
-        ("zstd", zst(&p)),
-        ("deflate", raw_deflate(&p)),
-    ] {
+    for ce in ["gzip", "br", "zstd", "deflate"] {
+        let data = encode(ce, &p);
         let (w, rx) = pm_watch();
         let (_, stopped) = drive(&w, &view(ce), &data, 100, false);
         assert!(stopped, "{ce}");
@@ -685,7 +686,7 @@ fn sink_identity_body_capped_at_max_decoded() {
     );
     // a hit that ends on the last byte the cap allows is found
     let (w, rx) = pm_watch();
-    let exact = [vec![b'q'; 64 * 1024 - 11], b"Fatal error".to_vec()].concat();
+    let exact = [vec![b'q'; MAX_DECODED - 11], b"Fatal error".to_vec()].concat();
     assert!(drive(&w, &view(""), &exact, 4096, false).1);
     assert_eq!(event(&rx)["matched"], "Fatal error");
     // a larger cap finds the hit
@@ -697,7 +698,7 @@ fn sink_identity_body_capped_at_max_decoded() {
 /// Feed a raw tap to a sink in engine-sized BODY frames; at the end of
 /// the tap, finish with the TRUNCATED flag. (frames fed, stopped)
 fn drive_tap(w: &watch::Watch, v: &NotifyView, tap: &[u8]) -> (usize, bool) {
-    drive(w, v, tap, 16 * 1024 - 32, true)
+    drive(w, v, tap, FRAME, true)
 }
 
 /// Decode `data` whole in pieces of `size`.
@@ -754,9 +755,9 @@ fn sink_small_raw_tap_inflates_past_the_default_cap() {
         (1, 1, 0, 0)
     );
 
-    let (w, rx) = watch_with(pm(), 64 * 1024);
+    let (w, rx) = watch_with(pm(), MAX_DECODED);
     let (n, stopped) = drive_tap(&w, &v, raw);
-    assert!(stopped && n < raw.len() / (16 * 1024 - 32), "{n}");
+    assert!(stopped && n < raw.len() / (FRAME), "{n}");
     assert!(rx.try_recv().is_err());
     let c = w.counters();
     assert_eq!(
@@ -790,10 +791,10 @@ fn sink_large_raw_tap_stops_at_the_decoded_cap() {
     let data = gz(&p);
     assert!(data.len() > tap);
     let raw = &data[..tap];
-    let frames = raw.len().div_ceil(16 * 1024 - 32);
+    let frames = raw.len().div_ceil(FRAME);
     for dec in DECODED {
         assert_eq!(
-            decode("gzip", raw, dec, 16 * 1024 - 32),
+            decode("gzip", raw, dec, FRAME),
             (p[..dec].to_vec(), Outcome::Capped),
             "{dec}"
         );

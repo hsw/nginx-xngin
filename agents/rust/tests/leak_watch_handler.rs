@@ -8,6 +8,9 @@ mod common;
 #[path = "../examples/leak_watch/phrases.rs"]
 mod phrases;
 #[allow(dead_code)]
+#[path = "common/tap.rs"]
+mod tap;
+#[allow(dead_code)]
 #[path = "../examples/leak_watch/watch.rs"]
 mod watch;
 
@@ -15,8 +18,9 @@ use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::sync::mpsc::sync_channel;
 
-use common::{drive, encode, event, gz, header, page, pm_watch, watch_with, Notify, LIST};
+use common::{encode, gz, header, page, MAX_DECODED};
 use phrases::{Matcher, RE_WINDOW};
+use tap::{drive, event, pm_watch, watch_with, Notify, LIST};
 use watch::Watch;
 use xngin_rs::{AgentHandler, NotifyView, Request};
 
@@ -251,7 +255,7 @@ fn matched_is_the_listed_phrase_never_body_bytes() {
     assert_eq!(e["kind"], "pm");
     assert_eq!(e["matched"], "SQL syntax error");
     // exact case by default: no hit at all
-    let (w, rx) = watch_with(Matcher::pm(LIST, false).unwrap(), 64 * 1024);
+    let (w, rx) = watch_with(Matcher::pm(LIST, false).unwrap(), MAX_DECODED);
     assert!(!sink(&w, &Notify::default(), &body, 1000));
     assert!(rx.try_recv().is_err());
     assert_eq!(w.counters().hits, 0);
@@ -260,7 +264,7 @@ fn matched_is_the_listed_phrase_never_body_bytes() {
 #[test]
 fn re_event_reports_the_regex_source() {
     let re = Matcher::re("ORA-\\d{5}\n(?i)fatal error\n", false, RE_WINDOW).unwrap();
-    let (w, rx) = watch_with(re, 64 * 1024);
+    let (w, rx) = watch_with(re, MAX_DECODED);
     let n = Notify::ce("br");
     let body = encode("br", &page_with(b"java.sql.SQLException: ORA-00933"));
     assert!(sink(&w, &n, &body, 1000));
@@ -313,7 +317,7 @@ async fn handle_allows_without_scanning() {
 #[test]
 fn full_event_queue_drops_and_counts() {
     let (tx, _rx) = sync_channel(1);
-    let w = Watch::new(common::pm(), 64 * 1024, tx);
+    let w = Watch::new(tap::pm(), MAX_DECODED, tx);
     for _ in 0..3 {
         assert!(sink(&w, &Notify::default(), b"Fatal error", 1000));
     }
@@ -334,75 +338,4 @@ fn host_from_req_headers_is_case_insensitive() {
     n.req_headers.clear();
     assert!(sink(&w, &n, b"Fatal error", 1000));
     assert_eq!(event(&rx)["host"], "");
-}
-
-/// CPU per tap of a 32 KiB response through the whole sink path
-/// (decode, scan, event), on the calling thread, for a `--pm-file` list
-/// (exact case). No nginx, no socket, no NOTIFY parsing: the cost a sink
-/// adds to its connection's read loop. With the README's build flags:
-///
-/// RUSTFLAGS="-C target-cpu=x86-64-v3 -C llvm-args=-x86-branches-within-32B-boundaries" \
-///     cargo test --release --test leak_watch_handler -- --ignored --nocapture --exact cost_per_tap
-#[test]
-#[ignore]
-fn cost_per_tap() {
-    use std::time::{Duration, Instant};
-    // a BODY payload of a 16 KiB frame (the SDK's default max frame)
-    const FRAME: usize = 16 * 1024 - 32;
-    const PAGE: usize = 32 * 1024;
-    let mut page = Vec::new();
-    let mut x: u64 = 1;
-    while page.len() < PAGE {
-        x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
-        page.extend_from_slice(
-            ["lorem ", "ipsum ", "order ", "<b>x</b> ", "price 10.50 "][(x >> 60) as usize % 5]
-                .as_bytes(),
-        );
-    }
-    page.truncate(PAGE);
-    // the phrase 1 KiB in: the first frame hits and stops the tap
-    let mut hit = page.clone();
-    hit.splice(1024..1024 + 11, b"Fatal error".iter().copied());
-    let cases: [(&str, &str, &[u8]); 5] = [
-        ("plain", "", &page),
-        ("gzip", "gzip", &page),
-        ("br", "br", &page),
-        ("zstd", "zstd", &page),
-        ("plain-hit", "", &hit),
-    ];
-    for (name, enc, p) in cases {
-        let (tx, rx) = sync_channel(1);
-        let w = Watch::new(Matcher::pm(LIST, false).unwrap(), 64 * 1024, tx);
-        let view = Notify::ce(header(enc)).view();
-        let body = encode(enc, p);
-        let run = |n: u64| {
-            for _ in 0..n {
-                drive(&w, &view, std::hint::black_box(&body), FRAME, false);
-                while rx.try_recv().is_ok() {}
-            }
-        };
-        run(200);
-        let t = Instant::now();
-        let mut n = 0;
-        while t.elapsed() < Duration::from_millis(1500) {
-            run(64);
-            n += 64;
-        }
-        let us = t.elapsed().as_secs_f64() * 1e6 / n as f64;
-        // each tap took the path its case names
-        let c = w.counters();
-        let all = n + 200;
-        let hits = if name.ends_with("-hit") { all } else { 0 };
-        assert_eq!(
-            (c.responses, c.hits, c.events_dropped),
-            (all, hits, 0),
-            "{name}"
-        );
-        assert_eq!(
-            (c.truncated, c.decode_partial, c.decode_error, c.unsupported),
-            (0, 0, 0, 0),
-            "{name}"
-        );
-        println!("{name} {us:.2} µs/tap");
-    }
 }

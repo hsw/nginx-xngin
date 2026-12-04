@@ -13,7 +13,7 @@ import time
 
 import pytest
 
-from resp_tap_util import Backend, raw_get
+from resp_tap_util import FRAME, Backend, raw_get
 
 ALLOW = {"default": {"action": "allow"}, "rules": []}
 
@@ -27,9 +27,6 @@ LOC = """xngin_response async; xngin_response_group waf;
     xngin_header_include content-type host x-request-id;"""
 
 HOST = {"Host": "www.example.com"}
-
-# BODY payload per frame: the agent's 16 KiB max frame less 32 bytes
-FRAME = 16384 - 32
 
 
 def _missing(what, detail=""):
@@ -369,6 +366,14 @@ def test_startup_errors(tmp_path, leak_watch_bin):
     assert r.returncode == 2, r.stderr
     assert "--max-decoded" in r.stderr and "--re-window" not in r.stderr, \
         r.stderr
+    # an I/O failure exits 1: an events file that cannot be opened, an
+    # address it cannot listen on
+    nodir = tmp_path / "no-such-dir"
+    for args in [("--pm-file", str(pm), "--events", str(nodir / "ev.jsonl")),
+                 ("--pm-file", str(pm), "--listen", f"unix:{nodir}/lw.sock")]:
+        r = _run(tmp_path, leak_watch_bin, *args)
+        assert r.returncode == 1, (args, r.returncode, r.stderr)
+        assert str(nodir) in r.stderr, (args, r.stderr)
 
 
 def test_stats_line(stack, tmp_path, leak_watch_bin):
@@ -402,8 +407,8 @@ def test_tap_max(stack, tmp_path, leak_watch_bin):
     be = Backend(routes)
     threads = []
     try:
-        s, ev = _start(stack, tmp_path, leak_watch_bin, be, "--pm-file", PM,
-                       extra=("--tap-max", "1"))
+        s, _ = _start(stack, tmp_path, leak_watch_bin, be, "--pm-file", PM,
+                      extra=("--tap-max", "1"))
         for u in routes:
             t = threading.Thread(target=raw_get, args=(s.listen_port,
                                                        "/w" + u),
@@ -430,7 +435,7 @@ def test_agent_down_traffic_unaffected(stack, tmp_path, leak_watch_bin):
     routes = {"/plain": _route("text/html", _page(b"SQL syntax error"))}
     be = Backend(routes)
     try:
-        s, ev = _start(stack, tmp_path, leak_watch_bin, be, "--pm-file", PM)
+        s, _ = _start(stack, tmp_path, leak_watch_bin, be, "--pm-file", PM)
         s.agents[0].proc.kill()
         s.agents[0].proc.wait()
         for _ in range(3):
