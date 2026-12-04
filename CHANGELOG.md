@@ -279,6 +279,11 @@
   STR or BIN value was parsed as KV entries, so an agent bug could
   apply headers it never meant to send; a field of the wrong type is
   now ignored
+- `xngin_body_uninspectable deny` now also applies to requests served
+  from the verdict cache: a body past `xngin_body_max` gets the 413,
+  declared up front or chunked mid-upload, instead of being proxied
+  uninspected under a cached allow. A declared over-cap body on a
+  cached deny gets the 413 too, rather than the cached status
 - A subrequest to a location with `xngin_body_inspect on` (a `mirror`
   with `mirror_request_body off`, `auth_request`)
   inherits the parent's `Content-Length` but never reads a body. Its
