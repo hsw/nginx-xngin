@@ -17,9 +17,9 @@
 //! A handler that holds the whole [`Request`] uses
 //! [`Request::decoded_body`] or [`Request::decoded_prefix`]; any other
 //! buffered body goes to [`decode_body`]. [`StreamDecoder`] is for a
-//! body that arrives in pieces, as in an agent that reads BODY frames
-//! itself: memory bounded whatever the body size, and the consumer can
-//! stop early. The wire bytes it holds itself are bounded: a gzip header
+//! body that arrives in pieces, as in a [`BodySink`](crate::sink::BodySink)
+//! or an agent that reads BODY frames itself: memory bounded whatever
+//! the body size, and the consumer can stop early. The wire bytes it holds itself are bounded: a gzip header
 //! or trailer part in a fixed 10-byte buffer (header fields are parsed
 //! as they arrive, not gathered), a `deflate` body's first byte, and,
 //! for a `deflate` body that starts like zlib, up to 64 KiB of input
