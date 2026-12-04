@@ -231,6 +231,14 @@
   instead of only under eviction pressure
 
 ### Fixed
+- A `Range` request on a response held by `xngin_response on` gets
+  `200` and the full body. A response nginx ranges itself (static
+  file, `proxy_force_ranges on`, cache) went out as a `206` header
+  followed by the whole held body, which split the response on a
+  keep-alive conn. An unsatisfiable `Range` on a held response now
+  gets the same `200` instead of `416`. On responses an
+  `xngin_response on` location does not hold, nginx honours `Range`
+  also when it is not the last request header (#34)
 - A subrequest (e.g. `mirror`) into an `xngin_response on` location
   no longer strips `Range`: it removed it from the header list the
   subrequest shares with the main request
