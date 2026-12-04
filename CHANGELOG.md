@@ -290,8 +290,11 @@
   the zone mutex to find an expired node, and every 64th store swept
   the whole queue; on a large zone each walk holds the mutex for
   milliseconds. Both now probe a 32-node window above the LRU tail.
-  The cache and ban zones also set `log_nomem` off, so a full zone no
-  longer logs a CRIT `ngx_slab_alloc() failed` for every store
+  A store also evicts at most 64 live entries: a verdict that needs a
+  free page in a zone full of small entries could flush most of the
+  zone first; it is now not cached instead. The cache and ban zones
+  also set `log_nomem` off, so a full zone no longer logs a CRIT
+  `ngx_slab_alloc() failed` for every store
 - A ban that a full ban store had no room for was lost without a
   trace. It is now counted in `xngin_status` (`control_dropped`, per
   group) and logged at `warn` at most once a second

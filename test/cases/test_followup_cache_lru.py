@@ -9,6 +9,7 @@ entry and the new one are both cache hits.
 """
 
 import os
+import random
 import re
 import time
 
@@ -126,3 +127,28 @@ def test_expired_entry_near_tail_reclaimed_before_live_one(stack):
     time.sleep(0.3)
     assert "no memory" not in s.error_log()
 
+
+def test_store_gives_up_after_64_evictions(stack):
+    """a node over half a page takes whole pages.  In a zone full of
+    small entries whose LRU order is unrelated to their page placement,
+    a page frees only once every entry on it is gone, which can take
+    most of the zone.  The store gives up after 64 evictions and the
+    verdict is not cached, instead of flushing the zone for it"""
+    rules = {"default": {"action": "allow", "cache_ttl": 60},
+             "rules": [_deny("BIG", 451, 60)]}
+    s = stack(agents_rules=[rules], timeout="1s",
+              main_extra=f"xngin_cache_zone vc:{MIN_ZONE // 1024}k;",
+              loc_extra="xngin_cache_key $http_x_key;").start()
+    keys = [f"k{i:03d}" for i in range(400)]
+    for k in keys:
+        assert s.request("/a", headers={"x-key": k})[0] == 200
+    full = s.status()["cache"]["entries"]
+    assert 100 < full < len(keys), full          # the zone is full
+    resident = keys[-full:]                      # FIFO so far
+    random.Random(7).shuffle(resident)
+    for k in resident:                           # LRU order != pages
+        assert _hit(s, k, 200), f"{k} was not resident"
+    assert not _hit(s, "BIG", 451)
+    left = s.status()["cache"]["entries"]
+    assert left >= full - 64, f"one store evicted {full - left} entries"
+    assert not _hit(s, "BIG", 451), "BIG was cached"

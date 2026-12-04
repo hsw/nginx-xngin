@@ -9,6 +9,7 @@
 #define XNAP_CACHE_TTL_MAX     86400
 #define XNAP_CACHE_TAG         0x786e6361  /* "xnca" */
 #define XNAP_CACHE_SCAN        32          /* expired-node probe window */
+#define XNAP_CACHE_EVICT_MAX   64          /* live evictions per store */
 
 
 /* node->data layout:
@@ -548,11 +549,21 @@ ngx_http_xngin_cache_store(ngx_http_request_t *r,
 
     n = ngx_slab_alloc_locked(shpool, size);
 
-    while (n == NULL && !ngx_queue_empty(&sh->queue)) {
+    for (i = 0; n == NULL && i < XNAP_CACHE_EVICT_MAX; i++) {
+
+        if (ngx_queue_empty(&sh->queue)) {
+            break;
+        }
+
         /*
          * the zone is full: expire_locked already freed the expired
          * nodes near the tail, so the live LRU tail goes.  One node per
-         * round, no walk of the zone under the mutex
+         * round, no walk of the zone under the mutex.  A node in a size
+         * class with no free slot needs a whole free page (or a run of
+         * them), and freeing a small node frees its page only once all
+         * its page-mates are gone: with LRU order unrelated to page
+         * placement that can take most of the zone.  Give up after
+         * XNAP_CACHE_EVICT_MAX rounds and don't cache this verdict
          */
         ngx_http_xngin_cache_node_free(sh, shpool,
             ngx_queue_data(ngx_queue_last(&sh->queue),
