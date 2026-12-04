@@ -111,7 +111,7 @@ fn naive_first(pats: &[String], hay: &[u8], icase: bool) -> Option<usize> {
 fn pm_first_is_leftmost_first_for_small_and_large_lists() {
     let small = "ab.err\nb.err\nerr\nAx\n".to_string();
     let large: String = (0..80).map(|i| format!("k{i}.err\n")).collect::<String>() + "b.err\nab\n";
-    // over the packed searcher's 128-pattern limit
+    // past 128 phrases, where the automaton's packed prefilter gives up
     let huge: String = (0..200).map(|i| format!("k{i}.err\n")).collect::<String>() + "b.err\nab\n";
     let mut x: u64 = 3;
     for icase in [false, true] {
@@ -589,35 +589,4 @@ fn load_needs_exactly_one_list() {
         missing.contains("/nonexistent/leak_watch/pm.txt"),
         "{missing}"
     );
-}
-
-/// cargo test --release --test leak_watch_phrases -- --ignored --nocapture
-#[test]
-#[ignore]
-fn microbench_lists() {
-    let mut page = Vec::new();
-    let mut x: u64 = 1;
-    while page.len() < 32 * 1024 {
-        x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
-        page.extend_from_slice(
-            ["lorem ", "ipsum ", "order ", "<b>x</b> ", "price 10.50 "][(x >> 60) as usize % 5]
-                .as_bytes(),
-        );
-    }
-    let list: String = (0..27).map(|i| format!("marker {i} phrase\n")).collect();
-    for (name, m) in [
-        ("pm 3", pm(false)),
-        ("pm 3 icase", pm(true)),
-        ("pm 27", Matcher::pm(&list, false).unwrap()),
-        ("re 3", Matcher::re(RE_LIST, false, RE_WINDOW).unwrap()),
-    ] {
-        let n = 20000;
-        let t = std::time::Instant::now();
-        let mut hits = 0;
-        for _ in 0..n {
-            hits += m.first(std::hint::black_box(&page)).is_some() as u32;
-        }
-        let us = t.elapsed().as_secs_f64() * 1e6 / n as f64;
-        eprintln!("{name}: {us:.2} us per 32 KiB ({hits} hits)");
-    }
 }

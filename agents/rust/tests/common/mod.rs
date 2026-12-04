@@ -1,4 +1,6 @@
-//! Content-Encoding fixtures shared by the leak_watch test crates.
+//! Fixtures shared by the leak_watch test crates that include the
+//! example's `phrases` and `watch` modules: Content-Encoding encoders,
+//! bodies, response NOTIFYs and a sink driver.
 
 use std::io::Write;
 
@@ -106,47 +108,16 @@ pub fn flushed_between(enc: &str, a: &[u8], b: &[u8]) -> (Vec<u8>, usize) {
 /// brotli flush, a zstd block end), then a block header of a reserved
 /// type: valid output first, then a hard failure.
 pub fn valid_then_corrupt(enc: &str, p: &[u8]) -> Vec<u8> {
-    let lvl = Compression::new(6);
-    let mut v = match enc {
-        "gzip" => {
-            let mut e = flate2::write::GzEncoder::new(Vec::new(), lvl);
-            e.write_all(p).unwrap();
-            e.flush().unwrap();
-            e.get_ref().clone()
-        }
-        "zlib" => {
-            let mut e = flate2::write::ZlibEncoder::new(Vec::new(), lvl);
-            e.write_all(p).unwrap();
-            e.flush().unwrap();
-            e.get_ref().clone()
-        }
-        "deflate" => {
-            let mut e = flate2::write::DeflateEncoder::new(Vec::new(), lvl);
-            e.write_all(p).unwrap();
-            e.flush().unwrap();
-            e.get_ref().clone()
-        }
-        "br" => {
-            let mut w = brotli::CompressorWriter::new(Vec::new(), 4096, 5, 22);
-            w.write_all(p).unwrap();
-            w.flush().unwrap();
-            w.get_ref().clone()
-        }
-        "zstd" => {
-            let mut e = zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap();
-            e.write_all(p).unwrap();
-            e.flush().unwrap();
-            e.get_ref().clone()
-        }
-        _ => unreachable!("{enc}"),
-    };
+    let (wire, cut) = flushed_between(enc, p, b"");
+    let mut v = wire[..cut].to_vec();
     v.extend_from_slice(match enc {
         // BFINAL 0, BTYPE 11
         "gzip" | "zlib" | "deflate" => &[0x06][..],
         // ISLAST 0, MNIBBLES 11 (metadata), reserved bit set
         "br" => &[0x0e],
         // block type 3 (reserved)
-        _ => &[0x06, 0x00, 0x00],
+        "zstd" => &[0x06, 0x00, 0x00],
+        _ => unreachable!("{enc}"),
     });
     v
 }
@@ -174,22 +145,34 @@ pub fn noise(n: usize) -> Vec<u8> {
         .collect()
 }
 
+/// `data` in pieces of `sizes` (cycled).
+pub fn chunk_cycle<'a>(data: &'a [u8], sizes: &[usize]) -> Vec<&'a [u8]> {
+    let mut v = Vec::new();
+    let (mut pos, mut i) = (0, 0);
+    while pos < data.len() {
+        let n = sizes[i % sizes.len()].min(data.len() - pos);
+        v.push(&data[pos..pos + n]);
+        pos += n;
+        i += 1;
+    }
+    v
+}
+
 // ---------- response NOTIFYs ----------
 
 use std::net::IpAddr;
+use std::sync::mpsc::{sync_channel, Receiver};
 
 use xngin_rs::{
-    enc_kv, enc_varint, NotifyView, Request, Value, FL_NOTIFY_ASYNC, FL_NOTIFY_HAS_BODY,
+    enc_kv, enc_varint, AgentHandler, Flow, NotifyView, Value, FL_NOTIFY_ASYNC, FL_NOTIFY_HAS_BODY,
 };
 
-/// Three bytes [`Notify::view`] turns into `ff fe fd` after encoding:
-/// put them in a STR value to make it invalid UTF-8, as the engine may
-/// send it (a STR is the client's bytes, unchecked).
-pub const NOT_UTF8: &str = "\x7f\x7f\x7f";
+use crate::phrases::Matcher;
+use crate::watch::Watch;
 
-/// An `http-response` NOTIFY of a tap, as the engine sends it; the same
-/// fields as a [`NotifyView`] (the sink path) or a [`Request`] (the
-/// `handle` path).
+/// An `http-response` NOTIFY of a tap, in the engine's shape:
+/// `content-type` is a top-level field (never in `headers`), the host is
+/// only in `req-headers`.
 #[derive(Clone)]
 pub struct Notify {
     pub status: u64,
@@ -204,10 +187,6 @@ pub struct Notify {
     /// each `content-encoding` entry in a `headers` field of its own (a
     /// repeated KVL field)
     pub ces_split: bool,
-    /// a `content-length` response header
-    pub cl_header: Option<usize>,
-    /// the engine's declared length: `body-len`
-    pub body_len: Option<u64>,
     /// `req-headers`, in order
     pub req_headers: Vec<(String, String)>,
     /// the frame's flags
@@ -225,8 +204,6 @@ impl Default for Notify {
             ct: Some("text/html".into()),
             ces: Vec::new(),
             ces_split: false,
-            cl_header: None,
-            body_len: None,
             req_headers: vec![("host".into(), "shop.example".into())],
             flags: FL_NOTIFY_ASYNC | FL_NOTIFY_HAS_BODY,
         }
@@ -243,7 +220,8 @@ impl Notify {
         n
     }
 
-    pub fn view(&self) -> NotifyView {
+    /// The encoded NOTIFY payload.
+    pub fn payload(&self) -> Vec<u8> {
         let mut p = Vec::new();
         enc_varint(&mut p, "http-response".len() as u64);
         p.extend_from_slice(b"http-response");
@@ -258,28 +236,21 @@ impl Notify {
             Some(IpAddr::V6(a)) => enc_kv(&mut p, "src-ip", &Value::Ipv6(a)),
             None => {}
         }
-        if let Some(ct) = &self.ct {
-            enc_kv(&mut p, "content-type", &Value::Str(ct.clone()));
-        }
-        if let Some(n) = self.cl_header {
-            enc_kv(&mut p, "content-length", &Value::Uint(n as u64));
-        }
-        let mut hdrs = Vec::new();
-        if let Some(ct) = &self.ct {
-            hdrs.push(("content-type".to_string(), Value::Str(ct.clone())));
-        }
-        if let Some(n) = self.cl_header {
-            hdrs.push(("content-length".into(), Value::Str(n.to_string())));
-        }
         let ce = |e: &String| ("content-encoding".to_string(), Value::Str(e.clone()));
         if self.ces_split {
-            enc_kv(&mut p, "headers", &Value::Kvl(hdrs));
+            enc_kv(&mut p, "headers", &Value::Kvl(Vec::new()));
             for e in &self.ces {
                 enc_kv(&mut p, "headers", &Value::Kvl(vec![ce(e)]));
             }
         } else {
-            hdrs.extend(self.ces.iter().map(ce));
-            enc_kv(&mut p, "headers", &Value::Kvl(hdrs));
+            enc_kv(
+                &mut p,
+                "headers",
+                &Value::Kvl(self.ces.iter().map(ce).collect()),
+            );
+        }
+        if let Some(ct) = &self.ct {
+            enc_kv(&mut p, "content-type", &Value::Str(ct.clone()));
         }
         let rh = self
             .req_headers
@@ -287,71 +258,77 @@ impl Notify {
             .map(|(k, v)| (k.clone(), Value::Str(v.clone())))
             .collect();
         enc_kv(&mut p, "req-headers", &Value::Kvl(rh));
-        if let Some(n) = self.body_len {
-            enc_kv(&mut p, "body-len", &Value::Uint(n));
-        }
-        let mark = NOT_UTF8.as_bytes();
-        let mut i = 0;
-        while i + mark.len() <= p.len() {
-            if &p[i..i + mark.len()] == mark {
-                p[i..i + mark.len()].copy_from_slice(b"\xff\xfe\xfd");
-                i += mark.len();
-            } else {
-                i += 1;
-            }
-        }
-        NotifyView::parse(&p, self.flags).unwrap()
+        p
     }
 
-    /// The same NOTIFY with its BODY frames, as `handle` gets it.
-    pub fn request(&self, body: &[u8], truncated: bool) -> Request {
-        let mut r = Request {
-            msg: "http-response".into(),
-            body: body.to_vec(),
-            async_mode: self.flags & FL_NOTIFY_ASYNC != 0,
-            body_truncated: truncated,
-            ..Default::default()
-        };
-        r.fields.insert("status".into(), Value::Uint(self.status));
-        r.fields
-            .insert("method".into(), Value::Str(self.method.clone()));
-        r.fields.insert("uri".into(), Value::Str(self.uri.clone()));
-        if let Some(id) = &self.request_id {
-            r.fields.insert("request-id".into(), Value::Str(id.clone()));
-        }
-        match self.src_ip {
-            Some(IpAddr::V4(a)) => {
-                r.fields.insert("src-ip".into(), Value::Ipv4(a));
-            }
-            Some(IpAddr::V6(a)) => {
-                r.fields.insert("src-ip".into(), Value::Ipv6(a));
-            }
-            None => {}
-        }
-        if let Some(ct) = &self.ct {
-            r.fields
-                .insert("content-type".into(), Value::Str(ct.clone()));
-            r.headers.insert("content-type".into(), vec![ct.clone()]);
-        }
-        if let Some(n) = self.cl_header {
-            r.fields
-                .insert("content-length".into(), Value::Uint(n as u64));
-            r.headers
-                .insert("content-length".into(), vec![n.to_string()]);
-        }
-        if !self.ces.is_empty() {
-            r.headers
-                .insert("content-encoding".into(), self.ces.clone());
-        }
-        if let Some(n) = self.body_len {
-            r.fields.insert("body-len".into(), Value::Uint(n));
-        }
-        let rh = self
-            .req_headers
-            .iter()
-            .map(|(k, v)| (k.clone(), Value::Str(v.clone())))
-            .collect();
-        r.fields.insert("req-headers".into(), Value::Kvl(rh));
-        r
+    pub fn view(&self) -> NotifyView {
+        NotifyView::parse(&self.payload(), self.flags).unwrap()
     }
+}
+
+/// A tap with one Content-Encoding header (none for `""`).
+pub fn view(ce: &str) -> NotifyView {
+    Notify::ce(ce).view()
+}
+
+// ---------- the sink ----------
+
+/// No suffix of one phrase is a prefix of another (ASCII case folded).
+pub const LIST: &str = "SQL syntax error\nTraceback (most recent call last)\nFatal error\n";
+
+/// [`LIST`] as `--pm-file`, `--pm-icase`.
+pub fn pm() -> Matcher {
+    Matcher::pm(LIST, true).unwrap()
+}
+
+/// A watch with `--max-decoded` `max_decoded` and an event queue of 64.
+pub fn watch_with(m: Matcher, max_decoded: usize) -> (Watch, Receiver<String>) {
+    let (tx, rx) = sync_channel(64);
+    (Watch::new(m, max_decoded, tx), rx)
+}
+
+/// [`pm`] at the default `--max-decoded` (64 KiB).
+pub fn pm_watch() -> (Watch, Receiver<String>) {
+    watch_with(pm(), 64 * 1024)
+}
+
+/// The next event: one line, valid JSON.
+pub fn event(rx: &Receiver<String>) -> serde_json::Value {
+    let line = rx.try_recv().expect("event");
+    assert!(
+        !line.contains('\n') && !line.contains('\r'),
+        "one line: {line:?}"
+    );
+    serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line:?}"))
+}
+
+/// Drive a sink like the SDK: BODY frames of `size`, then finish with the
+/// TRUNCATED flag unless it stopped. (frames fed, stopped)
+pub fn drive(
+    w: &Watch,
+    v: &NotifyView,
+    body: &[u8],
+    size: usize,
+    truncated: bool,
+) -> (usize, bool) {
+    drive_pieces(
+        w,
+        v,
+        &body.chunks(size.max(1)).collect::<Vec<_>>(),
+        truncated,
+    )
+}
+
+/// [`drive`] with the frames given.
+pub fn drive_pieces(w: &Watch, v: &NotifyView, pieces: &[&[u8]], truncated: bool) -> (usize, bool) {
+    let mut s = w.body_sink(v).expect("a sink for a response tap");
+    let mut n = 0;
+    for c in pieces {
+        n += 1;
+        if s.chunk(c) == Flow::Stop {
+            return (n, true);
+        }
+    }
+    s.finish(truncated);
+    (n, false)
 }

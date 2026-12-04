@@ -13,40 +13,12 @@ mod watch;
 
 use std::collections::BTreeSet;
 use std::net::IpAddr;
-use std::sync::mpsc::{sync_channel, Receiver};
+use std::sync::mpsc::sync_channel;
 
-use common::{encode, gz, header, page, Notify, NOT_UTF8};
+use common::{drive, encode, event, gz, header, page, pm_watch, watch_with, Notify, LIST};
 use phrases::{Matcher, RE_WINDOW};
 use watch::Watch;
-use xngin_rs::{
-    AgentHandler, Flow, NotifyView, Request, Value, FL_NOTIFY_ASYNC, FL_NOTIFY_HAS_BODY,
-};
-
-const LIST: &str = "SQL syntax error\nTraceback (most recent call last)\nFatal error\n";
-
-fn pm_icase() -> Matcher {
-    Matcher::pm(LIST, true).unwrap()
-}
-
-/// a watch with an event queue of `cap` lines
-fn watch(cap: usize) -> (Watch, Receiver<String>) {
-    watch_with(pm_icase(), cap, 64 * 1024)
-}
-
-fn watch_with(m: Matcher, cap: usize, max_decoded: usize) -> (Watch, Receiver<String>) {
-    let (tx, rx) = sync_channel(cap);
-    (Watch::new(m, max_decoded, tx), rx)
-}
-
-/// The next event: one line, valid JSON.
-fn event(rx: &Receiver<String>) -> serde_json::Value {
-    let line = rx.try_recv().expect("event");
-    assert!(
-        !line.contains('\n') && !line.contains('\r'),
-        "one line: {line:?}"
-    );
-    serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line:?}"))
-}
+use xngin_rs::{AgentHandler, NotifyView, Request};
 
 fn keys(e: &serde_json::Value) -> BTreeSet<String> {
     e.as_object().unwrap().keys().cloned().collect()
@@ -59,28 +31,21 @@ fn page_with(phrase: &[u8]) -> Vec<u8> {
     p
 }
 
-/// Run a tap through the sink path in BODY frames of `size`, as the
-/// SDK does. Returns whether the sink stopped.
-fn sink(w: &Watch, n: &Notify, body: &[u8], size: usize, truncated: bool) -> bool {
-    let mut s = w.body_sink(&n.view()).expect("a sink for a response tap");
-    for c in body.chunks(size) {
-        if s.chunk(c) == Flow::Stop {
-            return true;
-        }
-    }
-    s.finish(truncated);
-    false
+/// Run a tap through its sink in BODY frames of `size`; whether the sink
+/// stopped.
+fn sink(w: &Watch, n: &Notify, body: &[u8], size: usize) -> bool {
+    drive(w, &n.view(), body, size, false).1
 }
 
 const CODINGS: [&str; 6] = ["", "gzip", "zlib", "deflate", "br", "zstd"];
 
 #[test]
 fn hit_on_identity_and_each_coding() {
-    let (w, rx) = watch(16);
+    let (w, rx) = pm_watch();
     let p = page_with(b"You have an error in your SQL syntax error near '1'");
     for enc in CODINGS {
         let n = Notify::ce(header(enc));
-        assert!(sink(&w, &n, &encode(enc, &p), 1000, false), "{enc}");
+        assert!(sink(&w, &n, &encode(enc, &p), 1000), "{enc}");
         let e = event(&rx);
         assert_eq!(e["kind"], "pm", "{enc}");
         assert_eq!(e["matched"], "SQL syntax error", "{enc}");
@@ -133,8 +98,8 @@ fn event_has_the_documented_fields_only() {
     n.req_headers
         .push(("x-request-id".into(), "req-7f3a".into()));
     let body = gz(&page_with(b"Fatal error"));
-    let (w, rx) = watch(16);
-    assert!(sink(&w, &n, &body, 1000, false));
+    let (w, rx) = pm_watch();
+    assert!(sink(&w, &n, &body, 1000));
     let e = event(&rx);
     assert_eq!(keys(&e), all);
     assert_eq!(e["client_ip"], "192.0.2.7");
@@ -156,8 +121,8 @@ fn client_ip_from_src_ip() {
             src_ip: ip.map(|s| s.parse::<IpAddr>().unwrap()),
             ..Notify::default()
         };
-        let (w, rx) = watch(16);
-        assert!(sink(&w, &n, &body, 999, false));
+        let (w, rx) = pm_watch();
+        assert!(sink(&w, &n, &body, 999));
         let e = event(&rx);
         match want {
             Some(ip) => assert_eq!(e["client_ip"], ip),
@@ -187,8 +152,8 @@ fn x_request_id_from_req_headers() {
         let mut n = Notify::default();
         n.req_headers
             .extend(hdrs.iter().map(|(k, v)| (k.to_string(), v.to_string())));
-        let (w, rx) = watch(16);
-        assert!(sink(&w, &n, &body, 4096, false));
+        let (w, rx) = pm_watch();
+        assert!(sink(&w, &n, &body, 4096));
         let e = event(&rx);
         match want {
             Some(id) => assert_eq!(e["x_request_id"], id, "{hdrs:?}"),
@@ -210,8 +175,8 @@ fn event_fields_from_client_bytes_are_json_escaped() {
         ],
         ..Notify::default()
     };
-    let (w, rx) = watch(16);
-    assert!(sink(&w, &n, &body, 4096, false));
+    let (w, rx) = pm_watch();
+    assert!(sink(&w, &n, &body, 4096));
     let e = event(&rx);
     assert_eq!(e["uri"], n.uri.as_str());
     assert_eq!(e["ct"], "text/html; v=\"1\"\r\n");
@@ -228,8 +193,8 @@ fn event_line_has_no_raw_line_separators() {
         uri: "/p?a=\u{85}b\u{2028}c\u{2029}d".into(),
         ..Notify::default()
     };
-    let (w, rx) = watch(16);
-    assert!(sink(&w, &n, &page_with(b"Fatal error"), 4096, false));
+    let (w, rx) = pm_watch();
+    assert!(sink(&w, &n, &page_with(b"Fatal error"), 4096));
     let line = rx.try_recv().expect("event");
     assert!(
         !line.contains(['\u{85}', '\u{2028}', '\u{2029}']),
@@ -241,19 +206,27 @@ fn event_line_has_no_raw_line_separators() {
 
 #[test]
 fn event_fields_that_are_not_utf8_are_replaced() {
-    // a STR from the engine is the client's bytes: possibly not UTF-8
-    let body = page_with(b"SQL syntax error");
+    // a STR from the engine is the client's bytes, possibly not UTF-8:
+    // encode with a marker, then turn the marker into ff fe fd
+    const MARK: &str = "\x7f\x7f\x7f";
     let n = Notify {
-        uri: format!("/p?q={NOT_UTF8}\""),
-        ct: Some(format!("text/html; x={NOT_UTF8}")),
+        uri: format!("/p?q={MARK}\""),
+        ct: Some(format!("text/html; x={MARK}")),
         req_headers: vec![
-            ("host".into(), format!("shop{NOT_UTF8}.example")),
-            ("x-request-id".into(), format!("id-{NOT_UTF8}\n")),
+            ("host".into(), format!("shop{MARK}.example")),
+            ("x-request-id".into(), format!("id-{MARK}\n")),
         ],
         ..Notify::default()
     };
-    let (w, rx) = watch(16);
-    assert!(sink(&w, &n, &body, 4096, false));
+    let mut p = n.payload();
+    let mut i = 0;
+    while let Some(at) = p[i..].windows(3).position(|w| w == MARK.as_bytes()) {
+        p[i + at..i + at + 3].copy_from_slice(b"\xff\xfe\xfd");
+        i += at + 3;
+    }
+    let v = NotifyView::parse(&p, n.flags).unwrap();
+    let (w, rx) = pm_watch();
+    assert!(drive(&w, &v, &page_with(b"SQL syntax error"), 4096, false).1);
     let e = event(&rx);
     for (k, keep) in [
         ("uri", "/p?q="),
@@ -272,14 +245,14 @@ fn event_fields_that_are_not_utf8_are_replaced() {
 #[test]
 fn matched_is_the_listed_phrase_never_body_bytes() {
     let body = page_with(b"sql SYNTAX Error");
-    let (w, rx) = watch(16);
-    assert!(sink(&w, &Notify::default(), &body, 1000, false));
+    let (w, rx) = pm_watch();
+    assert!(sink(&w, &Notify::default(), &body, 1000));
     let e = event(&rx);
     assert_eq!(e["kind"], "pm");
     assert_eq!(e["matched"], "SQL syntax error");
     // exact case by default: no hit at all
-    let (w, rx) = watch_with(Matcher::pm(LIST, false).unwrap(), 16, 64 * 1024);
-    assert!(!sink(&w, &Notify::default(), &body, 1000, false));
+    let (w, rx) = watch_with(Matcher::pm(LIST, false).unwrap(), 64 * 1024);
+    assert!(!sink(&w, &Notify::default(), &body, 1000));
     assert!(rx.try_recv().is_err());
     assert_eq!(w.counters().hits, 0);
 }
@@ -287,16 +260,16 @@ fn matched_is_the_listed_phrase_never_body_bytes() {
 #[test]
 fn re_event_reports_the_regex_source() {
     let re = Matcher::re("ORA-\\d{5}\n(?i)fatal error\n", false, RE_WINDOW).unwrap();
-    let (w, rx) = watch_with(re, 16, 64 * 1024);
+    let (w, rx) = watch_with(re, 64 * 1024);
     let n = Notify::ce("br");
     let body = encode("br", &page_with(b"java.sql.SQLException: ORA-00933"));
-    assert!(sink(&w, &n, &body, 1000, false));
+    assert!(sink(&w, &n, &body, 1000));
     let e = event(&rx);
     assert_eq!(e["kind"], "re");
     assert_eq!(e["matched"], "ORA-\\d{5}");
     assert_eq!(e["encoding"], "br");
     let n = Notify::default();
-    assert!(sink(&w, &n, &page_with(b"PHP FATAL ERROR: x"), 100, false));
+    assert!(sink(&w, &n, &page_with(b"PHP FATAL ERROR: x"), 100));
     let e = event(&rx);
     assert_eq!(
         (e["kind"].as_str(), e["matched"].as_str()),
@@ -306,83 +279,43 @@ fn re_event_reports_the_regex_source() {
 
 #[test]
 fn unsupported_encoding_counted() {
-    let (w, rx) = watch(16);
-    assert!(sink(
-        &w,
-        &Notify::ce("compress"),
-        b"SQL syntax error",
-        1000,
-        false
-    ));
+    let (w, rx) = pm_watch();
+    assert!(sink(&w, &Notify::ce("compress"), b"SQL syntax error", 1000));
     assert!(rx.try_recv().is_err());
     let c = w.counters();
     assert_eq!((c.unsupported, c.responses), (1, 1));
 }
 
 #[tokio::test]
-async fn bodyless_tap_is_allowed() {
-    // a tap without a body is never offered a sink: the SDK calls handle
-    let (w, rx) = watch(16);
-    let n = Notify {
-        flags: FL_NOTIFY_ASYNC,
-        ..Notify::default()
-    };
-    let v = w.handle(&n.request(b"", false)).await;
-    assert_eq!(v.action, "allow");
-    assert!(rx.try_recv().is_err());
-    let c = w.counters();
-    assert_eq!(
-        (c.responses, c.hits, c.unsupported, c.decode_error),
-        (0, 0, 0, 0)
-    );
-}
-
-#[tokio::test]
-async fn held_response_is_allowed_unscanned() {
-    // hold mode (no ASYNC): the SDK buffers the body for `handle`, which
-    // answers allow at once; only a tap's sink scans
-    let (w, rx) = watch(16);
-    let body = page_with(b"SQL syntax error");
-    for enc in ["", "gzip"] {
-        let n = Notify {
-            flags: FL_NOTIFY_HAS_BODY,
-            ..Notify::ce(enc)
+async fn handle_allows_without_scanning() {
+    // everything without a sink reaches handle, which never scans: a tap
+    // without a body (never offered a sink), a held response (hold mode:
+    // the SDK buffers it for handle) and a request
+    let (w, rx) = pm_watch();
+    for (msg, async_mode) in [
+        ("http-response", true),
+        ("http-response", false),
+        ("http-request", true),
+    ] {
+        let r = Request {
+            msg: msg.into(),
+            body: b"SQL syntax error; Fatal error".to_vec(),
+            async_mode,
+            ..Default::default()
         };
-        let r = n.request(&encode(enc, &body), false);
-        assert!(!r.async_mode);
-        assert_eq!(w.handle(&r).await.action, "allow", "{enc:?}");
+        assert_eq!(w.handle(&r).await.action, "allow", "{msg} {async_mode}");
     }
     assert!(rx.try_recv().is_err());
     let c = w.counters();
     assert_eq!((c.responses, c.hits, c.truncated), (0, 0, 0));
 }
 
-#[tokio::test]
-async fn requests_are_allowed_and_never_scanned() {
-    let (w, rx) = watch(16);
-    let mut r = Request {
-        msg: "http-request".into(),
-        body: b"q=SQL syntax error&Fatal error".to_vec(),
-        async_mode: true,
-        ..Default::default()
-    };
-    r.fields.insert("uri".into(), Value::Str("/upload".into()));
-    r.fields.insert("method".into(), Value::Str("POST".into()));
-    r.headers.insert(
-        "content-type".into(),
-        vec!["application/x-www-form-urlencoded".into()],
-    );
-    assert_eq!(w.handle(&r).await.action, "allow");
-    assert!(rx.try_recv().is_err());
-    let c = w.counters();
-    assert_eq!((c.responses, c.hits), (0, 0));
-}
-
 #[test]
 fn full_event_queue_drops_and_counts() {
-    let (w, _rx) = watch(1);
+    let (tx, _rx) = sync_channel(1);
+    let w = Watch::new(common::pm(), 64 * 1024, tx);
     for _ in 0..3 {
-        assert!(sink(&w, &Notify::default(), b"Fatal error", 1000, false));
+        assert!(sink(&w, &Notify::default(), b"Fatal error", 1000));
     }
     let c = w.counters();
     assert_eq!((c.hits, c.events_dropped), (3, 2));
@@ -390,36 +323,26 @@ fn full_event_queue_drops_and_counts() {
 
 #[test]
 fn host_from_req_headers_is_case_insensitive() {
-    let (w, rx) = watch(16);
+    let (w, rx) = pm_watch();
     let mut n = Notify {
         req_headers: vec![("Host".into(), "www.example.com".into())],
         ..Notify::default()
     };
-    assert!(sink(&w, &n, b"Fatal error", 1000, false));
+    assert!(sink(&w, &n, b"Fatal error", 1000));
     assert_eq!(event(&rx)["host"], "www.example.com");
     // no host at all: an empty field
     n.req_headers.clear();
-    assert!(sink(&w, &n, b"Fatal error", 1000, false));
+    assert!(sink(&w, &n, b"Fatal error", 1000));
     assert_eq!(event(&rx)["host"], "");
 }
 
-/// One tap through the sink path, in BODY frames of `frame` bytes.
-fn tap(w: &Watch, view: &NotifyView, body: &[u8], frame: usize) {
-    let mut s = w.body_sink(view).expect("a sink for a response tap");
-    for c in body.chunks(frame) {
-        if s.chunk(c) == Flow::Stop {
-            return;
-        }
-    }
-    s.finish(false);
-}
-
 /// CPU per tap of a 32 KiB response through the whole sink path
-/// (decode, scan, event), on the calling thread, for the default list
-/// kind (`--pm-file`, exact case). No nginx, no socket, no NOTIFY
-/// parsing: the cost a sink adds to its connection's read loop.
+/// (decode, scan, event), on the calling thread, for a `--pm-file` list
+/// (exact case). No nginx, no socket, no NOTIFY parsing: the cost a sink
+/// adds to its connection's read loop. With the README's build flags:
 ///
-/// cargo test --release --test leak_watch_handler -- --ignored --nocapture --exact cost_per_tap
+/// RUSTFLAGS="-C target-cpu=x86-64-v3 -C llvm-args=-x86-branches-within-32B-boundaries" \
+///     cargo test --release --test leak_watch_handler -- --ignored --nocapture --exact cost_per_tap
 #[test]
 #[ignore]
 fn cost_per_tap() {
@@ -448,12 +371,13 @@ fn cost_per_tap() {
         ("plain-hit", "", &hit),
     ];
     for (name, enc, p) in cases {
-        let (w, rx) = watch_with(Matcher::pm(LIST, false).unwrap(), 1, 64 * 1024);
+        let (tx, rx) = sync_channel(1);
+        let w = Watch::new(Matcher::pm(LIST, false).unwrap(), 64 * 1024, tx);
         let view = Notify::ce(header(enc)).view();
         let body = encode(enc, p);
         let run = |n: u64| {
             for _ in 0..n {
-                tap(&w, &view, std::hint::black_box(&body), FRAME);
+                drive(&w, &view, std::hint::black_box(&body), FRAME, false);
                 while rx.try_recv().is_ok() {}
             }
         };

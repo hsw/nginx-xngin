@@ -35,53 +35,78 @@ use xngin_rs::{AgentHandler, BodySink, Flow, NotifyView, Request, ValueRef, Verd
 
 use crate::phrases::{Matcher, Scan};
 
-/// Declares the counters once: the live atomics and the [`Counters`]
-/// snapshot, printed as `name=value` pairs.
-macro_rules! counters {
-    ($($name:ident),* $(,)?) => {
-        #[derive(Default)]
-        struct Atomics {
-            $($name: AtomicU64,)*
-        }
-
-        /// A snapshot of the counters.
-        #[derive(Debug, Default, Clone, Copy)]
-        pub struct Counters {
-            $(pub $name: u64,)*
-        }
-
-        impl Atomics {
-            fn snapshot(&self) -> Counters {
-                Counters { $($name: self.$name.load(Relaxed),)* }
-            }
-        }
-
-        impl fmt::Display for Counters {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                let pairs = [$((stringify!($name), self.$name)),*];
-                for (i, (k, v)) in pairs.iter().enumerate() {
-                    let sep = if i > 0 { " " } else { "" };
-                    write!(f, "{sep}{k}={v}")?;
-                }
-                Ok(())
-            }
-        }
-    };
+/// A snapshot of the counters (see the README's Stats).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Counters {
+    /// taps that got a sink and ended: last frame, hit, cap, decode end
+    /// or unsupported coding (not an aborted tap)
+    pub responses: u64,
+    /// of those, bodies not scanned whole: the engine cut the tap, or
+    /// decoded output went past --max-decoded
+    pub truncated: u64,
+    pub decode_partial: u64,
+    pub decode_error: u64,
+    pub unsupported: u64,
+    pub no_encoding: u64,
+    pub sniffed: u64,
+    pub hits: u64,
+    pub events_dropped: u64,
 }
 
-// responses: taps scanned; truncated: the engine cut the tap or the
-// scan stopped at --max-decoded
-counters!(
-    responses,
-    truncated,
-    decode_partial,
-    decode_error,
-    unsupported,
-    no_encoding,
-    sniffed,
-    hits,
-    events_dropped,
-);
+impl fmt::Display for Counters {
+    /// `name=value` pairs, for the stats line.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "responses={} truncated={} decode_partial={} decode_error={} unsupported={} \
+             no_encoding={} sniffed={} hits={} events_dropped={}",
+            self.responses,
+            self.truncated,
+            self.decode_partial,
+            self.decode_error,
+            self.unsupported,
+            self.no_encoding,
+            self.sniffed,
+            self.hits,
+            self.events_dropped
+        )
+    }
+}
+
+/// The live counters, one atomic per [`Counters`] field.
+#[derive(Default)]
+struct Atomics {
+    responses: AtomicU64,
+    truncated: AtomicU64,
+    decode_partial: AtomicU64,
+    decode_error: AtomicU64,
+    unsupported: AtomicU64,
+    no_encoding: AtomicU64,
+    sniffed: AtomicU64,
+    hits: AtomicU64,
+    events_dropped: AtomicU64,
+}
+
+/// Add one.
+fn inc(c: &AtomicU64) {
+    c.fetch_add(1, Relaxed);
+}
+
+impl Atomics {
+    fn snapshot(&self) -> Counters {
+        Counters {
+            responses: self.responses.load(Relaxed),
+            truncated: self.truncated.load(Relaxed),
+            decode_partial: self.decode_partial.load(Relaxed),
+            decode_error: self.decode_error.load(Relaxed),
+            unsupported: self.unsupported.load(Relaxed),
+            no_encoding: self.no_encoding.load(Relaxed),
+            sniffed: self.sniffed.load(Relaxed),
+            hits: self.hits.load(Relaxed),
+            events_dropped: self.events_dropped.load(Relaxed),
+        }
+    }
+}
 
 struct Inner {
     m: Matcher,
@@ -110,21 +135,6 @@ impl Watch {
     pub fn counters(&self) -> Counters {
         self.0.c.snapshot()
     }
-}
-
-/// Every Content-Encoding value joined with ",": a repeated header is
-/// one list (RFC 9110 5.3), which the decoder refuses.
-fn join_encodings<'a>(mut vals: impl Iterator<Item = &'a [u8]>) -> Cow<'a, str> {
-    let Some(first) = vals.next() else {
-        return Cow::Borrowed("");
-    };
-    let mut ce = String::from_utf8_lossy(first);
-    for v in vals {
-        let s = ce.to_mut();
-        s.push(',');
-        s.push_str(&String::from_utf8_lossy(v));
-    }
-    ce
 }
 
 const MAGIC: [(&[u8], &str); 2] = [
@@ -206,18 +216,17 @@ impl Cursor {
 struct Sink {
     w: Watch,
     view: NotifyView,
+    /// the event's `encoding`: Content-Encoding as sent (repeated values
+    /// joined with ","), or the sniffed coding
+    encoding: String,
     /// None: unsupported Content-Encoding
     dec: Option<StreamDecoder>,
-    /// no Content-Encoding header: sniff the first bytes
-    sniff_pending: bool,
-    /// first bytes held while they are a magic prefix (split frames)
-    head: [u8; SNIFF_LEN - 1],
-    head_len: usize,
-    /// the coding found by sniffing
-    sniffed: Option<&'static str>,
+    /// no Content-Encoding: sniffing the first bytes, which are held
+    /// here while they are a magic prefix (split frames)
+    sniffing: Option<Vec<u8>>,
     cur: Cursor,
-    /// raw (still coded) body bytes received
-    raw: usize,
+    /// a body byte arrived
+    got_body: bool,
 }
 
 /// A decoder for `ce`, None if unsupported.
@@ -239,53 +248,42 @@ fn decoder(ce: &str, max_decoded: usize) -> Option<StreamDecoder> {
 }
 
 impl Sink {
-    /// Count the response once it is over; `truncated`: the engine cut
-    /// the tap or the scan stopped at the cap. `None`: unsupported.
-    fn account(&self, truncated: bool, outcome: Option<Outcome>) {
+    /// The tap is over: count it and write the event of a hit. `flag`:
+    /// the engine cut the tap (BODY `LAST|TRUNCATED`).
+    fn end(&self, flag: bool, o: Outcome) {
         let c = &self.w.0.c;
-        c.responses.fetch_add(1, Relaxed);
+        let truncated = flag || self.cur.cut || o == Outcome::Capped;
+        inc(&c.responses);
         if truncated {
-            c.truncated.fetch_add(1, Relaxed);
+            inc(&c.truncated);
         }
-        match outcome {
-            Some(Outcome::Ok | Outcome::Capped) => {}
+        match o {
             // a cut tap ends a coded stream mid-way: truncated, not partial
-            Some(Outcome::Partial) if !truncated => {
-                c.decode_partial.fetch_add(1, Relaxed);
-            }
-            Some(Outcome::Partial) => {}
-            Some(Outcome::Error) => {
-                c.decode_error.fetch_add(1, Relaxed);
-            }
-            None => {
-                c.unsupported.fetch_add(1, Relaxed);
-            }
+            Outcome::Partial if !flag => inc(&c.decode_partial),
+            Outcome::Error => inc(&c.decode_error),
+            _ => {}
+        }
+        if let Some(i) = self.cur.hit {
+            self.emit(i, truncated);
         }
     }
 
     /// Write the event of a hit on pattern `i`.
     fn emit(&self, i: usize, truncated: bool) {
         let w = &self.w.0;
-        w.c.hits.fetch_add(1, Relaxed);
+        inc(&w.c.hits);
         let v = &self.view;
-        let host = v
-            .get_bytes("host")
-            .or_else(|| v.kvl_bytes("req-headers", "host"));
-        let encoding = match self.sniffed {
-            Some(e) => Cow::Borrowed(e),
-            None => join_encodings(v.header_values("content-encoding")),
-        };
         let mut ev = json!({
             "ts": now(),
             "kind": w.m.kind(),
             "matched": w.m.patterns()[i],
-            "host": lossy(host),
+            "host": lossy(v.kvl_bytes("req-headers", "host")),
             "method": lossy(v.get_bytes("method")),
             "uri": lossy(v.get_bytes("uri")),
             "status": v.get("status").and_then(|s| s.as_i64()).unwrap_or(0),
             "request_id": lossy(v.get_bytes("request-id")),
-            "ct": lossy(v.get_bytes("content-type").or_else(|| v.header("content-type"))),
-            "encoding": encoding,
+            "ct": lossy(v.get_bytes("content-type")),
+            "encoding": self.encoding,
             "truncated": truncated,
         });
         // the client's own ID, first value; absent when the header was
@@ -300,108 +298,86 @@ impl Sink {
         }
         // full or closed: the event is dropped, never waited for
         if w.events.try_send(json_line(&ev)).is_err() {
-            w.c.events_dropped.fetch_add(1, Relaxed);
+            inc(&w.c.events_dropped);
         }
     }
 
     /// Sniff the first bytes, holding them while they are a magic
     /// prefix; then feed the held bytes and `data`.
-    fn sniff_chunk(&mut self, data: &[u8]) -> Flow {
-        let n = self.head_len;
-        let take = data.len().min(SNIFF_LEN - n);
-        let mut probe = [0u8; SNIFF_LEN];
-        probe[..n].copy_from_slice(&self.head[..n]);
-        probe[n..n + take].copy_from_slice(&data[..take]);
-        match sniff(&probe[..n + take]) {
+    fn sniff(&mut self, mut held: Vec<u8>, data: &[u8]) -> Flow {
+        let n = held.len();
+        held.extend_from_slice(&data[..data.len().min(SNIFF_LEN - n)]);
+        match sniff(&held) {
+            // all of `data` is held: no magic is longer than SNIFF_LEN
             Sniff::NeedMore => {
-                // n + data.len() < SNIFF_LEN here
-                self.head[n..n + data.len()].copy_from_slice(data);
-                self.head_len += data.len();
+                self.sniffing = Some(held);
                 return Flow::Continue;
             }
             Sniff::Is(e) => {
                 self.dec = decoder(e, self.w.0.max_decoded);
-                self.sniffed = Some(e);
-                self.w.0.c.sniffed.fetch_add(1, Relaxed);
+                self.encoding = e.into();
+                inc(&self.w.0.c.sniffed);
             }
             Sniff::Not => {}
         }
-        if self.unhold() == Flow::Stop {
-            return Flow::Stop;
-        }
-        self.feed(data)
+        held.truncate(n);
+        self.feed(&[&held, data])
     }
 
-    /// End sniffing: feed the held first bytes.
-    fn unhold(&mut self) -> Flow {
-        self.sniff_pending = false;
-        let (head, n) = (self.head, self.head_len);
-        self.head_len = 0;
-        if n == 0 {
-            return Flow::Continue;
-        }
-        self.feed(&head[..n])
-    }
-
-    /// Decode and scan one raw piece.
-    fn feed(&mut self, data: &[u8]) -> Flow {
+    /// Decode and scan raw pieces, in order.
+    fn feed(&mut self, pieces: &[&[u8]]) -> Flow {
         let Some(dec) = &mut self.dec else {
-            self.account(false, None);
+            let c = &self.w.0.c;
+            inc(&c.responses);
+            inc(&c.unsupported);
             return Flow::Stop;
         };
         let (m, max) = (&self.w.0.m, self.w.0.max_decoded);
         let cur = &mut self.cur;
-        let p = dec.push(data, &mut |b: &[u8], at: usize| cur.take(m, max, &b[at..]));
-        match p {
-            Progress::More => Flow::Continue,
-            // a hit or the cap
-            Progress::Stopped => {
-                let cut = self.cur.cut;
-                self.account(cut, Some(Outcome::Ok));
-                if let Some(i) = self.cur.hit {
-                    self.emit(i, cut);
-                }
-                Flow::Stop
-            }
-            Progress::Done(o) => {
-                self.account(o == Outcome::Capped, Some(o));
-                Flow::Stop
+        let mut p = Progress::More;
+        for d in pieces.iter().filter(|d| !d.is_empty()) {
+            p = dec.push(d, &mut |b: &[u8], at: usize| cur.take(m, max, &b[at..]));
+            if p != Progress::More {
+                break;
             }
         }
+        match p {
+            Progress::More => return Flow::Continue,
+            // a hit or the cap: the decode itself went well
+            Progress::Stopped => self.end(false, Outcome::Ok),
+            Progress::Done(o) => self.end(false, o),
+        }
+        Flow::Stop
     }
 }
 
 impl BodySink for Sink {
     fn chunk(&mut self, data: &[u8]) -> Flow {
-        self.raw += data.len();
-        if self.sniff_pending {
-            return self.sniff_chunk(data);
+        self.got_body |= !data.is_empty();
+        match self.sniffing.take() {
+            Some(held) => self.sniff(held, data),
+            None => self.feed(&[data]),
         }
-        self.feed(data)
     }
 
     fn finish(mut self: Box<Self>, truncated: bool) {
-        if self.raw == 0 {
+        if !self.got_body {
             // empty body: nothing to decode
-            self.account(truncated, Some(Outcome::Ok));
+            self.end(truncated, Outcome::Ok);
             return;
         }
         // the body ended inside a magic prefix: identity
-        if self.sniff_pending && self.unhold() == Flow::Stop {
-            return;
+        if let Some(held) = self.sniffing.take() {
+            if self.feed(&[&held]) == Flow::Stop {
+                return;
+            }
         }
-        let Some(dec) = &mut self.dec else {
-            self.account(truncated, None);
-            return;
-        };
+        // an unsupported coding stopped at its first byte
+        let Some(dec) = &mut self.dec else { return };
         let (m, max) = (&self.w.0.m, self.w.0.max_decoded);
         let cur = &mut self.cur;
         let o = dec.finish(&mut |b: &[u8], at: usize| cur.take(m, max, &b[at..]));
-        let truncated = truncated || o == Outcome::Capped || self.cur.cut;
-        self.account(truncated, Some(o));
-        if let Some(i) = self.cur.hit {
-            self.emit(i, truncated);
-        }
+        self.end(truncated, o);
     }
 }
 
@@ -411,25 +387,29 @@ impl AgentHandler for Watch {
         if view.msg() != "http-response" {
             return None;
         }
-        let ce = join_encodings(view.header_values("content-encoding"));
-        if ce.is_empty() {
-            self.0.c.no_encoding.fetch_add(1, Relaxed);
+        // a repeated header is one list (RFC 9110 5.3), which the
+        // decoder refuses
+        let encoding = view
+            .header_values("content-encoding")
+            .map(String::from_utf8_lossy)
+            .collect::<Vec<_>>()
+            .join(",");
+        if encoding.is_empty() {
+            inc(&self.0.c.no_encoding);
         }
         Some(Box::new(Sink {
             w: self.clone(),
             view: view.clone(),
-            dec: decoder(&ce, self.0.max_decoded),
-            sniff_pending: ce.is_empty(),
-            head: [0; SNIFF_LEN - 1],
-            head_len: 0,
-            sniffed: None,
+            dec: decoder(&encoding, self.0.max_decoded),
+            sniffing: encoding.is_empty().then(Vec::new),
+            encoding,
             cur: Cursor {
                 scan: self.0.m.stream(),
                 seen: 0,
                 cut: false,
                 hit: None,
             },
-            raw: 0,
+            got_body: false,
         }))
     }
 

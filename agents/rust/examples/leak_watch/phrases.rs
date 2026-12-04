@@ -13,9 +13,7 @@
 //! what it was fed, so a phrase split across pieces is still found; a
 //! regex match only when it fits the `--re-window` (see [`Scan::feed`]).
 
-use std::cell::RefCell;
-
-use aho_corasick::{packed, AhoCorasick, AhoCorasickBuilder, MatchKind};
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use regex::bytes::{RegexBuilder, RegexSet, RegexSetBuilder};
 
 /// Default `--re-window`: bytes before a new piece that a regex match
@@ -43,13 +41,9 @@ impl Default for ListOpts {
 enum Engine {
     Pm {
         ac: AhoCorasick,
-        /// packed (SIMD Teddy) searcher when the list allows it (up to
-        /// 128 phrases): for small lists the automaton otherwise falls
-        /// back to a start-byte prefilter, slow when those bytes are
-        /// common
-        teddy: Option<packed::Searcher>,
-        /// phrases and windows are ASCII-lowercased: the automaton's
-        /// own case-insensitive mode would give up the packed searcher
+        /// phrases and windows are ASCII-lowercased, and the automaton
+        /// is case-sensitive: its own case-insensitive mode would give up
+        /// its fastest (packed SIMD) prefilter
         icase: bool,
         max_len: usize,
     },
@@ -75,11 +69,6 @@ fn lines(text: &str) -> Vec<(usize, &str)> {
         .collect()
 }
 
-thread_local! {
-    /// The window a [`Scan::feed`] searches: tail + new piece.
-    static SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
-}
-
 impl Matcher {
     /// A `--pm-file` list; `icase`: `--pm-icase`.
     pub fn pm(text: &str, icase: bool) -> Result<Matcher, String> {
@@ -96,19 +85,9 @@ impl Matcher {
             .match_kind(MatchKind::LeftmostFirst)
             .build(&keys)
             .map_err(|e| e.to_string())?;
-        let teddy = packed::Config::new()
-            .match_kind(packed::MatchKind::LeftmostFirst)
-            .builder()
-            .extend(&keys)
-            .build();
-        let max_len = keys.iter().map(String::len).max().unwrap_or(1);
+        let max_len = keys.iter().map(String::len).max().expect("a phrase");
         Ok(Matcher {
-            engine: Engine::Pm {
-                ac,
-                teddy,
-                icase,
-                max_len,
-            },
+            engine: Engine::Pm { ac, icase, max_len },
             pats,
         })
     }
@@ -164,13 +143,7 @@ impl Matcher {
     /// `--pm-icase`); `win[..from]` is look-behind context for regexes.
     fn find(&self, win: &[u8], from: usize) -> Option<usize> {
         match &self.engine {
-            Engine::Pm { ac, teddy, .. } => {
-                let m = match teddy {
-                    Some(t) => t.find(&win[from..]),
-                    None => ac.find(&win[from..]),
-                };
-                m.map(|m| m.pattern().as_usize())
-            }
+            Engine::Pm { ac, .. } => ac.find(&win[from..]).map(|m| m.pattern().as_usize()),
             Engine::Re { set, .. } => set.matches_at(win, from).iter().next(),
         }
     }
@@ -189,7 +162,7 @@ impl Matcher {
     /// Start a scan of one body.
     pub fn stream(&self) -> Scan {
         Scan {
-            tail: Vec::new(),
+            win: Vec::new(),
             ctx: 0,
         }
     }
@@ -197,9 +170,12 @@ impl Matcher {
 
 /// One body's scan, fed piece by piece.
 pub struct Scan {
-    /// the last bytes fed (ASCII-lowercased for `--pm-icase`)
-    tail: Vec<u8>,
-    /// `tail[..ctx]` is look-behind context only: it lies before the
+    /// the tail of what was fed, then the new piece: the bytes searched
+    /// (ASCII-lowercased for `--pm-icase`). Between pieces only the tail
+    /// stays; the buffer is reused, so a piece costs no allocation once
+    /// it has grown to the largest one.
+    win: Vec<u8>,
+    /// `win[..ctx]` is look-behind context only: it lies before the
     /// regex window, so no match may start there
     ctx: usize,
 }
@@ -220,39 +196,30 @@ impl Scan {
     /// (`^`, `\b`) sees the whole character before the window. Look-ahead
     /// (`$`, `\b`) sees the end of the piece as the end of the text.
     pub fn feed(&mut self, m: &Matcher, data: &[u8]) -> Option<usize> {
-        SCRATCH.with(|s| {
-            let mut win = s.borrow_mut();
-            win.clear();
-            win.extend_from_slice(&self.tail);
-            match m.engine {
-                Engine::Pm { icase: true, .. } => {
-                    win.extend(data.iter().map(u8::to_ascii_lowercase))
+        let win = &mut self.win;
+        match m.engine {
+            Engine::Pm { icase: true, .. } => win.extend(data.iter().map(u8::to_ascii_lowercase)),
+            _ => win.extend_from_slice(data),
+        }
+        if let Some(i) = m.find(win, self.ctx) {
+            return Some(i);
+        }
+        let keep = m.keep();
+        if win.len() > keep {
+            // a regex scan keeps the character before the window too,
+            // for \b and ^: one byte, or back to a UTF-8 lead byte
+            let start = win.len() - keep;
+            let mut ctx = 0;
+            if matches!(m.engine, Engine::Re { .. }) {
+                ctx = 1;
+                while ctx < CTX_MAX.min(start) && win[start - ctx] & 0xc0 == 0x80 {
+                    ctx += 1;
                 }
-                _ => win.extend_from_slice(data),
             }
-            if let Some(i) = m.find(&win, self.ctx) {
-                return Some(i);
-            }
-            let keep = m.keep();
-            self.tail.clear();
-            if win.len() > keep {
-                // a regex scan keeps the character before the window too,
-                // for \b and ^: one byte, or back to a UTF-8 lead byte
-                let start = win.len() - keep;
-                let mut ctx = 0;
-                if matches!(m.engine, Engine::Re { .. }) {
-                    ctx = 1;
-                    while ctx < CTX_MAX.min(start) && win[start - ctx] & 0xc0 == 0x80 {
-                        ctx += 1;
-                    }
-                }
-                self.tail.extend_from_slice(&win[start - ctx..]);
-                self.ctx = ctx;
-            } else {
-                self.tail.extend_from_slice(&win);
-            }
-            None
-        })
+            win.drain(..start - ctx);
+            self.ctx = ctx;
+        }
+        None
     }
 }
 
