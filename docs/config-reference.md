@@ -170,7 +170,7 @@ neither. `async` does neither.
 | `control_rate n\|off` | off | the most agent CONTROL frames (bans, unbans) a conn applies per second; the rest are dropped and counted in `xngin_status` `control_dropped`. Each ban is applied under the ban zone's mutex, which every worker's ban lookups share. The limit is per conn: an agent's total is `n` × its conns (`keepalive` × `weight` per worker) |
 | `ping_interval t` | 10s | health/RTT probe (min 1s) |
 | `max_streams n` | 256 | per-conn cap, min'd with the agent's |
-| `send_queue <size>` | 4 × max-frame-size × max_streams | per-conn cap on memory held by queued frames (allocated packet size, not payload bytes): a conn over it takes no new stream (blocking requests run `xngin_fail`, async ones are shed) |
+| `send_queue <size>` | 4 × max-frame-size × max_streams | per-conn cap on memory held by queued frames (allocated packet size, not payload bytes): a conn over it takes no new stream (blocking requests run `xngin_fail`, async ones are shed) and answers no agent PING |
 | `ssl on` | off | TLS transport to agents (§SPEC 1.1); engine connects as the TLS client |
 | `ssl_trusted_certificate <path>` | — | CA bundle verifying agent certs. **Required** with `ssl on`; the handshake fails on unverifiable agent certs |
 | `ssl_certificate <path>` | — | engine client certificate → mutual TLS. Requires `ssl_certificate_key` |
