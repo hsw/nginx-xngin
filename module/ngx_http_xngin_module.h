@@ -71,6 +71,7 @@
 #define XNAP_DEFAULT_MAX_STREAM 256
 #define XNAP_STREAM_TABLE_CAP   512
 #define XNAP_PKT_NCLASS         3   /* freelist size classes */
+#define XNAP_STAGE_MIN          512 /* smallest tap staging pkt (data[]) */
 #define XNAP_RBUF_SIZE          65536
 #define XNAP_MAX_WEIGHT         256  /* server weight= upper bound */
 #define XNAP_MAX_TIMEOUT        600000 /* xngin_timeout and step timeout=
@@ -493,7 +494,10 @@ struct ngx_http_xngin_ctx_s {
                                                 frame being filled across
                                                 body-filter calls */
     size_t                    tap_fill;      /* ... payload bytes in it */
-    size_t                    tap_pcap;      /* ... its payload capacity */
+    size_t                    tap_pcap;      /* ... the frame's payload
+                                                once full: the pkt holds
+                                                only the bytes at hand
+                                                (conn_pkt_stage) */
     ngx_http_xngin_ctx_t     *parent;        /* req ctx, when is_resp */
     ngx_http_xngin_ctx_t     *resp_ctx;      /* resp ctx, when !is_resp */
     ngx_chain_t              *resp_held;
@@ -678,6 +682,8 @@ u_char     *ngx_http_xngin_conn_pkt_reserve(ngx_http_xngin_conn_t *c,
 ngx_int_t   ngx_http_xngin_conn_pkt_commit(ngx_http_xngin_conn_t *c,
                 ngx_xnap_pkt_t *pkt, u_char type, uint32_t flags,
                 uint64_t sid, uint64_t fid, size_t payload_len);
+ngx_int_t   ngx_http_xngin_conn_pkt_stage(ngx_http_xngin_conn_t *c,
+                ngx_xnap_pkt_t **pkt, size_t need, size_t full);
 
 void        ngx_http_xngin_conn_flush_conn(ngx_http_xngin_conn_t *c);
 void        ngx_http_xngin_conn_post(ngx_http_xngin_conn_t *c);

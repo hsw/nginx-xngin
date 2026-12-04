@@ -1711,6 +1711,8 @@ ngx_http_xngin_tap_commit(ngx_http_xngin_ctx_t *rctx, uint32_t flags)
  * or a file-backed buf), or after a flush buf.  The copy also ends
  * LAST|TRUNCATED where a frame would take the send queue past the tap
  * share of it (conn_tap_room).  An unfinished frame is dropped on abort.
+ * Its pkt holds the bytes copied so far, not a whole frame, so an open
+ * tap waiting for the next body bytes costs what it has (conn_pkt_stage).
  */
 static void
 ngx_http_xngin_tap_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *rctx,
@@ -1826,17 +1828,32 @@ ngx_http_xngin_tap_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *rctx,
                 rctx->tap_pcap = ngx_min(chunk_max, ngx_min(room, est));
                 rctx->tap_fill = 0;
 
-                if (ngx_http_xngin_conn_pkt_reserve(conn, rctx->tap_pcap,
-                                                    &rctx->tap_pkt)
-                    == NULL)
+                /* the pkt holds the bytes at hand, not the whole frame:
+                   a tap idle between body chunks keeps only those */
+                if (ngx_http_xngin_conn_pkt_stage(conn, &rctx->tap_pkt,
+                                                  left, rctx->tap_pcap)
+                    != NGX_OK)
                 {
-                    rctx->tap_pkt = NULL;
+                    goto failed;
+                }
+
+            } else if (rctx->tap_fill
+                       == rctx->tap_pkt->cap - XNAP_PKT_HEADROOM)
+            {
+                /* more bytes, the frame not full yet: grow the pkt */
+                if (ngx_http_xngin_conn_pkt_stage(conn, &rctx->tap_pkt,
+                                                  rctx->tap_fill + left,
+                                                  rctx->tap_pcap)
+                    != NGX_OK)
+                {
                     goto failed;
                 }
             }
 
             p = rctx->tap_pkt->data + XNAP_PKT_HEADROOM + rctx->tap_fill;
-            k = ngx_min(want, rctx->tap_pcap - rctx->tap_fill);
+            k = ngx_min(want, ngx_min(rctx->tap_pcap,
+                                      rctx->tap_pkt->cap - XNAP_PKT_HEADROOM)
+                              - rctx->tap_fill);
 
             ngx_memcpy(p, mpos, k);
             mpos += k;

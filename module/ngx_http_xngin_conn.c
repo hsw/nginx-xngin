@@ -1061,6 +1061,66 @@ ngx_http_xngin_conn_pkt_reserve(ngx_http_xngin_conn_t *c, size_t cap,
 }
 
 
+/*
+ * Tap staging: the BODY frame a tap fills across body-filter calls
+ * holds the bytes it has, not the frame it will be.  `need` payload
+ * bytes, at most `full` (the frame's payload).  A whole frame at hand
+ * comes from the freelist like any pkt; fewer bytes get an exact
+ * allocation, grown (at least doubled, up to `full`) as more come.
+ * *pkt NULL: a new pkt; else its payload moves to the grown one.  On
+ * failure *pkt is unchanged and still the caller's.  A staging pkt is
+ * plain malloc memory: pkt_put and tap_drop free it like any other.
+ */
+ngx_int_t
+ngx_http_xngin_conn_pkt_stage(ngx_http_xngin_conn_t *c, ngx_xnap_pkt_t **pkt,
+    size_t need, size_t full)
+{
+    size_t           cap;
+    ngx_xnap_pkt_t  *old = *pkt, *np;
+
+    if (c->down || c->pc.connection == NULL) {
+        return NGX_ERROR;
+    }
+
+    need = ngx_min(need, full);
+
+    if (old == NULL && need == full) {
+        np = ngx_http_xngin_pkt_get(c, XNAP_PKT_HEADROOM + full);
+        if (np == NULL) {
+            return NGX_ERROR;
+        }
+
+        *pkt = np;
+        return NGX_OK;
+    }
+
+    cap = XNAP_PKT_HEADROOM + need;
+
+    if (old) {
+        cap = ngx_max(cap, 2 * old->cap);
+    }
+
+    cap = ngx_max(cap, XNAP_STAGE_MIN);
+    cap = ngx_min(cap, XNAP_PKT_HEADROOM + full);
+
+    np = realloc(old, sizeof(ngx_xnap_pkt_t) + cap);
+    if (np == NULL) {
+        ngx_log_error(NGX_LOG_EMERG, ngx_cycle->log, ngx_errno,
+                      "realloc(%uz) failed", sizeof(ngx_xnap_pkt_t) + cap);
+        return NGX_ERROR;
+    }
+
+    if (old == NULL) {
+        np->owner = NULL;
+    }
+
+    np->cap = cap;
+    *pkt = np;
+
+    return NGX_OK;
+}
+
+
 ngx_int_t
 ngx_http_xngin_conn_pkt_commit(ngx_http_xngin_conn_t *c, ngx_xnap_pkt_t *pkt,
     u_char type, uint32_t flags, uint64_t sid, uint64_t fid,
