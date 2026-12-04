@@ -1,6 +1,7 @@
 //! Server-level tests over tokio duplex streams: handshake, head-of-line
 //! independence, and the early-verdict path.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -213,4 +214,71 @@ async fn early_verdict_precedes_body() {
     for f in read_through(&mut c, FT_PONG, 0).await {
         assert_ne!(f.typ, FT_VERDICT, "verdict for a decided stream");
     }
+}
+
+struct Waiting {
+    started: tokio::sync::mpsc::UnboundedSender<()>,
+    handled: Arc<AtomicBool>,
+    // dropped with the handler: once the conn and every stream task
+    // holding the handler's Arc are gone
+    _alive: tokio::sync::mpsc::Sender<()>,
+}
+
+#[async_trait]
+impl AgentHandler for Waiting {
+    async fn handle(&self, _req: &Request) -> Verdict {
+        self.handled.store(true, Ordering::SeqCst);
+        Verdict::allow()
+    }
+
+    async fn early_verdict(&self, _req: &Request) -> Option<Verdict> {
+        let _ = self.started.send(());
+        None
+    }
+}
+
+/// A conn that ends while a stream still waits for BODY LAST must end
+/// that stream: its task exits, and the writer and socket close.
+#[tokio::test]
+async fn conn_close_ends_streams_awaiting_last() {
+    let (started_tx, mut started) = tokio::sync::mpsc::unbounded_channel();
+    let (alive_tx, mut alive) = tokio::sync::mpsc::channel::<()>(1);
+    let handled = Arc::new(AtomicBool::new(false));
+    let mut c = spawn_conn(Waiting {
+        started: started_tx,
+        handled: handled.clone(),
+        _alive: alive_tx,
+    });
+    handshake(&mut c).await;
+
+    send(
+        &mut c,
+        &Frame::new(
+            FT_NOTIFY,
+            FL_NOTIFY_HAS_BODY,
+            1,
+            0,
+            notify_payload("http-request", &[("method", Value::Str("POST".into()))]),
+        ),
+    )
+    .await;
+    send(&mut c, &Frame::new(FT_BODY, 0, 1, 0, b"partial".to_vec())).await;
+    tokio::time::timeout(Duration::from_secs(2), started.recv())
+        .await
+        .expect("stream task never started")
+        .expect("handler dropped before the stream started");
+
+    // engine closes its side; the conn's read loop sees EOF
+    c.shutdown().await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), alive.recv())
+        .await
+        .expect("stream task still alive after the conn closed");
+    let mut rest = Vec::new();
+    let n = tokio::time::timeout(Duration::from_secs(2), c.read_to_end(&mut rest))
+        .await
+        .expect("conn write half still open after the conn closed")
+        .unwrap();
+    assert_eq!(n, 0, "unexpected frames after close");
+    assert!(!handled.load(Ordering::SeqCst), "handle ran without LAST");
 }
