@@ -7,6 +7,7 @@ pub mod tls;
 pub mod proto;
 pub mod server;
 pub mod decode;
+mod stream_decode;
 
 pub use proto::*;
 pub use server::*;
