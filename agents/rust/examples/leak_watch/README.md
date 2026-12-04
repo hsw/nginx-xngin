@@ -262,9 +262,9 @@ noted:
 |---|---|
 | identity | 5.5 |
 | gzip | 21 |
-| br | 34 |
+| br | 35 |
 | zstd | 36 |
-| identity, hit 1 KiB in | 3.6 |
+| identity, hit 1 KiB in | 3.5 |
 
 An identity body comes in BODY frames of 16 KiB less 32 bytes: two
 full ones and a 64-byte rest; the hit row stops in the first. The page
