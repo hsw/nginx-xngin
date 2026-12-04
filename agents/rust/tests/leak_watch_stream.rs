@@ -714,7 +714,8 @@ fn sink_clean_page_finishes_with_counters_at(dec: usize) {
         assert!(!stopped, "{ce:?}");
     }
     assert!(rx.try_recv().is_err());
-    // truncated tap of a compressed body: partial decode, flag counted
+    // truncated tap of a compressed body: the engine's cut explains the
+    // partial decode, so it counts as truncated only
     let data = gz(&noise(300_000));
     drive(
         &w,
@@ -726,7 +727,7 @@ fn sink_clean_page_finishes_with_counters_at(dec: usize) {
     let c = w.counters();
     assert_eq!(
         (c.responses, c.truncated, c.decode_partial, c.hits),
-        (5, 1, 1, 0)
+        (5, 1, 0, 0)
     );
     // corrupt and unsupported
     drive(&w, &view(Some("gzip"), None), b"not gzip at all", 4, false);
@@ -907,7 +908,7 @@ fn sink_small_raw_tap_inflates_past_the_default_window() {
     assert!(!stopped);
     assert!(rx.try_recv().is_err());
     let c = w.counters();
-    assert_eq!((c.responses, c.truncated, c.decode_partial), (1, 1, 1));
+    assert_eq!((c.responses, c.truncated, c.decode_partial), (1, 1, 0));
 }
 
 #[test]
@@ -938,4 +939,99 @@ fn sink_large_raw_tap_stops_at_the_decoded_cap() {
             "{dec}"
         );
     }
+}
+
+#[test]
+fn sink_hit_out_of_finish() {
+    // a zlib-wrapped deflate start is held by the decoder until it knows
+    // the reading (see StreamDecoder): a tap cut after 200 bytes gives
+    // its output only at finish, where the hit and the engine's TRUNCATED
+    // flag meet
+    let p = [b"<p>Fatal error</p>".to_vec(), page(20_000)].concat();
+    let data = zlib(&p);
+    let (w, rx) = watch();
+    let (n, stopped) = drive(&w, &view(Some("deflate"), None), &data[..200], 200, true);
+    assert_eq!((n, stopped), (1, false), "no output before finish");
+    let e = event(&rx);
+    assert_eq!(e["matched"], "Fatal error");
+    assert_eq!(e["truncated"], true);
+    let c = w.counters();
+    assert_eq!(
+        (
+            c.responses,
+            c.truncated,
+            c.hits,
+            c.decode_partial,
+            c.decode_error
+        ),
+        (1, 1, 1, 0, 0)
+    );
+}
+
+#[test]
+fn sink_cap_is_the_same_for_identity_and_coded() {
+    // --max-decoded 4096: output past it is truncated, a body of exactly
+    // the cap is whole, whatever the coding; a hit in the piece that goes
+    // past the cap says truncated in its event
+    const CAP: usize = 4096;
+    let exact = vec![b'q'; CAP];
+    let over = vec![b'q'; CAP + 1];
+    let hit_over = [vec![b'q'; 4000], b"Fatal error".to_vec(), vec![b'q'; 1000]].concat();
+    let hit_at_cap = [vec![b'q'; CAP - 11], b"Fatal error".to_vec()].concat();
+    for enc in ["", "gzip", "deflate", "br", "zstd"] {
+        let (w, rx) = watch_with(pm(), CAP);
+        let v = view(Some(header(enc)), None);
+        let whole = |body: &[u8]| drive(&w, &v, &encode(enc, body), 1 << 20, false).1;
+        assert!(!whole(&exact), "{enc:?}");
+        assert_eq!(
+            w.counters().truncated,
+            0,
+            "{enc:?}: exactly the cap is whole"
+        );
+        assert!(whole(&over), "{enc:?}: stops past the cap");
+        assert_eq!(w.counters().truncated, 1, "{enc:?}");
+        assert!(rx.try_recv().is_err());
+        assert!(whole(&hit_over));
+        assert_eq!(event(&rx)["truncated"], true, "{enc:?}");
+        assert!(whole(&hit_at_cap));
+        assert_eq!(event(&rx)["truncated"], false, "{enc:?}");
+        let c = w.counters();
+        assert_eq!(
+            (
+                c.responses,
+                c.truncated,
+                c.hits,
+                c.decode_partial,
+                c.decode_error
+            ),
+            (4, 2, 2, 0, 0),
+            "{enc:?}"
+        );
+    }
+}
+
+#[test]
+fn sink_dropped_without_finish_is_not_counted() {
+    // ABORT, a repeated NOTIFY or a closed connection drop the sink with
+    // no finish: the tap is not counted in `responses` (nor anywhere but
+    // `no_encoding`/`sniffed`, counted when the tap starts)
+    let (w, rx) = watch();
+    for (enc, body) in [("", page(5_000)), ("gzip", gz(&page(50_000)))] {
+        let mut s = w.body_sink(&view(Some(enc), None)).unwrap();
+        assert_eq!(s.chunk(&body[..1000]), Flow::Continue);
+        drop(s);
+    }
+    assert!(rx.try_recv().is_err());
+    let c = w.counters();
+    assert_eq!(
+        (
+            c.responses,
+            c.truncated,
+            c.hits,
+            c.decode_partial,
+            c.decode_error
+        ),
+        (0, 0, 0, 0, 0)
+    );
+    assert_eq!(c.no_encoding, 1);
 }

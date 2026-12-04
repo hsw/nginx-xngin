@@ -7,9 +7,11 @@
 //! Nothing else is scanned: a held response (hold mode), a tap without
 //! a body and request streams get a plain `allow` from `handle`.
 //!
-//! Content-Encoding comes from the NOTIFY's response headers, which
-//! `xngin_header_include`/`exclude` may filter. A body without one that
-//! starts with the gzip or zstd magic is decoded as such (`sniffed`);
+//! Content-Encoding comes from the NOTIFY's response headers (the
+//! engine sends it whatever `xngin_header_include`/`exclude` say). A
+//! body without one (an upstream that compresses without saying so, or
+//! a `proxy_hide_header Content-Encoding`) that starts with the gzip or
+//! zstd magic is decoded as such (`sniffed`);
 //! `no_encoding` counts taps without the header. Exactly one coding is
 //! decoded: a list (`gzip, br`, or repeated header lines) is
 //! `unsupported` and not scanned.
@@ -187,13 +189,15 @@ struct Cursor {
 
 impl Cursor {
     /// Scan one decoded piece up to the `max` bytes cap; false to stop
-    /// (a hit or the cap). The decoder caps coded output itself, but
-    /// passes identity bodies through uncapped.
+    /// (a hit, or output past the cap). Identity and decoded output alike:
+    /// see [`decoder`].
     fn take(&mut self, m: &Matcher, max: usize, b: &[u8]) -> bool {
         let n = b.len().min(max - self.seen);
         self.seen += n;
         self.cut = n < b.len();
-        self.hit = self.scan.feed(m, &b[..n]);
+        if n > 0 {
+            self.hit = self.scan.feed(m, &b[..n]);
+        }
         self.hit.is_none() && !self.cut
     }
 }
@@ -216,13 +220,20 @@ struct Sink {
     raw: usize,
 }
 
-/// A decoder for `ce`, None if unsupported. The decoder could keep
-/// earlier output in front of each new piece (`with_overlap`), but not
-/// for identity bodies, which it passes through as they come: the scan
-/// keeps one uniform tail of its own across chunk boundaries for every
-/// coding instead, so the decoder keeps none.
+/// A decoder for `ce`, None if unsupported.
+///
+/// The decoder could keep earlier output in front of each new piece
+/// (`with_overlap`), but not for identity bodies, which it passes
+/// through as they come: the scan keeps one uniform tail of its own
+/// across chunk boundaries for every coding instead, so the decoder
+/// keeps none.
+///
+/// The same goes for `--max-decoded`: identity output is uncapped, so
+/// [`Cursor::take`] applies the cap to every coding. The decoder's own
+/// cap is one byte more, so that output past the cap reaches the cursor
+/// and a body of exactly the cap stays whole.
 fn decoder(ce: &str, max_decoded: usize) -> Option<StreamDecoder> {
-    StreamDecoder::new(ce, max_decoded)
+    StreamDecoder::new(ce, max_decoded.saturating_add(1))
         .ok()
         .map(|d| d.with_overlap(0))
 }
@@ -238,9 +249,11 @@ impl Sink {
         }
         match outcome {
             Some(Outcome::Ok | Outcome::Capped) => {}
-            Some(Outcome::Partial) => {
+            // a cut tap ends a coded stream mid-way: truncated, not partial
+            Some(Outcome::Partial) if !truncated => {
                 c.decode_partial.fetch_add(1, Relaxed);
             }
+            Some(Outcome::Partial) => {}
             Some(Outcome::Error) => {
                 c.decode_error.fetch_add(1, Relaxed);
             }
@@ -341,7 +354,7 @@ impl Sink {
         let p = dec.push(data, &mut |b: &[u8], at: usize| cur.take(m, max, &b[at..]));
         match p {
             Progress::More => Flow::Continue,
-            // a hit or the identity cap
+            // a hit or the cap
             Progress::Stopped => {
                 let cut = self.cur.cut;
                 self.account(cut, Some(Outcome::Ok));

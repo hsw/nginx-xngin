@@ -228,7 +228,9 @@ fn pm_chunked_scan_agrees_with_whole_buffer() {
                 x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
                 body.extend_from_slice(tokens[(x >> 33) as usize % tokens.len()]);
             }
-            let whole = m.first(&body);
+            // the oracle is a naive search, not the scan under test
+            let whole = naive_first(m.patterns(), &body, icase);
+            assert_eq!(m.first(&body), whole, "{icase} round {round}");
             if whole.is_some() {
                 hits += 1
             } else {
@@ -247,6 +249,16 @@ fn pm_chunked_scan_agrees_with_whole_buffer() {
             "{icase}: {hits} hits, {misses} misses"
         );
     }
+}
+
+#[test]
+fn pm_nested_phrases_report_the_first_window_with_a_hit() {
+    // the whole buffer's leftmost hit is "abcdefgh"; fed in two pieces,
+    // the first piece already holds "cd": the scan reports it
+    let m = Matcher::pm("abcdefgh\ncd\n", false).unwrap();
+    assert_eq!(m.first(b"abcdefgh"), Some(0));
+    assert_eq!(scan_chunks(&m, b"abcdefgh", &[4]), Some(1));
+    assert_eq!(scan_chunks(&m, b"abcdefgh", &[8]), Some(0));
 }
 
 #[test]
@@ -391,6 +403,120 @@ fn re_match_longer_than_the_window_is_a_known_miss() {
         // the same body whole: always a match
         assert_eq!(m.first(&[start.clone(), tail.clone()].concat()), Some(0));
     }
+}
+
+#[test]
+fn re_window_is_exactly_the_bytes_before_the_new_piece() {
+    // a match that crosses into the new piece is found when it starts
+    // `window` bytes before it, and missed one byte further back
+    for window in [64, RE_WINDOW] {
+        let m = Matcher::re("START q*STOP\n", false, window).unwrap();
+        for (back, found) in [(window - 1, true), (window, true), (window + 1, false)] {
+            // `back` bytes before the piece boundary: "START " + q's
+            let a = [b"x".repeat(100), b"START ".to_vec(), b"q".repeat(back - 6)].concat();
+            let mut s = m.stream();
+            assert_eq!(s.feed(&m, &a), None);
+            assert_eq!(
+                s.feed(&m, b"qSTOP").is_some(),
+                found,
+                "window {window}, start {back} back"
+            );
+            assert_eq!(m.first(&[a, b"qSTOP".to_vec()].concat()), Some(0));
+        }
+    }
+}
+
+#[test]
+fn re_look_behind_sees_the_character_before_the_window() {
+    // the bytes just before the window are context: \b and ^ must not
+    // see the window start as the start of the text
+    for (pat, window, a, b) in [
+        ("\\bkey=", 3, &b"aaxkey"[..], &b"="[..]),
+        ("^ORA", 3, b"xxORA", b"z"),
+        // the window starts after the A9 of "é" (c3 a9): a word
+        // character, whole only with its lead byte
+        ("\\bfoo", 2, "zzéfo".as_bytes(), b"o"),
+    ] {
+        let m = Matcher::re(pat, false, window).unwrap();
+        let mut s = m.stream();
+        assert_eq!(s.feed(&m, a), None, "{pat}");
+        assert_eq!(
+            s.feed(&m, b),
+            None,
+            "{pat}: a false hit at the window start"
+        );
+        assert_eq!(m.first(&[a, b].concat()), None, "{pat}");
+    }
+    // and a real word boundary at the window start still matches
+    let m = Matcher::re("\\bkey=", false, 3).unwrap();
+    let mut s = m.stream();
+    assert_eq!(s.feed(&m, b"aa key"), None);
+    assert_eq!(s.feed(&m, b"="), Some(0));
+    let m = Matcher::re("\\bfoo", false, 2).unwrap();
+    let mut s = m.stream();
+    assert_eq!(s.feed(&m, "zz€fo".as_bytes()), None);
+    assert_eq!(s.feed(&m, b"o"), Some(0));
+}
+
+#[test]
+fn re_piece_end_is_the_end_of_the_text() {
+    // the documented false positive: `\b` and `$` see the end of a piece
+    // as the end of the text, so a match can fire before the next piece
+    // would have ruled it out. Pinned.
+    let m = Matcher::re("ORA-\\d{3}\\b\n", false, RE_WINDOW).unwrap();
+    let mut s = m.stream();
+    assert_eq!(s.feed(&m, b"xx ORA-123"), Some(0));
+    assert_eq!(m.first(b"xx ORA-12345"), None);
+}
+
+#[test]
+fn re_chunked_scan_agrees_with_the_whole_buffer() {
+    // random bodies of pattern fragments, scanned in random pieces: a
+    // chunked scan hits exactly when the whole body has a match (no
+    // piece-end assertions, matches shorter than the window), and the
+    // line it names matches the whole body. Which line can differ: the
+    // scan reports the first window with a hit.
+    let pats = ["ab+c", "x[0-9]{2}y", "(?i)fo+o", "q.r", "(?s)be.{0,30}gin"];
+    let text: String = pats.iter().map(|p| format!("{p}\n")).collect();
+    let m = Matcher::re(&text, false, 64).unwrap();
+    let set = regex::bytes::RegexSet::new(pats).unwrap();
+    let tokens: &[&[u8]] = &[
+        b"a", b"b", b"bb", b"c", b"x", b"1", b"23", b"y", b"F", b"o", b"OO", b"q", b"\n", b"r",
+        b"be", b"gin", b"zz", b" ",
+    ];
+    let mut x: u64 = 11;
+    let mut next = |n: usize| {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (x >> 33) as usize % n
+    };
+    let (mut hits, mut misses) = (0, 0);
+    for round in 0..600 {
+        let body: Vec<u8> = (0..(4 + round % 30))
+            .flat_map(|_| tokens[next(tokens.len())].iter().copied())
+            .collect();
+        let whole = set.is_match(&body);
+        if whole {
+            hits += 1
+        } else {
+            misses += 1
+        }
+        let sizes = [1 + next(5), 1 + next(9), 1 + next(17)];
+        let got = scan_chunks(&m, &body, &sizes);
+        assert_eq!(
+            got.is_some(),
+            whole,
+            "{sizes:?} {:?}",
+            String::from_utf8_lossy(&body)
+        );
+        if let Some(i) = got {
+            assert!(
+                regex::bytes::Regex::new(pats[i]).unwrap().is_match(&body),
+                "{i} {:?}",
+                String::from_utf8_lossy(&body)
+            );
+        }
+    }
+    assert!(hits > 100 && misses > 100, "{hits} hits, {misses} misses");
 }
 
 // ---------- load: exactly one list ----------

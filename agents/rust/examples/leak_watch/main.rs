@@ -57,6 +57,15 @@ fn write_failed(e: std::io::Error) {
     }
 }
 
+/// Write one event line, newline included, in one write: a failed
+/// write never leaves half a line for the next event to continue.
+fn put(w: &mut impl Write, mut line: String) {
+    line.push('\n');
+    if let Err(e) = w.write_all(line.as_bytes()) {
+        write_failed(e);
+    }
+}
+
 fn die(msg: &str) -> ! {
     eprintln!("leak_watch: {msg}");
     std::process::exit(2);
@@ -91,48 +100,54 @@ struct Opts {
 }
 
 fn parse_args(args: &[String]) -> Opts {
-    let mut listen = None;
-    let mut o = Opts {
-        listen: String::new(),
-        pm_file: None,
-        re_file: None,
-        lists: ListOpts::default(),
-        events: "-".into(),
-        max_decoded: DEFAULT_MAX_DECODED,
-        stats_interval: 60,
-        threads: 2,
-        tap_max: None,
-    };
+    let (mut listen, mut pm_file, mut re_file, mut re_window) = (None, None, None, None);
+    let (mut pm_icase, mut re_icase) = (false, false);
+    let mut events = "-".to_string();
+    let (mut max_decoded, mut stats_interval, mut threads) = (DEFAULT_MAX_DECODED, 60, 2);
+    let mut tap_max = None;
     let mut it = args.iter();
     while let Some(flag) = it.next() {
-        // the switches take no value
+        let mut val = || it.next().unwrap_or_else(|| usage()).clone();
         match flag.as_str() {
-            "--pm-icase" => {
-                o.lists.pm_icase = true;
-                continue;
-            }
-            "--re-icase" => {
-                o.lists.re_icase = true;
-                continue;
-            }
-            _ => {}
-        }
-        let Some(v) = it.next() else { usage() };
-        match flag.as_str() {
-            "--listen" => listen = Some(v.clone()),
-            "--pm-file" => o.pm_file = Some(v.clone()),
-            "--re-file" => o.re_file = Some(v.clone()),
-            "--re-window" => o.lists.re_window = num(flag, v),
-            "--events" => o.events = v.clone(),
-            "--max-decoded" => o.max_decoded = num(flag, v),
-            "--stats-interval" => o.stats_interval = num(flag, v),
-            "--threads" => o.threads = num(flag, v),
-            "--tap-max" => o.tap_max = Some(num(flag, v)),
+            "--pm-icase" => pm_icase = true,
+            "--re-icase" => re_icase = true,
+            "--listen" => listen = Some(val()),
+            "--pm-file" => pm_file = Some(val()),
+            "--re-file" => re_file = Some(val()),
+            "--re-window" => re_window = Some(num(flag, &val())),
+            "--events" => events = val(),
+            "--max-decoded" => max_decoded = num(flag, &val()),
+            "--stats-interval" => stats_interval = num(flag, &val()),
+            "--threads" => threads = num(flag, &val()),
+            "--tap-max" => tap_max = Some(num(flag, &val())),
             _ => usage(),
         }
     }
-    o.listen = listen.unwrap_or_else(|| die("--listen ADDR is required"));
-    o
+    // a switch of the other list kind would be silently ignored
+    if pm_file.is_some() && (re_icase || re_window.is_some()) {
+        die("--re-icase and --re-window go with --re-file, not --pm-file");
+    }
+    if re_file.is_some() && pm_icase {
+        die("--pm-icase goes with --pm-file, not --re-file");
+    }
+    if max_decoded == 0 {
+        die("--max-decoded must be at least 1");
+    }
+    Opts {
+        listen: listen.unwrap_or_else(|| die("--listen ADDR is required")),
+        pm_file,
+        re_file,
+        lists: ListOpts {
+            pm_icase,
+            re_icase,
+            re_window: re_window.unwrap_or(phrases::RE_WINDOW),
+        },
+        events,
+        max_decoded,
+        stats_interval,
+        threads,
+        tap_max,
+    }
 }
 
 fn main() {
@@ -155,13 +170,9 @@ fn main() {
     std::thread::spawn(move || {
         let mut w = BufWriter::new(out);
         while let Ok(line) = rx.recv() {
-            if let Err(e) = writeln!(w, "{line}") {
-                write_failed(e);
-            }
+            put(&mut w, line);
             while let Ok(more) = rx.try_recv() {
-                if let Err(e) = writeln!(w, "{more}") {
-                    write_failed(e);
-                }
+                put(&mut w, more);
             }
             if let Err(e) = w.flush() {
                 write_failed(e);

@@ -10,7 +10,8 @@
 //! `patterns()[i]` is the line as written in the file.
 //!
 //! [`Scan`] searches a body that arrives in pieces: it keeps a tail of
-//! what it was fed, so a match split across pieces is still found.
+//! what it was fed, so a phrase split across pieces is still found; a
+//! regex match only when it fits the `--re-window` (see [`Scan::feed`]).
 
 use std::cell::RefCell;
 
@@ -174,9 +175,12 @@ impl Matcher {
         }
     }
 
-    /// The whole-buffer answer [`Scan`] is held to: for phrases the
-    /// leftmost hit (at one start, the earlier line); for regexes the
-    /// lowest line that matches anywhere.
+    /// `hay` scanned as one piece: for phrases the leftmost hit (at one
+    /// start, the earlier line); for regexes the lowest line that
+    /// matches anywhere. A [`Scan`] fed in pieces reports the first
+    /// piece's window that has a hit, leftmost within that window, so
+    /// with nested or overlapping phrases it may name another line
+    /// (`abcdefgh`/`cd` over `abcd` + `efgh` reports `cd`).
     #[allow(dead_code)]
     pub fn first(&self, hay: &[u8]) -> Option<usize> {
         self.stream().feed(self, hay)
@@ -186,7 +190,7 @@ impl Matcher {
     pub fn stream(&self) -> Scan {
         Scan {
             tail: Vec::new(),
-            ctx: false,
+            ctx: 0,
         }
     }
 }
@@ -195,10 +199,13 @@ impl Matcher {
 pub struct Scan {
     /// the last bytes fed (ASCII-lowercased for `--pm-icase`)
     tail: Vec<u8>,
-    /// `tail[0]` is look-behind context only: it lies past the regex
-    /// window, so no match may start there
-    ctx: bool,
+    /// `tail[..ctx]` is look-behind context only: it lies before the
+    /// regex window, so no match may start there
+    ctx: usize,
 }
+
+/// Most bytes of look-behind context: one UTF-8 character.
+const CTX_MAX: usize = 4;
 
 impl Scan {
     /// Search the next piece together with the tail of what came
@@ -206,10 +213,12 @@ impl Scan {
     /// hit the scan is over.
     ///
     /// A phrase split across pieces is always found (the tail is the
-    /// longest phrase minus one). A regex match is found when it starts
-    /// at most the window before the new piece; a longer one that
-    /// crosses a piece boundary is missed. Look-ahead assertions (`$`,
-    /// `\b`) see the end of the piece as the end of the text.
+    /// longest phrase minus one). A regex match that crosses into the
+    /// new piece is found when it starts at most the window (in bytes)
+    /// before it: always when the match is at most window + 1 bytes
+    /// long, a longer one only when it starts late enough. Look-behind
+    /// (`^`, `\b`) sees the whole character before the window. Look-ahead
+    /// (`$`, `\b`) sees the end of the piece as the end of the text.
     pub fn feed(&mut self, m: &Matcher, data: &[u8]) -> Option<usize> {
         SCRATCH.with(|s| {
             let mut win = s.borrow_mut();
@@ -221,16 +230,24 @@ impl Scan {
                 }
                 _ => win.extend_from_slice(data),
             }
-            if let Some(i) = m.find(&win, usize::from(self.ctx)) {
+            if let Some(i) = m.find(&win, self.ctx) {
                 return Some(i);
             }
             let keep = m.keep();
             self.tail.clear();
             if win.len() > keep {
-                // a regex scan keeps one byte more, for \b and ^
-                let ctx = usize::from(matches!(m.engine, Engine::Re { .. }));
-                self.tail.extend_from_slice(&win[win.len() - keep - ctx..]);
-                self.ctx = ctx == 1;
+                // a regex scan keeps the character before the window too,
+                // for \b and ^: one byte, or back to a UTF-8 lead byte
+                let start = win.len() - keep;
+                let mut ctx = 0;
+                if matches!(m.engine, Engine::Re { .. }) {
+                    ctx = 1;
+                    while ctx < CTX_MAX.min(start) && win[start - ctx] & 0xc0 == 0x80 {
+                        ctx += 1;
+                    }
+                }
+                self.tail.extend_from_slice(&win[start - ctx..]);
+                self.ctx = ctx;
             } else {
                 self.tail.extend_from_slice(&win);
             }
