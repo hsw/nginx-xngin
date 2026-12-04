@@ -23,6 +23,9 @@
   workers that exhaust memory or connection slots
 
 ### Added
+- `xngin_tap_timeout <time>` (server, location; 1ms–10m, default 10s):
+  how long an async response tap may stay open before it ends
+  `LAST|TRUNCATED` (was a fixed 10 s)
 - `xngin_response async`: a passive response tap. The engine copies
   the first `xngin_res_body_max` body bytes to the agent (NOTIFY
   `ASYNC`, BODY frames, `LAST` or `LAST|TRUNCATED`) while the response
@@ -135,6 +138,15 @@
   SECURITY.md, CONTRIBUTING.md, CI workflow, issue/PR templates
 
 ### Changed
+- Default `max_streams` 4096 (was 256); `max_streams` and `server
+  max_streams=` accept 1–65536 (was 1–512). Each agent conn's stream
+  table is sized from its `max_streams` (a power of two ≥ 2 ×
+  `max_streams`, 16 B a slot: 128 KiB per conn at 4096) instead of a
+  fixed 512 slots, so a worker keeps more than 512 async response taps
+  open. The default `send_queue` (4 × max-frame-size × `max_streams`)
+  is capped at 32 MiB, its old largest value. The Go and Rust SDKs
+  default to 4096 max-streams too (Go `DefaultMaxStreams`, Rust
+  `DEFAULT_MAX_STREAMS`)
 - `xngin_response on` no longer inspects the IP ban 403, nor the page
   an `error_page` hop serves after a module answer (ban, deny,
   redirect, fail-close, 413), upstream-served ones included;
@@ -231,6 +243,13 @@
   instead of only under eviction pressure
 
 ### Fixed
+- An async response tap waiting for more body bytes held a whole frame
+  (up to 16 KiB, not charged to `send_queue`) from its first bytes on;
+  it now holds about the bytes it has staged
+- ENGINE_HELLO advertised `max-streams` 256 whatever `max_streams` was;
+  it now sends the conn's configured value. After a reconnect a conn
+  kept the previous agent's lower `max-streams`; it now negotiates
+  afresh
 - A subrequest (e.g. `mirror`) into an `xngin_response on` location
   no longer strips `Range`: it removed it from the header list the
   subrequest shares with the main request
