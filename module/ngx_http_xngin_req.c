@@ -540,7 +540,11 @@ ngx_http_xngin_build_notify(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
         {
             /* body exists but was not — or will not be — captured in
                full: over the capture cap, not captured at all, or only
-               the prefix of a read nginx failed */
+               the prefix of a read nginx failed.  The body_stream
+               clause relies on r->ctx being zeroed on an internal
+               redirect: a hop starts with body_stream 0, so a partial
+               body is flagged there; keeping ctx across redirects
+               would silently drop that flag */
             ngx_xnap_wbuf_kv_bool(wb, "body-truncated", 1);
         }
     }
