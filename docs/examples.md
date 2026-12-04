@@ -368,3 +368,56 @@ Notes:
   first), but an agent that reads its conn in order sees request frames
   behind the tap bytes it has already received.
 - `xngin_enable off` does not stop a tap; `xngin_response off` does.
+
+## 11. Data-leak monitoring (leak_watch example)
+
+`agents/rust/examples/leak_watch` searches tapped response bodies (§10)
+for phrases or regexes from a list (SQL errors, stack traces, keys) and
+writes one JSON line per hit. It never blocks, and no client byte waits
+for it. Flags, list syntax, event fields and counters:
+[its README](../agents/rust/examples/leak_watch/README.md).
+
+```sh
+cat > /etc/xngin/leaks.txt <<'EOT'
+You have an error in your SQL syntax
+Traceback (most recent call last)
+-----BEGIN RSA PRIVATE KEY-----
+EOT
+
+(cd agents/rust && cargo run --release --example leak_watch -- \
+    --listen unix:/run/xngin/leak.sock --pm-file /etc/xngin/leaks.txt \
+    --max-decoded 1048576 --events /var/log/xngin/leaks.jsonl)
+```
+
+`--max-decoded` bounds the decoded bytes scanned per response (default
+64 KiB). A compressed copy of `xngin_res_body_max` bytes decodes to
+several times that, so set it to at least `xngin_res_body_max`, higher
+to scan all of a compressed copy.
+
+```nginx
+http {
+    xngin_agent_group leaks { server unix:/run/xngin/leak.sock; keepalive 4; }
+
+    server {
+        server_name www.example.com;
+        # realip (--with-http_realip_module): client_ip is the client,
+        # not the load balancer
+        set_real_ip_from 192.0.2.0/24;
+        real_ip_header X-Forwarded-For;
+
+        location / {
+            xngin_response async;               # copy, never hold
+            xngin_response_group leaks;
+            xngin_response_types text/html text/plain application/json;
+            xngin_res_body_max 256k;            # raw bytes copied per response
+            xngin_header_include host x-request-id;  # event host, x_request_id
+            proxy_pass http://backend;
+        }
+    }
+}
+```
+
+Result: a response whose decoded body contains `Traceback (most recent
+call last)` within the first `--max-decoded` bytes (of a copy of at
+most `xngin_res_body_max` raw bytes) goes to the client unchanged, and
+the agent appends one event line to `leaks.jsonl`.
