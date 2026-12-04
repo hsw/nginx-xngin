@@ -69,10 +69,13 @@ Traceback (most recent call last)
 
 - `--pm-file`: literal phrases, like ModSecurity's `@pmFromFile`,
   searched with [`aho-corasick`](https://docs.rs/aho-corasick): its
-  packed SIMD searcher for a list of up to 64 phrases (on CPUs that
-  have the instructions it needs), else an automaton, which costs
-  several times more per byte on text that keeps meeting the phrases'
-  letters, such as HTML for a list of domain names. Matching is exact
+  packed SIMD searcher for a list of 2 to 64 phrases of at most 64
+  bytes each (fewer phrases when one is a single byte; on CPUs that
+  have the instructions it needs), else an automaton. On text that
+  keeps meeting the phrases' letters, such as HTML for a list of domain
+  names, the automaton costs several times more per byte; on a body
+  made of near matches of one phrase (its first bytes over and over),
+  the packed searcher does. Matching is exact
   case by default. `--pm-icase` makes the whole list case-insensitive
   for ASCII letters only, so `Échec` does not match `échec`.
 - `--re-file`: Rust [`regex`](https://docs.rs/regex) syntax, all lines

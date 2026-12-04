@@ -41,13 +41,18 @@ impl Default for ListOpts {
     }
 }
 
+/// Longest phrase, in bytes, of a list the packed searcher takes.
+const PACKED_MAX_PHRASE: usize = 64;
+
 /// The phrase search, leftmost-first over the same keys either way.
 #[derive(Clone)]
 enum PmSearch {
-    /// aho-corasick's packed (SIMD) searcher: up to 64 phrases, where
-    /// the CPU has the instructions it needs. Several times faster than
-    /// the automaton on text full of the phrases' first bytes, as HTML
-    /// is for a list of domain names.
+    /// aho-corasick's packed (SIMD) searcher: 2 to 64 phrases (fewer
+    /// when one is a single byte), none longer than [`PACKED_MAX_PHRASE`],
+    /// where the CPU has the instructions it needs. Several times faster
+    /// than the automaton on text full of the phrases' first bytes, as
+    /// HTML is for a list of domain names; several times slower on a
+    /// body made of near matches of one phrase.
     Packed(packed::Searcher),
     /// the automaton, for any list
     Ac(AhoCorasick),
@@ -97,11 +102,21 @@ impl Matcher {
         } else {
             pats.clone()
         };
-        let packed = packed::Config::new()
-            .match_kind(packed::MatchKind::LeftmostFirst)
-            .builder()
-            .extend(&keys)
-            .build();
+        let max_len = keys.iter().map(String::len).max().expect("a phrase");
+        // the packed searcher compares each candidate (a position where
+        // a phrase's first bytes occur) whole: on a body dense with near
+        // matches its cost per byte grows with the phrase's length. One
+        // phrase stays on the automaton (a linear memmem), and so does a
+        // list with a phrase past PACKED_MAX_PHRASE.
+        let packed = if keys.len() > 1 && max_len <= PACKED_MAX_PHRASE {
+            packed::Config::new()
+                .match_kind(packed::MatchKind::LeftmostFirst)
+                .builder()
+                .extend(&keys)
+                .build()
+        } else {
+            None
+        };
         let search = match packed {
             Some(p) => PmSearch::Packed(p),
             None => PmSearch::Ac(
@@ -111,7 +126,6 @@ impl Matcher {
                     .map_err(|e| e.to_string())?,
             ),
         };
-        let max_len = keys.iter().map(String::len).max().expect("a phrase");
         Ok(Matcher {
             engine: Engine::Pm {
                 search,

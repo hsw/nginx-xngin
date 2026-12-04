@@ -161,56 +161,86 @@ fn domains(n: usize) -> Vec<String> {
 fn scan_cost_per_page() {
     let page = html_page(256 * 1024);
     let bounded = |d: &String| format!("(?:^|[^a-z0-9-]){}(?:[^a-z0-9-]|$)", regex::escape(d));
-    let cases: Vec<(String, Matcher)> = vec![
-        (
-            "pm, 20 domains".into(),
-            Matcher::pm(&domains(20).join("\n"), false).unwrap(),
-        ),
-        (
-            "pm-icase, 20 domains".into(),
-            Matcher::pm(&domains(20).join("\n"), true).unwrap(),
-        ),
-        (
-            "pm-icase, 64 domains".into(),
-            Matcher::pm(&domains(64).join("\n"), true).unwrap(),
-        ),
-        (
-            "pm-icase, 200 domains".into(),
-            Matcher::pm(&domains(200).join("\n"), true).unwrap(),
-        ),
-        (
-            "re-icase, 20 bounded domains".into(),
-            Matcher::re(
-                &domains(20)
-                    .iter()
-                    .map(bounded)
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-                true,
-                phrases::RE_WINDOW,
-            )
-            .unwrap(),
-        ),
-    ];
+    let re_list = |n: usize| {
+        let lines: Vec<String> = domains(n).iter().map(bounded).collect();
+        Matcher::re(&lines.join("\n"), true, phrases::RE_WINDOW).unwrap()
+    };
+    // the first domain, `at` bytes in
+    let hit_at = |at: usize| {
+        let mut p = page.clone();
+        p.splice(at..at, format!(" {} ", domains(1)[0]).bytes());
+        p.truncate(page.len());
+        p
+    };
+    // a body of near-matches for a phrase of q's and one z: every
+    // position starts a candidate that fails only at the z
+    let qs = vec![b'q'; page.len()];
+    let near = |len: usize| "q".repeat(len - 1) + "z";
+    let mut cases: Vec<(String, Matcher, &[u8], Option<usize>)> = Vec::new();
+    for icase in [false, true] {
+        for n in [20, 64, 200] {
+            if !icase && n != 20 {
+                continue;
+            }
+            let pm = if icase { "pm-icase" } else { "pm" };
+            let m = Matcher::pm(&domains(n).join("\n"), icase).unwrap();
+            cases.push((format!("{pm}, {n} domains"), m, &page, None));
+        }
+    }
+    cases.push((
+        "pm, a 200-byte phrase, near-matches".into(),
+        Matcher::pm(&near(200), false).unwrap(),
+        &qs,
+        None,
+    ));
+    for len in [16, 64, 65] {
+        cases.push((
+            format!("pm, 20 domains + a {len}-byte one, near"),
+            Matcher::pm(&(domains(20).join("\n") + "\n" + &near(len)), false).unwrap(),
+            &qs,
+            None,
+        ));
+    }
+    let (early, late) = (hit_at(1024), hit_at(page.len() - 1024));
+    for n in [1, 20] {
+        cases.push((
+            format!("re-icase, {n} bounded domains"),
+            re_list(n),
+            &page,
+            None,
+        ));
+        cases.push((format!("  hit 1 KiB in"), re_list(n), &early, Some(0)));
+        cases.push((
+            format!("  hit 1 KiB before the end"),
+            re_list(n),
+            &late,
+            Some(0),
+        ));
+    }
     // one piece; BODY frames of the default 16 KiB max frame; 4 KiB
     // pieces, as an upstream read through 4k proxy buffers sends them
     let sizes = [("whole", page.len()), ("16k", FRAME), ("4k", 4096)];
     println!("µs per 256 KiB page, by piece size:");
-    for (name, m) in cases {
-        let mut row = format!("{name:30}");
+    for (name, m, body, want) in cases {
+        let mut row = format!("{name:38}");
         for (label, size) in sizes {
             let scan = || {
                 let mut s = m.stream();
-                for piece in page.chunks(size) {
-                    assert_eq!(s.feed(&m, std::hint::black_box(piece)), None, "{name}");
+                let mut got = None;
+                for piece in body.chunks(size) {
+                    got = s.feed(&m, std::hint::black_box(piece));
+                    if got.is_some() {
+                        break;
+                    }
                 }
+                assert_eq!(got, want, "{name}");
             };
-            for _ in 0..20 {
+            for _ in 0..5 {
                 scan();
             }
             let t = Instant::now();
             let mut n = 0;
-            while t.elapsed() < Duration::from_millis(1000) {
+            while t.elapsed() < Duration::from_millis(500) {
                 scan();
                 n += 1;
             }

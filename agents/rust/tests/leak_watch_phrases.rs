@@ -131,13 +131,15 @@ fn pm_first_is_leftmost_first_for_small_and_large_lists() {
     }
 }
 
-/// Up to 64 phrases go to the packed (SIMD) searcher, which is several
-/// times faster than the automaton on text full of the phrases'
-/// letters; more fall back to the automaton. The CI runs on x86-64,
-/// which has the SSSE3 the packed searcher needs.
+/// 2 to 64 phrases of at most 64 bytes go to the packed (SIMD) searcher,
+/// several times faster than the automaton on text full of the
+/// phrases' letters. One phrase, more than 64, or a longer phrase stay
+/// on the automaton: the packed searcher compares each candidate whole,
+/// so a body of near matches costs it more per byte. The CI runs on
+/// x86-64, which has the SSSE3 the packed searcher needs.
 #[test]
 #[cfg(target_arch = "x86_64")]
-fn pm_lists_of_up_to_64_phrases_use_the_packed_searcher() {
+fn pm_packed_searcher_takes_short_lists_of_short_phrases() {
     if !std::arch::is_x86_feature_detected!("ssse3") {
         return;
     }
@@ -146,10 +148,16 @@ fn pm_lists_of_up_to_64_phrases_use_the_packed_searcher() {
             .map(|i| format!("shop{i}.example\n"))
             .collect::<String>()
     };
+    let long = |len: usize| format!("shop.example\n{}\n", "q".repeat(len));
     for icase in [false, true] {
-        assert!(Matcher::pm(&list(1), icase).unwrap().is_packed());
-        assert!(Matcher::pm(&list(64), icase).unwrap().is_packed());
-        assert!(!Matcher::pm(&list(65), icase).unwrap().is_packed());
+        let packed = |text: &str| Matcher::pm(text, icase).unwrap().is_packed();
+        assert!(!packed(&list(1)));
+        assert!(packed(&list(2)));
+        assert!(packed(&list(64)));
+        assert!(!packed(&list(65)));
+        assert!(packed(&long(64)));
+        assert!(!packed(&long(65)));
+        assert!(!packed(&"q".repeat(64)));
     }
 }
 
