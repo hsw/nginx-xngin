@@ -595,7 +595,6 @@ func TestParkedTapsDoNotDelayRequestVerdict(t *testing.T) {
 // A conn that drops while a tap still waits for LAST must end: the tap
 // is dropped (taps are not replayed) and serveConn returns.
 func TestConnCloseEndsOpenTap(t *testing.T) {
-	t.Skip("serveConn hangs on conn close with an open stream; fixed separately")
 	h := tapRecorder{calls: make(chan tapCall, 4)}
 	a, ch, served := tapConn(t, &Server{Handler: h})
 
