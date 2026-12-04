@@ -164,6 +164,27 @@ fn view_keeps_non_utf8_str_as_bytes() {
 }
 
 #[test]
+fn view_accepts_what_the_owned_codec_accepts() {
+    // a top-level name that is not UTF-8: the owned codec decodes it
+    // lossily, so the view must not refuse the NOTIFY; it keeps the
+    // name as bytes, and the other fields stay readable
+    let mut p = payload("m", &[("k", Value::Str("v".into()))]);
+    p.extend_from_slice(&[2, b'n', 0xff, 0x09, 1, b'x']);
+    let v = NotifyView::parse(&p, 0).unwrap();
+    assert_eq!(v.get_str("k"), Some("v"));
+    let names: Vec<&[u8]> = v.fields().map(|(k, _)| k).collect();
+    assert_eq!(names, [&b"k"[..], &b"n\xff"[..]]);
+    let (_, kvs) = parse_notify(&p).unwrap();
+    assert_eq!(kvs[1], ("n\u{FFFD}".into(), Value::Str("x".into())));
+
+    // the msg name stays strict in both: the engine defines it
+    let mut p = vec![2, b'm', 0xff];
+    p.extend_from_slice(&[1, b'k', 0x00]);
+    assert!(NotifyView::parse(&p, 0).is_err());
+    assert!(parse_notify(&p).is_err());
+}
+
+#[test]
 fn view_owns_its_bytes_and_a_clone_owns_a_copy() {
     let p = payload("m", &[("k", Value::Str("v".into()))]);
     let v = NotifyView::parse(&p, 0).unwrap();

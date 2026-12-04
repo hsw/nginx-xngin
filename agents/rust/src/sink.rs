@@ -197,10 +197,23 @@ fn kvs(buf: &[u8]) -> impl Iterator<Item = (&[u8], ValueRef<'_>)> {
 /// handler that declines a sink costs no copy of the payload. `Clone`
 /// copies the payload: a view a sink keeps never pins the read buffer.
 ///
-/// STR values are bytes here, not checked for UTF-8 (unlike
-/// [`Request`](crate::Request)): [`get_str`](Self::get_str) returns
-/// `None` for one that is not UTF-8, [`get_bytes`](Self::get_bytes) the
-/// bytes.
+/// STR values and field names are bytes here, not checked for UTF-8:
+/// header values, the URI and vars are passed as the engine received
+/// them (SPEC §2). [`get_str`](Self::get_str) is strict and returns
+/// `None` for a value that is not UTF-8; read such a value as bytes with
+/// [`get_bytes`](Self::get_bytes), [`header`](Self::header) or
+/// [`kvl_bytes`](Self::kvl_bytes), and decode it with
+/// [`String::from_utf8_lossy`] where text is wanted, as
+/// [`Request`](crate::Request) does (U+FFFD):
+///
+/// ```
+/// # fn f(view: &xngin_rs::NotifyView) {
+/// let ctype = view.header("content-type").map(String::from_utf8_lossy);
+/// # }
+/// ```
+///
+/// Lookups compare names byte-wise; a top-level name that is not UTF-8
+/// is seen only by [`fields`](Self::fields).
 #[derive(Debug)]
 pub struct NotifyView {
     buf: Bytes,
@@ -243,17 +256,17 @@ impl NotifyView {
         })
     }
 
-    /// Validate the payload: the msg name and the top-level KV names
-    /// UTF-8, every value well-formed; names inside a nested KVL stay
-    /// bytes, unchecked. Returns where the msg name and the KVs start.
+    /// Validate the payload: the msg name UTF-8 (the engine defines
+    /// it), every value well-formed. KV names stay bytes, unchecked, as
+    /// the owned decoder accepts any (SPEC §2): a NOTIFY it takes is
+    /// never refused here. Returns where the msg name and the KVs start.
     fn layout(payload: &[u8]) -> Result<(usize, usize), ProtoError> {
         let mut r = Reader::new(payload);
         let msg = r.take_len()?;
         std::str::from_utf8(msg).map_err(|_| ProtoError("utf8"))?;
         let (msg_start, kv_start) = (r.pos - msg.len(), r.pos);
         while !r.eof() {
-            let k = r.take_len()?;
-            std::str::from_utf8(k).map_err(|_| ProtoError("utf8"))?;
+            r.take_len()?;
             validate(&mut r)?;
         }
         Ok((msg_start, kv_start))
@@ -297,7 +310,8 @@ impl NotifyView {
             .map(|(_, v)| v)
     }
 
-    /// STR field as `&str` (None if absent, another type, or not UTF-8).
+    /// STR field as `&str` (None if absent, another type, or not UTF-8:
+    /// strict, see [`NotifyView`] to read such a value lossily).
     pub fn get_str(&self, name: &str) -> Option<&str> {
         self.get(name).and_then(|v| v.as_str())
     }

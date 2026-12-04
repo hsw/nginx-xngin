@@ -700,6 +700,74 @@ async fn non_utf8_str_reaches_sinks() {
     assert!(log.lock().unwrap().contains(&Ev::Finish(false)));
 }
 
+/// What [`RawSinker`] saw at `body_sink`: the `x-name` header bytes
+/// and the top-level field names.
+type SinkSeen = Arc<std::sync::Mutex<Option<(Option<Vec<u8>>, Vec<Vec<u8>>)>>>;
+
+/// Opens a sink for every tap, recording what it read from the view;
+/// `handle` answers deny, so a tap that missed `body_sink` shows.
+struct RawSinker {
+    log: Log,
+    seen: SinkSeen,
+}
+
+#[async_trait]
+impl AgentHandler for RawSinker {
+    async fn handle(&self, _req: &Request) -> Verdict {
+        Verdict::deny(403, "handle")
+    }
+
+    fn body_sink(&self, view: &NotifyView) -> Option<Box<dyn BodySink>> {
+        let names = view.fields().map(|(k, _)| k.to_vec()).collect();
+        *self.seen.lock().unwrap() = Some((view.header("x-name").map(<[u8]>::to_vec), names));
+        Some(Rec::new(&self.log, None))
+    }
+}
+
+#[tokio::test]
+async fn non_utf8_header_and_name_reach_sinks() {
+    // a header value and a top-level KV name that are not UTF-8: the
+    // owned decoder takes such a NOTIFY (lossily), so the view does too,
+    // and the sink reads the header's bytes as the engine sent them
+    let log: Log = Default::default();
+    let seen: SinkSeen = Default::default();
+    let mut c = spawn_conn(RawSinker {
+        log: log.clone(),
+        seen: seen.clone(),
+    });
+    handshake(&mut c).await;
+    let mut p = notify_payload(
+        "http-response",
+        &[
+            ("uri", Value::Str("/1".into())),
+            (
+                "headers",
+                Value::Kvl(vec![("x-name".into(), Value::Str("cafX".into()))]),
+            ),
+        ],
+    );
+    let at = p.windows(4).position(|w| w == b"cafX").unwrap();
+    p[at + 3] = 0xe9;
+    raw_str_kv(&mut p, "nX", b"v");
+    let at = p.windows(2).position(|w| w == b"nX").unwrap();
+    p[at + 1] = 0xff;
+    send(&mut c, &Frame::new(FT_NOTIFY, TAP, 1, 0, p)).await;
+    send(&mut c, &body(1, FL_BODY_LAST, 0, b"ab")).await;
+    let fs = settle(&mut c).await;
+    assert_eq!(verdict_sids(&fs), Vec::<u64>::new(), "went to handle");
+    let (header, names) = seen.lock().unwrap().take().expect("no body_sink");
+    assert_eq!(header.as_deref(), Some(&b"caf\xe9"[..]));
+    assert_eq!(
+        String::from_utf8_lossy(header.as_deref().unwrap()),
+        "caf\u{FFFD}"
+    );
+    assert!(names.contains(&b"n\xff".to_vec()), "{names:?}");
+    assert_eq!(
+        *log.lock().unwrap(),
+        [Ev::Chunk(b"ab".to_vec()), Ev::Finish(false), Ev::Drop]
+    );
+}
+
 #[tokio::test]
 async fn sink_burst_keeps_frame_order() {
     // a burst of interleaved tap frames in large reads: every chunk

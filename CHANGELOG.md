@@ -31,7 +31,11 @@
   (`chunk`, `finish` at `LAST` with the truncated flag, a plain drop on
   `ABORT`) instead of a buffered `Request`; `Flow::Stop` ends the tap
   and stops the copy, and `NotifyView` reads the NOTIFY in place,
-  without owned fields. A panic in sink code ends only its own tap.
+  without owned fields. It keeps STR values and KV names as bytes:
+  `get_str` is strict (`None` for a value that is not UTF-8), `header`
+  and `get_bytes` read any value, and a NOTIFY whose KV names are not
+  UTF-8 is still offered to `body_sink`. A panic in sink code ends only
+  its own tap.
   Sinks run inline on the conn's read loop, so they must stay cheap.
   Every other stream, async request bodies included, stays buffered.
   The Go SDK keeps its buffered API
