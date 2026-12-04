@@ -2428,7 +2428,7 @@ ngx_http_xngin_resp_notify_bound(ngx_http_request_t *r)
 
     /* no ctx: resp_notify never emits ja4h/ja4h-raw, so the request-
        side bound must not compute JA4H just to size them */
-    bound = ngx_http_xngin_notify_bound(r, NULL);
+    bound = ngx_http_xngin_notify_bound(r, NULL, NULL);
 
     part = &r->headers_out.headers.part;
     h = part->elts;
