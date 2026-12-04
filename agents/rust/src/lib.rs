@@ -27,3 +27,7 @@ mod server_tests;
 #[cfg(test)]
 #[path = "decode_tests.rs"]
 mod decode_tests;
+
+#[cfg(test)]
+#[path = "stream_decode_tests.rs"]
+mod stream_decode_tests;
