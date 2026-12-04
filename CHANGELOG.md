@@ -26,6 +26,11 @@
   compiles
 
 ### Added
+- `control_rate n|off` (`xngin_agent_group`, default `off`): the most
+  CONTROL frames a conn applies per second; the rest are dropped and
+  counted in `control_dropped`. Each ban is applied under the ban
+  zone's mutex, which every worker's ban lookups share, so a flooding
+  agent can serialise them; without a limit nothing changes
 - Rust SDK body sinks for response taps: `AgentHandler::body_sink`
   returns a `BodySink` that gets a tap's BODY frames as they arrive
   (`chunk`, `finish` at `LAST` with the truncated flag, a plain drop on
@@ -281,6 +286,9 @@
   instead of only under eviction pressure
 
 ### Fixed
+- A ban that a full ban store had no room for was lost without a
+  trace. It is now counted in `xngin_status` (`control_dropped`, per
+  group) and logged at `warn` at most once a second
 - `xngin_body_uninspectable deny` now also applies to requests served
   from the verdict cache: a body past `xngin_body_max` gets the 413,
   declared up front or chunked mid-upload, instead of being proxied
