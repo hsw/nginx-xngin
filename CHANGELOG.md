@@ -50,6 +50,16 @@
   `body_sink` count too. A tap that finds no slot free is skipped (no
   handler call; a plain `allow` stops the copy) and counted in
   `Server::stats().taps_skipped()`
+- SDK `decode::StreamDecoder` (Rust): push-mode decoding of a
+  response body that arrives in pieces, such as the BODY frames of an
+  `xngin_response async` tap. The codings and rules of `decode_body`
+  (one token, no trailing bytes, no truncation, the zstd and brotli
+  window limits); it never decodes a body `decode_body` refuses and
+  refuses a few crafted ones it accepts (see the rustdoc). Output goes
+  to a callback that can stop early, up to an output cap, with the
+  tail of earlier output in front for matches across pieces; identity
+  bodies pass through whole and uncapped, as in `decode_prefix`, with
+  no tail. Memory per stream does not grow with the body or the cap
 - CI `coverage` job: gcov/gcovr line, function and branch coverage
   of `module/` from the integration suite, in the job summary and
   as an HTML/Cobertura artifact
@@ -283,6 +293,10 @@
   it now sends the conn's configured value. After a reconnect a conn
   kept the previous agent's lower `max-streams`; it now negotiates
   afresh
+- Go SDK: each stream's context was cancelled only on ABORT. As a
+  child of the conn's context it stayed registered there, so a
+  long-lived engine conn kept one entry per stream it ever carried.
+  The context now ends when the stream does.
 - Rust SDK: an `early_verdict` that panics ends its stream at once;
   the SDK no longer buffers the rest of its body until `LAST` (for a
   tap, past the freed tap slot)
