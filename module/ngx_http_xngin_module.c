@@ -240,6 +240,13 @@ static ngx_command_t ngx_http_xngin_commands[] = {
       offsetof(ngx_http_xngin_loc_conf_t, res_oversize),
       NULL },
 
+    { ngx_string("xngin_tap_timeout"),
+      NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_TAKE1,
+      ngx_conf_set_msec_slot,
+      NGX_HTTP_LOC_CONF_OFFSET,
+      offsetof(ngx_http_xngin_loc_conf_t, tap_timeout),
+      &ngx_http_xngin_timeout_post },
+
     { ngx_string("xngin_cache_key"),
       NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_TAKE1,
       ngx_http_xngin_cache_key_set,
@@ -497,6 +504,7 @@ ngx_http_xngin_create_loc_conf(ngx_conf_t *cf)
     lcf->body_replace = NGX_CONF_UNSET;
     lcf->upload_drain = NGX_CONF_UNSET;
     lcf->response = NGX_CONF_UNSET_UINT;
+    lcf->tap_timeout = NGX_CONF_UNSET_MSEC;
     lcf->res_body_max = NGX_CONF_UNSET_SIZE;
     lcf->res_oversize = NGX_CONF_UNSET_UINT;
     lcf->cache_key = NGX_CONF_UNSET_PTR;
@@ -576,6 +584,8 @@ ngx_http_xngin_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
     ngx_conf_merge_value(conf->upload_drain, prev->upload_drain, 1);
     ngx_conf_merge_uint_value(conf->response, prev->response,
                               XNAP_RESP_OFF);
+    ngx_conf_merge_msec_value(conf->tap_timeout, prev->tap_timeout,
+                              XNAP_TAP_TIMEOUT);
 
     /* xngin_response_types unset at every level: all types, as "*" */
     if (conf->res_types_keys == NULL && prev->res_types_keys == NULL
@@ -885,7 +895,7 @@ ngx_http_xngin_agent_conf(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
                                           value[i].len - 12);
                 if (a->max_streams == (ngx_uint_t) NGX_ERROR
                     || a->max_streams == 0
-                    || a->max_streams > XNAP_STREAM_TABLE_CAP)
+                    || a->max_streams > XNAP_MAX_STREAMS)
                 {
                     return "invalid max_streams";
                 }
@@ -974,7 +984,7 @@ ngx_http_xngin_agent_conf(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     if (ngx_strcmp(value[0].data, "max_streams") == 0) {
         g->max_streams = ngx_atoi(value[1].data, value[1].len);
         if (g->max_streams == (ngx_uint_t) NGX_ERROR || g->max_streams == 0
-            || g->max_streams > XNAP_STREAM_TABLE_CAP)
+            || g->max_streams > XNAP_MAX_STREAMS)
         {
             return "invalid max_streams";
         }

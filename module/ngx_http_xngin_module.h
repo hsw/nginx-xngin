@@ -71,9 +71,16 @@
 /* absolute ceiling on a frame we will emit: keeps the frame-len arithmetic
  * in ngx_http_xngin_conn_queue() far away from a size_t wrap */
 #define XNAP_MAX_FRAME_HARD     (16 * 1024 * 1024)
-#define XNAP_DEFAULT_MAX_STREAM 256
-#define XNAP_STREAM_TABLE_CAP   512
+#define XNAP_DEFAULT_MAX_STREAM 4096
+/* max_streams bound; each conn's stream table is the next power of two
+   >= 2 x its max_streams (16 B a slot: 2 MiB at this bound) */
+#define XNAP_MAX_STREAMS        65536
+/* default send_queue: 4 x max_frame x max_streams, at most this (the
+   value at 512 streams and 16 KiB frames): it bounds what a stalled
+   agent costs, it is no reservation per stream */
+#define XNAP_SEND_QUEUE_DEFAULT_MAX  ((size_t) 32 * 1024 * 1024)
 #define XNAP_PKT_NCLASS         3   /* freelist size classes */
+#define XNAP_STAGE_MIN          512 /* smallest tap staging pkt (data[]) */
 #define XNAP_RBUF_SIZE          65536
 #define XNAP_MAX_WEIGHT         256  /* server weight= upper bound */
 #define XNAP_MAX_TIMEOUT        600000 /* xngin_timeout and step timeout=
@@ -136,9 +143,10 @@
    request frames */
 #define XNAP_TAP_NOTSENT_LOWAT  (64 * 1024)
 
-/* a tap still open after this long (ms; a slow client paces it) is
-   ended with LAST|TRUNCATED, freeing its stream slot */
-#define XNAP_TAP_DEADLINE   10000
+/* xngin_tap_timeout default (ms): a tap still open after this long (a
+   slow upstream or client paces it) ends LAST|TRUNCATED, freeing its
+   stream slot */
+#define XNAP_TAP_TIMEOUT    10000
 
 extern ngx_module_t ngx_http_xngin_module;
 
@@ -242,7 +250,11 @@ struct ngx_http_xngin_conn_s {
     ngx_uint_t              streams_cap;
     ngx_uint_t              nstreams;
     uint64_t                next_sid;   /* odd ids */
-    ngx_uint_t              max_streams;
+    ngx_uint_t              max_streams; /* negotiated: the smaller of
+                                            max_streams_conf and the
+                                            agent's */
+    ngx_uint_t              max_streams_conf; /* configured; sizes the
+                                            table, sent in ENGINE_HELLO */
     size_t                  max_frame;
     uint32_t                agent_caps;
 
@@ -329,7 +341,7 @@ struct ngx_http_xngin_group_s {
     ngx_uint_t               tap_sent;    /* async response taps opened */
     ngx_uint_t               tap_trunc;   /* ... ended LAST|TRUNCATED: cut
                                              at res_body_max, at
-                                             XNAP_TAP_DEADLINE, at the
+                                             xngin_tap_timeout, at the
                                              first file-backed buf or at
                                              the tap share of the send
                                              queue */
@@ -508,7 +520,10 @@ struct ngx_http_xngin_ctx_s {
                                                 frame being filled across
                                                 body-filter calls */
     size_t                    tap_fill;      /* ... payload bytes in it */
-    size_t                    tap_pcap;      /* ... its payload capacity */
+    size_t                    tap_pcap;      /* ... the frame's payload
+                                                once full: the pkt holds
+                                                only the bytes at hand
+                                                (conn_pkt_stage) */
     ngx_http_xngin_ctx_t     *parent;        /* req ctx, when is_resp */
     ngx_http_xngin_ctx_t     *resp_ctx;      /* resp ctx, when !is_resp */
     ngx_chain_t              *resp_held;
@@ -601,6 +616,7 @@ typedef struct {
     ngx_flag_t                body_replace;
     ngx_flag_t                upload_drain;
     ngx_uint_t                response;      /* XNAP_RESP_* */
+    ngx_msec_t                tap_timeout;   /* xngin_tap_timeout */
     ngx_array_t              *res_types_keys;
     ngx_hash_t                res_types;     /* empty: every type */
     size_t                    res_body_max;
@@ -693,6 +709,8 @@ u_char     *ngx_http_xngin_conn_pkt_reserve(ngx_http_xngin_conn_t *c,
 ngx_int_t   ngx_http_xngin_conn_pkt_commit(ngx_http_xngin_conn_t *c,
                 ngx_xnap_pkt_t *pkt, u_char type, uint32_t flags,
                 uint64_t sid, uint64_t fid, size_t payload_len);
+ngx_int_t   ngx_http_xngin_conn_pkt_stage(ngx_http_xngin_conn_t *c,
+                ngx_xnap_pkt_t **pkt, size_t need, size_t full);
 
 void        ngx_http_xngin_conn_flush_conn(ngx_http_xngin_conn_t *c);
 void        ngx_http_xngin_conn_post(ngx_http_xngin_conn_t *c);

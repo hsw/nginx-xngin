@@ -26,6 +26,9 @@
   compiles
 
 ### Added
+- `xngin_tap_timeout <time>` (server, location; 1ms–10m, default 10s):
+  how long an async response tap may stay open before it ends
+  `LAST|TRUNCATED` (was a fixed 10 s)
 - `control_rate n|off` (`xngin_agent_group`, default `off`): the most
   CONTROL frames a conn applies per second; the rest are dropped and
   counted in `control_dropped`. Each ban is applied under the ban
@@ -184,6 +187,15 @@
   SECURITY.md, CONTRIBUTING.md, CI workflow, issue/PR templates
 
 ### Changed
+- Default `max_streams` 4096 (was 256); `max_streams` and `server
+  max_streams=` accept 1–65536 (was 1–512). Each agent conn's stream
+  table is sized from its `max_streams` (a power of two ≥ 2 ×
+  `max_streams`, 16 B a slot: 128 KiB per conn at 4096) instead of a
+  fixed 512 slots, so a worker keeps more than 512 async response taps
+  open. The default `send_queue` (4 × max-frame-size × `max_streams`)
+  is capped at 32 MiB, its old largest value. The Go and Rust SDKs
+  default to 4096 max-streams too (Go `DefaultMaxStreams`, Rust
+  `DEFAULT_MAX_STREAMS`)
 - Rust SDK: verdicts and other frames answered in one read pass go out
   as one batch, and a plain `allow` is sent with a pre-encoded payload;
   no change on the wire
@@ -290,6 +302,13 @@
   finalized the request as 499 but nothing ran the posted terminate:
   the request, its log line and the client fd stayed until the next
   event on that conn (CLOSE-WAIT). It now closes at once
+- An async response tap waiting for more body bytes held a whole frame
+  (up to 16 KiB, not charged to `send_queue`) from its first bytes on;
+  it now holds about the bytes it has staged
+- ENGINE_HELLO advertised `max-streams` 256 whatever `max_streams` was;
+  it now sends the conn's configured value. After a reconnect a conn
+  kept the previous agent's lower `max-streams`; it now negotiates
+  afresh
 - A ban that a full ban store had no room for was lost without a
   trace. It is now counted in `xngin_status` (`control_dropped`, per
   group) and logged at `warn` at most once a second
