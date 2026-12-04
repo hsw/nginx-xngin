@@ -1,0 +1,91 @@
+"""CONTROL ops from an agent: a per-conn budget bounds how many are
+applied per second, and bans that are not stored (over the budget, or
+no room in the ban store) are counted and logged."""
+
+import json
+import time
+
+STATUS = "location = /status { xngin_status; }"
+BUDGET = 4096      # CONTROL ops applied per conn per second
+
+
+def _group(s):
+    st, _, body = s.request("/status")
+    assert st == 200, st
+    return json.loads(body)["groups"][0]
+
+
+def _drop_lines(s):
+    return [ln for ln in s.error_log().splitlines()
+            if "CONTROL ops dropped" in ln]
+
+
+def _wait(pred, timeout, what):
+    deadline = time.monotonic() + timeout
+    while True:
+        v = pred()
+        if v:
+            return v
+        if time.monotonic() > deadline:
+            raise AssertionError(f"timed out waiting for {what}")
+        time.sleep(0.05)
+
+
+def test_control_flood_over_budget_dropped_and_counted(stack):
+    """An agent pushing three seconds' worth of bans at once: the ops
+    over the per-second budget are dropped, counted in xngin_status and
+    logged at most once a second; a ban pushed in a later second still
+    applies."""
+    flood = [{"op": "ban-ip",
+              "ip": "10.%d.%d.%d" % (i >> 16, (i >> 8) & 0xff, i & 0xff),
+              "ttl": 60}
+             for i in range(3 * BUDGET)]
+    rules = {"default": {"action": "allow"}, "rules": [
+        {"match": {"uri_contains": "/flood"},
+         "verdict": {"action": "allow"},
+         "behavior": {"control": flood}},
+        {"match": {"uri_contains": "/banme"},
+         "verdict": {"action": "allow"},
+         "behavior": {"control": {"op": "ban-ip", "ip": "127.0.0.1",
+                                  "ttl": 60}}}]}
+    s = stack(agents_rules=[rules], loc_blocks=STATUS).start()
+    assert s.request("/flood")[0] == 200
+    g = _wait(lambda: (lambda g: g if g.get("control_dropped", 0)
+                       >= BUDGET else None)(_group(s)), 5,
+              f"control_dropped >= {BUDGET}")
+    assert g["control_dropped"] <= 2 * BUDGET, g
+    lines = _drop_lines(s)
+    assert 1 <= len(lines) <= 3, lines
+    time.sleep(1.1)        # a new budget second
+    assert s.request("/banme")[0] == 200
+    time.sleep(0.3)
+    assert s.request("/")[0] == 403
+
+
+def test_control_ban_store_full_drop_counted(stack):
+    """A ban zone filled by long ban-ja4 keys has no slab page left for
+    a short ban-ip entry, and there is no ip ban to evict for it: that
+    ban is dropped. It must be counted and logged, not lost
+    silently."""
+    fill = [{"op": "ban-ja4", "ja4": "t13d%04d" % i + "x" * 240,
+             "ttl": 600}
+            for i in range(400)]
+    rules = {"default": {"action": "allow"}, "rules": [
+        {"match": {"uri_contains": "/fill"},
+         "verdict": {"action": "allow"},
+         "behavior": {"control": fill}},
+        {"match": {"uri_contains": "/banme"},
+         "verdict": {"action": "allow"},
+         "behavior": {"control": {"op": "ban-ip", "ip": "127.0.0.1",
+                                  "ttl": 60}}}]}
+    s = stack(agents_rules=[rules], loc_blocks=STATUS,
+              main_extra="xngin_ban_zone bans:80k;").start()
+    assert s.request("/fill")[0] == 200
+    time.sleep(0.5)
+    assert s.request("/banme")[0] == 200
+    time.sleep(0.3)
+    assert s.request("/")[0] == 200, "the ban was stored"
+    g = _wait(lambda: (lambda g: g if g.get("control_dropped", 0) >= 1
+                       else None)(_group(s)), 5, "control_dropped >= 1")
+    assert g["control_dropped"] == 1, g
+    assert _drop_lines(s), "no log line for the dropped ban"
