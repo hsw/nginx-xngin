@@ -450,6 +450,33 @@ def test_stop_writes_every_queued_event(stack, tmp_path, leak_watch_bin,
         be.close()
 
 
+def test_sighup_reopens_events(stack, tmp_path, leak_watch_bin):
+    """a rotation renames --events and sends SIGHUP: the agent goes on
+    in a new file at the path, and the renamed one keeps what came
+    before"""
+    routes = {u: _route("text/html", _page(b"SQL syntax error"))
+              for u in ("/a", "/b")}
+    be = Backend(routes)
+    try:
+        s, ev = _start(stack, tmp_path, leak_watch_bin, be, "--pm-file", PM)
+        assert raw_get(s.listen_port, "/w/a", headers=HOST)[0] == 200
+        assert [e["uri"] for e in _events(ev, 1)] == ["/w/a"]
+        old = tmp_path / "events.jsonl.1"
+        os.rename(ev, old)
+        s.agents[0].proc.send_signal(signal.SIGHUP)
+        end = time.time() + 5
+        while not ev.exists() and time.time() < end:
+            time.sleep(0.05)
+        assert ev.exists(), "no new events file after SIGHUP"
+        assert raw_get(s.listen_port, "/w/b", headers=HOST)[0] == 200
+        assert [e["uri"] for e in _events(ev, 1)] == ["/w/b"]
+        assert [json.loads(x)["uri"] for x in
+                old.read_text().splitlines()] == ["/w/a"]
+        assert s.agents[0].proc.poll() is None
+    finally:
+        be.close()
+
+
 def test_events_file_mode(tmp_path, leak_watch_bin):
     """an events file the agent creates is 0640 less the umask; an
     existing one keeps its mode (the agent opens it, then fails to

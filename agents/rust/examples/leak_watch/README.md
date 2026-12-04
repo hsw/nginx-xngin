@@ -204,9 +204,12 @@ queued, prints a last stats line (unless `--stats-interval 0`) and
 exits 0. Events still queued when it is killed (SIGKILL) or crashes are
 lost.
 
-`--events PATH` is opened once, at startup, and never reopened. A
-logrotate that renames the file leaves the agent writing to the renamed
-one: use `copytruncate`, or restart the agent after a rotation.
+SIGHUP reopens `--events PATH`: after a rotation renamed the file, the
+agent writes what it still buffers to the renamed one and goes on in a
+new file at the path (a reopen that fails keeps the old file, and says
+so on stderr). In logrotate, rename and send SIGHUP in `postrotate`
+rather than use `copytruncate`, which can lose lines written during
+the copy.
 
 Events hold client addresses and full URIs, query strings included.
 A file the agent creates gets mode 0640 (less the umask); an existing
@@ -235,6 +238,7 @@ ExecStart=/usr/local/bin/leak_watch \
     --listen unix:/run/leak_watch/leak.sock \
     --pm-file /etc/leak_watch/leaks.txt \
     --events /var/log/leak_watch/leaks.jsonl --tap-max 64
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 # a decoder's state is not bounded by --max-decoded (up to 16 MiB for a
 # brotli window): size this, and --tap-max, from a load test
@@ -245,7 +249,8 @@ WantedBy=multi-user.target
 ```
 
 nginx then names `server unix:/run/leak_watch/leak.sock;` in the
-agent group. The stats lines go to the journal.
+agent group. The stats lines go to the journal; `systemctl reload`
+reopens the events file.
 
 ## Scaling
 

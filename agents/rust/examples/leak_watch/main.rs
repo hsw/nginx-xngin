@@ -11,6 +11,7 @@
 //! Defaults: see `usage`. A bad command line or list exits with status
 //! 2; failing to open --events, start the runtime or listen, with 1.
 //! SIGTERM or SIGINT: stop listening, write every queued event, exit 0.
+//! SIGHUP: reopen --events (after a rotation renamed it).
 //!
 //! nginx copies response bodies to the agent with `xngin_response
 //! async` (a tap: the client never waits for the agent). Each body is
@@ -36,8 +37,8 @@ mod watch;
 use std::fs::OpenOptions;
 use std::io::{BufWriter, Write};
 use std::os::unix::fs::OpenOptionsExt;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::mpsc::sync_channel;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::mpsc::{sync_channel, RecvTimeoutError};
 use std::time::Duration;
 
 use tokio::signal::unix::{signal, SignalKind};
@@ -96,6 +97,25 @@ fn open_events(path: &str) -> std::io::Result<std::fs::File> {
         .append(true)
         .mode(0o640)
         .open(path)
+}
+
+/// Set on SIGHUP: the writer reopens --events.
+static REOPEN: AtomicBool = AtomicBool::new(false);
+
+/// How often the idle writer looks at [`REOPEN`].
+const WRITER_TICK: Duration = Duration::from_millis(100);
+
+/// SIGHUP: write out what the old file still has buffered, then go on in
+/// a fresh open of `path` (a rotation renamed the old one). If the open
+/// fails, keep writing to the old file.
+fn reopen(w: &mut BufWriter<Box<dyn Write + Send>>, path: &str) {
+    if let Err(e) = w.flush() {
+        write_failed(e);
+    }
+    match open_events(path) {
+        Ok(f) => *w = BufWriter::new(Box::new(f)),
+        Err(e) => say!("leak_watch: reopen {path}: {e}; still writing to the old file"),
+    }
 }
 
 /// A bad command line or list: exit 2.
@@ -223,18 +243,30 @@ fn main() {
     } else {
         Box::new(open_events(&o.events).unwrap_or_else(|e| fail(&format!("{}: {e}", o.events))))
     };
+    let path = (o.events != "-").then(|| o.events.clone());
     let writer = std::thread::spawn(move || {
         let mut w = BufWriter::new(out);
-        while let Ok(line) = rx.recv() {
-            put(&mut w, line);
-            while let Ok(more) = rx.try_recv() {
-                put(&mut w, more);
+        loop {
+            match rx.recv_timeout(WRITER_TICK) {
+                Ok(line) => {
+                    put(&mut w, line);
+                    while let Ok(more) = rx.try_recv() {
+                        put(&mut w, more);
+                    }
+                    if let Err(e) = w.flush() {
+                        write_failed(e);
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                // every sender is gone: the queue is drained and flushed
+                Err(RecvTimeoutError::Disconnected) => break,
             }
-            if let Err(e) = w.flush() {
-                write_failed(e);
+            if REOPEN.swap(false, Relaxed) {
+                if let Some(p) = &path {
+                    reopen(&mut w, p);
+                }
             }
         }
-        // every sender is gone: the queue is drained and flushed
     });
 
     let watch = Watch::new(m, o.max_decoded, tx);
@@ -270,6 +302,14 @@ fn main() {
         // stops the agent cleanly
         let on = |k| signal(k).unwrap_or_else(|e| fail(&format!("signals: {e}")));
         let (mut term, mut int) = (on(SignalKind::terminate()), on(SignalKind::interrupt()));
+        // SIGHUP reopens --events (a no-op for stdout); unhandled, it
+        // would kill the agent
+        let mut hup = on(SignalKind::hangup());
+        tokio::spawn(async move {
+            while hup.recv().await.is_some() {
+                REOPEN.store(true, Relaxed);
+            }
+        });
         if o.stats_interval > 0 {
             let every = Duration::from_secs(o.stats_interval);
             tokio::spawn(async move {
