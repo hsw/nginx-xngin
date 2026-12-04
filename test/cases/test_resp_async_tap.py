@@ -2755,7 +2755,12 @@ def test_tap_abort_frees_the_stream(stack, tmp_path, how):
         _aborted(rs[0], src)
         assert stats["aborts"] == 1 and stats["verdicts"] == 0, stats
         if how == "client_gone_cached":
-            assert "/t/ab" in be.done      # read to the end for the cache
+            # read to the end for the cache (the backend logs the reply
+            # after its last pace sleep, which may trail the ABORT)
+            end = time.monotonic() + 5
+            while "/t/ab" not in be.done and time.monotonic() < end:
+                time.sleep(0.05)
+            assert "/t/ab" in be.done
         assert _conn_streams(s) == [0]
         _next_tap_works(s, "/t/ok", HTML)
         stats = s.agents[0].stats()
@@ -2796,7 +2801,8 @@ def test_tap_abort_when_a_frame_cannot_be_queued(stack, end):
         r=raw_get(s.listen_port, "/t/rh", timeout=10)))
     t.start()
     try:
-        wait_stats(s.agents[0], lambda x: x["rehellos"] == 1)
+        assert wait_stats(s.agents[0],
+                          lambda x: x["rehellos"] == 1)["rehellos"] == 1
         time.sleep(0.2)             # the engine has read the AGENT_HELLO
         gate.set()
         t.join(10)
@@ -2829,8 +2835,9 @@ def test_tap_flush_without_queue_room_truncates(stack):
     drops that frame.  send_queue 16k on a group that also inspects
     requests leaves taps 8k: the NOTIFY (4k pkt class) fits, the first
     frame of a body of unknown length (16k class) never does.  The
-    agent is stalled meanwhile and gets the LAST|TRUNCATED once it
-    reads again; the client gets every byte"""
+    agent stops reading for a while after a primer request, and the
+    LAST|TRUNCATED is still there when it reads again; the client gets
+    every byte"""
     src = _big_html()[:3000]
     ct = {"Content-Type": "text/html"}
     rules = dict(ALLOW, res_rules=[{"match": {"uri_contains": "/t/prime"},
