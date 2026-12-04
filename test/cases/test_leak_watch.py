@@ -170,8 +170,9 @@ def test_pm_hits_in_every_encoding(stack, tmp_path, leak_watch_bin):
         assert by["/w/plain"]["ct"] == "text/html"
         assert by["/w/json"]["ct"] == "application/json"
         assert by["/w/plain"]["truncated"] is False
-        # the tap of /late is cut (130 KB body, 64k tap): truncated
-        assert by["/w/late"]["truncated"] is True
+        # the hit stops the tap of /late (130 KB body, 64k tap) before
+        # BODY LAST, whose TRUNCATED flag the event would report
+        assert by["/w/late"]["truncated"] is False
         if "/w/json-br" in by:
             assert by["/w/json-br"]["encoding"] == "br"
         if "/w/json-zst" in by:

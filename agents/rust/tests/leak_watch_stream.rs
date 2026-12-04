@@ -18,7 +18,7 @@ use common::{
     zst, Notify,
 };
 use phrases::{Matcher, RE_WINDOW};
-use watch::{Watch, RES_BODY_MAX};
+use watch::Watch;
 use xngin_rs::decode::{Outcome, Progress, StreamDecoder};
 use xngin_rs::{enc_varint, AgentHandler, Flow, NotifyView, FL_NOTIFY_ASYNC, FL_NOTIFY_HAS_BODY};
 
@@ -193,14 +193,13 @@ fn hit_split_between_two_pushes_at(cap: usize) {
 // ---------- the response sink ----------
 
 fn watch() -> (Watch, Receiver<String>) {
-    watch_with(pm(), 64 * 1024, RES_BODY_MAX)
+    watch_with(pm(), 64 * 1024)
 }
 
-/// `max_decoded`: --max-decoded; `res_body_max`: --res-body-max
-/// (independent)
-fn watch_with(m: Matcher, max_decoded: usize, res_body_max: usize) -> (Watch, Receiver<String>) {
+/// `max_decoded`: --max-decoded
+fn watch_with(m: Matcher, max_decoded: usize) -> (Watch, Receiver<String>) {
     let (tx, rx) = sync_channel(64);
-    (Watch::new(m, max_decoded, res_body_max, tx), rx)
+    (Watch::new(m, max_decoded, tx), rx)
 }
 
 /// A tap with one Content-Encoding header (none for `None`) and a
@@ -260,7 +259,7 @@ fn sink_hit_stops_at_once_with_the_event() {
 }
 
 fn sink_hit_stops_at_once_with_the_event_at(dec: usize) {
-    let (w, rx) = watch_with(pm(), dec, RES_BODY_MAX);
+    let (w, rx) = watch_with(pm(), dec);
     let mut body = b"<pre>".repeat(3000);
     body.extend_from_slice(b"PHP Fatal ERROR: Uncaught");
     body.extend(b"z".repeat(40_000));
@@ -282,44 +281,53 @@ fn sink_hit_stops_at_once_with_the_event_at(dec: usize) {
     let c = w.counters();
     assert_eq!((c.responses, c.hits, c.truncated), (1, 1, 0));
 
-    // gzip, fed in odd sizes; a Content-Length past the engine's tap
-    // cap (--res-body-max) means the engine would have cut the body:
-    // reported truncated
+    // gzip, fed in odd sizes
     let mut big = body.clone();
     big.extend(noise(200_000));
     let data = gz(&big);
-    assert!(data.len() > RES_BODY_MAX);
     let (_, stopped) = drive(&w, &view(Some("gzip"), Some(data.len())), &data, 333, false);
     assert!(stopped);
     let e = event(&rx);
     assert_eq!(e["matched"], "Fatal error");
     assert_eq!(e["encoding"], "gzip");
-    assert_eq!(e["truncated"], true);
-    // the engine's body-len wins over a (filterable) Content-Length
-    let mut n = Notify::ce("gzip");
-    n.body_len = Some(data.len() as u64);
-    drive(&w, &n.view(), &data, 333, false);
-    assert_eq!(event(&rx)["truncated"], true);
-    n.cl_header = Some(1 << 20);
-    n.body_len = Some(100);
-    drive(&w, &n.view(), &data, 333, false);
-    assert_eq!(event(&rx)["truncated"], false);
+    assert_eq!(e["truncated"], false);
 }
 
 #[test]
-fn sink_truncated_without_a_declared_length() {
-    // no body-len, no Content-Length: truncated means "the tap cap was
-    // already reached" when the hit stops the sink
-    let (w, rx) = watch_with(pm(), 64 * 1024, 1000);
-    let mut early = b"x Fatal error ".to_vec();
-    early.extend(vec![b'z'; 3000]);
-    drive(&w, &view(None, None), &early, 500, false);
-    assert_eq!(event(&rx)["truncated"], false);
-    let mut late = vec![b'z'; 1200];
-    late.extend_from_slice(b" Fatal error");
-    drive(&w, &view(None, None), &late, 500, false);
-    assert_eq!(event(&rx)["truncated"], true);
+fn sink_truncated_is_the_last_frame_flag_or_the_cap() {
+    // `truncated` is the TRUNCATED flag of BODY LAST, or the scan's own
+    // cut at --max-decoded; nothing is guessed from a declared length
+    let (w, rx) = watch();
+    let n = Notify {
+        cl_header: Some(1 << 20),
+        body_len: Some(1 << 20),
+        ..Notify::default()
+    };
+    let clean = page(10_000);
+    drive(&w, &n.view(), &clean, 4096, false);
+    assert_eq!(w.counters().truncated, 0);
+    drive(&w, &view(None, None), &clean, 4096, true);
     assert_eq!(w.counters().truncated, 1);
+    assert!(rx.try_recv().is_err());
+    // a hit stops the tap before LAST: its flag is never seen
+    let body = [page(3_000), b"Fatal error".to_vec(), page(3_000)].concat();
+    assert!(drive(&w, &n.view(), &body, 1000, true).1);
+    assert_eq!(event(&rx)["truncated"], false);
+    assert_eq!(w.counters().truncated, 1);
+
+    // identity at a 4 KiB cap: a body of exactly the cap is whole, one
+    // byte more is cut
+    let (w, rx) = watch_with(pm(), 4096);
+    drive(&w, &view(None, None), &[b'q'; 4096], 1000, false);
+    assert_eq!(w.counters().truncated, 0);
+    assert!(drive(&w, &view(None, None), &[b'q'; 4097], 1000, false).1);
+    assert_eq!(w.counters().truncated, 1);
+    // a hit in the frame that crosses the cap: the event says truncated
+    let body = [vec![b'q'; 4000], b"Fatal error".to_vec(), vec![b'q'; 1000]].concat();
+    assert!(drive(&w, &view(None, None), &body, body.len(), false).1);
+    assert_eq!(event(&rx)["truncated"], true);
+    let c = w.counters();
+    assert_eq!((c.responses, c.truncated, c.hits), (3, 2, 1));
 }
 
 /// A body made of `a` then `b`, cut into BODY frames between them, in
@@ -362,7 +370,7 @@ fn sink_phrase_across_a_frame_boundary_in_every_coding() {
         let a = [page(5_000), b"xx SQL syn".to_vec()].concat();
         let b = [b"tax error yy".to_vec(), page(3_000)].concat();
         for (enc, wire, cut) in split_bodies(&a, &b) {
-            let (w, rx) = watch_with(m.clone(), 64 * 1024, RES_BODY_MAX);
+            let (w, rx) = watch_with(m.clone(), 64 * 1024);
             let (n, stopped) = drive_pieces(
                 &w,
                 &Notify::ce(header(enc)).view(),
@@ -396,7 +404,7 @@ fn sink_long_phrase_across_a_frame_boundary_in_every_coding() {
         let a = [page(5_000), long.as_bytes()[..150].to_vec()].concat();
         let b = [long.as_bytes()[150..].to_vec(), page(3_000)].concat();
         for (enc, wire, cut) in split_bodies(&a, &b) {
-            let (w, rx) = watch_with(m.clone(), 64 * 1024, RES_BODY_MAX);
+            let (w, rx) = watch_with(m.clone(), 64 * 1024);
             let (n, stopped) = drive_pieces(
                 &w,
                 &Notify::ce(header(enc)).view(),
@@ -425,7 +433,7 @@ fn sink_identity_phrase_across_many_small_frames() {
         body.extend_from_slice(b"Traceback (most recent call last):");
         body.extend(page(1_000));
         for size in [1, 2, 5, 13] {
-            let (w, rx) = watch_with(m.clone(), 64 * 1024, RES_BODY_MAX);
+            let (w, rx) = watch_with(m.clone(), 64 * 1024);
             let (n, stopped) = drive(&w, &view(None, None), &body, size, false);
             assert!(stopped, "{} {size}", m.kind());
             assert_eq!(
@@ -455,7 +463,7 @@ fn sink_regex_beyond_the_window_is_a_known_miss() {
     ] {
         for (enc, wire, cut) in split_bodies(a, &tail) {
             let m = Matcher::re(text, false, window).unwrap();
-            let (w, rx) = watch_with(m, 64 * 1024, RES_BODY_MAX);
+            let (w, rx) = watch_with(m, 64 * 1024);
             let (_, stopped) = drive_pieces(
                 &w,
                 &Notify::ce(header(enc)).view(),
@@ -501,7 +509,7 @@ fn sink_sniffs_a_body_without_content_encoding() {
 
 fn sink_sniffs_a_body_without_content_encoding_at(dec: usize) {
     // xngin_header_include may filter Content-Encoding out of the NOTIFY
-    let (w, rx) = watch_with(pm(), dec, RES_BODY_MAX);
+    let (w, rx) = watch_with(pm(), dec);
     let mut p = page(20_000);
     p.splice(9_000..9_000, b"SQL syntax error".iter().copied());
     for (data, enc) in [(gz(&p), "gzip"), (zst(&p), "zstd")] {
@@ -555,7 +563,7 @@ fn sink_sniffs_a_magic_split_across_frames() {
 }
 
 fn sink_sniffs_a_magic_split_across_frames_at(dec: usize) {
-    let (w, rx) = watch_with(pm(), dec, RES_BODY_MAX);
+    let (w, rx) = watch_with(pm(), dec);
     let mut p = page(20_000);
     p.splice(9_000..9_000, b"SQL syntax error".iter().copied());
     let mut n = 0;
@@ -607,7 +615,7 @@ fn sink_hit_before_a_corrupt_block_is_found_in_any_split_at(dec: usize) {
     // decoded before the failure is scanned, in one BODY frame or many.
     // Not br: how much output before a corrupt part reaches the scan
     // depends on where the frames cut it (see StreamDecoder).
-    let (w, rx) = watch_with(pm(), dec, RES_BODY_MAX);
+    let (w, rx) = watch_with(pm(), dec);
     let mut p = page(6_000);
     p.splice(5_000..5_000, b"SQL syntax error".iter().copied());
     let mut n = 0;
@@ -694,7 +702,7 @@ fn sink_clean_page_finishes_with_counters() {
 }
 
 fn sink_clean_page_finishes_with_counters_at(dec: usize) {
-    let (w, rx) = watch_with(pm(), dec, RES_BODY_MAX);
+    let (w, rx) = watch_with(pm(), dec);
     let p = page(32 * 1024);
     for (ce, data) in [
         (None, p.clone()),
@@ -737,8 +745,7 @@ fn sink_hit_in_the_last_chunk_and_empty_body() {
     assert!(stopped);
     let e = event(&rx);
     assert_eq!(e["matched"], "Fatal error");
-    // a Stop never sees the LAST frame's TRUNCATED flag: guessed from
-    // the length seen (< --res-body-max)
+    // a Stop never sees the LAST frame's TRUNCATED flag
     assert_eq!(e["truncated"], false);
     // empty body: finish only, nothing to find or decode
     drive(&w, &view(None, None), b"", 5, false);
@@ -812,7 +819,7 @@ fn sink_identity_body_capped_at_max_decoded() {
     assert!(drive(&w, &view(None, None), &exact, 4096, false).1);
     assert_eq!(event(&rx)["matched"], "Fatal error");
     // a larger cap finds the hit
-    let (w, rx) = watch_with(pm(), 1 << 20, RES_BODY_MAX);
+    let (w, rx) = watch_with(pm(), 1 << 20);
     assert!(drive(&w, &view(None, None), &p, 4096, false).1);
     assert_eq!(event(&rx)["matched"], "Fatal error");
 }
@@ -864,19 +871,20 @@ fn sink_small_raw_tap_inflates_past_the_default_window() {
     );
     let v = view(Some("gzip"), Some(data.len()));
 
-    let (w, rx) = watch_with(pm(), 1 << 20, tap);
+    let (w, rx) = watch_with(pm(), 1 << 20);
     let (_, stopped) = drive_tap(&w, &v, raw);
     assert!(stopped);
     let e = event(&rx);
     assert_eq!(e["matched"], "Traceback (most recent call last)");
-    assert_eq!(e["truncated"], true);
+    // the hit stops the tap before LAST and its TRUNCATED flag
+    assert_eq!(e["truncated"], false);
     let c = w.counters();
     assert_eq!(
         (c.responses, c.hits, c.decode_partial, c.decode_error),
         (1, 1, 0, 0)
     );
 
-    let (w, rx) = watch_with(pm(), 64 * 1024, tap);
+    let (w, rx) = watch_with(pm(), 64 * 1024);
     let (n, stopped) = drive_tap(&w, &v, raw);
     assert!(stopped && n < raw.len() / (16 * 1024 - 32), "{n}");
     assert!(rx.try_recv().is_err());
@@ -894,7 +902,7 @@ fn sink_small_raw_tap_inflates_past_the_default_window() {
 
     // no hit at 1 MiB: the whole tap is decoded, cut mid-stream
     let clean = gz(&page(4 << 20));
-    let (w, rx) = watch_with(pm(), 1 << 20, tap);
+    let (w, rx) = watch_with(pm(), 1 << 20);
     let (_, stopped) = drive_tap(&w, &v, &clean[..tap]);
     assert!(!stopped);
     assert!(rx.try_recv().is_err());
@@ -919,7 +927,7 @@ fn sink_large_raw_tap_stops_at_the_decoded_cap() {
             (p[..dec].to_vec(), Outcome::Capped),
             "{dec}"
         );
-        let (w, rx) = watch_with(pm(), dec, tap);
+        let (w, rx) = watch_with(pm(), dec);
         let (n, stopped) = drive_tap(&w, &view(Some("gzip"), Some(data.len())), raw);
         assert!(stopped && n < frames, "{dec}: {n} of {frames} frames");
         assert!(rx.try_recv().is_err());
@@ -929,24 +937,5 @@ fn sink_large_raw_tap_stops_at_the_decoded_cap() {
             (1, 1, 0, 0),
             "{dec}"
         );
-    }
-}
-
-#[tokio::test]
-async fn sink_and_handle_agree_on_a_held_body() {
-    // the same response through `handle` (a held body) and the sink
-    let mut p = page(30_000);
-    p.splice(20_000..20_000, b"SQL syntax error".iter().copied());
-    for enc in ["", "gzip", "zlib", "deflate", "br", "zstd"] {
-        let n = Notify::ce(header(enc));
-        let data = encode(enc, &p);
-        let (w, rx) = watch();
-        assert_eq!(w.handle(&n.request(&data, false)).await.action, "allow");
-        let held = event(&rx);
-        assert!(drive(&w, &n.view(), &data, 1000, false).1);
-        let tapped = event(&rx);
-        for k in ["kind", "matched", "encoding", "truncated", "uri", "host"] {
-            assert_eq!(held[k], tapped[k], "{enc:?} {k}");
-        }
     }
 }

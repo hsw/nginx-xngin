@@ -1,6 +1,6 @@
-//! leak_watch handler: the buffered `handle` path (a held response, a
-//! body-less tap) and the event every path writes: NOTIFY fields ->
-//! one JSON line per hit.
+//! leak_watch handler: the event a tap's sink writes (NOTIFY fields ->
+//! one JSON line per hit), and `handle`, which scans nothing: a held
+//! response, a body-less tap and a request get a plain allow.
 
 #[allow(dead_code)]
 mod common;
@@ -15,10 +15,10 @@ use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::sync::mpsc::{sync_channel, Receiver};
 
-use common::{encode, gz, header, noise, page, Notify, NOT_UTF8};
+use common::{encode, gz, header, page, Notify, NOT_UTF8};
 use phrases::{Matcher, RE_WINDOW};
-use watch::{Watch, RES_BODY_MAX};
-use xngin_rs::{AgentHandler, Flow, Request, Value, FL_NOTIFY_ASYNC};
+use watch::Watch;
+use xngin_rs::{AgentHandler, Flow, Request, Value, FL_NOTIFY_ASYNC, FL_NOTIFY_HAS_BODY};
 
 const LIST: &str = "SQL syntax error\nTraceback (most recent call last)\nFatal error\n";
 
@@ -33,7 +33,7 @@ fn watch(cap: usize) -> (Watch, Receiver<String>) {
 
 fn watch_with(m: Matcher, cap: usize, max_decoded: usize) -> (Watch, Receiver<String>) {
     let (tx, rx) = sync_channel(cap);
-    (Watch::new(m, max_decoded, RES_BODY_MAX, tx), rx)
+    (Watch::new(m, max_decoded, tx), rx)
 }
 
 /// The next event: one line, valid JSON.
@@ -72,14 +72,13 @@ fn sink(w: &Watch, n: &Notify, body: &[u8], size: usize, truncated: bool) -> boo
 
 const CODINGS: [&str; 6] = ["", "gzip", "zlib", "deflate", "br", "zstd"];
 
-#[tokio::test]
-async fn hit_on_identity_and_each_coding() {
+#[test]
+fn hit_on_identity_and_each_coding() {
     let (w, rx) = watch(16);
     let p = page_with(b"You have an error in your SQL syntax error near '1'");
     for enc in CODINGS {
         let n = Notify::ce(header(enc));
-        let v = w.handle(&n.request(&encode(enc, &p), false)).await;
-        assert_eq!(v.action, "allow", "{enc}");
+        assert!(sink(&w, &n, &encode(enc, &p), 1000, false), "{enc}");
         let e = event(&rx);
         assert_eq!(e["kind"], "pm", "{enc}");
         assert_eq!(e["matched"], "SQL syntax error", "{enc}");
@@ -107,8 +106,8 @@ async fn hit_on_identity_and_each_coding() {
     );
 }
 
-#[tokio::test]
-async fn event_has_the_documented_fields_only() {
+#[test]
+fn event_has_the_documented_fields_only() {
     let all: BTreeSet<String> = [
         "ts",
         "kind",
@@ -133,22 +132,17 @@ async fn event_has_the_documented_fields_only() {
         .push(("x-request-id".into(), "req-7f3a".into()));
     let body = gz(&page_with(b"Fatal error"));
     let (w, rx) = watch(16);
-    w.handle(&n.request(&body, false)).await;
-    let held = event(&rx);
-    assert_eq!(keys(&held), all);
     assert!(sink(&w, &n, &body, 1000, false));
-    let tapped = event(&rx);
-    assert_eq!(keys(&tapped), all);
-    // both paths write the same event
-    for k in all.iter().filter(|k| *k != "ts") {
-        assert_eq!(held[k], tapped[k], "{k}");
-    }
+    let e = event(&rx);
+    assert_eq!(keys(&e), all);
+    assert_eq!(e["client_ip"], "192.0.2.7");
+    assert_eq!(e["x_request_id"], "req-7f3a");
     // no rule id, no message: a single rule needs neither
-    assert!(held.get("rule").is_none() && held.get("msg").is_none());
+    assert!(e.get("rule").is_none() && e.get("msg").is_none());
 }
 
-#[tokio::test]
-async fn client_ip_from_src_ip() {
+#[test]
+fn client_ip_from_src_ip() {
     let body = page_with(b"Traceback (most recent call last)");
     for (ip, want) in [
         (Some("192.0.2.7"), Some("192.0.2.7")),
@@ -161,21 +155,17 @@ async fn client_ip_from_src_ip() {
             ..Notify::default()
         };
         let (w, rx) = watch(16);
-        w.handle(&n.request(&body, false)).await;
-        let held = event(&rx);
         assert!(sink(&w, &n, &body, 999, false));
-        let tapped = event(&rx);
-        for e in [held, tapped] {
-            match want {
-                Some(ip) => assert_eq!(e["client_ip"], ip),
-                None => assert!(e.get("client_ip").is_none(), "{e}"),
-            }
+        let e = event(&rx);
+        match want {
+            Some(ip) => assert_eq!(e["client_ip"], ip),
+            None => assert!(e.get("client_ip").is_none(), "{e}"),
         }
     }
 }
 
-#[tokio::test]
-async fn x_request_id_from_req_headers() {
+#[test]
+fn x_request_id_from_req_headers() {
     let body = page_with(b"PHP Fatal error: Uncaught");
     type Case<'a> = (&'a [(&'a str, &'a str)], Option<&'a str>);
     let cases: [Case; 5] = [
@@ -196,22 +186,18 @@ async fn x_request_id_from_req_headers() {
         n.req_headers
             .extend(hdrs.iter().map(|(k, v)| (k.to_string(), v.to_string())));
         let (w, rx) = watch(16);
-        w.handle(&n.request(&body, false)).await;
-        let held = event(&rx);
         assert!(sink(&w, &n, &body, 4096, false));
-        let tapped = event(&rx);
-        for e in [held, tapped] {
-            match want {
-                Some(id) => assert_eq!(e["x_request_id"], id, "{hdrs:?}"),
-                None => assert!(e.get("x_request_id").is_none(), "{e}"),
-            }
-            assert_eq!(e["host"], "shop.example");
+        let e = event(&rx);
+        match want {
+            Some(id) => assert_eq!(e["x_request_id"], id, "{hdrs:?}"),
+            None => assert!(e.get("x_request_id").is_none(), "{e}"),
         }
+        assert_eq!(e["host"], "shop.example");
     }
 }
 
-#[tokio::test]
-async fn event_fields_from_client_bytes_are_json_escaped() {
+#[test]
+fn event_fields_from_client_bytes_are_json_escaped() {
     let body = page_with(b"SQL syntax error");
     let n = Notify {
         uri: "/p?q=\"x\"\n{\"inject\":1}\\".into(),
@@ -223,17 +209,13 @@ async fn event_fields_from_client_bytes_are_json_escaped() {
         ..Notify::default()
     };
     let (w, rx) = watch(16);
-    w.handle(&n.request(&body, false)).await;
-    let held = event(&rx);
     assert!(sink(&w, &n, &body, 4096, false));
-    let tapped = event(&rx);
-    for e in [held, tapped] {
-        assert_eq!(e["uri"], n.uri.as_str());
-        assert_eq!(e["ct"], "text/html; v=\"1\"\r\n");
-        assert_eq!(e["host"], "shop.example\"\n");
-        assert_eq!(e["x_request_id"], "id\"\n\t\u{1}");
-        assert!(e.get("inject").is_none());
-    }
+    let e = event(&rx);
+    assert_eq!(e["uri"], n.uri.as_str());
+    assert_eq!(e["ct"], "text/html; v=\"1\"\r\n");
+    assert_eq!(e["host"], "shop.example\"\n");
+    assert_eq!(e["x_request_id"], "id\"\n\t\u{1}");
+    assert!(e.get("inject").is_none());
 }
 
 #[test]
@@ -266,32 +248,28 @@ fn event_fields_that_are_not_utf8_are_replaced() {
     assert_eq!(e["matched"], "SQL syntax error");
 }
 
-#[tokio::test]
-async fn matched_is_the_listed_phrase_never_body_bytes() {
+#[test]
+fn matched_is_the_listed_phrase_never_body_bytes() {
+    let body = page_with(b"sql SYNTAX Error");
     let (w, rx) = watch(16);
-    w.handle(&Notify::default().request(&page_with(b"sql SYNTAX Error"), false))
-        .await;
+    assert!(sink(&w, &Notify::default(), &body, 1000, false));
     let e = event(&rx);
     assert_eq!(e["kind"], "pm");
     assert_eq!(e["matched"], "SQL syntax error");
     // exact case by default: no hit at all
     let (w, rx) = watch_with(Matcher::pm(LIST, false).unwrap(), 16, 64 * 1024);
-    w.handle(&Notify::default().request(&page_with(b"sql SYNTAX Error"), false))
-        .await;
+    assert!(!sink(&w, &Notify::default(), &body, 1000, false));
     assert!(rx.try_recv().is_err());
     assert_eq!(w.counters().hits, 0);
 }
 
-#[tokio::test]
-async fn re_event_reports_the_regex_source() {
+#[test]
+fn re_event_reports_the_regex_source() {
     let re = Matcher::re("ORA-\\d{5}\n(?i)fatal error\n", false, RE_WINDOW).unwrap();
     let (w, rx) = watch_with(re, 16, 64 * 1024);
     let n = Notify::ce("br");
-    w.handle(&n.request(
-        &encode("br", &page_with(b"java.sql.SQLException: ORA-00933")),
-        false,
-    ))
-    .await;
+    let body = encode("br", &page_with(b"java.sql.SQLException: ORA-00933"));
+    assert!(sink(&w, &n, &body, 1000, false));
     let e = event(&rx);
     assert_eq!(e["kind"], "re");
     assert_eq!(e["matched"], "ORA-\\d{5}");
@@ -305,113 +283,16 @@ async fn re_event_reports_the_regex_source() {
     );
 }
 
-#[tokio::test]
-async fn decode_error_and_partial_counted() {
+#[test]
+fn unsupported_encoding_counted() {
     let (w, rx) = watch(16);
-    let gz_n = Notify::ce("gzip");
-    w.handle(&gz_n.request(b"not gzip", false)).await;
-    // a cut stream: what decoded is still scanned
-    let mut p = b"<p>SQL syntax error</p>".to_vec();
-    p.extend(noise(200_000));
-    let data = gz(&p);
-    w.handle(&gz_n.request(&data[..data.len() / 2], true)).await;
-    assert_eq!(event(&rx)["matched"], "SQL syntax error");
-    let c = w.counters();
-    assert_eq!(
-        (c.decode_error, c.decode_partial, c.hits),
-        (1, 0, 1),
-        "a hit stops decoding: the cut is never reached"
-    );
-    // cut before the 64 KiB decoded cap: Partial
-    let data = gz(&noise(60_000));
-    w.handle(&gz_n.request(&data[..data.len() / 2], true)).await;
-    let c = w.counters();
-    assert_eq!((c.decode_partial, c.responses, c.truncated), (1, 3, 2));
-}
-
-#[tokio::test]
-async fn whole_body_scans_up_to_max_decoded() {
-    // the buffered path honours --max-decoded as the sink does: a hit at
-    // ~600 KiB decoded is found at 1 MiB, and past the cap at 64 KiB,
-    // gzip-coded or identity. Reaching the cap is a clean decode, and
-    // the body counts as truncated.
-    let mut p = page(900_000);
-    p.splice(600_000..600_000, b"Fatal error".iter().copied());
-    for enc in ["", "gzip"] {
-        for (dec, hit) in [(64 * 1024, false), (1 << 20, true)] {
-            let (w, rx) = watch_with(pm_icase(), 16, dec);
-            w.handle(&Notify::ce(enc).request(&encode(enc, &p), false))
-                .await;
-            let got = rx.try_recv().ok();
-            assert_eq!(got.is_some(), hit, "{enc:?} dec {dec}");
-            let c = w.counters();
-            assert_eq!(
-                (
-                    c.responses,
-                    c.hits,
-                    c.truncated,
-                    c.decode_partial,
-                    c.decode_error
-                ),
-                (1, hit as u64, !hit as u64, 0, 0),
-                "{enc:?} dec {dec}"
-            );
-        }
-    }
-}
-
-#[tokio::test]
-async fn more_than_one_coding_is_unsupported() {
-    // one coding at most: stacked (one list or repeated header lines,
-    // `identity` among them too) is neither decoded nor scanned, even
-    // with a plain-text hit
-    let p = page_with(b"SQL syntax error");
-    let many = vec!["gzip".to_string(); 200];
-    let cases: [Vec<String>; 5] = [
-        vec!["gzip, br".into()],
-        vec!["br, gzip".into()],
-        vec!["gzip".into(), "zstd".into()],
-        vec!["identity".into(), "gzip".into()],
-        many,
-    ];
-    for ces in cases {
-        let (w, rx) = watch(16);
-        let n = Notify {
-            ces,
-            ..Notify::default()
-        };
-        w.handle(&n.request(&p, false)).await;
-        assert!(rx.try_recv().is_err());
-        let c = w.counters();
-        assert_eq!((c.unsupported, c.responses, c.hits), (1, 1, 0));
-    }
-}
-
-#[tokio::test]
-async fn no_hit_and_truncated_flag() {
-    let (w, rx) = watch(16);
-    w.handle(&Notify::default().request(b"<p>clean</p>", false))
-        .await;
-    assert!(rx.try_recv().is_err());
-    let n = Notify {
-        ct: Some("application/json".into()),
-        ..Notify::default()
-    };
-    w.handle(&n.request(b"{\"err\":\"Traceback (most recent call last):\"}", true))
-        .await;
-    let e = event(&rx);
-    assert_eq!(e["truncated"], true);
-    assert_eq!(e["ct"], "application/json");
-    assert_eq!(e["matched"], "Traceback (most recent call last)");
-    let c = w.counters();
-    assert_eq!((c.responses, c.truncated, c.hits), (2, 1, 1));
-}
-
-#[tokio::test]
-async fn unsupported_encoding_counted() {
-    let (w, rx) = watch(16);
-    w.handle(&Notify::ce("compress").request(b"SQL syntax error", false))
-        .await;
+    assert!(sink(
+        &w,
+        &Notify::ce("compress"),
+        b"SQL syntax error",
+        1000,
+        false
+    ));
     assert!(rx.try_recv().is_err());
     let c = w.counters();
     assert_eq!((c.unsupported, c.responses), (1, 1));
@@ -431,8 +312,28 @@ async fn bodyless_tap_is_allowed() {
     let c = w.counters();
     assert_eq!(
         (c.responses, c.hits, c.unsupported, c.decode_error),
-        (1, 0, 0, 0)
+        (0, 0, 0, 0)
     );
+}
+
+#[tokio::test]
+async fn held_response_is_allowed_unscanned() {
+    // hold mode (no ASYNC): the SDK buffers the body for `handle`, which
+    // answers allow at once; only a tap's sink scans
+    let (w, rx) = watch(16);
+    let body = page_with(b"SQL syntax error");
+    for enc in ["", "gzip"] {
+        let n = Notify {
+            flags: FL_NOTIFY_HAS_BODY,
+            ..Notify::ce(enc)
+        };
+        let r = n.request(&encode(enc, &body), false);
+        assert!(!r.async_mode);
+        assert_eq!(w.handle(&r).await.action, "allow", "{enc:?}");
+    }
+    assert!(rx.try_recv().is_err());
+    let c = w.counters();
+    assert_eq!((c.responses, c.hits, c.truncated), (0, 0, 0));
 }
 
 #[tokio::test]
@@ -456,36 +357,35 @@ async fn requests_are_allowed_and_never_scanned() {
     assert_eq!((c.responses, c.hits), (0, 0));
 }
 
-#[tokio::test]
-async fn full_event_queue_drops_and_counts() {
+#[test]
+fn full_event_queue_drops_and_counts() {
     let (w, _rx) = watch(1);
     for _ in 0..3 {
-        w.handle(&Notify::default().request(b"Fatal error", false))
-            .await;
+        assert!(sink(&w, &Notify::default(), b"Fatal error", 1000, false));
     }
     let c = w.counters();
     assert_eq!((c.hits, c.events_dropped), (3, 2));
 }
 
-#[tokio::test]
-async fn host_from_req_headers_is_case_insensitive() {
+#[test]
+fn host_from_req_headers_is_case_insensitive() {
     let (w, rx) = watch(16);
     let mut n = Notify {
         req_headers: vec![("Host".into(), "www.example.com".into())],
         ..Notify::default()
     };
-    w.handle(&n.request(b"Fatal error", false)).await;
+    assert!(sink(&w, &n, b"Fatal error", 1000, false));
     assert_eq!(event(&rx)["host"], "www.example.com");
     // no host at all: an empty field
     n.req_headers.clear();
-    w.handle(&n.request(b"Fatal error", false)).await;
+    assert!(sink(&w, &n, b"Fatal error", 1000, false));
     assert_eq!(event(&rx)["host"], "");
 }
 
 /// cargo test --release --test leak_watch_handler -- --ignored --nocapture
-#[tokio::test]
+#[test]
 #[ignore]
-async fn microbench_scan_cost() {
+fn microbench_scan_cost() {
     let (w, _rx) = watch(1);
     let mut page = Vec::new();
     let mut x: u64 = 1;
@@ -497,13 +397,14 @@ async fn microbench_scan_cost() {
         );
     }
     for enc in ["", "gzip", "br", "zstd"] {
-        let req = Notify::ce(header(enc)).request(&encode(enc, &page), false);
-        let n = 5000;
+        let n = Notify::ce(header(enc));
+        let body = encode(enc, &page);
+        let count = 5000;
         let t = std::time::Instant::now();
-        for _ in 0..n {
-            w.handle(&req).await;
+        for _ in 0..count {
+            sink(&w, &n, &body, 16 * 1024 - 32, false);
         }
-        let us = t.elapsed().as_secs_f64() * 1e6 / n as f64;
+        let us = t.elapsed().as_secs_f64() * 1e6 / count as f64;
         eprintln!("{enc:9} 32 KiB page: {us:.1} us/response");
     }
 }
