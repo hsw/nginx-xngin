@@ -188,10 +188,17 @@ func (f HandlerFunc) Handle(ctx context.Context, r *Request) (*Verdict, error) {
 	return f(ctx, r)
 }
 
+// DefaultMaxStreams is the AGENT_HELLO max-streams when
+// Server.MaxStreams is 0: the engine's default, so a conn can keep
+// that many response taps open at once.
+const DefaultMaxStreams = 4096
+
 // Server is an XNAP agent server.
 type Server struct {
-	Handler    Handler
-	AgentID    string
+	Handler Handler
+	AgentID string
+	// MaxStreams is the AGENT_HELLO max-streams (0: DefaultMaxStreams).
+	// The engine uses the smaller of this and its own max_streams.
 	MaxStreams uint32
 	MaxFrame   uint32
 	// TLSConfig enables TLS (optionally mutual) on the listener — the
@@ -397,7 +404,7 @@ func (s *Server) serveConn(c net.Conn) {
 
 	maxStreams := s.MaxStreams
 	if maxStreams == 0 {
-		maxStreams = 256
+		maxStreams = DefaultMaxStreams
 	}
 	maxFrame := s.MaxFrame
 	if maxFrame == 0 {
