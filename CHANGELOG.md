@@ -360,6 +360,10 @@
   ex_data arg and dereferenced `cb->servername` — the path now returns
   `SSL_CLIENT_HELLO_SUCCESS` (nginx's SNI still runs via its own
   tlsext_servername_callback)
+- Rust SDK: when an engine conn closed while a buffered stream still
+  waited for `LAST`, its task never woke and leaked with its request,
+  its body and the conn's write half. The conn now ends its open
+  streams when it stops reading
 - `res-body` swallow loop now advances `file_pos` for `in_file`
   buffers — a forwarded chain would have re-emitted the file range
   from the start
