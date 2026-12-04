@@ -522,6 +522,9 @@ func (s *Server) streamTask(st *streamState, sid uint64, hasBody bool,
 	early EarlyHandler, wq *writeQueue, wg *sync.WaitGroup,
 	mu *sync.Mutex, streams map[uint64]*streamState) {
 	defer wg.Done()
+	// release the stream's context: it is a child of the conn's, and
+	// an uncancelled child stays registered until the conn ends
+	defer st.cancel()
 
 	if hasBody {
 		if early != nil {

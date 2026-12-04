@@ -231,6 +231,10 @@
   instead of only under eviction pressure
 
 ### Fixed
+- Go SDK: each stream's context was cancelled only on ABORT. As a
+  child of the conn's context it stayed registered there, so a
+  long-lived engine conn kept one entry per stream it ever carried.
+  The context now ends when the stream does.
 - A subrequest (e.g. `mirror`) into an `xngin_response on` location
   no longer strips `Range`: it removed it from the header list the
   subrequest shares with the main request
