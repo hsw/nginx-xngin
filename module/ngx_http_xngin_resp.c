@@ -642,6 +642,12 @@ ngx_http_xngin_resp_release(ngx_http_xngin_ctx_t *ctx, ngx_chain_t *body)
         return rc;
     }
 
+    if (r->header_only) {
+        /* the header filter ended the response at the headers: an
+           agent status of 204 or 304 sets header_only only now */
+        body = NULL;
+    }
+
     return ngx_http_xngin_next_body(r, body);
 }
 
@@ -1245,11 +1251,30 @@ ngx_http_xngin_header_filter(ngx_http_request_t *r)
 
 /* ---------- body filter ---------- */
 
+/* mark every buf of a swallowed upstream chain consumed */
+static void
+ngx_http_xngin_chain_consume(ngx_chain_t *in)
+{
+    ngx_chain_t  *cl;
+
+    for (cl = in; cl; cl = cl->next) {
+        if (cl->buf) {
+            cl->buf->pos = cl->buf->last;
+            /* in_file bufs are positioned by file offsets, not
+               pos/last — consume the range too, or a forwarded
+               chain would re-emit it from the start */
+            if (cl->buf->in_file) {
+                cl->buf->file_pos = cl->buf->file_last;
+            }
+        }
+    }
+}
+
+
 ngx_int_t
 ngx_http_xngin_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
 {
     ngx_http_xngin_ctx_t *ctx;
-    ngx_chain_t          *cl;
     ngx_chain_t          *out;
     ngx_int_t             rc;
 
@@ -1271,20 +1296,17 @@ ngx_http_xngin_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
         return ngx_http_xngin_resp_collect(r, ctx, in);
     }
 
+    /* a released response that ended at the headers (agent status 204
+       or 304): upstream bytes still arriving after an early verdict
+       must not follow them */
+    if (ctx->resp_sent && r->header_only) {
+        ngx_http_xngin_chain_consume(in);
+        return NGX_OK;
+    }
 
     /* verdict-time res-body: swallow upstream body, emit replacement once */
     if (ctx->res_body_set) {
-        for (cl = in; cl; cl = cl->next) {
-            if (cl->buf) {
-                cl->buf->pos = cl->buf->last;
-                /* in_file bufs are positioned by file offsets, not
-                   pos/last — consume the range too, or a forwarded
-                   chain would re-emit it from the start */
-                if (cl->buf->in_file) {
-                    cl->buf->file_pos = cl->buf->file_last;
-                }
-            }
-        }
+        ngx_http_xngin_chain_consume(in);
 
         if (ctx->res_done) {
             return NGX_OK;
