@@ -328,9 +328,11 @@ struct ngx_http_xngin_group_s {
     ngx_uint_t               tap_dropped; /* ... shed, never opened: no
                                              conn with caps and room, or
                                              NOTIFY encode failure */
-    ngx_uint_t               control_dropped; /* CONTROL ops over the
-                                             per-conn budget, and bans
-                                             the store had no room for */
+    ngx_uint_t               control_rate;  /* CONTROL ops a conn applies
+                                             per second; 0: no limit */
+    ngx_uint_t               control_dropped; /* CONTROL ops over
+                                             control_rate, and bans the
+                                             store had no room for */
     time_t                   control_log; /* last control_dropped log */
 
     unsigned                 blocking:1;  /* serves request inspection

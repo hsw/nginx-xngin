@@ -3,10 +3,15 @@ applied per second, and bans that are not stored (over the budget, or
 no room in the ban store) are counted and logged."""
 
 import json
+import subprocess
 import time
 
+import pytest
+
+import stacklib
+
 STATUS = "location = /status { xngin_status; }"
-BUDGET = 4096      # CONTROL ops applied per conn per second
+BUDGET = 4096      # control_rate in the budget test
 
 
 def _group(s):
@@ -48,7 +53,8 @@ def test_control_flood_over_budget_dropped_and_counted(stack):
          "verdict": {"action": "allow"},
          "behavior": {"control": {"op": "ban-ip", "ip": "127.0.0.1",
                                   "ttl": 60}}}]}
-    s = stack(agents_rules=[rules], loc_blocks=STATUS).start()
+    s = stack(agents_rules=[rules], loc_blocks=STATUS,
+              group_extra=f"control_rate {BUDGET};").start()
     assert s.request("/flood")[0] == 200
     g = _wait(lambda: (lambda g: g if g.get("control_dropped", 0)
                        >= BUDGET else None)(_group(s)), 5,
@@ -89,3 +95,37 @@ def test_control_ban_store_full_drop_counted(stack):
                        else None)(_group(s)), 5, "control_dropped >= 1")
     assert g["control_dropped"] == 1, g
     assert _drop_lines(s), "no log line for the dropped ban"
+
+
+def test_control_flood_unlimited_by_default(stack):
+    """Without control_rate every CONTROL op of a burst is applied:
+    nothing is dropped and nothing logged."""
+    n = 3 * BUDGET
+    flood = [{"op": "ban-ip",
+              "ip": "10.%d.%d.%d" % (i >> 16, (i >> 8) & 0xff, i & 0xff),
+              "ttl": 60}
+             for i in range(n - 1)]
+    flood.append({"op": "ban-ip", "ip": "127.0.0.1", "ttl": 60})
+    rules = {"default": {"action": "allow"}, "rules": [
+        {"match": {"uri_contains": "/flood"},
+         "verdict": {"action": "allow"},
+         "behavior": {"control": flood}}]}
+    s = stack(agents_rules=[rules], loc_blocks=STATUS).start()
+    assert s.request("/flood")[0] == 200
+    # the last op of the burst bans this client
+    _wait(lambda: s.request("/")[0] == 403, 5, "the burst's last ban")
+    assert _group(s).get("control_dropped", 0) == 0
+    assert _drop_lines(s) == []
+
+
+@pytest.mark.parametrize("value,ok", [("off", True), ("1", True),
+                                      ("0", False), ("x", False)])
+def test_control_rate_values(stack, value, ok):
+    s = stack(agents_rules=[{"default": {"action": "allow"}}],
+              group_extra=f"control_rate {value};")
+    out = subprocess.run([stacklib.NGINX_BIN, "-t", "-c", s.conf,
+                          "-p", s.root], capture_output=True, text=True,
+                         timeout=10)
+    assert (out.returncode == 0) == ok, out.stderr
+    if not ok:
+        assert "invalid control_rate" in out.stderr, out.stderr

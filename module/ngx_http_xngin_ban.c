@@ -39,10 +39,6 @@ typedef struct {
 #define XNAP_BAN_TTL_MAX     86400      /* one day; bounds zone pinning */
 #define XNAP_BAN_TAG         0x786e626e /* "xnbn" */
 
-/* CONTROL ops a conn may apply per second: each ban takes the ban
-   zone's mutex, shared by every worker's lookups */
-#define XNAP_CONTROL_PER_SEC 4096
-
 
 static ngx_xngin_ban_shctx_t ngx_xngin_ban_local;
 static ngx_uint_t            ngx_xngin_ban_local_ready;
@@ -465,19 +461,22 @@ ngx_http_xngin_control(ngx_http_xngin_conn_t *c, u_char *payload,
     uint64_t                    ttl = 300;
     ngx_int_t                   rc;
 
-    /* budget per conn and second: a flood is dropped, not applied
-       under the ban zone's mutex op by op */
-    if (c->ctl_sec != ngx_time()) {
-        c->ctl_sec = ngx_time();
-        c->nctl = 0;
-    }
+    /* control_rate: ops per conn and second.  Each ban takes the ban
+       zone's mutex, shared by every worker's lookups; over the rate a
+       flood is dropped, not applied op by op */
+    if (c->agent->group->control_rate) {
+        if (c->ctl_sec != ngx_time()) {
+            c->ctl_sec = ngx_time();
+            c->nctl = 0;
+        }
 
-    if (c->nctl >= XNAP_CONTROL_PER_SEC) {
-        ngx_http_xngin_control_drop(c, "over the per-second budget");
-        return NGX_OK;
-    }
+        if (c->nctl >= c->agent->group->control_rate) {
+            ngx_http_xngin_control_drop(c, "over control_rate");
+            return NGX_OK;
+        }
 
-    c->nctl++;
+        c->nctl++;
+    }
 
     rb.pos = payload;
     rb.end = payload + len;

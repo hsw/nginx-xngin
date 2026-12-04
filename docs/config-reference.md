@@ -58,7 +58,7 @@ xngin_ban_zone bans:1m;         # shm zone for CONTROL-pushed bans;
 | `xngin_header_include <name> …` | — | header allowlist for NOTIFY `headers`/`req-headers` KVLs (several names per directive, repeatable; when set, only listed names are sent; a level with its own list replaces the inherited one). The response `headers` KVL always carries `content-encoding` when the response has one, listed or not — the agent needs it to decode the body; one added by `add_header` or a filter after xngin is not seen (SPEC §4.5) |
 | `xngin_header_exclude <name> …` | — | header blocklist (several names per directive, repeatable; a level with its own list replaces the inherited one); use to strip `cookie`, `authorization`, etc. before they cross to remote agents. Excluding `content-encoding` does not remove it from the response `headers` KVL when the response has one (limits: SPEC §4.5) |
 | `xngin_internal on\|off` | on | governs access-phase inspection of subrequests and internal redirects: `on` (default) inspects them like main requests; `off` skips them (`r->internal`, `r != r->main`) — prevents double-counting rate-limit decisions on `error_page`/`try_files` hops. Subrequest *output* is never response-inspected regardless (see `xngin_response`) |
-| `xngin_status` | — | takes no arguments — installs a JSON status content handler on its location (worker, group, conn, and verdict-cache counters). Per group: `shed` (async notifies dropped), `held` (requests held for a connecting conn), `held_timeout` (held requests whose `xngin_timeout` ran out while held), `tap_sent`/`tap_trunc`/`tap_dropped` (async response taps, see *Async response tap*), `control_dropped` (agent CONTROL ops dropped: over 4096 per conn per second, or a ban the ban store had no room for). Usage: `location = /xngin-status { xngin_status; }` |
+| `xngin_status` | — | takes no arguments — installs a JSON status content handler on its location (worker, group, conn, and verdict-cache counters). Per group: `shed` (async notifies dropped), `held` (requests held for a connecting conn), `held_timeout` (held requests whose `xngin_timeout` ran out while held), `tap_sent`/`tap_trunc`/`tap_dropped` (async response taps, see *Async response tap*), `control_dropped` (agent CONTROL ops dropped: over `control_rate`, or a ban the ban store had no room for). Usage: `location = /xngin-status { xngin_status; }` |
 
 **`proxy_request_buffering` interaction**: when `xngin_body_inspect` is
 on, the engine performs its own buffered body read (the agent verdict
@@ -167,6 +167,7 @@ neither. `async` does neither.
 | `balance hash <complex>` | — | sticky pick by a per-request key (e.g. `balance hash $binary_remote_addr;`): the key maps to an **agent**, then a live conn on it — `keepalive` conns of one agent share its bucket and a downed agent only remaps its own keys |
 | `resolve_interval <t>` | 30s | re-resolution period for `resolve` servers |
 | `keepalive n` | 2 | conns per worker per weight unit |
+| `control_rate n\|off` | off | the most agent CONTROL frames (bans, unbans) a conn applies per second; the rest are dropped and counted in `xngin_status` `control_dropped`. Each ban is applied under the ban zone's mutex, which every worker's ban lookups share. The limit is per conn: an agent's total is `n` × its conns (`keepalive` × `weight` per worker) |
 | `ping_interval t` | 10s | health/RTT probe (min 1s) |
 | `max_streams n` | 256 | per-conn cap, min'd with the agent's |
 | `send_queue <size>` | 4 × max-frame-size × max_streams | per-conn cap on memory held by queued frames (allocated packet size, not payload bytes): a conn over it takes no new stream (blocking requests run `xngin_fail`, async ones are shed) |
@@ -247,9 +248,9 @@ CONTROL frames on even sid 2 — no stream, no reply, local enforcement:
 | `ban-ja4` | `ja4`, `ttl` | TLS ClientHello carrying the JA4 is aborted — only on servers whose locations use the pushing group (requires `xngin_tls_inspect` there) |
 | `cache-drop` | `key` | evicts the verdict-cache entry for the raw `xngin_cache_key` value — only when the entry was stored by the pushing group |
 
-CONTROL frames are ignored until the conn's AGENT_HELLO completes. A conn
-applies at most 4096 CONTROL frames per second and drops the rest; so is a
-ban the store has no room for (a full store evicts the soonest-expiring ban
+CONTROL frames are ignored until the conn's AGENT_HELLO completes. With
+`control_rate` set, a conn applies at most that many CONTROL frames per
+second and drops the rest; a ban the store has no room for is dropped too (a full store evicts the soonest-expiring ban
 of the same kind first). Dropped ops count in `xngin_status`
 `control_dropped` and are logged at `warn`, at most once a second.
 
