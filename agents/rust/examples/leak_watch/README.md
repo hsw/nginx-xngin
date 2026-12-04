@@ -196,9 +196,13 @@ pipeline needs one, add a field in `Sink::emit` (`watch.rs`) or map
 
 Events go to a writer thread through a queue of 16384 lines. When it is
 full the event is dropped (`events_dropped`); a scan never waits for
-the log. The thread flushes each time its queue runs empty: events still
-queued or buffered when the agent is killed (SIGTERM, SIGKILL) or
-crashes are lost.
+the log. The thread flushes each time its queue runs empty.
+
+SIGTERM or SIGINT stops the agent cleanly: it stops listening, ends its
+conns (a tap still open counts as `aborted`), writes every event still
+queued, prints a last stats line (unless `--stats-interval 0`) and
+exits 0. Events still queued when it is killed (SIGKILL) or crashes are
+lost.
 
 `--events PATH` is opened once, at startup, and never reopened. A
 logrotate that renames the file leaves the agent writing to the renamed

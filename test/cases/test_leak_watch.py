@@ -7,6 +7,7 @@ import gzip
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -398,6 +399,55 @@ def test_startup_errors(tmp_path, leak_watch_bin):
             assert r.returncode == code, (args, r.returncode)
     finally:
         os.close(wr)
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT],
+                         ids=["term", "int"])
+def test_stop_writes_every_queued_event(stack, tmp_path, leak_watch_bin,
+                                        sig):
+    """SIGTERM or SIGINT: the agent stops listening, writes every event
+    still queued and exits 0. --events is a FIFO the test reads only
+    after the signal, so the writer is blocked and events are queued
+    when it arrives."""
+    n = 400                     # ~140 KB of events: more than a pipe holds
+    routes = {"/p": _route("text/html", _page(b"SQL syntax error"))}
+    be = Backend(routes)
+    ev = tmp_path / "events.jsonl"
+    os.mkfifo(ev)
+    rd = os.open(ev, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        s, _ = _start(stack, tmp_path, leak_watch_bin, be, "--pm-file", PM)
+        for _ in range(n):
+            st, _, _, _ = raw_get(s.listen_port, "/w/p", headers=HOST)
+            assert st == 200
+        st = _wait_stats(s, {"hits": n})
+        assert st.get("hits") == n and st["events_dropped"] == 0, st
+        proc = s.agents[0].proc
+        assert proc.poll() is None
+        proc.send_signal(sig)
+        # unread, the FIFO keeps the writer blocked: the agent waits for
+        # it instead of exiting with events still queued
+        time.sleep(1.0)
+        assert proc.poll() is None, "exited before writing its events"
+        os.set_blocking(rd, True)
+        data = b""
+        while True:
+            d = os.read(rd, 65536)
+            if not d:
+                break
+            data += d
+        assert proc.wait(timeout=10) == 0
+        lines = data.decode().splitlines()
+        assert len(lines) == n, len(lines)
+        assert all(json.loads(x)["matched"] == "SQL syntax error"
+                   for x in lines)
+        # the last stats line comes after the writer is done
+        st = _stats(s)
+        assert (st["hits"], st["events_dropped"], st["write_errors"]) \
+            == (n, 0, 0), st
+    finally:
+        os.close(rd)
+        be.close()
 
 
 def test_events_file_mode(tmp_path, leak_watch_bin):

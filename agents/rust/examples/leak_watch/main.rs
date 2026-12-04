@@ -10,6 +10,7 @@
 //!
 //! Defaults: see `usage`. A bad command line or list exits with status
 //! 2; failing to open --events, start the runtime or listen, with 1.
+//! SIGTERM or SIGINT: stop listening, write every queued event, exit 0.
 //!
 //! nginx copies response bodies to the agent with `xngin_response
 //! async` (a tap: the client never waits for the agent). Each body is
@@ -39,6 +40,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::sync_channel;
 use std::time::Duration;
 
+use tokio::signal::unix::{signal, SignalKind};
 use xngin_rs::Server;
 
 use phrases::ListOpts;
@@ -221,7 +223,7 @@ fn main() {
     } else {
         Box::new(open_events(&o.events).unwrap_or_else(|e| fail(&format!("{}: {e}", o.events))))
     };
-    std::thread::spawn(move || {
+    let writer = std::thread::spawn(move || {
         let mut w = BufWriter::new(out);
         while let Ok(line) = rx.recv() {
             put(&mut w, line);
@@ -232,13 +234,28 @@ fn main() {
                 write_failed(e);
             }
         }
+        // every sender is gone: the queue is drained and flushed
     });
 
     let watch = Watch::new(m, o.max_decoded, tx);
-    let mut srv = Server::new(watch.clone());
+    // the stats need the counters only: a Watch kept here would keep
+    // the event queue open, and the writer could never be joined
+    let counts = watch.counters_handle();
+    let mut srv = Server::new(watch);
     srv.agent_id = "leak-watch/1.0".into();
     srv.max_tap_streams = o.tap_max;
     let stats = srv.stats();
+    let stats_line = {
+        let (counts, stats) = (counts.clone(), stats.clone());
+        move || {
+            say!(
+                "leak_watch: stats {} taps_skipped={} write_errors={}",
+                counts.counters(),
+                stats.taps_skipped(),
+                WRITE_ERRORS.load(Relaxed)
+            );
+        }
+    };
 
     // a small fixed runtime: the default (a thread per core) mostly
     // burns CPU parking and stealing at this per-stream cost
@@ -247,7 +264,12 @@ fn main() {
         .enable_all()
         .build()
         .unwrap_or_else(|e| fail(&format!("runtime: {e}")));
+    let periodic = stats_line.clone();
     rt.block_on(async move {
+        // before the listening line: from then on a SIGTERM or SIGINT
+        // stops the agent cleanly
+        let on = |k| signal(k).unwrap_or_else(|e| fail(&format!("signals: {e}")));
+        let (mut term, mut int) = (on(SignalKind::terminate()), on(SignalKind::interrupt()));
         if o.stats_interval > 0 {
             let every = Duration::from_secs(o.stats_interval);
             tokio::spawn(async move {
@@ -255,12 +277,7 @@ fn main() {
                 t.tick().await;
                 loop {
                     t.tick().await;
-                    say!(
-                        "leak_watch: stats {} taps_skipped={} write_errors={}",
-                        watch.counters(),
-                        stats.taps_skipped(),
-                        WRITE_ERRORS.load(Relaxed)
-                    );
+                    periodic();
                 }
             });
         }
@@ -268,8 +285,23 @@ fn main() {
             "leak_watch: listening on {} ({npat} {kind} patterns)",
             o.listen
         );
-        if let Err(e) = srv.listen(&o.listen).await {
-            fail(&format!("{}: {e}", o.listen));
+        tokio::select! {
+            r = srv.listen(&o.listen) => {
+                if let Err(e) = r {
+                    fail(&format!("{}: {e}", o.listen));
+                }
+            }
+            _ = term.recv() => say!("leak_watch: SIGTERM, stopping"),
+            _ = int.recv() => say!("leak_watch: SIGINT, stopping"),
         }
     });
+    // stops accepting and ends every conn and sink (a tap still open
+    // counts as aborted); with them go the last event senders
+    drop(rt);
+    if writer.join().is_err() {
+        fail("the event writer panicked");
+    }
+    if o.stats_interval > 0 {
+        stats_line();
+    }
 }

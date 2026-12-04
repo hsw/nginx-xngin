@@ -130,12 +130,23 @@ impl Atomics {
     }
 }
 
+/// A live view of a [`Watch`]'s counters (see
+/// [`Watch::counters_handle`]).
+#[derive(Clone)]
+pub struct CountersHandle(Arc<Atomics>);
+
+impl CountersHandle {
+    pub fn counters(&self) -> Counters {
+        self.0.snapshot()
+    }
+}
+
 struct Inner {
     m: Matcher,
     /// decoded bytes scanned per response (`--max-decoded`)
     max_decoded: usize,
     events: SyncSender<String>,
-    c: Atomics,
+    c: Arc<Atomics>,
 }
 
 /// The handler. Cheap to clone; every sink shares its state.
@@ -150,12 +161,22 @@ impl Watch {
             m,
             max_decoded,
             events,
-            c: Atomics::default(),
+            c: Arc::default(),
         }))
     }
 
+    /// The counters now (the tests read them here; the agent through a
+    /// [`CountersHandle`]).
+    #[allow(dead_code)]
     pub fn counters(&self) -> Counters {
         self.0.c.snapshot()
+    }
+
+    /// The counters without the rest of the watch: unlike a [`Watch`],
+    /// it holds no event sender, so it does not keep the writer's
+    /// queue open.
+    pub fn counters_handle(&self) -> CountersHandle {
+        CountersHandle(Arc::clone(&self.0.c))
     }
 }
 
