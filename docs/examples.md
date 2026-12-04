@@ -386,8 +386,13 @@ EOT
 
 (cd agents/rust && cargo run --release --example leak_watch -- \
     --listen unix:/run/xngin/leak.sock --pm-file /etc/xngin/leaks.txt \
-    --events /var/log/xngin/leaks.jsonl)
+    --max-decoded 1048576 --events /var/log/xngin/leaks.jsonl)
 ```
+
+`--max-decoded` bounds the decoded bytes scanned per response (default
+64 KiB). A compressed copy of `xngin_res_body_max` bytes decodes to
+several times that, so set it to at least `xngin_res_body_max`, higher
+to scan all of a compressed copy.
 
 ```nginx
 http {
@@ -395,8 +400,10 @@ http {
 
     server {
         server_name www.example.com;
-        set_real_ip_from 192.0.2.0/24;          # the load balancer:
-        real_ip_header X-Forwarded-For;         # client_ip is the client
+        # realip (--with-http_realip_module): client_ip is the client,
+        # not the load balancer
+        set_real_ip_from 192.0.2.0/24;
+        real_ip_header X-Forwarded-For;
 
         location / {
             xngin_response async;               # copy, never hold
@@ -411,5 +418,6 @@ http {
 ```
 
 Result: a response whose decoded body contains `Traceback (most recent
-call last)` goes to the client unchanged, and the agent appends one
-event line to `leaks.jsonl`.
+call last)` within the first `--max-decoded` bytes (of a copy of at
+most `xngin_res_body_max` raw bytes) goes to the client unchanged, and
+the agent appends one event line to `leaks.jsonl`.

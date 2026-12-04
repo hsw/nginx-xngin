@@ -14,8 +14,9 @@ the agent. The agent takes each tap's BODY frames through an SDK
 across frame boundaries. The first hit writes the event and stops the
 copy (`Flow::Stop`).
 
-Only taps are scanned. A held response (`xngin_response on`) gets an
-immediate `allow` with no scan, so use `xngin_response async`.
+Only taps are scanned. A held response (`xngin_response on`) is
+buffered by the SDK and gets a plain `allow` at its last frame, with no
+scan, so use `xngin_response async`.
 
 nginx side: [docs/examples.md §11](../../../../docs/examples.md#11-data-leak-monitoring-leak_watch-example).
 
@@ -40,17 +41,21 @@ cargo run --release --example leak_watch -- \
 | `--max-decoded N` | 65536 | decoded bytes scanned per response |
 | `--stats-interval S` | 60 | seconds between stats lines on stderr; `0`: none |
 | `--threads N` | 2 | tokio worker threads |
-| `--tap-max N` | twice `max_streams` (512) | tap slots per agent conn (`Server::max_tap_streams`) |
+| `--tap-max N` | 512 (twice the SDK's `Server::max_streams`, 256) | tap slots per agent conn (`Server::max_tap_streams`) |
 
 Exactly one of `--pm-file` and `--re-file` is required. A bad start
-(both lists, neither, an unreadable or empty list, a bad regex, which
-is named by its line number) exits with status 2 before anything
-listens.
+exits with status 2 before anything listens: both lists or neither, an
+unreadable (named by its path) or empty list, a bad regex (named by its
+line number), a switch of the other list kind (`--pm-icase` with
+`--re-file`, `--re-icase` or `--re-window` with `--pm-file`), a
+malformed number, or `--max-decoded 0`.
 
 ## Lists
 
-One pattern per line. Blank lines and lines starting with `#` are
-skipped, and surrounding whitespace is trimmed.
+One pattern per line. Surrounding whitespace is trimmed, then blank
+lines and lines starting with `#` are skipped, so a phrase cannot start
+with `#` or keep leading or trailing spaces: write it as a regex
+(`\#`, `[ ]`).
 
 ```text
 # leaks.txt
@@ -69,28 +74,49 @@ Traceback (most recent call last)
   `(?m)`, `(?x)`, `(?-u)`. `--re-icase` makes every line
   case-insensitive; a line's own `(?-i)` wins.
 
-A process runs one list. To watch phrases and regexes, run two agents
-or write the phrases as regexes. Use `--re-file` with `(?i)` for
-non-ASCII case folding, or for a list where only some lines ignore
-case.
+A process runs one list. A location sends its taps to one
+`xngin_response_group`, and each tap to one conn of it, so two agents
+would each see only part of the traffic. To search phrases and regexes
+together, write the phrases as regexes (escape `.`, `(`, `[` and the
+like). Use `--re-file` with `(?i)` for non-ASCII case folding, or for
+a list where only some lines ignore case.
 
 The body arrives in pieces (BODY frames, then decoder output). A phrase
 split across pieces is always found. A regex is matched against each
-new piece with the last `--re-window` bytes in front of it, so a match
-that crosses a piece boundary is missed when it starts further back than
-that. Keep bounded repeats under the window (`.{0,N}` with N below it)
-or raise `--re-window`; each piece is searched again with the window in
-front, which costs CPU. `$` and `\b` treat the end of a piece as the end
-of the text.
+new piece with the last `--re-window` bytes in front of it (and the
+character before them, for `\b` and `^`), so a match that crosses into
+a piece is found when it starts at most `--re-window` bytes before it.
+Put as a limit on length: a match of at most `--re-window` + 1 bytes is
+always found. Count bytes, not characters: fixed text counts too, and a
+Unicode `.` can take 4 bytes. Keep bounded repeats under the window
+(`.{0,N}` with N below it) or raise `--re-window`. `$` and `\b` treat
+the end of a piece as the end of the text, so `ORA-\d{3}\b` can fire on
+`ORA-123` when `45` follows in the next piece.
+
+Regexes cost more than phrases, in two ways:
+
+- Each piece is searched again with the whole window in front of it,
+  however small the piece: many small BODY frames multiply the work.
+- `\b` is Unicode-aware by default. On a body with non-ASCII text it
+  makes the regex engine fall back from its fast DFA to a much slower
+  one, many times slower per window, and this runs on the conn's read
+  loop. Write `(?-u:\b)` (an ASCII word boundary) unless you need
+  Unicode words.
 
 ## Decoding and sizes
 
 `Content-Encoding` `gzip` (`x-gzip`), `deflate`, `br` and `zstd` are
-decoded; a body without one is scanned as is, unless it starts with the
-gzip or zstd magic bytes, then it is decoded as that (`sniffed`). A
-list of codings (`gzip, br`, a repeated header, even `identity, gzip`)
-or an unknown one is not scanned (`unsupported`). The engine sends
-`content-encoding` even when header filters would drop it.
+decoded, and `identity` is scanned as is. A body without the header is
+scanned as is too, unless it starts with the gzip or zstd magic bytes:
+then it is decoded as that (`sniffed`). A list of codings (`gzip, br`,
+a repeated header, even `identity, gzip`) or an unknown one is not
+scanned (`unsupported`). The engine sends `content-encoding` even when
+header filters would drop it.
+
+Sniffing has a blind spot: a body without the header that starts with
+the gzip or zstd magic and then fails to decode counts as
+`decode_error` and is not scanned as plain text. Whoever controls the
+response body can use that to hide it from the monitor.
 
 Two sizes bound a response, independently:
 
@@ -99,14 +125,20 @@ Two sizes bound a response, independently:
 | `xngin_res_body_max` | nginx | raw (still coded) bytes the engine copies per response |
 | `--max-decoded` | leak_watch | decoded bytes scanned per response; identity bodies too |
 
+A coded body decodes to several times its raw size, so set
+`--max-decoded` to at least `xngin_res_body_max`, and higher if you
+want all of a compressed copy scanned.
+
 `truncated` (in the event and as a counter) means the body was not
 scanned whole: the engine cut the copy (BODY `LAST|TRUNCATED`, see
 [docs/examples.md §10](../../../../docs/examples.md#10-async-response-tap))
-or the agent reached `--max-decoded` (for a coded body, the decoder's
-`Capped`). The engine's flag comes with the last frame, so a tap that
-stops early (a hit, an unsupported coding, a corrupt stream) never sees
-it. The event of a hit therefore usually says `false`, even when the
-response was longer than `xngin_res_body_max`.
+or decoded output went past `--max-decoded`, for identity and coded
+bodies alike (a body of exactly `--max-decoded` bytes is whole). The
+engine's flag comes with the last frame, so a tap that stops early (a
+hit, an unsupported coding, a corrupt stream) never sees it. The event
+of a hit therefore usually says `false`, even when the response was
+longer than `xngin_res_body_max`; it says `true` when the hit lies in
+the piece that went past `--max-decoded`.
 
 ## Events
 
@@ -122,13 +154,13 @@ One line per hit (keys are sorted):
 | `kind` | `pm` (`--pm-file`) or `re` (`--re-file`) |
 | `matched` | the list entry that hit, as written in the file (a regex: its source); never body bytes |
 | `host` | the request's `Host` header from `req-headers`; `""` without one |
-| `method`, `uri` | the request's method and URI with its arguments |
+| `method`, `uri` | the request's method, and its URI as the client sent it (with its arguments, not normalized) |
 | `status` | the status the client got |
 | `request_id` | the engine's `request-id`, the same as in the request's NOTIFY; `""` where the location has no request inspection |
 | `x_request_id` | the first `X-Request-ID` request header; absent without one |
 | `client_ip` | the client address (`src-ip`); absent when the client connected over a unix socket |
 | `ct` | the response `Content-Type`; `""` without one |
-| `encoding` | the `Content-Encoding` values joined with `,`, or the sniffed coding; `""` for none |
+| `encoding` | the `Content-Encoding` as sent (e.g. `x-gzip`), or the sniffed coding; `""` for none |
 | `truncated` | the body was not scanned whole (see above) |
 
 Fields from the client's bytes are JSON-escaped, invalid UTF-8 becomes
@@ -137,9 +169,12 @@ always one line.
 
 `host` and `x_request_id` come from the NOTIFY's `req-headers`, which
 `xngin_header_include`/`xngin_header_exclude` filter: with an include
-list, name `host` and `x-request-id` in it. `X-Request-ID` reaches nginx
-only if the client or the proxy in front sends it; an edge nginx can set
-it with `proxy_set_header X-Request-ID $request_id;`.
+list, name `host` and `x-request-id` in it. `req-headers` is also the
+first part the engine leaves out when a NOTIFY would not fit the
+frame size: then `host` is `""` and `x_request_id` absent.
+`X-Request-ID` reaches nginx only if the client or the proxy in front
+sends it; an edge nginx can set it with
+`proxy_set_header X-Request-ID $request_id;`.
 
 `client_ip` is the address of nginx's client. Behind a proxy or a load
 balancer that is the proxy, unless the realip module replaces it
@@ -153,14 +188,18 @@ Events go to a writer thread through a queue of 16384 lines. When it is
 full the event is dropped (`events_dropped`); a scan never waits for
 the log.
 
+`--events PATH` is opened once, at startup, and never reopened. A
+logrotate that renames the file leaves the agent writing to the renamed
+one: use `copytruncate`, or restart the agent after a rotation.
+
 ## Scaling
 
 Sinks run inline on their connection's read loop: one agent conn
 decodes and scans its taps one at a time, on one core. To use more
 cores, give the agent more conns (each nginx worker opens `keepalive` ×
 `weight` per `server` of the `xngin_agent_group`) and set `--threads`
-to match. A group of its own (`xngin_response_group`) keeps tap work
-off the conns that carry blocking request inspection.
+to match. Give the taps a group of their own, as
+[§10](../../../../docs/examples.md#10-async-response-tap) shows.
 
 ## Stats
 
@@ -172,48 +211,24 @@ leak_watch: stats responses=N truncated=N decode_partial=N decode_error=N unsupp
 
 | counter | counts |
 |---|---|
-| `responses` | taps scanned to their end: a hit, a stop or the last frame (an aborted tap is not counted) |
-| `truncated` | responses not scanned whole |
-| `decode_partial` | coded bodies cut or corrupt after some output; a coded body the engine cut usually counts here too |
+| `responses` | taps that got a sink and ended: the last frame, a hit, the cap, the end of decoding or an unsupported coding. Not a tap the engine aborted or the conn lost, nor a skipped one |
+| `truncated` | responses not scanned whole (see Decoding and sizes) |
+| `decode_partial` | coded bodies corrupt after some output (a body the engine cut counts as `truncated` instead) |
 | `decode_error` | coded bodies corrupt before any output |
 | `unsupported` | responses with a list of codings or an unknown one, not scanned |
-| `no_encoding` | taps without `Content-Encoding` |
-| `sniffed` | of those, bodies decoded by their magic bytes |
+| `no_encoding` | taps without `Content-Encoding`, counted when the tap starts |
+| `sniffed` | of those, bodies decoded by their magic bytes, counted when sniffed |
 | `hits` | hits, logged or dropped |
 | `events_dropped` | events lost to a full queue |
 | `taps_skipped` | taps the SDK skipped because their conn had no tap slot free: not scanned at all. When it grows, raise `--tap-max` |
 | `write_errors` | failed event writes or flushes; the first is reported on stderr |
 
-## Cost per tap
-
-CPU time of the sink for one 32 KiB response, measured on one x86-64
-core (release build with the flags in Build; 16 KiB BODY frames; a
-three-phrase list; no match unless noted):
-
-| Response | µs per tap |
-|---|---|
-| identity | 5.5 |
-| gzip | 21 |
-| br | 34 |
-| zstd | 36 |
-| identity, hit 1 KiB in | 3.6 |
-
-The body is a synthetic text page that compresses well; real pages
-differ. NOTIFY parsing and socket I/O are not included. To measure on
-your machine:
-
-```sh
-cd agents/rust
-RUSTFLAGS="-C target-cpu=x86-64-v3 -C llvm-args=-x86-branches-within-32B-boundaries" \
-    cargo test --release --test leak_watch_handler -- --ignored --nocapture --exact cost_per_tap
-```
-
 ## Build
 
 ```sh
 cd agents/rust
-RUSTFLAGS="-C target-cpu=x86-64-v3 -C llvm-args=-x86-branches-within-32B-boundaries" \
-    cargo build --release --example leak_watch
+export RUSTFLAGS="-C target-cpu=x86-64-v3 -C llvm-args=-x86-branches-within-32B-boundaries"
+cargo build --release --example leak_watch
 # target/release/examples/leak_watch
 ```
 
@@ -223,3 +238,29 @@ a CPU that has them. The second flag keeps branches from crossing or
 ending on 32-byte boundaries, which the microcode update for Intel's
 JCC erratum makes slow on the affected cores. Drop both flags for other
 targets.
+
+## Cost per tap
+
+Time the sink takes for one 32 KiB response (decode, scan and event),
+measured on one x86-64 core: wall time on one thread, release build with
+the flags in Build, a three-phrase `--pm-file` list, no match unless
+noted:
+
+| Response | µs per tap |
+|---|---|
+| identity | 5.5 |
+| gzip | 21 |
+| br | 34 |
+| zstd | 36 |
+| identity, hit 1 KiB in | 3.6 |
+
+An identity body comes in two BODY frames of up to 16 KiB less 32
+bytes; the hit row stops in the first. The page is synthetic text that
+compresses well, so each coded body is a few KiB in one frame and the
+time is mostly decoding; real pages differ. NOTIFY parsing and socket
+I/O are not included. To measure on your machine, in the shell where
+you exported `RUSTFLAGS` as in Build:
+
+```sh
+cargo test --release --test leak_watch_handler -- --ignored --nocapture --exact cost_per_tap
+```
