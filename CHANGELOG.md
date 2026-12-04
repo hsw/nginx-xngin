@@ -274,6 +274,11 @@
   instead of only under eviction pressure
 
 ### Fixed
+- JA4H: the cookie field count had no cap. A Cookie of `;` is one
+  field per byte, each one pushed into a doubling array and sorted, so
+  any client could buy a large sort and pool allocation per request.
+  JA4H_c/d now cover at most the first 256 fields in wire order, and
+  the array is sized once
 - Go SDK: each stream's context was cancelled only on ABORT. As a
   child of the conn's context it stayed registered there, so a
   long-lived engine conn kept one entry per stream it ever carried.
