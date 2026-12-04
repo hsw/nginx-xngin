@@ -716,3 +716,72 @@ func TestEarlyVerdictStopsAResponseTap(t *testing.T) {
 	default:
 	}
 }
+
+// deepKVL encodes a KVL value levels deep, innermost holding one STR,
+// by hand: the SDK's encoder would refuse past MaxKVLDepth.
+func deepKVL(levels int) []byte {
+	v := []byte{VTStr, 1, 'v'}
+	for i := 0; i < levels; i++ {
+		kv := append([]byte{1, 'k'}, v...)
+		v = append(appendVarint([]byte{VTKVL}, uint64(len(kv))), kv...)
+	}
+	return v
+}
+
+// deepNotify is an http-request NOTIFY with id=<id> and then a "vars"
+// KVL levels deep.
+func deepNotify(sid uint64, flags uint32, id string, levels int) *Frame {
+	p := notifyPayload("http-request", Pair{"id", id})
+	p = appendVarint(p, uint64(len("vars")))
+	p = append(p, "vars"...)
+	p = append(p, deepKVL(levels)...)
+	return &Frame{Type: FrameNotify, Flags: flags, SID: sid, Payload: p}
+}
+
+type idRecorder struct{ ids chan string }
+
+func (h idRecorder) Handle(_ context.Context, r *Request) (*Verdict, error) {
+	h.ids <- "handle:" + r.Fields["id"].(string)
+	return Allow(), nil
+}
+
+func (h idRecorder) EarlyVerdict(_ context.Context, r *Request) (*Verdict,
+	error) {
+	h.ids <- "early:" + r.Fields["id"].(string)
+	return nil, nil
+}
+
+// A NOTIFY nested past the cap is malformed: it starts no stream and
+// reaches no callback, even with its body sent; the conn stays up for
+// the next NOTIFY, at the cap.
+func TestTooDeepNotifyRejected(t *testing.T) {
+	h := idRecorder{ids: make(chan string, 8)}
+	a, ch, _ := tapConn(t, &Server{Handler: h})
+
+	send(t, a, deepNotify(1, FlagNotifyHasBody, "deep", MaxKVLDepth+1))
+	send(t, a, &Frame{Type: FrameBody, Flags: FlagBodyLast, SID: 1,
+		Payload: []byte("x")})
+	send(t, a, deepNotify(3, FlagNotifyHasBody, "ok", MaxKVLDepth))
+	send(t, a, &Frame{Type: FrameBody, Flags: FlagBodyLast, SID: 3,
+		Payload: []byte("x")})
+
+	for _, f := range framesUntil(t, ch, FrameVerdict) {
+		if f.Type == FrameVerdict && f.SID != 3 {
+			t.Fatalf("verdict for sid %d", f.SID)
+		}
+	}
+	time.Sleep(100 * time.Millisecond)
+	close(h.ids)
+	var got []string
+	for id := range h.ids {
+		got = append(got, id)
+	}
+	if len(got) != 2 || got[0] != "early:ok" || got[1] != "handle:ok" {
+		t.Fatalf("callbacks: %v", got)
+	}
+	select {
+	case f := <-ch:
+		t.Fatalf("frame type %x sid %d after the verdict", f.Type, f.SID)
+	default:
+	}
+}

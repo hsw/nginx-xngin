@@ -499,7 +499,16 @@ func (s *Server) serveConn(c net.Conn) {
 				mu.Unlock()
 
 			case FrameNotify:
-				msg, fields, hdrs, trunc := parseNotify(fr.payload)
+				msg, fields, hdrs, trunc, err := parseNotify(fr.payload)
+				if err != nil {
+					// malformed: no stream, no callback, no verdict;
+					// its BODY frames find no stream and are dropped
+					if s.Logger != nil {
+						s.Logger.Printf("xngin: NOTIFY sid %d: %v",
+							fr.sid, err)
+					}
+					continue
+				}
 				ctx, cancel := context.WithCancel(connCtx)
 				st := &streamState{
 					req: &Request{
@@ -680,19 +689,25 @@ func (s *Server) sendVerdict(wq *writeQueue, sid uint64, v *Verdict) {
 	wq.enqueue(buf)
 }
 
+// parseNotify decodes a NOTIFY payload. A malformed one (a KVL nested
+// past MaxKVLDepth included) is an error, not the fields read so far.
 func parseNotify(payload []byte) (string, map[string]Value,
-	map[string][]string, bool) {
+	map[string][]string, bool, error) {
 	d := &decoder{buf: payload}
-	msg := ""
-	if b, err := d.lenBytes(); err == nil {
-		msg = string(b)
+	b, err := d.lenBytes()
+	if err != nil {
+		return "", nil, nil, false, err
 	}
+	msg := string(b)
 	fields := make(map[string]Value, 16)
 	hdrs := make(map[string][]string, 8)
 	trunc := false
 	for {
 		name, v, err := d.kv()
-		if err != nil || name == "" {
+		if err != nil {
+			return "", nil, nil, false, err
+		}
+		if name == "" {
 			break
 		}
 		if name == "headers" {
@@ -713,5 +728,5 @@ func parseNotify(payload []byte) (string, map[string]Value,
 		}
 		fields[name] = v
 	}
-	return msg, fields, hdrs, trunc
+	return msg, fields, hdrs, trunc, nil
 }
