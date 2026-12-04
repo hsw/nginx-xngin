@@ -270,6 +270,11 @@
 - Rust SDK: a NOTIFY repeated on an open stream's sid ends the old
   stream; before, the old stream's task removed the new one, which
   then never got a verdict
+- An `xngin_response on` allow verdict that sets status 204 or 304 no
+  longer writes a body after the headers: the held body, a `res-body`
+  replacement, and upstream bytes that arrive after an early verdict
+  are dropped. Before, the next response on the keep-alive
+  connection started with those bytes
 - A subrequest (e.g. `mirror`) into an `xngin_response on` location
   no longer strips `Range`: it removed it from the header list the
   subrequest shares with the main request
