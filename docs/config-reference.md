@@ -38,10 +38,10 @@ xngin_ban_zone bans:1m;         # shm zone for CONTROL-pushed bans;
 | directive | default | notes |
 |---|---|---|
 | `xngin_enable on\|off` | off | enable request inspection for this location; hold mode (`xngin_response on`) needs it, `xngin_response async` does not |
-| `xngin_group name [timeout=] [fail=] [mode=]` | — | which `xngin_agent_group` to use. **Repeatable**: sequential decision chain — each step runs in order, `allow` advances, `deny`/`redirect` is terminal. Per-step `timeout=`, `fail=`, `mode=` override the location defaults |
+| `xngin_group name [timeout=] [fail=] [mode=]` | — | which `xngin_agent_group` to use. **Repeatable**: sequential decision chain — each step runs in order, `allow` advances, `deny`/`redirect` is terminal. Per-step `timeout=` (1ms–10m), `fail=`, `mode=` override the location defaults |
 | `xngin_response_group name` | — | group used for `http-response` streams (defaults to the first `xngin_group`). Enough on its own for `xngin_response async`; `on` also needs `xngin_group` |
 | `xngin_mode blocking\|async` | blocking | async = fire-and-forget, verdict logged only |
-| `xngin_timeout 50ms` | 50ms | verdict wait bound. Also bounds the wait for an agent conn that is still connecting when none of the group is ready (worker start, reload): a held request waits up to `xngin_timeout` for a conn, then the normal verdict timeout applies |
+| `xngin_timeout 50ms` | 50ms | verdict wait bound, 1ms–10m. Also bounds the wait for an agent conn that is still connecting when none of the group is ready (worker start, reload): a held request waits up to `xngin_timeout` for a conn, then the normal verdict timeout applies |
 | `xngin_fail open\|close` | close | timeout/down: open=proceed, close=503. A request that arrives while no conn of the group is ready and one is still connecting waits for it (up to `xngin_timeout`, at most the connecting conns' configured `max_streams` requests) before this applies; when no conn can become ready (agent refused, handshake failed) it applies at once |
 | `xngin_body_inspect on\|off` | off | capture request body for agent |
 | `xngin_ja4h_inspect on\|off` | on | send the per-request JA4H fingerprint (`ja4h`, `ja4h-raw`) in the request NOTIFY. `off` skips computing it for the NOTIFY (three SHA-256 and a cookie sort per request) and drops both fields; `$xngin_ja4h` still computes when read. Use `off` behind another proxy, where the fingerprint describes that proxy |
@@ -163,10 +163,10 @@ neither. `async` does neither.
 
 | directive | default | notes |
 |---|---|---|
-| `server <addr>` | — | `unix:/path` or `host:port`; `weight=`, `max_streams=`, `backup`, `resolve` params. `backup` conns are only used when no primary agent is ready. `resolve` re-resolves the hostname on `resolve_interval` via the nginx `resolver` |
+| `server <addr>` | — | `unix:/path` or `host:port`; `weight=` (1–256), `max_streams=`, `backup`, `resolve` params. `backup` conns are only used when no primary agent is ready. `resolve` re-resolves the hostname on `resolve_interval` via the nginx `resolver` |
 | `balance hash <complex>` | — | sticky pick by a per-request key (e.g. `balance hash $binary_remote_addr;`): the key maps to an **agent**, then a live conn on it — `keepalive` conns of one agent share its bucket and a downed agent only remaps its own keys |
 | `resolve_interval <t>` | 30s | re-resolution period for `resolve` servers |
-| `keepalive n` | 2 | conns per worker per weight unit |
+| `keepalive n` | 2 | conns per worker per weight unit (1–64). Every worker opens `keepalive` × `weight` conns per server, summed over all groups; the sum must stay below `worker_connections` (`nginx -t` fails otherwise) |
 | `ping_interval t` | 10s | health/RTT probe (min 1s) |
 | `max_streams n` | 256 | per-conn cap, min'd with the agent's |
 | `send_queue <size>` | 4 × max-frame-size × max_streams | per-conn cap on memory held by queued frames (allocated packet size, not payload bytes): a conn over it takes no new stream (blocking requests run `xngin_fail`, async ones are shed) |
