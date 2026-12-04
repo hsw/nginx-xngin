@@ -165,14 +165,35 @@ def test_held_range_gets_full_200(stack, raw_backend, tmp_path, kind,
                                   order):
     """a held 200 with a satisfiable client Range: 200 with the whole
     body and its own length, then the pipelined /next intact; the
-    upstream never sees the Range"""
+    upstream never sees the Range. nginx no longer advertises
+    Accept-Ranges for it; a plain proxy relays the upstream's own"""
     s, be = _setup(stack, raw_backend, tmp_path, kind, INJECT, HOLD)
     wire, resps, tail = _exchange(s, order)
     _assert_full_200(wire, resps, tail, INJECT)
     if kind == "cache_hit":
         assert resps[0][1].get("x-cache") == ["HIT"], wire[:300]
+    want = ["bytes"] if kind == "proxy" else None
+    assert resps[0][1].get("accept-ranges") == want, wire[:300]
     _no_range_upstream(be)
     assert "exited on signal" not in s.error_log()
+
+
+def test_held_internal_off_hop_range_gets_full_200(stack, tmp_path):
+    """a static file held on an `xngin_internal off` hop (the hop
+    keeps the client's Range in the request): 200 and the full body,
+    then /next"""
+    www = tmp_path / "www"
+    (www / "h").mkdir(parents=True)
+    (www / "h" / "g").write_bytes(INJECT)
+    blocks = ("location /hop/ { root /nonexistent; try_files $uri @st; }\n"
+              "location @st { xngin_enable on; xngin_group waf; "
+              "xngin_timeout 2s; xngin_response on; xngin_internal off; "
+              f"root {www}; rewrite ^ /h/g break; }}\n" + NEXT)
+    s = stack(agents_rules=[rules()], loc_blocks=blocks).start()
+    wire, _, _ = raw_exchange(s.listen_port, _pipe(
+        "/hop/x", ORDERS["range_last"]))
+    resps, tail = split_responses(wire)
+    _assert_full_200(wire, resps, tail, INJECT)
 
 
 @pytest.mark.parametrize("order", ["range_last", "range_first"])

@@ -236,7 +236,8 @@
   file, `proxy_force_ranges on`, cache) went out as a `206` header
   followed by the whole held body, which split the response on a
   keep-alive conn. An unsatisfiable `Range` on a held response now
-  gets the same `200` instead of `416`. On responses an
+  gets the same `200` instead of `416`, and nginx no longer adds
+  `Accept-Ranges: bytes` to a held response. On responses an
   `xngin_response on` location does not hold, nginx honours `Range`
   also when it is not the last request header (#34)
 - A subrequest (e.g. `mirror`) into an `xngin_response on` location
