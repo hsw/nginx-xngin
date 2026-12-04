@@ -37,9 +37,9 @@ xngin_ban_zone bans:1m;         # shm zone for CONTROL-pushed bans;
 
 | directive | default | notes |
 |---|---|---|
-| `xngin_enable on\|off` | off | enable offload for this location |
+| `xngin_enable on\|off` | off | enable request inspection for this location; hold mode (`xngin_response on`) needs it, `xngin_response async` does not |
 | `xngin_group name [timeout=] [fail=] [mode=]` | — | which `xngin_agent_group` to use. **Repeatable**: sequential decision chain — each step runs in order, `allow` advances, `deny`/`redirect` is terminal. Per-step `timeout=`, `fail=`, `mode=` override the location defaults |
-| `xngin_response_group name` | — | group used for `http-response` streams (defaults to the request `xngin_group`) |
+| `xngin_response_group name` | — | group used for `http-response` streams (defaults to the first `xngin_group`). Enough on its own for `xngin_response async`; `on` also needs `xngin_group` |
 | `xngin_mode blocking\|async` | blocking | async = fire-and-forget, verdict logged only |
 | `xngin_timeout 50ms` | 50ms | verdict wait bound. Also bounds the wait for an agent conn that is still connecting when none of the group is ready (worker start, reload): a held request waits up to `xngin_timeout` for a conn, then the normal verdict timeout applies |
 | `xngin_fail open\|close` | close | timeout/down: open=proceed, close=503. A request that arrives while no conn of the group is ready and one is still connecting waits for it (up to `xngin_timeout`, at most the connecting conns' configured `max_streams` requests) before this applies; when no conn can become ready (agent refused, handshake failed) it applies at once |
@@ -50,14 +50,15 @@ xngin_ban_zone bans:1m;         # shm zone for CONTROL-pushed bans;
 | `xngin_body_replace on\|off` | on | contract that the agent may send `req-body`. `on` keeps the body in one contiguous buffer (`request_body_in_single_buf`) so it can be swapped; `off` skips that allocation and streams BODY frames as copies — a violating `req-body` is still applied, with a warning |
 | `xngin_upload_drain on\|off` | on | `on` (default) reads the client upload to completion before answering a verdict, preserving keep-alive. `off` answers deny/redirect verdicts that arrive mid-upload immediately and closes the connection (keep-alive off + lingering close) |
 | `xngin_cache_key $expr` | — | engine-side cache key template (complex value, e.g. `$binary_remote_addr`) |
-| `xngin_response on\|off` | off | hold the upstream response and send a second `http-response` NOTIFY (status + headers + body) for agent inspection. BODY frames carry the exact wire bytes — agents decode `Content-Encoding` themselves and own the undecodable/over-decoded-size policy (SPEC §4.5). Requires the agent to negotiate `CAP_RESP` — otherwise the response passes through. Main-request responses only: subrequest output (SSI includes, addition-module bodies, `mirror` subrequests) is not inspected — the agent sees the pre-SSI template |
-| `xngin_res_body_max 64k` | 64k | response body capture cap for `http-response`, applied to WIRE bytes (before any `Content-Encoding` decode — the decoded-size bound is the agent's job); larger bodies follow `xngin_res_oversize` (never truncated) |
-| `xngin_res_oversize pass\|fail` | pass | policy for responses over `xngin_res_body_max` — declared Content-Length and undeclared-length bodies growing past the cap mid-download. `pass`: release uninspected. `fail`: run the `xngin_fail` policy (503 under `fail close`, pass-through under `fail open`) |
-| `xngin_var <name> <complex>` | — | repeatable; evaluates an nginx variable/expression per request and ships it as `vars` in both NOTIFYs (e.g. `xngin_var tenant $ssl_client_s_dn;`) |
+| `xngin_response off\|on\|async` | off | send the response to the agent as a second `http-response` stream (status + headers + body). `on` (hold): hold the response until the agent's verdict, which may rewrite or deny it; needs `xngin_enable on` and `xngin_group`. `async` (tap): copy the first `xngin_res_body_max` body bytes to the agent while the response goes to the client unchanged; no verdict is awaited (see *Async response tap*). BODY frames carry the body undecoded, before nginx's own later output filters (`gzip`, `gunzip`, `sub_filter`, SSI, …) — agents decode `Content-Encoding` themselves and own the undecodable/over-decoded-size policy (SPEC §4.5). Requires the agent to negotiate `CAP_RESP` (a tap also `CAP_ASYNC`, and `CAP_BODY` for a body) — otherwise the response passes through (taps count `tap_dropped`). Main-request responses only: subrequest output (SSI includes, addition-module bodies, `mirror` subrequests) is not inspected — the agent sees the pre-SSI template. `nginx -t` warns in a location where it has no effect (no group; `on` without `xngin_enable on` or without `xngin_group`) |
+| `xngin_response_types mime …` | `*` | Content-Types sent to the agent in both modes (http, server, location). `*` (default) = every response, also one without Content-Type; a list never matches a response without Content-Type. A response of another type is neither held nor tapped |
+| `xngin_res_body_max 64k` | 64k | response body capture cap for `http-response`, applied to WIRE bytes (before any `Content-Encoding` decode — the decoded-size bound is the agent's job). Hold: larger bodies follow `xngin_res_oversize` (never truncated). Async: the bytes copied per response; a longer body ends the copy with `LAST\|TRUNCATED` |
+| `xngin_res_oversize pass\|fail` | pass | hold mode: policy for responses over `xngin_res_body_max` — declared Content-Length and undeclared-length bodies growing past the cap mid-download. `pass`: release uninspected. `fail`: run the `xngin_fail` policy (503 under `fail close`, pass-through under `fail open`) |
+| `xngin_var <name> <complex>` | — | repeatable; evaluates an nginx variable/expression per request and ships it as `vars` in both NOTIFYs (e.g. `xngin_var tenant $ssl_client_s_dn;`). In a location without a request step, an async tap evaluates them when the response header is sent and does not keep the values for the rest of the request, except `$request_id`; a third-party variable that generates a new value on each evaluation can differ between the tap and the log |
 | `xngin_header_include <name> …` | — | header allowlist for NOTIFY `headers`/`req-headers` KVLs (several names per directive, repeatable; when set, only listed names are sent; a level with its own list replaces the inherited one). The response `headers` KVL always carries `content-encoding` when the response has one, listed or not — the agent needs it to decode the body; one added by `add_header` or a filter after xngin is not seen (SPEC §4.5) |
 | `xngin_header_exclude <name> …` | — | header blocklist (several names per directive, repeatable; a level with its own list replaces the inherited one); use to strip `cookie`, `authorization`, etc. before they cross to remote agents. Excluding `content-encoding` does not remove it from the response `headers` KVL when the response has one (limits: SPEC §4.5) |
 | `xngin_internal on\|off` | on | governs access-phase inspection of subrequests and internal redirects: `on` (default) inspects them like main requests; `off` skips them (`r->internal`, `r != r->main`) — prevents double-counting rate-limit decisions on `error_page`/`try_files` hops. Subrequest *output* is never response-inspected regardless (see `xngin_response`) |
-| `xngin_status` | — | takes no arguments — installs a JSON status content handler on its location (worker, group, conn, and verdict-cache counters). Per group: `shed` (async notifies dropped), `held` (requests held for a connecting conn), `held_timeout` (held requests whose `xngin_timeout` ran out while held). Usage: `location = /xngin-status { xngin_status; }` |
+| `xngin_status` | — | takes no arguments — installs a JSON status content handler on its location (worker, group, conn, and verdict-cache counters). Per group: `shed` (async notifies dropped), `held` (requests held for a connecting conn), `held_timeout` (held requests whose `xngin_timeout` ran out while held), `tap_sent`/`tap_trunc`/`tap_dropped` (async response taps, see *Async response tap*). Usage: `location = /xngin-status { xngin_status; }` |
 
 **`proxy_request_buffering` interaction**: when `xngin_body_inspect` is
 on, the engine performs its own buffered body read (the agent verdict
@@ -72,7 +73,7 @@ so another `satisfy` grant (e.g. `allow`/`auth_basic` under
 `satisfy any`) cannot rescue a denied request. This is intentional WAF
 semantics: an agent deny is terminal.
 
-**`*_store` interaction**: `xngin_response` is incompatible with
+**`*_store` interaction**: `xngin_response on` is incompatible with
 `proxy_store`/`fastcgi_store`/`uwsgi_store`/`scgi_store` on the same
 location. nginx would write the upstream body to disk as it arrives —
 before the response verdict — so the engine disarms `u->store` when a
@@ -82,9 +83,9 @@ the response starts and the store decision is not revisited, so *no*
 held response is stored — allowed ones included. A one-time warning is
 logged per worker the first time this bites. Responses that are never
 held (agent unreachable under `xngin_fail open`, `CAP_RESP` not
-negotiated, `xngin_response` off) still store normally.
+negotiated, `xngin_response` off or `async`) still store normally.
 
-**Uninspectable response shapes** (`xngin_response`): some responses
+**Uninspectable response shapes** (`xngin_response on`): some responses
 cannot be held for a verdict and pass through uninspected under *every*
 fail mode — `xngin_fail` governs agent health (timeout/down), not
 structural uninspectability:
@@ -98,8 +99,65 @@ structural uninspectability:
   path under `xngin_internal on` — only response bodies bypass
 
 Uninspectable-but-failable cases run the fail policy instead:
-Content-Encodings the engine cannot decode, dead/saturated RESP conns,
-and bodies over `xngin_res_body_max` under `xngin_res_oversize fail`.
+dead/saturated RESP conns, and bodies over `xngin_res_body_max` under
+`xngin_res_oversize fail`.
+
+**Hold side effects** (`xngin_response on`): the client's `Range` is
+not forwarded upstream where a response can be held (`xngin_enable on`,
+`xngin_group`, main request), except on `xngin_internal off` hops,
+which are held but forward it, and 103 Early Hints are dropped
+wherever `xngin_response on` is set. Both are decided before the
+response's Content-Type is known, so `xngin_response_types` narrows
+neither. `async` does neither.
+
+**Async response tap** (`xngin_response async`; wire behaviour: SPEC
+§4.5.1). The tap is passive: the client response, the upstream request
+(`Range` included) and the access-log `$xngin_*` variables are those of
+`xngin_response off`, and no client byte waits for the agent.
+
+- Independent of `xngin_enable`, which controls request inspection
+  only: a tap needs `xngin_response_group` or `xngin_group`, works under
+  `xngin_enable off` (also inherited), and stops with
+  `xngin_response off`.
+- The stream ends `LAST`, or `LAST|TRUNCATED` when the agent has only a
+  prefix: the body is longer than `xngin_res_body_max`, the tap was open
+  10 s (fixed; `xngin_timeout` does not apply), file-backed bytes
+  follow, or the conn's send queue reached its `send_queue` mark (half
+  of it on a group that also serves request inspection or hold).
+  `ABORT` when the request ends first. A verdict only stops the copy;
+  `xngin_fail` and `xngin_res_oversize` do not apply.
+- The copy takes only bytes nginx holds in memory; it never reads a
+  file. With `sendfile on` (plaintext) a static file gives no body bytes,
+  nor does a `proxy_cache`/`fastcgi_cache`/`uwsgi_cache` hit, and a
+  proxied response is cut where it spilled to a temp file (slow clients,
+  large windows). Where the body matters, use `sendfile off` (nginx reads
+  the file into memory itself; the only option for cache hits) or, for
+  proxied responses, `proxy_max_temp_file_size 0`.
+- Streamed responses (`proxy_buffering off`, SSE) are tapped as they
+  flow, up to the cap or the 10 s limit. Not tapped: responses
+  assembled by `slice` (warned once per worker), subrequest output, the
+  module's own answers and their `error_page` pages, HEAD/1xx/204/304,
+  and a multi-range request nginx answers itself (`multipart/byteranges`,
+  counted in `tap_dropped`).
+- Best effort: a tap needs a ready conn with `CAP_RESP` + `CAP_ASYNC`
+  (+ `CAP_BODY` for a body), a free stream and send-queue room;
+  otherwise it is skipped, never queued. No tap opens past
+  max(4 MiB, 8 × `xngin_res_body_max`) queued bytes, and an open tap ends
+  `LAST|TRUNCATED` where its next frame would reach the `send_queue`
+  mark. On a group that also serves request inspection or hold, taps
+  stop at half that mark, leaving the other half to request inspection,
+  and at most half the streams carry open taps (a tap's stream is freed
+  when its `LAST` is queued, before the agent reads it); a group used
+  only by taps lends them every stream and the whole send queue. With a
+  large `xngin_res_body_max` or an agent announcing few streams, raise
+  `send_queue` so whole windows fit. Other frames are sent ahead of
+  queued tap frames, and a TCP conn that carried a tap keeps at most
+  64 KiB unsent in its socket (`TCP_NOTSENT_LOWAT`, where the OS has it).
+- An agent that reads one conn in order still sees request frames behind
+  the tap bytes already in its receive buffer. With heavy taps and tight
+  `xngin_timeout`, give taps their own group (`xngin_response_group`).
+- `xngin_status` per group: `tap_sent` (taps opened), `tap_trunc`
+  (ended `LAST|TRUNCATED`), `tap_dropped` (skipped).
 
 ## Agent group directives
 
@@ -111,6 +169,7 @@ and bodies over `xngin_res_body_max` under `xngin_res_oversize fail`.
 | `keepalive n` | 2 | conns per worker per weight unit |
 | `ping_interval t` | 10s | health/RTT probe (min 1s) |
 | `max_streams n` | 256 | per-conn cap, min'd with the agent's |
+| `send_queue <size>` | 4 × max-frame-size × max_streams | per-conn cap on memory held by queued frames (allocated packet size, not payload bytes): a conn over it takes no new stream (blocking requests run `xngin_fail`, async ones are shed) |
 | `ssl on` | off | TLS transport to agents (§SPEC 1.1); engine connects as the TLS client |
 | `ssl_trusted_certificate <path>` | — | CA bundle verifying agent certs. **Required** with `ssl on`; the handshake fails on unverifiable agent certs |
 | `ssl_certificate <path>` | — | engine client certificate → mutual TLS. Requires `ssl_certificate_key` |

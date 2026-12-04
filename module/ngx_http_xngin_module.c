@@ -89,6 +89,14 @@ static ngx_int_t ngx_http_xngin_var_agent(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, uintptr_t data);
 
 
+static ngx_conf_enum_t  ngx_http_xngin_response_modes[] = {
+    { ngx_string("off"),   XNAP_RESP_OFF },
+    { ngx_string("on"),    XNAP_RESP_ON },
+    { ngx_string("async"), XNAP_RESP_ASYNC },
+    { ngx_null_string, 0 }
+};
+
+
 static ngx_command_t ngx_http_xngin_commands[] = {
 
     { ngx_string("xngin_agent_group"),
@@ -197,10 +205,18 @@ static ngx_command_t ngx_http_xngin_commands[] = {
       NULL },
 
     { ngx_string("xngin_response"),
-      NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_FLAG,
-      ngx_conf_set_flag_slot,
+      NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_TAKE1,
+      ngx_conf_set_enum_slot,
       NGX_HTTP_LOC_CONF_OFFSET,
       offsetof(ngx_http_xngin_loc_conf_t, response),
+      &ngx_http_xngin_response_modes },
+
+    { ngx_string("xngin_response_types"),
+      NGX_HTTP_MAIN_CONF|NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF
+      |NGX_CONF_1MORE,
+      ngx_http_types_slot,
+      NGX_HTTP_LOC_CONF_OFFSET,
+      offsetof(ngx_http_xngin_loc_conf_t, res_types_keys),
       NULL },
 
     { ngx_string("xngin_res_body_max"),
@@ -473,7 +489,7 @@ ngx_http_xngin_create_loc_conf(ngx_conf_t *cf)
     lcf->body_uninspect = NGX_CONF_UNSET_UINT;
     lcf->body_replace = NGX_CONF_UNSET;
     lcf->upload_drain = NGX_CONF_UNSET;
-    lcf->response = NGX_CONF_UNSET;
+    lcf->response = NGX_CONF_UNSET_UINT;
     lcf->res_body_max = NGX_CONF_UNSET_SIZE;
     lcf->res_oversize = NGX_CONF_UNSET_UINT;
     lcf->cache_key = NGX_CONF_UNSET_PTR;
@@ -487,6 +503,46 @@ ngx_http_xngin_create_loc_conf(ngx_conf_t *cf)
 }
 
 
+/* xngin_agent_group by name; NULL when undefined */
+static ngx_http_xngin_group_t *
+ngx_http_xngin_group_find(ngx_http_xngin_main_conf_t *mmcf, ngx_str_t *name)
+{
+    ngx_http_xngin_group_t  *g;
+    ngx_uint_t               i;
+
+    if (mmcf->groups == NULL) {
+        return NULL;
+    }
+
+    g = mmcf->groups->elts;
+    for (i = 0; i < mmcf->groups->nelts; i++) {
+        if (g[i].name.len == name->len
+            && ngx_memcmp(g[i].name.data, name->data, name->len) == 0)
+        {
+            return &g[i];
+        }
+    }
+
+    return NULL;
+}
+
+
+/* "server ... resolve" uses the resolver effective where the group is
+   referenced: a server{}/location{} resolver reaches only this loc conf */
+static void
+ngx_http_xngin_group_resolver(ngx_conf_t *cf, ngx_http_xngin_group_t *g)
+{
+    ngx_http_core_loc_conf_t  *clcf;
+
+    clcf = ngx_http_conf_get_module_loc_conf(cf, ngx_http_core_module);
+    if (clcf->resolver && clcf->resolver->connections.nelts
+        && (g->resolver == NULL || g->resolver->connections.nelts == 0))
+    {
+        g->resolver = clcf->resolver;
+    }
+}
+
+
 static char *
 ngx_http_xngin_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
 {
@@ -494,7 +550,10 @@ ngx_http_xngin_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
     ngx_http_xngin_loc_conf_t  *conf = child;
     ngx_http_xngin_main_conf_t *mmcf;
     ngx_http_core_loc_conf_t   *clcf;
-    ngx_uint_t                  i;
+    ngx_uint_t                  resp_here, tap;
+
+    /* before the merge: was xngin_response written in this location */
+    resp_here = (conf->response != NGX_CONF_UNSET_UINT);
 
     ngx_conf_merge_value(conf->enable, prev->enable, 0);
     ngx_conf_merge_str_value(conf->group_name, prev->group_name, "");
@@ -508,7 +567,22 @@ ngx_http_xngin_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
                               XNAP_BODYUNSPEC_DENY);
     ngx_conf_merge_value(conf->body_replace, prev->body_replace, 1);
     ngx_conf_merge_value(conf->upload_drain, prev->upload_drain, 1);
-    ngx_conf_merge_value(conf->response, prev->response, 0);
+    ngx_conf_merge_uint_value(conf->response, prev->response,
+                              XNAP_RESP_OFF);
+
+    /* xngin_response_types unset at every level: all types, as "*" */
+    if (conf->res_types_keys == NULL && prev->res_types_keys == NULL
+        && prev->res_types.buckets == NULL)
+    {
+        conf->res_types_keys = (void *) -1;
+    }
+
+    if (ngx_http_merge_types(cf, &conf->res_types_keys, &conf->res_types,
+                             &prev->res_types_keys, &prev->res_types, NULL)
+        != NGX_CONF_OK)
+    {
+        return NGX_CONF_ERROR;
+    }
     ngx_conf_merge_size_value(conf->res_body_max, prev->res_body_max,
                               64 * 1024);
     ngx_conf_merge_uint_value(conf->res_oversize, prev->res_oversize,
@@ -524,29 +598,17 @@ ngx_http_xngin_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
                              prev->response_group_name, "");
 
     /* resolve group names → group pointers */
-    if (conf->enable && conf->steps) {
+    mmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_xngin_module);
+
+    tap = (conf->response == XNAP_RESP_ASYNC);
+
+    if ((conf->enable || tap) && conf->steps) {
         ngx_http_xngin_step_t   *st = conf->steps->elts;
-        ngx_http_xngin_group_t  *g = NULL;
         ngx_uint_t               s;
 
-        mmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_xngin_module);
-        if (mmcf->groups) {
-            g = mmcf->groups->elts;
-        }
-
         for (s = 0; s < conf->steps->nelts; s++) {
-            st[s].group = NULL;
-            if (g) {
-                for (i = 0; i < mmcf->groups->nelts; i++) {
-                    if (g[i].name.len == st[s].group_name.len
-                        && ngx_memcmp(g[i].name.data, st[s].group_name.data,
-                                      st[s].group_name.len) == 0)
-                    {
-                        st[s].group = &g[i];
-                        break;
-                    }
-                }
-            }
+            st[s].group = ngx_http_xngin_group_find(mmcf,
+                                                    &st[s].group_name);
             if (st[s].group == NULL) {
                 ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
                                    "xngin: unknown agent group \"%V\"",
@@ -554,58 +616,77 @@ ngx_http_xngin_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
                 return NGX_CONF_ERROR;
             }
 
-            /* "server ... resolve" uses the resolver effective where
-               the group is referenced — a resolver in server{} or
-               location{} lands on this loc conf via merge, not on the
-               http-level conf ngx_http_xngin_init can see */
-            clcf = ngx_http_conf_get_module_loc_conf(cf,
-                                                     ngx_http_core_module);
-            if (clcf->resolver && clcf->resolver->connections.nelts
-                && (st[s].group->resolver == NULL
-                    || st[s].group->resolver->connections.nelts == 0))
-            {
-                st[s].group->resolver = clcf->resolver;
+            ngx_http_xngin_group_resolver(cf, st[s].group);
+
+            if (conf->enable) {
+                st[s].group->blocking = 1;
             }
         }
 
-        /* groups the CONTROL bans of these steps can affect */
-        conf->groups = ngx_array_create(cf->pool, conf->steps->nelts,
-                                        sizeof(ngx_http_xngin_group_t *));
-        if (conf->groups == NULL) {
-            return NGX_CONF_ERROR;
-        }
-        for (s = 0; s < conf->steps->nelts; s++) {
-            ngx_http_xngin_group_t **gp = ngx_array_push(conf->groups);
-            if (gp == NULL) {
+        /* groups the CONTROL bans of these steps can affect; a tap
+           alone binds no bans */
+        if (conf->enable) {
+            conf->groups = ngx_array_create(cf->pool, conf->steps->nelts,
+                                            sizeof(ngx_http_xngin_group_t *));
+            if (conf->groups == NULL) {
                 return NGX_CONF_ERROR;
             }
-            *gp = st[s].group;
+            for (s = 0; s < conf->steps->nelts; s++) {
+                ngx_http_xngin_group_t **gp = ngx_array_push(conf->groups);
+                if (gp == NULL) {
+                    return NGX_CONF_ERROR;
+                }
+                *gp = st[s].group;
+            }
         }
 
         conf->group = st[0].group;
         conf->group_name = st[0].group_name;
+    }
 
-        /* xngin_response_group: which group's agents see responses */
-        if (conf->response_group_name.len) {
-            conf->response_group = NULL;
-            if (g) {
-                for (i = 0; i < mmcf->groups->nelts; i++) {
-                    if (g[i].name.len == conf->response_group_name.len
-                        && ngx_memcmp(g[i].name.data,
-                                      conf->response_group_name.data,
-                                      conf->response_group_name.len) == 0)
-                    {
-                        conf->response_group = &g[i];
-                        break;
-                    }
-                }
-            }
-            if (conf->response_group == NULL) {
-                ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
-                                   "xngin: unknown agent group \"%V\"",
-                                   &conf->response_group_name);
-                return NGX_CONF_ERROR;
-            }
+    /* a tap needs no xngin_group; hold mode does, as before */
+    if (conf->response_group_name.len
+        && (tap || (conf->enable && conf->steps)))
+    {
+        conf->response_group =
+            ngx_http_xngin_group_find(mmcf, &conf->response_group_name);
+        if (conf->response_group == NULL) {
+            ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                               "xngin: unknown agent group \"%V\"",
+                               &conf->response_group_name);
+            return NGX_CONF_ERROR;
+        }
+        ngx_http_xngin_group_resolver(cf, conf->response_group);
+
+        if (conf->enable && conf->response == XNAP_RESP_ON) {
+            conf->response_group->blocking = 1;
+        }
+    }
+
+    /* warn, don't fail: nested locations may complete the config.
+       Locations only, where xngin_response is written */
+    clcf = ngx_http_conf_get_module_loc_conf(cf, ngx_http_core_module);
+
+    if (resp_here && conf->response != XNAP_RESP_OFF && clcf->name.len) {
+        if (conf->steps == NULL && conf->response_group_name.len == 0) {
+            ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
+                               "xngin: \"xngin_response\" has no effect "
+                               "in this location: no \"xngin_group\" or "
+                               "\"xngin_response_group\"");
+
+        } else if (conf->response == XNAP_RESP_ON && !conf->enable) {
+            ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
+                               "xngin: \"xngin_response on\" has no "
+                               "effect in this location: it needs "
+                               "\"xngin_enable on\" (\"xngin_response "
+                               "async\" taps without it)");
+
+        } else if (conf->response == XNAP_RESP_ON && conf->steps == NULL) {
+            ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
+                               "xngin: \"xngin_response on\" has no "
+                               "effect in this location: it needs "
+                               "\"xngin_group\" (\"xngin_response "
+                               "async\" taps without it)");
         }
     }
 
@@ -631,7 +712,6 @@ ngx_http_xngin_agent_group(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     ngx_http_xngin_group_t     *g;
     ngx_str_t                  *value;
     ngx_conf_t                  save;
-    ngx_uint_t                  i;
     char                       *rv;
 
     if (mmcf->groups == NULL) {
@@ -644,14 +724,8 @@ ngx_http_xngin_agent_group(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 
     value = cf->args->elts;
 
-    /* duplicate name check */
-    g = mmcf->groups->elts;
-    for (i = 0; i < mmcf->groups->nelts; i++) {
-        if (g[i].name.len == value[1].len
-            && ngx_memcmp(g[i].name.data, value[1].data, value[1].len) == 0)
-        {
-            return "duplicate xngin agent group";
-        }
+    if (ngx_http_xngin_group_find(mmcf, &value[1])) {
+        return "duplicate xngin agent group";
     }
 
     g = ngx_array_push(mmcf->groups);
@@ -1497,11 +1571,13 @@ ngx_http_xngin_subrequest_handler(ngx_http_request_t *r)
 static ngx_int_t
 ngx_http_xngin_init(ngx_conf_t *cf)
 {
-    ngx_http_handler_pt       *h;
-    ngx_http_core_main_conf_t *cmcf;
-    ngx_http_variable_t       *v, *nv;
+    ngx_http_handler_pt        *h;
+    ngx_http_core_main_conf_t  *cmcf;
+    ngx_http_xngin_main_conf_t *mmcf;
+    ngx_http_variable_t        *v, *nv;
 
     cmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_core_module);
+    mmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_xngin_module);
 
     h = ngx_array_push(&cmcf->phases[NGX_HTTP_ACCESS_PHASE].handlers);
     if (h == NULL) {
@@ -1542,12 +1618,9 @@ ngx_http_xngin_init(ngx_conf_t *cf)
             ngx_string("xngin_agent_rtt_us"),
             ngx_string("xngin_agent_us"),
         };
-        ngx_http_xngin_main_conf_t  *mmcf;
-        ngx_uint_t                   i, j;
+        ngx_uint_t              i, j;
 
-        mmcf = ngx_http_conf_get_module_main_conf(cf,
-                                                  ngx_http_xngin_module);
-        if (mmcf && cmcf->variables.elts) {
+        if (cmcf->variables.elts) {
             v = cmcf->variables.elts;
             for (i = 0; i < cmcf->variables.nelts; i++) {
                 for (j = 0; j < 4; j++) {
@@ -1560,6 +1633,18 @@ ngx_http_xngin_init(ngx_conf_t *cf)
                     }
                 }
             }
+        }
+    }
+
+    /* a tap restores the variables it evaluated (tap_start), except
+       $request_id: generated once, it must stay the id the NOTIFY
+       carries */
+    {
+        static ngx_str_t  rid = ngx_string("request_id");
+
+        mmcf->request_id_index = ngx_http_get_variable_index(cf, &rid);
+        if (mmcf->request_id_index == NGX_ERROR) {
+            return NGX_ERROR;
         }
     }
 
@@ -1626,6 +1711,33 @@ ngx_http_xngin_req_cleanup(void *data)
     ngx_http_xngin_ctx_t *ctx = data;
 
     ngx_http_xngin_ctx_abort(ctx);
+}
+
+
+/* an internal redirect clears the module ctx, but the cleanups of
+   earlier ctxs survive: did one of this request's (not a subrequest's)
+   answer it itself (ban, deny, 413)?  Then the page is that answer */
+ngx_uint_t
+ngx_http_xngin_redirected_own_resp(ngx_http_request_t *r)
+{
+    ngx_http_cleanup_t   *cln;
+    ngx_http_xngin_ctx_t *c;
+
+    if (!r->internal) {
+        return 0;
+    }
+
+    for (cln = r->cleanup; cln; cln = cln->next) {
+        if (cln->handler != ngx_http_xngin_req_cleanup) {
+            continue;
+        }
+        c = cln->data;
+        if (c && c->r == r && c->own_resp) {
+            return 1;
+        }
+    }
+
+    return 0;
 }
 
 
@@ -1740,6 +1852,29 @@ ngx_http_xngin_ctx_new(ngx_http_request_t *r)
 }
 
 
+/* a ctx with no request inspection behind it (a tap, a ban outside
+   hold mode): it must not pick up response mutations an earlier hop
+   persisted */
+ngx_http_xngin_ctx_t *
+ngx_http_xngin_tap_ctx_new(ngx_http_request_t *r)
+{
+    ngx_http_xngin_ctx_t  *ctx;
+
+    ctx = ngx_http_xngin_ctx_new(r);
+    if (ctx == NULL) {
+        return NULL;
+    }
+
+    ctx->res_hdr_set = NULL;
+    ctx->res_hdr_unset = NULL;
+    ngx_str_null(&ctx->res_body);
+    ctx->res_body_set = 0;
+    ctx->tap_only = 1;
+
+    return ctx;
+}
+
+
 /* ---------- phase handler ---------- */
 
 static ngx_int_t
@@ -1760,10 +1895,10 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
 
     /* xngin_internal off: the REQUEST stays uninspected on internal
        redirects and subrequests (auth_request double-counting a rate
-       limiter, e.g.) — but response inspection still applies, so a
-       resolved ctx is planted for the header filter to pick up */
+       limiter, e.g.) — but hold mode still applies, so a resolved ctx
+       is planted for the header filter to pick up */
     if (!lcf->internal_req && (r->internal || r != r->main)) {
-        if (!lcf->response) {
+        if (lcf->response != XNAP_RESP_ON) {
             return NGX_DECLINED;
         }
 
@@ -1779,13 +1914,16 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
         return NGX_DECLINED;
     }
 
-    /* upstream must never see the client's Range while response
-       inspection is on: a 206 window would be inspected alone and
-       content split across allowed windows still reassembles client-
-       side.  The headers_in.range slot survives the elt removal —
-       nginx's own range filter restores the client-facing 206/416
-       semantics on release. */
-    if (lcf->response && r->headers_in.range) {
+    /* upstream must never see the client's Range while responses are
+       held: a 206 window would be inspected alone and windows still
+       reassemble client-side.  The headers_in.range slot survives the
+       elt removal, so nginx's range filter still answers the client.
+       Main request only: a subrequest is never held and shares the
+       main request's header list.  Async leaves the upstream request
+       alone */
+    if (lcf->response == XNAP_RESP_ON && lcf->group
+        && r->headers_in.range && r == r->main)
+    {
         ngx_str_t         range = ngx_string("range");
         ngx_table_elt_t  *saved = r->headers_in.range;
 
@@ -1818,6 +1956,19 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
                                     &r->connection->addr_text,
                                     lcf->groups))
     {
+        /* the 403 page is the module's own answer: never held or
+           tapped, here or after an error_page hop (which finds own_resp
+           on this ctx's cleanup).  Outside hold mode the ctx carries
+           nothing else, like a tap's */
+        if (ctx == NULL) {
+            ctx = (lcf->response == XNAP_RESP_ON)
+                  ? ngx_http_xngin_ctx_new(r)
+                  : ngx_http_xngin_tap_ctx_new(r);
+            if (ctx == NULL) {
+                return NGX_HTTP_INTERNAL_SERVER_ERROR;
+            }
+        }
+        ctx->own_resp = 1;
         if (ngx_http_discard_request_body(r) != NGX_OK) {
             return NGX_HTTP_INTERNAL_SERVER_ERROR;
         }
@@ -2459,7 +2610,8 @@ ngx_http_xngin_var_score(ngx_http_request_t *r,
     ngx_http_xngin_ctx_t *ctx = ngx_http_xngin_get_ctx(r, v);
     u_char *p;
 
-    if (ctx == NULL) {
+    if (ctx == NULL || ctx->tap_only) {
+        v->not_found = 1;
         return NGX_OK;
     }
 
@@ -2578,7 +2730,7 @@ ngx_http_xngin_var_cache(ngx_http_request_t *r,
     };
     ngx_str_t s;
 
-    if (ctx == NULL) {
+    if (ctx == NULL || ctx->tap_only) {
         v->not_found = 1;
         return NGX_OK;
     }

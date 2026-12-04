@@ -78,6 +78,23 @@ fn partial_frames() {
 }
 
 #[test]
+fn uint_tags_decode_alike() {
+    // UINT32 (0x05) and UINT64 (0x06) both decode to Value::Uint
+    for (tag, v) in [(0x05u8, 1234u64), (0x06, 1234), (0x06, 5 << 30)] {
+        let mut b = Vec::new();
+        enc_varint(&mut b, 8);
+        b.extend_from_slice(b"body-len");
+        b.push(tag);
+        enc_varint(&mut b, v);
+        let mut r = Reader::new(&b);
+        let (name, got) = r.kv().unwrap();
+        assert_eq!(name, "body-len");
+        assert_eq!(got, Value::Uint(v), "tag {tag:#x}");
+        assert!(r.eof());
+    }
+}
+
+#[test]
 fn notify_parse() {
     let mut p = Vec::new();
     enc_varint(&mut p, 12);

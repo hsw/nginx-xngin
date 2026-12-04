@@ -25,18 +25,21 @@ Rules JSON format:
 
 Special behaviors: delay_ms, drop (never answer), abort (ABORT frame),
 garbage (send malformed bytes instead of a frame), raw_hex (send these
-exact bytes instead of a verdict).
+exact bytes instead of a verdict); response rules also take stall_ms
+(stop reading the conn for that long, then resume).
 
 Stats file is refreshed every 0.5s: {"notifies": N, "verdicts": N, ...}
 """
 
 import argparse
 import asyncio
+import hashlib
 import ipaddress
 import json
 import os
 import socket
 import sys
+import time
 
 import xnap
 
@@ -61,6 +64,13 @@ class Stats:
         self.last_undecodable = None
         self.body_undecodable = 0
         self.body_trunc = 0
+        self.req_last = 0       # request streams that saw BODY LAST
+        # NOTIFY size fields (body-len, content-length) not tagged UINT64
+        self.size_not_u64 = 0
+        self.last_size_types = None   # {name: tag} of the last NOTIFY
+        # per http-response stream log (last 200): async flag, response
+        # headers, tapped/held body length + sha256, LAST/TRUNCATED/ABORT
+        self.res_streams = []
 
 
 stats = Stats()
@@ -232,6 +242,7 @@ class Conn:
         self.rules = rules
         self.buf = b""
         self.stalled = False   # behavior.stall: stop reading, keep open
+        self.stall_until = 0.0  # behavior.stall_ms: ... then resume
         self.streams = {}   # sid -> {kvs, headers, bodies, msg}
         self.next_fid = {}
 
@@ -247,12 +258,16 @@ class Conn:
                     sock.setsockopt(socket.SOL_SOCKET,
                                     socket.SO_RCVBUF, int(rcvbuf))
             while True:
-                if self.stalled:
+                if self.stalled or time.monotonic() < self.stall_until:
                     await asyncio.sleep(0.05)
                     continue
-                data = await reader.read(65536)
+                # rules.read_bps: read slowly but steadily (4 KiB reads)
+                bps = self.rules.get("read_bps")
+                data = await reader.read(4096 if bps else 65536)
                 if not data:
                     return
+                if bps:
+                    await asyncio.sleep(len(data) / bps)
                 self.buf += data
                 # receivers MUST reject frames over the negotiated
                 # max-frame-size — same conn-drop the real SDKs do
@@ -291,8 +306,11 @@ class Conn:
                     self.rules.get("hello_version", xnap.VERSION))))
             p += xnap.enc_kv("max-frame-size", xnap.Raw(
                 xnap.VT_UINT32, xnap.enc_varint(16384)))
+            # rules.max_streams: a lower per-agent stream limit (the
+            # engine honours the smaller of its own and the agent's)
             p += xnap.enc_kv("max-streams", xnap.Raw(
-                xnap.VT_UINT32, xnap.enc_varint(256)))
+                xnap.VT_UINT32, xnap.enc_varint(
+                    self.rules.get("max_streams", 256))))
             caps = (xnap.CAP_BODY | xnap.CAP_ASYNC | xnap.CAP_VCACHE
                     | xnap.CAP_RESP | xnap.CAP_PUSH)
             # rules.no_resp_cap: hello without RESP — the engine must
@@ -300,6 +318,10 @@ class Conn:
             # a saturated conn (resp side falls back to pass-through)
             if self.rules.get("no_resp_cap"):
                 caps &= ~xnap.CAP_RESP
+            # rules.drop_caps: clear these capability bits too (e.g.
+            # RESP without ASYNC/BODY — the engine must not send it
+            # what it did not negotiate)
+            caps &= ~self.rules.get("drop_caps", 0)
             p += xnap.enc_kv("capabilities", xnap.Raw(
                 xnap.VT_UINT32, xnap.enc_varint(caps)))
             p += xnap.enc_kv("agent-id", "xnap-stub/1")
@@ -317,7 +339,9 @@ class Conn:
 
         if fr.type == xnap.FT_ABORT:
             stats.aborts += 1
-            self.streams.pop(fr.sid, None)
+            st = self.streams.pop(fr.sid, None)
+            if st is not None and st.get("log") is not None:
+                st["log"]["aborted"] = True
             return None
 
         if fr.type == xnap.FT_BODY:
@@ -326,9 +350,21 @@ class Conn:
             if st is not None:
                 st["bodies"].append(fr.payload)
                 stats.bodies += 1
+                lg = st.get("log")
+                if lg is not None:
+                    st["sha"].update(fr.payload)
+                    lg["len"] += len(fr.payload)
+                    lg["frames"] += 1
+                    lg["sha"] = st["sha"].hexdigest()
+                    if fr.flags & xnap.FL_BODY_LAST:
+                        lg["last"] = True
+                    if fr.flags & xnap.FL_BODY_TRUNCATED:
+                        lg["trunc"] = True
                 if fr.flags & xnap.FL_BODY_TRUNCATED:
                     stats.body_trunc += 1
                 if fr.flags & xnap.FL_BODY_LAST:
+                    if st["msg"] != "http-response":
+                        stats.req_last += 1
                     v = await self.decide(fr.sid)
                     if v is not None:
                         return v
@@ -343,6 +379,11 @@ class Conn:
                 raise
             headers = xnap.headers_dict(kvs)
             kd = dict(kvs)
+            size_types = {k: v for k, v in fr.notify_types().items()
+                          if k in ("content-length", "body-len")}
+            stats.last_size_types = size_types
+            stats.size_not_u64 += sum(v != xnap.VT_UINT64
+                                      for v in size_types.values())
             if "ja4" in kd or "ch-raw" in kd or "h2-fp" in kd \
                     or "h3-fp" in kd or "quic-tp" in kd \
                     or "ja4one" in kd or "ja4h" in kd or "ja4t" in kd:
@@ -379,6 +420,23 @@ class Conn:
                 "msg": msg, "kvs": kvs, "headers": headers,
                 "bodies": [], "async": bool(fr.flags & xnap.FL_NOTIFY_ASYNC),
             }
+            if msg == "http-response":
+                lg = {"uri": kd.get("uri"),
+                      "async": bool(fr.flags & xnap.FL_NOTIFY_ASYNC),
+                      "has_body": bool(fr.flags & xnap.FL_NOTIFY_HAS_BODY),
+                      "status": kd.get("status"),
+                      "headers": headers,
+                      "content_type": kd.get("content-type"),
+                      "content_length": kd.get("content-length"),
+                      "body_len": kd.get("body-len"),
+                      "size_types": size_types,
+                      "len": 0, "sha": "", "last": False, "trunc": False,
+                      "aborted": False, "frames": 0,
+                      "keys": sorted(kd)}
+                self.streams[fr.sid]["log"] = lg
+                self.streams[fr.sid]["sha"] = hashlib.sha256()
+                stats.res_streams.append(lg)
+                del stats.res_streams[:-200]
             if fr.flags & xnap.FL_NOTIFY_HAS_BODY:
                 v = await self.decide_early(fr.sid)
                 return v   # None: wait for BODY LAST
@@ -419,12 +477,18 @@ class Conn:
         verdict = rule.get("verdict") or self.rules.get(dflt,
                                                       {"action": "allow"})
         behavior = rule.get("behavior", {})
+        if behavior.get("abort"):
+            # ABORT instead of a verdict (counted with verdicts, as in
+            # decide)
+            stats.verdicts += 1
+            return xnap.enc_frame(xnap.FT_ABORT, 0, sid, 0, b"")
         if behavior.get("delay_ms"):
             await asyncio.sleep(behavior["delay_ms"] / 1000)
         stats.verdicts += 1
         payload = build_verdict(verdict)
-        return xnap.enc_frame(xnap.FT_VERDICT, xnap.FL_FIN, sid, 0,
-                              payload)
+        return (xnap.enc_frame(xnap.FT_VERDICT, xnap.FL_FIN, sid, 0,
+                               payload)
+                + self.enc_stream_body(sid, behavior))
 
     def enc_controls(self, controls):
         """Append agent-pushed CONTROL frames (even control sid 2)."""
@@ -565,6 +629,11 @@ class Conn:
             # response streams stay open and the resp group saturates
             self.stalled = True
             return None
+        if behavior.get("stall_ms"):
+            # stop reading for stall_ms, then resume: the engine's
+            # queue backs up and must drain in order once read again
+            self.stall_until = time.monotonic() + behavior["stall_ms"] / 1000
+            return None
         if behavior.get("drop"):
             return None
         if behavior.get("delay_ms"):
@@ -581,7 +650,7 @@ async def stats_writer(path):
     while True:
         try:
             with open(path, "w") as f:
-                json.dump(stats.__dict__, f)
+                json.dump(stats.__dict__, f, default=_j)
         except Exception:
             pass
         await asyncio.sleep(0.5)

@@ -76,14 +76,17 @@ or a FoxIO nginx patch (JA4T).
   undeclared-length bodies are all handled; `body-stream` lets an
   agent stream a replacement body back for payloads bigger than one
   frame.
-- **Hold and inspect responses.** `xngin_response` holds the upstream
+- **Hold or tap responses.** `xngin_response on` holds the upstream
   response and runs a second `http-response` round-trip — the agent
   sees real status/headers/body and can rewrite or deny before
-  anything reaches the client. BODY frames carry the exact wire bytes
-  the client receives; SDK helpers decode gzip/deflate/br/zstd with a
-  bounded output size, so agents inspect byte-identical input and own
-  the undecodable policy. Oversize and uninspectable shapes have
-  explicit pass/fail policies, not silent truncation.
+  anything reaches the client. `xngin_response async` copies the first
+  `xngin_res_body_max` bytes to the agent instead, without holding the
+  response or changing anything the client gets (best effort: shed when
+  the agent has no room). BODY frames carry the body undecoded — the
+  upstream's encoding, before nginx's own `gzip`/`sub_filter`/SSI; SDK
+  helpers decode gzip/deflate/br/zstd with a bounded output size, and
+  agents own the undecodable policy. Oversize and uninspectable shapes
+  have explicit pass/fail policies in hold mode, not silent truncation.
 - **Scale and fail deliberately.** `xngin_agent_group` pools UDS/TCP
   agents with weights, `backup` servers, DNS `resolve`, keepalive
   conns, PING/PONG health checks, automatic failover with stream

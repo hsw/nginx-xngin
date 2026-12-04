@@ -254,6 +254,22 @@ class Frame:
         r.pos += n
         return msg, list(r.kv_iter())
 
+    def notify_types(self):
+        """{name: value type tag} of the NOTIFY's top-level fields"""
+        r = Reader(self.payload)
+        n = r.varint()
+        r.need(n)
+        r.pos += n
+        out = {}
+        while r.pos < r.end:
+            n = r.varint()
+            r.need(n + 1)
+            name = r.data[r.pos:r.pos + n].decode()
+            r.pos += n
+            out[name] = r.data[r.pos]   # the value's type tag
+            r.val()
+        return out
+
 
 def feed(buf: bytes, max_frame=None):
     """(frames, leftover) — parse complete frames from buf."""

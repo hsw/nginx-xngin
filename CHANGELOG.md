@@ -4,9 +4,10 @@
 
 ### Changed (breaking)
 - **XNAP protocol version 2.** The engine no longer decompresses
-  response bodies: `http-response` BODY frames carry the exact wire
-  bytes the client receives, the `decompressed` field is gone, and
-  `xngin_res_body_max`/`xngin_res_oversize` now bound wire bytes.
+  response bodies: `http-response` BODY frames carry the body
+  undecoded (as the upstream encoded it), the `decompressed` field is
+  gone, and `xngin_res_body_max`/`xngin_res_oversize` now bound wire
+  bytes.
   Decode (gzip/deflate/br/zstd), the decoded-size bound, and the
   undecodable policy moved to the agents — see SPEC §4.5. HELLO
   `version` is now `2`; v1 agents are rejected at handshake and the
@@ -16,6 +17,21 @@
   zlib or libbrotlidec
 
 ### Added
+- `xngin_response async`: a passive response tap. The engine copies
+  the first `xngin_res_body_max` body bytes to the agent (NOTIFY
+  `ASYNC`, BODY frames, `LAST` or `LAST|TRUNCATED`) while the response
+  goes to the client unchanged; the upstream request is unchanged too
+  (`Range` forwarded). No verdict is awaited; a tap is skipped when no
+  agent conn has room, cut at 10 s or at the conn's send-queue mark
+  (half of it on a group that also inspects requests), and ends where
+  file-backed body bytes start (`sendfile on`). Works without
+  `xngin_enable`; stops with `xngin_response off`. SPEC §4.5.1,
+  config-reference "Async response tap"
+- `xngin_response_types mime ...` (http, server, location; default
+  `*`): Content-Types held or tapped
+- `xngin_response_group` works without `xngin_group` for
+  `xngin_response async` (hold mode still needs `xngin_group`)
+- `xngin_status` per group: `tap_sent`, `tap_trunc`, `tap_dropped`
 - SDK `decode_prefix`/`Request::decoded_prefix` (Rust) and
   `DecodePrefix`/`Request.DecodedPrefix` (Go): the first `cap` decoded
   bytes of a response body and a truncated flag instead of `OverCap`.
@@ -113,6 +129,17 @@
   SECURITY.md, CONTRIBUTING.md, CI workflow, issue/PR templates
 
 ### Changed
+- `xngin_response on` no longer inspects the IP ban 403, nor the page
+  an `error_page` hop serves after a module answer (ban, deny,
+  redirect, fail-close, 413), upstream-served ones included;
+  `$xngin_action` on a ban 403 is `-` (was `allow`)
+- `nginx -t` warns in a location where `xngin_response` has no
+  effect: no `xngin_group`/`xngin_response_group`, or `on` without
+  `xngin_enable on` or without `xngin_group`
+- **wire-format**: `http-response` `content-length` and `body-len` are
+  UINT64 (were UINT32; request `body-len` already was): a length over
+  4 GiB no longer overflows the tag or drops `body-len`. The Rust and
+  Go SDKs decode either tag to the same value
 - crs_waf example: a coded response body that decodes past the cap is
   inspected up to the cap (phase 4 on the decoded prefix) instead of
   denied 403, and the verdict carries `waf_decode=capped`; content past
@@ -198,6 +225,17 @@
   instead of only under eviction pressure
 
 ### Fixed
+- A subrequest (e.g. `mirror`) into an `xngin_response on` location
+  no longer strips `Range`: it removed it from the header list the
+  subrequest shares with the main request
+- A PING queued while an agent conn's send queue was stalled mid-frame
+  (a materialized BODY frame, or a TLS record waiting for a write
+  retry) could land inside that frame and break the conn's framing;
+  PINGs now go in at frame boundaries
+- A TLS agent conn with more than one TLS record of frames queued sent
+  one record and then waited for an unrelated event (TCP agents): the
+  queue drained at a few dozen KB/s. The engine now writes on while
+  the socket takes data
 - Requests that arrive while no agent conn of the group is ready
   and one is still connecting (worker start, every reload) wait up
   to `xngin_timeout` for a conn, then get the normal verdict timeout,
