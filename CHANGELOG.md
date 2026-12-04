@@ -274,6 +274,11 @@
   instead of only under eviction pressure
 
 ### Fixed
+- Verdict fields are checked for their type: `hdr-set`, `res-hdr-set`
+  and `vars` must be KVLs and `hdr-unset`/`res-hdr-unset` STRLISTs. A
+  STR or BIN value was parsed as KV entries, so an agent bug could
+  apply headers it never meant to send; a field of the wrong type is
+  now ignored
 - Go SDK: each stream's context was cancelled only on ABORT. As a
   child of the conn's context it stayed registered there, so a
   long-lived engine conn kept one entry per stream it ever carried.
