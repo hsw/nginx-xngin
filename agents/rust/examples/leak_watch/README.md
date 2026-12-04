@@ -186,7 +186,27 @@ leak_watch: stats responses=N truncated=N decode_partial=N decode_error=N unsupp
 
 ## Cost per tap
 
-<!-- BENCH -->
+CPU time of the sink for one 32 KiB response, measured on one x86-64
+core (release build with the flags in Build; 16 KiB BODY frames; a
+three-phrase list; no match unless noted):
+
+| Response | µs per tap |
+|---|---|
+| identity | 5.5 |
+| gzip | 21 |
+| br | 34 |
+| zstd | 36 |
+| identity, hit 1 KiB in | 3.6 |
+
+The body is a synthetic text page that compresses well; real pages
+differ. NOTIFY parsing and socket I/O are not included. To measure on
+your machine:
+
+```sh
+cd agents/rust
+RUSTFLAGS="-C target-cpu=x86-64-v3 -C llvm-args=-x86-branches-within-32B-boundaries" \
+    cargo test --release --test leak_watch_handler -- --ignored --nocapture --exact cost_per_tap
+```
 
 ## Build
 
