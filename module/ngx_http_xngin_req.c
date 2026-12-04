@@ -7,6 +7,7 @@ static ngx_int_t ngx_http_xngin_chain_next(ngx_http_request_t *r,
                 ngx_http_xngin_ctx_t *ctx,
                 ngx_http_xngin_loc_conf_t *lcf);
 static ngx_int_t ngx_http_xngin_body_in_mem(ngx_http_request_t *r);
+static ngx_int_t ngx_http_xngin_body_partial(ngx_http_request_t *r);
 static ngx_int_t ngx_http_xngin_hdr_set(ngx_http_request_t *r,
                 ngx_str_t *name, ngx_str_t *value);
 void         ngx_http_xngin_hdr_unset(ngx_http_request_t *r,
@@ -533,10 +534,17 @@ ngx_http_xngin_build_notify(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
             && (r->headers_in.content_length_n > (off_t) lcf->body_max
                 || ((r->headers_in.content_length_n > 0
                      || r->headers_in.chunked)
-                    && !has_body)))
+                    && !has_body)
+                || (!ctx->body_stream && has_body
+                    && ngx_http_xngin_body_partial(r))))
         {
             /* body exists but was not — or will not be — captured in
-               full: over the capture cap, or not captured at all */
+               full: over the capture cap, not captured at all, or only
+               the prefix of a read nginx failed.  The body_stream
+               clause relies on r->ctx being zeroed on an internal
+               redirect: a hop starts with body_stream 0, so a partial
+               body is flagged there; keeping ctx across redirects
+               would silently drop that flag */
             ngx_xnap_wbuf_kv_bool(wb, "body-truncated", 1);
         }
     }
@@ -581,6 +589,19 @@ ngx_http_xngin_body_in_mem(ngx_http_request_t *r)
     }
 
     return 0;
+}
+
+
+/* the body read stopped part-way: nginx failed it (bad chunk 400,
+   client_max_body_size 413) and error_page kept the request alive.
+   rb then holds only the prefix saved so far; nginx itself treats a
+   body as read once rest is 0 and the last buf saved */
+static ngx_int_t
+ngx_http_xngin_body_partial(ngx_http_request_t *r)
+{
+    ngx_http_request_body_t *rb = r->request_body;
+
+    return rb != NULL && !(rb->rest == 0 && rb->last_saved);
 }
 
 
@@ -638,6 +659,12 @@ ngx_http_xngin_send_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
            raised above body_max): ship the prefix, flag it truncated */
         trunc = 1;
         remaining = lcf->body_max;
+    }
+
+    if (ngx_http_xngin_body_partial(r)) {
+        /* error_page hop after a failed read: the prefix is all there
+           is, and the agent must not take it for the whole body */
+        trunc = 1;
     }
 
     /* frame payload must fit the negotiated max-frame-size */
@@ -2733,6 +2760,11 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
             ctx->conn = c;
             ctx->state = XNAP_ST_SENT;
             ctx->repl_wait = 1;
+            /* each step's replacement stands alone: drop what an
+               earlier step streamed (already applied to rb->bufs) */
+            ctx->repl = NULL;
+            ctx->repl_tail = NULL;
+            ctx->repl_len = 0;
             ctx->retried = 1;   /* mid-replacement loss → fail */
             ngx_add_timer(ctx->timer,
                           ngx_http_xngin_step_timeout(lcf, ctx));
