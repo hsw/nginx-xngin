@@ -1,6 +1,8 @@
 """config-time bounds on values that size per-worker state: server
 weight=, the agent conns all groups open per worker against
-worker_connections (512 in the harness), and the verdict timeouts.
+worker_connections (512 in the harness), the per-conn stream count
+(`max_streams`, which sizes each conn's stream table), and the verdict
+and tap timeouts.
 Each bad value fails `nginx -t`; the boundary value passes."""
 
 import subprocess
@@ -102,3 +104,50 @@ def test_agent_conns_unchecked_when_events_follows_http(stack):
         f.write(conf.replace(ev, "") + "\n" + ev + "\n")
     out = _ok(s)
     assert '"events" follows "http"' in out.stderr, out.stderr
+
+
+@pytest.mark.parametrize("value", ["0", "65537", "1000000", "x"])
+def test_group_max_streams_out_of_range_rejected(stack, value):
+    _fails(stack(agents_rules=[rules()],
+                 group_extra=f"max_streams {value};"),
+           "invalid max_streams")
+
+
+@pytest.mark.parametrize("value", ["0", "65537", "1000000", "x"])
+def test_server_max_streams_out_of_range_rejected(stack, value):
+    _fails(stack(agents_rules=[rules()],
+                 server_suffix=[f" max_streams={value}"]),
+           "invalid max_streams")
+
+
+@pytest.mark.parametrize("value", ["1", "513", "65536"])
+def test_max_streams_bounds_accepted(stack, value):
+    # past the old 512 cap: the stream table follows max_streams
+    _ok(stack(agents_rules=[rules()], group_extra=f"max_streams {value};"))
+    _ok(stack(agents_rules=[rules()],
+              server_suffix=[f" max_streams={value}"]))
+
+
+def _tap_timeout(value):
+    return f"location /tap/ {{ xngin_response async; " \
+           f"xngin_response_group waf; " \
+           f"xngin_tap_timeout {value}; proxy_pass http://127.0.0.1:1; }}"
+
+
+@pytest.mark.parametrize("value", ["0", "0ms", "601s", "1h"])
+def test_tap_timeout_out_of_range_rejected(stack, value):
+    _fails(stack(agents_rules=[rules()], loc_blocks=_tap_timeout(value)),
+           "must be between 1ms and 10m")
+
+
+def test_tap_timeout_junk_rejected(stack):
+    _fails(stack(agents_rules=[rules()], loc_blocks=_tap_timeout("x")),
+           "invalid value")
+
+
+@pytest.mark.parametrize("value", ["1ms", "10s", "10m"])
+def test_tap_timeout_bounds_accepted(stack, value):
+    _ok(stack(agents_rules=[rules()], loc_blocks=_tap_timeout(value)))
+    # server level, as xngin_response
+    _ok(stack(agents_rules=[rules()],
+              srv_extra=f"xngin_tap_timeout {value};"))
