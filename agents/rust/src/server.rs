@@ -378,7 +378,10 @@ impl<H: AgentHandler> Server<H> {
         let handler = Arc::new(self.handler);
 
         if let Some(path) = addr.strip_prefix("unix:") {
-            remove_stale_socket(path).await?;
+            // a leading NUL is a Linux abstract address: no file
+            if !path.starts_with('\0') {
+                remove_stale_socket(path).await?;
+            }
             let l = UnixListener::bind(path)?;
             loop {
                 let (sock, _) = l.accept().await?;

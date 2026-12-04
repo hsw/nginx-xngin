@@ -2234,3 +2234,25 @@ async fn unix_listen_refuses_a_running_servers_socket() {
     first.abort();
     std::fs::remove_dir_all(&d).unwrap();
 }
+
+/// `unix:` with a leading NUL is a Linux abstract address: no file to
+/// check or remove, and the listener binds it.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn unix_listen_binds_an_abstract_address() {
+    let name = format!("\0xngin-listen-{}-abstract", std::process::id());
+    let addr = format!("unix:{name}");
+    let srv = tokio::spawn(async move { Server::new(EchoHeader).listen(&addr).await });
+    let mut c = None;
+    for _ in 0..200 {
+        if let Ok(s) = tokio::net::UnixStream::connect(&name).await {
+            c = Some(s);
+            break;
+        }
+        assert!(!srv.is_finished(), "listen ended: {:?}", srv.await);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let mut c = c.expect("no listener on the abstract address");
+    handshake(&mut c).await;
+    srv.abort();
+}
