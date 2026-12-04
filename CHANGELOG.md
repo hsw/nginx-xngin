@@ -225,6 +225,13 @@
   instead of only under eviction pressure
 
 ### Fixed
+- An agent could push CONTROL frames without limit; each ban was applied
+  inline under the ban zone's mutex, which every worker's ban lookups
+  share. A conn now applies at most 4096 CONTROL frames per second and
+  drops the rest. A ban that a full ban store had no room for was lost
+  without a trace. Both kinds of drop are now counted in `xngin_status`
+  (`control_dropped`, per group) and logged at `warn` at most once a
+  second
 - A subrequest (e.g. `mirror`) into an `xngin_response on` location
   no longer strips `Range`: it removed it from the header list the
   subrequest shares with the main request

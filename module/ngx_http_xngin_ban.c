@@ -39,6 +39,10 @@ typedef struct {
 #define XNAP_BAN_TTL_MAX     86400      /* one day; bounds zone pinning */
 #define XNAP_BAN_TAG         0x786e626e /* "xnbn" */
 
+/* CONTROL ops a conn may apply per second: each ban takes the ban
+   zone's mutex, shared by every worker's lookups */
+#define XNAP_CONTROL_PER_SEC 4096
+
 
 static ngx_xngin_ban_shctx_t ngx_xngin_ban_local;
 static ngx_uint_t            ngx_xngin_ban_local_ready;
@@ -260,7 +264,9 @@ ngx_http_xngin_ban_zone_init(ngx_shm_zone_t *shm_zone, void *data)
 }
 
 
-void
+/* NGX_DECLINED: no room for the ban (zone full, nothing of its kind to
+   evict); NGX_ERROR: bad key */
+ngx_int_t
 ngx_http_xngin_ban_add(ngx_http_xngin_main_conf_t *mmcf, ngx_uint_t kind,
     ngx_str_t *key, uint64_t ttl, ngx_http_xngin_group_t *group)
 {
@@ -270,11 +276,12 @@ ngx_http_xngin_ban_add(ngx_http_xngin_main_conf_t *mmcf, ngx_uint_t kind,
     uint32_t               hash;
     size_t                 size;
     ngx_uint_t             added = 0;
+    ngx_int_t              rc = NGX_OK;
 
     if (key == NULL || key->len == 0 || key->len > XNAP_BAN_MAX_KEY
         || group == NULL)
     {
-        return;
+        return NGX_ERROR;
     }
 
     /* widen before clamp — a >2^32 ttl must saturate the cap, not
@@ -319,6 +326,7 @@ ngx_http_xngin_ban_add(ngx_http_xngin_main_conf_t *mmcf, ngx_uint_t kind,
         n = ngx_slab_alloc_locked(shpool, size);
     }
     if (n == NULL) {
+        rc = NGX_DECLINED;
         goto done;
     }
 
@@ -346,6 +354,8 @@ done:
                       kind == XNAP_BAN_IP ? "ip" : "ja4", key,
                       &group->name, ttl);
     }
+
+    return rc;
 }
 
 
@@ -421,6 +431,25 @@ ngx_http_xngin_ban_check(ngx_http_xngin_main_conf_t *mmcf, ngx_uint_t kind,
 
 /* ---------- CONTROL frame (agent-pushed ops, even sids) ---------- */
 
+/* count a CONTROL op that took no effect; log at most once a second
+   per group */
+static void
+ngx_http_xngin_control_drop(ngx_http_xngin_conn_t *c, const char *why)
+{
+    ngx_http_xngin_group_t  *g = c->agent->group;
+
+    g->control_dropped++;
+
+    if (g->control_log != ngx_time()) {
+        g->control_log = ngx_time();
+        ngx_log_error(NGX_LOG_WARN, ngx_cycle->log, 0,
+                      "xngin: CONTROL op from %V %s; CONTROL ops "
+                      "dropped in group \"%V\": %ui", &c->agent->url_text,
+                      why, &g->name, g->control_dropped);
+    }
+}
+
+
 ngx_int_t
 ngx_http_xngin_control(ngx_http_xngin_conn_t *c, u_char *payload,
     size_t len)
@@ -435,6 +464,20 @@ ngx_http_xngin_control(ngx_http_xngin_conn_t *c, u_char *payload,
     ngx_str_t                   key = ngx_null_string;
     uint64_t                    ttl = 300;
     ngx_int_t                   rc;
+
+    /* budget per conn and second: a flood is dropped, not applied
+       under the ban zone's mutex op by op */
+    if (c->ctl_sec != ngx_time()) {
+        c->ctl_sec = ngx_time();
+        c->nctl = 0;
+    }
+
+    if (c->nctl >= XNAP_CONTROL_PER_SEC) {
+        ngx_http_xngin_control_drop(c, "over the per-second budget");
+        return NGX_OK;
+    }
+
+    c->nctl++;
 
     rb.pos = payload;
     rb.end = payload + len;
@@ -462,17 +505,23 @@ ngx_http_xngin_control(ngx_http_xngin_conn_t *c, u_char *payload,
     }
 
     if (op.len == 6 && ngx_memcmp(op.data, "ban-ip", 6) == 0) {
-        if (ip.len) {
-            ngx_http_xngin_ban_add(mmcf, XNAP_BAN_IP, &ip, ttl,
-                                   c->agent->group);
+        if (ip.len
+            && ngx_http_xngin_ban_add(mmcf, XNAP_BAN_IP, &ip, ttl,
+                                      c->agent->group)
+               == NGX_DECLINED)
+        {
+            ngx_http_xngin_control_drop(c, "not stored: ban store full");
         }
         return NGX_OK;
     }
 
     if (op.len == 7 && ngx_memcmp(op.data, "ban-ja4", 7) == 0) {
-        if (ja4.len) {
-            ngx_http_xngin_ban_add(mmcf, XNAP_BAN_JA4, &ja4,
-                                   ttl, c->agent->group);
+        if (ja4.len
+            && ngx_http_xngin_ban_add(mmcf, XNAP_BAN_JA4, &ja4,
+                                      ttl, c->agent->group)
+               == NGX_DECLINED)
+        {
+            ngx_http_xngin_control_drop(c, "not stored: ban store full");
         }
         return NGX_OK;
     }

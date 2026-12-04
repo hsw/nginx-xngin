@@ -328,6 +328,13 @@ workers) and otherwise in per-worker memory. Entries expire at `ttl`;
 the effective lifetime is capped at 86400 seconds.
 Unknown `op` values are logged and ignored.
 
+The engine applies at most 4096 CONTROL frames per conn per second and
+drops the rest. A ban the store has no room for is dropped too: a full
+store evicts the soonest-expiring ban of the same kind (`ban-ip` or
+`ban-ja4`), and with none to evict the new ban is not stored. Dropped ops
+are counted per group in `xngin_status` (`control_dropped`) and logged at
+`warn`, at most once a second per group.
+
 ### 4.5 NOTIFY — `http-response`
 
 Second defined message (requires capability bit 8, `RESP`). It runs on its
