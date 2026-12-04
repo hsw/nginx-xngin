@@ -2164,10 +2164,19 @@ ngx_http_xngin_group_wake(ngx_http_xngin_group_t *g)
 static ngx_inline size_t
 ngx_http_xngin_out_hwm(ngx_http_xngin_conn_t *c)
 {
-    return c->agent->group->send_queue
-           ? c->agent->group->send_queue
-           : ngx_min(4 * c->max_frame * c->max_streams,
-                     XNAP_SEND_QUEUE_DEFAULT_MAX);
+    size_t  per;
+
+    if (c->agent->group->send_queue) {
+        return c->agent->group->send_queue;
+    }
+
+    /* 4 frames per stream, capped; compared by division so the product
+       cannot wrap a 32-bit size_t (max_frame and max_streams can each
+       be large) */
+    per = 4 * c->max_frame;
+
+    return (c->max_streams > XNAP_SEND_QUEUE_DEFAULT_MAX / per)
+           ? XNAP_SEND_QUEUE_DEFAULT_MAX : per * c->max_streams;
 }
 
 
