@@ -361,6 +361,38 @@ func TestPushControlBroadcast(t *testing.T) {
 	}
 }
 
+type ctxHandler struct{ ctxs chan context.Context }
+
+func (h ctxHandler) Handle(ctx context.Context, _ *Request) (*Verdict, error) {
+	h.ctxs <- ctx
+	return Allow(), nil
+}
+
+// A stream's context ends with the stream, not with the conn: each one
+// is a child of the conn's context, and a child that is never cancelled
+// stays registered with its parent, so a long-lived conn would keep one
+// per stream it ever carried.
+func TestStreamContextCancelledAfterVerdict(t *testing.T) {
+	h := ctxHandler{ctxs: make(chan context.Context, 1)}
+	srv := &Server{Handler: h}
+	a, b := net.Pipe()
+	defer a.Close()
+	go srv.serveConn(b)
+	handshake(t, a)
+
+	go a.Write((&Frame{Type: FrameNotify, SID: 1,
+		Payload: notifyPayload("http-request",
+			Pair{"method", "GET"})}).Marshal())
+	readThrough(t, a, FrameVerdict)
+
+	ctx := <-h.ctxs
+	select {
+	case <-ctx.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("stream context still live after its verdict, conn open")
+	}
+}
+
 // tapCall is what a buffered Handle saw for one response tap.
 type tapCall struct {
 	msg   string

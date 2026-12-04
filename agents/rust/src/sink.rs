@@ -65,7 +65,8 @@
 //!
 //! The SDK does not decode the body: a sink sees the BODY bytes
 //! undecoded, as SPEC §4.5 describes; check `content-encoding` in the
-//! `headers` field.
+//! `headers` field and push the chunks through a
+//! [`StreamDecoder`](crate::decode::StreamDecoder) to read them decoded.
 
 use bytes::Bytes;
 
