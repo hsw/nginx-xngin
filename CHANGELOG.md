@@ -239,6 +239,11 @@
 - A ban that a full ban store had no room for was lost without a
   trace. It is now counted in `xngin_status` (`control_dropped`, per
   group) and logged at `warn` at most once a second
+- An `xngin_response on` allow verdict that sets status 204 or 304 no
+  longer writes a body after the headers: the held body, a `res-body`
+  replacement, and upstream bytes that arrive after an early verdict
+  are dropped. Before, the next response on the keep-alive
+  connection started with those bytes
 - A subrequest (e.g. `mirror`) into an `xngin_response on` location
   no longer strips `Range`: it removed it from the header list the
   subrequest shares with the main request
