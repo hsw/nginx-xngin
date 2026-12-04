@@ -46,6 +46,13 @@
   Sinks run inline on the conn's read loop, so they must stay cheap.
   Every other stream, async request bodies included, stays buffered.
   The Go SDK keeps its buffered API
+- `leak_watch` Rust example agent: monitors `xngin_response async`
+  taps for data leaks. Searches each decoded body, across BODY-frame
+  boundaries, for phrases (`--pm-file`, Aho-Corasick) or regexes
+  (`--re-file`, one `RegexSet`) and writes one JSON line per hit, with
+  the client IP and the request's `X-Request-ID`. Every verdict is
+  `allow`; a hit stops the copy. Shows `BodySink`, `StreamDecoder` and
+  `Flow::Stop`; docs/examples.md §11
 - Rust SDK tap budget: response taps take slots from
   `Server::max_tap_streams` (default `None` = twice `max_streams`: a
   tap holds its slot until its handler returns, past the point where
@@ -54,6 +61,16 @@
   `body_sink` count too. A tap that finds no slot free is skipped (no
   handler call; a plain `allow` stops the copy) and counted in
   `Server::stats().taps_skipped()`
+- SDK `decode::StreamDecoder` (Rust): push-mode decoding of a
+  response body that arrives in pieces, such as the BODY frames of an
+  `xngin_response async` tap. The codings and rules of `decode_body`
+  (one token, no trailing bytes, no truncation, the zstd and brotli
+  window limits); it never decodes a body `decode_body` refuses and
+  refuses a few crafted ones it accepts (see the rustdoc). Output goes
+  to a callback that can stop early, up to an output cap, with the
+  tail of earlier output in front for matches across pieces; identity
+  bodies pass through whole and uncapped, as in `decode_prefix`, with
+  no tail. Memory per stream does not grow with the body or the cap
 - CI `coverage` job: gcov/gcovr line, function and branch coverage
   of `module/` from the integration suite, in the job summary and
   as an HTML/Cobertura artifact
@@ -271,6 +288,33 @@
   instead of only under eviction pressure
 
 ### Fixed
+- `xngin_body_uninspectable deny` now also applies to requests served
+  from the verdict cache: a body past `xngin_body_max` gets the 413,
+  declared up front or chunked mid-upload, instead of being proxied
+  uninspected under a cached allow. A declared over-cap body on a
+  cached deny gets the 413 too, rather than the cached status
+- A subrequest to a location with `xngin_body_inspect on` (a `mirror`
+  with `mirror_request_body off`, `auth_request`)
+  inherits the parent's `Content-Length` but never reads a body. Its
+  NOTIFY announced `HAS_BODY` with no BODY frames to follow, so the
+  agent waited until `xngin_timeout` ABORTed the stream and the step
+  was retried. With a parent body over `xngin_body_max`, the default
+  `xngin_body_uninspectable deny` answered the subrequest 413. The
+  NOTIFY is now headers-only with `body-truncated`, and no 413
+- Two sequential steps that both answered `body-stream` sent the
+  concatenation of both replacements upstream, and the second
+  replacement was capped against `xngin_body_max` together with the
+  first. Each step's replacement now replaces the body on its own
+- When nginx failed a request-body read part-way (a malformed chunk
+  400, a chunk over `client_max_body_size` 413) and
+  `error_page` sent the request to a location with
+  `xngin_body_inspect on`, the agent there got the saved prefix as a
+  complete body. It is now flagged: `body-truncated` in the NOTIFY and
+  `TRUNCATED` on the last BODY frame
+- Go SDK: each stream's context was cancelled only on ABORT. As a
+  child of the conn's context it stayed registered there, so a
+  long-lived engine conn kept one entry per stream it ever carried.
+  The context now ends when the stream does.
 - Rust SDK: an `early_verdict` that panics ends its stream at once;
   the SDK no longer buffers the rest of its body until `LAST` (for a
   tap, past the freed tap slot)
