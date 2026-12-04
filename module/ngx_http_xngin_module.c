@@ -2089,6 +2089,22 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
         return ctx->async ? NGX_DECLINED : NGX_DONE;
     }
 
+    /* a declared body already over the inspection cap is refused
+       before any round-trip or cache lookup: a cached verdict was
+       never made on this body.  The unread upload is drained so the
+       keep-alive conn does not desynchronize.  Not for a subrequest:
+       it inherits the parent's Content-Length but has no body */
+    if (lcf->body_inspect && lcf->body_uninspect == XNAP_BODYUNSPEC_DENY
+        && !ctx->body_read && r == r->main && r->request_body == NULL
+        && r->headers_in.content_length_n > (off_t) lcf->body_max)
+    {
+        ctx->own_resp = 1;
+        if (ngx_http_discard_request_body(r) != NGX_OK) {
+            return NGX_HTTP_INTERNAL_SERVER_ERROR;
+        }
+        return NGX_HTTP_REQUEST_ENTITY_TOO_LARGE;
+    }
+
     /*
      * Engine-side verdict cache.  Only consulted for single-step
      * locations: the entry replays one step's verdict, so on a chain it
@@ -2109,6 +2125,16 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
             if (rc == NGX_OK) {
                 if (cstatus == NGX_DECLINED) {
                     ngx_str_set(&ctx->action, "allow");
+                    /* a chunked or undeclared body is read later, by
+                       the content handler: the request body filter
+                       still fails it with 413 once it grows past
+                       body_max */
+                    if (lcf->body_inspect
+                        && lcf->body_uninspect == XNAP_BODYUNSPEC_DENY
+                        && r->request_body == NULL)
+                    {
+                        ctx->body_track = 1;
+                    }
                     return NGX_DECLINED;
                 }
                 ngx_str_set(&ctx->action, "deny");
@@ -2146,18 +2172,8 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
     {
         unsigned over_cap;
 
+        /* under deny a declared over-cap body was refused above */
         over_cap = r->headers_in.content_length_n > (off_t) lcf->body_max;
-
-        if (over_cap && lcf->body_uninspect == XNAP_BODYUNSPEC_DENY) {
-            /* declared body already over the inspection cap: refuse
-               before any round-trip — the unread upload is drained so
-               the keep-alive conn does not desynchronize */
-            ctx->own_resp = 1;
-            if (ngx_http_discard_request_body(r) != NGX_OK) {
-                return NGX_HTTP_INTERNAL_SERVER_ERROR;
-            }
-            return NGX_HTTP_REQUEST_ENTITY_TOO_LARGE;
-        }
 
         /* under pass, sequential steps can't stream a capped prefix
            and a >cap body can never be captured in full: fall through
