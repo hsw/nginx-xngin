@@ -63,3 +63,22 @@ def test_expired_entries_reclaimed_before_live_tail(stack):
             for st in re.findall(r"^(\d{3}) ", l)}
     assert "cache=hit" in last["451"], "live entry L was evicted"
     assert "cache=hit" in last["453"], "new entry N was not stored"
+
+
+def test_full_zone_stores_log_no_crit(stack):
+    """a miss-heavy key space keeps the zone full: every store evicts
+    the LRU tail and retries.  That is the steady state, not an error —
+    no "ngx_slab_alloc() failed" CRIT per store, and new keys still go
+    in (the newest is a hit)"""
+    s = stack(agents_rules=[_rules()], timeout="1s",
+              main_extra=f"xngin_cache_zone vc:{ZONE // 1024}k;",
+              loc_extra="xngin_cache_key $http_x_key;").start()
+    for _ in range(3):
+        for i in range(NODES - 1):
+            assert s.request("/a", headers={"x-key": f"E{i}"})[0] == 452
+        assert s.request("/a", headers={"x-key": "L"})[0] == 451
+        assert s.request("/a", headers={"x-key": "N"})[0] == 453
+    assert s.request("/a", headers={"x-key": "N"})[0] == 453
+    time.sleep(0.3)
+    assert "no memory" not in s.error_log()
+    assert "cache=hit" in s.access_log().splitlines()[-1]

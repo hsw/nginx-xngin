@@ -274,6 +274,12 @@
   instead of only under eviction pressure
 
 ### Fixed
+- Verdict cache: a store into a full zone walked the whole LRU under
+  the zone mutex to find an expired node, and every 64th store swept
+  the whole queue; on a large zone each walk holds the mutex for
+  milliseconds. Both now probe a 32-node window above the LRU tail.
+  The cache and ban zones also set `log_nomem` off, so a full zone no
+  longer logs a CRIT `ngx_slab_alloc() failed` for every store
 - Go SDK: each stream's context was cancelled only on ABORT. As a
   child of the conn's context it stayed registered there, so a
   long-lived engine conn kept one entry per stream it ever carried.

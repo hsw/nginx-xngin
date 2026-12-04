@@ -609,8 +609,8 @@ typedef struct {
     ngx_uint_t                nhit;
     ngx_uint_t                nmiss;
     ngx_uint_t                nentries;
-    ngx_uint_t                sweep_ctr;  /* expire-call count → periodic
-                                             full-queue sweep */
+    ngx_uint_t                sweep_ctr;  /* unused; kept so an inherited
+                                             zone's layout (tag) matches */
     uintptr_t                 tag;        /* kind marker, verified on
                                              inherited-zone reuse */
 } ngx_http_xngin_cache_shctx_t;
