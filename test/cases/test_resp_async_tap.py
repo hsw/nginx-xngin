@@ -910,6 +910,55 @@ def test_tap_agent_down_responses_intact(stack):
         be.close()
 
 
+def _ready_conns(s):
+    return [c["ready"] for g in s.status()["groups"]
+            for a in g["agents"] for c in a["conns"]]
+
+
+@pytest.mark.parametrize("step", ["", "xngin_enable on;"],
+                         ids=["tap_only", "request_step"])
+def test_tap_during_agent_connect(stack, step):
+    """a response ready while the group's only conn still waits for
+    AGENT_HELLO (worker start, reload) is not held for it: a tap-only
+    location answers at once and skips the tap (`tap_dropped`, not
+    `held`); a request step is held, and its response, ready only
+    after the verdict, is tapped"""
+    hello = 1.0
+    be = Backend({"/t/p": {"headers": {"Content-Type": "text/html"},
+                           "body": HTML}})
+    try:
+        s = stack(agents_rules=[dict(ALLOW, hello_delay=hello)],
+                  agent_ready=False, loc_blocks=_loc(
+                      be.port, "xngin_response async; xngin_timeout 3s; "
+                      + step, status=False)).start()
+        assert not any(_ready_conns(s)), "conn ready before the request"
+        st, _, body, el = raw_get(s.listen_port, "/t/p")
+        assert st == 200 and body == HTML
+        g = next(g for g in s.status()["groups"] if g["name"] == "waf")
+        if step:
+            assert g["held"] == 1, g
+            assert g["tap_sent"] == 1 and g["tap_dropped"] == 0, g
+            _, rs = _one(s, "/t/p")
+            assert rs and rs[0]["last"] and rs[0]["len"] == len(HTML)
+        else:
+            assert el < hello * 0.8, el
+            assert g["held"] == 0 and g["held_timeout"] == 0, g
+            assert g["tap_sent"] == 0 and g["tap_dropped"] == 1, g
+            # once the conn is ready the next response is tapped; the
+            # skipped one never reaches the agent
+            end = time.monotonic() + 10
+            while not all(_ready_conns(s)):
+                assert time.monotonic() < end, "agent conn never ready"
+                time.sleep(0.05)
+            assert raw_get(s.listen_port, "/t/p")[2] == HTML
+            stats, rs = _one(s, "/t/p")
+            assert len(rs) == 1 and rs[0]["last"], rs
+            assert stats["res_notifies"] == 1, stats
+        assert "alert" not in s.error_log()
+    finally:
+        be.close()
+
+
 def test_tap_keepalive_two_requests(stack):
     be, s = _tap(stack, {"/t/a": {"headers": {"Content-Type": "text/html"},
                                   "body": HTML},
