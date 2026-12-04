@@ -13,7 +13,7 @@
 //! what it was fed, so a phrase split across pieces is still found; a
 //! regex match only when it fits the `--re-window` (see [`Scan::feed`]).
 
-use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
+use aho_corasick::{packed, AhoCorasick, AhoCorasickBuilder, MatchKind};
 use regex::bytes::{RegexBuilder, RegexSet, RegexSetBuilder};
 
 /// Default `--re-window`: bytes before a new piece that a regex match
@@ -41,13 +41,25 @@ impl Default for ListOpts {
     }
 }
 
+/// The phrase search, leftmost-first over the same keys either way.
+#[derive(Clone)]
+enum PmSearch {
+    /// aho-corasick's packed (SIMD) searcher: up to 64 phrases, where
+    /// the CPU has the instructions it needs. Several times faster than
+    /// the automaton on text full of the phrases' first bytes, as HTML
+    /// is for a list of domain names.
+    Packed(packed::Searcher),
+    /// the automaton, for any list
+    Ac(AhoCorasick),
+}
+
 #[derive(Clone)]
 enum Engine {
     Pm {
-        ac: AhoCorasick,
-        /// phrases and windows are ASCII-lowercased, and the automaton
-        /// is case-sensitive: its own case-insensitive mode would give up
-        /// its fastest (packed SIMD) prefilter
+        search: PmSearch,
+        /// phrases and windows are ASCII-lowercased, and the search is
+        /// case-sensitive: the packed searcher has no case-insensitive
+        /// mode, and the automaton's would be slower
         icase: bool,
         max_len: usize,
     },
@@ -85,13 +97,27 @@ impl Matcher {
         } else {
             pats.clone()
         };
-        let ac = AhoCorasickBuilder::new()
-            .match_kind(MatchKind::LeftmostFirst)
-            .build(&keys)
-            .map_err(|e| e.to_string())?;
+        let packed = packed::Config::new()
+            .match_kind(packed::MatchKind::LeftmostFirst)
+            .builder()
+            .extend(&keys)
+            .build();
+        let search = match packed {
+            Some(p) => PmSearch::Packed(p),
+            None => PmSearch::Ac(
+                AhoCorasickBuilder::new()
+                    .match_kind(MatchKind::LeftmostFirst)
+                    .build(&keys)
+                    .map_err(|e| e.to_string())?,
+            ),
+        };
         let max_len = keys.iter().map(String::len).max().expect("a phrase");
         Ok(Matcher {
-            engine: Engine::Pm { ac, icase, max_len },
+            engine: Engine::Pm {
+                search,
+                icase,
+                max_len,
+            },
             pats,
         })
     }
@@ -134,6 +160,19 @@ impl Matcher {
         &self.pats
     }
 
+    /// A phrase list searched by the packed searcher, for tests.
+    #[doc(hidden)]
+    #[allow(dead_code)]
+    pub fn is_packed(&self) -> bool {
+        matches!(
+            self.engine,
+            Engine::Pm {
+                search: PmSearch::Packed(_),
+                ..
+            }
+        )
+    }
+
     /// Bytes a [`Scan`] keeps between pieces: the longest phrase minus
     /// one, or the regex window.
     fn keep(&self) -> usize {
@@ -147,7 +186,11 @@ impl Matcher {
     /// `--pm-icase`); `win[..from]` is look-behind context for regexes.
     fn find(&self, win: &[u8], from: usize) -> Option<usize> {
         match &self.engine {
-            Engine::Pm { ac, .. } => ac.find(&win[from..]).map(|m| m.pattern().as_usize()),
+            Engine::Pm { search, .. } => match search {
+                PmSearch::Packed(p) => p.find(&win[from..]),
+                PmSearch::Ac(ac) => ac.find(&win[from..]),
+            }
+            .map(|m| m.pattern().as_usize()),
             Engine::Re { set, .. } => set.matches_at(win, from).iter().next(),
         }
     }

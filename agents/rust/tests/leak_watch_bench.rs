@@ -87,3 +87,136 @@ fn cost_per_tap() {
         println!("{name} {us:.2} µs/tap");
     }
 }
+
+/// Synthetic HTML of `n` bytes: markup, attributes, URLs and shop text
+/// in mixed case, so a list of domain names finds its first letters
+/// everywhere, as on a real page.
+fn html_page(n: usize) -> Vec<u8> {
+    let parts: &[&str] = &[
+        "<div class=\"product-card__title\">",
+        "</div>\n",
+        "<a href=\"https://static.cdnhost.net/img/p/",
+        "\" rel=\"noopener\">",
+        "</a>",
+        "<span class=\"price\">",
+        "1 299,00",
+        "</span>",
+        "Free delivery on orders over 50",
+        "Add to Cart",
+        "<script type=\"application/ld+json\">{\"@context\":\"https://schema.org\",\"@type\":\"Product\"}</script>\n",
+        "<li class=\"menu-item menu-item--level-2\"><a href=\"/catalog/",
+        "smartphones-and-gadgets",
+        "Wireless Headphones",
+        " data-track=\"click\" data-id=\"",
+        "8f3a9c0e",
+        "<img loading=\"lazy\" src=\"/media/catalog/product/cache/",
+        "\" alt=\"",
+        "Kitchen Appliances",
+        " &nbsp;",
+        "<meta property=\"og:description\" content=\"",
+        "Best prices and fast shipping",
+        "\">\n",
+        ".css?v=20260101",
+        "function(e){return e&&e.__esModule?e:{default:e}}",
+        "window.dataLayer=window.dataLayer||[];",
+    ];
+    let mut p = Vec::new();
+    let mut x: u64 = 7;
+    while p.len() < n {
+        p.extend_from_slice(parts[(lcg(&mut x) >> 40) as usize % parts.len()].as_bytes());
+    }
+    p.truncate(n);
+    p
+}
+
+/// `n` made-up domain names, none of them on the page: words of common
+/// letters, as real names are. (Random letters bring rare ones, which
+/// the automaton's prefilter can skip to; real lists rarely do.)
+fn domains(n: usize) -> Vec<String> {
+    const WORDS: [&str; 16] = [
+        "alpha", "beta", "market", "store", "shop", "trade", "deal", "mall", "outlet", "goods",
+        "retail", "supply", "prime", "smart", "home", "north",
+    ];
+    const TLDS: [&str; 5] = ["com", "net", "org", "io", "de"];
+    (0..n)
+        .map(|i| {
+            let (a, b) = (WORDS[i % 16], WORDS[(i / 16 + i * 7 + 1) % 16]);
+            let tld = TLDS[i % 5];
+            if i < 256 {
+                format!("{a}{b}.{tld}")
+            } else {
+                format!("{a}{b}{}.{tld}", i / 256)
+            }
+        })
+        .collect()
+}
+
+/// The scan alone: one 256 KiB decoded page (the default
+/// `--max-decoded`), fed in BODY-sized pieces, no hit. Decoding is not
+/// included.
+///
+///   cargo test --release --test leak_watch_bench -- --ignored --nocapture --exact scan_cost_per_page
+#[test]
+#[ignore]
+fn scan_cost_per_page() {
+    let page = html_page(256 * 1024);
+    let bounded = |d: &String| format!("(?:^|[^a-z0-9-]){}(?:[^a-z0-9-]|$)", regex::escape(d));
+    let cases: Vec<(String, Matcher)> = vec![
+        (
+            "pm, 20 domains".into(),
+            Matcher::pm(&domains(20).join("\n"), false).unwrap(),
+        ),
+        (
+            "pm-icase, 20 domains".into(),
+            Matcher::pm(&domains(20).join("\n"), true).unwrap(),
+        ),
+        (
+            "pm-icase, 64 domains".into(),
+            Matcher::pm(&domains(64).join("\n"), true).unwrap(),
+        ),
+        (
+            "pm-icase, 200 domains".into(),
+            Matcher::pm(&domains(200).join("\n"), true).unwrap(),
+        ),
+        (
+            "re-icase, 20 bounded domains".into(),
+            Matcher::re(
+                &domains(20)
+                    .iter()
+                    .map(bounded)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                true,
+                phrases::RE_WINDOW,
+            )
+            .unwrap(),
+        ),
+    ];
+    // one piece; BODY frames of the default 16 KiB max frame; 4 KiB
+    // pieces, as an upstream read through 4k proxy buffers sends them
+    let sizes = [("whole", page.len()), ("16k", FRAME), ("4k", 4096)];
+    println!("µs per 256 KiB page, by piece size:");
+    for (name, m) in cases {
+        let mut row = format!("{name:30}");
+        for (label, size) in sizes {
+            let scan = || {
+                let mut s = m.stream();
+                for piece in page.chunks(size) {
+                    assert_eq!(s.feed(&m, std::hint::black_box(piece)), None, "{name}");
+                }
+            };
+            for _ in 0..20 {
+                scan();
+            }
+            let t = Instant::now();
+            let mut n = 0;
+            while t.elapsed() < Duration::from_millis(1000) {
+                scan();
+                n += 1;
+            }
+            let us = t.elapsed().as_secs_f64() * 1e6 / n as f64;
+            row += &format!(" {label} {us:6.0}");
+        }
+        println!("{row}");
+    }
+}

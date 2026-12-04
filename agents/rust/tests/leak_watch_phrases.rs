@@ -106,8 +106,9 @@ fn naive_first(pats: &[String], hay: &[u8], icase: bool) -> Option<usize> {
 #[test]
 fn pm_first_is_leftmost_first_for_small_and_large_lists() {
     let small = "ab.err\nb.err\nerr\nAx\n".to_string();
+    // small: the packed searcher; large and huge (past 64 phrases): the
+    // automaton, huge also past 128, where its own prefilter changes
     let large: String = (0..80).map(|i| format!("k{i}.err\n")).collect::<String>() + "b.err\nab\n";
-    // past 128 phrases, where the automaton's packed prefilter gives up
     let huge: String = (0..200).map(|i| format!("k{i}.err\n")).collect::<String>() + "b.err\nab\n";
     let mut x: u64 = 3;
     for icase in [false, true] {
@@ -127,6 +128,28 @@ fn pm_first_is_leftmost_first_for_small_and_large_lists() {
                 }
             }
         }
+    }
+}
+
+/// Up to 64 phrases go to the packed (SIMD) searcher, which is several
+/// times faster than the automaton on text full of the phrases'
+/// letters; more fall back to the automaton. The CI runs on x86-64,
+/// which has the SSSE3 the packed searcher needs.
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn pm_lists_of_up_to_64_phrases_use_the_packed_searcher() {
+    if !std::arch::is_x86_feature_detected!("ssse3") {
+        return;
+    }
+    let list = |n: usize| {
+        (0..n)
+            .map(|i| format!("shop{i}.example\n"))
+            .collect::<String>()
+    };
+    for icase in [false, true] {
+        assert!(Matcher::pm(&list(1), icase).unwrap().is_packed());
+        assert!(Matcher::pm(&list(64), icase).unwrap().is_packed());
+        assert!(!Matcher::pm(&list(65), icase).unwrap().is_packed());
     }
 }
 

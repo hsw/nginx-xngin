@@ -67,10 +67,14 @@ Traceback (most recent call last)
 -----BEGIN RSA PRIVATE KEY-----
 ```
 
-- `--pm-file`: literal phrases in one Aho-Corasick automaton, like
-  ModSecurity's `@pmFromFile`. Matching is exact case by default.
-  `--pm-icase` makes the whole list case-insensitive for ASCII letters
-  only, so `Échec` does not match `échec`.
+- `--pm-file`: literal phrases, like ModSecurity's `@pmFromFile`,
+  searched with [`aho-corasick`](https://docs.rs/aho-corasick): its
+  packed SIMD searcher for a list of up to 64 phrases (on CPUs that
+  have the instructions it needs), else an automaton, which costs
+  several times more per byte on text that keeps meeting the phrases'
+  letters, such as HTML for a list of domain names. Matching is exact
+  case by default. `--pm-icase` makes the whole list case-insensitive
+  for ASCII letters only, so `Échec` does not match `échec`.
 - `--re-file`: Rust [`regex`](https://docs.rs/regex) syntax, all lines
   in one `RegexSet`, like `@rx`, searched over the body bytes as they
   are. Flags go inline per line: `(?i)` (Unicode case folding), `(?s)`,
