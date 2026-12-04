@@ -1,0 +1,91 @@
+"""config-time bounds on values that size per-worker state: server
+weight=, the agent conns all groups open per worker against
+worker_connections (512 in the harness), and the verdict timeouts.
+Each bad value fails `nginx -t`; the boundary value passes."""
+
+import subprocess
+
+import pytest
+
+import stacklib
+from resp_path_util import rules
+
+
+def _conf_test(s):
+    return subprocess.run([stacklib.NGINX_BIN, "-t", "-c", s.conf,
+                           "-p", s.root], capture_output=True, text=True,
+                          timeout=10)
+
+
+def _ok(s):
+    out = _conf_test(s)
+    assert out.returncode == 0, out.stderr
+    return out
+
+
+def _fails(s, msg):
+    out = _conf_test(s)
+    assert out.returncode != 0, out.stderr
+    assert msg in out.stderr, out.stderr
+    return out
+
+
+def _group(weight, keepalive):
+    # an extra group the worker dials at start, like any other
+    return (f"xngin_agent_group big {{ server 127.0.0.1:1 weight={weight};"
+            f" keepalive {keepalive}; }}")
+
+
+@pytest.mark.parametrize("weight", ["0", "257", "1000000", "x"])
+def test_weight_out_of_range_rejected(stack, weight):
+    _fails(stack(agents_rules=[rules()], main_extra=_group(weight, 1)),
+           "invalid weight")
+
+
+def test_weight_at_cap_accepted(stack):
+    # 1 (waf) + 1 x 256 = 257 conns per worker, under 512
+    _ok(stack(agents_rules=[rules()], main_extra=_group(256, 1)))
+
+
+def test_agent_conns_over_worker_connections_rejected(stack):
+    # 1 (waf) + 2 x 256 = 513 conns per worker, 512 slots
+    out = _fails(stack(agents_rules=[rules()], main_extra=_group(256, 2)),
+                 "worker_connections is 512")
+    assert "open 513 connections per worker" in out.stderr, out.stderr
+
+
+def test_agent_conns_count_every_server(stack):
+    # 1 (waf) + 3 servers x 2 x 85 = 511 conns: fits; one more weight
+    # unit on one server makes 513
+    srv = "server 127.0.0.1:{} weight={};"
+    fit = " ".join(srv.format(p, 85) for p in (1, 2, 3))
+    _ok(stack(agents_rules=[rules()],
+              main_extra=f"xngin_agent_group big {{ {fit} keepalive 2; }}"))
+    over = " ".join(srv.format(p, w) for p, w in ((1, 86), (2, 85), (3, 85)))
+    _fails(stack(agents_rules=[rules()],
+                 main_extra=f"xngin_agent_group big {{ {over} "
+                            f"keepalive 2; }}"),
+           "open 513 connections per worker")
+
+
+@pytest.mark.parametrize("value", ["0", "0ms", "601s", "1h"])
+def test_xngin_timeout_out_of_range_rejected(stack, value):
+    _fails(stack(agents_rules=[rules()], timeout=value),
+           "must be between 1ms and 10m")
+
+
+@pytest.mark.parametrize("value", ["1ms", "10m"])
+def test_xngin_timeout_bounds_accepted(stack, value):
+    _ok(stack(agents_rules=[rules()], timeout=value))
+
+
+@pytest.mark.parametrize("value", ["0", "601s"])
+def test_step_timeout_out_of_range_rejected(stack, value):
+    _fails(stack(agents_rules=[rules()],
+                 loc_group=f"xngin_group waf timeout={value};"),
+           "invalid step timeout")
+
+
+def test_step_timeout_at_cap_accepted(stack):
+    _ok(stack(agents_rules=[rules()],
+              loc_group="xngin_group waf timeout=10m;"))
