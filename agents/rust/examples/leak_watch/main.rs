@@ -34,6 +34,7 @@ mod watch;
 
 use std::fs::OpenOptions;
 use std::io::{BufWriter, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::sync_channel;
 use std::time::Duration;
@@ -82,6 +83,17 @@ fn put(w: &mut impl Write, mut line: String) {
     if let Err(e) = w.write_all(line.as_bytes()) {
         write_failed(e);
     }
+}
+
+/// Open `--events` for appending. A file it creates gets mode 0640 (less
+/// the umask): events carry client addresses and full URIs. An existing
+/// file keeps its mode.
+fn open_events(path: &str) -> std::io::Result<std::fs::File> {
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o640)
+        .open(path)
 }
 
 /// A bad command line or list: exit 2.
@@ -207,8 +219,7 @@ fn main() {
     let out: Box<dyn Write + Send> = if o.events == "-" {
         Box::new(std::io::stdout())
     } else {
-        let f = OpenOptions::new().create(true).append(true).open(&o.events);
-        Box::new(f.unwrap_or_else(|e| fail(&format!("{}: {e}", o.events))))
+        Box::new(open_events(&o.events).unwrap_or_else(|e| fail(&format!("{}: {e}", o.events))))
     };
     std::thread::spawn(move || {
         let mut w = BufWriter::new(out);

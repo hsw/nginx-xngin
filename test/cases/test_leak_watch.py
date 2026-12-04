@@ -400,6 +400,27 @@ def test_startup_errors(tmp_path, leak_watch_bin):
         os.close(wr)
 
 
+def test_events_file_mode(tmp_path, leak_watch_bin):
+    """an events file the agent creates is 0640 less the umask; an
+    existing one keeps its mode (the agent opens it, then fails to
+    listen)"""
+    pm = tmp_path / "pm.txt"
+    pm.write_text(PM)
+    old = os.umask(0)
+    os.umask(old)
+    new = tmp_path / "new.jsonl"
+    kept = tmp_path / "kept.jsonl"
+    kept.write_text("")
+    kept.chmod(0o644)
+    for ev in (new, kept):
+        r = _run(tmp_path, leak_watch_bin, "--pm-file", str(pm),
+                 "--events", str(ev),
+                 "--listen", f"unix:{tmp_path}/no-such-dir/lw.sock")
+        assert r.returncode == 1, (ev, r.returncode, r.stderr)
+    assert new.stat().st_mode & 0o777 == 0o640 & ~old, oct(new.stat().st_mode)
+    assert kept.stat().st_mode & 0o777 == 0o644, oct(kept.stat().st_mode)
+
+
 # Run argv[2:] with stderr on a pipe nobody reads and files capped at
 # argv[1] bytes (a write past the cap fails with EFBIG: SIGXFSZ is
 # ignored, and stays ignored across exec).

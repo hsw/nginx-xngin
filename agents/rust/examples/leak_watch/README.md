@@ -37,7 +37,7 @@ cargo run --release --example leak_watch -- \
 | `--pm-icase` | off | phrases match in any ASCII case |
 | `--re-icase` | off | every regex is case-insensitive unless it says `(?-i)` |
 | `--re-window N` | 4096 | bytes before a new piece of body that a regex match may start in; at most 1048576 (1 MiB) |
-| `--events PATH\|-` | `-` | event log, appended to; `-` is stdout |
+| `--events PATH\|-` | `-` | event log, appended to (created with mode 0640, less the umask); `-` is stdout |
 | `--max-decoded N` | 65536 | decoded bytes scanned per response |
 | `--stats-interval S` | 60 | seconds between stats lines on stderr; `0`: none |
 | `--threads N` | 2 | tokio worker threads |
@@ -164,7 +164,7 @@ One line per hit (keys are sorted):
 | `kind` | `pm` (`--pm-file`) or `re` (`--re-file`) |
 | `matched` | the list entry that hit, as written in the file (a regex: its source); never body bytes |
 | `host` | the request's `Host` header from `req-headers`; `""` without one |
-| `method`, `uri` | the request's method, and its URI as the client sent it (with its arguments, not normalized) |
+| `method`, `uri` | the request's method, and its URI as the client sent it: with its full query string (tokens and personal data included), not normalized |
 | `status` | the status the client got |
 | `request_id` | the engine's `request-id`, the same as in the request's NOTIFY; `""` where the location has no request inspection |
 | `x_request_id` | the first `X-Request-ID` request header; absent without one |
@@ -203,6 +203,45 @@ crashes are lost.
 `--events PATH` is opened once, at startup, and never reopened. A
 logrotate that renames the file leaves the agent writing to the renamed
 one: use `copytruncate`, or restart the agent after a rotation.
+
+Events hold client addresses and full URIs, query strings included.
+A file the agent creates gets mode 0640 (less the umask); an existing
+one keeps its mode.
+
+## Service
+
+A systemd unit, as a starting point:
+
+```ini
+[Unit]
+Description=leak_watch xngin agent
+After=network.target
+
+[Service]
+User=leak-watch
+# the nginx workers' group: it may connect to the socket
+Group=nginx
+# socket 0770, events file 0640
+UMask=0007
+RuntimeDirectory=leak_watch
+RuntimeDirectoryMode=0750
+LogsDirectory=leak_watch
+LogsDirectoryMode=0750
+ExecStart=/usr/local/bin/leak_watch \
+    --listen unix:/run/leak_watch/leak.sock \
+    --pm-file /etc/leak_watch/leaks.txt \
+    --events /var/log/leak_watch/leaks.jsonl --tap-max 64
+Restart=on-failure
+# a decoder's state is not bounded by --max-decoded (up to 16 MiB for a
+# brotli window): size this, and --tap-max, from a load test
+MemoryMax=<from a load test>
+
+[Install]
+WantedBy=multi-user.target
+```
+
+nginx then names `server unix:/run/leak_watch/leak.sock;` in the
+agent group. The stats lines go to the journal.
 
 ## Scaling
 
