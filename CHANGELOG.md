@@ -302,6 +302,11 @@
   finalized the request as 499 but nothing ran the posted terminate:
   the request, its log line and the client fd stayed until the next
   event on that conn (CLOSE-WAIT). It now closes at once
+- JA4H: the cookie field count had no cap. A Cookie of `;` is one
+  field per byte, each one pushed into a doubling array and sorted, so
+  any client could buy a large sort and pool allocation per request.
+  JA4H_c/d now cover at most the first 256 fields in wire order, and
+  the array is sized once
 - An async response tap waiting for more body bytes held a whole frame
   (up to 16 KiB, not charged to `send_queue`) from its first bytes on;
   it now holds about the bytes it has staged
@@ -505,3 +510,14 @@
   conn goroutine waited for that stream before cancelling the conn's
   context, so it never returned and its goroutines leaked. The conn
   now cancels its streams first, then stops the writer and waits
+- A request NOTIFY over the negotiated max frame size was encoded
+  three times (twice in full, then slim) and left up to ~140 KiB per
+  request in the request pool for the whole upstream wait. The slim
+  NOTIFY is now encoded straight into the send packet, at once when
+  `ch-raw`/`quic-tp`/`ja4h-raw` alone exceed the cap. When even the
+  slim NOTIFY of an async step with `xngin_body_inspect on` is over
+  the cap, the step is shed without streaming the request body as
+  BODY frames on a stream the agent never got a NOTIFY for. Headers
+  that `xngin_header_include`/`xngin_header_exclude` keep out of the
+  NOTIFY no longer size its send packet, so a large excluded header
+  no longer counts against `send_queue` and sheds async steps
