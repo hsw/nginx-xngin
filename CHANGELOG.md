@@ -479,4 +479,6 @@
   agent still running there, which then lost its address. It now
   removes only a stale socket, one that refuses a connect. A live
   socket gets an `AddrInUse` error, anything else an `AlreadyExists`
-  error, both naming the path
+  error, both naming the path. Two agents starting at once on one
+  stale path can still race, so run one per path; on macOS and
+  FreeBSD a live socket with a full accept backlog can look stale

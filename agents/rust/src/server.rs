@@ -372,7 +372,14 @@ impl<H: AgentHandler> Server<H> {
     /// connect to it is refused) is removed before binding. A socket a
     /// server still accepts on, or anything else there, a symlink
     /// included, is left alone and `listen` returns an error naming the
-    /// path (`AddrInUse` for a live socket).
+    /// path (`AddrInUse` for a live socket). A path starting with NUL
+    /// is a Linux abstract address and is bound as is.
+    ///
+    /// Limits: two servers starting at once on the same stale path can
+    /// still race (there is no lock file), so run one instance per
+    /// path. On macOS and FreeBSD a live socket whose accept backlog is
+    /// full refuses a connect too, and looks stale there; Linux fails
+    /// that connect with `EAGAIN`, which counts as in use.
     pub async fn listen(self, addr: &str) -> std::io::Result<()> {
         let cfg = self.conn_cfg();
         let handler = Arc::new(self.handler);
