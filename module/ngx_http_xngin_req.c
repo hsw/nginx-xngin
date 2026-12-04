@@ -1165,7 +1165,7 @@ ngx_http_xngin_dispatch(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
             /* over the cap even without the optional fields: fail
                the step locally — emitting it would get the conn
                killed by the agent */
-            return NGX_ERROR;
+            goto failed;
         }
 
         /* the full encode fit the pkt, so bound - opt holds the slim
@@ -1177,7 +1177,7 @@ ngx_http_xngin_dispatch(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
     if (!sent_notify) {
         ngx_xnap_wbuf_init(&wb, r->pool, 2048);
         if (ngx_http_xngin_build_notify(r, ctx, &wb, slim) != NGX_OK) {
-            return NGX_ERROR;
+            goto failed;
         }
 
         if (ngx_http_xngin_frame_fits(conn, ctx->stream_id, ctx->frame_id,
@@ -1185,7 +1185,7 @@ ngx_http_xngin_dispatch(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
         {
             if (slim) {
                 /* already slim: fail the step locally */
-                return NGX_ERROR;
+                goto failed;
             }
 
             /* over the negotiated frame cap: drop the optional bulk
@@ -1197,7 +1197,7 @@ ngx_http_xngin_dispatch(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
                 || ngx_http_xngin_frame_fits(conn, ctx->stream_id,
                         ctx->frame_id, wb.pos - wb.start) != NGX_OK)
             {
-                return NGX_ERROR;
+                goto failed;
             }
         }
 
@@ -1240,6 +1240,14 @@ ngx_http_xngin_dispatch(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
     ctx->sent_at = ngx_http_xngin_t0();
 
     return NGX_OK;
+
+failed:
+
+    /* no stream was added: drop the conn, or the request body filter
+       would stream BODY frames (and ctx_abort an ABORT) on a sid the
+       agent never got a NOTIFY for */
+    ctx->conn = NULL;
+    return NGX_ERROR;
 }
 
 

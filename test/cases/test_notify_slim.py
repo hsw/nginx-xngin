@@ -127,3 +127,27 @@ def test_client_hello_under_cap_keeps_ch_raw(stack):
     assert raw[0] == 0x01                      # client_hello msg type
     assert int.from_bytes(raw[1:4], "big") == len(raw) - 4
     assert len(raw) > 8000
+
+
+def test_async_body_slim_over_cap_sends_no_body(stack):
+    """async + body_inspect: the slim NOTIFY of a POST is still over the
+    cap (a big plain header), so the step fails locally and is shed.
+    No BODY frame may follow on the stream that never got a NOTIFY"""
+    rules = dict(ALLOW, hello_seq=[{"max_frame": 4096}] * 16)
+    s = stack(agents_rules=[rules], srv_extra=BIG_HDRS,
+              loc_extra="xngin_mode async; xngin_body_inspect on; "
+                        "xngin_body_max 128k;").start()
+    a = s.agents[0]
+    assert s.request("/before")[0] == 200
+    _notify_for(a, "/before")
+    conns = a.stats()["conns"]
+    st, _, _ = s.request("/up", method="POST", data=b"a=" + b"1" * 4000,
+                         headers={"x-pad": "p" * 6000, "content-type":
+                                  "application/x-www-form-urlencoded"})
+    assert st == 200
+    _conn_survived(s, a, conns)
+    assert s.status()["groups"][0]["shed"] == 1
+    st = a.stats()
+    assert st["notifies"] == 2                  # /before and /after
+    assert st["bodies"] == 0 and st["orphan_bodies"] == 0, st
+
