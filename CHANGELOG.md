@@ -274,6 +274,10 @@
   instead of only under eviction pressure
 
 ### Fixed
+- A deny or fail-close verdict for a client that had already gone
+  finalized the request as 499 but nothing ran the posted terminate:
+  the request, its log line and the client fd stayed until the next
+  event on that conn (CLOSE-WAIT). It now closes at once
 - Go SDK: each stream's context was cancelled only on ABORT. As a
   child of the conn's context it stayed registered there, so a
   long-lived engine conn kept one entry per stream it ever carried.
