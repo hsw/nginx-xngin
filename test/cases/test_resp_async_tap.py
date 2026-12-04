@@ -2625,7 +2625,10 @@ def test_tap_only_group_uses_the_whole_send_queue(stack, group):
     src = _b64(3 * MIB // 2)
     rules = dict(ALLOW, rcvbuf=1024, res_rules=[{
         "match": {"uri_contains": "/r/stall"},
-        "behavior": {"stall_ms": 3000}}])
+        # the whole /r/big tap must be queued while the agent still
+        # stalls, or it drains and fits whole; 3 s was too short on a
+        # loaded CI runner
+        "behavior": {"stall_ms": 10000}}])
     ct = {"Content-Type": "text/html"}
     be = Backend({"/r/stall": {"headers": ct, "body": HTML},
                   "/r/big": {"headers": ct, "body": src}})
@@ -2651,7 +2654,7 @@ def test_tap_only_group_uses_the_whole_send_queue(stack, group):
         assert st == 200 and body == src
         st = wait_stats(s.agents[a], lambda x: any(
             "/r/big" in (r.get("uri") or "") and (r["last"] or r["aborted"])
-            for r in x["res_streams"]), 15)
+            for r in x["res_streams"]), 30)
         (r,) = [r for r in st["res_streams"]
                 if "/r/big" in (r.get("uri") or "")]
         assert r["last"] and not r["aborted"], r

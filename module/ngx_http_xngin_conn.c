@@ -18,6 +18,7 @@ static void ngx_http_xngin_conn_fail_streams(ngx_http_xngin_conn_t *c);
 static ngx_int_t ngx_http_xngin_conn_flush(ngx_http_xngin_conn_t *c);
 static void ngx_http_xngin_resolve_timer(ngx_event_t *ev);
 static void ngx_http_xngin_group_wake(ngx_http_xngin_group_t *g);
+static ngx_inline size_t ngx_http_xngin_out_hwm(ngx_http_xngin_conn_t *c);
 
 void ngx_http_xngin_ctx_conn_failed(ngx_http_xngin_conn_t *c,
     ngx_http_xngin_ctx_t *ctx,
@@ -726,6 +727,9 @@ ngx_http_xngin_out_consume(ngx_http_xngin_conn_t *c, size_t n)
             c->nborrowed--;
             ngx_http_xngin_borrowed_pkts--;
         }
+        if (pkt == c->pong) {
+            c->pong = NULL;
+        }
         ngx_http_xngin_pkt_put(c, pkt);
     }
 
@@ -793,6 +797,10 @@ ngx_http_xngin_conn_queue(ngx_http_xngin_conn_t *c, u_char type,
     }
 
     ngx_http_xngin_out_link(c, pkt, pkt, tap);
+
+    if (type == XNAP_FRAME_PONG) {
+        c->pong = pkt;
+    }
 
     return NGX_OK;
 }
@@ -1252,10 +1260,12 @@ ngx_http_xngin_conn_flush(ngx_http_xngin_conn_t *c)
     if (c->ssl) {
         /* TLS conns can't writev — coalesce queued pkts into sbuf so
            one nc->send carries a whole batch (one SSL record) instead
-           of a record per pkt.  sbuf is sized to the negotiated frame
-           cap (16k default ≈ TLS record max) and allocated lazily. */
+           of a record per pkt.  sbuf holds the largest frame cap a
+           conn can negotiate (16k ≈ TLS record max: max_frame starts
+           there on every conn and HELLO only lowers it) and is
+           allocated lazily. */
         if (c->sbuf == NULL) {
-            c->sbuf = ngx_alloc(c->max_frame, ngx_cycle->log);
+            c->sbuf = ngx_alloc(XNAP_DEFAULT_MAX_FRAME, ngx_cycle->log);
             if (c->sbuf == NULL) {
                 return NGX_ERROR;
             }
@@ -1581,10 +1591,22 @@ ngx_http_xngin_conn_frame(ngx_http_xngin_conn_t *c, u_char type,
     ngx_str_t              name;
     ngx_xnap_val_t         v;
     uint64_t               ver = 0;
+    uint64_t               ms = 0;
+    uint64_t               mf = XNAP_DEFAULT_MAX_FRAME;
+    uint32_t               caps = 0;
 
     switch (type) {
 
     case XNAP_FRAME_AGENT_HELLO:
+        if (c->ready) {
+            /* the handshake is once per conn: a later HELLO would
+               renegotiate under live streams and reset liveness */
+            ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
+                          "xngin: agent %V sent a second AGENT_HELLO",
+                          &c->agent->url_text);
+            return NGX_ERROR;
+        }
+
         rb.pos = payload;
         rb.end = payload + len;
         rb.err = 0;
@@ -1595,19 +1617,15 @@ ngx_http_xngin_conn_frame(ngx_http_xngin_conn_t *c, u_char type,
             } else if (name.len == 11
                        && ngx_memcmp(name.data, "max-streams", 11) == 0)
             {
-                if (v.u && v.u < c->max_streams) {
-                    c->max_streams = (ngx_uint_t) v.u;
-                }
+                ms = v.u;
             } else if (name.len == 14
                        && ngx_memcmp(name.data, "max-frame-size", 14) == 0)
             {
-                if (v.u && v.u < c->max_frame) {
-                    c->max_frame = (size_t) v.u;
-                }
+                mf = v.u;
             } else if (name.len == 12
                        && ngx_memcmp(name.data, "capabilities", 12) == 0)
             {
-                c->agent_caps = (uint32_t) v.u;
+                caps = (uint32_t) v.u;
             }
         }
 
@@ -1617,6 +1635,22 @@ ngx_http_xngin_conn_frame(ngx_http_xngin_conn_t *c, u_char type,
                           &c->agent->url_text);
             return NGX_ERROR;
         }
+
+        if (mf < XNAP_MIN_MAX_FRAME) {
+            ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
+                          "xngin: agent %V max-frame-size %uL is below "
+                          "%d", &c->agent->url_text, mf,
+                          XNAP_MIN_MAX_FRAME);
+            return NGX_ERROR;
+        }
+
+        if (ms && ms < c->max_streams) {
+            c->max_streams = (ngx_uint_t) ms;
+        }
+        if (mf < c->max_frame) {
+            c->max_frame = (size_t) mf;
+        }
+        c->agent_caps = caps;
 
         c->ready = 1;
         c->down = 0;
@@ -1643,6 +1677,13 @@ ngx_http_xngin_conn_frame(ngx_http_xngin_conn_t *c, u_char type,
         return ngx_http_xngin_verdict(c, ctx, sid, payload, len);
 
     case XNAP_FRAME_PING:
+        /* one PONG queued at a time, and none over the send-queue
+           mark: an agent that floods PINGs and stops reading would
+           otherwise grow the queue by a PONG per PING.  The PINGs that
+           arrive meanwhile get no PONG of their own */
+        if (c->pong || c->out_mem >= ngx_http_xngin_out_hwm(c)) {
+            return NGX_OK;
+        }
         return ngx_http_xngin_conn_send(c, XNAP_FRAME_PONG, 0, 0, fid,
                                       payload, len);
 
@@ -1897,8 +1938,11 @@ ngx_http_xngin_conn_close(ngx_http_xngin_conn_t *c)
     c->hello_sent = 0;
     c->missed_pongs = 0;
 
-    /* the next agent negotiates afresh: an AGENT_HELLO lowered it */
+    /* HELLO values hold for one conn: the next AGENT_HELLO negotiates
+       from the configured ones again */
+    c->max_frame = XNAP_DEFAULT_MAX_FRAME;
     c->max_streams = c->max_streams_conf;
+    c->agent_caps = 0;
 
     if (c->post_ev.posted) {
         ngx_delete_posted_event(&c->post_ev);
@@ -1943,6 +1987,7 @@ ngx_http_xngin_conn_close(ngx_http_xngin_conn_t *c)
     c->out_mem = 0;
     c->nborrowed = 0;
     c->write_since = 0;
+    c->pong = NULL;
 
     for (i = 0; i < XNAP_PKT_NCLASS; i++) {
         for (pkt = c->free_pkts[i]; pkt; pkt = next) {

@@ -107,12 +107,21 @@ http {{
 _sock_seq = itertools.count()
 
 
+# ports free_port() has handed out in this process: the kernel may give
+# a just-closed probe port out again, and two parts of one stack (nginx
+# and its backend) on the same port make the probe hit the wrong server
+_ports_given = set()
+
+
 def free_port():
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    p = s.getsockname()[1]
-    s.close()
-    return p
+    while True:
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        p = s.getsockname()[1]
+        s.close()
+        if p not in _ports_given:
+            _ports_given.add(p)
+            return p
 
 
 def _alive(pid):
@@ -485,10 +494,16 @@ class Stack:
                                + os.path.join(self.root, "logs", "error.log"))
         for _ in range(100):
             try:
-                self.request("/__xngin_probe__")
-                return
+                # only nginx counts: another server holding the port
+                # (our nginx is still retrying its bind) must not pass.
+                # Not the status: a stack whose default server is a
+                # vhost of its own answers the probe from there
+                st, hdrs, _ = self.request("/__xngin_probe__")
+                if st == 204 or hdrs.get("Server", "").startswith("nginx"):
+                    return
             except Exception:
-                time.sleep(0.1)
+                pass
+            time.sleep(0.1)
         raise RuntimeError("nginx did not come up; see "
                            + os.path.join(self.root, "logs", "error.log"))
 

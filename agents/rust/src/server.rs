@@ -262,6 +262,23 @@ struct Slot {
 
 type Streams = Arc<Mutex<HashMap<u64, Slot>>>;
 
+/// Ends every stream still awaiting LAST once the conn stops reading,
+/// on every return path. Each stream task holds a clone of the map, so
+/// the map and its `done` senders would outlive the conn, and the
+/// tasks (with the writer's queue) would wait forever. Dropping the
+/// senders, outside the lock, wakes each task with an error to exit.
+struct EndStreams(Streams);
+
+impl Drop for EndStreams {
+    fn drop(&mut self) {
+        let open = match self.0.lock() {
+            Ok(mut m) => std::mem::take(&mut *m),
+            Err(e) => std::mem::take(&mut *e.into_inner()),
+        };
+        drop(open);
+    }
+}
+
 /// Object-safe stream type for plaintext or TLS connections.
 pub trait Io: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
 impl<T> Io for T where T: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
@@ -381,6 +398,7 @@ where
 
     let sem = Arc::new(Semaphore::new(max_streams.max(1) as usize));
     let streams: Streams = Arc::new(Mutex::new(HashMap::new()));
+    let _end_streams = EndStreams(streams.clone());
     let mut buf = BytesMut::with_capacity(64 * 1024);
 
     loop {
