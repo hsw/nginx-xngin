@@ -339,11 +339,12 @@ def test_async_discarded_body_released_at_timeout(stack, withhold):
         sock.sendall(b"GET /static.bin HTTP/1.1\r\nHost: x\r\n"
                      b"Content-Length: 5\r\nConnection: close\r\n\r\n"
                      + (b"" if withhold else b"xxxxx"))
-        assert _wait(lambda: _streams(s) == 1)
         assert _wait(lambda: s.agents[0].stats().get("aborts", 0) >= 1,
                      deadline=1.5), \
             "stream of a discarded body not ABORTed at the timeout"
         t_abort = time.time() - t0
+        # the ABORT hit the stream the agent was holding
+        assert s.agents[0].stats().get("orphan_aborts", 0) == 0
         assert _streams(s) == 0
         st, n = _recv_response(sock)
         t_end = time.time() - t0
@@ -356,16 +357,20 @@ def test_async_discarded_body_released_at_timeout(stack, withhold):
     assert "exited on signal" not in s.error_log()
 
 
-def test_async_verdict_does_not_overwrite_response_verdict(stack):
+@pytest.mark.parametrize("req_ms,min_agent", [(800, 1_000_000),
+                                               (100, 380_000)],
+                         ids=["req-late", "req-early"])
+def test_async_verdict_does_not_overwrite_response_verdict(stack, req_ms,
+                                                           min_agent):
     """xngin_response on with an async request step: the response
-    verdict lands first and decides what the client gets.  The async
-    request verdict that lands later, while the response is still being
-    sent, must leave the logged action, reason, score and RTT alone; its
-    vars are still added, and its agent time adds to the response
-    verdict's as it would had it landed first"""
+    verdict decides what the client gets.  An async request verdict
+    that lands after it, while the response is still being sent, must
+    leave the logged action, reason, score and RTT alone; its vars are
+    still added.  In either order the agent time is the sum of both
+    verdicts'"""
     late_req = {"default": {"action": "allow"},
                 "rules": [{"match": {},
-                           "behavior": {"delay_ms": 800},
+                           "behavior": {"delay_ms": req_ms},
                            "verdict": {"action": "deny", "status": 403,
                                        "reason": "late-req", "score": 5,
                                        "vars": {"tag": "req"}}}]}
@@ -396,11 +401,11 @@ def test_async_verdict_does_not_overwrite_response_verdict(stack):
     assert "act=allow score=1 reason=resp-ok" in vlog, vlog
     assert "tag=req" in vlog, vlog
     rtt, agent = _tlog(s)
-    # the RTT is the response verdict's (~300ms), not the late request
-    # verdict's (~800ms)
+    # the RTT is the response verdict's (~300ms), not that of a request
+    # verdict landing later (~800ms)
     assert 250_000 <= rtt < 700_000, (rtt, agent)
-    # both verdicts' agent time: ~300ms + ~800ms
-    assert agent >= 1_000_000, (rtt, agent)
+    # both verdicts' agent time: ~300ms + the request verdict's delay
+    assert agent >= min_agent, (rtt, agent)
 
 
 def _typed(tag, inner):
