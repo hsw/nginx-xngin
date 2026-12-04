@@ -1,16 +1,20 @@
 """hdr-unset across nginx's 20-entry header list parts.
 
-Request headers live in an ngx_list_t of 20-element parts.  Removing an
-elt swaps the list's last elt into its place and shrinks the last part;
-once that part is empty the list's tail must move back to the previous
-part, or the next removal reads before the empty part's array and wraps
-its count (the worker crashed).
+Request headers live in an ngx_list_t of 20-element parts.  hdr-unset
+removes elts and slides the survivors forward in list order, trimming
+emptied parts off the tail.  Covered here: removals that empty a part
+(the old tail swap left the list's tail on an empty part and the next
+removal crashed the worker), the order of surviving repeated headers
+upstream and in $cookie_* lookups, and subrequests, which share the
+parent's header storage and must not rewrite the parent's headers.
 """
 
 import json
 import socket
 
 import pytest
+
+from resp_path_util import http_resp, raw_backend  # noqa: F401
 
 
 def _raw(port, extra):
@@ -49,4 +53,196 @@ def test_unset_across_parts(stack, nhdr, unset):
         for i in range(unset + 1, nhdr + 1):
             assert seen.get(f"x-h{i:02d}") == f"v{i}"
         assert seen.get("x-added") == "1"
+    assert "exited on signal" not in s.error_log()
+
+
+def _send(port, path, hdrs):
+    """GET *path* with Host, Connection and then *hdrs* in this order (so
+    the last of *hdrs* is the list tail); returns (status line, lower-case
+    response headers, body)"""
+    lines = "".join(f"{k}: {v}\r\n" for k, v in hdrs)
+    req = (f"GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n"
+           f"{lines}\r\n")
+    s = socket.create_connection(("127.0.0.1", port), timeout=5)
+    s.sendall(req.encode())
+    data = b""
+    while True:
+        c = s.recv(65536)
+        if not c:
+            break
+        data += c
+    s.close()
+    head, _, body = data.partition(b"\r\n\r\n")
+    hl = head.decode("latin-1").split("\r\n")
+    rh = {}
+    for ln in hl[1:]:
+        k, _, v = ln.partition(":")
+        rh[k.strip().lower()] = v.strip()
+    if rh.get("transfer-encoding") == "chunked":
+        out = b""
+        while True:
+            size, _, body = body.partition(b"\r\n")
+            n = int(size, 16)
+            if n == 0:
+                break
+            out += body[:n]
+            body = body[n + 2:]
+        body = out
+    return hl[0], rh, body
+
+
+def _hlist(raw):
+    """request header lines of a raw HTTP request, in wire order"""
+    head = raw.partition(b"\r\n\r\n")[0].decode("latin-1")
+    out = []
+    for ln in head.split("\r\n")[1:]:
+        k, _, v = ln.partition(":")
+        out.append([k.strip().lower(), v.strip()])
+    return out
+
+
+def _echo_list(c, req):
+    """raw backend route: the request's header lines as a JSON list"""
+    c.sendall(http_resp(200, {"Content-Type": "application/json"},
+                        json.dumps(_hlist(req.raw))))
+
+
+def _client_view(hlist):
+    """the client's own headers as proxied upstream (proxy_pass sets its
+    own Host and Connection)"""
+    return [h for h in hlist if h[0] not in ("host", "connection")]
+
+
+def _loc(prefix, inner, xngin=True):
+    x = ("xngin_enable on; xngin_group waf; xngin_timeout 2s; "
+         "xngin_internal on; " if xngin else "")
+    return f"location {prefix} {{ {x}{inner} }}\n"
+
+
+def _pad(n, start=1):
+    return [(f"x-p{i:02d}", f"p{i}") for i in range(start, start + n)]
+
+
+# pad sizes put the repeated headers in the first part only, or spread
+# them over the first and second part with the tail in the second
+@pytest.mark.parametrize("pad", [0, 14, 30])
+def test_unset_keeps_repeated_header_order(stack, raw_backend, pad):
+    """Removing a header ahead of repeated ones leaves the survivors in
+    client order upstream: the removed slot is not refilled from the
+    list's tail."""
+    be = raw_backend({"/": _echo_list})
+    rules = {"default": {"action": "allow"},
+             "rules": [{"match": {"uri_contains": "/o/"},
+                        "verdict": {"action": "allow",
+                                    "hdr_unset": ["x-gone"]}}]}
+    s = stack(agents_rules=[rules],
+              loc_blocks=_loc("/o/", f"proxy_pass http://{be.addr};")
+              ).start()
+    hdrs = ([("X-Gone", "secret"), ("x-dup", "1"), ("Cookie", "a=1")]
+            + _pad(pad)
+            + [("x-dup", "2"), ("x-gone", "again"), ("Cookie", "b=2"),
+               ("x-mid", "m"), ("Cookie", "c=3"), ("x-dup", "3")])
+    want = [[k.lower(), v] for k, v in hdrs if k.lower() != "x-gone"]
+    for _ in range(3):
+        status, _, body = _send(s.listen_port, "/o/t", hdrs)
+        assert b" 200 " in status.encode(), status
+        assert _client_view(json.loads(body)) == want
+    assert "exited on signal" not in s.error_log()
+
+
+def _scgi_echo(c, _req):
+    """SCGI backend: replies with the request's SCGI params as JSON"""
+    buf = b""
+    while b":" not in buf:
+        buf += c.recv(4096)
+    n, _, rest = buf.partition(b":")
+    need = int(n) + 1
+    while len(rest) < need:
+        rest += c.recv(4096)
+    f = rest[:int(n)].split(b"\0")
+    env = {f[i].decode("latin-1"): f[i + 1].decode("latin-1")
+           for i in range(0, len(f) - 1, 2)}
+    c.sendall(b"Status: 200 OK\r\nContent-Type: application/json\r\n\r\n"
+              + json.dumps(env).encode())
+    c.shutdown(socket.SHUT_WR)
+
+
+@pytest.mark.parametrize("pad", [0, 20])
+def test_unset_keeps_cookie_lookup(stack, raw_backend, pad):
+    """SCGI (like FastCGI and uwsgi) relinks repeated headers in list
+    order while headers_in.cookie keeps pointing at the first Cookie.
+    After an unset the last Cookie must still be reachable from there,
+    so $cookie_c resolves, and the joined Cookie keeps client order."""
+    be = raw_backend({"*": _scgi_echo}, proto="raw")
+    rules = {"default": {"action": "allow"},
+             "rules": [{"match": {"uri_contains": "/c/"},
+                        "verdict": {"action": "allow",
+                                    "hdr_unset": ["x-gone"]}}]}
+    inner = (f"scgi_pass {be.addr}; "
+             "add_header X-Cookie-A $cookie_a always; "
+             "add_header X-Cookie-C $cookie_c always;")
+    s = stack(agents_rules=[rules], loc_blocks=_loc("/c/", inner)).start()
+    hdrs = ([("x-gone", "1"), ("Cookie", "a=1")] + _pad(pad)
+            + [("Cookie", "b=2"), ("x-mid", "m"), ("Cookie", "c=3")])
+    for _ in range(3):
+        status, rh, body = _send(s.listen_port, "/c/t", hdrs)
+        assert b" 200 " in status.encode(), status
+        assert rh.get("x-cookie-a") == "1"
+        assert rh.get("x-cookie-c") == "3"
+        env = json.loads(body)
+        assert "HTTP_X_GONE" not in env
+        assert env.get("HTTP_COOKIE") == "a=1; b=2; c=3"
+    assert "exited on signal" not in s.error_log()
+
+
+def _between(body, a, b):
+    return body.split(a, 1)[1].split(b, 1)[0]
+
+
+# (client headers, unset count or "all", hdr-set too): single part, a
+# part boundary, and a list emptied entirely
+@pytest.mark.parametrize("nhdr,unset,add", [
+    (5, 0, True), (5, 2, True), (5, "all", False), (17, 3, True),
+    (18, "all", False), (25, 4, True), (25, "all", False),
+    (40, 22, True)])
+def test_subrequest_unset_leaves_parent_headers(stack, raw_backend,
+                                                tmp_path, nhdr, unset, add):
+    """An inspected SSI subrequest whose verdict unsets and sets headers
+    changes its own upstream request only. A second include, created
+    from the parent after the first finished, still sees the parent's
+    headers as the client sent them; the worker does not crash when the
+    subrequest's list empties."""
+    be = raw_backend({"/": _echo_list})
+    hdrs = [(f"x-h{i:02d}", f"v{i}") for i in range(1, nhdr + 1)]
+    if unset == "all":
+        names = ["host", "connection"] + [k for k, _ in hdrs]
+    else:
+        names = [k for k, _ in hdrs[:unset]]
+    verdict = {"action": "allow", "hdr_unset": names}
+    if add:
+        verdict["hdr_set"] = {"x-added": "1"}
+    rules = {"default": {"action": "allow"},
+             "rules": [{"match": {"uri_contains": "/sec/"},
+                        "verdict": verdict}]}
+    www = tmp_path / "www" / "page"
+    www.mkdir(parents=True)
+    (www / "p.html").write_text(
+        '<A><!--# include virtual="/sec/a" wait="yes" --></A>'
+        '<B><!--# include virtual="/plain/b" --></B>\n')
+    loc = (f"location /page/ {{ ssi on; root {tmp_path}/www; }}\n"
+           + _loc("/sec/", f"proxy_pass http://{be.addr};")
+           + _loc("/plain/", f"proxy_pass http://{be.addr};", xngin=False))
+    s = stack(agents_rules=[rules], loc_blocks=loc).start()
+    sent = [[k, v] for k, v in hdrs]
+    for _ in range(3):
+        status, _, body = _send(s.listen_port, "/page/p.html", hdrs)
+        assert b" 200 " in status.encode(), status
+        body = body.decode()
+        sub = _client_view(json.loads(_between(body, "<A>", "</A>")))
+        parent = _client_view(json.loads(_between(body, "<B>", "</B>")))
+        assert parent == sent, "the subrequest's verdict changed the parent"
+        want = [h for h in sent if h[0] not in names]
+        if add:
+            want.append(["x-added", "1"])
+        assert sub == want
     assert "exited on signal" not in s.error_log()

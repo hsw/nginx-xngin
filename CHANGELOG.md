@@ -482,8 +482,13 @@
   conn goroutine waited for that stream before cancelling the conn's
   context, so it never returned and its goroutines leaked. The conn
   now cancels its streams first, then stops the writer and waits
-- A verdict `hdr-unset` that removed enough request headers to empty
-  the last part of nginx's header list (more than 20 headers) left the
-  list's tail on the empty part; the next removal read before that
-  part's array and the worker crashed. The tail now moves back to the
-  previous part
+- Verdict `hdr-unset` of request headers: a removal that emptied the
+  last part of nginx's header list (more than 20 headers) crashed the
+  worker on the next removal; a removed header was refilled with the
+  list's last one, so repeated headers (Cookie, X-Forwarded-For) reached
+  upstream reordered and FastCGI, SCGI and uwsgi could lose a cookie
+  from `$cookie_*`; and on an inspected subrequest (`xngin_internal
+  on`) `hdr-unset`/`hdr-set` rewrote the parent request's headers,
+  which the subrequest shares, and could crash the worker. Removal now
+  keeps the surviving headers in order, and a subrequest gets its own
+  copy of the header list before a verdict changes it
