@@ -18,7 +18,9 @@ use std::sync::mpsc::{sync_channel, Receiver};
 use common::{encode, gz, header, page, Notify, NOT_UTF8};
 use phrases::{Matcher, RE_WINDOW};
 use watch::Watch;
-use xngin_rs::{AgentHandler, Flow, Request, Value, FL_NOTIFY_ASYNC, FL_NOTIFY_HAS_BODY};
+use xngin_rs::{
+    AgentHandler, Flow, NotifyView, Request, Value, FL_NOTIFY_ASYNC, FL_NOTIFY_HAS_BODY,
+};
 
 const LIST: &str = "SQL syntax error\nTraceback (most recent call last)\nFatal error\n";
 
@@ -401,29 +403,82 @@ fn host_from_req_headers_is_case_insensitive() {
     assert_eq!(event(&rx)["host"], "");
 }
 
-/// cargo test --release --test leak_watch_handler -- --ignored --nocapture
+/// One tap through the sink path, in BODY frames of `frame` bytes.
+fn tap(w: &Watch, view: &NotifyView, body: &[u8], frame: usize) {
+    let mut s = w.body_sink(view).expect("a sink for a response tap");
+    for c in body.chunks(frame) {
+        if s.chunk(c) == Flow::Stop {
+            return;
+        }
+    }
+    s.finish(false);
+}
+
+/// CPU per tap of a 32 KiB response through the whole sink path
+/// (decode, scan, event), on the calling thread, for the default list
+/// kind (`--pm-file`, exact case). No nginx, no socket, no NOTIFY
+/// parsing: the cost a sink adds to its connection's read loop.
+///
+/// cargo test --release --test leak_watch_handler -- --ignored --nocapture --exact cost_per_tap
 #[test]
 #[ignore]
-fn microbench_scan_cost() {
-    let (w, _rx) = watch(1);
+fn cost_per_tap() {
+    use std::time::{Duration, Instant};
+    // a BODY payload of a 16 KiB frame (the SDK's default max frame)
+    const FRAME: usize = 16 * 1024 - 32;
+    const PAGE: usize = 32 * 1024;
     let mut page = Vec::new();
     let mut x: u64 = 1;
-    while page.len() < 32 * 1024 {
+    while page.len() < PAGE {
         x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
         page.extend_from_slice(
             ["lorem ", "ipsum ", "order ", "<b>x</b> ", "price 10.50 "][(x >> 60) as usize % 5]
                 .as_bytes(),
         );
     }
-    for enc in ["", "gzip", "br", "zstd"] {
-        let n = Notify::ce(header(enc));
-        let body = encode(enc, &page);
-        let count = 5000;
-        let t = std::time::Instant::now();
-        for _ in 0..count {
-            sink(&w, &n, &body, 16 * 1024 - 32, false);
+    page.truncate(PAGE);
+    // the phrase 1 KiB in: the first frame hits and stops the tap
+    let mut hit = page.clone();
+    hit.splice(1024..1024 + 11, b"Fatal error".iter().copied());
+    let cases: [(&str, &str, &[u8]); 5] = [
+        ("plain", "", &page),
+        ("gzip", "gzip", &page),
+        ("br", "br", &page),
+        ("zstd", "zstd", &page),
+        ("plain-hit", "", &hit),
+    ];
+    for (name, enc, p) in cases {
+        let (w, rx) = watch_with(Matcher::pm(LIST, false).unwrap(), 1, 64 * 1024);
+        let view = Notify::ce(header(enc)).view();
+        let body = encode(enc, p);
+        let run = |n: u64| {
+            for _ in 0..n {
+                tap(&w, &view, std::hint::black_box(&body), FRAME);
+                while rx.try_recv().is_ok() {}
+            }
+        };
+        run(200);
+        let t = Instant::now();
+        let mut n = 0;
+        while t.elapsed() < Duration::from_millis(1500) {
+            run(64);
+            n += 64;
         }
-        let us = t.elapsed().as_secs_f64() * 1e6 / count as f64;
-        eprintln!("{enc:9} 32 KiB page: {us:.1} us/response");
+        let us = t.elapsed().as_secs_f64() * 1e6 / n as f64;
+        // each tap took the path its case names
+        let c = w.counters();
+        let all = n + 200;
+        let hits = if name.ends_with("-hit") { all } else { 0 };
+        assert_eq!(
+            (c.responses, c.hits, c.events_dropped),
+            (all, hits, 0),
+            "{name}"
+        );
+        assert_eq!(
+            (c.truncated, c.decode_partial, c.decode_error, c.unsupported),
+            (0, 0, 0, 0),
+            "{name}"
+        );
+        println!("{name} {us:.2} µs/tap");
     }
 }
