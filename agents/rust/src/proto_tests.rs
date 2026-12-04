@@ -231,6 +231,14 @@ fn kvl_depth_cap_value() {
     let mut b = Vec::new();
     enc_value(&mut b, &nested_kvl(KVL_DEPTH + 1));
     assert!(too_deep(Reader::new(&b).value()));
+    // a borrowed KVL converts under the same cap
+    let v = Reader::new(&b).value_ref().unwrap();
+    assert!(too_deep(v.to_value()));
+
+    let mut b = Vec::new();
+    enc_value(&mut b, &nested_kvl(KVL_DEPTH));
+    let v = Reader::new(&b).value_ref().unwrap();
+    assert_eq!(v.to_value().unwrap(), nested_kvl(KVL_DEPTH));
 }
 
 #[test]
@@ -260,4 +268,91 @@ fn kvl_depth_cap_fits_small_stack() {
         .spawn(move || parse_notify(&payload).map(|_| ()))
         .unwrap();
     assert!(t.join().unwrap().is_ok());
+}
+
+#[test]
+fn verdict_encoding_matches_the_generic_codec() {
+    use crate::server::Verdict;
+    let mut generic = Vec::new();
+    enc_kv(&mut generic, "action", &Value::Str("allow".into()));
+    assert_eq!(Verdict::allow().marshal(), generic);
+    assert_eq!(ALLOW_PAYLOAD, &generic[..]);
+
+    for sid in [1u64, 127, 128, 300_001] {
+        let want = {
+            // reference two-pass marshal
+            let mut body = vec![FT_VERDICT];
+            body.extend_from_slice(&FL_FIN.to_be_bytes());
+            enc_varint(&mut body, sid);
+            enc_varint(&mut body, 0);
+            body.extend_from_slice(&generic);
+            let mut out = Vec::new();
+            enc_varint(&mut out, body.len() as u64);
+            out.extend_from_slice(&body);
+            out
+        };
+        let mut out = vec![0xee];
+        push_allow_verdict(&mut out, sid);
+        assert_eq!(&out[1..], &want[..], "sid {sid}");
+        let mut out = vec![0xee];
+        encode_frame_into(&mut out, FT_VERDICT, FL_FIN, sid, 0, &generic);
+        assert_eq!(&out[1..], &want[..], "sid {sid}");
+        assert_eq!(
+            Frame::new(FT_VERDICT, FL_FIN, sid, 0, generic.clone()).marshal(),
+            want
+        );
+    }
+    let d = Verdict::deny(403, "x").marshal();
+    assert_eq!(
+        Reader::new(&d).kv_list().unwrap()[0].1,
+        Value::Str("deny".into())
+    );
+}
+
+// A NOTIFY that is all nested KVLs, decoded on a thread with a
+// tokio-worker-sized stack: neither the owned decoder nor the
+// validation of a tap's NotifyView may overflow it. In release the
+// payload fills a default-size frame; a debug build spends more stack
+// per level, so it checks a shallower nesting. Either way it is past
+// MAX_KVL_DEPTH, so the owned decoder refuses it.
+#[test]
+fn notify_nested_kvl_fits_worker_stack() {
+    let fits = |p: &[u8]| {
+        let f = Frame::new(FT_NOTIFY, 0, 1, 1, p.to_vec()).marshal();
+        matches!(next_frame(&f, DEFAULT_MAX_FRAME), Ok(Some(_)))
+    };
+    let max_depth = if cfg!(debug_assertions) {
+        512
+    } else {
+        usize::MAX
+    };
+    let mut body: Vec<u8> = Vec::new();
+    let mut depth = 0;
+    while depth < max_depth {
+        let mut next = vec![0, 0x0b];
+        enc_varint(&mut next, body.len() as u64);
+        next.extend_from_slice(&body);
+        let mut payload = vec![1, b'n'];
+        payload.extend_from_slice(&next);
+        if !fits(&payload) {
+            break;
+        }
+        body = next;
+        depth += 1;
+    }
+    let mut payload = vec![1, b'n'];
+    payload.extend_from_slice(&body);
+    assert!(fits(&payload));
+    let r = std::thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(move || {
+            // the borrowed view a tap's sink is offered validates it too
+            let view = crate::sink::NotifyView::parse(&payload, 0).map(|v| v.fields().count());
+            (parse_notify(&payload).map(|(m, kv)| (m, kv.len())), view)
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert!(too_deep(r.0));
+    assert_eq!(r.1.unwrap(), 1);
 }

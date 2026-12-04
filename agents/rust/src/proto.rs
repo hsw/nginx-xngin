@@ -9,6 +9,8 @@ pub const DEFAULT_MAX_FRAME: u32 = 16384;
 /// Deepest KVL nesting a decoder accepts (SPEC.md §3.2); a payload's
 /// KVL value is level 1. Bounds the decoder's recursion.
 pub const MAX_KVL_DEPTH: usize = 32;
+/// The NOTIFY message name of a response (SPEC.md §4.5).
+pub(crate) const MSG_HTTP_RESPONSE: &str = "http-response";
 
 // frame types
 pub const FT_ENGINE_HELLO: u8 = 0x01;
@@ -60,6 +62,97 @@ pub enum Value {
     Bin(Vec<u8>),
     Kvl(Vec<(String, Value)>),
     StrList(Vec<String>),
+}
+
+/// Borrowed value: scalars decoded, byte-ish values as slices into the
+/// decoded buffer (no allocation), from [`Reader::value_ref`].
+/// [`to_value`](Self::to_value) converts to an owned [`Value`].
+///
+/// A KVL or STRLIST is kept as its encoded bytes; there is no borrowed
+/// walker over them. Decode one with [`to_value`](Self::to_value), or
+/// look up a KVL field of a NOTIFY with
+/// [`NotifyView::kvl_values`](crate::NotifyView::kvl_values).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ValueRef<'a> {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Uint(u64),
+    Ipv4(Ipv4Addr),
+    Ipv6(Ipv6Addr),
+    /// raw wire bytes (not necessarily UTF-8)
+    Str(&'a [u8]),
+    Bin(&'a [u8]),
+    /// the encoded KV list body
+    Kvl(&'a [u8]),
+    /// the encoded list: count varint, then length-prefixed items
+    StrList(&'a [u8]),
+}
+
+impl<'a> ValueRef<'a> {
+    /// STR or BIN bytes
+    pub fn as_bytes(&self) -> Option<&'a [u8]> {
+        match *self {
+            ValueRef::Str(b) | ValueRef::Bin(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    /// STR as `&str` when it is valid UTF-8
+    pub fn as_str(&self) -> Option<&'a str> {
+        match *self {
+            ValueRef::Str(b) => std::str::from_utf8(b).ok(),
+            _ => None,
+        }
+    }
+
+    /// UINT, or an INT that is not negative
+    pub fn as_u64(&self) -> Option<u64> {
+        match *self {
+            ValueRef::Uint(u) => Some(u),
+            ValueRef::Int(i) if i >= 0 => Some(i as u64),
+            _ => None,
+        }
+    }
+
+    /// INT, or a UINT that fits in `i64`
+    pub fn as_i64(&self) -> Option<i64> {
+        match *self {
+            ValueRef::Int(i) => Some(i),
+            ValueRef::Uint(u) => i64::try_from(u).ok(),
+            _ => None,
+        }
+    }
+
+    /// Owned copy, exactly what [`Reader::value`] returns: a STR,
+    /// STRLIST item or KVL key that is not UTF-8 is decoded lossily
+    /// (U+FFFD); a KVL with a malformed entry, or nested past
+    /// [`MAX_KVL_DEPTH`] levels (this one counted as level 1), fails.
+    pub fn to_value(&self) -> Result<Value, ProtoError> {
+        Ok(match *self {
+            ValueRef::Null => Value::Null,
+            ValueRef::Bool(b) => Value::Bool(b),
+            ValueRef::Int(i) => Value::Int(i),
+            ValueRef::Uint(u) => Value::Uint(u),
+            ValueRef::Ipv4(a) => Value::Ipv4(a),
+            ValueRef::Ipv6(a) => Value::Ipv6(a),
+            ValueRef::Str(b) => Value::Str(lossy(b)),
+            ValueRef::Bin(b) => Value::Bin(b.to_vec()),
+            // its entries sit inside this KVL: one level of the cap
+            ValueRef::Kvl(b) => Value::Kvl(Reader::new(b).kv_list_in(1)?),
+            ValueRef::StrList(b) => {
+                let mut r = Reader::new(b);
+                let n = r.varint()?;
+                // every element needs at least one byte (its length)
+                let remaining = (b.len() - r.pos) as u64;
+                let mut out = Vec::with_capacity(n.min(remaining) as usize);
+                for _ in 0..n {
+                    out.push(lossy(r.take_len()?));
+                }
+                Value::StrList(out)
+            }
+        })
+    }
 }
 
 // ---------- varint ----------
@@ -195,63 +288,70 @@ impl<'a> Reader<'a> {
         Ok(s)
     }
 
+    /// A varint length, then that many bytes.
+    pub(crate) fn take_len(&mut self) -> Result<&'a [u8], ProtoError> {
+        let n = self.varint()?;
+        let n = usize::try_from(n).map_err(|_| ProtoError("truncated"))?;
+        self.take(n)
+    }
+
+    /// Decode one typed value without allocating: scalars decoded,
+    /// byte-ish values as slices of the buffer. The one XNAP type-tag
+    /// decoder: [`value`](Self::value) is built on it. A STRLIST is
+    /// walked to find its end; a KVL body is taken as is, unparsed.
+    pub fn value_ref(&mut self) -> Result<ValueRef<'a>, ProtoError> {
+        let t = self.take(1)?[0];
+        Ok(match t {
+            0x00 => ValueRef::Null,
+            0x01 => ValueRef::Bool(true),
+            0x02 => ValueRef::Bool(false),
+            0x03 | 0x04 => ValueRef::Int(self.svarint()?),
+            0x05 | 0x06 => ValueRef::Uint(self.varint()?),
+            0x07 => {
+                let b = self.take(4)?;
+                ValueRef::Ipv4(Ipv4Addr::new(b[0], b[1], b[2], b[3]))
+            }
+            0x08 => {
+                let mut o = [0u8; 16];
+                o.copy_from_slice(self.take(16)?);
+                ValueRef::Ipv6(Ipv6Addr::from(o))
+            }
+            0x09 => ValueRef::Str(self.take_len()?),
+            0x0a => ValueRef::Bin(self.take_len()?),
+            0x0b => ValueRef::Kvl(self.take_len()?),
+            0x0c => {
+                let start = self.pos;
+                let n = self.varint()?;
+                for _ in 0..n {
+                    self.take_len()?;
+                }
+                ValueRef::StrList(&self.buf[start..self.pos])
+            }
+            _ => return Err(ProtoError("bad value type")),
+        })
+    }
+
     pub fn value(&mut self) -> Result<Value, ProtoError> {
         self.value_in(0)
     }
 
     /// Decode a value that sits inside `depth` enclosing KVLs.
     fn value_in(&mut self, depth: usize) -> Result<Value, ProtoError> {
-        let t = *self.take(1)?.first().unwrap();
-        match t {
-            0x00 => Ok(Value::Null),
-            0x01 => Ok(Value::Bool(true)),
-            0x02 => Ok(Value::Bool(false)),
-            0x03 | 0x04 => Ok(Value::Int(self.svarint()?)),
-            0x05 | 0x06 => Ok(Value::Uint(self.varint()?)),
-            0x07 => {
-                let b = self.take(4)?;
-                Ok(Value::Ipv4(Ipv4Addr::new(b[0], b[1], b[2], b[3])))
-            }
-            0x08 => {
-                let b = self.take(16)?;
-                let mut o = [0u8; 16];
-                o.copy_from_slice(b);
-                Ok(Value::Ipv6(Ipv6Addr::from(o)))
-            }
-            0x09 => {
-                let n = self.varint()? as usize;
-                Ok(Value::Str(lossy(self.take(n)?)))
-            }
-            0x0a => {
-                let n = self.varint()? as usize;
-                Ok(Value::Bin(self.take(n)?.to_vec()))
-            }
-            0x0b => {
+        match self.value_ref()? {
+            // decode the KVL body here, not through to_value(): each
+            // nesting level then costs only value_in() and kv_in() frames
+            ValueRef::Kvl(b) => {
                 if depth >= MAX_KVL_DEPTH {
                     return Err(ProtoError("kvl nested too deep"));
                 }
-                let n = self.varint()? as usize;
-                let sub = self.take(n)?;
-                let mut r = Reader::new(sub);
+                let mut r = Reader::new(b);
                 let mut out = Vec::new();
                 while !r.eof() {
-                    let (k, v) = r.kv_in(depth + 1)?;
-                    out.push((k, v));
+                    out.push(r.kv_in(depth + 1)?);
                 }
                 Ok(Value::Kvl(out))
             }
-            0x0c => {
-                let n = self.varint()?;
-                // every element needs at least one byte (its length varint)
-                let remaining = (self.buf.len() - self.pos) as u64;
-                let mut out = Vec::with_capacity(n.min(remaining) as usize);
-                for _ in 0..n {
-                    let ln = self.varint()? as usize;
-                    out.push(lossy(self.take(ln)?));
-                }
-                Ok(Value::StrList(out))
-            }
-            _ => Err(ProtoError("bad value type")),
+            v => v.to_value(),
         }
     }
 
@@ -261,17 +361,21 @@ impl<'a> Reader<'a> {
     }
 
     fn kv_in(&mut self, depth: usize) -> Result<(String, Value), ProtoError> {
-        let n = self.varint()? as usize;
         // a header name inside a KVL is wire bytes too
-        let name = lossy(self.take(n)?);
+        let name = lossy(self.take_len()?);
         let v = self.value_in(depth)?;
         Ok((name, v))
     }
 
     pub fn kv_list(&mut self) -> Result<Vec<(String, Value)>, ProtoError> {
+        self.kv_list_in(0)
+    }
+
+    /// The KVs up to the end, each value inside `depth` enclosing KVLs.
+    fn kv_list_in(&mut self, depth: usize) -> Result<Vec<(String, Value)>, ProtoError> {
         let mut out = Vec::new();
         while !self.eof() {
-            out.push(self.kv()?);
+            out.push(self.kv_in(depth)?);
         }
         Ok(out)
     }
@@ -294,15 +398,15 @@ impl Frame {
     }
 
     pub fn marshal(&self) -> Vec<u8> {
-        let mut body = Vec::with_capacity(self.payload.len() + 16);
-        body.push(self.typ);
-        body.extend_from_slice(&self.flags.to_be_bytes());
-        enc_varint(&mut body, self.sid);
-        enc_varint(&mut body, self.fid);
-        body.extend_from_slice(&self.payload);
-        let mut out = Vec::with_capacity(body.len() + 10);
-        enc_varint(&mut out, body.len() as u64);
-        out.extend_from_slice(&body);
+        let mut out = Vec::new();
+        encode_frame_into(
+            &mut out,
+            self.typ,
+            self.flags,
+            self.sid,
+            self.fid,
+            &self.payload,
+        );
         out
     }
 
@@ -314,6 +418,47 @@ impl Frame {
     pub fn kvs(&self) -> Result<Vec<(String, Value)>, ProtoError> {
         Reader::new(&self.payload).kv_list()
     }
+}
+
+fn varint_len(mut v: u64) -> usize {
+    let mut n = 1;
+    while v >= 0x80 {
+        v >>= 7;
+        n += 1;
+    }
+    n
+}
+
+/// Bytes of the longest varint (a `u64`).
+const MAX_VARINT_LEN: usize = 10;
+
+/// Append one marshaled frame to `out` in a single pass (the frame
+/// length is computed up front instead of encoding into a temp body).
+pub(crate) fn encode_frame_into(
+    out: &mut Vec<u8>,
+    typ: u8,
+    flags: u32,
+    sid: u64,
+    fid: u64,
+    payload: &[u8],
+) {
+    let flen = 1 + 4 + varint_len(sid) + varint_len(fid) + payload.len();
+    // the length varint, then the frame
+    out.reserve(MAX_VARINT_LEN + flen);
+    enc_varint(out, flen as u64);
+    out.push(typ);
+    out.extend_from_slice(&flags.to_be_bytes());
+    enc_varint(out, sid);
+    enc_varint(out, fid);
+    out.extend_from_slice(payload);
+}
+
+/// The payload of a plain `allow` verdict: `action = "allow"`.
+pub(crate) const ALLOW_PAYLOAD: &[u8] = b"\x06action\x09\x05allow";
+
+/// Append a FIN VERDICT{action=allow} frame for `sid` to `out`.
+pub(crate) fn push_allow_verdict(out: &mut Vec<u8>, sid: u64) {
+    encode_frame_into(out, FT_VERDICT, FL_FIN, sid, 0, ALLOW_PAYLOAD);
 }
 
 /// Peek a varint without consuming: Ok(Some((value, nbytes))) when complete,
@@ -390,9 +535,7 @@ pub(crate) fn parse_notify(payload: &[u8])
     -> Result<(String, Vec<(String, Value)>), ProtoError>
 {
     let mut r = Reader::new(payload);
-    let n = r.varint()? as usize;
-    let msg = String::from_utf8(r.take(n)?.to_vec())
-        .map_err(|_| ProtoError("utf8"))?;
+    let msg = String::from_utf8(r.take_len()?.to_vec()).map_err(|_| ProtoError("utf8"))?;
     Ok((msg, r.kv_list()?))
 }
 
