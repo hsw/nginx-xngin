@@ -225,6 +225,11 @@
   instead of only under eviction pressure
 
 ### Fixed
+- `xngin_body_uninspectable deny` now also applies to requests served
+  from the verdict cache: a body past `xngin_body_max` gets the 413,
+  declared up front or chunked mid-upload, instead of being proxied
+  uninspected under a cached allow. A declared over-cap body on a
+  cached deny gets the 413 too, rather than the cached status
 - A subrequest (e.g. `mirror`) into an `xngin_response on` location
   no longer strips `Range`: it removed it from the header list the
   subrequest shares with the main request
