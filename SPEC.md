@@ -88,6 +88,11 @@ Every value in a KV payload is: `type: u8` then the encoding below.
 UINT32 and UINT64 share one encoding; the engine and the SDKs accept either
 tag for an unsigned field.
 
+A STR or KV name that carries request or response data (e.g. header names
+and values, `host`, `uri`, `vars`) is passed as the engine received it and may
+not be valid UTF-8. Agents MUST NOT reject the frame for it; an SDK MAY decode
+such bytes lossily (U+FFFD).
+
 ## 3. Frame layout
 
 ```

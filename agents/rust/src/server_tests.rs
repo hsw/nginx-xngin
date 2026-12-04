@@ -126,6 +126,43 @@ async fn slow_handler_does_not_stall_others() {
     read_through(&mut c, FT_VERDICT, 1).await;
 }
 
+struct EchoHeader;
+
+#[async_trait]
+impl AgentHandler for EchoHeader {
+    async fn handle(&self, req: &Request) -> Verdict {
+        let mut v = Verdict::allow();
+        v.reason = req.header("x-name").map(str::to_string);
+        v
+    }
+}
+
+/// A header value that is not valid UTF-8 must not cost the request
+/// its inspection: the NOTIFY reaches the handler, decoded lossily.
+#[tokio::test]
+async fn non_utf8_header_value_reaches_handler() {
+    let mut c = spawn_conn(EchoHeader);
+    handshake(&mut c).await;
+
+    let mut p = notify_payload(
+        "http-request",
+        &[(
+            "headers",
+            Value::Kvl(vec![("x-name".into(), Value::Str("cafX".into()))]),
+        )],
+    );
+    let at = p.windows(4).position(|w| w == b"cafX").unwrap();
+    p[at + 3] = 0xe9; // Latin-1 'é', invalid UTF-8 on its own
+    send(&mut c, &Frame::new(FT_NOTIFY, 0, 1, 0, p)).await;
+
+    let f = read_through(&mut c, FT_VERDICT, 1).await.pop().unwrap();
+    let kvs = f.kvs().unwrap();
+    assert_eq!(
+        kvs.iter().find(|(k, _)| k == "reason"),
+        Some(&("reason".to_string(), Value::Str("caf\u{FFFD}".into())))
+    );
+}
+
 struct Early;
 
 #[async_trait]
