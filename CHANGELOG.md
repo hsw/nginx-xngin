@@ -293,7 +293,11 @@
   open after the upstream finished and a pipelined or keep-alive
   request on it was never answered. The module now ends the upstream
   before it answers in its place (as `proxy_intercept_errors` does),
-  and the extra ref is gone
+  and the extra ref is gone. A deny with 408, 444 or 499, or one whose
+  page write failed, only queued nginx's terminate handler, and
+  nothing ran it until the client sent more: the connection (or h2
+  stream) stayed open and the request went unlogged. It now closes at
+  once
 - A ban that a full ban store had no room for was lost without a
   trace. It is now counted in `xngin_status` (`control_dropped`, per
   group) and logged at `warn` at most once a second

@@ -747,6 +747,7 @@ static void
 ngx_http_xngin_resp_finalize(ngx_http_xngin_ctx_t *ctx, ngx_int_t rc)
 {
     ngx_http_request_t  *r = ctx->r;
+    ngx_connection_t    *c = r->connection;
     ngx_uint_t           held = ctx->resp_counted;
 
     ctx->resp_counted = 0;
@@ -770,6 +771,11 @@ ngx_http_xngin_resp_finalize(ngx_http_xngin_ctx_t *ctx, ngx_int_t rc)
     }
 
     ngx_http_finalize_request(r, rc);
+
+    /* a terminate-bound finalize (408/444/499, NGX_ERROR, c->error set
+       by the page write) only queues terminate_handler on
+       posted_requests; nothing on this foreign event runs it */
+    ngx_http_run_posted_requests(c);
 }
 
 
