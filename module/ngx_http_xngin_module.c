@@ -89,6 +89,13 @@ static ngx_int_t ngx_http_xngin_var_agent(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, uintptr_t data);
 
 
+static char *ngx_http_xngin_timeout_check(ngx_conf_t *cf, void *post,
+    void *data);
+static ngx_int_t ngx_http_xngin_check_conns(ngx_conf_t *cf);
+
+static ngx_conf_post_t  ngx_http_xngin_timeout_post =
+    { ngx_http_xngin_timeout_check };
+
 static ngx_conf_enum_t  ngx_http_xngin_response_modes[] = {
     { ngx_string("off"),   XNAP_RESP_OFF },
     { ngx_string("on"),    XNAP_RESP_ON },
@@ -153,7 +160,7 @@ static ngx_command_t ngx_http_xngin_commands[] = {
       ngx_conf_set_msec_slot,
       NGX_HTTP_LOC_CONF_OFFSET,
       offsetof(ngx_http_xngin_loc_conf_t, timeout),
-      NULL },
+      &ngx_http_xngin_timeout_post },
 
     { ngx_string("xngin_fail"),
       NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_TAKE1,
@@ -868,7 +875,9 @@ ngx_http_xngin_agent_conf(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
             if (ngx_strncmp(value[i].data, "weight=", 7) == 0) {
                 a->weight = ngx_atoi(value[i].data + 7,
                                      value[i].len - 7);
-                if (a->weight == (ngx_uint_t) NGX_ERROR || a->weight == 0) {
+                if (a->weight == (ngx_uint_t) NGX_ERROR || a->weight == 0
+                    || a->weight > XNAP_MAX_WEIGHT)
+                {
                     return "invalid weight";
                 }
             } else if (ngx_strncmp(value[i].data, "max_streams=", 12) == 0) {
@@ -1340,7 +1349,9 @@ ngx_http_xngin_group_set(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
             value[i].data += 8;
             value[i].len -= 8;
             msec = ngx_parse_time(&value[i], 0);
-            if (msec == (ngx_msec_t) NGX_ERROR) {
+            if (msec == (ngx_msec_t) NGX_ERROR || msec == 0
+                || msec > XNAP_MAX_TIMEOUT)
+            {
                 return "invalid step timeout";
             }
             st->timeout = msec;
@@ -1650,6 +1661,10 @@ ngx_http_xngin_init(ngx_conf_t *cf)
         }
     }
 
+    if (ngx_http_xngin_check_conns(cf) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
     /* a tap restores the variables it evaluated (tap_start), except
        $request_id: generated once, it must stay the id the NOTIFY
        carries */
@@ -1667,6 +1682,74 @@ ngx_http_xngin_init(ngx_conf_t *cf)
     }
 
     return NGX_OK;
+}
+
+
+/* every worker dials keepalive x weight conns per agent at start, each
+   one an nginx connection slot: a set that does not fit
+   worker_connections leaves no room for clients, or ends the worker */
+static ngx_int_t
+ngx_http_xngin_check_conns(ngx_conf_t *cf)
+{
+    ngx_uint_t                   i, j, n;
+    ngx_event_conf_t            *ecf;
+    ngx_http_xngin_agent_t      *a;
+    ngx_http_xngin_group_t      *g;
+    ngx_http_xngin_main_conf_t  *mmcf;
+
+    mmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_xngin_module);
+    if (mmcf == NULL || mmcf->groups == NULL) {
+        return NGX_OK;
+    }
+
+    if (cf->cycle->conf_ctx[ngx_events_module.index] == NULL) {
+        /* events{} after http{}: worker_connections is not parsed yet,
+           and no later hook can fail the load without ending the master
+           on reload (init_module failure is fatal) */
+        ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
+                           "xngin: \"events\" follows \"http\", agent "
+                           "connections are not checked against "
+                           "worker_connections");
+        return NGX_OK;
+    }
+
+    ecf = ngx_event_get_conf(cf->cycle->conf_ctx, ngx_event_core_module);
+    if (ecf == NULL || ecf->connections == NGX_CONF_UNSET_UINT) {
+        return NGX_OK;
+    }
+
+    n = 0;
+    g = mmcf->groups->elts;
+    for (i = 0; i < mmcf->groups->nelts; i++) {
+        a = g[i].agents.elts;
+        for (j = 0; j < g[i].agents.nelts; j++) {
+            n += g[i].keepalive * a[j].weight;
+        }
+    }
+
+    if (n >= ecf->connections) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "xngin: agent groups open %ui connections per "
+                           "worker (keepalive x weight per server), "
+                           "worker_connections is %ui",
+                           n, ecf->connections);
+        return NGX_ERROR;
+    }
+
+    return NGX_OK;
+}
+
+
+static char *
+ngx_http_xngin_timeout_check(ngx_conf_t *cf, void *post, void *data)
+{
+    ngx_msec_t  *ms = data;
+
+    if (*ms == 0 || *ms > XNAP_MAX_TIMEOUT) {
+        return "must be between 1ms and 10m";
+    }
+
+    return NGX_CONF_OK;
 }
 
 
