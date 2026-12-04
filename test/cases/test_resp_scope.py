@@ -5,13 +5,11 @@ as without taps; a tap does not depend on xngin_enable."""
 
 import socket
 import ssl
-import subprocess
 import time
 
 import pytest
 
 from resp_tap_util import Backend, raw_get, res_streams, wait_stats
-from stacklib import NGINX_BIN
 
 ALLOW = {"default": {"action": "allow"}, "rules": []}
 BODY = b"0123456789" * 10
@@ -87,12 +85,6 @@ def test_hold_range_kept_for_subrequests(stack):
         be.close()
 
 
-def _nginx_t(s):
-    p = subprocess.run([NGINX_BIN, "-t", "-c", s.conf, "-p", s.root],
-                       capture_output=True, text=True)
-    return p.returncode, p.stderr
-
-
 @pytest.mark.parametrize("loc", [
     "xngin_enable off; xngin_group nope; xngin_response on;",
     "xngin_response on; xngin_response_group nope;"])
@@ -101,7 +93,7 @@ def test_hold_without_enable_resolves_no_group(stack, loc):
     names are not looked up, as with xngin_response off"""
     s = stack(agents_rules=[ALLOW],
               loc_blocks=f"location /r/ {{ {loc} return 204; }}\n")
-    rc, err = _nginx_t(s)
+    rc, err = s.nginx_t()
     assert rc == 0, err
 
 

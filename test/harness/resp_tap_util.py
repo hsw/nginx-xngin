@@ -3,14 +3,9 @@ backend (Content-Length, chunked or close-delimited bodies, optional
 mid-body stall/close), stub-stats polling and the /status group view."""
 
 import json
-import os
 import socket
 import threading
 import time
-
-# nginx error_log level for these stacks; XNGIN_TEST_LOGLEVEL=debug
-# when chasing a failure (some tests assert on warn-level messages)
-LOGLEVEL = os.environ.get("XNGIN_TEST_LOGLEVEL", "warn")
 
 
 class Backend:
@@ -197,4 +192,3 @@ def group_stat(s, name="waf"):
     st, _, body = s.request("/status")
     assert st == 200
     return next(g for g in json.loads(body)["groups"] if g["name"] == name)
-

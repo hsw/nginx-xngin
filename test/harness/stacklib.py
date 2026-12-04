@@ -579,6 +579,12 @@ class Stack:
         with open(os.path.join(self.root, "logs", "error.log")) as f:
             return f.read()
 
+    def nginx_t(self):
+        """(returncode, stderr) of `nginx -t` on this stack's config"""
+        p = subprocess.run([NGINX_BIN, "-t", "-c", self.conf, "-p", self.root],
+                           capture_output=True, text=True)
+        return p.returncode, p.stderr
+
     def stop(self):
         master = None
         try:

@@ -168,7 +168,6 @@ class Reader:
         self.need(1)
         t = self.data[self.pos]
         self.pos += 1
-        self.vt = t
         if t == VT_NULL:
             return None
         if t == VT_TRUE:
@@ -262,11 +261,14 @@ class Frame:
         r.need(n)
         r.pos += n
         out = {}
-        while True:
-            kv = r.kv()
-            if kv is None:
-                return out
-            out[kv[0]] = r.vt
+        while r.pos < r.end:
+            n = r.varint()
+            r.need(n + 1)
+            name = r.data[r.pos:r.pos + n].decode()
+            r.pos += n
+            out[name] = r.data[r.pos]   # the value's type tag
+            r.val()
+        return out
 
 
 def feed(buf: bytes, max_frame=None):

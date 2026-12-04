@@ -7,16 +7,15 @@ import hashlib
 import http.client
 import os
 import socket
-import subprocess
 import threading
 import time
 
 import pytest
 
-from resp_tap_util import (LOGLEVEL, Backend, group_stat, raw_get,
-                         res_streams, wait_stats)
 from resp_path_util import http_resp, raw_backend, raw_exchange  # noqa
-from stacklib import HAVE_SLICE, NGINX_BIN, free_port
+from resp_tap_util import (Backend, group_stat, raw_get, res_streams,
+                           wait_stats)
+from stacklib import HAVE_SLICE, free_port
 
 ALLOW = {"default": {"action": "allow"}, "rules": []}
 
@@ -64,23 +63,17 @@ def test_hold_notify_static_file_content_type(stack, tmp_path):
 
 # ---- config ---------------------------------------------------------
 
-def _nginx_t(s):
-    p = subprocess.run([NGINX_BIN, "-t", "-c", s.conf, "-p", s.root],
-                       capture_output=True, text=True)
-    return p.returncode, p.stderr
-
-
 def test_response_directive_values(stack):
     s = stack(agents_rules=[ALLOW], loc_blocks=(
         "location /a/ { xngin_group waf; xngin_response async; "
         "xngin_response_types text/html application/json; return 200; }\n"
         "location /b/ { xngin_enable on; xngin_group waf; "
         "xngin_response_types *; xngin_response on; return 200; }\n"))
-    rc, err = _nginx_t(s)
+    rc, err = s.nginx_t()
     assert rc == 0, err
     s2 = stack(agents_rules=[ALLOW], sub="bad", loc_blocks=(
         "location /a/ { xngin_group waf; xngin_response maybe; }\n"))
-    rc, err = _nginx_t(s2)
+    rc, err = s2.nginx_t()
     assert rc != 0 and "invalid value \"maybe\"" in err
 
 
@@ -97,7 +90,7 @@ def test_response_needs_a_group(stack):
         s = stack(agents_rules=[ALLOW], sub="nogrp-" + mode, loc_blocks=(
             "location /a/ { xngin_enable on; "
             f"xngin_response {mode}; return 200 ok; }}\n"))
-        rc, err = _nginx_t(s)
+        rc, err = s.nginx_t()
         assert rc == 0, (mode, err)
         assert "[warn]" in err and NO_GROUP in err, (mode, err)
         s.start()
@@ -109,7 +102,7 @@ def test_response_needs_a_group(stack):
     s2 = stack(agents_rules=[ALLOW], sub="badrg", loc_blocks=(
         "location /a/ { xngin_response async; "
         "xngin_response_group nope; return 200; }\n"))
-    rc, err = _nginx_t(s2)
+    rc, err = s2.nginx_t()
     assert rc != 0 and "unknown agent group \"nope\"" in err, err
 
 
@@ -119,7 +112,7 @@ def test_response_server_level_no_warning(stack):
     s = stack(agents_rules=[ALLOW], srv_extra="xngin_response async;",
               loc_blocks="location /a/ { xngin_response_group waf; "
                          "return 200; }\n")
-    rc, err = _nginx_t(s)
+    rc, err = s.nginx_t()
     assert rc == 0 and NO_EFFECT not in err, err
 
 
@@ -158,7 +151,7 @@ def test_hold_mode_needs_request_inspection(stack):
                       "xngin_response on;")):
         s = stack(agents_rules=[ALLOW], sub=sub, loc_blocks=(
             f"location /a/ {{ {loc} return 200; }}\n"))
-        rc, err = _nginx_t(s)
+        rc, err = s.nginx_t()
         assert rc == 0, (sub, err)
         assert ("[warn]" in err and "\"xngin_response on\" " + NO_EFFECT
                 in err), (sub, err)
@@ -170,7 +163,7 @@ def test_hold_mode_needs_request_inspection(stack):
         "return 200; }\n"
         "location /b/ { xngin_response async; xngin_response_group waf; "
         "return 200; }\n"))
-    rc, err = _nginx_t(s)
+    rc, err = s.nginx_t()
     assert rc == 0 and NO_EFFECT not in err, err
 
 
@@ -194,7 +187,7 @@ def test_hold_mode_set_in_parent_location(stack):
             "xngin_timeout 2s; "
             f"proxy_pass http://127.0.0.1:{be.port}; }} }}\n"
             "location = /status { xngin_status; }\n"))
-        rc, err = _nginx_t(s)
+        rc, err = s.nginx_t()
         assert rc == 0 and NO_EFFECT in err, err
         s.start()
         st, _, body, _ = raw_get(s.listen_port, "/n/p")
@@ -244,7 +237,7 @@ def test_hold_mode_response_group_without_xngin_group(stack):
             "location /h/ { xngin_enable on; xngin_response on; "
             "xngin_response_group waf; xngin_timeout 2s; "
             f"proxy_pass http://127.0.0.1:{be.port}; }}\n"))
-        rc, err = _nginx_t(s)
+        rc, err = s.nginx_t()
         assert rc == 0 and NO_EFFECT not in err, err
         s.start()
         st, _, body, _ = raw_get(s.listen_port, "/h/p")
@@ -531,7 +524,7 @@ def test_tap_never_waits_for_agent(stack):
         st, _, body, el = raw_get(s.listen_port, "/t/slow")
         assert st == 200 and body == HTML * 100
         assert el < 1.5, el             # the agent answers after 2 s
-        stats, rs = _one(s, "/t/slow")
+        _, rs = _one(s, "/t/slow")
         assert rs and rs[0]["last"] and rs[0]["len"] == len(HTML) * 100
         time.sleep(2.2)
         assert s.agents[0].stats()["aborts"] == 0
@@ -591,8 +584,7 @@ def test_tap_body_over_proxy_buffers_temp_file(stack, sendfile):
                  extra="proxy_buffers 4 4k; proxy_buffer_size 4k; "
                        "proxy_max_temp_file_size 10m; "
                        f"proxy_temp_file_write_size 8k; sendfile {sendfile};"
-                       " xngin_res_body_max 16m;",
-                 loglevel=LOGLEVEL)
+                       " xngin_res_body_max 16m;")
     try:
         c = _slow_client(s.listen_port, "/t/tf")
         time.sleep(1.0)            # let nginx spill to the temp file
@@ -649,7 +641,7 @@ def test_tap_compressed_upstream_raw(stack):
         "Content-Type": "text/html", "Content-Encoding": "gzip"},
         "body": gz}})
     try:
-        st, h, body, _ = raw_get(s.listen_port, "/t/gz")
+        st, _, body, _ = raw_get(s.listen_port, "/t/gz")
         assert st == 200 and body == gz
         _, rs = _one(s, "/t/gz")
         r = rs[0]
@@ -2262,7 +2254,7 @@ def test_tap_status_set_below_the_tap(stack, tmp_path, ep):
                              headers={"Range": "bytes=500-600"})
     assert st == 416
     assert (body == b"CUSTOM416") if ep else (b"416" in body)
-    _, rs = _one(s, "/f.html")
+    _one(s, "/f.html")
     (r,) = res_streams(s.agents[0])
     assert r["status"] == 416 and r["last"] and not r["aborted"], r
     assert r["len"] == len(body), r
@@ -2433,7 +2425,6 @@ def test_tap_only_group_uses_every_stream(stack, ms, hold):
         assert s.request("/")[0] == 200     # request inspection: waf
     finally:
         be.close()
-
 
 
 @pytest.mark.parametrize("group", ["taps", "shared"])
