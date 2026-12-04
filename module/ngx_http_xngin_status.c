@@ -22,7 +22,8 @@ ngx_http_xngin_status_bound(ngx_http_xngin_main_conf_t *mmcf)
 
     g = mmcf->groups->elts;
     for (i = 0; i < mmcf->groups->nelts; i++) {
-        n += g[i].name.len + 64 + 5 * (16 + NGX_INT_T_LEN);
+        /* 6 counters, each a key of at most 16 chars + a number */
+        n += g[i].name.len + 64 + 6 * (16 + NGX_INT_T_LEN);
         a = g[i].agents.elts;
         for (j = 0; j < g[i].agents.nelts; j++) {
             n += a[j].url_text.len + 96;
