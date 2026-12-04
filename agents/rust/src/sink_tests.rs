@@ -145,7 +145,7 @@ fn view_owned_values_match_the_owned_codec() {
 fn view_keeps_non_utf8_str_as_bytes() {
     // STR "s" = 61 ff (not UTF-8); STRLIST "l" = ["b", fe]. The view
     // accepts them (lookups are on bytes); converting to an owned Value
-    // fails exactly like the owned codec does.
+    // decodes them lossily, exactly like the owned codec does.
     let mut p = payload("m", &[("k", Value::Str("v".into()))]);
     p.extend_from_slice(&[1, b's', 0x09, 2, b'a', 0xff]);
     p.extend_from_slice(&[1, b'l', 0x0c, 2, 1, b'b', 1, 0xfe]);
@@ -154,9 +154,33 @@ fn view_keeps_non_utf8_str_as_bytes() {
     assert_eq!(v.get_str("s"), None, "not UTF-8");
     assert_eq!(v.get("s").and_then(|x| x.as_str()), None);
     assert_eq!(v.get_bytes("s"), Some(&b"a\xff"[..]));
-    assert!(v.get("s").unwrap().to_value().is_err());
-    assert!(v.get("l").unwrap().to_value().is_err());
-    assert!(Reader::new(&[0x09, 2, b'a', 0xff]).value().is_err());
+    let s = Value::Str("a\u{FFFD}".into());
+    let l = Value::StrList(vec!["b".into(), "\u{FFFD}".into()]);
+    assert_eq!(v.get("s").unwrap().to_value().unwrap(), s);
+    assert_eq!(v.get("l").unwrap().to_value().unwrap(), l);
+    assert_eq!(Reader::new(&[0x09, 2, b'a', 0xff]).value().unwrap(), s);
+    let (_, kvs) = parse_notify(&p).unwrap();
+    assert_eq!(kvs[1..], [("s".into(), s), ("l".into(), l)]);
+}
+
+#[test]
+fn view_accepts_what_the_owned_codec_accepts() {
+    // a top-level name that is not UTF-8: the owned codec decodes it
+    // lossily, so the view must not refuse the NOTIFY; it keeps the
+    // name as bytes, and the other fields stay readable
+    let mut p = payload("m", &[("k", Value::Str("v".into()))]);
+    p.extend_from_slice(&[2, b'n', 0xff, 0x09, 1, b'x']);
+    let v = NotifyView::parse(&p, 0).unwrap();
+    assert_eq!(v.get_str("k"), Some("v"));
+    let names: Vec<&[u8]> = v.fields().map(|(k, _)| k).collect();
+    assert_eq!(names, [&b"k"[..], &b"n\xff"[..]]);
+    let (_, kvs) = parse_notify(&p).unwrap();
+    assert_eq!(kvs[1], ("n\u{FFFD}".into(), Value::Str("x".into())));
+
+    // the msg name stays strict in both: the engine defines it
+    let mut p = vec![2, b'm', 0xff];
+    p.extend_from_slice(&[1, b'k', 0x00]);
+    assert!(NotifyView::parse(&p, 0).is_err());
     assert!(parse_notify(&p).is_err());
 }
 
@@ -191,17 +215,18 @@ fn view_rejects_malformed_payloads() {
 }
 
 #[test]
-fn to_value_fails_like_the_owned_codec() {
+fn to_value_decodes_like_the_owned_codec() {
     // a KVL whose key is not UTF-8: the view keeps it (lookups are on
-    // bytes), the owned conversion fails exactly like Reader::value
+    // bytes), the owned conversion decodes it lossily like Reader::value
     let mut p = payload("m", &[]);
     p.extend_from_slice(&[1, b'k', 0x0b, 3, 1, 0xff, 0x00]);
     let v = NotifyView::parse(&p, 0).unwrap();
     let k = v.get("k").unwrap();
     assert!(matches!(k, ValueRef::Kvl(_)));
-    assert!(k.to_value().is_err());
-    assert!(Reader::new(&p[3..]).value().is_err());
-    assert!(parse_notify(&p).is_err());
+    let want = Value::Kvl(vec![("\u{FFFD}".into(), Value::Null)]);
+    assert_eq!(k.to_value().unwrap(), want);
+    assert_eq!(Reader::new(&p[4..]).value().unwrap(), want);
+    assert_eq!(parse_notify(&p).unwrap().1, [("k".into(), want)]);
 }
 
 #[test]

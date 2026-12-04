@@ -1,6 +1,7 @@
 //! Server-level tests over tokio duplex streams: handshake, head-of-line
 //! independence, the early-verdict path, body sinks and the tap budget.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -148,6 +149,43 @@ async fn slow_handler_does_not_stall_others() {
 
     gate.notify_waiters();
     read_through(&mut c, FT_VERDICT, 1).await;
+}
+
+struct EchoHeader;
+
+#[async_trait]
+impl AgentHandler for EchoHeader {
+    async fn handle(&self, req: &Request) -> Verdict {
+        let mut v = Verdict::allow();
+        v.reason = req.header("x-name").map(str::to_string);
+        v
+    }
+}
+
+/// A header value that is not valid UTF-8 must not cost the request
+/// its inspection: the NOTIFY reaches the handler, decoded lossily.
+#[tokio::test]
+async fn non_utf8_header_value_reaches_handler() {
+    let mut c = spawn_conn(EchoHeader);
+    handshake(&mut c).await;
+
+    let mut p = notify_payload(
+        "http-request",
+        &[(
+            "headers",
+            Value::Kvl(vec![("x-name".into(), Value::Str("cafX".into()))]),
+        )],
+    );
+    let at = p.windows(4).position(|w| w == b"cafX").unwrap();
+    p[at + 3] = 0xe9; // Latin-1 'é', invalid UTF-8 on its own
+    send(&mut c, &Frame::new(FT_NOTIFY, 0, 1, 0, p)).await;
+
+    let fs = read_through(&mut c, FT_VERDICT, 1).await;
+    let kvs = verdict_for(&fs, 1).kvs().unwrap();
+    assert_eq!(
+        kvs.iter().find(|(k, _)| k == "reason"),
+        Some(&("reason".to_string(), Value::Str("caf\u{FFFD}".into())))
+    );
 }
 
 struct Early;
@@ -660,6 +698,74 @@ async fn non_utf8_str_reaches_sinks() {
     settle(&mut c).await;
     assert_eq!(log.lock().unwrap()[0], Ev::Open("/1".into()));
     assert!(log.lock().unwrap().contains(&Ev::Finish(false)));
+}
+
+/// What [`RawSinker`] saw at `body_sink`: the `x-name` header bytes
+/// and the top-level field names.
+type SinkSeen = Arc<std::sync::Mutex<Option<(Option<Vec<u8>>, Vec<Vec<u8>>)>>>;
+
+/// Opens a sink for every tap, recording what it read from the view;
+/// `handle` answers deny, so a tap that missed `body_sink` shows.
+struct RawSinker {
+    log: Log,
+    seen: SinkSeen,
+}
+
+#[async_trait]
+impl AgentHandler for RawSinker {
+    async fn handle(&self, _req: &Request) -> Verdict {
+        Verdict::deny(403, "handle")
+    }
+
+    fn body_sink(&self, view: &NotifyView) -> Option<Box<dyn BodySink>> {
+        let names = view.fields().map(|(k, _)| k.to_vec()).collect();
+        *self.seen.lock().unwrap() = Some((view.header("x-name").map(<[u8]>::to_vec), names));
+        Some(Rec::new(&self.log, None))
+    }
+}
+
+#[tokio::test]
+async fn non_utf8_header_and_name_reach_sinks() {
+    // a header value and a top-level KV name that are not UTF-8: the
+    // owned decoder takes such a NOTIFY (lossily), so the view does too,
+    // and the sink reads the header's bytes as the engine sent them
+    let log: Log = Default::default();
+    let seen: SinkSeen = Default::default();
+    let mut c = spawn_conn(RawSinker {
+        log: log.clone(),
+        seen: seen.clone(),
+    });
+    handshake(&mut c).await;
+    let mut p = notify_payload(
+        "http-response",
+        &[
+            ("uri", Value::Str("/1".into())),
+            (
+                "headers",
+                Value::Kvl(vec![("x-name".into(), Value::Str("cafX".into()))]),
+            ),
+        ],
+    );
+    let at = p.windows(4).position(|w| w == b"cafX").unwrap();
+    p[at + 3] = 0xe9;
+    raw_str_kv(&mut p, "nX", b"v");
+    let at = p.windows(2).position(|w| w == b"nX").unwrap();
+    p[at + 1] = 0xff;
+    send(&mut c, &Frame::new(FT_NOTIFY, TAP, 1, 0, p)).await;
+    send(&mut c, &body(1, FL_BODY_LAST, 0, b"ab")).await;
+    let fs = settle(&mut c).await;
+    assert_eq!(verdict_sids(&fs), Vec::<u64>::new(), "went to handle");
+    let (header, names) = seen.lock().unwrap().take().expect("no body_sink");
+    assert_eq!(header.as_deref(), Some(&b"caf\xe9"[..]));
+    assert_eq!(
+        String::from_utf8_lossy(header.as_deref().unwrap()),
+        "caf\u{FFFD}"
+    );
+    assert!(names.contains(&b"n\xff".to_vec()), "{names:?}");
+    assert_eq!(
+        *log.lock().unwrap(),
+        [Ev::Chunk(b"ab".to_vec()), Ev::Finish(false), Ev::Drop]
+    );
 }
 
 #[tokio::test]
@@ -1941,4 +2047,71 @@ async fn early_verdict_frees_the_tap_slot_after_the_body_buffer() {
     );
     wait_for("the tap slot freed", || tap_sem.available_permits() == 1).await;
     assert!(!streams.lock().unwrap().contains_key(&1));
+}
+
+struct Waiting {
+    started: tokio::sync::mpsc::UnboundedSender<()>,
+    handled: Arc<AtomicBool>,
+    // dropped with the handler: once the conn and every stream task
+    // holding the handler's Arc are gone
+    _alive: tokio::sync::mpsc::Sender<()>,
+}
+
+#[async_trait]
+impl AgentHandler for Waiting {
+    async fn handle(&self, _req: &Request) -> Verdict {
+        self.handled.store(true, Ordering::SeqCst);
+        Verdict::allow()
+    }
+
+    async fn early_verdict(&self, _req: &Request) -> Option<Verdict> {
+        let _ = self.started.send(());
+        None
+    }
+}
+
+/// A conn that ends while a stream still waits for BODY LAST must end
+/// that stream: its task exits, and the writer and socket close.
+#[tokio::test]
+async fn conn_close_ends_streams_awaiting_last() {
+    let (started_tx, mut started) = tokio::sync::mpsc::unbounded_channel();
+    let (alive_tx, mut alive) = tokio::sync::mpsc::channel::<()>(1);
+    let handled = Arc::new(AtomicBool::new(false));
+    let mut c = spawn_conn(Waiting {
+        started: started_tx,
+        handled: handled.clone(),
+        _alive: alive_tx,
+    });
+    handshake(&mut c).await;
+
+    send(
+        &mut c,
+        &Frame::new(
+            FT_NOTIFY,
+            FL_NOTIFY_HAS_BODY,
+            1,
+            0,
+            notify_payload("http-request", &[("method", Value::Str("POST".into()))]),
+        ),
+    )
+    .await;
+    send(&mut c, &Frame::new(FT_BODY, 0, 1, 0, b"partial".to_vec())).await;
+    tokio::time::timeout(Duration::from_secs(2), started.recv())
+        .await
+        .expect("stream task never started")
+        .expect("handler dropped before the stream started");
+
+    // engine closes its side; the conn's read loop sees EOF
+    c.shutdown().await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), alive.recv())
+        .await
+        .expect("stream task still alive after the conn closed");
+    let mut rest = Vec::new();
+    let n = tokio::time::timeout(Duration::from_secs(2), c.read_to_end(&mut rest))
+        .await
+        .expect("conn write half still open after the conn closed")
+        .unwrap();
+    assert_eq!(n, 0, "unexpected frames after close");
+    assert!(!handled.load(Ordering::SeqCst), "handle ran without LAST");
 }

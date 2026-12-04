@@ -252,6 +252,55 @@ func awaitFrame(t *testing.T, ch <-chan Frame, typ byte) Frame {
 	return fs[len(fs)-1]
 }
 
+// Closing the conn must end serveConn while streams are still open — one
+// waiting for its body LAST, one in a handler blocked on its ctx — and
+// cancel the handler's ctx on the way out.
+func TestConnCloseEndsOpenStreams(t *testing.T) {
+	started := make(chan struct{})
+	cancelled := make(chan struct{})
+	srv := &Server{Handler: HandlerFunc(
+		func(ctx context.Context, _ *Request) (*Verdict, error) {
+			close(started)
+			<-ctx.Done()
+			close(cancelled)
+			return Allow(), nil
+		})}
+	a, b := net.Pipe()
+	served := make(chan struct{})
+	go func() {
+		srv.serveConn(b)
+		close(served)
+	}()
+	handshake(t, a)
+
+	go func() {
+		a.Write((&Frame{Type: FrameNotify, Flags: FlagNotifyHasBody,
+			SID: 1,
+			Payload: notifyPayload("http-request",
+				Pair{"method", "POST"})}).Marshal())
+		a.Write((&Frame{Type: FrameNotify, SID: 3,
+			Payload: notifyPayload("http-request",
+				Pair{"method", "GET"})}).Marshal())
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("handler never started")
+	}
+	a.Close()
+
+	select {
+	case <-served:
+	case <-time.After(2 * time.Second):
+		t.Fatal("serveConn did not return after the conn closed")
+	}
+	select {
+	case <-cancelled:
+	default:
+		t.Fatal("handler ctx not cancelled when the conn closed")
+	}
+}
+
 // PushControl must deliver a private frame buffer to every conn —
 // enqueue returns its buffer to marshalPool after the write, so sharing
 // one pooled slice across conns would double-Put and alias memory.
@@ -546,7 +595,6 @@ func TestParkedTapsDoNotDelayRequestVerdict(t *testing.T) {
 // A conn that drops while a tap still waits for LAST must end: the tap
 // is dropped (taps are not replayed) and serveConn returns.
 func TestConnCloseEndsOpenTap(t *testing.T) {
-	t.Skip("serveConn hangs on conn close with an open stream; fixed separately")
 	h := tapRecorder{calls: make(chan tapCall, 4)}
 	a, ch, served := tapConn(t, &Server{Handler: h})
 

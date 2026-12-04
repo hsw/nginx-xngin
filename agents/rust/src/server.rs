@@ -414,6 +414,26 @@ struct Body {
 
 pub(crate) type Streams = Arc<Mutex<HashMap<u64, Slot>>>;
 
+/// Ends every stream still awaiting LAST once the conn stops reading,
+/// on every return path. Each stream task holds a clone of the map, so
+/// the map and its `done` senders would outlive the conn, and the
+/// tasks (with the writer's queue) would wait forever. Dropping the
+/// senders, outside the lock, wakes each task with an error to exit,
+/// and frees the tap slot a buffered tap's Slot holds. A task inside
+/// `early_verdict` holds its tap slot itself: it finds its Slot gone
+/// when it would put the slot back, and exits.
+struct EndStreams(Streams);
+
+impl Drop for EndStreams {
+    fn drop(&mut self) {
+        let open = match self.0.lock() {
+            Ok(mut m) => std::mem::take(&mut *m),
+            Err(e) => std::mem::take(&mut *e.into_inner()),
+        };
+        drop(open);
+    }
+}
+
 /// Object-safe stream type for plaintext or TLS connections.
 pub trait Io: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
 impl<T> Io for T where T: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
@@ -761,6 +781,9 @@ pub(crate) async fn conn_with_streams<H>(
 ) where
     H: AgentHandler,
 {
+    // declared first, so it drops last, after `sinks`: every return
+    // path ends the buffered streams too
+    let _end_streams = EndStreams(streams.clone());
     let sock: Box<dyn Io> = match cfg.tls.clone() {
         Some(tls) => {
             match TlsAcceptor::from(tls).accept(sock).await {
