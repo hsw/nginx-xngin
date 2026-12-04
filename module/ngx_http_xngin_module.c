@@ -885,7 +885,7 @@ ngx_http_xngin_agent_conf(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
                                           value[i].len - 12);
                 if (a->max_streams == (ngx_uint_t) NGX_ERROR
                     || a->max_streams == 0
-                    || a->max_streams > XNAP_STREAM_TABLE_CAP)
+                    || a->max_streams > XNAP_MAX_STREAMS)
                 {
                     return "invalid max_streams";
                 }
@@ -960,7 +960,7 @@ ngx_http_xngin_agent_conf(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     if (ngx_strcmp(value[0].data, "max_streams") == 0) {
         g->max_streams = ngx_atoi(value[1].data, value[1].len);
         if (g->max_streams == (ngx_uint_t) NGX_ERROR || g->max_streams == 0
-            || g->max_streams > XNAP_STREAM_TABLE_CAP)
+            || g->max_streams > XNAP_MAX_STREAMS)
         {
             return "invalid max_streams";
         }

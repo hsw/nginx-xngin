@@ -68,8 +68,14 @@
 /* absolute ceiling on a frame we will emit: keeps the frame-len arithmetic
  * in ngx_http_xngin_conn_queue() far away from a size_t wrap */
 #define XNAP_MAX_FRAME_HARD     (16 * 1024 * 1024)
-#define XNAP_DEFAULT_MAX_STREAM 256
-#define XNAP_STREAM_TABLE_CAP   512
+#define XNAP_DEFAULT_MAX_STREAM 4096
+/* max_streams bound; each conn's stream table is the next power of two
+   >= 2 x its max_streams (16 B a slot: 2 MiB at this bound) */
+#define XNAP_MAX_STREAMS        65536
+/* default send_queue: 4 x max_frame x max_streams, at most this (the
+   value at 512 streams and 16 KiB frames): it bounds what a stalled
+   agent costs, it is no reservation per stream */
+#define XNAP_SEND_QUEUE_DEFAULT_MAX  ((size_t) 32 * 1024 * 1024)
 #define XNAP_PKT_NCLASS         3   /* freelist size classes */
 #define XNAP_STAGE_MIN          512 /* smallest tap staging pkt (data[]) */
 #define XNAP_RBUF_SIZE          65536
@@ -240,7 +246,11 @@ struct ngx_http_xngin_conn_s {
     ngx_uint_t              streams_cap;
     ngx_uint_t              nstreams;
     uint64_t                next_sid;   /* odd ids */
-    ngx_uint_t              max_streams;
+    ngx_uint_t              max_streams; /* negotiated: the smaller of
+                                            max_streams_conf and the
+                                            agent's */
+    ngx_uint_t              max_streams_conf; /* configured; sizes the
+                                            table, sent in ENGINE_HELLO */
     size_t                  max_frame;
     uint32_t                agent_caps;
 
