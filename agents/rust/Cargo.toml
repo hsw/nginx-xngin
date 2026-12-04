@@ -25,6 +25,8 @@ zstd = { version = "0.13", default-features = false }
 
 [dev-dependencies]
 aho-corasick = "1"
+# tests/accept_emfile.rs: setrlimit
+libc = "0.2"
 serde_json = "1"
 rcgen = "0.13"
 zentinel-modsec = "0.5"
