@@ -38,10 +38,13 @@ jobs:
                       --with-http_slice_module \
                       --prefix=$PWD/../install
           make -j"$(nproc)" && make install
-      - run: pip install pytest brotli
+      - run: pip install pytest brotli zstandard
       - env:
           XNGIN_NGINX_BIN: ${{ github.workspace }}/install/sbin/nginx
           XNGIN_MODULE_SO: ${{ github.workspace }}/nginx-1.31.8/objs/ngx_http_xngin_module.so
+          # tests that need cargo or an encoder fail here instead of
+          # skipping (test_leak_watch.py)
+          XNGIN_REQUIRE_CARGO: "1"
         run: python3 -m pytest test/cases -q -rfExX
 
   # Line/branch/function coverage of module/ from the integration
@@ -75,7 +78,7 @@ jobs:
                       --with-ld-opt='--coverage' \
                       --prefix=$PWD/../install
           make -j"$(nproc)" && make install
-      - run: pip install pytest brotli 'gcovr==8.*'
+      - run: pip install pytest brotli zstandard 'gcovr==8.*'
       - name: integration tests (counters only)
         env:
           XNGIN_NGINX_BIN: ${{ github.workspace }}/install/sbin/nginx
@@ -140,7 +143,7 @@ jobs:
                    | sed 's/-fno-sanitize=nonnull-attribute//')
           rm -f objs/addon/module/*.o objs/ngx_http_xngin_module.so
           make -f objs/Makefile modules CFLAGS="$cflags"
-      - run: pip install pytest brotli
+      - run: pip install pytest brotli zstandard
       - name: integration tests under ASan + UBSan
         env:
           XNGIN_NGINX_BIN: ${{ github.workspace }}/install/sbin/nginx
@@ -243,5 +246,5 @@ jobs:
         with:
           path: ${{ env.XNGIN_AWSLC_WORK }}/awslc-install
           key: ${{ steps.awslc-cache.outputs.cache-primary-key }}
-      - run: pip install pytest brotli
+      - run: pip install pytest brotli zstandard
       - run: python3 -m pytest test/cases -q -rfExX
