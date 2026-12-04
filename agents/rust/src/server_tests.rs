@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
 use tokio::sync::{Notify, Semaphore};
 
 use crate::proto::*;
@@ -25,7 +25,7 @@ pub(crate) fn notify_payload(msg: &str, kvs: &[(&str, Value)]) -> Vec<u8> {
     p
 }
 
-async fn send(c: &mut DuplexStream, f: &Frame) {
+async fn send(c: &mut (impl AsyncWrite + Unpin), f: &Frame) {
     c.write_all(&f.marshal()).await.unwrap();
 }
 
@@ -33,7 +33,11 @@ async fn send(c: &mut DuplexStream, f: &Frame) {
 /// callers can assert on ordering, including the frames that arrived
 /// behind the match (reading on to a frame boundary), so a negative
 /// check never misses one.
-async fn read_through(c: &mut DuplexStream, want_typ: u8, want_sid: u64) -> Vec<Frame> {
+async fn read_through(
+    c: &mut (impl AsyncRead + Unpin),
+    want_typ: u8,
+    want_sid: u64,
+) -> Vec<Frame> {
     let mut buf = Vec::new();
     let mut out = Vec::new();
     let mut found = false;
@@ -87,7 +91,7 @@ fn spawn_server<H: AgentHandler>(srv: Server<H>) -> (DuplexStream, Arc<ServerSta
     (client, stats)
 }
 
-async fn handshake(c: &mut DuplexStream) {
+async fn handshake(c: &mut (impl AsyncRead + AsyncWrite + Unpin)) {
     send(
         c,
         &Frame::new(FT_ENGINE_HELLO, 0, 0, 0, {
@@ -2186,5 +2190,47 @@ async fn unix_listen_replaces_a_stale_socket() {
     }
     srv.abort();
     assert!(up, "no listener took the stale socket's path");
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// A second server started on a running one's path is refused, and the
+/// first keeps its path and keeps accepting.
+#[tokio::test]
+async fn unix_listen_refuses_a_running_servers_socket() {
+    let d = listen_dir("live");
+    let sock = d.join("sock");
+    let addr = format!("unix:{}", sock.display());
+    let a = addr.clone();
+    let first = tokio::spawn(async move { Server::new(EchoHeader).listen(&a).await });
+    let mut up = false;
+    for _ in 0..200 {
+        if tokio::net::UnixStream::connect(&sock).await.is_ok() {
+            up = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(up, "the first server never listened");
+    let ino = std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&sock).unwrap());
+
+    let r = tokio::time::timeout(
+        Duration::from_secs(2),
+        Server::new(EchoHeader).listen(&addr),
+    )
+    .await;
+    let e = r
+        .unwrap_or_else(|_| panic!("{addr}: the second server took the path"))
+        .unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::AddrInUse, "{e}");
+    assert!(e.to_string().contains(&addr), "{e}");
+
+    // the same socket file, and the first server still on it: a new
+    // conn completes the handshake
+    let m = std::fs::metadata(&sock).unwrap();
+    assert_eq!(std::os::unix::fs::MetadataExt::ino(&m), ino);
+    assert!(!first.is_finished());
+    let mut c = tokio::net::UnixStream::connect(&sock).await.unwrap();
+    handshake(&mut c).await;
+    first.abort();
     std::fs::remove_dir_all(&d).unwrap();
 }

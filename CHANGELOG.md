@@ -475,6 +475,8 @@
   context, so it never returned and its goroutines leaked. The conn
   now cancels its streams first, then stops the writer and waits
 - Rust SDK: `Server::listen("unix:/path")` deleted whatever was at the
-  path before binding, a regular file or a symlink included. It now
-  removes only a socket (one left by an earlier run) and returns an
-  `AlreadyExists` error naming the path for anything else
+  path before binding: a regular file, a symlink, or the socket of an
+  agent still running there, which then lost its address. It now
+  removes only a stale socket, one that refuses a connect. A live
+  socket gets an `AddrInUse` error, anything else an `AlreadyExists`
+  error, both naming the path

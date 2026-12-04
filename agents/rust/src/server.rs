@@ -368,15 +368,17 @@ impl<H: AgentHandler> Server<H> {
 
     /// `addr` = "unix:/path" or "tcp:host:port" / "tcp:port".
     ///
-    /// A socket already at a `unix:` path (left by an earlier run) is
-    /// removed before binding. Anything else there, a symlink included,
-    /// is left alone and `listen` returns an error naming the path.
+    /// A stale socket at a `unix:` path (left by an earlier run: a
+    /// connect to it is refused) is removed before binding. A socket a
+    /// server still accepts on, or anything else there, a symlink
+    /// included, is left alone and `listen` returns an error naming the
+    /// path (`AddrInUse` for a live socket).
     pub async fn listen(self, addr: &str) -> std::io::Result<()> {
         let cfg = self.conn_cfg();
         let handler = Arc::new(self.handler);
 
         if let Some(path) = addr.strip_prefix("unix:") {
-            remove_stale_socket(path)?;
+            remove_stale_socket(path).await?;
             let l = UnixListener::bind(path)?;
             loop {
                 let (sock, _) = l.accept().await?;
@@ -396,22 +398,38 @@ impl<H: AgentHandler> Server<H> {
     }
 }
 
-/// Clear `path` for a bind: remove it if it is a socket, do nothing if
-/// it does not exist, and refuse anything else. `symlink_metadata` does
-/// not follow a symlink, so a link to a socket is refused too.
-fn remove_stale_socket(path: &str) -> std::io::Result<()> {
+/// Clear `path` for a bind. Nothing there: fine. A socket that refuses
+/// a connect is stale and removed; one that accepts it belongs to a
+/// running server and is refused, as is anything but a socket.
+/// `symlink_metadata` does not follow a symlink, so a link to a socket
+/// is refused too.
+async fn remove_stale_socket(path: &str) -> std::io::Result<()> {
     use std::io::{Error, ErrorKind};
     use std::os::unix::fs::FileTypeExt;
 
+    let with_path = |e: Error| Error::new(e.kind(), format!("unix:{path}: {e}"));
     match std::fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_socket() => std::fs::remove_file(path)
-            .map_err(|e| Error::new(e.kind(), format!("unix:{path}: {e}"))),
+        Ok(m) if m.file_type().is_socket() => {}
+        Ok(_) => {
+            return Err(Error::new(
+                ErrorKind::AlreadyExists,
+                format!("unix:{path}: exists and is not a socket"),
+            ))
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(with_path(e)),
+    }
+    // non-blocking: a server whose backlog is full fails the connect
+    // (EAGAIN) rather than stall it, and is refused all the same
+    match tokio::net::UnixStream::connect(path).await {
         Ok(_) => Err(Error::new(
-            ErrorKind::AlreadyExists,
-            format!("unix:{path}: exists and is not a socket"),
+            ErrorKind::AddrInUse,
+            format!("unix:{path}: in use by a running server"),
         )),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(Error::new(e.kind(), format!("unix:{path}: {e}"))),
+        Err(e) if e.kind() == ErrorKind::ConnectionRefused => {
+            std::fs::remove_file(path).map_err(with_path)
+        }
+        Err(e) => Err(with_path(e)),
     }
 }
 
