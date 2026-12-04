@@ -148,7 +148,7 @@ Frame-specific flags (bits 8+):
 | NOTIFY | 8   | HAS_BODY     | BODY frames follow                       |
 | NOTIFY | 9   | ASYNC        | verdict must not block the request       |
 | BODY   | 8   | LAST         | final body chunk                         |
-| BODY   | 9   | TRUNCATED    | the body is partial: it exceeded the capture cap or, in a response tap, the copy stopped early (§4.5.1) |
+| BODY   | 9   | TRUNCATED    | the body is partial: it exceeded the capture cap, the request-body read failed part-way, or, in a response tap, the copy stopped early (§4.5.1) |
 
 ### 3.4 Stream and frame ids
 
@@ -198,7 +198,7 @@ v1 is `http-request`:
 | `vars`        | KVL          | nginx variables captured via `xngin_var` (e.g. `$ssl_client_s_dn`, GeoIP, userid) |
 | `fp-skipped`  | STR          | comma-joined names of fingerprints that were configured but could not be produced — `ch-raw`, `ja4` (covers `ja4one`), `ja4l`, `quic-tp`, `h2-fp`, `h3-fp`. Causes: a capture window overflow (h2 >8KB, h3 >2KB, CH >64KB), or the ctx-level TLS message callback being shadowed by nginx's per-SSL QUIC openssl-compat callback (then `ch-raw,ja4,ja4l` are listed and `quic-tp` is still captured via the `SSL_client_hello` accessor). Lets agents distinguish "absent" from "lost". |
 | `body-len`    | UINT64       | declared Content-Length when known        |
-| `body-truncated` | TRUE      | present when the body was not — or will not be — captured in full: it exceeded `xngin_body_max`, or no capture ran at all |
+| `body-truncated` | TRUE      | present when the body was not — or will not be — captured in full: it exceeded `xngin_body_max`, no capture ran at all (e.g. a subrequest, which never reads a body), or only a prefix was read before nginx failed the read and `error_page` sent the request here |
 
 `headers` is filtered by `xngin_header_include` / `xngin_header_exclude`
 when configured — sensitive values such as `cookie` and `authorization`
