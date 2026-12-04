@@ -426,6 +426,10 @@ struct ngx_http_xngin_ctx_s {
                                                 body_post/resp_collect */
     unsigned                  resp_body_done:1; /* upstream finished the
                                                 response body */
+    unsigned                  resp_logged:1;   /* a response verdict set
+                                                the log fields; an async
+                                                request verdict keeps
+                                                off them */
     unsigned                  early_close:1;   /* terminal verdict while
                                                 the upload is in flight:
                                                 answer now, drop the body

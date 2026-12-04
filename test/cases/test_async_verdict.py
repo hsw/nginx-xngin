@@ -278,4 +278,102 @@ def test_async_upload_timer_outlives_error_page_hop(stack):
     assert "exited on signal" not in s.error_log()
 
 
+def test_async_verdict_does_not_overwrite_response_verdict(stack):
+    """xngin_response on with an async request step: the response
+    verdict lands first and decides what the client gets.  The async
+    request verdict that lands later, while the response is still being
+    sent, must leave the logged action, reason and score alone; its
+    vars are still added"""
+    late_req = {"default": {"action": "allow"},
+                "rules": [{"match": {},
+                           "behavior": {"delay_ms": 800},
+                           "verdict": {"action": "deny", "status": 403,
+                                       "reason": "late-req", "score": 5,
+                                       "vars": {"tag": "req"}}}]}
+    resp = {"default": {"action": "allow"}, "rules": [],
+            "res_default": {"action": "allow", "reason": "resp-ok",
+                            "score": 1}}
+    s = stack(agents_rules=[late_req, resp],
+              extra_groups={"areq": [0], "resp": [1]},
+              loc_group="xngin_group areq mode=async;",
+              main_extra=VLOG_MAIN,
+              loc_extra="xngin_response on; xngin_response_group resp;\n"
+                        "            xngin_res_body_max 1m;\n"
+                        "            limit_rate 200k;\n            "
+                        + VLOG_LOC,
+              timeout="5s").start()
+    t0 = time.time()
+    st, _, body = s.request("/big")
+    assert st == 200 and len(body) == 512 * 1024
+    # the request outlived the late request verdict
+    assert time.time() - t0 > 1.2
+    assert s.agents[1].stats().get("res_notifies", 0) >= 1
+    assert s.agents[1].stats().get("verdicts", 0) >= 1
+    assert _wait(lambda: s.agents[0].stats().get("verdicts", 0) >= 1)
+    time.sleep(0.2)
+    vlog = _vlog(s)
+    assert "act=allow score=1 reason=resp-ok" in vlog, vlog
+    assert "tag=req" in vlog, vlog
+
+
+def _typed(tag, inner):
+    """raw_kv entry value: a field of type *tag* whose payload is the
+    length-prefixed bytes *inner*"""
+    return (tag, (xnap.enc_varint(len(inner)) + inner).hex())
+
+
+def _async_head(stack, verdict, loc_extra):
+    """async location, the verdict lands while the request body is
+    withheld: the response headers see the variables it filled"""
+    s = stack(agents_rules=[{"default": verdict, "rules": []}],
+              timeout="5s",
+              loc_extra="xngin_mode async;\n            " + loc_extra
+              ).start()
+    sock = _open_post(s.listen_port, "/h")
+    try:
+        assert _wait(lambda: s.agents[0].stats().get("verdicts", 0) >= 1)
+        assert _wait(lambda: _streams(s) == 0)
+    finally:
+        st, head = _finish_post(sock)
+    assert st == 200
+    return s, head.lower()
+
+
+def test_async_verdict_action_with_crlf_ignored(stack):
+    """an action with CR/LF must not reach add_header: the request goes
+    on normally under async, so it would split the response header"""
+    _, head = _async_head(stack, {"action": "allow\r\nx-inj: 1"},
+                          "add_header x-act $xngin_action always;")
+    assert "x-inj" not in head, head
+    assert "x-act:" not in head, head
+
+
+def test_async_verdict_unknown_action_ignored(stack):
+    s, head = _async_head(stack, {"action": "bogus", "score": 3},
+                          "add_header x-act $xngin_action always;\n"
+                          "            add_header x-score $xngin_score "
+                          "always;")
+    assert "x-act:" not in head, head
+    assert "x-score: 3" in head, head
+
+
+def test_async_verdict_wrong_type_fields_ignored(stack):
+    """vars must be a KVL and score an INT: a STR carrying the bytes of
+    a valid KVL is not parsed as vars, a STR score leaves the INT one"""
+    verdict = {"action": "allow", "score": 9,
+               "raw_kv": [["vars", *_typed(xnap.VT_STR,
+                                           xnap.enc_kv("xinj", "1"))],
+                          ["score", *_typed(xnap.VT_STR, b"7")],
+                          ["action", *_typed(xnap.VT_BIN, b"deny")]]}
+    _, head = _async_head(stack, verdict,
+                          "add_header x-var $xngin_xinj always;\n"
+                          "            add_header x-act $xngin_action "
+                          "always;\n"
+                          "            add_header x-score $xngin_score "
+                          "always;")
+    assert "x-var:" not in head, head
+    assert "x-score: 9" in head, head
+    assert "x-act: allow" in head, head
+
+
 ALLOW = {"default": {"action": "allow"}, "rules": []}

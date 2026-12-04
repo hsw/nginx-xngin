@@ -2520,8 +2520,18 @@ ngx_http_xngin_chain_next(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
 }
 
 
-/* the log fields of a verdict: $xngin_action, $xngin_reason,
-   $xngin_score and the vars */
+/* the log fields of an async step's verdict: $xngin_action,
+   $xngin_reason, $xngin_score and the vars.  The values reach
+   add_header, proxy_set_header and map as well as the log, so they get
+   the type and value checks of the fields that become headers: action
+   only as a STR naming a known action, reason free of CR/LF/NUL, score
+   as an INT, vars as a KVL (parse_vars checks each value).  A field
+   that fails its check is ignored.
+
+   A response verdict that has already landed (xngin_response on)
+   decided what the client got, and its action, reason and score stay:
+   the late request verdict only adds its vars, and for a name both set
+   the earlier value wins, as for any two verdicts */
 static void
 ngx_http_xngin_verdict_log(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
     u_char *payload, size_t len)
@@ -2529,28 +2539,47 @@ ngx_http_xngin_verdict_log(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
     ngx_xnap_rbuf_t  rb;
     ngx_str_t        name;
     ngx_xnap_val_t   v;
+    ngx_uint_t       fields;
 
     rb.pos = payload;
     rb.end = payload + len;
     rb.err = 0;
 
+    fields = !ctx->resp_logged;
+
     while (ngx_xnap_rbuf_kv(&rb, &name, &v) == NGX_OK) {
 
         if (name.len == 6 && ngx_memcmp(name.data, "action", 6) == 0) {
-            (void) ngx_http_xngin_pool_copy(r->pool, &ctx->action,
-                                            v.s.data, v.s.len);
+            if (fields && v.type == XNAP_VT_STR
+                && ((v.s.len == 5 && ngx_memcmp(v.s.data, "allow", 5) == 0)
+                    || (v.s.len == 4
+                        && ngx_memcmp(v.s.data, "deny", 4) == 0)
+                    || (v.s.len == 8
+                        && ngx_memcmp(v.s.data, "redirect", 8) == 0)))
+            {
+                (void) ngx_http_xngin_pool_copy(r->pool, &ctx->action,
+                                                v.s.data, v.s.len);
+            }
         }
         else if (name.len == 6 && ngx_memcmp(name.data, "reason", 6) == 0) {
-            if (ngx_http_xngin_hdr_sane(NULL, &v.s) == NGX_OK) {
+            if (fields && v.type == XNAP_VT_STR
+                && ngx_http_xngin_hdr_sane(NULL, &v.s) == NGX_OK)
+            {
                 (void) ngx_http_xngin_pool_copy(r->pool, &ctx->reason,
                                                 v.s.data, v.s.len);
             }
         }
         else if (name.len == 5 && ngx_memcmp(name.data, "score", 5) == 0) {
-            ctx->score = v.i;
+            if (fields
+                && (v.type == XNAP_VT_INT32 || v.type == XNAP_VT_INT64))
+            {
+                ctx->score = v.i;
+            }
         }
         else if (name.len == 4 && ngx_memcmp(name.data, "vars", 4) == 0) {
-            ngx_http_xngin_parse_vars(r, ctx, v.sub, v.sub_len);
+            if (v.type == XNAP_VT_KVL) {
+                ngx_http_xngin_parse_vars(r, ctx, v.sub, v.sub_len);
+            }
         }
     }
 }
