@@ -131,21 +131,29 @@ neither. `async` does neither.
 - The copy takes only bytes nginx holds in memory; it never reads a
   file. With `sendfile on` on a client connection without TLS (HTTP/1.x,
   h2c) or with kTLS, nginx hands file-backed bodies to the tap as file
-  buffers. The tap ends `LAST|TRUNCATED` at the first one: the agent has
+  buffers. The tap ends `LAST|TRUNCATED` at the first one nginx passes
+  on without reading (a `directio` file is still read): the agent has
   only the bytes before it, and the rest reaches the client unscanned.
-  The only trace is `tap_trunc` and the agent's truncated flag, which
-  also count cuts at `xngin_res_body_max`. File-backed are:
+  The only trace is `tap_trunc` (counted when that frame is queued) and
+  the agent's truncated flag, which also count cuts at
+  `xngin_res_body_max`. File-backed are:
   - static files;
   - cache hits (`proxy_cache`, `fastcgi_cache`, `uwsgi_cache`,
     `scgi_cache`);
   - every cacheable cache miss, from byte 0: nginx writes the upstream
     body to the cache temp file and sends it from there (`proxy_store`
-    too);
+    too). Both need response buffering; an upstream
+    `X-Accel-Buffering: no` sends the body from memory and skips the
+    cache;
   - a proxied body from where it spilled to a temp file (the client
     reads slower than the upstream sends and `proxy_buffers` are full).
 
-  `sendfile off` in tapped locations covers all of them: nginx then
-  reads file bodies into memory before the tap sees them.
+  `sendfile off` covers all of them: nginx then reads file bodies into
+  memory before the tap sees them. nginx keeps the setting on the
+  connection and each location it runs sets it again, so a subrequest
+  (a `mirror` target, for one) in a location with `sendfile on` turns
+  it back on for the main response. Setting it at `server` level avoids
+  that.
   `proxy_max_temp_file_size 0` covers only the spill, and not for a
   cacheable response, which goes to the cache temp file regardless.
   Under TLS without kTLS (HTTP/2 and HTTP/3 included) nginx already
