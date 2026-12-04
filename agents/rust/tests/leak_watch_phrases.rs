@@ -9,6 +9,7 @@ mod phrases;
 
 use common::{chunk_cycle, lcg};
 use phrases::{load, ListOpts, Matcher, RE_WINDOW, RE_WINDOW_MAX};
+use regex::bytes::RegexSet;
 
 /// No suffix of one phrase is a prefix of another (ASCII case folded):
 /// a chunked scan reports the same phrase as a whole-buffer one.
@@ -496,13 +497,44 @@ fn re_piece_end_is_the_end_of_the_text() {
     assert_eq!(m.first(b"xx END of it"), None);
 }
 
-/// A list whose every line has a longest match keeps only that (plus
-/// one character) between pieces, not the whole `--re-window`, and finds
-/// what the whole window finds. The oracle is the same list plus a line
-/// that never matches here and has no longest match, so it keeps the
-/// window.
+/// The regex scan with the whole window, as it was before short
+/// windows: each piece searched with `window` bytes and one character
+/// of context in front of it, by `matches_at` alone. The reference for
+/// [`re_bounded_list_keeps_less_and_finds_the_same`].
+fn full_window_scan(set: &RegexSet, window: usize, data: &[u8], sizes: &[usize]) -> Option<usize> {
+    let (mut win, mut ctx) = (Vec::new(), 0);
+    for piece in chunk_cycle(data, sizes) {
+        win.extend_from_slice(piece);
+        if let Some(i) = set.matches_at(&win, ctx).iter().next() {
+            return Some(i);
+        }
+        if win.len() > window {
+            let start = win.len() - window;
+            ctx = 1;
+            while ctx < 4.min(start) && win[start - ctx] & 0xc0 == 0x80 {
+                ctx += 1;
+            }
+            win.drain(..start - ctx);
+        }
+    }
+    None
+}
+
+/// A list whose every line has a longest match keeps only that plus 4
+/// bytes between pieces, not the whole `--re-window`, and finds what
+/// the whole window finds ([`full_window_scan`]).
+/// `list`'s lines in one set, as `Matcher::re` builds it.
+fn re_set(list: &str, icase: bool) -> RegexSet {
+    let pats: Vec<&str> = list.lines().collect();
+    regex::bytes::RegexSetBuilder::new(&pats)
+        .case_insensitive(icase)
+        .build()
+        .unwrap()
+}
+
 #[test]
 fn re_bounded_list_keeps_less_and_finds_the_same() {
+    let bold_a = "\u{1d400}".as_bytes(); // 𝐀, a 4-byte word character
     let lists = [
         "ORA-\\d{5}\nfatal error\n",
         "(?:^|[^a-z0-9-])shop\\.example(?:[^a-z0-9-]|$)\n",
@@ -510,7 +542,19 @@ fn re_bounded_list_keeps_less_and_finds_the_same() {
         "ab\\B\n\\bcd\\b\n(?m)^ef$\n",
         "é{2}x\n\\bkey=\\w{1,3}\\b\n",
     ];
-    let never = "\u{1}.*\u{1}\n";
+    // ab\B: 𝐀 cut after its third byte. At the end of the first piece
+    // the \B fails (no word character follows yet); with the fourth
+    // byte it holds, and the match lies wholly before the new piece.
+    let cut = [b"xxab".as_slice(), &bold_a[..3]].concat();
+    let body = [cut.as_slice(), &bold_a[3..], b" z"].concat();
+    let m = Matcher::re("ab\\B\n", false, RE_WINDOW).unwrap();
+    let sizes = [cut.len(), 8];
+    assert_eq!(
+        full_window_scan(&re_set("ab\\B", false), RE_WINDOW, &body, &sizes),
+        Some(0)
+    );
+    assert_eq!(scan_chunks(&m, &body, &sizes), Some(0));
+
     let tokens: &[&[u8]] = &[
         b"ORA-",
         b"12345",
@@ -532,22 +576,26 @@ fn re_bounded_list_keeps_less_and_finds_the_same() {
         b"x",
         b"key=",
         b"zz",
+        bold_a,
+        &bold_a[..3],
+        &bold_a[3..],
+        &bold_a[..1],
+        &bold_a[1..],
     ];
     let mut x: u64 = 5;
     let mut hits = 0;
     for icase in [false, true] {
         for list in lists {
             let m = Matcher::re(list, icase, RE_WINDOW).unwrap();
-            let oracle = Matcher::re(&format!("{list}{never}"), icase, RE_WINDOW).unwrap();
             assert!(m.kept() < 64, "{list}: keeps {}", m.kept());
-            assert_eq!(oracle.kept(), RE_WINDOW);
+            let set = re_set(list, icase);
             for round in 0..300 {
                 let mut body = Vec::new();
                 for _ in 0..(5 + round % 60) {
                     body.extend_from_slice(tokens[(lcg(&mut x) >> 33) as usize % tokens.len()]);
                 }
                 for sizes in [&[1usize][..], &[2, 3], &[5, 1, 11], &[7]] {
-                    let want = scan_chunks(&oracle, &body, sizes);
+                    let want = full_window_scan(&set, RE_WINDOW, &body, sizes);
                     hits += want.is_some() as usize;
                     assert_eq!(
                         scan_chunks(&m, &body, sizes),
