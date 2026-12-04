@@ -2,6 +2,7 @@ package xngin
 
 import (
 	"context"
+	"errors"
 	"net"
 	"testing"
 	"time"
@@ -783,5 +784,37 @@ func TestTooDeepNotifyRejected(t *testing.T) {
 	case f := <-ch:
 		t.Fatalf("frame type %x sid %d after the verdict", f.Type, f.SID)
 	default:
+	}
+}
+
+// PushControl must refuse args nested past the cap before anything is
+// sent: every engine would reject the frame and close its conn.
+func TestPushControlTooDeep(t *testing.T) {
+	srv := &Server{Handler: HandlerFunc(
+		func(_ context.Context, _ *Request) (*Verdict, error) {
+			return Allow(), nil
+		})}
+	_, ch1, _ := tapConn(t, srv)
+	_, ch2, _ := tapConn(t, srv)
+
+	err := srv.PushControl(ControlOp{Op: "x",
+		Args: map[string]Value{"deep": nestedKVL(MaxKVLDepth + 1)}})
+	if !errors.Is(err, ErrProtocol) {
+		t.Fatalf("PushControl 33 levels: err=%v", err)
+	}
+	if err := srv.PushControl(ControlOp{Op: "y",
+		Args: map[string]Value{"deep": nestedKVL(MaxKVLDepth)}}); err != nil {
+		t.Fatal(err)
+	}
+	for i, ch := range []<-chan Frame{ch1, ch2} {
+		// the first CONTROL on each conn is the one at the cap
+		f := awaitFrame(t, ch, FrameControl)
+		pairs, err := ParseKV(f.Payload)
+		if err != nil {
+			t.Fatalf("conn %d: %v", i, err)
+		}
+		if got, _ := PairsGet(pairs, "op"); got != "y" {
+			t.Fatalf("conn %d: first CONTROL op = %v", i, got)
+		}
 	}
 }
