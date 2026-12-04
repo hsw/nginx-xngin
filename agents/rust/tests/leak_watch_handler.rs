@@ -219,6 +219,25 @@ fn event_fields_from_client_bytes_are_json_escaped() {
 }
 
 #[test]
+fn event_line_has_no_raw_line_separators() {
+    // JSON allows U+2028/U+2029 (and U+0085) raw in a string, but some
+    // JSON-lines readers split lines on them: they come escaped
+    let n = Notify {
+        uri: "/p?a=\u{85}b\u{2028}c\u{2029}d".into(),
+        ..Notify::default()
+    };
+    let (w, rx) = watch(16);
+    assert!(sink(&w, &n, &page_with(b"Fatal error"), 4096, false));
+    let line = rx.try_recv().expect("event");
+    assert!(
+        !line.contains(['\u{85}', '\u{2028}', '\u{2029}']),
+        "{line:?}"
+    );
+    let e: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(e["uri"], n.uri.as_str());
+}
+
+#[test]
 fn event_fields_that_are_not_utf8_are_replaced() {
     // a STR from the engine is the client's bytes: possibly not UTF-8
     let body = page_with(b"SQL syntax error");
