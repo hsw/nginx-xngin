@@ -129,12 +129,27 @@ neither. `async` does neither.
   `ABORT` when the request ends first. A verdict only stops the copy;
   `xngin_fail` and `xngin_res_oversize` do not apply.
 - The copy takes only bytes nginx holds in memory; it never reads a
-  file. With `sendfile on` (plaintext) a static file gives no body bytes,
-  nor does a `proxy_cache`/`fastcgi_cache`/`uwsgi_cache` hit, and a
-  proxied response is cut where it spilled to a temp file (slow clients,
-  large windows). Where the body matters, use `sendfile off` (nginx reads
-  the file into memory itself; the only option for cache hits) or, for
-  proxied responses, `proxy_max_temp_file_size 0`.
+  file. With `sendfile on` on a client connection without TLS (HTTP/1.x,
+  h2c) or with kTLS, nginx hands file-backed bodies to the tap as file
+  buffers. The tap ends `LAST|TRUNCATED` at the first one: the agent has
+  only the bytes before it, and the rest reaches the client unscanned.
+  The only trace is `tap_trunc` and the agent's truncated flag, which
+  also count cuts at `xngin_res_body_max`. File-backed are:
+  - static files;
+  - cache hits (`proxy_cache`, `fastcgi_cache`, `uwsgi_cache`,
+    `scgi_cache`);
+  - every cacheable cache miss, from byte 0: nginx writes the upstream
+    body to the cache temp file and sends it from there (`proxy_store`
+    too);
+  - a proxied body from where it spilled to a temp file (the client
+    reads slower than the upstream sends and `proxy_buffers` are full).
+
+  `sendfile off` in tapped locations covers all of them: nginx then
+  reads file bodies into memory before the tap sees them.
+  `proxy_max_temp_file_size 0` covers only the spill, and not for a
+  cacheable response, which goes to the cache temp file regardless.
+  Under TLS without kTLS (HTTP/2 and HTTP/3 included) nginx already
+  reads file bodies into memory, so nothing changes there.
 - Streamed responses (`proxy_buffering off`, SSE) are tapped as they
   flow, up to the cap or `xngin_tap_timeout`. Not tapped: responses
   assembled by `slice` (warned once per worker), subrequest output, the
