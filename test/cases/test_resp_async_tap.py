@@ -2534,14 +2534,17 @@ def test_tap_backlog_ping_keeps_framing(stack, agent):
     after the bytes of a TLS record awaiting its retry — so the conn
     survives the stall and every tap arrives whole"""
     src = _b64((128 if agent == "tcp" else 400) * 1024)
+    # the stall spans a PING tick; two missed pongs close the conn, so
+    # the PONG must come back within 2 x ping_interval of that tick:
+    # 1.8 s left after the stall for the agent to read up to the PING
     rules = dict(ALLOW, rcvbuf=4096, res_rules=[{
         "match": {"uri_contains": "/t/stall"},
-        "behavior": {"stall_ms": 1600}}])
+        "behavior": {"stall_ms": 2200}}])
     ct = {"Content-Type": "text/html"}
     be, s = _tap(stack, {"/t/stall": {"headers": ct, "body": HTML},
                          "/t/big": {"headers": ct, "body": src}},
                  extra="xngin_res_body_max 1m;", agents_rules=[rules],
-                 group_extra="ping_interval 1s;", mtls=agent == "tls",
+                 group_extra="ping_interval 2s;", mtls=agent == "tls",
                  tcp_agents=agent == "tcp")
     try:
         for n in (4, 8, 12):
