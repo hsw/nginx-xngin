@@ -381,6 +381,21 @@ def test_startup_errors(tmp_path, leak_watch_bin):
         r = _run(tmp_path, leak_watch_bin, *args)
         assert r.returncode == 1, (args, r.returncode, r.stderr)
         assert str(nodir) in r.stderr, (args, r.stderr)
+    # stderr a pipe nobody reads: the message is lost, the exit status
+    # is not (a panicking eprintln! exits 101)
+    rd, wr = os.pipe()
+    os.close(rd)
+    try:
+        for args, code in [(("--max-decoded", "0"), 2),
+                           (("--events", str(nodir / "ev.jsonl")), 1)]:
+            r = subprocess.run([leak_watch_bin, "--listen",
+                                f"unix:{tmp_path}/lw.sock",
+                                "--pm-file", str(pm), *args],
+                               stdout=subprocess.DEVNULL, stderr=wr,
+                               timeout=10)
+            assert r.returncode == code, (args, r.returncode)
+    finally:
+        os.close(wr)
 
 
 def test_stats_line(stack, tmp_path, leak_watch_bin):
