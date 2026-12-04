@@ -298,6 +298,11 @@
   instead of only under eviction pressure
 
 ### Fixed
+- JA4H: the cookie field count had no cap. A Cookie of `;` is one
+  field per byte, each one pushed into a doubling array and sorted, so
+  any client could buy a large sort and pool allocation per request.
+  JA4H_c/d now cover at most the first 256 fields in wire order, and
+  the array is sized once
 - An async response tap waiting for more body bytes held a whole frame
   (up to 16 KiB, not charged to `send_queue`) from its first bytes on;
   it now holds about the bytes it has staged
