@@ -88,6 +88,11 @@ Every value in a KV payload is: `type: u8` then the encoding below.
 UINT32 and UINT64 share one encoding; the engine and the SDKs accept either
 tag for an unsigned field.
 
+A STR or KV name that carries request or response data (e.g. header names
+and values, `host`, `uri`, `vars`) is passed as the engine received it and may
+not be valid UTF-8. Agents MUST NOT reject the frame for it; an SDK MAY decode
+such bytes lossily (U+FFFD).
+
 ## 3. Frame layout
 
 ```
@@ -154,7 +159,9 @@ Frame-specific flags (bits 8+):
 and even when allocated by the agent. Agent-allocated even sids carry
 agent-initiated messages: CONTROL ops (§4.6) use sid 2. `frame-id` is a
 per-stream sequence number starting at 0, incremented per frame sent by that
-side; it enables pipelining and replay detection.
+side. The engine numbers its own frames this way but does not check the
+`frame-id` of frames it receives: it detects neither replayed nor reordered
+frames.
 
 ## 4. Message payloads
 
@@ -286,11 +293,17 @@ in-flight upload continues to upstream even though the agent saw it denied.
 `AGENT_HELLO`: same fields (`agent-id` instead of `engine-id`), plus the
 agent MAY set `capabilities` lower than offered — the engine must honour the
 intersection. Version mismatch (agent cannot serve version 2) ⇒ DISCON.
+`max-frame-size` MUST be at least 1024: the engine fails a handshake whose
+AGENT_HELLO sets less (it closes the conn and reconnects). AGENT_HELLO is
+sent once per conn; the engine closes a conn that sends a second one.
 
 `DISCON` KV: `code` UINT32 (0=normal, 1=protocol error, 2=overloaded),
 `reason` STR.
 
 `PING`/`PONG` KV: `data` BIN — echoed verbatim. Used for health and RTT.
+The engine keeps at most one PONG queued per conn and queues none while the
+conn's send queue is over its `send_queue` mark: a PING that arrives then
+gets no PONG.
 
 `ABORT` KV: `reason` STR (optional).
 
@@ -506,7 +519,8 @@ engine connect → ENGINE_HELLO → AGENT_HELLO → READY
 - Streams are independent; VERDICT frames may arrive out of order relative to
   request order.
 - After AGENT_HELLO the negotiated `max-streams` and `max-frame-size` are the
-  **minimum** of both advertised values.
+  **minimum** of both advertised values. They hold for that conn only: a
+  reconnect negotiates from the engine's configured values again.
 
 ## 6. Agent verdict semantics
 

@@ -68,6 +68,9 @@
 /* deepest KVL nesting in an agent frame (SPEC §3.2); a payload's KVL
    value is level 1 */
 #define XNAP_MAX_KVL_DEPTH      32
+/* smallest max-frame-size an AGENT_HELLO may set: a NOTIFY with no
+ * request headers is ~240 bytes, so this leaves room for a few */
+#define XNAP_MIN_MAX_FRAME      1024
 /* absolute ceiling on a frame we will emit: keeps the frame-len arithmetic
  * in ngx_http_xngin_conn_queue() far away from a size_t wrap */
 #define XNAP_MAX_FRAME_HARD     (16 * 1024 * 1024)
@@ -259,6 +262,7 @@ struct ngx_http_xngin_conn_s {
     ngx_uint_t              nborrowed;   /* queued pkts with owner set */
     size_t                  out_req;     /* out_bytes of non-tap frames */
     ngx_msec_t              write_since; /* out_req went 0 -> non-0 */
+    ngx_xnap_pkt_t         *pong;        /* the queued PONG, if any */
     ngx_xnap_pkt_t         *free_pkts[XNAP_PKT_NCLASS];
     ngx_uint_t              nfree_pkts[XNAP_PKT_NCLASS];
     ngx_xnap_pkt_t         *free_ext;    /* cap==0 zero-copy descriptors */

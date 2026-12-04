@@ -137,6 +137,14 @@ pub fn enc_kv(dst: &mut Vec<u8>, name: &str, v: &Value) {
 
 // ---------- decode ----------
 
+/// STR bytes carrying request or response data (header names and
+/// values, URI) are passed as received and need not be UTF-8: decode
+/// invalid sequences as U+FFFD rather than failing the whole frame,
+/// which would leave the request uninspected.
+fn lossy(b: &[u8]) -> String {
+    String::from_utf8_lossy(b).into_owned()
+}
+
 pub struct Reader<'a> {
     pub buf: &'a [u8],
     pub pos: usize,
@@ -212,10 +220,7 @@ impl<'a> Reader<'a> {
             }
             0x09 => {
                 let n = self.varint()? as usize;
-                let s = self.take(n)?;
-                String::from_utf8(s.to_vec())
-                    .map(Value::Str)
-                    .map_err(|_| ProtoError("utf8"))
+                Ok(Value::Str(lossy(self.take(n)?)))
             }
             0x0a => {
                 let n = self.varint()? as usize;
@@ -242,11 +247,7 @@ impl<'a> Reader<'a> {
                 let mut out = Vec::with_capacity(n.min(remaining) as usize);
                 for _ in 0..n {
                     let ln = self.varint()? as usize;
-                    let s = self.take(ln)?;
-                    out.push(
-                        String::from_utf8(s.to_vec())
-                            .map_err(|_| ProtoError("utf8"))?,
-                    );
+                    out.push(lossy(self.take(ln)?));
                 }
                 Ok(Value::StrList(out))
             }
@@ -261,8 +262,8 @@ impl<'a> Reader<'a> {
 
     fn kv_in(&mut self, depth: usize) -> Result<(String, Value), ProtoError> {
         let n = self.varint()? as usize;
-        let name = String::from_utf8(self.take(n)?.to_vec())
-            .map_err(|_| ProtoError("utf8"))?;
+        // a header name inside a KVL is wire bytes too
+        let name = lossy(self.take(n)?);
         let v = self.value_in(depth)?;
         Ok((name, v))
     }
