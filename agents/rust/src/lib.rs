@@ -8,6 +8,7 @@ pub mod proto;
 pub mod server;
 pub mod decode;
 pub mod sink;
+mod stream_decode;
 
 pub use proto::*;
 pub use server::*;
@@ -33,3 +34,7 @@ mod decode_tests;
 #[cfg(test)]
 #[path = "sink_tests.rs"]
 mod sink_tests;
+
+#[cfg(test)]
+#[path = "stream_decode_tests.rs"]
+mod stream_decode_tests;
