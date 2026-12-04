@@ -248,19 +248,8 @@ func drainConn(a net.Conn, ch chan<- Frame) {
 
 func awaitFrame(t *testing.T, ch <-chan Frame, typ byte) Frame {
 	t.Helper()
-	for {
-		select {
-		case f, ok := <-ch:
-			if !ok {
-				t.Fatalf("conn closed waiting for frame type %x", typ)
-			}
-			if f.Type == typ {
-				return f
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatalf("timeout waiting for frame type %x", typ)
-		}
-	}
+	fs := framesUntil(t, ch, typ)
+	return fs[len(fs)-1]
 }
 
 // Closing the conn must end serveConn while streams are still open — one
@@ -401,5 +390,329 @@ func TestStreamContextCancelledAfterVerdict(t *testing.T) {
 	case <-ctx.Done():
 	case <-time.After(2 * time.Second):
 		t.Fatal("stream context still live after its verdict, conn open")
+	}
+}
+
+// tapCall is what a buffered Handle saw for one response tap.
+type tapCall struct {
+	msg   string
+	async bool
+	body  string
+	trunc bool
+}
+
+// tapRecorder records every Handle call and answers allow.
+type tapRecorder struct {
+	calls chan tapCall
+}
+
+func (h tapRecorder) Handle(_ context.Context, r *Request) (*Verdict, error) {
+	h.calls <- tapCall{msg: r.Msg, async: r.Async, body: string(r.Body),
+		trunc: r.BodyTruncated}
+	return Allow(), nil
+}
+
+// tapConn starts a server conn, completes the handshake and hands every
+// later frame to a channel, so the server never blocks on an unread
+// write (net.Pipe is unbuffered).
+func tapConn(t *testing.T, srv *Server) (net.Conn, <-chan Frame, <-chan struct{}) {
+	t.Helper()
+	a, b := net.Pipe()
+	served := make(chan struct{})
+	go func() {
+		srv.serveConn(b)
+		close(served)
+	}()
+	handshake(t, a)
+	a.SetReadDeadline(time.Time{})
+	ch := make(chan Frame, 64)
+	go drainConn(a, ch)
+	t.Cleanup(func() { a.Close() })
+	return a, ch, served
+}
+
+func send(t *testing.T, a net.Conn, f *Frame) {
+	t.Helper()
+	if _, err := a.Write(f.Marshal()); err != nil {
+		t.Fatalf("write frame type %x: %v", f.Type, err)
+	}
+}
+
+func tapNotify(sid uint64, hasBody bool) *Frame {
+	flags := uint32(FlagNotifyAsync)
+	if hasBody {
+		flags |= FlagNotifyHasBody
+	}
+	return &Frame{Type: FrameNotify, Flags: flags, SID: sid,
+		Payload: notifyPayload("http-response",
+			Pair{"status", uint32(200)})}
+}
+
+// framesUntil collects frames from ch up to and including the first of
+// type typ.
+func framesUntil(t *testing.T, ch <-chan Frame, typ byte) []Frame {
+	t.Helper()
+	var out []Frame
+	for {
+		select {
+		case f, ok := <-ch:
+			if !ok {
+				t.Fatalf("conn closed waiting for frame type %x", typ)
+			}
+			out = append(out, f)
+			if f.Type == typ {
+				return out
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timeout waiting for frame type %x", typ)
+		}
+	}
+}
+
+func awaitTapCall(t *testing.T, calls <-chan tapCall) tapCall {
+	t.Helper()
+	select {
+	case c := <-calls:
+		return c
+	case <-time.After(2 * time.Second):
+		t.Fatal("handler never ran")
+	}
+	return tapCall{}
+}
+
+// An ASYNC http-response NOTIFY is a tap (SPEC 4.5.1): nothing is
+// answered while the copy runs, since a verdict before LAST would stop
+// it. The buffered handler runs once at LAST. The allow it returns is
+// written after LAST, where the engine ignores it.
+func TestAsyncResponseTapCallsBufferedHandlerAtLast(t *testing.T) {
+	h := tapRecorder{calls: make(chan tapCall, 4)}
+	a, ch, _ := tapConn(t, &Server{Handler: h})
+
+	send(t, a, tapNotify(1, true))
+	send(t, a, &Frame{Type: FrameBody, SID: 1, Payload: []byte("hello ")})
+	send(t, a, &Frame{Type: FramePing, Payload: []byte("x")})
+	for _, f := range framesUntil(t, ch, FramePong) {
+		if f.Type == FrameVerdict {
+			t.Fatal("verdict before LAST on a response tap")
+		}
+	}
+
+	send(t, a, &Frame{Type: FrameBody, Flags: FlagBodyLast, SID: 1,
+		Payload: []byte("world")})
+	c := awaitTapCall(t, h.calls)
+	want := tapCall{msg: "http-response", async: true, body: "hello world"}
+	if c != want {
+		t.Fatalf("handler saw %+v, want %+v", c, want)
+	}
+
+	v := awaitFrame(t, ch, FrameVerdict)
+	if v.SID != 1 {
+		t.Fatalf("verdict sid = %d, want 1", v.SID)
+	}
+	pairs, err := ParseKV(v.Payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := PairsGet(pairs, "action"); got != "allow" {
+		t.Fatalf("verdict action = %v", got)
+	}
+
+	send(t, a, &Frame{Type: FramePing, Payload: []byte("y")})
+	for _, f := range framesUntil(t, ch, FramePong) {
+		if f.Type == FrameVerdict {
+			t.Fatal("second verdict for the tap")
+		}
+	}
+	select {
+	case c := <-h.calls:
+		t.Fatalf("second handler call: %+v", c)
+	default:
+	}
+}
+
+// LAST|TRUNCATED ends a tap with a prefix of the body: the handler
+// gets it with BodyTruncated set.
+func TestAsyncResponseTapLastTruncated(t *testing.T) {
+	h := tapRecorder{calls: make(chan tapCall, 4)}
+	a, ch, _ := tapConn(t, &Server{Handler: h})
+
+	send(t, a, tapNotify(1, true))
+	send(t, a, &Frame{Type: FrameBody, SID: 1, Payload: []byte("pre")})
+	send(t, a, &Frame{Type: FrameBody,
+		Flags: FlagBodyLast | FlagBodyTruncated, SID: 1,
+		Payload: []byte("fix")})
+
+	c := awaitTapCall(t, h.calls)
+	want := tapCall{msg: "http-response", async: true, body: "prefix",
+		trunc: true}
+	if c != want {
+		t.Fatalf("handler saw %+v, want %+v", c, want)
+	}
+	awaitFrame(t, ch, FrameVerdict)
+}
+
+// ABORT ends a tap before its copy did: the handler is never called
+// and no verdict is written, even when a stray BODY LAST follows.
+func TestAsyncResponseTapAbort(t *testing.T) {
+	h := tapRecorder{calls: make(chan tapCall, 4)}
+	a, ch, _ := tapConn(t, &Server{Handler: h})
+
+	send(t, a, tapNotify(1, true))
+	send(t, a, &Frame{Type: FrameBody, SID: 1, Payload: []byte("part")})
+	send(t, a, &Frame{Type: FrameAbort, SID: 1})
+	send(t, a, &Frame{Type: FrameBody, Flags: FlagBodyLast, SID: 1,
+		Payload: []byte("late")})
+	send(t, a, &Frame{Type: FramePing, Payload: []byte("x")})
+	for _, f := range framesUntil(t, ch, FramePong) {
+		if f.Type == FrameVerdict {
+			t.Fatalf("verdict for an aborted tap (sid %d)", f.SID)
+		}
+	}
+
+	// a later request on the conn is answered, and it is the only
+	// verdict: the aborted tap's goroutine wrote nothing.
+	send(t, a, &Frame{Type: FrameNotify, SID: 3,
+		Payload: notifyPayload("http-request", Pair{"method", "GET"})})
+	if v := awaitFrame(t, ch, FrameVerdict); v.SID != 3 {
+		t.Fatalf("verdict sid = %d, want 3", v.SID)
+	}
+	c := awaitTapCall(t, h.calls)
+	if c.msg != "http-request" {
+		t.Fatalf("handler ran for the aborted tap: %+v", c)
+	}
+	select {
+	case c := <-h.calls:
+		t.Fatalf("extra handler call: %+v", c)
+	default:
+	}
+}
+
+// The Go server advertises MaxStreams but gates nothing on it: every
+// stream gets its own goroutine. So taps parked in Handle, as many as
+// MaxStreams, cannot delay a request NOTIFY's verdict.
+func TestParkedTapsDoNotDelayRequestVerdict(t *testing.T) {
+	entered := make(chan struct{}, 4)
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	srv := &Server{MaxStreams: 2, Handler: HandlerFunc(
+		func(_ context.Context, r *Request) (*Verdict, error) {
+			if r.Msg == "http-response" {
+				entered <- struct{}{}
+				<-release
+			}
+			return Allow(), nil
+		})}
+	a, ch, _ := tapConn(t, srv)
+
+	send(t, a, tapNotify(1, true))
+	send(t, a, &Frame{Type: FrameBody, Flags: FlagBodyLast, SID: 1,
+		Payload: []byte("body")})
+	send(t, a, tapNotify(3, false))
+	for i := 0; i < 2; i++ {
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("only %d of 2 taps reached Handle", i)
+		}
+	}
+
+	send(t, a, &Frame{Type: FrameNotify, SID: 5,
+		Payload: notifyPayload("http-request", Pair{"method", "GET"})})
+	if v := awaitFrame(t, ch, FrameVerdict); v.SID != 5 {
+		t.Fatalf("verdict sid = %d, want 5 (a parked tap answered?)",
+			v.SID)
+	}
+}
+
+// A conn that drops while a tap still waits for LAST must end: the tap
+// is dropped (taps are not replayed) and serveConn returns.
+func TestConnCloseEndsOpenTap(t *testing.T) {
+	h := tapRecorder{calls: make(chan tapCall, 4)}
+	a, ch, served := tapConn(t, &Server{Handler: h})
+
+	send(t, a, tapNotify(1, true))
+	send(t, a, &Frame{Type: FrameBody, SID: 1, Payload: []byte("part")})
+	send(t, a, &Frame{Type: FramePing, Payload: []byte("x")})
+	framesUntil(t, ch, FramePong)
+	a.Close()
+
+	select {
+	case <-served:
+	case <-time.After(2 * time.Second):
+		t.Fatal("serveConn did not return after the conn closed")
+	}
+	select {
+	case c := <-h.calls:
+		t.Fatalf("handler ran for a dropped tap: %+v", c)
+	default:
+	}
+}
+
+// tapEarly answers every response tap early (an allow with its own
+// reason) and records any Handle call.
+type tapEarly struct {
+	handled chan string
+}
+
+func (h tapEarly) Handle(_ context.Context, r *Request) (*Verdict, error) {
+	h.handled <- r.Msg
+	return Allow(), nil
+}
+
+func (tapEarly) EarlyVerdict(_ context.Context, r *Request) (*Verdict, error) {
+	if r.Msg != "http-response" || !r.Async {
+		return nil, nil
+	}
+	return &Verdict{Action: "allow", Reason: "tap stop"}, nil
+}
+
+// EarlyVerdict fires for a response tap with a body: its verdict goes
+// out before LAST (it stops the engine's copy), later BODY frames are
+// ignored, and Handle never runs for the tap.
+func TestEarlyVerdictStopsAResponseTap(t *testing.T) {
+	h := tapEarly{handled: make(chan string, 4)}
+	a, ch, _ := tapConn(t, &Server{Handler: h})
+
+	send(t, a, tapNotify(1, true))
+	v := awaitFrame(t, ch, FrameVerdict)
+	if v.SID != 1 {
+		t.Fatalf("verdict sid = %d, want 1", v.SID)
+	}
+	pairs, err := ParseKV(v.Payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := PairsGet(pairs, "reason"); got != "tap stop" {
+		t.Fatalf("verdict reason = %v, want the early one", got)
+	}
+
+	send(t, a, &Frame{Type: FrameBody, SID: 1, Payload: []byte("queued")})
+	send(t, a, &Frame{Type: FrameBody, Flags: FlagBodyLast, SID: 1,
+		Payload: []byte("late")})
+	send(t, a, &Frame{Type: FramePing, Payload: []byte("x")})
+	for _, f := range framesUntil(t, ch, FramePong) {
+		if f.Type == FrameVerdict {
+			t.Fatalf("second verdict (sid %d)", f.SID)
+		}
+	}
+
+	// a later request is answered by Handle: the only Handle call
+	send(t, a, &Frame{Type: FrameNotify, SID: 3,
+		Payload: notifyPayload("http-request", Pair{"method", "GET"})})
+	if v := awaitFrame(t, ch, FrameVerdict); v.SID != 3 {
+		t.Fatalf("verdict sid = %d, want 3", v.SID)
+	}
+	select {
+	case msg := <-h.handled:
+		if msg != "http-request" {
+			t.Fatalf("Handle ran for the tap (%s)", msg)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Handle never ran for the request")
+	}
+	select {
+	case msg := <-h.handled:
+		t.Fatalf("extra Handle call (%s)", msg)
+	default:
 	}
 }

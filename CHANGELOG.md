@@ -21,8 +21,32 @@
   `weight` summed over all servers of all groups) must stay below
   `worker_connections`. Each check fails `nginx -t` instead of starting
   workers that exhaust memory or connection slots
+- Rust SDK: `Server` gained a private field, so build it with
+  `Server::new` and set its fields; a struct literal no longer
+  compiles
 
 ### Added
+- Rust SDK body sinks for response taps: `AgentHandler::body_sink`
+  returns a `BodySink` that gets a tap's BODY frames as they arrive
+  (`chunk`, `finish` at `LAST` with the truncated flag, a plain drop on
+  `ABORT`) instead of a buffered `Request`; `Flow::Stop` ends the tap
+  and stops the copy, and `NotifyView` reads the NOTIFY in place,
+  without owned fields. It keeps STR values and KV names as bytes:
+  `get_str` is strict (`None` for a value that is not UTF-8), `header`
+  and `get_bytes` read any value, and a NOTIFY whose KV names are not
+  UTF-8 is still offered to `body_sink`. A panic in sink code ends only
+  its own tap.
+  Sinks run inline on the conn's read loop, so they must stay cheap.
+  Every other stream, async request bodies included, stays buffered.
+  The Go SDK keeps its buffered API
+- Rust SDK tap budget: response taps take slots from
+  `Server::max_tap_streams` (default `None` = twice `max_streams`: a
+  tap holds its slot until its handler returns, past the point where
+  the engine frees it), never from `max_streams`, so taps never hold
+  the slots request inspection waits for. Taps of a handler without
+  `body_sink` count too. A tap that finds no slot free is skipped (no
+  handler call; a plain `allow` stops the copy) and counted in
+  `Server::stats().taps_skipped()`
 - CI `coverage` job: gcov/gcovr line, function and branch coverage
   of `module/` from the integration suite, in the job summary and
   as an HTML/Cobertura artifact
@@ -138,6 +162,9 @@
   SECURITY.md, CONTRIBUTING.md, CI workflow, issue/PR templates
 
 ### Changed
+- Rust SDK: verdicts and other frames answered in one read pass go out
+  as one batch, and a plain `allow` is sent with a pre-encoded payload;
+  no change on the wire
 - `xngin_response on` no longer inspects the IP ban 403, nor the page
   an `error_page` hop serves after a module answer (ban, deny,
   redirect, fail-close, 413), upstream-served ones included;
@@ -241,6 +268,12 @@
   child of the conn's context it stayed registered there, so a
   long-lived engine conn kept one entry per stream it ever carried.
   The context now ends when the stream does.
+- Rust SDK: an `early_verdict` that panics ends its stream at once;
+  the SDK no longer buffers the rest of its body until `LAST` (for a
+  tap, past the freed tap slot)
+- Rust SDK: a NOTIFY repeated on an open stream's sid ends the old
+  stream; before, the old stream's task removed the new one, which
+  then never got a verdict
 - An agent that sent PINGs without reading their PONGs grew its conn's
   send queue by one PONG per PING, without bound (2000 PINGs of 8 KB
   queued 16 MB). The engine now keeps at most one PONG queued
