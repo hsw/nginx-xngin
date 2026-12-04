@@ -179,7 +179,13 @@ fn parse_args(args: &[String]) -> Opts {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|a| {
+            a.into_string()
+                .unwrap_or_else(|a| die(&format!("argument {a:?} is not valid UTF-8")))
+        })
+        .collect();
     let o = parse_args(&args);
     // startup errors exit here, before anything listens
     let m = phrases::load(o.pm_file.as_deref(), o.re_file.as_deref(), &o.lists)

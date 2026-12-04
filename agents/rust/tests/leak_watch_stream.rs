@@ -839,6 +839,21 @@ fn sink_hit_out_of_finish() {
 }
 
 #[test]
+fn sink_hit_in_a_held_magic_prefix_keeps_the_engine_cut() {
+    // no Content-Encoding and a cut tap that ends inside a magic prefix
+    // ("(" is the first byte of the zstd magic): the held byte is scanned
+    // as identity at finish, and the hit there carries the engine's flag
+    let (w, rx) = watch_with(Matcher::pm("(\n", false).unwrap(), MAX_DECODED);
+    let (n, stopped) = drive(&w, &view(""), b"(", 1, true);
+    assert_eq!((n, stopped), (1, false), "held until finish");
+    let e = event(&rx);
+    assert_eq!(e["matched"], "(");
+    assert_eq!(e["truncated"], true);
+    let c = w.counters();
+    assert_eq!((c.responses, c.truncated, c.hits), (1, 1, 1));
+}
+
+#[test]
 fn sink_cut_before_any_output_is_truncated_not_an_error() {
     // a coded tap that ends before the decoder gave any output: with the
     // engine's TRUNCATED flag it is a cut copy (`truncated`, like a cut

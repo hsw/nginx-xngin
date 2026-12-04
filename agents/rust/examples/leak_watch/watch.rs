@@ -275,7 +275,6 @@ impl Sink {
     fn end(&self, engine_cut: bool, o: Outcome) {
         let c = &self.w.c;
         let truncated = engine_cut || self.cur.cut || o == Outcome::Capped;
-        inc(&c.responses);
         if truncated {
             inc(&c.truncated);
         }
@@ -289,6 +288,8 @@ impl Sink {
         if let Some(i) = self.cur.hit {
             self.emit(i, truncated);
         }
+        // last: a reader that sees this tap in `responses` sees its hit too
+        inc(&c.responses);
     }
 
     /// Write the event of a hit on pattern `i`.
@@ -344,15 +345,17 @@ impl Sink {
             Sniff::Not => {}
         }
         held.truncate(n);
-        self.feed(&[&held, data])
+        self.feed(&[&held, data], false)
     }
 
-    /// Decode and scan raw pieces, in order.
-    fn feed(&mut self, pieces: &[&[u8]]) -> Flow {
+    /// Decode and scan raw pieces, in order. `engine_cut`: as in
+    /// [`Sink::end`], for a tap that ends here.
+    fn feed(&mut self, pieces: &[&[u8]], engine_cut: bool) -> Flow {
         let Some(dec) = &mut self.dec else {
             let c = &self.w.c;
-            inc(&c.responses);
             inc(&c.unsupported);
+            // last, as in `end`
+            inc(&c.responses);
             return Flow::Stop;
         };
         let p = {
@@ -369,8 +372,8 @@ impl Sink {
         match p {
             Progress::More => return Flow::Continue,
             // a hit or the cap: the decode itself went well
-            Progress::Stopped => self.end(false, Outcome::Ok),
-            Progress::Done(o) => self.end(false, o),
+            Progress::Stopped => self.end(engine_cut, Outcome::Ok),
+            Progress::Done(o) => self.end(engine_cut, o),
         }
         Flow::Stop
     }
@@ -381,7 +384,7 @@ impl BodySink for Sink {
         self.got_body |= !data.is_empty();
         match self.sniffing.take() {
             Some(held) => self.sniff(held, data),
-            None => self.feed(&[data]),
+            None => self.feed(&[data], false),
         }
     }
 
@@ -391,9 +394,10 @@ impl BodySink for Sink {
             self.end(truncated, Outcome::Ok);
             return;
         }
-        // the body ended inside a magic prefix: identity
+        // the body ended inside a magic prefix: identity, and a hit or
+        // the cap found there ends the tap with the engine's flag
         if let Some(held) = self.sniffing.take() {
-            if self.feed(&[&held]) == Flow::Stop {
+            if self.feed(&[&held], truncated) == Flow::Stop {
                 return;
             }
         }

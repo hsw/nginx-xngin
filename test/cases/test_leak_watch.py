@@ -359,6 +359,12 @@ def test_startup_errors(tmp_path, leak_watch_bin):
         assert r.returncode == 2, (args, r.returncode, r.stderr)
         for n in names:
             assert n in r.stderr, (args, r.stderr)
+    # an argument that is not UTF-8 is a usage error, not a panic
+    for arg in [b"\xff", b"--events\xff"]:
+        r = _run(tmp_path, leak_watch_bin, "--pm-file", str(pm), arg)
+        assert r.returncode == 2, (arg, r.returncode, r.stderr)
+        assert "panicked" not in r.stderr and "UTF-8" in r.stderr, \
+            (arg, r.stderr)
     # exactly 1 MiB passes the --re-window check (made before the one
     # of --max-decoded): only --max-decoded 0 is reported
     r = _run(tmp_path, leak_watch_bin, "--re-file", str(re_ok),

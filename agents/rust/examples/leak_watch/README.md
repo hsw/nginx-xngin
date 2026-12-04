@@ -89,11 +89,13 @@ new piece with the last `--re-window` bytes in front of it (and the
 character before them, for `\b` and `^`), so a match that crosses into
 a piece is found when it starts at most `--re-window` bytes before it.
 Put as a limit on length: a match of at most `--re-window` + 1 bytes is
-always found. Count bytes, not characters: fixed text counts too, and a
-Unicode `.` can take 4 bytes. Keep bounded repeats under the window
-(`.{0,N}` with N below it) or raise `--re-window`. `$` and `\b` treat
-the end of a piece as the end of the text, so `ORA-\d{3}\b` can fire on
-`ORA-123` when `45` follows in the next piece.
+always found, unless it ends in an assertion on the byte after it
+(`\b`, `\B`, `$`), which may need the next piece. Count bytes, not
+characters: fixed text counts too, and a Unicode `.` can take 4 bytes.
+Keep bounded repeats under the window (`.{0,N}` with N below it) or
+raise `--re-window`. `$` and `\b` treat the end of a piece as the end
+of the text, so `ORA-\d{3}\b` can fire on `ORA-123` when `45` follows
+in the next piece.
 
 Regexes cost more than phrases, in two ways:
 
@@ -140,7 +142,9 @@ engine's flag comes with the last frame, so a tap that stops early (a
 hit, an unsupported coding, a corrupt stream) never sees it. The event
 of a hit therefore usually says `false`, even when the response was
 longer than `xngin_res_body_max`; it says `true` when the hit lies in
-the piece that went past `--max-decoded`.
+the piece that went past `--max-decoded`, or in bytes held until the
+last frame of a cut tap (decoder output, or a body that ended inside a
+gzip/zstd magic prefix).
 
 ## Events
 
@@ -188,7 +192,9 @@ pipeline needs one, add a field in `Sink::emit` (`watch.rs`) or map
 
 Events go to a writer thread through a queue of 16384 lines. When it is
 full the event is dropped (`events_dropped`); a scan never waits for
-the log.
+the log. The thread flushes each time its queue runs empty: events still
+queued or buffered when the agent is killed (SIGTERM, SIGKILL) or
+crashes are lost.
 
 `--events PATH` is opened once, at startup, and never reopened. A
 logrotate that renames the file leaves the agent writing to the renamed
