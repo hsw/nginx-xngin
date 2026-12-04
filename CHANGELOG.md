@@ -23,6 +23,9 @@
   workers that exhaust memory or connection slots
 
 ### Added
+- CI `coverage` job: gcov/gcovr line, function and branch coverage
+  of `module/` from the integration suite, in the job summary and
+  as an HTML/Cobertura artifact
 - `xngin_response async`: a passive response tap. The engine copies
   the first `xngin_res_body_max` body bytes to the agent (NOTIFY
   `ASYNC`, BODY frames, `LAST` or `LAST|TRUNCATED`) while the response

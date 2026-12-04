@@ -44,6 +44,60 @@ jobs:
           XNGIN_MODULE_SO: ${{ github.workspace }}/nginx-1.31.8/objs/ngx_http_xngin_module.so
         run: python3 -m pytest test/cases -q -rfExX
 
+  # Line/branch/function coverage of module/ from the integration
+  # suite: gcov counters from a --coverage -O0 build, reported with
+  # gcovr. GitHub has no native coverage view: the Markdown table goes
+  # to the job summary, the HTML report and Cobertura XML to the
+  # coverage artifact. Not a gate: test failures are gated by the
+  # integration job, and the job fails only if no report comes out.
+  # Counters are written when a process exits cleanly; code run only in
+  # a process killed by SIGKILL shows as uncovered. No HTTP/3 (see the
+  # integration job).
+  coverage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with: { python-version: '3.12' }
+      - uses: actions/setup-go@v6
+        with: { go-version: '1.22', cache: false }
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libpcre2-dev zlib1g-dev libssl-dev
+      - name: build nginx + module with --coverage
+        run: |
+          curl -fsSL https://nginx.org/download/nginx-1.31.8.tar.gz | tar xz
+          cd nginx-1.31.8
+          ./configure --add-dynamic-module=$GITHUB_WORKSPACE/module \
+                      --with-http_ssl_module --with-http_v2_module \
+                      --with-http_slice_module \
+                      --with-cc-opt='--coverage -O0 -g' \
+                      --with-ld-opt='--coverage' \
+                      --prefix=$PWD/../install
+          make -j"$(nproc)" && make install
+      - run: pip install pytest brotli 'gcovr==8.*'
+      - name: integration tests (counters only)
+        env:
+          XNGIN_NGINX_BIN: ${{ github.workspace }}/install/sbin/nginx
+          XNGIN_MODULE_SO: ${{ github.workspace }}/nginx-1.31.8/objs/ngx_http_xngin_module.so
+        run: |
+          python3 -m pytest test/cases -q -rfE \
+            || echo "::warning::tests failed in the coverage build; the integration job gates them"
+      - name: coverage report
+        run: |
+          mkdir -p coverage/html
+          gcovr --root . --filter module/ \
+                --object-directory nginx-1.31.8/objs/addon/module \
+                --txt-summary \
+                --markdown coverage/coverage.md \
+                --cobertura coverage/coverage.xml \
+                --html-details coverage/html/index.html
+          cat coverage/coverage.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: coverage
+          path: coverage
+
   # Memory-error job following the nginx development guide,
   # "Debugging memory issues":
   # https://nginx.org/en/docs/dev/development_guide.html#debug_memory
