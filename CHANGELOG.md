@@ -33,6 +33,9 @@
   tail of earlier output in front for matches across pieces; identity
   bodies pass through whole and uncapped, as in `decode_prefix`, with
   no tail. Memory per stream does not grow with the body or the cap
+- CI `coverage` job: gcov/gcovr line, function and branch coverage
+  of `module/` from the integration suite, in the job summary and
+  as an HTML/Cobertura artifact
 - `xngin_response async`: a passive response tap. The engine copies
   the first `xngin_res_body_max` body bytes to the agent (NOTIFY
   `ASYNC`, BODY frames, `LAST` or `LAST|TRUNCATED`) while the response
@@ -241,6 +244,11 @@
   instead of only under eviction pressure
 
 ### Fixed
+- An `xngin_response on` allow verdict that sets status 204 or 304 no
+  longer writes a body after the headers: the held body, a `res-body`
+  replacement, and upstream bytes that arrive after an early verdict
+  are dropped. Before, the next response on the keep-alive
+  connection started with those bytes
 - A subrequest (e.g. `mirror`) into an `xngin_response on` location
   no longer strips `Range`: it removed it from the header list the
   subrequest shares with the main request
@@ -373,3 +381,8 @@
 - `res-body` swallow loop now advances `file_pos` for `in_file`
   buffers — a forwarded chain would have re-emitted the file range
   from the start
+- Go SDK: when an engine conn closed while a stream was still open (a
+  body awaiting `LAST`, or a handler blocked on its context), the
+  conn goroutine waited for that stream before cancelling the conn's
+  context, so it never returned and its goroutines leaked. The conn
+  now cancels its streams first, then stops the writer and waits
