@@ -274,6 +274,11 @@
   instead of only under eviction pressure
 
 ### Fixed
+- h2 fingerprint: the capture buffer (up to 8 KiB) and the header
+  block buffer were freed only on the window-exceeded path; after a
+  fingerprint completed they stayed allocated for the life of the
+  connection. Both are freed once the fingerprint is done, and the
+  header block buffer frees its old copy when it grows
 - Go SDK: each stream's context was cancelled only on ABORT. As a
   child of the conn's context it stayed registered there, so a
   long-lived engine conn kept one entry per stream it ever carried.
