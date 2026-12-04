@@ -14,13 +14,17 @@ class Backend:
     pace=0.0, cut=None)}.  The body goes out in `chunk`-byte writes.
     `cut`: close the connection after that many body bytes (premature
     close). `head_delay`: sleep before the status line. `delay`: sleep
-    before the body. `pace`: sleep after every chunk. Unknown path ->
-    404."""
+    before the body. `pace`: sleep after every chunk. `gate`: (n,
+    threading.Event): send the head and the first n body bytes in one
+    write, then wait for the event (at most 10 s) before the rest.
+    Unknown path -> 404.  `done` lists the paths whose reply went out
+    in full."""
 
     def __init__(self, routes):
         self.routes = routes
         self.hits = []
         self.req_headers = []     # per hit, lower-case header dict
+        self.done = []            # paths whose whole reply was sent
         self.sock = socket.socket()
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.sock.bind(("127.0.0.1", 0))
@@ -74,7 +78,10 @@ class Backend:
                     c.sendall(b"HTTP/1.1 404 Not Found\r\n"
                               b"Content-Length: 0\r\n\r\n")
                     continue
-                if not self._reply(c, method, rt):
+                ok = self._reply(c, method, rt)
+                if rt.get("cut") is None:
+                    self.done.append(path)
+                if not ok:
                     return
         except OSError:
             pass
@@ -96,15 +103,26 @@ class Backend:
             head.append("Transfer-Encoding: chunked")
         else:
             head.append("Connection: close")
-        c.sendall(("\r\n".join(head) + "\r\n\r\n").encode("latin-1"))
+        head = ("\r\n".join(head) + "\r\n\r\n").encode("latin-1")
         if method == "HEAD" or status in (204, 304):
+            c.sendall(head)
             return mode != "close"
-        if rt.get("delay"):
-            time.sleep(rt["delay"])
         cut = rt.get("cut")
         data = body if cut is None else body[:cut]
+        start = 0
+        if rt.get("gate"):
+            start, ev = rt["gate"]
+            first = data[:start]
+            if mode == "chunked":
+                first = b"%x\r\n" % len(first) + first + b"\r\n"
+            c.sendall(head + first)
+            ev.wait(10)
+        else:
+            c.sendall(head)
+        if rt.get("delay"):
+            time.sleep(rt["delay"])
         step = rt.get("chunk", 4096)
-        for i in range(0, len(data), step):
+        for i in range(start, len(data), step):
             part = data[i:i + step]
             if mode == "chunked":
                 c.sendall(b"%x\r\n" % len(part) + part + b"\r\n")
