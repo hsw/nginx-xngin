@@ -225,6 +225,20 @@
   instead of only under eviction pressure
 
 ### Fixed
+- An agent that sent PINGs without reading their PONGs grew its conn's
+  send queue by one PONG per PING, without bound (2000 PINGs of 8 KB
+  queued 16 MB). The engine now keeps at most one PONG queued
+  per conn and queues none while the conn is over its `send_queue` mark
+- An AGENT_HELLO `max-frame-size` too small for any frame (e.g. 6) left
+  the conn unusable, and the lowered value outlived the conn: no
+  reconnect of it became ready again until a reload. A `max-frame-size`
+  below 1024 now fails the handshake, and a conn's negotiated
+  `max-frame-size`, `max-streams` and capabilities reset when it closes
+- A second AGENT_HELLO on a ready conn renegotiated its limits under
+  live streams and reset its missed-PONG count. It now closes the conn
+  as a protocol error
+- SPEC §3.4 claimed `frame-id` enables replay detection; the engine
+  does not check received frame-ids, and the spec now says so
 - A subrequest (e.g. `mirror`) into an `xngin_response on` location
   no longer strips `Range`: it removed it from the header list the
   subrequest shares with the main request
