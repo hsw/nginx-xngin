@@ -1366,6 +1366,80 @@ def test_tap_skips_own_deny_error_page(stack, target):
         be.close()
 
 
+# an error_page target that holds (`on`) or taps (`async`): direct hits
+# are inspected, so a page served after a module answer would be too
+_EP_TARGET = {
+    "on": "xngin_enable on; xngin_group waf; xngin_internal off; "
+          "xngin_response on;",
+    "async": "xngin_group waf; xngin_response async;",
+}
+
+
+def _ep_target(mode):
+    return ("location = /err.html { " + _EP_TARGET[mode]
+            + " default_type text/html; "
+              "return 200 \"<html>denied</html>\"; }\n")
+
+
+@pytest.mark.parametrize("target", ["on", "async"])
+@pytest.mark.parametrize("mode", ["off", "on", "async"])
+def test_ban_error_page_never_inspected(stack, mode, target):
+    """the IP-ban 403 is the module's own answer in every
+    xngin_response mode of the banned location: the page an error_page
+    hop serves for it is neither held nor tapped"""
+    rules = dict(ALLOW, res_default={"action": "allow"}, rules=[
+        {"match": {"uri_contains": "/ban"},
+         "verdict": {"action": "allow"},
+         "behavior": {"control": {"op": "ban-ip", "ip": "127.0.0.1",
+                                  "ttl": 60}}}])
+    be = Backend({"/b/p": {"headers": {"Content-Type": "text/html"},
+                           "body": HTML}})
+    try:
+        s = stack(agents_rules=[rules], loc_blocks=(
+            f"location /b/ {{ xngin_enable on; xngin_group waf; "
+            f"xngin_response {mode}; error_page 403 /err.html; "
+            f"proxy_pass http://127.0.0.1:{be.port}; }}\n"
+            + _ep_target(target))).start()
+        # control: the page reached directly is inspected
+        assert raw_get(s.listen_port, "/err.html")[0] == 200
+        wait_stats(s.agents[0], lambda x: x["res_notifies"] >= 1)
+        assert s.request("/ban")[0] == 200
+        time.sleep(0.3)
+        st, _, body, _ = raw_get(s.listen_port, "/b/p")
+        assert st == 403 and body == b"<html>denied</html>"
+        time.sleep(0.7)
+        assert s.agents[0].stats()["res_notifies"] == 1
+        assert [r["uri"] for r in res_streams(s.agents[0])] == \
+            ["/err.html"]
+    finally:
+        be.close()
+
+
+@pytest.mark.parametrize("target", ["on", "async"])
+def test_hold_deny_error_page_never_inspected(stack, target):
+    """a response deny without a body hands its status to error_page:
+    that page is the module's answer, neither held nor tapped again"""
+    rules = dict(ALLOW, res_default={"action": "allow"}, res_rules=[{
+        "match": {"uri_contains": "/d/"},
+        "verdict": {"action": "deny", "status": 403}}])
+    be = Backend({"/d/p": {"headers": {"Content-Type": "text/html"},
+                           "body": HTML}})
+    try:
+        s = stack(agents_rules=[rules], loc_blocks=(
+            "location /d/ { xngin_enable on; xngin_group waf; "
+            "xngin_response on; xngin_timeout 2s; "
+            "error_page 403 /err.html; "
+            f"proxy_pass http://127.0.0.1:{be.port}; }}\n"
+            + _ep_target(target))).start()
+        st, _, body, _ = raw_get(s.listen_port, "/d/p")
+        assert st == 403 and body == b"<html>denied</html>"
+        time.sleep(0.7)
+        assert s.agents[0].stats()["res_notifies"] == 1
+        assert [r["uri"] for r in res_streams(s.agents[0])] == ["/d/p"]
+    finally:
+        be.close()
+
+
 def test_tap_max_streams_one(stack):
     """on a group that also serves request inspection, a conn that
     negotiated max-streams 1 admits no tap (half of 1 rounds down to

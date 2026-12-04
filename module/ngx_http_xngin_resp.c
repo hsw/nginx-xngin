@@ -2897,6 +2897,7 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
                consumes the hold's count ref. */
             ctx->resp_hold = 0;
             ctx->resp_sent = 1;
+            ctx->own_resp = 1;      /* also past an error_page hop */
             ctx->res_body_set = 0;
             ctx->resp_counted = 0;
             ngx_http_xngin_resp_finalize(r, r->headers_out.status);

@@ -1852,8 +1852,9 @@ ngx_http_xngin_ctx_new(ngx_http_request_t *r)
 }
 
 
-/* a ctx for the tap alone: none exists with xngin_response off, so it
-   must not pick up response mutations an earlier hop persisted */
+/* a ctx with no request inspection behind it (a tap, a ban outside
+   hold mode): it must not pick up response mutations an earlier hop
+   persisted */
 ngx_http_xngin_ctx_t *
 ngx_http_xngin_tap_ctx_new(ngx_http_request_t *r)
 {
@@ -1956,19 +1957,19 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
                                     &r->connection->addr_text,
                                     lcf->groups))
     {
-        /* the 403 page is the module's own answer: never tapped */
-        if (ctx == NULL && lcf->response == XNAP_RESP_ASYNC) {
-            ctx = ngx_http_xngin_tap_ctx_new(r);
-
-        } else if (ctx == NULL && lcf->response == XNAP_RESP_ON) {
-            ctx = ngx_http_xngin_ctx_new(r);
+        /* the 403 page is the module's own answer: never held or
+           tapped, here or after an error_page hop (which finds own_resp
+           on this ctx's cleanup).  Outside hold mode the ctx carries
+           nothing else, like a tap's */
+        if (ctx == NULL) {
+            ctx = (lcf->response == XNAP_RESP_ON)
+                  ? ngx_http_xngin_ctx_new(r)
+                  : ngx_http_xngin_tap_ctx_new(r);
             if (ctx == NULL) {
                 return NGX_HTTP_INTERNAL_SERVER_ERROR;
             }
         }
-        if (ctx) {
-            ctx->own_resp = 1;
-        }
+        ctx->own_resp = 1;
         if (ngx_http_discard_request_body(r) != NGX_OK) {
             return NGX_HTTP_INTERNAL_SERVER_ERROR;
         }
