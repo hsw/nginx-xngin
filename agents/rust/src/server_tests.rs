@@ -2123,3 +2123,48 @@ async fn conn_close_ends_streams_awaiting_last() {
     assert_eq!(n, 0, "unexpected frames after close");
     assert!(!handled.load(Ordering::SeqCst), "handle ran without LAST");
 }
+
+/// An accept error does not end the listener. `EMFILE` (no descriptor
+/// for the next conn) is counted and waited out; an aborted conn is
+/// skipped. The conn accepted after them gets its handshake.
+#[tokio::test]
+async fn accept_errors_do_not_end_the_listener() {
+    use std::collections::VecDeque;
+    use std::io::{Error, ErrorKind};
+
+    let srv = server_with(
+        Gated {
+            gate: Arc::new(Notify::new()),
+        },
+        256,
+        None,
+    );
+    let (stats, cfg) = (srv.stats(), srv.conn_cfg());
+    let (mut client, server) = tokio::io::duplex(64 * 1024);
+    let emfile = || Error::from_raw_os_error(24); // EMFILE on Linux and BSDs
+    let mut script: VecDeque<std::io::Result<Box<dyn Io>>> = VecDeque::from([
+        Err(emfile()),
+        Err(emfile()),
+        Err(Error::from(ErrorKind::ConnectionAborted)),
+        Ok(Box::new(server) as Box<dyn Io>),
+    ]);
+    let accept = move || {
+        let next = script.pop_front();
+        async move {
+            match next {
+                Some(r) => r,
+                None => std::future::pending().await,
+            }
+        }
+    };
+
+    let t0 = std::time::Instant::now();
+    let task = tokio::spawn(accept_loop(accept, Arc::new(srv.handler), cfg));
+    tokio::time::timeout(Duration::from_secs(5), handshake(&mut client))
+        .await
+        .expect("the conn after the accept errors is served");
+    assert!(t0.elapsed() >= 2 * ACCEPT_PAUSE, "{:?}", t0.elapsed());
+    assert_eq!(stats.accept_errors(), 2);
+    assert!(!task.is_finished());
+    task.abort();
+}

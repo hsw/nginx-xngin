@@ -8,6 +8,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Request is one NOTIFY stream delivered to a Handler.
@@ -210,13 +211,33 @@ type Server struct {
 	conns   map[*writeQueue]struct{}
 }
 
-// Serve accepts XNAP connections on l until it is closed.
+// acceptPause is how long Serve waits after a temporary accept error.
+// Out of descriptors (EMFILE, ENFILE), every accept fails until
+// something is freed, so retrying at once would spin.
+const acceptPause = 100 * time.Millisecond
+
+// Serve accepts XNAP connections on l until it is closed, and returns
+// the error that ended it. A temporary accept error (one whose
+// Temporary method says so, as EMFILE and ENFILE do) does not end it:
+// the first of a run is logged, and Serve waits 100 ms before the next
+// accept, as net/http does. Any other error is returned.
 func (s *Server) Serve(l net.Listener) error {
+	failing := false
 	for {
 		c, err := l.Accept()
 		if err != nil {
-			return err
+			var t interface{ Temporary() bool }
+			if errors.Is(err, net.ErrClosed) || !errors.As(err, &t) || !t.Temporary() {
+				return err
+			}
+			if !failing && s.Logger != nil {
+				s.Logger.Printf("xngin: accept: %v; retrying every %v", err, acceptPause)
+			}
+			failing = true
+			time.Sleep(acceptPause)
+			continue
 		}
+		failing = false
 		go s.serveConn(c)
 	}
 }

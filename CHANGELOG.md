@@ -298,6 +298,15 @@
   instead of only under eviction pressure
 
 ### Fixed
+- Both SDKs: `Server::listen` (Rust) and `Server.Serve` (Go) returned
+  on any accept error, so an agent out of file descriptors (`EMFILE`)
+  stopped serving, and usually exited. Rust now waits 100 ms after an
+  accept error and accepts again; a conn aborted or reset before it was
+  taken is skipped at once. The errors are counted in
+  `ServerStats::accept_errors`, and the first of a run is written to
+  stderr. Go does the same for a temporary error (`EMFILE`, `ENFILE`),
+  as `net/http` does, and logs it through `Server.Logger`; any other
+  error, the listener's close included, still ends `Serve`
 - JA4H: the cookie field count had no cap. A Cookie of `;` is one
   field per byte, each one pushed into a doubling array and sorted, so
   any client could buy a large sort and pool allocation per request.
