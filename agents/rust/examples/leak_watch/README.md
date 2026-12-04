@@ -36,7 +36,7 @@ cargo run --release --example leak_watch -- \
 | `--re-file FILE` | — | a list of regexes |
 | `--pm-icase` | off | phrases match in any ASCII case |
 | `--re-icase` | off | every regex is case-insensitive unless it says `(?-i)` |
-| `--re-window N` | 4096 | bytes before a new piece of body that a regex match may start in |
+| `--re-window N` | 4096 | bytes before a new piece of body that a regex match may start in; at most 1048576 (1 MiB) |
 | `--events PATH\|-` | `-` | event log, appended to; `-` is stdout |
 | `--max-decoded N` | 65536 | decoded bytes scanned per response |
 | `--stats-interval S` | 60 | seconds between stats lines on stderr; `0`: none |
@@ -48,7 +48,7 @@ exits with status 2 before anything listens: both lists or neither, an
 unreadable (named by its path) or empty list, a bad regex (named by its
 line number), a switch of the other list kind (`--pm-icase` with
 `--re-file`, `--re-icase` or `--re-window` with `--pm-file`), a
-malformed number, or `--max-decoded 0`.
+malformed number, `--re-window` above 1 MiB, or `--max-decoded 0`.
 
 ## Lists
 
@@ -214,7 +214,7 @@ leak_watch: stats responses=N truncated=N decode_partial=N decode_error=N unsupp
 | `responses` | taps that got a sink and ended: the last frame, a hit, the cap, the end of decoding or an unsupported coding. Not a tap the engine aborted or the conn lost, nor a skipped one |
 | `truncated` | responses not scanned whole (see Decoding and sizes) |
 | `decode_partial` | coded bodies corrupt after some output (a body the engine cut counts as `truncated` instead) |
-| `decode_error` | coded bodies corrupt before any output |
+| `decode_error` | coded bodies corrupt before any output (a body the engine cut counts as `truncated` instead) |
 | `unsupported` | responses with a list of codings or an unknown one, not scanned |
 | `no_encoding` | taps without `Content-Encoding`, counted when the tap starts |
 | `sniffed` | of those, bodies decoded by their magic bytes, counted when sniffed |

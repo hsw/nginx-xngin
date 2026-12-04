@@ -20,6 +20,10 @@ use regex::bytes::{RegexBuilder, RegexSet, RegexSetBuilder};
 /// crossing into it may start in.
 pub const RE_WINDOW: usize = 4096;
 
+/// Largest `--re-window` (1 MiB): every regex scan keeps that many bytes
+/// per tap.
+pub const RE_WINDOW_MAX: usize = 1 << 20;
+
 /// `--pm-icase`, `--re-icase` and `--re-window`.
 pub struct ListOpts {
     pub pm_icase: bool,
@@ -200,7 +204,7 @@ impl Scan {
         if win.is_empty() {
             // room for the tail too: a body of same-sized pieces grows the
             // buffer once
-            win.reserve(data.len() + m.keep() + CTX_MAX);
+            win.reserve(data.len().saturating_add(m.keep()).saturating_add(CTX_MAX));
         }
         match m.engine {
             Engine::Pm { icase: true, .. } => win.extend(data.iter().map(u8::to_ascii_lowercase)),

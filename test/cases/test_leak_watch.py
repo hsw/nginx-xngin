@@ -334,6 +334,11 @@ def test_startup_errors(tmp_path, leak_watch_bin):
         # a switch of the other list kind
         (("--pm-file", str(pm), "--re-icase"), ["--re-icase"]),
         (("--pm-file", str(pm), "--re-window", "100"), ["--re-window"]),
+        # --re-window is at most 1 MiB
+        (("--re-file", str(re_ok), "--re-window", "1048577"),
+         ["--re-window is at most 1048576"]),
+        (("--re-file", str(re_ok), "--re-window", "18446744073709551615"),
+         ["--re-window is at most 1048576"]),
         (("--re-file", str(re_ok), "--pm-icase"), ["--pm-icase"]),
         # numbers
         (("--pm-file", str(pm), "--max-decoded", "0"), ["--max-decoded"]),
@@ -344,6 +349,13 @@ def test_startup_errors(tmp_path, leak_watch_bin):
         assert r.returncode == 2, (args, r.returncode, r.stderr)
         for n in names:
             assert n in r.stderr, (args, r.stderr)
+    # exactly 1 MiB passes the --re-window check (made before the one
+    # of --max-decoded): only --max-decoded 0 is reported
+    r = _run(tmp_path, leak_watch_bin, "--re-file", str(re_ok),
+             "--re-window", "1048576", "--max-decoded", "0")
+    assert r.returncode == 2, r.stderr
+    assert "--max-decoded" in r.stderr and "--re-window" not in r.stderr, \
+        r.stderr
 
 
 def test_stats_line(stack, tmp_path, leak_watch_bin):

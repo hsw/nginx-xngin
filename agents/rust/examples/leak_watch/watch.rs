@@ -258,9 +258,10 @@ impl Sink {
             inc(&c.truncated);
         }
         match o {
-            // a cut tap ends a coded stream mid-way: truncated, not partial
+            // a cut tap ends a coded stream mid-way, before or after some
+            // output: truncated, not partial or error
             Outcome::Partial if !flag => inc(&c.decode_partial),
-            Outcome::Error => inc(&c.decode_error),
+            Outcome::Error if !flag => inc(&c.decode_error),
             _ => {}
         }
         if let Some(i) = self.cur.hit {

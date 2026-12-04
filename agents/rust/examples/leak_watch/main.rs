@@ -130,6 +130,12 @@ fn parse_args(args: &[String]) -> Opts {
     if re_file.is_some() && pm_icase {
         die("--pm-icase goes with --pm-file, not --re-file");
     }
+    if re_window.is_some_and(|w| w > phrases::RE_WINDOW_MAX) {
+        die(&format!(
+            "--re-window is at most {} (1 MiB)",
+            phrases::RE_WINDOW_MAX
+        ));
+    }
     if max_decoded == 0 {
         die("--max-decoded must be at least 1");
     }

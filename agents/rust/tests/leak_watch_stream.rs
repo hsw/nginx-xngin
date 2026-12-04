@@ -838,6 +838,26 @@ fn sink_hit_out_of_finish() {
 }
 
 #[test]
+fn sink_cut_before_any_output_is_truncated_not_an_error() {
+    // a coded tap that ends before the decoder gave any output: with the
+    // engine's TRUNCATED flag it is a cut copy (`truncated`, like a cut
+    // after some output), without it a corrupt body (`decode_error`)
+    let data = gz(&page(5_000));
+    for (flag, want) in [(true, (1, 1, 0, 0)), (false, (1, 0, 0, 1))] {
+        let (w, rx) = pm_watch();
+        let (_, stopped) = drive(&w, &view("gzip"), &data[..5], 5, flag);
+        assert!(!stopped);
+        assert!(rx.try_recv().is_err());
+        let c = w.counters();
+        assert_eq!(
+            (c.responses, c.truncated, c.decode_partial, c.decode_error),
+            want,
+            "TRUNCATED flag {flag}"
+        );
+    }
+}
+
+#[test]
 fn sink_cap_is_the_same_for_identity_and_coded() {
     // --max-decoded 4096: output past it is truncated, a body of exactly
     // the cap is whole, whatever the coding; a hit in the piece that goes
