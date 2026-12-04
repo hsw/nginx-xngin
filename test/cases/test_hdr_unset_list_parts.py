@@ -11,6 +11,7 @@ parent's header storage and must not rewrite the parent's headers.
 
 import json
 import socket
+import time
 
 import pytest
 
@@ -196,6 +197,33 @@ def test_unset_keeps_cookie_lookup(stack, raw_backend, pad):
     assert "exited on signal" not in s.error_log()
 
 
+@pytest.mark.parametrize("pad", [0, 20])
+def test_unset_keeps_cookie_lookup_proxied(stack, raw_backend, pad):
+    """proxy_pass, unlike SCGI, never relinks the header list, so after
+    the unset $cookie_c is read through the chain the module rebuilt
+    from headers_in.cookie alone: the last Cookie must still be
+    reachable from the first."""
+    be = raw_backend({"/": _echo_list})
+    rules = {"default": {"action": "allow"},
+             "rules": [{"match": {"uri_contains": "/c/"},
+                        "verdict": {"action": "allow",
+                                    "hdr_unset": ["x-gone"]}}]}
+    inner = (f"proxy_pass http://{be.addr}; "
+             "add_header X-Cookie-A $cookie_a always; "
+             "add_header X-Cookie-C $cookie_c always;")
+    s = stack(agents_rules=[rules], loc_blocks=_loc("/c/", inner)).start()
+    hdrs = ([("x-gone", "1"), ("Cookie", "a=1")] + _pad(pad)
+            + [("Cookie", "b=2"), ("x-mid", "m"), ("Cookie", "c=3")])
+    want = [[k.lower(), v] for k, v in hdrs if k != "x-gone"]
+    for _ in range(3):
+        status, rh, body = _send(s.listen_port, "/c/t", hdrs)
+        assert b" 200 " in status.encode(), status
+        assert rh.get("x-cookie-a") == "1"
+        assert rh.get("x-cookie-c") == "3"
+        assert _client_view(json.loads(body)) == want
+    assert "exited on signal" not in s.error_log()
+
+
 def _between(body, a, b):
     return body.split(a, 1)[1].split(b, 1)[0]
 
@@ -263,9 +291,10 @@ def _echo_list_body(c, req):
                                         (18, "first"), (30, "first"),
                                         (70, "first"), (150, "last")])
 def test_push_after_unset_trims_parts(stack, raw_backend, pads, te_at):
-    """A req-body rewrite unsets Transfer-Encoding and then adds
-    Content-Length: the add goes to the list's tail as the removal left
-    it, so a part the removal emptied must be gone from the list."""
+    """A req-body rewrite adds Content-Length before it unsets
+    Transfer-Encoding, so the removal also slides the header just pushed
+    onto the tail and trims the parts it empties: upstream gets the new
+    Content-Length, the pads in order and no Transfer-Encoding."""
     be = raw_backend({"/": _echo_list_body})
     rules = {"default": {"action": "allow"},
              "rules": [{"match": {"uri_contains": "/rb/"},
@@ -301,6 +330,39 @@ def test_push_after_unset_trims_parts(stack, raw_backend, pads, te_at):
         assert [h for h in got["h"] if h[0].startswith("x-p")] == \
             [[k, v] for k, v in pad]
         assert not [h for h in got["h"] if h[0] == "transfer-encoding"]
+    assert "exited on signal" not in s.error_log()
+
+
+# Host and Connection come first: with 18 or 38 pads x-gone is alone
+# in the last part, so its removal empties that part; with 17 or 19 it
+# shares its part with other headers
+@pytest.mark.parametrize("pads", [17, 18, 19, 38])
+def test_chain_push_after_unset_emptied_tail(stack, raw_backend, pads):
+    """Step 1 unsets the only header of the list's last part, step 2
+    adds a header. The removal leaves the list ending at its new tail:
+    step 2's NOTIFY no longer carries the removed header, and the added
+    header reaches upstream after the pads."""
+    be = raw_backend({"/": _echo_list})
+    unset = {"default": {"action": "allow", "hdr_unset": ["x-gone"]},
+             "rules": []}
+    add = {"default": {"action": "allow", "hdr_set": {"x-added": "1"}},
+           "rules": []}
+    loc = ("location /ch/ { xngin_enable on; xngin_group s1; "
+           "xngin_group s2; xngin_timeout 2s; "
+           f"proxy_pass http://{be.addr}; }}\n")
+    s = stack(agents_rules=[unset, add],
+              extra_groups={"s1": [0], "s2": [1]}, loc_blocks=loc).start()
+    pad = _pad(pads)
+    want = [[k, v] for k, v in pad] + [["x-added", "1"]]
+    for _ in range(3):
+        status, _, body = _send(s.listen_port, "/ch/t",
+                                pad + [("x-gone", "1")])
+        assert b" 200 " in status.encode(), status
+        assert _client_view(json.loads(body)) == want
+    time.sleep(0.7)   # the stub agent rewrites its stats every 0.5 s
+    seen = [h[0] for h in s.agents[1].stats()["last_notify"]["headers"]]
+    assert "x-gone" not in seen
+    assert [h for h in seen if h.startswith("x-p")] == [k for k, _ in pad]
     assert "exited on signal" not in s.error_log()
 
 
