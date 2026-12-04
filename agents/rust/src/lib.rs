@@ -7,10 +7,12 @@ pub mod tls;
 pub mod proto;
 pub mod server;
 pub mod decode;
+pub mod sink;
 
 pub use proto::*;
 pub use server::*;
 pub use decode::*;
+pub use sink::{BodySink, Flow, NotifyView};
 
 #[cfg(test)]
 #[path = "proto_tests.rs"]
@@ -27,3 +29,7 @@ mod server_tests;
 #[cfg(test)]
 #[path = "decode_tests.rs"]
 mod decode_tests;
+
+#[cfg(test)]
+#[path = "sink_tests.rs"]
+mod sink_tests;
