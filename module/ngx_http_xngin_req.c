@@ -736,15 +736,22 @@ ngx_http_xngin_send_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
 
 /* upper bound for the encoded NOTIFY payload — cheap over-estimate so
    the frame can be encoded straight into a send pkt without a staging
-   copy; a miss just falls back to the pool wbuf + copy path */
+   copy; a miss just falls back to the pool wbuf + copy path.
+   *slimmable (may be NULL) gets the raw bytes of the optional bulk
+   fields a slim NOTIFY drops (ch-raw, quic-tp, ja4h-raw): only those
+   the full encode emits and the bound counts, so it is a lower bound
+   for what slim saves and bound - *slimmable still bounds the slim
+   NOTIFY */
 size_t
-ngx_http_xngin_notify_bound(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
+ngx_http_xngin_notify_bound(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
+    size_t *slimmable)
 {
     ngx_list_part_t           *part;
     ngx_table_elt_t           *h;
     ngx_uint_t                 i;
     ngx_http_xngin_loc_conf_t *lcf;
     size_t                     bound = 1024;   /* fixed fields + TLS strings */
+    size_t                     opt = 0;
 
     lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
 
@@ -772,7 +779,10 @@ ngx_http_xngin_notify_bound(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
             h = part->elts;
             i = 0;
         }
-        if (h[i].hash == 0) {
+        /* only what emit_headers puts on the wire: an excluded header
+           would size (and charge to the send queue) a pkt far over
+           the encoded frame */
+        if (h[i].hash == 0 || !ngx_http_xngin_hdr_pass(lcf, &h[i].key)) {
             continue;
         }
         bound += h[i].key.len + h[i].value.len + 24;
@@ -791,6 +801,10 @@ ngx_http_xngin_notify_bound(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
             bound += hello->ja4.len + hello->ja4one.len + hello->ja4l.len
                      + hello->ch_raw.len
                      + hello->quic_tp.len + hello->quic_tps.len;
+
+            if (hello->tlsfp) {
+                opt += hello->ch_raw.len + hello->quic_tp.len;
+            }
         }
     }
 #endif
@@ -818,9 +832,17 @@ ngx_http_xngin_notify_bound(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
     if (ctx && lcf->ja4h_inspect) {
         ngx_http_xngin_req_ja4h(r, ctx);
         bound += ctx->ja4h.len + ctx->ja4h_raw.len;
+
+        if (ctx->ja4h.len) {
+            opt += ctx->ja4h_raw.len;
+        }
     }
 
     bound += 512;   /* kv name/type/len overhead */
+
+    if (slimmable) {
+        *slimmable = opt;
+    }
 
     return bound;
 }
@@ -1052,12 +1074,13 @@ ngx_http_xngin_dispatch(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
     ngx_http_xngin_conn_t      *conn;
     ngx_xnap_pkt_t             *pkt;
     u_char                     *buf;
-    size_t                      bound;
+    size_t                      bound, opt;
     uint32_t                    flags = 0;
     ngx_int_t                   rc;
     int64_t                     t0, t1;
     unsigned                    has_body = 0;
     unsigned                    sent_notify = 0;
+    unsigned                    slim;
 
     t0 = ngx_http_xngin_t0();
 
@@ -1098,15 +1121,33 @@ ngx_http_xngin_dispatch(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
     }
 
     /* fast path: encode the NOTIFY straight into a send pkt — no
-       staging buffer, no payload memcpy */
-    bound = ngx_http_xngin_notify_bound(r, ctx);
-    buf = ngx_http_xngin_conn_pkt_reserve(conn, bound, &pkt);
-    if (buf) {
+       staging buffer, no payload memcpy.  Over the negotiated frame
+       cap the optional bulk fields (ch-raw, ja4h-raw, quic-tp) are
+       dropped and the slim NOTIFY goes into a new pkt; when those
+       fields alone exceed the cap the full one can never fit, so
+       slim is encoded straight away */
+    bound = ngx_http_xngin_notify_bound(r, ctx, &opt);
+    slim = (ngx_http_xngin_frame_fits(conn, ctx->stream_id, ctx->frame_id,
+                                      opt) != NGX_OK);
+    if (slim) {
+        bound -= opt;
+    }
+
+    for ( ;; ) {
+        buf = ngx_http_xngin_conn_pkt_reserve(conn, bound, &pkt);
+        if (buf == NULL) {
+            break;
+        }
+
         ngx_xnap_wbuf_init_fixed(&wb, buf, buf + bound);
-        if (ngx_http_xngin_build_notify(r, ctx, &wb, 0) == NGX_OK
-            && ngx_http_xngin_frame_fits(conn, ctx->stream_id,
-                                         ctx->frame_id,
-                                         wb.pos - buf) == NGX_OK)
+        if (ngx_http_xngin_build_notify(r, ctx, &wb, slim) != NGX_OK) {
+            /* bound miss or encode error — the pool path re-encodes */
+            ngx_http_xngin_pkt_discard(conn, pkt);
+            break;
+        }
+
+        if (ngx_http_xngin_frame_fits(conn, ctx->stream_id, ctx->frame_id,
+                                      wb.pos - buf) == NGX_OK)
         {
             ngx_http_xngin_stream_add(conn, ctx->stream_id, ctx);
 
@@ -1116,27 +1157,43 @@ ngx_http_xngin_dispatch(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
                         wb.pos - buf);
             if (rc == NGX_OK) {
                 sent_notify = 1;
-            } else {
-                ngx_http_xngin_stream_del(conn, ctx->stream_id);
-                ctx->conn = NULL;
-                return rc;
+                break;
             }
-        } else {
-            /* bound miss, encode error, or over-cap frame — the pool
-               path re-encodes (slim if needed) */
-            ngx_http_xngin_pkt_discard(conn, pkt);
+
+            ngx_http_xngin_stream_del(conn, ctx->stream_id);
+            ctx->conn = NULL;
+            return rc;
         }
+
+        ngx_http_xngin_pkt_discard(conn, pkt);
+
+        if (slim) {
+            /* over the cap even without the optional fields: fail
+               the step locally — emitting it would get the conn
+               killed by the agent */
+            goto failed;
+        }
+
+        /* the full encode fit the pkt, so bound - opt holds the slim
+           one; it never goes through the request pool */
+        slim = 1;
+        bound -= opt;
     }
 
     if (!sent_notify) {
         ngx_xnap_wbuf_init(&wb, r->pool, 2048);
-        if (ngx_http_xngin_build_notify(r, ctx, &wb, 0) != NGX_OK) {
-            return NGX_ERROR;
+        if (ngx_http_xngin_build_notify(r, ctx, &wb, slim) != NGX_OK) {
+            goto failed;
         }
 
         if (ngx_http_xngin_frame_fits(conn, ctx->stream_id, ctx->frame_id,
                                       wb.pos - wb.start) != NGX_OK)
         {
+            if (slim) {
+                /* already slim: fail the step locally */
+                goto failed;
+            }
+
             /* over the negotiated frame cap: drop the optional bulk
                fields (ch-raw, ja4h-raw, quic-tp) and re-encode; if it
                still doesn't fit, fail the step locally — emitting it
@@ -1146,7 +1203,7 @@ ngx_http_xngin_dispatch(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
                 || ngx_http_xngin_frame_fits(conn, ctx->stream_id,
                         ctx->frame_id, wb.pos - wb.start) != NGX_OK)
             {
-                return NGX_ERROR;
+                goto failed;
             }
         }
 
@@ -1189,6 +1246,14 @@ ngx_http_xngin_dispatch(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
     ctx->sent_at = ngx_http_xngin_t0();
 
     return NGX_OK;
+
+failed:
+
+    /* no stream was added: drop the conn, or the request body filter
+       would stream BODY frames (and ctx_abort an ABORT) on a sid the
+       agent never got a NOTIFY for */
+    ctx->conn = NULL;
+    return NGX_ERROR;
 }
 
 

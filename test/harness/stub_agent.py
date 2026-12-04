@@ -85,6 +85,14 @@ class Stats:
         # per http-response stream log (last 200): async flag, response
         # headers, tapped/held body length + sha256, LAST/TRUNCATED/ABORT
         self.res_streams = []
+        # every http-response stream (res_streams keeps only the last
+        # 200): ended with LAST, LAST|TRUNCATED or ABORT; open now and
+        # the most open at once
+        self.res_last = 0
+        self.res_trunc = 0
+        self.res_aborted = 0
+        self.res_open = 0
+        self.res_open_max = 0
 
 
 stats = Stats()
@@ -272,10 +280,11 @@ class Conn:
                 self.rules.get("hello_version", xnap.VERSION))))
         p += xnap.enc_kv("max-frame-size", xnap.Raw(
             xnap.VT_UINT32, xnap.enc_varint(max_frame)))
-        # rules.max_streams: a lower per-agent stream limit (the
-        # engine honours the smaller of its own and the agent's)
+        # rules.max_streams: a per-agent stream limit (the engine
+        # honours the smaller of its own and the agent's); the
+        # default is the SDKs' default
         if max_streams is None:
-            max_streams = self.rules.get("max_streams", 256)
+            max_streams = self.rules.get("max_streams", 4096)
         p += xnap.enc_kv("max-streams", xnap.Raw(
             xnap.VT_UINT32, xnap.enc_varint(max_streams)))
         caps = (xnap.CAP_BODY | xnap.CAP_ASYNC | xnap.CAP_VCACHE
@@ -399,6 +408,8 @@ class Conn:
                 stats.orphan_aborts += 1
             elif st.get("log") is not None:
                 st["log"]["aborted"] = True
+                stats.res_aborted += 1
+                stats.res_open -= 1
             return None
 
         if fr.type == xnap.FT_BODY:
@@ -419,9 +430,12 @@ class Conn:
                     lg["sha"] = st["sha"].hexdigest()
                     if fr.flags & xnap.FL_BODY_LAST:
                         lg["last"] = True
+                        stats.res_last += 1
+                        stats.res_open -= 1
                         lg["lasts"] += 1
                     if fr.flags & xnap.FL_BODY_TRUNCATED:
                         lg["trunc"] = True
+                        stats.res_trunc += 1
                 if fr.flags & xnap.FL_BODY_TRUNCATED:
                     stats.body_trunc += 1
                 if fr.flags & xnap.FL_BODY_LAST:
@@ -498,6 +512,10 @@ class Conn:
                 self.streams[fr.sid]["log"] = lg
                 self.streams[fr.sid]["sha"] = hashlib.sha256()
                 stats.res_streams.append(lg)
+                if lg["has_body"]:
+                    stats.res_open += 1
+                    stats.res_open_max = max(stats.res_open_max,
+                                             stats.res_open)
                 del stats.res_streams[:-200]
             if fr.flags & xnap.FL_NOTIFY_HAS_BODY:
                 v = await self.decide_early(fr.sid)
@@ -536,6 +554,8 @@ class Conn:
             return None
 
         self.streams.pop(sid, None)
+        if st.get("log") is not None:
+            stats.res_open -= 1     # the engine sends nothing more
         verdict = rule.get("verdict") or self.rules.get(dflt,
                                                       {"action": "allow"})
         behavior = rule.get("behavior", {})
