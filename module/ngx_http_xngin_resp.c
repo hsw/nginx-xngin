@@ -751,6 +751,18 @@ ngx_http_xngin_resp_finalize(ngx_http_xngin_ctx_t *ctx, ngx_int_t rc)
 
     ctx->resp_counted = 0;
 
+    if (held && rc >= NGX_HTTP_SPECIAL_RESPONSE && !r->connection->error
+        && r->upstream != NULL && r->upstream->cleanup != NULL)
+    {
+        /* the module answers in place of a held upstream response (a
+           status-only deny, a 416): end the upstream first, as
+           proxy_intercept_errors does, or the rest of its body is
+           passed on after the page.  Its finalize (NGX_DONE) drops
+           upstream's own ref and clears u->cleanup; the hold ref
+           backs this finalize, so no spare below */
+        (*r->upstream->cleanup)(r);
+    }
+
     if (r->upstream != NULL && r->upstream->cleanup != NULL
         && (!held || rc == NGX_ERROR || r->connection->error))
     {

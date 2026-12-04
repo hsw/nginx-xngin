@@ -275,10 +275,13 @@
 
 ### Fixed
 - An `xngin_response on` deny without a body (nginx renders the
-  status page) that came while the upstream was still sending took one
-  request ref that nothing released, so the client connection stayed
-  open after the upstream finished: a pipelined or keep-alive request
-  on it was never answered
+  status page) that came while the upstream was still sending let the
+  rest of the denied upstream body follow the page to the client, and
+  took one request ref that nothing released, so the connection stayed
+  open after the upstream finished and a pipelined or keep-alive
+  request on it was never answered. The module now ends the upstream
+  before it answers in its place (as `proxy_intercept_errors` does),
+  and the extra ref is gone
 - Go SDK: each stream's context was cancelled only on ABORT. As a
   child of the conn's context it stayed registered there, so a
   long-lived engine conn kept one entry per stream it ever carried.
