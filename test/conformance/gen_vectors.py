@@ -205,7 +205,7 @@ frame("control-cache-drop", xnap.FT_CONTROL, 0, 2, 0,
 
 # KVL nesting cap (SPEC §3.2): exactly the cap decodes, one more is
 # malformed
-KVL_DEPTH = 32
+KVL_DEPTH = xnap.MAX_KVL_DEPTH
 frame("verdict-kvl-depth-32", xnap.FT_VERDICT, xnap.FL_FIN, 25, 0,
       [("action", "allow"), ("vars", nested_kvl(KVL_DEPTH))])
 malformed_frame("verdict-kvl-depth-33", xnap.FT_VERDICT, xnap.FL_FIN, 27, 0,

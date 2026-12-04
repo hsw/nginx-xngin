@@ -51,6 +51,10 @@ CAP_VCACHE = 0x04
 CAP_RESP = 0x08
 CAP_PUSH = 0x10
 
+# deepest KVL nesting a decoder accepts (SPEC §3.2); a payload's KVL
+# value is level 1
+MAX_KVL_DEPTH = 32
+
 
 class ProtoError(Exception):
     pass
@@ -136,10 +140,11 @@ def enc_frame(ftype, flags, sid, fid, payload=b"") -> bytes:
 # ---------- decoding ----------
 
 class Reader:
-    def __init__(self, data, pos=0):
+    def __init__(self, data, pos=0, depth=0):
         self.data = data
         self.pos = pos
         self.end = len(data)
+        self.depth = depth   # KVLs enclosing the values read here
 
     def varint(self):
         v = 0
@@ -195,9 +200,12 @@ class Reader:
             self.pos += n
             return b.decode() if t == VT_STR else bytes(b)
         if t == VT_KVL:
+            if self.depth >= MAX_KVL_DEPTH:
+                raise ProtoError("kvl nested too deep")
             n = self.varint()
             self.need(n)
-            sub = Reader(self.data[self.pos:self.pos + n])
+            sub = Reader(self.data[self.pos:self.pos + n],
+                         depth=self.depth + 1)
             self.pos += n
             return list(sub.kv_iter())
         if t == VT_STRLIST:

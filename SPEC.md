@@ -127,6 +127,9 @@ name-len: varint | name: bytes | value: typed-value
 Repeated names are legal (e.g. repeated headers inside a KVL). Order is
 preserved. Unknown names MUST be ignored for forward compatibility.
 
+KVL values nest at most 32 levels deep (a top-level payload's KVL value is
+level 1); a decoder MUST reject a deeper frame as malformed.
+
 ### 3.3 Flags
 
 Generic stream lifecycle flags (bits 0-1):
