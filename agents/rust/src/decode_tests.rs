@@ -5,7 +5,7 @@ use crate::server::Request;
 
 const CAP: usize = 1024;
 
-fn gz(data: &[u8]) -> Vec<u8> {
+pub(crate) fn gz(data: &[u8]) -> Vec<u8> {
     use flate2::write::GzEncoder;
     use flate2::Compression;
     use std::io::Write;
@@ -117,6 +117,26 @@ fn stacked_and_unknown_undecodable() {
 }
 
 #[test]
+fn unsupported_and_stacked_messages() {
+    for (enc, want) in [
+        ("Br2", "unsupported content-encoding: br2"),
+        (" X-Foo ", "unsupported content-encoding: x-foo"),
+        ("gzip, br", "stacked content-encoding"),
+        ("identity,gzip", "stacked content-encoding"),
+    ] {
+        for r in [
+            decode_prefix(Some(enc), b"x", CAP).map(|(v, _)| v),
+            decode_body(Some(enc), b"x", CAP),
+        ] {
+            match r {
+                Err(DecodeError::Undecodable(m)) => assert_eq!(m, want, "{enc}"),
+                r => panic!("{enc}: {r:?}"),
+            }
+        }
+    }
+}
+
+#[test]
 fn decoded_over_cap() {
     let wire = gz(&vec![b'P'; CAP * 4]);
     assert!(matches!(
@@ -154,7 +174,7 @@ fn request_decoded_body_header_rules() {
 
 // ---- strict decoding: trailing bytes, OverCap, empty bodies ----
 
-fn zlib(data: &[u8]) -> Vec<u8> {
+pub(crate) fn zlib(data: &[u8]) -> Vec<u8> {
     use flate2::write::ZlibEncoder;
     use flate2::Compression;
     use std::io::Write;
@@ -163,7 +183,7 @@ fn zlib(data: &[u8]) -> Vec<u8> {
     e.finish().unwrap()
 }
 
-fn raw_deflate(data: &[u8]) -> Vec<u8> {
+pub(crate) fn raw_deflate(data: &[u8]) -> Vec<u8> {
     use flate2::write::DeflateEncoder;
     use flate2::Compression;
     use std::io::Write;
@@ -172,7 +192,7 @@ fn raw_deflate(data: &[u8]) -> Vec<u8> {
     e.finish().unwrap()
 }
 
-fn br(data: &[u8]) -> Vec<u8> {
+pub(crate) fn br(data: &[u8]) -> Vec<u8> {
     use std::io::Write;
     let mut out = Vec::new();
     brotli::CompressorWriter::new(&mut out, 4096, 5, 22)
@@ -181,7 +201,7 @@ fn br(data: &[u8]) -> Vec<u8> {
     out
 }
 
-fn zst(data: &[u8]) -> Vec<u8> {
+pub(crate) fn zst(data: &[u8]) -> Vec<u8> {
     zstd::encode_all(data, 3).unwrap()
 }
 
@@ -334,7 +354,7 @@ fn request_empty_coded_body_is_empty() {
 /// (lib/legacy/zstd_v07.c). zstd's legacy decoders accept it: with the
 /// crate's default features, decode_body returned exactly `p`. The
 /// zstd content coding (RFC 8878) is the 1.0 frame format only.
-fn zst_legacy(p: &[u8]) -> Vec<u8> {
+pub(crate) fn zst_legacy(p: &[u8]) -> Vec<u8> {
     assert!(p.len() < 1 << 16);
     let mut v = vec![
         0x27, 0xb5, 0x2f, 0xfd, // v0.7 magic
@@ -360,7 +380,7 @@ fn zstd_legacy_frame_undecodable() {
 }
 
 /// A large-window brotli stream (1 GiB window, beyond RFC 7932) of `p`.
-fn br_large_window(p: &[u8]) -> Vec<u8> {
+pub(crate) fn br_large_window(p: &[u8]) -> Vec<u8> {
     use std::io::Write;
     let params = brotli::enc::BrotliEncoderParams {
         quality: 5,
@@ -429,7 +449,7 @@ fn each_coding_decodes_up_to_the_cap() {
 /// A raw deflate stream whose first two bytes pass the zlib header
 /// check: a non-final stored block of one byte, `A`, with set padding
 /// bits (`78 01 00 fe ff 41`), then more raw blocks.
-fn zlib_looking_raw(p: &[u8]) -> Vec<u8> {
+pub(crate) fn zlib_looking_raw(p: &[u8]) -> Vec<u8> {
     let mut v = vec![0x78, 0x01, 0x00, 0xfe, 0xff, b'A'];
     v.extend(raw_deflate(p));
     v
@@ -452,7 +472,7 @@ fn raw_deflate_with_a_zlib_looking_header() {
 
 /// `p` gzipped with FEXTRA, FNAME and FCOMMENT set, and FHCRC patched
 /// in (flate2 does not write it).
-fn gz_flags(p: &[u8], extra: &[u8], name: &str, comment: &str)
+pub(crate) fn gz_flags(p: &[u8], extra: &[u8], name: &str, comment: &str)
     -> Vec<u8>
 {
     use std::io::Write;
@@ -668,7 +688,7 @@ fn no_limit_cap_decodes_the_body() {
 /// A zstd frame (RFC 8878 section 3.1.1) of `p` in one raw block, with
 /// Window_Descriptor `wd`: window log 10 + (wd >> 3), plus (wd & 7)
 /// eighths.
-fn zst_window(wd: u8, p: &[u8]) -> Vec<u8> {
+pub(crate) fn zst_window(wd: u8, p: &[u8]) -> Vec<u8> {
     let mut v = vec![0x28, 0xb5, 0x2f, 0xfd, 0x00, wd];
     let bh = (p.len() as u32) << 3 | 1; // last block, raw
     v.extend_from_slice(&bh.to_le_bytes()[..3]);
@@ -678,7 +698,7 @@ fn zst_window(wd: u8, p: &[u8]) -> Vec<u8> {
 
 /// A single-segment zstd frame of `n` bytes of 'z' in RLE blocks: its
 /// window is the content size.
-fn zst_single_segment(n: usize) -> Vec<u8> {
+pub(crate) fn zst_single_segment(n: usize) -> Vec<u8> {
     let mut v = vec![0x28, 0xb5, 0x2f, 0xfd, 0xa0]; // 4-byte FCS
     v.extend_from_slice(&(n as u32).to_le_bytes());
     let mut left = n;
