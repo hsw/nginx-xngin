@@ -202,8 +202,11 @@ the log. The thread flushes each time its queue runs empty.
 SIGTERM or SIGINT stops the agent cleanly: it stops listening, ends its
 conns (a tap still open counts as `aborted`), writes every event still
 queued, prints a last stats line (unless `--stats-interval 0`) and
-exits 0. Events still queued when it is killed (SIGKILL) or crashes are
-lost.
+exits 0. It waits up to 5 s for the writer: when the events output is
+stuck (a full disk, a pipe nobody reads), or on a second SIGTERM or
+SIGINT, it exits 1 at once, and the events still queued are lost and
+counted as `lost` in the last stats line. Events still queued when it
+is killed (SIGKILL) or crashes are lost uncounted.
 
 SIGHUP reopens `--events PATH`: after a rotation renamed the file, the
 agent writes what it still buffers to the renamed one and goes on in a
@@ -267,7 +270,7 @@ to match. Give the taps a group of their own, as
 Every `--stats-interval` seconds, on stderr:
 
 ```text
-leak_watch: stats responses=N truncated=N decode_partial=N decode_error=N unsupported=N no_encoding=N sniffed=N hits=N events_dropped=N aborted=N taps_skipped=N write_errors=N
+leak_watch: stats responses=N truncated=N decode_partial=N decode_error=N unsupported=N no_encoding=N sniffed=N hits=N events_dropped=N aborted=N taps_skipped=N write_errors=N lost=N
 ```
 
 | counter | counts |
@@ -284,6 +287,7 @@ leak_watch: stats responses=N truncated=N decode_partial=N decode_error=N unsupp
 | `aborted` | taps that ended before their last frame: the engine aborted them, the conn was lost, or the agent stopped. Their bodies were not scanned whole and they are not in `responses` |
 | `taps_skipped` | taps the SDK skipped because their conn had no tap slot free: not scanned at all. When it grows, raise `--tap-max` |
 | `write_errors` | failed event writes or flushes; the first is reported on stderr |
+| `lost` | events still queued when a stop gave up on the writer (see Events); 0 otherwise |
 
 With `--stats-json` the line is one JSON object instead (keys sorted),
 with the same counters, `ts` (Unix time) and `pattern_hits`: the hits
@@ -291,7 +295,7 @@ of each list entry that hit since the start, in list order, each named
 as in an event's `matched`:
 
 ```json
-{"aborted":0,"decode_error":0,"decode_partial":0,"events_dropped":0,"hits":3,"no_encoding":3,"pattern_hits":[{"hits":2,"matched":"SQL syntax error"},{"hits":1,"matched":"Traceback (most recent call last)"}],"responses":3,"sniffed":0,"taps_skipped":0,"truncated":0,"ts":1764680000.5,"unsupported":0,"write_errors":0}
+{"aborted":0,"decode_error":0,"decode_partial":0,"events_dropped":0,"hits":3,"lost":0,"no_encoding":3,"pattern_hits":[{"hits":2,"matched":"SQL syntax error"},{"hits":1,"matched":"Traceback (most recent call last)"}],"responses":3,"sniffed":0,"taps_skipped":0,"truncated":0,"ts":1764680000.5,"unsupported":0,"write_errors":0}
 ```
 
 ## Build

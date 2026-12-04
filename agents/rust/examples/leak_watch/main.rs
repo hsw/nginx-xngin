@@ -10,7 +10,9 @@
 //!
 //! Defaults: see `usage`. A bad command line or list exits with status
 //! 2; failing to open --events, start the runtime or listen, with 1.
-//! SIGTERM or SIGINT: stop listening, write every queued event, exit 0.
+//! SIGTERM or SIGINT: stop listening, write the queued events and exit
+//! 0; if the writer is not done in 5 s (or on a second signal), exit 1
+//! with the events still queued counted as `lost`.
 //! SIGHUP: reopen --events (after a rotation renamed it).
 //!
 //! nginx copies response bodies to the agent with `xngin_response
@@ -97,6 +99,54 @@ fn open_events(path: &str) -> std::io::Result<std::fs::File> {
         .append(true)
         .mode(0o640)
         .open(path)
+}
+
+/// Events the writer has written out (or failed to: see
+/// `write_errors`); the rest of the hits not dropped are still queued.
+static WRITTEN: AtomicU64 = AtomicU64::new(0);
+
+/// Events still queued when a stop gave up waiting for the writer.
+static LOST: AtomicU64 = AtomicU64::new(0);
+
+/// How long a stop waits for the writer to write the queued events.
+const STOP_WAIT: Duration = Duration::from_secs(5);
+
+/// After SIGTERM or SIGINT: wait for the writer, at most [`STOP_WAIT`];
+/// a second SIGTERM or SIGINT ends the wait at once. False: it did not
+/// finish.
+fn wait_for_writer(writer: &std::thread::JoinHandle<()>) -> bool {
+    // the agent's runtime is gone: a small one for the signals
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return writer.is_finished();
+    };
+    rt.block_on(async {
+        async fn next(s: &mut Option<tokio::signal::unix::Signal>) {
+            match s {
+                Some(s) => {
+                    s.recv().await;
+                }
+                None => std::future::pending().await,
+            }
+        }
+        let (mut term, mut int) = (
+            signal(SignalKind::terminate()).ok(),
+            signal(SignalKind::interrupt()).ok(),
+        );
+        let deadline = tokio::time::sleep(STOP_WAIT);
+        tokio::pin!(deadline);
+        while !writer.is_finished() {
+            tokio::select! {
+                _ = &mut deadline => return false,
+                _ = next(&mut term) => return false,
+                _ = next(&mut int) => return false,
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+            }
+        }
+        true
+    })
 }
 
 /// Set on SIGHUP: the writer reopens --events.
@@ -253,12 +303,15 @@ fn main() {
             match rx.recv_timeout(WRITER_TICK) {
                 Ok(line) => {
                     put(&mut w, line);
+                    let mut n = 1;
                     while let Ok(more) = rx.try_recv() {
                         put(&mut w, more);
+                        n += 1;
                     }
                     if let Err(e) = w.flush() {
                         write_failed(e);
                     }
+                    WRITTEN.fetch_add(n, Relaxed);
                 }
                 Err(RecvTimeoutError::Timeout) => {}
                 // every sender is gone: the queue is drained and flushed
@@ -282,20 +335,23 @@ fn main() {
     srv.max_tap_streams = o.tap_max;
     let stats = srv.stats();
     let stats_json = o.stats_json;
+    let final_counts = counts.clone();
     let stats_line = move || {
-        let (c, skipped, errors) = (
+        let (c, skipped, errors, lost) = (
             counts.counters(),
             stats.taps_skipped(),
             WRITE_ERRORS.load(Relaxed),
+            LOST.load(Relaxed),
         );
         if !stats_json {
-            say!("leak_watch: stats {c} taps_skipped={skipped} write_errors={errors}");
+            say!("leak_watch: stats {c} taps_skipped={skipped} write_errors={errors} lost={lost}");
             return;
         }
         let mut v = c.json();
         v["ts"] = watch::now().into();
         v["taps_skipped"] = skipped.into();
         v["write_errors"] = errors.into();
+        v["lost"] = lost.into();
         // the entries that hit so far, in list order
         v["pattern_hits"] = counts
             .pattern_hits()
@@ -357,10 +413,24 @@ fn main() {
     // stops accepting and ends every conn and sink (a tap still open
     // counts as aborted); with them go the last event senders
     drop(rt);
-    if writer.join().is_err() {
+    let finished = wait_for_writer(&writer);
+    if finished && writer.join().is_err() {
         fail("the event writer panicked");
+    }
+    if !finished {
+        // every hit is in: the sinks are gone with the runtime
+        let c = final_counts.counters();
+        let queued = c.hits - c.events_dropped;
+        LOST.store(queued.saturating_sub(WRITTEN.load(Relaxed)), Relaxed);
     }
     if o.stats_interval > 0 {
         stats_line();
+    }
+    if !finished {
+        say!(
+            "leak_watch: the event writer did not finish; {} events lost",
+            LOST.load(Relaxed)
+        );
+        std::process::exit(1);
     }
 }

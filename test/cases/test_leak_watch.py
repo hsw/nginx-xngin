@@ -401,52 +401,95 @@ def test_startup_errors(tmp_path, leak_watch_bin):
         os.close(wr)
 
 
+def _stalled_writer(stack, tmp_path, binary, be, n):
+    """an agent whose --events is a FIFO the test holds unread, after
+    `n` hits: more events than the pipe holds, so the writer is blocked
+    and events are queued. (stack, the FIFO's read fd)"""
+    ev = tmp_path / "events.jsonl"
+    os.mkfifo(ev)
+    rd = os.open(ev, os.O_RDONLY | os.O_NONBLOCK)
+    s, _ = _start(stack, tmp_path, binary, be, "--pm-file", PM)
+    for _ in range(n):
+        st, _, _, _ = raw_get(s.listen_port, "/w/p", headers=HOST)
+        assert st == 200
+    st = _wait_stats(s, {"hits": n})
+    assert st.get("hits") == n and st["events_dropped"] == 0, st
+    assert s.agents[0].proc.poll() is None
+    return s, rd
+
+
+def _read_all(rd):
+    os.set_blocking(rd, True)
+    data = b""
+    while True:
+        d = os.read(rd, 65536)
+        if not d:
+            return data
+        data += d
+
+
 @pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT],
                          ids=["term", "int"])
 def test_stop_writes_every_queued_event(stack, tmp_path, leak_watch_bin,
                                         sig):
     """SIGTERM or SIGINT: the agent stops listening, writes every event
-    still queued and exits 0. --events is a FIFO the test reads only
-    after the signal, so the writer is blocked and events are queued
-    when it arrives."""
+    still queued and exits 0, once the events output takes them"""
     n = 400                     # ~140 KB of events: more than a pipe holds
-    routes = {"/p": _route("text/html", _page(b"SQL syntax error"))}
-    be = Backend(routes)
-    ev = tmp_path / "events.jsonl"
-    os.mkfifo(ev)
-    rd = os.open(ev, os.O_RDONLY | os.O_NONBLOCK)
+    be = Backend({"/p": _route("text/html", _page(b"SQL syntax error"))})
+    rd = None
     try:
-        s, _ = _start(stack, tmp_path, leak_watch_bin, be, "--pm-file", PM)
-        for _ in range(n):
-            st, _, _, _ = raw_get(s.listen_port, "/w/p", headers=HOST)
-            assert st == 200
-        st = _wait_stats(s, {"hits": n})
-        assert st.get("hits") == n and st["events_dropped"] == 0, st
+        s, rd = _stalled_writer(stack, tmp_path, leak_watch_bin, be, n)
         proc = s.agents[0].proc
-        assert proc.poll() is None
         proc.send_signal(sig)
         # unread, the FIFO keeps the writer blocked: the agent waits for
         # it instead of exiting with events still queued
         time.sleep(1.0)
         assert proc.poll() is None, "exited before writing its events"
-        os.set_blocking(rd, True)
-        data = b""
-        while True:
-            d = os.read(rd, 65536)
-            if not d:
-                break
-            data += d
+        lines = _read_all(rd).decode().splitlines()
         assert proc.wait(timeout=10) == 0
-        lines = data.decode().splitlines()
         assert len(lines) == n, len(lines)
         assert all(json.loads(x)["matched"] == "SQL syntax error"
                    for x in lines)
         # the last stats line comes after the writer is done
         st = _stats(s)
-        assert (st["hits"], st["events_dropped"], st["write_errors"]) \
-            == (n, 0, 0), st
+        assert (st["hits"], st["events_dropped"], st["write_errors"],
+                st["lost"]) == (n, 0, 0, 0), st
     finally:
-        os.close(rd)
+        if rd is not None:
+            os.close(rd)
+        be.close()
+
+
+@pytest.mark.parametrize("second", [False, True], ids=["wait", "second"])
+def test_stop_gives_up_on_a_stuck_writer(stack, tmp_path, leak_watch_bin,
+                                         second):
+    """the events output never takes the queued events: the stop waits
+    5 s for the writer (or until a second SIGTERM), then exits 1 with
+    the events still queued counted as lost"""
+    n = 400
+    be = Backend({"/p": _route("text/html", _page(b"SQL syntax error"))})
+    rd = None
+    try:
+        s, rd = _stalled_writer(stack, tmp_path, leak_watch_bin, be, n)
+        proc = s.agents[0].proc
+        t0 = time.time()
+        proc.send_signal(signal.SIGTERM)
+        if second:
+            time.sleep(0.5)
+            assert proc.poll() is None
+            proc.send_signal(signal.SIGTERM)
+        assert proc.wait(timeout=8) == 1
+        took = time.time() - t0
+        assert (took < 2.0) if second else (4.5 < took < 6.5), took
+        st = _stats(s)
+        assert st["hits"] == n and 0 < st["lost"] <= n, st
+        # what reached the pipe plus what was counted lost covers every
+        # event (a batch half in the pipe counts as lost whole)
+        whole = [x for x in _read_all(rd).split(b"\n")[:-1]]
+        assert len(whole) + st["lost"] >= n, (len(whole), st)
+    finally:
+        if rd is not None:
+            os.close(rd)
         be.close()
 
 
@@ -555,7 +598,7 @@ def test_stats_line(stack, tmp_path, leak_watch_bin):
         st = _stats(s)
         for k in ("truncated", "decode_partial", "decode_error",
                   "unsupported", "sniffed", "events_dropped",
-                  "aborted", "taps_skipped", "write_errors"):
+                  "aborted", "taps_skipped", "write_errors", "lost"):
             assert st[k] == 0, st
         assert st["no_encoding"] == 1, st
     finally:
@@ -617,7 +660,7 @@ def test_stats_json(stack, tmp_path, leak_watch_bin):
             {"matched": "Traceback (most recent call last)", "hits": 1}], st
         for k in ("truncated", "decode_partial", "decode_error",
                   "unsupported", "sniffed", "events_dropped", "aborted",
-                  "taps_skipped", "write_errors"):
+                  "taps_skipped", "write_errors", "lost"):
             assert st[k] == 0, (k, st)
         assert st["no_encoding"] == 3 and st["ts"] > 0, st
         assert _stats(s) == {}, "a text stats line too"
