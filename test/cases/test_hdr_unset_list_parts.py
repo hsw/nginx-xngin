@@ -36,7 +36,8 @@ def _raw(port, extra):
 
 
 @pytest.mark.parametrize("nhdr,unset", [(18, 3), (19, 1), (19, 2), (19, 3),
-                                        (20, 3), (39, 4), (40, 22)])
+                                        (20, 3), (39, 4), (40, 22),
+                                        (70, 5), (150, 60)])
 def test_unset_across_parts(stack, nhdr, unset):
     names = [f"x-h{i:02d}" for i in range(1, unset + 1)]
     rules = {"default": {"action": "allow", "hdr_unset": names,
@@ -204,7 +205,7 @@ def _between(body, a, b):
 @pytest.mark.parametrize("nhdr,unset,add", [
     (5, 0, True), (5, 2, True), (5, "all", False), (17, 3, True),
     (18, "all", False), (25, 4, True), (25, "all", False),
-    (40, 22, True)])
+    (40, 22, True), (70, 3, True), (150, "all", False)])
 def test_subrequest_unset_leaves_parent_headers(stack, raw_backend,
                                                 tmp_path, nhdr, unset, add):
     """An inspected SSI subrequest whose verdict unsets and sets headers
@@ -259,7 +260,8 @@ def _echo_list_body(c, req):
 # Transfer-Encoding position decides whether its removal empties the
 # second part (last) or slides it into the first (first)
 @pytest.mark.parametrize("pads,te_at", [(3, "last"), (18, "last"),
-                                        (18, "first"), (30, "first")])
+                                        (18, "first"), (30, "first"),
+                                        (70, "first"), (150, "last")])
 def test_push_after_unset_trims_parts(stack, raw_backend, pads, te_at):
     """A req-body rewrite unsets Transfer-Encoding and then adds
     Content-Length: the add goes to the list's tail as the removal left
@@ -299,4 +301,68 @@ def test_push_after_unset_trims_parts(stack, raw_backend, pads, te_at):
         assert [h for h in got["h"] if h[0].startswith("x-p")] == \
             [[k, v] for k, v in pad]
         assert not [h for h in got["h"] if h[0] == "transfer-encoding"]
+    assert "exited on signal" not in s.error_log()
+
+
+def _scgi_env(c):
+    buf = b""
+    while b":" not in buf:
+        buf += c.recv(4096)
+    n, _, rest = buf.partition(b":")
+    need = int(n) + 1
+    while len(rest) < need:
+        rest += c.recv(4096)
+    f = rest[:int(n)].split(b"\0")
+    return {f[i].decode("latin-1"): f[i + 1].decode("latin-1")
+            for i in range(0, len(f) - 1, 2)}
+
+
+def _scgi_ssi(c, _req):
+    """SCGI backend: /page/ answers an SSI page with an inspected and a
+    plain include, anything else its SCGI params as JSON"""
+    env = _scgi_env(c)
+    if env.get("DOCUMENT_URI", "").startswith("/page/"):
+        out = (b'<A><!--# include virtual="/sec/a" wait="yes" --></A>'
+               b'<B><!--# include virtual="/plain/b" --></B>\n')
+        ctype = b"text/html"
+    else:
+        out = json.dumps(env).encode()
+        ctype = b"application/json"
+    c.sendall(b"Status: 200 OK\r\nContent-Type: " + ctype + b"\r\n\r\n"
+              + out)
+    c.shutdown(socket.SHUT_WR)
+
+
+@pytest.mark.parametrize("pad", [0, 20, 70])
+def test_subrequest_unset_after_parent_linked(stack, raw_backend, pad):
+    """The parent's scgi_pass links its repeated headers before the SSI
+    includes exist, so the includes start with every ->next set. The
+    inspected include's unset keeps those chains on its own copy: its
+    SCGI request joins every remaining Cookie in client order, and the
+    plain include still sees the parent's headers."""
+    be = raw_backend({"*": _scgi_ssi}, proto="raw")
+    rules = {"default": {"action": "allow"},
+             "rules": [{"match": {"uri_contains": "/sec/"},
+                        "verdict": {"action": "allow",
+                                    "hdr_unset": ["x-gone"]}}]}
+    sp = f"scgi_param DOCUMENT_URI $uri; scgi_pass {be.addr};"
+    loc = (f"location /page/ {{ ssi on; {sp} }}\n"
+           + _loc("/sec/", sp) + _loc("/plain/", sp, xngin=False))
+    s = stack(agents_rules=[rules], loc_blocks=loc).start()
+    hdrs = ([("x-gone", "1"), ("Cookie", "a=1"), ("x-dup", "1")]
+            + _pad(pad)
+            + [("Cookie", "b=2"), ("x-gone", "2"), ("x-dup", "2"),
+               ("Cookie", "c=3")])
+    for _ in range(3):
+        status, _, body = _send(s.listen_port, "/page/p", hdrs)
+        assert b" 200 " in status.encode(), status
+        body = body.decode()
+        assert "<A>" in body, (status, body)
+        sub = json.loads(_between(body, "<A>", "</A>"))
+        sib = json.loads(_between(body, "<B>", "</B>"))
+        assert "HTTP_X_GONE" not in sub
+        assert sub.get("HTTP_COOKIE") == "a=1; b=2; c=3"
+        assert sub.get("HTTP_X_DUP") == "1, 2"
+        assert sib.get("HTTP_X_GONE") == "1, 2"
+        assert sib.get("HTTP_COOKIE") == "a=1; b=2; c=3"
     assert "exited on signal" not in s.error_log()

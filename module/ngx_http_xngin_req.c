@@ -2101,6 +2101,110 @@ ngx_http_xngin_hdr_reloc_slots(ngx_http_request_t *r,
 
 
 /*
+ * Relocation scratch for a list of n elts: map[0..n) gets the new
+ * home of each elt, map[n..2n) its new ->next.  Lists up to
+ * NGX_HTTP_XNGIN_HDR_STACK elts use the caller's stack array (2 * that
+ * many pointers); longer ones share one array kept on the request's
+ * module ctx and grown on demand, so a verdict unsetting many names
+ * costs one allocation, not one per name.  Without a ctx (hold mode's
+ * Range removal runs before one exists) the array is a one-off.
+ */
+#define NGX_HTTP_XNGIN_HDR_STACK  64
+
+static ngx_table_elt_t **
+ngx_http_xngin_hdr_scratch(ngx_http_request_t *r, ngx_uint_t n,
+    ngx_table_elt_t **stack)
+{
+    ngx_uint_t             cap;
+    ngx_table_elt_t      **map;
+    ngx_http_xngin_ctx_t  *ctx;
+
+    if (n <= NGX_HTTP_XNGIN_HDR_STACK) {
+        return stack;
+    }
+
+    ctx = ngx_http_get_module_ctx(r, ngx_http_xngin_module);
+
+    if (ctx && ctx->hdr_scratch_n >= n) {
+        return ctx->hdr_scratch;
+    }
+
+    cap = ctx ? ngx_max(n, 2 * ctx->hdr_scratch_n) : n;
+
+    map = ngx_palloc(r->pool, 2 * cap * sizeof(ngx_table_elt_t *));
+    if (map == NULL) {
+        return NULL;
+    }
+
+    if (ctx) {
+        ctx->hdr_scratch = map;
+        ctx->hdr_scratch_n = cap;
+    }
+
+    return map;
+}
+
+
+/*
+ * nxt[i] = the new ->next of the list's elt i after a relocation
+ * described by map (see ngx_http_xngin_hdr_reloc), NULL for a removed
+ * elt.  Computed from the old list before anything moves.
+ *
+ * nginx sets ->next only on headers its handlers chain into a
+ * headers_in slot, until ngx_http_link_multi_headers() links the whole
+ * list and sets multi_linked; every other elt's ->next is left
+ * uninitialized.  So unless the list is linked, only the chains
+ * reachable from the slots are read (a walk stops at the first elt
+ * outside the list, such as a slot naming a copy kept elsewhere) and
+ * every other link becomes NULL.  Elts this module pushes start with
+ * ->next = NULL.
+ */
+static void
+ngx_http_xngin_hdr_links(ngx_http_request_t *r, ngx_list_part_t *part,
+    ngx_table_elt_t **map, ngx_table_elt_t **nxt, ngx_uint_t n)
+{
+    ngx_int_t          k;
+    ngx_uint_t         i, g;
+    ngx_list_part_t   *pt;
+    ngx_table_elt_t   *h, *p, **slot;
+
+    if (r->headers_in.multi_linked) {
+        g = 0;
+        for (pt = part; pt; pt = pt->next) {
+            h = pt->elts;
+            for (i = 0; i < pt->nelts; i++, g++) {
+                nxt[g] = map[g] ? ngx_http_xngin_hdr_reloc(part, map,
+                                                           h[i].next)
+                                : NULL;
+            }
+        }
+
+        return;
+    }
+
+    for (g = 0; g < n; g++) {
+        nxt[g] = NULL;
+    }
+
+    for (i = 0; ngx_http_xngin_hdr_in_slots[i].name.len; i++) {
+        slot = (ngx_table_elt_t **)
+               ((u_char *) &r->headers_in
+                + ngx_http_xngin_hdr_in_slots[i].off);
+
+        for (p = *slot; p; p = p->next) {
+            k = ngx_http_xngin_hdr_index(part, p);
+            if (k < 0) {
+                break;
+            }
+
+            nxt[k] = map[k] ? ngx_http_xngin_hdr_reloc(part, map, p->next)
+                            : NULL;
+        }
+    }
+}
+
+
+/*
  * A subrequest starts with a struct copy of its parent's headers_in:
  * its first part copies the parent's (same elts array), the later
  * parts and often headers.last are the parent's own.  A verdict
@@ -2117,7 +2221,8 @@ ngx_http_xngin_hdr_own(ngx_http_request_t *r)
     ngx_uint_t           i, j, n, nalloc;
     ngx_list_t           old;
     ngx_list_part_t     *part;
-    ngx_table_elt_t     *h, *elts, **map;
+    ngx_table_elt_t     *h, *elts, **map, **nxt;
+    ngx_table_elt_t     *stack_map[2 * NGX_HTTP_XNGIN_HDR_STACK];
     ngx_http_request_t  *pr;
 
     if (r == r->main) {
@@ -2146,7 +2251,7 @@ ngx_http_xngin_hdr_own(ngx_http_request_t *r)
     nalloc = ngx_max(n, old.nalloc);
 
     elts = ngx_palloc(r->pool, nalloc * sizeof(ngx_table_elt_t));
-    map = ngx_palloc(r->pool, (n ? n : 1) * sizeof(ngx_table_elt_t *));
+    map = ngx_http_xngin_hdr_scratch(r, n, stack_map);
 
     if (elts == NULL || map == NULL) {
         ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
@@ -2155,17 +2260,22 @@ ngx_http_xngin_hdr_own(ngx_http_request_t *r)
         return NGX_ERROR;
     }
 
+    nxt = map + n;
+
     for (i = 0; i < n; i++) {
         map[i] = &elts[i];
     }
+
+    /* the source is the parent's storage: links are read from it and
+       written to the copies only */
+    ngx_http_xngin_hdr_links(r, &old.part, map, nxt, n);
 
     i = 0;
     for (part = &old.part; part; part = part->next) {
         h = part->elts;
         for (j = 0; j < part->nelts; j++) {
             elts[i] = h[j];
-            elts[i].next = ngx_http_xngin_hdr_reloc(&old.part, map,
-                                                    h[j].next);
+            elts[i].next = nxt[i];
             i++;
         }
     }
@@ -2271,6 +2381,8 @@ ngx_http_xngin_hdr_set(ngx_http_request_t *r, ngx_str_t *name,
         return NGX_ERROR;
     }
 
+    new->next = NULL;
+
     ngx_strlow(low, name->data, name->len);
     if (ngx_http_xngin_pool_copy(r->pool, &new->key,
                                  name->data, name->len) != NGX_OK
@@ -2285,7 +2397,6 @@ ngx_http_xngin_hdr_set(ngx_http_request_t *r, ngx_str_t *name,
        ngx_hash_key_lc values, a placeholder 1 breaks them */
     new->hash = ngx_hash_key_lc(low, name->len);
     new->lowcase_key = low;
-    new->next = NULL;
 #if (nginx_version >= 1029008)
     r->headers_in.count++;
 #endif
@@ -2296,23 +2407,17 @@ ngx_http_xngin_hdr_set(ngx_http_request_t *r, ngx_str_t *name,
 }
 
 
-void
-ngx_http_xngin_hdr_unset(ngx_http_request_t *r, ngx_str_t *name)
+/* elts in the request's header list; *gone = those named name */
+static ngx_uint_t
+ngx_http_xngin_hdr_count(ngx_http_request_t *r, ngx_str_t *name,
+    ngx_uint_t *gone)
 {
-    ngx_uint_t         i, k, n, g, gone;
-    ngx_list_t        *list;
-    ngx_list_part_t   *part, *dst;
-    ngx_table_elt_t   *h, e, **map, *stack_map[64];
-
-    if (ngx_http_xngin_hdr_sane(name, NULL) != NGX_OK) {
-        ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
-                      "xngin: dropping unsafe agent hdr-unset "
-                      "(name %V)", name);
-        return;
-    }
+    ngx_uint_t         i, n;
+    ngx_list_part_t   *part;
+    ngx_table_elt_t   *h;
 
     n = 0;
-    gone = 0;
+    *gone = 0;
 
     for (part = &r->headers_in.headers.part; part; part = part->next) {
         h = part->elts;
@@ -2322,47 +2427,48 @@ ngx_http_xngin_hdr_unset(ngx_http_request_t *r, ngx_str_t *name)
                 && ngx_strncasecmp(h[i].key.data, name->data, name->len)
                    == 0)
             {
-                gone++;
+                (*gone)++;
             }
         }
     }
+
+    return n;
+}
+
+
+/*
+ * Remove every elt named name from a list the request owns (see
+ * ngx_http_xngin_hdr_own), given n and gone from hdr_count and a
+ * relocation scratch for at least n elts.  Cannot fail.
+ *
+ * The elts go outright: upstream request builders skip headers only
+ * via their conf hide-hash — a mark-suppressed elt misses that lookup
+ * and is still emitted as ": <value>" (the suppressed secret reaching
+ * upstream).
+ *
+ * Survivors slide forward in list order, so repeated headers (Cookie,
+ * X-Forwarded-For, Via) keep their order upstream, and chains rebuilt
+ * in list order (ngx_http_link_multi_headers) still start at the
+ * dedicated slot.  map[g] is the new home of elt g: the same parts
+ * filled in order, each to capacity; NULL for a removed elt.  A
+ * survivor's new home never lies past its old one, so the slide reads
+ * each elt before anything overwrites it; the new links are worked out
+ * before the slide starts.
+ */
+static void
+ngx_http_xngin_hdr_remove(ngx_http_request_t *r, ngx_str_t *name,
+    ngx_uint_t n, ngx_uint_t gone, ngx_table_elt_t **map)
+{
+    ngx_uint_t         i, k, g;
+    ngx_list_t        *list;
+    ngx_list_part_t   *part, *dst;
+    ngx_table_elt_t   *h, e, **nxt;
 
     if (gone == 0) {
         return;
     }
 
-    if (ngx_http_xngin_hdr_own(r) != NGX_OK) {
-        return;
-    }
-
-    if (n <= sizeof(stack_map) / sizeof(stack_map[0])) {
-        map = stack_map;
-
-    } else {
-        map = ngx_palloc(r->pool, n * sizeof(ngx_table_elt_t *));
-        if (map == NULL) {
-            ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                          "xngin: no memory for agent hdr-unset of %V",
-                          name);
-            return;
-        }
-    }
-
-    /*
-     * Remove the elts outright: upstream request builders skip headers
-     * only via their conf hide-hash — a mark-suppressed elt misses
-     * that lookup and is still emitted as ": <value>" (the suppressed
-     * secret reaching upstream).
-     *
-     * Survivors slide forward in list order, so repeated headers
-     * (Cookie, X-Forwarded-For, Via) keep their order upstream, and
-     * chains rebuilt in list order (ngx_http_link_multi_headers)
-     * still start at the dedicated slot.  map[g] is the new home of
-     * elt g: the same parts filled in order, each to capacity; NULL
-     * for a removed elt.  A survivor's new home never lies past its
-     * old one, so the slide reads each elt before anything overwrites
-     * it.
-     */
+    nxt = map + n;
 
     list = &r->headers_in.headers;
     dst = &list->part;
@@ -2391,6 +2497,7 @@ ngx_http_xngin_hdr_unset(ngx_http_request_t *r, ngx_str_t *name)
 
     /* a ->next chain links same-named elts only, so a removed elt's
        whole chain goes with it: its slot becomes NULL */
+    ngx_http_xngin_hdr_links(r, &list->part, map, nxt, n);
     ngx_http_xngin_hdr_reloc_slots(r, &list->part, map);
 
     g = 0;
@@ -2402,7 +2509,7 @@ ngx_http_xngin_hdr_unset(ngx_http_request_t *r, ngx_str_t *name)
             }
 
             e = h[i];
-            e.next = ngx_http_xngin_hdr_reloc(&list->part, map, e.next);
+            e.next = nxt[g];
             *map[g] = e;
         }
     }
@@ -2423,6 +2530,40 @@ ngx_http_xngin_hdr_unset(ngx_http_request_t *r, ngx_str_t *name)
 #endif
 
     ngx_http_xngin_hdr_in_derive(r, name, NULL);
+}
+
+
+void
+ngx_http_xngin_hdr_unset(ngx_http_request_t *r, ngx_str_t *name)
+{
+    ngx_uint_t         n, gone;
+    ngx_table_elt_t   *stack_map[2 * NGX_HTTP_XNGIN_HDR_STACK], **map;
+
+    if (ngx_http_xngin_hdr_sane(name, NULL) != NGX_OK) {
+        ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+                      "xngin: dropping unsafe agent hdr-unset "
+                      "(name %V)", name);
+        return;
+    }
+
+    n = ngx_http_xngin_hdr_count(r, name, &gone);
+
+    if (gone == 0) {
+        return;
+    }
+
+    if (ngx_http_xngin_hdr_own(r) != NGX_OK) {
+        return;
+    }
+
+    map = ngx_http_xngin_hdr_scratch(r, n, stack_map);
+    if (map == NULL) {
+        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                      "xngin: no memory for agent hdr-unset of %V", name);
+        return;
+    }
+
+    ngx_http_xngin_hdr_remove(r, name, n, gone, map);
 }
 
 
