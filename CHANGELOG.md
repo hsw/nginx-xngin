@@ -225,8 +225,6 @@
   instead of only under eviction pressure
 
 ### Fixed
-- `xngin_response on`: the client's `Range` reached the upstream on
-  `xngin_internal off` hops, so a `206` window passed uninspected
 - A subrequest (e.g. `mirror`) into an `xngin_response on` location
   no longer strips `Range`: it removed it from the header list the
   subrequest shares with the main request

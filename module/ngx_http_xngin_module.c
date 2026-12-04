@@ -1889,27 +1889,6 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
 
     lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
 
-    /* upstream must never see the client's Range while responses are
-       held: a 206 window would be inspected alone and windows still
-       reassemble client-side.  The headers_in.range slot survives the
-       elt removal, so nginx's range filter still answers the client.
-       Only where hold applies; before the xngin_internal off return,
-       whose hops are held too.  Main request only: a subrequest is
-       never held and shares the main request's header list.  Async
-       leaves the upstream request alone */
-    if (lcf->response == XNAP_RESP_ON && lcf->enable && lcf->group
-        && r->headers_in.range && r == r->main)
-    {
-        ngx_str_t         range = ngx_string("range");
-        ngx_table_elt_t  *saved = r->headers_in.range;
-
-        ngx_http_xngin_hdr_unset(r, &range);
-        /* the swapped-out elt keeps its bytes in the dead zone past
-           nelts; nothing pushes onto headers_in again, so repointing
-           the slot at it stays valid for the whole request */
-        r->headers_in.range = saved;
-    }
-
     if (!lcf->enable || lcf->steps == NULL || lcf->steps->nelts == 0) {
         return NGX_DECLINED;
     }
@@ -1933,6 +1912,26 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
             ctx->status = NGX_DECLINED;
         }
         return NGX_DECLINED;
+    }
+
+    /* upstream must never see the client's Range while responses are
+       held: a 206 window would be inspected alone and windows still
+       reassemble client-side.  The headers_in.range slot survives the
+       elt removal, so nginx's range filter still answers the client.
+       Main request only: a subrequest is never held and shares the
+       main request's header list.  Async leaves the upstream request
+       alone */
+    if (lcf->response == XNAP_RESP_ON && lcf->group
+        && r->headers_in.range && r == r->main)
+    {
+        ngx_str_t         range = ngx_string("range");
+        ngx_table_elt_t  *saved = r->headers_in.range;
+
+        ngx_http_xngin_hdr_unset(r, &range);
+        /* the swapped-out elt keeps its bytes in the dead zone past
+           nelts; nothing pushes onto headers_in again, so repointing
+           the slot at it stays valid for the whole request */
+        r->headers_in.range = saved;
     }
 
     ctx = ngx_http_get_module_ctx(r, ngx_http_xngin_module);

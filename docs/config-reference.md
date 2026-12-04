@@ -104,10 +104,11 @@ dead/saturated RESP conns, and bodies over `xngin_res_body_max` under
 
 **Hold side effects** (`xngin_response on`): the client's `Range` is
 not forwarded upstream where a response can be held (`xngin_enable on`,
-`xngin_group`, main request; also on `xngin_internal off` hops), and
-103 Early Hints are dropped wherever `xngin_response on` is set. Both
-are decided before the response's Content-Type is known, so
-`xngin_response_types` narrows neither. `async` does neither.
+`xngin_group`, main request), except on `xngin_internal off` hops,
+which are held but forward it, and 103 Early Hints are dropped
+wherever `xngin_response on` is set. Both are decided before the
+response's Content-Type is known, so `xngin_response_types` narrows
+neither. `async` does neither.
 
 **Async response tap** (`xngin_response async`; wire behaviour: SPEC
 §4.5.1). The tap is passive: the client response, the upstream request
