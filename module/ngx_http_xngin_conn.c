@@ -69,15 +69,29 @@ xnap_enc_kv_str(u_char *p, const char *name, u_char *val, size_t len)
 
 /* ---------- stream table (open addressing, backward-shift del) ---------- */
 
+/* the table is a power of two >= 2 x max_streams_conf, so it is never
+   more than half full.  Stream ids are odd (1, 3, 5, ...): their home
+   slot is sid / 2, which puts consecutive streams in consecutive slots
+   (sid itself would leave every even home slot unused) */
+static ngx_inline ngx_uint_t
+ngx_http_xngin_stream_home(ngx_http_xngin_conn_t *c, uint64_t sid)
+{
+    return (ngx_uint_t) ((sid >> 1) & (c->streams_cap - 1));
+}
+
+
 void
 ngx_http_xngin_stream_add(ngx_http_xngin_conn_t *c, uint64_t sid,
     ngx_http_xngin_ctx_t *ctx)
 {
-    ngx_uint_t          i;
+    ngx_uint_t          i, home, mask;
     ngx_xnap_stream_t  *st;
 
+    home = ngx_http_xngin_stream_home(c, sid);
+    mask = c->streams_cap - 1;
+
     for (i = 0; i < c->streams_cap; i++) {
-        st = &c->streams[(sid + i) % c->streams_cap];
+        st = &c->streams[(home + i) & mask];
 
         if (st->id == 0) {
             st->id = sid;
@@ -92,11 +106,14 @@ ngx_http_xngin_stream_add(ngx_http_xngin_conn_t *c, uint64_t sid,
 ngx_http_xngin_ctx_t *
 ngx_http_xngin_stream_find(ngx_http_xngin_conn_t *c, uint64_t sid)
 {
-    ngx_uint_t          i;
+    ngx_uint_t          i, home, mask;
     ngx_xnap_stream_t  *st;
 
+    home = ngx_http_xngin_stream_home(c, sid);
+    mask = c->streams_cap - 1;
+
     for (i = 0; i < c->streams_cap; i++) {
-        st = &c->streams[(sid + i) % c->streams_cap];
+        st = &c->streams[(home + i) & mask];
 
         if (st->id == 0) {
             return NULL;
@@ -114,7 +131,7 @@ ngx_http_xngin_stream_find(ngx_http_xngin_conn_t *c, uint64_t sid)
 void
 ngx_http_xngin_stream_del(ngx_http_xngin_conn_t *c, uint64_t sid)
 {
-    ngx_uint_t          i, g, j, r, cap, idx;
+    ngx_uint_t          i, g, j, r, cap, mask, home, idx;
     ngx_xnap_stream_t  *st = NULL;
 
     if (c == NULL || c->streams == NULL) {
@@ -122,11 +139,13 @@ ngx_http_xngin_stream_del(ngx_http_xngin_conn_t *c, uint64_t sid)
     }
 
     cap = c->streams_cap;
+    mask = cap - 1;
+    home = ngx_http_xngin_stream_home(c, sid);
     idx = 0;
 
     /* locate sid in its probe chain */
     for (i = 0; i < cap; i++) {
-        idx = (ngx_uint_t) ((sid + i) % cap);
+        idx = (home + i) & mask;
         st = &c->streams[idx];
 
         if (st->id == 0) {
@@ -153,16 +172,16 @@ ngx_http_xngin_stream_del(ngx_http_xngin_conn_t *c, uint64_t sid)
        reaches g at-or-before j — keeps every probe chain contiguous
        so no tombstones are needed */
     for (g = idx, j = idx; ; ) {
-        j = (j + 1) % cap;
+        j = (j + 1) & mask;
         st = &c->streams[j];
 
         if (st->id == 0) {
             return;
         }
 
-        r = (ngx_uint_t) (st->id % cap);
+        r = ngx_http_xngin_stream_home(c, st->id);
 
-        if ((g + cap - r) % cap <= (j + cap - r) % cap) {
+        if (((g + cap - r) & mask) <= ((j + cap - r) & mask)) {
             c->streams[g] = *st;
             st->id = 0;
             st->ctx = NULL;
@@ -191,7 +210,7 @@ ngx_int_t
 ngx_http_xngin_conn_init_worker(ngx_http_xngin_main_conf_t *mmcf,
     ngx_cycle_t *cycle)
 {
-    ngx_uint_t               i, j, k;
+    ngx_uint_t               i, j, k, cap;
     ngx_event_t             *rev;
     ngx_http_xngin_group_t  *g;
     ngx_http_xngin_agent_t  *a;
@@ -244,7 +263,18 @@ ngx_http_xngin_conn_init_worker(ngx_http_xngin_main_conf_t *mmcf,
 
                 c->agent = &a[j];
                 c->out_tail = &c->out;
-                c->streams_cap = XNAP_STREAM_TABLE_CAP;
+                c->max_streams_conf = a[j].max_streams
+                                      ? a[j].max_streams
+                                      : g[i].max_streams;
+                c->max_streams = c->max_streams_conf;
+
+                /* a power of two >= 2 x max_streams: never over half
+                   full (stream_home) */
+                for (cap = 2; cap < 2 * c->max_streams_conf; cap <<= 1) {
+                    /* void */
+                }
+
+                c->streams_cap = cap;
                 c->streams = ngx_pcalloc(cycle->pool,
                             c->streams_cap * sizeof(ngx_xnap_stream_t));
                 c->rbuf = ngx_alloc(XNAP_RBUF_SIZE, cycle->log);
@@ -261,9 +291,6 @@ ngx_http_xngin_conn_init_worker(ngx_http_xngin_main_conf_t *mmcf,
 
                 c->rpos = c->rlast = c->rbuf;
                 c->next_sid = 1;
-                c->max_streams = a[j].max_streams
-                                 ? a[j].max_streams
-                                 : g[i].max_streams;
                 c->max_frame = XNAP_DEFAULT_MAX_FRAME;
                 c->ssl = g[i].ssl_on;
                 c->down = 1;
@@ -1069,6 +1096,66 @@ ngx_http_xngin_conn_pkt_reserve(ngx_http_xngin_conn_t *c, size_t cap,
 }
 
 
+/*
+ * Tap staging: the BODY frame a tap fills across body-filter calls
+ * holds the bytes it has, not the frame it will be.  `need` payload
+ * bytes, at most `full` (the frame's payload).  A whole frame at hand
+ * comes from the freelist like any pkt; fewer bytes get an exact
+ * allocation, grown (at least doubled, up to `full`) as more come.
+ * *pkt NULL: a new pkt; else its payload moves to the grown one.  On
+ * failure *pkt is unchanged and still the caller's.  A staging pkt is
+ * plain malloc memory: pkt_put and tap_drop free it like any other.
+ */
+ngx_int_t
+ngx_http_xngin_conn_pkt_stage(ngx_http_xngin_conn_t *c, ngx_xnap_pkt_t **pkt,
+    size_t need, size_t full)
+{
+    size_t           cap;
+    ngx_xnap_pkt_t  *old = *pkt, *np;
+
+    if (c->down || c->pc.connection == NULL) {
+        return NGX_ERROR;
+    }
+
+    need = ngx_min(need, full);
+
+    if (old == NULL && need == full) {
+        np = ngx_http_xngin_pkt_get(c, XNAP_PKT_HEADROOM + full);
+        if (np == NULL) {
+            return NGX_ERROR;
+        }
+
+        *pkt = np;
+        return NGX_OK;
+    }
+
+    cap = XNAP_PKT_HEADROOM + need;
+
+    if (old) {
+        cap = ngx_max(cap, 2 * old->cap);
+    }
+
+    cap = ngx_max(cap, XNAP_STAGE_MIN);
+    cap = ngx_min(cap, XNAP_PKT_HEADROOM + full);
+
+    np = realloc(old, sizeof(ngx_xnap_pkt_t) + cap);
+    if (np == NULL) {
+        ngx_log_error(NGX_LOG_EMERG, ngx_cycle->log, ngx_errno,
+                      "realloc(%uz) failed", sizeof(ngx_xnap_pkt_t) + cap);
+        return NGX_ERROR;
+    }
+
+    if (old == NULL) {
+        np->owner = NULL;
+    }
+
+    np->cap = cap;
+    *pkt = np;
+
+    return NGX_OK;
+}
+
+
 ngx_int_t
 ngx_http_xngin_conn_pkt_commit(ngx_http_xngin_conn_t *c, ngx_xnap_pkt_t *pkt,
     u_char type, uint32_t flags, uint64_t sid, uint64_t fid,
@@ -1454,7 +1541,9 @@ ngx_http_xngin_conn_write(ngx_event_t *ev)
         p = payload;
         p = xnap_enc_kv_uint(p, "version", XNAP_VERSION);
         p = xnap_enc_kv_uint(p, "max-frame-size", XNAP_DEFAULT_MAX_FRAME);
-        p = xnap_enc_kv_uint(p, "max-streams", XNAP_DEFAULT_MAX_STREAM);
+        /* the configured value; AGENT_HELLO may lower it (the conn
+           uses the smaller of the two) */
+        p = xnap_enc_kv_uint(p, "max-streams", c->max_streams_conf);
         p = xnap_enc_kv_uint(p, "capabilities",
                              XNAP_CAP_BODY | XNAP_CAP_ASYNC | XNAP_CAP_VCACHE
                              | XNAP_CAP_RESP | XNAP_CAP_PUSH);
@@ -1852,8 +1941,7 @@ ngx_http_xngin_conn_close(ngx_http_xngin_conn_t *c)
     /* HELLO values hold for one conn: the next AGENT_HELLO negotiates
        from the configured ones again */
     c->max_frame = XNAP_DEFAULT_MAX_FRAME;
-    c->max_streams = c->agent->max_streams ? c->agent->max_streams
-                                           : c->agent->group->max_streams;
+    c->max_streams = c->max_streams_conf;
     c->agent_caps = 0;
 
     if (c->post_ev.posted) {
@@ -2121,9 +2209,19 @@ ngx_http_xngin_group_wake(ngx_http_xngin_group_t *g)
 static ngx_inline size_t
 ngx_http_xngin_out_hwm(ngx_http_xngin_conn_t *c)
 {
-    return c->agent->group->send_queue
-           ? c->agent->group->send_queue
-           : 4 * c->max_frame * c->max_streams;
+    size_t  per;
+
+    if (c->agent->group->send_queue) {
+        return c->agent->group->send_queue;
+    }
+
+    /* 4 frames per stream, capped; compared by division so the product
+       cannot wrap a 32-bit size_t (max_frame and max_streams can each
+       be large) */
+    per = 4 * c->max_frame;
+
+    return (c->max_streams > XNAP_SEND_QUEUE_DEFAULT_MAX / per)
+           ? XNAP_SEND_QUEUE_DEFAULT_MAX : per * c->max_streams;
 }
 
 
