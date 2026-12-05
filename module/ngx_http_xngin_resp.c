@@ -2039,9 +2039,9 @@ failed:
  * a BODY frame could not be queued on the live conn (no memory): the
  * agent would inspect a body with a hole in it.  End the stream now and
  * leave the fail policy to the body's end, as for a conn lost
- * mid-download; keep the body out of the cache.  Del + detach first: a
- * failing send may close the conn synchronously and re-enter through
- * conn_failed
+ * mid-download (a retry that replays a held body runs it at once);
+ * keep the body out of the cache.  Del + detach first: a failing send
+ * may close the conn synchronously and re-enter through conn_failed
  */
 static void
 ngx_http_xngin_resp_stream_lost(ngx_http_xngin_ctx_t *rctx)
@@ -3066,8 +3066,8 @@ ngx_http_xngin_resp_dispatch(ngx_http_xngin_ctx_t *rctx)
         && ngx_http_xngin_resp_send_body(rctx, ctx->resp_held,
                                          ctx->resp_held_len) != NGX_OK)
     {
-        ngx_http_xngin_stream_del(conn, rctx->stream_id);
-        rctx->conn = NULL;
+        /* the NOTIFY is queued: the agent would wait for the LAST */
+        ngx_http_xngin_resp_stream_lost(rctx);
         return NGX_ERROR;
     }
 
