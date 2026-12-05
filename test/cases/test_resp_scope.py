@@ -174,9 +174,10 @@ def test_tap_independent_of_enable(stack):
         for p in paths:
             st, _, body, _ = raw_get(s.listen_port, p)
             assert st == 200 and body == BODY, (p, st)
-        wait_stats(s.agents[0], lambda x: len(x["res_streams"]) >= 2)
-        time.sleep(0.6)
-        st = s.agents[0].stats()
+        # one agent conn: the last request's tap ends after every frame
+        # of the requests before it
+        st = wait_stats(s.agents[0], lambda x: any(
+            r["uri"] == "/t/a" and r["last"] for r in x["res_streams"]))
         rs = sorted((r["uri"], r["len"], r["last"])
                     for r in res_streams(s.agents[0])
                     if r["uri"][:3] in ("/r/", "/t/"))

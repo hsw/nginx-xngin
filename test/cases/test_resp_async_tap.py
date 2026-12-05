@@ -691,8 +691,9 @@ def test_tap_mime_filter(stack):
     try:
         for u in routes:
             assert raw_get(s.listen_port, u)[0] == 200
+        # one agent conn: a tap of an earlier response would have come
+        # in before the last one's stream
         _one(s, "/t/json")
-        time.sleep(0.7)
         uris = [r["uri"] for r in res_streams(s.agents[0])]
         assert sorted(uris) == ["/t/html", "/t/json"]
     finally:
@@ -756,8 +757,10 @@ def test_hold_mode_types_filter(stack):
             "xngin_response_types text/html;")).start()
         for u in routes:
             assert s.request(u)[0] == 200
-        time.sleep(0.7)
-        uris = sorted(r["uri"] for r in res_streams(s.agents[0]))
+        # hold mode: /t/html's stream was in before its response; one
+        # agent conn: a /t/png stream would have come in before it
+        uris = sorted(r["uri"]
+                      for r in s.agents[0].fresh_stats()["res_streams"])
         assert uris == ["/t/html"]
     finally:
         be.close()
@@ -777,8 +780,8 @@ def test_hold_mode_types_http_level(stack):
                                   "xngin_response on;")).start()
         for u in routes:
             assert s.request(u)[0] == 200
-        time.sleep(0.7)
-        uris = sorted(r["uri"] for r in res_streams(s.agents[0]))
+        uris = sorted(r["uri"]
+                      for r in s.agents[0].fresh_stats()["res_streams"])
         assert uris == ["/t/html"]
     finally:
         be.close()
@@ -824,8 +827,9 @@ def test_tap_skips_head_204_304(stack):
         assert raw_get(s.listen_port, "/t/nm")[0] == 304
         assert raw_get(s.listen_port, "/t/pr")[0] == 206
         assert raw_get(s.listen_port, "/t/p")[0] == 200
+        # one agent conn: a tap of the HEAD, 204 or 304 would have come
+        # in before the last /t/p stream
         _one(s, "/t/p", n=2)
-        time.sleep(0.7)
         rs = res_streams(s.agents[0])
         assert [(r["uri"]) for r in rs] == ["/t/pr", "/t/p"]
         pr, p = rs
@@ -1461,8 +1465,9 @@ def test_tap_skips_own_deny_error_page(stack, target):
         assert st == 403 and body == b"<html>denied</html>"
         # the same page reached directly is an ordinary tapped response
         assert raw_get(s.listen_port, "/err.html")[0] == 200
+        # one agent conn: a tap of the denied request's error page
+        # would have come in before the direct page's stream
         _one(s, "/err.html")
-        time.sleep(0.7)
         st = s.agents[0].stats()
         # the denied request's NOTIFY + the direct page's tap
         assert st["notifies"] == 2 and st["res_notifies"] == 1, st
@@ -1818,8 +1823,10 @@ def test_tap_redirect_after_mirror_subrequest(stack):
         stats, rs = _one(s, "/")         # NOTIFY uri: the original
         assert len(rs) == 1 and rs[0]["async"], rs
         assert rs[0]["len"] == len(b"<html>page</html>"), rs
-        time.sleep(0.7)
-        # the mirror's request NOTIFY (denied) and the tap
+        # the mirror's request NOTIFY (denied) and the tap; one agent
+        # conn: the mirror's NOTIFY came in before the tap's stream. Its
+        # verdict came back long before the page (head_delay 0.5 s), so
+        # an allowed mirror would have hit the backend by now
         stats = s.agents[0].stats()
         assert stats["notifies"] == 2 and stats["res_notifies"] == 1, stats
         assert not any(h[1] == "/mirror" for h in be.hits), be.hits
@@ -2409,9 +2416,10 @@ def test_tap_skips_sliced_responses(stack, tmp_path):
         st, _, body, _ = raw_get(s.listen_port, "/sl/f.html")
         assert st == 200 and body == data
     assert raw_get(s.listen_port, "/un/f.html")[2] == data
+    # one agent conn: a tap of a sliced response would have come in
+    # before the /un/ stream
     _, (r,) = _one(s, "/un/f.html")
     assert r["len"] == len(data) and r["last"] and not r["trunc"], r
-    time.sleep(0.3)
     assert res_streams(s.agents[0], "/sl/") == []
     g = group_stat(s)
     assert g["tap_sent"] == 1 and g["tap_dropped"] == 0, g
