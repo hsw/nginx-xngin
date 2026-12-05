@@ -302,7 +302,9 @@ per-worker otherwise; they expire at `ttl` (capped at one day).
 ## nginx forks
 
 The module builds against Angie and freenginx as against nginx (see
-the README for the verified versions). Where they behave differently:
+the README for the verified versions). freenginx support is
+best-effort: CI builds and tests one stable release. Where they behave
+differently:
 
 - **Angie, `resolver`.** Angie gives every location without
   `resolver` one that reads `/etc/resolv.conf`. For `server ...

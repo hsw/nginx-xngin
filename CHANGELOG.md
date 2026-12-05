@@ -33,9 +33,9 @@
   compiles
 
 ### Added
-- Builds and runs on Angie 1.12.x and freenginx 1.30.x/1.31.x (CI:
-  Angie 1.12.6, freenginx 1.30.3). Notes on where they differ:
-  config reference, *nginx forks*
+- Builds and runs on Angie 1.12.x and, best-effort, freenginx
+  1.30.x/1.31.x (CI: Angie 1.12.6, freenginx 1.30.3). Notes on where
+  they differ: config reference, *nginx forks*
 - `xngin_tap_timeout <time>` (server, location; 1ms–10m, default 10s):
   how long an async response tap may stay open before it ends
   `LAST|TRUNCATED` (was a fixed 10 s)
@@ -320,6 +320,8 @@
 - Angie: `ssl_server_name` set to an IP address failed the agent
   certificate check when the certificate named the address only in an
   iPAddress SAN
+- The module failed to build with `-Werror` and
+  `--without-pcre --without-http_rewrite_module` (unused variables)
 - freenginx: an MPTCP listener (`listen ... multipath`) with
   `xngin_tcp_inspect on` logged a failed `setsockopt(TCP_SAVE_SYN)` at
   every start
