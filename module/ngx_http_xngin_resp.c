@@ -1217,6 +1217,11 @@ ngx_http_xngin_header_filter(ngx_http_request_t *r)
 
         ctx->resp_hold = 1;
         ctx->resp_held_tail = &ctx->resp_held;
+        /* a held response ignores the client's Range (200, full body):
+           the range body filter above us passes the body unranged before
+           the range header filter below us runs at release, which would
+           otherwise send a 206 header over the whole held body */
+        r->allow_ranges = 0;
         /* park on a count ref, NOT the buffered bit: the divert installs
            test_reading, which 499s a half-closed client mid-hold even
            under proxy_ignore_client_abort.  A count ref parks with the
