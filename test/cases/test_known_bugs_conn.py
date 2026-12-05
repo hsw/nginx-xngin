@@ -47,10 +47,6 @@ GONE_RULES = {"default": {"action": "allow"}, "rules": [
 ]}
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "N-1: client gone before a deny/fail-close verdict: expected "
-    "request finalized (log line, fd closed), actual request "
-    "leaked in CLOSE-WAIT with no log line"))
 @pytest.mark.parametrize("client", ["close", "shutwr"])
 @pytest.mark.parametrize("path", ["/slowdeny", "/hang"],
                          ids=["deny", "failclose"])
