@@ -251,13 +251,14 @@ class Agent:
         raise RuntimeError("agent did not start")
 
     def stats(self):
-        for _ in range(20):
-            try:
-                with open(self.stats_file) as f:
-                    return json.load(f)
-            except Exception:
-                time.sleep(0.05)
-        return {}
+        """the stub's last stats snapshot; {} before its first write.
+        The stub replaces the file atomically, so a read never sees a
+        partial one."""
+        try:
+            with open(self.stats_file) as f:
+                return json.load(f)
+        except FileNotFoundError:
+            return {}
 
     def kill(self):
         if self.proc:

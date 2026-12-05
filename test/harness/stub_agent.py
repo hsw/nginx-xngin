@@ -40,7 +40,8 @@ Misbehaving-agent hooks (top-level rules keys):
       reading when "stall"), then a frame of unassigned type 0x63 as an
       end marker (the engine logs "unknown frame type 99")
 
-Stats file is refreshed every 0.5s: {"notifies": N, "verdicts": N, ...}
+Stats file is rewritten atomically (temp file + rename) every 50 ms:
+{"seq": N, "notifies": N, "verdicts": N, ...}; "seq" counts the writes.
 """
 
 import argparse
@@ -742,14 +743,55 @@ class Conn:
                 + self.enc_stream_body(sid, behavior))
 
 
+STATS_PERIOD = 0.05
+_BIG_STR = 1 << 16
+
+
+class _StatsJSON:
+    """Writes stats as JSON. A large top-level string (a decoded or wire
+    body can be tens of MiB) is encoded once per value, not per write,
+    and goes to the file without further copies."""
+
+    def __init__(self):
+        self.big = {}       # key -> (str value, its JSON bytes)
+
+    def dump(self, d, f):
+        big, sep = {}, b"{"
+        for k, v in d.items():
+            if isinstance(v, str) and len(v) >= _BIG_STR:
+                c = self.big.get(k)
+                if c is None or c[0] is not v:
+                    c = (v, json.dumps(v).encode())
+                big[k] = c
+                e = c[1]
+            else:
+                e = json.dumps(v, default=_j).encode()
+            f.write(sep + json.dumps(k).encode() + b": ")
+            f.write(e)
+            sep = b", "
+        f.write(b"}")
+        self.big = big
+
+
 async def stats_writer(path):
+    """Rewrite the stats file every STATS_PERIOD through <path>.tmp and
+    os.replace(), so a reader never sees a partial file; "seq" counts
+    the writes. A slow write (multi-MiB bodies) stretches the period to
+    4x its cost: the writer never holds the loop for more than ~20 %."""
+    enc = _StatsJSON()
+    tmp = path + ".tmp"
+    seq = 0
     while True:
+        t0 = time.monotonic()
         try:
-            with open(path, "w") as f:
-                json.dump(stats.__dict__, f, default=_j)
+            seq += 1
+            with open(tmp, "wb") as f:
+                enc.dump({"seq": seq, **stats.__dict__}, f)
+            os.replace(tmp, path)
         except Exception:
             pass
-        await asyncio.sleep(0.5)
+        await asyncio.sleep(max(STATS_PERIOD,
+                                4 * (time.monotonic() - t0)))
 
 
 async def main():
