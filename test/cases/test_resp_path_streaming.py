@@ -320,10 +320,19 @@ def _assert_503_framed(resp):
     assert body == FC_503_END, body
 
 
-def _logged_503(s, cause):
+def _logged_503(s, cause, wait=3.0):
+    """the access-log lines of the 503 for *cause*.  A connection that
+    closes with a pipelined request unread goes through lingering close:
+    the client sees EOF at the write shutdown, before the request is
+    freed and logged, so the line may lag the client's EOF a little"""
     err = cause.split("-")[0]
-    return [ln for ln in s.access_log().splitlines()
-            if ln.startswith("503 ") and f"err={err}" in ln]
+    deadline = time.monotonic() + wait
+    while True:
+        lines = [ln for ln in s.access_log().splitlines()
+                 if ln.startswith("503 ") and f"err={err}" in ln]
+        if lines or time.monotonic() >= deadline:
+            return lines
+        time.sleep(0.05)
 
 
 @pytest.mark.parametrize("cause", ["oversize", "oversize-chunked", "down"])
