@@ -1520,6 +1520,102 @@ def test_hold_stop_with_cache_write_in_flight(cached, tmp_path, proto,
     _no_alerts(s)
 
 
+# the module's answers in place of a held response whose in-file body
+# the copy filter has started to read: (status, body; None: nginx's page
+# or the redirect's, as long as its Content-Length).  The early verdicts
+# come once the first body bytes are in; emal: a malformed one, which
+# the xngin_fail close 503 answers
+COPY_ANSWERS = dict(EARLY, edpage=(403, b"DENIED PAGE"),
+                    emal=(503, b"503 Service Unavailable\n"))
+LATE_RULES = dict(RULES, res_rules=[
+    dict(r, behavior=dict(r["behavior"], delay_ms=500))
+    if r.get("behavior", {}).get("early") else r
+    for r in [{"match": {"uri_contains": "/edpage"},
+               "verdict": {"action": "deny", "status": 403,
+                           "body": "DENIED PAGE"},
+               "behavior": {"early": True}},
+              {"match": {"uri_contains": "/emal"},
+               "verdict": {"action": "bogus"},
+               "behavior": {"early": True}}] + RULES["res_rules"]])
+
+
+def _check_answer(name, st, hd, got):
+    """the answer for COPY_ANSWERS[name], with no upstream byte in it"""
+    want, out = COPY_ANSWERS[name]
+    assert st == want, (st, hd)
+    assert b"0123456789" not in got, (len(got), got[-200:])
+    if out is not None:
+        assert got == out, got[:200]
+    else:
+        assert len(got) == int(hd.get("content-length", -1)), hd
+
+
+def _copy_rig(cached, tmp_path, proto, name, gated):
+    """(backend, stack, path, its upstream gate, the read gate or None)
+    for COPY_ANSWERS[name] under aio threads"""
+    if not _has_threads():
+        pytest.skip("nginx built without threads")
+    body = _body_of(SIZES["1m"])
+    gate = threading.Event()
+    env, rg = _gate_env(tmp_path, "read") if gated else (None, None)
+    be, s = cached("h1" if proto == "h1ka" else proto,
+                   {f"/h/{name}": _gated(body, gate),
+                    f"/o/{name}": _reply(body)},
+                   srv_more="aio threads; ", nginx_env=env,
+                   rules=LATE_RULES)
+    return be, s, f"/h/{name}?k={name}", gate, rg
+
+
+@pytest.mark.parametrize("name", list(COPY_ANSWERS))
+@pytest.mark.parametrize("proto", ["h1", "h1ka", "h2tls"])
+def test_hold_stop_with_copy_read_in_flight(cached, tmp_path, proto, name):
+    """aio threads: the copy filter reads the held in-file body from the
+    cache temp file in a thread pool, and that read is still in flight
+    when the module answers and stops the upstream.  The read's bytes
+    are the void upstream body: none of them follow the answer, also
+    for a status-only deny, whose page waits for the read (see
+    _get_parked).  Not stored"""
+    be, s, path, gate, rg = _copy_rig(cached, tmp_path, proto, name, True)
+    try:
+        st, hd, got, el = _get_parked(s, be, rg, proto, path,
+                                      COPY_ANSWERS[name][0],
+                                      answered=name != "early")
+        _check_answer(name, st, hd, got)
+        assert el < 8, el
+    finally:
+        rg.release()
+        gate.set()
+    _wait_done(be, path, 2, must=False)
+
+    assert _observed(s, "h1" if proto == "h1ka" else proto, name,
+                     _body_of(SIZES["1m"])) == "MISS"
+    _no_alerts(s)
+
+
+@pytest.mark.parametrize("name", list(COPY_ANSWERS))
+@pytest.mark.parametrize("proto", ["h1", "h1ka", "h2tls"])
+def test_hold_stop_after_copy_read_done(cached, tmp_path, proto, name):
+    """aio threads: the copy filter's thread read of the held in-file
+    body has completed, but nothing has pulled its bytes on (the event
+    pipe calls the filters again only for new upstream data, and the
+    upstream waits) when the module answers: none of them follow the
+    answer"""
+    be, s, path, gate, _ = _copy_rig(cached, tmp_path, proto, name, False)
+    try:
+        if proto == "h1ka":
+            st, hd, got, probe, el = _h1_keepalive_get(
+                s.listen_port, path, gate.set)
+            assert probe == 204, probe
+        else:
+            st, hd, got, tail, el = _get(s, proto, path, gate.set)
+            assert tail == b"", tail[:200]
+        _check_answer(name, st, hd, got)
+        assert el < 5, el
+    finally:
+        gate.set()
+    _no_alerts(s)
+
+
 # an early allow whose replacement takes seconds under limit_rate 2k
 SLOW_REPL = bytes(range(65, 91)) * 240
 

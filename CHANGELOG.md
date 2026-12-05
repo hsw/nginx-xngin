@@ -534,6 +534,12 @@
   that write: the request's memory was freed while the thread still
   used it (keep-alive), or the connection was never closed. The request
   now ends once the write completes
+- `xngin_response on` with `aio threads`: a status-only deny (nginx's
+  own error page) of a held response, when it came while nginx was
+  reading body bytes back from the temp or cache file, sent those bytes
+  of the denied body along with the page: between the deny's headers
+  and the page over HTTP/1.1, past the page's length over HTTP/2. They
+  are now discarded before the page goes out
 - `xngin_response on`: a response verdict whose `res-body` could not
   be copied for lack of memory passed the upstream body as a plain
   allow, also under `xngin_fail close`. The fail policy now answers,
