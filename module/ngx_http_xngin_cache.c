@@ -8,6 +8,8 @@
 #define XNAP_CACHE_NODE_MAX    (80 * 1024)
 #define XNAP_CACHE_TTL_MAX     86400
 #define XNAP_CACHE_TAG         0x786e6361  /* "xnca" */
+#define XNAP_CACHE_SCAN        32          /* expired-node probe window */
+#define XNAP_CACHE_EVICT_MAX   64          /* live evictions per store */
 
 
 /* node->data layout:
@@ -166,12 +168,35 @@ ngx_http_xngin_cache_node_free(ngx_http_xngin_cache_shctx_t *sh,
 }
 
 
+/* free the expired nodes among the XNAP_CACHE_SCAN oldest */
+static void
+ngx_http_xngin_cache_reap_window(ngx_http_xngin_cache_shctx_t *sh,
+    ngx_slab_pool_t *shpool, time_t now)
+{
+    ngx_uint_t                    i;
+    ngx_queue_t                  *q, *qp;
+    ngx_http_xngin_cache_node_t  *n;
+
+    for (q = ngx_queue_last(&sh->queue), i = 0;
+         q != ngx_queue_sentinel(&sh->queue) && i < XNAP_CACHE_SCAN;
+         q = qp, i++)
+    {
+        qp = ngx_queue_prev(q);
+        n = ngx_queue_data(q, ngx_http_xngin_cache_node_t, queue);
+
+        if (n->expire <= now) {
+            ngx_http_xngin_cache_node_free(sh, shpool, n);
+        }
+    }
+}
+
+
 static void
 ngx_http_xngin_cache_expire_locked(ngx_http_xngin_cache_shctx_t *sh,
     ngx_slab_pool_t *shpool)
 {
     ngx_http_xngin_cache_node_t *n;
-    ngx_queue_t                 *q, *qn;
+    ngx_queue_t                 *q;
     time_t                       now = ngx_time();
 
     /* fast path: the LRU tail is the most likely to be expired */
@@ -186,23 +211,13 @@ ngx_http_xngin_cache_expire_locked(ngx_http_xngin_cache_shctx_t *sh,
         ngx_http_xngin_cache_node_free(sh, shpool, n);
     }
 
-    /* but the queue is recency-ordered, not expiry-ordered — an expired
-       node parked behind a live tail survives until eviction pressure.
-       Amortize a full-queue sweep: every 64th call walks all entries */
-    if ((++sh->sweep_ctr & 63) != 0) {
-        return;
-    }
-
-    for (q = ngx_queue_head(&sh->queue); q != ngx_queue_sentinel(&sh->queue);
-         q = qn)
-    {
-        qn = ngx_queue_next(q);
-        n = ngx_queue_data(q, ngx_http_xngin_cache_node_t, queue);
-
-        if (n->expire <= now) {
-            ngx_http_xngin_cache_node_free(sh, shpool, n);
-        }
-    }
+    /* the queue is recency-ordered, not expiry-ordered: an expired node
+       can sit behind a live tail.  Probe a bounded window above the
+       tail instead of walking the zone under the mutex (a full walk
+       of a large zone holds it for milliseconds).  Deeper nodes drift
+       toward the tail as newer entries go in at the head, and a lookup
+       frees an expired node it finds, so all of them are reached */
+    ngx_http_xngin_cache_reap_window(sh, shpool, now);
 }
 
 
@@ -534,36 +549,25 @@ ngx_http_xngin_cache_store(ngx_http_request_t *r,
 
     n = ngx_slab_alloc_locked(shpool, size);
 
-    while (n == NULL && !ngx_queue_empty(&sh->queue)) {
+    for (i = 0; n == NULL && i < XNAP_CACHE_EVICT_MAX; i++) {
+
+        if (ngx_queue_empty(&sh->queue)) {
+            break;
+        }
+
         /*
-         * reclaim the oldest expired entry first — the queue is
-         * recency-ordered, not expiry-ordered, so expired entries can
-         * sit behind a live tail; only when nothing is expired does
-         * the live LRU tail go
+         * the zone is full: expire_locked already freed the expired
+         * nodes near the tail, so the live LRU tail goes.  One node per
+         * round, no walk of the zone under the mutex.  A node in a size
+         * class with no free slot needs a whole free page (or a run of
+         * them), and freeing a small node frees its page only once all
+         * its page-mates are gone: with LRU order unrelated to page
+         * placement that can take most of the zone.  Give up after
+         * XNAP_CACHE_EVICT_MAX rounds and don't cache this verdict
          */
-        ngx_queue_t                 *q = ngx_queue_last(&sh->queue);
-        ngx_http_xngin_cache_node_t *victim = NULL;
-        time_t                       now = ngx_time();
-
-        for (; q != ngx_queue_sentinel(&sh->queue);
-             q = ngx_queue_prev(q))
-        {
-            ngx_http_xngin_cache_node_t *cand;
-
-            cand = ngx_queue_data(q, ngx_http_xngin_cache_node_t, queue);
-
-            if (cand->expire <= now) {
-                victim = cand;
-                break;
-            }
-        }
-
-        if (victim == NULL) {
-            victim = ngx_queue_data(ngx_queue_last(&sh->queue),
-                                    ngx_http_xngin_cache_node_t, queue);
-        }
-
-        ngx_http_xngin_cache_node_free(sh, shpool, victim);
+        ngx_http_xngin_cache_node_free(sh, shpool,
+            ngx_queue_data(ngx_queue_last(&sh->queue),
+                           ngx_http_xngin_cache_node_t, queue));
 
         n = ngx_slab_alloc_locked(shpool, size);
     }
@@ -708,6 +712,11 @@ ngx_http_xngin_cache_zone_init(ngx_shm_zone_t *shm_zone, void *data)
     }
 
     sh->tag = XNAP_CACHE_TAG;
+
+    /* a full zone is the steady state of a miss-heavy key space: each
+       store's failed alloc evicts and retries — don't log a CRIT for
+       every one of them (nginx's own zones do the same) */
+    shpool->log_nomem = 0;
 
     ngx_rbtree_init(&sh->rbtree, &sh->sentinel,
                     ngx_http_xngin_cache_rbtree_insert);

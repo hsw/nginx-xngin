@@ -6,6 +6,9 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 pub const VERSION: u32 = 2;
 /// Default `max-frame-size` (SPEC.md §3).
 pub const DEFAULT_MAX_FRAME: u32 = 16384;
+/// Deepest KVL nesting a decoder accepts (SPEC.md §3.2); a payload's
+/// KVL value is level 1. Bounds the decoder's recursion.
+pub const MAX_KVL_DEPTH: usize = 32;
 /// The NOTIFY message name of a response (SPEC.md §4.5).
 pub(crate) const MSG_HTTP_RESPONSE: &str = "http-response";
 
@@ -123,7 +126,8 @@ impl<'a> ValueRef<'a> {
 
     /// Owned copy, exactly what [`Reader::value`] returns: a STR,
     /// STRLIST item or KVL key that is not UTF-8 is decoded lossily
-    /// (U+FFFD); a KVL with a malformed entry fails.
+    /// (U+FFFD); a KVL with a malformed entry, or nested past
+    /// [`MAX_KVL_DEPTH`] levels (this one counted as level 1), fails.
     pub fn to_value(&self) -> Result<Value, ProtoError> {
         Ok(match *self {
             ValueRef::Null => Value::Null,
@@ -134,7 +138,8 @@ impl<'a> ValueRef<'a> {
             ValueRef::Ipv6(a) => Value::Ipv6(a),
             ValueRef::Str(b) => Value::Str(lossy(b)),
             ValueRef::Bin(b) => Value::Bin(b.to_vec()),
-            ValueRef::Kvl(b) => Value::Kvl(Reader::new(b).kv_list()?),
+            // its entries sit inside this KVL: one level of the cap
+            ValueRef::Kvl(b) => Value::Kvl(Reader::new(b).kv_list_in(1)?),
             ValueRef::StrList(b) => {
                 let mut r = Reader::new(b);
                 let n = r.varint()?;
@@ -327,14 +332,22 @@ impl<'a> Reader<'a> {
     }
 
     pub fn value(&mut self) -> Result<Value, ProtoError> {
+        self.value_in(0)
+    }
+
+    /// Decode a value that sits inside `depth` enclosing KVLs.
+    fn value_in(&mut self, depth: usize) -> Result<Value, ProtoError> {
         match self.value_ref()? {
             // decode the KVL body here, not through to_value(): each
-            // nesting level then costs only value() and kv() frames
+            // nesting level then costs only value_in() and kv_in() frames
             ValueRef::Kvl(b) => {
+                if depth >= MAX_KVL_DEPTH {
+                    return Err(ProtoError("kvl nested too deep"));
+                }
                 let mut r = Reader::new(b);
                 let mut out = Vec::new();
                 while !r.eof() {
-                    out.push(r.kv()?);
+                    out.push(r.kv_in(depth + 1)?);
                 }
                 Ok(Value::Kvl(out))
             }
@@ -344,16 +357,25 @@ impl<'a> Reader<'a> {
 
     /// Next (name, value) or None at end of payload.
     pub fn kv(&mut self) -> Result<(String, Value), ProtoError> {
+        self.kv_in(0)
+    }
+
+    fn kv_in(&mut self, depth: usize) -> Result<(String, Value), ProtoError> {
         // a header name inside a KVL is wire bytes too
         let name = lossy(self.take_len()?);
-        let v = self.value()?;
+        let v = self.value_in(depth)?;
         Ok((name, v))
     }
 
     pub fn kv_list(&mut self) -> Result<Vec<(String, Value)>, ProtoError> {
+        self.kv_list_in(0)
+    }
+
+    /// The KVs up to the end, each value inside `depth` enclosing KVLs.
+    fn kv_list_in(&mut self, depth: usize) -> Result<Vec<(String, Value)>, ProtoError> {
         let mut out = Vec::new();
         while !self.eof() {
-            out.push(self.kv()?);
+            out.push(self.kv_in(depth)?);
         }
         Ok(out)
     }

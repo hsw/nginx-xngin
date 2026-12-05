@@ -79,6 +79,26 @@ def frame(name, ftype, flags, sid, fid, payload_kv):
     })
 
 
+def malformed_frame(name, ftype, flags, sid, fid, payload_kv):
+    """A frame whose header parses but whose KV payload every decoder
+       MUST reject: no 'expect', since there is nothing to decode."""
+    payload = b"".join(xnap.enc_kv(k, v) for k, v in payload_kv)
+    V.append({
+        "name": name,
+        "kind": "malformed-frame",
+        "ftype": ftype,
+        "hex": xnap.enc_frame(ftype, flags, sid, fid, payload).hex(),
+    })
+
+
+def nested_kvl(levels):
+    """A KVL `levels` deep; as a payload value it is level 1."""
+    v = [("k", "v")]
+    for _ in range(levels - 1):
+        v = [("k", v)]
+    return v
+
+
 def varint(name, v):
     V.append({"name": name, "kind": "varint", "value": v,
               "hex": xnap.enc_varint(v).hex()})
@@ -182,6 +202,14 @@ frame("control-ban-ja4", xnap.FT_CONTROL, 0, 2, 0,
 frame("control-cache-drop", xnap.FT_CONTROL, 0, 2, 0,
       [("op", "cache-drop"),
        ("key", "/cached-uri")])
+
+# KVL nesting cap (SPEC §3.2): exactly the cap decodes, one more is
+# malformed
+KVL_DEPTH = xnap.MAX_KVL_DEPTH
+frame("verdict-kvl-depth-32", xnap.FT_VERDICT, xnap.FL_FIN, 25, 0,
+      [("action", "allow"), ("vars", nested_kvl(KVL_DEPTH))])
+malformed_frame("verdict-kvl-depth-33", xnap.FT_VERDICT, xnap.FL_FIN, 27, 0,
+                [("action", "allow"), ("vars", nested_kvl(KVL_DEPTH + 1))])
 
 out = os.path.join(os.path.dirname(__file__), "vectors.json")
 with open(out, "w") as f:

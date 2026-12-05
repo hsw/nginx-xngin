@@ -37,9 +37,10 @@ cargo run --release --example leak_watch -- \
 | `--pm-icase` | off | phrases match in any ASCII case |
 | `--re-icase` | off | every regex is case-insensitive unless it says `(?-i)` |
 | `--re-window N` | 4096 | bytes before a new piece of body that a regex match may start in; at most 1048576 (1 MiB) |
-| `--events PATH\|-` | `-` | event log, appended to; `-` is stdout |
-| `--max-decoded N` | 65536 | decoded bytes scanned per response |
+| `--events PATH\|-` | `-` | event log, appended to (created with mode 0640, less the umask); `-` is stdout |
+| `--max-decoded N` | 262144 | decoded bytes scanned per response |
 | `--stats-interval S` | 60 | seconds between stats lines on stderr; `0`: none |
+| `--stats-json` | off | the stats line as one JSON object, with hits per list entry |
 | `--threads N` | 2 | tokio worker threads |
 | `--tap-max N` | twice the SDK's `Server::max_streams` | tap slots per agent conn (`Server::max_tap_streams`) |
 
@@ -130,9 +131,13 @@ Two sizes bound a response, independently:
 | `xngin_res_body_max` | nginx | raw (still coded) bytes the engine copies per response |
 | `--max-decoded` | leak_watch | decoded bytes scanned per response; identity bodies too |
 
-A coded body decodes to several times its raw size, so set
-`--max-decoded` to at least `xngin_res_body_max`, and higher if you
-want all of a compressed copy scanned.
+A coded body decodes to several times its raw size, so a cap equal to
+`xngin_res_body_max` scans only the start of a compressed copy. Set
+`--max-decoded` to at least the largest decoded size of a copy of
+`xngin_res_body_max` raw bytes, and never below `xngin_res_body_max`
+itself. The default, 256 KiB, covers a 64k copy that decodes to four
+times its size. The scan's CPU time per response grows roughly
+linearly with the decoded bytes it scans.
 
 `truncated` (in the event and as a counter) means the body was not
 scanned whole: the engine cut the copy (BODY `LAST|TRUNCATED`, see
@@ -164,7 +169,7 @@ One line per hit (keys are sorted):
 | `kind` | `pm` (`--pm-file`) or `re` (`--re-file`) |
 | `matched` | the list entry that hit, as written in the file (a regex: its source); never body bytes |
 | `host` | the request's `Host` header from `req-headers`; `""` without one |
-| `method`, `uri` | the request's method, and its URI as the client sent it (with its arguments, not normalized) |
+| `method`, `uri` | the request's method, and its URI as the client sent it: with its full query string (tokens and personal data included), not normalized |
 | `status` | the status the client got |
 | `request_id` | the engine's `request-id`, the same as in the request's NOTIFY; `""` where the location has no request inspection |
 | `x_request_id` | the first `X-Request-ID` request header; absent without one |
@@ -196,13 +201,79 @@ pipeline needs one, add a field in `Sink::emit` (`watch.rs`) or map
 
 Events go to a writer thread through a queue of 16384 lines. When it is
 full the event is dropped (`events_dropped`); a scan never waits for
-the log. The thread flushes each time its queue runs empty: events still
-queued or buffered when the agent is killed (SIGTERM, SIGKILL) or
-crashes are lost.
+the log. The thread writes in batches of at most 256 lines and flushes
+after each one.
 
-`--events PATH` is opened once, at startup, and never reopened. A
-logrotate that renames the file leaves the agent writing to the renamed
-one: use `copytruncate`, or restart the agent after a rotation.
+SIGTERM or SIGINT stops the agent cleanly: it stops listening, ends its
+conns (a tap still open counts as `aborted`), writes every event still
+queued, prints a last stats line (unless `--stats-interval 0`) and
+exits 0. It waits for the writer up to 5 s after the signal. When the
+events output is stuck (a full disk, a pipe nobody reads), or on a
+second SIGTERM or SIGINT, it gives up and exits 1. The events it may
+not have written are counted as `lost` in the last stats line; that is
+an upper bound, since the writer's last batch counts whole even if part
+of it went out. If stderr is stuck too, the stats line and the messages
+may not get out, but the agent still exits 1 half a second later.
+Events still queued when it is killed (SIGKILL) or crashes are lost
+uncounted.
+
+SIGHUP reopens `--events PATH`: after a rotation renamed the file, the
+agent writes what it still buffers to the renamed one and goes on in a
+new file at the path (a reopen that fails keeps the old file, and says
+so on stderr). The writer reopens between batches, so a queue that
+never runs empty does not hold the rotation back. In logrotate, rename
+and send SIGHUP in `postrotate` rather than use `copytruncate`, which
+can lose lines written during the copy.
+
+Events hold client addresses and full URIs, query strings included.
+A file the agent creates gets mode 0640 (less the umask); an existing
+one keeps its mode. A default ACL on the directory replaces the umask
+for new files and can give others access: keep the events directory
+free of default ACLs (`getfacl -d DIR` lists none).
+
+## Service
+
+A systemd unit, as a starting point:
+
+```ini
+[Unit]
+Description=leak_watch xngin agent
+After=network.target
+
+[Service]
+User=leak-watch
+# the nginx workers' group: it may connect to the socket
+Group=nginx
+# socket 0770, events file 0640
+UMask=0007
+RuntimeDirectory=leak_watch
+RuntimeDirectoryMode=0750
+LogsDirectory=leak_watch
+LogsDirectoryMode=0750
+ExecStart=/usr/local/bin/leak_watch \
+    --listen unix:/run/leak_watch/leak.sock \
+    --pm-file /etc/leak_watch/leaks.txt \
+    --events /var/log/leak_watch/leaks.jsonl --tap-max 64
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+# a decoder's state is not bounded by --max-decoded (up to 16 MiB for a
+# brotli window): size this, and --tap-max, from a load test
+MemoryMax=<from a load test>
+
+[Install]
+WantedBy=multi-user.target
+```
+
+nginx then names `server unix:/run/leak_watch/leak.sock;` in the
+agent group. The stats lines go to the journal; `systemctl reload`
+reopens the events file.
+
+The unit is `Type=simple`, so systemd counts the agent as started
+before it has loaded its lists and opened its socket, and a reload or
+a stop can come during that time. The agent handles SIGHUP, SIGTERM
+and SIGINT before it loads anything, so neither kills it uncleanly: a
+reload then at most reopens the file just opened, and a stop during
+startup takes effect once it is up.
 
 ## Scaling
 
@@ -218,12 +289,12 @@ to match. Give the taps a group of their own, as
 Every `--stats-interval` seconds, on stderr:
 
 ```text
-leak_watch: stats responses=N truncated=N decode_partial=N decode_error=N unsupported=N no_encoding=N sniffed=N hits=N events_dropped=N taps_skipped=N write_errors=N
+leak_watch: stats responses=N truncated=N decode_partial=N decode_error=N unsupported=N no_encoding=N sniffed=N hits=N events_dropped=N aborted=N taps_skipped=N write_errors=N lost=N
 ```
 
 | counter | counts |
 |---|---|
-| `responses` | taps that ended: the last frame, a hit, the cap, the end of decoding or an unsupported coding, and taps without a body (`Content-Length: 0`). Not a tap the engine aborted or the conn lost, nor a skipped one |
+| `responses` | taps that ended: the last frame, a hit, the cap, the end of decoding or an unsupported coding, and taps without a body (`Content-Length: 0`). Not a tap that ended early (`aborted`), nor a skipped one |
 | `truncated` | responses not scanned whole (see Decoding and sizes) |
 | `decode_partial` | coded bodies corrupt after some output (a body the engine cut counts as `truncated` instead) |
 | `decode_error` | coded bodies corrupt before any output (a body the engine cut counts as `truncated` instead) |
@@ -232,8 +303,19 @@ leak_watch: stats responses=N truncated=N decode_partial=N decode_error=N unsupp
 | `sniffed` | of those, bodies decoded by their magic bytes, counted when sniffed |
 | `hits` | hits, logged or dropped |
 | `events_dropped` | events lost to a full queue |
+| `aborted` | taps that ended before their last frame: the engine aborted them, the conn was lost, or the agent stopped. Their bodies were not scanned whole and they are not in `responses` |
 | `taps_skipped` | taps the SDK skipped because their conn had no tap slot free: not scanned at all. When it grows, raise `--tap-max` |
 | `write_errors` | failed event writes or flushes; the first is reported on stderr |
+| `lost` | at most this many events lost when a stop gave up on the writer (see Events); 0 otherwise |
+
+With `--stats-json` the line is one JSON object instead (keys sorted),
+with the same counters, `ts` (Unix time) and `pattern_hits`: the hits
+of each list entry that hit since the start, in list order, each named
+as in an event's `matched`:
+
+```json
+{"aborted":0,"decode_error":0,"decode_partial":0,"events_dropped":0,"hits":3,"lost":0,"no_encoding":3,"pattern_hits":[{"hits":2,"matched":"SQL syntax error"},{"hits":1,"matched":"Traceback (most recent call last)"}],"responses":3,"sniffed":0,"taps_skipped":0,"truncated":0,"ts":1764680000.5,"unsupported":0,"write_errors":0}
+```
 
 ## Build
 
