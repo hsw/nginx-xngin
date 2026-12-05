@@ -174,7 +174,7 @@ def cached(stack, tmp_path):
       /hn/ hold and /on/ observer on zone cn (temp files in proxy_temp_path)
       /hb/ hold, cached, proxy_buffering off
       @gif empty_gif, async tap
-      /tg/ async tap, cached; error_page 412 -> @gif
+      /tg/ async tap, cached; error_page 412 416 -> @gif
     every cached location takes proxy_cache_bypass $arg_b.
     srv_more / main_more / group_more go to the server / http / group
     level; rules replaces the agent's rules"""
@@ -233,7 +233,7 @@ def cached(stack, tmp_path):
                 f"        location /hb/ {{ {HOLD}{CACHE} proxy_buffering off; "
                 f"{pp} }}\n"
                 f"        location @gif {{ empty_gif; {TAP} }}\n"
-                f"        location /tg/ {{ {tc} error_page 412 @gif; "
+                f"        location /tg/ {{ {tc} error_page 412 416 @gif; "
                 f"{pp} }}\n"
                 f"        location /on/ {{ {CN} {pp} }}\n"
                 "        location = /status { xngin_status; }\n")
@@ -667,28 +667,33 @@ def test_tap_x_accel_static_unchanged(cached, src):
     _no_alerts(s)
 
 
-@pytest.mark.parametrize("route", ["x_accel", "error_page_412"])
+@pytest.mark.parametrize("route", ["x_accel", "error_page_412",
+                                   "error_page_416"])
 @pytest.mark.parametrize("directive", ["default", "on"])
 def test_tap_cache_hit_to_named_local_handler(cached, directive, route):
     """from a cached response (HIT) to a named location with a content
     handler of its own (empty_gif), by X-Accel-Redirect or by an
-    error_page for the 412 of a failed If-Unmodified-Since: the GIF is
-    not the cached body and is tapped in full, whatever
-    xngin_response_cached says"""
+    error_page for the 412 of a failed If-Unmodified-Since or the 416 of
+    a Range past the end: the GIF is not the cached body and is tapped
+    in full, whatever xngin_response_cached says"""
     kw = {"srv_more": "xngin_response_cached on; "} \
         if directive == "on" else {}
     if route == "x_accel":
         loc, hdrs, req = "/t/", _xa("@gif"), {}
-    else:
+    elif route == "error_page_412":
         loc = "/tg/"
         hdrs = dict(CC, **{"Last-Modified": "Wed, 01 Jan 2025 00:00:00 GMT"})
         req = {"If-Unmodified-Since": "Mon, 01 Jan 2024 00:00:00 GMT"}
+    else:
+        loc, req = "/tg/", {"Range": "bytes=999999-"}
+        hdrs = dict(CC, **{"Accept-Ranges": "bytes"})
     body = _body_of(SIZES["4k"])
     be, s = cached("h1", {"/o/g": _reply(body, headers=hdrs)}, **kw)
     _warm(s, "h1", "/o/g", "g")
 
     st, hd, got, _ = raw_get(s.listen_port, f"{loc}g?k=g", headers=req)
-    assert st in (200, 412) and got.startswith(b"GIF8"), (st, hd, got[:50])
+    assert st in (200, 412, 416) and got.startswith(b"GIF8"), \
+        (st, hd, got[:50])
     assert [h[1] for h in be.hits] == ["/o/g?k=g"]
 
     rs = _agent_stream(s, f"{loc}g")
@@ -1438,13 +1443,15 @@ def test_cache_updating(cached, mode):
 
 @pytest.mark.parametrize("size", ["64k", "1m"])
 @pytest.mark.parametrize("src", ["xaccel", "xaccel-cached", "error-page",
-                                 "error-page-cached"])
+                                 "error-page-cached", "xaccel-unbuffered"])
 def test_hold_local_body_after_redirect(cached, src, size):
     """a held static file reached from a proxied response by
     X-Accel-Redirect or error_page (proxy_intercept_errors), from the
     upstream or from the cache: the upstream is finalized before the
     file is sent, which is not an upstream that died mid-hold.  The file
-    is inspected in full and released (xngin_fail close)"""
+    is inspected in full and released (xngin_fail close).  From a
+    location with proxy_buffering off the file is held too: it is not a
+    streamed upstream body"""
     body = _body_of(SIZES[size])
     xa = {"headers": _xa("/hs/f.html"), "body": b""}
     e404 = {"status": 404, "headers": CC, "body": b"<html>not here"}
@@ -1456,6 +1463,9 @@ def test_hold_local_body_after_redirect(cached, src, size):
         st, hd, _, _, _ = _get(s, "h1", "/o/a?k=a")
         assert st == 200 and hd.get("x-cache") == "MISS", (st, hd)
         path, uri = "/h/a?k=a", "/h/a"
+    elif src == "xaccel-unbuffered":
+        be, s = cached("h1", {"/hb/a": xa})
+        path, uri = "/hb/a?k=a", "/hb/a"
     elif src == "error-page":
         be, s = cached("h1", {"/hx/a": e404})
         path, uri = "/hx/a", "/hx/a"

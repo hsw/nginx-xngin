@@ -2151,8 +2151,11 @@ ngx_http_xngin_resp_from_cache(ngx_http_request_t *r)
  * old one.  Two routes lead from a cached response to such a
  * location: an X-Accel-Redirect in the cached header, which the old
  * r->upstream keeps parsed, and an error_page for an error a header
- * filter raised over the cached header (412, 416), which marks the
- * request filter_finalize.
+ * filter raised over the cached header (412 finalizes in the filter,
+ * a range 416 through the upstream).  Both pass the special response
+ * handler, which sets r->err_status; only `error_page 416 = @name`
+ * clears it again.  A cached body sent as an error_page target is
+ * tapped too.
  */
 static ngx_uint_t
 ngx_http_xngin_resp_cache_body(ngx_http_request_t *r)
@@ -2161,7 +2164,8 @@ ngx_http_xngin_resp_cache_body(ngx_http_request_t *r)
     ngx_http_upstream_t  *u = r->upstream;
 
     if (r->cache == NULL || r->content_handler == NULL
-        || r->filter_finalize || !ngx_http_xngin_resp_from_cache(r))
+        || r->filter_finalize || r->err_status
+        || !ngx_http_xngin_resp_from_cache(r))
     {
         return 0;
     }

@@ -286,6 +286,11 @@ the general tap counters are the only trace.
   as hits, which async does not tap. When enabling inspection on a cached
   location, change `proxy_cache_key` (a version suffix will do) or purge
   the zone.
+- `error_page 416 = @name` (no status code after `=`) to a named
+  location whose content handler is another module's (`empty_gif`,
+  `mp4`, ...) when a `Range` past the end of a cache hit gets a 416:
+  that body is taken for the cached one and not tapped under
+  `xngin_response_cached off`.
 
 ## Agent group directives
 
