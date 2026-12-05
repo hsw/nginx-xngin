@@ -1235,14 +1235,17 @@ def test_hold_early_verdict_not_stored(cached, proto, verdict):
 # an LD_PRELOAD shim, built per test from this source: every positioned
 # file write (pwrite, pwritev) of a thread other than the main one
 # creates <gate>.entered, then blocks until <gate>.release exists (at
-# most 10 s).  With aio threads and aio_write on, the upstream writes
-# its cache temp file in a thread-pool thread, so the test decides how
-# long that write stays in flight; the worker's own writes (logs, cache
-# headers) pass.  The gate path is read in the master at load time:
-# nginx clears the environment of its workers, which fork from it and
-# keep the shim loaded.  nginx is built with 64-bit file offsets and
-# calls the *64 variants
-WRITE_GATE_C = r"""
+# most 10 s); with READ_GATE the same goes for positioned reads (pread)
+# past offset 0 (a cache file's header read at the start passes).
+# With aio threads and aio_write on, the upstream writes its cache temp
+# file in a thread-pool thread; with aio threads, nginx's copy filter
+# reads the in-file body into memory there: the test decides how long
+# that write or read stays in flight.  The worker's own writes and reads
+# (logs, cache headers) pass.  The gate paths are read in the master at
+# load time: nginx clears the environment of its workers, which fork
+# from it and keep the shim loaded.  nginx is built with 64-bit file
+# offsets and calls the *64 variants
+GATE_C = r"""
 #define _GNU_SOURCE
 #define _LARGEFILE64_SOURCE
 #include <dlfcn.h>
@@ -1256,20 +1259,28 @@ WRITE_GATE_C = r"""
 #include <sys/uio.h>
 #include <unistd.h>
 
-static char  gate[PATH_MAX - 16];  /* empty: the shim does nothing */
+/* empty: the shim does nothing for that kind of file op */
+static char  wgate[PATH_MAX - 16], rgate[PATH_MAX - 16];
 
-__attribute__((constructor)) static void
-init(void)
+static void
+gate_from_env(char *gate, size_t size, const char *name)
 {
-    const char *v = getenv("WRITE_GATE");
+    const char *v = getenv(name);
 
-    if (v != NULL && strlen(v) < sizeof(gate)) {
+    if (v != NULL && strlen(v) < size) {
         strcpy(gate, v);
     }
 }
 
+__attribute__((constructor)) static void
+init(void)
+{
+    gate_from_env(wgate, sizeof(wgate), "WRITE_GATE");
+    gate_from_env(rgate, sizeof(rgate), "READ_GATE");
+}
+
 static void
-wait_gate(void)
+wait_gate(const char *gate)
 {
     char  path[PATH_MAX];
     int   fd, i;
@@ -1290,37 +1301,41 @@ wait_gate(void)
     }
 }
 
-/* name() waits for the gate, then calls the libc function of that
-   name */
-#define WRAP(name, args, call)                                       \
+/* name() waits for gate, then calls the libc function of that name */
+#define WRAP(name, gate, args, call)                                 \
     ssize_t name args                                                \
     {                                                                \
         static ssize_t (*real) args;                                 \
         if (real == NULL) {                                          \
             real = (ssize_t (*) args) dlsym(RTLD_NEXT, #name);       \
         }                                                            \
-        wait_gate();                                                 \
+        wait_gate(gate);                                             \
         return real call;                                            \
     }
 
-WRAP(pwrite, (int fd, const void *b, size_t n, off_t o), (fd, b, n, o))
-WRAP(pwrite64, (int fd, const void *b, size_t n, off64_t o),
+WRAP(pwrite, wgate, (int fd, const void *b, size_t n, off_t o),
      (fd, b, n, o))
-WRAP(pwritev, (int fd, const struct iovec *v, int n, off_t o),
+WRAP(pwrite64, wgate, (int fd, const void *b, size_t n, off64_t o),
+     (fd, b, n, o))
+WRAP(pwritev, wgate, (int fd, const struct iovec *v, int n, off_t o),
      (fd, v, n, o))
-WRAP(pwritev64, (int fd, const struct iovec *v, int n, off64_t o),
+WRAP(pwritev64, wgate, (int fd, const struct iovec *v, int n, off64_t o),
      (fd, v, n, o))
+WRAP(pread, o ? rgate : "", (int fd, void *b, size_t n, off_t o),
+     (fd, b, n, o))
+WRAP(pread64, o ? rgate : "", (int fd, void *b, size_t n, off64_t o),
+     (fd, b, n, o))
 """
 
 
-class _WriteGate:
-    """the test side of the write-gate shim"""
+class _Gate:
+    """the test side of the gate shim"""
 
     def __init__(self, base):
         self.base = str(base)
 
     def entered(self, timeout=0):
-        """a thread write has reached the gate (waits up to timeout)"""
+        """a thread file op has reached the gate (waits up to timeout)"""
         end = time.time() + timeout
         while not os.path.exists(self.base + ".entered"):
             if time.time() >= end:
@@ -1333,32 +1348,32 @@ class _WriteGate:
         return os.path.exists(self.base + ".release")
 
     def release(self):
-        """let every gated write through, now and later"""
+        """let every gated file op through, now and later"""
         open(self.base + ".release", "w").close()
 
 
-def _write_gate_env(tmp_path):
-    """(nginx_env that loads the write-gate shim, its _WriteGate); skips
-    without a C compiler"""
+def _gate_env(tmp_path, op="write"):
+    """(nginx_env that loads the gate shim for thread file writes or
+    reads, its _Gate); skips without a C compiler"""
     cc = shutil.which("cc") or shutil.which("gcc")
     if cc is None:
-        pytest.skip("no C compiler for the write-gate shim")
-    src, so = tmp_path / "write_gate.c", tmp_path / "write_gate.so"
-    src.write_text(WRITE_GATE_C)
+        pytest.skip("no C compiler for the gate shim")
+    src, so = tmp_path / "gate.c", tmp_path / "gate.so"
+    src.write_text(GATE_C)
     try:
         out = subprocess.run([cc, "-shared", "-fPIC", "-o", str(so),
                               str(src), "-ldl"], capture_output=True,
                              text=True, timeout=60)
     except (OSError, subprocess.TimeoutExpired) as e:
-        pytest.skip(f"write-gate shim not built: {e}")
+        pytest.skip(f"gate shim not built: {e}")
     if out.returncode != 0:
-        pytest.skip("write-gate shim not built: " + out.stderr[-300:])
+        pytest.skip("gate shim not built: " + out.stderr[-300:])
     asan = os.environ.get("ASAN_OPTIONS", "")
-    wg = _WriteGate(tmp_path / "wgate")
+    g = _Gate(tmp_path / f"{op}gate")
     # a sanitizer build wants its runtime first in the library list
-    return {"LD_PRELOAD": str(so), "WRITE_GATE": wg.base,
+    return {"LD_PRELOAD": str(so), f"{op.upper()}_GATE": g.base,
             "ASAN_OPTIONS": (asan + ":" if asan else "")
-            + "verify_asan_link_order=0"}, wg
+            + "verify_asan_link_order=0"}, g
 
 
 def _access_lines(s):
@@ -1407,11 +1422,12 @@ def _h1_keepalive_get(port, path, on_done, timeout=10):
 
 
 def _get_parked(s, be, wg, proto, path, want, answered=True):
-    """GET path while the upstream's thread write is held at the gate.
-    While it is held: a write has reached the gate, the module has
-    stopped the upstream, the answer is complete (answered: a status-only
-    deny's page waits for the write) and the request has not ended (no
-    access-log line).  Then the write is released and the request must
+    """GET path while a thread file op of the request (the cache temp
+    file write, or the copy filter's read of the in-file body) is held
+    at the gate.  While it is held: the op has reached the gate, the
+    module has stopped the upstream, the answer is complete (answered: a
+    status-only deny's page waits for the op) and the request has not
+    ended (no access-log line).  Then the op is released and the request must
     end: h1 close: the connection closes; h1ka: the keep-alive
     connection answers the pipelined probe; h2: the request is logged
     while the connection stays open.  Returns (status, headers, body,
@@ -1446,7 +1462,7 @@ def _get_parked(s, be, wg, proto, path, want, answered=True):
     t = threading.Thread(target=client, daemon=True)
     t.start()
     try:
-        assert wg.entered(5), "no thread write reached the gate"
+        assert wg.entered(5), "no thread file op reached the gate"
         end = time.time() + 5
         while path not in be.closed and time.time() < end:
             time.sleep(0.02)
@@ -1479,7 +1495,7 @@ def test_hold_stop_with_cache_write_in_flight(cached, tmp_path, proto,
         pytest.skip("nginx built without threads")
     body = _body_of(SIZES["1m"])
     gate = threading.Event()
-    env, wg = _write_gate_env(tmp_path)
+    env, wg = _gate_env(tmp_path)
     be, s = cached("h1" if proto == "h1ka" else proto,
                    {f"/h/{verdict}": _gated(body, gate),
                     f"/o/{verdict}": _reply(body)},
@@ -1520,7 +1536,7 @@ def test_hold_stop_rate_limited_answer_after_write(cached, tmp_path,
         pytest.skip("nginx built without threads")
     body = _body_of(SIZES["1m"])
     gate = threading.Event()
-    env, wg = _write_gate_env(tmp_path)
+    env, wg = _gate_env(tmp_path)
     rules = dict(RULES, res_rules=[
         {"match": {"uri_contains": "/eslow"},
          "verdict": {"action": "allow", "res_body": SLOW_REPL.decode()},
@@ -1553,7 +1569,7 @@ def test_hold_stop_rate_limited_answer_after_write(cached, tmp_path,
     t = threading.Thread(target=client, daemon=True)
     t.start()
     try:
-        assert wg.entered(5), "no thread write reached the gate"
+        assert wg.entered(5), "no thread file op reached the gate"
         end = time.time() + 5
         while path not in be.closed and time.time() < end:
             time.sleep(0.02)
@@ -1603,7 +1619,7 @@ def test_fail_close_abort_with_store_write_in_flight(cached, tmp_path,
     gate = threading.Event()
     store = tmp_path / "store"
     store.mkdir()
-    env, wg = _write_gate_env(tmp_path)
+    env, wg = _gate_env(tmp_path)
     be, s = cached("h1" if proto == "h1ka" else proto,
                    {"/hst/f": _gated(body, gate)},
                    srv_more="aio threads; aio_write on; "
