@@ -338,7 +338,8 @@
   held
 - `xngin_response on`: a response body frame that could not be queued
   for lack of memory left the agent a body with a gap in it, which it
-  could allow; the stream now ends and the `xngin_fail` policy runs
+  could allow; the stream now ends (the agent conn is closed when its
+  ABORT cannot be queued either) and the `xngin_fail` policy runs
   when the body has arrived. Without memory for the module's state of
   a held response, the response went out uninspected, under `xngin_fail
   close` too, and was stored; it is now kept out of the cache, and
@@ -354,6 +355,15 @@
   `X-Accel-Redirect` or `error_page` (`proxy_intercept_errors`): it was
   taken for an upstream that died mid-body. It is now held and released
   like any local body
+- `xngin_response on` with `aio threads` answered 503 under `xngin_fail
+  close` (or released the held part under `fail open`) to a response
+  nginx buffered to a temp file, a cacheable one included: the temp file
+  is read in a thread, so body buffers can reach the hold after the
+  upstream has finished, which was taken for an upstream that died
+  mid-body. An upstream that finished its body cleanly no longer counts
+- `xngin_response on`: when memory for the fail-close 503 body ran out,
+  the held upstream body was sent in its place; the client connection
+  is now closed instead
 - A request body replaced by the agent (`req-body`) could not be resent
   when nginx retried the request on the next upstream server
   (`proxy_next_upstream`, or a stale keepalive upstream conn): the

@@ -226,8 +226,9 @@ below.
   `xngin_response_cached on`, which taps it like a fetched one.
 - `xngin_response on` holds a cached body like any other response,
   whatever `xngin_response_cached` says: every hit through a held
-  location is inspected again, and a stored body the agent denied is
-  denied again. nginx stores the upstream body once it has read all of
+  location is inspected again and gets a fresh verdict, which may
+  differ from the one at fetch time when the request or the agent's
+  policy differs. nginx stores the upstream body once it has read all of
   it. A response the module passes uninspected or answers in place of
   before that point is not stored: a body over `xngin_res_body_max`
   under `xngin_res_oversize pass` (declared, or found mid-body), the
@@ -286,11 +287,6 @@ the general tap counters are the only trace.
   as hits, which async does not tap. When enabling inspection on a cached
   location, change `proxy_cache_key` (a version suffix will do) or purge
   the zone.
-- `error_page 416 = @name` (no status code after `=`) to a named
-  location whose content handler is another module's (`empty_gif`,
-  `mp4`, ...) when a `Range` past the end of a cache hit gets a 416:
-  that body is taken for the cached one and not tapped under
-  `xngin_response_cached off`.
 
 ## Agent group directives
 
