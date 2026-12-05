@@ -247,6 +247,13 @@ static ngx_command_t ngx_http_xngin_commands[] = {
       offsetof(ngx_http_xngin_loc_conf_t, tap_timeout),
       &ngx_http_xngin_timeout_post },
 
+    { ngx_string("xngin_response_cached"),
+      NGX_HTTP_MAIN_CONF|NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_FLAG,
+      ngx_conf_set_flag_slot,
+      NGX_HTTP_LOC_CONF_OFFSET,
+      offsetof(ngx_http_xngin_loc_conf_t, response_cached),
+      NULL },
+
     { ngx_string("xngin_cache_key"),
       NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_TAKE1,
       ngx_http_xngin_cache_key_set,
@@ -505,6 +512,7 @@ ngx_http_xngin_create_loc_conf(ngx_conf_t *cf)
     lcf->upload_drain = NGX_CONF_UNSET;
     lcf->response = NGX_CONF_UNSET_UINT;
     lcf->tap_timeout = NGX_CONF_UNSET_MSEC;
+    lcf->response_cached = NGX_CONF_UNSET;
     lcf->res_body_max = NGX_CONF_UNSET_SIZE;
     lcf->res_oversize = NGX_CONF_UNSET_UINT;
     lcf->cache_key = NGX_CONF_UNSET_PTR;
@@ -586,6 +594,7 @@ ngx_http_xngin_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
                               XNAP_RESP_OFF);
     ngx_conf_merge_msec_value(conf->tap_timeout, prev->tap_timeout,
                               XNAP_TAP_TIMEOUT);
+    ngx_conf_merge_value(conf->response_cached, prev->response_cached, 0);
 
     /* xngin_response_types unset at every level: all types, as "*" */
     if (conf->res_types_keys == NULL && prev->res_types_keys == NULL

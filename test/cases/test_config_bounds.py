@@ -3,7 +3,8 @@ weight=, the agent conns all groups open per worker against
 worker_connections (512 in the harness), the per-conn stream count
 (`max_streams`, which sizes each conn's stream table), and the verdict
 and tap timeouts.
-Each bad value fails `nginx -t`; the boundary value passes."""
+Each bad value fails `nginx -t`; the boundary value passes.
+Also the parsing of `xngin_response_cached` (on|off at every level)."""
 
 import subprocess
 
@@ -151,3 +152,41 @@ def test_tap_timeout_bounds_accepted(stack, value):
     # server level, as xngin_response
     _ok(stack(agents_rules=[rules()],
               srv_extra=f"xngin_tap_timeout {value};"))
+
+
+def _cached_loc(value):
+    return (f"location /tap/ {{ xngin_response async; "
+            f"xngin_response_group waf; xngin_response_cached {value}; "
+            f"proxy_pass http://127.0.0.1:1; }}")
+
+
+@pytest.mark.parametrize("level", ["http", "server", "location"])
+@pytest.mark.parametrize("value", ["on", "off"])
+def test_response_cached_accepted(stack, level, value):
+    d = f"xngin_response_cached {value};"
+    if level == "http":
+        kw = {"main_extra": d}
+    elif level == "server":
+        kw = {"srv_extra": d}
+    else:
+        kw = {"loc_blocks": _cached_loc(value)}
+    _ok(stack(agents_rules=[rules()], **kw))
+
+
+@pytest.mark.parametrize("value", ["yes", "1", "async"])
+def test_response_cached_invalid_rejected(stack, value):
+    _fails(stack(agents_rules=[rules()], loc_blocks=_cached_loc(value)),
+           "invalid value")
+
+
+def test_response_cached_duplicate_rejected(stack):
+    _fails(stack(agents_rules=[rules()],
+                 srv_extra="xngin_response_cached on; "
+                           "xngin_response_cached off;"),
+           "is duplicate")
+
+
+def test_response_cached_needs_one_value(stack):
+    _fails(stack(agents_rules=[rules()],
+                 srv_extra="xngin_response_cached;"),
+           "invalid number of arguments")

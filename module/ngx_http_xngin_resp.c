@@ -55,6 +55,7 @@ static ngx_int_t ngx_http_xngin_tap_commit(ngx_http_xngin_ctx_t *rctx,
 static void ngx_http_xngin_tap_last(ngx_http_xngin_ctx_t *rctx,
                    uint32_t flags);
 static ngx_uint_t ngx_http_xngin_resp_upstream(ngx_http_request_t *r);
+static ngx_uint_t ngx_http_xngin_resp_cache_body(ngx_http_request_t *r);
 
 
 void
@@ -1494,6 +1495,13 @@ ngx_http_xngin_tap_start(ngx_http_request_t *r,
         return ctx;
     }
 
+    /* a body served from the cache file (HIT, STALE) was tapped when it
+       was fetched, unless that tap failed or the entry was filled where
+       nothing taps it; it is tapped again only when asked */
+    if (!lcf->response_cached && ngx_http_xngin_resp_cache_body(r)) {
+        return ctx;
+    }
+
     /* no Content-Type never matches a type list (`*` taps it) */
     if (ngx_http_test_content_type(r, &lcf->res_types) == NULL) {
         return ctx;
@@ -2049,13 +2057,34 @@ ngx_http_xngin_resp_from_cache(ngx_http_request_t *r)
 
 
 /*
+ * the body being sent is this location's proxy_cache file (HIT, STALE,
+ * ...).  An internal redirect away from a cached response (to a local
+ * body: X-Accel-Redirect, error_page) leaves r->upstream and r->cached
+ * behind.  A redirect to a URI clears r->cache; a jump to a named
+ * location keeps it but resets r->content_handler, and the named
+ * location sets it again only if it has a content handler of its own
+ * (proxy_pass and the like).  A cached body is always sent under the
+ * upstream module's content handler.
+ */
+static ngx_uint_t
+ngx_http_xngin_resp_cache_body(ngx_http_request_t *r)
+{
+#if (NGX_HTTP_CACHE)
+    return r->cache != NULL && r->content_handler != NULL
+           && ngx_http_xngin_resp_from_cache(r);
+#else
+    return 0;
+#endif
+}
+
+
+/*
  * the response comes from this location's upstream: a live upstream
  * connection (u->cleanup is armed until upstream finalize) or its
  * proxy_cache file.  Not an upstream response: a static file or any
  * local answer after an internal redirect away from a proxied response
  * (X-Accel-Redirect, error_page), which leaves the finalized r->upstream
- * (and r->cached) behind; an internal redirect clears r->cache, a jump
- * to a named location from a cache HIT does not (read into memory).
+ * (and r->cached) behind.
  */
 static ngx_uint_t
 ngx_http_xngin_resp_upstream(ngx_http_request_t *r)
@@ -2068,13 +2097,7 @@ ngx_http_xngin_resp_upstream(ngx_http_request_t *r)
         return 1;
     }
 
-#if (NGX_HTTP_CACHE)
-    if (r->cache != NULL && ngx_http_xngin_resp_from_cache(r)) {
-        return 1;
-    }
-#endif
-
-    return 0;
+    return ngx_http_xngin_resp_cache_body(r);
 }
 
 
