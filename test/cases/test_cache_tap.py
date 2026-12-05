@@ -34,14 +34,19 @@ location is the only one the agent sees; the same observer tells whether
 a response was stored (HIT) or not (MISS).
 """
 
+import functools
 import hashlib
+import os
 import socket
 import ssl
+import subprocess
+import tempfile
 import threading
 import time
 
 import pytest
 
+import stacklib
 from resp_tap_util import (Backend, group_stat, raw_get, res_streams,
                            wait_stats)
 
@@ -159,6 +164,9 @@ def cached(stack, tmp_path):
         srv = "http2 on; " if proto.startswith("h2") else ""
         srv += srv_more
         if proto.endswith("ktls"):
+            if not ssl_conf_command_ok():
+                pytest.skip("ssl_conf_command not supported by the TLS "
+                            "library (kTLS cannot be enabled)")
             srv += "ssl_conf_command Options KTLS;"
         s = stack(agents_rules=[rules or RULES], ssl=tls, srv_extra=srv,
                   main_extra=main, group_extra=group_more,
@@ -299,6 +307,21 @@ def get(s, proto, path, on_done=None):
     if proto.startswith("h2"):
         return h2_get(s.listen_port, path, on_done)
     return h1_get(s.listen_port, path, on_done, tls=proto != "h1")
+
+
+@functools.lru_cache(maxsize=None)
+def ssl_conf_command_ok():
+    """nginx built against a TLS library with SSL_CONF_cmd (OpenSSL;
+    not AWS-LC, BoringSSL or LibreSSL), so ssl_conf_command can turn kTLS
+    on"""
+    with tempfile.TemporaryDirectory() as d:
+        conf = os.path.join(d, "nginx.conf")
+        with open(conf, "w") as f:
+            f.write("events {}\nhttp { ssl_conf_command Options KTLS; }\n")
+        out = subprocess.run([stacklib.NGINX_BIN, "-t", "-p", d, "-c", conf,
+                              "-e", "stderr"],
+                             capture_output=True, text=True, timeout=30)
+    return "not supported" not in out.stdout + out.stderr
 
 
 def ktls_tx():
