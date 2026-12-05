@@ -1420,7 +1420,7 @@ void
 ngx_http_xngin_ctx_abort(ngx_http_xngin_ctx_t *ctx)
 {
     ngx_http_xngin_main_conf_t  *mmcf;
-    ngx_http_xngin_group_t      *g;
+    ngx_http_xngin_group_t     **g;
     ngx_uint_t                   i;
 
     ngx_http_xngin_unpark(ctx);
@@ -1472,7 +1472,7 @@ ngx_http_xngin_ctx_abort(ngx_http_xngin_ctx_t *ctx)
         if (mmcf->groups) {
             g = mmcf->groups->elts;
             for (i = 0; i < mmcf->groups->nelts; i++) {
-                ngx_http_xngin_group_materialize(&g[i], ctx->r->pool);
+                ngx_http_xngin_group_materialize(g[i], ctx->r->pool);
             }
         }
     }
