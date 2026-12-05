@@ -14,6 +14,15 @@
 #define XNGIN_NGX_API  nginx_version
 #endif
 
+/* ngx_http_post_request() queues a request that is already queued once
+   more, and a finished active subrequest keeps its write handler:
+   nginx before 1.31.3 and freenginx.  Angie 1.12 has the 1.31.3 fix */
+#if (!defined angie_version && XNGIN_NGX_API < 1031003)
+#define XNGIN_POST_REQUEST_DUPS  1
+#else
+#define XNGIN_POST_REQUEST_DUPS  0
+#endif
+
 /* a resolver with configured servers: nginx keeps them in an array,
    Angie in a linked list.  Angie gives a location without `resolver`
    one built from the literal `conf`, which reads /etc/resolv.conf: its

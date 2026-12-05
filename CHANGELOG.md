@@ -313,6 +313,9 @@
   the verdict resumed it. On freenginx 1.30 an included file served
   from disk was sent twice: "header already sent", and the page was
   cut
+- nginx before 1.31.3 and freenginx: an SSI include allowed by the
+  same agent read that denied the include before it ran twice and the
+  page was lost ("header already sent")
 - Angie: a `resolver` in a later server{} was ignored for a group's
   `resolve` servers once a location without one had referenced the
   group, and with no `resolver` anywhere the agents were re-resolved

@@ -50,7 +50,7 @@ static char *ngx_http_xngin_group_arg(ngx_conf_t *cf, ngx_str_t *field,
 static ngx_int_t ngx_http_xngin_handler(ngx_http_request_t *r);
 static void ngx_http_xngin_body_post(ngx_http_request_t *r);
 static void ngx_http_xngin_post_phases(ngx_http_request_t *r);
-#if (defined freenginx)
+#if (XNGIN_POST_REQUEST_DUPS)
 static void ngx_http_xngin_run_phases_once(ngx_http_request_t *r);
 #endif
 static ngx_int_t ngx_http_xngin_terminal(ngx_http_request_t *r,
@@ -2721,9 +2721,10 @@ ngx_http_xngin_post_phases(ngx_http_request_t *r)
            event alone leaves it parked forever.  The active one (an
            auth_request, a first SSI include) is run by the write event
            itself: posting it too runs it again after it finished, and
-           freenginx 1.30 leaves a finished subrequest's run_phases
-           handler in place, so a file it served is sent twice */
-#if (defined freenginx)
+           nginx before 1.31.3 and freenginx 1.30 leave a finished
+           subrequest's run_phases handler in place, so a file it served
+           is sent twice */
+#if (XNGIN_POST_REQUEST_DUPS)
         r->write_event_handler = ngx_http_xngin_run_phases_once;
 #endif
         (void) ngx_http_post_request(r, NULL);
@@ -2733,15 +2734,15 @@ ngx_http_xngin_post_phases(ngx_http_request_t *r)
 }
 
 
-#if (defined freenginx)
+#if (XNGIN_POST_REQUEST_DUPS)
 
 /*
- * freenginx's ngx_http_post_request() queues a request that is already
- * queued once more (nginx and Angie skip it).  The postpone filter that
- * makes the subrequest active before its posted run queues it again,
- * and freenginx 1.30 then serves it twice.  The first run drops the
- * entries still queued for it: it stands for them, as the one entry
- * nginx keeps does.
+ * Here ngx_http_post_request() queues a request that is already queued
+ * once more (nginx 1.31.3+ and Angie skip it).  The postpone filter
+ * that makes the subrequest active before its posted run queues it
+ * again, and nginx 1.30 and freenginx 1.30 then serve it twice.  The
+ * first run drops the entries still queued for it: it stands for them,
+ * as the one entry nginx 1.31.3+ keeps does.
  */
 static void
 ngx_http_xngin_run_phases_once(ngx_http_request_t *r)
