@@ -50,7 +50,7 @@ NGINX_CONF = """\
 {load_module}
 error_log {root}/logs/error.log {loglevel};
 pid {root}/nginx.pid;
-worker_processes 1;
+worker_processes {workers};
 daemon on;
 master_process on;
 
@@ -90,8 +90,12 @@ http {{
     # harness-only: wait_agents reads the worker's agent conns here. A
     # server of its own on a unix socket, so tests' default servers,
     # server_names and TLS settings on the main listen don't apply.
+    # With workers > 1 also a reuseport TCP listen: one socket per
+    # worker, so new connections reach every worker, not the one the
+    # unix socket's accept happens to wake.
     server {{
         listen unix:{ready_sock};
+        {ready_tcp}
         access_log off;
         location = /__xngin_ready__ {{
             xngin_enable off;
@@ -271,7 +275,15 @@ class Stack:
                  group_extra="", extra_groups=None,
                  loc_group="xngin_group waf;", server_blocks=None,
                  module_so=None, backend_delay=0, agent_ready=True,
-                 keepalive=1, worker_connections=512):
+                 keepalive=1, worker_connections=512, workers=1):
+        """workers: worker_processes (default 1). With N > 1 the stack
+        waits at start() until every worker has a ready conn to each
+        agent, and statuses() reads every worker's xngin_status. The
+        single-worker helpers status() and wait_ready() still work but
+        read one worker only: whichever accepts on the unix socket.
+        Tests that rely on what one worker saw (per-worker counters,
+        "the" conn list, reload notes on the old worker) must keep
+        workers=1. Linux only for N > 1 (reuseport)."""
         self.module_so = MODULE_SO if module_so is None else module_so
         if sub:
             root = os.path.join(root, sub)
@@ -283,7 +295,10 @@ class Stack:
         # for their conns
         self.agent_ready = agent_ready
         self.backend_delay = backend_delay
+        self.workers = workers
         self.listen_port = free_port()
+        # one per-worker TCP listen for the readiness server (workers > 1)
+        self.ready_port = free_port() if workers > 1 else None
         self.backend_port = free_port()
         # /tmp, not root: AF_UNIX sun_path limit (see Agent)
         self.ready_sock = (f"/tmp/xngin-{os.getpid()}-ready-"
@@ -390,6 +405,9 @@ class Stack:
                 backend_port=self.backend_port,
                 listen_port=self.listen_port, listen_opts=listen_opts,
                 ready_sock=self.ready_sock,
+                ready_tcp=(f"listen 127.0.0.1:{self.ready_port} reuseport;"
+                           if self.ready_port else ""),
+                workers=workers,
                 srv_extra=srv_extra,
                 timeout=timeout, fail=fail,
                 loc_extra=loc_extra, loc_blocks=loc_blocks,
@@ -461,6 +479,11 @@ class Stack:
                                     f"listen {self.listen_port};")
                 conf = conf.replace(f"listen {old} ",
                                     f"listen {self.listen_port} ")
+                if self.ready_port:
+                    oldr, self.ready_port = self.ready_port, free_port()
+                    conf = conf.replace(
+                        f"listen 127.0.0.1:{oldr} reuseport;",
+                        f"listen 127.0.0.1:{self.ready_port} reuseport;")
                 with open(self.conf, "w") as f:
                     f.write(conf)
         else:
@@ -473,9 +496,10 @@ class Stack:
     def wait_ready(self):
         """nginx answers, the backend listens and every harness agent
         has a ready conn in the worker (for the first request after a
-        start or a reload). Relies on worker_processes 1; after a
-        reload, call it only once the old worker has exited, or the old
-        worker may answer the status request."""
+        start or a reload). Relies on worker_processes 1 (with
+        workers > 1 see wait_agents); after a reload, call it only once
+        the old worker has exited, or the old worker may answer the
+        status request."""
         self.wait_nginx()
         self.wait_backend()
         self.wait_agents()
@@ -532,12 +556,16 @@ class Stack:
         sockets, hostnames) are not waited for. The deadline covers the
         engine's handshake deadline plus a reconnect. One worker
         answers (worker_processes 1); after a reload the old worker may
-        answer until it exits."""
+        answer until it exits. With workers > 1 it polls through the
+        reuseport listen until `workers` distinct worker pids reported
+        every agent ready; an old worker still draining after a reload
+        may count as one of them."""
         mine = self.wait_addrs
         if not (self.agent_ready and mine):
             return
         deadline = time.monotonic() + timeout
         last = None
+        ready_pids = set()
         while True:
             for a in self.agents:
                 if a.addr in mine and a.proc.poll() is not None:
@@ -546,10 +574,11 @@ class Stack:
                         + os.path.join(self.root, f"agent{a.idx}.log"))
             missing = None
             try:
-                st, body = self._ready_status()
+                st, body = self._ready_status(tcp=self.workers > 1)
                 last = body.decode(errors="replace")
                 if st == 200:
-                    groups = json.loads(body)["groups"]
+                    doc = json.loads(body)
+                    groups = doc["groups"]
                     seen = {a["addr"] for g in groups for a in g["agents"]}
                     missing = sorted(mine - seen)
                     pending = [
@@ -559,8 +588,12 @@ class Stack:
                         if a["addr"] in mine
                         and not any(c["ready"] for c in a["conns"])]
                     if not (missing or pending):
-                        return
-                    last = "not ready: " + ", ".join(pending)
+                        ready_pids.add(doc["worker"])
+                        if len(ready_pids) >= self.workers:
+                            return
+                    last = (f"workers ready: {len(ready_pids)}/"
+                            f"{self.workers}; not ready: "
+                            + ", ".join(pending))
                 else:
                     last = f"status {st}: {last}"
             except Exception as e:
@@ -579,11 +612,18 @@ class Stack:
                     + os.path.join(self.root, "logs", "error.log"))
             time.sleep(0.02)
 
-    def _ready_status(self):
-        sock = socket.socket(socket.AF_UNIX)
+    def _ready_status(self, tcp=False):
+        if tcp:
+            # a new connection (new source port) per call: reuseport
+            # hashes it to one of the workers' sockets
+            sock = socket.socket()
+            addr = ("127.0.0.1", self.ready_port)
+        else:
+            sock = socket.socket(socket.AF_UNIX)
+            addr = self.ready_sock
         sock.settimeout(5)
         try:
-            sock.connect(self.ready_sock)
+            sock.connect(addr)
             sock.sendall(b"GET /__xngin_ready__ HTTP/1.0\r\n"
                          b"Host: localhost\r\n\r\n")
             data = b""
@@ -599,12 +639,33 @@ class Stack:
 
     def status(self):
         """xngin_status of the worker as parsed JSON (one worker:
-        worker_processes 1; after a reload the old worker may answer
+        worker_processes 1; with workers > 1 whichever worker accepts
+        on the unix socket; after a reload the old worker may answer
         until it exits)."""
         st, body = self._ready_status()
         if st != 200:
             raise RuntimeError(f"xngin_status {st}: {body!r:.300}")
         return json.loads(body)
+
+    def statuses(self, timeout=10.0):
+        """{worker pid: parsed xngin_status} from `workers` distinct
+        workers, read through the per-worker reuseport listen (needs
+        workers > 1). After a reload an old worker still draining may
+        be among them."""
+        if not self.ready_port:
+            raise RuntimeError("statuses() needs Stack(workers=N > 1)")
+        deadline = time.monotonic() + timeout
+        seen = {}
+        while len(seen) < self.workers:
+            st, body = self._ready_status(tcp=True)
+            if st != 200:
+                raise RuntimeError(f"xngin_status {st}: {body!r:.300}")
+            doc = json.loads(body)
+            seen[doc["worker"]] = doc
+            if time.monotonic() > deadline:
+                raise RuntimeError(
+                    f"saw {len(seen)}/{self.workers} workers in {timeout}s")
+        return seen
 
     def master_pid(self):
         with open(os.path.join(self.root, "nginx.pid")) as f:
