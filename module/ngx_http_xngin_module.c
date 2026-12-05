@@ -2035,8 +2035,8 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
         ngx_str_t         range = ngx_string("range");
         ngx_table_elt_t  *keep;
 
-        /* hdr_unset moves the list tail into the removed elt's slot:
-           a pointer to that slot would name another header (#11 item 7) */
+        /* hdr_unset compacts the list: the surviving headers slide
+           forward, so a pointer into it would name another header */
         keep = ngx_palloc(r->pool, sizeof(ngx_table_elt_t));
         if (keep == NULL) {
             return NGX_HTTP_INTERNAL_SERVER_ERROR;

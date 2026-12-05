@@ -502,6 +502,11 @@ struct ngx_http_xngin_ctx_s {
     ngx_array_t              *res_hdr_set;   /* ngx_http_xngin_var_t */
     ngx_array_t              *res_hdr_unset; /* ngx_str_t */
 
+    /* request-header relocation scratch, kept across a verdict's
+       hdr-unsets: 2 * hdr_scratch_n pointers */
+    ngx_table_elt_t         **hdr_scratch;
+    ngx_uint_t                hdr_scratch_n;
+
     unsigned                  req_body_set:1;
     unsigned                  res_body_set:1;
     unsigned                  res_done:1;    /* replacement body emitted */

@@ -577,6 +577,23 @@
   conn goroutine waited for that stream before cancelling the conn's
   context, so it never returned and its goroutines leaked. The conn
   now cancels its streams first, then stops the writer and waits
+- Verdict `hdr-unset` of request headers: a removal that emptied the
+  last part of nginx's header list (more than 20 headers) crashed the
+  worker on the next removal; a removed header was refilled with the
+  list's last one, so repeated headers (Cookie, X-Forwarded-For) reached
+  upstream reordered and FastCGI, SCGI and uwsgi could lose a cookie
+  from `$cookie_*`; and on an inspected subrequest (`xngin_internal
+  on`) `hdr-unset`/`hdr-set` rewrote the parent request's headers,
+  which the subrequest shares, and could crash the worker. Removal now
+  keeps the surviving headers in order, and a subrequest gets its own
+  copy of the header list before a verdict changes it
+- A `req-body` replacement on an inspected subrequest (`xngin_internal
+  on`) replaced the body of the parent request, which the subrequest
+  shares: later subrequests sent the new body upstream framed with the
+  original length. The subrequest now gets its own body. A replacement
+  that runs out of memory leaves the body and its `Content-Length` /
+  `Transfer-Encoding` headers as they were, instead of sending the new
+  body under the old framing
 - Rust SDK: `Server::listen("unix:/path")` deleted whatever was at the
   path before binding: a regular file, a symlink, or the socket of an
   agent still running there, which then lost its address. It now
