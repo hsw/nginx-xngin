@@ -298,6 +298,10 @@
   instead of only under eviction pressure
 
 ### Fixed
+- A deny or fail-close verdict for a client that had already gone
+  finalized the request as 499 but nothing ran the posted terminate:
+  the request, its log line and the client fd stayed until the next
+  event on that conn (CLOSE-WAIT). It now closes at once
 - `xngin_mode async`: the agent's verdict was dropped and its stream
   slot stayed taken until the request ended, so under load async
   steps were shed. The verdict now fills the log variables and frees
