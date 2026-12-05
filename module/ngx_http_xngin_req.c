@@ -874,7 +874,7 @@ ngx_http_xngin_request_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
     u_char                    *pos;
     uint32_t                   flags;
     int64_t                    t0;
-    unsigned                   last, over;
+    unsigned                   last, over, qfail;
 
     ctx = ngx_http_get_module_ctx(r, ngx_http_xngin_module);
     if (ctx == NULL || !ctx->body_track) {
@@ -948,6 +948,7 @@ ngx_http_xngin_request_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
     }
 
     chunk_max = ngx_http_xngin_chunk_max(conn);
+    qfail = 0;
 
     t0 = ngx_http_xngin_t0();
 
@@ -969,6 +970,7 @@ ngx_http_xngin_request_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
                                               ctx->frame_id++, NULL, 0)
                     != NGX_OK)
                 {
+                    qfail = 1;
                     goto done;
                 }
                 ctx->body_stream = 0;
@@ -1006,6 +1008,7 @@ ngx_http_xngin_request_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
             }
 
             if (qrc != NGX_OK) {
+                qfail = 1;
                 goto done;   /* conn_failed will resolve the request */
             }
 
@@ -1023,6 +1026,22 @@ ngx_http_xngin_request_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
     }
 
 done:
+
+    if (qfail && ctx->stream_async && ctx->state == XNAP_ST_DONE) {
+        /* an async stream that lost a frame never gets its full body
+           or its LAST: stop feeding it, and its timer, still armed
+           from dispatch, frees the slot.  A blocking stream keeps
+           body_stream: its verdict timer and conn_failed defer to
+           body_post while it is set */
+        ctx->body_stream = 0;
+
+    } else if (!ctx->body_stream && ctx->stream_async && ctx->conn == conn
+               && ctx->state == XNAP_ST_DONE)
+    {
+        /* an async stream got its LAST: the agent's answer is due
+           from now on */
+        ngx_http_xngin_async_arm(r, ctx, ctx->atimeout);
+    }
 
     if (t0) {
         ctx->enc_us += ngx_http_xngin_now_us() - t0;
@@ -1097,8 +1116,7 @@ ngx_http_xngin_dispatch(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
        overwriting: an orphaned slot points at the ctx after the
        request pool is gone (conn_free_worker/fail_streams UAF) */
     if (ctx->conn) {
-        ngx_http_xngin_stream_del(ctx->conn, ctx->stream_id);
-        ctx->conn = NULL;
+        ngx_http_xngin_async_drop(ctx);
     }
 
     has_body = lcf->body_inspect
@@ -1240,6 +1258,7 @@ ngx_http_xngin_dispatch(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
     }
 
     ctx->state = XNAP_ST_SENT;
+    ctx->stream_async = ctx->async;
     ctx->sent_at = ngx_http_xngin_t0();
 
     return NGX_OK;
@@ -1256,6 +1275,144 @@ failed:
 
 /* ---------- abort / cleanup ---------- */
 
+/* a later step takes ctx over from an earlier async step's stream:
+   free the slot without an ABORT (the agent may still answer; the
+   verdict then finds no stream) and stop its timer */
+void
+ngx_http_xngin_async_drop(ngx_http_xngin_ctx_t *ctx)
+{
+    ngx_http_xngin_stream_del(ctx->conn, ctx->stream_id);
+    ctx->conn = NULL;
+    ctx->stream_async = 0;
+
+    if (ctx->atimer && ctx->atimer->timer_set) {
+        ngx_del_timer(ctx->atimer);
+    }
+}
+
+
+/* an async step's stream is done with: free its slot.  ABORT tells
+   the agent to stop (timeout); a verdict needs no ABORT.
+
+   The ABORT send is the last thing done here, and a caller that sends
+   one must not touch ctx or the request afterwards: a failed write
+   closes the conn and fails its other streams inline, and when one of
+   them is this request's held response the failure can finalize the
+   request and free its pool, ctx included */
+void
+ngx_http_xngin_async_release(ngx_http_xngin_ctx_t *ctx, ngx_uint_t abort)
+{
+    ngx_http_xngin_conn_t  *conn = ctx->conn;
+
+    if (ctx->atimer && ctx->atimer->timer_set) {
+        ngx_del_timer(ctx->atimer);
+    }
+
+    ngx_http_xngin_stream_del(conn, ctx->stream_id);
+    ctx->conn = NULL;
+    ctx->stream_async = 0;
+
+    if (abort) {
+        ngx_http_xngin_conn_send(conn, XNAP_FRAME_ABORT, 0, ctx->stream_id,
+                                 ctx->frame_id++, NULL, 0);
+    }
+}
+
+
+/* can the rest of the request body still pass the request body
+   filter?  Not once nginx discards it: an HTTP/1 discard either
+   finishes at once (content_length_n drops to 0) or runs in the
+   background (discard_body), an HTTP/2 one skips the DATA frames
+   (skip_data), and a response under way with no body read started
+   (HTTP/3 discards by ignoring the body) never reads it.  Nor once a
+   started read is over (rest 0): the filter saw the last buf then,
+   and a stream still open missed its LAST */
+static ngx_uint_t
+ngx_http_xngin_body_feedable(ngx_http_request_t *r)
+{
+    if (r->request_body) {
+        return r->request_body->rest != 0;
+    }
+
+    if (r->discard_body || r->header_sent
+        || r->headers_in.content_length_n == 0)
+    {
+        return 0;
+    }
+
+#if (NGX_HTTP_V2)
+    if (r->stream && r->stream->skip_data) {
+        return 0;
+    }
+#endif
+
+    return 1;
+}
+
+
+/* an async step's stream has no verdict wait of its own: this timer
+   frees its slot when the agent does not answer.  Kept apart from
+   ctx->timer, which a later blocking step and resume() own */
+static void
+ngx_http_xngin_async_timeout(ngx_event_t *ev)
+{
+    ngx_http_xngin_ctx_t  *ctx = ev->data;
+
+    if (!ctx->stream_async || ctx->conn == NULL
+        || ctx->state != XNAP_ST_DONE)
+    {
+        return;
+    }
+
+    if (ctx->body_stream
+        && ngx_http_get_module_ctx(ctx->r, ngx_http_xngin_module) == ctx
+        && ngx_http_xngin_body_feedable(ctx->r))
+    {
+        /* the upload still feeds the stream: the request body filter
+           re-arms with a fresh deadline when it sends LAST.  Check
+           again later all the same: a later internal redirect (an
+           error_page after nginx fails the body read) leaves this ctx
+           behind, its filter never runs again and nothing else would
+           free the slot before the request ends.  The checks above
+           stop the re-arming once the slot is freed */
+        ngx_add_timer(ev, ctx->atimeout);
+        return;
+    }
+
+    ngx_str_set(&ctx->error, "timeout");
+
+    /* last statement: the ABORT can finalize this request (see
+       ngx_http_xngin_async_release) */
+    ngx_http_xngin_async_release(ctx, 1);
+}
+
+
+void
+ngx_http_xngin_async_arm(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
+    ngx_msec_t timeout)
+{
+    /* saved first: when the event can't be had now, a later arm (the
+       body filter's, at LAST) still has the configured deadline */
+    ctx->atimeout = timeout;
+
+    if (ctx->atimer == NULL) {
+        ctx->atimer = ngx_pcalloc(r->pool, sizeof(ngx_event_t));
+        if (ctx->atimer == NULL) {
+            return;   /* the slot frees at request end, as before */
+        }
+        ctx->atimer->handler = ngx_http_xngin_async_timeout;
+        ctx->atimer->data = ctx;
+        ctx->atimer->log = r->connection->log;
+    }
+
+    if (ctx->atimer->timer_set) {
+        ngx_del_timer(ctx->atimer);   /* not lazy: the new deadline wins */
+    }
+
+    ngx_add_timer(ctx->atimer, timeout);
+}
+
+
 void
 ngx_http_xngin_ctx_abort(ngx_http_xngin_ctx_t *ctx)
 {
@@ -1267,6 +1424,10 @@ ngx_http_xngin_ctx_abort(ngx_http_xngin_ctx_t *ctx)
 
     if (ctx->timer && ctx->timer->timer_set) {
         ngx_del_timer(ctx->timer);
+    }
+
+    if (ctx->atimer && ctx->atimer->timer_set) {
+        ngx_del_timer(ctx->atimer);
     }
 
     if (ctx->resp_ctx) {
@@ -1399,8 +1560,7 @@ ngx_http_xngin_park(ngx_http_xngin_ctx_t *ctx, ngx_http_xngin_group_t *g)
     /* an earlier async step's stream still on ctx: dispatch dels it
        before reusing the slot, a held ctx has to do it here */
     if (ctx->conn) {
-        ngx_http_xngin_stream_del(ctx->conn, ctx->stream_id);
-        ctx->conn = NULL;
+        ngx_http_xngin_async_drop(ctx);
     }
 
     ngx_queue_insert_tail(&g->waiting, &ctx->wait_q);
@@ -2471,6 +2631,71 @@ ngx_http_xngin_chain_next(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
 }
 
 
+/* the log fields of an async step's verdict: $xngin_action,
+   $xngin_reason, $xngin_score and the vars.  The values reach
+   add_header, proxy_set_header and map as well as the log, so they get
+   the type and value checks of the fields that become headers: action
+   only as a STR naming a known action, reason free of CR/LF/NUL, score
+   as an INT, vars as a KVL (parse_vars checks each value).  A field
+   that fails its check is ignored.
+
+   A response verdict that has already landed (xngin_response on)
+   decided what the client got, and its action, reason and score stay:
+   the late request verdict only adds its vars, and for a name both set
+   the earlier value wins, as for any two verdicts */
+static void
+ngx_http_xngin_verdict_log(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
+    u_char *payload, size_t len)
+{
+    ngx_xnap_rbuf_t  rb;
+    ngx_str_t        name;
+    ngx_xnap_val_t   v;
+    ngx_uint_t       fields;
+
+    rb.pos = payload;
+    rb.end = payload + len;
+    rb.err = 0;
+
+    fields = !ctx->resp_logged;
+
+    while (ngx_xnap_rbuf_kv(&rb, &name, &v) == NGX_OK) {
+
+        if (name.len == 6 && ngx_memcmp(name.data, "action", 6) == 0) {
+            if (fields && v.type == XNAP_VT_STR
+                && ((v.s.len == 5 && ngx_memcmp(v.s.data, "allow", 5) == 0)
+                    || (v.s.len == 4
+                        && ngx_memcmp(v.s.data, "deny", 4) == 0)
+                    || (v.s.len == 8
+                        && ngx_memcmp(v.s.data, "redirect", 8) == 0)))
+            {
+                (void) ngx_http_xngin_pool_copy(r->pool, &ctx->action,
+                                                v.s.data, v.s.len);
+            }
+        }
+        else if (name.len == 6 && ngx_memcmp(name.data, "reason", 6) == 0) {
+            if (fields && v.type == XNAP_VT_STR
+                && ngx_http_xngin_hdr_sane(NULL, &v.s) == NGX_OK)
+            {
+                (void) ngx_http_xngin_pool_copy(r->pool, &ctx->reason,
+                                                v.s.data, v.s.len);
+            }
+        }
+        else if (name.len == 5 && ngx_memcmp(name.data, "score", 5) == 0) {
+            if (fields
+                && (v.type == XNAP_VT_INT32 || v.type == XNAP_VT_INT64))
+            {
+                ctx->score = v.i;
+            }
+        }
+        else if (name.len == 4 && ngx_memcmp(name.data, "vars", 4) == 0) {
+            if (v.type == XNAP_VT_KVL) {
+                ngx_http_xngin_parse_vars(r, ctx, v.sub, v.sub_len);
+            }
+        }
+    }
+}
+
+
 ngx_int_t
 ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
     uint64_t sid, u_char *payload, size_t len)
@@ -2488,6 +2713,31 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
     unsigned                   bstream = 0;
     unsigned                   final_step;
     ngx_int_t                  rc;
+
+    if (ctx->state == XNAP_ST_DONE && ctx->stream_async
+        && ctx->stream_id == sid && ctx->conn == c)
+    {
+        /* an async step's verdict: the request already went on, so
+           only the log fields are taken — the request and response
+           stay as nginx made them.  It may land before or after a
+           response verdict: the agent time adds up as the response
+           verdict's does, so the total is the same in either order,
+           and a landed response verdict keeps its RTT, as it keeps
+           its action */
+        if (ctx->sent_at) {
+            int64_t  rtt = ngx_http_xngin_now_us() - ctx->sent_at;
+
+            if (!ctx->resp_logged) {
+                ctx->agent_rtt = rtt;
+            }
+            ctx->sys_us += ctx->rx_us;
+            ctx->agent_us += rtt - ctx->rx_us;
+        }
+
+        ngx_http_xngin_async_release(ctx, 0);
+        ngx_http_xngin_verdict_log(r, ctx, payload, len);
+        return NGX_OK;
+    }
 
     if (ctx->state != XNAP_ST_SENT || ctx->stream_id != sid
         || ctx->conn != c)
