@@ -1411,6 +1411,45 @@ def test_tap_local_precondition_failed(stack, tmp_path):
     assert "signal" not in s.error_log()
 
 
+def test_tap_proxied_precondition_failed_static_page(stack, tmp_path):
+    """the 412 of a proxied response (cacheable: nginx checks the
+    validators of those only) goes to an error_page static file while
+    the upstream that answered is still live: the file is a local body,
+    tapped like any static file with sendfile on (headers and an empty
+    LAST|TRUNCATED), not read into memory as an upstream body"""
+    d = tmp_path / "www"
+    d.mkdir()
+    (d / "p.html").write_bytes(HTML)
+    be = Backend({"/t/p": {"headers": {
+        "Content-Type": "text/html", "Cache-Control": "max-age=60",
+        "Last-Modified": "Wed, 01 Jan 2025 00:00:00 GMT"},
+        "body": HTML + b"upstream"}})
+    try:
+        s = stack(agents_rules=[ALLOW], main_extra=(
+            f"proxy_cache_path {tmp_path}/cache keys_zone=c:1m;"),
+            loc_blocks=(
+            "location /t/ { xngin_group waf; xngin_response async; "
+            "proxy_cache c; error_page 412 /s/p.html; "
+            f"proxy_pass http://127.0.0.1:{be.port}; }}\n"
+            f"location /s/ {{ internal; alias {d}/; "
+            "types { text/html html; } sendfile on; "
+            "xngin_group waf; xngin_response async; }\n"
+            "location = /status { xngin_status; }\n")).start()
+        st, _, body, _ = raw_get(s.listen_port, "/t/p", headers={
+            "If-Unmodified-Since": "Mon, 01 Jan 2024 00:00:00 GMT"})
+        assert st == 412 and body == HTML, (st, body[:80])
+        _, rs = _one(s, "/t/p")
+        assert len(rs) == 1, rs
+        r = rs[0]
+        assert r["status"] == 412, r
+        assert r["len"] == 0 and r["trunc"] and r["last"], r
+        assert not r["aborted"], r
+        assert s.agents[0].stats()["aborts"] == 0
+        assert "signal" not in s.error_log()
+    finally:
+        be.close()
+
+
 def test_tap_skips_own_deny_page(stack):
     be, s = _tap(stack, {"/t/p": {"headers": {"Content-Type": "text/html"},
                                   "body": HTML}},

@@ -55,6 +55,7 @@ static ngx_int_t ngx_http_xngin_tap_commit(ngx_http_xngin_ctx_t *rctx,
 static void ngx_http_xngin_tap_last(ngx_http_xngin_ctx_t *rctx,
                    uint32_t flags);
 static ngx_uint_t ngx_http_xngin_resp_upstream(ngx_http_request_t *r);
+static ngx_uint_t ngx_http_xngin_resp_upstream_live(ngx_http_request_t *r);
 static ngx_uint_t ngx_http_xngin_resp_from_cache(ngx_http_request_t *r);
 static ngx_uint_t ngx_http_xngin_resp_cache_body(ngx_http_request_t *r);
 static ngx_uint_t ngx_http_xngin_resp_upstream_done(ngx_http_request_t *r);
@@ -1046,7 +1047,7 @@ ngx_http_xngin_resp_eligible(ngx_http_request_t *r,
        or REVALIDATED answer) or a local body after an internal
        redirect is held like any other */
     if (r->upstream && !r->upstream->buffering
-        && r->upstream->cleanup != NULL
+        && ngx_http_xngin_resp_upstream_live(r)
         && !ngx_http_xngin_resp_from_cache(r))
     {
         return 0;
@@ -1315,10 +1316,9 @@ ngx_http_xngin_header_filter(ngx_http_request_t *r)
         ctx->resp_counted = 1;
         /* only a body read from a live upstream connection can be cut
            short by that upstream: a cache file or a local body after an
-           internal redirect (X-Accel-Redirect, error_page) is sent with
-           the upstream already finalized */
-        ctx->resp_upstream_live = (r->upstream != NULL
-                                   && r->upstream->cleanup != NULL);
+           internal redirect (X-Accel-Redirect, error_page) is not read
+           from the upstream */
+        ctx->resp_upstream_live = ngx_http_xngin_resp_upstream_live(r);
         /* held bodies must be memory bufs — copy_filter only reads
            in_file ranges when a filter asked for it */
         r->filter_need_in_memory = 1;
@@ -2270,12 +2270,33 @@ ngx_http_xngin_resp_cache_body(ngx_http_request_t *r)
 
 
 /*
+ * this location's upstream connection is live: u->cleanup is armed
+ * until upstream finalize.  The error_page of a filter-finalized
+ * response (the not-modified filter's 412 of a proxied response) is
+ * entered before the upstream that answered is finalized: that
+ * location inherits the armed upstream but sends a body of its own
+ */
+static ngx_uint_t
+ngx_http_xngin_resp_upstream_live(ngx_http_request_t *r)
+{
+    ngx_http_xngin_resp_entry_t  *e;
+
+    if (r->upstream == NULL || r->upstream->cleanup == NULL) {
+        return 0;
+    }
+
+    e = ngx_http_xngin_resp_entry_find(r);
+
+    return e == NULL || e->upstream != r->upstream;
+}
+
+
+/*
  * the response comes from this location's upstream: a live upstream
- * connection (u->cleanup is armed until upstream finalize) or its
- * proxy_cache file.  Not an upstream response: a static file or any
- * local answer after an internal redirect away from a proxied response
- * (X-Accel-Redirect, error_page), which leaves the finalized r->upstream
- * (and r->cached) behind.
+ * connection or its proxy_cache file.  Not an upstream response: a
+ * static file or any local answer after an internal redirect away from
+ * a proxied response (X-Accel-Redirect, error_page), which leaves
+ * r->upstream (and r->cached) behind.
  */
 static ngx_uint_t
 ngx_http_xngin_resp_upstream(ngx_http_request_t *r)
@@ -2284,7 +2305,7 @@ ngx_http_xngin_resp_upstream(ngx_http_request_t *r)
         return 0;
     }
 
-    if (r->upstream->cleanup != NULL) {
+    if (ngx_http_xngin_resp_upstream_live(r)) {
         return 1;
     }
 
