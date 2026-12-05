@@ -117,7 +117,13 @@ func normGot(t *testing.T, v Value) Value {
 
 func eqExpect(t *testing.T, got Value, want json.RawMessage) {
 	t.Helper()
-	exp := decodeExpect(t, want)
+	eqNorm(t, got, decodeExpect(t, want))
+}
+
+// eqNorm compares a decoded value with an already normalized expect,
+// recursing into nested KVLs.
+func eqNorm(t *testing.T, got, exp Value) {
+	t.Helper()
 	got = normGot(t, got)
 
 	switch e := exp.(type) {
@@ -130,7 +136,7 @@ func eqExpect(t *testing.T, got Value, want json.RawMessage) {
 			if gp[i].Name != e[i].Name {
 				t.Fatalf("kvl name: %v vs %v", gp[i], e[i])
 			}
-			eqExpect(t, gp[i].Value, mustJSON(e[i].Value))
+			eqNorm(t, gp[i].Value, e[i].Value)
 		}
 	case []string:
 		gs, ok := got.([]string)
@@ -231,6 +237,18 @@ func TestConformance(t *testing.T) {
 					eqExpect(t, pairs[i].Value,
 						mustJSON(ekv[1]))
 				}
+			case "malformed-frame":
+				frames, rest, err := ParseFrames(wire)
+				if err != nil || len(rest) != 0 || len(frames) != 1 ||
+					frames[0].Type != vec.FType {
+					t.Fatalf("frames=%d rest=%d err=%v",
+						len(frames), len(rest), err)
+				}
+				if _, err := ParseKV(frames[0].Payload); err == nil {
+					t.Fatal("payload accepted")
+				}
+			default:
+				t.Fatalf("unknown kind %q", vec.Kind)
 			}
 		})
 	}

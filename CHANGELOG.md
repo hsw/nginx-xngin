@@ -15,6 +15,13 @@
   `decode_body`/`Request::decoded_body` (Rust),
   `DecodeBody`/`Request.DecodedBody` (Go). The module no longer links
   zlib or libbrotlidec
+- KVL values nest at most 32 levels deep (SPEC §3.2); a deeper frame
+  is malformed. The Rust and Go SDK decoders return a protocol error
+  for it instead of recursing once per level (a deep enough NOTIFY
+  overflowed the Rust decoder's stack); a Rust tap's `NotifyView`
+  refuses it too, so such a tap never reaches `body_sink`. The engine
+  closes an agent conn whose AGENT_HELLO, VERDICT or CONTROL nests
+  deeper, as for a bad frame header; it never recursed into KVLs
 - Config bounds checked at load: `server ... weight=` is 1–256;
   `xngin_timeout` and the per-step `timeout=` are 1ms–10m (`0` was
   accepted); the agent conns every worker opens (`keepalive` ×
@@ -304,6 +311,15 @@
   retry sent from a NULL buffer start, failing with a 502 on plain
   upstreams and crashing the worker on TLS upstreams. The replacement
   now rewinds like any other request body
+- Both SDKs: `Server::listen` (Rust) and `Server.Serve` (Go) returned
+  on any accept error, so an agent out of file descriptors (`EMFILE`)
+  stopped serving, and usually exited. Rust now waits 100 ms after an
+  accept error and accepts again; a conn aborted or reset before it was
+  taken is skipped at once. The errors are counted in
+  `ServerStats::accept_errors`, and the first of a run is written to
+  stderr. Go does the same for a temporary error (`EMFILE`, `ENFILE`),
+  as `net/http` does, and logs it through `Server.Logger`; any other
+  error, the listener's close included, still ends `Serve`
 - An `xngin_response on` deny without a body (nginx renders the
   status page) that came while the upstream was still sending let the
   rest of the denied upstream body follow the page to the client, and

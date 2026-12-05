@@ -74,5 +74,16 @@ def test_vector(vec):
         exp = [(k, e) for k, e in vec["expect_kv"]]
         assert kvs == exp
 
+    elif kind == "malformed-frame":
+        frames, rest = xnap.feed(wire)
+        assert rest == b""
+        assert len(frames) == 1
+        assert frames[0].type == vec["ftype"]
+        with pytest.raises(xnap.ProtoError):
+            frames[0].kvs()
+
+    else:
+        pytest.fail(f"unknown kind {kind}")
+
 
 
