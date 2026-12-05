@@ -438,15 +438,16 @@ static void
 ngx_http_xngin_control_drop(ngx_http_xngin_conn_t *c, const char *why)
 {
     ngx_http_xngin_group_t  *g = c->agent->group;
+    ngx_atomic_uint_t        n;
 
-    g->control_dropped++;
+    n = ngx_http_xngin_stat_inc(&g->stats->control_dropped);
 
     if (g->control_log != ngx_time()) {
         g->control_log = ngx_time();
         ngx_log_error(NGX_LOG_WARN, ngx_cycle->log, 0,
                       "xngin: CONTROL op from %V %s; CONTROL ops "
-                      "dropped in group \"%V\": %ui", &c->agent->url_text,
-                      why, &g->name, g->control_dropped);
+                      "dropped in group \"%V\": %uA", &c->agent->url_text,
+                      why, &g->name, n);
     }
 }
 

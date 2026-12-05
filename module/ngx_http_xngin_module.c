@@ -1675,6 +1675,10 @@ ngx_http_xngin_init(ngx_conf_t *cf)
         return NGX_ERROR;
     }
 
+    if (ngx_http_xngin_stats_zone_add(cf, mmcf) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
     /* a tap restores the variables it evaluated (tap_start), except
        $request_id: generated once, it must stay the id the NOTIFY
        carries */
@@ -2367,7 +2371,7 @@ ngx_http_xngin_advance(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
             }
 
             ngx_http_xngin_park(ctx, g);
-            g->held++;
+            (void) ngx_http_xngin_stat_inc(&g->stats->held);
 
         } else if (rc != NGX_OK) {
             ngx_str_set(&ctx->error, "down");
@@ -2375,7 +2379,7 @@ ngx_http_xngin_advance(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
             if (ctx->async) {
                 /* shed the notify — every conn is full, down, or over
                    its send-queue high-water; count it for status */
-                g->shed++;
+                (void) ngx_http_xngin_stat_inc(&g->stats->shed);
                 ctx->step++;   /* async can't block — move on */
                 continue;
             }

@@ -2,10 +2,269 @@
 
 
 /*
- * xngin_status content handler: JSON dump of this worker's agent
- * connections (per-worker view — each worker owns its own conns) plus
- * the shared verdict-cache counters from the shm zone.
+ * xngin_status content handler: JSON dump of the instance-wide group
+ * counters (xngin_stats zone), this worker's agent connections
+ * (per-worker view — each worker owns its own conns) and the shared
+ * verdict-cache counters.
  */
+
+
+/* ---------- xngin_stats zone ---------- */
+
+/*
+ * One node per group name, allocated from the zone's slab pool.  A
+ * reload that keeps the zone size gets the same segment back: a group
+ * keeps its node by name, so old workers still draining and the new
+ * ones bump the same counters, and nothing that old workers can still
+ * reach moves.  A new name gets a new node (a rename resets that group
+ * only); nodes of names no longer configured stay until the zone needs
+ * their room.  A size change (groups added or removed) gives a new
+ * segment: the counters are copied from the old one by name, and what
+ * old workers count after that is lost.  A restart starts from zero.
+ */
+
+typedef struct {
+    ngx_http_xngin_group_stats_t  st;     /* first: a slab chunk is
+                                             aligned to its size, so
+                                             the counters stay on
+                                             their own cache lines */
+    ngx_queue_t                   queue;
+    size_t                        len;
+    u_char                        name[1];
+} ngx_http_xngin_stats_node_t;
+
+typedef struct {
+    ngx_queue_t                   nodes;  /* ngx_http_xngin_stats_node_t */
+} ngx_http_xngin_stats_sh_t;
+
+
+static ngx_int_t ngx_http_xngin_stats_zone_init(ngx_shm_zone_t *zone,
+    void *data);
+
+
+static size_t
+ngx_http_xngin_stats_node_size(ngx_str_t *name)
+{
+    return offsetof(ngx_http_xngin_stats_node_t, name) + name->len;
+}
+
+
+ngx_int_t
+ngx_http_xngin_stats_zone_add(ngx_conf_t *cf,
+    ngx_http_xngin_main_conf_t *mmcf)
+{
+    static ngx_str_t         name = ngx_string("xngin_stats");
+    size_t                   size;
+    ngx_uint_t               i;
+    ngx_http_xngin_group_t  *g;
+
+    if (mmcf->groups == NULL || mmcf->groups->nelts == 0) {
+        return NGX_OK;
+    }
+
+    /* slab pool header and page table, the zone header; then a page
+       per node, three times over: room for the nodes of names a
+       reload dropped while old workers may still count into them */
+    size = 8 * ngx_pagesize;
+    g = mmcf->groups->elts;
+    for (i = 0; i < mmcf->groups->nelts; i++) {
+        size += 3 * ngx_align(ngx_http_xngin_stats_node_size(&g[i].name),
+                              ngx_pagesize);
+    }
+
+    mmcf->stats_zone = ngx_shared_memory_add(cf, &name, size,
+                                             &ngx_http_xngin_module);
+    if (mmcf->stats_zone == NULL) {
+        return NGX_ERROR;
+    }
+
+    mmcf->stats_zone->init = ngx_http_xngin_stats_zone_init;
+    mmcf->stats_zone->data = mmcf;
+
+    return NGX_OK;
+}
+
+
+static ngx_http_xngin_stats_node_t *
+ngx_http_xngin_stats_find(ngx_http_xngin_stats_sh_t *sh, ngx_str_t *name)
+{
+    ngx_queue_t                  *q;
+    ngx_http_xngin_stats_node_t  *node;
+
+    for (q = ngx_queue_head(&sh->nodes);
+         q != ngx_queue_sentinel(&sh->nodes);
+         q = ngx_queue_next(q))
+    {
+        node = ngx_queue_data(q, ngx_http_xngin_stats_node_t, queue);
+        if (node->len == name->len
+            && ngx_memcmp(node->name, name->data, name->len) == 0)
+        {
+            return node;
+        }
+    }
+
+    return NULL;
+}
+
+
+/* the zone of the running cycle when it is not the segment being
+   initialized (a size change): still mapped in the master until the
+   new cycle is up.  ngx_cycle is the old cycle during ngx_init_cycle */
+static ngx_http_xngin_stats_sh_t *
+ngx_http_xngin_stats_old(ngx_shm_zone_t *zone)
+{
+    ngx_uint_t        i;
+    ngx_list_part_t  *part;
+    ngx_shm_zone_t   *oz;
+
+    part = &((ngx_cycle_t *) ngx_cycle)->shared_memory.part;
+    oz = part->elts;
+
+    for (i = 0; /* void */ ; i++) {
+
+        if (i >= part->nelts) {
+            if (part->next == NULL) {
+                return NULL;
+            }
+            part = part->next;
+            oz = part->elts;
+            i = 0;
+        }
+
+        if (oz[i].tag == zone->tag
+            && oz[i].init == zone->init
+            && oz[i].shm.addr != NULL
+            && oz[i].shm.name.len == zone->shm.name.len
+            && ngx_strncmp(oz[i].shm.name.data, zone->shm.name.data,
+                           zone->shm.name.len) == 0)
+        {
+            return oz[i].data;
+        }
+    }
+}
+
+
+/* free the nodes no group of this config uses */
+static void
+ngx_http_xngin_stats_drop_unused(ngx_slab_pool_t *shpool,
+    ngx_http_xngin_stats_sh_t *sh, ngx_http_xngin_main_conf_t *mmcf)
+{
+    ngx_uint_t                    i;
+    ngx_queue_t                  *q, *next;
+    ngx_http_xngin_group_t       *g;
+    ngx_http_xngin_stats_node_t  *node;
+
+    g = mmcf->groups->elts;
+
+    for (q = ngx_queue_head(&sh->nodes);
+         q != ngx_queue_sentinel(&sh->nodes);
+         q = next)
+    {
+        next = ngx_queue_next(q);
+        node = ngx_queue_data(q, ngx_http_xngin_stats_node_t, queue);
+
+        for (i = 0; i < mmcf->groups->nelts; i++) {
+            if (g[i].stats == &node->st) {
+                break;
+            }
+        }
+
+        if (i == mmcf->groups->nelts) {
+            ngx_queue_remove(q);
+            ngx_slab_free(shpool, node);
+        }
+    }
+}
+
+
+static ngx_int_t
+ngx_http_xngin_stats_zone_init(ngx_shm_zone_t *zone, void *data)
+{
+    size_t                        size;
+    ngx_uint_t                    i, k;
+    ngx_slab_pool_t              *shpool;
+    ngx_http_xngin_stat_t        *dst, *src;
+    ngx_http_xngin_group_t       *g;
+    ngx_http_xngin_main_conf_t   *mmcf;
+    ngx_http_xngin_stats_sh_t    *sh, *osh;
+    ngx_http_xngin_stats_node_t  *node, *onode;
+
+    mmcf = zone->data;
+    shpool = (ngx_slab_pool_t *) zone->shm.addr;
+
+    osh = data ? data : ngx_http_xngin_stats_old(zone);
+
+    if ((u_char *) osh >= zone->shm.addr
+        && (u_char *) osh < zone->shm.addr + zone->shm.size)
+    {
+        /* the same segment, kept over the reload */
+        sh = osh;
+        osh = NULL;
+
+    } else {
+        sh = ngx_slab_alloc(shpool, sizeof(ngx_http_xngin_stats_sh_t));
+        if (sh == NULL) {
+            return NGX_ERROR;
+        }
+
+        ngx_queue_init(&sh->nodes);
+        shpool->data = sh;
+        shpool->log_nomem = 0;
+    }
+
+    g = mmcf->groups->elts;
+
+    /* names that already have a node first: a node freed below for
+       room is never one this config uses */
+    for (i = 0; i < mmcf->groups->nelts; i++) {
+        node = ngx_http_xngin_stats_find(sh, &g[i].name);
+        g[i].stats = node ? &node->st : NULL;
+    }
+
+    for (i = 0; i < mmcf->groups->nelts; i++) {
+        if (g[i].stats) {
+            continue;
+        }
+
+        size = ngx_http_xngin_stats_node_size(&g[i].name);
+
+        node = ngx_slab_calloc(shpool, size);
+        if (node == NULL) {
+            ngx_http_xngin_stats_drop_unused(shpool, sh, mmcf);
+            node = ngx_slab_calloc(shpool, size);
+        }
+
+        if (node == NULL) {
+            ngx_log_error(NGX_LOG_EMERG, ngx_cycle->log, 0,
+                          "xngin: no room in the \"%V\" zone for "
+                          "group \"%V\"", &zone->shm.name, &g[i].name);
+            return NGX_ERROR;
+        }
+
+        node->len = g[i].name.len;
+        ngx_memcpy(node->name, g[i].name.data, g[i].name.len);
+        ngx_queue_insert_tail(&sh->nodes, &node->queue);
+
+        onode = osh ? ngx_http_xngin_stats_find(osh, &g[i].name) : NULL;
+        if (onode) {
+            dst = (ngx_http_xngin_stat_t *) &node->st;
+            src = (ngx_http_xngin_stat_t *) &onode->st;
+            for (k = 0;
+                 k < sizeof(ngx_http_xngin_group_stats_t)
+                     / sizeof(ngx_http_xngin_stat_t);
+                 k++)
+            {
+                dst[k].n = src[k].n;
+            }
+        }
+
+        g[i].stats = &node->st;
+    }
+
+    zone->data = sh;
+
+    return NGX_OK;
+}
 
 static size_t
 ngx_http_xngin_status_bound(ngx_http_xngin_main_conf_t *mmcf)
@@ -23,7 +282,7 @@ ngx_http_xngin_status_bound(ngx_http_xngin_main_conf_t *mmcf)
     g = mmcf->groups->elts;
     for (i = 0; i < mmcf->groups->nelts; i++) {
         /* 7 counters, each a key of at most 16 chars + a number */
-        n += g[i].name.len + 64 + 7 * (16 + NGX_INT_T_LEN);
+        n += g[i].name.len + 64 + 7 * (16 + NGX_ATOMIC_T_LEN);
         a = g[i].agents.elts;
         for (j = 0; j < g[i].agents.nelts; j++) {
             n += a[j].url_text.len + 96;
@@ -42,6 +301,7 @@ ngx_http_xngin_status_handler(ngx_http_request_t *r)
 {
     ngx_http_xngin_main_conf_t   *mmcf;
     ngx_http_xngin_group_t       *g;
+    ngx_http_xngin_group_stats_t *st;
     ngx_http_xngin_agent_t       *a;
     ngx_http_xngin_conn_t        *c;
     ngx_http_xngin_cache_shctx_t *sh;
@@ -108,16 +368,17 @@ ngx_http_xngin_status_handler(ngx_http_request_t *r)
             if (gi++) {
                 *p++ = ',';
             }
-            p = ngx_sprintf(p, "{\"name\":\"%V\",\"shed\":%ui,"
-                               "\"held\":%ui,\"held_timeout\":%ui,"
-                               "\"tap_sent\":%ui,\"tap_trunc\":%ui,"
-                               "\"tap_dropped\":%ui,"
-                               "\"control_dropped\":%ui,"
+            st = g[i].stats;
+            p = ngx_sprintf(p, "{\"name\":\"%V\",\"shed\":%uA,"
+                               "\"held\":%uA,\"held_timeout\":%uA,"
+                               "\"tap_sent\":%uA,\"tap_trunc\":%uA,"
+                               "\"tap_dropped\":%uA,"
+                               "\"control_dropped\":%uA,"
                                "\"agents\":[",
-                          &g[i].name, g[i].shed, g[i].held,
-                          g[i].held_timeout, g[i].tap_sent,
-                          g[i].tap_trunc, g[i].tap_dropped,
-                          g[i].control_dropped);
+                          &g[i].name, st->shed.n, st->held.n,
+                          st->held_timeout.n, st->tap_sent.n,
+                          st->tap_trunc.n, st->tap_dropped.n,
+                          st->control_dropped.n);
             a = g[i].agents.elts;
             for (j = 0; j < g[i].agents.nelts; j++) {
                 if (j) {

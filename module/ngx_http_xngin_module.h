@@ -310,6 +310,49 @@ struct ngx_http_xngin_conn_s {
 
 #define XNAP_MAX_ADDRS          8
 
+/* ---------- instance-wide counters (shm zone "xngin_stats") ---------- */
+
+/* one counter per cache line, as stub_status does: workers bumping
+   different counters of a group don't share a line */
+#define XNAP_STAT_LINE          128
+
+typedef union {
+    ngx_atomic_t             n;
+    u_char                   line[XNAP_STAT_LINE];
+} ngx_http_xngin_stat_t;
+
+/* per group, shared by every worker; survives a reload while the
+   group keeps its name.  A plain struct of ngx_atomic_t (field .n at
+   a fixed offset) so an API module can point at single counters */
+typedef struct {
+    ngx_http_xngin_stat_t    shed;        /* async notifies dropped at the
+                                             high-water mark */
+    ngx_http_xngin_stat_t    held;        /* requests held while no conn
+                                             was ready yet */
+    ngx_http_xngin_stat_t    held_timeout; /* of them: xngin_timeout ran
+                                             out while still held */
+    ngx_http_xngin_stat_t    tap_sent;    /* async response taps opened */
+    ngx_http_xngin_stat_t    tap_trunc;   /* ... ended LAST|TRUNCATED: cut
+                                             at res_body_max, at
+                                             xngin_tap_timeout, at the
+                                             first file-backed buf or at
+                                             the tap share of the send
+                                             queue */
+    ngx_http_xngin_stat_t    tap_dropped; /* ... shed, never opened: no
+                                             conn with caps and room, or
+                                             NOTIFY encode failure */
+    ngx_http_xngin_stat_t    control_dropped; /* CONTROL ops over
+                                             control_rate, and bans the
+                                             store had no room for */
+} ngx_http_xngin_group_stats_t;
+
+/* returns the new value */
+static ngx_inline ngx_atomic_uint_t
+ngx_http_xngin_stat_inc(ngx_http_xngin_stat_t *st)
+{
+    return (ngx_atomic_uint_t) ngx_atomic_fetch_add(&st->n, 1) + 1;
+}
+
 struct ngx_http_xngin_agent_s {
     ngx_str_t                url_text;
     ngx_addr_t               addr;
@@ -340,23 +383,11 @@ struct ngx_http_xngin_group_s {
     ngx_uint_t               max_streams;
     size_t                   send_queue;  /* per-conn out_bytes high-water
                                              (0 = 4*max_frame*max_streams) */
-    ngx_uint_t               shed;        /* async notifies dropped at the
-                                             high-water mark */
-    ngx_uint_t               tap_sent;    /* async response taps opened */
-    ngx_uint_t               tap_trunc;   /* ... ended LAST|TRUNCATED: cut
-                                             at res_body_max, at
-                                             xngin_tap_timeout, at the
-                                             first file-backed buf or at
-                                             the tap share of the send
-                                             queue */
-    ngx_uint_t               tap_dropped; /* ... shed, never opened: no
-                                             conn with caps and room, or
-                                             NOTIFY encode failure */
+    ngx_http_xngin_group_stats_t *stats; /* instance-wide counters in
+                                             the xngin_stats zone, set at
+                                             zone init */
     ngx_uint_t               control_rate;  /* CONTROL ops a conn applies
                                              per second; 0: no limit */
-    ngx_uint_t               control_dropped; /* CONTROL ops over
-                                             control_rate, and bans the
-                                             store had no room for */
     time_t                   control_log; /* last control_dropped log */
 
     unsigned                 blocking:1;  /* serves request inspection
@@ -385,9 +416,6 @@ struct ngx_http_xngin_group_s {
     ngx_uint_t               nwaiting;
     ngx_event_t              wake_ev;     /* posted when a conn gets
                                              ready or an attempt ends */
-    ngx_uint_t               held;        /* requests ever held */
-    ngx_uint_t               held_timeout; /* of them: xngin_timeout ran
-                                             out while still held */
 };
 
 typedef struct {
@@ -557,6 +585,8 @@ typedef struct {
     ngx_array_t              *groups;     /* ngx_http_xngin_group_t */
     ngx_shm_zone_t           *cache_zone;
     ngx_shm_zone_t           *ban_zone;
+    ngx_shm_zone_t           *stats_zone; /* xngin_stats: group counters
+                                             (only when groups exist) */
     /* $request_id: a tap keeps it once generated */
     ngx_int_t                 request_id_index;
     unsigned                  timing:1;   /* a $xngin_*_us var is
@@ -891,6 +921,8 @@ ngx_int_t   ngx_http_xngin_cache_zone_init(ngx_shm_zone_t *shm_zone,
 /* ---------- status endpoint ---------- */
 
 ngx_int_t   ngx_http_xngin_status_handler(ngx_http_request_t *r);
+ngx_int_t   ngx_http_xngin_stats_zone_add(ngx_conf_t *cf,
+                ngx_http_xngin_main_conf_t *mmcf);
 
 /* ---------- module glue ---------- */
 

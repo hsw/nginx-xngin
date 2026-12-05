@@ -1710,7 +1710,8 @@ ngx_http_xngin_timeout(ngx_event_t *ev)
     /* held for a connecting conn that did not get ready in time: the
        retry below re-picks once but never holds again */
     if (ctx->wait_group) {
-        ctx->wait_group->held_timeout++;
+        (void) ngx_http_xngin_stat_inc(
+                                &ctx->wait_group->stats->held_timeout);
         ngx_http_xngin_unpark(ctx);
     }
 

@@ -1544,7 +1544,7 @@ ngx_http_xngin_tap_start(ngx_http_request_t *r,
 dropped:
 
     ctx->resp_ctx = NULL;
-    g->tap_dropped++;
+    (void) ngx_http_xngin_stat_inc(&g->stats->tap_dropped);
     return ctx;
 }
 
@@ -1602,7 +1602,8 @@ ngx_http_xngin_tap_open(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
         || !ngx_http_xngin_conn_tap_room(conn, rctx->tap_pkt)
         || ngx_http_xngin_tap_multirange(r))
     {
-        conn->agent->group->tap_dropped++;
+        (void) ngx_http_xngin_stat_inc(
+                                 &conn->agent->group->stats->tap_dropped);
         goto drop;
     }
 
@@ -1627,11 +1628,12 @@ ngx_http_xngin_tap_open(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
         != NGX_OK)
     {
         ngx_http_xngin_stream_del(conn, rctx->stream_id);
-        conn->agent->group->tap_dropped++;
+        (void) ngx_http_xngin_stat_inc(
+                                 &conn->agent->group->stats->tap_dropped);
         goto drop;
     }
 
-    conn->agent->group->tap_sent++;
+    (void) ngx_http_xngin_stat_inc(&conn->agent->group->stats->tap_sent);
     ngx_http_xngin_conn_post(conn);
 
     rctx->state = XNAP_ST_SENT;
@@ -1738,7 +1740,8 @@ ngx_http_xngin_tap_last(ngx_http_xngin_ctx_t *rctx, uint32_t flags)
 
     /* conn was picked from the group tap_start counted on */
     if (flags & XNAP_FL_BODY_TRUNCATED) {
-        conn->agent->group->tap_trunc++;
+        (void) ngx_http_xngin_stat_inc(
+                                   &conn->agent->group->stats->tap_trunc);
     }
 
     ngx_http_xngin_tap_finish(rctx, 0);
