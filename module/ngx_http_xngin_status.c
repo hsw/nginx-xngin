@@ -5,7 +5,8 @@
  * xngin_status content handler: JSON dump of the instance-wide group
  * counters and agent conn gauges (xngin_stats zone), this worker's
  * agent connections (per-worker view — each worker owns its own conns)
- * and the shared verdict-cache counters.
+ * and the shared verdict-cache counters.  "xngin_status prometheus"
+ * gives the instance-wide part in the Prometheus text format.
  */
 
 
@@ -29,6 +30,16 @@
  * conns until they exit.  An agent node is freed for room only when no
  * live process holds a slot in it: unlike a counter, a slot is written
  * with plain stores.
+ *
+ * A reload never fails for room.  When old workers still hold the nodes
+ * a reload would need the room of (renames or reorders while they drain
+ * long requests), what does not fit is left out with a warning: such an
+ * agent has no gauges, such a group counts into process-local counters
+ * that are never reported (xngin_status marks both "stats":false).  A
+ * group also goes without its node when none of its agents got one:
+ * the agent slots of live workers are what keeps a group node from being
+ * freed while they still count into it.  The next reload with room
+ * brings them back.
  */
 
 typedef struct {
@@ -112,6 +123,12 @@ ngx_http_xngin_stats_zone_add(ngx_conf_t *cf,
     size = 0;
     g = mmcf->groups->elts;
     for (i = 0; i < mmcf->groups->nelts; i++) {
+        g[i].stats_local = ngx_pcalloc(cf->pool,
+                                       sizeof(ngx_http_xngin_group_stats_t));
+        if (g[i].stats_local == NULL) {
+            return NGX_ERROR;
+        }
+
         size += 3 * ngx_align(ngx_http_xngin_stats_node_size(&g[i].name),
                               ngx_pagesize);
         a = g[i].agents.elts;
@@ -393,7 +410,64 @@ ngx_http_xngin_stats_zone_init(ngx_shm_zone_t *zone, void *data)
         }
     }
 
+    /* agent nodes first: a group keeps its node only when one of its
+       agents has one (see the top of this file) */
     for (i = 0; i < mmcf->groups->nelts; i++) {
+        a = g[i].agents.elts;
+
+        for (j = 0; j < g[i].agents.nelts; j++) {
+            if (a[j].gauges) {
+                continue;
+            }
+
+            size = ngx_http_xngin_agent_node_size(&a[j]);
+
+            anode = ngx_slab_calloc(shpool, size);
+            if (anode == NULL) {
+                ngx_http_xngin_stats_drop_unused(shpool, sh, mmcf);
+                anode = ngx_slab_calloc(shpool, size);
+            }
+
+            if (anode == NULL) {
+                ngx_log_error(NGX_LOG_WARN, ngx_cycle->log, 0,
+                              "xngin: no room in the \"%V\" zone for "
+                              "agent %V of group \"%V\" while old workers "
+                              "still use it, its gauges are left out until "
+                              "a reload with room", &zone->shm.name,
+                              &a[j].url_text, &g[i].name);
+                continue;
+            }
+
+            anode->index = j;
+            anode->glen = g[i].name.len;
+            anode->len = g[i].name.len + a[j].url_text.len;
+            ngx_memcpy(ngx_cpymem(anode->name, g[i].name.data,
+                                  g[i].name.len),
+                       a[j].url_text.data, a[j].url_text.len);
+            ngx_queue_insert_tail(&sh->agents, &anode->queue);
+
+            a[j].gauges = anode->slot;
+        }
+    }
+
+    for (i = 0; i < mmcf->groups->nelts; i++) {
+        a = g[i].agents.elts;
+        for (j = 0; j < g[i].agents.nelts; j++) {
+            if (a[j].gauges) {
+                break;
+            }
+        }
+
+        if (j == g[i].agents.nelts) {
+            ngx_log_error(NGX_LOG_WARN, ngx_cycle->log, 0,
+                          "xngin: no agent of group \"%V\" has room in "
+                          "the \"%V\" zone, its counters are left out "
+                          "until a reload with room",
+                          &g[i].name, &zone->shm.name);
+            g[i].stats = g[i].stats_local;
+            continue;
+        }
+
         if (g[i].stats) {
             continue;
         }
@@ -407,10 +481,13 @@ ngx_http_xngin_stats_zone_init(ngx_shm_zone_t *zone, void *data)
         }
 
         if (node == NULL) {
-            ngx_log_error(NGX_LOG_EMERG, ngx_cycle->log, 0,
-                          "xngin: no room in the \"%V\" zone for "
-                          "group \"%V\"", &zone->shm.name, &g[i].name);
-            return NGX_ERROR;
+            ngx_log_error(NGX_LOG_WARN, ngx_cycle->log, 0,
+                          "xngin: no room in the \"%V\" zone for group "
+                          "\"%V\" while old workers still use it, its "
+                          "counters are left out until a reload with room",
+                          &zone->shm.name, &g[i].name);
+            g[i].stats = g[i].stats_local;
+            continue;
         }
 
         node->len = g[i].name.len;
@@ -431,42 +508,6 @@ ngx_http_xngin_stats_zone_init(ngx_shm_zone_t *zone, void *data)
         }
 
         g[i].stats = &node->st;
-    }
-
-    for (i = 0; i < mmcf->groups->nelts; i++) {
-        a = g[i].agents.elts;
-
-        for (j = 0; j < g[i].agents.nelts; j++) {
-            if (a[j].gauges) {
-                continue;
-            }
-
-            size = ngx_http_xngin_agent_node_size(&a[j]);
-
-            anode = ngx_slab_calloc(shpool, size);
-            if (anode == NULL) {
-                ngx_http_xngin_stats_drop_unused(shpool, sh, mmcf);
-                anode = ngx_slab_calloc(shpool, size);
-            }
-
-            if (anode == NULL) {
-                ngx_log_error(NGX_LOG_EMERG, ngx_cycle->log, 0,
-                              "xngin: no room in the \"%V\" zone for "
-                              "agent %V of group \"%V\"", &zone->shm.name,
-                              &a[j].url_text, &g[i].name);
-                return NGX_ERROR;
-            }
-
-            anode->index = j;
-            anode->glen = g[i].name.len;
-            anode->len = g[i].name.len + a[j].url_text.len;
-            ngx_memcpy(ngx_cpymem(anode->name, g[i].name.data,
-                                  g[i].name.len),
-                       a[j].url_text.data, a[j].url_text.len);
-            ngx_queue_insert_tail(&sh->agents, &anode->queue);
-
-            a[j].gauges = anode->slot;
-        }
     }
 
     zone->data = sh;
@@ -646,6 +687,125 @@ ngx_http_xngin_gauge_sum(ngx_http_xngin_agent_t *a,
     }
 }
 
+/* ---------- output ---------- */
+
+typedef struct {
+    ngx_uint_t               nhit;
+    ngx_uint_t               nmiss;
+    ngx_uint_t               nent;
+} ngx_http_xngin_cache_stats_t;
+
+
+/* the method check, the body discard and the cache counters both
+   formats start with */
+static ngx_int_t
+ngx_http_xngin_status_prepare(ngx_http_request_t *r,
+    ngx_http_xngin_cache_stats_t *cs)
+{
+    ngx_int_t                      rc;
+    ngx_slab_pool_t               *shpool;
+    ngx_http_xngin_main_conf_t    *mmcf;
+    ngx_http_xngin_cache_shctx_t  *sh;
+
+    if (!(r->method & (NGX_HTTP_GET | NGX_HTTP_HEAD))) {
+        return NGX_HTTP_NOT_ALLOWED;
+    }
+
+    /* consume any client body — an undrained request body on the
+       keep-alive conn is parsed as the next request (smuggling) */
+    rc = ngx_http_discard_request_body(r);
+    if (rc != NGX_OK) {
+        return rc;
+    }
+
+    ngx_memzero(cs, sizeof(ngx_http_xngin_cache_stats_t));
+
+    mmcf = ngx_http_get_module_main_conf(r, ngx_http_xngin_module);
+
+    if (mmcf->cache_zone) {
+        sh = mmcf->cache_zone->data;
+        if (sh) {
+            shpool = (ngx_slab_pool_t *) mmcf->cache_zone->shm.addr;
+            ngx_shmtx_lock(&shpool->mutex);
+            cs->nhit = sh->nhit;
+            cs->nmiss = sh->nmiss;
+            cs->nent = sh->nentries;
+            ngx_shmtx_unlock(&shpool->mutex);
+        }
+    }
+
+    return NGX_OK;
+}
+
+
+static ngx_buf_t *
+ngx_http_xngin_status_buf(ngx_http_request_t *r, size_t size)
+{
+    ngx_buf_t  *b;
+
+    b = ngx_create_temp_buf(r->pool, size);
+    if (b == NULL) {
+        return NULL;
+    }
+
+    b->last_buf = (r == r->main) ? 1 : 0;
+    b->last_in_chain = 1;
+
+    return b;
+}
+
+
+static ngx_int_t
+ngx_http_xngin_status_send(ngx_http_request_t *r, ngx_buf_t *b,
+    ngx_str_t *type)
+{
+    ngx_int_t    rc;
+    ngx_chain_t  out;
+
+    r->headers_out.status = NGX_HTTP_OK;
+    r->headers_out.content_length_n = b->last - b->pos;
+    r->headers_out.content_type = *type;
+    r->headers_out.content_type_len = type->len;
+    r->headers_out.content_type_lowcase = NULL;
+
+    rc = ngx_http_send_header(r);
+
+    if (rc == NGX_ERROR || rc > NGX_OK || r->header_only) {
+        return rc;
+    }
+
+    if (b->last == b->pos) {
+        /* prometheus with neither groups nor a cache: no body */
+        return ngx_http_send_special(r, NGX_HTTP_LAST);
+    }
+
+    out.buf = b;
+    out.next = NULL;
+
+    return ngx_http_output_filter(r, &out);
+}
+
+
+/* ---------- JSON ---------- */
+
+static size_t
+ngx_http_xngin_json_len(ngx_str_t *s)
+{
+    return s->len + ngx_escape_json(NULL, s->data, s->len);
+}
+
+
+static u_char *
+ngx_http_xngin_json_str(u_char *p, ngx_str_t *s)
+{
+    *p++ = '"';
+    p = (u_char *) ngx_escape_json(p, s->data, s->len);
+    *p++ = '"';
+
+    return p;
+}
+
+
 static size_t
 ngx_http_xngin_status_bound(ngx_http_xngin_main_conf_t *mmcf)
 {
@@ -662,11 +822,13 @@ ngx_http_xngin_status_bound(ngx_http_xngin_main_conf_t *mmcf)
     g = mmcf->groups->elts;
     for (i = 0; i < mmcf->groups->nelts; i++) {
         /* 11 counters, each a key of at most 24 chars + a number */
-        n += g[i].name.len + 64 + 11 * (24 + NGX_ATOMIC_T_LEN);
+        n += ngx_http_xngin_json_len(&g[i].name) + 64
+             + 11 * (24 + NGX_ATOMIC_T_LEN);
         a = g[i].agents.elts;
         for (j = 0; j < g[i].agents.nelts; j++) {
             /* the address, keys, 4 gauges */
-            n += a[j].url_text.len + 160 + 4 * NGX_ATOMIC_T_LEN;
+            n += ngx_http_xngin_json_len(&a[j].url_text) + 160
+                 + 4 * NGX_ATOMIC_T_LEN;
             for (c = a[j].conns; c; c = c->next) {
                 n += 192;
             }
@@ -685,107 +847,99 @@ ngx_http_xngin_status_handler(ngx_http_request_t *r)
     ngx_http_xngin_group_stats_t *st;
     ngx_http_xngin_agent_t       *a;
     ngx_http_xngin_conn_t        *c;
-    ngx_http_xngin_cache_shctx_t *sh;
-    ngx_slab_pool_t              *shpool;
     ngx_buf_t                    *b;
-    ngx_chain_t                   out;
     ngx_int_t                     rc;
-    ngx_uint_t                    i, j, gi, ci;
+    ngx_uint_t                    i, j, ci;
     u_char                       *p;
-    size_t                        size;
-    ngx_uint_t                    nhit = 0, nmiss = 0, nent = 0;
     ngx_atomic_uint_t             tcap, tfile, tqueue, ttimeout;
     ngx_http_xngin_gauge_sum_t    gs;
+    ngx_http_xngin_cache_stats_t  cs;
 
-    if (!(r->method & (NGX_HTTP_GET | NGX_HTTP_HEAD))) {
-        return NGX_HTTP_NOT_ALLOWED;
-    }
+    static ngx_str_t  type = ngx_string("application/json");
 
-    /* consume any client body — an undrained request body on the
-       keep-alive conn is parsed as the next request (smuggling) */
-    rc = ngx_http_discard_request_body(r);
+    rc = ngx_http_xngin_status_prepare(r, &cs);
     if (rc != NGX_OK) {
         return rc;
     }
 
     mmcf = ngx_http_get_module_main_conf(r, ngx_http_xngin_module);
 
-    if (mmcf->cache_zone) {
-        sh = mmcf->cache_zone->data;
-        if (sh) {
-            shpool = (ngx_slab_pool_t *) mmcf->cache_zone->shm.addr;
-            ngx_shmtx_lock(&shpool->mutex);
-            nhit = sh->nhit;
-            nmiss = sh->nmiss;
-            nent = sh->nentries;
-            ngx_shmtx_unlock(&shpool->mutex);
-        }
-    }
-
-    size = ngx_http_xngin_status_bound(mmcf);
-
-    b = ngx_pcalloc(r->pool, sizeof(ngx_buf_t));
+    b = ngx_http_xngin_status_buf(r, ngx_http_xngin_status_bound(mmcf));
     if (b == NULL) {
         return NGX_HTTP_INTERNAL_SERVER_ERROR;
     }
 
-    b->start = ngx_pnalloc(r->pool, size);
-    if (b->start == NULL) {
-        return NGX_HTTP_INTERNAL_SERVER_ERROR;
-    }
-    b->pos = b->start;
-    b->end = b->start + size;
-    b->memory = 1;
-    b->last_buf = (r == r->main) ? 1 : 0;
-    b->last_in_chain = 1;
-
-    p = b->pos;
+    p = b->last;
     p = ngx_cpymem(p, "{\"worker\":", sizeof("{\"worker\":") - 1);
     p = ngx_sprintf(p, "%P", ngx_pid);
     p = ngx_cpymem(p, ",\"groups\":[", sizeof(",\"groups\":[") - 1);
 
-    gi = 0;
     if (mmcf->groups) {
         g = mmcf->groups->elts;
         for (i = 0; i < mmcf->groups->nelts; i++) {
-            if (gi++) {
+            if (i) {
                 *p++ = ',';
             }
+
+            p = ngx_cpymem(p, "{\"name\":", sizeof("{\"name\":") - 1);
+            p = ngx_http_xngin_json_str(p, &g[i].name);
+
             st = g[i].stats;
-            /* read once: tap_trunc is the sum of what is printed */
-            tcap = st->tap_trunc_cap.n;
-            tfile = st->tap_trunc_file.n;
-            tqueue = st->tap_trunc_queue.n;
-            ttimeout = st->tap_trunc_timeout.n;
-            p = ngx_sprintf(p, "{\"name\":\"%V\",\"shed\":%uA,"
-                               "\"held\":%uA,\"held_timeout\":%uA,"
-                               "\"tap_sent\":%uA,\"tap_trunc\":%uA,"
-                               "\"tap_trunc_cap\":%uA,"
-                               "\"tap_trunc_file\":%uA,"
-                               "\"tap_trunc_queue\":%uA,"
-                               "\"tap_trunc_timeout\":%uA,"
-                               "\"tap_dropped\":%uA,"
-                               "\"control_dropped\":%uA,"
-                               "\"agents\":[",
-                          &g[i].name, st->shed.n, st->held.n,
-                          st->held_timeout.n, st->tap_sent.n,
-                          tcap + tfile + tqueue + ttimeout,
-                          tcap, tfile, tqueue, ttimeout,
-                          st->tap_dropped.n, st->control_dropped.n);
+
+            if (st == g[i].stats_local) {
+                /* no room in the zone: no instance-wide counters */
+                p = ngx_cpymem(p, ",\"stats\":false",
+                               sizeof(",\"stats\":false") - 1);
+
+            } else {
+                /* read once: tap_trunc is the sum of what is printed */
+                tcap = st->tap_trunc_cap.n;
+                tfile = st->tap_trunc_file.n;
+                tqueue = st->tap_trunc_queue.n;
+                ttimeout = st->tap_trunc_timeout.n;
+                p = ngx_sprintf(p, ",\"shed\":%uA,"
+                                   "\"held\":%uA,\"held_timeout\":%uA,"
+                                   "\"tap_sent\":%uA,\"tap_trunc\":%uA,"
+                                   "\"tap_trunc_cap\":%uA,"
+                                   "\"tap_trunc_file\":%uA,"
+                                   "\"tap_trunc_queue\":%uA,"
+                                   "\"tap_trunc_timeout\":%uA,"
+                                   "\"tap_dropped\":%uA,"
+                                   "\"control_dropped\":%uA",
+                                st->shed.n, st->held.n,
+                                st->held_timeout.n, st->tap_sent.n,
+                                tcap + tfile + tqueue + ttimeout,
+                                tcap, tfile, tqueue, ttimeout,
+                                st->tap_dropped.n, st->control_dropped.n);
+            }
+
+            p = ngx_cpymem(p, ",\"agents\":[", sizeof(",\"agents\":[") - 1);
+
             a = g[i].agents.elts;
             for (j = 0; j < g[i].agents.nelts; j++) {
                 if (j) {
                     *p++ = ',';
                 }
-                ngx_http_xngin_gauge_sum(&a[j], &gs);
-                p = ngx_sprintf(p, "{\"addr\":\"%V\","
-                                   "\"conns_ready\":%uA,"
-                                   "\"conns_down\":%uA,"
-                                   "\"streams\":%uA,"
-                                   "\"queued_bytes\":%uA,"
-                                   "\"conns\":[",
-                                &a[j].url_text, gs.ready, gs.down,
-                                gs.streams, gs.queued);
+
+                p = ngx_cpymem(p, "{\"addr\":", sizeof("{\"addr\":") - 1);
+                p = ngx_http_xngin_json_str(p, &a[j].url_text);
+
+                if (a[j].gauges == NULL) {
+                    p = ngx_cpymem(p, ",\"stats\":false",
+                                   sizeof(",\"stats\":false") - 1);
+
+                } else {
+                    ngx_http_xngin_gauge_sum(&a[j], &gs);
+                    p = ngx_sprintf(p, ",\"conns_ready\":%uA,"
+                                       "\"conns_down\":%uA,"
+                                       "\"streams\":%uA,"
+                                       "\"queued_bytes\":%uA",
+                                    gs.ready, gs.down, gs.streams,
+                                    gs.queued);
+                }
+
+                p = ngx_cpymem(p, ",\"conns\":[", sizeof(",\"conns\":[") - 1);
+
                 for (c = a[j].conns, ci = 0; c; c = c->next, ci++) {
                     if (ci) {
                         *p++ = ',';
@@ -810,24 +964,371 @@ ngx_http_xngin_status_handler(ngx_http_request_t *r)
     p = ngx_sprintf(p, "],\"cache\":{\"enabled\":%s,\"hits\":%ui,"
                        "\"misses\":%ui,\"entries\":%ui}}",
                     mmcf->cache_zone ? "true" : "false",
-                    nhit, nmiss, nent);
+                    cs.nhit, cs.nmiss, cs.nent);
 
     b->last = p;
 
-    r->headers_out.status = NGX_HTTP_OK;
-    r->headers_out.content_length_n = b->last - b->pos;
-    ngx_str_set(&r->headers_out.content_type, "application/json");
-    r->headers_out.content_type_len = sizeof("application/json") - 1;
-    r->headers_out.content_type_lowcase = NULL;
+    return ngx_http_xngin_status_send(r, b, &type);
+}
 
-    rc = ngx_http_send_header(r);
 
-    if (rc == NGX_ERROR || rc > NGX_OK || r->header_only) {
+/* ---------- Prometheus text exposition format 0.0.4 ---------- */
+
+/* a family: HELP and TYPE once, then its samples.  label/value pairs
+   name the samples of a group family (an offset into the group stats)
+   or an agent family (an offset into ngx_http_xngin_gauge_sum_t) */
+typedef struct {
+    ngx_str_t                name;
+    ngx_str_t                help;
+    ngx_str_t                type;
+    ngx_str_t                label;      /* empty: one sample per group
+                                            or agent */
+    ngx_uint_t               nsamples;
+    struct {
+        ngx_str_t            value;
+        size_t               off;
+    }                        sample[4];
+} ngx_http_xngin_prom_family_t;
+
+
+#define XNGIN_PROM_STAT(f)  offsetof(ngx_http_xngin_group_stats_t, f)
+#define XNGIN_PROM_GAUGE(f) offsetof(ngx_http_xngin_gauge_sum_t, f)
+
+static ngx_http_xngin_prom_family_t  ngx_http_xngin_prom_groups[] = {
+
+    { ngx_string("xngin_shed_total"),
+      ngx_string("Async inspections not sent: the agent send queues "
+                 "were at their high-water mark."),
+      ngx_string("counter"), ngx_null_string, 1,
+      { { ngx_null_string, XNGIN_PROM_STAT(shed) } } },
+
+    { ngx_string("xngin_held_total"),
+      ngx_string("Requests held while no agent connection was ready."),
+      ngx_string("counter"), ngx_null_string, 1,
+      { { ngx_null_string, XNGIN_PROM_STAT(held) } } },
+
+    { ngx_string("xngin_held_timeout_total"),
+      ngx_string("Held requests whose xngin_timeout ran out while still "
+                 "held."),
+      ngx_string("counter"), ngx_null_string, 1,
+      { { ngx_null_string, XNGIN_PROM_STAT(held_timeout) } } },
+
+    { ngx_string("xngin_control_dropped_total"),
+      ngx_string("CONTROL ops from agents that took no effect: over "
+                 "control_rate, or no room in the ban store."),
+      ngx_string("counter"), ngx_null_string, 1,
+      { { ngx_null_string, XNGIN_PROM_STAT(control_dropped) } } },
+
+    { ngx_string("xngin_tap_total"),
+      ngx_string("Async response taps: sent (opened) or dropped (never "
+                 "opened)."),
+      ngx_string("counter"), ngx_string("result"), 2,
+      { { ngx_string("sent"), XNGIN_PROM_STAT(tap_sent) },
+        { ngx_string("dropped"), XNGIN_PROM_STAT(tap_dropped) } } },
+
+    { ngx_string("xngin_tap_truncated_total"),
+      ngx_string("Response taps that ended truncated, by reason: cap "
+                 "(xngin_res_body_max), file (a file-backed buffer), "
+                 "queue (no room in the send queue), timeout "
+                 "(xngin_tap_timeout)."),
+      ngx_string("counter"), ngx_string("reason"), 4,
+      { { ngx_string("cap"), XNGIN_PROM_STAT(tap_trunc_cap) },
+        { ngx_string("file"), XNGIN_PROM_STAT(tap_trunc_file) },
+        { ngx_string("queue"), XNGIN_PROM_STAT(tap_trunc_queue) },
+        { ngx_string("timeout"), XNGIN_PROM_STAT(tap_trunc_timeout) } } }
+};
+
+static ngx_http_xngin_prom_family_t  ngx_http_xngin_prom_agents[] = {
+
+    { ngx_string("xngin_agent_conns"),
+      ngx_string("Agent connections of all workers: ready (past "
+                 "AGENT_HELLO) or down (waiting to reconnect)."),
+      ngx_string("gauge"), ngx_string("state"), 2,
+      { { ngx_string("ready"), XNGIN_PROM_GAUGE(ready) },
+        { ngx_string("down"), XNGIN_PROM_GAUGE(down) } } },
+
+    { ngx_string("xngin_agent_streams"),
+      ngx_string("Open streams on the agent connections of all workers."),
+      ngx_string("gauge"), ngx_null_string, 1,
+      { { ngx_null_string, XNGIN_PROM_GAUGE(streams) } } },
+
+    { ngx_string("xngin_agent_queued_bytes"),
+      ngx_string("Bytes queued to the agent on the connections of all "
+                 "workers."),
+      ngx_string("gauge"), ngx_null_string, 1,
+      { { ngx_null_string, XNGIN_PROM_GAUGE(queued) } } }
+};
+
+static ngx_http_xngin_prom_family_t  ngx_http_xngin_prom_cache[] = {
+
+    { ngx_string("xngin_cache_hits_total"),
+      ngx_string("Verdict cache hits."),
+      ngx_string("counter"), ngx_null_string, 1,
+      { { ngx_null_string, offsetof(ngx_http_xngin_cache_stats_t, nhit) } } },
+
+    { ngx_string("xngin_cache_misses_total"),
+      ngx_string("Verdict cache misses."),
+      ngx_string("counter"), ngx_null_string, 1,
+      { { ngx_null_string, offsetof(ngx_http_xngin_cache_stats_t, nmiss) } } },
+
+    { ngx_string("xngin_cache_entries"),
+      ngx_string("Verdicts in the cache."),
+      ngx_string("gauge"), ngx_null_string, 1,
+      { { ngx_null_string, offsetof(ngx_http_xngin_cache_stats_t, nent) } } }
+};
+
+
+/* a label value: \ " and newline escaped; stops at last */
+static u_char *
+ngx_http_xngin_prom_label(u_char *p, u_char *last, ngx_str_t *v)
+{
+    u_char  *s, *end;
+
+    for (s = v->data, end = s + v->len; s < end && p + 2 <= last; s++) {
+        switch (*s) {
+        case '\\':
+        case '"':
+            *p++ = '\\';
+            *p++ = *s;
+            break;
+        case '\n':
+            *p++ = '\\';
+            *p++ = 'n';
+            break;
+        default:
+            *p++ = *s;
+        }
+    }
+
+    return p;
+}
+
+
+static u_char *
+ngx_http_xngin_prom_head(u_char *p, u_char *last,
+    ngx_http_xngin_prom_family_t *f)
+{
+    return ngx_slprintf(p, last, "# HELP %V %V\n# TYPE %V %V\n",
+                        &f->name, &f->help, &f->name, &f->type);
+}
+
+
+/* name{group="..."[,agent="..."][,label="value"]} n\n */
+static u_char *
+ngx_http_xngin_prom_sample(u_char *p, u_char *last,
+    ngx_http_xngin_prom_family_t *f, ngx_uint_t k, ngx_str_t *group,
+    ngx_str_t *agent, ngx_atomic_uint_t n)
+{
+    p = ngx_slprintf(p, last, "%V{group=\"", &f->name);
+    p = ngx_http_xngin_prom_label(p, last, group);
+
+    if (agent) {
+        p = ngx_slprintf(p, last, "\",agent=\"");
+        p = ngx_http_xngin_prom_label(p, last, agent);
+    }
+
+    if (f->label.len) {
+        p = ngx_slprintf(p, last, "\",%V=\"%V", &f->label,
+                         &f->sample[k].value);
+    }
+
+    return ngx_slprintf(p, last, "\"} %uA\n", n);
+}
+
+
+static size_t
+ngx_http_xngin_prom_heads(ngx_http_xngin_prom_family_t *f, ngx_uint_t n)
+{
+    size_t  size = 0;
+
+    while (n--) {
+        size += sizeof("# HELP  \n# TYPE  \n") - 1
+                + 2 * f->name.len + f->help.len + f->type.len;
+        f++;
+    }
+
+    return size;
+}
+
+
+/* the agent printed for its address: the first with a zone node, the
+   gauges of the group's other agents of that address added in (a
+   group may list an address twice; Prometheus needs one series) */
+static ngx_uint_t
+ngx_http_xngin_prom_agent_first(ngx_http_xngin_group_t *g, ngx_uint_t j)
+{
+    ngx_uint_t               k;
+    ngx_http_xngin_agent_t  *a;
+
+    a = g->agents.elts;
+
+    if (a[j].gauges == NULL) {
+        return 0;
+    }
+
+    for (k = 0; k < j; k++) {
+        if (a[k].gauges
+            && a[k].url_text.len == a[j].url_text.len
+            && ngx_memcmp(a[k].url_text.data, a[j].url_text.data,
+                          a[j].url_text.len) == 0)
+        {
+            return 0;
+        }
+    }
+
+    return 1;
+}
+
+
+ngx_int_t
+ngx_http_xngin_status_prom_handler(ngx_http_request_t *r)
+{
+    size_t                         size, line;
+    u_char                        *p, *last;
+    ngx_int_t                      rc;
+    ngx_buf_t                     *b;
+    ngx_uint_t                     i, j, k, f, s, nagents;
+    ngx_atomic_uint_t              n;
+    ngx_http_xngin_group_t        *g;
+    ngx_http_xngin_agent_t        *a;
+    ngx_http_xngin_main_conf_t    *mmcf;
+    ngx_http_xngin_gauge_sum_t    *sums, *gs, one;
+    ngx_http_xngin_cache_stats_t   cs;
+    ngx_http_xngin_prom_family_t  *fam;
+
+    static ngx_str_t  type =
+        ngx_string("text/plain; version=0.0.4; charset=utf-8");
+
+    rc = ngx_http_xngin_status_prepare(r, &cs);
+    if (rc != NGX_OK) {
         return rc;
     }
 
-    out.buf = b;
-    out.next = NULL;
+    mmcf = ngx_http_get_module_main_conf(r, ngx_http_xngin_module);
 
-    return ngx_http_output_filter(r, &out);
+    /* the bound: every HELP/TYPE pair, then per sample line the longest
+       fixed part, the label values escaped (at most twice their length)
+       and a number */
+    line = 96 + NGX_ATOMIC_T_LEN;
+    size = ngx_http_xngin_prom_heads(ngx_http_xngin_prom_cache, 3)
+           + 3 * line;
+
+    nagents = 0;
+    g = NULL;
+
+    if (mmcf->groups && mmcf->groups->nelts) {
+        size += ngx_http_xngin_prom_heads(ngx_http_xngin_prom_groups, 6)
+                + ngx_http_xngin_prom_heads(ngx_http_xngin_prom_agents, 3);
+
+        g = mmcf->groups->elts;
+        for (i = 0; i < mmcf->groups->nelts; i++) {
+            /* 10 group samples, 4 per agent */
+            size += 10 * (line + 2 * g[i].name.len);
+            a = g[i].agents.elts;
+            for (j = 0; j < g[i].agents.nelts; j++) {
+                size += 4 * (line + 2 * (g[i].name.len + a[j].url_text.len));
+            }
+            nagents += g[i].agents.nelts;
+        }
+    }
+
+    b = ngx_http_xngin_status_buf(r, size);
+    if (b == NULL) {
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
+
+    p = b->last;
+    last = b->end;
+
+    if (g) {
+        for (f = 0; f < 6; f++) {
+            fam = &ngx_http_xngin_prom_groups[f];
+            p = ngx_http_xngin_prom_head(p, last, fam);
+
+            for (i = 0; i < mmcf->groups->nelts; i++) {
+                if (g[i].stats == g[i].stats_local) {
+                    continue;
+                }
+
+                for (s = 0; s < fam->nsamples; s++) {
+                    n = ((ngx_http_xngin_stat_t *)
+                         ((u_char *) g[i].stats + fam->sample[s].off))->n;
+                    p = ngx_http_xngin_prom_sample(p, last, fam, s,
+                                                   &g[i].name, NULL, n);
+                }
+            }
+        }
+
+        /* the agents' gauges summed once over the slots, duplicate
+           addresses folded into the first */
+        sums = ngx_pcalloc(r->pool,
+                           nagents * sizeof(ngx_http_xngin_gauge_sum_t));
+        if (sums == NULL) {
+            return NGX_HTTP_INTERNAL_SERVER_ERROR;
+        }
+
+        gs = sums;
+        for (i = 0; i < mmcf->groups->nelts; i++) {
+            a = g[i].agents.elts;
+            for (j = 0; j < g[i].agents.nelts; j++, gs++) {
+                if (!ngx_http_xngin_prom_agent_first(&g[i], j)) {
+                    continue;
+                }
+
+                for (k = j; k < g[i].agents.nelts; k++) {
+                    if (a[k].gauges == NULL
+                        || a[k].url_text.len != a[j].url_text.len
+                        || ngx_memcmp(a[k].url_text.data,
+                                      a[j].url_text.data,
+                                      a[j].url_text.len) != 0)
+                    {
+                        continue;
+                    }
+
+                    ngx_http_xngin_gauge_sum(&a[k], &one);
+                    gs->ready += one.ready;
+                    gs->down += one.down;
+                    gs->streams += one.streams;
+                    gs->queued += one.queued;
+                }
+            }
+        }
+
+        for (f = 0; f < 3; f++) {
+            fam = &ngx_http_xngin_prom_agents[f];
+            p = ngx_http_xngin_prom_head(p, last, fam);
+
+            gs = sums;
+            for (i = 0; i < mmcf->groups->nelts; i++) {
+                a = g[i].agents.elts;
+                for (j = 0; j < g[i].agents.nelts; j++, gs++) {
+                    if (!ngx_http_xngin_prom_agent_first(&g[i], j)) {
+                        continue;
+                    }
+
+                    for (s = 0; s < fam->nsamples; s++) {
+                        n = *(ngx_atomic_uint_t *)
+                                ((u_char *) gs + fam->sample[s].off);
+                        p = ngx_http_xngin_prom_sample(p, last, fam, s,
+                                                       &g[i].name,
+                                                       &a[j].url_text, n);
+                    }
+                }
+            }
+        }
+    }
+
+    if (mmcf->cache_zone) {
+        for (f = 0; f < 3; f++) {
+            fam = &ngx_http_xngin_prom_cache[f];
+            p = ngx_http_xngin_prom_head(p, last, fam);
+            p = ngx_slprintf(p, last, "%V %ui\n", &fam->name,
+                             *(ngx_uint_t *) ((u_char *) &cs
+                                              + fam->sample[0].off));
+        }
+    }
+
+    b->last = p;
+
+    return ngx_http_xngin_status_send(r, b, &type);
 }

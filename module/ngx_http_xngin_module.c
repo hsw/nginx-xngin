@@ -299,7 +299,7 @@ static ngx_command_t ngx_http_xngin_commands[] = {
       NULL },
 
     { ngx_string("xngin_status"),
-      NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_NOARGS,
+      NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_NOARGS|NGX_CONF_TAKE1,
       ngx_http_xngin_status_loc,
       NGX_HTTP_LOC_CONF_OFFSET,
       0,
@@ -1577,14 +1577,30 @@ ngx_http_xngin_header_add(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 }
 
 
-/* xngin_status: stub_status-style content handler */
+/* xngin_status [json|prometheus]: stub_status-style content handler */
 static char *
 ngx_http_xngin_status_loc(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 {
+    ngx_str_t                *value;
     ngx_http_core_loc_conf_t *clcf;
 
     clcf = ngx_http_conf_get_module_loc_conf(cf, ngx_http_core_module);
     clcf->handler = ngx_http_xngin_status_handler;
+
+    if (cf->args->nelts == 1) {
+        return NGX_CONF_OK;
+    }
+
+    value = cf->args->elts;
+
+    if (ngx_strcmp(value[1].data, "prometheus") == 0) {
+        clcf->handler = ngx_http_xngin_status_prom_handler;
+
+    } else if (ngx_strcmp(value[1].data, "json") != 0) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "invalid parameter \"%V\"", &value[1]);
+        return NGX_CONF_ERROR;
+    }
 
     return NGX_CONF_OK;
 }

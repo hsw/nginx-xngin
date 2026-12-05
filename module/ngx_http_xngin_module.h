@@ -441,7 +441,11 @@ struct ngx_http_xngin_group_s {
                                              (0 = 4*max_frame*max_streams) */
     ngx_http_xngin_group_stats_t *stats; /* instance-wide counters in
                                              the xngin_stats zone, set at
-                                             zone init */
+                                             zone init; stats_local when
+                                             the zone had no room */
+    ngx_http_xngin_group_stats_t *stats_local; /* this process's own
+                                             counters: counted, never
+                                             reported */
     ngx_uint_t               control_rate;  /* CONTROL ops a conn applies
                                              per second; 0: no limit */
     time_t                   control_log; /* last control_dropped log */
@@ -980,6 +984,7 @@ ngx_int_t   ngx_http_xngin_cache_zone_init(ngx_shm_zone_t *shm_zone,
 /* ---------- status endpoint ---------- */
 
 ngx_int_t   ngx_http_xngin_status_handler(ngx_http_request_t *r);
+ngx_int_t   ngx_http_xngin_status_prom_handler(ngx_http_request_t *r);
 ngx_int_t   ngx_http_xngin_stats_zone_add(ngx_conf_t *cf,
                 ngx_http_xngin_main_conf_t *mmcf);
 void        ngx_http_xngin_gauges_claim(ngx_http_xngin_main_conf_t *mmcf,
