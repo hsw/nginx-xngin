@@ -252,6 +252,9 @@ ngx_http_xngin_ban_zone_init(ngx_shm_zone_t *shm_zone, void *data)
     }
 
     sh->tag = XNAP_BAN_TAG;
+
+    /* a full zone evicts and retries: no CRIT per failed alloc */
+    shpool->log_nomem = 0;
     ngx_xngin_ban_store_init(&sh->stores[0]);
     ngx_xngin_ban_store_init(&sh->stores[1]);
     shm_zone->data = sh;
