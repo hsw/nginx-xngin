@@ -11,7 +11,7 @@ static size_t
 ngx_http_xngin_status_bound(ngx_http_xngin_main_conf_t *mmcf)
 {
     ngx_uint_t               i, j;
-    ngx_http_xngin_group_t  *g;
+    ngx_http_xngin_group_t  *g, **gp;
     ngx_http_xngin_agent_t  *a;
     ngx_http_xngin_conn_t   *c;
     size_t                   n = 1024;
@@ -20,12 +20,13 @@ ngx_http_xngin_status_bound(ngx_http_xngin_main_conf_t *mmcf)
         return n;
     }
 
-    g = mmcf->groups->elts;
+    gp = mmcf->groups->elts;
     for (i = 0; i < mmcf->groups->nelts; i++) {
+        g = gp[i];
         /* 7 counters, each a key of at most 16 chars + a number */
-        n += g[i].name.len + 64 + 7 * (16 + NGX_INT_T_LEN);
-        a = g[i].agents.elts;
-        for (j = 0; j < g[i].agents.nelts; j++) {
+        n += g->name.len + 64 + 7 * (16 + NGX_INT_T_LEN);
+        a = g->agents.elts;
+        for (j = 0; j < g->agents.nelts; j++) {
             n += a[j].url_text.len + 96;
             for (c = a[j].conns; c; c = c->next) {
                 n += 192;
@@ -41,7 +42,7 @@ ngx_int_t
 ngx_http_xngin_status_handler(ngx_http_request_t *r)
 {
     ngx_http_xngin_main_conf_t   *mmcf;
-    ngx_http_xngin_group_t       *g;
+    ngx_http_xngin_group_t       *g, **gp;
     ngx_http_xngin_agent_t       *a;
     ngx_http_xngin_conn_t        *c;
     ngx_http_xngin_cache_shctx_t *sh;
@@ -103,8 +104,9 @@ ngx_http_xngin_status_handler(ngx_http_request_t *r)
 
     gi = 0;
     if (mmcf->groups) {
-        g = mmcf->groups->elts;
+        gp = mmcf->groups->elts;
         for (i = 0; i < mmcf->groups->nelts; i++) {
+            g = gp[i];
             if (gi++) {
                 *p++ = ',';
             }
@@ -114,12 +116,12 @@ ngx_http_xngin_status_handler(ngx_http_request_t *r)
                                "\"tap_dropped\":%ui,"
                                "\"control_dropped\":%ui,"
                                "\"agents\":[",
-                          &g[i].name, g[i].shed, g[i].held,
-                          g[i].held_timeout, g[i].tap_sent,
-                          g[i].tap_trunc, g[i].tap_dropped,
-                          g[i].control_dropped);
-            a = g[i].agents.elts;
-            for (j = 0; j < g[i].agents.nelts; j++) {
+                          &g->name, g->shed, g->held,
+                          g->held_timeout, g->tap_sent,
+                          g->tap_trunc, g->tap_dropped,
+                          g->control_dropped);
+            a = g->agents.elts;
+            for (j = 0; j < g->agents.nelts; j++) {
                 if (j) {
                     *p++ = ',';
                 }

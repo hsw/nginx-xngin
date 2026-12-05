@@ -604,7 +604,8 @@ struct ngx_http_xngin_ctx_s {
 };
 
 typedef struct {
-    ngx_array_t              *groups;     /* ngx_http_xngin_group_t */
+    ngx_array_t              *groups;     /* ngx_http_xngin_group_t *: a
+                                             group never moves once parsed */
     ngx_shm_zone_t           *cache_zone;
     ngx_shm_zone_t           *ban_zone;
     /* $request_id: a tap keeps it once generated */
