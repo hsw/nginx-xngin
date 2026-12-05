@@ -1020,9 +1020,7 @@ ngx_http_xngin_resp_sliced(ngx_http_request_t *r)
 
 /* 1 = hold for inspection, 0 = pass through, -1 = declared length is
    over res_body_max under xngin_res_oversize=fail, -2 = RESP agents
-   exist but none can serve (both run the fail policy), -3 = declared
-   length over res_body_max under xngin_res_oversize=pass (passed
-   through uninspected) */
+   exist but none can serve (both run the fail policy) */
 static ngx_int_t
 ngx_http_xngin_resp_eligible(ngx_http_request_t *r,
     ngx_http_xngin_ctx_t *ctx, ngx_http_xngin_loc_conf_t *lcf)
@@ -1106,7 +1104,13 @@ ngx_http_xngin_resp_eligible(ngx_http_request_t *r,
        inspected in full — xngin_res_oversize picks pass-through vs
        the fail policy */
     if (r->headers_out.content_length_n > (off_t) lcf->res_body_max) {
-        return (lcf->res_oversize == XNAP_RESOVER_FAIL) ? -1 : -3;
+        if (lcf->res_oversize == XNAP_RESOVER_FAIL) {
+            return -1;
+        }
+
+        /* passed through uninspected: not stored */
+        ngx_http_xngin_resp_nostore(r);
+        return 0;
     }
 
     return 1;
@@ -1173,14 +1177,14 @@ ngx_http_xngin_header_filter(ngx_http_request_t *r)
         return ngx_http_xngin_next_header(r);
     }
 
+    if (lcf->response == XNAP_RESP_ON && ctx->res_body_set) {
+        /* the request verdict replaced the body: the upstream body is
+           neither held nor inspected, keep it out of the cache */
+        ngx_http_xngin_resp_nostore(r);
+    }
+
     rc = (lcf->response == XNAP_RESP_ON)
          ? ngx_http_xngin_resp_eligible(r, ctx, lcf) : 0;
-
-    if (rc == -3) {
-        /* over the cap, passed through uninspected: not stored */
-        ngx_http_xngin_resp_nostore(r);
-        rc = 0;
-    }
 
     if (rc < 0) {
         /* never inspectable — rc -1: declared Content-Length over
@@ -1510,8 +1514,8 @@ ngx_http_xngin_tap_start(ngx_http_request_t *r,
         return ctx;
     }
 
-    /* a body served from the cache file (HIT, STALE) was tapped when it
-       was fetched, unless that tap failed or the entry was filled where
+    /* a body served from the cache file (HIT, STALE, UPDATING,
+       REVALIDATED) was tapped when it was fetched, unless that tap failed or the entry was filled where
        nothing taps it; it is tapped again only when asked */
     if (!lcf->response_cached && ngx_http_xngin_resp_cache_body(r)) {
         return ctx;
@@ -2145,6 +2149,11 @@ ngx_http_xngin_resp_nostore(ngx_http_request_t *r)
                    "xngin: held response not stored");
 
     u->cacheable = 0;
+
+    /* a proxy_cache_bypass fill (ngx_http_file_cache_create) leaves
+       c->temp_file unset, and ngx_http_file_cache_free deletes the
+       persistent temp file only when it is set */
+    r->cache->temp_file = 1;
 #endif
 }
 
@@ -2861,7 +2870,9 @@ ngx_http_xngin_resp_timeout(ngx_event_t *ev)
     if (rctx->body_stream) {
         /* response still downloading — the verdict wait hasn't really
            started; defer to last_buf in resp_collect.  That runs after
-           the cache commit: keep the body out of the cache now */
+           the cache commit: keep the body out of the cache now.  Not
+           reached today (a streamed body arms this timer at its LAST
+           frame); kept for safety */
         ngx_http_xngin_resp_nostore(rctx->r);
         if (rctx->conn) {
             ngx_http_xngin_conn_t *conn = rctx->conn;
@@ -3147,7 +3158,10 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
     {
         ctx->res_body_set = 1;
         ngx_http_xngin_resp_entity_scrub(r, ctx);
-        /* denied or replaced: the upstream body is not stored */
+        /* denied or replaced: the upstream body is not stored.  An
+           early verdict also aborts the upstream, whose finalize frees
+           the entry; this call is what deletes the temp file of a
+           proxy_cache_bypass fill */
         ngx_http_xngin_resp_nostore(r);
     }
 
