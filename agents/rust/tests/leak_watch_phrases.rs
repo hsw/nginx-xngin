@@ -9,6 +9,7 @@ mod phrases;
 
 use common::{chunk_cycle, lcg};
 use phrases::{load, ListOpts, Matcher, RE_WINDOW, RE_WINDOW_MAX};
+use regex::bytes::RegexSet;
 
 /// No suffix of one phrase is a prefix of another (ASCII case folded):
 /// a chunked scan reports the same phrase as a whole-buffer one.
@@ -106,8 +107,9 @@ fn naive_first(pats: &[String], hay: &[u8], icase: bool) -> Option<usize> {
 #[test]
 fn pm_first_is_leftmost_first_for_small_and_large_lists() {
     let small = "ab.err\nb.err\nerr\nAx\n".to_string();
+    // small: the packed searcher; large and huge (past 64 phrases): the
+    // automaton, huge also past 128, where its own prefilter changes
     let large: String = (0..80).map(|i| format!("k{i}.err\n")).collect::<String>() + "b.err\nab\n";
-    // past 128 phrases, where the automaton's packed prefilter gives up
     let huge: String = (0..200).map(|i| format!("k{i}.err\n")).collect::<String>() + "b.err\nab\n";
     let mut x: u64 = 3;
     for icase in [false, true] {
@@ -127,6 +129,36 @@ fn pm_first_is_leftmost_first_for_small_and_large_lists() {
                 }
             }
         }
+    }
+}
+
+/// 2 to 64 phrases of at most 64 bytes go to the packed (SIMD) searcher,
+/// several times faster than the automaton on text full of the
+/// phrases' letters. One phrase, more than 64, or a longer phrase stay
+/// on the automaton: the packed searcher compares each candidate whole,
+/// so a body of near matches costs it more per byte. The CI runs on
+/// x86-64, which has the SSSE3 the packed searcher needs.
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn pm_packed_searcher_takes_short_lists_of_short_phrases() {
+    if !std::arch::is_x86_feature_detected!("ssse3") {
+        return;
+    }
+    let list = |n: usize| {
+        (0..n)
+            .map(|i| format!("shop{i}.example\n"))
+            .collect::<String>()
+    };
+    let long = |len: usize| format!("shop.example\n{}\n", "q".repeat(len));
+    for icase in [false, true] {
+        let packed = |text: &str| Matcher::pm(text, icase).unwrap().is_packed();
+        assert!(!packed(&list(1)));
+        assert!(packed(&list(2)));
+        assert!(packed(&list(64)));
+        assert!(!packed(&list(65)));
+        assert!(packed(&long(64)));
+        assert!(!packed(&long(65)));
+        assert!(!packed(&"q".repeat(64)));
     }
 }
 
@@ -465,12 +497,127 @@ fn re_piece_end_is_the_end_of_the_text() {
     assert_eq!(m.first(b"xx END of it"), None);
 }
 
+/// The regex scan with the whole window, as it was before short
+/// windows: each piece searched with `window` bytes and one character
+/// of context in front of it, by `matches_at` alone. The reference for
+/// [`re_bounded_list_keeps_less_and_finds_the_same`].
+fn full_window_scan(set: &RegexSet, window: usize, data: &[u8], sizes: &[usize]) -> Option<usize> {
+    let (mut win, mut ctx) = (Vec::new(), 0);
+    for piece in chunk_cycle(data, sizes) {
+        win.extend_from_slice(piece);
+        if let Some(i) = set.matches_at(&win, ctx).iter().next() {
+            return Some(i);
+        }
+        if win.len() > window {
+            let start = win.len() - window;
+            ctx = 1;
+            while ctx < 4.min(start) && win[start - ctx] & 0xc0 == 0x80 {
+                ctx += 1;
+            }
+            win.drain(..start - ctx);
+        }
+    }
+    None
+}
+
+/// A list whose every line has a longest match keeps only that plus 4
+/// bytes between pieces, not the whole `--re-window`, and finds what
+/// the whole window finds ([`full_window_scan`]).
+/// `list`'s lines in one set, as `Matcher::re` builds it.
+fn re_set(list: &str, icase: bool) -> RegexSet {
+    let pats: Vec<&str> = list.lines().collect();
+    regex::bytes::RegexSetBuilder::new(&pats)
+        .case_insensitive(icase)
+        .build()
+        .unwrap()
+}
+
+#[test]
+fn re_bounded_list_keeps_less_and_finds_the_same() {
+    let bold_a = "\u{1d400}".as_bytes(); // 𝐀, a 4-byte word character
+    let lists = [
+        "ORA-\\d{5}\nfatal error\n",
+        "(?:^|[^a-z0-9-])shop\\.example(?:[^a-z0-9-]|$)\n",
+        // assertions that look past the match's end
+        "ab\\B\n\\bcd\\b\n(?m)^ef$\n",
+        "é{2}x\n\\bkey=\\w{1,3}\\b\n",
+    ];
+    // ab\B: 𝐀 cut after its third byte. At the end of the first piece
+    // the \B fails (no word character follows yet); with the fourth
+    // byte it holds, and the match lies wholly before the new piece.
+    let cut = [b"xxab".as_slice(), &bold_a[..3]].concat();
+    let body = [cut.as_slice(), &bold_a[3..], b" z"].concat();
+    let m = Matcher::re("ab\\B\n", false, RE_WINDOW).unwrap();
+    let sizes = [cut.len(), 8];
+    assert_eq!(
+        full_window_scan(&re_set("ab\\B", false), RE_WINDOW, &body, &sizes),
+        Some(0)
+    );
+    assert_eq!(scan_chunks(&m, &body, &sizes), Some(0));
+
+    let tokens: &[&[u8]] = &[
+        b"ORA-",
+        b"12345",
+        b"1",
+        b"fatal",
+        b" error",
+        b"FATAL",
+        b"shop.example",
+        b"-",
+        b" ",
+        b"\n",
+        b"ab",
+        b"Ab",
+        b"cd",
+        b"ef",
+        "é".as_bytes(),
+        b"\xc3",
+        b"\xa9",
+        b"x",
+        b"key=",
+        b"zz",
+        bold_a,
+        &bold_a[..3],
+        &bold_a[3..],
+        &bold_a[..1],
+        &bold_a[1..],
+    ];
+    let mut x: u64 = 5;
+    let mut hits = 0;
+    for icase in [false, true] {
+        for list in lists {
+            let m = Matcher::re(list, icase, RE_WINDOW).unwrap();
+            assert!(m.kept() < 64, "{list}: keeps {}", m.kept());
+            let set = re_set(list, icase);
+            for round in 0..300 {
+                let mut body = Vec::new();
+                for _ in 0..(5 + round % 60) {
+                    body.extend_from_slice(tokens[(lcg(&mut x) >> 33) as usize % tokens.len()]);
+                }
+                for sizes in [&[1usize][..], &[2, 3], &[5, 1, 11], &[7]] {
+                    let want = full_window_scan(&set, RE_WINDOW, &body, sizes);
+                    hits += want.is_some() as usize;
+                    assert_eq!(
+                        scan_chunks(&m, &body, sizes),
+                        want,
+                        "{list} icase {icase} {sizes:?}: {:?}",
+                        String::from_utf8_lossy(&body)
+                    );
+                }
+            }
+        }
+    }
+    assert!(hits > 1000, "{hits} hits");
+}
+
 #[test]
 fn re_scan_reserves_no_more_than_the_decoded_cap() {
     // a 1 MiB window under a 64 KiB --max-decoded: the first piece
     // reserves room for the whole cap, not for the window, and the
-    // rest of the budget, fed in small pieces, never grows the buffer
-    let m = Matcher::re("secret\n", false, RE_WINDOW_MAX).unwrap();
+    // rest of the budget, fed in small pieces, never grows the buffer.
+    // The line has no longest match, so the scan keeps the window.
+    let m = Matcher::re("secret[a-z]*\n", false, RE_WINDOW_MAX).unwrap();
+    assert_eq!(m.kept(), RE_WINDOW_MAX);
     let (max, piece) = (64 << 10, [b'x'; 100]);
     let mut s = m.stream_capped(max);
     assert_eq!(s.feed(&m, &piece), None);

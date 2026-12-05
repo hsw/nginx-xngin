@@ -36,7 +36,7 @@ cargo run --release --example leak_watch -- \
 | `--re-file FILE` | — | a list of regexes |
 | `--pm-icase` | off | phrases match in any ASCII case |
 | `--re-icase` | off | every regex is case-insensitive unless it says `(?-i)` |
-| `--re-window N` | 4096 | bytes before a new piece of body that a regex match may start in; at most 1048576 (1 MiB) |
+| `--re-window N` | 4096 | bytes before a new piece of body that a regex match may start in (fewer when every line has a longest match); at most 1048576 (1 MiB) |
 | `--events PATH\|-` | `-` | event log, appended to (created with mode 0640, less the umask); `-` is stdout |
 | `--max-decoded N` | 262144 | decoded bytes scanned per response |
 | `--stats-interval S` | 60 | seconds between stats lines on stderr; `0`: none |
@@ -67,10 +67,17 @@ Traceback (most recent call last)
 -----BEGIN RSA PRIVATE KEY-----
 ```
 
-- `--pm-file`: literal phrases in one Aho-Corasick automaton, like
-  ModSecurity's `@pmFromFile`. Matching is exact case by default.
-  `--pm-icase` makes the whole list case-insensitive for ASCII letters
-  only, so `Échec` does not match `échec`.
+- `--pm-file`: literal phrases, like ModSecurity's `@pmFromFile`,
+  searched with [`aho-corasick`](https://docs.rs/aho-corasick): its
+  packed SIMD searcher for a list of 2 to 64 phrases of at most 64
+  bytes each (fewer phrases when one is a single byte; on CPUs that
+  have the instructions it needs), else an automaton. On text that
+  keeps meeting the phrases' letters, such as HTML for a list of domain
+  names, the automaton costs several times more per byte; on a body
+  made of near matches of one phrase (its first bytes over and over),
+  the packed searcher does. Matching is exact
+  case by default. `--pm-icase` makes the whole list case-insensitive
+  for ASCII letters only, so `Échec` does not match `échec`.
 - `--re-file`: Rust [`regex`](https://docs.rs/regex) syntax, all lines
   in one `RegexSet`, like `@rx`, searched over the body bytes as they
   are. Flags go inline per line: `(?i)` (Unicode case folding), `(?s)`,
@@ -99,10 +106,18 @@ raise `--re-window`. `$`, `\z`, `\b` and `\B` treat the end of a piece
 as the end of the text, so `ORA-\d{3}\b` can fire on `ORA-123` when
 `45` follows in the next piece.
 
+When every line has a longest match (no `*`, `+` or open `{n,}`), the
+scan keeps only that many bytes plus 4 in front of a new piece, if that
+is less than `--re-window`, and finds the same matches as with the
+whole window.
+
 Regexes cost more than phrases, in two ways:
 
-- Each piece is searched again with the whole window in front of it,
-  however small the piece: many small BODY frames multiply the work.
+- Each piece is searched again with the window in front of it,
+  however small the piece: with a line that has no longest match
+  (`.*`, `\w+`), many small BODY frames (an upstream read through 4k
+  proxy buffers) multiply the work. Lines of bounded length keep the
+  window short, so the piece size hardly matters.
 - `\b` is Unicode-aware by default. On a body with non-ASCII text it
   makes the regex engine fall back from its fast DFA to a much slower
   one, many times slower per window, and this runs on the conn's read

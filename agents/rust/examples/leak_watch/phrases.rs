@@ -13,7 +13,7 @@
 //! what it was fed, so a phrase split across pieces is still found; a
 //! regex match only when it fits the `--re-window` (see [`Scan::feed`]).
 
-use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
+use aho_corasick::{packed, AhoCorasick, AhoCorasickBuilder, MatchKind};
 use regex::bytes::{RegexBuilder, RegexSet, RegexSetBuilder};
 
 /// Default `--re-window`: bytes before a new piece that a regex match
@@ -41,13 +41,30 @@ impl Default for ListOpts {
     }
 }
 
+/// Longest phrase, in bytes, of a list the packed searcher takes.
+const PACKED_MAX_PHRASE: usize = 64;
+
+/// The phrase search, leftmost-first over the same keys either way.
+#[derive(Clone)]
+enum PmSearch {
+    /// aho-corasick's packed (SIMD) searcher: 2 to 64 phrases (fewer
+    /// when one is a single byte), none longer than [`PACKED_MAX_PHRASE`],
+    /// where the CPU has the instructions it needs. Several times faster
+    /// than the automaton on text full of the phrases' first bytes, as
+    /// HTML is for a list of domain names; several times slower on a
+    /// body made of near matches of one phrase.
+    Packed(packed::Searcher),
+    /// the automaton, for any list
+    Ac(AhoCorasick),
+}
+
 #[derive(Clone)]
 enum Engine {
     Pm {
-        ac: AhoCorasick,
-        /// phrases and windows are ASCII-lowercased, and the automaton
-        /// is case-sensitive: its own case-insensitive mode would give up
-        /// its fastest (packed SIMD) prefilter
+        search: PmSearch,
+        /// phrases and windows are ASCII-lowercased, and the search is
+        /// case-sensitive: the packed searcher has no case-insensitive
+        /// mode, and the automaton's would be slower
         icase: bool,
         max_len: usize,
     },
@@ -85,13 +102,36 @@ impl Matcher {
         } else {
             pats.clone()
         };
-        let ac = AhoCorasickBuilder::new()
-            .match_kind(MatchKind::LeftmostFirst)
-            .build(&keys)
-            .map_err(|e| e.to_string())?;
         let max_len = keys.iter().map(String::len).max().expect("a phrase");
+        // the packed searcher compares each candidate (a position where
+        // a phrase's first bytes occur) whole: on a body dense with near
+        // matches its cost per byte grows with the phrase's length. One
+        // phrase stays on the automaton (a linear memmem), and so does a
+        // list with a phrase past PACKED_MAX_PHRASE.
+        let packed = if keys.len() > 1 && max_len <= PACKED_MAX_PHRASE {
+            packed::Config::new()
+                .match_kind(packed::MatchKind::LeftmostFirst)
+                .builder()
+                .extend(&keys)
+                .build()
+        } else {
+            None
+        };
+        let search = match packed {
+            Some(p) => PmSearch::Packed(p),
+            None => PmSearch::Ac(
+                AhoCorasickBuilder::new()
+                    .match_kind(MatchKind::LeftmostFirst)
+                    .build(&keys)
+                    .map_err(|e| e.to_string())?,
+            ),
+        };
         Ok(Matcher {
-            engine: Engine::Pm { ac, icase, max_len },
+            engine: Engine::Pm {
+                search,
+                icase,
+                max_len,
+            },
             pats,
         })
     }
@@ -115,6 +155,10 @@ impl Matcher {
             .case_insensitive(icase)
             .build()
             .map_err(|e| e.to_string())?;
+        let window = match longest_match(&pats, icase) {
+            Some(n) => window.min(n.saturating_add(CTX_MAX)),
+            None => window,
+        };
         Ok(Matcher {
             engine: Engine::Re { set, window },
             pats,
@@ -134,8 +178,32 @@ impl Matcher {
         &self.pats
     }
 
+    /// A phrase list searched by the packed searcher, for tests.
+    #[doc(hidden)]
+    #[allow(dead_code)]
+    pub fn is_packed(&self) -> bool {
+        matches!(
+            self.engine,
+            Engine::Pm {
+                search: PmSearch::Packed(_),
+                ..
+            }
+        )
+    }
+
+    /// Bytes a [`Scan`] keeps between pieces, for tests.
+    #[doc(hidden)]
+    #[allow(dead_code)]
+    pub fn kept(&self) -> usize {
+        self.keep()
+    }
+
     /// Bytes a [`Scan`] keeps between pieces: the longest phrase minus
-    /// one, or the regex window.
+    /// one; for regexes the window, or less when every line has a
+    /// longest match: that plus [`CTX_MAX`] (a match that ends up to
+    /// one character before the piece's end looked ahead past it, so it
+    /// is searched again with the new piece). Either way a scan finds
+    /// what one with the whole window would.
     fn keep(&self) -> usize {
         match self.engine {
             Engine::Pm { max_len, .. } => max_len - 1,
@@ -147,8 +215,23 @@ impl Matcher {
     /// `--pm-icase`); `win[..from]` is look-behind context for regexes.
     fn find(&self, win: &[u8], from: usize) -> Option<usize> {
         match &self.engine {
-            Engine::Pm { ac, .. } => ac.find(&win[from..]).map(|m| m.pattern().as_usize()),
-            Engine::Re { set, .. } => set.matches_at(win, from).iter().next(),
+            Engine::Pm { search, .. } => match search {
+                PmSearch::Packed(p) => p.find(&win[from..]),
+                PmSearch::Ac(ac) => ac.find(&win[from..]),
+            }
+            .map(|m| m.pattern().as_usize()),
+            // is_match_at stops at the first match and skips the
+            // all-patterns search, which most windows (no hit) never need;
+            // with one line, its yes is the answer
+            Engine::Re { set, .. } => {
+                if !set.is_match_at(win, from) {
+                    None
+                } else if set.len() == 1 {
+                    Some(0)
+                } else {
+                    set.matches_at(win, from).iter().next()
+                }
+            }
         }
     }
 
@@ -196,6 +279,23 @@ pub struct Scan {
 
 /// Most bytes of look-behind context: one UTF-8 character.
 const CTX_MAX: usize = 4;
+
+/// The longest match, in bytes, any of `pats` can make, if each has
+/// one (no `*`, `+` or open `{n,}`). Parsed as `RegexSet` parses them
+/// for bytes; a pattern this cannot parse counts as unbounded.
+fn longest_match(pats: &[String], icase: bool) -> Option<usize> {
+    let mut longest = 0;
+    for p in pats {
+        let hir = regex_syntax::ParserBuilder::new()
+            .case_insensitive(icase)
+            .utf8(false)
+            .build()
+            .parse(p)
+            .ok()?;
+        longest = longest.max(hir.properties().maximum_len()?);
+    }
+    Some(longest)
+}
 
 impl Scan {
     /// Search the next piece together with the tail of what came
