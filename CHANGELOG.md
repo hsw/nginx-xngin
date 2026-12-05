@@ -33,6 +33,17 @@
   compiles
 
 ### Added
+- `xngin_response_cached on|off` (http, server, location; default
+  `off`): with `proxy_cache` (and the other `*_cache` directives), an
+  async tap copies a response when it is fetched and skips a body
+  served from the cache (HIT, STALE, UPDATING, REVALIDATED); `on` taps
+  those too. Hold inspects every hit regardless. Responses stored
+  without a complete inspection (a tap that did not finish, a `Range`
+  window, a background cache update, a `HEAD` converted to `GET`, a
+  `304` answered while the `200` is stored, other locations on the same
+  zone) are listed in config-reference *Invariant exceptions*; when
+  enabling inspection on a cached location, change `proxy_cache_key` or
+  purge the zone
 - `xngin_tap_timeout <time>` (server, location; 1ms–10m, default 10s):
   how long an async response tap may stay open before it ends
   `LAST|TRUNCATED` (was a fixed 10 s)
@@ -88,8 +99,11 @@
   goes to the client unchanged; the upstream request is unchanged too
   (`Range` forwarded). No verdict is awaited; a tap is skipped when no
   agent conn has room, cut at 10 s or at the conn's send-queue mark
-  (half of it on a group that also inspects requests), and ends where
-  file-backed body bytes start (`sendfile on`). Works without
+  (half of it on a group that also inspects requests). With
+  `sendfile on` a tapped upstream body (a cacheable response, a cache
+  hit, a spilled body) is read into memory and still sent with
+  sendfile; a tapped static file ends the copy where its file-backed
+  bytes start. Works without
   `xngin_enable`; stops with `xngin_response off`. SPEC §4.5.1,
   config-reference "Async response tap"
 - `xngin_response_types mime ...` (http, server, location; default
@@ -194,6 +208,15 @@
   SECURITY.md, CONTRIBUTING.md, CI workflow, issue/PR templates
 
 ### Changed
+- `xngin_response on` keeps a response out of `proxy_cache` (and the
+  other `*_cache` directives) when the module passes it uninspected or
+  answers in its place before nginx stores it: a body over
+  `xngin_res_body_max` under `xngin_res_oversize pass`, the
+  `xngin_fail` policy at header time, a deny, redirect or replacement
+  verdict while the body still downloads, the agent conn lost or
+  `xngin_timeout` mid-download. nginx deletes the cache temp file and
+  releases the entry. A verdict on the complete body, deny included,
+  comes after the body was stored; hold hits inspect it again
 - Default `max_streams` 4096 (was 256); `max_streams` and `server
   max_streams=` accept 1–65536 (was 1–512). Each agent conn's stream
   table is sized from its `max_streams` (a power of two ≥ 2 ×
@@ -305,6 +328,12 @@
   instead of only under eviction pressure
 
 ### Fixed
+- `xngin_response on` took a cache hit or stale answer longer than one
+  output buffer for an upstream that died mid-body: the `xngin_fail`
+  policy answered it (503 under `fail close`, an allowed hit
+  included), and the bytes that tripped the check followed that answer
+  on the wire. A cached body is now held like a fetched one, and no
+  body byte follows a fail answer
 - A request body replaced by the agent (`req-body`) could not be resent
   when nginx retried the request on the next upstream server
   (`proxy_next_upstream`, or a stale keepalive upstream conn): the

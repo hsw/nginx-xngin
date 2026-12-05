@@ -379,6 +379,17 @@ subrequests) passes to the client unseen, and the agent sees the pre-SSI
 template. Whether subrequests are inspected at the *request* (access)
 phase is governed by `xngin_internal` (default on).
 
+With a response cache (`proxy_cache` and the like) a response is
+inspected when it is fetched. Hold inspects every cached body it
+serves again; a tap skips one (HIT, STALE, UPDATING, REVALIDATED)
+unless `xngin_response_cached on`. Cache fills whose body never passes
+nginx's output filters are not inspected at all: the background cache
+update subrequest, a HEAD nginx converts to GET, and a conditional
+request answered 304 while the upstream 200 is stored. Hold keeps a
+response out of the cache when it answers in its place or passes it
+uninspected before the body has been stored; a tap never changes what
+is stored (config-reference, *Responses and `proxy_cache`*).
+
 BODY frames carry the body as it enters the xngin filter, undecoded: what
 the upstream, `gzip_static` or the content handler produced, before
 nginx's later output filters (`add_header`/`expires`, `gunzip`,
@@ -468,8 +479,9 @@ The engine sends the NOTIFY with `ASYNC` (+`HAS_BODY` unless the response
 declares an empty body) once the response headers have passed nginx's
 header filters, then copies the first `xngin_res_body_max` body bytes as
 BODY frames, packed up to the frame size, while the response streams to
-the client. Nothing waits for the agent: the client response and the
-upstream request are those of `xngin_response off` — the client's
+the client. Nothing waits for the agent: the client response, the
+upstream request and what nginx caches are those of `xngin_response
+off` — the client's
 `Range` is forwarded, and an upstream `206` is tapped as that window.
 
 The stream ends with:
@@ -481,7 +493,9 @@ The stream ends with:
   (default 10s) after the NOTIFY (a slow upstream or client paces it;
   the last BODY carries `LAST|TRUNCATED`, possibly empty, and the client
   response goes on unchanged), the next body bytes are file-backed
-  (sendfile; the engine reads no file for a tap), or the next frame
+  and not an upstream response (a static file with sendfile: the engine
+  reads no file; for an upstream response, a cache file or a spilled
+  temp file, it has nginx read the body into memory), or the next frame
   would take the conn's send queue to its `send_queue` mark (half of it
   when the group also serves request inspection or hold).
 - `ABORT`: the request ended before the copy did (client gone, upstream

@@ -82,7 +82,9 @@ or a FoxIO nginx patch (JA4T).
   anything reaches the client. `xngin_response async` copies the first
   `xngin_res_body_max` bytes to the agent instead, without holding the
   response or changing anything the client gets (best effort: shed when
-  the agent has no room). BODY frames carry the body undecoded — the
+  the agent has no room). With `proxy_cache`, a tap copies a response
+  when it is fetched and skips cache hits unless `xngin_response_cached
+  on`; hold inspects hits too. BODY frames carry the body undecoded — the
   upstream's encoding, before nginx's own `gzip`/`sub_filter`/SSI; SDK
   helpers decode gzip/deflate/br/zstd with a bounded output size, and
   agents own the undecodable policy. Oversize and uninspectable shapes

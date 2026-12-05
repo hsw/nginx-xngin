@@ -328,6 +328,7 @@ verdict is optional and only stops the copy.
 http {
     xngin_agent_group waf     { server unix:/run/xngin/waf.sock; }
     xngin_agent_group monitor { server unix:/run/xngin/monitor.sock; }
+    proxy_cache_path /var/cache/nginx/api keys_zone=api:10m;
 
     server {
         location / {
@@ -336,6 +337,15 @@ http {
             xngin_response_group monitor;       # taps on their own conns
             xngin_response_types text/html text/plain application/json;
             xngin_res_body_max 256k;            # bytes copied per response
+            proxy_pass http://backend;
+        }
+
+        location /api/ {
+            xngin_response async;               # tap without request inspection
+            xngin_response_group monitor;
+            proxy_cache api;                    # misses tapped as fetched,
+            # xngin_response_cached on;         # hits too with this line
+            proxy_cache_key $scheme$host$request_uri:v2;  # see the rollout note
             proxy_pass http://backend;
         }
 
@@ -368,6 +378,19 @@ Notes:
   first), but an agent that reads its conn in order sees request frames
   behind the tap bytes it has already received.
 - `xngin_enable off` does not stop a tap; `xngin_response off` does.
+- With `sendfile on`, a tapped proxied body (a cacheable miss, a hit
+  under `xngin_response_cached on`, a body spilled to a temp file) is
+  read into memory once more and still sent with sendfile; a static file
+  is not read, so `/files/` sets `sendfile off`.
+- With `proxy_cache`, a response is tapped when it is fetched; hits are
+  not tapped unless `xngin_response_cached on`. A tap that did not
+  finish (timeout, send-queue mark, no room) leaves its response cached
+  uninspected, as do a background cache update, a `HEAD` nginx converts
+  to `GET` and a `304` nginx answers while storing the `200`
+  (config-reference, *Invariant exceptions*).
+- Rollout: entries cached before the location was tapped are served as
+  hits and never tapped. Change `proxy_cache_key` (the `:v2` suffix
+  above) or purge the zone when enabling the tap on a cached location.
 
 ## 11. Data-leak monitoring (leak_watch example)
 
