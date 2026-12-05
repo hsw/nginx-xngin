@@ -287,6 +287,19 @@ class Agent:
         except FileNotFoundError:
             return {}
 
+    def fresh_stats(self, timeout=5.0):
+        """a snapshot the stub took after this call began, so it holds
+        everything the stub had handled by then (e.g. the NOTIFY of a
+        request whose response the caller already has). Waits for two
+        more writes: the next one may have been taken before the call.
+        Raises when the stub writes none within `timeout`."""
+        seq0 = self.stats().get("seq", 0)
+        st = poll(self.stats, lambda s: s.get("seq", 0) >= seq0 + 2,
+                  timeout)
+        assert st.get("seq", 0) >= seq0 + 2, \
+            f"agent{self.idx}: no fresh stats within {timeout} s"
+        return st
+
     def kill(self):
         if self.proc:
             self.proc.kill()

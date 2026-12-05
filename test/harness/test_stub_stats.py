@@ -103,3 +103,55 @@ def test_agent_stats_empty_before_first_write(tmp_path, agents):
     st = a.stats()
     assert isinstance(st, dict) and st["seq"] >= 1, st
     assert st["verdicts"] == 0, st
+
+
+# a stub whose stats carry the time of their capture (within ~5 ms)
+_CLOCK_AGENT = '''
+import asyncio, sys, time
+sys.path.insert(0, HARNESS)
+import stub_agent as sa
+
+_writer = sa.stats_writer
+
+
+async def writer(path):
+    async def tick():
+        while True:
+            sa.stats.now = time.time()
+            await asyncio.sleep(0.005)
+    asyncio.ensure_future(tick())
+    await _writer(path)
+
+sa.stats_writer = writer
+asyncio.run(sa.main())
+'''
+
+
+def _clock_agent(tmp_path, agents):
+    script = tmp_path / "clock_agent.py"
+    script.write_text(f"HARNESS = {stacklib.HARNESS!r}\n" + _CLOCK_AGENT)
+    a = stacklib.Agent(str(tmp_path), 0, ALLOW)
+    a.cmd = [sys.executable, str(script), "--listen", "{listen}",
+             "--rules", a.rules_file, "--stats", a.stats_file]
+    agents.append(a)
+    a.start(str(tmp_path))
+    return a
+
+
+def test_fresh_stats_postdates_the_call(tmp_path, agents):
+    a = _clock_agent(tmp_path, agents)
+    for _ in range(20):
+        t0 = time.time()
+        st = a.fresh_stats()
+        assert st["now"] >= t0 - 0.006, (st["now"], t0)
+        assert time.time() - t0 < 0.5
+
+
+def test_fresh_stats_raises_without_new_writes(tmp_path, agents):
+    a = _clock_agent(tmp_path, agents)
+    assert a.fresh_stats()["seq"] >= 1
+    a.kill()
+    t0 = time.monotonic()
+    with pytest.raises(AssertionError, match="no fresh stats"):
+        a.fresh_stats(timeout=0.3)
+    assert time.monotonic() - t0 < 1.0
