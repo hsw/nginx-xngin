@@ -138,6 +138,13 @@ fn conformance() {
                     );
                 }
             }
+            "malformed-frame" => {
+                let mut buf = wire.clone();
+                let frames = feed(&mut buf).unwrap();
+                assert_eq!(frames.len(), 1, "{name}");
+                assert_eq!(frames[0].typ, v["ftype"].as_u64().unwrap() as u8, "{name}");
+                assert!(frames[0].kvs().is_err(), "{name}: payload accepted");
+            }
             _ => panic!("unknown kind {kind}"),
         }
     }

@@ -8,6 +8,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Request is one NOTIFY stream delivered to a Handler.
@@ -210,13 +211,33 @@ type Server struct {
 	conns   map[*writeQueue]struct{}
 }
 
-// Serve accepts XNAP connections on l until it is closed.
+// acceptPause is how long Serve waits after a temporary accept error.
+// Out of descriptors (EMFILE, ENFILE), every accept fails until
+// something is freed, so retrying at once would spin.
+const acceptPause = 100 * time.Millisecond
+
+// Serve accepts XNAP connections on l until it is closed, and returns
+// the error that ended it. A temporary accept error (one whose
+// Temporary method says so, as EMFILE and ENFILE do) does not end it:
+// the first of a run is logged, and Serve waits 100 ms before the next
+// accept, as net/http does. Any other error is returned.
 func (s *Server) Serve(l net.Listener) error {
+	failing := false
 	for {
 		c, err := l.Accept()
 		if err != nil {
-			return err
+			var t interface{ Temporary() bool }
+			if errors.Is(err, net.ErrClosed) || !errors.As(err, &t) || !t.Temporary() {
+				return err
+			}
+			if !failing && s.Logger != nil {
+				s.Logger.Printf("xngin: accept: %v; retrying every %v", err, acceptPause)
+			}
+			failing = true
+			time.Sleep(acceptPause)
+			continue
 		}
+		failing = false
 		go s.serveConn(c)
 	}
 }
@@ -506,7 +527,16 @@ func (s *Server) serveConn(c net.Conn) {
 				mu.Unlock()
 
 			case FrameNotify:
-				msg, fields, hdrs, trunc := parseNotify(fr.payload)
+				msg, fields, hdrs, trunc, err := parseNotify(fr.payload)
+				if err != nil {
+					// malformed: no stream, no callback, no verdict;
+					// its BODY frames find no stream and are dropped
+					if s.Logger != nil {
+						s.Logger.Printf("xngin: NOTIFY sid %d: %v",
+							fr.sid, err)
+					}
+					continue
+				}
 				ctx, cancel := context.WithCancel(connCtx)
 				st := &streamState{
 					req: &Request{
@@ -687,19 +717,25 @@ func (s *Server) sendVerdict(wq *writeQueue, sid uint64, v *Verdict) {
 	wq.enqueue(buf)
 }
 
+// parseNotify decodes a NOTIFY payload. A malformed one (a KVL nested
+// past MaxKVLDepth included) is an error, not the fields read so far.
 func parseNotify(payload []byte) (string, map[string]Value,
-	map[string][]string, bool) {
+	map[string][]string, bool, error) {
 	d := &decoder{buf: payload}
-	msg := ""
-	if b, err := d.lenBytes(); err == nil {
-		msg = string(b)
+	b, err := d.lenBytes()
+	if err != nil {
+		return "", nil, nil, false, err
 	}
+	msg := string(b)
 	fields := make(map[string]Value, 16)
 	hdrs := make(map[string][]string, 8)
 	trunc := false
 	for {
 		name, v, err := d.kv()
-		if err != nil || name == "" {
+		if err != nil {
+			return "", nil, nil, false, err
+		}
+		if name == "" {
 			break
 		}
 		if name == "headers" {
@@ -720,5 +756,5 @@ func parseNotify(payload []byte) (string, map[string]Value,
 		}
 		fields[name] = v
 	}
-	return msg, fields, hdrs, trunc
+	return msg, fields, hdrs, trunc, nil
 }

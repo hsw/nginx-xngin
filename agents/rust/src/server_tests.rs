@@ -782,6 +782,46 @@ async fn non_utf8_header_and_name_reach_sinks() {
 }
 
 #[tokio::test]
+async fn tap_nested_past_the_cap_reaches_no_sink() {
+    // a tap NOTIFY with a KVL 33 levels deep: the owned decoder refuses
+    // it and drops the stream, so the view must not offer it to
+    // body_sink either; the conn stays up and a 32-level tap reaches
+    // the sink
+    let log: Log = Default::default();
+    let seen: SinkSeen = Default::default();
+    let mut c = spawn_conn(RawSinker {
+        log: log.clone(),
+        seen: seen.clone(),
+    });
+    handshake(&mut c).await;
+    let deep = |levels| {
+        notify_payload(
+            "http-response",
+            &[
+                ("uri", Value::Str("/".into())),
+                ("deep", crate::proto_tests::nested_kvl(levels)),
+            ],
+        )
+    };
+    send(&mut c, &Frame::new(FT_NOTIFY, TAP, 1, 0, deep(MAX_KVL_DEPTH + 1))).await;
+    send(&mut c, &body(1, FL_BODY_LAST, 0, b"ab")).await;
+    let fs = settle(&mut c).await;
+    assert_eq!(verdict_sids(&fs), Vec::<u64>::new());
+    assert!(seen.lock().unwrap().is_none(), "offered to body_sink");
+    assert!(log.lock().unwrap().is_empty());
+
+    send(&mut c, &Frame::new(FT_NOTIFY, TAP, 3, 0, deep(MAX_KVL_DEPTH))).await;
+    send(&mut c, &body(3, FL_BODY_LAST, 0, b"cd")).await;
+    let fs = settle(&mut c).await;
+    assert_eq!(verdict_sids(&fs), Vec::<u64>::new(), "went to handle");
+    assert!(seen.lock().unwrap().is_some(), "no body_sink");
+    assert_eq!(
+        *log.lock().unwrap(),
+        [Ev::Chunk(b"cd".to_vec()), Ev::Finish(false), Ev::Drop]
+    );
+}
+
+#[tokio::test]
 async fn sink_burst_keeps_frame_order() {
     // a burst of interleaved tap frames in large reads: every chunk
     // reaches its sink in wire order, and both sinks finish
@@ -2127,6 +2167,113 @@ async fn conn_close_ends_streams_awaiting_last() {
         .unwrap();
     assert_eq!(n, 0, "unexpected frames after close");
     assert!(!handled.load(Ordering::SeqCst), "handle ran without LAST");
+}
+
+/// An accept error does not end the listener. `EMFILE` (no descriptor
+/// for the next conn) is counted and waited out; an aborted conn is
+/// skipped. The conn accepted after them gets its handshake.
+#[tokio::test]
+async fn accept_errors_do_not_end_the_listener() {
+    use std::collections::VecDeque;
+    use std::io::{Error, ErrorKind};
+
+    let srv = server_with(
+        Gated {
+            gate: Arc::new(Notify::new()),
+        },
+        256,
+        None,
+    );
+    let (stats, cfg) = (srv.stats(), srv.conn_cfg());
+    let (mut client, server) = tokio::io::duplex(64 * 1024);
+    let emfile = || Error::from_raw_os_error(24); // EMFILE on Linux and BSDs
+    let mut script: VecDeque<std::io::Result<Box<dyn Io>>> = VecDeque::from([
+        Err(emfile()),
+        Err(emfile()),
+        Err(Error::from(ErrorKind::ConnectionAborted)),
+        Ok(Box::new(server) as Box<dyn Io>),
+    ]);
+    let accept = move || {
+        let next = script.pop_front();
+        async move {
+            match next {
+                Some(r) => r,
+                None => std::future::pending().await,
+            }
+        }
+    };
+
+    let t0 = std::time::Instant::now();
+    let task = tokio::spawn(accept_loop(accept, Arc::new(srv.handler), cfg));
+    tokio::time::timeout(Duration::from_secs(5), handshake(&mut client))
+        .await
+        .expect("the conn after the accept errors is served");
+    assert!(t0.elapsed() >= 2 * ACCEPT_PAUSE, "{:?}", t0.elapsed());
+    assert_eq!(stats.accept_errors(), 2);
+    assert!(!task.is_finished());
+    task.abort();
+}
+
+/// The pause after an accept error needs no timer: a runtime built
+/// with `enable_io()` alone goes through it and serves the next conn.
+#[test]
+fn accept_pause_runs_without_a_timer() {
+    use std::collections::VecDeque;
+    use std::io::Error;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()
+        .unwrap();
+    let (done, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        rt.block_on(async {
+            let srv = server_with(
+                Gated {
+                    gate: Arc::new(Notify::new()),
+                },
+                256,
+                None,
+            );
+            let (stats, cfg) = (srv.stats(), srv.conn_cfg());
+            let (mut client, server) = tokio::io::duplex(64 * 1024);
+            let mut script: VecDeque<std::io::Result<Box<dyn Io>>> = VecDeque::from([
+                Err(Error::from_raw_os_error(24)), // EMFILE
+                Ok(Box::new(server) as Box<dyn Io>),
+            ]);
+            let accept = move || {
+                let next = script.pop_front();
+                async move {
+                    match next {
+                        Some(r) => r,
+                        None => std::future::pending().await,
+                    }
+                }
+            };
+            tokio::spawn(accept_loop(accept, Arc::new(srv.handler), cfg));
+            // handshake() and read_through() time out with tokio::time
+            let mut hello = Vec::new();
+            enc_kv(&mut hello, "version", &Value::Uint(VERSION as u64));
+            send(&mut client, &Frame::new(FT_ENGINE_HELLO, 0, 0, 0, hello)).await;
+            let mut buf = Vec::new();
+            loop {
+                assert!(client.read_buf(&mut buf).await.unwrap() > 0, "conn closed");
+                if feed(&mut buf)
+                    .unwrap()
+                    .iter()
+                    .any(|f| f.typ == FT_AGENT_HELLO)
+                {
+                    break;
+                }
+            }
+            done.send(stats.accept_errors()).unwrap();
+        });
+    });
+    // no timer in that runtime: the deadline is kept out here
+    let errors = wait
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the conn after the accept error is served");
+    assert_eq!(errors, 1);
 }
 
 /// A fresh, empty directory for one test's unix socket path.

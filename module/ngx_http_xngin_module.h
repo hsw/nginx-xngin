@@ -65,6 +65,9 @@
 #define XNAP_CAP_PUSH   0x10
 
 #define XNAP_DEFAULT_MAX_FRAME  16384
+/* deepest KVL nesting in an agent frame (SPEC §3.2); a payload's KVL
+   value is level 1 */
+#define XNAP_MAX_KVL_DEPTH      32
 /* smallest max-frame-size an AGENT_HELLO may set: a NOTIFY with no
  * request headers is ~240 bytes, so this leaves room for a few */
 #define XNAP_MIN_MAX_FRAME      1024
@@ -202,6 +205,7 @@ ngx_int_t  ngx_xnap_rbuf_val(ngx_xnap_rbuf_t *rb, ngx_xnap_val_t *v);
 ngx_int_t  ngx_xnap_rbuf_kv(ngx_xnap_rbuf_t *rb, ngx_str_t *name,
             ngx_xnap_val_t *v);
 ngx_int_t  ngx_xnap_rbuf_strlist_next(ngx_xnap_rbuf_t *rb, ngx_str_t *s);
+ngx_int_t  ngx_xnap_kvl_depth_check(u_char *payload, size_t len);
 
 size_t     ngx_xnap_varint_len(uint64_t v);
 
