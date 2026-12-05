@@ -1243,6 +1243,12 @@ ngx_http_xngin_header_filter(ngx_http_request_t *r)
            response — plant the ctx here rather than skipping the hold
            entirely */
         ctx = ngx_http_xngin_ctx_new(r);
+        if (ctx == NULL && lcf->fail == XNAP_FAIL_CLOSE) {
+            /* no memory for the ctx: the response can be neither held
+               nor failed, so fail close ends the request with an error
+               rather than release it uninspected; fail open releases */
+            return NGX_ERROR;
+        }
     }
 
     if (ctx == NULL) {
@@ -1277,6 +1283,16 @@ ngx_http_xngin_header_filter(ngx_http_request_t *r)
 
         rctx = ngx_http_xngin_resp_ctx_new(r, ctx);
         if (rctx == NULL) {
+            /* no memory for the fail policy's own answer: fail open
+               releases as it would; fail close must not, so the
+               request ends with an error instead */
+            ctx->error.data = (u_char *) err;
+            ctx->error.len = ngx_strlen(err);
+
+            if (lcf->fail == XNAP_FAIL_CLOSE) {
+                return NGX_ERROR;
+            }
+
             ngx_http_xngin_res_hdr_apply(r, ctx);
             return ngx_http_xngin_next_header(r);
         }
@@ -1297,23 +1313,29 @@ ngx_http_xngin_header_filter(ngx_http_request_t *r)
          * still downloading.  The held copy is kept for release/deny.
          */
         rctx = ngx_http_xngin_resp_ctx_new(r, ctx);
-        if (rctx != NULL) {
-            /* stream body frames only when a body is coming:
-               CL > 0 or unknown (chunked); CL == 0 means none */
-            rctx->body_stream = (r->headers_out.content_length_n != 0
-                                 && !r->main->filter_finalize);
-            if (ngx_http_xngin_resp_dispatch(rctx) != NGX_OK) {
-                /* NOTIFY couldn't be sent — the response is
-                   uninspectable; run the fail policy rather than
-                   releasing the bytes blind */
-                return ngx_http_xngin_resp_fail_header(rctx, "down");
-            }
-        }
-
         if (rctx == NULL) {
-            /* no agent stream: don't hold at all */
+            /* no memory for the agent stream: fail open releases
+               without a hold; fail close must not, so the request
+               ends with an error instead */
+            ngx_str_set(&ctx->error, "error");
+
+            if (lcf->fail == XNAP_FAIL_CLOSE) {
+                return NGX_ERROR;
+            }
+
             ngx_http_xngin_res_hdr_apply(r, ctx);
             return ngx_http_xngin_next_header(r);
+        }
+
+        /* stream body frames only when a body is coming:
+           CL > 0 or unknown (chunked); CL == 0 means none */
+        rctx->body_stream = (r->headers_out.content_length_n != 0
+                             && !r->main->filter_finalize);
+        if (ngx_http_xngin_resp_dispatch(rctx) != NGX_OK) {
+            /* NOTIFY couldn't be sent — the response is
+               uninspectable; run the fail policy rather than
+               releasing the bytes blind */
+            return ngx_http_xngin_resp_fail_header(rctx, "down");
         }
 
         if (r->main->filter_finalize) {

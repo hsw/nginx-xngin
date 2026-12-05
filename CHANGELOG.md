@@ -416,6 +416,10 @@
   internal redirect compacted the header list a mirror subrequest
   started earlier still shares: the mirror lost a header and sent
   another twice. The request now strips its own copy of the list
+- With no memory for the response's inspection state, a response
+  `xngin_response on` would hold or answer with the fail policy went
+  out uninspected even under `xngin_fail close`. The request now ends
+  with an error there; `fail open` still releases it
 - JA4H: the cookie field count had no cap. A Cookie of `;` is one
   field per byte, each one pushed into a doubling array and sorted, so
   any client could buy a large sort and pool allocation per request.
