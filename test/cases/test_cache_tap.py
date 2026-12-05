@@ -76,6 +76,9 @@ RULES = {"default": {"action": "allow"},
                         "verdict": {"action": "allow",
                                     "res_body": "REPLACED"},
                         "behavior": {"early": True}},
+                       {"match": {"uri_contains": "/e204"},
+                        "verdict": {"action": "allow", "status": 204},
+                        "behavior": {"early": True}},
                        {"match": {"uri_contains": "/estream"},
                         "verdict": {"action": "allow", "body_stream": 1},
                         "behavior": {"early": True,
@@ -1179,7 +1182,8 @@ def test_hold_fail_open_agent_down_not_stored(cached, proto):
 
 
 EARLY = {"early": (403, None), "eredir": (302, None),
-         "ebody": (200, b"REPLACED"), "estream": (200, b"STREAMED")}
+         "ebody": (200, b"REPLACED"), "estream": (200, b"STREAMED"),
+         "e204": (204, b"")}
 
 
 @pytest.mark.parametrize("verdict", list(EARLY))
@@ -1743,16 +1747,16 @@ def _wait_files(d, want, timeout=3):
     assert _cache_files(d) == want, (d, _cache_files(d))
 
 
-@pytest.mark.parametrize("how", ["early", "lost"])
+@pytest.mark.parametrize("how", ["early", "e204", "lost"])
 @pytest.mark.parametrize("zone", ["cm", "cn"])
 def test_hold_bypass_not_stored_no_temp_left(cached, tmp_path, zone, how):
     """proxy_cache_bypass over a stored entry: the held fill is not
-    stored (early DENY, agent lost mid-download), the stored entry stays,
-    and the fill's cache temp file is deleted, in the cache directory
-    (use_temp_path=off) and in proxy_temp_path alike"""
+    stored (early DENY or 204, agent lost mid-download), the stored entry
+    stays, and the fill's cache temp file is deleted, in the cache
+    directory (use_temp_path=off) and in proxy_temp_path alike"""
     loc, obs = ("/h/", "/o/") if zone == "cm" else ("/hn/", "/on/")
     cdir = tmp_path / ("cache" if zone == "cm" else "cache2")
-    key = "early" if how == "early" else "l"
+    key = "l" if how == "lost" else how
     body = _body_of(262144)
     gate = threading.Event()
     be, s = cached("h1", {f"{loc}{key}": _gated(_body_of(262144, b"NEW"),
@@ -1764,12 +1768,12 @@ def test_hold_bypass_not_stored_no_temp_left(cached, tmp_path, zone, how):
     assert len(stored) == 1 and len(stored[0]) == 32, stored
 
     path = f"{loc}{key}?k={key}&b=1"
-    if how == "early":
+    if how != "lost":
         try:
             st, hd, got, tail, _ = _get(s, "h1", path, gate.set)
         finally:
             gate.set()
-        assert st == 403, (st, hd)
+        assert st == (403 if how == "early" else 204), (st, hd)
     else:
         st, hd, got, tail, _ = _lose_agent_mid_download(s, "h1", path, gate,
                                                         f"{loc}{key}")

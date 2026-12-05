@@ -1037,9 +1037,13 @@ ngx_http_xngin_resp_finish(ngx_http_xngin_ctx_t *ctx)
            as resp_abort_ev does for the filter-context fail policy.
            The cleanup finalizes with NGX_DONE, which drops upstream's
            own count ref and clears u->cleanup; the hold ref backs the
-           finalize below, or a spare taken here when it is gone.  An
-           aborted upstream is never stored: the cache update runs only
-           at the upstream's own end */
+           finalize below, or a spare taken here when it is gone.  The
+           aborted fill is not stored (the cache update runs only at the
+           upstream's own end); nostore also has the cleanup delete a
+           proxy_cache_bypass fill's temp file, which a header-only
+           answer has not marked yet */
+        ngx_http_xngin_resp_nostore(r);
+
         if (!ctx->resp_counted) {
             r->main->count++;
         }

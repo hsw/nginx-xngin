@@ -312,8 +312,10 @@ below.
   `xngin_fail` policy at header time (either fail mode: no agent can
   serve, the NOTIFY cannot be sent, or a declared length over the cap
   under `xngin_res_oversize fail`), a deny, redirect or replacement
-  verdict that comes while the body is still downloading, the agent
-  conn lost mid-download, and a request verdict that replaces the body
+  verdict that comes while the body is still downloading (also an
+  allow whose 204 or 304 status ends the response at its headers: the
+  module then stops the upstream), the agent conn lost
+  mid-download, and a request verdict that replaces the body
   (`res-body`). nginx then deletes the cache temp file (of a
   `proxy_cache_bypass` fill too) and releases the entry, so a
   `proxy_cache_lock` waiter fetches it itself.
