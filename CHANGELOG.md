@@ -298,6 +298,11 @@
   instead of only under eviction pressure
 
 ### Fixed
+- `xngin_mode async`: the agent's verdict was dropped and its stream
+  slot stayed taken until the request ended, so under load async
+  steps were shed. The verdict now fills the log variables and frees
+  the slot; an agent that does not answer gets an ABORT at
+  `xngin_timeout`
 - A `Range` request on a response held by `xngin_response on` gets
   `200` and the full body. A response nginx ranges itself (static
   file, `proxy_force_ranges on`, cache) went out as a `206` header

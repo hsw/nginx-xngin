@@ -2930,8 +2930,10 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
     }
 
     /* the response outcome IS the request's xngin action — a resp deny
-       must log act=deny, not the request verdict's allow */
+       must log act=deny, not the request verdict's allow.  A late async
+       request verdict leaves these log fields alone from now on */
     ctx->action = action;
+    ctx->resp_logged = 1;
 
     /* a module-generated body (deny, res-body, streamed replacement)
        voids the upstream's representation headers — scrub them before
