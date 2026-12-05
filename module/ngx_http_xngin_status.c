@@ -10,6 +10,11 @@
  */
 
 
+#define XNGIN_NELTS(a)  (sizeof(a) / sizeof((a)[0]))
+#define XNGIN_NSTATS                                                          \
+    (sizeof(ngx_http_xngin_group_stats_t) / sizeof(ngx_http_xngin_stat_t))
+
+
 /* ---------- xngin_stats zone ---------- */
 
 /*
@@ -27,19 +32,27 @@
  * and address: NGX_MAX_PROCESSES gauge slots, one per worker process
  * (see ngx_http_xngin_gauge_t).  Old workers still draining keep their
  * slots in a node the new config shares, so the gauges count their
- * conns until they exit.  An agent node is freed for room only when no
- * live process holds a slot in it: unlike a counter, a slot is written
- * with plain stores.
+ * conns until they exit.
+ *
+ * A node is freed for room only when neither the new config nor the
+ * running one (the config a reload replaces: its workers may not have
+ * claimed their slots yet, and a respawned worker gets it) uses it, and
+ * no live process holds a slot in it: a slot is written with plain
+ * stores, and the slots of live workers are what keeps a group node
+ * from being freed while they still count into it.  So a worker that
+ * got no slot in any agent of a group does not count into the group's
+ * node either (ngx_http_xngin_gauges_claim).  A process is told apart
+ * by its pid only: a slot left by a crashed worker whose pid a new
+ * worker got again is taken over by that worker, and until then it
+ * counts as live.
  *
  * A reload never fails for room.  When old workers still hold the nodes
  * a reload would need the room of (renames or reorders while they drain
  * long requests), what does not fit is left out with a warning: such an
- * agent has no gauges, such a group counts into process-local counters
- * that are never reported (xngin_status marks both "stats":false).  A
- * group also goes without its node when none of its agents got one:
- * the agent slots of live workers are what keeps a group node from being
- * freed while they still count into it.  The next reload with room
- * brings them back.
+ * agent has no gauges, such a group counts into a process-local block
+ * that is never reported (xngin_status marks both "stats":false).  A
+ * group also goes without its node when none of its agents got one.
+ * The next reload with room brings them back.
  */
 
 typedef struct {
@@ -69,6 +82,16 @@ typedef struct {
 } ngx_http_xngin_stats_sh_t;
 
 
+/* the counters of a group without a zone node: counted, never
+   reported */
+static ngx_http_xngin_group_stats_t  ngx_http_xngin_stats_void;
+
+
+/* a gauge slot being reset: the pid of the process resetting it, with
+   this bit (above any pid) set */
+#define XNAP_GAUGE_BUSY  ((ngx_atomic_uint_t) NGX_MAX_INT32_VALUE + 1)
+
+
 static ngx_int_t ngx_http_xngin_stats_zone_init(ngx_shm_zone_t *zone,
     void *data);
 
@@ -92,6 +115,8 @@ ngx_http_xngin_agent_node_size(ngx_http_xngin_agent_t *a)
 static ngx_uint_t
 ngx_http_xngin_pid_alive(ngx_atomic_uint_t pid)
 {
+    pid &= ~XNAP_GAUGE_BUSY;
+
     if (pid == 0 || pid > (ngx_atomic_uint_t) NGX_MAX_INT32_VALUE) {
         return 0;
     }
@@ -111,6 +136,7 @@ ngx_http_xngin_stats_zone_add(ngx_conf_t *cf,
     static ngx_str_t         name = ngx_string("xngin_stats");
     size_t                   size;
     ngx_uint_t               i, j;
+    ngx_shm_zone_t          *zone;
     ngx_http_xngin_group_t  *g;
     ngx_http_xngin_agent_t  *a;
 
@@ -123,12 +149,6 @@ ngx_http_xngin_stats_zone_add(ngx_conf_t *cf,
     size = 0;
     g = mmcf->groups->elts;
     for (i = 0; i < mmcf->groups->nelts; i++) {
-        g[i].stats_local = ngx_pcalloc(cf->pool,
-                                       sizeof(ngx_http_xngin_group_stats_t));
-        if (g[i].stats_local == NULL) {
-            return NGX_ERROR;
-        }
-
         size += 3 * ngx_align(ngx_http_xngin_stats_node_size(&g[i].name),
                               ngx_pagesize);
         a = g[i].agents.elts;
@@ -144,14 +164,15 @@ ngx_http_xngin_stats_zone_add(ngx_conf_t *cf,
                       ngx_pagesize)
             + 8 * ngx_pagesize;
 
-    mmcf->stats_zone = ngx_shared_memory_add(cf, &name, size,
-                                             &ngx_http_xngin_module);
-    if (mmcf->stats_zone == NULL) {
+    zone = ngx_shared_memory_add(cf, &name, size, &ngx_http_xngin_module);
+    if (zone == NULL) {
         return NGX_ERROR;
     }
 
-    mmcf->stats_zone->init = ngx_http_xngin_stats_zone_init;
-    mmcf->stats_zone->data = mmcf;
+    /* the conf, also once initialized: the next reload's init gets it
+       as the running config */
+    zone->init = ngx_http_xngin_stats_zone_init;
+    zone->data = mmcf;
 
     return NGX_OK;
 }
@@ -240,7 +261,7 @@ ngx_http_xngin_stats_old(ngx_shm_zone_t *zone)
             && ngx_strncmp(oz[i].shm.name.data, zone->shm.name.data,
                            zone->shm.name.len) == 0)
         {
-            return oz[i].data;
+            return ((ngx_slab_pool_t *) oz[i].shm.addr)->data;
         }
     }
 }
@@ -264,7 +285,8 @@ ngx_http_xngin_agent_node_live(ngx_http_xngin_agent_node_t *anode)
 
 /* a live process may still write into the node of group `name`: it
    holds a slot in one of that group's agent nodes (a group always has
-   agents, and every worker claims a slot in each of its agents) */
+   agents, and a worker counts into a group node only while it holds a
+   slot in one of them) */
 static ngx_uint_t
 ngx_http_xngin_stats_node_live(ngx_http_xngin_stats_sh_t *sh,
     ngx_http_xngin_stats_node_t *node)
@@ -289,21 +311,49 @@ ngx_http_xngin_stats_node_live(ngx_http_xngin_stats_sh_t *sh,
 }
 
 
-/* free the nodes neither this config nor a live process (old workers
-   still draining) uses: what is still written to must not be handed
-   out again, a slab page could come back as another node's header */
+/* the config points a group's counters or an agent's slots at `p` */
+static ngx_uint_t
+ngx_http_xngin_stats_conf_uses(ngx_http_xngin_main_conf_t *conf, void *p)
+{
+    ngx_uint_t               i, j;
+    ngx_http_xngin_group_t  *g;
+    ngx_http_xngin_agent_t  *a;
+
+    if (conf == NULL || conf->groups == NULL) {
+        return 0;
+    }
+
+    g = conf->groups->elts;
+
+    for (i = 0; i < conf->groups->nelts; i++) {
+        if ((void *) g[i].stats == p) {
+            return 1;
+        }
+
+        a = g[i].agents.elts;
+        for (j = 0; j < g[i].agents.nelts; j++) {
+            if ((void *) a[j].gauges == p) {
+                return 1;
+            }
+        }
+    }
+
+    return 0;
+}
+
+
+/* free the nodes neither this config, nor the running one (omcf), nor
+   a live process (old workers still draining) uses: what is still
+   written to must not be handed out again, a slab page could come back
+   as another node's header */
 static void
 ngx_http_xngin_stats_drop_unused(ngx_slab_pool_t *shpool,
-    ngx_http_xngin_stats_sh_t *sh, ngx_http_xngin_main_conf_t *mmcf)
+    ngx_http_xngin_stats_sh_t *sh, ngx_http_xngin_main_conf_t *mmcf,
+    ngx_http_xngin_main_conf_t *omcf)
 {
-    ngx_uint_t                    i, j;
     ngx_queue_t                  *q, *next;
-    ngx_http_xngin_group_t       *g;
-    ngx_http_xngin_agent_t       *a;
     ngx_http_xngin_stats_node_t  *node;
     ngx_http_xngin_agent_node_t  *anode;
-
-    g = mmcf->groups->elts;
 
     for (q = ngx_queue_head(&sh->nodes);
          q != ngx_queue_sentinel(&sh->nodes);
@@ -312,18 +362,15 @@ ngx_http_xngin_stats_drop_unused(ngx_slab_pool_t *shpool,
         next = ngx_queue_next(q);
         node = ngx_queue_data(q, ngx_http_xngin_stats_node_t, queue);
 
-        for (i = 0; i < mmcf->groups->nelts; i++) {
-            if (g[i].stats == &node->st) {
-                break;
-            }
+        if (ngx_http_xngin_stats_conf_uses(mmcf, &node->st)
+            || ngx_http_xngin_stats_conf_uses(omcf, &node->st)
+            || ngx_http_xngin_stats_node_live(sh, node))
+        {
+            continue;
         }
 
-        if (i == mmcf->groups->nelts
-            && !ngx_http_xngin_stats_node_live(sh, node))
-        {
-            ngx_queue_remove(q);
-            ngx_slab_free(shpool, node);
-        }
+        ngx_queue_remove(q);
+        ngx_slab_free(shpool, node);
     }
 
     for (q = ngx_queue_head(&sh->agents);
@@ -333,26 +380,15 @@ ngx_http_xngin_stats_drop_unused(ngx_slab_pool_t *shpool,
         next = ngx_queue_next(q);
         anode = ngx_queue_data(q, ngx_http_xngin_agent_node_t, queue);
 
-        for (i = 0; i < mmcf->groups->nelts; i++) {
-            a = g[i].agents.elts;
-            for (j = 0; j < g[i].agents.nelts; j++) {
-                if (a[j].gauges == anode->slot) {
-                    goto used;
-                }
-            }
-        }
-
-        /* old workers write their slots until they exit */
-        if (ngx_http_xngin_agent_node_live(anode)) {
+        if (ngx_http_xngin_stats_conf_uses(mmcf, anode->slot)
+            || ngx_http_xngin_stats_conf_uses(omcf, anode->slot)
+            || ngx_http_xngin_agent_node_live(anode))
+        {
             continue;
         }
 
         ngx_queue_remove(q);
         ngx_slab_free(shpool, anode);
-
-    used:
-
-        continue;
     }
 }
 
@@ -366,7 +402,7 @@ ngx_http_xngin_stats_zone_init(ngx_shm_zone_t *zone, void *data)
     ngx_http_xngin_stat_t        *dst, *src;
     ngx_http_xngin_group_t       *g;
     ngx_http_xngin_agent_t       *a;
-    ngx_http_xngin_main_conf_t   *mmcf;
+    ngx_http_xngin_main_conf_t   *mmcf, *omcf;
     ngx_http_xngin_stats_sh_t    *sh, *osh;
     ngx_http_xngin_stats_node_t  *node, *onode;
     ngx_http_xngin_agent_node_t  *anode;
@@ -374,16 +410,17 @@ ngx_http_xngin_stats_zone_init(ngx_shm_zone_t *zone, void *data)
     mmcf = zone->data;
     shpool = (ngx_slab_pool_t *) zone->shm.addr;
 
-    osh = data ? data : ngx_http_xngin_stats_old(zone);
+    /* data: the running config, whose segment a reload with the same
+       zone size keeps */
+    omcf = data;
 
-    if ((u_char *) osh >= zone->shm.addr
-        && (u_char *) osh < zone->shm.addr + zone->shm.size)
-    {
-        /* the same segment, kept over the reload */
-        sh = osh;
+    if (omcf) {
+        sh = shpool->data;
         osh = NULL;
 
     } else {
+        osh = ngx_http_xngin_stats_old(zone);
+
         sh = ngx_slab_alloc(shpool, sizeof(ngx_http_xngin_stats_sh_t));
         if (sh == NULL) {
             return NGX_ERROR;
@@ -424,7 +461,7 @@ ngx_http_xngin_stats_zone_init(ngx_shm_zone_t *zone, void *data)
 
             anode = ngx_slab_calloc(shpool, size);
             if (anode == NULL) {
-                ngx_http_xngin_stats_drop_unused(shpool, sh, mmcf);
+                ngx_http_xngin_stats_drop_unused(shpool, sh, mmcf, omcf);
                 anode = ngx_slab_calloc(shpool, size);
             }
 
@@ -464,7 +501,7 @@ ngx_http_xngin_stats_zone_init(ngx_shm_zone_t *zone, void *data)
                           "the \"%V\" zone, its counters are left out "
                           "until a reload with room",
                           &g[i].name, &zone->shm.name);
-            g[i].stats = g[i].stats_local;
+            g[i].stats = &ngx_http_xngin_stats_void;
             continue;
         }
 
@@ -476,7 +513,7 @@ ngx_http_xngin_stats_zone_init(ngx_shm_zone_t *zone, void *data)
 
         node = ngx_slab_calloc(shpool, size);
         if (node == NULL) {
-            ngx_http_xngin_stats_drop_unused(shpool, sh, mmcf);
+            ngx_http_xngin_stats_drop_unused(shpool, sh, mmcf, omcf);
             node = ngx_slab_calloc(shpool, size);
         }
 
@@ -486,7 +523,7 @@ ngx_http_xngin_stats_zone_init(ngx_shm_zone_t *zone, void *data)
                           "\"%V\" while old workers still use it, its "
                           "counters are left out until a reload with room",
                           &zone->shm.name, &g[i].name);
-            g[i].stats = g[i].stats_local;
+            g[i].stats = &ngx_http_xngin_stats_void;
             continue;
         }
 
@@ -498,11 +535,7 @@ ngx_http_xngin_stats_zone_init(ngx_shm_zone_t *zone, void *data)
         if (onode) {
             dst = (ngx_http_xngin_stat_t *) &node->st;
             src = (ngx_http_xngin_stat_t *) &onode->st;
-            for (k = 0;
-                 k < sizeof(ngx_http_xngin_group_stats_t)
-                     / sizeof(ngx_http_xngin_stat_t);
-                 k++)
-            {
+            for (k = 0; k < XNGIN_NSTATS; k++) {
                 dst[k].n = src[k].n;
             }
         }
@@ -510,13 +543,43 @@ ngx_http_xngin_stats_zone_init(ngx_shm_zone_t *zone, void *data)
         g[i].stats = &node->st;
     }
 
-    zone->data = sh;
-
     return NGX_OK;
 }
 
 
 /* ---------- agent conn gauges: per-worker slots ---------- */
+
+static void
+ngx_http_xngin_gauge_zero(ngx_http_xngin_gauge_t *s)
+{
+    s->ready = 0;
+    s->down = 0;
+    s->streams = 0;
+    s->queued = 0;
+}
+
+
+/* take the slot from `old` (free, or a dead process's) and hand it to
+   `pid` (0: free it) with its values zeroed first: a reader never sums
+   a dead process's values under a live pid, and a free slot is always
+   zeroed */
+static ngx_uint_t
+ngx_http_xngin_gauge_take(ngx_http_xngin_gauge_t *s, ngx_atomic_uint_t old,
+    ngx_atomic_uint_t pid)
+{
+    if (!ngx_atomic_cmp_set(&s->pid, old,
+                            (ngx_atomic_uint_t) ngx_pid | XNAP_GAUGE_BUSY))
+    {
+        return 0;
+    }
+
+    ngx_http_xngin_gauge_zero(s);
+    ngx_memory_barrier();
+    s->pid = pid;
+
+    return 1;
+}
+
 
 static ngx_http_xngin_gauge_t *
 ngx_http_xngin_gauge_claim(ngx_http_xngin_gauge_t *slot)
@@ -529,7 +592,8 @@ ngx_http_xngin_gauge_claim(ngx_http_xngin_gauge_t *slot)
     /* a slot of a dead process this pid was reused from, then a free
        one, then one of a dead process no reader has freed yet */
     for (k = 0; k < NGX_MAX_PROCESSES; k++) {
-        if (slot[k].pid == me) {
+        if (slot[k].pid == me && ngx_http_xngin_gauge_take(&slot[k], me, me))
+        {
             return &slot[k];
         }
     }
@@ -542,7 +606,7 @@ ngx_http_xngin_gauge_claim(ngx_http_xngin_gauge_t *slot)
                 continue;
             }
 
-            if (ngx_atomic_cmp_set(&slot[k].pid, pid, me)) {
+            if (ngx_http_xngin_gauge_take(&slot[k], pid, me)) {
                 return &slot[k];
             }
         }
@@ -556,10 +620,9 @@ void
 ngx_http_xngin_gauges_claim(ngx_http_xngin_main_conf_t *mmcf,
     ngx_cycle_t *cycle)
 {
-    ngx_uint_t               i, j;
+    ngx_uint_t               i, j, claimed;
     ngx_http_xngin_group_t  *g;
     ngx_http_xngin_agent_t  *a;
-    ngx_http_xngin_gauge_t  *s;
 
     if (mmcf->groups == NULL) {
         return;
@@ -569,6 +632,7 @@ ngx_http_xngin_gauges_claim(ngx_http_xngin_main_conf_t *mmcf,
 
     for (i = 0; i < mmcf->groups->nelts; i++) {
         a = g[i].agents.elts;
+        claimed = 0;
 
         for (j = 0; j < g[i].agents.nelts; j++) {
             a[j].gauge = NULL;
@@ -577,8 +641,9 @@ ngx_http_xngin_gauges_claim(ngx_http_xngin_main_conf_t *mmcf,
                 continue;
             }
 
-            s = ngx_http_xngin_gauge_claim(a[j].gauges);
-            if (s == NULL) {
+            /* only the owner writes the values */
+            a[j].gauge = ngx_http_xngin_gauge_claim(a[j].gauges);
+            if (a[j].gauge == NULL) {
                 /* not fatal: a failed init_process makes the master
                    respawn the worker over and over */
                 ngx_log_error(NGX_LOG_WARN, cycle->log, 0,
@@ -589,13 +654,17 @@ ngx_http_xngin_gauges_claim(ngx_http_xngin_main_conf_t *mmcf,
                 continue;
             }
 
-            /* only the owner writes the values */
-            s->ready = 0;
-            s->down = 0;
-            s->streams = 0;
-            s->queued = 0;
+            claimed = 1;
+        }
 
-            a[j].gauge = s;
+        /* no slot keeps the group node from being freed for room while
+           this worker counts into it */
+        if (!claimed && g[i].stats != &ngx_http_xngin_stats_void) {
+            ngx_log_error(NGX_LOG_WARN, cycle->log, 0,
+                          "xngin: no gauge slot for any agent of group "
+                          "\"%V\", this worker's counts of it are left "
+                          "out", &g[i].name);
+            g[i].stats = &ngx_http_xngin_stats_void;
         }
     }
 }
@@ -626,11 +695,7 @@ ngx_http_xngin_gauges_release(ngx_http_xngin_main_conf_t *mmcf)
 
             a[j].gauge = NULL;
 
-            s->ready = 0;
-            s->down = 0;
-            s->streams = 0;
-            s->queued = 0;
-
+            ngx_http_xngin_gauge_zero(s);
             ngx_memory_barrier();
 
             /* the last write: the slot is free, and when every slot
@@ -651,7 +716,7 @@ typedef struct {
 
 
 /* the agent's gauges over the slots of live processes; the slot of a
-   dead one (a crashed worker) is freed for the next claim */
+   dead one (a crashed worker) is zeroed and freed */
 static void
 ngx_http_xngin_gauge_sum(ngx_http_xngin_agent_t *a,
     ngx_http_xngin_gauge_sum_t *sum)
@@ -675,8 +740,12 @@ ngx_http_xngin_gauge_sum(ngx_http_xngin_agent_t *a,
         }
 
         if (!ngx_http_xngin_pid_alive(pid)) {
-            /* the values are the claimer's to reset */
-            (void) ngx_atomic_cmp_set(&s->pid, pid, 0);
+            (void) ngx_http_xngin_gauge_take(s, pid, 0);
+            continue;
+        }
+
+        if (pid & XNAP_GAUGE_BUSY) {
+            /* being zeroed */
             continue;
         }
 
@@ -821,9 +890,10 @@ ngx_http_xngin_status_bound(ngx_http_xngin_main_conf_t *mmcf)
 
     g = mmcf->groups->elts;
     for (i = 0; i < mmcf->groups->nelts; i++) {
-        /* 11 counters, each a key of at most 24 chars + a number */
+        /* the counters and tap_trunc, each a key of at most 24 chars
+           + a number */
         n += ngx_http_xngin_json_len(&g[i].name) + 64
-             + 11 * (24 + NGX_ATOMIC_T_LEN);
+             + (XNGIN_NSTATS + 1) * (24 + NGX_ATOMIC_T_LEN);
         a = g[i].agents.elts;
         for (j = 0; j < g[i].agents.nelts; j++) {
             /* the address, keys, 4 gauges */
@@ -886,7 +956,7 @@ ngx_http_xngin_status_handler(ngx_http_request_t *r)
 
             st = g[i].stats;
 
-            if (st == g[i].stats_local) {
+            if (st == &ngx_http_xngin_stats_void) {
                 /* no room in the zone: no instance-wide counters */
                 p = ngx_cpymem(p, ",\"stats\":false",
                                sizeof(",\"stats\":false") - 1);
@@ -997,8 +1067,8 @@ typedef struct {
 static ngx_http_xngin_prom_family_t  ngx_http_xngin_prom_groups[] = {
 
     { ngx_string("xngin_shed_total"),
-      ngx_string("Async inspections not sent: the agent send queues "
-                 "were at their high-water mark."),
+      ngx_string("Async inspections not sent: no agent connection was "
+                 "ready with a free stream and send queue room."),
       ngx_string("counter"), ngx_null_string, 1,
       { { ngx_null_string, XNGIN_PROM_STAT(shed) } } },
 
@@ -1136,18 +1206,34 @@ ngx_http_xngin_prom_sample(u_char *p, u_char *last,
 }
 
 
+/* the HELP and TYPE lines of n families; *nsamples: their samples
+   per group or agent */
 static size_t
-ngx_http_xngin_prom_heads(ngx_http_xngin_prom_family_t *f, ngx_uint_t n)
+ngx_http_xngin_prom_heads(ngx_http_xngin_prom_family_t *f, ngx_uint_t n,
+    ngx_uint_t *nsamples)
 {
     size_t  size = 0;
+
+    *nsamples = 0;
 
     while (n--) {
         size += sizeof("# HELP  \n# TYPE  \n") - 1
                 + 2 * f->name.len + f->help.len + f->type.len;
+        *nsamples += f->nsamples;
         f++;
     }
 
     return size;
+}
+
+
+static ngx_uint_t
+ngx_http_xngin_agent_same_addr(ngx_http_xngin_agent_t *a,
+    ngx_http_xngin_agent_t *b)
+{
+    return a->url_text.len == b->url_text.len
+           && ngx_memcmp(a->url_text.data, b->url_text.data,
+                         a->url_text.len) == 0;
 }
 
 
@@ -1167,11 +1253,7 @@ ngx_http_xngin_prom_agent_first(ngx_http_xngin_group_t *g, ngx_uint_t j)
     }
 
     for (k = 0; k < j; k++) {
-        if (a[k].gauges
-            && a[k].url_text.len == a[j].url_text.len
-            && ngx_memcmp(a[k].url_text.data, a[j].url_text.data,
-                          a[j].url_text.len) == 0)
-        {
+        if (a[k].gauges && ngx_http_xngin_agent_same_addr(&a[k], &a[j])) {
             return 0;
         }
     }
@@ -1187,7 +1269,7 @@ ngx_http_xngin_status_prom_handler(ngx_http_request_t *r)
     u_char                        *p, *last;
     ngx_int_t                      rc;
     ngx_buf_t                     *b;
-    ngx_uint_t                     i, j, k, f, s, nagents;
+    ngx_uint_t                     i, j, k, f, s, nagents, ngs, nas;
     ngx_atomic_uint_t              n;
     ngx_http_xngin_group_t        *g;
     ngx_http_xngin_agent_t        *a;
@@ -1210,23 +1292,29 @@ ngx_http_xngin_status_prom_handler(ngx_http_request_t *r)
        fixed part, the label values escaped (at most twice their length)
        and a number */
     line = 96 + NGX_ATOMIC_T_LEN;
-    size = ngx_http_xngin_prom_heads(ngx_http_xngin_prom_cache, 3)
-           + 3 * line;
+    size = ngx_http_xngin_prom_heads(ngx_http_xngin_prom_cache,
+                                     XNGIN_NELTS(ngx_http_xngin_prom_cache),
+                                     &ngs);
+    size += ngs * line;
 
     nagents = 0;
     g = NULL;
 
     if (mmcf->groups && mmcf->groups->nelts) {
-        size += ngx_http_xngin_prom_heads(ngx_http_xngin_prom_groups, 6)
-                + ngx_http_xngin_prom_heads(ngx_http_xngin_prom_agents, 3);
+        size += ngx_http_xngin_prom_heads(ngx_http_xngin_prom_groups,
+                                      XNGIN_NELTS(ngx_http_xngin_prom_groups),
+                                      &ngs)
+                + ngx_http_xngin_prom_heads(ngx_http_xngin_prom_agents,
+                                      XNGIN_NELTS(ngx_http_xngin_prom_agents),
+                                      &nas);
 
         g = mmcf->groups->elts;
         for (i = 0; i < mmcf->groups->nelts; i++) {
-            /* 10 group samples, 4 per agent */
-            size += 10 * (line + 2 * g[i].name.len);
+            size += ngs * (line + 2 * g[i].name.len);
             a = g[i].agents.elts;
             for (j = 0; j < g[i].agents.nelts; j++) {
-                size += 4 * (line + 2 * (g[i].name.len + a[j].url_text.len));
+                size += nas * (line
+                               + 2 * (g[i].name.len + a[j].url_text.len));
             }
             nagents += g[i].agents.nelts;
         }
@@ -1241,12 +1329,12 @@ ngx_http_xngin_status_prom_handler(ngx_http_request_t *r)
     last = b->end;
 
     if (g) {
-        for (f = 0; f < 6; f++) {
+        for (f = 0; f < XNGIN_NELTS(ngx_http_xngin_prom_groups); f++) {
             fam = &ngx_http_xngin_prom_groups[f];
             p = ngx_http_xngin_prom_head(p, last, fam);
 
             for (i = 0; i < mmcf->groups->nelts; i++) {
-                if (g[i].stats == g[i].stats_local) {
+                if (g[i].stats == &ngx_http_xngin_stats_void) {
                     continue;
                 }
 
@@ -1277,10 +1365,7 @@ ngx_http_xngin_status_prom_handler(ngx_http_request_t *r)
 
                 for (k = j; k < g[i].agents.nelts; k++) {
                     if (a[k].gauges == NULL
-                        || a[k].url_text.len != a[j].url_text.len
-                        || ngx_memcmp(a[k].url_text.data,
-                                      a[j].url_text.data,
-                                      a[j].url_text.len) != 0)
+                        || !ngx_http_xngin_agent_same_addr(&a[k], &a[j]))
                     {
                         continue;
                     }
@@ -1294,7 +1379,7 @@ ngx_http_xngin_status_prom_handler(ngx_http_request_t *r)
             }
         }
 
-        for (f = 0; f < 3; f++) {
+        for (f = 0; f < XNGIN_NELTS(ngx_http_xngin_prom_agents); f++) {
             fam = &ngx_http_xngin_prom_agents[f];
             p = ngx_http_xngin_prom_head(p, last, fam);
 
@@ -1319,7 +1404,7 @@ ngx_http_xngin_status_prom_handler(ngx_http_request_t *r)
     }
 
     if (mmcf->cache_zone) {
-        for (f = 0; f < 3; f++) {
+        for (f = 0; f < XNGIN_NELTS(ngx_http_xngin_prom_cache); f++) {
             fam = &ngx_http_xngin_prom_cache[f];
             p = ngx_http_xngin_prom_head(p, last, fam);
             p = ngx_slprintf(p, last, "%V %ui\n", &fam->name,

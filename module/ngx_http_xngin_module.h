@@ -352,8 +352,9 @@ typedef enum {
    group keeps its name.  A plain struct of ngx_atomic_t (field .n at
    a fixed offset) so an API module can point at single counters */
 typedef struct {
-    ngx_http_xngin_stat_t    shed;        /* async notifies dropped at the
-                                             high-water mark */
+    ngx_http_xngin_stat_t    shed;        /* async notifies not sent: no
+                                             conn ready with a free stream
+                                             and send-queue room */
     ngx_http_xngin_stat_t    held;        /* requests held while no conn
                                              was ready yet */
     ngx_http_xngin_stat_t    held_timeout; /* of them: xngin_timeout ran
@@ -390,9 +391,11 @@ ngx_http_xngin_stat_inc(ngx_http_xngin_stat_t *st)
  * slot per worker process in the xngin_stats zone; a worker claims one
  * (CAS on pid) at init_process, is the only writer of its slot (plain
  * stores) and frees it at exit_process.  A reader sums the slots of
- * live pids and frees those of dead ones.
+ * live pids and frees those of dead ones.  A slot is one 128-byte line
+ * pair, like the counters: the adjacent-line prefetcher pulls lines in
+ * pairs, and neighbouring slots belong to other workers.
  */
-#define XNAP_GAUGE_LINE         64
+#define XNAP_GAUGE_LINE         128
 
 typedef struct {
     ngx_atomic_t             pid;         /* owner; 0: free */
@@ -441,11 +444,9 @@ struct ngx_http_xngin_group_s {
                                              (0 = 4*max_frame*max_streams) */
     ngx_http_xngin_group_stats_t *stats; /* instance-wide counters in
                                              the xngin_stats zone, set at
-                                             zone init; stats_local when
-                                             the zone had no room */
-    ngx_http_xngin_group_stats_t *stats_local; /* this process's own
-                                             counters: counted, never
-                                             reported */
+                                             zone init; a process-local
+                                             block, never reported, when
+                                             the group has no node */
     ngx_uint_t               control_rate;  /* CONTROL ops a conn applies
                                              per second; 0: no limit */
     time_t                   control_log; /* last control_dropped log */
@@ -648,8 +649,6 @@ typedef struct {
     ngx_array_t              *groups;     /* ngx_http_xngin_group_t */
     ngx_shm_zone_t           *cache_zone;
     ngx_shm_zone_t           *ban_zone;
-    ngx_shm_zone_t           *stats_zone; /* xngin_stats: group counters
-                                             (only when groups exist) */
     /* $request_id: a tap keeps it once generated */
     ngx_int_t                 request_id_index;
     unsigned                  timing:1;   /* a $xngin_*_us var is
