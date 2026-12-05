@@ -622,15 +622,17 @@ fn sink_hit_in_the_last_chunk_and_empty_body() {
     assert_eq!(e["matched"], "Fatal error");
     // a Stop never sees the LAST frame's TRUNCATED flag
     assert_eq!(e["truncated"], false);
-    // empty body: finish only, nothing to find or decode
+    // empty body: finish only, nothing to find or decode; an
+    // unsupported coding is counted as such, cut or not
     drive(&w, &view(""), b"", 5, false);
     drive(&w, &view("compress"), b"", 5, false);
+    drive(&w, &view("gzip, br"), b"", 5, true);
     drive(&w, &view("gzip"), b"", 5, true);
     assert!(rx.try_recv().is_err());
     let c = w.counters();
     assert_eq!(
         (c.responses, c.unsupported, c.decode_error, c.truncated),
-        (4, 0, 0, 1)
+        (5, 2, 0, 1)
     );
 }
 

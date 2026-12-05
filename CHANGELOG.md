@@ -302,6 +302,15 @@
   finalized the request as 499 but nothing ran the posted terminate:
   the request, its log line and the client fd stayed until the next
   event on that conn (CLOSE-WAIT). It now closes at once
+- A `Range` request on a response held by `xngin_response on` gets
+  `200` and the full body. A response nginx ranges itself (static
+  file, `proxy_force_ranges on`, cache) went out as a `206` header
+  followed by the whole held body, which split the response on a
+  keep-alive conn. An unsatisfiable `Range` on a held response now
+  gets the same `200` instead of `416`, and nginx no longer adds
+  `Accept-Ranges: bytes` to a held response. On responses an
+  `xngin_response on` location does not hold, nginx honours `Range`
+  also when it is not the last request header (#34)
 - JA4H: the cookie field count had no cap. A Cookie of `;` is one
   field per byte, each one pushed into a doubling array and sorted, so
   any client could buy a large sort and pool allocation per request.
