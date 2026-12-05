@@ -305,6 +305,7 @@ def chunk(b):
 # Agent for streamed replacements: answers every http-response stream
 # with allow + body-stream, then sends the replacement in N BODY frames
 # GAP ms apart. MODE=last decides at BODY LAST, MODE=early at NOTIFY.
+# DIE: the process exits where the LAST frame was due.
 # Request streams go to the stock stub logic (rules file).
 REPL_AGENT = r'''
 import asyncio, os, sys
@@ -326,6 +327,8 @@ async def repl(self, sid):
     await self.w.drain()
     for i in range(N):
         await asyncio.sleep(GAP)
+        if DIE and i == N - 1:
+            os._exit(0)
         fl = xnap.FL_BODY_LAST if i == N - 1 else 0
         self.w.write(xnap.enc_frame(xnap.FT_BODY, fl, sid, i + 1,
                                     f"REDACTED-PART-{i}\n".encode()))
@@ -360,9 +363,10 @@ asyncio.run(sa.main())
 '''
 
 
-def repl_agent_cmd(tmp_path, mode, n, gap_ms, res_hdr_set=None):
+def repl_agent_cmd(tmp_path, mode, n, gap_ms, res_hdr_set=None, die=False):
     """go_agent= argv for Stack: the streamed-replacement agent.
-    res_hdr_set: response headers its verdict sets for the replacement"""
+    res_hdr_set: response headers its verdict sets for the replacement;
+    die: the agent exits instead of sending the replacement's last frame"""
     import os
     import sys
     harness = os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -373,6 +377,6 @@ def repl_agent_cmd(tmp_path, mode, n, gap_ms, res_hdr_set=None):
         if res_hdr_set:
             verdict["res_hdr_set"] = res_hdr_set
         f.write(f"HARNESS = {harness!r}\nVERDICT = {verdict!r}\n"
-                + REPL_AGENT)
+                f"DIE = {bool(die)!r}\n" + REPL_AGENT)
     return [sys.executable, script, mode, str(n), str(gap_ms),
             "--listen", "{listen}"]
