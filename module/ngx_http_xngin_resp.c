@@ -3073,6 +3073,7 @@ ngx_http_xngin_resp_fail(ngx_http_xngin_ctx_t *rctx, const char *err)
     ngx_http_request_t        *r = ctx->r;
     ngx_http_xngin_loc_conf_t *lcf;
     ngx_str_t                  body;
+    ngx_chain_t               *out;
 
     lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
 
@@ -3100,8 +3101,20 @@ ngx_http_xngin_resp_fail(ngx_http_xngin_ctx_t *rctx, const char *err)
     ngx_str_set(&body, "503 Service Unavailable\n");
 
     ctx->res_body_set = 1;   /* release path clears C-L/ETag */
-    return ngx_http_xngin_resp_release(ctx,
-        ngx_http_xngin_mem_chain(r, &body));
+
+    out = ngx_http_xngin_mem_chain(r, &body);
+    if (out == NULL) {
+        /* resp_release would send the held bytes in its place: send
+           nothing, swallow the rest and close the client conn (every
+           later finalize terminates) */
+        ctx->resp_hold = 0;
+        ctx->resp_sent = 1;
+        ctx->res_done = 1;
+        r->connection->error = 1;
+        return NGX_ERROR;
+    }
+
+    return ngx_http_xngin_resp_release(ctx, out);
 }
 
 
