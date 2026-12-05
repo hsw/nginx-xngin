@@ -2040,8 +2040,10 @@ failed:
  * agent would inspect a body with a hole in it.  End the stream now and
  * leave the fail policy to the body's end, as for a conn lost
  * mid-download (a retry that replays a held body runs it at once);
- * keep the body out of the cache.  Del + detach first: a failing send
- * may close the conn synchronously and re-enter through conn_failed
+ * keep the body out of the cache.  The ABORT is queued and flushed on
+ * the posted event, not sent: this runs inside the response filters,
+ * and a failing write would close the conn and finalize its other
+ * streams from here
  */
 static void
 ngx_http_xngin_resp_stream_lost(ngx_http_xngin_ctx_t *rctx)
@@ -2053,11 +2055,15 @@ ngx_http_xngin_resp_stream_lost(ngx_http_xngin_ctx_t *rctx)
     if (conn != NULL) {
         ngx_http_xngin_stream_del(conn, rctx->stream_id);
         rctx->conn = NULL;
-        if (ngx_http_xngin_conn_send(conn, XNAP_FRAME_ABORT, 0,
-                                     rctx->stream_id, rctx->frame_id++,
-                                     NULL, 0)
-            != NGX_OK)
+        if (ngx_http_xngin_conn_queue(conn, XNAP_FRAME_ABORT, 0,
+                                      rctx->stream_id, rctx->frame_id,
+                                      NULL, 0)
+            == NGX_OK)
         {
+            rctx->frame_id++;
+            ngx_http_xngin_conn_post(conn);
+
+        } else {
             /* the agent would wait for the stream's LAST */
             ngx_http_xngin_conn_reset(conn);
         }
@@ -2080,16 +2086,24 @@ ngx_http_xngin_resp_stream_send(ngx_http_xngin_ctx_t *rctx,
 
     chunk_max = ngx_http_xngin_chunk_max(conn);
 
+    /* a frame id is used only by a queued frame: the ABORT that
+       follows a failure takes the next one in sequence */
+
     if (len == 0) {
-        if (last
-            && ngx_http_xngin_conn_queue(conn, XNAP_FRAME_BODY,
-                                         XNAP_FL_BODY_LAST,
-                                         rctx->stream_id, rctx->frame_id++,
-                                         NULL, 0)
-               != NGX_OK)
+        if (!last) {
+            return;
+        }
+
+        if (ngx_http_xngin_conn_queue(conn, XNAP_FRAME_BODY,
+                                      XNAP_FL_BODY_LAST, rctx->stream_id,
+                                      rctx->frame_id, NULL, 0)
+            != NGX_OK)
         {
             ngx_http_xngin_resp_stream_lost(rctx);
+            return;
         }
+
+        rctx->frame_id++;
         return;
     }
 
@@ -2100,15 +2114,15 @@ ngx_http_xngin_resp_stream_send(ngx_http_xngin_ctx_t *rctx,
         /* pos points into the resp_held pool copy: stable until request
            cleanup, safe to borrow */
         if (ngx_http_xngin_conn_queue_ref(conn, XNAP_FRAME_BODY, flags,
-                                          rctx->stream_id,
-                                          rctx->frame_id++, pos, n,
-                                          rctx->r->pool)
+                                          rctx->stream_id, rctx->frame_id,
+                                          pos, n, rctx->r->pool)
             != NGX_OK)
         {
             ngx_http_xngin_resp_stream_lost(rctx);
             return;
         }
 
+        rctx->frame_id++;
         pos += n;
         len -= n;
     }
@@ -2841,15 +2855,18 @@ ngx_http_xngin_resp_send_body(ngx_http_xngin_ctx_t *rctx,
             remaining -= n;
             flags = remaining ? 0 : XNAP_FL_BODY_LAST;
 
-            /* held-chain bytes are pool memory; borrow, caller flushes */
+            /* held-chain bytes are pool memory; borrow, caller flushes.
+               The id is used only once the frame is queued: the
+               caller's ABORT takes the next one in sequence */
             if (ngx_http_xngin_conn_queue_ref(rctx->conn, XNAP_FRAME_BODY,
                                               flags, rctx->stream_id,
-                                              rctx->frame_id++, pos, n,
+                                              rctx->frame_id, pos, n,
                                               rctx->r->pool)
                 != NGX_OK)
             {
                 return NGX_ERROR;
             }
+            rctx->frame_id++;
             pos += n;
         }
     }
