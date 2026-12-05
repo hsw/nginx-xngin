@@ -961,6 +961,95 @@ def test_oversize_fail_open_range_gets_window(stack, raw_backend, tmp_path,
     _assert_window_206(*_exchange(s, order), OVER)
 
 
+def _assert_416(s, order, body):
+    """416 with nginx's Content-Range, then the pipelined /next on the
+    same conn"""
+    wire, resps, tail = _exchange(s, order, UNSAT)
+    _assert_next(wire, resps, tail, 416)
+    assert resps[0][1]["content-range"] == [f"bytes */{len(body)}"], \
+        wire[:300]
+
+
+@pytest.mark.parametrize("order", ORDERS)
+@pytest.mark.parametrize("kind,mode", [("force_ranges", "strip"),
+                                       ("force_ranges", "pass"),
+                                       ("static", "strip")])
+def test_unsatisfiable_range_oversize_fail_open_416(stack, raw_backend,
+                                                    tmp_path, kind, mode,
+                                                    order):
+    """declared length over res_body_max under `xngin_res_oversize fail`
+    and fail open: the fail policy releases at header time and nginx's
+    range filter answers an unsatisfiable Range with 416 — the page
+    reaches the client and /next follows, not an empty reply. Under
+    `pass` the upstream saw the Range and (ignoring it) sent a 200"""
+    dirs = (HOLD + f" xngin_fail open; xngin_res_oversize fail; "
+                   f"xngin_res_range {mode};")
+    s, be = _setup(stack, raw_backend, tmp_path, kind, OVER, dirs,
+                   ranges=False)
+    _assert_416(s, order, OVER)
+    assert "oversize" in _errs(s, 2)
+    if kind != "static":
+        assert _upstream_ranges(be) == [mode != "strip"], be.hits
+
+
+def test_unsatisfiable_range_oversize_fail_open_error_page(
+        stack, raw_backend, tmp_path):
+    """the same 416 with `error_page 416` into an `xngin_response on`
+    location: the client gets the error page, held and released there,
+    then /next on the same conn"""
+    www = tmp_path / "www"
+    www.mkdir()
+    (www / "e416.html").write_bytes(b"CUSTOM416")
+    be = _ranged_be(raw_backend, OVER, ranges=False)
+    blocks = (_loc("force_ranges", be, www,
+                   HOLD + " xngin_fail open; xngin_res_oversize fail; "
+                          "error_page 416 /e416.html;")
+              + f"location = /e416.html {{ {HOLD} root {www}; }}\n" + NEXT)
+    s = stack(agents_rules=[rules()], loc_blocks=blocks).start()
+    wire, resps, tail = _exchange(s, "range_last", UNSAT)
+    _assert_next(wire, resps, tail, 416)
+    assert resps[0][2] == b"CUSTOM416", wire[:300]
+    # error_page's internal redirect clears the 416's module ctx: the
+    # logged err= is the error page location's
+    assert _errs(s, 2) == ["-", "-"]
+    _no_alerts(s)
+
+
+@pytest.mark.parametrize("order", ORDERS)
+def test_unsatisfiable_range_agents_down_fail_open_416(stack, raw_backend,
+                                                       order):
+    """response agents down under fail open (the fail policy's "down"
+    release at header time): an unsatisfiable Range gets the 416"""
+    be = raw_backend({"/f": http_resp(
+        200, {"Content-Type": "application/octet-stream"}, INJECT)})
+    blocks = _px_loc(be, "xngin_fail open; xngin_response_group dead; "
+                         "proxy_force_ranges on;") + NEXT
+    s = stack(agents_rules=[rules()],
+              extra_groups={"dead": [dead_sock(be.addr)]},
+              loc_blocks=blocks).start()
+    _assert_416(s, order, INJECT)
+    assert "down" in _errs(s, 2)
+
+
+@pytest.mark.parametrize("order", ORDERS)
+def test_unsatisfiable_range_notify_failed_fail_open_416(stack, raw_backend,
+                                                         order):
+    """the http-response NOTIFY cannot be sent (headers over the frame
+    cap, as in test_resp_notify_over_frame_cap_fails_closed): the
+    fail policy's "down" release at header time under fail open, and
+    an unsatisfiable Range gets nginx's 416, then /next"""
+    pad = {f"X-Pad-{i}": "a" * 3500 for i in range(6)}
+    be = raw_backend({"/f": http_resp(
+        200, dict(pad, **{"Content-Type": "application/octet-stream"}),
+        INJECT)})
+    blocks = _px_loc(be, "xngin_fail open; proxy_force_ranges on; "
+                         "proxy_buffer_size 64k; proxy_buffers 8 64k;"
+                     ) + NEXT
+    s = stack(agents_rules=[rules()], loc_blocks=blocks).start()
+    _assert_416(s, order, INJECT)
+    assert _errs(s, 2) == ["-", "down"]
+
+
 def test_held_undeclared_oversize_range_gets_full_200(stack, raw_backend):
     """a held chunked response that outgrows res_body_max is released
     and passed uninspected: no declared length, so nginx never ranges

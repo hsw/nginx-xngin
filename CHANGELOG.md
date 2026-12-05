@@ -405,6 +405,13 @@
   client gets `200` and the full body instead of the `206` window.
   `xngin_res_range pass` forwards `Range` again, without whole-body
   inspection (#34)
+- An unsatisfiable `Range` on a response the `xngin_fail open` policy
+  releases at header time (a declared length over `xngin_res_body_max`
+  under `xngin_res_oversize fail`, or no usable agent) closed the
+  connection with an empty reply where nginx ranges the response
+  itself (static files, `proxy_force_ranges on`, cache). The client
+  now gets nginx's `416`, and the keep-alive connection stays usable
+  (#34)
 - JA4H: the cookie field count had no cap. A Cookie of `;` is one
   field per byte, each one pushed into a doubling array and sorted, so
   any client could buy a large sort and pool allocation per request.

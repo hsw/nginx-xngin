@@ -816,9 +816,14 @@ ngx_http_xngin_resp_finalize_ev(ngx_event_t *ev)
    answer (fail-close 503) went out while upstream is still delivering —
    arm an immediate abort so the conn frees instead of downloading the
    rest.  Finalizing inline would free the request under upstream's
-   caller. */
+   caller.  Header-filter context: the release rc is returned as is —
+   a special rc from a filter below (the range header filter's 416 on
+   a fail-open release) reaches ngx_http_send_header's caller, which
+   finalizes with it as without xngin.  Called from the header filter,
+   no hold ref exists yet, so the unhold below is a no-op; via
+   resp_fail_filter it drops the hold ref */
 static ngx_int_t
-ngx_http_xngin_resp_fail_filter(ngx_http_xngin_ctx_t *rctx,
+ngx_http_xngin_resp_fail_header(ngx_http_xngin_ctx_t *rctx,
     const char *err)
 {
     ngx_http_xngin_ctx_t  *ctx = rctx->parent;
@@ -841,6 +846,21 @@ ngx_http_xngin_resp_fail_filter(ngx_http_xngin_ctx_t *rctx,
         rctx->timer->log = r->connection->log;
         ngx_add_timer(rctx->timer, 1);
     }
+
+    return rc;
+}
+
+
+/* body-filter-context fail policy: a special rc can't be honored from
+   inside the body chain (see resp_release_filter) — degrade it to
+   NGX_ERROR */
+static ngx_int_t
+ngx_http_xngin_resp_fail_filter(ngx_http_xngin_ctx_t *rctx,
+    const char *err)
+{
+    ngx_int_t  rc;
+
+    rc = ngx_http_xngin_resp_fail_header(rctx, err);
 
     return (rc >= NGX_HTTP_SPECIAL_RESPONSE) ? NGX_ERROR : rc;
 }
@@ -1261,9 +1281,11 @@ ngx_http_xngin_header_filter(ngx_http_request_t *r)
             return ngx_http_xngin_next_header(r);
         }
 
-        /* filter context: the fail policy releases inline; a terminal
-           answer additionally aborts the still-running upstream */
-        return ngx_http_xngin_resp_fail_filter(rctx, err);
+        /* header-filter context: the fail policy releases inline (a
+           416 from the range filter below is returned as is); a
+           terminal answer additionally aborts the still-running
+           upstream */
+        return ngx_http_xngin_resp_fail_header(rctx, err);
     }
 
     if (rc > 0)
@@ -1284,7 +1306,7 @@ ngx_http_xngin_header_filter(ngx_http_request_t *r)
                 /* NOTIFY couldn't be sent — the response is
                    uninspectable; run the fail policy rather than
                    releasing the bytes blind */
-                return ngx_http_xngin_resp_fail_filter(rctx, "down");
+                return ngx_http_xngin_resp_fail_header(rctx, "down");
             }
         }
 

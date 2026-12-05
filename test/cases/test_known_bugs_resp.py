@@ -11,48 +11,10 @@ from resp_path_util import (chunk, http_resp, raw_backend,  # noqa: F401
                             raw_exchange, repl_agent_cmd, rules,
                             slow_handler, split_responses, xloc)
 
-# a body that parses as a complete HTTP response: any held bytes written
-# past the first response's framing surface as an extra response
-INJECT = (b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n"
-          b"X-Injected: 1\r\n\r\nPWNED")
-NEXT = 'location = /next { return 200 "SECOND\\n"; }\n'
-
-
-def _pipe(first, hdrs="Host: example.test\r\n"):
-    """GET *first* (headers exactly *hdrs*), then GET /next."""
-    return (f"GET {first} HTTP/1.1\r\n{hdrs}\r\n"
-            f"GET /next HTTP/1.1\r\nHost: example.test\r\n"
-            f"Connection: close\r\n\r\n").encode()
-
 
 def _get(path):
     return (f"GET {path} HTTP/1.1\r\nHost: example.test\r\n"
             f"Connection: close\r\n\r\n").encode()
-
-
-def _inject_be(raw_backend, size=None):
-    body = INJECT if size is None else INJECT + b"x" * (size - len(INJECT))
-    return raw_backend({"/f": http_resp(
-        200, {"Content-Type": "application/octet-stream"}, body)})
-
-
-# ---- 416 on the filter-context release paths ----
-
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "416-filter: expected 416 then /next; "
-    "actual empty reply, conn closed (oversize-fail filter-context release)"))
-def test_unsatisfiable_range_oversize_fail_open_416(stack, raw_backend):
-    """Declared length over res_body_max with `xngin_res_oversize fail`
-    under fail open: an unsatisfiable Range must still get the 416."""
-    be = _inject_be(raw_backend, size=100000)
-    blocks = xloc("= /f", f"proxy_force_ranges on; "
-                          f"proxy_pass http://{be.addr};",
-                  extra="xngin_fail open; xngin_res_oversize fail;") + NEXT
-    s = stack(agents_rules=[rules()], loc_blocks=blocks).start()
-    wire, _, _ = raw_exchange(s.listen_port, _pipe(
-        "/f", hdrs="Host: example.test\r\nRange: bytes=99999999-\r\n"))
-    resps, _ = split_responses(wire)
-    assert [r[0] for r in resps] == [416, 200], wire[:300]
 
 
 # ---- verdict status override / deny headers ----
