@@ -1462,7 +1462,7 @@ def test_mtls_ip_server_name_matches_ip_san(stack):
 def test_mtls_ip_server_name_in_dns_san(stack):
     """ssl_server_name an IP address the agent cert names only in a DNS
     SAN: the server's own host check decides, as without the iPAddress
-    match. Angie and nginx before 1.31.4 take it; nginx 1.31.4+ and
+    match. Angie and nginx before 1.31.7 take it; nginx 1.31.7+ and
     freenginx 1.29.1+ match addresses against iPAddress SANs only"""
     s = stack(agents_rules=[ALLOW], mtls=True, timeout="500ms",
               agent_san="DNS:127.0.0.1", agent_ready=False,

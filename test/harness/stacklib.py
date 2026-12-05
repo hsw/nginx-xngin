@@ -54,10 +54,10 @@ def _version(name):
 
 
 # ngx_ssl_check_host() matches an IP address against the iPAddress SANs
-# only from nginx 1.31.4 and freenginx 1.29.1 on; Angie's and older
+# only from nginx 1.31.7 and freenginx 1.29.1 on; Angie's and older
 # nginx's against the DNS SANs only
 SSL_IP_NAME_IP_SAN_ONLY = (not IS_ANGIE
-                           and ((_version("nginx") or (0,)) >= (1, 31, 4)
+                           and ((_version("nginx") or (0,)) >= (1, 31, 7)
                                 or (_version("freenginx") or (0,))
                                 >= (1, 29, 1)))
 

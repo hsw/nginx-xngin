@@ -1511,7 +1511,7 @@ ngx_http_xngin_conn_ssl_done(ngx_http_xngin_conn_t *c)
 
 /*
  * The agent certificate against ssl_server_name: the server's own
- * ngx_ssl_check_host() first.  Angie's, and nginx's before 1.31.4,
+ * ngx_ssl_check_host() first.  Angie's, and nginx's before 1.31.7,
  * match an IP address against the DNS SANs only and never take an
  * address named in an iPAddress SAN alone; an IP address that check
  * rejects is matched against the iPAddress SANs too.

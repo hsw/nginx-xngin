@@ -320,9 +320,9 @@
   `resolve` servers once a location without one had referenced the
   group, and with no `resolver` anywhere the agents were re-resolved
   through `/etc/resolv.conf` without the warning nginx gives
-- Angie: `ssl_server_name` set to an IP address failed the agent
-  certificate check when the certificate named the address only in an
-  iPAddress SAN
+- Angie and nginx before 1.31.7: `ssl_server_name` set to an IP
+  address failed the agent certificate check when the certificate
+  named the address only in an iPAddress SAN
 - The module failed to build with `-Werror` and
   `--without-pcre --without-http_rewrite_module` (unused variables)
 - freenginx: an MPTCP listener (`listen ... multipath`) with
