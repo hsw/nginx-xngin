@@ -3903,15 +3903,20 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
         ctx->res_body = res_body;
         ctx->res_body_set = 1;
         out = ngx_http_xngin_mem_chain(r, &res_body);
-    } else {
-        out = ctx->resp_held;
-    }
 
-    if (out == NULL) {
-        /* same: alloc failure in a per-request verdict must not kill
-           the shared agent conn nor hang the held request */
-        ngx_http_xngin_resp_fail_finish(rctx, "error");
-        return NGX_OK;
+        if (out == NULL) {
+            /* same: alloc failure in a per-request verdict must not
+               kill the shared agent conn nor hang the held request */
+            ngx_http_xngin_resp_fail_finish(rctx, "error");
+            return NGX_OK;
+        }
+
+    } else {
+        /* the held body; none yet when an early verdict lands before
+           the first body byte: the headers go out alone (a 204 or 304
+           status ends the response there) and the body passes as it
+           arrives */
+        out = ctx->resp_held;
     }
 
     rc = ngx_http_xngin_resp_release(ctx, out);

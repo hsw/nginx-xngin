@@ -528,6 +528,12 @@
   slow client loses what was still queued) and the connection closes.
   With `proxy_cache`, such an early 204 or 304 allow no longer stores
   the upstream's body, which it now stops
+- `xngin_response on`: an early allow verdict without `res-body` that
+  came before the first body byte reached the hold (`aio_write on`
+  delays it by the cache temp file write) was taken for a failed
+  allocation: a 503 under `xngin_fail close`, `$xngin_error` = `error`
+  under `fail open`. The headers now go out, the body follows as it
+  arrives, and a 204 or 304 status ends the response at the headers
 - h2 fingerprint: the capture buffer (up to 8 KiB) and the header
   block buffer were freed only on the window-exceeded path; after a
   fingerprint completed they stayed allocated for the life of the

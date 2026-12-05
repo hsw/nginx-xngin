@@ -156,26 +156,3 @@ def test_capped_early_replacement_stall_fail_open_no_original(
     buf, _, _ = raw_exchange(s.listen_port, _get("/rc"), timeout=6.0)
     assert buf.startswith(b"HTTP/1.1 "), buf[:80]
     assert b"ORIGINAL-UPSTREAM-BODY" not in buf, buf[:300]
-
-
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "expected an early allow that lands before the first body byte to "
-    "pass the upstream's response; actual 503 err=error (the empty hold "
-    "is taken for an allocation failure)"))
-def test_early_allow_before_first_body_byte_passes(stack, raw_backend):
-    """An early allow verdict (no res-body) that arrives while nothing of
-    the body is held yet: the response is allowed, so the upstream's
-    headers and then its body reach the client."""
-    head = (b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
-            b"Content-Length: %d\r\nConnection: close\r\n\r\n" % len(ORIG))
-    be = raw_backend({"/ea": slow_handler(head, [ORIG], 0,
-                                          first_delay=0.5)})
-    r = rules(res_rules=[{"match": {}, "behavior": {"early": True},
-                          "verdict": {"action": "allow"}}])
-    s = stack(agents_rules=[r],
-              loc_blocks=xloc("= /ea", f"proxy_pass http://{be.addr};")
-              ).start()
-    buf, _, _ = raw_exchange(s.listen_port, _get("/ea"), timeout=4.0)
-    resps, _ = split_responses(buf)
-    assert [x[0] for x in resps] == [200], buf[:300]
-    assert resps[0][2] == ORIG, buf[:300]

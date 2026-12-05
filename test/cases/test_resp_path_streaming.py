@@ -829,6 +829,48 @@ def test_early_terminal_verdict_while_upstream_sends_drains(
             mlog.read_text()
 
 
+@pytest.mark.parametrize("status", [None, 204, 304])
+def test_early_allow_before_first_body_byte(stack, raw_backend, tmp_path,
+                                            status):
+    """an early allow verdict (no res-body) that lands while no body
+    byte is held yet: the upstream sends its body only once nginx has
+    taken the verdict.  A plain allow passes the headers and then the
+    body as it arrives; a 204 or 304 status ends the response at the
+    headers.  The pipelined /next is served either way, and nothing is
+    taken for a failure"""
+    body = b"ORIGINAL-UPSTREAM-BODY " + b"x" * 977
+    head = (b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+            b"Content-Length: %d\r\nConnection: close\r\n\r\n"
+            % len(body))
+    sync = tmp_path / "verdict-taken"
+
+    def h(c, _req):
+        c.sendall(head)
+        _wait_path(sync)
+        c.sendall(body)
+
+    be = raw_backend({"/ea": h})
+    v = {"action": "allow"}
+    if status:
+        v["status"] = status
+    s = stack(agents_rules=[rules()],
+              loc_blocks=xloc("= /ea", f"proxy_pass http://{be.addr};")
+              + NEXT,
+              go_agent=repl_agent_cmd(tmp_path, "early", 0, 0, sync=sync,
+                                      verdict=v)).start()
+    buf, eof, t = raw_exchange(s.listen_port,
+                               _get("/ea", close=False) + _get("/next"),
+                               timeout=6)
+    resps, tail = split_responses(buf, head_only_first=bool(status))
+    assert [x[0] for x in resps] == [status or 200, 200], (t, buf[:300])
+    assert resps[0][2] == (b"" if status else body), buf[:300]
+    assert resps[1][2] == b"SECOND\n" and tail == b"", buf[-300:]
+    assert eof and t < 4, t
+    assert [ln for ln in s.access_log().splitlines()
+            if ln.startswith(f"{status or 200} act=allow ")
+            and " err=- " in ln], s.access_log()
+
+
 # ---- unbounded-content-type bypass + mid-body over-cap pass ----
 
 def test_sse_content_type_not_held(stack, raw_backend):

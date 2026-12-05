@@ -371,18 +371,19 @@ asyncio.run(sa.main())
 
 
 def repl_agent_cmd(tmp_path, mode, n, gap_ms, res_hdr_set=None, die=False,
-                   sync=None):
+                   sync=None, verdict=None):
     """go_agent= argv for Stack: the streamed-replacement agent.
     res_hdr_set: response headers its verdict sets for the replacement;
     die: the agent exits instead of sending the replacement's last frame;
-    sync: a path the agent creates once nginx has taken its verdict"""
+    sync: a path the agent creates once nginx has taken its verdict;
+    verdict: sent instead of allow + body-stream (n 0: no BODY frames)"""
     import os
     import sys
     harness = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                            "..", "harness")
     script = os.path.join(str(tmp_path), "repl_agent.py")
     with open(script, "w") as f:
-        verdict = {"action": "allow", "body_stream": 1}
+        verdict = dict(verdict or {"action": "allow", "body_stream": 1})
         if res_hdr_set:
             verdict["res_hdr_set"] = res_hdr_set
         f.write(f"HARNESS = {harness!r}\nVERDICT = {verdict!r}\n"
