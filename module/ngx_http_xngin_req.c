@@ -2432,39 +2432,57 @@ ngx_http_xngin_hdr_links(ngx_http_request_t *r, ngx_list_part_t *part,
 /*
  * A subrequest starts with a struct copy of its parent's headers_in:
  * its first part copies the parent's (same elts array), the later
- * parts and often headers.last are the parent's own.  A verdict
- * writing through that list rewrites the parent's headers, and a
- * push lands in the parent's part.  Before the first change, give the
- * subrequest a list of its own: one part with copies of every elt,
- * the dedicated slots and ->next links moved to the copies.  Sharing
- * is checked against every ancestor: one that took its own list after
- * this subrequest was created leaves it sharing a grandparent's.
+ * parts and often headers.last are the parent's own, and a sibling
+ * created from the same parent shares the same storage.  A verdict
+ * writing through that list rewrites the others' headers, and a push
+ * lands in a part they read.  Before the first change, give the
+ * subrequest a list of its own (ngx_http_xngin_hdr_copy).  Whether it
+ * shares cannot be told from the pointers (the parent may have taken
+ * its own list since, the siblings still share theirs): a subrequest
+ * that has not copied yet always does.  A ctx lost to an internal
+ * redirect only costs another copy.
  */
 static ngx_int_t
 ngx_http_xngin_hdr_own(ngx_http_request_t *r)
+{
+    ngx_http_xngin_ctx_t  *ctx;
+
+    if (r == r->main) {
+        return NGX_OK;
+    }
+
+    ctx = ngx_http_get_module_ctx(r, ngx_http_xngin_module);
+
+    if (ctx != NULL && ctx->hdr_owned) {
+        return NGX_OK;
+    }
+
+    if (ngx_http_xngin_hdr_copy(r) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
+    if (ctx != NULL) {
+        ctx->hdr_owned = 1;
+    }
+
+    return NGX_OK;
+}
+
+
+/*
+ * Give r a header list of its own: one part with copies of every elt,
+ * the dedicated slots and ->next links moved to the copies.  The old
+ * storage is left as it was for whoever else still reads it (a
+ * subrequest's struct copy of the list, see ngx_http_xngin_hdr_own).
+ */
+ngx_int_t
+ngx_http_xngin_hdr_copy(ngx_http_request_t *r)
 {
     ngx_uint_t           i, j, n, nalloc;
     ngx_list_t           old;
     ngx_list_part_t     *part;
     ngx_table_elt_t     *h, *elts, **map, **nxt;
     ngx_table_elt_t     *stack_map[2 * NGX_HTTP_XNGIN_HDR_STACK];
-    ngx_http_request_t  *pr;
-
-    if (r == r->main) {
-        return NGX_OK;
-    }
-
-    for (pr = r->parent; pr; pr = pr->parent) {
-        if (pr->headers_in.headers.part.elts
-            == r->headers_in.headers.part.elts)
-        {
-            break;
-        }
-    }
-
-    if (pr == NULL) {
-        return NGX_OK;
-    }
 
     old = r->headers_in.headers;
 
@@ -2480,8 +2498,8 @@ ngx_http_xngin_hdr_own(ngx_http_request_t *r)
 
     if (elts == NULL || map == NULL) {
         ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                      "xngin: no memory for the subrequest's own header "
-                      "list, agent header change skipped");
+                      "xngin: no memory for the request's own header "
+                      "list, header change skipped");
         return NGX_ERROR;
     }
 

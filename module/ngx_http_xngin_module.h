@@ -464,6 +464,9 @@ struct ngx_http_xngin_ctx_s {
     unsigned                  retried:1;
     unsigned                  dispatched:1;
     unsigned                  counted:1;   /* r->main->count ref held */
+    unsigned                  hdr_owned:1; /* a subrequest's header list
+                                            is its own copy, see
+                                            ngx_http_xngin_hdr_own */
     ngx_uint_t                step;      /* chain position (lcf->steps) */
     ngx_queue_t               wait_q;    /* on wait_group->waiting */
     ngx_http_xngin_group_t   *wait_group; /* held for a connecting conn
@@ -775,6 +778,7 @@ void        ngx_http_xngin_persist_save(ngx_http_request_t *r,
 void        ngx_http_xngin_timeout(ngx_event_t *ev);
 ngx_int_t   ngx_http_xngin_hdr_unset(ngx_http_request_t *r,
                                            ngx_str_t *name);
+ngx_int_t   ngx_http_xngin_hdr_copy(ngx_http_request_t *r);
 ngx_uint_t  ngx_http_xngin_range_forwarded(ngx_http_request_t *r,
                 ngx_uint_t fail);
 extern u_char  ngx_http_xngin_range_agent[];

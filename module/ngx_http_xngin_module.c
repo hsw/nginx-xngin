@@ -2066,6 +2066,15 @@ ngx_http_xngin_range_strip(ngx_http_request_t *r,
         return NGX_OK;
     }
 
+    /* a subrequest started before this (a mirror an earlier location of
+       a redirected request started, still to run) reads the list
+       through its struct copy of headers_in: compact a copy instead,
+       or the subrequest sees the slid elts under its old length.  Any
+       live subrequest holds a count ref */
+    if (r->main->count > 1 && ngx_http_xngin_hdr_copy(r) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
     /* hdr_unset compacts the list: the surviving headers slide
        forward, so a pointer into it would name another header */
     keep = ngx_palloc(r->pool, sizeof(ngx_table_elt_t));

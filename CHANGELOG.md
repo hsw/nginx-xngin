@@ -412,6 +412,10 @@
   itself (static files, `proxy_force_ranges on`, cache). The client
   now gets nginx's `416`, and the keep-alive connection stays usable
   (#34)
+- Stripping `Range` on a request that reached its hold location by an
+  internal redirect compacted the header list a mirror subrequest
+  started earlier still shares: the mirror lost a header and sent
+  another twice. The request now strips its own copy of the list
 - JA4H: the cookie field count had no cap. A Cookie of `;` is one
   field per byte, each one pushed into a doubling array and sorted, so
   any client could buy a large sort and pool allocation per request.

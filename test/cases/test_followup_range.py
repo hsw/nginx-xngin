@@ -333,6 +333,97 @@ def test_subrequest_does_not_strip_range(stack, raw_backend, tmp_path):
     assert _upstream_ranges(be) == [True], be.hits
 
 
+MIRROR_CASES = {
+    # case -> (xngin_internal of the hop location, the mirror locations
+    # inspected with an agent hdr-set, extra client headers)
+    "internal_off": ("off", False, 0),
+    "internal_on": ("on", False, 0),
+    "mirror_hdr_set": ("off", True, 0),
+    # a second mirror whose verdict comes late forwards after the first
+    # mirror's verdict changed that mirror's headers; over 20 headers
+    # put the list in two parts
+    "two_mirrors_multipart": ("off", True, 24),
+}
+
+
+@pytest.mark.parametrize("case", list(MIRROR_CASES))
+def test_hop_strip_keeps_pending_mirror_headers(stack, raw_backend,
+                                                tmp_path, case):
+    """a mirror started by the first location runs only after the main
+    request's error_page hop into a hold location (`xngin_internal off`
+    or inspecting the request again) has stripped Range. The mirror
+    shares the main request's header list: it must still send every
+    client header once, Range included, while the main request's
+    upstream sees no Range. Headers an agent sets or unsets on the
+    first mirror change that mirror's request only, not a second
+    mirror's that shares the same list"""
+    internal, hdr_set, extra = MIRROR_CASES[case]
+    two = extra > 0
+    www = tmp_path / "www"
+    www.mkdir()
+    seen = {"/mirror1": [], "/mirror2": []}
+
+    def mirror(path):
+        def h(c, req):
+            seen[path].append(req.raw)
+            c.sendall(http_resp(200, {}, b"M"))
+        return h
+    be = _ranged_be(raw_backend, INJECT)
+    mbe = raw_backend({p: mirror(p) for p in seen})
+    mdirs = ("xngin_enable on; xngin_group waf; xngin_timeout 2s;"
+             if hdr_set else "")
+    mlocs = [1, 2] if two else [1]
+    blocks = (f"location = /f {{ "
+              + "".join(f"mirror /m{i}; " for i in mlocs)
+              + f"root {www}; error_page 404 = @px; }}\n"
+              f"location @px {{ {HOLD} xngin_internal {internal}; "
+              f"proxy_pass http://{be.addr}; }}\n"
+              + "".join(f"location = /m{i} {{ internal; {mdirs} "
+                        f"proxy_pass http://{mbe.addr}/mirror{i}; }}\n"
+                        for i in mlocs) + NEXT)
+    change = {"action": "allow", "hdr_set": {"x-added": "1"}}
+    if two:
+        change["hdr_unset"] = ["x-h00"]
+    agent = rules(default=change) if hdr_set else rules()
+    if two:
+        agent = rules(req_rules=[
+            {"match": {"uri_contains": "/m1"}, "verdict": change},
+            {"match": {"uri_contains": "/m2"},
+             "verdict": {"action": "allow"},
+             "behavior": {"delay_ms": 300}}])
+    s = stack(agents_rules=[agent], loc_blocks=blocks).start()
+    names = [b"range", b"host", b"accept"]
+    hdrs = _hdrs("range_first") + "".join(
+        f"X-H{i:02d}: v{i}\r\n" for i in range(extra))
+    names += [f"x-h{i:02d}".encode() for i in range(extra)]
+    wire, _, _ = raw_exchange(s.listen_port, _pipe("/f", hdrs))
+    resps, tail = split_responses(wire)
+    _assert_full_200(wire, resps, tail, INJECT)
+    _no_range_upstream(be)
+    deadline = time.time() + 3
+    while (not all(seen[f"/mirror{i}"] for i in mlocs)
+           and time.time() < deadline):
+        time.sleep(0.05)
+
+    def lines(i):
+        raw = seen[f"/mirror{i}"]
+        assert raw, f"mirror {i} never reached"
+        return raw[0], [ln.split(b":")[0].lower() for ln in
+                        raw[0].split(b"\r\n\r\n")[0].split(b"\r\n")[1:]]
+    raw, got = lines(1)
+    gone = [b"x-h00"] if two else []
+    for name in names:
+        assert got.count(name) == (name not in gone), raw
+    if hdr_set:
+        assert got.count(b"x-added") == 1, raw
+        assert not any("x-added" in h for _, _, h in be.hits), be.hits
+    if two:
+        raw, got = lines(2)
+        for name in names:
+            assert got.count(name) == 1, raw
+        assert b"x-added" not in got, raw
+
+
 @pytest.mark.parametrize("order", ORDERS)
 def test_held_range_big_body_matches_content_length(stack, order):
     """512 KiB held body with proxy_force_ranges: 200 and exactly
