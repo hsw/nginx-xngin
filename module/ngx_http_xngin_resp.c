@@ -57,6 +57,7 @@ static void ngx_http_xngin_tap_last(ngx_http_xngin_ctx_t *rctx,
 static ngx_uint_t ngx_http_xngin_resp_upstream(ngx_http_request_t *r);
 static ngx_uint_t ngx_http_xngin_resp_from_cache(ngx_http_request_t *r);
 static ngx_uint_t ngx_http_xngin_resp_cache_body(ngx_http_request_t *r);
+static ngx_uint_t ngx_http_xngin_resp_upstream_done(ngx_http_request_t *r);
 static void ngx_http_xngin_resp_nostore(ngx_http_request_t *r);
 
 
@@ -2207,6 +2208,32 @@ ngx_http_xngin_resp_upstream(ngx_http_request_t *r)
 
 
 /*
+ * the upstream read its body to the end, as ngx_http_upstream_process_
+ * request decides before its finalize(0): upstream_done, or EOF on a
+ * close-delimited body.  With aio threads copy_filter may still be
+ * reading what the event pipe wrote to a temp file, and passes those
+ * bufs on after that finalize
+ */
+static ngx_uint_t
+ngx_http_xngin_resp_upstream_done(ngx_http_request_t *r)
+{
+    ngx_event_pipe_t  *p;
+
+    if (r->upstream == NULL || !r->upstream->buffering) {
+        return 0;
+    }
+
+    p = r->upstream->pipe;
+
+    if (p == NULL || p->upstream_error) {
+        return 0;
+    }
+
+    return p->upstream_done || (p->upstream_eof && p->length == -1);
+}
+
+
+/*
  * hold: the module answers in place of the upstream body (fail policy,
  * deny, replacement) or passes it through uninspected (over the cap):
  * keep it out of proxy_cache.  Only before the cache commit.  In the
@@ -2266,7 +2293,8 @@ ngx_http_xngin_resp_collect(ngx_http_request_t *r,
     rctx = ctx->resp_ctx;
 
     if (ctx->resp_upstream_live && r->upstream->cleanup == NULL
-        && !ctx->resp_body_done && !ngx_http_xngin_resp_from_cache(r))
+        && !ctx->resp_body_done && !ngx_http_xngin_resp_from_cache(r)
+        && !ngx_http_xngin_resp_upstream_done(r))
     {
         /*
          * upstream already finalized (u->cleanup NULLed at the top of
@@ -2274,12 +2302,14 @@ ngx_http_xngin_resp_collect(ngx_http_request_t *r,
            earlier) yet the body isn't marked done.  A terminal marker
            can legitimately arrive here: event_pipe pushes LAST through
            ngx_http_send_special AFTER finalize — those bufs must run
-           the normal path so resp_body_done gets set.  Anything else
-           (a FLUSH marker, or the write handler re-filtering NULL)
-           means upstream died mid-hold — nothing ever reached the
-           client (held headers included), so emit the fail-policy
-           answer ourselves: partial held response under fail open,
-           the 503 under fail close.
+           the normal path so resp_body_done gets set.  So do body bufs
+           of an upstream that ended cleanly (aio threads: copy_filter
+           still reading the temp file).  Anything else (a FLUSH
+           marker, or the write handler re-filtering NULL) means
+           upstream died mid-hold — nothing ever reached the client
+           (held headers included), so emit the fail-policy answer
+           ourselves: partial held response under fail open, the 503
+           under fail close.
          */
         for (cl = in; cl; cl = cl->next) {
             if (cl->buf && cl->buf->last_buf) {
