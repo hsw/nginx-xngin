@@ -105,8 +105,9 @@ ngx_http_xngin_early_hints_filter(ngx_http_request_t *r)
  * As an HTTP_FILTER module ordered before ngx_http_copy_filter_module
  * we sit directly below it, so copy_filter reads file-backed bodies into
  * memory when a filter asks (filter_need_in_memory): hold always does, a
- * tap does for an upstream response (a proxy_cache file or a spilled
- * temp file).  A tapped static file keeps its file bufs.
+ * tap with a nonzero window does for an upstream response (a
+ * proxy_cache file or a spilled temp file).  A tapped static file keeps
+ * its file bufs.
  */
 
 static ngx_int_t
@@ -1715,8 +1716,13 @@ ngx_http_xngin_tap_open(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
        is written to the cache file first, a slow client spills it to a
        temp file): have copy_filter read them into memory, or the copy
        would end at the first one.  copy_filter latches this on its first
-       body call, so the rest of the body is read too, past the cap */
-    if (rctx->body_stream && ngx_http_xngin_resp_upstream(r)) {
+       body call, so the rest of the body is read too, past the cap.
+       A headers-only tap (xngin_res_body_max 0) copies nothing */
+    lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
+
+    if (rctx->body_stream && lcf->res_body_max
+        && ngx_http_xngin_resp_upstream(r))
+    {
         r->filter_need_in_memory = 1;
     }
 
@@ -1724,7 +1730,6 @@ ngx_http_xngin_tap_open(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
         /* no body: the NOTIFY is everything */
         ngx_http_xngin_tap_finish(rctx, 0);
     } else {
-        lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
         ngx_add_timer(rctx->timer, lcf->tap_timeout);
     }
 

@@ -150,10 +150,11 @@ for the agent.
     a cacheable response from byte 0 (nginx writes it to the cache temp
     file and sends it from there; `proxy_store` too), a cache hit, and a
     body from where it spilled to a temp file (the client reads slower
-    than the upstream sends). For a tap that opened with a body, the
-    module has nginx's copy filter read such buffers into memory, as hold
-    does, so the agent gets the body up to the cap. The cost is one more
-    read of the whole body from the file, past the cap and after the tap
+    than the upstream sends). For a tap that opened with a body and a
+    nonzero `xngin_res_body_max`, the module has nginx's copy filter read
+    such buffers into memory, as hold does, so the agent gets the body
+    up to the cap. The cost is one more read of the whole body from the
+    file, past the cap and after the tap
     ended (blocking unless `aio threads` is on, as for any file nginx
     reads into memory), and nginx's `output_buffers` (default 2 × 32 KiB)
     for each tapped response in flight.

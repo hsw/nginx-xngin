@@ -495,9 +495,10 @@ The stream ends with:
   response goes on unchanged), the next body bytes are file-backed
   and not an upstream response (a static file with sendfile: the engine
   reads no file; for an upstream response, a cache file or a spilled
-  temp file, it has nginx read the body into memory), or the next frame
-  would take the conn's send queue to its `send_queue` mark (half of it
-  when the group also serves request inspection or hold).
+  temp file, it has nginx read the body into memory, unless
+  `xngin_res_body_max` is 0), or the next frame would take the conn's
+  send queue to its `send_queue` mark (half of it when the group also
+  serves request inspection or hold).
 - `ABORT`: the request ended before the copy did (client gone, upstream
   error), or the engine failed to queue a frame.
 - no further frame: the agent sent a VERDICT (it stops the copy), or the

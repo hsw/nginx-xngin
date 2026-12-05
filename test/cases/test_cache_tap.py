@@ -164,6 +164,7 @@ def cached(stack, tmp_path):
       /hp/ hold, cached, xngin_res_body_max 64k (oversize pass)
       /tt/ async tap, cached, xngin_tap_timeout 300ms
       /tq/ async tap, cached, xngin_res_body_max 1m
+      /t0/ async tap, cached, xngin_res_body_max 0 (headers only)
       /hs/ internal static files from s.www, hold, sendfile on
       /hx/ hold, uncached, sendfile on; error_page 404 -> /hs/e.html
       /he/ hold, cached; error_page 404 -> /hs/e.html
@@ -221,6 +222,8 @@ def cached(stack, tmp_path):
                 f"        location /tt/ {{ {tc} xngin_tap_timeout 300ms; "
                 f"{pp} }}\n"
                 f"        location /tq/ {{ {tc.replace('64k', '1m')} "
+                f"{pp} }}\n"
+                f"        location /t0/ {{ {tc.replace('64k', '0')} "
                 f"{pp} }}\n"
                 f"        location /hs/ {{ internal; alias {www}/; "
                 "types { text/html html; } "
@@ -651,6 +654,43 @@ def test_tap_uncached_sendfile_full_copy(cached, proto):
     st, _, got, _, _ = _get_checked(s, proto, "/u/p")
     assert st == 200 and got == body
     _check_tap(_agent_stream(s, "/u/p"), body)
+    _no_alerts(s)
+
+
+@functools.lru_cache(maxsize=None)
+def _has_debug():
+    """this nginx was built --with-debug (debug log lines)"""
+    out = subprocess.run([stacklib.NGINX_BIN, "-V"], capture_output=True,
+                         text=True, timeout=30)
+    return "--with-debug" in out.stderr
+
+
+@pytest.mark.parametrize("loc", ["/t0/", "/t/"])
+def test_tap_window_zero_cache_miss_not_read(cached, tmp_path, loc):
+    """a headers-only tap (xngin_res_body_max 0) copies no body bytes:
+    a cacheable MISS keeps its file bufs and nginx's copy filter reads
+    none of them into memory (no file read in the debug log).  /t/, a
+    64 KiB window, has the body read from the cache temp file"""
+    if not _has_debug():
+        pytest.skip("nginx built without --with-debug")
+    body = _body_of(SIZES["1m"])
+    dbg = tmp_path / "debug.log"
+    be, s = cached("h1", {f"{loc}w": _reply(body)},
+                   main_more=f"error_log {dbg} debug;\n")
+    st, hd, got, tail, _ = _get_checked(s, "h1", f"{loc}w?k=w")
+    assert st == 200 and hd.get("x-cache") == "MISS", (st, hd)
+    assert got == body and tail == b""
+
+    rs = _agent_stream(s, f"{loc}w")
+    assert len(rs) == 1 and rs[0]["last"] and rs[0]["trunc"], rs
+    assert rs[0]["len"] == (0 if loc == "/t0/" else CAP), rs
+
+    reads = [ln for ln in dbg.read_text(errors="replace").splitlines()
+             if " read: " in ln and "thread read: " not in ln]
+    if loc == "/t0/":
+        assert reads == [], reads[:3]
+    else:
+        assert reads, "the 64 KiB tap read no file"
     _no_alerts(s)
 
 
