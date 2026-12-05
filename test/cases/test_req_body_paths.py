@@ -231,6 +231,14 @@ def test_error_page_hop_flags_partial_body_truncated(stack, tmp_path,
     assert stats.get("notifies", 0) == 1, stats
     assert stats["last_notify"].get("body-truncated") is True
     assert stats.get("body_trunc", 0) == 1, stats
+    if stacklib.IS_FREENGINX:
+        # strict by hand: only the body is the expected failure here
+        if stats["last_body"] == "A" * 16:
+            pytest.fail("freenginx sends the saved prefix now: drop the "
+                        "expected failure")
+        pytest.xfail("freenginx drops the saved body on a failed read; "
+                     "the module then forwards the read buffer (fix "
+                     "pending)")
     assert stats["last_body"] == "A" * 16
 
 

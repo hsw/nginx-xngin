@@ -217,7 +217,7 @@ under `xngin_res_oversize pass`, or a type outside
 | `ssl_trusted_certificate <path>` | — | CA bundle verifying agent certs. **Required** with `ssl on`; the handshake fails on unverifiable agent certs |
 | `ssl_certificate <path>` | — | engine client certificate → mutual TLS. Requires `ssl_certificate_key` |
 | `ssl_certificate_key <path>` | — | private key for `ssl_certificate` |
-| `ssl_server_name <name>` | — | expected agent hostname: sent as SNI and verified against the cert SAN/CN. IP literals skip SNI |
+| `ssl_server_name <name>` | — | expected agent hostname: sent as SNI and verified against the cert SAN/CN. IP literals (`10.0.0.5`, `[::1]`) skip SNI and are matched against the cert's iPAddress SANs |
 
 `ssl` requires nginx built `--with-http_ssl_module`. TLS over Unix
 sockets is legal but pointless for same-host deployments; it's meant
@@ -232,7 +232,7 @@ Requires nginx built `--with-http_ssl_module` and OpenSSL >= 1.1.1.
 |---|---|---|
 | `xngin_tls_inspect on\|off` | off | capture the ClientHello on this server's SSL_CTX: raw bytes and a computed JA4 are stored per connection and forwarded in the NOTIFY (`ch-raw`, `ja4`). Set on the **default server** of each `listen` — the callback runs before SNI switching |
 | `xngin_h2_inspect on\|off` | off | capture the HTTP/2 connection fingerprint (`h2-fp`, Akamai format: SETTINGS pairs, connection WINDOW_UPDATE, PRIORITY frames, pseudo-header order) and the HTTP/3 fingerprint (`h3-fp`: control-stream SETTINGS + pseudo-header order) by teeing connection bytes. Independent of `xngin_tls_inspect`; covers TLS (h2 via ALPN), cleartext h2c prior-knowledge, and QUIC listeners. Set on the **default server** of each `listen` |
-| `xngin_tcp_inspect on\|off` | off | Linux only: sets `TCP_SAVE_SYN` on the listener and reads `TCP_SAVED_SYN` per accepted connection — emits the client's TCP-stack fingerprint `ja4t` (`$xngin_ja4t`, NOTIFY `ja4t`) and the SYN-TTL-derived half of `ja4l`. One server's flag covers every server sharing the `listen` address. Independent of `xngin_tls_inspect` (works on cleartext too) |
+| `xngin_tcp_inspect on\|off` | off | Linux only: sets `TCP_SAVE_SYN` on the listener and reads `TCP_SAVED_SYN` per accepted connection — emits the client's TCP-stack fingerprint `ja4t` (`$xngin_ja4t`, NOTIFY `ja4t`) and the SYN-TTL-derived half of `ja4l`. One server's flag covers every server sharing the `listen` address. MPTCP listeners (`listen ... multipath`) take no `TCP_SAVE_SYN` and are skipped. Independent of `xngin_tls_inspect` (works on cleartext too) |
 | `xngin_tls_deny <ja4>` | — | repeatable; aborts the TLS handshake (`illegal_parameter` alert) when the computed JA4 matches. Local/synchronous — no agent round-trip |
 
 ## Variables
@@ -298,6 +298,45 @@ of the same kind first). Dropped ops count in `xngin_status`
 
 Bans live in `xngin_ban_zone` when configured (cross-worker) or
 per-worker otherwise; they expire at `ttl` (capped at one day).
+
+## nginx forks
+
+The module builds against Angie and freenginx as against nginx (see
+the README for the verified versions). freenginx support is
+best-effort: CI builds and tests one stable release. Where they behave
+differently:
+
+- **Angie, `resolver`.** Angie gives every location without
+  `resolver` one that reads `/etc/resolv.conf`. For `server ...
+  resolve` the module counts only a resolver with servers listed in
+  the config, as on nginx: with none, agents keep their config-time
+  addresses and each worker logs a warning at start. A resolver that
+  reads another file (`resolver conf=/etc/xngin-resolv.conf;`) counts.
+  A bare `resolver conf;` (or `conf=/etc/resolv.conf`) has the same
+  shape as the implicit one and counts as none; list the name servers
+  (`resolver 10.0.0.53;` or `resolver 10.0.0.53 conf;`).
+- **Angie, `metric ... on=response`.** A response held by `xngin_response
+  on` reaches the client below Angie's metric filter, so the
+  `response` stage never sees it (allowed, replaced and fail-close
+  responses are not counted; status-only denies are). Count at
+  `on=end`, the default, which runs with the final status.
+- **Angie, `acme_http_port` in address form.** `acme_http_port
+  0.0.0.0:80;` plus a `listen 10.0.0.1:80;` without `bind` puts the
+  user address on ACME's listener, whose connection handler Angie
+  replaces. `xngin_h2_inspect` (h2c) and `xngin_tcp_inspect` then skip
+  that listener: no h2 fingerprint and no `ja4t` for that server. Use
+  the port-only form (`acme_http_port 80;`, the default) or `listen
+  ... bind`.
+- **freenginx ≥ 1.31.6, named captures.** A named regex capture
+  whose name is a writable builtin variable (`(?<limit_rate>...)`)
+  sets that builtin through its setter. In a `map` evaluated by
+  `xngin_var` under an async response tap, that setter runs when the
+  tap evaluates the vars (for `limit_rate`: the client response is
+  throttled only because the tap is on). Do not name captures after
+  writable builtins in maps that `xngin_var` reads.
+- **freenginx.** No 103 Early Hints and no `proxy_pass_trailers`: the
+  module's suppression of early hints under `xngin_response on` and
+  of upstream trailers on a replaced response have nothing to act on.
 
 ## Example
 

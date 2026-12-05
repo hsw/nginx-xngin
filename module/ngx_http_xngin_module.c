@@ -49,6 +49,10 @@ static char *ngx_http_xngin_group_arg(ngx_conf_t *cf, ngx_str_t *field,
 
 static ngx_int_t ngx_http_xngin_handler(ngx_http_request_t *r);
 static void ngx_http_xngin_body_post(ngx_http_request_t *r);
+static void ngx_http_xngin_post_phases(ngx_http_request_t *r);
+#if (XNGIN_POST_REQUEST_DUPS)
+static void ngx_http_xngin_run_phases_once(ngx_http_request_t *r);
+#endif
 static ngx_int_t ngx_http_xngin_terminal(ngx_http_request_t *r,
     ngx_http_xngin_ctx_t *ctx);
 static void ngx_http_xngin_req_cleanup(void *data);
@@ -550,8 +554,8 @@ ngx_http_xngin_group_resolver(ngx_conf_t *cf, ngx_http_xngin_group_t *g)
     ngx_http_core_loc_conf_t  *clcf;
 
     clcf = ngx_http_conf_get_module_loc_conf(cf, ngx_http_core_module);
-    if (clcf->resolver && clcf->resolver->connections.nelts
-        && (g->resolver == NULL || g->resolver->connections.nelts == 0))
+    if (ngx_http_xngin_resolver_set(clcf->resolver)
+        && !ngx_http_xngin_resolver_set(g->resolver))
     {
         g->resolver = clcf->resolver;
     }
@@ -2515,13 +2519,7 @@ ngx_http_xngin_body_post(ngx_http_request_t *r)
        posted so downstream phases can post subrequests (auth_request)
        back through the request conn handler */
     if (ctx->async || ctx->state == XNAP_ST_DONE) {
-        r->write_event_handler = ngx_http_core_run_phases;
-        if (r != r->main) {
-            /* see ngx_http_xngin_resume: a posted conn event alone
-               cannot reach a suspended subrequest */
-            (void) ngx_http_post_request(r, NULL);
-        }
-        ngx_post_event(r->connection->write, &ngx_posted_events);
+        ngx_http_xngin_post_phases(r);
         return;
     }
 }
@@ -2713,16 +2711,69 @@ ngx_http_xngin_resume(ngx_http_request_t *r, ngx_int_t status)
      * which also runs posted requests — a synchronous run_phases from a
      * foreign event left auth_request/mirror subrequests parked forever.
      */
+    ngx_http_xngin_post_phases(r);
+}
+
+
+/* re-enter the phases from the request's posted write event */
+static void
+ngx_http_xngin_post_phases(ngx_http_request_t *r)
+{
     r->write_event_handler = ngx_http_core_run_phases;
-    if (r != r->main) {
-        /* a suspended subrequest is not c->data and has no conn event
-           of its own: park it on the main request's posted_requests
-           so the write event's ngx_http_run_posted_requests picks it
-           up — posting the conn event alone leaves it parked forever */
+
+    if (r != r->main && r->connection->data != r) {
+        /* a suspended subrequest that is not c->data (one postponed
+           behind another) has no conn event of its own: park it on the
+           main request's posted_requests so the write event's
+           ngx_http_run_posted_requests picks it up — posting the conn
+           event alone leaves it parked forever.  The active one (an
+           auth_request, a first SSI include) is run by the write event
+           itself: posting it too runs it again after it finished, and
+           nginx before 1.31.3 and freenginx 1.30 leave a finished
+           subrequest's run_phases handler in place, so a file it served
+           is sent twice */
+#if (XNGIN_POST_REQUEST_DUPS)
+        r->write_event_handler = ngx_http_xngin_run_phases_once;
+#endif
         (void) ngx_http_post_request(r, NULL);
     }
+
     ngx_post_event(r->connection->write, &ngx_posted_events);
 }
+
+
+#if (XNGIN_POST_REQUEST_DUPS)
+
+/*
+ * Here ngx_http_post_request() queues a request that is already queued
+ * once more (nginx 1.31.3+ and Angie skip it).  The postpone filter
+ * that makes the subrequest active before its posted run queues it
+ * again, and nginx 1.30 and freenginx 1.30 then serve it twice.  The
+ * first run drops the entries still queued for it: it stands for them,
+ * as the one entry nginx 1.31.3+ keeps does.
+ */
+static void
+ngx_http_xngin_run_phases_once(ngx_http_request_t *r)
+{
+    ngx_http_posted_request_t  **p;
+
+    r->write_event_handler = ngx_http_core_run_phases;
+
+    p = &r->main->posted_requests;
+
+    while (*p) {
+        if ((*p)->request == r) {
+            *p = (*p)->next;
+
+        } else {
+            p = &(*p)->next;
+        }
+    }
+
+    ngx_http_core_run_phases(r);
+}
+
+#endif
 
 static ngx_http_xngin_ctx_t *
 ngx_http_xngin_get_ctx(ngx_http_request_t *r, ngx_http_variable_value_t *v)

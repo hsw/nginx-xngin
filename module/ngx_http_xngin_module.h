@@ -5,6 +5,56 @@
 #include <ngx_core.h>
 #include <ngx_http.h>
 
+
+/* the nginx API level the code targets: freenginx keeps its own
+   version numbers and stays at the nginx API it forked from (1.25.x) */
+#if (defined freenginx)
+#define XNGIN_NGX_API  1025005
+#else
+#define XNGIN_NGX_API  nginx_version
+#endif
+
+/* ngx_http_post_request() queues a request that is already queued once
+   more, and a finished active subrequest keeps its write handler:
+   nginx before 1.31.3 and freenginx.  Angie 1.12 has the 1.31.3 fix */
+#if (!defined angie_version && XNGIN_NGX_API < 1031003)
+#define XNGIN_POST_REQUEST_DUPS  1
+#else
+#define XNGIN_POST_REQUEST_DUPS  0
+#endif
+
+/* a resolver with configured servers: nginx keeps them in an array,
+   Angie in a linked list.  Angie gives a location without `resolver`
+   one built from the literal `conf`, which reads /etc/resolv.conf: its
+   only server in the list is the 127.0.0.1:53 fallback, then both the
+   head and last_conf_connection.  That one does not count, as nginx's
+   empty implicit resolver does not; a resolver with inline servers or
+   `conf=` naming another file does.  A bare `resolver conf;` (or
+   `conf=/etc/resolv.conf`) has the implicit one's shape and counts as
+   none */
+#if (defined angie_version)
+#define XNGIN_ANGIE_RESOLV_CONF  "/etc/resolv.conf"
+#define ngx_http_xngin_resolver_set(rs)                                      \
+    ((rs) && (rs)->connections != NULL                                       \
+     && ((rs)->resolv_conf.len == 0                                          \
+         || (rs)->connections != (rs)->last_conf_connection                  \
+         || (rs)->resolv_conf.len != sizeof(XNGIN_ANGIE_RESOLV_CONF) - 1     \
+         || ngx_strncmp((rs)->resolv_conf.data, XNGIN_ANGIE_RESOLV_CONF,     \
+                        sizeof(XNGIN_ANGIE_RESOLV_CONF) - 1) != 0))
+#else
+#define ngx_http_xngin_resolver_set(rs)  ((rs) && (rs)->connections.nelts)
+#endif
+
+/* the location tree and location lists: nginx points at the core loc
+   conf, Angie at a ngx_http_core_loc_t that holds it */
+#if (defined angie_version)
+typedef ngx_http_core_loc_t  ngx_http_xngin_loc_t;
+#define ngx_http_xngin_loc_clcf(l)  ((l) ? (l)->conf : NULL)
+#else
+typedef ngx_http_core_loc_conf_t  ngx_http_xngin_loc_t;
+#define ngx_http_xngin_loc_clcf(l)  (l)
+#endif
+
 #if (NGX_SSL)
 #include <ngx_event_openssl.h>
 #endif

@@ -12,6 +12,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 import urllib.error
@@ -33,11 +34,56 @@ def _nginx_v():
 
 
 _v = _nginx_v()
+# nginx forks: Angie names itself in Server and -V, freenginx too
+IS_ANGIE = "Angie version" in _v
+IS_FREENGINX = "freenginx/" in _v
+SERVER_NAMES = ("nginx", "Angie", "freenginx")
 HAVE_H2 = "http_v2_module" in _v      # http2 on / h2c listeners
 HAVE_H3 = "http_v3_module" in _v      # listen quic / HTTP-3
 HAVE_AUTH = "http_auth_request_module" in _v  # auth_request directive
 HAVE_SLICE = "http_slice_module" in _v  # slice directive
 HAVE_JA4T = sys.platform == "linux"   # TCP_SAVE_SYN / TCP_SAVED_SYN
+
+
+def _version(name):
+    for line in _v.splitlines():
+        if line.startswith("nginx version: " + name + "/"):
+            return tuple(int(x) for x in
+                         line.split("/", 1)[1].split()[0].split("."))
+    return None
+
+
+# ngx_ssl_check_host() matches an IP address against the iPAddress SANs
+# only from nginx 1.31.7 and freenginx 1.29.1 on; Angie's and older
+# nginx's against the DNS SANs only
+SSL_IP_NAME_IP_SAN_ONLY = (not IS_ANGIE
+                           and ((_version("nginx") or (0,)) >= (1, 31, 7)
+                                or (_version("freenginx") or (0,))
+                                >= (1, 29, 1)))
+
+
+def _knows(directive):
+    """the server parses `directive` in a location: a probe for
+    features a fork may lack. Only "unknown directive" says no, so a
+    probe that breaks otherwise leaves the test to fail, not skip."""
+    with tempfile.TemporaryDirectory() as d:
+        conf = os.path.join(d, "probe.conf")
+        with open(conf, "w") as f:
+            f.write(f"pid {d}/probe.pid;\nevents {{}}\n"
+                    "http { server { listen 127.0.0.1:1; "
+                    f"location / {{ {directive} }} }} }}\n")
+        try:
+            out = subprocess.run([NGINX_BIN, "-t", "-q", "-p", d,
+                                  "-e", "stderr", "-c", conf],
+                                 capture_output=True, text=True,
+                                 timeout=10)
+        except OSError:
+            return True
+    return "unknown directive" not in out.stderr
+
+
+HAVE_EARLY_HINTS = _knows("early_hints 1;")  # not in freenginx
+HAVE_PROXY_TRAILERS = _knows("proxy_pass_trailers on;")  # not in freenginx
 
 try:
     _cv = subprocess.run(["curl", "--version"], capture_output=True,
@@ -219,7 +265,8 @@ class Agent:
             self.proc.wait()
 
 
-def gen_mtls_certs(root):
+def gen_mtls_certs(root, agent_san="DNS:localhost,IP:127.0.0.1",
+                   agent_cn="localhost"):
     """CA + agent server cert + engine client cert for agent mTLS."""
     def run(*a):
         subprocess.run(["openssl"] + list(a), check=True, capture_output=True)
@@ -237,15 +284,15 @@ def gen_mtls_certs(root):
         "-keyout", ca_key, "-out", ca, "-days", "1",
         "-subj", "/CN=xngin-test-ca")
 
-    # agent (TLS server) cert with SAN localhost + 127.0.0.1
+    # agent (TLS server) cert, by default SAN localhost + 127.0.0.1
     a_key, a_csr, a_crt = (os.path.join(root, "agent.key"),
                            os.path.join(root, "agent.csr"),
                            os.path.join(root, "agent.pem"))
     run("req", "-newkey", "rsa:2048", "-nodes", "-keyout", a_key,
-        "-out", a_csr, "-subj", "/CN=localhost")
+        "-out", a_csr, "-subj", f"/CN={agent_cn}")
     ext = os.path.join(root, "san.ext")
     with open(ext, "w") as f:
-        f.write("subjectAltName=DNS:localhost,IP:127.0.0.1\n")
+        f.write(f"subjectAltName={agent_san}\n")
     sign(a_csr, ca, ca_key, a_crt, ext)
 
     # engine (TLS client) cert
@@ -271,7 +318,7 @@ class Stack:
                  group_extra="", extra_groups=None,
                  loc_group="xngin_group waf;", server_blocks=None,
                  module_so=None, backend_delay=0, agent_ready=True,
-                 keepalive=1, worker_connections=512):
+                 keepalive=1, worker_connections=512, agent_san=None):
         self.module_so = MODULE_SO if module_so is None else module_so
         if sub:
             root = os.path.join(root, sub)
@@ -308,7 +355,11 @@ class Stack:
                 srv_extra = (f"listen {self.listen_port} quic;\n        "
                              + srv_extra)
 
-        certs = gen_mtls_certs(root) if mtls else None
+        # agent_san: the agent cert's subjectAltName (CN xngin-agent)
+        certs = None
+        if mtls:
+            certs = (gen_mtls_certs(root) if agent_san is None else
+                     gen_mtls_certs(root, agent_san, "xngin-agent"))
         agent_tls_cfg = ({"cert": certs["agent_cert"],
                           "key": certs["agent_key"],
                           "client_ca": certs["ca"]}
@@ -499,7 +550,7 @@ class Stack:
                 # Not the status: a stack whose default server is a
                 # vhost of its own answers the probe from there
                 st, hdrs, _ = self.request("/__xngin_probe__")
-                if st == 204 or hdrs.get("Server", "").startswith("nginx"):
+                if st == 204 or hdrs.get("Server", "").startswith(SERVER_NAMES):
                     return
             except Exception:
                 pass

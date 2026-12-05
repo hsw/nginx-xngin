@@ -102,6 +102,11 @@ def test_agent_conns_unchecked_when_events_follows_http(stack):
     assert ev in conf
     with open(s.conf, "w") as f:
         f.write(conf.replace(ev, "") + "\n" + ev + "\n")
+    if stacklib.IS_ANGIE:
+        # Angie ends the http block after the whole file is parsed:
+        # worker_connections is known, and 513 >= 512 is rejected
+        _fails(s, "worker_connections is 512")
+        return
     out = _ok(s)
     assert '"events" follows "http"' in out.stderr, out.stderr
 

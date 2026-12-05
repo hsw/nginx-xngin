@@ -16,7 +16,9 @@
 
 
 static ngx_http_output_header_filter_pt ngx_http_xngin_next_header;
+#if (XNGIN_NGX_API >= 1029000)
 static ngx_http_output_header_filter_pt ngx_http_xngin_next_hints;
+#endif
 static ngx_http_output_body_filter_pt   ngx_http_xngin_next_body;
 static ngx_uint_t                       ngx_http_xngin_store_warned;
 static ngx_uint_t                       ngx_http_xngin_slice_warned;
@@ -30,7 +32,9 @@ extern ngx_module_t ngx_http_slice_filter_module __attribute__((weak));
 extern ngx_module_t ngx_http_range_body_filter_module;
 
 
+#if (XNGIN_NGX_API >= 1029000)
 static ngx_int_t ngx_http_xngin_early_hints_filter(ngx_http_request_t *r);
+#endif
 static void    ngx_http_xngin_resp_terminate(ngx_http_xngin_ctx_t *ctx);
 static void    ngx_http_xngin_resp_timeout(ngx_event_t *ev);
 static void    ngx_http_xngin_resp_finalize_ev(ngx_event_t *ev);
@@ -65,10 +69,14 @@ ngx_http_xngin_filters_init(void)
     ngx_http_xngin_next_body = ngx_http_top_body_filter;
     ngx_http_top_body_filter = ngx_http_xngin_body_filter;
 
+#if (XNGIN_NGX_API >= 1029000)
     ngx_http_xngin_next_hints = ngx_http_top_early_hints_filter;
     ngx_http_top_early_hints_filter = ngx_http_xngin_early_hints_filter;
+#endif
 }
 
+
+#if (XNGIN_NGX_API >= 1029000)
 
 /* a 103 carries upstream headers to the client BEFORE the response
    verdict lands — res-hdr ops can never apply to what already went
@@ -87,6 +95,8 @@ ngx_http_xngin_early_hints_filter(ngx_http_request_t *r)
 
     return ngx_http_xngin_next_hints(r);
 }
+
+#endif
 
 
 /*
@@ -180,8 +190,10 @@ static ngx_http_xngin_res_slot_t  ngx_http_xngin_res_slots[] = {
       offsetof(ngx_http_headers_out_t, content_encoding), 0 },
     { ngx_string("www-authenticate"),
       offsetof(ngx_http_headers_out_t, www_authenticate), 0 },
+#if (XNGIN_NGX_API >= 1029007)
     { ngx_string("proxy-authenticate"),
       offsetof(ngx_http_headers_out_t, proxy_authenticate), 0 },
+#endif
     { ngx_string("link"),     offsetof(ngx_http_headers_out_t, link), 0 }
 };
 
@@ -539,7 +551,9 @@ ngx_http_xngin_resp_entity_scrub(ngx_http_request_t *r,
     r->headers_out.content_range = NULL;
     r->headers_out.accept_ranges = NULL;
     r->headers_out.www_authenticate = NULL;
+#if (XNGIN_NGX_API >= 1029007)
     r->headers_out.proxy_authenticate = NULL;
+#endif
     r->headers_out.expires = NULL;
     r->headers_out.etag = NULL;
     r->headers_out.cache_control = NULL;

@@ -97,13 +97,15 @@ def headers_block(order, scheme="https", authority="127.0.0.1",
 def h2_handshake(sock, settings, window_inc, priorities,
                  order="m,a,s,p", scheme="https",
                  authority="127.0.0.1", sid=3, path_idx=IDX_PATH,
-                 extra=None, timeout=5):
-    """Send preface + frames + one GET request; return bytes read back."""
+                 extra=None, timeout=5, raw=b""):
+    """Send preface + frames + one GET request; return bytes read back.
+    `raw`: extra frames sent right before HEADERS."""
     parts = [PREFACE, settings_frame(settings)]
     if window_inc:
         parts.append(window_update(0, window_inc))
     for psid, ex, dep, w in priorities:
         parts.append(priority_frame(psid, ex, dep, w))
+    parts.append(raw)
     block = headers_block(order, scheme=scheme, authority=authority,
                           extra=extra)
     parts.append(frame(HEADERS, 0x1 | 0x4, sid, block))  # END_STREAM|END_HEADERS

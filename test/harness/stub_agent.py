@@ -25,8 +25,10 @@ Rules JSON format:
 
 Special behaviors: delay_ms, drop (never answer), abort (ABORT frame),
 garbage (send malformed bytes instead of a frame), raw_hex (send these
-exact bytes instead of a verdict); response rules also take stall_ms
-(stop reading the conn for that long, then resume).
+exact bytes instead of a verdict), hold (keep the verdict back and send
+it in one write with the next request verdict on the conn); response
+rules also take stall_ms (stop reading the conn for that long, then
+resume).
 
 Misbehaving-agent hooks (top-level rules keys):
   "hello_seq": [{...}, ...]  per accepted conn, in order: AGENT_HELLO
@@ -276,6 +278,7 @@ class Conn:
         self.next_fid = {}
         self.w = None
         self.close_after = False   # hello_seq "close"
+        self.held = b""     # behavior.hold: verdicts sent with the next
 
     def hello_frame(self, max_frame=16384, max_streams=None):
         p = bytearray()
@@ -656,10 +659,15 @@ class Conn:
 
         stats.verdicts += 1
         payload = build_verdict(verdict)
-        return (xnap.enc_frame(xnap.FT_VERDICT, xnap.FL_FIN, sid, 0,
-                               payload)
-                + self.enc_stream_body(sid, behavior)
-                + self.enc_controls(behavior.get("control", [])))
+        out = (xnap.enc_frame(xnap.FT_VERDICT, xnap.FL_FIN, sid, 0,
+                              payload)
+               + self.enc_stream_body(sid, behavior)
+               + self.enc_controls(behavior.get("control", [])))
+        if behavior.get("hold"):
+            self.held += out
+            return None
+        out, self.held = self.held + out, b""
+        return out
 
     async def decide_res(self, sid, st):
         """Verdict for an http-response stream: rules under "res_rules",

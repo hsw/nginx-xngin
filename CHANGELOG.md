@@ -33,6 +33,9 @@
   compiles
 
 ### Added
+- Builds and runs on Angie 1.12.x and, best-effort, freenginx
+  1.30.x/1.31.x (CI: Angie 1.12.6, freenginx 1.30.3). Notes on where
+  they differ: config reference, *nginx forks*
 - `xngin_tap_timeout <time>` (server, location; 1ms–10m, default 10s):
   how long an async response tap may stay open before it ends
   `LAST|TRUNCATED` (was a fixed 10 s)
@@ -305,6 +308,26 @@
   instead of only under eviction pressure
 
 ### Fixed
+- An allowed subrequest that was the active request (an
+  `auth_request`, the first SSI include) was run a second time after
+  the verdict resumed it. On freenginx 1.30 an included file served
+  from disk was sent twice: "header already sent", and the page was
+  cut
+- nginx before 1.31.3 and freenginx: an SSI include allowed by the
+  same agent read that denied the include before it ran twice and the
+  page was lost ("header already sent")
+- Angie: a `resolver` in a later server{} was ignored for a group's
+  `resolve` servers once a location without one had referenced the
+  group, and with no `resolver` anywhere the agents were re-resolved
+  through `/etc/resolv.conf` without the warning nginx gives
+- Angie and nginx before 1.31.7: `ssl_server_name` set to an IP
+  address failed the agent certificate check when the certificate
+  named the address only in an iPAddress SAN
+- The module failed to build with `-Werror` and
+  `--without-pcre --without-http_rewrite_module` (unused variables)
+- freenginx: an MPTCP listener (`listen ... multipath`) with
+  `xngin_tcp_inspect on` logged a failed `setsockopt(TCP_SAVE_SYN)` at
+  every start
 - Five or more `xngin_agent_group` blocks crashed every worker on the
   first AGENT_HELLO: the group table moved when it grew past four
   entries and the agents kept the address of the old copy, whose
