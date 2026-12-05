@@ -109,7 +109,15 @@ not forwarded upstream where a response can be held (`xngin_enable on`,
 which are held but forward it, and 103 Early Hints are dropped
 wherever `xngin_response on` is set. Both are decided before the
 response's Content-Type is known, so `xngin_response_types` narrows
-neither. `async` does neither.
+neither. `async` does neither. A held response ignores the client's
+`Range`: the client gets `200` and the full body, also where nginx
+would range the response itself (static files, `proxy_force_ranges
+on`, cache, also on `xngin_internal off` hops) and for an
+unsatisfiable or multi-range `Range`; nginx does not add
+`Accept-Ranges` to a held response. A response the location passes
+without holding (e.g. a declared length over `xngin_res_body_max`
+under `xngin_res_oversize pass`, or a type outside
+`xngin_response_types`) is ranged by nginx as usual.
 
 **Async response tap** (`xngin_response async`; wire behaviour: SPEC
 §4.5.1). The tap is passive: the client response, the upstream request
