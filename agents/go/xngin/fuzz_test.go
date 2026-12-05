@@ -92,7 +92,7 @@ func FuzzFrames(f *testing.F) {
 		}
 		for _, fr := range frames {
 			_, _ = ParseKV(fr.Payload)
-			_, _, _, _ = parseNotify(fr.Payload)
+			_, _, _, _, _ = parseNotify(fr.Payload)
 			// decoded frames must re-marshal without panic
 			_ = fr.Marshal()
 		}

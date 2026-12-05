@@ -68,6 +68,11 @@ const (
 // DefaultMaxFrame is the SPEC default max-frame-size.
 const DefaultMaxFrame = 16384
 
+// MaxKVLDepth is the deepest KVL nesting the decoder accepts (SPEC
+// §3.2); a payload's KVL value is level 1. A deeper frame is
+// ErrProtocol.
+const MaxKVLDepth = 32
+
 // maxVarintLen is the longest valid varint encoding of a uint64.
 const maxVarintLen = 10
 
@@ -112,7 +117,17 @@ func appendSvarint(dst []byte, v int64) []byte {
 
 // ---------- value encode ----------
 
+// errKVLTooDeep: a value to encode nests KVLs past MaxKVLDepth, so
+// every peer would reject the frame (and close its conn).
+var errKVLTooDeep = fmt.Errorf("%w: KVL nested deeper than %d levels",
+	ErrProtocol, MaxKVLDepth)
+
 func appendValue(dst []byte, v Value) ([]byte, error) {
+	return appendValueAt(dst, v, 0)
+}
+
+// appendValueAt encodes v inside depth enclosing KVLs.
+func appendValueAt(dst []byte, v Value, depth int) ([]byte, error) {
 	switch t := v.(type) {
 	case nil:
 		return append(dst, VTNull), nil
@@ -160,10 +175,13 @@ func appendValue(dst []byte, v Value) ([]byte, error) {
 		}
 		return dst, nil
 	case []Pair:
+		if depth >= MaxKVLDepth {
+			return nil, errKVLTooDeep
+		}
 		var inner []byte
 		var err error
 		for _, p := range t {
-			inner, err = appendKV(inner, p.Name, p.Value)
+			inner, err = appendKVAt(inner, p.Name, p.Value, depth+1)
 			if err != nil {
 				return nil, err
 			}
@@ -177,9 +195,14 @@ func appendValue(dst []byte, v Value) ([]byte, error) {
 }
 
 func appendKV(dst []byte, name string, v Value) ([]byte, error) {
+	return appendKVAt(dst, name, v, 0)
+}
+
+func appendKVAt(dst []byte, name string, v Value, depth int) ([]byte,
+	error) {
 	dst = appendVarint(dst, uint64(len(name)))
 	dst = append(dst, name...)
-	return appendValue(dst, v)
+	return appendValueAt(dst, v, depth)
 }
 
 // KVPairs builds a KV payload from a map (order not preserved) or pairs.
@@ -203,8 +226,9 @@ func KVMap(m map[string]Value) []Pair {
 // ---------- decoding ----------
 
 type decoder struct {
-	buf []byte
-	pos int
+	buf   []byte
+	pos   int
+	depth int // KVLs enclosing the values decoded here
 }
 
 func (d *decoder) varint() (uint64, error) {
@@ -313,11 +337,14 @@ func (d *decoder) value() (Value, error) {
 		copy(out, b)
 		return out, nil
 	case VTKVL:
+		if d.depth >= MaxKVLDepth {
+			return nil, ErrProtocol
+		}
 		b, err := d.lenBytes()
 		if err != nil {
 			return nil, err
 		}
-		sub := &decoder{buf: b}
+		sub := &decoder{buf: b, depth: d.depth + 1}
 		var pairs []Pair
 		for {
 			name, v, err := sub.kv()

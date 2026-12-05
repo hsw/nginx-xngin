@@ -1,6 +1,8 @@
 package xngin
 
 import (
+	"bytes"
+	"errors"
 	"net"
 	"testing"
 )
@@ -140,6 +142,48 @@ func TestUintTagsDecodeAlike(t *testing.T) {
 		v, ok := PairsGet(pairs, "body-len")
 		if !ok || v != c.v {
 			t.Fatalf("tag %#x: got %#v", c.tag, v)
+		}
+	}
+}
+
+const kvlDepth = MaxKVLDepth
+
+// nestedKVL is a KVL levels deep, innermost holding one STR.
+func nestedKVL(levels int) []Pair {
+	v := []Pair{{"k", "v"}}
+	for i := 1; i < levels; i++ {
+		v = []Pair{{"k", v}}
+	}
+	return v
+}
+
+func TestKVLDepthCap(t *testing.T) {
+	for _, tc := range []struct {
+		levels int
+		ok     bool
+	}{{kvlDepth, true}, {kvlDepth + 1, false}} {
+		// the encoder refuses what the decoder would reject
+		enc, err := appendValue(nil, nestedKVL(tc.levels))
+		if (err == nil) != tc.ok ||
+			(err != nil && !errors.Is(err, ErrProtocol)) {
+			t.Fatalf("encode %d levels: err=%v", tc.levels, err)
+		}
+		val := deepKVL(tc.levels)
+		if tc.ok && !bytes.Equal(enc, val) {
+			t.Fatalf("encode %d levels: %x, want %x", tc.levels, enc, val)
+		}
+		d := &decoder{buf: val}
+		if _, err := d.value(); (err == nil) != tc.ok ||
+			(err != nil && !errors.Is(err, ErrProtocol)) {
+			t.Fatalf("value %d levels: err=%v", tc.levels, err)
+		}
+
+		payload := KVPairs(Pair{"action", "allow"})
+		payload = appendVarint(payload, uint64(len("vars")))
+		payload = append(append(payload, "vars"...), val...)
+		if _, err := ParseKV(payload); (err == nil) != tc.ok ||
+			(err != nil && !errors.Is(err, ErrProtocol)) {
+			t.Fatalf("payload %d levels: err=%v", tc.levels, err)
 		}
 	}
 }
