@@ -1933,10 +1933,60 @@ ngx_http_xngin_init_module(ngx_cycle_t *cycle)
 }
 
 
+/* master_process off: once a reload leaves the running config's cycle
+   without an open connection (no listening socket, its agents down),
+   ngx_clean_old_cycles frees that cycle's pool with the config in it.
+   Its conn and resolve timers would fire into the freed pool, and a
+   later reload or the stop would reach it through
+   ngx_http_xngin_running: cancel them and forget the config first */
+static void
+ngx_http_xngin_running_cleanup(void *data)
+{
+    ngx_http_xngin_main_conf_t  *mmcf = data;
+
+    ngx_uint_t                   i, j;
+    ngx_http_xngin_group_t     **g;
+    ngx_http_xngin_agent_t      *a;
+
+    if (ngx_http_xngin_running != mmcf) {
+        /* exit_process ran */
+        return;
+    }
+
+    ngx_http_xngin_running = NULL;
+
+    /* no gauge release: the reload took the config off the zone, or
+       dropped the module and with it the zone */
+    ngx_http_xngin_conn_free_worker(mmcf, (ngx_cycle_t *) ngx_cycle);
+
+    if (mmcf->groups == NULL) {
+        return;
+    }
+
+    g = mmcf->groups->elts;
+
+    for (i = 0; i < mmcf->groups->nelts; i++) {
+        if (g[i]->resolve_timer && g[i]->resolve_timer->timer_set) {
+            ngx_del_timer(g[i]->resolve_timer);
+        }
+
+        a = g[i]->agents.elts;
+        for (j = 0; j < g[i]->agents.nelts; j++) {
+            if (a[j].rctx) {
+                ngx_resolve_name_done(a[j].rctx);
+                a[j].rctx = NULL;
+                a[j].resolving = 0;
+            }
+        }
+    }
+}
+
+
 static ngx_int_t
 ngx_http_xngin_init_process(ngx_cycle_t *cycle)
 {
     ngx_http_xngin_main_conf_t *mmcf;
+    ngx_pool_cleanup_t         *cln;
 
     if (ngx_process != NGX_PROCESS_WORKER
         && ngx_process != NGX_PROCESS_SINGLE)
@@ -1954,6 +2004,17 @@ ngx_http_xngin_init_process(ngx_cycle_t *cycle)
 
     ngx_http_xngin_running = mmcf;
 
+    if (ngx_process == NGX_PROCESS_SINGLE) {
+        /* added after load_module's: runs before the module's unload */
+        cln = ngx_pool_cleanup_add(cycle->pool, 0);
+        if (cln == NULL) {
+            return NGX_ERROR;
+        }
+
+        cln->handler = ngx_http_xngin_running_cleanup;
+        cln->data = mmcf;
+    }
+
     return ngx_http_xngin_conn_init_worker(mmcf, cycle);
 }
 
@@ -1969,6 +2030,8 @@ ngx_http_xngin_exit_process(ngx_cycle_t *cycle)
     if (mmcf == NULL) {
         return;
     }
+
+    ngx_http_xngin_running = NULL;
 
     ngx_http_xngin_conn_free_worker(mmcf, cycle);
     ngx_http_xngin_gauges_release(mmcf);

@@ -1354,24 +1354,62 @@ def test_status_format_argument(tmp_path):
 # ---- master_process off: a reload keeps the old cycle running --------
 
 def _single_stack(stack):
-    """master_process off, a short ping interval: the running config's
-    agent conn pings every second, the dead group's conn retries its
-    connect; /shed/ counts on a keepalive client connection"""
+    """master_process off, daemon off (the stack's nginx Popen is nginx
+    itself, so its exit status is seen), a short ping interval: the
+    running config's agent conn pings every second, the dead group's
+    conn retries its connect; /kshed/ counts on a keepalive client
+    connection and answers from nginx itself, so the connection stays"""
     s = stack(agents_rules=[ALLOW], group_extra="ping_interval 1s;",
               loglevel="notice", extra_groups={DEAD: [_dead_sock()]},
-              loc_blocks=LOCS + "location = /st { xngin_status; }",
-              main_extra="log_format pidlog '$pid $uri $status';")
+              loc_blocks=f"""
+        location /kshed/ {{
+            xngin_enable on; xngin_group {DEAD}; xngin_mode async;
+            empty_gif;
+        }}
+        location = /st {{ xngin_status; }}
+""")
     with open(s.conf) as f:
         conf = f.read()
     with open(s.conf, "w") as f:
-        f.write(conf.replace("master_process on;", "master_process off;"))
-    return s.start()
+        f.write(conf.replace("master_process on;", "master_process off;")
+                    .replace("daemon on;", "daemon off;"))
+    s.start()
+    proc = s.procs[-1]
+    assert proc.poll() is None and proc.pid == s.master_pid()
+    return s, proc
 
 
 def _kget(kc, path):
     kc.request("GET", path)
     r = kc.getresponse()
     return r.status, r.read()
+
+
+def _stays_up(proc, sec, log):
+    end = time.monotonic() + sec
+    while time.monotonic() < end:
+        assert proc.poll() is None, f"exit status {proc.returncode}\n" + log()
+        time.sleep(0.1)
+
+
+def _quit(proc, log):
+    """graceful stop: exit_process runs, then nginx exits 0"""
+    proc.send_signal(signal.SIGQUIT)
+    try:
+        rc = proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        raise AssertionError("no exit on SIGQUIT\n" + log())
+    assert rc == 0, f"exit status {rc}\n" + log()
+
+
+def _single_reload(s, proc, conf):
+    with open(s.conf, "w") as f:
+        f.write(conf)
+    proc.send_signal(signal.SIGHUP)
+    _until(lambda: "reconfiguring" in s.error_log(),
+           why=lambda: s.error_log()[-2000:])
 
 
 @pytest.mark.parametrize("to", ["grown", "no_groups"])
@@ -1381,14 +1419,25 @@ def test_single_process_reload_new_zone(stack, to):
     client connections.  A reload that resizes the xngin_stats zone (an
     agent added) or drops it (no group left) unmaps the old segment, so
     the running config is taken off the zone: its counters and gauges
-    are left out from then on"""
-    s = _single_stack(stack)
-    pid = s.master_pid()
+    are left out from then on.  A graceful stop afterwards tears down
+    the running config's conns, not the new config's"""
+    s, proc = _single_stack(stack)
     assert not s.worker_pids()
 
-    # a keepalive client connection of the old cycle
+    def log():
+        out = s.error_log()
+        if to == "no_groups":
+            with open(os.path.join(s.root, "error.log")) as f:
+                out += f.read()
+        return out
+
+    # a keepalive client connection of the old cycle; no silent
+    # reconnect: a request on a closed connection raises
     kc = http.client.HTTPConnection("127.0.0.1", s.listen_port, timeout=5)
-    assert _kget(kc, "/shed/1")[0] == 200
+    kc.connect()
+    kc.auto_open = 0
+    sock = kc.sock
+    assert _kget(kc, "/kshed/1")[0] == 200
     st, body = _kget(kc, "/st")
     assert st == 200 and _group(json.loads(body), DEAD)["shed"] == 1, body
 
@@ -1403,37 +1452,101 @@ def test_single_process_reload_new_zone(stack, to):
                 .replace(f"listen 127.0.0.1:{s.listen_port};",
                          f"listen {s.listen_port};")
                 .replace("worker_processes 1;",
-                         "worker_processes 1;\nmaster_process off;"))
-    with open(s.conf, "w") as f:
-        f.write(conf)
-    os.kill(pid, signal.SIGHUP)
-    _until(lambda: "reconfiguring" in s.error_log(),
-           why=lambda: s.error_log()[-2000:])
-
-    def stays_up(sec):
-        end = time.monotonic() + sec
-        while time.monotonic() < end:
-            assert stacklib._alive(pid), s.error_log()[-2000:]
-            time.sleep(0.1)
+                         "worker_processes 1;\nmaster_process off;"
+                         "\ndaemon off;"))
+    _single_reload(s, proc, conf)
 
     # the old cycle's pings (one a second) and connect retries, then
-    # requests of its own: a counted step and a status read
-    stays_up(3.5)
-    # its proxy_pass gets no connection: nginx never set up the new
-    # cycle's connections (no init_process), hence a 500 and alerts
-    assert _kget(kc, "/shed/2")[0] in (200, 500)
+    # requests of its own on the same connection: a counted step and a
+    # status read
+    _stays_up(proc, 3.5, lambda: log()[-2000:])
+    assert _kget(kc, "/kshed/2")[0] == 200
     st, body = _kget(kc, "/st")
+    assert kc.sock is sock
     kc.close()
     doc = json.loads(body)
     assert st == 200 and all(g["stats"] is False for g in doc["groups"]) \
         and all(a["stats"] is False
                 for g in doc["groups"] for a in g["agents"]), body
-    stays_up(1)
-    log = s.error_log()
-    if to == "no_groups":
-        with open(os.path.join(s.root, "error.log")) as f:
-            log += f.read()
-    bad = [l for l in log.splitlines()
+    _stays_up(proc, 1, lambda: log()[-2000:])
+    _quit(proc, lambda: log()[-2000:])
+    bad = [l for l in log().splitlines()
            if re.search(r"\[(emerg|alert)\]", l)
            and "worker_connections are not enough" not in l]
-    assert not bad, log
+    assert not bad, log()
+
+
+def test_single_process_reload_old_cycle_freed(tmp_path):
+    """master_process off, no listening socket, a group whose agent is
+    down: after a reload nothing holds the old cycle open, so nginx
+    frees its pool 30s later (ngx_clean_old_cycles).  The running
+    config lives there: its conns' connect retry timers are cancelled
+    and it is forgotten first, so neither a timer nor the graceful stop
+    reaches the freed config"""
+    root = str(tmp_path)
+    conf = os.path.join(root, "nginx.conf")
+    so = stacklib.MODULE_SO
+    text = f"""
+{"load_module " + so + ";" if so else ""}
+error_log {root}/error.log notice;
+pid {root}/nginx.pid;
+worker_processes 1;
+master_process off;
+daemon off;
+events {{ worker_connections 64; }}
+http {{
+    xngin_agent_group g1 {{ server {_dead_sock()}; }}
+}}
+"""
+    with open(conf, "w") as f:
+        f.write(text)
+
+    def log():
+        with open(os.path.join(root, "error.log"), errors="replace") as f:
+            return f.read()[-3000:]
+
+    proc = subprocess.Popen([stacklib.NGINX_BIN, "-c", conf, "-p", root],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL)
+    try:
+        _until(lambda: os.path.exists(os.path.join(root, "nginx.pid")))
+        _stays_up(proc, 1.5, log)
+        proc.send_signal(signal.SIGHUP)
+        _until(lambda: "reconfiguring" in log(), why=log)
+        # the cleaner runs 30s after the reload; then a retry or two
+        _stays_up(proc, 33, log)
+        _quit(proc, log)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
+@pytest.mark.skipif("ASAN_OPTIONS" in os.environ,
+                    reason="the crash writes a sanitizer report")
+@pytest.mark.skipif(not stacklib.MODULE_SO,
+                    reason="a static module cannot be dropped")
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    "known limitation: with master_process off a reload that drops "
+    "load_module of xngin runs no xngin code, yet nginx unmaps the "
+    "xngin_stats zone the running config still counts into"))
+def test_single_process_reload_module_dropped(stack):
+    """master_process off: a reload to a config without the module.
+    The running config's connect retries write gauges into the unmapped
+    zone; documented in config-reference.md"""
+    s, proc = _single_stack(stack)
+    conf = f"""
+error_log {s.root}/logs/error.log notice;
+pid {s.root}/nginx.pid;
+worker_processes 1;
+master_process off;
+daemon off;
+events {{ worker_connections 64; }}
+http {{
+    access_log off;
+    server {{ listen {s.listen_port}; location / {{ return 204; }} }}
+}}
+"""
+    _single_reload(s, proc, conf)
+    _stays_up(proc, 3.5, lambda: s.error_log()[-2000:])
+    _quit(proc, lambda: s.error_log()[-2000:])

@@ -369,7 +369,10 @@ connections and starts none for the new one, yet unmaps the old zone
 when the new configuration resizes or drops it. So from the first
 reload on, the running configuration counts into nothing: its groups
 and agents show `"stats":false` and have no Prometheus series until
-nginx is restarted. With a master process reloads behave as above.
+nginx is restarted. Do not drop `load_module` of xngin in such a
+reload: no xngin code runs then to take the running configuration off
+the zone, and nginx crashes at its next agent connect, ping or
+counted request. With a master process reloads behave as above.
 
 **JSON** (`xngin_status;`):
 
