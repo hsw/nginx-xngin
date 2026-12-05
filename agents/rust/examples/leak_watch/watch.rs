@@ -58,6 +58,27 @@ pub struct Counters {
     pub hits: u64,
     /// events lost to a full queue
     pub events_dropped: u64,
+    /// taps whose sink was dropped before their end (ABORT, a repeated
+    /// NOTIFY, a lost conn, shutdown): not in `responses`
+    pub aborted: u64,
+}
+
+impl Counters {
+    /// The counters as a JSON object, keyed as in the stats line.
+    pub fn json(&self) -> Value {
+        json!({
+            "responses": self.responses,
+            "truncated": self.truncated,
+            "decode_partial": self.decode_partial,
+            "decode_error": self.decode_error,
+            "unsupported": self.unsupported,
+            "no_encoding": self.no_encoding,
+            "sniffed": self.sniffed,
+            "hits": self.hits,
+            "events_dropped": self.events_dropped,
+            "aborted": self.aborted,
+        })
+    }
 }
 
 impl fmt::Display for Counters {
@@ -66,7 +87,7 @@ impl fmt::Display for Counters {
         write!(
             f,
             "responses={} truncated={} decode_partial={} decode_error={} unsupported={} \
-             no_encoding={} sniffed={} hits={} events_dropped={}",
+             no_encoding={} sniffed={} hits={} events_dropped={} aborted={}",
             self.responses,
             self.truncated,
             self.decode_partial,
@@ -75,7 +96,8 @@ impl fmt::Display for Counters {
             self.no_encoding,
             self.sniffed,
             self.hits,
-            self.events_dropped
+            self.events_dropped,
+            self.aborted
         )
     }
 }
@@ -92,6 +114,9 @@ struct Atomics {
     sniffed: AtomicU64,
     hits: AtomicU64,
     events_dropped: AtomicU64,
+    aborted: AtomicU64,
+    /// hits per list entry, by index (logged or dropped)
+    pattern_hits: Vec<AtomicU64>,
 }
 
 /// Add one.
@@ -120,7 +145,28 @@ impl Atomics {
             sniffed: self.sniffed.load(Relaxed),
             hits: self.hits.load(Relaxed),
             events_dropped: self.events_dropped.load(Relaxed),
+            aborted: self.aborted.load(Relaxed),
         }
+    }
+}
+
+/// A live view of a [`Watch`]'s counters (see
+/// [`Watch::counters_handle`]).
+#[derive(Clone)]
+pub struct CountersHandle(Arc<Atomics>);
+
+impl CountersHandle {
+    pub fn counters(&self) -> Counters {
+        self.0.snapshot()
+    }
+
+    /// Hits per list entry, by index: `patterns()[i]` had `[i]` hits.
+    pub fn pattern_hits(&self) -> Vec<u64> {
+        self.0
+            .pattern_hits
+            .iter()
+            .map(|h| h.load(Relaxed))
+            .collect()
     }
 }
 
@@ -129,7 +175,7 @@ struct Inner {
     /// decoded bytes scanned per response (`--max-decoded`)
     max_decoded: usize,
     events: SyncSender<String>,
-    c: Atomics,
+    c: Arc<Atomics>,
 }
 
 /// The handler. Cheap to clone; every sink shares its state.
@@ -141,15 +187,28 @@ impl Watch {
     /// queue, one JSON line per hit.
     pub fn new(m: Matcher, max_decoded: usize, events: SyncSender<String>) -> Watch {
         Watch(Arc::new(Inner {
-            m,
             max_decoded,
             events,
-            c: Atomics::default(),
+            c: Arc::new(Atomics {
+                pattern_hits: m.patterns().iter().map(|_| AtomicU64::new(0)).collect(),
+                ..Atomics::default()
+            }),
+            m,
         }))
     }
 
+    /// The counters now (the tests read them here; the agent through a
+    /// [`CountersHandle`]).
+    #[allow(dead_code)]
     pub fn counters(&self) -> Counters {
         self.0.c.snapshot()
+    }
+
+    /// The counters without the rest of the watch: unlike a [`Watch`],
+    /// it holds no event sender, so it does not keep the writer's
+    /// queue open.
+    pub fn counters_handle(&self) -> CountersHandle {
+        CountersHandle(Arc::clone(&self.0.c))
     }
 }
 
@@ -216,7 +275,7 @@ fn lossy(b: Option<&[u8]>) -> Cow<'_, str> {
     String::from_utf8_lossy(b.unwrap_or(b""))
 }
 
-fn now() -> f64 {
+pub fn now() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
@@ -226,7 +285,7 @@ fn now() -> f64 {
 /// One JSON line. serde_json escapes quotes, backslashes and control
 /// characters; U+0085, U+2028 and U+2029 are escaped as well, since
 /// some JSON-lines readers split lines on them.
-fn json_line(v: &Value) -> String {
+pub fn json_line(v: &Value) -> String {
     let s = v.to_string();
     if !s.contains(['\u{85}', '\u{2028}', '\u{2029}']) {
         return s;
@@ -284,6 +343,8 @@ struct Sink {
     cur: Cursor,
     /// a body byte arrived
     got_body: bool,
+    /// counted in `responses`: a drop before that is an abort
+    ended: bool,
 }
 
 /// A decoder for `ce`, None if unsupported.
@@ -307,7 +368,8 @@ fn decoder(ce: &str, max_decoded: usize) -> Option<StreamDecoder> {
 impl Sink {
     /// The tap is over: count it and write the event of a hit.
     /// `engine_cut`: the engine cut the tap (BODY `LAST|TRUNCATED`).
-    fn end(&self, engine_cut: bool, o: Outcome) {
+    fn end(&mut self, engine_cut: bool, o: Outcome) {
+        self.ended = true;
         let c = &self.w.c;
         let truncated = engine_cut || self.cur.cut || o == Outcome::Capped;
         if truncated {
@@ -331,6 +393,7 @@ impl Sink {
     fn emit(&self, i: usize, truncated: bool) {
         let w = &self.w;
         inc(&w.c.hits);
+        inc(&w.c.pattern_hits[i]);
         let v = &self.view;
         let mut ev = json!({
             "ts": now(),
@@ -384,7 +447,8 @@ impl Sink {
     }
 
     /// A tap with an unsupported coding ends unscanned.
-    fn unsupported(&self) {
+    fn unsupported(&mut self) {
+        self.ended = true;
         let c = &self.w.c;
         inc(&c.unsupported);
         // last, as in `end`
@@ -416,6 +480,16 @@ impl Sink {
             Progress::Done(o) => self.end(engine_cut, o),
         }
         Flow::Stop
+    }
+}
+
+/// A sink the SDK drops without an end: after `Flow::Stop` (counted by
+/// then) or the tap's end before `LAST` (not counted yet: `aborted`).
+impl Drop for Sink {
+    fn drop(&mut self) {
+        if !self.ended {
+            inc(&self.w.c.aborted);
+        }
     }
 }
 
@@ -482,6 +556,7 @@ impl AgentHandler for Watch {
                 hit: None,
             },
             got_body: false,
+            ended: false,
         }))
     }
 

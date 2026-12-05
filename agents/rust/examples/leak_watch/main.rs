@@ -4,12 +4,17 @@
 //!
 //!   leak_watch --listen unix:/run/leak_watch.sock --pm-file phrases.txt \
 //!              [--pm-icase] [--events PATH|-] [--max-decoded N] \
-//!              [--stats-interval S] [--threads N] [--tap-max N]
+//!              [--stats-interval S] [--stats-json] [--threads N] [--tap-max N]
 //!   leak_watch --listen ADDR --re-file regexes.txt [--re-icase] \
 //!              [--re-window N] [...]
 //!
 //! Defaults: see `usage`. A bad command line or list exits with status
 //! 2; failing to open --events, start the runtime or listen, with 1.
+//! SIGTERM or SIGINT: stop listening, write the queued events and exit
+//! 0; if the writer is not done 5 s after the signal (or on a second
+//! signal), exit 1 with the events possibly lost counted as `lost`.
+//! SIGHUP: reopen --events (after a rotation renamed it). All three are
+//! handled from the start, before the lists load.
 //!
 //! nginx copies response bodies to the agent with `xngin_response
 //! async` (a tap: the client never waits for the agent). Each body is
@@ -22,7 +27,7 @@
 //! Two sizes, independent of each other:
 //! - the engine's `xngin_res_body_max`: raw (still coded) bytes the
 //!   engine copies; set in nginx, not here;
-//! - --max-decoded: decoded bytes scanned per response (default 64 KiB).
+//! - --max-decoded: decoded bytes scanned per response (default 256 KiB).
 //!
 //! --tap-max sets the SDK's tap budget per connection
 //! (`Server::max_tap_streams`, default twice `max_streams`); a tap
@@ -34,10 +39,14 @@ mod watch;
 
 use std::fs::OpenOptions;
 use std::io::{BufWriter, Write};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::mpsc::sync_channel;
-use std::time::Duration;
+use std::os::unix::fs::OpenOptionsExt;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::mpsc::{sync_channel, RecvTimeoutError};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
+use tokio::signal::unix::{signal, SignalKind};
+use tokio::sync::Notify;
 use xngin_rs::Server;
 
 use phrases::ListOpts;
@@ -52,8 +61,9 @@ macro_rules! say {
     }};
 }
 
-/// Default --max-decoded: 64 KiB of decoded body per response.
-const DEFAULT_MAX_DECODED: usize = 64 * 1024;
+/// Default --max-decoded: 256 KiB of decoded body per response (the
+/// README says how to size it).
+const DEFAULT_MAX_DECODED: usize = 256 * 1024;
 
 /// Default --stats-interval, in seconds.
 const DEFAULT_STATS_INTERVAL: u64 = 60;
@@ -84,6 +94,144 @@ fn put(w: &mut impl Write, mut line: String) {
     }
 }
 
+/// Open `--events` for appending. A file it creates gets mode 0640 (less
+/// the umask): events carry client addresses and full URIs. An existing
+/// file keeps its mode.
+fn open_events(path: &str) -> std::io::Result<std::fs::File> {
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o640)
+        .open(path)
+}
+
+/// Events the writer has handed to the output in a batch it finished
+/// (or failed to: see `write_errors`).
+static WRITTEN: AtomicU64 = AtomicU64::new(0);
+
+/// Events possibly lost when a stop gave up waiting for the writer: the
+/// ones still queued, plus the writer's unfinished batch (some of which
+/// may have reached the output).
+static LOST: AtomicU64 = AtomicU64::new(0);
+
+/// How long a stop waits for the writer, from the first stop signal.
+const STOP_WAIT: Duration = Duration::from_secs(5);
+
+/// How long after [`STOP_WAIT`] (or after a second stop signal) the
+/// watchdog ends the process, whatever main is blocked on.
+const STOP_MARGIN: Duration = Duration::from_millis(500);
+
+/// The first SIGTERM or SIGINT: when it came, and its name.
+static STOP: OnceLock<(Instant, &'static str)> = OnceLock::new();
+
+/// Set by a second SIGTERM or SIGINT: stop waiting for the writer.
+static HURRY: AtomicBool = AtomicBool::new(false);
+
+/// Set on SIGHUP: the writer reopens --events.
+static REOPEN: AtomicBool = AtomicBool::new(false);
+
+/// How often the idle writer looks at [`REOPEN`].
+const WRITER_TICK: Duration = Duration::from_millis(100);
+
+/// The most event lines the writer takes from the queue before it
+/// flushes and looks at [`REOPEN`]: a queue that never runs empty still
+/// lets a rotation through.
+const WRITER_BATCH: u64 = 256;
+
+/// Handle SIGTERM, SIGINT and SIGHUP from now on, on a thread of their
+/// own; called before anything slow, so a reload or a stop during
+/// startup does not kill the agent (SIGHUP's default action would).
+/// SIGHUP sets [`REOPEN`]. The first SIGTERM or SIGINT sets [`STOP`] and
+/// wakes `stop`; a later one sets [`HURRY`]. The thread writes nothing,
+/// so a stuck stderr cannot hold it, and it is the stop's watchdog: it
+/// exits 1 [`STOP_WAIT`] plus [`STOP_MARGIN`] after the first stop
+/// signal, or [`STOP_MARGIN`] after a second one.
+fn handle_signals(stop: Arc<Notify>) {
+    async fn until(t: Option<tokio::time::Instant>) {
+        match t {
+            Some(t) => tokio::time::sleep_until(t).await,
+            None => std::future::pending().await,
+        }
+    }
+    let (ok_tx, ok_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let rt = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt,
+            Err(e) => return drop(ok_tx.send(Err(e))),
+        };
+        rt.block_on(async move {
+            let (mut term, mut int, mut hup) = match (|| {
+                Ok((
+                    signal(SignalKind::terminate())?,
+                    signal(SignalKind::interrupt())?,
+                    signal(SignalKind::hangup())?,
+                ))
+            })() {
+                Ok(s) => {
+                    let _ = ok_tx.send(Ok(()));
+                    s
+                }
+                Err(e) => return drop(ok_tx.send(Err(e))),
+            };
+            let mut exit_at = None;
+            loop {
+                let name = tokio::select! {
+                    _ = hup.recv() => {
+                        REOPEN.store(true, Relaxed);
+                        continue;
+                    }
+                    _ = term.recv() => "SIGTERM",
+                    _ = int.recv() => "SIGINT",
+                    _ = until(exit_at) => std::process::exit(1),
+                };
+                let now = tokio::time::Instant::now();
+                if STOP.set((now.into_std(), name)).is_ok() {
+                    exit_at = Some(now + STOP_WAIT + STOP_MARGIN);
+                    stop.notify_one();
+                } else {
+                    HURRY.store(true, Relaxed);
+                    exit_at = exit_at.min(Some(now + STOP_MARGIN));
+                }
+            }
+        })
+    });
+    match ok_rx.recv() {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => fail(&format!("signals: {e}")),
+        Err(_) => fail("signals: the signal thread ended"),
+    }
+}
+
+/// After the first SIGTERM or SIGINT: wait for the writer until
+/// [`STOP_WAIT`] after the signal, or a second one. False: it did not
+/// finish.
+fn wait_for_writer(writer: &std::thread::JoinHandle<()>) -> bool {
+    let since = STOP.get().map_or_else(Instant::now, |s| s.0);
+    while !writer.is_finished() {
+        if HURRY.load(Relaxed) || since.elapsed() >= STOP_WAIT {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    true
+}
+
+/// SIGHUP: write out what the old file still has buffered, then go on in
+/// a fresh open of `path` (a rotation renamed the old one). If the open
+/// fails, keep writing to the old file.
+fn reopen(w: &mut BufWriter<Box<dyn Write + Send>>, path: &str) {
+    if let Err(e) = w.flush() {
+        write_failed(e);
+    }
+    match open_events(path) {
+        Ok(f) => *w = BufWriter::new(Box::new(f)),
+        Err(e) => say!("leak_watch: reopen {path}: {e}; still writing to the old file"),
+    }
+}
+
 /// A bad command line or list: exit 2.
 fn die(msg: &str) -> ! {
     say!("leak_watch: {msg}");
@@ -101,7 +249,7 @@ fn usage() -> ! {
         "usage: leak_watch --listen ADDR (--pm-file FILE [--pm-icase] |\n\
          \x20                 --re-file FILE [--re-icase] [--re-window {}])\n\
          \x20      [--events PATH|-] [--max-decoded {}] [--stats-interval {}]\n\
-         \x20      [--threads {}] [--tap-max N]",
+         \x20      [--stats-json] [--threads {}] [--tap-max N]",
         phrases::RE_WINDOW,
         DEFAULT_MAX_DECODED,
         DEFAULT_STATS_INTERVAL,
@@ -124,13 +272,14 @@ struct Opts {
     events: String,
     max_decoded: usize,
     stats_interval: u64,
+    stats_json: bool,
     threads: usize,
     tap_max: Option<u32>,
 }
 
 fn parse_args(args: &[String]) -> Opts {
     let (mut listen, mut pm_file, mut re_file, mut re_window) = (None, None, None, None);
-    let (mut pm_icase, mut re_icase) = (false, false);
+    let (mut pm_icase, mut re_icase, mut stats_json) = (false, false, false);
     let mut events = "-".to_string();
     let (mut max_decoded, mut stats_interval, mut threads) =
         (DEFAULT_MAX_DECODED, DEFAULT_STATS_INTERVAL, DEFAULT_THREADS);
@@ -141,6 +290,7 @@ fn parse_args(args: &[String]) -> Opts {
         match flag.as_str() {
             "--pm-icase" => pm_icase = true,
             "--re-icase" => re_icase = true,
+            "--stats-json" => stats_json = true,
             "--listen" => listen = Some(val()),
             "--pm-file" => pm_file = Some(val()),
             "--re-file" => re_file = Some(val()),
@@ -182,6 +332,7 @@ fn parse_args(args: &[String]) -> Opts {
         events,
         max_decoded,
         stats_interval,
+        stats_json,
         threads,
         tap_max,
     }
@@ -196,6 +347,8 @@ fn main() {
         })
         .collect();
     let o = parse_args(&args);
+    let stop = Arc::new(Notify::new());
+    handle_signals(stop.clone());
     // startup errors exit here, before anything listens
     let m = phrases::load(o.pm_file.as_deref(), o.re_file.as_deref(), &o.lists)
         .unwrap_or_else(|e| die(&e));
@@ -207,27 +360,76 @@ fn main() {
     let out: Box<dyn Write + Send> = if o.events == "-" {
         Box::new(std::io::stdout())
     } else {
-        let f = OpenOptions::new().create(true).append(true).open(&o.events);
-        Box::new(f.unwrap_or_else(|e| fail(&format!("{}: {e}", o.events))))
+        Box::new(open_events(&o.events).unwrap_or_else(|e| fail(&format!("{}: {e}", o.events))))
     };
-    std::thread::spawn(move || {
+    let path = (o.events != "-").then(|| o.events.clone());
+    let writer = std::thread::spawn(move || {
         let mut w = BufWriter::new(out);
-        while let Ok(line) = rx.recv() {
-            put(&mut w, line);
-            while let Ok(more) = rx.try_recv() {
-                put(&mut w, more);
+        loop {
+            match rx.recv_timeout(WRITER_TICK) {
+                Ok(line) => {
+                    put(&mut w, line);
+                    let mut n = 1;
+                    while n < WRITER_BATCH {
+                        let Ok(more) = rx.try_recv() else { break };
+                        put(&mut w, more);
+                        n += 1;
+                    }
+                    if let Err(e) = w.flush() {
+                        write_failed(e);
+                    }
+                    WRITTEN.fetch_add(n, Relaxed);
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                // every sender is gone: the queue is drained and flushed
+                Err(RecvTimeoutError::Disconnected) => break,
             }
-            if let Err(e) = w.flush() {
-                write_failed(e);
+            if REOPEN.swap(false, Relaxed) {
+                if let Some(p) = &path {
+                    reopen(&mut w, p);
+                }
             }
         }
     });
 
+    let pats = m.patterns().to_vec();
     let watch = Watch::new(m, o.max_decoded, tx);
-    let mut srv = Server::new(watch.clone());
+    // the stats need the counters only: a Watch kept here would keep
+    // the event queue open, and the writer could never be joined
+    let counts = watch.counters_handle();
+    let mut srv = Server::new(watch);
     srv.agent_id = "leak-watch/1.0".into();
     srv.max_tap_streams = o.tap_max;
     let stats = srv.stats();
+    let stats_json = o.stats_json;
+    let final_counts = counts.clone();
+    let stats_line = move || {
+        let (c, skipped, errors, lost) = (
+            counts.counters(),
+            stats.taps_skipped(),
+            WRITE_ERRORS.load(Relaxed),
+            LOST.load(Relaxed),
+        );
+        if !stats_json {
+            say!("leak_watch: stats {c} taps_skipped={skipped} write_errors={errors} lost={lost}");
+            return;
+        }
+        let mut v = c.json();
+        v["ts"] = watch::now().into();
+        v["taps_skipped"] = skipped.into();
+        v["write_errors"] = errors.into();
+        v["lost"] = lost.into();
+        // the entries that hit so far, in list order
+        v["pattern_hits"] = counts
+            .pattern_hits()
+            .iter()
+            .zip(&pats)
+            .filter(|(n, _)| **n > 0)
+            .map(|(n, p)| serde_json::json!({"matched": p, "hits": n}))
+            .collect::<Vec<_>>()
+            .into();
+        say!("{}", watch::json_line(&v));
+    };
 
     // a small fixed runtime: the default (a thread per core) mostly
     // burns CPU parking and stealing at this per-stream cost
@@ -236,6 +438,7 @@ fn main() {
         .enable_all()
         .build()
         .unwrap_or_else(|e| fail(&format!("runtime: {e}")));
+    let periodic = stats_line.clone();
     rt.block_on(async move {
         if o.stats_interval > 0 {
             let every = Duration::from_secs(o.stats_interval);
@@ -244,12 +447,7 @@ fn main() {
                 t.tick().await;
                 loop {
                     t.tick().await;
-                    say!(
-                        "leak_watch: stats {} taps_skipped={} write_errors={}",
-                        watch.counters(),
-                        stats.taps_skipped(),
-                        WRITE_ERRORS.load(Relaxed)
-                    );
+                    periodic();
                 }
             });
         }
@@ -257,8 +455,41 @@ fn main() {
             "leak_watch: listening on {} ({npat} {kind} patterns)",
             o.listen
         );
-        if let Err(e) = srv.listen(&o.listen).await {
-            fail(&format!("{}: {e}", o.listen));
+        tokio::select! {
+            r = srv.listen(&o.listen) => {
+                if let Err(e) = r {
+                    fail(&format!("{}: {e}", o.listen));
+                }
+            }
+            // a diagnostic that blocks (stderr on a full pipe) is
+            // bounded by the signal thread's watchdog
+            _ = stop.notified() => say!(
+                "leak_watch: {}, stopping",
+                STOP.get().map_or("a signal", |s| s.1)
+            ),
         }
     });
+    // stops accepting and ends every conn and sink (a tap still open
+    // counts as aborted); with them go the last event senders
+    drop(rt);
+    let finished = wait_for_writer(&writer);
+    if finished && writer.join().is_err() {
+        fail("the event writer panicked");
+    }
+    if !finished {
+        // every hit is in: the sinks are gone with the runtime
+        let c = final_counts.counters();
+        let queued = c.hits - c.events_dropped;
+        LOST.store(queued.saturating_sub(WRITTEN.load(Relaxed)), Relaxed);
+    }
+    if o.stats_interval > 0 {
+        stats_line();
+    }
+    if !finished {
+        say!(
+            "leak_watch: the event writer did not finish; at most {} events lost",
+            LOST.load(Relaxed)
+        );
+        std::process::exit(1);
+    }
 }

@@ -307,6 +307,11 @@
   zone first; it is now not cached instead. The cache and ban zones
   also set `log_nomem` off, so a full zone no longer logs a CRIT
   `ngx_slab_alloc() failed` for every store
+- h2 fingerprint: the capture buffer (up to 8 KiB) and the header
+  block buffer were freed only on the window-exceeded path; after a
+  fingerprint completed they stayed allocated for the life of the
+  connection. Both are freed once the fingerprint is done, and the
+  header block buffer frees its old copy when it grows
 - A deny or fail-close verdict for a client that had already gone
   finalized the request as 499 but nothing ran the posted terminate:
   the request, its log line and the client fd stayed until the next
