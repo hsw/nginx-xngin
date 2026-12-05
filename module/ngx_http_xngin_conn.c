@@ -76,31 +76,31 @@ xnap_enc_kv_str(u_char *p, const char *name, u_char *val, size_t len)
 static ngx_inline void
 ngx_http_xngin_conn_gauge(ngx_http_xngin_conn_t *c)
 {
-    ngx_http_xngin_gauge_t  *g;
+    ngx_http_xngin_gauge_t  *s;
 
-    g = c->agent->gauge;
-    if (g == NULL) {
+    s = c->agent->gauge;
+    if (s == NULL) {
         return;
     }
 
     if (c->gauge_ready != c->ready) {
-        g->ready += c->ready ? 1 : (ngx_atomic_uint_t) -1;
+        s->ready += c->ready ? 1 : (ngx_atomic_uint_t) -1;
         c->gauge_ready = c->ready;
     }
 
     if (c->gauge_down != c->down) {
-        g->down += c->down ? 1 : (ngx_atomic_uint_t) -1;
+        s->down += c->down ? 1 : (ngx_atomic_uint_t) -1;
         c->gauge_down = c->down;
     }
 
     if (c->gauge_streams != c->nstreams) {
-        g->streams += (ngx_atomic_uint_t) c->nstreams
+        s->streams += (ngx_atomic_uint_t) c->nstreams
                       - (ngx_atomic_uint_t) c->gauge_streams;
         c->gauge_streams = c->nstreams;
     }
 
     if (c->gauge_queued != c->out_bytes) {
-        g->queued += (ngx_atomic_uint_t) c->out_bytes
+        s->queued += (ngx_atomic_uint_t) c->out_bytes
                      - (ngx_atomic_uint_t) c->gauge_queued;
         c->gauge_queued = c->out_bytes;
     }

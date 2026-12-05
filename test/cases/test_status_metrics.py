@@ -1,6 +1,9 @@
-"""Instance-wide xngin_status counters (the xngin_stats shm zone): every
-worker reports the same group counters, and a reload keeps them by
-group name."""
+"""xngin_status on the xngin_stats shm zone: every worker reports the
+same instance-wide group counters and agent conn gauges.  Covers the
+counters across reloads, renames and a zone without room, the tap
+truncation reasons and $xngin_tap, the per-worker gauge slots (drain,
+killed worker, queued bytes), and the Prometheus output against the
+JSON."""
 
 import http.client
 import json
@@ -32,6 +35,22 @@ pytestmark = pytest.mark.skipif(sys.platform != "linux",
 
 def _dead_sock():
     return f"unix:/tmp/xngin-{os.getpid()}-nosuch-{free_port()}.sock"
+
+
+def _until(get, ok=bool, timeout=10.0, step=0.05, why=None):
+    """poll get() until ok(value); returns the value.  On timeout the
+    assertion shows why() or the last value"""
+    deadline = time.monotonic() + timeout
+    while True:
+        v = get()
+        if ok(v):
+            return v
+        assert time.monotonic() < deadline, why() if why else v
+        time.sleep(step)
+
+
+def _groups(doc):
+    return {x["name"]: x for x in doc["groups"]}
 
 
 # with workers > 1 the stack's listen is reuseport: each new
@@ -77,24 +96,22 @@ def _hit(s, n):
 
 
 def _counts(doc):
-    g = {x["name"]: x for x in doc["groups"]}
+    g = _groups(doc)
     return (g["waf"]["tap_sent"], g[DEAD]["shed"], g[DEAD]["tap_dropped"])
 
 
 def _wait_counts(s, want, timeout=10.0):
     """every worker's status shows `want`; taps count after the client
     got its response, so poll; then make sure nothing overshoots"""
-    deadline = time.monotonic() + timeout
-    while True:
-        docs = s.statuses()
-        got = {pid: _counts(d) for pid, d in docs.items()}
-        if all(v == want for v in got.values()):
-            break
-        assert time.monotonic() < deadline, (want, got)
-        time.sleep(0.05)
+    def got():
+        return {pid: _counts(d) for pid, d in s.statuses().items()}
+
+    docs = _until(s.statuses,
+                  lambda ds: all(_counts(d) == want for d in ds.values()),
+                  timeout, why=lambda: (want, got()))
     time.sleep(0.2)
-    got = {pid: _counts(d) for pid, d in s.statuses().items()}
-    assert all(v == want for v in got.values()), (want, got)
+    g = got()
+    assert all(v == want for v in g.values()), (want, g)
     return docs
 
 
@@ -109,10 +126,8 @@ def _reload(s, conf=None):
         with open(s.conf, "w") as f:
             f.write(conf)
     os.kill(s.master_pid(), signal.SIGHUP)
-    deadline = time.monotonic() + 10
-    while not (s.worker_pids() and s.worker_pids().isdisjoint(old)):
-        assert time.monotonic() < deadline, "reload did not take"
-        time.sleep(0.05)
+    _until(s.worker_pids, lambda p: p and p.isdisjoint(old),
+           why=lambda: "reload did not take")
     assert stacklib.wait_gone(old, 10), "old workers did not exit"
     s.wait_agents()
     assert "[emerg]" not in s.error_log()
@@ -158,7 +173,7 @@ def test_renamed_group_resets_alone(stack):
                .replace(f"xngin_group {DEAD};", "xngin_group lost;"))
     _reload(s, renamed)
     for doc in s.statuses().values():
-        g = {x["name"]: x for x in doc["groups"]}
+        g = _groups(doc)
         assert DEAD not in g
         assert g["waf"]["tap_sent"] == 6, g
         assert (g["lost"]["shed"], g["lost"]["tap_dropped"]) == (0, 0), g
@@ -175,16 +190,10 @@ def test_renamed_group_resets_alone(stack):
         "    xngin_agent_group lost ")
     _reload(s, grown)
     _hit(s, 1)
-    deadline = time.monotonic() + 10
-    while True:
-        docs = s.statuses()
-        gs = [{x["name"]: x for x in d["groups"]} for d in docs.values()]
-        got = [(g["waf"]["tap_sent"], g["lost"]["shed"],
-                g["lost"]["tap_dropped"], g["spare"]["shed"]) for g in gs]
-        if all(v == (7, 1, 1, 0) for v in got):
-            break
-        assert time.monotonic() < deadline, got
-        time.sleep(0.05)
+    _until(lambda: [(g["waf"]["tap_sent"], g["lost"]["shed"],
+                     g["lost"]["tap_dropped"], g["spare"]["shed"])
+                    for g in map(_groups, s.statuses().values())],
+           lambda got: all(v == (7, 1, 1, 0) for v in got))
     # the new segment's gauge slots: one conn per worker to the agent
     _wait_gauges(s, lambda d: _gauges(d)[:3] == (4, 0, 0))
 
@@ -232,10 +241,7 @@ def test_no_groups_no_zone(tmp_path):
                    check=True, capture_output=True)
     pidfile = os.path.join(root, "nginx.pid")
     try:
-        deadline = time.monotonic() + 10
-        while not os.path.exists(pidfile):
-            assert time.monotonic() < deadline
-            time.sleep(0.05)
+        _until(lambda: os.path.exists(pidfile))
         with open(pidfile) as f:
             master = int(f.read())
 
@@ -260,10 +266,8 @@ def test_no_groups_no_zone(tmp_path):
             with open(conf, "w") as f:
                 f.write(text)
             os.kill(master, signal.SIGHUP)
-            end = time.monotonic() + 10
-            while not (workers() and workers().isdisjoint(old)):
-                assert time.monotonic() < end, "reload did not take"
-                time.sleep(0.05)
+            _until(workers, lambda w: w and w.isdisjoint(old),
+                   why=lambda: "reload did not take")
             assert stacklib.wait_gone(old, 10)
 
         def metrics():
@@ -320,17 +324,14 @@ def test_rename_reloads_reuse_room(stack):
                           "http://backend; }\n"))
     s.start()
     assert s.request("/tap/x")[0] == 200
-    deadline = time.monotonic() + 10
-    while _group(s.status(), "waf")["tap_sent"] != 1:
-        assert time.monotonic() < deadline
-        time.sleep(0.05)
+    _until(lambda: _group(s.status(), "waf")["tap_sent"], lambda n: n == 1)
     with open(s.conf) as f:
         conf = f.read()
     # more renames than the zone has room for nodes (a few dozen)
     for i in range(1, 81):
         _reload(s, conf.replace("xngin_agent_group g000 ",
                                 f"xngin_agent_group g{i:03d} "))
-        g = {x["name"]: x for x in s.status()["groups"]}
+        g = _groups(s.status())
         assert set(g) == {"waf", f"g{i:03d}"}, g
         assert g["waf"]["tap_sent"] == 1, (i, g)
         # nothing left out: the reload got the room of freed nodes
@@ -358,10 +359,7 @@ def test_rapid_reloads_under_room_pressure(stack):
                           "http://backend; }\n"))
     s.start()
     assert s.request("/tap/x")[0] == 200
-    deadline = time.monotonic() + 10
-    while _group(s.status(), "waf")["tap_sent"] != 1:
-        assert time.monotonic() < deadline
-        time.sleep(0.05)
+    _until(lambda: _group(s.status(), "waf")["tap_sent"], lambda n: n == 1)
     with open(s.conf) as f:
         conf = f.read()
     master, gens, killed = s.master_pid(), set(), set()
@@ -382,10 +380,8 @@ def test_rapid_reloads_under_room_pressure(stack):
             f.write(conf.replace("xngin_agent_group g000 ",
                                  f"xngin_agent_group g{i:03d} "))
         os.kill(master, signal.SIGHUP)
-        deadline = time.monotonic() + 10
-        while not (s.worker_pids() - old):
-            assert time.monotonic() < deadline, s.error_log()[-2000:]
-            time.sleep(0.01)
+        _until(lambda: s.worker_pids() - old, step=0.01,
+               why=lambda: s.error_log()[-2000:])
         cur = s.worker_pids() - old
     assert stacklib.wait_gone(gens, 30), "old workers did not exit"
     # one more reload once they are gone: room for all
@@ -398,7 +394,7 @@ def test_rapid_reloads_under_room_pressure(stack):
     assert sum("exited on signal 9" in l
                for l in s.error_log().splitlines()) == len(killed)
     for doc in s.statuses().values():
-        g = {x["name"]: x for x in doc["groups"]}
+        g = _groups(doc)
         assert set(g) == {"waf", "g030"}, g
         assert g["waf"]["tap_sent"] == 1, g
         assert all("stats" not in x for x in g.values()), g
@@ -525,7 +521,8 @@ def test_trunc_reason_queue(stack):
                             "chunk": 8000, "pace": 0.02}})
     try:
         s = stack(agents_rules=[rules], group_extra="send_queue 16k;",
-                  main_extra=TAPLOG, loc_blocks=_tap_loc(be.port, "xngin_res_body_max 1m; "
+                  main_extra=TAPLOG,
+                  loc_blocks=_tap_loc(be.port, "xngin_res_body_max 1m; "
                                       "proxy_buffering off;")).start()
         assert raw_get(s.listen_port, "/t/prime")[0] == 200
         wait_stats(s.agents[0], lambda x: any(
@@ -675,14 +672,10 @@ def _per_conn_sum(docs, group="waf"):
 
 def _wait_gauges(s, pred, timeout=15.0):
     """poll until every worker's status satisfies pred"""
-    deadline = time.monotonic() + timeout
-    while True:
-        docs = s.statuses()
-        if all(pred(d) for d in docs.values()):
-            return docs
-        assert time.monotonic() < deadline, {
-            p: (_gauges(d), _gauges(d, DEAD)) for p, d in docs.items()}
-        time.sleep(0.1)
+    return _until(s.statuses, lambda ds: all(map(pred, ds.values())),
+                  timeout, 0.1, why=lambda: {
+                      p: (_gauges(d), _gauges(d, DEAD))
+                      for p, d in s.statuses().items()})
 
 
 def _idle(d):
@@ -754,10 +747,7 @@ def test_gauges_reload_drain(stack):
 
     old = s.worker_pids()
     os.kill(s.master_pid(), signal.SIGHUP)
-    deadline = time.monotonic() + 10
-    while not (s.worker_pids() - old):
-        assert time.monotonic() < deadline, "reload did not take"
-        time.sleep(0.05)
+    _until(lambda: s.worker_pids() - old, why=lambda: "reload did not take")
     s.wait_agents()
     # the new workers' conns plus the draining one's, its stream too
     docs = _wait_gauges(s, lambda d: _gauges(d)[0] == 5 * K
@@ -779,13 +769,7 @@ def test_gauges_killed_worker(stack):
     _wait_gauges(s, _idle)
     victim = min(s.worker_pids())
     os.kill(victim, signal.SIGKILL)
-    deadline = time.monotonic() + 10
-    while True:
-        pids = s.worker_pids()
-        if victim not in pids and len(pids) == 4:
-            break
-        assert time.monotonic() < deadline, pids
-        time.sleep(0.05)
+    _until(s.worker_pids, lambda p: victim not in p and len(p) == 4)
     s.wait_agents()
     docs = _wait_gauges(s, _idle)
     assert victim not in docs
@@ -870,25 +854,15 @@ def _reload_draining(s, conf):
     with open(s.conf, "w") as f:
         f.write(conf)
     os.kill(s.master_pid(), signal.SIGHUP)
-    deadline = time.monotonic() + 10
-    while not (s.worker_pids() - old):
-        assert time.monotonic() < deadline, (
-            "reload did not take", s.error_log()[-2000:])
-        time.sleep(0.05)
-    new = s.worker_pids() - old
+    new = _until(lambda: s.worker_pids() - old,
+                 why=lambda: ("reload did not take", s.error_log()[-2000:]))
     assert len(new) == 1
     s.wait_agents()
     return new.pop()
 
 
 def _status_of(s, pid):
-    deadline = time.monotonic() + 10
-    while True:
-        doc = s.status()
-        if doc["worker"] == pid:
-            return doc
-        assert time.monotonic() < deadline
-        time.sleep(0.05)
+    return _until(s.status, lambda d: d["worker"] == pid)
 
 
 NOROOM = "no room in the \"xngin_stats\" zone"
@@ -921,10 +895,7 @@ def test_reload_without_room_degrades(stack):
                   "location = /metrics { xngin_status prometheus; }\n"))
     s.start()
     assert s.request("/tap/x")[0] == 200
-    deadline = time.monotonic() + 10
-    while _group(s.status(), "waf")["tap_sent"] != 1:
-        assert time.monotonic() < deadline
-        time.sleep(0.05)
+    _until(lambda: _group(s.status(), "waf")["tap_sent"], lambda n: n == 1)
     with open(s.conf) as f:
         base = f.read()
     assert base.count("g00") == 3 and all(base.count(d) == 1 for d in ds)
@@ -966,7 +937,7 @@ def test_reload_without_room_degrades(stack):
         assert len(s.worker_pids()) > 2, "old workers did not stay"
 
         doc = _status_of(s, pid)
-        g = {x["name"]: x for x in doc["groups"]}
+        g = _groups(doc)
         assert set(g) == {"waf", name}, g
         assert g["waf"]["tap_sent"] == 1, g
         left = g[name]
@@ -1001,10 +972,8 @@ def test_reload_without_room_degrades(stack):
     assert "stats" not in g and g["shed"] == 0, g
     assert all("stats" not in a and "conns_ready" in a
                for a in g["agents"]), g
-    deadline = time.monotonic() + 10
-    while _group(s.status(), "waf")["tap_sent"] != 4:
-        assert time.monotonic() < deadline, s.status()
-        time.sleep(0.05)
+    _until(lambda: _group(s.status(), "waf")["tap_sent"], lambda n: n == 4,
+           why=s.status)
     log = s.error_log()
     assert "[emerg]" not in log and "[alert]" not in log
 
@@ -1188,7 +1157,8 @@ def test_prometheus_matches_json(stack, tmp_path):
                   group_extra="control_rate 1;",
                   main_extra="xngin_cache_zone vc:1m;",
                   loc_blocks=(
-                      f"location /tap/ {{ {tap} proxy_pass http://backend; }}\n"
+                      f"location /tap/ {{ {tap} "
+                      "proxy_pass http://backend; }\n"
                       f"location = /cap {{ {tap} xngin_res_body_max 4k; "
                       f"{pp} }}\n"
                       f"location = /tmo {{ {tap} xngin_tap_timeout 300ms; "
@@ -1225,14 +1195,9 @@ def test_prometheus_matches_json(stack, tmp_path):
                 + ["/flood"] + ["/c/k1"] * 4 + ["/c/k2"] + ["/c/n"] * 2)
         for p in reqs:
             assert raw_get(s.listen_port, p, timeout=10)[0] == 200, p
-        deadline = time.monotonic() + 10
-        while True:
-            g = group_stat(s)
-            if g["tap_sent"] == 11 and g["tap_trunc"] == 6 \
-                    and g["control_dropped"] >= 30:
-                break
-            assert time.monotonic() < deadline, g
-            time.sleep(0.05)
+        _until(lambda: group_stat(s),
+               lambda g: g["tap_sent"] == 11 and g["tap_trunc"] == 6
+               and g["control_dropped"] >= 30)
 
         hdrs, text, doc = _metrics_and_json(s)
         assert hdrs["content-type"] == PROM_CT, hdrs
@@ -1242,7 +1207,7 @@ def test_prometheus_matches_json(stack, tmp_path):
         for f in fams.values():
             assert f["help"] and f["type"]
 
-        gs = {x["name"]: x for x in doc["groups"]}
+        gs = _groups(doc)
         assert [gs["waf"][k] for k in GROUP_KEYS[:-1]] == [
             0, 0, 0, 11, 0, 2, 3, 0, 1], gs["waf"]
         assert (gs[DEAD]["shed"], gs[DEAD]["tap_dropped"]) == (3, 4)

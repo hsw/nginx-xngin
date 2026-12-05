@@ -10,8 +10,8 @@
  */
 
 
-#define XNGIN_NELTS(a)  (sizeof(a) / sizeof((a)[0]))
-#define XNGIN_NSTATS                                                          \
+#define XNAP_NELTS(a)  (sizeof(a) / sizeof((a)[0]))
+#define XNAP_NSTATS                                                           \
     (sizeof(ngx_http_xngin_group_stats_t) / sizeof(ngx_http_xngin_stat_t))
 
 
@@ -535,7 +535,7 @@ ngx_http_xngin_stats_zone_init(ngx_shm_zone_t *zone, void *data)
         if (onode) {
             dst = (ngx_http_xngin_stat_t *) &node->st;
             src = (ngx_http_xngin_stat_t *) &onode->st;
-            for (k = 0; k < XNGIN_NSTATS; k++) {
+            for (k = 0; k < XNAP_NSTATS; k++) {
                 dst[k].n = src[k].n;
             }
         }
@@ -592,7 +592,8 @@ ngx_http_xngin_gauge_claim(ngx_http_xngin_gauge_t *slot)
     /* a slot of a dead process this pid was reused from, then a free
        one, then one of a dead process no reader has freed yet */
     for (k = 0; k < NGX_MAX_PROCESSES; k++) {
-        if (slot[k].pid == me && ngx_http_xngin_gauge_take(&slot[k], me, me))
+        if (slot[k].pid == me
+            && ngx_http_xngin_gauge_take(&slot[k], me, me))
         {
             return &slot[k];
         }
@@ -715,8 +716,8 @@ typedef struct {
 } ngx_http_xngin_gauge_sum_t;
 
 
-/* the agent's gauges over the slots of live processes; the slot of a
-   dead one (a crashed worker) is zeroed and freed */
+/* adds the agent's gauges over the slots of live processes to *sum;
+   the slot of a dead one (a crashed worker) is zeroed and freed */
 static void
 ngx_http_xngin_gauge_sum(ngx_http_xngin_agent_t *a,
     ngx_http_xngin_gauge_sum_t *sum)
@@ -724,8 +725,6 @@ ngx_http_xngin_gauge_sum(ngx_http_xngin_agent_t *a,
     ngx_uint_t               k;
     ngx_atomic_uint_t        pid;
     ngx_http_xngin_gauge_t  *s;
-
-    ngx_memzero(sum, sizeof(ngx_http_xngin_gauge_sum_t));
 
     if (a->gauges == NULL) {
         return;
@@ -755,6 +754,7 @@ ngx_http_xngin_gauge_sum(ngx_http_xngin_agent_t *a,
         sum->queued += s->queued;
     }
 }
+
 
 /* ---------- output ---------- */
 
@@ -893,7 +893,7 @@ ngx_http_xngin_status_bound(ngx_http_xngin_main_conf_t *mmcf)
         /* the counters and tap_trunc, each a key of at most 24 chars
            + a number */
         n += ngx_http_xngin_json_len(&g[i].name) + 64
-             + (XNGIN_NSTATS + 1) * (24 + NGX_ATOMIC_T_LEN);
+             + (XNAP_NSTATS + 1) * (24 + NGX_ATOMIC_T_LEN);
         a = g[i].agents.elts;
         for (j = 0; j < g[i].agents.nelts; j++) {
             /* the address, keys, 4 gauges */
@@ -999,6 +999,7 @@ ngx_http_xngin_status_handler(ngx_http_request_t *r)
                                    sizeof(",\"stats\":false") - 1);
 
                 } else {
+                    ngx_memzero(&gs, sizeof(ngx_http_xngin_gauge_sum_t));
                     ngx_http_xngin_gauge_sum(&a[j], &gs);
                     p = ngx_sprintf(p, ",\"conns_ready\":%uA,"
                                        "\"conns_down\":%uA,"
@@ -1061,8 +1062,8 @@ typedef struct {
 } ngx_http_xngin_prom_family_t;
 
 
-#define XNGIN_PROM_STAT(f)  offsetof(ngx_http_xngin_group_stats_t, f)
-#define XNGIN_PROM_GAUGE(f) offsetof(ngx_http_xngin_gauge_sum_t, f)
+#define XNAP_PROM_STAT(f)  offsetof(ngx_http_xngin_group_stats_t, f)
+#define XNAP_PROM_GAUGE(f) offsetof(ngx_http_xngin_gauge_sum_t, f)
 
 static ngx_http_xngin_prom_family_t  ngx_http_xngin_prom_groups[] = {
 
@@ -1070,31 +1071,31 @@ static ngx_http_xngin_prom_family_t  ngx_http_xngin_prom_groups[] = {
       ngx_string("Async inspections not sent: no agent connection was "
                  "ready with a free stream and send queue room."),
       ngx_string("counter"), ngx_null_string, 1,
-      { { ngx_null_string, XNGIN_PROM_STAT(shed) } } },
+      { { ngx_null_string, XNAP_PROM_STAT(shed) } } },
 
     { ngx_string("xngin_held_total"),
       ngx_string("Requests held while no agent connection was ready."),
       ngx_string("counter"), ngx_null_string, 1,
-      { { ngx_null_string, XNGIN_PROM_STAT(held) } } },
+      { { ngx_null_string, XNAP_PROM_STAT(held) } } },
 
     { ngx_string("xngin_held_timeout_total"),
       ngx_string("Held requests whose xngin_timeout ran out while still "
                  "held."),
       ngx_string("counter"), ngx_null_string, 1,
-      { { ngx_null_string, XNGIN_PROM_STAT(held_timeout) } } },
+      { { ngx_null_string, XNAP_PROM_STAT(held_timeout) } } },
 
     { ngx_string("xngin_control_dropped_total"),
       ngx_string("CONTROL ops from agents that took no effect: over "
                  "control_rate, or no room in the ban store."),
       ngx_string("counter"), ngx_null_string, 1,
-      { { ngx_null_string, XNGIN_PROM_STAT(control_dropped) } } },
+      { { ngx_null_string, XNAP_PROM_STAT(control_dropped) } } },
 
     { ngx_string("xngin_tap_total"),
       ngx_string("Async response taps: sent (opened) or dropped (never "
                  "opened)."),
       ngx_string("counter"), ngx_string("result"), 2,
-      { { ngx_string("sent"), XNGIN_PROM_STAT(tap_sent) },
-        { ngx_string("dropped"), XNGIN_PROM_STAT(tap_dropped) } } },
+      { { ngx_string("sent"), XNAP_PROM_STAT(tap_sent) },
+        { ngx_string("dropped"), XNAP_PROM_STAT(tap_dropped) } } },
 
     { ngx_string("xngin_tap_truncated_total"),
       ngx_string("Response taps that ended truncated, by reason: cap "
@@ -1102,10 +1103,10 @@ static ngx_http_xngin_prom_family_t  ngx_http_xngin_prom_groups[] = {
                  "queue (no room in the send queue), timeout "
                  "(xngin_tap_timeout)."),
       ngx_string("counter"), ngx_string("reason"), 4,
-      { { ngx_string("cap"), XNGIN_PROM_STAT(tap_trunc_cap) },
-        { ngx_string("file"), XNGIN_PROM_STAT(tap_trunc_file) },
-        { ngx_string("queue"), XNGIN_PROM_STAT(tap_trunc_queue) },
-        { ngx_string("timeout"), XNGIN_PROM_STAT(tap_trunc_timeout) } } }
+      { { ngx_string("cap"), XNAP_PROM_STAT(tap_trunc_cap) },
+        { ngx_string("file"), XNAP_PROM_STAT(tap_trunc_file) },
+        { ngx_string("queue"), XNAP_PROM_STAT(tap_trunc_queue) },
+        { ngx_string("timeout"), XNAP_PROM_STAT(tap_trunc_timeout) } } }
 };
 
 static ngx_http_xngin_prom_family_t  ngx_http_xngin_prom_agents[] = {
@@ -1114,19 +1115,19 @@ static ngx_http_xngin_prom_family_t  ngx_http_xngin_prom_agents[] = {
       ngx_string("Agent connections of all workers: ready (past "
                  "AGENT_HELLO) or down (waiting to reconnect)."),
       ngx_string("gauge"), ngx_string("state"), 2,
-      { { ngx_string("ready"), XNGIN_PROM_GAUGE(ready) },
-        { ngx_string("down"), XNGIN_PROM_GAUGE(down) } } },
+      { { ngx_string("ready"), XNAP_PROM_GAUGE(ready) },
+        { ngx_string("down"), XNAP_PROM_GAUGE(down) } } },
 
     { ngx_string("xngin_agent_streams"),
       ngx_string("Open streams on the agent connections of all workers."),
       ngx_string("gauge"), ngx_null_string, 1,
-      { { ngx_null_string, XNGIN_PROM_GAUGE(streams) } } },
+      { { ngx_null_string, XNAP_PROM_GAUGE(streams) } } },
 
     { ngx_string("xngin_agent_queued_bytes"),
       ngx_string("Bytes queued to the agent on the connections of all "
                  "workers."),
       ngx_string("gauge"), ngx_null_string, 1,
-      { { ngx_null_string, XNGIN_PROM_GAUGE(queued) } } }
+      { { ngx_null_string, XNAP_PROM_GAUGE(queued) } } }
 };
 
 static ngx_http_xngin_prom_family_t  ngx_http_xngin_prom_cache[] = {
@@ -1274,7 +1275,7 @@ ngx_http_xngin_status_prom_handler(ngx_http_request_t *r)
     ngx_http_xngin_group_t        *g;
     ngx_http_xngin_agent_t        *a;
     ngx_http_xngin_main_conf_t    *mmcf;
-    ngx_http_xngin_gauge_sum_t    *sums, *gs, one;
+    ngx_http_xngin_gauge_sum_t    *sums, *gs;
     ngx_http_xngin_cache_stats_t   cs;
     ngx_http_xngin_prom_family_t  *fam;
 
@@ -1293,7 +1294,7 @@ ngx_http_xngin_status_prom_handler(ngx_http_request_t *r)
        and a number */
     line = 96 + NGX_ATOMIC_T_LEN;
     size = ngx_http_xngin_prom_heads(ngx_http_xngin_prom_cache,
-                                     XNGIN_NELTS(ngx_http_xngin_prom_cache),
+                                     XNAP_NELTS(ngx_http_xngin_prom_cache),
                                      &ngs);
     size += ngs * line;
 
@@ -1302,10 +1303,10 @@ ngx_http_xngin_status_prom_handler(ngx_http_request_t *r)
 
     if (mmcf->groups && mmcf->groups->nelts) {
         size += ngx_http_xngin_prom_heads(ngx_http_xngin_prom_groups,
-                                      XNGIN_NELTS(ngx_http_xngin_prom_groups),
+                                      XNAP_NELTS(ngx_http_xngin_prom_groups),
                                       &ngs)
                 + ngx_http_xngin_prom_heads(ngx_http_xngin_prom_agents,
-                                      XNGIN_NELTS(ngx_http_xngin_prom_agents),
+                                      XNAP_NELTS(ngx_http_xngin_prom_agents),
                                       &nas);
 
         g = mmcf->groups->elts;
@@ -1329,7 +1330,7 @@ ngx_http_xngin_status_prom_handler(ngx_http_request_t *r)
     last = b->end;
 
     if (g) {
-        for (f = 0; f < XNGIN_NELTS(ngx_http_xngin_prom_groups); f++) {
+        for (f = 0; f < XNAP_NELTS(ngx_http_xngin_prom_groups); f++) {
             fam = &ngx_http_xngin_prom_groups[f];
             p = ngx_http_xngin_prom_head(p, last, fam);
 
@@ -1370,16 +1371,12 @@ ngx_http_xngin_status_prom_handler(ngx_http_request_t *r)
                         continue;
                     }
 
-                    ngx_http_xngin_gauge_sum(&a[k], &one);
-                    gs->ready += one.ready;
-                    gs->down += one.down;
-                    gs->streams += one.streams;
-                    gs->queued += one.queued;
+                    ngx_http_xngin_gauge_sum(&a[k], gs);
                 }
             }
         }
 
-        for (f = 0; f < XNGIN_NELTS(ngx_http_xngin_prom_agents); f++) {
+        for (f = 0; f < XNAP_NELTS(ngx_http_xngin_prom_agents); f++) {
             fam = &ngx_http_xngin_prom_agents[f];
             p = ngx_http_xngin_prom_head(p, last, fam);
 
@@ -1404,7 +1401,7 @@ ngx_http_xngin_status_prom_handler(ngx_http_request_t *r)
     }
 
     if (mmcf->cache_zone) {
-        for (f = 0; f < XNGIN_NELTS(ngx_http_xngin_prom_cache); f++) {
+        for (f = 0; f < XNAP_NELTS(ngx_http_xngin_prom_cache); f++) {
             fam = &ngx_http_xngin_prom_cache[f];
             p = ngx_http_xngin_prom_head(p, last, fam);
             p = ngx_slprintf(p, last, "%V %ui\n", &fam->name,

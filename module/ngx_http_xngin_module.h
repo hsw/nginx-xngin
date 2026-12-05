@@ -319,13 +319,15 @@ struct ngx_http_xngin_conn_s {
 
 /* ---------- instance-wide counters (shm zone "xngin_stats") ---------- */
 
-/* one counter per cache line, as stub_status does: workers bumping
-   different counters of a group don't share a line */
-#define XNAP_STAT_LINE          128
+/* one counter per 128-byte cache-line pair, as stub_status does:
+   workers bumping different counters of a group share no line, and
+   the adjacent-line prefetcher pulls lines in pairs.  Gauge slots
+   below have the same size */
+#define XNAP_LINE_PAIR          128
 
 typedef union {
     ngx_atomic_t             n;
-    u_char                   line[XNAP_STAT_LINE];
+    u_char                   line[XNAP_LINE_PAIR];
 } ngx_http_xngin_stat_t;
 
 /* why a response tap ended LAST|TRUNCATED; keep the order:
@@ -350,7 +352,12 @@ typedef enum {
 
 /* per group, shared by every worker; survives a reload while the
    group keeps its name.  A plain struct of ngx_atomic_t (field .n at
-   a fixed offset) so an API module can point at single counters */
+   a fixed offset) so an API module can point at single counters.
+   A new counter also goes into ngx_http_xngin_status_handler() (JSON
+   keys; ngx_http_xngin_status_bound() allows 24 chars a key),
+   ngx_http_xngin_prom_groups[] (Prometheus families), the
+   xngin_status tables in docs/config-reference.md and the key lists
+   in test/cases/test_status_metrics.py */
 typedef struct {
     ngx_http_xngin_stat_t    shed;        /* async notifies not sent: no
                                              conn ready with a free stream
@@ -391,11 +398,9 @@ ngx_http_xngin_stat_inc(ngx_http_xngin_stat_t *st)
  * slot per worker process in the xngin_stats zone; a worker claims one
  * (CAS on pid) at init_process, is the only writer of its slot (plain
  * stores) and frees it at exit_process.  A reader sums the slots of
- * live pids and frees those of dead ones.  A slot is one 128-byte line
- * pair, like the counters: the adjacent-line prefetcher pulls lines in
- * pairs, and neighbouring slots belong to other workers.
+ * live pids and frees those of dead ones.  A slot is one line pair,
+ * like the counters: neighbouring slots belong to other workers.
  */
-#define XNAP_GAUGE_LINE         128
 
 typedef struct {
     ngx_atomic_t             pid;         /* owner; 0: free */
@@ -403,7 +408,7 @@ typedef struct {
     ngx_atomic_t             down;        /* conns waiting to reconnect */
     ngx_atomic_t             streams;     /* open streams */
     ngx_atomic_t             queued;      /* bytes queued to the agent */
-    u_char                   pad[XNAP_GAUGE_LINE
+    u_char                   pad[XNAP_LINE_PAIR
                                  - 5 * sizeof(ngx_atomic_t)];
 } ngx_http_xngin_gauge_t;
 
