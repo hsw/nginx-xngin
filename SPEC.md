@@ -457,6 +457,49 @@ bytes — including for a compressed body.
 `xngin_fail` policy — `503` under `fail close`, pass-through under
 `fail open` — for operators who want over-cap responses fail-closed.
 
+The client's `Range` follows `xngin_res_range`. Under `strip` (default)
+the engine removes it from the upstream request, so a held body is the
+whole body; a held response ignores `Range` and the client gets `200`
+with that body. Under `pass` and `fail` the upstream gets `Range`
+(unless `proxy_cache` leaves it out of a cacheable request and no
+`proxy_set_header Range` puts it back; one at or past
+`proxy_cache_max_range_offset` makes the request uncacheable and is
+forwarded), and no
+`http-response` stream is sent for its `206` to that `Range`. `pass`
+releases the `206` uninspected; it may hold the whole body
+(`Range: bytes=0-`), so under `pass` any client can skip response
+inspection. `fail` runs the `xngin_fail` policy (`503` under `fail
+close`, pass-through under `fail open`) for a `206` that would
+be held, a `multipart/byteranges` one whatever
+`xngin_response_types` lists, and for one over `xngin_res_body_max`
+whatever `xngin_res_oversize` says (`pass` does not exempt it: the
+client picks the window's length; under `fail` the error is
+`oversize`); a `206` that would pass unheld for other reasons still
+passes. A `200` is still held under both and ignores `Range`. `pass`
+and `fail` act on the active upstream's `206` to a request that carries
+the client's `Range` (not stripped by an earlier location of the same
+request) and assume the location forwards that `Range` upstream. A
+`206` the upstream sends to a request without the client's `Range`
+(none sent, stripped by an earlier location, added by an agent's
+`hdr-set`) is held under all three settings, and the agent sees
+`status` `206` with the window as the body; so is a local `206`
+(`return 206`, also after an `X-Accel-Redirect` or `error_page` hop
+from an upstream). A `206` the engine cannot tie to the client's
+`Range` (a cacheable `proxy_cache` request, `proxy_pass_request_headers
+off` or its equivalent for another upstream module; `proxy_set_header
+Range` can forward it in both) is held under `pass`, the agent seeing
+the window alone; under `fail` any live upstream's `206` to a request
+carrying the client's `Range` runs the fail policy, as does one served
+from the cache, and under `fail close` the replaced `206` is not
+stored. Configuration that
+otherwise drops or rewrites `Range` (`proxy_set_header Range`
+elsewhere, a cacheable request whose response turns caching off by its
+own headers) is not seen: an upstream `206`
+there under `pass` or `fail` counts as the answer to the client's
+`Range`. This is no bypass a client controls: under `pass` the client
+opted out of inspection by sending `Range`, under `fail` the `206`
+gets the fail policy. Such a location uses `strip`.
+
 The response VERDICT uses the same fields as §4.3 with these differences:
 
 - `action allow` (default): `res-hdr-set`/`res-hdr-unset`/`res-body`
@@ -510,7 +553,7 @@ A VERDICT is optional. Before `LAST` it only stops the copy; after `LAST`
 it is ignored; no verdict field applies to the response. The engine frees
 the stream once `LAST` is queued, so while that `LAST` waits to be sent
 the agent can see more open streams than `max-streams`. `xngin_timeout`,
-`xngin_fail` and `xngin_res_oversize` do not apply.
+`xngin_fail`, `xngin_res_oversize` and `xngin_res_range` do not apply.
 
 Taps are best effort. A tap opens only on a ready conn that negotiated
 `RESP` and `ASYNC` (and `BODY` when a body follows) and has room: a free

@@ -57,6 +57,28 @@ def test_allow_status_header_only_drops_res_body(stack, raw_backend,
 
 
 @pytest.mark.parametrize("status", [204, 304])
+def test_allow_status_header_only_drains_under_limit_rate(
+        stack, raw_backend, status):
+    """allow + res-body + a 204/304 status under limit_rate, with headers
+    a few times the first second's allowance: nginx's writer pushes the
+    rest of them with flush calls, which must reach the write filter
+    while the bodies are still dropped, or the client waits on half a
+    header block and the pipelined /next is never served."""
+    be = raw_backend({"/f": http_resp(
+        200, {"Content-Type": "text/plain"}, b"original")})
+    blocks = xloc("= /f", f"limit_rate 256; sendfile off; "
+                          f"proxy_pass http://{be.addr};") + NEXT
+    r = rules(res_default={"action": "allow", "status": status,
+                           "res_body": INJECT.decode(),
+                           "res_hdr_set": {"X-Pad": "p" * 600}})
+    s = stack(agents_rules=[r], loc_blocks=blocks).start()
+    wire, eof, t = raw_exchange(s.listen_port, PIPE, timeout=15)
+    assert b"X-Pad: " + b"p" * 600 + b"\r\n" in wire, (t, wire[:300])
+    _check(wire, status)
+    assert eof and t < 8, t
+
+
+@pytest.mark.parametrize("status", [204, 304])
 def test_early_allow_status_header_only_drops_upstream_tail(
         stack, raw_backend, status):
     """An early allow with a 204/304 status lands while the upstream is

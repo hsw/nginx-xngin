@@ -2,7 +2,7 @@
 weight=, the agent conns all groups open per worker against
 worker_connections (512 in the harness), the per-conn stream count
 (`max_streams`, which sizes each conn's stream table), and the verdict
-and tap timeouts.
+and tap timeouts; also the `xngin_res_range` keywords.
 Each bad value fails `nginx -t`; the boundary value passes.
 Also the parsing of `xngin_response_cached` (on|off at every level)."""
 
@@ -103,6 +103,11 @@ def test_agent_conns_unchecked_when_events_follows_http(stack):
     assert ev in conf
     with open(s.conf, "w") as f:
         f.write(conf.replace(ev, "") + "\n" + ev + "\n")
+    if stacklib.IS_ANGIE:
+        # Angie ends the http block after the whole file is parsed:
+        # worker_connections is known, and 513 >= 512 is rejected
+        _fails(s, "worker_connections is 512")
+        return
     out = _ok(s)
     assert '"events" follows "http"' in out.stderr, out.stderr
 
@@ -176,3 +181,33 @@ def test_response_cached_accepted(stack, level, value):
 def test_response_cached_invalid_rejected(stack):
     _fails(stack(agents_rules=[rules()], loc_blocks=_cached_loc("yes")),
            "invalid value")
+
+
+def _res_range(*values):
+    dirs = " ".join(f"xngin_res_range {v};" for v in values)
+    return f"location /held/ {{ xngin_response on; " \
+           f"xngin_response_group waf; {dirs} " \
+           f"proxy_pass http://127.0.0.1:1; }}"
+
+
+@pytest.mark.parametrize("value", ["strip", "pass", "fail"])
+def test_res_range_values_accepted(stack, value):
+    _ok(stack(agents_rules=[rules()], loc_blocks=_res_range(value)))
+    # server level, as xngin_res_oversize
+    _ok(stack(agents_rules=[rules()],
+              srv_extra=f"xngin_res_range {value};"))
+
+
+@pytest.mark.parametrize("value", ["off", "on", "Strip", "x"])
+def test_res_range_junk_rejected(stack, value):
+    _fails(stack(agents_rules=[rules()], loc_blocks=_res_range(value)),
+           "expected strip|pass|fail")
+
+
+@pytest.mark.parametrize("first,second", [("strip", "pass"),
+                                          ("pass", "strip")])
+def test_res_range_duplicate_rejected(stack, first, second):
+    # strip is the zero value: a truthiness check would miss it
+    _fails(stack(agents_rules=[rules()],
+                 loc_blocks=_res_range(first, second)),
+           "is duplicate")

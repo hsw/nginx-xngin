@@ -16,7 +16,9 @@
 
 
 static ngx_http_output_header_filter_pt ngx_http_xngin_next_header;
+#if (XNGIN_NGX_API >= 1029000)
 static ngx_http_output_header_filter_pt ngx_http_xngin_next_hints;
+#endif
 static ngx_http_output_body_filter_pt   ngx_http_xngin_next_body;
 static ngx_uint_t                       ngx_http_xngin_store_warned;
 static ngx_uint_t                       ngx_http_xngin_slice_warned;
@@ -30,7 +32,9 @@ extern ngx_module_t ngx_http_slice_filter_module __attribute__((weak));
 extern ngx_module_t ngx_http_range_body_filter_module;
 
 
+#if (XNGIN_NGX_API >= 1029000)
 static ngx_int_t ngx_http_xngin_early_hints_filter(ngx_http_request_t *r);
+#endif
 static void    ngx_http_xngin_resp_terminate(ngx_http_xngin_ctx_t *ctx);
 static void    ngx_http_xngin_resp_timeout(ngx_event_t *ev);
 static void    ngx_http_xngin_resp_finalize_ev(ngx_event_t *ev);
@@ -71,10 +75,14 @@ ngx_http_xngin_filters_init(void)
     ngx_http_xngin_next_body = ngx_http_top_body_filter;
     ngx_http_top_body_filter = ngx_http_xngin_body_filter;
 
+#if (XNGIN_NGX_API >= 1029000)
     ngx_http_xngin_next_hints = ngx_http_top_early_hints_filter;
     ngx_http_top_early_hints_filter = ngx_http_xngin_early_hints_filter;
+#endif
 }
 
+
+#if (XNGIN_NGX_API >= 1029000)
 
 /* a 103 carries upstream headers to the client BEFORE the response
    verdict lands — res-hdr ops can never apply to what already went
@@ -93,6 +101,8 @@ ngx_http_xngin_early_hints_filter(ngx_http_request_t *r)
 
     return ngx_http_xngin_next_hints(r);
 }
+
+#endif
 
 
 /*
@@ -188,8 +198,10 @@ static ngx_http_xngin_res_slot_t  ngx_http_xngin_res_slots[] = {
       offsetof(ngx_http_headers_out_t, content_encoding), 0 },
     { ngx_string("www-authenticate"),
       offsetof(ngx_http_headers_out_t, www_authenticate), 0 },
+#if (XNGIN_NGX_API >= 1029007)
     { ngx_string("proxy-authenticate"),
       offsetof(ngx_http_headers_out_t, proxy_authenticate), 0 },
+#endif
     { ngx_string("link"),     offsetof(ngx_http_headers_out_t, link), 0 }
 };
 
@@ -275,7 +287,8 @@ ngx_http_xngin_res_hdr_unset_one(ngx_http_request_t *r, ngx_str_t *name)
             i = 0;
         }
 
-        if (h[i].key.len == name->len
+        if (h[i].hash
+            && h[i].key.len == name->len
             && ngx_strncasecmp(h[i].key.data, name->data, name->len) == 0)
         {
             h[i].hash = 0;
@@ -345,6 +358,7 @@ ngx_http_xngin_res_hdr_set_one(ngx_http_request_t *r, ngx_str_t *name,
     ngx_list_part_t   *part;
     ngx_table_elt_t   *h, *new;
     ngx_uint_t         i;
+    ngx_str_t          nk, nv;
     u_char            *low;
 
     if (ngx_http_xngin_hdr_sane(name, value) != NGX_OK) {
@@ -369,8 +383,6 @@ ngx_http_xngin_res_hdr_set_one(ngx_http_request_t *r, ngx_str_t *name,
             && ngx_strncasecmp(name->data, (u_char *) "content-length",
                                name->len) == 0))
     {
-        ngx_str_t nv;
-
         part = &r->headers_out.headers.part;
         h = part->elts;
 
@@ -431,20 +443,29 @@ ngx_http_xngin_res_hdr_set_one(ngx_http_request_t *r, ngx_str_t *name,
         if (h[i].key.len == name->len
             && ngx_strncasecmp(h[i].key.data, name->data, name->len) == 0)
         {
-            h[i].value.data = ngx_pnalloc(r->pool, value->len);
-            if (h[i].value.data == NULL) {
+            if (ngx_http_xngin_pool_copy(r->pool, &nv,
+                                         value->data, value->len)
+                != NGX_OK)
+            {
                 return NGX_ERROR;
             }
-            ngx_memcpy(h[i].value.data, value->data, value->len);
-            h[i].value.len = value->len;
+            h[i].value = nv;
             h[i].hash = 1;
             ngx_http_xngin_res_slot_set(r, name, &h[i]);
             return NGX_OK;
         }
     }
 
+    /* allocate everything before the entry is published: a half-filled
+       list entry (NULL key or value with a length) is walked by every
+       later res-hdr op and by the header filter */
     low = ngx_pnalloc(r->pool, name->len);
-    if (low == NULL) {
+    if (low == NULL
+        || ngx_http_xngin_pool_copy(r->pool, &nk, name->data, name->len)
+           != NGX_OK
+        || ngx_http_xngin_pool_copy(r->pool, &nv, value->data, value->len)
+           != NGX_OK)
+    {
         return NGX_ERROR;
     }
 
@@ -455,18 +476,8 @@ ngx_http_xngin_res_hdr_set_one(ngx_http_request_t *r, ngx_str_t *name,
 
     ngx_strlow(low, name->data, name->len);
     new->hash = 1;
-    new->key.len = name->len;
-    new->key.data = ngx_pnalloc(r->pool, name->len);
-    if (new->key.data == NULL) {
-        return NGX_ERROR;
-    }
-    ngx_memcpy(new->key.data, name->data, name->len);
-    new->value.len = value->len;
-    new->value.data = ngx_pnalloc(r->pool, value->len);
-    if (new->value.data == NULL) {
-        return NGX_ERROR;
-    }
-    ngx_memcpy(new->value.data, value->data, value->len);
+    new->key = nk;
+    new->value = nv;
     new->lowcase_key = low;
     new->next = NULL;
 
@@ -547,7 +558,9 @@ ngx_http_xngin_resp_entity_scrub(ngx_http_request_t *r,
     r->headers_out.content_range = NULL;
     r->headers_out.accept_ranges = NULL;
     r->headers_out.www_authenticate = NULL;
+#if (XNGIN_NGX_API >= 1029007)
     r->headers_out.proxy_authenticate = NULL;
+#endif
     r->headers_out.expires = NULL;
     r->headers_out.etag = NULL;
     r->headers_out.cache_control = NULL;
@@ -567,10 +580,11 @@ ngx_http_xngin_resp_entity_scrub(ngx_http_request_t *r,
 }
 
 
-/* apply res_hdr_set + res_hdr_unset stored on ctx */
-ngx_int_t
-ngx_http_xngin_res_hdr_apply(ngx_http_request_t *r,
-    ngx_http_xngin_ctx_t *ctx)
+/* apply res_hdr_set + res_hdr_unset stored on ctx; skip_entity drops
+   the sets of names the entity scrub clears */
+static void
+ngx_http_xngin_res_hdr_apply_ops(ngx_http_request_t *r,
+    ngx_http_xngin_ctx_t *ctx, ngx_uint_t skip_entity)
 {
     ngx_http_xngin_var_t  *kv;
     ngx_str_t             *name;
@@ -586,11 +600,56 @@ ngx_http_xngin_res_hdr_apply(ngx_http_request_t *r,
     if (ctx->res_hdr_set) {
         kv = ctx->res_hdr_set->elts;
         for (i = 0; i < ctx->res_hdr_set->nelts; i++) {
+            if (skip_entity
+                && ngx_http_xngin_resp_entity_name(&kv[i].name))
+            {
+                continue;
+            }
             ngx_http_xngin_res_hdr_set_one(r, &kv[i].name, &kv[i].value);
         }
     }
+}
 
+
+ngx_int_t
+ngx_http_xngin_res_hdr_apply(ngx_http_request_t *r,
+    ngx_http_xngin_ctx_t *ctx)
+{
+    ngx_http_xngin_res_hdr_apply_ops(r, ctx, 0);
     return NGX_OK;
+}
+
+
+/*
+ * A module body complete in memory (it ends in last_buf) is framed by
+ * its own Content-Length: left at -1, nginx chunks it, or with
+ * chunked_transfer_encoding off closes the keep-alive connection to
+ * delimit it.  A held chain still short of its end keeps -1.  Ranges
+ * stay off as before, when the unknown length kept the range filter out.
+ */
+static void
+ngx_http_xngin_resp_body_length(ngx_http_request_t *r, ngx_chain_t *body)
+{
+    off_t         n;
+    ngx_uint_t    st;
+    ngx_chain_t  *cl;
+
+    st = r->headers_out.status;
+    if (st < NGX_HTTP_OK || st == NGX_HTTP_NO_CONTENT
+        || st == NGX_HTTP_NOT_MODIFIED)
+    {
+        return;
+    }
+
+    n = 0;
+    for (cl = body; cl; cl = cl->next) {
+        n += ngx_buf_size(cl->buf);
+        if (cl->buf->last_buf) {
+            r->headers_out.content_length_n = n;
+            r->allow_ranges = 0;
+            return;
+        }
+    }
 }
 
 
@@ -601,12 +660,20 @@ ngx_http_xngin_res_hdr_apply(ngx_http_request_t *r,
  * `body` is the chain to send; verdict-time res-* ops on the parent ctx
  * are applied here so every release path behaves the same.  Returns the
  * next body filter's rc so filter-context callers can propagate it.
+ * fail_body: `body` is the fail-close 503, which takes none of the
+ * request verdict's representation edits (they describe the upstream's
+ * response, a Content-Encoding among them).
  */
-ngx_int_t
-ngx_http_xngin_resp_release(ngx_http_xngin_ctx_t *ctx, ngx_chain_t *body)
+static ngx_int_t
+ngx_http_xngin_resp_release_body(ngx_http_xngin_ctx_t *ctx,
+    ngx_chain_t *body, ngx_uint_t fail_body)
 {
     ngx_http_request_t *r = ctx->r;
     ngx_int_t           rc;
+    ngx_chain_t        *cl;
+
+    static ngx_str_t    cl_name = ngx_string("content-length");
+    static ngx_str_t    te_name = ngx_string("transfer-encoding");
 
     if (ctx->resp_sent) {
         return NGX_OK;
@@ -625,7 +692,17 @@ ngx_http_xngin_resp_release(ngx_http_xngin_ctx_t *ctx, ngx_chain_t *body)
         ngx_http_clear_last_modified(r);
     }
 
-    ngx_http_xngin_res_hdr_apply(r, ctx);
+    ngx_http_xngin_res_hdr_apply_ops(r, ctx, fail_body);
+
+    if (ctx->res_body_set) {
+        /* the module frames its own body: a request-time res-hdr-set
+           of Content-Length or Transfer-Encoding was meant for the
+           upstream's response, and a wrong length on this one desyncs
+           the keep-alive connection */
+        ngx_http_xngin_res_hdr_unset_one(r, &cl_name);
+        ngx_http_xngin_res_hdr_unset_one(r, &te_name);
+        ngx_http_xngin_resp_body_length(r, body);
+    }
 
     if (r->header_only || r->method == NGX_HTTP_HEAD) {
         /* HEAD: the bottom header filter marks r->header_only and
@@ -656,23 +733,46 @@ ngx_http_xngin_resp_release(ngx_http_xngin_ctx_t *ctx, ngx_chain_t *body)
         body = NULL;
     }
 
+    /* whole answer or not: a held chain short of the upstream's end
+       (fail open after the hold stopped collecting) has no last_buf */
+    ctx->resp_sent_end = r->header_only;
+    for (cl = body; cl; cl = cl->next) {
+        if (cl->buf->last_buf) {
+            ctx->resp_sent_end = 1;
+            break;
+        }
+    }
+
     return ngx_http_xngin_next_body(r, body);
 }
 
 
+ngx_int_t
+ngx_http_xngin_resp_release(ngx_http_xngin_ctx_t *ctx, ngx_chain_t *body)
+{
+    return ngx_http_xngin_resp_release_body(ctx, body, 0);
+}
+
+
 /*
- * drop the hold's count ref from inside the filter stack.  When the
- * producer is still running (upstream live, or a local content handler
- * owns the stack) its pending ngx_http_finalize_request consumes a ref —
- * ours is dropped so that close reaches 0.  When upstream is already
- * finalizing (u->cleanup NULLed at the top of finalize_request — the
- * terminal-buf push through ngx_http_send_special calls this filter from
- * inside it) or fully done, no producer close is (or will be) pending —
- * arm a deferred finalize to consume our ref; harmless in both cases
- * because two pending closes consume two refs exactly.
+ * drop the hold's count ref from inside the filter stack; `in` is the
+ * chain the body filter was called with (NULL from the header filter).
+ * When the producer is still running (upstream live, or a local content
+ * handler owns the stack) its pending ngx_http_finalize_request consumes
+ * a ref — ours is dropped so that close reaches 0.  The same holds while
+ * upstream is finalizing (u->cleanup NULLed at the top of
+ * ngx_http_upstream_finalize_request): its terminal LAST or FLUSH push
+ * through ngx_http_send_special is the `in` here, and its
+ * ngx_http_finalize_request follows on the same stack.  A deferred
+ * finalize there would not consume a second ref when the answer is
+ * still queued for a slow client: both closes just install the same
+ * writer, which closes once and leaves the request pinned.  Only a
+ * flush call (in == NULL) after upstream is fully done arms a deferred
+ * finalize to consume our ref.
  */
 static void
-ngx_http_xngin_resp_unhold_filter(ngx_http_xngin_ctx_t *ctx)
+ngx_http_xngin_resp_unhold_filter(ngx_http_xngin_ctx_t *ctx,
+    ngx_chain_t *in)
 {
     ngx_http_request_t     *r = ctx->r;
     ngx_http_xngin_ctx_t   *rctx = ctx->resp_ctx;
@@ -681,7 +781,7 @@ ngx_http_xngin_resp_unhold_filter(ngx_http_xngin_ctx_t *ctx)
         return;
     }
 
-    if (r->upstream == NULL || r->upstream->cleanup != NULL) {
+    if (r->upstream == NULL || r->upstream->cleanup != NULL || in != NULL) {
         r->main->count--;
         ctx->resp_counted = 0;
         return;
@@ -699,17 +799,17 @@ ngx_http_xngin_resp_unhold_filter(ngx_http_xngin_ctx_t *ctx)
 }
 
 
-/* body-filter-context release: a special rc (e.g. the range filter's
-   416) can't be honored from inside the body chain — ngx_http_output_
-   filter's caller only stops on NGX_ERROR.  Degrade so the request
+/* body-filter-context release: a special rc from a filter below can't
+   be honored from inside the body chain — ngx_http_output_filter's
+   caller only stops on NGX_ERROR.  Degrade so the request
    finalizes instead of stalling with no headers ever emitted. */
 static ngx_int_t
 ngx_http_xngin_resp_release_filter(ngx_http_xngin_ctx_t *ctx,
-    ngx_chain_t *body)
+    ngx_chain_t *body, ngx_chain_t *in)
 {
     ngx_int_t  rc;
 
-    ngx_http_xngin_resp_unhold_filter(ctx);
+    ngx_http_xngin_resp_unhold_filter(ctx, in);
 
     rc = ngx_http_xngin_resp_release(ctx, body);
 
@@ -717,16 +817,33 @@ ngx_http_xngin_resp_release_filter(ngx_http_xngin_ctx_t *ctx,
 }
 
 
-/* armed on the stream timer to fire immediately: finalize the request
-   outside the filter stack, which frees the pool and kills the
-   upstream conn.  A posted conn event can't be used — send_response
-   overwrites r->write_event_handler AFTER the header filter returns. */
+/* armed on the stream timer to fire immediately: end the still-running
+   upstream outside the filter stack, then finalize the request as
+   upstream's own end would, so the fail policy's answer still queued
+   for a slow (or rate-limited) client drains before the close.  A
+   posted conn event can't be used — send_response overwrites
+   r->write_event_handler AFTER the header filter returns.
+
+   upstream's cleanup finalizes with NGX_DONE, which drops upstream's
+   own count ref: take one first for the finalize below.  An upstream
+   that ended meanwhile has finalized the request itself (the body
+   filter keeps the 503's keep-alive if that end was premature) */
 static void
 ngx_http_xngin_resp_abort_ev(ngx_event_t *ev)
 {
-    ngx_http_xngin_ctx_t *rctx = ev->data;
+    ngx_http_xngin_ctx_t  *rctx = ev->data;
+    ngx_http_request_t    *r = rctx->parent->r;
+    ngx_connection_t      *c = r->connection;
 
-    ngx_http_xngin_resp_terminate(rctx->parent);
+    if (r->upstream == NULL || r->upstream->cleanup == NULL) {
+        return;
+    }
+
+    r->main->count++;
+    (*r->upstream->cleanup)(r);
+
+    ngx_http_finalize_request(r, NGX_OK);
+    ngx_http_run_posted_requests(c);
 }
 
 
@@ -764,7 +881,7 @@ ngx_http_xngin_resp_finalize(ngx_http_xngin_ctx_t *ctx, ngx_int_t rc)
         && r->upstream != NULL && r->upstream->cleanup != NULL)
     {
         /* the module answers in place of a held upstream response (a
-           status-only deny, a 416): end the upstream first, as
+           status-only deny): end the upstream first, as
            proxy_intercept_errors does, or the rest of its body is
            passed on after the page.  Its finalize (NGX_DONE) drops
            upstream's own ref and clears u->cleanup; the hold ref
@@ -822,12 +939,18 @@ ngx_http_xngin_resp_finalize_ev(ngx_event_t *ev)
 
 /* filter-context fail policy: emit the release, then — when a terminal
    answer (fail-close 503) went out while upstream is still delivering —
-   arm an immediate abort so the conn frees instead of downloading the
-   rest.  Finalizing inline would free the request under upstream's
-   caller. */
+   arm an immediate abort that stops the upstream instead of
+   downloading the rest.  Finalizing inline would free the request
+   under upstream's caller.  Header-filter context: the release rc is
+   returned as is — a special rc from a filter below (the range header
+   filter's 416 on a fail-open release) reaches ngx_http_send_header's
+   caller, which finalizes with it as without xngin.  `in` is the body
+   filter's chain, NULL from the header filter; called from there no
+   hold ref exists yet, so the unhold below is a no-op; via
+   resp_fail_filter it drops the hold ref */
 static ngx_int_t
-ngx_http_xngin_resp_fail_filter(ngx_http_xngin_ctx_t *rctx,
-    const char *err)
+ngx_http_xngin_resp_fail_header(ngx_http_xngin_ctx_t *rctx,
+    const char *err, ngx_chain_t *in)
 {
     ngx_http_xngin_ctx_t  *ctx = rctx->parent;
     ngx_http_request_t    *r = ctx->r;
@@ -835,12 +958,14 @@ ngx_http_xngin_resp_fail_filter(ngx_http_xngin_ctx_t *rctx,
 
     rc = ngx_http_xngin_resp_fail(rctx, err);
 
-    ngx_http_xngin_resp_unhold_filter(ctx);
+    ngx_http_xngin_resp_unhold_filter(ctx, in);
 
     if (ctx->res_body_set && rctx->timer != NULL
         && r->upstream != NULL
         && r->upstream->peer.connection != NULL)
     {
+        ctx->fail_keepalive = r->keepalive;
+
         if (rctx->timer->timer_set) {
             ngx_del_timer(rctx->timer);
         }
@@ -849,6 +974,21 @@ ngx_http_xngin_resp_fail_filter(ngx_http_xngin_ctx_t *rctx,
         rctx->timer->log = r->connection->log;
         ngx_add_timer(rctx->timer, 1);
     }
+
+    return rc;
+}
+
+
+/* body-filter-context fail policy: a special rc can't be honored from
+   inside the body chain (see resp_release_filter) — degrade it to
+   NGX_ERROR */
+static ngx_int_t
+ngx_http_xngin_resp_fail_filter(ngx_http_xngin_ctx_t *rctx,
+    const char *err, ngx_chain_t *in)
+{
+    ngx_int_t  rc;
+
+    rc = ngx_http_xngin_resp_fail_header(rctx, err, in);
 
     return (rc >= NGX_HTTP_SPECIAL_RESPONSE) ? NGX_ERROR : rc;
 }
@@ -867,6 +1007,22 @@ void
 ngx_http_xngin_resp_finish(ngx_http_xngin_ctx_t *ctx)
 {
     ngx_http_request_t *r = ctx->r;
+
+    if (!ctx->resp_body_done && ctx->res_body_set && ctx->resp_sent_end
+        && r->upstream != NULL && r->upstream->cleanup == NULL)
+    {
+        /* the upstream finished, but outside the hold: a held body
+           over the cap while a streamed replacement was due stops
+           collecting, so its end never set resp_body_done.  Nothing is
+           left to stop — finalize as for a body seen to the end, so the
+           answer drains and the keep-alive survives.  Only a whole
+           answer: fail open releases the held bytes short of their end,
+           and no LAST follows them (the upstream's was swallowed) —
+           a chunked body would never terminate on a reused conn, so
+           that one still terminates below */
+        ngx_http_xngin_resp_finalize(ctx, NGX_OK);
+        return;
+    }
 
     if (!ctx->resp_body_done) {
         if (ctx->res_body_set) {
@@ -895,6 +1051,32 @@ ngx_http_xngin_resp_finish(ngx_http_xngin_ctx_t *ctx)
     }
 
     ngx_http_xngin_resp_finalize(ctx, NGX_OK);
+}
+
+
+/* EVENT-CONTEXT fail policy (a verdict or a streamed replacement that
+   failed): run resp_fail, then end the request — terminate on NGX_ERROR
+   (a lost 503 allocation among others), the special-response page on a
+   special rc, resp_finish otherwise */
+void
+ngx_http_xngin_resp_fail_finish(ngx_http_xngin_ctx_t *rctx,
+    const char *err)
+{
+    ngx_int_t  rc;
+
+    rc = ngx_http_xngin_resp_fail(rctx, err);
+
+    if (rc == NGX_ERROR) {
+        ngx_http_xngin_resp_terminate(rctx->parent);
+        return;
+    }
+
+    if (rc >= NGX_HTTP_SPECIAL_RESPONSE) {
+        ngx_http_xngin_resp_finalize(rctx->parent, rc);
+        return;
+    }
+
+    ngx_http_xngin_resp_finish(rctx->parent);
 }
 
 
@@ -1022,14 +1204,28 @@ ngx_http_xngin_resp_sliced(ngx_http_request_t *r)
 }
 
 
+/* a multipart/byteranges Content-Type: prefix match, the type keeps
+   its boundary parameter */
+static ngx_uint_t
+ngx_http_xngin_ct_byteranges(ngx_str_t *ct)
+{
+    return ct->len >= sizeof("multipart/byteranges") - 1
+           && ngx_strncasecmp(ct->data, (u_char *) "multipart/byteranges",
+                              sizeof("multipart/byteranges") - 1) == 0;
+}
+
+
 /* 1 = hold for inspection, 0 = pass through, -1 = declared length is
    over res_body_max under xngin_res_oversize=fail, -2 = RESP agents
-   exist but none can serve (both run the fail policy) */
+   exist but none can serve, -3 = upstream 206 to a client Range under
+   xngin_res_range=fail that would be held, or that passes only for its
+   declared length (every negative runs the fail policy) */
 static ngx_int_t
 ngx_http_xngin_resp_eligible(ngx_http_request_t *r,
     ngx_http_xngin_ctx_t *ctx, ngx_http_xngin_loc_conf_t *lcf)
 {
     ngx_int_t                rc;
+    ngx_uint_t               ranged;
     ngx_http_xngin_group_t  *g;
 
     /* upstream and local responses are inspected, except what
@@ -1099,7 +1295,36 @@ ngx_http_xngin_resp_eligible(ngx_http_request_t *r,
         return 0;
     }
 
+    /* the upstream's own 206 to the client's Range (nginx ranges
+       below this filter): a window can't stand for the whole body.
+       Under strip, or with no client Range forwarded (a local 206, an
+       unprompted one, Range stripped by an earlier location, added by
+       an agent, a 206 after an X-Accel-Redirect hop; under pass also
+       a cacheable request or one that passes no client headers), it
+       is held as any other response; see range_forwarded for what is
+       assumed.  r->upstream outlives a hop: a local 206 after an
+       upstream's error still has one, its status is the error's */
+    ranged = (r->headers_out.status == NGX_HTTP_PARTIAL_CONTENT
+              && lcf->res_range != XNAP_RESRANGE_STRIP
+              && ngx_http_xngin_range_forwarded(r,
+                     lcf->res_range == XNAP_RESRANGE_FAIL)
+              && r->upstream->headers_in.status_n
+                 == NGX_HTTP_PARTIAL_CONTENT);
+
     if (ngx_http_test_content_type(r, &lcf->res_types) == NULL) {
+        /* a multipart/byteranges 206 carries parts of the entity,
+           whatever their type: fail must not let a multi-range Range
+           slip past a restricted xngin_response_types */
+        if (!ranged || lcf->res_range != XNAP_RESRANGE_FAIL
+            || !ngx_http_xngin_ct_byteranges(&r->headers_out.content_type))
+        {
+            return 0;
+        }
+    }
+
+    /* xngin_res_range pass releases a ranged 206 uninspected under
+       every fail mode and agent state, like a sliced response */
+    if (ranged && lcf->res_range == XNAP_RESRANGE_PASS) {
         return 0;
     }
 
@@ -1113,8 +1338,9 @@ ngx_http_xngin_resp_eligible(ngx_http_request_t *r,
 
         /* under xngin_res_oversize pass a body declared over the cap
            passes uninspected whether an agent could take it or not:
-           an agent that is down changes nothing for it */
-        if (rc != -2
+           an agent that is down changes nothing for it.  Not a ranged
+           206, which gets no oversize pass (below) */
+        if (rc != -2 || ranged
             || r->headers_out.content_length_n <= (off_t) lcf->res_body_max
             || lcf->res_oversize == XNAP_RESOVER_FAIL)
         {
@@ -1124,15 +1350,29 @@ ngx_http_xngin_resp_eligible(ngx_http_request_t *r,
 
     /* declared length already over the cap: the body can never be
        inspected in full — xngin_res_oversize picks pass-through vs
-       the fail policy */
+       the fail policy.  A ranged 206 (fail only here) gets no
+       oversize pass: the client picks the window's length (one window
+       over the cap, overlapping multipart ranges), which says nothing
+       about the entity */
     if (r->headers_out.content_length_n > (off_t) lcf->res_body_max) {
         if (lcf->res_oversize == XNAP_RESOVER_FAIL) {
             return -1;
         }
 
-        /* passed through uninspected: not stored */
-        ngx_http_xngin_resp_nostore(r);
-        return 0;
+        if (!ranged) {
+            /* passed through uninspected: not stored */
+            ngx_http_xngin_resp_nostore(r);
+            return 0;
+        }
+    }
+
+    /* xngin_res_range fail: a ranged 206 runs the fail policy instead
+       of the hold or the oversize pass; one that passes unheld above
+       for reasons independent of its size (no agent negotiated RESP)
+       still passes, and agents down or oversize fail run it with
+       their own error */
+    if (ranged) {
+        return -3;
     }
 
     return 1;
@@ -1194,6 +1434,7 @@ ngx_http_xngin_resp_nomem(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
 ngx_int_t
 ngx_http_xngin_header_filter(ngx_http_request_t *r)
 {
+    const char                *err;
     ngx_http_xngin_ctx_t      *ctx, *rctx;
     ngx_http_xngin_loc_conf_t *lcf;
     ngx_int_t                  rc;
@@ -1219,6 +1460,9 @@ ngx_http_xngin_header_filter(ngx_http_request_t *r)
 
     if (ctx == NULL) {
         if (lcf->response == XNAP_RESP_ON) {
+            /* no memory for the ctx: the response can be neither held
+               nor failed, so fail close ends the request with an error
+               rather than release it uninspected; fail open releases */
             return ngx_http_xngin_resp_nomem(r, NULL, lcf);
         }
         return ngx_http_xngin_next_header(r);
@@ -1236,16 +1480,36 @@ ngx_http_xngin_header_filter(ngx_http_request_t *r)
     if (rc < 0) {
         /* never inspectable — rc -1: declared Content-Length over
            res_body_max under xngin_res_oversize=fail; rc -2: RESP
-           conns exist but none usable.  Run the fail policy instead
-           of releasing uninspected bytes */
+           conns exist but none usable; rc -3: upstream 206 to the
+           client's Range under xngin_res_range=fail.  Run the fail
+           policy instead of releasing uninspected bytes */
+        if (rc == -1) {
+            err = "oversize";
+
+        } else if (rc == -3) {
+            /* the fail policy keeps the window out of the cache too */
+            err = "range";
+
+        } else {
+            err = "down";
+        }
+
         rctx = ngx_http_xngin_resp_ctx_new(r, ctx);
         if (rctx == NULL) {
+            /* no memory for the fail policy's own answer: fail open
+               releases as it would; fail close must not, so the
+               request ends with an error instead */
+            ctx->error.data = (u_char *) err;
+            ctx->error.len = ngx_strlen(err);
+
             return ngx_http_xngin_resp_nomem(r, ctx, lcf);
         }
-        /* filter context: the fail policy releases inline; a terminal
-           answer additionally aborts the still-running upstream */
-        return ngx_http_xngin_resp_fail_filter(rctx,
-                   rc == -1 ? "oversize" : "down");
+
+        /* header-filter context: the fail policy releases inline (a
+           416 from the range filter below is returned as is); a
+           terminal answer additionally aborts the still-running
+           upstream */
+        return ngx_http_xngin_resp_fail_header(rctx, err, NULL);
     }
 
     if (rc > 0)
@@ -1257,22 +1521,24 @@ ngx_http_xngin_header_filter(ngx_http_request_t *r)
          * still downloading.  The held copy is kept for release/deny.
          */
         rctx = ngx_http_xngin_resp_ctx_new(r, ctx);
-        if (rctx != NULL) {
-            /* stream body frames only when a body is coming:
-               CL > 0 or unknown (chunked); CL == 0 means none */
-            rctx->body_stream = (r->headers_out.content_length_n != 0
-                                 && !r->main->filter_finalize);
-            if (ngx_http_xngin_resp_dispatch(rctx) != NGX_OK) {
-                /* NOTIFY couldn't be sent — the response is
-                   uninspectable; run the fail policy rather than
-                   releasing the bytes blind */
-                return ngx_http_xngin_resp_fail_filter(rctx, "down");
-            }
+        if (rctx == NULL) {
+            /* no memory for the agent stream: fail open releases
+               without a hold; fail close must not, so the request
+               ends with an error instead */
+            ngx_str_set(&ctx->error, "error");
+
+            return ngx_http_xngin_resp_nomem(r, ctx, lcf);
         }
 
-        if (rctx == NULL) {
-            /* no agent stream: don't hold at all */
-            return ngx_http_xngin_resp_nomem(r, ctx, lcf);
+        /* stream body frames only when a body is coming:
+           CL > 0 or unknown (chunked); CL == 0 means none */
+        rctx->body_stream = (r->headers_out.content_length_n != 0
+                             && !r->main->filter_finalize);
+        if (ngx_http_xngin_resp_dispatch(rctx) != NGX_OK) {
+            /* NOTIFY couldn't be sent — the response is
+               uninspectable; run the fail policy rather than
+               releasing the bytes blind */
+            return ngx_http_xngin_resp_fail_header(rctx, "down", NULL);
         }
 
         if (r->main->filter_finalize) {
@@ -1407,15 +1673,37 @@ ngx_http_xngin_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
        or 304): upstream bytes still arriving after an early verdict
        must not follow them */
     if (ctx->resp_sent && r->header_only) {
+        if (in == NULL) {
+            /* a flush call: ngx_http_writer pushes headers still
+               queued for a slow or rate-limited client this way */
+            return ngx_http_xngin_next_body(r, NULL);
+        }
         ngx_http_xngin_chain_consume(in);
         return NGX_OK;
     }
 
     /* verdict-time res-body: swallow upstream body, emit replacement once */
     if (ctx->res_body_set) {
+        if (in == NULL && ctx->res_done) {
+            /* nothing more to emit, but the call still flushes what
+               the write filter holds: ngx_http_writer drains a slow
+               or rate-limited client with in == NULL */
+            return ngx_http_xngin_next_body(r, NULL);
+        }
+
         ngx_http_xngin_chain_consume(in);
 
         if (ctx->res_done) {
+            if (ctx->fail_keepalive && r->upstream != NULL
+                && r->upstream->cleanup == NULL)
+            {
+                /* the upstream ended short of its length before the
+                   fail-close abort stopped it: its finalize clears
+                   keepalive for the body it cut short, then pushes
+                   this flush — but what went out is the module's 503,
+                   complete, and it promised keep-alive */
+                r->keepalive = 1;
+            }
             return NGX_OK;
         }
 
@@ -1629,14 +1917,10 @@ dropped:
 static ngx_uint_t
 ngx_http_xngin_tap_multirange(ngx_http_request_t *r)
 {
-    ngx_str_t  *ct = &r->headers_out.content_type;
-
     return r->headers_out.status == NGX_HTTP_PARTIAL_CONTENT
            && ngx_http_get_module_ctx(r, ngx_http_range_body_filter_module)
               != NULL
-           && ct->len >= sizeof("multipart/byteranges") - 1
-           && ngx_strncasecmp(ct->data, (u_char *) "multipart/byteranges",
-                              sizeof("multipart/byteranges") - 1) == 0;
+           && ngx_http_xngin_ct_byteranges(&r->headers_out.content_type);
 }
 
 
@@ -2416,7 +2700,7 @@ ngx_http_xngin_resp_collect(ngx_http_request_t *r,
 {
     ngx_http_xngin_ctx_t      *rctx;
     ngx_http_xngin_loc_conf_t *lcf;
-    ngx_chain_t               *cl, *nl;
+    ngx_chain_t               *cl, *nl, *out;
     ngx_buf_t                 *nb;
     u_char                    *data;
     size_t                     n;
@@ -2484,21 +2768,27 @@ ngx_http_xngin_resp_collect(ngx_http_request_t *r,
             }
 
             /* pass the marker through so the emitted release (or any
-               postponed bytes) actually reaches the socket.  After a
+               postponed bytes) actually reaches the socket; after a
+               failed release nothing went out to push.  After a
                fail-close answer (res_body_set) the 503 already carried
                last_buf: body bytes in "in" must not follow it — consume
-               them and flush with an empty call instead */
-            if (ctx->res_body_set) {
-                ngx_http_xngin_chain_consume(in);
-                in = NULL;
+               them and flush with an empty call instead.  "in" itself
+               still tells the unhold below who called */
+            if (rc != NGX_ERROR) {
+                out = in;
+                if (ctx->res_body_set) {
+                    ngx_http_xngin_chain_consume(in);
+                    out = NULL;
+                }
+                (void) ngx_http_xngin_next_body(r, out);
             }
-            (void) ngx_http_xngin_next_body(r, in);
 
-            /* upstream is gone — nothing will ever finalize this
-               request on its own again; defer a close to consume the
-               hold ref (a filter-context finalize frees the request
-               under the caller's stack) */
-            ngx_http_xngin_resp_unhold_filter(ctx);
+            /* upstream is gone: under its marker, its finalize is still
+               on the stack and closes the request — the hold ref is
+               dropped; a write-handler flush (in == NULL) defers a
+               close instead (a filter-context finalize frees the
+               request under the caller's stack) */
+            ngx_http_xngin_resp_unhold_filter(ctx, in);
 
             return (rc == NGX_ERROR || rc >= NGX_HTTP_SPECIAL_RESPONSE)
                    ? NGX_ERROR : rc;
@@ -2657,13 +2947,13 @@ ngx_http_xngin_resp_collect(ngx_http_request_t *r,
         if (rctx != NULL && lcf->res_oversize == XNAP_RESOVER_FAIL) {
             /* xngin_res_oversize=fail: the uninspected tail must not
                reach the client — run the fail policy */
-            return ngx_http_xngin_resp_fail_filter(rctx, "oversize");
+            return ngx_http_xngin_resp_fail_filter(rctx, "oversize", in);
         }
 
         /* the rest passes through uninspected: not stored */
         ngx_http_xngin_resp_nostore(r);
         ctx->resp_pass = 1;
-        return ngx_http_xngin_resp_release_filter(ctx, ctx->resp_held);
+        return ngx_http_xngin_resp_release_filter(ctx, ctx->resp_held, in);
     }
 
     if (!last) {
@@ -2702,14 +2992,14 @@ ngx_http_xngin_resp_collect(ngx_http_request_t *r,
     if (rctx == NULL) {
         /* dispatch failed at header time: nothing held should exist,
            but release defensively */
-        (void) ngx_http_xngin_resp_release_filter(ctx, ctx->resp_held);
+        (void) ngx_http_xngin_resp_release_filter(ctx, ctx->resp_held, in);
         return NGX_OK;
     }
 
     if (rctx->stream_failed) {
         /* conn died / timed out mid-download; the body is fully
            buffered now, so the fail policy can run safely */
-        return ngx_http_xngin_resp_fail_filter(rctx, "down");
+        return ngx_http_xngin_resp_fail_filter(rctx, "down", in);
     }
 
     if (rctx->state == XNAP_ST_DONE) {
@@ -3133,7 +3423,6 @@ ngx_http_xngin_resp_dispatch(ngx_http_xngin_ctx_t *rctx)
 static void
 ngx_http_xngin_resp_timeout(ngx_event_t *ev)
 {
-    ngx_int_t             rc;
     ngx_http_xngin_ctx_t *rctx = ev->data;
 
     if (rctx->state != XNAP_ST_SENT) {
@@ -3184,24 +3473,13 @@ ngx_http_xngin_resp_timeout(ngx_event_t *ev)
         }
     }
 
-    rc = ngx_http_xngin_resp_fail(rctx, "timeout");
-    if (rc == NGX_ERROR) {
-        ngx_http_xngin_resp_terminate(rctx->parent);
-        return;
-    }
-    if (rc >= NGX_HTTP_SPECIAL_RESPONSE) {
-        ngx_http_xngin_resp_finalize(rctx->parent, rc);
-        return;
-    }
-    ngx_http_xngin_resp_finish(rctx->parent);
+    ngx_http_xngin_resp_fail_finish(rctx, "timeout");
 }
 
 
 void
 ngx_http_xngin_resp_conn_failed(ngx_http_xngin_ctx_t *rctx)
 {
-    ngx_int_t  rc;
-
     rctx->conn = NULL;
 
     if (rctx->tap) {
@@ -3232,25 +3510,18 @@ ngx_http_xngin_resp_conn_failed(ngx_http_xngin_ctx_t *rctx)
         }
     }
 
-    rc = ngx_http_xngin_resp_fail(rctx, "down");
-    if (rc == NGX_ERROR) {
-        ngx_http_xngin_resp_terminate(rctx->parent);
-        return;
-    }
-    if (rc >= NGX_HTTP_SPECIAL_RESPONSE) {
-        ngx_http_xngin_resp_finalize(rctx->parent, rc);
-        return;
-    }
-    ngx_http_xngin_resp_finish(rctx->parent);
+    ngx_http_xngin_resp_fail_finish(rctx, "down");
 }
 
 
 /*
  * fail policy on the response path.  Releases (fail open) or emits the
- * fail-close 503 and returns the release rc for filter-context callers.
- * Event-context callers (timers, conn failures, verdicts, replacements)
- * must additionally call ngx_http_xngin_resp_finish() — finalizing from
- * inside a filter frees the request under its caller.
+ * fail-close 503 and returns the release rc; NGX_ERROR when the 503
+ * can't be built.  Only filter-context callers use it directly (they
+ * must not finalize: that frees the request under its caller).
+ * Event-context callers (timers, conn failures, verdicts,
+ * replacements) use ngx_http_xngin_resp_fail_finish() instead, which
+ * also ends the request as the rc requires.
  */
 ngx_int_t
 ngx_http_xngin_resp_fail(ngx_http_xngin_ctx_t *rctx, const char *err)
@@ -3286,21 +3557,26 @@ ngx_http_xngin_resp_fail(ngx_http_xngin_ctx_t *rctx, const char *err)
     r->headers_out.status_line.data = NULL;
     ngx_str_set(&body, "503 Service Unavailable\n");
 
-    ctx->res_body_set = 1;   /* release path clears C-L/ETag */
-
     out = ngx_http_xngin_mem_chain(r, &body);
     if (out == NULL) {
-        /* resp_release would send the held bytes in its place: send
-           nothing, swallow the rest and close the client conn (every
-           later finalize terminates) */
+        /* release would fall back to the held, uninspected upstream
+           bytes: send nothing and never reuse the conn — callers
+           terminate on NGX_ERROR.  Until then nothing is held or
+           released any more, and the conn error keeps every later
+           byte off the wire */
         ctx->resp_hold = 0;
         ctx->resp_sent = 1;
-        ctx->res_done = 1;
+        r->keepalive = 0;
         r->connection->error = 1;
         return NGX_ERROR;
     }
 
-    return ngx_http_xngin_resp_release(ctx, out);
+    /* a verdict that already scrubbed for its own body (a replacement,
+       a deny page) then set that body's headers, Content-Encoding
+       among them: none describe the 503, so scrub again */
+    ctx->entity_scrubbed = 0;
+    ctx->res_body_set = 1;   /* release path clears C-L/ETag */
+    return ngx_http_xngin_resp_release_body(ctx, out, 1);
 }
 
 
@@ -3494,8 +3770,7 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
         if (out == NULL) {
             /* per-request alloc failure must not kill the shared agent
                conn — answer via the fail path and keep parsing */
-            (void) ngx_http_xngin_resp_fail(rctx, "error");
-            ngx_http_xngin_resp_finish(ctx);
+            ngx_http_xngin_resp_fail_finish(rctx, "error");
             return NGX_OK;
         }
 
@@ -3521,8 +3796,7 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
            Location; status is clamped to a real redirect code */
         loch = ngx_list_push(&r->headers_out.headers);
         if (loch == NULL) {
-            (void) ngx_http_xngin_resp_fail(rctx, "error");
-            ngx_http_xngin_resp_finish(ctx);
+            ngx_http_xngin_resp_fail_finish(rctx, "error");
             return NGX_OK;
         }
 
@@ -3545,8 +3819,7 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
 
         out = ngx_http_xngin_mem_chain(r, &body);
         if (out == NULL) {
-            (void) ngx_http_xngin_resp_fail(rctx, "error");
-            ngx_http_xngin_resp_finish(ctx);
+            ngx_http_xngin_resp_fail_finish(rctx, "error");
             return NGX_OK;
         }
 
@@ -3566,8 +3839,7 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
     if (action.len != 5 || ngx_memcmp(action.data, "allow", 5) != 0) {
         ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
                       "xngin: malformed resp verdict action \"%V\"", &action);
-        (void) ngx_http_xngin_resp_fail(rctx, "proto");
-        ngx_http_xngin_resp_finish(ctx);
+        ngx_http_xngin_resp_fail_finish(rctx, "proto");
         return NGX_OK;
     }
 
@@ -3606,8 +3878,7 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
     if (out == NULL) {
         /* same: alloc failure in a per-request verdict must not kill
            the shared agent conn nor hang the held request */
-        (void) ngx_http_xngin_resp_fail(rctx, "error");
-        ngx_http_xngin_resp_finish(ctx);
+        ngx_http_xngin_resp_fail_finish(rctx, "error");
         return NGX_OK;
     }
 
@@ -3639,18 +3910,11 @@ ngx_http_xngin_resp_repl_done(ngx_http_xngin_ctx_t *rctx)
         ngx_str_t empty = ngx_null_string;
         rctx->repl = ngx_http_xngin_mem_chain(r, &empty);
         if (rctx->repl == NULL) {
-            /* per-request alloc failure: release the held original —
-               a bare return parks the request on the count ref forever */
-            rc = ngx_http_xngin_resp_release(ctx, ctx->resp_held);
-            if (rc == NGX_ERROR) {
-                ngx_http_xngin_resp_terminate(ctx);
-                return;
-            }
-            if (rc >= NGX_HTTP_SPECIAL_RESPONSE) {
-                ngx_http_xngin_resp_finalize(ctx, rc);
-                return;
-            }
-            ngx_http_xngin_resp_finish(ctx);
+            /* per-request alloc failure: the fail policy decides (fail
+               open releases the held original, fail close never does)
+               and ends the request — a bare return parks it on the
+               count ref forever */
+            ngx_http_xngin_resp_fail_finish(rctx, "repl");
             return;
         }
     } else {

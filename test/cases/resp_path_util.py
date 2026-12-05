@@ -10,6 +10,7 @@ raw_exchange / split_responses: client side for wire-level checks
 (pipelined requests over one socket, framing parsed by hand).
 """
 
+import os
 import socket
 import threading
 import time
@@ -213,14 +214,14 @@ def split_responses(buf, head_only_first=False):
                     n = int(ln.split(b";")[0], 16)
                 except ValueError:
                     break
-                body += buf2[:n]
-                buf = buf2[n + 2:]
                 if n == 0:
                     # trailers until an empty line
-                    _, _, buf = buf.partition(b"\r\n") if \
-                        buf.startswith(b"\r\n") else \
-                        buf.partition(b"\r\n\r\n")
+                    _, _, buf = buf2.partition(b"\r\n") if \
+                        buf2.startswith(b"\r\n") else \
+                        buf2.partition(b"\r\n\r\n")
                     break
+                body += buf2[:n]
+                buf = buf2[n + 2:]
         else:
             body, buf = rest, b""
         out.append((status, hdrs, body))
@@ -243,6 +244,14 @@ def rules(res_default=None, res_rules=None, default=None, req_rules=None,
          "res_rules": res_rules or []}
     r.update(kw)
     return r
+
+
+def dead_sock(tag):
+    """a unix socket no agent listens on (a dead group member); *tag*
+    (a port, or an `addr:port` whose port is used) keeps the stacks of
+    one process apart"""
+    tag = str(tag).rsplit(":", 1)[-1]
+    return f"unix:/tmp/xngin-dead-{os.getpid()}-{tag}.sock"
 
 
 def wait_stat(agent, key, pred=bool, timeout=2.0):
@@ -313,7 +322,7 @@ async def run(self, reader, writer):
 
 async def repl(self, sid):
     self.w.write(xnap.enc_frame(xnap.FT_VERDICT, xnap.FL_FIN, sid, 0,
-                 sa.build_verdict({"action": "allow", "body_stream": 1})))
+                 sa.build_verdict(VERDICT)))
     await self.w.drain()
     for i in range(N):
         await asyncio.sleep(GAP)
@@ -351,14 +360,19 @@ asyncio.run(sa.main())
 '''
 
 
-def repl_agent_cmd(tmp_path, mode, n, gap_ms):
-    """go_agent= argv for Stack: the streamed-replacement agent."""
+def repl_agent_cmd(tmp_path, mode, n, gap_ms, res_hdr_set=None):
+    """go_agent= argv for Stack: the streamed-replacement agent.
+    res_hdr_set: response headers its verdict sets for the replacement"""
     import os
     import sys
     harness = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                            "..", "harness")
     script = os.path.join(str(tmp_path), "repl_agent.py")
     with open(script, "w") as f:
-        f.write(f"HARNESS = {harness!r}\n" + REPL_AGENT)
+        verdict = {"action": "allow", "body_stream": 1}
+        if res_hdr_set:
+            verdict["res_hdr_set"] = res_hdr_set
+        f.write(f"HARNESS = {harness!r}\nVERDICT = {verdict!r}\n"
+                + REPL_AGENT)
     return [sys.executable, script, mode, str(n), str(gap_ms),
             "--listen", "{listen}"]

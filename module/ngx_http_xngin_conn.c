@@ -212,7 +212,7 @@ ngx_http_xngin_conn_init_worker(ngx_http_xngin_main_conf_t *mmcf,
 {
     ngx_uint_t               i, j, k, cap;
     ngx_event_t             *rev;
-    ngx_http_xngin_group_t  *g;
+    ngx_http_xngin_group_t  *g, **gp;
     ngx_http_xngin_agent_t  *a;
     ngx_http_xngin_conn_t   *c;
 
@@ -220,40 +220,41 @@ ngx_http_xngin_conn_init_worker(ngx_http_xngin_main_conf_t *mmcf,
         return NGX_OK;
     }
 
-    g = mmcf->groups->elts;
+    gp = mmcf->groups->elts;
 
     for (i = 0; i < mmcf->groups->nelts; i++) {
+        g = gp[i];
 
-        ngx_queue_init(&g[i].waiting);
-        g[i].nwaiting = 0;
-        g[i].wake_ev.handler = ngx_http_xngin_group_wake_handler;
-        g[i].wake_ev.data = &g[i];
-        g[i].wake_ev.log = cycle->log;
+        ngx_queue_init(&g->waiting);
+        g->nwaiting = 0;
+        g->wake_ev.handler = ngx_http_xngin_group_wake_handler;
+        g->wake_ev.data = g;
+        g->wake_ev.log = cycle->log;
 
-        if (g[i].has_resolve) {
-            if (g[i].resolver && g[i].resolver->connections.nelts) {
+        if (g->has_resolve) {
+            if (ngx_http_xngin_resolver_set(g->resolver)) {
                 rev = ngx_pcalloc(cycle->pool, sizeof(ngx_event_t));
                 if (rev == NULL) {
                     return NGX_ERROR;
                 }
                 rev->handler = ngx_http_xngin_resolve_timer;
-                rev->data = &g[i];
+                rev->data = g;
                 rev->log = cycle->log;
                 rev->cancelable = 1;
-                g[i].resolve_timer = rev;
+                g->resolve_timer = rev;
                 ngx_add_timer(rev, 1000);
             } else {
                 ngx_log_error(NGX_LOG_WARN, cycle->log, 0,
                               "xngin: group \"%V\" has resolve servers "
                               "but no resolver is configured",
-                              &g[i].name);
+                              &g->name);
             }
         }
 
-        a = g[i].agents.elts;
+        a = g->agents.elts;
 
-        for (j = 0; j < g[i].agents.nelts; j++) {
-            for (k = 0; k < g[i].keepalive * a[j].weight; k++) {
+        for (j = 0; j < g->agents.nelts; j++) {
+            for (k = 0; k < g->keepalive * a[j].weight; k++) {
 
                 c = ngx_pcalloc(cycle->pool,
                                 sizeof(ngx_http_xngin_conn_t));
@@ -265,7 +266,7 @@ ngx_http_xngin_conn_init_worker(ngx_http_xngin_main_conf_t *mmcf,
                 c->out_tail = &c->out;
                 c->max_streams_conf = a[j].max_streams
                                       ? a[j].max_streams
-                                      : g[i].max_streams;
+                                      : g->max_streams;
                 c->max_streams = c->max_streams_conf;
 
                 /* a power of two >= 2 x max_streams: never over half
@@ -292,7 +293,7 @@ ngx_http_xngin_conn_init_worker(ngx_http_xngin_main_conf_t *mmcf,
                 c->rpos = c->rlast = c->rbuf;
                 c->next_sid = 1;
                 c->max_frame = XNAP_DEFAULT_MAX_FRAME;
-                c->ssl = g[i].ssl_on;
+                c->ssl = g->ssl_on;
                 c->down = 1;
 
                 c->timer->handler = ngx_http_xngin_conn_timer;
@@ -321,7 +322,7 @@ ngx_http_xngin_conn_free_worker(ngx_http_xngin_main_conf_t *mmcf,
     ngx_cycle_t *cycle)
 {
     ngx_uint_t               i, j, k;
-    ngx_http_xngin_group_t  *g;
+    ngx_http_xngin_group_t  *g, **gp;
     ngx_http_xngin_agent_t  *a;
     ngx_http_xngin_conn_t   *c;
     ngx_http_xngin_ctx_t    *ctx;
@@ -340,26 +341,27 @@ ngx_http_xngin_conn_free_worker(ngx_http_xngin_main_conf_t *mmcf,
         return;
     }
 
-    g = mmcf->groups->elts;
+    gp = mmcf->groups->elts;
 
     for (i = 0; i < mmcf->groups->nelts; i++) {
+        g = gp[i];
 
         /* held requests: unlink only, as for stream ctxs below */
-        if (g[i].wake_ev.posted) {
-            ngx_delete_posted_event(&g[i].wake_ev);
+        if (g->wake_ev.posted) {
+            ngx_delete_posted_event(&g->wake_ev);
         }
 
-        while (!ngx_queue_empty(&g[i].waiting)) {
-            q = ngx_queue_head(&g[i].waiting);
+        while (!ngx_queue_empty(&g->waiting)) {
+            q = ngx_queue_head(&g->waiting);
             ngx_queue_remove(q);
             ctx = ngx_queue_data(q, ngx_http_xngin_ctx_t, wait_q);
             ctx->wait_group = NULL;
         }
-        g[i].nwaiting = 0;
+        g->nwaiting = 0;
 
-        a = g[i].agents.elts;
+        a = g->agents.elts;
 
-        for (j = 0; j < g[i].agents.nelts; j++) {
+        for (j = 0; j < g->agents.nelts; j++) {
 
             for (c = a[j].conns; c; c = c->next) {
 
@@ -1380,6 +1382,8 @@ ngx_http_xngin_conn_flush(ngx_http_xngin_conn_t *c)
 #if (NGX_SSL)
 
 static void ngx_http_xngin_conn_ssl_done(ngx_http_xngin_conn_t *c);
+static ngx_int_t ngx_http_xngin_ssl_check_name(ngx_connection_t *nc,
+    ngx_str_t *name);
 
 
 /* SNI: skip empty names, literals, and IPs (RFC 6066) */
@@ -1516,7 +1520,8 @@ ngx_http_xngin_conn_ssl_done(ngx_http_xngin_conn_t *c)
     }
 
     if (c->agent->group->ssl_server_name.len
-        && ngx_ssl_check_host(nc, &c->agent->group->ssl_server_name)
+        && ngx_http_xngin_ssl_check_name(nc,
+                                         &c->agent->group->ssl_server_name)
            != NGX_OK)
     {
         ngx_log_error(NGX_LOG_ERR, nc->log, 0,
@@ -1528,6 +1533,69 @@ ngx_http_xngin_conn_ssl_done(ngx_http_xngin_conn_t *c)
 
     c->ssl_ready = 1;
     ngx_http_xngin_conn_write(nc->write);
+}
+
+
+/*
+ * The agent certificate against ssl_server_name: the server's own
+ * ngx_ssl_check_host() first.  Angie's, and nginx's before 1.31.7,
+ * match an IP address against the DNS SANs only and never take an
+ * address named in an iPAddress SAN alone; an IP address that check
+ * rejects is matched against the iPAddress SANs too.
+ */
+static ngx_int_t
+ngx_http_xngin_ssl_check_name(ngx_connection_t *nc, ngx_str_t *name)
+{
+#ifdef X509_CHECK_FLAG_ALWAYS_CHECK_SUBJECT
+    X509       *cert;
+    u_char     *addr;
+    size_t      alen;
+    ngx_int_t   rc;
+    in_addr_t   addr4;
+#if (NGX_HAVE_INET6)
+    u_char      addr6[16];
+#endif
+
+    if (ngx_ssl_check_host(nc, name) == NGX_OK) {
+        return NGX_OK;
+    }
+
+    addr4 = ngx_inet_addr(name->data, name->len);
+
+    if (addr4 != INADDR_NONE) {
+        addr = (u_char *) &addr4;
+        alen = 4;
+
+#if (NGX_HAVE_INET6)
+    } else if (name->len > 2 && name->data[0] == '['
+               && name->data[name->len - 1] == ']'
+               && ngx_inet6_addr(name->data + 1, name->len - 2, addr6)
+                  == NGX_OK)
+    {
+        addr = addr6;
+        alen = 16;
+#endif
+
+    } else {
+        return NGX_ERROR;
+    }
+
+    cert = SSL_get_peer_certificate(nc->ssl->connection);
+    if (cert == NULL) {
+        return NGX_ERROR;
+    }
+
+    rc = (X509_check_ip(cert, addr, alen, 0) == 1) ? NGX_OK : NGX_ERROR;
+
+    X509_free(cert);
+
+    return rc;
+
+#else
+
+    return ngx_ssl_check_host(nc, name);
+
+#endif
 }
 
 #endif  /* NGX_SSL */
