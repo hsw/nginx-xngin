@@ -3,6 +3,7 @@ another HTTP server already holds the port it picked."""
 
 import http.server
 import threading
+import time
 
 import stacklib
 
@@ -35,9 +36,15 @@ def test_stack_start_skips_a_port_another_server_holds(stack):
     t.start()
     held = s.listen_port
     try:
+        t0 = time.monotonic()
         s.start()
+        took = time.monotonic() - t0
         assert s.listen_port != held
+        assert "could not bind" in s.error_log()
         assert s.request("/")[0] == 200
+        # nginx retries a busy bind for ~2.5 s, then its launcher exits
+        # non-zero: start() must move on then, not wait out its probes
+        assert took < 6.0, f"start() took {took:.1f}s"
     finally:
         other.shutdown()
         other.server_close()

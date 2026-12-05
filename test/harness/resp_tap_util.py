@@ -7,6 +7,8 @@ import socket
 import threading
 import time
 
+import stacklib
+
 # BODY payload per frame: an agent's 16 KiB max frame (the stub's, and
 # the SDK's default) less the frame header
 FRAME = 16384 - 32
@@ -146,17 +148,12 @@ class Backend:
 
 def wait_stats(agent, pred, timeout=5.0):
     """poll stub stats until pred(stats) is true; returns the last stats"""
-    end = time.time() + timeout
-    st = agent.stats()
-    while time.time() < end:
-        st = agent.stats()
+    def ok(st):
         try:
-            if pred(st):
-                return st
+            return pred(st)
         except (KeyError, TypeError, IndexError):
-            pass
-        time.sleep(0.1)
-    return st
+            return False
+    return stacklib.poll(agent.stats, ok, timeout)
 
 
 def res_streams(agent, uri_part=None):

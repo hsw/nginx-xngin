@@ -495,12 +495,8 @@ def test_request_body_len_uint64(stack):
     st, _, _ = s.request("/post", method="POST", data=b"x" * 10,
                          headers={"content-type": "text/plain"})
     assert st == 200
-    end = time.time() + 3
-    while True:
-        stats = s.agents[0].stats()
-        if stats["last_size_types"] or time.time() > end:
-            break
-        time.sleep(0.1)
+    stats = stacklib.poll(s.agents[0].stats,
+                          lambda st: st["last_size_types"], 3)
     assert stats["last_notify"]["body-len"] == 10
     assert stats["last_size_types"] == {"body-len": 6}
     assert stats["size_not_u64"] == 0
@@ -971,12 +967,8 @@ def test_tcp_agent(stack):
 
 
 def _wait_hello(agent):
-    for _ in range(30):
-        hello = (agent.stats() or {}).get("hello")
-        if hello:
-            return hello
-        time.sleep(0.1)
-    return None
+    return stacklib.poll(lambda: (agent.stats() or {}).get("hello"),
+                         bool, 3.0) or None
 
 
 def test_tls_inspect(stack):
@@ -1138,14 +1130,9 @@ RESPOND = "xngin_response on; xngin_res_body_max 64k;"
 
 
 def _wait_stats(agent, key, timeout=2.0):
-    """poll agent stats until *key* is truthy (stats flush is periodic)."""
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        v = (agent.stats() or {}).get(key)
-        if v:
-            return v
-        time.sleep(0.1)
-    return (agent.stats() or {}).get(key)
+    """poll agent stats until *key* is truthy; its last value."""
+    return stacklib.poll(lambda: (agent.stats() or {}).get(key), bool,
+                         timeout)
 
 
 def test_http_response_inspect(stack):
@@ -1499,14 +1486,7 @@ def test_mtls_ip_server_name_mismatch(stack):
 # ------------------------------------------------------------------ #
 
 def _poll_stats(fn, pred, timeout=5.0):
-    deadline = time.time() + timeout
-    last = None
-    while time.time() < deadline:
-        last = fn()
-        if last is not None and pred(last):
-            return last
-        time.sleep(0.1)
-    return last
+    return stacklib.poll(fn, lambda v: v is not None and pred(v), timeout)
 
 
 def test_body_borrow_conn_close(stack):
@@ -3129,13 +3109,8 @@ def _h2_request(s, use_ssl, settings=H2_SETTINGS, window=H2_WINDOW,
 
 def _last_notify(agent, timeout=2.0):
     """poll agent stats until a notify has landed."""
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        n = (agent.stats() or {}).get("last_notify")
-        if n:
-            return n
-        time.sleep(0.1)
-    return (agent.stats() or {}).get("last_notify") or {}
+    return stacklib.poll(lambda: (agent.stats() or {}).get("last_notify"),
+                         bool, timeout) or {}
 
 
 @requires_h2
@@ -3656,11 +3631,8 @@ def test_h3fp_big_headers_and_reuse(stack):
     assert rc.stdout.split() == ["200", "200"], \
         f"curl h3 failed: {rc.stdout!r} {rc.stderr}"
 
-    deadline = time.time() + 5
-    while time.time() < deadline \
-            and (s.agents[0].stats() or {}).get("notifies", 0) < 2:
-        time.sleep(0.1)
-    st = s.agents[0].stats() or {}
+    st = stacklib.poll(lambda: s.agents[0].stats() or {},
+                       lambda st: st.get("notifies", 0) >= 2, 5)
     assert st.get("notifies", 0) >= 2
 
     # stats.hello tracks the latest notify: request 2's stream

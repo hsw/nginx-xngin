@@ -57,12 +57,8 @@ def _start_in_window(stack, rules, **kw):
 
 
 def _notifies(agent, want=1, timeout=3.0):
-    deadline = time.monotonic() + timeout
-    while True:
-        n = agent.stats().get("notifies", 0)
-        if n >= want or time.monotonic() > deadline:
-            return n
-        time.sleep(0.1)
+    return stacklib.poll(lambda: agent.stats().get("notifies", 0),
+                         lambda n: n >= want, timeout)
 
 
 def _wait_log(s, pred, timeout=5.0):

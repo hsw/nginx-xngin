@@ -170,6 +170,25 @@ def free_port():
             return p
 
 
+# how often the harness re-checks a condition it waits for
+POLL_INTERVAL = 0.02
+
+
+def poll(fetch, pred, timeout, interval=POLL_INTERVAL):
+    """call fetch() until pred(value) is true or `timeout` seconds have
+    passed; returns the last value either way, after one last check at
+    the deadline. Sleeps `interval` after each check."""
+    deadline = time.monotonic() + timeout
+    while True:
+        v = fetch()
+        if pred(v):
+            return v
+        now = time.monotonic()
+        if now >= deadline:
+            return v
+        time.sleep(min(interval, deadline - now))
+
+
 def _alive(pid):
     try:
         os.kill(pid, 0)
@@ -214,6 +233,11 @@ class Agent:
             json.dump(rules, f)
 
     def start(self, root):
+        """spawn the agent and wait until it is ready"""
+        self.spawn(root)
+        self.wait_ready()
+
+    def spawn(self, root):
         log = open(os.path.join(root, f"agent{self.idx}.log"), "w")
         if self.cmd:
             argv = [a.format(listen=self.listen) for a in self.cmd]
@@ -228,27 +252,30 @@ class Agent:
                 if self.tls.get("client_ca"):
                     argv += ["--tls-client-ca", self.tls["client_ca"]]
         self.proc = subprocess.Popen(argv, stdout=log, stderr=log)
-        if self.cmd:
-            # no stats file for a foreign agent: probe the listen addr
-            for _ in range(100):
-                if self.proc.poll() is not None:
-                    raise RuntimeError(f"agent{self.idx} exited early")
-                try:
-                    if self.tcp:
-                        socket.create_connection(
-                            ("127.0.0.1", self.port), 0.2).close()
-                        return
-                    if os.path.exists(self.sock):
-                        return
-                except OSError:
-                    pass
-                time.sleep(0.05)
-            raise RuntimeError("agent did not start")
-        for _ in range(100):
-            if os.path.exists(self.stats_file):
-                return
-            time.sleep(0.05)
-        raise RuntimeError("agent did not start")
+        log.close()
+
+    def _ready(self):
+        if not self.cmd:
+            # the stub writes its stats file once it listens
+            return os.path.exists(self.stats_file)
+        # no stats file for a foreign agent: probe the listen addr
+        if not self.tcp:
+            return os.path.exists(self.sock)
+        try:
+            socket.create_connection(("127.0.0.1", self.port), 0.2).close()
+            return True
+        except OSError:
+            return False
+
+    def wait_ready(self, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        while not self._ready():
+            if self.proc.poll() is not None:
+                raise RuntimeError(
+                    f"agent{self.idx} exited early ({self.proc.returncode})")
+            if time.monotonic() > deadline:
+                raise RuntimeError(f"agent{self.idx} did not start")
+            time.sleep(0.01)
 
     def stats(self):
         """the stub's last stats snapshot; {} before its first write.
@@ -306,6 +333,11 @@ def gen_mtls_certs(root, agent_san="DNS:localhost,IP:127.0.0.1",
 
     return {"ca": ca, "agent_cert": a_crt, "agent_key": a_key,
             "engine_cert": e_crt, "engine_key": e_key}
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **kw):
+        return None
 
 
 class Stack:
@@ -448,46 +480,65 @@ class Stack:
                 loc_group=loc_group, server_blocks=sblocks,
                 main_extra=main))
         self.procs = []
+        self._launcher = None      # Popen of the last nginx start
+        self._opener = None
 
     def url(self, path="/"):
         scheme = "https" if self.ssl else "http"
         return f"{scheme}://127.0.0.1:{self.listen_port}{path}"
 
     def request(self, path="/", method="GET", headers=None, data=None):
-        class NoRedirect(urllib.request.HTTPRedirectHandler):
-            def redirect_request(self, *a, **kw):
-                return None
-
-        handlers = [NoRedirect]
-        if self.ssl:
-            import ssl as _ssl
-            handlers.append(urllib.request.HTTPSHandler(
-                context=_ssl._create_unverified_context()))
-        opener = urllib.request.build_opener(*handlers)
+        # one opener per stack: building one loads the CA bundle; a
+        # second one built by a racing thread is harmless
+        if self._opener is None:
+            handlers = [_NoRedirect]
+            if self.ssl:
+                import ssl as _ssl
+                handlers.append(urllib.request.HTTPSHandler(
+                    context=_ssl._create_unverified_context()))
+            self._opener = urllib.request.build_opener(*handlers)
         req = urllib.request.Request(self.url(path), method=method,
                                      data=data, headers=headers or {})
         try:
-            with opener.open(req, timeout=5) as r:
+            with self._opener.open(req, timeout=5) as r:
                 return r.status, dict(r.headers), r.read()
         except urllib.error.HTTPError as e:
             return e.code, dict(e.headers), e.read()
 
     def start(self):
+        self._spawn_backend()
+        self.start_agents()
+        self._start_nginx()
+        self.wait_backend()
+        self.wait_agents()
+        return self
+
+    def _spawn_backend(self):
         blog = open(os.path.join(self.root, "backend.log"), "w")
         argv = [sys.executable, os.path.join(HARNESS, "backend.py"),
                 str(self.backend_port)]
         if self.backend_delay:
             argv.append(str(self.backend_delay))
         self.procs.append(subprocess.Popen(argv, stdout=blog, stderr=blog))
+        blog.close()
+
+    def start_agents(self):
+        """spawn every agent first, then wait for each: their start-ups
+        overlap"""
         for a in self.agents:
-            a.start(self.root)
+            a.spawn(self.root)
+        for a in self.agents:
+            a.wait_ready()
+
+    def _start_nginx(self):
         for _ in range(3):
-            self.procs.append(subprocess.Popen(
+            self._launcher = subprocess.Popen(
                 [NGINX_BIN, "-c", self.conf, "-p", self.root],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.procs.append(self._launcher)
             try:
                 self.wait_nginx()
-                break
+                return
             except RuntimeError:
                 # free_port() race: the probe socket is closed before
                 # nginx binds, so another process can grab the port —
@@ -515,12 +566,8 @@ class Stack:
                                     f"listen {self.listen_port} ")
                 with open(self.conf, "w") as f:
                     f.write(conf)
-        else:
-            raise RuntimeError("nginx could not bind after 3 ports; see "
-                               + os.path.join(self.root, "logs", "error.log"))
-        self.wait_backend()
-        self.wait_agents()
-        return self
+        raise RuntimeError("nginx could not bind after 3 ports; see "
+                           + os.path.join(self.root, "logs", "error.log"))
 
     def wait_ready(self):
         """nginx answers, the backend listens and every harness agent
@@ -532,32 +579,42 @@ class Stack:
         self.wait_backend()
         self.wait_agents()
 
-    def wait_nginx(self):
-        if not self.http_ready:
-            # handshake-level tests can't complete an HTTP probe
-            for _ in range(100):
-                try:
+    def _nginx_failed(self):
+        """the current launcher exited non-zero: nginx could not start
+        (a daemonised launcher exits 0)"""
+        rc = self._launcher.poll() if self._launcher else None
+        if rc:
+            raise RuntimeError(f"nginx exited with {rc}; see "
+                               + os.path.join(self.root, "logs",
+                                              "error.log"))
+
+    def wait_nginx(self, timeout=10.0):
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                if not self.http_ready:
+                    # handshake-level tests can't complete an HTTP probe
                     socket.create_connection(
                         ("127.0.0.1", self.listen_port), 1).close()
                     return
-                except OSError:
-                    time.sleep(0.1)
-            raise RuntimeError("nginx not listening; see "
-                               + os.path.join(self.root, "logs", "error.log"))
-        for _ in range(100):
-            try:
                 # only nginx counts: another server holding the port
                 # (our nginx is still retrying its bind) must not pass.
                 # Not the status: a stack whose default server is a
                 # vhost of its own answers the probe from there
                 st, hdrs, _ = self.request("/__xngin_probe__")
-                if st == 204 or hdrs.get("Server", "").startswith(SERVER_NAMES):
+                if st == 204 or hdrs.get("Server", "").startswith(
+                        SERVER_NAMES):
                     return
             except Exception:
                 pass
-            time.sleep(0.1)
-        raise RuntimeError("nginx did not come up; see "
-                           + os.path.join(self.root, "logs", "error.log"))
+            self._nginx_failed()
+            if time.monotonic() > deadline:
+                raise RuntimeError(
+                    ("nginx did not come up" if self.http_ready
+                     else "nginx not listening")
+                    + "; see " + os.path.join(self.root, "logs",
+                                              "error.log"))
+            time.sleep(POLL_INTERVAL)
 
     def wait_backend(self, timeout=20.0):
         deadline = time.monotonic() + timeout
