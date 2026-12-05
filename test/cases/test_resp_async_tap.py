@@ -596,9 +596,9 @@ def test_tap_prefix_truncated_cl_chunked_close(stack):
 @pytest.mark.parametrize("sendfile", ["off", "on"])
 def test_tap_body_over_proxy_buffers_temp_file(stack, sendfile):
     """upstream faster than the client: the proxied body spills to a
-    temp file.  sendfile off: nginx reads it back into memory and the tap
-    copies the whole prefix; sendfile on: the copy ends at the first
-    file-backed buf (LAST|TRUNCATED), the tap never reads the file"""
+    temp file.  nginx reads it back into memory for the tap (with
+    sendfile on too: a tapped upstream response asks for memory bufs),
+    so the agent gets the whole prefix"""
     src = _big_html() * 40          # ~8 MiB: beyond loopback buffering
     be, s = _tap(stack, {"/t/tf": {"headers": {"Content-Type": "text/html"},
                                    "body": src}},
@@ -612,16 +612,8 @@ def test_tap_body_over_proxy_buffers_temp_file(stack, sendfile):
         assert _drain(c) == src
         # the proxied body went through a temp file (warn level)
         assert "buffered to a temporary file" in s.error_log()
-        if sendfile == "off":
-            _check_prefix(s, "/t/tf", src, cap=16 << 20)
-            return
-        _, rs = _one(s, "/t/tf")
-        assert len(rs) == 1, rs
-        r = rs[0]
-        assert r["last"] and r["trunc"] and not r["aborted"], r
-        assert r["len"] < len(src), r["len"]
-        assert r["sha"] == hashlib.sha256(src[:r["len"]]).hexdigest()
-        assert group_stat(s)["tap_trunc"] == 1
+        _check_prefix(s, "/t/tf", src, cap=16 << 20)
+        assert group_stat(s)["tap_trunc"] == 0
     finally:
         be.close()
 

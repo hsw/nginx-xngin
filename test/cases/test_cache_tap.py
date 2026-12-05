@@ -1,6 +1,12 @@
 """Response inspection on proxied responses served from proxy_cache, with
 sendfile on.
 
+Async mode (`xngin_response async`): a tapped upstream response is read
+into memory, so the agent gets the whole body up to the cap even where
+nginx would otherwise hand it on as file bufs (a cacheable MISS, a body
+spilled to a temp file).  Plain HTTP/1.1, HTTP/2 over TLS and kTLS.
+Static files keep sendfile: the tap does not read them.
+
 Hold mode (`xngin_response on`): a cache HIT or a STALE answer of any
 size is held, inspected in full and then released or denied as a whole.
 A HIT is served from the cache file before the upstream module arms its
@@ -36,8 +42,12 @@ HOLD = ("xngin_enable on; xngin_group waf; xngin_response on; "
         "proxy_cache_background_update on; ")
 CACHE = ("proxy_cache cm; proxy_cache_key $arg_k; sendfile on; "
          "add_header X-Cache $upstream_cache_status always; ")
+TAP = ("xngin_group waf; xngin_response async; xngin_res_body_max 64k; "
+       "xngin_timeout 8s; ")
+CAP = 65536
 
 PROTOS = ["h1", "h2tls"]
+TAP_PROTOS = ["h1", "h2tls", "h1ktls", "h2ktls"]
 
 
 def body_of(n, tag=b""):
@@ -53,25 +63,40 @@ def sha(b):
 
 @pytest.fixture
 def cached(stack, tmp_path):
-    """make(proto, routes) -> (backend, stack): /o/ is the observer, /h/
-    the hold location; both proxy to the backend and share zone cm"""
+    """make(proto, routes) -> (backend, stack), all locations proxy to
+    the backend, the cached ones share zone cm and key $arg_k:
+      /o/  observer without xngin (stores X-Accel-Redirect replies)
+      /h/  hold, cached
+      /t/  async tap, cached
+      /u/  async tap, uncached
+      /s/  internal static files from s.www, async tap, sendfile on"""
     made = []
+    www = tmp_path / "www"
+    www.mkdir()
 
     def make(proto, routes):
         be = Backend(routes)
         made.append(be)
         port = be.port
+        pp = f"proxy_pass http://127.0.0.1:{port};"
         locs = (f"location /o/ {{ {CACHE} "
-                f"proxy_pass http://127.0.0.1:{port}; }}\n"
-                f"        location /h/ {{ {HOLD}{CACHE} "
-                f"proxy_pass http://127.0.0.1:{port}; }}\n")
+                f"proxy_ignore_headers X-Accel-Redirect; {pp} }}\n"
+                f"        location /h/ {{ {HOLD}{CACHE} {pp} }}\n"
+                f"        location /t/ {{ {TAP}{CACHE} {pp} }}\n"
+                f"        location /u/ {{ {TAP} sendfile on; {pp} }}\n"
+                f"        location /s/ {{ internal; alias {www}/; "
+                "types { text/html html; } "
+                f"sendfile on; {TAP} }}\n")
         main = (f"proxy_cache_path {tmp_path}/cache levels=1 "
                 "keys_zone=cm:4m max_size=1g use_temp_path=off;\n"
                 f"    proxy_temp_path {tmp_path}/ptemp;")
         tls = proto != "h1"
-        s = stack(agents_rules=[RULES], ssl=tls,
-                  srv_extra="http2 on;" if tls else "",
+        srv = "http2 on; " if proto.startswith("h2") else ""
+        if proto.endswith("ktls"):
+            srv += "ssl_conf_command Options KTLS;"
+        s = stack(agents_rules=[RULES], ssl=tls, srv_extra=srv,
                   main_extra=main, loc_blocks=locs).start()
+        s.www = www
         return be, s
 
     yield make
@@ -115,12 +140,16 @@ def _h1_frame(buf):
     return status, hdrs, rest[:n], hlen + n
 
 
-def h1_get(port, path, on_done=None, timeout=10):
+def h1_get(port, path, on_done=None, timeout=10, tls=False):
     """one request with Connection: close, read until the server closes.
     Returns (status, headers, body, bytes after the message, seconds to
     close). on_done runs once the message is complete."""
     t0 = time.time()
     c = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+    if tls:
+        ctx = ssl._create_unverified_context()
+        ctx.set_alpn_protocols(["http/1.1"])
+        c = ctx.wrap_socket(c, server_hostname="localhost")
     c.sendall(f"GET {path} HTTP/1.1\r\nHost: localhost\r\n"
               "Connection: close\r\n\r\n".encode())
     buf, msg = b"", None
@@ -200,8 +229,34 @@ def h2_get(port, path, on_done=None, timeout=10):
 
 
 def get(s, proto, path, on_done=None):
-    f = h2_get if proto == "h2tls" else h1_get
-    return f(s.listen_port, path, on_done)
+    if proto.startswith("h2"):
+        return h2_get(s.listen_port, path, on_done)
+    return h1_get(s.listen_port, path, on_done, tls=proto != "h1")
+
+
+def ktls_tx():
+    """kernel TLS software TX sessions opened so far, None without kTLS"""
+    try:
+        with open("/proc/net/tls_stat") as f:
+            for ln in f:
+                k, v = ln.split()
+                if k == "TlsTxSw":
+                    return int(v)
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def get_checked(s, proto, path):
+    """get(); a kTLS case is skipped unless the kernel took over TX for
+    this connection (otherwise it would only repeat plain TLS)"""
+    k0 = ktls_tx() if proto.endswith("ktls") else None
+    res = get(s, proto, path)
+    if proto.endswith("ktls"):
+        k1 = ktls_tx()
+        if k0 is None or k1 is None or k1 <= k0:
+            pytest.skip("kTLS not available on this host")
+    return res
 
 
 def agent_stream(s, uri):
@@ -314,4 +369,87 @@ def test_hold_cache_stale_64k(cached, proto, verdict):
     while "/h/s?k=s" not in be.done and time.time() < end:
         time.sleep(0.05)
     assert [h[1] for h in be.hits] == ["/o/s?k=s", "/h/s?k=s"], be.hits
+    no_alerts(s)
+
+
+# ---- async tap: tapped upstream responses read into memory ------------
+
+def check_tap(rs, body, cap=CAP):
+    assert len(rs) == 1, rs
+    r = rs[0]
+    n = min(cap, len(body))
+    assert r["last"] and not r["aborted"], r
+    assert r["len"] == n, (r["len"], n)
+    assert r["trunc"] == (len(body) > cap), r
+    assert r["sha"] == sha(body[:n]), r
+
+
+@pytest.mark.parametrize("size", list(SIZES))
+@pytest.mark.parametrize("proto", TAP_PROTOS)
+def test_tap_cache_miss_full_copy(cached, proto, size):
+    """a cacheable MISS with sendfile on: the agent gets the body up to
+    the cap, the client the whole body, and the response is stored as
+    without xngin (the observer location gets a HIT)"""
+    body = body_of(SIZES[size])
+    be, s = cached(proto, {"/t/m": {"headers": CC, "body": body,
+                                    "chunk": 65536}})
+    st, hd, got, tail, _ = get_checked(s, proto, "/t/m?k=m")
+    assert st == 200 and hd.get("x-cache") == "MISS", (st, hd)
+    assert got == body and tail == b""
+
+    check_tap(agent_stream(s, "/t/m"), body)
+
+    st, hd, got, _, _ = get(s, proto, "/o/m?k=m")
+    assert st == 200 and hd.get("x-cache") == "HIT" and got == body
+    assert [h[1] for h in be.hits] == ["/t/m?k=m"]
+    no_alerts(s)
+
+
+@pytest.mark.parametrize("proto", ["h1", "h1ktls"])
+def test_tap_uncached_sendfile_full_copy(cached, proto):
+    """an uncached proxied response with sendfile on is copied up to the
+    cap as before"""
+    body = body_of(SIZES["1m"])
+    be, s = cached(proto, {"/u/p": {"headers": CC, "body": body,
+                                    "chunk": 65536}})
+    st, _, got, _, _ = get_checked(s, proto, "/u/p")
+    assert st == 200 and got == body
+    check_tap(agent_stream(s, "/u/p"), body)
+    no_alerts(s)
+
+
+def _xa(path):
+    return {"Content-Type": "text/html", "Cache-Control": "max-age=600",
+            "X-Accel-Redirect": path}
+
+
+@pytest.mark.parametrize("src", ["uncached", "cached"])
+def test_tap_x_accel_static_unchanged(cached, src):
+    """X-Accel-Redirect from a proxied response (uncached, or a cached
+    HIT) to a static file with sendfile on: the file is not an upstream
+    response, the tap does not read it (headers and an empty
+    LAST|TRUNCATED), the client gets the file"""
+    body = body_of(SIZES["64k"])
+    if src == "uncached":
+        be, s = cached("h1", {"/u/x": {"headers": _xa("/s/f.html"),
+                                       "body": b""}})
+        path = uri = "/u/x"
+    else:
+        be, s = cached("h1", {"/o/x": {"headers": _xa("/s/f.html"),
+                                       "body": b""}})
+        path, uri = "/t/x?k=x", "/t/x"
+    (s.www / "f.html").write_bytes(body)
+    if src == "cached":
+        st, hd, _, _, _ = get(s, "h1", "/o/x?k=x")
+        assert st == 200 and hd.get("x-cache") == "MISS", (st, hd)
+
+    st, _, got, _, _ = get(s, "h1", path)
+    assert st == 200 and got == body
+
+    rs = agent_stream(s, uri)       # the agent sees the client's URI
+    assert len(rs) == 1, rs
+    r = rs[0]
+    assert r["len"] == 0 and r["trunc"] and r["last"], r
+    assert not r["aborted"]
+    assert len(be.hits) == 1, be.hits
     no_alerts(s)

@@ -54,6 +54,7 @@ static ngx_int_t ngx_http_xngin_tap_commit(ngx_http_xngin_ctx_t *rctx,
                    uint32_t flags);
 static void ngx_http_xngin_tap_last(ngx_http_xngin_ctx_t *rctx,
                    uint32_t flags);
+static ngx_uint_t ngx_http_xngin_resp_upstream(ngx_http_request_t *r);
 
 
 void
@@ -98,8 +99,9 @@ ngx_http_xngin_early_hints_filter(ngx_http_request_t *r)
  * copy_filter in dynamic builds (in_file bufs never materialize).
  * As an HTTP_FILTER module ordered before ngx_http_copy_filter_module
  * we sit directly below it, so copy_filter reads file-backed bodies into
- * memory when a filter asks (hold sets filter_need_in_memory).  A tap
- * does not ask: with sendfile it still sees file bufs.
+ * memory when a filter asks (filter_need_in_memory): hold always does, a
+ * tap does for an upstream response (a proxy_cache file or a spilled
+ * temp file).  A tapped static file keeps its file bufs.
  */
 
 static ngx_int_t
@@ -1638,6 +1640,15 @@ ngx_http_xngin_tap_open(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
     rctx->sent_at = ngx_http_xngin_t0();
     rctx->tap_fill = 0;
 
+    /* an upstream body may reach us as file bufs (a cacheable response
+       is written to the cache file first, a slow client spills it to a
+       temp file): have copy_filter read them into memory, or the copy
+       would end at the first one.  copy_filter latches this on its first
+       body call, so the rest of the body is read too, past the cap */
+    if (rctx->body_stream && ngx_http_xngin_resp_upstream(r)) {
+        r->filter_need_in_memory = 1;
+    }
+
     if (!rctx->body_stream) {
         /* no body: the NOTIFY is everything */
         ngx_http_xngin_tap_finish(rctx, 0);
@@ -1770,7 +1781,8 @@ ngx_http_xngin_tap_commit(ngx_http_xngin_ctx_t *rctx, uint32_t flags)
 /*
  * Copy the tapped prefix into BODY frames, packed up to the frame cap
  * across bufs and body-filter calls.  Only memory bufs are copied: a
- * file-backed buf (sendfile) would need a disk read nginx doesn't do
+ * file-only buf (a static file with sendfile; an upstream body is read
+ * into memory, see tap_open) would need a disk read nginx doesn't do
  * here, so the copy ends there.  A frame goes out when full and more
  * bytes follow, on the terminal buf (LAST, or LAST|TRUNCATED at the cap
  * or a file-backed buf), or after a flush buf.  The copy also ends
@@ -2028,6 +2040,36 @@ ngx_http_xngin_resp_from_cache(ngx_http_request_t *r)
     case NGX_HTTP_CACHE_STALE:
     case NGX_HTTP_CACHE_UPDATING:
     case NGX_HTTP_CACHE_REVALIDATED:
+        return 1;
+    }
+#endif
+
+    return 0;
+}
+
+
+/*
+ * the response comes from this location's upstream: a live upstream
+ * connection (u->cleanup is armed until upstream finalize) or its
+ * proxy_cache file.  Not an upstream response: a static file or any
+ * local answer after an internal redirect away from a proxied response
+ * (X-Accel-Redirect, error_page), which leaves the finalized r->upstream
+ * (and r->cached) behind; an internal redirect clears r->cache, a jump
+ * to a named location from a cache HIT does not (read into memory).
+ */
+static ngx_uint_t
+ngx_http_xngin_resp_upstream(ngx_http_request_t *r)
+{
+    if (r->upstream == NULL) {
+        return 0;
+    }
+
+    if (r->upstream->cleanup != NULL) {
+        return 1;
+    }
+
+#if (NGX_HTTP_CACHE)
+    if (r->cache != NULL && ngx_http_xngin_resp_from_cache(r)) {
         return 1;
     }
 #endif
