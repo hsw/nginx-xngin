@@ -773,8 +773,11 @@ ngx_http_xngin_ctx_t *ngx_http_xngin_tap_ctx_new(ngx_http_request_t *r);
 void        ngx_http_xngin_persist_save(ngx_http_request_t *r,
                 ngx_http_xngin_ctx_t *ctx);
 void        ngx_http_xngin_timeout(ngx_event_t *ev);
-void        ngx_http_xngin_hdr_unset(ngx_http_request_t *r,
+ngx_int_t   ngx_http_xngin_hdr_unset(ngx_http_request_t *r,
                                            ngx_str_t *name);
+ngx_uint_t  ngx_http_xngin_range_forwarded(ngx_http_request_t *r,
+                ngx_uint_t fail);
+extern u_char  ngx_http_xngin_range_agent[];
 ngx_int_t   ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c,
                 ngx_http_xngin_ctx_t *ctx, uint64_t sid,
                 u_char *payload, size_t len);

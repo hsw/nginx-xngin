@@ -2030,6 +2030,16 @@ ngx_http_xngin_tap_ctx_new(ngx_http_request_t *r)
 
 /* ---------- phase handler ---------- */
 
+/* marks the copy of Range that range_strip leaves in headers_in.range:
+   nginx reads only its value */
+static u_char  ngx_http_xngin_range_stripped[] = "range";
+
+/* lowcase_key of a Range elt an agent's hdr-set added to the list: a
+   real lowercase name (upstream builders look it up), unlike the
+   strip marker it stays in the list and range_strip still removes it */
+u_char  ngx_http_xngin_range_agent[] = "range";
+
+
 /* xngin_res_range strip: upstream must never see the client's Range
    while responses are held: a 206 window would be inspected alone and
    windows still reassemble client-side.  headers_in.range keeps a copy
@@ -2037,10 +2047,10 @@ ngx_http_xngin_tap_ctx_new(ngx_http_request_t *r)
    response that is not held (a held one ignores Range, see the header
    filter).  Main request only: a subrequest is never held and shares
    the main request's header list.  Async leaves the upstream request
-   alone, and so do pass/fail.  Idempotent: once stripped the list has
-   no Range and headers_in.range is the pool copy; a later location of
-   the same request (a hop into a pass location) has nothing left to
-   forward, so the first location that strips wins */
+   alone, and so do pass/fail.  Once stripped the list has no Range and
+   headers_in.range is the marked copy; a later location of the same
+   request (a hop into a pass location) has nothing left to forward,
+   so the first location that strips wins */
 static ngx_int_t
 ngx_http_xngin_range_strip(ngx_http_request_t *r,
     ngx_http_xngin_loc_conf_t *lcf)
@@ -2050,7 +2060,8 @@ ngx_http_xngin_range_strip(ngx_http_request_t *r,
 
     if (lcf->res_range != XNAP_RESRANGE_STRIP
         || lcf->response != XNAP_RESP_ON || lcf->group == NULL
-        || r->headers_in.range == NULL || r != r->main)
+        || r->headers_in.range == NULL || r != r->main
+        || r->headers_in.range->lowcase_key == ngx_http_xngin_range_stripped)
     {
         return NGX_OK;
     }
@@ -2063,11 +2074,90 @@ ngx_http_xngin_range_strip(ngx_http_request_t *r,
     }
     *keep = *r->headers_in.range;
     keep->next = NULL;
+    keep->lowcase_key = ngx_http_xngin_range_stripped;
 
-    ngx_http_xngin_hdr_unset(r, &range);
+    /* no memory to compact the list: Range would still go upstream */
+    if (ngx_http_xngin_hdr_unset(r, &range) != NGX_OK) {
+        return NGX_ERROR;
+    }
     r->headers_in.range = keep;
 
     return NGX_OK;
+}
+
+
+/* the response comes from a live upstream of a request that carries
+   the client's Range: it is in the list, not only the copy a strip left
+   for nginx's range filter, and no agent's hdr-set added it.  The
+   upstream is still the producer (an X-Accel-Redirect or error_page
+   hop finalizes it but leaves r->upstream, with its status).  Under
+   pass (fail == 0) the upstream must also get the client's headers and
+   the request must not be cacheable (proxy and fastcgi build a
+   cacheable request without Range): a 206 there may answer no client
+   Range, and pass errs toward inspection.  Under fail those two are
+   not checked: proxy_set_header Range can forward the client's Range
+   in either case, and fail errs toward the fail policy.  Beyond that
+   the location is assumed to forward the client's Range: config that
+   drops or rewrites it is not seen, and an upstream 206 there counts
+   as the answer to the client's Range.  Not a bypass the client
+   controls: under pass the client opted out of inspection by sending
+   Range, under fail the 206 gets the fail policy.  Such locations use
+   strip.  Under fail a 206 this upstream serves from its cache (a
+   hit, a stale or updating entry: sent before the upstream goes live)
+   counts as well, or a window cached by one request would reach the
+   next one held and inspected alone.  r->cached survives a hop, the
+   cache status is that of r->upstream: a hop into another upstream
+   gets a fresh one, and a cached X-Accel-Redirect is the one hop on a
+   hit that keeps both (error_page needs an error status, not 206) */
+ngx_uint_t
+ngx_http_xngin_range_forwarded(ngx_http_request_t *r, ngx_uint_t fail)
+{
+    ngx_table_elt_t      *range;
+    ngx_http_upstream_t  *u;
+
+    range = r->headers_in.range;
+    u = r->upstream;
+
+    if (u == NULL
+        || range == NULL
+        || range->lowcase_key == ngx_http_xngin_range_stripped
+        || range->lowcase_key == ngx_http_xngin_range_agent)
+    {
+        return 0;
+    }
+
+    if (u->cleanup == NULL) {
+#if (NGX_HTTP_CACHE)
+        if (fail
+            && r->cached
+            && (u->cache_status == NGX_HTTP_CACHE_HIT
+                || u->cache_status == NGX_HTTP_CACHE_STALE
+                || u->cache_status == NGX_HTTP_CACHE_UPDATING)
+            && (u->headers_in.x_accel_redirect == NULL
+                || (u->conf->ignore_headers
+                    & NGX_HTTP_UPSTREAM_IGN_XA_REDIRECT)))
+        {
+            return 1;
+        }
+#endif
+        return 0;
+    }
+
+    if (fail) {
+        return 1;
+    }
+
+    if (!r->upstream->conf->pass_request_headers) {
+        return 0;
+    }
+
+#if (NGX_HTTP_CACHE)
+    if (r->upstream->cacheable) {
+        return 0;
+    }
+#endif
+
+    return 1;
 }
 
 
@@ -2089,9 +2179,9 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
 
     /* xngin_internal off: the REQUEST stays uninspected on internal
        redirects and subrequests (auth_request double-counting a rate
-       limiter, e.g.) — but hold mode still applies, so Range is
-       stripped (range_strip) and a resolved ctx is planted for the
-       header filter to pick up */
+       limiter, e.g.) — but hold mode still applies, so Range follows
+       xngin_res_range (range_strip) and a resolved ctx is planted for
+       the header filter to pick up */
     if (!lcf->internal_req && (r->internal || r != r->main)) {
         if (lcf->response != XNAP_RESP_ON) {
             return NGX_DECLINED;

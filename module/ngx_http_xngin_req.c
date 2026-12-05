@@ -10,7 +10,7 @@ static ngx_int_t ngx_http_xngin_body_in_mem(ngx_http_request_t *r);
 static ngx_int_t ngx_http_xngin_body_partial(ngx_http_request_t *r);
 static ngx_int_t ngx_http_xngin_hdr_set(ngx_http_request_t *r,
                 ngx_str_t *name, ngx_str_t *value);
-void         ngx_http_xngin_hdr_unset(ngx_http_request_t *r,
+ngx_int_t    ngx_http_xngin_hdr_unset(ngx_http_request_t *r,
                 ngx_str_t *name);
 static void  ngx_http_xngin_hdr_in_derive(ngx_http_request_t *r,
                 ngx_str_t *name, ngx_table_elt_t *new);
@@ -2622,6 +2622,14 @@ ngx_http_xngin_hdr_set(ngx_http_request_t *r, ngx_str_t *name,
        ngx_hash_key_lc values, a placeholder 1 breaks them */
     new->hash = ngx_hash_key_lc(low, name->len);
     new->lowcase_key = low;
+
+    /* a Range the client did not send: its 206 is no answer to the
+       client (ngx_http_xngin_range_forwarded) */
+    if (name->len == sizeof("range") - 1
+        && ngx_strncmp(low, "range", name->len) == 0)
+    {
+        new->lowcase_key = ngx_http_xngin_range_agent;
+    }
 #if (nginx_version >= 1029008)
     r->headers_in.count++;
 #endif
@@ -2758,7 +2766,9 @@ ngx_http_xngin_hdr_remove(ngx_http_request_t *r, ngx_str_t *name,
 }
 
 
-void
+/* NGX_OK: no elt named name is left in the list; NGX_ERROR: some may
+   be (unsafe name, no memory) */
+ngx_int_t
 ngx_http_xngin_hdr_unset(ngx_http_request_t *r, ngx_str_t *name)
 {
     ngx_uint_t         n, gone;
@@ -2768,27 +2778,29 @@ ngx_http_xngin_hdr_unset(ngx_http_request_t *r, ngx_str_t *name)
         ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
                       "xngin: dropping unsafe agent hdr-unset "
                       "(name %V)", name);
-        return;
+        return NGX_ERROR;
     }
 
     n = ngx_http_xngin_hdr_count(r, name, &gone);
 
     if (gone == 0) {
-        return;
+        return NGX_OK;
     }
 
     if (ngx_http_xngin_hdr_own(r) != NGX_OK) {
-        return;
+        return NGX_ERROR;
     }
 
     map = ngx_http_xngin_hdr_scratch(r, n, stack_map);
     if (map == NULL) {
         ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
                       "xngin: no memory for agent hdr-unset of %V", name);
-        return;
+        return NGX_ERROR;
     }
 
     ngx_http_xngin_hdr_remove(r, name, n, gone, map);
+
+    return NGX_OK;
 }
 
 

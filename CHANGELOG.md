@@ -192,6 +192,28 @@
   (boringcrypto/GOFIPS140), rustls + aws-lc-rs (Rust).
 - GitHub release prep: LICENSE (Apache-2.0 + Commons Clause),
   SECURITY.md, CONTRIBUTING.md, CI workflow, issue/PR templates
+- `xngin_res_range strip|pass|fail` (server, location; default
+  `strip`): what hold mode (`xngin_response on`) does with the
+  client's `Range`. `strip` keeps it from the upstream, as before.
+  `pass` forwards it and releases the upstream's `206` to it
+  uninspected under every `xngin_fail` mode; `fail` forwards it and
+  runs the `xngin_fail` policy on such a `206` where it would be
+  held, also one over `xngin_res_body_max` under `xngin_res_oversize
+  pass` (`$xngin_error` = `range`, or `down` / `oversize` when dead
+  agents or `xngin_res_oversize fail` decide first). A held `200`, a
+  local `206` (also after an `X-Accel-Redirect` hop), and a `206` to a
+  request that did not carry the client's `Range` (none sent, stripped
+  by an earlier location, added by an agent's `hdr-set`), are held
+  under all three. Under a cacheable `proxy_cache` request or
+  `proxy_pass_request_headers off` (where `proxy_set_header Range` may
+  still forward it) `pass` holds the `206` and `fail` runs the fail
+  policy, also for a `206` served from the cache (`fail close` does
+  not store the one it replaces). A location whose configuration otherwise drops or rewrites
+  `Range` (`proxy_set_header Range`) uses `strip`. Under `strip` a response too large to inspect
+  (`xngin_res_oversize pass`) is still downloaded from the upstream in
+  full; `pass` lets the upstream send only the window, and lets any
+  client skip response inspection (`Range: bytes=0-` gets the whole
+  body as one `206`) (#34)
 
 ### Changed
 - Default `max_streams` 4096 (was 256); `max_streams` and `server

@@ -174,7 +174,10 @@ def test_res_range_junk_rejected(stack, value):
            "expected strip|pass|fail")
 
 
-def test_res_range_duplicate_rejected(stack):
+@pytest.mark.parametrize("first,second", [("strip", "pass"),
+                                          ("pass", "strip")])
+def test_res_range_duplicate_rejected(stack, first, second):
+    # strip is the zero value: a truthiness check would miss it
     _fails(stack(agents_rules=[rules()],
-                 loc_blocks=_res_range("pass", "pass")),
+                 loc_blocks=_res_range(first, second)),
            "is duplicate")
