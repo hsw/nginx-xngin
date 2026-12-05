@@ -1024,14 +1024,42 @@ ngx_http_xngin_resp_finish(ngx_http_xngin_ctx_t *ctx)
         return;
     }
 
+    if (!ctx->resp_body_done && (ctx->res_body_set || r->header_only)
+        && ctx->resp_sent_end && !r->connection->error
+        && ngx_http_xngin_resp_upstream_live(r))
+    {
+        /* a whole terminal answer (deny/503/redirect/replacement, or
+           headers that end the response: a 204/304 status, HEAD) went
+           out while the upstream is still delivering: the rest of its
+           body is void.  Stop the upstream, then finalize as for a
+           body seen to the end, so the answer still queued for a slow
+           or rate-limited client drains and the keep-alive survives —
+           as resp_abort_ev does for the filter-context fail policy.
+           The cleanup finalizes with NGX_DONE, which drops upstream's
+           own count ref and clears u->cleanup; the hold ref backs the
+           finalize below, or a spare taken here when it is gone.  An
+           aborted upstream is never stored: the cache update runs only
+           at the upstream's own end */
+        if (!ctx->resp_counted) {
+            r->main->count++;
+        }
+        (*r->upstream->cleanup)(r);
+
+        ngx_http_xngin_resp_finalize(ctx, NGX_OK);
+        return;
+    }
+
     if (!ctx->resp_body_done) {
         if (ctx->res_body_set) {
-            /* terminal answer (deny/503/redirect/replacement) emitted
-               while upstream is still delivering: the original is
-               void, so terminate now — its cleanup sweep kills the
-               upstream conn and releases the keep-alive slot instead
-               of pinning it until upstream EOF (and terminate's own
-               handler force-resets count, reaping the request) */
+            /* terminal answer emitted while upstream is still
+               delivering, and it cannot drain: a client conn error, a
+               partial answer (fail open releases the held bytes short
+               of their end, and no LAST follows them), or an upstream
+               this location did not start.  The original is void, so
+               terminate now — its cleanup sweep kills the upstream conn
+               and releases the keep-alive slot instead of pinning it
+               until upstream EOF (and terminate's own handler
+               force-resets count, reaping the request) */
             ngx_http_xngin_resp_terminate(ctx);
             return;
         }

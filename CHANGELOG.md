@@ -511,6 +511,19 @@
   allocated left a half-filled entry in the response headers, which
   crashed the worker when they were walked or written; it is now
   dropped whole
+- `xngin_response on`: an answer the module gives in place of a
+  response the upstream was still sending (an early deny page,
+  redirect or `res-body` verdict, a streamed replacement that ended
+  first, the `xngin_fail close` 503 when the agent stalls past
+  `xngin_timeout`, dies or sends a replacement over
+  `xngin_res_body_max`, or a malformed verdict) was cut off for a
+  client that had not taken it in at once (`limit_rate`, a slow
+  reader), and the keep-alive connection was closed. So were the
+  headers of an early allow with a 204 or 304 status, or they stalled
+  until the upstream ended. The upstream is now stopped, the answer
+  written in full, and the keep-alive connection serves the next
+  request. A `xngin_fail open` release of the held bytes short of
+  their end still closes the connection after them
 - h2 fingerprint: the capture buffer (up to 8 KiB) and the header
   block buffer were freed only on the window-exceeded path; after a
   fingerprint completed they stayed allocated for the life of the

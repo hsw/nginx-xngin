@@ -3,6 +3,8 @@ response: the response ends at the headers. No held, replacement or
 still-arriving upstream body byte may follow them, or the next response
 on the keep-alive connection starts with those bytes."""
 
+import time
+
 import pytest
 
 from resp_path_util import (http_resp, raw_backend,  # noqa: F401
@@ -100,3 +102,54 @@ def test_early_allow_status_header_only_drops_upstream_tail(
     wire, _, _ = raw_exchange(s.listen_port, PIPE, timeout=5.0)
     assert b"zzzz" not in wire, wire[:300]
     _check(wire, status)
+
+
+@pytest.mark.parametrize("upstream", ["sending", "ends", "cut"])
+@pytest.mark.parametrize("shape", ["status", "res_body"])
+@pytest.mark.parametrize("status", [204, 304])
+def test_early_allow_status_header_only_drains_under_limit_rate(
+        stack, raw_backend, upstream, shape, status):
+    """An early allow with a 204/304 status (alone, or with a res-body
+    the status drops) ends the response at headers a few times the
+    first second's allowance of limit_rate, while the upstream is still
+    sending: the headers reach the client in full and the pipelined
+    /next is served, whether the upstream would have kept sending for
+    seconds, or ended cleanly or closed short of its length while the
+    client still waits for the rest of the headers."""
+    total = 200000
+    head = (b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n"
+            b"Content-Length: %d\r\nConnection: close\r\n\r\n" % total)
+    first = INJECT + b"z" * (20000 - len(INJECT))
+
+    def h(c, _req):
+        c.sendall(head + first)
+        if upstream == "sending":
+            c.settimeout(10)
+            try:
+                c.recv(1)       # until nginx closes the connection
+            except OSError:
+                pass
+            return
+        time.sleep(1.5)
+        if upstream == "ends":
+            c.sendall(b"z" * (total - len(first)))
+        # cut: the close leaves the body short of its length
+
+    be = raw_backend({"/f": h})
+    blocks = xloc("= /f", f"limit_rate 256; sendfile off; "
+                          f"proxy_pass http://{be.addr};").replace(
+        "xngin_res_body_max 64k;", "xngin_res_body_max 1m;") + NEXT
+    v = {"action": "allow", "status": status,
+         "res_hdr_set": {"X-Pad": "p" * 600}}
+    if shape == "res_body":
+        v["res_body"] = INJECT.decode()
+    r = rules(res_rules=[{"match": {}, "behavior": {"early": True},
+                          "verdict": v}])
+    s = stack(agents_rules=[r], loc_blocks=blocks).start()
+    wire, eof, t = raw_exchange(s.listen_port, PIPE, timeout=15)
+    assert b"zzzz" not in wire, wire[:300]
+    assert b"X-Pad: " + b"p" * 600 + b"\r\n" in wire, (t, wire[:300])
+    _check(wire, status)
+    assert eof and t < 8, t
+    assert [ln for ln in s.access_log().splitlines()
+            if ln.startswith(f"{status} act=allow ")], s.access_log()
