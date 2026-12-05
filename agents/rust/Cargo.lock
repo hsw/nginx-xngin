@@ -1186,6 +1186,7 @@ dependencies = [
  "brotli",
  "bytes",
  "flate2",
+ "libc",
  "rcgen",
  "regex",
  "rustls-pemfile",
