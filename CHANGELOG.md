@@ -305,6 +305,12 @@
   instead of only under eviction pressure
 
 ### Fixed
+- A request body replaced by the agent (`req-body`) could not be resent
+  when nginx retried the request on the next upstream server
+  (`proxy_next_upstream`, or a stale keepalive upstream conn): the
+  retry sent from a NULL buffer start, failing with a 502 on plain
+  upstreams and crashing the worker on TLS upstreams. The replacement
+  now rewinds like any other request body
 - Verdict fields are checked for their type: `hdr-set`, `res-hdr-set`
   and `vars` must be KVLs and `hdr-unset`/`res-hdr-unset` STRLISTs. A
   STR or BIN value was parsed as KV entries, so an agent bug could
