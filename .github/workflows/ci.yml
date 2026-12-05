@@ -37,6 +37,7 @@ jobs:
           ./configure --add-dynamic-module=$GITHUB_WORKSPACE/module \
                       --with-http_ssl_module --with-http_v2_module \
                       --with-http_slice_module \
+                      --with-http_auth_request_module \
                       --prefix=$PWD/../install
           make -j"$(nproc)" && make install
       - run: pip install pytest brotli zstandard
@@ -81,6 +82,7 @@ jobs:
           ./configure --add-dynamic-module=$GITHUB_WORKSPACE/module \
                       --with-http_ssl_module --with-http_v2_module \
                       --with-http_slice_module \
+                      --with-http_auth_request_module \
                       --prefix=$PWD/../install
           make -j"$(nproc)" && make install
       - run: pip install pytest brotli zstandard
@@ -117,6 +119,7 @@ jobs:
           ./configure --add-dynamic-module=$GITHUB_WORKSPACE/module \
                       --with-http_ssl_module --with-http_v2_module \
                       --with-http_slice_module \
+                      --with-http_auth_request_module \
                       --with-cc-opt='--coverage -O0 -g' \
                       --with-ld-opt='--coverage' \
                       --prefix=$PWD/../install
@@ -176,6 +179,7 @@ jobs:
           ./configure --add-dynamic-module=$GITHUB_WORKSPACE/module \
                       --with-http_ssl_module --with-http_v2_module \
                       --with-http_slice_module \
+                      --with-http_auth_request_module \
                       --with-debug \
                       --with-cc-opt='-fsanitize=address,undefined -fno-sanitize=alignment -fno-sanitize=nonnull-attribute -DNGX_DEBUG_PALLOC=1 -fno-omit-frame-pointer -g' \
                       --with-ld-opt='-fsanitize=address,undefined' \

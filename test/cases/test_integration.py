@@ -288,6 +288,37 @@ def test_auth_request_after_verdict(stack):
     assert st == 200
 
 
+@pytest.mark.skipif(not stacklib.HAVE_AUTH,
+                    reason="nginx built without auth_request_module")
+def test_auth_request_subrequest_inspected(stack):
+    """The auth subrequest's own location is inspected: its verdict
+    resumes it into the proxied answer auth_request reads, and a deny
+    there is the request's answer"""
+    rules = {"default": {"action": "allow"}, "rules": [
+        {"match": {"uri_contains": "/authz", "header": {"x-deny": "1"}},
+         "verdict": {"action": "deny", "status": 403}}]}
+    s = stack(agents_rules=[rules],
+              loc_extra="auth_request /authz;",
+              loc_blocks=("location = /authz { xngin_enable on; "
+                          "xngin_group waf; xngin_timeout 2s; "
+                          "proxy_pass http://backend; }")).start()
+    st, _, _ = s.request("/")
+    assert st == 200
+    deadline = time.monotonic() + 3
+    while s.agents[0].stats().get("notifies", 0) < 2:
+        assert time.monotonic() < deadline, "the auth subrequest was " \
+            "not inspected"
+        time.sleep(0.05)
+    st, _, _ = s.request("/", headers={"X-Deny": "1"})
+    assert st == 403
+    deadline = time.monotonic() + 3
+    while s.agents[0].stats().get("notifies", 0) < 4:
+        assert time.monotonic() < deadline, s.agents[0].stats()
+        time.sleep(0.05)
+    log = s.error_log()
+    assert "[alert]" not in log and "header already sent" not in log, log
+
+
 def test_client_abort_pending_stream_clean(stack):
     """M-2 regression: a client abort while a stream is pending tears
     the request down through ctx_abort — the best-effort ABORT and any
