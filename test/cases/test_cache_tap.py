@@ -52,8 +52,7 @@ import time
 import pytest
 
 import stacklib
-from resp_tap_util import (Backend, group_stat, raw_get, res_streams,
-                           wait_stats)
+from resp_tap_util import Backend, group_stat, raw_get, wait_stats
 
 SIZES = {"4k": 4096, "64k": 65536, "1m": 1048576}
 
@@ -482,12 +481,19 @@ def _warm(s, proto, opath, key):
 def _streams_after_sentinel(s, proto, uri):
     """the agent's response streams for uri, read once a later tap (the
     sentinel /u/z) has finished: a NOTIFY for uri would have arrived
-    before it"""
+    before it.  Waits for this call's sentinel, not an earlier one, and
+    reads uri's streams from the same stats"""
+    def done(x):
+        return [r for r in x["res_streams"]
+                if "/u/z" in (r.get("uri") or "") and r["last"]]
+
+    n = len(done(s.agents[0].stats()))
     st, _, got, _, _ = _get(s, proto, "/u/z")
     assert st == 200 and got == SENTINEL["body"]
-    rs = _agent_stream(s, "/u/z")
-    assert len(rs) == 1 and rs[0]["last"], rs
-    return res_streams(s.agents[0], uri)
+    stats = wait_stats(s.agents[0], lambda x: len(done(x)) > n)
+    assert len(done(stats)) == n + 1, stats["res_streams"]
+    return [r for r in stats["res_streams"]
+            if uri in (r.get("uri") or "")]
 
 
 def _taps(s):
