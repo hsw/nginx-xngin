@@ -1,6 +1,7 @@
 //! leak_watch handler: the event a tap's sink writes (NOTIFY fields ->
 //! one JSON line per hit), and `handle`, which scans nothing: a held
-//! response, a body-less tap and a request get a plain allow.
+//! response, a body-less tap and a request get a plain allow, and a
+//! body-less tap is counted.
 
 #[allow(dead_code)]
 mod common;
@@ -293,8 +294,8 @@ fn unsupported_encoding_counted() {
 #[tokio::test]
 async fn handle_allows_without_scanning() {
     // everything without a sink reaches handle, which never scans: a tap
-    // without a body (never offered a sink), a held response (hold mode:
-    // the SDK buffers it for handle) and a request
+    // without a body (never offered a sink; counted), a held response
+    // (hold mode: the SDK buffers it for handle) and a request
     let (w, rx) = pm_watch();
     for (msg, async_mode) in [
         ("http-response", true),
@@ -311,7 +312,52 @@ async fn handle_allows_without_scanning() {
     }
     assert!(rx.try_recv().is_err());
     let c = w.counters();
-    assert_eq!((c.responses, c.hits, c.truncated), (0, 0, 0));
+    assert_eq!((c.responses, c.hits, c.truncated), (1, 0, 0));
+}
+
+#[tokio::test]
+async fn header_only_tap_counted_like_an_empty_body() {
+    // a tap that ends with its NOTIFY (Content-Length: 0) gets the
+    // counters an empty body gets through a sink, coding included
+    let taps: [(&[&str], bool); 5] = [
+        (&[], false),
+        (&["gzip"], false),
+        (&["compress"], false),
+        (&["gzip", "br"], false),
+        (&["gzip"], true),
+    ];
+    let (by_handle, _rx) = pm_watch();
+    let (by_sink, _rx2) = pm_watch();
+    for (ce, truncated) in taps {
+        let mut r = Request {
+            msg: "http-response".into(),
+            async_mode: true,
+            body_truncated: truncated,
+            ..Default::default()
+        };
+        if !ce.is_empty() {
+            let v = ce.iter().map(|s| s.to_string()).collect();
+            r.headers.insert("content-encoding".into(), v);
+        }
+        assert_eq!(by_handle.handle(&r).await.action, "allow");
+        let n = Notify {
+            ces: ce.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        };
+        drive(&by_sink, &n.view(), b"", 5, truncated);
+    }
+    let (h, s) = (by_handle.counters(), by_sink.counters());
+    let pick = |c: watch::Counters| {
+        (
+            c.responses,
+            c.unsupported,
+            c.no_encoding,
+            c.truncated,
+            c.hits,
+        )
+    };
+    assert_eq!(pick(h), (5, 2, 1, 1, 0));
+    assert_eq!(pick(h), pick(s));
 }
 
 #[test]
