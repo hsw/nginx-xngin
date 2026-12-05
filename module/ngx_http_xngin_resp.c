@@ -1155,6 +1155,28 @@ ngx_http_xngin_resp_ctx_new(ngx_http_request_t *r,
 }
 
 
+/* hold: no memory for the module's state of this response.  It is not
+   inspected: keep it out of the cache, and under xngin_fail close end
+   the request rather than send it (the fail-close answer needs that
+   state too) */
+static ngx_int_t
+ngx_http_xngin_resp_nomem(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
+    ngx_http_xngin_loc_conf_t *lcf)
+{
+    ngx_http_xngin_resp_nostore(r);
+
+    if (lcf->fail != XNAP_FAIL_OPEN) {
+        return NGX_ERROR;
+    }
+
+    if (ctx != NULL) {
+        ngx_http_xngin_res_hdr_apply(r, ctx);
+    }
+
+    return ngx_http_xngin_next_header(r);
+}
+
+
 ngx_int_t
 ngx_http_xngin_header_filter(ngx_http_request_t *r)
 {
@@ -1182,6 +1204,9 @@ ngx_http_xngin_header_filter(ngx_http_request_t *r)
     }
 
     if (ctx == NULL) {
+        if (lcf->response == XNAP_RESP_ON) {
+            return ngx_http_xngin_resp_nomem(r, NULL, lcf);
+        }
         return ngx_http_xngin_next_header(r);
     }
 
@@ -1201,8 +1226,7 @@ ngx_http_xngin_header_filter(ngx_http_request_t *r)
            of releasing uninspected bytes */
         rctx = ngx_http_xngin_resp_ctx_new(r, ctx);
         if (rctx == NULL) {
-            ngx_http_xngin_res_hdr_apply(r, ctx);
-            return ngx_http_xngin_next_header(r);
+            return ngx_http_xngin_resp_nomem(r, ctx, lcf);
         }
         /* filter context: the fail policy releases inline; a terminal
            answer additionally aborts the still-running upstream */
@@ -1234,8 +1258,7 @@ ngx_http_xngin_header_filter(ngx_http_request_t *r)
 
         if (rctx == NULL) {
             /* no agent stream: don't hold at all */
-            ngx_http_xngin_res_hdr_apply(r, ctx);
-            return ngx_http_xngin_next_header(r);
+            return ngx_http_xngin_resp_nomem(r, ctx, lcf);
         }
 
         if (r->main->filter_finalize) {
@@ -2011,7 +2034,36 @@ failed:
 
 /* ---------- http-response round-trip ---------- */
 
-/* queue one response-body chunk as BODY frames on the open resp stream */
+/*
+ * a BODY frame could not be queued on the live conn (no memory): the
+ * agent would inspect a body with a hole in it.  End the stream now and
+ * leave the fail policy to the body's end, as for a conn lost
+ * mid-download; keep the body out of the cache.  Del + detach first: a
+ * failing send may close the conn synchronously and re-enter through
+ * conn_failed
+ */
+static void
+ngx_http_xngin_resp_stream_lost(ngx_http_xngin_ctx_t *rctx)
+{
+    ngx_http_xngin_conn_t  *conn = rctx->conn;
+
+    ngx_http_xngin_resp_nostore(rctx->r);
+
+    if (conn != NULL) {
+        ngx_http_xngin_stream_del(conn, rctx->stream_id);
+        rctx->conn = NULL;
+        (void) ngx_http_xngin_conn_send(conn, XNAP_FRAME_ABORT, 0,
+                                        rctx->stream_id, rctx->frame_id++,
+                                        NULL, 0);
+    }
+
+    rctx->body_stream = 0;
+    rctx->stream_failed = 1;
+}
+
+
+/* queue one response-body chunk as BODY frames on the open resp stream;
+   on failure the stream is ended (resp_stream_lost) */
 static void
 ngx_http_xngin_resp_stream_send(ngx_http_xngin_ctx_t *rctx,
     u_char *pos, size_t len, unsigned last)
@@ -2023,11 +2075,14 @@ ngx_http_xngin_resp_stream_send(ngx_http_xngin_ctx_t *rctx,
     chunk_max = ngx_http_xngin_chunk_max(conn);
 
     if (len == 0) {
-        if (last) {
-            ngx_http_xngin_conn_queue(conn, XNAP_FRAME_BODY,
-                                      XNAP_FL_BODY_LAST,
-                                      rctx->stream_id, rctx->frame_id++,
-                                      NULL, 0);
+        if (last
+            && ngx_http_xngin_conn_queue(conn, XNAP_FRAME_BODY,
+                                         XNAP_FL_BODY_LAST,
+                                         rctx->stream_id, rctx->frame_id++,
+                                         NULL, 0)
+               != NGX_OK)
+        {
+            ngx_http_xngin_resp_stream_lost(rctx);
         }
         return;
     }
@@ -2044,7 +2099,8 @@ ngx_http_xngin_resp_stream_send(ngx_http_xngin_ctx_t *rctx,
                                           rctx->r->pool)
             != NGX_OK)
         {
-            return;   /* conn_failed resolves the stream */
+            ngx_http_xngin_resp_stream_lost(rctx);
+            return;
         }
 
         pos += n;
@@ -2434,12 +2490,15 @@ ngx_http_xngin_resp_collect(ngx_http_request_t *r,
     /* body complete: the stream is fully delivered */
     ctx->resp_body_done = 1;
 
+    if (send_last && rctx != NULL && rctx->body_stream
+        && rctx->conn != NULL)
+    {
+        /* the final buf carried no data — the LAST flag still has to
+           reach the agent */
+        ngx_http_xngin_resp_stream_send(rctx, NULL, 0, 1);
+    }
+
     if (rctx != NULL && rctx->body_stream && rctx->conn != NULL) {
-        if (send_last) {
-            /* the final buf carried no data — the LAST flag still
-               has to reach the agent */
-            ngx_http_xngin_resp_stream_send(rctx, NULL, 0, 1);
-        }
         t0 = ngx_http_xngin_t0();
         ngx_http_xngin_conn_post(rctx->conn);
         if (t0) {

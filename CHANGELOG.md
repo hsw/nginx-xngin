@@ -336,6 +336,13 @@
   was a local body reached by `X-Accel-Redirect` or `error_page`. Only
   a body read from a live upstream connection streams; these are now
   held
+- `xngin_response on`: a response body frame that could not be queued
+  for lack of memory left the agent a body with a gap in it, which it
+  could allow; the stream now ends and the `xngin_fail` policy runs
+  when the body has arrived. Without memory for the module's state of
+  a held response, the response went out uninspected, under `xngin_fail
+  close` too, and was stored; it is now kept out of the cache, and
+  `fail close` ends the request
 - `xngin_response on` took a cache hit or stale answer longer than one
   output buffer for an upstream that died mid-body: the `xngin_fail`
   policy answered it (503 under `fail close`, an allowed hit
