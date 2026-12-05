@@ -550,8 +550,8 @@ ngx_http_xngin_group_resolver(ngx_conf_t *cf, ngx_http_xngin_group_t *g)
     ngx_http_core_loc_conf_t  *clcf;
 
     clcf = ngx_http_conf_get_module_loc_conf(cf, ngx_http_core_module);
-    if (clcf->resolver && clcf->resolver->connections.nelts
-        && (g->resolver == NULL || g->resolver->connections.nelts == 0))
+    if (ngx_http_xngin_resolver_set(clcf->resolver)
+        && !ngx_http_xngin_resolver_set(g->resolver))
     {
         g->resolver = clcf->resolver;
     }

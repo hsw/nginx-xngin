@@ -1301,8 +1301,12 @@ ngx_http_xngin_syn_eligible(ngx_listening_t *ls)
         return 0;
     }
 
-#if (nginx_version >= 1029007)
     /* MPTCP ("listen ... multipath") rejects TCP_SAVE_SYN */
+#if (defined angie_version)
+    if (ls->multipath) {
+        return 0;
+    }
+#elif (XNGIN_NGX_API >= 1029007)
     if (ls->protocol != 0) {
         return 0;
     }

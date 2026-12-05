@@ -33,6 +33,9 @@ def _nginx_v():
 
 
 _v = _nginx_v()
+# nginx forks: Angie names itself in Server and -V, freenginx too
+IS_ANGIE = "Angie version" in _v
+SERVER_NAMES = ("nginx", "Angie", "freenginx")
 HAVE_H2 = "http_v2_module" in _v      # http2 on / h2c listeners
 HAVE_H3 = "http_v3_module" in _v      # listen quic / HTTP-3
 HAVE_AUTH = "http_auth_request_module" in _v  # auth_request directive
@@ -499,7 +502,7 @@ class Stack:
                 # Not the status: a stack whose default server is a
                 # vhost of its own answers the probe from there
                 st, hdrs, _ = self.request("/__xngin_probe__")
-                if st == 204 or hdrs.get("Server", "").startswith("nginx"):
+                if st == 204 or hdrs.get("Server", "").startswith(SERVER_NAMES):
                     return
             except Exception:
                 pass

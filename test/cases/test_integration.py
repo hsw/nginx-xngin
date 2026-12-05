@@ -3105,10 +3105,13 @@ def test_h2fp_skip_marks_notify(stack):
               srv_extra="xngin_h2_inspect on; http2 on;").start()
     sock = h2.connect("127.0.0.1", s.listen_port, use_ssl=False)
     try:
-        flood = [(2 * i + 5, False, 0, 16) for i in range(700)]
-        h2.h2_handshake(sock, H2_SETTINGS, H2_WINDOW, flood,
+        # an unknown frame type (RFC 9113 5.5: ignored) past the window;
+        # a PRIORITY flood would do too, but Angie still caps PRIORITY
+        # frames per conn and closes it before HEADERS
+        pad = h2.frame(0xFA, 0, 0, b"\0" * 9000)
+        h2.h2_handshake(sock, H2_SETTINGS, H2_WINDOW, [],
                         order=H2_ORDER, scheme="http",
-                        authority="127.0.0.1")
+                        authority="127.0.0.1", raw=pad)
     finally:
         sock.close()
     n = _last_notify(s.agents[0])

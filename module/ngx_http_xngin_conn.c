@@ -231,7 +231,7 @@ ngx_http_xngin_conn_init_worker(ngx_http_xngin_main_conf_t *mmcf,
         g[i].wake_ev.log = cycle->log;
 
         if (g[i].has_resolve) {
-            if (g[i].resolver && g[i].resolver->connections.nelts) {
+            if (ngx_http_xngin_resolver_set(g[i].resolver)) {
                 rev = ngx_pcalloc(cycle->pool, sizeof(ngx_event_t));
                 if (rev == NULL) {
                     return NGX_ERROR;

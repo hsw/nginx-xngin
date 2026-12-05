@@ -5,6 +5,33 @@
 #include <ngx_core.h>
 #include <ngx_http.h>
 
+
+/* the nginx API level the code targets: freenginx keeps its own
+   version numbers and stays at the nginx API it forked from (1.25.x) */
+#if (defined freenginx)
+#define XNGIN_NGX_API  1025005
+#else
+#define XNGIN_NGX_API  nginx_version
+#endif
+
+/* a resolver with servers: nginx keeps them in an array, Angie in a
+   linked list */
+#if (defined angie_version)
+#define ngx_http_xngin_resolver_set(rs)  ((rs) && (rs)->connections != NULL)
+#else
+#define ngx_http_xngin_resolver_set(rs)  ((rs) && (rs)->connections.nelts)
+#endif
+
+/* the location tree and location lists: nginx points at the core loc
+   conf, Angie at a ngx_http_core_loc_t that holds it */
+#if (defined angie_version)
+typedef ngx_http_core_loc_t  ngx_http_xngin_loc_t;
+#define ngx_http_xngin_loc_clcf(l)  ((l) ? (l)->conf : NULL)
+#else
+typedef ngx_http_core_loc_conf_t  ngx_http_xngin_loc_t;
+#define ngx_http_xngin_loc_clcf(l)  (l)
+#endif
+
 #if (NGX_SSL)
 #include <ngx_event_openssl.h>
 #endif
