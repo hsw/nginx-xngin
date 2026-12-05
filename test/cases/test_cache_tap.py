@@ -247,8 +247,8 @@ def cached(stack, tmp_path):
         srv += srv_more
         if proto.endswith("ktls"):
             if not _ssl_conf_command_ok():
-                pytest.skip("ssl_conf_command not supported by the TLS "
-                            "library (kTLS cannot be enabled)")
+                pytest.skip("the TLS library does not take "
+                            "ssl_conf_command Options KTLS")
             srv += "ssl_conf_command Options KTLS;"
         s = stack(agents_rules=[rules or RULES], ssl=tls, srv_extra=srv,
                   main_extra=main, group_extra=group_more,
@@ -333,7 +333,7 @@ def _h1_get(port, path, on_done=None, timeout=10, tls=False):
 
 def _h2_get(port, path, on_done=None, timeout=10):
     """one request over HTTP/2 with TLS: (status, headers, body, b"",
-    seconds to END_STREAM)"""
+    seconds to END_STREAM); a stream reset fails"""
     h2c = pytest.importorskip("h2.connection")
     h2cfg = pytest.importorskip("h2.config")
     h2e = pytest.importorskip("h2.events")
@@ -351,7 +351,7 @@ def _h2_get(port, path, on_done=None, timeout=10):
                             (":scheme", "https"),
                             (":authority", "localhost")], end_stream=True)
     s.sendall(conn.data_to_send())
-    status, hdrs, body, done = 0, {}, b"", False
+    status, hdrs, body, done, reset = 0, {}, b"", False, None
     try:
         while not done:
             d = s.recv(1 << 18)
@@ -370,8 +370,10 @@ def _h2_get(port, path, on_done=None, timeout=10):
                     body += ev.data
                     conn.acknowledge_received_data(
                         ev.flow_controlled_length, ev.stream_id)
-                elif isinstance(ev, (h2e.StreamEnded, h2e.StreamReset)):
+                elif isinstance(ev, h2e.StreamEnded):
                     done = ev.stream_id == sid
+                elif isinstance(ev, h2e.StreamReset) and ev.stream_id == sid:
+                    done, reset = True, ev.error_code
             out = conn.data_to_send()
             if out:
                 s.sendall(out)
@@ -380,6 +382,7 @@ def _h2_get(port, path, on_done=None, timeout=10):
     elapsed = time.time() - t0
     s.close()
     assert done, (status, len(body))
+    assert reset is None, (status, len(body), reset)
     if on_done:
         on_done()
     return status, hdrs, body, b"", elapsed
@@ -393,18 +396,32 @@ def _get(s, proto, path, on_done=None):
 
 @functools.lru_cache(maxsize=None)
 def _ssl_conf_command_ok():
-    """nginx built against a TLS library with SSL_CONF_cmd (OpenSSL;
-    not AWS-LC, BoringSSL or LibreSSL), so ssl_conf_command can turn kTLS
-    on"""
+    """a TLS server of this nginx takes `ssl_conf_command Options KTLS`:
+    the TLS library has SSL_CONF_cmd (not AWS-LC, BoringSSL, LibreSSL)
+    and knows the option (OpenSSL 3, not 1.1.1).  Any other nginx -t
+    failure fails the test"""
     with tempfile.TemporaryDirectory() as d:
+        key, crt = os.path.join(d, "k.pem"), os.path.join(d, "c.pem")
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "ec",
+                        "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                        "-nodes", "-keyout", key, "-out", crt, "-days", "1",
+                        "-subj", "/CN=localhost"],
+                       check=True, capture_output=True, timeout=60)
         conf = os.path.join(d, "nginx.conf")
         with open(conf, "w") as f:
-            f.write("pid nginx.pid;\nevents {}\n"
-                    "http { ssl_conf_command Options KTLS; }\n")
+            f.write(f"pid nginx.pid;\nevents {{}}\n"
+                    f"http {{ access_log off; server {{ "
+                    f"listen unix:{d}/s.sock ssl; ssl_certificate {crt}; "
+                    f"ssl_certificate_key {key}; "
+                    "ssl_conf_command Options KTLS; } }\n")
         out = subprocess.run([stacklib.NGINX_BIN, "-t", "-p", d, "-c", conf,
                               "-e", "stderr"],
                              capture_output=True, text=True, timeout=30)
-    return out.returncode == 0
+    if out.returncode == 0:
+        return True
+    assert "ssl_conf_command" in out.stderr \
+        or "SSL_CONF_cmd" in out.stderr, out.stderr
+    return False
 
 
 def _ktls_tx():
@@ -1292,6 +1309,30 @@ def test_conditional_304_fill_not_tapped(cached, directive):
     _fill_then_hit(s, be, loc, "e", body, directive)
 
 
+def test_conditional_304_fill_not_held(cached):
+    """hold: a conditional GET on a cold cache is answered 304 before the
+    response reaches the xngin filters (not_modified runs first), so
+    nothing is held while nginx stores the upstream 200; the first held
+    HIT inspects the stored body"""
+    body = _body_of(SIZES["64k"])
+    hdrs = dict(CC, ETag='"v1"')
+    be, s = cached("h1", _routes("e", _reply(body, headers=hdrs), "/h/"))
+    st, hd, got, _ = raw_get(s.listen_port, "/h/e?k=e",
+                             headers={"If-None-Match": '"v1"'})
+    assert st == 304 and hd.get("x-cache") == "MISS" and got == b"", \
+        (st, hd)
+    _wait_done(be, "/h/e?k=e")
+    assert _streams_after_sentinel(s, "h1", "/h/e") == []
+    assert _observed(s, "h1", "e", body) == "HIT"
+
+    st, hd, got, tail, _ = _get(s, "h1", "/h/e?k=e")
+    assert st == 200 and hd.get("x-cache") == "HIT", (st, hd)
+    assert got == body and tail == b""
+    _check_held(s, "/h/e", body)
+    assert len(_fetches(be)) == 1, be.hits
+    _no_alerts(s)
+
+
 # ---- bodies from the cache file after the upstream answered --------------
 
 def _expired(cached, proto, loc, body, answer):
@@ -1554,7 +1595,8 @@ def test_hold_bypass_not_stored_no_temp_left(cached, tmp_path, zone, how):
     key = "early" if how == "early" else "l"
     body = _body_of(262144)
     gate = threading.Event()
-    be, s = cached("h1", {f"{loc}{key}": _gated(body, gate),
+    be, s = cached("h1", {f"{loc}{key}": _gated(_body_of(262144, b"NEW"),
+                                                gate),
                           f"{obs}{key}": _reply(body)})
     st, hd, _, _, _ = _get(s, "h1", f"{obs}{key}?k={key}")
     assert st == 200 and hd.get("x-cache") == "MISS", (st, hd)
@@ -1577,8 +1619,9 @@ def test_hold_bypass_not_stored_no_temp_left(cached, tmp_path, zone, how):
 
     _wait_files(cdir, stored)
     _wait_files(tmp_path / "ptemp", [])
-    st, hd, _, _, _ = _get(s, "h1", f"{obs}{key}?k={key}")
+    st, hd, got, _, _ = _get(s, "h1", f"{obs}{key}?k={key}")
     assert st == 200 and hd.get("x-cache") == "HIT", (st, hd)
+    assert got == body
     _no_alerts(s)
 
 
