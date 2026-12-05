@@ -1802,6 +1802,9 @@ ngx_http_xngin_init_process(ngx_cycle_t *cycle)
         return NGX_OK;
     }
 
+    /* before the conns exist: they publish into the slots */
+    ngx_http_xngin_gauges_claim(mmcf, cycle);
+
     return ngx_http_xngin_conn_init_worker(mmcf, cycle);
 }
 
@@ -1817,6 +1820,7 @@ ngx_http_xngin_exit_process(ngx_cycle_t *cycle)
     }
 
     ngx_http_xngin_conn_free_worker(mmcf, cycle);
+    ngx_http_xngin_gauges_release(mmcf);
 }
 
 

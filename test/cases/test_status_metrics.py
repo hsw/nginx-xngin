@@ -9,6 +9,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 
@@ -59,10 +60,10 @@ def _stack(stack, workers=4):
                  server_blocks=_server).start()
 
 
-def _get(s, path):
+def _get(s, path, timeout=5):
     # urllib: a new connection (new source port) per request
     with urllib.request.urlopen(
-            f"http://127.0.0.1:{s.mport}{path}", timeout=5) as r:
+            f"http://127.0.0.1:{s.mport}{path}", timeout=timeout) as r:
         r.read()
         return r.status
 
@@ -505,3 +506,172 @@ def test_tap_var_outcomes(stack):
         assert _group(s.status(), DEAD)["tap_dropped"] == 1
     finally:
         be.close()
+
+
+# ---- agent conn gauges ----------------------------------------------
+
+K = 2   # keepalive of the waf group: 4 workers -> 4K conns to its agent
+
+# /hold/ requests get no verdict: each keeps a stream open until
+# xngin_timeout, twice (a retry on another conn), then fails open -> 200
+HOLD = {"default": {"action": "allow"}, "rules": [
+    {"match": {"uri_contains": "/hold/"}, "behavior": {"drop": True},
+     "verdict": {"action": "allow"}}]}
+
+
+def _gauge_server(s):
+    s.mport = free_port()
+    be = f"proxy_pass http://127.0.0.1:{s.backend_port};"
+    return f"""
+    server {{
+        listen 127.0.0.1:{s.mport} reuseport;
+        location /hold/ {{
+            xngin_enable on; xngin_group waf; xngin_timeout 3s;
+            xngin_fail open; {be}
+        }}
+        location /tap/ {{ xngin_group waf; xngin_response async; {be} }}
+    }}
+"""
+
+
+def _gstack(stack):
+    return stack(agents_rules=[HOLD], workers=4, keepalive=K,
+                 extra_groups={DEAD: [_dead_sock()]},
+                 server_blocks=_gauge_server).start()
+
+
+def _gauges(doc, group="waf"):
+    a = _group(doc, group)["agents"][0]
+    return (a["conns_ready"], a["conns_down"], a["streams"],
+            a["queued_bytes"])
+
+
+def _per_conn_sum(docs, group="waf"):
+    """the instance-wide gauges rebuilt from every worker's own conns"""
+    t = [0, 0, 0, 0]
+    for d in docs.values():
+        for c in _group(d, group)["agents"][0]["conns"]:
+            t[0] += c["ready"]
+            t[1] += c["down"]
+            t[2] += c["streams"]
+            t[3] += c["out_bytes"]
+    return tuple(t)
+
+
+def _wait_gauges(s, pred, timeout=15.0):
+    """poll until every worker's status satisfies pred"""
+    deadline = time.monotonic() + timeout
+    while True:
+        docs = s.statuses()
+        if all(pred(d) for d in docs.values()):
+            return docs
+        assert time.monotonic() < deadline, {
+            p: (_gauges(d), _gauges(d, DEAD)) for p, d in docs.items()}
+        time.sleep(0.1)
+
+
+def _idle(d):
+    return _gauges(d) == (4 * K, 0, 0, 0)
+
+
+def _hold(s, n):
+    """n requests on new connections that wait for a verdict until
+    xngin_timeout; returns the threads (join for their 200s)"""
+    out = []
+
+    def one(i):
+        out.append(_get(s, f"/hold/{i}", timeout=30))
+
+    ts = [threading.Thread(target=one, args=(i,)) for i in range(n)]
+    for t in ts:
+        t.start()
+    return ts, out
+
+
+def test_gauges_instance_wide(stack):
+    """every worker reports all workers' agent conns; streams and queued
+    bytes go back to zero once the traffic is over"""
+    s = _gstack(stack)
+    docs = _wait_gauges(s, _idle)
+    assert len(docs) == 4
+    assert _per_conn_sum(docs) == (4 * K, 0, 0, 0)
+
+    # a dead agent: never ready, its conns down between retries
+    _wait_gauges(s, lambda d: _gauges(d, DEAD)[0] == 0
+                 and 0 < _gauges(d, DEAD)[1] <= 4)
+
+    # open streams over several workers
+    n = 8
+    ts, out = _hold(s, n)
+    docs = _wait_gauges(s, lambda d: _gauges(d)[2] == n)
+    assert _per_conn_sum(docs)[2] == n
+    for t in ts:
+        t.join(15)
+    assert out == [200] * n
+
+    for i in range(20):
+        assert _get(s, f"/tap/{i}") == 200
+    docs = _wait_gauges(s, _idle)
+    assert _per_conn_sum(docs) == (4 * K, 0, 0, 0)
+
+
+def test_gauges_agent_down_and_back(stack):
+    """a killed agent: no conn ready anywhere, some down; back to 4K
+    once it listens again"""
+    s = _gstack(stack)
+    _wait_gauges(s, _idle)
+    s.agents[0].kill()
+    _wait_gauges(s, lambda d: _gauges(d)[0] == 0 and _gauges(d)[1] > 0
+                 and _gauges(d)[2:] == (0, 0))
+    s.agents[0].start(s.root)
+    docs = _wait_gauges(s, _idle)
+    assert _per_conn_sum(docs) == (4 * K, 0, 0, 0)
+
+
+def test_gauges_reload_drain(stack):
+    """a graceful reload: an old worker still draining a request keeps
+    counting its conns and stream; once it exits only the new workers'
+    conns are left"""
+    s = _gstack(stack)
+    _wait_gauges(s, _idle)
+    ts, out = _hold(s, 1)
+    _wait_gauges(s, lambda d: _gauges(d)[2] == 1)
+
+    old = s.worker_pids()
+    os.kill(s.master_pid(), signal.SIGHUP)
+    deadline = time.monotonic() + 10
+    while not (s.worker_pids() - old):
+        assert time.monotonic() < deadline, "reload did not take"
+        time.sleep(0.05)
+    s.wait_agents()
+    # the new workers' conns plus the draining one's, its stream too
+    docs = _wait_gauges(s, lambda d: _gauges(d)[0] == 5 * K
+                        and _gauges(d)[2] == 1)
+    assert set(docs).isdisjoint(old)
+
+    for t in ts:
+        t.join(15)
+    assert out == [200]
+    assert stacklib.wait_gone(old, 10), "old workers did not exit"
+    docs = _wait_gauges(s, _idle)
+    assert _per_conn_sum(docs) == (4 * K, 0, 0, 0)
+
+
+def test_gauges_killed_worker(stack):
+    """a worker killed outright never frees its slot: readers skip and
+    free it, the respawned worker's conns count instead"""
+    s = _gstack(stack)
+    _wait_gauges(s, _idle)
+    victim = min(s.worker_pids())
+    os.kill(victim, signal.SIGKILL)
+    deadline = time.monotonic() + 10
+    while True:
+        pids = s.worker_pids()
+        if victim not in pids and len(pids) == 4:
+            break
+        assert time.monotonic() < deadline, pids
+        time.sleep(0.05)
+    s.wait_agents()
+    docs = _wait_gauges(s, _idle)
+    assert victim not in docs
+    assert _per_conn_sum(docs) == (4 * K, 0, 0, 0)

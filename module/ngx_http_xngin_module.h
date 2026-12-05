@@ -294,6 +294,11 @@ struct ngx_http_xngin_conn_s {
 
     int64_t                 rx_us;      /* µs inside recv this read event */
 
+    /* what this conn last added to its agent's gauge slot (this
+       worker's share of the instance-wide agent gauges) */
+    ngx_uint_t              gauge_streams;
+    size_t                  gauge_queued;
+
     time_t                  ctl_sec;    /* CONTROL budget second ... */
     ngx_uint_t              nctl;       /* ... and the ops applied in it */
 
@@ -306,6 +311,8 @@ struct ngx_http_xngin_conn_s {
     unsigned                attempt_failed:1; /* last attempt ended
                                              before AGENT_HELLO: later
                                              attempts hold no requests */
+    unsigned                gauge_ready:1;
+    unsigned                gauge_down:1;
 };
 
 #define XNAP_MAX_ADDRS          8
@@ -377,6 +384,26 @@ ngx_http_xngin_stat_inc(ngx_http_xngin_stat_t *st)
     return (ngx_atomic_uint_t) ngx_atomic_fetch_add(&st->n, 1) + 1;
 }
 
+/*
+ * Agent conn gauges.  A gauge cannot be an instance-wide atomic delta:
+ * what a crashed worker added never comes back.  So each agent has a
+ * slot per worker process in the xngin_stats zone; a worker claims one
+ * (CAS on pid) at init_process, is the only writer of its slot (plain
+ * stores) and frees it at exit_process.  A reader sums the slots of
+ * live pids and frees those of dead ones.
+ */
+#define XNAP_GAUGE_LINE         64
+
+typedef struct {
+    ngx_atomic_t             pid;         /* owner; 0: free */
+    ngx_atomic_t             ready;       /* conns past AGENT_HELLO */
+    ngx_atomic_t             down;        /* conns waiting to reconnect */
+    ngx_atomic_t             streams;     /* open streams */
+    ngx_atomic_t             queued;      /* bytes queued to the agent */
+    u_char                   pad[XNAP_GAUGE_LINE
+                                 - 5 * sizeof(ngx_atomic_t)];
+} ngx_http_xngin_gauge_t;
+
 struct ngx_http_xngin_agent_s {
     ngx_str_t                url_text;
     ngx_addr_t               addr;
@@ -384,6 +411,11 @@ struct ngx_http_xngin_agent_s {
     ngx_uint_t               max_streams;
     ngx_http_xngin_group_t  *group;
     ngx_http_xngin_conn_t   *conns;
+    ngx_http_xngin_gauge_t  *gauges;     /* NGX_MAX_PROCESSES slots in the
+                                            xngin_stats zone, set at zone
+                                            init */
+    ngx_http_xngin_gauge_t  *gauge;      /* this worker's slot (NULL: none
+                                            claimed) */
 
     /* "server ... resolve": DNS set refreshed by the group timer */
     ngx_str_t                host;
@@ -950,6 +982,9 @@ ngx_int_t   ngx_http_xngin_cache_zone_init(ngx_shm_zone_t *shm_zone,
 ngx_int_t   ngx_http_xngin_status_handler(ngx_http_request_t *r);
 ngx_int_t   ngx_http_xngin_stats_zone_add(ngx_conf_t *cf,
                 ngx_http_xngin_main_conf_t *mmcf);
+void        ngx_http_xngin_gauges_claim(ngx_http_xngin_main_conf_t *mmcf,
+                ngx_cycle_t *cycle);
+void        ngx_http_xngin_gauges_release(ngx_http_xngin_main_conf_t *mmcf);
 
 /* ---------- module glue ---------- */
 
