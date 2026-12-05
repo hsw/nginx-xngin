@@ -319,7 +319,8 @@ def _h1_frame(buf):
 def _h1_get(port, path, on_done=None, timeout=10, tls=False):
     """one request with Connection: close, read until the server closes.
     Returns (status, headers, body, bytes after the message, seconds to
-    close). on_done runs once the message is complete."""
+    close). on_done runs once the message is complete.  A timeout or a
+    socket error instead of the close fails"""
     t0 = time.time()
     c = socket.create_connection(("127.0.0.1", port), timeout=timeout)
     if tls:
@@ -328,7 +329,7 @@ def _h1_get(port, path, on_done=None, timeout=10, tls=False):
         c = ctx.wrap_socket(c, server_hostname="localhost")
     c.sendall(f"GET {path} HTTP/1.1\r\nHost: localhost\r\n"
               "Connection: close\r\n\r\n".encode())
-    buf, msg = b"", None
+    buf, msg, err = b"", None, None
     try:
         while True:
             d = c.recv(1 << 18)
@@ -339,13 +340,14 @@ def _h1_get(port, path, on_done=None, timeout=10, tls=False):
                 msg = _h1_frame(buf)
                 if msg is not None and on_done:
                     on_done()
-    except (socket.timeout, OSError):
-        pass
+    except (socket.timeout, OSError) as e:
+        err = e
     finally:
         c.close()
     elapsed = time.time() - t0
     msg = msg or _h1_frame(buf)
-    assert msg is not None, buf[:300]
+    assert msg is not None, (err, buf[:300])
+    assert err is None, (err, msg[:2])
     status, hdrs, body, end = msg
     return status, hdrs, body, buf[end:], elapsed
 
@@ -1328,7 +1330,11 @@ def test_tap_range_window_miss_stored(cached):
     st, hd, got, _ = raw_get(s.listen_port, "/t/r?k=r", headers=rng)
     assert st == 206 and hd.get("x-cache") == "MISS", (st, hd)
     assert got == body[100:200]
-    assert len(_agent_stream(s, "/t/r")) == 1
+    rs = _agent_stream(s, "/t/r")
+    assert len(rs) == 1, rs
+    r = rs[0]
+    assert r["last"] and not r["aborted"] and not r["trunc"], r
+    assert r["len"] == len(got) and r["sha"] == _sha(got), r
 
     # a location without xngin answers the same from the stored entry
     st, hd, got2, _ = raw_get(s.listen_port, "/o/r?k=r", headers=rng)
