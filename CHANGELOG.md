@@ -310,6 +310,15 @@
   STR or BIN value was parsed as KV entries, so an agent bug could
   apply headers it never meant to send; a field of the wrong type is
   now ignored
+- Verdict cache: a store into a full zone walked the whole LRU under
+  the zone mutex to find an expired node, and every 64th store swept
+  the whole queue; on a large zone each walk holds the mutex for
+  milliseconds. Both now probe a 32-node window above the LRU tail.
+  A store also evicts at most 64 live entries: a verdict that needs a
+  free page in a zone full of small entries could flush most of the
+  zone first; it is now not cached instead. The cache and ban zones
+  also set `log_nomem` off, so a full zone no longer logs a CRIT
+  `ngx_slab_alloc() failed` for every store
 - Both SDKs: `Server::listen` (Rust) and `Server.Serve` (Go) returned
   on any accept error, so an agent out of file descriptors (`EMFILE`)
   stopped serving, and usually exited. Rust now waits 100 ms after an
