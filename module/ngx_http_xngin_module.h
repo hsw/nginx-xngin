@@ -5,6 +5,56 @@
 #include <ngx_core.h>
 #include <ngx_http.h>
 
+
+/* the nginx API level the code targets: freenginx keeps its own
+   version numbers and stays at the nginx API it forked from (1.25.x) */
+#if (defined freenginx)
+#define XNGIN_NGX_API  1025005
+#else
+#define XNGIN_NGX_API  nginx_version
+#endif
+
+/* ngx_http_post_request() queues a request that is already queued once
+   more, and a finished active subrequest keeps its write handler:
+   nginx before 1.31.3 and freenginx.  Angie 1.12 has the 1.31.3 fix */
+#if (!defined angie_version && XNGIN_NGX_API < 1031003)
+#define XNGIN_POST_REQUEST_DUPS  1
+#else
+#define XNGIN_POST_REQUEST_DUPS  0
+#endif
+
+/* a resolver with configured servers: nginx keeps them in an array,
+   Angie in a linked list.  Angie gives a location without `resolver`
+   one built from the literal `conf`, which reads /etc/resolv.conf: its
+   only server in the list is the 127.0.0.1:53 fallback, then both the
+   head and last_conf_connection.  That one does not count, as nginx's
+   empty implicit resolver does not; a resolver with inline servers or
+   `conf=` naming another file does.  A bare `resolver conf;` (or
+   `conf=/etc/resolv.conf`) has the implicit one's shape and counts as
+   none */
+#if (defined angie_version)
+#define XNGIN_ANGIE_RESOLV_CONF  "/etc/resolv.conf"
+#define ngx_http_xngin_resolver_set(rs)                                      \
+    ((rs) && (rs)->connections != NULL                                       \
+     && ((rs)->resolv_conf.len == 0                                          \
+         || (rs)->connections != (rs)->last_conf_connection                  \
+         || (rs)->resolv_conf.len != sizeof(XNGIN_ANGIE_RESOLV_CONF) - 1     \
+         || ngx_strncmp((rs)->resolv_conf.data, XNGIN_ANGIE_RESOLV_CONF,     \
+                        sizeof(XNGIN_ANGIE_RESOLV_CONF) - 1) != 0))
+#else
+#define ngx_http_xngin_resolver_set(rs)  ((rs) && (rs)->connections.nelts)
+#endif
+
+/* the location tree and location lists: nginx points at the core loc
+   conf, Angie at a ngx_http_core_loc_t that holds it */
+#if (defined angie_version)
+typedef ngx_http_core_loc_t  ngx_http_xngin_loc_t;
+#define ngx_http_xngin_loc_clcf(l)  ((l) ? (l)->conf : NULL)
+#else
+typedef ngx_http_core_loc_conf_t  ngx_http_xngin_loc_t;
+#define ngx_http_xngin_loc_clcf(l)  (l)
+#endif
+
 #if (NGX_SSL)
 #include <ngx_event_openssl.h>
 #endif
@@ -125,6 +175,11 @@
 /* xngin_res_oversize: response bodies exceeding xngin_res_body_max */
 #define XNAP_RESOVER_PASS 0
 #define XNAP_RESOVER_FAIL 1
+
+/* xngin_res_range: the client's Range in hold mode */
+#define XNAP_RESRANGE_STRIP 0
+#define XNAP_RESRANGE_PASS  1
+#define XNAP_RESRANGE_FAIL  2
 
 /* xngin_response off|on|async: async = tap (copy a prefix to the agent
    while the response streams on, never hold) */
@@ -555,6 +610,9 @@ struct ngx_http_xngin_ctx_s {
     unsigned                  retried:1;
     unsigned                  dispatched:1;
     unsigned                  counted:1;   /* r->main->count ref held */
+    unsigned                  hdr_owned:1; /* a subrequest's header list
+                                            is its own copy, see
+                                            ngx_http_xngin_hdr_own */
     ngx_uint_t                step;      /* chain position (lcf->steps) */
     ngx_queue_t               wait_q;    /* on wait_group->waiting */
     ngx_http_xngin_group_t   *wait_group; /* held for a connecting conn
@@ -743,6 +801,7 @@ typedef struct {
     ngx_hash_t                res_types;     /* empty: every type */
     size_t                    res_body_max;
     ngx_uint_t                res_oversize;  /* XNAP_RESOVER_* */
+    ngx_uint_t                res_range;     /* XNAP_RESRANGE_* */
     ngx_http_complex_value_t *cache_key;   /* engine-side cache key tpl */
     ngx_array_t              *vars;        /* ngx_http_xngin_named_cv_t */
     ngx_array_t              *hdr_include; /* ngx_str_t (lowercase) */
@@ -866,8 +925,12 @@ ngx_http_xngin_ctx_t *ngx_http_xngin_tap_ctx_new(ngx_http_request_t *r);
 void        ngx_http_xngin_persist_save(ngx_http_request_t *r,
                 ngx_http_xngin_ctx_t *ctx);
 void        ngx_http_xngin_timeout(ngx_event_t *ev);
-void        ngx_http_xngin_hdr_unset(ngx_http_request_t *r,
+ngx_int_t   ngx_http_xngin_hdr_unset(ngx_http_request_t *r,
                                            ngx_str_t *name);
+ngx_int_t   ngx_http_xngin_hdr_copy(ngx_http_request_t *r);
+ngx_uint_t  ngx_http_xngin_range_forwarded(ngx_http_request_t *r,
+                ngx_uint_t fail);
+extern u_char  ngx_http_xngin_range_agent[];
 ngx_int_t   ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c,
                 ngx_http_xngin_ctx_t *ctx, uint64_t sid,
                 u_char *payload, size_t len);

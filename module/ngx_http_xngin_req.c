@@ -10,7 +10,7 @@ static ngx_int_t ngx_http_xngin_body_in_mem(ngx_http_request_t *r);
 static ngx_int_t ngx_http_xngin_body_partial(ngx_http_request_t *r);
 static ngx_int_t ngx_http_xngin_hdr_set(ngx_http_request_t *r,
                 ngx_str_t *name, ngx_str_t *value);
-void         ngx_http_xngin_hdr_unset(ngx_http_request_t *r,
+ngx_int_t    ngx_http_xngin_hdr_unset(ngx_http_request_t *r,
                 ngx_str_t *name);
 static void  ngx_http_xngin_hdr_in_derive(ngx_http_request_t *r,
                 ngx_str_t *name, ngx_table_elt_t *new);
@@ -2130,7 +2130,7 @@ static ngx_http_xngin_hdr_slot_t ngx_http_xngin_hdr_in_slots[] = {
 #endif
     { ngx_string("authorization"),
       offsetof(ngx_http_headers_in_t, authorization) },
-#if (nginx_version >= 1029007)
+#if (XNGIN_NGX_API >= 1029007)
     { ngx_string("proxy-authorization"),
       offsetof(ngx_http_headers_in_t, proxy_authorization) },
 #endif
@@ -2433,39 +2433,57 @@ ngx_http_xngin_hdr_links(ngx_http_request_t *r, ngx_list_part_t *part,
 /*
  * A subrequest starts with a struct copy of its parent's headers_in:
  * its first part copies the parent's (same elts array), the later
- * parts and often headers.last are the parent's own.  A verdict
- * writing through that list rewrites the parent's headers, and a
- * push lands in the parent's part.  Before the first change, give the
- * subrequest a list of its own: one part with copies of every elt,
- * the dedicated slots and ->next links moved to the copies.  Sharing
- * is checked against every ancestor: one that took its own list after
- * this subrequest was created leaves it sharing a grandparent's.
+ * parts and often headers.last are the parent's own, and a sibling
+ * created from the same parent shares the same storage.  A verdict
+ * writing through that list rewrites the others' headers, and a push
+ * lands in a part they read.  Before the first change, give the
+ * subrequest a list of its own (ngx_http_xngin_hdr_copy).  Whether it
+ * shares cannot be told from the pointers (the parent may have taken
+ * its own list since, the siblings still share theirs): a subrequest
+ * that has not copied yet always does.  A ctx lost to an internal
+ * redirect only costs another copy.
  */
 static ngx_int_t
 ngx_http_xngin_hdr_own(ngx_http_request_t *r)
+{
+    ngx_http_xngin_ctx_t  *ctx;
+
+    if (r == r->main) {
+        return NGX_OK;
+    }
+
+    ctx = ngx_http_get_module_ctx(r, ngx_http_xngin_module);
+
+    if (ctx != NULL && ctx->hdr_owned) {
+        return NGX_OK;
+    }
+
+    if (ngx_http_xngin_hdr_copy(r) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
+    if (ctx != NULL) {
+        ctx->hdr_owned = 1;
+    }
+
+    return NGX_OK;
+}
+
+
+/*
+ * Give r a header list of its own: one part with copies of every elt,
+ * the dedicated slots and ->next links moved to the copies.  The old
+ * storage is left as it was for whoever else still reads it (a
+ * subrequest's struct copy of the list, see ngx_http_xngin_hdr_own).
+ */
+ngx_int_t
+ngx_http_xngin_hdr_copy(ngx_http_request_t *r)
 {
     ngx_uint_t           i, j, n, nalloc;
     ngx_list_t           old;
     ngx_list_part_t     *part;
     ngx_table_elt_t     *h, *elts, **map, **nxt;
     ngx_table_elt_t     *stack_map[2 * NGX_HTTP_XNGIN_HDR_STACK];
-    ngx_http_request_t  *pr;
-
-    if (r == r->main) {
-        return NGX_OK;
-    }
-
-    for (pr = r->parent; pr; pr = pr->parent) {
-        if (pr->headers_in.headers.part.elts
-            == r->headers_in.headers.part.elts)
-        {
-            break;
-        }
-    }
-
-    if (pr == NULL) {
-        return NGX_OK;
-    }
 
     old = r->headers_in.headers;
 
@@ -2481,8 +2499,8 @@ ngx_http_xngin_hdr_own(ngx_http_request_t *r)
 
     if (elts == NULL || map == NULL) {
         ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                      "xngin: no memory for the subrequest's own header "
-                      "list, agent header change skipped");
+                      "xngin: no memory for the request's own header "
+                      "list, header change skipped");
         return NGX_ERROR;
     }
 
@@ -2623,7 +2641,15 @@ ngx_http_xngin_hdr_set(ngx_http_request_t *r, ngx_str_t *name,
        ngx_hash_key_lc values, a placeholder 1 breaks them */
     new->hash = ngx_hash_key_lc(low, name->len);
     new->lowcase_key = low;
-#if (nginx_version >= 1029008)
+
+    /* a Range the client did not send: its 206 is no answer to the
+       client (ngx_http_xngin_range_forwarded) */
+    if (name->len == sizeof("range") - 1
+        && ngx_strncmp(low, "range", name->len) == 0)
+    {
+        new->lowcase_key = ngx_http_xngin_range_agent;
+    }
+#if (XNGIN_NGX_API >= 1029008)
     r->headers_in.count++;
 #endif
 
@@ -2751,7 +2777,7 @@ ngx_http_xngin_hdr_remove(ngx_http_request_t *r, ngx_str_t *name,
     dst->next = NULL;
     list->last = dst;
 
-#if (nginx_version >= 1029008)
+#if (XNGIN_NGX_API >= 1029008)
     r->headers_in.count -= ngx_min(gone, r->headers_in.count);
 #endif
 
@@ -2759,7 +2785,9 @@ ngx_http_xngin_hdr_remove(ngx_http_request_t *r, ngx_str_t *name,
 }
 
 
-void
+/* NGX_OK: no elt named name is left in the list; NGX_ERROR: some may
+   be (unsafe name, no memory) */
+ngx_int_t
 ngx_http_xngin_hdr_unset(ngx_http_request_t *r, ngx_str_t *name)
 {
     ngx_uint_t         n, gone;
@@ -2769,27 +2797,29 @@ ngx_http_xngin_hdr_unset(ngx_http_request_t *r, ngx_str_t *name)
         ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
                       "xngin: dropping unsafe agent hdr-unset "
                       "(name %V)", name);
-        return;
+        return NGX_ERROR;
     }
 
     n = ngx_http_xngin_hdr_count(r, name, &gone);
 
     if (gone == 0) {
-        return;
+        return NGX_OK;
     }
 
     if (ngx_http_xngin_hdr_own(r) != NGX_OK) {
-        return;
+        return NGX_ERROR;
     }
 
     map = ngx_http_xngin_hdr_scratch(r, n, stack_map);
     if (map == NULL) {
         ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
                       "xngin: no memory for agent hdr-unset of %V", name);
-        return;
+        return NGX_ERROR;
     }
 
     ngx_http_xngin_hdr_remove(r, name, n, gone, map);
+
+    return NGX_OK;
 }
 
 
@@ -3023,7 +3053,7 @@ ngx_http_xngin_apply_req_body(ngx_http_request_t *r,
         h->lowcase_key = cl_key.data;
         h->hash = ngx_hash_key(cl_key.data, cl_key.len);
         h->value = cl_val;
-#if (nginx_version >= 1029008)
+#if (XNGIN_NGX_API >= 1029008)
         r->headers_in.count++;
 #endif
     }

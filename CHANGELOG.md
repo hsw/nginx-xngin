@@ -53,6 +53,9 @@
 - `$xngin_tap`: the outcome of the request's response tap (`done`,
   `trunc_cap|file|queue|timeout`, `dropped`, `aborted`), for access
   logs
+- Builds and runs on Angie 1.12.x and, best-effort, freenginx
+  1.30.x/1.31.x (CI: Angie 1.12.6, freenginx 1.30.3). Notes on where
+  they differ: config reference, *nginx forks*
 - `xngin_tap_timeout <time>` (server, location; 1ms–10m, default 10s):
   how long an async response tap may stay open before it ends
   `LAST|TRUNCATED` (was a fixed 10 s)
@@ -212,6 +215,28 @@
   (boringcrypto/GOFIPS140), rustls + aws-lc-rs (Rust).
 - GitHub release prep: LICENSE (Apache-2.0 + Commons Clause),
   SECURITY.md, CONTRIBUTING.md, CI workflow, issue/PR templates
+- `xngin_res_range strip|pass|fail` (server, location; default
+  `strip`): what hold mode (`xngin_response on`) does with the
+  client's `Range`. `strip` keeps it from the upstream, as before.
+  `pass` forwards it and releases the upstream's `206` to it
+  uninspected under every `xngin_fail` mode; `fail` forwards it and
+  runs the `xngin_fail` policy on such a `206` where it would be
+  held, also one over `xngin_res_body_max` under `xngin_res_oversize
+  pass` (`$xngin_error` = `range`, or `down` / `oversize` when dead
+  agents or `xngin_res_oversize fail` decide first). A held `200`, a
+  local `206` (also after an `X-Accel-Redirect` hop), and a `206` to a
+  request that did not carry the client's `Range` (none sent, stripped
+  by an earlier location, added by an agent's `hdr-set`), are held
+  under all three. Under a cacheable `proxy_cache` request or
+  `proxy_pass_request_headers off` (where `proxy_set_header Range` may
+  still forward it) `pass` holds the `206` and `fail` runs the fail
+  policy, also for a `206` served from the cache (`fail close` does
+  not store the one it replaces). A location whose configuration otherwise drops or rewrites
+  `Range` (`proxy_set_header Range`) uses `strip`. Under `strip` a response too large to inspect
+  (`xngin_res_oversize pass`) is still downloaded from the upstream in
+  full; `pass` lets the upstream send only the window, and lets any
+  client skip response inspection (`Range: bytes=0-` gets the whole
+  body as one `206`) (#34)
 
 ### Changed
 - `xngin_status` group counters (`shed`, `held`, `held_timeout`,
@@ -337,6 +362,26 @@
 ### Fixed
 - `xngin_status` JSON escapes group names and agent addresses; a quote
   or backslash in one produced invalid JSON
+- An allowed subrequest that was the active request (an
+  `auth_request`, the first SSI include) was run a second time after
+  the verdict resumed it. On freenginx 1.30 an included file served
+  from disk was sent twice: "header already sent", and the page was
+  cut
+- nginx before 1.31.3 and freenginx: an SSI include allowed by the
+  same agent read that denied the include before it ran twice and the
+  page was lost ("header already sent")
+- Angie: a `resolver` in a later server{} was ignored for a group's
+  `resolve` servers once a location without one had referenced the
+  group, and with no `resolver` anywhere the agents were re-resolved
+  through `/etc/resolv.conf` without the warning nginx gives
+- Angie and nginx before 1.31.7: `ssl_server_name` set to an IP
+  address failed the agent certificate check when the certificate
+  named the address only in an iPAddress SAN
+- The module failed to build with `-Werror` and
+  `--without-pcre --without-http_rewrite_module` (unused variables)
+- freenginx: an MPTCP listener (`listen ... multipath`) with
+  `xngin_tcp_inspect on` logged a failed `setsockopt(TCP_SAVE_SYN)` at
+  every start
 - Five or more `xngin_agent_group` blocks crashed every worker on the
   first AGENT_HELLO: the group table moved when it grew past four
   entries and the agents kept the address of the old copy, whose
@@ -406,6 +451,30 @@
   `Accept-Ranges: bytes` to a held response. On responses an
   `xngin_response on` location does not hold, nginx honours `Range`
   also when it is not the last request header (#34)
+- An `xngin_internal off` hop (an internal redirect such as
+  `error_page` or `try_files`) into an `xngin_response on` location
+  forwarded the client's `Range` upstream: the upstream's `206` window
+  was held and inspected alone, and a client could fetch a body in
+  windows the agent never saw whole. The hop now strips `Range` like
+  the main request under the default `xngin_res_range strip`: the
+  client gets `200` and the full body instead of the `206` window.
+  `xngin_res_range pass` forwards `Range` again, without whole-body
+  inspection (#34)
+- An unsatisfiable `Range` on a response the `xngin_fail open` policy
+  releases at header time (a declared length over `xngin_res_body_max`
+  under `xngin_res_oversize fail`, or no usable agent) closed the
+  connection with an empty reply where nginx ranges the response
+  itself (static files, `proxy_force_ranges on`, cache). The client
+  now gets nginx's `416`, and the keep-alive connection stays usable
+  (#34)
+- Stripping `Range` on a request that reached its hold location by an
+  internal redirect compacted the header list a mirror subrequest
+  started earlier still shares: the mirror lost a header and sent
+  another twice. The request now strips its own copy of the list
+- With no memory for the response's inspection state, a response
+  `xngin_response on` would hold or answer with the fail policy went
+  out uninspected even under `xngin_fail close`. The request now ends
+  with an error there; `fail open` still releases it
 - JA4H: the cookie field count had no cap. A Cookie of `;` is one
   field per byte, each one pushed into a doubling array and sorted, so
   any client could buy a large sort and pool allocation per request.

@@ -274,7 +274,7 @@ ngx_http_xngin_conn_init_worker(ngx_http_xngin_main_conf_t *mmcf,
         g->wake_ev.log = cycle->log;
 
         if (g->has_resolve) {
-            if (g->resolver && g->resolver->connections.nelts) {
+            if (ngx_http_xngin_resolver_set(g->resolver)) {
                 rev = ngx_pcalloc(cycle->pool, sizeof(ngx_event_t));
                 if (rev == NULL) {
                     return NGX_ERROR;
@@ -1407,6 +1407,8 @@ ngx_http_xngin_conn_flush(ngx_http_xngin_conn_t *c)
 #if (NGX_SSL)
 
 static void ngx_http_xngin_conn_ssl_done(ngx_http_xngin_conn_t *c);
+static ngx_int_t ngx_http_xngin_ssl_check_name(ngx_connection_t *nc,
+    ngx_str_t *name);
 
 
 /* SNI: skip empty names, literals, and IPs (RFC 6066) */
@@ -1543,7 +1545,8 @@ ngx_http_xngin_conn_ssl_done(ngx_http_xngin_conn_t *c)
     }
 
     if (c->agent->group->ssl_server_name.len
-        && ngx_ssl_check_host(nc, &c->agent->group->ssl_server_name)
+        && ngx_http_xngin_ssl_check_name(nc,
+                                         &c->agent->group->ssl_server_name)
            != NGX_OK)
     {
         ngx_log_error(NGX_LOG_ERR, nc->log, 0,
@@ -1555,6 +1558,69 @@ ngx_http_xngin_conn_ssl_done(ngx_http_xngin_conn_t *c)
 
     c->ssl_ready = 1;
     ngx_http_xngin_conn_write(nc->write);
+}
+
+
+/*
+ * The agent certificate against ssl_server_name: the server's own
+ * ngx_ssl_check_host() first.  Angie's, and nginx's before 1.31.7,
+ * match an IP address against the DNS SANs only and never take an
+ * address named in an iPAddress SAN alone; an IP address that check
+ * rejects is matched against the iPAddress SANs too.
+ */
+static ngx_int_t
+ngx_http_xngin_ssl_check_name(ngx_connection_t *nc, ngx_str_t *name)
+{
+#ifdef X509_CHECK_FLAG_ALWAYS_CHECK_SUBJECT
+    X509       *cert;
+    u_char     *addr;
+    size_t      alen;
+    ngx_int_t   rc;
+    in_addr_t   addr4;
+#if (NGX_HAVE_INET6)
+    u_char      addr6[16];
+#endif
+
+    if (ngx_ssl_check_host(nc, name) == NGX_OK) {
+        return NGX_OK;
+    }
+
+    addr4 = ngx_inet_addr(name->data, name->len);
+
+    if (addr4 != INADDR_NONE) {
+        addr = (u_char *) &addr4;
+        alen = 4;
+
+#if (NGX_HAVE_INET6)
+    } else if (name->len > 2 && name->data[0] == '['
+               && name->data[name->len - 1] == ']'
+               && ngx_inet6_addr(name->data + 1, name->len - 2, addr6)
+                  == NGX_OK)
+    {
+        addr = addr6;
+        alen = 16;
+#endif
+
+    } else {
+        return NGX_ERROR;
+    }
+
+    cert = SSL_get_peer_certificate(nc->ssl->connection);
+    if (cert == NULL) {
+        return NGX_ERROR;
+    }
+
+    rc = (X509_check_ip(cert, addr, alen, 0) == 1) ? NGX_OK : NGX_ERROR;
+
+    X509_free(cert);
+
+    return rc;
+
+#else
+
+    return ngx_ssl_check_host(nc, name);
+
+#endif
 }
 
 #endif  /* NGX_SSL */

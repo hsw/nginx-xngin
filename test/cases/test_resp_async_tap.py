@@ -15,7 +15,7 @@ import pytest
 from resp_path_util import http_resp, raw_backend, raw_exchange  # noqa
 from resp_tap_util import (FRAME, Backend, group_stat, raw_get,
                            res_streams, wait_stats)
-from stacklib import HAVE_SLICE, free_port
+from stacklib import HAVE_EARLY_HINTS, HAVE_SLICE, free_port
 
 ALLOW = {"default": {"action": "allow"}, "rules": []}
 
@@ -116,6 +116,8 @@ def test_response_server_level_no_warning(stack):
     assert rc == 0 and NO_EFFECT not in err, err
 
 
+@pytest.mark.skipif(not HAVE_EARLY_HINTS,
+                    reason="no early hints in this server")
 @pytest.mark.parametrize("step", ["", "xngin_enable on;"],
                          ids=["tap_only", "request_step"])
 def test_tap_passes_early_hints(stack, raw_backend, step):

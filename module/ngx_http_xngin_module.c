@@ -31,6 +31,8 @@ static char *ngx_http_xngin_body_uninspectable(ngx_conf_t *cf,
     ngx_command_t *cmd, void *conf);
 static char *ngx_http_xngin_res_oversize(ngx_conf_t *cf,
     ngx_command_t *cmd, void *conf);
+static char *ngx_http_xngin_res_range(ngx_conf_t *cf,
+    ngx_command_t *cmd, void *conf);
 static char *ngx_http_xngin_cache_key_set(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
 static char *ngx_http_xngin_tls_deny_add(ngx_conf_t *cf, ngx_command_t *cmd,
@@ -48,7 +50,13 @@ static char *ngx_http_xngin_group_arg(ngx_conf_t *cf, ngx_str_t *field,
 
 
 static ngx_int_t ngx_http_xngin_handler(ngx_http_request_t *r);
+static ngx_int_t ngx_http_xngin_range_strip(ngx_http_request_t *r,
+    ngx_http_xngin_loc_conf_t *lcf);
 static void ngx_http_xngin_body_post(ngx_http_request_t *r);
+static void ngx_http_xngin_post_phases(ngx_http_request_t *r);
+#if (XNGIN_POST_REQUEST_DUPS)
+static void ngx_http_xngin_run_phases_once(ngx_http_request_t *r);
+#endif
 static ngx_int_t ngx_http_xngin_terminal(ngx_http_request_t *r,
     ngx_http_xngin_ctx_t *ctx);
 static void ngx_http_xngin_req_cleanup(void *data);
@@ -240,6 +248,13 @@ static ngx_command_t ngx_http_xngin_commands[] = {
       ngx_http_xngin_res_oversize,
       NGX_HTTP_LOC_CONF_OFFSET,
       offsetof(ngx_http_xngin_loc_conf_t, res_oversize),
+      NULL },
+
+    { ngx_string("xngin_res_range"),
+      NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_TAKE1,
+      ngx_http_xngin_res_range,
+      NGX_HTTP_LOC_CONF_OFFSET,
+      offsetof(ngx_http_xngin_loc_conf_t, res_range),
       NULL },
 
     { ngx_string("xngin_tap_timeout"),
@@ -513,6 +528,7 @@ ngx_http_xngin_create_loc_conf(ngx_conf_t *cf)
     lcf->tap_timeout = NGX_CONF_UNSET_MSEC;
     lcf->res_body_max = NGX_CONF_UNSET_SIZE;
     lcf->res_oversize = NGX_CONF_UNSET_UINT;
+    lcf->res_range = NGX_CONF_UNSET_UINT;
     lcf->cache_key = NGX_CONF_UNSET_PTR;
     lcf->internal_req = NGX_CONF_UNSET;
     lcf->steps = NGX_CONF_UNSET_PTR;
@@ -556,8 +572,8 @@ ngx_http_xngin_group_resolver(ngx_conf_t *cf, ngx_http_xngin_group_t *g)
     ngx_http_core_loc_conf_t  *clcf;
 
     clcf = ngx_http_conf_get_module_loc_conf(cf, ngx_http_core_module);
-    if (clcf->resolver && clcf->resolver->connections.nelts
-        && (g->resolver == NULL || g->resolver->connections.nelts == 0))
+    if (ngx_http_xngin_resolver_set(clcf->resolver)
+        && !ngx_http_xngin_resolver_set(g->resolver))
     {
         g->resolver = clcf->resolver;
     }
@@ -610,6 +626,8 @@ ngx_http_xngin_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
                               64 * 1024);
     ngx_conf_merge_uint_value(conf->res_oversize, prev->res_oversize,
                               XNAP_RESOVER_PASS);
+    ngx_conf_merge_uint_value(conf->res_range, prev->res_range,
+                              XNAP_RESRANGE_STRIP);
     ngx_conf_merge_ptr_value(conf->cache_key, prev->cache_key, NULL);
 
     ngx_conf_merge_ptr_value(conf->vars, prev->vars, NULL);
@@ -1404,6 +1422,30 @@ ngx_http_xngin_res_oversize(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 }
 
 
+static char *
+ngx_http_xngin_res_range(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
+{
+    ngx_http_xngin_loc_conf_t *lcf = conf;
+    ngx_str_t                 *value = cf->args->elts;
+
+    if (lcf->res_range != NGX_CONF_UNSET_UINT) {
+        return "is duplicate";
+    }
+
+    if (ngx_strcmp(value[1].data, "strip") == 0) {
+        lcf->res_range = XNAP_RESRANGE_STRIP;
+    } else if (ngx_strcmp(value[1].data, "pass") == 0) {
+        lcf->res_range = XNAP_RESRANGE_PASS;
+    } else if (ngx_strcmp(value[1].data, "fail") == 0) {
+        lcf->res_range = XNAP_RESRANGE_FAIL;
+    } else {
+        return "expected strip|pass|fail";
+    }
+
+    return NGX_CONF_OK;
+}
+
+
 /* xngin_group name [timeout=T] [fail=open|close] [mode=blocking|async]
    — repeatable: each line is one sequential step */
 static char *
@@ -2089,6 +2131,146 @@ ngx_http_xngin_tap_ctx_new(ngx_http_request_t *r)
 
 /* ---------- phase handler ---------- */
 
+/* marks the copy of Range that range_strip leaves in headers_in.range:
+   nginx reads only its value */
+static u_char  ngx_http_xngin_range_stripped[] = "range";
+
+/* lowcase_key of a Range elt an agent's hdr-set added to the list: a
+   real lowercase name (upstream builders look it up), unlike the
+   strip marker it stays in the list and range_strip still removes it */
+u_char  ngx_http_xngin_range_agent[] = "range";
+
+
+/* xngin_res_range strip: upstream must never see the client's Range
+   while responses are held: a 206 window would be inspected alone and
+   windows still reassemble client-side.  headers_in.range keeps a copy
+   of the elt, so nginx's range filter still answers the client on a
+   response that is not held (a held one ignores Range, see the header
+   filter).  Main request only: a subrequest is never held and shares
+   the main request's header list.  Async leaves the upstream request
+   alone, and so do pass/fail.  Once stripped the list has no Range and
+   headers_in.range is the marked copy; a later location of the same
+   request (a hop into a pass location) has nothing left to forward,
+   so the first location that strips wins */
+static ngx_int_t
+ngx_http_xngin_range_strip(ngx_http_request_t *r,
+    ngx_http_xngin_loc_conf_t *lcf)
+{
+    ngx_str_t         range = ngx_string("range");
+    ngx_table_elt_t  *keep;
+
+    if (lcf->res_range != XNAP_RESRANGE_STRIP
+        || lcf->response != XNAP_RESP_ON || lcf->group == NULL
+        || r->headers_in.range == NULL || r != r->main
+        || r->headers_in.range->lowcase_key == ngx_http_xngin_range_stripped)
+    {
+        return NGX_OK;
+    }
+
+    /* a subrequest started before this (a mirror an earlier location of
+       a redirected request started, still to run) reads the list
+       through its struct copy of headers_in: compact a copy instead,
+       or the subrequest sees the slid elts under its old length.  Any
+       live subrequest holds a count ref */
+    if (r->main->count > 1 && ngx_http_xngin_hdr_copy(r) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
+    /* hdr_unset compacts the list: the surviving headers slide
+       forward, so a pointer into it would name another header */
+    keep = ngx_palloc(r->pool, sizeof(ngx_table_elt_t));
+    if (keep == NULL) {
+        return NGX_ERROR;
+    }
+    *keep = *r->headers_in.range;
+    keep->next = NULL;
+    keep->lowcase_key = ngx_http_xngin_range_stripped;
+
+    /* no memory to compact the list: Range would still go upstream */
+    if (ngx_http_xngin_hdr_unset(r, &range) != NGX_OK) {
+        return NGX_ERROR;
+    }
+    r->headers_in.range = keep;
+
+    return NGX_OK;
+}
+
+
+/* the response comes from a live upstream of a request that carries
+   the client's Range: it is in the list, not only the copy a strip left
+   for nginx's range filter, and no agent's hdr-set added it.  The
+   upstream is still the producer (an X-Accel-Redirect or error_page
+   hop finalizes it but leaves r->upstream, with its status).  Under
+   pass (fail == 0) the upstream must also get the client's headers and
+   the request must not be cacheable (proxy and fastcgi build a
+   cacheable request without Range): a 206 there may answer no client
+   Range, and pass errs toward inspection.  Under fail those two are
+   not checked: proxy_set_header Range can forward the client's Range
+   in either case, and fail errs toward the fail policy.  Beyond that
+   the location is assumed to forward the client's Range: config that
+   drops or rewrites it is not seen, and an upstream 206 there counts
+   as the answer to the client's Range.  Not a bypass the client
+   controls: under pass the client opted out of inspection by sending
+   Range, under fail the 206 gets the fail policy.  Such locations use
+   strip.  Under fail a 206 this upstream serves from its cache (a
+   hit, a stale or updating entry: sent before the upstream goes live)
+   counts as well, or a window cached by one request would reach the
+   next one held and inspected alone.  r->cached survives a hop, the
+   cache status is that of r->upstream: a hop into another upstream
+   gets a fresh one, and a cached X-Accel-Redirect is the one hop on a
+   hit that keeps both (error_page needs an error status, not 206) */
+ngx_uint_t
+ngx_http_xngin_range_forwarded(ngx_http_request_t *r, ngx_uint_t fail)
+{
+    ngx_table_elt_t      *range;
+    ngx_http_upstream_t  *u;
+
+    range = r->headers_in.range;
+    u = r->upstream;
+
+    if (u == NULL
+        || range == NULL
+        || range->lowcase_key == ngx_http_xngin_range_stripped
+        || range->lowcase_key == ngx_http_xngin_range_agent)
+    {
+        return 0;
+    }
+
+    if (u->cleanup == NULL) {
+#if (NGX_HTTP_CACHE)
+        if (fail
+            && r->cached
+            && (u->cache_status == NGX_HTTP_CACHE_HIT
+                || u->cache_status == NGX_HTTP_CACHE_STALE
+                || u->cache_status == NGX_HTTP_CACHE_UPDATING)
+            && (u->headers_in.x_accel_redirect == NULL
+                || (u->conf->ignore_headers
+                    & NGX_HTTP_UPSTREAM_IGN_XA_REDIRECT)))
+        {
+            return 1;
+        }
+#endif
+        return 0;
+    }
+
+    if (fail) {
+        return 1;
+    }
+
+    if (!r->upstream->conf->pass_request_headers) {
+        return 0;
+    }
+
+#if (NGX_HTTP_CACHE)
+    if (r->upstream->cacheable) {
+        return 0;
+    }
+#endif
+
+    return 1;
+}
+
+
 static ngx_int_t
 ngx_http_xngin_handler(ngx_http_request_t *r)
 {
@@ -2107,11 +2289,16 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
 
     /* xngin_internal off: the REQUEST stays uninspected on internal
        redirects and subrequests (auth_request double-counting a rate
-       limiter, e.g.) — but hold mode still applies, so a resolved ctx
-       is planted for the header filter to pick up */
+       limiter, e.g.) — but hold mode still applies, so Range follows
+       xngin_res_range (range_strip) and a resolved ctx is planted for
+       the header filter to pick up */
     if (!lcf->internal_req && (r->internal || r != r->main)) {
         if (lcf->response != XNAP_RESP_ON) {
             return NGX_DECLINED;
+        }
+
+        if (ngx_http_xngin_range_strip(r, lcf) != NGX_OK) {
+            return NGX_HTTP_INTERNAL_SERVER_ERROR;
         }
 
         ctx = ngx_http_get_module_ctx(r, ngx_http_xngin_module);
@@ -2126,31 +2313,8 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
         return NGX_DECLINED;
     }
 
-    /* upstream must never see the client's Range while responses are
-       held: a 206 window would be inspected alone and windows still
-       reassemble client-side.  headers_in.range keeps a copy of the
-       elt, so nginx's range filter still answers the client on a
-       response that is not held (a held one ignores Range, see the
-       header filter).  Main request only: a subrequest is never held
-       and shares the main request's header list.  Async leaves the
-       upstream request alone */
-    if (lcf->response == XNAP_RESP_ON && lcf->group
-        && r->headers_in.range && r == r->main)
-    {
-        ngx_str_t         range = ngx_string("range");
-        ngx_table_elt_t  *keep;
-
-        /* hdr_unset compacts the list: the surviving headers slide
-           forward, so a pointer into it would name another header */
-        keep = ngx_palloc(r->pool, sizeof(ngx_table_elt_t));
-        if (keep == NULL) {
-            return NGX_HTTP_INTERNAL_SERVER_ERROR;
-        }
-        *keep = *r->headers_in.range;
-        keep->next = NULL;
-
-        ngx_http_xngin_hdr_unset(r, &range);
-        r->headers_in.range = keep;
+    if (ngx_http_xngin_range_strip(r, lcf) != NGX_OK) {
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
     }
 
     ctx = ngx_http_get_module_ctx(r, ngx_http_xngin_module);
@@ -2612,13 +2776,7 @@ ngx_http_xngin_body_post(ngx_http_request_t *r)
        posted so downstream phases can post subrequests (auth_request)
        back through the request conn handler */
     if (ctx->async || ctx->state == XNAP_ST_DONE) {
-        r->write_event_handler = ngx_http_core_run_phases;
-        if (r != r->main) {
-            /* see ngx_http_xngin_resume: a posted conn event alone
-               cannot reach a suspended subrequest */
-            (void) ngx_http_post_request(r, NULL);
-        }
-        ngx_post_event(r->connection->write, &ngx_posted_events);
+        ngx_http_xngin_post_phases(r);
         return;
     }
 }
@@ -2810,16 +2968,69 @@ ngx_http_xngin_resume(ngx_http_request_t *r, ngx_int_t status)
      * which also runs posted requests — a synchronous run_phases from a
      * foreign event left auth_request/mirror subrequests parked forever.
      */
+    ngx_http_xngin_post_phases(r);
+}
+
+
+/* re-enter the phases from the request's posted write event */
+static void
+ngx_http_xngin_post_phases(ngx_http_request_t *r)
+{
     r->write_event_handler = ngx_http_core_run_phases;
-    if (r != r->main) {
-        /* a suspended subrequest is not c->data and has no conn event
-           of its own: park it on the main request's posted_requests
-           so the write event's ngx_http_run_posted_requests picks it
-           up — posting the conn event alone leaves it parked forever */
+
+    if (r != r->main && r->connection->data != r) {
+        /* a suspended subrequest that is not c->data (one postponed
+           behind another) has no conn event of its own: park it on the
+           main request's posted_requests so the write event's
+           ngx_http_run_posted_requests picks it up — posting the conn
+           event alone leaves it parked forever.  The active one (an
+           auth_request, a first SSI include) is run by the write event
+           itself: posting it too runs it again after it finished, and
+           nginx before 1.31.3 and freenginx 1.30 leave a finished
+           subrequest's run_phases handler in place, so a file it served
+           is sent twice */
+#if (XNGIN_POST_REQUEST_DUPS)
+        r->write_event_handler = ngx_http_xngin_run_phases_once;
+#endif
         (void) ngx_http_post_request(r, NULL);
     }
+
     ngx_post_event(r->connection->write, &ngx_posted_events);
 }
+
+
+#if (XNGIN_POST_REQUEST_DUPS)
+
+/*
+ * Here ngx_http_post_request() queues a request that is already queued
+ * once more (nginx 1.31.3+ and Angie skip it).  The postpone filter
+ * that makes the subrequest active before its posted run queues it
+ * again, and nginx 1.30 and freenginx 1.30 then serve it twice.  The
+ * first run drops the entries still queued for it: it stands for them,
+ * as the one entry nginx 1.31.3+ keeps does.
+ */
+static void
+ngx_http_xngin_run_phases_once(ngx_http_request_t *r)
+{
+    ngx_http_posted_request_t  **p;
+
+    r->write_event_handler = ngx_http_core_run_phases;
+
+    p = &r->main->posted_requests;
+
+    while (*p) {
+        if ((*p)->request == r) {
+            *p = (*p)->next;
+
+        } else {
+            p = &(*p)->next;
+        }
+    }
+
+    ngx_http_core_run_phases(r);
+}
+
+#endif
 
 static ngx_http_xngin_ctx_t *
 ngx_http_xngin_get_ctx(ngx_http_request_t *r, ngx_http_variable_value_t *v)

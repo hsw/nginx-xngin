@@ -206,7 +206,14 @@ an afternoon.
 ### Requirements
 
 - nginx **mainline ≥ 1.29 or stable ≥ 1.30** (verified on
-  1.29.3 / 1.30.2 / 1.31.8), built or configured from source
+  1.29.3 / 1.30.2 / 1.31.8), built or configured from source. The
+  nginx forks build the same way: **Angie 1.12.x** (verified on
+  1.12.6) and, best-effort, **freenginx 1.30.x stable / 1.31.x
+  mainline** (verified on 1.30.3 / 1.31.6); CI runs the integration
+  suite on nginx 1.31.8, Angie 1.12.6 and one freenginx stable release,
+  1.30.3. freenginx has no 103 Early Hints
+  and no `proxy_pass_trailers`, so the module's handling of those is
+  absent there. Fork notes: [config reference](docs/config-reference.md#nginx-forks)
 - `--with-http_ssl_module` + **OpenSSL ≥ 1.1.1** for TLS
   fingerprinting and agent mTLS. BoringSSL/AWS-LC/LibreSSL builds
   work but degrade gracefully (config-time warning, fingerprinting
