@@ -7,7 +7,8 @@ use std::io::Write;
 
 use flate2::Compression;
 
-/// The example's default `--max-decoded`: 64 KiB.
+/// The `--max-decoded` most cases run with: 64 KiB (the example's
+/// default is 256 KiB).
 pub const MAX_DECODED: usize = 64 * 1024;
 
 /// A BODY payload of a 16 KiB frame (the SDK's default max frame).
