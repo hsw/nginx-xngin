@@ -105,8 +105,9 @@ structural uninspectability:
   path under `xngin_internal on` — only response bodies bypass
 
 Uninspectable-but-failable cases run the fail policy instead:
-dead/saturated RESP conns, and bodies over `xngin_res_body_max` under
-`xngin_res_oversize fail`.
+dead/saturated RESP conns (but a declared length over
+`xngin_res_body_max` under `xngin_res_oversize pass` passes), and
+bodies over `xngin_res_body_max` under `xngin_res_oversize fail`.
 
 **Hold side effects** (`xngin_response on`): the client's `Range` is
 not forwarded upstream where a response can be held (`xngin_enable on`,
@@ -235,7 +236,7 @@ below.
   body once it has read all of it. A response the module passes
   uninspected or answers in place of before that point is not stored:
   a body over `xngin_res_body_max` under `xngin_res_oversize pass`
-  (declared, or found mid-body, whether an agent is up or not), the
+  (declared, whether or not an agent can take it; or found mid-body), the
   `xngin_fail` policy at header time (either fail mode: no agent can
   serve, the NOTIFY cannot be sent, or a declared length over the cap
   under `xngin_res_oversize fail`), a deny, redirect or replacement
