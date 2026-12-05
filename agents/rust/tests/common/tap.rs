@@ -128,7 +128,7 @@ pub fn watch_with(m: Matcher, max_decoded: usize) -> (Watch, Receiver<String>) {
     (Watch::new(m, max_decoded, tx), rx)
 }
 
-/// [`pm`] at the default `--max-decoded` ([`MAX_DECODED`]).
+/// [`pm`] at a 64 KiB `--max-decoded` ([`MAX_DECODED`]).
 pub fn pm_watch() -> (Watch, Receiver<String>) {
     watch_with(pm(), MAX_DECODED)
 }
