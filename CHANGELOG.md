@@ -307,6 +307,18 @@
   zone first; it is now not cached instead. The cache and ban zones
   also set `log_nomem` off, so a full zone no longer logs a CRIT
   `ngx_slab_alloc() failed` for every store
+- An `xngin_response on` deny without a body (nginx renders the
+  status page) that came while the upstream was still sending let the
+  rest of the denied upstream body follow the page to the client, and
+  took one request ref that nothing released, so the connection stayed
+  open after the upstream finished and a pipelined or keep-alive
+  request on it was never answered. The module now ends the upstream
+  before it answers in its place (as `proxy_intercept_errors` does),
+  and the extra ref is gone. A deny with 408, 444 or 499, or one whose
+  page write failed, only queued nginx's terminate handler, and
+  nothing ran it until the client sent more: the connection (or h2
+  stream) stayed open and the request went unlogged. It now closes at
+  once
 - h2 fingerprint: the capture buffer (up to 8 KiB) and the header
   block buffer were freed only on the window-exceeded path; after a
   fingerprint completed they stayed allocated for the life of the
