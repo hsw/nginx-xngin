@@ -2919,12 +2919,14 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
                                             v.s.data, v.s.len);
         }
         else if (name.len == 11
-                 && ngx_memcmp(name.data, "res-hdr-set", 11) == 0)
+                 && ngx_memcmp(name.data, "res-hdr-set", 11) == 0
+                 && v.type == XNAP_VT_KVL)
         {
             ngx_http_xngin_parse_res_hdr_set(r, rctx, v.sub, v.sub_len);
         }
         else if (name.len == 13
-                 && ngx_memcmp(name.data, "res-hdr-unset", 13) == 0)
+                 && ngx_memcmp(name.data, "res-hdr-unset", 13) == 0
+                 && v.type == XNAP_VT_STRLIST)
         {
             ngx_http_xngin_parse_res_hdr_unset(r, rctx, v.sub, v.sub_len,
                                                v.u);
@@ -2935,7 +2937,9 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
             (void) ngx_http_xngin_pool_copy(r->pool, &res_body,
                                             v.s.data, v.s.len);
         }
-        else if (name.len == 4 && ngx_memcmp(name.data, "vars", 4) == 0) {
+        else if (name.len == 4 && ngx_memcmp(name.data, "vars", 4) == 0
+                 && v.type == XNAP_VT_KVL)
+        {
             /* response vars land on the parent ctx → $xngin_<name> */
             ngx_http_xngin_parse_vars(r, ctx, v.sub, v.sub_len);
         }

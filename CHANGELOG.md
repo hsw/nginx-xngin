@@ -305,6 +305,11 @@
   instead of only under eviction pressure
 
 ### Fixed
+- Verdict fields are checked for their type: `hdr-set`, `res-hdr-set`
+  and `vars` must be KVLs and `hdr-unset`/`res-hdr-unset` STRLISTs. A
+  STR or BIN value was parsed as KV entries, so an agent bug could
+  apply headers it never meant to send; a field of the wrong type is
+  now ignored
 - Verdict cache: a store into a full zone walked the whole LRU under
   the zone mutex to find an expired node, and every 64th store swept
   the whole queue; on a large zone each walk holds the mutex for

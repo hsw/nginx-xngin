@@ -2809,13 +2809,15 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
             }
         }
         else if (name.len == 7
-                 && ngx_memcmp(name.data, "hdr-set", 7) == 0)
+                 && ngx_memcmp(name.data, "hdr-set", 7) == 0
+                 && v.type == XNAP_VT_KVL)
         {
             ngx_http_xngin_parse_hdr_set(r, v.sub, v.sub_len);
             mutable = 1;
         }
         else if (name.len == 9
-                 && ngx_memcmp(name.data, "hdr-unset", 9) == 0)
+                 && ngx_memcmp(name.data, "hdr-unset", 9) == 0
+                 && v.type == XNAP_VT_STRLIST)
         {
             ngx_http_xngin_parse_hdr_unset(r, v.sub, v.sub_len, v.u);
             mutable = 1;
@@ -2831,12 +2833,14 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
             }
         }
         else if (name.len == 11
-                 && ngx_memcmp(name.data, "res-hdr-set", 11) == 0)
+                 && ngx_memcmp(name.data, "res-hdr-set", 11) == 0
+                 && v.type == XNAP_VT_KVL)
         {
             ngx_http_xngin_parse_res_hdr_set(r, ctx, v.sub, v.sub_len);
         }
         else if (name.len == 13
-                 && ngx_memcmp(name.data, "res-hdr-unset", 13) == 0)
+                 && ngx_memcmp(name.data, "res-hdr-unset", 13) == 0
+                 && v.type == XNAP_VT_STRLIST)
         {
             ngx_http_xngin_parse_res_hdr_unset(r, ctx, v.sub, v.sub_len, v.u);
         }
@@ -2850,7 +2854,9 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
                 mutable = 1;
             }
         }
-        else if (name.len == 4 && ngx_memcmp(name.data, "vars", 4) == 0) {
+        else if (name.len == 4 && ngx_memcmp(name.data, "vars", 4) == 0
+                 && v.type == XNAP_VT_KVL)
+        {
             ngx_http_xngin_parse_vars(r, ctx, v.sub, v.sub_len);
             mutable = 1;   /* vars would be lost on a cache hit */
         }
