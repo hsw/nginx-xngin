@@ -1416,6 +1416,31 @@ def test_mtls_plaintext_agent(stack):
     assert st == 503
 
 
+def test_mtls_ip_server_name_matches_ip_san(stack):
+    """ssl_server_name an IP address: the agent cert names it only in an
+    iPAddress SAN (CN is not the address), and the name check matches
+    it there, on servers whose own host check knows DNS names only
+    (Angie) too"""
+    s = stack(agents_rules=[ALLOW], mtls=True, timeout="1s",
+              agent_san="IP:127.0.0.1",
+              group_extra="ssl_server_name 127.0.0.1;").start()
+    assert s.request("/")[0] == 200
+    assert "certificate name mismatch" not in s.error_log()
+
+
+def test_mtls_ip_server_name_mismatch(stack):
+    """ssl_server_name an IP address the agent cert does not name: the
+    name check fails, the conn drops, fail-close -> 503"""
+    s = stack(agents_rules=[ALLOW], mtls=True, timeout="500ms",
+              agent_san="IP:127.0.0.1", agent_ready=False,
+              group_extra="ssl_server_name 127.0.0.2;").start()
+    assert s.request("/")[0] == 503
+    deadline = time.monotonic() + 5
+    while "certificate name mismatch" not in s.error_log():
+        assert time.monotonic() < deadline, s.error_log()
+        time.sleep(0.05)
+
+
 # ------------------------------------------------------------------ #
 # borrowed BODY payloads (zero-copy) + request cleanup                 #
 # ------------------------------------------------------------------ #

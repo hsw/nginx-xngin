@@ -248,7 +248,8 @@ class Agent:
             self.proc.wait()
 
 
-def gen_mtls_certs(root):
+def gen_mtls_certs(root, agent_san="DNS:localhost,IP:127.0.0.1",
+                   agent_cn="localhost"):
     """CA + agent server cert + engine client cert for agent mTLS."""
     def run(*a):
         subprocess.run(["openssl"] + list(a), check=True, capture_output=True)
@@ -266,15 +267,15 @@ def gen_mtls_certs(root):
         "-keyout", ca_key, "-out", ca, "-days", "1",
         "-subj", "/CN=xngin-test-ca")
 
-    # agent (TLS server) cert with SAN localhost + 127.0.0.1
+    # agent (TLS server) cert, by default SAN localhost + 127.0.0.1
     a_key, a_csr, a_crt = (os.path.join(root, "agent.key"),
                            os.path.join(root, "agent.csr"),
                            os.path.join(root, "agent.pem"))
     run("req", "-newkey", "rsa:2048", "-nodes", "-keyout", a_key,
-        "-out", a_csr, "-subj", "/CN=localhost")
+        "-out", a_csr, "-subj", f"/CN={agent_cn}")
     ext = os.path.join(root, "san.ext")
     with open(ext, "w") as f:
-        f.write("subjectAltName=DNS:localhost,IP:127.0.0.1\n")
+        f.write(f"subjectAltName={agent_san}\n")
     sign(a_csr, ca, ca_key, a_crt, ext)
 
     # engine (TLS client) cert
@@ -300,7 +301,7 @@ class Stack:
                  group_extra="", extra_groups=None,
                  loc_group="xngin_group waf;", server_blocks=None,
                  module_so=None, backend_delay=0, agent_ready=True,
-                 keepalive=1, worker_connections=512):
+                 keepalive=1, worker_connections=512, agent_san=None):
         self.module_so = MODULE_SO if module_so is None else module_so
         if sub:
             root = os.path.join(root, sub)
@@ -337,7 +338,11 @@ class Stack:
                 srv_extra = (f"listen {self.listen_port} quic;\n        "
                              + srv_extra)
 
-        certs = gen_mtls_certs(root) if mtls else None
+        # agent_san: the agent cert's subjectAltName (CN xngin-agent)
+        certs = None
+        if mtls:
+            certs = (gen_mtls_certs(root) if agent_san is None else
+                     gen_mtls_certs(root, agent_san, "xngin-agent"))
         agent_tls_cfg = ({"cert": certs["agent_cert"],
                           "key": certs["agent_key"],
                           "client_ca": certs["ca"]}
