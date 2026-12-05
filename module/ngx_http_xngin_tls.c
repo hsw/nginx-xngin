@@ -37,7 +37,7 @@
  * On older nginx nothing occupied the cb slot, so a plain
  * SSL_CTX_set_client_hello_cb() is safe there.
  */
-#if (nginx_version >= 1029002)
+#if (XNGIN_NGX_API >= 1029002)
 #define NGX_XNGIN_TLS_ARG  1
 #endif
 
@@ -1347,7 +1347,7 @@ ngx_http_xngin_tls_pick(ngx_connection_t *c, ngx_array_t *servers,
 
         /* validate + lowercase exactly like ngx_http_ssl_servername
            does before its own virtual-server match */
-#if (nginx_version >= 1029004)
+#if (XNGIN_NGX_API >= 1029004)
         if (ngx_http_validate_host(&host, NULL, c->pool, 1) == NGX_OK
             && host.len != 0)
 #else
@@ -1571,8 +1571,10 @@ ngx_http_xngin_tls_collect_tree(ngx_conf_t *cf, ngx_array_t *groups,
         return;
     }
 
-    ngx_http_xngin_tls_collect_one(cf, groups, node->exact);
-    ngx_http_xngin_tls_collect_one(cf, groups, node->inclusive);
+    ngx_http_xngin_tls_collect_one(cf, groups,
+                                   ngx_http_xngin_loc_clcf(node->exact));
+    ngx_http_xngin_tls_collect_one(cf, groups,
+                                   ngx_http_xngin_loc_clcf(node->inclusive));
 
     ngx_http_xngin_tls_collect_tree(cf, groups, node->left);
     ngx_http_xngin_tls_collect_tree(cf, groups, node->right);
@@ -1614,7 +1616,9 @@ static void
 ngx_http_xngin_tls_collect_one(ngx_conf_t *cf, ngx_array_t *groups,
     ngx_http_core_loc_conf_t *clcf)
 {
-    ngx_http_core_loc_conf_t  **clcfp;
+#if (NGX_PCRE || XNGIN_NGX_API >= 1031005)
+    ngx_http_xngin_loc_t  **locp;
+#endif
 
     /* the server-level core loc conf has loc_conf == NULL — nginx sets
        the back-pointer only for location{} blocks */
@@ -1629,13 +1633,15 @@ ngx_http_xngin_tls_collect_one(ngx_conf_t *cf, ngx_array_t *groups,
     ngx_http_xngin_tls_collect_tree(cf, groups, clcf->static_locations);
 
 #if (NGX_PCRE)
-    for (clcfp = clcf->regex_locations; clcfp && *clcfp; clcfp++) {
-        ngx_http_xngin_tls_collect_one(cf, groups, *clcfp);
+    for (locp = clcf->regex_locations; locp && *locp; locp++) {
+        ngx_http_xngin_tls_collect_one(cf, groups,
+                                       ngx_http_xngin_loc_clcf(*locp));
     }
 #endif
-#if (nginx_version >= 1031005)
-    for (clcfp = clcf->predicate_locations; clcfp && *clcfp; clcfp++) {
-        ngx_http_xngin_tls_collect_one(cf, groups, *clcfp);
+#if (XNGIN_NGX_API >= 1031005)
+    for (locp = clcf->predicate_locations; locp && *locp; locp++) {
+        ngx_http_xngin_tls_collect_one(cf, groups,
+                                       ngx_http_xngin_loc_clcf(*locp));
     }
 #endif
 }
@@ -1645,7 +1651,8 @@ static void
 ngx_http_xngin_tls_collect_server(ngx_conf_t *cf, ngx_array_t *groups,
     ngx_http_core_srv_conf_t *cscf)
 {
-    ngx_http_core_loc_conf_t  *pclcf, **clcfp;
+    ngx_http_core_loc_conf_t  *pclcf;
+    ngx_http_xngin_loc_t     **locp;
 
     pclcf = cscf->ctx->loc_conf[ngx_http_core_module.ctx_index];
 
@@ -1657,17 +1664,20 @@ ngx_http_xngin_tls_collect_server(ngx_conf_t *cf, ngx_array_t *groups,
     ngx_http_xngin_tls_collect_tree(cf, groups, pclcf->static_locations);
 
 #if (NGX_PCRE)
-    for (clcfp = pclcf->regex_locations; clcfp && *clcfp; clcfp++) {
-        ngx_http_xngin_tls_collect_one(cf, groups, *clcfp);
+    for (locp = pclcf->regex_locations; locp && *locp; locp++) {
+        ngx_http_xngin_tls_collect_one(cf, groups,
+                                       ngx_http_xngin_loc_clcf(*locp));
     }
 #endif
-#if (nginx_version >= 1031005)
-    for (clcfp = pclcf->predicate_locations; clcfp && *clcfp; clcfp++) {
-        ngx_http_xngin_tls_collect_one(cf, groups, *clcfp);
+#if (XNGIN_NGX_API >= 1031005)
+    for (locp = pclcf->predicate_locations; locp && *locp; locp++) {
+        ngx_http_xngin_tls_collect_one(cf, groups,
+                                       ngx_http_xngin_loc_clcf(*locp));
     }
 #endif
-    for (clcfp = cscf->named_locations; clcfp && *clcfp; clcfp++) {
-        ngx_http_xngin_tls_collect_one(cf, groups, *clcfp);
+    for (locp = cscf->named_locations; locp && *locp; locp++) {
+        ngx_http_xngin_tls_collect_one(cf, groups,
+                                       ngx_http_xngin_loc_clcf(*locp));
     }
 }
 

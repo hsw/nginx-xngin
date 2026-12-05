@@ -1301,8 +1301,12 @@ ngx_http_xngin_syn_eligible(ngx_listening_t *ls)
         return 0;
     }
 
-#if (nginx_version >= 1029007)
     /* MPTCP ("listen ... multipath") rejects TCP_SAVE_SYN */
+#if (defined angie_version || defined freenginx)
+    if (ls->multipath) {
+        return 0;
+    }
+#elif (XNGIN_NGX_API >= 1029007)
     if (ls->protocol != 0) {
         return 0;
     }
@@ -1434,9 +1438,11 @@ ngx_http_xngin_addr_wants(ngx_http_addr_conf_t *conf)
 {
     unsigned                    flags = 0;
     ngx_http_virtual_names_t   *vn;
-    ngx_http_server_name_t     *sn;
     ngx_http_xngin_srv_conf_t  *xscf;
+#if (NGX_PCRE)
+    ngx_http_server_name_t     *sn;
     ngx_uint_t                  i;
+#endif
 
     xscf = conf->default_server->ctx
            ->srv_conf[ngx_http_xngin_module.ctx_index];

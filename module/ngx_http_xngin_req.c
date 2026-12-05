@@ -2129,7 +2129,7 @@ static ngx_http_xngin_hdr_slot_t ngx_http_xngin_hdr_in_slots[] = {
 #endif
     { ngx_string("authorization"),
       offsetof(ngx_http_headers_in_t, authorization) },
-#if (nginx_version >= 1029007)
+#if (XNGIN_NGX_API >= 1029007)
     { ngx_string("proxy-authorization"),
       offsetof(ngx_http_headers_in_t, proxy_authorization) },
 #endif
@@ -2648,7 +2648,7 @@ ngx_http_xngin_hdr_set(ngx_http_request_t *r, ngx_str_t *name,
     {
         new->lowcase_key = ngx_http_xngin_range_agent;
     }
-#if (nginx_version >= 1029008)
+#if (XNGIN_NGX_API >= 1029008)
     r->headers_in.count++;
 #endif
 
@@ -2776,7 +2776,7 @@ ngx_http_xngin_hdr_remove(ngx_http_request_t *r, ngx_str_t *name,
     dst->next = NULL;
     list->last = dst;
 
-#if (nginx_version >= 1029008)
+#if (XNGIN_NGX_API >= 1029008)
     r->headers_in.count -= ngx_min(gone, r->headers_in.count);
 #endif
 
@@ -3052,7 +3052,7 @@ ngx_http_xngin_apply_req_body(ngx_http_request_t *r,
         h->lowcase_key = cl_key.data;
         h->hash = ngx_hash_key(cl_key.data, cl_key.len);
         h->value = cl_val;
-#if (nginx_version >= 1029008)
+#if (XNGIN_NGX_API >= 1029008)
         r->headers_in.count++;
 #endif
     }

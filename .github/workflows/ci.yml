@@ -37,6 +37,7 @@ jobs:
           ./configure --add-dynamic-module=$GITHUB_WORKSPACE/module \
                       --with-http_ssl_module --with-http_v2_module \
                       --with-http_slice_module \
+                      --with-http_auth_request_module \
                       --prefix=$PWD/../install
           make -j"$(nproc)" && make install
       - run: pip install pytest brotli zstandard
@@ -45,6 +46,50 @@ jobs:
           XNGIN_MODULE_SO: ${{ github.workspace }}/nginx-1.31.8/objs/ngx_http_xngin_module.so
           # tests that need cargo or an encoder fail here instead of
           # skipping (test_leak_watch.py)
+          XNGIN_REQUIRE_CARGO: "1"
+        run: python3 -m pytest test/cases -q -rfExX
+
+  # The same suite on nginx forks: Angie keeps some core structures
+  # in its own shape, freenginx numbers its versions on its own (see
+  # XNGIN_NGX_API in module/ngx_http_xngin_module.h).
+  integration-forks:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: angie, src: angie-Angie-1.12.6,
+              url: 'https://github.com/webserver-llc/angie/archive/refs/tags/Angie-1.12.6.tar.gz',
+              bin: angie }
+          - { name: freenginx, src: freenginx-1.30.3,
+              url: 'https://freenginx.org/download/freenginx-1.30.3.tar.gz',
+              bin: nginx }
+    name: integration (${{ matrix.name }})
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with: { python-version: '3.12' }
+      - uses: actions/setup-go@v6
+        with: { go-version: '1.22', cache: false }
+      - uses: dtolnay/rust-toolchain@stable
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libpcre2-dev zlib1g-dev libssl-dev
+      - name: build ${{ matrix.src }} + module
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors -o src.tar.gz '${{ matrix.url }}'
+          tar xzf src.tar.gz
+          cd ${{ matrix.src }}
+          ./configure --add-dynamic-module=$GITHUB_WORKSPACE/module \
+                      --with-http_ssl_module --with-http_v2_module \
+                      --with-http_slice_module \
+                      --with-http_auth_request_module \
+                      --prefix=$PWD/../install
+          make -j"$(nproc)" && make install
+      - run: pip install pytest brotli zstandard
+      - env:
+          XNGIN_NGINX_BIN: ${{ github.workspace }}/install/sbin/${{ matrix.bin }}
+          XNGIN_MODULE_SO: ${{ github.workspace }}/${{ matrix.src }}/objs/ngx_http_xngin_module.so
           XNGIN_REQUIRE_CARGO: "1"
         run: python3 -m pytest test/cases -q -rfExX
 
@@ -75,6 +120,7 @@ jobs:
           ./configure --add-dynamic-module=$GITHUB_WORKSPACE/module \
                       --with-http_ssl_module --with-http_v2_module \
                       --with-http_slice_module \
+                      --with-http_auth_request_module \
                       --with-cc-opt='--coverage -O0 -g' \
                       --with-ld-opt='--coverage' \
                       --prefix=$PWD/../install
@@ -134,6 +180,7 @@ jobs:
           ./configure --add-dynamic-module=$GITHUB_WORKSPACE/module \
                       --with-http_ssl_module --with-http_v2_module \
                       --with-http_slice_module \
+                      --with-http_auth_request_module \
                       --with-debug \
                       --with-cc-opt='-fsanitize=address,undefined -fno-sanitize=alignment -fno-sanitize=nonnull-attribute -DNGX_DEBUG_PALLOC=1 -fno-omit-frame-pointer -g' \
                       --with-ld-opt='-fsanitize=address,undefined' \

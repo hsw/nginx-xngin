@@ -68,6 +68,8 @@ def test_local_return_response_inspected(stack, raw_backend, case):
         assert [("range" in h) for _, _, h in be.hits] == [True], be.hits
 
 
+@pytest.mark.skipif(not stacklib.HAVE_EARLY_HINTS,
+                    reason="no early hints in this server")
 def test_early_hints_respect_res_hdr_unset(stack, raw_backend):
     """Item 14 / RP-25: upstream 103 Early Hints headers reach the client
     before the verdict and skip res-hdr-unset. After the fix: a header
