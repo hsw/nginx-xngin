@@ -2385,8 +2385,10 @@ ngx_http_xngin_resp_collect(ngx_http_request_t *r,
         if (!ngx_buf_in_memory(cl->buf) && cl->buf->in_file
             && cl->buf->file != NULL)
         {
-            if (ngx_read_file(cl->buf->file, data, n,
-                              cl->buf->file_pos) == NGX_ERROR)
+            /* a short read (the file cut under us) would leave
+               uninitialized bytes in the copy: fail like copy_filter */
+            if (ngx_read_file(cl->buf->file, data, n, cl->buf->file_pos)
+                != (ssize_t) n)
             {
                 return NGX_ERROR;
             }
