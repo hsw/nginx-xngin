@@ -2052,9 +2052,14 @@ ngx_http_xngin_resp_stream_lost(ngx_http_xngin_ctx_t *rctx)
     if (conn != NULL) {
         ngx_http_xngin_stream_del(conn, rctx->stream_id);
         rctx->conn = NULL;
-        (void) ngx_http_xngin_conn_send(conn, XNAP_FRAME_ABORT, 0,
-                                        rctx->stream_id, rctx->frame_id++,
-                                        NULL, 0);
+        if (ngx_http_xngin_conn_send(conn, XNAP_FRAME_ABORT, 0,
+                                     rctx->stream_id, rctx->frame_id++,
+                                     NULL, 0)
+            != NGX_OK)
+        {
+            /* the agent would wait for the stream's LAST */
+            ngx_http_xngin_conn_reset(conn);
+        }
     }
 
     rctx->body_stream = 0;

@@ -1230,6 +1230,15 @@ ngx_http_xngin_conn_posted_flush(ngx_event_t *ev)
 {
     ngx_http_xngin_conn_t *c = ev->data;
 
+    if (c->reset) {
+        c->reset = 0;
+        ngx_log_error(NGX_LOG_WARN, ngx_cycle->log, 0,
+                      "xngin: agent %V conn reset: a stream could not "
+                      "be ended", &c->agent->url_text);
+        ngx_http_xngin_conn_close(c);
+        return;
+    }
+
     if (!c->down && c->pc.connection && c->out) {
         ngx_http_xngin_conn_write(c->pc.connection->write);
     }
@@ -1242,6 +1251,22 @@ ngx_http_xngin_conn_post(ngx_http_xngin_conn_t *c)
     if (!c->down && c->pc.connection && c->out) {
         ngx_post_event(&c->post_ev, &ngx_posted_events);
     }
+}
+
+
+/* a stream's ABORT could not be queued (no memory): the agent would
+   keep the half-sent stream until the conn ends.  Close the conn on the
+   posted event, not here — the caller may be inside a request filter,
+   and conn_close fails the other streams synchronously */
+void
+ngx_http_xngin_conn_reset(ngx_http_xngin_conn_t *c)
+{
+    if (c->down || c->pc.connection == NULL) {
+        return;     /* already closed: the agent has seen the EOF */
+    }
+
+    c->reset = 1;
+    ngx_post_event(&c->post_ev, &ngx_posted_events);
 }
 
 
@@ -1947,6 +1972,7 @@ ngx_http_xngin_conn_close(ngx_http_xngin_conn_t *c)
     }
 
     c->down = 1;
+    c->reset = 0;
     c->ready = 0;
     c->hello_sent = 0;
     c->missed_pongs = 0;

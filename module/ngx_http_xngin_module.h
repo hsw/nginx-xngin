@@ -306,6 +306,8 @@ struct ngx_http_xngin_conn_s {
     unsigned                attempt_failed:1; /* last attempt ended
                                              before AGENT_HELLO: later
                                              attempts hold no requests */
+    unsigned                reset:1;      /* close on the posted event
+                                             (conn_reset) */
 };
 
 #define XNAP_MAX_ADDRS          8
@@ -740,6 +742,7 @@ ngx_int_t   ngx_http_xngin_conn_pkt_stage(ngx_http_xngin_conn_t *c,
 
 void        ngx_http_xngin_conn_flush_conn(ngx_http_xngin_conn_t *c);
 void        ngx_http_xngin_conn_post(ngx_http_xngin_conn_t *c);
+void        ngx_http_xngin_conn_reset(ngx_http_xngin_conn_t *c);
 void        ngx_http_xngin_pkt_discard(ngx_http_xngin_conn_t *c,
                 ngx_xnap_pkt_t *pkt);
 void        ngx_http_xngin_stream_add(ngx_http_xngin_conn_t *c, uint64_t sid,
