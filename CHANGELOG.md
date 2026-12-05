@@ -213,10 +213,11 @@
   answers in its place before nginx stores it: a body over
   `xngin_res_body_max` under `xngin_res_oversize pass`, the
   `xngin_fail` policy at header time, a deny, redirect or replacement
-  verdict while the body still downloads, the agent conn lost or
-  `xngin_timeout` mid-download. nginx deletes the cache temp file and
-  releases the entry. A verdict on the complete body, deny included,
-  comes after the body was stored; hold hits inspect it again
+  verdict while the body still downloads, the agent conn lost
+  mid-download, a request verdict that replaces the body (`res-body`).
+  nginx deletes the cache temp file (of a `proxy_cache_bypass` fill
+  too) and releases the entry. A verdict on the complete body, deny
+  included, comes after the body was stored; hold hits inspect it again
 - Default `max_streams` 4096 (was 256); `max_streams` and `server
   max_streams=` accept 1–65536 (was 1–512). Each agent conn's stream
   table is sized from its `max_streams` (a power of two ≥ 2 ×
@@ -334,6 +335,11 @@
   included), and the bytes that tripped the check followed that answer
   on the wire. A cached body is now held like a fetched one, and no
   body byte follows a fail answer
+- `xngin_response on` answered 503 under `xngin_fail close` to a static
+  file longer than one output buffer reached from a proxied response by
+  `X-Accel-Redirect` or `error_page` (`proxy_intercept_errors`): it was
+  taken for an upstream that died mid-body. It is now held and released
+  like any local body
 - A request body replaced by the agent (`req-body`) could not be resent
   when nginx retried the request on the next upstream server
   (`proxy_next_upstream`, or a stale keepalive upstream conn): the

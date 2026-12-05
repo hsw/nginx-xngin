@@ -3,7 +3,8 @@
 ## Setup
 
 You need: an nginx source tarball, clang/gcc, Go 1.22+, the Rust
-toolchain, and Python 3 + pytest. `AGENTS.md` has the authoritative
+toolchain, and Python 3 with `pip install pytest brotli zstandard h2`
+(without `h2` the HTTP/2 cases skip). `AGENTS.md` has the authoritative
 build/test commands — read it first.
 
 ```sh

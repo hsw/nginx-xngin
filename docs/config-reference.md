@@ -152,7 +152,8 @@ for the agent.
     does, so the agent gets the body up to the cap. The cost is one more
     read of the whole body from the file, past the cap and after the tap
     ended (blocking unless `aio threads` is on, as for any file nginx
-    reads into memory).
+    reads into memory), and nginx's `output_buffers` (default 2 × 32 KiB)
+    for each tapped response in flight.
     The client is still sent the file with `sendfile` (`SSL_sendfile`
     under kTLS). A skipped or dropped tap reads nothing;
   - any other file body: static files, also after an internal redirect
@@ -208,10 +209,11 @@ for the agent.
   (ended `LAST|TRUNCATED`), `tap_dropped` (skipped).
 
 **Responses and `proxy_cache`** (`fastcgi_cache`, `uwsgi_cache` and
-`scgi_cache` alike). In both modes a response is inspected at least once,
-when it is fetched; after that it may be served from the cache without
-its body being inspected again. A body cut at `xngin_res_body_max`
-counts as inspected. The exceptions are listed below.
+`scgi_cache` alike). In both modes a response the location inspects is
+inspected at least once, when it is fetched; after that it may be served
+from the cache without its body being inspected again. A body cut at
+`xngin_res_body_max` counts as inspected. The exceptions are listed
+below.
 
 - `xngin_response async` never changes what nginx stores or serves. A
   cache miss is tapped as it is fetched, up to the cap (read into memory
@@ -226,11 +228,14 @@ counts as inspected. The exceptions are listed below.
   it. A response the module passes uninspected or answers in place of
   before that point is not stored: a body over `xngin_res_body_max`
   under `xngin_res_oversize pass` (declared, or found mid-body), the
-  `xngin_fail` policy at header time (no agent can serve, either fail
-  mode), a deny, redirect or replacement verdict that comes while the
-  body is still downloading, and the agent conn lost or `xngin_timeout`
-  run out mid-download. nginx then deletes the cache temp file and
-  releases the entry, so a `proxy_cache_lock` waiter fetches it itself.
+  `xngin_fail` policy at header time (either fail mode: no agent can
+  serve, the NOTIFY cannot be sent, or a declared length over the cap
+  under `xngin_res_oversize fail`), a deny, redirect or replacement
+  verdict that comes while the body is still downloading, the agent
+  conn lost mid-download, and a request verdict that replaces the body
+  (`res-body`). nginx then deletes the cache temp file (of a
+  `proxy_cache_bypass` fill too) and releases the entry, so a
+  `proxy_cache_lock` waiter fetches it itself.
   An outcome known only after the body ended is stored as fetched: an
   allowed response, a verdict on the complete body (deny included), and
   the `xngin_fail` policy when the verdict does not come.
@@ -246,7 +251,15 @@ the general tap counters are the only trace.
 - A cache miss requested with `Range` that nginx ranges itself (the
   upstream sends `Accept-Ranges`): nginx fetches and stores the whole
   body, the tap sees only the client's window, and the hits are not
-  tapped.
+  tapped. With several ranges (`multipart/byteranges`) the tap is
+  dropped at the start (`tap_dropped`) and sees nothing.
+- Under async, a request verdict that replaces the body (`res-body`):
+  the upstream body is fetched and stored, but not tapped.
+- Responses a location does not inspect at all are stored and served
+  exactly as without xngin: types outside `xngin_response_types` and
+  responses assembled by `slice` in both modes; under `xngin_response
+  on` also SSE and gRPC bodies and responses of a group whose agents do
+  not take response inspection, which pass through unheld.
 - Background cache update (`proxy_cache_background_update on`): the
   refresh runs as a subrequest whose body never passes the output
   filters, so the refreshed body is stored uninspected in both modes,
