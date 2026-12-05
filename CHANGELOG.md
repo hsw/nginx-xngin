@@ -540,6 +540,12 @@
   of the denied body along with the page: between the deny's headers
   and the page over HTTP/1.1, past the page's length over HTTP/2. They
   are now discarded before the page goes out
+- `xngin_response on` with `aio threads`: an answer of the module's own
+  (a deny, a redirect, a replacement body, a 204 or 304 status, the
+  `xngin_fail close` 503) to a held cache hit, when it came while nginx
+  was still reading the cached body, never ended the request: the
+  HTTP/1.1 connection stayed open after the answer, the HTTP/2 request
+  was never logged. The request now ends once the read completes
 - `xngin_response on`: a response verdict whose `res-body` could not
   be copied for lack of memory passed the upstream body as a plain
   allow, also under `xngin_fail close`. The fail policy now answers,

@@ -1351,6 +1351,12 @@ class _Gate:
         """let every gated file op through, now and later"""
         open(self.base + ".release", "w").close()
 
+    def rearm(self):
+        """hold the next gated file op again"""
+        for ext in (".release", ".entered"):
+            if os.path.exists(self.base + ext):
+                os.unlink(self.base + ext)
+
 
 def _gate_env(tmp_path, op="write"):
     """(nginx_env that loads the gate shim for thread file writes or
@@ -1421,18 +1427,21 @@ def _h1_keepalive_get(port, path, on_done, timeout=10):
     return status, hdrs, body, probe[0], time.time() - t0
 
 
-def _get_parked(s, be, wg, proto, path, want, answered=True):
+def _get_parked(s, be, wg, proto, path, want, answered=True,
+                stopped=True):
     """GET path while a thread file op of the request (the cache temp
     file write, or the copy filter's read of the in-file body) is held
     at the gate.  While it is held: the op has reached the gate, the
     module has stopped the upstream, the answer is complete (answered: a
     status-only deny's page waits for the op) and the request has not
-    ended (no access-log line).  Then the op is released and the request must
+    ended (no access-log line); stopped=False: a HIT, no upstream to
+    stop.  Then the op is released and the request must
     end: h1 close: the connection closes; h1ka: the keep-alive
     connection answers the pipelined probe; h2: the request is logged
     while the connection stays open.  Returns (status, headers, body,
     seconds to the end)"""
     n0 = len(_access_lines(s))
+    v0 = 0 if stopped else s.agents[0].stats()["verdicts"]
     complete, res = threading.Event(), {}
 
     def in_conn():
@@ -1464,9 +1473,17 @@ def _get_parked(s, be, wg, proto, path, want, answered=True):
     try:
         assert wg.entered(5), "no thread file op reached the gate"
         end = time.time() + 5
-        while path not in be.closed and time.time() < end:
+        while stopped and path not in be.closed and time.time() < end:
             time.sleep(0.02)
-        assert path in be.closed, "the upstream was not stopped"
+        assert path in be.closed or not stopped, \
+            "the upstream was not stopped"
+        if not stopped:
+            # nothing to see stopped: the agent has sent the request's
+            # and the response's verdicts, and nginx has had time to
+            # take the second
+            st = wait_stats(s.agents[0], lambda x: x["verdicts"] >= v0 + 2)
+            assert st["verdicts"] >= v0 + 2, st["verdicts"]
+            time.sleep(0.3)
         if answered:
             assert complete.wait(5), "no answer while the write is held"
         assert len(_access_lines(s)) == n0, _access_lines(s)[n0:]
@@ -1550,9 +1567,10 @@ def _check_answer(name, st, hd, got):
         assert len(got) == int(hd.get("content-length", -1)), hd
 
 
-def _copy_rig(cached, tmp_path, proto, name, gated):
+def _copy_rig(cached, tmp_path, proto, name, gated, warm=False):
     """(backend, stack, path, its upstream gate, the read gate or None)
-    for COPY_ANSWERS[name] under aio threads"""
+    for COPY_ANSWERS[name] under aio threads; warm: the entry is stored
+    first (a HIT)"""
     if not _has_threads():
         pytest.skip("nginx built without threads")
     body = _body_of(SIZES["1m"])
@@ -1563,6 +1581,11 @@ def _copy_rig(cached, tmp_path, proto, name, gated):
                     f"/o/{name}": _reply(body)},
                    srv_more="aio threads; ", nginx_env=env,
                    rules=LATE_RULES)
+    if warm:
+        # an HTTP/2 fill reads the temp file in a thread too
+        rg.release()
+        _warm(s, "h1" if proto == "h1ka" else proto, f"/o/{name}", name)
+        rg.rearm()
     return be, s, f"/h/{name}?k={name}", gate, rg
 
 
@@ -1613,6 +1636,31 @@ def test_hold_stop_after_copy_read_done(cached, tmp_path, proto, name):
         assert el < 5, el
     finally:
         gate.set()
+    _no_alerts(s)
+
+
+@pytest.mark.parametrize("name", list(COPY_ANSWERS))
+@pytest.mark.parametrize("proto", ["h1", "h1ka", "h2tls"])
+def test_hold_hit_answer_with_copy_read_in_flight(cached, tmp_path, proto,
+                                                  name):
+    """a HIT under aio threads: the copy filter reads the cache file in
+    a thread pool, and a read is in flight when the module answers.  No
+    upstream runs; the rest of the cached body is void and none of it
+    follows the answer"""
+    be, s, path, gate, rg = _copy_rig(cached, tmp_path, proto, name, True,
+                                      warm=True)
+    try:
+        st, hd, got, el = _get_parked(s, be, rg, proto, path,
+                                      COPY_ANSWERS[name][0],
+                                      answered=name != "early",
+                                      stopped=False)
+        _check_answer(name, st, hd, got)
+        assert hd.get("x-cache") == "HIT", hd
+        assert el < 8, el
+    finally:
+        rg.release()
+        gate.set()
+    assert path not in [h[1] for h in be.hits]
     _no_alerts(s)
 
 

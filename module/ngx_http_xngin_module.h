@@ -597,6 +597,9 @@ struct ngx_http_xngin_ctx_s {
                                                 all: the copy filter's
                                                 leftover original is
                                                 pulled through */
+    unsigned                  resp_writer:1; /* resp_settle took over
+                                                the producer's pending
+                                                ngx_http_writer */
     unsigned                  fail_keepalive:1; /* the fail-close 503 went
                                                 out keep-alive while the
                                                 upstream still ran */

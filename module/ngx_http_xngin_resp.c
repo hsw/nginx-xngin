@@ -896,6 +896,17 @@ ngx_http_xngin_resp_finalize(ngx_http_xngin_ctx_t *ctx, ngx_int_t rc)
             }
             return;
         }
+
+        if (rc == NGX_OK && !live && ctx->resp_sent && ctx->resp_sent_end
+            && (ctx->res_body_set || r->header_only))
+        {
+            /* a whole answer of the module's own replaced the response
+               (a body, or headers that end it), and no upstream is
+               left to stop — a cache hit, or one that finished: the
+               copy filter may still be reading the void original */
+            ngx_http_xngin_resp_settle(ctx, rc);
+            return;
+        }
     }
 
     ngx_http_xngin_resp_finalize_now(ctx, rc);
@@ -911,6 +922,16 @@ ngx_http_xngin_resp_finalize_now(ngx_http_xngin_ctx_t *ctx, ngx_int_t rc)
     ngx_uint_t           held = ctx->resp_counted;
 
     ctx->resp_counted = 0;
+
+    if (ctx->resp_writer) {
+        /* one finalize for two refs, the hold's and the producer's
+           (resp_settle): drop the hold's */
+        ctx->resp_writer = 0;
+        if (held) {
+            r->main->count--;
+            held = 0;
+        }
+    }
 
     if (r->upstream != NULL && r->upstream->cleanup != NULL
         && (!held || rc == NGX_ERROR || r->connection->error))
@@ -1000,6 +1021,18 @@ static void
 ngx_http_xngin_resp_settle(ngx_http_xngin_ctx_t *ctx, ngx_int_t rc)
 {
     ngx_http_request_t  *r = ctx->r;
+
+    if (r->http_state == NGX_HTTP_WRITING_REQUEST_STATE
+        && r->write_event_handler != ngx_http_request_empty_handler
+        && r->write_event_handler != ngx_http_xngin_resp_aio_wait)
+    {
+        /* the producer's finalize found output buffered (a cache hit
+           whose file the copy filter still reads) and left
+           ngx_http_writer to close with its count ref.  The finalize
+           here stands in for it: the handler is replaced while parked,
+           and once the copy filter is drained nothing wakes it */
+        ctx->resp_writer = 1;
+    }
 
     switch (ngx_http_xngin_resp_void_copied(ctx)) {
 
