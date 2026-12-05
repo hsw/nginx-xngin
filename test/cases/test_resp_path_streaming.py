@@ -7,8 +7,11 @@ at EOF, an upstream error mid-body leaves the client with nothing, and a
 streamed replacement can be undone by a timeout or the cap path.
 """
 
+import os
 import socket
 import time
+
+import pytest
 
 from resp_path_util import (chunk, http_resp, raw_backend,  # noqa: F401
                             raw_exchange, repl_agent_cmd, rules,
@@ -254,6 +257,157 @@ def test_oversize_fail_releases_keepalive_conn(stack, raw_backend):
     buf, eof, t = _pinned(s, "/of")
     assert buf.startswith(b"HTTP/1.1 503"), buf[:80]
     assert eof, (t, buf[-120:])
+
+
+# ---- the fail-close 503 that stops a still-sending upstream ----
+
+FC_503_END = b"503 Service Unavailable\n"
+
+
+def _fail_close_stack(stack, raw_backend, cause, extra="", gone=False):
+    """/fc answers 503 from the header filter under `xngin_fail close`
+    while its upstream is still sending: a declared over-cap body under
+    `xngin_res_oversize fail`, or a dead response group.  gone: the
+    upstream closes right after its headers, short of the declared
+    length"""
+    head = (b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n"
+            b"Content-Length: 400000\r\nConnection: close\r\n\r\n")
+    pieces = [] if gone else [b"z" * 1000] * 2
+    be = raw_backend({"/fc": slow_handler(head, pieces, gap=8)})
+    kw = {}
+    if cause == "oversize":
+        extra += " xngin_res_oversize fail;"
+    else:
+        up = be.port
+        kw["extra_groups"] = {
+            "dead": [f"unix:/tmp/xngin-dead-{os.getpid()}-{up}.sock"]}
+        extra += " xngin_response_group dead;"
+    blocks = xloc("/fc", f"proxy_pass http://{be.addr};",
+                  extra="xngin_fail close;" + extra) + NEXT
+    return stack(agents_rules=[rules()], loc_blocks=blocks, **kw).start()
+
+
+def _logged_503(s, cause):
+    return [ln for ln in s.access_log().splitlines()
+            if ln.startswith("503 ") and f"err={cause}" in ln]
+
+
+@pytest.mark.parametrize("cause", ["oversize", "down"])
+def test_fail_close_503_complete_under_limit_rate(stack, raw_backend,
+                                                  cause):
+    """the fail-close 503 is still queued for a rate-limited client when
+    the module stops the upstream, which is still sending: the client
+    gets the whole 503 without waiting for the upstream, instead of a
+    connection closed under it"""
+    s = _fail_close_stack(stack, raw_backend, cause,
+                          "limit_rate 64; sendfile off;")
+    buf, eof, t = raw_exchange(s.listen_port, _get("/fc"), timeout=15)
+    assert buf.startswith(b"HTTP/1.1 503 "), buf[:300]
+    assert buf.endswith(FC_503_END + b"\r\n0\r\n\r\n"), (t, buf)
+    assert eof and t < 6, (t, buf[-120:])
+    assert len(_logged_503(s, cause)) == 1, s.access_log()
+
+
+@pytest.mark.parametrize("cause", ["oversize", "down"])
+@pytest.mark.parametrize("rate", ["", "limit_rate 64; sendfile off;"],
+                         ids=["plain", "limit_rate"])
+@pytest.mark.parametrize("upstream", ["sending", "gone"])
+def test_fail_close_503_keeps_conn(stack, raw_backend, cause, rate,
+                                   upstream):
+    """the fail-close 503 that stopped a still-sending upstream is
+    framed in full, so the keep-alive connection serves the pipelined
+    /next; under limit_rate the 503 takes a few seconds to drain, still
+    well before the upstream's next piece.  gone: the upstream closes
+    short of its declared length before the module stops it — its
+    premature end must not cost the 503 its keep-alive"""
+    s = _fail_close_stack(stack, raw_backend, cause, rate,
+                          gone=upstream == "gone")
+    buf, eof, t = raw_exchange(s.listen_port,
+                               _get("/fc", close=False) + _get("/next"),
+                               timeout=15)
+    # framed by hand: split_responses does not stop at a chunked body's
+    # end when a pipelined response follows it
+    first, sep, rest = buf.partition(b"\r\n0\r\n\r\n")
+    assert sep and first.startswith(b"HTTP/1.1 503 "), buf[:300]
+    assert first.endswith(FC_503_END), buf[:300]
+    resps, tail = split_responses(rest)
+    assert [r[0] for r in resps] == [200], rest[:300]
+    assert resps[0][2] == b"SECOND\n" and tail == b"", rest[:300]
+    assert eof and t < (6 if rate else 3), t
+    assert len(_logged_503(s, cause)) == 1, s.access_log()
+    if upstream == "gone":
+        # the race this variant pins: upstream's end came first
+        assert "upstream prematurely closed" in s.error_log()
+
+
+@pytest.mark.parametrize("dies", ["agent", "upstream"])
+def test_fail_close_503_after_mid_download_death_drains(stack, raw_backend,
+                                                        dies):
+    """the response agent (or the upstream) dies while a held body is
+    still downloading; the fail-close 503 then goes out from upstream's
+    own end, and a rate-limited client still has most of it queued.
+    The 503 arrives in full and the request completes: the pipelined
+    /next is served after an agent death (the upstream ended cleanly),
+    the connection closes after an upstream death — never left open"""
+    head = (b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n"
+            b"Content-Length: 3000\r\nConnection: close\r\n\r\n")
+    pieces = [b"z" * 1000] * (2 if dies == "upstream" else 3)
+    be = raw_backend({"/fc": slow_handler(head, pieces, gap=1.0)})
+    blocks = xloc("/fc", f"limit_rate 64; sendfile off; "
+                         f"proxy_pass http://{be.addr};",
+                  extra="xngin_fail close;", timeout="10s") + NEXT
+    s = stack(agents_rules=[rules()], loc_blocks=blocks).start()
+    c = socket.create_connection(("127.0.0.1", s.listen_port), timeout=15)
+    try:
+        c.sendall(_get("/fc", close=False) + _get("/next"))
+        if dies == "agent":
+            time.sleep(0.5)
+            s.agents[0].kill()
+        buf, eof, t0 = b"", False, time.monotonic()
+        while time.monotonic() - t0 < 15:
+            try:
+                d = c.recv(65536)
+            except socket.timeout:
+                break
+            if not d:
+                eof = True
+                break
+            buf += d
+    finally:
+        c.close()
+    t = time.monotonic() - t0
+    first, sep, rest = buf.partition(b"\r\n0\r\n\r\n")
+    assert sep and first.startswith(b"HTTP/1.1 503 "), (t, buf[:300])
+    assert first.endswith(FC_503_END), (t, buf[:300])
+    assert b"zzzz" not in buf, buf[:300]
+    if dies == "agent":
+        resps, tail = split_responses(rest)
+        assert [r[0] for r in resps] == [200], (t, rest[:300])
+        assert resps[0][2] == b"SECOND\n" and tail == b"", rest[:300]
+    else:
+        assert rest == b"", rest[:300]
+        assert "upstream prematurely closed" in s.error_log()
+    assert eof and t < 10, (t, buf[-120:])
+    assert len(_logged_503(s, "down")) == 1, s.access_log()
+
+
+def test_module_body_drains_under_limit_rate(stack, raw_backend):
+    """a response deny page (a body the module puts in place of the
+    upstream's) bigger than the first limit_rate allowance: nginx's
+    writer pushes the rest with flush calls, which the module's body
+    filter must pass on after its own body is out"""
+    page = "BLOCKED\n" * 16
+    be = raw_backend({"/dn": http_resp(body=b"ORIGINAL\n")})
+    blocks = xloc("/dn", f"limit_rate 64; sendfile off; "
+                         f"proxy_pass http://{be.addr};")
+    r = rules(res_rules=[{"match": {}, "verdict": {
+        "action": "deny", "status": 403, "body": page}}])
+    s = stack(agents_rules=[r], loc_blocks=blocks).start()
+    buf, eof, t = raw_exchange(s.listen_port, _get("/dn"), timeout=15)
+    resps, tail = split_responses(buf)
+    assert [x[0] for x in resps] == [403], (t, buf)
+    assert resps[0][2] == page.encode() and tail == b"", (t, buf)
+    assert eof and t < 10, t
 
 
 # ---- unbounded-content-type bypass + mid-body over-cap pass ----

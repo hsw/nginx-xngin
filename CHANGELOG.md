@@ -346,6 +346,30 @@
   nothing ran it until the client sent more: the connection (or h2
   stream) stayed open and the request went unlogged. It now closes at
   once
+- The `xngin_fail close` 503 that replaces a response still arriving
+  from the upstream (`xngin_res_oversize fail`, response agents down)
+  was cut off for a client that had not taken it in at once
+  (`limit_rate`, a slow reader): the connection was closed under it.
+  The upstream is now stopped and the 503 written in full, and the
+  keep-alive connection serves the next request, also when the
+  upstream closes short of its length before it is stopped. A 503
+  that answers a held response whose agent (or upstream) died
+  mid-download is written in full too, and the request then
+  completes instead of holding the connection open. A body the module
+  puts in place of the upstream's (a response deny page, `res-body`,
+  the fail-close 503) no longer swallows the flush calls nginx makes
+  to write out what the client has not yet taken: under `limit_rate`
+  or to a slow reader the rest of it was never sent. Neither does a
+  released response that ends at its headers (an agent status of 204
+  or 304), whose headers were left half-written and the next request
+  on the connection unanswered. When the 503 itself could not be
+  allocated, the fail-close path sent the held, uninspected upstream
+  bytes in its place; it now sends nothing and closes the connection,
+  at once also when a streamed replacement over `xngin_res_body_max`
+  ran into it (the close used to wait for the client's next event).
+  An empty streamed replacement whose end could not be allocated
+  released the held upstream response even under `xngin_fail close`;
+  it now gets the fail policy's answer
 - h2 fingerprint: the capture buffer (up to 8 KiB) and the header
   block buffer were freed only on the window-exceeded path; after a
   fingerprint completed they stayed allocated for the life of the
