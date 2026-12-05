@@ -558,9 +558,6 @@ def test_res_range_fail_close_206_gets_503(stack, raw_backend):
     _no_alerts(s)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="needs the fail-close drain fix "
-                          "(pr/failclose-drain)")
 def test_res_range_fail_close_503_complete_under_limit_rate(stack,
                                                             raw_backend):
     """the fail-close 503 still queued for a rate-limited client when
@@ -579,8 +576,13 @@ def test_res_range_fail_close_503_complete_under_limit_rate(stack,
                 timeout=15)
     took = time.time() - t0
     assert wire.startswith(b"HTTP/1.1 503 "), wire[:300]
-    assert wire.endswith(b"503 Service Unavailable\n\r\n0\r\n\r\n"), \
-        (took, wire)
+    head, _, body = wire.partition(b"\r\n\r\n")
+    hl = head.lower()
+    # framed by its own length, whole, and nothing of the window after it
+    assert b"\r\ncontent-length: 24\r\n" in hl, (took, wire)
+    assert b"transfer-encoding" not in hl, (took, wire)
+    assert b"content-range" not in hl, (took, wire)
+    assert body == b"503 Service Unavailable\n", (took, wire)
     assert took < 6, took
     assert _errs(s, 1) == ["range"]
     _no_alerts(s)

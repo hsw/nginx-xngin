@@ -14,7 +14,6 @@ ngx_http_xngin_repl_body(ngx_http_xngin_conn_t *c,
     ngx_buf_t                 *nb;
     u_char                    *data;
     size_t                     cap;
-    ngx_int_t                  rc;
 
     lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
     cap = ctx->is_resp ? lcf->res_body_max : lcf->body_max;
@@ -27,12 +26,7 @@ ngx_http_xngin_repl_body(ngx_http_xngin_conn_t *c,
         ngx_str_set(&ctx->error, "repl-too-big");
         if (ctx->is_resp) {
             /* agent-event context: release + finalize like a verdict */
-            rc = ngx_http_xngin_resp_fail(ctx, "repl");
-            if (rc == NGX_ERROR || rc >= NGX_HTTP_SPECIAL_RESPONSE) {
-                ngx_http_finalize_request(r, rc);
-                return NGX_OK;
-            }
-            ngx_http_xngin_resp_finish(ctx->parent);
+            ngx_http_xngin_resp_fail_finish(ctx, "repl");
         } else {
             ngx_http_xngin_fail(ctx, "repl");
         }
@@ -52,12 +46,7 @@ ngx_http_xngin_repl_body(ngx_http_xngin_conn_t *c,
             ctx->repl_wait = 0;
             ngx_str_set(&ctx->error, "repl-alloc");
             if (ctx->is_resp) {
-                rc = ngx_http_xngin_resp_fail(ctx, "repl");
-                if (rc == NGX_ERROR || rc >= NGX_HTTP_SPECIAL_RESPONSE) {
-                    ngx_http_finalize_request(r, rc);
-                    return NGX_OK;
-                }
-                ngx_http_xngin_resp_finish(ctx->parent);
+                ngx_http_xngin_resp_fail_finish(ctx, "repl");
             } else {
                 ngx_http_xngin_fail(ctx, "repl");
             }
