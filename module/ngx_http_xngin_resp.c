@@ -2005,6 +2005,37 @@ ngx_http_xngin_resp_stream_send(ngx_http_xngin_ctx_t *rctx,
 }
 
 
+/*
+ * the body comes from a proxy_cache file (HIT, STALE, UPDATING,
+ * REVALIDATED), not from an upstream connection.  A HIT is served
+ * before the upstream module registers u->cleanup, and a revalidated or
+ * stale-on-error answer may still be read from the file after the
+ * upstream was finalized, so u->cleanup says nothing about the body.
+ * r->cached alone may be left over from a cached response that was
+ * redirected internally to an uncached location; that location's fresh
+ * upstream has no such cache status.
+ */
+static ngx_uint_t
+ngx_http_xngin_resp_from_cache(ngx_http_request_t *r)
+{
+#if (NGX_HTTP_CACHE)
+    if (r->upstream == NULL || !r->cached) {
+        return 0;
+    }
+
+    switch (r->upstream->cache_status) {
+    case NGX_HTTP_CACHE_HIT:
+    case NGX_HTTP_CACHE_STALE:
+    case NGX_HTTP_CACHE_UPDATING:
+    case NGX_HTTP_CACHE_REVALIDATED:
+        return 1;
+    }
+#endif
+
+    return 0;
+}
+
+
 static ngx_int_t
 ngx_http_xngin_resp_collect(ngx_http_request_t *r,
     ngx_http_xngin_ctx_t *ctx, ngx_chain_t *in)
@@ -2027,7 +2058,7 @@ ngx_http_xngin_resp_collect(ngx_http_request_t *r,
     rctx = ctx->resp_ctx;
 
     if (r->upstream != NULL && r->upstream->cleanup == NULL
-        && !ctx->resp_body_done)
+        && !ctx->resp_body_done && !ngx_http_xngin_resp_from_cache(r))
     {
         /*
          * upstream already finalized (u->cleanup NULLed at the top of
@@ -2076,7 +2107,14 @@ ngx_http_xngin_resp_collect(ngx_http_request_t *r,
             }
 
             /* pass the marker through so the emitted release (or any
-               postponed bytes) actually reaches the socket */
+               postponed bytes) actually reaches the socket.  After a
+               fail-close answer (res_body_set) the 503 already carried
+               last_buf: body bytes in "in" must not follow it — consume
+               them and flush with an empty call instead */
+            if (ctx->res_body_set) {
+                ngx_http_xngin_chain_consume(in);
+                in = NULL;
+            }
             (void) ngx_http_xngin_next_body(r, in);
 
             /* upstream is gone — nothing will ever finalize this
