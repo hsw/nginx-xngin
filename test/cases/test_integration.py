@@ -2024,6 +2024,43 @@ def test_resolve_rediscovery(stack):
     assert st == 200, "agent never came up after DNS change"
 
 
+def test_resolve_uses_resolver_of_a_later_server(stack):
+    """a group referenced from a server{} without `resolver` and from a
+    later one with it re-resolves through the configured one: a server
+    with no resolver has none, even where the server (Angie) gives
+    every location one built from /etc/resolv.conf"""
+    dns = _DnsStub(lambda: "127.0.0.1")
+    port = stacklib.free_port()
+    s = stack(agents_rules=[ALLOW], tcp_agents=True,
+              server_hosts=["agent.test"], server_suffix=[" resolve"],
+              group_extra="resolve_interval 5s;",
+              server_blocks=(
+                  f"server {{ listen 127.0.0.1:{port}; "
+                  f"resolver 127.0.0.1:{dns.port} valid=1s; "
+                  "location / { xngin_enable on; xngin_group waf; "
+                  "proxy_pass http://backend; } }\n")).start()
+    assert "no resolver is configured" not in s.error_log()
+    for _ in range(40):
+        st, _, _ = s.request("/")
+        if st == 200:
+            break
+        time.sleep(0.25)
+    assert st == 200, "agent never came up through the server's resolver"
+    assert dns.queries >= 1
+
+
+def test_resolve_without_resolver_warns(stack):
+    """no `resolver` anywhere: the group keeps its config-time addresses
+    and says so, on servers whose locations get an implicit resolver
+    from /etc/resolv.conf (Angie) too"""
+    s = stack(agents_rules=[ALLOW], tcp_agents=True,
+              server_hosts=["localhost"], server_suffix=[" resolve"],
+              group_extra="resolve_interval 5s;")
+    s.start()
+    assert 'group "waf" has resolve servers but no resolver is ' \
+        'configured' in s.error_log()
+
+
 def test_reresolve_of_connecting_conn_still_holds(stack):
     """A conn to an address DNS drops (connected, no AGENT_HELLO yet) is
     closed by the re-resolve: that is not a failed attempt, so its

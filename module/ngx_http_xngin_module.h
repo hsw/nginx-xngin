@@ -14,10 +14,18 @@
 #define XNGIN_NGX_API  nginx_version
 #endif
 
-/* a resolver with servers: nginx keeps them in an array, Angie in a
-   linked list */
+/* a resolver with configured servers: nginx keeps them in an array,
+   Angie in a linked list.  Angie gives a location without `resolver`
+   one that reads /etc/resolv.conf: its only configured server is the
+   127.0.0.1:53 fallback, which is then both the head and
+   last_conf_connection.  That one does not count, as nginx's empty
+   implicit resolver does not; neither does a bare `resolver conf;`,
+   which has the same shape */
 #if (defined angie_version)
-#define ngx_http_xngin_resolver_set(rs)  ((rs) && (rs)->connections != NULL)
+#define ngx_http_xngin_resolver_set(rs)                                      \
+    ((rs) && (rs)->connections != NULL                                       \
+     && ((rs)->resolv_conf.len == 0                                          \
+         || (rs)->connections != (rs)->last_conf_connection))
 #else
 #define ngx_http_xngin_resolver_set(rs)  ((rs) && (rs)->connections.nelts)
 #endif
