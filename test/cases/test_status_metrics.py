@@ -343,13 +343,14 @@ def test_rename_reloads_reuse_room(stack):
 
 
 def test_rapid_reloads_under_room_pressure(stack):
-    """renaming reloads back to back, each sent as soon as the previous
-    one's workers exist (they may not have claimed their gauge slots
-    yet), and now and then a worker killed right before a reload (the
-    master respawns it with the config the reload replaces): the zone
-    keeps running out of room and freeing nodes, and never frees one
-    a live or starting worker uses. Best effort: the window is the
-    time a new worker takes to start"""
+    """smoke test: renaming reloads back to back, each sent as soon as
+    the previous one's workers exist, and now and then the newest
+    workers killed right before a reload (the master respawns them with
+    the config the reload replaces): the zone keeps running out of room
+    and freeing nodes, and the instance stays sound. It rarely reaches
+    the window where a starting worker has not claimed its slots yet
+    (the master waits for new workers before it handles the next
+    reload), so it does not prove that window safe"""
     s = stack(agents_rules=[ALLOW], workers=2,
               extra_groups={"g000": [_dead_sock(), _dead_sock()]},
               loc_blocks=("location /tap/ { xngin_group waf; "
@@ -369,13 +370,14 @@ def test_rapid_reloads_under_room_pressure(stack):
         old = s.worker_pids()
         gens |= old
         if i % 6 == 0:
-            # one of the newest workers (older ones may be gone)
-            victim = min(cur)
-            try:
-                os.kill(victim, signal.SIGKILL)
-                killed.add(victim)
-            except ProcessLookupError:
-                pass
+            # every newest worker: the respawned ones are then the only
+            # users of the running config's nodes, maybe not claimed yet
+            for victim in cur:
+                try:
+                    os.kill(victim, signal.SIGKILL)
+                    killed.add(victim)
+                except ProcessLookupError:
+                    pass
         with open(s.conf, "w") as f:
             f.write(conf.replace("xngin_agent_group g000 ",
                                  f"xngin_agent_group g{i:03d} "))
@@ -790,7 +792,7 @@ def test_gauges_killed_worker(stack):
     assert _per_conn_sum(docs) == (4 * K, 0, 0, 0)
 
 
-STALL_MS = 8000
+STALL_MS = 12000
 
 
 def test_gauges_queued_bytes(stack):
@@ -835,6 +837,7 @@ def test_gauges_queued_bytes(stack):
         assert _per_conn_sum(docs)[3] == queued.pop() > 0
 
         _, text, doc = _metrics_and_json(s)
+        assert _gauges(doc)[3] > 0, "the stall ended too early"
         assert _prom_samples(_prom_parse(text)) == _prom_expect(doc), text
         # ready, down, streams and queued apart: no agent family can be
         # printed from another's field unnoticed
@@ -1150,7 +1153,7 @@ def _assert_tells_apart(rows, keys):
             assert any(r[a] != r[b] for r in rows), (a, b, rows)
 
 
-SLOW_HELLO = 5
+SLOW_HELLO = 7
 
 
 def test_prometheus_matches_json(stack, tmp_path):
