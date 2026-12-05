@@ -318,8 +318,13 @@ class Stack:
                  group_extra="", extra_groups=None,
                  loc_group="xngin_group waf;", server_blocks=None,
                  module_so=None, backend_delay=0, agent_ready=True,
-                 keepalive=1, worker_connections=512, agent_san=None):
+                 keepalive=1, worker_connections=512, agent_san=None,
+                 nginx_env=None):
         self.module_so = MODULE_SO if module_so is None else module_so
+        # nginx_env: extra environment for the nginx master (an
+        # LD_PRELOAD shim, sanitizer options); workers are forked from
+        # it, so what it loads at start stays loaded in them
+        self.nginx_env = nginx_env
         if sub:
             root = os.path.join(root, sub)
         self.root = root
@@ -481,9 +486,13 @@ class Stack:
         for a in self.agents:
             a.start(self.root)
         for _ in range(3):
+            env = None
+            if self.nginx_env:
+                env = dict(os.environ, **self.nginx_env)
             self.procs.append(subprocess.Popen(
                 [NGINX_BIN, "-c", self.conf, "-p", self.root],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                env=env))
             try:
                 self.wait_nginx()
                 break

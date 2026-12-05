@@ -38,6 +38,7 @@ static ngx_int_t ngx_http_xngin_early_hints_filter(ngx_http_request_t *r);
 static void    ngx_http_xngin_resp_terminate(ngx_http_xngin_ctx_t *ctx);
 static void    ngx_http_xngin_resp_timeout(ngx_event_t *ev);
 static void    ngx_http_xngin_resp_finalize_ev(ngx_event_t *ev);
+static void    ngx_http_xngin_resp_aio_wait(ngx_http_request_t *r);
 static ngx_int_t ngx_http_xngin_resp_dispatch(ngx_http_xngin_ctx_t *rctx);
 ngx_int_t      ngx_http_xngin_resp_fail(ngx_http_xngin_ctx_t *rctx,
                    const char *err);
@@ -1046,8 +1047,25 @@ ngx_http_xngin_resp_finish(ngx_http_xngin_ctx_t *ctx)
 
         if (!ctx->resp_counted) {
             r->main->count++;
+            ctx->resp_counted = 1;
         }
         (*r->upstream->cleanup)(r);
+
+        if (r->aio) {
+            /* the stopped upstream's cache temp file write is still
+               running in a thread (aio_write): its task lives in the
+               request pool, and nothing else holds the request for it
+               — stock nginx never ends the upstream while it writes,
+               only terminate does, and that one waits.  Finalizing now
+               frees the pool under the thread (keep-alive), or drops
+               the count to 0 while blocked and no one closes the
+               request after.  Keep the hold ref and finalize from the
+               write's completion handler, which calls
+               r->write_event_handler: upstream's own would re-enter
+               the stopped event pipe */
+            r->write_event_handler = ngx_http_xngin_resp_aio_wait;
+            return;
+        }
 
         ngx_http_xngin_resp_finalize(ctx, NGX_OK);
         return;
@@ -1079,6 +1097,29 @@ ngx_http_xngin_resp_finish(ngx_http_xngin_ctx_t *ctx)
                 ngx_http_xngin_resp_finalize(ctx, NGX_OK);
             }
         }
+        return;
+    }
+
+    ngx_http_xngin_resp_finalize(ctx, NGX_OK);
+}
+
+
+/* r->write_event_handler while resp_finish waits for the stopped
+   upstream's aio write: the write's completion handler calls it, and
+   so may a client write event before then */
+static void
+ngx_http_xngin_resp_aio_wait(ngx_http_request_t *r)
+{
+    ngx_http_xngin_ctx_t  *ctx;
+
+    if (r->aio) {
+        return;
+    }
+
+    ctx = ngx_http_get_module_ctx(r, ngx_http_xngin_module);
+    if (ctx == NULL || !ctx->resp_counted) {
+        /* not expected: no hold ref to finalize with */
+        ngx_http_finalize_request(r, NGX_ERROR);
         return;
     }
 

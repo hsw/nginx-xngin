@@ -528,6 +528,12 @@
   slow client loses what was still queued) and the connection closes.
   With `proxy_cache`, such an early 204 or 304 allow no longer stores
   the upstream's body, which it now stops
+- `xngin_response on` with `aio threads` and `aio_write on`: when the
+  module stopped the upstream for its own answer while the cache temp
+  file write was still running in a thread, it ended the request under
+  that write: the request's memory was freed while the thread still
+  used it (keep-alive), or the connection was never closed. The request
+  now ends once the write completes
 - `xngin_response on`: an early allow verdict without `res-body` that
   came before the first body byte reached the hold (`aio_write on`
   delays it by the cache temp file write) was taken for a failed

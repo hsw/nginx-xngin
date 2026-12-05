@@ -42,6 +42,7 @@ a response was stored (HIT) or not (MISS).
 import functools
 import hashlib
 import os
+import shutil
 import socket
 import ssl
 import subprocess
@@ -189,13 +190,13 @@ def cached(stack, tmp_path):
            -> /t/e?k=e
     every cached location takes proxy_cache_bypass $arg_b.
     srv_more / main_more / group_more go to the server / http / group
-    level; rules replaces the agent's rules"""
+    level; rules replaces the agent's rules; nginx_env goes to Stack"""
     made = []
     www = tmp_path / "www"
     www.mkdir()
 
     def make(proto, routes, srv_more="", main_more="", group_more="",
-             rules=None):
+             rules=None, nginx_env=None):
         be = Backend({"/u/z": SENTINEL, **routes})
         made.append(be)
         port = be.port
@@ -277,7 +278,7 @@ def cached(stack, tmp_path):
             srv += "ssl_conf_command Options KTLS;"
         s = stack(agents_rules=[rules or RULES], ssl=tls, srv_extra=srv,
                   main_extra=main, group_extra=group_more,
-                  loc_blocks=locs).start()
+                  loc_blocks=locs, nginx_env=nginx_env).start()
         s.www = www
         return be, s
 
@@ -1212,6 +1213,164 @@ def test_hold_early_verdict_not_stored(cached, proto, verdict):
 
     assert _observed(s, proto, verdict, body) == "MISS"
     assert len(_fetches(be)) == 2, be.hits
+    _no_alerts(s)
+
+
+# an LD_PRELOAD shim, built per test from this source: every positioned
+# file write (pwrite, pwritev) of a thread other than the main one sleeps
+# SLOW_WRITE_MS first.  With aio threads and aio_write on, the upstream
+# writes its cache temp file in a thread-pool thread, so that write is
+# reliably still in flight when the verdict lands; the worker's own
+# writes (logs, cache headers) are not delayed.  The delay is read in
+# the master at load time: nginx clears the environment of its workers,
+# which fork from it and keep the shim loaded
+SLOW_WRITE_C = r"""
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdlib.h>
+#include <sys/syscall.h>
+#include <sys/types.h>
+#include <sys/uio.h>
+#include <unistd.h>
+
+static useconds_t  delay_us;     /* 0: the shim does nothing */
+
+__attribute__((constructor)) static void
+init(void)
+{
+    const char *v = getenv("SLOW_WRITE_MS");
+
+    delay_us = v ? (useconds_t) atoi(v) * 1000 : 0;
+}
+
+static void
+slow(void)
+{
+    if (delay_us && syscall(SYS_gettid) != getpid()) {
+        usleep(delay_us);
+    }
+}
+
+/* name() sleeps, then calls the libc function of that name */
+#define WRAP(name, args, call)                                       \
+    ssize_t name args                                                \
+    {                                                                \
+        static ssize_t (*real) args;                                 \
+        if (real == NULL) {                                          \
+            real = (ssize_t (*) args) dlsym(RTLD_NEXT, #name);       \
+        }                                                            \
+        slow();                                                      \
+        return real call;                                            \
+    }
+
+WRAP(pwrite, (int fd, const void *b, size_t n, off_t o), (fd, b, n, o))
+WRAP(pwrite64, (int fd, const void *b, size_t n, off_t o), (fd, b, n, o))
+WRAP(pwritev, (int fd, const struct iovec *v, int n, off_t o),
+     (fd, v, n, o))
+WRAP(pwritev64, (int fd, const struct iovec *v, int n, off_t o),
+     (fd, v, n, o))
+"""
+SLOW_WRITE_MS = 500
+
+
+def _slow_write_env(tmp_path):
+    """nginx_env that loads the slow-write shim; skips without a C
+    compiler"""
+    cc = shutil.which("cc") or shutil.which("gcc")
+    if cc is None:
+        pytest.skip("no C compiler for the slow-write shim")
+    src, so = tmp_path / "slow_write.c", tmp_path / "slow_write.so"
+    src.write_text(SLOW_WRITE_C)
+    try:
+        out = subprocess.run([cc, "-shared", "-fPIC", "-o", str(so),
+                              str(src), "-ldl"], capture_output=True,
+                             text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        pytest.skip(f"slow-write shim not built: {e}")
+    if out.returncode != 0:
+        pytest.skip("slow-write shim not built: " + out.stderr[-300:])
+    asan = os.environ.get("ASAN_OPTIONS", "")
+    # a sanitizer build wants its runtime first in the library list
+    return {"LD_PRELOAD": str(so), "SLOW_WRITE_MS": str(SLOW_WRITE_MS),
+            "ASAN_OPTIONS": (asan + ":" if asan else "")
+            + "verify_asan_link_order=0"}
+
+
+def _h1_keepalive_get(port, path, on_done, timeout=10):
+    """path on a keep-alive connection with a pipelined probe request
+    behind it: (status, headers, body, the probe's status, seconds to
+    close)"""
+    t0 = time.time()
+    c = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+    c.sendall(f"GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n"
+              "GET /__xngin_probe__ HTTP/1.1\r\nHost: localhost\r\n"
+              "Connection: close\r\n\r\n".encode())
+    buf, msg, err = b"", None, None
+    try:
+        while True:
+            d = c.recv(1 << 18)
+            if not d:
+                break
+            buf += d
+            if msg is None:
+                msg = _h1_frame(buf)
+                if msg is not None:
+                    on_done()
+    except (socket.timeout, OSError) as e:
+        err = e
+    finally:
+        c.close()
+    msg = msg or _h1_frame(buf)
+    assert msg is not None, (err, buf[:300])
+    assert err is None, (err, msg[:2])
+    status, hdrs, body, end = msg
+    probe = _h1_frame(buf[end:])
+    assert probe is not None, buf[end:end + 300]
+    return status, hdrs, body, probe[0], time.time() - t0
+
+
+@pytest.mark.parametrize("verdict", list(EARLY))
+@pytest.mark.parametrize("proto", ["h1", "h1ka", "h2tls"])
+def test_hold_stop_with_cache_write_in_flight(cached, tmp_path, proto,
+                                              verdict):
+    """aio threads with aio_write on: the cache temp file is written in a
+    thread pool, and the write of the first body bytes is still in
+    flight when an early verdict lands and the module stops the
+    upstream for its own answer.  The thread task belongs to the
+    request: the request must outlive it and still end once it
+    completes (h1 close: the connection closes; h1ka: the keep-alive
+    connection serves the pipelined probe; h2: the stream ends).  Not
+    stored"""
+    if not _has_threads():
+        pytest.skip("nginx built without threads")
+    body = _body_of(SIZES["1m"])
+    gate = threading.Event()
+    be, s = cached("h1" if proto == "h1ka" else proto,
+                   {f"/h/{verdict}": _gated(body, gate),
+                    f"/o/{verdict}": _reply(body)},
+                   srv_more="aio threads; aio_write on; ",
+                   nginx_env=_slow_write_env(tmp_path))
+    want, out = EARLY[verdict]
+    path = f"/h/{verdict}?k={verdict}"
+    try:
+        if proto == "h1ka":
+            st, hd, got, probe, el = _h1_keepalive_get(s.listen_port, path,
+                                                       gate.set)
+            assert probe == 204, probe
+        else:
+            st, hd, got, tail, el = _get(s, proto, path, gate.set)
+            assert tail == b""
+        assert st == want, (st, hd)
+        assert b"0123456789" not in got
+        if out is not None:
+            assert got == out, got[:200]
+        assert el < 5, el
+    finally:
+        gate.set()
+    _wait_done(be, path, 2, must=False)
+
+    assert _observed(s, "h1" if proto == "h1ka" else proto, verdict,
+                     body) == "MISS"
     _no_alerts(s)
 
 
