@@ -37,7 +37,8 @@
   `off`): with `proxy_cache` (and the other `*_cache` directives), an
   async tap copies a response when it is fetched and skips a body
   served from the cache (HIT, STALE, UPDATING, REVALIDATED); `on` taps
-  those too. Hold inspects every hit regardless. Responses stored
+  those too. Hold inspects every hit it would inspect when fetched,
+  whatever the directive says. Responses stored
   without a complete inspection (a tap that did not finish, a `Range`
   window, a background cache update, a `HEAD` converted to `GET`, a
   `304` answered while the `200` is stored, other locations on the same

@@ -380,9 +380,11 @@ template. Whether subrequests are inspected at the *request* (access)
 phase is governed by `xngin_internal` (default on).
 
 With a response cache (`proxy_cache` and the like) a response is
-inspected when it is fetched. Hold inspects every cached body it
-serves again; a tap skips one (HIT, STALE, UPDATING, REVALIDATED)
-unless `xngin_response_cached on`. Cache fills whose body never passes
+inspected when it is fetched. Hold inspects again every cached body it
+serves and would inspect when fetched (not one over the cap under
+`xngin_res_oversize pass` or outside `xngin_response_types`); a tap
+skips one (HIT, STALE, UPDATING, REVALIDATED) unless
+`xngin_response_cached on`. Cache fills whose body never passes
 nginx's output filters are not inspected at all: the background cache
 update subrequest, a HEAD nginx converts to GET, and a conditional
 request answered 304 while the upstream 200 is stored. Hold keeps a

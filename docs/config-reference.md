@@ -53,7 +53,7 @@ xngin_ban_zone bans:1m;         # shm zone for CONTROL-pushed bans;
 | `xngin_response off\|on\|async` | off | send the response to the agent as a second `http-response` stream (status + headers + body). `on` (hold): hold the response until the agent's verdict, which may rewrite or deny it; needs `xngin_enable on` and `xngin_group`. `async` (tap): copy the first `xngin_res_body_max` body bytes to the agent while the response goes to the client unchanged; no verdict is awaited (see *Async response tap*). BODY frames carry the body undecoded, before nginx's own later output filters (`gzip`, `gunzip`, `sub_filter`, SSI, …) — agents decode `Content-Encoding` themselves and own the undecodable/over-decoded-size policy (SPEC §4.5). Requires the agent to negotiate `CAP_RESP` (a tap also `CAP_ASYNC`, and `CAP_BODY` for a body) — otherwise the response passes through (taps count `tap_dropped`). Main-request responses only: subrequest output (SSI includes, addition-module bodies, `mirror` subrequests) is not inspected — the agent sees the pre-SSI template. `nginx -t` warns in a location where it has no effect (no group; `on` without `xngin_enable on` or without `xngin_group`) |
 | `xngin_response_types mime …` | `*` | Content-Types sent to the agent in both modes (http, server, location). `*` (default) = every response, also one without Content-Type; a list never matches a response without Content-Type. A response of another type is neither held nor tapped |
 | `xngin_tap_timeout <time>` | 10s | `xngin_response async`: a tap still open this long after its NOTIFY ends `LAST\|TRUNCATED` with the bytes already sent, freeing its stream; the client response is not affected. 1ms–10m (server, location) |
-| `xngin_response_cached on\|off` | off | `xngin_response async` with `proxy_cache` (and the other `*_cache` directives): `off` skips a body served from the cache file (`HIT`, `STALE`, `UPDATING`, `REVALIDATED`), which was tapped when it was fetched; `on` taps it like a fetched one. A skipped hit moves no counter. Hold ignores it and inspects every hit (see *Responses and `proxy_cache`*) (http, server, location) |
+| `xngin_response_cached on\|off` | off | `xngin_response async` with `proxy_cache` (and the other `*_cache` directives): `off` skips a body served from the cache file (`HIT`, `STALE`, `UPDATING`, `REVALIDATED`), which was tapped when it was fetched; `on` taps it like a fetched one. A skipped hit moves no counter. Hold ignores it and inspects every hit it would inspect when fetched (see *Responses and `proxy_cache`*) (http, server, location) |
 | `xngin_res_body_max 64k` | 64k | response body capture cap for `http-response`, applied to WIRE bytes (before any `Content-Encoding` decode — the decoded-size bound is the agent's job). Hold: larger bodies follow `xngin_res_oversize` (never truncated). Async: the bytes copied per response; a longer body ends the copy with `LAST\|TRUNCATED` |
 | `xngin_res_oversize pass\|fail` | pass | hold mode: policy for responses over `xngin_res_body_max` — declared Content-Length and undeclared-length bodies growing past the cap mid-download. `pass`: release uninspected. `fail`: run the `xngin_fail` policy (503 under `fail close`, pass-through under `fail open`) |
 | `xngin_var <name> <complex>` | — | repeatable; evaluates an nginx variable/expression per request and ships it as `vars` in both NOTIFYs (e.g. `xngin_var tenant $ssl_client_s_dn;`). In a location without a request step, an async tap evaluates them when the response header is sent and does not keep the values for the rest of the request, except `$request_id`; a third-party variable that generates a new value on each evaluation can differ between the tap and the log |
@@ -227,12 +227,15 @@ below.
   `xngin_response_cached on`, which taps it like a fetched one.
 - `xngin_response on` holds a cached body like any other response,
   whatever `xngin_response_cached` says: every hit through a held
-  location is inspected again and gets a fresh verdict, which may
-  differ from the one at fetch time when the request or the agent's
-  policy differs. nginx stores the upstream body once it has read all of
-  it. A response the module passes uninspected or answers in place of
-  before that point is not stored: a body over `xngin_res_body_max`
-  under `xngin_res_oversize pass` (declared, or found mid-body), the
+  location that hold inspects is inspected again and gets a fresh
+  verdict, which may differ from the one at fetch time when the request
+  or the agent's policy differs. A hit hold does not inspect at all
+  (over the cap under `xngin_res_oversize pass`, a type outside
+  `xngin_response_types`) gets no verdict. nginx stores the upstream
+  body once it has read all of it. A response the module passes
+  uninspected or answers in place of before that point is not stored:
+  a body over `xngin_res_body_max` under `xngin_res_oversize pass`
+  (declared, or found mid-body, whether an agent is up or not), the
   `xngin_fail` policy at header time (either fail mode: no agent can
   serve, the NOTIFY cannot be sent, or a declared length over the cap
   under `xngin_res_oversize fail`), a deny, redirect or replacement
