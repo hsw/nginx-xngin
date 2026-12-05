@@ -442,13 +442,24 @@ ngx_http_xngin_control_drop(ngx_http_xngin_conn_t *c, const char *why)
 
     n = ngx_http_xngin_stat_inc(&g->stats->control_dropped);
 
-    if (g->control_log != ngx_time()) {
-        g->control_log = ngx_time();
-        ngx_log_error(NGX_LOG_WARN, ngx_cycle->log, 0,
-                      "xngin: CONTROL op from %V %s; CONTROL ops "
-                      "dropped in group \"%V\": %uA", &c->agent->url_text,
-                      why, &g->name, n);
+    if (g->control_log == ngx_time()) {
+        return;
     }
+
+    g->control_log = ngx_time();
+
+    if (!ngx_http_xngin_stats_reported(g)) {
+        /* no zone node: n is a count shared with other such groups */
+        ngx_log_error(NGX_LOG_WARN, ngx_cycle->log, 0,
+                      "xngin: CONTROL op from %V %s (group \"%V\")",
+                      &c->agent->url_text, why, &g->name);
+        return;
+    }
+
+    ngx_log_error(NGX_LOG_WARN, ngx_cycle->log, 0,
+                  "xngin: CONTROL op from %V %s; CONTROL ops "
+                  "dropped in group \"%V\": %uA", &c->agent->url_text,
+                  why, &g->name, n);
 }
 
 

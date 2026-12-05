@@ -21,12 +21,12 @@
  * One node per group name, allocated from the zone's slab pool.  A
  * reload that keeps the zone size gets the same segment back: a group
  * keeps its node by name, so old workers still draining and the new
- * ones bump the same counters, and nothing that old workers can still
- * reach moves.  A new name gets a new node (a rename resets that group
- * only); nodes of names no longer configured stay until the zone needs
- * their room.  A size change (groups added or removed) gives a new
- * segment: the counters are copied from the old one by name, and what
- * old workers count after that is lost.  A restart starts from zero.
+ * ones bump the same counters.  A new name gets a new node (a rename
+ * resets that group only); nodes of names no longer configured stay
+ * until the zone needs their room.  A size change (see
+ * ngx_http_xngin_stats_zone_add) gives a new segment: the counters are
+ * copied from the old one by name, and what old workers count after
+ * that is lost.  A restart starts from zero.
  *
  * Agents get a node each too, keyed by group name, place in the group
  * and address: NGX_MAX_PROCESSES gauge slots, one per worker process
@@ -34,17 +34,27 @@
  * slots in a node the new config shares, so the gauges count their
  * conns until they exit.
  *
- * A node is freed for room only when neither the new config nor the
- * running one (the config a reload replaces: its workers may not have
- * claimed their slots yet, and a respawned worker gets it) uses it, and
- * no live process holds a slot in it: a slot is written with plain
- * stores, and the slots of live workers are what keeps a group node
- * from being freed while they still count into it.  So a worker that
- * got no slot in any agent of a group does not count into the group's
- * node either (ngx_http_xngin_gauges_claim).  A process is told apart
- * by its pid only: a slot left by a crashed worker whose pid a new
- * worker got again is taken over by that worker, and until then it
- * counts as live.
+ * Room is taken back only from a node that neither the new config nor
+ * the running one (the config a reload replaces: a respawned worker
+ * gets it) uses, and in which no live process holds a slot: the slots
+ * of live workers keep a group node too, so a worker that got no slot
+ * in any agent of a group does not count into the group's node
+ * (ngx_http_xngin_gauges_claim).  A process is told apart by its pid
+ * only: a slot left by a crashed worker whose pid a new worker got
+ * again is taken over by that worker, and until then it counts as live.
+ *
+ * The master cannot see every pointer into a node: a worker of an
+ * older generation may not have claimed its slots yet, and one that
+ * found no free slot keeps none.  So a node is never given back to the
+ * slab pool: it goes on a free list of its kind and is reused only as
+ * a node of that kind, with the counters (and the slots) at the same
+ * offsets.  Workers and status readers write only those: a group's
+ * counters (st), an agent's slots (pid, ready, down, streams, queued);
+ * never a queue link, a name, a length or slab metadata.  A writer that
+ * missed the reuse can at worst count into the wrong group or agent
+ * until it exits; the reuse resets a group node's counters, and an
+ * agent node is reused only while no live process holds one of its
+ * slots.
  *
  * A reload never fails for room.  When old workers still hold the nodes
  * a reload would need the room of (renames or reorders while they drain
@@ -60,7 +70,8 @@ typedef struct {
                                              aligned to its size, so
                                              the counters stay on
                                              their own cache lines */
-    ngx_queue_t                   queue;
+    ngx_queue_t                   queue;  /* in nodes or free_nodes */
+    size_t                        room;   /* bytes allocated */
     size_t                        len;
     u_char                        name[1];
 } ngx_http_xngin_stats_node_t;
@@ -68,7 +79,8 @@ typedef struct {
 typedef struct {
     ngx_http_xngin_gauge_t        slot[NGX_MAX_PROCESSES]; /* first:
                                              page aligned */
-    ngx_queue_t                   queue;
+    ngx_queue_t                   queue;  /* in agents or free_agents */
+    size_t                        room;   /* bytes allocated */
     ngx_uint_t                    index;  /* the agent's place in its
                                              group */
     size_t                        glen;   /* group name length */
@@ -79,12 +91,22 @@ typedef struct {
 typedef struct {
     ngx_queue_t                   nodes;  /* ngx_http_xngin_stats_node_t */
     ngx_queue_t                   agents; /* ngx_http_xngin_agent_node_t */
+    ngx_queue_t                   free_nodes;  /* dropped, for reuse */
+    ngx_queue_t                   free_agents;
 } ngx_http_xngin_stats_sh_t;
 
 
 /* the counters of a group without a zone node: counted, never
    reported */
 static ngx_http_xngin_group_stats_t  ngx_http_xngin_stats_void;
+
+
+/* the group counts into the zone (its counters are reported) */
+ngx_uint_t
+ngx_http_xngin_stats_reported(ngx_http_xngin_group_t *g)
+{
+    return g->stats != &ngx_http_xngin_stats_void;
+}
 
 
 /* a gauge slot being reset: the pid of the process resetting it, with
@@ -342,14 +364,11 @@ ngx_http_xngin_stats_conf_uses(ngx_http_xngin_main_conf_t *conf, void *p)
 }
 
 
-/* free the nodes neither this config, nor the running one (omcf), nor
-   a live process (old workers still draining) uses: what is still
-   written to must not be handed out again, a slab page could come back
-   as another node's header */
+/* move the nodes neither this config, nor the running one (omcf), nor
+   a live process (old workers still draining) uses to the free lists */
 static void
-ngx_http_xngin_stats_drop_unused(ngx_slab_pool_t *shpool,
-    ngx_http_xngin_stats_sh_t *sh, ngx_http_xngin_main_conf_t *mmcf,
-    ngx_http_xngin_main_conf_t *omcf)
+ngx_http_xngin_stats_drop_unused(ngx_http_xngin_stats_sh_t *sh,
+    ngx_http_xngin_main_conf_t *mmcf, ngx_http_xngin_main_conf_t *omcf)
 {
     ngx_queue_t                  *q, *next;
     ngx_http_xngin_stats_node_t  *node;
@@ -370,7 +389,7 @@ ngx_http_xngin_stats_drop_unused(ngx_slab_pool_t *shpool,
         }
 
         ngx_queue_remove(q);
-        ngx_slab_free(shpool, node);
+        ngx_queue_insert_tail(&sh->free_nodes, q);
     }
 
     for (q = ngx_queue_head(&sh->agents);
@@ -388,8 +407,91 @@ ngx_http_xngin_stats_drop_unused(ngx_slab_pool_t *shpool,
         }
 
         ngx_queue_remove(q);
-        ngx_slab_free(shpool, anode);
+        ngx_queue_insert_tail(&sh->free_agents, q);
     }
+}
+
+
+/* what the slab pool hands out for `size`: whole pages, or a
+   power-of-two chunk up to half a page.  A node asks for all of it, so
+   its room fits any name a new node of that room would hold */
+static size_t
+ngx_http_xngin_stats_room(size_t size)
+{
+    size_t  room;
+
+    if (size > ngx_pagesize / 2) {
+        return ngx_align(size, ngx_pagesize);
+    }
+
+    for (room = 8; room < size; room <<= 1) { /* void */ }
+
+    return room;
+}
+
+
+/* a group node with room for `size` bytes, counters zeroed: a free one
+   first, else from the pool */
+static ngx_http_xngin_stats_node_t *
+ngx_http_xngin_stats_node_new(ngx_slab_pool_t *shpool,
+    ngx_http_xngin_stats_sh_t *sh, size_t size)
+{
+    ngx_queue_t                  *q;
+    ngx_http_xngin_stats_node_t  *node;
+
+    for (q = ngx_queue_head(&sh->free_nodes);
+         q != ngx_queue_sentinel(&sh->free_nodes);
+         q = ngx_queue_next(q))
+    {
+        node = ngx_queue_data(q, ngx_http_xngin_stats_node_t, queue);
+        if (node->room >= size) {
+            ngx_queue_remove(q);
+            ngx_memzero(&node->st, sizeof(ngx_http_xngin_group_stats_t));
+            return node;
+        }
+    }
+
+    size = ngx_http_xngin_stats_room(size);
+
+    node = ngx_slab_calloc(shpool, size);
+    if (node) {
+        node->room = size;
+    }
+
+    return node;
+}
+
+
+/* an agent node with room for `size` bytes: a free one no live process
+   holds a slot in first (its slots are left as they are: a slot a
+   late worker claimed stays its own, those of dead pids are freed by
+   the next claim or read), else a new one, slots zeroed */
+static ngx_http_xngin_agent_node_t *
+ngx_http_xngin_agent_node_new(ngx_slab_pool_t *shpool,
+    ngx_http_xngin_stats_sh_t *sh, size_t size)
+{
+    ngx_queue_t                  *q;
+    ngx_http_xngin_agent_node_t  *anode;
+
+    for (q = ngx_queue_head(&sh->free_agents);
+         q != ngx_queue_sentinel(&sh->free_agents);
+         q = ngx_queue_next(q))
+    {
+        anode = ngx_queue_data(q, ngx_http_xngin_agent_node_t, queue);
+        if (anode->room >= size && !ngx_http_xngin_agent_node_live(anode)) {
+            ngx_queue_remove(q);
+            return anode;
+        }
+    }
+
+    size = ngx_http_xngin_stats_room(size);
+
+    anode = ngx_slab_calloc(shpool, size);
+    if (anode) {
+        anode->room = size;
+    }
+
+    return anode;
 }
 
 
@@ -428,13 +530,15 @@ ngx_http_xngin_stats_zone_init(ngx_shm_zone_t *zone, void *data)
 
         ngx_queue_init(&sh->nodes);
         ngx_queue_init(&sh->agents);
+        ngx_queue_init(&sh->free_nodes);
+        ngx_queue_init(&sh->free_agents);
         shpool->data = sh;
         shpool->log_nomem = 0;
     }
 
     g = mmcf->groups->elts;
 
-    /* names that already have a node first: a node freed below for
+    /* names that already have a node first: a node dropped below for
        room is never one this config uses */
     for (i = 0; i < mmcf->groups->nelts; i++) {
         node = ngx_http_xngin_stats_find(sh, &g[i].name);
@@ -459,10 +563,10 @@ ngx_http_xngin_stats_zone_init(ngx_shm_zone_t *zone, void *data)
 
             size = ngx_http_xngin_agent_node_size(&a[j]);
 
-            anode = ngx_slab_calloc(shpool, size);
+            anode = ngx_http_xngin_agent_node_new(shpool, sh, size);
             if (anode == NULL) {
-                ngx_http_xngin_stats_drop_unused(shpool, sh, mmcf, omcf);
-                anode = ngx_slab_calloc(shpool, size);
+                ngx_http_xngin_stats_drop_unused(sh, mmcf, omcf);
+                anode = ngx_http_xngin_agent_node_new(shpool, sh, size);
             }
 
             if (anode == NULL) {
@@ -511,10 +615,10 @@ ngx_http_xngin_stats_zone_init(ngx_shm_zone_t *zone, void *data)
 
         size = ngx_http_xngin_stats_node_size(&g[i].name);
 
-        node = ngx_slab_calloc(shpool, size);
+        node = ngx_http_xngin_stats_node_new(shpool, sh, size);
         if (node == NULL) {
-            ngx_http_xngin_stats_drop_unused(shpool, sh, mmcf, omcf);
-            node = ngx_slab_calloc(shpool, size);
+            ngx_http_xngin_stats_drop_unused(sh, mmcf, omcf);
+            node = ngx_http_xngin_stats_node_new(shpool, sh, size);
         }
 
         if (node == NULL) {
@@ -652,14 +756,18 @@ ngx_http_xngin_gauges_claim(ngx_http_xngin_main_conf_t *mmcf,
                               "of group \"%V\", its conns are left out "
                               "of the instance-wide gauges",
                               &a[j].url_text, &g[i].name);
+
+                /* no slot keeps the node from being reused for another
+                   agent: this worker neither reads nor writes it */
+                a[j].gauges = NULL;
                 continue;
             }
 
             claimed = 1;
         }
 
-        /* no slot keeps the group node from being freed for room while
-           this worker counts into it */
+        /* no slot keeps the group node from being reused for another
+           group while this worker counts into it */
         if (!claimed && g[i].stats != &ngx_http_xngin_stats_void) {
             ngx_log_error(NGX_LOG_WARN, cycle->log, 0,
                           "xngin: no gauge slot for any agent of group "
@@ -1069,7 +1177,8 @@ static ngx_http_xngin_prom_family_t  ngx_http_xngin_prom_groups[] = {
 
     { ngx_string("xngin_shed_total"),
       ngx_string("Async inspections not sent: no agent connection was "
-                 "ready with a free stream and send queue room."),
+                 "ready with a free stream and send queue room, or the "
+                 "NOTIFY could not be built or queued."),
       ngx_string("counter"), ngx_null_string, 1,
       { { ngx_null_string, XNAP_PROM_STAT(shed) } } },
 

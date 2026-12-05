@@ -29,7 +29,7 @@ xngin_ban_zone bans:1m;         # shm zone for CONTROL-pushed bans;
 
 | directive | default | notes |
 |---|---|---|
-| `xngin_agent_group name { … }` | — | named pool of agent servers (see §Agent group directives); shareable across vhosts |
+| `xngin_agent_group name { … }` | — | named pool of agent servers (see §Agent group directives); shareable across vhosts. The name must be valid UTF-8 |
 | `xngin_cache_zone name:size` | — | shm zone for the verdict cache; without it `cache-ttl` verdicts are not stored |
 | `xngin_ban_zone name:size` | — | shm zone for CONTROL-pushed bans (cross-worker); without it bans are per-worker |
 
@@ -242,11 +242,17 @@ under its name:
 
 - when the zone size stays the same nginx keeps the zone, and old
   workers still draining count into the same counters as the new ones.
-  The size follows the number of groups and agents, not their names: a
-  rename or a reorder keeps it;
-- with a group or agent added or removed the zone is made anew at its
-  new size: the counters are copied over by group name at the reload,
-  and what old workers count after that is lost;
+  The size is three times the memory pages of each group's and each
+  agent's entry; an entry holds the group name (and the agent's
+  address), so the size follows the number of groups and agents, and a
+  name or address long enough to need one more page (with 4 KiB pages:
+  a group name past about 2800 bytes, a group name and address past
+  about 4000 together) changes it too. A rename or a reorder within
+  those lengths keeps it;
+- with a group or agent added or removed, or a name crossing such a
+  length, the zone is made anew at its new size: the counters are
+  copied over by group name at the reload, and what old workers count
+  after that is lost;
 - a renamed group starts from zero, the others keep their counts. A
   name that returns after an earlier rename may resume its old counts,
   while the zone still holds them.
@@ -267,9 +273,10 @@ takes the slot over and starts it from zero).
 
 Each agent has `NGX_MAX_PROCESSES` (1024) slots, shared by the workers
 of every generation still running. A worker that finds none free logs
-a `warn` and its conns are left out of the gauges; one that gets no
-slot for any agent of a group also leaves its counts for that group
-out, and its own JSON shows the group as `"stats":false`.
+a `warn` and its conns are left out of the gauges; its own status
+shows that agent as `"stats":false` (no Prometheus series). One that
+gets no slot for any agent of a group also leaves its counts for that
+group out, and its own status shows the group so too.
 
 **No room.** The zone keeps room for the counters of names old workers
 may still use. A reload that needs more (many renames or reorders while
@@ -310,7 +317,7 @@ is not reported.
 
 | JSON key | Prometheus | counts |
 |---|---|---|
-| `shed` | `xngin_shed_total` | async request inspections not sent: no conn of the group was ready with a free stream and send-queue room (all down or connecting, stream tables full, or send queues at their mark) |
+| `shed` | `xngin_shed_total` | async request inspections not sent: no conn of the group was ready with a free stream and send-queue room (all down or connecting, stream tables full, or send queues at their mark), or the NOTIFY could not be built or queued (over the agent's max frame size, no memory) |
 | `held` | `xngin_held_total` | requests held while no conn of the group was ready yet |
 | `held_timeout` | `xngin_held_timeout_total` | held requests whose `xngin_timeout` ran out while held |
 | `tap_sent` | `xngin_tap_total{result="sent"}` | async response taps opened (NOTIFY queued); every truncated tap is one of them |
@@ -369,7 +376,7 @@ examples: `docs/examples.md` §12.
 
 | directive | default | notes |
 |---|---|---|
-| `server <addr>` | — | `unix:/path` or `host:port`; `weight=` (1–256), `max_streams=` (1–65536, overrides the group's), `backup`, `resolve` params. `backup` conns are only used when no primary agent is ready. `resolve` re-resolves the hostname on `resolve_interval` via the nginx `resolver` |
+| `server <addr>` | — | `unix:/path` or `host:port` (valid UTF-8); `weight=` (1–256), `max_streams=` (1–65536, overrides the group's), `backup`, `resolve` params. `backup` conns are only used when no primary agent is ready. `resolve` re-resolves the hostname on `resolve_interval` via the nginx `resolver` |
 | `balance hash <complex>` | — | sticky pick by a per-request key (e.g. `balance hash $binary_remote_addr;`): the key maps to an **agent**, then a live conn on it — `keepalive` conns of one agent share its bucket and a downed agent only remaps its own keys |
 | `resolve_interval <t>` | 30s | re-resolution period for `resolve` servers |
 | `keepalive n` | 2 | conns per worker per weight unit (1–64). Every worker opens `keepalive` × `weight` conns per server, summed over all groups; the sum must stay below `worker_connections` (`nginx -t` fails otherwise) |
@@ -419,7 +426,7 @@ Requires nginx built `--with-http_ssl_module` and OpenSSL >= 1.1.1.
 | `$xngin_h2fp` | HTTP/2 connection fingerprint (Akamai format), when `xngin_h2_inspect` captured it |
 | `$xngin_h3fp` | HTTP/3 fingerprint, when `xngin_h2_inspect` captured it |
 | `$xngin_agent` | agent URL that served the last decision (failover-visible in access log) |
-| `$xngin_tap` | outcome of the request's async response tap (`xngin_response async`): `done` (the whole body, or an empty one, went out with `LAST`; or the agent ended the tap with a verdict, without `LAST`); `trunc_cap`, `trunc_file`, `trunc_queue`, `trunc_timeout` (`LAST\|TRUNCATED` and why, as the `tap_trunc_*` counters); `dropped` (skipped, counted in `tap_dropped`); `aborted` (ended without `LAST`: the request ended first, a frame could not be queued, the agent sent ABORT or its conn was lost); `sent` (open; a log never shows it: a tap still open when the request ends is aborted before the access log runs). Not found (`-` in a log) when the request had no tap: no `xngin_response async`, a type outside `xngin_response_types`, an untapped response (HEAD, 304, …), or a response whose header did not go out. Taps run on the main request only, so it is not found in a subrequest. Meant for `log_format`; read elsewhere, its value depends on when it is read |
+| `$xngin_tap` | outcome of the request's async response tap (`xngin_response async`): `done` (the whole body went out with `LAST`; a response without a body is complete with the NOTIFY alone, no BODY frame; or the agent ended the tap with a verdict, without `LAST`); `trunc_cap`, `trunc_file`, `trunc_queue`, `trunc_timeout` (`LAST\|TRUNCATED` and why, as the `tap_trunc_*` counters); `dropped` (skipped, counted in `tap_dropped`); `aborted` (ended without `LAST`: the request ended first, a frame could not be queued, the agent sent ABORT or its conn was lost); `sent` (open; a log never shows it: a tap still open when the request ends is aborted before the access log runs). Not found (`-` in a log) when the request had no tap: no `xngin_response async`, a type outside `xngin_response_types`, an untapped response (HEAD, 304, …), or a response whose header did not go out. Taps run on the main request only, so it is not found in a subrequest. Meant for `log_format`; read elsewhere, its value depends on when it is read |
 | `$xngin_<name>` | any key from verdict `vars` (e.g. vars `rule` → `$xngin_rule`); response-stream vars also land here |
 
 ## Verdict fields

@@ -361,7 +361,9 @@ typedef enum {
 typedef struct {
     ngx_http_xngin_stat_t    shed;        /* async notifies not sent: no
                                              conn ready with a free stream
-                                             and send-queue room */
+                                             and send-queue room, or the
+                                             NOTIFY failed to build or
+                                             queue */
     ngx_http_xngin_stat_t    held;        /* requests held while no conn
                                              was ready yet */
     ngx_http_xngin_stat_t    held_timeout; /* of them: xngin_timeout ran
@@ -994,6 +996,7 @@ ngx_int_t   ngx_http_xngin_stats_zone_add(ngx_conf_t *cf,
 void        ngx_http_xngin_gauges_claim(ngx_http_xngin_main_conf_t *mmcf,
                 ngx_cycle_t *cycle);
 void        ngx_http_xngin_gauges_release(ngx_http_xngin_main_conf_t *mmcf);
+ngx_uint_t  ngx_http_xngin_stats_reported(ngx_http_xngin_group_t *g);
 
 /* ---------- module glue ---------- */
 

@@ -28,6 +28,9 @@
   `weight` summed over all servers of all groups) must stay below
   `worker_connections`. Each check fails `nginx -t` instead of starting
   workers that exhaust memory or connection slots
+- An `xngin_agent_group` name and a `server` address must be valid
+  UTF-8, or `nginx -t` fails: `xngin_status` prints them into JSON and
+  Prometheus text, which are UTF-8
 - Rust SDK: `Server` gained a private field, so build it with
   `Server::new` and set its fields; a struct literal no longer
   compiles

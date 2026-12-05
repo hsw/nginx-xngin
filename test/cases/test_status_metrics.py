@@ -161,7 +161,8 @@ def test_renamed_group_resets_alone(stack):
     """a renamed group starts from zero, the others keep their counts;
     the old name back resumes its counts (its node is still in the
     zone); adding a group (a new zone size) keeps every existing count
-    and the gauges count the new workers' conns"""
+    and the gauges count the new workers' conns; so does a rename to a
+    name long enough for a bigger node (a new zone size too)"""
     s = _stack(stack)
     _hit(s, 6)
     _wait_counts(s, (6, 6, 6))
@@ -195,6 +196,18 @@ def test_renamed_group_resets_alone(stack):
                     for g in map(_groups, s.statuses().values())],
            lambda got: all(v == (7, 1, 1, 0) for v in got))
     # the new segment's gauge slots: one conn per worker to the agent
+    _wait_gauges(s, lambda d: _gauges(d)[:3] == (4, 0, 0))
+
+    # a group node past a page: the zone size changes with the name
+    long = "L" * 3000
+    _reload(s, grown.replace("xngin_agent_group lost ",
+                             f"xngin_agent_group {long} ")
+                    .replace("xngin_group lost;", f"xngin_group {long};"))
+    _hit(s, 1)
+    _until(lambda: [(g["waf"]["tap_sent"], g[long]["shed"],
+                     g[long]["tap_dropped"], g["spare"]["shed"])
+                    for g in map(_groups, s.statuses().values())],
+           lambda got: all(v == (8, 1, 1, 0) for v in got))
     _wait_gauges(s, lambda d: _gauges(d)[:3] == (4, 0, 0))
 
 
@@ -1238,11 +1251,12 @@ def test_prometheus_matches_json(stack, tmp_path):
 
 def test_prometheus_label_escaping(stack):
     """a group name and an agent address holding a quote, a backslash
-    and a newline: escaped in the labels (and in the JSON). The long
-    name, almost all of it escaped, fills the output buffer's bound for
-    label values (twice their length)"""
+    and a newline: escaped in the labels (and in the JSON); multibyte
+    UTF-8 passes as it is. The long name, almost all of it escaped,
+    fills the output buffer's bound for label values (twice their
+    length)"""
     pid, port = os.getpid(), free_port()
-    gname = 'q"b\\s\nn' + '"\\' * 150
+    gname = 'q"b\\s\nn\u00e9\u20ac\U0001f600' + '"\\' * 150
     addr = f'unix:/tmp/xngin-{pid}-q"b\\s-{port}.sock'
 
     def tok(v):
@@ -1259,9 +1273,38 @@ def test_prometheus_label_escaping(stack):
     assert _group(doc, gname)["agents"][0]["addr"] == addr
     fams = _prom_parse(text)
     assert _prom_samples(fams) == _prom_expect(doc), text
-    assert 'group="q\\"b\\\\s\\nn' + '\\"\\\\' * 150 + '"' in text, text
+    assert 'group="q\\"b\\\\s\\nn\u00e9\u20ac\U0001f600' \
+        + '\\"\\\\' * 150 + '"' in text, text
     assert 'agent="unix:/tmp/xngin-%d-q\\"b\\\\s-%d.sock"' % (pid, port) \
         in text, text
+
+
+def test_names_must_be_utf8(tmp_path):
+    """a group name or a server address that is not valid UTF-8 (a stray
+    byte, an overlong form, a surrogate) fails the config: xngin_status
+    prints them as they are into UTF-8 JSON and Prometheus text"""
+    root = str(tmp_path)
+    conf = os.path.join(root, "nginx.conf")
+    sock = _dead_sock().encode()
+
+    def check(name, addr=sock):
+        group = b"xngin_agent_group " + name + b" { server " + addr + b"; }"
+        text = _bare_conf(root, free_port(), "@G@").encode()
+        with open(conf, "wb") as f:
+            f.write(text.replace(b"@G@", group))
+        return subprocess.run([stacklib.NGINX_BIN, "-t", "-c", conf,
+                               "-p", root], capture_output=True)
+
+    r = check("g\u00e9\U0001f600".encode())
+    assert r.returncode == 0, r.stderr
+    for bad in (b"g\xff", b"g\xc0\xaf", b"g\xed\xa0\x80", b"g\xc3",
+                b"g\xf4\x90\x80\x80"):
+        r = check(bad)
+        assert r.returncode != 0 and b"name is not valid UTF-8" in r.stderr, \
+            (bad, r.stderr)
+    r = check(b"g", sock[:-5] + b"\xfe.sock")
+    assert r.returncode != 0 \
+        and b"server address is not valid UTF-8" in r.stderr, r.stderr
 
 
 def test_status_format_argument(tmp_path):

@@ -728,6 +728,65 @@ ngx_http_xngin_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
 
 /* ---------- directive handlers ---------- */
 
+/* s is valid UTF-8 (no overlong forms, surrogates or code points past
+   U+10FFFF): group names and server addresses go into xngin_status as
+   they are, and JSON and Prometheus text are UTF-8 */
+static ngx_uint_t
+ngx_http_xngin_utf8_valid(ngx_str_t *s)
+{
+    u_char      *p, *last;
+    uint32_t     u, min;
+    ngx_uint_t   n;
+
+    p = s->data;
+    last = p + s->len;
+
+    while (p < last) {
+        u = *p++;
+
+        if (u < 0x80) {
+            continue;
+        }
+
+        if (u >= 0xc2 && u <= 0xdf) {
+            n = 1;
+            u &= 0x1f;
+            min = 0x80;
+
+        } else if (u >= 0xe0 && u <= 0xef) {
+            n = 2;
+            u &= 0x0f;
+            min = 0x800;
+
+        } else if (u >= 0xf0 && u <= 0xf4) {
+            n = 3;
+            u &= 0x07;
+            min = 0x10000;
+
+        } else {
+            return 0;
+        }
+
+        if ((size_t) (last - p) < n) {
+            return 0;
+        }
+
+        while (n--) {
+            if ((*p & 0xc0) != 0x80) {
+                return 0;
+            }
+            u = (u << 6) | (*p++ & 0x3f);
+        }
+
+        if (u < min || u > 0x10ffff || (u >= 0xd800 && u <= 0xdfff)) {
+            return 0;
+        }
+    }
+
+    return 1;
+}
+
+
 static char *
 ngx_http_xngin_agent_group(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 {
@@ -746,6 +805,10 @@ ngx_http_xngin_agent_group(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     }
 
     value = cf->args->elts;
+
+    if (!ngx_http_xngin_utf8_valid(&value[1])) {
+        return "name is not valid UTF-8";
+    }
 
     if (ngx_http_xngin_group_find(mmcf, &value[1])) {
         return "duplicate xngin agent group";
@@ -807,6 +870,10 @@ ngx_http_xngin_agent_conf(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     }
 
     if (ngx_strcmp(value[0].data, "server") == 0) {
+        if (!ngx_http_xngin_utf8_valid(&value[1])) {
+            return "xngin: server address is not valid UTF-8";
+        }
+
         a = ngx_array_push(&g->agents);
         if (a == NULL) {
             return NGX_CONF_ERROR;
