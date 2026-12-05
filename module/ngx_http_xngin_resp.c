@@ -2147,31 +2147,116 @@ ngx_http_xngin_resp_from_cache(ngx_http_request_t *r)
 
 
 /*
+ * what a location entered by an internal redirect inherits from the
+ * locations before it: r->upstream and r->err_status.  r->ctx is cleared
+ * on each redirect, so this lives in a pool cleanup, one per request,
+ * rewritten on each entry.  A request never redirected has none
+ */
+typedef struct {
+    ngx_http_request_t   *r;
+    ngx_http_upstream_t  *upstream;
+    ngx_uint_t            err_status;
+} ngx_http_xngin_resp_entry_t;
+
+
+static void
+ngx_http_xngin_resp_entry_noop(void *data)
+{
+    /* the handler address marks the entry */
+}
+
+
+static ngx_http_xngin_resp_entry_t *
+ngx_http_xngin_resp_entry_find(ngx_http_request_t *r)
+{
+    ngx_pool_cleanup_t           *cln;
+    ngx_http_xngin_resp_entry_t  *e;
+
+    for (cln = r->pool->cleanup; cln; cln = cln->next) {
+        if (cln->handler == ngx_http_xngin_resp_entry_noop) {
+            e = cln->data;
+            if (e->r == r) {
+                return e;
+            }
+        }
+    }
+
+    return NULL;
+}
+
+
+/*
+ * rewrite phase, every location: remember what a redirected request
+ * brings into it.  Runs ahead of the rewrite module, so a `return` in
+ * the location sees it too.  An allocation failure only costs the
+ * classification below (a local body may be taken for a cached one)
+ */
+ngx_int_t
+ngx_http_xngin_resp_entry_handler(ngx_http_request_t *r)
+{
+    ngx_pool_cleanup_t           *cln;
+    ngx_http_xngin_resp_entry_t  *e;
+
+    if (!r->internal) {
+        return NGX_DECLINED;
+    }
+
+    e = ngx_http_xngin_resp_entry_find(r);
+
+    if (e == NULL) {
+        if (r->upstream == NULL && r->err_status == 0) {
+            return NGX_DECLINED;
+        }
+
+        cln = ngx_pool_cleanup_add(r->pool,
+                                   sizeof(ngx_http_xngin_resp_entry_t));
+        if (cln == NULL) {
+            return NGX_DECLINED;
+        }
+
+        cln->handler = ngx_http_xngin_resp_entry_noop;
+        e = cln->data;
+        e->r = r;
+    }
+
+    e->upstream = r->upstream;
+    e->err_status = r->err_status;
+
+    return NGX_DECLINED;
+}
+
+
+/*
  * the body being sent is this location's proxy_cache file (HIT, STALE,
  * ...).  An internal redirect away from a cached response (to a local
  * body: X-Accel-Redirect, error_page) leaves r->upstream and r->cached
- * behind.  A redirect to a URI clears r->cache; a jump to a named
- * location keeps it but resets r->content_handler.  A named location
- * with proxy_pass and the like creates a new r->upstream; one with a
- * content handler of another module (empty_gif, mp4, ...) keeps the
- * old one.  Two routes lead from a cached response to such a
- * location: an X-Accel-Redirect in the cached header, which the old
- * r->upstream keeps parsed, and an error_page for an error a header
- * filter raised over the cached header (412 finalizes in the filter,
- * a range 416 through the upstream).  Both pass the special response
- * handler, which sets r->err_status; only `error_page 416 = @name`
- * clears it again.  A cached body sent as an error_page target is
- * tapped too.
+ * behind; a redirect to a URI also clears r->cache, a jump to a named
+ * location keeps it.  So the upstream must not be one the location
+ * inherited: a location with proxy_pass and the like creates a new one,
+ * a local handler (empty_gif, `return`, ...) keeps the old.  Nor may the
+ * special response handler have answered since the location was
+ * entered (a 416 or 412 page without error_page): it sets
+ * r->err_status, which an error_page target on a cached location keeps
+ * from before.  An X-Accel-Redirect in the cached header is always
+ * followed.
  */
 static ngx_uint_t
 ngx_http_xngin_resp_cache_body(ngx_http_request_t *r)
 {
 #if (NGX_HTTP_CACHE)
-    ngx_http_upstream_t  *u = r->upstream;
+    ngx_http_upstream_t          *u = r->upstream;
+    ngx_http_xngin_resp_entry_t  *e;
 
     if (r->cache == NULL || r->content_handler == NULL
-        || r->filter_finalize || r->err_status
         || !ngx_http_xngin_resp_from_cache(r))
+    {
+        return 0;
+    }
+
+    e = ngx_http_xngin_resp_entry_find(r);
+
+    if (e != NULL ? (e->upstream == u || e->err_status != r->err_status)
+                  : r->err_status != 0)
     {
         return 0;
     }
