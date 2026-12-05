@@ -3,7 +3,6 @@ the bug is fixed the test XPASSes and CI fails until the marker is
 removed."""
 
 import os
-import re
 import sys
 
 import pytest
@@ -35,53 +34,6 @@ def _inject_be(raw_backend, size=None):
     body = INJECT if size is None else INJECT + b"x" * (size - len(INJECT))
     return raw_backend({"/f": http_resp(
         200, {"Content-Type": "application/octet-stream"}, body)})
-
-
-# ---- Range on a held response ----
-
-SECRET = b"TOP-SECRET-TOKEN-RP11"
-DOC = b"a" * 1000 + SECRET + b"b" * (2000 - 1000 - len(SECRET))
-
-
-def _ranged(c, req):
-    """Range-honouring backend for one fixed 2000-byte body."""
-    m = re.match(r"bytes=(\d+)-(\d+)$", req.headers.get("range", ""))
-    if not m:
-        c.sendall(http_resp(200, {"Content-Type": "text/plain",
-                                  "Accept-Ranges": "bytes"}, DOC))
-        return
-    a, b = int(m.group(1)), int(m.group(2))
-    c.sendall(http_resp(206, {
-        "Content-Type": "text/plain",
-        "Content-Range": f"bytes {a}-{b}/{len(DOC)}"},
-        DOC[a:b + 1], reason="Partial Content"))
-
-
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "internal-off-range: expected no secret from 206 windows; "
-    "actual the xngin_internal off hop forwards Range upstream"))
-def test_internal_off_hop_range_windows_do_not_bypass(stack, raw_backend):
-    """try_files hop into an `xngin_internal off` location that keeps
-    response inspection: two 206 windows must not reassemble a body the
-    full-response rule denies."""
-    be = raw_backend({"/doc": _ranged})
-    r = rules(res_rules=[{"match": {"body_contains": SECRET.decode()},
-                          "verdict": {"action": "deny", "status": 403}}])
-    blocks = ("location /doc { root /nonexistent; try_files $uri @px; }\n"
-              "location @px { xngin_enable on; xngin_group waf; "
-              "xngin_timeout 2s; xngin_response on; xngin_internal off; "
-              f"xngin_res_body_max 64k; proxy_pass http://{be.addr}; }}\n")
-    s = stack(agents_rules=[r], loc_blocks=blocks).start()
-    st, _, _ = s.request("/doc")
-    assert st == 403                       # the full body is denied
-    got = b""
-    statuses = []
-    for rng in ("bytes=0-1009", "bytes=1010-1999"):
-        st, _, body = s.request("/doc", headers={"Range": rng})
-        statuses.append(st)
-        if 200 <= st < 300:
-            got += body
-    assert SECRET not in got, statuses
 
 
 # ---- 416 on the filter-context release paths ----

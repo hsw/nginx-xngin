@@ -374,6 +374,15 @@
   `Accept-Ranges: bytes` to a held response. On responses an
   `xngin_response on` location does not hold, nginx honours `Range`
   also when it is not the last request header (#34)
+- An `xngin_internal off` hop (an internal redirect such as
+  `error_page` or `try_files`) into an `xngin_response on` location
+  forwarded the client's `Range` upstream: the upstream's `206` window
+  was held and inspected alone, and a client could fetch a body in
+  windows the agent never saw whole. The hop now strips `Range` like
+  the main request under the default `xngin_res_range strip`: the
+  client gets `200` and the full body instead of the `206` window.
+  `xngin_res_range pass` forwards `Range` again, without whole-body
+  inspection (#34)
 - JA4H: the cookie field count had no cap. A Cookie of `;` is one
   field per byte, each one pushed into a doubling array and sorted, so
   any client could buy a large sort and pool allocation per request.

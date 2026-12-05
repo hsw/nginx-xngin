@@ -126,6 +126,11 @@
 #define XNAP_RESOVER_PASS 0
 #define XNAP_RESOVER_FAIL 1
 
+/* xngin_res_range: the client's Range in hold mode */
+#define XNAP_RESRANGE_STRIP 0
+#define XNAP_RESRANGE_PASS  1
+#define XNAP_RESRANGE_FAIL  2
+
 /* xngin_response off|on|async: async = tap (copy a prefix to the agent
    while the response streams on, never hold) */
 #define XNAP_RESP_OFF   0
@@ -644,6 +649,7 @@ typedef struct {
     ngx_hash_t                res_types;     /* empty: every type */
     size_t                    res_body_max;
     ngx_uint_t                res_oversize;  /* XNAP_RESOVER_* */
+    ngx_uint_t                res_range;     /* XNAP_RESRANGE_* */
     ngx_http_complex_value_t *cache_key;   /* engine-side cache key tpl */
     ngx_array_t              *vars;        /* ngx_http_xngin_named_cv_t */
     ngx_array_t              *hdr_include; /* ngx_str_t (lowercase) */

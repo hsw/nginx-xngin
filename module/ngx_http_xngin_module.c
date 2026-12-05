@@ -31,6 +31,8 @@ static char *ngx_http_xngin_body_uninspectable(ngx_conf_t *cf,
     ngx_command_t *cmd, void *conf);
 static char *ngx_http_xngin_res_oversize(ngx_conf_t *cf,
     ngx_command_t *cmd, void *conf);
+static char *ngx_http_xngin_res_range(ngx_conf_t *cf,
+    ngx_command_t *cmd, void *conf);
 static char *ngx_http_xngin_cache_key_set(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
 static char *ngx_http_xngin_tls_deny_add(ngx_conf_t *cf, ngx_command_t *cmd,
@@ -48,6 +50,8 @@ static char *ngx_http_xngin_group_arg(ngx_conf_t *cf, ngx_str_t *field,
 
 
 static ngx_int_t ngx_http_xngin_handler(ngx_http_request_t *r);
+static ngx_int_t ngx_http_xngin_range_strip(ngx_http_request_t *r,
+    ngx_http_xngin_loc_conf_t *lcf);
 static void ngx_http_xngin_body_post(ngx_http_request_t *r);
 static ngx_int_t ngx_http_xngin_terminal(ngx_http_request_t *r,
     ngx_http_xngin_ctx_t *ctx);
@@ -238,6 +242,13 @@ static ngx_command_t ngx_http_xngin_commands[] = {
       ngx_http_xngin_res_oversize,
       NGX_HTTP_LOC_CONF_OFFSET,
       offsetof(ngx_http_xngin_loc_conf_t, res_oversize),
+      NULL },
+
+    { ngx_string("xngin_res_range"),
+      NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_TAKE1,
+      ngx_http_xngin_res_range,
+      NGX_HTTP_LOC_CONF_OFFSET,
+      offsetof(ngx_http_xngin_loc_conf_t, res_range),
       NULL },
 
     { ngx_string("xngin_tap_timeout"),
@@ -507,6 +518,7 @@ ngx_http_xngin_create_loc_conf(ngx_conf_t *cf)
     lcf->tap_timeout = NGX_CONF_UNSET_MSEC;
     lcf->res_body_max = NGX_CONF_UNSET_SIZE;
     lcf->res_oversize = NGX_CONF_UNSET_UINT;
+    lcf->res_range = NGX_CONF_UNSET_UINT;
     lcf->cache_key = NGX_CONF_UNSET_PTR;
     lcf->internal_req = NGX_CONF_UNSET;
     lcf->steps = NGX_CONF_UNSET_PTR;
@@ -604,6 +616,8 @@ ngx_http_xngin_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
                               64 * 1024);
     ngx_conf_merge_uint_value(conf->res_oversize, prev->res_oversize,
                               XNAP_RESOVER_PASS);
+    ngx_conf_merge_uint_value(conf->res_range, prev->res_range,
+                              XNAP_RESRANGE_STRIP);
     ngx_conf_merge_ptr_value(conf->cache_key, prev->cache_key, NULL);
 
     ngx_conf_merge_ptr_value(conf->vars, prev->vars, NULL);
@@ -1331,6 +1345,30 @@ ngx_http_xngin_res_oversize(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 }
 
 
+static char *
+ngx_http_xngin_res_range(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
+{
+    ngx_http_xngin_loc_conf_t *lcf = conf;
+    ngx_str_t                 *value = cf->args->elts;
+
+    if (lcf->res_range != NGX_CONF_UNSET_UINT) {
+        return "is duplicate";
+    }
+
+    if (ngx_strcmp(value[1].data, "strip") == 0) {
+        lcf->res_range = XNAP_RESRANGE_STRIP;
+    } else if (ngx_strcmp(value[1].data, "pass") == 0) {
+        lcf->res_range = XNAP_RESRANGE_PASS;
+    } else if (ngx_strcmp(value[1].data, "fail") == 0) {
+        lcf->res_range = XNAP_RESRANGE_FAIL;
+    } else {
+        return "expected strip|pass|fail";
+    }
+
+    return NGX_CONF_OK;
+}
+
+
 /* xngin_group name [timeout=T] [fail=open|close] [mode=blocking|async]
    — repeatable: each line is one sequential step */
 static char *
@@ -1992,6 +2030,47 @@ ngx_http_xngin_tap_ctx_new(ngx_http_request_t *r)
 
 /* ---------- phase handler ---------- */
 
+/* xngin_res_range strip: upstream must never see the client's Range
+   while responses are held: a 206 window would be inspected alone and
+   windows still reassemble client-side.  headers_in.range keeps a copy
+   of the elt, so nginx's range filter still answers the client on a
+   response that is not held (a held one ignores Range, see the header
+   filter).  Main request only: a subrequest is never held and shares
+   the main request's header list.  Async leaves the upstream request
+   alone, and so do pass/fail.  Idempotent: once stripped the list has
+   no Range and headers_in.range is the pool copy; a later location of
+   the same request (a hop into a pass location) has nothing left to
+   forward, so the first location that strips wins */
+static ngx_int_t
+ngx_http_xngin_range_strip(ngx_http_request_t *r,
+    ngx_http_xngin_loc_conf_t *lcf)
+{
+    ngx_str_t         range = ngx_string("range");
+    ngx_table_elt_t  *keep;
+
+    if (lcf->res_range != XNAP_RESRANGE_STRIP
+        || lcf->response != XNAP_RESP_ON || lcf->group == NULL
+        || r->headers_in.range == NULL || r != r->main)
+    {
+        return NGX_OK;
+    }
+
+    /* hdr_unset compacts the list: the surviving headers slide
+       forward, so a pointer into it would name another header */
+    keep = ngx_palloc(r->pool, sizeof(ngx_table_elt_t));
+    if (keep == NULL) {
+        return NGX_ERROR;
+    }
+    *keep = *r->headers_in.range;
+    keep->next = NULL;
+
+    ngx_http_xngin_hdr_unset(r, &range);
+    r->headers_in.range = keep;
+
+    return NGX_OK;
+}
+
+
 static ngx_int_t
 ngx_http_xngin_handler(ngx_http_request_t *r)
 {
@@ -2010,11 +2089,16 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
 
     /* xngin_internal off: the REQUEST stays uninspected on internal
        redirects and subrequests (auth_request double-counting a rate
-       limiter, e.g.) — but hold mode still applies, so a resolved ctx
-       is planted for the header filter to pick up */
+       limiter, e.g.) — but hold mode still applies, so Range is
+       stripped (range_strip) and a resolved ctx is planted for the
+       header filter to pick up */
     if (!lcf->internal_req && (r->internal || r != r->main)) {
         if (lcf->response != XNAP_RESP_ON) {
             return NGX_DECLINED;
+        }
+
+        if (ngx_http_xngin_range_strip(r, lcf) != NGX_OK) {
+            return NGX_HTTP_INTERNAL_SERVER_ERROR;
         }
 
         ctx = ngx_http_get_module_ctx(r, ngx_http_xngin_module);
@@ -2029,31 +2113,8 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
         return NGX_DECLINED;
     }
 
-    /* upstream must never see the client's Range while responses are
-       held: a 206 window would be inspected alone and windows still
-       reassemble client-side.  headers_in.range keeps a copy of the
-       elt, so nginx's range filter still answers the client on a
-       response that is not held (a held one ignores Range, see the
-       header filter).  Main request only: a subrequest is never held
-       and shares the main request's header list.  Async leaves the
-       upstream request alone */
-    if (lcf->response == XNAP_RESP_ON && lcf->group
-        && r->headers_in.range && r == r->main)
-    {
-        ngx_str_t         range = ngx_string("range");
-        ngx_table_elt_t  *keep;
-
-        /* hdr_unset compacts the list: the surviving headers slide
-           forward, so a pointer into it would name another header */
-        keep = ngx_palloc(r->pool, sizeof(ngx_table_elt_t));
-        if (keep == NULL) {
-            return NGX_HTTP_INTERNAL_SERVER_ERROR;
-        }
-        *keep = *r->headers_in.range;
-        keep->next = NULL;
-
-        ngx_http_xngin_hdr_unset(r, &range);
-        r->headers_in.range = keep;
+    if (ngx_http_xngin_range_strip(r, lcf) != NGX_OK) {
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
     }
 
     ctx = ngx_http_get_module_ctx(r, ngx_http_xngin_module);

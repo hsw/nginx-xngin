@@ -180,8 +180,8 @@ def test_held_range_gets_full_200(stack, raw_backend, tmp_path, kind,
 
 def test_held_internal_off_hop_range_gets_full_200(stack, tmp_path):
     """a static file held on an `xngin_internal off` hop (the hop
-    keeps the client's Range in the request): 200 and the full body,
-    then /next"""
+    strips the client's Range like a main location): 200 and the full
+    body, then /next"""
     www = tmp_path / "www"
     (www / "h").mkdir(parents=True)
     (www / "h" / "g").write_bytes(INJECT)
@@ -194,6 +194,175 @@ def test_held_internal_off_hop_range_gets_full_200(stack, tmp_path):
         "/hop/x", ORDERS["range_last"]))
     resps, tail = split_responses(wire)
     _assert_full_200(wire, resps, tail, INJECT)
+
+
+def _hop_blocks(be, mode_dirs=""):
+    """/f hops (try_files) into an `xngin_internal off` hold location
+    that proxies the original URI to *be*"""
+    return ("location = /f { root /nonexistent; try_files $uri @px; }\n"
+            "location @px { xngin_enable on; xngin_group waf; "
+            "xngin_timeout 2s; xngin_response on; xngin_internal off; "
+            f"xngin_res_body_max 64k; {mode_dirs} "
+            f"proxy_pass http://{be.addr}; }}\n" + NEXT)
+
+
+@pytest.mark.parametrize("order", list(ORDERS))
+def test_held_internal_off_hop_proxy_range_stripped(stack, raw_backend,
+                                                    order):
+    """a proxied `xngin_internal off` hop strips Range under the
+    default `strip`: the upstream never sees it, the client gets 200
+    and the full body, then /next"""
+    be = _ranged_be(raw_backend, INJECT)
+    s = stack(agents_rules=[rules()], loc_blocks=_hop_blocks(be)).start()
+    wire, resps, tail = _exchange(s, order)
+    _assert_full_200(wire, resps, tail, INJECT)
+    assert be.hits, "backend never reached"
+    _no_range_upstream(be)
+
+
+# ---- whole-body rules vs Range windows ----
+
+SECRET = b"TOP-SECRET-TOKEN-RP11"
+DOC = b"a" * 1000 + SECRET + b"b" * (2000 - 1000 - len(SECRET))
+SECRET_DENY = rules(res_rules=[{"match": {"body_contains": SECRET.decode()},
+                                "verdict": {"action": "deny",
+                                            "status": 403}}])
+WINDOWS = ("bytes=0-1009", "bytes=1010-1999")   # SECRET straddles both
+
+
+def _ranged(c, req):
+    """Range-honouring backend for one fixed 2000-byte body."""
+    m = re.match(r"bytes=(\d+)-(\d+)$", req.headers.get("range", ""))
+    if not m:
+        c.sendall(http_resp(200, {"Content-Type": "text/plain",
+                                  "Accept-Ranges": "bytes"}, DOC))
+        return
+    a, b = int(m.group(1)), int(m.group(2))
+    c.sendall(http_resp(206, {
+        "Content-Type": "text/plain",
+        "Content-Range": f"bytes {a}-{b}/{len(DOC)}"},
+        DOC[a:b + 1], reason="Partial Content"))
+
+
+def _windows(s, path):
+    got, statuses = b"", []
+    for rng in WINDOWS:
+        st, _, body = s.request(path, headers={"Range": rng})
+        statuses.append(st)
+        if 200 <= st < 300:
+            got += body
+    return got, statuses
+
+
+def test_internal_off_hop_range_windows_do_not_bypass(stack, raw_backend):
+    """try_files hop into an `xngin_internal off` location that keeps
+    response inspection: under the default `strip` two 206 windows
+    must not reassemble a body the full-response rule denies"""
+    be = raw_backend({"/doc": _ranged})
+    blocks = ("location /doc { root /nonexistent; try_files $uri @px; }\n"
+              "location @px { xngin_enable on; xngin_group waf; "
+              "xngin_timeout 2s; xngin_response on; xngin_internal off; "
+              f"xngin_res_body_max 64k; proxy_pass http://{be.addr}; }}\n")
+    s = stack(agents_rules=[SECRET_DENY], loc_blocks=blocks).start()
+    st, _, _ = s.request("/doc")
+    assert st == 403                       # the full body is denied
+    got, statuses = _windows(s, "/doc")
+    assert SECRET not in got, statuses
+    _no_range_upstream(be)
+
+
+def test_res_range_pass_internal_off_hop_forwards_range(stack,
+                                                        raw_backend):
+    """`xngin_res_range pass` on an `xngin_internal off` hop forwards
+    Range: each window comes back as the upstream's 206, so `pass`
+    gives up whole-body inspection of ranged responses"""
+    be = raw_backend({"/doc": _ranged})
+    blocks = ("location /doc { root /nonexistent; try_files $uri @px; }\n"
+              "location @px { xngin_enable on; xngin_group waf; "
+              "xngin_timeout 2s; xngin_response on; xngin_internal off; "
+              "xngin_res_body_max 64k; xngin_res_range pass; "
+              f"proxy_pass http://{be.addr}; }}\n")
+    s = stack(agents_rules=[SECRET_DENY], loc_blocks=blocks).start()
+    st, _, _ = s.request("/doc")
+    assert st == 403
+    got, statuses = _windows(s, "/doc")
+    assert statuses == [206, 206] and got == DOC, statuses
+    assert sum("range" in h for _, _, h in be.hits) == 2, be.hits
+
+
+# ---- xngin_res_range pass|fail on a main request ----
+
+RANGE_FWD = {"pass": "xngin_res_range pass;",
+             "fail": "xngin_res_range fail; xngin_fail open;"}
+
+
+@pytest.mark.parametrize("order", list(ORDERS))
+@pytest.mark.parametrize("mode", list(RANGE_FWD))
+def test_res_range_forward_main_gets_upstream_206(stack, raw_backend,
+                                                  tmp_path, mode, order):
+    """`pass`/`fail` (fail open) forward Range: the upstream's 206
+    window reaches the client, /next intact. A whole-body rule still
+    denies the full response without Range"""
+    be = _ranged_be(raw_backend, DOC)
+    blocks = xloc("= /f", f"{RANGE_FWD[mode]} "
+                          f"proxy_pass http://{be.addr};") + NEXT
+    s = stack(agents_rules=[SECRET_DENY], loc_blocks=blocks).start()
+    wire, resps, tail = _exchange(s, order)
+    _assert_window_206(wire, resps, tail, DOC)
+    assert [("range" in h) for _, _, h in be.hits] == [True], be.hits
+    st, _, _ = s.request("/f")
+    assert st == 403
+
+
+DENY_ALL = rules(res_default={"action": "deny", "status": 403})
+
+
+def test_res_range_pass_main_no_range_held(stack, raw_backend):
+    """`pass` keeps the hold for a 200: no Range, deny-all → 403"""
+    be = _ranged_be(raw_backend, INJECT)
+    blocks = xloc("= /f", "xngin_res_range pass; "
+                          f"proxy_pass http://{be.addr};") + NEXT
+    s = stack(agents_rules=[DENY_ALL], loc_blocks=blocks).start()
+    wire, _, _ = raw_exchange(s.listen_port, _pipe(
+        "/f", "Host: example.test\r\n"))
+    resps, tail = split_responses(wire)
+    assert [r[0] for r in resps] == [403, 200], wire[:300]
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError,
+                   reason="until the 206 rule in resp_eligible")
+@pytest.mark.parametrize("order", list(ORDERS))
+def test_res_range_pass_main_206_not_inspected(stack, raw_backend, order):
+    """`pass`: the upstream's 206 passes uninspected — even a deny-all
+    response policy lets the window through"""
+    be = _ranged_be(raw_backend, INJECT)
+    blocks = xloc("= /f", "xngin_res_range pass; "
+                          f"proxy_pass http://{be.addr};") + NEXT
+    s = stack(agents_rules=[DENY_ALL], loc_blocks=blocks).start()
+    wire, resps, tail = _exchange(s, order)
+    _assert_window_206(wire, resps, tail, INJECT)
+    assert [("range" in h) for _, _, h in be.hits] == [True], be.hits
+
+
+@pytest.mark.parametrize("order", list(ORDERS))
+@pytest.mark.parametrize("kind", ["force_ranges", "static"])
+def test_res_range_pass_held_200_ignores_range(stack, raw_backend,
+                                               tmp_path, kind, order):
+    """`pass` with a 200 that nginx itself would range (a static file,
+    or proxy_force_ranges over an upstream that ignores Range): the
+    response is held, so 200 and the full body as under `strip`; the
+    proxied upstream did see the Range"""
+    www = tmp_path / "www"
+    www.mkdir()
+    (www / "f").write_bytes(INJECT)
+    be = raw_backend({"/f": http_resp(
+        200, {"Content-Type": "application/octet-stream"}, INJECT)})
+    s = stack(agents_rules=[rules()], loc_blocks=_loc(
+        kind, be, www, HOLD + " xngin_res_range pass;") + NEXT).start()
+    wire, resps, tail = _exchange(s, order)
+    _assert_full_200(wire, resps, tail, INJECT)
+    if kind == "force_ranges":
+        assert [("range" in h) for _, _, h in be.hits] == [True], be.hits
 
 
 @pytest.mark.parametrize("order", ["range_last", "range_first"])
