@@ -2332,10 +2332,14 @@ ngx_http_xngin_resp_collect(ngx_http_request_t *r,
             continue;
         }
 
-        /* static-file bodies arrive as file-reference bufs (NULL
-           pos/last) — no copy_filter sits in this chain to put them
-           in memory, so measure and read the file window directly */
-        if (cl->buf->in_file && cl->buf->file != NULL) {
+        /* copy_filter has read the body into memory (the hold sets
+           filter_need_in_memory); with sendfile it leaves the file
+           range on the buf as well, and those bytes are not read
+           again.  A buf with only a file range (none expected) is
+           read here */
+        if (!ngx_buf_in_memory(cl->buf) && cl->buf->in_file
+            && cl->buf->file != NULL)
+        {
             n = (size_t) (cl->buf->file_last - cl->buf->file_pos);
         } else {
             n = cl->buf->last - cl->buf->pos;
@@ -2374,16 +2378,22 @@ ngx_http_xngin_resp_collect(ngx_http_request_t *r,
             return NGX_ERROR;
         }
 
-        if (cl->buf->in_file && cl->buf->file != NULL) {
+        if (!ngx_buf_in_memory(cl->buf) && cl->buf->in_file
+            && cl->buf->file != NULL)
+        {
             if (ngx_read_file(cl->buf->file, data, n,
                               cl->buf->file_pos) == NGX_ERROR)
             {
                 return NGX_ERROR;
             }
-            cl->buf->file_pos += n;
         } else {
             ngx_memcpy(data, cl->buf->pos, n);
         }
+
+        if (cl->buf->in_file) {
+            cl->buf->file_pos = cl->buf->file_last;
+        }
+
         nb->pos = data;
         nb->last = data + n;
         nb->memory = 1;
