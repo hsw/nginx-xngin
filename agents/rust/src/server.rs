@@ -387,14 +387,31 @@ impl<H: AgentHandler> Server<H> {
 
     /// `addr` = "unix:/path" or "tcp:host:port" / "tcp:port".
     ///
-    /// Returns only if the bind fails: an error on one accept does not
-    /// end it (see [`ServerStats::accept_errors`]).
+    /// Returns only if it cannot bind (an error from the checks below
+    /// included): an error on one accept does not end it (see
+    /// [`ServerStats::accept_errors`]).
+    ///
+    /// A stale socket at a `unix:` path (left by an earlier run: a
+    /// connect to it is refused) is removed before binding. A socket a
+    /// server still accepts on, or anything else there, a symlink
+    /// included, is left alone and `listen` returns an error naming the
+    /// path (`AddrInUse` for a live socket). A path starting with NUL
+    /// is a Linux abstract address and is bound as is.
+    ///
+    /// Limits: two servers starting at once on the same stale path can
+    /// still race (there is no lock file), so run one instance per
+    /// path. On macOS and FreeBSD a live socket whose accept backlog is
+    /// full refuses a connect too, and looks stale there; Linux fails
+    /// that connect with `EAGAIN`, which counts as in use.
     pub async fn listen(self, addr: &str) -> std::io::Result<()> {
         let cfg = self.conn_cfg();
         let handler = Arc::new(self.handler);
 
         if let Some(path) = addr.strip_prefix("unix:") {
-            let _ = std::fs::remove_file(path);
+            // a leading NUL is a Linux abstract address: no file
+            if !path.starts_with('\0') {
+                remove_stale_socket(path).await?;
+            }
             let l = UnixListener::bind(path)?;
             accept_loop(
                 || async { Ok(Box::new(l.accept().await?.0) as Box<dyn Io>) },
@@ -418,6 +435,61 @@ impl<H: AgentHandler> Server<H> {
             )
             .await
         }
+    }
+}
+
+/// Clear `path` for a bind. Nothing there: fine. A socket that refuses
+/// a connect is stale and removed; one that accepts it belongs to a
+/// running server and is refused, as is anything but a socket.
+/// `symlink_metadata` does not follow a symlink, so a link to a socket
+/// is refused too.
+async fn remove_stale_socket(path: &str) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    use std::os::unix::fs::FileTypeExt;
+
+    let with_path = |e: Error| Error::new(e.kind(), format!("unix:{path}: {e}"));
+    let probed = match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_socket() => m,
+        Ok(_) => {
+            return Err(Error::new(
+                ErrorKind::AlreadyExists,
+                format!("unix:{path}: exists and is not a socket"),
+            ))
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(with_path(e)),
+    };
+    // non-blocking: a server whose backlog is full fails the connect
+    // (EAGAIN) rather than stall it, and is refused all the same
+    match tokio::net::UnixStream::connect(path).await {
+        Ok(_) => Err(Error::new(
+            ErrorKind::AddrInUse,
+            format!("unix:{path}: in use by a running server"),
+        )),
+        Err(e) if e.kind() == ErrorKind::ConnectionRefused => {
+            still_the_socket(path, &probed)?;
+            std::fs::remove_file(path).map_err(with_path)
+        }
+        Err(e) => Err(with_path(e)),
+    }
+}
+
+/// `path` is still the socket `probed` described: the one that refused
+/// the connect. A file or socket put in its place since (a new server's)
+/// gets `AlreadyExists`, so it is not removed.
+pub(crate) fn still_the_socket(path: &str, probed: &std::fs::Metadata) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    let m = std::fs::symlink_metadata(path)
+        .map_err(|e| Error::new(e.kind(), format!("unix:{path}: {e}")))?;
+    if m.file_type().is_socket() && (m.dev(), m.ino()) == (probed.dev(), probed.ino()) {
+        Ok(())
+    } else {
+        Err(Error::new(
+            ErrorKind::AlreadyExists,
+            format!("unix:{path}: replaced while it was checked"),
+        ))
     }
 }
 
