@@ -347,19 +347,25 @@
   stream) stayed open and the request went unlogged. It now closes at
   once
 - The `xngin_fail close` 503 that replaces a response still arriving
-  from the upstream (`xngin_res_oversize fail`, response agents down)
-  was cut off for a client that had not taken it in at once
-  (`limit_rate`, a slow reader): the connection was closed under it.
-  The upstream is now stopped and the 503 written in full, and the
-  keep-alive connection serves the next request, also when the
-  upstream closes short of its length before it is stopped. A 503
-  that answers a held response whose agent (or upstream) died
-  mid-download is written in full too, and the request then
-  completes instead of holding the connection open. A body the module
-  puts in place of the upstream's (a response deny page, `res-body`,
-  the fail-close 503) no longer swallows the flush calls nginx makes
-  to write out what the client has not yet taken: under `limit_rate`
-  or to a slow reader the rest of it was never sent. Neither does a
+  from the upstream (`xngin_res_oversize fail`, response agents down
+  when the response arrives) was cut off for a client that had not
+  taken it in at once (`limit_rate`, a slow reader): the connection
+  was closed under it. The upstream is now stopped and the 503
+  written in full, and the keep-alive connection serves the next
+  request, also when the upstream closes short of its length before
+  it is stopped. A 503 that answers a held response whose agent died
+  before its verdict while the body was still downloading (or whose
+  upstream died mid-download) is written in full too, and the request
+  then completes instead of holding the connection open. So is a
+  streamed replacement, or the fail-close 503 given when its agent
+  stalls or its replacement goes over the cap, sent after the upstream
+  had finished while the held body was over `xngin_res_body_max`: it
+  was cut off the same way and the keep-alive connection closed. A
+  body the module puts in place of the upstream's (a response deny
+  page, `res-body`, the fail-close 503) no longer swallows the flush
+  calls nginx makes to write out what the client has not yet taken:
+  under `limit_rate` or to a slow reader the rest of it was never
+  sent. Neither does a
   released response that ends at its headers (an agent status of 204
   or 304 given once the upstream's body was held in full), whose
   headers were left half-written and the next request on the

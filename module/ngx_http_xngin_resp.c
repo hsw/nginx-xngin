@@ -648,6 +648,7 @@ ngx_http_xngin_resp_release_body(ngx_http_xngin_ctx_t *ctx,
 {
     ngx_http_request_t *r = ctx->r;
     ngx_int_t           rc;
+    ngx_chain_t        *cl;
 
     static ngx_str_t    cl_name = ngx_string("content-length");
     static ngx_str_t    te_name = ngx_string("transfer-encoding");
@@ -708,6 +709,16 @@ ngx_http_xngin_resp_release_body(ngx_http_xngin_ctx_t *ctx,
         /* the header filter ended the response at the headers: an
            agent status of 204 or 304 sets header_only only now */
         body = NULL;
+    }
+
+    /* whole answer or not: a held chain short of the upstream's end
+       (fail open after the hold stopped collecting) has no last_buf */
+    ctx->resp_sent_end = r->header_only;
+    for (cl = body; cl; cl = cl->next) {
+        if (cl->buf->last_buf) {
+            ctx->resp_sent_end = 1;
+            break;
+        }
     }
 
     return ngx_http_xngin_next_body(r, body);
@@ -953,6 +964,22 @@ void
 ngx_http_xngin_resp_finish(ngx_http_xngin_ctx_t *ctx)
 {
     ngx_http_request_t *r = ctx->r;
+
+    if (!ctx->resp_body_done && ctx->res_body_set && ctx->resp_sent_end
+        && r->upstream != NULL && r->upstream->cleanup == NULL)
+    {
+        /* the upstream finished, but outside the hold: a held body
+           over the cap while a streamed replacement was due stops
+           collecting, so its end never set resp_body_done.  Nothing is
+           left to stop — finalize as for a body seen to the end, so the
+           answer drains and the keep-alive survives.  Only a whole
+           answer: fail open releases the held bytes short of their end,
+           and no LAST follows them (the upstream's was swallowed) —
+           a chunked body would never terminate on a reused conn, so
+           that one still terminates below */
+        ngx_http_xngin_resp_finalize(ctx, NGX_OK);
+        return;
+    }
 
     if (!ctx->resp_body_done) {
         if (ctx->res_body_set) {

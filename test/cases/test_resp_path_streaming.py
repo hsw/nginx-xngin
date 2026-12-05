@@ -268,17 +268,27 @@ FC_503_END = b"503 Service Unavailable\n"
 
 def _fail_close_stack(stack, raw_backend, cause, extra="", gone=False,
                       agent_rules=None):
-    """/fc answers 503 from the header filter under `xngin_fail close`
-    while its upstream is still sending: a declared over-cap body under
-    `xngin_res_oversize fail`, or a dead response group.  gone: the
-    upstream closes right after its headers, short of the declared
-    length"""
-    head = (b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n"
-            b"Content-Length: 400000\r\nConnection: close\r\n\r\n")
-    pieces = [] if gone else [b"z" * 1000] * 2
+    """/fc answers 503 under `xngin_fail close` while its upstream is
+    still sending: a declared over-cap body under `xngin_res_oversize
+    fail` (from the header filter), a chunked body that crosses the cap
+    while held (`oversize-chunked`: mid-download, from the body filter,
+    the hold's bytes dropped), or a dead response group.  gone: the
+    upstream closes short of its length right after its headers (the
+    over-cap piece for a chunked body)"""
+    if cause == "oversize-chunked":
+        head = (b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream"
+                b"\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n"
+                b"\r\n")
+        pieces = [chunk(b"z" * 70000)] + ([] if gone else
+                                          [chunk(b"z" * 1000)] * 2)
+    else:
+        head = (b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream"
+                b"\r\nContent-Length: 400000\r\nConnection: close\r\n"
+                b"\r\n")
+        pieces = [] if gone else [b"z" * 1000] * 2
     be = raw_backend({"/fc": slow_handler(head, pieces, gap=8)})
     kw = {}
-    if cause == "oversize":
+    if cause.startswith("oversize"):
         extra += " xngin_res_oversize fail;"
     else:
         up = be.port
@@ -301,20 +311,23 @@ def _assert_503_framed(resp):
 
 
 def _logged_503(s, cause):
+    err = cause.split("-")[0]
     return [ln for ln in s.access_log().splitlines()
-            if ln.startswith("503 ") and f"err={cause}" in ln]
+            if ln.startswith("503 ") and f"err={err}" in ln]
 
 
-@pytest.mark.parametrize("cause", ["oversize", "down"])
+@pytest.mark.parametrize("cause", ["oversize", "oversize-chunked", "down"])
 def test_fail_close_503_complete_under_limit_rate(stack, raw_backend,
                                                   cause):
     """the fail-close 503 is still queued for a rate-limited client when
     the module stops the upstream, which is still sending: the client
     gets the whole 503 without waiting for the upstream, instead of a
-    connection closed under it"""
+    connection closed under it.  oversize-chunked: the cap trips in the
+    body filter on bytes already held, mid-download"""
     s = _fail_close_stack(stack, raw_backend, cause,
                           "limit_rate 64; sendfile off;")
     buf, eof, t = raw_exchange(s.listen_port, _get("/fc"), timeout=15)
+    assert b"zzzz" not in buf, buf[:300]
     resps, tail = split_responses(buf)
     assert [r[0] for r in resps] == [503], (t, buf[:300])
     _assert_503_framed(resps[0])
@@ -323,7 +336,7 @@ def test_fail_close_503_complete_under_limit_rate(stack, raw_backend,
     assert len(_logged_503(s, cause)) == 1, s.access_log()
 
 
-@pytest.mark.parametrize("cause", ["oversize", "down"])
+@pytest.mark.parametrize("cause", ["oversize", "oversize-chunked", "down"])
 @pytest.mark.parametrize("rate", ["", "limit_rate 64; sendfile off;",
                                   "chunked_transfer_encoding off;"],
                          ids=["plain", "limit_rate", "nochunk"])
@@ -336,7 +349,8 @@ def test_fail_close_503_keeps_conn(stack, raw_backend, cause, rate,
     off; under limit_rate the 503 takes a few seconds to drain, still
     well before the upstream's next piece.  gone: the upstream closes
     short of its declared length before the module stops it — its
-    premature end must not cost the 503 its keep-alive.  edited: the
+    premature end must not cost the 503 its keep-alive (for
+    oversize-chunked, the close follows the over-cap piece).  edited: the
     request verdict's res-hdr-set carries headers meant for the
     upstream's response (its Content-Length, a Transfer-Encoding, its
     Content-Encoding); the 503 keeps its own framing, drops the
@@ -351,6 +365,7 @@ def test_fail_close_503_keeps_conn(stack, raw_backend, cause, rate,
     buf, eof, t = raw_exchange(s.listen_port,
                                _get("/fc", close=False) + _get("/next"),
                                timeout=15)
+    assert b"zzzz" not in buf, buf[:300]
     resps, tail = split_responses(buf)
     assert [r[0] for r in resps] == [503, 200], buf[:300]
     _assert_503_framed(resps[0])
@@ -449,6 +464,81 @@ def test_module_body_drains_under_limit_rate(stack, raw_backend):
     assert [x[0] for x in resps] == [403], (t, buf)
     assert resps[0][2] == page.encode() and tail == b"", (t, buf)
     assert eof and t < 10, t
+
+
+@pytest.mark.parametrize("agent,held,fail", [
+    ("replacement", "over_cap", "close"),
+    ("replacement", "under_cap", "close"),
+    ("stall", "over_cap", "close"),
+    ("stall", "under_cap", "close"),
+    ("too_big", "over_cap", "close"),
+    ("stall", "over_cap", "open"),
+    ("too_big", "over_cap", "open"),
+])
+def test_replacement_after_upstream_end_drains(stack, raw_backend,
+                                               tmp_path, agent, held, fail):
+    """an early streamed-replacement verdict, and the upstream's body
+    ends before the replacement does.  Over the cap the hold drops the
+    upstream's bytes and stops collecting them, so it never sees their
+    end.  The replacement (or the fail-close 503 once the agent stalls
+    past xngin_timeout or its replacement goes over xngin_res_body_max)
+    still reaches a rate-limited client in full, and the keep-alive
+    connection serves the pipelined /next.  Fail open releases the held
+    upstream bytes, which stop short of their end: the connection must
+    close after them, never carry /next behind an unterminated body"""
+    head = (b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+            b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+    n = 8 if held == "over_cap" else 4
+    pieces = [chunk(b"ORIGINAL-UPSTREAM-BODY " + b"x" * 9977)
+              for _ in range(n)] + [b"0\r\n\r\n"]
+    # the body starts once the verdict is in (over the cap first, the
+    # original would pass) and ends well before the agent's next move
+    be = raw_backend({"/rw": slow_handler(head, pieces, 0.01,
+                                          first_delay=0.3)})
+    # padded past the client's first limit_rate allowance (64 B, or
+    # 128 B across a second boundary)
+    pad = {"X-Pad": "p" * 100}
+    if agent == "stall":
+        cmd, tmo = repl_agent_cmd(tmp_path, "early", 3, 1500, pad), "1s"
+    else:
+        cmd, tmo = repl_agent_cmd(tmp_path, "early", 2, 500, pad), "2s"
+    # fail open: no limit_rate, so a reused connection shows /next
+    # behind the unterminated body instead of a slow drain
+    limit = "limit_rate 64; " if fail == "close" else ""
+    blocks = xloc("/rw", f"{limit}sendfile off; "
+                         f"proxy_pass http://{be.addr};",
+                  extra=f"xngin_fail {fail};", timeout=tmo) + NEXT
+    if agent == "too_big":
+        # the second 16 B replacement frame goes over the cap
+        blocks = blocks.replace("xngin_res_body_max 64k;",
+                                "xngin_res_body_max 24;")
+    s = stack(agents_rules=[rules()], loc_blocks=blocks,
+              go_agent=cmd).start()
+    buf, eof, t = raw_exchange(s.listen_port,
+                               _get("/rw", close=False) + _get("/next"),
+                               timeout=15)
+    err = {"stall": "timeout", "too_big": "repl"}.get(agent)
+    if fail == "open":
+        assert buf.startswith(b"HTTP/1.1 200 "), (t, buf[:300])
+        assert b"SECOND" not in buf and not buf.endswith(b"0\r\n\r\n"), \
+            (t, buf[-300:])
+        assert eof and t < 10, (t, buf[-120:])
+        assert [ln for ln in s.access_log().splitlines()
+                if ln.startswith("200 ") and f"err={err}" in ln], \
+            s.access_log()
+        return
+    assert b"ORIGINAL-UPSTREAM-BODY" not in buf, buf[:300]
+    resps, tail = split_responses(buf)
+    if agent == "replacement":
+        assert [r[0] for r in resps] == [200, 200], (t, buf[:300])
+        assert resps[0][1].get("content-length") == ["32"], resps[0][1]
+        assert resps[0][2] == b"REDACTED-PART-0\nREDACTED-PART-1\n"
+    else:
+        assert [r[0] for r in resps] == [503, 200], (t, buf[:300])
+        _assert_503_framed(resps[0])
+        assert len(_logged_503(s, err)) == 1, s.access_log()
+    assert resps[1][2] == b"SECOND\n" and tail == b"", buf[-300:]
+    assert eof and t < 10, (t, buf[-120:])
 
 
 # ---- unbounded-content-type bypass + mid-body over-cap pass ----
