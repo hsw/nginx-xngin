@@ -2508,9 +2508,9 @@ ngx_http_xngin_body_post(ngx_http_request_t *r)
        back through the request conn handler */
     if (ctx->async || ctx->state == XNAP_ST_DONE) {
         r->write_event_handler = ngx_http_core_run_phases;
-        if (r != r->main) {
+        if (r != r->main && r->connection->data != r) {
             /* see ngx_http_xngin_resume: a posted conn event alone
-               cannot reach a suspended subrequest */
+               cannot reach a suspended subrequest that is not c->data */
             (void) ngx_http_post_request(r, NULL);
         }
         ngx_post_event(r->connection->write, &ngx_posted_events);
@@ -2706,11 +2706,16 @@ ngx_http_xngin_resume(ngx_http_request_t *r, ngx_int_t status)
      * foreign event left auth_request/mirror subrequests parked forever.
      */
     r->write_event_handler = ngx_http_core_run_phases;
-    if (r != r->main) {
-        /* a suspended subrequest is not c->data and has no conn event
-           of its own: park it on the main request's posted_requests
-           so the write event's ngx_http_run_posted_requests picks it
-           up — posting the conn event alone leaves it parked forever */
+    if (r != r->main && r->connection->data != r) {
+        /* a suspended subrequest that is not c->data (one postponed
+           behind another) has no conn event of its own: park it on the
+           main request's posted_requests so the write event's
+           ngx_http_run_posted_requests picks it up — posting the conn
+           event alone leaves it parked forever.  The active one (an
+           auth_request, a first SSI include) is run by the write event
+           itself: posting it too runs it again after it finished, and
+           freenginx 1.30 leaves a finished subrequest's run_phases
+           handler in place, so a file it served is sent twice */
         (void) ngx_http_post_request(r, NULL);
     }
     ngx_post_event(r->connection->write, &ngx_posted_events);
