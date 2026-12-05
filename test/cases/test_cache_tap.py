@@ -1504,6 +1504,81 @@ def test_hold_stop_with_cache_write_in_flight(cached, tmp_path, proto,
     _no_alerts(s)
 
 
+# an early allow whose replacement takes seconds under limit_rate 2k
+SLOW_REPL = bytes(range(65, 91)) * 240
+
+
+@pytest.mark.parametrize("proto", ["h1", "h1ka", "h2tls"])
+def test_hold_stop_rate_limited_answer_after_write(cached, tmp_path,
+                                                   proto):
+    """the replacement of an early allow is still queued under limit_rate
+    when the module stops the upstream with its cache temp file write in
+    flight, and the rate delay runs out while the write is held.  Once
+    the write completes, the rest of the answer goes out at the rate,
+    not after send_timeout"""
+    if not _has_threads():
+        pytest.skip("nginx built without threads")
+    body = _body_of(SIZES["1m"])
+    gate = threading.Event()
+    env, wg = _write_gate_env(tmp_path)
+    rules = dict(RULES, res_rules=[
+        {"match": {"uri_contains": "/eslow"},
+         "verdict": {"action": "allow", "res_body": SLOW_REPL.decode()},
+         "behavior": {"early": True}}] + RULES["res_rules"])
+    be, s = cached("h1" if proto == "h1ka" else proto,
+                   {"/h/eslow": _gated(body, gate)},
+                   srv_more="aio threads; aio_write on; limit_rate 2k; "
+                            "send_timeout 4s; ",
+                   nginx_env=env, rules=rules)
+    path = "/h/eslow?k=eslow"
+    res, done_at = {}, []
+
+    def client():
+        try:
+            if proto == "h1ka":
+                st, hd, got, probe, _ = _h1_keepalive_get(
+                    s.listen_port, path, lambda: done_at.append(time.time()))
+                assert probe == 204, probe
+            elif proto.startswith("h2"):
+                st, hd, got, _, _ = _h2_get(
+                    s.listen_port, path,
+                    in_conn=lambda: done_at.append(time.time()))
+            else:
+                st, hd, got, _, _ = _get(
+                    s, proto, path, lambda: done_at.append(time.time()))
+            res["r"] = st, hd, got
+        except BaseException as e:      # reported by the main thread
+            res["e"] = e
+
+    t = threading.Thread(target=client, daemon=True)
+    t.start()
+    try:
+        assert wg.entered(5), "no thread write reached the gate"
+        end = time.time() + 5
+        while path not in be.closed and time.time() < end:
+            time.sleep(0.02)
+        assert path in be.closed, "the upstream was not stopped"
+        # what went out at once (up to two seconds' worth: the rate
+        # counts whole seconds) set a rate delay of up to 2 s
+        time.sleep(2.5)
+        assert not done_at
+        released = time.time()
+        wg.release()
+        t.join(10)
+        assert not t.is_alive()
+        if "e" in res:
+            raise res["e"]
+        st, hd, got = res["r"]
+        assert st == 200, (st, hd)
+        assert got == SLOW_REPL, (len(got), got[-100:])
+        assert done_at[0] - released < 3, done_at[0] - released
+    finally:
+        wg.release()
+        gate.set()
+    assert "client timed out" not in s.error_log()
+    _no_alerts(s)
+
+
 # proxy_store, with a declared length over the cap under
 # xngin_res_oversize fail: the fail-close 503 goes out at header time,
 # and the abort that stops the upstream right after finds the store

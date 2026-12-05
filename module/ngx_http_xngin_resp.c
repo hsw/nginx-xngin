@@ -994,6 +994,16 @@ ngx_http_xngin_resp_aio_wait(ngx_http_request_t *r)
         return;
     }
 
+    /* a client write event or an expired limit_rate delay that came
+       while parked ended here, and an already-writable socket gives no
+       new edge: an answer still buffered would wait in the writer the
+       finalize installs until send_timeout.  Post a write pass first —
+       a close drops it, a keep-alive conn runs its empty handler, the
+       writer re-arms an event still delayed.  The wait is over: the
+       finalize sets the handler the pass runs */
+    r->write_event_handler = ngx_http_request_empty_handler;
+    ngx_post_event(r->connection->write, &ngx_posted_events);
+
     ngx_http_xngin_resp_finalize(ctx, ctx->resp_aio_rc);
 }
 
