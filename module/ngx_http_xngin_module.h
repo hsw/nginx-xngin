@@ -16,16 +16,22 @@
 
 /* a resolver with configured servers: nginx keeps them in an array,
    Angie in a linked list.  Angie gives a location without `resolver`
-   one that reads /etc/resolv.conf: its only configured server is the
-   127.0.0.1:53 fallback, which is then both the head and
-   last_conf_connection.  That one does not count, as nginx's empty
-   implicit resolver does not; neither does a bare `resolver conf;`,
-   which has the same shape */
+   one built from the literal `conf`, which reads /etc/resolv.conf: its
+   only server in the list is the 127.0.0.1:53 fallback, then both the
+   head and last_conf_connection.  That one does not count, as nginx's
+   empty implicit resolver does not; a resolver with inline servers or
+   `conf=` naming another file does.  A bare `resolver conf;` (or
+   `conf=/etc/resolv.conf`) has the implicit one's shape and counts as
+   none */
 #if (defined angie_version)
+#define XNGIN_ANGIE_RESOLV_CONF  "/etc/resolv.conf"
 #define ngx_http_xngin_resolver_set(rs)                                      \
     ((rs) && (rs)->connections != NULL                                       \
      && ((rs)->resolv_conf.len == 0                                          \
-         || (rs)->connections != (rs)->last_conf_connection))
+         || (rs)->connections != (rs)->last_conf_connection                  \
+         || (rs)->resolv_conf.len != sizeof(XNGIN_ANGIE_RESOLV_CONF) - 1     \
+         || ngx_strncmp((rs)->resolv_conf.data, XNGIN_ANGIE_RESOLV_CONF,     \
+                        sizeof(XNGIN_ANGIE_RESOLV_CONF) - 1) != 0))
 #else
 #define ngx_http_xngin_resolver_set(rs)  ((rs) && (rs)->connections.nelts)
 #endif

@@ -308,10 +308,11 @@ the README for the verified versions). Where they behave differently:
   `resolver` one that reads `/etc/resolv.conf`. For `server ...
   resolve` the module counts only a resolver with servers listed in
   the config, as on nginx: with none, agents keep their config-time
-  addresses and each worker logs a warning at start. A bare
-  `resolver conf;` has the same shape as the implicit one and counts
-  as none too; list the name servers (`resolver 10.0.0.53;` or
-  `resolver 10.0.0.53 conf;`).
+  addresses and each worker logs a warning at start. A resolver that
+  reads another file (`resolver conf=/etc/xngin-resolv.conf;`) counts.
+  A bare `resolver conf;` (or `conf=/etc/resolv.conf`) has the same
+  shape as the implicit one and counts as none; list the name servers
+  (`resolver 10.0.0.53;` or `resolver 10.0.0.53 conf;`).
 - **Angie, `metric ... on=response`.** A response held by `xngin_response
   on` reaches the client below Angie's metric filter, so the
   `response` stage never sees it (allowed, replaced and fail-close

@@ -2096,6 +2096,32 @@ def test_resolve_uses_resolver_of_a_later_server(stack):
     assert dns.queries >= 1
 
 
+@pytest.mark.skipif(not stacklib.IS_ANGIE,
+                    reason="resolver conf= is an Angie parameter")
+def test_resolve_uses_resolver_conf_file_of_server(stack, tmp_path):
+    """`resolver conf=<file>` with no inline name server, in a server{}
+    whose location references the group: the group re-resolves through
+    the file's name servers, unlike the implicit resolver Angie builds
+    from /etc/resolv.conf"""
+    rc = tmp_path / "resolv.test"
+    rc.write_text("nameserver 127.0.0.2\n")
+    port = stacklib.free_port()
+    s = stack(agents_rules=[ALLOW], tcp_agents=True,
+              server_hosts=["localhost"], server_suffix=[" resolve"],
+              group_extra="resolve_interval 5s;",
+              server_blocks=(
+                  f"server {{ listen 127.0.0.1:{port}; "
+                  f"resolver conf={rc}; "
+                  "location / { xngin_enable on; xngin_group waf; "
+                  "proxy_pass http://backend; } }\n")).start()
+    assert "no resolver is configured" not in s.error_log()
+    # nothing answers there: the query itself shows the resolver in use
+    deadline = time.monotonic() + 10
+    while "127.0.0.2:53" not in s.error_log():
+        assert time.monotonic() < deadline, s.error_log()
+        time.sleep(0.2)
+
+
 def test_resolve_without_resolver_warns(stack):
     """no `resolver` anywhere: the group keeps its config-time addresses
     and says so, on servers whose locations get an implicit resolver
