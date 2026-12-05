@@ -190,7 +190,8 @@ def cached(stack, tmp_path):
            -> /t/e?k=e
     every cached location takes proxy_cache_bypass $arg_b.
     srv_more / main_more / group_more go to the server / http / group
-    level; rules replaces the agent's rules; nginx_env goes to Stack"""
+    level ({pp} in srv_more: the proxy_pass to the backend); rules
+    replaces the agent's rules; nginx_env goes to Stack"""
     made = []
     www = tmp_path / "www"
     www.mkdir()
@@ -270,7 +271,7 @@ def cached(stack, tmp_path):
                 f"    proxy_temp_path {tmp_path}/ptemp;\n    {main_more}")
         tls = proto != "h1"
         srv = "http2 on; " if proto.startswith("h2") else ""
-        srv += srv_more
+        srv += srv_more.replace("{pp}", pp)
         if proto.endswith("ktls"):
             if not _ssl_conf_command_ok():
                 pytest.skip("the TLS library does not take "
@@ -1371,6 +1372,52 @@ def test_hold_stop_with_cache_write_in_flight(cached, tmp_path, proto,
 
     assert _observed(s, "h1" if proto == "h1ka" else proto, verdict,
                      body) == "MISS"
+    _no_alerts(s)
+
+
+# proxy_store, with a declared length over the cap under
+# xngin_res_oversize fail: the fail-close 503 goes out at header time,
+# and the abort that stops the upstream right after finds the store
+# temp file's first write running
+STORE_FAIL = ("location /hst/ { xngin_enable on; xngin_group waf; "
+              "xngin_response on; xngin_res_body_max 64k; "
+              "xngin_res_oversize fail; xngin_fail close; "
+              "xngin_timeout 8s; proxy_store on; root {root}; {pp} }\n")
+
+
+@pytest.mark.parametrize("proto", ["h1", "h1ka", "h2tls"])
+def test_fail_close_abort_with_store_write_in_flight(cached, tmp_path,
+                                                     proto):
+    """the fail-close 503 of the filter-context fail policy stops the
+    upstream while its aio temp file write (proxy_store) is in flight
+    (see test_hold_stop_with_cache_write_in_flight): the request
+    outlives the write and still ends once it completes; nothing is
+    stored"""
+    if not _has_threads():
+        pytest.skip("nginx built without threads")
+    body = _body_of(SIZES["1m"])
+    gate = threading.Event()
+    store = tmp_path / "store"
+    store.mkdir()
+    be, s = cached("h1" if proto == "h1ka" else proto,
+                   {"/hst/f": _gated(body, gate)},
+                   srv_more="aio threads; aio_write on; "
+                            + STORE_FAIL.replace("{root}", str(store)),
+                   nginx_env=_slow_write_env(tmp_path))
+    try:
+        if proto == "h1ka":
+            st, hd, got, probe, el = _h1_keepalive_get(
+                s.listen_port, "/hst/f", gate.set)
+            assert probe == 204, probe
+        else:
+            st, hd, got, tail, el = _get(s, proto, "/hst/f", gate.set)
+            assert tail == b""
+        assert st == 503, (st, hd)
+        assert b"0123456789" not in got
+        assert el < 5, el
+    finally:
+        gate.set()
+    assert not list(store.rglob("f")), list(store.rglob("*"))
     _no_alerts(s)
 
 
