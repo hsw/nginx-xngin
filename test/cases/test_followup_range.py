@@ -196,15 +196,25 @@ def _no_range_upstream(be):
     assert not any(_upstream_ranges(be)), be.hits
 
 
+def _own(status, act, err):
+    """a line of a request the test sent: not the readiness probe's
+    204, and not a 400 that no xngin location saw (no request these
+    tests send gets one): a stray connection from a concurrent test
+    run that reached this port with a non-HTTP or broken request"""
+    if status == "204":
+        return False
+    return not (status == "400" and act == "-" and err == "-")
+
+
 def _errs(s, n, timeout=3.0):
-    """sorted `err=` values of the access log (the readiness probe's
-    204 left out). A request's line is written after its response is
-    sent, a fail-close 503's only on a timer: wait for *n* lines"""
+    """sorted `err=` values of the test's own requests' access-log
+    lines (see _own). A request's line is written after its response
+    is sent, a fail-close 503's only on a timer: wait for *n* lines"""
     deadline = time.time() + timeout
     while True:
-        errs = sorted(m.group(2) for m in re.finditer(
-            r"^(\d+) .* err=(\S*)", s.access_log(), re.M)
-            if m.group(1) != "204")
+        errs = sorted(m.group(3) for m in re.finditer(
+            r"^(\d+) act=(\S*) .* err=(\S*)", s.access_log(), re.M)
+            if _own(*m.groups()))
         if len(errs) >= n or time.time() > deadline:
             return errs
         time.sleep(0.05)
