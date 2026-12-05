@@ -10,7 +10,8 @@ on a block page, upstream trailers appended to it.
 import http.client
 
 from resp_path_util import (chunk, http_resp, raw_backend,  # noqa: F401
-                            raw_exchange, rules, slow_handler, xloc)
+                            raw_exchange, repl_agent_cmd, rules,
+                            slow_handler, xloc)
 
 DENY = {"action": "deny", "status": 403, "body": "BLOCKED\n"}
 DROP = [{"match": {}, "behavior": {"drop": True},
@@ -55,6 +56,25 @@ def test_fail_close_503_drops_content_encoding(stack):
     st, h, body = _get(s, "/gzip")
     assert st == 503
     assert "content-encoding" not in h, (h, body)
+
+
+def test_fail_close_503_drops_replacement_content_encoding(
+        stack, raw_backend, tmp_path):
+    """the verdict streams a replacement it declares gzip, which then
+    runs over xngin_res_body_max: the plaintext fail-close 503 in its
+    place carries none of the replacement's representation headers"""
+    be = raw_backend({"/rp": http_resp(
+        200, {"Content-Type": "text/plain"}, b"original\n")})
+    blocks = xloc("/rp", f"proxy_pass http://{be.addr};",
+                  extra="xngin_fail close;").replace(
+        "xngin_res_body_max 64k;", "xngin_res_body_max 64;")
+    agent = repl_agent_cmd(tmp_path, "last", 10, 20,
+                           res_hdr_set={"Content-Encoding": "gzip"})
+    s = stack(agents_rules=[rules()], loc_blocks=blocks,
+              go_agent=agent).start()
+    st, h, body = _get(s, "/rp")
+    assert st == 503 and body == b"503 Service Unavailable\n", (st, body)
+    assert "content-encoding" not in h, h
 
 
 def test_res_body_drops_content_encoding(stack):

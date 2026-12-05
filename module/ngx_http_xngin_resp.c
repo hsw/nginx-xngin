@@ -267,7 +267,8 @@ ngx_http_xngin_res_hdr_unset_one(ngx_http_request_t *r, ngx_str_t *name)
             i = 0;
         }
 
-        if (h[i].key.len == name->len
+        if (h[i].hash
+            && h[i].key.len == name->len
             && ngx_strncasecmp(h[i].key.data, name->data, name->len) == 0)
         {
             h[i].hash = 0;
@@ -337,6 +338,7 @@ ngx_http_xngin_res_hdr_set_one(ngx_http_request_t *r, ngx_str_t *name,
     ngx_list_part_t   *part;
     ngx_table_elt_t   *h, *new;
     ngx_uint_t         i;
+    ngx_str_t          nk, nv;
     u_char            *low;
 
     if (ngx_http_xngin_hdr_sane(name, value) != NGX_OK) {
@@ -361,8 +363,6 @@ ngx_http_xngin_res_hdr_set_one(ngx_http_request_t *r, ngx_str_t *name,
             && ngx_strncasecmp(name->data, (u_char *) "content-length",
                                name->len) == 0))
     {
-        ngx_str_t nv;
-
         part = &r->headers_out.headers.part;
         h = part->elts;
 
@@ -423,20 +423,29 @@ ngx_http_xngin_res_hdr_set_one(ngx_http_request_t *r, ngx_str_t *name,
         if (h[i].key.len == name->len
             && ngx_strncasecmp(h[i].key.data, name->data, name->len) == 0)
         {
-            h[i].value.data = ngx_pnalloc(r->pool, value->len);
-            if (h[i].value.data == NULL) {
+            if (ngx_http_xngin_pool_copy(r->pool, &nv,
+                                         value->data, value->len)
+                != NGX_OK)
+            {
                 return NGX_ERROR;
             }
-            ngx_memcpy(h[i].value.data, value->data, value->len);
-            h[i].value.len = value->len;
+            h[i].value = nv;
             h[i].hash = 1;
             ngx_http_xngin_res_slot_set(r, name, &h[i]);
             return NGX_OK;
         }
     }
 
+    /* allocate everything before the entry is published: a half-filled
+       list entry (NULL key or value with a length) is walked by every
+       later res-hdr op and by the header filter */
     low = ngx_pnalloc(r->pool, name->len);
-    if (low == NULL) {
+    if (low == NULL
+        || ngx_http_xngin_pool_copy(r->pool, &nk, name->data, name->len)
+           != NGX_OK
+        || ngx_http_xngin_pool_copy(r->pool, &nv, value->data, value->len)
+           != NGX_OK)
+    {
         return NGX_ERROR;
     }
 
@@ -447,18 +456,8 @@ ngx_http_xngin_res_hdr_set_one(ngx_http_request_t *r, ngx_str_t *name,
 
     ngx_strlow(low, name->data, name->len);
     new->hash = 1;
-    new->key.len = name->len;
-    new->key.data = ngx_pnalloc(r->pool, name->len);
-    if (new->key.data == NULL) {
-        return NGX_ERROR;
-    }
-    ngx_memcpy(new->key.data, name->data, name->len);
-    new->value.len = value->len;
-    new->value.data = ngx_pnalloc(r->pool, value->len);
-    if (new->value.data == NULL) {
-        return NGX_ERROR;
-    }
-    ngx_memcpy(new->value.data, value->data, value->len);
+    new->key = nk;
+    new->value = nv;
     new->lowcase_key = low;
     new->next = NULL;
 
@@ -559,10 +558,11 @@ ngx_http_xngin_resp_entity_scrub(ngx_http_request_t *r,
 }
 
 
-/* apply res_hdr_set + res_hdr_unset stored on ctx */
-ngx_int_t
-ngx_http_xngin_res_hdr_apply(ngx_http_request_t *r,
-    ngx_http_xngin_ctx_t *ctx)
+/* apply res_hdr_set + res_hdr_unset stored on ctx; skip_entity drops
+   the sets of names the entity scrub clears */
+static void
+ngx_http_xngin_res_hdr_apply_ops(ngx_http_request_t *r,
+    ngx_http_xngin_ctx_t *ctx, ngx_uint_t skip_entity)
 {
     ngx_http_xngin_var_t  *kv;
     ngx_str_t             *name;
@@ -578,11 +578,56 @@ ngx_http_xngin_res_hdr_apply(ngx_http_request_t *r,
     if (ctx->res_hdr_set) {
         kv = ctx->res_hdr_set->elts;
         for (i = 0; i < ctx->res_hdr_set->nelts; i++) {
+            if (skip_entity
+                && ngx_http_xngin_resp_entity_name(&kv[i].name))
+            {
+                continue;
+            }
             ngx_http_xngin_res_hdr_set_one(r, &kv[i].name, &kv[i].value);
         }
     }
+}
 
+
+ngx_int_t
+ngx_http_xngin_res_hdr_apply(ngx_http_request_t *r,
+    ngx_http_xngin_ctx_t *ctx)
+{
+    ngx_http_xngin_res_hdr_apply_ops(r, ctx, 0);
     return NGX_OK;
+}
+
+
+/*
+ * A module body complete in memory (it ends in last_buf) is framed by
+ * its own Content-Length: left at -1, nginx chunks it, or with
+ * chunked_transfer_encoding off closes the keep-alive connection to
+ * delimit it.  A held chain still short of its end keeps -1.  Ranges
+ * stay off as before, when the unknown length kept the range filter out.
+ */
+static void
+ngx_http_xngin_resp_body_length(ngx_http_request_t *r, ngx_chain_t *body)
+{
+    off_t         n;
+    ngx_uint_t    st;
+    ngx_chain_t  *cl;
+
+    st = r->headers_out.status;
+    if (st < NGX_HTTP_OK || st == NGX_HTTP_NO_CONTENT
+        || st == NGX_HTTP_NOT_MODIFIED)
+    {
+        return;
+    }
+
+    n = 0;
+    for (cl = body; cl; cl = cl->next) {
+        n += ngx_buf_size(cl->buf);
+        if (cl->buf->last_buf) {
+            r->headers_out.content_length_n = n;
+            r->allow_ranges = 0;
+            return;
+        }
+    }
 }
 
 
@@ -593,12 +638,19 @@ ngx_http_xngin_res_hdr_apply(ngx_http_request_t *r,
  * `body` is the chain to send; verdict-time res-* ops on the parent ctx
  * are applied here so every release path behaves the same.  Returns the
  * next body filter's rc so filter-context callers can propagate it.
+ * fail_body: `body` is the fail-close 503, which takes none of the
+ * request verdict's representation edits (they describe the upstream's
+ * response, a Content-Encoding among them).
  */
-ngx_int_t
-ngx_http_xngin_resp_release(ngx_http_xngin_ctx_t *ctx, ngx_chain_t *body)
+static ngx_int_t
+ngx_http_xngin_resp_release_body(ngx_http_xngin_ctx_t *ctx,
+    ngx_chain_t *body, ngx_uint_t fail_body)
 {
     ngx_http_request_t *r = ctx->r;
     ngx_int_t           rc;
+
+    static ngx_str_t    cl_name = ngx_string("content-length");
+    static ngx_str_t    te_name = ngx_string("transfer-encoding");
 
     if (ctx->resp_sent) {
         return NGX_OK;
@@ -617,7 +669,17 @@ ngx_http_xngin_resp_release(ngx_http_xngin_ctx_t *ctx, ngx_chain_t *body)
         ngx_http_clear_last_modified(r);
     }
 
-    ngx_http_xngin_res_hdr_apply(r, ctx);
+    ngx_http_xngin_res_hdr_apply_ops(r, ctx, fail_body);
+
+    if (ctx->res_body_set) {
+        /* the module frames its own body: a request-time res-hdr-set
+           of Content-Length or Transfer-Encoding was meant for the
+           upstream's response, and a wrong length on this one desyncs
+           the keep-alive connection */
+        ngx_http_xngin_res_hdr_unset_one(r, &cl_name);
+        ngx_http_xngin_res_hdr_unset_one(r, &te_name);
+        ngx_http_xngin_resp_body_length(r, body);
+    }
 
     if (r->header_only || r->method == NGX_HTTP_HEAD) {
         /* HEAD: the bottom header filter marks r->header_only and
@@ -649,6 +711,13 @@ ngx_http_xngin_resp_release(ngx_http_xngin_ctx_t *ctx, ngx_chain_t *body)
     }
 
     return ngx_http_xngin_next_body(r, body);
+}
+
+
+ngx_int_t
+ngx_http_xngin_resp_release(ngx_http_xngin_ctx_t *ctx, ngx_chain_t *body)
+{
+    return ngx_http_xngin_resp_release_body(ctx, body, 0);
 }
 
 
@@ -2900,8 +2969,12 @@ ngx_http_xngin_resp_fail(ngx_http_xngin_ctx_t *rctx, const char *err)
         return NGX_ERROR;
     }
 
+    /* a verdict that already scrubbed for its own body (a replacement,
+       a deny page) then set that body's headers, Content-Encoding
+       among them: none describe the 503, so scrub again */
+    ctx->entity_scrubbed = 0;
     ctx->res_body_set = 1;   /* release path clears C-L/ETag */
-    return ngx_http_xngin_resp_release(ctx, out);
+    return ngx_http_xngin_resp_release_body(ctx, out, 1);
 }
 
 

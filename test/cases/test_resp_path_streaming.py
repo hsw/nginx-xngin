@@ -9,13 +9,15 @@ streamed replacement can be undone by a timeout or the cap path.
 
 import os
 import socket
+import threading
 import time
 
 import pytest
 
 from resp_path_util import (chunk, http_resp, raw_backend,  # noqa: F401
                             raw_exchange, repl_agent_cmd, rules,
-                            slow_handler, split_responses, xloc)
+                            slow_handler, split_responses, wait_stat,
+                            xloc)
 
 SSE_HEAD = (b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
             b"Cache-Control: no-cache\r\nConnection: close\r\n\r\n")
@@ -264,7 +266,8 @@ def test_oversize_fail_releases_keepalive_conn(stack, raw_backend):
 FC_503_END = b"503 Service Unavailable\n"
 
 
-def _fail_close_stack(stack, raw_backend, cause, extra="", gone=False):
+def _fail_close_stack(stack, raw_backend, cause, extra="", gone=False,
+                      agent_rules=None):
     """/fc answers 503 from the header filter under `xngin_fail close`
     while its upstream is still sending: a declared over-cap body under
     `xngin_res_oversize fail`, or a dead response group.  gone: the
@@ -284,7 +287,17 @@ def _fail_close_stack(stack, raw_backend, cause, extra="", gone=False):
         extra += " xngin_response_group dead;"
     blocks = xloc("/fc", f"proxy_pass http://{be.addr};",
                   extra="xngin_fail close;" + extra) + NEXT
-    return stack(agents_rules=[rules()], loc_blocks=blocks, **kw).start()
+    return stack(agents_rules=[agent_rules or rules()], loc_blocks=blocks,
+                 **kw).start()
+
+
+def _assert_503_framed(resp):
+    """the 503 is delimited by its own Content-Length, never by a
+    chunked encoding or the connection's close"""
+    _, hdrs, body = resp
+    assert hdrs.get("content-length") == [str(len(FC_503_END))], hdrs
+    assert "transfer-encoding" not in hdrs, hdrs
+    assert body == FC_503_END, body
 
 
 def _logged_503(s, cause):
@@ -302,38 +315,51 @@ def test_fail_close_503_complete_under_limit_rate(stack, raw_backend,
     s = _fail_close_stack(stack, raw_backend, cause,
                           "limit_rate 64; sendfile off;")
     buf, eof, t = raw_exchange(s.listen_port, _get("/fc"), timeout=15)
-    assert buf.startswith(b"HTTP/1.1 503 "), buf[:300]
-    assert buf.endswith(FC_503_END + b"\r\n0\r\n\r\n"), (t, buf)
+    resps, tail = split_responses(buf)
+    assert [r[0] for r in resps] == [503], (t, buf[:300])
+    _assert_503_framed(resps[0])
+    assert tail == b"", (t, buf[-120:])
     assert eof and t < 6, (t, buf[-120:])
     assert len(_logged_503(s, cause)) == 1, s.access_log()
 
 
 @pytest.mark.parametrize("cause", ["oversize", "down"])
-@pytest.mark.parametrize("rate", ["", "limit_rate 64; sendfile off;"],
-                         ids=["plain", "limit_rate"])
-@pytest.mark.parametrize("upstream", ["sending", "gone"])
+@pytest.mark.parametrize("rate", ["", "limit_rate 64; sendfile off;",
+                                  "chunked_transfer_encoding off;"],
+                         ids=["plain", "limit_rate", "nochunk"])
+@pytest.mark.parametrize("upstream", ["sending", "gone", "edited"])
 def test_fail_close_503_keeps_conn(stack, raw_backend, cause, rate,
                                    upstream):
     """the fail-close 503 that stopped a still-sending upstream is
-    framed in full, so the keep-alive connection serves the pipelined
-    /next; under limit_rate the 503 takes a few seconds to drain, still
+    framed in full by its own Content-Length, so the keep-alive
+    connection serves the pipelined /next, also with chunked encoding
+    off; under limit_rate the 503 takes a few seconds to drain, still
     well before the upstream's next piece.  gone: the upstream closes
     short of its declared length before the module stops it — its
-    premature end must not cost the 503 its keep-alive"""
+    premature end must not cost the 503 its keep-alive.  edited: the
+    request verdict's res-hdr-set carries headers meant for the
+    upstream's response (its Content-Length, a Transfer-Encoding, its
+    Content-Encoding); the 503 keeps its own framing, drops the
+    encoding, and only the unrelated edit reaches it"""
+    edits = None
+    if upstream == "edited":
+        edits = rules(default={"action": "allow", "res_hdr_set": {
+            "Content-Length": "400000", "Transfer-Encoding": "chunked",
+            "Content-Encoding": "gzip", "X-Edit": "kept"}})
     s = _fail_close_stack(stack, raw_backend, cause, rate,
-                          gone=upstream == "gone")
+                          gone=upstream == "gone", agent_rules=edits)
     buf, eof, t = raw_exchange(s.listen_port,
                                _get("/fc", close=False) + _get("/next"),
                                timeout=15)
-    # framed by hand: split_responses does not stop at a chunked body's
-    # end when a pipelined response follows it
-    first, sep, rest = buf.partition(b"\r\n0\r\n\r\n")
-    assert sep and first.startswith(b"HTTP/1.1 503 "), buf[:300]
-    assert first.endswith(FC_503_END), buf[:300]
-    resps, tail = split_responses(rest)
-    assert [r[0] for r in resps] == [200], rest[:300]
-    assert resps[0][2] == b"SECOND\n" and tail == b"", rest[:300]
-    assert eof and t < (6 if rate else 3), t
+    resps, tail = split_responses(buf)
+    assert [r[0] for r in resps] == [503, 200], buf[:300]
+    _assert_503_framed(resps[0])
+    if upstream == "edited":
+        hdrs = resps[0][1]
+        assert "content-encoding" not in hdrs, hdrs
+        assert hdrs.get("x-edit") == ["kept"], hdrs
+    assert resps[1][2] == b"SECOND\n" and tail == b"", buf[-300:]
+    assert eof and t < (6 if "limit_rate" in rate else 3), t
     assert len(_logged_503(s, cause)) == 1, s.access_log()
     if upstream == "gone":
         # the race this variant pins: upstream's end came first
@@ -351,8 +377,19 @@ def test_fail_close_503_after_mid_download_death_drains(stack, raw_backend,
     the connection closes after an upstream death — never left open"""
     head = (b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n"
             b"Content-Length: 3000\r\nConnection: close\r\n\r\n")
-    pieces = [b"z" * 1000] * (2 if dies == "upstream" else 3)
-    be = raw_backend({"/fc": slow_handler(head, pieces, gap=1.0)})
+    killed = threading.Event()
+
+    def agent_case(c, _req):
+        # the body stays short of its length until the agent is gone:
+        # its death lands mid-download, never after the response ended
+        c.sendall(head + b"z" * 1000)
+        killed.wait(10)
+        for _ in range(2):
+            time.sleep(1.0)
+            c.sendall(b"z" * 1000)
+
+    be = raw_backend({"/fc": agent_case if dies == "agent" else
+                      slow_handler(head, [b"z" * 1000] * 2, gap=1.0)})
     blocks = xloc("/fc", f"limit_rate 64; sendfile off; "
                          f"proxy_pass http://{be.addr};",
                   extra="xngin_fail close;", timeout="10s") + NEXT
@@ -361,8 +398,13 @@ def test_fail_close_503_after_mid_download_death_drains(stack, raw_backend,
     try:
         c.sendall(_get("/fc", close=False) + _get("/next"))
         if dies == "agent":
-            time.sleep(0.5)
+            # the agent has the response NOTIFY: its death fails the
+            # held response, not the request admission
+            assert wait_stat(s.agents[0], "res_notifies",
+                             lambda v: (v or 0) >= 1, timeout=5), \
+                s.agents[0].stats()
             s.agents[0].kill()
+            killed.set()
         buf, eof, t0 = b"", False, time.monotonic()
         while time.monotonic() - t0 < 15:
             try:
@@ -376,16 +418,15 @@ def test_fail_close_503_after_mid_download_death_drains(stack, raw_backend,
     finally:
         c.close()
     t = time.monotonic() - t0
-    first, sep, rest = buf.partition(b"\r\n0\r\n\r\n")
-    assert sep and first.startswith(b"HTTP/1.1 503 "), (t, buf[:300])
-    assert first.endswith(FC_503_END), (t, buf[:300])
     assert b"zzzz" not in buf, buf[:300]
+    resps, tail = split_responses(buf)
+    assert resps and resps[0][0] == 503, (t, buf[:300])
+    _assert_503_framed(resps[0])
     if dies == "agent":
-        resps, tail = split_responses(rest)
-        assert [r[0] for r in resps] == [200], (t, rest[:300])
-        assert resps[0][2] == b"SECOND\n" and tail == b"", rest[:300]
+        assert [r[0] for r in resps] == [503, 200], (t, buf[:300])
+        assert resps[1][2] == b"SECOND\n" and tail == b"", buf[-300:]
     else:
-        assert rest == b"", rest[:300]
+        assert len(resps) == 1 and tail == b"", buf[-300:]
         assert "upstream prematurely closed" in s.error_log()
     assert eof and t < 10, (t, buf[-120:])
     assert len(_logged_503(s, "down")) == 1, s.access_log()

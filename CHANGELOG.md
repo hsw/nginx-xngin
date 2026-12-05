@@ -361,15 +361,33 @@
   to write out what the client has not yet taken: under `limit_rate`
   or to a slow reader the rest of it was never sent. Neither does a
   released response that ends at its headers (an agent status of 204
-  or 304), whose headers were left half-written and the next request
-  on the connection unanswered. When the 503 itself could not be
+  or 304 given once the upstream's body was held in full), whose
+  headers were left half-written and the next request on the
+  connection unanswered. When the 503 itself could not be
   allocated, the fail-close path sent the held, uninspected upstream
   bytes in its place; it now sends nothing and closes the connection,
   at once also when a streamed replacement over `xngin_res_body_max`
   ran into it (the close used to wait for the client's next event).
   An empty streamed replacement whose end could not be allocated
   released the held upstream response even under `xngin_fail close`;
-  it now gets the fail policy's answer
+  it now gets the fail policy's answer. A body the module sends in
+  place of the upstream's on the response path (the fail-close 503,
+  a response deny page or `res-body`) no longer takes a `Content-Length` or
+  `Transfer-Encoding` from the request verdict's `res-hdr-set`, which
+  was meant for the upstream's response: a wrong length there made the
+  client misread the next response on the keep-alive connection. Such
+  a body now carries its own `Content-Length`, so with
+  `chunked_transfer_encoding off` the connection is no longer closed to
+  delimit it. The fail-close 503 that replaces a streamed replacement
+  (over `xngin_res_body_max`, or one that could not be finished) no
+  longer keeps the replacement's `Content-Encoding` and other
+  representation headers, and no fail-close 503 takes them from the
+  request verdict's `res-hdr-set` any more: a `Content-Encoding: gzip`
+  meant for the upstream's response made the client decode the plain
+  503 as gzip. A `res-hdr-set` header whose name or value could not be
+  allocated left a half-filled entry in the response headers, which
+  crashed the worker when they were walked or written; it is now
+  dropped whole
 - h2 fingerprint: the capture buffer (up to 8 KiB) and the header
   block buffer were freed only on the window-exceeded path; after a
   fingerprint completed they stayed allocated for the life of the

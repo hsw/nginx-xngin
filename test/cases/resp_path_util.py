@@ -313,7 +313,7 @@ async def run(self, reader, writer):
 
 async def repl(self, sid):
     self.w.write(xnap.enc_frame(xnap.FT_VERDICT, xnap.FL_FIN, sid, 0,
-                 sa.build_verdict({"action": "allow", "body_stream": 1})))
+                 sa.build_verdict(VERDICT)))
     await self.w.drain()
     for i in range(N):
         await asyncio.sleep(GAP)
@@ -351,14 +351,19 @@ asyncio.run(sa.main())
 '''
 
 
-def repl_agent_cmd(tmp_path, mode, n, gap_ms):
-    """go_agent= argv for Stack: the streamed-replacement agent."""
+def repl_agent_cmd(tmp_path, mode, n, gap_ms, res_hdr_set=None):
+    """go_agent= argv for Stack: the streamed-replacement agent.
+    res_hdr_set: response headers its verdict sets for the replacement"""
     import os
     import sys
     harness = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                            "..", "harness")
     script = os.path.join(str(tmp_path), "repl_agent.py")
     with open(script, "w") as f:
-        f.write(f"HARNESS = {harness!r}\n" + REPL_AGENT)
+        verdict = {"action": "allow", "body_stream": 1}
+        if res_hdr_set:
+            verdict["res_hdr_set"] = res_hdr_set
+        f.write(f"HARNESS = {harness!r}\nVERDICT = {verdict!r}\n"
+                + REPL_AGENT)
     return [sys.executable, script, mode, str(n), str(gap_ms),
             "--listen", "{listen}"]
