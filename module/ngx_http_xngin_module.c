@@ -49,6 +49,10 @@ static char *ngx_http_xngin_group_arg(ngx_conf_t *cf, ngx_str_t *field,
 
 static ngx_int_t ngx_http_xngin_handler(ngx_http_request_t *r);
 static void ngx_http_xngin_body_post(ngx_http_request_t *r);
+static void ngx_http_xngin_post_phases(ngx_http_request_t *r);
+#if (defined freenginx)
+static void ngx_http_xngin_run_phases_once(ngx_http_request_t *r);
+#endif
 static ngx_int_t ngx_http_xngin_terminal(ngx_http_request_t *r,
     ngx_http_xngin_ctx_t *ctx);
 static void ngx_http_xngin_req_cleanup(void *data);
@@ -2507,13 +2511,7 @@ ngx_http_xngin_body_post(ngx_http_request_t *r)
        posted so downstream phases can post subrequests (auth_request)
        back through the request conn handler */
     if (ctx->async || ctx->state == XNAP_ST_DONE) {
-        r->write_event_handler = ngx_http_core_run_phases;
-        if (r != r->main && r->connection->data != r) {
-            /* see ngx_http_xngin_resume: a posted conn event alone
-               cannot reach a suspended subrequest that is not c->data */
-            (void) ngx_http_post_request(r, NULL);
-        }
-        ngx_post_event(r->connection->write, &ngx_posted_events);
+        ngx_http_xngin_post_phases(r);
         return;
     }
 }
@@ -2705,7 +2703,16 @@ ngx_http_xngin_resume(ngx_http_request_t *r, ngx_int_t status)
      * which also runs posted requests — a synchronous run_phases from a
      * foreign event left auth_request/mirror subrequests parked forever.
      */
+    ngx_http_xngin_post_phases(r);
+}
+
+
+/* re-enter the phases from the request's posted write event */
+static void
+ngx_http_xngin_post_phases(ngx_http_request_t *r)
+{
     r->write_event_handler = ngx_http_core_run_phases;
+
     if (r != r->main && r->connection->data != r) {
         /* a suspended subrequest that is not c->data (one postponed
            behind another) has no conn event of its own: park it on the
@@ -2716,10 +2723,48 @@ ngx_http_xngin_resume(ngx_http_request_t *r, ngx_int_t status)
            itself: posting it too runs it again after it finished, and
            freenginx 1.30 leaves a finished subrequest's run_phases
            handler in place, so a file it served is sent twice */
+#if (defined freenginx)
+        r->write_event_handler = ngx_http_xngin_run_phases_once;
+#endif
         (void) ngx_http_post_request(r, NULL);
     }
+
     ngx_post_event(r->connection->write, &ngx_posted_events);
 }
+
+
+#if (defined freenginx)
+
+/*
+ * freenginx's ngx_http_post_request() queues a request that is already
+ * queued once more (nginx and Angie skip it).  The postpone filter that
+ * makes the subrequest active before its posted run queues it again,
+ * and freenginx 1.30 then serves it twice.  The first run drops the
+ * entries still queued for it: it stands for them, as the one entry
+ * nginx keeps does.
+ */
+static void
+ngx_http_xngin_run_phases_once(ngx_http_request_t *r)
+{
+    ngx_http_posted_request_t  **p;
+
+    r->write_event_handler = ngx_http_core_run_phases;
+
+    p = &r->main->posted_requests;
+
+    while (*p) {
+        if ((*p)->request == r) {
+            *p = (*p)->next;
+
+        } else {
+            p = &(*p)->next;
+        }
+    }
+
+    ngx_http_core_run_phases(r);
+}
+
+#endif
 
 static ngx_http_xngin_ctx_t *
 ngx_http_xngin_get_ctx(ngx_http_request_t *r, ngx_http_variable_value_t *v)
