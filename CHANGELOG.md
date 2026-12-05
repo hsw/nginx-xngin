@@ -304,6 +304,11 @@
   retry sent from a NULL buffer start, failing with a 502 on plain
   upstreams and crashing the worker on TLS upstreams. The replacement
   now rewinds like any other request body
+- `xngin_mode async`: the agent's verdict was dropped and its stream
+  slot stayed taken until the request ended, so under load async
+  steps were shed. The verdict now fills the log variables and frees
+  the slot; an agent that does not answer gets an ABORT at
+  `xngin_timeout`
 - A `Range` request on a response held by `xngin_response on` gets
   `200` and the full body. A response nginx ranges itself (static
   file, `proxy_force_ranges on`, cache) went out as a `206` header
@@ -521,6 +526,14 @@
   conn goroutine waited for that stream before cancelling the conn's
   context, so it never returned and its goroutines leaked. The conn
   now cancels its streams first, then stops the writer and waits
+- Rust SDK: `Server::listen("unix:/path")` deleted whatever was at the
+  path before binding: a regular file, a symlink, or the socket of an
+  agent still running there, which then lost its address. It now
+  removes only a stale socket, one that refuses a connect. A live
+  socket gets an `AddrInUse` error, anything else an `AlreadyExists`
+  error, both naming the path. Two agents starting at once on one
+  stale path can still race, so run one per path; on macOS and
+  FreeBSD a live socket with a full accept backlog can look stale
 - A request NOTIFY over the negotiated max frame size was encoded
   three times (twice in full, then slim) and left up to ~140 KiB per
   request in the request pool for the whole upstream wait. The slim
