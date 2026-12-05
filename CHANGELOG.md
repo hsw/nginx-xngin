@@ -534,6 +534,11 @@
   that write: the request's memory was freed while the thread still
   used it (keep-alive), or the connection was never closed. The request
   now ends once the write completes
+- `xngin_response on`: a response verdict whose `res-body` could not
+  be copied for lack of memory passed the upstream body as a plain
+  allow, also under `xngin_fail close`. The fail policy now answers,
+  with `$xngin_error` = `error` (also for a lost `action` or
+  `location`, which reported `proto`)
 - `xngin_response on`: an early allow verdict without `res-body` that
   came before the first body byte reached the hold (`aio_write on`
   delays it by the cache temp file write) was taken for a failed

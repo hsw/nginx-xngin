@@ -3695,6 +3695,7 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
     ngx_chain_t            *out;
     ngx_http_xngin_loc_conf_t *lcf;
     unsigned                 bstream = 0;
+    unsigned                 nomem = 0;
 
     if (rctx->tap) {
         /* async tap: the verdict is informational — it only stops the
@@ -3739,13 +3740,18 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
     while ((rc = ngx_xnap_rbuf_kv(&rb, &name, &v)) == NGX_OK) {
 
         if (name.len == 6 && ngx_memcmp(name.data, "action", 6) == 0) {
-            (void) ngx_http_xngin_pool_copy(r->pool, &action,
-                                            v.s.data, v.s.len);
+            if (ngx_http_xngin_pool_copy(r->pool, &action,
+                                         v.s.data, v.s.len) != NGX_OK)
+            {
+                nomem = 1;
+            }
         }
         else if (name.len == 6 && ngx_memcmp(name.data, "status", 6) == 0) {
             status = (ngx_int_t) v.i;
         }
         else if (name.len == 4 && ngx_memcmp(name.data, "body", 4) == 0) {
+            /* a deny whose page (or its content-type) is lost still
+               denies, with the status page */
             (void) ngx_http_xngin_pool_copy(r->pool, &body,
                                             v.s.data, v.s.len);
         }
@@ -3771,8 +3777,11 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
         else if (name.len == 8
                  && ngx_memcmp(name.data, "res-body", 8) == 0)
         {
-            (void) ngx_http_xngin_pool_copy(r->pool, &res_body,
-                                            v.s.data, v.s.len);
+            if (ngx_http_xngin_pool_copy(r->pool, &res_body,
+                                         v.s.data, v.s.len) != NGX_OK)
+            {
+                nomem = 1;
+            }
         }
         else if (name.len == 4 && ngx_memcmp(name.data, "vars", 4) == 0
                  && v.type == XNAP_VT_KVL)
@@ -3783,8 +3792,11 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
         else if (name.len == 8
                  && ngx_memcmp(name.data, "location", 8) == 0)
         {
-            (void) ngx_http_xngin_pool_copy(r->pool, &location,
-                                            v.s.data, v.s.len);
+            if (ngx_http_xngin_pool_copy(r->pool, &location,
+                                         v.s.data, v.s.len) != NGX_OK)
+            {
+                nomem = 1;
+            }
         }
         else if (name.len == 6 && ngx_memcmp(name.data, "reason", 6) == 0) {
             /* surfaces as $xngin_reason: same CR/LF/NUL check as vars */
@@ -3804,6 +3816,15 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
             /* TRUE or any nonzero uint opts in; FALSE/0 opts out */
             bstream = (v.type == XNAP_VT_TRUE || v.u != 0);
         }
+    }
+
+    if (nomem) {
+        /* the verdict can't be applied as sent: a lost res-body would
+           pass the upstream body as a plain allow.  Fail policy, as for
+           the other per-request alloc failures below, before the
+           verdict touches the response */
+        ngx_http_xngin_resp_fail_finish(rctx, "error");
+        return NGX_OK;
     }
 
     /* the response outcome IS the request's xngin action — a resp deny
