@@ -10,6 +10,7 @@ raw_exchange / split_responses: client side for wire-level checks
 (pipelined requests over one socket, framing parsed by hand).
 """
 
+import os
 import socket
 import threading
 import time
@@ -213,14 +214,14 @@ def split_responses(buf, head_only_first=False):
                     n = int(ln.split(b";")[0], 16)
                 except ValueError:
                     break
-                body += buf2[:n]
-                buf = buf2[n + 2:]
                 if n == 0:
                     # trailers until an empty line
-                    _, _, buf = buf.partition(b"\r\n") if \
-                        buf.startswith(b"\r\n") else \
-                        buf.partition(b"\r\n\r\n")
+                    _, _, buf = buf2.partition(b"\r\n") if \
+                        buf2.startswith(b"\r\n") else \
+                        buf2.partition(b"\r\n\r\n")
                     break
+                body += buf2[:n]
+                buf = buf2[n + 2:]
         else:
             body, buf = rest, b""
         out.append((status, hdrs, body))
@@ -243,6 +244,14 @@ def rules(res_default=None, res_rules=None, default=None, req_rules=None,
          "res_rules": res_rules or []}
     r.update(kw)
     return r
+
+
+def dead_sock(tag):
+    """a unix socket no agent listens on (a dead group member); *tag*
+    (a port, or an `addr:port` whose port is used) keeps the stacks of
+    one process apart"""
+    tag = str(tag).rsplit(":", 1)[-1]
+    return f"unix:/tmp/xngin-dead-{os.getpid()}-{tag}.sock"
 
 
 def wait_stat(agent, key, pred=bool, timeout=2.0):

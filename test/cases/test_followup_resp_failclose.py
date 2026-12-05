@@ -6,9 +6,8 @@ The upstream here is a second server{} in the same nginx, so the test
 controls response header sizes and Content-Encoding exactly.
 """
 
-import os
-
 import stacklib
+from resp_path_util import dead_sock
 
 DENY_RES = {"default": {"action": "allow"},
             "res_default": {"action": "deny", "status": 403},
@@ -68,7 +67,7 @@ def test_resp_group_never_connected_fails_closed(stack, tmp_path):
     unreachable since worker start is a down agent, not an agent
     without RESP support: fail close must answer 503."""
     up = stacklib.free_port()
-    dead = f"unix:/tmp/xngin-dead-{os.getpid()}-{up}.sock"
+    dead = dead_sock(up)
     s = stack(agents_rules=[ALLOW], server_blocks=_upstream(up),
               extra_groups={"dead": [dead]},
               loc_blocks=_loc(up, "xngin_response_group dead;")).start()

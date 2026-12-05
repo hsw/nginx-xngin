@@ -288,6 +288,37 @@ def test_auth_request_after_verdict(stack):
     assert st == 200
 
 
+@pytest.mark.skipif(not stacklib.HAVE_AUTH,
+                    reason="nginx built without auth_request_module")
+def test_auth_request_subrequest_inspected(stack):
+    """The auth subrequest's own location is inspected: its verdict
+    resumes it into the proxied answer auth_request reads, and a deny
+    there is the request's answer"""
+    rules = {"default": {"action": "allow"}, "rules": [
+        {"match": {"uri_contains": "/authz", "header": {"x-deny": "1"}},
+         "verdict": {"action": "deny", "status": 403}}]}
+    s = stack(agents_rules=[rules],
+              loc_extra="auth_request /authz;",
+              loc_blocks=("location = /authz { xngin_enable on; "
+                          "xngin_group waf; xngin_timeout 2s; "
+                          "proxy_pass http://backend; }")).start()
+    st, _, _ = s.request("/")
+    assert st == 200
+    deadline = time.monotonic() + 3
+    while s.agents[0].stats().get("notifies", 0) < 2:
+        assert time.monotonic() < deadline, "the auth subrequest was " \
+            "not inspected"
+        time.sleep(0.05)
+    st, _, _ = s.request("/", headers={"X-Deny": "1"})
+    assert st == 403
+    deadline = time.monotonic() + 3
+    while s.agents[0].stats().get("notifies", 0) < 4:
+        assert time.monotonic() < deadline, s.agents[0].stats()
+        time.sleep(0.05)
+    log = s.error_log()
+    assert "[alert]" not in log and "header already sent" not in log, log
+
+
 def test_client_abort_pending_stream_clean(stack):
     """M-2 regression: a client abort while a stream is pending tears
     the request down through ctx_abort — the best-effort ABORT and any
@@ -1416,6 +1447,53 @@ def test_mtls_plaintext_agent(stack):
     assert st == 503
 
 
+def test_mtls_ip_server_name_matches_ip_san(stack):
+    """ssl_server_name an IP address: the agent cert names it only in an
+    iPAddress SAN (CN is not the address), and the name check matches
+    it there, on servers whose own host check knows DNS names only
+    (Angie) too"""
+    s = stack(agents_rules=[ALLOW], mtls=True, timeout="1s",
+              agent_san="IP:127.0.0.1",
+              group_extra="ssl_server_name 127.0.0.1;").start()
+    assert s.request("/")[0] == 200
+    assert "certificate name mismatch" not in s.error_log()
+
+
+def test_mtls_ip_server_name_in_dns_san(stack):
+    """ssl_server_name an IP address the agent cert names only in a DNS
+    SAN: the server's own host check decides, as without the iPAddress
+    match. Angie and nginx before 1.31.7 take it; nginx 1.31.7+ and
+    freenginx 1.29.1+ match addresses against iPAddress SANs only"""
+    s = stack(agents_rules=[ALLOW], mtls=True, timeout="500ms",
+              agent_san="DNS:127.0.0.1", agent_ready=False,
+              group_extra="ssl_server_name 127.0.0.1;").start()
+    if stacklib.SSL_IP_NAME_IP_SAN_ONLY:
+        assert s.request("/")[0] == 503
+        deadline = time.monotonic() + 5
+        while "certificate name mismatch" not in s.error_log():
+            assert time.monotonic() < deadline, s.error_log()
+            time.sleep(0.05)
+        return
+    deadline = time.monotonic() + 5
+    while s.request("/")[0] != 200:
+        assert time.monotonic() < deadline, s.error_log()
+        time.sleep(0.1)
+    assert "certificate name mismatch" not in s.error_log()
+
+
+def test_mtls_ip_server_name_mismatch(stack):
+    """ssl_server_name an IP address the agent cert does not name: the
+    name check fails, the conn drops, fail-close -> 503"""
+    s = stack(agents_rules=[ALLOW], mtls=True, timeout="500ms",
+              agent_san="IP:127.0.0.1", agent_ready=False,
+              group_extra="ssl_server_name 127.0.0.2;").start()
+    assert s.request("/")[0] == 503
+    deadline = time.monotonic() + 5
+    while "certificate name mismatch" not in s.error_log():
+        assert time.monotonic() < deadline, s.error_log()
+        time.sleep(0.05)
+
+
 # ------------------------------------------------------------------ #
 # borrowed BODY payloads (zero-copy) + request cleanup                 #
 # ------------------------------------------------------------------ #
@@ -2022,6 +2100,69 @@ def test_resolve_rediscovery(stack):
             break
         time.sleep(0.5)
     assert st == 200, "agent never came up after DNS change"
+
+
+def test_resolve_uses_resolver_of_a_later_server(stack):
+    """a group referenced from a server{} without `resolver` and from a
+    later one with it re-resolves through the configured one: a server
+    with no resolver has none, even where the server (Angie) gives
+    every location one built from /etc/resolv.conf"""
+    dns = _DnsStub(lambda: "127.0.0.1")
+    port = stacklib.free_port()
+    s = stack(agents_rules=[ALLOW], tcp_agents=True,
+              server_hosts=["agent.test"], server_suffix=[" resolve"],
+              group_extra="resolve_interval 5s;",
+              server_blocks=(
+                  f"server {{ listen 127.0.0.1:{port}; "
+                  f"resolver 127.0.0.1:{dns.port} valid=1s; "
+                  "location / { xngin_enable on; xngin_group waf; "
+                  "proxy_pass http://backend; } }\n")).start()
+    assert "no resolver is configured" not in s.error_log()
+    for _ in range(40):
+        st, _, _ = s.request("/")
+        if st == 200:
+            break
+        time.sleep(0.25)
+    assert st == 200, "agent never came up through the server's resolver"
+    assert dns.queries >= 1
+
+
+@pytest.mark.skipif(not stacklib.IS_ANGIE,
+                    reason="resolver conf= is an Angie parameter")
+def test_resolve_uses_resolver_conf_file_of_server(stack, tmp_path):
+    """`resolver conf=<file>` with no inline name server, in a server{}
+    whose location references the group: the group re-resolves through
+    the file's name servers, unlike the implicit resolver Angie builds
+    from /etc/resolv.conf"""
+    rc = tmp_path / "resolv.test"
+    rc.write_text("nameserver 127.0.0.2\n")
+    port = stacklib.free_port()
+    s = stack(agents_rules=[ALLOW], tcp_agents=True,
+              server_hosts=["localhost"], server_suffix=[" resolve"],
+              group_extra="resolve_interval 5s;",
+              server_blocks=(
+                  f"server {{ listen 127.0.0.1:{port}; "
+                  f"resolver conf={rc}; "
+                  "location / { xngin_enable on; xngin_group waf; "
+                  "proxy_pass http://backend; } }\n")).start()
+    assert "no resolver is configured" not in s.error_log()
+    # nothing answers there: the query itself shows the resolver in use
+    deadline = time.monotonic() + 10
+    while "127.0.0.2:53" not in s.error_log():
+        assert time.monotonic() < deadline, s.error_log()
+        time.sleep(0.2)
+
+
+def test_resolve_without_resolver_warns(stack):
+    """no `resolver` anywhere: the group keeps its config-time addresses
+    and says so, on servers whose locations get an implicit resolver
+    from /etc/resolv.conf (Angie) too"""
+    s = stack(agents_rules=[ALLOW], tcp_agents=True,
+              server_hosts=["localhost"], server_suffix=[" resolve"],
+              group_extra="resolve_interval 5s;")
+    s.start()
+    assert 'group "waf" has resolve servers but no resolver is ' \
+        'configured' in s.error_log()
 
 
 def test_reresolve_of_connecting_conn_still_holds(stack):
@@ -3105,10 +3246,13 @@ def test_h2fp_skip_marks_notify(stack):
               srv_extra="xngin_h2_inspect on; http2 on;").start()
     sock = h2.connect("127.0.0.1", s.listen_port, use_ssl=False)
     try:
-        flood = [(2 * i + 5, False, 0, 16) for i in range(700)]
-        h2.h2_handshake(sock, H2_SETTINGS, H2_WINDOW, flood,
+        # an unknown frame type (RFC 9113 5.5: ignored) past the window;
+        # a PRIORITY flood would do too, but Angie still caps PRIORITY
+        # frames per conn and closes it before HEADERS
+        pad = h2.frame(0xFA, 0, 0, b"\0" * 9000)
+        h2.h2_handshake(sock, H2_SETTINGS, H2_WINDOW, [],
                         order=H2_ORDER, scheme="http",
-                        authority="127.0.0.1")
+                        authority="127.0.0.1", raw=pad)
     finally:
         sock.close()
     n = _last_notify(s.agents[0])
@@ -3423,6 +3567,29 @@ def test_ja4t(stack):
     assert "2" in kinds                # MSS option is always sent
     h = (s.agents[0].stats() or {}).get("hello") or {}
     assert h.get("ja4t") == jt
+
+
+def _have_mptcp():
+    try:
+        socket.socket(socket.AF_INET, socket.SOCK_STREAM, 262).close()
+        return True
+    except OSError:
+        return False
+
+
+@requires_ja4t
+@pytest.mark.skipif(not _have_mptcp(), reason="no MPTCP in this kernel")
+def test_ja4t_skips_multipath_listener(stack):
+    """an MPTCP listener ("listen ... multipath") takes no TCP_SAVE_SYN:
+    the module leaves it out instead of failing the setsockopt, and the
+    plain listener of the same server still captures SYNs"""
+    port = stacklib.free_port()
+    s = stack(agents_rules=[ALLOW],
+              srv_extra=(f"listen 127.0.0.1:{port} multipath;\n"
+                         "        xngin_tcp_inspect on;")).start()
+    assert "TCP_SAVE_SYN" not in s.error_log(), s.error_log()
+    assert s.request("/")[0] == 200
+    assert _last_notify(s.agents[0]).get("ja4t")
 
 
 @requires_ja4t

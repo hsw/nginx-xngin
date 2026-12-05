@@ -9,6 +9,9 @@ on a block page, upstream trailers appended to it.
 
 import http.client
 
+import pytest
+
+import stacklib
 from resp_path_util import (chunk, http_resp, raw_backend,  # noqa: F401
                             raw_exchange, repl_agent_cmd, rules,
                             slow_handler, xloc)
@@ -121,6 +124,8 @@ def test_deny_drops_upstream_entity_headers(stack, raw_backend):
     assert h.get("content-type") != ["application/pdf"], h
 
 
+@pytest.mark.skipif(not stacklib.HAVE_PROXY_TRAILERS,
+                    reason="no proxy_pass_trailers in this server")
 def test_deny_drops_upstream_trailers(stack, raw_backend):
     """Item 5 / RP-16: with proxy_pass_trailers on, a response deny ends
     with the upstream trailers (X-Secret). After the fix: no upstream
