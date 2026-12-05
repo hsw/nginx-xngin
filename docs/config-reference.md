@@ -224,9 +224,10 @@ memory zone the module adds when at least one `xngin_agent_group` is
 configured. Every worker counts into it, so whichever worker answers
 reports the whole nginx instance: one scrape target per instance is
 enough. A counted event costs one atomic increment; a gauge is a plain
-store into the worker's own slot. The zone is named `xngin_stats`: a
-zone of that name declared by another module fails the configuration
-("already declared for a different use"). Without an agent group there
+store into the worker's own slot. The zone is named `xngin_stats`: any
+other zone of that name (`xngin_cache_zone` and `xngin_ban_zone`
+included) fails the configuration ("already declared for a different
+use"). Without an agent group there
 is no zone: JSON lists no groups, and the Prometheus output has only the
 verdict-cache families (an empty body without `xngin_cache_zone`). The
 verdict-cache counters live in the cache zone and were instance-wide
@@ -311,9 +312,10 @@ is not reported.
 A truncated tap counts one reason: the one that ended it, except that a
 final frame dropped for send-queue room counts as `queue` whatever cut
 the copy (the agent lost bytes it would have had). A tap whose `LAST`
-could not be queued ends with `ABORT` and counts no reason. Taps that
-end with `ABORT` are not counted anywhere; `$xngin_tap` shows them per
-request.
+could not be queued ends with `ABORT` and counts no reason. A tap that
+ends without `LAST` (the request ended first, the agent sent ABORT or
+its conn was lost) stays in `tap_sent` and has no counter of its own;
+`$xngin_tap` shows it as `aborted` per request.
 
 **Agent gauges** (labels `group`, `agent`, plus the one shown), summed
 over every worker:
