@@ -1302,7 +1302,7 @@ ngx_http_xngin_syn_eligible(ngx_listening_t *ls)
     }
 
     /* MPTCP ("listen ... multipath") rejects TCP_SAVE_SYN */
-#if (defined angie_version)
+#if (defined angie_version || defined freenginx)
     if (ls->multipath) {
         return 0;
     }

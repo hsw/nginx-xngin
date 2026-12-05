@@ -3490,6 +3490,29 @@ def test_ja4t(stack):
     assert h.get("ja4t") == jt
 
 
+def _have_mptcp():
+    try:
+        socket.socket(socket.AF_INET, socket.SOCK_STREAM, 262).close()
+        return True
+    except OSError:
+        return False
+
+
+@requires_ja4t
+@pytest.mark.skipif(not _have_mptcp(), reason="no MPTCP in this kernel")
+def test_ja4t_skips_multipath_listener(stack):
+    """an MPTCP listener ("listen ... multipath") takes no TCP_SAVE_SYN:
+    the module leaves it out instead of failing the setsockopt, and the
+    plain listener of the same server still captures SYNs"""
+    port = stacklib.free_port()
+    s = stack(agents_rules=[ALLOW],
+              srv_extra=(f"listen 127.0.0.1:{port} multipath;\n"
+                         "        xngin_tcp_inspect on;")).start()
+    assert "TCP_SAVE_SYN" not in s.error_log(), s.error_log()
+    assert s.request("/")[0] == 200
+    assert _last_notify(s.agents[0]).get("ja4t")
+
+
 @requires_ja4t
 def test_ja4t_off(stack):
     """without xngin_tcp_inspect there is no ja4t field."""
