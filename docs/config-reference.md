@@ -363,6 +363,14 @@ Prometheus series; requests through it are served as usual. A later
 reload with room brings them back; what such a group counted meanwhile
 is not reported.
 
+**`master_process off`.** A reload in single-process mode leaves the
+running configuration in charge: nginx keeps its agent and client
+connections and starts none for the new one, yet unmaps the old zone
+when the new configuration resizes or drops it. So from the first
+reload on, the running configuration counts into nothing: its groups
+and agents show `"stats":false` and have no Prometheus series until
+nginx is restarted. With a master process reloads behave as above.
+
 **JSON** (`xngin_status;`):
 
 ```json

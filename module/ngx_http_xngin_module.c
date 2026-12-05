@@ -1906,6 +1906,13 @@ ngx_http_xngin_timeout_check(ngx_conf_t *cf, void *post, void *data)
 }
 
 
+/* the config whose agent conns this process runs (init_process).  With
+   master_process off a reload leaves it running: nginx keeps the old
+   cycle with its connections and timers, and runs no init_process for
+   the new one */
+static ngx_http_xngin_main_conf_t  *ngx_http_xngin_running;
+
+
 /* listeners + ls->handler only exist after ngx_http_optimize_servers,
    which runs after http postconfig — hook the ls swap at init_module */
 static ngx_int_t
@@ -1913,6 +1920,13 @@ ngx_http_xngin_init_module(ngx_cycle_t *cycle)
 {
     if (ngx_http_xngin_h2fp_init(cycle) != NGX_OK) {
         return NGX_ERROR;
+    }
+
+    /* a reload with master_process off, past the point where it can
+       fail: the old xngin_stats zone is unmapped next when the new
+       config resizes or drops it */
+    if (ngx_process == NGX_PROCESS_SINGLE && ngx_http_xngin_running) {
+        ngx_http_xngin_stats_detach(ngx_http_xngin_running);
     }
 
     return NGX_OK;
@@ -1938,6 +1952,8 @@ ngx_http_xngin_init_process(ngx_cycle_t *cycle)
     /* before the conns exist: they publish into the slots */
     ngx_http_xngin_gauges_claim(mmcf, cycle);
 
+    ngx_http_xngin_running = mmcf;
+
     return ngx_http_xngin_conn_init_worker(mmcf, cycle);
 }
 
@@ -1947,7 +1963,9 @@ ngx_http_xngin_exit_process(ngx_cycle_t *cycle)
 {
     ngx_http_xngin_main_conf_t *mmcf;
 
-    mmcf = ngx_http_cycle_get_module_main_conf(cycle, ngx_http_xngin_module);
+    /* the running config, not the cycle's: with master_process off
+       the cycle may be a reload's, whose conns were never started */
+    mmcf = ngx_http_xngin_running;
     if (mmcf == NULL) {
         return;
     }

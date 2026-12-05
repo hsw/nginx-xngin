@@ -816,6 +816,38 @@ ngx_http_xngin_gauges_release(ngx_http_xngin_main_conf_t *mmcf)
 }
 
 
+/* master_process off: nginx keeps the cycle a reload replaces running
+   (its agent conns and their timers, its client connections), yet
+   unmaps its xngin_stats zone when the new config resizes or drops it.
+   Called while the zone is still mapped: frees this process's slots
+   and takes the config off the zone; its counters and gauges are left
+   out from here on ("stats":false) */
+void
+ngx_http_xngin_stats_detach(ngx_http_xngin_main_conf_t *mmcf)
+{
+    ngx_uint_t               i, j;
+    ngx_http_xngin_group_t **g;
+    ngx_http_xngin_agent_t  *a;
+
+    if (mmcf->groups == NULL) {
+        return;
+    }
+
+    ngx_http_xngin_gauges_release(mmcf);
+
+    g = mmcf->groups->elts;
+
+    for (i = 0; i < mmcf->groups->nelts; i++) {
+        g[i]->stats = &ngx_http_xngin_stats_void;
+
+        a = g[i]->agents.elts;
+        for (j = 0; j < g[i]->agents.nelts; j++) {
+            a[j].gauges = NULL;
+        }
+    }
+}
+
+
 typedef struct {
     ngx_atomic_uint_t        ready;
     ngx_atomic_uint_t        down;

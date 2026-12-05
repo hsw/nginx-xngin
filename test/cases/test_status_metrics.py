@@ -1349,3 +1349,91 @@ def test_status_format_argument(tmp_path):
         r.stderr
     r = check("json prometheus")
     assert r.returncode != 0 and "invalid number of arguments" in r.stderr
+
+
+# ---- master_process off: a reload keeps the old cycle running --------
+
+def _single_stack(stack):
+    """master_process off, a short ping interval: the running config's
+    agent conn pings every second, the dead group's conn retries its
+    connect; /shed/ counts on a keepalive client connection"""
+    s = stack(agents_rules=[ALLOW], group_extra="ping_interval 1s;",
+              loglevel="notice", extra_groups={DEAD: [_dead_sock()]},
+              loc_blocks=LOCS + "location = /st { xngin_status; }",
+              main_extra="log_format pidlog '$pid $uri $status';")
+    with open(s.conf) as f:
+        conf = f.read()
+    with open(s.conf, "w") as f:
+        f.write(conf.replace("master_process on;", "master_process off;"))
+    return s.start()
+
+
+def _kget(kc, path):
+    kc.request("GET", path)
+    r = kc.getresponse()
+    return r.status, r.read()
+
+
+@pytest.mark.parametrize("to", ["grown", "no_groups"])
+def test_single_process_reload_new_zone(stack, to):
+    """with master_process off nginx keeps the replaced cycle running
+    after a reload: its agent conns with their timers, its keepalive
+    client connections.  A reload that resizes the xngin_stats zone (an
+    agent added) or drops it (no group left) unmaps the old segment, so
+    the running config is taken off the zone: its counters and gauges
+    are left out from then on"""
+    s = _single_stack(stack)
+    pid = s.master_pid()
+    assert not s.worker_pids()
+
+    # a keepalive client connection of the old cycle
+    kc = http.client.HTTPConnection("127.0.0.1", s.listen_port, timeout=5)
+    assert _kget(kc, "/shed/1")[0] == 200
+    st, body = _kget(kc, "/st")
+    assert st == 200 and _group(json.loads(body), DEAD)["shed"] == 1, body
+
+    with open(s.conf) as f:
+        conf = f.read()
+    if to == "grown":
+        line = f"server {s.agents[0].addr};"
+        assert line in conf
+        conf = conf.replace(line, f"{line} server {_dead_sock()};", 1)
+    else:
+        conf = (_bare_conf(s.root, s.listen_port, "")
+                .replace(f"listen 127.0.0.1:{s.listen_port};",
+                         f"listen {s.listen_port};")
+                .replace("worker_processes 1;",
+                         "worker_processes 1;\nmaster_process off;"))
+    with open(s.conf, "w") as f:
+        f.write(conf)
+    os.kill(pid, signal.SIGHUP)
+    _until(lambda: "reconfiguring" in s.error_log(),
+           why=lambda: s.error_log()[-2000:])
+
+    def stays_up(sec):
+        end = time.monotonic() + sec
+        while time.monotonic() < end:
+            assert stacklib._alive(pid), s.error_log()[-2000:]
+            time.sleep(0.1)
+
+    # the old cycle's pings (one a second) and connect retries, then
+    # requests of its own: a counted step and a status read
+    stays_up(3.5)
+    # its proxy_pass gets no connection: nginx never set up the new
+    # cycle's connections (no init_process), hence a 500 and alerts
+    assert _kget(kc, "/shed/2")[0] in (200, 500)
+    st, body = _kget(kc, "/st")
+    kc.close()
+    doc = json.loads(body)
+    assert st == 200 and all(g["stats"] is False for g in doc["groups"]) \
+        and all(a["stats"] is False
+                for g in doc["groups"] for a in g["agents"]), body
+    stays_up(1)
+    log = s.error_log()
+    if to == "no_groups":
+        with open(os.path.join(s.root, "error.log")) as f:
+            log += f.read()
+    bad = [l for l in log.splitlines()
+           if re.search(r"\[(emerg|alert)\]", l)
+           and "worker_connections are not enough" not in l]
+    assert not bad, log
