@@ -1,12 +1,13 @@
 //! Server-level tests over tokio duplex streams: handshake, head-of-line
 //! independence, the early-verdict path, body sinks and the tap budget.
 
+use std::os::unix::fs::FileTypeExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
 use tokio::sync::{Notify, Semaphore};
 
 use crate::proto::*;
@@ -24,7 +25,7 @@ pub(crate) fn notify_payload(msg: &str, kvs: &[(&str, Value)]) -> Vec<u8> {
     p
 }
 
-async fn send(c: &mut DuplexStream, f: &Frame) {
+async fn send(c: &mut (impl AsyncWrite + Unpin), f: &Frame) {
     c.write_all(&f.marshal()).await.unwrap();
 }
 
@@ -32,7 +33,11 @@ async fn send(c: &mut DuplexStream, f: &Frame) {
 /// callers can assert on ordering, including the frames that arrived
 /// behind the match (reading on to a frame boundary), so a negative
 /// check never misses one.
-async fn read_through(c: &mut DuplexStream, want_typ: u8, want_sid: u64) -> Vec<Frame> {
+async fn read_through(
+    c: &mut (impl AsyncRead + Unpin),
+    want_typ: u8,
+    want_sid: u64,
+) -> Vec<Frame> {
     let mut buf = Vec::new();
     let mut out = Vec::new();
     let mut found = false;
@@ -86,7 +91,7 @@ fn spawn_server<H: AgentHandler>(srv: Server<H>) -> (DuplexStream, Arc<ServerSta
     (client, stats)
 }
 
-async fn handshake(c: &mut DuplexStream) {
+async fn handshake(c: &mut (impl AsyncRead + AsyncWrite + Unpin)) {
     send(
         c,
         &Frame::new(FT_ENGINE_HELLO, 0, 0, 0, {
@@ -773,6 +778,46 @@ async fn non_utf8_header_and_name_reach_sinks() {
     assert_eq!(
         *log.lock().unwrap(),
         [Ev::Chunk(b"ab".to_vec()), Ev::Finish(false), Ev::Drop]
+    );
+}
+
+#[tokio::test]
+async fn tap_nested_past_the_cap_reaches_no_sink() {
+    // a tap NOTIFY with a KVL 33 levels deep: the owned decoder refuses
+    // it and drops the stream, so the view must not offer it to
+    // body_sink either; the conn stays up and a 32-level tap reaches
+    // the sink
+    let log: Log = Default::default();
+    let seen: SinkSeen = Default::default();
+    let mut c = spawn_conn(RawSinker {
+        log: log.clone(),
+        seen: seen.clone(),
+    });
+    handshake(&mut c).await;
+    let deep = |levels| {
+        notify_payload(
+            "http-response",
+            &[
+                ("uri", Value::Str("/".into())),
+                ("deep", crate::proto_tests::nested_kvl(levels)),
+            ],
+        )
+    };
+    send(&mut c, &Frame::new(FT_NOTIFY, TAP, 1, 0, deep(MAX_KVL_DEPTH + 1))).await;
+    send(&mut c, &body(1, FL_BODY_LAST, 0, b"ab")).await;
+    let fs = settle(&mut c).await;
+    assert_eq!(verdict_sids(&fs), Vec::<u64>::new());
+    assert!(seen.lock().unwrap().is_none(), "offered to body_sink");
+    assert!(log.lock().unwrap().is_empty());
+
+    send(&mut c, &Frame::new(FT_NOTIFY, TAP, 3, 0, deep(MAX_KVL_DEPTH))).await;
+    send(&mut c, &body(3, FL_BODY_LAST, 0, b"cd")).await;
+    let fs = settle(&mut c).await;
+    assert_eq!(verdict_sids(&fs), Vec::<u64>::new(), "went to handle");
+    assert!(seen.lock().unwrap().is_some(), "no body_sink");
+    assert_eq!(
+        *log.lock().unwrap(),
+        [Ev::Chunk(b"cd".to_vec()), Ev::Finish(false), Ev::Drop]
     );
 }
 
@@ -2122,4 +2167,283 @@ async fn conn_close_ends_streams_awaiting_last() {
         .unwrap();
     assert_eq!(n, 0, "unexpected frames after close");
     assert!(!handled.load(Ordering::SeqCst), "handle ran without LAST");
+}
+
+/// An accept error does not end the listener. `EMFILE` (no descriptor
+/// for the next conn) is counted and waited out; an aborted conn is
+/// skipped. The conn accepted after them gets its handshake.
+#[tokio::test]
+async fn accept_errors_do_not_end_the_listener() {
+    use std::collections::VecDeque;
+    use std::io::{Error, ErrorKind};
+
+    let srv = server_with(
+        Gated {
+            gate: Arc::new(Notify::new()),
+        },
+        256,
+        None,
+    );
+    let (stats, cfg) = (srv.stats(), srv.conn_cfg());
+    let (mut client, server) = tokio::io::duplex(64 * 1024);
+    let emfile = || Error::from_raw_os_error(24); // EMFILE on Linux and BSDs
+    let mut script: VecDeque<std::io::Result<Box<dyn Io>>> = VecDeque::from([
+        Err(emfile()),
+        Err(emfile()),
+        Err(Error::from(ErrorKind::ConnectionAborted)),
+        Ok(Box::new(server) as Box<dyn Io>),
+    ]);
+    let accept = move || {
+        let next = script.pop_front();
+        async move {
+            match next {
+                Some(r) => r,
+                None => std::future::pending().await,
+            }
+        }
+    };
+
+    let t0 = std::time::Instant::now();
+    let task = tokio::spawn(accept_loop(accept, Arc::new(srv.handler), cfg));
+    tokio::time::timeout(Duration::from_secs(5), handshake(&mut client))
+        .await
+        .expect("the conn after the accept errors is served");
+    assert!(t0.elapsed() >= 2 * ACCEPT_PAUSE, "{:?}", t0.elapsed());
+    assert_eq!(stats.accept_errors(), 2);
+    assert!(!task.is_finished());
+    task.abort();
+}
+
+/// The pause after an accept error needs no timer: a runtime built
+/// with `enable_io()` alone goes through it and serves the next conn.
+#[test]
+fn accept_pause_runs_without_a_timer() {
+    use std::collections::VecDeque;
+    use std::io::Error;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()
+        .unwrap();
+    let (done, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        rt.block_on(async {
+            let srv = server_with(
+                Gated {
+                    gate: Arc::new(Notify::new()),
+                },
+                256,
+                None,
+            );
+            let (stats, cfg) = (srv.stats(), srv.conn_cfg());
+            let (mut client, server) = tokio::io::duplex(64 * 1024);
+            let mut script: VecDeque<std::io::Result<Box<dyn Io>>> = VecDeque::from([
+                Err(Error::from_raw_os_error(24)), // EMFILE
+                Ok(Box::new(server) as Box<dyn Io>),
+            ]);
+            let accept = move || {
+                let next = script.pop_front();
+                async move {
+                    match next {
+                        Some(r) => r,
+                        None => std::future::pending().await,
+                    }
+                }
+            };
+            tokio::spawn(accept_loop(accept, Arc::new(srv.handler), cfg));
+            // handshake() and read_through() time out with tokio::time
+            let mut hello = Vec::new();
+            enc_kv(&mut hello, "version", &Value::Uint(VERSION as u64));
+            send(&mut client, &Frame::new(FT_ENGINE_HELLO, 0, 0, 0, hello)).await;
+            let mut buf = Vec::new();
+            loop {
+                assert!(client.read_buf(&mut buf).await.unwrap() > 0, "conn closed");
+                if feed(&mut buf)
+                    .unwrap()
+                    .iter()
+                    .any(|f| f.typ == FT_AGENT_HELLO)
+                {
+                    break;
+                }
+            }
+            done.send(stats.accept_errors()).unwrap();
+        });
+    });
+    // no timer in that runtime: the deadline is kept out here
+    let errors = wait
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the conn after the accept error is served");
+    assert_eq!(errors, 1);
+}
+
+/// A fresh, empty directory for one test's unix socket path.
+fn listen_dir(name: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir()
+        .join(format!("xngin-listen-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+/// `listen("unix:…")` must not delete what is not a socket: a regular
+/// file, or a symlink (even one to a socket), stays as it was and the
+/// error names the path.
+#[tokio::test]
+async fn unix_listen_refuses_a_path_that_is_not_a_socket() {
+    let d = listen_dir("refuse");
+    let file = d.join("file");
+    std::fs::write(&file, b"keep me").unwrap();
+    let sock = d.join("sock");
+    let _l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    let to_file = d.join("to-file");
+    std::os::unix::fs::symlink(&file, &to_file).unwrap();
+    let to_sock = d.join("to-sock");
+    std::os::unix::fs::symlink(&sock, &to_sock).unwrap();
+
+    for p in [&file, &to_file, &to_sock] {
+        let addr = format!("unix:{}", p.display());
+        // Bound the wait: a listen that took the path serves forever.
+        let r = tokio::time::timeout(
+            Duration::from_secs(2),
+            Server::new(EchoHeader).listen(&addr),
+        )
+        .await;
+        let e = r
+            .unwrap_or_else(|_| panic!("{addr}: listen took the path"))
+            .unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists, "{addr}");
+        assert!(e.to_string().contains(&addr), "{addr}: {e}");
+    }
+    assert_eq!(std::fs::read(&file).unwrap(), b"keep me");
+    for l in [&to_file, &to_sock] {
+        assert!(std::fs::symlink_metadata(l).unwrap().is_symlink());
+    }
+    assert!(std::fs::symlink_metadata(&sock).unwrap().file_type().is_socket());
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// A socket left by an earlier run is removed, and the new listener
+/// takes its path.
+#[tokio::test]
+async fn unix_listen_replaces_a_stale_socket() {
+    let d = listen_dir("stale");
+    let sock = d.join("sock");
+    // std does not unlink on drop: the file outlives its listener.
+    drop(std::os::unix::net::UnixListener::bind(&sock).unwrap());
+    assert!(tokio::net::UnixStream::connect(&sock).await.is_err());
+
+    let addr = format!("unix:{}", sock.display());
+    let srv = tokio::spawn(async move { Server::new(EchoHeader).listen(&addr).await });
+    let mut up = false;
+    for _ in 0..200 {
+        if tokio::net::UnixStream::connect(&sock).await.is_ok() {
+            up = true;
+            break;
+        }
+        assert!(!srv.is_finished(), "listen ended: {:?}", srv.await);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    srv.abort();
+    assert!(up, "no listener took the stale socket's path");
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// A second server started on a running one's path is refused, and the
+/// first keeps its path and keeps accepting.
+#[tokio::test]
+async fn unix_listen_refuses_a_running_servers_socket() {
+    let d = listen_dir("live");
+    let sock = d.join("sock");
+    let addr = format!("unix:{}", sock.display());
+    let a = addr.clone();
+    let first = tokio::spawn(async move { Server::new(EchoHeader).listen(&a).await });
+    let mut up = false;
+    for _ in 0..200 {
+        if tokio::net::UnixStream::connect(&sock).await.is_ok() {
+            up = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(up, "the first server never listened");
+    let ino = std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&sock).unwrap());
+
+    let r = tokio::time::timeout(
+        Duration::from_secs(2),
+        Server::new(EchoHeader).listen(&addr),
+    )
+    .await;
+    let e = r
+        .unwrap_or_else(|_| panic!("{addr}: the second server took the path"))
+        .unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::AddrInUse, "{e}");
+    assert!(e.to_string().contains(&addr), "{e}");
+
+    // the same socket file, and the first server still on it: a new
+    // conn completes the handshake
+    let m = std::fs::metadata(&sock).unwrap();
+    assert_eq!(std::os::unix::fs::MetadataExt::ino(&m), ino);
+    assert!(!first.is_finished());
+    let mut c = tokio::net::UnixStream::connect(&sock).await.unwrap();
+    handshake(&mut c).await;
+    first.abort();
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// `unix:` with a leading NUL is a Linux abstract address: no file to
+/// check or remove, and the listener binds it.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn unix_listen_binds_an_abstract_address() {
+    let name = format!("\0xngin-listen-{}-abstract", std::process::id());
+    let addr = format!("unix:{name}");
+    let srv = tokio::spawn(async move { Server::new(EchoHeader).listen(&addr).await });
+    let mut c = None;
+    for _ in 0..200 {
+        if let Ok(s) = tokio::net::UnixStream::connect(&name).await {
+            c = Some(s);
+            break;
+        }
+        assert!(!srv.is_finished(), "listen ended: {:?}", srv.await);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let mut c = c.expect("no listener on the abstract address");
+    handshake(&mut c).await;
+    srv.abort();
+}
+
+/// Between the probe and the unlink the stale socket is checked again:
+/// only the same socket (dev and inode) is removed, not a file or a new
+/// server's socket put in its place.
+#[test]
+fn stale_socket_is_removed_only_while_unchanged() {
+    let d = listen_dir("recheck");
+    let sock = d.join("sock");
+    let p = sock.to_str().unwrap();
+    let bind = || drop(std::os::unix::net::UnixListener::bind(&sock).unwrap());
+
+    bind();
+    let probed = std::fs::symlink_metadata(&sock).unwrap();
+    still_the_socket(p, &probed).unwrap();
+
+    // a new socket at the path: another inode (the old one is moved
+    // aside, not freed, so its number cannot be reused)
+    std::fs::rename(&sock, d.join("old")).unwrap();
+    bind();
+    let e = still_the_socket(p, &probed).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists, "{e}");
+    assert!(e.to_string().contains(p), "{e}");
+
+    // a regular file at the path
+    let probed = std::fs::symlink_metadata(&sock).unwrap();
+    std::fs::remove_file(&sock).unwrap();
+    std::fs::write(&sock, b"x").unwrap();
+    let e = still_the_socket(p, &probed).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists, "{e}");
+
+    // gone: the lstat error, with the path
+    std::fs::remove_file(&sock).unwrap();
+    let e = still_the_socket(p, &probed).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}");
+    std::fs::remove_dir_all(&d).unwrap();
 }

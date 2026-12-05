@@ -215,6 +215,29 @@ fn view_rejects_malformed_payloads() {
 }
 
 #[test]
+fn view_caps_kvl_nesting_like_the_owned_codec() {
+    // 32 levels pass both; at 33 both refuse the NOTIFY, top-level or
+    // in a field after others
+    for (levels, ok) in [(MAX_KVL_DEPTH, true), (MAX_KVL_DEPTH + 1, false)] {
+        let p = payload(
+            "http-response",
+            &[
+                ("uri", Value::Str("/".into())),
+                ("deep", crate::proto_tests::nested_kvl(levels)),
+            ],
+        );
+        let view = NotifyView::parse(&p, 0);
+        let owned = parse_notify(&p);
+        assert_eq!(view.is_ok(), ok, "{levels} levels");
+        assert_eq!(owned.is_ok(), ok, "{levels} levels");
+        if let (Err(v), Err(o)) = (view, owned) {
+            assert_eq!(v.0, o.0);
+            assert!(v.0.contains("deep"), "{v}");
+        }
+    }
+}
+
+#[test]
 fn to_value_decodes_like_the_owned_codec() {
     // a KVL whose key is not UTF-8: the view keeps it (lookups are on
     // bytes), the owned conversion decodes it lossily like Reader::value

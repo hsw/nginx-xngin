@@ -65,6 +65,9 @@
 #define XNAP_CAP_PUSH   0x10
 
 #define XNAP_DEFAULT_MAX_FRAME  16384
+/* deepest KVL nesting in an agent frame (SPEC §3.2); a payload's KVL
+   value is level 1 */
+#define XNAP_MAX_KVL_DEPTH      32
 /* smallest max-frame-size an AGENT_HELLO may set: a NOTIFY with no
  * request headers is ~240 bytes, so this leaves room for a few */
 #define XNAP_MIN_MAX_FRAME      1024
@@ -202,6 +205,7 @@ ngx_int_t  ngx_xnap_rbuf_val(ngx_xnap_rbuf_t *rb, ngx_xnap_val_t *v);
 ngx_int_t  ngx_xnap_rbuf_kv(ngx_xnap_rbuf_t *rb, ngx_str_t *name,
             ngx_xnap_val_t *v);
 ngx_int_t  ngx_xnap_rbuf_strlist_next(ngx_xnap_rbuf_t *rb, ngx_str_t *s);
+ngx_int_t  ngx_xnap_kvl_depth_check(u_char *payload, size_t len);
 
 size_t     ngx_xnap_varint_len(uint64_t v);
 
@@ -402,6 +406,9 @@ struct ngx_http_xngin_ctx_s {
     uint64_t                  stream_id;
     uint64_t                  frame_id;
     ngx_event_t              *timer;
+    ngx_event_t              *atimer;     /* async step's stream: frees
+                                             its slot if no verdict */
+    ngx_msec_t                atimeout;
 
     ngx_int_t                 status;     /* rc returned when resumed */
     ngx_uint_t                state;
@@ -424,11 +431,21 @@ struct ngx_http_xngin_ctx_s {
                                                 stream via the request
                                                 body filter (req) or
                                                 resp_collect (resp) */
+    unsigned                  stream_async:1;  /* the stream on ctx->conn
+                                                is an async step's: the
+                                                chain moved on (state
+                                                DONE) but its verdict is
+                                                still read, log fields
+                                                only */
     unsigned                  stream_failed:1; /* agent conn died while
                                                 streaming; resolve in
                                                 body_post/resp_collect */
     unsigned                  resp_body_done:1; /* upstream finished the
                                                 response body */
+    unsigned                  resp_logged:1;   /* a response verdict set
+                                                the log fields; an async
+                                                request verdict keeps
+                                                off them */
     unsigned                  early_close:1;   /* terminal verdict while
                                                 the upload is in flight:
                                                 answer now, drop the body
@@ -730,6 +747,11 @@ ngx_int_t   ngx_http_xngin_advance(ngx_http_request_t *r,
                 ngx_http_xngin_ctx_t *ctx,
                 ngx_http_xngin_loc_conf_t *lcf);
 void        ngx_http_xngin_ctx_abort(ngx_http_xngin_ctx_t *ctx);
+void        ngx_http_xngin_async_release(ngx_http_xngin_ctx_t *ctx,
+                ngx_uint_t abort);
+void        ngx_http_xngin_async_drop(ngx_http_xngin_ctx_t *ctx);
+void        ngx_http_xngin_async_arm(ngx_http_request_t *r,
+                ngx_http_xngin_ctx_t *ctx, ngx_msec_t timeout);
 void        ngx_http_xngin_park(ngx_http_xngin_ctx_t *ctx,
                 ngx_http_xngin_group_t *g);
 void        ngx_http_xngin_unpark(ngx_http_xngin_ctx_t *ctx);

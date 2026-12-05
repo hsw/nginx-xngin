@@ -31,7 +31,7 @@ extern ngx_module_t ngx_http_range_body_filter_module;
 
 
 static ngx_int_t ngx_http_xngin_early_hints_filter(ngx_http_request_t *r);
-static void    ngx_http_xngin_resp_terminate(ngx_http_request_t *r);
+static void    ngx_http_xngin_resp_terminate(ngx_http_xngin_ctx_t *ctx);
 static void    ngx_http_xngin_resp_timeout(ngx_event_t *ev);
 static void    ngx_http_xngin_resp_finalize_ev(ngx_event_t *ev);
 static ngx_int_t ngx_http_xngin_resp_dispatch(ngx_http_xngin_ctx_t *rctx);
@@ -718,7 +718,7 @@ ngx_http_xngin_resp_abort_ev(ngx_event_t *ev)
 {
     ngx_http_xngin_ctx_t *rctx = ev->data;
 
-    ngx_http_xngin_resp_terminate(rctx->parent->r);
+    ngx_http_xngin_resp_terminate(rctx->parent);
 }
 
 
@@ -729,17 +729,53 @@ ngx_http_xngin_resp_abort_ev(ngx_event_t *ev)
    count==1 the request pool frees mid-sweep (ASan: UAF on cln->next).
    Stock paths never see this: they reach terminate through
    ngx_http_upstream_finalize_request, which disarms the hook first.
-   A spare ref while an upstream finalize is pending keeps the pool
-   alive — terminate_handler's count force-reset reaps it, and on a
-   clean close upstream's own pending finalize consumes it. */
+
+   Ref accounting while upstream is live: one ref belongs to
+   upstream's own pending finalize; this finalize needs one more.
+   - hold ref still counted (resp_counted): it backs this finalize.
+     A clean close (the special-response page, a release rc) consumes
+     it in close_request and upstream's finalize then reaches the
+     keep-alive at count 1.  A spare here would never be consumed and
+     pins the conn.  Clear the flag first so resp_abort can't drop the
+     same ref again in a terminate sweep.
+   - hold ref already dropped (unhold_filter): take a spare, consumed
+     by this finalize's close or reaped by terminate_handler's count
+     force-reset.
+   - terminate-bound rc (NGX_ERROR, c->error): spare too, as before —
+     terminate_handler force-resets the count, so it can't leak. */
 static void
-ngx_http_xngin_resp_finalize(ngx_http_request_t *r, ngx_int_t rc)
+ngx_http_xngin_resp_finalize(ngx_http_xngin_ctx_t *ctx, ngx_int_t rc)
 {
-    if (r->upstream != NULL && r->upstream->cleanup != NULL) {
+    ngx_http_request_t  *r = ctx->r;
+    ngx_connection_t    *c = r->connection;
+    ngx_uint_t           held = ctx->resp_counted;
+
+    ctx->resp_counted = 0;
+
+    if (held && rc >= NGX_HTTP_SPECIAL_RESPONSE && !r->connection->error
+        && r->upstream != NULL && r->upstream->cleanup != NULL)
+    {
+        /* the module answers in place of a held upstream response (a
+           status-only deny, a 416): end the upstream first, as
+           proxy_intercept_errors does, or the rest of its body is
+           passed on after the page.  Its finalize (NGX_DONE) drops
+           upstream's own ref and clears u->cleanup; the hold ref
+           backs this finalize, so no spare below */
+        (*r->upstream->cleanup)(r);
+    }
+
+    if (r->upstream != NULL && r->upstream->cleanup != NULL
+        && (!held || rc == NGX_ERROR || r->connection->error))
+    {
         r->main->count++;
     }
 
     ngx_http_finalize_request(r, rc);
+
+    /* a terminate-bound finalize (408/444/499, NGX_ERROR, c->error set
+       by the page write) only queues terminate_handler on
+       posted_requests; nothing on this foreign event runs it */
+    ngx_http_run_posted_requests(c);
 }
 
 
@@ -753,12 +789,14 @@ ngx_http_xngin_resp_finalize(ngx_http_request_t *r, ngx_int_t rc)
    producer handler exists — without one terminate closes inline and
    the event's conn dies with it. */
 static void
-ngx_http_xngin_resp_terminate(ngx_http_request_t *r)
+ngx_http_xngin_resp_terminate(ngx_http_xngin_ctx_t *ctx)
 {
+    ngx_http_request_t  *r = ctx->r;
+
     if (r->main->write_event_handler != NULL) {
         ngx_post_event(r->connection->write, &ngx_posted_events);
     }
-    ngx_http_xngin_resp_finalize(r, NGX_ERROR);
+    ngx_http_xngin_resp_finalize(ctx, NGX_ERROR);
 }
 
 
@@ -770,8 +808,7 @@ ngx_http_xngin_resp_finalize_ev(ngx_event_t *ev)
 {
     ngx_http_xngin_ctx_t *rctx = ev->data;
 
-    rctx->parent->resp_counted = 0;
-    ngx_http_xngin_resp_finalize(rctx->parent->r, NGX_OK);
+    ngx_http_xngin_resp_finalize(rctx->parent, NGX_OK);
 }
 
 
@@ -831,26 +868,25 @@ ngx_http_xngin_resp_finish(ngx_http_xngin_ctx_t *ctx)
                upstream conn and releases the keep-alive slot instead
                of pinning it until upstream EOF (and terminate's own
                handler force-resets count, reaping the request) */
-            ctx->resp_counted = 0;
-            ngx_http_xngin_resp_terminate(r);
+            ngx_http_xngin_resp_terminate(ctx);
+            return;
         }
         /* no terminal answer: if upstream is still running its own
            finalize completes the request — drop the hold ref so that
            close reaches 0; if the producer is gone the ref is consumed
            by a finalize here (this is event context — safe to close) */
         if (ctx->resp_counted) {
-            ctx->resp_counted = 0;
             if (r->upstream != NULL && r->upstream->cleanup != NULL) {
                 r->main->count--;
+                ctx->resp_counted = 0;
             } else {
-                ngx_http_xngin_resp_finalize(r, NGX_OK);
+                ngx_http_xngin_resp_finalize(ctx, NGX_OK);
             }
         }
         return;
     }
 
-    ctx->resp_counted = 0;
-    ngx_http_xngin_resp_finalize(r, NGX_OK);
+    ngx_http_xngin_resp_finalize(ctx, NGX_OK);
 }
 
 
@@ -1217,6 +1253,11 @@ ngx_http_xngin_header_filter(ngx_http_request_t *r)
 
         ctx->resp_hold = 1;
         ctx->resp_held_tail = &ctx->resp_held;
+        /* a held response ignores the client's Range (200, full body):
+           the range body filter above us passes the body unranged before
+           the range header filter below us runs at release, which would
+           otherwise send a 206 header over the whole held body */
+        r->allow_ranges = 0;
         /* park on a count ref, NOT the buffered bit: the divert installs
            test_reading, which 499s a half-closed client mid-hold even
            under proxy_ignore_client_abort.  A count ref parks with the
@@ -2697,11 +2738,11 @@ ngx_http_xngin_resp_timeout(ngx_event_t *ev)
 
     rc = ngx_http_xngin_resp_fail(rctx, "timeout");
     if (rc == NGX_ERROR) {
-        ngx_http_xngin_resp_terminate(rctx->parent->r);
+        ngx_http_xngin_resp_terminate(rctx->parent);
         return;
     }
     if (rc >= NGX_HTTP_SPECIAL_RESPONSE) {
-        ngx_http_xngin_resp_finalize(rctx->parent->r, rc);
+        ngx_http_xngin_resp_finalize(rctx->parent, rc);
         return;
     }
     ngx_http_xngin_resp_finish(rctx->parent);
@@ -2742,11 +2783,11 @@ ngx_http_xngin_resp_conn_failed(ngx_http_xngin_ctx_t *rctx)
 
     rc = ngx_http_xngin_resp_fail(rctx, "down");
     if (rc == NGX_ERROR) {
-        ngx_http_xngin_resp_terminate(rctx->parent->r);
+        ngx_http_xngin_resp_terminate(rctx->parent);
         return;
     }
     if (rc >= NGX_HTTP_SPECIAL_RESPONSE) {
-        ngx_http_xngin_resp_finalize(rctx->parent->r, rc);
+        ngx_http_xngin_resp_finalize(rctx->parent, rc);
         return;
     }
     ngx_http_xngin_resp_finish(rctx->parent);
@@ -2925,8 +2966,10 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
     }
 
     /* the response outcome IS the request's xngin action — a resp deny
-       must log act=deny, not the request verdict's allow */
+       must log act=deny, not the request verdict's allow.  A late async
+       request verdict leaves these log fields alone from now on */
     ctx->action = action;
+    ctx->resp_logged = 1;
 
     /* a module-generated body (deny, res-body, streamed replacement)
        voids the upstream's representation headers — scrub them before
@@ -2967,8 +3010,7 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
             ctx->resp_sent = 1;
             ctx->own_resp = 1;      /* also past an error_page hop */
             ctx->res_body_set = 0;
-            ctx->resp_counted = 0;
-            ngx_http_xngin_resp_finalize(r, r->headers_out.status);
+            ngx_http_xngin_resp_finalize(ctx, r->headers_out.status);
             return NGX_OK;
         }
 
@@ -2983,11 +3025,11 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
 
         rc = ngx_http_xngin_resp_release(ctx, out);
         if (rc == NGX_ERROR) {
-            ngx_http_xngin_resp_terminate(r);
+            ngx_http_xngin_resp_terminate(ctx);
             return NGX_OK;
         }
         if (rc >= NGX_HTTP_SPECIAL_RESPONSE) {
-            ngx_http_xngin_resp_finalize(r, rc);
+            ngx_http_xngin_resp_finalize(ctx, rc);
             return NGX_OK;
         }
         ngx_http_xngin_resp_finish(ctx);
@@ -3034,11 +3076,11 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
 
         rc = ngx_http_xngin_resp_release(ctx, out);
         if (rc == NGX_ERROR) {
-            ngx_http_xngin_resp_terminate(r);
+            ngx_http_xngin_resp_terminate(ctx);
             return NGX_OK;
         }
         if (rc >= NGX_HTTP_SPECIAL_RESPONSE) {
-            ngx_http_xngin_resp_finalize(r, rc);
+            ngx_http_xngin_resp_finalize(ctx, rc);
             return NGX_OK;
         }
         ngx_http_xngin_resp_finish(ctx);
@@ -3095,11 +3137,11 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
 
     rc = ngx_http_xngin_resp_release(ctx, out);
     if (rc == NGX_ERROR) {
-        ngx_http_xngin_resp_terminate(r);
+        ngx_http_xngin_resp_terminate(ctx);
         return NGX_OK;
     }
     if (rc >= NGX_HTTP_SPECIAL_RESPONSE) {
-        ngx_http_xngin_resp_finalize(r, rc);
+        ngx_http_xngin_resp_finalize(ctx, rc);
         return NGX_OK;
     }
     ngx_http_xngin_resp_finish(ctx);
@@ -3125,11 +3167,11 @@ ngx_http_xngin_resp_repl_done(ngx_http_xngin_ctx_t *rctx)
                a bare return parks the request on the count ref forever */
             rc = ngx_http_xngin_resp_release(ctx, ctx->resp_held);
             if (rc == NGX_ERROR) {
-                ngx_http_xngin_resp_terminate(r);
+                ngx_http_xngin_resp_terminate(ctx);
                 return;
             }
             if (rc >= NGX_HTTP_SPECIAL_RESPONSE) {
-                ngx_http_xngin_resp_finalize(r, rc);
+                ngx_http_xngin_resp_finalize(ctx, rc);
                 return;
             }
             ngx_http_xngin_resp_finish(ctx);
@@ -3145,11 +3187,11 @@ ngx_http_xngin_resp_repl_done(ngx_http_xngin_ctx_t *rctx)
     ctx->res_body_set = 1;   /* release clears C-L/ETag */
     rc = ngx_http_xngin_resp_release(ctx, rctx->repl);
     if (rc == NGX_ERROR) {
-        ngx_http_xngin_resp_terminate(r);
+        ngx_http_xngin_resp_terminate(ctx);
         return;
     }
     if (rc >= NGX_HTTP_SPECIAL_RESPONSE) {
-        ngx_http_xngin_resp_finalize(r, rc);
+        ngx_http_xngin_resp_finalize(ctx, rc);
         return;
     }
     ngx_http_xngin_resp_finish(ctx);

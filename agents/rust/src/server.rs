@@ -315,6 +315,7 @@ pub struct Server<H> {
 #[derive(Debug, Default)]
 pub struct ServerStats {
     taps_skipped: AtomicU64,
+    accept_errors: AtomicU64,
 }
 
 impl ServerStats {
@@ -327,6 +328,18 @@ impl ServerStats {
 
     fn count_skipped_tap(&self) {
         self.taps_skipped.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Accept errors the listener survived (see [`Server::listen`]):
+    /// out of descriptors or memory, for one. Each one also delayed the
+    /// next accept by 100 ms; a connection aborted or reset before it
+    /// was taken is not counted.
+    pub fn accept_errors(&self) -> u64 {
+        self.accept_errors.load(Ordering::Relaxed)
+    }
+
+    fn count_accept_error(&self) {
+        self.accept_errors.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -373,28 +386,110 @@ impl<H: AgentHandler> Server<H> {
     }
 
     /// `addr` = "unix:/path" or "tcp:host:port" / "tcp:port".
+    ///
+    /// Returns only if it cannot bind (an error from the checks below
+    /// included): an error on one accept does not end it (see
+    /// [`ServerStats::accept_errors`]).
+    ///
+    /// A stale socket at a `unix:` path (left by an earlier run: a
+    /// connect to it is refused) is removed before binding. A socket a
+    /// server still accepts on, or anything else there, a symlink
+    /// included, is left alone and `listen` returns an error naming the
+    /// path (`AddrInUse` for a live socket). A path starting with NUL
+    /// is a Linux abstract address and is bound as is.
+    ///
+    /// Limits: two servers starting at once on the same stale path can
+    /// still race (there is no lock file), so run one instance per
+    /// path. On macOS and FreeBSD a live socket whose accept backlog is
+    /// full refuses a connect too, and looks stale there; Linux fails
+    /// that connect with `EAGAIN`, which counts as in use.
     pub async fn listen(self, addr: &str) -> std::io::Result<()> {
         let cfg = self.conn_cfg();
         let handler = Arc::new(self.handler);
 
         if let Some(path) = addr.strip_prefix("unix:") {
-            let _ = std::fs::remove_file(path);
-            let l = UnixListener::bind(path)?;
-            loop {
-                let (sock, _) = l.accept().await?;
-                tokio::spawn(conn(Box::new(sock), handler.clone(), cfg.clone()));
+            // a leading NUL is a Linux abstract address: no file
+            if !path.starts_with('\0') {
+                remove_stale_socket(path).await?;
             }
+            let l = UnixListener::bind(path)?;
+            accept_loop(
+                || async { Ok(Box::new(l.accept().await?.0) as Box<dyn Io>) },
+                handler,
+                cfg,
+            )
+            .await
         } else {
             let a = addr.strip_prefix("tcp:").unwrap_or(addr);
             let a = if a.contains(':') { a.to_string() }
                     else { format!("0.0.0.0:{a}") };
             let l = TcpListener::bind(&a).await?;
-            loop {
-                let (sock, _) = l.accept().await?;
-                let _ = sock.set_nodelay(true);
-                tokio::spawn(conn(Box::new(sock), handler.clone(), cfg.clone()));
-            }
+            accept_loop(
+                || async {
+                    let (sock, _) = l.accept().await?;
+                    let _ = sock.set_nodelay(true);
+                    Ok(Box::new(sock) as Box<dyn Io>)
+                },
+                handler,
+                cfg,
+            )
+            .await
         }
+    }
+}
+
+/// Clear `path` for a bind. Nothing there: fine. A socket that refuses
+/// a connect is stale and removed; one that accepts it belongs to a
+/// running server and is refused, as is anything but a socket.
+/// `symlink_metadata` does not follow a symlink, so a link to a socket
+/// is refused too.
+async fn remove_stale_socket(path: &str) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    use std::os::unix::fs::FileTypeExt;
+
+    let with_path = |e: Error| Error::new(e.kind(), format!("unix:{path}: {e}"));
+    let probed = match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_socket() => m,
+        Ok(_) => {
+            return Err(Error::new(
+                ErrorKind::AlreadyExists,
+                format!("unix:{path}: exists and is not a socket"),
+            ))
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(with_path(e)),
+    };
+    // non-blocking: a server whose backlog is full fails the connect
+    // (EAGAIN) rather than stall it, and is refused all the same
+    match tokio::net::UnixStream::connect(path).await {
+        Ok(_) => Err(Error::new(
+            ErrorKind::AddrInUse,
+            format!("unix:{path}: in use by a running server"),
+        )),
+        Err(e) if e.kind() == ErrorKind::ConnectionRefused => {
+            still_the_socket(path, &probed)?;
+            std::fs::remove_file(path).map_err(with_path)
+        }
+        Err(e) => Err(with_path(e)),
+    }
+}
+
+/// `path` is still the socket `probed` described: the one that refused
+/// the connect. A file or socket put in its place since (a new server's)
+/// gets `AlreadyExists`, so it is not removed.
+pub(crate) fn still_the_socket(path: &str, probed: &std::fs::Metadata) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    let m = std::fs::symlink_metadata(path)
+        .map_err(|e| Error::new(e.kind(), format!("unix:{path}: {e}")))?;
+    if m.file_type().is_socket() && (m.dev(), m.ino()) == (probed.dev(), probed.ino()) {
+        Ok(())
+    } else {
+        Err(Error::new(
+            ErrorKind::AlreadyExists,
+            format!("unix:{path}: replaced while it was checked"),
+        ))
     }
 }
 
@@ -437,6 +532,59 @@ impl Drop for EndStreams {
             Err(e) => std::mem::take(&mut *e.into_inner()),
         };
         drop(open);
+    }
+}
+
+/// How long the accept loop waits after an accept error that is not
+/// one connection's own. Out of descriptors (`EMFILE`, `ENFILE`) or
+/// memory, every accept fails until something is freed, so retrying at
+/// once would spin.
+pub(crate) const ACCEPT_PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// The loop behind [`Server::listen`]: a task for each conn `accept`
+/// yields, until the task running it is dropped. An accept error does
+/// not end it, as that would end the agent. A connection's own error
+/// (aborted or reset before it was taken) is skipped; any other is
+/// counted ([`ServerStats::accept_errors`]), the first of a run is
+/// written to stderr, and the loop waits [`ACCEPT_PAUSE`] before the
+/// next accept.
+pub(crate) async fn accept_loop<H, F, Fut>(
+    mut accept: F,
+    handler: Arc<H>,
+    cfg: Arc<ConnCfg>,
+) -> std::io::Result<()>
+where
+    H: AgentHandler,
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<Box<dyn Io>>>,
+{
+    use std::io::ErrorKind::{ConnectionAborted, ConnectionReset, Interrupted};
+    use std::io::Write as _;
+
+    let mut failing = false;
+    loop {
+        match accept().await {
+            Ok(sock) => {
+                failing = false;
+                tokio::spawn(conn(sock, handler.clone(), cfg.clone()));
+            }
+            Err(e) if matches!(e.kind(), ConnectionAborted | ConnectionReset | Interrupted) => {}
+            Err(e) => {
+                cfg.stats.count_accept_error();
+                if !failing {
+                    failing = true;
+                    // not eprintln!: it panics if stderr is gone
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "xngin: accept: {e}; retrying every {} ms",
+                        ACCEPT_PAUSE.as_millis()
+                    );
+                }
+                // on the blocking pool, not tokio::time: a runtime built
+                // without enable_time() has no timer, and its sleep panics
+                let _ = tokio::task::spawn_blocking(|| std::thread::sleep(ACCEPT_PAUSE)).await;
+            }
+        }
     }
 }
 

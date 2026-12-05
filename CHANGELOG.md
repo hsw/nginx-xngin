@@ -15,6 +15,13 @@
   `decode_body`/`Request::decoded_body` (Rust),
   `DecodeBody`/`Request.DecodedBody` (Go). The module no longer links
   zlib or libbrotlidec
+- KVL values nest at most 32 levels deep (SPEC §3.2); a deeper frame
+  is malformed. The Rust and Go SDK decoders return a protocol error
+  for it instead of recursing once per level (a deep enough NOTIFY
+  overflowed the Rust decoder's stack); a Rust tap's `NotifyView`
+  refuses it too, so such a tap never reaches `body_sink`. The engine
+  closes an agent conn whose AGENT_HELLO, VERDICT or CONTROL nests
+  deeper, as for a bad frame header; it never recursed into KVLs
 - Config bounds checked at load: `server ... weight=` is 1–256;
   `xngin_timeout` and the per-step `timeout=` are 1ms–10m (`0` was
   accepted); the agent conns every worker opens (`keepalive` ×
@@ -298,6 +305,50 @@
   instead of only under eviction pressure
 
 ### Fixed
+- Both SDKs: `Server::listen` (Rust) and `Server.Serve` (Go) returned
+  on any accept error, so an agent out of file descriptors (`EMFILE`)
+  stopped serving, and usually exited. Rust now waits 100 ms after an
+  accept error and accepts again; a conn aborted or reset before it was
+  taken is skipped at once. The errors are counted in
+  `ServerStats::accept_errors`, and the first of a run is written to
+  stderr. Go does the same for a temporary error (`EMFILE`, `ENFILE`),
+  as `net/http` does, and logs it through `Server.Logger`; any other
+  error, the listener's close included, still ends `Serve`
+- An `xngin_response on` deny without a body (nginx renders the
+  status page) that came while the upstream was still sending let the
+  rest of the denied upstream body follow the page to the client, and
+  took one request ref that nothing released, so the connection stayed
+  open after the upstream finished and a pipelined or keep-alive
+  request on it was never answered. The module now ends the upstream
+  before it answers in its place (as `proxy_intercept_errors` does),
+  and the extra ref is gone. A deny with 408, 444 or 499, or one whose
+  page write failed, only queued nginx's terminate handler, and
+  nothing ran it until the client sent more: the connection (or h2
+  stream) stayed open and the request went unlogged. It now closes at
+  once
+- h2 fingerprint: the capture buffer (up to 8 KiB) and the header
+  block buffer were freed only on the window-exceeded path; after a
+  fingerprint completed they stayed allocated for the life of the
+  connection. Both are freed once the fingerprint is done, and the
+  header block buffer frees its old copy when it grows
+- A deny or fail-close verdict for a client that had already gone
+  finalized the request as 499 but nothing ran the posted terminate:
+  the request, its log line and the client fd stayed until the next
+  event on that conn (CLOSE-WAIT). It now closes at once
+- `xngin_mode async`: the agent's verdict was dropped and its stream
+  slot stayed taken until the request ended, so under load async
+  steps were shed. The verdict now fills the log variables and frees
+  the slot; an agent that does not answer gets an ABORT at
+  `xngin_timeout`
+- A `Range` request on a response held by `xngin_response on` gets
+  `200` and the full body. A response nginx ranges itself (static
+  file, `proxy_force_ranges on`, cache) went out as a `206` header
+  followed by the whole held body, which split the response on a
+  keep-alive conn. An unsatisfiable `Range` on a held response now
+  gets the same `200` instead of `416`, and nginx no longer adds
+  `Accept-Ranges: bytes` to a held response. On responses an
+  `xngin_response on` location does not hold, nginx honours `Range`
+  also when it is not the last request header (#34)
 - JA4H: the cookie field count had no cap. A Cookie of `;` is one
   field per byte, each one pushed into a doubling array and sorted, so
   any client could buy a large sort and pool allocation per request.
@@ -506,6 +557,14 @@
   conn goroutine waited for that stream before cancelling the conn's
   context, so it never returned and its goroutines leaked. The conn
   now cancels its streams first, then stops the writer and waits
+- Rust SDK: `Server::listen("unix:/path")` deleted whatever was at the
+  path before binding: a regular file, a symlink, or the socket of an
+  agent still running there, which then lost its address. It now
+  removes only a stale socket, one that refuses a connect. A live
+  socket gets an `AddrInUse` error, anything else an `AlreadyExists`
+  error, both naming the path. Two agents starting at once on one
+  stale path can still race, so run one per path; on macOS and
+  FreeBSD a live socket with a full accept backlog can look stale
 - A request NOTIFY over the negotiated max frame size was encoded
   three times (twice in full, then slim) and left up to ~140 KiB per
   request in the request pool for the whole upstream wait. The slim

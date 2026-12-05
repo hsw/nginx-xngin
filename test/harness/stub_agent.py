@@ -16,7 +16,7 @@ Rules JSON format:
                   "body": "no", "content_type": "text/plain",
                   "location": "https://x/", "hdr_set": {"k": "v"},
                   "hdr_unset": ["h"], "vars": {"k": "v"},
-                  "cache_ttl": 30, "score": 42},
+                  "cache_ttl": 30, "score": 42, "raw_kv_hex": "0178..."},
       "behavior": {"delay_ms": 100, "drop": false, "abort": false,
                    "garbage": false, "raw_hex": "0608000000..."}
     }
@@ -242,6 +242,9 @@ def build_verdict(v):
     if "vars" in v:
         payload += xnap.enc_kv("vars",
                                [(k, vv) for k, vv in v["vars"].items()])
+    for name, tag, hexval in v.get("raw_kv", []):
+        # a field with an arbitrary type tag and value bytes
+        payload += xnap.enc_kv(name, xnap.Raw(tag, bytes.fromhex(hexval)))
     if "cache_ttl" in v:
         payload += xnap.enc_kv("cache-ttl", xnap.Raw(
             xnap.VT_UINT32, xnap.enc_varint(v["cache_ttl"])))
@@ -257,6 +260,9 @@ def build_verdict(v):
     if "score" in v:
         payload += xnap.enc_kv("score", xnap.Raw(
             xnap.VT_INT32, xnap.enc_svarint(v["score"])))
+    if "raw_kv_hex" in v:
+        # pre-encoded KV entries, appended as is (wire-level tests)
+        payload += bytes.fromhex(v["raw_kv_hex"])
     return bytes(payload)
 
 

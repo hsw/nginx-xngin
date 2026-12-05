@@ -23,10 +23,11 @@ def _pipe(port, first, method="GET", extra=""):
             f"Connection: close\r\n\r\n").encode()
 
 
-def test_unsatisfiable_range_416_not_raw_body(stack, raw_backend):
-    """Item 2 / RP-5: an unsatisfiable Range on a held response must give
-    the 416 page, not the raw upstream body without a status line
-    (response splitting). After the fix: 416, then the /next response."""
+def test_unsatisfiable_range_held_not_raw_body(stack, raw_backend):
+    """Item 2: an unsatisfiable Range on a held response must not give
+    the raw upstream body without a status line (response splitting).
+    A held response ignores Range (#34): 200 with the full body, then
+    the /next response."""
     be = raw_backend({"/f": lambda c, r: c.sendall(http_resp(
         200, {"Content-Type": "application/octet-stream"}, INJECT))})
     blocks = (xloc("/f", f"proxy_force_ranges on; "
@@ -36,8 +37,8 @@ def test_unsatisfiable_range_416_not_raw_body(stack, raw_backend):
         s.listen_port, _pipe(s.listen_port, "/f",
                              extra="Range: bytes=999999-\r\n"))
     resps, tail = split_responses(wire)
-    assert b"X-Injected" not in wire, wire[:200]
-    assert [r[0] for r in resps] == [416, 200], wire[:200]
+    assert [r[0] for r in resps] == [200, 200], wire[:200]
+    assert resps[0][2] == INJECT and tail == b"", wire[:200]
     assert resps[1][2] == b"SECOND\n"
 
 

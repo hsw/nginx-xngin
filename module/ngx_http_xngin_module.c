@@ -2023,22 +2023,29 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
 
     /* upstream must never see the client's Range while responses are
        held: a 206 window would be inspected alone and windows still
-       reassemble client-side.  The headers_in.range slot survives the
-       elt removal, so nginx's range filter still answers the client.
-       Main request only: a subrequest is never held and shares the
-       main request's header list.  Async leaves the upstream request
-       alone */
+       reassemble client-side.  headers_in.range keeps a copy of the
+       elt, so nginx's range filter still answers the client on a
+       response that is not held (a held one ignores Range, see the
+       header filter).  Main request only: a subrequest is never held
+       and shares the main request's header list.  Async leaves the
+       upstream request alone */
     if (lcf->response == XNAP_RESP_ON && lcf->group
         && r->headers_in.range && r == r->main)
     {
         ngx_str_t         range = ngx_string("range");
-        ngx_table_elt_t  *saved = r->headers_in.range;
+        ngx_table_elt_t  *keep;
+
+        /* hdr_unset moves the list tail into the removed elt's slot:
+           a pointer to that slot would name another header (#11 item 7) */
+        keep = ngx_palloc(r->pool, sizeof(ngx_table_elt_t));
+        if (keep == NULL) {
+            return NGX_HTTP_INTERNAL_SERVER_ERROR;
+        }
+        *keep = *r->headers_in.range;
+        keep->next = NULL;
 
         ngx_http_xngin_hdr_unset(r, &range);
-        /* the swapped-out elt keeps its bytes in the dead zone past
-           nelts; nothing pushes onto headers_in again, so repointing
-           the slot at it stays valid for the whole request */
-        r->headers_in.range = saved;
+        r->headers_in.range = keep;
     }
 
     ctx = ngx_http_get_module_ctx(r, ngx_http_xngin_module);
@@ -2397,7 +2404,12 @@ ngx_http_xngin_advance(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
             return 1;
         }
 
-        ctx->step++;   /* async step: fire-and-forget, keep walking */
+        /* async step: fire-and-forget, keep walking.  The stream stays
+           on ctx until its verdict (logged only) or the step timeout
+           frees the slot; a later dispatch dels it first */
+        ngx_http_xngin_async_arm(r, ctx,
+                                 ngx_http_xngin_step_timeout(lcf, ctx));
+        ctx->step++;
     }
 
     ctx->state = XNAP_ST_DONE;
@@ -2649,7 +2661,14 @@ ngx_http_xngin_resume(ngx_http_request_t *r, ngx_int_t status)
             /* fail/deny resolved from a foreign event for a client
                that already left: emitting a 503 is wasted work and
                mislabels the log — record the close as 499 instead */
+            ngx_connection_t *c = r->connection;
+
+            /* finalize only posts terminate_handler (the request has a
+               write handler); from this foreign event nothing else runs
+               posted requests — without this the request, its log line
+               and the client fd stay until the next client event */
             ngx_http_finalize_request(r, NGX_HTTP_CLIENT_CLOSED_REQUEST);
+            ngx_http_run_posted_requests(c);
             return;
         }
 
