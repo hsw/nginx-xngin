@@ -987,7 +987,7 @@ static size_t
 ngx_http_xngin_status_bound(ngx_http_xngin_main_conf_t *mmcf)
 {
     ngx_uint_t               i, j;
-    ngx_http_xngin_group_t  *g;
+    ngx_http_xngin_group_t  *g, **gp;
     ngx_http_xngin_agent_t  *a;
     ngx_http_xngin_conn_t   *c;
     size_t                   n = 1024;
@@ -996,14 +996,15 @@ ngx_http_xngin_status_bound(ngx_http_xngin_main_conf_t *mmcf)
         return n;
     }
 
-    g = mmcf->groups->elts;
+    gp = mmcf->groups->elts;
     for (i = 0; i < mmcf->groups->nelts; i++) {
+        g = gp[i];
         /* the counters and tap_trunc, each a key of at most 24 chars
            + a number */
-        n += ngx_http_xngin_json_len(&g[i].name) + 64
+        n += ngx_http_xngin_json_len(&g->name) + 64
              + (XNAP_NSTATS + 1) * (24 + NGX_ATOMIC_T_LEN);
-        a = g[i].agents.elts;
-        for (j = 0; j < g[i].agents.nelts; j++) {
+        a = g->agents.elts;
+        for (j = 0; j < g->agents.nelts; j++) {
             /* the address, keys, 4 gauges */
             n += ngx_http_xngin_json_len(&a[j].url_text) + 160
                  + 4 * NGX_ATOMIC_T_LEN;
@@ -1021,7 +1022,7 @@ ngx_int_t
 ngx_http_xngin_status_handler(ngx_http_request_t *r)
 {
     ngx_http_xngin_main_conf_t   *mmcf;
-    ngx_http_xngin_group_t       *g;
+    ngx_http_xngin_group_t       *g, **gp;
     ngx_http_xngin_group_stats_t *st;
     ngx_http_xngin_agent_t       *a;
     ngx_http_xngin_conn_t        *c;
@@ -1053,16 +1054,18 @@ ngx_http_xngin_status_handler(ngx_http_request_t *r)
     p = ngx_cpymem(p, ",\"groups\":[", sizeof(",\"groups\":[") - 1);
 
     if (mmcf->groups) {
-        g = mmcf->groups->elts;
+        gp = mmcf->groups->elts;
         for (i = 0; i < mmcf->groups->nelts; i++) {
+            g = gp[i];
+
             if (i) {
                 *p++ = ',';
             }
 
             p = ngx_cpymem(p, "{\"name\":", sizeof("{\"name\":") - 1);
-            p = ngx_http_xngin_json_str(p, &g[i].name);
+            p = ngx_http_xngin_json_str(p, &g->name);
 
-            st = g[i].stats;
+            st = g->stats;
 
             if (st == &ngx_http_xngin_stats_void) {
                 /* no room in the zone: no instance-wide counters */
@@ -1093,8 +1096,8 @@ ngx_http_xngin_status_handler(ngx_http_request_t *r)
 
             p = ngx_cpymem(p, ",\"agents\":[", sizeof(",\"agents\":[") - 1);
 
-            a = g[i].agents.elts;
-            for (j = 0; j < g[i].agents.nelts; j++) {
+            a = g->agents.elts;
+            for (j = 0; j < g->agents.nelts; j++) {
                 if (j) {
                     *p++ = ',';
                 }
