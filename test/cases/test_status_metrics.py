@@ -14,6 +14,7 @@ import urllib.request
 import pytest
 
 import stacklib
+from resp_tap_util import Backend, group_stat, raw_get, wait_stats
 from stacklib import free_port
 
 ALLOW = {"default": {"action": "allow"}, "rules": []}
@@ -304,3 +305,111 @@ def test_rename_reloads_reuse_room(stack):
 
 def _group(doc, name):
     return next(g for g in doc["groups"] if g["name"] == name)
+
+
+# ---- tap truncation reasons ------------------------------------------
+
+TRUNC = ("tap_trunc_cap", "tap_trunc_file", "tap_trunc_queue",
+         "tap_trunc_timeout")
+CT = {"Content-Type": "text/html"}
+
+
+def _big(n=200 * 1024):
+    return b"<html>" + bytes(
+        (i * 7 + 13) % 251 for i in range(n)).replace(b"<", b"x") + b"</html>"
+
+
+def _tap_loc(port, extra):
+    return (f"location /t/ {{ xngin_group waf; xngin_response async; "
+            f"{extra} proxy_pass http://127.0.0.1:{port}; }}\n"
+            "location = /status { xngin_status; }\n")
+
+
+def _trunc_after(s, uri, n=1):
+    """the group's reason counters once n taps for uri have ended LAST
+    at the agent (each is counted when its LAST is queued)"""
+    st = wait_stats(s.agents[0], lambda x: sum(
+        uri in (r.get("uri") or "") and r["last"]
+        for r in x["res_streams"]) >= n, 10)
+    rs = [r for r in st["res_streams"] if uri in (r.get("uri") or "")]
+    assert len(rs) == n and all(r["last"] and r["trunc"] for r in rs), rs
+    g = group_stat(s)
+    assert g["tap_trunc"] == sum(g[k] for k in TRUNC), g
+    return tuple(g[k] for k in TRUNC), g
+
+
+def test_trunc_reason_cap(stack):
+    """a body over xngin_res_body_max counts as cap only"""
+    src = _big()
+    be = Backend({"/t/cl": {"headers": CT, "body": src},
+                  "/t/ch": {"headers": CT, "body": src,
+                            "mode": "chunked", "chunk": 3000}})
+    try:
+        s = stack(agents_rules=[ALLOW], loc_blocks=_tap_loc(
+            be.port, "xngin_res_body_max 64k;")).start()
+        for u in ("/t/cl", "/t/ch"):
+            assert raw_get(s.listen_port, u)[2] == src
+        got, g = _trunc_after(s, "/t/c", n=2)
+        assert got == (2, 0, 0, 0), g
+        assert g["tap_trunc"] == 2 and g["tap_sent"] == 2, g
+    finally:
+        be.close()
+
+
+def test_trunc_reason_file(stack, tmp_path):
+    """sendfile on: the copy ends at the file-backed buf, counted as
+    file only"""
+    d = tmp_path / "www"
+    d.mkdir()
+    src = _big(16 * 1024)
+    (d / "p.html").write_bytes(src)
+    s = stack(agents_rules=[ALLOW], loc_blocks=(
+        f"location /t/ {{ alias {d}/; sendfile on; "
+        "types { text/html html; } "
+        "xngin_group waf; xngin_response async; }\n"
+        "location = /status { xngin_status; }\n")).start()
+    assert raw_get(s.listen_port, "/t/p.html")[2] == src
+    got, g = _trunc_after(s, "/t/p.html")
+    assert got == (0, 1, 0, 0), g
+
+
+def test_trunc_reason_queue(stack):
+    """a flushed frame past the tap share of the send queue (the agent
+    not reading) is dropped: counted as queue only"""
+    src = _big()
+    rules = dict(ALLOW, rcvbuf=1024, res_rules=[{
+        "match": {"uri_contains": "/t/prime"},
+        "behavior": {"stall_ms": 1500}}])
+    be = Backend({"/t/prime": {"headers": CT, "body": b"<html>x</html>"},
+                  "/t/fl": {"headers": CT, "body": src, "mode": "chunked",
+                            "chunk": 8000, "pace": 0.02}})
+    try:
+        s = stack(agents_rules=[rules], group_extra="send_queue 16k;",
+                  loc_blocks=_tap_loc(be.port, "xngin_res_body_max 1m; "
+                                      "proxy_buffering off;")).start()
+        assert raw_get(s.listen_port, "/t/prime")[0] == 200
+        wait_stats(s.agents[0], lambda x: any(
+            "/t/prime" in (r.get("uri") or "") and r["last"]
+            for r in x["res_streams"]))       # the agent stalls now
+        assert raw_get(s.listen_port, "/t/fl")[2] == src
+        got, g = _trunc_after(s, "/t/fl")
+        assert got == (0, 0, 1, 0), g
+    finally:
+        be.close()
+
+
+def test_trunc_reason_timeout(stack):
+    """a tap still open at xngin_tap_timeout counts as timeout only"""
+    src = b"<html>" + b"y" * 3988 + b"</html>"
+    be = Backend({"/t/slow": {"headers": CT, "body": src,
+                              "mode": "chunked", "chunk": 200,
+                              "pace": 0.1}})
+    try:
+        s = stack(agents_rules=[ALLOW], loc_blocks=_tap_loc(
+            be.port, "xngin_tap_timeout 300ms; "
+                     "proxy_buffering off;")).start()
+        assert raw_get(s.listen_port, "/t/slow")[2] == src
+        got, g = _trunc_after(s, "/t/slow")
+        assert got == (0, 0, 0, 1), g
+    finally:
+        be.close()

@@ -281,8 +281,8 @@ ngx_http_xngin_status_bound(ngx_http_xngin_main_conf_t *mmcf)
 
     g = mmcf->groups->elts;
     for (i = 0; i < mmcf->groups->nelts; i++) {
-        /* 7 counters, each a key of at most 16 chars + a number */
-        n += g[i].name.len + 64 + 7 * (16 + NGX_ATOMIC_T_LEN);
+        /* 11 counters, each a key of at most 24 chars + a number */
+        n += g[i].name.len + 64 + 11 * (24 + NGX_ATOMIC_T_LEN);
         a = g[i].agents.elts;
         for (j = 0; j < g[i].agents.nelts; j++) {
             n += a[j].url_text.len + 96;
@@ -313,6 +313,7 @@ ngx_http_xngin_status_handler(ngx_http_request_t *r)
     u_char                       *p;
     size_t                        size;
     ngx_uint_t                    nhit = 0, nmiss = 0, nent = 0;
+    ngx_atomic_uint_t             tcap, tfile, tqueue, ttimeout;
 
     if (!(r->method & (NGX_HTTP_GET | NGX_HTTP_HEAD))) {
         return NGX_HTTP_NOT_ALLOWED;
@@ -369,16 +370,26 @@ ngx_http_xngin_status_handler(ngx_http_request_t *r)
                 *p++ = ',';
             }
             st = g[i].stats;
+            /* read once: tap_trunc is the sum of what is printed */
+            tcap = st->tap_trunc_cap.n;
+            tfile = st->tap_trunc_file.n;
+            tqueue = st->tap_trunc_queue.n;
+            ttimeout = st->tap_trunc_timeout.n;
             p = ngx_sprintf(p, "{\"name\":\"%V\",\"shed\":%uA,"
                                "\"held\":%uA,\"held_timeout\":%uA,"
                                "\"tap_sent\":%uA,\"tap_trunc\":%uA,"
+                               "\"tap_trunc_cap\":%uA,"
+                               "\"tap_trunc_file\":%uA,"
+                               "\"tap_trunc_queue\":%uA,"
+                               "\"tap_trunc_timeout\":%uA,"
                                "\"tap_dropped\":%uA,"
                                "\"control_dropped\":%uA,"
                                "\"agents\":[",
                           &g[i].name, st->shed.n, st->held.n,
                           st->held_timeout.n, st->tap_sent.n,
-                          st->tap_trunc.n, st->tap_dropped.n,
-                          st->control_dropped.n);
+                          tcap + tfile + tqueue + ttimeout,
+                          tcap, tfile, tqueue, ttimeout,
+                          st->tap_dropped.n, st->control_dropped.n);
             a = g[i].agents.elts;
             for (j = 0; j < g[i].agents.nelts; j++) {
                 if (j) {

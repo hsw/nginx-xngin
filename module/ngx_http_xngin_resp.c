@@ -53,7 +53,7 @@ static void ngx_http_xngin_tap_finish(ngx_http_xngin_ctx_t *rctx,
 static ngx_int_t ngx_http_xngin_tap_commit(ngx_http_xngin_ctx_t *rctx,
                    uint32_t flags);
 static void ngx_http_xngin_tap_last(ngx_http_xngin_ctx_t *rctx,
-                   uint32_t flags);
+    ngx_http_xngin_trunc_e reason);
 
 
 void
@@ -1709,19 +1709,29 @@ ngx_http_xngin_tap_finish(ngx_http_xngin_ctx_t *rctx, ngx_uint_t send_abort)
 }
 
 
-/* queue the tap's terminal BODY frame (`flags`: LAST, maybe TRUNCATED)
-   and finish the tap, with ABORT when that fails.  A pending frame past
-   the tap share of the send queue (conn_tap_room) is dropped: the LAST
-   goes out empty, TRUNCATED */
+/* queue the tap's terminal BODY frame (LAST, and TRUNCATED unless
+   `reason` is NONE) and finish the tap, with ABORT when that fails.  A
+   pending frame past the tap share of the send queue (conn_tap_room) is
+   dropped: the LAST goes out empty, TRUNCATED, and counts as QUEUE
+   whatever the caller's reason, as the agent lost bytes it would have
+   had */
 static void
-ngx_http_xngin_tap_last(ngx_http_xngin_ctx_t *rctx, uint32_t flags)
+ngx_http_xngin_tap_last(ngx_http_xngin_ctx_t *rctx,
+    ngx_http_xngin_trunc_e reason)
 {
-    ngx_http_xngin_conn_t  *conn = rctx->conn;
+    uint32_t                       flags;
+    ngx_http_xngin_conn_t         *conn = rctx->conn;
+    ngx_http_xngin_group_stats_t  *st;
 
     if (rctx->tap_pkt
         && !ngx_http_xngin_conn_tap_room(conn, rctx->tap_pkt))
     {
         ngx_http_xngin_tap_drop(rctx);
+        reason = NGX_HTTP_XNGIN_TRUNC_QUEUE;
+    }
+
+    flags = XNAP_FL_BODY_LAST;
+    if (reason != NGX_HTTP_XNGIN_TRUNC_NONE) {
         flags |= XNAP_FL_BODY_TRUNCATED;
     }
 
@@ -1739,9 +1749,23 @@ ngx_http_xngin_tap_last(ngx_http_xngin_ctx_t *rctx, uint32_t flags)
     }
 
     /* conn was picked from the group tap_start counted on */
-    if (flags & XNAP_FL_BODY_TRUNCATED) {
-        (void) ngx_http_xngin_stat_inc(
-                                   &conn->agent->group->stats->tap_trunc);
+    st = conn->agent->group->stats;
+
+    switch (reason) {
+    case NGX_HTTP_XNGIN_TRUNC_CAP:
+        (void) ngx_http_xngin_stat_inc(&st->tap_trunc_cap);
+        break;
+    case NGX_HTTP_XNGIN_TRUNC_FILE:
+        (void) ngx_http_xngin_stat_inc(&st->tap_trunc_file);
+        break;
+    case NGX_HTTP_XNGIN_TRUNC_QUEUE:
+        (void) ngx_http_xngin_stat_inc(&st->tap_trunc_queue);
+        break;
+    case NGX_HTTP_XNGIN_TRUNC_TIMEOUT:
+        (void) ngx_http_xngin_stat_inc(&st->tap_trunc_timeout);
+        break;
+    default: /* NGX_HTTP_XNGIN_TRUNC_NONE */
+        break;
     }
 
     ngx_http_xngin_tap_finish(rctx, 0);
@@ -1792,8 +1816,8 @@ ngx_http_xngin_tap_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *rctx,
     ngx_buf_t                  *b;
     size_t                      chunk_max, room, n, want, left, est, k;
     off_t                       declared;
-    uint32_t                    fl;
-    unsigned                    last, chain_last, flush;
+    unsigned                    end, last, chain_last, flush;
+    ngx_http_xngin_trunc_e      reason;
     u_char                     *mpos, *p;
 
     /* conn != NULL: every path that clears it either finishes the tap
@@ -1840,8 +1864,7 @@ ngx_http_xngin_tap_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *rctx,
             n = b->last - b->pos;
 
         } else if (b->in_file && b->file_last > b->file_pos) {
-            ngx_http_xngin_tap_last(rctx, XNAP_FL_BODY_LAST
-                                          | XNAP_FL_BODY_TRUNCATED);
+            ngx_http_xngin_tap_last(rctx, NGX_HTTP_XNGIN_TRUNC_FILE);
             break;
 
         } else {
@@ -1850,10 +1873,12 @@ ngx_http_xngin_tap_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *rctx,
 
         if (n > room) {
             /* cap reached inside this buf: send what fits, then stop */
-            fl = XNAP_FL_BODY_LAST | XNAP_FL_BODY_TRUNCATED;
+            end = 1;
+            reason = NGX_HTTP_XNGIN_TRUNC_CAP;
             want = room;
         } else {
-            fl = last ? XNAP_FL_BODY_LAST : 0;
+            end = last;
+            reason = NGX_HTTP_XNGIN_TRUNC_NONE;
             want = n;
         }
 
@@ -1864,7 +1889,8 @@ ngx_http_xngin_tap_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *rctx,
                the terminal flags can still ride on it */
             if (rctx->tap_pkt && rctx->tap_fill == rctx->tap_pcap) {
                 if (!ngx_http_xngin_conn_tap_room(conn, rctx->tap_pkt)) {
-                    fl = XNAP_FL_BODY_LAST | XNAP_FL_BODY_TRUNCATED;
+                    end = 1;
+                    reason = NGX_HTTP_XNGIN_TRUNC_QUEUE;
                     break;
                 }
 
@@ -1876,7 +1902,8 @@ ngx_http_xngin_tap_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *rctx,
             if (rctx->tap_pkt == NULL) {
                 /* the send queue is at the tap share: stop the copy */
                 if (!ngx_http_xngin_conn_tap_room(conn, NULL)) {
-                    fl = XNAP_FL_BODY_LAST | XNAP_FL_BODY_TRUNCATED;
+                    end = 1;
+                    reason = NGX_HTTP_XNGIN_TRUNC_QUEUE;
                     break;
                 }
 
@@ -1933,15 +1960,14 @@ ngx_http_xngin_tap_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *rctx,
             left -= k;
         }
 
-        if (fl) {
-            ngx_http_xngin_tap_last(rctx, fl);
+        if (end) {
+            ngx_http_xngin_tap_last(rctx, reason);
         }
     }
 
     if (flush && rctx->tap_pkt && rctx->tap_fill) {
         if (!ngx_http_xngin_conn_tap_room(conn, rctx->tap_pkt)) {
-            ngx_http_xngin_tap_last(rctx, XNAP_FL_BODY_LAST
-                                          | XNAP_FL_BODY_TRUNCATED);
+            ngx_http_xngin_tap_last(rctx, NGX_HTTP_XNGIN_TRUNC_QUEUE);
 
         } else if (ngx_http_xngin_tap_commit(rctx, 0) != NGX_OK) {
             goto failed;
@@ -2701,8 +2727,7 @@ ngx_http_xngin_resp_timeout(ngx_event_t *ev)
 
     if (rctx->tap) {
         /* tap deadline: end it with the prefix the agent already has */
-        ngx_http_xngin_tap_last(rctx, XNAP_FL_BODY_LAST
-                                      | XNAP_FL_BODY_TRUNCATED);
+        ngx_http_xngin_tap_last(rctx, NGX_HTTP_XNGIN_TRUNC_TIMEOUT);
         return;
     }
 

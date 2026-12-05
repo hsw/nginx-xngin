@@ -455,6 +455,8 @@ def test_tap_open_taps_stop_at_half_the_send_queue(stack):
         assert "err=down" not in s.access_log()
         assert g["tap_sent"] == n + 1 and g["tap_dropped"] == 0, g
         assert g["tap_trunc"] > 0, g
+        # every cut is at the send queue (the body fits the cap)
+        assert g["tap_trunc_queue"] == g["tap_trunc"], g
         q = g["agents"][0]["conns"][0]["out_bytes"]
         assert q < 512 * 1024 // 2, q
         _, rs = _one(s, "/t/big", timeout=30, n=n)

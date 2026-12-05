@@ -321,6 +321,15 @@ typedef union {
     u_char                   line[XNAP_STAT_LINE];
 } ngx_http_xngin_stat_t;
 
+/* why a response tap ended LAST|TRUNCATED */
+typedef enum {
+    NGX_HTTP_XNGIN_TRUNC_NONE = 0,      /* not truncated */
+    NGX_HTTP_XNGIN_TRUNC_CAP,
+    NGX_HTTP_XNGIN_TRUNC_FILE,
+    NGX_HTTP_XNGIN_TRUNC_QUEUE,
+    NGX_HTTP_XNGIN_TRUNC_TIMEOUT
+} ngx_http_xngin_trunc_e;
+
 /* per group, shared by every worker; survives a reload while the
    group keeps its name.  A plain struct of ngx_atomic_t (field .n at
    a fixed offset) so an API module can point at single counters */
@@ -332,12 +341,16 @@ typedef struct {
     ngx_http_xngin_stat_t    held_timeout; /* of them: xngin_timeout ran
                                              out while still held */
     ngx_http_xngin_stat_t    tap_sent;    /* async response taps opened */
-    ngx_http_xngin_stat_t    tap_trunc;   /* ... ended LAST|TRUNCATED: cut
-                                             at res_body_max, at
-                                             xngin_tap_timeout, at the
-                                             first file-backed buf or at
-                                             the tap share of the send
-                                             queue */
+    /* ... ended LAST|TRUNCATED, one reason each (status prints
+       tap_trunc as their sum): */
+    ngx_http_xngin_stat_t    tap_trunc_cap;   /* res_body_max reached */
+    ngx_http_xngin_stat_t    tap_trunc_file;  /* a file-backed buf
+                                                 (sendfile) */
+    ngx_http_xngin_stat_t    tap_trunc_queue; /* a frame dropped at the
+                                                 tap share of the send
+                                                 queue */
+    ngx_http_xngin_stat_t    tap_trunc_timeout; /* xngin_tap_timeout ran
+                                                 out */
     ngx_http_xngin_stat_t    tap_dropped; /* ... shed, never opened: no
                                              conn with caps and room, or
                                              NOTIFY encode failure */
