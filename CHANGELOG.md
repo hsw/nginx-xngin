@@ -340,10 +340,15 @@
   for lack of memory left the agent a body with a gap in it, which it
   could allow; the stream now ends (the agent conn is closed when its
   ABORT cannot be queued either) and the `xngin_fail` policy runs
-  when the body has arrived. Without memory for the module's state of
-  a held response, the response went out uninspected, under `xngin_fail
-  close` too, and was stored; it is now kept out of the cache, and
-  `fail close` ends the request
+  when the body has arrived. When the frame belonged to a held body
+  resent after a lost agent conn, the stream was dropped without an
+  ABORT and the agent kept waiting for its end; it now ends the same
+  way. Without memory for the module's state of a held response, the
+  response went out uninspected, under `xngin_fail close` too, and was
+  stored; it is now kept out of the cache, and `fail close` ends the
+  request. Without memory for the held copy of a body the request
+  ended, but nginx still stored the body; it is now kept out of the
+  cache
 - `xngin_response on` took a cache hit or stale answer longer than one
   output buffer for an upstream that died mid-body: the `xngin_fail`
   policy answered it (503 under `fail close`, an allowed hit
