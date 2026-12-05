@@ -76,10 +76,6 @@ def test_client_gone_before_terminal_verdict_finalizes(stack, path, client):
 _NEXT_LOC = "location = /next { return 200 \"SECOND\\n\"; }\n"
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "ffee870-ref: body-less response deny while upstream still "
-    "sends: expected pipelined request answered, actual spare "
-    "request ref leaks the conn and it is never answered"))
 def test_nobody_response_deny_releases_conn(stack, raw_backend):
     """Early status-only response deny (nginx 403 page) while the
     upstream is still sending: the conn must be released so the
@@ -279,3 +275,29 @@ def test_res_hdr_set_framing_headers_keep_wire_framing(stack, hdr, resp):
         assert len(hdrs.get("transfer-encoding", [])) <= 1, hdrs
     assert [(st, body) for st, _, body in resps] == \
         [(200, b"upstream\n")] * 2 and not tail, (resps, tail[:60])
+
+
+def test_nobody_response_deny_sends_no_upstream_bytes(stack, raw_backend):
+    """Early status-only response deny while the upstream is still
+    sending: the client gets the 403 page and nothing of the denied
+    body; the pipelined next request is answered right after it."""
+    total, pieces = 400000, 8
+    head = (b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n"
+            b"Content-Length: %d\r\nConnection: close\r\n\r\n" % total)
+    be = raw_backend({"/ed": slow_handler(
+        head, [b"z" * (total // pieces)] * pieces, 0.2)})
+    blocks = xloc("/ed", f"proxy_pass http://{be.addr};").replace(
+        "xngin_res_body_max 64k;", "xngin_res_body_max 1m;") + _NEXT_LOC
+    r = rules(res_rules=[{"match": {}, "behavior": {"early": True},
+                          "verdict": {"action": "deny", "status": 403}}])
+    s = stack(agents_rules=[r], loc_blocks=blocks).start()
+    c = socket.create_connection(("127.0.0.1", s.listen_port), timeout=3)
+    c.sendall(b"GET /ed HTTP/1.1\r\nHost: a\r\n\r\n"
+              b"GET /next HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+    buf, eof = _read_until_eof(c, 5.0)
+    c.close()
+    assert b"zzzz" not in buf, \
+        f"denied upstream body reached the client ({buf.count(b'z')} bytes)"
+    resps, tail = split_responses(buf)
+    assert [x[0] for x in resps] == [403, 200] and not tail, \
+        (resps, tail[:60])
