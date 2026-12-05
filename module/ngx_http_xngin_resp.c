@@ -2501,7 +2501,7 @@ ngx_http_xngin_resp_collect(ngx_http_request_t *r,
                 nb = ngx_calloc_buf(r->pool);
                 nl = ngx_alloc_chain_link(r->pool);
                 if (nb == NULL || nl == NULL) {
-                    return NGX_ERROR;
+                    goto failed;
                 }
                 nb->last_buf = cl->buf->last_buf;
                 nb->last_in_chain = cl->buf->last_in_chain;
@@ -2520,7 +2520,7 @@ ngx_http_xngin_resp_collect(ngx_http_request_t *r,
         data = ngx_pnalloc(r->pool, n);
 
         if (nb == NULL || nl == NULL || data == NULL) {
-            return NGX_ERROR;
+            goto failed;
         }
 
         if (!ngx_buf_in_memory(cl->buf) && cl->buf->in_file
@@ -2531,7 +2531,7 @@ ngx_http_xngin_resp_collect(ngx_http_request_t *r,
             if (ngx_read_file(cl->buf->file, data, n, cl->buf->file_pos)
                 != (ssize_t) n)
             {
-                return NGX_ERROR;
+                goto failed;
             }
         } else {
             ngx_memcpy(data, cl->buf->pos, n);
@@ -2596,7 +2596,7 @@ ngx_http_xngin_resp_collect(ngx_http_request_t *r,
             nb = ngx_calloc_buf(r->pool);
             nl = ngx_alloc_chain_link(r->pool);
             if (nb == NULL || nl == NULL) {
-                return NGX_ERROR;
+                goto failed;
             }
             nb->last_buf = 1;
             nb->last_in_chain = 1;
@@ -2689,6 +2689,15 @@ ngx_http_xngin_resp_collect(ngx_http_request_t *r,
     }
 
     return NGX_OK;
+
+failed:
+
+    /* the body cannot be held: nothing more of it is inspected, and the
+       error ends the request.  Keep it out of the cache (a bypass fill
+       would leave its temp file behind) */
+    ngx_http_xngin_resp_nostore(r);
+
+    return NGX_ERROR;
 }
 
 
