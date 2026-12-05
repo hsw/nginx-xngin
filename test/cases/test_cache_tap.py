@@ -1094,6 +1094,34 @@ def test_hold_oversize_pass_not_stored(cached, proto, mode):
 
 
 @pytest.mark.parametrize("proto", PROTOS)
+def test_hold_oversize_pass_agent_lost_not_stored(cached, proto):
+    """the agent is lost after the request verdict, before the response
+    headers: a body declared over the cap still passes through under
+    xngin_res_oversize pass (it would not be inspected with the agent
+    up either), not the xngin_fail close answer.  It is not stored"""
+    body = _body_of(SIZES["1m"])
+    gate = threading.Event()
+    be, s = cached(proto, _routes("q", _reply(body, head_gate=gate),
+                                  "/hp/"))
+    try:
+        join = _bg_get(s, proto, "/hp/q?k=q")
+        end = time.time() + 5
+        while "/hp/q?k=q" not in _fetches(be) and time.time() < end:
+            time.sleep(0.05)
+        assert _fetches(be) == ["/hp/q?k=q"], be.hits
+        _kill_agent(s)
+        gate.set()
+        st, hd, got, tail, _ = join()
+    finally:
+        gate.set()
+    assert st == 200 and hd.get("x-cache") == "MISS", (st, hd)
+    assert got == body and tail == b""
+
+    assert _observed(s, proto, "q", body) == "MISS"
+    _no_alerts(s)
+
+
+@pytest.mark.parametrize("proto", PROTOS)
 def test_hold_fail_open_agent_down_not_stored(cached, proto):
     """hold under xngin_fail open with the agent down: the response is
     released uninspected at header time and not stored"""

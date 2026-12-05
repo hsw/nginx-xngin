@@ -1028,6 +1028,7 @@ static ngx_int_t
 ngx_http_xngin_resp_eligible(ngx_http_request_t *r,
     ngx_http_xngin_ctx_t *ctx, ngx_http_xngin_loc_conf_t *lcf)
 {
+    ngx_int_t                rc;
     ngx_http_xngin_group_t  *g;
 
     /* upstream and local responses are inspected, except what
@@ -1107,7 +1108,17 @@ ngx_http_xngin_resp_eligible(ngx_http_request_t *r,
        but can't serve (down, saturated, over the send-queue hwm) run
        the fail policy instead of silently skipping inspection */
     if (ngx_http_xngin_conn_pick_caps(g, XNAP_CAP_RESP) == NULL) {
-        return ngx_http_xngin_resp_negotiated(g);
+        rc = ngx_http_xngin_resp_negotiated(g);
+
+        /* under xngin_res_oversize pass a body declared over the cap
+           passes uninspected whether an agent could take it or not:
+           an agent that is down changes nothing for it */
+        if (rc != -2
+            || r->headers_out.content_length_n <= (off_t) lcf->res_body_max
+            || lcf->res_oversize == XNAP_RESOVER_FAIL)
+        {
+            return rc;
+        }
     }
 
     /* declared length already over the cap: the body can never be

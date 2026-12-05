@@ -366,6 +366,11 @@
   is read in a thread, so body buffers can reach the hold after the
   upstream has finished, which was taken for an upstream that died
   mid-body. An upstream that finished its body cleanly no longer counts
+- `xngin_response on` with `xngin_res_oversize pass` answered a
+  response whose declared length is over `xngin_res_body_max` with the
+  `xngin_fail` policy (503 under `fail close`) when no agent could take
+  it, though with an agent up it passes uninspected; it now passes
+  (and is not stored) either way
 - `xngin_response on`: when memory for the fail-close 503 body ran out,
   the held upstream body was sent in its place; the client connection
   is now closed instead
