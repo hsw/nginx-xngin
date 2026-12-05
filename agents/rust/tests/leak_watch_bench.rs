@@ -75,8 +75,8 @@ fn cost_per_tap() {
         let all = n + 200;
         let hits = if name.ends_with("-hit") { all } else { 0 };
         assert_eq!(
-            (c.responses, c.hits, c.events_dropped),
-            (all, hits, 0),
+            (c.responses, c.hits, c.events_dropped, c.aborted),
+            (all, hits, 0, 0),
             "{name}"
         );
         assert_eq!(

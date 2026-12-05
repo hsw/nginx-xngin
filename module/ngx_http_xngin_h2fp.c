@@ -399,18 +399,26 @@ ngx_http_xngin_h2fp_recv(ngx_connection_t *c, u_char *buf, size_t size)
         }
     }
 
-    /* nothing more to learn — drop the tee for the rest of the conn;
-       the capture buffer (up to 8k) is a large-pool alloc — free it
-       now rather than pinning it until the connection closes */
-    if ((f->state == XFPS_BAD || f->state == XFPS_DONE)
-        && c->recv == ngx_http_xngin_h2fp_recv)
-    {
-        c->recv = saved;
-        f->saved = NULL;
+    /* nothing more to learn — drop the tee for the rest of the conn
+       (h2fp_done may have restored c->recv already).  The capture
+       buffer (up to 8k) and the header-block buffer are large-pool
+       allocs — free them now rather than pinning them until the
+       connection closes; this is the tee's last call */
+    if (f->state == XFPS_BAD || f->state == XFPS_DONE) {
+        if (c->recv == ngx_http_xngin_h2fp_recv) {
+            c->recv = saved;
+            f->saved = NULL;
+        }
         if (f->buf) {
             ngx_pfree(c->pool, f->buf);
             f->buf = NULL;
             f->cap = 0;
+        }
+        if (f->hblk) {
+            ngx_pfree(c->pool, f->hblk);
+            f->hblk = NULL;
+            f->hblk_len = 0;
+            f->hblk_cap = 0;
         }
     }
 
@@ -653,6 +661,9 @@ ngx_http_xngin_hblk_add(ngx_connection_t *c, ngx_http_xngin_h2fp_t *f,
         }
         if (f->hblk_len) {
             ngx_memcpy(nb, f->hblk, f->hblk_len);
+        }
+        if (f->hblk) {
+            ngx_pfree(c->pool, f->hblk);
         }
         f->hblk = nb;
         f->hblk_cap = cap;

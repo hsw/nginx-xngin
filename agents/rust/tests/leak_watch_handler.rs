@@ -288,7 +288,8 @@ fn unsupported_encoding_counted() {
     assert!(sink(&w, &Notify::ce("compress"), b"SQL syntax error", 1000));
     assert!(rx.try_recv().is_err());
     let c = w.counters();
-    assert_eq!((c.unsupported, c.responses), (1, 1));
+    // stopped at the first byte: counted, not aborted
+    assert_eq!((c.unsupported, c.responses, c.aborted), (1, 1, 0));
 }
 
 #[tokio::test]
@@ -369,6 +370,38 @@ fn full_event_queue_drops_and_counts() {
     }
     let c = w.counters();
     assert_eq!((c.hits, c.events_dropped), (3, 2));
+}
+
+#[test]
+fn hits_counted_per_list_entry() {
+    // LIST: SQL syntax error, Traceback (...), Fatal error; a dropped
+    // event counts too, as in `hits`
+    let (tx, _rx) = sync_channel(1);
+    let w = Watch::new(tap::pm(), MAX_DECODED, tx);
+    for body in [&b"Fatal error"[..], b"SQL syntax error", b"x Fatal error"] {
+        assert!(sink(&w, &Notify::default(), body, 1000));
+    }
+    assert!(!sink(&w, &Notify::default(), b"nothing", 1000));
+    let h = w.counters_handle();
+    assert_eq!(h.pattern_hits(), [1, 0, 2]);
+    assert_eq!((h.counters().hits, h.counters().events_dropped), (3, 2));
+    let j = h.counters().json();
+    for k in [
+        "responses",
+        "truncated",
+        "decode_partial",
+        "decode_error",
+        "unsupported",
+        "no_encoding",
+        "sniffed",
+        "hits",
+        "events_dropped",
+        "aborted",
+    ] {
+        assert!(j[k].is_u64(), "{k}: {j}");
+        assert!(h.counters().to_string().contains(&format!("{k}=")), "{k}");
+    }
+    assert_eq!(j["hits"], 3);
 }
 
 #[test]

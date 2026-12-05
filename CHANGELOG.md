@@ -310,6 +310,11 @@
   nothing ran it until the client sent more: the connection (or h2
   stream) stayed open and the request went unlogged. It now closes at
   once
+- h2 fingerprint: the capture buffer (up to 8 KiB) and the header
+  block buffer were freed only on the window-exceeded path; after a
+  fingerprint completed they stayed allocated for the life of the
+  connection. Both are freed once the fingerprint is done, and the
+  header block buffer frees its old copy when it grows
 - A deny or fail-close verdict for a client that had already gone
   finalized the request as 499 but nothing ran the posted terminate:
   the request, its log line and the client fd stayed until the next
