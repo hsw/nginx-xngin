@@ -329,6 +329,13 @@
   instead of only under eviction pressure
 
 ### Fixed
+- `xngin_response on` passed a response uninspected as a streamed one
+  in a location with `proxy_buffering off` (or after a cached
+  `X-Accel-Buffering: no`) when the body came from the cache file (a
+  hit filled by a buffered location on the zone, a stale answer) or
+  was a local body reached by `X-Accel-Redirect` or `error_page`. Only
+  a body read from a live upstream connection streams; these are now
+  held
 - `xngin_response on` took a cache hit or stale answer longer than one
   output buffer for an upstream that died mid-body: the `xngin_fail`
   policy answered it (503 under `fail close`, an allowed hit

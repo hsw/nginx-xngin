@@ -14,7 +14,8 @@ A local body reached by an internal redirect from a cached response is
 not a cached body and is tapped as before.
 
 Hold mode (`xngin_response on`): a cache HIT or a STALE answer of any
-size is held, inspected in full and then released or denied as a whole.
+size is held, inspected in full and then released or denied as a whole,
+also where proxy_buffering is off.
 A HIT is served from the cache file before the upstream module arms its
 cleanup, so nothing about it may be read as "the upstream died"; nor may
 a REVALIDATED or stale-on-error body, or a local body reached by
@@ -171,6 +172,9 @@ def cached(stack, tmp_path):
       /hf/ hold, cached, xngin_res_body_max 64k, xngin_res_oversize fail
       /ht/ hold, cached, xngin_timeout 500ms
       /hn/ hold and /on/ observer on zone cn (temp files in proxy_temp_path)
+      /hb/ hold, cached, proxy_buffering off
+      @gif empty_gif, async tap
+      /tg/ async tap, cached; error_page 412 -> @gif
     every cached location takes proxy_cache_bypass $arg_b.
     srv_more / main_more / group_more go to the server / http / group
     level; rules replaces the agent's rules"""
@@ -226,6 +230,11 @@ def cached(stack, tmp_path):
                 f"        location /ht/ {{ {_hold(timeout='500ms')}{CACHE} "
                 f"{pp} }}\n"
                 f"        location /hn/ {{ {HOLD}{CN} {pp} }}\n"
+                f"        location /hb/ {{ {HOLD}{CACHE} proxy_buffering off; "
+                f"{pp} }}\n"
+                f"        location @gif {{ empty_gif; {TAP} }}\n"
+                f"        location /tg/ {{ {tc} error_page 412 @gif; "
+                f"{pp} }}\n"
                 f"        location /on/ {{ {CN} {pp} }}\n"
                 "        location = /status { xngin_status; }\n")
         main = (f"proxy_cache_path {tmp_path}/cache levels=1 "
@@ -641,6 +650,38 @@ def test_tap_x_accel_static_unchanged(cached, src):
     _no_alerts(s)
 
 
+@pytest.mark.parametrize("route", ["x_accel", "error_page_412"])
+@pytest.mark.parametrize("directive", ["default", "on"])
+def test_tap_cache_hit_to_named_local_handler(cached, directive, route):
+    """from a cached response (HIT) to a named location with a content
+    handler of its own (empty_gif), by X-Accel-Redirect or by an
+    error_page for the 412 of a failed If-Unmodified-Since: the GIF is
+    not the cached body and is tapped in full, whatever
+    xngin_response_cached says"""
+    kw = {"srv_more": "xngin_response_cached on; "} \
+        if directive == "on" else {}
+    if route == "x_accel":
+        loc, hdrs, req = "/t/", _xa("@gif"), {}
+    else:
+        loc = "/tg/"
+        hdrs = dict(CC, **{"Last-Modified": "Wed, 01 Jan 2025 00:00:00 GMT"})
+        req = {"If-Unmodified-Since": "Mon, 01 Jan 2024 00:00:00 GMT"}
+    body = _body_of(SIZES["4k"])
+    be, s = cached("h1", {"/o/g": _reply(body, headers=hdrs)}, **kw)
+    _warm(s, "h1", "/o/g", "g")
+
+    st, hd, got, _ = raw_get(s.listen_port, f"{loc}g?k=g", headers=req)
+    assert st in (200, 412) and got.startswith(b"GIF8"), (st, hd, got[:50])
+    assert [h[1] for h in be.hits] == ["/o/g?k=g"]
+
+    rs = _agent_stream(s, f"{loc}g")
+    assert len(rs) == 1, rs
+    r = rs[0]
+    assert r["last"] and not r["aborted"] and not r["trunc"], r
+    assert r["len"] == len(got) and r["sha"] == _sha(got), r
+    _no_alerts(s)
+
+
 # ---- async tap: responses served from the cache file -------------------
 
 @pytest.mark.parametrize("warmed", ["observer", "self"])
@@ -746,13 +787,15 @@ def test_tap_cache_hit_directive_merge(cached, level):
 
 
 @pytest.mark.parametrize("verdict", ["allow", "deny"])
-@pytest.mark.parametrize("directive", ["default", "on"])
+@pytest.mark.parametrize("directive", ["default", "on", "unbuffered"])
 @pytest.mark.parametrize("proto", PROTOS)
 def test_hold_cache_hit_ignores_directive(cached, proto, directive,
                                           verdict):
     """hold keeps holding and inspecting HITs whatever
-    xngin_response_cached says"""
-    loc = "/hc/" if directive == "on" else "/h/"
+    xngin_response_cached says, and in a location with proxy_buffering
+    off (a HIT filled by a buffered location on the zone is read from
+    the cache file, not streamed from the upstream)"""
+    loc = {"default": "/h/", "on": "/hc/", "unbuffered": "/hb/"}[directive]
     body = _body_of(SIZES["64k"], b"DENYME" if verdict == "deny" else b"ONE")
     be, s = cached(proto, {"/o/a": {"headers": CC, "body": body}})
     _warm(s, proto, "/o/a", "a")

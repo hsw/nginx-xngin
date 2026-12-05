@@ -55,6 +55,7 @@ static ngx_int_t ngx_http_xngin_tap_commit(ngx_http_xngin_ctx_t *rctx,
 static void ngx_http_xngin_tap_last(ngx_http_xngin_ctx_t *rctx,
                    uint32_t flags);
 static ngx_uint_t ngx_http_xngin_resp_upstream(ngx_http_request_t *r);
+static ngx_uint_t ngx_http_xngin_resp_from_cache(ngx_http_request_t *r);
 static ngx_uint_t ngx_http_xngin_resp_cache_body(ngx_http_request_t *r);
 static void ngx_http_xngin_resp_nostore(ngx_http_request_t *r);
 
@@ -1038,8 +1039,15 @@ ngx_http_xngin_resp_eligible(ngx_http_request_t *r,
 
     /* a streaming response (proxy_buffering off / X-Accel-Buffering:
        no) can't be held — the client must see chunks as they arrive,
-       so the hold is bypassed entirely rather than buffered to EOF */
-    if (r->upstream && !r->upstream->buffering) {
+       so the hold is bypassed entirely rather than buffered to EOF.
+       Only a body from a live upstream connection streams: a cache
+       file (a HIT filled by a buffered location on the zone, a STALE
+       or REVALIDATED answer) or a local body after an internal
+       redirect is held like any other */
+    if (r->upstream && !r->upstream->buffering
+        && r->upstream->cleanup != NULL
+        && !ngx_http_xngin_resp_from_cache(r))
+    {
         return 0;
     }
 
@@ -2081,17 +2089,29 @@ ngx_http_xngin_resp_from_cache(ngx_http_request_t *r)
  * ...).  An internal redirect away from a cached response (to a local
  * body: X-Accel-Redirect, error_page) leaves r->upstream and r->cached
  * behind.  A redirect to a URI clears r->cache; a jump to a named
- * location keeps it but resets r->content_handler, and the named
- * location sets it again only if it has a content handler of its own
- * (proxy_pass and the like).  A cached body is always sent under the
- * upstream module's content handler.
+ * location keeps it but resets r->content_handler.  A named location
+ * with proxy_pass and the like creates a new r->upstream; one with a
+ * content handler of another module (empty_gif, mp4, ...) keeps the
+ * old one.  Two routes lead from a cached response to such a
+ * location: an X-Accel-Redirect in the cached header, which the old
+ * r->upstream keeps parsed, and an error_page for an error a header
+ * filter raised over the cached header (412, 416), which marks the
+ * request filter_finalize.
  */
 static ngx_uint_t
 ngx_http_xngin_resp_cache_body(ngx_http_request_t *r)
 {
 #if (NGX_HTTP_CACHE)
-    return r->cache != NULL && r->content_handler != NULL
-           && ngx_http_xngin_resp_from_cache(r);
+    ngx_http_upstream_t  *u = r->upstream;
+
+    if (r->cache == NULL || r->content_handler == NULL
+        || r->filter_finalize || !ngx_http_xngin_resp_from_cache(r))
+    {
+        return 0;
+    }
+
+    return u->headers_in.x_accel_redirect == NULL
+           || (u->conf->ignore_headers & NGX_HTTP_UPSTREAM_IGN_XA_REDIRECT);
 #else
     return 0;
 #endif

@@ -94,6 +94,9 @@ fail mode — `xngin_fail` governs agent health (timeout/down), not
 structural uninspectability:
 
 - streamed responses (`proxy_buffering off`, `X-Accel-Buffering: no`)
+  read from a live upstream connection; a cache hit or stale answer in
+  such a location, or a local body reached from it by an internal
+  redirect, is held
 - `text/event-stream` (SSE) and `application/grpc*` bodies
 - responses assembled by the `slice` module: subrequest bodies re-enter
   the chain below the response filter, so only slice 1 could ever be
@@ -283,10 +286,6 @@ the general tap counters are the only trace.
   as hits, which async does not tap. When enabling inspection on a cached
   location, change `proxy_cache_key` (a version suffix will do) or purge
   the zone.
-- After a cached response, a jump to a named location whose content
-  handler is a module's own (`empty_gif`, `stub_status`, `mp4`, `flv`;
-  not `proxy_pass` and the like, and not a static `root`) is taken for
-  the cached body: not tapped under `xngin_response_cached off`.
 
 ## Agent group directives
 
