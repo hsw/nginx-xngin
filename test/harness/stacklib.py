@@ -276,11 +276,13 @@ class Stack:
                  loc_group="xngin_group waf;", server_blocks=None,
                  module_so=None, backend_delay=0, agent_ready=True,
                  keepalive=1, worker_connections=512, workers=1):
-        """workers: worker_processes (default 1). With N > 1 the stack
-        waits at start() until every worker has a ready conn to each
-        agent, and statuses() reads every worker's xngin_status. The
-        single-worker helpers status() and wait_ready() still work but
-        read one worker only: whichever accepts on the unix socket.
+        """workers: worker_processes (default 1). With N > 1 the main
+        listen is reuseport (new client connections spread over the
+        workers), the stack waits at start() until every worker has a
+        ready conn to each agent, and statuses() reads every worker's
+        xngin_status. The single-worker helpers status() and
+        wait_ready() still work but read one worker only: whichever
+        accepts on the unix socket.
         Tests that rely on what one worker saw (per-worker counters,
         "the" conn list, reload notes on the old worker) must keep
         workers=1. Linux only for N > 1 (reuseport)."""
@@ -403,7 +405,11 @@ class Stack:
                 root=root, loglevel=loglevel,
                 worker_connections=worker_connections,
                 backend_port=self.backend_port,
-                listen_port=self.listen_port, listen_opts=listen_opts,
+                listen_port=self.listen_port,
+                # workers > 1: one socket per worker, so new client
+                # connections reach every worker
+                listen_opts=listen_opts
+                + (" reuseport" if workers > 1 else ""),
                 ready_sock=self.ready_sock,
                 ready_tcp=(f"listen 127.0.0.1:{self.ready_port} reuseport;"
                            if self.ready_port else ""),
