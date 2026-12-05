@@ -355,12 +355,18 @@ def _h1_get(port, path, on_done=None, timeout=10, tls=False):
     return status, hdrs, body, buf[end:], elapsed
 
 
+def _h2_mods():
+    """the h2 modules (connection, config, events); the test is skipped
+    without the h2 package"""
+    return (pytest.importorskip("h2.connection"),
+            pytest.importorskip("h2.config"),
+            pytest.importorskip("h2.events"))
+
+
 def _h2_get(port, path, on_done=None, timeout=10):
     """one request over HTTP/2 with TLS: (status, headers, body, b"",
     seconds to END_STREAM); a stream reset fails"""
-    h2c = pytest.importorskip("h2.connection")
-    h2cfg = pytest.importorskip("h2.config")
-    h2e = pytest.importorskip("h2.events")
+    h2c, h2cfg, h2e = _h2_mods()
     t0 = time.time()
     raw = socket.create_connection(("127.0.0.1", port), timeout=timeout)
     ctx = ssl._create_unverified_context()
@@ -1003,7 +1009,11 @@ def _kill_agent(s):
 
 def _bg_get(s, proto, path):
     """_get() in a thread: join() waits for the thread and returns what
-    _get() returned or re-raises what it raised"""
+    _get() returned or re-raises what it raised.  The h2 skip is taken
+    here: raised in the thread it would only surface at join(), after
+    the caller has waited for a request that was never sent"""
+    if proto.startswith("h2"):
+        _h2_mods()
     res = {}
 
     def run():
