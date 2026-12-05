@@ -18,9 +18,20 @@ size is held, inspected in full and then released or denied as a whole.
 A HIT is served from the cache file before the upstream module arms its
 cleanup, so nothing about it may be read as "the upstream died".
 
+What is stored: hold keeps a response out of the cache when it is not
+inspected or denied before the cache commit (over the cap under
+`xngin_res_oversize pass`, the fail policy, an early DENY, the agent lost
+mid-download).  A body verdict arrives after the commit, so an allowed or
+denied whole body is stored, and a HIT through hold is inspected again.
+An async tap never changes caching: a MISS whose tap timed out, was cut,
+dropped or saw only a Range window is stored and its HITs are skipped.
+Fills that never reach the filters (HEAD converted to GET, a 304 to a
+conditional GET) are stored untapped.
+
 The cache is filled through an observer location without xngin that
 shares the zone and the key (`$arg_k`), so the request on the hold
-location is the only one the agent sees.
+location is the only one the agent sees; the same observer tells whether
+a response was stored (HIT) or not (MISS).
 """
 
 import hashlib
@@ -31,21 +42,32 @@ import time
 
 import pytest
 
-from resp_tap_util import Backend, group_stat, res_streams, wait_stats
+from resp_tap_util import (Backend, group_stat, raw_get, res_streams,
+                           wait_stats)
 
 SIZES = {"4k": 4096, "64k": 65536, "1m": 1048576}
 
 RULES = {"default": {"action": "allow"}, "rules": [],
          "res_rules": [{"match": {"body_contains": "DENYME"},
                         "verdict": {"action": "deny", "status": 403,
-                                    "reason": "leak"}}]}
+                                    "reason": "leak"}},
+                       # denied on the NOTIFY, before any body byte
+                       {"match": {"uri_contains": "/early"},
+                        "verdict": {"action": "deny", "status": 403,
+                                    "reason": "early"},
+                        "behavior": {"early": True}}]}
 
 CC = {"Content-Type": "text/html", "Cache-Control": "max-age=600"}
 
-HOLD = ("xngin_enable on; xngin_group waf; xngin_response on; "
-        "xngin_res_body_max 2m; xngin_timeout 8s; xngin_fail close; "
-        "proxy_cache_use_stale updating; "
-        "proxy_cache_background_update on; ")
+
+def hold(fail="close", cap="2m"):
+    return ("xngin_enable on; xngin_group waf; xngin_response on; "
+            f"xngin_res_body_max {cap}; xngin_timeout 8s; "
+            f"xngin_fail {fail}; proxy_cache_use_stale updating; "
+            "proxy_cache_background_update on; ")
+
+
+HOLD = hold()
 CACHE = ("proxy_cache cm; proxy_cache_key $arg_k; sendfile on; "
          "add_header X-Cache $upstream_cache_status always; ")
 TAP = ("xngin_group waf; xngin_response async; xngin_res_body_max 64k; "
@@ -87,12 +109,18 @@ def cached(stack, tmp_path):
       /s/  internal static files from s.www, async tap, sendfile on
       @st  static files under s.www by URI, async tap, sendfile on
       /n/  try_files to @nc: async tap, cached, directive inherited
-    srv_more / main_more go to the server / http level"""
+      /ho/ hold, cached, xngin_fail open
+      /hp/ hold, cached, xngin_res_body_max 64k (oversize pass)
+      /tt/ async tap, cached, xngin_tap_timeout 300ms
+      /tq/ async tap, cached, xngin_res_body_max 1m
+    srv_more / main_more / group_more go to the server / http / group
+    level; rules replaces the agent's rules"""
     made = []
     www = tmp_path / "www"
     www.mkdir()
 
-    def make(proto, routes, srv_more="", main_more=""):
+    def make(proto, routes, srv_more="", main_more="", group_more="",
+             rules=None):
         be = Backend({"/u/z": SENTINEL, **routes})
         made.append(be)
         port = be.port
@@ -116,6 +144,13 @@ def cached(stack, tmp_path):
                 f"text/html; sendfile on; {TAP} }}\n"
                 "        location /n/ { try_files /nonexistent @nc; }\n"
                 f"        location @nc {{ {tc} {pp} }}\n"
+                f"        location /ho/ {{ {hold('open')}{CACHE} {pp} }}\n"
+                f"        location /hp/ {{ {hold(cap='64k')}{CACHE} "
+                f"{pp} }}\n"
+                f"        location /tt/ {{ {tc} xngin_tap_timeout 300ms; "
+                f"{pp} }}\n"
+                f"        location /tq/ {{ {tc.replace('64k', '1m')} "
+                f"{pp} }}\n"
                 "        location = /status { xngin_status; }\n")
         main = (f"proxy_cache_path {tmp_path}/cache levels=1 "
                 "keys_zone=cm:4m max_size=1g use_temp_path=off;\n"
@@ -125,8 +160,9 @@ def cached(stack, tmp_path):
         srv += srv_more
         if proto.endswith("ktls"):
             srv += "ssl_conf_command Options KTLS;"
-        s = stack(agents_rules=[RULES], ssl=tls, srv_extra=srv,
-                  main_extra=main, loc_blocks=locs).start()
+        s = stack(agents_rules=[rules or RULES], ssl=tls, srv_extra=srv,
+                  main_extra=main, group_extra=group_more,
+                  loc_blocks=locs).start()
         s.www = www
         return be, s
 
@@ -668,3 +704,444 @@ def test_tap_cache_hit_in_named_location(cached, directive):
         assert rs == []
         assert taps(s) == (1, 0)            # the sentinel
     no_alerts(s)
+
+
+# ---- hold: what is stored ----------------------------------------------
+
+def fetches(be):
+    """the backend's requests, less the sentinel's"""
+    return [h[1] for h in be.hits if h[1] != "/u/z"]
+
+
+def routes(key, spec, *locs):
+    """the same backend reply for key under each location and the
+    observer /o/"""
+    return {f"{loc}{key}": spec for loc in ("/o/",) + locs}
+
+
+def observed(s, proto, key, body=None):
+    """X-Cache of the observer location (no xngin, same zone and key)
+    for key: HIT when the entry was stored, MISS when it was not (the
+    observer then fetches and stores it itself)"""
+    st, hd, got, _, _ = get(s, proto, f"/o/{key}?k={key}")
+    assert st == 200, (st, hd)
+    if body is not None:
+        assert got == body
+    return hd.get("x-cache")
+
+
+def kill_agent(s):
+    """kill the agent and wait until nginx has no ready conn to it"""
+    s.agents[0].kill()
+    end = time.time() + 5
+    while time.time() < end:
+        conns = group_stat(s)["agents"][0]["conns"]
+        if not any(c.get("ready") for c in conns):
+            return
+        time.sleep(0.05)
+    raise AssertionError("the agent conn is still ready")
+
+
+def bg_get(s, proto, path):
+    """get() in a thread: (thread, result dict with "r")"""
+    res = {}
+
+    def run():
+        res["r"] = get(s, proto, path)
+
+    t = threading.Thread(target=run)
+    t.start()
+    return t, res
+
+
+def wait_notify(s, uri):
+    """the agent has the response NOTIFY for uri"""
+    st = wait_stats(s.agents[0], lambda x: any(
+        uri in (r.get("uri") or "") for r in x["res_streams"]))
+    assert any(uri in (r.get("uri") or "") for r in st["res_streams"]), st
+
+
+def gated(body, gate, mode="cl"):
+    """a reply that sends its head and the first 4 KiB, then waits for
+    gate"""
+    return {"headers": CC, "body": body, "chunk": 65536, "mode": mode,
+            "gate": (4096, gate)}
+
+
+@pytest.mark.parametrize("proto", PROTOS)
+def test_hold_allowed_miss_stored(cached, proto):
+    """an allowed held MISS is stored as without xngin"""
+    body = body_of(SIZES["64k"])
+    be, s = cached(proto, routes("a", {"headers": CC, "body": body,
+                                       "chunk": 65536}, "/h/"))
+    st, hd, got, tail, _ = get(s, proto, "/h/a?k=a")
+    assert st == 200 and hd.get("x-cache") == "MISS", (st, hd)
+    assert got == body and tail == b""
+    assert observed(s, proto, "a", body) == "HIT"
+    assert len(fetches(be)) == 1, be.hits
+    no_alerts(s)
+
+
+@pytest.mark.parametrize("proto", PROTOS)
+def test_hold_denied_after_body_stored_denied_again(cached, proto):
+    """a body verdict arrives after the cache commit: a DENY on the whole
+    body leaves the entry stored.  A later HIT on the hold location is
+    inspected and denied again; a location without xngin serves it"""
+    body = body_of(SIZES["64k"], b"DENYME")
+    be, s = cached(proto, routes("d", {"headers": CC, "body": body,
+                                       "chunk": 65536}, "/h/"))
+    st, hd, got, tail, _ = get(s, proto, "/h/d?k=d")
+    assert st == 403 and b"0123456789" not in got and tail == b"", st
+
+    assert observed(s, proto, "d", body) == "HIT"
+
+    st, hd, got, tail, _ = get(s, proto, "/h/d?k=d")
+    assert st == 403 and b"0123456789" not in got and tail == b"", st
+    assert len(fetches(be)) == 1, be.hits
+
+    rs = agent_stream(s, "/h/d")
+    assert len(rs) == 2, rs
+    assert all(r["last"] and r["len"] == len(body) for r in rs), rs
+    no_alerts(s)
+
+
+@pytest.mark.parametrize("mode", ["cl", "chunked"])
+@pytest.mark.parametrize("proto", PROTOS)
+def test_hold_oversize_pass_not_stored(cached, proto, mode):
+    """xngin_res_oversize pass (the default) passes a body over the cap
+    through uninspected: declared over it (decided at header time) or
+    found over it mid-body (chunked).  It is not stored"""
+    body = body_of(SIZES["1m"])
+    be, s = cached(proto, routes("p", {"headers": CC, "body": body,
+                                       "chunk": 65536, "mode": mode},
+                                 "/hp/"))
+    st, hd, got, tail, _ = get(s, proto, "/hp/p?k=p")
+    assert st == 200 and hd.get("x-cache") == "MISS", (st, hd)
+    assert got == body and tail == b""
+
+    assert observed(s, proto, "p", body) == "MISS"
+    assert fetches(be) == ["/hp/p?k=p", "/o/p?k=p"], be.hits
+
+    rs = streams_after_sentinel(s, proto, "/hp/p")
+    if mode == "cl":
+        assert rs == []
+    else:
+        assert len(rs) == 1 and rs[0]["aborted"], rs
+    no_alerts(s)
+
+
+@pytest.mark.parametrize("proto", PROTOS)
+def test_hold_fail_open_agent_down_not_stored(cached, proto):
+    """hold under xngin_fail open with the agent down: the response is
+    released uninspected at header time and not stored"""
+    body = body_of(SIZES["64k"])
+    be, s = cached(proto, routes("a", {"headers": CC, "body": body,
+                                       "chunk": 65536}, "/ho/"))
+    kill_agent(s)
+
+    st, hd, got, tail, _ = get(s, proto, "/ho/a?k=a")
+    assert st == 200 and hd.get("x-cache") == "MISS", (st, hd)
+    assert got == body and tail == b""
+
+    assert observed(s, proto, "a", body) == "MISS"
+    assert len(fetches(be)) == 2, be.hits
+    no_alerts(s)
+
+
+@pytest.mark.parametrize("proto", PROTOS)
+def test_hold_early_deny_not_stored(cached, proto):
+    """a DENY that arrives before the body ends (the upstream stalls
+    after 4 KiB until the client has the answer): not stored"""
+    body = body_of(SIZES["1m"])
+    gate = threading.Event()
+    be, s = cached(proto, {"/h/early": gated(body, gate),
+                           "/o/early": {"headers": CC, "body": body,
+                                        "chunk": 65536}})
+    try:
+        st, hd, got, tail, el = get(s, proto, "/h/early?k=early", gate.set)
+        assert st == 403, (st, hd)
+        assert b"0123456789" not in got and tail == b""
+        assert el < 5, el
+    finally:
+        gate.set()
+
+    assert observed(s, proto, "early", body) == "MISS"
+    assert len(fetches(be)) == 2, be.hits
+    no_alerts(s)
+
+
+@pytest.mark.parametrize("fail", ["open", "close"])
+@pytest.mark.parametrize("proto", PROTOS)
+def test_hold_agent_lost_mid_download_not_stored(cached, proto, fail):
+    """the agent conn is lost while the held body downloads: the fail
+    policy answers once the body is in (the whole body under fail open,
+    503 under fail close), and the body is not stored"""
+    loc = "/ho/" if fail == "open" else "/h/"
+    body = body_of(262144)
+    gate = threading.Event()
+    be, s = cached(proto, {f"{loc}l": gated(body, gate),
+                           "/o/l": {"headers": CC, "body": body,
+                                    "chunk": 65536}})
+    try:
+        t, res = bg_get(s, proto, f"{loc}l?k=l")
+        wait_notify(s, f"{loc}l")
+        kill_agent(s)
+        gate.set()
+        t.join(15)
+    finally:
+        gate.set()
+
+    st, hd, got, tail, _ = res["r"]
+    if fail == "open":
+        assert st == 200 and got == body, (st, hd, len(got))
+    else:
+        assert st == 503, (st, hd)
+        assert b"0123456789" not in got
+    assert tail == b""
+
+    assert observed(s, proto, "l", body) == "MISS"
+    assert len(fetches(be)) == 2, be.hits
+    no_alerts(s)
+
+
+def test_hold_not_stored_frees_cache_lock(cached, tmp_path):
+    """proxy_cache_lock on: a waiter for the key of a held MISS that is
+    not stored (agent lost mid-download) goes upstream and stores the
+    entry once the held response ends; the held response's cache temp
+    file is gone and no node stays locked"""
+    body = body_of(262144)
+    gate = threading.Event()
+    lock = ("proxy_cache_lock on; proxy_cache_lock_timeout 20s; "
+            "proxy_cache_lock_age 20s;")
+    be, s = cached("h1", {"/ho/l": gated(body, gate),
+                          "/o/l": {"headers": CC, "body": body,
+                                   "chunk": 65536}}, main_more=lock)
+    try:
+        ta, ra = bg_get(s, "h1", "/ho/l?k=l")
+        wait_notify(s, "/ho/l")
+        tb, rb = bg_get(s, "h1", "/o/l?k=l")
+        time.sleep(0.5)
+        assert len(fetches(be)) == 1, be.hits      # the waiter waits
+        kill_agent(s)
+        t0 = time.time()
+        gate.set()
+        ta.join(15)
+        tb.join(15)
+        waited = time.time() - t0
+    finally:
+        gate.set()
+
+    st, hd, got, _, _ = ra["r"]
+    assert st == 200 and hd.get("x-cache") == "MISS" and got == body
+    st, hd, got, _, _ = rb["r"]
+    assert st == 200 and hd.get("x-cache") == "MISS" and got == body
+    assert waited < 5, waited
+    assert [h[1] for h in be.hits] == ["/ho/l?k=l", "/o/l?k=l"], be.hits
+
+    assert observed(s, "h1", "l", body) == "HIT"
+    files = [p.name for p in (tmp_path / "cache").rglob("*") if p.is_file()]
+    assert len(files) == 1 and len(files[0]) == 32, files
+    no_alerts(s)
+
+
+# ---- async: a tap never changes what is stored ---------------------------
+
+def hit_skipped(s, proto, loc, key, body, streams):
+    """a later request on the tap location is a HIT, not tapped: the
+    agent still has `streams` streams for it"""
+    st, hd, got, tail, _ = get(s, proto, f"{loc}{key}?k={key}")
+    assert st == 200 and hd.get("x-cache") == "HIT", (st, hd)
+    assert got == body and tail == b""
+    assert len(streams_after_sentinel(s, proto, f"{loc}{key}")) == streams
+
+
+@pytest.mark.parametrize("proto", PROTOS)
+def test_tap_timeout_miss_stored(cached, proto):
+    """a tap cut by xngin_tap_timeout (LAST|TRUNCATED with the prefix
+    the agent has) leaves the response stored as without xngin; its HIT
+    is not tapped"""
+    body = body_of(SIZES["64k"])
+    gate = threading.Event()
+    be, s = cached(proto, {"/tt/w": gated(body, gate)})
+    timer = threading.Timer(1.0, gate.set)
+    timer.start()
+    try:
+        st, hd, got, tail, _ = get(s, proto, "/tt/w?k=w")
+    finally:
+        timer.cancel()
+        gate.set()
+    assert st == 200 and hd.get("x-cache") == "MISS", (st, hd)
+    assert got == body and tail == b""
+
+    rs = agent_stream(s, "/tt/w")
+    assert len(rs) == 1 and rs[0]["trunc"] and rs[0]["last"], rs
+    assert rs[0]["len"] < len(body), rs
+
+    assert observed(s, proto, "w", body) == "HIT"
+    hit_skipped(s, proto, "/tt/", "w", body, 1)
+    assert len(fetches(be)) == 1, be.hits
+    no_alerts(s)
+
+
+@pytest.mark.parametrize("proto", PROTOS)
+def test_tap_dropped_miss_stored(cached, proto):
+    """a tap dropped at the start (no agent conn) leaves the response
+    stored; its HIT is skipped, not counted as another drop"""
+    body = body_of(SIZES["64k"])
+    be, s = cached(proto, routes("d", {"headers": CC, "body": body,
+                                       "chunk": 65536}, "/t/"))
+    kill_agent(s)
+
+    st, hd, got, tail, _ = get(s, proto, "/t/d?k=d")
+    assert st == 200 and hd.get("x-cache") == "MISS", (st, hd)
+    assert got == body and tail == b""
+    assert taps(s) == (0, 1)
+
+    assert observed(s, proto, "d", body) == "HIT"
+    st, hd, got, _, _ = get(s, proto, "/t/d?k=d")
+    assert st == 200 and hd.get("x-cache") == "HIT" and got == body
+    assert taps(s) == (0, 1)
+    assert len(fetches(be)) == 1, be.hits
+    no_alerts(s)
+
+
+@pytest.mark.parametrize("proto", PROTOS)
+def test_tap_agent_lost_miss_stored(cached, proto):
+    """the agent conn is lost while a tapped MISS downloads: the client
+    gets the whole body and the response is stored; its HIT is skipped"""
+    body = body_of(262144)
+    gate = threading.Event()
+    be, s = cached(proto, {"/t/l": gated(body, gate)})
+    try:
+        t, res = bg_get(s, proto, "/t/l?k=l")
+        wait_notify(s, "/t/l")
+        kill_agent(s)
+        gate.set()
+        t.join(15)
+    finally:
+        gate.set()
+
+    st, hd, got, tail, _ = res["r"]
+    assert st == 200 and hd.get("x-cache") == "MISS", (st, hd)
+    assert got == body and tail == b""
+    assert taps(s) == (1, 0)
+
+    assert observed(s, proto, "l", body) == "HIT"
+    st, hd, got, _, _ = get(s, proto, "/t/l?k=l")
+    assert st == 200 and hd.get("x-cache") == "HIT" and got == body
+    assert taps(s) == (1, 0)
+    assert len(fetches(be)) == 1, be.hits
+    no_alerts(s)
+
+
+def test_tap_queue_cut_miss_stored(cached):
+    """a tap cut short because the agent stopped reading (the send queue
+    reached the tap share: LAST|TRUNCATED) leaves the response stored;
+    its HIT is skipped"""
+    body = body_of(SIZES["1m"])
+    rules = dict(RULES, rcvbuf=1024,
+                 res_rules=RULES["res_rules"] + [{
+                     "match": {"uri_contains": "/u/stall"},
+                     "behavior": {"stall_ms": 2500}}])
+    be, s = cached("h1", {"/u/stall": SENTINEL,
+                          "/tq/q": {"headers": CC, "body": body,
+                                    "chunk": 65536}},
+                   group_more="send_queue 256k;", rules=rules)
+    st, _, _, _, _ = get(s, "h1", "/u/stall")
+    assert st == 200
+    agent_stream(s, "/u/stall")              # the agent stops reading
+
+    st, hd, got, tail, _ = get(s, "h1", "/tq/q?k=q")
+    assert st == 200 and hd.get("x-cache") == "MISS", (st, hd)
+    assert got == body and tail == b""
+
+    assert observed(s, "h1", "q", body) == "HIT"
+
+    rs = wait_stats(s.agents[0], lambda x: any(
+        "/tq/q" in r["uri"] and r["last"] for r in x["res_streams"]), 10)
+    rs = [r for r in rs["res_streams"] if "/tq/q" in r["uri"]]
+    assert len(rs) == 1 and rs[0]["trunc"], rs
+    assert rs[0]["len"] < len(body), rs
+
+    hit_skipped(s, "h1", "/tq/", "q", body, 1)
+    assert len(fetches(be)) == 2, be.hits  # /u/stall, /tq/q
+    no_alerts(s)
+
+
+def test_tap_range_window_miss_stored(cached):
+    """a Range request on a cacheable MISS (the upstream allows ranges):
+    nginx fetches and stores the whole response and answers the window;
+    the tap changes neither.  The
+    HIT on the tap location is skipped"""
+    body = body_of(SIZES["64k"])
+    hdrs = dict(CC, **{"Accept-Ranges": "bytes"})
+    be, s = cached("h1", routes("r", {"headers": hdrs, "body": body,
+                                      "chunk": 65536}, "/t/"))
+    rng = {"Range": "bytes=100-199"}
+    st, hd, got, _ = raw_get(s.listen_port, "/t/r?k=r", headers=rng)
+    assert st == 206 and hd.get("x-cache") == "MISS", (st, hd)
+    assert got == body[100:200]
+    assert len(agent_stream(s, "/t/r")) == 1
+
+    # a location without xngin answers the same from the stored entry
+    st, hd, got2, _ = raw_get(s.listen_port, "/o/r?k=r", headers=rng)
+    assert st == 206 and hd.get("x-cache") == "HIT", (st, hd)
+    assert got2 == got
+
+    hit_skipped(s, "h1", "/t/", "r", body, 1)
+    assert len(fetches(be)) == 1, be.hits
+    no_alerts(s)
+
+
+# ---- documented exceptions: fills that never reach the filters ----------
+
+def _fill_then_hit(s, be, loc, key, body, directive):
+    """the entry for key was filled without a tap: the observer gets a
+    HIT; a GET on the tap location is a HIT, skipped by default and
+    tapped in full with xngin_response_cached on"""
+    end = time.time() + 5
+    while f"{loc}{key}?k={key}" not in be.done and time.time() < end:
+        time.sleep(0.05)
+    assert streams_after_sentinel(s, "h1", f"{loc}{key}") == []
+    assert observed(s, "h1", key, body) == "HIT"
+
+    st, hd, got, tail, _ = get(s, "h1", f"{loc}{key}?k={key}")
+    assert st == 200 and hd.get("x-cache") == "HIT", (st, hd)
+    assert got == body and tail == b""
+    if directive == "on":
+        check_tap(agent_stream(s, f"{loc}{key}"), body)
+    else:
+        assert streams_after_sentinel(s, "h1", f"{loc}{key}") == []
+    assert len(fetches(be)) == 1, be.hits
+    no_alerts(s)
+
+
+@pytest.mark.parametrize("directive", ["default", "on"])
+def test_head_converted_fill_not_tapped(cached, directive):
+    """HEAD on a cold cache (proxy_cache_convert_head on): nginx fetches
+    and stores the GET body, the client gets the headers; nothing is
+    tapped"""
+    loc = "/c/" if directive == "on" else "/t/"
+    body = body_of(SIZES["64k"])
+    be, s = cached("h1", routes("h", {"headers": CC, "body": body,
+                                      "chunk": 65536}, loc))
+    st, hd, got, _ = raw_get(s.listen_port, f"{loc}h?k=h", method="HEAD")
+    assert st == 200 and hd.get("x-cache") == "MISS" and got == b""
+    assert be.hits[0][0] == "GET", be.hits
+    _fill_then_hit(s, be, loc, "h", body, directive)
+
+
+@pytest.mark.parametrize("directive", ["default", "on"])
+def test_conditional_304_fill_not_tapped(cached, directive):
+    """a conditional GET on a cold cache: nginx fetches and stores the
+    upstream 200 and answers 304; nothing is tapped"""
+    loc = "/c/" if directive == "on" else "/t/"
+    body = body_of(SIZES["64k"])
+    hdrs = dict(CC, ETag='"v1"')
+    be, s = cached("h1", routes("e", {"headers": hdrs, "body": body,
+                                      "chunk": 65536}, loc))
+    st, hd, got, _ = raw_get(s.listen_port, f"{loc}e?k=e",
+                             headers={"If-None-Match": '"v1"'})
+    assert st == 304 and hd.get("x-cache") == "MISS" and got == b"", \
+        (st, hd)
+    _fill_then_hit(s, be, loc, "e", body, directive)

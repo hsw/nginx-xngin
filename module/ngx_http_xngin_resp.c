@@ -56,6 +56,7 @@ static void ngx_http_xngin_tap_last(ngx_http_xngin_ctx_t *rctx,
                    uint32_t flags);
 static ngx_uint_t ngx_http_xngin_resp_upstream(ngx_http_request_t *r);
 static ngx_uint_t ngx_http_xngin_resp_cache_body(ngx_http_request_t *r);
+static void ngx_http_xngin_resp_nostore(ngx_http_request_t *r);
 
 
 void
@@ -1019,7 +1020,9 @@ ngx_http_xngin_resp_sliced(ngx_http_request_t *r)
 
 /* 1 = hold for inspection, 0 = pass through, -1 = declared length is
    over res_body_max under xngin_res_oversize=fail, -2 = RESP agents
-   exist but none can serve (both negatives run the fail policy) */
+   exist but none can serve (both run the fail policy), -3 = declared
+   length over res_body_max under xngin_res_oversize=pass (passed
+   through uninspected) */
 static ngx_int_t
 ngx_http_xngin_resp_eligible(ngx_http_request_t *r,
     ngx_http_xngin_ctx_t *ctx, ngx_http_xngin_loc_conf_t *lcf)
@@ -1103,7 +1106,7 @@ ngx_http_xngin_resp_eligible(ngx_http_request_t *r,
        inspected in full — xngin_res_oversize picks pass-through vs
        the fail policy */
     if (r->headers_out.content_length_n > (off_t) lcf->res_body_max) {
-        return (lcf->res_oversize == XNAP_RESOVER_FAIL) ? -1 : 0;
+        return (lcf->res_oversize == XNAP_RESOVER_FAIL) ? -1 : -3;
     }
 
     return 1;
@@ -1172,6 +1175,12 @@ ngx_http_xngin_header_filter(ngx_http_request_t *r)
 
     rc = (lcf->response == XNAP_RESP_ON)
          ? ngx_http_xngin_resp_eligible(r, ctx, lcf) : 0;
+
+    if (rc == -3) {
+        /* over the cap, passed through uninspected: not stored */
+        ngx_http_xngin_resp_nostore(r);
+        rc = 0;
+    }
 
     if (rc < 0) {
         /* never inspectable — rc -1: declared Content-Length over
@@ -2101,6 +2110,39 @@ ngx_http_xngin_resp_upstream(ngx_http_request_t *r)
 }
 
 
+/*
+ * hold: the module answers in place of the upstream body (fail policy,
+ * deny, replacement) or passes it through uninspected (over the cap):
+ * keep it out of proxy_cache.  Only before the cache commit.  In the
+ * header filter this runs before the cacheable block of
+ * ngx_http_upstream_send_response, which then frees the cache node
+ * itself.  Mid-body the commit in ngx_http_upstream_process_request is
+ * gated on u->cacheable, and upstream finalize frees the node and
+ * deletes the cache temp file.  The commit happens before the body's
+ * terminal buf reaches the filters, so p->upstream_done says nothing;
+ * c->updated is set by the commit and by the free.  A body read from
+ * the cache file is already stored.
+ */
+static void
+ngx_http_xngin_resp_nostore(ngx_http_request_t *r)
+{
+#if (NGX_HTTP_CACHE)
+    ngx_http_upstream_t  *u = r->upstream;
+
+    if (u == NULL || !u->cacheable || r->cache == NULL
+        || r->cache->updated || ngx_http_xngin_resp_from_cache(r))
+    {
+        return;
+    }
+
+    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                   "xngin: held response not stored");
+
+    u->cacheable = 0;
+#endif
+}
+
+
 static ngx_int_t
 ngx_http_xngin_resp_collect(ngx_http_request_t *r,
     ngx_http_xngin_ctx_t *ctx, ngx_chain_t *in)
@@ -2336,6 +2378,8 @@ ngx_http_xngin_resp_collect(ngx_http_request_t *r,
             return ngx_http_xngin_resp_fail_filter(rctx, "oversize");
         }
 
+        /* the rest passes through uninspected: not stored */
+        ngx_http_xngin_resp_nostore(r);
         ctx->resp_pass = 1;
         return ngx_http_xngin_resp_release_filter(ctx, ctx->resp_held);
     }
@@ -2810,7 +2854,9 @@ ngx_http_xngin_resp_timeout(ngx_event_t *ev)
 
     if (rctx->body_stream) {
         /* response still downloading — the verdict wait hasn't really
-           started; defer to last_buf in resp_collect */
+           started; defer to last_buf in resp_collect.  That runs after
+           the cache commit: keep the body out of the cache now */
+        ngx_http_xngin_resp_nostore(rctx->r);
         if (rctx->conn) {
             ngx_http_xngin_conn_t *conn = rctx->conn;
             ngx_http_xngin_stream_del(conn, rctx->stream_id);
@@ -2871,7 +2917,10 @@ ngx_http_xngin_resp_conn_failed(ngx_http_xngin_ctx_t *rctx)
 
     if (rctx->body_stream) {
         /* mid-download: held bytes can't be replayed mid-flight on a
-           new stream; defer to resp_collect's completion path */
+           new stream; defer to resp_collect's completion path, which
+           runs after the cache commit: keep the body out of the cache
+           now */
+        ngx_http_xngin_resp_nostore(rctx->r);
         rctx->body_stream = 0;
         rctx->stream_failed = 1;
         return;
@@ -2913,6 +2962,9 @@ ngx_http_xngin_resp_fail(ngx_http_xngin_ctx_t *rctx, const char *err)
     ngx_str_t                  body;
 
     lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
+
+    /* not inspected, whatever the fail mode */
+    ngx_http_xngin_resp_nostore(r);
 
     if (rctx->timer && rctx->timer->timer_set) {
         ngx_del_timer(rctx->timer);
@@ -3089,6 +3141,8 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
     {
         ctx->res_body_set = 1;
         ngx_http_xngin_resp_entity_scrub(r, ctx);
+        /* denied or replaced: the upstream body is not stored */
+        ngx_http_xngin_resp_nostore(r);
     }
 
     /* resp verdict res-hdr ops apply first, parent's second (parent wins
