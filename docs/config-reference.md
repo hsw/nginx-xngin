@@ -271,6 +271,12 @@ known by its pid only: while another process runs under the dead
 worker's pid, its last values still count (a new worker with that pid
 takes the slot over and starts it from zero).
 
+Counts can go astray, but never the zone's memory, in two rare cases:
+several reloads in quick succession, before a generation's workers have
+started, can let such a worker count into another group's or agent's
+entry until it exits; and a status read that frees a dead worker's slot
+just as a new worker reuses that pid can leave two workers on one slot.
+
 Each agent has `NGX_MAX_PROCESSES` (1024) slots, shared by the workers
 of every generation still running. A worker that finds none free logs
 a `warn` and its conns are left out of the gauges; its own status
