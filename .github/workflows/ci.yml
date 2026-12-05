@@ -58,8 +58,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: angie, src: angie-1.12.6,
-              url: 'https://download.angie.software/files/angie-1.12.6.tar.gz',
+          - { name: angie, src: angie-Angie-1.12.6,
+              url: 'https://github.com/webserver-llc/angie/archive/refs/tags/Angie-1.12.6.tar.gz',
               bin: angie }
           - { name: freenginx, src: freenginx-1.30.3,
               url: 'https://freenginx.org/download/freenginx-1.30.3.tar.gz',
@@ -77,7 +77,8 @@ jobs:
           sudo apt-get install -y libpcre2-dev zlib1g-dev libssl-dev
       - name: build ${{ matrix.src }} + module
         run: |
-          curl -fsSL '${{ matrix.url }}' | tar xz
+          curl -fsSL --retry 5 --retry-all-errors -o src.tar.gz '${{ matrix.url }}'
+          tar xzf src.tar.gz
           cd ${{ matrix.src }}
           ./configure --add-dynamic-module=$GITHUB_WORKSPACE/module \
                       --with-http_ssl_module --with-http_v2_module \
