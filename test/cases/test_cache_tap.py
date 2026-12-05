@@ -117,6 +117,8 @@ ERRP = "proxy_intercept_errors on; error_page 404 /hs/e.html; "
 # zone cn keeps its cache temp files in proxy_temp_path
 CN = CACHE.replace("proxy_cache cm;", "proxy_cache cn;")
 SENTINEL = {"headers": {"Content-Type": "text/html"}, "body": b"zz"}
+# the local body of @ret
+RET = "local page"
 
 PROTOS = ["h1", "h2tls"]
 TAP_PROTOS = ["h1", "h2tls", "h1ktls", "h2ktls"]
@@ -173,7 +175,14 @@ def cached(stack, tmp_path):
       /hn/ hold and /on/ observer on zone cn (temp files in proxy_temp_path)
       /hb/ hold, cached, proxy_buffering off
       @gif empty_gif, async tap
+      @ret return 200 with a local body, async tap
+           (both max_ranges 0: the client's Range stays unanswered after
+           `error_page 416 =`)
       /tg/ async tap, cached; error_page 412 416 -> @gif
+      /tz/ /tw/  async tap, cached; error_page 416 = @gif, = @ret
+      /te/ return 404; error_page 404 -> /t/e?k=e
+      /tp/ async tap, cached, proxy_intercept_errors on; error_page 404
+           -> /t/e?k=e
     every cached location takes proxy_cache_bypass $arg_b.
     srv_more / main_more / group_more go to the server / http / group
     level; rules replaces the agent's rules"""
@@ -231,9 +240,20 @@ def cached(stack, tmp_path):
                 f"        location /hn/ {{ {HOLD}{CN} {pp} }}\n"
                 f"        location /hb/ {{ {HOLD}{CACHE} proxy_buffering off; "
                 f"{pp} }}\n"
-                f"        location @gif {{ empty_gif; {TAP} }}\n"
+                f"        location @gif {{ empty_gif; max_ranges 0; "
+                f"{TAP} }}\n"
                 f"        location /tg/ {{ {tc} error_page 412 416 @gif; "
                 f"{pp} }}\n"
+                f"        location @ret {{ {TAP} default_type text/html; "
+                f"max_ranges 0; return 200 \"{RET}\"; }}\n"
+                f"        location /tz/ {{ {tc} error_page 416 = @gif; "
+                f"{pp} }}\n"
+                f"        location /tw/ {{ {tc} error_page 416 = @ret; "
+                f"{pp} }}\n"
+                "        location /te/ { error_page 404 /t/e?k=e; "
+                "return 404; }\n"
+                f"        location /tp/ {{ {tc} proxy_intercept_errors on; "
+                f"error_page 404 /t/e?k=e; {pp} }}\n"
                 f"        location /on/ {{ {CN} {pp} }}\n"
                 "        location = /status { xngin_status; }\n")
         main = (f"proxy_cache_path {tmp_path}/cache levels=1 "
@@ -674,16 +694,19 @@ def test_tap_x_accel_static_unchanged(cached, src):
 
 
 @pytest.mark.parametrize("route", ["x_accel", "error_page_412",
-                                   "error_page_416"])
+                                   "error_page_416", "error_page_416_bare",
+                                   "error_page_416_return"])
 @pytest.mark.parametrize("directive", ["default", "on"])
 def test_tap_cache_hit_to_named_local_handler(cached, directive, route):
     """from a cached response (HIT) to a named location with a content
-    handler of its own (empty_gif), by X-Accel-Redirect or by an
-    error_page for the 412 of a failed If-Unmodified-Since or the 416 of
-    a Range past the end: the GIF is not the cached body and is tapped
-    in full, whatever xngin_response_cached says"""
+    handler of its own (empty_gif) or a `return`, by X-Accel-Redirect or
+    by an error_page (also `=`, which keeps no error status) for the 412
+    of a failed If-Unmodified-Since or the 416 of a Range past the end:
+    the local body is not the cached body and is tapped in full,
+    whatever xngin_response_cached says"""
     kw = {"srv_more": "xngin_response_cached on; "} \
         if directive == "on" else {}
+    want = b"GIF8"
     if route == "x_accel":
         loc, hdrs, req = "/t/", _xa("@gif"), {}
     elif route == "error_page_412":
@@ -691,14 +714,18 @@ def test_tap_cache_hit_to_named_local_handler(cached, directive, route):
         hdrs = dict(CC, **{"Last-Modified": "Wed, 01 Jan 2025 00:00:00 GMT"})
         req = {"If-Unmodified-Since": "Mon, 01 Jan 2024 00:00:00 GMT"}
     else:
-        loc, req = "/tg/", {"Range": "bytes=999999-"}
+        loc = {"error_page_416": "/tg/", "error_page_416_bare": "/tz/",
+               "error_page_416_return": "/tw/"}[route]
+        req = {"Range": "bytes=999999-"}
         hdrs = dict(CC, **{"Accept-Ranges": "bytes"})
+        if route == "error_page_416_return":
+            want = RET.encode()
     body = _body_of(SIZES["4k"])
     be, s = cached("h1", {"/o/g": _reply(body, headers=hdrs)}, **kw)
     _warm(s, "h1", "/o/g", "g")
 
     st, hd, got, _ = raw_get(s.listen_port, f"{loc}g?k=g", headers=req)
-    assert st in (200, 412, 416) and got.startswith(b"GIF8"), \
+    assert st in (200, 412, 416) and got.startswith(want), \
         (st, hd, got[:50])
     assert [h[1] for h in be.hits] == ["/o/g?k=g"]
 
@@ -707,6 +734,35 @@ def test_tap_cache_hit_to_named_local_handler(cached, directive, route):
     r = rs[0]
     assert r["last"] and not r["aborted"] and not r["trunc"], r
     assert r["len"] == len(got) and r["sha"] == _sha(got), r
+    _no_alerts(s)
+
+
+@pytest.mark.parametrize("src", ["return", "proxied"])
+@pytest.mark.parametrize("directive", ["default", "on"])
+def test_tap_cache_hit_as_error_page(cached, directive, src):
+    """an error_page target on a cached location: the HIT is the cached
+    body under the error status, from a local `return 404` or from an
+    intercepted upstream 404.  Skipped by default, tapped in full with
+    xngin_response_cached on"""
+    kw = {"srv_more": "xngin_response_cached on; "} \
+        if directive == "on" else {}
+    body = _body_of(SIZES["64k"])
+    be, s = cached("h1", {"/o/e": _reply(body),
+                          "/tp/x": {"status": 404, "body": b"nf",
+                                    "headers": {"Content-Type":
+                                                "text/html"}}}, **kw)
+    _warm(s, "h1", "/o/e", "e")
+    loc = "/te/" if src == "return" else "/tp/"
+
+    st, hd, got, tail, _ = _get(s, "h1", f"{loc}x?k=x")
+    assert st == 404 and hd.get("x-cache") == "HIT", (st, hd)
+    assert got == body and tail == b""
+    rs = _streams_after_sentinel(s, "h1", f"{loc}x")   # client's URI
+    if directive == "on":
+        _check_tap(rs, body)
+    else:
+        assert rs == [], rs
+    assert len(_fetches(be)) == (1 if src == "return" else 2), be.hits
     _no_alerts(s)
 
 
@@ -962,11 +1018,25 @@ def _gated(body, gate, mode="cl"):
     return _reply(body, mode=mode, gate=(4096, gate))
 
 
+@functools.lru_cache(maxsize=None)
+def _has_threads():
+    """this nginx was built --with-threads (aio threads)"""
+    out = subprocess.run([stacklib.NGINX_BIN, "-V"], capture_output=True,
+                         text=True, timeout=30)
+    return "--with-threads" in out.stderr
+
+
+@pytest.mark.parametrize("aio", ["off", "threads"])
 @pytest.mark.parametrize("proto", PROTOS)
-def test_hold_allowed_miss_stored(cached, proto):
-    """an allowed held MISS is stored as without xngin"""
-    body = _body_of(SIZES["64k"])
-    be, s = cached(proto, _routes("a", _reply(body), "/h/"))
+def test_hold_allowed_miss_stored(cached, proto, aio):
+    """an allowed held MISS is stored as without xngin.  With aio threads
+    copy_filter reads the cache temp file in a thread: body bufs reach
+    the hold after the upstream has finished, which is no failure"""
+    if aio == "threads" and not _has_threads():
+        pytest.skip("nginx built without threads")
+    body = _body_of(SIZES["64k" if aio == "off" else "1m"])
+    be, s = cached(proto, _routes("a", _reply(body), "/h/"),
+                   srv_more=f"aio {aio}; ")
     st, hd, got, tail, _ = _get(s, proto, "/h/a?k=a")
     assert st == 200 and hd.get("x-cache") == "MISS", (st, hd)
     assert got == body and tail == b""
