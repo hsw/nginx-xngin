@@ -13,6 +13,7 @@ import pytest
 
 import h2fp as h2
 import stacklib
+from resp_tap_util import wait_stats
 
 requires_h2 = pytest.mark.skipif(
     not stacklib.HAVE_H2, reason="nginx built without http_v2")
@@ -124,12 +125,12 @@ def test_cached_deny_no_fallback(stack):
               ).start()
     st, _, body = s.request("/evil")
     assert st == 403 and body == b"cached deny body"
-    time.sleep(0.7)
     # second hit is served from the verdict cache
-    notifies = s.agents[0].stats().get("notifies", 0)
+    notifies = s.agents[0].fresh_stats().get("notifies", 0)
+    assert notifies >= 1
     st, _, body = s.request("/evil")
     assert st == 403 and body == b"cached deny body"
-    assert s.agents[0].stats().get("notifies", 0) == notifies
+    assert s.agents[0].fresh_stats().get("notifies", 0) == notifies
 
 
 def test_redirect(stack):
@@ -225,8 +226,8 @@ def test_async_body_inspect_streams(stack):
     assert st == 200
     assert _chunked_post(s.listen_port, "/post",
                          b"async chunked body") == 200
-    time.sleep(0.7)
-    st = s.agents[0].stats()
+    st = wait_stats(s.agents[0],
+                    lambda st: st["bodies"] >= 2 and st["body_bytes"] > 0)
     assert st["bodies"] >= 2 and st["body_bytes"] > 0
 
 
@@ -430,11 +431,12 @@ def test_oversize_notify_fails_locally(stack):
     assert st == 503             # fail=close default; agent saw nothing
     st, _, _ = s.request("/")    # the agent conn survived
     assert st == 200
-    time.sleep(0.7)
     # notifies: only the healthy second request — the 20KB one was
     # never emitted to the agent (the start() probe hits the
-    # xngin-less /__xngin_probe__ location and dispatches nothing)
-    assert s.agents[0].stats()["notifies"] == 1
+    # xngin-less /__xngin_probe__ location and dispatches nothing).
+    # The second request's verdict came after its NOTIFY on the same
+    # conn, so a snapshot taken now holds both if both were sent.
+    assert s.agents[0].fresh_stats()["notifies"] == 1
 
 
 def test_oversize_notify_slims_and_passes(stack):
@@ -448,8 +450,7 @@ def test_oversize_notify_slims_and_passes(stack):
     cookie = "sess=" + "y" * 8100
     st, _, _ = s.request("/", headers={"cookie": cookie})
     assert st == 200
-    time.sleep(0.7)
-    ntf = s.agents[0].stats()["last_notify"]
+    ntf = s.agents[0].fresh_stats()["last_notify"]
     assert ntf["ja4h"]
     assert "ja4h-raw" not in ntf      # slim path re-encoded it away
     assert any(h[0] == "cookie" and h[1].startswith("sess=yyyy")
@@ -466,8 +467,7 @@ def test_cookie_notify_bound_not_truncated(stack):
     assert st == 200
     st, _, _ = s.request("/")         # conn survived -> co-tenant ok
     assert st == 200
-    time.sleep(0.7)
-    ntf = s.agents[0].stats()["last_notify"]
+    ntf = s.agents[0].fresh_stats()["last_notify"]
     assert ntf["ja4h-raw"]
     assert ntf["ja4h"]
 
@@ -528,8 +528,7 @@ def test_chunked_body_inspect(stack):
     assert _chunked_post(s.listen_port, "/post",
                          b"x=1 union select password") == 403
     assert _chunked_post(s.listen_port, "/post", b"harmless") == 200
-    time.sleep(0.7)
-    st = s.agents[0].stats()
+    st = s.agents[0].fresh_stats()
     assert st["bodies"] >= 1 and st["body_bytes"] > 0
 
 
@@ -576,8 +575,7 @@ def test_chunked_body_tempfile_spill_pass(stack):
     marker = b"x=1 union select inside the prefix "
     body = marker + b"u" * 80000
     assert _chunked_post(s.listen_port, "/post", body) == 403
-    time.sleep(0.7)
-    st = s.agents[0].stats()
+    st = s.agents[0].fresh_stats()
     assert st["body_trunc"] == 1
     assert st["last_body"].startswith(marker.decode())
     assert st["body_bytes"] == 16 * 1024    # exactly the capped prefix
@@ -658,8 +656,7 @@ def test_body_over_cap_pass(stack):
                          data=b"0123456789abcdefTAIL",
                          headers={"content-type": "text/plain"})
     assert st == 200
-    time.sleep(0.7)
-    stats = s.agents[0].stats()
+    stats = s.agents[0].fresh_stats()
     assert stats["body_bytes"] == 32          # two 16-byte prefixes
     assert stats["body_trunc"] == 2
     assert stats["last_notify"].get("body-truncated") is True
@@ -715,8 +712,7 @@ def test_h2_body_inspect_no_content_length(stack):
               loc_extra="xngin_body_inspect on; xngin_body_max 16k;").start()
     assert post("/post", b"x=1 union select password") == 403
     assert post("/post", b"harmless") == 200
-    time.sleep(0.7)
-    st = s.agents[0].stats()
+    st = s.agents[0].fresh_stats()
     assert st["bodies"] >= 1 and st["body_bytes"] > 0
 
 
@@ -757,12 +753,12 @@ def test_h2_http_version_notify(stack):
 
     s = stack(agents_rules=[ALLOW], srv_extra="http2 on;").start()
     h2_get("/")
-    time.sleep(0.7)
-    assert s.agents[0].stats()["last_notify"]["http-version"] == "2.0"
+    assert s.agents[0].fresh_stats()["last_notify"]["http-version"] \
+        == "2.0"
     st, _, _ = s.request("/")   # h1 comparison
     assert st == 200
-    time.sleep(0.7)
-    assert s.agents[0].stats()["last_notify"]["http-version"] == "1.1"
+    assert s.agents[0].fresh_stats()["last_notify"]["http-version"] \
+        == "1.1"
 
 
 @pytest.fixture(scope="module")
@@ -1777,13 +1773,13 @@ def test_cache_deny_body_replay(stack):
     st, hdrs, body = s.request("/")
     assert st == 451 and body == b"BRANDED-BLOCK"
     assert hdrs.get("x-block-ref") == "r-1"
-    time.sleep(0.7)
-    n1 = s.agents[0].stats().get("notifies", 0)
+    n1 = s.agents[0].fresh_stats().get("notifies", 0)
+    assert n1 >= 1
     st, hdrs, body = s.request("/")
     assert st == 451 and body == b"BRANDED-BLOCK"
     assert hdrs.get("x-block-ref") == "r-1"
     assert "cache=hit" in s.access_log()
-    assert s.agents[0].stats().get("notifies", 0) == n1
+    assert s.agents[0].fresh_stats().get("notifies", 0) == n1
 
 
 def test_xngin_agent_var(stack):
@@ -1930,8 +1926,7 @@ def test_xngin_internal_off(stack):
               "location @nf { xngin_enable on; xngin_group waf;"
               " xngin_internal off; empty_gif; }")
     s = stack(agents_rules=[ALLOW], loc_blocks=blocks).start()
-    time.sleep(0.7)
-    n1 = s.agents[0].stats().get("notifies", 0)
+    n1 = s.agents[0].fresh_stats().get("notifies", 0)
     st, _, _ = s.request("/gone")
     assert st == 200
     time.sleep(0.7)
@@ -1946,12 +1941,11 @@ def test_xngin_internal_default(stack):
               "location @nf { xngin_enable on; xngin_group waf;"
               " xngin_timeout 300ms; empty_gif; }")
     s = stack(agents_rules=[ALLOW], loc_blocks=blocks).start()
-    time.sleep(0.7)
-    n1 = s.agents[0].stats().get("notifies", 0)
+    n1 = s.agents[0].fresh_stats().get("notifies", 0)
     st, _, _ = s.request("/gone")
     assert st == 200
-    time.sleep(0.7)
-    assert s.agents[0].stats().get("notifies", 0) > n1
+    st = wait_stats(s.agents[0], lambda st: st["notifies"] > n1)
+    assert st.get("notifies", 0) > n1
 
 
 # ---- group balancing: backup, hash pick, DNS re-resolution ----
@@ -1978,8 +1972,8 @@ def test_backup_failover(stack):
             break
         time.sleep(0.25)
     assert denied, "backup agent never picked up traffic"
-    time.sleep(0.7)
-    assert s.agents[1].stats().get("notifies", 0) >= 1
+    st = wait_stats(s.agents[1], lambda st: st["notifies"] >= 1)
+    assert st.get("notifies", 0) >= 1
 
 
 def test_balance_hash(stack):
@@ -2205,9 +2199,9 @@ def test_chain_two_groups(stack):
               loc_group=CHAIN2).start()
     st, _, _ = s.request("/")
     assert st == 451
-    time.sleep(0.7)
-    assert s.agents[0].stats().get("notifies", 0) >= 1
-    assert s.agents[1].stats().get("notifies", 0) >= 1
+    for a in s.agents:
+        st = wait_stats(a, lambda st: st["notifies"] >= 1)
+        assert st.get("notifies", 0) >= 1
 
 
 def test_chain_first_denies(stack):
@@ -2229,8 +2223,8 @@ def test_chain_all_allow(stack):
               loc_group=CHAIN2).start()
     st, _, _ = s.request("/")
     assert st == 200
-    time.sleep(0.7)
-    assert s.agents[1].stats().get("notifies", 0) >= 1
+    st = wait_stats(s.agents[1], lambda st: st["notifies"] >= 1)
+    assert st.get("notifies", 0) >= 1
 
 
 def test_request_id_stable_across_steps(stack):
@@ -2243,9 +2237,8 @@ def test_request_id_stable_across_steps(stack):
               loc_group=CHAIN2).start()
     st, _, _ = s.request("/")
     assert st == 200
-    time.sleep(0.7)
-    rid1 = s.agents[0].stats()["last_notify"]["request-id"]
-    rid2 = s.agents[1].stats()["last_notify"]["request-id"]
+    rid1 = s.agents[0].fresh_stats()["last_notify"]["request-id"]
+    rid2 = s.agents[1].fresh_stats()["last_notify"]["request-id"]
     assert rid1 == rid2
     assert all(c.isdigit() or c == "-" for c in rid1)
 
@@ -2259,8 +2252,8 @@ def test_chain_step_fail_open(stack):
                         "            xngin_group waf2;").start()
     st, _, _ = s.request("/")
     assert st == 200
-    time.sleep(0.7)
-    assert s.agents[0].stats().get("notifies", 0) >= 1
+    st = wait_stats(s.agents[0], lambda st: st["notifies"] >= 1)
+    assert st.get("notifies", 0) >= 1
 
 
 def test_chain_step_fail_close(stack):
@@ -2303,8 +2296,8 @@ def test_control_caps(stack):
     """ENGINE_HELLO advertises CAP_PUSH so agents may send CONTROL."""
     s = stack(agents_rules=[ALLOW]).start()
     s.request("/")
-    time.sleep(0.6)
-    eh = (s.agents[0].stats() or {}).get("engine_hello") or {}
+    eh = wait_stats(s.agents[0],
+                    lambda st: st["engine_hello"]).get("engine_hello") or {}
     assert eh.get("capabilities", 0) & 0x10
 
 
@@ -2513,14 +2506,13 @@ def test_control_cache_drop(stack):
               main_extra="xngin_cache_zone vcache:1m;").start()
     s.request("/cache-me")
     s.request("/cache-me")            # replayed from cache
-    time.sleep(0.6)
-    n0 = (s.agents[0].stats() or {}).get("notifies", 0)
+    n0 = s.agents[0].fresh_stats().get("notifies", 0)
     s.request("/drop")                # pushes cache-drop "/cache-me"
     time.sleep(0.3)
     s.request("/cache-me")            # back to the agent
     s.request("/cache-me")            # cached again
-    time.sleep(0.6)
-    n1 = (s.agents[0].stats() or {}).get("notifies", 0)
+    # sync verdicts: every NOTIFY was in before its response came back
+    n1 = s.agents[0].fresh_stats().get("notifies", 0)
     assert n1 - n0 == 2               # drop + re-decide, then hit
 
 
@@ -2553,8 +2545,7 @@ def test_resp_gzip_inspect(stack):
     hdrs = {k.lower(): v for k, v in hdrs.items()}
     assert hdrs.get("content-encoding") == "gzip"
     assert json.loads(_gz.decompress(body))["path"] == "/gzip"
-    time.sleep(0.6)
-    stt = s.agents[0].stats() or {}
+    stt = s.agents[0].fresh_stats()
     ln = stt.get("last_body") or ""
     assert '"path": "/gzip"' in ln         # agent decoded the wire body
     wire = stt.get("last_body_wire") or ""
@@ -2592,8 +2583,7 @@ def test_resp_gzip_multimember_allow(stack):
     assert hdrs.get("content-encoding") == "gzip"
     # the client decodes the whole member series
     assert _gz.decompress(body) == b"benign member one HIDDEN-SECOND-MEMBER"
-    time.sleep(0.6)
-    ln = (s.agents[0].stats() or {}).get("last_body") or ""
+    ln = s.agents[0].fresh_stats().get("last_body") or ""
     assert "benign member one" in ln and "HIDDEN-SECOND-MEMBER" in ln
 
 
@@ -2621,8 +2611,7 @@ def test_resp_gzip_trailing_junk(stack):
     s = stack(agents_rules=[rules], loc_extra=RESPOND).start()
     st, _, _ = s.request("/gzip-tail")
     assert st == 403
-    time.sleep(0.6)
-    assert (s.agents[0].stats() or {}).get("body_undecodable") == 1
+    assert s.agents[0].fresh_stats().get("body_undecodable") == 1
 
 
 def test_resp_br_trailing(stack):
@@ -2691,8 +2680,8 @@ def test_resp_own_deny_not_inspected(stack):
                   "verdict": {"action": "deny", "status": 403}}]}
     s = stack(agents_rules=[rules], loc_extra=RESPOND).start()
     s.request("/")                         # upstream resp → inspected
-    time.sleep(0.6)
-    n0 = (s.agents[0].stats() or {}).get("res_notifies", 0)
+    n0 = s.agents[0].fresh_stats().get("res_notifies", 0)
+    assert n0 >= 1
     st, _, _ = s.request("/no")
     assert st == 403
     time.sleep(0.6)
@@ -2777,8 +2766,8 @@ def test_control_cache_drop_scoped(stack):
         }''').start()
     s.request("/cb")                     # stored under group gB
     s.request("/cb")                     # replayed from cache
-    time.sleep(0.7)
-    n0 = s.agents[1].stats().get("notifies", 0)
+    n0 = s.agents[1].fresh_stats().get("notifies", 0)
+    assert n0 >= 1
     s.request("/drop")                   # gA pushes cache-drop "/cb"
     time.sleep(0.3)
     s.request("/cb")                     # entry survives: no re-decide
@@ -2821,9 +2810,8 @@ def test_cache_group_scoped(stack):
     assert s.request("/?k=x")[0] == 403       # gA stores a deny
     assert s.request("/b?k=x")[0] == 200      # gB: gA's deny is invisible
     assert s.request("/?k=x")[0] == 403       # gB's allow did not replace it
-    time.sleep(0.7)
-    n_a = s.agents[0].stats().get("notifies", 0)
-    n_b = s.agents[1].stats().get("notifies", 0)
+    n_a = s.agents[0].fresh_stats().get("notifies", 0)
+    n_b = s.agents[1].fresh_stats().get("notifies", 0)
 
     assert s.request("/?k=x")[0] == 403       # replayed from gA's entry
     assert s.request("/b?k=x")[0] == 200      # replayed from gB's entry
@@ -2840,8 +2828,8 @@ def test_cache_group_scoped(stack):
     assert s.agents[1].stats().get("notifies", 0) == n_b
 
     assert s.request("/?k=x")[0] == 403       # gA's node gone: re-decide
-    time.sleep(0.7)
-    assert s.agents[0].stats().get("notifies", 0) == n_a2 + 1
+    # sync verdict: its NOTIFY was in before the 403 came back
+    assert s.agents[0].fresh_stats().get("notifies", 0) == n_a2 + 1
 
 
 def test_control_before_hello_ignored(stack):
@@ -2864,12 +2852,11 @@ def test_chain_cache_ttl_does_not_skip_step(stack):
               loc_extra="xngin_cache_key $uri;",
               main_extra="xngin_cache_zone vcache:1m;").start()
     assert s.request("/c")[0] == 200
-    time.sleep(0.7)
-    n0 = s.agents[0].stats().get("notifies", 0)
+    n0 = s.agents[0].fresh_stats().get("notifies", 0)
     assert s.request("/c")[0] == 200
-    time.sleep(0.7)
-    # step 1 was consulted again — no location-wide allow replay
-    assert s.agents[0].stats().get("notifies", 0) == n0 + 1
+    # step 1 was consulted again — no location-wide allow replay; sync
+    # verdicts: its NOTIFY was in before the response came back
+    assert s.agents[0].fresh_stats().get("notifies", 0) == n0 + 1
 
 
 def test_cache_deny_keepalive(stack):
@@ -2920,8 +2907,7 @@ def test_resp_gzip_wire_cap_counts_wire_bytes(stack):
     s = stack(agents_rules=[rules], loc_extra=RESPOND).start()
     st, _, _ = s.request("/gzip-big")
     assert st == 500                     # inspected: agent's deny
-    time.sleep(0.6)
-    stt = s.agents[0].stats() or {}
+    stt = s.agents[0].fresh_stats()
     wire = stt.get("last_body_wire") or ""
     assert 0 < len(wire) // 2 < 4096     # the small wire body reached it
     assert (stt.get("last_body") or "") == "P" * (200 * 1024)
@@ -3051,8 +3037,7 @@ def test_response_oversize_fail_gzip(stack):
                         " xngin_res_oversize fail;").start()
     st, _, _ = s.request("/gzip-big")
     assert st == 403                     # agent's undecodable deny
-    time.sleep(0.6)
-    assert (s.agents[0].stats() or {}).get("last_undecodable") \
+    assert s.agents[0].fresh_stats().get("last_undecodable") \
         == "over-decoded-cap"
 
 
