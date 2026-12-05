@@ -782,6 +782,46 @@ async fn non_utf8_header_and_name_reach_sinks() {
 }
 
 #[tokio::test]
+async fn tap_nested_past_the_cap_reaches_no_sink() {
+    // a tap NOTIFY with a KVL 33 levels deep: the owned decoder refuses
+    // it and drops the stream, so the view must not offer it to
+    // body_sink either; the conn stays up and a 32-level tap reaches
+    // the sink
+    let log: Log = Default::default();
+    let seen: SinkSeen = Default::default();
+    let mut c = spawn_conn(RawSinker {
+        log: log.clone(),
+        seen: seen.clone(),
+    });
+    handshake(&mut c).await;
+    let deep = |levels| {
+        notify_payload(
+            "http-response",
+            &[
+                ("uri", Value::Str("/".into())),
+                ("deep", crate::proto_tests::nested_kvl(levels)),
+            ],
+        )
+    };
+    send(&mut c, &Frame::new(FT_NOTIFY, TAP, 1, 0, deep(MAX_KVL_DEPTH + 1))).await;
+    send(&mut c, &body(1, FL_BODY_LAST, 0, b"ab")).await;
+    let fs = settle(&mut c).await;
+    assert_eq!(verdict_sids(&fs), Vec::<u64>::new());
+    assert!(seen.lock().unwrap().is_none(), "offered to body_sink");
+    assert!(log.lock().unwrap().is_empty());
+
+    send(&mut c, &Frame::new(FT_NOTIFY, TAP, 3, 0, deep(MAX_KVL_DEPTH))).await;
+    send(&mut c, &body(3, FL_BODY_LAST, 0, b"cd")).await;
+    let fs = settle(&mut c).await;
+    assert_eq!(verdict_sids(&fs), Vec::<u64>::new(), "went to handle");
+    assert!(seen.lock().unwrap().is_some(), "no body_sink");
+    assert_eq!(
+        *log.lock().unwrap(),
+        [Ev::Chunk(b"cd".to_vec()), Ev::Finish(false), Ev::Drop]
+    );
+}
+
+#[tokio::test]
 async fn sink_burst_keeps_frame_order() {
     // a burst of interleaved tap frames in large reads: every chunk
     // reaches its sink in wire order, and both sinks finish
