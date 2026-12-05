@@ -45,6 +45,23 @@ HAVE_SLICE = "http_slice_module" in _v  # slice directive
 HAVE_JA4T = sys.platform == "linux"   # TCP_SAVE_SYN / TCP_SAVED_SYN
 
 
+def _version(name):
+    for line in _v.splitlines():
+        if line.startswith("nginx version: " + name + "/"):
+            return tuple(int(x) for x in
+                         line.split("/", 1)[1].split()[0].split("."))
+    return None
+
+
+# ngx_ssl_check_host() matches an IP address against the iPAddress SANs
+# only from nginx 1.31.4 and freenginx 1.29.1 on; Angie's and older
+# nginx's against the DNS SANs only
+SSL_IP_NAME_IP_SAN_ONLY = (not IS_ANGIE
+                           and ((_version("nginx") or (0,)) >= (1, 31, 4)
+                                or (_version("freenginx") or (0,))
+                                >= (1, 29, 1)))
+
+
 def _knows(directive):
     """the server parses `directive` in a location: a probe for
     features a fork may lack. Only "unknown directive" says no, so a

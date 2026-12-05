@@ -1510,10 +1510,11 @@ ngx_http_xngin_conn_ssl_done(ngx_http_xngin_conn_t *c)
 
 
 /*
- * The agent certificate against ssl_server_name.  An IP address is
- * matched against the iPAddress SANs as nginx's ngx_ssl_check_host()
- * does; Angie's matches DNS names only, which never takes an address
- * named in an iPAddress SAN alone.
+ * The agent certificate against ssl_server_name: the server's own
+ * ngx_ssl_check_host() first.  Angie's, and nginx's before 1.31.4,
+ * match an IP address against the DNS SANs only and never take an
+ * address named in an iPAddress SAN alone; an IP address that check
+ * rejects is matched against the iPAddress SANs too.
  */
 static ngx_int_t
 ngx_http_xngin_ssl_check_name(ngx_connection_t *nc, ngx_str_t *name)
@@ -1527,6 +1528,10 @@ ngx_http_xngin_ssl_check_name(ngx_connection_t *nc, ngx_str_t *name)
 #if (NGX_HAVE_INET6)
     u_char      addr6[16];
 #endif
+
+    if (ngx_ssl_check_host(nc, name) == NGX_OK) {
+        return NGX_OK;
+    }
 
     addr4 = ngx_inet_addr(name->data, name->len);
 
@@ -1545,7 +1550,7 @@ ngx_http_xngin_ssl_check_name(ngx_connection_t *nc, ngx_str_t *name)
 #endif
 
     } else {
-        return ngx_ssl_check_host(nc, name);
+        return NGX_ERROR;
     }
 
     cert = SSL_get_peer_certificate(nc->ssl->connection);

@@ -1428,6 +1428,28 @@ def test_mtls_ip_server_name_matches_ip_san(stack):
     assert "certificate name mismatch" not in s.error_log()
 
 
+def test_mtls_ip_server_name_in_dns_san(stack):
+    """ssl_server_name an IP address the agent cert names only in a DNS
+    SAN: the server's own host check decides, as without the iPAddress
+    match. Angie and nginx before 1.31.4 take it; nginx 1.31.4+ and
+    freenginx 1.29.1+ match addresses against iPAddress SANs only"""
+    s = stack(agents_rules=[ALLOW], mtls=True, timeout="500ms",
+              agent_san="DNS:127.0.0.1", agent_ready=False,
+              group_extra="ssl_server_name 127.0.0.1;").start()
+    if stacklib.SSL_IP_NAME_IP_SAN_ONLY:
+        assert s.request("/")[0] == 503
+        deadline = time.monotonic() + 5
+        while "certificate name mismatch" not in s.error_log():
+            assert time.monotonic() < deadline, s.error_log()
+            time.sleep(0.05)
+        return
+    deadline = time.monotonic() + 5
+    while s.request("/")[0] != 200:
+        assert time.monotonic() < deadline, s.error_log()
+        time.sleep(0.1)
+    assert "certificate name mismatch" not in s.error_log()
+
+
 def test_mtls_ip_server_name_mismatch(stack):
     """ssl_server_name an IP address the agent cert does not name: the
     name check fails, the conn drops, fail-close -> 503"""
