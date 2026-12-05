@@ -870,8 +870,28 @@ def _reload_draining(s, conf):
     new = _until(lambda: s.worker_pids() - old,
                  why=lambda: ("reload did not take", s.error_log()[-2000:]))
     assert len(new) == 1
+    _until(lambda: all(_shutting_down(p) for p in old),
+           why=lambda: ("old workers not told to quit",
+                        {p: _proctitle(p) for p in old}))
     s.wait_agents()
     return new.pop()
+
+
+def _proctitle(pid):
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return f.read()
+    except (FileNotFoundError, ProcessLookupError):
+        return b""
+
+
+def _shutting_down(pid):
+    """the master tells the old workers to quit only 100 ms after it
+    starts the new ones; until then a new connection may reach either
+    generation. A worker retitles itself right before it closes its
+    listening sockets (an exited one has no title)"""
+    t = _proctitle(pid)
+    return not t or b"shutting down" in t
 
 
 def _status_of(s, pid):
@@ -892,8 +912,10 @@ def test_reload_without_room_degrades(stack):
     The zone has room for three times the config's nodes (an agent node
     is 33 pages here, a group node shares a page); each reload makes
     three new agent nodes for g00 (a rename, or a rotation: every agent
-    at a new place) and every held generation keeps its own: the second
-    reload finds room for two, the third for none"""
+    at a new place) and every held generation keeps its own: the third
+    reload (a rename) finds room for two, the fourth (a rotation) for
+    none. The group then has the name the generation before has a node
+    for: a request that reached that worker would count there"""
     ds = (_dead_sock(), _dead_sock(), _dead_sock())
     s = stack(agents_rules=[ALLOW],
               extra_groups={"g00": list(ds)},
