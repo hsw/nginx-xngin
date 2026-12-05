@@ -1616,7 +1616,9 @@ static void
 ngx_http_xngin_tls_collect_one(ngx_conf_t *cf, ngx_array_t *groups,
     ngx_http_core_loc_conf_t *clcf)
 {
+#if (NGX_PCRE || XNGIN_NGX_API >= 1031005)
     ngx_http_xngin_loc_t  **locp;
+#endif
 
     /* the server-level core loc conf has loc_conf == NULL — nginx sets
        the back-pointer only for location{} blocks */

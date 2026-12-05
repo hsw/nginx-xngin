@@ -1438,9 +1438,11 @@ ngx_http_xngin_addr_wants(ngx_http_addr_conf_t *conf)
 {
     unsigned                    flags = 0;
     ngx_http_virtual_names_t   *vn;
-    ngx_http_server_name_t     *sn;
     ngx_http_xngin_srv_conf_t  *xscf;
+#if (NGX_PCRE)
+    ngx_http_server_name_t     *sn;
     ngx_uint_t                  i;
+#endif
 
     xscf = conf->default_server->ctx
            ->srv_conf[ngx_http_xngin_module.ctx_index];
