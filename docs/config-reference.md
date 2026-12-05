@@ -59,7 +59,7 @@ xngin_ban_zone bans:1m;         # shm zone for CONTROL-pushed bans;
 | `xngin_header_include <name> …` | — | header allowlist for NOTIFY `headers`/`req-headers` KVLs (several names per directive, repeatable; when set, only listed names are sent; a level with its own list replaces the inherited one). The response `headers` KVL always carries `content-encoding` when the response has one, listed or not — the agent needs it to decode the body; one added by `add_header` or a filter after xngin is not seen (SPEC §4.5) |
 | `xngin_header_exclude <name> …` | — | header blocklist (several names per directive, repeatable; a level with its own list replaces the inherited one); use to strip `cookie`, `authorization`, etc. before they cross to remote agents. Excluding `content-encoding` does not remove it from the response `headers` KVL when the response has one (limits: SPEC §4.5) |
 | `xngin_internal on\|off` | on | governs access-phase inspection of subrequests and internal redirects: `on` (default) inspects them like main requests; `off` skips them (`r->internal`, `r != r->main`) — prevents double-counting rate-limit decisions on `error_page`/`try_files` hops. Subrequest *output* is never response-inspected regardless (see `xngin_response`) |
-| `xngin_status` | — | takes no arguments — installs a JSON status content handler on its location (worker, group, conn, and verdict-cache counters). Per group: `shed` (async notifies dropped), `held` (requests held for a connecting conn), `held_timeout` (held requests whose `xngin_timeout` ran out while held), `tap_sent`/`tap_trunc`/`tap_dropped` (async response taps, see *Async response tap*), `control_dropped` (agent CONTROL ops dropped: over `control_rate`, or a ban the ban store had no room for). Usage: `location = /xngin-status { xngin_status; }` |
+| `xngin_status [json\|prometheus]` | json | installs a status content handler on its location (server, location): the instance-wide group counters, agent gauges and verdict-cache counters, as JSON (no argument or `json`, also this worker's agent conns) or in the Prometheus text format (`prometheus`). See *Status and metrics*. Usage: `location = /xngin-status { xngin_status; }` |
 
 **`proxy_request_buffering` interaction**: when `xngin_body_inspect` is
 on, the engine performs its own buffered body read (the agent verdict
@@ -122,7 +122,8 @@ under `xngin_res_oversize pass`, or a type outside
 **Async response tap** (`xngin_response async`; wire behaviour: SPEC
 §4.5.1). The tap is passive: the client response, the upstream request
 (`Range` included) and the access-log `$xngin_*` variables are those of
-`xngin_response off`, and no client byte waits for the agent.
+`xngin_response off` (`$xngin_tap` aside, which reports the tap), and no
+client byte waits for the agent.
 
 - Independent of `xngin_enable`, which controls request inspection
   only: a tap needs `xngin_response_group` or `xngin_group`, works under
@@ -142,9 +143,9 @@ under `xngin_res_oversize pass`, or a type outside
   buffers. The tap ends `LAST|TRUNCATED` at the first one nginx passes
   on without reading (a `directio` file is still read): the agent has
   only the bytes before it, and the rest reaches the client unscanned.
-  The only trace is `tap_trunc` (counted when that frame is queued) and
-  the agent's truncated flag, which also count cuts at
-  `xngin_res_body_max`. File-backed are:
+  The traces are `tap_trunc_file` (counted when that frame is queued),
+  `trunc_file` in `$xngin_tap`, and the agent's truncated flag, which
+  also marks cuts at `xngin_res_body_max`. File-backed are:
   - static files;
   - cache hits (`proxy_cache`, `fastcgi_cache`, `uwsgi_cache`,
     `scgi_cache`);
@@ -199,7 +200,155 @@ under `xngin_res_oversize pass`, or a type outside
   staging buffer grows with the body bytes it has not sent yet (up to one
   frame); it is not a whole frame up front.
 - `xngin_status` per group: `tap_sent` (taps opened), `tap_trunc`
-  (ended `LAST|TRUNCATED`), `tap_dropped` (skipped).
+  (ended `LAST|TRUNCATED`, split by reason into `tap_trunc_cap`,
+  `tap_trunc_file`, `tap_trunc_queue`, `tap_trunc_timeout`),
+  `tap_dropped` (skipped); per request: `$xngin_tap`. See *Status and
+  metrics*.
+
+## Status and metrics
+
+`xngin_status` installs a content handler on its location: JSON with no
+argument or `json`, the Prometheus text format 0.0.4 with `prometheus`
+(`Content-Type: text/plain; version=0.0.4; charset=utf-8`); any other
+argument fails the configuration. It answers GET and HEAD; other methods
+get 405, and a request body is read and discarded. Restrict access as
+for `stub_status`:
+
+```nginx
+location = /xngin-status  { xngin_status;            allow 127.0.0.1; deny all; }
+location = /xngin-metrics { xngin_status prometheus; allow 127.0.0.1; deny all; }
+```
+
+**Instance-wide.** The group counters and agent gauges live in a shared
+memory zone the module adds when at least one `xngin_agent_group` is
+configured. Every worker counts into it, so whichever worker answers
+reports the whole nginx instance: one scrape target per instance is
+enough. A counted event costs one atomic increment; a gauge is a plain
+store into the worker's own slot. The zone is named `xngin_stats`: a
+zone of that name declared by another module fails the configuration
+("already declared for a different use"). Without an agent group there
+is no zone: JSON lists no groups, and the Prometheus output has only the
+verdict-cache families (an empty body without `xngin_cache_zone`). The
+verdict-cache counters live in the cache zone and were instance-wide
+already.
+
+**Restart and reload.** A restart (stop and start, or a binary upgrade)
+starts every counter from zero. A reload keeps each group's counters
+under its name:
+
+- with the same groups and agents (the zone size follows their number)
+  nginx keeps the zone, and old workers still draining count into the
+  same counters as the new ones;
+- with a group or agent added or removed the zone is made anew at its
+  new size: the counters are copied over by group name at the reload,
+  and what old workers count after that is lost;
+- a renamed group starts from zero, the others keep their counts. A
+  name that returns after an earlier rename may resume its old counts,
+  while the zone still holds them.
+
+Prometheus `rate()` and `increase()` treat a drop to zero as a counter
+reset.
+
+Agent gauges are kept per agent: group name, place in the group and
+address. While old workers drain after a reload that keeps the zone and
+the agent, their conns count too, so `conns_ready` can exceed the steady
+value until they exit. After a rename, a reorder, an address change or a
+new zone size, old workers' conns are left out of the new view. A worker
+that dies without exiting (killed, crashed) cannot release its slot: the
+next status read skips and frees it, so its conns drop out.
+
+**No room.** The zone keeps room for the counters of names old workers
+may still use. A reload that needs more (many renames or reorders while
+old workers drain long requests) still takes: what does not fit is
+logged at `warn` and left out. Such a group or agent shows
+`"stats":false` in JSON, without its counter or gauge keys, and has no
+Prometheus series; requests through it are served as usual. A later
+reload with room brings them back; what such a group counted meanwhile
+is not reported.
+
+**JSON** (`xngin_status;`):
+
+```json
+{"worker":4242,
+ "groups":[{"name":"waf","shed":0,"held":2,"held_timeout":0,
+   "tap_sent":120,"tap_trunc":7,"tap_trunc_cap":5,"tap_trunc_file":0,
+   "tap_trunc_queue":2,"tap_trunc_timeout":0,"tap_dropped":1,
+   "control_dropped":0,
+   "agents":[{"addr":"unix:/run/xngin/waf.sock","conns_ready":8,
+     "conns_down":0,"streams":3,"queued_bytes":0,
+     "conns":[{"ready":true,"down":false,"ssl":false,"streams":1,
+       "max_streams":4096,"out_bytes":0,"rtt_ms":0,"missed_pongs":0},
+       {"ready":true,"down":false,"ssl":false,"streams":0,
+       "max_streams":4096,"out_bytes":0,"rtt_ms":0,"missed_pongs":0}]}]}],
+ "cache":{"enabled":true,"hits":10,"misses":3,"entries":3}}
+```
+
+- `worker`: pid of the worker that answered.
+- Group counters and agent gauges: instance-wide, see the tables below.
+- `conns`: this worker's own conns to the agent, one entry each (every
+  worker has its own); another worker answers with its own list. The
+  agent gauges are the sum over every worker's list.
+- `cache`: the verdict cache (`xngin_cache_zone`).
+- Group names and addresses are JSON-escaped; `addr` is the `server`
+  argument as written.
+
+**Group counters** (Prometheus labels: `group`, plus the one shown):
+
+| JSON key | Prometheus | counts |
+|---|---|---|
+| `shed` | `xngin_shed_total` | async request inspections not sent: the conns' send queues were at their mark |
+| `held` | `xngin_held_total` | requests held while no conn of the group was ready yet |
+| `held_timeout` | `xngin_held_timeout_total` | held requests whose `xngin_timeout` ran out while held |
+| `tap_sent` | `xngin_tap_total{result="sent"}` | async response taps opened (NOTIFY queued); every truncated tap is one of them |
+| `tap_dropped` | `xngin_tap_total{result="dropped"}` | taps skipped, never opened (see *Async response tap*) |
+| `tap_trunc_cap` | `xngin_tap_truncated_total{reason="cap"}` | taps ended `LAST\|TRUNCATED` at `xngin_res_body_max`: expected |
+| `tap_trunc_file` | `xngin_tap_truncated_total{reason="file"}` | ... at file-backed bytes (`sendfile`): a config matter |
+| `tap_trunc_queue` | `xngin_tap_truncated_total{reason="queue"}` | ... where the next frame would pass the tap share of the send queue: the agent reads too slowly, body bytes it should have had are lost |
+| `tap_trunc_timeout` | `xngin_tap_truncated_total{reason="timeout"}` | ... still open at `xngin_tap_timeout` |
+| `tap_trunc` | — | the sum of the four |
+| `control_dropped` | `xngin_control_dropped_total` | agent CONTROL ops dropped: over `control_rate`, or a ban the ban store had no room for |
+
+A truncated tap counts one reason: the one that ended it, except that a
+final frame dropped for send-queue room counts as `queue` whatever cut
+the copy (the agent lost bytes it would have had). A tap whose `LAST`
+could not be queued ends with `ABORT` and counts no reason. Taps that
+end with `ABORT` are not counted anywhere; `$xngin_tap` shows them per
+request.
+
+**Agent gauges** (labels `group`, `agent`, plus the one shown), summed
+over every worker:
+
+| JSON key | Prometheus | value |
+|---|---|---|
+| `conns_ready` | `xngin_agent_conns{state="ready"}` | conns past AGENT_HELLO |
+| `conns_down` | `xngin_agent_conns{state="down"}` | conns waiting to reconnect. A conn that is connecting or in its handshake is neither ready nor down, so ready + down can be less than the configured conns |
+| `streams` | `xngin_agent_streams` | open streams |
+| `queued_bytes` | `xngin_agent_queued_bytes` | frame bytes queued to the agent and not yet written to the socket (the `conns` `out_bytes`, summed) |
+
+**Prometheus** (`xngin_status prometheus;`): the families above, then,
+with `xngin_cache_zone`, `xngin_cache_hits_total`,
+`xngin_cache_misses_total` and the gauge `xngin_cache_entries` (no
+labels). Every family has `# HELP` and `# TYPE`; counters end in
+`_total`. Label values escape `\`, `"` and newline. A group that lists
+the same address twice gets one series for it, the sum of both (JSON
+lists each). The per-worker `conns` list and `worker` are JSON only.
+
+```text
+# HELP xngin_tap_truncated_total Response taps that ended truncated, by reason: cap (xngin_res_body_max), file (a file-backed buffer), queue (no room in the send queue), timeout (xngin_tap_timeout).
+# TYPE xngin_tap_truncated_total counter
+xngin_tap_truncated_total{group="waf",reason="cap"} 5
+xngin_tap_truncated_total{group="waf",reason="file"} 0
+xngin_tap_truncated_total{group="waf",reason="queue"} 2
+xngin_tap_truncated_total{group="waf",reason="timeout"} 0
+# HELP xngin_agent_conns Agent connections of all workers: ready (past AGENT_HELLO) or down (waiting to reconnect).
+# TYPE xngin_agent_conns gauge
+xngin_agent_conns{group="waf",agent="unix:/run/xngin/waf.sock",state="ready"} 8
+xngin_agent_conns{group="waf",agent="unix:/run/xngin/waf.sock",state="down"} 0
+```
+
+Angie users can scrape this endpoint the same way; Angie API integration
+is a separate later change. A scrape config and alert examples:
+`docs/examples.md` §12.
 
 ## Agent group directives
 
@@ -255,6 +404,7 @@ Requires nginx built `--with-http_ssl_module` and OpenSSL >= 1.1.1.
 | `$xngin_h2fp` | HTTP/2 connection fingerprint (Akamai format), when `xngin_h2_inspect` captured it |
 | `$xngin_h3fp` | HTTP/3 fingerprint, when `xngin_h2_inspect` captured it |
 | `$xngin_agent` | agent URL that served the last decision (failover-visible in access log) |
+| `$xngin_tap` | outcome of the request's async response tap (`xngin_response async`): `done` (`LAST`: the whole body, an empty body, or a tap the agent ended with a verdict); `trunc_cap`, `trunc_file`, `trunc_queue`, `trunc_timeout` (`LAST\|TRUNCATED` and why, as the `tap_trunc_*` counters); `dropped` (skipped, counted in `tap_dropped`); `aborted` (ended without `LAST`: the request ended first, a frame could not be queued, the agent sent ABORT or its conn was lost); `sent` (open; a log never shows it: a tap still open when the request ends is aborted before the access log runs). Not found (`-` in a log) when the request had no tap: no `xngin_response async`, a type outside `xngin_response_types`, an untapped response (HEAD, 304, …), or a response whose header did not go out. Taps run on the main request only, so it is not found in a subrequest. Meant for `log_format`; read elsewhere, its value depends on when it is read |
 | `$xngin_<name>` | any key from verdict `vars` (e.g. vars `rule` → `$xngin_rule`); response-stream vars also land here |
 
 ## Verdict fields

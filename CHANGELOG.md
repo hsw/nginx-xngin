@@ -33,6 +33,23 @@
   compiles
 
 ### Added
+- `xngin_status prometheus`: the status in the Prometheus text format
+  0.0.4 (`xngin_shed_total`, `xngin_held_total`,
+  `xngin_held_timeout_total`, `xngin_control_dropped_total`,
+  `xngin_tap_total{result}`, `xngin_tap_truncated_total{reason}`,
+  `xngin_agent_conns{state}`, `xngin_agent_streams`,
+  `xngin_agent_queued_bytes`, and the verdict-cache families);
+  `xngin_status json` names the default. Any other argument fails the
+  configuration. Angie users can scrape it the same way
+- `xngin_status` per group: `tap_trunc_cap`, `tap_trunc_file`,
+  `tap_trunc_queue`, `tap_trunc_timeout` — why a response tap ended
+  `LAST|TRUNCATED` (`xngin_res_body_max`, file-backed bytes, the
+  send-queue mark, `xngin_tap_timeout`); `tap_trunc` stays their sum
+- `xngin_status` per agent: `conns_ready`, `conns_down`, `streams`,
+  `queued_bytes`, summed over every worker
+- `$xngin_tap`: the outcome of the request's response tap (`done`,
+  `trunc_cap|file|queue|timeout`, `dropped`, `aborted`), for access
+  logs
 - `xngin_tap_timeout <time>` (server, location; 1ms–10m, default 10s):
   how long an async response tap may stay open before it ends
   `LAST|TRUNCATED` (was a fixed 10 s)
@@ -194,6 +211,14 @@
   SECURITY.md, CONTRIBUTING.md, CI workflow, issue/PR templates
 
 ### Changed
+- `xngin_status` group counters (`shed`, `held`, `held_timeout`,
+  `tap_*`, `control_dropped`) count for the whole instance in a shared
+  memory zone (`xngin_stats`, a reserved zone name) instead of per
+  worker: every worker reports the same values, and a reload keeps
+  them by group name (a renamed group starts from zero). A reload that
+  finds no room in the zone for a group or agent logs a warning and
+  reports it as `"stats":false` until a reload with room. The JSON keeps
+  its shape; `conns` is still the answering worker's own view
 - Default `max_streams` 4096 (was 256); `max_streams` and `server
   max_streams=` accept 1–65536 (was 1–512). Each agent conn's stream
   table is sized from its `max_streams` (a power of two ≥ 2 ×
@@ -305,6 +330,8 @@
   instead of only under eviction pressure
 
 ### Fixed
+- `xngin_status` JSON escapes group names and agent addresses; a quote
+  or backslash in one produced invalid JSON
 - A request body replaced by the agent (`req-body`) could not be resent
   when nginx retried the request on the next upstream server
   (`proxy_next_upstream`, or a stale keepalive upstream conn): the
