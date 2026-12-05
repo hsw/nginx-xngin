@@ -305,6 +305,11 @@
   instead of only under eviction pressure
 
 ### Fixed
+- Five or more `xngin_agent_group` blocks crashed every worker on the
+  first AGENT_HELLO: the group table moved when it grew past four
+  entries and the agents kept the address of the old copy, whose
+  wait queue and wake event were never set up. Each group is now
+  allocated on its own and never moves
 - A request body replaced by the agent (`req-body`) could not be resent
   when nginx retried the request on the next upstream server
   (`proxy_next_upstream`, or a stale keepalive upstream conn): the

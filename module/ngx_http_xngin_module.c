@@ -522,8 +522,8 @@ ngx_http_xngin_create_loc_conf(ngx_conf_t *cf)
 static ngx_http_xngin_group_t *
 ngx_http_xngin_group_find(ngx_http_xngin_main_conf_t *mmcf, ngx_str_t *name)
 {
-    ngx_http_xngin_group_t  *g;
-    ngx_uint_t               i;
+    ngx_http_xngin_group_t  **g;
+    ngx_uint_t                i;
 
     if (mmcf->groups == NULL) {
         return NULL;
@@ -531,10 +531,10 @@ ngx_http_xngin_group_find(ngx_http_xngin_main_conf_t *mmcf, ngx_str_t *name)
 
     g = mmcf->groups->elts;
     for (i = 0; i < mmcf->groups->nelts; i++) {
-        if (g[i].name.len == name->len
-            && ngx_memcmp(g[i].name.data, name->data, name->len) == 0)
+        if (g[i]->name.len == name->len
+            && ngx_memcmp(g[i]->name.data, name->data, name->len) == 0)
         {
-            return &g[i];
+            return g[i];
         }
     }
 
@@ -726,14 +726,14 @@ static char *
 ngx_http_xngin_agent_group(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 {
     ngx_http_xngin_main_conf_t *mmcf = conf;
-    ngx_http_xngin_group_t     *g;
+    ngx_http_xngin_group_t     *g, **gp;
     ngx_str_t                  *value;
     ngx_conf_t                  save;
     char                       *rv;
 
     if (mmcf->groups == NULL) {
         mmcf->groups = ngx_array_create(cf->pool, 4,
-                                        sizeof(ngx_http_xngin_group_t));
+                                        sizeof(ngx_http_xngin_group_t *));
         if (mmcf->groups == NULL) {
             return NGX_CONF_ERROR;
         }
@@ -745,12 +745,19 @@ ngx_http_xngin_agent_group(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
         return "duplicate xngin agent group";
     }
 
-    g = ngx_array_push(mmcf->groups);
+    /* a group of its own: agents and locations keep its address while
+       later groups grow the table */
+    g = ngx_pcalloc(cf->pool, sizeof(ngx_http_xngin_group_t));
     if (g == NULL) {
         return NGX_CONF_ERROR;
     }
 
-    ngx_memzero(g, sizeof(ngx_http_xngin_group_t));
+    gp = ngx_array_push(mmcf->groups);
+    if (gp == NULL) {
+        return NGX_CONF_ERROR;
+    }
+
+    *gp = g;
     g->name = value[1];
     g->keepalive = 2;
     g->ping_interval = 10000;
@@ -1704,7 +1711,7 @@ ngx_http_xngin_check_conns(ngx_conf_t *cf)
     ngx_uint_t                   i, j, n;
     ngx_event_conf_t            *ecf;
     ngx_http_xngin_agent_t      *a;
-    ngx_http_xngin_group_t      *g;
+    ngx_http_xngin_group_t      *g, **gp;
     ngx_http_xngin_main_conf_t  *mmcf;
 
     mmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_xngin_module);
@@ -1729,11 +1736,12 @@ ngx_http_xngin_check_conns(ngx_conf_t *cf)
     }
 
     n = 0;
-    g = mmcf->groups->elts;
+    gp = mmcf->groups->elts;
     for (i = 0; i < mmcf->groups->nelts; i++) {
-        a = g[i].agents.elts;
-        for (j = 0; j < g[i].agents.nelts; j++) {
-            n += g[i].keepalive * a[j].weight;
+        g = gp[i];
+        a = g->agents.elts;
+        for (j = 0; j < g->agents.nelts; j++) {
+            n += g->keepalive * a[j].weight;
         }
     }
 
