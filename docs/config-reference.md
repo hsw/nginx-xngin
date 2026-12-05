@@ -86,6 +86,7 @@ held response is stored — allowed ones included. A one-time warning is
 logged per worker the first time this bites. Responses that are never
 held (agent unreachable under `xngin_fail open`, `CAP_RESP` not
 negotiated, `xngin_response` off or `async`) still store normally.
+`proxy_cache` differs: see *Responses and `proxy_cache`*.
 
 **Uninspectable response shapes** (`xngin_response on`): some responses
 cannot be held for a verdict and pass through uninspected under *every*
