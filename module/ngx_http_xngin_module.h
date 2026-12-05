@@ -176,6 +176,11 @@ typedef ngx_http_core_loc_conf_t  ngx_http_xngin_loc_t;
 #define XNAP_RESOVER_PASS 0
 #define XNAP_RESOVER_FAIL 1
 
+/* xngin_res_range: the client's Range in hold mode */
+#define XNAP_RESRANGE_STRIP 0
+#define XNAP_RESRANGE_PASS  1
+#define XNAP_RESRANGE_FAIL  2
+
 /* xngin_response off|on|async: async = tap (copy a prefix to the agent
    while the response streams on, never hold) */
 #define XNAP_RESP_OFF   0
@@ -509,6 +514,9 @@ struct ngx_http_xngin_ctx_s {
     unsigned                  retried:1;
     unsigned                  dispatched:1;
     unsigned                  counted:1;   /* r->main->count ref held */
+    unsigned                  hdr_owned:1; /* a subrequest's header list
+                                            is its own copy, see
+                                            ngx_http_xngin_hdr_own */
     ngx_uint_t                step;      /* chain position (lcf->steps) */
     ngx_queue_t               wait_q;    /* on wait_group->waiting */
     ngx_http_xngin_group_t   *wait_group; /* held for a connecting conn
@@ -694,6 +702,7 @@ typedef struct {
     ngx_hash_t                res_types;     /* empty: every type */
     size_t                    res_body_max;
     ngx_uint_t                res_oversize;  /* XNAP_RESOVER_* */
+    ngx_uint_t                res_range;     /* XNAP_RESRANGE_* */
     ngx_http_complex_value_t *cache_key;   /* engine-side cache key tpl */
     ngx_array_t              *vars;        /* ngx_http_xngin_named_cv_t */
     ngx_array_t              *hdr_include; /* ngx_str_t (lowercase) */
@@ -817,8 +826,12 @@ ngx_http_xngin_ctx_t *ngx_http_xngin_tap_ctx_new(ngx_http_request_t *r);
 void        ngx_http_xngin_persist_save(ngx_http_request_t *r,
                 ngx_http_xngin_ctx_t *ctx);
 void        ngx_http_xngin_timeout(ngx_event_t *ev);
-void        ngx_http_xngin_hdr_unset(ngx_http_request_t *r,
+ngx_int_t   ngx_http_xngin_hdr_unset(ngx_http_request_t *r,
                                            ngx_str_t *name);
+ngx_int_t   ngx_http_xngin_hdr_copy(ngx_http_request_t *r);
+ngx_uint_t  ngx_http_xngin_range_forwarded(ngx_http_request_t *r,
+                ngx_uint_t fail);
+extern u_char  ngx_http_xngin_range_agent[];
 ngx_int_t   ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c,
                 ngx_http_xngin_ctx_t *ctx, uint64_t sid,
                 u_char *payload, size_t len);

@@ -705,9 +705,9 @@ ngx_http_xngin_resp_unhold_filter(ngx_http_xngin_ctx_t *ctx)
 }
 
 
-/* body-filter-context release: a special rc (e.g. the range filter's
-   416) can't be honored from inside the body chain — ngx_http_output_
-   filter's caller only stops on NGX_ERROR.  Degrade so the request
+/* body-filter-context release: a special rc from a filter below can't
+   be honored from inside the body chain — ngx_http_output_filter's
+   caller only stops on NGX_ERROR.  Degrade so the request
    finalizes instead of stalling with no headers ever emitted. */
 static ngx_int_t
 ngx_http_xngin_resp_release_filter(ngx_http_xngin_ctx_t *ctx,
@@ -770,7 +770,7 @@ ngx_http_xngin_resp_finalize(ngx_http_xngin_ctx_t *ctx, ngx_int_t rc)
         && r->upstream != NULL && r->upstream->cleanup != NULL)
     {
         /* the module answers in place of a held upstream response (a
-           status-only deny, a 416): end the upstream first, as
+           status-only deny): end the upstream first, as
            proxy_intercept_errors does, or the rest of its body is
            passed on after the page.  Its finalize (NGX_DONE) drops
            upstream's own ref and clears u->cleanup; the hold ref
@@ -830,9 +830,14 @@ ngx_http_xngin_resp_finalize_ev(ngx_event_t *ev)
    answer (fail-close 503) went out while upstream is still delivering —
    arm an immediate abort so the conn frees instead of downloading the
    rest.  Finalizing inline would free the request under upstream's
-   caller. */
+   caller.  Header-filter context: the release rc is returned as is —
+   a special rc from a filter below (the range header filter's 416 on
+   a fail-open release) reaches ngx_http_send_header's caller, which
+   finalizes with it as without xngin.  Called from the header filter,
+   no hold ref exists yet, so the unhold below is a no-op; via
+   resp_fail_filter it drops the hold ref */
 static ngx_int_t
-ngx_http_xngin_resp_fail_filter(ngx_http_xngin_ctx_t *rctx,
+ngx_http_xngin_resp_fail_header(ngx_http_xngin_ctx_t *rctx,
     const char *err)
 {
     ngx_http_xngin_ctx_t  *ctx = rctx->parent;
@@ -855,6 +860,21 @@ ngx_http_xngin_resp_fail_filter(ngx_http_xngin_ctx_t *rctx,
         rctx->timer->log = r->connection->log;
         ngx_add_timer(rctx->timer, 1);
     }
+
+    return rc;
+}
+
+
+/* body-filter-context fail policy: a special rc can't be honored from
+   inside the body chain (see resp_release_filter) — degrade it to
+   NGX_ERROR */
+static ngx_int_t
+ngx_http_xngin_resp_fail_filter(ngx_http_xngin_ctx_t *rctx,
+    const char *err)
+{
+    ngx_int_t  rc;
+
+    rc = ngx_http_xngin_resp_fail_header(rctx, err);
 
     return (rc >= NGX_HTTP_SPECIAL_RESPONSE) ? NGX_ERROR : rc;
 }
@@ -1028,13 +1048,27 @@ ngx_http_xngin_resp_sliced(ngx_http_request_t *r)
 }
 
 
+/* a multipart/byteranges Content-Type: prefix match, the type keeps
+   its boundary parameter */
+static ngx_uint_t
+ngx_http_xngin_ct_byteranges(ngx_str_t *ct)
+{
+    return ct->len >= sizeof("multipart/byteranges") - 1
+           && ngx_strncasecmp(ct->data, (u_char *) "multipart/byteranges",
+                              sizeof("multipart/byteranges") - 1) == 0;
+}
+
+
 /* 1 = hold for inspection, 0 = pass through, -1 = declared length is
    over res_body_max under xngin_res_oversize=fail, -2 = RESP agents
-   exist but none can serve (both negatives run the fail policy) */
+   exist but none can serve, -3 = upstream 206 to a client Range under
+   xngin_res_range=fail that would be held, or that passes only for its
+   declared length (every negative runs the fail policy) */
 static ngx_int_t
 ngx_http_xngin_resp_eligible(ngx_http_request_t *r,
     ngx_http_xngin_ctx_t *ctx, ngx_http_xngin_loc_conf_t *lcf)
 {
+    ngx_uint_t               ranged;
     ngx_http_xngin_group_t  *g;
 
     /* upstream and local responses are inspected, except what
@@ -1097,7 +1131,36 @@ ngx_http_xngin_resp_eligible(ngx_http_request_t *r,
         return 0;
     }
 
+    /* the upstream's own 206 to the client's Range (nginx ranges
+       below this filter): a window can't stand for the whole body.
+       Under strip, or with no client Range forwarded (a local 206, an
+       unprompted one, Range stripped by an earlier location, added by
+       an agent, a 206 after an X-Accel-Redirect hop; under pass also
+       a cacheable request or one that passes no client headers), it
+       is held as any other response; see range_forwarded for what is
+       assumed.  r->upstream outlives a hop: a local 206 after an
+       upstream's error still has one, its status is the error's */
+    ranged = (r->headers_out.status == NGX_HTTP_PARTIAL_CONTENT
+              && lcf->res_range != XNAP_RESRANGE_STRIP
+              && ngx_http_xngin_range_forwarded(r,
+                     lcf->res_range == XNAP_RESRANGE_FAIL)
+              && r->upstream->headers_in.status_n
+                 == NGX_HTTP_PARTIAL_CONTENT);
+
     if (ngx_http_test_content_type(r, &lcf->res_types) == NULL) {
+        /* a multipart/byteranges 206 carries parts of the entity,
+           whatever their type: fail must not let a multi-range Range
+           slip past a restricted xngin_response_types */
+        if (!ranged || lcf->res_range != XNAP_RESRANGE_FAIL
+            || !ngx_http_xngin_ct_byteranges(&r->headers_out.content_type))
+        {
+            return 0;
+        }
+    }
+
+    /* xngin_res_range pass releases a ranged 206 uninspected under
+       every fail mode and agent state, like a sliced response */
+    if (ranged && lcf->res_range == XNAP_RESRANGE_PASS) {
         return 0;
     }
 
@@ -1112,9 +1175,27 @@ ngx_http_xngin_resp_eligible(ngx_http_request_t *r,
 
     /* declared length already over the cap: the body can never be
        inspected in full — xngin_res_oversize picks pass-through vs
-       the fail policy */
+       the fail policy.  A ranged 206 (fail only here) gets no
+       oversize pass: the client picks the window's length (one window
+       over the cap, overlapping multipart ranges), which says nothing
+       about the entity */
     if (r->headers_out.content_length_n > (off_t) lcf->res_body_max) {
-        return (lcf->res_oversize == XNAP_RESOVER_FAIL) ? -1 : 0;
+        if (lcf->res_oversize == XNAP_RESOVER_FAIL) {
+            return -1;
+        }
+
+        if (!ranged) {
+            return 0;
+        }
+    }
+
+    /* xngin_res_range fail: a ranged 206 runs the fail policy instead
+       of the hold or the oversize pass; one that passes unheld above
+       for reasons independent of its size (no agent negotiated RESP)
+       still passes, and agents down or oversize fail run it with
+       their own error */
+    if (ranged) {
+        return -3;
     }
 
     return 1;
@@ -1154,6 +1235,7 @@ ngx_http_xngin_resp_ctx_new(ngx_http_request_t *r,
 ngx_int_t
 ngx_http_xngin_header_filter(ngx_http_request_t *r)
 {
+    const char                *err;
     ngx_http_xngin_ctx_t      *ctx, *rctx;
     ngx_http_xngin_loc_conf_t *lcf;
     ngx_int_t                  rc;
@@ -1175,6 +1257,12 @@ ngx_http_xngin_header_filter(ngx_http_request_t *r)
            response — plant the ctx here rather than skipping the hold
            entirely */
         ctx = ngx_http_xngin_ctx_new(r);
+        if (ctx == NULL && lcf->fail == XNAP_FAIL_CLOSE) {
+            /* no memory for the ctx: the response can be neither held
+               nor failed, so fail close ends the request with an error
+               rather than release it uninspected; fail open releases */
+            return NGX_ERROR;
+        }
     }
 
     if (ctx == NULL) {
@@ -1187,17 +1275,47 @@ ngx_http_xngin_header_filter(ngx_http_request_t *r)
     if (rc < 0) {
         /* never inspectable — rc -1: declared Content-Length over
            res_body_max under xngin_res_oversize=fail; rc -2: RESP
-           conns exist but none usable.  Run the fail policy instead
-           of releasing uninspected bytes */
+           conns exist but none usable; rc -3: upstream 206 to the
+           client's Range under xngin_res_range=fail.  Run the fail
+           policy instead of releasing uninspected bytes */
+        if (rc == -1) {
+            err = "oversize";
+
+        } else if (rc == -3) {
+            err = "range";
+#if (NGX_HTTP_CACHE)
+            /* the 503 replaces the window: keep the window out of the
+               cache too (ranged implies r->upstream) */
+            if (lcf->fail == XNAP_FAIL_CLOSE) {
+                r->upstream->cacheable = 0;
+            }
+#endif
+
+        } else {
+            err = "down";
+        }
+
         rctx = ngx_http_xngin_resp_ctx_new(r, ctx);
         if (rctx == NULL) {
+            /* no memory for the fail policy's own answer: fail open
+               releases as it would; fail close must not, so the
+               request ends with an error instead */
+            ctx->error.data = (u_char *) err;
+            ctx->error.len = ngx_strlen(err);
+
+            if (lcf->fail == XNAP_FAIL_CLOSE) {
+                return NGX_ERROR;
+            }
+
             ngx_http_xngin_res_hdr_apply(r, ctx);
             return ngx_http_xngin_next_header(r);
         }
-        /* filter context: the fail policy releases inline; a terminal
-           answer additionally aborts the still-running upstream */
-        return ngx_http_xngin_resp_fail_filter(rctx,
-                   rc == -1 ? "oversize" : "down");
+
+        /* header-filter context: the fail policy releases inline (a
+           416 from the range filter below is returned as is); a
+           terminal answer additionally aborts the still-running
+           upstream */
+        return ngx_http_xngin_resp_fail_header(rctx, err);
     }
 
     if (rc > 0)
@@ -1209,23 +1327,29 @@ ngx_http_xngin_header_filter(ngx_http_request_t *r)
          * still downloading.  The held copy is kept for release/deny.
          */
         rctx = ngx_http_xngin_resp_ctx_new(r, ctx);
-        if (rctx != NULL) {
-            /* stream body frames only when a body is coming:
-               CL > 0 or unknown (chunked); CL == 0 means none */
-            rctx->body_stream = (r->headers_out.content_length_n != 0
-                                 && !r->main->filter_finalize);
-            if (ngx_http_xngin_resp_dispatch(rctx) != NGX_OK) {
-                /* NOTIFY couldn't be sent — the response is
-                   uninspectable; run the fail policy rather than
-                   releasing the bytes blind */
-                return ngx_http_xngin_resp_fail_filter(rctx, "down");
-            }
-        }
-
         if (rctx == NULL) {
-            /* no agent stream: don't hold at all */
+            /* no memory for the agent stream: fail open releases
+               without a hold; fail close must not, so the request
+               ends with an error instead */
+            ngx_str_set(&ctx->error, "error");
+
+            if (lcf->fail == XNAP_FAIL_CLOSE) {
+                return NGX_ERROR;
+            }
+
             ngx_http_xngin_res_hdr_apply(r, ctx);
             return ngx_http_xngin_next_header(r);
+        }
+
+        /* stream body frames only when a body is coming:
+           CL > 0 or unknown (chunked); CL == 0 means none */
+        rctx->body_stream = (r->headers_out.content_length_n != 0
+                             && !r->main->filter_finalize);
+        if (ngx_http_xngin_resp_dispatch(rctx) != NGX_OK) {
+            /* NOTIFY couldn't be sent — the response is
+               uninspectable; run the fail policy rather than
+               releasing the bytes blind */
+            return ngx_http_xngin_resp_fail_header(rctx, "down");
         }
 
         if (r->main->filter_finalize) {
@@ -1569,14 +1693,10 @@ dropped:
 static ngx_uint_t
 ngx_http_xngin_tap_multirange(ngx_http_request_t *r)
 {
-    ngx_str_t  *ct = &r->headers_out.content_type;
-
     return r->headers_out.status == NGX_HTTP_PARTIAL_CONTENT
            && ngx_http_get_module_ctx(r, ngx_http_range_body_filter_module)
               != NULL
-           && ct->len >= sizeof("multipart/byteranges") - 1
-           && ngx_strncasecmp(ct->data, (u_char *) "multipart/byteranges",
-                              sizeof("multipart/byteranges") - 1) == 0;
+           && ngx_http_xngin_ct_byteranges(&r->headers_out.content_type);
 }
 
 

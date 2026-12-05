@@ -55,6 +55,7 @@ xngin_ban_zone bans:1m;         # shm zone for CONTROL-pushed bans;
 | `xngin_tap_timeout <time>` | 10s | `xngin_response async`: a tap still open this long after its NOTIFY ends `LAST\|TRUNCATED` with the bytes already sent, freeing its stream; the client response is not affected. 1ms–10m (server, location) |
 | `xngin_res_body_max 64k` | 64k | response body capture cap for `http-response`, applied to WIRE bytes (before any `Content-Encoding` decode — the decoded-size bound is the agent's job). Hold: larger bodies follow `xngin_res_oversize` (never truncated). Async: the bytes copied per response; a longer body ends the copy with `LAST\|TRUNCATED` |
 | `xngin_res_oversize pass\|fail` | pass | hold mode: policy for responses over `xngin_res_body_max` — declared Content-Length and undeclared-length bodies growing past the cap mid-download. `pass`: release uninspected. `fail`: run the `xngin_fail` policy (503 under `fail close`, pass-through under `fail open`) |
+| `xngin_res_range strip\|pass\|fail` | strip | hold mode: the client's `Range`. `strip`: not forwarded upstream where a response can be held, so a held body is the whole body (unless the upstream answers `206` unasked). `pass`: forwarded; the upstream's `206` to it passes uninspected under every `xngin_fail` mode and agent state, so any client can skip response inspection (`Range: bytes=0-` gets the whole body as one `206`). `fail`: forwarded; the upstream's `206` to it runs the `xngin_fail` policy where it would be held or passes only for its declared length, with `$xngin_error` = `range` (`down` or `oversize` when dead agents or `xngin_res_oversize fail` decide first; 503 under `fail close`; under `fail open` it passes, as under `pass`). A held `200` ignores `Range` in all three; with `proxy_cache` nginx leaves `Range` out of a cacheable request unless `proxy_set_header Range` puts it back, and forwards one at or past `proxy_cache_max_range_offset`, which makes the request uncacheable (see *Hold side effects*). (server, location) |
 | `xngin_var <name> <complex>` | — | repeatable; evaluates an nginx variable/expression per request and ships it as `vars` in both NOTIFYs (e.g. `xngin_var tenant $ssl_client_s_dn;`). In a location without a request step, an async tap evaluates them when the response header is sent and does not keep the values for the rest of the request, except `$request_id`; a third-party variable that generates a new value on each evaluation can differ between the tap and the log |
 | `xngin_header_include <name> …` | — | header allowlist for NOTIFY `headers`/`req-headers` KVLs (several names per directive, repeatable; when set, only listed names are sent; a level with its own list replaces the inherited one). The response `headers` KVL always carries `content-encoding` when the response has one, listed or not — the agent needs it to decode the body; one added by `add_header` or a filter after xngin is not seen (SPEC §4.5) |
 | `xngin_header_exclude <name> …` | — | header blocklist (several names per directive, repeatable; a level with its own list replaces the inherited one); use to strip `cookie`, `authorization`, etc. before they cross to remote agents. Excluding `content-encoding` does not remove it from the response `headers` KVL when the response has one (limits: SPEC §4.5) |
@@ -98,26 +99,94 @@ structural uninspectability:
   held. A one-time warning is logged per worker when a sliced response
   is bypassed. Slice *subrequests* are still inspected on the request
   path under `xngin_internal on` — only response bodies bypass
+- the upstream's `206` to the client's `Range` under `xngin_res_range
+  pass`. It can be the whole body (`Range: bytes=0-`): under `pass` any
+  client can skip response inspection
 
 Uninspectable-but-failable cases run the fail policy instead:
-dead/saturated RESP conns, and bodies over `xngin_res_body_max` under
-`xngin_res_oversize fail`.
+dead/saturated RESP conns, bodies over `xngin_res_body_max` under
+`xngin_res_oversize fail`, and the upstream's `206` to the client's
+`Range` under `xngin_res_range fail`.
 
-**Hold side effects** (`xngin_response on`): the client's `Range` is
-not forwarded upstream where a response can be held (`xngin_enable on`,
-`xngin_group`, main request), except on `xngin_internal off` hops,
-which are held but forward it, and 103 Early Hints are dropped
-wherever `xngin_response on` is set. Both are decided before the
+**Hold side effects** (`xngin_response on`): 103 Early Hints are
+dropped wherever `xngin_response on` is set. Under `xngin_res_range
+strip` (default) the client's `Range` is not forwarded upstream where a
+response can be held (`xngin_enable on`, `xngin_group`, main request),
+`xngin_internal off` hops included. Both are decided before the
 response's Content-Type is known, so `xngin_response_types` narrows
-neither. `async` does neither. A held response ignores the client's
-`Range`: the client gets `200` and the full body, also where nginx
-would range the response itself (static files, `proxy_force_ranges
-on`, cache, also on `xngin_internal off` hops) and for an
-unsatisfiable or multi-range `Range`; nginx does not add
-`Accept-Ranges` to a held response. A response the location passes
-without holding (e.g. a declared length over `xngin_res_body_max`
-under `xngin_res_oversize pass`, or a type outside
-`xngin_response_types`) is ranged by nginx as usual.
+neither. `async` does neither. Once a location strips `Range`, the
+header is gone for the rest of the request: a later location of an
+internal-redirect chain under `pass` or `fail` has nothing to forward. A
+held response ignores the client's `Range`: the client gets `200` and
+the full body, also where nginx would range the response itself
+(static files, `proxy_force_ranges on`, cache, also on `xngin_internal
+off` hops) and for an unsatisfiable or multi-range `Range`; nginx does
+not add `Accept-Ranges` to a held response. This holds under `pass` and
+`fail` too: they forward `Range` and change only what happens to an
+upstream `206`; a `200` is still held and ignores `Range`. A
+response the location passes without holding (e.g. a declared length
+over `xngin_res_body_max` under `xngin_res_oversize pass`, a type
+outside `xngin_response_types`, or one the `xngin_fail open` policy
+releases at header time) is ranged by nginx as usual.
+
+Under `xngin_res_range pass` and `fail` the client's `Range` reaches
+the upstream, except where `proxy_cache` applies: nginx leaves `Range`
+out of a cacheable request, so the upstream answers `200` and the
+response is held (unless `proxy_set_header Range` puts it back, see
+below). A `Range` starting at or past
+`proxy_cache_max_range_offset` (or a suffix range) makes the request
+uncacheable, so it is forwarded like any other. The
+upstream's `206` to the client's
+`Range` is released uninspected (`pass`) or runs the `xngin_fail`
+policy (`fail`, `$xngin_error` = `range`, or the error of a check that
+decides first, see below); neither sends an
+`http-response` stream for it. `pass` decides after every check that
+passes a response unheld up to `xngin_response_types` (`HEAD` and
+other answers without a body, streamed, SSE, gRPC and sliced
+responses, a type outside `xngin_response_types`) and before the agent
+and size checks, so it passes under every agent state. `fail` decides
+last: a `206` that would pass unheld for reasons independent of its
+size still passes (the shapes above, no agent negotiated `CAP_RESP`),
+and dead agents or `xngin_res_oversize fail` run the fail policy with
+their own error (`down`, `oversize`); every other `206` to the client's
+`Range` fails. Its size does not exempt it: the client picks the
+window's length (one window over `xngin_res_body_max`, or overlapping
+ranges whose `multipart/byteranges` body is over it), which says
+nothing about the entity, so `xngin_res_oversize pass` does not apply
+to it. Under `fail close` a `Range` on an entity that is itself over
+the cap gets `503` while the plain `200` passes uninspected. One
+exception: a `multipart/byteranges` `206`
+(the answer to a multi-range `Range`) carries parts of the entity
+whatever their type, so `fail` treats it as inspectable whatever
+`xngin_response_types` lists. `pass` and `fail` act on the active
+upstream's `206` to a request that carries the client's `Range` (not
+stripped by an earlier location of the same request), and assume the
+location forwards that `Range` upstream. A `206` the upstream sends to a
+request without the client's `Range` (none sent, stripped by an earlier
+location, added by an agent's `hdr-set`), and a local `206` (`return
+206`, also after an `X-Accel-Redirect` or `error_page` hop from an
+upstream), are held and inspected like any other response under all
+three settings. A `206` to a cacheable `proxy_cache` request, or under
+`proxy_pass_request_headers off` and its fastcgi/uwsgi/scgi
+equivalents, may or may not answer the client's `Range`
+(`proxy_set_header Range` forwards it in both): `pass` holds it, and
+the agent inspects the window alone; `fail` runs the fail policy, as
+for any live upstream's `206` to a request carrying the client's
+`Range`, and also for such a `206` served from the cache (a hit, a
+stale or updating entry); under `fail close` the replaced `206` is not
+stored. Other configuration that drops or rewrites `Range` is not
+seen: `proxy_set_header Range` elsewhere, or a cacheable request whose
+response turns caching off by its own headers (`Set-Cookie`,
+`Cache-Control: private`), where nginx has already left `Range` out. There the
+upstream's `206` counts as the answer to the client's `Range`: `pass`
+releases it, as it would release the answer to the `Range` the client
+sent to opt out of inspection, and `fail` runs the fail policy. Such a
+location should use `strip`. The trade-off: `pass` gives
+up response inspection for any client that sends `Range`; `Range: bytes=0-` gets the whole
+body as one uninspected `206`. Under `strip` a response passed
+uninspected for its size (`xngin_res_oversize pass`) is still
+downloaded from the upstream in full, also when the client asked for a
+window; `pass` lets the upstream send just the window.
 
 **Async response tap** (`xngin_response async`; wire behaviour: SPEC
 §4.5.1). The tap is passive: the client response, the upstream request
@@ -135,7 +204,8 @@ under `xngin_res_oversize pass`, or a type outside
   follow, or the conn's send queue reached its `send_queue` mark (half
   of it on a group that also serves request inspection or hold).
   `ABORT` when the request ends first. A verdict only stops the copy;
-  `xngin_fail` and `xngin_res_oversize` do not apply.
+  `xngin_fail`, `xngin_res_oversize` and `xngin_res_range` do not
+  apply.
 - The copy takes only bytes nginx holds in memory; it never reads a
   file. With `sendfile on` on a client connection without TLS (HTTP/1.x,
   h2c) or with kTLS, nginx hands file-backed bodies to the tap as file
@@ -242,7 +312,7 @@ Requires nginx built `--with-http_ssl_module` and OpenSSL >= 1.1.1.
 | `$xngin_action` | allow / deny / redirect |
 | `$xngin_score` | agent score (int) |
 | `$xngin_reason` | agent reason string |
-| `$xngin_error` | timeout / down / proto (empty when clean) |
+| `$xngin_error` | timeout / down / proto / oversize (hold: over `xngin_res_body_max` under `xngin_res_oversize fail`) / range (hold: the upstream's `206` to the client's `Range` under `xngin_res_range fail`) / repl (a response replacement body over `xngin_res_body_max`, or no memory for it) / repl-too-big, repl-alloc (a request replacement body over `xngin_body_max`, or no memory for it) / error (no memory to apply a response verdict or to hold a response) (empty when clean) |
 | `$xngin_agent_rtt_us` | engine↔agent round-trip, microseconds |
 | `$xngin_encode_us` | engine CPU: NOTIFY/BODY encode + queue, microseconds |
 | `$xngin_syscall_us` | time inside agent-conn send/recv calls (incl. TLS record I/O), microseconds |

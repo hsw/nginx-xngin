@@ -16,17 +16,56 @@ def _get(path, method="GET", extra=""):
             f"Connection: close\r\n\r\n").encode()
 
 
-def test_local_return_response_inspected(stack):
+LOCAL_CASES = {
+    # case -> (status, xngin_res_range mode or "", hop: "" none,
+    # "error_page" from a proxied 404, "xaccel" from a proxied 206 to
+    # the client's Range that carries X-Accel-Redirect)
+    "200": (200, "", ""),
+    "206_pass": (206, "pass", ""),
+    "206_fail": (206, "fail", ""),
+    "206_pass_after_upstream": (206, "pass", "error_page"),
+    "206_pass_after_xaccel": (206, "pass", "xaccel"),
+    "206_fail_after_xaccel": (206, "fail", "xaccel"),
+}
+
+
+@pytest.mark.parametrize("case", list(LOCAL_CASES))
+def test_local_return_response_inspected(stack, raw_backend, case):
     """Item 14 / RP-24: SPEC 4.5 says nginx-generated (local) responses
     are inspected, but `return 200 "..."` (rewrite phase, before the
     access handler creates the ctx) gets no NOTIFY. After the fix: the
-    response deny applies (403)."""
+    response deny applies (403). A local `return 206` to a client
+    Range is no upstream window: `xngin_res_range pass` or `fail` (with
+    fail close) holds and inspects it too, also after an upstream's
+    404 hopped to it, or an upstream's 206 to the client's Range whose
+    X-Accel-Redirect hopped to it (nginx keeps r->upstream, finished,
+    with its 206)"""
+    status, mode, hop = LOCAL_CASES[case]
     r = rules(res_rules=[{"match": {"body_contains": "LEAK-MARKER-RP24"},
                           "verdict": {"action": "deny", "status": 403}}])
-    blocks = xloc("= /ret", 'return 200 "LEAK-MARKER-RP24\\n";')
+    extra = f"xngin_res_range {mode}; xngin_fail close;" if mode else ""
+    ret = f'return {status} "LEAK-MARKER-RP24\\n";'
+    if hop == "error_page":
+        be = raw_backend({"/ret": http_resp(404, {}, b"gone")})
+        blocks = (xloc("= /ret", f"proxy_intercept_errors on; "
+                                 f"error_page 404 = @ret; "
+                                 f"proxy_pass http://{be.addr};", extra)
+                  + xloc("@ret", ret, extra))
+    elif hop == "xaccel":
+        be = raw_backend({"/ret": http_resp(206, {
+            "Content-Type": "application/octet-stream",
+            "Content-Range": "bytes 0-4/50",
+            "X-Accel-Redirect": "@ret"}, b"UPSTR",
+            reason="Partial Content")})
+        blocks = (xloc("= /ret", f"proxy_pass http://{be.addr};", extra)
+                  + xloc("@ret", ret, extra))
+    else:
+        blocks = xloc("= /ret", ret, extra)
     s = stack(agents_rules=[r], loc_blocks=blocks).start()
-    st, _, body = s.request("/ret")
+    st, _, body = s.request("/ret", headers={"Range": "bytes=0-4"})
     assert st == 403, (st, body)
+    if hop == "xaccel":
+        assert [("range" in h) for _, _, h in be.hits] == [True], be.hits
 
 
 @pytest.mark.skipif(not stacklib.HAVE_EARLY_HINTS,
