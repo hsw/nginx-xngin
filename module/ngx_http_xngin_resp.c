@@ -2219,7 +2219,10 @@ ngx_http_xngin_resp_entry_find(ngx_http_request_t *r)
  * rewrite phase, every location: remember what a redirected request
  * brings into it.  Runs ahead of the rewrite module, so a `return` in
  * the location sees it too.  An allocation failure only costs the
- * classification below (a local body may be taken for a cached one)
+ * classification below (a local body may be taken for a cached one).
+ * Only the main request reads the entry (the response filters pass
+ * subrequests through); a subrequest, always internal, shares the main
+ * pool and would walk its whole cleanup list on every location entry
  */
 ngx_int_t
 ngx_http_xngin_resp_entry_handler(ngx_http_request_t *r)
@@ -2227,7 +2230,7 @@ ngx_http_xngin_resp_entry_handler(ngx_http_request_t *r)
     ngx_pool_cleanup_t           *cln;
     ngx_http_xngin_resp_entry_t  *e;
 
-    if (!r->internal) {
+    if (!r->internal || r != r->main) {
         return NGX_DECLINED;
     }
 

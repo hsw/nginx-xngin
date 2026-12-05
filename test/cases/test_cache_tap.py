@@ -1818,3 +1818,44 @@ def test_tap_cache_bypass_tapped(cached, proto):
     _check_tap(_agent_stream(s, "/t/a"), body)
     assert _fetches(be) == ["/o/a?k=a", "/t/a?k=a&b=1"], be.hits
     _no_alerts(s)
+
+
+@pytest.mark.parametrize("mode", ["hold", "tap"])
+def test_ssi_many_cached_includes_after_redirect(cached, tmp_path, mode):
+    """a page with many SSI includes of cached locations (with and
+    without xngin), reached by X-Accel-Redirect from a held or tapped
+    proxied response: every include is answered from the cache, the
+    page is inspected once as the main request's body and the
+    subrequests are not inspected"""
+    n = 300
+    inc = b"<i>cached include</i>\n"
+    tpl = "".join(f'<!--# include virtual="/{"o" if i % 2 else "t"}/i'
+                  f'?k=i" -->\n' for i in range(n))
+    if mode == "hold":
+        loc, to = "/hx/", "/hi/p.html"
+        conf = HOLD
+    else:
+        loc, to = "/u/", "/ti/p.html"
+        conf = TAP
+    srv = (f"location {to.rsplit('/', 1)[0]}/ {{ internal; "
+           f"alias {tmp_path}/www/; ssi on; "
+           f"types {{ text/html html; }} {conf} }}\n")
+    be, s = cached("h1", {"/o/i": _reply(inc),
+                          f"{loc}a": {"headers": _xa(to), "body": b""}},
+                   srv_more=srv)
+    (s.www / "p.html").write_text(tpl)
+    _warm(s, "h1", "/o/i", "i")
+
+    st, _, got, tail, el = _get(s, "h1", f"{loc}a")
+    assert st == 200 and tail == b"", (st, got[:200])
+    assert got == (inc + b"\n") * n, got[:200]
+    assert el < 5, el
+    # the template is the main request's body; the includes are not
+    # inspected, cached or not
+    if mode == "hold":
+        _check_held(s, f"{loc}a", tpl.encode())
+    else:
+        _check_tap(_agent_stream(s, f"{loc}a"), tpl.encode())
+    assert _streams_after_sentinel(s, "h1", "/t/i") == []
+    assert _fetches(be) == ["/o/i?k=i", f"{loc}a"], be.hits
+    _no_alerts(s)
