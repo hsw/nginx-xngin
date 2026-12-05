@@ -43,6 +43,15 @@ use xngin_rs::Server;
 use phrases::ListOpts;
 use watch::Watch;
 
+/// `eprintln!` that ignores a failed write: with stderr gone (a closed
+/// pipe) a diagnostic is lost, but the event writer thread and the
+/// stats task keep running instead of panicking.
+macro_rules! say {
+    ($($t:tt)*) => {{
+        let _ = writeln!(std::io::stderr(), $($t)*);
+    }};
+}
+
 /// Default --max-decoded: 64 KiB of decoded body per response.
 const DEFAULT_MAX_DECODED: usize = 64 * 1024;
 
@@ -62,7 +71,7 @@ static WRITE_ERRORS: AtomicU64 = AtomicU64::new(0);
 /// Count a failed event write; the first failure is reported.
 fn write_failed(e: std::io::Error) {
     if WRITE_ERRORS.fetch_add(1, Relaxed) == 0 {
-        eprintln!("leak_watch: event write failed: {e} (further failures counted as write_errors)");
+        say!("leak_watch: event write failed: {e} (further failures counted as write_errors)");
     }
 }
 
@@ -77,18 +86,18 @@ fn put(w: &mut impl Write, mut line: String) {
 
 /// A bad command line or list: exit 2.
 fn die(msg: &str) -> ! {
-    eprintln!("leak_watch: {msg}");
+    say!("leak_watch: {msg}");
     std::process::exit(2);
 }
 
 /// An I/O or runtime failure (events file, runtime, listen): exit 1.
 fn fail(msg: &str) -> ! {
-    eprintln!("leak_watch: {msg}");
+    say!("leak_watch: {msg}");
     std::process::exit(1);
 }
 
 fn usage() -> ! {
-    eprintln!(
+    say!(
         "usage: leak_watch --listen ADDR (--pm-file FILE [--pm-icase] |\n\
          \x20                 --re-file FILE [--re-icase] [--re-window {}])\n\
          \x20      [--events PATH|-] [--max-decoded {}] [--stats-interval {}]\n\
@@ -235,7 +244,7 @@ fn main() {
                 t.tick().await;
                 loop {
                     t.tick().await;
-                    eprintln!(
+                    say!(
                         "leak_watch: stats {} taps_skipped={} write_errors={}",
                         watch.counters(),
                         stats.taps_skipped(),
@@ -244,7 +253,7 @@ fn main() {
                 }
             });
         }
-        eprintln!(
+        say!(
             "leak_watch: listening on {} ({npat} {kind} patterns)",
             o.listen
         );
