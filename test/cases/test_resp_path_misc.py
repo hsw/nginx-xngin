@@ -4,6 +4,8 @@ outcome logging, HEAD round-trips and directive contexts."""
 
 import subprocess
 
+import pytest
+
 import stacklib
 from resp_path_util import (http_resp, raw_backend, raw_exchange,  # noqa
                             rules, wait_stat, xloc)
@@ -27,6 +29,8 @@ def test_local_return_response_inspected(stack):
     assert st == 403, (st, body)
 
 
+@pytest.mark.skipif(not stacklib.HAVE_EARLY_HINTS,
+                    reason="no early hints in this server")
 def test_early_hints_respect_res_hdr_unset(stack, raw_backend):
     """Item 14 / RP-25: upstream 103 Early Hints headers reach the client
     before the verdict and skip res-hdr-unset. After the fix: a header

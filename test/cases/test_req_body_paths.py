@@ -215,6 +215,10 @@ def _send_parts(port, path, parts):
     return got
 
 
+@pytest.mark.xfail(stacklib.IS_FREENGINX, strict=True,
+                   reason="freenginx drops the saved body on a failed "
+                          "read; the module then forwards the read "
+                          "buffer (fix pending)")
 @pytest.mark.parametrize("status", ["400", "413"])
 def test_error_page_hop_flags_partial_body_truncated(stack, tmp_path,
                                                      status):

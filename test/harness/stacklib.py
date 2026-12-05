@@ -12,6 +12,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 import urllib.error
@@ -35,12 +36,37 @@ def _nginx_v():
 _v = _nginx_v()
 # nginx forks: Angie names itself in Server and -V, freenginx too
 IS_ANGIE = "Angie version" in _v
+IS_FREENGINX = "freenginx/" in _v
 SERVER_NAMES = ("nginx", "Angie", "freenginx")
 HAVE_H2 = "http_v2_module" in _v      # http2 on / h2c listeners
 HAVE_H3 = "http_v3_module" in _v      # listen quic / HTTP-3
 HAVE_AUTH = "http_auth_request_module" in _v  # auth_request directive
 HAVE_SLICE = "http_slice_module" in _v  # slice directive
 HAVE_JA4T = sys.platform == "linux"   # TCP_SAVE_SYN / TCP_SAVED_SYN
+
+
+def _knows(directive):
+    """the server parses `directive` in a location: a probe for
+    features a fork may lack. Only "unknown directive" says no, so a
+    probe that breaks otherwise leaves the test to fail, not skip."""
+    with tempfile.TemporaryDirectory() as d:
+        conf = os.path.join(d, "probe.conf")
+        with open(conf, "w") as f:
+            f.write(f"pid {d}/probe.pid;\nevents {{}}\n"
+                    "http { server { listen 127.0.0.1:1; "
+                    f"location / {{ {directive} }} }} }}\n")
+        try:
+            out = subprocess.run([NGINX_BIN, "-t", "-q", "-p", d,
+                                  "-e", "stderr", "-c", conf],
+                                 capture_output=True, text=True,
+                                 timeout=10)
+        except OSError:
+            return True
+    return "unknown directive" not in out.stderr
+
+
+HAVE_EARLY_HINTS = _knows("early_hints 1;")  # not in freenginx
+HAVE_PROXY_TRAILERS = _knows("proxy_pass_trailers on;")  # not in freenginx
 
 try:
     _cv = subprocess.run(["curl", "--version"], capture_output=True,
