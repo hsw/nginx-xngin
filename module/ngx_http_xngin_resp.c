@@ -1277,6 +1277,12 @@ ngx_http_xngin_header_filter(ngx_http_request_t *r)
            and each finalize consumes it like the buffered divert's. */
         r->main->count++;
         ctx->resp_counted = 1;
+        /* only a body read from a live upstream connection can be cut
+           short by that upstream: a cache file or a local body after an
+           internal redirect (X-Accel-Redirect, error_page) is sent with
+           the upstream already finalized */
+        ctx->resp_from_upstream = (r->upstream != NULL
+                                   && r->upstream->cleanup != NULL);
         /* held bodies must be memory bufs — copy_filter only reads
            in_file ranges when a filter asked for it */
         r->filter_need_in_memory = 1;
@@ -2164,7 +2170,7 @@ ngx_http_xngin_resp_collect(ngx_http_request_t *r,
     lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
     rctx = ctx->resp_ctx;
 
-    if (r->upstream != NULL && r->upstream->cleanup == NULL
+    if (ctx->resp_from_upstream && r->upstream->cleanup == NULL
         && !ctx->resp_body_done && !ngx_http_xngin_resp_from_cache(r))
     {
         /*
