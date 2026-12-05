@@ -99,6 +99,9 @@ def test_full_zone_evicts_lru_tail_without_crit(stack):
     assert "no memory" not in s.error_log()
 
 
+E0_TTL = 2
+
+
 def test_expired_entry_near_tail_reclaimed_before_live_one(stack):
     """an expired entry parked just above a live LRU tail (inside the
     window a store probes) is freed on the next store, before the zone
@@ -106,16 +109,22 @@ def test_expired_entry_near_tail_reclaimed_before_live_one(stack):
     evicted"""
     fills = [f"F{i}" for i in range(NODES - 3)]
     rules = {"default": {"action": "allow"},
-             "rules": [_deny("L", 451, 60), _deny("E0", 452, 1)]
+             "rules": [_deny("L", 451, 60), _deny("E0", 452, E0_TTL)]
              + [_deny(k, 454, 60) for k in fills]
              + [_deny("N", 453, 60), _deny("M", 455, 60)]}
     s = _cache_stack(stack, rules)
     assert not _hit(s, "L", 451)         # LRU tail, live
-    assert not _hit(s, "E0", 452)        # next above it, expires
     for k in fills:
         assert not _hit(s, k, 454)
+    # E0 is stored last and the fills are then hit, which moves them
+    # above it: E0 ends up next above the tail.  Only a store reclaims
+    # an expired entry, so E0 stays resident however long this takes
+    assert not _hit(s, "E0", 452)        # expires
+    stored = time.monotonic()
+    for k in fills:
+        assert _hit(s, k, 454)
     assert s.status()["cache"]["entries"] == NODES - 1   # one node free
-    time.sleep(2.2)
+    time.sleep(max(0.0, stored + E0_TTL + 1.2 - time.monotonic()))
     assert not _hit(s, "N", 453)         # fits without eviction
     assert s.status()["cache"]["entries"] == NODES - 1, \
         "the store did not reclaim the expired entry above the tail"
