@@ -481,8 +481,8 @@ header filters, then copies the first `xngin_res_body_max` body bytes as
 BODY frames, packed up to the frame size, while the response streams to
 the client. Nothing waits for the agent: the client response, the
 upstream request and what nginx caches are those of `xngin_response
-off` — the client's
-`Range` is forwarded, and an upstream `206` is tapped as that window.
+off` — the client's `Range` is forwarded, and an upstream `206` is
+tapped as that window.
 
 The stream ends with:
 

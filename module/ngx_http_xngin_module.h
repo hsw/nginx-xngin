@@ -442,7 +442,7 @@ struct ngx_http_xngin_ctx_s {
                                                 body_post/resp_collect */
     unsigned                  resp_body_done:1; /* upstream finished the
                                                 response body */
-    unsigned                  resp_from_upstream:1; /* held at a live
+    unsigned                  resp_upstream_live:1; /* held at a live
                                                 upstream connection */
     unsigned                  resp_logged:1;   /* a response verdict set
                                                 the log fields; an async

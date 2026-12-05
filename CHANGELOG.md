@@ -103,9 +103,9 @@
   `sendfile on` a tapped upstream body (a cacheable response, a cache
   hit, a spilled body) is read into memory and still sent with
   sendfile; a tapped static file ends the copy where its file-backed
-  bytes start. Works without
-  `xngin_enable`; stops with `xngin_response off`. SPEC §4.5.1,
-  config-reference "Async response tap"
+  bytes start. Works without `xngin_enable`; stops with
+  `xngin_response off`. SPEC §4.5.1, config-reference "Async response
+  tap"
 - `xngin_response_types mime ...` (http, server, location; default
   `*`): Content-Types held or tapped
 - `xngin_response_group` works without `xngin_group` for

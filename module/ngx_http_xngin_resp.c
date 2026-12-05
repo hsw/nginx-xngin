@@ -1285,7 +1285,7 @@ ngx_http_xngin_header_filter(ngx_http_request_t *r)
            short by that upstream: a cache file or a local body after an
            internal redirect (X-Accel-Redirect, error_page) is sent with
            the upstream already finalized */
-        ctx->resp_from_upstream = (r->upstream != NULL
+        ctx->resp_upstream_live = (r->upstream != NULL
                                    && r->upstream->cleanup != NULL);
         /* held bodies must be memory bufs — copy_filter only reads
            in_file ranges when a filter asked for it */
@@ -1515,8 +1515,9 @@ ngx_http_xngin_tap_start(ngx_http_request_t *r,
     }
 
     /* a body served from the cache file (HIT, STALE, UPDATING,
-       REVALIDATED) was tapped when it was fetched, unless that tap failed or the entry was filled where
-       nothing taps it; it is tapped again only when asked */
+       REVALIDATED) was tapped when it was fetched, unless that tap
+       failed or the entry was filled where nothing taps it; it is
+       tapped again only when asked */
     if (!lcf->response_cached && ngx_http_xngin_resp_cache_body(r)) {
         return ctx;
     }
@@ -2130,8 +2131,8 @@ ngx_http_xngin_resp_upstream(ngx_http_request_t *r)
  * gated on u->cacheable, and upstream finalize frees the node and
  * deletes the cache temp file.  The commit happens before the body's
  * terminal buf reaches the filters, so p->upstream_done says nothing;
- * c->updated is set by the commit and by the free.  A body read from
- * the cache file is already stored.
+ * r->cache->updated is set by the commit and by the free.  A body read
+ * from the cache file is already stored.
  */
 static void
 ngx_http_xngin_resp_nostore(ngx_http_request_t *r)
@@ -2179,7 +2180,7 @@ ngx_http_xngin_resp_collect(ngx_http_request_t *r,
     lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
     rctx = ctx->resp_ctx;
 
-    if (ctx->resp_from_upstream && r->upstream->cleanup == NULL
+    if (ctx->resp_upstream_live && r->upstream->cleanup == NULL
         && !ctx->resp_body_done && !ngx_http_xngin_resp_from_cache(r))
     {
         /*
