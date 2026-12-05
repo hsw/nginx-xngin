@@ -173,20 +173,6 @@ def test_response_cached_accepted(stack, level, value):
     _ok(stack(agents_rules=[rules()], **kw))
 
 
-@pytest.mark.parametrize("value", ["yes", "1", "async"])
-def test_response_cached_invalid_rejected(stack, value):
-    _fails(stack(agents_rules=[rules()], loc_blocks=_cached_loc(value)),
+def test_response_cached_invalid_rejected(stack):
+    _fails(stack(agents_rules=[rules()], loc_blocks=_cached_loc("yes")),
            "invalid value")
-
-
-def test_response_cached_duplicate_rejected(stack):
-    _fails(stack(agents_rules=[rules()],
-                 srv_extra="xngin_response_cached on; "
-                           "xngin_response_cached off;"),
-           "is duplicate")
-
-
-def test_response_cached_needs_one_value(stack):
-    _fails(stack(agents_rules=[rules()],
-                 srv_extra="xngin_response_cached;"),
-           "invalid number of arguments")

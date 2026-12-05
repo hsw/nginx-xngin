@@ -21,6 +21,8 @@ class Backend:
     before the body. `pace`: sleep after every chunk. `gate`: (n,
     threading.Event): send the head and the first n body bytes in one
     write, then wait for the event (at most 10 s) before the rest.
+    `head_gate`: threading.Event to wait for (at most 10 s) before the
+    status line.
     Unknown path -> 404.  `done` lists the paths whose reply went out
     in full."""
 
@@ -95,6 +97,8 @@ class Backend:
     def _reply(self, c, method, rt):
         if rt.get("head_delay"):
             time.sleep(rt["head_delay"])
+        if rt.get("head_gate"):
+            rt["head_gate"].wait(10)
         status = rt.get("status", 200)
         body = rt.get("body", b"")
         mode = rt.get("mode", "cl")
