@@ -321,7 +321,8 @@ typedef union {
     u_char                   line[XNAP_STAT_LINE];
 } ngx_http_xngin_stat_t;
 
-/* why a response tap ended LAST|TRUNCATED */
+/* why a response tap ended LAST|TRUNCATED; keep the order:
+   NGX_HTTP_XNGIN_TAP_DONE + reason names the outcome */
 typedef enum {
     NGX_HTTP_XNGIN_TRUNC_NONE = 0,      /* not truncated */
     NGX_HTTP_XNGIN_TRUNC_CAP,
@@ -329,6 +330,16 @@ typedef enum {
     NGX_HTTP_XNGIN_TRUNC_QUEUE,
     NGX_HTTP_XNGIN_TRUNC_TIMEOUT
 } ngx_http_xngin_trunc_e;
+
+/* how the request's response tap went, for $xngin_tap */
+typedef enum {
+    NGX_HTTP_XNGIN_TAP_NONE = 0,        /* no tap */
+    NGX_HTTP_XNGIN_TAP_DROPPED,         /* never opened (tap_dropped) */
+    NGX_HTTP_XNGIN_TAP_SENT,            /* opened, still open */
+    NGX_HTTP_XNGIN_TAP_ABORTED,         /* ended without LAST */
+    NGX_HTTP_XNGIN_TAP_DONE             /* LAST; + ngx_http_xngin_trunc_e:
+                                           LAST|TRUNCATED by reason */
+} ngx_http_xngin_tap_e;
 
 /* per group, shared by every worker; survives a reload while the
    group keeps its name.  A plain struct of ngx_atomic_t (field .n at
@@ -576,6 +587,9 @@ struct ngx_http_xngin_ctx_s {
                                                 request step decided */
     unsigned                  tap_pending:1; /* NOTIFY in tap_pkt, not
                                                 queued yet (tap_open) */
+    unsigned                  tap_outcome:4; /* ngx_http_xngin_tap_e
+                                                (req ctx, set via the
+                                                resp ctx's parent) */
     size_t                    tap_len;       /* bytes copied to the agent */
     ngx_xnap_pkt_t           *tap_pkt;       /* malloc'd, not queued:
                                                 the pending NOTIFY until

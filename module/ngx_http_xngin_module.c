@@ -67,6 +67,8 @@ static ngx_int_t ngx_http_xngin_var_rtt(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, uintptr_t data);
 static ngx_int_t ngx_http_xngin_var_us(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, uintptr_t data);
+static ngx_int_t ngx_http_xngin_var_tap(ngx_http_request_t *r,
+    ngx_http_variable_value_t *v, uintptr_t data);
 static ngx_int_t ngx_http_xngin_var_cache(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, uintptr_t data);
 static ngx_int_t ngx_http_xngin_var_ja4(ngx_http_request_t *r,
@@ -388,6 +390,10 @@ static ngx_http_variable_t ngx_http_xngin_vars[] = {
 
     { ngx_string("xngin_cache"), NULL,
       ngx_http_xngin_var_cache, 0,
+      NGX_HTTP_VAR_NOCACHEABLE, 0 },
+
+    { ngx_string("xngin_tap"), NULL,
+      ngx_http_xngin_var_tap, 0,
       NGX_HTTP_VAR_NOCACHEABLE, 0 },
 
     { ngx_string("xngin_ja4"), NULL,
@@ -2864,6 +2870,47 @@ ngx_http_xngin_var_us(ngx_http_request_t *r,
 
     v->len = ngx_sprintf(p, "%L", *field) - p;
     v->data = p;
+    v->valid = 1;
+    v->no_cacheable = 0;
+    v->not_found = 0;
+    return NGX_OK;
+}
+
+
+/* the response tap's outcome so far (ngx_http_xngin_tap_e); not found
+   without a tap.  Read from the ctx of the request it is evaluated on:
+   taps run on the main request only, so a subrequest (or a request
+   whose ctx an internal redirect cleared) has none */
+static ngx_int_t
+ngx_http_xngin_var_tap(ngx_http_request_t *r,
+    ngx_http_variable_value_t *v, uintptr_t data)
+{
+    ngx_http_xngin_ctx_t  *ctx = ngx_http_xngin_get_ctx(r, v);
+    ngx_str_t             *s;
+
+    static ngx_str_t  names[] = {
+        ngx_null_string,                /* NGX_HTTP_XNGIN_TAP_NONE */
+        ngx_string("dropped"),
+        ngx_string("sent"),
+        ngx_string("aborted"),
+        ngx_string("done"),             /* + NGX_HTTP_XNGIN_TRUNC_* */
+        ngx_string("trunc_cap"),
+        ngx_string("trunc_file"),
+        ngx_string("trunc_queue"),
+        ngx_string("trunc_timeout")
+    };
+
+    if (ctx == NULL || ctx->tap_outcome == NGX_HTTP_XNGIN_TAP_NONE
+        || ctx->tap_outcome >= sizeof(names) / sizeof(names[0]))
+    {
+        v->not_found = 1;
+        return NGX_OK;
+    }
+
+    s = &names[ctx->tap_outcome];
+
+    v->data = s->data;
+    v->len = s->len;
     v->valid = 1;
     v->no_cacheable = 0;
     v->not_found = 0;

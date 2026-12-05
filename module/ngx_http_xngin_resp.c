@@ -1544,6 +1544,7 @@ ngx_http_xngin_tap_start(ngx_http_request_t *r,
 dropped:
 
     ctx->resp_ctx = NULL;
+    ctx->tap_outcome = NGX_HTTP_XNGIN_TAP_DROPPED;
     (void) ngx_http_xngin_stat_inc(&g->stats->tap_dropped);
     return ctx;
 }
@@ -1602,6 +1603,7 @@ ngx_http_xngin_tap_open(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
         || !ngx_http_xngin_conn_tap_room(conn, rctx->tap_pkt)
         || ngx_http_xngin_tap_multirange(r))
     {
+        ctx->tap_outcome = NGX_HTTP_XNGIN_TAP_DROPPED;
         (void) ngx_http_xngin_stat_inc(
                                  &conn->agent->group->stats->tap_dropped);
         goto drop;
@@ -1628,12 +1630,14 @@ ngx_http_xngin_tap_open(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
         != NGX_OK)
     {
         ngx_http_xngin_stream_del(conn, rctx->stream_id);
+        ctx->tap_outcome = NGX_HTTP_XNGIN_TAP_DROPPED;
         (void) ngx_http_xngin_stat_inc(
                                  &conn->agent->group->stats->tap_dropped);
         goto drop;
     }
 
     (void) ngx_http_xngin_stat_inc(&conn->agent->group->stats->tap_sent);
+    ctx->tap_outcome = NGX_HTTP_XNGIN_TAP_SENT;
     ngx_http_xngin_conn_post(conn);
 
     rctx->state = XNAP_ST_SENT;
@@ -1642,6 +1646,7 @@ ngx_http_xngin_tap_open(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
 
     if (!rctx->body_stream) {
         /* no body: the NOTIFY is everything */
+        ctx->tap_outcome = NGX_HTTP_XNGIN_TAP_DONE;
         ngx_http_xngin_tap_finish(rctx, 0);
     } else {
         lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
@@ -1768,12 +1773,14 @@ ngx_http_xngin_tap_last(ngx_http_xngin_ctx_t *rctx,
         break;
     }
 
+    rctx->parent->tap_outcome = NGX_HTTP_XNGIN_TAP_DONE + reason;
     ngx_http_xngin_tap_finish(rctx, 0);
     return;
 
 failed:
 
     /* the agent has no LAST */
+    rctx->parent->tap_outcome = NGX_HTTP_XNGIN_TAP_ABORTED;
     ngx_http_xngin_tap_finish(rctx, 1);
 }
 
@@ -1986,6 +1993,7 @@ failed:
     /* alloc or queue failure, or the conn died under us
        (conn_failed may already have run): the agent has no LAST —
        ABORT the stream and free its slot */
+    rctx->parent->tap_outcome = NGX_HTTP_XNGIN_TAP_ABORTED;
     ngx_http_xngin_tap_finish(rctx, 1);
 }
 
@@ -2786,6 +2794,7 @@ ngx_http_xngin_resp_conn_failed(ngx_http_xngin_ctx_t *rctx)
 
     if (rctx->tap) {
         /* agent gone or agent ABORT: nothing to retry, nothing held */
+        rctx->parent->tap_outcome = NGX_HTTP_XNGIN_TAP_ABORTED;
         ngx_http_xngin_tap_finish(rctx, 0);
         return;
     }
@@ -2891,6 +2900,8 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
         /* async tap: the verdict is informational — it only stops the
            copy early; drop the stream */
         if (rctx->conn == c && rctx->stream_id == sid) {
+            /* the agent ended it: nothing it wanted is missing */
+            rctx->parent->tap_outcome = NGX_HTTP_XNGIN_TAP_DONE;
             ngx_http_xngin_tap_finish(rctx, 0);
         }
         return NGX_OK;
@@ -3269,6 +3280,10 @@ ngx_http_xngin_resp_abort(ngx_http_xngin_ctx_t *ctx)
         /* a tap still holding its conn never queued LAST (tap_finish
            clears conn on every other end) */
         if (st == XNAP_ST_SENT) {
+            if (rctx->tap) {
+                ctx->tap_outcome = NGX_HTTP_XNGIN_TAP_ABORTED;
+            }
+
             ngx_http_xngin_conn_send(conn, XNAP_FRAME_ABORT
                                      | (rctx->tap ? XNAP_FRAME_TAP : 0),
                                      0, rctx->stream_id,

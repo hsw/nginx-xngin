@@ -6,6 +6,7 @@ import json
 import os
 import re
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -325,6 +326,28 @@ def _tap_loc(port, extra):
             "location = /status { xngin_status; }\n")
 
 
+# $xngin_tap per request, in its own log (relative: the stack's prefix)
+TAPLOG = ("log_format taplog '$uri tap=$xngin_tap';\n"
+          "    access_log logs/tap.log taplog;")
+
+
+def _tap_log(s, want, timeout=10.0):
+    """{uri: $xngin_tap} from logs/tap.log once every uri in `want` is
+    logged (a request is logged after its response went out)"""
+    path = os.path.join(s.root, "logs", "tap.log")
+    deadline = time.monotonic() + timeout
+    while True:
+        got = {}
+        if os.path.exists(path):
+            with open(path) as f:
+                for line in f:
+                    uri, _, val = line.rstrip("\n").partition(" tap=")
+                    got[uri] = val
+        if all(u in got for u in want) or time.monotonic() > deadline:
+            return got
+        time.sleep(0.05)
+
+
 def _trunc_after(s, uri, n=1):
     """the group's reason counters once n taps for uri have ended LAST
     at the agent (each is counted when its LAST is queued)"""
@@ -345,13 +368,16 @@ def test_trunc_reason_cap(stack):
                   "/t/ch": {"headers": CT, "body": src,
                             "mode": "chunked", "chunk": 3000}})
     try:
-        s = stack(agents_rules=[ALLOW], loc_blocks=_tap_loc(
-            be.port, "xngin_res_body_max 64k;")).start()
+        s = stack(agents_rules=[ALLOW], main_extra=TAPLOG,
+                  loc_blocks=_tap_loc(be.port,
+                                      "xngin_res_body_max 64k;")).start()
         for u in ("/t/cl", "/t/ch"):
             assert raw_get(s.listen_port, u)[2] == src
         got, g = _trunc_after(s, "/t/c", n=2)
         assert got == (2, 0, 0, 0), g
         assert g["tap_trunc"] == 2 and g["tap_sent"] == 2, g
+        log = _tap_log(s, ("/t/cl", "/t/ch"))
+        assert log["/t/cl"] == log["/t/ch"] == "trunc_cap", log
     finally:
         be.close()
 
@@ -363,7 +389,7 @@ def test_trunc_reason_file(stack, tmp_path):
     d.mkdir()
     src = _big(16 * 1024)
     (d / "p.html").write_bytes(src)
-    s = stack(agents_rules=[ALLOW], loc_blocks=(
+    s = stack(agents_rules=[ALLOW], main_extra=TAPLOG, loc_blocks=(
         f"location /t/ {{ alias {d}/; sendfile on; "
         "types { text/html html; } "
         "xngin_group waf; xngin_response async; }\n"
@@ -371,6 +397,7 @@ def test_trunc_reason_file(stack, tmp_path):
     assert raw_get(s.listen_port, "/t/p.html")[2] == src
     got, g = _trunc_after(s, "/t/p.html")
     assert got == (0, 1, 0, 0), g
+    assert _tap_log(s, ("/t/p.html",))["/t/p.html"] == "trunc_file"
 
 
 def test_trunc_reason_queue(stack):
@@ -385,7 +412,7 @@ def test_trunc_reason_queue(stack):
                             "chunk": 8000, "pace": 0.02}})
     try:
         s = stack(agents_rules=[rules], group_extra="send_queue 16k;",
-                  loc_blocks=_tap_loc(be.port, "xngin_res_body_max 1m; "
+                  main_extra=TAPLOG, loc_blocks=_tap_loc(be.port, "xngin_res_body_max 1m; "
                                       "proxy_buffering off;")).start()
         assert raw_get(s.listen_port, "/t/prime")[0] == 200
         wait_stats(s.agents[0], lambda x: any(
@@ -394,6 +421,9 @@ def test_trunc_reason_queue(stack):
         assert raw_get(s.listen_port, "/t/fl")[2] == src
         got, g = _trunc_after(s, "/t/fl")
         assert got == (0, 0, 1, 0), g
+        log = _tap_log(s, ("/t/prime", "/t/fl"))
+        assert log["/t/prime"] == "done", log
+        assert log["/t/fl"] == "trunc_queue", log
     finally:
         be.close()
 
@@ -405,11 +435,73 @@ def test_trunc_reason_timeout(stack):
                               "mode": "chunked", "chunk": 200,
                               "pace": 0.1}})
     try:
-        s = stack(agents_rules=[ALLOW], loc_blocks=_tap_loc(
-            be.port, "xngin_tap_timeout 300ms; "
-                     "proxy_buffering off;")).start()
+        s = stack(agents_rules=[ALLOW], main_extra=TAPLOG,
+                  loc_blocks=_tap_loc(be.port, "xngin_tap_timeout 300ms; "
+                                      "proxy_buffering off;")).start()
         assert raw_get(s.listen_port, "/t/slow")[2] == src
         got, g = _trunc_after(s, "/t/slow")
         assert got == (0, 0, 0, 1), g
+        assert _tap_log(s, ("/t/slow",))["/t/slow"] == "trunc_timeout"
+    finally:
+        be.close()
+
+
+# ---- $xngin_tap --------------------------------------------------------
+
+def test_tap_var_outcomes(stack):
+    """$xngin_tap holds the tap's outcome at log time; a request without
+    a tap (no xngin_response, or a type the location does not tap)
+    logs it not found ("-")"""
+    small = b"<html>ok</html>"
+    src = _big()
+    paced = {"headers": CT, "body": src, "chunk": 8192, "pace": 0.03}
+    rules = dict(ALLOW, res_rules=[
+        {"match": {"uri_contains": "/t/ev"}, "behavior": {"early": True}},
+        {"match": {"uri_contains": "/t/ag"},
+         "behavior": {"early": True, "abort": True}}])
+    be = Backend({
+        "/t/ok": {"headers": CT, "body": small},
+        "/t/empty": {"headers": CT, "body": b""},
+        "/t/png": {"headers": {"Content-Type": "image/png"},
+                   "body": small},
+        "/t/ev": paced,
+        "/t/ag": paced,
+        "/t/ab": {"headers": CT, "body": src * 10, "chunk": 8192,
+                  "pace": 0.02},
+        "/drop/x": {"headers": CT, "body": small},
+        "/plain/x": {"headers": CT, "body": small}})
+    pp = f"proxy_pass http://127.0.0.1:{be.port};"
+    try:
+        s = stack(agents_rules=[rules], main_extra=TAPLOG,
+                  extra_groups={DEAD: [_dead_sock()]}, loc_blocks=(
+                      "location /t/ { xngin_group waf; "
+                      "xngin_response async; xngin_response_types "
+                      f"text/html; xngin_res_body_max 1m; {pp} }}\n"
+                      f"location /drop/ {{ xngin_group {DEAD}; "
+                      f"xngin_response async; {pp} }}\n"
+                      f"location /plain/ {{ {pp} }}\n"
+                      "location = /status { xngin_status; }\n")).start()
+
+        for u in ("/t/ok", "/t/empty", "/t/png", "/t/ev", "/t/ag",
+                  "/drop/x", "/plain/x"):
+            assert raw_get(s.listen_port, u, timeout=10)[0] == 200, u
+
+        # the client goes away mid-body: the open tap is ABORTed when
+        # the request is torn down, before it is logged
+        c = socket.create_connection(("127.0.0.1", s.listen_port))
+        c.sendall(b"GET /t/ab HTTP/1.1\r\nHost: x\r\n\r\n")
+        c.recv(1000)
+        time.sleep(0.3)
+        c.close()
+
+        want = {"/t/ok": "done", "/t/empty": "done", "/t/png": "-",
+                "/t/ev": "done", "/t/ag": "aborted", "/t/ab": "aborted",
+                "/drop/x": "dropped", "/plain/x": "-"}
+        log = _tap_log(s, want)
+        assert {u: log.get(u) for u in want} == want, log
+
+        g = _group(s.status(), "waf")
+        assert g["tap_sent"] == 5 and g["tap_trunc"] == 0, g
+        assert _group(s.status(), DEAD)["tap_dropped"] == 1
     finally:
         be.close()
