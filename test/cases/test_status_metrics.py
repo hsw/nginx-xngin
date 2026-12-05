@@ -273,3 +273,34 @@ def test_no_groups_no_zone(tmp_path):
                 m = int(f.read())
             os.kill(m, signal.SIGQUIT)
             stacklib.wait_gone([m], 10)
+
+
+def test_rename_reloads_reuse_room(stack):
+    """renames on every reload fill the zone with nodes of names no
+    longer configured; once full, a reload frees those for room
+    instead of failing, and the kept group's count never changes"""
+    s = stack(agents_rules=[ALLOW],
+              extra_groups={"g000": [_dead_sock()]},
+              loc_blocks=("location /tap/ { xngin_group waf; "
+                          "xngin_response async; proxy_pass "
+                          "http://backend; }\n"))
+    s.start()
+    assert s.request("/tap/x")[0] == 200
+    deadline = time.monotonic() + 10
+    while _group(s.status(), "waf")["tap_sent"] != 1:
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+    with open(s.conf) as f:
+        conf = f.read()
+    # more renames than the zone has room for nodes (a few dozen)
+    for i in range(1, 81):
+        _reload(s, conf.replace("xngin_agent_group g000 ",
+                                f"xngin_agent_group g{i:03d} "))
+        g = {x["name"]: x for x in s.status()["groups"]}
+        assert set(g) == {"waf", f"g{i:03d}"}, g
+        assert g["waf"]["tap_sent"] == 1, (i, g)
+    assert not re.search(r"\[(emerg|alert)\]", s.error_log())
+
+
+def _group(doc, name):
+    return next(g for g in doc["groups"] if g["name"] == name)
