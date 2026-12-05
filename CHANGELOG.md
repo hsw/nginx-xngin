@@ -523,9 +523,11 @@
   the upstream's end, or were cut off when the upstream closed short of
   its length. The upstream is now stopped, the answer written in full,
   and the keep-alive connection serves the next request. A `xngin_fail
-  open` release of the held bytes short of their end still closes the
-  connection after them. With `proxy_cache`, such an early 204 or 304
-  allow no longer stores the upstream's body, which it now stops
+  open` release of the held bytes short of their end is still
+  terminated: the incomplete response ends where the write stopped (a
+  slow client loses what was still queued) and the connection closes.
+  With `proxy_cache`, such an early 204 or 304 allow no longer stores
+  the upstream's body, which it now stops
 - h2 fingerprint: the capture buffer (up to 8 KiB) and the header
   block buffer were freed only on the window-exceeded path; after a
   fingerprint completed they stayed allocated for the life of the
