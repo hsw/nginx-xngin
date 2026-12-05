@@ -40,7 +40,7 @@
   `xngin_agent_conns{state}`, `xngin_agent_streams`,
   `xngin_agent_queued_bytes`, and the verdict-cache families);
   `xngin_status json` names the default. Any other argument fails the
-  configuration. Angie users can scrape it the same way
+  configuration
 - `xngin_status` per group: `tap_trunc_cap`, `tap_trunc_file`,
   `tap_trunc_queue`, `tap_trunc_timeout` — why a response tap ended
   `LAST|TRUNCATED` (`xngin_res_body_max`, file-backed bytes, the
@@ -218,7 +218,9 @@
   them by group name (a renamed group starts from zero). A reload that
   finds no room in the zone for a group or agent logs a warning and
   reports it as `"stats":false` until a reload with room. The JSON keeps
-  its shape; `conns` is still the answering worker's own view
+  its shape, apart from such `"stats":false` entries, which have no
+  counter or gauge keys; `conns` is still the answering worker's own
+  view
 - Default `max_streams` 4096 (was 256); `max_streams` and `server
   max_streams=` accept 1–65536 (was 1–512). Each agent conn's stream
   table is sized from its `max_streams` (a power of two ≥ 2 ×

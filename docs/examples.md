@@ -510,8 +510,12 @@ groups:
           summary: "{{ $labels.group }}: agents see under 95% of tapped responses"
 ```
 
-Taps that end without `LAST` (the request ended first, the agent's conn
-was lost) have no counter of their own: they stay in `result="sent"`,
-so they count as covered here; `$xngin_tap` shows them as `aborted`. `xngin_agent_conns{state="ready"}` at 0 means
-no worker has a ready conn to that agent; after a reload it can exceed
-the steady value while old workers drain.
+Taps that end without `LAST` (the request ended first, a frame could
+not be queued, the agent sent ABORT or a verdict, or its conn was lost)
+have no counter of their own: they stay in `result="sent"`, so they
+count as covered here; `$xngin_tap` shows them as `aborted`, or `done`
+when a verdict ended the tap.
+
+`xngin_agent_conns{state="ready"}` at 0 means no worker has a ready
+conn to that agent; after a reload it can exceed the steady value while
+old workers drain.
