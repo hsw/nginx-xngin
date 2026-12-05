@@ -368,9 +368,10 @@ def _h2_mods():
             pytest.importorskip("h2.events"))
 
 
-def _h2_get(port, path, on_done=None, timeout=10):
+def _h2_get(port, path, on_done=None, timeout=10, in_conn=None):
     """one request over HTTP/2 with TLS: (status, headers, body, b"",
-    seconds to END_STREAM); a stream reset fails"""
+    seconds to END_STREAM); a stream reset fails.  in_conn runs after
+    END_STREAM with the connection still open"""
     h2c, h2cfg, h2e = _h2_mods()
     t0 = time.time()
     raw = socket.create_connection(("127.0.0.1", port), timeout=timeout)
@@ -415,7 +416,11 @@ def _h2_get(port, path, on_done=None, timeout=10):
     except (socket.timeout, OSError):
         pass
     elapsed = time.time() - t0
-    s.close()
+    try:
+        if done and in_conn:
+            in_conn()
+    finally:
+        s.close()
     assert done, (status, len(body))
     assert reset is None, (status, len(body), reset)
     if on_done:
@@ -1228,41 +1233,65 @@ def test_hold_early_verdict_not_stored(cached, proto, verdict):
 
 
 # an LD_PRELOAD shim, built per test from this source: every positioned
-# file write (pwrite, pwritev) of a thread other than the main one sleeps
-# SLOW_WRITE_MS first.  With aio threads and aio_write on, the upstream
-# writes its cache temp file in a thread-pool thread, so that write is
-# reliably still in flight when the verdict lands; the worker's own
-# writes (logs, cache headers) are not delayed.  The delay is read in
-# the master at load time: nginx clears the environment of its workers,
-# which fork from it and keep the shim loaded
-SLOW_WRITE_C = r"""
+# file write (pwrite, pwritev) of a thread other than the main one
+# creates <gate>.entered, then blocks until <gate>.release exists (at
+# most 10 s).  With aio threads and aio_write on, the upstream writes
+# its cache temp file in a thread-pool thread, so the test decides how
+# long that write stays in flight; the worker's own writes (logs, cache
+# headers) pass.  The gate path is read in the master at load time:
+# nginx clears the environment of its workers, which fork from it and
+# keep the shim loaded.  nginx is built with 64-bit file offsets and
+# calls the *64 variants
+WRITE_GATE_C = r"""
 #define _GNU_SOURCE
+#define _LARGEFILE64_SOURCE
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
-static useconds_t  delay_us;     /* 0: the shim does nothing */
+static char  gate[PATH_MAX - 16];  /* empty: the shim does nothing */
 
 __attribute__((constructor)) static void
 init(void)
 {
-    const char *v = getenv("SLOW_WRITE_MS");
+    const char *v = getenv("WRITE_GATE");
 
-    delay_us = v ? (useconds_t) atoi(v) * 1000 : 0;
-}
-
-static void
-slow(void)
-{
-    if (delay_us && syscall(SYS_gettid) != getpid()) {
-        usleep(delay_us);
+    if (v != NULL && strlen(v) < sizeof(gate)) {
+        strcpy(gate, v);
     }
 }
 
-/* name() sleeps, then calls the libc function of that name */
+static void
+wait_gate(void)
+{
+    char  path[PATH_MAX];
+    int   fd, i;
+
+    if (gate[0] == '\0' || syscall(SYS_gettid) == getpid()) {
+        return;
+    }
+
+    snprintf(path, sizeof(path), "%s.entered", gate);
+    fd = open(path, O_WRONLY | O_CREAT, 0644);
+    if (fd != -1) {
+        close(fd);
+    }
+
+    snprintf(path, sizeof(path), "%s.release", gate);
+    for (i = 0; i < 1000 && access(path, F_OK) != 0; i++) {
+        usleep(10000);
+    }
+}
+
+/* name() waits for the gate, then calls the libc function of that
+   name */
 #define WRAP(name, args, call)                                       \
     ssize_t name args                                                \
     {                                                                \
@@ -1270,41 +1299,78 @@ slow(void)
         if (real == NULL) {                                          \
             real = (ssize_t (*) args) dlsym(RTLD_NEXT, #name);       \
         }                                                            \
-        slow();                                                      \
+        wait_gate();                                                 \
         return real call;                                            \
     }
 
 WRAP(pwrite, (int fd, const void *b, size_t n, off_t o), (fd, b, n, o))
-WRAP(pwrite64, (int fd, const void *b, size_t n, off_t o), (fd, b, n, o))
+WRAP(pwrite64, (int fd, const void *b, size_t n, off64_t o),
+     (fd, b, n, o))
 WRAP(pwritev, (int fd, const struct iovec *v, int n, off_t o),
      (fd, v, n, o))
-WRAP(pwritev64, (int fd, const struct iovec *v, int n, off_t o),
+WRAP(pwritev64, (int fd, const struct iovec *v, int n, off64_t o),
      (fd, v, n, o))
 """
-SLOW_WRITE_MS = 500
 
 
-def _slow_write_env(tmp_path):
-    """nginx_env that loads the slow-write shim; skips without a C
-    compiler"""
+class _WriteGate:
+    """the test side of the write-gate shim"""
+
+    def __init__(self, base):
+        self.base = str(base)
+
+    def entered(self, timeout=0):
+        """a thread write has reached the gate (waits up to timeout)"""
+        end = time.time() + timeout
+        while not os.path.exists(self.base + ".entered"):
+            if time.time() >= end:
+                return False
+            time.sleep(0.02)
+        return True
+
+    @property
+    def released(self):
+        return os.path.exists(self.base + ".release")
+
+    def release(self):
+        """let every gated write through, now and later"""
+        open(self.base + ".release", "w").close()
+
+
+def _write_gate_env(tmp_path):
+    """(nginx_env that loads the write-gate shim, its _WriteGate); skips
+    without a C compiler"""
     cc = shutil.which("cc") or shutil.which("gcc")
     if cc is None:
-        pytest.skip("no C compiler for the slow-write shim")
-    src, so = tmp_path / "slow_write.c", tmp_path / "slow_write.so"
-    src.write_text(SLOW_WRITE_C)
+        pytest.skip("no C compiler for the write-gate shim")
+    src, so = tmp_path / "write_gate.c", tmp_path / "write_gate.so"
+    src.write_text(WRITE_GATE_C)
     try:
         out = subprocess.run([cc, "-shared", "-fPIC", "-o", str(so),
                               str(src), "-ldl"], capture_output=True,
                              text=True, timeout=60)
     except (OSError, subprocess.TimeoutExpired) as e:
-        pytest.skip(f"slow-write shim not built: {e}")
+        pytest.skip(f"write-gate shim not built: {e}")
     if out.returncode != 0:
-        pytest.skip("slow-write shim not built: " + out.stderr[-300:])
+        pytest.skip("write-gate shim not built: " + out.stderr[-300:])
     asan = os.environ.get("ASAN_OPTIONS", "")
+    wg = _WriteGate(tmp_path / "wgate")
     # a sanitizer build wants its runtime first in the library list
-    return {"LD_PRELOAD": str(so), "SLOW_WRITE_MS": str(SLOW_WRITE_MS),
+    return {"LD_PRELOAD": str(so), "WRITE_GATE": wg.base,
             "ASAN_OPTIONS": (asan + ":" if asan else "")
-            + "verify_asan_link_order=0"}
+            + "verify_asan_link_order=0"}, wg
+
+
+def _access_lines(s):
+    return s.access_log().splitlines()
+
+
+def _wait_access_lines(s, n, timeout=5):
+    """the access log has at least n lines (waits up to timeout)"""
+    end = time.time() + timeout
+    while len(_access_lines(s)) < n and time.time() < end:
+        time.sleep(0.05)
+    return _access_lines(s)
 
 
 def _h1_keepalive_get(port, path, on_done, timeout=10):
@@ -1340,6 +1406,65 @@ def _h1_keepalive_get(port, path, on_done, timeout=10):
     return status, hdrs, body, probe[0], time.time() - t0
 
 
+def _get_parked(s, be, wg, proto, path, want, answered=True):
+    """GET path while the upstream's thread write is held at the gate.
+    While it is held: a write has reached the gate, the module has
+    stopped the upstream, the answer is complete (answered: a status-only
+    deny's page waits for the write) and the request has not ended (no
+    access-log line).  Then the write is released and the request must
+    end: h1 close: the connection closes; h1ka: the keep-alive
+    connection answers the pipelined probe; h2: the request is logged
+    while the connection stays open.  Returns (status, headers, body,
+    seconds to the end)"""
+    n0 = len(_access_lines(s))
+    complete, res = threading.Event(), {}
+
+    def in_conn():
+        complete.set()
+        end = time.time() + 10
+        while not wg.released and time.time() < end:
+            time.sleep(0.02)
+        assert len(_wait_access_lines(s, n0 + 1)) > n0, "not logged"
+
+    def client():
+        try:
+            if proto == "h1ka":
+                st, hd, got, probe, el = _h1_keepalive_get(
+                    s.listen_port, path, complete.set, timeout=15)
+                assert probe == 204, probe
+            elif proto.startswith("h2"):
+                st, hd, got, _, el = _h2_get(s.listen_port, path,
+                                             timeout=15, in_conn=in_conn)
+            else:
+                st, hd, got, tail, el = _h1_get(s.listen_port, path,
+                                                complete.set, timeout=15)
+                assert tail == b""
+            res["r"] = st, hd, got, el
+        except BaseException as e:      # raised in the test's thread
+            res["e"] = e
+
+    t = threading.Thread(target=client, daemon=True)
+    t.start()
+    try:
+        assert wg.entered(5), "no thread write reached the gate"
+        end = time.time() + 5
+        while path not in be.closed and time.time() < end:
+            time.sleep(0.02)
+        assert path in be.closed, "the upstream was not stopped"
+        if answered:
+            assert complete.wait(5), "no answer while the write is held"
+        assert len(_access_lines(s)) == n0, _access_lines(s)[n0:]
+    finally:
+        wg.release()
+    t.join(20)
+    assert not t.is_alive()
+    if "e" in res:
+        raise res["e"]
+    lines = _wait_access_lines(s, n0 + 1)
+    assert lines[n0].split()[0] == str(want), lines[n0:]
+    return res["r"]
+
+
 @pytest.mark.parametrize("verdict", list(EARLY))
 @pytest.mark.parametrize("proto", ["h1", "h1ka", "h2tls"])
 def test_hold_stop_with_cache_write_in_flight(cached, tmp_path, proto,
@@ -1349,34 +1474,28 @@ def test_hold_stop_with_cache_write_in_flight(cached, tmp_path, proto,
     flight when an early verdict lands and the module stops the
     upstream for its own answer.  The thread task belongs to the
     request: the request must outlive it and still end once it
-    completes (h1 close: the connection closes; h1ka: the keep-alive
-    connection serves the pipelined probe; h2: the stream ends).  Not
-    stored"""
+    completes (see _get_parked).  Not stored"""
     if not _has_threads():
         pytest.skip("nginx built without threads")
     body = _body_of(SIZES["1m"])
     gate = threading.Event()
+    env, wg = _write_gate_env(tmp_path)
     be, s = cached("h1" if proto == "h1ka" else proto,
                    {f"/h/{verdict}": _gated(body, gate),
                     f"/o/{verdict}": _reply(body)},
-                   srv_more="aio threads; aio_write on; ",
-                   nginx_env=_slow_write_env(tmp_path))
+                   srv_more="aio threads; aio_write on; ", nginx_env=env)
     want, out = EARLY[verdict]
     path = f"/h/{verdict}?k={verdict}"
     try:
-        if proto == "h1ka":
-            st, hd, got, probe, el = _h1_keepalive_get(s.listen_port, path,
-                                                       gate.set)
-            assert probe == 204, probe
-        else:
-            st, hd, got, tail, el = _get(s, proto, path, gate.set)
-            assert tail == b""
+        st, hd, got, el = _get_parked(s, be, wg, proto, path, want,
+                                      answered=verdict != "early")
         assert st == want, (st, hd)
         assert b"0123456789" not in got
         if out is not None:
             assert got == out, got[:200]
-        assert el < 5, el
+        assert el < 8, el
     finally:
+        wg.release()
         gate.set()
     _wait_done(be, path, 2, must=False)
 
@@ -1409,23 +1528,19 @@ def test_fail_close_abort_with_store_write_in_flight(cached, tmp_path,
     gate = threading.Event()
     store = tmp_path / "store"
     store.mkdir()
+    env, wg = _write_gate_env(tmp_path)
     be, s = cached("h1" if proto == "h1ka" else proto,
                    {"/hst/f": _gated(body, gate)},
                    srv_more="aio threads; aio_write on; "
                             + STORE_FAIL.replace("{root}", str(store)),
-                   nginx_env=_slow_write_env(tmp_path))
+                   nginx_env=env)
     try:
-        if proto == "h1ka":
-            st, hd, got, probe, el = _h1_keepalive_get(
-                s.listen_port, "/hst/f", gate.set)
-            assert probe == 204, probe
-        else:
-            st, hd, got, tail, el = _get(s, proto, "/hst/f", gate.set)
-            assert tail == b""
+        st, hd, got, el = _get_parked(s, be, wg, proto, "/hst/f", 503)
         assert st == 503, (st, hd)
         assert b"0123456789" not in got
-        assert el < 5, el
+        assert el < 8, el
     finally:
+        wg.release()
         gate.set()
     assert not list(store.rglob("f")), list(store.rglob("*"))
     _no_alerts(s)
