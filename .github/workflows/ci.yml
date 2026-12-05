@@ -90,7 +90,7 @@ jobs:
                       --with-http_auth_request_module \
                       --prefix=$PWD/../install
           make -j"$(nproc)" && make install
-      - run: pip install pytest brotli zstandard
+      - run: pip install pytest brotli zstandard h2
       - env:
           XNGIN_NGINX_BIN: ${{ github.workspace }}/install/sbin/${{ matrix.bin }}
           XNGIN_MODULE_SO: ${{ github.workspace }}/${{ matrix.src }}/objs/ngx_http_xngin_module.so
