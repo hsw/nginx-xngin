@@ -8,6 +8,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import threading
 import time
 
@@ -141,12 +142,13 @@ def _pm_routes(codecs):
     return r
 
 
-def _start(stack, tmp_path, binary, be, flag, text, extra=()):
+def _start(stack, tmp_path, binary, be, flag, text, extra=(), wrap=()):
+    """`wrap`: argv in front of the agent's (a launcher that execs it)"""
     lst = tmp_path / "list.txt"
     lst.write_text(text)
     ev = tmp_path / "events.jsonl"
     s = stack(agents_rules=[ALLOW],
-              go_agent=[binary, "--listen", "{listen}", flag, str(lst),
+              go_agent=[*wrap, binary, "--listen", "{listen}", flag, str(lst),
                         "--events", str(ev), "--stats-interval", "1",
                         *extra],
               loc_blocks=(f"location /w/ {{ {LOC}\n    "
@@ -381,6 +383,64 @@ def test_startup_errors(tmp_path, leak_watch_bin):
         r = _run(tmp_path, leak_watch_bin, *args)
         assert r.returncode == 1, (args, r.returncode, r.stderr)
         assert str(nodir) in r.stderr, (args, r.stderr)
+    # stderr a pipe nobody reads: the message is lost, the exit status
+    # is not (a panicking eprintln! exits 101)
+    rd, wr = os.pipe()
+    os.close(rd)
+    try:
+        for args, code in [(("--max-decoded", "0"), 2),
+                           (("--events", str(nodir / "ev.jsonl")), 1)]:
+            r = subprocess.run([leak_watch_bin, "--listen",
+                                f"unix:{tmp_path}/lw.sock",
+                                "--pm-file", str(pm), *args],
+                               stdout=subprocess.DEVNULL, stderr=wr,
+                               timeout=10)
+            assert r.returncode == code, (args, r.returncode)
+    finally:
+        os.close(wr)
+
+
+# Run argv[2:] with stderr on a pipe nobody reads and files capped at
+# argv[1] bytes (a write past the cap fails with EFBIG: SIGXFSZ is
+# ignored, and stays ignored across exec).
+_BROKEN_STDERR = (
+    "import os, resource, signal, sys\n"
+    "r, w = os.pipe()\n"
+    "os.close(r)\n"
+    "os.dup2(w, 2)\n"
+    "signal.signal(signal.SIGXFSZ, signal.SIG_IGN)\n"
+    "n = int(sys.argv[1])\n"
+    "resource.setrlimit(resource.RLIMIT_FSIZE, (n, n))\n"
+    "os.execv(sys.argv[2], sys.argv[2:])\n")
+
+
+def test_event_write_fails_with_stderr_broken(stack, tmp_path,
+                                              leak_watch_bin):
+    """an event write fails while stderr is a closed pipe: the failure
+    cannot be reported, but the writer lives on, and once the events
+    file takes writes again the next hit's event lands there"""
+    cap = 4096
+    routes = {u: _route("text/html", _page(b"SQL syntax error"))
+              for u in ("/a", "/b")}
+    be = Backend(routes)
+    try:
+        ev = tmp_path / "events.jsonl"
+        ev.write_bytes(b"\n" * cap)        # full: the next write fails
+        s, _ = _start(stack, tmp_path, leak_watch_bin, be, "--pm-file", PM,
+                      wrap=(sys.executable, "-I", "-c", _BROKEN_STDERR,
+                            str(cap)))
+        st, _, _, _ = raw_get(s.listen_port, "/w/a", headers=HOST)
+        assert st == 200
+        time.sleep(1.0)                    # the writer tries and fails
+        assert ev.stat().st_size == cap
+        os.truncate(ev, 0)
+        st, _, _, _ = raw_get(s.listen_port, "/w/b", headers=HOST)
+        assert st == 200
+        uris = {e["uri"] for e in _events(ev, 2)}
+        assert "/w/b" in uris, (uris, ev.read_bytes()[:200])
+        assert s.agents[0].proc.poll() is None
+    finally:
+        be.close()
 
 
 def test_stats_line(stack, tmp_path, leak_watch_bin):
@@ -400,6 +460,29 @@ def test_stats_line(stack, tmp_path, leak_watch_bin):
                   "taps_skipped", "write_errors"):
             assert st[k] == 0, st
         assert st["no_encoding"] == 1, st
+    finally:
+        be.close()
+
+
+def test_empty_bodies_counted(stack, tmp_path, leak_watch_bin):
+    """an empty body is counted, its coding too, whether the engine
+    sends it as a NOTIFY alone (Content-Length: 0) or with an empty
+    LAST (chunked)"""
+    routes = {}
+    for mode in ("cl", "chunked"):
+        routes[f"/{mode}"] = dict(_route("text/html", b""), mode=mode)
+        routes[f"/{mode}-x"] = dict(_route("text/html", b"", "compress"),
+                                    mode=mode)
+    be = Backend(routes)
+    try:
+        s, ev = _start(stack, tmp_path, leak_watch_bin, be, "--pm-file", PM)
+        for u in routes:
+            st, _, body, _ = raw_get(s.listen_port, "/w" + u, headers=HOST)
+            assert st == 200 and body == b"", (u, st, body)
+        assert _settled(s, ev, 4, 0) == []
+        st = _stats(s)
+        assert (st["unsupported"], st["no_encoding"], st["truncated"]) \
+            == (2, 2, 0), st
     finally:
         be.close()
 

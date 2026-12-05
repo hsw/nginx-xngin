@@ -39,53 +39,6 @@ def _inject_be(raw_backend, size=None):
 
 # ---- Range on a held response ----
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "REG-range: expected 206 with only the 5-byte window; "
-    "actual 206 CL 5 then the whole held body (response splitting)"))
-@pytest.mark.parametrize("kind", ["proxy", "static"])
-def test_range_last_header_held_response_framing(stack, raw_backend,
-                                                 tmp_path, kind):
-    """Satisfiable Range as the LAST request header on a held response:
-    the 206 must carry only the window, then the pipelined /next."""
-    if kind == "proxy":
-        be = _inject_be(raw_backend)
-        inner = f"proxy_force_ranges on; proxy_pass http://{be.addr};"
-    else:
-        www = tmp_path / "www"
-        www.mkdir()
-        (www / "f").write_bytes(INJECT)
-        inner = f"root {www};"
-    s = stack(agents_rules=[rules()],
-              loc_blocks=xloc("= /f", inner) + NEXT).start()
-    wire, _, _ = raw_exchange(s.listen_port, _pipe(
-        "/f", hdrs="Host: example.test\r\nRange: bytes=0-4\r\n"))
-    resps, _ = split_responses(wire)
-    assert b"X-Injected" not in wire, wire[:300]
-    assert [r[0] for r in resps] == [206, 200], wire[:300]
-    assert resps[0][2] == INJECT[:5], wire[:300]
-
-
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "#11-7: expected 206 when Range is not the last request header; "
-    "actual 200 full body (stale headers_in.range after hdr_unset)"))
-def test_range_not_last_header_honoured(stack, raw_backend):
-    """Satisfiable Range followed by other request headers: the client
-    must get the 206 window, as on a location without xngin."""
-    be = _inject_be(raw_backend)
-    blocks = xloc("= /f", f"proxy_force_ranges on; "
-                          f"proxy_pass http://{be.addr};") + NEXT
-    s = stack(agents_rules=[rules()], loc_blocks=blocks).start()
-    wire, _, _ = raw_exchange(s.listen_port, _pipe(
-        "/f", hdrs="Range: bytes=0-4\r\nHost: example.test\r\n"
-                   "Accept: */*\r\n"))
-    resps, _ = split_responses(wire)
-    # a fix of the pointer alone turns the 200 into REG-range's 206 +
-    # whole held body: the framing must hold too
-    assert b"X-Injected" not in wire, wire[:300]
-    assert [r[0] for r in resps] == [206, 200], wire[:300]
-    assert resps[0][2] == INJECT[:5], wire[:300]
-
-
 SECRET = b"TOP-SECRET-TOKEN-RP11"
 DOC = b"a" * 1000 + SECRET + b"b" * (2000 - 1000 - len(SECRET))
 

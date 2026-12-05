@@ -38,8 +38,8 @@ use crate::phrases::{Matcher, Scan};
 /// A snapshot of the counters (see the README's Stats).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Counters {
-    /// taps that got a sink and ended: last frame, hit, cap, decode end
-    /// or unsupported coding (not an aborted tap)
+    /// taps that ended: last frame, hit, cap, decode end or unsupported
+    /// coding, and taps without a body (not an aborted tap)
     pub responses: u64,
     /// of those, bodies not scanned whole: the engine cut the tap, or
     /// decoded output went past --max-decoded
@@ -48,8 +48,7 @@ pub struct Counters {
     pub decode_partial: u64,
     /// coded bodies corrupt before any output (not a cut tap)
     pub decode_error: u64,
-    /// responses with body bytes and a list of codings or an unknown
-    /// one, not scanned
+    /// responses with a list of codings or an unknown one, not scanned
     pub unsupported: u64,
     /// taps without Content-Encoding, counted when the tap starts
     pub no_encoding: u64,
@@ -151,6 +150,31 @@ impl Watch {
 
     pub fn counters(&self) -> Counters {
         self.0.c.snapshot()
+    }
+}
+
+impl Inner {
+    /// Count a tap that ended with its NOTIFY (no BODY frames): the
+    /// coding as [`AgentHandler::body_sink`] classifies it, then as an
+    /// empty body.
+    fn header_only(&self, req: &Request) {
+        let c = &self.c;
+        // a repeated header is one list, as in `body_sink`
+        let encoding = req
+            .headers
+            .get("content-encoding")
+            .map(|v| v.join(","))
+            .unwrap_or_default();
+        if encoding.is_empty() {
+            inc(&c.no_encoding);
+        }
+        if decoder(&encoding, self.max_decoded).is_none() {
+            inc(&c.unsupported);
+        } else if req.body_truncated {
+            inc(&c.truncated);
+        }
+        // last: see `inc_responses`
+        inc_responses(c);
     }
 }
 
@@ -359,14 +383,19 @@ impl Sink {
         self.feed(&[&held, data], false)
     }
 
+    /// A tap with an unsupported coding ends unscanned.
+    fn unsupported(&self) {
+        let c = &self.w.c;
+        inc(&c.unsupported);
+        // last, as in `end`
+        inc_responses(c);
+    }
+
     /// Decode and scan raw pieces, in order. `engine_cut`: as in
     /// [`Sink::end`], for a tap that ends here.
     fn feed(&mut self, pieces: &[&[u8]], engine_cut: bool) -> Flow {
         let Some(dec) = &mut self.dec else {
-            let c = &self.w.c;
-            inc(&c.unsupported);
-            // last, as in `end`
-            inc_responses(c);
+            self.unsupported();
             return Flow::Stop;
         };
         let p = {
@@ -400,6 +429,12 @@ impl BodySink for Sink {
     }
 
     fn finish(mut self: Box<Self>, truncated: bool) {
+        // an unsupported coding, empty: a body byte would have stopped
+        // the tap in `feed`, which has no `finish`
+        if self.dec.is_none() {
+            self.unsupported();
+            return;
+        }
         if !self.got_body {
             // empty body: nothing to decode
             self.end(truncated, Outcome::Ok);
@@ -412,7 +447,6 @@ impl BodySink for Sink {
                 return;
             }
         }
-        // an unsupported coding stopped at its first byte
         let Some(dec) = &mut self.dec else { return };
         let o = dec.finish(&mut taker(&mut self.cur, &self.w));
         self.end(truncated, o);
@@ -452,8 +486,13 @@ impl AgentHandler for Watch {
     }
 
     /// Everything without a sink: a held response, a tap without a
-    /// body, a request. Nothing to scan.
-    async fn handle(&self, _req: &Request) -> Verdict {
+    /// body, a request. Nothing to scan; a tap without a body (the
+    /// engine sends a `Content-Length: 0` one as a NOTIFY without
+    /// `HAS_BODY`) is counted as an empty body is in [`Sink::finish`].
+    async fn handle(&self, req: &Request) -> Verdict {
+        if req.msg == "http-response" && req.async_mode {
+            self.0.header_only(req);
+        }
         Verdict::allow()
     }
 }
