@@ -242,6 +242,9 @@ def build_verdict(v):
     if "vars" in v:
         payload += xnap.enc_kv("vars",
                                [(k, vv) for k, vv in v["vars"].items()])
+    for name, tag, hexval in v.get("raw_kv", []):
+        # a field with an arbitrary type tag and value bytes
+        payload += xnap.enc_kv(name, xnap.Raw(tag, bytes.fromhex(hexval)))
     if "cache_ttl" in v:
         payload += xnap.enc_kv("cache-ttl", xnap.Raw(
             xnap.VT_UINT32, xnap.enc_varint(v["cache_ttl"])))
