@@ -532,6 +532,14 @@
   that runs out of memory leaves the body and its `Content-Length` /
   `Transfer-Encoding` headers as they were, instead of sending the new
   body under the old framing
+- Rust SDK: `Server::listen("unix:/path")` deleted whatever was at the
+  path before binding: a regular file, a symlink, or the socket of an
+  agent still running there, which then lost its address. It now
+  removes only a stale socket, one that refuses a connect. A live
+  socket gets an `AddrInUse` error, anything else an `AlreadyExists`
+  error, both naming the path. Two agents starting at once on one
+  stale path can still race, so run one per path; on macOS and
+  FreeBSD a live socket with a full accept backlog can look stale
 - A request NOTIFY over the negotiated max frame size was encoded
   three times (twice in full, then slim) and left up to ~140 KiB per
   request in the request pool for the whole upstream wait. The slim
