@@ -3,8 +3,9 @@
 ## Setup
 
 You need: an nginx source tarball, clang/gcc, Go 1.22+, the Rust
-toolchain, and Python 3 + pytest. `AGENTS.md` has the authoritative
-build/test commands — read it first.
+toolchain, and Python 3 + pytest. The commands below build and test
+everything; `.github/workflows/ci.yml` has the exact configure flags
+and steps CI runs.
 
 ```sh
 # build the module against nginx source
@@ -42,7 +43,10 @@ python3 -m pytest test/cases -q -m serial
   port picks. A slice must hold at least 200 ports. Two parallel runs
   on one host need disjoint ranges, e.g. `XNGIN_PORT_RANGE=10000-21383`
   for one and `21384-32767` for the other.
-- A run without `-n` picks ports with `bind(0)` as before.
+- A run without `-n` picks ports with `bind(0)` as before. So do a
+  worker xdist starts in place of a crashed one, and every worker when
+  the kernel's ephemeral ports start too low to leave the default
+  range 200 ports per worker (with a warning).
 - With a `--coverage` build set `XNGIN_COVERAGE=1`: each test then
   waits for nginx to exit, so gcov has written its counters.
 
@@ -52,9 +56,9 @@ python3 -m pytest test/cases -q -m serial
   rewrites its stats file every 50 ms or so; poll it instead:
   - `agent.fresh_stats()` after a synchronous response: a snapshot
     taken after the call, so it holds that request's NOTIFY/BODY;
-  - `wait_stats(agent, pred)` (`test/harness/resp_tap_util.py`) or
-    `wait_stat(agent, key, pred)` (`test/cases/resp_path_util.py`)
-    for async events such as tap streams;
+  - `wait_stats(agent, pred)` or `wait_stat(agent, key, pred)`
+    (`test/harness/resp_tap_util.py`) for async events such as tap
+    streams;
   - `stack.wait_log(text)` for access log lines: nginx writes them
     after the response, so the client can finish first;
   - `stacklib.poll(fetch, pred, timeout)` for anything else.
