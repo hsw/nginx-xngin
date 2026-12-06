@@ -41,7 +41,6 @@ a response was stored (HIT) or not (MISS).
 import functools
 import hashlib
 import os
-import re
 import socket
 import ssl
 import subprocess
@@ -52,7 +51,9 @@ import time
 import pytest
 
 import stacklib
-from resp_tap_util import Backend, group_stat, raw_get, wait_stats
+from resp_tap_util import (READ_SLACK, Backend, debug_reads, group_stat,
+                           nginx_built_with, raw_get, wait_stats,
+                           worker_rchar)
 
 SIZES = {"4k": 4096, "64k": 65536, "1m": 1048576}
 
@@ -778,79 +779,6 @@ def test_tap_uncached_sendfile_full_copy(cached, proto):
     _no_alerts(s)
 
 
-@functools.lru_cache(maxsize=None)
-def _has_debug():
-    """this nginx was built --with-debug (debug log lines)"""
-    out = subprocess.run([stacklib.NGINX_BIN, "-V"], capture_output=True,
-                         text=True, timeout=30)
-    return "--with-debug" in out.stderr
-
-
-# what a tapped request may read beyond the untapped one: the agent's
-# replies on its conn, and run-to-run noise; below the smallest cap
-READ_SLACK = 16384
-
-
-def _worker_rchar(s):
-    """bytes the nginx worker has read so far: /proc/<pid>/io rchar,
-    which read(), pread() and sendfile() add to (native file AIO does
-    not).  The test is skipped without a readable procfs"""
-    if not os.path.exists("/proc/self/io"):
-        pytest.skip("no /proc/<pid>/io")
-
-    def worker(p):
-        try:
-            with open(f"/proc/{p}/cmdline", "rb") as f:
-                return b"worker process" in f.read()
-        except OSError:
-            return False
-
-    # the master's other children are the cache manager and loader
-    pids = [p for p in s.worker_pids() if worker(p)]
-    if len(pids) != 1:
-        pytest.skip(f"no single readable worker: {pids}")
-    try:
-        with open(f"/proc/{pids[0]}/io") as f:
-            for ln in f:
-                k, v = ln.split(":")
-                if k == "rchar":
-                    return int(v)
-    except (OSError, ValueError):
-        pass
-    pytest.skip("/proc/<pid>/io not readable")
-
-
-_READ_RE = re.compile(r" (thread )?read: (\d+), (\w+), (\d+), (\d+)$")
-_AIO_RE = re.compile(r" aio complete:\d @(\d+):(\d+) ")
-
-
-def _debug_reads(path, start):
-    """bytes nginx read from files into memory, from the debug log past
-    offset `start`: ngx_read_file, thread and native AIO reads.  The
-    last two log the same read when they start it and when they collect
-    it, so such a read counts once"""
-    seen, total = set(), 0
-    with open(path, "rb") as f:
-        f.seek(start)
-        for n, ln in enumerate(f.read().decode(errors="replace")
-                               .splitlines()):
-            m = _READ_RE.search(ln)
-            if m:
-                thread, fd, buf, size, off = m.groups()
-                # every sync read counts
-                key = ("t", fd, buf, off) if thread else n
-            else:
-                m = _AIO_RE.search(ln)
-                if not m:
-                    continue
-                off, size = m.groups()
-                key = ("a", off)
-            if key not in seen:
-                seen.add(key)
-                total += int(size)
-    return total
-
-
 def _h1_get_slow(port, path, slow, tls=False, timeout=10):
     """an HTTP/1.1 GET whose client reads the first `slow` bytes in
     small, paced reads with a small receive buffer, so nginx's writes
@@ -887,14 +815,6 @@ def _h1_get_slow(port, path, slow, tls=False, timeout=10):
     return int(lines[0].split()[1]), hdrs, rest
 
 
-@functools.lru_cache(maxsize=None)
-def _has_file_aio():
-    """this nginx was built --with-file-aio (aio on)"""
-    out = subprocess.run([stacklib.NGINX_BIN, "-V"], capture_output=True,
-                         text=True, timeout=30)
-    return "--with-file-aio" in out.stderr
-
-
 @pytest.mark.parametrize("aio", ["off", "threads", "threads_write", "on"])
 @pytest.mark.parametrize("phase", ["miss", "hit", "miss1m", "hit1m",
                                    "spill"])
@@ -913,12 +833,12 @@ def test_tap_reads_no_file(cached, tmp_path, proto, phase, aio):
     through a 512 KiB socket buffer and then drain at once.
     threads_write: the cache temp file is written in threads too
     (aio_write on)"""
-    if aio.startswith("threads") and not _has_threads():
+    if aio.startswith("threads") and not nginx_built_with("--with-threads"):
         pytest.skip("nginx built without threads")
-    if aio == "on" and not _has_file_aio():
+    if aio == "on" and not nginx_built_with("--with-file-aio"):
         pytest.skip("nginx built without file AIO")
     debug = aio == "on" or phase == "spill"
-    if debug and not _has_debug():
+    if debug and not nginx_built_with("--with-debug"):
         pytest.skip("nginx built without debug log")
     hit = phase.startswith("hit")
     cap = CAP if phase in ("miss", "hit") else 1 << 20
@@ -976,7 +896,7 @@ def test_tap_reads_no_file(cached, tmp_path, proto, phase, aio):
         if debug:
             r0 = dbg.stat().st_size
         else:
-            r0 = _worker_rchar(s)
+            r0 = worker_rchar(s)
         st, hd, got = fetch(f"{path}{'&' if '?' in path else '?'}m={tag}")
         assert st == 200 and hd.get("x-cache") == xcache, (st, hd)
         if port is not None and wire.endswith("ktls") and got != body:
@@ -989,10 +909,10 @@ def test_tap_reads_no_file(cached, tmp_path, proto, phase, aio):
             assert got == body
         if debug:
             # reads into memory only: sendfile bytes are not in them
-            return _debug_reads(dbg, r0)
+            return debug_reads(dbg, r0)
         # less what this response sent, so a short response neither
         # hides reads nor counts as them
-        return _worker_rchar(s) - r0 - sent_bytes(tag)
+        return worker_rchar(s) - r0 - sent_bytes(tag)
 
     if phase == "spill":
         base = reads("/ou/r", None, "base")
@@ -1102,7 +1022,7 @@ def test_tap_cache_hit_client_gone_after_last(cached, tmp_path):
     ABORT and no other frame follows the LAST, tap_trunc counts once,
     and the stream slot is free for the next tap (keepalive 1,
     max_streams 2: one conn)"""
-    if not _has_threads():
+    if not nginx_built_with("--with-threads"):
         pytest.skip("nginx built without threads")
     body = _body_of(SIZES["1m"])
     sent = tmp_path / "sent.log"
@@ -1414,14 +1334,6 @@ def _gated(body, gate, mode="cl"):
     return _reply(body, mode=mode, gate=(4096, gate))
 
 
-@functools.lru_cache(maxsize=None)
-def _has_threads():
-    """this nginx was built --with-threads (aio threads)"""
-    out = subprocess.run([stacklib.NGINX_BIN, "-V"], capture_output=True,
-                         text=True, timeout=30)
-    return "--with-threads" in out.stderr
-
-
 @pytest.mark.parametrize("aio", ["off", "threads"])
 @pytest.mark.parametrize("proto", PROTOS)
 def test_hold_allowed_miss_stored(cached, proto, aio):
@@ -1429,7 +1341,7 @@ def test_hold_allowed_miss_stored(cached, proto, aio):
     copy_filter reads the cache temp file in a thread: body bufs reach
     the hold after the upstream has finished, which is no failure; the
     agent inspected the whole body either way"""
-    if aio == "threads" and not _has_threads():
+    if aio == "threads" and not nginx_built_with("--with-threads"):
         pytest.skip("nginx built without threads")
     body = _body_of(SIZES["64k" if aio == "off" else "1m"])
     be, s = cached(proto, _routes("a", _reply(body), "/h/"),
