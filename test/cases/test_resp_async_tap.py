@@ -595,14 +595,16 @@ def test_tap_prefix_truncated_cl_chunked_close(stack):
         be.close()
 
 
-@pytest.mark.parametrize("mode", ["sendfile_off", "sendfile_on",
-                                  "no_temp_file", "no_temp_file_timeout"])
+@pytest.mark.parametrize("mode", ["sendfile_off", "sendfile_off_timeout",
+                                  "sendfile_on", "no_temp_file",
+                                  "no_temp_file_timeout"])
 def test_tap_body_over_proxy_buffers_temp_file(stack, mode):
     """upstream faster than the client: the proxied body spills to a
-    temp file.  sendfile off: nginx reads it back into memory and the tap
-    copies the whole prefix; sendfile on: the copy ends at the first
-    file-backed buf (LAST|TRUNCATED, counted in tap_trunc), the tap never
-    reads the file.  proxy_max_temp_file_size 0: nothing spills, nginx
+    temp file.  sendfile off: nginx reads it back into memory, at the
+    client's pace, and the tap copies the whole prefix unless the client
+    holds it past xngin_tap_timeout; sendfile on: the copy ends at the
+    first file-backed buf (LAST|TRUNCATED, counted in tap_trunc), the
+    tap never reads the file.  proxy_max_temp_file_size 0: nothing spills, nginx
     reads the upstream at the client's pace and the tap copies it all,
     unless the client holds it past xngin_tap_timeout, which ends it
     LAST|TRUNCATED.  The client gets the same bytes in each case"""
@@ -610,7 +612,7 @@ def test_tap_body_over_proxy_buffers_temp_file(stack, mode):
     no_temp = mode.startswith("no_temp_file")
     temp = "0" if no_temp else "10m"
     tmo = " xngin_tap_timeout 300ms;" if mode.endswith("_timeout") else ""
-    sendfile = "off" if mode == "sendfile_off" else "on"
+    sendfile = "off" if mode.startswith("sendfile_off") else "on"
     be, s = _tap(stack, {"/t/tf": {"headers": {"Content-Type": "text/html"},
                                    "body": src}},
                  extra="proxy_buffers 4 4k; proxy_buffer_size 4k; "

@@ -295,37 +295,43 @@ TLS, or kTLS) and no body-rewriting filter handles the response:
 | subrequests (SSI includes, `mirror`, background cache update) and responses assembled by `slice` | not tapped | no stream, no counter (`slice`: a warning once per worker) |
 
 With `sendfile off`, under TLS without kTLS, or with a body-rewriting
-filter, nginx reads file bodies into memory and every row but the last
-is tapped in full up to the cap.
+filter, nginx reads file bodies into memory as the client takes them,
+and every row but the last is tapped like the first.
 
 To inspect every response body:
 
 - `xngin_response on` (hold) on the locations that need it. It holds
-  and inspects every response it can hold, cache hits included (see
-  *Uninspectable response shapes* for the exceptions), at the cost of
-  holding the response until the verdict.
+  and inspects every response it can hold, cache hits included, at the
+  cost of holding the response until the verdict. A body over
+  `xngin_res_body_max` follows `xngin_res_oversize` (the default `pass`
+  releases it uninspected); *Uninspectable response shapes* lists the
+  other exceptions.
 - A proxied location without `proxy_cache` under async: `proxy_buffering
-  off` keeps the body in memory, and it is tapped in full up to the
-  cap. It rules out `proxy_cache` and response buffering: nginx reads
-  the upstream at the client's pace.
+  off` keeps the body in memory, and it is tapped up to the cap. It
+  rules out `proxy_cache` and response buffering: nginx reads the
+  upstream at the client's pace.
 - `proxy_max_temp_file_size 0` stops the spill: nginx reads the
-  upstream at the client's pace, and the tap sees the whole body up to
-  the cap. A client that reads slowly enough keeps the tap open past
-  `xngin_tap_timeout`, which ends it `LAST|TRUNCATED`. It does not help
-  a cacheable miss, which nginx writes to the cache temp file whatever
-  the limit.
-- `sendfile off` has nginx read file bodies into memory, at the
-  client's pace, for every response of the location, cache misses and
-  hits included; the client is then sent the body from memory, not
-  with `sendfile`.
+  upstream at the client's pace, and the tap sees the body up to the
+  cap. It does not help a cacheable miss, which nginx writes to the
+  cache temp file whatever the limit.
+- `sendfile off` has nginx read file bodies into memory for every
+  response of the location, cache misses and hits included; the client
+  is then sent the body from memory, not with `sendfile`.
 - A cacheable miss under async on a `sendfile` connection: apart from
   hold mode and `sendfile off`, only a response nginx does not store is
   tapped. `proxy_no_cache` with a condition that matches the requests
-  that must be inspected keeps those responses out of the cache, in
-  memory and tapped; pair it with `proxy_cache_bypass` on the same
-  condition so they are not served from the cache either.
-  `proxy_cache_bypass` alone does not help: nginx stores the refetched
-  response and sends it from the cache temp file.
+  that must be inspected keeps those responses out of the cache, so
+  they are tapped like an uncached response (which can still spill, see
+  above); pair it with `proxy_cache_bypass` on the same condition so
+  they are not served from the cache either. `proxy_cache_bypass` alone
+  does not help: nginx stores the refetched response and sends it from
+  the cache temp file.
+
+Under async, all of these but hold have the tap follow the client: with
+`proxy_buffering off`, `proxy_max_temp_file_size 0`, `sendfile off` or
+TLS without kTLS a client that reads slowly enough keeps the tap open
+past `xngin_tap_timeout`, which ends it `LAST|TRUNCATED` (`tap_trunc`).
+Hold reads the whole body before the client gets any of it.
 
 **Responses and `proxy_cache`** (`fastcgi_cache`, `uwsgi_cache` and
 `scgi_cache` alike).
