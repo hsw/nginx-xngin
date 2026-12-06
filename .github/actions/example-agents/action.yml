@@ -1,0 +1,38 @@
+# The example agents the suites run (Rust leak_watch and mini_waf, Go
+# ja4-fp), built before the tests: their fixtures then find them up to
+# date, and a build failure fails this step instead of a test or a
+# skip. A cold release build of the Rust agents with their dependencies
+# takes about a minute, so the cargo registry and target dir are
+# cached, keyed on the toolchain and the dependency set. Agent sources
+# are not in the key: checkout gives them new mtimes, so cargo
+# recompiles the agents' own crate on every run anyway (a few seconds).
+# Go's build and module caches come from setup-go (keyed on go.sum).
+name: example agents
+description: Build the example agents, with the Rust build cached
+inputs:
+  rust-cachekey:
+    description: the cachekey output of dtolnay/rust-toolchain
+    required: true
+runs:
+  using: composite
+  steps:
+    - id: rust-cache
+      uses: actions/cache/restore@v6
+      with:
+        path: |
+          ~/.cargo/registry
+          agents/rust/target
+        key: rust-agents-${{ runner.os }}-${{ runner.arch }}-${{ inputs.rust-cachekey }}-${{ hashFiles('agents/rust/Cargo.lock', 'agents/rust/Cargo.toml') }}
+    - name: build the example agents
+      shell: bash
+      run: |
+        (cd agents/rust && cargo build --release --example leak_watch --example mini_waf)
+        (cd agents/go && go build -o /dev/null ./cmd/ja4-fp)
+    # only after a good build
+    - if: steps.rust-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v6
+      with:
+        path: |
+          ~/.cargo/registry
+          agents/rust/target
+        key: ${{ steps.rust-cache.outputs.cache-primary-key }}
