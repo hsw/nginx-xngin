@@ -13,7 +13,11 @@ xngin_tls_deny entry is the oracle's JA4 for it: the module computes
 JA4 inside the ClientHello callback and answers a match with the fatal
 alert illegal_parameter (47). The same bytes sent to a server without
 that entry must not get 47, so the alert is the module's deny and not
-OpenSSL rejecting the hello.
+the TLS library rejecting the hello; another case's hello sent to the
+same server must not get it either, so the deny matches the value and
+not any hello. A hello the TLS library itself refuses before the
+callback never reaches the module: there both servers must get the
+library's decode_error instead.
 """
 
 import socket
@@ -60,6 +64,9 @@ SIGS = (0x000d, _sigs(0x0403, 0x0804, 0x0401))
 PSK_MODES = (0x002d, bytes([1, 1]))
 KEY_SHARE = (0x0033, u16s(0))          # an empty client_shares list
 TLS13 = [0x1301, 0x1302, 0xc02f]
+# ECH outer: type, HKDF-SHA256 / AES-128-GCM, config id, enc, payload
+ECH_OUTER = (b"\0" + u16s(1, 1) + b"\x2a" + u16s(32) + b"\x11" * 32
+             + u16s(16) + b"\x22" * 16)
 
 
 def _v13(*exts, ciphers=TLS13):
@@ -77,10 +84,12 @@ CRAFTED = {
                 (0x000d, _sigs(0x4a4a, 0x0403, 0x0804)),
                 KEY_SHARE, PSK_MODES, (0x0010, _alpn(b"h2")),
                 (0x5a5a, b"\0")], 0x0303),
-    # extensions OpenSSL does not know (ALPS, ECH), one type repeated
-    "unknown_repeated": _v13((0x44cd, u16s(3) + b"\x02h2"),
-                             (0xfe0d, b"\0" * 8), (0x0f0f, b""),
-                             (0x0f0f, b"\x01")) + (0x0303,),
+    # extensions the server does not act on: ALPS, an outer ECH
+    # (well-formed: AWS-LC parses it even without ECH keys), unassigned
+    "unknown": _v13((0x44cd, u16s(3) + b"\x02h2"), (0xfe0d, ECH_OUTER),
+                    (0x0f0f, b"")) + (0x0303,),
+    # one extension type twice
+    "repeated": _v13((0x0f0f, b""), (0x0f0f, b"\x01")) + (0x0303,),
     # ALPN: the first value only; GREASE or non-alnum chars hex-encode
     "alpn_grease": _v13((0x0010, _alpn(b"\x1a\x1a", b"h2"))) + (0x0303,),
     "alpn_last_not_alnum": _v13((0x0010, _alpn(b"x-", b"h2"))) + (0x0303,),
@@ -123,6 +132,13 @@ CRAFTED = {
 }
 
 
+# hellos the TLS library refuses with decode_error before the ClientHello
+# callback runs: AWS-LC rejects repeated extension types and an empty
+# cipher suite list while parsing the hello
+LIB_REJECTS = {"repeated", "no_ciphers"} if stacklib.IS_AWSLC else set()
+ALERT_ILLEGAL_PARAMETER, ALERT_DECODE_ERROR = 47, 50
+
+
 def _hello(name, sni):
     ciphers, exts, legacy = CRAFTED[name]
     return build_ch(ciphers, [(0x0000, _sni(sni))] + exts, legacy)
@@ -162,9 +178,13 @@ def _u16(b, i):
     return (b[i] << 8) | b[i + 1]
 
 
+def _is_alert(rec, desc):
+    # alert record, level fatal (2), description `desc`
+    return len(rec) == 7 and rec[0] == 0x15 and rec[5:7] == bytes([2, desc])
+
+
 def _is_alert_47(rec):
-    # alert record, level fatal (2), description illegal_parameter (47)
-    return len(rec) == 7 and rec[0] == 0x15 and rec[5:7] == b"\x02\x2f"
+    return _is_alert(rec, ALERT_ILLEGAL_PARAMETER)
 
 
 def _deny_servers(cases):
@@ -194,8 +214,9 @@ def _deny_servers(cases):
 def test_crafted_hello_ja4_matches_oracle(stack):
     """Each crafted hello's JA4, computed by the module at hello time,
     equals the oracle's: the server holding that value as its only deny
-    entry aborts the handshake with alert 47, the default server (a
-    deny list that does not hold it) does not."""
+    entry aborts the handshake with alert 47, while neither the default
+    server (a deny list that does not hold it) nor that same server
+    given another case's hello does."""
     want = {n: ja4.compute_ja4(_hello(n, "x.test"))[0] for n in CRAFTED}
     # without its extension block, a hello has no SNI: it is checked on
     # the default server, whose deny list holds it behind a decoy
@@ -212,6 +233,14 @@ def test_crafted_hello_ja4_matches_oracle(stack):
                       PSK_MODES, (0x0010, _alpn(b"h2"))])
     assert want["grease"] == ja4.compute_ja4(plain)[0]
 
+    # the negative control of each case: the next case, in a ring, whose
+    # JA4 differs and whose hello reaches the module
+    reach = [n for n in CRAFTED if n not in LIB_REJECTS]
+    ctrl = {}
+    for i, name in enumerate(reach):
+        ctrl[name] = next(o for o in reach[i + 1:] + reach[:i]
+                          if want[o] != want[name])
+
     s = stack(agents_rules=[ALLOW], ssl=True,
               srv_extra=("xngin_tls_inspect on; "
                          f"xngin_tls_deny {DECOY}; "
@@ -225,8 +254,17 @@ def test_crafted_hello_ja4_matches_oracle(stack):
         denied = _first_record(s.listen_port, _record(_hello(name, host)))
         other = _first_record(s.listen_port,
                               _record(_hello(name, "other.test")))
-        if not _is_alert_47(denied) or _is_alert_47(other):
-            wrong.append((name, want[name], denied.hex(), other.hex()))
+        if name in LIB_REJECTS:
+            if not (_is_alert(denied, ALERT_DECODE_ERROR)
+                    and _is_alert(other, ALERT_DECODE_ERROR)):
+                wrong.append((name, "library", denied.hex(), other.hex()))
+            continue
+        same = _first_record(s.listen_port,
+                             _record(_hello(ctrl[name], host)))
+        if (not _is_alert_47(denied) or _is_alert_47(other)
+                or _is_alert_47(same)):
+            wrong.append((name, want[name], denied.hex(), other.hex(),
+                          ctrl[name], same.hex()))
     denied = _first_record(s.listen_port, _record(noext))
     other = _first_record(s.listen_port, _record(noext_other))
     if not _is_alert_47(denied) or _is_alert_47(other):
@@ -290,16 +328,18 @@ def _fp_stack(stack, srv_extra=""):
 def test_handshake_ja4_vars_match_oracle(stack):
     """Full handshakes the stock client can make: TLS 1.2 (default and
     a single cipher) and a non-alnum first ALPN value. $xngin_ja4 and
-    $xngin_ja4one equal the NOTIFY's and the oracle's on its ch-raw."""
+    $xngin_ja4one equal the NOTIFY's and the oracle's on its ch-raw.
+    The cipher count is the oracle's: some client libraries add the
+    renegotiation SCSV (0x00ff) to a configured list."""
     s = _fp_stack(stack)
     clients = {
-        "/t12": (_client_ctx(max_tls12=True), "t12d"),
+        "/t12": (_client_ctx(max_tls12=True), "t12d", None),
         "/t12one": (_client_ctx(max_tls12=True,
                                 ciphers="ECDHE-RSA-AES128-GCM-SHA256"),
-                    "t12d01"),
-        "/alpn": (_client_ctx(alpn=["-x-", "http/1.1"]), "t13d"),
+                    "t12d", [0xc02f]),
+        "/alpn": (_client_ctx(alpn=["-x-", "http/1.1"]), "t13d", None),
     }
-    for uri, (ctx, head) in clients.items():
+    for uri, (ctx, head, suites) in clients.items():
         status, n, _, _ = _get(s, ctx, uri)
         assert status == b"HTTP/1.1 200 OK", (uri, status)
         raw = bytes.fromhex(n["ch-raw"]["bin"])
@@ -307,6 +347,9 @@ def test_handshake_ja4_vars_match_oracle(stack):
         assert _fp_line(s, uri) == ("200", o_ja4, o_one), uri
         assert (n["ja4"], n["ja4one"]) == (o_ja4, o_one), uri
         assert o_ja4.startswith(head), (uri, o_ja4)
+        if suites:
+            sent = [c for c in ja4.parse_ch(raw)["ciphers"] if c != 0x00ff]
+            assert sent == suites, (uri, [hex(c) for c in sent])
     alpn_ja4 = _fp_line(s, "/alpn")[1]
     assert alpn_ja4[8:10] == "2d", alpn_ja4       # '-' .. '-' as hex
 
@@ -364,21 +407,36 @@ def _hello_len(ctx):
     return n
 
 
+def _over_cap_ctx():
+    """a client whose ClientHello is just past the capture cap, within
+    the 64 KiB extension block cap. The hello does not grow linearly
+    with the ALPN list (the padding extension, names dropped under 7
+    bytes): measure it and adjust until it lands."""
+    target = CH_CAP + 16
+    pad = target - _hello_len(_padded_ctx(0))
+    for _ in range(10):
+        n = _hello_len(_padded_ctx(pad))
+        if CH_CAP < n <= CH_CAP + 64:
+            return _padded_ctx(pad)
+        pad += target - n
+    pytest.fail(f"setup: no padded hello just past the cap, last {n}")
+
+
+@pytest.mark.skipif(stacklib.IS_AWSLC,
+                    reason="AWS-LC refuses a ClientHello over 16 KiB unless "
+                    "the server asks for a client certificate: a hello "
+                    "over the 64 KiB capture cap never reaches the module")
 def test_hello_over_capture_cap(stack):
     """A ClientHello over the 64 KiB capture cap: no ch-raw, so no
     $xngin_ja4one, while JA4, computed in the hello callback from
     OpenSSL's accessors, equals the one of the same client with a
     small hello. The request is served and nothing is logged."""
-    # the extension block is capped at 64 KiB too: aim just past the
-    # capture cap, sized from this client's own hello
-    pad = CH_CAP + 16 - _hello_len(_padded_ctx(0))
-    if _hello_len(_padded_ctx(pad)) <= CH_CAP:
-        pytest.fail("setup: the padded hello is not over the cap")
+    big_ctx = _over_cap_ctx()
 
     s = _fp_stack(stack)
     status, small, _, _ = _get(s, _padded_ctx(1004), "/small")
     assert status == b"HTTP/1.1 200 OK", status
-    status, big, _, _ = _get(s, _padded_ctx(pad), "/big")
+    status, big, _, _ = _get(s, big_ctx, "/big")
     assert status == b"HTTP/1.1 200 OK", status
 
     raw = bytes.fromhex(small["ch-raw"]["bin"])

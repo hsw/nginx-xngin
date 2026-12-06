@@ -38,6 +38,10 @@ _v = _nginx_v()
 # nginx forks: Angie names itself in Server and -V, freenginx too
 IS_ANGIE = "Angie version" in _v
 IS_FREENGINX = "freenginx/" in _v
+# the TLS library nginx is built with: only the "built with" line, the
+# configure arguments may name an AWS-LC install path on any build
+IS_AWSLC = any(line.startswith("built with ") and "AWS-LC" in line
+               for line in _v.splitlines())
 SERVER_NAMES = ("nginx", "Angie", "freenginx")
 HAVE_H2 = "http_v2_module" in _v      # http2 on / h2c listeners
 HAVE_H3 = "http_v3_module" in _v      # listen quic / HTTP-3

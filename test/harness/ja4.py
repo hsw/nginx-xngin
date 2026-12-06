@@ -88,6 +88,7 @@ def parse_ch(raw):
 
     # exts: the data of each type's last occurrence; ext_types: every
     # occurrence in wire order (a repeated type counts each time)
+    # TLS forbids repeats and JA4 leaves them undefined: as the module does
     exts, ext_types = {}, []
     if pos < len(body):                            # ext block is optional
         elen = _u16(body, pos)
