@@ -1831,6 +1831,96 @@ def test_hold_stop_rate_limited_answer_after_write(cached, tmp_path,
     _no_alerts(s)
 
 
+@pytest.mark.parametrize("phase", ["miss", "hit"])
+@pytest.mark.parametrize("proto", ["h1", "h1ka", "h2tls"])
+def test_hold_rate_limited_answer_after_copy_read(cached, tmp_path, proto,
+                                                  phase):
+    """as test_hold_stop_rate_limited_answer_after_write, with the copy
+    filter's thread read of the held in-file body (the cache temp file
+    on a MISS, the cache file on a HIT) held at the gate when the
+    module answers: the finalize parks until the read completes, while
+    the replacement is still queued under limit_rate and its rate delay
+    runs out.  Once the read completes, the rest of the answer goes out
+    at the rate, not after send_timeout, and an HTTP/2 stream ends
+    without a reset"""
+    if not _has_threads():
+        pytest.skip("nginx built without threads")
+    body = _body_of(SIZES["1m"])
+    gate = threading.Event()
+    env, rg = _gate_env(tmp_path, "read")
+    rules = dict(RULES, res_rules=[
+        {"match": {"uri_contains": "/eslow"},
+         "verdict": {"action": "allow", "res_body": SLOW_REPL.decode()},
+         "behavior": {"early": True, "delay_ms": 500}}]
+        + RULES["res_rules"])
+    wire = "h1" if proto == "h1ka" else proto
+    # the rate only on the held location: the HIT's fill goes at once
+    be, s = cached(wire, {"/h/eslow": _gated(body, gate),
+                          "/o/eslow": _reply(body)},
+                   srv_more="aio threads; limit_rate $xlr; "
+                            "send_timeout 4s; ",
+                   main_more="map $uri $xlr { ~^/h/ 2k; default 0; }\n",
+                   nginx_env=env, rules=rules)
+    if phase == "hit":
+        rg.release()
+        _warm(s, wire, "/o/eslow", "eslow")
+        rg.rearm()
+    path = "/h/eslow?k=eslow"
+    v0 = s.agents[0].stats()["verdicts"]
+    res, done_at = {}, []
+
+    def client():
+        try:
+            if proto == "h1ka":
+                st, hd, got, probe, _ = _h1_keepalive_get(
+                    s.listen_port, path, lambda: done_at.append(time.time()))
+                assert probe == 204, probe
+            elif proto.startswith("h2"):
+                st, hd, got, _, _ = _h2_get(
+                    s.listen_port, path,
+                    in_conn=lambda: done_at.append(time.time()))
+            else:
+                st, hd, got, _, _ = _get(
+                    s, proto, path, lambda: done_at.append(time.time()))
+            res["r"] = st, hd, got
+        except BaseException as e:      # reported by the main thread
+            res["e"] = e
+
+    t = threading.Thread(target=client, daemon=True)
+    t.start()
+    try:
+        assert rg.entered(5), "no thread file op reached the gate"
+        if phase == "miss":
+            end = time.time() + 5
+            while path not in be.closed and time.time() < end:
+                time.sleep(0.02)
+            assert path in be.closed, "the upstream was not stopped"
+        else:
+            st = wait_stats(s.agents[0], lambda x: x["verdicts"] >= v0 + 2)
+            assert st["verdicts"] >= v0 + 2, st["verdicts"]
+        # see test_hold_stop_rate_limited_answer_after_write
+        time.sleep(2.5)
+        assert not done_at
+        released = time.time()
+        rg.release()
+        t.join(10)
+        assert not t.is_alive()
+        if "e" in res:
+            raise res["e"]
+        st, hd, got = res["r"]
+        assert st == 200, (st, hd)
+        assert hd.get("x-cache") == phase.upper(), hd
+        assert got == SLOW_REPL, (len(got), got[-100:])
+        assert done_at[0] - released < 3, done_at[0] - released
+    finally:
+        rg.release()
+        gate.set()
+    if phase == "hit":
+        assert path not in [h[1] for h in be.hits]
+    assert "client timed out" not in s.error_log()
+    _no_alerts(s)
+
+
 # proxy_store, with a declared length over the cap under
 # xngin_res_oversize fail: the fail-close 503 goes out at header time,
 # and the abort that stops the upstream right after finds the store
