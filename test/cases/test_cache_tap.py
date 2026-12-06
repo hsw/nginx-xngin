@@ -685,7 +685,8 @@ def test_tap_cache_miss_settings(cached, setting):
     up to the cap; it is not stored.  proxy_buffering off: the same,
     nginx does not cache an unbuffered response.  Both still look the
     key up: once another location has stored it, the HIT is sent from
-    the cache file and not tapped.
+    the cache file and not tapped; with proxy_buffering off,
+    proxy_cache_bypass skips the lookup and the body is tapped again.
     proxy_max_temp_file_size 0 still has nginx write a cacheable response
     to the cache temp file: the tap ends LAST|TRUNCATED and the response
     is stored.  sendfile off: nginx
@@ -703,14 +704,19 @@ def test_tap_cache_miss_settings(cached, setting):
         _check_tap(rs, body)
         assert _observed(s, "h1", "m", body) == "MISS"
         _hit_tapped(s, "h1", loc, "m", body, 1)
+        if setting == "unbuffered":
+            st, hd, got, tail, _ = _get(s, "h1", f"{loc}m?k=m&b=1")
+            assert st == 200 and hd.get("x-cache") == "BYPASS", (st, hd)
+            assert got == body and tail == b""
+            _check_tap(_agent_stream(s, f"{loc}m", n=3)[-1:], body)
     elif setting == "sendfile_off":
         _check_tap(rs, body)
         _hit_tapped(s, "h1", loc, "m", body, 1, memory=True)
     else:
         _check_file_tap(rs, body, "h1")
         assert _observed(s, "h1", "m", body) == "HIT"
-    assert group_stat(s)["tap_trunc"] == (1 if setting == "no_temp_file"
-                                          else 2)
+    assert group_stat(s)["tap_trunc"] == {"no_temp_file": 1,
+                                          "unbuffered": 3}.get(setting, 2)
     _no_alerts(s)
 
 
@@ -1044,43 +1050,54 @@ def test_tap_cache_hit_to_named_local_handler(cached, route):
 
 # ---- async tap: responses served from the cache file -------------------
 
-def test_tap_cache_hit_client_gone_after_last(cached):
+def test_tap_cache_hit_client_gone_after_last(cached, tmp_path):
     """a tapped HIT (h1, sendfile, aio threads) ends LAST|TRUNCATED at
     the cache file's first buf; the client then closes mid-body.  No
-    ABORT follows the LAST, tap_trunc counts once, and the conn's only
-    tap slot (max_streams 2 on a group that also inspects requests) is
-    free for the next tap"""
+    ABORT and no other frame follows the LAST, tap_trunc counts once,
+    and the stream slot is free for the next tap (keepalive 1,
+    max_streams 2: one conn)"""
     if not _has_threads():
         pytest.skip("nginx built without threads")
     body = _body_of(SIZES["1m"])
+    sent = tmp_path / "sent.log"
+    # a small send buffer keeps most of the body in nginx
+    port = stacklib.free_port()
     be, s = cached("h1", {"/o/g": {"headers": CC, "body": body}},
-                   srv_more="aio threads; ",
+                   srv_more=(f"aio threads; access_log {sent} xsent; "
+                             f"listen {port} sndbuf=32k; "),
+                   main_more="log_format xsent '$arg_m $body_bytes_sent';",
                    group_more="keepalive 1; max_streams 2;")
     _warm(s, "h1", "/o/g", "g")
-    logged = len(s.access_log().splitlines())
 
     c = socket.socket()
     c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
-    c.connect(("127.0.0.1", s.listen_port))
-    c.sendall(b"GET /t/g?k=g HTTP/1.1\r\nHost: x\r\n\r\n")
+    c.connect(("127.0.0.1", port))
+    c.sendall(b"GET /t/g?k=g&m=gone HTTP/1.1\r\nHost: x\r\n\r\n")
     try:
         assert c.recv(1000).startswith(b"HTTP/1.1 200")
-        rs = _agent_stream(s, "/t/g")
+        _agent_stream(s, "/t/g")
     finally:
         c.close()
-    # the request has ended (logged) once nginx saw the client go
+    # the request has ended, short of the body, once nginx saw the
+    # client go
     end = time.time() + 5
-    while (len(s.access_log().splitlines()) <= logged
-           and time.time() < end):
+    while True:
+        got = [ln.split()[1] for ln in (sent.read_text().splitlines()
+                                        if sent.exists() else [])
+               if ln.split()[0] == "gone"]
+        if got or time.time() > end:
+            break
         time.sleep(0.05)
-    assert len(s.access_log().splitlines()) > logged
+    assert len(got) == 1 and int(got[0]) < len(body), got
 
+    st = s.agents[0].stats()
+    rs = [r for r in st["res_streams"] if "/t/g" in (r.get("uri") or "")]
     assert len(rs) == 1, rs
     r = rs[0]
     assert r["last"] and r["lasts"] == 1 and r["trunc"], r
     assert r["len"] == 0 and not r["aborted"], r
-    st = s.agents[0].stats()
     assert st["aborts"] == 0 and st["orphan_aborts"] == 0, st
+    assert st["orphan_bodies"] == 0, st
     assert group_stat(s)["tap_trunc"] == 1
     assert [c["streams"] for c in group_stat(s)["agents"][0]["conns"]] \
         == [0]
