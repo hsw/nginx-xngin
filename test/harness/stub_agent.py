@@ -45,7 +45,8 @@ Misbehaving-agent hooks (top-level rules keys):
       end marker (the engine logs "unknown frame type 99")
 
 Stats file is rewritten atomically (temp file + rename) every 50 ms:
-{"seq": N, "notifies": N, "verdicts": N, ...}; "seq" counts the writes.
+{"seq": N, "gen": G, "notifies": N, ...}; "seq" counts the writes,
+"gen" is a token of this stub process (a restart starts a new one).
 """
 
 import argparse
@@ -762,6 +763,9 @@ class Conn:
 
 
 STATS_PERIOD = 0.05
+# this process's writer generation: fresh_stats() tells a restarted
+# stub's seq from the old one's by it
+STATS_GEN = os.urandom(8).hex()
 _BIG_STR = 1 << 16
 
 
@@ -795,8 +799,9 @@ async def stats_writer(path):
     """Rewrite the stats file every STATS_PERIOD through <path>.tmp and
     os.replace(), so a reader never sees a partial file; "seq" counts
     the published writes (a failed one takes no number, or the next
-    would skip one and pass fresh_stats() early). A slow write (multi-MiB bodies) stretches the period to
-    4x its cost: the writer never holds the loop for more than ~20 %."""
+    would skip one and pass fresh_stats() early). A slow write
+    (multi-MiB bodies) stretches the period to 4x its cost: the writer
+    never holds the loop for more than ~20 %."""
     enc = _StatsJSON()
     tmp = path + ".tmp"
     seq = 0
@@ -804,7 +809,8 @@ async def stats_writer(path):
         t0 = time.monotonic()
         try:
             with open(tmp, "wb") as f:
-                enc.dump({"seq": seq + 1, **stats.__dict__}, f)
+                enc.dump({"seq": seq + 1, "gen": STATS_GEN,
+                          **stats.__dict__}, f)
             os.replace(tmp, path)
             seq += 1
         except Exception:

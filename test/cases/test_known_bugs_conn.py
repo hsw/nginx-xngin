@@ -50,8 +50,9 @@ def test_client_gone_before_terminal_verdict_finalizes(stack, path, client):
     """A client that closes (or half-closes) before a deny or fail-close
     verdict arrives: the request must still finalize, close the client
     conn and write its access-log line."""
-    s = stack(agents_rules=[GONE_RULES], fail="close").start()
-    n0 = len(stacklib.request_lines(s.access_log()))
+    s = stack(agents_rules=[GONE_RULES], fail="close",
+              main_extra=stacklib.URI_LOG_FORMAT,
+              loc_extra=stacklib.URI_LOG).start()
     c = socket.create_connection(("127.0.0.1", s.listen_port), timeout=3)
     c.sendall(f"GET {path} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
     if client == "close":
@@ -61,11 +62,9 @@ def test_client_gone_before_terminal_verdict_finalizes(stack, path, client):
         _, eof = _read_until_eof(c, 3.0)
         c.close()
         assert eof, "server never closed the half-closed connection"
-    deadline = time.monotonic() + 3.0
-    while (len(stacklib.request_lines(s.access_log())) == n0
-           and time.monotonic() < deadline):
-        time.sleep(0.1)
-    assert len(stacklib.request_lines(s.access_log())) > n0, \
+    log = s.wait_log(lambda log: stacklib.uri_lines(log, path),
+                     timeout=3.0, name="uri.log")
+    assert stacklib.uri_lines(log, path), \
         "no access-log line for the request"
 
 

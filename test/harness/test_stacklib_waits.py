@@ -81,6 +81,38 @@ def test_wait_nginx_waits_out_its_deadline(tmp_path, http_ready, rc):
     assert (probes[0] if http_ready else conns[0]) >= 10
 
 
+class _Probe204(http.server.BaseHTTPRequestHandler):
+    def version_string(self):
+        return "nginx"
+
+    def do_GET(self):
+        self.send_response(204)
+        self.end_headers()
+
+    def log_message(self, *a):
+        pass
+
+
+@pytest.mark.parametrize("http_ready", [True, False])
+def test_wait_nginx_needs_the_launcher_done(tmp_path, http_ready):
+    """a server that answers the probe like nginx is not ours while our
+    launcher still runs (nginx retries a busy bind before it
+    daemonises); once the launcher exits 0 it is"""
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Probe204)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        s = _stack(tmp_path, http_ready=http_ready)
+        s.listen_port = srv.server_address[1]
+        s._launcher = FakeLauncher(None)
+        with pytest.raises(RuntimeError, match="nginx"):
+            s.wait_nginx(timeout=0.3)
+        s._launcher = FakeLauncher(0)
+        s.wait_nginx(timeout=0.3)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
 def test_wait_nginx_default_deadline():
     assert inspect.signature(
         stacklib.Stack.wait_nginx).parameters["timeout"].default == 10.0
@@ -155,6 +187,29 @@ def test_agent_wait_ready_fails_fast_on_exit(tmp_path, agent, foreign):
     with pytest.raises(RuntimeError, match="exited"):
         agent.wait_ready()
     assert time.monotonic() - t0 < 3.0
+
+
+# a foreign unix agent that binds its socket 0.3 s in and leaves the
+# file behind when it is killed
+_SLOW_UNIX_AGENT = (
+    "import socket, sys, time; time.sleep(0.3); "
+    "s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1][5:]); "
+    "s.listen(8); time.sleep(30)")
+
+
+def test_agent_restart_waits_for_the_new_listener(tmp_path, agent):
+    """a restarted foreign unix agent: the socket file its killed run
+    left is not readiness, start() waits for the new process's bind"""
+    agent.cmd = [sys.executable, "-c", _SLOW_UNIX_AGENT, "{listen}"]
+    agent.start(str(tmp_path))
+    agent.kill()
+    assert os.path.exists(agent.sock)       # left behind
+    agent.start(str(tmp_path))
+    c = stacklib.socket.socket(stacklib.socket.AF_UNIX)
+    try:
+        c.connect(agent.sock)               # refused on the stale file
+    finally:
+        c.close()
 
 
 class _Redirect(http.server.BaseHTTPRequestHandler):
@@ -284,20 +339,38 @@ def test_request_lines_drop_the_readiness_probe():
 
 
 # a daemonised fake nginx: the launcher exits, its master (not a child
-# of the test, so no zombie stays behind) and the master's worker both
-# ignore SIGQUIT (SIG_IGN is inherited) and print their pids
-_FAKE_MASTER = (
-    "import signal, subprocess, sys, time; "
-    "signal.signal(signal.SIGQUIT, signal.SIG_IGN); "
-    "w = subprocess.Popen([sys.executable, '-c', "
-    "'import time; time.sleep(30)']); "
-    "import os; print(os.getpid(), w.pid, flush=True); time.sleep(30)")
+# of the test, so no zombie stays behind) leads a session and process
+# group of its own as nginx's does (setsid), and it and its worker
+# ignore SIGQUIT (SIG_IGN is inherited). The master replaces a worker
+# that dies, as nginx's does, and logs every worker pid to argv[1]
+_FAKE_MASTER = r"""
+import os, signal, subprocess, sys, time
+os.setsid()
+signal.signal(signal.SIGQUIT, signal.SIG_IGN)
+log = open(sys.argv[1], "a")
+
+def worker():
+    w = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    log.write("%d\n" % w.pid)
+    log.flush()
+    return w
+
+w = worker()
+print(os.getpid(), w.pid, flush=True)
+end = time.monotonic() + 30
+while time.monotonic() < end:
+    if w.poll() is not None:
+        w = worker()
+    time.sleep(0.005)
+"""
 
 
 def _fake_nginx(tmp_path, monkeypatch):
+    wlog = tmp_path / "workers.log"
     launcher = subprocess.Popen(
         [sys.executable, "-c", "import subprocess, sys; "
-         f"subprocess.Popen([sys.executable, '-c', {_FAKE_MASTER!r}])"],
+         f"subprocess.Popen([sys.executable, '-c', {_FAKE_MASTER!r}, "
+         f"{str(wlog)!r}])"],
         stdout=subprocess.PIPE)
     try:
         master, worker = (int(x) for x in launcher.stdout.readline().split())
@@ -305,6 +378,7 @@ def _fake_nginx(tmp_path, monkeypatch):
         launcher.wait()
         launcher.stdout.close()
     assert stacklib._alive(master) and stacklib._alive(worker)
+    assert os.getpgid(master) == master
     s = _stack(tmp_path)
     (tmp_path / "nginx.pid").write_text(f"{master}\n")
     with open(s.ready_sock, "w"):
@@ -314,12 +388,24 @@ def _fake_nginx(tmp_path, monkeypatch):
     return s, master, worker
 
 
+def _workers(tmp_path):
+    return [int(x) for x in (tmp_path / "workers.log").read_text().split()]
+
+
 def _kill(*pids):
     for pid in pids:
         try:
             os.kill(pid, signal.SIGKILL)
         except OSError:
             pass
+
+
+def _kill_group(master):
+    try:
+        if os.getpgid(master) == master:
+            os.killpg(master, signal.SIGKILL)
+    except OSError:
+        pass
 
 
 def test_stop_under_coverage_warns_and_kills_a_master_that_stays(
@@ -331,14 +417,21 @@ def test_stop_under_coverage_warns_and_kills_a_master_that_stays(
     so"""
     s, master, worker = _fake_nginx(tmp_path, monkeypatch)
     try:
+        # a worker that dies now is replaced at once, as the cleanup
+        # runs: the replacement must go too
+        _kill(worker)
         with pytest.warns(UserWarning, match="coverage counters are lost"):
             s.stop()
-        # stop() itself waited for both
+        # stop() itself waited for all of them
         assert not stacklib._alive(master), "master lives"
-        assert not stacklib._alive(worker), "worker lives"
+        workers = _workers(tmp_path)
+        assert len(workers) >= 2, workers
+        assert not [w for w in workers if stacklib._alive(w)], workers
+        assert not [p for p in stacklib._group(master)
+                    if stacklib._alive(p)]
         assert not os.path.exists(s.ready_sock)
     finally:
-        _kill(master, worker)
+        _kill_group(master)
 
 
 def test_stop_under_coverage_cleans_up_before_a_warning_raises(
@@ -356,7 +449,7 @@ def test_stop_under_coverage_cleans_up_before_a_warning_raises(
         assert not stacklib._alive(worker), "worker lives"
         assert not os.path.exists(s.ready_sock)
     finally:
-        _kill(master, worker)
+        _kill_group(master)
 
 
 def test_stop_under_coverage_fails_on_a_process_that_survives_sigkill(
@@ -367,15 +460,33 @@ def test_stop_under_coverage_fails_on_a_process_that_survives_sigkill(
     real_alive = stacklib._alive
     monkeypatch.setattr(stacklib, "_alive",
                         lambda pid: pid == worker or real_alive(pid))
-    real_wait = stacklib.wait_gone
-    monkeypatch.setattr(stacklib, "wait_gone", lambda pids, timeout=5.0:
-                        real_wait(pids, min(timeout, 0.3)))
+    monkeypatch.setattr(stacklib, "KILL_WAIT", 0.3)
     try:
         with pytest.raises(RuntimeError,
                            match=rf"\[{worker}\] still run .*SIGKILL"):
             s.stop()
         monkeypatch.undo()      # the real _alive: both were killed
-        assert real_wait([master, worker], timeout=5.0)
+        assert stacklib.wait_gone([master, worker], timeout=5.0)
         assert not os.path.exists(s.ready_sock)
     finally:
-        _kill(master, worker)
+        _kill_group(master)
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self"), reason="no /proc")
+def test_alive_takes_a_zombie_for_gone():
+    """an exited process nobody reaped yet (a PID 1 that never reaps
+    a daemon's master) has exited: no wait on it until the timeout"""
+    p = subprocess.Popen([sys.executable, "-c", "pass"])
+    try:
+        def state():
+            with open(f"/proc/{p.pid}/stat") as f:
+                st = f.read()
+            return st[st.rindex(")") + 2]
+        assert stacklib.poll(state, lambda st: st == "Z", 5.0) == "Z"
+        assert not stacklib._alive(p.pid)
+        t0 = time.monotonic()
+        assert stacklib.wait_gone([p.pid], timeout=2.0)
+        assert time.monotonic() - t0 < 0.5
+    finally:
+        p.wait()
+    assert stacklib._alive(os.getpid())

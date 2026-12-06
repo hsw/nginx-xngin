@@ -225,11 +225,33 @@ def test_restart_ignores_the_last_runs_stats_file(tmp_path, agents):
     assert time.monotonic() - t0 < 2.0
 
 
-def test_fresh_stats_across_a_restart_mid_call(tmp_path):
+@pytest.mark.parametrize("seq0", [1, 2, 100])
+def test_fresh_stats_across_a_restart_mid_call(tmp_path, seq0):
     """the stub restarts while fresh_stats() waits: seq starts over at
-    1, and the new stub's second write is the fresh one"""
+    1 under a new gen, and the new stub's second write is the fresh one,
+    whatever the old stub's seq was"""
     a = stacklib.Agent(str(tmp_path), 0, ALLOW)
-    snaps = iter([{"seq": 100}, {"seq": 101}, {"seq": 1}, {"seq": 2},
-                  {"seq": 3}])
+    snaps = iter([{"seq": seq0, "gen": "a"}, {"seq": seq0 + 1, "gen": "a"},
+                  {"seq": 1, "gen": "b"}, {"seq": 2, "gen": "b"},
+                  {"seq": 3, "gen": "b"}])
     a.stats = lambda: next(snaps)
-    assert a.fresh_stats(timeout=1.0) == {"seq": 2}
+    assert a.fresh_stats(timeout=1.0) == {"seq": 2, "gen": "b"}
+
+
+def test_fresh_stats_needs_two_writes_of_the_same_gen(tmp_path):
+    """no restart: seq0 + 1 may predate the call, seq0 + 2 is fresh"""
+    a = stacklib.Agent(str(tmp_path), 0, ALLOW)
+    snaps = iter([{"seq": 1, "gen": "a"}, {"seq": 2, "gen": "a"},
+                  {"seq": 3, "gen": "a"}])
+    a.stats = lambda: next(snaps)
+    assert a.fresh_stats(timeout=1.0) == {"seq": 3, "gen": "a"}
+
+
+def test_stub_writes_its_gen(tmp_path, agents):
+    a = stacklib.Agent(str(tmp_path), 0, ALLOW)
+    agents.append(a)
+    a.start(str(tmp_path))
+    gen = a.stats()["gen"]
+    a.kill()
+    a.start(str(tmp_path))
+    assert a.stats()["gen"] != gen

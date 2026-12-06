@@ -340,18 +340,40 @@ def request_lines(log):
     return [ln for ln in log.splitlines() if not ln.startswith("204 ")]
 
 
+# a log with the URI, for a test that must find its own request's line
+# (the shared format has none, and a stray conn can add a 400 line):
+# URI_LOG_FORMAT in main_extra, URI_LOG in the location
+URI_LOG_FORMAT = "log_format urilog '$uri $status';"
+URI_LOG = "access_log logs/uri.log urilog;"
+
+
+def uri_lines(log, uri):
+    """the lines of a URI_LOG log for `uri`"""
+    return [ln for ln in log.splitlines() if ln.split(" ", 1)[0] == uri]
+
+
 # how long Stack.stop() waits for nginx to exit under XNGIN_COVERAGE=1
 COVERAGE_EXIT_WAIT = 30
 
 
 def _alive(pid):
+    """pid runs: an exited process its parent has not reaped yet (a
+    zombie, e.g. under a PID 1 that never reaps) does not count"""
     try:
         os.kill(pid, 0)
-        return True
     except ProcessLookupError:
         return False
     except PermissionError:
+        pass
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            stat = f.read()
+    except FileNotFoundError:
+        # gone since the kill(), or no /proc (macOS): kill() decides
+        return not os.path.isdir("/proc/self")
+    except OSError:
         return True
+    return stat[stat.rindex(")") + 2:][:1] != "Z"
 
 
 def _children(pid):
@@ -359,6 +381,68 @@ def _children(pid):
     out = subprocess.run(["pgrep", "-P", str(pid)],
                          capture_output=True, text=True).stdout
     return [int(p) for p in out.split()]
+
+
+def _group(pgid):
+    """the pids of process group pgid"""
+    out = subprocess.run(["pgrep", "-g", str(pgid)],
+                         capture_output=True, text=True).stdout
+    return [int(p) for p in out.split()]
+
+
+# masters Stack.stop() sent SIGQUIT and did not wait for
+_stopping = []
+
+
+def wait_stopped_nginx(timeout=COVERAGE_EXIT_WAIT):
+    """wait for every nginx Stack.stop() left shutting down; returns
+    the masters still running at `timeout`. For the end of a session:
+    a sanitizer report written at exit lands before anything scans for
+    it (stop() itself does not wait, outside XNGIN_COVERAGE=1)"""
+    pids, _stopping[:] = list(_stopping), []
+    if wait_gone(pids, timeout):
+        return []
+    return [p for p in pids if _alive(p)]
+
+
+# how long Stack.stop() waits for nginx's processes after SIGKILL
+KILL_WAIT = 5.0
+
+
+def _kill_nginx(master):
+    """SIGKILL nginx's master and workers and wait for them; returns
+    the pids still running after KILL_WAIT s. A daemonised nginx leads a
+    process group of its own (setsid) that its workers share: killing
+    the group also gets a worker the master forks meanwhile. Without
+    one (pgid is another's, e.g. the test runner's), the master's
+    children as they are now, workers first."""
+    try:
+        own_group = (os.getpgid(master) == master
+                     and master != os.getpgrp())
+    except OSError:
+        own_group = False
+    if not own_group:
+        pids = [master] + _children(master)
+        for pid in reversed(pids):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        if wait_gone(pids, KILL_WAIT):
+            return []
+        return [p for p in pids if _alive(p)]
+    deadline = time.monotonic() + KILL_WAIT
+    seen = {master}
+    while True:
+        seen.update(_group(master))
+        try:
+            os.killpg(master, signal.SIGKILL)
+        except OSError:
+            pass
+        live = [p for p in seen | set(_group(master)) if _alive(p)]
+        if not live or time.monotonic() > deadline:
+            return sorted(live)
+        time.sleep(0.05)
 
 
 def wait_gone(pids, timeout=5.0):
@@ -401,8 +485,14 @@ class Agent:
 
     def spawn(self, root):
         # a restart: the last run's stats file would pass wait_ready()
-        # at once, and its seq would hold fresh_stats() off
-        for path in (self.stats_file, self.stats_file + ".tmp"):
+        # at once, and its seq would hold fresh_stats() off; so would
+        # its unix socket file for a foreign agent (once that run is
+        # gone: a live one still listens there)
+        stale = [self.stats_file, self.stats_file + ".tmp"]
+        if not self.tcp and (self.proc is None
+                             or self.proc.poll() is not None):
+            stale.append(self.sock)
+        for path in stale:
             try:
                 os.unlink(path)
             except FileNotFoundError:
@@ -438,10 +528,13 @@ class Agent:
 
     def wait_ready(self, timeout=5.0):
         deadline = time.monotonic() + timeout
-        while not self._ready():
+        while True:
+            # the process first: a file a dead agent left is no listener
             if self.proc.poll() is not None:
                 raise RuntimeError(
                     f"agent{self.idx} exited early ({self.proc.returncode})")
+            if self._ready():
+                return
             if time.monotonic() > deadline:
                 raise RuntimeError(f"agent{self.idx} did not start")
             time.sleep(0.01)
@@ -461,13 +554,17 @@ class Agent:
         everything the stub had handled by then (e.g. the NOTIFY of a
         request whose response the caller already has). Waits for two
         more writes: the next one may have been taken before the call.
-        A stub restarted meanwhile counts from 1 again: its second write
-        is fresh. Raises when the stub writes none within `timeout`."""
-        seq0 = self.stats().get("seq", 0)
+        A stub restarted meanwhile (another "gen") counts from 1 again:
+        its second write is fresh. Raises when the stub writes none
+        within `timeout`."""
+        st0 = self.stats()
+        seq0, gen0 = st0.get("seq", 0), st0.get("gen")
 
         def fresh(st):
             seq = st.get("seq", 0)
-            return seq >= seq0 + 2 or 2 <= seq < seq0
+            if st.get("gen") != gen0:
+                return seq >= 2
+            return seq >= seq0 + 2
 
         st = poll(self.stats, fresh, timeout)
         assert fresh(st), \
@@ -776,6 +873,12 @@ class Stack:
                                + os.path.join(self.root, "logs",
                                               "error.log"))
 
+    def _launched(self):
+        """the launcher daemonised (exit 0): nginx has bound every
+        listen. Until then whatever answers on the port may be another
+        server, even another nginx, while ours still retries its bind"""
+        return self._launcher is None or self._launcher.poll() == 0
+
     def wait_nginx(self, timeout=10.0):
         deadline = time.monotonic() + timeout
         while True:
@@ -784,15 +887,16 @@ class Stack:
                     # handshake-level tests can't complete an HTTP probe
                     socket.create_connection(
                         ("127.0.0.1", self.listen_port), 1).close()
-                    return
-                # only nginx counts: another server holding the port
-                # (our nginx is still retrying its bind) must not pass.
-                # Not the status: a stack whose default server is a
-                # vhost of its own answers the probe from there
-                st, hdrs, _ = self.request("/__xngin_probe__")
-                if st == 204 or hdrs.get("Server", "").startswith(
-                        SERVER_NAMES):
-                    return
+                    if self._launched():
+                        return
+                else:
+                    # only nginx counts. Not the status: a stack whose
+                    # default server is a vhost of its own answers the
+                    # probe from there
+                    st, hdrs, _ = self.request("/__xngin_probe__")
+                    if (st == 204 or hdrs.get("Server", "").startswith(
+                            SERVER_NAMES)) and self._launched():
+                        return
             except Exception:
                 pass
             self._raise_if_nginx_failed()
@@ -961,7 +1065,7 @@ class Stack:
             except Exception:
                 p.kill()
                 try:
-                    p.wait(timeout=3)   # reap: a zombie still passes _alive()
+                    p.wait(timeout=3)   # reap it
                 except Exception:
                     pass
         # gcov writes nginx's counters when its processes exit: a
@@ -971,16 +1075,10 @@ class Stack:
         killed = survivors = None
         if (master is not None and os.environ.get("XNGIN_COVERAGE") == "1"
                 and not wait_gone([master], timeout=COVERAGE_EXIT_WAIT)):
-            # the workers too, before the master: an orphaned worker
-            # would write its counters after the report was made
-            killed = [master] + _children(master)
-            for pid in reversed(killed):
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except OSError:
-                    pass
-            if not wait_gone(killed, timeout=5.0):
-                survivors = [p for p in killed if _alive(p)]
+            # the workers too: an orphaned worker would write its
+            # counters after the report was made
+            killed = True
+            survivors = _kill_nginx(master)
         # agents leave their unix socket files behind; nginx removes the
         # ready socket itself when the master exits, so unlink it only
         # when no master is left to do that (failed or killed start)
@@ -992,10 +1090,12 @@ class Stack:
                 os.unlink(path)
             except OSError:
                 pass
+        if master is not None and not killed and _alive(master):
+            _stopping.append(master)
         if survivors:
             raise RuntimeError(
-                f"nginx processes {survivors} still run 5 s after SIGKILL "
-                f"(master {master}, {self.root})")
+                f"nginx processes {survivors} still run {KILL_WAIT:g} s "
+                f"after SIGKILL (master {master}, {self.root})")
         if killed:
             warnings.warn(f"nginx master {master} still ran "
                           f"{COVERAGE_EXIT_WAIT} s after SIGQUIT: killed "

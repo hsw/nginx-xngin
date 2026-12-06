@@ -53,21 +53,22 @@ def test_status_only_terminate_closes_idle_client(stack, raw_backend,
         be = raw_backend({"/ed": (b"HTTP/1.1 200 OK\r\nContent-Length: "
                                   b"%d\r\n\r\n" % len(body)) + body})
         beh = {"delay_ms": 300}
-    blocks = xloc("/ed", f"proxy_pass http://{be.addr};").replace(
+    blocks = xloc("/ed", f"proxy_pass http://{be.addr};",
+                  extra=stacklib.URI_LOG).replace(
         "xngin_res_body_max 64k;", "xngin_res_body_max 1m;")
     r = rules(res_rules=[{"match": {}, "behavior": beh,
                           "verdict": {"action": "deny", "status": status}}])
-    s = stack(agents_rules=[r], loc_blocks=blocks).start()
-    n0 = len(stacklib.request_lines(s.access_log()))
+    s = stack(agents_rules=[r], loc_blocks=blocks,
+              main_extra=stacklib.URI_LOG_FORMAT).start()
     c = socket.create_connection(("127.0.0.1", s.listen_port), timeout=3)
     c.sendall(b"GET /ed HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
     t0 = time.monotonic()
     buf, eof = _read_until_eof(c, 4.0)
     dt = time.monotonic() - t0
     # a lingering close sends the FIN before the log phase
-    logged = stacklib.poll(
-        lambda: len(stacklib.request_lines(s.access_log())),
-        lambda n: n > n0, 3.0 if eof else 0) > n0
+    logged = bool(stacklib.uri_lines(s.wait_log(
+        lambda log: stacklib.uri_lines(log, "/ed"),
+        timeout=3.0 if eof else 0, name="uri.log"), "/ed"))
     c.close()
     assert eof, f"conn still open after {dt:.1f}s (logged={logged})"
     assert logged
@@ -85,25 +86,24 @@ def test_reset_client_page_write_fails_still_logged(stack, raw_backend,
     be = raw_backend({"/ed": slow_handler(
         head, [b"z" * (total // pieces)] * pieces, 0.5)})
     blocks = xloc("/ed", f"proxy_pass http://{be.addr}; "
-                         "proxy_ignore_client_abort on;").replace(
+                         "proxy_ignore_client_abort on;",
+                  extra=stacklib.URI_LOG).replace(
         "xngin_res_body_max 64k;", "xngin_res_body_max 1m;")
     r = rules(res_rules=[{"match": {}, "behavior": {"early": True,
                                                     "delay_ms": 400},
                           "verdict": {"action": "deny", "status": status}}])
-    s = stack(agents_rules=[r], loc_blocks=blocks).start()
-    n0 = len(stacklib.request_lines(s.access_log()))
+    s = stack(agents_rules=[r], loc_blocks=blocks,
+              main_extra=stacklib.URI_LOG_FORMAT).start()
     c = socket.create_connection(("127.0.0.1", s.listen_port), timeout=3)
     c.sendall(b"GET /ed HTTP/1.1\r\nHost: a\r\n\r\n")
     time.sleep(0.1)
     c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
                  struct.pack("ii", 1, 0))
     c.close()
-    deadline = time.monotonic() + 2.0   # deny at 0.4 s, upstream ends ~3.5 s
-    while (len(stacklib.request_lines(s.access_log())) == n0
-           and time.monotonic() < deadline):
-        time.sleep(0.05)
-    assert len(stacklib.request_lines(s.access_log())) > n0, \
-        "request not logged"
+    # deny at 0.4 s, upstream ends ~3.5 s
+    log = s.wait_log(lambda log: stacklib.uri_lines(log, "/ed"),
+                     timeout=2.0, name="uri.log")
+    assert stacklib.uri_lines(log, "/ed"), "request not logged"
 
 
 @pytest.mark.parametrize("status", [444, 403])
