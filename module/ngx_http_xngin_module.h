@@ -610,10 +610,6 @@ struct ngx_http_xngin_ctx_s {
                                                 request step decided */
     unsigned                  tap_pending:1; /* NOTIFY in tap_pkt, not
                                                 queued yet (tap_open) */
-    unsigned                  tap_in_memory:1; /* req ctx: the tap set
-                                                filter_need_in_memory,
-                                                cleared once it has its
-                                                bytes (tap_unlatch) */
     size_t                    tap_len;       /* bytes copied to the agent */
     ngx_xnap_pkt_t           *tap_pkt;       /* malloc'd, not queued:
                                                 the pending NOTIFY until
@@ -722,8 +718,6 @@ typedef struct {
     ngx_flag_t                upload_drain;
     ngx_uint_t                response;      /* XNAP_RESP_* */
     ngx_msec_t                tap_timeout;   /* xngin_tap_timeout */
-    ngx_flag_t                response_cached; /* xngin_response_cached:
-                                                  async taps cache HITs */
     ngx_array_t              *res_types_keys;
     ngx_hash_t                res_types;     /* empty: every type */
     size_t                    res_body_max;

@@ -30,8 +30,6 @@ static ngx_uint_t                       ngx_http_xngin_slice_warned;
 /* resolves NULL when the running nginx lacks --with-http_slice_module */
 extern ngx_module_t ngx_http_slice_filter_module __attribute__((weak));
 extern ngx_module_t ngx_http_range_body_filter_module;
-/* its request ctx is an ngx_output_chain_ctx_t (tap_unlatch) */
-extern ngx_module_t ngx_http_copy_filter_module;
 
 
 #if (XNGIN_NGX_API >= 1029000)
@@ -70,10 +68,8 @@ static ngx_int_t ngx_http_xngin_tap_commit(ngx_http_xngin_ctx_t *rctx,
                    uint32_t flags);
 static void ngx_http_xngin_tap_last(ngx_http_xngin_ctx_t *rctx,
                    uint32_t flags);
-static ngx_uint_t ngx_http_xngin_resp_upstream(ngx_http_request_t *r);
 static ngx_uint_t ngx_http_xngin_resp_upstream_live(ngx_http_request_t *r);
 static ngx_uint_t ngx_http_xngin_resp_from_cache(ngx_http_request_t *r);
-static ngx_uint_t ngx_http_xngin_resp_cache_body(ngx_http_request_t *r);
 static ngx_uint_t ngx_http_xngin_resp_upstream_done(ngx_http_request_t *r);
 static void ngx_http_xngin_resp_nostore(ngx_http_request_t *r);
 
@@ -126,10 +122,8 @@ ngx_http_xngin_early_hints_filter(ngx_http_request_t *r)
  * copy_filter in dynamic builds (in_file bufs never materialize).
  * As an HTTP_FILTER module ordered before ngx_http_copy_filter_module
  * we sit directly below it, so copy_filter reads file-backed bodies into
- * memory when a filter asks (filter_need_in_memory): hold always does, a
- * tap with a nonzero window does for an upstream response (a
- * proxy_cache file or a spilled temp file) until it has its bytes
- * (tap_unlatch).  A tapped static file keeps its file bufs.
+ * memory when a filter asks (hold sets filter_need_in_memory).  A tap
+ * does not ask: with sendfile it still sees file bufs.
  */
 
 static ngx_int_t
@@ -1857,45 +1851,12 @@ ngx_http_xngin_chain_consume(ngx_chain_t *in)
 }
 
 
-/*
- * The tap has its bytes (the cap is full, or the tap ended): undo its
- * filter_need_in_memory, so copy_filter passes the rest of a file-backed
- * body on as file bufs (sendfile) instead of reading all of it into
- * memory.  copy_filter took the flag into its ctx, the core's
- * ngx_output_chain_ctx_t, on its first call; ngx_output_chain_as_is()
- * reads need_in_memory there for each buf it has not copied yet, so
- * clearing it mid-body is safe, except while a copy is in flight:
- * ctx->buf is then being filled by an aio or thread read (ctx->aio),
- * and the buf it reads from would go on as a file buf with that read
- * orphaned.  Such a call is skipped; the next one clears it.
- */
-static void
-ngx_http_xngin_tap_unlatch(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
-{
-    ngx_output_chain_ctx_t  *oc;
-
-    oc = ngx_http_get_module_ctx(r, ngx_http_copy_filter_module);
-
-    if (oc != NULL) {
-        if (oc->buf != NULL || oc->aio) {
-            return;
-        }
-
-        oc->need_in_memory = 0;
-    }
-
-    r->filter_need_in_memory = 0;
-    ctx->tap_in_memory = 0;
-}
-
-
 ngx_int_t
 ngx_http_xngin_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
 {
-    ngx_http_xngin_ctx_t       *ctx, *rctx;
-    ngx_http_xngin_loc_conf_t  *lcf;
-    ngx_chain_t                *out;
-    ngx_int_t                   rc;
+    ngx_http_xngin_ctx_t *ctx;
+    ngx_chain_t          *out;
+    ngx_int_t             rc;
 
     ctx = ngx_http_get_module_ctx(r, ngx_http_xngin_module);
 
@@ -1916,21 +1877,6 @@ ngx_http_xngin_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
         && ctx->resp_ctx->state == XNAP_ST_SENT && in)
     {
         ngx_http_xngin_tap_body(r, ctx->resp_ctx, in);
-    }
-
-    /* the tap is full or over: the rest of the body need not be read
-       into memory.  At a full cap the tap is still open (state SENT)
-       until the next body buf, which may now come as a file buf and
-       ends it LAST|TRUNCATED like any file buf */
-    if (ctx->tap_in_memory) {
-        lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
-        rctx = ctx->resp_ctx;
-
-        if (rctx == NULL || !rctx->tap || rctx->state != XNAP_ST_SENT
-            || rctx->tap_len >= lcf->res_body_max)
-        {
-            ngx_http_xngin_tap_unlatch(r, ctx);
-        }
     }
 
     /* response round-trip buffering */
@@ -2115,14 +2061,6 @@ ngx_http_xngin_tap_start(ngx_http_request_t *r,
         return ctx;
     }
 
-    /* a body served from the cache file (HIT, STALE, UPDATING,
-       REVALIDATED) was tapped when it was fetched, unless that tap
-       failed or the entry was filled where nothing taps it; it is
-       tapped again only when asked */
-    if (!lcf->response_cached && ngx_http_xngin_resp_cache_body(r)) {
-        return ctx;
-    }
-
     /* no Content-Type never matches a type list (`*` taps it) */
     if (ngx_http_test_content_type(r, &lcf->res_types) == NULL) {
         return ctx;
@@ -2265,28 +2203,11 @@ ngx_http_xngin_tap_open(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
     rctx->sent_at = ngx_http_xngin_t0();
     rctx->tap_fill = 0;
 
-    /* an upstream body may reach us as file bufs (a cacheable response
-       is written to the cache file first, a slow client spills it to a
-       temp file): have copy_filter read them into memory, or the copy
-       would end at the first one.  copy_filter latches this on its first
-       body call; the body filter clears it again once the tap has its
-       bytes (tap_unlatch).  Not when another filter (sub_filter, gzip,
-       ...) already asked for memory bufs: that is theirs to keep.
-       A headers-only tap (xngin_res_body_max 0) copies nothing */
-    lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
-
-    if (rctx->body_stream && lcf->res_body_max
-        && ngx_http_xngin_resp_upstream(r)
-        && !r->filter_need_in_memory && !r->main_filter_need_in_memory)
-    {
-        r->filter_need_in_memory = 1;
-        ctx->tap_in_memory = 1;
-    }
-
     if (!rctx->body_stream) {
         /* no body: the NOTIFY is everything */
         ngx_http_xngin_tap_finish(rctx, 0);
     } else {
+        lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
         ngx_add_timer(rctx->timer, lcf->tap_timeout);
     }
 
@@ -2414,8 +2335,7 @@ ngx_http_xngin_tap_commit(ngx_http_xngin_ctx_t *rctx, uint32_t flags)
 /*
  * Copy the tapped prefix into BODY frames, packed up to the frame cap
  * across bufs and body-filter calls.  Only memory bufs are copied: a
- * file-only buf (a static file with sendfile; an upstream body is read
- * into memory, see tap_open) would need a disk read nginx doesn't do
+ * file-backed buf (sendfile) would need a disk read nginx doesn't do
  * here, so the copy ends there.  A frame goes out when full and more
  * bytes follow, on the terminal buf (LAST, or LAST|TRUNCATED at the cap
  * or a file-backed buf), or after a flush buf.  The copy also ends
@@ -2735,14 +2655,13 @@ ngx_http_xngin_resp_from_cache(ngx_http_request_t *r)
 
 /*
  * what a location entered by an internal redirect inherits from the
- * locations before it: r->upstream and r->err_status.  r->ctx is cleared
- * on each redirect, so this lives in a pool cleanup, one per request,
- * rewritten on each entry.  A request never redirected has none
+ * locations before it: r->upstream.  r->ctx is cleared on each
+ * redirect, so this lives in a pool cleanup, one per request, rewritten
+ * on each entry.  A request never redirected has none
  */
 typedef struct {
     ngx_http_request_t   *r;
     ngx_http_upstream_t  *upstream;
-    ngx_uint_t            err_status;
 } ngx_http_xngin_resp_entry_t;
 
 
@@ -2776,7 +2695,8 @@ ngx_http_xngin_resp_entry_find(ngx_http_request_t *r)
  * rewrite phase, every location: remember what a redirected request
  * brings into it.  Runs ahead of the rewrite module, so a `return` in
  * the location sees it too.  An allocation failure only costs the
- * classification below (a local body may be taken for a cached one).
+ * classification below (a local body may be taken for a live upstream
+ * one).
  * Only the main request reads the entry (the response filters pass
  * subrequests through); a subrequest, always internal, shares the main
  * pool and would walk its whole cleanup list on every location entry
@@ -2794,7 +2714,7 @@ ngx_http_xngin_resp_entry_handler(ngx_http_request_t *r)
     e = ngx_http_xngin_resp_entry_find(r);
 
     if (e == NULL) {
-        if (r->upstream == NULL && r->err_status == 0) {
+        if (r->upstream == NULL) {
             return NGX_DECLINED;
         }
 
@@ -2810,52 +2730,8 @@ ngx_http_xngin_resp_entry_handler(ngx_http_request_t *r)
     }
 
     e->upstream = r->upstream;
-    e->err_status = r->err_status;
 
     return NGX_DECLINED;
-}
-
-
-/*
- * the body being sent is this location's proxy_cache file (HIT, STALE,
- * ...).  An internal redirect away from a cached response (to a local
- * body: X-Accel-Redirect, error_page) leaves r->upstream and r->cached
- * behind; a redirect to a URI also clears r->cache, a jump to a named
- * location keeps it.  So the upstream must not be one the location
- * inherited: a location with proxy_pass and the like creates a new one,
- * a local handler (empty_gif, `return`, ...) keeps the old.  Nor may the
- * special response handler have answered since the location was
- * entered (a 416 or 412 page without error_page): it sets
- * r->err_status, which an error_page target on a cached location keeps
- * from before.  An X-Accel-Redirect in the cached header is always
- * followed.
- */
-static ngx_uint_t
-ngx_http_xngin_resp_cache_body(ngx_http_request_t *r)
-{
-#if (NGX_HTTP_CACHE)
-    ngx_http_upstream_t          *u = r->upstream;
-    ngx_http_xngin_resp_entry_t  *e;
-
-    if (r->cache == NULL || r->content_handler == NULL
-        || !ngx_http_xngin_resp_from_cache(r))
-    {
-        return 0;
-    }
-
-    e = ngx_http_xngin_resp_entry_find(r);
-
-    if (e != NULL ? (e->upstream == u || e->err_status != r->err_status)
-                  : r->err_status != 0)
-    {
-        return 0;
-    }
-
-    return u->headers_in.x_accel_redirect == NULL
-           || (u->conf->ignore_headers & NGX_HTTP_UPSTREAM_IGN_XA_REDIRECT);
-#else
-    return 0;
-#endif
 }
 
 
@@ -2878,28 +2754,6 @@ ngx_http_xngin_resp_upstream_live(ngx_http_request_t *r)
     e = ngx_http_xngin_resp_entry_find(r);
 
     return e == NULL || e->upstream != r->upstream;
-}
-
-
-/*
- * the response comes from this location's upstream: a live upstream
- * connection or its proxy_cache file.  Not an upstream response: a
- * static file or any local answer after an internal redirect away from
- * a proxied response (X-Accel-Redirect, error_page), which leaves
- * r->upstream (and r->cached) behind.
- */
-static ngx_uint_t
-ngx_http_xngin_resp_upstream(ngx_http_request_t *r)
-{
-    if (r->upstream == NULL) {
-        return 0;
-    }
-
-    if (ngx_http_xngin_resp_upstream_live(r)) {
-        return 1;
-    }
-
-    return ngx_http_xngin_resp_cache_body(r);
 }
 
 

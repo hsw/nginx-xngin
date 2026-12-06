@@ -10,11 +10,12 @@ at 57114cc).
 """
 
 from resp_path_util import raw_exchange, rules, xloc
+from resp_tap_util import res_streams, wait_stats
 
 IUS = "Mon, 01 Jan 2001 00:00:00 GMT"
 
 
-def _run(stack, tmp_path, target_xngin):
+def _run(stack, tmp_path, target_xngin, r=None):
     www = tmp_path / "www" / "p"
     www.mkdir(parents=True)
     (www / "f").write_bytes(b"ORIGIN\n")
@@ -27,20 +28,30 @@ def _run(stack, tmp_path, target_xngin):
               f"error_page 412 /e412; }}\n"
               + (xloc("= /e412", target) if target_xngin
                  else f"location = /e412 {{ {target} }}\n"))
-    s = stack(agents_rules=[rules()], loc_blocks=blocks).start()
+    s = stack(agents_rules=[r or rules()], loc_blocks=blocks).start()
     buf, _, _ = raw_exchange(
         s.listen_port,
         (f"GET /p/f HTTP/1.1\r\nHost: example.test\r\n"
          f"If-Unmodified-Since: {IUS}\r\nConnection: close\r\n\r\n").encode())
-    return buf
+    return buf, s
 
 
 def test_412_error_page_control(stack, tmp_path):
-    buf = _run(stack, tmp_path, target_xngin=False)
+    buf, _ = _run(stack, tmp_path, target_xngin=False)
     assert buf.startswith(b"HTTP/1.1 412") and b"CUSTOM-412" in buf
 
 
 def test_412_error_page_target_under_xngin_response(stack, tmp_path):
-    buf = _run(stack, tmp_path, target_xngin=True)
+    """the page of a filter-finalized 412 is observed, not held: the
+    agent gets a headers-only NOTIFY, and its deny (under fail close)
+    does not reach the client"""
+    deny = rules(res_default={"action": "deny", "status": 403})
+    buf, s = _run(stack, tmp_path, target_xngin=True, r=deny)
     assert buf.startswith(b"HTTP/1.1 412"), buf[:80]
     assert b"CUSTOM-412" in buf
+    wait_stats(s.agents[0], lambda x: x["res_streams"])
+    rs = res_streams(s.agents[0])
+    assert len(rs) == 1, rs
+    r = rs[0]
+    assert r["status"] == 412 and not r["has_body"], r
+    assert r["frames"] == 0 and not r["last"] and not r["aborted"], r

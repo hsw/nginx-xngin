@@ -595,27 +595,48 @@ def test_tap_prefix_truncated_cl_chunked_close(stack):
         be.close()
 
 
-@pytest.mark.parametrize("sendfile", ["off", "on"])
-def test_tap_body_over_proxy_buffers_temp_file(stack, sendfile):
+@pytest.mark.parametrize("mode", ["sendfile_off", "sendfile_off_timeout",
+                                  "sendfile_on", "no_temp_file",
+                                  "no_temp_file_timeout"])
+def test_tap_body_over_proxy_buffers_temp_file(stack, mode):
     """upstream faster than the client: the proxied body spills to a
-    temp file.  nginx reads it back into memory for the tap (with
-    sendfile on too: a tapped upstream response asks for memory bufs),
-    so the agent gets the whole prefix"""
+    temp file.  sendfile off: nginx reads it back into memory, at the
+    client's pace, and the tap copies the whole prefix unless the client
+    holds it past xngin_tap_timeout; sendfile on: the copy ends at the
+    first file-backed buf (LAST|TRUNCATED, counted in tap_trunc), the
+    tap never reads the file.  proxy_max_temp_file_size 0: nothing spills, nginx
+    reads the upstream at the client's pace and the tap copies it all,
+    unless the client holds it past xngin_tap_timeout, which ends it
+    LAST|TRUNCATED.  The client gets the same bytes in each case"""
     src = _big_html() * 40          # ~8 MiB: beyond loopback buffering
+    no_temp = mode.startswith("no_temp_file")
+    temp = "0" if no_temp else "10m"
+    tmo = " xngin_tap_timeout 300ms;" if mode.endswith("_timeout") else ""
+    sendfile = "off" if mode.startswith("sendfile_off") else "on"
     be, s = _tap(stack, {"/t/tf": {"headers": {"Content-Type": "text/html"},
                                    "body": src}},
                  extra="proxy_buffers 4 4k; proxy_buffer_size 4k; "
-                       "proxy_max_temp_file_size 10m; "
+                       f"proxy_max_temp_file_size {temp}; "
                        f"proxy_temp_file_write_size 8k; sendfile {sendfile};"
-                       " xngin_res_body_max 16m;")
+                       " xngin_res_body_max 16m;" + tmo)
     try:
         c = _slow_client(s.listen_port, "/t/tf")
         time.sleep(1.0)            # let nginx spill to the temp file
         assert _drain(c) == src
         # the proxied body went through a temp file (warn level)
-        assert "buffered to a temporary file" in s.error_log()
-        _check_prefix(s, "/t/tf", src, cap=16 << 20)
-        assert group_stat(s)["tap_trunc"] == 0
+        spilled = "buffered to a temporary file" in s.error_log()
+        assert spilled == (not no_temp)
+        if mode in ("sendfile_off", "no_temp_file"):
+            _check_prefix(s, "/t/tf", src, cap=16 << 20)
+            assert group_stat(s)["tap_trunc"] == 0
+            return
+        _, rs = _one(s, "/t/tf")
+        assert len(rs) == 1, rs
+        r = rs[0]
+        assert r["last"] and r["trunc"] and not r["aborted"], r
+        assert r["len"] < len(src), r["len"]
+        assert r["sha"] == hashlib.sha256(src[:r["len"]]).hexdigest()
+        assert group_stat(s)["tap_trunc"] == 1
     finally:
         be.close()
 
@@ -1418,7 +1439,7 @@ def test_tap_proxied_precondition_failed_static_page(stack, tmp_path):
     validators of those only) goes to an error_page static file while
     the upstream that answered is still live: the file is a local body,
     tapped like any static file with sendfile on (headers and an empty
-    LAST|TRUNCATED), not read into memory as an upstream body"""
+    LAST|TRUNCATED)"""
     d = tmp_path / "www"
     d.mkdir()
     (d / "p.html").write_bytes(HTML)
