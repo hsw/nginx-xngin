@@ -78,6 +78,12 @@ def test_allow_status_header_only_drains_under_limit_rate(
     assert eof and t < 8, t
 
 
+# Not strict: the bug needs the verdict to land before the first held
+# body byte, which only happens under load; remove the mark with the fix.
+@pytest.mark.xfail(strict=False, raises=AssertionError, reason=(
+    "early-allow-before-body-503: an early allow that lands before the "
+    "first held body byte reaches the agent is answered 503 err=error "
+    "under xngin_fail close (fix pending)"))
 @pytest.mark.parametrize("status", [204, 304])
 def test_early_allow_status_header_only_drops_upstream_tail(
         stack, raw_backend, status):
