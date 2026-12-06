@@ -451,9 +451,11 @@ ngx_http_xngin_control_drop(ngx_http_xngin_conn_t *c, const char *why)
 }
 
 
+/* malformed: an entry of the frame does not decode (SPEC §2.2, §3.2);
+   the frame is dropped as a whole, like a verdict that does not */
 ngx_int_t
 ngx_http_xngin_control(ngx_http_xngin_conn_t *c, u_char *payload,
-    size_t len)
+    size_t len, ngx_uint_t malformed)
 {
     ngx_http_xngin_main_conf_t *mmcf;
     ngx_xnap_rbuf_t             rb;
@@ -483,11 +485,20 @@ ngx_http_xngin_control(ngx_http_xngin_conn_t *c, u_char *payload,
         c->nctl++;
     }
 
+    if (malformed) {
+        ngx_http_xngin_control_drop(c, "does not decode");
+        return NGX_OK;
+    }
+
     rb.pos = payload;
     rb.end = payload + len;
     rb.err = 0;
 
     while ((rc = ngx_xnap_rbuf_kv(&rb, &name, &v)) == NGX_OK) {
+
+        if (ngx_xnap_kv_reserved(ngx_cycle->log, &name, &v)) {
+            continue;
+        }
 
         if (name.len == 2 && ngx_memcmp(name.data, "op", 2) == 0) {
             op = v.s;

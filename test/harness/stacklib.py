@@ -44,6 +44,7 @@ HAVE_H3 = "http_v3_module" in _v      # listen quic / HTTP-3
 HAVE_AUTH = "http_auth_request_module" in _v  # auth_request directive
 HAVE_SLICE = "http_slice_module" in _v  # slice directive
 HAVE_JA4T = sys.platform == "linux"   # TCP_SAVE_SYN / TCP_SAVED_SYN
+HAVE_DEBUG = "--with-debug" in _v     # error_log ... debug logs debug lines
 
 
 def _version(name):

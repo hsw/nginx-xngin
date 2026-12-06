@@ -337,6 +337,23 @@
   parallel run its own ports (CONTRIBUTING.md)
 
 ### Fixed
+- A verdict with an entry that does not decode (a truncated value, a
+  length past the end of the frame or of its KVL, an overlong varint)
+  applied the fields read before that entry and dropped the rest; the
+  request then got whatever action had been read by then (none: a 500).
+  Such a verdict now fails as a whole: none of it applies, the step's
+  `xngin_fail` policy answers (`close`: 503), `$xngin_error` is `proto`
+  and error.log names the agent. A response verdict fails the same
+  way; of an async verdict no field is taken, and it logs `proto` too.
+  A CONTROL frame with such an entry applied the op read before it; it
+  is now dropped as a whole and counted in `control_dropped`. The agent
+  conn stays open, except for a KVL nested past the depth limit, which
+  still closes it
+- A verdict entry of a value type the engine does not know dropped
+  every field after it. Tags 0x0D–0xFF are now reserved for later
+  types and framed like STR and BIN (SPEC §2.2): the engine skips such
+  an entry, with a debug log line, and applies the rest. AGENT_HELLO
+  and CONTROL frames skip it the same way, whatever its name
 - An allowed subrequest that was the active request (an
   `auth_request`, the first SSI include) was run a second time after
   the verdict resumed it. On freenginx 1.30 an included file served

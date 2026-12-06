@@ -88,6 +88,11 @@ Every value in a KV payload is: `type: u8` then the encoding below.
 UINT32 and UINT64 share one encoding; the engine and the SDKs accept either
 tag for an unsigned field.
 
+Tags 0x0D–0xFF are reserved for later types. A value with a reserved tag is
+encoded as STR and BIN are, varint byte-len + that many bytes, so a decoder
+that does not know the type can step over it; the engine skips such an entry,
+whatever its name, and decodes the rest of the payload.
+
 A STR or KV name that carries request or response data (e.g. header names
 and values, `host`, `uri`, `vars`) is passed as the engine received it and may
 not be valid UTF-8. Agents MUST NOT reject the frame for it; an SDK MAY decode
@@ -267,6 +272,11 @@ KV payload:
 
 A VERDICT with no `action` is a protocol error and MUST be treated as `deny 500`
 in blocking mode (fail-closed semantics inside the agent decision itself).
+A VERDICT with an entry that does not decode is a protocol error of another
+kind: the engine applies none of it. A blocking inspection, of the request or
+of a held response, then gets the step's `xngin_fail` policy; for an async
+step the exchange goes on unchanged and only the log records it
+(`err=proto`).
 
 Deny and redirect are terminal answers: the engine owns the response and
 ends the request — the upstream exchange is never started for a request
@@ -348,7 +358,8 @@ With `control_rate` set on the agent group, the engine applies at most
 that many CONTROL frames per conn per second and drops the rest (no
 limit by default). A ban the store has no room for is dropped too: a full
 store evicts the soonest-expiring ban of the same kind (`ban-ip` or
-`ban-ja4`), and with none to evict the new ban is not stored. Dropped ops
+`ban-ja4`), and with none to evict the new ban is not stored. A CONTROL
+frame with an entry that does not decode is dropped as a whole. Dropped ops
 are counted per group in `xngin_status` (`control_dropped`) and logged at
 `warn`, at most once a second per group.
 
