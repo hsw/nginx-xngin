@@ -180,7 +180,7 @@ v1 is `http-request`:
 | `method`      | STR          |                                           |
 | `scheme`      | STR          | `http` or `https`                         |
 | `host`        | STR          | Host header value, may be empty           |
-| `uri`         | STR          | original request URI incl. args           |
+| `uri`         | STR          | the client's request target, path and query (an absolute-form target's scheme and authority are not included). In a subrequest, and after a `rewrite` or an internal redirect (`try_files`, `index`, `error_page`, a named location), the request's current URI (as rewritten) instead, then `?` and the current args when there are any. The `http-response` NOTIFY (§4.5) always carries the client's target |
 | `http-version`| STR          | `1.0`, `1.1`, `2.0`, `3.0`                |
 | `headers`     | KVL          | lower-cased names; one entry per value    |
 | `src-ip`      | IPV4 / IPV6  |                                           |
@@ -425,7 +425,7 @@ engine used to enforce:
 | `status`      | UINT32  | response status; in a tap, the status the client gets |
 | `http-version`| STR     | request HTTP version, as in `http-request`   |
 | `method`      | STR     | original request method                      |
-| `uri`         | STR     | original request URI incl. args              |
+| `uri`         | STR     | the client's request target, path and query, as the `http-request` NOTIFY sends it without a rewrite or internal redirect (§4.1) |
 | `request-id`  | STR     | same id as the matching `http-request`; absent when the request had none |
 | `src-ip`      | IPV4 / IPV6 | client address; absent for a non-IP client (Unix socket) |
 | `headers`     | KVL     | response headers, lower-cased names; filtered by `xngin_header_include`/`xngin_header_exclude` except `content-encoding`, which is always sent when present at capture |

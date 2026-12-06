@@ -354,6 +354,11 @@
   types and framed like STR and BIN (SPEC §2.2): the engine skips such
   an entry, with a debug log line, and applies the rest. AGENT_HELLO
   and CONTROL frames skip it the same way, whatever its name
+- SPEC §4.1 said the `http-request` NOTIFY `uri` is the original
+  request URI. In a subrequest and after a rewrite or an internal
+  redirect the engine sends the request's current URI and args, and
+  the spec now says so; both NOTIFYs' `uri` rows also say that an
+  absolute-form target's scheme and authority are not included
 - An allowed subrequest that was the active request (an
   `auth_request`, the first SSI include) was run a second time after
   the verdict resumed it. On freenginx 1.30 an included file served
