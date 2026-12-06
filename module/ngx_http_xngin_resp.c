@@ -30,6 +30,8 @@ static ngx_uint_t                       ngx_http_xngin_slice_warned;
 /* resolves NULL when the running nginx lacks --with-http_slice_module */
 extern ngx_module_t ngx_http_slice_filter_module __attribute__((weak));
 extern ngx_module_t ngx_http_range_body_filter_module;
+/* its request ctx is an ngx_output_chain_ctx_t (tap_unlatch) */
+extern ngx_module_t ngx_http_copy_filter_module;
 
 
 #if (XNGIN_NGX_API >= 1029000)
@@ -116,8 +118,8 @@ ngx_http_xngin_early_hints_filter(ngx_http_request_t *r)
  * we sit directly below it, so copy_filter reads file-backed bodies into
  * memory when a filter asks (filter_need_in_memory): hold always does, a
  * tap with a nonzero window does for an upstream response (a
- * proxy_cache file or a spilled temp file).  A tapped static file keeps
- * its file bufs.
+ * proxy_cache file or a spilled temp file) until it has its bytes
+ * (tap_unlatch).  A tapped static file keeps its file bufs.
  */
 
 static ngx_int_t
@@ -1644,12 +1646,45 @@ ngx_http_xngin_chain_consume(ngx_chain_t *in)
 }
 
 
+/*
+ * The tap has its bytes (the cap is full, or the tap ended): undo its
+ * filter_need_in_memory, so copy_filter passes the rest of a file-backed
+ * body on as file bufs (sendfile) instead of reading all of it into
+ * memory.  copy_filter took the flag into its ctx, the core's
+ * ngx_output_chain_ctx_t, on its first call; ngx_output_chain_as_is()
+ * reads need_in_memory there for each buf it has not copied yet, so
+ * clearing it mid-body is safe, except while a copy is in flight:
+ * ctx->buf is then being filled by an aio or thread read (ctx->aio),
+ * and the buf it reads from would go on as a file buf with that read
+ * orphaned.  Such a call is skipped; the next one clears it.
+ */
+static void
+ngx_http_xngin_tap_unlatch(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
+{
+    ngx_output_chain_ctx_t  *oc;
+
+    oc = ngx_http_get_module_ctx(r, ngx_http_copy_filter_module);
+
+    if (oc != NULL) {
+        if (oc->buf != NULL || oc->aio) {
+            return;
+        }
+
+        oc->need_in_memory = 0;
+    }
+
+    r->filter_need_in_memory = 0;
+    ctx->tap_in_memory = 0;
+}
+
+
 ngx_int_t
 ngx_http_xngin_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
 {
-    ngx_http_xngin_ctx_t *ctx;
-    ngx_chain_t          *out;
-    ngx_int_t             rc;
+    ngx_http_xngin_ctx_t       *ctx, *rctx;
+    ngx_http_xngin_loc_conf_t  *lcf;
+    ngx_chain_t                *out;
+    ngx_int_t                   rc;
 
     ctx = ngx_http_get_module_ctx(r, ngx_http_xngin_module);
 
@@ -1662,6 +1697,21 @@ ngx_http_xngin_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
         && ctx->resp_ctx->state == XNAP_ST_SENT && in)
     {
         ngx_http_xngin_tap_body(r, ctx->resp_ctx, in);
+    }
+
+    /* the tap is full or over: the rest of the body need not be read
+       into memory.  At a full cap the tap is still open (state SENT)
+       until the next body buf, which may now come as a file buf and
+       ends it LAST|TRUNCATED like any file buf */
+    if (ctx->tap_in_memory) {
+        lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
+        rctx = ctx->resp_ctx;
+
+        if (rctx == NULL || !rctx->tap || rctx->state != XNAP_ST_SENT
+            || rctx->tap_len >= lcf->res_body_max)
+        {
+            ngx_http_xngin_tap_unlatch(r, ctx);
+        }
     }
 
     /* response round-trip buffering */
@@ -2000,14 +2050,18 @@ ngx_http_xngin_tap_open(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
        is written to the cache file first, a slow client spills it to a
        temp file): have copy_filter read them into memory, or the copy
        would end at the first one.  copy_filter latches this on its first
-       body call, so the rest of the body is read too, past the cap.
+       body call; the body filter clears it again once the tap has its
+       bytes (tap_unlatch).  Not when another filter (sub_filter, gzip,
+       ...) already asked for memory bufs: that is theirs to keep.
        A headers-only tap (xngin_res_body_max 0) copies nothing */
     lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
 
     if (rctx->body_stream && lcf->res_body_max
-        && ngx_http_xngin_resp_upstream(r))
+        && ngx_http_xngin_resp_upstream(r)
+        && !r->filter_need_in_memory && !r->main_filter_need_in_memory)
     {
         r->filter_need_in_memory = 1;
+        ctx->tap_in_memory = 1;
     }
 
     if (!rctx->body_stream) {

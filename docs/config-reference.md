@@ -226,11 +226,12 @@ for the agent.
     than the upstream sends). For a tap that opened with a body and a
     nonzero `xngin_res_body_max`, the module has nginx's copy filter read
     such buffers into memory, as hold does, so the agent gets the body
-    up to the cap. The cost is one more read of the whole body from the
-    file, past the cap and after the tap
-    ended (blocking unless `aio threads` is on, as for any file nginx
-    reads into memory), and nginx's `output_buffers` (default 2 × 32 KiB)
-    for each tapped response in flight.
+    up to the cap. Once the tap has the cap or ends, the rest goes on as
+    file buffers again. The cost is one more read of the first
+    `xngin_res_body_max` bytes, plus what nginx's `output_buffers`
+    (default 2 × 32 KiB) read ahead, from the file (blocking unless
+    `aio threads` is on, as for any file nginx reads into memory), and
+    those buffers for each tapped response in flight.
     The client is still sent the file with `sendfile` (`SSL_sendfile`
     under kTLS). A skipped or dropped tap reads nothing;
   - any other file body: static files, also after an internal redirect

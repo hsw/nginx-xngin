@@ -2,9 +2,10 @@
 sendfile on.
 
 Async mode (`xngin_response async`): a tapped upstream response is read
-into memory, so the agent gets the whole body up to the cap even where
-nginx would otherwise hand it on as file bufs (a cacheable MISS, a body
-spilled to a temp file).  Plain HTTP/1.1, HTTP/2 over TLS and kTLS.
+into memory up to the cap, so the agent gets the body up to the cap even
+where nginx would otherwise hand it on as file bufs (a cacheable MISS, a
+body spilled to a temp file); the rest goes on as file bufs.  Plain
+HTTP/1.1, HTTP/2 over TLS and kTLS.
 Static files keep sendfile: the tap does not read them.
 
 An async location does not tap a response served from the cache file (a
@@ -697,6 +698,97 @@ def test_tap_window_zero_cache_miss_not_read(cached, tmp_path, loc):
         assert reads == [], reads[:3]
     else:
         assert reads, "the 64 KiB tap read no file"
+    _no_alerts(s)
+
+
+# copy_filter's default output_buffers (2 32k): what it may read ahead
+# into memory before the tap is full
+OUTBUFS = 65536
+
+
+def _worker_rchar(s):
+    """bytes the nginx worker has read so far: /proc/<pid>/io rchar,
+    which read(), pread() and sendfile() all add to.  The test is
+    skipped where it is not readable"""
+    def worker(p):
+        with open(f"/proc/{p}/cmdline", "rb") as f:
+            return b"worker process" in f.read()
+
+    # the master's other children are the cache manager and loader
+    (pid,) = [p for p in s.worker_pids() if worker(p)]
+    try:
+        with open(f"/proc/{pid}/io") as f:
+            for ln in f:
+                k, v = ln.split(":")
+                if k == "rchar":
+                    return int(v)
+    except OSError:
+        pass
+    pytest.skip("/proc/<pid>/io not readable")
+
+
+def _h1_get_slow(port, path, slow, timeout=10):
+    """an HTTP/1.1 GET whose client reads the first `slow` bytes in
+    small, paced reads with a small receive buffer, so nginx's writes
+    stall while the tap is still copying; the body"""
+    c = socket.socket()
+    c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8192)
+    c.settimeout(timeout)
+    c.connect(("127.0.0.1", port))
+    c.sendall(f"GET {path} HTTP/1.1\r\nHost: localhost\r\n"
+              "Connection: close\r\n\r\n".encode())
+    buf = bytearray()
+    while True:
+        d = c.recv(4096 if len(buf) < slow else 1 << 18)
+        if not d:
+            break
+        buf += d
+        if len(buf) < slow:
+            time.sleep(0.002)
+    c.close()
+    msg = _h1_frame(bytes(buf))
+    assert msg is not None, bytes(buf[:300])
+    return msg[0], msg[1], msg[2]
+
+
+@pytest.mark.parametrize("aio", ["off", "threads"])
+@pytest.mark.parametrize("phase", ["miss", "hit", "miss1m"])
+@pytest.mark.parametrize("proto", ["h1", "h1slow", "h1ktls", "h2ktls"])
+def test_tap_cache_read_bounded_by_cap(cached, proto, phase, aio):
+    """a tapped cacheable response with sendfile on is read into memory
+    up to the cap (and what copy_filter reads ahead, output_buffers), not
+    in full: past that its file bufs go to the client by sendfile.  The
+    worker's rchar counts the body once for sendfile and, on a MISS, once
+    for the upstream read; a read into memory adds it once more.  The
+    agent gets the cap, the client the whole body.  miss1m: a 1 MiB cap,
+    so copy_filter's buffers turn over many times before it is full"""
+    if aio == "threads" and not _has_threads():
+        pytest.skip("nginx built without threads")
+    cap = CAP if phase != "miss1m" else 1 << 20
+    body = _body_of((4 << 20) + 12345 + 2 * cap)
+    loc = {"miss": "/t/", "hit": "/c/", "miss1m": "/tq/"}[phase]
+    wire = proto.replace("slow", "")
+    be, s = cached(wire, {"/o/r": _reply(body), "/t/r": _reply(body),
+                          "/tq/r": _reply(body)},
+                   srv_more=f"aio {aio}; ")
+    if phase == "hit":
+        _warm(s, wire, "/o/r", "r")
+
+    r0 = _worker_rchar(s)
+    if proto == "h1slow":
+        st, hd, got = _h1_get_slow(s.listen_port, f"{loc}r?k=r", 1 << 19)
+        tail = b""
+    else:
+        st, hd, got, tail, _ = _get_checked(s, proto, f"{loc}r?k=r")
+    rs = _agent_stream(s, f"{loc}r")
+    extra = _worker_rchar(s) - r0 - len(body) * (1 if phase == "hit" else 2)
+
+    assert st == 200 and hd.get("x-cache") == phase[:4].upper(), (st, hd)
+    assert got == body and tail == b""
+    _check_tap(rs, body, cap)
+    # the request, the agent's frames and the cache header: well under
+    # 64 KiB
+    assert extra <= cap + OUTBUFS + 65536, extra
     _no_alerts(s)
 
 

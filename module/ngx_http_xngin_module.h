@@ -603,6 +603,10 @@ struct ngx_http_xngin_ctx_s {
                                                 request step decided */
     unsigned                  tap_pending:1; /* NOTIFY in tap_pkt, not
                                                 queued yet (tap_open) */
+    unsigned                  tap_in_memory:1; /* req ctx: the tap set
+                                                filter_need_in_memory,
+                                                cleared once it has its
+                                                bytes (tap_unlatch) */
     size_t                    tap_len;       /* bytes copied to the agent */
     ngx_xnap_pkt_t           *tap_pkt;       /* malloc'd, not queued:
                                                 the pending NOTIFY until

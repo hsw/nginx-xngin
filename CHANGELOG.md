@@ -105,7 +105,7 @@
   agent conn has room, cut at 10 s or at the conn's send-queue mark
   (half of it on a group that also inspects requests). With
   `sendfile on` a tapped upstream body (a cacheable response, a cache
-  hit, a spilled body) is read into memory, unless
+  hit, a spilled body) is read into memory up to the cap, unless
   `xngin_res_body_max` is 0, and still sent with sendfile; a tapped
   static file ends the copy where its file-backed bytes start. Works
   without `xngin_enable`; stops with `xngin_response off`. SPEC §4.5.1,
