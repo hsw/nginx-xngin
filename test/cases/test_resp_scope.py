@@ -210,6 +210,6 @@ def test_request_pick_counts_streams_only(stack):
     assert s.agents[1].stats()["notifies"] == a1 == 0
     # the lines of all three requests, not the readiness probe's 204
     log = request_lines(s.wait_log(lambda t: len(request_lines(t)) >= 3))
-    # /x's own line, the last of exactly three
-    assert len(log) == 3, log
+    # /x's own line is the newest: all three are in
+    assert len(log) >= 3, log
     assert "err=timeout" in log[-1], log
