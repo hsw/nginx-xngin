@@ -167,6 +167,7 @@ jobs:
       # Stack.stop() waits for nginx to exit, so its counters are
       # written before the next step reads them
       XNGIN_COVERAGE: "1"
+      XNGIN_REQUIRE_CARGO: "1"
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -260,6 +261,7 @@ jobs:
       ASAN_LOG_DIR: ${{ github.workspace }}/asan-logs
       XNGIN_NGINX_BIN: ${{ github.workspace }}/install/sbin/nginx
       XNGIN_MODULE_SO: ${{ github.workspace }}/nginx-1.31.8/objs/ngx_http_xngin_module.so
+      XNGIN_REQUIRE_CARGO: "1"
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -383,6 +385,7 @@ jobs:
       AWSLC_TAG: v5.15.0
       NGINX_VER: 1.31.8
       XNGIN_AWSLC_WORK: ${{ github.workspace }}/awslc-work
+      XNGIN_REQUIRE_CARGO: "1"
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
