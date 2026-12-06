@@ -1,37 +1,14 @@
 """JA4 oracle: synthetic-ClientHello vectors + live-capture golden."""
 
 import re
-import struct
 
 import pytest
 
 import ja4
+from ja4 import build_ch, u16s
 
 JA4_RE = re.compile(r"^t[0-9a-z]{2}[di][0-9]{4}[0-9a-z]{2}"
                     r"_[0-9a-f]{12}_[0-9a-f]{12}$")
-
-
-def build_ch(ciphers, exts):
-    """Assemble a synthetic ClientHello handshake message
-    (4-byte handshake header + body), same wire format the engine
-    captures via SSL_CTX_set_msg_callback."""
-    b = bytearray()
-    b += struct.pack(">H", 0x0303)      # legacy_version
-    b += bytes(32)                      # random
-    b.append(0)                         # session_id len
-    b += struct.pack(">H", len(ciphers) * 2)
-    for c in ciphers:
-        b += struct.pack(">H", c)
-    b += bytes([1, 0])                  # compression: null only
-    eb = bytearray()
-    for et, data in exts.items():
-        eb += struct.pack(">H", et) + struct.pack(">H", len(data)) + data
-    b += struct.pack(">H", len(eb)) + eb
-    return bytes([0x01]) + len(b).to_bytes(3, "big") + bytes(b)
-
-
-def u16s(*vals):
-    return b"".join(struct.pack(">H", v) for v in vals)
 
 
 def test_ja4_full():
@@ -158,6 +135,18 @@ def test_ja4_alpn_edges():
         exts = {0x0010: al} if al is not None else {}
         j, _ = ja4.compute_ja4(build_ch([0x1301], exts))
         assert j[8:10] == want, f"{al}: {j[:10]}"
+
+
+def test_ja4_repeated_extension_counts_each_time():
+    """a repeated extension type counts and lists once per occurrence,
+    as on the wire (the C engine walks the bytes the same way)"""
+    sv = bytes([2]) + u16s(0x0304)
+    exts = [(0x002b, sv), (0x00ff, b""), (0x00ff, b"\x01"), (0x0017, b"")]
+    j, jr = ja4.compute_ja4(build_ch([0x1301], exts))
+    assert j[:10] == "t13i010400"
+    assert jr == "t13i010400_1301_0017,002b,00ff,00ff"
+    o, orr = ja4.compute_ja4one(build_ch([0x1301], exts))
+    assert orr == "t13i010400_1301_0017,002b,00ff,00ff"
 
 
 def test_ja4_empty_sni():

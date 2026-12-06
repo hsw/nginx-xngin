@@ -20,6 +20,7 @@ anyway). transport lets callers emit the 'q' JA4_a char for QUIC.
 """
 
 import hashlib
+import struct
 
 EXT_SNI, EXT_SIGALGS, EXT_ALPN, EXT_SUPVERS = 0x0000, 0x000d, 0x0010, 0x002b
 EXT_PSK, EXT_PAD = 0x0029, 0x0015
@@ -85,7 +86,9 @@ def parse_ch(raw):
     ncomp = body[pos]
     pos += 1 + ncomp                               # compression methods
 
-    exts = {}
+    # exts: the data of each type's last occurrence; ext_types: every
+    # occurrence in wire order (a repeated type counts each time)
+    exts, ext_types = {}, []
     if pos < len(body):                            # ext block is optional
         elen = _u16(body, pos)
         pos += 2
@@ -93,9 +96,11 @@ def parse_ch(raw):
         while pos + 4 <= end:
             et, edl = _u16(body, pos), _u16(body, pos + 2)
             exts[et] = body[pos + 4:pos + 4 + edl]
+            ext_types.append(et)
             pos += 4 + edl
 
-    return {"ver": legacy_ver, "ciphers": ciphers, "exts": exts}
+    return {"ver": legacy_ver, "ciphers": ciphers, "exts": exts,
+            "ext_types": ext_types}
 
 
 def compute_ja4(raw, transport="t"):
@@ -104,9 +109,9 @@ def compute_ja4(raw, transport="t"):
     exts = ch["exts"]
 
     ciphers = sorted(c for c in ch["ciphers"] if not _is_grease(c))
-    ext_types = sorted(e for e in exts
+    ext_types = sorted(e for e in ch["ext_types"]
                        if not _is_grease(e) and e not in (EXT_SNI, EXT_ALPN))
-    ext_total = sum(1 for e in exts if not _is_grease(e))
+    ext_total = sum(1 for e in ch["ext_types"] if not _is_grease(e))
 
     # spec: supported_versions wins; else the ClientHello
     # legacy_version (FoxIO/Wireshark semantics).
@@ -160,7 +165,7 @@ def compute_ja4one(raw, transport="t"):
     exts = ch["exts"]
 
     ciphers = sorted(c for c in ch["ciphers"] if not _is_grease(c))
-    ext_one = sorted(e for e in exts
+    ext_one = sorted(e for e in ch["ext_types"]
                      if not _is_grease(e)
                      and e not in (EXT_SNI, EXT_ALPN, EXT_PSK, EXT_PAD))
 
@@ -195,3 +200,27 @@ def compute_ja4one(raw, transport="t"):
     if s_raw:
         ja4one_r += f"_{s_raw}"
     return (f"{ja4one_a}_{_hash12(b_raw)}_{_hash12(o_raw)}", ja4one_r)
+
+
+def u16s(*vals):
+    return b"".join(struct.pack(">H", v) for v in vals)
+
+
+def build_ch(ciphers, exts, legacy_version=0x0303):
+    """Assemble a synthetic ClientHello handshake message (4-byte
+    handshake header + body), the wire format the engine captures via
+    SSL_CTX_set_msg_callback. exts: a dict, or a list of (type, data)
+    pairs when a type repeats."""
+    b = bytearray()
+    b += struct.pack(">H", legacy_version)
+    b += bytes(32)                      # random
+    b.append(0)                         # session_id len
+    b += struct.pack(">H", len(ciphers) * 2)
+    for c in ciphers:
+        b += struct.pack(">H", c)
+    b += bytes([1, 0])                  # compression: null only
+    eb = bytearray()
+    for et, data in (exts.items() if isinstance(exts, dict) else exts):
+        eb += struct.pack(">H", et) + struct.pack(">H", len(data)) + data
+    b += struct.pack(">H", len(eb)) + eb
+    return bytes([0x01]) + len(b).to_bytes(3, "big") + bytes(b)
