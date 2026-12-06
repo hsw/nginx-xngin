@@ -270,6 +270,7 @@ typedef struct ngx_http_xngin_ctx_s   ngx_http_xngin_ctx_t;
 typedef struct ngx_http_xngin_conn_s  ngx_http_xngin_conn_t;
 typedef struct ngx_http_xngin_agent_s ngx_http_xngin_agent_t;
 typedef struct ngx_http_xngin_group_s ngx_http_xngin_group_t;
+typedef struct ngx_http_xngin_tap_hook_s ngx_http_xngin_tap_hook_t;
 
 typedef struct ngx_xnap_pkt_s {
     struct ngx_xnap_pkt_s *next;
@@ -603,7 +604,20 @@ struct ngx_http_xngin_ctx_s {
                                                 request step decided */
     unsigned                  tap_pending:1; /* NOTIFY in tap_pkt, not
                                                 queued yet (tap_open) */
+    unsigned                  tap_input:1;   /* the body can be tapped at
+                                                the upstream input: a
+                                                live buffered upstream
+                                                (tap_start) */
+    unsigned                  tap_src_pipe:1; /* the copy runs at the
+                                                upstream input (the pipe
+                                                filter); the body filter
+                                                only watches for the end */
     size_t                    tap_len;       /* bytes copied to the agent */
+    size_t                    tap_max;       /* xngin_res_body_max at
+                                                tap_start */
+    ngx_http_xngin_tap_hook_t *tap_hook;     /* the upstream-input hook
+                                                feeding this tap, until
+                                                the tap ends */
     ngx_xnap_pkt_t           *tap_pkt;       /* malloc'd, not queued:
                                                 the pending NOTIFY until
                                                 tap_open, then the BODY

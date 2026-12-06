@@ -600,14 +600,16 @@ def test_tap_prefix_truncated_cl_chunked_close(stack):
                                   "no_temp_file_timeout"])
 def test_tap_body_over_proxy_buffers_temp_file(stack, mode):
     """upstream faster than the client: the proxied body spills to a
-    temp file.  sendfile off: nginx reads it back into memory, at the
-    client's pace, and the tap copies the whole prefix unless the client
-    holds it past xngin_tap_timeout; sendfile on: the copy ends at the
-    first file-backed buf (LAST|TRUNCATED, counted in tap_trunc), the
-    tap never reads the file.  proxy_max_temp_file_size 0: nothing spills, nginx
-    reads the upstream at the client's pace and the tap copies it all,
-    unless the client holds it past xngin_tap_timeout, which ends it
-    LAST|TRUNCATED.  The client gets the same bytes in each case"""
+    temp file.  The tap copies it as it arrives from the upstream, before
+    nginx writes it to the file, so the agent has all of it whatever the
+    client does and wherever nginx sends it from (sendfile off: read
+    back into memory; sendfile on: file bufs); the tap never reads the
+    file.  It ends LAST once the upstream body ended: at the client's
+    last buf, or at xngin_tap_timeout while the client still reads.
+    proxy_max_temp_file_size 0: nothing spills, nginx reads the upstream
+    at the client's pace and the tap copies it all, unless the client
+    holds it past xngin_tap_timeout, which ends it LAST|TRUNCATED.  The
+    client gets the same bytes in each case"""
     src = _big_html() * 40          # ~8 MiB: beyond loopback buffering
     no_temp = mode.startswith("no_temp_file")
     temp = "0" if no_temp else "10m"
@@ -626,7 +628,7 @@ def test_tap_body_over_proxy_buffers_temp_file(stack, mode):
         # the proxied body went through a temp file (warn level)
         spilled = "buffered to a temporary file" in s.error_log()
         assert spilled == (not no_temp)
-        if mode in ("sendfile_off", "no_temp_file"):
+        if mode != "no_temp_file_timeout":
             _check_prefix(s, "/t/tf", src, cap=16 << 20)
             assert group_stat(s)["tap_trunc"] == 0
             return
@@ -1802,15 +1804,19 @@ def test_tap_never_reads_file_backed_body(stack, tmp_path):
 
 
 def test_tap_slow_clients_never_starve_requests(stack):
-    """taps paced by clients that don't read hold their stream slots:
-    they may take at most half a conn's max-streams, so request
+    """slow taps (clients that don't read, a slow upstream) hold their
+    stream slots: they may take at most half a conn's max-streams, so request
     inspection keeps working, and a deadline ends them with what the
     agent already has (LAST|TRUNCATED).  The send queue is large enough
-    that its half mark does not cut them first"""
+    that its half mark does not cut them first.  A buffered upstream
+    body is tapped as it arrives from the upstream, whatever the client
+    does, so the upstream paces these taps here: it sends the ~8 MiB in
+    ~13 s, and at the deadline each tap holds less than its 7 MiB cap"""
     src = _big_html() * 40          # ~8 MiB: beyond loopback buffering
     be, s = _tap(stack, {"/t/slow": {"headers": {"Content-Type":
                                                  "text/html"},
-                                     "body": src}},
+                                     "body": src, "chunk": 65536,
+                                     "pace": 0.1}},
                  extra="xngin_res_body_max 7m;",
                  group_extra="max_streams 4; send_queue 64m;")
     cs = []
@@ -2775,12 +2781,13 @@ def test_tap_abort_frees_the_stream(stack, tmp_path, how):
     LAST and no BODY after it, the engine waits for no verdict and the
     stream slot is freed, so the next tap on the one conn completes; the
     tap counts in tap_sent only.
-    client_gone: the client closes mid-body.  client_gone_cached: the
-    same with proxy_ignore_client_abort and proxy_cache, so nginx reads
-    the upstream body to the end for the cache: still ABORT, not LAST.
-    Once the client write fails nginx passes no more body down the
-    filter chain, so the tap never sees the last buf; the request ends
-    at upstream EOF.  upstream_cut: the upstream closes early"""
+    client_gone: the client closes mid-body.  upstream_cut: the upstream
+    closes early.  client_gone_cached: the client closes mid-body with
+    proxy_ignore_client_abort and proxy_cache, so nginx reads the
+    upstream body to the end for the cache; the tap copies it from the
+    upstream and ends LAST with the whole body at the request's end
+    (once the client write fails nginx passes no more body down the
+    filter chain, so no last buf comes)"""
     src = _big_html() * 4
     ct = {"Content-Type": "text/html"}
     extra, main = "xngin_res_body_max 4m;", ""
@@ -2808,8 +2815,15 @@ def test_tap_abort_frees_the_stream(stack, tmp_path, how):
             c.close()
         stats, rs = _one(s, "/t/ab", timeout=15)
         assert len(rs) == 1, rs
-        _aborted(rs[0], src)
-        assert stats["aborts"] == 1 and stats["verdicts"] == 0, stats
+        if how == "client_gone_cached":
+            r = rs[0]
+            assert r["last"] and r["lasts"] == 1 and not r["trunc"], r
+            assert not r["aborted"] and r["len"] == len(src), r
+            assert r["sha"] == hashlib.sha256(src).hexdigest(), r
+            assert stats["aborts"] == 0 and stats["verdicts"] == 1, stats
+        else:
+            _aborted(rs[0], src)
+            assert stats["aborts"] == 1 and stats["verdicts"] == 0, stats
         if how == "client_gone_cached":
             # read to the end for the cache (the backend logs the reply
             # after its last pace sleep, which may trail the ABORT)
@@ -2820,7 +2834,8 @@ def test_tap_abort_frees_the_stream(stack, tmp_path, how):
         assert _conn_streams(s) == [0]
         _next_tap_works(s, "/t/ok", HTML)
         stats = s.agents[0].stats()
-        assert stats["verdicts"] == 1, stats    # /t/ok's, at its LAST
+        # /t/ok's, at its LAST (and /t/ab's when it ended LAST)
+        assert stats["verdicts"] == 1 + (how == "client_gone_cached"), stats
         _no_stray_frames(stats)
         assert _tap_counts(s) == {"tap_sent": 2, "tap_trunc": 0,
                                   "tap_dropped": 0}

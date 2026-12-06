@@ -1,15 +1,17 @@
 """Response inspection on proxied responses served from proxy_cache, with
 sendfile on.
 
-Async mode (`xngin_response async`): the tap copies only body bytes
-nginx holds in memory and never reads a file.  With sendfile on a plain
-or kTLS connection nginx hands a cacheable MISS (from byte 0), a cache
-HIT or STALE answer and a body spilled to a temp file on as file bufs:
-the tap ends LAST|TRUNCATED at the first one, tap_trunc counts it, and
-the client gets the same bytes as without xngin.  A tapped response
-reads no more file bytes than an untapped one.  Under TLS without kTLS
-nginx reads those bodies into memory itself, and the tap copies them up
-to the cap.  Static files are tapped the same way.
+Async mode (`xngin_response async`): the tap never reads a file.  A
+body fetched from a buffered upstream (a cacheable MISS, a BYPASS, a
+body spilled to a temp file) is copied where it arrives from the
+upstream, before nginx writes it to the cache or temp file: up to the
+cap, whatever the client gets.  With sendfile on a plain or kTLS
+connection nginx hands a cache HIT or STALE answer on as file bufs: the
+tap ends LAST|TRUNCATED at the first one, tap_trunc counts it, and the
+client gets the same bytes as without xngin.  A tapped response reads
+no more file bytes than an untapped one.  Under TLS without kTLS nginx
+reads a HIT into memory itself, and the tap copies it up to the cap.
+Static files are tapped the same way.
 
 Hold mode (`xngin_response on`): a cache HIT or a STALE answer of any
 size is held, inspected in full and then released or denied as a whole,
@@ -664,20 +666,21 @@ def _file_trunc(proto, body, cap=CAP):
 
 @pytest.mark.parametrize("size", list(SIZES))
 @pytest.mark.parametrize("proto", TAP_PROTOS)
-def test_tap_cache_miss_file_bufs_truncated(cached, proto, size):
+def test_tap_cache_miss_tapped_from_upstream(cached, proto, size):
     """a cacheable MISS with sendfile on: nginx writes the body to the
-    cache temp file and sends it from there, so a plain or kTLS tap ends
-    LAST|TRUNCATED before any body byte and tap_trunc counts it; the
-    client gets the whole body, and the response is stored as without
-    xngin (the observer location gets a HIT)"""
+    cache temp file and sends it from there, while the tap copies it as
+    it arrives from the upstream: up to the cap, LAST (LAST|TRUNCATED
+    over the cap) on every connection; the client gets the whole body,
+    and the response is stored as without xngin (the observer location
+    gets a HIT)"""
     body = _body_of(SIZES[size])
     be, s = cached(proto, {"/t/m": _reply(body)})
     st, hd, got, tail, _ = _get_checked(s, proto, "/t/m?k=m")
     assert st == 200 and hd.get("x-cache") == "MISS", (st, hd)
     assert got == body and tail == b""
 
-    _check_file_tap(_agent_stream(s, "/t/m"), body, proto)
-    assert group_stat(s)["tap_trunc"] == _file_trunc(proto, body)
+    _check_tap(_agent_stream(s, "/t/m"), body)
+    assert group_stat(s)["tap_trunc"] == int(len(body) > CAP)
 
     st, hd, got, _, _ = _get(s, proto, "/o/m?k=m")
     assert st == 200 and hd.get("x-cache") == "HIT" and got == body
@@ -696,8 +699,8 @@ def test_tap_cache_miss_settings(cached, setting):
     the cache file and not tapped; with proxy_buffering off,
     proxy_cache_bypass skips the lookup and the body is tapped again.
     proxy_max_temp_file_size 0 still has nginx write a cacheable response
-    to the cache temp file: the tap ends LAST|TRUNCATED and the response
-    is stored.  sendfile off: nginx
+    to the cache temp file: the tap copies it from the upstream up to
+    the cap and the response is stored.  sendfile off: nginx
     reads the cache temp file into memory for the client, the tap copies
     the MISS and then the HIT up to the cap"""
     loc = {"no_cache": "/tn/", "unbuffered": "/tb/", "no_temp_file": "/tm/",
@@ -721,7 +724,7 @@ def test_tap_cache_miss_settings(cached, setting):
         _check_tap(rs, body)
         _hit_tapped(s, "h1", loc, "m", body, 1, memory=True)
     else:
-        _check_file_tap(rs, body, "h1")
+        _check_tap(rs, body)
         assert _observed(s, "h1", "m", body) == "HIT"
     assert group_stat(s)["tap_trunc"] == {"no_temp_file": 1,
                                           "unbuffered": 3}.get(setting, 2)
@@ -733,20 +736,17 @@ def test_tap_cache_unbuffered_x_accel_buffering(cached, ignored):
     """proxy_buffering off and an upstream that answers
     X-Accel-Buffering: yes (h1): nginx buffers that response after all,
     so a cacheable MISS and a proxy_cache_bypass refill are stored and
-    sent from the cache temp file, and the tap ends LAST|TRUNCATED
-    before any body byte.  proxy_ignore_headers X-Accel-Buffering keeps
-    buffering off: both are tapped up to the cap and the MISS is not
-    stored"""
+    sent from the cache temp file, and the tap copies them from the
+    upstream up to the cap.  proxy_ignore_headers X-Accel-Buffering
+    keeps buffering off: both are tapped up to the cap from the body
+    filter and the MISS is not stored"""
     loc = "/ty/" if ignored else "/tb/"
     body = _body_of(SIZES["1m"])
     hdrs = dict(CC, **{"X-Accel-Buffering": "yes"})
     be, s = cached("h1", _routes("m", _reply(body, headers=hdrs), loc))
 
     def check(rs):
-        if ignored:
-            _check_tap(rs, body)
-        else:
-            _check_file_tap(rs, body, "h1")
+        _check_tap(rs, body)
 
     st, hd, got, tail, _ = _get(s, "h1", f"{loc}m?k=m")
     assert st == 200 and hd.get("x-cache") == "MISS", (st, hd)
@@ -930,9 +930,10 @@ def test_tap_reads_no_file(cached, tmp_path, proto, phase, aio):
     assert len(rs) == 1, rs
     r = rs[0]
     assert r["last"] and r["trunc"] and not r["aborted"], r
-    assert r["len"] <= cap and r["sha"] == _sha(body[:r["len"]]), r
-    if phase != "spill":
-        assert r["len"] == 0, r
+    # a MISS and a spill: the cap, copied from the upstream; a HIT: the
+    # copy ends at the cache file's first buf
+    assert r["len"] == (0 if hit else cap), r
+    assert r["sha"] == _sha(body[:r["len"]]), r
     _no_alerts(s)
 
 
@@ -1145,9 +1146,9 @@ def test_tap_cache_hit_tapped(cached, proto, warmed):
     else:
         st, hd, got, _, _ = _get_checked(s, proto, "/t/a?k=a")
         assert st == 200 and hd.get("x-cache") == "MISS" and got == body
-        _check_file_tap(_agent_stream(s, "/t/a"), body, proto)
+        # copied from the upstream: the whole 64 KiB body, LAST
+        _check_tap(_agent_stream(s, "/t/a"), body)
     misses = 0 if warmed == "observer" else 1
-    trunc = _file_trunc(proto, body)
     assert _taps(s) == (misses, 0)
 
     st, hd, got, tail, _ = _get_checked(s, proto, "/t/a?k=a")
@@ -1159,7 +1160,7 @@ def test_tap_cache_hit_tapped(cached, proto, warmed):
     assert len(rs) == misses + 1, rs
     _check_file_tap(rs[-1:], body, proto)
     assert _taps(s) == (misses + 1, 0)
-    assert group_stat(s)["tap_trunc"] == trunc * (misses + 1)
+    assert group_stat(s)["tap_trunc"] == _file_trunc(proto, body)
     _no_alerts(s)
 
 
@@ -1671,9 +1672,9 @@ def test_tap_queue_cut_miss_stored(cached):
 def test_tap_range_window_miss_stored(cached, sendfile):
     """a Range request on a cacheable MISS (the upstream allows ranges):
     nginx fetches and stores the whole response and answers the window
-    from the cache temp file, so the tap (h1, sendfile) ends with an
-    empty LAST|TRUNCATED; with sendfile off nginx reads the window into
-    memory and the tap has exactly it.  The tap changes neither the
+    from the cache temp file (sendfile off: read into memory); the tap
+    copies the fetched body from byte 0 as it arrives from the upstream
+    and ends LAST once the fetch completes.  The tap changes neither the
     answer nor the stored entry.  The HIT on the tap location is
     tapped"""
     loc = "/t/" if sendfile == "on" else "/to/"
@@ -1684,11 +1685,7 @@ def test_tap_range_window_miss_stored(cached, sendfile):
     st, hd, got, _ = raw_get(s.listen_port, f"{loc}r?k=r", headers=rng)
     assert st == 206 and hd.get("x-cache") == "MISS", (st, hd)
     assert got == body[100:200]
-    rs = _agent_stream(s, f"{loc}r")
-    if sendfile == "on":
-        _check_file_tap(rs, got, "h1")
-    else:
-        _check_tap(rs, got)
+    _check_tap(_agent_stream(s, f"{loc}r"), body)
 
     # a location without xngin answers the same from the stored entry
     st, hd, got2, _ = raw_get(s.listen_port, "/o/r?k=r", headers=rng)
@@ -2085,8 +2082,7 @@ def test_tap_cache_hit_x_accel_to_proxied(cached):
 def test_tap_cache_bypass_tapped(cached, proto):
     """proxy_cache_bypass over a stored entry: the response comes from
     the upstream (BYPASS) and nginx stores it again, so it is tapped like
-    a MISS: h1 ends LAST|TRUNCATED at the cache temp file, h2 over TLS
-    gets the body up to the cap"""
+    a MISS: from the upstream, up to the cap"""
     body = _body_of(SIZES["1m"])
     be, s = cached(proto, _routes("a", _reply(body), "/t/"))
     _warm(s, proto, "/o/a", "a")
@@ -2094,7 +2090,7 @@ def test_tap_cache_bypass_tapped(cached, proto):
     st, hd, got, tail, _ = _get(s, proto, "/t/a?k=a&b=1")
     assert st == 200 and hd.get("x-cache") == "BYPASS", (st, hd)
     assert got == body and tail == b""
-    _check_file_tap(_agent_stream(s, "/t/a"), body, proto)
+    _check_tap(_agent_stream(s, "/t/a"), body)
     assert group_stat(s)["tap_trunc"] == 1
     assert _fetches(be) == ["/o/a?k=a", "/t/a?k=a&b=1"], be.hits
     _no_alerts(s)

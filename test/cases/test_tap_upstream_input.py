@@ -62,12 +62,6 @@ RANGES = dict(CC, **{"Accept-Ranges": "bytes"})
 NOCC = {"Content-Type": "text/html"}
 JPEG = {"Content-Type": "image/jpeg", "Cache-Control": "max-age=600"}
 
-# what the base (a tap in the body filter, ending at the first file buf)
-# gets wrong; strict: a pass means the input tap is in
-XF = pytest.mark.xfail(strict=True, raises=AssertionError,
-                       reason="the tap reads the body filter, not the "
-                              "upstream input")
-
 # the response headers a client answer is compared on
 CMP_HEADERS = ("content-type", "content-length", "content-range",
                "transfer-encoding", "accept-ranges", "cache-control",
@@ -311,9 +305,8 @@ def _no_alerts(s):
 
 @pytest.mark.parametrize("size", [SMALL, BIG], ids=["256k", "3m"])
 @pytest.mark.parametrize("mode", ["cl", "chunked"])
-@pytest.mark.parametrize("loc", [pytest.param("/t/", marks=XF,
-                                              id="sendfile"),
-                                 pytest.param("/to/", id="sendfile_off")])
+@pytest.mark.parametrize("loc", ["/t/", "/to/"],
+                         ids=["sendfile", "sendfile_off"])
 def test_miss_tapped_from_upstream(itap, loc, mode, size):
     """a cacheable MISS: the agent has the upstream body up to the cap
     (hash), the tap ends LAST (LAST|TRUNCATED only at the cap), the
@@ -336,7 +329,6 @@ def test_miss_tapped_from_upstream(itap, loc, mode, size):
 
 # ---- spill for a stalled client -----------------------------------------
 
-@XF
 @pytest.mark.parametrize("mode", ["cl", "chunked"])
 def test_spill_stalled_client_full_cap(itap, mode):
     """an uncached body larger than the cap, the client reads nothing:
@@ -368,7 +360,6 @@ def test_spill_stalled_client_full_cap(itap, mode):
 
 # ---- Range answered by nginx --------------------------------------------
 
-@XF
 @pytest.mark.parametrize("kind", ["cache", "force_ranges"])
 def test_range_window_tapped_to_upstream_end(itap, kind):
     """bytes=0-9 on a 256 KiB body, answered by nginx (a cacheable MISS,
@@ -419,7 +410,6 @@ def test_range_window_tapped_to_upstream_end(itap, kind):
 
 # ---- client gone during a cacheable fetch -------------------------------
 
-@XF
 @pytest.mark.parametrize("loc", ["/t/", "/to/"], ids=["sendfile",
                                                       "sendfile_off"])
 def test_client_abort_cacheable_fetch(itap, loc):
@@ -452,7 +442,6 @@ def test_client_abort_cacheable_fetch(itap, loc):
 
 # ---- filter-finalized response ------------------------------------------
 
-@XF
 def test_image_filter_finalized_original_stream_last(itap):
     """image_filter test on a cacheable non-image body sent as
     image/jpeg (the upstream held after 4 KiB): image_filter answers 415
