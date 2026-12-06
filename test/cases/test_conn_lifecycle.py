@@ -1,6 +1,8 @@
-"""Agent conn lifecycle: an agent that never sends AGENT_HELLO, and a
-DISCON from the agent. Requests on the conn follow the fail policy (or
-a retry on another agent), and the conn reconnects."""
+"""Agent conn lifecycle: an agent that never sends AGENT_HELLO, a
+DISCON from the agent, and an agent that dies. Requests on the conn
+follow the fail policy (or a retry on another agent), the conn
+reconnects, and `balance hash` keys move only off the agent that is
+down."""
 
 import threading
 import time
@@ -172,3 +174,84 @@ def test_discon_retries_on_backup_agent(stack):
     assert s.request("/ok")[0] == 200
     assert _line(s, "/ok") == f"200 err=- agent={a0.addr}"
     assert a1.fresh_stats()["notifies"] == 1
+
+
+# ------------------------------------------------------- agent death
+
+
+def test_verdict_retried_when_agent_dies(stack):
+    """Two agents, no backup: the first takes the request and holds it
+    without a verdict, then its process dies. The request is sent again
+    to the other agent and gets its verdict at once, not at
+    xngin_timeout."""
+    hold = {"default": {"action": "deny", "status": 418}, "rules": [
+        {"match": {"uri_contains": "/hold"}, "behavior": {"drop": True}}]}
+    other = {"default": {"action": "deny", "status": 409}, "rules": []}
+    s = _stack(stack, [hold, other], timeout="5s", fail="close").start()
+    a0, a1 = s.agents
+    res = {}
+
+    def hold_req():
+        res["status"] = s.request("/hold")[0]
+        res["end"] = time.monotonic()
+
+    th = threading.Thread(target=hold_req)
+    th.start()
+    try:
+        cs = stacklib.poll(lambda: _conns(s, a0.addr),
+                           lambda cs: sum(c["streams"] for c in cs) == 1,
+                           3.0)
+        assert sum(c["streams"] for c in cs) == 1, cs
+        st = stacklib.poll(a0.stats, lambda st: st.get("notifies") == 1,
+                           3.0)
+        assert st.get("notifies") == 1, st
+        a0.kill()
+        killed = time.monotonic()
+    finally:
+        th.join(10)
+    assert res["status"] == 409, res
+    assert res["end"] - killed < 2.0, f"took {res['end'] - killed:.2f}s"
+    assert _line(s, "/hold") == f"409 err=- agent={a1.addr}"
+    assert a1.fresh_stats()["notifies"] == 1
+
+
+def _hash_pass(s, n, keys):
+    """{key: (status, agent)} of one request per key"""
+    out = {}
+    for k in keys:
+        uri = f"/{n}/{k}"
+        st = s.request(f"{uri}?k={k}")[0]
+        status, err, agent = _line(s, uri).split(" ")
+        assert (str(st), err) == (status, "err=-"), (uri, st, err)
+        out[k] = (st, agent.split("=", 1)[1])
+    return out
+
+
+def test_balance_hash_with_agent_down(stack):
+    """balance hash under fail open: while one agent is down its keys
+    land on the other agent and get its verdict, none fails by policy,
+    and the other agent's keys stay where they were. Back up, the agent
+    gets its own keys again."""
+    s = _stack(stack, [{"default": {"action": "deny", "status": 418},
+                        "rules": []},
+                       {"default": {"action": "deny", "status": 419},
+                        "rules": []}],
+               fail="open", group_extra="balance hash $arg_k;").start()
+    a0, a1 = s.agents
+    keys = [f"k{i}" for i in range(16)]
+    want = {a0.addr: 418, a1.addr: 419}
+    first = _hash_pass(s, 1, keys)
+    for k, (st, agent) in first.items():
+        assert want[agent] == st, (k, st, agent)
+    assert {a for _, a in first.values()} == set(want), first
+
+    a0.kill()
+    cs = stacklib.poll(lambda: _conns(s, a0.addr),
+                       lambda cs: not any(c["ready"] for c in cs), 3.0)
+    assert not any(c["ready"] for c in cs), cs
+    down = _hash_pass(s, 2, keys)
+    assert down == {k: (419, a1.addr) for k in keys}, down
+
+    a0.start(s.root)
+    _wait_reconnected(s, a0, conns=1)    # a new stub counts from 0
+    assert _hash_pass(s, 3, keys) == first

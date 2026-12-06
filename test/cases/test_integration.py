@@ -13,6 +13,7 @@ import pytest
 
 import h2fp as h2
 import stacklib
+from dnsstub import DnsStub
 from resp_tap_util import wait_stats
 
 requires_h2 = pytest.mark.skipif(
@@ -2008,60 +2009,6 @@ def test_balance_hash(stack):
     assert st1 in (418, 419)
 
 
-def _dns_reply(q, ip):
-    """minimal answer echoing the question section; A queries get an A
-    record, anything else (e.g. AAAA) gets an empty NOERROR."""
-    import struct
-    if len(q) < 12:
-        return None
-    i = 12
-    while i < len(q) and q[i]:
-        i += q[i] + 1
-    i += 1                      # root label
-    qtype = struct.unpack(">H", q[i:i + 2])[0] if i + 2 <= len(q) else 0
-    i += 4                      # qtype + qclass
-    if i > len(q):
-        return None
-    hdr = bytearray(q[:12])
-    hdr[2] = 0x81
-    hdr[3] = 0x80
-    hdr[8] = hdr[9] = hdr[10] = hdr[11] = 0
-    if qtype == 1:              # A
-        hdr[6] = 0
-        hdr[7] = 1
-        ans = (b"\xc0\x0c" + struct.pack(">HHIH", 1, 1, 1, 4)
-               + socket.inet_aton(ip))
-        return bytes(hdr) + q[12:i] + ans
-    hdr[6] = hdr[7] = 0         # no records for other qtypes
-    return bytes(hdr) + q[12:i]
-
-
-class _DnsStub:
-    """one-question DNS responder; answer_ip() decides per query."""
-
-    def __init__(self, answer_ip):
-        from stacklib import free_port
-        self.answer_ip = answer_ip
-        self.port = free_port()
-        self.queries = 0
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.sock.bind(("127.0.0.1", self.port))
-        import threading
-        self.t = threading.Thread(target=self._run, daemon=True)
-        self.t.start()
-
-    def _run(self):
-        while True:
-            try:
-                data, peer = self.sock.recvfrom(512)
-            except OSError:
-                return
-            self.queries += 1
-            resp = _dns_reply(data, self.answer_ip())
-            if resp:
-                self.sock.sendto(resp, peer)
-
-
 def test_resolve_rediscovery(stack):
     """server ... resolve: unresolvable at config load, then DNS brings
     up the right address after a refresh."""
@@ -2073,7 +2020,7 @@ def test_resolve_rediscovery(stack):
         # the conn bound to the stale IP must be recycled
         return "10.255.255.1" if state["n"] <= 2 else "127.0.0.1"
 
-    dns = _DnsStub(answer)
+    dns = DnsStub(answer)
     s = stack(agents_rules=[ALLOW], tcp_agents=True,
               server_hosts=["agent.test"],
               server_suffix=[" resolve"],
@@ -2098,7 +2045,7 @@ def test_resolve_uses_resolver_of_a_later_server(stack):
     later one with it re-resolves through the configured one: a server
     with no resolver has none, even where the server (Angie) gives
     every location one built from /etc/resolv.conf"""
-    dns = _DnsStub(lambda: "127.0.0.1")
+    dns = DnsStub(lambda: "127.0.0.1")
     port = stacklib.free_port()
     s = stack(agents_rules=[ALLOW], tcp_agents=True,
               server_hosts=["agent.test"], server_suffix=[" resolve"],
@@ -2168,7 +2115,7 @@ def test_reresolve_of_connecting_conn_still_holds(stack):
         # the first resolution (A + AAAA query) answers 127.0.0.2
         return "127.0.0.2" if state["n"] <= 2 else "127.0.0.1"
 
-    dns = _DnsStub(answer)
+    dns = DnsStub(answer)
     s = stack(agents_rules=[dict(ALLOW, hello_delay=1.0)], tcp_agents=True,
               server_hosts=["agent.test"], server_suffix=[" resolve"],
               group_extra="resolve_interval 5s;",

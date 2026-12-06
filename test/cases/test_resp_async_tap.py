@@ -12,6 +12,7 @@ import time
 
 import pytest
 
+from dnsstub import DnsStub
 from resp_path_util import http_resp, raw_backend, raw_exchange  # noqa
 from resp_tap_util import (FRAME, Backend, group_stat, raw_get,
                            res_streams, wait_stats)
@@ -1854,8 +1855,7 @@ def test_tap_response_group_gets_resolver(stack):
     """a group referenced only by xngin_response_group still gets the
     resolver for `server ... resolve`: its agent comes up once DNS
     answers and taps reach it"""
-    from test_integration import _DnsStub
-    dns = _DnsStub(lambda: "127.0.0.1")
+    dns = DnsStub(lambda: "127.0.0.1")
     be = Backend({"/r/p": {"headers": {"Content-Type": "text/html"},
                            "body": HTML}})
     try:
