@@ -94,6 +94,20 @@ def headers_block(order, scheme="https", authority="127.0.0.1",
     return b"".join(out)
 
 
+def _answered(data):
+    """data holds a whole HEADERS, RST_STREAM or GOAWAY frame: the
+    server answered the request (or refused it)"""
+    off = 0
+    while off + 9 <= len(data):
+        ln = int.from_bytes(data[off:off + 3], "big")
+        if off + 9 + ln > len(data):
+            return False
+        if data[off + 3] in (HEADERS, RST, GOAWAY):
+            return True
+        off += 9 + ln
+    return False
+
+
 def h2_handshake(sock, settings, window_inc, priorities,
                  order="m,a,s,p", scheme="https",
                  authority="127.0.0.1", sid=3, path_idx=IDX_PATH,
@@ -119,7 +133,7 @@ def h2_handshake(sock, settings, window_inc, priorities,
             if not chunk:
                 break
             out += chunk
-            if b"\x00\x00\x00\x01" in out:      # some HEADERS back
+            if _answered(out):
                 break
     except socket.timeout:
         pass
