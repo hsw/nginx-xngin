@@ -312,14 +312,17 @@ def _assert_503_framed(resp):
 
 def _logged_503(s, cause, last="503 "):
     """the access log's fail-close 503 lines for `cause`, once the line
-    of the connection's last request (status `last`) is there (up to
-    5 s): the client can see the end of the connection before the log
+    of the connection's last request (status `last`) is there (fails
+    after 5 s without it): the client can see the end of the connection before the log
     phase, e.g. in a lingering close after a pipelined request. nginx
     logs a request before it starts the next one on the connection, so
     by then every 503 of it is in"""
     err = cause.split("-")[0]
-    log = s.wait_log(lambda log: any(ln.startswith(last)
-                                     for ln in log.splitlines()))
+
+    def has_last(log):
+        return any(ln.startswith(last) for ln in log.splitlines())
+    log = s.wait_log(has_last)
+    assert has_last(log), f"no {last!r} line within 5 s: {log}"
     return [ln for ln in log.splitlines()
             if ln.startswith("503 ") and f"err={err}" in ln]
 

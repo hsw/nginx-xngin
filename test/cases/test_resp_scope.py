@@ -10,7 +10,6 @@ import time
 import pytest
 
 from resp_tap_util import Backend, raw_get, res_streams, wait_stats
-from stacklib import request_lines
 
 ALLOW = {"default": {"action": "allow"}, "rules": []}
 BODY = b"0123456789" * 10
@@ -197,9 +196,13 @@ def test_request_pick_counts_streams_only(stack):
     stall = {"default": {"action": "allow"}, "rules": [
         {"match": {"uri_contains": "/stall"},
          "behavior": {"stall": True}}]}
+    # a log of its own with the URI: the shared format has none
     s = stack(agents_rules=[stall, ALLOW], timeout="200ms", fail="open",
+              main_extra="log_format pickuri '$uri $status "
+                         "err=$xngin_error';",
               loc_extra="xngin_body_inspect on; xngin_body_max 4m; "
-                        "client_max_body_size 8m;").start()
+                        "client_max_body_size 8m; "
+                        "access_log logs/uri.log pickuri;").start()
     s.request("/stall")                 # agent 0 stops reading
     # times out on agent 0 too, its body still queued there
     s.request("/big", method="POST", data=b"x" * (3 << 20))
@@ -208,8 +211,9 @@ def test_request_pick_counts_streams_only(stack):
     s.request("/x")
     time.sleep(0.6)
     assert s.agents[1].stats()["notifies"] == a1 == 0
-    # the lines of all three requests, not the readiness probe's 204
-    log = request_lines(s.wait_log(lambda t: len(request_lines(t)) >= 3))
-    # /x's own line is the newest: all three are in
-    assert len(log) >= 3, log
-    assert "err=timeout" in log[-1], log
+    # /x's own line: it timed out on agent 0 as well
+    def x_lines(log):
+        return [ln for ln in log.splitlines() if ln.startswith("/x ")]
+    log = s.wait_log(x_lines, name="uri.log")
+    assert len(x_lines(log)) == 1, log
+    assert " err=timeout" in x_lines(log)[0], log

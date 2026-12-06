@@ -27,5 +27,13 @@ def stack(tmp_path):
         return s
 
     yield make
+    # every stack stops even when one stop() raises (a coverage
+    # warning under -W error); the first error is raised after
+    errors = []
     for s in stacks:
-        s.stop()
+        try:
+            s.stop()
+        except Exception as e:
+            errors.append(e)
+    if errors:
+        raise errors[0]

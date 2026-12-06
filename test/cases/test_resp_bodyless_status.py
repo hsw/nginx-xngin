@@ -119,3 +119,32 @@ def test_early_allow_status_header_only_drops_upstream_tail(
         pytest.xfail("known race: an early allow before the first held "
                      "body byte is answered 503 err=error")
     _check(wire, status)
+
+
+@pytest.mark.parametrize("status", [204, 304])
+def test_early_allow_after_first_body_chunk_drops_upstream_tail(
+        stack, raw_backend, status):
+    """The same early allow, sent by the agent once the first held body
+    chunk reaches it while the upstream still has four pieces to send:
+    strict, no race. A 503 or a missing header-only response fails, and
+    the agent must have had body bytes (a run without any would not test
+    the tail)."""
+    total, pieces = 200000, 5
+    head = (b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n"
+            b"Content-Length: %d\r\nConnection: close\r\n\r\n" % total)
+    body = INJECT + b"z" * (total - len(INJECT))
+    step = total // pieces
+    be = raw_backend({"/f": slow_handler(
+        head, [body[i:i + step] for i in range(0, total, step)], 0.2)})
+    blocks = xloc("= /f", f"proxy_pass http://{be.addr};").replace(
+        "xngin_res_body_max 64k;", "xngin_res_body_max 1m;") + NEXT
+    r = rules(res_rules=[{"match": {}, "behavior": {"early": "body"},
+                          "verdict": {"action": "allow",
+                                      "status": status}}])
+    s = stack(agents_rules=[r], loc_blocks=blocks).start()
+    wire, _, _ = raw_exchange(s.listen_port, PIPE, timeout=5.0)
+    assert b"zzzz" not in wire, wire[:300]
+    _check(wire, status)
+    st = s.agents[0].fresh_stats()
+    # the verdict left before the upstream's last piece came in
+    assert 0 < st["body_bytes"] < total, st["body_bytes"]

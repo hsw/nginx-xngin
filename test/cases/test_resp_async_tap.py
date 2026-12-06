@@ -837,13 +837,15 @@ def test_tap_skips_head_204_304(stack):
         assert raw_get(s.listen_port, "/t/pr")[0] == 206
         assert raw_get(s.listen_port, "/t/p")[0] == 200
         # one agent conn: a tap of the HEAD, 204 or 304 would have come
-        # in before the last /t/p stream. n=2: "/t/p" also matches /t/pr
-        _one(s, "/t/p", n=2)
-        rs = res_streams(s.agents[0])
-        assert [(r["uri"]) for r in rs] == ["/t/pr", "/t/p"]
+        # in before the final GET's stream ends
+        st = wait_stats(s.agents[0], lambda x: any(
+            r["uri"] == "/t/p" and r["last"] for r in x["res_streams"]))
+        rs = st["res_streams"]
+        assert [(r["uri"]) for r in rs] == ["/t/pr", "/t/p"], rs
         pr, p = rs
         assert pr["status"] == 206 and pr["last"], pr
         assert pr["len"] == pr["body_len"] == pr["content_length"] == 10
+        assert p["last"] and not p["aborted"], p
         assert p["len"] == len(HTML)
     finally:
         be.close()

@@ -1339,12 +1339,22 @@ GO = os.environ.get("XNGIN_GO", "go")
 
 @pytest.fixture(scope="module")
 def ja4_bin(tmp_path_factory):
+    """the ja4-fp agent: XNGIN_JA4_BIN, built before the tests (CI),
+    must be there; without it, a local go build (see _no_agent)"""
+    pre = os.environ.get("XNGIN_JA4_BIN")
+    if pre:
+        if not os.access(pre, os.X_OK):
+            pytest.fail(f"XNGIN_JA4_BIN={pre} is not an executable")
+        return pre
     out = tmp_path_factory.mktemp("bin") / "ja4-fp"
-    r = subprocess.run(
-        [GO, "build", "-o", str(out), "./cmd/ja4-fp"],
-        cwd=os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                         "..", "..", "agents", "go"),
-        capture_output=True, text=True)
+    try:
+        r = subprocess.run(
+            [GO, "build", "-o", str(out), "./cmd/ja4-fp"],
+            cwd=os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                             "..", "..", "agents", "go"),
+            capture_output=True, text=True, timeout=300)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        _no_agent(f"ja4-fp build failed: {e}")
     if r.returncode != 0:
         _no_agent(f"ja4-fp build failed: {r.stderr}")
     return str(out)

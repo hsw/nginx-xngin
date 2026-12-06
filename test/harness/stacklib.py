@@ -181,12 +181,19 @@ def _read_proc(path):
 
 
 def ephemeral_range(read=None):
-    """the kernel's (low, high) bind(0)/connect() port range"""
+    """the kernel's (low, high) bind(0)/connect() port range; Linux's
+    default, with a warning, where it cannot be read. The default
+    starts below the IANA dynamic range (49152) that other systems use,
+    so slices under it stay clear of those as well"""
     try:
         lo, hi = (int(x) for x in (read or _read_proc)(
             EPHEMERAL_RANGE_FILE).split())
         return lo, hi
-    except (OSError, ValueError):
+    except (OSError, ValueError) as e:
+        warnings.warn(f"free_port: cannot read the kernel's ephemeral "
+                      f"port range ({e!r}); assuming "
+                      f"{LINUX_EPHEMERAL_RANGE[0]}-"
+                      f"{LINUX_EPHEMERAL_RANGE[1]}")
         return LINUX_EPHEMERAL_RANGE
 
 
@@ -286,14 +293,26 @@ def free_port():
             p = _worker_ports.take()
             _ports_given.add(p)
             return p
-    while True:
-        s = socket.socket()
-        s.bind(("127.0.0.1", 0))
-        p = s.getsockname()[1]
-        s.close()
+    for _ in range(BIND0_TRIES):
+        p = _bind0_port()
         if p not in _ports_given:
             _ports_given.add(p)
             return p
+    raise RuntimeError(f"free_port: bind(0) returned only ports this "
+                       f"process handed out before, {BIND0_TRIES} times")
+
+
+BIND0_TRIES = 1000
+
+
+def _bind0_port():
+    """a port the kernel picks for bind(0), released again"""
+    s = socket.socket()
+    try:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+    finally:
+        s.close()
 
 
 # how often the harness re-checks a condition it waits for
@@ -946,24 +965,22 @@ class Stack:
                 except Exception:
                     pass
         # gcov writes nginx's counters when its processes exit: a
-        # coverage run waits, so the report never misses a late exit
-        killed = False
+        # coverage run waits, so the report never misses a late exit.
+        # The kill, the waits and the socket cleanup all come before
+        # the warning: under -W error it raises out of stop()
+        killed = survivors = None
         if (master is not None and os.environ.get("XNGIN_COVERAGE") == "1"
                 and not wait_gone([master], timeout=COVERAGE_EXIT_WAIT)):
-            warnings.warn(f"nginx master {master} still runs "
-                          f"{COVERAGE_EXIT_WAIT} s after SIGQUIT: killed "
-                          f"with its workers, their coverage counters are "
-                          f"lost ({self.root})")
             # the workers too, before the master: an orphaned worker
             # would write its counters after the report was made
-            pids = [master] + _children(master)
-            for pid in reversed(pids):
+            killed = [master] + _children(master)
+            for pid in reversed(killed):
                 try:
                     os.kill(pid, signal.SIGKILL)
                 except OSError:
                     pass
-            wait_gone(pids[1:], timeout=5.0)
-            killed = True
+            if not wait_gone(killed, timeout=5.0):
+                survivors = [p for p in killed if _alive(p)]
         # agents leave their unix socket files behind; nginx removes the
         # ready socket itself when the master exits, so unlink it only
         # when no master is left to do that (failed or killed start)
@@ -975,3 +992,12 @@ class Stack:
                 os.unlink(path)
             except OSError:
                 pass
+        if survivors:
+            raise RuntimeError(
+                f"nginx processes {survivors} still run 5 s after SIGKILL "
+                f"(master {master}, {self.root})")
+        if killed:
+            warnings.warn(f"nginx master {master} still ran "
+                          f"{COVERAGE_EXIT_WAIT} s after SIGQUIT: killed "
+                          f"with its workers, their coverage counters are "
+                          f"lost ({self.root})")

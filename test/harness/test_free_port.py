@@ -122,12 +122,84 @@ def test_real_probe_skips_a_port_busy_on_one_protocol(kind, addr):
         held.close()
 
 
+class _FakeSocket:
+    """records the probe's binds; a bind of a (kind, port) in `busy`
+    fails as the kernel's would"""
+    binds = []
+    busy = set()
+
+    def __init__(self, family, kind):
+        self.family, self.kind = family, kind
+
+    def setsockopt(self, *a):
+        raise AssertionError(f"setsockopt{a}: the probe takes no options")
+
+    def bind(self, addr):
+        _FakeSocket.binds.append((self.family, self.kind, addr))
+        if (self.kind, addr[1]) in _FakeSocket.busy:
+            raise OSError(98, "Address already in use")
+
+    def close(self):
+        pass
+
+
+@pytest.mark.parametrize("busy,free", [
+    (set(), True),
+    ({(socket.SOCK_STREAM, 20000)}, False),
+    ({(socket.SOCK_DGRAM, 20000)}, False),
+])
+def test_probe_binds_the_wildcard_on_tcp_and_udp(monkeypatch, busy, free):
+    """the probe's bind results injected: a port is free only when the
+    wildcard address binds on TCP and on UDP, without SO_REUSEADDR"""
+    monkeypatch.setattr(_FakeSocket, "binds", [])
+    monkeypatch.setattr(_FakeSocket, "busy", busy)
+    monkeypatch.setattr(stacklib.socket, "socket", _FakeSocket)
+    assert stacklib.port_is_free(20000) is free
+    want = [(socket.AF_INET, socket.SOCK_STREAM, ("", 20000)),
+            (socket.AF_INET, socket.SOCK_DGRAM, ("", 20000))]
+    assert _FakeSocket.binds == (want if free or
+                                 (socket.SOCK_DGRAM, 20000) in busy
+                                 else want[:1])
+    sl = stacklib.PortSlice(20000, 20001)
+    if free:
+        assert sl.take() == 20000
+    else:
+        with pytest.raises(RuntimeError):
+            sl.take()
+
+
+def _bindable(port):
+    """port binds on the wildcard address for TCP and UDP at once,
+    checked with sockets of our own (released before returning)"""
+    socks = []
+    try:
+        for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+            socks.append(socket.socket(socket.AF_INET, kind))
+            socks[-1].bind(("", port))
+        return True
+    except OSError:
+        return False
+    finally:
+        for s in socks:
+            s.close()
+
+
 def test_real_probe_takes_a_free_port():
-    held = _held(socket.SOCK_STREAM)
-    port = held.getsockname()[1]
-    held.close()
-    assert stacklib.port_is_free(port)
-    assert stacklib.PortSlice(port, port + 1).take() == port
+    """the real kernel: a port below every worker slice and the
+    ephemeral range (bind(0) and connect() never pick it) that binds
+    on TCP and UDP passes the probe. Ports some other program holds
+    are passed over; one that binds for us but fails the probe is a
+    probe bug, unless it binds for us no longer either"""
+    for port in range(stacklib.PORT_BASE - 1, stacklib.PORT_BASE - 200, -1):
+        if not _bindable(port):
+            continue
+        try:
+            assert stacklib.PortSlice(port, port + 1).take() == port
+            return
+        except RuntimeError:
+            assert not _bindable(port), f"probe calls free {port} busy"
+    pytest.fail(f"no bindable port in {stacklib.PORT_BASE - 200}-"
+                f"{stacklib.PORT_BASE - 1}")
 
 
 def test_slices_end_below_the_injected_ephemeral_range():
@@ -135,7 +207,18 @@ def test_slices_end_below_the_injected_ephemeral_range():
     files[stacklib.EPHEMERAL_RANGE_FILE] = "20000 60999\n"
     sl = _slice("gw3", 4, files)
     assert sl.end == 20000
-    assert stacklib.ephemeral_range(_reader({})) == (32768, 60999)
+
+
+@pytest.mark.parametrize("files", [{}, {stacklib.EPHEMERAL_RANGE_FILE: ""},
+                                   {stacklib.EPHEMERAL_RANGE_FILE: "x y"}],
+                         ids=["missing", "empty", "garbage"])
+def test_unreadable_ephemeral_range_warns_and_assumes_linux(files):
+    """no readable range: Linux's default, which starts below the IANA
+    dynamic ports, said in a warning; the slices end below it"""
+    with pytest.warns(UserWarning, match="cannot read .*32768-60999"):
+        assert stacklib.ephemeral_range(_reader(files)) == (32768, 60999)
+    with pytest.warns(UserWarning, match="cannot read"):
+        assert _slice("gw3", 4, files).end == 32768
 
 
 @pytest.mark.skipif(not os.path.exists(stacklib.EPHEMERAL_RANGE_FILE),
@@ -278,3 +361,25 @@ def test_replacement_worker_free_port_takes_bind0_ports(monkeypatch):
     if os.path.exists(stacklib.EPHEMERAL_RANGE_FILE):
         lo, hi = stacklib.ephemeral_range()
         assert all(lo <= p <= hi for p in ports), ports
+
+
+def test_bind0_fallback_gives_up_on_ports_handed_out_already(monkeypatch):
+    """a kernel that keeps returning ports this process handed out
+    before: free_port() skips them, then gives up with an error
+    instead of looping forever"""
+    monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw4")
+    monkeypatch.setenv("PYTEST_XDIST_WORKER_COUNT", "4")
+    monkeypatch.setattr(stacklib, "_worker_ports", None)
+    monkeypatch.setattr(stacklib, "_ports_given", {40001, 40002})
+    seq = iter([40001, 40002, 40003])
+    monkeypatch.setattr(stacklib, "_bind0_port", lambda: next(seq))
+    assert stacklib.free_port() == 40003
+    calls = [0]
+
+    def same():
+        calls[0] += 1
+        return 40001
+    monkeypatch.setattr(stacklib, "_bind0_port", same)
+    with pytest.raises(RuntimeError, match="handed out before"):
+        stacklib.free_port()
+    assert calls[0] == stacklib.BIND0_TRIES

@@ -28,7 +28,11 @@ garbage (send malformed bytes instead of a frame), raw_hex (send these
 exact bytes instead of a verdict), hold (keep the verdict back and send
 it in one write with the next request verdict on the conn); response
 rules also take stall_ms (stop reading the conn for that long, then
-resume).
+resume). control: CONTROL ops sent after the verdict; with control_once
+the rule sends them on its first match only, in the whole stub process
+(a NOTIFY the engine sends again after a timeout gets no second burst).
+early (NOTIFY with a body): the verdict goes out on the NOTIFY;
+early "body": on the first BODY frame that is not the last one.
 
 Misbehaving-agent hooks (top-level rules keys):
   "hello_seq": [{...}, ...]  per accepted conn, in order: AGENT_HELLO
@@ -99,6 +103,7 @@ class Stats:
 
 
 stats = Stats()
+controls_sent = set()   # ids of control_once rules that sent theirs
 live_conns = set()
 
 
@@ -448,6 +453,9 @@ class Conn:
                         stats.res_trunc += 1
                 if fr.flags & xnap.FL_BODY_TRUNCATED:
                     stats.body_trunc += 1
+                if (st.get("early_on_body")
+                        and not fr.flags & xnap.FL_BODY_LAST):
+                    return await self.decide_early(fr.sid, on_body=True)
                 if fr.flags & xnap.FL_BODY_LAST:
                     if st["msg"] != "http-response":
                         stats.req_last += 1
@@ -537,10 +545,12 @@ class Conn:
 
         return None
 
-    async def decide_early(self, sid):
+    async def decide_early(self, sid, on_body=False):
         """Speculative verdict on NOTIFY for rules marked
         behavior.early — the stream stays open when no early rule
-        matches (normal decide runs at BODY LAST)."""
+        matches (normal decide runs at BODY LAST). early "body": the
+        NOTIFY only marks the stream, the verdict goes out from the
+        first BODY frame before the last (on_body)."""
         st = self.streams.get(sid)
         if st is None:
             return None
@@ -561,6 +571,9 @@ class Conn:
                 break
 
         if rule is None or not rule.get("behavior", {}).get("early"):
+            return None
+        if rule["behavior"]["early"] == "body" and not on_body:
+            st["early_on_body"] = True
             return None
 
         self.streams.pop(sid, None)
@@ -660,10 +673,15 @@ class Conn:
 
         stats.verdicts += 1
         payload = build_verdict(verdict)
+        controls = behavior.get("control", [])
+        if controls and behavior.get("control_once"):
+            if id(rule) in controls_sent:
+                controls = []
+            controls_sent.add(id(rule))
         out = (xnap.enc_frame(xnap.FT_VERDICT, xnap.FL_FIN, sid, 0,
                               payload)
                + self.enc_stream_body(sid, behavior)
-               + self.enc_controls(behavior.get("control", [])))
+               + self.enc_controls(controls))
         if behavior.get("hold"):
             self.held += out
             return None

@@ -1,7 +1,7 @@
 # The example agents the suites run (Rust leak_watch and mini_waf, Go
 # ja4-fp), built before the tests: their fixtures then find them up to
-# date, and a build failure fails this step instead of a test or a
-# skip. A cold release build of the Rust agents with their dependencies
+# date (ja4-fp at XNGIN_JA4_BIN), and a build failure fails this step
+# instead of a test or a skip. A cold release build of the Rust agents with their dependencies
 # takes about a minute, so the cargo registry and target dir are
 # cached, keyed on the toolchain and the dependency set. Agent sources
 # are not in the key: cargo judges the agents' own crate by mtime, and
@@ -31,7 +31,9 @@ runs:
         find agents/rust -path agents/rust/target -prune -o -type f \
           -exec touch {} +
         (cd agents/rust && cargo build --release --example leak_watch --example mini_waf)
-        (cd agents/go && go build -o /dev/null ./cmd/ja4-fp)
+        (cd agents/go && go build -o "$RUNNER_TEMP/ja4-fp" ./cmd/ja4-fp)
+        # the ja4 tests run this binary instead of building their own
+        echo "XNGIN_JA4_BIN=$RUNNER_TEMP/ja4-fp" >> "$GITHUB_ENV"
     # only after a good build
     - if: steps.rust-cache.outputs.cache-hit != 'true'
       uses: actions/cache/save@v6

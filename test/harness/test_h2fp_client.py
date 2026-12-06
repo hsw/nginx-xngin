@@ -112,3 +112,26 @@ def test_handshake_returns_at_its_timeout_on_a_silent_server():
         srv.close()
     assert out == _settings()
     assert 0.3 <= took < 2, took
+
+
+def test_handshake_deadline_holds_against_a_chatty_server():
+    """a server that keeps sending frames that answer nothing (PINGs,
+    every 50 ms for 2 s): the read still ends at the timeout, not at
+    the first quiet gap that never comes"""
+    ping = h2.frame(h2.PING, 0, 0, bytes(8))
+    cli, srv = socket.socketpair()
+    t = threading.Thread(target=_serve,
+                         args=(srv, [_settings()] + [ping] * 40))
+    t.start()
+    try:
+        t0 = time.monotonic()
+        out = h2.h2_handshake(cli, [(h2.S_STREAMS, 128)], 0, [],
+                              timeout=0.3)
+        took = time.monotonic() - t0
+    finally:
+        t.join()
+        cli.close()
+        srv.close()
+    assert out.startswith(_settings() + ping), out[:40]
+    assert not h2._answered(out)
+    assert 0.3 <= took < 1.0, took

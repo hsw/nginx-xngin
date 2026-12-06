@@ -10,6 +10,7 @@ pseudo-header order).
 import socket
 import ssl as _ssl
 import struct
+import time
 
 PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 
@@ -132,10 +133,16 @@ def h2_handshake(sock, settings, window_inc, priorities,
     parts.append(frame(HEADERS, 0x1 | 0x4, sid, block))  # END_STREAM|END_HEADERS
     sock.sendall(b"".join(parts))
 
+    # one deadline for the whole read: a server that keeps sending
+    # frames without answering must not extend it recv by recv
     out = b""
-    sock.settimeout(timeout)
+    deadline = time.monotonic() + timeout
     try:
         while True:
+            left = deadline - time.monotonic()
+            if left <= 0:       # settimeout(0) would mean non-blocking
+                break
+            sock.settimeout(left)
             chunk = sock.recv(65535)
             if not chunk:
                 break
