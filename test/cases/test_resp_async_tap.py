@@ -2060,6 +2060,9 @@ def _inspected_under_load(s, path, secs, size):
     return sts, len(lat), lat[len(lat) // 2], bad
 
 
+# serial: the off and tap phases run one after the other, so other xdist
+# workers' load landing on one phase skews the latency compare
+@pytest.mark.serial
 @pytest.mark.parametrize("groups", ["shared", "separate"])
 def test_tap_load_leaves_request_inspection_alone(stack, groups):
     """taps on the group that also inspects requests (default 50ms
