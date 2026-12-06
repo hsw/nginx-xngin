@@ -33,18 +33,11 @@
   compiles
 
 ### Added
-- `xngin_response_cached on|off` (http, server, location; default
-  `off`): with `proxy_cache` (and the other `*_cache` directives), an
-  async tap copies a response when it is fetched and skips a body
-  served from the cache (HIT, STALE, UPDATING, REVALIDATED); `on` taps
-  those too. Hold inspects every hit it would inspect when fetched,
-  whatever the directive says. Responses stored
-  without a complete inspection (a tap that did not finish, a `Range`
-  window, a background cache update, a `HEAD` converted to `GET`, a
-  `304` answered while the `200` is stored, other locations on the same
-  zone) are listed in config-reference *Invariant exceptions*; when
-  enabling inspection on a cached location, change `proxy_cache_key` or
-  purge the zone
+- config reference, *Which response bodies the async tap sees*: which
+  bodies an async tap copies in full, which end `LAST|TRUNCATED` (a
+  cacheable cache miss, a cache hit and a body spilled to a temp file on
+  a `sendfile` connection, counted in `tap_trunc`), and the settings
+  that give full inspection
 - Builds and runs on Angie 1.12.x and, best-effort, freenginx
   1.30.x/1.31.x (CI: Angie 1.12.6, freenginx 1.30.3). Notes on where
   they differ: config reference, *nginx forks*
@@ -103,12 +96,9 @@
   goes to the client unchanged; the upstream request is unchanged too
   (`Range` forwarded). No verdict is awaited; a tap is skipped when no
   agent conn has room, cut at 10 s or at the conn's send-queue mark
-  (half of it on a group that also inspects requests). With
-  `sendfile on` a tapped upstream body (a cacheable response, a cache
-  hit, a spilled body) has its first `xngin_res_body_max` bytes read
-  by the module (a blocking read) and is still sent with sendfile; a tapped
-  static file ends the copy where its file-backed bytes start. Works
-  without `xngin_enable`; stops with `xngin_response off`. SPEC §4.5.1,
+  (half of it on a group that also inspects requests), and ends where
+  file-backed body bytes start (`sendfile on`). Works without
+  `xngin_enable`; stops with `xngin_response off`. SPEC §4.5.1,
   config-reference "Async response tap"
 - `xngin_response_types mime ...` (http, server, location; default
   `*`): Content-Types held or tapped
