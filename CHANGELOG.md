@@ -750,3 +750,20 @@
   request's Host header (`$http_host`), but `$host` falls back to
   `server_name`, as for an empty Host, and a warning is logged; it was
   cut at the first `:` and could carry `/` or `..`
+- A variable read before the verdict now gives the edited header or body
+  afterwards. nginx keeps a variable's first read for the rest of the
+  request, so after a server-level `set $x $host`, an `if`, or an
+  `xngin_var` in the NOTIFY, `$host`, `$http_<name>`, `$cookie_<name>`,
+  `$content_type` and `$content_length` kept the client's value past an
+  agent `hdr-set`/`hdr-unset`, and `$content_length` and `$request_body`
+  past a `req-body` replacement, in `proxy_set_header`, the access log
+  and maps evaluated after the verdict. An edit now drops the cached
+  values of the variables over that header or body; a map evaluated
+  before the edit keeps its cached result unless it is `volatile`. A
+  replacement body is in memory, so `$request_body_file` is empty after
+  it instead of naming the original upload's file. An inspected
+  subrequest shares its parent's variables: its edits refresh none of
+  them, so a value the parent has read is not replaced by the
+  subrequest's. A `set $http_<name>` or `set $cookie_<name>` anywhere in
+  the configuration keeps that variable the operator's own: it is not
+  refreshed

@@ -624,6 +624,9 @@ typedef struct {
     ngx_shm_zone_t           *ban_zone;
     /* $request_id: a tap keeps it once generated */
     ngx_int_t                 request_id_index;
+    /* ngx_uint_t: indexes of the variables that read request headers,
+       NULL when none is indexed (ngx_http_xngin_hdr_vars_flush) */
+    ngx_array_t              *hdr_vars;
     unsigned                  timing:1;   /* a $xngin_*_us var is
                                              configured → measure */
 } ngx_http_xngin_main_conf_t;
