@@ -31,6 +31,8 @@ locations share the zone and the key ($arg_k) with an observer location
 without xngin, which tells whether a response was stored.
 """
 
+import gzip
+import random
 import socket
 import threading
 import time
@@ -39,8 +41,8 @@ import pytest
 
 import stacklib
 from resp_tap_util import (READ_SLACK, Backend, body_of, debug_reads,
-                           group_stat, nginx_built_with, sha, wait_stats,
-                           worker_rchar)
+                           group_stat, nginx_built_with, raw_get, sha,
+                           wait_stats, worker_rchar)
 
 CAP = 1 << 20
 SMALL = 256 * 1024          # under the cap: the tap ends LAST
@@ -90,7 +92,10 @@ def itap(stack, tmp_path):
     does not read stalls nginx's writes early"""
     made = []
 
-    def make(routes, srv_more="", main_more=""):
+    def make(routes, srv_more="", main_more="", locs_more="", rules=None,
+             group_more=""):
+        """locs_more: more locations, "@PP@" in it stands for the
+        proxy_pass to the backend"""
         be = Backend(routes)
         made.append(be)
         pp = f"proxy_pass http://127.0.0.1:{be.port};"
@@ -106,6 +111,7 @@ def itap(stack, tmp_path):
                 f"        location /rf/ {{ {OFF} proxy_force_ranges on; "
                 f"{pp} }}\n"
                 "        location = /status { xngin_status; }\n")
+        locs += locs_more.replace("@PP@", pp)
         if _has_image_filter():
             locs += (f"        location /i/ {{ {TAP}{CACHE}{IMG} {pp} }}\n"
                      f"        location /if/ {{ {OFF}{CACHE}{IMG} "
@@ -114,10 +120,11 @@ def itap(stack, tmp_path):
         main = (f"proxy_cache_path {tmp_path}/cache levels=1 "
                 "keys_zone=ic:4m max_size=1g use_temp_path=off;\n"
                 f"    proxy_temp_path {tmp_path}/ptemp;\n    {main_more}")
-        s = stack(agents_rules=[{"default": {"action": "allow"}}],
+        s = stack(agents_rules=[rules or {"default": {"action": "allow"}}],
                   srv_extra=(f"sendfile on; listen {slow} sndbuf=32k; "
                              + srv_more),
-                  main_extra=main, group_extra="send_queue 16m;",
+                  main_extra=main,
+                  group_extra=group_more or "send_queue 16m;",
                   loc_blocks=locs).start()
         s.slow_port = slow
         return be, s
@@ -442,21 +449,26 @@ def test_client_abort_cacheable_fetch(itap, loc):
 
 # ---- filter-finalized response ------------------------------------------
 
-def test_image_filter_finalized_original_stream_last(itap):
+def test_image_filter_finalized_original_stream_last(itap, tmp_path):
     """image_filter test on a cacheable non-image body sent as
     image/jpeg (the upstream held after 4 KiB): image_filter answers 415
     from its body filter, which resets every other module's request
     context; nginx completes the fetch for the cache.  The client gets
     the same 415 as through xngin_response off, and the original stream
     (status 200) ends LAST with the filter's input, the whole body, once
-    the fetch completes.  Run under ASan for the context reset"""
+    the fetch completes.  The 415 page is tapped by the body filter as a
+    stream of its own: the upstream keeps its one hook.  Run under ASan
+    for the context reset"""
     if not _has_image_filter():
         pytest.skip("nginx built without image_filter")
+    dbg, main = _dbg(tmp_path)
     body = body_of(SMALL)
     gate = threading.Event()
     be, s = itap({"/i/g": _reply(body, headers=JPEG, gate=(4096, gate)),
-                  "/if/g": _reply(body, headers=JPEG), "/o/g": _reply(body)})
+                  "/if/g": _reply(body, headers=JPEG), "/o/g": _reply(body)},
+                 main_more=main)
     want = _get(s.listen_port, "/if/g?k=gf")
+    p0 = dbg.stat().st_size
     assert want[0] == 415, want[:2]
 
     c = _connect(s.listen_port)
@@ -473,8 +485,11 @@ def test_image_filter_finalized_original_stream_last(itap):
     assert (st, _cmp(hd), got, tail) == (want[0], _cmp(want[1]), want[2],
                                          want[3])
 
-    rs = [r for r in _ended(s, "/i/g") if r["status"] == 200]
-    _check_tap(rs, body)
+    rs = _ended(s, "/i/g", n=2)
+    _check_tap([r for r in rs if r["status"] == 200], body)
+    _check_tap([r for r in rs if r["status"] == 415], got)
+    assert len(rs) == 2, _brief(rs)
+    assert _hooks(dbg, p0) == (1, 1)
     assert _observed(s, "g", body) == "HIT"
     _no_alerts(s)
 
@@ -567,4 +582,693 @@ def test_tap_reads_no_file(itap, tmp_path, phase):
     base = reads(twin, "base")
     tap = reads(tapped, "tapped")
     assert tap - base <= READ_SLACK, (tap, base)
+    _no_alerts(s)
+
+
+# ---- how a tap at the upstream input ends -------------------------------
+
+HOOKED = b"xngin: tap hook installed"
+PIPED = b"xngin: tap at the upstream input"
+# a short tap deadline
+TAP1 = TAP.replace("xngin_tap_timeout 30s", "xngin_tap_timeout 1s")
+REVAL = "proxy_cache_revalidate on; proxy_cache_use_stale error http_500; "
+LOCAL = "<html>local body</html>"
+
+
+def _dbg(tmp_path):
+    """(path, main_more) for a debug error_log; the test is skipped
+    without a debug build"""
+    if not nginx_built_with("--with-debug"):
+        pytest.skip("nginx built without debug log")
+    dbg = tmp_path / "debug.log"
+    return dbg, f"error_log {dbg} debug;\n"
+
+
+def _hooks(dbg, start=0):
+    """(hooks installed on an upstream, taps moved to the upstream
+    input) in the debug log past offset start"""
+    with open(dbg, "rb") as f:
+        f.seek(start)
+        t = f.read()
+    return t.count(HOOKED), t.count(PIPED)
+
+
+def _bg(fn, *a, **kw):
+    """fn(*a, **kw) in a thread; join() returns its result or re-raises"""
+    res = {}
+
+    def run():
+        try:
+            res["r"] = fn(*a, **kw)
+        except BaseException as e:      # noqa: B902 -- re-raised in join
+            res["e"] = e
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+
+    def join(timeout=20):
+        t.join(timeout)
+        assert not t.is_alive(), "client still running"
+        if "e" in res:
+            raise res["e"]
+        return res["r"]
+
+    return join
+
+
+def _conn_streams(s):
+    return sum(c["streams"] for c in group_stat(s)["agents"][0]["conns"])
+
+
+def _rst_after_head(port, path):
+    """request path, read the response head, then reset the connection
+    (RST, not FIN: nginx's next write to the client fails)"""
+    c = _connect(port)
+    try:
+        _send(c, path)
+        st, hd = _Reader(c).head()
+        c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                     b"\x01\x00\x00\x00\x00\x00\x00\x00")
+        return st, hd
+    finally:
+        c.close()
+
+
+@pytest.mark.parametrize("loc", ["/t/", "/u/"], ids=["cached", "uncached"])
+def test_eof_delimited_body_last(itap, loc):
+    """a body delimited by the upstream closing the connection (no
+    Content-Length, not chunked), not a multiple of the read buffer, so
+    its tail reaches the pipe only at EOF: the tap carries the whole
+    body and ends LAST.  The cacheable one is stored"""
+    body = body_of(SMALL + 777)
+    hdrs = CC if loc == "/t/" else NOCC
+    be, s = itap(_routes("e", _reply(body, headers=hdrs, mode="close"),
+                         loc, "/o/"))
+    st, hd, got, tail = _get(s.listen_port, f"{loc}e?k=e")
+    assert st == 200 and got == body and tail == b"", (st, hd)
+
+    _check_tap(_ended(s, f"{loc}e"), body)
+    if loc == "/t/":
+        assert hd.get("x-cache") == "MISS", hd
+        assert _observed(s, "e", body) == "HIT"
+    assert group_stat(s)["tap_trunc"] == 0
+    _no_alerts(s)
+
+
+@pytest.mark.parametrize("mode", ["cl", "chunked"])
+@pytest.mark.parametrize("loc", ["/t/", "/u/"], ids=["cached", "uncached"])
+def test_upstream_error_mid_body_abort(itap, loc, mode):
+    """the upstream closes the connection 200 KB into a 512 KiB body,
+    short of its Content-Length or inside a chunk: it did not finish, so
+    the tap ends ABORT at request cleanup, as from the body filter,
+    with no more than the bytes the upstream sent.  The client gets a
+    prefix and a closed connection; nothing is stored"""
+    body = body_of(512 * 1024)
+    cut = 200_000
+    hdrs = CC if loc == "/t/" else NOCC
+    be, s = itap({f"{loc}x": _reply(body, headers=hdrs, mode=mode, cut=cut),
+                  "/o/x": _reply(body)})
+    c = _connect(s.listen_port)
+    try:
+        _send(c, f"{loc}x?k=x")
+        rd = _Reader(c)
+        st, hd = rd.head()
+        got = rd.rest()
+    finally:
+        c.close()
+    assert st == 200, (st, hd)
+    if mode == "cl":
+        assert len(got) <= cut and body.startswith(got), len(got)
+
+    rs = _ended(s, f"{loc}x")
+    assert len(rs) == 1, _brief(rs)
+    r = rs[0]
+    assert r["aborted"] and not r["last"] and not r["trunc"], _brief(rs)
+    assert r["len"] <= cut, _brief(rs)
+    if r["len"]:
+        assert r["sha"] == sha(body[:r["len"]]), _brief(rs)
+    if loc == "/t/":
+        assert _observed(s, "x", body) == "MISS"
+    g = group_stat(s)
+    assert (g["tap_sent"], g["tap_trunc"], g["tap_dropped"]) == (1, 0, 0), g
+    _no_alerts(s)
+
+
+@pytest.mark.parametrize("loc", ["/t/", "/u/"], ids=["cached", "uncached"])
+def test_upstream_over_content_length(itap, loc):
+    """the upstream sends 200 KB under Content-Length: 100000, the
+    surplus in the same write as the end of the declared body: nginx
+    cuts the body at the declared length, the tap carries the declared
+    bytes and ends LAST, and the client gets them.  The cacheable one
+    is stored with the declared bytes"""
+    body = body_of(200_000)
+    n = 100_000
+    hdrs = dict(CC if loc == "/t/" else NOCC, **{"Content-Length": str(n)})
+    be, s = itap(_routes("l", _reply(body, headers=hdrs, mode="close"),
+                         loc, "/o/"))
+    st, hd, got, tail = _get(s.listen_port, f"{loc}l?k=l")
+    assert st == 200 and hd.get("content-length") == str(n), (st, hd)
+    assert got == body[:n] and tail == b""
+
+    _check_tap(_ended(s, f"{loc}l"), body[:n])
+    if loc == "/t/":
+        assert _observed(s, "l", body[:n]) == "HIT"
+    assert group_stat(s)["tap_trunc"] == 0
+    _no_alerts(s)
+
+
+# ---- answers where the pipe never starts --------------------------------
+
+@pytest.mark.parametrize("how", ["revalidated", "stale"])
+def test_cache_answer_after_upstream_no_hook(itap, tmp_path, how):
+    """an expired entry the upstream revalidates (304: REVALIDATED) or
+    fails (500 under proxy_cache_use_stale: STALE): nginx answers from
+    the cache file while the upstream connection is live, and the pipe
+    never starts.  No hook is installed; the body filter taps the cache
+    body as before (sendfile off: in memory, all of it, LAST).  The MISS
+    that filled the entry was tapped at the upstream input"""
+    dbg, main = _dbg(tmp_path)
+    body = body_of(SMALL)
+    hdrs = dict(CC, **{"Cache-Control": "max-age=1", "ETag": '"v1"'})
+    be, s = itap({"/tr/v": _reply(body, headers=hdrs)}, main_more=main,
+                 locs_more=(f"location /tr/ {{ {TAP}{CACHE}{REVAL} "
+                            "sendfile off; @PP@ }\n"))
+    p0 = dbg.stat().st_size
+    st, hd, got, _ = _get(s.listen_port, "/tr/v?k=v")
+    assert st == 200 and hd.get("x-cache") == "MISS" and got == body
+    _check_tap(_ended(s, "/tr/v"), body)
+    assert _hooks(dbg, p0) == (1, 1)
+
+    time.sleep(2.2)    # max-age=1, second resolution
+    if how == "revalidated":
+        be.routes["/tr/v"] = {"status": 304, "headers": {
+            "ETag": '"v1"', "Cache-Control": "max-age=1"}}
+    else:
+        be.routes["/tr/v"] = {"status": 500, "headers": NOCC,
+                              "body": b"<html>upstream error"}
+    p1 = dbg.stat().st_size
+    st, hd, got, _ = _get(s.listen_port, "/tr/v?k=v")
+    want = "REVALIDATED" if how == "revalidated" else "STALE"
+    assert st == 200 and hd.get("x-cache") == want, (st, hd)
+    assert got == body
+    rs = _ended(s, "/tr/v", n=2)
+    _check_tap(rs[1:], body)
+    assert _hooks(dbg, p1) == (0, 0)
+    assert len(be.hits) == 2, be.hits
+    _no_alerts(s)
+
+
+@pytest.mark.parametrize("how", ["x_accel", "error_page"])
+def test_local_body_after_upstream_no_hook(itap, tmp_path, how):
+    """the upstream answers X-Accel-Redirect, or a 404 nginx replaces by
+    its error_page (proxy_intercept_errors): the upstream is done before
+    any header goes out, and the local body that follows is tapped by
+    the body filter as before.  No hook is installed"""
+    dbg, main = _dbg(tmp_path)
+    locs = (f"location /lr/ {{ {TAP} default_type text/html; "
+            f"return 200 \"{LOCAL}\"; }}\n"
+            f"        location /tx/ {{ {TAP} @PP@ }}\n"
+            f"        location /te/ {{ {TAP} proxy_intercept_errors on; "
+            "error_page 404 /lr/e; @PP@ }\n")
+    be, s = itap({"/tx/r": {"headers": dict(NOCC, **{
+                      "X-Accel-Redirect": "/lr/x"}), "body": b"ignored"},
+                  "/te/r": {"status": 404, "headers": NOCC,
+                            "body": b"<html>not found"}},
+                 main_more=main, locs_more=locs)
+    p0 = dbg.stat().st_size
+    path = "/tx/r" if how == "x_accel" else "/te/r"
+    st, hd, got, tail = _get(s.listen_port, path)
+    assert st == (200 if how == "x_accel" else 404), (st, hd)
+    assert got == LOCAL.encode() and tail == b""
+
+    rs = _ended(s, "/")
+    assert len(rs) == 1, _brief(rs)
+    _check_tap(rs, LOCAL.encode())
+    assert _hooks(dbg, p0) == (0, 0)
+    _no_alerts(s)
+
+
+@pytest.mark.parametrize("loc", ["/t/", "/u/"], ids=["cached", "uncached"])
+def test_head_no_hook(itap, tmp_path, loc):
+    """HEAD (on a cacheable location nginx fetches the GET body for the
+    cache): nothing is tapped, as before, and no hook is installed"""
+    dbg, main = _dbg(tmp_path)
+    body = body_of(SMALL)
+    hdrs = CC if loc == "/t/" else NOCC
+    be, s = itap(dict(_routes("h", _reply(body, headers=hdrs), loc),
+                      **{"/u/s": _reply(b"<html>sentinel", headers=NOCC)}),
+                 main_more=main)
+    p0 = dbg.stat().st_size
+    st, hd, got, _ = raw_get(s.listen_port, f"{loc}h?k=h", method="HEAD")
+    assert st == 200 and got == b"", (st, hd)
+    assert _hooks(dbg, p0) == (0, 0)
+
+    # a later tapped request ends: the HEAD would have ended first
+    assert _get(s.listen_port, "/u/s")[0] == 200
+    _ended(s, "/u/s")
+    assert _streams(s, f"{loc}h") == []
+    _no_alerts(s)
+
+
+@pytest.mark.parametrize("what", ["range_416", "if_match_412"])
+def test_filter_finalized_page_no_hook(itap, tmp_path, what):
+    """a filter below or above xngin replaces a cacheable MISS by its own
+    page before the body starts: the range filter's 416 (the range starts
+    past the end), the not_modified filter's 412 (If-Match fails).  The
+    upstream is finalized without a body; the page is tapped by the body
+    filter as before, and no hook is installed for it.  The client gets
+    what it gets through xngin_response off"""
+    dbg, main = _dbg(tmp_path)
+    body = body_of(SMALL)
+    hdrs = dict(RANGES, ETag='"v1"')
+    if what == "range_416":
+        req = {"Range": f"bytes={len(body) + 10}-"}
+    else:
+        req = {"If-Match": '"other"'}
+    be, s = itap(_routes("n", _reply(body, headers=hdrs), "/t/", "/f/"),
+                 main_more=main)
+    want = _get(s.listen_port, "/f/n?k=nf", req)
+    assert want[0] == (416 if what == "range_416" else 412), want[:2]
+
+    p0 = dbg.stat().st_size
+    st, hd, got, tail = _get(s.listen_port, "/t/n?k=n", req)
+    assert (st, _cmp(hd), got, tail) == (want[0], _cmp(want[1]), want[2],
+                                         want[3])
+    rs = _ended(s, "/t/n")
+    assert len(rs) == 1 and rs[0]["status"] == st, _brief(rs)
+    _check_tap(rs, got)
+    assert _hooks(dbg, p0) == (0, 0)
+    _no_alerts(s)
+
+
+# ---- the first body bytes, encodings, other upstream switches -----------
+
+@pytest.mark.parametrize("mode", ["cl", "chunked"])
+@pytest.mark.parametrize("loc", ["/t/", "/to/", "/u/"],
+                         ids=["cached", "cached_sendfile_off", "uncached"])
+def test_preread_body_tapped_once(itap, loc, mode):
+    """a small body that arrives in the same read as the response
+    headers (it waits in the upstream buffer until the pipe starts):
+    tapped once, not lost and not twice"""
+    body = body_of(2000)
+    ev = threading.Event()
+    ev.set()
+    hdrs = NOCC if loc == "/u/" else CC
+    be, s = itap({f"{loc}p": _reply(body, headers=hdrs, mode=mode,
+                                    gate=(len(body), ev))})
+    st, hd, got, tail = _get(s.listen_port, f"{loc}p?k=p")
+    assert st == 200 and got == body and tail == b"", (st, hd)
+    _check_tap(_ended(s, f"{loc}p"), body)
+    _no_alerts(s)
+
+
+@pytest.mark.parametrize("loc", ["/t/", "/u/"], ids=["cached", "uncached"])
+def test_x_accel_buffering_no_body_source(itap, tmp_path, loc):
+    """X-Accel-Buffering: no from the upstream turns buffering off for
+    the response before its header goes out: no hook is installed, the
+    body filter taps the memory bufs up to the cap as before, and the
+    client gets the whole body"""
+    dbg, main = _dbg(tmp_path)
+    body = body_of(BIG)
+    hdrs = dict(CC if loc == "/t/" else NOCC, **{"X-Accel-Buffering": "no"})
+    be, s = itap(_routes("b", _reply(body, headers=hdrs), loc),
+                 main_more=main)
+    p0 = dbg.stat().st_size
+    st, hd, got, tail = _get(s.listen_port, f"{loc}b?k=b")
+    assert st == 200 and got == body and tail == b"", (st, hd)
+    _check_tap(_ended(s, f"{loc}b"), body)
+    assert _hooks(dbg, p0) == (0, 0)
+    _no_alerts(s)
+
+
+def _gz():
+    """(plain, gzip) of a body that stays large compressed"""
+    plain = random.Random(7).randbytes(SMALL)
+    return plain, gzip.compress(plain)
+
+
+@pytest.mark.parametrize("case", ["upstream_gzip_cached",
+                                  "upstream_gzip_uncached", "gzip_filter",
+                                  "gunzip_filter"])
+def test_content_encoding_upstream_bytes(itap, case):
+    """the tap carries the body as the upstream sent it, with the
+    upstream's content-encoding in the NOTIFY: a gzip body as is (to a
+    client without Accept-Encoding through gunzip on, decoded for the
+    client only); a plain body nginx gzips for the client (gzip on) as
+    plain bytes without a coding.  The client gets what it gets through
+    xngin_response off"""
+    if case == "gunzip_filter" and not nginx_built_with(
+            "--with-http_gunzip_module"):
+        pytest.skip("nginx built without gunzip")
+    plain, gz = _gz()
+    up_gz = case != "gzip_filter"
+    loc, twin = {"upstream_gzip_cached": ("/t/", "/f/"),
+                 "upstream_gzip_uncached": ("/u/", "/uf/"),
+                 "gzip_filter": ("/zg/", "/zgf/"),
+                 "gunzip_filter": ("/gu/", "/guf/")}[case]
+    hdrs = dict(NOCC if loc == "/u/" else CC)
+    if up_gz:
+        hdrs["Content-Encoding"] = "gzip"
+    zg = "gzip on; gzip_types text/html; gzip_min_length 1; "
+    locs = (f"location /zg/ {{ {TAP}{CACHE}{zg} @PP@ }}\n"
+            f"        location /zgf/ {{ {OFF}{CACHE}{zg} @PP@ }}\n")
+    if case == "gunzip_filter":
+        locs += (f"        location /gu/ {{ {TAP}{CACHE} gunzip on; "
+                 "@PP@ }\n"
+                 f"        location /guf/ {{ {OFF}{CACHE} gunzip on; "
+                 "@PP@ }\n")
+    be, s = itap(_routes("z", _reply(gz if up_gz else plain, headers=hdrs),
+                         loc, twin), locs_more=locs)
+    req = {"Accept-Encoding": "gzip"} if case == "gzip_filter" else None
+    want = _get(s.listen_port, f"{twin}z?k=zf", req)
+    got = _get(s.listen_port, f"{loc}z?k=z", req)
+    assert (got[0], _cmp(got[1]), got[2], got[3]) == (
+        want[0], _cmp(want[1]), want[2], want[3])
+    if case == "gunzip_filter":
+        assert got[2] == plain
+    if case == "gzip_filter":
+        assert got[1].get("content-encoding") == "gzip", got[1]
+
+    rs = _ended(s, f"{loc}z")
+    _check_tap(rs, gz if up_gz else plain)
+    r = rs[0]
+    assert r["async"] and r["has_body"], _brief(rs)
+    assert r["headers"].get("content-encoding") == (
+        ["gzip"] if up_gz else None), r["headers"]
+    _no_alerts(s)
+
+
+@pytest.mark.parametrize("gone", [False, True], ids=["complete",
+                                                     "client_gone"])
+def test_proxy_store_tapped_full(itap, tmp_path, gone):
+    """proxy_store on writes the body to a temp file as it arrives (file
+    bufs, like a cacheable MISS): the tap carries the whole body from the
+    upstream and ends LAST, also when the client resets its connection
+    after the head (the upstream held after 4 KiB): nginx completes the
+    fetch for the store, and the tap ends once it has.  The stored file
+    is the body"""
+    store = tmp_path / "store"
+    store.mkdir()
+    body = body_of(512 * 1024)
+    gate = threading.Event()
+    be, s = itap({"/s/a": _reply(body, headers=NOCC, gate=(4096, gate))},
+                 locs_more=(f"location /s/ {{ {TAP} proxy_store on; "
+                            f"root {store}; @PP@ }}\n"))
+    try:
+        if gone:
+            st, hd = _rst_after_head(s.listen_port, "/s/a")
+            assert st == 200, (st, hd)
+            _wait_notify(s, "/s/a")
+            gate.set()
+        else:
+            gate.set()
+            st, hd, got, tail = _get(s.listen_port, "/s/a")
+            assert st == 200 and got == body and tail == b"", (st, hd)
+    finally:
+        gate.set()
+
+    _check_tap(_ended(s, "/s/a"), body)
+    f = store / "s" / "a"
+    end = time.time() + 5
+    while not f.exists() and time.time() < end:
+        time.sleep(0.05)
+    assert f.exists() and f.read_bytes() == body
+    g = group_stat(s)
+    assert (g["tap_sent"], g["tap_trunc"], g["tap_dropped"]) == (1, 0, 0), g
+    _no_alerts(s)
+
+
+# ---- the agent side: backpressure, loss, verdict ------------------------
+
+def test_agent_stalled_queue_cut(itap):
+    """the agent stops reading (stall after an earlier response's LAST),
+    the send queue reaches the tap share while a 3 MiB cacheable MISS
+    arrives: the tap ends LAST|TRUNCATED with a prefix of the body, the
+    rest of the body passes the pipe as without xngin.  The client gets
+    the whole body while the agent is still stalled, the response is
+    stored, no stream is left open, and the counters add up"""
+    rules = {"default": {"action": "allow"}, "rcvbuf": 1024,
+             "res_rules": [{"match": {"uri_contains": "/u/stall"},
+                            "behavior": {"stall_ms": 4000}}]}
+    body = body_of(BIG)
+    be, s = itap({"/u/stall": _reply(b"<html>stall", headers=NOCC),
+                  "/t/q": _reply(body), "/o/q": _reply(body)},
+                 rules=rules, group_more="send_queue 256k;")
+    assert _get(s.listen_port, "/u/stall")[0] == 200
+    _ended(s, "/u/stall")          # the agent stops reading now
+
+    t0 = time.time()
+    st, hd, got, tail = _get(s.listen_port, "/t/q?k=q")
+    took = time.time() - t0
+    assert st == 200 and hd.get("x-cache") == "MISS", (st, hd)
+    assert got == body and tail == b""
+    assert took < 3, took
+    assert _observed(s, "q", body) == "HIT"
+
+    rs = _ended(s, "/t/q", timeout=15)
+    assert len(rs) == 1, _brief(rs)
+    r = rs[0]
+    assert r["last"] and r["trunc"] and not r["aborted"], _brief(rs)
+    assert 0 < r["len"] < CAP and r["sha"] == sha(body[:r["len"]]), (
+        _brief(rs))
+    g = group_stat(s)
+    assert (g["tap_sent"], g["tap_trunc"], g["tap_dropped"]) == (2, 1, 0), g
+    assert _conn_streams(s) == 0
+    _no_alerts(s)
+
+
+def test_slow_agent_does_not_pace_client(itap):
+    """an agent that reads at 1 MB/s: the tap queues the cap at upstream
+    pace and the agent gets it in full (LAST|TRUNCATED at the cap) long
+    after the client has the whole 3 MiB body"""
+    rules = {"default": {"action": "allow"}, "read_bps": 1_000_000}
+    body = body_of(BIG)
+    be, s = itap({"/t/w": _reply(body)}, rules=rules)
+    t0 = time.time()
+    st, hd, got, tail = _get(s.listen_port, "/t/w?k=w")
+    t_client = time.time() - t0
+    assert st == 200 and got == body and tail == b"", (st, hd)
+    rs = _ended(s, "/t/w", timeout=15)
+    t_agent = time.time() - t0
+    _check_tap(rs, body)
+    assert t_client < 1.5 and t_agent > t_client, (t_client, t_agent)
+    assert _conn_streams(s) == 0
+    _no_alerts(s)
+
+
+def test_agent_lost_mid_body(itap):
+    """the agent dies while a tapped cacheable MISS is held after 4 KiB:
+    the tap ends with the conn, the rest of the body passes the pipe as
+    without xngin, the client gets the whole body and the response is
+    stored.  A later MISS while no agent is up is dropped at the start"""
+    body = body_of(512 * 1024)
+    gate = threading.Event()
+    be, s = itap({"/t/k": _reply(body, gate=(4096, gate)),
+                  "/t/k2": _reply(body), "/o/k": _reply(body)})
+    try:
+        join = _bg(_get, s.listen_port, "/t/k?k=k")
+        _wait_notify(s, "/t/k")
+        s.agents[0].kill()
+        end = time.time() + 5
+        while any(c.get("ready") for c in
+                  group_stat(s)["agents"][0]["conns"]):
+            assert time.time() < end, "the agent conn is still ready"
+            time.sleep(0.05)
+        gate.set()
+        st, hd, got, tail = join()
+    finally:
+        gate.set()
+    assert st == 200 and hd.get("x-cache") == "MISS", (st, hd)
+    assert got == body and tail == b""
+    assert _observed(s, "k", body) == "HIT"
+
+    st, hd, got, tail = _get(s.listen_port, "/t/k2?k=k2")
+    assert st == 200 and got == body and tail == b""
+    g = group_stat(s)
+    assert (g["tap_sent"], g["tap_dropped"]) == (1, 1), g
+    _no_alerts(s)
+
+
+def test_verdict_stops_tap(itap):
+    """the agent answers the NOTIFY of a cacheable MISS (held after 4
+    KiB) with an early verdict: the tap stops, nothing more is sent for
+    it, the rest of the body passes the pipe as without xngin, the
+    client gets the whole body and the response is stored"""
+    rules = {"default": {"action": "allow"},
+             "res_rules": [{"match": {"uri_contains": "/t/v"},
+                            "behavior": {"early": True}}]}
+    body = body_of(512 * 1024)
+    gate = threading.Event()
+    be, s = itap({"/t/v": _reply(body, gate=(4096, gate)),
+                  "/o/v": _reply(body)}, rules=rules)
+    try:
+        join = _bg(_get, s.listen_port, "/t/v?k=v")
+        _wait_notify(s, "/t/v")
+        end = time.time() + 5
+        while _conn_streams(s):
+            assert time.time() < end, "the tap did not stop"
+            time.sleep(0.05)
+        gate.set()
+        st, hd, got, tail = join()
+    finally:
+        gate.set()
+    assert st == 200 and hd.get("x-cache") == "MISS", (st, hd)
+    assert got == body and tail == b""
+    assert _observed(s, "v", body) == "HIT"
+
+    rs = _streams(s, "/t/v")
+    assert len(rs) == 1, _brief(rs)
+    r = rs[0]
+    assert not r["last"] and not r["aborted"] and r["len"] <= 4096, (
+        _brief(rs))
+    g = group_stat(s)
+    assert (g["tap_sent"], g["tap_trunc"], g["tap_dropped"]) == (1, 0, 0), g
+    assert _conn_streams(s) == 0
+    _no_alerts(s)
+
+
+# ---- the tap deadline ---------------------------------------------------
+
+def test_tap_timeout_upstream_unfinished_truncated(itap):
+    """the upstream holds a cacheable MISS after 4 KiB past a 1 s
+    xngin_tap_timeout: the tap ends LAST|TRUNCATED with what it has; the
+    client then gets the whole body and the response is stored"""
+    body = body_of(512 * 1024)
+    gate = threading.Event()
+    be, s = itap({"/tt/w": _reply(body, gate=(4096, gate)),
+                  "/o/w": _reply(body)},
+                 locs_more=f"location /tt/ {{ {TAP1}{CACHE} @PP@ }}\n")
+    t0 = time.time()
+    try:
+        join = _bg(_get, s.listen_port, "/tt/w?k=w")
+        rs = _ended(s, "/tt/w", timeout=5)
+        cut = time.time() - t0
+    finally:
+        gate.set()
+    st, hd, got, tail = join()
+    assert st == 200 and got == body and tail == b"", (st, hd)
+    assert len(rs) == 1, _brief(rs)
+    r = rs[0]
+    assert r["last"] and r["trunc"] and not r["aborted"], _brief(rs)
+    assert r["len"] <= 4096 and r["sha"] == sha(body[:r["len"]]), _brief(rs)
+    assert cut >= 0.9, cut
+    assert group_stat(s)["tap_trunc"] == 1
+    assert _observed(s, "w", body) == "HIT"
+    _no_alerts(s)
+
+
+def test_tap_timeout_upstream_finished_last(itap):
+    """a 512 KiB uncached body for a client that reads nothing, sendfile
+    off: the upstream sends it all (nginx spills it), and the body's
+    last buf waits above xngin for the copy filter to read the temp file
+    into buffers the stalled client holds (with sendfile it would pass
+    at once as a file buf).  The 1 s xngin_tap_timeout ends the tap
+    LAST, not TRUNCATED: the agent has the whole body.  The client then
+    gets it"""
+    body = body_of(512 * 1024)
+    be, s = itap({"/ut/p": _reply(body, headers=NOCC)},
+                 locs_more=(f"location /ut/ {{ {TAP1}{SPILL} sendfile off; "
+                            "@PP@ }\n"))
+    t0 = time.time()
+
+    def wait():
+        return _ended(s, "/ut/p", timeout=5), time.time() - t0
+
+    (rs, took), st, hd, got, tail = _stalled_get(s.slow_port, "/ut/p", wait)
+    _check_tap(rs, body)
+    assert took >= 0.9, took
+    assert st == 200 and got == body and tail == b""
+    assert group_stat(s)["tap_trunc"] == 0
+    _no_alerts(s)
+
+
+# ---- clients that read slowly -------------------------------------------
+
+def _h2c_stalled_get(port, path, wait):
+    """a GET over cleartext HTTP/2 (prior knowledge) whose client grants
+    no flow-control window beyond the initial 64 KiB until wait()
+    returns, then drains: (wait()'s result, status, body)"""
+    h2c = pytest.importorskip("h2.connection")
+    h2cfg = pytest.importorskip("h2.config")
+    h2e = pytest.importorskip("h2.events")
+    c = _connect(port, timeout=20)
+    try:
+        conn = h2c.H2Connection(config=h2cfg.H2Configuration(
+            client_side=True))
+        conn.initiate_connection()
+        sid = conn.get_next_available_stream_id()
+        conn.send_headers(sid, [(":method", "GET"), (":path", path),
+                                (":scheme", "http"),
+                                (":authority", "localhost")],
+                          end_stream=True)
+        c.sendall(conn.data_to_send())
+        res = wait()
+        status, body, done = 0, b"", False
+        while not done:
+            d = c.recv(1 << 18)
+            if not d:
+                break
+            for ev in conn.receive_data(d):
+                if isinstance(ev, h2e.ResponseReceived):
+                    status = int(dict(ev.headers)[b":status"])
+                elif isinstance(ev, h2e.DataReceived):
+                    body += ev.data
+                    conn.acknowledge_received_data(
+                        ev.flow_controlled_length, ev.stream_id)
+                elif isinstance(ev, h2e.StreamEnded):
+                    done = ev.stream_id == sid
+                elif isinstance(ev, h2e.StreamReset):
+                    raise AssertionError(f"stream reset {ev.error_code}")
+            out = conn.data_to_send()
+            if out:
+                c.sendall(out)
+        assert done, (status, len(body))
+        return res, status, body
+    finally:
+        c.close()
+
+
+def test_h2_stalled_client_spill(itap):
+    """an HTTP/2 client that grants no window past the first 64 KiB: the
+    uncached 3 MiB body spills, and the agent has the whole cap
+    (LAST|TRUNCATED) before the client reads on; the client then gets
+    the whole body"""
+    if not stacklib.HAVE_H2:
+        pytest.skip("nginx built without http_v2")
+    body = body_of(BIG)
+    be, s = itap({"/u/h": _reply(body, headers=NOCC)}, srv_more="http2 on; ")
+    t0 = time.time()
+
+    def wait():
+        wait_stats(s.agents[0], lambda x: any(
+            "/u/h" in (r.get("uri") or "")
+            and (r["len"] >= CAP or r["last"] or r["aborted"])
+            for r in x["res_streams"]), 10)
+        return _streams(s, "/u/h"), time.time() - t0
+
+    (rs, took), st, got = _h2c_stalled_get(s.listen_port, "/u/h", wait)
+    _check_tap(rs, body)
+    assert took < 10, took
+    assert st == 200 and got == body
+    assert group_stat(s)["tap_trunc"] == 1
+    _no_alerts(s)
+
+
+def test_limit_rate_client_spill(itap):
+    """a client paced by limit_rate 1m on a 2.5 MiB uncached body (it
+    takes over 2 s): the body spills, and the agent has the whole cap
+    (LAST|TRUNCATED) well before the client has the body"""
+    body = body_of(2 * CAP + CAP // 2)
+    be, s = itap({"/ul/r": _reply(body, headers=NOCC)},
+                 locs_more=(f"location /ul/ {{ {TAP}{SPILL} limit_rate 1m; "
+                            "@PP@ }\n"))
+    t0 = time.time()
+    join = _bg(_get, s.listen_port, "/ul/r")
+    rs = _ended(s, "/ul/r", timeout=10)
+    t_tap = time.time() - t0
+    st, hd, got, tail = join()
+    t_client = time.time() - t0
+    assert st == 200 and got == body and tail == b"", (st, hd)
+    _check_tap(rs, body)
+    assert t_tap + 0.5 < t_client, (t_tap, t_client)
     _no_alerts(s)

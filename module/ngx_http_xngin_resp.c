@@ -2431,9 +2431,11 @@ ngx_http_xngin_tap_hook_find(ngx_http_request_t *r, ngx_http_upstream_t *u,
  * tap_start: can this tap copy at the upstream input?  The main
  * request's response with a body from a live, buffered upstream
  * connection (not a cache file, not a body inherited through an
- * internal redirect) whose pipe filter takes the request as its
- * context, as the proxy, fastcgi, uwsgi and scgi modules set it, and
- * that has no hook yet
+ * internal redirect, not a page a filter put in place of the upstream
+ * response) whose pipe filter takes the request as its context, as the
+ * proxy, fastcgi, uwsgi and scgi modules set it, and that has no hook
+ * yet: a later header pass on the same upstream (the error page of a
+ * filter-finalized response) taps through the body filter
  */
 static ngx_uint_t
 ngx_http_xngin_tap_input_ok(ngx_http_request_t *r, ngx_http_xngin_ctx_t *rctx)
@@ -2444,6 +2446,7 @@ ngx_http_xngin_tap_input_ok(ngx_http_request_t *r, ngx_http_xngin_ctx_t *rctx)
            && rctx->body_stream
            && rctx->tap_max > 0
            && r->method != NGX_HTTP_HEAD
+           && !r->filter_finalize
            && ngx_http_xngin_resp_upstream_live(r)
            && !ngx_http_xngin_resp_from_cache(r)
            && u->buffering
@@ -2480,6 +2483,9 @@ ngx_http_xngin_tap_hook_install(ngx_http_request_t *r,
 
     u->input_filter_init = ngx_http_xngin_tap_input_init;
     rctx->tap_hook = h;
+
+    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                   "xngin: tap hook installed");
 }
 
 
@@ -2611,7 +2617,9 @@ ngx_http_xngin_tap_input_filter(ngx_event_pipe_t *p, ngx_buf_t *buf)
 
     tap = h->tap;
 
-    if (rc != NGX_OK || tap == NULL || tap->state != XNAP_ST_SENT) {
+    if (rc != NGX_OK || tap == NULL || tap->state != XNAP_ST_SENT
+        || tap->conn == NULL)
+    {
         return rc;
     }
 
