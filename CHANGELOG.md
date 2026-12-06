@@ -526,10 +526,10 @@
   now ends once the write completes
 - `xngin_response on` with `aio threads`: a status-only deny (nginx's
   own error page) of a held response, when it came while nginx was
-  reading body bytes back from the temp or cache file, sent those bytes
-  of the denied body along with the page: between the deny's headers
-  and the page over HTTP/1.1, past the page's length over HTTP/2. They
-  are now discarded before the page goes out
+  reading body bytes from the temp or cache file or the static file,
+  sent those bytes of the denied body along with the page: between the
+  deny's headers and the page over HTTP/1.1, past the page's length
+  over HTTP/2. They are now discarded before the page goes out
 - `xngin_response on` with `aio threads`: an answer of the module's own
   (a deny, a redirect, a replacement body, a 204 or 304 status, the
   `xngin_fail close` 503) to a held cache hit, when it came while nginx

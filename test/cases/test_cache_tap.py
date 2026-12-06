@@ -1894,6 +1894,56 @@ def test_hold_hit_answer_with_copy_read_in_flight(cached, tmp_path, proto,
     _no_alerts(s)
 
 
+@pytest.mark.parametrize("sendfile", ["on", "off"])
+@pytest.mark.parametrize("held", [False, True])
+@pytest.mark.parametrize("proto", ["h1", "h1ka", "h2tls"])
+def test_hold_static_deny_with_copy_read(cached, tmp_path, proto, held,
+                                         sendfile):
+    """a held static file under aio threads: the copy filter reads it in
+    a thread pool, and a status-only deny comes on the NOTIFY (reads
+    run free) or lands while a read is held at the gate (see
+    _get_parked).  Only the 403 and its page go out, none of the file;
+    the request ends and is logged, and a keep-alive connection serves
+    the next request"""
+    if not _has_threads():
+        pytest.skip("nginx built without threads")
+    (tmp_path / "www" / "st").mkdir()
+    (tmp_path / "www" / "st" / "early.html").write_bytes(
+        _body_of(400 * 1024))
+    env, rg = _gate_env(tmp_path, "read")
+    if not held:
+        rg.release()
+    be, s = cached("h1" if proto == "h1ka" else proto, {},
+                   srv_more=f"aio threads; location /st/ {{ "
+                            f"root {tmp_path / 'www'}; types {{ "
+                            "text/html html; } default_type text/html; "
+                            f"sendfile {sendfile}; "
+                            f"{_hold(stale=False)} }}\n",
+                   nginx_env=env, rules=LATE_RULES if held else RULES)
+    path = "/st/early.html"
+    try:
+        if held:
+            st, hd, got, el = _get_parked(s, be, rg, proto, path, 403,
+                                          answered=False, stopped=False)
+        else:
+            n0 = len(_access_lines(s))
+            if proto == "h1ka":
+                st, hd, got, probe, el = _h1_keepalive_get(
+                    s.listen_port, path, lambda: None)
+                assert probe == 204, probe
+            else:
+                st, hd, got, tail, el = _get(s, proto, path)
+                assert tail == b"", (len(tail), tail[:200])
+            lines = _wait_access_lines(s, n0 + 1)
+            assert lines[n0].split()[0] == "403", lines[n0:]
+        _check_answer("early", st, hd, got)
+        assert el < 8, el
+    finally:
+        rg.release()
+    assert rg.entered(), "no thread file read: aio threads not engaged"
+    _no_alerts(s)
+
+
 # an early allow whose replacement takes seconds under limit_rate 2k
 SLOW_REPL = bytes(range(65, 91)) * 240
 
