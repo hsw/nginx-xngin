@@ -185,24 +185,49 @@ def test_slices_avoid_this_kernels_ephemeral_ports():
             s.close()
 
 
-def test_port_base_shifts_the_range():
-    sl = _slice("gw0", 4, XNGIN_PORT_BASE="20000")
-    assert (sl.start, sl.end) == (20000, 23192)
-    assert _take(sl, 1) == [20000]
-    sl3 = _slice("gw3", 4, XNGIN_PORT_BASE="20000")
-    assert sl3.end == 32768
+def test_port_range_sets_both_ends():
+    sl0 = _slice("gw0", 4, XNGIN_PORT_RANGE="20000-23999")
+    assert (sl0.start, sl0.end) == (20000, 21000)
+    assert _take(sl0, 1) == [20000]
+    sl3 = _slice("gw3", 4, XNGIN_PORT_RANGE="20000-23999")
+    assert (sl3.start, sl3.end) == (23000, 24000)
 
 
-@pytest.mark.parametrize("base", ["1000", "32768", "40000"])
-def test_port_base_outside_the_usable_range_raises(base):
-    with pytest.raises(RuntimeError, match="XNGIN_PORT_BASE"):
-        _slice("gw0", 4, XNGIN_PORT_BASE=base)
+def test_two_sessions_with_split_ranges_are_disjoint():
+    """two parallel sessions on one host, each with its own half of
+    the default range: no slice of one overlaps a slice of the other"""
+    a = [_slice(f"gw{n}", 4, XNGIN_PORT_RANGE="10000-21383")
+         for n in range(4)]
+    b = [_slice(f"gw{n}", 4, XNGIN_PORT_RANGE="21384-32767")
+         for n in range(4)]
+    assert max(s.end for s in a) <= min(s.start for s in b), (a, b)
+    assert max(s.end for s in b) == 32768
+
+
+@pytest.mark.parametrize("rng", ["1000-2000", "20000-32768", "30000-20000",
+                                 "20000", "a-b"])
+def test_port_range_outside_the_usable_range_raises(rng):
+    with pytest.raises(RuntimeError, match="XNGIN_PORT_RANGE"):
+        _slice("gw0", 4, XNGIN_PORT_RANGE=rng)
+
+
+def test_port_range_end_follows_the_injected_ephemeral_range():
+    files = dict(PROC)
+    files[stacklib.EPHEMERAL_RANGE_FILE] = "20000 60999\n"
+    assert _slice("gw0", 1, files, XNGIN_PORT_RANGE="15000-19999").end \
+        == 20000
+    with pytest.raises(RuntimeError, match="XNGIN_PORT_RANGE"):
+        _slice("gw0", 1, files, XNGIN_PORT_RANGE="15000-20000")
 
 
 def test_too_small_slices_fail_early_naming_the_size():
     # 22768 ports over 200 workers: 113 each
     with pytest.raises(RuntimeError, match="113 ports"):
         _slice("gw0", 200)
+    # 799 ports over 4 workers: 199 each, one short of the minimum
+    assert _slice("gw0", 4, XNGIN_PORT_RANGE="20000-20799").end == 20200
+    with pytest.raises(RuntimeError, match="199 ports"):
+        _slice("gw0", 4, XNGIN_PORT_RANGE="20000-20798")
 
 
 def test_without_xdist_the_old_path_runs_and_proc_is_not_read(
@@ -223,7 +248,7 @@ def test_without_xdist_the_old_path_runs_and_proc_is_not_read(
 def test_under_xdist_free_port_uses_the_worker_slice(monkeypatch):
     monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw1")
     monkeypatch.setenv("PYTEST_XDIST_WORKER_COUNT", "4")
-    monkeypatch.delenv("XNGIN_PORT_BASE", raising=False)
+    monkeypatch.delenv("XNGIN_PORT_RANGE", raising=False)
     monkeypatch.setattr(stacklib, "_read_proc", _reader(PROC))
     # a private slice for this test: the worker's own stays untouched
     monkeypatch.setattr(stacklib, "_worker_ports", None)

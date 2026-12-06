@@ -161,11 +161,10 @@ _ports_given = set()
 # Under pytest-xdist the workers' bind(0) picks are not coordinated: a
 # probe port one worker closed is free for another worker's next pick
 # until the first one's nginx binds it. So each worker hands out ports
-# from its own slice of [XNGIN_PORT_BASE, the kernel's lowest ephemeral
-# port): no worker picks another's ports, and no bind(0) or connect()
-# of anyone gets one either. A second parallel session on the same
-# host should set a different XNGIN_PORT_BASE (its slices then start
-# elsewhere; ports the other session holds are skipped as busy).
+# from its own slice of XNGIN_PORT_RANGE (default: 10000 up to the
+# kernel's lowest ephemeral port): no worker picks another's ports, and
+# no bind(0) or connect() of anyone gets one either. Two parallel
+# sessions on one host give each a disjoint XNGIN_PORT_RANGE.
 PORT_BASE = 10000
 MIN_SLICE = 200          # fewer ports per worker fail at the first pick
 EPHEMERAL_RANGE_FILE = "/proc/sys/net/ipv4/ip_local_port_range"
@@ -239,7 +238,24 @@ class PortSlice:
         raise RuntimeError(
             f"free_port: no free port left in this worker's slice "
             f"[{self.start}, {self.end}) ({self.end - self.start} ports); "
-            f"run fewer xdist workers or set a lower XNGIN_PORT_BASE")
+            f"run fewer xdist workers or widen XNGIN_PORT_RANGE")
+
+
+def port_range(text, low):
+    """(first, last) of XNGIN_PORT_RANGE="first-last", or the default
+    PORT_BASE..low-1; it must lie in [1024, low), below the kernel's
+    ephemeral ports"""
+    if not text:
+        return PORT_BASE, low - 1
+    try:
+        a, b = (int(x) for x in text.split("-"))
+    except ValueError:
+        a = b = None
+    if a is None or not 1024 <= a <= b < low:
+        raise RuntimeError(f"free_port: XNGIN_PORT_RANGE={text!r} must be "
+                           f"first-last within 1024-{low - 1}, below the "
+                           f"kernel's ephemeral ports")
+    return a, b
 
 
 def worker_slice(env=None, read=None, is_free=None):
@@ -247,20 +263,16 @@ def worker_slice(env=None, read=None, is_free=None):
     env = os.environ if env is None else env
     n = int(env["PYTEST_XDIST_WORKER"].lstrip("gw"))
     count = int(env["PYTEST_XDIST_WORKER_COUNT"])
-    base = int(env.get("XNGIN_PORT_BASE", PORT_BASE))
     low = ephemeral_range(read)[0]
-    if not 1024 <= base < low:
-        raise RuntimeError(f"free_port: XNGIN_PORT_BASE={base} must lie in "
-                           f"[1024, {low}), below the kernel's "
-                           f"ephemeral ports")
-    size = (low - base) // count
+    first, last = port_range(env.get("XNGIN_PORT_RANGE"), low)
+    size = (last + 1 - first) // count
     if size < MIN_SLICE:
-        raise RuntimeError(f"free_port: [{base}, {low}) over {count} xdist "
-                           f"workers leaves {size} ports each, fewer "
-                           f"than {MIN_SLICE}; run fewer workers or set "
-                           f"a lower XNGIN_PORT_BASE")
+        raise RuntimeError(f"free_port: ports {first}-{last} over {count} "
+                           f"xdist workers leave {size} ports each, fewer "
+                           f"than {MIN_SLICE}; run fewer workers or widen "
+                           f"XNGIN_PORT_RANGE")
     # a replacement for a crashed worker is gw<count> and up
-    start = base + (n % count) * size
+    start = first + (n % count) * size
     return PortSlice(start, start + size, reserved_ports(read), is_free)
 
 
