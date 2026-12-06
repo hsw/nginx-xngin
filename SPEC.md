@@ -178,10 +178,10 @@ v1 is `http-request`:
 | `uri`         | STR          | original request URI incl. args           |
 | `http-version`| STR          | `1.0`, `1.1`, `2.0`, `3.0`                |
 | `headers`     | KVL          | lower-cased names; one entry per value    |
-| `src-ip`      | IPV4 / IPV6  |                                           |
-| `src-port`    | UINT64       |                                           |
-| `dst-ip`      | IPV4 / IPV6  | local address, best effort                |
-| `dst-port`    | UINT64       |                                           |
+| `src-ip`      | IPV4 / IPV6  | client address (after `realip`); absent when it is not an IP address (a Unix-socket client) |
+| `src-port`    | UINT64       | present with `src-ip`                     |
+| `dst-ip`      | IPV4 / IPV6  | local address, best effort; absent on a Unix-socket listener, even when `realip` gives the client an IP address |
+| `dst-port`    | UINT64       | present with `dst-ip`                     |
 | `tls`         | TRUE / FALSE |                                           |
 | `tls-version` | STR          | negotiated version, when `tls`            |
 | `sni`         | STR          | client SNI, when `tls` and sent           |
@@ -416,7 +416,7 @@ engine used to enforce:
 | `method`      | STR     | original request method                      |
 | `uri`         | STR     | original request URI incl. args              |
 | `request-id`  | STR     | same id as the matching `http-request`; absent when the request had none |
-| `src-ip`      | IPV4 / IPV6 | client address; absent for a non-IP client (Unix socket) |
+| `src-ip`      | IPV4 / IPV6 | client address (after `realip`); absent when it is not an IP address (a Unix-socket client) |
 | `headers`     | KVL     | response headers, lower-cased names; filtered by `xngin_header_include`/`xngin_header_exclude` except `content-encoding`, which is always sent when present at capture |
 | `content-type`| STR     | response Content-Type, when set; not filtered |
 | `content-length` | UINT64 | response Content-Length, when known; not filtered; absent in a tap when the request carries `Range` and the response is a `200` nginx could range itself |

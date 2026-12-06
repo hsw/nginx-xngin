@@ -1,5 +1,6 @@
 """End-to-end scenario tests: nginx + xngin module + stub agent + backend."""
 
+import hashlib
 import http.client
 import json
 import os
@@ -1778,6 +1779,122 @@ def test_response_notify_context(stack):
     assert "cookie" not in req_hdrs        # exclude applies here too
     assert "set-cookie" not in [h[0] for h in kvs["headers"]]
     assert dict(kvs["vars"]).get("tenant") == "acme"
+
+
+# ---- NOTIFY for a client on a `listen unix:` server ----
+
+UNIX_DENY = {"default": {"action": "allow"},
+             "res_default": {"action": "allow"},
+             "rules": [{"match": {"uri_contains": "/deny"},
+                        "verdict": {"action": "deny", "status": 403}}]}
+
+
+def _unix_listen_path(tmp_path):
+    """a `listen unix:` path under tmp_path while it fits sun_path,
+    else in /tmp like the harness's own sockets"""
+    p = os.path.join(str(tmp_path), "u.sock")
+    if len(p) >= 100:
+        tag = hashlib.sha1(str(tmp_path).encode()).hexdigest()[:12]
+        p = f"/tmp/xngin-{os.getpid()}-{tag}-u.sock"
+    # a stale socket from an earlier failed start would fail the bind
+    try:
+        os.unlink(p)
+    except OSError:
+        pass
+    return p
+
+
+def _unix_get(path, uri):
+    """HTTP/1.1 GET over a unix socket: the response status"""
+    c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    c.settimeout(5)
+    try:
+        c.connect(path)
+        c.sendall(f"GET {uri} HTTP/1.1\r\nHost: u.test\r\n"
+                  "Connection: close\r\n\r\n".encode())
+        data = b""
+        while b"\r\n" not in data:
+            d = c.recv(65536)
+            if not d:
+                break
+            data += d
+    finally:
+        c.close()
+    return int(data.split(None, 2)[1]) if data else None
+
+
+def _stats_for(agent, key, uri, timeout=3.0):
+    """stub stats[key] (last_notify or last_response) once it is the
+    NOTIFY for *uri*"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        v = (agent.stats() or {}).get(key) or {}
+        if v.get("uri") == uri:
+            return v
+        time.sleep(0.05)
+    raise AssertionError(f"no {key} for {uri}")
+
+
+NO_ADDR = ("src-ip", "src-port", "dst-ip", "dst-port")
+
+
+@pytest.mark.parametrize("fail", ["open", "close"])
+def test_unix_listen_notify(stack, tmp_path, fail):
+    """A request on a `listen unix:` server has no IP addresses: its
+    NOTIFY leaves out src-ip/src-port and dst-ip/dst-port and keeps
+    every other field. The engine wrote the "src-ip" name with no value,
+    the agent could not decode the frame and closed the conn: the
+    request got the fail policy and the conn was lost for the requests
+    after it."""
+    usock = _unix_listen_path(tmp_path)
+    s = stack(agents_rules=[UNIX_DENY], fail=fail,
+              srv_extra=f"listen unix:{usock};").start()
+    a = s.agents[0]
+    st, _, _ = s.request("/tcp-before")
+    assert st == 200
+    _stats_for(a, "last_notify", "/tcp-before")
+    conns = a.stats()["conns"]
+
+    assert _unix_get(usock, "/deny/u") == 403
+    n = _stats_for(a, "last_notify", "/deny/u")
+    assert not [k for k in NO_ADDR if k in n], n
+    assert n["method"] == "GET" and n["http-version"] == "1.1"
+    assert n["host"] == "u.test"
+    assert ["host", "u.test"] in n["headers"], n["headers"]
+    assert n.get("tls") is not True
+
+    assert _unix_get(usock, "/ok/u") == 200
+    _stats_for(a, "last_notify", "/ok/u")
+
+    # the TCP listener still sends the whole address pair
+    st, _, _ = s.request("/deny/tcp")
+    assert st == 403
+    n = _stats_for(a, "last_notify", "/deny/tcp")
+    assert n["src-ip"] == "127.0.0.1" and n["src-port"] > 0
+    # dst-ip is best effort: the wildcard listen address here
+    assert "dst-ip" in n and n["dst-port"] == s.listen_port
+    assert a.stats()["conns"] == conns, "agent conn dropped"
+
+
+@pytest.mark.parametrize("mode", ["on", "async"])
+def test_unix_listen_response_notify(stack, tmp_path, mode):
+    """the http-response NOTIFY for a unix-socket client has no src-ip,
+    held or tapped, and the request NOTIFY before it decodes"""
+    usock = _unix_listen_path(tmp_path)
+    s = stack(agents_rules=[UNIX_DENY], loc_extra=f"xngin_response {mode};",
+              srv_extra=f"listen unix:{usock};").start()
+    a = s.agents[0]
+    st, _, _ = s.request("/tcp-before")
+    assert st == 200
+    lr = _stats_for(a, "last_response", "/tcp-before")
+    assert lr["kvs"]["src-ip"] == "127.0.0.1"
+    conns = a.stats()["conns"]
+
+    assert _unix_get(usock, "/r/u") == 200
+    lr = _stats_for(a, "last_response", "/r/u")
+    assert "src-ip" not in lr["kvs"], lr["kvs"]
+    assert lr["status"] == 200 and lr["kvs"]["method"] == "GET"
+    assert a.stats()["conns"] == conns, "agent conn dropped"
 
 
 # ---- operational edges: rich cache, $xngin_agent, status, internal ----

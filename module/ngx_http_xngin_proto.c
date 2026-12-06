@@ -198,36 +198,43 @@ ngx_xnap_wbuf_kv_bool(ngx_xnap_wbuf_t *wb, const char *name, unsigned v)
 }
 
 
+/* an IP address KV; NGX_DECLINED with nothing written for an address of
+   another family (a unix-socket peer), so the caller leaves the field
+   out */
 ngx_int_t
 ngx_xnap_wbuf_kv_ip(ngx_xnap_wbuf_t *wb, const char *name, struct sockaddr *sa)
 {
-    if (ngx_xnap_wbuf_kv_name(wb, name) != NGX_OK) {
+    u_char       vt;
+    size_t       len;
+    const void  *addr;
+
+    switch (sa->sa_family) {
+
+    case AF_INET:
+        vt = XNAP_VT_IPV4;
+        addr = &((struct sockaddr_in *) sa)->sin_addr;
+        len = 4;
+        break;
+
+#if (NGX_HAVE_INET6)
+    case AF_INET6:
+        vt = XNAP_VT_IPV6;
+        addr = &((struct sockaddr_in6 *) sa)->sin6_addr;
+        len = 16;
+        break;
+#endif
+
+    default:
+        return NGX_DECLINED;
+    }
+
+    if (ngx_xnap_wbuf_kv_name(wb, name) != NGX_OK
+        || ngx_xnap_wbuf_u8(wb, vt) != NGX_OK)
+    {
         return NGX_ERROR;
     }
 
-    if (sa->sa_family == AF_INET) {
-        struct sockaddr_in *sin = (struct sockaddr_in *) sa;
-
-        if (ngx_xnap_wbuf_u8(wb, XNAP_VT_IPV4) != NGX_OK) {
-            return NGX_ERROR;
-        }
-
-        return ngx_xnap_wbuf_bytes(wb, &sin->sin_addr, 4);
-    }
-
-#if (NGX_HAVE_INET6)
-    if (sa->sa_family == AF_INET6) {
-        struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *) sa;
-
-        if (ngx_xnap_wbuf_u8(wb, XNAP_VT_IPV6) != NGX_OK) {
-            return NGX_ERROR;
-        }
-
-        return ngx_xnap_wbuf_bytes(wb, &sin6->sin6_addr, 16);
-    }
-#endif
-
-    return NGX_ERROR;
+    return ngx_xnap_wbuf_bytes(wb, addr, len);
 }
 
 

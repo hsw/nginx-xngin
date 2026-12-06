@@ -330,6 +330,12 @@
   instead of only under eviction pressure
 
 ### Fixed
+- A request on a `listen unix:` server sent a malformed NOTIFY: the
+  `src-ip` and `dst-ip` names went out with no value. The agent could
+  not decode it and closed the conn, so the request got the
+  `xngin_fail` policy (`err=down`), and so could requests on other
+  listeners while the conn reconnected. `src-ip`/`src-port` and
+  `dst-ip`/`dst-port` are now left out for a non-IP address (SPEC §4.1)
 - An allowed subrequest that was the active request (an
   `auth_request`, the first SSI include) was run a second time after
   the verdict resumed it. On freenginx 1.30 an included file served

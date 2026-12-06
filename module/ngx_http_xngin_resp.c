@@ -2643,14 +2643,8 @@ ngx_http_xngin_resp_notify(ngx_http_request_t *r,
                            ctx->request_id.len);
     }
 
-    if (r->connection->sockaddr->sa_family == AF_INET
-#if (NGX_HAVE_INET6)
-        || r->connection->sockaddr->sa_family == AF_INET6
-#endif
-        )
-    {
-        ngx_xnap_wbuf_kv_ip(wb, "src-ip", r->connection->sockaddr);
-    }
+    /* absent for a non-IP (unix-socket) client */
+    ngx_xnap_wbuf_kv_ip(wb, "src-ip", r->connection->sockaddr);
 
     /* response headers as a filtered KVL; content-encoding bypasses
        the filters */
