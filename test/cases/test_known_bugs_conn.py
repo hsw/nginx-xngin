@@ -4,6 +4,7 @@ XPASSes and CI fails until the marker is removed."""
 
 import os
 import socket
+import subprocess
 import sys
 import time
 
@@ -309,3 +310,24 @@ def test_nobody_response_deny_sends_no_upstream_bytes(stack, raw_backend):
     resps, tail = split_responses(buf)
     assert [x[0] for x in resps] == [403, 200] and not tail, \
         (resps, tail[:60])
+
+
+# ------------------------------------------------------ group-tls-log
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    "group-tls-log: an agent group whose CA or client cert file cannot "
+    "be loaded: expected nginx -t to fail with an [emerg] naming the "
+    "file, actual SIGSEGV (the group's ngx_ssl_t has no log, and "
+    "nginx's SSL error report dereferences it); a reload with such a "
+    "config takes the master down"))
+@pytest.mark.parametrize("files", [
+    "ssl_trusted_certificate nosuch-ca.pem;",
+    "ssl_trusted_certificate ca.pem; ssl_certificate nosuch-c.pem; "
+    "ssl_certificate_key k.pem;"], ids=["ca", "cert"])
+def test_group_tls_file_load_error_reported(stack, files):
+    s = stack(agents_rules=[rules()], group_extra=f"ssl on; {files}")
+    out = subprocess.run([stacklib.NGINX_BIN, "-t", "-c", s.conf,
+                          "-p", s.root], capture_output=True, text=True,
+                         timeout=10)
+    assert out.returncode == 1, (out.returncode, out.stderr)
+    assert "[emerg]" in out.stderr and "nosuch-" in out.stderr, out.stderr
