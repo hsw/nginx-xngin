@@ -330,6 +330,12 @@
   instead of only under eviction pressure
 
 ### Fixed
+- An `xngin_agent_group` with `ssl on` whose `ssl_certificate` or
+  `ssl_trusted_certificate` file could not be loaded crashed
+  `nginx -t` and the master (SIGSEGV) instead of failing with an
+  `[emerg]`: the group's TLS context had no log for the SSL error
+  report. A reload to such a config took the running master down; it
+  now logs the `[emerg]` and keeps serving the old config
 - An allowed subrequest that was the active request (an
   `auth_request`, the first SSI include) was run a second time after
   the verdict resumed it. On freenginx 1.30 an included file served

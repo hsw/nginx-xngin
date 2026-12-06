@@ -1111,11 +1111,23 @@ ngx_http_xngin_group_ssl(ngx_conf_t *cf, ngx_http_xngin_group_t *g)
         return NGX_CONF_ERROR;
     }
 
+    ssl->log = cf->log;
+
     if (ngx_ssl_create(ssl, NGX_SSL_TLSv1_2|NGX_SSL_TLSv1_3, cf->log)
         != NGX_OK)
     {
         return NGX_CONF_ERROR;
     }
+
+    /* free the OpenSSL heap ctx with the config pool (reload cycle),
+       also when a cert or CA file below fails to load */
+    cln = ngx_pool_cleanup_add(cf->pool, 0);
+    if (cln == NULL) {
+        ngx_ssl_cleanup_ctx(ssl);
+        return NGX_CONF_ERROR;
+    }
+    cln->handler = ngx_ssl_cleanup_ctx;
+    cln->data = ssl;
 
     if (g->ssl_cert.len) {
         if (!g->ssl_key.len) {
@@ -1139,14 +1151,6 @@ ngx_http_xngin_group_ssl(ngx_conf_t *cf, ngx_http_xngin_group_t *g)
 
     /* client mode: handshake must fail on an unverifiable agent cert */
     SSL_CTX_set_verify(ssl->ctx, SSL_VERIFY_PEER, NULL);
-
-    /* free the OpenSSL heap ctx with the config pool (reload cycle) */
-    cln = ngx_pool_cleanup_add(cf->pool, 0);
-    if (cln == NULL) {
-        return NGX_CONF_ERROR;
-    }
-    cln->handler = ngx_ssl_cleanup_ctx;
-    cln->data = ssl;
 
     g->ssl = ssl;
     return NGX_CONF_OK;
