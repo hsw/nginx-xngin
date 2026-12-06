@@ -2861,7 +2861,18 @@ ngx_http_xngin_resume(ngx_http_request_t *r, ngx_int_t status)
             return;
         }
 
-        (void) ngx_http_xngin_terminal(r, ctx);
+        {
+            ngx_connection_t *c = r->connection;
+
+            /* a terminate-bound finalize (408/444/499, NGX_ERROR from
+               the deny page write) only posts terminate_handler, as
+               above.  Resume always runs from a foreign event (verdict,
+               timer, agent conn), never inside this request's own
+               handler: an inline outcome returns through the phase
+               handler instead */
+            (void) ngx_http_xngin_terminal(r, ctx);
+            ngx_http_run_posted_requests(c);
+        }
         return;
     }
 

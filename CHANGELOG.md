@@ -338,6 +338,10 @@
   and a cached deny without a body answered 500; a live deny without
   a body and a fail-close after the agent timeout answered their own
   403/503
+- A live request deny with status 444, 408 or 499 and no custom body
+  sent nothing and left the connection (or the h2 stream) open, and
+  the request unlogged, until the client sent more or closed it. It
+  now closes at once, as the same statuses on a response deny do
 - An allowed subrequest that was the active request (an
   `auth_request`, the first SSI include) was run a second time after
   the verdict resumed it. On freenginx 1.30 an included file served
