@@ -30,8 +30,6 @@ static ngx_uint_t                       ngx_http_xngin_slice_warned;
 /* resolves NULL when the running nginx lacks --with-http_slice_module */
 extern ngx_module_t ngx_http_slice_filter_module __attribute__((weak));
 extern ngx_module_t ngx_http_range_body_filter_module;
-/* its request ctx is an ngx_output_chain_ctx_t (tap_unlatch) */
-extern ngx_module_t ngx_http_copy_filter_module;
 
 
 #if (XNGIN_NGX_API >= 1029000)
@@ -116,10 +114,10 @@ ngx_http_xngin_early_hints_filter(ngx_http_request_t *r)
  * copy_filter in dynamic builds (in_file bufs never materialize).
  * As an HTTP_FILTER module ordered before ngx_http_copy_filter_module
  * we sit directly below it, so copy_filter reads file-backed bodies into
- * memory when a filter asks (filter_need_in_memory): hold always does, a
- * tap with a nonzero window does for an upstream response (a
- * proxy_cache file or a spilled temp file) until it has its bytes
- * (tap_unlatch).  A tapped static file keeps its file bufs.
+ * memory when a filter asks (filter_need_in_memory): hold always does.
+ * A tap leaves file bufs to sendfile and reads its prefix of an upstream
+ * response's file bufs itself (tap_body); a tapped static file is not
+ * read.
  */
 
 static ngx_int_t
@@ -1646,45 +1644,12 @@ ngx_http_xngin_chain_consume(ngx_chain_t *in)
 }
 
 
-/*
- * The tap has its bytes (the cap is full, or the tap ended): undo its
- * filter_need_in_memory, so copy_filter passes the rest of a file-backed
- * body on as file bufs (sendfile) instead of reading all of it into
- * memory.  copy_filter took the flag into its ctx, the core's
- * ngx_output_chain_ctx_t, on its first call; ngx_output_chain_as_is()
- * reads need_in_memory there for each buf it has not copied yet, so
- * clearing it mid-body is safe, except while a copy is in flight:
- * ctx->buf is then being filled by an aio or thread read (ctx->aio),
- * and the buf it reads from would go on as a file buf with that read
- * orphaned.  Such a call is skipped; the next one clears it.
- */
-static void
-ngx_http_xngin_tap_unlatch(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
-{
-    ngx_output_chain_ctx_t  *oc;
-
-    oc = ngx_http_get_module_ctx(r, ngx_http_copy_filter_module);
-
-    if (oc != NULL) {
-        if (oc->buf != NULL || oc->aio) {
-            return;
-        }
-
-        oc->need_in_memory = 0;
-    }
-
-    r->filter_need_in_memory = 0;
-    ctx->tap_in_memory = 0;
-}
-
-
 ngx_int_t
 ngx_http_xngin_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
 {
-    ngx_http_xngin_ctx_t       *ctx, *rctx;
-    ngx_http_xngin_loc_conf_t  *lcf;
-    ngx_chain_t                *out;
-    ngx_int_t                   rc;
+    ngx_http_xngin_ctx_t *ctx;
+    ngx_chain_t          *out;
+    ngx_int_t             rc;
 
     ctx = ngx_http_get_module_ctx(r, ngx_http_xngin_module);
 
@@ -1697,21 +1662,6 @@ ngx_http_xngin_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
         && ctx->resp_ctx->state == XNAP_ST_SENT && in)
     {
         ngx_http_xngin_tap_body(r, ctx->resp_ctx, in);
-    }
-
-    /* the tap is full or over: the rest of the body need not be read
-       into memory.  At a full cap the tap is still open (state SENT)
-       until the next body buf, which may now come as a file buf and
-       ends it LAST|TRUNCATED like any file buf */
-    if (ctx->tap_in_memory) {
-        lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
-        rctx = ctx->resp_ctx;
-
-        if (rctx == NULL || !rctx->tap || rctx->state != XNAP_ST_SENT
-            || rctx->tap_len >= lcf->res_body_max)
-        {
-            ngx_http_xngin_tap_unlatch(r, ctx);
-        }
     }
 
     /* response round-trip buffering */
@@ -2048,21 +1998,13 @@ ngx_http_xngin_tap_open(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
 
     /* an upstream body may reach us as file bufs (a cacheable response
        is written to the cache file first, a slow client spills it to a
-       temp file): have copy_filter read them into memory, or the copy
-       would end at the first one.  copy_filter latches this on its first
-       body call; the body filter clears it again once the tap has its
-       bytes (tap_unlatch).  Not when another filter (sub_filter, gzip,
-       ...) already asked for memory bufs: that is theirs to keep.
-       A headers-only tap (xngin_res_body_max 0) copies nothing */
+       temp file): tap_body reads its prefix of them from the file, or
+       the copy would end at the first one.  A headers-only tap
+       (xngin_res_body_max 0) copies nothing */
     lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
 
-    if (rctx->body_stream && lcf->res_body_max
-        && ngx_http_xngin_resp_upstream(r)
-        && !r->filter_need_in_memory && !r->main_filter_need_in_memory)
-    {
-        r->filter_need_in_memory = 1;
-        ctx->tap_in_memory = 1;
-    }
+    rctx->tap_file = rctx->body_stream && lcf->res_body_max
+                     && ngx_http_xngin_resp_upstream(r);
 
     if (!rctx->body_stream) {
         /* no body: the NOTIFY is everything */
@@ -2194,12 +2136,14 @@ ngx_http_xngin_tap_commit(ngx_http_xngin_ctx_t *rctx, uint32_t flags)
 
 /*
  * Copy the tapped prefix into BODY frames, packed up to the frame cap
- * across bufs and body-filter calls.  Only memory bufs are copied: a
- * file-only buf (a static file with sendfile; an upstream body is read
- * into memory, see tap_open) would need a disk read nginx doesn't do
- * here, so the copy ends there.  A frame goes out when full and more
- * bytes follow, on the terminal buf (LAST, or LAST|TRUNCATED at the cap
- * or a file-backed buf), or after a flush buf.  The copy also ends
+ * across bufs and body-filter calls.  A file-only buf (sendfile) of an
+ * upstream response (a cache file, a spilled temp file: tap_file) is
+ * read here, only the bytes the cap leaves room for, so the rest goes
+ * on by sendfile unread; blocking, as nginx reads a file without aio.
+ * Any other file-only buf (a static file) ends the copy.  The buf is
+ * never changed.  A frame goes out when full and more bytes follow, on
+ * the terminal buf (LAST, or LAST|TRUNCATED at the cap, a file buf not
+ * read or a short read), or after a flush buf.  The copy also ends
  * LAST|TRUNCATED where a frame would take the send queue past the tap
  * share of it (conn_tap_room).  An unfinished frame is dropped on abort.
  * Its pkt holds the bytes copied so far, not a whole frame, so an open
@@ -2213,8 +2157,8 @@ ngx_http_xngin_tap_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *rctx,
     ngx_http_xngin_conn_t      *conn = rctx->conn;
     ngx_chain_t                *cl;
     ngx_buf_t                  *b;
-    size_t                      chunk_max, room, n, want, left, est, k;
-    off_t                       declared;
+    size_t                      chunk_max, room, want, left, est, k;
+    off_t                       declared, size, fpos;
     uint32_t                    fl;
     unsigned                    last, chain_last, flush;
     u_char                     *mpos, *p;
@@ -2240,8 +2184,12 @@ ngx_http_xngin_tap_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *rctx,
         if (ngx_buf_in_memory(b)) {
             left += b->last - b->pos;
         } else if (b->in_file && b->file_last > b->file_pos) {
-            chain_last = 1;     /* the copy ends here */
-            break;
+            if (!rctx->tap_file) {
+                chain_last = 1;     /* the copy ends here */
+                break;
+            }
+            left += (size_t) ngx_min(b->file_last - b->file_pos,
+                                     (off_t) lcf->res_body_max);
         }
         chain_last |= b->last_buf || b->last_in_chain;
         flush |= b->flush;
@@ -2259,25 +2207,32 @@ ngx_http_xngin_tap_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *rctx,
         room = (lcf->res_body_max > rctx->tap_len)
                ? lcf->res_body_max - rctx->tap_len : 0;
 
+        fpos = -1;
+
         if (ngx_buf_in_memory(b)) {
-            n = b->last - b->pos;
+            size = b->last - b->pos;
 
         } else if (b->in_file && b->file_last > b->file_pos) {
-            ngx_http_xngin_tap_last(rctx, XNAP_FL_BODY_LAST
-                                          | XNAP_FL_BODY_TRUNCATED);
-            break;
+            if (!rctx->tap_file) {
+                ngx_http_xngin_tap_last(rctx, XNAP_FL_BODY_LAST
+                                              | XNAP_FL_BODY_TRUNCATED);
+                break;
+            }
+
+            size = b->file_last - b->file_pos;
+            fpos = b->file_pos;
 
         } else {
-            n = 0;
+            size = 0;
         }
 
-        if (n > room) {
+        if (size > (off_t) room) {
             /* cap reached inside this buf: send what fits, then stop */
             fl = XNAP_FL_BODY_LAST | XNAP_FL_BODY_TRUNCATED;
             want = room;
         } else {
             fl = last ? XNAP_FL_BODY_LAST : 0;
-            want = n;
+            want = (size_t) size;
         }
 
         mpos = b->pos;
@@ -2346,8 +2301,21 @@ ngx_http_xngin_tap_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *rctx,
                                       rctx->tap_pkt->cap - XNAP_PKT_HEADROOM)
                               - rctx->tap_fill);
 
-            ngx_memcpy(p, mpos, k);
-            mpos += k;
+            if (fpos >= 0) {
+                /* a short read (the file cut under us) or an error ends
+                   the copy with what the agent has; the response goes
+                   on as it is */
+                if (ngx_read_file(b->file, p, k, fpos) != (ssize_t) k) {
+                    fl = XNAP_FL_BODY_LAST | XNAP_FL_BODY_TRUNCATED;
+                    break;
+                }
+
+                fpos += k;
+
+            } else {
+                ngx_memcpy(p, mpos, k);
+                mpos += k;
+            }
 
             rctx->tap_fill += k;
             rctx->tap_len += k;

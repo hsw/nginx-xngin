@@ -380,8 +380,8 @@ Notes:
 - `xngin_enable off` does not stop a tap; `xngin_response off` does.
 - With `sendfile on`, a tapped proxied body (a cacheable miss, a hit
   under `xngin_response_cached on`, a body spilled to a temp file) is
-  read into memory up to the cap and still sent with sendfile; a static
-  file is not read, so `/files/` sets `sendfile off`.
+  read by the module up to the cap and still sent with sendfile; a
+  static file is not read, so `/files/` sets `sendfile off`.
 - With `proxy_cache`, a response is tapped when it is fetched; hits are
   not tapped unless `xngin_response_cached on`. A tap that did not
   finish (timeout, send-queue mark, no room) leaves its response cached

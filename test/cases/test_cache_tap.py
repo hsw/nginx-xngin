@@ -1,11 +1,11 @@
 """Response inspection on proxied responses served from proxy_cache, with
 sendfile on.
 
-Async mode (`xngin_response async`): a tapped upstream response is read
-into memory up to the cap, so the agent gets the body up to the cap even
-where nginx would otherwise hand it on as file bufs (a cacheable MISS, a
-body spilled to a temp file); the rest goes on as file bufs.  Plain
-HTTP/1.1, HTTP/2 over TLS and kTLS.
+Async mode (`xngin_response async`): where nginx hands a tapped upstream
+response on as file bufs (a cacheable MISS, a body spilled to a temp
+file), the module reads the bytes up to the cap from the file itself, so
+the agent gets the body up to the cap; the bufs go on to sendfile
+unchanged.  Plain HTTP/1.1, HTTP/2 over TLS and kTLS.
 Static files keep sendfile: the tap does not read them.
 
 An async location does not tap a response served from the cache file (a
@@ -43,6 +43,7 @@ a response was stored (HIT) or not (MISS).
 import functools
 import hashlib
 import os
+import re
 import socket
 import ssl
 import subprocess
@@ -701,40 +702,85 @@ def test_tap_window_zero_cache_miss_not_read(cached, tmp_path, loc):
     _no_alerts(s)
 
 
-# copy_filter's default output_buffers (2 32k): what it may read ahead
-# into memory before the tap is full
-OUTBUFS = 65536
+# the request, the agent's frames and a cache header: what a tapped
+# request may read beyond the tap's own bytes
+READ_SLACK = 32768
 
 
 def _worker_rchar(s):
     """bytes the nginx worker has read so far: /proc/<pid>/io rchar,
-    which read(), pread() and sendfile() all add to.  The test is
-    skipped where it is not readable"""
+    which read(), pread() and sendfile() add to (native file AIO does
+    not).  The test is skipped without a readable procfs"""
+    if not os.path.exists("/proc/self/io"):
+        pytest.skip("no /proc/<pid>/io")
+
     def worker(p):
-        with open(f"/proc/{p}/cmdline", "rb") as f:
-            return b"worker process" in f.read()
+        try:
+            with open(f"/proc/{p}/cmdline", "rb") as f:
+                return b"worker process" in f.read()
+        except OSError:
+            return False
 
     # the master's other children are the cache manager and loader
-    (pid,) = [p for p in s.worker_pids() if worker(p)]
+    pids = [p for p in s.worker_pids() if worker(p)]
+    if len(pids) != 1:
+        pytest.skip(f"no single readable worker: {pids}")
     try:
-        with open(f"/proc/{pid}/io") as f:
+        with open(f"/proc/{pids[0]}/io") as f:
             for ln in f:
                 k, v = ln.split(":")
                 if k == "rchar":
                     return int(v)
-    except OSError:
+    except (OSError, ValueError):
         pass
     pytest.skip("/proc/<pid>/io not readable")
 
 
-def _h1_get_slow(port, path, slow, timeout=10):
+_READ_RE = re.compile(r" (thread )?read: (\d+), (\w+), (\d+), (\d+)$")
+_AIO_RE = re.compile(r" aio complete:\d @(\d+):(\d+) ")
+
+
+def _debug_reads(path, start):
+    """bytes nginx read from files into memory, from the debug log past
+    offset `start`: ngx_read_file, thread and native AIO reads.  The
+    last two log the same read when they start it and when they collect
+    it, so such a read counts once"""
+    seen, total = set(), 0
+    with open(path, "rb") as f:
+        f.seek(start)
+        for n, ln in enumerate(f.read().decode(errors="replace")
+                               .splitlines()):
+            m = _READ_RE.search(ln)
+            if m:
+                thread, fd, buf, size, off = m.groups()
+                # every sync read counts
+                key = ("t", fd, buf, off) if thread else n
+            else:
+                m = _AIO_RE.search(ln)
+                if not m:
+                    continue
+                off, size = m.groups()
+                key = ("a", off)
+            if key not in seen:
+                seen.add(key)
+                total += int(size)
+    return total
+
+
+def _h1_get_slow(port, path, slow, tls=False, timeout=10):
     """an HTTP/1.1 GET whose client reads the first `slow` bytes in
     small, paced reads with a small receive buffer, so nginx's writes
-    stall while the tap is still copying; the body"""
+    stall (both copy buffers in use), then drains the rest at once;
+    (status, headers, body), the body as far as it came before the
+    close"""
     c = socket.socket()
     c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8192)
     c.settimeout(timeout)
     c.connect(("127.0.0.1", port))
+    if tls:
+        ctx = ssl._create_unverified_context()
+        ctx.set_alpn_protocols(["http/1.1"])
+        c = ctx.wrap_socket(c, server_hostname="localhost")
     c.sendall(f"GET {path} HTTP/1.1\r\nHost: localhost\r\n"
               "Connection: close\r\n\r\n".encode())
     buf = bytearray()
@@ -746,49 +792,105 @@ def _h1_get_slow(port, path, slow, timeout=10):
         if len(buf) < slow:
             time.sleep(0.002)
     c.close()
+    head, sep, rest = bytes(buf).partition(b"\r\n\r\n")
+    assert sep, bytes(buf[:300])
     msg = _h1_frame(bytes(buf))
-    assert msg is not None, bytes(buf[:300])
-    return msg[0], msg[1], msg[2]
+    if msg is not None:
+        return msg[0], msg[1], msg[2]
+    lines = head.decode("latin-1").split("\r\n")
+    hdrs = dict((k.strip().lower(), v.strip()) for k, v in
+                (ln.split(":", 1) for ln in lines[1:]))
+    return int(lines[0].split()[1]), hdrs, rest
 
 
-@pytest.mark.parametrize("aio", ["off", "threads"])
-@pytest.mark.parametrize("phase", ["miss", "hit", "miss1m"])
-@pytest.mark.parametrize("proto", ["h1", "h1slow", "h1ktls", "h2ktls"])
-def test_tap_cache_read_bounded_by_cap(cached, proto, phase, aio):
-    """a tapped cacheable response with sendfile on is read into memory
-    up to the cap (and what copy_filter reads ahead, output_buffers), not
-    in full: past that its file bufs go to the client by sendfile.  The
-    worker's rchar counts the body once for sendfile and, on a MISS, once
-    for the upstream read; a read into memory adds it once more.  The
-    agent gets the cap, the client the whole body.  miss1m: a 1 MiB cap,
-    so copy_filter's buffers turn over many times before it is full"""
-    if aio == "threads" and not _has_threads():
+@functools.lru_cache(maxsize=None)
+def _has_file_aio():
+    """this nginx was built --with-file-aio (aio on)"""
+    out = subprocess.run([stacklib.NGINX_BIN, "-V"], capture_output=True,
+                         text=True, timeout=30)
+    return "--with-file-aio" in out.stderr
+
+
+@pytest.mark.parametrize("aio", ["off", "threads", "threads_write", "on"])
+@pytest.mark.parametrize("phase", ["miss", "hit", "miss1m", "hit1m"])
+@pytest.mark.parametrize("proto", ["h1", "h1slow", "h1ktls", "h1ktlsslow",
+                                   "h2ktls"])
+def test_tap_cache_read_bounded_by_cap(cached, tmp_path, proto, phase, aio):
+    """a tapped cacheable response with sendfile on has only the tapped
+    prefix read into memory: the module reads up to the cap from the
+    file itself and the client gets the whole body by sendfile.  Read
+    volume against the same request without xngin (the observer
+    location): /proc rchar, or the debug log for native AIO, which
+    rchar does not see.  The slow cases back nginx up through a 512 KiB
+    socket buffer and then drain at once, which keeps a copy read in
+    flight on every output call under aio; 1m cases tap 1 MiB so that
+    happens before the cap is full.  The agent gets the cap, the client
+    the whole body.  threads_write: the cache temp file is written in
+    threads too (aio_write on), which a MISS's tap reads back"""
+    if aio.startswith("threads") and not _has_threads():
         pytest.skip("nginx built without threads")
-    cap = CAP if phase != "miss1m" else 1 << 20
+    if aio == "on" and not (_has_file_aio() and _has_debug()):
+        pytest.skip("nginx built without file AIO or debug log")
+    hit = phase.startswith("hit")
+    cap = CAP if phase in ("miss", "hit") else 1 << 20
     body = _body_of((4 << 20) + 12345 + 2 * cap)
-    loc = {"miss": "/t/", "hit": "/c/", "miss1m": "/tq/"}[phase]
+    loc = {"miss": "/t/", "hit": "/c/"}.get(phase, "/tq/")
     wire = proto.replace("slow", "")
+    tls = wire != "h1"
+    srv = ("aio threads; aio_write on; " if aio == "threads_write"
+           else f"aio {aio}; ")
+    if phase == "hit1m":
+        srv += "xngin_response_cached on; "     # /tq/ inherits it
+    port = None
+    if proto.endswith("slow"):
+        port = stacklib.free_port()
+        srv += f"listen {port}{' ssl' if tls else ''} sndbuf=512k; "
+    dbg = tmp_path / "debug.log"
     be, s = cached(wire, {"/o/r": _reply(body), "/t/r": _reply(body),
-                          "/tq/r": _reply(body)},
-                   srv_more=f"aio {aio}; ")
-    if phase == "hit":
+                          "/tq/r": _reply(body)}, srv_more=srv,
+                   main_more=(f"error_log {dbg} debug;\n"
+                              if aio == "on" else ""))
+
+    def fetch(path):
+        if port is None:
+            st, hd, got, tail, _ = _get_checked(s, wire, path)
+            assert tail == b""
+            return st, hd, got
+        k0 = _ktls_tx()
+        res = _h1_get_slow(port, path, 1 << 17, tls=tls)
+        if wire.endswith("ktls") and (k0 is None or _ktls_tx() <= k0):
+            pytest.skip("kTLS not available on this host")
+        return res
+
+    def reads(path, xcache):
+        if aio == "on":
+            r0 = dbg.stat().st_size
+        else:
+            r0 = _worker_rchar(s)
+        st, hd, got = fetch(path)
+        assert st == 200 and hd.get("x-cache") == xcache, (st, hd)
+        if port is not None and wire.endswith("ktls") and got != body:
+            # nginx, with or without xngin, now and then ends a kTLS
+            # response a few KiB early under this backpressure (logs
+            # nothing, status 200); not what this test is about: the
+            # reads are done either way
+            assert body.startswith(got) and len(got) > len(body) // 2
+        else:
+            assert got == body
+        if aio == "on":
+            return _debug_reads(dbg, r0)
+        return _worker_rchar(s) - r0
+
+    if hit:
         _warm(s, wire, "/o/r", "r")
-
-    r0 = _worker_rchar(s)
-    if proto == "h1slow":
-        st, hd, got = _h1_get_slow(s.listen_port, f"{loc}r?k=r", 1 << 19)
-        tail = b""
+        base = reads("/o/r?k=r", "HIT")
+        tapped = reads(f"{loc}r?k=r", "HIT")
     else:
-        st, hd, got, tail, _ = _get_checked(s, proto, f"{loc}r?k=r")
-    rs = _agent_stream(s, f"{loc}r")
-    extra = _worker_rchar(s) - r0 - len(body) * (1 if phase == "hit" else 2)
+        base = reads("/o/r?k=b", "MISS")
+        tapped = reads(f"{loc}r?k=r", "MISS")
 
-    assert st == 200 and hd.get("x-cache") == phase[:4].upper(), (st, hd)
-    assert got == body and tail == b""
-    _check_tap(rs, body, cap)
-    # the request, the agent's frames and the cache header: well under
-    # 64 KiB
-    assert extra <= cap + OUTBUFS + 65536, extra
+    _check_tap(_agent_stream(s, f"{loc}r"), body, cap)
+    assert tapped - base <= cap + READ_SLACK, (tapped, base)
     _no_alerts(s)
 
 

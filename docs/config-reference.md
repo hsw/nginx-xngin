@@ -215,8 +215,8 @@ for the agent.
   `ABORT` when the request ends first. A verdict only stops the copy;
   `xngin_fail`, `xngin_res_oversize` and `xngin_res_range` do not
   apply.
-- The copy takes only bytes nginx holds in memory; the module never
-  reads a file itself. With `sendfile on` on a client connection
+- The copy takes the bytes nginx holds in memory; it reads a file only
+  for an upstream response, below. With `sendfile on` on a client connection
   without TLS (HTTP/1.x, h2c) or with kTLS, nginx can pass a body on as
   file buffers:
   - an upstream response (`proxy_pass` and the other upstream modules):
@@ -224,16 +224,14 @@ for the agent.
     file and sends it from there; `proxy_store` too), a cache hit, and a
     body from where it spilled to a temp file (the client reads slower
     than the upstream sends). For a tap that opened with a body and a
-    nonzero `xngin_res_body_max`, the module has nginx's copy filter read
-    such buffers into memory, as hold does, so the agent gets the body
-    up to the cap. Once the tap has the cap or ends, the rest goes on as
-    file buffers again. The cost is one more read of the first
-    `xngin_res_body_max` bytes, plus what nginx's `output_buffers`
-    (default 2 × 32 KiB) read ahead, from the file (blocking unless
-    `aio threads` is on, as for any file nginx reads into memory), and
-    those buffers for each tapped response in flight.
-    The client is still sent the file with `sendfile` (`SSL_sendfile`
-    under kTLS). A skipped or dropped tap reads nothing;
+    nonzero `xngin_res_body_max`, the module reads the bytes the cap
+    leaves room for from such buffers itself, so the agent gets the body
+    up to the cap. The buffers go on unchanged and the client is sent
+    the whole file with `sendfile` (`SSL_sendfile` under kTLS). The cost
+    is one more read of up to `xngin_res_body_max` bytes per tapped
+    response, usually from the page cache. The read blocks the worker,
+    also under `aio on` or `aio threads`, which apply to nginx's own
+    reads only. A skipped or dropped tap reads nothing;
   - any other file body: static files, also after an internal redirect
     from a proxied response (`X-Accel-Redirect`, `error_page`). The tap
     ends `LAST|TRUNCATED` at the first file buffer nginx passes on
