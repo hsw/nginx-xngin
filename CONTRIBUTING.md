@@ -32,8 +32,7 @@ python3 -m pytest test/cases -q -n 4 --dist load -m 'not serial'
 python3 -m pytest test/cases -q -m serial
 ```
 
-- Tests marked `serial` need the host to themselves or test the
-  serial-only port path; the second command runs them alone. Always
+- The second command runs the tests marked `serial` alone. Always
   pass `-m 'not serial'` with `-n`: from `-n 8` up, one of them needs
   more ports than a worker's slice holds.
 - Each worker hands out ports from its own slice of
@@ -46,6 +45,25 @@ python3 -m pytest test/cases -q -m serial
 - A run without `-n` picks ports with `bind(0)` as before.
 - With a `--coverage` build set `XNGIN_COVERAGE=1`: each test then
   waits for nginx to exit, so gcov has written its counters.
+
+### Writing integration tests
+
+- Don't wait for stub stats with a fixed `time.sleep()`. The stub
+  rewrites its stats file every 50 ms or so; poll it instead:
+  - `agent.fresh_stats()` after a synchronous response: a snapshot
+    taken after the call, so it holds that request's NOTIFY/BODY;
+  - `wait_stats(agent, pred)` (`test/harness/resp_tap_util.py`) or
+    `wait_stat(agent, key, pred)` (`test/cases/resp_path_util.py`)
+    for async events such as tap streams;
+  - `stack.wait_log(text)` for access log lines: nginx writes them
+    after the response, so the client can finish first;
+  - `stacklib.poll(fetch, pred, timeout)` for anything else.
+- A fixed sleep is fine only where time is what the test checks
+  (timers, pacing) or for an absence check with nothing later to
+  wait on.
+- Mark a test `@pytest.mark.serial`, with a comment saying why, when
+  it fails under other workers' load (CPU pinning, tight timing
+  bounds) or tests the serial-only `bind(0)` port path.
 
 ## Build matrix to check before merging
 
