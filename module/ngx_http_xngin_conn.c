@@ -641,7 +641,7 @@ ngx_http_xngin_out_boundary(ngx_http_xngin_conn_t *c, ngx_xnap_pkt_t **link)
    goes to the tail; any other frame goes ahead of the queued tap
    frames not yet on the wire (a tap frame is one pkt, so that is a
    frame boundary).  No tap frames queued: a plain tail append.  The
-   drain clock (write_since) runs while non-tap bytes are queued */
+   stall clock (write_progress) runs while non-tap bytes are queued */
 static void
 ngx_http_xngin_out_link(ngx_http_xngin_conn_t *c, ngx_xnap_pkt_t *first,
     ngx_xnap_pkt_t *last, ngx_uint_t tap)
@@ -668,7 +668,7 @@ ngx_http_xngin_out_link(ngx_http_xngin_conn_t *c, ngx_xnap_pkt_t *first,
 
     } else {
         if (c->out_req == 0) {
-            c->write_since = ngx_current_msec;
+            c->write_progress = ngx_current_msec;
         }
         c->out_req += n;
 
@@ -698,6 +698,11 @@ ngx_http_xngin_out_consume(ngx_http_xngin_conn_t *c, size_t n)
     size_t           i;
 
     c->out_bytes -= n;
+
+    /* the agent is reading: restart the stall clock */
+    if (n > 0) {
+        c->write_progress = ngx_current_msec;
+    }
 
     while (c->out && n > 0) {
         pkt = c->out;
@@ -856,7 +861,7 @@ ngx_http_xngin_conn_queue_head(ngx_http_xngin_conn_t *c, u_char type,
     pkt->frame = pkt->data;
 
     if (c->out_req == 0) {
-        c->write_since = ngx_current_msec;
+        c->write_progress = ngx_current_msec;
     }
     c->out_req += pkt->last - pkt->pos;
     c->out_bytes += pkt->last - pkt->pos;
@@ -2067,7 +2072,7 @@ ngx_http_xngin_conn_close(ngx_http_xngin_conn_t *c)
     c->out_req = 0;
     c->out_mem = 0;
     c->nborrowed = 0;
-    c->write_since = 0;
+    c->write_progress = 0;
     c->pong = NULL;
 
     for (i = 0; i < XNAP_PKT_NCLASS; i++) {
@@ -2152,11 +2157,14 @@ ngx_http_xngin_conn_timer(ngx_event_t *ev)
         return;
     }
 
-    /* drain timeout: the agent stopped reading without dying — recycle
-       rather than buffering requests against it forever.  Queued tap
-       frames alone don't count (a stalled agent misses pongs) */
+    /* drain timeout: the agent stopped reading without dying — nothing
+       was written to it for the timeout while requests are queued for
+       it.  Recycle rather than buffering requests against it forever.
+       A slow agent that keeps reading is left alone (send_queue bounds
+       its backlog).  Queued tap frames alone don't count (a stalled
+       agent misses pongs) */
     if (c->out_req > 0
-        && (ngx_msec_t) (ngx_current_msec - c->write_since)
+        && (ngx_msec_t) (ngx_current_msec - c->write_progress)
            > XNAP_DRAIN_TIMEOUT)
     {
         ngx_log_error(NGX_LOG_WARN, ngx_cycle->log, 0,

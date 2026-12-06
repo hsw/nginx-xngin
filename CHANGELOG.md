@@ -330,6 +330,13 @@
   instead of only under eviction pressure
 
 ### Fixed
+- An agent that read slowly but steadily had its conn closed as
+  stalled ("send queue stalled") once requests had been queued for it
+  for 30 s, though bytes went out the whole time. The 30 s window still
+  starts when request (non-tap) bytes are first queued, but now
+  restarts on every write to the agent; the check, on the ping timer,
+  closes the conn only when nothing was written for 30 s. `send_queue`
+  still bounds a slow agent's backlog
 - An allowed subrequest that was the active request (an
   `auth_request`, the first SSI include) was run a second time after
   the verdict resumed it. On freenginx 1.30 an included file served
