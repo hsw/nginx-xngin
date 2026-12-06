@@ -1,0 +1,172 @@
+"""The http-request NOTIFY as the agent decodes it: xngin_var values
+too big for the precomputed NOTIFY size, the uri of a request that
+reached its xngin location by an internal redirect, and the address
+fields of an IPv6 client (in the http-response NOTIFY too).
+
+The stub keeps only the last NOTIFY it decoded, and a request with
+response inspection sends an http-response NOTIFY after its
+http-request one: request-side fields are read from locations
+without xngin_response, response-side ones from last_response.
+"""
+
+import socket
+
+import pytest
+
+import stacklib
+
+ALLOW = {"default": {"action": "allow"}, "rules": []}
+
+
+def _xloc(prefix, extra=""):
+    return (f"location {prefix} {{ xngin_enable on; xngin_group waf; "
+            f"xngin_timeout 2s; xngin_fail close; {extra} "
+            f"proxy_pass http://backend; }}\n")
+
+
+def _notify(s, key="last_notify"):
+    """the stub's last decoded NOTIFY (or http-response record) after
+    the request the caller has just had answered"""
+    got = s.agents[0].fresh_stats().get(key)
+    assert got, f"no {key} at the stub"
+    return got
+
+
+# ---- xngin_var values past the precomputed NOTIFY size ----
+
+def _big(tag, n=3000):
+    """a value of n bytes that names its var and its own offsets, so a
+    cut, a shift or a swap with another var shows"""
+    out = tag + ":"
+    i = 0
+    while len(out) < n:
+        out += f"{i:05d}."
+        i += 1
+    return out[:n]
+
+
+BIG_VARS = [("head", "$request_method", "GET"),
+            ("big1", _big("big1"), _big("big1")),
+            ("empty", "", ""),
+            ("big2", "$request_method-" + _big("big2"),
+             "GET-" + _big("big2")),
+            ("mid", "m", "m"),
+            ("big3", _big("big3", 3500), _big("big3", 3500)),
+            ("tail", "$arg_t", "end")]
+
+
+def test_big_vars_reach_the_agent_intact(stack):
+    """xngin_var values far over the per-var allowance of the
+    precomputed NOTIFY size (about 10 KB in all, under the agent's
+    frame cap) make the engine encode the NOTIFY a second way. The
+    agent gets every var, in order, byte for byte, an empty one
+    included, and the agent conn stays up for the next request."""
+    loc = " ".join(f'xngin_var {n} "{v}";' for n, v, _ in BIG_VARS)
+    s = stack(agents_rules=[ALLOW],
+              loc_blocks=_xloc("/nv/", loc)).start()
+    want = [[n, v] for n, _, v in BIG_VARS]
+    for _ in range(2):
+        st, _, _ = s.request("/nv/x?t=end")
+        assert st == 200
+        stats = s.agents[0].fresh_stats()
+        got = stats["last_notify"].get("vars")
+        assert got == want, [(k, len(v)) for k, v in got or []]
+        assert stats["conns"] == 1, stats["conns"]
+    assert stats["notifies"] == 2
+
+
+# ---- uri after an internal redirect ----
+
+HOP_BLOCKS = (
+    "location /rw/ { rewrite ^/rw/(.*)$ /hop/$1 last; }\n"
+    "location /tf/ { root html; try_files /none /hop/tf?$args; }\n"
+    "location /tn/ { root html; try_files /none @hop; }\n"
+    "location @hop { xngin_enable on; xngin_group waf; "
+    "xngin_timeout 2s; xngin_fail close; proxy_pass http://backend; }\n"
+    "location /rrw/ { rewrite ^/rrw/(.*)$ /rhop/$1 last; }\n"
+    + _xloc("/hop/") + _xloc("/rhop/", "xngin_response on;"))
+
+
+def test_uri_keeps_args_after_internal_redirect(stack):
+    """A request that reaches its xngin location by rewrite...last,
+    by try_files into a location or into a named location keeps the
+    client's ?args in the NOTIFY uri (SPEC 4.1: the request URI incl.
+    args). A named location leaves the URI as it was, so there the uri
+    is the client's request target whole; the http-response NOTIFY
+    after a rewrite names the client's target too. The path the
+    http-request NOTIFY sends after a rewrite or try_files is pinned in
+    test_known_bugs_req.py (notify-uri-hop)."""
+    s = stack(agents_rules=[ALLOW], loc_blocks=HOP_BLOCKS).start()
+    for path in ["/hop/direct", "/rw/a", "/tf/a", "/tn/a"]:
+        # args of its own per request: a NOTIFY of an earlier one
+        # cannot stand in for it
+        args = f"x={path.replace('/', '_')}&y=a%20b"
+        st, _, _ = s.request(f"{path}?{args}")
+        assert st == 200, path
+        uri = _notify(s)["uri"]
+        assert uri.partition("?")[2] == args, (path, uri)
+        if path in ("/hop/direct", "/tn/a"):
+            assert uri == f"{path}?{args}", (path, uri)
+    st, _, _ = s.request("/rrw/a?x=r&y=a%20b")
+    assert st == 200
+    assert _notify(s, "last_response")["uri"] == "/rrw/a?x=r&y=a%20b"
+
+
+# ---- an IPv6 client ----
+
+def _have_ipv6_loopback():
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as t:
+            t.bind(("::1", 0))
+        return True
+    except OSError:
+        return False
+
+
+def _get6(port, path):
+    """GET path over [::1]:port; (status line, the client's own port)"""
+    with socket.create_connection(("::1", port), timeout=5) as c:
+        cport = c.getsockname()[1]
+        c.sendall(f"GET {path} HTTP/1.1\r\nHost: v6.test\r\n"
+                  "Connection: close\r\n\r\n".encode())
+        buf = b""
+        while True:
+            d = c.recv(65536)
+            if not d:
+                break
+            buf += d
+    return buf.split(b"\r\n", 1)[0], cport
+
+
+V6_RULES = {"default": {"action": "allow"}, "rules": [
+    {"match": {"src_ip": "::1", "uri_contains": "/v6/deny"},
+     "verdict": {"action": "deny", "status": 403}},
+]}
+
+
+@pytest.mark.skipif(not _have_ipv6_loopback(), reason="no ::1 on this host")
+def test_ipv6_client_addresses(stack):
+    """A client on an IPv6 listener: the http-request NOTIFY carries
+    src-ip and dst-ip as IPv6 ::1 with the right ports, the agent can
+    match on the address, and the http-response NOTIFY carries src-ip
+    ::1 (it has no dst-ip, SPEC 4.5)."""
+    p6 = stacklib.free_port()
+    s = stack(agents_rules=[V6_RULES], srv_extra=f"listen [::1]:{p6};",
+              loc_blocks=_xloc("/v6/r/", "xngin_response on;")).start()
+    line, cport = _get6(p6, "/v6/q")
+    assert line.startswith(b"HTTP/1.1 200"), line
+    n = _notify(s)
+    assert (n["src-ip"], n["src-port"]) == ("::1", cport), n
+    assert (n["dst-ip"], n["dst-port"]) == ("::1", p6), n
+    line, _ = _get6(p6, "/v6/deny")
+    assert line.startswith(b"HTTP/1.1 403"), line
+    # the IPv4 listener of the same server still reports IPv4
+    st, _, _ = s.request("/v6/deny")
+    assert st == 200
+    assert _notify(s)["src-ip"] == "127.0.0.1"
+    line, _ = _get6(p6, "/v6/r/x")
+    assert line.startswith(b"HTTP/1.1 200"), line
+    r = _notify(s, "last_response")
+    assert r["uri"] == "/v6/r/x"
+    assert r["kvs"]["src-ip"] == "::1"
+    assert "dst-ip" not in r["kvs"]
