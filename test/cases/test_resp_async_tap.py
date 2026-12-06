@@ -488,7 +488,10 @@ def _tap(stack, routes, extra="", agents_rules=None, path="/t/",
 
 def _one(s, uri, timeout=5.0, n=1):
     """stats once n tapped streams for uri have finished (LAST or ABORT):
-    the client's response completes before the agent drains its copy"""
+    the client's response completes before the agent drains its copy.
+    Callers also bound absence checks by it (a tap of an earlier request
+    came in first), which holds on one agent conn only"""
+    assert s.keepalive == 1, "one agent conn needed, see the docstring"
     st = wait_stats(s.agents[0], lambda x: sum(
         uri in (r.get("uri") or "") and (r["last"] or r["aborted"])
         for r in x["res_streams"]) >= n, timeout)

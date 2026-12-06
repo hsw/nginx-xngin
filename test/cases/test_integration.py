@@ -44,7 +44,6 @@ def test_deny(stack):
     assert st == 200
     st, _, body = s.request("/admin/panel")
     assert st == 403
-    time.sleep(0.3)
     assert "act=deny" in s.wait_log("act=deny")
 
 
@@ -199,7 +198,6 @@ def test_header_set_dedicated_slots(stack):
 def test_vars_exposed(stack):
     s = stack(agents_rules=[ALLOW]).start()
     s.request("/")
-    time.sleep(0.3)
     assert "rule=default-allow" in s.wait_log("rule=default-allow")
 
 
@@ -239,7 +237,6 @@ def test_timeout_fail_close(stack):
     s = stack(agents_rules=[rules], timeout="150ms", fail="close").start()
     st, _, _ = s.request("/")
     assert st == 503
-    time.sleep(0.3)
     assert "err=timeout" in s.wait_log("err=timeout")
 
 
@@ -806,8 +803,9 @@ def test_verdict_cache(stack):
     time.sleep(0.3)
     st_, _, _ = s.request("/")
     assert "cache=hit" in s.wait_log("cache=hit")
-    # only the first request reached the agent
-    assert s.agents[0].stats()["notifies"] <= 3
+    # only the first request reached the agent: a sync NOTIFY is in
+    # before its response, so a snapshot taken now holds every one
+    assert s.agents[0].fresh_stats()["notifies"] == 1
 
 
 def test_cache_deny_replaces_allow(stack):
@@ -852,7 +850,6 @@ def test_cache_deny_replaces_allow(stack):
     st, _, _ = s.request("/?k=x")
     assert st == 403
 
-    time.sleep(0.3)
     assert "cache=hit" in s.wait_log("cache=hit")
 
 
@@ -963,7 +960,7 @@ def test_tcp_agent(stack):
 
 
 def _wait_hello(agent):
-    return stacklib.poll(lambda: (agent.stats() or {}).get("hello"),
+    return stacklib.poll(lambda: agent.stats().get("hello"),
                          bool, 3.0) or None
 
 
@@ -1019,7 +1016,7 @@ def test_tls_deny(stack):
         s2.request("/")
 
     # handshake died before any HTTP request reached the agent
-    assert (s2.agents[0].stats() or {}).get("notifies", 0) == 0
+    assert s2.agents[0].stats().get("notifies", 0) == 0
 
 
 def test_tls_deny_nonmatch(stack):
@@ -1127,7 +1124,7 @@ RESPOND = "xngin_response on; xngin_res_body_max 64k;"
 
 def _wait_stats(agent, key, timeout=2.0):
     """poll agent stats until *key* is truthy; its last value."""
-    return stacklib.poll(lambda: (agent.stats() or {}).get(key), bool,
+    return stacklib.poll(lambda: agent.stats().get(key), bool,
                          timeout)
 
 
@@ -2685,7 +2682,7 @@ def test_resp_own_deny_not_inspected(stack):
     st, _, _ = s.request("/no")
     assert st == 403
     time.sleep(0.6)
-    n1 = (s.agents[0].stats() or {}).get("res_notifies", 0)
+    n1 = s.agents[0].stats().get("res_notifies", 0)
     assert n1 == n0                        # deny page not re-inspected
 
 
@@ -2923,7 +2920,7 @@ def test_resp_wire_over_cap_bypasses(stack):
     assert st == 200                     # bypass, not inspected
     assert body == b"B" * (512 * 1024)
     time.sleep(0.6)
-    assert (s.agents[0].stats() or {}).get("res_notifies", 0) == 0
+    assert s.agents[0].stats().get("res_notifies", 0) == 0
 
 
 def _keepalive_gets(conn, path, n):
@@ -3006,7 +3003,6 @@ def test_response_oversize_fail_declared(stack):
                         " xngin_res_oversize fail;").start()
     st, _, _ = s.request("/big")         # 512KB declared body
     assert st == 503
-    time.sleep(0.3)
     assert "err=oversize" in s.wait_log("err=oversize")
 
 
@@ -3094,7 +3090,7 @@ def _h2_request(s, use_ssl, settings=H2_SETTINGS, window=H2_WINDOW,
 
 def _last_notify(agent, timeout=2.0):
     """poll agent stats until a notify has landed."""
-    return stacklib.poll(lambda: (agent.stats() or {}).get("last_notify"),
+    return stacklib.poll(lambda: agent.stats().get("last_notify"),
                          bool, timeout) or {}
 
 
@@ -3531,7 +3527,7 @@ def test_ja4t(stack):
     assert jt and re.match(r"^\d+_[0-9-]+_\d+_\d+$", jt)
     kinds = jt.split("_")[1].split("-")
     assert "2" in kinds                # MSS option is always sent
-    h = (s.agents[0].stats() or {}).get("hello") or {}
+    h = s.agents[0].stats().get("hello") or {}
     assert h.get("ja4t") == jt
 
 
@@ -3622,7 +3618,7 @@ def test_h3fp_big_headers_and_reuse(stack):
     assert rc.stdout.split() == ["200", "200"], \
         f"curl h3 failed: {rc.stdout!r} {rc.stderr}"
 
-    st = stacklib.poll(lambda: s.agents[0].stats() or {},
+    st = stacklib.poll(s.agents[0].stats,
                        lambda st: st.get("notifies", 0) >= 2, 5)
     assert st.get("notifies", 0) >= 2
 

@@ -15,7 +15,7 @@ ALLOW = {"default": {"action": "allow"}, "rules": []}
 
 
 def _wait_hello(agent):
-    return stacklib.poll(lambda: (agent.stats() or {}).get("hello"),
+    return stacklib.poll(lambda: agent.stats().get("hello"),
                          bool, 3.0) or None
 
 

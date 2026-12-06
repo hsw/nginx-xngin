@@ -176,6 +176,7 @@ def test_tap_independent_of_enable(stack):
             assert st == 200 and body == BODY, (p, st)
         # one agent conn: the last request's tap ends after every frame
         # of the requests before it
+        assert s.keepalive == 1
         st = wait_stats(s.agents[0], lambda x: any(
             r["uri"] == "/t/a" and r["last"] for r in x["res_streams"]))
         rs = sorted((r["uri"], r["len"], r["last"])

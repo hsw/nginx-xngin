@@ -152,7 +152,6 @@ def test_async_verdict_never_sent_frees_slot_at_timeout(stack):
     finally:
         st, _ = _finish_post(sock)
     assert st == 200
-    time.sleep(0.2)
     assert "err=timeout" in s.wait_log("err=timeout")
 
 
