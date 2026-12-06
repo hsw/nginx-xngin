@@ -71,6 +71,7 @@ class Stats:
         self.body_bytes = 0
         self.pings = 0
         self.conns = 0
+        self.live = []          # seqs of the conns open now
         self.aborts = 0
         self.hello = None
         self.last_response = None
@@ -91,6 +92,8 @@ class Stats:
         # NOTIFY size fields (body-len, content-length) not tagged UINT64
         self.size_not_u64 = 0
         self.last_size_types = None   # {name: tag} of the last NOTIFY
+        # {name: tag} of the address fields of the last NOTIFY
+        self.last_addr_types = None
         # per http-response stream log (last 200): async flag, response
         # headers, tapped/held body length + sha256, LAST/TRUNCATED/ABORT
         self.res_streams = []
@@ -345,6 +348,7 @@ class Conn:
         self.seq = stats.conns - 1
         self.w = writer
         live_conns.add(self)
+        stats.live = sorted(c.seq for c in live_conns)
         try:
             rcvbuf = self.rules.get("rcvbuf")
             if rcvbuf:
@@ -384,6 +388,7 @@ class Conn:
             pass
         finally:
             live_conns.discard(self)
+            stats.live = sorted(c.seq for c in live_conns)
             try:
                 writer.close()
             except Exception:
@@ -475,9 +480,13 @@ class Conn:
                 raise
             headers = xnap.headers_dict(kvs)
             kd = dict(kvs)
-            size_types = {k: v for k, v in fr.notify_types().items()
+            types = fr.notify_types()
+            size_types = {k: v for k, v in types.items()
                           if k in ("content-length", "body-len")}
             stats.last_size_types = size_types
+            stats.last_addr_types = {
+                k: v for k, v in types.items()
+                if k in ("src-ip", "dst-ip", "src-port", "dst-port")}
             stats.size_not_u64 += sum(v != xnap.VT_UINT64
                                       for v in size_types.values())
             if "ja4" in kd or "ch-raw" in kd or "h2-fp" in kd \
@@ -503,7 +512,7 @@ class Conn:
                     "quic-tp": quic_tp.hex(),
                 }
             stats.last_notify = kvs_json(kvs)
-            if msg != "http-response":
+            if msg == "http-request":
                 stats.last_request = stats.last_notify
             if msg == "http-response":
                 stats.res_notifies += 1

@@ -4,6 +4,7 @@ XPASSes and CI fails until the marker is removed. A broken setup fails
 the test (pytest.fail) instead of passing as an expected failure."""
 
 import json
+import re
 
 import pytest
 
@@ -11,8 +12,24 @@ import xnap
 from resp_path_util import http_resp, raw_backend  # noqa: F401
 
 
+def _fresh(s):
+    """the stub's fresh stats; its no-fresh-stats AssertionError is a
+    broken setup, not the expected failure"""
+    try:
+        return s.agents[0].fresh_stats()
+    except AssertionError as e:
+        pytest.fail(f"setup: {e}")
+
+
 def _notifies(s):
-    return s.agents[0].fresh_stats()["notifies"]
+    return _fresh(s)["notifies"]
+
+
+def _ok(s, path):
+    """a setup request that must be answered 200"""
+    st = s.request(path)[0]
+    if st != 200:
+        pytest.fail(f"setup: {path} answered {st}")
 
 
 # a log of its own with the URI: the harness probe requests share
@@ -147,19 +164,20 @@ def test_long_group_name_cache_hit_and_drop(stack, glen):
               loc_extra="xngin_cache_key $uri; " + KB_LOG,
               main_extra="xngin_cache_zone vc:1m;\n" + KB_LOG_FORMAT
               ).start()
-    if s.request("/c")[0] != 200 or _notifies(s) < 1:
+    _ok(s, "/c")
+    if _notifies(s) < 1:
         pytest.fail("setup: the first request did not reach the agent")
     n0 = _notifies(s)
     if "cache=miss" not in _uri_lines(s, "/c")[0]:
         pytest.fail(f"setup: no cache miss: {_uri_lines(s, '/c')}")
-    assert s.request("/c")[0] == 200
+    _ok(s, "/c")
     assert "cache=hit" in _uri_lines(s, "/c", 2)[1], _uri_lines(s, "/c")
     assert _notifies(s) == n0, "second request went to the agent"
     # the CONTROL follows /drop's verdict on the one agent conn: /sync's
     # verdict comes after it, so the drop is applied by then
-    assert s.request("/drop")[0] == 200
-    assert s.request("/sync")[0] == 200
-    assert s.request("/c")[0] == 200
+    _ok(s, "/drop")
+    _ok(s, "/sync")
+    _ok(s, "/c")
     assert "cache=miss" in _uri_lines(s, "/c", 3)[2], _uri_lines(s, "/c")
 
 
@@ -200,32 +218,52 @@ def test_cached_deny_replays_full_content_type_and_reason(stack):
 
 # ------------------------------------------------------------ ban store
 
+def _control_dropped(s):
+    return sum(g.get("control_dropped", 0)
+               for g in s.status().get("groups", []))
+
+
+# what an error.log message about the dropped ban names: the op, the
+# key, or the key's length
+BAN_MENTION = re.compile(r"ban|1{32}|\b300\b", re.I)
+
+
+def _message(s, ln):
+    """an error.log line without its time, level, pid, conn number and
+    the stack's own paths (a socket name can hold a 300)"""
+    m = re.sub(r"^\S+ \S+ \[\w+\] \S+ (\*\d+ )?", "", ln)
+    for p in [s.root] + [a.addr for a in s.agents]:
+        m = m.replace(p, "")
+    return m
+
+
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
     "ban-key-256: expected a ban-ip whose key is over 256 bytes to be "
     "counted in control_dropped or logged; actual dropped silently"))
 def test_ban_key_over_256_drop_reported(stack):
     """A ban-ip CONTROL the engine cannot store (key over 256 bytes)
-    shows up somewhere: groups[].control_dropped or error.log."""
+    is reported: groups[].control_dropped goes up, or error.log gets a
+    line about the ban after the CONTROL."""
     r = {"default": {"action": "allow"}, "rules": [
-        {"match": {"uri_contains": "/ban"}, "verdict": {"action": "allow"},
+        {"match": {"uri_contains": "/ctl"}, "verdict": {"action": "allow"},
          "behavior": {"control": [
              {"op": "ban-ip", "ip": "1" * 300, "ttl": 60},
              # an unknown op is logged: once its line is there, the ban
              # before it on the same conn has been handled
              {"op": "x-sync-probe"}]}}]}
     s = stack(agents_rules=[r]).start()
-    if s.request("/ban")[0] != 200:
-        pytest.fail("setup: /ban not allowed")
+    dropped0 = _control_dropped(s)
+    err0 = len(s.error_log())
+    _ok(s, "/ctl")
     probe = 'unknown CONTROL op "x-sync-probe"'
     err = s.wait_log(probe, name="error.log")
     if probe not in err:
         pytest.fail("setup: the CONTROL frames were not handled")
-    if s.agents[0].fresh_stats().get("controls", 0) < 2:
+    if _fresh(s).get("controls", 0) < 2:
         pytest.fail("setup: the stub did not send both CONTROL frames")
-    dropped = sum(g.get("control_dropped", 0)
-                  for g in s.status().get("groups", []))
-    logged = [ln for ln in err.splitlines()
-              if "xngin" in ln and "ready" not in ln and probe not in ln]
+    dropped = _control_dropped(s) - dropped0
+    logged = [ln for ln in err[err0:].splitlines()
+              if probe not in ln and BAN_MENTION.search(_message(s, ln))]
     assert dropped >= 1 or logged, \
         "oversized ban key dropped with no counter and no log line"
 

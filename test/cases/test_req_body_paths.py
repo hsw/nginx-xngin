@@ -353,6 +353,15 @@ def test_agent_dies_mid_upload_fail_policy_after_upload(stack, fail):
             lambda: s.status()["groups"][0]["agents"][0]["conns"],
             lambda cs: not any(x["ready"] for x in cs), 5)
         assert not any(x["ready"] for x in conns), conns
+        # the engine knows the agent is gone: still no answer while
+        # the upload is short of its last byte
+        c.settimeout(0.3)
+        try:
+            early = c.recv(65536)
+        except socket.timeout:
+            early = None
+        assert early is None, f"answered mid-upload: {early[:200]!r}"
+        c.settimeout(5)
         c.sendall(body[2000:] + b"GET /plain/next HTTP/1.1\r\nHost: x\r\n"
                   b"Connection: close\r\n\r\n")
         buf = b""
@@ -403,6 +412,21 @@ def _post_inline(port, body):
     return resps[0]
 
 
+def _conn_ids(a):
+    """(conns accepted, seqs of the conns open now) at the stub"""
+    st = a.fresh_stats()
+    return st["conns"], st["live"]
+
+
+def _same_conns(a, before):
+    """the stub's conns after a short window: a close is seen at once,
+    a reconnect after it as a new seq; both must be absent"""
+    after = stacklib.poll(lambda: _conn_ids(a), lambda x: x != before,
+                          0.5)
+    assert before[1], before
+    assert after == before, (before, after)
+
+
 def _chain_stack(stack, step1):
     return stack(agents_rules=[CAPPED, DENY_EVIL],
                  extra_groups={"s1": [0], "s2": [1]},
@@ -420,17 +444,17 @@ def test_chain_step_over_frame_cap_fails_close(stack):
     and step 1's agent conn stays up."""
     s = _chain_stack(stack, "fail=close")
     hits = _hits(s)
-    conns = [a.fresh_stats()["conns"] for a in s.agents]
+    conns = [_conn_ids(a) for a in s.agents]
     st, _, _ = _post_inline(s.listen_port, b"harmless")
     assert st == 503
     log = s.wait_log("err=down")
     assert [ln.split(" rtt=")[0] for ln in log.splitlines()
             if "err=down" in ln] == ["503 act=- score=0 err=down"], log
     assert _hits(s) == hits
-    for a, n in zip(s.agents, conns):
+    for a, before in zip(s.agents, conns):
         stats = a.fresh_stats()
         assert stats.get("notifies", 0) == 0, stats
-        assert stats["conns"] == n, stats
+        _same_conns(a, before)
 
 
 def test_chain_step_over_frame_cap_fails_open(stack):
@@ -441,7 +465,7 @@ def test_chain_step_over_frame_cap_fails_open(stack):
     failed step's down."""
     s = _chain_stack(stack, "fail=open")
     hits = _hits(s)
-    conns = s.agents[0].fresh_stats()["conns"]
+    conns = _conn_ids(s.agents[0])
     st, _, _ = _post_inline(s.listen_port, b"evil")
     assert st == 403
     st, _, body = _post_inline(s.listen_port, b"harmless")
@@ -454,7 +478,7 @@ def test_chain_step_over_frame_cap_fails_open(stack):
     assert stats["last_notify"]["vars"] == [["big1", BIG], ["big2", BIG]]
     a0 = s.agents[0].fresh_stats()
     assert a0.get("notifies", 0) == 0, a0
-    assert a0["conns"] == conns, a0
+    _same_conns(s.agents[0], conns)
     log = s.wait_log(lambda t: t.count("err=down") >= 2)
     assert [ln.split(" score=")[0] for ln in log.splitlines()
             if "err=down" in ln] == ["403 act=deny", "200 act=allow"], log

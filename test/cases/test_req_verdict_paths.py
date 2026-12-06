@@ -7,6 +7,8 @@ drops a header line with an empty name, so a test that checks for an
 unsafe entry there would pass whatever nginx sends.
 """
 
+import socket
+
 import xnap
 from resp_path_util import (http_resp, raw_backend,  # noqa: F401
                             raw_exchange, split_responses)
@@ -238,12 +240,36 @@ EMPTY_BODY_RULES = {"default": {"action": "allow", "req_body": ""},
                     "rules": []}
 
 
+def _capture_trailing(raw_backend, idle=0.3):
+    """a backend answering 200 that keeps every request it got and,
+    per path, the bytes that came after the request's own (its header
+    block and Content-Length body) until the conn idled *idle* s"""
+    got, extra = [], {}
+
+    def h(c, req):
+        got.append(req)
+        more = req.raw.partition(b"\r\n\r\n")[2][len(req.body):]
+        c.settimeout(idle)
+        try:
+            while True:
+                d = c.recv(65536)
+                if not d:
+                    break
+                more += d
+        except socket.timeout:
+            pass
+        extra[req.path] = more
+        c.sendall(http_resp(200, {"Content-Type": "text/plain"}, b"ok\n"))
+
+    return raw_backend({"/": h}), got, extra
+
+
 def test_empty_req_body_replacement(stack, raw_backend):
     """req-body with an empty value replaces the body with nothing: the
-    upstream gets no body and no framing header from the client, and
-    $content_length is empty, for a Content-Length and a chunked
-    request alike."""
-    be, got = _capture(raw_backend)
+    upstream gets no body and no framing header from the client, not a
+    byte after the request head, and $content_length is empty, for a
+    Content-Length and a chunked request alike."""
+    be, got, extra = _capture_trailing(raw_backend)
     s = stack(agents_rules=[EMPTY_BODY_RULES],
               main_extra=DERIVED_LOG_FORMAT,
               loc_blocks=_loc("/eb/", be,
@@ -256,6 +282,7 @@ def test_empty_req_body_replacement(stack, raw_backend):
         req = [r for r in got if r.path == path]
         assert len(req) == 1, [r.path for r in got]
         assert req[0].body == b"", (path, req[0].body)
+        assert extra[path] == b"", (path, extra[path][:200])
         assert _values(req[0], "transfer-encoding") == [], \
             (path, _head_lines(req[0]))
         assert _values(req[0], "content-length") in ([], ["0"]), \

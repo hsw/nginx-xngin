@@ -14,6 +14,7 @@ import socket
 import pytest
 
 import stacklib
+import xnap
 
 ALLOW = {"default": {"action": "allow"}, "rules": []}
 
@@ -156,26 +157,37 @@ V6_RULES = {"default": {"action": "allow"}, "rules": [
 @pytest.mark.skipif(not _have_ipv6_loopback(), reason="no ::1 on this host")
 def test_ipv6_client_addresses(stack):
     """A client on an IPv6 listener: the http-request NOTIFY carries
-    src-ip and dst-ip as IPv6 ::1 with the right ports, the agent can
-    match on the address, and the http-response NOTIFY carries src-ip
-    ::1 (it has no dst-ip, SPEC 4.5)."""
+    src-ip and dst-ip as IPV6 ::1 with the right UINT64 ports, the
+    agent can match on the address, and the http-response NOTIFY
+    carries src-ip IPV6 ::1 (it has no dst-ip, SPEC 4.5)."""
     p6 = stacklib.free_port()
     s = stack(agents_rules=[V6_RULES], srv_extra=f"listen [::1]:{p6};",
               loc_blocks=_xloc("/v6/r/", "xngin_response on;")).start()
     line, cport = _get6(p6, "/v6/q")
     assert line.startswith(b"HTTP/1.1 200"), line
-    n = _notify(s)
+    st = s.agents[0].fresh_stats()
+    n = st["last_notify"]
     assert (n["src-ip"], n["src-port"]) == ("::1", cport), n
     assert (n["dst-ip"], n["dst-port"]) == ("::1", p6), n
+    # the wire types, which the decoded values do not show
+    assert st["last_addr_types"] == {
+        "src-ip": xnap.VT_IPV6, "dst-ip": xnap.VT_IPV6,
+        "src-port": xnap.VT_UINT64, "dst-port": xnap.VT_UINT64}, st
     line, _ = _get6(p6, "/v6/deny")
     assert line.startswith(b"HTTP/1.1 403"), line
     # the IPv4 listener of the same server still reports IPv4
-    st, _, _ = s.request("/v6/deny")
-    assert st == 200
-    assert _notify(s)["src-ip"] == "127.0.0.1"
+    assert s.request("/v6/deny")[0] == 200
+    st = s.agents[0].fresh_stats()
+    assert st["last_notify"]["src-ip"] == "127.0.0.1"
+    assert st["last_addr_types"]["src-ip"] == xnap.VT_IPV4, st
+    assert st["last_addr_types"]["dst-ip"] == xnap.VT_IPV4, st
     line, _ = _get6(p6, "/v6/r/x")
     assert line.startswith(b"HTTP/1.1 200"), line
-    r = _notify(s, "last_response")
+    st = s.agents[0].fresh_stats()
+    r = st["last_response"]
     assert r["uri"] == "/v6/r/x"
     assert r["kvs"]["src-ip"] == "::1"
     assert "dst-ip" not in r["kvs"]
+    # the http-response NOTIFY is the last one the stub decoded
+    assert st["last_addr_types"]["src-ip"] == xnap.VT_IPV6, st
+    assert "dst-ip" not in st["last_addr_types"], st

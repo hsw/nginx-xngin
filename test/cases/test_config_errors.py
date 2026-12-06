@@ -2,8 +2,7 @@
 xngin_agent_group, the group TLS settings, the shared zones and the
 server and location directives fails the test with its own [emerg]
 message. No stack is started. The value ranges of weight=, max_streams
-and the timeouts are in test_config_bounds.py; a CA or cert file that
-cannot be loaded is in test_known_bugs_conn.py (group-tls-log)."""
+and the timeouts are in test_config_bounds.py."""
 
 import re
 import subprocess
@@ -24,9 +23,9 @@ def _conf_test(s):
 
 def _fails(s, msg):
     out = _conf_test(s)
-    assert out.returncode != 0, out.stderr
-    assert "[emerg]" in out.stderr, out.stderr
-    assert msg in out.stderr, out.stderr
+    assert out.returncode == 1, (out.returncode, out.stderr)
+    emerg = [ln for ln in out.stderr.splitlines() if "[emerg]" in ln]
+    assert any(msg in ln for ln in emerg), out.stderr
 
 
 # (kwargs for the stack, a substring of the [emerg] line)
