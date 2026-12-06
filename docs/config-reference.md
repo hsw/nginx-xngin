@@ -96,7 +96,12 @@ structural uninspectability:
 - streamed responses (`proxy_buffering off`, `X-Accel-Buffering: no`)
   read from a live upstream connection; a cache hit or stale answer in
   such a location, or a local body reached from it by an internal
-  redirect, is held
+  redirect, is held (but see the next item)
+- the `error_page` page of a response an nginx filter finalized: the
+  not-modified filter's `412` (failed `If-Unmodified-Since` or
+  `If-Match`), `image_filter` and `xslt` errors. The agent gets a
+  headers-only NOTIFY, the page goes out without waiting, and the
+  verdict is ignored, also under `xngin_fail close`
 - `text/event-stream` (SSE) and `application/grpc*` bodies
 - responses assembled by the `slice` module: subrequest bodies re-enter
   the chain below the response filter, so only slice 1 could ever be
@@ -286,10 +291,10 @@ TLS, or kTLS) and no body-rewriting filter handles the response:
 | response | body tapped | how it shows |
 |---|---|---|
 | proxied, buffered, kept in memory (not cacheable, the client keeps up) | in full, up to the cap | `LAST`; past the cap `LAST\|TRUNCATED`, `tap_trunc` |
-| proxied with `proxy_buffering off` or `X-Accel-Buffering: no` | in full, up to the cap, as it streams | as above; `LAST\|TRUNCATED`, `tap_trunc` also at `xngin_tap_timeout` |
+| proxied with `proxy_buffering off` or `X-Accel-Buffering: no`, streamed from the upstream | in full, up to the cap, as it streams | as above; `LAST\|TRUNCATED`, `tap_trunc` also at `xngin_tap_timeout` |
 | cacheable cache miss (`proxy_cache_bypass` refill and `proxy_store` too) | no | headers, empty `LAST\|TRUNCATED`, `tap_trunc` |
 | buffered body that spills to `proxy_temp_path` (slow client) | the bytes before the spill point | `LAST\|TRUNCATED`, `tap_trunc` |
-| cache `HIT`, `STALE`, `UPDATING`, `REVALIDATED` | no | headers, empty `LAST\|TRUNCATED`, `tap_trunc` |
+| cache `HIT`, `STALE`, `UPDATING`, `REVALIDATED` (also in a location with `proxy_buffering off` or `proxy_no_cache`) | no | headers, empty `LAST\|TRUNCATED`, `tap_trunc` |
 | static file | no | headers, empty `LAST\|TRUNCATED`, `tap_trunc` |
 | `X-Accel-Redirect` or `error_page` to a file | no | headers, empty `LAST\|TRUNCATED`, `tap_trunc` |
 | subrequests (SSI includes, `mirror`, background cache update) and responses assembled by `slice` | not tapped | no stream, no counter (`slice`: a warning once per worker) |
@@ -305,11 +310,15 @@ To inspect every response body:
   cost of holding the response until the verdict. A body over
   `xngin_res_body_max` follows `xngin_res_oversize` (the default `pass`
   releases it uninspected); *Uninspectable response shapes* lists the
-  other exceptions.
-- A proxied location without `proxy_cache` under async: `proxy_buffering
-  off` keeps the body in memory, and it is tapped up to the cap. It
-  rules out `proxy_cache` and response buffering: nginx reads the
-  upstream at the client's pace.
+  other exceptions, among them filter-finalized error pages, which the
+  agent sees headers-only.
+- A proxied location under async: `proxy_buffering off` keeps a body
+  streamed from the upstream in memory, and it is tapped up to the cap.
+  It rules out response buffering (nginx reads the upstream at the
+  client's pace) and stops the location from filling the cache, but
+  not from looking it up: with `proxy_cache` on a zone another location
+  fills, a hit is sent from the cache file and not tapped. Leave
+  `proxy_cache` off, or bypass the lookup with `proxy_cache_bypass`.
 - `proxy_max_temp_file_size 0` stops the spill: nginx reads the
   upstream at the client's pace, and the tap sees the body up to the
   cap. It does not help a cacheable miss, which nginx writes to the
@@ -322,10 +331,11 @@ To inspect every response body:
   tapped. `proxy_no_cache` with a condition that matches the requests
   that must be inspected keeps those responses out of the cache, so
   they are tapped like an uncached response (which can still spill, see
-  above); pair it with `proxy_cache_bypass` on the same condition so
-  they are not served from the cache either. `proxy_cache_bypass` alone
-  does not help: nginx stores the refetched response and sends it from
-  the cache temp file.
+  above). `proxy_no_cache` governs storage only: pair it with
+  `proxy_cache_bypass`, which governs the lookup, on the same condition
+  so they are not served from the cache either. `proxy_cache_bypass`
+  alone does not help: nginx stores the refetched response and sends it
+  from the cache temp file.
 
 Under async, all of these but hold have the tap follow the client: with
 `proxy_buffering off`, `proxy_max_temp_file_size 0`, `sendfile off` or
