@@ -166,6 +166,8 @@ def cached(stack, tmp_path):
       /tm/ async tap, cached, proxy_max_temp_file_size 0
       /to/ async tap, cached, sendfile off
       /tb/ async tap, cached, proxy_buffering off
+      /ty/ async tap, cached, proxy_buffering off,
+           proxy_ignore_headers X-Accel-Buffering
       /hs/ internal static files from s.www, hold, sendfile on
       /hx/ hold, uncached, sendfile on; error_page 404 -> /hs/e.html
       /he/ hold, cached; error_page 404 -> /hs/e.html
@@ -184,6 +186,7 @@ def cached(stack, tmp_path):
       /te/ return 404; error_page 404 -> /t/e?k=e
       /tp/ async tap, cached, proxy_intercept_errors on; error_page 404
            -> /t/e?k=e
+      /n/  try_files to @nc: async tap, cached
     every cached location takes proxy_cache_bypass $arg_b.
     srv_more / main_more / group_more go to the server / http / group
     level; rules replaces the agent's rules"""
@@ -225,6 +228,8 @@ def cached(stack, tmp_path):
                 f"{tc.replace('sendfile on', 'sendfile off')} {pp} }}\n"
                 f"        location /tb/ {{ {tc} proxy_buffering off; "
                 f"{pp} }}\n"
+                f"        location /ty/ {{ {tc} proxy_buffering off; "
+                f"proxy_ignore_headers X-Accel-Buffering; {pp} }}\n"
                 f"        location /hs/ {{ internal; alias {www}/; "
                 "types { text/html html; } "
                 f"sendfile on; {HOLD} }}\n"
@@ -255,6 +260,8 @@ def cached(stack, tmp_path):
                 "return 404; }\n"
                 f"        location /tp/ {{ {tc} proxy_intercept_errors on; "
                 f"error_page 404 /t/e?k=e; {pp} }}\n"
+                "        location /n/ { try_files /nonexistent @nc; }\n"
+                f"        location @nc {{ {tc} {pp} }}\n"
                 f"        location /on/ {{ {CN} {pp} }}\n"
                 "        location = /status { xngin_status; }\n")
         main = (f"proxy_cache_path {tmp_path}/cache levels=1 "
@@ -720,6 +727,45 @@ def test_tap_cache_miss_settings(cached, setting):
     _no_alerts(s)
 
 
+@pytest.mark.parametrize("ignored", [False, True])
+def test_tap_cache_unbuffered_x_accel_buffering(cached, ignored):
+    """proxy_buffering off and an upstream that answers
+    X-Accel-Buffering: yes (h1): nginx buffers that response after all,
+    so a cacheable MISS and a proxy_cache_bypass refill are stored and
+    sent from the cache temp file, and the tap ends LAST|TRUNCATED
+    before any body byte.  proxy_ignore_headers X-Accel-Buffering keeps
+    buffering off: both are tapped up to the cap and the MISS is not
+    stored"""
+    loc = "/ty/" if ignored else "/tb/"
+    body = _body_of(SIZES["1m"])
+    hdrs = dict(CC, **{"X-Accel-Buffering": "yes"})
+    be, s = cached("h1", _routes("m", _reply(body, headers=hdrs), loc))
+
+    def check(rs):
+        if ignored:
+            _check_tap(rs, body)
+        else:
+            _check_file_tap(rs, body, "h1")
+
+    st, hd, got, tail, _ = _get(s, "h1", f"{loc}m?k=m")
+    assert st == 200 and hd.get("x-cache") == "MISS", (st, hd)
+    assert got == body and tail == b""
+    check(_agent_stream(s, f"{loc}m"))
+    assert _observed(s, "h1", "m", body) == ("MISS" if ignored else "HIT")
+
+    # stored either way now (the observer stored it if the MISS did not):
+    # a refill that skips the lookup
+    st, hd, got, tail, _ = _get(s, "h1", f"{loc}m?k=m&b=1")
+    assert st == 200 and hd.get("x-cache") == "BYPASS", (st, hd)
+    assert got == body and tail == b""
+    rs = _agent_stream(s, f"{loc}m", n=2)
+    assert len(rs) == 2, rs
+    check(rs[-1:])
+    assert group_stat(s)["tap_trunc"] == 2
+    assert len(_fetches(be)) == (3 if ignored else 2), be.hits
+    _no_alerts(s)
+
+
 @pytest.mark.parametrize("proto", ["h1", "h1ktls"])
 def test_tap_uncached_sendfile_full_copy(cached, proto):
     """an uncached proxied response with sendfile on (the client keeps
@@ -1069,13 +1115,22 @@ def test_tap_cache_hit_client_gone_after_last(cached, tmp_path):
                    group_more="keepalive 1; max_streams 2;")
     _warm(s, "h1", "/o/g", "g")
 
+    def check(rs):
+        """one stream: the NOTIFY and a single empty LAST|TRUNCATED"""
+        assert len(rs) == 1, rs
+        r = rs[0]
+        assert r["last"] and r["lasts"] == 1 and r["trunc"], r
+        assert r["len"] == 0 and r["frames"] == 1, r
+        assert not r["aborted"], r
+
     c = socket.socket()
+    c.settimeout(10)
     c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
     c.connect(("127.0.0.1", port))
     c.sendall(b"GET /t/g?k=g&m=gone HTTP/1.1\r\nHost: x\r\n\r\n")
     try:
         assert c.recv(1000).startswith(b"HTTP/1.1 200")
-        _agent_stream(s, "/t/g")
+        check(_agent_stream(s, "/t/g"))
     finally:
         c.close()
     # the request has ended, short of the body, once nginx saw the
@@ -1090,23 +1145,67 @@ def test_tap_cache_hit_client_gone_after_last(cached, tmp_path):
         time.sleep(0.05)
     assert len(got) == 1 and int(got[0]) < len(body), got
 
+    # the sentinel, a small uncached body tapped whole, goes over the
+    # same agent conn: a frame nginx queued for /t/g during the client
+    # cleanup has arrived once the sentinel's LAST has
+    check(_streams_after_sentinel(s, "h1", "/t/g"))
+    _check_tap(_agent_stream(s, "/u/z"), SENTINEL["body"])
     st = s.agents[0].stats()
-    rs = [r for r in st["res_streams"] if "/t/g" in (r.get("uri") or "")]
-    assert len(rs) == 1, rs
-    r = rs[0]
-    assert r["last"] and r["lasts"] == 1 and r["trunc"], r
-    assert r["len"] == 0 and not r["aborted"], r
     assert st["aborts"] == 0 and st["orphan_aborts"] == 0, st
     assert st["orphan_bodies"] == 0, st
     assert group_stat(s)["tap_trunc"] == 1
     assert [c["streams"] for c in group_stat(s)["agents"][0]["conns"]] \
         == [0]
-
-    # the sentinel: a small uncached body, tapped whole
-    st, _, got, _, _ = _get(s, "h1", "/u/z")
-    assert st == 200 and got == SENTINEL["body"]
-    _check_tap(_agent_stream(s, "/u/z"), SENTINEL["body"])
     assert _taps(s) == (2, 0)
+    _no_alerts(s)
+
+
+def _check_hit_trunc(s, uri, body):
+    """one tap for uri (the client's URI), read after the sentinel: on
+    this sendfile connection a single empty LAST|TRUNCATED; tap_trunc
+    counts it once, the sentinel is tapped whole"""
+    rs = _streams_after_sentinel(s, "h1", uri)
+    _check_file_tap(rs, body, "h1")
+    assert rs[0]["lasts"] == 1, rs
+    assert group_stat(s)["tap_trunc"] == 1
+    assert _taps(s) == (2, 0)
+    return rs[0]
+
+
+@pytest.mark.parametrize("src", ["return", "proxied"])
+def test_tap_cache_hit_as_error_page(cached, src):
+    """an error_page target on a cached location: the client gets the
+    cached body under the error status, from a local `return 404` or
+    from an intercepted upstream 404.  The HIT is tapped like any
+    other"""
+    body = _body_of(SIZES["64k"])
+    be, s = cached("h1", {"/o/e": _reply(body),
+                          "/tp/x": {"status": 404, "body": b"nf",
+                                    "headers": {"Content-Type":
+                                                "text/html"}}})
+    _warm(s, "h1", "/o/e", "e")
+    loc = "/te/" if src == "return" else "/tp/"
+
+    st, hd, got, tail, _ = _get(s, "h1", f"{loc}x?k=x")
+    assert st == 404 and hd.get("x-cache") == "HIT", (st, hd)
+    assert got == body and tail == b""
+    assert _check_hit_trunc(s, f"{loc}x", body)["status"] == 404
+    assert len(_fetches(be)) == (1 if src == "return" else 2), be.hits
+    _no_alerts(s)
+
+
+def test_tap_cache_hit_in_named_location(cached):
+    """a HIT served by a cached named location (reached by try_files)
+    is tapped like one in a prefix location"""
+    body = _body_of(SIZES["64k"])
+    be, s = cached("h1", {"/o/a": _reply(body)})
+    _warm(s, "h1", "/o/a", "a")
+
+    st, hd, got, tail, _ = _get(s, "h1", "/n/a?k=a")
+    assert st == 200 and hd.get("x-cache") == "HIT", (st, hd)
+    assert got == body and tail == b""
+    assert _check_hit_trunc(s, "/n/a", body)["status"] == 200
+    assert len(_fetches(be)) == 1, be.hits
     _no_alerts(s)
 
 
@@ -1272,17 +1371,34 @@ def _wait_done(be, path, timeout=5, must=True):
     assert path in be.done or not must, (path, be.done)
 
 
-def _lose_agent_mid_download(s, proto, path, gate, uri):
+def _lose_agent_mid_download(s, proto, path, gate, uri, open_tap=False):
     """request path (its reply gated after 4 KiB), kill the agent once it
-    has the NOTIFY for uri, then let the body finish: the response"""
+    has the NOTIFY for uri, then let the body finish: the response.
+    open_tap: first check that uri's tap has not ended"""
     try:
         join = _bg_get(s, proto, path)
         _wait_notify(s, uri)
+        if open_tap:
+            _check_tap_open(s, uri)
         _kill_agent(s)
         gate.set()
         return join()
     finally:
         gate.set()
+
+
+def _check_tap_open(s, uri):
+    """uri's one tap has not ended: nginx still has its stream on an
+    agent conn and has counted no cut, and the agent has no LAST,
+    TRUNCATED or ABORT for it"""
+    conns = group_stat(s)["agents"][0]["conns"]
+    assert sum(c["streams"] for c in conns) == 1, conns
+    assert group_stat(s)["tap_trunc"] == 0
+    rs = [r for r in s.agents[0].stats()["res_streams"]
+          if uri in (r.get("uri") or "")]
+    assert len(rs) == 1, rs
+    r = rs[0]
+    assert not r["last"] and not r["trunc"] and not r["aborted"], r
 
 
 def _wait_notify(s, uri):
@@ -1586,14 +1702,15 @@ def test_tap_dropped_miss_stored(cached, proto):
 
 @pytest.mark.parametrize("proto", ["h2tls"])
 def test_tap_agent_lost_miss_stored(cached, proto):
-    """the agent conn is lost while a tapped MISS downloads: the client
-    gets the whole body and the response is stored; its HIT is tapped
-    or, while no agent conn is up, dropped"""
+    """the agent conn is lost while a tapped MISS downloads (its tap has
+    not ended): the client gets the whole body and the response is
+    stored; its HIT is tapped or, while no agent conn is up, dropped"""
     body = _body_of(262144)
     gate = threading.Event()
     be, s = cached(proto, {"/t/l": _gated(body, gate)})
     st, hd, got, tail, _ = _lose_agent_mid_download(s, proto, "/t/l?k=l",
-                                                    gate, "/t/l")
+                                                    gate, "/t/l",
+                                                    open_tap=True)
     assert st == 200 and hd.get("x-cache") == "MISS", (st, hd)
     assert got == body and tail == b""
     assert _taps(s) == (1, 0)
