@@ -330,6 +330,14 @@
   instead of only under eviction pressure
 
 ### Fixed
+- A request with an invalid chunked body that the module answered
+  itself now gets nginx's 400 at once and the connection closes, as
+  with stock nginx. A live deny with a custom body sent nothing and
+  held the connection until the client closed it (logged as 000); a
+  cached deny with a custom body closed with no response; an IP ban
+  and a cached deny without a body answered 500; a live deny without
+  a body and a fail-close after the agent timeout answered their own
+  403/503
 - An allowed subrequest that was the active request (an
   `auth_request`, the first SSI include) was run a second time after
   the verdict resumed it. On freenginx 1.30 an included file served

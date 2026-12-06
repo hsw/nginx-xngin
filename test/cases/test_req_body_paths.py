@@ -262,3 +262,151 @@ def test_error_page_hop_complete_body_not_truncated(stack, tmp_path):
     assert "body-truncated" not in stats["last_notify"]
     assert stats.get("body_trunc", 0) == 0, stats
     assert stats["last_body"] == "A" * 16
+
+
+# ---- invalid chunked body on the module's own answers ----
+
+# the body is invalid from its first byte: nginx's discard (or read)
+# fails it at once with 400 and turns keepalive off
+BAD_CHUNKED = (b"POST /evil HTTP/1.1\r\nHost: x\r\n"
+               b"Transfer-Encoding: chunked\r\n\r\nzz\r\n")
+
+# a valid chunk over client_max_body_size 16: only a body read (the
+# inspection read, or the upstream's) fails it, with 413
+BIG_CHUNKED = (b"POST /evil HTTP/1.1\r\nHost: x\r\n"
+               b"Transfer-Encoding: chunked\r\n\r\n"
+               b"20\r\n" + b"B" * 32 + b"\r\n0\r\n\r\n")
+
+DENY = {"action": "deny", "status": 403}
+DENY_BODY = dict(DENY, body="denied body", content_type="text/plain")
+VERDICTS = {"allow": ({"action": "allow"}, {}),
+            "deny": (DENY, {}),
+            "deny_body": (DENY_BODY, {}),
+            # no verdict: xngin_fail close answers after the timeout
+            "fail": ({"action": "allow"}, {"drop": True})}
+INSPECT = "xngin_body_inspect on; client_max_body_size 16;"
+
+
+def _evil(verdict, **behavior):
+    r = {"match": {"uri_contains": "/evil"}, "verdict": verdict}
+    if behavior:
+        r["behavior"] = behavior
+    return {"default": {"action": "allow"}, "rules": [r]}
+
+
+def _exchange(port, data, limit=4.0):
+    """Send data, read until the server closes.  Fails at `limit`
+    seconds instead of waiting for the client timeout."""
+    sock = socket.create_connection(("127.0.0.1", port), timeout=limit)
+    t0 = time.monotonic()
+    got = b""
+    try:
+        sock.sendall(data)
+        while True:
+            d = sock.recv(65536)
+            if not d:
+                break
+            got += d
+            if time.monotonic() - t0 > limit:
+                pytest.fail("no close after %.1fs: %r" % (limit, got[:80]))
+    except socket.timeout:
+        pytest.fail("no answer/close after %.1fs: %r" % (limit, got[:80]))
+    except ConnectionResetError:
+        pass
+    finally:
+        sock.close()
+    return got
+
+
+def _logged(s, status, timeout=2.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if any(ln.startswith(status + " ")
+               for ln in s.access_log().splitlines()):
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def _bad_body_stack(stack, path):
+    if path == "ban":
+        ban = {"default": {"action": "allow"}, "rules": [
+            {"match": {"uri_contains": "/ban"}, "verdict": {"action": "allow"},
+             "behavior": {"control": {"op": "ban-ip", "ip": "127.0.0.1",
+                                      "ttl": 60}}}]}
+        s = stack(agents_rules=[ban]).start()
+        assert s.request("/ban")[0] == 200
+        deadline = time.monotonic() + 3.0
+        while s.request("/")[0] != 403:
+            assert time.monotonic() < deadline, "ban never applied"
+            time.sleep(0.05)
+        return s
+    if path.startswith("cached_"):
+        v = VERDICTS[path[len("cached_"):]][0]
+        s = stack(agents_rules=[_evil(dict(v, cache_ttl=60))],
+                  main_extra="xngin_cache_zone vc:1m;",
+                  loc_extra="xngin_cache_key $remote_addr;").start()
+        assert s.request("/evil")[0] == 403
+        return s
+    kw = {}
+    if path.startswith("inspect_"):
+        kw["loc_extra"] = INSPECT
+        path = path[len("inspect_"):]
+    v, b = VERDICTS[path]
+    return stack(agents_rules=[_evil(v, **b)], **kw).start()
+
+
+@pytest.mark.parametrize("path", [
+    "allow", "deny", "deny_body", "fail", "ban", "cached_deny",
+    "cached_deny_body", "inspect_allow", "inspect_deny",
+    "inspect_deny_body", "inspect_fail"])
+def test_invalid_chunked_body_answered_400(stack, path):
+    """A chunked body that is invalid from its first byte.  Whichever
+    path answers the request — the upstream read (allow), the module's
+    own deny with or without a custom body, a fail-close, an
+    agent-pushed ban, a cached deny, or the body read for inspection —
+    the client gets nginx's 400 at once and the connection closes: no
+    500, no empty close, no hang until the client gives up."""
+    s = _bad_body_stack(stack, path)
+    if path.startswith("cached_"):
+        n = _stats(s.agents[0])["notifies"]
+    got = _exchange(s.listen_port, BAD_CHUNKED)
+    assert got.startswith(b"HTTP/1.1 400"), got[:80]
+    assert _logged(s, "400"), s.access_log()[-400:]
+    assert "client sent invalid chunked body" in s.error_log()
+    if path.startswith("cached_"):
+        assert _stats(s.agents[0])["notifies"] == n, "not a cache hit"
+
+
+@pytest.mark.parametrize("path", [
+    "inspect_allow", "inspect_deny", "inspect_deny_body", "inspect_fail"])
+def test_chunked_body_over_max_size_answered_413(stack, path):
+    """The inspection read fails a chunked body over
+    client_max_body_size with 413 whatever the verdict: the client gets
+    it at once.  (A declared Content-Length over the limit is refused
+    before the module runs, and a discarded body is never size-checked:
+    the deny paths without inspection answer their own status.)"""
+    s = _bad_body_stack(stack, path)
+    got = _exchange(s.listen_port, BIG_CHUNKED)
+    assert got.startswith(b"HTTP/1.1 413"), got[:80]
+    assert _logged(s, "413"), s.access_log()[-400:]
+
+
+@pytest.mark.skipif(not stacklib.HAVE_H2 or shutil.which("curl") is None,
+                    reason="needs nginx http_v2 and curl")
+@pytest.mark.parametrize("path", [
+    "inspect_allow", "inspect_deny", "inspect_deny_body", "inspect_fail"])
+def test_h2_body_over_max_size_answered_413(stack, path):
+    """h2 variant: DATA frames without a content-length, over
+    client_max_body_size, read for inspection — 413 at once."""
+    v, b = VERDICTS[path[len("inspect_"):]]
+    s = stack(agents_rules=[_evil(v, **b)], loc_extra=INSPECT,
+              srv_extra="http2 on;").start()
+    rc = subprocess.run(
+        ["curl", "-s", "--http2-prior-knowledge", "-o", "/dev/null",
+         "-m", "4", "-w", "%{http_code} %{http_version}",
+         "-H", "Content-Length:", "-H", "Transfer-Encoding:",
+         "--data-binary", "@-", s.url("/evil")],
+        input=b"B" * 64, capture_output=True, timeout=10)
+    assert rc.stdout == b"413 2", rc
+    assert _logged(s, "413"), s.access_log()[-400:]

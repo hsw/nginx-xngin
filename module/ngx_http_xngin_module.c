@@ -2255,8 +2255,11 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
             }
         }
         ctx->own_resp = 1;
-        if (ngx_http_discard_request_body(r) != NGX_OK) {
-            return NGX_HTTP_INTERNAL_SERVER_ERROR;
+        /* a body nginx can't parse (invalid chunked) is answered with
+           the discard's own 400, as stock handlers do */
+        rc = ngx_http_discard_request_body(r);
+        if (rc != NGX_OK) {
+            return rc;
         }
         ngx_http_finalize_request(r, NGX_HTTP_FORBIDDEN);
         return NGX_DONE;
@@ -2288,8 +2291,9 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
         && r->headers_in.content_length_n > (off_t) lcf->body_max)
     {
         ctx->own_resp = 1;
-        if (ngx_http_discard_request_body(r) != NGX_OK) {
-            return NGX_HTTP_INTERNAL_SERVER_ERROR;
+        rc = ngx_http_discard_request_body(r);
+        if (rc != NGX_OK) {
+            return rc;
         }
         return NGX_HTTP_REQUEST_ENTITY_TOO_LARGE;
     }
@@ -2338,8 +2342,9 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
                 }
                 /* the unread client body must still be consumed or the
                    next keep-alive request desynchronizes */
-                if (ngx_http_discard_request_body(r) != NGX_OK) {
-                    return NGX_HTTP_INTERNAL_SERVER_ERROR;
+                rc = ngx_http_discard_request_body(r);
+                if (rc != NGX_OK) {
+                    return rc;
                 }
                 ngx_http_finalize_request(r, cstatus);
                 return NGX_DONE;
@@ -2696,10 +2701,15 @@ ngx_http_xngin_terminal(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
 {
     ngx_int_t  rc;
 
-    if (ctx->deny_body.len) {
-        rc = ngx_http_xngin_deny_content(r);
-    } else {
-        rc = ctx->status;
+    /* consume whatever body the client still owes or the next
+       keep-alive request desynchronizes.  A body nginx can't parse
+       (invalid chunked) gets the discard's own 400 instead of the
+       module's answer, as with any stock handler */
+    rc = ngx_http_discard_request_body(r);
+
+    if (rc == NGX_OK) {
+        rc = ctx->deny_body.len ? ngx_http_xngin_deny_content(r)
+                                : ctx->status;
     }
 
     ngx_http_finalize_request(r, rc);
