@@ -3,10 +3,10 @@ too big for the precomputed NOTIFY size, the uri of a request that
 reached its xngin location by an internal redirect, and the address
 fields of an IPv6 client (in the http-response NOTIFY too).
 
-The stub keeps only the last NOTIFY it decoded, and a request with
-response inspection sends an http-response NOTIFY after its
-http-request one: request-side fields are read from locations
-without xngin_response, response-side ones from last_response.
+The stub keeps only the last NOTIFY it decoded (last_notify), the
+last http-request one (last_request) and the last http-response one
+(last_response): a request with response inspection sends its
+http-response NOTIFY after the http-request one.
 """
 
 import socket
@@ -82,34 +82,43 @@ HOP_BLOCKS = (
     "location /tf/ { root html; try_files /none /hop/tf?$args; }\n"
     "location /tn/ { root html; try_files /none @hop; }\n"
     "location @hop { xngin_enable on; xngin_group waf; "
-    "xngin_timeout 2s; xngin_fail close; proxy_pass http://backend; }\n"
-    "location /rrw/ { rewrite ^/rrw/(.*)$ /rhop/$1 last; }\n"
-    + _xloc("/hop/") + _xloc("/rhop/", "xngin_response on;"))
+    "xngin_timeout 2s; xngin_fail close; xngin_response on; "
+    "proxy_pass http://backend; }\n"
+    + _xloc("/hop/", "xngin_response on;"))
 
 
-def test_uri_keeps_args_after_internal_redirect(stack):
+# client's target -> the URI the request has in its xngin location
+HOPS = [
+    ("/hop/direct", "/hop/direct"),
+    # rewrite...last: the rewritten URI
+    ("/rw/a", "/hop/a"),
+    # try_files into a location: its fallback URI
+    ("/tf/a", "/hop/tf"),
+    # try_files into a named location: the URI stays the client's,
+    # percent-decoded as nginx keeps it
+    ("/tn/a%20b", "/tn/a b"),
+]
+
+
+def test_notify_uri_after_internal_redirect(stack):
     """A request that reaches its xngin location by rewrite...last,
-    by try_files into a location or into a named location keeps the
-    client's ?args in the NOTIFY uri (SPEC 4.1: the request URI incl.
-    args). A named location leaves the URI as it was, so there the uri
-    is the client's request target whole; the http-response NOTIFY
-    after a rewrite names the client's target too. The path the
-    http-request NOTIFY sends after a rewrite or try_files is pinned in
-    test_known_bugs_req.py (notify-uri-hop)."""
+    by try_files into a location or into a named location: the
+    http-request NOTIFY uri is the URI the request has there (the
+    effective URI) with the client's ?args, while the http-response
+    NOTIFY of the same request names the target as the client sent
+    it."""
     s = stack(agents_rules=[ALLOW], loc_blocks=HOP_BLOCKS).start()
-    for path in ["/hop/direct", "/rw/a", "/tf/a", "/tn/a"]:
+    for i, (path, hop) in enumerate(HOPS):
         # args of its own per request: a NOTIFY of an earlier one
         # cannot stand in for it
-        args = f"x={path.replace('/', '_')}&y=a%20b"
+        args = f"x={i}&y=a%20b"
         st, _, _ = s.request(f"{path}?{args}")
         assert st == 200, path
-        uri = _notify(s)["uri"]
-        assert uri.partition("?")[2] == args, (path, uri)
-        if path in ("/hop/direct", "/tn/a"):
-            assert uri == f"{path}?{args}", (path, uri)
-    st, _, _ = s.request("/rrw/a?x=r&y=a%20b")
-    assert st == 200
-    assert _notify(s, "last_response")["uri"] == "/rrw/a?x=r&y=a%20b"
+        req = _notify(s, "last_request")
+        res = _notify(s, "last_response")
+        assert req["request-id"] == res["request-id"], (path, req, res)
+        assert req["uri"] == f"{hop}?{args}", path
+        assert res["uri"] == f"{path}?{args}", path
 
 
 # ---- an IPv6 client ----

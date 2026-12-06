@@ -75,6 +75,7 @@ class Stats:
         self.hello = None
         self.last_response = None
         self.last_notify = None
+        self.last_request = None    # the last http-request NOTIFY
         self.controls = 0
         self.engine_hello = None
         self.last_body = None
@@ -502,6 +503,8 @@ class Conn:
                     "quic-tp": quic_tp.hex(),
                 }
             stats.last_notify = kvs_json(kvs)
+            if msg != "http-response":
+                stats.last_request = stats.last_notify
             if msg == "http-response":
                 stats.res_notifies += 1
                 stats.last_response = {
