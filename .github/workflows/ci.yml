@@ -17,6 +17,12 @@ jobs:
 
   integration:
     runs-on: ubuntu-latest
+    env:
+      XNGIN_NGINX_BIN: ${{ github.workspace }}/install/sbin/nginx
+      XNGIN_MODULE_SO: ${{ github.workspace }}/nginx-1.31.8/objs/ngx_http_xngin_module.so
+      # tests that need cargo or an encoder fail here instead of
+      # skipping (test_leak_watch.py)
+      XNGIN_REQUIRE_CARGO: "1"
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -40,14 +46,12 @@ jobs:
                       --with-http_auth_request_module \
                       --prefix=$PWD/../install
           make -j"$(nproc)" && make install
-      - run: pip install pytest brotli zstandard
-      - env:
-          XNGIN_NGINX_BIN: ${{ github.workspace }}/install/sbin/nginx
-          XNGIN_MODULE_SO: ${{ github.workspace }}/nginx-1.31.8/objs/ngx_http_xngin_module.so
-          # tests that need cargo or an encoder fail here instead of
-          # skipping (test_leak_watch.py)
-          XNGIN_REQUIRE_CARGO: "1"
-        run: python3 -m pytest test/cases -q -rfExX
+      - run: pip install pytest pytest-xdist brotli zstandard
+      # tests marked serial need the host to themselves: they run
+      # after the parallel step, also when it failed
+      - run: python3 -m pytest test/cases -q -rfExX -n 4 --dist load -m 'not serial'
+      - if: ${{ !cancelled() }}
+        run: python3 -m pytest test/cases -q -rfExX -m serial
 
   # The same suite on nginx forks: Angie keeps some core structures
   # in its own shape, freenginx numbers its versions on its own (see
@@ -65,6 +69,10 @@ jobs:
               url: 'https://freenginx.org/download/freenginx-1.30.3.tar.gz',
               bin: nginx }
     name: integration (${{ matrix.name }})
+    env:
+      XNGIN_NGINX_BIN: ${{ github.workspace }}/install/sbin/${{ matrix.bin }}
+      XNGIN_MODULE_SO: ${{ github.workspace }}/${{ matrix.src }}/objs/ngx_http_xngin_module.so
+      XNGIN_REQUIRE_CARGO: "1"
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -86,12 +94,10 @@ jobs:
                       --with-http_auth_request_module \
                       --prefix=$PWD/../install
           make -j"$(nproc)" && make install
-      - run: pip install pytest brotli zstandard
-      - env:
-          XNGIN_NGINX_BIN: ${{ github.workspace }}/install/sbin/${{ matrix.bin }}
-          XNGIN_MODULE_SO: ${{ github.workspace }}/${{ matrix.src }}/objs/ngx_http_xngin_module.so
-          XNGIN_REQUIRE_CARGO: "1"
-        run: python3 -m pytest test/cases -q -rfExX
+      - run: pip install pytest pytest-xdist brotli zstandard
+      - run: python3 -m pytest test/cases -q -rfExX -n 4 --dist load -m 'not serial'
+      - if: ${{ !cancelled() }}
+        run: python3 -m pytest test/cases -q -rfExX -m serial
 
   # Line/branch/function coverage of module/ from the integration
   # suite: gcov counters from a --coverage -O0 build, reported with
@@ -104,6 +110,12 @@ jobs:
   # integration job).
   coverage:
     runs-on: ubuntu-latest
+    env:
+      XNGIN_NGINX_BIN: ${{ github.workspace }}/install/sbin/nginx
+      XNGIN_MODULE_SO: ${{ github.workspace }}/nginx-1.31.8/objs/ngx_http_xngin_module.so
+      # Stack.stop() waits for nginx to exit, so its counters are
+      # written before the next step reads them
+      XNGIN_COVERAGE: "1"
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -125,13 +137,16 @@ jobs:
                       --with-ld-opt='--coverage' \
                       --prefix=$PWD/../install
           make -j"$(nproc)" && make install
-      - run: pip install pytest brotli zstandard 'gcovr==8.*'
+      - run: pip install pytest pytest-xdist brotli zstandard 'gcovr==8.*'
+      # parallel nginx processes merge their counters into the same
+      # .gcda files; gcov locks each file while it merges
       - name: integration tests (counters only)
-        env:
-          XNGIN_NGINX_BIN: ${{ github.workspace }}/install/sbin/nginx
-          XNGIN_MODULE_SO: ${{ github.workspace }}/nginx-1.31.8/objs/ngx_http_xngin_module.so
         run: |
-          python3 -m pytest test/cases -q -rfE \
+          python3 -m pytest test/cases -q -rfE -n 4 --dist load -m 'not serial' \
+            || echo "::warning::tests failed in the coverage build; the integration job gates them"
+      - name: integration tests, serial (counters only)
+        run: |
+          python3 -m pytest test/cases -q -rfE -m serial \
             || echo "::warning::tests failed in the coverage build; the integration job gates them"
       - name: coverage report
         run: |
@@ -166,6 +181,8 @@ jobs:
     runs-on: ubuntu-latest
     env:
       ASAN_LOG_DIR: ${{ github.workspace }}/asan-logs
+      XNGIN_NGINX_BIN: ${{ github.workspace }}/install/sbin/nginx
+      XNGIN_MODULE_SO: ${{ github.workspace }}/nginx-1.31.8/objs/ngx_http_xngin_module.so
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -191,11 +208,9 @@ jobs:
                    | sed 's/-fno-sanitize=nonnull-attribute//')
           rm -f objs/addon/module/*.o objs/ngx_http_xngin_module.so
           make -f objs/Makefile modules CFLAGS="$cflags"
-      - run: pip install pytest brotli zstandard
+      - run: pip install pytest pytest-xdist brotli zstandard
       - name: integration tests under ASan + UBSan
         env:
-          XNGIN_NGINX_BIN: ${{ github.workspace }}/install/sbin/nginx
-          XNGIN_MODULE_SO: ${{ github.workspace }}/nginx-1.31.8/objs/ngx_http_xngin_module.so
           # Reports go to files: nginx redirects worker stderr into each
           # test's error.log, where a report would not fail the job.
           # detect_leaks=0: nginx deliberately exits without freeing
@@ -210,7 +225,18 @@ jobs:
           # stderr = each test's error.log under --basetemp; checked below.
         run: |
           mkdir -p "$ASAN_LOG_DIR"
-          python3 -m pytest test/cases -q -rfExX --basetemp="$ASAN_LOG_DIR/pytest"
+          python3 -m pytest test/cases -q -rfExX -n 4 --dist load -m 'not serial' \
+            --basetemp="$ASAN_LOG_DIR/pytest"
+      # pytest empties --basetemp at start: its own directory, so the
+      # parallel step's error.log files stay for the scan
+      - name: integration tests under ASan + UBSan, serial
+        if: ${{ !cancelled() }}
+        env:
+          ASAN_OPTIONS: log_path=${{ env.ASAN_LOG_DIR }}/asan:detect_leaks=0:detect_odr_violation=0:abort_on_error=0
+        run: |
+          mkdir -p "$ASAN_LOG_DIR"
+          python3 -m pytest test/cases -q -rfExX -m serial \
+            --basetemp="$ASAN_LOG_DIR/pytest-serial"
       - name: fail on sanitizer reports
         if: always()
         run: |
@@ -220,15 +246,17 @@ jobs:
             rc=1
           fi
           g=0
-          grep -r "runtime error:" "$ASAN_LOG_DIR/pytest" --include=error.log > ubsan.txt || g=$?
+          grep -r "runtime error:" "$ASAN_LOG_DIR/pytest" "$ASAN_LOG_DIR/pytest-serial" \
+            --include=error.log > ubsan.txt || g=$?
           if [ "$g" -gt 1 ]; then
-            echo "cannot scan $ASAN_LOG_DIR/pytest for UBSan reports"
+            echo "cannot scan $ASAN_LOG_DIR/pytest* for UBSan reports"
             rc=1
           elif [ "$g" = 0 ]; then
             echo "== UBSan reports (count, site)"
             sed -E 's/^[^:]*error\.log://; s#^.*/module/#module/#; s/ 0x[0-9a-f]+//g' ubsan.txt \
               | sort | uniq -c | sort -rn
-            sed 's#^.*/pytest/##; s#/.*##' ubsan.txt | sort -u > ubsan-tests.txt
+            sed -E 's#^.*/pytest(-serial)?/(popen-gw[0-9]+/)?##; s#/.*##' ubsan.txt \
+              | sort -u > ubsan-tests.txt
             echo "== tests ($(wc -l < ubsan-tests.txt), first 20)"
             head -20 ubsan-tests.txt
             rc=1
@@ -294,5 +322,7 @@ jobs:
         with:
           path: ${{ env.XNGIN_AWSLC_WORK }}/awslc-install
           key: ${{ steps.awslc-cache.outputs.cache-primary-key }}
-      - run: pip install pytest brotli zstandard
-      - run: python3 -m pytest test/cases -q -rfExX
+      - run: pip install pytest pytest-xdist brotli zstandard
+      - run: python3 -m pytest test/cases -q -rfExX -n 4 --dist load -m 'not serial'
+      - if: ${{ !cancelled() }}
+        run: python3 -m pytest test/cases -q -rfExX -m serial

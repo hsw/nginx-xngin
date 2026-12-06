@@ -22,6 +22,31 @@ export XNGIN_MODULE_SO=/path/to/objs/ngx_http_xngin_module.so
 python3 -m pytest test/cases -q
 ```
 
+### Parallel runs
+
+CI runs the integration suite with pytest-xdist
+(`pip install pytest-xdist`), in two steps:
+
+```sh
+python3 -m pytest test/cases -q -n 4 --dist load -m 'not serial'
+python3 -m pytest test/cases -q -m serial
+```
+
+- Tests marked `serial` need the host to themselves or test the
+  serial-only port path; the second command runs them alone. Always
+  pass `-m 'not serial'` with `-n`: from `-n 8` up, one of them needs
+  more ports than a worker's slice holds.
+- Each worker hands out ports from its own slice of
+  `XNGIN_PORT_RANGE` (`first-last`; default 10000 up to the kernel's
+  lowest ephemeral port from `/proc/sys/net/ipv4/ip_local_port_range`),
+  so workers never collide with each other or with the kernel's own
+  port picks. A slice must hold at least 200 ports. Two parallel runs
+  on one host need disjoint ranges, e.g. `XNGIN_PORT_RANGE=10000-21383`
+  for one and `21384-32767` for the other.
+- A run without `-n` picks ports with `bind(0)` as before.
+- With a `--coverage` build set `XNGIN_COVERAGE=1`: each test then
+  waits for nginx to exit, so gcov has written its counters.
+
 ## Build matrix to check before merging
 
 - **nginx versions**: compiles on mainline >= 1.29 / stable >= 1.30 —
