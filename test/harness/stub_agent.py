@@ -101,6 +101,9 @@ class Stats:
         self.res_aborted = 0
         self.res_open = 0
         self.res_open_max = 0
+        # TLS listener: the SNI of each ClientHello (last 32), None for
+        # a ClientHello without one
+        self.tls_sni = []
 
 
 stats = Stats()
@@ -842,6 +845,11 @@ async def main():
         if args.tls_client_ca:
             ctx.load_verify_locations(args.tls_client_ca)
             ctx.verify_mode = _ssl.CERT_REQUIRED
+
+        def sni(_sslobj, name, _ctx):
+            stats.tls_sni.append(name)
+            del stats.tls_sni[:-32]
+        ctx.sni_callback = sni
 
     async def cb(r, w):
         await Conn(rules).run(r, w)
