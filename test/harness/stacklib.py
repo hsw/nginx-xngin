@@ -422,6 +422,13 @@ def _nginx_live(master, pgid):
     return sorted(p for p in pids if _alive(p))
 
 
+def _nginx_running(master, pgid):
+    """any process of the nginx runs; a live master answers without a
+    pgrep"""
+    return ((master is not None and _alive(master))
+            or bool(_nginx_live(master, pgid)))
+
+
 def _wait_nginx_gone(master, pgid, timeout):
     """wait until no process of the nginx (see _nginx_live) runs;
     False on timeout"""
@@ -1187,8 +1194,8 @@ class Stack:
                 os.unlink(path)
             except OSError:
                 pass
-        if not killed and _nginx_live(master, pgid):
-            _stopping[:] = ([e for e in _stopping if _nginx_live(*e)]
+        if not killed and _nginx_running(master, pgid):
+            _stopping[:] = ([e for e in _stopping if _nginx_running(*e)]
                             + [(master, pgid)])
         # done with the group (or _stopping has it): its id must not
         # name another's group in a later stop() once it is reused

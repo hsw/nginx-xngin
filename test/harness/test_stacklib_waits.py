@@ -687,7 +687,11 @@ def test_session_end_fails_the_run_on_a_surviving_nginx(tmp_path, xdist,
         life=30 if stays else 0.1, pidlog=str(pidlog)))
     argv = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
             "--rootdir", str(tmp_path), str(tmp_path / "test_one.py")]
-    argv += ["-n", "1"] if xdist else ["-p", "no:xdist"]
+    if xdist:
+        pytest.importorskip("xdist")
+        argv += ["-n", "1"]
+    else:
+        argv += ["-p", "no:xdist"]
     env = {k: v for k, v in os.environ.items()
            if not k.startswith("PYTEST_")}
     try:
