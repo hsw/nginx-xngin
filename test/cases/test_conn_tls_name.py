@@ -4,8 +4,6 @@ bracketed IPv6) is checked but never sent as the SNI. A cert that does
 not name it, or a name OpenSSL refuses as an SNI, closes the conn, and
 requests follow the fail policy."""
 
-import re
-
 import pytest
 
 from test_conn_lifecycle import _OPEN_LOC, _line, _stack
@@ -70,7 +68,7 @@ def test_name_failure_follows_fail_policy(stack, san, name, log, want_sni):
     """The agent cert does not name ssl_server_name, or the name is too
     long for an SNI: the engine logs why, closes the conn before HELLO
     and keeps trying. Requests never reach the agent and get the fail
-    policy: 503 with xngin_fail close, the upstream with open."""
+    policy at once: 503 with xngin_fail close, the upstream with open."""
     s = _stack(stack, [DENY], mtls=True, timeout="300ms", fail="close",
                agent_san=san, agent_ready=False, loc_blocks=_OPEN_LOC,
                group_extra=f"ssl_server_name {name};").start()
@@ -78,15 +76,17 @@ def test_name_failure_follows_fail_policy(stack, san, name, log, want_sni):
     s.wait_log(log.format(addr=a.addr), name="error.log")
     assert log.format(addr=a.addr) in s.error_log()
 
+    # err=down, not err=timeout: the close marked the attempt failed
+    # (it never reached AGENT_HELLO), and the reconnects of a conn
+    # whose last attempt failed hold no requests
     assert s.request("/")[0] == 503
     assert s.request("/open/x")[0] == 200
-    assert re.fullmatch(r"503 err=(down|timeout) agent=\S+",
-                        _line(s, "/")), _line(s, "/")
-    assert re.fullmatch(r"200 err=(down|timeout) agent=\S+",
-                        _line(s, "/open/x")), _line(s, "/open/x")
+    assert _line(s, "/") == "503 err=down agent=-"
+    assert _line(s, "/open/x") == "200 err=down agent=-"
 
     st = a.fresh_stats()
-    assert st["notifies"] == 0, st
+    # closed before the engine's HELLO, not after it
+    assert (st["notifies"], st["engine_hello"]) == (0, None), st
     if want_sni == "none-sent":
         # the conn closes before its ClientHello
         assert st["tls_sni"] == [], st["tls_sni"]

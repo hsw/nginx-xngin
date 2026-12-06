@@ -7,7 +7,7 @@ resolve_interval (5 s) later."""
 import pytest
 
 import stacklib
-from dnsstub import NXDOMAIN, DnsStub
+from dnsstub import NXDOMAIN
 from test_conn_lifecycle import (CONN_LOG, CONN_LOG_FORMAT, DISCON, _conns,
                                  _line)
 
@@ -41,17 +41,34 @@ def _wait_ready(s, addr, n=1):
     assert len(cs) == n and all(c["ready"] for c in cs), cs
 
 
+def _replied(dns, ans, timeout=10.0):
+    """the index in dns.sent of the first reply that carried `ans`"""
+    i = stacklib.poll(lambda: next((i for i, a in enumerate(dns.sent)
+                                    if a == ans), None),
+                      lambda i: i is not None, timeout)
+    assert i is not None, f"no reply with {ans}: {dns.sent}"
+    return i
+
+
+def _handled(dns, i, timeout=10.0):
+    """wait for the query after reply `i`: the engine resolves an agent
+    one query at a time and handles a reply as it reads it, so the next
+    refresh query of the agent means reply `i` was handled"""
+    n = stacklib.poll(lambda: dns.queries, lambda n: n > i + 1, timeout)
+    assert n > i + 1, f"no refresh after reply {i}: {dns.sent}"
+
+
 def _deny(status):
     return {"default": {"action": "deny", "status": status}, "rules": []}
 
 
-def test_dns_failure_keeps_addresses(stack):
+def test_dns_failure_keeps_addresses(dns_stub, stack):
     """The first refresh resolves the agent, a later one gets NXDOMAIN:
     the failure is logged and the engine keeps the addresses it has.
     The conn keeps serving, and when the agent drops it the engine
     connects to the same address again."""
     state = {"ans": "127.0.0.1"}
-    dns = DnsStub(lambda: state["ans"])
+    dns = dns_stub(lambda: state["ans"])
     rules = {"default": {"action": "deny", "status": 403}, "rules": [
         {"match": {"uri_contains": "/discon"},
          "behavior": {"raw_hex": DISCON}}]}
@@ -79,14 +96,14 @@ def test_dns_failure_keeps_addresses(stack):
 
 
 @pytest.mark.parametrize("change", [False, True])
-def test_refresh_follows_address_set(stack, change):
+def test_refresh_follows_address_set(dns_stub, stack, change):
     """Two addresses, one conn on each. A refresh that answers the same
     set (in another order) changes nothing: no notice, no reconnect. A
     refresh that drops 127.0.0.2 closes only the conn bound there; it
     reconnects to 127.0.0.1, and the conn already there stays."""
     both = ["127.0.0.1", "127.0.0.2"]
     state = {"ans": both}
-    dns = DnsStub(lambda: state["ans"])
+    dns = dns_stub(lambda: state["ans"])
     s = _stack(stack, dns, _deny(418), keepalive=2, loglevel="notice")
     a1 = s.agents[0]
     a2 = _add_stub(s, "127.0.0.2", a1.port, _deny(419))
@@ -97,22 +114,25 @@ def test_refresh_follows_address_set(stack, change):
     assert (a1.fresh_stats()["conns"], a2.fresh_stats()["conns"]) == (1, 1)
     assert s.error_log().count(notice) == 1
 
-    state["ans"] = ["127.0.0.1"] if change else both[::-1]
-    answered = stacklib.poll(lambda: dns.answered, lambda n: n >= 2, 10.0)
-    assert answered >= 2, "no second refresh"
-    # a verdict round trip: the engine has read the answer by now
-    assert s.request("/sync")[0] in (418, 419)
+    # switch first, then wait for a reply that carried the new set
+    new = ["127.0.0.1"] if change else both[::-1]
+    state["ans"] = new
+    i = _replied(dns, new)
 
     if not change:
+        # the next refresh query: the engine has handled the reply by
+        # then, so a notice or a closed conn would show now
+        _handled(dns, i)
         assert s.error_log().count(notice) == 1, s.error_log()
-        # a closed conn would show not ready until its reconnect (1 s)
-        cs = _conns(s, name)
-        assert len(cs) == 2 and all(c["ready"] for c in cs), cs
+        # a closed conn would have reconnected: the stubs count it
         assert (a1.fresh_stats()["conns"],
                 a2.fresh_stats()["conns"]) == (1, 1)
+        cs = _conns(s, name)
+        assert len(cs) == 2 and all(c["ready"] for c in cs), cs
         return
 
-    assert f"{notice} 1 address(es)" in s.error_log()
+    log = s.wait_log(f"{notice} 1 address(es)", name="error.log")
+    assert f"{notice} 1 address(es)" in log, log
     st = stacklib.poll(a1.fresh_stats, lambda st: st["conns"] >= 2, 3.0)
     assert st["conns"] == 2, st
     assert a2.fresh_stats()["conns"] == 1

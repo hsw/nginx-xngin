@@ -13,7 +13,6 @@ import pytest
 
 import h2fp as h2
 import stacklib
-from dnsstub import DnsStub
 from resp_tap_util import wait_stats
 
 requires_h2 = pytest.mark.skipif(
@@ -2009,7 +2008,7 @@ def test_balance_hash(stack):
     assert st1 in (418, 419)
 
 
-def test_resolve_rediscovery(stack):
+def test_resolve_rediscovery(dns_stub, stack):
     """server ... resolve: unresolvable at config load, then DNS brings
     up the right address after a refresh."""
     state = {"n": 0}
@@ -2020,7 +2019,7 @@ def test_resolve_rediscovery(stack):
         # the conn bound to the stale IP must be recycled
         return "10.255.255.1" if state["n"] <= 2 else "127.0.0.1"
 
-    dns = DnsStub(answer)
+    dns = dns_stub(answer)
     s = stack(agents_rules=[ALLOW], tcp_agents=True,
               server_hosts=["agent.test"],
               server_suffix=[" resolve"],
@@ -2040,12 +2039,12 @@ def test_resolve_rediscovery(stack):
     assert st == 200, "agent never came up after DNS change"
 
 
-def test_resolve_uses_resolver_of_a_later_server(stack):
+def test_resolve_uses_resolver_of_a_later_server(dns_stub, stack):
     """a group referenced from a server{} without `resolver` and from a
     later one with it re-resolves through the configured one: a server
     with no resolver has none, even where the server (Angie) gives
     every location one built from /etc/resolv.conf"""
-    dns = DnsStub(lambda: "127.0.0.1")
+    dns = dns_stub(lambda: "127.0.0.1")
     port = stacklib.free_port()
     s = stack(agents_rules=[ALLOW], tcp_agents=True,
               server_hosts=["agent.test"], server_suffix=[" resolve"],
@@ -2103,7 +2102,7 @@ def test_resolve_without_resolver_warns(stack):
         'configured' in s.error_log()
 
 
-def test_reresolve_of_connecting_conn_still_holds(stack):
+def test_reresolve_of_connecting_conn_still_holds(dns_stub, stack):
     """A conn to an address DNS drops (connected, no AGENT_HELLO yet) is
     closed by the re-resolve: that is not a failed attempt, so its
     attempt at the new address holds requests again during the
@@ -2115,7 +2114,7 @@ def test_reresolve_of_connecting_conn_still_holds(stack):
         # the first resolution (A + AAAA query) answers 127.0.0.2
         return "127.0.0.2" if state["n"] <= 2 else "127.0.0.1"
 
-    dns = DnsStub(answer)
+    dns = dns_stub(answer)
     s = stack(agents_rules=[dict(ALLOW, hello_delay=1.0)], tcp_agents=True,
               server_hosts=["agent.test"], server_suffix=[" resolve"],
               group_extra="resolve_interval 5s;",

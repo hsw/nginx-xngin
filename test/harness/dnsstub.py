@@ -41,17 +41,26 @@ def reply(q, answer):
 class DnsStub:
     """answer() decides each reply (see reply()); it is called once per
     query, A and AAAA alike. `queries` counts the queries received,
-    `answered` the replies sent."""
+    `sent` holds the answer of each reply in the order sent, so a test
+    that switches the answer can wait for a reply that carried the new
+    one; `answered` is their number. A reply is counted before it goes
+    out: a client that has it sees it counted. close() (or leaving a
+    `with` block) stops the responder and frees its port."""
 
     def __init__(self, answer):
         self.answer = answer
         self.port = stacklib.free_port()
         self.queries = 0
-        self.answered = 0
+        self.sent = []
+        self._closing = False
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind(("127.0.0.1", self.port))
         self.t = threading.Thread(target=self._run, daemon=True)
         self.t.start()
+
+    @property
+    def answered(self):
+        return len(self.sent)
 
     def _run(self):
         while True:
@@ -59,8 +68,28 @@ class DnsStub:
                 data, peer = self.sock.recvfrom(512)
             except OSError:
                 return
+            if self._closing:
+                return
             self.queries += 1
-            resp = reply(data, self.answer())
+            ans = self.answer()
+            resp = reply(data, ans)
             if resp:
+                self.sent.append(ans)
                 self.sock.sendto(resp, peer)
-                self.answered += 1
+
+    def close(self):
+        """stop the responder thread and close its socket"""
+        if self.sock.fileno() < 0:
+            return
+        self._closing = True
+        # a datagram to itself wakes the blocked recvfrom()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as w:
+            w.sendto(b"", ("127.0.0.1", self.port))
+        self.t.join(5)
+        self.sock.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()

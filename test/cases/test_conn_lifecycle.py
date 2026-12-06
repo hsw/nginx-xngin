@@ -4,6 +4,7 @@ follow the fail policy (or a retry on another agent), the conn
 reconnects, and `balance hash` keys move only off the agent that is
 down."""
 
+import random
 import threading
 import time
 
@@ -84,7 +85,10 @@ def test_hello_deadline_closes_conn(stack):
     rules = {"default": {"action": "deny", "status": 403}, "rules": [],
              "hello_delay": 60}
     s = _stack(stack, [rules], timeout="300ms", fail="close",
-               agent_ready=False, loc_blocks=_OPEN_LOC).start()
+               agent_ready=False, loc_blocks=_OPEN_LOC)
+    # nginx connects after this: its deadline cannot pass before t0+10
+    t0 = time.monotonic()
+    s.start()
     a = s.agents[0]
     assert not any(c["ready"] for c in _conns(s, a.addr))
 
@@ -96,7 +100,10 @@ def test_hello_deadline_closes_conn(stack):
     assert (g["held"], g["held_timeout"]) == (2, 2), g
 
     log = s.wait_log("handshake deadline", timeout=15.0, name="error.log")
+    seen = time.monotonic() - t0
     assert f"agent {a.addr} handshake deadline, closing" in log, log
+    # the polls see the line within 20 ms of its write
+    assert seen >= 9.5, f"deadline after {seen:.2f}s, not 10s"
     st = stacklib.poll(a.fresh_stats, lambda st: st["conns"] >= 2, 3.0)
     assert st["conns"] >= 2, f"no reconnect: {st['conns']} conns"
     assert st["notifies"] == 0, st
@@ -131,7 +138,8 @@ def test_discon_fails_in_flight_requests(stack, fail, want):
     res = {}
 
     def hang():
-        res["/hang"] = _timed(s, "/hang")
+        st = s.request("/hang")[0]
+        res["/hang"] = (st, time.monotonic())
 
     th = threading.Thread(target=hang)
     th.start()
@@ -140,13 +148,16 @@ def test_discon_fails_in_flight_requests(stack, fail, want):
                            lambda cs: sum(c["streams"] for c in cs) == 1,
                            3.0)
         assert sum(c["streams"] for c in cs) == 1, cs
-        res["/discon"] = _timed(s, "/discon")
+        # both clocks run from the request that brings the DISCON
+        t0 = time.monotonic()
+        st = s.request("/discon")[0]
+        res["/discon"] = (st, time.monotonic())
     finally:
         th.join(10)
     for uri in ("/hang", "/discon"):
-        status, took = res[uri]
+        status, end = res[uri]
         assert status == want, (uri, status)
-        assert took < 2.0, f"{uri} took {took:.2f}s"
+        assert end - t0 < 2.0, f"{uri} took {end - t0:.2f}s"
         assert _line(s, uri) == f"{want} err=down agent={a.addr}"
 
     _wait_reconnected(s, a)
@@ -205,8 +216,8 @@ def test_verdict_retried_when_agent_dies(stack):
         st = stacklib.poll(a0.stats, lambda st: st.get("notifies") == 1,
                            3.0)
         assert st.get("notifies") == 1, st
-        a0.kill()
         killed = time.monotonic()
+        a0.kill()
     finally:
         th.join(10)
     assert res["status"] == 409, res
@@ -216,7 +227,8 @@ def test_verdict_retried_when_agent_dies(stack):
 
 
 def _hash_pass(s, n, keys):
-    """{key: (status, agent)} of one request per key"""
+    """{key: (status, agent)} of one request per key, in the order of
+    `keys`"""
     out = {}
     for k in keys:
         uri = f"/{n}/{k}"
@@ -227,11 +239,19 @@ def _hash_pass(s, n, keys):
     return out
 
 
+def _rr_split(keys):
+    """the two ways round-robin over two agents could split `keys` sent
+    in this order"""
+    return ({k for i, k in enumerate(keys) if i % 2 == p} for p in (0, 1))
+
+
 def test_balance_hash_with_agent_down(stack):
-    """balance hash under fail open: while one agent is down its keys
-    land on the other agent and get its verdict, none fails by policy,
-    and the other agent's keys stay where they were. Back up, the agent
-    gets its own keys again."""
+    """balance hash under fail open: each key goes to the same agent
+    whatever order the keys come in, and the keys split over both
+    agents. While one agent is down its keys land on the other agent
+    and get its verdict, none fails by policy, and the other agent's
+    keys stay where they were. Back up, the agent gets its own keys
+    again."""
     s = _stack(stack, [{"default": {"action": "deny", "status": 418},
                         "rules": []},
                        {"default": {"action": "deny", "status": 419},
@@ -239,19 +259,33 @@ def test_balance_hash_with_agent_down(stack):
                fail="open", group_extra="balance hash $arg_k;").start()
     a0, a1 = s.agents
     keys = [f"k{i}" for i in range(16)]
+    # each pass in another order: round-robin would split them by
+    # position, and no two of these orders split them alike (the
+    # reverse would: odd and even positions swap)
+    orders = [keys]
+    for seed in (1, 2, 3):
+        o = list(keys)
+        random.Random(seed).shuffle(o)
+        orders.append(o)
+    splits = [set(map(frozenset, _rr_split(o))) for o in orders]
+    assert all(splits[i] != splits[j] for i in range(4)
+               for j in range(i)), "key orders split alike"
     want = {a0.addr: 418, a1.addr: 419}
-    first = _hash_pass(s, 1, keys)
+
+    first = _hash_pass(s, 1, orders[0])
     for k, (st, agent) in first.items():
         assert want[agent] == st, (k, st, agent)
-    assert {a for _, a in first.values()} == set(want), first
+    on = {ag: {k for k, (_, a) in first.items() if a == ag} for ag in want}
+    assert on[a0.addr] and on[a1.addr], first
+    assert _hash_pass(s, 2, orders[1]) == first
 
     a0.kill()
     cs = stacklib.poll(lambda: _conns(s, a0.addr),
                        lambda cs: not any(c["ready"] for c in cs), 3.0)
     assert not any(c["ready"] for c in cs), cs
-    down = _hash_pass(s, 2, keys)
+    down = _hash_pass(s, 3, orders[2])
     assert down == {k: (419, a1.addr) for k in keys}, down
 
     a0.start(s.root)
     _wait_reconnected(s, a0, conns=1)    # a new stub counts from 0
-    assert _hash_pass(s, 3, keys) == first
+    assert _hash_pass(s, 4, orders[3]) == first

@@ -3,6 +3,7 @@ protocol. Each test is xfail(strict): when the bug is fixed the test
 XPASSes and CI fails until the marker is removed."""
 
 import os
+import re
 import socket
 import sys
 import time
@@ -320,20 +321,38 @@ _DISCON = xnap.enc_frame(
     + xnap.enc_kv("reason", "overloaded-test")).hex()
 
 
+def _discon_logged(line):
+    """an error.log line of the engine with the DISCON's code (2) and
+    its reason, in either order"""
+    msg = line.partition("xngin: ")[2]
+    return bool(re.search(r"\bcode\W{0,3}2\b", msg)) \
+        and "overloaded-test" in msg
+
+
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "discon-log: DISCON from the agent: expected a graceful disconnect "
-    "with its code and reason in error.log (SPEC 4.4), actual the conn "
-    "is closed as on a hard error and nothing is logged"))
+    "discon-log: DISCON from the agent: expected the DISCON code and "
+    "reason in error.log, actual nothing logged"))
 def test_discon_code_and_reason_logged(stack):
     """An agent sends DISCON (code 2 overloaded, a reason): the engine
-    logs the disconnect with the agent's code and reason."""
+    logs the disconnect with the agent's code and reason. SPEC 4.4
+    gives DISCON its code and reason fields; logging them is the
+    expected behaviour. A failed setup check fails the test outright
+    (pytest.fail, not an AssertionError), so a broken setup cannot pass
+    as the bug."""
     r = {"default": {"action": "allow"}, "rules": [
         {"match": {"uri_contains": "/discon"},
          "behavior": {"raw_hex": _DISCON}}]}
-    s = stack(agents_rules=[r], timeout="2s", loglevel="info").start()
-    a = s.agents[0]
-    s.request("/discon")
-    # the engine has handled the DISCON once it connected again
-    stacklib.poll(a.fresh_stats, lambda st: st["conns"] >= 2, 3.0)
+    try:
+        s = stack(agents_rules=[r], timeout="2s", loglevel="info").start()
+        a = s.agents[0]
+        st = s.request("/discon")[0]
+        # the engine has handled the DISCON once it connected again
+        stats = stacklib.poll(a.fresh_stats, lambda st: st["conns"] >= 2,
+                              3.0)
+        assert st == 503, f"/discon got {st}, not the fail policy 503"
+        assert (stats["conns"], stats["notifies"]) == (2, 1), \
+            f"want the NOTIFY on the stub and a reconnect: {stats}"
+    except AssertionError as e:
+        pytest.fail(f"setup: {e}")
     log = [ln for ln in s.error_log().splitlines() if "xngin" in ln]
-    assert any("overloaded-test" in ln for ln in log), log
+    assert any(_discon_logged(ln) for ln in log), log

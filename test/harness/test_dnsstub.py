@@ -47,31 +47,48 @@ def _ask(dns, name, qtype, qid=0x1234):
     (None, []),
 ])
 def test_a_records(answer, want):
-    dns = dnsstub.DnsStub(lambda: answer)
-    rid, rcode, echoed, ips = _ask(dns, "agent.test", A, qid=0xbeef)
+    with dnsstub.DnsStub(lambda: answer) as dns:
+        rid, rcode, echoed, ips = _ask(dns, "agent.test", A, qid=0xbeef)
     assert (rid, rcode, echoed, ips) == (0xbeef, 0, True, want)
 
 
 def test_aaaa_gets_no_records():
-    dns = dnsstub.DnsStub(lambda: ["127.0.0.1", "127.0.0.2"])
-    assert _ask(dns, "agent.test", AAAA)[1:] == (0, True, [])
+    with dnsstub.DnsStub(lambda: ["127.0.0.1", "127.0.0.2"]) as dns:
+        assert _ask(dns, "agent.test", AAAA)[1:] == (0, True, [])
 
 
 @pytest.mark.parametrize("qtype", [A, AAAA])
 def test_nxdomain(qtype):
-    dns = dnsstub.DnsStub(lambda: dnsstub.NXDOMAIN)
-    assert _ask(dns, "agent.test", qtype)[1:] == (3, True, [])
+    with dnsstub.DnsStub(lambda: dnsstub.NXDOMAIN) as dns:
+        assert _ask(dns, "agent.test", qtype)[1:] == (3, True, [])
 
 
 def test_answer_per_query_and_counters():
     """answer() runs once per query, so a test can change the answer
-    between queries; both counters follow"""
+    between queries; the counters and the answers sent follow, and a
+    reply is counted by the time the client has it"""
     state = {"ans": "127.0.0.1"}
-    dns = dnsstub.DnsStub(lambda: state["ans"])
+    with dnsstub.DnsStub(lambda: state["ans"]) as dns:
+        assert _ask(dns, "agent.test", A)[3] == ["127.0.0.1"]
+        assert (dns.queries, dns.sent) == (1, ["127.0.0.1"])
+        state["ans"] = dnsstub.NXDOMAIN
+        assert _ask(dns, "agent.test", A)[1] == 3
+        assert (dns.queries, dns.answered) == (2, 2)
+        assert dns.sent == ["127.0.0.1", dnsstub.NXDOMAIN]
+
+
+def test_close_stops_responder():
+    """close() stops the thread and frees the port; a second close()
+    is a no-op"""
+    dns = dnsstub.DnsStub(lambda: "127.0.0.1")
     assert _ask(dns, "agent.test", A)[3] == ["127.0.0.1"]
-    state["ans"] = dnsstub.NXDOMAIN
-    assert _ask(dns, "agent.test", A)[1] == 3
-    assert (dns.queries, dns.answered) == (2, 2)
+    dns.close()
+    assert not dns.t.is_alive()
+    assert dns.sock.fileno() == -1
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.bind(("127.0.0.1", dns.port))
+    dns.close()
+    assert (dns.queries, dns.answered) == (1, 1)
 
 
 def test_short_query_gets_no_reply():
