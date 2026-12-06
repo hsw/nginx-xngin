@@ -18,6 +18,7 @@ from resp_path_util import (chunk, http_resp, raw_backend,  # noqa: F401
                             raw_exchange, repl_agent_cmd, rules,
                             slow_handler, split_responses, wait_stat,
                             xloc)
+from stacklib import poll
 
 SSE_HEAD = (b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
             b"Cache-Control: no-cache\r\nConnection: close\r\n\r\n")
@@ -311,9 +312,14 @@ def _assert_503_framed(resp):
 
 
 def _logged_503(s, cause):
+    """the access log's fail-close 503 lines for `cause`, once there is
+    one (up to 5 s): the client can see the end of the connection
+    before the log phase, e.g. in a lingering close after a pipelined
+    request"""
     err = cause.split("-")[0]
-    return [ln for ln in s.access_log().splitlines()
-            if ln.startswith("503 ") and f"err={err}" in ln]
+    return poll(lambda: [ln for ln in s.access_log().splitlines()
+                         if ln.startswith("503 ") and f"err={err}" in ln],
+                bool, timeout=5.0)
 
 
 @pytest.mark.parametrize("cause", ["oversize", "oversize-chunked", "down"])
