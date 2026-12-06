@@ -1,0 +1,174 @@
+"""Agent conn lifecycle: an agent that never sends AGENT_HELLO, and a
+DISCON from the agent. Requests on the conn follow the fail policy (or
+a retry on another agent), and the conn reconnects."""
+
+import threading
+import time
+
+import pytest
+
+import stacklib
+import xnap
+
+# per-request lines: $uri first, so a test finds its own request
+CONN_LOG_FORMAT = ("log_format connlog "
+                   "'$uri $status err=$xngin_error agent=$xngin_agent';")
+CONN_LOG = "access_log logs/conn.log connlog;"
+
+# DISCON code 2 (overloaded), sent by the stub in place of a verdict
+DISCON = xnap.enc_frame(
+    xnap.FT_DISCON, 0, 0, 0,
+    xnap.enc_kv("code", xnap.Raw(xnap.VT_UINT32, xnap.enc_varint(2)))
+    + xnap.enc_kv("reason", "overloaded-test")).hex()
+
+
+def _stack(stack, agents_rules, **kw):
+    return stack(agents_rules=agents_rules, main_extra=CONN_LOG_FORMAT,
+                 srv_extra=CONN_LOG, **kw)
+
+
+def _timed(s, path):
+    t0 = time.monotonic()
+    st, _, _ = s.request(path)
+    return st, time.monotonic() - t0
+
+
+def _line(s, uri):
+    """the conn.log line of `uri` (waits for it), without the uri"""
+    log = s.wait_log(lambda log: stacklib.uri_lines(log, uri),
+                     name="conn.log")
+    lines = stacklib.uri_lines(log, uri)
+    assert len(lines) == 1, (uri, log)
+    return lines[0].split(" ", 1)[1]
+
+
+def _conns(s, addr):
+    return [c for g in s.status()["groups"] for a in g["agents"]
+            if a["addr"] == addr for c in a["conns"]]
+
+
+def _group(s):
+    return next(g for g in s.status()["groups"] if g["name"] == "waf")
+
+
+def _wait_reconnected(s, agent, conns=2):
+    """the stub accepted a new conn and the engine's conn is ready
+    again with nothing on it"""
+    st = stacklib.poll(agent.fresh_stats, lambda st: st["conns"] >= conns,
+                       3.0)
+    assert st["conns"] >= conns, f"no reconnect: {st['conns']} conns"
+    cs = stacklib.poll(lambda: _conns(s, agent.addr),
+                       lambda cs: cs and all(c["ready"] for c in cs), 3.0)
+    assert cs and all(c["ready"] for c in cs), cs
+    for c in cs:
+        assert (c["down"], c["streams"], c["out_bytes"],
+                c["missed_pongs"]) == (False, 0, 0, 0), c
+
+
+# ------------------------------------------------------ hello deadline
+
+_OPEN_LOC = ("location /open/ { xngin_enable on; xngin_group waf; "
+             "xngin_timeout 300ms; xngin_fail open; "
+             "proxy_pass http://backend; }\n")
+
+
+def test_hello_deadline_closes_conn(stack):
+    """An agent that accepts the conn but never sends AGENT_HELLO: the
+    engine closes the conn at its handshake deadline (10 s) with a
+    WARN line and connects again. Requests before the deadline wait
+    for the conn up to xngin_timeout and then follow the fail policy;
+    after it they fail by policy at once, they are not held for a conn
+    whose last attempt failed."""
+    rules = {"default": {"action": "deny", "status": 403}, "rules": [],
+             "hello_delay": 60}
+    s = _stack(stack, [rules], timeout="300ms", fail="close",
+               agent_ready=False, loc_blocks=_OPEN_LOC).start()
+    a = s.agents[0]
+    assert not any(c["ready"] for c in _conns(s, a.addr))
+
+    assert s.request("/before")[0] == 503
+    assert s.request("/open/before")[0] == 200
+    assert _line(s, "/before") == "503 err=timeout agent=-"
+    assert _line(s, "/open/before") == "200 err=timeout agent=-"
+    g = _group(s)
+    assert (g["held"], g["held_timeout"]) == (2, 2), g
+
+    log = s.wait_log("handshake deadline", timeout=15.0, name="error.log")
+    assert f"agent {a.addr} handshake deadline, closing" in log, log
+    st = stacklib.poll(a.fresh_stats, lambda st: st["conns"] >= 2, 3.0)
+    assert st["conns"] >= 2, f"no reconnect: {st['conns']} conns"
+    assert st["notifies"] == 0, st
+
+    # err=down, not err=timeout, and held unchanged: not held
+    for path, want in (("/after", 503), ("/open/after", 200)):
+        assert s.request(path)[0] == want, path
+        assert _line(s, path) == f"{want} err=down agent=-"
+    g = _group(s)
+    assert (g["held"], g["held_timeout"]) == (2, 2), g
+    assert not any(c["ready"] for c in _conns(s, a.addr))
+
+
+# -------------------------------------------------------------- DISCON
+
+_DISCON_RULES = {"default": {"action": "allow"}, "rules": [
+    {"match": {"uri_contains": "/discon"}, "behavior": {"raw_hex": DISCON}},
+    {"match": {"uri_contains": "/hang"}, "behavior": {"drop": True}},
+    {"match": {"uri_contains": "/after"},
+     "verdict": {"action": "deny", "status": 403}},
+]}
+
+
+@pytest.mark.parametrize("fail,want", [("close", 503), ("open", 200)])
+def test_discon_fails_in_flight_requests(stack, fail, want):
+    """DISCON from the only agent: the request it answers and another
+    request in flight on the same conn both follow the fail policy at
+    once (err=down), not at xngin_timeout. The engine connects again
+    and the next request gets the agent's verdict."""
+    s = _stack(stack, [_DISCON_RULES], timeout="5s", fail=fail).start()
+    a = s.agents[0]
+    res = {}
+
+    def hang():
+        res["/hang"] = _timed(s, "/hang")
+
+    th = threading.Thread(target=hang)
+    th.start()
+    try:
+        cs = stacklib.poll(lambda: _conns(s, a.addr),
+                           lambda cs: sum(c["streams"] for c in cs) == 1,
+                           3.0)
+        assert sum(c["streams"] for c in cs) == 1, cs
+        res["/discon"] = _timed(s, "/discon")
+    finally:
+        th.join(10)
+    for uri in ("/hang", "/discon"):
+        status, took = res[uri]
+        assert status == want, (uri, status)
+        assert took < 2.0, f"{uri} took {took:.2f}s"
+        assert _line(s, uri) == f"{want} err=down agent={a.addr}"
+
+    _wait_reconnected(s, a)
+    assert s.request("/after")[0] == 403
+    assert _line(s, "/after") == f"403 err=- agent={a.addr}"
+    assert a.fresh_stats()["notifies"] == 3
+
+
+def test_discon_retries_on_backup_agent(stack):
+    """DISCON from the primary agent: the request it answers is sent
+    again to the backup agent and gets its verdict. The primary
+    connects again and serves the next request."""
+    backup = {"default": {"action": "deny", "status": 409}, "rules": []}
+    s = _stack(stack, [_DISCON_RULES, backup], timeout="5s", fail="close",
+               server_suffix=["", " backup"]).start()
+    a0, a1 = s.agents
+    status, took = _timed(s, "/discon")
+    assert status == 409, status
+    assert took < 2.0, f"took {took:.2f}s"
+    assert _line(s, "/discon") == f"409 err=- agent={a1.addr}"
+    assert a0.fresh_stats()["notifies"] == 1
+    assert a1.fresh_stats()["notifies"] == 1
+
+    _wait_reconnected(s, a0)
+    assert s.request("/ok")[0] == 200
+    assert _line(s, "/ok") == f"200 err=- agent={a0.addr}"
+    assert a1.fresh_stats()["notifies"] == 1

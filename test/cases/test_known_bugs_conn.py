@@ -10,6 +10,7 @@ import time
 import pytest
 
 import stacklib
+import xnap
 from resp_path_util import (raw_backend, rules,  # noqa: F401
                             slow_handler, split_responses, xloc)
 
@@ -309,3 +310,30 @@ def test_nobody_response_deny_sends_no_upstream_bytes(stack, raw_backend):
     resps, tail = split_responses(buf)
     assert [x[0] for x in resps] == [403, 200] and not tail, \
         (resps, tail[:60])
+
+
+# --------------------------------------------------------- discon-log
+
+_DISCON = xnap.enc_frame(
+    xnap.FT_DISCON, 0, 0, 0,
+    xnap.enc_kv("code", xnap.Raw(xnap.VT_UINT32, xnap.enc_varint(2)))
+    + xnap.enc_kv("reason", "overloaded-test")).hex()
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    "discon-log: DISCON from the agent: expected a graceful disconnect "
+    "with its code and reason in error.log (SPEC 4.4), actual the conn "
+    "is closed as on a hard error and nothing is logged"))
+def test_discon_code_and_reason_logged(stack):
+    """An agent sends DISCON (code 2 overloaded, a reason): the engine
+    logs the disconnect with the agent's code and reason."""
+    r = {"default": {"action": "allow"}, "rules": [
+        {"match": {"uri_contains": "/discon"},
+         "behavior": {"raw_hex": _DISCON}}]}
+    s = stack(agents_rules=[r], timeout="2s", loglevel="info").start()
+    a = s.agents[0]
+    s.request("/discon")
+    # the engine has handled the DISCON once it connected again
+    stacklib.poll(a.fresh_stats, lambda st: st["conns"] >= 2, 3.0)
+    log = [ln for ln in s.error_log().splitlines() if "xngin" in ln]
+    assert any("overloaded-test" in ln for ln in log), log
