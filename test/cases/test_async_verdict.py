@@ -74,8 +74,8 @@ VLOG_LOC = ("access_log logs/access.log xnginlog;\n"
 
 
 def _vlog(s):
-    with open(os.path.join(s.root, "logs", "vars.log")) as f:
-        return f.read()
+    """vars.log once it has a line"""
+    return s.wait_log(str.strip, name="vars.log")
 
 
 TLOG_MAIN = ("log_format xngintlog 'rtt=$xngin_agent_rtt_us "
@@ -85,8 +85,7 @@ TLOG_LOC = "access_log logs/time.log xngintlog;"
 
 def _tlog(s):
     """(rtt, agent) in µs from the single line of the timing log"""
-    with open(os.path.join(s.root, "logs", "time.log")) as f:
-        line = f.read().strip()
+    line = s.wait_log(str.strip, name="time.log").strip()
     kv = dict(w.split("=", 1) for w in line.split())
     return int(kv["rtt"]), int(kv["agent"])
 
@@ -107,8 +106,7 @@ def test_async_verdict_logged_and_slot_freed(stack):
         st, head = _finish_post(sock)
     assert st == 200
     assert "x-async-res" not in head.lower()
-    time.sleep(0.2)
-    log = s.access_log()
+    log = s.wait_log("act=deny")
     assert "act=deny" in log and "score=77" in log, log
     vlog = _vlog(s)
     assert "reason=would-block" in vlog and "tag=seen" in vlog, vlog
@@ -152,8 +150,7 @@ def test_async_verdict_never_sent_frees_slot_at_timeout(stack):
     finally:
         st, _ = _finish_post(sock)
     assert st == 200
-    time.sleep(0.2)
-    assert "err=timeout" in s.access_log()
+    assert "err=timeout" in s.wait_log("err=timeout")
 
 
 def test_async_verdict_before_blocking_step_still_ignored(stack):
@@ -396,7 +393,6 @@ def test_async_verdict_does_not_overwrite_response_verdict(stack, req_ms,
     assert s.agents[1].stats().get("res_notifies", 0) >= 1
     assert s.agents[1].stats().get("verdicts", 0) >= 1
     assert _wait(lambda: s.agents[0].stats().get("verdicts", 0) >= 1)
-    time.sleep(0.2)
     vlog = _vlog(s)
     assert "act=allow score=1 reason=resp-ok" in vlog, vlog
     assert "tag=req" in vlog, vlog

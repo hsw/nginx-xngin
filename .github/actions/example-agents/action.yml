@@ -1,0 +1,44 @@
+# The example agents the suites run (Rust leak_watch and mini_waf, Go
+# ja4-fp), built before the tests: their fixtures then find them up to
+# date (ja4-fp at XNGIN_JA4_BIN), and a build failure fails this step
+# instead of a test or a skip. A cold release build of the Rust agents with their dependencies
+# takes about a minute, so the cargo registry and target dir are
+# cached, keyed on the toolchain and the dependency set. Agent sources
+# are not in the key: cargo judges the agents' own crate by mtime, and
+# a cache saved by an overlapping run can be newer than this checkout,
+# so the build step touches the sources first and cargo recompiles that
+# crate on every run (a few seconds).
+# Go's build and module caches come from setup-go (keyed on go.sum).
+name: example agents
+description: Build the example agents, with the Rust build cached
+inputs:
+  rust-cachekey:
+    description: the cachekey output of dtolnay/rust-toolchain
+    required: true
+runs:
+  using: composite
+  steps:
+    - id: rust-cache
+      uses: actions/cache/restore@v6
+      with:
+        path: |
+          ~/.cargo/registry
+          agents/rust/target
+        key: rust-agents-${{ runner.os }}-${{ runner.arch }}-${{ inputs.rust-cachekey }}-${{ hashFiles('agents/rust/Cargo.lock', 'agents/rust/Cargo.toml') }}
+    - name: build the example agents
+      shell: bash
+      run: |
+        find agents/rust -path agents/rust/target -prune -o -type f \
+          -exec touch {} +
+        (cd agents/rust && cargo build --release --example leak_watch --example mini_waf)
+        (cd agents/go && go build -o "$RUNNER_TEMP/ja4-fp" ./cmd/ja4-fp)
+        # the ja4 tests run this binary instead of building their own
+        echo "XNGIN_JA4_BIN=$RUNNER_TEMP/ja4-fp" >> "$GITHUB_ENV"
+    # only after a good build
+    - if: steps.rust-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v6
+      with:
+        path: |
+          ~/.cargo/registry
+          agents/rust/target
+        key: ${{ steps.rust-cache.outputs.cache-primary-key }}
