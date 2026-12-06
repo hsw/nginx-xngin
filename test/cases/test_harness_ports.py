@@ -5,9 +5,15 @@ import http.server
 import threading
 import time
 
+import pytest
+
 import stacklib
 
 
+# the bind(0) path a serial run takes; under xdist the worker's slice
+# cannot repeat a port (test/harness/test_free_port.py), and 3000 ports
+# would be more than half of a worker's slice
+@pytest.mark.serial
 def test_free_port_never_repeats():
     seen = set()
     for _ in range(3000):

@@ -251,10 +251,9 @@ def test_error_page_hop_complete_body_not_truncated(stack, tmp_path):
     """Control: the body read completed and the request hops later (the
     upstream is down -> 502).  The hop target's agent gets the whole
     body, not flagged truncated."""
-    closed = socket.socket()
-    closed.bind(("127.0.0.1", 0))
-    port = closed.getsockname()[1]
-    closed.close()
+    # nothing listens there: unlike a closed bind(0) port, free_port()
+    # keeps other xdist workers' listeners off it
+    port = stacklib.free_port()
     extra = (f"location /c/ {{ client_max_body_size 40; "
              f"error_page 502 /insp/hop.txt; "
              f"proxy_pass http://127.0.0.1:{port}; }}\n")

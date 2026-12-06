@@ -158,8 +158,122 @@ _sock_seq = itertools.count()
 # and its backend) on the same port make the probe hit the wrong server
 _ports_given = set()
 
+# Under pytest-xdist the workers' bind(0) picks are not coordinated: a
+# probe port one worker closed is free for another worker's next pick
+# until the first one's nginx binds it. So each worker hands out ports
+# from its own slice of [XNGIN_PORT_BASE, the kernel's lowest ephemeral
+# port): no worker picks another's ports, and no bind(0) or connect()
+# of anyone gets one either. A second parallel session on the same
+# host should set a different XNGIN_PORT_BASE (its slices then start
+# elsewhere; ports the other session holds are skipped as busy).
+PORT_BASE = 10000
+MIN_SLICE = 200          # fewer ports per worker fail at the first pick
+EPHEMERAL_RANGE_FILE = "/proc/sys/net/ipv4/ip_local_port_range"
+RESERVED_PORTS_FILE = "/proc/sys/net/ipv4/ip_local_reserved_ports"
+_worker_ports = None     # this xdist worker's PortSlice, made lazily
+
+
+def _read_proc(path):
+    with open(path) as f:
+        return f.read()
+
+
+def ephemeral_range(read=None):
+    """the kernel's (low, high) bind(0)/connect() port range"""
+    try:
+        lo, hi = (int(x) for x in (read or _read_proc)(
+            EPHEMERAL_RANGE_FILE).split())
+        return lo, hi
+    except (OSError, ValueError):
+        return 32768, 60999
+
+
+def reserved_ports(read=None):
+    """ports the admin reserved for services (ip_local_reserved_ports)"""
+    try:
+        text = (read or _read_proc)(RESERVED_PORTS_FILE)
+    except OSError:
+        return set()
+    ports = set()
+    for part in text.strip().split(","):
+        if part:
+            a, _, b = part.partition("-")
+            ports.update(range(int(a), int(b or a) + 1))
+    return ports
+
+
+def port_is_free(port):
+    """nothing holds port on any IPv4 address, for TCP or UDP. No
+    SO_REUSEADDR, so a port with TIME_WAIT conns counts as busy too."""
+    for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+        s = socket.socket(socket.AF_INET, kind)
+        try:
+            s.bind(("", port))
+        except OSError:
+            return False
+        finally:
+            s.close()
+    return True
+
+
+class PortSlice:
+    """ports [start, end) handed out in order, each at most once;
+    reserved (`skip`) and busy ones are passed over"""
+
+    def __init__(self, start, end, skip=(), is_free=None):
+        self.start, self.end = start, end
+        self.next = start
+        self.skip = frozenset(skip)
+        self.is_free = is_free
+
+    def __repr__(self):
+        return f"PortSlice[{self.start}, {self.end})"
+
+    def take(self):
+        is_free = self.is_free or port_is_free
+        while self.next < self.end:
+            p = self.next
+            self.next += 1
+            if p not in self.skip and is_free(p):
+                return p
+        raise RuntimeError(
+            f"free_port: no free port left in this worker's slice "
+            f"[{self.start}, {self.end}) ({self.end - self.start} ports); "
+            f"run fewer xdist workers or set a lower XNGIN_PORT_BASE")
+
+
+def worker_slice(env=None, read=None, is_free=None):
+    """the PortSlice of xdist worker gwN out of PYTEST_XDIST_WORKER_COUNT"""
+    env = os.environ if env is None else env
+    n = int(env["PYTEST_XDIST_WORKER"].lstrip("gw"))
+    count = int(env["PYTEST_XDIST_WORKER_COUNT"])
+    base = int(env.get("XNGIN_PORT_BASE", PORT_BASE))
+    low = ephemeral_range(read)[0]
+    if not 1024 <= base < low:
+        raise RuntimeError(f"free_port: XNGIN_PORT_BASE={base} must lie in "
+                           f"[1024, {low}), below the kernel's "
+                           f"ephemeral ports")
+    size = (low - base) // count
+    if size < MIN_SLICE:
+        raise RuntimeError(f"free_port: [{base}, {low}) over {count} xdist "
+                           f"workers leaves {size} ports each, fewer "
+                           f"than {MIN_SLICE}; run fewer workers or set "
+                           f"a lower XNGIN_PORT_BASE")
+    # a replacement for a crashed worker is gw<count> and up
+    start = base + (n % count) * size
+    return PortSlice(start, start + size, reserved_ports(read), is_free)
+
 
 def free_port():
+    """a port no other part of the run uses yet, for another process
+    to bind or for a test to leave closed"""
+    global _worker_ports
+    if "PYTEST_XDIST_WORKER" in os.environ:
+        if _worker_ports is None:
+            _worker_ports = worker_slice()
+        p = _worker_ports.take()
+        _ports_given.add(p)
+        return p
     while True:
         s = socket.socket()
         s.bind(("127.0.0.1", 0))
@@ -222,7 +336,7 @@ class Agent:
             # keep under AF_UNIX sun_path limit (~104 bytes on macOS):
             # pytest tmp_path is too deep, so sockets live in /tmp
             self.sock = (f"/tmp/xngin-{os.getpid()}-{idx}-"
-                         f"{free_port()}.sock")
+                         f"{next(_sock_seq)}.sock")
             self.listen = f"unix:{self.sock}"
             self.addr = f"unix:{self.sock}"
         self.rules_file = os.path.join(root, f"rules{idx}.json")

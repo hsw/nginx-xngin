@@ -9,6 +9,14 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
 from stacklib import Stack  # noqa: E402
 
 
+def pytest_configure(config):
+    config.addinivalue_line(
+        "markers",
+        "serial: needs the host to itself or tests the serial-only path; "
+        "a parallel run deselects it (-n 4 -m 'not serial') and runs it "
+        "in a serial step (-m serial)")
+
+
 @pytest.fixture
 def stack(tmp_path):
     stacks = []

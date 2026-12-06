@@ -3294,6 +3294,9 @@ def _pin_worker_idle(s):
     return cpu
 
 
+# serial: pinned to the highest allowed CPU, where other xdist
+# workers' load would starve the SCHED_IDLE worker
+@pytest.mark.serial
 @requires_h2
 def test_h2fp_tls_handshake_done_in_first_call(stack):
     """Every inspected TLS h2 connection (no 0-RTT) gets an h2
@@ -3339,6 +3342,9 @@ def test_h2fp_tls_handshake_done_in_first_call(stack):
     assert not miss, f"{len(miss)}/{n} conns without h2 fp: {miss[:5]}"
 
 
+# serial: pinned to the highest allowed CPU, where other xdist
+# workers' load would starve the SCHED_IDLE worker
+@pytest.mark.serial
 @requires_h2
 def test_h2fp_tls_fin_after_client_hello(stack):
     """A client that sends a ClientHello offering h2 and then shuts down
