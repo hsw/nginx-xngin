@@ -78,12 +78,16 @@ def test_allow_status_header_only_drains_under_limit_rate(
     assert eof and t < 8, t
 
 
-# Not strict: the bug needs the verdict to land before the first held
-# body byte, which only happens under load; remove the mark with the fix.
-@pytest.mark.xfail(strict=False, raises=AssertionError, reason=(
-    "early-allow-before-body-503: an early allow that lands before the "
-    "first held body byte reaches the agent is answered 503 err=error "
-    "under xngin_fail close (fix pending)"))
+def _early_allow_503(s):
+    """the access log shows the known early-allow race: an allow that
+    lands before the first held body byte reaches the agent is answered
+    with a fail-close 503 (act=allow err=error) under xngin_fail close"""
+    def race(log):
+        return any(ln.startswith("503 act=allow ") and " err=error " in ln
+                   for ln in log.splitlines())
+    return race(s.wait_log(race))
+
+
 @pytest.mark.parametrize("status", [204, 304])
 def test_early_allow_status_header_only_drops_upstream_tail(
         stack, raw_backend, status):
@@ -104,5 +108,12 @@ def test_early_allow_status_header_only_drops_upstream_tail(
                                       "status": status}}])
     s = stack(agents_rules=[r], loc_blocks=blocks).start()
     wire, _, _ = raw_exchange(s.listen_port, PIPE, timeout=5.0)
+    # strict whatever the status: no upstream tail, no injected response
     assert b"zzzz" not in wire, wire[:300]
+    assert b"X-Injected" not in wire and b"PWNED" not in wire, wire[:300]
+    if wire.startswith(b"HTTP/1.1 503 ") and _early_allow_503(s):
+        # only under load (the verdict must beat the first body byte);
+        # remove with the module fix
+        pytest.xfail("known race: an early allow before the first held "
+                     "body byte is answered 503 err=error")
     _check(wire, status)
