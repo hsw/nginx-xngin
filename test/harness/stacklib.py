@@ -901,6 +901,10 @@ class Stack:
                     p.wait(timeout=3)   # reap: a zombie still passes _alive()
                 except Exception:
                     pass
+        # gcov writes nginx's counters when its processes exit: a
+        # coverage run waits, so the report never misses a late exit
+        if master is not None and os.environ.get("XNGIN_COVERAGE") == "1":
+            wait_gone([master], timeout=30)
         # agents leave their unix socket files behind; nginx removes the
         # ready socket itself when the master exits, so unlink it only
         # when no master is left to do that (failed or killed start)
