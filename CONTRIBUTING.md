@@ -38,8 +38,9 @@ python3 -m pytest test/cases -q -m serial
   more ports than a worker's slice holds.
 - Each worker hands out ports from its own slice of
   `XNGIN_PORT_RANGE` (`first-last`; default 10000 up to the kernel's
-  lowest ephemeral port from `/proc/sys/net/ipv4/ip_local_port_range`),
-  so workers never collide with each other or with the kernel's own
+  lowest ephemeral port from `/proc/sys/net/ipv4/ip_local_port_range`,
+  or Linux's default 32768 with a warning where that file cannot be
+  read), so workers never collide with each other or with the kernel's own
   port picks. A slice must hold at least 200 ports. Two parallel runs
   on one host need disjoint ranges, e.g. `XNGIN_PORT_RANGE=10000-21383`
   for one and `21384-32767` for the other.
@@ -47,6 +48,8 @@ python3 -m pytest test/cases -q -m serial
   worker xdist starts in place of a crashed one, and every worker when
   the kernel's ephemeral ports start too low to leave the default
   range 200 ports per worker (with a warning).
+- The ja4-fp agent tests run `XNGIN_JA4_BIN` when it is set (CI
+  builds it before the tests) and build it with `go` otherwise.
 - With a `--coverage` build set `XNGIN_COVERAGE=1`: each test then
   waits for nginx to exit, so gcov has written its counters.
 
