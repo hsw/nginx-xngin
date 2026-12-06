@@ -15,7 +15,10 @@ from resp_path_util import (raw_backend, rules,  # noqa: F401
 
 
 def _log_lines(s):
-    return s.access_log().splitlines()
+    """access-log lines without the readiness probe's 204: its line
+    can land after the test reads its baseline"""
+    return [ln for ln in s.access_log().splitlines()
+            if not ln.startswith("204 ")]
 
 
 def _read_until_eof(sock, timeout):

@@ -83,9 +83,11 @@ def _check(s, root):
     assert echo["body"] == "REPLACED"
     assert int(echo["headers"]["content-length"]) == len("REPLACED")
     # the first server really got the request and failed it: the body
-    # B received is the retried one
-    assert len(_lines(root, "a.log")) == 1
-    assert len(_lines(root, "b.log")) == 1
+    # B received is the retried one. A server writes its line after
+    # sending its response, so the client can be done before it
+    for name in ("a.log", "b.log"):
+        lines = stacklib.poll(lambda: _lines(root, name), bool, 5.0)
+        assert len(lines) == 1, (name, lines)
 
 
 def test_replaced_body_resent_on_retry(stack, tmp_path):

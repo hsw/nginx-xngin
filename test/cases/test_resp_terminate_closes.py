@@ -10,6 +10,7 @@ import time
 
 import pytest
 
+import stacklib
 from resp_path_util import (raw_backend, rules,  # noqa: F401
                             slow_handler, xloc)
 
@@ -34,7 +35,10 @@ def _read_until_eof(sock, timeout):
 
 
 def _log_lines(s):
-    return s.access_log().splitlines()
+    """access-log lines without the readiness probe's 204: its line
+    can land after the test reads its baseline"""
+    return [ln for ln in s.access_log().splitlines()
+            if not ln.startswith("204 ")]
 
 
 @pytest.mark.parametrize("status", [444, 408, 499, 403])
@@ -67,7 +71,9 @@ def test_status_only_terminate_closes_idle_client(stack, raw_backend,
     t0 = time.monotonic()
     buf, eof = _read_until_eof(c, 4.0)
     dt = time.monotonic() - t0
-    logged = len(_log_lines(s)) > n0
+    # a lingering close sends the FIN before the log phase
+    logged = stacklib.poll(lambda: len(_log_lines(s)), lambda n: n > n0,
+                           3.0 if eof else 0) > n0
     c.close()
     assert eof, f"conn still open after {dt:.1f}s (logged={logged})"
     assert logged

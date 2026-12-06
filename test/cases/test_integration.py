@@ -883,10 +883,12 @@ def test_cache_crc32_collision(stack):
     st, _, _ = s.request(f"/?k={k1}")
     assert st == 200
 
-    time.sleep(0.3)
     # both repeats were hits — a key hidden behind its crc32 sibling
-    # would have fallen through to the agent again
-    assert s.access_log().count("cache=hit") == 2
+    # would have fallen through to the agent again. Wait for the lines
+    # of all four requests (the probe's has act=-), then count
+    log = s.wait_log(lambda log: log.count(" act=allow ")
+                     + log.count(" act=deny ") >= 4)
+    assert log.count("cache=hit") == 2, log
 
 
 def test_stream_table_churn(stack):
@@ -1353,8 +1355,7 @@ def test_ja4_agent(stack, ja4_bin):
     assert re.match(r"^t[0-9a-z]{2}[di][0-9]{4}[0-9a-z]{2}"
                     r"_[0-9a-f]{12}_[0-9a-f]{12}$", ja4)
     assert hdrs.get("x-ja4-raw", "").startswith(ja4[:10])
-    time.sleep(0.3)
-    log = s.access_log()
+    log = s.wait_log(f"aja4={ja4}")
     assert f"aja4={ja4}" in log
     assert "jm=1" in log          # agent JA4 == engine JA4
     assert "ja4=" + ja4 in log    # $xngin_ja4 is the same value
@@ -1783,9 +1784,7 @@ def test_xngin_agent_var(stack):
     """$xngin_agent names the conn that served the decision."""
     s = stack(agents_rules=[ALLOW]).start()
     s.request("/")
-    time.sleep(0.3)
-    log = s.access_log()
-    assert "agent=unix:" in log
+    assert "agent=unix:" in s.wait_log("agent=unix:")
 
 
 def test_xngin_status_endpoint(stack):

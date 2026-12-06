@@ -17,6 +17,7 @@ import time
 
 import pytest
 
+import stacklib
 import xnap
 
 
@@ -73,9 +74,19 @@ VLOG_LOC = ("access_log logs/access.log xnginlog;\n"
             "            access_log logs/vars.log xnginvlog;")
 
 
-def _vlog(s):
-    with open(os.path.join(s.root, "logs", "vars.log")) as f:
+def _read(s, name):
+    with open(os.path.join(s.root, "logs", name)) as f:
         return f.read()
+
+
+def _wait_line(s, name):
+    """log file *name* once it has a line: nginx writes access logs
+    after sending the response"""
+    return stacklib.poll(lambda: _read(s, name), str.strip, 5.0)
+
+
+def _vlog(s):
+    return _wait_line(s, "vars.log")
 
 
 TLOG_MAIN = ("log_format xngintlog 'rtt=$xngin_agent_rtt_us "
@@ -85,8 +96,7 @@ TLOG_LOC = "access_log logs/time.log xngintlog;"
 
 def _tlog(s):
     """(rtt, agent) in µs from the single line of the timing log"""
-    with open(os.path.join(s.root, "logs", "time.log")) as f:
-        line = f.read().strip()
+    line = _wait_line(s, "time.log").strip()
     kv = dict(w.split("=", 1) for w in line.split())
     return int(kv["rtt"]), int(kv["agent"])
 
@@ -107,8 +117,7 @@ def test_async_verdict_logged_and_slot_freed(stack):
         st, head = _finish_post(sock)
     assert st == 200
     assert "x-async-res" not in head.lower()
-    time.sleep(0.2)
-    log = s.access_log()
+    log = s.wait_log("act=deny")
     assert "act=deny" in log and "score=77" in log, log
     vlog = _vlog(s)
     assert "reason=would-block" in vlog and "tag=seen" in vlog, vlog
@@ -395,7 +404,6 @@ def test_async_verdict_does_not_overwrite_response_verdict(stack, req_ms,
     assert s.agents[1].stats().get("res_notifies", 0) >= 1
     assert s.agents[1].stats().get("verdicts", 0) >= 1
     assert _wait(lambda: s.agents[0].stats().get("verdicts", 0) >= 1)
-    time.sleep(0.2)
     vlog = _vlog(s)
     assert "act=allow score=1 reason=resp-ok" in vlog, vlog
     assert "tag=req" in vlog, vlog

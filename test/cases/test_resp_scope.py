@@ -207,5 +207,8 @@ def test_request_pick_counts_streams_only(stack):
     s.request("/x")
     time.sleep(0.6)
     assert s.agents[1].stats()["notifies"] == a1 == 0
-    log = s.access_log().strip().splitlines()
+    # the lines of all three requests, not the readiness probe's 204
+    own = lambda t: [ln for ln in t.splitlines()  # noqa: E731
+                     if not ln.startswith("204 ")]
+    log = own(s.wait_log(lambda t: len(own(t)) >= 3))
     assert "err=timeout" in log[-1], log[-3:]
