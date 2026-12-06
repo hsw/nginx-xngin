@@ -99,9 +99,14 @@ structural uninspectability:
   redirect, is held (but see the next item)
 - the `error_page` page of a response an nginx filter finalized: the
   not-modified filter's `412` (failed `If-Unmodified-Since` or
-  `If-Match`), `image_filter` and `xslt` errors. The agent gets a
-  headers-only NOTIFY, the page goes out without waiting, and the
-  verdict is ignored, also under `xngin_fail close`
+  `If-Match`), `image_filter` and `xslt` errors. Once the NOTIFY is
+  sent, the agent has it headers-only, the page goes out without
+  waiting, and the verdict is ignored, also under `xngin_fail close`.
+  Before that the page is checked like any response: no ready agent in
+  the response group, a NOTIFY that cannot be sent, or a declared
+  length over the cap under `xngin_res_oversize fail` runs the fail
+  policy (`fail close` answers 503 instead of the page, `fail open`
+  sends it)
 - `text/event-stream` (SSE) and `application/grpc*` bodies
 - responses assembled by the `slice` module: subrequest bodies re-enter
   the chain below the response filter, so only slice 1 could ever be
@@ -311,7 +316,8 @@ To inspect every response body:
   `xngin_res_body_max` follows `xngin_res_oversize` (the default `pass`
   releases it uninspected); *Uninspectable response shapes* lists the
   other exceptions, among them filter-finalized error pages, which the
-  agent sees headers-only.
+  agent sees headers-only (with no agent ready they follow the fail
+  policy).
 - A proxied location under async: `proxy_buffering off` keeps a body
   streamed from the upstream in memory, and it is tapped up to the cap.
   It rules out response buffering (nginx reads the upstream at the
@@ -319,6 +325,13 @@ To inspect every response body:
   not from looking it up: with `proxy_cache` on a zone another location
   fills, a hit is sent from the cache file and not tapped. Leave
   `proxy_cache` off, or bypass the lookup with `proxy_cache_bypass`.
+  All of this holds only while buffering stays off: an upstream that
+  answers `X-Accel-Buffering: yes` turns it back on for that response,
+  which nginx then buffers like any other (a cacheable one is stored
+  and sent from the cache temp file, an uncached one can spill to a
+  temp file), and on a `sendfile` connection the tap ends at the first
+  file buf. Add
+  `proxy_ignore_headers X-Accel-Buffering` where the setting must hold.
 - `proxy_max_temp_file_size 0` stops the spill: nginx reads the
   upstream at the client's pace, and the tap sees the body up to the
   cap. It does not help a cacheable miss, which nginx writes to the

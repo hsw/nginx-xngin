@@ -9,13 +9,16 @@ the custom page. Fixed: 412 with the custom page. Pre-existing (also
 at 57114cc).
 """
 
-from resp_path_util import raw_exchange, rules, xloc
+import pytest
+
+import stacklib
+from resp_path_util import dead_sock, raw_exchange, rules, xloc
 from resp_tap_util import res_streams, wait_stats
 
 IUS = "Mon, 01 Jan 2001 00:00:00 GMT"
 
 
-def _run(stack, tmp_path, target_xngin, r=None):
+def _run(stack, tmp_path, target_xngin, r=None, extra="", groups=None):
     www = tmp_path / "www" / "p"
     www.mkdir(parents=True)
     (www / "f").write_bytes(b"ORIGIN\n")
@@ -26,9 +29,10 @@ def _run(stack, tmp_path, target_xngin, r=None):
     # source: plain static file (no xngin; etag off keeps it simple)
     blocks = (f"location /p/ {{ root {tmp_path}/www; etag off; "
               f"error_page 412 /e412; }}\n"
-              + (xloc("= /e412", target) if target_xngin
+              + (xloc("= /e412", target, extra) if target_xngin
                  else f"location = /e412 {{ {target} }}\n"))
-    s = stack(agents_rules=[r or rules()], loc_blocks=blocks).start()
+    s = stack(agents_rules=[r or rules()], loc_blocks=blocks,
+              extra_groups=groups).start()
     buf, _, _ = raw_exchange(
         s.listen_port,
         (f"GET /p/f HTTP/1.1\r\nHost: example.test\r\n"
@@ -55,3 +59,24 @@ def test_412_error_page_target_under_xngin_response(stack, tmp_path):
     r = rs[0]
     assert r["status"] == 412 and not r["has_body"], r
     assert r["frames"] == 0 and not r["last"] and not r["aborted"], r
+
+
+@pytest.mark.parametrize("fail", ["close", "open"])
+def test_412_error_page_target_response_group_down(stack, tmp_path, fail):
+    """the observe-only page needs the NOTIFY to go out: with the
+    response group unavailable the page follows the fail policy, a 503
+    under fail close and the page itself under fail open"""
+    dead = dead_sock(stacklib.free_port())
+    buf, s = _run(stack, tmp_path, target_xngin=True,
+                  extra=f"xngin_fail {fail}; xngin_response_group dead;",
+                  groups={"dead": [dead]})
+    if fail == "close":
+        assert buf.startswith(b"HTTP/1.1 503"), buf[:80]
+        assert b"CUSTOM-412" not in buf
+    else:
+        assert buf.startswith(b"HTTP/1.1 412"), buf[:80]
+        assert b"CUSTOM-412" in buf
+    # no NOTIFY reached the live group either
+    assert res_streams(s.agents[0]) == []
+    log = s.error_log()
+    assert "[alert]" not in log and "[emerg]" not in log, log[-2000:]
