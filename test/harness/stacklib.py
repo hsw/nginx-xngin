@@ -16,6 +16,7 @@ import tempfile
 import time
 import urllib.request
 import urllib.error
+import warnings
 
 HARNESS = os.path.dirname(os.path.abspath(__file__))
 NGINX_BIN = os.environ.get("XNGIN_NGINX_BIN",
@@ -166,10 +167,11 @@ _ports_given = set()
 # no bind(0) or connect() of anyone gets one either. Two parallel
 # sessions on one host give each a disjoint XNGIN_PORT_RANGE.
 PORT_BASE = 10000
-MIN_SLICE = 200          # fewer ports per worker fail at the first pick
+MIN_SLICE = 200          # fewer ports per worker: XNGIN_PORT_RANGE fails,
+                         # the default range falls back to bind(0)
 EPHEMERAL_RANGE_FILE = "/proc/sys/net/ipv4/ip_local_port_range"
-RESERVED_PORTS_FILE = "/proc/sys/net/ipv4/ip_local_reserved_ports"
-_worker_ports = None     # this xdist worker's PortSlice, made lazily
+_worker_ports = None     # this xdist worker's PortSlice, made lazily;
+                         # False: it has none and takes bind(0) ports
 
 
 def _read_proc(path):
@@ -187,20 +189,6 @@ def ephemeral_range(read=None):
         return 32768, 60999
 
 
-def reserved_ports(read=None):
-    """ports the admin reserved for services (ip_local_reserved_ports)"""
-    try:
-        text = (read or _read_proc)(RESERVED_PORTS_FILE)
-    except OSError:
-        return set()
-    ports = set()
-    for part in text.strip().split(","):
-        if part:
-            a, _, b = part.partition("-")
-            ports.update(range(int(a), int(b or a) + 1))
-    return ports
-
-
 def port_is_free(port):
     """nothing holds port on any IPv4 address, for TCP or UDP. No
     SO_REUSEADDR, so a port with TIME_WAIT conns counts as busy too."""
@@ -216,13 +204,12 @@ def port_is_free(port):
 
 
 class PortSlice:
-    """ports [start, end) handed out in order, each at most once;
-    reserved (`skip`) and busy ones are passed over"""
+    """ports [start, end) handed out in order, each at most once; busy
+    ones are passed over"""
 
-    def __init__(self, start, end, skip=(), is_free=None):
+    def __init__(self, start, end, is_free=None):
         self.start, self.end = start, end
         self.next = start
-        self.skip = frozenset(skip)
         self.is_free = is_free
 
     def __repr__(self):
@@ -233,7 +220,7 @@ class PortSlice:
         while self.next < self.end:
             p = self.next
             self.next += 1
-            if p not in self.skip and is_free(p):
+            if is_free(p):
                 return p
         raise RuntimeError(
             f"free_port: no free port left in this worker's slice "
@@ -259,21 +246,32 @@ def port_range(text, low):
 
 
 def worker_slice(env=None, read=None, is_free=None):
-    """the PortSlice of xdist worker gwN out of PYTEST_XDIST_WORKER_COUNT"""
+    """the PortSlice of xdist worker gwN out of PYTEST_XDIST_WORKER_COUNT,
+    or None where the worker takes bind(0) ports as a serial run does:
+    a replacement for a crashed worker (gw<count> and up: the slice of
+    the worker it replaces is unknown, and any other is in use), and a
+    kernel whose ephemeral ports leave the default range too small"""
     env = os.environ if env is None else env
     n = int(env["PYTEST_XDIST_WORKER"].lstrip("gw"))
     count = int(env["PYTEST_XDIST_WORKER_COUNT"])
+    if n >= count:
+        return None
     low = ephemeral_range(read)[0]
-    first, last = port_range(env.get("XNGIN_PORT_RANGE"), low)
+    text = env.get("XNGIN_PORT_RANGE")
+    first, last = port_range(text, low)
     size = (last + 1 - first) // count
     if size < MIN_SLICE:
-        raise RuntimeError(f"free_port: ports {first}-{last} over {count} "
-                           f"xdist workers leave {size} ports each, fewer "
-                           f"than {MIN_SLICE}; run fewer workers or widen "
-                           f"XNGIN_PORT_RANGE")
-    # a replacement for a crashed worker is gw<count> and up
-    start = first + (n % count) * size
-    return PortSlice(start, start + size, reserved_ports(read), is_free)
+        why = (f"ports {first}-{last} over {count} xdist workers leave "
+               f"{max(size, 0)} ports each, fewer than {MIN_SLICE}")
+        if text:
+            raise RuntimeError(f"free_port: {why}; run fewer workers or "
+                               f"widen XNGIN_PORT_RANGE")
+        warnings.warn(f"free_port: {why} (the kernel's ephemeral ports "
+                      f"start at {low}); taking bind(0) ports instead, "
+                      f"which another worker may pick too")
+        return None
+    start = first + n * size
+    return PortSlice(start, start + size, is_free)
 
 
 def free_port():
@@ -282,10 +280,11 @@ def free_port():
     global _worker_ports
     if "PYTEST_XDIST_WORKER" in os.environ:
         if _worker_ports is None:
-            _worker_ports = worker_slice()
-        p = _worker_ports.take()
-        _ports_given.add(p)
-        return p
+            _worker_ports = worker_slice() or False    # False: bind(0)
+        if _worker_ports:
+            p = _worker_ports.take()
+            _ports_given.add(p)
+            return p
     while True:
         s = socket.socket()
         s.bind(("127.0.0.1", 0))
@@ -313,6 +312,10 @@ def poll(fetch, pred, timeout, interval=POLL_INTERVAL):
         if now >= deadline:
             return v
         time.sleep(min(interval, deadline - now))
+
+
+# how long Stack.stop() waits for nginx to exit under XNGIN_COVERAGE=1
+COVERAGE_EXIT_WAIT = 30
 
 
 def _alive(pid):
@@ -364,6 +367,13 @@ class Agent:
         self.wait_ready()
 
     def spawn(self, root):
+        # a restart: the last run's stats file would pass wait_ready()
+        # at once, and its seq would hold fresh_stats() off
+        for path in (self.stats_file, self.stats_file + ".tmp"):
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
         log = open(os.path.join(root, f"agent{self.idx}.log"), "w")
         if self.cmd:
             argv = [a.format(listen=self.listen) for a in self.cmd]
@@ -418,11 +428,16 @@ class Agent:
         everything the stub had handled by then (e.g. the NOTIFY of a
         request whose response the caller already has). Waits for two
         more writes: the next one may have been taken before the call.
-        Raises when the stub writes none within `timeout`."""
+        A stub restarted meanwhile counts from 1 again: its second write
+        is fresh. Raises when the stub writes none within `timeout`."""
         seq0 = self.stats().get("seq", 0)
-        st = poll(self.stats, lambda s: s.get("seq", 0) >= seq0 + 2,
-                  timeout)
-        assert st.get("seq", 0) >= seq0 + 2, \
+
+        def fresh(st):
+            seq = st.get("seq", 0)
+            return seq >= seq0 + 2 or 2 <= seq < seq0
+
+        st = poll(self.stats, fresh, timeout)
+        assert fresh(st), \
             f"agent{self.idx}: no fresh stats within {timeout} s"
         return st
 
@@ -497,6 +512,7 @@ class Stack:
         self.root = root
         self.ssl = ssl
         self.http_ready = http_ready
+        self.keepalive = keepalive      # agent conns per worker and agent
         # agent_ready=False: the stack's agents never finish HELLO on
         # purpose (TLS or version mismatch), so start() must not wait
         # for their conns
@@ -913,8 +929,15 @@ class Stack:
                     pass
         # gcov writes nginx's counters when its processes exit: a
         # coverage run waits, so the report never misses a late exit
-        if master is not None and os.environ.get("XNGIN_COVERAGE") == "1":
-            wait_gone([master], timeout=30)
+        if (master is not None and os.environ.get("XNGIN_COVERAGE") == "1"
+                and not wait_gone([master], timeout=COVERAGE_EXIT_WAIT)):
+            warnings.warn(f"nginx master {master} still runs "
+                          f"{COVERAGE_EXIT_WAIT} s after SIGQUIT: killed, "
+                          f"its coverage counters are lost ({self.root})")
+            try:
+                os.kill(master, signal.SIGKILL)
+            except OSError:
+                pass
         # agents leave their unix socket files behind; nginx removes the
         # ready socket itself when the master exits, so unlink it only
         # when no master is left to do that (failed or killed start)

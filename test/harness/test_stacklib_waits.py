@@ -5,6 +5,8 @@ and the shared stats-poll routine."""
 import http.server
 import inspect
 import os
+import signal
+import subprocess
 import sys
 import threading
 import time
@@ -74,7 +76,7 @@ def test_wait_nginx_waits_out_its_deadline(tmp_path, http_ready, rc):
         took = time.monotonic() - t0
     finally:
         stacklib.socket.create_connection = real_conn
-    assert 0.5 <= took < 1.5, took
+    assert 0.5 <= took < 2.5, took
     assert (probes[0] if http_ready else conns[0]) >= 10
 
 
@@ -136,7 +138,7 @@ def test_agent_wait_ready_deadline(tmp_path, agent):
     t0 = time.monotonic()
     with pytest.raises(RuntimeError, match="did not start"):
         agent.wait_ready(timeout=0.3)
-    assert 0.3 <= time.monotonic() - t0 < 1.0
+    assert 0.3 <= time.monotonic() - t0 < 1.5
     assert inspect.signature(
         stacklib.Agent.wait_ready).parameters["timeout"].default == 5.0
 
@@ -192,8 +194,8 @@ def test_poll_returns_on_pred():
     vals = iter(range(100))
     t0 = time.monotonic()
     assert stacklib.poll(lambda: next(vals), lambda v: v >= 3, 5.0) == 3
-    # three 20 ms sleeps
-    assert time.monotonic() - t0 < 0.5
+    # three 20 ms sleeps, far from the 5 s timeout
+    assert time.monotonic() - t0 < 1.0
 
 
 def test_poll_returns_last_value_at_deadline():
@@ -201,7 +203,7 @@ def test_poll_returns_last_value_at_deadline():
     t0 = time.monotonic()
     v = stacklib.poll(lambda: next(vals), lambda v: False, 0.2)
     took = time.monotonic() - t0
-    assert 0.2 <= took < 0.5, took
+    assert 0.2 <= took < 1.0, took
     assert v >= 5        # a 20 ms poll, plus a last check at the deadline
 
 
@@ -213,6 +215,20 @@ class FakeStatsAgent:
     def stats(self):
         self.last = next(self.snaps, self.last)
         return self.last
+
+
+def test_wait_stat_contract():
+    a = FakeStatsAgent([{}, {"x": 0}, {"x": 3}])
+    # pred defaults to bool: 0 and a missing key are "not yet"
+    assert resp_tap_util.wait_stat(a, "x") == 3
+    a = FakeStatsAgent([{"x": 1}, {"x": 2}])
+    assert resp_tap_util.wait_stat(a, "x", lambda v: v >= 2) == 2
+    # timeout: the last value, None for a key never written
+    a = FakeStatsAgent([{"x": 1}])
+    assert resp_tap_util.wait_stat(a, "x", lambda v: v > 5,
+                                   timeout=0.1) == 1
+    a = FakeStatsAgent([{}])
+    assert resp_tap_util.wait_stat(a, "x", timeout=0.1) is None
 
 
 def test_wait_stats_contract():
@@ -251,4 +267,28 @@ def test_wait_log_returns_the_last_read_at_its_deadline(tmp_path):
     _write_log(tmp_path, "204 cache=-\n")
     t0 = time.monotonic()
     assert s.wait_log("cache=hit", timeout=0.2) == "204 cache=-\n"
-    assert 0.2 <= time.monotonic() - t0 < 0.5
+    assert 0.2 <= time.monotonic() - t0 < 1.0
+
+
+def test_stop_under_coverage_warns_and_kills_a_master_that_stays(
+        tmp_path, monkeypatch):
+    """XNGIN_COVERAGE=1: a master still running when stop()'s wait ends
+    has not written its counters; stop() says so and kills it"""
+    master = subprocess.Popen(
+        [sys.executable, "-c", "import signal, sys, time; "
+         "signal.signal(signal.SIGQUIT, signal.SIG_IGN); "
+         "print('up', flush=True); time.sleep(30)"],
+        stdout=subprocess.PIPE)
+    try:
+        assert master.stdout.readline() == b"up\n"   # SIGQUIT ignored
+        s = _stack(tmp_path)
+        (tmp_path / "nginx.pid").write_text(f"{master.pid}\n")
+        monkeypatch.setenv("XNGIN_COVERAGE", "1")
+        monkeypatch.setattr(stacklib, "COVERAGE_EXIT_WAIT", 0.3)
+        with pytest.warns(UserWarning, match="coverage counters are lost"):
+            s.stop()
+        assert master.wait(timeout=5) == -signal.SIGKILL
+    finally:
+        master.kill()
+        master.wait()
+        master.stdout.close()

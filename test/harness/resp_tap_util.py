@@ -156,6 +156,12 @@ def wait_stats(agent, pred, timeout=5.0):
     return stacklib.poll(agent.stats, ok, timeout)
 
 
+def wait_stat(agent, key, pred=bool, timeout=2.0):
+    """poll stub stats until pred(stats.get(key)) is true; returns that
+    value, or the last one at `timeout` (None while the key is missing)"""
+    return stacklib.poll(lambda: agent.stats().get(key), pred, timeout)
+
+
 def res_streams(agent, uri_part=None):
     st = agent.stats()
     assert st, "stub stats unreadable"    # {} would pass absence checks

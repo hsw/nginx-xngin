@@ -24,11 +24,26 @@ def _settings():
             + h2.frame(h2.SETTINGS, 0x1, 0))
 
 
-@pytest.mark.parametrize("reply", ["headers", "headers-split", "goaway"])
+def _settings_like_a_headers_frame():
+    # a SETTINGS payload (MAX_CONCURRENT_STREAMS = 1, then setting
+    # 0x0104 = 1) holding 00 00 00 01 and, from its 4th byte on, a
+    # HEADERS frame header on stream 1: only a frame walk tells
+    return h2.frame(h2.SETTINGS, 0, 0,
+                    b"\x00\x03\x00\x00\x00\x01\x01\x04\x00\x00\x00\x01")
+
+
+@pytest.mark.parametrize("reply", ["headers", "headers-split", "goaway",
+                                   "rst", "settings-payload"])
 def test_handshake_returns_on_the_reply(reply):
     if reply == "goaway":
         # last stream 0, INTERNAL_ERROR
         tail = [h2.frame(h2.GOAWAY, 0, 0, bytes(7) + b"\x02")]
+    elif reply == "rst":
+        # REFUSED_STREAM on the request's stream
+        tail = [h2.frame(h2.RST, 0, 3, b"\x00\x00\x00\x07")]
+    elif reply == "settings-payload":
+        hdrs = h2.frame(h2.HEADERS, 0x4, 3, b"\x88")
+        tail = [_settings_like_a_headers_frame(), hdrs]
     else:
         hdrs = h2.frame(h2.HEADERS, 0x4, 3, b"\x88\x88")  # :status 200
         tail = ([hdrs] if reply == "headers" else [hdrs[:4], hdrs[4:]])
@@ -44,6 +59,47 @@ def test_handshake_returns_on_the_reply(reply):
         t.join()
         cli.close()
         srv.close()
-    assert b"\x00\x00\x00\x01" not in out    # no stream 1 anywhere
+    if reply != "settings-payload":
+        assert b"\x00\x00\x00\x01" not in out    # no stream 1 anywhere
     assert took < 2, took
     assert out.endswith(b"".join(tail))
+
+
+@pytest.mark.parametrize("data,answered", [
+    (b"", False),
+    (h2.frame(h2.SETTINGS, 0, 0, b"\x00\x03\x00\x00\x00\x80"), False),
+    # a whole frame is needed: the header alone, or a cut payload, is not
+    (h2.frame(h2.HEADERS, 0x4, 3, b"\x88")[:9], False),
+    (h2.frame(h2.HEADERS, 0x4, 3, b"\x88\x88")[:10], False),
+    (h2.frame(h2.HEADERS, 0x4, 3, b"\x88"), True),
+    (h2.frame(h2.RST, 0, 3, bytes(4)), True),
+    (h2.frame(h2.GOAWAY, 0, 0, bytes(8)), True),
+    # HEADERS-like bytes inside SETTINGS and DATA payloads
+    (_settings_like_a_headers_frame(), False),
+    (h2.frame(h2.DATA, 0, 3, b"\x00\x00\x01\x01\x04\x00\x00\x00\x01\x88"),
+     False),
+    (h2.frame(h2.DATA, 0, 3, b"\x00\x00\x00\x01")
+     + h2.frame(h2.HEADERS, 0x4, 3, b"\x88"), True),
+], ids=["empty", "settings", "header-only", "cut-payload", "headers", "rst",
+        "goaway", "settings-payload", "data-payload", "data-then-headers"])
+def test_answered_walks_whole_frames(data, answered):
+    assert h2._answered(data) is answered
+
+
+def test_handshake_returns_at_its_timeout_on_a_silent_server():
+    """a server that sends its SETTINGS and then nothing: the read ends
+    at the timeout with what came in"""
+    cli, srv = socket.socketpair()
+    t = threading.Thread(target=_serve, args=(srv, [_settings()]))
+    t.start()
+    try:
+        t0 = time.monotonic()
+        out = h2.h2_handshake(cli, [(h2.S_STREAMS, 128)], 0, [],
+                              timeout=0.3)
+        took = time.monotonic() - t0
+    finally:
+        t.join()
+        cli.close()
+        srv.close()
+    assert out == _settings()
+    assert 0.3 <= took < 2, took

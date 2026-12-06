@@ -49,8 +49,9 @@ def test_stack_start_skips_a_port_another_server_holds(stack):
         assert "could not bind" in s.error_log()
         assert s.request("/")[0] == 200
         # nginx retries a busy bind for ~2.5 s, then its launcher exits
-        # non-zero: start() must move on then, not wait out its probes
-        assert took < 6.0, f"start() took {took:.1f}s"
+        # non-zero: start() must move on then, not wait out its 10 s of
+        # probes
+        assert took < 9.0, f"start() took {took:.1f}s"
     finally:
         other.shutdown()
         other.server_close()

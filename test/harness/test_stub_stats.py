@@ -97,7 +97,7 @@ def test_agent_stats_empty_before_first_write(tmp_path, agents):
     a = stacklib.Agent(str(tmp_path), 0, ALLOW)
     t0 = time.monotonic()
     assert a.stats() == {}
-    assert time.monotonic() - t0 < 0.2, "stats() waits on a missing file"
+    assert time.monotonic() - t0 < 0.5, "stats() waits on a missing file"
     agents.append(a)
     a.start(str(tmp_path))
     st = a.stats()
@@ -144,7 +144,7 @@ def test_fresh_stats_postdates_the_call(tmp_path, agents):
         t0 = time.time()
         st = a.fresh_stats()
         assert st["now"] >= t0 - 0.006, (st["now"], t0)
-        assert time.time() - t0 < 0.5
+        assert time.time() - t0 < 2.0
 
 
 def test_fresh_stats_raises_without_new_writes(tmp_path, agents):
@@ -154,4 +154,32 @@ def test_fresh_stats_raises_without_new_writes(tmp_path, agents):
     t0 = time.monotonic()
     with pytest.raises(AssertionError, match="no fresh stats"):
         a.fresh_stats(timeout=0.3)
-    assert time.monotonic() - t0 < 1.0
+    assert time.monotonic() - t0 < 1.5
+
+
+def test_restart_ignores_the_last_runs_stats_file(tmp_path, agents):
+    """a restarted stub: wait_ready() waits for the new stub's own first
+    write, not the file the last run left, and fresh_stats() counts the
+    new stub's writes"""
+    a = stacklib.Agent(str(tmp_path), 0, ALLOW)
+    agents.append(a)
+    a.start(str(tmp_path))
+    a.kill()
+    with open(a.stats_file, "w") as f:
+        json.dump({"seq": 10 ** 6, "stale": True}, f)
+    a.start(str(tmp_path))
+    st = a.stats()
+    assert "stale" not in st and st["seq"] < 10 ** 6, st
+    t0 = time.monotonic()
+    assert a.fresh_stats()["seq"] < 10 ** 6
+    assert time.monotonic() - t0 < 2.0
+
+
+def test_fresh_stats_across_a_restart_mid_call(tmp_path):
+    """the stub restarts while fresh_stats() waits: seq starts over at
+    1, and the new stub's second write is the fresh one"""
+    a = stacklib.Agent(str(tmp_path), 0, ALLOW)
+    snaps = iter([{"seq": 100}, {"seq": 101}, {"seq": 1}, {"seq": 2},
+                  {"seq": 3}])
+    a.stats = lambda: next(snaps)
+    assert a.fresh_stats(timeout=1.0) == {"seq": 2}

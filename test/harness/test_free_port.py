@@ -1,7 +1,8 @@
 """free_port() under pytest-xdist: each worker hands out ports from its
 own slice of the range below the kernel's ephemeral ports, skipping
-ports busy on TCP or UDP and the kernel's reserved ones. Without xdist
-it keeps the old bind(0) path.
+ports busy on TCP or UDP. Without xdist, in a replacement worker, and
+where the kernel leaves the default range too small, it keeps the old
+bind(0) path.
 
 The slices are built from injected /proc contents and environments, so
 these tests never take ports from the slice of the xdist worker that
@@ -15,8 +16,7 @@ import pytest
 
 import stacklib
 
-PROC = {stacklib.EPHEMERAL_RANGE_FILE: "32768\t60999\n",
-        stacklib.RESERVED_PORTS_FILE: "\n"}
+PROC = {stacklib.EPHEMERAL_RANGE_FILE: "32768\t60999\n"}
 
 
 def _reader(files):
@@ -66,10 +66,11 @@ def test_slices_of_all_workers_do_not_overlap():
         assert end <= start, bounds
 
 
-def test_replacement_worker_reuses_a_slice_in_range():
-    # xdist names the replacement of a crashed worker gw<count>
-    sl = _slice("gw4", 4)
-    assert (sl.start, sl.end) == (10000, 15692)
+def test_replacement_worker_takes_no_live_workers_slice():
+    # xdist names the replacement of a crashed worker gw<count> and up;
+    # which slice it replaces is unknown, and the others are in use
+    assert _slice("gw4", 4) is None
+    assert _slice("gw9", 4) is None
 
 
 def test_3000_ports_fit_in_one_slice():
@@ -127,21 +128,6 @@ def test_real_probe_takes_a_free_port():
     held.close()
     assert stacklib.port_is_free(port)
     assert stacklib.PortSlice(port, port + 1).take() == port
-
-
-def test_reserved_ports_are_skipped():
-    files = dict(PROC)
-    files[stacklib.RESERVED_PORTS_FILE] = "10001,10003-10004,40000\n"
-    sl = _slice("gw0", 4, files)
-    assert _take(sl, 3) == [10000, 10002, 10005]
-
-
-def test_reserved_ports_parse():
-    assert stacklib.reserved_ports(_reader(PROC)) == set()
-    files = {stacklib.RESERVED_PORTS_FILE: "8080,9000-9002\n"}
-    assert stacklib.reserved_ports(_reader(files)) == {8080, 9000, 9001,
-                                                       9002}
-    assert stacklib.reserved_ports(_reader({})) == set()
 
 
 def test_slices_end_below_the_injected_ephemeral_range():
@@ -220,10 +206,23 @@ def test_port_range_end_follows_the_injected_ephemeral_range():
         _slice("gw0", 1, files, XNGIN_PORT_RANGE="15000-20000")
 
 
-def test_too_small_slices_fail_early_naming_the_size():
+def test_too_small_default_slices_fall_back_to_bind0():
     # 22768 ports over 200 workers: 113 each
-    with pytest.raises(RuntimeError, match="113 ports"):
-        _slice("gw0", 200)
+    with pytest.warns(UserWarning, match="113 ports each.*bind"):
+        assert _slice("gw0", 200) is None
+
+
+@pytest.mark.parametrize("low", ["1024", "10000", "10500"])
+def test_low_ephemeral_range_falls_back_to_bind0(low):
+    """a kernel whose ephemeral ports start at or near 10000 leaves the
+    default range empty or too small, and XNGIN_PORT_RANGE must stay
+    below them as well: the workers take bind(0) ports"""
+    files = {stacklib.EPHEMERAL_RANGE_FILE: f"{low} 60999\n"}
+    with pytest.warns(UserWarning, match="ports each.*bind"):
+        assert _slice("gw0", 4, files) is None
+
+
+def test_too_small_port_range_fails_early_naming_the_size():
     # 799 ports over 4 workers: 199 each, one short of the minimum
     assert _slice("gw0", 4, XNGIN_PORT_RANGE="20000-20799").end == 20200
     with pytest.raises(RuntimeError, match="199 ports"):
@@ -257,3 +256,15 @@ def test_under_xdist_free_port_uses_the_worker_slice(monkeypatch):
     assert stacklib._worker_ports is not None
     assert 15692 <= p < 21384
     assert stacklib.free_port() == p + 1
+
+
+def test_replacement_worker_free_port_takes_bind0_ports(monkeypatch):
+    monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw4")
+    monkeypatch.setenv("PYTEST_XDIST_WORKER_COUNT", "4")
+    monkeypatch.setattr(stacklib, "_worker_ports", None)
+    ports = [stacklib.free_port() for _ in range(20)]
+    assert len(set(ports)) == 20
+    assert stacklib._worker_ports is False
+    if os.path.exists(stacklib.EPHEMERAL_RANGE_FILE):
+        lo, hi = stacklib.ephemeral_range()
+        assert all(lo <= p <= hi for p in ports), ports

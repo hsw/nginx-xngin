@@ -15,7 +15,7 @@ import socket
 import threading
 import time
 
-import stacklib
+from resp_tap_util import wait_stat  # noqa: F401 (the tests' import)
 
 
 class Req:
@@ -254,11 +254,6 @@ def dead_sock(tag):
     one process apart"""
     tag = str(tag).rsplit(":", 1)[-1]
     return f"unix:/tmp/xngin-dead-{os.getpid()}-{tag}.sock"
-
-
-def wait_stat(agent, key, pred=bool, timeout=2.0):
-    return stacklib.poll(lambda: (agent.stats() or {}).get(key), pred,
-                         timeout)
 
 
 try:

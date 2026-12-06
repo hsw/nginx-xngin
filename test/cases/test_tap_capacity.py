@@ -315,7 +315,6 @@ def test_negotiated_max_streams_reset_on_reconnect(stack):
     with open(a.rules_file, "w") as f:
         f.write('{"default": {"action": "allow"}, "rules": [], '
                 '"max_streams": 100000}')
-    os.unlink(a.stats_file)
     a.start(s.root)
     st = wait_stats(a, lambda x: x["engine_hello"], 15)
     assert st["engine_hello"]["max-streams"] == 50, st["engine_hello"]
