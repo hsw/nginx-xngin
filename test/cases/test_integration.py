@@ -758,10 +758,19 @@ def test_h2_http_version_notify(stack):
         == "1.1"
 
 
+def _no_agent(msg):
+    """an example agent that cannot be built skips its tests; with
+    XNGIN_REQUIRE_CARGO=1 (the CI jobs, which build the agents before
+    the tests) it fails them instead"""
+    if os.environ.get("XNGIN_REQUIRE_CARGO") == "1":
+        pytest.fail(f"{msg} (XNGIN_REQUIRE_CARGO=1)")
+    pytest.skip(msg)
+
+
 @pytest.fixture(scope="module")
 def miniwaf_bin():
     """release-build the mini_waf example agent; skip when cargo or
-    the toolchain is missing."""
+    the toolchain is missing (see _no_agent)."""
     repo = os.path.abspath(os.path.join(os.path.dirname(__file__),
                                         "..", ".."))
     bindir = os.path.join(repo, "agents", "rust")
@@ -770,10 +779,10 @@ def miniwaf_bin():
             ["cargo", "build", "--release", "--example", "mini_waf"],
             cwd=bindir, capture_output=True, text=True, timeout=600)
     except OSError:
-        pytest.skip("cargo unavailable")
+        _no_agent("cargo unavailable")
     b = os.path.join(bindir, "target", "release", "examples", "mini_waf")
     if r.returncode != 0 or not os.path.exists(b):
-        pytest.skip("mini_waf build failed")
+        _no_agent(f"mini_waf build failed: {r.stderr[-3000:]}")
     return b
 
 
@@ -1337,7 +1346,7 @@ def ja4_bin(tmp_path_factory):
                          "..", "..", "agents", "go"),
         capture_output=True, text=True)
     if r.returncode != 0:
-        pytest.skip(f"ja4-fp build failed: {r.stderr}")
+        _no_agent(f"ja4-fp build failed: {r.stderr}")
     return str(out)
 
 
@@ -1355,10 +1364,14 @@ def test_ja4_agent(stack, ja4_bin):
     assert re.match(r"^t[0-9a-z]{2}[di][0-9]{4}[0-9a-z]{2}"
                     r"_[0-9a-f]{12}_[0-9a-f]{12}$", ja4)
     assert hdrs.get("x-ja4-raw", "").startswith(ja4[:10])
-    log = s.wait_log(f"aja4={ja4}")
-    assert f"aja4={ja4}" in log
-    assert "jm=1" in log          # agent JA4 == engine JA4
-    assert "ja4=" + ja4 in log    # $xngin_ja4 is the same value
+    log = s.wait_log(f" aja4={ja4} ")
+    line = next((ln for ln in log.splitlines() if f" aja4={ja4} " in ln),
+                None)
+    assert line, log
+    f = dict(kv.split("=", 1) for kv in line.split()[1:] if "=" in kv)
+    assert f["aja4"] == ja4, line
+    assert f["ja4"] == ja4, line   # $xngin_ja4 is the same value
+    assert f["jm"] == "1", line    # agent JA4 == engine JA4
 
     # oracle: capture ch-raw on a stub-backed stack (same python TLS
     # client → same JA4), recompute, must match the agent headers exactly

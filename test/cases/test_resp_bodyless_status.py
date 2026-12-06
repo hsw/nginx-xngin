@@ -79,13 +79,15 @@ def test_allow_status_header_only_drains_under_limit_rate(
 
 
 def _early_allow_503(s):
-    """the access log shows the known early-allow race: an allow that
-    lands before the first held body byte reaches the agent is answered
-    with a fail-close 503 (act=allow err=error) under xngin_fail close"""
+    """the known early-allow race: an allow that lands before the first
+    held body byte reaches the agent is answered with a fail-close 503
+    (act=allow err=error) under xngin_fail close. Its marks: that access
+    log line, and no BODY byte at the agent (the GETs send none)"""
     def race(log):
         return any(ln.startswith("503 act=allow ") and " err=error " in ln
                    for ln in log.splitlines())
-    return race(s.wait_log(race))
+    return (race(s.wait_log(race))
+            and s.agents[0].fresh_stats().get("body_bytes", 0) == 0)
 
 
 @pytest.mark.parametrize("status", [204, 304])

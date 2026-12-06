@@ -94,16 +94,23 @@ def headers_block(order, scheme="https", authority="127.0.0.1",
     return b"".join(out)
 
 
-def _answered(data):
-    """data holds a whole HEADERS, RST_STREAM or GOAWAY frame: the
-    server answered the request (or refused it)"""
+def _answered(data, sid=3):
+    """data holds a whole frame that answers (or refuses) request stream
+    sid: HEADERS or RST_STREAM on sid, or a GOAWAY whose last stream id
+    lies below sid (a higher one lets the request finish)"""
     off = 0
     while off + 9 <= len(data):
         ln = int.from_bytes(data[off:off + 3], "big")
         if off + 9 + ln > len(data):
             return False
-        if data[off + 3] in (HEADERS, RST, GOAWAY):
+        ftype = data[off + 3]
+        fsid = int.from_bytes(data[off + 5:off + 9], "big") & 0x7FFFFFFF
+        if ftype in (HEADERS, RST) and fsid == sid:
             return True
+        if ftype == GOAWAY and ln >= 8:
+            last = int.from_bytes(data[off + 9:off + 13], "big") & 0x7FFFFFFF
+            if last < sid:
+                return True
         off += 9 + ln
     return False
 
@@ -133,7 +140,7 @@ def h2_handshake(sock, settings, window_inc, priorities,
             if not chunk:
                 break
             out += chunk
-            if _answered(out):
+            if _answered(out, sid):
                 break
     except socket.timeout:
         pass

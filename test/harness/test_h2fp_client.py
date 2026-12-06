@@ -80,8 +80,17 @@ def test_handshake_returns_on_the_reply(reply):
      False),
     (h2.frame(h2.DATA, 0, 3, b"\x00\x00\x00\x01")
      + h2.frame(h2.HEADERS, 0x4, 3, b"\x88"), True),
+    # another stream's HEADERS or RST_STREAM answers nothing
+    (h2.frame(h2.HEADERS, 0x4, 1, b"\x88"), False),
+    (h2.frame(h2.RST, 0, 5, bytes(4)), False),
+    # a GOAWAY that still lets stream 3 finish, then its HEADERS
+    (h2.frame(h2.GOAWAY, 0, 0, b"\x00\x00\x00\x03" + bytes(4)), False),
+    (h2.frame(h2.GOAWAY, 0, 0, b"\x00\x00\x00\x03" + bytes(4))
+     + h2.frame(h2.HEADERS, 0x4, 3, b"\x88"), True),
 ], ids=["empty", "settings", "header-only", "cut-payload", "headers", "rst",
-        "goaway", "settings-payload", "data-payload", "data-then-headers"])
+        "goaway", "settings-payload", "data-payload", "data-then-headers",
+        "other-headers", "other-rst", "goaway-lets-it-finish",
+        "goaway-then-headers"])
 def test_answered_walks_whole_frames(data, answered):
     assert h2._answered(data) is answered
 

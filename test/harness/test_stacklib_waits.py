@@ -285,22 +285,35 @@ def test_request_lines_drop_the_readiness_probe():
 def test_stop_under_coverage_warns_and_kills_a_master_that_stays(
         tmp_path, monkeypatch):
     """XNGIN_COVERAGE=1: a master still running when stop()'s wait ends
-    has not written its counters; stop() says so and kills it"""
+    has not written its counters; stop() says so and kills it and its
+    worker (or the orphaned worker would write counters later), and
+    removes the ready socket the killed master leaves behind"""
+    # master and worker both ignore SIGQUIT (SIG_IGN is inherited)
     master = subprocess.Popen(
-        [sys.executable, "-c", "import signal, sys, time; "
+        [sys.executable, "-c", "import signal, subprocess, sys, time; "
          "signal.signal(signal.SIGQUIT, signal.SIG_IGN); "
-         "print('up', flush=True); time.sleep(30)"],
+         "w = subprocess.Popen([sys.executable, '-c', "
+         "'import time; time.sleep(30)']); "
+         "print(w.pid, flush=True); time.sleep(30)"],
         stdout=subprocess.PIPE)
+    worker = None
     try:
-        assert master.stdout.readline() == b"up\n"   # SIGQUIT ignored
+        worker = int(master.stdout.readline())
+        assert stacklib._alive(worker)
         s = _stack(tmp_path)
         (tmp_path / "nginx.pid").write_text(f"{master.pid}\n")
+        with open(s.ready_sock, "w"):
+            pass
         monkeypatch.setenv("XNGIN_COVERAGE", "1")
         monkeypatch.setattr(stacklib, "COVERAGE_EXIT_WAIT", 0.3)
         with pytest.warns(UserWarning, match="coverage counters are lost"):
             s.stop()
         assert master.wait(timeout=5) == -signal.SIGKILL
+        assert stacklib.wait_gone([worker], timeout=1.0), "worker lives"
+        assert not os.path.exists(s.ready_sock)
     finally:
+        if worker and stacklib._alive(worker):
+            os.kill(worker, signal.SIGKILL)
         master.kill()
         master.wait()
         master.stdout.close()

@@ -1,5 +1,6 @@
 """Stub agent stats file: atomic, frequent, with a write sequence."""
 
+import asyncio
 import json
 import os
 import sys
@@ -48,9 +49,11 @@ def agents():
             pass
 
 
-def _read_loop(path, secs):
-    """read the stats file in a tight loop; every read must parse"""
-    snaps = []
+def _read_loop(path, secs, check=None):
+    """read the stats file in a tight loop; every read must parse.
+    check(snapshot) runs on each one as it is read, so no snapshot (a
+    big one is MiBs) is kept; returns the seqs read"""
+    seqs = []
     deadline = time.monotonic() + secs
     while time.monotonic() < deadline:
         try:
@@ -59,18 +62,21 @@ def _read_loop(path, secs):
         except FileNotFoundError:
             continue
         try:
-            snaps.append(json.loads(text))
+            snap = json.loads(text)
         except ValueError:
             pytest.fail(f"partial stats file: {len(text)} bytes")
-    return snaps
+        del text
+        seqs.append(snap["seq"])
+        if check:
+            check(snap)
+    return seqs
 
 
 def test_stats_never_partial_and_seq_advances(tmp_path, agents):
     a = stacklib.Agent(str(tmp_path), 0, ALLOW)
     agents.append(a)
     a.start(str(tmp_path))
-    snaps = _read_loop(a.stats_file, 2.0)
-    seqs = [s["seq"] for s in snaps]
+    seqs = _read_loop(a.stats_file, 2.0)
     assert seqs == sorted(seqs), "seq went backwards"
     assert seqs[-1] - seqs[0] >= 20, (seqs[0], seqs[-1])
 
@@ -83,14 +89,58 @@ def test_big_stats_never_partial(tmp_path, agents):
              "--rules", a.rules_file, "--stats", a.stats_file]
     agents.append(a)
     a.start(str(tmp_path))
-    snaps = _read_loop(a.stats_file, 2.0)
-    bodies = [s["last_body"] for s in snaps if s.get("last_body")]
-    assert len(bodies) >= 5, len(bodies)
-    for b in bodies:
-        assert len(b) == 4 << 20 and b == b[0] * len(b)
-    seqs = [s["seq"] for s in snaps]
+    bodies = [0]
+
+    def whole_body(snap):
+        b = snap.get("last_body")
+        if b:
+            assert len(b) == 4 << 20 and b == b[0] * len(b)
+            bodies[0] += 1
+    seqs = _read_loop(a.stats_file, 2.0, whole_body)
+    assert bodies[0] >= 5, bodies[0]
     assert seqs == sorted(seqs), "seq went backwards"
     assert len(set(seqs)) >= 5, len(set(seqs))
+
+
+class _FlakyOs:
+    """os for stub_agent: replace() fails on every other call; the seqs
+    of the files it did publish are kept"""
+
+    def __init__(self):
+        self.calls = 0
+        self.published = []
+
+    def __getattr__(self, name):
+        return getattr(os, name)
+
+    def replace(self, src, dst):
+        self.calls += 1
+        if self.calls % 2 == 0:
+            raise OSError("injected write failure")
+        os.replace(src, dst)
+        with open(dst) as f:
+            self.published.append(json.load(f)["seq"])
+
+
+def test_failed_write_takes_no_seq(tmp_path, monkeypatch):
+    """a write that fails publishes nothing and takes no seq: a gap of
+    one in the published seqs would let fresh_stats() accept a snapshot
+    taken before its call after a single new write"""
+    import stub_agent
+    flaky = _FlakyOs()
+    monkeypatch.setattr(stub_agent, "os", flaky)
+    monkeypatch.setattr(stub_agent, "STATS_PERIOD", 0.005)
+
+    async def run():
+        try:
+            await asyncio.wait_for(
+                stub_agent.stats_writer(str(tmp_path / "stats.json")), 0.3)
+        except TimeoutError:
+            pass
+    asyncio.run(run())
+    assert flaky.calls >= 6, flaky.calls
+    pub = flaky.published
+    assert pub == list(range(1, len(pub) + 1)), pub
 
 
 def test_agent_stats_empty_before_first_write(tmp_path, agents):

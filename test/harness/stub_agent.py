@@ -776,7 +776,8 @@ class _StatsJSON:
 async def stats_writer(path):
     """Rewrite the stats file every STATS_PERIOD through <path>.tmp and
     os.replace(), so a reader never sees a partial file; "seq" counts
-    the writes. A slow write (multi-MiB bodies) stretches the period to
+    the published writes (a failed one takes no number, or the next
+    would skip one and pass fresh_stats() early). A slow write (multi-MiB bodies) stretches the period to
     4x its cost: the writer never holds the loop for more than ~20 %."""
     enc = _StatsJSON()
     tmp = path + ".tmp"
@@ -784,10 +785,10 @@ async def stats_writer(path):
     while True:
         t0 = time.monotonic()
         try:
-            seq += 1
             with open(tmp, "wb") as f:
-                enc.dump({"seq": seq, **stats.__dict__}, f)
+                enc.dump({"seq": seq + 1, **stats.__dict__}, f)
             os.replace(tmp, path)
+            seq += 1
         except Exception:
             pass
         await asyncio.sleep(max(STATS_PERIOD,

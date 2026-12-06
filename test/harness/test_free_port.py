@@ -143,11 +143,21 @@ def test_slices_end_below_the_injected_ephemeral_range():
 def test_slices_avoid_this_kernels_ephemeral_ports():
     """the real /proc values: every worker's slice lies below the range
     the kernel picks bind(0) and connect() ports from, and the kernel's
-    own picks stay out of all slices"""
+    own picks stay out of all slices. A kernel whose ephemeral ports
+    start too low for 4 slices gives none (bind(0) fallback)"""
     lo, hi = stacklib.ephemeral_range()
-    slices = [stacklib.worker_slice(_env(f"gw{n}", 4), is_free=_all_free)
-              for n in range(4)]
-    assert all(s.end <= lo for s in slices), (lo, slices)
+    if (lo - stacklib.PORT_BASE) // 4 < stacklib.MIN_SLICE:
+        with pytest.warns(UserWarning, match="taking bind\\(0\\) ports"):
+            slices = [stacklib.worker_slice(_env(f"gw{n}", 4),
+                                            is_free=_all_free)
+                      for n in range(4)]
+        assert slices == [None] * 4, (lo, slices)
+        slices = []
+    else:
+        slices = [stacklib.worker_slice(_env(f"gw{n}", 4),
+                                        is_free=_all_free)
+                  for n in range(4)]
+        assert all(s.end <= lo for s in slices), (lo, slices)
 
     def in_a_slice(p):
         return any(s.start <= p < s.end for s in slices)

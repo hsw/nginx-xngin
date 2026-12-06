@@ -335,6 +335,13 @@ def _alive(pid):
         return True
 
 
+def _children(pid):
+    """the pids of pid's child processes"""
+    out = subprocess.run(["pgrep", "-P", str(pid)],
+                         capture_output=True, text=True).stdout
+    return [int(p) for p in out.split()]
+
+
 def wait_gone(pids, timeout=5.0):
     """Wait until none of pids is alive; False on timeout."""
     deadline = time.monotonic() + timeout
@@ -882,9 +889,7 @@ class Stack:
             return int(f.read().strip())
 
     def worker_pids(self):
-        out = subprocess.run(["pgrep", "-P", str(self.master_pid())],
-                             capture_output=True, text=True).stdout
-        return {int(p) for p in out.split()}
+        return set(_children(self.master_pid()))
 
     def log(self, name):
         """the text of log file `name` under logs/"""
@@ -942,20 +947,28 @@ class Stack:
                     pass
         # gcov writes nginx's counters when its processes exit: a
         # coverage run waits, so the report never misses a late exit
+        killed = False
         if (master is not None and os.environ.get("XNGIN_COVERAGE") == "1"
                 and not wait_gone([master], timeout=COVERAGE_EXIT_WAIT)):
             warnings.warn(f"nginx master {master} still runs "
-                          f"{COVERAGE_EXIT_WAIT} s after SIGQUIT: killed, "
-                          f"its coverage counters are lost ({self.root})")
-            try:
-                os.kill(master, signal.SIGKILL)
-            except OSError:
-                pass
+                          f"{COVERAGE_EXIT_WAIT} s after SIGQUIT: killed "
+                          f"with its workers, their coverage counters are "
+                          f"lost ({self.root})")
+            # the workers too, before the master: an orphaned worker
+            # would write its counters after the report was made
+            pids = [master] + _children(master)
+            for pid in reversed(pids):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+            wait_gone(pids[1:], timeout=5.0)
+            killed = True
         # agents leave their unix socket files behind; nginx removes the
         # ready socket itself when the master exits, so unlink it only
         # when no master is left to do that (failed or killed start)
         socks = [a.sock for a in self.agents if not a.tcp]
-        if master is None or not _alive(master):
+        if master is None or killed or not _alive(master):
             socks.append(self.ready_sock)
         for path in socks:
             try:

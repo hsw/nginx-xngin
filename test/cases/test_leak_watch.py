@@ -693,7 +693,7 @@ def test_events_file_mode(tmp_path, sock_dir, leak_watch_bin):
         r = _run(sock_dir, leak_watch_bin, "--pm-file", str(pm),
                  "--events", str(ev),
                  "--listen", f"unix:{sock_dir}/no-such-dir/lw.sock",
-                 preexec_fn=lambda: os.umask(0o022))
+                 umask=0o022)
         assert r.returncode == 1, (ev, r.returncode, r.stderr)
     assert new.stat().st_mode & 0o777 == 0o640, oct(new.stat().st_mode)
     assert kept.stat().st_mode & 0o777 == 0o644, oct(kept.stat().st_mode)
