@@ -2188,6 +2188,142 @@ ngx_http_xngin_hdr_in_sync(ngx_http_request_t *r, ngx_str_t *name,
 }
 
 
+/* length of the host part of a Host value, port and trailing dot
+   stripped; 0 when nginx would reject it from a client.  The rules of
+   nginx's ngx_http_validate_host, kept here because that function is
+   static in freenginx and its signature differs between servers */
+static size_t
+ngx_http_xngin_host_len(u_char *h, size_t len)
+{
+    u_char      ch;
+    size_t      i, dot_pos, host_len;
+    ngx_int_t   port;
+
+    enum {
+        sw_host_start = 0,
+        sw_host,
+        sw_host_ip_literal,
+        sw_host_end,
+        sw_port,
+    } state;
+
+    dot_pos = len;
+    host_len = len;
+    port = 0;
+
+    state = sw_host_start;
+
+    for (i = 0; i < len; i++) {
+        ch = h[i];
+
+        switch (state) {
+
+        case sw_host_start:
+
+            if (ch == '[') {
+                state = sw_host_ip_literal;
+                break;
+            }
+
+            state = sw_host;
+
+            /* fall through */
+
+        case sw_host:
+
+            if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')
+                || (ch >= '0' && ch <= '9'))
+            {
+                break;
+            }
+
+            switch (ch) {
+            case ':':
+                host_len = i;
+                state = sw_port;
+                break;
+            case '.':
+                if (dot_pos == i - 1) {
+                    return 0;
+                }
+                dot_pos = i;
+                break;
+            case '-': case '_': case '~':              /* unreserved */
+            case '!': case '$': case '&': case '\'':   /* sub-delims */
+            case '(': case ')': case '*': case '+':
+            case ',': case ';': case '=':
+            case '%':                                  /* pct-encoded */
+                break;
+            default:
+                return 0;
+            }
+            break;
+
+        case sw_host_ip_literal:
+
+            if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')
+                || (ch >= '0' && ch <= '9'))
+            {
+                break;
+            }
+
+            switch (ch) {
+            case ':':
+                break;
+            case ']':
+                host_len = i + 1;
+                state = sw_host_end;
+                break;
+            case '.':
+                if (dot_pos == i - 1) {
+                    return 0;
+                }
+                dot_pos = i;
+                break;
+            case '-': case '_': case '~':              /* unreserved */
+            case '!': case '$': case '&': case '\'':   /* sub-delims */
+            case '(': case ')': case '*': case '+':
+            case ',': case ';': case '=':
+                break;
+            default:
+                return 0;
+            }
+            break;
+
+        case sw_host_end:
+
+            if (ch == ':') {
+                state = sw_port;
+                break;
+            }
+            return 0;
+
+        case sw_port:
+
+            if (ch >= '0' && ch <= '9') {
+                if (port >= 6553 && (port > 6553 || (ch - '0') > 5)) {
+                    return 0;
+                }
+
+                port = port * 10 + (ch - '0');
+                break;
+            }
+            return 0;
+        }
+    }
+
+    if (state == sw_host_ip_literal) {
+        return 0;
+    }
+
+    if (dot_pos == host_len - 1) {
+        host_len--;
+    }
+
+    return host_len;
+}
+
+
 /* derived headers_in scalars for name; new = the elt now in force
    (NULL once the header is gone) */
 static void
@@ -2198,19 +2334,28 @@ ngx_http_xngin_hdr_in_derive(ngx_http_request_t *r, ngx_str_t *name,
         && ngx_strncasecmp(name->data, (u_char *) "host", name->len)
            == 0)
     {
-        /* $host reads headers_in.server, not the header elt — keep the
-           normalized (port-stripped, lowercase) copy in step so a
-           rewritten Host propagates to proxy_pass upstream names */
+        /* $host reads headers_in.server, not the header elt — keep it
+           in step, derived as nginx derives it from a client Host, so
+           a rewritten Host propagates to proxy_pass upstream names.  A
+           value nginx would reject leaves no server name: $host falls
+           back to server_name, as with no Host at all */
         u_char *p;
         size_t  n = 0;
 
-        if (new == NULL || new->value.len == 0) {
+        if (new != NULL) {
+            n = ngx_http_xngin_host_len(new->value.data, new->value.len);
+            if (n == 0 && new->value.len) {
+                ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+                              "xngin: agent hdr-set Host \"%V\" is not a "
+                              "valid host, $host falls back to "
+                              "server_name", &new->value);
+            }
+        }
+
+        if (n == 0) {
             r->headers_in.server.len = 0;
             r->headers_in.server.data = NULL;
         } else {
-            while (n < new->value.len && new->value.data[n] != ':') {
-                n++;
-            }
             p = ngx_pnalloc(r->pool, n);
             if (p != NULL) {
                 r->headers_in.server.len = n;

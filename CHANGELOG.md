@@ -742,3 +742,11 @@
   that `xngin_header_include`/`xngin_header_exclude` keep out of the
   NOTIFY no longer size its send packet, so a large excluded header
   no longer counts against `send_queue` and sheds async steps
+- `$host` after an agent `hdr-set` of Host is now derived from the new
+  value as nginx derives it from a client's Host: the port is stripped
+  past an IPv6 literal's brackets (`[::1]:8080` gave `[`), a trailing
+  dot is dropped and the name is lowercased. A value nginx would answer
+  400 for (`a/b`, `a..b`, `[::1`, a port over 65535) is still the
+  request's Host header (`$http_host`), but `$host` falls back to
+  `server_name`, as for an empty Host, and a warning is logged; it was
+  cut at the first `:` and could carry `/` or `..`

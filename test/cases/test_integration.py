@@ -195,6 +195,81 @@ def test_header_set_dedicated_slots(stack):
     assert bh.get("x-echo-ua") == "rewritten-ua"
 
 
+# hdr_set Host: $host comes from the agent's value as nginx derives it
+# from a client Host (port stripped past an IPv6 literal's brackets,
+# trailing dot dropped, lowercased); $http_host stays the raw value
+HOST_VALID = {          # case: (agent Host, expected $host)
+    "ipv6-port": ("[::1]:8080", "[::1]"),
+    "ipv6": ("[::1]", "[::1]"),
+    "dot-port": ("Example.COM.:80", "example.com"),
+    "dot": ("example.com.", "example.com"),
+    "upper": ("WWW.Example.TEST", "www.example.test"),
+    "port": ("example.test:8080", "example.test"),
+    "lead-dot": (".Example.TEST", ".example.test"),
+}
+# values nginx answers 400 for as a client Host
+HOST_INVALID = {
+    "slash": "a/b",
+    "dotdot": "a..b",
+    "dot-only": ".",
+    "open-bracket": "[::1",
+    "after-bracket": "[::1]x",
+    "bad-port": "example.test:65536",
+    "empty": "",
+}
+HOST_FALLBACK = "fallback.test"   # the server_name $host falls back to
+
+
+def _host_stack(stack, cases):
+    rules = {"default": {"action": "allow"}, "rules": [
+        {"match": {"uri_contains": f"/a/{k}/"},
+         "verdict": {"action": "allow", "hdr_set": {"Host": v}}}
+        for k, v in cases.items()]}
+    return stack(agents_rules=[rules],
+                 srv_extra=f"server_name {HOST_FALLBACK};",
+                 loc_extra="proxy_set_header x-echo-host $host;"
+                           " proxy_set_header x-echo-http-host $http_host;",
+                 sub="hdr-set-host").start()
+
+
+def _echo_hosts(s, path, host=None):
+    """($host, $http_host) as the upstream got them; None when empty
+    (proxy_set_header omits an empty value)"""
+    st, _, body = s.request(path,
+                            headers={"Host": host} if host is not None
+                            else None)
+    assert st == 200, (path, st)
+    bh = json.loads(body)["headers"]
+    return bh.get("x-echo-host"), bh.get("x-echo-http-host")
+
+
+def test_hdr_set_host_derives_like_nginx(stack):
+    """$host after an agent hdr_set of Host is what nginx derives from
+    the same value sent as the client's Host header."""
+    s = _host_stack(stack, {k: v for k, (v, _) in HOST_VALID.items()})
+    client = {k: _echo_hosts(s, f"/c/{k}/", host=v)[0]
+              for k, (v, _) in HOST_VALID.items()}
+    want = {k: h for k, (_, h) in HOST_VALID.items()}
+    assert client == want, "setup: nginx's own $host differs"
+    got = {k: _echo_hosts(s, f"/a/{k}/") for k in HOST_VALID}
+    assert got == {k: (h, v) for k, (v, h) in HOST_VALID.items()}
+
+
+def test_hdr_set_host_invalid_falls_back(stack):
+    """An agent Host that nginx would reject from a client still goes
+    upstream as set, but gives no $host of its own: $host falls back to
+    server_name, as for an empty Host."""
+    s = _host_stack(stack, HOST_INVALID)
+    # freenginx takes any port number from a client; the module keeps
+    # nginx's bound everywhere
+    bad = [k for k, v in HOST_INVALID.items() if k != "bad-port"
+           and s.request(f"/c/{k}/", headers={"Host": v})[0] != 400]
+    assert not bad, f"setup: nginx accepts these client Hosts: {bad}"
+    got = {k: _echo_hosts(s, f"/a/{k}/") for k in HOST_INVALID}
+    assert got == {k: (HOST_FALLBACK, v or None)
+                   for k, v in HOST_INVALID.items()}
+
+
 def test_vars_exposed(stack):
     s = stack(agents_rules=[ALLOW]).start()
     s.request("/")
