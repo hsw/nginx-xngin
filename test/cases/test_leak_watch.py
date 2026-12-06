@@ -6,10 +6,13 @@ The agent only watches: every response reaches the client as is."""
 import gzip
 import json
 import os
+import pathlib
 import re
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -349,13 +352,23 @@ def test_default_max_decoded(stack, tmp_path, leak_watch_bin):
         be.close()
 
 
-def _run(tmp_path, binary, *args, **kw):
+@pytest.fixture
+def sock_dir():
+    """a short directory for the agent's unix socket: tmp_path under a
+    long --basetemp plus an xdist worker's popen-gwN dir comes close to
+    the 107-byte sun_path limit"""
+    d = tempfile.mkdtemp(prefix="xngin-lw-", dir="/tmp")
+    yield pathlib.Path(d)
+    shutil.rmtree(d, ignore_errors=True)
+
+
+def _run(sock_dir, binary, *args, **kw):
     return subprocess.run([binary, "--listen",
-                           f"unix:{tmp_path}/lw.sock", *args],
+                           f"unix:{sock_dir}/lw.sock", *args],
                           capture_output=True, text=True, timeout=10, **kw)
 
 
-def test_startup_errors(tmp_path, leak_watch_bin):
+def test_startup_errors(tmp_path, sock_dir, leak_watch_bin):
     pm = tmp_path / "pm.txt"
     pm.write_text(PM)
     re_ok = tmp_path / "re.txt"
@@ -385,29 +398,29 @@ def test_startup_errors(tmp_path, leak_watch_bin):
         (("--pm-file", str(pm), "--max-decoded", "abc"), ["--max-decoded"]),
         (("--pm-file", str(pm), "--no-such-flag", "1"), ["usage"]),
     ]:
-        r = _run(tmp_path, leak_watch_bin, *args)
+        r = _run(sock_dir, leak_watch_bin, *args)
         assert r.returncode == 2, (args, r.returncode, r.stderr)
         for n in names:
             assert n in r.stderr, (args, r.stderr)
     # an argument that is not UTF-8 is a usage error, not a panic
     for arg in [b"\xff", b"--events\xff"]:
-        r = _run(tmp_path, leak_watch_bin, "--pm-file", str(pm), arg)
+        r = _run(sock_dir, leak_watch_bin, "--pm-file", str(pm), arg)
         assert r.returncode == 2, (arg, r.returncode, r.stderr)
         assert "panicked" not in r.stderr and "UTF-8" in r.stderr, \
             (arg, r.stderr)
     # exactly 1 MiB passes the --re-window check (made before the one
     # of --max-decoded): only --max-decoded 0 is reported
-    r = _run(tmp_path, leak_watch_bin, "--re-file", str(re_ok),
+    r = _run(sock_dir, leak_watch_bin, "--re-file", str(re_ok),
              "--re-window", "1048576", "--max-decoded", "0")
     assert r.returncode == 2, r.stderr
     assert "--max-decoded" in r.stderr and "--re-window" not in r.stderr, \
         r.stderr
     # an I/O failure exits 1: an events file that cannot be opened, an
     # address it cannot listen on
-    nodir = tmp_path / "no-such-dir"
+    nodir = sock_dir / "no-such-dir"
     for args in [("--pm-file", str(pm), "--events", str(nodir / "ev.jsonl")),
                  ("--pm-file", str(pm), "--listen", f"unix:{nodir}/lw.sock")]:
-        r = _run(tmp_path, leak_watch_bin, *args)
+        r = _run(sock_dir, leak_watch_bin, *args)
         assert r.returncode == 1, (args, r.returncode, r.stderr)
         assert str(nodir) in r.stderr, (args, r.stderr)
     # stderr a pipe nobody reads: the message is lost, the exit status
@@ -418,7 +431,7 @@ def test_startup_errors(tmp_path, leak_watch_bin):
         for args, code in [(("--max-decoded", "0"), 2),
                            (("--events", str(nodir / "ev.jsonl")), 1)]:
             r = subprocess.run([leak_watch_bin, "--listen",
-                                f"unix:{tmp_path}/lw.sock",
+                                f"unix:{sock_dir}/lw.sock",
                                 "--pm-file", str(pm), *args],
                                stdout=subprocess.DEVNULL, stderr=wr,
                                timeout=10)
@@ -636,13 +649,13 @@ def test_sighup_reopens_events(stack, tmp_path, leak_watch_bin):
         be.close()
 
 
-def test_signals_during_startup(tmp_path, leak_watch_bin):
+def test_signals_during_startup(tmp_path, sock_dir, leak_watch_bin):
     """a SIGHUP while the lists load (a reload right after systemd
     started the agent) does not kill it, and a SIGTERM then stops it
     once it is up"""
     pm = tmp_path / "pm.fifo"
     os.mkfifo(pm)
-    sock = tmp_path / "lw.sock"
+    sock = sock_dir / "lw.sock"
     proc = subprocess.Popen(
         [leak_watch_bin, "--listen", f"unix:{sock}", "--pm-file", str(pm),
          "--events", str(tmp_path / "ev.jsonl"), "--stats-interval", "0"],
@@ -665,7 +678,7 @@ def test_signals_during_startup(tmp_path, leak_watch_bin):
             proc.wait()
 
 
-def test_events_file_mode(tmp_path, leak_watch_bin):
+def test_events_file_mode(tmp_path, sock_dir, leak_watch_bin):
     """an events file the agent creates is 0640 less the umask; an
     existing one keeps its mode (the agent opens it, then fails to
     listen). The agent runs with umask 022, which would leave 0644 if
@@ -677,9 +690,9 @@ def test_events_file_mode(tmp_path, leak_watch_bin):
     kept.write_text("")
     kept.chmod(0o644)
     for ev in (new, kept):
-        r = _run(tmp_path, leak_watch_bin, "--pm-file", str(pm),
+        r = _run(sock_dir, leak_watch_bin, "--pm-file", str(pm),
                  "--events", str(ev),
-                 "--listen", f"unix:{tmp_path}/no-such-dir/lw.sock",
+                 "--listen", f"unix:{sock_dir}/no-such-dir/lw.sock",
                  preexec_fn=lambda: os.umask(0o022))
         assert r.returncode == 1, (ev, r.returncode, r.stderr)
     assert new.stat().st_mode & 0o777 == 0o640, oct(new.stat().st_mode)
