@@ -17,7 +17,6 @@ import time
 
 import pytest
 
-import stacklib
 import xnap
 
 
@@ -74,19 +73,9 @@ VLOG_LOC = ("access_log logs/access.log xnginlog;\n"
             "            access_log logs/vars.log xnginvlog;")
 
 
-def _read(s, name):
-    with open(os.path.join(s.root, "logs", name)) as f:
-        return f.read()
-
-
-def _wait_line(s, name):
-    """log file *name* once it has a line: nginx writes access logs
-    after sending the response"""
-    return stacklib.poll(lambda: _read(s, name), str.strip, 5.0)
-
-
 def _vlog(s):
-    return _wait_line(s, "vars.log")
+    """vars.log once it has a line"""
+    return s.wait_log(str.strip, name="vars.log")
 
 
 TLOG_MAIN = ("log_format xngintlog 'rtt=$xngin_agent_rtt_us "
@@ -96,7 +85,7 @@ TLOG_LOC = "access_log logs/time.log xngintlog;"
 
 def _tlog(s):
     """(rtt, agent) in µs from the single line of the timing log"""
-    line = _wait_line(s, "time.log").strip()
+    line = s.wait_log(str.strip, name="time.log").strip()
     kv = dict(w.split("=", 1) for w in line.split())
     return int(kv["rtt"]), int(kv["agent"])
 

@@ -11,7 +11,6 @@ parent's header storage and must not rewrite the parent's headers.
 
 import json
 import socket
-import time
 
 import pytest
 

@@ -71,12 +71,7 @@ def _put(s, path, data):
         c.close()
 
 
-def _lines(root, name):
-    with open(os.path.join(root, "logs", name)) as f:
-        return f.read().splitlines()
-
-
-def _check(s, root):
+def _check(s):
     st, body = _put(s, "/retry/x", b"original")
     assert st == 200, (st, body, s.error_log()[-2000:])
     echo = json.loads(body)
@@ -86,7 +81,7 @@ def _check(s, root):
     # B received is the retried one. A server writes its line after
     # sending its response, so the client can be done before it
     for name in ("a.log", "b.log"):
-        lines = stacklib.poll(lambda: _lines(root, name), bool, 5.0)
+        lines = s.wait_log(bool, name=name).splitlines()
         assert len(lines) == 1, (name, lines)
 
 
@@ -97,7 +92,7 @@ def test_replaced_body_resent_on_retry(stack, tmp_path):
     root = str(tmp_path)
     s = stack(agents_rules=[RULES], server_blocks=_first_fails(root),
               loc_blocks=LOC.format(scheme="http")).start()
-    _check(s, root)
+    _check(s)
 
 
 def test_replaced_body_resent_on_tls_retry(stack, tmp_path):
@@ -114,4 +109,4 @@ def test_replaced_body_resent_on_tls_retry(stack, tmp_path):
     s = stack(agents_rules=[RULES],
               server_blocks=_first_fails(root, ssl_conf),
               loc_blocks=LOC.format(scheme="https")).start()
-    _check(s, root)
+    _check(s)

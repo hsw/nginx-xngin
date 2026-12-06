@@ -170,6 +170,7 @@ PORT_BASE = 10000
 MIN_SLICE = 200          # fewer ports per worker: XNGIN_PORT_RANGE fails,
                          # the default range falls back to bind(0)
 EPHEMERAL_RANGE_FILE = "/proc/sys/net/ipv4/ip_local_port_range"
+LINUX_EPHEMERAL_RANGE = (32768, 60999)   # the kernel's default for it
 _worker_ports = None     # this xdist worker's PortSlice, made lazily;
                          # False: it has none and takes bind(0) ports
 
@@ -186,7 +187,7 @@ def ephemeral_range(read=None):
             EPHEMERAL_RANGE_FILE).split())
         return lo, hi
     except (OSError, ValueError):
-        return 32768, 60999
+        return LINUX_EPHEMERAL_RANGE
 
 
 def port_is_free(port):
@@ -312,6 +313,12 @@ def poll(fetch, pred, timeout, interval=POLL_INTERVAL):
         if now >= deadline:
             return v
         time.sleep(min(interval, deadline - now))
+
+
+def request_lines(log):
+    """access-log text as lines, without the readiness probe's 204: its
+    line can land after a test reads its baseline"""
+    return [ln for ln in log.splitlines() if not ln.startswith("204 ")]
 
 
 # how long Stack.stop() waits for nginx to exit under XNGIN_COVERAGE=1
@@ -734,7 +741,7 @@ class Stack:
         self.wait_backend()
         self.wait_agents()
 
-    def _nginx_failed(self):
+    def _raise_if_nginx_failed(self):
         """the current launcher exited non-zero: nginx could not start
         (a daemonised launcher exits 0)"""
         rc = self._launcher.poll() if self._launcher else None
@@ -762,7 +769,7 @@ class Stack:
                     return
             except Exception:
                 pass
-            self._nginx_failed()
+            self._raise_if_nginx_failed()
             if time.monotonic() > deadline:
                 raise RuntimeError(
                     ("nginx did not come up" if self.http_ready
@@ -879,23 +886,29 @@ class Stack:
                              capture_output=True, text=True).stdout
         return {int(p) for p in out.split()}
 
-    def access_log(self):
-        with open(os.path.join(self.root, "logs", "access.log")) as f:
+    def log(self, name):
+        """the text of log file `name` under logs/"""
+        with open(os.path.join(self.root, "logs", name)) as f:
             return f.read()
 
-    def wait_log(self, pred, timeout=5.0):
-        """the access log once pred(log) holds (a str: once it contains
+    def access_log(self):
+        return self.log("access.log")
+
+    def wait_log(self, pred, timeout=5.0, name="access.log"):
+        """log file `name` once pred(log) holds (a str: once it contains
         that text), else the last read at `timeout`. nginx writes a
         request's line after sending the response, so the client can
         be done before the line is there"""
         if isinstance(pred, str):
             text = pred
-            pred = lambda log: text in log  # noqa: E731
-        return poll(self.access_log, pred, timeout)
+
+            def has_text(log):
+                return text in log
+            pred = has_text
+        return poll(lambda: self.log(name), pred, timeout)
 
     def error_log(self):
-        with open(os.path.join(self.root, "logs", "error.log")) as f:
-            return f.read()
+        return self.log("error.log")
 
     def nginx_t(self):
         """(returncode, stderr) of `nginx -t` on this stack's config"""

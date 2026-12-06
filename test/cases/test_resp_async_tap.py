@@ -15,7 +15,7 @@ import pytest
 from resp_path_util import http_resp, raw_backend, raw_exchange  # noqa
 from resp_tap_util import (FRAME, Backend, group_stat, raw_get,
                            res_streams, wait_stats)
-from stacklib import HAVE_EARLY_HINTS, HAVE_SLICE, free_port, poll
+from stacklib import HAVE_EARLY_HINTS, HAVE_SLICE, free_port
 
 ALLOW = {"default": {"action": "allow"}, "rules": []}
 
@@ -499,13 +499,10 @@ def _one(s, uri, timeout=5.0, n=1):
     return st, rs
 
 
-def _log_lines(s, name, n):
-    """lines of log file *name* once it has *n*: nginx writes a
-    request's access-log line after sending the response"""
-    def read():
-        with open(os.path.join(s.root, "logs", name)) as f:
-            return f.read().splitlines()
-    return poll(read, lambda lines: len(lines) >= n, 5.0)
+def _wait_lines(s, name, n):
+    """lines of log file *name* once it has *n*"""
+    return s.wait_log(lambda log: len(log.splitlines()) >= n,
+                      name=name).splitlines()
 
 
 def _slow_client(port, path):
@@ -1662,7 +1659,7 @@ def test_tap_early_mutating_verdict_changes_nothing(stack, verdict):
         assert not r["last"] and not r["aborted"], r
         assert st["verdicts"] == 1 and st["aborts"] == 0, st
         assert st["body_bytes"] < 64 * 1024, st["body_bytes"]
-        lines = dict(l.split(" ", 1) for l in _log_lines(s, "ev.log", 2))
+        lines = dict(l.split(" ", 1) for l in _wait_lines(s, "ev.log", 2))
         assert lines["/async/ev"] == lines["/off/ev"], lines
         g = group_stat(s)
         assert g["tap_sent"] == 1 and g["tap_trunc"] == 0, g
@@ -2293,7 +2290,7 @@ def test_tap_log_vars_same_as_off(stack):
             assert raw_get(s.listen_port, f"/{p}/a")[2] == HTML
         _one(s, "/a/a")
         _one(s, "/r/a")
-        lines = dict(l.split(" ", 1) for l in _log_lines(s, "xv.log", 3))
+        lines = dict(l.split(" ", 1) for l in _wait_lines(s, "xv.log", 3))
         assert lines["/a/a"] == lines["/o/a"], lines
         assert "score=- " in lines["/a/a"] and "cache=- " in lines["/a/a"]
         r = dict(kv.split("=", 1) for kv in lines["/r/a"].split())
@@ -2328,7 +2325,7 @@ def test_tap_vars_and_key_leave_log_as_off(stack):
             assert raw_get(s.listen_port, f"/{p}/a")[2] == HTML
         _, (r,) = _one(s, "/a/a")
         assert r["last"] and "vars" in r["keys"], r
-        lines = dict(l.split(" ", 1) for l in _log_lines(s, "lv.log", 2))
+        lines = dict(l.split(" ", 1) for l in _wait_lines(s, "lv.log", 2))
         assert lines["/o/a"] == "yes yes", lines
         assert lines["/a/a"] == lines["/o/a"], lines
     finally:
@@ -2360,7 +2357,7 @@ def test_tap_keeps_request_id(stack):
         lr = stats["last_response"]
         assert lr["uri"] == "/rid/a", lr
         assert dict(lr["kvs"]["vars"]).get("rid") == rid, (lr, rid)
-        assert _log_lines(s, "rid.log", 1) == [f"/rid/a {rid}"]
+        assert _wait_lines(s, "rid.log", 1) == [f"/rid/a {rid}"]
     finally:
         be.close()
 
@@ -2392,7 +2389,7 @@ def test_tap_var_map_leaves_location_captures(stack):
         stats, (r,) = _one(s, "/a/rx/part")
         assert r["last"], r
         assert dict(stats["last_response"]["kvs"]["vars"]).get("m") == "rx"
-        lines = _log_lines(s, "rx.log", 2)
+        lines = _wait_lines(s, "rx.log", 2)
         assert lines == ["/o/rx/part part", "/a/rx/part part"], lines
     finally:
         be.close()

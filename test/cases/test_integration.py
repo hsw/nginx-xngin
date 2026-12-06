@@ -1479,10 +1479,6 @@ def test_mtls_ip_server_name_mismatch(stack):
 # borrowed BODY payloads (zero-copy) + request cleanup                 #
 # ------------------------------------------------------------------ #
 
-def _poll_stats(fn, pred, timeout=5.0):
-    return stacklib.poll(fn, lambda v: v is not None and pred(v), timeout)
-
-
 def test_body_borrow_conn_close(stack):
     """A stalled agent leaves borrowed BODY pkts queued on the conn;
     the client then closes mid-flight.  Request cleanup must
@@ -1503,9 +1499,8 @@ def test_body_borrow_conn_close(stack):
                  + b"\r\n\r\n" + body)
     sock.close()   # close while the agent conn queue is backlogged
 
-    st = _poll_stats(s.agents[0].stats,
-                     lambda d: d.get("body_bytes", 0) >= len(body))
-    assert st is not None and st["body_bytes"] == len(body)
+    st = wait_stats(s.agents[0], lambda d: d["body_bytes"] >= len(body))
+    assert st.get("body_bytes") == len(body), st
     assert "exited on signal" not in s.error_log()
 
 
@@ -1525,11 +1520,10 @@ def test_resp_borrow_conn_close(stack):
     time.sleep(0.5)   # let the backend deliver + frames queue up
     sock.close()
 
-    st = _poll_stats(s.agents[0].stats,
-                     lambda d: d.get("body_bytes", 0) >= 512 * 1024,
-                     timeout=8)
+    st = wait_stats(s.agents[0], lambda d: d["body_bytes"] >= 512 * 1024,
+                    timeout=8)
     # other requests (e.g. fixture warmup) may contribute bytes too
-    assert st is not None and st["body_bytes"] >= 512 * 1024
+    assert st.get("body_bytes", 0) >= 512 * 1024, st
     assert "exited on signal" not in s.error_log()
 
 

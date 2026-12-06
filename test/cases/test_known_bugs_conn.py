@@ -14,13 +14,6 @@ from resp_path_util import (raw_backend, rules,  # noqa: F401
                             slow_handler, split_responses, xloc)
 
 
-def _log_lines(s):
-    """access-log lines without the readiness probe's 204: its line
-    can land after the test reads its baseline"""
-    return [ln for ln in s.access_log().splitlines()
-            if not ln.startswith("204 ")]
-
-
 def _read_until_eof(sock, timeout):
     """Read until EOF or *timeout*. Returns (bytes, eof)."""
     buf = bytearray()
@@ -58,7 +51,7 @@ def test_client_gone_before_terminal_verdict_finalizes(stack, path, client):
     verdict arrives: the request must still finalize, close the client
     conn and write its access-log line."""
     s = stack(agents_rules=[GONE_RULES], fail="close").start()
-    n0 = len(_log_lines(s))
+    n0 = len(stacklib.request_lines(s.access_log()))
     c = socket.create_connection(("127.0.0.1", s.listen_port), timeout=3)
     c.sendall(f"GET {path} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
     if client == "close":
@@ -69,9 +62,11 @@ def test_client_gone_before_terminal_verdict_finalizes(stack, path, client):
         c.close()
         assert eof, "server never closed the half-closed connection"
     deadline = time.monotonic() + 3.0
-    while len(_log_lines(s)) == n0 and time.monotonic() < deadline:
+    while (len(stacklib.request_lines(s.access_log())) == n0
+           and time.monotonic() < deadline):
         time.sleep(0.1)
-    assert len(_log_lines(s)) > n0, "no access-log line for the request"
+    assert len(stacklib.request_lines(s.access_log())) > n0, \
+        "no access-log line for the request"
 
 
 # -------------------------------------------------------- ffee870-ref

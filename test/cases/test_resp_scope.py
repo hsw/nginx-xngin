@@ -10,6 +10,7 @@ import time
 import pytest
 
 from resp_tap_util import Backend, raw_get, res_streams, wait_stats
+from stacklib import request_lines
 
 ALLOW = {"default": {"action": "allow"}, "rules": []}
 BODY = b"0123456789" * 10
@@ -208,7 +209,5 @@ def test_request_pick_counts_streams_only(stack):
     time.sleep(0.6)
     assert s.agents[1].stats()["notifies"] == a1 == 0
     # the lines of all three requests, not the readiness probe's 204
-    own = lambda t: [ln for ln in t.splitlines()  # noqa: E731
-                     if not ln.startswith("204 ")]
-    log = own(s.wait_log(lambda t: len(own(t)) >= 3))
+    log = request_lines(s.wait_log(lambda t: len(request_lines(t)) >= 3))
     assert "err=timeout" in log[-1], log[-3:]

@@ -34,13 +34,6 @@ def _read_until_eof(sock, timeout):
         buf.extend(d)
 
 
-def _log_lines(s):
-    """access-log lines without the readiness probe's 204: its line
-    can land after the test reads its baseline"""
-    return [ln for ln in s.access_log().splitlines()
-            if not ln.startswith("204 ")]
-
-
 @pytest.mark.parametrize("status", [444, 408, 499, 403])
 @pytest.mark.parametrize("upstream", ["live", "done"])
 def test_status_only_terminate_closes_idle_client(stack, raw_backend,
@@ -65,15 +58,16 @@ def test_status_only_terminate_closes_idle_client(stack, raw_backend,
     r = rules(res_rules=[{"match": {}, "behavior": beh,
                           "verdict": {"action": "deny", "status": status}}])
     s = stack(agents_rules=[r], loc_blocks=blocks).start()
-    n0 = len(_log_lines(s))
+    n0 = len(stacklib.request_lines(s.access_log()))
     c = socket.create_connection(("127.0.0.1", s.listen_port), timeout=3)
     c.sendall(b"GET /ed HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
     t0 = time.monotonic()
     buf, eof = _read_until_eof(c, 4.0)
     dt = time.monotonic() - t0
     # a lingering close sends the FIN before the log phase
-    logged = stacklib.poll(lambda: len(_log_lines(s)), lambda n: n > n0,
-                           3.0 if eof else 0) > n0
+    logged = stacklib.poll(
+        lambda: len(stacklib.request_lines(s.access_log())),
+        lambda n: n > n0, 3.0 if eof else 0) > n0
     c.close()
     assert eof, f"conn still open after {dt:.1f}s (logged={logged})"
     assert logged
@@ -97,7 +91,7 @@ def test_reset_client_page_write_fails_still_logged(stack, raw_backend,
                                                     "delay_ms": 400},
                           "verdict": {"action": "deny", "status": status}}])
     s = stack(agents_rules=[r], loc_blocks=blocks).start()
-    n0 = len(_log_lines(s))
+    n0 = len(stacklib.request_lines(s.access_log()))
     c = socket.create_connection(("127.0.0.1", s.listen_port), timeout=3)
     c.sendall(b"GET /ed HTTP/1.1\r\nHost: a\r\n\r\n")
     time.sleep(0.1)
@@ -105,9 +99,11 @@ def test_reset_client_page_write_fails_still_logged(stack, raw_backend,
                  struct.pack("ii", 1, 0))
     c.close()
     deadline = time.monotonic() + 2.0   # deny at 0.4 s, upstream ends ~3.5 s
-    while len(_log_lines(s)) == n0 and time.monotonic() < deadline:
+    while (len(stacklib.request_lines(s.access_log())) == n0
+           and time.monotonic() < deadline):
         time.sleep(0.05)
-    assert len(_log_lines(s)) > n0, "request not logged"
+    assert len(stacklib.request_lines(s.access_log())) > n0, \
+        "request not logged"
 
 
 @pytest.mark.parametrize("status", [444, 403])

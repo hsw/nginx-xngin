@@ -270,6 +270,18 @@ def test_wait_log_returns_the_last_read_at_its_deadline(tmp_path):
     assert 0.2 <= time.monotonic() - t0 < 1.0
 
 
+def test_wait_log_reads_the_named_file(tmp_path):
+    s = _stack(tmp_path)
+    _write_log(tmp_path, "200 x\n")
+    (tmp_path / "logs" / "vars.log").write_text("act=deny\n")
+    assert s.wait_log("act=", timeout=0.2, name="vars.log") == "act=deny\n"
+
+
+def test_request_lines_drop_the_readiness_probe():
+    assert stacklib.request_lines("204 act=-\n200 a\n403 b\n") \
+        == ["200 a", "403 b"]
+
+
 def test_stop_under_coverage_warns_and_kills_a_master_that_stays(
         tmp_path, monkeypatch):
     """XNGIN_COVERAGE=1: a master still running when stop()'s wait ends

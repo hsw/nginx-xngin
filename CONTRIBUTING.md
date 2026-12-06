@@ -59,8 +59,9 @@ python3 -m pytest test/cases -q -m serial
   - `wait_stats(agent, pred)` or `wait_stat(agent, key, pred)`
     (`test/harness/resp_tap_util.py`) for async events such as tap
     streams;
-  - `stack.wait_log(text)` for access log lines: nginx writes them
-    after the response, so the client can finish first;
+  - `stack.wait_log(text)` for access log lines (`name=` for another
+    file under `logs/`): nginx writes them after the response, so the
+    client can finish first;
   - `stacklib.poll(fetch, pred, timeout)` for anything else.
 - A fixed sleep is fine only where time is what the test checks
   (timers, pacing) or for an absence check with nothing later to

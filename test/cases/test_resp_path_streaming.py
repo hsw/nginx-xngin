@@ -18,7 +18,6 @@ from resp_path_util import (chunk, http_resp, raw_backend,  # noqa: F401
                             raw_exchange, repl_agent_cmd, rules,
                             slow_handler, split_responses, wait_stat,
                             xloc)
-from stacklib import poll
 
 SSE_HEAD = (b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
             b"Cache-Control: no-cache\r\nConnection: close\r\n\r\n")
@@ -533,10 +532,12 @@ def test_replacement_after_upstream_end_drains(stack, raw_backend,
         assert b"SECOND" not in buf and not buf.endswith(b"0\r\n\r\n"), \
             (t, buf[-300:])
         assert eof and t < 10, (t, buf[-120:])
-        assert poll(lambda: [ln for ln in s.access_log().splitlines()
-                             if ln.startswith("200 ")
-                             and f"err={err}" in ln], bool, timeout=5.0), \
-            s.access_log()
+
+        def logged(log):
+            return any(ln.startswith("200 ") and f"err={err}" in ln
+                       for ln in log.splitlines())
+        log = s.wait_log(logged)
+        assert logged(log), log
         return
     assert b"ORIGINAL-UPSTREAM-BODY" not in buf, buf[:300]
     resps, tail = split_responses(buf)
