@@ -66,12 +66,18 @@ def test_status_only_terminate_closes_idle_client(stack, raw_backend,
     buf, eof = _read_until_eof(c, 4.0)
     dt = time.monotonic() - t0
     # a lingering close sends the FIN before the log phase
-    logged = bool(stacklib.uri_lines(s.wait_log(
+    logged = stacklib.uri_lines(s.wait_log(
         lambda log: stacklib.uri_lines(log, "/ed"),
-        timeout=3.0 if eof else 0, name="uri.log"), "/ed"))
+        timeout=3.0 if eof else 0, name="uri.log"), "/ed")
     c.close()
     assert eof, f"conn still open after {dt:.1f}s (logged={logged})"
-    assert logged
+    # the verdict's status, not the upstream's 200 (a bypassed
+    # inspection would log and send that one, then close as asked)
+    assert logged == [f"/ed {status}"], logged
+    if status == 403:
+        assert buf.startswith(b"HTTP/1.1 403 "), buf[:80]
+    else:
+        assert buf == b"", buf[:80]     # terminated: nothing sent
 
 
 @pytest.mark.parametrize("status", [403])

@@ -15,6 +15,7 @@ import pytest
 from resp_path_util import http_resp, raw_backend, raw_exchange  # noqa
 from resp_tap_util import (FRAME, Backend, group_stat, raw_get,
                            res_streams, wait_stats)
+import stacklib
 from stacklib import HAVE_EARLY_HINTS, HAVE_SLICE, free_port
 
 ALLOW = {"default": {"action": "allow"}, "rules": []}
@@ -702,9 +703,10 @@ def test_tap_mime_filter(stack):
             assert raw_get(s.listen_port, u)[0] == 200
         # one agent conn: a tap of an earlier response would have come
         # in before the last one's stream
-        _one(s, "/t/json")
-        uris = [r["uri"] for r in res_streams(s.agents[0])]
-        assert sorted(uris) == ["/t/html", "/t/json"]
+        st, (js,) = _one(s, "/t/json")
+        assert js["last"] and not js["aborted"], js
+        uris = [r["uri"] for r in st["res_streams"]]
+        assert sorted(uris) == ["/t/html", "/t/json"], uris
     finally:
         be.close()
 
@@ -1478,11 +1480,11 @@ def test_tap_skips_own_deny_error_page(stack, target):
         assert raw_get(s.listen_port, "/err.html")[0] == 200
         # one agent conn: a tap of the denied request's error page
         # would have come in before the direct page's stream
-        _one(s, "/err.html")
-        st = s.agents[0].stats()
+        st, (ep,) = _one(s, "/err.html")
+        assert ep["last"] and not ep["aborted"], ep
         # the denied request's NOTIFY + the direct page's tap
         assert st["notifies"] == 2 and st["res_notifies"] == 1, st
-        assert [r["uri"] for r in res_streams(s.agents[0])] == ["/err.html"]
+        assert [r["uri"] for r in st["res_streams"]] == ["/err.html"]
     finally:
         be.close()
 
@@ -1824,21 +1826,25 @@ def test_tap_redirect_after_mirror_subrequest(stack):
             "error_page 404 =200 /page.html; "
             f"proxy_pass http://127.0.0.1:{be.port}; }}\n"
             "location = /m { internal; xngin_enable on; xngin_group waf; "
+            f"log_subrequest on; {stacklib.URI_LOG} "
             f"proxy_pass http://127.0.0.1:{be.port}/mirror; }}\n"
             "location = /page.html { xngin_response async; "
             "xngin_response_group waf; default_type text/html; "
-            "return 200 \"<html>page</html>\"; }\n")).start()
+            "return 200 \"<html>page</html>\"; }\n"),
+            main_extra=stacklib.URI_LOG_FORMAT).start()
         st, _, body, _ = raw_get(s.listen_port, "/t/p")
         assert st == 200 and body == b"<html>page</html>"
         stats, rs = _one(s, "/")         # NOTIFY uri: the original
         assert len(rs) == 1 and rs[0]["async"], rs
         assert rs[0]["len"] == len(b"<html>page</html>"), rs
         # the mirror's request NOTIFY (denied) and the tap; one agent
-        # conn: the mirror's NOTIFY came in before the tap's stream. Its
-        # verdict came back long before the page (head_delay 0.5 s), so
-        # an allowed mirror would have hit the backend by now
-        stats = s.agents[0].stats()
+        # conn: the mirror's NOTIFY came in before the tap's stream
         assert stats["notifies"] == 2 and stats["res_notifies"] == 1, stats
+        # the mirror is done, denied: it would have hit the backend
+        # before its log line
+        log = s.wait_log(lambda log: stacklib.uri_lines(log, "/m"),
+                         name="uri.log")
+        assert stacklib.uri_lines(log, "/m") == ["/m 403"], log
         assert not any(h[1] == "/mirror" for h in be.hits), be.hits
     finally:
         be.close()

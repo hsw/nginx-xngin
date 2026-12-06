@@ -227,7 +227,10 @@ def _pinned(s, path):
     return buf, eof, t
 
 
-NEXT = "location = /next { return 200 \"SECOND\\n\"; }\n"
+# /next logs to a file of its own: proof that nginx has logged the
+# pipelined request before it (see _logged_503)
+NEXT = ("location = /next { access_log logs/next.log combined; "
+        "return 200 \"SECOND\\n\"; }\n")
 
 
 def test_early_deny_releases_keepalive_conn(stack, raw_backend):
@@ -310,21 +313,28 @@ def _assert_503_framed(resp):
     assert body == FC_503_END, body
 
 
-def _logged_503(s, cause, last="503 "):
-    """the access log's fail-close 503 lines for `cause`, once the line
-    of the connection's last request (status `last`) is there (fails
-    after 5 s without it): the client can see the end of the connection before the log
-    phase, e.g. in a lingering close after a pipelined request. nginx
-    logs a request before it starts the next one on the connection, so
-    by then every 503 of it is in"""
+def _logged_503(s, cause, next_served=False):
+    """the access log's fail-close 503 lines for `cause`, once the
+    connection's last request is logged (fails after 5 s without it):
+    the pipelined /next's own line in next.log when it was served, else
+    the 503 itself. The client can see the end of the connection before
+    the log phase, e.g. in a lingering close after a pipelined request.
+    nginx logs a request before it starts the next one on the
+    connection, so by then every 503 of it is in"""
     err = cause.split("-")[0]
 
-    def has_last(log):
-        return any(ln.startswith(last) for ln in log.splitlines())
-    log = s.wait_log(has_last)
-    assert has_last(log), f"no {last!r} line within 5 s: {log}"
-    return [ln for ln in log.splitlines()
-            if ln.startswith("503 ") and f"err={err}" in ln]
+    def is_503(ln):
+        return ln.startswith("503 ") and f"err={err}" in ln
+    if next_served:
+        nxt = s.wait_log(lambda log: '"GET /next ' in log, name="next.log")
+        assert '"GET /next ' in nxt, f"/next not logged within 5 s: {nxt}"
+        log = s.access_log()
+    else:
+        log = s.wait_log(lambda log: any(
+            is_503(ln) for ln in log.splitlines()))
+    lines = [ln for ln in log.splitlines() if is_503(ln)]
+    assert lines, f"no 503 err={err} line within 5 s: {log}"
+    return lines
 
 
 @pytest.mark.parametrize("cause", ["oversize", "oversize-chunked", "down"])
@@ -386,7 +396,8 @@ def test_fail_close_503_keeps_conn(stack, raw_backend, cause, rate,
         assert hdrs.get("x-edit") == ["kept"], hdrs
     assert resps[1][2] == b"SECOND\n" and tail == b"", buf[-300:]
     assert eof and t < (6 if "limit_rate" in rate else 3), t
-    assert len(_logged_503(s, cause, last="200 ")) == 1, s.access_log()
+    assert len(_logged_503(s, cause, next_served=True)) == 1, \
+        s.access_log()
     if upstream == "gone":
         # the race this variant pins: upstream's end came first
         assert "upstream prematurely closed" in s.error_log()
@@ -455,8 +466,8 @@ def test_fail_close_503_after_mid_download_death_drains(stack, raw_backend,
         assert len(resps) == 1 and tail == b"", buf[-300:]
         assert "upstream prematurely closed" in s.error_log()
     assert eof and t < 10, (t, buf[-120:])
-    last = "200 " if dies == "agent" else "503 "    # /next served or not
-    assert len(_logged_503(s, "down", last)) == 1, s.access_log()
+    assert len(_logged_503(s, "down", next_served=dies == "agent")) == 1, \
+        s.access_log()
 
 
 def test_module_body_drains_under_limit_rate(stack, raw_backend):
@@ -551,7 +562,8 @@ def test_replacement_after_upstream_end_drains(stack, raw_backend,
     else:
         assert [r[0] for r in resps] == [503, 200], (t, buf[:300])
         _assert_503_framed(resps[0])
-        assert len(_logged_503(s, err, last="200 ")) == 1, s.access_log()
+        assert len(_logged_503(s, err, next_served=True)) == 1, \
+            s.access_log()
     assert resps[1][2] == b"SECOND\n" and tail == b"", buf[-300:]
     assert eof and t < 10, (t, buf[-120:])
 

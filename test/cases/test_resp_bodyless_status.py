@@ -173,5 +173,9 @@ def test_early_allow_after_first_body_chunk_drops_upstream_tail(
     assert b"zzzz" not in wire, wire[:300]
     _check(wire, status)
     st = s.agents[0].fresh_stats()
-    # the agent had the first chunk, not the whole body
+    # the agent had the first chunk, not the whole body: its verdict
+    # answered a BODY frame without LAST (a first chunk marked LAST
+    # would get the same verdict from the stub's end-of-body path)
     assert 0 < st["body_bytes"] < total, st["body_bytes"]
+    (f,) = [r for r in st["res_streams"] if r["uri"] == "/f"]
+    assert f["frames"] >= 1 and not f["last"] and not f["aborted"], f

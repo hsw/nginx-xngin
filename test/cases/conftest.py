@@ -18,13 +18,38 @@ def pytest_configure(config):
         "in a serial step (-m serial)")
 
 
+# masters an xdist worker reported still running at its session end
+# (the controller's view: the workers stop the stacks)
+_left_on_workers = []
+
+
+@pytest.hookimpl(optionalhook=True)
+def pytest_testnodedown(node, error):
+    _left_on_workers.extend(
+        getattr(node, "workeroutput", {}).get("xngin_nginx_left", []))
+
+
 def pytest_sessionfinish(session):
     # nginx writes sanitizer reports as it exits: the CI scan after
-    # pytest must not run while the last stacks still shut down
-    left = stacklib.wait_stopped_nginx()
+    # pytest must not run while the last stacks still shut down. One
+    # still running at the deadline is killed (with its workers) and
+    # fails the session: its reports may be cut short or come late
+    left, survivors = stacklib.wait_stopped_nginx()
     if left:
-        sys.stderr.write(f"nginx masters {left} still run "
-                         f"{stacklib.COVERAGE_EXIT_WAIT} s after stop()\n")
+        sys.stderr.write(
+            f"nginx masters {left} still ran {stacklib.COVERAGE_EXIT_WAIT}"
+            f" s after stop(): killed"
+            + (f", {survivors} survive SIGKILL" if survivors else "")
+            + "\n")
+        workeroutput = getattr(session.config, "workeroutput", None)
+        if workeroutput is not None:
+            # a worker's exit status never reaches the controller
+            workeroutput["xngin_nginx_left"] = left
+    if left or _left_on_workers:
+        if _left_on_workers:
+            sys.stderr.write(f"nginx masters {_left_on_workers} outlived "
+                             "stop() on xdist workers\n")
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
 
 
 @pytest.fixture

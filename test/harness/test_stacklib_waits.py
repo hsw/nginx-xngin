@@ -58,7 +58,9 @@ def test_wait_nginx_fails_fast_when_launcher_failed(tmp_path, http_ready):
 @pytest.mark.parametrize("http_ready", [True, False])
 def test_wait_nginx_waits_out_its_deadline(tmp_path, http_ready, rc):
     """a launcher still running, or one that daemonised (exit 0), is no
-    failure: probes go on, every 20 ms, until the monotonic deadline"""
+    failure: wait_nginx goes on until the monotonic deadline, probing
+    every 20 ms once the launcher has daemonised (not before: the port
+    may be another server's until nginx has bound it)"""
     s = _stack(tmp_path, http_ready=http_ready)
     s._launcher = FakeLauncher(rc)
     probes = _count_probes(s)
@@ -78,7 +80,11 @@ def test_wait_nginx_waits_out_its_deadline(tmp_path, http_ready, rc):
     finally:
         stacklib.socket.create_connection = real_conn
     assert 0.5 <= took < 2.5, took
-    assert (probes[0] if http_ready else conns[0]) >= 10
+    n = probes[0] if http_ready else conns[0]
+    if rc is None:
+        assert n == 0, n
+    else:
+        assert n >= 10, n
 
 
 class _Probe204(http.server.BaseHTTPRequestHandler):
@@ -108,6 +114,70 @@ def test_wait_nginx_needs_the_launcher_done(tmp_path, http_ready):
             s.wait_nginx(timeout=0.3)
         s._launcher = FakeLauncher(0)
         s.wait_nginx(timeout=0.3)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+class _Stall(http.server.BaseHTTPRequestHandler):
+    """takes a request and answers it only after `hold` s"""
+    hits = 0
+    hold = 10.0
+
+    def do_GET(self):
+        type(self).hits += 1
+        time.sleep(self.hold)
+        self.send_response(204)
+        self.end_headers()
+
+    def log_message(self, *a):
+        pass
+
+
+@pytest.mark.parametrize("http_ready", [True, False])
+def test_wait_nginx_never_probes_before_the_launcher_ends(tmp_path,
+                                                         http_ready):
+    """a server on the port that stalls its answer: while the launcher
+    runs it is not probed at all, so the launcher's failure is seen at
+    once"""
+    class H(_Stall):
+        hits = 0
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    srv.daemon_threads = True
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        s = _stack(tmp_path, http_ready=http_ready)
+        s.listen_port = srv.server_address[1]
+        launcher = FakeLauncher(None)
+        s._launcher = launcher
+        threading.Timer(0.3, setattr, (launcher, "returncode", 1)).start()
+        t0 = time.monotonic()
+        with pytest.raises(RuntimeError, match="nginx exited with 1"):
+            s.wait_nginx(timeout=10.0)
+        assert time.monotonic() - t0 < 5.0
+        assert H.hits == 0
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_wait_nginx_probe_keeps_the_deadline(tmp_path):
+    """a probe that gets no answer ends at the deadline, not at the
+    5 s request timeout"""
+    class H(_Stall):
+        hits = 0
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    srv.daemon_threads = True
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        s = _stack(tmp_path)
+        s.listen_port = srv.server_address[1]
+        s._launcher = FakeLauncher(0)
+        t0 = time.monotonic()
+        with pytest.raises(RuntimeError, match="did not come up"):
+            s.wait_nginx(timeout=0.5)
+        assert time.monotonic() - t0 < 2.5
+        assert H.hits >= 1
     finally:
         srv.shutdown()
         srv.server_close()
@@ -342,7 +412,8 @@ def test_request_lines_drop_the_readiness_probe():
 # of the test, so no zombie stays behind) leads a session and process
 # group of its own as nginx's does (setsid), and it and its worker
 # ignore SIGQUIT (SIG_IGN is inherited). The master replaces a worker
-# that dies, as nginx's does, and logs every worker pid to argv[1]
+# that dies, as nginx's does, and logs every worker pid to argv[1].
+# argv[2] "quits": the master exits on SIGQUIT, its worker stays
 _FAKE_MASTER = r"""
 import os, signal, subprocess, sys, time
 os.setsid()
@@ -356,6 +427,8 @@ def worker():
     return w
 
 w = worker()
+if sys.argv[2] == "quits":
+    signal.signal(signal.SIGQUIT, lambda *a: os._exit(0))
 print(os.getpid(), w.pid, flush=True)
 end = time.monotonic() + 30
 while time.monotonic() < end:
@@ -365,12 +438,12 @@ while time.monotonic() < end:
 """
 
 
-def _fake_nginx(tmp_path, monkeypatch):
+def _fake_nginx(tmp_path, monkeypatch, mode="stays"):
     wlog = tmp_path / "workers.log"
     launcher = subprocess.Popen(
         [sys.executable, "-c", "import subprocess, sys; "
          f"subprocess.Popen([sys.executable, '-c', {_FAKE_MASTER!r}, "
-         f"{str(wlog)!r}])"],
+         f"{str(wlog)!r}, {mode!r}])"],
         stdout=subprocess.PIPE)
     try:
         master, worker = (int(x) for x in launcher.stdout.readline().split())
@@ -381,6 +454,8 @@ def _fake_nginx(tmp_path, monkeypatch):
     assert os.getpgid(master) == master
     s = _stack(tmp_path)
     (tmp_path / "nginx.pid").write_text(f"{master}\n")
+    s._track_group()        # as _start_nginx does
+    assert s._pgid == master
     with open(s.ready_sock, "w"):
         pass
     monkeypatch.setenv("XNGIN_COVERAGE", "1")
@@ -416,9 +491,18 @@ def test_stop_under_coverage_warns_and_kills_a_master_that_stays(
     removes the ready socket the killed master leaves behind, and says
     so"""
     s, master, worker = _fake_nginx(tmp_path, monkeypatch)
+    real_kill = stacklib._kill_nginx
+
+    def kill_after_replacement(*a):
+        # the escalation comes once the replacement runs, however late
+        # the master forks it
+        stacklib.poll(lambda: _workers(tmp_path), lambda w: len(w) >= 2,
+                      10.0)
+        return real_kill(*a)
+    monkeypatch.setattr(stacklib, "_kill_nginx", kill_after_replacement)
     try:
-        # a worker that dies now is replaced at once, as the cleanup
-        # runs: the replacement must go too
+        # a worker that dies now is replaced as the cleanup runs: the
+        # replacement must go too
         _kill(worker)
         with pytest.warns(UserWarning, match="coverage counters are lost"):
             s.stop()
@@ -432,6 +516,30 @@ def test_stop_under_coverage_warns_and_kills_a_master_that_stays(
         assert not os.path.exists(s.ready_sock)
     finally:
         _kill_group(master)
+        _kill(*_workers(tmp_path))
+
+
+@pytest.mark.parametrize("dead_before_stop", [False, True])
+def test_stop_under_coverage_waits_for_a_worker_its_master_left(
+        tmp_path, monkeypatch, dead_before_stop):
+    """XNGIN_COVERAGE=1: a master that exits (on SIGQUIT, or before
+    stop() with its pid file left) while its worker still runs: stop()
+    waits for the worker too (its process group, recorded at the start)
+    and kills it at the deadline"""
+    s, master, worker = _fake_nginx(tmp_path, monkeypatch, mode="quits")
+    try:
+        if dead_before_stop:
+            _kill(master)
+            assert stacklib.wait_gone([master], 5.0)
+        with pytest.warns(UserWarning, match="coverage counters are lost"):
+            s.stop()
+        assert not stacklib._alive(master), "master lives"
+        assert not stacklib._alive(worker), "worker lives"
+        assert not [p for p in stacklib._group(master)
+                    if stacklib._alive(p)]
+        assert not os.path.exists(s.ready_sock)
+    finally:
+        _kill(worker, *_workers(tmp_path))
 
 
 def test_stop_under_coverage_cleans_up_before_a_warning_raises(
@@ -491,8 +599,8 @@ def test_session_end_waits_for_a_stopped_nginx(tmp_path, monkeypatch):
         t0 = time.monotonic()
         s.stop()
         assert time.monotonic() - t0 < 0.3
-        assert stacklib._stopping == [master.pid]
-        assert stacklib.wait_stopped_nginx(timeout=5.0) == []
+        assert stacklib._stopping == [(master.pid, None)]
+        assert stacklib.wait_stopped_nginx(timeout=5.0) == ([], [])
         assert not stacklib._alive(master.pid)
         assert stacklib._stopping == []
     finally:
@@ -501,17 +609,104 @@ def test_session_end_waits_for_a_stopped_nginx(tmp_path, monkeypatch):
         master.stdout.close()
 
 
-def test_session_end_wait_is_bounded(monkeypatch):
+def test_session_end_wait_is_bounded_and_kills(monkeypatch):
+    """a master still running at the deadline is reported and killed"""
     p = subprocess.Popen([sys.executable, "-c", "import time; "
                           "time.sleep(30)"])
-    monkeypatch.setattr(stacklib, "_stopping", [p.pid])
+    monkeypatch.setattr(stacklib, "_stopping", [(p.pid, None)])
     try:
         t0 = time.monotonic()
-        assert stacklib.wait_stopped_nginx(timeout=0.3) == [p.pid]
+        assert stacklib.wait_stopped_nginx(timeout=0.3) == ([p.pid], [])
         assert time.monotonic() - t0 < 1.5
+        assert p.wait(timeout=5) == -signal.SIGKILL
     finally:
         p.kill()
         p.wait()
+
+
+def test_session_end_kills_a_worker_its_master_left(tmp_path,
+                                                    monkeypatch):
+    """the session-end wait covers the whole process group: a worker
+    whose master exited is waited for, then killed"""
+    monkeypatch.delenv("XNGIN_COVERAGE", raising=False)
+    monkeypatch.setattr(stacklib, "_stopping", [])
+    s, master, worker = _fake_nginx(tmp_path, monkeypatch, mode="quits")
+    monkeypatch.delenv("XNGIN_COVERAGE")
+    try:
+        s.stop()
+        assert stacklib.wait_gone([master], 5.0)
+        assert stacklib._stopping == [(master, master)]
+        assert stacklib.wait_stopped_nginx(timeout=0.3) == ([master], [])
+        assert not stacklib._alive(worker), "worker lives"
+    finally:
+        _kill(worker, *_workers(tmp_path))
+
+
+# a cases-style session: the real cases conftest, one test that leaves
+# a "master" for the session end to wait for, which exits within the
+# wait or outlives it
+_SESSION_CONFTEST = """
+import importlib.util, sys
+sys.path.insert(0, {harness!r})
+spec = importlib.util.spec_from_file_location("cases_conftest", {real!r})
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+pytest_sessionfinish = mod.pytest_sessionfinish
+pytest_testnodedown = mod.pytest_testnodedown
+stack = mod.stack
+"""
+
+_SESSION_TEST = """
+import subprocess, sys
+import stacklib
+
+def test_leaves_a_master():
+    stacklib.COVERAGE_EXIT_WAIT = 0.5
+    p = subprocess.Popen([sys.executable, "-c",
+                          "import time; time.sleep({life})"],
+                         start_new_session=True)
+    with open({pidlog!r}, "a") as f:
+        f.write("%d\\n" % p.pid)
+    stacklib._stopping.append((p.pid, p.pid))
+"""
+
+
+@pytest.mark.parametrize("xdist", [False, True], ids=["serial", "xdist"])
+@pytest.mark.parametrize("stays", [False, True], ids=["exits", "stays"])
+def test_session_end_fails_the_run_on_a_surviving_nginx(tmp_path, xdist,
+                                                        stays):
+    """pytest's exit status: an nginx still running at the session-end
+    deadline fails the run (also when an xdist worker had it), one that
+    exits in time does not"""
+    harness = os.path.dirname(os.path.abspath(stacklib.__file__))
+    real = os.path.join(os.path.dirname(harness), "cases", "conftest.py")
+    pidlog = tmp_path / "pids"
+    (tmp_path / "conftest.py").write_text(
+        _SESSION_CONFTEST.format(harness=harness, real=real))
+    (tmp_path / "test_one.py").write_text(_SESSION_TEST.format(
+        life=30 if stays else 0.1, pidlog=str(pidlog)))
+    argv = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+            "--rootdir", str(tmp_path), str(tmp_path / "test_one.py")]
+    argv += ["-n", "1"] if xdist else ["-p", "no:xdist"]
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith("PYTEST_")}
+    try:
+        r = subprocess.run(argv, cwd=tmp_path, capture_output=True,
+                           text=True, timeout=60, env=env)
+        out = r.stdout + r.stderr
+        assert "1 passed" in out, out
+        if stays:
+            assert r.returncode == pytest.ExitCode.TESTS_FAILED, out
+            assert "still ran" in out or "outlived" in out, out
+        else:
+            assert r.returncode == 0, out
+        # killed, or exited: the inner session waited (a killed one may
+        # still be on its way to the reaper)
+        pids = [int(p) for p in pidlog.read_text().split()]
+        assert stacklib.wait_gone(pids, 5.0), (pids, out)
+    finally:
+        if pidlog.exists():
+            _kill(*map(int, pidlog.read_text().split()))
 
 
 @pytest.mark.skipif(not os.path.isdir("/proc/self"), reason="no /proc")

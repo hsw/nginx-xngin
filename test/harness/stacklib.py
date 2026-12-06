@@ -372,8 +372,16 @@ def _alive(pid):
         # gone since the kill(), or no /proc (macOS): kill() decides
         return not os.path.isdir("/proc/self")
     except OSError:
+        # e.g. ESRCH from a process that is being reaped right now
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            pass
         return True
-    return stat[stat.rindex(")") + 2:][:1] != "Z"
+    # Z: exited, not reaped; X: being reaped
+    return stat[stat.rindex(")") + 2:][:1] not in ("Z", "X")
 
 
 def _children(pid):
@@ -390,38 +398,87 @@ def _group(pgid):
     return [int(p) for p in out.split()]
 
 
-# masters Stack.stop() sent SIGQUIT and did not wait for
+def _own_group(pid):
+    """pid leads a process group of its own (a daemonised nginx's
+    master: setsid), not the test runner's"""
+    try:
+        return os.getpgid(pid) == pid and pid != os.getpgrp()
+    except OSError:
+        return False
+
+
+def _nginx_live(master, pgid):
+    """the live pids of an nginx: every member of its process group
+    pgid (the master may be gone with a worker left), else the master
+    and its children"""
+    if pgid is not None:
+        pids = set(_group(pgid))
+        if master is not None:
+            pids.add(master)
+    elif master is not None:
+        pids = {master, *_children(master)}
+    else:
+        return []
+    return sorted(p for p in pids if _alive(p))
+
+
+def _wait_nginx_gone(master, pgid, timeout):
+    """wait until no process of the nginx (see _nginx_live) runs;
+    False on timeout"""
+    deadline = time.monotonic() + timeout
+    while _nginx_live(master, pgid):
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.05)
+    return True
+
+
+# (master, pgid) of every nginx Stack.stop() sent SIGQUIT and did not
+# wait for
 _stopping = []
 
 
-def wait_stopped_nginx(timeout=COVERAGE_EXIT_WAIT):
-    """wait for every nginx Stack.stop() left shutting down; returns
-    the masters still running at `timeout`. For the end of a session:
-    a sanitizer report written at exit lands before anything scans for
-    it (stop() itself does not wait, outside XNGIN_COVERAGE=1)"""
-    pids, _stopping[:] = list(_stopping), []
-    if wait_gone(pids, timeout):
-        return []
-    return [p for p in pids if _alive(p)]
+def wait_stopped_nginx(timeout=None):
+    """wait for every nginx Stack.stop() left shutting down, one
+    deadline for all (default COVERAGE_EXIT_WAIT); SIGKILL the process
+    group of each one still running then and wait for it. Returns
+    (the masters still running at the deadline, the group id for one
+    whose master is gone; the pids still running after the SIGKILL).
+    For the end of a session: a sanitizer report written at exit lands
+    before anything scans for it (stop() itself does not wait, outside
+    XNGIN_COVERAGE=1)"""
+    if timeout is None:
+        timeout = COVERAGE_EXIT_WAIT
+    entries, _stopping[:] = list(_stopping), []
+    deadline = time.monotonic() + timeout
+    left = []
+    for master, pgid in entries:
+        if not _wait_nginx_gone(master, pgid,
+                                max(0.0, deadline - time.monotonic())):
+            left.append((master, pgid))
+    survivors = []
+    for master, pgid in left:
+        survivors += _kill_nginx(master, pgid)
+    return [g if m is None else m for m, g in left], survivors
 
 
 # how long Stack.stop() waits for nginx's processes after SIGKILL
 KILL_WAIT = 5.0
 
 
-def _kill_nginx(master):
+def _kill_nginx(master, pgid=None):
     """SIGKILL nginx's master and workers and wait for them; returns
     the pids still running after KILL_WAIT s. A daemonised nginx leads a
     process group of its own (setsid) that its workers share: killing
-    the group also gets a worker the master forks meanwhile. Without
-    one (pgid is another's, e.g. the test runner's), the master's
-    children as they are now, workers first."""
-    try:
-        own_group = (os.getpgid(master) == master
-                     and master != os.getpgrp())
-    except OSError:
-        own_group = False
-    if not own_group:
+    the group (pgid, recorded at its start) also gets a worker the
+    master forks meanwhile, and one the master left behind when it
+    died. Without one (pgid is another's, e.g. the test runner's), the
+    master's children as they are now, workers first."""
+    if pgid is None and master is not None and _own_group(master):
+        pgid = master
+    if pgid is None:
+        if master is None:
+            return []
         pids = [master] + _children(master)
         for pid in reversed(pids):
             try:
@@ -432,14 +489,16 @@ def _kill_nginx(master):
             return []
         return [p for p in pids if _alive(p)]
     deadline = time.monotonic() + KILL_WAIT
-    seen = {master}
+    seen = set(_group(pgid))
+    if master is not None:
+        seen.add(master)
     while True:
-        seen.update(_group(master))
+        seen.update(_group(pgid))
         try:
-            os.killpg(master, signal.SIGKILL)
+            os.killpg(pgid, signal.SIGKILL)
         except OSError:
             pass
-        live = [p for p in seen | set(_group(master)) if _alive(p)]
+        live = [p for p in seen | set(_group(pgid)) if _alive(p)]
         if not live or time.monotonic() > deadline:
             return sorted(live)
         time.sleep(0.05)
@@ -766,13 +825,18 @@ class Stack:
                 main_extra=main))
         self.procs = []
         self._launcher = None      # Popen of the last nginx start
+        # the process group of the started nginx (its master leads one:
+        # setsid), recorded once at the start: stop() needs it when the
+        # master is gone and left a worker behind
+        self._pgid = None
         self._opener = None
 
     def url(self, path="/"):
         scheme = "https" if self.ssl else "http"
         return f"{scheme}://127.0.0.1:{self.listen_port}{path}"
 
-    def request(self, path="/", method="GET", headers=None, data=None):
+    def request(self, path="/", method="GET", headers=None, data=None,
+                timeout=5):
         # one opener per stack: building one loads the CA bundle; a
         # second one built by a racing thread is harmless
         if self._opener is None:
@@ -785,7 +849,7 @@ class Stack:
         req = urllib.request.Request(self.url(path), method=method,
                                      data=data, headers=headers or {})
         try:
-            with self._opener.open(req, timeout=5) as r:
+            with self._opener.open(req, timeout=timeout) as r:
                 return r.status, dict(r.headers), r.read()
         except urllib.error.HTTPError as e:
             return e.code, dict(e.headers), e.read()
@@ -823,6 +887,7 @@ class Stack:
             self.procs.append(self._launcher)
             try:
                 self.wait_nginx()
+                self._track_group()
                 return
             except RuntimeError:
                 # free_port() race: the probe socket is closed before
@@ -854,6 +919,22 @@ class Stack:
         raise RuntimeError("nginx could not bind after 3 ports; see "
                            + os.path.join(self.root, "logs", "error.log"))
 
+    def _track_group(self):
+        """record the process group the new master leads. The pid file
+        appears after the master's setsid (nginx writes it once
+        daemonised); an nginx without a group of its own (daemon off)
+        records none"""
+        pidfile = os.path.join(self.root, "nginx.pid")
+
+        def read():
+            try:
+                with open(pidfile) as f:
+                    return int(f.read().strip())
+            except (OSError, ValueError):
+                return None
+        master = poll(read, lambda m: m is not None, 5.0)
+        self._pgid = master if master and _own_group(master) else None
+
     def wait_ready(self):
         """nginx answers, the backend listens and every harness agent
         has a ready conn in the worker (for the first request after a
@@ -880,33 +961,42 @@ class Stack:
         return self._launcher is None or self._launcher.poll() == 0
 
     def wait_nginx(self, timeout=10.0):
+        """nginx is up: its launcher daemonised (exit 0, so nginx has
+        bound every listen: until then whatever answers on the port may
+        be another server, even another nginx, while ours still retries
+        its bind) and the port answers. No probe before that, and none
+        past the deadline: a probe of a foreign server that stalls its
+        answer must not hold up the launcher check"""
         deadline = time.monotonic() + timeout
         while True:
-            try:
-                if not self.http_ready:
-                    # handshake-level tests can't complete an HTTP probe
-                    socket.create_connection(
-                        ("127.0.0.1", self.listen_port), 1).close()
-                    if self._launched():
-                        return
-                else:
-                    # only nginx counts. Not the status: a stack whose
-                    # default server is a vhost of its own answers the
-                    # probe from there
-                    st, hdrs, _ = self.request("/__xngin_probe__")
-                    if (st == 204 or hdrs.get("Server", "").startswith(
-                            SERVER_NAMES)) and self._launched():
-                        return
-            except Exception:
-                pass
             self._raise_if_nginx_failed()
-            if time.monotonic() > deadline:
+            left = deadline - time.monotonic()
+            if left <= 0:
                 raise RuntimeError(
                     ("nginx did not come up" if self.http_ready
                      else "nginx not listening")
                     + "; see " + os.path.join(self.root, "logs",
                                               "error.log"))
-            time.sleep(POLL_INTERVAL)
+            if self._launched():
+                try:
+                    if not self.http_ready:
+                        # handshake-level tests can't complete an HTTP
+                        # probe
+                        socket.create_connection(
+                            ("127.0.0.1", self.listen_port),
+                            min(1.0, left)).close()
+                        return
+                    # only nginx counts. Not the status: a stack whose
+                    # default server is a vhost of its own answers the
+                    # probe from there
+                    st, hdrs, _ = self.request("/__xngin_probe__",
+                                               timeout=min(5.0, left))
+                    if st == 204 or hdrs.get("Server", "").startswith(
+                            SERVER_NAMES):
+                        return
+                except Exception:
+                    pass
+            time.sleep(min(POLL_INTERVAL, max(0.0, left)))
 
     def wait_backend(self, timeout=20.0):
         deadline = time.monotonic() + timeout
@@ -1046,14 +1136,17 @@ class Stack:
 
     def stop(self):
         master = None
+        pidfile = os.path.join(self.root, "nginx.pid")
         try:
-            pidfile = os.path.join(self.root, "nginx.pid")
             if os.path.exists(pidfile):
                 with open(pidfile) as f:
                     master = int(f.read().strip())
                 os.kill(master, signal.SIGQUIT)
         except Exception:
+            # gone (or never started): its process group, recorded at
+            # the start, may still hold a worker
             master = None
+        pgid = self._pgid
         for a in self.agents:
             if a.proc:
                 a.proc.terminate()
@@ -1069,16 +1162,20 @@ class Stack:
                 except Exception:
                     pass
         # gcov writes nginx's counters when its processes exit: a
-        # coverage run waits, so the report never misses a late exit.
-        # The kill, the waits and the socket cleanup all come before
-        # the warning: under -W error it raises out of stop()
+        # coverage run waits for every one of them (the whole process
+        # group: a worker can outlive its master), so the report never
+        # misses a late exit. The kill, the waits and the socket
+        # cleanup all come before the warning: under -W error it raises
+        # out of stop()
         killed = survivors = None
-        if (master is not None and os.environ.get("XNGIN_COVERAGE") == "1"
-                and not wait_gone([master], timeout=COVERAGE_EXIT_WAIT)):
+        if ((master is not None or pgid is not None)
+                and os.environ.get("XNGIN_COVERAGE") == "1"
+                and not _wait_nginx_gone(master, pgid,
+                                         COVERAGE_EXIT_WAIT)):
             # the workers too: an orphaned worker would write its
             # counters after the report was made
             killed = True
-            survivors = _kill_nginx(master)
+            survivors = _kill_nginx(master, pgid)
         # agents leave their unix socket files behind; nginx removes the
         # ready socket itself when the master exits, so unlink it only
         # when no master is left to do that (failed or killed start)
@@ -1090,14 +1187,19 @@ class Stack:
                 os.unlink(path)
             except OSError:
                 pass
-        if master is not None and not killed and _alive(master):
-            _stopping[:] = [p for p in _stopping if _alive(p)] + [master]
+        if not killed and _nginx_live(master, pgid):
+            _stopping[:] = ([e for e in _stopping if _nginx_live(*e)]
+                            + [(master, pgid)])
+        # done with the group (or _stopping has it): its id must not
+        # name another's group in a later stop() once it is reused
+        self._pgid = None
         if survivors:
             raise RuntimeError(
                 f"nginx processes {survivors} still run {KILL_WAIT:g} s "
-                f"after SIGKILL (master {master}, {self.root})")
+                f"after SIGKILL (master {master}, group {pgid}, "
+                f"{self.root})")
         if killed:
-            warnings.warn(f"nginx master {master} still ran "
-                          f"{COVERAGE_EXIT_WAIT} s after SIGQUIT: killed "
-                          f"with its workers, their coverage counters are "
-                          f"lost ({self.root})")
+            warnings.warn(f"nginx (master {master}, group {pgid}) still "
+                          f"ran {COVERAGE_EXIT_WAIT} s after SIGQUIT: "
+                          f"killed with its workers, their coverage "
+                          f"counters are lost ({self.root})")

@@ -462,11 +462,15 @@ def test_cookie_notify_bound_not_truncated(stack):
     cookie = "sess=" + "y" * 2000
     st, _, _ = s.request("/", headers={"cookie": cookie})
     assert st == 200
+    # the cookie request's own NOTIFY, whole: the cookie and both
+    # fingerprint fields
+    ntf = s.agents[0].fresh_stats()["last_notify"]
+    assert any(h[0] == "cookie" and h[1] == cookie
+               for h in ntf["headers"]), ntf["headers"]
+    assert cookie in ntf["ja4h-raw"], ntf["ja4h-raw"][:200]
+    assert ntf["ja4h"]
     st, _, _ = s.request("/")         # conn survived -> co-tenant ok
     assert st == 200
-    ntf = s.agents[0].fresh_stats()["last_notify"]
-    assert ntf["ja4h-raw"]
-    assert ntf["ja4h"]
 
 
 def test_body_inspect(stack):
