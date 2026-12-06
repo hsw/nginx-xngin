@@ -1091,7 +1091,7 @@ class Stack:
             except OSError:
                 pass
         if master is not None and not killed and _alive(master):
-            _stopping.append(master)
+            _stopping[:] = [p for p in _stopping if _alive(p)] + [master]
         if survivors:
             raise RuntimeError(
                 f"nginx processes {survivors} still run {KILL_WAIT:g} s "

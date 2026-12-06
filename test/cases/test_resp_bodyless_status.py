@@ -138,16 +138,19 @@ def test_early_allow_after_first_body_chunk_drops_upstream_tail(
     body = INJECT + b"z" * (total - len(INJECT))
     step = total // pieces
     parts = [body[i:i + step] for i in range(0, total, step)]
-    gate = threading.Event()
+    gate, done = threading.Event(), threading.Event()
     tail = {}
 
     def gated(c, _req):
-        c.sendall(head + parts[0])
-        tail["gated"] = gate.wait(5.0)
-        for p in parts[1:]:
-            time.sleep(0.05)
-            c.sendall(p)        # nginx may have closed the conn: ends here
-        tail["sent"] = True
+        try:
+            c.sendall(head + parts[0])
+            tail["gated"] = gate.wait(5.0)
+            for p in parts[1:]:
+                time.sleep(0.05)
+                c.sendall(p)    # nginx may have closed the conn: ends here
+            tail["sent"] = True
+        finally:
+            done.set()
 
     def head_seen(buf):
         if b"\r\n\r\n" in buf:
@@ -163,7 +166,10 @@ def test_early_allow_after_first_body_chunk_drops_upstream_tail(
     s = stack(agents_rules=[r], loc_blocks=blocks).start()
     wire, _, _ = raw_exchange(s.listen_port, PIPE, timeout=5.0,
                               until=head_seen)
+    assert done.wait(5.0), "backend still sending"
     assert tail.get("gated"), "no response head before the upstream tail"
+    # nginx read the tail it had to drop
+    assert tail.get("sent"), "upstream tail not sent"
     assert b"zzzz" not in wire, wire[:300]
     _check(wire, status)
     st = s.agents[0].fresh_stats()

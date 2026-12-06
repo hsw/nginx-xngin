@@ -472,6 +472,48 @@ def test_stop_under_coverage_fails_on_a_process_that_survives_sigkill(
         _kill_group(master)
 
 
+def test_session_end_waits_for_a_stopped_nginx(tmp_path, monkeypatch):
+    """without XNGIN_COVERAGE, stop() sends SIGQUIT and goes on; the
+    session end waits for that master (its exit-time sanitizer reports
+    land before the CI scan)"""
+    monkeypatch.delenv("XNGIN_COVERAGE", raising=False)
+    monkeypatch.setattr(stacklib, "_stopping", [])
+    master = subprocess.Popen([sys.executable, "-c",
+                               "import signal, sys, time\n"
+                               "signal.signal(signal.SIGQUIT, lambda *a: "
+                               "(time.sleep(0.5), sys.exit(0)))\n"
+                               "print(flush=True); time.sleep(30)"],
+                              stdout=subprocess.PIPE)
+    try:
+        master.stdout.readline()        # the handler is set
+        s = _stack(tmp_path)
+        (tmp_path / "nginx.pid").write_text(f"{master.pid}\n")
+        t0 = time.monotonic()
+        s.stop()
+        assert time.monotonic() - t0 < 0.3
+        assert stacklib._stopping == [master.pid]
+        assert stacklib.wait_stopped_nginx(timeout=5.0) == []
+        assert not stacklib._alive(master.pid)
+        assert stacklib._stopping == []
+    finally:
+        master.kill()
+        master.wait()
+        master.stdout.close()
+
+
+def test_session_end_wait_is_bounded(monkeypatch):
+    p = subprocess.Popen([sys.executable, "-c", "import time; "
+                          "time.sleep(30)"])
+    monkeypatch.setattr(stacklib, "_stopping", [p.pid])
+    try:
+        t0 = time.monotonic()
+        assert stacklib.wait_stopped_nginx(timeout=0.3) == [p.pid]
+        assert time.monotonic() - t0 < 1.5
+    finally:
+        p.kill()
+        p.wait()
+
+
 @pytest.mark.skipif(not os.path.isdir("/proc/self"), reason="no /proc")
 def test_alive_takes_a_zombie_for_gone():
     """an exited process nobody reaped yet (a PID 1 that never reaps
