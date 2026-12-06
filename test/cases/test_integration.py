@@ -45,7 +45,7 @@ def test_deny(stack):
     st, _, body = s.request("/admin/panel")
     assert st == 403
     time.sleep(0.3)
-    assert "act=deny" in s.access_log()
+    assert "act=deny" in s.wait_log("act=deny")
 
 
 def test_deny_custom_body(stack):
@@ -200,7 +200,7 @@ def test_vars_exposed(stack):
     s = stack(agents_rules=[ALLOW]).start()
     s.request("/")
     time.sleep(0.3)
-    assert "rule=default-allow" in s.access_log()
+    assert "rule=default-allow" in s.wait_log("rule=default-allow")
 
 
 def test_async_mode(stack):
@@ -240,7 +240,7 @@ def test_timeout_fail_close(stack):
     st, _, _ = s.request("/")
     assert st == 503
     time.sleep(0.3)
-    assert "err=timeout" in s.access_log()
+    assert "err=timeout" in s.wait_log("err=timeout")
 
 
 def test_timeout_fail_open(stack):
@@ -805,7 +805,7 @@ def test_verdict_cache(stack):
     assert st == 403
     time.sleep(0.3)
     st_, _, _ = s.request("/")
-    assert "cache=hit" in s.access_log()
+    assert "cache=hit" in s.wait_log("cache=hit")
     # only the first request reached the agent
     assert s.agents[0].stats()["notifies"] <= 3
 
@@ -853,7 +853,7 @@ def test_cache_deny_replaces_allow(stack):
     assert st == 403
 
     time.sleep(0.3)
-    assert "cache=hit" in s.access_log()
+    assert "cache=hit" in s.wait_log("cache=hit")
 
 
 def test_cache_crc32_collision(stack):
@@ -1148,7 +1148,7 @@ def test_http_response_inspect(stack):
     assert body == b"masked"
     lr = _wait_stats(s.agents[0], "last_response")
     assert lr and lr["status"] == 200 and lr["uri"] == "/tag"
-    assert "res=pii-redact" in s.access_log()
+    assert "res=pii-redact" in s.wait_log("res=pii-redact")
 
 
 def test_response_allow_passthrough(stack):
@@ -1778,7 +1778,7 @@ def test_cache_deny_body_replay(stack):
     st, hdrs, body = s.request("/")
     assert st == 451 and body == b"BRANDED-BLOCK"
     assert hdrs.get("x-block-ref") == "r-1"
-    assert "cache=hit" in s.access_log()
+    assert "cache=hit" in s.wait_log("cache=hit")
     assert s.agents[0].fresh_stats().get("notifies", 0) == n1
 
 
@@ -1871,7 +1871,7 @@ def test_send_queue_high_water_fails_pick(stack):
     # once over high-water, dispatches fail at pick (err=down), not on
     # the 100ms verdict timer (err=timeout)
     s.request("/")
-    assert "err=down" in s.access_log()
+    assert "err=down" in s.wait_log("err=down")
 
 
 def test_group_max_streams_caps_pick(stack):
@@ -1900,7 +1900,7 @@ def test_group_max_streams_caps_pick(stack):
     b.join()
     assert got["/slow"] == 200
     assert got["/fast"] == 503
-    assert "err=down" in s.access_log()
+    assert "err=down" in s.wait_log("err=down")
 
 
 def test_async_shed_counter(stack):
@@ -3007,7 +3007,7 @@ def test_response_oversize_fail_declared(stack):
     st, _, _ = s.request("/big")         # 512KB declared body
     assert st == 503
     time.sleep(0.3)
-    assert "err=oversize" in s.access_log()
+    assert "err=oversize" in s.wait_log("err=oversize")
 
 
 def test_response_oversize_fail_undeclared(stack):

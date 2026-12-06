@@ -79,4 +79,5 @@ def test_cached_allow_serves_body_within_cap(stack):
     assert _post(s.listen_port, "/p?k=a", b"small") == 200
     assert _post(s.listen_port, "/p?k=a", b"small", chunked=True) == 200
     assert _notifies(s) == 1
-    assert s.access_log().count("cache=hit") == 2
+    log = s.wait_log(lambda log: log.count("cache=hit") >= 2)
+    assert log.count("cache=hit") == 2

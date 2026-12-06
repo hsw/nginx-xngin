@@ -223,3 +223,32 @@ def test_wait_stats_contract():
     # timeout: the last snapshot
     assert resp_tap_util.wait_stats(a, lambda s: s["x"] > 5,
                                     timeout=0.1) == {"x": 1}
+
+
+def _write_log(tmp_path, text):
+    os.makedirs(tmp_path / "logs", exist_ok=True)
+    (tmp_path / "logs" / "access.log").write_text(text)
+
+
+def test_wait_log_waits_for_a_late_line(tmp_path):
+    """nginx writes a request's access log line after the response, so
+    a client can be done first: wait_log() waits for the line"""
+    s = _stack(tmp_path)
+    _write_log(tmp_path, "204 cache=-\n")
+    t = threading.Timer(0.2, _write_log,
+                        (tmp_path, "204 cache=-\n451 cache=hit\n"))
+    t.start()
+    try:
+        assert "cache=hit" in s.wait_log("cache=hit")
+        assert s.wait_log(lambda log: log.count("cache") == 2) \
+            .endswith("451 cache=hit\n")
+    finally:
+        t.cancel()
+
+
+def test_wait_log_returns_the_last_read_at_its_deadline(tmp_path):
+    s = _stack(tmp_path)
+    _write_log(tmp_path, "204 cache=-\n")
+    t0 = time.monotonic()
+    assert s.wait_log("cache=hit", timeout=0.2) == "204 cache=-\n"
+    assert 0.2 <= time.monotonic() - t0 < 0.5

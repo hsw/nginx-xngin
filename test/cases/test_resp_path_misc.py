@@ -203,8 +203,9 @@ def test_response_deny_logged_as_deny(stack):
               loc_blocks=xloc("/ld/", "proxy_pass http://backend;")).start()
     st, _, _ = s.request("/ld/x")
     assert st == 403
-    line = [ln for ln in s.access_log().splitlines()
-            if ln.startswith("403 ")][-1]
+    log = s.wait_log(lambda log: any(ln.startswith("403 ")
+                                     for ln in log.splitlines()))
+    line = [ln for ln in log.splitlines() if ln.startswith("403 ")][-1]
     assert "act=deny" in line, line
 
 

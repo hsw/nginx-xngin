@@ -529,8 +529,9 @@ def test_replacement_after_upstream_end_drains(stack, raw_backend,
         assert b"SECOND" not in buf and not buf.endswith(b"0\r\n\r\n"), \
             (t, buf[-300:])
         assert eof and t < 10, (t, buf[-120:])
-        assert [ln for ln in s.access_log().splitlines()
-                if ln.startswith("200 ") and f"err={err}" in ln], \
+        assert poll(lambda: [ln for ln in s.access_log().splitlines()
+                             if ln.startswith("200 ")
+                             and f"err={err}" in ln], bool, timeout=5.0), \
             s.access_log()
         return
     assert b"ORIGINAL-UPSTREAM-BODY" not in buf, buf[:300]

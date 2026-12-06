@@ -867,6 +867,16 @@ class Stack:
         with open(os.path.join(self.root, "logs", "access.log")) as f:
             return f.read()
 
+    def wait_log(self, pred, timeout=5.0):
+        """the access log once pred(log) holds (a str: once it contains
+        that text), else the last read at `timeout`. nginx writes a
+        request's line after sending the response, so the client can
+        be done before the line is there"""
+        if isinstance(pred, str):
+            text = pred
+            pred = lambda log: text in log  # noqa: E731
+        return poll(self.access_log, pred, timeout)
+
     def error_log(self):
         with open(os.path.join(self.root, "logs", "error.log")) as f:
             return f.read()
