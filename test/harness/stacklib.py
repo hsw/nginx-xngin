@@ -8,6 +8,7 @@ Requires:
 import itertools
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -44,6 +45,7 @@ HAVE_H3 = "http_v3_module" in _v      # listen quic / HTTP-3
 HAVE_AUTH = "http_auth_request_module" in _v  # auth_request directive
 HAVE_SLICE = "http_slice_module" in _v  # slice directive
 HAVE_JA4T = sys.platform == "linux"   # TCP_SAVE_SYN / TCP_SAVED_SYN
+HAVE_DEBUG = "--with-debug" in _v     # error_log ... debug logs debug lines
 
 
 def _version(name):
@@ -933,13 +935,17 @@ class Stack:
                     raise
                 # the failed nginx bound the readiness socket and left
                 # the file behind: the next one would fail on it
-                try:
-                    os.unlink(self.ready_sock)
-                except OSError:
-                    pass
-                old, self.listen_port = self.listen_port, free_port()
                 with open(self.conf) as f:
                     conf = f.read()
+                # so are any `listen unix:` sockets it bound before the
+                # TCP listener failed
+                for path in [self.ready_sock] + re.findall(
+                        r"listen\s+unix:([^\s;]+)", conf):
+                    try:
+                        os.unlink(path)
+                    except OSError:
+                        pass
+                old, self.listen_port = self.listen_port, free_port()
                 # port is always followed by ';' or ' ' (listen opts) —
                 # the terminator keeps prefix ports safe
                 conf = conf.replace(f"listen {old};",

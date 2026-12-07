@@ -1,5 +1,6 @@
 """End-to-end scenario tests: nginx + xngin module + stub agent + backend."""
 
+import hashlib
 import http.client
 import json
 import os
@@ -193,6 +194,81 @@ def test_header_set_dedicated_slots(stack):
     bh = json.loads(body)["headers"]
     assert bh.get("user-agent") == "rewritten-ua"
     assert bh.get("x-echo-ua") == "rewritten-ua"
+
+
+# hdr_set Host: $host comes from the agent's value as nginx derives it
+# from a client Host (port stripped past an IPv6 literal's brackets,
+# trailing dot dropped, lowercased); $http_host stays the raw value
+HOST_VALID = {          # case: (agent Host, expected $host)
+    "ipv6-port": ("[::1]:8080", "[::1]"),
+    "ipv6": ("[::1]", "[::1]"),
+    "dot-port": ("Example.COM.:80", "example.com"),
+    "dot": ("example.com.", "example.com"),
+    "upper": ("WWW.Example.TEST", "www.example.test"),
+    "port": ("example.test:8080", "example.test"),
+    "lead-dot": (".Example.TEST", ".example.test"),
+}
+# values nginx answers 400 for as a client Host
+HOST_INVALID = {
+    "slash": "a/b",
+    "dotdot": "a..b",
+    "dot-only": ".",
+    "open-bracket": "[::1",
+    "after-bracket": "[::1]x",
+    "bad-port": "example.test:65536",
+    "empty": "",
+}
+HOST_FALLBACK = "fallback.test"   # the server_name $host falls back to
+
+
+def _host_stack(stack, cases):
+    rules = {"default": {"action": "allow"}, "rules": [
+        {"match": {"uri_contains": f"/a/{k}/"},
+         "verdict": {"action": "allow", "hdr_set": {"Host": v}}}
+        for k, v in cases.items()]}
+    return stack(agents_rules=[rules],
+                 srv_extra=f"server_name {HOST_FALLBACK};",
+                 loc_extra="proxy_set_header x-echo-host $host;"
+                           " proxy_set_header x-echo-http-host $http_host;",
+                 sub="hdr-set-host").start()
+
+
+def _echo_hosts(s, path, host=None):
+    """($host, $http_host) as the upstream got them; None when empty
+    (proxy_set_header omits an empty value)"""
+    st, _, body = s.request(path,
+                            headers={"Host": host} if host is not None
+                            else None)
+    assert st == 200, (path, st)
+    bh = json.loads(body)["headers"]
+    return bh.get("x-echo-host"), bh.get("x-echo-http-host")
+
+
+def test_hdr_set_host_derives_like_nginx(stack):
+    """$host after an agent hdr_set of Host is what nginx derives from
+    the same value sent as the client's Host header."""
+    s = _host_stack(stack, {k: v for k, (v, _) in HOST_VALID.items()})
+    client = {k: _echo_hosts(s, f"/c/{k}/", host=v)[0]
+              for k, (v, _) in HOST_VALID.items()}
+    want = {k: h for k, (_, h) in HOST_VALID.items()}
+    assert client == want, "setup: nginx's own $host differs"
+    got = {k: _echo_hosts(s, f"/a/{k}/") for k in HOST_VALID}
+    assert got == {k: (h, v) for k, (v, h) in HOST_VALID.items()}
+
+
+def test_hdr_set_host_invalid_falls_back(stack):
+    """An agent Host that nginx would reject from a client still goes
+    upstream as set, but gives no $host of its own: $host falls back to
+    server_name, as for an empty Host."""
+    s = _host_stack(stack, HOST_INVALID)
+    # freenginx takes any port number from a client; the module keeps
+    # nginx's bound everywhere
+    bad = [k for k, v in HOST_INVALID.items() if k != "bad-port"
+           and s.request(f"/c/{k}/", headers={"Host": v})[0] != 400]
+    assert not bad, f"setup: nginx accepts these client Hosts: {bad}"
+    got = {k: _echo_hosts(s, f"/a/{k}/") for k in HOST_INVALID}
+    assert got == {k: (HOST_FALLBACK, v or None)
+                   for k, v in HOST_INVALID.items()}
 
 
 def test_vars_exposed(stack):
@@ -1775,6 +1851,122 @@ def test_response_notify_context(stack):
     assert dict(kvs["vars"]).get("tenant") == "acme"
 
 
+# ---- NOTIFY for a client on a `listen unix:` server ----
+
+UNIX_DENY = {"default": {"action": "allow"},
+             "res_default": {"action": "allow"},
+             "rules": [{"match": {"uri_contains": "/deny"},
+                        "verdict": {"action": "deny", "status": 403}}]}
+
+
+def _unix_listen_path(tmp_path):
+    """a `listen unix:` path under tmp_path while it fits sun_path,
+    else in /tmp like the harness's own sockets"""
+    p = os.path.join(str(tmp_path), "u.sock")
+    if len(p) >= 100:
+        tag = hashlib.sha1(str(tmp_path).encode()).hexdigest()[:12]
+        p = f"/tmp/xngin-{os.getpid()}-{tag}-u.sock"
+    # a stale socket from an earlier failed start would fail the bind
+    try:
+        os.unlink(p)
+    except OSError:
+        pass
+    return p
+
+
+def _unix_get(path, uri):
+    """HTTP/1.1 GET over a unix socket: the response status"""
+    c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    c.settimeout(5)
+    try:
+        c.connect(path)
+        c.sendall(f"GET {uri} HTTP/1.1\r\nHost: u.test\r\n"
+                  "Connection: close\r\n\r\n".encode())
+        data = b""
+        while b"\r\n" not in data:
+            d = c.recv(65536)
+            if not d:
+                break
+            data += d
+    finally:
+        c.close()
+    return int(data.split(None, 2)[1]) if data else None
+
+
+def _stats_for(agent, key, uri, timeout=3.0):
+    """stub stats[key] (last_notify or last_response) once it is the
+    NOTIFY for *uri*"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        v = (agent.stats() or {}).get(key) or {}
+        if v.get("uri") == uri:
+            return v
+        time.sleep(0.05)
+    raise AssertionError(f"no {key} for {uri}")
+
+
+NO_ADDR = ("src-ip", "src-port", "dst-ip", "dst-port")
+
+
+@pytest.mark.parametrize("fail", ["open", "close"])
+def test_unix_listen_notify(stack, tmp_path, fail):
+    """A request on a `listen unix:` server has no IP addresses: its
+    NOTIFY leaves out src-ip/src-port and dst-ip/dst-port and keeps
+    every other field. The engine wrote the "src-ip" name with no value,
+    the agent could not decode the frame and closed the conn: the
+    request got the fail policy and the conn was lost for the requests
+    after it."""
+    usock = _unix_listen_path(tmp_path)
+    s = stack(agents_rules=[UNIX_DENY], fail=fail,
+              srv_extra=f"listen unix:{usock};").start()
+    a = s.agents[0]
+    st, _, _ = s.request("/tcp-before")
+    assert st == 200
+    _stats_for(a, "last_notify", "/tcp-before")
+    conns = a.stats()["conns"]
+
+    assert _unix_get(usock, "/deny/u") == 403
+    n = _stats_for(a, "last_notify", "/deny/u")
+    assert not [k for k in NO_ADDR if k in n], n
+    assert n["method"] == "GET" and n["http-version"] == "1.1"
+    assert n["host"] == "u.test"
+    assert ["host", "u.test"] in n["headers"], n["headers"]
+    assert n.get("tls") is not True
+
+    assert _unix_get(usock, "/ok/u") == 200
+    _stats_for(a, "last_notify", "/ok/u")
+
+    # the TCP listener still sends the whole address pair
+    st, _, _ = s.request("/deny/tcp")
+    assert st == 403
+    n = _stats_for(a, "last_notify", "/deny/tcp")
+    assert n["src-ip"] == "127.0.0.1" and n["src-port"] > 0
+    # dst-ip is best effort: the wildcard listen address here
+    assert "dst-ip" in n and n["dst-port"] == s.listen_port
+    assert a.stats()["conns"] == conns, "agent conn dropped"
+
+
+@pytest.mark.parametrize("mode", ["on", "async"])
+def test_unix_listen_response_notify(stack, tmp_path, mode):
+    """the http-response NOTIFY for a unix-socket client has no src-ip,
+    held or tapped, and the request NOTIFY before it decodes"""
+    usock = _unix_listen_path(tmp_path)
+    s = stack(agents_rules=[UNIX_DENY], loc_extra=f"xngin_response {mode};",
+              srv_extra=f"listen unix:{usock};").start()
+    a = s.agents[0]
+    st, _, _ = s.request("/tcp-before")
+    assert st == 200
+    lr = _stats_for(a, "last_response", "/tcp-before")
+    assert lr["kvs"]["src-ip"] == "127.0.0.1"
+    conns = a.stats()["conns"]
+
+    assert _unix_get(usock, "/r/u") == 200
+    lr = _stats_for(a, "last_response", "/r/u")
+    assert "src-ip" not in lr["kvs"], lr["kvs"]
+    assert lr["status"] == 200 and lr["kvs"]["method"] == "GET"
+    assert a.stats()["conns"] == conns, "agent conn dropped"
+
+
 # ---- operational edges: rich cache, $xngin_agent, status, internal ----
 
 def test_cache_deny_body_replay(stack):
@@ -2008,61 +2200,7 @@ def test_balance_hash(stack):
     assert st1 in (418, 419)
 
 
-def _dns_reply(q, ip):
-    """minimal answer echoing the question section; A queries get an A
-    record, anything else (e.g. AAAA) gets an empty NOERROR."""
-    import struct
-    if len(q) < 12:
-        return None
-    i = 12
-    while i < len(q) and q[i]:
-        i += q[i] + 1
-    i += 1                      # root label
-    qtype = struct.unpack(">H", q[i:i + 2])[0] if i + 2 <= len(q) else 0
-    i += 4                      # qtype + qclass
-    if i > len(q):
-        return None
-    hdr = bytearray(q[:12])
-    hdr[2] = 0x81
-    hdr[3] = 0x80
-    hdr[8] = hdr[9] = hdr[10] = hdr[11] = 0
-    if qtype == 1:              # A
-        hdr[6] = 0
-        hdr[7] = 1
-        ans = (b"\xc0\x0c" + struct.pack(">HHIH", 1, 1, 1, 4)
-               + socket.inet_aton(ip))
-        return bytes(hdr) + q[12:i] + ans
-    hdr[6] = hdr[7] = 0         # no records for other qtypes
-    return bytes(hdr) + q[12:i]
-
-
-class _DnsStub:
-    """one-question DNS responder; answer_ip() decides per query."""
-
-    def __init__(self, answer_ip):
-        from stacklib import free_port
-        self.answer_ip = answer_ip
-        self.port = free_port()
-        self.queries = 0
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.sock.bind(("127.0.0.1", self.port))
-        import threading
-        self.t = threading.Thread(target=self._run, daemon=True)
-        self.t.start()
-
-    def _run(self):
-        while True:
-            try:
-                data, peer = self.sock.recvfrom(512)
-            except OSError:
-                return
-            self.queries += 1
-            resp = _dns_reply(data, self.answer_ip())
-            if resp:
-                self.sock.sendto(resp, peer)
-
-
-def test_resolve_rediscovery(stack):
+def test_resolve_rediscovery(dns_stub, stack):
     """server ... resolve: unresolvable at config load, then DNS brings
     up the right address after a refresh."""
     state = {"n": 0}
@@ -2073,7 +2211,7 @@ def test_resolve_rediscovery(stack):
         # the conn bound to the stale IP must be recycled
         return "10.255.255.1" if state["n"] <= 2 else "127.0.0.1"
 
-    dns = _DnsStub(answer)
+    dns = dns_stub(answer)
     s = stack(agents_rules=[ALLOW], tcp_agents=True,
               server_hosts=["agent.test"],
               server_suffix=[" resolve"],
@@ -2093,12 +2231,12 @@ def test_resolve_rediscovery(stack):
     assert st == 200, "agent never came up after DNS change"
 
 
-def test_resolve_uses_resolver_of_a_later_server(stack):
+def test_resolve_uses_resolver_of_a_later_server(dns_stub, stack):
     """a group referenced from a server{} without `resolver` and from a
     later one with it re-resolves through the configured one: a server
     with no resolver has none, even where the server (Angie) gives
     every location one built from /etc/resolv.conf"""
-    dns = _DnsStub(lambda: "127.0.0.1")
+    dns = dns_stub(lambda: "127.0.0.1")
     port = stacklib.free_port()
     s = stack(agents_rules=[ALLOW], tcp_agents=True,
               server_hosts=["agent.test"], server_suffix=[" resolve"],
@@ -2156,7 +2294,7 @@ def test_resolve_without_resolver_warns(stack):
         'configured' in s.error_log()
 
 
-def test_reresolve_of_connecting_conn_still_holds(stack):
+def test_reresolve_of_connecting_conn_still_holds(dns_stub, stack):
     """A conn to an address DNS drops (connected, no AGENT_HELLO yet) is
     closed by the re-resolve: that is not a failed attempt, so its
     attempt at the new address holds requests again during the
@@ -2168,7 +2306,7 @@ def test_reresolve_of_connecting_conn_still_holds(stack):
         # the first resolution (A + AAAA query) answers 127.0.0.2
         return "127.0.0.2" if state["n"] <= 2 else "127.0.0.1"
 
-    dns = _DnsStub(answer)
+    dns = dns_stub(answer)
     s = stack(agents_rules=[dict(ALLOW, hello_delay=1.0)], tcp_agents=True,
               server_hosts=["agent.test"], server_suffix=[" resolve"],
               group_extra="resolve_interval 5s;",
