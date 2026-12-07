@@ -433,6 +433,11 @@
   restarts on every write to the agent; the check, on the ping timer,
   closes the conn only when nothing was written for 30 s. `send_queue`
   still bounds a slow agent's backlog
+- A DISCON from an agent closed its conn without a word in error.log.
+  The engine now logs the agent, the DISCON's `code` and its `reason`
+  (cut at 256 bytes, bytes outside printable ASCII shown as `?`): at
+  info for code 0 (normal), at warn for any other code, for none, and
+  for a payload that does not decode
 - A verdict with an entry that does not decode (a truncated value, a
   length past the end of the frame or of its KVL, an overlong varint)
   applied the fields read before that entry and dropped the rest; the
@@ -461,6 +466,12 @@
   `xngin_fail` policy (`err=down`), and so could requests on other
   listeners while the conn reconnected. `src-ip`/`src-port` and
   `dst-ip`/`dst-port` are now left out for a non-IP address (SPEC §4.1)
+- An `xngin_agent_group` with `ssl on` whose `ssl_certificate` or
+  `ssl_trusted_certificate` file could not be loaded crashed
+  `nginx -t` and the master (SIGSEGV) instead of failing with an
+  `[emerg]`: the group's TLS context had no log for the SSL error
+  report. A reload to such a config took the running master down; it
+  now logs the `[emerg]` and keeps serving the old config
 - An allowed subrequest that was the active request (an
   `auth_request`, the first SSI include) was run a second time after
   the verdict resumed it. On freenginx 1.30 an included file served
