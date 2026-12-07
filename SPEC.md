@@ -306,9 +306,13 @@ the DISCON: a request waiting for its verdict gets it, or at its
 policy; an async inspection or a response tap ends as usual. The
 engine closes the conn once its last stream has ended and the frames
 queued for the agent are written, at once when there is neither, and
-connects again as after any close. An agent that closes the conn
-first ends the drain: the streams still on it are handled as after a
-read failure (§7). PING and PONG go on while the conn drains.
+connects again as after any close. A draining conn counts as not
+ready: with no other conn ready, a new request gets the `xngin_fail`
+policy at once. PING and PONG go on while the conn drains.
+An agent that leaves this way answers the streams already open and
+keeps reading until the engine closes the conn. One that closes the
+conn first ends the drain: the streams still on it are handled as
+after a read failure (§7).
 
 `PING`/`PONG` KV: `data` BIN — echoed verbatim. Used for health and RTT.
 The engine keeps at most one PONG queued per conn and queues none while the

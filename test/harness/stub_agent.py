@@ -33,7 +33,8 @@ the rule sends them on its first match only, in the whole stub process
 (a NOTIFY the engine sends again after a timeout gets no second burst).
 after_hex: these exact bytes go out right after the verdict (and its
 controls), in the same write. then_held (with raw_hex): the verdicts
-held so far go out right after the raw bytes.
+held so far go out right after the raw bytes. held_after: the verdicts
+held so far go out after this one (and its after_hex), not before.
 early (NOTIFY with a body): the verdict goes out on the NOTIFY;
 early "body": on the first BODY frame that is not the last one.
 
@@ -693,7 +694,10 @@ class Conn:
         if behavior.get("hold"):
             self.held += out
             return None
-        out, self.held = self.held + out, b""
+        if behavior.get("held_after"):
+            out, self.held = out + self.held, b""
+        else:
+            out, self.held = self.held + out, b""
         return out
 
     async def decide_res(self, sid, st):

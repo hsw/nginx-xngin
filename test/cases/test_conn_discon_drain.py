@@ -122,6 +122,11 @@ def test_in_flight_stream_gets_its_verdict_after_discon(stack):
     assert end - t0 < 1.5, f"/slow took {end - t0:.2f}s"
     cs = _conns(s, a.addr)
     assert len(cs) == 1 and cs[0]["draining"] and cs[0]["streams"] == 1, cs
+    # no other conn is ready: a new request gets the fail policy at
+    # once, as when the group has none, and is not held for the drain
+    t1 = time.monotonic()
+    assert s.request("/new")[0] == 503
+    assert time.monotonic() - t1 < 1.0
     st, end = disc.join()
     assert st == 503, st
     assert end - t0 >= 2.5, f"/discon took {end - t0:.2f}s"
@@ -213,13 +218,14 @@ def test_silent_agent_after_discon_times_out(stack, fail, want):
 
 
 def test_streamed_body_replacement_on_a_draining_conn(stack):
-    """a held body-stream verdict arrives after the DISCON: its stream
-    leaves the table and comes back for the BODY frames, which must
-    not end the drain early.  The request gets the replaced body, and
-    the conn closes once the DISCON's own stream times out"""
+    """after the DISCON the conn's only stream is /bstream's, whose
+    held body-stream verdict then arrives: the stream leaves the table
+    and is added back for the BODY frames.  The drain does not end in
+    between: the request gets the replaced body, and the conn closes
+    only after it"""
     rules = {"default": {"action": "allow"}, "rules": [
-        {"match": {"uri_contains": "/discon"},
-         "behavior": {"raw_hex": DISCON.hex(), "then_held": True}},
+        {"match": {"uri_contains": "/bye"}, "verdict": {"action": "allow"},
+         "behavior": {"after_hex": DISCON.hex(), "held_after": True}},
         {"match": {"uri_contains": "/bstream"},
          "verdict": {"action": "allow", "body_stream": True},
          "behavior": {"hold": True, "stream_body": "REPLACED-BODY"}}]}
@@ -228,10 +234,44 @@ def test_streamed_body_replacement_on_a_draining_conn(stack):
     a = s.agents[0]
     bs = _Bg(s, "/bstream", method="POST", data=b"original")
     _wait_streams(s, a.addr, 1)
-    disc = _Bg(s, "/discon")
+    t0 = time.monotonic()
+    assert s.request("/bye")[0] == 200
     st, end = bs.join()
     assert st == 200, st
+    assert end - t0 < 1.5, f"/bstream took {end - t0:.2f}s"
     assert json.loads(bs.body)["body"] == "REPLACED-BODY", bs.body
-    assert disc.join()[0] == 503
     _wait_ready(s, a)
+    assert a.fresh_stats()["conns"] == 2
     assert "conn drained after DISCON, closing" in s.error_log()
+
+
+def test_discon_nested_past_the_cap_closes_at_once(stack):
+    """a DISCON whose payload nests a list past the cap is a malformed
+    frame (SPEC §3.2): the conn closes at once, without a drain, and
+    the stream in flight gets the fail policy"""
+    deep = [("k", "v")]
+    for _ in range(xnap.MAX_KVL_DEPTH):
+        deep = [("k", deep)]
+    bad = xnap.enc_frame(xnap.FT_DISCON, 0, 0, 0,
+                         xnap.enc_kv("code", xnap.Raw(xnap.VT_UINT32,
+                                                      xnap.enc_varint(2)))
+                         + xnap.enc_kv("x", deep))
+    rules = {"default": {"action": "allow"}, "rules": [
+        {"match": {"uri_contains": "/dsolo"},
+         "behavior": {"raw_hex": bad.hex()}},
+        {"match": {"uri_contains": "/slow"},
+         "verdict": {"action": "deny", "status": 409},
+         "behavior": {"hold": True}}]}
+    s = _stack(stack, [rules], timeout="3s", fail="close")
+    a = s.agents[0]
+    slow = _Bg(s, "/slow")
+    _wait_streams(s, a.addr, 1)
+    t0 = time.monotonic()
+    disc = _Bg(s, "/dsolo")
+    for bg in (slow, disc):
+        st, end = bg.join()
+        assert st == 503, st
+        assert end - t0 < 1.0, f"took {end - t0:.2f}s"
+    log = s.error_log()
+    assert "nested deeper" in log, log[-600:]
+    assert "conn drained after DISCON" not in log
