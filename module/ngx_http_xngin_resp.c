@@ -30,7 +30,6 @@ static ngx_uint_t                       ngx_http_xngin_slice_warned;
    the pipe still runs.  One per upstream; it outlives the tap, so a
    later header pass on the same upstream installs no second one */
 struct ngx_http_xngin_tap_hook_s {
-    ngx_http_request_t              *r;
     ngx_http_upstream_t             *u;
     ngx_event_pipe_t                *pipe;
     ngx_int_t                      (*input_filter_init)(void *data);
@@ -2224,7 +2223,7 @@ ngx_http_xngin_tap_copy(ngx_http_xngin_ctx_t *rctx, u_char *pos, size_t n,
     ngx_uint_t last, ngx_http_xngin_tap_in_t *in)
 {
     ngx_http_xngin_conn_t  *conn = rctx->conn;
-    size_t                  chunk_max, room, want, est, more, need, k;
+    size_t                  chunk_max, room, want, est, need, k;
     ngx_uint_t              end;
     ngx_http_xngin_trunc_e  reason;
     u_char                 *p;
@@ -2288,9 +2287,8 @@ ngx_http_xngin_tap_copy(ngx_http_xngin_ctx_t *rctx, u_char *pos, size_t n,
                rest of the frame (a flush buf sends the frame with what
                it has): a tap idle between body chunks keeps about
                those */
-            more = ngx_max(in->left, want);
             need = ngx_min(in->declared >= 0 && !in->flush
-                           ? rctx->tap_pcap : more, rctx->tap_pcap);
+                           ? rctx->tap_pcap : in->left, rctx->tap_pcap);
 
             if (ngx_http_xngin_conn_pkt_stage(conn, &rctx->tap_pkt, 0,
                                               need, rctx->tap_pcap)
@@ -2304,13 +2302,12 @@ ngx_http_xngin_tap_copy(ngx_http_xngin_ctx_t *rctx, u_char *pos, size_t n,
                            rctx->tap_pkt->cap, need, (size_t) 0);
 
         } else {
-            more = ngx_max(in->left, want);
             k = rctx->tap_pkt->cap - XNAP_PKT_HEADROOM;
 
-            if (k < rctx->tap_pcap && rctx->tap_fill + more > k) {
+            if (k < rctx->tap_pcap && rctx->tap_fill + in->left > k) {
                 /* this call's bytes do not fit, the frame not full
                    yet: move to the class for them all */
-                need = ngx_min(rctx->tap_fill + more, rctx->tap_pcap);
+                need = ngx_min(rctx->tap_fill + in->left, rctx->tap_pcap);
 
                 if (ngx_http_xngin_conn_pkt_stage(conn, &rctx->tap_pkt,
                                                   rctx->tap_fill, need,
@@ -2379,7 +2376,7 @@ ngx_http_xngin_tap_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *rctx,
     ngx_http_xngin_tap_in_t     tin;
     ngx_chain_t                *cl;
     ngx_buf_t                  *b;
-    ngx_uint_t                  last, flush;
+    ngx_uint_t                  last;
 
     /* conn != NULL: every path that clears it either finishes the tap
        (state DONE) or detaches resp_ctx, and the body filter calls us
@@ -2415,7 +2412,7 @@ ngx_http_xngin_tap_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *rctx,
     tin.left = 0;
     tin.ends = 0;
     tin.declared = r->headers_out.content_length_n;
-    flush = 0;
+    tin.flush = 0;
     for (cl = in; cl; cl = cl->next) {
         b = cl->buf;
         if (b == NULL) {
@@ -2428,10 +2425,8 @@ ngx_http_xngin_tap_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *rctx,
             break;
         }
         tin.ends |= b->last_buf || b->last_in_chain;
-        flush |= b->flush;
+        tin.flush |= b->flush;
     }
-
-    tin.flush = flush;
 
     for (cl = in; cl && rctx->state == XNAP_ST_SENT; cl = cl->next) {
         b = cl->buf;
@@ -2459,7 +2454,7 @@ ngx_http_xngin_tap_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *rctx,
         return;
     }
 
-    if (flush && rctx->tap_pkt && rctx->tap_fill) {
+    if (tin.flush && rctx->tap_pkt && rctx->tap_fill) {
         if (!ngx_http_xngin_conn_tap_room(conn, rctx->tap_pkt)) {
             ngx_http_xngin_tap_last(rctx, NGX_HTTP_XNGIN_TRUNC_QUEUE);
             return;
@@ -2504,7 +2499,12 @@ ngx_http_xngin_tap_hook_noop(void *data)
 }
 
 
-/* the hook installed on upstream `u` (or on its pipe `p`) */
+/* the hook installed on upstream `u` (or on its pipe `p`).  Hooks are
+   installed on main requests only; a subrequest shares the pool but
+   never runs a wrapper.  The init wrapper looks up by r->upstream, the
+   pipe wrapper by its pipe: r->upstream may by then be another
+   upstream of the request (an error_page), the pipe is the one that
+   calls */
 static ngx_http_xngin_tap_hook_t *
 ngx_http_xngin_tap_hook_find(ngx_http_request_t *r, ngx_http_upstream_t *u,
     ngx_event_pipe_t *p)
@@ -2515,7 +2515,7 @@ ngx_http_xngin_tap_hook_find(ngx_http_request_t *r, ngx_http_upstream_t *u,
     for (cln = r->pool->cleanup; cln; cln = cln->next) {
         if (cln->handler == ngx_http_xngin_tap_hook_noop) {
             h = cln->data;
-            if (h->r == r && ((u && h->u == u) || (p && h->pipe == p))) {
+            if ((u && h->u == u) || (p && h->pipe == p)) {
                 return h;
             }
         }
@@ -2572,7 +2572,6 @@ ngx_http_xngin_tap_hook_install(ngx_http_request_t *r,
 
     cln->handler = ngx_http_xngin_tap_hook_noop;
     h = cln->data;
-    h->r = r;
     h->u = u;
     h->pipe = u->pipe;
     h->input_filter_init = u->input_filter_init;
@@ -2687,13 +2686,13 @@ ngx_http_xngin_tap_input_init(void *data)
     }
 
     tap = h->tap;
-    p = u->pipe;
+    p = h->pipe;
 
-    if (tap == NULL || tap->state != XNAP_ST_SENT || tap->conn == NULL
-        || !u->buffering || p == NULL || p != h->pipe
-        || p->input_ctx != r || p->input_filter == NULL
-        || p->input_filter == ngx_http_xngin_tap_input_filter)
-    {
+    /* an ended tap unhooked this wrapper; tap_start checked the rest
+       (a buffered pipe in the request's context).  Should nginx ever
+       run this init on an unbuffered body, the body filter stays the
+       source: the pipe would see no body */
+    if (tap == NULL || !u->buffering || p->input_ctx != r) {
         return rc;
     }
 
@@ -4379,8 +4378,10 @@ ngx_http_xngin_resp_abort(ngx_http_xngin_ctx_t *ctx)
         return;
     }
 
-    if (rctx->tap && rctx->tap_src_pipe && rctx->state == XNAP_ST_SENT
-        && rctx->conn && ngx_http_xngin_tap_hook_done(rctx))
+    /* tap_hook: the tap is open (SENT); conn: worker exit detaches
+       streams without ending their taps */
+    if (rctx->tap_src_pipe && rctx->conn
+        && ngx_http_xngin_tap_hook_done(rctx))
     {
         /* the tap copies at the upstream input, and the upstream read
            its body to the end: the agent has all of it, whether the
