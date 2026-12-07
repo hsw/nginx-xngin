@@ -351,6 +351,11 @@ struct ngx_http_xngin_conn_s {
 
     int64_t                 rx_us;      /* µs inside recv this read event */
 
+    /* what this conn last added to its agent's gauge slot (this
+       worker's share of the instance-wide agent gauges) */
+    ngx_uint_t              gauge_streams;
+    size_t                  gauge_queued;
+
     time_t                  ctl_sec;    /* CONTROL budget second ... */
     ngx_uint_t              nctl;       /* ... and the ops applied in it */
 
@@ -365,9 +370,108 @@ struct ngx_http_xngin_conn_s {
                                              attempts hold no requests */
     unsigned                reset:1;      /* close on the posted event
                                              (conn_reset) */
+    unsigned                gauge_ready:1;
+    unsigned                gauge_down:1;
 };
 
 #define XNAP_MAX_ADDRS          8
+
+/* ---------- instance-wide counters (shm zone "xngin_stats") ---------- */
+
+/* one counter per 128-byte cache-line pair, as stub_status does:
+   workers bumping different counters of a group share no line, and
+   the adjacent-line prefetcher pulls lines in pairs.  Gauge slots
+   below have the same size */
+#define XNAP_LINE_PAIR          128
+
+typedef union {
+    ngx_atomic_t             n;
+    u_char                   line[XNAP_LINE_PAIR];
+} ngx_http_xngin_stat_t;
+
+/* why a response tap ended LAST|TRUNCATED; keep the order:
+   NGX_HTTP_XNGIN_TAP_DONE + reason names the outcome */
+typedef enum {
+    NGX_HTTP_XNGIN_TRUNC_NONE = 0,      /* not truncated */
+    NGX_HTTP_XNGIN_TRUNC_CAP,
+    NGX_HTTP_XNGIN_TRUNC_FILE,
+    NGX_HTTP_XNGIN_TRUNC_QUEUE,
+    NGX_HTTP_XNGIN_TRUNC_TIMEOUT
+} ngx_http_xngin_trunc_e;
+
+/* how the request's response tap went, for $xngin_tap */
+typedef enum {
+    NGX_HTTP_XNGIN_TAP_NONE = 0,        /* no tap */
+    NGX_HTTP_XNGIN_TAP_DROPPED,         /* never opened (tap_dropped) */
+    NGX_HTTP_XNGIN_TAP_SENT,            /* opened, still open */
+    NGX_HTTP_XNGIN_TAP_ABORTED,         /* ended without LAST */
+    NGX_HTTP_XNGIN_TAP_DONE             /* LAST; + ngx_http_xngin_trunc_e:
+                                           LAST|TRUNCATED by reason */
+} ngx_http_xngin_tap_e;
+
+/* per group, shared by every worker; survives a reload while the
+   group keeps its name.  A plain struct of ngx_atomic_t (field .n at
+   a fixed offset) so an API module can point at single counters.
+   A new counter also goes into ngx_http_xngin_status_handler() (JSON
+   keys; ngx_http_xngin_status_bound() allows 24 chars a key),
+   ngx_http_xngin_prom_groups[] (Prometheus families), the
+   xngin_status tables in docs/config-reference.md and the key lists
+   in test/cases/test_status_metrics.py */
+typedef struct {
+    ngx_http_xngin_stat_t    shed;        /* async notifies not sent: no
+                                             conn ready with a free stream
+                                             and send-queue room, or the
+                                             NOTIFY failed to build or
+                                             queue */
+    ngx_http_xngin_stat_t    held;        /* requests held while no conn
+                                             was ready yet */
+    ngx_http_xngin_stat_t    held_timeout; /* of them: xngin_timeout ran
+                                             out while still held */
+    ngx_http_xngin_stat_t    tap_sent;    /* async response taps opened */
+    /* ... ended LAST|TRUNCATED, one reason each (status prints
+       tap_trunc as their sum): */
+    ngx_http_xngin_stat_t    tap_trunc_cap;   /* res_body_max reached */
+    ngx_http_xngin_stat_t    tap_trunc_file;  /* a file-backed buf
+                                                 (sendfile) */
+    ngx_http_xngin_stat_t    tap_trunc_queue; /* a frame dropped at the
+                                                 tap share of the send
+                                                 queue */
+    ngx_http_xngin_stat_t    tap_trunc_timeout; /* xngin_tap_timeout ran
+                                                 out */
+    ngx_http_xngin_stat_t    tap_dropped; /* ... shed, never opened: no
+                                             conn with caps and room, or
+                                             NOTIFY encode failure */
+    ngx_http_xngin_stat_t    control_dropped; /* CONTROL ops over
+                                             control_rate, and bans the
+                                             store had no room for */
+} ngx_http_xngin_group_stats_t;
+
+/* returns the new value */
+static ngx_inline ngx_atomic_uint_t
+ngx_http_xngin_stat_inc(ngx_http_xngin_stat_t *st)
+{
+    return (ngx_atomic_uint_t) ngx_atomic_fetch_add(&st->n, 1) + 1;
+}
+
+/*
+ * Agent conn gauges.  A gauge cannot be an instance-wide atomic delta:
+ * what a crashed worker added never comes back.  So each agent has a
+ * slot per worker process in the xngin_stats zone; a worker claims one
+ * (CAS on pid) at init_process, is the only writer of its slot (plain
+ * stores) and frees it at exit_process.  A reader sums the slots of
+ * live pids and frees those of dead ones.  A slot is one line pair,
+ * like the counters: neighbouring slots belong to other workers.
+ */
+
+typedef struct {
+    ngx_atomic_t             pid;         /* owner; 0: free */
+    ngx_atomic_t             ready;       /* conns past AGENT_HELLO */
+    ngx_atomic_t             down;        /* conns waiting to reconnect */
+    ngx_atomic_t             streams;     /* open streams */
+    ngx_atomic_t             queued;      /* bytes queued to the agent */
+    u_char                   pad[XNAP_LINE_PAIR
+                                 - 5 * sizeof(ngx_atomic_t)];
+} ngx_http_xngin_gauge_t;
 
 struct ngx_http_xngin_agent_s {
     ngx_str_t                url_text;
@@ -376,6 +480,11 @@ struct ngx_http_xngin_agent_s {
     ngx_uint_t               max_streams;
     ngx_http_xngin_group_t  *group;
     ngx_http_xngin_conn_t   *conns;
+    ngx_http_xngin_gauge_t  *gauges;     /* NGX_MAX_PROCESSES slots in the
+                                            xngin_stats zone, set at zone
+                                            init */
+    ngx_http_xngin_gauge_t  *gauge;      /* this worker's slot (NULL: none
+                                            claimed) */
 
     /* "server ... resolve": DNS set refreshed by the group timer */
     ngx_str_t                host;
@@ -399,23 +508,13 @@ struct ngx_http_xngin_group_s {
     ngx_uint_t               max_streams;
     size_t                   send_queue;  /* per-conn out_bytes high-water
                                              (0 = 4*max_frame*max_streams) */
-    ngx_uint_t               shed;        /* async notifies dropped at the
-                                             high-water mark */
-    ngx_uint_t               tap_sent;    /* async response taps opened */
-    ngx_uint_t               tap_trunc;   /* ... ended LAST|TRUNCATED: cut
-                                             at res_body_max, at
-                                             xngin_tap_timeout, at the
-                                             first file-backed buf or at
-                                             the tap share of the send
-                                             queue */
-    ngx_uint_t               tap_dropped; /* ... shed, never opened: no
-                                             conn with caps and room, or
-                                             NOTIFY encode failure */
+    ngx_http_xngin_group_stats_t *stats; /* instance-wide counters in
+                                             the xngin_stats zone, set at
+                                             zone init; a process-local
+                                             block, never reported, when
+                                             the group has no node */
     ngx_uint_t               control_rate;  /* CONTROL ops a conn applies
                                              per second; 0: no limit */
-    ngx_uint_t               control_dropped; /* CONTROL ops over
-                                             control_rate, and bans the
-                                             store had no room for */
     time_t                   control_log; /* last control_dropped log */
 
     unsigned                 blocking:1;  /* serves request inspection
@@ -444,9 +543,6 @@ struct ngx_http_xngin_group_s {
     ngx_uint_t               nwaiting;
     ngx_event_t              wake_ev;     /* posted when a conn gets
                                              ready or an attempt ends */
-    ngx_uint_t               held;        /* requests ever held */
-    ngx_uint_t               held_timeout; /* of them: xngin_timeout ran
-                                             out while still held */
 };
 
 typedef struct {
@@ -617,6 +713,9 @@ struct ngx_http_xngin_ctx_s {
                                                 Range window nginx cut
                                                 from the upstream body,
                                                 tapped from byte 0 */
+    unsigned                  tap_outcome:4; /* ngx_http_xngin_tap_e
+                                                (req ctx, set via the
+                                                resp ctx's parent) */
     size_t                    tap_len;       /* bytes copied to the agent */
     size_t                    tap_max;       /* xngin_res_body_max at
                                                 tap_start */
@@ -990,6 +1089,14 @@ ngx_int_t   ngx_http_xngin_cache_zone_init(ngx_shm_zone_t *shm_zone,
 /* ---------- status endpoint ---------- */
 
 ngx_int_t   ngx_http_xngin_status_handler(ngx_http_request_t *r);
+ngx_int_t   ngx_http_xngin_status_prom_handler(ngx_http_request_t *r);
+ngx_int_t   ngx_http_xngin_stats_zone_add(ngx_conf_t *cf,
+                ngx_http_xngin_main_conf_t *mmcf);
+void        ngx_http_xngin_gauges_claim(ngx_http_xngin_main_conf_t *mmcf,
+                ngx_cycle_t *cycle);
+void        ngx_http_xngin_gauges_release(ngx_http_xngin_main_conf_t *mmcf);
+void        ngx_http_xngin_stats_detach(ngx_http_xngin_main_conf_t *mmcf);
+ngx_uint_t  ngx_http_xngin_stats_reported(ngx_http_xngin_group_t *g);
 
 /* ---------- module glue ---------- */
 

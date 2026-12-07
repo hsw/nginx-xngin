@@ -54,6 +54,14 @@ client ──► nginx worker ──► [access phase] ngx_http_xngin_module
 - **Verdict cache** (`ngx_http_xngin_cache.c`) — optional shm zone
   (`xngin_cache_zone`) rbtree + LRU queue keyed by an engine-side
   `xngin_cache_key` template; agents opt a verdict in with `cache-ttl`.
+- **Status** (`ngx_http_xngin_status.c`) — `xngin_status` JSON or
+  Prometheus output. With an agent group configured the module adds
+  the `xngin_stats` shm zone: per group a block of counters
+  (`ngx_atomic_t`, one per cache line, bumped with an atomic add by
+  every worker), per agent a gauge slot per worker process (claimed by
+  pid at worker start, written with plain stores by its owner only,
+  summed over live pids by the reader). A reload keeps the nodes by
+  name.
 - **Agents** — any process speaking XNAP. Two SDKs provided: `xngin-go`
   and `xngin-rs`. A Python stub (`test/harness/stub_agent.py`) serves as
   the third reference implementation and the test double.

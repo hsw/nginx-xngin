@@ -1686,11 +1686,12 @@ def test_fastcgi_keep_conn_ends_at_end_request(ptap, tmp_path, cl):
     while len(h.held) < 2 and time.time() < end:
         time.sleep(0.05)
     assert len(h.held) == 2, h.held
-    # nginx reads the empty STDOUT meanwhile, and the stub writes its
-    # stats every 0.5 s; the tap's last partial frame goes out only at
-    # its end
+    # nginx reads the empty STDOUT meanwhile; the tap's last partial
+    # frame goes out only at its end
     _wait_notify(s, "/u/k")
-    time.sleep(0.6)
+    wait_stats(s.agents[0], lambda x: any(
+        "/u/k" in (r.get("uri") or "") and r["len"] > 0
+        for r in x["res_streams"]))
     rs = _streams(s, "/u/k")
     assert len(rs) == 1 and rs[0]["len"] > 0, _brief(rs)
     assert not rs[0]["last"] and not rs[0]["aborted"], _brief(rs)

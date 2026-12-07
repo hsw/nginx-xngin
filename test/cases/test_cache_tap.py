@@ -1372,7 +1372,7 @@ def test_hold_denied_after_body_stored_denied_again(cached, proto):
     assert st == 403 and b"0123456789" not in got and tail == b"", st
     assert len(_fetches(be)) == 1, be.hits
 
-    rs = _agent_stream(s, "/h/d")
+    rs = _agent_stream(s, "/h/d", n=2)
     assert len(rs) == 2, rs
     assert all(r["last"] and r["len"] == len(body) for r in rs), rs
     _no_alerts(s)
