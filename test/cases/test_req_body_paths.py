@@ -1,7 +1,9 @@
 """Request-body paths outside the plain single-request upload: a
 subrequest that inherits the parent's body headers, a sequential chain
-where every step streams a body replacement, and an error_page hop
-after nginx failed the body read part-way.
+where every step streams a body replacement, an error_page hop after
+nginx failed the body read part-way, a chunked body over the cap in a
+chain, an agent that dies while the body streams to it, and a chain
+step that fails before it sends anything.
 """
 
 import json
@@ -13,6 +15,8 @@ import time
 import pytest
 
 import stacklib
+from resp_path_util import chunk, raw_exchange, split_responses
+from resp_tap_util import wait_stats
 
 ALLOW = {"default": {"action": "allow"}, "rules": []}
 
@@ -266,3 +270,215 @@ def test_error_page_hop_complete_body_not_truncated(stack, tmp_path):
     assert "body-truncated" not in stats["last_notify"]
     assert stats.get("body_trunc", 0) == 0, stats
     assert stats["last_body"] == "A" * 16
+
+
+# ---- buffered chain body over the cap ----
+
+def _post_chunked(port, path, body, piece=1000):
+    """a well-formed chunked POST in one write; returns the response"""
+    data = (b"POST " + path + b" HTTP/1.1\r\nHost: x\r\n"
+            b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            + b"".join(chunk(body[i:i + piece])
+                       for i in range(0, len(body), piece))
+            + b"0\r\n\r\n")
+    buf, eof, _ = raw_exchange(port, data, timeout=5)
+    assert eof, buf[:200]
+    resps, _ = split_responses(buf)
+    assert len(resps) == 1, buf[:200]
+    return resps[0]
+
+
+@pytest.mark.parametrize("buffer", ["64k", "2k"])
+def test_chained_chunked_body_over_cap_pass(stack, buffer):
+    """A chunked POST over xngin_body_max into a two-step chain under
+    xngin_body_uninspectable pass: a chain cannot stream, so the body
+    is read in full first (in memory, or spilled to a temp file past
+    client_body_buffer_size).  Each step's agent gets the first
+    body_max bytes closed LAST|TRUNCATED, and the upstream still gets
+    the whole body."""
+    s = stack(agents_rules=[ALLOW, ALLOW],
+              extra_groups={"s1": [0], "s2": [1]},
+              loc_group="xngin_group s1;\n            xngin_group s2;",
+              loc_extra="xngin_body_inspect on; xngin_body_max 1k; "
+                        "xngin_body_uninspectable pass; "
+                        f"client_body_buffer_size {buffer};").start()
+    body = b"".join(b"%05d." % i for i in range(2000))[:10000]
+    st, _, got = _post_chunked(s.listen_port, b"/p", body)
+    assert st == 200
+    assert json.loads(got)["body"] == body.decode()
+    for a in s.agents:
+        stats = a.fresh_stats()
+        assert stats.get("notifies", 0) == 1, stats
+        assert stats.get("body_bytes", 0) == 1024, stats
+        assert stats.get("body_trunc", 0) == 1, stats
+        assert stats["last_body"] == body[:1024].decode()
+        # the read is complete before the NOTIFY: it is flagged too
+        assert stats["last_notify"].get("body-truncated") is True
+
+
+# ---- the agent dies during a streamed upload ----
+
+PLAIN = ("location = /__hits__ { proxy_pass http://backend; }\n"
+         "location /plain/ { proxy_pass http://backend; }\n")
+
+
+def _hits(s):
+    st, _, body = s.request("/__hits__")
+    assert st == 200
+    return json.loads(body)["hits"]
+
+
+@pytest.mark.parametrize("fail", ["close", "open"])
+def test_agent_dies_mid_upload_fail_policy_after_upload(stack, fail):
+    """The agent dies while a body streams to it.  The body cannot be
+    replayed on another conn, so the fail policy applies once the
+    upload is in, and not before: the client gets its answer after the
+    last byte (a request pipelined behind the body is answered next, in
+    order), close answers 503 without reaching the upstream, open
+    passes the whole body upstream; $xngin_error is down."""
+    s = stack(agents_rules=[ALLOW], fail=fail, timeout="5s",
+              loc_extra="xngin_body_inspect on; xngin_body_max 16k;",
+              loc_blocks=PLAIN).start()
+    a = s.agents[0]
+    hits = _hits(s)
+    body = b"".join(b"%05d." % i for i in range(1000))[:6000]
+    c = socket.create_connection(("127.0.0.1", s.listen_port), timeout=5)
+    try:
+        c.sendall(b"POST /up HTTP/1.1\r\nHost: x\r\n"
+                  b"Content-Length: %d\r\n\r\n" % len(body) + body[:2000])
+        st = wait_stats(a, lambda x: x.get("body_bytes", 0) >= 2000)
+        assert st.get("body_bytes", 0) >= 2000, st
+        a.kill()
+        conns = stacklib.poll(
+            lambda: s.status()["groups"][0]["agents"][0]["conns"],
+            lambda cs: not any(x["ready"] for x in cs), 5)
+        assert not any(x["ready"] for x in conns), conns
+        # the engine knows the agent is gone: still no answer while
+        # the upload is short of its last byte
+        c.settimeout(0.3)
+        try:
+            early = c.recv(65536)
+        except socket.timeout:
+            early = None
+        assert early is None, f"answered mid-upload: {early[:200]!r}"
+        c.settimeout(5)
+        c.sendall(body[2000:] + b"GET /plain/next HTTP/1.1\r\nHost: x\r\n"
+                  b"Connection: close\r\n\r\n")
+        buf = b""
+        while True:
+            d = c.recv(65536)
+            if not d:
+                break
+            buf += d
+    finally:
+        c.close()
+    resps, tail = split_responses(buf)
+    assert [r[0] for r in resps] == [503 if fail == "close" else 200,
+                                     200], buf[:300]
+    assert tail == b"", tail[:100]
+    assert json.loads(resps[1][2])["path"] == "/plain/next"
+    if fail == "open":
+        assert json.loads(resps[0][2])["body"] == body.decode()
+    log = s.wait_log("err=down")
+    assert [ln.split(" act=")[0] for ln in log.splitlines()
+            if "err=down" in ln] == [str(resps[0][0])], log
+    # the upstream saw /plain/next, and /up only when failing open
+    assert _hits(s) == hits + (1 if fail == "close" else 2)
+
+
+# ---- a chain step that fails inline ----
+
+# two xngin_var values far past the per-var allowance of the
+# precomputed NOTIFY size: even the slim NOTIFY is over 4 KiB
+BIG = "".join(f"{i:05d}." for i in range(600))[:3000]
+BIG_VARS = f'xngin_var big1 "{BIG}"; xngin_var big2 "{BIG}";'
+CAPPED = {"default": {"action": "allow"}, "rules": [],
+          "hello_seq": [{"max_frame": 4096}] * 16}
+DENY_EVIL = {"default": {"action": "allow"}, "rules": [
+    {"match": {"uri_contains": "/p", "body_contains": "evil"},
+     "verdict": {"action": "deny", "status": 403}}]}
+
+
+def _post_inline(port, body):
+    """a POST whose body comes in the same write as its headers, so
+    nginx reads it whole inside the phase handler"""
+    buf, eof, _ = raw_exchange(
+        port, b"POST /p HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n"
+        b"Content-Type: text/plain\r\nConnection: close\r\n\r\n%s"
+        % (len(body), body), timeout=5)
+    assert eof, buf[:200]
+    resps, _ = split_responses(buf)
+    assert len(resps) == 1, buf[:200]
+    return resps[0]
+
+
+def _conn_ids(a):
+    """(conns accepted, seqs of the conns open now) at the stub"""
+    st = a.fresh_stats()
+    return st["conns"], st["live"]
+
+
+def _same_conns(a, before):
+    """the stub's conns after a short window: a close is seen at once,
+    a reconnect after it as a new seq; both must be absent"""
+    after = stacklib.poll(lambda: _conn_ids(a), lambda x: x != before,
+                          0.5)
+    assert before[1], before
+    assert after == before, (before, after)
+
+
+def _chain_stack(stack, step1):
+    return stack(agents_rules=[CAPPED, DENY_EVIL],
+                 extra_groups={"s1": [0], "s2": [1]},
+                 loc_group=f"xngin_group s1 {step1};\n"
+                           "            xngin_group s2;",
+                 timeout="5s", fail="close", loc_blocks=PLAIN,
+                 loc_extra="xngin_body_inspect on; " + BIG_VARS).start()
+
+
+def test_chain_step_over_frame_cap_fails_close(stack):
+    """Step 1's NOTIFY cannot fit its agent's 4 KiB frame cap, even
+    slim: the step fails locally, inside the phase handler, without
+    sending anything.  Under fail close the request is answered 503 at
+    once, step 2 is never asked, the upstream never sees the request,
+    and step 1's agent conn stays up."""
+    s = _chain_stack(stack, "fail=close")
+    hits = _hits(s)
+    conns = [_conn_ids(a) for a in s.agents]
+    st, _, _ = _post_inline(s.listen_port, b"harmless")
+    assert st == 503
+    log = s.wait_log("err=down")
+    assert [ln.split(" rtt=")[0] for ln in log.splitlines()
+            if "err=down" in ln] == ["503 act=- score=0 err=down"], log
+    assert _hits(s) == hits
+    for a, before in zip(s.agents, conns):
+        stats = a.fresh_stats()
+        assert stats.get("notifies", 0) == 0, stats
+        _same_conns(a, before)
+
+
+def test_chain_step_over_frame_cap_fails_open(stack):
+    """Step 1 fails open the same way: step 2 decides alone.  Its
+    agent gets the NOTIFY (big vars intact) and the whole body, its
+    deny applies, and its allow passes the body upstream; step 1's
+    agent gets nothing and its conn stays up.  $xngin_error keeps the
+    failed step's down."""
+    s = _chain_stack(stack, "fail=open")
+    hits = _hits(s)
+    conns = _conn_ids(s.agents[0])
+    st, _, _ = _post_inline(s.listen_port, b"evil")
+    assert st == 403
+    st, _, body = _post_inline(s.listen_port, b"harmless")
+    assert st == 200
+    assert json.loads(body)["body"] == "harmless"
+    assert _hits(s) == hits + 1
+    stats = s.agents[1].fresh_stats()
+    assert stats.get("notifies", 0) == 2, stats
+    assert stats["last_body"] == "harmless"
+    assert stats["last_notify"]["vars"] == [["big1", BIG], ["big2", BIG]]
+    a0 = s.agents[0].fresh_stats()
+    assert a0.get("notifies", 0) == 0, a0
+    _same_conns(s.agents[0], conns)
+    log = s.wait_log(lambda t: t.count("err=down") >= 2)
+    assert [ln.split(" score=")[0] for ln in log.splitlines()
+            if "err=down" in ln] == ["403 act=deny", "200 act=allow"], log
