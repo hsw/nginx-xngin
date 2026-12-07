@@ -399,8 +399,8 @@ counted request. With a master process reloads behave as above.
   worker has its own); another worker answers with its own list. The
   agent gauges are the sum over every worker's list. `draining`: the
   agent sent DISCON; the conn takes no new request and closes once the
-  ones in flight end (`ready` stays true, and it counts in
-  `conns_ready`).
+  ones in flight end and what is queued for the agent is written
+  (`ready` stays true, and it counts in `conns_ready`).
 - `cache`: the verdict cache (`xngin_cache_zone`).
 - Group names and addresses are JSON-escaped; `addr` is the `server`
   argument as written.

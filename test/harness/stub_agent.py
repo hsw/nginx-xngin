@@ -35,6 +35,8 @@ after_hex: these exact bytes go out right after the verdict (and its
 controls), in the same write. then_held (with raw_hex): the verdicts
 held so far go out right after the raw bytes. held_after: the verdicts
 held so far go out after this one (and its after_hex), not before.
+body_delay_ms (with hold and stream_body): the BODY frame goes out
+that long after its held verdict is released, in a write of its own.
 early (NOTIFY with a body): the verdict goes out on the NOTIFY;
 early "body": on the first BODY frame that is not the last one.
 
@@ -47,6 +49,10 @@ Misbehaving-agent hooks (top-level rules keys):
       live conn sends N PINGs carrying S data bytes (after it stops
       reading when "stall"), then a frame of unassigned type 0x63 as an
       end marker (the engine logs "unknown frame type 99")
+  "usr1_hex": "..."  on SIGUSR1 every live conn writes these bytes, even
+      while it is not reading (stall, stall_ms), before any ping_burst
+  "usr2_resume": true  on SIGUSR2 every live conn reads again after a
+      stall or stall_ms
 
 Stats file is rewritten atomically (temp file + rename) every 50 ms:
 {"seq": N, "gen": G, "notifies": N, ...}; "seq" counts the writes,
@@ -289,6 +295,7 @@ class Conn:
         self.next_fid = {}
         self.w = None
         self.close_after = False   # hello_seq "close"
+        self.held_later = []  # (delay_ms, bytes): held BODY frames
         self.held = b""     # behavior.hold: verdicts sent with the next
 
     def hello_frame(self, max_frame=16384, max_streams=None):
@@ -675,6 +682,7 @@ class Conn:
             out = bytes.fromhex(behavior["raw_hex"])
             if behavior.get("then_held"):
                 out, self.held = out + self.held, b""
+                self.release_later()
             return out
         if behavior.get("delay_ms"):
             await asyncio.sleep(behavior["delay_ms"] / 1000)
@@ -686,9 +694,13 @@ class Conn:
             if id(rule) in controls_sent:
                 controls = []
             controls_sent.add(id(rule))
+        body = self.enc_stream_body(sid, behavior)
+        if behavior.get("hold") and behavior.get("body_delay_ms"):
+            self.held_later.append((behavior["body_delay_ms"], body))
+            body = b""
         out = (xnap.enc_frame(xnap.FT_VERDICT, xnap.FL_FIN, sid, 0,
                               payload)
-               + self.enc_stream_body(sid, behavior)
+               + body
                + self.enc_controls(controls)
                + bytes.fromhex(behavior.get("after_hex", "")))
         if behavior.get("hold"):
@@ -698,7 +710,20 @@ class Conn:
             out, self.held = out + self.held, b""
         else:
             out, self.held = self.held + out, b""
+        self.release_later()
         return out
+
+    def release_later(self):
+        """held BODY frames (body_delay_ms) go out that long after the
+        verdicts they were held with"""
+        loop = asyncio.get_running_loop()
+        for delay, data in self.held_later:
+            loop.call_later(delay / 1000, self.write_late, data)
+        self.held_later = []
+
+    def write_late(self, data):
+        if self.w is not None and not self.w.is_closing():
+            self.w.write(data)
 
     async def decide_res(self, sid, st):
         """Verdict for an http-response stream: rules under "res_rules",
@@ -875,14 +900,27 @@ async def main():
     if args.stats:
         asyncio.create_task(stats_writer(args.stats))
 
-    if rules.get("ping_burst"):
+    if rules.get("ping_burst") or rules.get("usr1_hex"):
         import signal
 
         def burst():
             for c in list(live_conns):
-                asyncio.ensure_future(c.ping_burst(rules["ping_burst"]))
+                if rules.get("usr1_hex"):
+                    c.write_late(bytes.fromhex(rules["usr1_hex"]))
+                if rules.get("ping_burst"):
+                    asyncio.ensure_future(c.ping_burst(rules["ping_burst"]))
         asyncio.get_running_loop().add_signal_handler(signal.SIGUSR1,
                                                       burst)
+
+    if rules.get("usr2_resume"):
+        import signal
+
+        def resume():
+            for c in list(live_conns):
+                c.stalled = False
+                c.stall_until = 0.0
+        asyncio.get_running_loop().add_signal_handler(signal.SIGUSR2,
+                                                      resume)
 
     print(f"stub-agent listening on {args.listen}", flush=True)
     async with srv:

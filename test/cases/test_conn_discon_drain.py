@@ -1,7 +1,8 @@
 """DISCON drains the agent's conn: no new stream goes to it, the streams
 in flight on it still get their verdicts (or their xngin_timeout), and
-the engine closes it once the last one ends, then connects again. A
-DISCON with nothing in flight closes the conn at once. An agent that
+the engine closes it once the last one has ended and what is queued for
+the agent is written, then connects again. A DISCON with no stream open
+and nothing queued closes the conn at once. An agent that
 closes the conn while it drains fails or retries the rest like on any
 lost conn."""
 
@@ -14,6 +15,7 @@ import time
 import pytest
 
 import stacklib
+from resp_tap_util import Backend, raw_get, wait_stats
 import xnap
 
 LOG_FORMAT = ("log_format dlog "
@@ -220,29 +222,96 @@ def test_silent_agent_after_discon_times_out(stack, fail, want):
 def test_streamed_body_replacement_on_a_draining_conn(stack):
     """after the DISCON the conn's only stream is /bstream's, whose
     held body-stream verdict then arrives: the stream leaves the table
-    and is added back for the BODY frames.  The drain does not end in
-    between: the request gets the replaced body, and the conn closes
-    only after it"""
+    and is added back for the BODY frame, which comes 3 s later.  In
+    between the conn keeps draining with that one stream, and sends no
+    PING ahead of its interval; then the request gets the replaced
+    body and the conn closes"""
     rules = {"default": {"action": "allow"}, "rules": [
         {"match": {"uri_contains": "/bye"}, "verdict": {"action": "allow"},
          "behavior": {"after_hex": DISCON.hex(), "held_after": True}},
         {"match": {"uri_contains": "/bstream"},
          "verdict": {"action": "allow", "body_stream": True},
-         "behavior": {"hold": True, "stream_body": "REPLACED-BODY"}}]}
-    s = _stack(stack, [rules], timeout="3s", fail="close",
+         "behavior": {"hold": True, "stream_body": "REPLACED-BODY",
+                      "body_delay_ms": 3000}}]}
+    s = _stack(stack, [rules], timeout="5s", fail="close",
                loc_extra="xngin_body_inspect on; xngin_body_replace on;")
     a = s.agents[0]
     bs = _Bg(s, "/bstream", method="POST", data=b"original")
-    _wait_streams(s, a.addr, 1)
+    # the stub has /bstream's whole body, so its verdict is held
+    st = stacklib.poll(lambda: a.fresh_stats(),
+                       lambda x: x["req_last"] >= 1, 3.0)
+    assert st["req_last"] >= 1, st
+    pings = st["pings"]
     t0 = time.monotonic()
     assert s.request("/bye")[0] == 200
+    time.sleep(0.5)
+    cs = _conns(s, a.addr)
+    assert len(cs) == 1 and cs[0]["draining"] and cs[0]["streams"] == 1, cs
     st, end = bs.join()
     assert st == 200, st
-    assert end - t0 < 1.5, f"/bstream took {end - t0:.2f}s"
+    assert end - t0 >= 2.9, f"/bstream took {end - t0:.2f}s"
     assert json.loads(bs.body)["body"] == "REPLACED-BODY", bs.body
     _wait_ready(s, a)
-    assert a.fresh_stats()["conns"] == 2
+    st = a.fresh_stats()
+    assert st["conns"] == 2
+    # no PING before ping_interval (10 s), on either conn
+    assert st["pings"] == pings, st["pings"]
     assert "conn drained after DISCON, closing" in s.error_log()
+
+
+def test_discon_waits_for_a_queued_tap_tail(stack):
+    """the agent stops reading; a response tap queues all its frames,
+    LAST included, and frees its stream; then the DISCON comes with no
+    stream open but frames still queued.  The conn drains instead of
+    closing: once the agent reads again it gets the whole tap, LAST
+    included, and only then does the conn close and connect again"""
+    # past what the socket buffers take, under half the send queue
+    src = (b"<html>" + b"x" * (6 << 20) + b"</html>")
+    rules = {"default": {"action": "allow"}, "rules": [],
+             "rcvbuf": 1024, "usr1_hex": DISCON.hex(), "usr2_resume": True,
+             "res_rules": [{"match": {"uri_contains": "/t/stall"},
+                            "behavior": {"stall": True}}]}
+    ct = {"Content-Type": "text/html"}
+    be = Backend({"/t/stall": {"headers": ct, "body": b"<html>s</html>"},
+                  "/t/big": {"headers": ct, "body": src}})
+    try:
+        s = _stack(stack, [rules], timeout="8s",
+                   group_extra="send_queue 32m;",
+                   loc_blocks="location /t/ { xngin_group waf; "
+                              "xngin_response async; "
+                              "xngin_res_body_max 8m; "
+                              f"proxy_pass http://127.0.0.1:{be.port}; }}\n")
+        a = s.agents[0]
+        assert raw_get(s.listen_port, "/t/stall")[0] == 200
+        # the stub read /t/stall's LAST: it stops reading until SIGUSR2
+        st = wait_stats(a, lambda x: any(
+            "/t/stall" in (r.get("uri") or "") and r["last"]
+            for r in x["res_streams"]))
+        assert any("/t/stall" in (r.get("uri") or "") and r["last"]
+                   for r in st["res_streams"]), st["res_streams"]
+        st, _, body, _ = raw_get(s.listen_port, "/t/big", timeout=10)
+        assert st == 200 and body == src
+        cs = stacklib.poll(lambda: _conns(s, a.addr),
+                           lambda cs: cs and cs[0]["streams"] == 0
+                           and cs[0]["out_bytes"] > 0, 2.0)
+        assert cs[0]["streams"] == 0 and cs[0]["out_bytes"] > 0, cs
+        os.kill(a.proc.pid, signal.SIGUSR1)
+        cs = stacklib.poll(lambda: _conns(s, a.addr),
+                           lambda cs: cs and cs[0]["draining"], 2.0)
+        assert cs[0]["draining"] and cs[0]["streams"] == 0, cs
+        assert cs[0]["out_bytes"] > 0, cs
+        os.kill(a.proc.pid, signal.SIGUSR2)
+        st = wait_stats(a, lambda x: any(
+            "/t/big" in (r.get("uri") or "") and r["last"]
+            for r in x["res_streams"]), 10.0)
+        rs = [r for r in st["res_streams"] if "/t/big" in (r.get("uri") or "")]
+        assert len(rs) == 1 and rs[0]["last"], rs
+        assert rs[0]["len"] == len(src) and not rs[0]["trunc"], rs
+        _wait_ready(s, a)
+        assert a.fresh_stats()["conns"] == 2
+        assert "conn drained after DISCON, closing" in s.error_log()
+    finally:
+        be.close()
 
 
 def test_discon_nested_past_the_cap_closes_at_once(stack):
