@@ -85,9 +85,11 @@ def test_dns_failure_keeps_addresses(dns_stub, stack):
     assert s.request("/kept")[0] == 403
     assert _line(s, "/kept") == f"403 err=- agent={name}"
 
-    # the agent drops the conn: the reconnect goes to the kept address
+    # the agent drops the conn with a DISCON, which drains it: the
+    # request it answers waits for its timeout, then the conn closes
+    # and the reconnect goes to the kept address
     assert s.request("/discon")[0] == 503
-    assert _line(s, "/discon") == f"503 err=down agent={name}"
+    assert _line(s, "/discon") == f"503 err=timeout agent={name}"
     st = stacklib.poll(a.fresh_stats, lambda st: st["conns"] >= 2, 3.0)
     assert st["conns"] == 2, st
     _wait_ready(s, name)
