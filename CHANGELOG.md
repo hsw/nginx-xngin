@@ -426,6 +426,13 @@
   (and is not stored) either way
 - `xngin_status` JSON escapes group names and agent addresses; a quote
   or backslash in one produced invalid JSON
+- An agent that read slowly but steadily had its conn closed as
+  stalled ("send queue stalled") once requests had been queued for it
+  for 30 s, though bytes went out the whole time. The 30 s window still
+  starts when request (non-tap) bytes are first queued, but now
+  restarts on every write to the agent; the check, on the ping timer,
+  closes the conn only when nothing was written for 30 s. `send_queue`
+  still bounds a slow agent's backlog
 - A DISCON from an agent closed its conn without a word in error.log.
   The engine now logs the agent, the DISCON's `code` and its `reason`
   (cut at 256 bytes, bytes outside printable ASCII shown as `?`): at
@@ -465,6 +472,10 @@
   `[emerg]`: the group's TLS context had no log for the SSL error
   report. A reload to such a config took the running master down; it
   now logs the `[emerg]` and keeps serving the old config
+- A deny answered from the verdict cache cut the Content-Type to 256
+  bytes and `$xngin_reason` to 1024 bytes, so a hit could differ from
+  the live deny it was stored from. Both are now stored whole; a
+  verdict too large for a cache entry is not cached, as before
 - A request with an invalid chunked body that the module answered
   itself is now answered at once and the connection closes, as with
   stock nginx: a deny with a custom body gets the 400 a stock content
