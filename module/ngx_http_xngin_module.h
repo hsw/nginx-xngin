@@ -102,10 +102,12 @@ typedef ngx_http_core_loc_conf_t  ngx_http_xngin_loc_t;
 #define XNAP_FL_ABORT  0x02
 
 /* frame-specific flags */
-#define XNAP_FL_NOTIFY_HAS_BODY (1 << 8)
-#define XNAP_FL_NOTIFY_ASYNC    (1 << 9)
-#define XNAP_FL_BODY_LAST       (1 << 8)
-#define XNAP_FL_BODY_TRUNCATED  (1 << 9)
+#define XNAP_FL_NOTIFY_HAS_BODY  (1 << 8)
+#define XNAP_FL_NOTIFY_ASYNC     (1 << 9)
+/* BODY is the upstream body from byte 0, not the client's Range window */
+#define XNAP_FL_NOTIFY_FULL_BODY (1 << 10)
+#define XNAP_FL_BODY_LAST        (1 << 8)
+#define XNAP_FL_BODY_TRUNCATED   (1 << 9)
 
 /* capabilities */
 #define XNAP_CAP_BODY   0x01
@@ -612,6 +614,10 @@ struct ngx_http_xngin_ctx_s {
                                                 upstream input (the pipe
                                                 filter); the body filter
                                                 only watches for the end */
+    unsigned                  tap_full_body:1; /* NOTIFY FULL_BODY: a
+                                                Range window nginx cut
+                                                from the upstream body,
+                                                tapped from byte 0 */
     size_t                    tap_len;       /* bytes copied to the agent */
     size_t                    tap_max;       /* xngin_res_body_max at
                                                 tap_start */

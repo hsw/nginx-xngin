@@ -150,8 +150,12 @@ Frame-specific flags (bits 8+):
 |--------|-----|--------------|------------------------------------------|
 | NOTIFY | 8   | HAS_BODY     | BODY frames follow                       |
 | NOTIFY | 9   | ASYNC        | verdict must not block the request       |
+| NOTIFY | 10  | FULL_BODY    | BODY is the upstream body from byte 0, not the client's Range window (§4.5.1) |
 | BODY   | 8   | LAST         | final body chunk                         |
 | BODY   | 9   | TRUNCATED    | the body is partial: it exceeded the capture cap, the request-body read failed part-way, or, in a response tap, the copy stopped early (§4.5.1) |
+
+Unknown flag bits MUST be ignored: a receiver acts on the bits it knows
+and does not reject a frame for one it does not.
 
 ### 3.4 Stream and frame ids
 
@@ -433,12 +437,12 @@ engine used to enforce:
 | `src-ip`      | IPV4 / IPV6 | client address; absent for a non-IP client (Unix socket) |
 | `headers`     | KVL     | response headers, lower-cased names; filtered by `xngin_header_include`/`xngin_header_exclude` except `content-encoding`, which is always sent when present at capture |
 | `content-type`| STR     | response Content-Type, when set; not filtered |
-| `content-length` | UINT64 | response Content-Length, when known; not filtered; absent in a tap when the request carries `Range` and the response is a `200` nginx could range itself |
+| `content-length` | UINT64 | response Content-Length, when known; not filtered; absent in a tap when the request carries `Range` and the response is a `200` nginx could range itself, unless the tap copies a live buffered upstream body at the upstream input: that copy starts at byte 0 and this is the full upstream length (a `206` nginx cuts from it carries `FULL_BODY`, §4.5.1) |
 | `req-headers` | KVL     | request headers (filtered), for correlation; dropped when the NOTIFY would exceed `max-frame-size` |
 | `ja4`         | STR     | client JA4, when the ClientHello was captured (`xngin_tls_inspect`) |
 | `ja4one`      | STR     | client JA4one, same rule as `ja4`            |
 | `vars`        | KVL     | the same `xngin_var` set as the request      |
-| `body-len`    | UINT64  | declared Content-Length when known (wire bytes); absent like `content-length` |
+| `body-len`    | UINT64  | declared Content-Length when known (wire bytes); absent, or the full upstream length, like `content-length` |
 
 Response BODY frames follow with `LAST` on the final chunk (or a lone
 `body-len`-less NOTIFY when the response was empty). As with

@@ -1932,15 +1932,22 @@ dropped:
 }
 
 
-/* nginx's range filter answered a multi-range request with a
-   multipart/byteranges 206 built from a 200 (an upstream's own 206
-   never gets the range ctx) */
+/* nginx's range filter answered the Range with a 206 it cuts from a
+   200 (an upstream's own 206 never gets the range ctx) */
 static ngx_uint_t
-ngx_http_xngin_tap_multirange(ngx_http_request_t *r)
+ngx_http_xngin_tap_ranged(ngx_http_request_t *r)
 {
     return r->headers_out.status == NGX_HTTP_PARTIAL_CONTENT
            && ngx_http_get_module_ctx(r, ngx_http_range_body_filter_module)
-              != NULL
+              != NULL;
+}
+
+
+/* ... as a multipart/byteranges body */
+static ngx_uint_t
+ngx_http_xngin_tap_multirange(ngx_http_request_t *r)
+{
+    return ngx_http_xngin_tap_ranged(r)
            && ngx_http_xngin_ct_byteranges(&r->headers_out.content_type);
 }
 
@@ -1972,14 +1979,19 @@ ngx_http_xngin_tap_open(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
         goto drop;
     }
 
+    /* a Range window nginx cuts from the upstream body: a tap at the
+       upstream input copies that body from byte 0, whatever window the
+       client gets, and says so (FULL_BODY) */
+    rctx->tap_full_body = rctx->tap_input && ngx_http_xngin_tap_ranged(r);
+
     /* the NOTIFY takes the tap share of the send queue like any tap
        frame (conn_tap_room); the pick saw the queue without it.  A
        multipart/byteranges body nginx's range filter built below us
        would follow a NOTIFY with the original Content-Type and no
-       boundary: not tapped */
+       boundary: not tapped, unless the tap carries the upstream body */
     if (conn->down || conn->pc.connection == NULL
         || !ngx_http_xngin_conn_tap_room(conn, rctx->tap_pkt)
-        || ngx_http_xngin_tap_multirange(r))
+        || (!rctx->tap_full_body && ngx_http_xngin_tap_multirange(r)))
     {
         conn->agent->group->tap_dropped++;
         goto drop;
@@ -1994,7 +2006,8 @@ ngx_http_xngin_tap_open(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
     ngx_xnap_wbuf_varint(&wb, r->headers_out.status);
 
     flags = XNAP_FL_NOTIFY_ASYNC
-            | (rctx->body_stream ? XNAP_FL_NOTIFY_HAS_BODY : 0);
+            | (rctx->body_stream ? XNAP_FL_NOTIFY_HAS_BODY : 0)
+            | (rctx->tap_full_body ? XNAP_FL_NOTIFY_FULL_BODY : 0);
 
     ngx_http_xngin_stream_add(conn, rctx->stream_id, rctx);
 
@@ -2311,6 +2324,17 @@ ngx_http_xngin_tap_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *rctx,
             }
         }
 
+        return;
+    }
+
+    if (rctx->tap_full_body) {
+        /* the NOTIFY promised the upstream body from byte 0, but the
+           upstream input was never hooked (no memory for the hook, or
+           nginx ended the upstream before its input filter init): the
+           body filter sees only the client's window, which never goes
+           out under the marker */
+        ngx_http_xngin_tap_last(rctx, XNAP_FL_BODY_LAST
+                                      | XNAP_FL_BODY_TRUNCATED);
         return;
     }
 
@@ -3548,9 +3572,11 @@ ngx_http_xngin_resp_dispatch(ngx_http_xngin_ctx_t *rctx)
 
     /* a Range nginx answers itself: still 200 + full length here, but
        the body filter sees the window (a multipart one is not tapped,
-       tap_open): claim no length */
-    if (rctx->tap && r->headers_in.range && r->allow_ranges
-        && r->headers_out.status == NGX_HTTP_OK)
+       tap_open): claim no length.  A tap at the upstream input carries
+       the upstream body from byte 0 (FULL_BODY, tap_open): its length
+       stays */
+    if (rctx->tap && !rctx->tap_input && r->headers_in.range
+        && r->allow_ranges && r->headers_out.status == NGX_HTTP_OK)
     {
         blen = -1;
     }

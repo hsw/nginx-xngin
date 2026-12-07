@@ -296,6 +296,13 @@ def _check_tap(rs, body, cap=CAP):
     assert r["sha"] == sha(body[:n]), _brief(rs)
 
 
+def _check_full_body(r, body):
+    """the NOTIFY says the BODY frames carry the upstream body from byte
+    0 (FULL_BODY) and gives its full length"""
+    assert r["full_body"], _brief([r])
+    assert r["content_length"] == r["body_len"] == len(body), r
+
+
 def _observed(s, key, body):
     """X-Cache of the observer for key: HIT when the entry was stored"""
     st, hd, got, _ = _get(s.listen_port, f"/o/{key}?k={key}")
@@ -408,7 +415,9 @@ def test_range_window_tapped_to_upstream_end(itap, kind):
         gate.set()
         c.close()
 
-    _check_tap(_ended(s, f"{loc}w"), body)
+    rs = _ended(s, f"{loc}w")
+    _check_tap(rs, body)
+    _check_full_body(rs[0], body)
     if kind == "cache":
         assert _observed(s, "w", body) == "HIT"
     assert group_stat(s)["tap_trunc"] == 0
@@ -1271,4 +1280,163 @@ def test_limit_rate_client_spill(itap):
     assert st == 200 and got == body and tail == b"", (st, hd)
     _check_tap(rs, body)
     assert t_tap + 0.5 < t_client, (t_tap, t_client)
+    _no_alerts(s)
+
+
+# ---- Range marker FULL_BODY ---------------------------------------------
+
+ETAG = '"v1"'
+
+
+@pytest.mark.parametrize("rng", ["bytes=100-199", "bytes=-50"],
+                         ids=["mid", "suffix"])
+@pytest.mark.parametrize("kind", ["cache", "force_ranges"])
+def test_range_full_body_marker(itap, kind, rng):
+    """a Range nginx answers from the upstream's 200 (a cacheable MISS,
+    or an uncached response under proxy_force_ranges): the NOTIFY
+    carries FULL_BODY and the full upstream length in content-length
+    and body-len, the BODY frames carry the body from byte 0 and the tap
+    ends LAST; the client gets the same 206 window as through
+    xngin_response off, and the cacheable response is stored whole"""
+    body = body_of(SMALL)
+    loc, twin, hdrs = (("/t/", "/f/", RANGES) if kind == "cache"
+                       else ("/r/", "/rf/", NOCC))
+    be, s = itap(_routes("m", _reply(body, headers=hdrs), loc, twin, "/o/"))
+    want = _get(s.listen_port, f"{twin}m?k=x", {"Range": rng})
+    assert want[0] == 206 and want[3] == b"", want[:2]
+    st, hd, got, tail = _get(s.listen_port, f"{loc}m?k=m", {"Range": rng})
+    assert (st, _cmp(hd), got, tail) == (want[0], _cmp(want[1]), want[2],
+                                         want[3])
+
+    rs = _ended(s, f"{loc}m")
+    _check_tap(rs, body)
+    _check_full_body(rs[0], body)
+    assert rs[0]["status"] == 206, _brief(rs)
+    assert rs[0]["content_type"] == "text/html", rs[0]
+    if kind == "cache":
+        assert _observed(s, "m", body) == "HIT"
+    _no_alerts(s)
+
+
+def test_range_full_body_over_cap(itap):
+    """a window past the cap on a cacheable MISS: the agent gets the
+    upstream body from byte 0 up to the cap (LAST|TRUNCATED), not the
+    client's window, under FULL_BODY with the full length"""
+    body = body_of(BIG)
+    be, s = itap(_routes("m", _reply(body, headers=RANGES), "/t/", "/o/"))
+    rng = f"bytes={2 * CAP}-{2 * CAP + 99}"
+    st, hd, got, tail = _get(s.listen_port, "/t/m?k=m", {"Range": rng})
+    assert st == 206 and got == body[2 * CAP:2 * CAP + 100], (st, hd)
+    rs = _ended(s, "/t/m")
+    _check_tap(rs, body)
+    _check_full_body(rs[0], body)
+    assert _observed(s, "m", body) == "HIT"
+    _no_alerts(s)
+
+
+@pytest.mark.parametrize("kind", ["cache", "force_ranges"])
+def test_range_multi_full_body(itap, kind):
+    """a multi-range request on a live upstream's 200.  nginx ranges a
+    cacheable MISS or a proxy_force_ranges response as a single range
+    only, so it answers 200 with the whole body: the tap carries it
+    with the full length and no marker.  Where a build answers with a
+    multipart/byteranges 206 instead, that is tapped as one body from
+    byte 0 under FULL_BODY with the upstream Content-Type.  Either way
+    the client gets what it gets through xngin_response off"""
+    body = body_of(SMALL)
+    loc, twin, hdrs = (("/t/", "/f/", RANGES) if kind == "cache"
+                       else ("/r/", "/rf/", NOCC))
+    rng = "bytes=0-9,100-199"
+    be, s = itap(_routes("m", _reply(body, headers=hdrs), loc, twin))
+    want = _get(s.listen_port, f"{twin}m?k=x", {"Range": rng})
+    assert want[0] in (200, 206) and want[3] == b"", want[:2]
+    st, hd, got, tail = _get(s.listen_port, f"{loc}m?k=m", {"Range": rng})
+    assert (st, _cmp(hd), got, tail) == (want[0], _cmp(want[1]), want[2],
+                                         want[3])
+
+    rs = _ended(s, f"{loc}m")
+    _check_tap(rs, body)
+    r = rs[0]
+    assert r["status"] == want[0] and r["content_type"] == "text/html", r
+    if want[0] == 200:
+        assert not r["full_body"], _brief(rs)
+        assert r["content_length"] == r["body_len"] == len(body), r
+    else:
+        _check_full_body(r, body)
+    _no_alerts(s)
+
+
+def test_range_upstream_206_no_marker(itap):
+    """the upstream answers the client's Range itself (uncached, Range
+    forwarded): its 206 is the whole upstream body, tapped as before
+    with the window's length and no marker"""
+    body = body_of(SMALL)
+    win = body[100:200]
+    rh = dict(NOCC, **{"Content-Range": f"bytes 100-199/{len(body)}"})
+    be, s = itap({"/u/p": _reply(win, headers=rh, status=206)})
+    st, hd, got, tail = _get(s.listen_port, "/u/p",
+                             {"Range": "bytes=100-199"})
+    assert st == 206 and got == win and tail == b"", (st, hd)
+    assert be.req_headers[-1].get("range") == "bytes=100-199"
+    rs = _ended(s, "/u/p")
+    _check_tap(rs, win)
+    r = rs[0]
+    assert not r["full_body"], _brief(rs)
+    assert r["content_length"] == r["body_len"] == len(win), r
+    _no_alerts(s)
+
+
+@pytest.mark.parametrize("kind", ["cache", "force_ranges"])
+def test_range_if_range_mismatch_no_marker(itap, kind):
+    """If-Range names another entity tag: nginx ignores the Range and
+    sends the whole 200.  No marker; the NOTIFY carries the full length
+    (the tap sees the upstream body under the input tap)"""
+    body = body_of(SMALL)
+    loc, twin, hdrs = (("/t/", "/f/", RANGES) if kind == "cache"
+                       else ("/r/", "/rf/", NOCC))
+    hdrs = dict(hdrs, ETag=ETAG)
+    req = {"Range": "bytes=100-199", "If-Range": '"v2"'}
+    be, s = itap(_routes("m", _reply(body, headers=hdrs), loc, twin))
+    want = _get(s.listen_port, f"{twin}m?k=x", req)
+    assert want[0] == 200 and want[2] == body, want[:2]
+    st, hd, got, tail = _get(s.listen_port, f"{loc}m?k=m", req)
+    assert (st, _cmp(hd), got, tail) == (want[0], _cmp(want[1]), want[2],
+                                         want[3])
+    rs = _ended(s, f"{loc}m")
+    _check_tap(rs, body)
+    r = rs[0]
+    assert not r["full_body"], _brief(rs)
+    assert r["content_length"] == r["body_len"] == len(body), r
+    _no_alerts(s)
+
+
+@pytest.mark.parametrize("rng", ["bytes=100-199", "bytes=0-9,100-199"],
+                         ids=["single", "multi"])
+def test_range_unbuffered_force_ranges_window(itap, rng):
+    """proxy_force_ranges under proxy_buffering off: no upstream input
+    tap, so no marker.  A 206 is tapped as the client's window with no
+    length, as before; a 200 (nginx ranges a single range only there)
+    is tapped whole, still without a length (the NOTIFY is built before
+    the range filter decides); a multipart 206 is not tapped"""
+    body = body_of(SMALL)
+    unb = "proxy_force_ranges on; proxy_buffering off; "
+    be, s = itap(_routes("m", _reply(body, headers=NOCC), "/rb/", "/rbf/"),
+                 locs_more=(f"location /rb/ {{ {TAP}{unb} @PP@ }}\n"
+                            f"        location /rbf/ {{ {OFF}{unb} "
+                            "@PP@ }\n"))
+    want = _get(s.listen_port, "/rbf/m", {"Range": rng})
+    assert want[0] in (200, 206) and want[3] == b"", want[:2]
+    st, hd, got, tail = _get(s.listen_port, "/rb/m", {"Range": rng})
+    assert (st, _cmp(hd), got, tail) == (want[0], _cmp(want[1]), want[2],
+                                         want[3])
+    multipart = "multipart" in (hd.get("content-type") or "")
+    if multipart:
+        time.sleep(0.5)
+        assert _streams(s, "/rb/m") == []
+        return
+    rs = _ended(s, "/rb/m")
+    _check_tap(rs, got)
+    r = rs[0]
+    assert not r["full_body"], _brief(rs)
+    assert r["content_length"] is None and r["body_len"] is None, r
     _no_alerts(s)

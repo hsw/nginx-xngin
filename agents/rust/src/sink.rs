@@ -71,7 +71,8 @@
 use bytes::Bytes;
 
 use crate::proto::{
-    ProtoError, Reader, ValueRef, FL_NOTIFY_ASYNC, FL_NOTIFY_HAS_BODY, MAX_KVL_DEPTH,
+    ProtoError, Reader, ValueRef, FL_NOTIFY_ASYNC, FL_NOTIFY_FULL_BODY, FL_NOTIFY_HAS_BODY,
+    MAX_KVL_DEPTH,
 };
 
 /// What a [`BodySink`] wants after a chunk.
@@ -300,6 +301,13 @@ impl NotifyView {
     /// BODY frames follow.
     pub fn has_body(&self) -> bool {
         self.flags & FL_NOTIFY_HAS_BODY != 0
+    }
+
+    /// The BODY frames carry the upstream body from byte 0, not the
+    /// Range window the client gets (`status` 206); `content-length`
+    /// and `body-len` give the full upstream length.
+    pub fn full_body(&self) -> bool {
+        self.flags & FL_NOTIFY_FULL_BODY != 0
     }
 
     /// The encoded payload this view was built from.

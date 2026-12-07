@@ -29,6 +29,9 @@ pub const FL_FIN: u32 = 0x01;
 pub const FL_ABORT: u32 = 0x02;
 pub const FL_NOTIFY_HAS_BODY: u32 = 1 << 8;
 pub const FL_NOTIFY_ASYNC: u32 = 1 << 9;
+/// BODY is the upstream body from byte 0, not the client's Range window
+/// (SPEC §4.5.1).
+pub const FL_NOTIFY_FULL_BODY: u32 = 1 << 10;
 pub const FL_BODY_LAST: u32 = 1 << 8;
 pub const FL_BODY_TRUNCATED: u32 = 1 << 9;
 

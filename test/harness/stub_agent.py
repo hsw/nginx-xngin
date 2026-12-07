@@ -509,6 +509,8 @@ class Conn:
                 lg = {"uri": kd.get("uri"),
                       "async": bool(fr.flags & xnap.FL_NOTIFY_ASYNC),
                       "has_body": bool(fr.flags & xnap.FL_NOTIFY_HAS_BODY),
+                      "full_body": bool(fr.flags
+                                        & xnap.FL_NOTIFY_FULL_BODY),
                       "status": kd.get("status"),
                       "headers": headers,
                       "content_type": kd.get("content-type"),

@@ -52,8 +52,11 @@ const (
 const (
 	FlagNotifyHasBody = 1 << 8
 	FlagNotifyAsync   = 1 << 9
-	FlagBodyLast      = 1 << 8
-	FlagBodyTruncated = 1 << 9
+	// BODY is the upstream body from byte 0, not the client's Range
+	// window (SPEC §4.5.1).
+	FlagNotifyFullBody = 1 << 10
+	FlagBodyLast       = 1 << 8
+	FlagBodyTruncated  = 1 << 9
 )
 
 // Capability bits exchanged in HELLO.

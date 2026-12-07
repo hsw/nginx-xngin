@@ -551,6 +551,26 @@
       "hex": "270a000000000200026f70090a63616368652d64726f70036b6579090b2f6361636865642d757269"
     },
     {
+      "name": "notify-flags-full-body",
+      "kind": "frame",
+      "ftype": 4,
+      "flags": 1792,
+      "sid": 1,
+      "fid": 0,
+      "expect_kv": [],
+      "hex": "0704000007000100"
+    },
+    {
+      "name": "notify-flags-unknown-bit",
+      "kind": "frame",
+      "ftype": 4,
+      "flags": 33280,
+      "sid": 3,
+      "fid": 0,
+      "expect_kv": [],
+      "hex": "0704000082000300"
+    },
+    {
       "name": "verdict-kvl-depth-32",
       "kind": "frame",
       "ftype": 5,
