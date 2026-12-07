@@ -88,6 +88,11 @@ Every value in a KV payload is: `type: u8` then the encoding below.
 UINT32 and UINT64 share one encoding; the engine and the SDKs accept either
 tag for an unsigned field.
 
+Tags 0x0D–0xFF are reserved for later types. A value with a reserved tag is
+encoded as STR and BIN are, varint byte-len + that many bytes, so a decoder
+that does not know the type can step over it; the engine skips such an entry,
+whatever its name, and decodes the rest of the payload.
+
 A STR or KV name that carries request or response data (e.g. header names
 and values, `host`, `uri`, `vars`) is passed as the engine received it and may
 not be valid UTF-8. Agents MUST NOT reject the frame for it; an SDK MAY decode
@@ -179,13 +184,13 @@ v1 is `http-request`:
 | `method`      | STR          |                                           |
 | `scheme`      | STR          | `http` or `https`                         |
 | `host`        | STR          | Host header value, may be empty           |
-| `uri`         | STR          | original request URI incl. args           |
+| `uri`         | STR          | the client's request target, path and query (an absolute-form target's scheme and authority are not included). In a subrequest, and after a `rewrite` or an internal redirect (`try_files`, `index`, `error_page`, a named location), the request's current URI (as rewritten) instead, then `?` and the current args when there are any. The `http-response` NOTIFY (§4.5) always carries the client's target |
 | `http-version`| STR          | `1.0`, `1.1`, `2.0`, `3.0`                |
 | `headers`     | KVL          | lower-cased names; one entry per value    |
-| `src-ip`      | IPV4 / IPV6  |                                           |
-| `src-port`    | UINT64       |                                           |
-| `dst-ip`      | IPV4 / IPV6  | local address, best effort                |
-| `dst-port`    | UINT64       |                                           |
+| `src-ip`      | IPV4 / IPV6  | client address (after `realip`); absent when it is not an IP address (a Unix-socket client) |
+| `src-port`    | UINT64       | present with `src-ip`                     |
+| `dst-ip`      | IPV4 / IPV6  | local address, best effort; absent on a Unix-socket listener, even when `realip` gives the client an IP address |
+| `dst-port`    | UINT64       | present with `dst-ip`                     |
 | `tls`         | TRUE / FALSE |                                           |
 | `tls-version` | STR          | negotiated version, when `tls`            |
 | `sni`         | STR          | client SNI, when `tls` and sent           |
@@ -271,6 +276,11 @@ KV payload:
 
 A VERDICT with no `action` is a protocol error and MUST be treated as `deny 500`
 in blocking mode (fail-closed semantics inside the agent decision itself).
+A VERDICT with an entry that does not decode is a protocol error of another
+kind: the engine applies none of it. A blocking inspection, of the request or
+of a held response, then gets the step's `xngin_fail` policy; for an async
+step the exchange goes on unchanged and only the log records it
+(`err=proto`).
 
 Deny and redirect are terminal answers: the engine owns the response and
 ends the request — the upstream exchange is never started for a request
@@ -303,6 +313,21 @@ sent once per conn; the engine closes a conn that sends a second one.
 
 `DISCON` KV: `code` UINT32 (0=normal, 1=protocol error, 2=overloaded),
 `reason` STR.
+The engine logs a DISCON's code and reason and sends no new stream on
+that conn. The streams already open on it go on as they would without
+the DISCON: a request waiting for its verdict gets it, or at its
+`xngin_timeout` is retried on another conn or gets the `xngin_fail`
+policy; an async inspection or a response tap ends as usual. The
+engine closes the conn once its last stream has ended and the frames
+queued for the agent are written, at once when there is neither, and
+connects again as after any close. A draining conn counts as not
+ready: with no other conn ready, a new request is handled as when the
+group has none (§7), and is not held for the drain. PING and PONG go
+on while the conn drains.
+An agent that leaves this way answers the streams already open and
+keeps reading until the engine closes the conn. One that closes the
+conn first ends the drain: the streams still on it are handled as
+after a read failure (§7).
 
 `PING`/`PONG` KV: `data` BIN — echoed verbatim. Used for health and RTT.
 The engine keeps at most one PONG queued per conn and queues none while the
@@ -322,8 +347,8 @@ KV payload:
 | name    | type   | notes                                       |
 |---------|--------|---------------------------------------------|
 | `op`    | STR    | `ban-ip` / `ban-ja4` / `cache-drop`         |
-| `ip`    | STR    | client address, for `ban-ip`                |
-| `ja4`   | STR    | JA4 fingerprint, for `ban-ja4`              |
+| `ip`    | STR    | client address, for `ban-ip` (at most 256 bytes) |
+| `ja4`   | STR    | JA4 fingerprint, for `ban-ja4` (at most 256 bytes) |
 | `key`   | STR    | raw `xngin_cache_key` value, for `cache-drop` |
 | `ttl`   | UINT32 | ban lifetime seconds (default 300, max 86400) |
 
@@ -352,9 +377,11 @@ With `control_rate` set on the agent group, the engine applies at most
 that many CONTROL frames per conn per second and drops the rest (no
 limit by default). A ban the store has no room for is dropped too: a full
 store evicts the soonest-expiring ban of the same kind (`ban-ip` or
-`ban-ja4`), and with none to evict the new ban is not stored. Dropped ops
-are counted per group in `xngin_status` (`control_dropped`) and logged at
-`warn`, at most once a second per group.
+`ban-ja4`), and with none to evict the new ban is not stored. A CONTROL
+frame with an entry that does not decode is dropped as a whole. A ban whose
+`ip` or `ja4` is over 256 bytes is dropped as well. Dropped ops are counted
+per group in `xngin_status` (`control_dropped`) and logged at `warn` (at
+`info` for a key over 256 bytes), at most once a second per group.
 
 ### 4.5 NOTIFY — `http-response`
 
@@ -433,9 +460,9 @@ engine used to enforce:
 | `status`      | UINT32  | response status; in a tap, the status the client gets |
 | `http-version`| STR     | request HTTP version, as in `http-request`   |
 | `method`      | STR     | original request method                      |
-| `uri`         | STR     | original request URI incl. args              |
+| `uri`         | STR     | the client's request target, path and query, as the `http-request` NOTIFY sends it without a rewrite or internal redirect (§4.1) |
 | `request-id`  | STR     | same id as the matching `http-request`; absent when the request had none |
-| `src-ip`      | IPV4 / IPV6 | client address; absent for a non-IP client (Unix socket) |
+| `src-ip`      | IPV4 / IPV6 | client address (after `realip`); absent when it is not an IP address (a Unix-socket client) |
 | `headers`     | KVL     | response headers, lower-cased names; filtered by `xngin_header_include`/`xngin_header_exclude` except `content-encoding`, which is always sent when present at capture |
 | `content-type`| STR     | response Content-Type, when set; not filtered |
 | `content-length` | UINT64 | response Content-Length, when known; not filtered; absent in a tap when the request carries `Range` and the response is a `200` nginx could range itself, unless the tap copies a live buffered upstream body at the upstream input: that copy starts at byte 0 and this is the full upstream length (a `206` nginx cuts from it carries `FULL_BODY`, §4.5.1) |

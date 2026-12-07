@@ -97,6 +97,10 @@ typedef ngx_http_core_loc_conf_t  ngx_http_xngin_loc_t;
 #define XNAP_VT_KVL     0x0B
 #define XNAP_VT_STRLIST 0x0C
 
+/* tags above the last known type are reserved for later ones, framed
+   as STR/BIN (SPEC §2.2): a decoder steps over the value */
+#define XNAP_VT_RESERVED(t)  ((t) > XNAP_VT_STRLIST)
+
 /* generic stream flags */
 #define XNAP_FL_FIN    0x01
 #define XNAP_FL_ABORT  0x02
@@ -130,6 +134,9 @@ typedef ngx_http_core_loc_conf_t  ngx_http_xngin_loc_t;
 /* max_streams bound; each conn's stream table is the next power of two
    >= 2 x its max_streams (16 B a slot: 2 MiB at this bound) */
 #define XNAP_MAX_STREAMS        65536
+/* longest xngin_group name: the verdict cache and the ban store keep it
+   with each entry */
+#define XNGIN_GROUP_NAME_MAX    256
 /* default send_queue: 4 x max_frame x max_streams, at most this (the
    value at 512 streams and 16 KiB frames): it bounds what a stalled
    agent costs, it is no reservation per stream */
@@ -261,7 +268,9 @@ ngx_int_t  ngx_xnap_rbuf_val(ngx_xnap_rbuf_t *rb, ngx_xnap_val_t *v);
 ngx_int_t  ngx_xnap_rbuf_kv(ngx_xnap_rbuf_t *rb, ngx_str_t *name,
             ngx_xnap_val_t *v);
 ngx_int_t  ngx_xnap_rbuf_strlist_next(ngx_xnap_rbuf_t *rb, ngx_str_t *s);
-ngx_int_t  ngx_xnap_kvl_depth_check(u_char *payload, size_t len);
+ngx_int_t  ngx_xnap_kv_check(u_char *payload, size_t len);
+ngx_uint_t ngx_xnap_kv_reserved(ngx_log_t *log, ngx_str_t *name,
+            ngx_xnap_val_t *v);
 
 size_t     ngx_xnap_varint_len(uint64_t v);
 
@@ -306,6 +315,8 @@ struct ngx_http_xngin_conn_s {
     ngx_event_t             post_ev;    /* posted flush event (module-
                                            owned: outlives conn_close,
                                            unlike pc.connection->write) */
+    ngx_event_t             drain_ev;   /* posted when a draining conn
+                                           may have nothing left */
 
     ngx_xnap_stream_t      *streams;
     ngx_uint_t              streams_cap;
@@ -330,7 +341,9 @@ struct ngx_http_xngin_conn_s {
     size_t                  out_mem;     /* allocated bytes held by out */
     ngx_uint_t              nborrowed;   /* queued pkts with owner set */
     size_t                  out_req;     /* out_bytes of non-tap frames */
-    ngx_msec_t              write_since; /* out_req went 0 -> non-0 */
+    ngx_msec_t              write_progress; /* last write to the agent,
+                                               or out_req went 0 -> non-0:
+                                               the stall clock */
     ngx_xnap_pkt_t         *pong;        /* the queued PONG, if any */
     ngx_xnap_pkt_t         *free_pkts[XNAP_PKT_NCLASS];
     ngx_uint_t              nfree_pkts[XNAP_PKT_NCLASS];
@@ -368,6 +381,9 @@ struct ngx_http_xngin_conn_s {
     unsigned                attempt_failed:1; /* last attempt ended
                                              before AGENT_HELLO: later
                                              attempts hold no requests */
+    unsigned                draining:1;   /* the agent sent DISCON: no
+                                             new streams; closed once
+                                             the last one ends */
     unsigned                reset:1;      /* close on the posted event
                                              (conn_reset) */
     unsigned                gauge_ready:1;
@@ -954,6 +970,8 @@ ngx_http_xngin_ctx_t *ngx_http_xngin_tap_ctx_new(ngx_http_request_t *r);
 void        ngx_http_xngin_persist_save(ngx_http_request_t *r,
                 ngx_http_xngin_ctx_t *ctx);
 void        ngx_http_xngin_timeout(ngx_event_t *ev);
+ngx_connection_t *ngx_http_xngin_h2_conn(ngx_http_request_t *r);
+void        ngx_http_xngin_h2_flush(ngx_connection_t *hc);
 ngx_int_t   ngx_http_xngin_hdr_unset(ngx_http_request_t *r,
                                            ngx_str_t *name);
 ngx_int_t   ngx_http_xngin_hdr_copy(ngx_http_request_t *r);
@@ -962,7 +980,7 @@ ngx_uint_t  ngx_http_xngin_range_forwarded(ngx_http_request_t *r,
 extern u_char  ngx_http_xngin_range_agent[];
 ngx_int_t   ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c,
                 ngx_http_xngin_ctx_t *ctx, uint64_t sid,
-                u_char *payload, size_t len);
+                u_char *payload, size_t len, ngx_uint_t malformed);
 ngx_msec_t  ngx_http_xngin_step_timeout(ngx_http_xngin_loc_conf_t *lcf,
                 ngx_http_xngin_ctx_t *ctx);
 ngx_uint_t  ngx_http_xngin_step_fail(ngx_http_xngin_loc_conf_t *lcf,
@@ -1010,7 +1028,7 @@ ngx_int_t   ngx_http_xngin_body_filter(ngx_http_request_t *r,
                 ngx_chain_t *in);
 ngx_int_t   ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
                 ngx_http_xngin_ctx_t *ctx, uint64_t sid,
-                u_char *payload, size_t len);
+                u_char *payload, size_t len, ngx_uint_t malformed);
 void        ngx_http_xngin_resp_conn_failed(ngx_http_xngin_ctx_t *ctx);
 ngx_int_t   ngx_http_xngin_resp_release(ngx_http_xngin_ctx_t *ctx,
                 ngx_chain_t *body);
@@ -1065,7 +1083,7 @@ ngx_int_t   ngx_http_xngin_ban_add(ngx_http_xngin_main_conf_t *mmcf,
 ngx_int_t   ngx_http_xngin_ban_check(ngx_http_xngin_main_conf_t *mmcf,
                 ngx_uint_t kind, ngx_str_t *key, ngx_array_t *groups);
 ngx_int_t   ngx_http_xngin_control(ngx_http_xngin_conn_t *c,
-                u_char *payload, size_t len);
+                u_char *payload, size_t len, ngx_uint_t malformed);
 
 /* ---------- streamed replacement ---------- */
 

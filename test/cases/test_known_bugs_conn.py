@@ -3,6 +3,7 @@ protocol. Each test is xfail(strict): when the bug is fixed the test
 XPASSes and CI fails until the marker is removed."""
 
 import os
+import re
 import socket
 import sys
 import time
@@ -10,6 +11,7 @@ import time
 import pytest
 
 import stacklib
+import xnap
 from resp_path_util import (raw_backend, rules,  # noqa: F401
                             slow_handler, split_responses, xloc)
 
@@ -309,3 +311,45 @@ def test_nobody_response_deny_sends_no_upstream_bytes(stack, raw_backend):
     resps, tail = split_responses(buf)
     assert [x[0] for x in resps] == [403, 200] and not tail, \
         (resps, tail[:60])
+
+
+# --------------------------------------------------------- discon-log
+
+_DISCON = xnap.enc_frame(
+    xnap.FT_DISCON, 0, 0, 0,
+    xnap.enc_kv("code", xnap.Raw(xnap.VT_UINT32, xnap.enc_varint(2)))
+    + xnap.enc_kv("reason", "overloaded-test")).hex()
+
+
+def _discon_logged(line):
+    """an error.log line of the engine with the DISCON's code (2) and
+    its reason, in either order"""
+    msg = line.partition("xngin: ")[2]
+    return bool(re.search(r"\bcode\W{0,3}2\b", msg)) \
+        and "overloaded-test" in msg
+
+
+def test_discon_code_and_reason_logged(stack):
+    """An agent sends DISCON (code 2 overloaded, a reason): the engine
+    logs the disconnect with the agent's code and reason. SPEC 4.4
+    gives DISCON its code and reason fields; logging them is the
+    expected behaviour. A failed setup check fails the test outright
+    (pytest.fail, not an AssertionError), so a broken setup cannot pass
+    as the bug."""
+    r = {"default": {"action": "allow"}, "rules": [
+        {"match": {"uri_contains": "/discon"},
+         "behavior": {"raw_hex": _DISCON}}]}
+    try:
+        s = stack(agents_rules=[r], timeout="2s", loglevel="info").start()
+        a = s.agents[0]
+        st = s.request("/discon")[0]
+        # the engine has handled the DISCON once it connected again
+        stats = stacklib.poll(a.fresh_stats, lambda st: st["conns"] >= 2,
+                              3.0)
+        assert st == 503, f"/discon got {st}, not the fail policy 503"
+        assert (stats["conns"], stats["notifies"]) == (2, 1), \
+            f"want the NOTIFY on the stub and a reconnect: {stats}"
+    except AssertionError as e:
+        pytest.fail(f"setup: {e}")
+    log = [ln for ln in s.error_log().splitlines() if "xngin" in ln]
+    assert any(_discon_logged(ln) for ln in log), log

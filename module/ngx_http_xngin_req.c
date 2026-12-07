@@ -323,14 +323,15 @@ ngx_http_xngin_build_notify(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
         return NGX_ERROR;
     }
 
-    /* connection info */
-    ngx_xnap_wbuf_kv_ip(wb, "src-ip", r->connection->sockaddr);
-    ngx_xnap_wbuf_kv_uint(wb, "src-port",
-                          ngx_inet_get_port(r->connection->sockaddr));
+    /* connection info: each address with its port, both left out for
+       a non-IP address (a unix-socket listener or client) */
+    sa = r->connection->sockaddr;
+    if (ngx_xnap_wbuf_kv_ip(wb, "src-ip", sa) == NGX_OK) {
+        ngx_xnap_wbuf_kv_uint(wb, "src-port", ngx_inet_get_port(sa));
+    }
 
     sa = r->connection->local_sockaddr;
-    if (sa) {
-        ngx_xnap_wbuf_kv_ip(wb, "dst-ip", sa);
+    if (sa && ngx_xnap_wbuf_kv_ip(wb, "dst-ip", sa) == NGX_OK) {
         ngx_xnap_wbuf_kv_uint(wb, "dst-port", ngx_inet_get_port(sa));
     }
 
@@ -1917,11 +1918,8 @@ ngx_http_xngin_deny_content(ngx_http_request_t *r)
         return NGX_HTTP_INTERNAL_SERVER_ERROR;
     }
 
-    /* a cached deny can fire before any body read — consume whatever
-       the client still owes or the keep-alive conn desynchronizes */
-    if (ngx_http_discard_request_body(r) != NGX_OK) {
-        return NGX_ERROR;
-    }
+    /* the caller (ngx_http_xngin_terminal) has already discarded the
+       unread client body */
 
     ctx->own_resp = 1;
     r->headers_out.status = ctx->deny_status;
@@ -1972,7 +1970,9 @@ ngx_http_xngin_parse_vars(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
     rb.err = 0;
 
     while (ngx_xnap_rbuf_kv(&rb, &name, &v) == NGX_OK) {
-        if (v.type != XNAP_VT_STR) {
+        if (ngx_xnap_kv_reserved(r->connection->log, &name, &v)
+            || v.type != XNAP_VT_STR)
+        {
             continue;
         }
 
@@ -2075,7 +2075,9 @@ ngx_http_xngin_parse_hdr_set(ngx_http_request_t *r,
     rb.err = 0;
 
     while (ngx_xnap_rbuf_kv(&rb, &name, &v) == NGX_OK) {
-        if (v.type != XNAP_VT_STR) {
+        if (ngx_xnap_kv_reserved(r->connection->log, &name, &v)
+            || v.type != XNAP_VT_STR)
+        {
             continue;
         }
         if (ngx_http_xngin_hdr_framing(&name)) {
@@ -2189,6 +2191,142 @@ ngx_http_xngin_hdr_in_sync(ngx_http_request_t *r, ngx_str_t *name,
 }
 
 
+/* length of the host part of a Host value, port and trailing dot
+   stripped; 0 when nginx would reject it from a client.  The rules of
+   nginx's ngx_http_validate_host, kept here because that function is
+   static in freenginx and its signature differs between servers */
+static size_t
+ngx_http_xngin_host_len(u_char *h, size_t len)
+{
+    u_char      ch;
+    size_t      i, dot_pos, host_len;
+    ngx_int_t   port;
+
+    enum {
+        sw_host_start = 0,
+        sw_host,
+        sw_host_ip_literal,
+        sw_host_end,
+        sw_port,
+    } state;
+
+    dot_pos = len;
+    host_len = len;
+    port = 0;
+
+    state = sw_host_start;
+
+    for (i = 0; i < len; i++) {
+        ch = h[i];
+
+        switch (state) {
+
+        case sw_host_start:
+
+            if (ch == '[') {
+                state = sw_host_ip_literal;
+                break;
+            }
+
+            state = sw_host;
+
+            /* fall through */
+
+        case sw_host:
+
+            if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')
+                || (ch >= '0' && ch <= '9'))
+            {
+                break;
+            }
+
+            switch (ch) {
+            case ':':
+                host_len = i;
+                state = sw_port;
+                break;
+            case '.':
+                if (dot_pos == i - 1) {
+                    return 0;
+                }
+                dot_pos = i;
+                break;
+            case '-': case '_': case '~':              /* unreserved */
+            case '!': case '$': case '&': case '\'':   /* sub-delims */
+            case '(': case ')': case '*': case '+':
+            case ',': case ';': case '=':
+            case '%':                                  /* pct-encoded */
+                break;
+            default:
+                return 0;
+            }
+            break;
+
+        case sw_host_ip_literal:
+
+            if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')
+                || (ch >= '0' && ch <= '9'))
+            {
+                break;
+            }
+
+            switch (ch) {
+            case ':':
+                break;
+            case ']':
+                host_len = i + 1;
+                state = sw_host_end;
+                break;
+            case '.':
+                if (dot_pos == i - 1) {
+                    return 0;
+                }
+                dot_pos = i;
+                break;
+            case '-': case '_': case '~':              /* unreserved */
+            case '!': case '$': case '&': case '\'':   /* sub-delims */
+            case '(': case ')': case '*': case '+':
+            case ',': case ';': case '=':
+                break;
+            default:
+                return 0;
+            }
+            break;
+
+        case sw_host_end:
+
+            if (ch == ':') {
+                state = sw_port;
+                break;
+            }
+            return 0;
+
+        case sw_port:
+
+            if (ch >= '0' && ch <= '9') {
+                if (port >= 6553 && (port > 6553 || (ch - '0') > 5)) {
+                    return 0;
+                }
+
+                port = port * 10 + (ch - '0');
+                break;
+            }
+            return 0;
+        }
+    }
+
+    if (state == sw_host_ip_literal) {
+        return 0;
+    }
+
+    if (dot_pos == host_len - 1) {
+        host_len--;
+    }
+
+    return host_len;
+}
+
+
 /* derived headers_in scalars for name; new = the elt now in force
    (NULL once the header is gone) */
 static void
@@ -2199,19 +2337,28 @@ ngx_http_xngin_hdr_in_derive(ngx_http_request_t *r, ngx_str_t *name,
         && ngx_strncasecmp(name->data, (u_char *) "host", name->len)
            == 0)
     {
-        /* $host reads headers_in.server, not the header elt — keep the
-           normalized (port-stripped, lowercase) copy in step so a
-           rewritten Host propagates to proxy_pass upstream names */
+        /* $host reads headers_in.server, not the header elt — keep it
+           in step, derived as nginx derives it from a client Host, so
+           a rewritten Host propagates to proxy_pass upstream names.  A
+           value nginx would reject leaves no server name: $host falls
+           back to server_name, as with no Host at all */
         u_char *p;
         size_t  n = 0;
 
-        if (new == NULL || new->value.len == 0) {
+        if (new != NULL) {
+            n = ngx_http_xngin_host_len(new->value.data, new->value.len);
+            if (n == 0 && new->value.len) {
+                ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+                              "xngin: agent hdr-set Host \"%V\" is not a "
+                              "valid host, $host falls back to "
+                              "server_name", &new->value);
+            }
+        }
+
+        if (n == 0) {
             r->headers_in.server.len = 0;
             r->headers_in.server.data = NULL;
         } else {
-            while (n < new->value.len && new->value.data[n] != ':') {
-                n++;
-            }
             p = ngx_pnalloc(r->pool, n);
             if (p != NULL) {
                 r->headers_in.server.len = n;
@@ -2837,7 +2984,9 @@ ngx_http_xngin_parse_res_hdr_set(ngx_http_request_t *r,
     rb.err = 0;
 
     while (ngx_xnap_rbuf_kv(&rb, &name, &v) == NGX_OK) {
-        if (v.type != XNAP_VT_STR) {
+        if (ngx_xnap_kv_reserved(r->connection->log, &name, &v)
+            || v.type != XNAP_VT_STR)
+        {
             continue;
         }
 
@@ -3150,6 +3299,10 @@ ngx_http_xngin_verdict_log(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
 
     while (ngx_xnap_rbuf_kv(&rb, &name, &v) == NGX_OK) {
 
+        if (ngx_xnap_kv_reserved(r->connection->log, &name, &v)) {
+            continue;
+        }
+
         if (name.len == 6 && ngx_memcmp(name.data, "action", 6) == 0) {
             if (fields && v.type == XNAP_VT_STR
                 && ((v.s.len == 5 && ngx_memcmp(v.s.data, "allow", 5) == 0)
@@ -3186,9 +3339,16 @@ ngx_http_xngin_verdict_log(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
 }
 
 
+/*
+ * malformed: an entry of the verdict does not decode (SPEC §2.2, §3.2).
+ * Nothing of it is applied — the fields are applied as they are read,
+ * hdr-set and hdr-unset straight to the request, so the whole payload
+ * is checked before the first one — and the step's fail policy answers
+ * as for a dead agent, logged as err=proto.
+ */
 ngx_int_t
 ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
-    uint64_t sid, u_char *payload, size_t len)
+    uint64_t sid, u_char *payload, size_t len, ngx_uint_t malformed)
 {
     ngx_http_request_t        *r = ctx->r;
     ngx_http_xngin_loc_conf_t *lcf;
@@ -3225,6 +3385,15 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
         }
 
         ngx_http_xngin_async_release(ctx, 0);
+
+        if (malformed) {
+            ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+                          "xngin: async verdict from %V does not decode, "
+                          "none of it logged", &c->agent->url_text);
+            ngx_str_set(&ctx->error, "proto");
+            return NGX_OK;
+        }
+
         ngx_http_xngin_verdict_log(r, ctx, payload, len);
         return NGX_OK;
     }
@@ -3263,11 +3432,25 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
         return NGX_OK;
     }
 
+    if (malformed) {
+        ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+                      "xngin: verdict from %V does not decode, failing "
+                      "the request as a protocol error",
+                      &c->agent->url_text);
+        ngx_str_set(&ctx->error, "proto");
+        ngx_http_xngin_fail(ctx, "proto");
+        return NGX_OK;
+    }
+
     rb.pos = payload;
     rb.end = payload + len;
     rb.err = 0;
 
     while ((rc = ngx_xnap_rbuf_kv(&rb, &name, &v)) == NGX_OK) {
+
+        if (ngx_xnap_kv_reserved(r->connection->log, &name, &v)) {
+            continue;
+        }
 
         if (name.len == 6 && ngx_memcmp(name.data, "action", 6) == 0) {
             (void) ngx_http_xngin_pool_copy(r->pool, &action,

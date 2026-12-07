@@ -11,6 +11,9 @@ ngx_atomic_uint_t  ngx_http_xngin_borrowed_pkts = 0;
 static void ngx_http_xngin_conn_read(ngx_event_t *ev);
 static void ngx_http_xngin_conn_write(ngx_event_t *ev);
 static void ngx_http_xngin_conn_posted_flush(ngx_event_t *ev);
+static void ngx_http_xngin_conn_drained(ngx_event_t *ev);
+static ngx_inline void ngx_http_xngin_conn_drain_check(
+    ngx_http_xngin_conn_t *c);
 static void ngx_http_xngin_conn_timer(ngx_event_t *ev);
 static void ngx_http_xngin_conn_close(ngx_http_xngin_conn_t *c);
 static void ngx_http_xngin_conn_connect(ngx_http_xngin_conn_t *c);
@@ -104,6 +107,40 @@ ngx_http_xngin_conn_gauge(ngx_http_xngin_conn_t *c)
                      - (ngx_atomic_uint_t) c->gauge_queued;
         c->gauge_queued = c->out_bytes;
     }
+}
+
+
+/* ---------- drain after DISCON ---------- */
+
+/* a draining conn may have nothing left: check from a posted event,
+   not here, where the caller may still queue a frame on the conn (an
+   ABORT after a timeout) or add its stream back (a streamed body
+   replacement), and a close would wake held requests inside the
+   caller's frame */
+static ngx_inline void
+ngx_http_xngin_conn_drain_check(ngx_http_xngin_conn_t *c)
+{
+    if (!c->drain_ev.posted) {
+        ngx_post_event(&c->drain_ev, &ngx_posted_events);
+    }
+}
+
+
+static void
+ngx_http_xngin_conn_drained(ngx_event_t *ev)
+{
+    ngx_http_xngin_conn_t  *c = ev->data;
+
+    if (!c->draining || c->down || c->reset || c->nstreams || c->out) {
+        /* reset: the posted flush closes it, with the warning that a
+           stream could not be ended */
+        return;
+    }
+
+    ngx_log_error(NGX_LOG_INFO, ngx_cycle->log, 0,
+                  "xngin: agent %V conn drained after DISCON, closing",
+                  &c->agent->url_text);
+    ngx_http_xngin_conn_close(c);
 }
 
 
@@ -207,6 +244,10 @@ ngx_http_xngin_stream_del(ngx_http_xngin_conn_t *c, uint64_t sid)
     if (c->nstreams) {
         c->nstreams--;
         ngx_http_xngin_conn_gauge(c);
+    }
+
+    if (c->draining && c->nstreams == 0) {
+        ngx_http_xngin_conn_drain_check(c);
     }
 
     /* backward-shift the rest of the cluster (Knuth 6.4R): an entry
@@ -346,6 +387,9 @@ ngx_http_xngin_conn_init_worker(ngx_http_xngin_main_conf_t *mmcf,
                 c->post_ev.handler = ngx_http_xngin_conn_posted_flush;
                 c->post_ev.data = c;
                 c->post_ev.log = cycle->log;
+                c->drain_ev.handler = ngx_http_xngin_conn_drained;
+                c->drain_ev.data = c;
+                c->drain_ev.log = cycle->log;
 
                 c->next = a[j].conns;
                 a[j].conns = c;
@@ -415,6 +459,10 @@ ngx_http_xngin_conn_free_worker(ngx_http_xngin_main_conf_t *mmcf,
                     ngx_delete_posted_event(&c->post_ev);
                 }
 
+                if (c->drain_ev.posted) {
+                    ngx_delete_posted_event(&c->drain_ev);
+                }
+
                 for (k = 0; k < c->streams_cap; k++) {
                     if (c->streams[k].ctx) {
                         c->streams[k].ctx->conn = NULL;
@@ -423,6 +471,7 @@ ngx_http_xngin_conn_free_worker(ngx_http_xngin_main_conf_t *mmcf,
                     c->streams[k].id = 0;
                 }
                 c->nstreams = 0;
+                c->draining = 0;
 
                 nc = c->pc.connection;
                 if (nc) {
@@ -720,7 +769,7 @@ ngx_http_xngin_out_boundary(ngx_http_xngin_conn_t *c, ngx_xnap_pkt_t **link)
    goes to the tail; any other frame goes ahead of the queued tap
    frames not yet on the wire (a tap frame is one pkt, so that is a
    frame boundary).  No tap frames queued: a plain tail append.  The
-   drain clock (write_since) runs while non-tap bytes are queued */
+   stall clock (write_progress) runs while non-tap bytes are queued */
 static void
 ngx_http_xngin_out_link(ngx_http_xngin_conn_t *c, ngx_xnap_pkt_t *first,
     ngx_xnap_pkt_t *last, ngx_uint_t tap)
@@ -747,7 +796,7 @@ ngx_http_xngin_out_link(ngx_http_xngin_conn_t *c, ngx_xnap_pkt_t *first,
 
     } else {
         if (c->out_req == 0) {
-            c->write_since = ngx_current_msec;
+            c->write_progress = ngx_current_msec;
         }
         c->out_req += n;
 
@@ -779,6 +828,11 @@ ngx_http_xngin_out_consume(ngx_http_xngin_conn_t *c, size_t n)
     c->out_bytes -= n;
     ngx_http_xngin_conn_gauge(c);
 
+    /* the agent is reading: restart the stall clock */
+    if (n > 0) {
+        c->write_progress = ngx_current_msec;
+    }
+
     while (c->out && n > 0) {
         pkt = c->out;
         i = pkt->last - pkt->pos;
@@ -803,6 +857,9 @@ ngx_http_xngin_out_consume(ngx_http_xngin_conn_t *c, size_t n)
         if (c->out == NULL) {
             c->out_tail = &c->out;
             c->tap_link = NULL;
+            if (c->draining && c->nstreams == 0) {
+                ngx_http_xngin_conn_drain_check(c);
+            }
         }
         c->out_mem -= pkt->charge;
         if (pkt->owner) {
@@ -937,7 +994,7 @@ ngx_http_xngin_conn_queue_head(ngx_http_xngin_conn_t *c, u_char type,
     pkt->frame = pkt->data;
 
     if (c->out_req == 0) {
-        c->write_since = ngx_current_msec;
+        c->write_progress = ngx_current_msec;
     }
     c->out_req += pkt->last - pkt->pos;
     c->out_bytes += pkt->last - pkt->pos;
@@ -1771,6 +1828,71 @@ ngx_http_xngin_conn_write(ngx_event_t *ev)
 
 /* ---------- recv / frame dispatch ---------- */
 
+#define XNAP_DISCON_REASON_MAX  256
+
+/* Log the code and reason of an agent's DISCON (SPEC §4.4).  A payload
+ * that does not decode is logged up to where it stops, at warn.  The reason is
+ * the agent's own text: it is cut at XNAP_DISCON_REASON_MAX bytes and
+ * bytes outside printable ASCII are logged as '?'. */
+static void
+ngx_http_xngin_discon_log(ngx_http_xngin_conn_t *c, u_char *payload,
+    size_t len)
+{
+    u_char            reason[XNAP_DISCON_REASON_MAX];
+    size_t            n, i;
+    uint64_t          code = 0;
+    ngx_int_t         rc;
+    ngx_uint_t        level, has_code = 0;
+    ngx_str_t         name, text = ngx_null_string;
+    ngx_xnap_val_t    v;
+    ngx_xnap_rbuf_t   rb;
+    const char       *bad;
+    static const char *names[] = { "normal", "protocol error", "overloaded" };
+
+    rb.pos = payload;
+    rb.end = payload + len;
+    rb.err = 0;
+
+    while ((rc = ngx_xnap_rbuf_kv(&rb, &name, &v)) == NGX_OK) {
+        if (name.len == 4 && ngx_memcmp(name.data, "code", 4) == 0
+            && (v.type == XNAP_VT_UINT32 || v.type == XNAP_VT_UINT64))
+        {
+            code = v.u;
+            has_code = 1;
+
+        } else if (name.len == 6 && ngx_memcmp(name.data, "reason", 6) == 0
+                   && v.type == XNAP_VT_STR)
+        {
+            text = v.s;
+        }
+    }
+
+    n = ngx_min(text.len, XNAP_DISCON_REASON_MAX);
+    for (i = 0; i < n; i++) {
+        reason[i] = (text.data[i] >= 0x20 && text.data[i] < 0x7f)
+                    ? text.data[i] : '?';
+    }
+
+    bad = (rc == NGX_ERROR) ? ", the rest does not decode" : "";
+
+    if (!has_code) {
+        ngx_log_error(NGX_LOG_WARN, ngx_cycle->log, 0,
+                      "xngin: agent %V sent DISCON without a code, "
+                      "reason \"%*s\"%s%s", &c->agent->url_text,
+                      n, reason, text.len > n ? "..." : "", bad);
+        return;
+    }
+
+    level = (code == 0 && rc != NGX_ERROR) ? NGX_LOG_INFO : NGX_LOG_WARN;
+
+    ngx_log_error(level, ngx_cycle->log, 0,
+                  "xngin: agent %V sent DISCON code %uL (%s), "
+                  "reason \"%*s\"%s%s", &c->agent->url_text, code,
+                  code < 3 ? names[code] : "unknown",
+                  n, reason, text.len > n ? "..." : "", bad);
+}
+
+
 static ngx_int_t
 ngx_http_xngin_conn_frame(ngx_http_xngin_conn_t *c, u_char type,
     uint32_t flags, uint64_t sid, uint64_t fid,
@@ -1784,13 +1906,21 @@ ngx_http_xngin_conn_frame(ngx_http_xngin_conn_t *c, u_char type,
     uint64_t               ms = 0;
     uint64_t               mf = XNAP_DEFAULT_MAX_FRAME;
     uint32_t               caps = 0;
+    ngx_int_t              kv = NGX_OK;
 
     /* the KV frames the engine decodes: a KVL past the nesting cap
-       makes the frame malformed (SPEC §3.2), like a bad header */
-    if ((type == XNAP_FRAME_AGENT_HELLO || type == XNAP_FRAME_VERDICT
-         || type == XNAP_FRAME_CONTROL)
-        && ngx_xnap_kvl_depth_check(payload, len) != NGX_OK)
+       makes the frame malformed (SPEC §3.2), like a bad header.  A
+       VERDICT or CONTROL with an entry that does not decode is dropped
+       instead, a VERDICT failing its request (the frame boundary still
+       holds, the conn stays); an AGENT_HELLO fails the handshake.  A
+       DISCON is checked for depth only: it decodes its own payload */
+    if (type == XNAP_FRAME_AGENT_HELLO || type == XNAP_FRAME_VERDICT
+        || type == XNAP_FRAME_CONTROL || type == XNAP_FRAME_DISCON)
     {
+        kv = ngx_xnap_kv_check(payload, len);
+    }
+
+    if (kv == NGX_ERROR) {
         ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
                       "xngin: KVL nested deeper than %d levels in "
                       "frame type %d from %V",
@@ -1815,6 +1945,10 @@ ngx_http_xngin_conn_frame(ngx_http_xngin_conn_t *c, u_char type,
         rb.err = 0;
 
         while (ngx_xnap_rbuf_kv(&rb, &name, &v) == NGX_OK) {
+            if (ngx_xnap_kv_reserved(ngx_cycle->log, &name, &v)) {
+                continue;
+            }
+
             if (name.len == 7 && ngx_memcmp(name.data, "version", 7) == 0) {
                 ver = v.u;
             } else if (name.len == 11
@@ -1830,6 +1964,13 @@ ngx_http_xngin_conn_frame(ngx_http_xngin_conn_t *c, u_char type,
             {
                 caps = (uint32_t) v.u;
             }
+        }
+
+        if (kv == NGX_DECLINED) {
+            ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
+                          "xngin: AGENT_HELLO from %V does not decode",
+                          &c->agent->url_text);
+            return NGX_ERROR;
         }
 
         if (rb.err || ver != XNAP_VERSION) {
@@ -1876,9 +2017,11 @@ ngx_http_xngin_conn_frame(ngx_http_xngin_conn_t *c, u_char type,
         }
         ctx->rx_us = c->rx_us;  /* recv time of the delivering read event */
         if (ctx->is_resp) {
-            return ngx_http_xngin_resp_verdict(c, ctx, sid, payload, len);
+            return ngx_http_xngin_resp_verdict(c, ctx, sid, payload, len,
+                                               kv == NGX_DECLINED);
         }
-        return ngx_http_xngin_verdict(c, ctx, sid, payload, len);
+        return ngx_http_xngin_verdict(c, ctx, sid, payload, len,
+                                      kv == NGX_DECLINED);
 
     case XNAP_FRAME_PING:
         /* one PONG queued at a time, and none over the send-queue
@@ -1903,7 +2046,7 @@ ngx_http_xngin_conn_frame(ngx_http_xngin_conn_t *c, u_char type,
                           "AGENT_HELLO", &c->agent->url_text);
             return NGX_OK;
         }
-        return ngx_http_xngin_control(c, payload, len);
+        return ngx_http_xngin_control(c, payload, len, kv == NGX_DECLINED);
 
     case XNAP_FRAME_BODY:
         /* agent-pushed replacement body on a body-stream stream */
@@ -1922,7 +2065,21 @@ ngx_http_xngin_conn_frame(ngx_http_xngin_conn_t *c, u_char type,
         return NGX_OK;
 
     case XNAP_FRAME_DISCON:
-        return NGX_ERROR;
+        /* the agent is leaving: no new streams go to this conn.  The
+           ones in flight still get their verdicts; the engine closes
+           the conn once the last of them ends (verdict, xngin_timeout,
+           abort) and the frames queued for the agent (a response
+           tap's tail) are written, or at once when there is neither.
+           An agent that closes first fails or retries them like on
+           any lost conn */
+        ngx_http_xngin_discon_log(c, payload, len);
+
+        if (c->nstreams == 0 && c->out == NULL) {
+            return NGX_ERROR;
+        }
+
+        c->draining = 1;
+        return NGX_OK;
 
     default:
         ngx_log_error(NGX_LOG_WARN, ngx_cycle->log, 0,
@@ -2140,6 +2297,7 @@ ngx_http_xngin_conn_close(ngx_http_xngin_conn_t *c)
     c->down = 1;
     c->reset = 0;
     c->ready = 0;
+    c->draining = 0;
     c->hello_sent = 0;
     c->missed_pongs = 0;
 
@@ -2151,6 +2309,10 @@ ngx_http_xngin_conn_close(ngx_http_xngin_conn_t *c)
 
     if (c->post_ev.posted) {
         ngx_delete_posted_event(&c->post_ev);
+    }
+
+    if (c->drain_ev.posted) {
+        ngx_delete_posted_event(&c->drain_ev);
     }
 
     c->ssl_ready = 0;
@@ -2191,7 +2353,7 @@ ngx_http_xngin_conn_close(ngx_http_xngin_conn_t *c)
     c->out_req = 0;
     c->out_mem = 0;
     c->nborrowed = 0;
-    c->write_since = 0;
+    c->write_progress = 0;
     c->pong = NULL;
 
     for (i = 0; i < XNAP_PKT_NCLASS; i++) {
@@ -2277,11 +2439,14 @@ ngx_http_xngin_conn_timer(ngx_event_t *ev)
         return;
     }
 
-    /* drain timeout: the agent stopped reading without dying — recycle
-       rather than buffering requests against it forever.  Queued tap
-       frames alone don't count (a stalled agent misses pongs) */
+    /* drain timeout: the agent stopped reading without dying — nothing
+       was written to it for the timeout while requests are queued for
+       it.  Recycle rather than buffering requests against it forever.
+       A slow agent that keeps reading is left alone (send_queue bounds
+       its backlog).  Queued tap frames alone don't count (a stalled
+       agent misses pongs) */
     if (c->out_req > 0
-        && (ngx_msec_t) (ngx_current_msec - c->write_since)
+        && (ngx_msec_t) (ngx_current_msec - c->write_progress)
            > XNAP_DRAIN_TIMEOUT)
     {
         ngx_log_error(NGX_LOG_WARN, ngx_cycle->log, 0,
@@ -2351,7 +2516,7 @@ ngx_http_xngin_group_ready(ngx_http_xngin_group_t *g)
 
     for (i = 0; i < g->agents.nelts; i++) {
         for (c = a[i].conns; c; c = c->next) {
-            if (c->ready && !c->down) {
+            if (c->ready && !c->down && !c->draining) {
                 return 1;
             }
         }
@@ -2470,7 +2635,8 @@ ngx_http_xngin_conn_usable(ngx_http_xngin_conn_t *c, uint32_t caps,
         return 0;
     }
 
-    return c->ready && !c->down && c->nstreams < c->max_streams
+    return c->ready && !c->down && !c->draining
+           && c->nstreams < c->max_streams
            && c->out_mem < ngx_http_xngin_out_hwm(c)
            && (c->agent_caps & caps) == caps;
 }

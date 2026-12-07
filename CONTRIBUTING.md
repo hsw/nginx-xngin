@@ -70,6 +70,12 @@ python3 -m pytest test/cases -q -m serial
 - A fixed sleep is fine only where time is what the test checks
   (timers, pacing) or for an absence check with nothing later to
   wait on.
+- A test that pins a peer's premature close (an `"upstream prematurely
+  closed"` error-log line, for one) must close inside the handler with
+  `c.shutdown(socket.SHUT_WR)` right after the last send. The backend's
+  teardown `close()` can lag a descheduled thread by more than the
+  module's fail-close abort (~1ms), which then closes the conn with the
+  FIN unread — the EOF is never processed and the line never appears.
 - Mark a test `@pytest.mark.serial`, with a comment saying why, when
   it fails under other workers' load (CPU pinning, tight timing
   bounds) or tests the serial-only `bind(0)` port path.

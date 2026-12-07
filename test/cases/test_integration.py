@@ -1,9 +1,11 @@
 """End-to-end scenario tests: nginx + xngin module + stub agent + backend."""
 
+import hashlib
 import http.client
 import json
 import os
 import re
+import signal
 import socket
 import ssl
 import subprocess
@@ -193,6 +195,81 @@ def test_header_set_dedicated_slots(stack):
     bh = json.loads(body)["headers"]
     assert bh.get("user-agent") == "rewritten-ua"
     assert bh.get("x-echo-ua") == "rewritten-ua"
+
+
+# hdr_set Host: $host comes from the agent's value as nginx derives it
+# from a client Host (port stripped past an IPv6 literal's brackets,
+# trailing dot dropped, lowercased); $http_host stays the raw value
+HOST_VALID = {          # case: (agent Host, expected $host)
+    "ipv6-port": ("[::1]:8080", "[::1]"),
+    "ipv6": ("[::1]", "[::1]"),
+    "dot-port": ("Example.COM.:80", "example.com"),
+    "dot": ("example.com.", "example.com"),
+    "upper": ("WWW.Example.TEST", "www.example.test"),
+    "port": ("example.test:8080", "example.test"),
+    "lead-dot": (".Example.TEST", ".example.test"),
+}
+# values nginx answers 400 for as a client Host
+HOST_INVALID = {
+    "slash": "a/b",
+    "dotdot": "a..b",
+    "dot-only": ".",
+    "open-bracket": "[::1",
+    "after-bracket": "[::1]x",
+    "bad-port": "example.test:65536",
+    "empty": "",
+}
+HOST_FALLBACK = "fallback.test"   # the server_name $host falls back to
+
+
+def _host_stack(stack, cases):
+    rules = {"default": {"action": "allow"}, "rules": [
+        {"match": {"uri_contains": f"/a/{k}/"},
+         "verdict": {"action": "allow", "hdr_set": {"Host": v}}}
+        for k, v in cases.items()]}
+    return stack(agents_rules=[rules],
+                 srv_extra=f"server_name {HOST_FALLBACK};",
+                 loc_extra="proxy_set_header x-echo-host $host;"
+                           " proxy_set_header x-echo-http-host $http_host;",
+                 sub="hdr-set-host").start()
+
+
+def _echo_hosts(s, path, host=None):
+    """($host, $http_host) as the upstream got them; None when empty
+    (proxy_set_header omits an empty value)"""
+    st, _, body = s.request(path,
+                            headers={"Host": host} if host is not None
+                            else None)
+    assert st == 200, (path, st)
+    bh = json.loads(body)["headers"]
+    return bh.get("x-echo-host"), bh.get("x-echo-http-host")
+
+
+def test_hdr_set_host_derives_like_nginx(stack):
+    """$host after an agent hdr_set of Host is what nginx derives from
+    the same value sent as the client's Host header."""
+    s = _host_stack(stack, {k: v for k, (v, _) in HOST_VALID.items()})
+    client = {k: _echo_hosts(s, f"/c/{k}/", host=v)[0]
+              for k, (v, _) in HOST_VALID.items()}
+    want = {k: h for k, (_, h) in HOST_VALID.items()}
+    assert client == want, "setup: nginx's own $host differs"
+    got = {k: _echo_hosts(s, f"/a/{k}/") for k in HOST_VALID}
+    assert got == {k: (h, v) for k, (v, h) in HOST_VALID.items()}
+
+
+def test_hdr_set_host_invalid_falls_back(stack):
+    """An agent Host that nginx would reject from a client still goes
+    upstream as set, but gives no $host of its own: $host falls back to
+    server_name, as for an empty Host."""
+    s = _host_stack(stack, HOST_INVALID)
+    # freenginx takes any port number from a client; the module keeps
+    # nginx's bound everywhere
+    bad = [k for k, v in HOST_INVALID.items() if k != "bad-port"
+           and s.request(f"/c/{k}/", headers={"Host": v})[0] != 400]
+    assert not bad, f"setup: nginx accepts these client Hosts: {bad}"
+    got = {k: _echo_hosts(s, f"/a/{k}/") for k in HOST_INVALID}
+    assert got == {k: (HOST_FALLBACK, v or None)
+                   for k, v in HOST_INVALID.items()}
 
 
 def test_vars_exposed(stack):
@@ -1031,7 +1108,7 @@ def test_tls_deny(stack):
         s2.request("/")
 
     # handshake died before any HTTP request reached the agent
-    assert s2.agents[0].stats().get("notifies", 0) == 0
+    assert s2.agents[0].fresh_stats().get("notifies", 0) == 0
 
 
 def test_tls_deny_nonmatch(stack):
@@ -1202,9 +1279,9 @@ def test_response_cap_bypass(stack):
     assert st == 200                      # not the res deny
     echo = json.loads(body)
     assert echo["body"] == big.decode()   # full body came back uninspected
-    time.sleep(0.7)                       # outlive the stats flush interval
+    time.sleep(0.7)                       # room for a stray NOTIFY
     # the oversized response bypassed inspection entirely
-    assert s.agents[0].stats().get("res_notifies", 0) == before
+    assert s.agents[0].fresh_stats().get("res_notifies", 0) == before
 
 
 def test_response_timeout_fail_close(stack):
@@ -1311,8 +1388,8 @@ def test_resp_no_resp_cap_passthrough(stack):
     st, _, body = s.request("/")
     assert st == 200
     assert json.loads(body)["path"] == "/"
-    time.sleep(0.7)
-    assert s.agents[0].stats().get("res_notifies", 0) == 0
+    time.sleep(0.7)                       # room for a stray NOTIFY
+    assert s.agents[0].fresh_stats().get("res_notifies", 0) == 0
 
 
 def test_res_deny_content_type_no_dup(stack):
@@ -1500,6 +1577,97 @@ def test_mtls_ip_server_name_mismatch(stack):
     while "certificate name mismatch" not in s.error_log():
         assert time.monotonic() < deadline, s.error_log()
         time.sleep(0.05)
+
+
+def _mtls_break_file(s, which):
+    """Point the waf group's CA (which="ca") or engine cert ("cert") at
+    a file that does not exist; return that path."""
+    good = os.path.join(s.root, "ca.pem" if which == "ca" else "engine.pem")
+    bad = os.path.join(s.root, f"nosuch-{which}.pem")
+    with open(s.conf) as f:
+        conf = f.read()
+    assert conf.count(f" {good};") == 1, conf
+    with open(s.conf, "w") as f:
+        f.write(conf.replace(f" {good};", f" {bad};"))
+    return bad
+
+
+def _master_running(pid):
+    if not stacklib._alive(pid):
+        return False
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return True
+
+
+@pytest.mark.parametrize("which", ["ca", "cert"])
+def test_mtls_unloadable_file_is_emerg(stack, which):
+    """an agent group's CA or client cert file that cannot be loaded
+    fails nginx -t with an [emerg] naming it: the group's TLS context
+    has a log for the SSL error report (it crashed with SIGSEGV)"""
+    s = stack(agents_rules=[ALLOW], mtls=True)
+    bad = _mtls_break_file(s, which)
+    rc, err = s.nginx_t()
+    assert rc == 1, (rc, err)
+    assert any("[emerg]" in l and bad in l for l in err.splitlines()), err
+
+
+@pytest.mark.parametrize("which", ["ca", "cert"])
+def test_mtls_unloadable_file_reload_keeps_old_config(stack, which):
+    """a reload to a config whose group CA or client cert cannot be
+    loaded logs the [emerg] and keeps the running master and worker on
+    the old config, agent verdicts included"""
+    rules = {"default": {"action": "allow"}, "rules": [
+        {"match": {"uri_contains": "/admin"},
+         "verdict": {"action": "deny", "status": 403}}]}
+    s = stack(agents_rules=[rules], mtls=True, timeout="1s").start()
+    assert s.request("/admin")[0] == 403
+    master, workers = s.master_pid(), s.worker_pids()
+    assert workers
+    bad = _mtls_break_file(s, which)
+    try:
+        os.kill(master, signal.SIGHUP)
+        deadline = time.monotonic() + 5
+        while not any("[emerg]" in l and bad in l
+                      for l in s.error_log().splitlines()):
+            assert _master_running(master), \
+                "master died on reload; error log:\n" + s.error_log()
+            assert time.monotonic() < deadline, s.error_log()
+            time.sleep(0.05)
+        assert _master_running(master), s.error_log()
+        assert s.master_pid() == master
+        assert s.worker_pids() == workers
+        assert s.request("/admin")[0] == 403
+        assert s.request("/")[0] == 200
+        # the master outlived the rejected config's teardown: a reload
+        # back to the good file starts new workers on it
+        with open(s.conf) as f:
+            conf = f.read()
+        with open(s.conf, "w") as f:
+            f.write(conf.replace(f" {bad};", " " + os.path.join(
+                s.root, "ca.pem" if which == "ca" else "engine.pem")
+                + ";"))
+        os.kill(master, signal.SIGHUP)
+        deadline = time.monotonic() + 5
+        while not (s.worker_pids() and
+                   not set(s.worker_pids()) & set(workers)):
+            assert _master_running(master), s.error_log()
+            assert time.monotonic() < deadline, s.error_log()
+            time.sleep(0.05)
+        assert s.master_pid() == master
+        assert s.request("/admin")[0] == 403
+        assert "exited on signal" not in s.error_log()
+    finally:
+        if not _master_running(master):
+            # the old master crashed: its worker would outlive the stack
+            for pid in workers:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            stacklib.wait_gone(workers)
 
 
 # ------------------------------------------------------------------ #
@@ -1775,6 +1943,122 @@ def test_response_notify_context(stack):
     assert dict(kvs["vars"]).get("tenant") == "acme"
 
 
+# ---- NOTIFY for a client on a `listen unix:` server ----
+
+UNIX_DENY = {"default": {"action": "allow"},
+             "res_default": {"action": "allow"},
+             "rules": [{"match": {"uri_contains": "/deny"},
+                        "verdict": {"action": "deny", "status": 403}}]}
+
+
+def _unix_listen_path(tmp_path):
+    """a `listen unix:` path under tmp_path while it fits sun_path,
+    else in /tmp like the harness's own sockets"""
+    p = os.path.join(str(tmp_path), "u.sock")
+    if len(p) >= 100:
+        tag = hashlib.sha1(str(tmp_path).encode()).hexdigest()[:12]
+        p = f"/tmp/xngin-{os.getpid()}-{tag}-u.sock"
+    # a stale socket from an earlier failed start would fail the bind
+    try:
+        os.unlink(p)
+    except OSError:
+        pass
+    return p
+
+
+def _unix_get(path, uri):
+    """HTTP/1.1 GET over a unix socket: the response status"""
+    c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    c.settimeout(5)
+    try:
+        c.connect(path)
+        c.sendall(f"GET {uri} HTTP/1.1\r\nHost: u.test\r\n"
+                  "Connection: close\r\n\r\n".encode())
+        data = b""
+        while b"\r\n" not in data:
+            d = c.recv(65536)
+            if not d:
+                break
+            data += d
+    finally:
+        c.close()
+    return int(data.split(None, 2)[1]) if data else None
+
+
+def _stats_for(agent, key, uri, timeout=3.0):
+    """stub stats[key] (last_notify or last_response) once it is the
+    NOTIFY for *uri*"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        v = (agent.stats() or {}).get(key) or {}
+        if v.get("uri") == uri:
+            return v
+        time.sleep(0.05)
+    raise AssertionError(f"no {key} for {uri}")
+
+
+NO_ADDR = ("src-ip", "src-port", "dst-ip", "dst-port")
+
+
+@pytest.mark.parametrize("fail", ["open", "close"])
+def test_unix_listen_notify(stack, tmp_path, fail):
+    """A request on a `listen unix:` server has no IP addresses: its
+    NOTIFY leaves out src-ip/src-port and dst-ip/dst-port and keeps
+    every other field. The engine wrote the "src-ip" name with no value,
+    the agent could not decode the frame and closed the conn: the
+    request got the fail policy and the conn was lost for the requests
+    after it."""
+    usock = _unix_listen_path(tmp_path)
+    s = stack(agents_rules=[UNIX_DENY], fail=fail,
+              srv_extra=f"listen unix:{usock};").start()
+    a = s.agents[0]
+    st, _, _ = s.request("/tcp-before")
+    assert st == 200
+    _stats_for(a, "last_notify", "/tcp-before")
+    conns = a.stats()["conns"]
+
+    assert _unix_get(usock, "/deny/u") == 403
+    n = _stats_for(a, "last_notify", "/deny/u")
+    assert not [k for k in NO_ADDR if k in n], n
+    assert n["method"] == "GET" and n["http-version"] == "1.1"
+    assert n["host"] == "u.test"
+    assert ["host", "u.test"] in n["headers"], n["headers"]
+    assert n.get("tls") is not True
+
+    assert _unix_get(usock, "/ok/u") == 200
+    _stats_for(a, "last_notify", "/ok/u")
+
+    # the TCP listener still sends the whole address pair
+    st, _, _ = s.request("/deny/tcp")
+    assert st == 403
+    n = _stats_for(a, "last_notify", "/deny/tcp")
+    assert n["src-ip"] == "127.0.0.1" and n["src-port"] > 0
+    # dst-ip is best effort: the wildcard listen address here
+    assert "dst-ip" in n and n["dst-port"] == s.listen_port
+    assert a.stats()["conns"] == conns, "agent conn dropped"
+
+
+@pytest.mark.parametrize("mode", ["on", "async"])
+def test_unix_listen_response_notify(stack, tmp_path, mode):
+    """the http-response NOTIFY for a unix-socket client has no src-ip,
+    held or tapped, and the request NOTIFY before it decodes"""
+    usock = _unix_listen_path(tmp_path)
+    s = stack(agents_rules=[UNIX_DENY], loc_extra=f"xngin_response {mode};",
+              srv_extra=f"listen unix:{usock};").start()
+    a = s.agents[0]
+    st, _, _ = s.request("/tcp-before")
+    assert st == 200
+    lr = _stats_for(a, "last_response", "/tcp-before")
+    assert lr["kvs"]["src-ip"] == "127.0.0.1"
+    conns = a.stats()["conns"]
+
+    assert _unix_get(usock, "/r/u") == 200
+    lr = _stats_for(a, "last_response", "/r/u")
+    assert "src-ip" not in lr["kvs"], lr["kvs"]
+    assert lr["status"] == 200 and lr["kvs"]["method"] == "GET"
+    assert a.stats()["conns"] == conns, "agent conn dropped"
+
+
 # ---- operational edges: rich cache, $xngin_agent, status, internal ----
 
 def test_cache_deny_body_replay(stack):
@@ -1946,9 +2230,9 @@ def test_xngin_internal_off(stack):
     n1 = s.agents[0].fresh_stats().get("notifies", 0)
     st, _, _ = s.request("/gone")
     assert st == 200
-    time.sleep(0.7)
+    time.sleep(0.7)                       # room for a stray NOTIFY
     # /gone has no xngin; @nf declined internally -> agent untouched
-    assert s.agents[0].stats().get("notifies", 0) == n1
+    assert s.agents[0].fresh_stats().get("notifies", 0) == n1
 
 
 def test_xngin_internal_default(stack):
@@ -1975,9 +2259,9 @@ def test_backup_failover(stack):
               server_suffix=["", " backup"]).start()
     st, _, _ = s.request("/")
     assert st == 200
-    time.sleep(0.7)
-    assert s.agents[0].stats().get("notifies", 0) >= 1
-    assert s.agents[1].stats().get("notifies", 0) == 0
+    time.sleep(0.7)                       # room for a stray NOTIFY
+    assert s.agents[0].fresh_stats().get("notifies", 0) >= 1
+    assert s.agents[1].fresh_stats().get("notifies", 0) == 0
 
     s.agents[0].kill()
 
@@ -2008,61 +2292,7 @@ def test_balance_hash(stack):
     assert st1 in (418, 419)
 
 
-def _dns_reply(q, ip):
-    """minimal answer echoing the question section; A queries get an A
-    record, anything else (e.g. AAAA) gets an empty NOERROR."""
-    import struct
-    if len(q) < 12:
-        return None
-    i = 12
-    while i < len(q) and q[i]:
-        i += q[i] + 1
-    i += 1                      # root label
-    qtype = struct.unpack(">H", q[i:i + 2])[0] if i + 2 <= len(q) else 0
-    i += 4                      # qtype + qclass
-    if i > len(q):
-        return None
-    hdr = bytearray(q[:12])
-    hdr[2] = 0x81
-    hdr[3] = 0x80
-    hdr[8] = hdr[9] = hdr[10] = hdr[11] = 0
-    if qtype == 1:              # A
-        hdr[6] = 0
-        hdr[7] = 1
-        ans = (b"\xc0\x0c" + struct.pack(">HHIH", 1, 1, 1, 4)
-               + socket.inet_aton(ip))
-        return bytes(hdr) + q[12:i] + ans
-    hdr[6] = hdr[7] = 0         # no records for other qtypes
-    return bytes(hdr) + q[12:i]
-
-
-class _DnsStub:
-    """one-question DNS responder; answer_ip() decides per query."""
-
-    def __init__(self, answer_ip):
-        from stacklib import free_port
-        self.answer_ip = answer_ip
-        self.port = free_port()
-        self.queries = 0
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.sock.bind(("127.0.0.1", self.port))
-        import threading
-        self.t = threading.Thread(target=self._run, daemon=True)
-        self.t.start()
-
-    def _run(self):
-        while True:
-            try:
-                data, peer = self.sock.recvfrom(512)
-            except OSError:
-                return
-            self.queries += 1
-            resp = _dns_reply(data, self.answer_ip())
-            if resp:
-                self.sock.sendto(resp, peer)
-
-
-def test_resolve_rediscovery(stack):
+def test_resolve_rediscovery(dns_stub, stack):
     """server ... resolve: unresolvable at config load, then DNS brings
     up the right address after a refresh."""
     state = {"n": 0}
@@ -2073,7 +2303,7 @@ def test_resolve_rediscovery(stack):
         # the conn bound to the stale IP must be recycled
         return "10.255.255.1" if state["n"] <= 2 else "127.0.0.1"
 
-    dns = _DnsStub(answer)
+    dns = dns_stub(answer)
     s = stack(agents_rules=[ALLOW], tcp_agents=True,
               server_hosts=["agent.test"],
               server_suffix=[" resolve"],
@@ -2093,12 +2323,12 @@ def test_resolve_rediscovery(stack):
     assert st == 200, "agent never came up after DNS change"
 
 
-def test_resolve_uses_resolver_of_a_later_server(stack):
+def test_resolve_uses_resolver_of_a_later_server(dns_stub, stack):
     """a group referenced from a server{} without `resolver` and from a
     later one with it re-resolves through the configured one: a server
     with no resolver has none, even where the server (Angie) gives
     every location one built from /etc/resolv.conf"""
-    dns = _DnsStub(lambda: "127.0.0.1")
+    dns = dns_stub(lambda: "127.0.0.1")
     port = stacklib.free_port()
     s = stack(agents_rules=[ALLOW], tcp_agents=True,
               server_hosts=["agent.test"], server_suffix=[" resolve"],
@@ -2156,7 +2386,7 @@ def test_resolve_without_resolver_warns(stack):
         'configured' in s.error_log()
 
 
-def test_reresolve_of_connecting_conn_still_holds(stack):
+def test_reresolve_of_connecting_conn_still_holds(dns_stub, stack):
     """A conn to an address DNS drops (connected, no AGENT_HELLO yet) is
     closed by the re-resolve: that is not a failed attempt, so its
     attempt at the new address holds requests again during the
@@ -2168,7 +2398,7 @@ def test_reresolve_of_connecting_conn_still_holds(stack):
         # the first resolution (A + AAAA query) answers 127.0.0.2
         return "127.0.0.2" if state["n"] <= 2 else "127.0.0.1"
 
-    dns = _DnsStub(answer)
+    dns = dns_stub(answer)
     s = stack(agents_rules=[dict(ALLOW, hello_delay=1.0)], tcp_agents=True,
               server_hosts=["agent.test"], server_suffix=[" resolve"],
               group_extra="resolve_interval 5s;",
@@ -2228,9 +2458,9 @@ def test_chain_first_denies(stack):
               loc_group=CHAIN2).start()
     st, _, _ = s.request("/")
     assert st == 403
-    time.sleep(0.7)
-    assert s.agents[0].stats().get("notifies", 0) >= 1
-    assert s.agents[1].stats().get("notifies", 0) == 0
+    time.sleep(0.7)                       # room for a stray NOTIFY
+    assert s.agents[0].fresh_stats().get("notifies", 0) >= 1
+    assert s.agents[1].fresh_stats().get("notifies", 0) == 0
 
 
 def test_chain_all_allow(stack):
@@ -2282,8 +2512,8 @@ def test_chain_step_fail_close(stack):
                         "            xngin_group waf2;").start()
     st, _, _ = s.request("/")
     assert st == 503
-    time.sleep(0.7)
-    assert s.agents[1].stats().get("notifies", 0) == 0
+    time.sleep(0.7)                       # room for a stray NOTIFY
+    assert s.agents[1].fresh_stats().get("notifies", 0) == 0
 
 
 def test_chain_step_timeout(stack):
@@ -2450,6 +2680,7 @@ def _vhost_b(default_inspect):
         ssl_certificate {s.cert};
         ssl_certificate_key {s.key};
         {"xngin_tls_inspect on;" if default_inspect else ""}
+        xngin_timeout {s.timeout};
         location / {{
             xngin_enable on;
             xngin_group gB;
@@ -2475,10 +2706,13 @@ def test_control_ban_ja4_sni_scoped(stack):
     extra = {"gA": [0], "gB": [1]}
 
     # default server a.example uses gA; vhost b.example uses gB
+    # (timeout past the default: under a loaded -n run a healthy gB
+    # connect/verdict can outwait 300ms and surface a spurious 503)
     sa = stack(agents_rules=[rules_a, ALLOW], ssl=True, sub="sni-a",
                extra_groups=extra, loc_group="xngin_group gA;",
                srv_extra="server_name a.example;\n"
                          "        xngin_tls_inspect on;",
+               timeout="1s",
                server_blocks=_vhost_b(False)).start()
 
     assert _tls_request(sa, "a.example", "/banja4-sni")[0] == 200
@@ -2496,6 +2730,7 @@ def test_control_ban_ja4_sni_scoped(stack):
     sb = stack(agents_rules=[rules_a, ALLOW], ssl=True, sub="sni-b",
                extra_groups=extra, loc_group="xngin_group gA;",
                srv_extra="server_name a.example;",
+               timeout="1s",
                server_blocks=_vhost_b(True)).start()
 
     assert _tls_request(sb, "a.example", "/banja4-sni")[0] == 200
@@ -2701,8 +2936,8 @@ def test_resp_own_deny_not_inspected(stack):
     assert n0 >= 1
     st, _, _ = s.request("/no")
     assert st == 403
-    time.sleep(0.6)
-    n1 = s.agents[0].stats().get("res_notifies", 0)
+    time.sleep(0.6)                       # room for a stray NOTIFY
+    n1 = s.agents[0].fresh_stats().get("res_notifies", 0)
     assert n1 == n0                        # deny page not re-inspected
 
 
@@ -2745,13 +2980,17 @@ def test_control_ban_ip_scoped(stack):
          "verdict": {"action": "allow"},
          "behavior": {"control": {"op": "ban-ip", "ip": "127.0.0.1",
                                   "ttl": 60}}}]}
-    s = stack(agents_rules=[rules_a, ALLOW],
+    # a verdict later than the timeout is a fail-close 503, which a
+    # loaded runner can cause (/other would have the module's 50 ms);
+    # nothing here depends on the timeout
+    s = stack(agents_rules=[rules_a, ALLOW], timeout="5s",
               extra_groups={"gA": [0], "gB": [1]},
               loc_group="xngin_group gA;",
               loc_blocks='''
         location /other {
             xngin_enable on;
             xngin_group gB;
+            xngin_timeout 5s;
             proxy_pass http://backend;
         }''').start()
     assert s.request("/other")[0] == 200
@@ -2787,9 +3026,10 @@ def test_control_cache_drop_scoped(stack):
     assert n0 >= 1
     s.request("/drop")                   # gA pushes cache-drop "/cb"
     time.sleep(0.3)
-    s.request("/cb")                     # entry survives: no re-decide
-    time.sleep(0.7)
-    assert s.agents[1].stats().get("notifies", 0) == n0
+    # entry survives: no re-decide (a re-decide past the timeout is a
+    # 503 the count alone would miss)
+    assert s.request("/cb")[0] == 200
+    assert s.agents[1].fresh_stats().get("notifies", 0) == n0
 
 
 def test_cache_group_scoped(stack):
@@ -2829,20 +3069,25 @@ def test_cache_group_scoped(stack):
     assert s.request("/?k=x")[0] == 403       # gB's allow did not replace it
     n_a = s.agents[0].fresh_stats().get("notifies", 0)
     n_b = s.agents[1].fresh_stats().get("notifies", 0)
+    assert (n_a, n_b) == (1, 1)               # the third request was a hit
+    assert s.status()["cache"]["entries"] == 2
 
     assert s.request("/?k=x")[0] == 403       # replayed from gA's entry
     assert s.request("/b?k=x")[0] == 200      # replayed from gB's entry
     time.sleep(0.7)
-    assert s.agents[0].stats().get("notifies", 0) == n_a
-    assert s.agents[1].stats().get("notifies", 0) == n_b
+    assert s.agents[0].fresh_stats().get("notifies", 0) == n_a
+    assert s.agents[1].fresh_stats().get("notifies", 0) == n_b
 
-    s.request("/drop")                        # gA pushes cache-drop "x"
-    time.sleep(0.7)
-    n_a2 = s.agents[0].stats().get("notifies", 0)  # /drop counted too
+    assert s.request("/drop")[0] == 200       # gA pushes cache-drop "x"
+    deadline = time.monotonic() + 5
+    while s.status()["cache"]["entries"] != 1 and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert s.status()["cache"]["entries"] == 1
+    n_a2 = s.agents[0].fresh_stats().get("notifies", 0)  # /drop counted too
 
     assert s.request("/b?k=x")[0] == 200      # gB's entry survives
     time.sleep(0.7)
-    assert s.agents[1].stats().get("notifies", 0) == n_b
+    assert s.agents[1].fresh_stats().get("notifies", 0) == n_b
 
     assert s.request("/?k=x")[0] == 403       # gA's node gone: re-decide
     # sync verdict: its NOTIFY was in before the 403 came back
@@ -2939,8 +3184,8 @@ def test_resp_wire_over_cap_bypasses(stack):
     st, _, body = s.request("/big")
     assert st == 200                     # bypass, not inspected
     assert body == b"B" * (512 * 1024)
-    time.sleep(0.6)
-    assert s.agents[0].stats().get("res_notifies", 0) == 0
+    time.sleep(0.6)                       # room for a stray NOTIFY
+    assert s.agents[0].fresh_stats().get("res_notifies", 0) == 0
 
 
 def _keepalive_gets(conn, path, n):

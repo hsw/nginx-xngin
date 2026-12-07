@@ -28,9 +28,17 @@ garbage (send malformed bytes instead of a frame), raw_hex (send these
 exact bytes instead of a verdict), hold (keep the verdict back and send
 it in one write with the next request verdict on the conn); response
 rules also take stall_ms (stop reading the conn for that long, then
-resume). control: CONTROL ops sent after the verdict; with control_once
-the rule sends them on its first match only, in the whole stub process
-(a NOTIFY the engine sends again after a timeout gets no second burst).
+resume). control: CONTROL ops sent after the verdict (an op's
+raw_kv_hex: pre-encoded KV entries appended to its payload); with
+control_once the rule sends them on its first match only, in the whole
+stub process (a NOTIFY the engine sends again after a timeout gets no
+second burst).
+after_hex: these exact bytes go out right after the verdict (and its
+controls), in the same write. then_held (with raw_hex): the verdicts
+held so far go out right after the raw bytes. held_after: the verdicts
+held so far go out after this one (and its after_hex), not before.
+body_delay_ms (with hold and stream_body): the BODY frame goes out
+that long after its held verdict is released, in a write of its own.
 early (NOTIFY with a body): the verdict goes out on the NOTIFY;
 early "body": on the first BODY frame that is not the last one.
 
@@ -39,10 +47,16 @@ Misbehaving-agent hooks (top-level rules keys):
       overrides "max_frame", "max_streams"; "close": close the conn
       right after AGENT_HELLO; "hello_again": {max_frame, max_streams}
       sends a second AGENT_HELLO right after the first
+  "hello_raw_kv_hex": "..."  pre-encoded KV entries at the end of every
+      AGENT_HELLO
   "ping_burst": {"count": N, "size": S, "stall": bool}  on SIGUSR1 every
       live conn sends N PINGs carrying S data bytes (after it stops
       reading when "stall"), then a frame of unassigned type 0x63 as an
       end marker (the engine logs "unknown frame type 99")
+  "usr1_hex": "..."  on SIGUSR1 every live conn writes these bytes, even
+      while it is not reading (stall, stall_ms), before any ping_burst
+  "usr2_resume": true  on SIGUSR2 every live conn reads again after a
+      stall or stall_ms
 
 Stats file is rewritten atomically (temp file + rename) every 50 ms:
 {"seq": N, "gen": G, "notifies": N, ...}; "seq" counts the writes,
@@ -71,12 +85,15 @@ class Stats:
         self.body_bytes = 0
         self.pings = 0
         self.conns = 0
+        self.live = []          # seqs of the conns open now
         self.aborts = 0
         self.hello = None
         self.last_response = None
         self.last_notify = None
+        self.last_request = None    # the last http-request NOTIFY
         self.controls = 0
         self.engine_hello = None
+        self.hellos = 0         # ENGINE_HELLOs: engine conns, not accepts
         self.last_body = None
         self.last_body_wire = None
         self.last_undecodable = None
@@ -90,6 +107,8 @@ class Stats:
         # NOTIFY size fields (body-len, content-length) not tagged UINT64
         self.size_not_u64 = 0
         self.last_size_types = None   # {name: tag} of the last NOTIFY
+        # {name: tag} of the address fields of the last NOTIFY
+        self.last_addr_types = None
         # per http-response stream log (last 200): async flag, response
         # headers, tapped/held body length + sha256, LAST/TRUNCATED/ABORT
         self.res_streams = []
@@ -101,6 +120,9 @@ class Stats:
         self.res_aborted = 0
         self.res_open = 0
         self.res_open_max = 0
+        # TLS listener: the SNI of each ClientHello (last 32), None for
+        # a ClientHello without one
+        self.tls_sni = []
 
 
 stats = Stats()
@@ -285,6 +307,7 @@ class Conn:
         self.next_fid = {}
         self.w = None
         self.close_after = False   # hello_seq "close"
+        self.held_later = []  # (delay_ms, bytes): held BODY frames
         self.held = b""     # behavior.hold: verdicts sent with the next
 
     def hello_frame(self, max_frame=16384, max_streams=None):
@@ -317,6 +340,8 @@ class Conn:
         p += xnap.enc_kv("capabilities", xnap.Raw(
             xnap.VT_UINT32, xnap.enc_varint(caps)))
         p += xnap.enc_kv("agent-id", "xnap-stub/1")
+        # rules.hello_raw_kv_hex: pre-encoded KV entries appended as is
+        p += bytes.fromhex(self.rules.get("hello_raw_kv_hex", ""))
         return xnap.enc_frame(xnap.FT_AGENT_HELLO, 0, 0, 0, bytes(p))
 
     async def ping_burst(self, burst):
@@ -344,6 +369,7 @@ class Conn:
         self.seq = stats.conns - 1
         self.w = writer
         live_conns.add(self)
+        stats.live = sorted(c.seq for c in live_conns)
         try:
             rcvbuf = self.rules.get("rcvbuf")
             if rcvbuf:
@@ -383,6 +409,7 @@ class Conn:
             pass
         finally:
             live_conns.discard(self)
+            stats.live = sorted(c.seq for c in live_conns)
             try:
                 writer.close()
             except Exception:
@@ -390,6 +417,7 @@ class Conn:
 
     async def handle(self, fr):
         if fr.type == xnap.FT_ENGINE_HELLO:
+            stats.hellos += 1
             try:
                 stats.engine_hello = kvs_json(fr.kvs())
             except Exception:
@@ -474,9 +502,13 @@ class Conn:
                 raise
             headers = xnap.headers_dict(kvs)
             kd = dict(kvs)
-            size_types = {k: v for k, v in fr.notify_types().items()
+            types = fr.notify_types()
+            size_types = {k: v for k, v in types.items()
                           if k in ("content-length", "body-len")}
             stats.last_size_types = size_types
+            stats.last_addr_types = {
+                k: v for k, v in types.items()
+                if k in ("src-ip", "dst-ip", "src-port", "dst-port")}
             stats.size_not_u64 += sum(v != xnap.VT_UINT64
                                       for v in size_types.values())
             if "ja4" in kd or "ch-raw" in kd or "h2-fp" in kd \
@@ -502,6 +534,8 @@ class Conn:
                     "quic-tp": quic_tp.hex(),
                 }
             stats.last_notify = kvs_json(kvs)
+            if msg == "http-request":
+                stats.last_request = stats.last_notify
             if msg == "http-response":
                 stats.res_notifies += 1
                 stats.last_response = {
@@ -613,6 +647,10 @@ class Conn:
                     p += xnap.enc_kv("ttl", xnap.Raw(
                         xnap.VT_UINT32, xnap.enc_varint(v)))
                     continue
+                if k == "raw_kv_hex":
+                    # pre-encoded KV entries, appended as is
+                    p += bytes.fromhex(v)
+                    continue
                 if k == "ja4" and v == "$hello":
                     v = (stats.hello or {}).get("ja4", "")
                 p += xnap.enc_kv(k, v)
@@ -670,7 +708,11 @@ class Conn:
             return b"\xff\xff\xff\xff garbage-not-a-frame"
         if behavior.get("raw_hex"):
             stats.verdicts += 1
-            return bytes.fromhex(behavior["raw_hex"])
+            out = bytes.fromhex(behavior["raw_hex"])
+            if behavior.get("then_held"):
+                out, self.held = out + self.held, b""
+                self.release_later()
+            return out
         if behavior.get("delay_ms"):
             await asyncio.sleep(behavior["delay_ms"] / 1000)
 
@@ -681,15 +723,36 @@ class Conn:
             if id(rule) in controls_sent:
                 controls = []
             controls_sent.add(id(rule))
+        body = self.enc_stream_body(sid, behavior)
+        if behavior.get("hold") and behavior.get("body_delay_ms"):
+            self.held_later.append((behavior["body_delay_ms"], body))
+            body = b""
         out = (xnap.enc_frame(xnap.FT_VERDICT, xnap.FL_FIN, sid, 0,
                               payload)
-               + self.enc_stream_body(sid, behavior)
-               + self.enc_controls(controls))
+               + body
+               + self.enc_controls(controls)
+               + bytes.fromhex(behavior.get("after_hex", "")))
         if behavior.get("hold"):
             self.held += out
             return None
-        out, self.held = self.held + out, b""
+        if behavior.get("held_after"):
+            out, self.held = out + self.held, b""
+        else:
+            out, self.held = self.held + out, b""
+        self.release_later()
         return out
+
+    def release_later(self):
+        """held BODY frames (body_delay_ms) go out that long after the
+        verdicts they were held with"""
+        loop = asyncio.get_running_loop()
+        for delay, data in self.held_later:
+            loop.call_later(delay / 1000, self.write_late, data)
+        self.held_later = []
+
+    def write_late(self, data):
+        if self.w is not None and not self.w.is_closing():
+            self.w.write(data)
 
     async def decide_res(self, sid, st):
         """Verdict for an http-response stream: rules under "res_rules",
@@ -845,6 +908,11 @@ async def main():
             ctx.load_verify_locations(args.tls_client_ca)
             ctx.verify_mode = _ssl.CERT_REQUIRED
 
+        def sni(_sslobj, name, _ctx):
+            stats.tls_sni.append(name)
+            del stats.tls_sni[:-32]
+        ctx.sni_callback = sni
+
     async def cb(r, w):
         await Conn(rules).run(r, w)
 
@@ -866,14 +934,27 @@ async def main():
     if args.stats:
         asyncio.create_task(stats_writer(args.stats))
 
-    if rules.get("ping_burst"):
+    if rules.get("ping_burst") or rules.get("usr1_hex"):
         import signal
 
         def burst():
             for c in list(live_conns):
-                asyncio.ensure_future(c.ping_burst(rules["ping_burst"]))
+                if rules.get("usr1_hex"):
+                    c.write_late(bytes.fromhex(rules["usr1_hex"]))
+                if rules.get("ping_burst"):
+                    asyncio.ensure_future(c.ping_burst(rules["ping_burst"]))
         asyncio.get_running_loop().add_signal_handler(signal.SIGUSR1,
                                                       burst)
+
+    if rules.get("usr2_resume"):
+        import signal
+
+        def resume():
+            for c in list(live_conns):
+                c.stalled = False
+                c.stall_until = 0.0
+        asyncio.get_running_loop().add_signal_handler(signal.SIGUSR2,
+                                                      resume)
 
     print(f"stub-agent listening on {args.listen}", flush=True)
     async with srv:

@@ -637,3 +637,13 @@ Local cell repro: `docker run --rm -v $PWD:/src:ro -v /tmp/out:/out
   on apk; libaio-dev does NOT satisfy it.
 - Ubuntu 26.x renamed libxml2 → optional replay-support debs install
   per-package with || true (compat fallback covers missing ones).
+
+## CI / merge policy
+- main is protected by a "main" ruleset: required status checks =
+  unit, integration, integration (angie), integration (freenginx),
+  integration-asan, integration-awslc, coverage — with strict
+  up-to-date policy, so a PR must contain main's tip before merge.
+- GitHub's merge queue is org-repos-only; a merge_queue ruleset rule
+  on this personal-account repo 422s ("Invalid rule 'merge_queue'").
+  ci.yml already carries the inert merge_group trigger for the day the
+  repo moves under an org.

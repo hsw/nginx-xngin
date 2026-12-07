@@ -1041,7 +1041,7 @@ ngx_http_xngin_status_bound(ngx_http_xngin_main_conf_t *mmcf)
             n += ngx_http_xngin_json_len(&a[j].url_text) + 160
                  + 4 * NGX_ATOMIC_T_LEN;
             for (c = a[j].conns; c; c = c->next) {
-                n += 192;
+                n += 224;
             }
         }
     }
@@ -1159,11 +1159,13 @@ ngx_http_xngin_status_handler(ngx_http_request_t *r)
                         *p++ = ',';
                     }
                     p = ngx_sprintf(p,
-                        "{\"ready\":%s,\"down\":%s,\"ssl\":%s,"
+                        "{\"ready\":%s,\"draining\":%s,\"down\":%s,"
+                        "\"ssl\":%s,"
                         "\"streams\":%ui,\"max_streams\":%ui,"
                         "\"out_bytes\":%uz,\"rtt_ms\":%M,"
                         "\"missed_pongs\":%ui}",
                         c->ready ? "true" : "false",
+                        c->draining ? "true" : "false",
                         c->down ? "true" : "false",
                         c->ssl ? "true" : "false",
                         c->nstreams, c->max_streams, c->out_bytes,
@@ -1230,7 +1232,8 @@ static ngx_http_xngin_prom_family_t  ngx_http_xngin_prom_groups[] = {
 
     { ngx_string("xngin_control_dropped_total"),
       ngx_string("CONTROL ops from agents that took no effect: over "
-                 "control_rate, or no room in the ban store."),
+                 "control_rate, a frame that does not decode, no room "
+                 "in the ban store, or a ban key over 256 bytes."),
       ngx_string("counter"), ngx_null_string, 1,
       { { ngx_null_string, XNAP_PROM_STAT(control_dropped) } } },
 

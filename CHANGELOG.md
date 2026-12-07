@@ -287,6 +287,14 @@
   its shape, apart from such `"stats":false` entries, which have no
   counter or gauge keys; `conns` is still the answering worker's own
   view
+- A DISCON from an agent no longer fails the requests in flight on that
+  conn at once. The engine sends no new request on the conn, lets the
+  ones in flight get their verdicts (or reach `xngin_timeout`, then be
+  retried on another conn or get the `xngin_fail` policy), and closes
+  the conn when the last stream has ended and what is queued for the
+  agent is written, then connects again. A DISCON with no stream open
+  and nothing queued still closes the conn at once. `xngin_status` shows
+  a draining conn with `"draining": true`
 - Default `max_streams` 4096 (was 256); `max_streams` and `server
   max_streams=` accept 1–65536 (was 1–512). Each agent conn's stream
   table is sized from its `max_streams` (a power of two ≥ 2 ×
@@ -447,8 +455,85 @@
   `xngin_fail` policy (503 under `fail close`) when no agent could take
   it, though with an agent up it passes uninspected; it now passes
   (and is not stored) either way
+- HTTP/2: a stream the module closed without a response (a request or
+  response deny with 444, 408 or 499, a client that had already gone)
+  was reset only when another stream on the same connection next had
+  something to send, e.g. after a sibling's `xngin_timeout`. The reset
+  now goes out at once
 - `xngin_status` JSON escapes group names and agent addresses; a quote
   or backslash in one produced invalid JSON
+- An agent that read slowly but steadily had its conn closed as
+  stalled ("send queue stalled") once requests had been queued for it
+  for 30 s, though bytes went out the whole time. The 30 s window still
+  starts when request (non-tap) bytes are first queued, but now
+  restarts on every write to the agent; the check, on the ping timer,
+  closes the conn only when nothing was written for 30 s. `send_queue`
+  still bounds a slow agent's backlog
+- A DISCON from an agent closed its conn without a word in error.log.
+  The engine now logs the agent, the DISCON's `code` and its `reason`
+  (cut at 256 bytes, bytes outside printable ASCII shown as `?`): at
+  info for code 0 (normal), at warn for any other code, for none, and
+  for a payload that does not decode
+- A verdict with an entry that does not decode (a truncated value, a
+  length past the end of the frame or of its KVL, an overlong varint)
+  applied the fields read before that entry and dropped the rest; the
+  request then got whatever action had been read by then (none: a 500).
+  Such a verdict now fails as a whole: none of it applies, the step's
+  `xngin_fail` policy answers (`close`: 503), `$xngin_error` is `proto`
+  and error.log names the agent. A response verdict fails the same
+  way; of an async verdict no field is taken, and it logs `proto` too.
+  A CONTROL frame with such an entry applied the op read before it; it
+  is now dropped as a whole and counted in `control_dropped`. The agent
+  conn stays open, except for a KVL nested past the depth limit, which
+  still closes it
+- A verdict entry of a value type the engine does not know dropped
+  every field after it. Tags 0x0D–0xFF are now reserved for later
+  types and framed like STR and BIN (SPEC §2.2): the engine skips such
+  an entry, with a debug log line, and applies the rest. AGENT_HELLO
+  and CONTROL frames skip it the same way, whatever its name
+- SPEC §4.1 said the `http-request` NOTIFY `uri` is the original
+  request URI. In a subrequest and after a rewrite or an internal
+  redirect the engine sends the request's current URI and args, and
+  the spec now says so; both NOTIFYs' `uri` rows also say that an
+  absolute-form target's scheme and authority are not included
+- A request on a `listen unix:` server sent a malformed NOTIFY: the
+  `src-ip` and `dst-ip` names went out with no value. The agent could
+  not decode it and closed the conn, so the request got the
+  `xngin_fail` policy (`err=down`), and so could requests on other
+  listeners while the conn reconnected. `src-ip`/`src-port` and
+  `dst-ip`/`dst-port` are now left out for a non-IP address (SPEC §4.1)
+- An `xngin_agent_group` with `ssl on` whose `ssl_certificate` or
+  `ssl_trusted_certificate` file could not be loaded crashed
+  `nginx -t` and the master (SIGSEGV) instead of failing with an
+  `[emerg]`: the group's TLS context had no log for the SSL error
+  report. A reload to such a config took the running master down; it
+  now logs the `[emerg]` and keeps serving the old config
+- A deny answered from the verdict cache cut the Content-Type to 256
+  bytes and `$xngin_reason` to 1024 bytes, so a hit could differ from
+  the live deny it was stored from. Both are now stored whole; a
+  verdict too large for a cache entry is not cached, as before
+- A request with an invalid chunked body that the module answered
+  itself is now answered at once and the connection closes, as with
+  stock nginx: a deny with a custom body gets the 400 a stock content
+  handler gives, and an answer without a body (deny, IP ban, cached
+  deny, fail-close) keeps its status, as a stock `deny` does. A live
+  deny with a custom body sent nothing and held the connection until
+  the client closed it (logged as 000); a cached deny with a custom
+  body closed with no response; an IP ban and a cached deny without a
+  body answered 500
+- The module's own answers no longer send `100 Continue` to a client
+  that asked with `Expect: 100-continue`, so the client does not upload
+  a body that is refused anyway. An IP ban, a cached deny and a deny
+  with a custom body sent it before their answer
+- A live request deny with status 444, 408 or 499 and no custom body
+  sent nothing and left the connection (or the h2 stream) open, and
+  the request unlogged, until the client sent more or closed it. It
+  now closes at once, as the same statuses on a response deny do
+- A `ban-ip` or `ban-ja4` CONTROL op whose key is over 256 bytes was
+  dropped without a trace. It is now counted in `control_dropped` and
+  logged at info. An `xngin_agent_group` name over 256 bytes now fails
+  `nginx -t`; such a group's verdicts were never served from the cache
+  and `cache-drop` from its agents had nothing to evict
 - An allowed subrequest that was the active request (an
   `auth_request`, the first SSI include) was run a second time after
   the verdict resumed it. On freenginx 1.30 an included file served
@@ -859,3 +944,11 @@
   that `xngin_header_include`/`xngin_header_exclude` keep out of the
   NOTIFY no longer size its send packet, so a large excluded header
   no longer counts against `send_queue` and sheds async steps
+- `$host` after an agent `hdr-set` of Host is now derived from the new
+  value as nginx derives it from a client's Host: the port is stripped
+  past an IPv6 literal's brackets (`[::1]:8080` gave `[`), a trailing
+  dot is dropped and the name is lowercased. A value nginx would answer
+  400 for (`a/b`, `a..b`, `[::1`, a port over 65535) is still the
+  request's Host header (`$http_host`), but `$host` falls back to
+  `server_name`, as for an empty Host, and a warning is logged; it was
+  cut at the first `:` and could carry `/` or `..`

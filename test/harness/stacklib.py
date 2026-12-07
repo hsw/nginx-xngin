@@ -8,6 +8,7 @@ Requires:
 import itertools
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -38,6 +39,10 @@ _v = _nginx_v()
 # nginx forks: Angie names itself in Server and -V, freenginx too
 IS_ANGIE = "Angie version" in _v
 IS_FREENGINX = "freenginx/" in _v
+# the TLS library nginx is built with: only the "built with" line, the
+# configure arguments may name an AWS-LC install path on any build
+IS_AWSLC = any(line.startswith("built with ") and "AWS-LC" in line
+               for line in _v.splitlines())
 SERVER_NAMES = ("nginx", "Angie", "freenginx")
 HAVE_H2 = "http_v2_module" in _v      # http2 on / h2c listeners
 HAVE_H3 = "http_v3_module" in _v      # listen quic / HTTP-3
@@ -45,6 +50,7 @@ HAVE_AUTH = "http_auth_request_module" in _v  # auth_request directive
 HAVE_SLICE = "http_slice_module" in _v  # slice directive
 HAVE_CACHE = "--without-http-cache" not in _v  # *_cache directives
 HAVE_JA4T = sys.platform == "linux"   # TCP_SAVE_SYN / TCP_SAVED_SYN
+HAVE_DEBUG = "--with-debug" in _v     # error_log ... debug logs debug lines
 
 
 def _version(name):
@@ -119,6 +125,10 @@ http {{
 
     server {{
         listen {listen_port}{listen_opts};
+        # the stack's timeout for every location of this server, the
+        # loc_blocks ones included (else the module's 50 ms default): a
+        # test that wants another value sets it in its location
+        xngin_timeout {timeout};
         {srv_extra}
 
         location / {{
@@ -731,6 +741,7 @@ class Stack:
         self.agent_ready = agent_ready
         self.backend_delay = backend_delay
         self.workers = workers
+        self.timeout = timeout   # xngin_timeout of the generated server
         self.listen_port = free_port()
         # one per-worker TCP listen for the readiness server (workers > 1)
         self.ready_port = free_port() if workers > 1 else None
@@ -934,13 +945,17 @@ class Stack:
                     raise
                 # the failed nginx bound the readiness socket and left
                 # the file behind: the next one would fail on it
-                try:
-                    os.unlink(self.ready_sock)
-                except OSError:
-                    pass
-                old, self.listen_port = self.listen_port, free_port()
                 with open(self.conf) as f:
                     conf = f.read()
+                # so are any `listen unix:` sockets it bound before the
+                # TCP listener failed
+                for path in [self.ready_sock] + re.findall(
+                        r"listen\s+unix:([^\s;]+)", conf):
+                    try:
+                        os.unlink(path)
+                    except OSError:
+                        pass
+                old, self.listen_port = self.listen_port, free_port()
                 # port is always followed by ';' or ' ' (listen opts) —
                 # the terminator keeps prefix ports safe
                 conf = conf.replace(f"listen {old};",
