@@ -1123,7 +1123,7 @@ ngx_http_xngin_resp_negotiated(ngx_http_xngin_group_t *g)
 
     for (i = 0; i < g->agents.nelts; i++) {
         for (c = a[i].conns; c; c = c->next) {
-            if (c->ready) {
+            if (c->ready && !c->draining) {
                 return (c->agent_caps & XNAP_CAP_RESP) ? -2 : 0;
             }
         }
