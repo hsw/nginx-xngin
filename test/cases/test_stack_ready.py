@@ -4,10 +4,14 @@ deliberately late and expects that first request to succeed. stop()
 must leave no unix socket files behind."""
 
 import os
+import socket
 import sys
+import threading
 import time
 
 import pytest
+
+import stacklib
 
 ALLOW = {"default": {"action": "allow"}, "rules": []}
 
@@ -55,3 +59,24 @@ def test_multi_worker_stack_starts_and_serves(stack):
         agents = [a for g in doc["groups"] for a in g["agents"]]
         assert agents and all(
             any(c["ready"] for c in a["conns"]) for a in agents)
+
+
+def test_stop_waits_for_nginx_exit_under_coverage(stack, monkeypatch):
+    """with XNGIN_COVERAGE=1, stop() returns only after nginx's master
+    has exited: gcov writes the counters at exit, and the run (or the
+    report step) must not end first. A half-sent request holds a worker
+    in the graceful shutdown until the client goes away."""
+    monkeypatch.setenv("XNGIN_COVERAGE", "1")
+    s = stack(agents_rules=[ALLOW]).start()
+    master = s.master_pid()
+    c = socket.create_connection(("127.0.0.1", s.listen_port), 5)
+    c.sendall(b"GET / HTTP/1.1\r\n")
+    time.sleep(0.2)     # nginx has read the partial request line
+    t = threading.Timer(0.5, c.close)
+    t.start()
+    try:
+        s.stop()
+        assert not stacklib._alive(master)
+    finally:
+        t.cancel()
+        c.close()

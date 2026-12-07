@@ -386,7 +386,7 @@ and patch-free TLS/TCP/h2/h3 fingerprint visibility.
 | `packaging/` | `dist` workflow driver — per-distro container builds, smoke validation, .deb/.rpm/.apk packaging |
 | `docs/` | architecture, latency analysis, benchmarks, config reference, examples, multi-vhost policies, packaging |
 
-See `AGENTS.md` for build/test commands.
+See `CONTRIBUTING.md` for build/test commands.
 
 ## License
 

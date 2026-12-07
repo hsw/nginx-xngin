@@ -48,18 +48,27 @@ def test_control_flood_over_budget_dropped_and_counted(stack):
     rules = {"default": {"action": "allow"}, "rules": [
         {"match": {"uri_contains": "/flood"},
          "verdict": {"action": "allow"},
-         "behavior": {"control": flood}},
+         # once: encoding the flood can outlast a verdict timeout,
+         # and the NOTIFY the engine then sends again must not bring
+         # a second burst
+         "behavior": {"control": flood, "control_once": True}},
         {"match": {"uri_contains": "/banme"},
          "verdict": {"action": "allow"},
          "behavior": {"control": {"op": "ban-ip", "ip": "127.0.0.1",
                                   "ttl": 60}}}]}
-    s = stack(agents_rules=[rules], loc_blocks=STATUS,
+    # the stub encodes 3 * BUDGET ops before it sends the verdict: a
+    # timeout of its own, well past that under a loaded host
+    s = stack(agents_rules=[rules], loc_blocks=STATUS, timeout="5s",
               group_extra=f"control_rate {BUDGET};").start()
     assert s.request("/flood")[0] == 200
-    g = _wait(lambda: (lambda g: g if g.get("control_dropped", 0)
-                       >= BUDGET else None)(_group(s)), 5,
-              f"control_dropped >= {BUDGET}")
-    assert g["control_dropped"] <= 2 * BUDGET, g
+    # the burst follows /flood's verdict on the one agent conn: a later
+    # request's verdict comes after all of it, and nginx applies CONTROL
+    # frames in order as it reads them, so the count is final then
+    assert s.request("/after")[0] == 200
+    st = s.agents[0].fresh_stats()
+    assert st["conns"] == 1 and st["controls"] == 3 * BUDGET, st
+    g = _group(s)
+    assert BUDGET <= g.get("control_dropped", 0) <= 2 * BUDGET, g
     lines = _drop_lines(s)
     assert 1 <= len(lines) <= 3, lines
     time.sleep(1.1)        # a new budget second
@@ -109,8 +118,10 @@ def test_control_flood_unlimited_by_default(stack):
     rules = {"default": {"action": "allow"}, "rules": [
         {"match": {"uri_contains": "/flood"},
          "verdict": {"action": "allow"},
-         "behavior": {"control": flood}}]}
-    s = stack(agents_rules=[rules], loc_blocks=STATUS).start()
+         "behavior": {"control": flood, "control_once": True}}]}
+    # a timeout past the flood's encoding, see the budget test
+    s = stack(agents_rules=[rules], loc_blocks=STATUS,
+              timeout="5s").start()
     assert s.request("/flood")[0] == 200
     # the last op of the burst bans this client
     _wait(lambda: s.request("/")[0] == 403, 5, "the burst's last ban")

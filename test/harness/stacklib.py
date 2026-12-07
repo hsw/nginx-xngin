@@ -16,6 +16,7 @@ import tempfile
 import time
 import urllib.request
 import urllib.error
+import warnings
 
 HARNESS = os.path.dirname(os.path.abspath(__file__))
 NGINX_BIN = os.environ.get("XNGIN_NGINX_BIN",
@@ -162,26 +163,356 @@ _sock_seq = itertools.count()
 # and its backend) on the same port make the probe hit the wrong server
 _ports_given = set()
 
+# Under pytest-xdist the workers' bind(0) picks are not coordinated: a
+# probe port one worker closed is free for another worker's next pick
+# until the first one's nginx binds it. So each worker hands out ports
+# from its own slice of XNGIN_PORT_RANGE (default: 10000 up to the
+# kernel's lowest ephemeral port): no worker picks another's ports, and
+# no bind(0) or connect() of anyone gets one either. Two parallel
+# sessions on one host give each a disjoint XNGIN_PORT_RANGE.
+PORT_BASE = 10000
+MIN_SLICE = 200          # fewer ports per worker: XNGIN_PORT_RANGE fails,
+                         # the default range falls back to bind(0)
+EPHEMERAL_RANGE_FILE = "/proc/sys/net/ipv4/ip_local_port_range"
+LINUX_EPHEMERAL_RANGE = (32768, 60999)   # the kernel's default for it
+_worker_ports = None     # this xdist worker's PortSlice, made lazily;
+                         # False: it has none and takes bind(0) ports
+
+
+def _read_proc(path):
+    with open(path) as f:
+        return f.read()
+
+
+def ephemeral_range(read=None):
+    """the kernel's (low, high) bind(0)/connect() port range; Linux's
+    default, with a warning, where it cannot be read. The default
+    starts below the IANA dynamic range (49152) that other systems use,
+    so slices under it stay clear of those as well"""
+    try:
+        lo, hi = (int(x) for x in (read or _read_proc)(
+            EPHEMERAL_RANGE_FILE).split())
+        return lo, hi
+    except (OSError, ValueError) as e:
+        warnings.warn(f"free_port: cannot read the kernel's ephemeral "
+                      f"port range ({e!r}); assuming "
+                      f"{LINUX_EPHEMERAL_RANGE[0]}-"
+                      f"{LINUX_EPHEMERAL_RANGE[1]}")
+        return LINUX_EPHEMERAL_RANGE
+
+
+def port_is_free(port):
+    """nothing holds port on any IPv4 address, for TCP or UDP. No
+    SO_REUSEADDR, so a port with TIME_WAIT conns counts as busy too."""
+    for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+        s = socket.socket(socket.AF_INET, kind)
+        try:
+            s.bind(("", port))
+        except OSError:
+            return False
+        finally:
+            s.close()
+    return True
+
+
+class PortSlice:
+    """ports [start, end) handed out in order, each at most once; busy
+    ones are passed over"""
+
+    def __init__(self, start, end, is_free=None):
+        self.start, self.end = start, end
+        self.next = start
+        self.is_free = is_free
+
+    def __repr__(self):
+        return f"PortSlice[{self.start}, {self.end})"
+
+    def take(self):
+        is_free = self.is_free or port_is_free
+        while self.next < self.end:
+            p = self.next
+            self.next += 1
+            if is_free(p):
+                return p
+        raise RuntimeError(
+            f"free_port: no free port left in this worker's slice "
+            f"[{self.start}, {self.end}) ({self.end - self.start} ports); "
+            f"run fewer xdist workers or widen XNGIN_PORT_RANGE")
+
+
+def port_range(text, low):
+    """(first, last) of XNGIN_PORT_RANGE="first-last", or the default
+    PORT_BASE..low-1; it must lie in [1024, low), below the kernel's
+    ephemeral ports"""
+    if not text:
+        return PORT_BASE, low - 1
+    try:
+        a, b = (int(x) for x in text.split("-"))
+    except ValueError:
+        a = b = None
+    if a is None or not 1024 <= a <= b < low:
+        raise RuntimeError(f"free_port: XNGIN_PORT_RANGE={text!r} must be "
+                           f"first-last within 1024-{low - 1}, below the "
+                           f"kernel's ephemeral ports")
+    return a, b
+
+
+def worker_slice(env=None, read=None, is_free=None):
+    """the PortSlice of xdist worker gwN out of PYTEST_XDIST_WORKER_COUNT,
+    or None where the worker takes bind(0) ports as a serial run does:
+    a replacement for a crashed worker (gw<count> and up: the slice of
+    the worker it replaces is unknown, and any other is in use), and a
+    kernel whose ephemeral ports leave the default range too small"""
+    env = os.environ if env is None else env
+    n = int(env["PYTEST_XDIST_WORKER"].lstrip("gw"))
+    count = int(env["PYTEST_XDIST_WORKER_COUNT"])
+    if n >= count:
+        return None
+    low = ephemeral_range(read)[0]
+    text = env.get("XNGIN_PORT_RANGE")
+    first, last = port_range(text, low)
+    size = (last + 1 - first) // count
+    if size < MIN_SLICE:
+        why = (f"ports {first}-{last} over {count} xdist workers leave "
+               f"{max(size, 0)} ports each, fewer than {MIN_SLICE}")
+        if text:
+            raise RuntimeError(f"free_port: {why}; run fewer workers or "
+                               f"widen XNGIN_PORT_RANGE")
+        warnings.warn(f"free_port: {why} (the kernel's ephemeral ports "
+                      f"start at {low}); taking bind(0) ports instead, "
+                      f"which another worker may pick too")
+        return None
+    start = first + n * size
+    return PortSlice(start, start + size, is_free)
+
 
 def free_port():
-    while True:
-        s = socket.socket()
-        s.bind(("127.0.0.1", 0))
-        p = s.getsockname()[1]
-        s.close()
+    """a port no other part of the run uses yet, for another process
+    to bind or for a test to leave closed"""
+    global _worker_ports
+    if "PYTEST_XDIST_WORKER" in os.environ:
+        if _worker_ports is None:
+            _worker_ports = worker_slice() or False    # False: bind(0)
+        if _worker_ports:
+            p = _worker_ports.take()
+            _ports_given.add(p)
+            return p
+    for _ in range(BIND0_TRIES):
+        p = _bind0_port()
         if p not in _ports_given:
             _ports_given.add(p)
             return p
+    raise RuntimeError(f"free_port: bind(0) returned only ports this "
+                       f"process handed out before, {BIND0_TRIES} times")
+
+
+BIND0_TRIES = 1000
+
+
+def _bind0_port():
+    """a port the kernel picks for bind(0), released again"""
+    s = socket.socket()
+    try:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+    finally:
+        s.close()
+
+
+# how often the harness re-checks a condition it waits for
+POLL_INTERVAL = 0.02
+
+
+def poll(fetch, pred, timeout, interval=POLL_INTERVAL):
+    """call fetch() until pred(value) is true or `timeout` seconds have
+    passed; returns the last value either way, after one last check at
+    the deadline. Sleeps `interval` after each check."""
+    deadline = time.monotonic() + timeout
+    while True:
+        v = fetch()
+        if pred(v):
+            return v
+        now = time.monotonic()
+        if now >= deadline:
+            return v
+        time.sleep(min(interval, deadline - now))
+
+
+def request_lines(log):
+    """access-log text as lines, without the readiness probe's 204: its
+    line can land after a test reads its baseline"""
+    return [ln for ln in log.splitlines() if not ln.startswith("204 ")]
+
+
+# a log with the URI, for a test that must find its own request's line
+# (the shared format has none, and a stray conn can add a 400 line):
+# URI_LOG_FORMAT in main_extra, URI_LOG in the location
+URI_LOG_FORMAT = "log_format urilog '$uri $status';"
+URI_LOG = "access_log logs/uri.log urilog;"
+
+
+def uri_lines(log, uri):
+    """the lines of a URI_LOG log for `uri`"""
+    return [ln for ln in log.splitlines() if ln.split(" ", 1)[0] == uri]
+
+
+# how long Stack.stop() waits for nginx to exit under XNGIN_COVERAGE=1
+COVERAGE_EXIT_WAIT = 30
 
 
 def _alive(pid):
+    """pid runs: an exited process its parent has not reaped yet (a
+    zombie, e.g. under a PID 1 that never reaps) does not count"""
     try:
         os.kill(pid, 0)
-        return True
     except ProcessLookupError:
         return False
     except PermissionError:
+        pass
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            stat = f.read()
+    except FileNotFoundError:
+        # gone since the kill(), or no /proc (macOS): kill() decides
+        return not os.path.isdir("/proc/self")
+    except OSError:
+        # e.g. ESRCH from a process that is being reaped right now
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            pass
         return True
+    # Z: exited, not reaped; X: being reaped
+    return stat[stat.rindex(")") + 2:][:1] not in ("Z", "X")
+
+
+def _children(pid):
+    """the pids of pid's child processes"""
+    out = subprocess.run(["pgrep", "-P", str(pid)],
+                         capture_output=True, text=True).stdout
+    return [int(p) for p in out.split()]
+
+
+def _group(pgid):
+    """the pids of process group pgid"""
+    out = subprocess.run(["pgrep", "-g", str(pgid)],
+                         capture_output=True, text=True).stdout
+    return [int(p) for p in out.split()]
+
+
+def _own_group(pid):
+    """pid leads a process group of its own (a daemonised nginx's
+    master: setsid), not the test runner's"""
+    try:
+        return os.getpgid(pid) == pid and pid != os.getpgrp()
+    except OSError:
+        return False
+
+
+def _nginx_live(master, pgid):
+    """the live pids of an nginx: every member of its process group
+    pgid (the master may be gone with a worker left), else the master
+    and its children"""
+    if pgid is not None:
+        pids = set(_group(pgid))
+        if master is not None:
+            pids.add(master)
+    elif master is not None:
+        pids = {master, *_children(master)}
+    else:
+        return []
+    return sorted(p for p in pids if _alive(p))
+
+
+def _nginx_running(master, pgid):
+    """any process of the nginx runs; a live master answers without a
+    pgrep"""
+    return ((master is not None and _alive(master))
+            or bool(_nginx_live(master, pgid)))
+
+
+def _wait_nginx_gone(master, pgid, timeout):
+    """wait until no process of the nginx (see _nginx_live) runs;
+    False on timeout"""
+    deadline = time.monotonic() + timeout
+    while _nginx_live(master, pgid):
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.05)
+    return True
+
+
+# (master, pgid) of every nginx Stack.stop() sent SIGQUIT and did not
+# wait for
+_stopping = []
+
+
+def wait_stopped_nginx(timeout=None):
+    """wait for every nginx Stack.stop() left shutting down, one
+    deadline for all (default COVERAGE_EXIT_WAIT); SIGKILL the process
+    group of each one still running then and wait for it. Returns
+    (the masters still running at the deadline, the group id for one
+    whose master is gone; the pids still running after the SIGKILL).
+    For the end of a session: a sanitizer report written at exit lands
+    before anything scans for it (stop() itself does not wait, outside
+    XNGIN_COVERAGE=1)"""
+    if timeout is None:
+        timeout = COVERAGE_EXIT_WAIT
+    entries, _stopping[:] = list(_stopping), []
+    deadline = time.monotonic() + timeout
+    left = []
+    for master, pgid in entries:
+        if not _wait_nginx_gone(master, pgid,
+                                max(0.0, deadline - time.monotonic())):
+            left.append((master, pgid))
+    survivors = []
+    for master, pgid in left:
+        survivors += _kill_nginx(master, pgid)
+    return [g if m is None else m for m, g in left], survivors
+
+
+# how long Stack.stop() waits for nginx's processes after SIGKILL
+KILL_WAIT = 5.0
+
+
+def _kill_nginx(master, pgid=None):
+    """SIGKILL nginx's master and workers and wait for them; returns
+    the pids still running after KILL_WAIT s. A daemonised nginx leads a
+    process group of its own (setsid) that its workers share: killing
+    the group (pgid, recorded at its start) also gets a worker the
+    master forks meanwhile, and one the master left behind when it
+    died. Without one (pgid is another's, e.g. the test runner's), the
+    master's children as they are now, workers first."""
+    if pgid is None and master is not None and _own_group(master):
+        pgid = master
+    if pgid is None:
+        if master is None:
+            return []
+        pids = [master] + _children(master)
+        for pid in reversed(pids):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        if wait_gone(pids, KILL_WAIT):
+            return []
+        return [p for p in pids if _alive(p)]
+    deadline = time.monotonic() + KILL_WAIT
+    seen = set(_group(pgid))
+    if master is not None:
+        seen.add(master)
+    while True:
+        seen.update(_group(pgid))
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except OSError:
+            pass
+        live = [p for p in seen | set(_group(pgid)) if _alive(p)]
+        if not live or time.monotonic() > deadline:
+            return sorted(live)
+        time.sleep(0.05)
 
 
 def wait_gone(pids, timeout=5.0):
@@ -207,7 +538,7 @@ class Agent:
             # keep under AF_UNIX sun_path limit (~104 bytes on macOS):
             # pytest tmp_path is too deep, so sockets live in /tmp
             self.sock = (f"/tmp/xngin-{os.getpid()}-{idx}-"
-                         f"{free_port()}.sock")
+                         f"{next(_sock_seq)}.sock")
             self.listen = f"unix:{self.sock}"
             self.addr = f"unix:{self.sock}"
         self.rules_file = os.path.join(root, f"rules{idx}.json")
@@ -218,6 +549,24 @@ class Agent:
             json.dump(rules, f)
 
     def start(self, root):
+        """spawn the agent and wait until it is ready"""
+        self.spawn(root)
+        self.wait_ready()
+
+    def spawn(self, root):
+        # a restart: the last run's stats file would pass wait_ready()
+        # at once, and its seq would hold fresh_stats() off; so would
+        # its unix socket file for a foreign agent (once that run is
+        # gone: a live one still listens there)
+        stale = [self.stats_file, self.stats_file + ".tmp"]
+        if not self.tcp and (self.proc is None
+                             or self.proc.poll() is not None):
+            stale.append(self.sock)
+        for path in stale:
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
         log = open(os.path.join(root, f"agent{self.idx}.log"), "w")
         if self.cmd:
             argv = [a.format(listen=self.listen) for a in self.cmd]
@@ -232,36 +581,65 @@ class Agent:
                 if self.tls.get("client_ca"):
                     argv += ["--tls-client-ca", self.tls["client_ca"]]
         self.proc = subprocess.Popen(argv, stdout=log, stderr=log)
-        if self.cmd:
-            # no stats file for a foreign agent: probe the listen addr
-            for _ in range(100):
-                if self.proc.poll() is not None:
-                    raise RuntimeError(f"agent{self.idx} exited early")
-                try:
-                    if self.tcp:
-                        socket.create_connection(
-                            ("127.0.0.1", self.port), 0.2).close()
-                        return
-                    if os.path.exists(self.sock):
-                        return
-                except OSError:
-                    pass
-                time.sleep(0.05)
-            raise RuntimeError("agent did not start")
-        for _ in range(100):
-            if os.path.exists(self.stats_file):
+        log.close()
+
+    def _ready(self):
+        if not self.cmd:
+            # the stub writes its stats file once it listens
+            return os.path.exists(self.stats_file)
+        # no stats file for a foreign agent: probe the listen addr
+        if not self.tcp:
+            return os.path.exists(self.sock)
+        try:
+            socket.create_connection(("127.0.0.1", self.port), 0.2).close()
+            return True
+        except OSError:
+            return False
+
+    def wait_ready(self, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        while True:
+            # the process first: a file a dead agent left is no listener
+            if self.proc.poll() is not None:
+                raise RuntimeError(
+                    f"agent{self.idx} exited early ({self.proc.returncode})")
+            if self._ready():
                 return
-            time.sleep(0.05)
-        raise RuntimeError("agent did not start")
+            if time.monotonic() > deadline:
+                raise RuntimeError(f"agent{self.idx} did not start")
+            time.sleep(0.01)
 
     def stats(self):
-        for _ in range(20):
-            try:
-                with open(self.stats_file) as f:
-                    return json.load(f)
-            except Exception:
-                time.sleep(0.05)
-        return {}
+        """the stub's last stats snapshot; {} before its first write.
+        The stub replaces the file atomically, so a read never sees a
+        partial one."""
+        try:
+            with open(self.stats_file) as f:
+                return json.load(f)
+        except FileNotFoundError:
+            return {}
+
+    def fresh_stats(self, timeout=5.0):
+        """a snapshot the stub took after this call began, so it holds
+        everything the stub had handled by then (e.g. the NOTIFY of a
+        request whose response the caller already has). Waits for two
+        more writes: the next one may have been taken before the call.
+        A stub restarted meanwhile (another "gen") counts from 1 again:
+        its second write is fresh. Raises when the stub writes none
+        within `timeout`."""
+        st0 = self.stats()
+        seq0, gen0 = st0.get("seq", 0), st0.get("gen")
+
+        def fresh(st):
+            seq = st.get("seq", 0)
+            if st.get("gen") != gen0:
+                return seq >= 2
+            return seq >= seq0 + 2
+
+        st = poll(self.stats, fresh, timeout)
+        assert fresh(st), \
+            f"agent{self.idx}: no fresh stats within {timeout} s"
+        return st
 
     def kill(self):
         if self.proc:
@@ -311,6 +689,11 @@ def gen_mtls_certs(root, agent_san="DNS:localhost,IP:127.0.0.1",
             "engine_cert": e_crt, "engine_key": e_key}
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **kw):
+        return None
+
+
 class Stack:
     def __init__(self, root, agents_rules, timeout="300ms", fail="close",
                  loc_extra="", main_extra="", tcp_agents=False,
@@ -340,6 +723,7 @@ class Stack:
         self.root = root
         self.ssl = ssl
         self.http_ready = http_ready
+        self.keepalive = keepalive      # agent conns per worker and agent
         # agent_ready=False: the stack's agents never finish HELLO on
         # purpose (TLS or version mismatch), so start() must not wait
         # for their conns
@@ -472,46 +856,71 @@ class Stack:
                 loc_group=loc_group, server_blocks=sblocks,
                 main_extra=main))
         self.procs = []
+        self._launcher = None      # Popen of the last nginx start
+        # the process group of the started nginx (its master leads one:
+        # setsid), recorded once at the start: stop() needs it when the
+        # master is gone and left a worker behind
+        self._pgid = None
+        self._opener = None
 
     def url(self, path="/"):
         scheme = "https" if self.ssl else "http"
         return f"{scheme}://127.0.0.1:{self.listen_port}{path}"
 
-    def request(self, path="/", method="GET", headers=None, data=None):
-        class NoRedirect(urllib.request.HTTPRedirectHandler):
-            def redirect_request(self, *a, **kw):
-                return None
-
-        handlers = [NoRedirect]
-        if self.ssl:
-            import ssl as _ssl
-            handlers.append(urllib.request.HTTPSHandler(
-                context=_ssl._create_unverified_context()))
-        opener = urllib.request.build_opener(*handlers)
+    def request(self, path="/", method="GET", headers=None, data=None,
+                timeout=5):
+        # one opener per stack: building one loads the CA bundle; a
+        # second one built by a racing thread is harmless
+        if self._opener is None:
+            handlers = [_NoRedirect]
+            if self.ssl:
+                import ssl as _ssl
+                handlers.append(urllib.request.HTTPSHandler(
+                    context=_ssl._create_unverified_context()))
+            self._opener = urllib.request.build_opener(*handlers)
         req = urllib.request.Request(self.url(path), method=method,
                                      data=data, headers=headers or {})
         try:
-            with opener.open(req, timeout=5) as r:
+            with self._opener.open(req, timeout=timeout) as r:
                 return r.status, dict(r.headers), r.read()
         except urllib.error.HTTPError as e:
             return e.code, dict(e.headers), e.read()
 
     def start(self):
+        self._spawn_backend()
+        self.start_agents()
+        self._start_nginx()
+        self.wait_backend()
+        self.wait_agents()
+        return self
+
+    def _spawn_backend(self):
         blog = open(os.path.join(self.root, "backend.log"), "w")
         argv = [sys.executable, os.path.join(HARNESS, "backend.py"),
                 str(self.backend_port)]
         if self.backend_delay:
             argv.append(str(self.backend_delay))
         self.procs.append(subprocess.Popen(argv, stdout=blog, stderr=blog))
+        blog.close()
+
+    def start_agents(self):
+        """spawn every agent first, then wait for each: their start-ups
+        overlap"""
         for a in self.agents:
-            a.start(self.root)
+            a.spawn(self.root)
+        for a in self.agents:
+            a.wait_ready()
+
+    def _start_nginx(self):
         for _ in range(3):
-            self.procs.append(subprocess.Popen(
+            self._launcher = subprocess.Popen(
                 [NGINX_BIN, "-c", self.conf, "-p", self.root],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.procs.append(self._launcher)
             try:
                 self.wait_nginx()
-                break
+                self._track_group()
+                return
             except RuntimeError:
                 # free_port() race: the probe socket is closed before
                 # nginx binds, so another process can grab the port —
@@ -544,12 +953,24 @@ class Stack:
                         f"listen 127.0.0.1:{self.ready_port} reuseport;")
                 with open(self.conf, "w") as f:
                     f.write(conf)
-        else:
-            raise RuntimeError("nginx could not bind after 3 ports; see "
-                               + os.path.join(self.root, "logs", "error.log"))
-        self.wait_backend()
-        self.wait_agents()
-        return self
+        raise RuntimeError("nginx could not bind after 3 ports; see "
+                           + os.path.join(self.root, "logs", "error.log"))
+
+    def _track_group(self):
+        """record the process group the new master leads. The pid file
+        appears after the master's setsid (nginx writes it once
+        daemonised); an nginx without a group of its own (daemon off)
+        records none"""
+        pidfile = os.path.join(self.root, "nginx.pid")
+
+        def read():
+            try:
+                with open(pidfile) as f:
+                    return int(f.read().strip())
+            except (OSError, ValueError):
+                return None
+        master = poll(read, lambda m: m is not None, 5.0)
+        self._pgid = master if master and _own_group(master) else None
 
     def wait_ready(self):
         """nginx answers, the backend listens and every harness agent
@@ -562,32 +983,58 @@ class Stack:
         self.wait_backend()
         self.wait_agents()
 
-    def wait_nginx(self):
-        if not self.http_ready:
-            # handshake-level tests can't complete an HTTP probe
-            for _ in range(100):
+    def _raise_if_nginx_failed(self):
+        """the current launcher exited non-zero: nginx could not start
+        (a daemonised launcher exits 0)"""
+        rc = self._launcher.poll() if self._launcher else None
+        if rc:
+            raise RuntimeError(f"nginx exited with {rc}; see "
+                               + os.path.join(self.root, "logs",
+                                              "error.log"))
+
+    def _launched(self):
+        """the launcher daemonised (exit 0): nginx has bound every
+        listen. Until then whatever answers on the port may be another
+        server, even another nginx, while ours still retries its bind"""
+        return self._launcher is None or self._launcher.poll() == 0
+
+    def wait_nginx(self, timeout=10.0):
+        """nginx is up: its launcher daemonised (exit 0, so nginx has
+        bound every listen: until then whatever answers on the port may
+        be another server, even another nginx, while ours still retries
+        its bind) and the port answers. No probe before that, and none
+        past the deadline: a probe of a foreign server that stalls its
+        answer must not hold up the launcher check"""
+        deadline = time.monotonic() + timeout
+        while True:
+            self._raise_if_nginx_failed()
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise RuntimeError(
+                    ("nginx did not come up" if self.http_ready
+                     else "nginx not listening")
+                    + "; see " + os.path.join(self.root, "logs",
+                                              "error.log"))
+            if self._launched():
                 try:
-                    socket.create_connection(
-                        ("127.0.0.1", self.listen_port), 1).close()
-                    return
-                except OSError:
-                    time.sleep(0.1)
-            raise RuntimeError("nginx not listening; see "
-                               + os.path.join(self.root, "logs", "error.log"))
-        for _ in range(100):
-            try:
-                # only nginx counts: another server holding the port
-                # (our nginx is still retrying its bind) must not pass.
-                # Not the status: a stack whose default server is a
-                # vhost of its own answers the probe from there
-                st, hdrs, _ = self.request("/__xngin_probe__")
-                if st == 204 or hdrs.get("Server", "").startswith(SERVER_NAMES):
-                    return
-            except Exception:
-                pass
-            time.sleep(0.1)
-        raise RuntimeError("nginx did not come up; see "
-                           + os.path.join(self.root, "logs", "error.log"))
+                    if not self.http_ready:
+                        # handshake-level tests can't complete an HTTP
+                        # probe
+                        socket.create_connection(
+                            ("127.0.0.1", self.listen_port),
+                            min(1.0, left)).close()
+                        return
+                    # only nginx counts. Not the status: a stack whose
+                    # default server is a vhost of its own answers the
+                    # probe from there
+                    st, hdrs, _ = self.request("/__xngin_probe__",
+                                               timeout=min(5.0, left))
+                    if st == 204 or hdrs.get("Server", "").startswith(
+                            SERVER_NAMES):
+                        return
+                except Exception:
+                    pass
+            time.sleep(min(POLL_INTERVAL, max(0.0, left)))
 
     def wait_backend(self, timeout=20.0):
         deadline = time.monotonic() + timeout
@@ -730,17 +1177,31 @@ class Stack:
             return int(f.read().strip())
 
     def worker_pids(self):
-        out = subprocess.run(["pgrep", "-P", str(self.master_pid())],
-                             capture_output=True, text=True).stdout
-        return {int(p) for p in out.split()}
+        return set(_children(self.master_pid()))
+
+    def log(self, name):
+        """the text of log file `name` under logs/"""
+        with open(os.path.join(self.root, "logs", name)) as f:
+            return f.read()
 
     def access_log(self):
-        with open(os.path.join(self.root, "logs", "access.log")) as f:
-            return f.read()
+        return self.log("access.log")
+
+    def wait_log(self, pred, timeout=5.0, name="access.log"):
+        """log file `name` once pred(log) holds (a str: once it contains
+        that text), else the last read at `timeout`. nginx writes a
+        request's line after sending the response, so the client can
+        be done before the line is there"""
+        if isinstance(pred, str):
+            text = pred
+
+            def has_text(log):
+                return text in log
+            pred = has_text
+        return poll(lambda: self.log(name), pred, timeout)
 
     def error_log(self):
-        with open(os.path.join(self.root, "logs", "error.log")) as f:
-            return f.read()
+        return self.log("error.log")
 
     def nginx_t(self):
         """(returncode, stderr) of `nginx -t` on this stack's config"""
@@ -750,14 +1211,17 @@ class Stack:
 
     def stop(self):
         master = None
+        pidfile = os.path.join(self.root, "nginx.pid")
         try:
-            pidfile = os.path.join(self.root, "nginx.pid")
             if os.path.exists(pidfile):
                 with open(pidfile) as f:
                     master = int(f.read().strip())
                 os.kill(master, signal.SIGQUIT)
         except Exception:
+            # gone (or never started): its process group, recorded at
+            # the start, may still hold a worker
             master = None
+        pgid = self._pgid
         for a in self.agents:
             if a.proc:
                 a.proc.terminate()
@@ -769,17 +1233,48 @@ class Stack:
             except Exception:
                 p.kill()
                 try:
-                    p.wait(timeout=3)   # reap: a zombie still passes _alive()
+                    p.wait(timeout=3)   # reap it
                 except Exception:
                     pass
+        # gcov writes nginx's counters when its processes exit: a
+        # coverage run waits for every one of them (the whole process
+        # group: a worker can outlive its master), so the report never
+        # misses a late exit. The kill, the waits and the socket
+        # cleanup all come before the warning: under -W error it raises
+        # out of stop()
+        killed = survivors = None
+        if ((master is not None or pgid is not None)
+                and os.environ.get("XNGIN_COVERAGE") == "1"
+                and not _wait_nginx_gone(master, pgid,
+                                         COVERAGE_EXIT_WAIT)):
+            # the workers too: an orphaned worker would write its
+            # counters after the report was made
+            killed = True
+            survivors = _kill_nginx(master, pgid)
         # agents leave their unix socket files behind; nginx removes the
         # ready socket itself when the master exits, so unlink it only
         # when no master is left to do that (failed or killed start)
         socks = [a.sock for a in self.agents if not a.tcp]
-        if master is None or not _alive(master):
+        if master is None or killed or not _alive(master):
             socks.append(self.ready_sock)
         for path in socks:
             try:
                 os.unlink(path)
             except OSError:
                 pass
+        if not killed and _nginx_running(master, pgid):
+            _stopping[:] = ([e for e in _stopping if _nginx_running(*e)]
+                            + [(master, pgid)])
+        # done with the group (or _stopping has it): its id must not
+        # name another's group in a later stop() once it is reused
+        self._pgid = None
+        if survivors:
+            raise RuntimeError(
+                f"nginx processes {survivors} still run {KILL_WAIT:g} s "
+                f"after SIGKILL (master {master}, group {pgid}, "
+                f"{self.root})")
+        if killed:
+            warnings.warn(f"nginx (master {master}, group {pgid}) still "
+                          f"ran {COVERAGE_EXIT_WAIT} s after SIGQUIT: "
+                          f"killed with its workers, their coverage "
+                          f"counters are lost ({self.root})")

@@ -10,6 +10,7 @@ pseudo-header order).
 import socket
 import ssl as _ssl
 import struct
+import time
 
 PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 
@@ -94,6 +95,27 @@ def headers_block(order, scheme="https", authority="127.0.0.1",
     return b"".join(out)
 
 
+def _answered(data, sid=3):
+    """data holds a whole frame that answers (or refuses) request stream
+    sid: HEADERS or RST_STREAM on sid, or a GOAWAY whose last stream id
+    lies below sid (a higher one lets the request finish)"""
+    off = 0
+    while off + 9 <= len(data):
+        ln = int.from_bytes(data[off:off + 3], "big")
+        if off + 9 + ln > len(data):
+            return False
+        ftype = data[off + 3]
+        fsid = int.from_bytes(data[off + 5:off + 9], "big") & 0x7FFFFFFF
+        if ftype in (HEADERS, RST) and fsid == sid:
+            return True
+        if ftype == GOAWAY and ln >= 8:
+            last = int.from_bytes(data[off + 9:off + 13], "big") & 0x7FFFFFFF
+            if last < sid:
+                return True
+        off += 9 + ln
+    return False
+
+
 def h2_handshake(sock, settings, window_inc, priorities,
                  order="m,a,s,p", scheme="https",
                  authority="127.0.0.1", sid=3, path_idx=IDX_PATH,
@@ -111,15 +133,21 @@ def h2_handshake(sock, settings, window_inc, priorities,
     parts.append(frame(HEADERS, 0x1 | 0x4, sid, block))  # END_STREAM|END_HEADERS
     sock.sendall(b"".join(parts))
 
+    # one deadline for the whole read: a server that keeps sending
+    # frames without answering must not extend it recv by recv
     out = b""
-    sock.settimeout(timeout)
+    deadline = time.monotonic() + timeout
     try:
         while True:
+            left = deadline - time.monotonic()
+            if left <= 0:       # settimeout(0) would mean non-blocking
+                break
+            sock.settimeout(left)
             chunk = sock.recv(65535)
             if not chunk:
                 break
             out += chunk
-            if b"\x00\x00\x00\x01" in out:      # some HEADERS back
+            if _answered(out, sid):
                 break
     except socket.timeout:
         pass

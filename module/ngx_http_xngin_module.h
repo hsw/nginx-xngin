@@ -681,7 +681,13 @@ struct ngx_http_xngin_ctx_s {
     unsigned                  resp_hold:1;   /* headers held for verdict */
     unsigned                  resp_pass:1;   /* cap exceeded: passthrough */
     unsigned                  resp_sent:1;   /* output released */
+    unsigned                  resp_sent_end:1; /* the released body
+                                                ended in last_buf (or
+                                                headers only) */
     unsigned                  resp_counted:1;/* hold's r->main->count ref */
+    unsigned                  fail_keepalive:1; /* the fail-close 503 went
+                                                out keep-alive while the
+                                                upstream still ran */
     unsigned                  own_resp:1;    /* module generated this
                                                 response — never inspect */
     unsigned                  tap:1;         /* resp ctx is an async tap */
@@ -1047,6 +1053,8 @@ void        ngx_http_xngin_resp_repl_done(ngx_http_xngin_ctx_t *ctx);
 void        ngx_http_xngin_fail(ngx_http_xngin_ctx_t *ctx,
                 const char *err);
 ngx_int_t   ngx_http_xngin_resp_fail(ngx_http_xngin_ctx_t *ctx,
+                const char *err);
+void        ngx_http_xngin_resp_fail_finish(ngx_http_xngin_ctx_t *rctx,
                 const char *err);
 ngx_int_t   ngx_http_xngin_cache_zone_init(ngx_shm_zone_t *shm_zone,
                 void *data);

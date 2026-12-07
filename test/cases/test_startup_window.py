@@ -57,22 +57,8 @@ def _start_in_window(stack, rules, **kw):
 
 
 def _notifies(agent, want=1, timeout=3.0):
-    deadline = time.monotonic() + timeout
-    while True:
-        n = agent.stats().get("notifies", 0)
-        if n >= want or time.monotonic() > deadline:
-            return n
-        time.sleep(0.1)
-
-
-def _wait_log(s, pred, timeout=5.0):
-    """Poll the access log until pred(log) holds; returns the log."""
-    deadline = time.monotonic() + timeout
-    while True:
-        log = s.access_log()
-        if pred(log) or time.monotonic() > deadline:
-            return log
-        time.sleep(0.05)
+    return stacklib.poll(lambda: agent.stats().get("notifies", 0),
+                         lambda n: n >= want, timeout)
 
 
 def _timed(s, path="/"):
@@ -148,7 +134,7 @@ def test_held_verdict_gets_full_timeout(stack):
     time.sleep(0.7)                     # stub stats refresh
     assert s.agents[0].stats().get("notifies", 0) == 1
     assert _group(s)["held"] == 1
-    log = _wait_log(s, lambda l: "\n403 " in "\n" + l)
+    log = s.wait_log(lambda l: "\n403 " in "\n" + l)
     assert "\n403 " in "\n" + log, log
     assert "err=timeout" not in log, log
 
@@ -317,7 +303,7 @@ def test_hold_bounded_by_timeout(stack):
     st, took = _timed(s)
     assert st == 503
     assert took < 1.2, f"took {took:.2f}s"
-    log = _wait_log(s, lambda l: "\n503 " in "\n" + l)
+    log = s.wait_log(lambda l: "\n503 " in "\n" + l)
     assert "err=timeout" in log, log
     g = _group(s)
     assert (g["held"], g["held_timeout"]) == (1, 1)
@@ -336,8 +322,8 @@ def test_client_close_while_held(stack):
     time.sleep(HELLO_DELAY + 0.5)       # HELLO arrives, the wake runs
     assert s.request("/")[0] == 200
     assert "exited on signal" not in s.error_log()
-    log = _wait_log(s, lambda l: any(x.startswith("499 ")
-                                     for x in l.splitlines()))
+    log = s.wait_log(lambda l: any(x.startswith("499 ")
+                                   for x in l.splitlines()))
     assert any(x.startswith("499 ") for x in log.splitlines()), log
     assert _group(s)["held"] == 1
 
