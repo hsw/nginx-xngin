@@ -5,7 +5,6 @@ cap is still served from the cache."""
 
 import http.client
 import socket
-import time
 
 CACHED_ALLOW = {"default": {"action": "allow", "cache_ttl": 60},
                 "rules": []}
@@ -41,8 +40,6 @@ def _warm(stack):
 
 
 def _notifies(s):
-    # a 413 can come back while a NOTIFY sent before it is on its way
-    time.sleep(0.7)
     return s.agents[0].fresh_stats()["notifies"]
 
 
