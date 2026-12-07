@@ -2816,10 +2816,13 @@ def test_control_ban_ja4_sni_scoped(stack):
     extra = {"gA": [0], "gB": [1]}
 
     # default server a.example uses gA; vhost b.example uses gB
+    # (timeout past the default: under a loaded -n run a healthy gB
+    # connect/verdict can outwait 300ms and surface a spurious 503)
     sa = stack(agents_rules=[rules_a, ALLOW], ssl=True, sub="sni-a",
                extra_groups=extra, loc_group="xngin_group gA;",
                srv_extra="server_name a.example;\n"
                          "        xngin_tls_inspect on;",
+               timeout="1s",
                server_blocks=_vhost_b(False)).start()
 
     assert _tls_request(sa, "a.example", "/banja4-sni")[0] == 200
@@ -2837,6 +2840,7 @@ def test_control_ban_ja4_sni_scoped(stack):
     sb = stack(agents_rules=[rules_a, ALLOW], ssl=True, sub="sni-b",
                extra_groups=extra, loc_group="xngin_group gA;",
                srv_extra="server_name a.example;",
+               timeout="1s",
                server_blocks=_vhost_b(True)).start()
 
     assert _tls_request(sb, "a.example", "/banja4-sni")[0] == 200
