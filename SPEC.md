@@ -309,8 +309,21 @@ sent once per conn; the engine closes a conn that sends a second one.
 
 `DISCON` KV: `code` UINT32 (0=normal, 1=protocol error, 2=overloaded),
 `reason` STR.
-The engine logs a DISCON's code and reason and closes the conn; the
-streams on it are handled as after a read failure (§7).
+The engine logs a DISCON's code and reason and sends no new stream on
+that conn. The streams already open on it go on as they would without
+the DISCON: a request waiting for its verdict gets it, or at its
+`xngin_timeout` is retried on another conn or gets the `xngin_fail`
+policy; an async inspection or a response tap ends as usual. The
+engine closes the conn once its last stream has ended and the frames
+queued for the agent are written, at once when there is neither, and
+connects again as after any close. A draining conn counts as not
+ready: with no other conn ready, a new request is handled as when the
+group has none (§7), and is not held for the drain. PING and PONG go
+on while the conn drains.
+An agent that leaves this way answers the streams already open and
+keeps reading until the engine closes the conn. One that closes the
+conn first ends the drain: the streams still on it are handled as
+after a read failure (§7).
 
 `PING`/`PONG` KV: `data` BIN — echoed verbatim. Used for health and RTT.
 The engine keeps at most one PONG queued per conn and queues none while the

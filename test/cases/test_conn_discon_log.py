@@ -56,8 +56,9 @@ CASES = {
 
 @pytest.mark.parametrize("case", list(CASES))
 def test_discon_logs_code_and_reason(stack, case):
-    """the request the DISCON answers fails as before (fail close: 503);
-    the error log has one line with the agent, its code and its
+    """the request the DISCON answers gets the fail policy (fail close:
+    503) once its xngin_timeout runs out: the draining conn takes no
+    retry.  The error log has one line with the agent, its code and its
     reason, at the level the code calls for"""
     frame, level, want = CASES[case]
     s = stack(agents_rules=[_rules(frame)], fail="close",
