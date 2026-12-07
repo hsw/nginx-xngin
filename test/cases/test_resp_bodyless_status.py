@@ -147,8 +147,9 @@ def test_early_allow_after_first_body_chunk_drops_upstream_tail(
                           "verdict": {"action": "allow",
                                       "status": status}}])
     s = stack(agents_rules=[r], loc_blocks=blocks).start()
-    wire, _, _ = raw_exchange(s.listen_port, PIPE, timeout=5.0,
-                              until=head_seen)
+    wire, eof, _ = raw_exchange(s.listen_port, PIPE, timeout=5.0,
+                                until=head_seen)
+    assert eof, wire[-300:]
     assert done.wait(5.0), "backend still sending"
     assert tail.get("gated"), "no response head before the upstream tail"
     assert b"zzzz" not in wire, wire[:300]

@@ -725,7 +725,8 @@ def test_replacement_while_upstream_sends_drains(stack, raw_backend,
     resps = _assert_drained(buf, eof, t, h, [503, 200])
     _assert_503_framed(resps[0])
     err = {"stall": "timeout", "too_big": "repl", "die": "down"}[agent]
-    assert len(_logged_503(s, err)) == 1, s.access_log()
+    assert len(_logged_503(s, err, next_served=True)) == 1, \
+        s.access_log()
 
 
 @pytest.mark.parametrize("agent,held", [
@@ -834,7 +835,8 @@ def test_early_terminal_verdict_while_upstream_sends_drains(
     assert hdrs.get("x-pad") == ["p" * 100], hdrs
     if verdict == "malformed":
         _assert_503_framed(resps[0])
-        assert len(_logged_503(s, "proto")) == 1, s.access_log()
+        assert len(_logged_503(s, "proto", next_served=True)) == 1, \
+            s.access_log()
         return
     want = {"redirect": b"", "res_body": b"REPLACED\n"}.get(verdict,
                                                            b"DENIED\n")
