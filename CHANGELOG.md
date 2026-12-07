@@ -28,11 +28,31 @@
   `weight` summed over all servers of all groups) must stay below
   `worker_connections`. Each check fails `nginx -t` instead of starting
   workers that exhaust memory or connection slots
+- An `xngin_agent_group` name and a `server` address must be valid
+  UTF-8, or `nginx -t` fails: `xngin_status` prints them into JSON and
+  Prometheus text, which are UTF-8
 - Rust SDK: `Server` gained a private field, so build it with
   `Server::new` and set its fields; a struct literal no longer
   compiles
 
 ### Added
+- `xngin_status prometheus`: the status in the Prometheus text format
+  0.0.4 (`xngin_shed_total`, `xngin_held_total`,
+  `xngin_held_timeout_total`, `xngin_control_dropped_total`,
+  `xngin_tap_total{result}`, `xngin_tap_truncated_total{reason}`,
+  `xngin_agent_conns{state}`, `xngin_agent_streams`,
+  `xngin_agent_queued_bytes`, and the verdict-cache families);
+  `xngin_status json` names the default. Any other argument fails the
+  configuration
+- `xngin_status` per group: `tap_trunc_cap`, `tap_trunc_file`,
+  `tap_trunc_queue`, `tap_trunc_timeout` — why a response tap ended
+  `LAST|TRUNCATED` (`xngin_res_body_max`, file-backed bytes, the
+  send-queue mark, `xngin_tap_timeout`); `tap_trunc` stays their sum
+- `xngin_status` per agent: `conns_ready`, `conns_down`, `streams`,
+  `queued_bytes`, summed over every worker
+- `$xngin_tap`: the outcome of the request's response tap (`done`,
+  `trunc_cap|file|queue|timeout`, `dropped`, `aborted`), for access
+  logs
 - Builds and runs on Angie 1.12.x and, best-effort, freenginx
   1.30.x/1.31.x (CI: Angie 1.12.6, freenginx 1.30.3). Notes on where
   they differ: config reference, *nginx forks*
@@ -219,6 +239,16 @@
   body as one `206`) (#34)
 
 ### Changed
+- `xngin_status` group counters (`shed`, `held`, `held_timeout`,
+  `tap_*`, `control_dropped`) count for the whole instance in a shared
+  memory zone (`xngin_stats`, a reserved zone name) instead of per
+  worker: every worker reports the same values, and a reload keeps
+  them by group name (a renamed group starts from zero). A reload that
+  finds no room in the zone for a group or agent logs a warning and
+  reports it as `"stats":false` until a reload with room. The JSON keeps
+  its shape, apart from such `"stats":false` entries, which have no
+  counter or gauge keys; `conns` is still the answering worker's own
+  view
 - Default `max_streams` 4096 (was 256); `max_streams` and `server
   max_streams=` accept 1–65536 (was 1–512). Each agent conn's stream
   table is sized from its `max_streams` (a power of two ≥ 2 ×
@@ -337,6 +367,8 @@
   parallel run its own ports (CONTRIBUTING.md)
 
 ### Fixed
+- `xngin_status` JSON escapes group names and agent addresses; a quote
+  or backslash in one produced invalid JSON
 - A DISCON from an agent closed its conn without a word in error.log.
   The engine now logs the agent, the DISCON's `code` and its `reason`
   (cut at 256 bytes, bytes outside printable ASCII shown as `?`): at
