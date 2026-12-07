@@ -7,11 +7,12 @@ must not stay with the connection once the fingerprint is final.
 """
 
 import socket
-import struct
+import sys
 import time
 
 import pytest
 
+import ja4
 import stacklib
 from ja4 import build_ch, u16s
 
@@ -75,8 +76,25 @@ def _rss_kib(pid):
 
 
 def _asan(pid):
+    """a sanitizer runtime in the worker (libasan, libclang_rt.asan, or
+    linked in statically)"""
     with open(f"/proc/{pid}/maps") as f:
-        return "libasan" in f.read()
+        if "asan" in f.read():
+            return True
+    with open(f"/proc/{pid}/exe", "rb") as f:
+        return b"__asan_init" in f.read()
+
+
+def _first_record(port, data):
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as c:
+        c.sendall(data)
+        out = b""
+        while len(out) < 5 or len(out) < 5 + int.from_bytes(out[3:5], "big"):
+            chunk = c.recv(65536)
+            if not chunk:
+                break
+            out += chunk
+        return out[:7]
 
 
 def _per_conn_kib(s, pid, hello):
@@ -91,6 +109,8 @@ def _per_conn_kib(s, pid, hello):
     return (after - before) / CONNS
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"),
+                    reason="reads the worker's RSS from /proc")
 @pytest.mark.skipif(stacklib.IS_AWSLC,
                     reason="AWS-LC refuses a ClientHello over 16 KiB unless "
                     "the server asks for a client certificate")
@@ -99,16 +119,26 @@ def test_large_hello_parse_scratch_freed(stack):
     extensions: about 60 KiB) costs a held connection little more than
     a small one does beyond the hello's own copy: the parse's sorted
     lists and joined strings (about 200 KiB here) are freed once the
-    JA4 is computed."""
+    JA4 is computed.
+
+    A probe hello one extension short of the held ones is denied by its
+    JA4: the module parsed the captured bytes, unknown extensions and
+    all (the OpenSSL accessors it falls back to report none of them)."""
+    big = _hello(8000, 11000)
+    probe = _hello(8000, 10999)
+    probe_ja4 = ja4.compute_ja4(probe)[0]
+    assert probe_ja4 != ja4.compute_ja4(big)[0]
     s = stack(agents_rules=[ALLOW], ssl=True,
-              srv_extra=f"xngin_tls_inspect on; xngin_tls_deny {DECOY};"
-              ).start()
+              srv_extra=f"xngin_tls_inspect on; xngin_tls_deny {DECOY}; "
+                        f"xngin_tls_deny {probe_ja4};").start()
     pid = next(iter(s.worker_pids()))
     if _asan(pid):
         pytest.skip("ASan keeps freed memory in quarantine: RSS shows "
                     "no free")
 
-    big = _hello(8000, 11000)
+    # fatal alert illegal_parameter: the module's deny
+    assert _first_record(s.listen_port, _records(probe)) == \
+        bytes([0x15, 3, 3, 0, 2, 2, 47])
     assert 56 * 1024 < len(big) < 64 * 1024, len(big)
     small = _per_conn_kib(s, pid, _hello(4, 4))
     large = _per_conn_kib(s, pid, big)

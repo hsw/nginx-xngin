@@ -577,7 +577,7 @@ static ngx_http_xngin_ja4_parse_t *
 ngx_http_xngin_ja4_parse(SSL *s, ngx_connection_t *c,
     ngx_http_xngin_hello_t *h)
 {
-    ngx_http_xngin_ja4_parse_t *ps;
+    ngx_http_xngin_ja4_parse_t *ps, st;
     const unsigned char *cipher_bytes = NULL;
     const unsigned char *ext_data = NULL;
     size_t               cipher_len = 0, ext_data_len = 0, i;
@@ -931,42 +931,44 @@ parsed:
     }
 #endif
 
-    ps = ngx_pcalloc(c->pool, sizeof(ngx_http_xngin_ja4_parse_t));
-    if (ps == NULL) {
-        goto done;
-    }
+    ngx_memzero(&st, sizeof(ngx_http_xngin_ja4_parse_t));
 
-    ngx_snprintf(ps->a, sizeof(ps->a) - 1, "%c%c%c%c%02ui%02ui%c%c",
+    ngx_snprintf(st.a, sizeof(st.a) - 1, "%c%c%c%c%02ui%02ui%c%c",
                  tchar,
                  ver_chars[0], ver_chars[1], sni_char,
                  (ngx_uint_t) (cipher_count > 99 ? 99 : cipher_count),
                  (ngx_uint_t) (ext_total > 99 ? 99 : ext_total),
                  alpn_chars[0], alpn_chars[1]);
-    ps->a[10] = '\0';
+    st.a[10] = '\0';
 
     /* JA4one_a: same head but the extension count is the JA4one list */
-    ngx_snprintf(ps->a1, sizeof(ps->a1) - 1, "%c%c%c%c%02ui%02ui%c%c",
+    ngx_snprintf(st.a1, sizeof(st.a1) - 1, "%c%c%c%c%02ui%02ui%c%c",
                  tchar,
                  ver_chars[0], ver_chars[1], sni_char,
                  (ngx_uint_t) (cipher_count > 99 ? 99 : cipher_count),
                  (ngx_uint_t) (ext_one_count > 99 ? 99 : ext_one_count),
                  alpn_chars[0], alpn_chars[1]);
-    ps->a1[10] = '\0';
+    st.a1[10] = '\0';
 
     if (ngx_http_xngin_ja4_hash_lists(c->log, ciphers, cipher_count,
-                                      NULL, 0, ps->b)
+                                      NULL, 0, st.b)
            != NGX_OK
         || ngx_http_xngin_ja4_hash_lists(c->log, extensions, ext_filtered,
-                                         sig_algs, sig_count, ps->c)
+                                         sig_algs, sig_count, st.c)
            != NGX_OK
         || ngx_http_xngin_ja4_hash_lists(c->log, ext_one, ext_one_count,
-                                         NULL, 0, ps->o)
+                                         NULL, 0, st.o)
            != NGX_OK)
     {
-        ps = NULL;
         goto done;
     }
 
+    ps = ngx_palloc(c->pool, sizeof(ngx_http_xngin_ja4_parse_t));
+    if (ps == NULL) {
+        goto done;
+    }
+
+    *ps = st;
     h->ja4_parse = ps;
 
 done:
