@@ -1904,12 +1904,11 @@ def test_tap_redirect_after_mirror_subrequest(stack):
         be.close()
 
 
-def test_tap_response_group_gets_resolver(stack):
+def test_tap_response_group_gets_resolver(dns_stub, stack):
     """a group referenced only by xngin_response_group still gets the
     resolver for `server ... resolve`: its agent comes up once DNS
     answers and taps reach it"""
-    from test_integration import _DnsStub
-    dns = _DnsStub(lambda: "127.0.0.1")
+    dns = dns_stub(lambda: "127.0.0.1")
     be = Backend({"/r/p": {"headers": {"Content-Type": "text/html"},
                            "body": HTML}})
     try:
