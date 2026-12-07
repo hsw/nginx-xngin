@@ -337,7 +337,9 @@ struct ngx_http_xngin_conn_s {
     size_t                  out_mem;     /* allocated bytes held by out */
     ngx_uint_t              nborrowed;   /* queued pkts with owner set */
     size_t                  out_req;     /* out_bytes of non-tap frames */
-    ngx_msec_t              write_since; /* out_req went 0 -> non-0 */
+    ngx_msec_t              write_progress; /* last write to the agent,
+                                               or out_req went 0 -> non-0:
+                                               the stall clock */
     ngx_xnap_pkt_t         *pong;        /* the queued PONG, if any */
     ngx_xnap_pkt_t         *free_pkts[XNAP_PKT_NCLASS];
     ngx_uint_t              nfree_pkts[XNAP_PKT_NCLASS];

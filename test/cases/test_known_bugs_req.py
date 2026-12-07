@@ -166,9 +166,6 @@ def test_long_group_name_cache_hit_and_drop(stack, glen):
     assert "cache=miss" in _uri_lines(s, "/c", 3)[2], _uri_lines(s, "/c")
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "cached-deny-trunc: expected a cached deny to replay the full "
-    "content-type and reason; actual cut to 256 and 1024 bytes"))
 def test_cached_deny_replays_full_content_type_and_reason(stack):
     """A cached deny answers with the same status, body, Content-Type
     and $xngin_reason as the live deny it was stored from."""
