@@ -207,10 +207,10 @@ def test_request_pick_counts_streams_only(stack):
     # times out on agent 0 too, its body still queued there
     s.request("/big", method="POST", data=b"x" * (3 << 20))
     time.sleep(0.6)
-    a1 = s.agents[1].stats()["notifies"]
+    a1 = s.agents[1].fresh_stats()["notifies"]
     s.request("/x")
     time.sleep(0.6)
-    assert s.agents[1].stats()["notifies"] == a1 == 0
+    assert s.agents[1].fresh_stats()["notifies"] == a1 == 0
     # /x's own line: it timed out on agent 0 as well
     def x_lines(log):
         return [ln for ln in log.splitlines() if ln.startswith("/x ")]

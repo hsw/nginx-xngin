@@ -132,6 +132,9 @@ typedef ngx_http_core_loc_conf_t  ngx_http_xngin_loc_t;
 /* max_streams bound; each conn's stream table is the next power of two
    >= 2 x its max_streams (16 B a slot: 2 MiB at this bound) */
 #define XNAP_MAX_STREAMS        65536
+/* longest xngin_group name: the verdict cache and the ban store keep it
+   with each entry */
+#define XNGIN_GROUP_NAME_MAX    256
 /* default send_queue: 4 x max_frame x max_streams, at most this (the
    value at 512 streams and 16 KiB frames): it bounds what a stalled
    agent costs, it is no reservation per stream */
@@ -334,7 +337,9 @@ struct ngx_http_xngin_conn_s {
     size_t                  out_mem;     /* allocated bytes held by out */
     ngx_uint_t              nborrowed;   /* queued pkts with owner set */
     size_t                  out_req;     /* out_bytes of non-tap frames */
-    ngx_msec_t              write_since; /* out_req went 0 -> non-0 */
+    ngx_msec_t              write_progress; /* last write to the agent,
+                                               or out_req went 0 -> non-0:
+                                               the stall clock */
     ngx_xnap_pkt_t         *pong;        /* the queued PONG, if any */
     ngx_xnap_pkt_t         *free_pkts[XNAP_PKT_NCLASS];
     ngx_uint_t              nfree_pkts[XNAP_PKT_NCLASS];

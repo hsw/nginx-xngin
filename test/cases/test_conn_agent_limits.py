@@ -120,6 +120,95 @@ def test_second_agent_hello_not_applied(stack):
     assert "second AGENT_HELLO" in s.error_log()
 
 
+# the send-queue stall check runs on the ping timer: with a 40 s
+# interval its first tick comes after the 30 s drain timeout, and the
+# missed-pong close (a third tick) cannot come before it
+DRAIN_GROUP = "ping_interval 40s;"
+DRAIN_TICK = 40
+PAD = {"x-pad": "p" * 6000}
+
+
+def _out_bytes(s):
+    return s.status()["groups"][0]["agents"][0]["conns"][0]["out_bytes"]
+
+
+def _back_up(s, mark, timeout=20):
+    """send padded requests until the conn's send queue holds `mark`
+    bytes: past what the socket and the stub's own buffers take
+    (some 0.5 MB on a unix socket), so the agent cannot drain it in
+    one read"""
+    t0 = time.monotonic()
+    while _out_bytes(s) < mark:
+        assert time.monotonic() - t0 < timeout, \
+            f"the send queue never reached {mark} bytes"
+        assert s.request("/", headers=PAD)[0] == 200
+
+
+def test_slow_steady_agent_keeps_the_conn(stack):
+    """An agent that reads slowly but steadily, behind a request backlog
+    that never empties for longer than the 30 s drain timeout, is making
+    progress: the stall check leaves its conn alone and the NOTIFYs keep
+    arriving on it."""
+    rules = dict(ALLOW, rcvbuf=4096, read_bps=20000)
+    s = stack(agents_rules=[rules], loc_extra="xngin_mode async;",
+              group_extra=DRAIN_GROUP).start()
+    t0 = time.monotonic()
+    tick = t0 + DRAIN_TICK
+    _back_up(s, 512 * 1024)
+    # then offer a few times what the agent reads, sampling the queue
+    # after every request: it must never be seen empty, or the stall
+    # clock would restart without any write progress
+    samples, mark = [], None
+    while time.monotonic() < tick + 5:
+        assert s.request("/", headers=PAD)[0] == 200
+        now = time.monotonic()
+        samples.append((round(now - t0, 2), _out_bytes(s)))
+        if mark is None and now > tick:
+            mark = s.agents[0].stats()["notifies"]
+        time.sleep(0.05)
+    log = s.error_log()
+    assert "send queue stalled" not in log, log[-600:]
+    # sampled every ~0.1 s from before the stall clock's 30 s to past
+    # the first stall check, never empty
+    assert samples[0][0] < DRAIN_TICK - 32, samples[:3]
+    assert samples[-1][0] > DRAIN_TICK + 2, samples[-3:]
+    assert len(samples) > 10 * (samples[-1][0] - samples[0][0]) / 2, \
+        len(samples)
+    assert min(q for _, q in samples) > 0, \
+        [x for x in samples if x[1] == 0][:5]
+    st = s.agents[0].stats()
+    assert st["conns"] == 1, st
+    assert mark is not None and st["notifies"] > mark, (mark, st)
+
+
+def test_stopped_agent_closed_as_stalled(stack):
+    """An agent that stops reading with requests queued for it is closed
+    by the stall check once nothing was written for the drain timeout,
+    before the missed pongs would close it; the agent's next conn
+    carries NOTIFYs again."""
+    rules = {"rcvbuf": 4096, "default": {"action": "allow"},
+             "rules": [{"match": {"uri_contains": "/stall"},
+                        "behavior": {"stall": True}}]}
+    s = stack(agents_rules=[rules], loc_extra="xngin_mode async;",
+              group_extra=DRAIN_GROUP).start()
+    assert s.request("/stall")[0] == 200     # the agent stops reading
+    _back_up(s, 1024 * 1024)
+    _wait(lambda: "send queue stalled" in s.error_log(), 2 * DRAIN_TICK + 5,
+          "the stall close")
+    assert "missed pongs" not in s.error_log()
+    _wait(lambda: s.agents[0].stats().get("conns", 0) >= 2, 10,
+          "the agent's second conn")
+    _wait(lambda: any(c["ready"] for c in
+                      s.status()["groups"][0]["agents"][0]["conns"]),
+          10, "the new conn ready")
+    # the stalled conn is gone, so a NOTIFY counted now came on the new
+    # one (a 200 alone could be a shed async NOTIFY)
+    base = s.agents[0].stats()["notifies"]
+    _wait(lambda: s.request("/")[0] == 200
+          and s.agents[0].stats()["notifies"] > base, 10,
+          "a NOTIFY on the new conn")
+
+
 def _entry(name, tag, value):
     """one KV entry with its value bytes as given"""
     return (bytes([len(name)]) + name.encode() + bytes([tag]) + value)
