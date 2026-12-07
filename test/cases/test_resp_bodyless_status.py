@@ -81,18 +81,6 @@ def test_allow_status_header_only_drains_under_limit_rate(
     assert eof and t < 8, t
 
 
-def _early_allow_503(s):
-    """the known early-allow race: an allow that lands before the first
-    held body byte reaches the agent is answered with a fail-close 503
-    (act=allow err=error) under xngin_fail close. Its marks: that access
-    log line, and no BODY byte at the agent (the GETs send none)"""
-    def race(log):
-        return any(ln.startswith("503 act=allow ") and " err=error " in ln
-                   for ln in log.splitlines())
-    return (race(s.wait_log(race))
-            and s.agents[0].fresh_stats().get("body_bytes", 0) == 0)
-
-
 @pytest.mark.parametrize("status", [204, 304])
 def test_early_allow_status_header_only_drops_upstream_tail(
         stack, raw_backend, status):
@@ -116,11 +104,6 @@ def test_early_allow_status_header_only_drops_upstream_tail(
     # strict whatever the status: no upstream tail, no injected response
     assert b"zzzz" not in wire, wire[:300]
     assert b"X-Injected" not in wire and b"PWNED" not in wire, wire[:300]
-    if wire.startswith(b"HTTP/1.1 503 ") and _early_allow_503(s):
-        # only under load (the verdict must beat the first body byte);
-        # remove with the module fix
-        pytest.xfail("known race: an early allow before the first held "
-                     "body byte is answered 503 err=error")
     _check(wire, status)
 
 
@@ -130,8 +113,9 @@ def test_early_allow_after_first_body_chunk_drops_upstream_tail(
     """The same early allow, sent by the agent once the first held body
     chunk reaches it. The upstream holds the rest back until the client
     has the header-only response, so nginx has handled the verdict
-    while the tail was still to come: strict, no race. A 503 or a
-    missing header-only response fails."""
+    while the tail was still to come: strict, no race. The module stops
+    the upstream there, so the tail may never be read; none of it may
+    reach the client. A 503 or a missing header-only response fails."""
     total, pieces = 200000, 5
     head = (b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n"
             b"Content-Length: %d\r\nConnection: close\r\n\r\n" % total)
@@ -147,8 +131,7 @@ def test_early_allow_after_first_body_chunk_drops_upstream_tail(
             tail["gated"] = gate.wait(5.0)
             for p in parts[1:]:
                 time.sleep(0.05)
-                c.sendall(p)    # nginx may have closed the conn: ends here
-            tail["sent"] = True
+                c.sendall(p)    # nginx stops the upstream: ends here
         finally:
             done.set()
 
@@ -168,8 +151,6 @@ def test_early_allow_after_first_body_chunk_drops_upstream_tail(
                               until=head_seen)
     assert done.wait(5.0), "backend still sending"
     assert tail.get("gated"), "no response head before the upstream tail"
-    # nginx read the tail it had to drop
-    assert tail.get("sent"), "upstream tail not sent"
     assert b"zzzz" not in wire, wire[:300]
     _check(wire, status)
     st = s.agents[0].fresh_stats()
