@@ -607,27 +607,40 @@ def test_tap_prefix_truncated_cl_chunked_close(stack):
         be.close()
 
 
-@pytest.mark.parametrize("sendfile", ["off", "on"])
-def test_tap_body_over_proxy_buffers_temp_file(stack, sendfile):
+@pytest.mark.parametrize("mode", ["sendfile_off", "sendfile_off_timeout",
+                                  "sendfile_on", "no_temp_file",
+                                  "no_temp_file_timeout"])
+def test_tap_body_over_proxy_buffers_temp_file(stack, mode):
     """upstream faster than the client: the proxied body spills to a
-    temp file.  sendfile off: nginx reads it back into memory and the tap
-    copies the whole prefix; sendfile on: the copy ends at the first
-    file-backed buf (LAST|TRUNCATED), the tap never reads the file"""
+    temp file.  sendfile off: nginx reads it back into memory, at the
+    client's pace, and the tap copies the whole prefix unless the client
+    holds it past xngin_tap_timeout; sendfile on: the copy ends at the
+    first file-backed buf (LAST|TRUNCATED, counted in tap_trunc), the
+    tap never reads the file.  proxy_max_temp_file_size 0: nothing spills, nginx
+    reads the upstream at the client's pace and the tap copies it all,
+    unless the client holds it past xngin_tap_timeout, which ends it
+    LAST|TRUNCATED.  The client gets the same bytes in each case"""
     src = _big_html() * 40          # ~8 MiB: beyond loopback buffering
+    no_temp = mode.startswith("no_temp_file")
+    temp = "0" if no_temp else "10m"
+    tmo = " xngin_tap_timeout 300ms;" if mode.endswith("_timeout") else ""
+    sendfile = "off" if mode.startswith("sendfile_off") else "on"
     be, s = _tap(stack, {"/t/tf": {"headers": {"Content-Type": "text/html"},
                                    "body": src}},
                  extra="proxy_buffers 4 4k; proxy_buffer_size 4k; "
-                       "proxy_max_temp_file_size 10m; "
+                       f"proxy_max_temp_file_size {temp}; "
                        f"proxy_temp_file_write_size 8k; sendfile {sendfile};"
-                       " xngin_res_body_max 16m;")
+                       " xngin_res_body_max 16m;" + tmo)
     try:
         c = _slow_client(s.listen_port, "/t/tf")
         time.sleep(1.0)            # let nginx spill to the temp file
         assert _drain(c) == src
         # the proxied body went through a temp file (warn level)
-        assert "buffered to a temporary file" in s.error_log()
-        if sendfile == "off":
+        spilled = "buffered to a temporary file" in s.error_log()
+        assert spilled == (not no_temp)
+        if mode in ("sendfile_off", "no_temp_file"):
             _check_prefix(s, "/t/tf", src, cap=16 << 20)
+            assert group_stat(s)["tap_trunc"] == 0
             return
         _, rs = _one(s, "/t/tf")
         assert len(rs) == 1, rs
@@ -1438,6 +1451,45 @@ def test_tap_local_precondition_failed(stack, tmp_path):
     assert s.agents[0].stats()["aborts"] == 0
     assert group_stat(s)["agents"][0]["conns"][0]["streams"] == 0
     assert "signal" not in s.error_log()
+
+
+def test_tap_proxied_precondition_failed_static_page(stack, tmp_path):
+    """the 412 of a proxied response (cacheable: nginx checks the
+    validators of those only) goes to an error_page static file while
+    the upstream that answered is still live: the file is a local body,
+    tapped like any static file with sendfile on (headers and an empty
+    LAST|TRUNCATED)"""
+    d = tmp_path / "www"
+    d.mkdir()
+    (d / "p.html").write_bytes(HTML)
+    be = Backend({"/t/p": {"headers": {
+        "Content-Type": "text/html", "Cache-Control": "max-age=60",
+        "Last-Modified": "Wed, 01 Jan 2025 00:00:00 GMT"},
+        "body": HTML + b"upstream"}})
+    try:
+        s = stack(agents_rules=[ALLOW], main_extra=(
+            f"proxy_cache_path {tmp_path}/cache keys_zone=c:1m;"),
+            loc_blocks=(
+            "location /t/ { xngin_group waf; xngin_response async; "
+            "proxy_cache c; error_page 412 /s/p.html; "
+            f"proxy_pass http://127.0.0.1:{be.port}; }}\n"
+            f"location /s/ {{ internal; alias {d}/; "
+            "types { text/html html; } sendfile on; "
+            "xngin_group waf; xngin_response async; }\n"
+            "location = /status { xngin_status; }\n")).start()
+        st, _, body, _ = raw_get(s.listen_port, "/t/p", headers={
+            "If-Unmodified-Since": "Mon, 01 Jan 2024 00:00:00 GMT"})
+        assert st == 412 and body == HTML, (st, body[:80])
+        _, rs = _one(s, "/t/p")
+        assert len(rs) == 1, rs
+        r = rs[0]
+        assert r["status"] == 412, r
+        assert r["len"] == 0 and r["trunc"] and r["last"], r
+        assert not r["aborted"], r
+        assert s.agents[0].stats()["aborts"] == 0
+        assert "signal" not in s.error_log()
+    finally:
+        be.close()
 
 
 def test_tap_skips_own_deny_page(stack):
