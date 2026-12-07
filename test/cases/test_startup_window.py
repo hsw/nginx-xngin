@@ -174,26 +174,36 @@ def test_hello_rejected_fails_without_timeout(stack):
 
 def test_failed_attempt_holds_nothing(stack):
     """After an attempt failed before AGENT_HELLO, the conn's next
-    attempts hold no requests: every request after the first 503
-    answers at once, though each reconnect waits 0.5 s for its
-    (rejected) HELLO."""
+    attempts hold no requests: every request after the first 503 fails
+    by policy at once, though each reconnect waits 0.5 s for its
+    (rejected) HELLO. The group's held counter tells: every hold counts
+    there, however short, while a request's wall time on a busy host
+    can pass any bound a hold would."""
     rules = dict(DENY, hello_version=1, hello_delay=HELLO_DELAY)
     s = stack(agents_rules=[rules], timeout="3s", fail="close",
               agent_ready=False).start()
-    assert s.request("/")[0] == 503     # held, then the version reject
-    end = time.monotonic() + 3.0        # > two more attempts
-    slow = []
-    n = 0
-    while time.monotonic() < end:
-        st, took = _timed(s)
+    # held, then the version reject; or failed at once when the start
+    # took longer than the first attempt's HELLO wait
+    assert s.request("/")[0] == 503
+    held = _group(s)["held"]
+    assert held <= 1
+    conns = s.agents[0].stats().get("conns", 0)
+    # requests all through two more attempts, HELLO waits included:
+    # until the stub accepts the conn of a third one
+    deadline = time.monotonic() + 20
+    took = []
+    while (len(took) < 20
+           or s.agents[0].stats().get("conns", 0) < conns + 3):
+        assert time.monotonic() < deadline, \
+            f"{len(took)} requests, {s.agents[0].stats().get('conns')} " \
+            f"conns (from {conns}) after 20 s"
+        st, t = _timed(s)
         assert st == 503
-        if took >= 0.3:
-            slow.append(round(took, 2))
-        n += 1
+        took.append(round(t, 2))
         time.sleep(0.05)
-    assert n >= 20
-    assert not slow, f"held after a failed attempt: {slow}"
-    assert _group(s)["held"] == 1
+    g = _group(s)
+    assert (g["held"], g["held_timeout"]) == (held, 0), \
+        f"held after a failed attempt: {g}; request times: {took}"
 
 
 def test_saturated_ready_conn_not_held(stack):
