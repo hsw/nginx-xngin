@@ -1686,14 +1686,19 @@ def test_fastcgi_keep_conn_ends_at_end_request(ptap, tmp_path, cl):
     while len(h.held) < 2 and time.time() < end:
         time.sleep(0.05)
     assert len(h.held) == 2, h.held
-    # nginx reads the empty STDOUT meanwhile; the tap's last partial
-    # frame goes out only at its end
+    # every full frame of the body reaches the agent; the tap's last
+    # partial frame goes out only at its end.  Then give nginx time to
+    # read the empty STDOUT (an absence check: nothing later to wait
+    # on while END_REQUEST is held) and look at a fresh snapshot
     _wait_notify(s, "/u/k")
+    full = len(body) - len(body) % FRAME_PAYLOAD
     wait_stats(s.agents[0], lambda x: any(
-        "/u/k" in (r.get("uri") or "") and r["len"] > 0
+        "/u/k" in (r.get("uri") or "") and r["len"] >= full
         for r in x["res_streams"]))
-    rs = _streams(s, "/u/k")
-    assert len(rs) == 1 and rs[0]["len"] > 0, _brief(rs)
+    time.sleep(0.5)
+    rs = [r for r in s.agents[0].fresh_stats()["res_streams"]
+          if "/u/k" in (r.get("uri") or "")]
+    assert len(rs) == 1 and rs[0]["len"] >= full, _brief(rs)
     assert not rs[0]["last"] and not rs[0]["aborted"], _brief(rs)
     _same(join(), want)
     _check_tap(_ended(s, "/u/k"), body)
