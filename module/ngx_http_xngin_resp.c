@@ -57,7 +57,11 @@ static void ngx_http_xngin_tap_finish(ngx_http_xngin_ctx_t *rctx,
 static ngx_int_t ngx_http_xngin_tap_commit(ngx_http_xngin_ctx_t *rctx,
                    uint32_t flags);
 static void ngx_http_xngin_tap_last(ngx_http_xngin_ctx_t *rctx,
-                   uint32_t flags);
+                   ngx_http_xngin_trunc_e reason);
+static ngx_uint_t ngx_http_xngin_resp_upstream_live(ngx_http_request_t *r);
+static ngx_uint_t ngx_http_xngin_resp_from_cache(ngx_http_request_t *r);
+static ngx_uint_t ngx_http_xngin_resp_upstream_done(ngx_http_request_t *r);
+static void ngx_http_xngin_resp_nostore(ngx_http_request_t *r);
 
 
 void
@@ -1216,6 +1220,7 @@ static ngx_int_t
 ngx_http_xngin_resp_eligible(ngx_http_request_t *r,
     ngx_http_xngin_ctx_t *ctx, ngx_http_xngin_loc_conf_t *lcf)
 {
+    ngx_int_t                rc;
     ngx_uint_t               ranged;
     ngx_http_xngin_group_t  *g;
 
@@ -1230,8 +1235,15 @@ ngx_http_xngin_resp_eligible(ngx_http_request_t *r,
 
     /* a streaming response (proxy_buffering off / X-Accel-Buffering:
        no) can't be held — the client must see chunks as they arrive,
-       so the hold is bypassed entirely rather than buffered to EOF */
-    if (r->upstream && !r->upstream->buffering) {
+       so the hold is bypassed entirely rather than buffered to EOF.
+       Only a body from a live upstream connection streams: a cache
+       file (a HIT filled by a buffered location on the zone, a STALE
+       or REVALIDATED answer) or a local body after an internal
+       redirect is held like any other */
+    if (r->upstream && !r->upstream->buffering
+        && ngx_http_xngin_resp_upstream_live(r)
+        && !ngx_http_xngin_resp_from_cache(r))
+    {
         return 0;
     }
 
@@ -1318,7 +1330,18 @@ ngx_http_xngin_resp_eligible(ngx_http_request_t *r,
        but can't serve (down, saturated, over the send-queue hwm) run
        the fail policy instead of silently skipping inspection */
     if (ngx_http_xngin_conn_pick_caps(g, XNAP_CAP_RESP) == NULL) {
-        return ngx_http_xngin_resp_negotiated(g);
+        rc = ngx_http_xngin_resp_negotiated(g);
+
+        /* under xngin_res_oversize pass a body declared over the cap
+           passes uninspected whether an agent could take it or not:
+           an agent that is down changes nothing for it.  Not a ranged
+           206, which gets no oversize pass (below) */
+        if (rc != -2 || ranged
+            || r->headers_out.content_length_n <= (off_t) lcf->res_body_max
+            || lcf->res_oversize == XNAP_RESOVER_FAIL)
+        {
+            return rc;
+        }
     }
 
     /* declared length already over the cap: the body can never be
@@ -1333,6 +1356,8 @@ ngx_http_xngin_resp_eligible(ngx_http_request_t *r,
         }
 
         if (!ranged) {
+            /* passed through uninspected: not stored */
+            ngx_http_xngin_resp_nostore(r);
             return 0;
         }
     }
@@ -1380,6 +1405,28 @@ ngx_http_xngin_resp_ctx_new(ngx_http_request_t *r,
 }
 
 
+/* hold: no memory for the module's state of this response.  It is not
+   inspected: keep it out of the cache, and under xngin_fail close end
+   the request rather than send it (the fail-close answer needs that
+   state too) */
+static ngx_int_t
+ngx_http_xngin_resp_nomem(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
+    ngx_http_xngin_loc_conf_t *lcf)
+{
+    ngx_http_xngin_resp_nostore(r);
+
+    if (lcf->fail != XNAP_FAIL_OPEN) {
+        return NGX_ERROR;
+    }
+
+    if (ctx != NULL) {
+        ngx_http_xngin_res_hdr_apply(r, ctx);
+    }
+
+    return ngx_http_xngin_next_header(r);
+}
+
+
 ngx_int_t
 ngx_http_xngin_header_filter(ngx_http_request_t *r)
 {
@@ -1405,16 +1452,22 @@ ngx_http_xngin_header_filter(ngx_http_request_t *r)
            response — plant the ctx here rather than skipping the hold
            entirely */
         ctx = ngx_http_xngin_ctx_new(r);
-        if (ctx == NULL && lcf->fail == XNAP_FAIL_CLOSE) {
-            /* no memory for the ctx: the response can be neither held
-               nor failed, so fail close ends the request with an error
-               rather than release it uninspected; fail open releases */
-            return NGX_ERROR;
-        }
     }
 
     if (ctx == NULL) {
+        if (lcf->response == XNAP_RESP_ON) {
+            /* no memory for the ctx: the response can be neither held
+               nor failed, so fail close ends the request with an error
+               rather than release it uninspected; fail open releases */
+            return ngx_http_xngin_resp_nomem(r, NULL, lcf);
+        }
         return ngx_http_xngin_next_header(r);
+    }
+
+    if (lcf->response == XNAP_RESP_ON && ctx->res_body_set) {
+        /* the request verdict replaced the body: the upstream body is
+           neither held nor inspected, keep it out of the cache */
+        ngx_http_xngin_resp_nostore(r);
     }
 
     rc = (lcf->response == XNAP_RESP_ON)
@@ -1430,14 +1483,8 @@ ngx_http_xngin_header_filter(ngx_http_request_t *r)
             err = "oversize";
 
         } else if (rc == -3) {
+            /* the fail policy keeps the window out of the cache too */
             err = "range";
-#if (NGX_HTTP_CACHE)
-            /* the 503 replaces the window: keep the window out of the
-               cache too (ranged implies r->upstream) */
-            if (lcf->fail == XNAP_FAIL_CLOSE) {
-                r->upstream->cacheable = 0;
-            }
-#endif
 
         } else {
             err = "down";
@@ -1451,12 +1498,7 @@ ngx_http_xngin_header_filter(ngx_http_request_t *r)
             ctx->error.data = (u_char *) err;
             ctx->error.len = ngx_strlen(err);
 
-            if (lcf->fail == XNAP_FAIL_CLOSE) {
-                return NGX_ERROR;
-            }
-
-            ngx_http_xngin_res_hdr_apply(r, ctx);
-            return ngx_http_xngin_next_header(r);
+            return ngx_http_xngin_resp_nomem(r, ctx, lcf);
         }
 
         /* header-filter context: the fail policy releases inline (a
@@ -1481,12 +1523,7 @@ ngx_http_xngin_header_filter(ngx_http_request_t *r)
                ends with an error instead */
             ngx_str_set(&ctx->error, "error");
 
-            if (lcf->fail == XNAP_FAIL_CLOSE) {
-                return NGX_ERROR;
-            }
-
-            ngx_http_xngin_res_hdr_apply(r, ctx);
-            return ngx_http_xngin_next_header(r);
+            return ngx_http_xngin_resp_nomem(r, ctx, lcf);
         }
 
         /* stream body frames only when a body is coming:
@@ -1551,6 +1588,11 @@ ngx_http_xngin_header_filter(ngx_http_request_t *r)
            and each finalize consumes it like the buffered divert's. */
         r->main->count++;
         ctx->resp_counted = 1;
+        /* only a body read from a live upstream connection can be cut
+           short by that upstream: a cache file or a local body after an
+           internal redirect (X-Accel-Redirect, error_page) is not read
+           from the upstream */
+        ctx->resp_upstream_live = ngx_http_xngin_resp_upstream_live(r);
         /* held bodies must be memory bufs — copy_filter only reads
            in_file ranges when a filter asked for it */
         r->filter_need_in_memory = 1;
@@ -1852,7 +1894,8 @@ ngx_http_xngin_tap_start(ngx_http_request_t *r,
 dropped:
 
     ctx->resp_ctx = NULL;
-    g->tap_dropped++;
+    ctx->tap_outcome = NGX_HTTP_XNGIN_TAP_DROPPED;
+    (void) ngx_http_xngin_stat_inc(&g->stats->tap_dropped);
     return ctx;
 }
 
@@ -1906,7 +1949,9 @@ ngx_http_xngin_tap_open(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
         || !ngx_http_xngin_conn_tap_room(conn, rctx->tap_pkt)
         || ngx_http_xngin_tap_multirange(r))
     {
-        conn->agent->group->tap_dropped++;
+        ctx->tap_outcome = NGX_HTTP_XNGIN_TAP_DROPPED;
+        (void) ngx_http_xngin_stat_inc(
+                                 &conn->agent->group->stats->tap_dropped);
         goto drop;
     }
 
@@ -1931,11 +1976,14 @@ ngx_http_xngin_tap_open(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
         != NGX_OK)
     {
         ngx_http_xngin_stream_del(conn, rctx->stream_id);
-        conn->agent->group->tap_dropped++;
+        ctx->tap_outcome = NGX_HTTP_XNGIN_TAP_DROPPED;
+        (void) ngx_http_xngin_stat_inc(
+                                 &conn->agent->group->stats->tap_dropped);
         goto drop;
     }
 
-    conn->agent->group->tap_sent++;
+    (void) ngx_http_xngin_stat_inc(&conn->agent->group->stats->tap_sent);
+    ctx->tap_outcome = NGX_HTTP_XNGIN_TAP_SENT;
     ngx_http_xngin_conn_post(conn);
 
     rctx->state = XNAP_ST_SENT;
@@ -1944,6 +1992,7 @@ ngx_http_xngin_tap_open(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
 
     if (!rctx->body_stream) {
         /* no body: the NOTIFY is everything */
+        ctx->tap_outcome = NGX_HTTP_XNGIN_TAP_DONE;
         ngx_http_xngin_tap_finish(rctx, 0);
     } else {
         lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
@@ -2011,19 +2060,29 @@ ngx_http_xngin_tap_finish(ngx_http_xngin_ctx_t *rctx, ngx_uint_t send_abort)
 }
 
 
-/* queue the tap's terminal BODY frame (`flags`: LAST, maybe TRUNCATED)
-   and finish the tap, with ABORT when that fails.  A pending frame past
-   the tap share of the send queue (conn_tap_room) is dropped: the LAST
-   goes out empty, TRUNCATED */
+/* queue the tap's terminal BODY frame (LAST, and TRUNCATED unless
+   `reason` is NONE) and finish the tap, with ABORT when that fails.  A
+   pending frame past the tap share of the send queue (conn_tap_room) is
+   dropped: the LAST goes out empty, TRUNCATED, and counts as QUEUE
+   whatever the caller's reason, as the agent lost bytes it would have
+   had */
 static void
-ngx_http_xngin_tap_last(ngx_http_xngin_ctx_t *rctx, uint32_t flags)
+ngx_http_xngin_tap_last(ngx_http_xngin_ctx_t *rctx,
+    ngx_http_xngin_trunc_e reason)
 {
-    ngx_http_xngin_conn_t  *conn = rctx->conn;
+    uint32_t                       flags;
+    ngx_http_xngin_conn_t         *conn = rctx->conn;
+    ngx_http_xngin_group_stats_t  *st;
 
     if (rctx->tap_pkt
         && !ngx_http_xngin_conn_tap_room(conn, rctx->tap_pkt))
     {
         ngx_http_xngin_tap_drop(rctx);
+        reason = NGX_HTTP_XNGIN_TRUNC_QUEUE;
+    }
+
+    flags = XNAP_FL_BODY_LAST;
+    if (reason != NGX_HTTP_XNGIN_TRUNC_NONE) {
         flags |= XNAP_FL_BODY_TRUNCATED;
     }
 
@@ -2041,16 +2100,33 @@ ngx_http_xngin_tap_last(ngx_http_xngin_ctx_t *rctx, uint32_t flags)
     }
 
     /* conn was picked from the group tap_start counted on */
-    if (flags & XNAP_FL_BODY_TRUNCATED) {
-        conn->agent->group->tap_trunc++;
+    st = conn->agent->group->stats;
+
+    switch (reason) {
+    case NGX_HTTP_XNGIN_TRUNC_CAP:
+        (void) ngx_http_xngin_stat_inc(&st->tap_trunc_cap);
+        break;
+    case NGX_HTTP_XNGIN_TRUNC_FILE:
+        (void) ngx_http_xngin_stat_inc(&st->tap_trunc_file);
+        break;
+    case NGX_HTTP_XNGIN_TRUNC_QUEUE:
+        (void) ngx_http_xngin_stat_inc(&st->tap_trunc_queue);
+        break;
+    case NGX_HTTP_XNGIN_TRUNC_TIMEOUT:
+        (void) ngx_http_xngin_stat_inc(&st->tap_trunc_timeout);
+        break;
+    default: /* NGX_HTTP_XNGIN_TRUNC_NONE */
+        break;
     }
 
+    rctx->parent->tap_outcome = NGX_HTTP_XNGIN_TAP_DONE + reason;
     ngx_http_xngin_tap_finish(rctx, 0);
     return;
 
 failed:
 
     /* the agent has no LAST */
+    rctx->parent->tap_outcome = NGX_HTTP_XNGIN_TAP_ABORTED;
     ngx_http_xngin_tap_finish(rctx, 1);
 }
 
@@ -2093,8 +2169,8 @@ ngx_http_xngin_tap_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *rctx,
     ngx_buf_t                  *b;
     size_t                      chunk_max, room, n, want, left, est, k;
     off_t                       declared;
-    uint32_t                    fl;
-    unsigned                    last, chain_last, flush;
+    unsigned                    end, last, chain_last, flush;
+    ngx_http_xngin_trunc_e      reason;
     u_char                     *mpos, *p;
 
     /* conn != NULL: every path that clears it either finishes the tap
@@ -2141,8 +2217,7 @@ ngx_http_xngin_tap_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *rctx,
             n = b->last - b->pos;
 
         } else if (b->in_file && b->file_last > b->file_pos) {
-            ngx_http_xngin_tap_last(rctx, XNAP_FL_BODY_LAST
-                                          | XNAP_FL_BODY_TRUNCATED);
+            ngx_http_xngin_tap_last(rctx, NGX_HTTP_XNGIN_TRUNC_FILE);
             break;
 
         } else {
@@ -2151,10 +2226,12 @@ ngx_http_xngin_tap_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *rctx,
 
         if (n > room) {
             /* cap reached inside this buf: send what fits, then stop */
-            fl = XNAP_FL_BODY_LAST | XNAP_FL_BODY_TRUNCATED;
+            end = 1;
+            reason = NGX_HTTP_XNGIN_TRUNC_CAP;
             want = room;
         } else {
-            fl = last ? XNAP_FL_BODY_LAST : 0;
+            end = last;
+            reason = NGX_HTTP_XNGIN_TRUNC_NONE;
             want = n;
         }
 
@@ -2165,7 +2242,8 @@ ngx_http_xngin_tap_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *rctx,
                the terminal flags can still ride on it */
             if (rctx->tap_pkt && rctx->tap_fill == rctx->tap_pcap) {
                 if (!ngx_http_xngin_conn_tap_room(conn, rctx->tap_pkt)) {
-                    fl = XNAP_FL_BODY_LAST | XNAP_FL_BODY_TRUNCATED;
+                    end = 1;
+                    reason = NGX_HTTP_XNGIN_TRUNC_QUEUE;
                     break;
                 }
 
@@ -2177,7 +2255,8 @@ ngx_http_xngin_tap_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *rctx,
             if (rctx->tap_pkt == NULL) {
                 /* the send queue is at the tap share: stop the copy */
                 if (!ngx_http_xngin_conn_tap_room(conn, NULL)) {
-                    fl = XNAP_FL_BODY_LAST | XNAP_FL_BODY_TRUNCATED;
+                    end = 1;
+                    reason = NGX_HTTP_XNGIN_TRUNC_QUEUE;
                     break;
                 }
 
@@ -2234,15 +2313,14 @@ ngx_http_xngin_tap_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *rctx,
             left -= k;
         }
 
-        if (fl) {
-            ngx_http_xngin_tap_last(rctx, fl);
+        if (end) {
+            ngx_http_xngin_tap_last(rctx, reason);
         }
     }
 
     if (flush && rctx->tap_pkt && rctx->tap_fill) {
         if (!ngx_http_xngin_conn_tap_room(conn, rctx->tap_pkt)) {
-            ngx_http_xngin_tap_last(rctx, XNAP_FL_BODY_LAST
-                                          | XNAP_FL_BODY_TRUNCATED);
+            ngx_http_xngin_tap_last(rctx, NGX_HTTP_XNGIN_TRUNC_QUEUE);
 
         } else if (ngx_http_xngin_tap_commit(rctx, 0) != NGX_OK) {
             goto failed;
@@ -2261,13 +2339,54 @@ failed:
     /* alloc or queue failure, or the conn died under us
        (conn_failed may already have run): the agent has no LAST —
        ABORT the stream and free its slot */
+    rctx->parent->tap_outcome = NGX_HTTP_XNGIN_TAP_ABORTED;
     ngx_http_xngin_tap_finish(rctx, 1);
 }
 
 
 /* ---------- http-response round-trip ---------- */
 
-/* queue one response-body chunk as BODY frames on the open resp stream */
+/*
+ * a BODY frame could not be queued on the live conn (no memory): the
+ * agent would inspect a body with a hole in it.  End the stream now and
+ * leave the fail policy to the body's end, as for a conn lost
+ * mid-download (a retry that replays a held body runs it at once);
+ * keep the body out of the cache.  The ABORT is queued and flushed on
+ * the posted event, not sent: this runs inside the response filters,
+ * and a failing write would close the conn and finalize its other
+ * streams from here
+ */
+static void
+ngx_http_xngin_resp_stream_lost(ngx_http_xngin_ctx_t *rctx)
+{
+    ngx_http_xngin_conn_t  *conn = rctx->conn;
+
+    ngx_http_xngin_resp_nostore(rctx->r);
+
+    if (conn != NULL) {
+        ngx_http_xngin_stream_del(conn, rctx->stream_id);
+        rctx->conn = NULL;
+        if (ngx_http_xngin_conn_queue(conn, XNAP_FRAME_ABORT, 0,
+                                      rctx->stream_id, rctx->frame_id,
+                                      NULL, 0)
+            == NGX_OK)
+        {
+            rctx->frame_id++;
+            ngx_http_xngin_conn_post(conn);
+
+        } else {
+            /* the agent would wait for the stream's LAST */
+            ngx_http_xngin_conn_reset(conn);
+        }
+    }
+
+    rctx->body_stream = 0;
+    rctx->stream_failed = 1;
+}
+
+
+/* queue one response-body chunk as BODY frames on the open resp stream;
+   on failure the stream is ended (resp_stream_lost) */
 static void
 ngx_http_xngin_resp_stream_send(ngx_http_xngin_ctx_t *rctx,
     u_char *pos, size_t len, unsigned last)
@@ -2278,13 +2397,24 @@ ngx_http_xngin_resp_stream_send(ngx_http_xngin_ctx_t *rctx,
 
     chunk_max = ngx_http_xngin_chunk_max(conn);
 
+    /* a frame id is used only by a queued frame: the ABORT that
+       follows a failure takes the next one in sequence */
+
     if (len == 0) {
-        if (last) {
-            ngx_http_xngin_conn_queue(conn, XNAP_FRAME_BODY,
-                                      XNAP_FL_BODY_LAST,
-                                      rctx->stream_id, rctx->frame_id++,
-                                      NULL, 0);
+        if (!last) {
+            return;
         }
+
+        if (ngx_http_xngin_conn_queue(conn, XNAP_FRAME_BODY,
+                                      XNAP_FL_BODY_LAST, rctx->stream_id,
+                                      rctx->frame_id, NULL, 0)
+            != NGX_OK)
+        {
+            ngx_http_xngin_resp_stream_lost(rctx);
+            return;
+        }
+
+        rctx->frame_id++;
         return;
     }
 
@@ -2295,17 +2425,217 @@ ngx_http_xngin_resp_stream_send(ngx_http_xngin_ctx_t *rctx,
         /* pos points into the resp_held pool copy: stable until request
            cleanup, safe to borrow */
         if (ngx_http_xngin_conn_queue_ref(conn, XNAP_FRAME_BODY, flags,
-                                          rctx->stream_id,
-                                          rctx->frame_id++, pos, n,
-                                          rctx->r->pool)
+                                          rctx->stream_id, rctx->frame_id,
+                                          pos, n, rctx->r->pool)
             != NGX_OK)
         {
-            return;   /* conn_failed resolves the stream */
+            ngx_http_xngin_resp_stream_lost(rctx);
+            return;
         }
 
+        rctx->frame_id++;
         pos += n;
         len -= n;
     }
+}
+
+
+/*
+ * the body comes from a proxy_cache file (HIT, STALE, UPDATING,
+ * REVALIDATED), not from an upstream connection.  A HIT is served
+ * before the upstream module registers u->cleanup, and a revalidated or
+ * stale-on-error answer may still be read from the file after the
+ * upstream was finalized, so u->cleanup says nothing about the body.
+ * r->cached alone may be left over from a cached response that was
+ * redirected internally to an uncached location; that location's fresh
+ * upstream has no such cache status.
+ */
+static ngx_uint_t
+ngx_http_xngin_resp_from_cache(ngx_http_request_t *r)
+{
+#if (NGX_HTTP_CACHE)
+    if (r->upstream == NULL || !r->cached) {
+        return 0;
+    }
+
+    switch (r->upstream->cache_status) {
+    case NGX_HTTP_CACHE_HIT:
+    case NGX_HTTP_CACHE_STALE:
+    case NGX_HTTP_CACHE_UPDATING:
+    case NGX_HTTP_CACHE_REVALIDATED:
+        return 1;
+    }
+#endif
+
+    return 0;
+}
+
+
+/*
+ * what a location entered by an internal redirect inherits from the
+ * locations before it: r->upstream.  r->ctx is cleared on each
+ * redirect, so this lives in a pool cleanup, one per request, rewritten
+ * on each entry.  A request never redirected has none
+ */
+typedef struct {
+    ngx_http_request_t   *r;
+    ngx_http_upstream_t  *upstream;
+} ngx_http_xngin_resp_entry_t;
+
+
+static void
+ngx_http_xngin_resp_entry_noop(void *data)
+{
+    /* the handler address marks the entry */
+}
+
+
+static ngx_http_xngin_resp_entry_t *
+ngx_http_xngin_resp_entry_find(ngx_http_request_t *r)
+{
+    ngx_pool_cleanup_t           *cln;
+    ngx_http_xngin_resp_entry_t  *e;
+
+    for (cln = r->pool->cleanup; cln; cln = cln->next) {
+        if (cln->handler == ngx_http_xngin_resp_entry_noop) {
+            e = cln->data;
+            if (e->r == r) {
+                return e;
+            }
+        }
+    }
+
+    return NULL;
+}
+
+
+/*
+ * rewrite phase, every location: remember what a redirected request
+ * brings into it.  Runs ahead of the rewrite module, so a `return` in
+ * the location sees it too.  An allocation failure only costs the
+ * classification below (a local body may be taken for a live upstream
+ * one).
+ * Only the main request reads the entry (the response filters pass
+ * subrequests through); a subrequest, always internal, shares the main
+ * pool and would walk its whole cleanup list on every location entry
+ */
+ngx_int_t
+ngx_http_xngin_resp_entry_handler(ngx_http_request_t *r)
+{
+    ngx_pool_cleanup_t           *cln;
+    ngx_http_xngin_resp_entry_t  *e;
+
+    if (!r->internal || r != r->main) {
+        return NGX_DECLINED;
+    }
+
+    e = ngx_http_xngin_resp_entry_find(r);
+
+    if (e == NULL) {
+        if (r->upstream == NULL) {
+            return NGX_DECLINED;
+        }
+
+        cln = ngx_pool_cleanup_add(r->pool,
+                                   sizeof(ngx_http_xngin_resp_entry_t));
+        if (cln == NULL) {
+            return NGX_DECLINED;
+        }
+
+        cln->handler = ngx_http_xngin_resp_entry_noop;
+        e = cln->data;
+        e->r = r;
+    }
+
+    e->upstream = r->upstream;
+
+    return NGX_DECLINED;
+}
+
+
+/*
+ * this location's upstream connection is live: u->cleanup is armed
+ * until upstream finalize.  The error_page of a filter-finalized
+ * response (the not-modified filter's 412 of a proxied response) is
+ * entered before the upstream that answered is finalized: that
+ * location inherits the armed upstream but sends a body of its own
+ */
+static ngx_uint_t
+ngx_http_xngin_resp_upstream_live(ngx_http_request_t *r)
+{
+    ngx_http_xngin_resp_entry_t  *e;
+
+    if (r->upstream == NULL || r->upstream->cleanup == NULL) {
+        return 0;
+    }
+
+    e = ngx_http_xngin_resp_entry_find(r);
+
+    return e == NULL || e->upstream != r->upstream;
+}
+
+
+/*
+ * the upstream read its body to the end, as ngx_http_upstream_process_
+ * request decides before its finalize(0): upstream_done, or EOF on a
+ * close-delimited body.  With aio threads copy_filter may still be
+ * reading what the event pipe wrote to a temp file, and passes those
+ * bufs on after that finalize
+ */
+static ngx_uint_t
+ngx_http_xngin_resp_upstream_done(ngx_http_request_t *r)
+{
+    ngx_event_pipe_t  *p;
+
+    if (r->upstream == NULL || !r->upstream->buffering) {
+        return 0;
+    }
+
+    p = r->upstream->pipe;
+
+    if (p == NULL || p->upstream_error) {
+        return 0;
+    }
+
+    return p->upstream_done || (p->upstream_eof && p->length == -1);
+}
+
+
+/*
+ * hold: the module answers in place of the upstream body (fail policy,
+ * deny, replacement) or passes it through uninspected (over the cap):
+ * keep it out of proxy_cache.  Only before the cache commit.  In the
+ * header filter this runs before the cacheable block of
+ * ngx_http_upstream_send_response, which then frees the cache node
+ * itself.  Mid-body the commit in ngx_http_upstream_process_request is
+ * gated on u->cacheable, and upstream finalize frees the node and
+ * deletes the cache temp file.  The commit happens before the body's
+ * terminal buf reaches the filters, so p->upstream_done says nothing;
+ * r->cache->updated is set by the commit and by the free.  A body read
+ * from the cache file is already stored.
+ */
+static void
+ngx_http_xngin_resp_nostore(ngx_http_request_t *r)
+{
+#if (NGX_HTTP_CACHE)
+    ngx_http_upstream_t  *u = r->upstream;
+
+    if (u == NULL || !u->cacheable || r->cache == NULL
+        || r->cache->updated || ngx_http_xngin_resp_from_cache(r))
+    {
+        return;
+    }
+
+    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                   "xngin: held response not stored");
+
+    u->cacheable = 0;
+
+    /* a proxy_cache_bypass fill (ngx_http_file_cache_create) leaves
+       c->temp_file unset, and ngx_http_file_cache_free deletes the
+       persistent temp file only when it is set */
+    r->cache->temp_file = 1;
+#endif
 }
 
 
@@ -2315,7 +2645,7 @@ ngx_http_xngin_resp_collect(ngx_http_request_t *r,
 {
     ngx_http_xngin_ctx_t      *rctx;
     ngx_http_xngin_loc_conf_t *lcf;
-    ngx_chain_t               *cl, *nl;
+    ngx_chain_t               *cl, *nl, *out;
     ngx_buf_t                 *nb;
     u_char                    *data;
     size_t                     n;
@@ -2330,8 +2660,9 @@ ngx_http_xngin_resp_collect(ngx_http_request_t *r,
     lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
     rctx = ctx->resp_ctx;
 
-    if (r->upstream != NULL && r->upstream->cleanup == NULL
-        && !ctx->resp_body_done)
+    if (ctx->resp_upstream_live && r->upstream->cleanup == NULL
+        && !ctx->resp_body_done && !ngx_http_xngin_resp_from_cache(r)
+        && !ngx_http_xngin_resp_upstream_done(r))
     {
         /*
          * upstream already finalized (u->cleanup NULLed at the top of
@@ -2339,12 +2670,14 @@ ngx_http_xngin_resp_collect(ngx_http_request_t *r,
            earlier) yet the body isn't marked done.  A terminal marker
            can legitimately arrive here: event_pipe pushes LAST through
            ngx_http_send_special AFTER finalize — those bufs must run
-           the normal path so resp_body_done gets set.  Anything else
-           (a FLUSH marker, or the write handler re-filtering NULL)
-           means upstream died mid-hold — nothing ever reached the
-           client (held headers included), so emit the fail-policy
-           answer ourselves: partial held response under fail open,
-           the 503 under fail close.
+           the normal path so resp_body_done gets set.  So do body bufs
+           of an upstream that ended cleanly (aio threads: copy_filter
+           still reading the temp file).  Anything else (a FLUSH
+           marker, or the write handler re-filtering NULL) means
+           upstream died mid-hold — nothing ever reached the client
+           (held headers included), so emit the fail-policy answer
+           ourselves: partial held response under fail open, the 503
+           under fail close.
          */
         for (cl = in; cl; cl = cl->next) {
             if (cl->buf && cl->buf->last_buf) {
@@ -2381,9 +2714,18 @@ ngx_http_xngin_resp_collect(ngx_http_request_t *r,
 
             /* pass the marker through so the emitted release (or any
                postponed bytes) actually reaches the socket; after a
-               failed release nothing went out to push */
+               failed release nothing went out to push.  After a
+               fail-close answer (res_body_set) the 503 already carried
+               last_buf: body bytes in "in" must not follow it — consume
+               them and flush with an empty call instead.  "in" itself
+               still tells the unhold below who called */
             if (rc != NGX_ERROR) {
-                (void) ngx_http_xngin_next_body(r, in);
+                out = in;
+                if (ctx->res_body_set) {
+                    ngx_http_xngin_chain_consume(in);
+                    out = NULL;
+                }
+                (void) ngx_http_xngin_next_body(r, out);
             }
 
             /* upstream is gone: under its marker, its finalize is still
@@ -2403,10 +2745,14 @@ ngx_http_xngin_resp_collect(ngx_http_request_t *r,
             continue;
         }
 
-        /* static-file bodies arrive as file-reference bufs (NULL
-           pos/last) — no copy_filter sits in this chain to put them
-           in memory, so measure and read the file window directly */
-        if (cl->buf->in_file && cl->buf->file != NULL) {
+        /* copy_filter has read the body into memory (the hold sets
+           filter_need_in_memory); with sendfile it leaves the file
+           range on the buf as well, and those bytes are not read
+           again.  A buf with only a file range (none expected) is
+           read here */
+        if (!ngx_buf_in_memory(cl->buf) && cl->buf->in_file
+            && cl->buf->file != NULL)
+        {
             n = (size_t) (cl->buf->file_last - cl->buf->file_pos);
         } else {
             n = cl->buf->last - cl->buf->pos;
@@ -2423,7 +2769,7 @@ ngx_http_xngin_resp_collect(ngx_http_request_t *r,
                 nb = ngx_calloc_buf(r->pool);
                 nl = ngx_alloc_chain_link(r->pool);
                 if (nb == NULL || nl == NULL) {
-                    return NGX_ERROR;
+                    goto failed;
                 }
                 nb->last_buf = cl->buf->last_buf;
                 nb->last_in_chain = cl->buf->last_in_chain;
@@ -2442,19 +2788,27 @@ ngx_http_xngin_resp_collect(ngx_http_request_t *r,
         data = ngx_pnalloc(r->pool, n);
 
         if (nb == NULL || nl == NULL || data == NULL) {
-            return NGX_ERROR;
+            goto failed;
         }
 
-        if (cl->buf->in_file && cl->buf->file != NULL) {
-            if (ngx_read_file(cl->buf->file, data, n,
-                              cl->buf->file_pos) == NGX_ERROR)
+        if (!ngx_buf_in_memory(cl->buf) && cl->buf->in_file
+            && cl->buf->file != NULL)
+        {
+            /* a short read (the file cut under us) would leave
+               uninitialized bytes in the copy: fail like copy_filter */
+            if (ngx_read_file(cl->buf->file, data, n, cl->buf->file_pos)
+                != (ssize_t) n)
             {
-                return NGX_ERROR;
+                goto failed;
             }
-            cl->buf->file_pos += n;
         } else {
             ngx_memcpy(data, cl->buf->pos, n);
         }
+
+        if (cl->buf->in_file) {
+            cl->buf->file_pos = cl->buf->file_last;
+        }
+
         nb->pos = data;
         nb->last = data + n;
         nb->memory = 1;
@@ -2510,7 +2864,7 @@ ngx_http_xngin_resp_collect(ngx_http_request_t *r,
             nb = ngx_calloc_buf(r->pool);
             nl = ngx_alloc_chain_link(r->pool);
             if (nb == NULL || nl == NULL) {
-                return NGX_ERROR;
+                goto failed;
             }
             nb->last_buf = 1;
             nb->last_in_chain = 1;
@@ -2541,6 +2895,8 @@ ngx_http_xngin_resp_collect(ngx_http_request_t *r,
             return ngx_http_xngin_resp_fail_filter(rctx, "oversize", in);
         }
 
+        /* the rest passes through uninspected: not stored */
+        ngx_http_xngin_resp_nostore(r);
         ctx->resp_pass = 1;
         return ngx_http_xngin_resp_release_filter(ctx, ctx->resp_held, in);
     }
@@ -2559,12 +2915,15 @@ ngx_http_xngin_resp_collect(ngx_http_request_t *r,
     /* body complete: the stream is fully delivered */
     ctx->resp_body_done = 1;
 
+    if (send_last && rctx != NULL && rctx->body_stream
+        && rctx->conn != NULL)
+    {
+        /* the final buf carried no data — the LAST flag still has to
+           reach the agent */
+        ngx_http_xngin_resp_stream_send(rctx, NULL, 0, 1);
+    }
+
     if (rctx != NULL && rctx->body_stream && rctx->conn != NULL) {
-        if (send_last) {
-            /* the final buf carried no data — the LAST flag still
-               has to reach the agent */
-            ngx_http_xngin_resp_stream_send(rctx, NULL, 0, 1);
-        }
         t0 = ngx_http_xngin_t0();
         ngx_http_xngin_conn_post(rctx->conn);
         if (t0) {
@@ -2598,6 +2957,15 @@ ngx_http_xngin_resp_collect(ngx_http_request_t *r,
     }
 
     return NGX_OK;
+
+failed:
+
+    /* the body cannot be held: nothing more of it is inspected, and the
+       error ends the request.  Keep it out of the cache (a bypass fill
+       would leave its temp file behind) */
+    ngx_http_xngin_resp_nostore(r);
+
+    return NGX_ERROR;
 }
 
 
@@ -2643,14 +3011,8 @@ ngx_http_xngin_resp_notify(ngx_http_request_t *r,
                            ctx->request_id.len);
     }
 
-    if (r->connection->sockaddr->sa_family == AF_INET
-#if (NGX_HAVE_INET6)
-        || r->connection->sockaddr->sa_family == AF_INET6
-#endif
-        )
-    {
-        ngx_xnap_wbuf_kv_ip(wb, "src-ip", r->connection->sockaddr);
-    }
+    /* absent for a non-IP (unix-socket) client */
+    ngx_xnap_wbuf_kv_ip(wb, "src-ip", r->connection->sockaddr);
 
     /* response headers as a filtered KVL; content-encoding bypasses
        the filters */
@@ -2741,15 +3103,18 @@ ngx_http_xngin_resp_send_body(ngx_http_xngin_ctx_t *rctx,
             remaining -= n;
             flags = remaining ? 0 : XNAP_FL_BODY_LAST;
 
-            /* held-chain bytes are pool memory; borrow, caller flushes */
+            /* held-chain bytes are pool memory; borrow, caller flushes.
+               The id is used only once the frame is queued: the
+               caller's ABORT takes the next one in sequence */
             if (ngx_http_xngin_conn_queue_ref(rctx->conn, XNAP_FRAME_BODY,
                                               flags, rctx->stream_id,
-                                              rctx->frame_id++, pos, n,
+                                              rctx->frame_id, pos, n,
                                               rctx->r->pool)
                 != NGX_OK)
             {
                 return NGX_ERROR;
             }
+            rctx->frame_id++;
             pos += n;
         }
     }
@@ -2966,8 +3331,8 @@ ngx_http_xngin_resp_dispatch(ngx_http_xngin_ctx_t *rctx)
         && ngx_http_xngin_resp_send_body(rctx, ctx->resp_held,
                                          ctx->resp_held_len) != NGX_OK)
     {
-        ngx_http_xngin_stream_del(conn, rctx->stream_id);
-        rctx->conn = NULL;
+        /* the NOTIFY is queued: the agent would wait for the LAST */
+        ngx_http_xngin_resp_stream_lost(rctx);
         return NGX_ERROR;
     }
 
@@ -3005,8 +3370,7 @@ ngx_http_xngin_resp_timeout(ngx_event_t *ev)
 
     if (rctx->tap) {
         /* tap deadline: end it with the prefix the agent already has */
-        ngx_http_xngin_tap_last(rctx, XNAP_FL_BODY_LAST
-                                      | XNAP_FL_BODY_TRUNCATED);
+        ngx_http_xngin_tap_last(rctx, NGX_HTTP_XNGIN_TRUNC_TIMEOUT);
         return;
     }
 
@@ -3014,7 +3378,11 @@ ngx_http_xngin_resp_timeout(ngx_event_t *ev)
 
     if (rctx->body_stream) {
         /* response still downloading — the verdict wait hasn't really
-           started; defer to last_buf in resp_collect */
+           started; defer to last_buf in resp_collect.  That runs after
+           the cache commit: keep the body out of the cache now.  Not
+           reached today (a streamed body arms this timer at its LAST
+           frame); kept for safety */
+        ngx_http_xngin_resp_nostore(rctx->r);
         if (rctx->conn) {
             ngx_http_xngin_conn_t *conn = rctx->conn;
             ngx_http_xngin_stream_del(conn, rctx->stream_id);
@@ -3054,6 +3422,7 @@ ngx_http_xngin_resp_conn_failed(ngx_http_xngin_ctx_t *rctx)
 
     if (rctx->tap) {
         /* agent gone or agent ABORT: nothing to retry, nothing held */
+        rctx->parent->tap_outcome = NGX_HTTP_XNGIN_TAP_ABORTED;
         ngx_http_xngin_tap_finish(rctx, 0);
         return;
     }
@@ -3064,7 +3433,10 @@ ngx_http_xngin_resp_conn_failed(ngx_http_xngin_ctx_t *rctx)
 
     if (rctx->body_stream) {
         /* mid-download: held bytes can't be replayed mid-flight on a
-           new stream; defer to resp_collect's completion path */
+           new stream; defer to resp_collect's completion path, which
+           runs after the cache commit: keep the body out of the cache
+           now */
+        ngx_http_xngin_resp_nostore(rctx->r);
         rctx->body_stream = 0;
         rctx->stream_failed = 1;
         return;
@@ -3101,6 +3473,9 @@ ngx_http_xngin_resp_fail(ngx_http_xngin_ctx_t *rctx, const char *err)
 
     lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
 
+    /* not inspected, whatever the fail mode */
+    ngx_http_xngin_resp_nostore(r);
+
     if (rctx->timer && rctx->timer->timer_set) {
         ngx_del_timer(rctx->timer);
     }
@@ -3125,8 +3500,13 @@ ngx_http_xngin_resp_fail(ngx_http_xngin_ctx_t *rctx, const char *err)
     if (out == NULL) {
         /* release would fall back to the held, uninspected upstream
            bytes: send nothing and never reuse the conn — callers
-           terminate on NGX_ERROR */
+           terminate on NGX_ERROR.  Until then nothing is held or
+           released any more, and the conn error keeps every later
+           byte off the wire */
+        ctx->resp_hold = 0;
+        ctx->resp_sent = 1;
         r->keepalive = 0;
+        r->connection->error = 1;
         return NGX_ERROR;
     }
 
@@ -3142,7 +3522,8 @@ ngx_http_xngin_resp_fail(ngx_http_xngin_ctx_t *rctx, const char *err)
 /* verdict on an http-response stream */
 ngx_int_t
 ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
-    ngx_http_xngin_ctx_t *rctx, uint64_t sid, u_char *payload, size_t len)
+    ngx_http_xngin_ctx_t *rctx, uint64_t sid, u_char *payload, size_t len,
+    ngx_uint_t malformed)
 {
     ngx_http_request_t     *r;
     ngx_http_xngin_ctx_t   *ctx;
@@ -3165,6 +3546,14 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
         /* async tap: the verdict is informational — it only stops the
            copy early; drop the stream */
         if (rctx->conn == c && rctx->stream_id == sid) {
+            if (malformed) {
+                ngx_log_error(NGX_LOG_WARN, ngx_cycle->log, 0,
+                              "xngin: response tap verdict from %V does "
+                              "not decode, the tap ends",
+                              &c->agent->url_text);
+            }
+            /* the agent ended it: nothing it wanted is missing */
+            rctx->parent->tap_outcome = NGX_HTTP_XNGIN_TAP_DONE;
             ngx_http_xngin_tap_finish(rctx, 0);
         }
         return NGX_OK;
@@ -3197,11 +3586,27 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
         ngx_del_timer(rctx->timer);
     }
 
+    if (malformed) {
+        /* an entry does not decode: none of the verdict applies (its
+           fields are applied as they are read), the fail policy
+           answers */
+        ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+                      "xngin: response verdict from %V does not decode, "
+                      "failing the response as a protocol error",
+                      &c->agent->url_text);
+        ngx_http_xngin_resp_fail_finish(rctx, "proto");
+        return NGX_OK;
+    }
+
     rb.pos = payload;
     rb.end = payload + len;
     rb.err = 0;
 
     while ((rc = ngx_xnap_rbuf_kv(&rb, &name, &v)) == NGX_OK) {
+
+        if (ngx_xnap_kv_reserved(r->connection->log, &name, &v)) {
+            continue;
+        }
 
         if (name.len == 6 && ngx_memcmp(name.data, "action", 6) == 0) {
             (void) ngx_http_xngin_pool_copy(r->pool, &action,
@@ -3288,6 +3693,11 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
     {
         ctx->res_body_set = 1;
         ngx_http_xngin_resp_entity_scrub(r, ctx);
+        /* denied or replaced: the upstream body is not stored.  An
+           early verdict also aborts the upstream, whose finalize frees
+           the entry; this call is what deletes the temp file of a
+           proxy_cache_bypass fill */
+        ngx_http_xngin_resp_nostore(r);
     }
 
     /* resp verdict res-hdr ops apply first, parent's second (parent wins
@@ -3531,6 +3941,10 @@ ngx_http_xngin_resp_abort(ngx_http_xngin_ctx_t *ctx)
         /* a tap still holding its conn never queued LAST (tap_finish
            clears conn on every other end) */
         if (st == XNAP_ST_SENT) {
+            if (rctx->tap) {
+                ctx->tap_outcome = NGX_HTTP_XNGIN_TAP_ABORTED;
+            }
+
             ngx_http_xngin_conn_send(conn, XNAP_FRAME_ABORT
                                      | (rctx->tap ? XNAP_FRAME_TAP : 0),
                                      0, rctx->stream_id,

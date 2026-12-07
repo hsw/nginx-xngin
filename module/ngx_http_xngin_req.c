@@ -323,14 +323,15 @@ ngx_http_xngin_build_notify(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
         return NGX_ERROR;
     }
 
-    /* connection info */
-    ngx_xnap_wbuf_kv_ip(wb, "src-ip", r->connection->sockaddr);
-    ngx_xnap_wbuf_kv_uint(wb, "src-port",
-                          ngx_inet_get_port(r->connection->sockaddr));
+    /* connection info: each address with its port, both left out for
+       a non-IP address (a unix-socket listener or client) */
+    sa = r->connection->sockaddr;
+    if (ngx_xnap_wbuf_kv_ip(wb, "src-ip", sa) == NGX_OK) {
+        ngx_xnap_wbuf_kv_uint(wb, "src-port", ngx_inet_get_port(sa));
+    }
 
     sa = r->connection->local_sockaddr;
-    if (sa) {
-        ngx_xnap_wbuf_kv_ip(wb, "dst-ip", sa);
+    if (sa && ngx_xnap_wbuf_kv_ip(wb, "dst-ip", sa) == NGX_OK) {
         ngx_xnap_wbuf_kv_uint(wb, "dst-port", ngx_inet_get_port(sa));
     }
 
@@ -1710,7 +1711,8 @@ ngx_http_xngin_timeout(ngx_event_t *ev)
     /* held for a connecting conn that did not get ready in time: the
        retry below re-picks once but never holds again */
     if (ctx->wait_group) {
-        ctx->wait_group->held_timeout++;
+        (void) ngx_http_xngin_stat_inc(
+                                &ctx->wait_group->stats->held_timeout);
         ngx_http_xngin_unpark(ctx);
     }
 
@@ -1971,7 +1973,9 @@ ngx_http_xngin_parse_vars(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
     rb.err = 0;
 
     while (ngx_xnap_rbuf_kv(&rb, &name, &v) == NGX_OK) {
-        if (v.type != XNAP_VT_STR) {
+        if (ngx_xnap_kv_reserved(r->connection->log, &name, &v)
+            || v.type != XNAP_VT_STR)
+        {
             continue;
         }
 
@@ -2074,7 +2078,9 @@ ngx_http_xngin_parse_hdr_set(ngx_http_request_t *r,
     rb.err = 0;
 
     while (ngx_xnap_rbuf_kv(&rb, &name, &v) == NGX_OK) {
-        if (v.type != XNAP_VT_STR) {
+        if (ngx_xnap_kv_reserved(r->connection->log, &name, &v)
+            || v.type != XNAP_VT_STR)
+        {
             continue;
         }
         if (ngx_http_xngin_hdr_framing(&name)) {
@@ -3053,7 +3059,9 @@ ngx_http_xngin_parse_res_hdr_set(ngx_http_request_t *r,
     rb.err = 0;
 
     while (ngx_xnap_rbuf_kv(&rb, &name, &v) == NGX_OK) {
-        if (v.type != XNAP_VT_STR) {
+        if (ngx_xnap_kv_reserved(r->connection->log, &name, &v)
+            || v.type != XNAP_VT_STR)
+        {
             continue;
         }
 
@@ -3378,6 +3386,10 @@ ngx_http_xngin_verdict_log(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
 
     while (ngx_xnap_rbuf_kv(&rb, &name, &v) == NGX_OK) {
 
+        if (ngx_xnap_kv_reserved(r->connection->log, &name, &v)) {
+            continue;
+        }
+
         if (name.len == 6 && ngx_memcmp(name.data, "action", 6) == 0) {
             if (fields && v.type == XNAP_VT_STR
                 && ((v.s.len == 5 && ngx_memcmp(v.s.data, "allow", 5) == 0)
@@ -3414,9 +3426,16 @@ ngx_http_xngin_verdict_log(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
 }
 
 
+/*
+ * malformed: an entry of the verdict does not decode (SPEC §2.2, §3.2).
+ * Nothing of it is applied — the fields are applied as they are read,
+ * hdr-set and hdr-unset straight to the request, so the whole payload
+ * is checked before the first one — and the step's fail policy answers
+ * as for a dead agent, logged as err=proto.
+ */
 ngx_int_t
 ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
-    uint64_t sid, u_char *payload, size_t len)
+    uint64_t sid, u_char *payload, size_t len, ngx_uint_t malformed)
 {
     ngx_http_request_t        *r = ctx->r;
     ngx_http_xngin_loc_conf_t *lcf;
@@ -3453,6 +3472,15 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
         }
 
         ngx_http_xngin_async_release(ctx, 0);
+
+        if (malformed) {
+            ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+                          "xngin: async verdict from %V does not decode, "
+                          "none of it logged", &c->agent->url_text);
+            ngx_str_set(&ctx->error, "proto");
+            return NGX_OK;
+        }
+
         ngx_http_xngin_verdict_log(r, ctx, payload, len);
         return NGX_OK;
     }
@@ -3491,11 +3519,25 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
         return NGX_OK;
     }
 
+    if (malformed) {
+        ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+                      "xngin: verdict from %V does not decode, failing "
+                      "the request as a protocol error",
+                      &c->agent->url_text);
+        ngx_str_set(&ctx->error, "proto");
+        ngx_http_xngin_fail(ctx, "proto");
+        return NGX_OK;
+    }
+
     rb.pos = payload;
     rb.end = payload + len;
     rb.err = 0;
 
     while ((rc = ngx_xnap_rbuf_kv(&rb, &name, &v)) == NGX_OK) {
+
+        if (ngx_xnap_kv_reserved(r->connection->log, &name, &v)) {
+            continue;
+        }
 
         if (name.len == 6 && ngx_memcmp(name.data, "action", 6) == 0) {
             (void) ngx_http_xngin_pool_copy(r->pool, &action,

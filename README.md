@@ -82,10 +82,13 @@ or a FoxIO nginx patch (JA4T).
   anything reaches the client. `xngin_response async` copies the first
   `xngin_res_body_max` bytes to the agent instead, without holding the
   response or changing anything the client gets (best effort: shed when
-  the agent has no room). BODY frames carry the body undecoded — the
-  upstream's encoding, before nginx's own `gzip`/`sub_filter`/SSI; SDK
-  helpers decode gzip/deflate/br/zstd with a bounded output size, and
-  agents own the undecodable policy. Oversize and uninspectable shapes
+  the agent has no room). The tap copies only body bytes that pass
+  through memory: with `sendfile`, a cacheable cache miss, a cache hit
+  and a body spilled to a temp file end `LAST|TRUNCATED` (counted in
+  `tap_trunc`); hold inspects them. BODY frames carry the body
+  undecoded — the upstream's encoding, before nginx's own
+  `gzip`/`sub_filter`/SSI; SDK helpers decode gzip/deflate/br/zstd with
+  a bounded output size, and agents own the undecodable policy. Oversize and uninspectable shapes
   have explicit pass/fail policies in hold mode, not silent truncation.
 - **Scale and fail deliberately.** `xngin_agent_group` pools UDS/TCP
   agents with weights, `backup` servers, DNS `resolve`, keepalive
@@ -103,8 +106,9 @@ or a FoxIO nginx patch (JA4T).
 - **Observe the engine itself.** `$xngin_agent_rtt_us` split into
   encode/syscall/agent-side microseconds, `$xngin_cache`,
   `$xngin_error`, `$xngin_agent` (failover-visible in the access log),
-  `$xngin_reason`/`$xngin_score`, and a JSON `xngin_status` handler
-  exposing per-worker/group/conn counters.
+  `$xngin_reason`/`$xngin_score`, `$xngin_tap`, and an `xngin_status`
+  handler with instance-wide group counters and agent gauges, as JSON
+  or Prometheus text.
 - **Optional mTLS to agents.** `ssl on` in the agent group — engine
   verifies agent certs and can present its own; FIPS-capable stacks
   on every SDK (OpenSSL FIPS / boringcrypto / aws-lc-rs).
