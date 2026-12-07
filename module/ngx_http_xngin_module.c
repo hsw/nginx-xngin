@@ -1807,6 +1807,15 @@ ngx_http_xngin_init(ngx_conf_t *cf)
 
     *h = ngx_http_xngin_subrequest_handler;
 
+    /* pushed after the rewrite module's: runs before it, so before a
+       `return` in a location entered by a redirect */
+    h = ngx_array_push(&cmcf->phases[NGX_HTTP_REWRITE_PHASE].handlers);
+    if (h == NULL) {
+        return NGX_ERROR;
+    }
+
+    *h = ngx_http_xngin_resp_entry_handler;
+
     /* the response header/body filters install from the separate
        ngx_http_xngin_filter_module (HTTP_FILTER) postconfiguration —
        ordering against the stock filter chain only works from there */

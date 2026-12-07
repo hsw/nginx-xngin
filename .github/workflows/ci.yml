@@ -42,13 +42,17 @@ jobs:
           # v3/QUIC intentionally absent: ubuntu-latest's OpenSSL 3.0
           # has no QUIC TLS API, so --with-http_v3_module won't
           # configure. h3 tests skip themselves (stacklib.HAVE_H3).
+          # threads, file AIO and the debug log: the aio threads/on
+          # cases and the tests that count file reads in the debug log
+          # skip without them.
           ./configure --add-dynamic-module=$GITHUB_WORKSPACE/module \
                       --with-http_ssl_module --with-http_v2_module \
                       --with-http_slice_module \
                       --with-http_auth_request_module \
+                      --with-threads --with-file-aio --with-debug \
                       --prefix=$PWD/../install
           make -j"$(nproc)" && make install
-      - run: pip install pytest pytest-xdist brotli zstandard
+      - run: pip install pytest pytest-xdist brotli zstandard h2
       # the example agents, built before the tests; the Rust build is
       # cached (see the action)
       - uses: ./.github/actions/example-agents
@@ -105,7 +109,7 @@ jobs:
                       --with-http_auth_request_module \
                       --prefix=$PWD/../install
           make -j"$(nproc)" && make install
-      - run: pip install pytest pytest-xdist brotli zstandard
+      - run: pip install pytest pytest-xdist brotli zstandard h2
       # example agents: see the integration job
       - uses: ./.github/actions/example-agents
         with:
@@ -157,7 +161,7 @@ jobs:
                       --with-ld-opt='--coverage' \
                       --prefix=$PWD/../install
           make -j"$(nproc)" && make install
-      - run: pip install pytest pytest-xdist brotli zstandard 'gcovr==8.*'
+      - run: pip install pytest pytest-xdist brotli zstandard h2 'gcovr==8.*'
       # example agents: see the integration job
       # not a gate here either (see above); the unit and integration
       # jobs fail on a broken agent build
@@ -241,7 +245,7 @@ jobs:
                    | sed 's/-fno-sanitize=nonnull-attribute//')
           rm -f objs/addon/module/*.o objs/ngx_http_xngin_module.so
           make -f objs/Makefile modules CFLAGS="$cflags"
-      - run: pip install pytest pytest-xdist brotli zstandard
+      - run: pip install pytest pytest-xdist brotli zstandard h2
       # example agents: see the integration job
       - uses: ./.github/actions/example-agents
         with:
@@ -381,7 +385,7 @@ jobs:
         with:
           path: ${{ env.XNGIN_AWSLC_WORK }}/awslc-install
           key: ${{ steps.awslc-cache.outputs.cache-primary-key }}
-      - run: pip install pytest pytest-xdist brotli zstandard
+      - run: pip install pytest pytest-xdist brotli zstandard h2
       # example agents: see the integration job
       - uses: ./.github/actions/example-agents
         with:
