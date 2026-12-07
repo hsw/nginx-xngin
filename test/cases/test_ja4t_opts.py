@@ -133,6 +133,9 @@ def _saved_syn(family, setup):
             c.settimeout(5)
             setup(c)
             c.connect(lst.getsockname()[:2])
+            # with a Fast Open cookie cached for the address, the SYN
+            # waits for the first write
+            c.sendall(b"x")
             a, _ = lst.accept()
             with a:
                 return a.getsockopt(socket.IPPROTO_TCP, TCP_SAVED_SYN, 512)
@@ -163,6 +166,14 @@ def test_ja4t_of_shaped_syn(stack, variant):
     family, setup = VARIANTS[variant]
     _host_skip(variant, family, setup)
 
+    if variant == "fastopen":
+        # Linux keeps Fast Open state per destination address: to one it
+        # has not seen, the second cookie request goes out in the
+        # experimental form (option 254), the ones after it in the RFC
+        # form again. Two SYNs first, so the twin's SYN and the one
+        # nginx gets have the same form.
+        for _ in range(2):
+            _saved_syn(family, setup)
     pkt = _saved_syn(family, setup)
     want = ja4t.compute_ja4t(pkt)
     if want is None:

@@ -273,7 +273,7 @@ def test_crafted_hello_ja4_matches_oracle(stack):
 
     assert s.request("/")[0] == 200
     assert s.worker_pids() == workers
-    assert s.agents[0].stats().get("notifies", 0) == 1
+    assert s.agents[0].fresh_stats().get("notifies", 0) == 1
 
 
 def _client_ctx(max_tls12=False, ciphers=None, alpn=None):
