@@ -23,6 +23,17 @@ on:
         type: boolean
         default: false
 
+# a superseded run on the same ref (e.g. a PR branch re-pushed) has
+# nothing to tell us — cancel it instead of running it out
+concurrency:
+  # manual dispatches for different distro sets are independent builds:
+  # keyed by the distros input so one doesn't cancel another;
+  # push/PR runs dedupe on the ref
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{
+    github.event_name == 'workflow_dispatch' && github.event.inputs.distros
+    || github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
