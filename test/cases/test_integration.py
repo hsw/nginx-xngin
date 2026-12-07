@@ -5,6 +5,7 @@ import http.client
 import json
 import os
 import re
+import signal
 import socket
 import ssl
 import subprocess
@@ -1779,6 +1780,97 @@ def test_mtls_ip_server_name_mismatch(stack):
     while "certificate name mismatch" not in s.error_log():
         assert time.monotonic() < deadline, s.error_log()
         time.sleep(0.05)
+
+
+def _mtls_break_file(s, which):
+    """Point the waf group's CA (which="ca") or engine cert ("cert") at
+    a file that does not exist; return that path."""
+    good = os.path.join(s.root, "ca.pem" if which == "ca" else "engine.pem")
+    bad = os.path.join(s.root, f"nosuch-{which}.pem")
+    with open(s.conf) as f:
+        conf = f.read()
+    assert conf.count(f" {good};") == 1, conf
+    with open(s.conf, "w") as f:
+        f.write(conf.replace(f" {good};", f" {bad};"))
+    return bad
+
+
+def _master_running(pid):
+    if not stacklib._alive(pid):
+        return False
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return True
+
+
+@pytest.mark.parametrize("which", ["ca", "cert"])
+def test_mtls_unloadable_file_is_emerg(stack, which):
+    """an agent group's CA or client cert file that cannot be loaded
+    fails nginx -t with an [emerg] naming it: the group's TLS context
+    has a log for the SSL error report (it crashed with SIGSEGV)"""
+    s = stack(agents_rules=[ALLOW], mtls=True)
+    bad = _mtls_break_file(s, which)
+    rc, err = s.nginx_t()
+    assert rc == 1, (rc, err)
+    assert any("[emerg]" in l and bad in l for l in err.splitlines()), err
+
+
+@pytest.mark.parametrize("which", ["ca", "cert"])
+def test_mtls_unloadable_file_reload_keeps_old_config(stack, which):
+    """a reload to a config whose group CA or client cert cannot be
+    loaded logs the [emerg] and keeps the running master and worker on
+    the old config, agent verdicts included"""
+    rules = {"default": {"action": "allow"}, "rules": [
+        {"match": {"uri_contains": "/admin"},
+         "verdict": {"action": "deny", "status": 403}}]}
+    s = stack(agents_rules=[rules], mtls=True, timeout="1s").start()
+    assert s.request("/admin")[0] == 403
+    master, workers = s.master_pid(), s.worker_pids()
+    assert workers
+    bad = _mtls_break_file(s, which)
+    try:
+        os.kill(master, signal.SIGHUP)
+        deadline = time.monotonic() + 5
+        while not any("[emerg]" in l and bad in l
+                      for l in s.error_log().splitlines()):
+            assert _master_running(master), \
+                "master died on reload; error log:\n" + s.error_log()
+            assert time.monotonic() < deadline, s.error_log()
+            time.sleep(0.05)
+        assert _master_running(master), s.error_log()
+        assert s.master_pid() == master
+        assert s.worker_pids() == workers
+        assert s.request("/admin")[0] == 403
+        assert s.request("/")[0] == 200
+        # the master outlived the rejected config's teardown: a reload
+        # back to the good file starts new workers on it
+        with open(s.conf) as f:
+            conf = f.read()
+        with open(s.conf, "w") as f:
+            f.write(conf.replace(f" {bad};", " " + os.path.join(
+                s.root, "ca.pem" if which == "ca" else "engine.pem")
+                + ";"))
+        os.kill(master, signal.SIGHUP)
+        deadline = time.monotonic() + 5
+        while not (s.worker_pids() and
+                   not set(s.worker_pids()) & set(workers)):
+            assert _master_running(master), s.error_log()
+            assert time.monotonic() < deadline, s.error_log()
+            time.sleep(0.05)
+        assert s.master_pid() == master
+        assert s.request("/admin")[0] == 403
+        assert "exited on signal" not in s.error_log()
+    finally:
+        if not _master_running(master):
+            # the old master crashed: its worker would outlive the stack
+            for pid in workers:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            stacklib.wait_gone(workers)
 
 
 # ------------------------------------------------------------------ #
