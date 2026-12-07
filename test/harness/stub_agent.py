@@ -71,10 +71,12 @@ class Stats:
         self.body_bytes = 0
         self.pings = 0
         self.conns = 0
+        self.live = []          # seqs of the conns open now
         self.aborts = 0
         self.hello = None
         self.last_response = None
         self.last_notify = None
+        self.last_request = None    # the last http-request NOTIFY
         self.controls = 0
         self.engine_hello = None
         self.last_body = None
@@ -90,6 +92,8 @@ class Stats:
         # NOTIFY size fields (body-len, content-length) not tagged UINT64
         self.size_not_u64 = 0
         self.last_size_types = None   # {name: tag} of the last NOTIFY
+        # {name: tag} of the address fields of the last NOTIFY
+        self.last_addr_types = None
         # per http-response stream log (last 200): async flag, response
         # headers, tapped/held body length + sha256, LAST/TRUNCATED/ABORT
         self.res_streams = []
@@ -101,6 +105,9 @@ class Stats:
         self.res_aborted = 0
         self.res_open = 0
         self.res_open_max = 0
+        # TLS listener: the SNI of each ClientHello (last 32), None for
+        # a ClientHello without one
+        self.tls_sni = []
 
 
 stats = Stats()
@@ -344,6 +351,7 @@ class Conn:
         self.seq = stats.conns - 1
         self.w = writer
         live_conns.add(self)
+        stats.live = sorted(c.seq for c in live_conns)
         try:
             rcvbuf = self.rules.get("rcvbuf")
             if rcvbuf:
@@ -383,6 +391,7 @@ class Conn:
             pass
         finally:
             live_conns.discard(self)
+            stats.live = sorted(c.seq for c in live_conns)
             try:
                 writer.close()
             except Exception:
@@ -474,9 +483,13 @@ class Conn:
                 raise
             headers = xnap.headers_dict(kvs)
             kd = dict(kvs)
-            size_types = {k: v for k, v in fr.notify_types().items()
+            types = fr.notify_types()
+            size_types = {k: v for k, v in types.items()
                           if k in ("content-length", "body-len")}
             stats.last_size_types = size_types
+            stats.last_addr_types = {
+                k: v for k, v in types.items()
+                if k in ("src-ip", "dst-ip", "src-port", "dst-port")}
             stats.size_not_u64 += sum(v != xnap.VT_UINT64
                                       for v in size_types.values())
             if "ja4" in kd or "ch-raw" in kd or "h2-fp" in kd \
@@ -502,6 +515,8 @@ class Conn:
                     "quic-tp": quic_tp.hex(),
                 }
             stats.last_notify = kvs_json(kvs)
+            if msg == "http-request":
+                stats.last_request = stats.last_notify
             if msg == "http-response":
                 stats.res_notifies += 1
                 stats.last_response = {
@@ -842,6 +857,11 @@ async def main():
         if args.tls_client_ca:
             ctx.load_verify_locations(args.tls_client_ca)
             ctx.verify_mode = _ssl.CERT_REQUIRED
+
+        def sni(_sslobj, name, _ctx):
+            stats.tls_sni.append(name)
+            del stats.tls_sni[:-32]
+        ctx.sni_callback = sni
 
     async def cb(r, w):
         await Conn(rules).run(r, w)
