@@ -18,6 +18,9 @@ client does, and the module reads no file.
   body ends, not at the end of the client's window
 - the client goes away during a cacheable fetch: nginx completes the
   fetch for the cache, and the tap ends LAST once it has
+- the upstream resets the connection right after the whole body: nginx
+  completes the fetch, and the tap ends LAST; a body short of its
+  declared length never ends plain LAST
 - image_filter rejects a cacheable body mid-response (a filter-finalized
   415): the original stream ends LAST with the filter's input once the
   fetch completes
@@ -35,6 +38,7 @@ locations share the zone and the key ($arg_k) with an observer location
 without xngin, which tells whether a response was stored.
 """
 
+import fcntl
 import functools
 import gzip
 import os
@@ -43,8 +47,10 @@ import re
 import shutil
 import socket
 import ssl
+import struct
 import subprocess
 import tempfile
+import termios
 import threading
 import time
 
@@ -981,6 +987,162 @@ def test_upstream_invalid_chunk_abort(itap):
     assert r["len"] <= len(good) and r["sha"] == sha(good[:r["len"]]), \
         _brief(rs)
     assert "upstream sent invalid chunked response" in s.error_log()
+    _no_alerts(s)
+
+
+def _outq(c):
+    """bytes the peer has not acked yet"""
+    return struct.unpack("i", fcntl.ioctl(c.fileno(), termios.TIOCOUTQ,
+                                          b"\0" * 4))[0]
+
+
+class _ResetBackend:
+    """an HTTP backend that sends its response in three writes, the head,
+    the body but its last `tail` bytes, and those, `gap` seconds apart
+    and each once nginx acked the one before; then it resets the
+    connection (SO_LINGER 0 close: RST, not FIN).  nginx's next read
+    after the body fails with ECONNRESET.  outq: the bytes still unacked
+    at each reset (0: none of the response was lost)"""
+
+    def __init__(self, head, body, tail, gap):
+        self.parts = (head, body[:-tail], body[-tail:])
+        self.gap = gap
+        self.outq = []
+        self.rb = RawBackend({"/": self._serve})
+        self.addr = self.rb.addr
+
+    @staticmethod
+    def _acked(c):
+        end = time.monotonic() + 5
+        q = _outq(c)
+        while q and time.monotonic() < end:
+            time.sleep(0.001)
+            q = _outq(c)
+        return q
+
+    def _serve(self, c, _req):
+        c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                     struct.pack("ii", 1, 0))
+        for i, part in enumerate(self.parts):
+            if i:
+                time.sleep(self.gap)
+            c.sendall(part)
+            q = self._acked(c)
+        self.outq.append(q)
+        c.close()
+
+    def stop(self):
+        self.rb.stop()
+
+
+# nginx's log line for the reset on the upstream read
+UP_RESET = re.compile(r"(?:readv|recv)\(\) failed \(104: Connection reset "
+                      r"by peer\) while reading upstream")
+
+
+def _raw_reply(body, mode, headers):
+    """(head, body as sent) of a raw HTTP/1.1 200 reply"""
+    head = "HTTP/1.1 200 OK\r\n" + "".join(f"{k}: {v}\r\n"
+                                           for k, v in headers.items())
+    if mode == "cl":
+        return (head + f"Content-Length: {len(body)}\r\n\r\n").encode(), body
+    return ((head + "Transfer-Encoding: chunked\r\n\r\n").encode(),
+            b"".join(b"%x\r\n" % len(body[i:i + 1024]) + body[i:i + 1024]
+                     + b"\r\n" for i in range(0, len(body), 1024))
+            + b"0\r\n\r\n")
+
+
+# proxy_limit_rate: nginx reads the head alone, then the body but its
+# tail in one read (a 16k buffer holds it) and pauses: nginx and Angie
+# for that read's bytes at the rate (about 730 ms), freenginx for those
+# past half a second's worth (about 230 ms).  The backend sends the
+# tail and the reset in that pause, so nginx's next read takes the tail
+# (too few bytes for a pause) and the read after it fails, in one read
+# cycle.  Without the pause the reset may land after nginx read the
+# tail (a clean end).  A larger body may reach nginx in more than one
+# read and lose that order
+RESET_PIPE = ("proxy_buffer_size 16k; proxy_buffers 4 16k; "
+              "proxy_limit_rate 16k; ")
+RESET_BODY, RESET_TAIL, RESET_GAP = 12_000, 4, 0.05
+
+
+@pytest.mark.parametrize("mode", ["cl", "chunked"])
+@pytest.mark.parametrize("cached", [True, False], ids=["cached", "uncached"])
+def test_upstream_reset_after_whole_body_last(itap, mode, cached):
+    """the upstream sends the whole body (Content-Length or chunked) and
+    resets the connection; nginx reads the body's tail and the reset in
+    one read cycle: the read after the tail fails (upstream_error)
+    after the pipe filter took the body's end, and nginx still ends the
+    fetch as done.  The client gets the whole body as through
+    xngin_response off, the cacheable one is stored, and the tap has
+    the whole body too and ends plain LAST.  The fetch is repeated
+    until nginx logs the reset (the pause makes that the rule, load can
+    still reorder it); every attempt must end LAST"""
+    body = body_of(RESET_BODY)
+    be = _ResetBackend(*_raw_reply(body, mode, CC if cached else NOCC),
+                       tail=RESET_TAIL, gap=RESET_GAP)
+    pr = f"{RESET_PIPE}proxy_pass http://{be.addr};"
+    cache = CACHE if cached else ""
+    try:
+        locs = (f"location /xr/ {{ {TAP}{cache} {pr} }}\n"
+                f"        location /xrf/ {{ {OFF}{cache} {pr} }}\n")
+        if cached:
+            locs += f"        location /xro/ {{ {CACHE} {pr} }}\n"
+        _, s = itap({}, locs_more=locs)
+
+        want = _get(s.listen_port, "/xrf/b?k=twin")
+        assert want[0] == 200 and want[2] == body and want[3] == b"", \
+            want[:2]
+
+        reset = False
+        for i in range(6):
+            n0 = len(UP_RESET.findall(s.error_log()))
+            got = _get(s.listen_port, f"/xr/b{i}?k=k{i}")
+            _same(got, want)
+            rs = _ended(s, f"/xr/b{i}")
+            assert len(rs) == 1 and rs[0]["last"] and not rs[0]["aborted"], \
+                (i, _brief(rs))
+            _check_tap(rs, body)
+            if cached:
+                st, hd, ob, _ = _get(s.listen_port, f"/xro/b?k=k{i}")
+                assert (st, hd.get("x-cache"), ob) == (200, "HIT", body), \
+                    (i, st, hd)
+            reset = len(UP_RESET.findall(s.error_log())) > n0
+            if reset:
+                break
+    finally:
+        be.stop()
+    assert be.outq and not any(be.outq), be.outq
+    assert reset, "nginx never read the reset after the body"
+    assert group_stat(s)["tap_trunc"] == 0
+    _no_alerts(s)
+
+
+@pytest.mark.parametrize("size", [SMALL, CAP], ids=["short", "cap"])
+def test_fastcgi_keep_conn_premature_stdout_not_last(ptap, size):
+    """fastcgi_keep_conn on: the responder declares 1000 bytes more than
+    it sends, then the empty STDOUT (no padding) and END_REQUEST.
+    nginx logs "upstream prematurely closed FastCGI stdout", sets
+    upstream_error and leaves p->length 0, so the pipe also sets
+    upstream_done.  The agent does not have the declared body: the tap
+    never ends plain LAST, also when it holds exactly the cap of a
+    body declared over the cap.  The client gets what it gets through
+    xngin_response off"""
+    body = body_of(size)
+    rt = _reply(body, headers=NOCC, declared=size + 1000, chunk=1 << 20)
+    h, s = ptap("fastcgi", _routes("k", rt, "/u/", "/uf/"), keep=True)
+    want = _head_rest(s.listen_port, "/uf/k")
+    got = _head_rest(s.listen_port, "/u/k")
+    assert (got[0], _cmp(got[1]), got[2]) == (want[0], _cmp(want[1]),
+                                              want[2]), (got[:2], want[:2])
+    assert got[0] == 200 and body.startswith(got[2]), got[:2]
+    assert "upstream prematurely closed FastCGI stdout" in s.error_log()
+
+    rs = _ended(s, "/u/k")
+    assert len(rs) == 1, _brief(rs)
+    r = rs[0]
+    assert r["aborted"] or (r["last"] and r["trunc"]), _brief(rs)
+    assert r["len"] <= size and r["sha"] == sha(body[:r["len"]]), _brief(rs)
     _no_alerts(s)
 
 

@@ -552,7 +552,9 @@ The stream ends with:
   upstream's close, when nginx passes that end on), whatever the
   client still has to read, also after the client left while nginx
   finished a cacheable or stored fetch: the agent can then have more
-  than the client got.
+  than the client got. A read error after that end (the upstream
+  resets the connection once it sent the body) does not change it, as
+  nginx completes such a fetch too.
 - the NOTIFY alone (no `HAS_BODY`): the response declared an empty body.
 - `LAST|TRUNCATED`: the agent has a prefix. The body is longer than
   `xngin_res_body_max`, the tap was still open `xngin_tap_timeout`
@@ -570,8 +572,8 @@ The stream ends with:
   hooked (no memory), with no BODY bytes: the client's window is never
   sent under the flag.
 - `ABORT`: the request ended before the copy did (client gone while
-  nginx stopped the fetch, upstream error), or the engine failed to
-  queue a frame.
+  nginx stopped the fetch, upstream error before the body's end), or
+  the engine failed to queue a frame.
 - no further frame: the agent sent a VERDICT (it stops the copy), or the
   conn failed (taps are not replayed).
 

@@ -2615,36 +2615,55 @@ ngx_http_xngin_tap_unhook(ngx_http_xngin_ctx_t *rctx)
 }
 
 
-/* the upstream that feeds this tap read its body to the end */
+/*
+ * the upstream that feeds this tap read its body to the end.  A read
+ * error after the body's end (the upstream reset the connection once
+ * it sent the body) leaves upstream_error set beside upstream_done,
+ * and nginx still finalizes the fetch as done: an end here too when
+ * the tap has the whole declared body (tap_pipe_end).  fastcgi_keep_
+ * conn's "prematurely closed FastCGI stdout" sets both on a body short
+ * of its Content-Length
+ */
 static ngx_uint_t
 ngx_http_xngin_tap_hook_done(ngx_http_xngin_ctx_t *rctx)
 {
-    return rctx->tap_hook && ngx_http_xngin_pipe_done(rctx->tap_hook->u);
+    ngx_http_upstream_t  *u;
+
+    if (rctx->tap_hook == NULL) {
+        return 0;
+    }
+
+    u = rctx->tap_hook->u;
+
+    if (ngx_http_xngin_pipe_done(u)) {
+        return 1;
+    }
+
+    return u->buffering && u->pipe != NULL && u->pipe->upstream_error
+           && u->pipe->upstream_done
+           && ngx_http_xngin_tap_pipe_end(rctx) == NGX_HTTP_XNGIN_TRUNC_NONE;
 }
 
 
 /*
  * How a tap at the upstream input ends once its upstream read the body
- * to the end (tap_hook set): LAST when it copied the whole body up to
- * the cap, else LAST|TRUNCATED, counted as file (the source had no
- * bytes for the tap): it has fewer bytes than the upstream declared
- * (proxy_method HEAD for a client's GET, a pipe filter that appends its
- * payload other than through p->last_in).  Never a plain LAST over a
- * body the agent does not have
+ * to the end (tap_hook set): LAST when it copied the whole body, else
+ * LAST|TRUNCATED, counted as file (the source had no bytes for the
+ * tap): it has fewer bytes than the upstream declared (proxy_method
+ * HEAD for a client's GET, a pipe filter that appends its payload other
+ * than through p->last_in, a body short of its Content-Length).  A body
+ * over the cap never gets here: the copy ended it at the cap.  Never a
+ * plain LAST over a body the agent does not have
  */
 static ngx_http_xngin_trunc_e
 ngx_http_xngin_tap_pipe_end(ngx_http_xngin_ctx_t *rctx)
 {
-    off_t  declared, want;
+    off_t  declared;
 
     declared = rctx->tap_hook->u->headers_in.content_length_n;
 
-    if (declared >= 0) {
-        want = ngx_min(declared, (off_t) rctx->tap_max);
-
-        if ((off_t) rctx->tap_len < want) {
-            return NGX_HTTP_XNGIN_TRUNC_FILE;
-        }
+    if (declared >= 0 && (off_t) rctx->tap_len < declared) {
+        return NGX_HTTP_XNGIN_TRUNC_FILE;
     }
 
     return NGX_HTTP_XNGIN_TRUNC_NONE;
@@ -2732,6 +2751,7 @@ ngx_http_xngin_tap_input_filter(ngx_event_pipe_t *p, ngx_buf_t *buf)
     ngx_http_xngin_tap_hook_t  *h;
     ngx_http_xngin_ctx_t       *tap;
     ngx_http_xngin_tap_in_t     tin;
+    ngx_http_xngin_trunc_e      end;
     ngx_chain_t               **tail, *cl;
     ngx_buf_t                  *b;
     ngx_int_t                   rc;
@@ -2790,9 +2810,17 @@ ngx_http_xngin_tap_input_filter(ngx_event_pipe_t *p, ngx_buf_t *buf)
         return rc;
     }
 
-    if (!p->upstream_error && (p->upstream_done || p->length == 0)) {
-        ngx_http_xngin_tap_last(tap, ngx_http_xngin_tap_pipe_end(tap));
-        return rc;
+    /* a read error after the body's end (tap_hook_done): only when the
+       tap has the whole declared body.  Without a declared length,
+       error and an end come together only from a parsed end (the last
+       chunk, the HTTP/2 or HTTP/3 stream end) */
+    if (p->upstream_done || p->length == 0) {
+        end = ngx_http_xngin_tap_pipe_end(tap);
+
+        if (!p->upstream_error || end == NGX_HTTP_XNGIN_TRUNC_NONE) {
+            ngx_http_xngin_tap_last(tap, end);
+            return rc;
+        }
     }
 
     ngx_http_xngin_conn_post(tap->conn);
