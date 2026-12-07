@@ -264,6 +264,14 @@
   its shape, apart from such `"stats":false` entries, which have no
   counter or gauge keys; `conns` is still the answering worker's own
   view
+- A DISCON from an agent no longer fails the requests in flight on that
+  conn at once. The engine sends no new request on the conn, lets the
+  ones in flight get their verdicts (or reach `xngin_timeout`, then be
+  retried on another conn or get the `xngin_fail` policy), and closes
+  the conn when the last stream has ended and what is queued for the
+  agent is written, then connects again. A DISCON with no stream open
+  and nothing queued still closes the conn at once. `xngin_status` shows
+  a draining conn with `"draining": true`
 - Default `max_streams` 4096 (was 256); `max_streams` and `server
   max_streams=` accept 1–65536 (was 1–512). Each agent conn's stream
   table is sized from its `max_streams` (a power of two ≥ 2 ×
@@ -424,6 +432,11 @@
   `xngin_fail` policy (503 under `fail close`) when no agent could take
   it, though with an agent up it passes uninspected; it now passes
   (and is not stored) either way
+- HTTP/2: a stream the module closed without a response (a request or
+  response deny with 444, 408 or 499, a client that had already gone)
+  was reset only when another stream on the same connection next had
+  something to send, e.g. after a sibling's `xngin_timeout`. The reset
+  now goes out at once
 - `xngin_status` JSON escapes group names and agent addresses; a quote
   or backslash in one produced invalid JSON
 - An agent that read slowly but steadily had its conn closed as
