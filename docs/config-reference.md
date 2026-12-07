@@ -287,10 +287,10 @@ for the agent.
   staging buffer holds the body bytes it has not sent yet, up to one
   frame: with no declared length it is the smallest of the conn's
   buffer sizes (512 bytes to 16 KiB, doubling) that fits them and 32
-  bytes of frame header, under twice that (512 bytes at least); with a
-  `Content-Length` it is sized for the rest of the current frame as
-  soon as the frame's first bytes arrive, so a tap waiting on a slow
-  upstream can hold one frame.
+  bytes of frame header, under twice that (512 bytes at least); for a
+  buffered body with a `Content-Length` it is sized for the rest of the
+  current frame as soon as the frame's first bytes arrive, so a tap
+  waiting on a slow upstream can hold one frame.
 - `xngin_status` per group: `tap_sent` (taps opened), `tap_trunc`
   (ended `LAST|TRUNCATED`), `tap_dropped` (skipped).
 

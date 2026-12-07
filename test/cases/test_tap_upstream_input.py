@@ -1876,8 +1876,12 @@ HEADROOM = 32
 FRAME_PAYLOAD = 16384 - HEADROOM    # the stub's max-frame-size less slack
 # an uncached tap with the default proxy buffers: the body stays in
 # memory, and the pipe hands the tap one upstream read per call
+# /gn/: proxy_buffering off, the body filter's source, a flushed frame
+# per upstream read
 STAGE_LOCS = (f"location /g/ {{ {TAP} @PP@ }}\n"
-              f"        location /gf/ {{ {OFF} @PP@ }}\n")
+              f"        location /gf/ {{ {OFF} @PP@ }}\n"
+              f"        location /gn/ {{ {TAP} proxy_buffering off; @PP@ }}\n"
+              f"        location /gnf/ {{ {OFF} proxy_buffering off; @PP@ }}\n")
 
 
 def _class_of(n):
@@ -1915,20 +1919,21 @@ def _declared_pkts(n):
     return out
 
 
-def _staging_run(itap, tmp_path, body, headers, mode):
+def _staging_run(itap, tmp_path, body, headers, mode, loc="/g/"):
     """body from the backend in paced 4000-byte writes through the tap
-    (/g/) and the twin (/gf/): the client gets the same bytes, the agent
-    the whole body (LAST); the tap's pkts"""
+    (loc) and its twin (/gf/, /gnf/): the client gets the same bytes,
+    the agent the whole body (LAST); the tap's pkts"""
     dbg, main = _dbg(tmp_path)
     rt = _reply(body, headers=headers, mode=mode, chunk=4000, pace=0.02)
-    be, s = itap(_routes("b", rt, "/g/", "/gf/"), main_more=main,
+    twin = loc.rstrip("/") + "f/"
+    be, s = itap(_routes("b", rt, loc, twin), main_more=main,
                  locs_more=STAGE_LOCS)
-    want = _get(s.listen_port, "/gf/b")
+    want = _get(s.listen_port, f"{twin}b")
     r0 = dbg.stat().st_size
-    got = _get(s.listen_port, "/g/b")
+    got = _get(s.listen_port, f"{loc}b")
     assert got[0] == 200 and got[2] == body and got[3] == b""
     _same(got, want)
-    _check_tap(_ended(s, "/g/b"), body)
+    _check_tap(_ended(s, f"{loc}b"), body)
     _no_alerts(s)
     return _staged(dbg, r0)
 
@@ -1971,3 +1976,15 @@ def test_staging_gzip_upstream_body(itap, tmp_path, mode):
         assert pkts == _declared_pkts(len(body)), pkts
     else:
         assert any(moved for _, _, moved in pkts), pkts
+
+
+@pytest.mark.parametrize("mode", ["cl", "chunked"])
+def test_staging_flushed_frames_hold_bytes_at_hand(itap, tmp_path, mode):
+    """proxy_buffering off: every upstream read is flushed and sends a
+    frame of what came, declared length or not, so each pkt is the
+    class for the bytes at hand (at most one 4 KiB proxy buffer here),
+    not for the declared rest of a frame"""
+    body = body_of(40000)
+    pkts = _staging_run(itap, tmp_path, body, NOCC, mode, loc="/gn/")
+    _check_staged(pkts)
+    assert max(cap for cap, _, _ in pkts) <= 8192, pkts

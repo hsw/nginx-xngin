@@ -44,6 +44,7 @@ typedef struct {
     size_t      left;       /* memory bytes still to copy in this call */
     off_t       declared;   /* the body's declared length, -1: unknown */
     unsigned    ends:1;     /* the body ends in this call */
+    unsigned    flush:1;    /* a flush buf sends the frame unfilled */
 } ngx_http_xngin_tap_in_t;
 
 /* offset of the status varint in an http-response NOTIFY payload */
@@ -2175,8 +2176,9 @@ ngx_http_xngin_tap_commit(ngx_http_xngin_ctx_t *rctx, uint32_t flags)
  * class for the bytes at hand and moves to a larger class when a call's
  * bytes do not fit, so an open tap waiting for the next body bytes
  * holds under twice what it has (plus the pkt headroom; 512 bytes at
- * least).  With a declared length a frame's pkt is the class for the
- * declared rest of the frame, taken at once: at most one frame.  Both
+ * least).  With a declared length and no flush buf (a buffered body) a
+ * frame's pkt is the class for the declared rest of the frame, taken at
+ * once: at most one frame.  Both
  * tap sources (the body filter and the upstream input) copy through
  * here; the tap may end inside (state no longer SENT), the caller
  * checks
@@ -2241,11 +2243,13 @@ ngx_http_xngin_tap_copy(ngx_http_xngin_ctx_t *rctx, u_char *pos, size_t n,
             rctx->tap_pcap = ngx_min(chunk_max, ngx_min(room, est));
             rctx->tap_fill = 0;
 
-            /* the bytes at hand, or the declared rest of the frame:
-               a tap idle between body chunks keeps about those */
+            /* the bytes at hand, or for a buffered body the declared
+               rest of the frame (a flush buf sends the frame with what
+               it has): a tap idle between body chunks keeps about
+               those */
             more = ngx_max(in->left, want);
-            need = ngx_min(in->declared >= 0 ? rctx->tap_pcap : more,
-                           rctx->tap_pcap);
+            need = ngx_min(in->declared >= 0 && !in->flush
+                           ? rctx->tap_pcap : more, rctx->tap_pcap);
 
             if (ngx_http_xngin_conn_pkt_stage(conn, &rctx->tap_pkt, 0,
                                               need, rctx->tap_pcap)
@@ -2381,6 +2385,8 @@ ngx_http_xngin_tap_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *rctx,
         tin.ends |= b->last_buf || b->last_in_chain;
         flush |= b->flush;
     }
+
+    tin.flush = flush;
 
     for (cl = in; cl && rctx->state == XNAP_ST_SENT; cl = cl->next) {
         b = cl->buf;
@@ -2673,6 +2679,7 @@ ngx_http_xngin_tap_input_filter(ngx_event_pipe_t *p, ngx_buf_t *buf)
 
     tin.left = 0;
     tin.ends = 0;
+    tin.flush = 0;
     tin.declared = h->u->headers_in.content_length_n;
 
     for (cl = *tail; cl; cl = cl->next) {

@@ -631,8 +631,9 @@ struct ngx_http_xngin_ctx_s {
     size_t                    tap_pcap;      /* ... the frame's payload
                                                 once full: the pkt is the
                                                 class for the bytes at
-                                                hand or the declared
-                                                rest of the frame
+                                                hand or (buffered) the
+                                                declared rest of the
+                                                frame
                                                 (conn_pkt_stage) */
     ngx_http_xngin_ctx_t     *parent;        /* req ctx, when is_resp */
     ngx_http_xngin_ctx_t     *resp_ctx;      /* resp ctx, when !is_resp */
