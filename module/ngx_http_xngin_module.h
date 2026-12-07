@@ -952,6 +952,8 @@ ngx_http_xngin_ctx_t *ngx_http_xngin_tap_ctx_new(ngx_http_request_t *r);
 void        ngx_http_xngin_persist_save(ngx_http_request_t *r,
                 ngx_http_xngin_ctx_t *ctx);
 void        ngx_http_xngin_timeout(ngx_event_t *ev);
+ngx_connection_t *ngx_http_xngin_h2_conn(ngx_http_request_t *r);
+void        ngx_http_xngin_h2_flush(ngx_connection_t *hc);
 ngx_int_t   ngx_http_xngin_hdr_unset(ngx_http_request_t *r,
                                            ngx_str_t *name);
 ngx_int_t   ngx_http_xngin_hdr_copy(ngx_http_request_t *r);
