@@ -265,9 +265,6 @@ def test_ban_key_over_256_drop_reported(stack):
 HOST_LOG_FORMAT = "log_format hostlog '$uri|$host|$http_host';"
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "host-ipv6-derive: expected $host [::1] after an agent hdr-set of "
-    "Host [::1]:8080; actual $host is cut at the first ':' ([)"))
 def test_hdr_set_host_ipv6_literal(stack, raw_backend):
     """$host after an agent hdr-set of Host to an IPv6 literal with a
     port is the bracketed address, as nginx derives it from a client's
