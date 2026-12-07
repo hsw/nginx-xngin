@@ -493,6 +493,11 @@
   sent nothing and left the connection (or the h2 stream) open, and
   the request unlogged, until the client sent more or closed it. It
   now closes at once, as the same statuses on a response deny do
+- A `ban-ip` or `ban-ja4` CONTROL op whose key is over 256 bytes was
+  dropped without a trace. It is now counted in `control_dropped` and
+  logged at info. An `xngin_agent_group` name over 256 bytes now fails
+  `nginx -t`; such a group's verdicts were never served from the cache
+  and `cache-drop` from its agents had nothing to evict
 - An allowed subrequest that was the active request (an
   `auth_request`, the first SSI include) was run a second time after
   the verdict resumed it. On freenginx 1.30 an included file served
