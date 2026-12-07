@@ -533,8 +533,14 @@ BODY frames, packed up to the frame size. A buffered response from a
 live upstream connection (nginx's proxy, FastCGI, uwsgi and SCGI
 modules) is copied as nginx reads it from the upstream, before nginx
 writes it to a cache or temp file (the *upstream input*); any other
-response is copied as it streams to the client. Both copies carry the same
-bytes. The engine never reads a file for a tap. Nothing waits for the
+response is copied as it streams to the client. The copy moves to the
+upstream input only while the response headers that reach the module
+still declare the upstream's body: the `Content-Length` and
+`Content-Encoding` the upstream sent. Both copies carry the same bytes:
+nginx's own body filters run after the module's, and a filter module
+that changes the body must too (loaded before the module), else a copy
+at the upstream input whose headers it left unchanged carries the
+upstream's bytes. The engine never reads a file for a tap. Nothing waits for the
 agent: the client response, the upstream request and what nginx caches
 are those of `xngin_response off` — the client's `Range` is forwarded,
 and an upstream `206` is tapped as that window. A `Range` nginx answers
@@ -548,8 +554,9 @@ The stream ends with:
 
 - `LAST`: the whole body was copied. At the upstream input that is
   when the upstream body ended (its declared length reached, the last
-  chunk, the end of a FastCGI request; for a body delimited by the
-  upstream's close, when nginx passes that end on), whatever the
+  chunk, the end of a FastCGI request; for a body with neither a
+  declared length nor chunking, the upstream's close without a read
+  error), whatever the
   client still has to read, also after the client left while nginx
   finished a cacheable or stored fetch: the agent can then have more
   than the client got. A read error after that end (the upstream

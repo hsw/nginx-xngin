@@ -58,10 +58,15 @@ client ──► nginx worker ──► [access phase] ngx_http_xngin_module
   cache or temp-file write, at upstream pace. Both wrappers find their
   hook by walking `r->pool->cleanup`, never `r->ctx`, and `tap_unhook`
   puts the originals back when the tap ends. The pipe wrapper ends the
-  tap `LAST` once the upstream body ends (`upstream_done`, or
-  `p->length` 0); the body filter only watches for `last_buf` (a body
-  delimited by the upstream's close). Other responses are copied in
-  the body filter.
+  tap `LAST` once the upstream body ends (`upstream_done`,
+  `p->length` 0, or `upstream_eof` without `upstream_error` at
+  `p->length` -1, nginx's own test for a complete close-delimited
+  body); the body filter only watches for `last_buf` (an end the
+  wrapper did not see). The hook goes in only while the response
+  headers carry the upstream's `Content-Length` and
+  `Content-Encoding` (`tap_entity_same`): a filter module above
+  xngin's that changes either keeps the copy in the body filter.
+  Other responses are copied in the body filter.
 - **Verdict cache** (`ngx_http_xngin_cache.c`) — optional shm zone
   (`xngin_cache_zone`) rbtree + LRU queue keyed by an engine-side
   `xngin_cache_key` template; agents opt a verdict in with `cache-ttl`.

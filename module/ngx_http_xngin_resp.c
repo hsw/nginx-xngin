@@ -83,6 +83,8 @@ static void ngx_http_xngin_tap_last(ngx_http_xngin_ctx_t *rctx,
                    ngx_http_xngin_trunc_e reason);
 static ngx_uint_t ngx_http_xngin_tap_input_ok(ngx_http_request_t *r,
                    ngx_http_xngin_ctx_t *rctx);
+static ngx_uint_t ngx_http_xngin_tap_entity_same(ngx_http_request_t *r,
+                   ngx_http_upstream_t *u);
 static void ngx_http_xngin_tap_hook_install(ngx_http_request_t *r,
                    ngx_http_xngin_ctx_t *rctx);
 static void ngx_http_xngin_tap_unhook(ngx_http_xngin_ctx_t *rctx);
@@ -2523,8 +2525,9 @@ ngx_http_xngin_tap_hook_find(ngx_http_request_t *r, ngx_http_upstream_t *u,
  * connection (not a cache file, not a body inherited through an
  * internal redirect, not a page a filter put in place of the upstream
  * response) whose pipe filter takes the request as its context, as the
- * proxy, fastcgi, uwsgi and scgi modules set it, and that has no hook
- * yet: a later header pass on the same upstream (the error page of a
+ * proxy, fastcgi, uwsgi and scgi modules set it, that is still the
+ * upstream's entity (tap_entity_same), and that has no hook yet: a
+ * later header pass on the same upstream (the error page of a
  * filter-finalized response) taps through the body filter
  */
 static ngx_uint_t
@@ -2543,7 +2546,75 @@ ngx_http_xngin_tap_input_ok(ngx_http_request_t *r, ngx_http_xngin_ctx_t *rctx)
            && u->pipe != NULL
            && u->pipe->input_ctx == r
            && u->input_filter_init != NULL
+           && ngx_http_xngin_tap_entity_same(r, u)
            && ngx_http_xngin_tap_hook_find(r, u, NULL) == NULL;
+}
+
+
+/*
+ * tap_input_ok: the response this header filter sees still declares
+ * the upstream's entity, its Content-Length and Content-Encoding as
+ * the upstream sent them, so the bytes the pipe reads are the bytes
+ * that reach xngin's body filter.  nginx's own body-changing filters
+ * all run below xngin's; a filter module that runs above it (one
+ * loaded or added after xngin) and recodes or resizes the body
+ * changes one of them, and so does proxy_hide_header Content-Encoding:
+ * the body filter stays the source.  A filter above xngin that changes
+ * the bytes and neither header is not seen here (the module order
+ * rule in the docs)
+ */
+static ngx_uint_t
+ngx_http_xngin_tap_entity_same(ngx_http_request_t *r, ngx_http_upstream_t *u)
+{
+    ngx_uint_t        i;
+    ngx_list_part_t  *part;
+    ngx_table_elt_t  *h, *up, *out;
+
+    if (r->headers_out.content_length_n != u->headers_in.content_length_n) {
+        return 0;
+    }
+
+    /* the upstream's last Content-Encoding line, the one nginx copies
+       to headers_out.content_encoding */
+    up = NULL;
+    part = &u->headers_in.headers.part;
+    h = part->elts;
+
+    for (i = 0; /* void */; i++) {
+
+        if (i >= part->nelts) {
+            if (part->next == NULL) {
+                break;
+            }
+
+            part = part->next;
+            h = part->elts;
+            i = 0;
+        }
+
+        if (h[i].hash != 0
+            && h[i].key.len == sizeof("Content-Encoding") - 1
+            && ngx_strncasecmp(h[i].key.data, (u_char *) "Content-Encoding",
+                               sizeof("Content-Encoding") - 1)
+               == 0)
+        {
+            up = &h[i];
+        }
+    }
+
+    out = r->headers_out.content_encoding;
+
+    if (out != NULL && out->hash == 0) {
+        out = NULL;
+    }
+
+    if (up == NULL || out == NULL) {
+        return up == out;
+    }
+
+    return up->value.len == out->value.len
+           && ngx_strncmp(up->value.data, out->value.data, up->value.len)
+              == 0;
 }
 
 
@@ -2732,9 +2803,13 @@ ngx_http_xngin_tap_input_init(void *data)
  * hole: the tap ends there LAST|TRUNCATED.  Returns the original's
  * result unchanged.
  * The tap ends LAST here once the upstream body ended: the filter set
- * upstream_done (fastcgi's END_REQUEST, data past the declared end), or
+ * upstream_done (fastcgi's END_REQUEST, data past the declared end),
  * left p->length at 0 (Content-Length reached, the last chunk), which
- * the pipe turns into upstream_done once the read loop is over.  The
+ * the pipe turns into upstream_done once the read loop is over, or the
+ * upstream closed the connection without an error on a body the filter
+ * gives no length (p->length -1: no Content-Length nor chunking), which
+ * nginx finalizes as complete; the pipe calls the filter once more
+ * after that close, with the bytes still buffered.  The
  * fastcgi filter keeps p->length at the bytes it still wants (1 at
  * least) until END_REQUEST.  One corner: the pipe never turns a length
  * 0 into upstream_done after the call that passes the bytes still
@@ -2746,9 +2821,10 @@ ngx_http_xngin_tap_input_init(void *data)
  * earlier call once there are that many.  Ending here, not at the
  * body's last buf, keeps the agent off the client's pace: without
  * sendfile (TLS without kTLS, sendfile off) the copy filter holds the
- * last buf until the client has drained the body.  A body delimited by
- * the upstream's close ends at the last buf, the tap deadline or
- * request cleanup
+ * last buf until the client has drained the body.  A tap the pipe
+ * never calls this wrapper for at the body's end (kqueue reports the
+ * close without a read, and no buffer is left to pass) ends at the
+ * last buf, the tap deadline or request cleanup
  */
 static ngx_int_t
 ngx_http_xngin_tap_input_filter(ngx_event_pipe_t *p, ngx_buf_t *buf)
@@ -2820,8 +2896,13 @@ ngx_http_xngin_tap_input_filter(ngx_event_pipe_t *p, ngx_buf_t *buf)
        tap has the whole declared body.  Without a declared length,
        error and an end come together only from a parsed end (the last
        chunk, the HTTP/2 or HTTP/3 stream end), but for the corner
-       above */
-    if (p->upstream_done || p->length == 0) {
+       above.  The upstream's close without an error ends a body the
+       pipe filter gives no length (p->length -1), as nginx's
+       finalize(0) takes it; tap_pipe_end still holds it to a declared
+       length (fastcgi without keep_conn keeps -1 under one) */
+    if (p->upstream_done || p->length == 0
+        || (p->upstream_eof && p->length == -1 && !p->upstream_error))
+    {
         end = ngx_http_xngin_tap_pipe_end(tap);
 
         if (!p->upstream_error || end == NGX_HTTP_XNGIN_TRUNC_NONE) {
@@ -3879,8 +3960,10 @@ ngx_http_xngin_resp_timeout(ngx_event_t *ev)
     if (rctx->tap) {
         /* tap deadline: end it with the prefix the agent already has.
            A tap at the upstream input whose upstream read its body to
-           the end (a body delimited by the upstream's close, the client
-           still reading) has all of it up to the cap: LAST */
+           the end has all of it up to the cap: LAST.  The pipe wrapper
+           ends such a tap at that end; this is for an end it did not
+           see (kqueue reports a close without a read, and no buffer is
+           left to pass) */
         if (!ngx_http_xngin_tap_hook_done(rctx, &end)) {
             end = NGX_HTTP_XNGIN_TRUNC_TIMEOUT;
         }

@@ -128,11 +128,16 @@
   agent conn has room, cut at 10 s or at the conn's send-queue mark
   (half of it on a group that also inspects requests). A buffered body
   from a live upstream (`proxy_pass`, `fastcgi_pass`, `uwsgi_pass`,
-  `scgi_pass`) is copied as nginx reads it from the upstream, before
-  it is written to the cache or a temp file, so cache misses and
-  bodies that spill for a slow client are tapped in full, at the
-  upstream's pace, and end `LAST` when the upstream body ends, not at
-  the client's pace; other bodies are copied as they go to the client.
+  `scgi_pass`) whose headers still carry the upstream's
+  `Content-Length` and `Content-Encoding` is copied as nginx reads it
+  from the upstream, before it is written to the cache or a temp
+  file, so cache misses and bodies that spill for a slow client are
+  tapped in full, at the upstream's pace, and end `LAST` when the
+  upstream body ends (its declared length, the last chunk, the end of
+  a FastCGI request, or the upstream's close of a body with neither a
+  length nor chunking), not at the client's pace; other bodies are
+  copied as they go to the client. A filter module that changes the
+  body must load before xngin.
   The module never reads a file: a body nginx sends from a file with
   `sendfile` (a cache hit, a static file) ends `LAST|TRUNCATED` where
   its file-backed bytes start. Works without

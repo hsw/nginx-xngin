@@ -126,11 +126,13 @@ def read_reply(rd):
 class FcgiResponder:
     """routes: {path: dict(status=200, headers={...}, body=b"...",
     cl=True, declared=None, record=8192, pad=True, chunk=65536,
-    end_delay=0.0)}.
+    end_delay=0.0, short=None)}.
     cl: send Content-Length (declared, if set, else the body length).
     record: STDOUT record payload size (at most 65535); pad: pad records
     to 8 bytes.  The records go out in `chunk`-byte writes.  end_delay:
-    sleep between the empty STDOUT and END_REQUEST.
+    sleep between the empty STDOUT and END_REQUEST.  short: send only
+    that many body bytes, then neither the empty STDOUT nor END_REQUEST
+    (the caller closes the connection).
     conns counts the connections served, requests lists (connection
     number, params) per request, held the paths whose END_REQUEST is
     being held back (end_delay), done the paths whose reply went out in
@@ -191,15 +193,22 @@ class FcgiResponder:
         if rt.get("cl", True):
             n = rt.get("declared")
             head.append(f"Content-Length: {len(body) if n is None else n}")
+        short = rt.get("short")
+        if short is not None:
+            body = body[:short]
         data = ("\r\n".join(head) + "\r\n\r\n").encode("latin-1") + body
         size = rt.get("record", 8192)
         pad = rt.get("pad", True)
         out = b"".join(record(STDOUT, req_id, data[i:i + size], pad)
                        for i in range(0, len(data), size))
-        out += record(STDOUT, req_id, pad=pad)
+        if short is None:
+            out += record(STDOUT, req_id, pad=pad)
         step = rt.get("chunk", 65536)
         for i in range(0, len(out), step):
             c.sendall(out[i:i + step])
+        if short is not None:
+            self.done.append(path)
+            return
         if rt.get("end_delay"):
             self.held.append(path)
             time.sleep(rt["end_delay"])

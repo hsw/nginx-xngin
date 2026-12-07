@@ -236,13 +236,12 @@ reports the tap), and no client byte waits for the agent.
   the upstream's pace, whatever the client does (unless
   `proxy_max_temp_file_size 0`, see the limits below), and ends `LAST`
   as soon as the upstream body ends (its `Content-Length` reached, the
-  last chunk, FastCGI's end of request), before the client has the
-  body, also where nginx reads the temp file back into memory for a
-  slow client (TLS without kTLS, `sendfile off`). A slow upstream keeps
-  it open, up to `xngin_tap_timeout`. A body that ends with the
-  upstream closing the connection ends when nginx passes its end on to
-  the client, which there is at the client's pace; `xngin_tap_timeout`
-  then ends it `LAST` when the upstream has sent it all. A copy that
+  last chunk, FastCGI's end of request, or, for a body with neither a
+  length nor chunking, the upstream closing the connection without an
+  error), before the client has the body, also where nginx reads the
+  temp file back into memory for a slow client (TLS without kTLS,
+  `sendfile off`). A slow upstream keeps it open, up to
+  `xngin_tap_timeout`. A copy that
   ends with fewer bytes than the upstream declared (`proxy_method HEAD`
   for a client's `GET`) ends `LAST|TRUNCATED`, reason `file`. When the
   client leaves and nginx goes on with the fetch (a cacheable or
@@ -252,11 +251,24 @@ reports the tap), and no client byte waits for the agent.
   response is copied as it goes to the client (from the module's body
   filter): streamed responses (`proxy_buffering off`, an upstream
   `X-Accel-Buffering: no`, SSE, gRPC, memcached), cache hits, static
-  files, nginx's own pages, and a response the tap cannot hook at the
+  files, nginx's own pages, a response the tap cannot hook at the
   upstream (an upstream module whose event pipe does not run in the
-  request's context). Both copies carry the same bytes: the body as
-  the upstream module decoded its transfer framing, before nginx's own
-  body filters.
+  request's context), and a response whose headers no longer declare
+  the upstream's body: its `Content-Length` or `Content-Encoding`
+  differs from what the upstream sent (`proxy_hide_header
+  Content-Encoding`, a filter module out of order, below). Both copies
+  carry the same bytes: the body as the upstream module decoded its
+  transfer framing, before nginx's own body filters, which all run
+  after xngin's.
+- Module order. A filter module that changes the body must run after
+  xngin's filters too, like nginx's own: put xngin's `load_module`
+  after that module's (in a static build, xngin's `--add-module` after
+  that module's). A module loaded after xngin runs its filters first,
+  and xngin then sees its output. Where such a module changes the
+  `Content-Length` or `Content-Encoding`, the copy stays where the
+  response goes to the client and carries that output; where it
+  changes the body but neither header, a copy at the upstream input
+  carries the upstream's bytes under that module's headers.
 - Range. Copied at the upstream input, a `Range` nginx answers itself
   from the full upstream response (a cache miss, `proxy_force_ranges
   on`) is tapped from byte 0: the NOTIFY carries `FULL_BODY` (SPEC

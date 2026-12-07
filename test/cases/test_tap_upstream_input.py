@@ -28,6 +28,13 @@ client does, and the module reads no file.
   scgi, uwsgi), an HTTP/2 upstream (proxy_http_version 2) and, in
   Angie, an HTTP/3 one (proxy_http_version 3) are tapped at the
   upstream input the same way
+- the tap ends LAST when the upstream body ends (Content-Length
+  reached, the last chunk, the upstream's close of a body without
+  either), also for a client that reads nothing behind TLS or with
+  sendfile off
+- the copy moves to the upstream input only while the response keeps
+  the upstream's Content-Length and Content-Encoding
+  (proxy_hide_header Content-Encoding keeps it in the body filter)
 - guards: the client gets the same bytes as through `xngin_response off`,
   and a tapped response reads no more file bytes than an untapped one
 
@@ -1365,6 +1372,42 @@ def test_content_encoding_upstream_bytes(itap, case):
     no_alerts(s)
 
 
+@pytest.mark.parametrize("hide", [False, True], ids=["passed", "hidden"])
+def test_entity_changed_body_source(itap, tmp_path, hide):
+    """the upstream input is the tap's source only while the response
+    the xngin header filter sees is the upstream's entity: its
+    Content-Length and Content-Encoding are what the upstream sent.
+    proxy_hide_header Content-Encoding takes the upstream's coding off
+    the response: no hook, the body filter taps the body (in memory,
+    proxy_max_temp_file_size 0), and the NOTIFY has no content-encoding
+    over the bytes the client gets.  With the header passed on, the tap
+    moves to the upstream input.  The client gets what it gets through
+    xngin_response off either way"""
+    dbg, main = _dbg(tmp_path)
+    plain, gz = _gz()
+    hdrs = dict(NOCC, **{"Content-Encoding": "gzip"})
+    hc = "proxy_max_temp_file_size 0; "
+    if hide:
+        hc += "proxy_hide_header Content-Encoding; "
+    locs = (f"location /hc/ {{ {TAP}{hc} @PP@ }}\n"
+            f"        location /hcf/ {{ {OFF}{hc} @PP@ }}\n")
+    be, s = itap(_routes("c", _reply(gz, headers=hdrs), "/hc/", "/hcf/"),
+                 main_more=main, locs_more=locs)
+    p0 = dbg.stat().st_size
+    want = _get(s.listen_port, "/hcf/c")
+    got = _get(s.listen_port, "/hc/c")
+    _same(got, want)
+    assert got[0] == 200 and got[2] == gz, got[:2]
+    assert got[1].get("content-encoding") == (None if hide else "gzip")
+
+    rs = _ended(s, "/hc/c")
+    _check_tap(rs, gz)
+    assert rs[0]["headers"].get("content-encoding") == (
+        None if hide else ["gzip"]), rs[0]["headers"]
+    assert _hooks(dbg, p0) == ((0, 0) if hide else (1, 1))
+    no_alerts(s)
+
+
 @pytest.mark.parametrize("gone", [False, True], ids=["complete",
                                                      "client_gone"])
 def test_proxy_store_tapped_full(itap, tmp_path, gone):
@@ -1565,36 +1608,36 @@ def test_tap_timeout_upstream_unfinished_truncated(itap):
     no_alerts(s)
 
 
-def test_tap_timeout_upstream_finished_last(itap):
+def test_tap_timeout_eof_delimited_last_first(itap):
     """a 512 KiB uncached body delimited by the upstream's close, for a
-    client that reads nothing, sendfile off: the upstream sends it all
-    (nginx spills it), and the body's last buf waits above xngin for the
-    copy filter to read the temp file into buffers the stalled client
-    holds (with sendfile it would pass at once as a file buf).  The pipe
-    filter cannot tell such a body ended (a declared or chunked one ends
-    LAST there), so the 1 s xngin_tap_timeout ends the tap LAST, not
-    TRUNCATED: the agent has the whole body.  The client then gets it,
-    and $xngin_tap logs done"""
+    client that reads nothing past a 1 s xngin_tap_timeout, sendfile
+    off: the body's last buf waits above xngin for the copy filter to
+    read the temp file into buffers the stalled client holds.  The tap
+    at the upstream input ends LAST with the whole body at the
+    upstream's close, before the deadline, which then never fires: no
+    timeout truncation.  The client then gets the body, and $xngin_tap
+    logs done"""
     body = body_of(512 * 1024)
     be, s = itap({"/ut/p": _reply(body, headers=NOCC, mode="close")},
                  main_more=TAPLOG,
                  locs_more=(f"location /ut/ {{ {TAP1}{SPILL} sendfile off; "
                             "@PP@ }\n"))
-    t0 = time.time()
 
     def wait():
-        return _ended(s, "/ut/p", timeout=5), time.time() - t0
+        rs = _ended(s, "/ut/p", timeout=5)
+        time.sleep(1.5)
+        return rs
 
-    (rs, took), st, hd, got, tail = _stalled_get(s.slow_port, "/ut/p", wait)
+    rs, st, hd, got, tail = _stalled_get(s.slow_port, "/ut/p", wait)
     _check_tap(rs, body)
-    assert took >= 0.9, took
     assert st == 200 and got == body and tail == b""
-    assert group_stat(s)["tap_trunc"] == 0
+    g = group_stat(s)
+    assert (g["tap_trunc"], g["tap_trunc_timeout"]) == (0, 0), g
     assert _tap_log(s, "/ut/p") == "done"
     no_alerts(s)
 
 
-@pytest.mark.parametrize("mode", ["cl", "chunked"])
+@pytest.mark.parametrize("mode", ["cl", "chunked", "close"])
 @pytest.mark.parametrize("wire", ["sendfile_off", "tls"])
 def test_last_at_upstream_end_slow_client(itap, tmp_path, wire, mode):
     """a 512 KiB uncached body for a client that reads nothing, where
@@ -1602,8 +1645,9 @@ def test_last_at_upstream_end_slow_client(itap, tmp_path, wire, mode):
     (sendfile off, or TLS without kTLS): the body's last buf waits
     above xngin until the client drains.  The tap still ends LAST with
     the whole body as soon as the upstream body ends (Content-Length
-    reached, the last chunk), before the client reads a byte, not at
-    the client's pace or at the 30 s xngin_tap_timeout"""
+    reached, the last chunk, the upstream's close of a body without
+    either), before the client reads a byte, not at the client's pace
+    or at the 30 s xngin_tap_timeout"""
     body = body_of(512 * 1024)
     srv = ""
     if wire == "tls":
@@ -2112,6 +2156,38 @@ def test_fastcgi_keep_conn_ends_at_end_request(ptap, tmp_path, cl, rec):
         _check_tap([r], body)
     assert h.conns == 1 and len(h.requests) == 3, (h.conns, h.requests)
     _check_hooks(dbg, (2, 2))
+    no_alerts(s)
+
+
+def test_fastcgi_close_short_of_declared_truncated(ptap, tmp_path):
+    """fastcgi without keep_conn: the responder declares a Content-Length,
+    sends part of the body and closes the connection, without the empty
+    STDOUT or END_REQUEST.  nginx keeps the pipe length at -1 without
+    keep_conn and takes the close as the end of the fetch; the tap has
+    fewer bytes than declared, so it ends LAST|TRUNCATED (reason file)
+    with them, never a plain LAST.  The client gets what it gets
+    through xngin_response off"""
+    dbg, main = _dbg_opt(tmp_path)
+    body = body_of(SMALL)
+    short = 100000
+    h, s = ptap("fastcgi", _routes("c", _reply(body, headers=NOCC,
+                                               short=short),
+                                   "/u/", "/uf/"), main_more=main)
+    want = _head_rest(s.listen_port, "/uf/c")
+    got = _head_rest(s.listen_port, "/u/c")
+    assert (got[0], _cmp(got[1]), got[2]) == (want[0], _cmp(want[1]),
+                                              want[2]), (got[:2], want[:2])
+    assert got[0] == 200 and got[1].get("content-length") == str(SMALL)
+    assert got[2] == body[:short], len(got[2])
+
+    rs = _ended(s, "/u/c")
+    assert len(rs) == 1, brief(rs)
+    r = rs[0]
+    assert r["last"] and r["trunc"] and not r["aborted"], brief(rs)
+    assert r["len"] == short and r["sha"] == sha(body[:short]), brief(rs)
+    g = group_stat(s)
+    assert (g["tap_trunc"], g["tap_trunc_file"]) == (1, 1), g
+    _check_hooks(dbg)
     no_alerts(s)
 
 
