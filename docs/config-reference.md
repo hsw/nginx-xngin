@@ -303,8 +303,9 @@ reports the tap), and no client byte waits for the agent.
     the agent's truncated flag, which marks every truncation reason.
     Reason `file` also marks a copy at the upstream input that ends
     without the bytes the upstream declared, and a `FULL_BODY` tap
-    whose upstream input could not be hooked (no memory): the source
-    side had no bytes for the tap.
+    whose upstream input could not be hooked (no memory, or nginx ended
+    the upstream before its input filter init): the source side had no
+    bytes for the tap.
 
   `sendfile off` covers them: nginx then reads file bodies into
   memory, at the client's pace, before the tap sees them. nginx keeps
@@ -490,7 +491,7 @@ counted request. With a master process reloads behave as above.
 | `tap_sent` | `xngin_tap_total{result="sent"}` | async response taps opened (NOTIFY queued); every truncated tap is one of them |
 | `tap_dropped` | `xngin_tap_total{result="dropped"}` | taps skipped, never opened (see *Async response tap*) |
 | `tap_trunc_cap` | `xngin_tap_truncated_total{reason="cap"}` | taps ended `LAST\|TRUNCATED` at `xngin_res_body_max`: expected |
-| `tap_trunc_file` | `xngin_tap_truncated_total{reason="file"}` | ... at file-backed bytes (`sendfile`): a config matter; also a copy at the upstream input that ended with fewer bytes than the upstream declared, or a `FULL_BODY` tap whose upstream input could not be hooked (no memory) |
+| `tap_trunc_file` | `xngin_tap_truncated_total{reason="file"}` | ... at file-backed bytes (`sendfile`): a config matter; also a copy at the upstream input that ended with fewer bytes than the upstream declared, or a `FULL_BODY` tap whose upstream input could not be hooked (no memory, or nginx ended the upstream before its input filter init) |
 | `tap_trunc_queue` | `xngin_tap_truncated_total{reason="queue"}` | ... where the next frame would pass the tap share of the send queue: the agent reads too slowly, body bytes it should have had are lost |
 | `tap_trunc_timeout` | `xngin_tap_truncated_total{reason="timeout"}` | ... still open at `xngin_tap_timeout` |
 | `tap_trunc` | — | the sum of the four |

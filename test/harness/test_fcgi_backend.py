@@ -22,6 +22,14 @@ def _serve(routes):
     return a, h, t, b
 
 
+class _Drained:
+    """a socket with nothing more to read"""
+
+    @staticmethod
+    def recv(_n):
+        return b""
+
+
 def _head_body(out):
     head, _, body = out.partition(b"\r\n\r\n")
     return head.decode().split("\r\n"), body
@@ -103,3 +111,61 @@ def test_keep_conn_serves_next_request():
     assert [c for c, _ in h.requests] == [1, 1]
     assert h.held == ["/2"] and h.done == ["/1", "/2"]
     assert h.requests[0][1]["REQUEST_URI"] == "/1"
+
+
+def test_short_reply_tail():
+    """short with a tail: the body prefix in STDOUT records, then the
+    tail's raw bytes, then the responder is done (no empty STDOUT, no
+    END_REQUEST)"""
+    bad = fb.record(fb.STDOUT, 1)
+    bad = bytes([2]) + bad[1:]                    # protocol version 2
+    a, h, t, b = _serve({"/s": {"body": BODY, "cl": False, "short": 1000,
+                                "tail": bad}})
+    try:
+        a.sendall(fb.encode_request({"REQUEST_URI": "/s"}))
+        t.join(10)
+        assert not t.is_alive()
+        b.close()
+        raw = b""
+        while True:
+            d = a.recv(65536)
+            if not d:
+                break
+            raw += d
+    finally:
+        a.close()
+        b.close()
+    assert raw.endswith(bad)
+    rd = fb.RecordReader(_Drained())
+    rd.buf = raw[:-len(bad)]
+    out = b""
+    while rd.buf:
+        rtype, _, data = rd.read()
+        assert rtype == fb.STDOUT and data
+        out += data
+    assert _head_body(out) == (["Status: 200 X"], BODY[:1000])
+    assert h.done == ["/s"] and h.held == []
+
+
+def test_end_gate_releases_end_request():
+    """end_gate: END_REQUEST waits for the event, not the whole
+    end_delay"""
+    gate = threading.Event()
+    a, h, t, b = _serve({"/g": {"body": b"g", "end_delay": 30,
+                                "end_gate": gate}})
+    try:
+        a.sendall(fb.encode_request({"REQUEST_URI": "/g"}))
+        rd = fb.RecordReader(a)
+        rec = rd.read()
+        assert rec[0] == fb.STDOUT
+        assert rd.read() == (fb.STDOUT, 1, b"")    # the empty STDOUT
+        assert h.held == ["/g"] and h.done == []
+        gate.set()
+        assert rd.read()[0] == fb.END_REQUEST
+        t.join(10)
+        assert not t.is_alive()
+    finally:
+        gate.set()
+        a.close()
+        b.close()
+    assert h.done == ["/g"]

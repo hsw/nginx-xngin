@@ -123,16 +123,43 @@ def read_reply(rd):
             return out, True, n
 
 
+def encode_stdout(rt, req_id=1):
+    """a route's reply up to END_REQUEST, as FcgiResponder sends it: the
+    STDOUT records, then the empty STDOUT, or for a short reply its
+    tail"""
+    body = rt.get("body", b"")
+    head = [f"Status: {rt.get('status', 200)} X"]
+    for k, v in rt.get("headers", {}).items():
+        head.append(f"{k}: {v}")
+    if rt.get("cl", True):
+        n = rt.get("declared")
+        head.append(f"Content-Length: {len(body) if n is None else n}")
+    short = rt.get("short")
+    if short is not None:
+        body = body[:short]
+    data = ("\r\n".join(head) + "\r\n\r\n").encode("latin-1") + body
+    size = rt.get("record", 8192)
+    pad = rt.get("pad", True)
+    out = b"".join(record(STDOUT, req_id, data[i:i + size], pad)
+                   for i in range(0, len(data), size))
+    if short is None:
+        return out + record(STDOUT, req_id, pad=pad)
+    return out + rt.get("tail", b"")
+
+
 class FcgiResponder:
     """routes: {path: dict(status=200, headers={...}, body=b"...",
     cl=True, declared=None, record=8192, pad=True, chunk=65536,
-    end_delay=0.0, short=None)}.
+    end_delay=0.0, end_gate=None, short=None, tail=b"")}.
     cl: send Content-Length (declared, if set, else the body length).
     record: STDOUT record payload size (at most 65535); pad: pad records
     to 8 bytes.  The records go out in `chunk`-byte writes.  end_delay:
-    sleep between the empty STDOUT and END_REQUEST.  short: send only
-    that many body bytes, then neither the empty STDOUT nor END_REQUEST
-    (the caller closes the connection).
+    sleep between the empty STDOUT and END_REQUEST; end_gate (a
+    threading.Event): wait on it instead, end_delay seconds at most.
+    short: send only that many body bytes, then neither the empty
+    STDOUT nor END_REQUEST (the caller closes the connection).  tail:
+    raw bytes sent after the records of a short reply, before the close
+    (a malformed record header, say).
     conns counts the connections served, requests lists (connection
     number, params) per request, held the paths whose END_REQUEST is
     being held back (end_delay), done the paths whose reply went out in
@@ -186,23 +213,9 @@ class FcgiResponder:
         rt = self.routes.get(path)
         if rt is None:
             rt = {"status": 404, "body": b""}
-        body = rt.get("body", b"")
-        head = [f"Status: {rt.get('status', 200)} X"]
-        for k, v in rt.get("headers", {}).items():
-            head.append(f"{k}: {v}")
-        if rt.get("cl", True):
-            n = rt.get("declared")
-            head.append(f"Content-Length: {len(body) if n is None else n}")
         short = rt.get("short")
-        if short is not None:
-            body = body[:short]
-        data = ("\r\n".join(head) + "\r\n\r\n").encode("latin-1") + body
-        size = rt.get("record", 8192)
         pad = rt.get("pad", True)
-        out = b"".join(record(STDOUT, req_id, data[i:i + size], pad)
-                       for i in range(0, len(data), size))
-        if short is None:
-            out += record(STDOUT, req_id, pad=pad)
+        out = encode_stdout(rt, req_id)
         step = rt.get("chunk", 65536)
         for i in range(0, len(out), step):
             c.sendall(out[i:i + step])
@@ -211,7 +224,11 @@ class FcgiResponder:
             return
         if rt.get("end_delay"):
             self.held.append(path)
-            time.sleep(rt["end_delay"])
+            gate = rt.get("end_gate")
+            if gate is not None:
+                gate.wait(rt["end_delay"])
+            else:
+                time.sleep(rt["end_delay"])
         c.sendall(record(END_REQUEST, req_id, struct.pack(">IB3x", 0, 0),
                          pad))
         self.done.append(path)

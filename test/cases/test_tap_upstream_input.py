@@ -64,7 +64,8 @@ import time
 import pytest
 
 import stacklib
-from fcgi_backend import FcgiResponder
+from fcgi_backend import STDOUT as FCGI_STDOUT, FcgiResponder, encode_stdout
+from fcgi_backend import record as fcgi_record
 from resp_path_util import RawBackend
 from scgi_backend import CgiResponder
 from resp_tap_util import (READ_SLACK, Backend, body_of, brief, check_tap,
@@ -317,6 +318,49 @@ def _head_rest(port, path):
         return st, hd, rd.rest()
     finally:
         c.close()
+
+
+def _cut_reply(port, path):
+    """(status, headers, body, ended) of a chunked response nginx may cut
+    by closing the connection: the body of its whole chunks, ended once
+    the last chunk came.  (None, {}, b"", False) when nginx closed
+    without a byte"""
+    c = _connect(port)
+    raw = b""
+    try:
+        _send(c, path)
+        while True:
+            d = c.recv(1 << 18)
+            if not d:
+                break
+            raw += d
+    finally:
+        c.close()
+    if not raw:
+        return None, {}, b"", False
+    rd = _Reader(_Drained())
+    rd.buf = raw
+    st, hd = rd.head()
+    assert hd.get("transfer-encoding") == "chunked", hd
+    out = b""
+    while b"\r\n" in rd.buf:
+        ln, _, rest = rd.buf.partition(b"\r\n")
+        n = int(ln.split(b";")[0], 16)
+        if n == 0:
+            return st, hd, out, True
+        if len(rest) < n + 2:
+            break
+        out += rest[:n]
+        rd.buf = rest[n + 2:]
+    return st, hd, out, False
+
+
+class _Drained:
+    """a socket with nothing more to read"""
+
+    @staticmethod
+    def recv(_n):
+        return b""
 
 
 def _stalled_get(port, path, wait, tls=False):
@@ -1457,22 +1501,25 @@ def test_agent_stalled_queue_cut(itap):
     rest of the body passes the pipe as without xngin.  The client gets
     the whole body while the agent is still stalled, the response is
     stored, no stream is left open, and the counters add up"""
+    stall = 6.0
     rules = {"default": {"action": "allow"}, "rcvbuf": 1024,
              "res_rules": [{"match": {"uri_contains": "/u/stall"},
-                            "behavior": {"stall_ms": 4000}}]}
+                            "behavior": {"stall_ms": int(stall * 1000)}}]}
     body = body_of(BIG)
     be, s = itap({"/u/stall": _reply(b"<html>stall", headers=NOCC),
                   "/t/q": _reply(body), "/o/q": _reply(body)},
                  rules=rules, group_more="send_queue 256k;")
+    # the agent starts its stall once it has this response's LAST, after
+    # t0: it reads nothing before t0 + stall
+    t0 = time.time()
     assert _get(s.listen_port, "/u/stall")[0] == 200
     _ended(s, "/u/stall")          # the agent stops reading now
 
-    t0 = time.time()
     st, hd, got, tail = _get(s.listen_port, "/t/q?k=q")
     took = time.time() - t0
     assert st == 200 and hd.get("x-cache") == "MISS", (st, hd)
     assert got == body and tail == b""
-    assert took < 3, took
+    assert took < stall, took      # the agent was still stalled
     assert _observed(s, "q", body) == "HIT"
 
     rs = _ended(s, "/t/q", timeout=15)
@@ -1488,20 +1535,24 @@ def test_agent_stalled_queue_cut(itap):
 
 
 def test_slow_agent_does_not_pace_client(itap):
-    """an agent that reads at 1 MB/s: the tap queues the cap at upstream
+    """an agent that reads at 250 KB/s: the tap queues the cap at upstream
     pace and the agent gets it in full (LAST|TRUNCATED at the cap) long
     after the client has the whole 3 MiB body"""
-    rules = {"default": {"action": "allow"}, "read_bps": 1_000_000}
+    bps = 250_000
+    rules = {"default": {"action": "allow"}, "read_bps": bps}
     body = body_of(BIG)
     be, s = itap({"/t/w": _reply(body)}, rules=rules)
     t0 = time.time()
     st, hd, got, tail = _get(s.listen_port, "/t/w?k=w")
     t_client = time.time() - t0
     assert st == 200 and got == body and tail == b"", (st, hd)
-    rs = _ended(s, "/t/w", timeout=15)
+    rs = _ended(s, "/t/w", timeout=30)
     t_agent = time.time() - t0
     _check_tap(rs, body)
-    assert t_client < 1.5 and t_agent > t_client, (t_client, t_agent)
+    # the agent cannot have the cap before CAP / bps (4.2 s): a client
+    # paced by it would take that long too
+    floor = CAP / bps
+    assert t_client < floor - 1 and t_agent >= floor, (t_client, t_agent)
     assert _conn_streams(s) == 0
     no_alerts(s)
 
@@ -2109,43 +2160,54 @@ def test_pipe_module_spill_full_cap(ptap, tmp_path, mod, cl):
 def test_fastcgi_keep_conn_ends_at_end_request(ptap, tmp_path, cl, rec):
     """fastcgi_keep_conn on, through an upstream keepalive block: the
     responder sends the body and the empty STDOUT, holds END_REQUEST
-    back for two seconds and keeps the connection open after it.  On a
-    kept connection the response ends at END_REQUEST, not at the empty
-    STDOUT or a close: the tap is still open while END_REQUEST is held
-    back, then ends LAST with the body and nothing of the records after
-    it.  The next request on the same connection is tapped the same
-    way, and the connection is reused as through xngin_response off.
+    back until the test has looked at the tap and keeps the connection
+    open after it.  On a kept connection the response ends at
+    END_REQUEST, not at the empty STDOUT or a close: the tap is still
+    open while END_REQUEST is held back, then ends LAST with the body
+    and nothing of the records after it.  The next request on the same
+    connection is tapped the same way, and the connection is reused as
+    through xngin_response off.
     rec: STDOUT record size and padding; nginx's fastcgi filter keeps
     p->length at the bytes it still wants across record, padding and
     read boundaries, never 0 before END_REQUEST"""
     dbg, main = _dbg_opt(tmp_path)
     body = body_of(SMALL)
-    rt = _reply(body, headers=NOCC, cl=cl, end_delay=2.0, record=rec[0],
-                pad=rec[1], chunk=3000)
+    # END_REQUEST waits on the gate (30 s at most); set, it goes out at
+    # once, as for the reference fetch and the second request
+    gate = threading.Event()
+    gate.set()
+    rt = _reply(body, headers=NOCC, cl=cl, end_delay=30, end_gate=gate,
+                record=rec[0], pad=rec[1], chunk=3000)
     h, s = ptap("fastcgi", _routes("k", rt, "/u/", "/uf/"), main_more=main,
                 keep=True)
     want = _get(s.listen_port, "/uf/k")
     assert want[0] == 200 and want[2] == body and want[3] == b"", want[:2]
 
-    join = _bg(_get, s.listen_port, "/u/k?n=1")
-    end = time.time() + 5
-    while len(h.held) < 2 and time.time() < end:
-        time.sleep(0.05)
-    assert len(h.held) == 2, h.held
-    # every full frame of the body reaches the agent; the tap's last
-    # partial frame goes out only at its end.  Then give nginx time to
-    # read the empty STDOUT (an absence check: nothing later to wait
-    # on while END_REQUEST is held) and look at a fresh snapshot
-    wait_notify(s, "/u/k")
-    full = len(body) - len(body) % FRAME_PAYLOAD
-    wait_stats(s.agents[0], lambda x: any(
-        "/u/k" in (r.get("uri") or "") and r["len"] >= full
-        for r in x["res_streams"]))
-    time.sleep(0.5)
-    rs = [r for r in s.agents[0].fresh_stats()["res_streams"]
-          if "/u/k" in (r.get("uri") or "")]
-    assert len(rs) == 1 and rs[0]["len"] >= full, brief(rs)
-    assert not rs[0]["last"] and not rs[0]["aborted"], brief(rs)
+    gate.clear()
+    try:
+        join = _bg(_get, s.listen_port, "/u/k?n=1")
+        end = time.time() + 5
+        while len(h.held) < 2 and time.time() < end:
+            time.sleep(0.05)
+        assert len(h.held) == 2, h.held
+        # every full frame of the body reaches the agent; the tap's last
+        # partial frame goes out only at its end.  Then give nginx time
+        # to read the empty STDOUT (an absence check: nothing later to
+        # wait on while END_REQUEST is held) and look at a fresh
+        # snapshot
+        wait_notify(s, "/u/k")
+        full = len(body) - len(body) % FRAME_PAYLOAD
+        wait_stats(s.agents[0], lambda x: any(
+            "/u/k" in (r.get("uri") or "") and r["len"] >= full
+            for r in x["res_streams"]))
+        time.sleep(0.5)
+        rs = [r for r in s.agents[0].fresh_stats()["res_streams"]
+              if "/u/k" in (r.get("uri") or "")]
+        assert h.done == ["/uf/k"], h.done      # END_REQUEST still held
+        assert len(rs) == 1 and rs[0]["len"] >= full, brief(rs)
+        assert not rs[0]["last"] and not rs[0]["aborted"], brief(rs)
+    finally:
+        gate.set()
     _same(join(), want)
     _check_tap(_ended(s, "/u/k"), body)
 
@@ -2187,6 +2249,58 @@ def test_fastcgi_close_short_of_declared_truncated(ptap, tmp_path):
     assert r["len"] == short and r["sha"] == sha(body[:short]), brief(rs)
     g = group_stat(s)
     assert (g["tap_trunc"], g["tap_trunc_file"]) == (1, 1), g
+    _check_hooks(dbg)
+    no_alerts(s)
+
+
+# an empty STDOUT record header with protocol version 2
+FCGI_BAD = bytes([2]) + fcgi_record(FCGI_STDOUT, 1)[1:]
+
+
+@pytest.mark.parametrize("size", [1000, 100000], ids=["preread", "pipe"])
+def test_fastcgi_malformed_record_at_close_aborts(ptap, tmp_path, size):
+    """fastcgi without keep_conn and without a Content-Length: the
+    responder sends a body, then a record header with protocol version
+    2, and closes the connection.  nginx keeps the pipe length at -1,
+    so it passes the last, part-filled buffer to the FastCGI filter
+    only after the close (upstream_eof); the filter rejects the header,
+    and nginx fails the fetch (logs the version, cuts the client's
+    response) without an upstream error.  The tap ends ABORT with a
+    prefix of the body, never a plain LAST.  preread: the whole reply
+    in nginx's header buffer; pipe: most of the body in full buffers
+    the tap copies before it.  The client gets what it gets through
+    xngin_response off"""
+    dbg, main = _dbg_opt(tmp_path)
+    body = body_of(size)
+    rt = _reply(body, headers=NOCC, cl=False, short=size, tail=FCGI_BAD)
+    # the bad header lies inside the last 4k buffer (fastcgi_buffer_size
+    # and fastcgi_buffers of /u/), which never fills: nginx passes it to
+    # the filter only after the close
+    assert len(encode_stdout(rt)) % 4096 >= len(FCGI_BAD)
+    h, s = ptap("fastcgi", _routes("b", rt, "/u/", "/uf/"), main_more=main)
+    # how much of the body nginx wrote before the failed read is up to
+    # the upstream reads' timing, with or without the tap: each answer
+    # is a cut chunked 200, or nothing when nginx wrote no body
+    for path in ("/uf/b", "/u/b"):
+        st, hd, got, done = _cut_reply(s.listen_port, path)
+        assert st in (None, 200) and not done, (path, st, hd)
+        assert st is None or "content-length" not in hd, (path, hd)
+        assert body.startswith(got), (path, len(got))
+        if size < 4096:             # the filter failed on its only buf
+            assert got == b"", (path, len(got))
+    log = s.error_log()
+    if dbg is not None:         # the debug log takes the main error_log
+        log += dbg.read_text(errors="replace")
+    assert "upstream sent unsupported FastCGI protocol version: 2" in log
+
+    rs = _ended(s, "/u/b")
+    assert len(rs) == 1, brief(rs)
+    r = rs[0]
+    assert r["aborted"] and not r["last"], brief(rs)
+    assert r["len"] < size, brief(rs)
+    if size > 2 * FRAME_PAYLOAD:       # full frames reach the agent
+        assert r["len"] > 0 and r["sha"] == sha(body[:r["len"]]), brief(rs)
+    assert group_stat(s)["tap_trunc"] == 0
     _check_hooks(dbg)
     no_alerts(s)
 

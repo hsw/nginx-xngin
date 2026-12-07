@@ -582,12 +582,15 @@ The stream ends with:
   body ended without an upstream error but with fewer bytes than the
   upstream declared (`proxy_method HEAD` for a client's `GET`) ends
   this way too, and so does a `FULL_BODY` tap whose upstream input
-  could not be hooked (no memory), with no BODY bytes: the client's
+  could not be hooked (no memory, or nginx ended the upstream before
+  its input filter init), with no BODY bytes: the client's
   window is never sent under the flag.
 - `ABORT`: the request ended before the copy did (client gone while
   nginx stopped the fetch, upstream error before the body's end, also
   a FastCGI stdout closed short of its Content-Length, which nginx
-  with `fastcgi_keep_conn` may finalize as complete), or the engine
+  with `fastcgi_keep_conn` may finalize as complete, or upstream bytes
+  nginx's input filter rejects, such as a malformed FastCGI record,
+  even one right before the upstream closes), or the engine
   failed to queue a frame.
 - no further frame: the agent sent a VERDICT (it stops the copy), or the
   conn failed (taps are not replayed).

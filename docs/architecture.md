@@ -61,8 +61,9 @@ client ──► nginx worker ──► [access phase] ngx_http_xngin_module
   tap `LAST` once the upstream body ends (`upstream_done`,
   `p->length` 0, or `upstream_eof` without `upstream_error` at
   `p->length` -1, nginx's own test for a complete close-delimited
-  body); the body filter only watches for `last_buf` (an end the
-  wrapper did not see). The hook goes in only while the response
+  body), and `ABORT` when the original filter fails (nginx then aborts
+  the fetch without setting `upstream_error`); the body filter only
+  watches for `last_buf` (an end the wrapper did not see). The hook goes in only while the response
   headers carry the upstream's `Content-Length` and
   `Content-Encoding` (`tap_entity_same`): a filter module above
   xngin's that changes either keeps the copy in the body filter.

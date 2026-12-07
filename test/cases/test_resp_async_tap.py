@@ -616,8 +616,8 @@ def test_tap_body_over_proxy_buffers_temp_file(stack, mode):
     nginx writes it to the file, so the agent has all of it whatever the
     client does and wherever nginx sends it from (sendfile off: read
     back into memory; sendfile on: file bufs); the tap never reads the
-    file.  It ends LAST once the upstream body ended: at the client's
-    last buf, or at xngin_tap_timeout while the client still reads.
+    file.  It ends LAST at the upstream body's end, while the client
+    may still be reading.
     proxy_max_temp_file_size 0: nothing spills, nginx reads the upstream
     at the client's pace and the tap copies it all, unless the client
     holds it past xngin_tap_timeout, which ends it LAST|TRUNCATED.  The

@@ -584,9 +584,14 @@ python3 -m pytest test/cases -q
   the client's window and drops later bufs: `last_buf` is not the
   upstream end. Without sendfile (TLS without kTLS, `sendfile off`) the
   copy filter holds `last_buf` until the client drained the temp file,
-  so the end comes from the pipe: `upstream_done`, or `p->length` 0
+  so the end comes from the pipe: `upstream_done`, `p->length` 0
   after the input filter (the pipe sets `upstream_done` from it after
-  its read loop; fastcgi keeps `p->length` >= 1 until END_REQUEST). On
+  its read loop; fastcgi keeps `p->length` >= 1 until END_REQUEST), or
+  for a close-delimited body `upstream_eof` without `upstream_error` at
+  `p->length` -1 (nginx's own test for a complete fetch; the pipe
+  passes the last part-filled buffer to the input filter after the
+  close, and an input filter's `NGX_ERROR` there aborts the fetch
+  without setting `upstream_error`). On
   a client abort the event pipe of a cacheable or `*_store` fetch keeps
   reading, and upstream finalize skips `send_special(LAST)`.
 

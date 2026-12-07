@@ -2801,7 +2801,7 @@ ngx_http_xngin_tap_input_init(void *data)
  * pipe filter does; the links past the old tail are new, and their
  * memory bytes go to the tap.  A new link not in memory would leave a
  * hole: the tap ends there LAST|TRUNCATED.  Returns the original's
- * result unchanged.
+ * result unchanged; a failed original ends the tap ABORT.
  * The tap ends LAST here once the upstream body ended: the filter set
  * upstream_done (fastcgi's END_REQUEST, data past the declared end),
  * left p->length at 0 (Content-Length reached, the last chunk), which
@@ -2858,6 +2858,14 @@ ngx_http_xngin_tap_input_filter(ngx_event_pipe_t *p, ngx_buf_t *buf)
     rc = h->input_filter(p, buf);
 
     if (rc != NGX_OK) {
+        /* the original rejected the upstream's bytes (a malformed
+           FastCGI record, no memory): the pipe aborts the fetch, which
+           nginx finalizes as an error without setting upstream_error,
+           and the payload of `buf` never reaches the tap.  End it ABORT
+           now: after the upstream's close (upstream_eof, p->length -1)
+           every later end check would take the fetch as complete.
+           tap_abort only queues the frame, as tap_last does here */
+        ngx_http_xngin_tap_abort(tap);
         return rc;
     }
 
