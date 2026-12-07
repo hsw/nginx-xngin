@@ -323,14 +323,15 @@ ngx_http_xngin_build_notify(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
         return NGX_ERROR;
     }
 
-    /* connection info */
-    ngx_xnap_wbuf_kv_ip(wb, "src-ip", r->connection->sockaddr);
-    ngx_xnap_wbuf_kv_uint(wb, "src-port",
-                          ngx_inet_get_port(r->connection->sockaddr));
+    /* connection info: each address with its port, both left out for
+       a non-IP address (a unix-socket listener or client) */
+    sa = r->connection->sockaddr;
+    if (ngx_xnap_wbuf_kv_ip(wb, "src-ip", sa) == NGX_OK) {
+        ngx_xnap_wbuf_kv_uint(wb, "src-port", ngx_inet_get_port(sa));
+    }
 
     sa = r->connection->local_sockaddr;
-    if (sa) {
-        ngx_xnap_wbuf_kv_ip(wb, "dst-ip", sa);
+    if (sa && ngx_xnap_wbuf_kv_ip(wb, "dst-ip", sa) == NGX_OK) {
         ngx_xnap_wbuf_kv_uint(wb, "dst-port", ngx_inet_get_port(sa));
     }
 
