@@ -96,7 +96,7 @@ tmp/
 history_*.md
 *.history
 # local working notes — kept in the working tree only, never committed
-AGENTS.md
+#AGENTS.md
 
 # ---------- fuzzing ----------
 corpus/

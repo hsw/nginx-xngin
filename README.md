@@ -106,8 +106,9 @@ or a FoxIO nginx patch (JA4T).
 - **Observe the engine itself.** `$xngin_agent_rtt_us` split into
   encode/syscall/agent-side microseconds, `$xngin_cache`,
   `$xngin_error`, `$xngin_agent` (failover-visible in the access log),
-  `$xngin_reason`/`$xngin_score`, and a JSON `xngin_status` handler
-  exposing per-worker/group/conn counters.
+  `$xngin_reason`/`$xngin_score`, `$xngin_tap`, and an `xngin_status`
+  handler with instance-wide group counters and agent gauges, as JSON
+  or Prometheus text.
 - **Optional mTLS to agents.** `ssl on` in the agent group — engine
   verifies agent certs and can present its own; FIPS-capable stacks
   on every SDK (OpenSSL FIPS / boringcrypto / aws-lc-rs).
