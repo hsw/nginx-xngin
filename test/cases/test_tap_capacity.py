@@ -3,8 +3,9 @@ open tap costs.
 
 A tap holds a stream slot from the response header to LAST. Each conn's
 stream table is sized from its max_streams (no fixed cap); ENGINE_HELLO
-advertises that max_streams; an idle tap holds only the body bytes it
-has staged, not a whole frame; xngin_tap_timeout ends a slow tap.
+advertises that max_streams; an idle tap holds the pkt class for the
+body bytes it has staged, or with a declared length for the declared
+rest of the frame; xngin_tap_timeout ends a slow tap.
 
 GateRig keeps many responses open at once: an asyncio backend sends the
 head and the first body bytes, then waits for release(); asyncio clients
@@ -55,9 +56,10 @@ class GateRig:
     then waits for release(); any other path gets its whole body.  A
     client counts in `got_first` once it has read `seen` body bytes."""
 
-    def __init__(self, body, first=100, seen=None):
+    def __init__(self, body, first=100, seen=None, chunked=False):
         self.body = body
         self.first = first
+        self.chunked = chunked
         self.seen = first if seen is None else seen
         self.waiting = 0            # responses parked at the gate
         self.got_first = 0          # clients that read `seen` bytes
@@ -80,18 +82,30 @@ class GateRig:
             line = await r.readuntil(b"\r\n")
             await r.readuntil(b"\r\n\r\n")
             gated = b"/hold" in line or b"/early" in line
-            head = (b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n"
-                    b"Content-Length: %d\r\nConnection: close\r\n\r\n"
-                    % len(self.body))
+            if self.chunked:
+                head = (b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n"
+                        b"Transfer-Encoding: chunked\r\n"
+                        b"Connection: close\r\n\r\n")
+
+                def part(b, end):
+                    return (b"%x\r\n%s\r\n" % (len(b), b)
+                            + (b"0\r\n\r\n" if end else b""))
+            else:
+                head = (b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n"
+                        b"Content-Length: %d\r\nConnection: close\r\n\r\n"
+                        % len(self.body))
+
+                def part(b, end):
+                    return b
             if gated:
                 # one write: nginx reads the first bytes with the header
-                w.write(head + self.body[:self.first])
+                w.write(head + part(self.body[:self.first], False))
                 await w.drain()
                 self.waiting += 1
                 await self.gate.wait()
-                w.write(self.body[self.first:])
+                w.write(part(self.body[self.first:], True))
             else:
-                w.write(head + self.body)
+                w.write(head + part(self.body, True))
             await w.drain()
         except (OSError, asyncio.IncompleteReadError):
             pass
@@ -120,7 +134,10 @@ class GateRig:
             async with sem:
                 r, w = await asyncio.open_connection("127.0.0.1", port)
             try:
-                w.write(f"GET {path} HTTP/1.1\r\nHost: x\r\n"
+                # HTTP/1.0 for a chunked upstream body: nginx sends it
+                # to the client unframed, up to the close
+                ver = "1.0" if self.chunked else "1.1"
+                w.write(f"GET {path} HTTP/{ver}\r\nHost: x\r\n"
                         "Connection: close\r\n\r\n".encode())
                 head = await asyncio.wait_for(r.readuntil(b"\r\n\r\n"), 60)
                 head_len.append(len(head))
@@ -382,15 +399,15 @@ def _vm_data_kib(pid):
     raise AssertionError("no VmData")
 
 
-def _idle_cost_kib(stack, sub, response, n):
+def _idle_cost_kib(stack, sub, response, n, chunked):
     """worker VmData growth (KiB) while n buffered responses sit idle
-    after their first 1000 body bytes (a declared 60000-byte body).
-    Buffered proxying passes body bytes on in whole proxy buffers (1k
-    here, the header's included), so the tap has staged about 900 bytes
-    of each, short of a frame; the client has the same bytes
+    after their first 1000 body bytes (a 60000-byte body, declared or
+    chunked).  Buffered proxying passes body bytes on in whole proxy
+    buffers (1k here, the header's included), so the tap has about 900
+    bytes of each, short of a frame; the client has the same bytes
     (postpone_output 0)"""
     body = b"z" * 60000
-    rig = GateRig(body, first=1000, seen=512)
+    rig = GateRig(body, first=1000, seen=512, chunked=chunked)
     try:
         s = stack(sub=sub, agents_rules=[ALLOW], worker_connections=4096,
                   extra_groups={"tap": {"servers": [0],
@@ -420,13 +437,17 @@ def _idle_cost_kib(stack, sub, response, n):
                     reason="reads /proc/<pid>/status")
 @pytest.mark.skipif("ASAN_OPTIONS" in os.environ,
                     reason="ASan redzones and quarantine set the numbers")
-def test_idle_taps_do_not_hold_a_frame_each(stack, fds):
-    """an open tap waiting for more body bytes holds about what it
-    staged (under 1 KiB here), not a whole 16 KiB frame.  Over the same
-    responses untapped a tap costs about 2 KiB with its ctxs; with a
-    16 KiB frame staged up front it cost about 20 KiB"""
+@pytest.mark.parametrize("chunked", [True, False],
+                         ids=["chunked", "declared"])
+def test_idle_taps_do_not_hold_a_frame_each(stack, fds, chunked):
+    """an open tap waiting for more body bytes of a body of unknown
+    length holds the smallest pkt class for what it has (1 or 2 KiB for
+    about 1000 bytes here), not a whole 16 KiB frame: over the same
+    responses untapped a tap costs about 2 KiB with its ctxs.  With a
+    declared length the pkt is the class for the declared rest of the
+    frame (16 KiB here), taken at once: about 17 KiB, a frame more"""
     n = 500
-    off = _idle_cost_kib(stack, "off", "off", n)
-    on = _idle_cost_kib(stack, "on", "async", n)
+    off = _idle_cost_kib(stack, "off", "off", n, chunked)
+    on = _idle_cost_kib(stack, "on", "async", n, chunked)
     per_tap = (on - off) / n
-    assert per_tap < 6, (on, off, per_tap)
+    assert per_tap < (6 if chunked else 24), (on, off, per_tap)

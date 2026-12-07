@@ -2054,7 +2054,7 @@ drop:
 
 
 /* drop a half-filled tap frame (stream ends, aborts or its conn
-   died): the pkt was never queued, so it is plain ngx_alloc memory —
+   died): the pkt was never queued, so it is plain malloc memory —
    free it directly rather than into a possibly dead conn's freelist */
 static void
 ngx_http_xngin_tap_drop(ngx_http_xngin_ctx_t *rctx)
@@ -2170,19 +2170,23 @@ ngx_http_xngin_tap_commit(ngx_http_xngin_ctx_t *rctx, uint32_t flags)
  * across bufs and calls.  A frame goes out when full and more bytes
  * follow, or on the terminal bytes (`last`: LAST; LAST|TRUNCATED at the
  * cap).  The copy also ends LAST|TRUNCATED where a frame would take the
- * send queue past the tap share of it (conn_tap_room).  Its pkt holds
- * the bytes copied so far, not a whole frame, so an open tap waiting
- * for the next body bytes costs what it has (conn_pkt_stage).  `in`
- * sizes a new pkt so small bodies don't take a max_frame pkt.  Both tap
- * sources (the body filter and the upstream input) copy through here;
- * the tap may end inside (state no longer SENT), the caller checks
+ * send queue past the tap share of it (conn_tap_room).  `in` sizes the
+ * pkt (conn_pkt_stage): without a declared length it is the freelist
+ * class for the bytes at hand and moves to a larger class when a call's
+ * bytes do not fit, so an open tap waiting for the next body bytes
+ * holds under twice what it has (plus the pkt headroom; 512 bytes at
+ * least).  With a declared length a frame's pkt is the class for the
+ * declared rest of the frame, taken at once: at most one frame.  Both
+ * tap sources (the body filter and the upstream input) copy through
+ * here; the tap may end inside (state no longer SENT), the caller
+ * checks
  */
 static void
 ngx_http_xngin_tap_copy(ngx_http_xngin_ctx_t *rctx, u_char *pos, size_t n,
     ngx_uint_t last, ngx_http_xngin_tap_in_t *in)
 {
     ngx_http_xngin_conn_t  *conn = rctx->conn;
-    size_t                  chunk_max, room, want, est, k;
+    size_t                  chunk_max, room, want, est, more, need, k;
     uint32_t                fl;
     u_char                 *p;
 
@@ -2237,24 +2241,44 @@ ngx_http_xngin_tap_copy(ngx_http_xngin_ctx_t *rctx, u_char *pos, size_t n,
             rctx->tap_pcap = ngx_min(chunk_max, ngx_min(room, est));
             rctx->tap_fill = 0;
 
-            /* the pkt holds the bytes at hand, not the whole frame:
-               a tap idle between body chunks keeps only those */
-            if (ngx_http_xngin_conn_pkt_stage(conn, &rctx->tap_pkt,
-                                              in->left, rctx->tap_pcap)
+            /* the bytes at hand, or the declared rest of the frame:
+               a tap idle between body chunks keeps about those */
+            more = ngx_max(in->left, want);
+            need = ngx_min(in->declared >= 0 ? rctx->tap_pcap : more,
+                           rctx->tap_pcap);
+
+            if (ngx_http_xngin_conn_pkt_stage(conn, &rctx->tap_pkt, 0,
+                                              need, rctx->tap_pcap)
                 != NGX_OK)
             {
                 goto failed;
             }
 
-        } else if (rctx->tap_fill == rctx->tap_pkt->cap - XNAP_PKT_HEADROOM)
-        {
-            /* more bytes, the frame not full yet: grow the pkt */
-            if (ngx_http_xngin_conn_pkt_stage(conn, &rctx->tap_pkt,
-                                              rctx->tap_fill + in->left,
-                                              rctx->tap_pcap)
-                != NGX_OK)
-            {
-                goto failed;
+            ngx_log_debug3(NGX_LOG_DEBUG_HTTP, rctx->r->connection->log, 0,
+                           "xngin: tap pkt %uz for %uz bytes, %uz moved",
+                           rctx->tap_pkt->cap, need, (size_t) 0);
+
+        } else {
+            more = ngx_max(in->left, want);
+            k = rctx->tap_pkt->cap - XNAP_PKT_HEADROOM;
+
+            if (k < rctx->tap_pcap && rctx->tap_fill + more > k) {
+                /* this call's bytes do not fit, the frame not full
+                   yet: move to the class for them all */
+                need = ngx_min(rctx->tap_fill + more, rctx->tap_pcap);
+
+                if (ngx_http_xngin_conn_pkt_stage(conn, &rctx->tap_pkt,
+                                                  rctx->tap_fill, need,
+                                                  rctx->tap_pcap)
+                    != NGX_OK)
+                {
+                    goto failed;
+                }
+
+                ngx_log_debug3(NGX_LOG_DEBUG_HTTP, rctx->r->connection->log,
+                               0, "xngin: tap pkt %uz for %uz bytes, "
+                               "%uz moved", rctx->tap_pkt->cap, need,
+                               rctx->tap_fill);
             }
         }
 

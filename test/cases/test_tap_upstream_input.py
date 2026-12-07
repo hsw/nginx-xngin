@@ -39,6 +39,7 @@ import functools
 import gzip
 import os
 import random
+import re
 import shutil
 import socket
 import subprocess
@@ -1856,3 +1857,117 @@ def test_h2h3_upstream_spill_full_cap(vtap, tmp_path, mode):
     _same(got, want)
     _check_hooks(dbg)
     _no_alerts(s)
+
+
+# ---- tap staging pkts ---------------------------------------------------
+#
+# The BODY frame a tap fills across calls (here: one call per upstream
+# read) sits in a pkt from the conn's freelist size classes, which
+# double from 512 to 16384 bytes (the 32-byte headroom included).  With
+# a declared length the first pkt of a frame takes the class for the
+# declared remainder of the frame at once; without one it takes the
+# class for the bytes at hand and moves to a larger class when the next
+# bytes do not fit.  The debug log names each pkt: its class, the
+# payload bytes it was taken for and the bytes moved from the old one.
+
+STAGED = re.compile(rb"xngin: tap pkt (\d+) for (\d+) bytes, (\d+) moved")
+PKT_CLASSES = (512, 1024, 2048, 4096, 8192, 16384)
+HEADROOM = 32
+FRAME_PAYLOAD = 16384 - HEADROOM    # the stub's max-frame-size less slack
+# an uncached tap with the default proxy buffers: the body stays in
+# memory, and the pipe hands the tap one upstream read per call
+STAGE_LOCS = (f"location /g/ {{ {TAP} @PP@ }}\n"
+              f"        location /gf/ {{ {OFF} @PP@ }}\n")
+
+
+def _class_of(n):
+    """the smallest pkt class that holds n payload bytes"""
+    return next(c for c in PKT_CLASSES if c >= n + HEADROOM)
+
+
+def _staged(dbg, start):
+    """[(pkt class, bytes it was taken for, bytes moved)] in the debug
+    log past offset start"""
+    with open(dbg, "rb") as f:
+        f.seek(start)
+        return [tuple(map(int, m)) for m in STAGED.findall(f.read())]
+
+
+def _check_staged(pkts):
+    """every pkt is the smallest class for its bytes: an idle tap holds
+    under twice its bytes plus the headroom, or the smallest class"""
+    assert pkts, "no tap pkt in the debug log"
+    for cap, need, moved in pkts:
+        assert 0 < need <= FRAME_PAYLOAD, pkts
+        assert cap == _class_of(need), pkts
+        assert cap == PKT_CLASSES[0] or cap < 2 * (need + HEADROOM), pkts
+        assert moved < need, pkts
+
+
+def _declared_pkts(n):
+    """the pkts of an n-byte body with a declared length: one per frame,
+    the class for the frame's bytes, nothing moved"""
+    out = []
+    while n:
+        k = min(n, FRAME_PAYLOAD)
+        out.append((_class_of(k), k, 0))
+        n -= k
+    return out
+
+
+def _staging_run(itap, tmp_path, body, headers, mode):
+    """body from the backend in paced 4000-byte writes through the tap
+    (/g/) and the twin (/gf/): the client gets the same bytes, the agent
+    the whole body (LAST); the tap's pkts"""
+    dbg, main = _dbg(tmp_path)
+    rt = _reply(body, headers=headers, mode=mode, chunk=4000, pace=0.02)
+    be, s = itap(_routes("b", rt, "/g/", "/gf/"), main_more=main,
+                 locs_more=STAGE_LOCS)
+    want = _get(s.listen_port, "/gf/b")
+    r0 = dbg.stat().st_size
+    got = _get(s.listen_port, "/g/b")
+    assert got[0] == 200 and got[2] == body and got[3] == b""
+    _same(got, want)
+    _check_tap(_ended(s, "/g/b"), body)
+    _no_alerts(s)
+    return _staged(dbg, r0)
+
+
+@pytest.mark.parametrize("size", [300, 40000])
+def test_staging_declared_length_takes_frame_class(itap, tmp_path, size):
+    """a Content-Length body over several upstream reads: each frame's
+    pkt is the class for the declared remainder of the frame, taken at
+    once on the frame's first bytes; nothing is moved"""
+    body = body_of(size)
+    pkts = _staging_run(itap, tmp_path, body, NOCC, "cl")
+    _check_staged(pkts)
+    assert pkts == _declared_pkts(size), pkts
+
+
+@pytest.mark.parametrize("size", [300, 16000, 40000])
+def test_staging_chunked_grows_by_class(itap, tmp_path, size):
+    """a chunked body over several upstream reads: a pkt holds the bytes
+    at hand in the smallest class for them and moves to a larger class
+    when the next read does not fit; the agent gets the same bytes"""
+    body = body_of(size)
+    pkts = _staging_run(itap, tmp_path, body, NOCC, "chunked")
+    _check_staged(pkts)
+    if size > 4000:
+        assert any(moved for _, _, moved in pkts), pkts
+    else:
+        assert pkts == [(512, size, 0)], pkts
+
+
+@pytest.mark.parametrize("mode", ["cl", "chunked"])
+def test_staging_gzip_upstream_body(itap, tmp_path, mode):
+    """an upstream gzip body (Content-Encoding: gzip, about 16 KiB
+    compressed): the tap carries the compressed bytes as the upstream
+    sent them, staged like any other body"""
+    body = gzip.compress(random.Random(7).randbytes(16000), mtime=0)
+    headers = dict(NOCC, **{"Content-Encoding": "gzip"})
+    pkts = _staging_run(itap, tmp_path, body, headers, mode)
+    _check_staged(pkts)
+    if mode == "cl":
+        assert pkts == _declared_pkts(len(body)), pkts
+    else:
+        assert any(moved for _, _, moved in pkts), pkts

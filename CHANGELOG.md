@@ -555,7 +555,10 @@
   the array is sized once
 - An async response tap waiting for more body bytes held a whole frame
   (up to 16 KiB, not charged to `send_queue`) from its first bytes on;
-  it now holds about the bytes it has staged
+  for a body of unknown length it now holds the smallest buffer that
+  fits the bytes it has staged (under twice those), taken from the
+  agent conn's buffer cache; for a declared length it holds the rest
+  of the current frame, which saves the copies of growing it
 - ENGINE_HELLO advertised `max-streams` 256 whatever `max_streams` was;
   it now sends the conn's configured value. After a reconnect a conn
   kept the previous agent's lower `max-streams`; it now negotiates

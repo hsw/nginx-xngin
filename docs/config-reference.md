@@ -284,8 +284,13 @@ for the agent.
   `max_streams` taps open per server (half of that on a group that also
   serves request inspection or hold), with `max_streams` the smaller of
   the group's and the agent's. Defaults: 2 × 4096. An open tap's
-  staging buffer grows with the body bytes it has not sent yet (up to one
-  frame); it is not a whole frame up front.
+  staging buffer holds the body bytes it has not sent yet, up to one
+  frame: with no declared length it is the smallest of the conn's
+  buffer sizes (512 bytes to 16 KiB, doubling) that fits them and 32
+  bytes of frame header, under twice that (512 bytes at least); with a
+  `Content-Length` it is sized for the rest of the current frame as
+  soon as the frame's first bytes arrive, so a tap waiting on a slow
+  upstream can hold one frame.
 - `xngin_status` per group: `tap_sent` (taps opened), `tap_trunc`
   (ended `LAST|TRUNCATED`), `tap_dropped` (skipped).
 

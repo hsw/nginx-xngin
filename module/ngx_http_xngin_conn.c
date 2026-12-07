@@ -473,15 +473,64 @@ ngx_http_xngin_conn_connect(ngx_http_xngin_conn_t *c)
 
 /* ---------- send ---------- */
 
-/* freelist size classes: allocations normalize up to the class cap so
-   a returned pkt actually fits a future request; pkts above the last
-   class are exact allocs and never cached */
+/* freelist size classes (data[], the headroom included): they double,
+   so tap staging (conn_pkt_stage) takes a pkt under twice its bytes.
+   Other pkts, whose sizes vary per request, normalize up to the coarse
+   classes 512, 4 KiB and 16 KiB (ngx_xnap_pkt_coarse) so a returned pkt
+   fits a future request; the send queue charges a pkt its class.  Pkts
+   above the last class are exact allocs and never cached */
 static const size_t     ngx_xnap_pkt_class_cap[XNAP_PKT_NCLASS] = {
-    512, 4096, 16384
+    512, 1024, 2048, 4096, 8192, 16384
 };
 static const ngx_uint_t ngx_xnap_pkt_class_max[XNAP_PKT_NCLASS] = {
-    32, 16, 8
+    32, 16, 16, 16, 8, 8
 };
+static const ngx_uint_t ngx_xnap_pkt_coarse[XNAP_PKT_NCLASS] = {
+    0, 3, 3, 3, 5, 5
+};
+
+
+/* the smallest class whose pkt holds `cap` bytes of data[];
+   XNAP_PKT_NCLASS above the last class */
+static ngx_inline ngx_uint_t
+ngx_http_xngin_pkt_class(size_t cap)
+{
+    ngx_uint_t  i;
+
+    for (i = 0; i < XNAP_PKT_NCLASS; i++) {
+        if (cap <= ngx_xnap_pkt_class_cap[i]) {
+            break;
+        }
+    }
+
+    return i;
+}
+
+
+/* a pkt of class i: off its freelist, else a fresh one */
+static ngx_xnap_pkt_t *
+ngx_http_xngin_pkt_class_get(ngx_http_xngin_conn_t *c, ngx_uint_t i)
+{
+    ngx_xnap_pkt_t  *pkt;
+
+    pkt = c->free_pkts[i];
+
+    if (pkt) {
+        c->free_pkts[i] = pkt->next;
+        c->nfree_pkts[i]--;
+
+    } else {
+        pkt = ngx_alloc(sizeof(ngx_xnap_pkt_t) + ngx_xnap_pkt_class_cap[i],
+                        ngx_cycle->log);
+        if (pkt == NULL) {
+            return NULL;
+        }
+        pkt->cap = ngx_xnap_pkt_class_cap[i];
+    }
+
+    pkt->owner = NULL;
+    return pkt;
+}
 
 
 static ngx_xnap_pkt_t *
@@ -490,11 +539,7 @@ ngx_http_xngin_pkt_get(ngx_http_xngin_conn_t *c, size_t cap)
     ngx_xnap_pkt_t  *pkt;
     ngx_uint_t       i, j;
 
-    for (i = 0; i < XNAP_PKT_NCLASS; i++) {
-        if (cap <= ngx_xnap_pkt_class_cap[i]) {
-            break;
-        }
-    }
+    i = ngx_http_xngin_pkt_class(cap);
 
     if (i == XNAP_PKT_NCLASS) {
         pkt = ngx_alloc(sizeof(ngx_xnap_pkt_t) + cap, ngx_cycle->log);
@@ -505,24 +550,16 @@ ngx_http_xngin_pkt_get(ngx_http_xngin_conn_t *c, size_t cap)
         return pkt;
     }
 
+    i = ngx_xnap_pkt_coarse[i];
+
     /* own class first, then any larger class */
     for (j = i; j < XNAP_PKT_NCLASS; j++) {
-        pkt = c->free_pkts[j];
-        if (pkt) {
-            c->free_pkts[j] = pkt->next;
-            c->nfree_pkts[j]--;
-            pkt->owner = NULL;
-            return pkt;
+        if (c->free_pkts[j]) {
+            return ngx_http_xngin_pkt_class_get(c, j);
         }
     }
 
-    pkt = ngx_alloc(sizeof(ngx_xnap_pkt_t) + ngx_xnap_pkt_class_cap[i],
-                    ngx_cycle->log);
-    if (pkt) {
-        pkt->cap = ngx_xnap_pkt_class_cap[i];
-        pkt->owner = NULL;
-    }
-    return pkt;
+    return ngx_http_xngin_pkt_class_get(c, i);
 }
 
 
@@ -546,13 +583,10 @@ ngx_http_xngin_pkt_put(ngx_http_xngin_conn_t *c, ngx_xnap_pkt_t *pkt)
         return;
     }
 
-    for (i = 0; i < XNAP_PKT_NCLASS; i++) {
-        if (pkt->cap == ngx_xnap_pkt_class_cap[i]) {
-            break;
-        }
-    }
+    i = ngx_http_xngin_pkt_class(pkt->cap);
 
     if (i == XNAP_PKT_NCLASS
+        || pkt->cap != ngx_xnap_pkt_class_cap[i]
         || c->nfree_pkts[i] >= ngx_xnap_pkt_class_max[i])
     {
         ngx_free(pkt);
@@ -1099,20 +1133,22 @@ ngx_http_xngin_conn_pkt_reserve(ngx_http_xngin_conn_t *c, size_t cap,
 
 
 /*
- * Tap staging: the BODY frame a tap fills across body-filter calls
- * holds the bytes it has, not the frame it will be.  `need` payload
- * bytes, at most `full` (the frame's payload).  A whole frame at hand
- * comes from the freelist like any pkt; fewer bytes get an exact
- * allocation, grown (at least doubled, up to `full`) as more come.
- * *pkt NULL: a new pkt; else its payload moves to the grown one.  On
- * failure *pkt is unchanged and still the caller's.  A staging pkt is
- * plain malloc memory: pkt_put and tap_drop free it like any other.
+ * Tap staging: the BODY frame a tap fills across calls holds the bytes
+ * it has, not the frame it will be.  The pkt is the smallest freelist
+ * class for `need` payload bytes (at most `full`, the frame's payload)
+ * and the headroom, so it is under 2 x (bytes + XNAP_PKT_HEADROOM), or
+ * the 512-byte class.  *pkt NULL: a new pkt; else the first `fill`
+ * payload bytes move to the new one and the old pkt goes back to its
+ * freelist.  Past the last class (a max-frame-size over 16 KiB) the pkt
+ * is an exact allocation grown by realloc, at least doubled.  On
+ * failure *pkt is unchanged and still the caller's
  */
 ngx_int_t
 ngx_http_xngin_conn_pkt_stage(ngx_http_xngin_conn_t *c, ngx_xnap_pkt_t **pkt,
-    size_t need, size_t full)
+    size_t fill, size_t need, size_t full)
 {
     size_t           cap;
+    ngx_uint_t       i;
     ngx_xnap_pkt_t  *old = *pkt, *np;
 
     if (c->down || c->pc.connection == NULL) {
@@ -1120,24 +1156,30 @@ ngx_http_xngin_conn_pkt_stage(ngx_http_xngin_conn_t *c, ngx_xnap_pkt_t **pkt,
     }
 
     need = ngx_min(need, full);
+    cap = XNAP_PKT_HEADROOM + need;
 
-    if (old == NULL && need == full) {
-        np = ngx_http_xngin_pkt_get(c, XNAP_PKT_HEADROOM + full);
+    i = ngx_http_xngin_pkt_class(cap);
+
+    if (i < XNAP_PKT_NCLASS) {
+        np = ngx_http_xngin_pkt_class_get(c, i);
         if (np == NULL) {
             return NGX_ERROR;
+        }
+
+        if (old) {
+            ngx_memcpy(np->data + XNAP_PKT_HEADROOM,
+                       old->data + XNAP_PKT_HEADROOM, fill);
+            ngx_http_xngin_pkt_put(c, old);
         }
 
         *pkt = np;
         return NGX_OK;
     }
 
-    cap = XNAP_PKT_HEADROOM + need;
-
     if (old) {
         cap = ngx_max(cap, 2 * old->cap);
     }
 
-    cap = ngx_max(cap, XNAP_STAGE_MIN);
     cap = ngx_min(cap, XNAP_PKT_HEADROOM + full);
 
     np = realloc(old, sizeof(ngx_xnap_pkt_t) + cap);

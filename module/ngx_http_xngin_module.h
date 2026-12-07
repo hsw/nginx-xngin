@@ -134,8 +134,7 @@ typedef ngx_http_core_loc_conf_t  ngx_http_xngin_loc_t;
    value at 512 streams and 16 KiB frames): it bounds what a stalled
    agent costs, it is no reservation per stream */
 #define XNAP_SEND_QUEUE_DEFAULT_MAX  ((size_t) 32 * 1024 * 1024)
-#define XNAP_PKT_NCLASS         3   /* freelist size classes */
-#define XNAP_STAGE_MIN          512 /* smallest tap staging pkt (data[]) */
+#define XNAP_PKT_NCLASS         6   /* freelist size classes */
 #define XNAP_RBUF_SIZE          65536
 #define XNAP_MAX_WEIGHT         256  /* server weight= upper bound */
 #define XNAP_MAX_TIMEOUT        600000 /* xngin_timeout and step timeout=
@@ -624,15 +623,16 @@ struct ngx_http_xngin_ctx_s {
     ngx_http_xngin_tap_hook_t *tap_hook;     /* the upstream-input hook
                                                 feeding this tap, until
                                                 the tap ends */
-    ngx_xnap_pkt_t           *tap_pkt;       /* malloc'd, not queued:
-                                                the pending NOTIFY until
-                                                tap_open, then the BODY
-                                                frame being filled across
-                                                body-filter calls */
+    ngx_xnap_pkt_t           *tap_pkt;       /* not queued: the pending
+                                                NOTIFY until tap_open,
+                                                then the BODY frame being
+                                                filled across calls */
     size_t                    tap_fill;      /* ... payload bytes in it */
     size_t                    tap_pcap;      /* ... the frame's payload
-                                                once full: the pkt holds
-                                                only the bytes at hand
+                                                once full: the pkt is the
+                                                class for the bytes at
+                                                hand or the declared
+                                                rest of the frame
                                                 (conn_pkt_stage) */
     ngx_http_xngin_ctx_t     *parent;        /* req ctx, when is_resp */
     ngx_http_xngin_ctx_t     *resp_ctx;      /* resp ctx, when !is_resp */
@@ -822,7 +822,7 @@ ngx_int_t   ngx_http_xngin_conn_pkt_commit(ngx_http_xngin_conn_t *c,
                 ngx_xnap_pkt_t *pkt, u_char type, uint32_t flags,
                 uint64_t sid, uint64_t fid, size_t payload_len);
 ngx_int_t   ngx_http_xngin_conn_pkt_stage(ngx_http_xngin_conn_t *c,
-                ngx_xnap_pkt_t **pkt, size_t need, size_t full);
+                ngx_xnap_pkt_t **pkt, size_t fill, size_t need, size_t full);
 
 void        ngx_http_xngin_conn_flush_conn(ngx_http_xngin_conn_t *c);
 void        ngx_http_xngin_conn_post(ngx_http_xngin_conn_t *c);
