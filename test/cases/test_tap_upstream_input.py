@@ -22,8 +22,9 @@ client does, and the module reads no file.
   415): the original stream ends LAST with the filter's input once the
   fetch completes
 - the other pipe-based upstream modules (fastcgi, keep_conn included,
-  scgi, uwsgi) and an HTTP/2 upstream (proxy_http_version 2) are tapped
-  at the upstream input the same way
+  scgi, uwsgi), an HTTP/2 upstream (proxy_http_version 2) and, in
+  Angie, an HTTP/3 one (proxy_http_version 3) are tapped at the
+  upstream input the same way
 - guards: the client gets the same bytes as through `xngin_response off`,
   and a tapped response reads no more file bytes than an untapped one
 
@@ -81,8 +82,22 @@ CMP_HEADERS = ("content-type", "content-length", "content-range",
                "x-cache", "etag", "last-modified")
 
 
+# the itap locations that need the http cache
+CACHED_LOCS = ("/t/", "/to/", "/f/", "/o/", "/i/", "/if/")
+
+
 def _has_image_filter():
     return nginx_built_with("--with-http_image_filter_module")
+
+
+def _self_signed(d):
+    """(cert, key) paths of a self-signed localhost cert in d"""
+    crt, key = d / "up.pem", d / "up.key"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048",
+                    "-nodes", "-keyout", str(key), "-out", str(crt),
+                    "-days", "1", "-subj", "/CN=localhost"],
+                   check=True, capture_output=True)
+    return crt, key
 
 
 @pytest.fixture
@@ -104,11 +119,19 @@ def itap(stack, tmp_path):
     made = []
 
     def make(routes, srv_more="", main_more="", locs_more="", rules=None,
-             group_more="", h2=False):
+             group_more="", h2=False, h3=False):
         """locs_more: more locations, "@PP@" in it stands for the
         proxy_pass to the backend.  h2: a server without xngin that
         proxies to the backend speaks HTTP/2 (h2c), and "@H2@" in
-        locs_more stands for an HTTP/2 proxy_pass to it"""
+        locs_more stands for an HTTP/2 proxy_pass to it.  h3: the same
+        over HTTP/3 (QUIC, self-signed cert), "@H3@" for the proxy_pass.
+        Without the http cache (--without-http-cache) the cached
+        locations are left out and a test that uses one skips"""
+        if not stacklib.HAVE_CACHE and (
+                any(k.startswith(CACHED_LOCS + ("/h/", "/q/"))
+                    for k in routes)
+                or "_cache" in locs_more):
+            pytest.skip("nginx built without the http cache")
         be = Backend(routes)
         made.append(be)
         pp = f"proxy_pass http://127.0.0.1:{be.port};"
@@ -119,27 +142,40 @@ def itap(stack, tmp_path):
             locs_more = locs_more.replace(
                 "@H2@", "proxy_http_version 2; "
                 f"proxy_pass http://127.0.0.1:{h2port};")
-        locs = (f"location /t/ {{ {TAP}{CACHE} {pp} }}\n"
-                f"        location /to/ {{ {TAP}{CACHE} sendfile off; "
-                f"{pp} }}\n"
-                f"        location /f/ {{ {OFF}{CACHE} {pp} }}\n"
-                f"        location /o/ {{ {CACHE} {pp} }}\n"
-                f"        location /u/ {{ {TAP}{SPILL} {pp} }}\n"
-                f"        location /uf/ {{ {OFF}{SPILL} {pp} }}\n"
-                f"        location /r/ {{ {TAP} proxy_force_ranges on; "
-                f"{pp} }}\n"
-                f"        location /rf/ {{ {OFF} proxy_force_ranges on; "
-                f"{pp} }}\n"
-                "        location = /status { xngin_status; }\n")
+        if h3:
+            h3port = stacklib.free_port()
+            crt, key = _self_signed(tmp_path)
+            main_more += (f"server {{ listen 127.0.0.1:{h3port} quic; "
+                          f"ssl_certificate {crt}; "
+                          f"ssl_certificate_key {key}; "
+                          f"location / {{ {pp} }} }}\n")
+            locs_more = locs_more.replace(
+                "@H3@", "proxy_http_version 3; "
+                f"proxy_pass https://127.0.0.1:{h3port};")
+        locs = ""
+        if stacklib.HAVE_CACHE:
+            locs = (f"location /t/ {{ {TAP}{CACHE} {pp} }}\n"
+                    f"        location /to/ {{ {TAP}{CACHE} sendfile off; "
+                    f"{pp} }}\n"
+                    f"        location /f/ {{ {OFF}{CACHE} {pp} }}\n"
+                    f"        location /o/ {{ {CACHE} {pp} }}\n        ")
+        locs += (f"location /u/ {{ {TAP}{SPILL} {pp} }}\n"
+                 f"        location /uf/ {{ {OFF}{SPILL} {pp} }}\n"
+                 f"        location /r/ {{ {TAP} proxy_force_ranges on; "
+                 f"{pp} }}\n"
+                 f"        location /rf/ {{ {OFF} proxy_force_ranges on; "
+                 f"{pp} }}\n"
+                 "        location = /status { xngin_status; }\n")
         locs += locs_more.replace("@PP@", pp)
-        if _has_image_filter():
+        if _has_image_filter() and stacklib.HAVE_CACHE:
             locs += (f"        location /i/ {{ {TAP}{CACHE}{IMG} {pp} }}\n"
                      f"        location /if/ {{ {OFF}{CACHE}{IMG} "
                      f"{pp} }}\n")
         slow = stacklib.free_port()
         main = (f"proxy_cache_path {tmp_path}/cache levels=1 "
                 "keys_zone=ic:4m max_size=1g use_temp_path=off;\n"
-                f"    proxy_temp_path {tmp_path}/ptemp;\n    {main_more}")
+                if stacklib.HAVE_CACHE else "")
+        main += f"    proxy_temp_path {tmp_path}/ptemp;\n    {main_more}"
         s = stack(agents_rules=[rules or {"default": {"action": "allow"}}],
                   srv_extra=(f"sendfile on; listen {slow} sndbuf=32k; "
                              + srv_more),
@@ -562,26 +598,37 @@ def test_client_identical_to_untapped(itap, scen):
     _no_alerts(s)
 
 
+@pytest.mark.parametrize("aio", ["off", "threads_write", "on"])
 @pytest.mark.parametrize("phase", ["miss", "spill"])
-def test_tap_reads_no_file(itap, tmp_path, phase):
+def test_tap_reads_no_file(itap, tmp_path, phase, aio):
     """a tapped response reads no more file bytes than the same request
-    through the twin with xngin_response off.  miss: a cacheable 3 MiB
-    MISS, /proc rchar less the bytes sent (sendfile adds to rchar).
-    spill: an uncached body for a stalled client, the reads into memory
-    in the debug log (rchar would count the sendfile bytes, and so how
-    much spilled)"""
-    if phase == "spill" and not nginx_built_with("--with-debug"):
+    through the twin with xngin_response off, and the agent has the
+    body up to the cap.  miss: a cacheable 3 MiB MISS, /proc rchar less
+    the bytes sent (sendfile adds to rchar).  spill: an uncached body
+    for a stalled client, the reads into memory in the debug log (rchar
+    would count the sendfile bytes, and so how much spilled); the debug
+    log for aio on too, whose native AIO reads rchar does not see.
+    threads_write: aio threads with aio_write on (the cache and temp
+    files are written in threads too)"""
+    if aio == "threads_write" and not nginx_built_with("--with-threads"):
+        pytest.skip("nginx built without threads")
+    if aio == "on" and not nginx_built_with("--with-file-aio"):
+        pytest.skip("nginx built without file AIO")
+    debug = phase == "spill" or aio == "on"
+    if debug and not nginx_built_with("--with-debug"):
         pytest.skip("nginx built without debug log")
     body = body_of(BIG)
     dbg = tmp_path / "debug.log"
     sent = tmp_path / "sent.log"
     main = "log_format xsent '$arg_m $body_bytes_sent';\n"
-    if phase == "spill":
+    if debug:
         main += f"error_log {dbg} debug;\n"
+    srv = ("aio threads; aio_write on; " if aio == "threads_write"
+           else f"aio {aio}; ")
     tapped, twin = ("/t/", "/f/") if phase == "miss" else ("/u/", "/uf/")
     rt = _reply(body) if phase == "miss" else _reply(body, headers=NOCC)
     be, s = itap(_routes("n", rt, tapped, twin),
-                 srv_more=f"access_log {sent} xsent; ", main_more=main)
+                 srv_more=f"{srv}access_log {sent} xsent; ", main_more=main)
 
     def sent_bytes(tag):
         end = time.time() + 5
@@ -603,14 +650,21 @@ def test_tap_reads_no_file(itap, tmp_path, phase):
                                             lambda: time.sleep(0.5))
             assert st == 200 and got == body
             return debug_reads(dbg, r0)
-        r0 = worker_rchar(s)
+        if debug:
+            r0 = dbg.stat().st_size
+        else:
+            r0 = worker_rchar(s)
         st, hd, got, _ = _get(s.listen_port, path)
         assert st == 200 and hd.get("x-cache") == "MISS" and got == body
+        if debug:
+            sent_bytes(tag)
+            return debug_reads(dbg, r0)
         return worker_rchar(s) - r0 - sent_bytes(tag)
 
     base = reads(twin, "base")
     tap = reads(tapped, "tapped")
     assert tap - base <= READ_SLACK, (tap, base)
+    _check_tap(_ended(s, f"{tapped}n"), body)
     _no_alerts(s)
 
 
@@ -1496,6 +1550,9 @@ def ptap(stack, tmp_path):
     made = []
 
     def make(mod, routes, main_more="", keep=False):
+        if not stacklib.HAVE_CACHE and any(
+                k.startswith(("/t/", "/f/", "/o/")) for k in routes):
+            pytest.skip("nginx built without the http cache")
         h = (FcgiResponder(routes) if mod == "fastcgi"
              else CgiResponder(routes, mod))
         be = RawBackend({"*": h}, proto="raw")
@@ -1503,7 +1560,8 @@ def ptap(stack, tmp_path):
         addr = be.addr
         main = (f"{mod}_cache_path {tmp_path}/pc levels=1 keys_zone=pc:4m "
                 "max_size=1g use_temp_path=off;\n"
-                f"    {mod}_temp_path {tmp_path}/ptemp;\n    {main_more}")
+                if stacklib.HAVE_CACHE else "")
+        main += f"    {mod}_temp_path {tmp_path}/ptemp;\n    {main_more}"
         pp = f"{mod}_param REQUEST_URI $request_uri; "
         if keep:
             main += f"upstream pk {{ server {addr}; keepalive 4; }}\n"
@@ -1514,12 +1572,14 @@ def ptap(stack, tmp_path):
                  "add_header X-Cache $upstream_cache_status always; ")
         spill = (f"{mod}_buffers 4 4k; {mod}_buffer_size 4k; "
                  f"{mod}_temp_file_write_size 8k; ")
-        locs = (f"location /t/ {{ {TAP}{cache} {pp} }}\n"
-                f"        location /f/ {{ {OFF}{cache} {pp} }}\n"
-                f"        location /o/ {{ {cache} {pp} }}\n"
-                f"        location /u/ {{ {TAP}{spill} {pp} }}\n"
-                f"        location /uf/ {{ {OFF}{spill} {pp} }}\n"
-                "        location = /status { xngin_status; }\n")
+        locs = ""
+        if stacklib.HAVE_CACHE:
+            locs = (f"location /t/ {{ {TAP}{cache} {pp} }}\n"
+                    f"        location /f/ {{ {OFF}{cache} {pp} }}\n"
+                    f"        location /o/ {{ {cache} {pp} }}\n        ")
+        locs += (f"location /u/ {{ {TAP}{spill} {pp} }}\n"
+                 f"        location /uf/ {{ {OFF}{spill} {pp} }}\n"
+                 "        location = /status { xngin_status; }\n")
         slow = stacklib.free_port()
         s = stack(agents_rules=[{"default": {"action": "allow"}}],
                   srv_extra=f"sendfile on; listen {slow} sndbuf=32k; ",
@@ -1675,22 +1735,26 @@ def test_pipe_module_over_declared_length(ptap, tmp_path, mod, loc):
     _no_alerts(s)
 
 
-# ---- HTTP/2 upstream (proxy_http_version 2) -----------------------------
+# ---- HTTP/2 and HTTP/3 upstreams (proxy_http_version 2, 3) -------------
 
 @functools.lru_cache(maxsize=None)
-def _has_proxy_v2():
-    """this nginx takes proxy_http_version 2 (nginx 1.29.4+ with
-    HTTP/2)"""
-    d = tempfile.mkdtemp(prefix="xngin-pv2-")
+def _has_proxy_v(ver):
+    """this nginx takes proxy_http_version `ver`: 2 in nginx 1.29.4+
+    with HTTP/2, 3 in Angie with HTTP/3.  Angie parses "3" without
+    HTTP/3 too, so 3 also needs the http_v3 module (listen quic)"""
+    if ver == 3 and not stacklib.HAVE_H3:
+        return False
+    d = tempfile.mkdtemp(prefix="xngin-pv-")
     try:
         os.mkdir(os.path.join(d, "logs"))
         conf = os.path.join(d, "nginx.conf")
+        scheme = "https" if ver == 3 else "http"
         with open(conf, "w") as f:
             # nginx -t binds the listen sockets
             f.write("events {}\nhttp { server { listen 127.0.0.1:%d; "
-                    "location / { proxy_http_version 2; "
-                    "proxy_pass http://127.0.0.1:1; } } }\n"
-                    % stacklib.free_port())
+                    "location / { proxy_http_version %d; "
+                    "proxy_pass %s://127.0.0.1:1; } } }\n"
+                    % (stacklib.free_port(), ver, scheme))
         out = subprocess.run([stacklib.NGINX_BIN, "-t", "-p", d, "-c", conf],
                              capture_output=True, text=True, timeout=30)
         return out.returncode == 0
@@ -1698,72 +1762,88 @@ def _has_proxy_v2():
         shutil.rmtree(d, ignore_errors=True)
 
 
-# a cache entry keeps the upstream's response head as received, so an
-# entry stored from an HTTP/2 upstream is read through HTTP/2 locations
-# only: the observer /ho/ speaks HTTP/2 to the upstream too
-H2LOCS = (f"location /h/ {{ {TAP}{CACHE} @H2@ }}\n"
-          f"        location /hf/ {{ {OFF}{CACHE} @H2@ }}\n"
-          f"        location /ho/ {{ {CACHE} @H2@ }}\n"
-          f"        location /hu/ {{ {TAP}{SPILL} @H2@ }}\n"
-          f"        location /huf/ {{ {OFF}{SPILL} @H2@ }}\n")
+def _vlocs(p, tok):
+    """the tap, twin, observer and spill locations under /<p>*/ that
+    proxy through `tok` (@H2@ or @H3@).  A cache entry keeps the
+    upstream's response head as received, so an entry stored from an
+    HTTP/2 or HTTP/3 upstream is read through such locations only: the
+    observer speaks the same version to the upstream.  The cached ones
+    only where the build has the http cache"""
+    locs = (f"location /{p}u/ {{ {TAP}{SPILL} {tok} }}\n"
+            f"        location /{p}uf/ {{ {OFF}{SPILL} {tok} }}\n")
+    if stacklib.HAVE_CACHE:
+        locs += (f"        location /{p}/ {{ {TAP}{CACHE} {tok} }}\n"
+                 f"        location /{p}f/ {{ {OFF}{CACHE} {tok} }}\n"
+                 f"        location /{p}o/ {{ {CACHE} {tok} }}\n")
+    return locs
 
 
-@pytest.fixture
-def h2tap(itap):
-    if not _has_proxy_v2():
-        pytest.skip("nginx without proxy_http_version 2")
+@pytest.fixture(params=["h2", "h3"])
+def vtap(itap, request):
+    """make(routes, main_more) -> (backend, stack) over an HTTP/2 (h2,
+    locations /h*/) or HTTP/3 (h3, locations /q*/; Angie) upstream;
+    make.p is the location prefix"""
+    v = request.param
+    if not _has_proxy_v(int(v[1])):
+        pytest.skip(f"nginx without proxy_http_version {v[1]}")
+    p = "h" if v == "h2" else "q"
+    locs = _vlocs(p, f"@{v.upper()}@")
 
     def make(routes, main_more=""):
-        return itap(routes, main_more=main_more, locs_more=H2LOCS, h2=True)
+        return itap(routes, main_more=main_more, locs_more=locs,
+                    **{v: True})
 
+    make.p = p
     return make
 
 
 @pytest.mark.parametrize("size", [SMALL, BIG], ids=["256k", "3m"])
 @pytest.mark.parametrize("mode", ["cl", "chunked"])
-def test_h2_upstream_miss_tapped(h2tap, tmp_path, mode, size):
-    """a cacheable MISS from an HTTP/2 upstream (DATA frames, with a
-    content-length or without): the tap moves to the upstream input,
-    the agent has the body up to the cap and the tap ends LAST at the
-    stream's end (LAST|TRUNCATED only at the cap); the client gets what
-    it gets through xngin_response off and the response is stored"""
+def test_h2h3_upstream_miss_tapped(vtap, tmp_path, mode, size):
+    """a cacheable MISS from an HTTP/2 or HTTP/3 upstream (DATA frames,
+    with a content-length or without): the tap moves to the upstream
+    input, the agent has the body up to the cap and the tap ends LAST at
+    the stream's end (LAST|TRUNCATED only at the cap); the client gets
+    what it gets through xngin_response off and the response is stored"""
     dbg, main = _dbg_opt(tmp_path)
     body = body_of(size)
-    be, s = h2tap(_routes("m", _reply(body, mode=mode), "/h/", "/hf/",
-                          "/ho/"), main_more=main)
-    want = _get(s.listen_port, "/hf/m?k=x")
-    got = _get(s.listen_port, "/h/m?k=m")
+    p = vtap.p
+    be, s = vtap(_routes("m", _reply(body, mode=mode), f"/{p}/",
+                         f"/{p}f/", f"/{p}o/"), main_more=main)
+    want = _get(s.listen_port, f"/{p}f/m?k=x")
+    got = _get(s.listen_port, f"/{p}/m?k=m")
     assert got[0] == 200 and got[1].get("x-cache") == "MISS", got[:2]
     assert got[2] == body and got[3] == b""
     _same(got, want)
 
-    _check_tap(_ended(s, "/h/m"), body)
+    _check_tap(_ended(s, f"/{p}/m"), body)
     assert group_stat(s)["tap_trunc"] == int(size > CAP)
-    assert _observed(s, "m", body, "/ho/") == "HIT"
+    assert _observed(s, "m", body, f"/{p}o/") == "HIT"
     _check_hooks(dbg)
     _no_alerts(s)
 
 
 @pytest.mark.parametrize("mode", ["cl", "chunked"])
-def test_h2_upstream_spill_full_cap(h2tap, tmp_path, mode):
-    """an uncached body over the cap from an HTTP/2 upstream, for a
-    client that reads nothing: the agent has the whole cap
-    (LAST|TRUNCATED) before the client has read a byte; the client
-    then gets what it gets through xngin_response off"""
+def test_h2h3_upstream_spill_full_cap(vtap, tmp_path, mode):
+    """an uncached body over the cap from an HTTP/2 or HTTP/3 upstream,
+    for a client that reads nothing: the agent has the whole cap
+    (LAST|TRUNCATED) before the client has read a byte; the client then
+    gets what it gets through xngin_response off"""
     dbg, main = _dbg_opt(tmp_path)
     body = body_of(BIG)
-    be, s = h2tap(_routes("p", _reply(body, headers=NOCC, mode=mode),
-                          "/hu/", "/huf/"), main_more=main)
+    p = vtap.p
+    be, s = vtap(_routes("p", _reply(body, headers=NOCC, mode=mode),
+                         f"/{p}u/", f"/{p}uf/"), main_more=main)
     t0 = time.time()
 
     def wait():
         wait_stats(s.agents[0], lambda x: any(
-            "/hu/p" in (r.get("uri") or "")
+            f"/{p}u/p" in (r.get("uri") or "")
             and (r["len"] >= CAP or r["last"] or r["aborted"])
             for r in x["res_streams"]), 10)
-        return _streams(s, "/hu/p"), time.time() - t0
+        return _streams(s, f"/{p}u/p"), time.time() - t0
 
-    (rs, took), *got = _stalled_get(s.slow_port, "/hu/p", wait)
+    (rs, took), *got = _stalled_get(s.slow_port, f"/{p}u/p", wait)
     assert len(rs) == 1, _brief(rs)
     r = rs[0]
     assert r["len"] == CAP and r["sha"] == sha(body[:CAP]), (_brief(rs),
@@ -1771,7 +1851,8 @@ def test_h2_upstream_spill_full_cap(h2tap, tmp_path, mode):
     assert r["last"] and r["trunc"] and not r["aborted"], _brief(rs)
     assert took < 10, took
     assert got[0] == 200 and got[2] == body and got[3] == b""
-    _, *want = _stalled_get(s.slow_port, "/huf/p", lambda: time.sleep(0.5))
+    _, *want = _stalled_get(s.slow_port, f"/{p}uf/p",
+                            lambda: time.sleep(0.5))
     _same(got, want)
     _check_hooks(dbg)
     _no_alerts(s)
