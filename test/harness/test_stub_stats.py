@@ -49,13 +49,15 @@ def agents():
             pass
 
 
-def _read_loop(path, secs, check=None):
-    """read the stats file in a tight loop; every read must parse.
-    check(snapshot) runs on each one as it is read, so no snapshot (a
-    big one is MiBs) is kept; returns the seqs read"""
+def _read_loop(path, done, secs=20.0, check=None):
+    """read the stats file in a tight loop until done(seqs) holds or
+    secs pass; every read must parse. check(snapshot) runs on each one
+    as it is read, so no snapshot (a big one is MiBs) is kept; returns
+    the seqs read. The deadline is only a cap: a slow runner reads for
+    longer instead of seeing fewer writes in a fixed window"""
     seqs = []
     deadline = time.monotonic() + secs
-    while time.monotonic() < deadline:
+    while time.monotonic() < deadline and not (seqs and done(seqs)):
         try:
             with open(path) as f:
                 text = f.read()
@@ -76,7 +78,7 @@ def test_stats_never_partial_and_seq_advances(tmp_path, agents):
     a = stacklib.Agent(str(tmp_path), 0, ALLOW)
     agents.append(a)
     a.start(str(tmp_path))
-    seqs = _read_loop(a.stats_file, 2.0)
+    seqs = _read_loop(a.stats_file, lambda s: s[-1] - s[0] >= 20)
     assert seqs == sorted(seqs), "seq went backwards"
     assert seqs[-1] - seqs[0] >= 20, (seqs[0], seqs[-1])
 
@@ -96,7 +98,9 @@ def test_big_stats_never_partial(tmp_path, agents):
         if b:
             assert len(b) == 4 << 20 and b == b[0] * len(b)
             bodies[0] += 1
-    seqs = _read_loop(a.stats_file, 2.0, whole_body)
+    seqs = _read_loop(a.stats_file,
+                      lambda s: bodies[0] >= 5 and len(set(s)) >= 5,
+                      check=whole_body)
     assert bodies[0] >= 5, bodies[0]
     assert seqs == sorted(seqs), "seq went backwards"
     assert len(set(seqs)) >= 5, len(set(seqs))
@@ -132,10 +136,17 @@ def test_failed_write_takes_no_seq(tmp_path, monkeypatch):
     monkeypatch.setattr(stub_agent, "STATS_PERIOD", 0.005)
 
     async def run():
+        # run until enough writes were tried, not for a fixed window: a
+        # slow runner makes fewer 5 ms periods fit in any wall time
+        w = asyncio.ensure_future(
+            stub_agent.stats_writer(str(tmp_path / "stats.json")))
+        deadline = time.monotonic() + 10
+        while flaky.calls < 6 and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        w.cancel()
         try:
-            await asyncio.wait_for(
-                stub_agent.stats_writer(str(tmp_path / "stats.json")), 0.3)
-        except TimeoutError:
+            await w
+        except asyncio.CancelledError:
             pass
     asyncio.run(run())
     assert flaky.calls >= 6, flaky.calls
