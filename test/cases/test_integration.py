@@ -2829,6 +2829,8 @@ def test_cache_group_scoped(stack):
     assert s.request("/?k=x")[0] == 403       # gB's allow did not replace it
     n_a = s.agents[0].fresh_stats().get("notifies", 0)
     n_b = s.agents[1].fresh_stats().get("notifies", 0)
+    assert (n_a, n_b) == (1, 1)               # the third request was a hit
+    assert s.status()["cache"]["entries"] == 2
 
     assert s.request("/?k=x")[0] == 403       # replayed from gA's entry
     assert s.request("/b?k=x")[0] == 200      # replayed from gB's entry
@@ -2836,8 +2838,11 @@ def test_cache_group_scoped(stack):
     assert s.agents[0].fresh_stats().get("notifies", 0) == n_a
     assert s.agents[1].fresh_stats().get("notifies", 0) == n_b
 
-    s.request("/drop")                        # gA pushes cache-drop "x"
-    time.sleep(0.7)
+    assert s.request("/drop")[0] == 200       # gA pushes cache-drop "x"
+    deadline = time.monotonic() + 5
+    while s.status()["cache"]["entries"] != 1 and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert s.status()["cache"]["entries"] == 1
     n_a2 = s.agents[0].fresh_stats().get("notifies", 0)  # /drop counted too
 
     assert s.request("/b?k=x")[0] == 200      # gB's entry survives
