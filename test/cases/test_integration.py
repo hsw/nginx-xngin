@@ -2450,6 +2450,7 @@ def _vhost_b(default_inspect):
         ssl_certificate {s.cert};
         ssl_certificate_key {s.key};
         {"xngin_tls_inspect on;" if default_inspect else ""}
+        xngin_timeout {s.timeout};
         location / {{
             xngin_enable on;
             xngin_group gB;
