@@ -60,9 +60,10 @@ import stacklib
 from fcgi_backend import FcgiResponder
 from resp_path_util import RawBackend
 from scgi_backend import CgiResponder
-from resp_tap_util import (READ_SLACK, Backend, body_of, debug_reads,
-                           group_stat, nginx_built_with, raw_get, sha,
-                           wait_stats, worker_rchar)
+from resp_tap_util import (READ_SLACK, Backend, body_of, brief, check_tap,
+                           debug_reads, group_stat, nginx_built_with,
+                           no_alerts, raw_get, res_streams, sha,
+                           wait_notify, wait_stats, worker_rchar)
 
 CAP = 1 << 20
 SMALL = 256 * 1024          # under the cap: the tap ends LAST
@@ -337,51 +338,22 @@ def _cmp(hd):
 
 # ---- agent side ---------------------------------------------------------
 
-def _streams(s, uri):
-    st = s.agents[0].stats()
-    assert st, "stub stats unreadable"
-    return [r for r in st["res_streams"] if uri in (r.get("uri") or "")]
-
-
 def _ended(s, uri, n=1, timeout=10.0):
     """uri's streams once n of them have ended (LAST or ABORT)"""
     wait_stats(s.agents[0], lambda x: sum(
         uri in (r.get("uri") or "") and (r["last"] or r["aborted"])
         for r in x["res_streams"]) >= n, timeout)
-    return _streams(s, uri)
-
-
-def _wait_notify(s, uri):
-    wait_stats(s.agents[0], lambda x: any(
-        uri in (r.get("uri") or "") for r in x["res_streams"]))
-    assert _streams(s, uri), f"no NOTIFY for {uri}"
-
-
-def _brief(rs):
-    """streams in one line for an assertion message (pytest shortens a
-    long dict)"""
-    return "; ".join(f"{r.get('uri')} {r.get('status')} len={r['len']}"
-                     + "".join(f" {k}" for k in ("last", "trunc", "aborted")
-                               if r[k])
-                     for r in rs)
+    return res_streams(s.agents[0], uri)
 
 
 def _check_tap(rs, body, cap=CAP):
-    """one stream that carries body up to the cap and ended LAST (with
-    TRUNCATED only when the body is over the cap)"""
-    assert len(rs) == 1, _brief(rs)
-    r = rs[0]
-    n = min(cap, len(body))
-    assert r["last"] and not r["aborted"], _brief(rs)
-    assert r["len"] == n, (n, _brief(rs))
-    assert r["trunc"] == (len(body) > cap), _brief(rs)
-    assert r["sha"] == sha(body[:n]), _brief(rs)
+    check_tap(rs, body, cap)
 
 
 def _check_full_body(r, body):
     """the NOTIFY says the BODY frames carry the upstream body from byte
     0 (FULL_BODY) and gives its full length"""
-    assert r["full_body"], _brief([r])
+    assert r["full_body"], brief([r])
     assert r["content_length"] == r["body_len"] == len(body), r
 
 
@@ -390,11 +362,6 @@ def _observed(s, key, body, loc="/o/"):
     st, hd, got, _ = _get(s.listen_port, f"{loc}{key}?k={key}")
     assert st == 200 and got == body, (st, hd)
     return hd.get("x-cache")
-
-
-def _no_alerts(s):
-    log = s.error_log()
-    assert "[alert]" not in log and "[emerg]" not in log, log[-2000:]
 
 
 # an access log of $xngin_tap per uri (main_more)
@@ -441,7 +408,7 @@ def test_miss_tapped_from_upstream(itap, loc, mode, size):
     _check_tap(_ended(s, f"{loc}m"), body)
     assert group_stat(s)["tap_trunc"] == int(size > CAP)
     assert _observed(s, "m", body) == "HIT"
-    _no_alerts(s)
+    no_alerts(s)
 
 
 # ---- spill for a stalled client -----------------------------------------
@@ -461,18 +428,18 @@ def test_spill_stalled_client_full_cap(itap, mode):
             "/u/p" in (r.get("uri") or "")
             and (r["len"] >= CAP or r["last"] or r["aborted"])
             for r in x["res_streams"]), 10)
-        return _streams(s, "/u/p"), time.time() - t0
+        return res_streams(s.agents[0], "/u/p"), time.time() - t0
 
     (rs, took), st, hd, got, tail = _stalled_get(s.slow_port, "/u/p", wait)
-    assert len(rs) == 1, _brief(rs)
+    assert len(rs) == 1, brief(rs)
     r = rs[0]
-    assert r["len"] == CAP and r["sha"] == sha(body[:CAP]), (_brief(rs),
+    assert r["len"] == CAP and r["sha"] == sha(body[:CAP]), (brief(rs),
                                                              took)
-    assert r["last"] and r["trunc"] and not r["aborted"], _brief(rs)
+    assert r["last"] and r["trunc"] and not r["aborted"], brief(rs)
     assert took < 10, took
     assert st == 200 and got == body and tail == b""
     assert group_stat(s)["tap_trunc"] == 1
-    _no_alerts(s)
+    no_alerts(s)
 
 
 # ---- Range answered by nginx --------------------------------------------
@@ -504,14 +471,14 @@ def test_range_window_tapped_to_upstream_end(itap, kind):
         assert got == body[:10]
 
         # the tap would have ended by now if the window ended it
-        _wait_notify(s, f"{loc}w")
+        wait_notify(s, f"{loc}w")
         wait_stats(s.agents[0], lambda x: any(
             f"{loc}w" in (r.get("uri") or "") and (r["last"]
                                                    or r["aborted"])
             for r in x["res_streams"]), 1.0)
-        rs = _streams(s, f"{loc}w")
-        assert len(rs) == 1, _brief(rs)
-        assert not rs[0]["last"] and not rs[0]["aborted"], _brief(rs)
+        rs = res_streams(s.agents[0], f"{loc}w")
+        assert len(rs) == 1, brief(rs)
+        assert not rs[0]["last"] and not rs[0]["aborted"], brief(rs)
 
         gate.set()
         assert rd.rest() == b""
@@ -525,7 +492,7 @@ def test_range_window_tapped_to_upstream_end(itap, kind):
     if kind == "cache":
         assert _observed(s, "w", body) == "HIT"
     assert group_stat(s)["tap_trunc"] == 0
-    _no_alerts(s)
+    no_alerts(s)
 
 
 # ---- client gone during a cacheable fetch -------------------------------
@@ -547,7 +514,7 @@ def test_client_abort_cacheable_fetch(itap, loc):
         _send(c, f"{loc}a?k=a")
         st, hd = _Reader(c).head()
         assert st == 200 and hd.get("x-cache") == "MISS", (st, hd)
-        _wait_notify(s, f"{loc}a")
+        wait_notify(s, f"{loc}a")
         # RST, not FIN: the next write to the client fails
         c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
                      b"\x01\x00\x00\x00\x00\x00\x00\x00")
@@ -560,7 +527,7 @@ def test_client_abort_cacheable_fetch(itap, loc):
     g = group_stat(s)
     assert (g["tap_sent"], g["tap_trunc"], g["tap_dropped"]) == (1, 0, 0), g
     assert _tap_log(s, f"{loc}a") == "done"
-    _no_alerts(s)
+    no_alerts(s)
 
 
 # ---- filter-finalized response ------------------------------------------
@@ -604,10 +571,10 @@ def test_image_filter_finalized_original_stream_last(itap, tmp_path):
     rs = _ended(s, "/i/g", n=2)
     _check_tap([r for r in rs if r["status"] == 200], body)
     _check_tap([r for r in rs if r["status"] == 415], got)
-    assert len(rs) == 2, _brief(rs)
+    assert len(rs) == 2, brief(rs)
     assert _hooks(dbg, p0) == (1, 1)
     assert _observed(s, "g", body) == "HIT"
-    _no_alerts(s)
+    no_alerts(s)
 
 
 # ---- guards (hold on the base too) --------------------------------------
@@ -672,20 +639,20 @@ def test_image_filter_finalized_other_ends(itap, tmp_path, kind):
 
     rs = _ended(s, "/", n=2 if kind == "uncached" else 1)
     time.sleep(0.5)
-    rs = _streams(s, "/")
-    assert all(r["last"] or r["aborted"] for r in rs), _brief(rs)
+    rs = res_streams(s.agents[0], "/")
+    assert all(r["last"] or r["aborted"] for r in rs), brief(rs)
     orig = [r for r in rs if r["content_type"] == "image/jpeg"]
-    assert len(orig) == 1, _brief(rs)
+    assert len(orig) == 1, brief(rs)
     o = orig[0]
-    assert o["status"] == 200 and o["aborted"], _brief(rs)
-    assert o["len"] <= 4096, _brief(rs)
+    assert o["status"] == 200 and o["aborted"], brief(rs)
+    assert o["len"] <= 4096, brief(rs)
     if o["len"]:
-        assert o["sha"] == sha(body[:o["len"]]), _brief(rs)
+        assert o["sha"] == sha(body[:o["len"]]), brief(rs)
     if kind == "uncached":
         other = [r for r in rs if r is not o]
         _check_tap(other, want.partition(b"\r\n\r\n")[2])
     assert _hooks(dbg, p0) == (1, 1)
-    _no_alerts(s)
+    no_alerts(s)
 
 
 SCEN = {
@@ -722,7 +689,7 @@ def test_client_identical_to_untapped(itap, scen):
     want = fetch(twin, "x")
     assert want[0] in (200, 206) and want[3] == b"", want[:2]
     assert fetch(tapped, "y") == want
-    _no_alerts(s)
+    no_alerts(s)
 
 
 @pytest.mark.parametrize("aio", ["off", "threads_write", "on"])
@@ -792,7 +759,7 @@ def test_tap_reads_no_file(itap, tmp_path, phase, aio):
     tap = reads(tapped, "tapped")
     assert tap - base <= READ_SLACK, (tap, base)
     _check_tap(_ended(s, f"{tapped}n"), body)
-    _no_alerts(s)
+    no_alerts(s)
 
 
 # ---- how a tap at the upstream input ends -------------------------------
@@ -882,7 +849,7 @@ def test_eof_delimited_body_last(itap, loc):
         assert hd.get("x-cache") == "MISS", hd
         assert _observed(s, "e", body) == "HIT"
     assert group_stat(s)["tap_trunc"] == 0
-    _no_alerts(s)
+    no_alerts(s)
 
 
 @pytest.mark.parametrize("mode", ["cl", "chunked"])
@@ -911,16 +878,16 @@ def test_upstream_error_mid_body_abort(itap, loc, mode):
         assert len(got) <= cut and body.startswith(got), len(got)
 
     rs = _ended(s, f"{loc}x")
-    assert len(rs) == 1, _brief(rs)
+    assert len(rs) == 1, brief(rs)
     r = rs[0]
-    assert r["aborted"] and not r["last"] and not r["trunc"], _brief(rs)
-    assert 0 < r["len"] <= cut, _brief(rs)
-    assert r["sha"] == sha(body[:r["len"]]), _brief(rs)
+    assert r["aborted"] and not r["last"] and not r["trunc"], brief(rs)
+    assert 0 < r["len"] <= cut, brief(rs)
+    assert r["sha"] == sha(body[:r["len"]]), brief(rs)
     if loc == "/t/":
         assert _observed(s, "x", body) == "MISS"
     g = group_stat(s)
     assert (g["tap_sent"], g["tap_trunc"], g["tap_dropped"]) == (1, 0, 0), g
-    _no_alerts(s)
+    no_alerts(s)
 
 
 @pytest.mark.parametrize("loc", ["/t/", "/u/"], ids=["cached", "uncached"])
@@ -943,12 +910,12 @@ def test_upstream_over_content_length(itap, loc):
     rs = _ended(s, f"{loc}l")
     log = s.error_log()
     assert "upstream sent more data than specified" in log, log[-2000:]
-    assert len(rs) == 1 and rs[0]["last"], (_brief(rs), log[-2000:])
+    assert len(rs) == 1 and rs[0]["last"], (brief(rs), log[-2000:])
     _check_tap(rs, body[:n])
     if loc == "/t/":
         assert _observed(s, "l", body[:n]) == "HIT"
     assert group_stat(s)["tap_trunc"] == 0
-    _no_alerts(s)
+    no_alerts(s)
 
 
 def test_upstream_invalid_chunk_abort(itap):
@@ -981,13 +948,13 @@ def test_upstream_invalid_chunk_abort(itap):
         assert len(w[2]) <= len(raw), len(w[2])
 
     rs = _ended(s, "/xc/b")
-    assert len(rs) == 1, _brief(rs)
+    assert len(rs) == 1, brief(rs)
     r = rs[0]
-    assert r["aborted"] and not r["last"], _brief(rs)
+    assert r["aborted"] and not r["last"], brief(rs)
     assert r["len"] <= len(good) and r["sha"] == sha(good[:r["len"]]), \
-        _brief(rs)
+        brief(rs)
     assert "upstream sent invalid chunked response" in s.error_log()
-    _no_alerts(s)
+    no_alerts(s)
 
 
 def _outq(c):
@@ -1101,7 +1068,7 @@ def test_upstream_reset_after_whole_body_last(itap, mode, cached):
             _same(got, want)
             rs = _ended(s, f"/xr/b{i}")
             assert len(rs) == 1 and rs[0]["last"] and not rs[0]["aborted"], \
-                (i, _brief(rs))
+                (i, brief(rs))
             _check_tap(rs, body)
             if cached:
                 st, hd, ob, _ = _get(s.listen_port, f"/xro/b?k=k{i}")
@@ -1115,7 +1082,7 @@ def test_upstream_reset_after_whole_body_last(itap, mode, cached):
     assert be.outq and not any(be.outq), be.outq
     assert reset, "nginx never read the reset after the body"
     assert group_stat(s)["tap_trunc"] == 0
-    _no_alerts(s)
+    no_alerts(s)
 
 
 @pytest.mark.parametrize("size", [SMALL, CAP], ids=["short", "cap"])
@@ -1139,11 +1106,11 @@ def test_fastcgi_keep_conn_premature_stdout_not_last(ptap, size):
     assert "upstream prematurely closed FastCGI stdout" in s.error_log()
 
     rs = _ended(s, "/u/k")
-    assert len(rs) == 1, _brief(rs)
+    assert len(rs) == 1, brief(rs)
     r = rs[0]
-    assert r["aborted"] or (r["last"] and r["trunc"]), _brief(rs)
-    assert r["len"] <= size and r["sha"] == sha(body[:r["len"]]), _brief(rs)
-    _no_alerts(s)
+    assert r["aborted"] or (r["last"] and r["trunc"]), brief(rs)
+    assert r["len"] <= size and r["sha"] == sha(body[:r["len"]]), brief(rs)
+    no_alerts(s)
 
 
 # ---- answers where the pipe never starts --------------------------------
@@ -1184,7 +1151,7 @@ def test_cache_answer_after_upstream_no_hook(itap, tmp_path, how):
     _check_tap(rs[1:], body)
     assert _hooks(dbg, p1) == (0, 0)
     assert len(be.hits) == 2, be.hits
-    _no_alerts(s)
+    no_alerts(s)
 
 
 @pytest.mark.parametrize("how", ["x_accel", "error_page"])
@@ -1211,10 +1178,10 @@ def test_local_body_after_upstream_no_hook(itap, tmp_path, how):
     assert got == LOCAL.encode() and tail == b""
 
     rs = _ended(s, "/")
-    assert len(rs) == 1, _brief(rs)
+    assert len(rs) == 1, brief(rs)
     _check_tap(rs, LOCAL.encode())
     assert _hooks(dbg, p0) == (0, 0)
-    _no_alerts(s)
+    no_alerts(s)
 
 
 @pytest.mark.parametrize("loc", ["/t/", "/u/"], ids=["cached", "uncached"])
@@ -1235,8 +1202,8 @@ def test_head_no_hook(itap, tmp_path, loc):
     # a later tapped request ends: the HEAD would have ended first
     assert _get(s.listen_port, "/u/s")[0] == 200
     _ended(s, "/u/s")
-    assert _streams(s, f"{loc}h") == []
-    _no_alerts(s)
+    assert res_streams(s.agents[0], f"{loc}h") == []
+    no_alerts(s)
 
 
 @pytest.mark.parametrize("what", ["range_416", "if_match_412"])
@@ -1264,10 +1231,10 @@ def test_filter_finalized_page_no_hook(itap, tmp_path, what):
     assert (st, _cmp(hd), got, tail) == (want[0], _cmp(want[1]), want[2],
                                          want[3])
     rs = _ended(s, "/t/n")
-    assert len(rs) == 1 and rs[0]["status"] == st, _brief(rs)
+    assert len(rs) == 1 and rs[0]["status"] == st, brief(rs)
     _check_tap(rs, got)
     assert _hooks(dbg, p0) == (0, 0)
-    _no_alerts(s)
+    no_alerts(s)
 
 
 # ---- the first body bytes, encodings, other upstream switches -----------
@@ -1288,7 +1255,7 @@ def test_preread_body_tapped_once(itap, loc, mode):
     st, hd, got, tail = _get(s.listen_port, f"{loc}p?k=p")
     assert st == 200 and got == body and tail == b"", (st, hd)
     _check_tap(_ended(s, f"{loc}p"), body)
-    _no_alerts(s)
+    no_alerts(s)
 
 
 def test_ssi_includes_share_the_pool(itap, tmp_path):
@@ -1318,7 +1285,7 @@ def test_ssi_includes_share_the_pool(itap, tmp_path):
     _same(got, want)
     _check_tap(_ended(s, "/ss/p"), page)
     assert _hooks(dbg, p0) == (1, 1)
-    _no_alerts(s)
+    no_alerts(s)
 
 
 @pytest.mark.parametrize("loc", ["/t/", "/u/"], ids=["cached", "uncached"])
@@ -1337,7 +1304,7 @@ def test_x_accel_buffering_no_body_source(itap, tmp_path, loc):
     assert st == 200 and got == body and tail == b"", (st, hd)
     _check_tap(_ended(s, f"{loc}b"), body)
     assert _hooks(dbg, p0) == (0, 0)
-    _no_alerts(s)
+    no_alerts(s)
 
 
 def _gz():
@@ -1392,10 +1359,10 @@ def test_content_encoding_upstream_bytes(itap, case):
     rs = _ended(s, f"{loc}z")
     _check_tap(rs, gz if up_gz else plain)
     r = rs[0]
-    assert r["async"] and r["has_body"], _brief(rs)
+    assert r["async"] and r["has_body"], brief(rs)
     assert r["headers"].get("content-encoding") == (
         ["gzip"] if up_gz else None), r["headers"]
-    _no_alerts(s)
+    no_alerts(s)
 
 
 @pytest.mark.parametrize("gone", [False, True], ids=["complete",
@@ -1418,7 +1385,7 @@ def test_proxy_store_tapped_full(itap, tmp_path, gone):
         if gone:
             st, hd = _rst_after_head(s.listen_port, "/s/a")
             assert st == 200, (st, hd)
-            _wait_notify(s, "/s/a")
+            wait_notify(s, "/s/a")
             gate.set()
         else:
             gate.set()
@@ -1435,7 +1402,7 @@ def test_proxy_store_tapped_full(itap, tmp_path, gone):
     assert f.exists() and f.read_bytes() == body
     g = group_stat(s)
     assert (g["tap_sent"], g["tap_trunc"], g["tap_dropped"]) == (1, 0, 0), g
-    _no_alerts(s)
+    no_alerts(s)
 
 
 # ---- the agent side: backpressure, loss, verdict ------------------------
@@ -1466,15 +1433,15 @@ def test_agent_stalled_queue_cut(itap):
     assert _observed(s, "q", body) == "HIT"
 
     rs = _ended(s, "/t/q", timeout=15)
-    assert len(rs) == 1, _brief(rs)
+    assert len(rs) == 1, brief(rs)
     r = rs[0]
-    assert r["last"] and r["trunc"] and not r["aborted"], _brief(rs)
+    assert r["last"] and r["trunc"] and not r["aborted"], brief(rs)
     assert 0 < r["len"] < CAP and r["sha"] == sha(body[:r["len"]]), (
-        _brief(rs))
+        brief(rs))
     g = group_stat(s)
     assert (g["tap_sent"], g["tap_trunc"], g["tap_dropped"]) == (2, 1, 0), g
     assert _conn_streams(s) == 0
-    _no_alerts(s)
+    no_alerts(s)
 
 
 def test_slow_agent_does_not_pace_client(itap):
@@ -1493,7 +1460,7 @@ def test_slow_agent_does_not_pace_client(itap):
     _check_tap(rs, body)
     assert t_client < 1.5 and t_agent > t_client, (t_client, t_agent)
     assert _conn_streams(s) == 0
-    _no_alerts(s)
+    no_alerts(s)
 
 
 def test_agent_lost_mid_body(itap):
@@ -1507,7 +1474,7 @@ def test_agent_lost_mid_body(itap):
                   "/t/k2": _reply(body), "/o/k": _reply(body)})
     try:
         join = _bg(_get, s.listen_port, "/t/k?k=k")
-        _wait_notify(s, "/t/k")
+        wait_notify(s, "/t/k")
         s.agents[0].kill()
         end = time.time() + 5
         while any(c.get("ready") for c in
@@ -1526,7 +1493,7 @@ def test_agent_lost_mid_body(itap):
     assert st == 200 and got == body and tail == b""
     g = group_stat(s)
     assert (g["tap_sent"], g["tap_dropped"]) == (1, 1), g
-    _no_alerts(s)
+    no_alerts(s)
 
 
 def test_verdict_stops_tap(itap):
@@ -1543,7 +1510,7 @@ def test_verdict_stops_tap(itap):
                   "/o/v": _reply(body)}, rules=rules)
     try:
         join = _bg(_get, s.listen_port, "/t/v?k=v")
-        _wait_notify(s, "/t/v")
+        wait_notify(s, "/t/v")
         end = time.time() + 5
         while _conn_streams(s):
             assert time.time() < end, "the tap did not stop"
@@ -1556,15 +1523,15 @@ def test_verdict_stops_tap(itap):
     assert got == body and tail == b""
     assert _observed(s, "v", body) == "HIT"
 
-    rs = _streams(s, "/t/v")
-    assert len(rs) == 1, _brief(rs)
+    rs = res_streams(s.agents[0], "/t/v")
+    assert len(rs) == 1, brief(rs)
     r = rs[0]
     assert not r["last"] and not r["aborted"] and r["len"] <= 4096, (
-        _brief(rs))
+        brief(rs))
     g = group_stat(s)
     assert (g["tap_sent"], g["tap_trunc"], g["tap_dropped"]) == (1, 0, 0), g
     assert _conn_streams(s) == 0
-    _no_alerts(s)
+    no_alerts(s)
 
 
 # ---- the tap deadline ---------------------------------------------------
@@ -1587,15 +1554,15 @@ def test_tap_timeout_upstream_unfinished_truncated(itap):
         gate.set()
     st, hd, got, tail = join()
     assert st == 200 and got == body and tail == b"", (st, hd)
-    assert len(rs) == 1, _brief(rs)
+    assert len(rs) == 1, brief(rs)
     r = rs[0]
-    assert r["last"] and r["trunc"] and not r["aborted"], _brief(rs)
-    assert r["len"] <= 4096 and r["sha"] == sha(body[:r["len"]]), _brief(rs)
+    assert r["last"] and r["trunc"] and not r["aborted"], brief(rs)
+    assert r["len"] <= 4096 and r["sha"] == sha(body[:r["len"]]), brief(rs)
     assert cut >= 0.9, cut
     g = group_stat(s)
     assert (g["tap_trunc"], g["tap_trunc_timeout"]) == (1, 1), g
     assert _observed(s, "w", body) == "HIT"
-    _no_alerts(s)
+    no_alerts(s)
 
 
 def test_tap_timeout_upstream_finished_last(itap):
@@ -1624,7 +1591,7 @@ def test_tap_timeout_upstream_finished_last(itap):
     assert st == 200 and got == body and tail == b""
     assert group_stat(s)["tap_trunc"] == 0
     assert _tap_log(s, "/ut/p") == "done"
-    _no_alerts(s)
+    no_alerts(s)
 
 
 @pytest.mark.parametrize("mode", ["cl", "chunked"])
@@ -1660,7 +1627,7 @@ def test_last_at_upstream_end_slow_client(itap, tmp_path, wire, mode):
             f"{loc}p" in (r.get("uri") or "") and (r["last"]
                                                    or r["aborted"])
             for r in x["res_streams"]), 10)
-        return _streams(s, f"{loc}p"), time.time() - t0
+        return res_streams(s.agents[0], f"{loc}p"), time.time() - t0
 
     (rs, took), st, hd, got, tail = _stalled_get(port, f"{loc}p", wait,
                                                  tls=wire == "tls")
@@ -1668,7 +1635,7 @@ def test_last_at_upstream_end_slow_client(itap, tmp_path, wire, mode):
     assert took < 10, took
     assert st == 200 and got == body and tail == b""
     assert group_stat(s)["tap_trunc"] == 0
-    _no_alerts(s)
+    no_alerts(s)
 
 
 def test_upstream_head_method_short_tap_truncated(itap):
@@ -1692,14 +1659,14 @@ def test_upstream_head_method_short_tap_truncated(itap):
     assert be.hits[-1][0] == "HEAD"
 
     rs = _ended(s, "/hm/h")
-    assert len(rs) == 1, _brief(rs)
+    assert len(rs) == 1, brief(rs)
     r = rs[0]
-    assert r["last"] and r["trunc"] and not r["aborted"], _brief(rs)
-    assert r["len"] == 0, _brief(rs)
+    assert r["last"] and r["trunc"] and not r["aborted"], brief(rs)
+    assert r["len"] == 0, brief(rs)
     assert r["content_length"] == SMALL, r
     g = group_stat(s)
     assert (g["tap_trunc"], g["tap_trunc_file"]) == (1, 1), g
-    _no_alerts(s)
+    no_alerts(s)
 
 
 # ---- clients that read slowly -------------------------------------------
@@ -1764,14 +1731,14 @@ def test_h2_stalled_client_spill(itap):
             "/u/h" in (r.get("uri") or "")
             and (r["len"] >= CAP or r["last"] or r["aborted"])
             for r in x["res_streams"]), 10)
-        return _streams(s, "/u/h"), time.time() - t0
+        return res_streams(s.agents[0], "/u/h"), time.time() - t0
 
     (rs, took), st, got = _h2c_stalled_get(s.listen_port, "/u/h", wait)
     _check_tap(rs, body)
     assert took < 10, took
     assert st == 200 and got == body
     assert group_stat(s)["tap_trunc"] == 1
-    _no_alerts(s)
+    no_alerts(s)
 
 
 def test_limit_rate_client_spill(itap):
@@ -1791,7 +1758,7 @@ def test_limit_rate_client_spill(itap):
     assert st == 200 and got == body and tail == b"", (st, hd)
     _check_tap(rs, body)
     assert t_tap + 0.5 < t_client, (t_tap, t_client)
-    _no_alerts(s)
+    no_alerts(s)
 
 
 # ---- Range marker FULL_BODY ---------------------------------------------
@@ -1823,11 +1790,11 @@ def test_range_full_body_marker(itap, kind, rng):
     rs = _ended(s, f"{loc}m")
     _check_tap(rs, body)
     _check_full_body(rs[0], body)
-    assert rs[0]["status"] == 206, _brief(rs)
+    assert rs[0]["status"] == 206, brief(rs)
     assert rs[0]["content_type"] == "text/html", rs[0]
     if kind == "cache":
         assert _observed(s, "m", body) == "HIT"
-    _no_alerts(s)
+    no_alerts(s)
 
 
 def test_range_full_body_over_cap(itap):
@@ -1843,7 +1810,7 @@ def test_range_full_body_over_cap(itap):
     _check_tap(rs, body)
     _check_full_body(rs[0], body)
     assert _observed(s, "m", body) == "HIT"
-    _no_alerts(s)
+    no_alerts(s)
 
 
 @pytest.mark.parametrize("kind", ["cache", "force_ranges"])
@@ -1869,9 +1836,9 @@ def test_range_multi_full_body(itap, kind):
     _check_tap(rs, body)
     r = rs[0]
     assert r["status"] == 200 and r["content_type"] == "text/html", r
-    assert not r["full_body"], _brief(rs)
+    assert not r["full_body"], brief(rs)
     assert r["content_length"] == r["body_len"] == len(body), r
-    _no_alerts(s)
+    no_alerts(s)
 
 
 def test_range_upstream_206_no_marker(itap):
@@ -1889,9 +1856,9 @@ def test_range_upstream_206_no_marker(itap):
     rs = _ended(s, "/u/p")
     _check_tap(rs, win)
     r = rs[0]
-    assert not r["full_body"], _brief(rs)
+    assert not r["full_body"], brief(rs)
     assert r["content_length"] == r["body_len"] == len(win), r
-    _no_alerts(s)
+    no_alerts(s)
 
 
 @pytest.mark.parametrize("kind", ["cache", "force_ranges"])
@@ -1913,9 +1880,9 @@ def test_range_if_range_mismatch_no_marker(itap, kind):
     rs = _ended(s, f"{loc}m")
     _check_tap(rs, body)
     r = rs[0]
-    assert not r["full_body"], _brief(rs)
+    assert not r["full_body"], brief(rs)
     assert r["content_length"] == r["body_len"] == len(body), r
-    _no_alerts(s)
+    no_alerts(s)
 
 
 @pytest.mark.parametrize("rng", ["bytes=100-199", "bytes=0-9,100-199"],
@@ -1941,9 +1908,9 @@ def test_range_unbuffered_force_ranges_window(itap, rng):
     rs = _ended(s, "/rb/m")
     _check_tap(rs, got)
     r = rs[0]
-    assert not r["full_body"], _brief(rs)
+    assert not r["full_body"], brief(rs)
     assert r["content_length"] is None and r["body_len"] is None, r
-    _no_alerts(s)
+    no_alerts(s)
 
 
 # ---- other pipe-based upstream modules ----------------------------------
@@ -2053,7 +2020,7 @@ def test_pipe_module_miss_tapped(ptap, tmp_path, mod, cl, size):
     assert group_stat(s)["tap_trunc"] == int(size > CAP)
     assert _observed(s, "m", body) == "HIT"
     _check_hooks(dbg)
-    _no_alerts(s)
+    no_alerts(s)
 
 
 @pytest.mark.parametrize("cl", [True, False], ids=["cl", "nocl"])
@@ -2075,21 +2042,21 @@ def test_pipe_module_spill_full_cap(ptap, tmp_path, mod, cl):
             "/u/p" in (r.get("uri") or "")
             and (r["len"] >= CAP or r["last"] or r["aborted"])
             for r in x["res_streams"]), 10)
-        return _streams(s, "/u/p"), time.time() - t0
+        return res_streams(s.agents[0], "/u/p"), time.time() - t0
 
     (rs, took), *got = _stalled_get(s.slow_port, "/u/p", wait)
-    assert len(rs) == 1, _brief(rs)
+    assert len(rs) == 1, brief(rs)
     r = rs[0]
-    assert r["len"] == CAP and r["sha"] == sha(body[:CAP]), (_brief(rs),
+    assert r["len"] == CAP and r["sha"] == sha(body[:CAP]), (brief(rs),
                                                              took)
-    assert r["last"] and r["trunc"] and not r["aborted"], _brief(rs)
+    assert r["last"] and r["trunc"] and not r["aborted"], brief(rs)
     assert took < 10, took
     assert got[0] == 200 and got[2] == body and got[3] == b""
     _, *want = _stalled_get(s.slow_port, "/uf/p", lambda: time.sleep(0.5))
     _same(got, want)
     assert group_stat(s)["tap_trunc"] == 1
     _check_hooks(dbg)
-    _no_alerts(s)
+    no_alerts(s)
 
 
 @pytest.mark.parametrize("rec", [(8192, True), (1001, True), (1000, False)],
@@ -2125,7 +2092,7 @@ def test_fastcgi_keep_conn_ends_at_end_request(ptap, tmp_path, cl, rec):
     # partial frame goes out only at its end.  Then give nginx time to
     # read the empty STDOUT (an absence check: nothing later to wait
     # on while END_REQUEST is held) and look at a fresh snapshot
-    _wait_notify(s, "/u/k")
+    wait_notify(s, "/u/k")
     full = len(body) - len(body) % FRAME_PAYLOAD
     wait_stats(s.agents[0], lambda x: any(
         "/u/k" in (r.get("uri") or "") and r["len"] >= full
@@ -2133,19 +2100,19 @@ def test_fastcgi_keep_conn_ends_at_end_request(ptap, tmp_path, cl, rec):
     time.sleep(0.5)
     rs = [r for r in s.agents[0].fresh_stats()["res_streams"]
           if "/u/k" in (r.get("uri") or "")]
-    assert len(rs) == 1 and rs[0]["len"] >= full, _brief(rs)
-    assert not rs[0]["last"] and not rs[0]["aborted"], _brief(rs)
+    assert len(rs) == 1 and rs[0]["len"] >= full, brief(rs)
+    assert not rs[0]["last"] and not rs[0]["aborted"], brief(rs)
     _same(join(), want)
     _check_tap(_ended(s, "/u/k"), body)
 
     _same(_get(s.listen_port, "/u/k?n=2"), want)
     rs = _ended(s, "/u/k", n=2)
-    assert len(rs) == 2, _brief(rs)
+    assert len(rs) == 2, brief(rs)
     for r in rs:
         _check_tap([r], body)
     assert h.conns == 1 and len(h.requests) == 3, (h.conns, h.requests)
     _check_hooks(dbg, (2, 2))
-    _no_alerts(s)
+    no_alerts(s)
 
 
 @pytest.mark.parametrize("loc", ["/t/", "/u/"], ids=["cached", "uncached"])
@@ -2174,7 +2141,7 @@ def test_pipe_module_over_declared_length(ptap, tmp_path, mod, loc):
         assert _observed(s, "l", body[:n]) == "HIT"
     assert "upstream sent more data than specified" in s.error_log()
     assert group_stat(s)["tap_trunc"] == 0
-    _no_alerts(s)
+    no_alerts(s)
 
 
 # ---- HTTP/2 and HTTP/3 upstreams (proxy_http_version 2, 3) -------------
@@ -2262,7 +2229,7 @@ def test_h2h3_upstream_miss_tapped(vtap, tmp_path, mode, size):
     assert group_stat(s)["tap_trunc"] == int(size > CAP)
     assert _observed(s, "m", body, f"/{p}o/") == "HIT"
     _check_hooks(dbg)
-    _no_alerts(s)
+    no_alerts(s)
 
 
 @pytest.mark.parametrize("mode", ["cl", "chunked"])
@@ -2283,21 +2250,21 @@ def test_h2h3_upstream_spill_full_cap(vtap, tmp_path, mode):
             f"/{p}u/p" in (r.get("uri") or "")
             and (r["len"] >= CAP or r["last"] or r["aborted"])
             for r in x["res_streams"]), 10)
-        return _streams(s, f"/{p}u/p"), time.time() - t0
+        return res_streams(s.agents[0], f"/{p}u/p"), time.time() - t0
 
     (rs, took), *got = _stalled_get(s.slow_port, f"/{p}u/p", wait)
-    assert len(rs) == 1, _brief(rs)
+    assert len(rs) == 1, brief(rs)
     r = rs[0]
-    assert r["len"] == CAP and r["sha"] == sha(body[:CAP]), (_brief(rs),
+    assert r["len"] == CAP and r["sha"] == sha(body[:CAP]), (brief(rs),
                                                              took)
-    assert r["last"] and r["trunc"] and not r["aborted"], _brief(rs)
+    assert r["last"] and r["trunc"] and not r["aborted"], brief(rs)
     assert took < 10, took
     assert got[0] == 200 and got[2] == body and got[3] == b""
     _, *want = _stalled_get(s.slow_port, f"/{p}uf/p",
                             lambda: time.sleep(0.5))
     _same(got, want)
     _check_hooks(dbg)
-    _no_alerts(s)
+    no_alerts(s)
 
 
 # ---- tap staging pkts ---------------------------------------------------
@@ -2376,7 +2343,7 @@ def _staging_run(itap, tmp_path, body, headers, mode, loc="/g/",
     assert got[0] == 200 and got[2] == body and got[3] == b""
     _same(got, want)
     _check_tap(_ended(s, f"{loc}b"), body)
-    _no_alerts(s)
+    no_alerts(s)
     return _staged(dbg, r0)
 
 

@@ -86,9 +86,13 @@ static ngx_uint_t ngx_http_xngin_tap_input_ok(ngx_http_request_t *r,
 static void ngx_http_xngin_tap_hook_install(ngx_http_request_t *r,
                    ngx_http_xngin_ctx_t *rctx);
 static void ngx_http_xngin_tap_unhook(ngx_http_xngin_ctx_t *rctx);
-static ngx_uint_t ngx_http_xngin_tap_hook_done(ngx_http_xngin_ctx_t *rctx);
+static ngx_uint_t ngx_http_xngin_tap_hook_done(ngx_http_xngin_ctx_t *rctx,
+                   ngx_http_xngin_trunc_e *end);
 static ngx_http_xngin_trunc_e ngx_http_xngin_tap_pipe_end(
                    ngx_http_xngin_ctx_t *rctx);
+static ngx_int_t ngx_http_xngin_tap_input_init(void *data);
+static ngx_int_t ngx_http_xngin_tap_input_filter(ngx_event_pipe_t *p,
+                   ngx_buf_t *buf);
 static ngx_uint_t ngx_http_xngin_resp_upstream_live(ngx_http_request_t *r);
 static ngx_uint_t ngx_http_xngin_pipe_done(ngx_http_upstream_t *u);
 static ngx_uint_t ngx_http_xngin_resp_from_cache(ngx_http_request_t *r);
@@ -2114,6 +2118,16 @@ ngx_http_xngin_tap_finish(ngx_http_xngin_ctx_t *rctx, ngx_uint_t send_abort)
 }
 
 
+/* a local failure ends the tap: the agent has no LAST, ABORT the stream
+   and free its slot */
+static void
+ngx_http_xngin_tap_abort(ngx_http_xngin_ctx_t *rctx)
+{
+    rctx->parent->tap_outcome = NGX_HTTP_XNGIN_TAP_ABORTED;
+    ngx_http_xngin_tap_finish(rctx, 1);
+}
+
+
 /* queue the tap's terminal BODY frame (LAST, and TRUNCATED unless
    `reason` is NONE) and finish the tap, with ABORT when that fails.  A
    pending frame past the tap share of the send queue (conn_tap_room) is
@@ -2179,9 +2193,7 @@ ngx_http_xngin_tap_last(ngx_http_xngin_ctx_t *rctx,
 
 failed:
 
-    /* the agent has no LAST */
-    rctx->parent->tap_outcome = NGX_HTTP_XNGIN_TAP_ABORTED;
-    ngx_http_xngin_tap_finish(rctx, 1);
+    ngx_http_xngin_tap_abort(rctx);
 }
 
 
@@ -2206,25 +2218,24 @@ ngx_http_xngin_tap_commit(ngx_http_xngin_ctx_t *rctx, uint32_t flags)
  * across bufs and calls.  A frame goes out when full and more bytes
  * follow, or on the terminal bytes (`last`: LAST; LAST|TRUNCATED at the
  * cap).  The copy also ends LAST|TRUNCATED where a frame would take the
- * send queue past the tap share of it (conn_tap_room).  `in` sizes the
- * pkt (conn_pkt_stage): without a declared length it is the freelist
- * class for the bytes at hand and moves to a larger class when a call's
- * bytes do not fit, so an open tap waiting for the next body bytes
- * holds under twice what it has (plus the pkt headroom; 512 bytes at
- * least).  With a declared length and no flush buf (a buffered body) a
- * frame's pkt is the class for the declared rest of the frame, taken at
- * once: at most one frame.  Both
- * tap sources (the body filter and the upstream input) copy through
- * here; the tap may end inside (state no longer SENT), the caller
- * checks
+ * send queue past the tap share of it (conn_tap_room).  `tin` sizes
+ * the pkt (conn_pkt_stage): without a declared length it is the
+ * freelist class for the bytes at hand and moves to a larger class when
+ * a call's bytes do not fit, so an open tap waiting for the next body
+ * bytes holds under twice what it has (plus the pkt headroom; 512 bytes
+ * at least).  With a declared length and no flush buf (a buffered body)
+ * a frame's pkt is the class for the declared rest of the frame, taken
+ * at once: at most one frame.  Both tap sources (the body filter and
+ * the upstream input) copy through here; the tap may end inside (state
+ * no longer SENT), the caller checks
  */
 static void
 ngx_http_xngin_tap_copy(ngx_http_xngin_ctx_t *rctx, u_char *pos, size_t n,
-    ngx_uint_t last, ngx_http_xngin_tap_in_t *in)
+    ngx_uint_t last, ngx_http_xngin_tap_in_t *tin)
 {
     ngx_http_xngin_conn_t  *conn = rctx->conn;
     size_t                  chunk_max, room, want, est, need, k;
-    ngx_uint_t              end;
+    ngx_uint_t              end, stage;
     ngx_http_xngin_trunc_e  reason;
     u_char                 *p;
 
@@ -2270,12 +2281,12 @@ ngx_http_xngin_tap_copy(ngx_http_xngin_ctx_t *rctx, u_char *pos, size_t n,
             /* expected bytes still to come: this call's when the
                body ends here, else the declared remainder (at
                least this call's), else unknown — a full frame */
-            if (in->ends) {
-                est = in->left;
-            } else if (in->declared >= 0) {
-                est = (in->declared > (off_t) rctx->tap_len)
-                      ? (size_t) (in->declared - rctx->tap_len) : 0;
-                est = ngx_max(est, in->left);
+            if (tin->ends) {
+                est = tin->left;
+            } else if (tin->declared >= 0) {
+                est = (tin->declared > (off_t) rctx->tap_len)
+                      ? (size_t) (tin->declared - rctx->tap_len) : 0;
+                est = ngx_max(est, tin->left);
             } else {
                 est = chunk_max;
             }
@@ -2287,11 +2298,23 @@ ngx_http_xngin_tap_copy(ngx_http_xngin_ctx_t *rctx, u_char *pos, size_t n,
                rest of the frame (a flush buf sends the frame with what
                it has): a tap idle between body chunks keeps about
                those */
-            need = ngx_min(in->declared >= 0 && !in->flush
-                           ? rctx->tap_pcap : in->left, rctx->tap_pcap);
+            need = ngx_min(tin->declared >= 0 && !tin->flush
+                           ? rctx->tap_pcap : tin->left, rctx->tap_pcap);
+            stage = 1;
 
-            if (ngx_http_xngin_conn_pkt_stage(conn, &rctx->tap_pkt, 0,
-                                              need, rctx->tap_pcap)
+        } else {
+            /* this call's bytes do not fit, the frame not full yet:
+               move to the class for them all */
+            k = rctx->tap_pkt->cap - XNAP_PKT_HEADROOM;
+            stage = (k < rctx->tap_pcap && rctx->tap_fill + tin->left > k);
+            need = ngx_min(rctx->tap_fill + tin->left, rctx->tap_pcap);
+        }
+
+        if (stage) {
+            /* a new pkt moves nothing (tap_fill 0) */
+            if (ngx_http_xngin_conn_pkt_stage(conn, &rctx->tap_pkt,
+                                              rctx->tap_fill, need,
+                                              rctx->tap_pcap)
                 != NGX_OK)
             {
                 goto failed;
@@ -2299,29 +2322,7 @@ ngx_http_xngin_tap_copy(ngx_http_xngin_ctx_t *rctx, u_char *pos, size_t n,
 
             ngx_log_debug3(NGX_LOG_DEBUG_HTTP, rctx->r->connection->log, 0,
                            "xngin: tap pkt %uz for %uz bytes, %uz moved",
-                           rctx->tap_pkt->cap, need, (size_t) 0);
-
-        } else {
-            k = rctx->tap_pkt->cap - XNAP_PKT_HEADROOM;
-
-            if (k < rctx->tap_pcap && rctx->tap_fill + in->left > k) {
-                /* this call's bytes do not fit, the frame not full
-                   yet: move to the class for them all */
-                need = ngx_min(rctx->tap_fill + in->left, rctx->tap_pcap);
-
-                if (ngx_http_xngin_conn_pkt_stage(conn, &rctx->tap_pkt,
-                                                  rctx->tap_fill, need,
-                                                  rctx->tap_pcap)
-                    != NGX_OK)
-                {
-                    goto failed;
-                }
-
-                ngx_log_debug3(NGX_LOG_DEBUG_HTTP, rctx->r->connection->log,
-                               0, "xngin: tap pkt %uz for %uz bytes, "
-                               "%uz moved", rctx->tap_pkt->cap, need,
-                               rctx->tap_fill);
-            }
+                           rctx->tap_pkt->cap, need, rctx->tap_fill);
         }
 
         p = rctx->tap_pkt->data + XNAP_PKT_HEADROOM + rctx->tap_fill;
@@ -2336,7 +2337,7 @@ ngx_http_xngin_tap_copy(ngx_http_xngin_ctx_t *rctx, u_char *pos, size_t n,
         rctx->tap_len += k;
         want -= k;
         room -= k;
-        in->left -= k;
+        tin->left -= k;
     }
 
     if (end) {
@@ -2348,10 +2349,8 @@ ngx_http_xngin_tap_copy(ngx_http_xngin_ctx_t *rctx, u_char *pos, size_t n,
 failed:
 
     /* alloc or queue failure, or the conn died under us
-       (conn_failed may already have run): the agent has no LAST —
-       ABORT the stream and free its slot */
-    rctx->parent->tap_outcome = NGX_HTTP_XNGIN_TAP_ABORTED;
-    ngx_http_xngin_tap_finish(rctx, 1);
+       (conn_failed may already have run) */
+    ngx_http_xngin_tap_abort(rctx);
 }
 
 
@@ -2374,6 +2373,7 @@ ngx_http_xngin_tap_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *rctx,
 {
     ngx_http_xngin_conn_t      *conn = rctx->conn;
     ngx_http_xngin_tap_in_t     tin;
+    ngx_http_xngin_trunc_e      end;
     ngx_chain_t                *cl;
     ngx_buf_t                  *b;
     ngx_uint_t                  last;
@@ -2386,9 +2386,8 @@ ngx_http_xngin_tap_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *rctx,
         for (cl = in; cl; cl = cl->next) {
             b = cl->buf;
             if (b && (b->last_buf || b->last_in_chain)) {
-                if (ngx_http_xngin_tap_hook_done(rctx)) {
-                    ngx_http_xngin_tap_last(rctx,
-                                         ngx_http_xngin_tap_pipe_end(rctx));
+                if (ngx_http_xngin_tap_hook_done(rctx, &end)) {
+                    ngx_http_xngin_tap_last(rctx, end);
                 }
                 break;
             }
@@ -2461,9 +2460,7 @@ ngx_http_xngin_tap_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *rctx,
         }
 
         if (ngx_http_xngin_tap_commit(rctx, 0) != NGX_OK) {
-            /* the agent has no LAST: ABORT the stream, free its slot */
-            rctx->parent->tap_outcome = NGX_HTTP_XNGIN_TAP_ABORTED;
-            ngx_http_xngin_tap_finish(rctx, 1);
+            ngx_http_xngin_tap_abort(rctx);
             return;
         }
     }
@@ -2486,11 +2483,6 @@ ngx_http_xngin_tap_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *rctx,
  * original and return its result unchanged; the client path is not
  * touched.
  */
-
-static ngx_int_t ngx_http_xngin_tap_input_init(void *data);
-static ngx_int_t ngx_http_xngin_tap_input_filter(ngx_event_pipe_t *p,
-    ngx_buf_t *buf);
-
 
 static void
 ngx_http_xngin_tap_hook_noop(void *data)
@@ -2616,32 +2608,35 @@ ngx_http_xngin_tap_unhook(ngx_http_xngin_ctx_t *rctx)
 
 
 /*
- * the upstream that feeds this tap read its body to the end.  A read
- * error after the body's end (the upstream reset the connection once
- * it sent the body) leaves upstream_error set beside upstream_done,
- * and nginx still finalizes the fetch as done: an end here too when
- * the tap has the whole declared body (tap_pipe_end).  fastcgi_keep_
- * conn's "prematurely closed FastCGI stdout" sets both on a body short
- * of its Content-Length
+ * A tap at the upstream input (tap_src_pipe) whose upstream read its
+ * body to the end: 1, and how the tap ends in *end (tap_pipe_end).  A
+ * read error after the body's end (the upstream reset the connection
+ * once it sent the body) leaves upstream_error set beside
+ * upstream_done, and nginx, which tests upstream_done first, still
+ * finalizes the fetch as done: an end here too when the tap has the
+ * whole declared body.  fastcgi_keep_conn's "prematurely closed
+ * FastCGI stdout" sets both on a body short of its Content-Length:
+ * no end here, the tap ends ABORT (LAST|TRUNCATED at its deadline)
  */
 static ngx_uint_t
-ngx_http_xngin_tap_hook_done(ngx_http_xngin_ctx_t *rctx)
+ngx_http_xngin_tap_hook_done(ngx_http_xngin_ctx_t *rctx,
+    ngx_http_xngin_trunc_e *end)
 {
     ngx_http_upstream_t  *u;
 
-    if (rctx->tap_hook == NULL) {
+    if (!rctx->tap_src_pipe || rctx->tap_hook == NULL) {
         return 0;
     }
 
     u = rctx->tap_hook->u;
+    *end = ngx_http_xngin_tap_pipe_end(rctx);
 
     if (ngx_http_xngin_pipe_done(u)) {
         return 1;
     }
 
     return u->buffering && u->pipe != NULL && u->pipe->upstream_error
-           && u->pipe->upstream_done
-           && ngx_http_xngin_tap_pipe_end(rctx) == NGX_HTTP_XNGIN_TRUNC_NONE;
+           && u->pipe->upstream_done && *end == NGX_HTTP_XNGIN_TRUNC_NONE;
 }
 
 
@@ -2649,9 +2644,12 @@ ngx_http_xngin_tap_hook_done(ngx_http_xngin_ctx_t *rctx)
  * How a tap at the upstream input ends once its upstream read the body
  * to the end (tap_hook set): LAST when it copied the whole body, else
  * LAST|TRUNCATED, counted as file (the source had no bytes for the
- * tap): it has fewer bytes than the upstream declared (proxy_method
- * HEAD for a client's GET, a pipe filter that appends its payload other
- * than through p->last_in, a body short of its Content-Length).  A body
+ * tap): it has fewer bytes than the upstream declared, and nginx ended
+ * the fetch with no upstream error (proxy_method HEAD for a client's
+ * GET, a pipe filter that appends its payload other than through
+ * p->last_in).  After an upstream error the callers end the tap here
+ * only on NONE: a body short of its Content-Length ends ABORT instead
+ * (LAST|TRUNCATED at the tap deadline).  A body
  * over the cap never gets here: the copy ended it at the cap.  Never a
  * plain LAST over a body the agent does not have
  */
@@ -2738,11 +2736,19 @@ ngx_http_xngin_tap_input_init(void *data)
  * left p->length at 0 (Content-Length reached, the last chunk), which
  * the pipe turns into upstream_done once the read loop is over.  The
  * fastcgi filter keeps p->length at the bytes it still wants (1 at
- * least) until END_REQUEST.  Ending here, not at the body's last buf,
- * keeps the agent off the client's pace: without sendfile (TLS without
- * kTLS, sendfile off) the copy filter holds the last buf until the
- * client has drained the body.  A body delimited by the upstream's
- * close ends at the last buf, the tap deadline or request cleanup
+ * least) until END_REQUEST.  One corner: the pipe never turns a length
+ * 0 into upstream_done after the call that passes the bytes still
+ * buffered at a read error or the upstream's close, and nginx fails
+ * the fetch while the tap has ended LAST with the whole body.  Only a
+ * filter that keeps p->length at -1 and sets 0 at a parsed end gets
+ * there (Angie's HTTP/3 proxy without a declared length: a trailers
+ * frame); with p->length above 0 the pipe passes those bytes in an
+ * earlier call once there are that many.  Ending here, not at the
+ * body's last buf, keeps the agent off the client's pace: without
+ * sendfile (TLS without kTLS, sendfile off) the copy filter holds the
+ * last buf until the client has drained the body.  A body delimited by
+ * the upstream's close ends at the last buf, the tap deadline or
+ * request cleanup
  */
 static ngx_int_t
 ngx_http_xngin_tap_input_filter(ngx_event_pipe_t *p, ngx_buf_t *buf)
@@ -2813,7 +2819,8 @@ ngx_http_xngin_tap_input_filter(ngx_event_pipe_t *p, ngx_buf_t *buf)
     /* a read error after the body's end (tap_hook_done): only when the
        tap has the whole declared body.  Without a declared length,
        error and an end come together only from a parsed end (the last
-       chunk, the HTTP/2 or HTTP/3 stream end) */
+       chunk, the HTTP/2 or HTTP/3 stream end), but for the corner
+       above */
     if (p->upstream_done || p->length == 0) {
         end = ngx_http_xngin_tap_pipe_end(tap);
 
@@ -3862,7 +3869,8 @@ ngx_http_xngin_resp_dispatch(ngx_http_xngin_ctx_t *rctx)
 static void
 ngx_http_xngin_resp_timeout(ngx_event_t *ev)
 {
-    ngx_http_xngin_ctx_t *rctx = ev->data;
+    ngx_http_xngin_ctx_t    *rctx = ev->data;
+    ngx_http_xngin_trunc_e   end;
 
     if (rctx->state != XNAP_ST_SENT) {
         return;
@@ -3873,11 +3881,11 @@ ngx_http_xngin_resp_timeout(ngx_event_t *ev)
            A tap at the upstream input whose upstream read its body to
            the end (a body delimited by the upstream's close, the client
            still reading) has all of it up to the cap: LAST */
-        ngx_http_xngin_tap_last(rctx,
-                                rctx->tap_src_pipe
-                                && ngx_http_xngin_tap_hook_done(rctx)
-                                ? ngx_http_xngin_tap_pipe_end(rctx)
-                                : NGX_HTTP_XNGIN_TRUNC_TIMEOUT);
+        if (!ngx_http_xngin_tap_hook_done(rctx, &end)) {
+            end = NGX_HTTP_XNGIN_TRUNC_TIMEOUT;
+        }
+
+        ngx_http_xngin_tap_last(rctx, end);
         return;
     }
 
@@ -4390,7 +4398,8 @@ ngx_http_xngin_resp_repl_done(ngx_http_xngin_ctx_t *rctx)
 void
 ngx_http_xngin_resp_abort(ngx_http_xngin_ctx_t *ctx)
 {
-    ngx_http_xngin_ctx_t *rctx = ctx->resp_ctx;
+    ngx_http_xngin_ctx_t    *rctx = ctx->resp_ctx;
+    ngx_http_xngin_trunc_e   end;
 
     if (ctx->resp_counted && ctx->r->main->count > 1) {
         /* teardown while other refs own the request (terminate with
@@ -4408,16 +4417,14 @@ ngx_http_xngin_resp_abort(ngx_http_xngin_ctx_t *ctx)
 
     /* tap_hook: the tap is open (SENT); conn: worker exit detaches
        streams without ending their taps */
-    if (rctx->tap_src_pipe && rctx->conn
-        && ngx_http_xngin_tap_hook_done(rctx))
-    {
+    if (rctx->conn && ngx_http_xngin_tap_hook_done(rctx, &end)) {
         /* the tap copies at the upstream input, and the upstream read
            its body to the end: the agent has all of it, whether the
            client got it or not (a cacheable or stored fetch completes
            after the client left; a Range window or a filter-finalized
            response ended the client's body early).  Queued, not sent,
            as from the body filter */
-        ngx_http_xngin_tap_last(rctx, ngx_http_xngin_tap_pipe_end(rctx));
+        ngx_http_xngin_tap_last(rctx, end);
     }
 
     if (rctx->timer && rctx->timer->timer_set) {

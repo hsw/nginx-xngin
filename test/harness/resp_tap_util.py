@@ -183,6 +183,41 @@ def res_streams(agent, uri_part=None):
     return out
 
 
+def wait_notify(s, uri):
+    """the agent has the response NOTIFY for uri"""
+    st = wait_stats(s.agents[0], lambda x: any(
+        uri in (r.get("uri") or "") for r in x["res_streams"]))
+    assert any(uri in (r.get("uri") or "") for r in st["res_streams"]), \
+        f"no NOTIFY for {uri}"
+
+
+def brief(rs):
+    """streams in one line for an assertion message (pytest shortens a
+    long dict)"""
+    return "; ".join(f"{r.get('uri')} {r.get('status')} len={r['len']}"
+                     + "".join(f" {k}" for k in ("last", "trunc", "aborted")
+                               if r[k])
+                     for r in rs)
+
+
+def check_tap(rs, body, cap):
+    """one stream that carries body up to the cap and ended LAST (with
+    TRUNCATED only when the body is over the cap)"""
+    assert len(rs) == 1, brief(rs)
+    r = rs[0]
+    n = min(cap, len(body))
+    assert r["last"] and not r["aborted"], brief(rs)
+    assert r["len"] == n, (n, brief(rs))
+    assert r["trunc"] == (len(body) > cap), brief(rs)
+    assert r["sha"] == sha(body[:n]), brief(rs)
+
+
+def no_alerts(s):
+    """the stack's error log has no [alert] and no [emerg]"""
+    log = s.error_log()
+    assert "[alert]" not in log and "[emerg]" not in log, log[-2000:]
+
+
 def raw_get(port, path, method="GET", headers=None, timeout=5):
     """one request on a fresh connection; returns (status, headers,
     body, elapsed) — reads a Content-Length or close-delimited body"""

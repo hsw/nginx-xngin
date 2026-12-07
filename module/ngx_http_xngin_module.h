@@ -705,14 +705,12 @@ struct ngx_http_xngin_ctx_s {
                                                 the upstream input: a
                                                 live buffered upstream
                                                 (tap_start) */
-    unsigned                  tap_src_pipe:1; /* the copy runs at the
-                                                upstream input (the pipe
-                                                filter); the body filter
-                                                only watches for the end */
-    unsigned                  tap_full_body:1; /* NOTIFY FULL_BODY: a
-                                                Range window nginx cut
-                                                from the upstream body,
-                                                tapped from byte 0 */
+    /* the copy runs at the upstream input (the pipe filter); the body
+       filter only watches for the end */
+    unsigned                  tap_src_pipe:1;
+    /* NOTIFY FULL_BODY: a Range window nginx cut from the upstream
+       body, tapped from byte 0 */
+    unsigned                  tap_full_body:1;
     unsigned                  tap_outcome:4; /* ngx_http_xngin_tap_e
                                                 (req ctx, set via the
                                                 resp ctx's parent) */
@@ -732,8 +730,7 @@ struct ngx_http_xngin_ctx_s {
                                                 class for the bytes at
                                                 hand or (buffered) the
                                                 declared rest of the
-                                                frame
-                                                (conn_pkt_stage) */
+                                                frame (conn_pkt_stage) */
     ngx_http_xngin_ctx_t     *parent;        /* req ctx, when is_resp */
     ngx_http_xngin_ctx_t     *resp_ctx;      /* resp ctx, when !is_resp */
     ngx_chain_t              *resp_held;
