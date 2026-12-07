@@ -188,7 +188,7 @@ def test_async_step_timeout_does_not_cut_blocking_step(stack):
                         "            xngin_group main timeout=2s;",
               timeout="2s", fail="close").start()
     assert [s.request(f"/b{i}")[0] for i in range(3)] == [200] * 3
-    assert s.agents[1].stats().get("aborts", 0) == 0
+    assert s.agents[1].fresh_stats().get("aborts", 0) == 0
     # the blocking dispatch took the async stream over (no ABORT)
     assert _wait(lambda: _streams(s) == 0)
 
@@ -276,7 +276,7 @@ def test_async_upload_timer_outlives_error_page_hop(stack):
             assert _wait(lambda: _streams(s) == 1)
             # past the step timeout with the upload still running
             time.sleep(0.6)
-            assert s.agents[0].stats().get("aborts", 0) == 0
+            assert s.agents[0].fresh_stats().get("aborts", 0) == 0
             assert _streams(s) == 1
             sock.sendall(b"80\r\n" + b"B" * 128 + b"\r\n")
             assert _wait(lambda: s.agents[0].stats().get("aborts", 0)
@@ -340,17 +340,17 @@ def test_async_discarded_body_released_at_timeout(stack, withhold):
                      deadline=1.5), \
             "stream of a discarded body not ABORTed at the timeout"
         t_abort = time.time() - t0
-        # the ABORT hit the stream the agent was holding
-        assert s.agents[0].stats().get("orphan_aborts", 0) == 0
         assert _streams(s) == 0
         st, n = _recv_response(sock)
         t_end = time.time() - t0
+        # the ABORT hit the stream the agent was holding
+        assert s.agents[0].fresh_stats().get("orphan_aborts", 0) == 0
     finally:
         sock.close()
     assert st == 200 and n == size
     # the slot was freed while the response was still being sent
     assert t_end - t_abort > 1.0, (t_abort, t_end)
-    assert s.agents[0].stats().get("verdicts", 0) == 0
+    assert s.agents[0].fresh_stats().get("verdicts", 0) == 0
     assert "exited on signal" not in s.error_log()
 
 
@@ -390,8 +390,9 @@ def test_async_verdict_does_not_overwrite_response_verdict(stack, req_ms,
     assert st == 200 and len(body) == 512 * 1024
     # the request outlived the late request verdict
     assert time.time() - t0 > 1.2
-    assert s.agents[1].stats().get("res_notifies", 0) >= 1
-    assert s.agents[1].stats().get("verdicts", 0) >= 1
+    st1 = s.agents[1].fresh_stats()
+    assert st1.get("res_notifies", 0) >= 1, st1
+    assert st1.get("verdicts", 0) >= 1, st1
     assert _wait(lambda: s.agents[0].stats().get("verdicts", 0) >= 1)
     vlog = _vlog(s)
     assert "act=allow score=1 reason=resp-ok" in vlog, vlog

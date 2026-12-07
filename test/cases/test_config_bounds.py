@@ -72,7 +72,12 @@ def test_agent_conns_count_every_server(stack):
 
 @pytest.mark.parametrize("value", ["0", "0ms", "601s", "1h"])
 def test_xngin_timeout_out_of_range_rejected(stack, value):
+    # the stack sets it in the server block and in location /
     _fails(stack(agents_rules=[rules()], timeout=value),
+           "must be between 1ms and 10m")
+    # in a location of its own, under a valid server value
+    _fails(stack(agents_rules=[rules()], loc_blocks=(
+        f"location /t {{ xngin_timeout {value}; return 204; }}\n")),
            "must be between 1ms and 10m")
 
 

@@ -199,8 +199,8 @@ def test_renamed_group_resets_alone(stack):
     # the new segment's gauge slots: one conn per worker to the agent
     _wait_gauges(s, lambda d: _gauges(d)[:3] == (4, 0, 0))
 
-    # a group node past a page: the zone size changes with the name
-    long = "L" * 3000
+    # the longest name allowed: the zone size changes with the name
+    long = "L" * 256
     _reload(s, grown.replace("xngin_agent_group lost ",
                              f"xngin_agent_group {long} ")
                     .replace("xngin_group lost;", f"xngin_group {long};"))
@@ -1275,11 +1275,12 @@ def test_prometheus_matches_json(stack, tmp_path):
 def test_prometheus_label_escaping(stack):
     """a group name and an agent address holding a quote, a backslash
     and a newline: escaped in the labels (and in the JSON); multibyte
-    UTF-8 passes as it is. The long name, almost all of it escaped,
-    fills the output buffer's bound for label values (twice their
-    length)"""
+    UTF-8 passes as it is. The name, 256 bytes (the limit) and almost
+    all of it escaped, fills the output buffer's bound for label values
+    (twice their length)"""
     pid, port = os.getpid(), free_port()
-    gname = 'q"b\\s\nn\u00e9\u20ac\U0001f600' + '"\\' * 150
+    gname = 'q"b\\s\nn\u00e9\u20ac\U0001f600' + '"\\' * 120
+    assert len(gname.encode()) == 256
     addr = f'unix:/tmp/xngin-{pid}-q"b\\s-{port}.sock'
 
     def tok(v):
@@ -1297,7 +1298,7 @@ def test_prometheus_label_escaping(stack):
     fams = _prom_parse(text)
     assert _prom_samples(fams) == _prom_expect(doc), text
     assert 'group="q\\"b\\\\s\\nn\u00e9\u20ac\U0001f600' \
-        + '\\"\\\\' * 150 + '"' in text, text
+        + '\\"\\\\' * 120 + '"' in text, text
     assert 'agent="unix:/tmp/xngin-%d-q\\"b\\\\s-%d.sock"' % (pid, port) \
         in text, text
 
