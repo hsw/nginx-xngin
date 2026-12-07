@@ -11,7 +11,6 @@ parent's header storage and must not rewrite the parent's headers.
 
 import json
 import socket
-import time
 
 import pytest
 
@@ -359,8 +358,9 @@ def test_chain_push_after_unset_emptied_tail(stack, raw_backend, pads):
                                 pad + [("x-gone", "1")])
         assert b" 200 " in status.encode(), status
         assert _client_view(json.loads(body)) == want
-    time.sleep(0.7)   # the stub agent rewrites its stats every 0.5 s
-    seen = [h[0] for h in s.agents[1].stats()["last_notify"]["headers"]]
+    # sync chain: step 2's NOTIFY was in before the response came back
+    seen = [h[0] for h in
+            s.agents[1].fresh_stats()["last_notify"]["headers"]]
     assert "x-gone" not in seen
     assert [h for h in seen if h.startswith("x-p")] == [k for k, _ in pad]
     assert "exited on signal" not in s.error_log()

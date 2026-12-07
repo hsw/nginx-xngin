@@ -16,19 +16,16 @@ import http.client
 import socket
 import time
 
+import stacklib
+
 ALLOW = {"default": {"action": "allow"}, "rules": []}
 ASYNC_BODY = ("xngin_mode async; xngin_body_inspect on; "
               "xngin_body_max 128k; ")
 
 
 def _wait(agent, pred, timeout=3.0):
-    """Poll the stub's stats file (rewritten every 0.5 s)."""
-    end = time.time() + timeout
-    st = agent.stats()
-    while not pred(st) and time.time() < end:
-        time.sleep(0.1)
-        st = agent.stats()
-    return st
+    """Poll the stub's stats file; returns the last snapshot."""
+    return stacklib.poll(agent.stats, pred, timeout)
 
 
 def _req_notifies(st):
