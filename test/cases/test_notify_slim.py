@@ -49,7 +49,7 @@ def _conn_survived(s, a, conns):
     st, _, _ = s.request("/after")
     assert st == 200
     _notify_for(a, "/after")
-    assert a.stats()["conns"] == conns
+    assert a.fresh_stats()["conns"] == conns
 
 
 def test_cookie_over_cap_drops_ja4h_raw(stack):
@@ -65,7 +65,7 @@ def test_cookie_over_cap_drops_ja4h_raw(stack):
     assert n["ja4h"]
     assert "ja4h-raw" not in n
     assert any(h[0] == "cookie" and h[1] == cookie for h in n["headers"])
-    _conn_survived(s, a, a.stats()["conns"])
+    _conn_survived(s, a, a.fresh_stats()["conns"])
 
 
 def test_notify_under_cap_keeps_ja4h_raw(stack):
@@ -79,7 +79,7 @@ def test_notify_under_cap_keeps_ja4h_raw(stack):
     n = _notify_for(a, "/k")
     assert n["ja4h"]
     assert "sess=" + "y" * 7500 in n["ja4h-raw"]
-    _conn_survived(s, a, a.stats()["conns"])
+    _conn_survived(s, a, a.fresh_stats()["conns"])
 
 
 def test_big_client_hello_drops_ch_raw(stack):
@@ -97,7 +97,7 @@ def test_big_client_hello_drops_ch_raw(stack):
     assert n["alpn"] == "http/1.1"
     assert "ch-raw" not in n
     assert "fp-skipped" not in n
-    _conn_survived(s, a, a.stats()["conns"])
+    _conn_survived(s, a, a.fresh_stats()["conns"])
 
 
 def test_client_hello_and_cookie_over_cap(stack):
@@ -140,14 +140,14 @@ def test_async_body_slim_over_cap_sends_no_body(stack):
     a = s.agents[0]
     assert s.request("/before")[0] == 200
     _notify_for(a, "/before")
-    conns = a.stats()["conns"]
+    conns = a.fresh_stats()["conns"]
     st, _, _ = s.request("/up", method="POST", data=b"a=" + b"1" * 4000,
                          headers={"x-pad": "p" * 6000, "content-type":
                                   "application/x-www-form-urlencoded"})
     assert st == 200
     _conn_survived(s, a, conns)
     assert s.status()["groups"][0]["shed"] == 1
-    st = a.stats()
+    st = a.fresh_stats()
     assert st["notifies"] == 2                  # /before and /after
     assert st["bodies"] == 0 and st["orphan_bodies"] == 0, st
 

@@ -511,7 +511,7 @@ ngx_http_xngin_cache_store(ngx_http_request_t *r,
         return;
     }
 
-    if (group == NULL || group->len > 256) {
+    if (group == NULL || group->len > XNGIN_GROUP_NAME_MAX) {
         group = NULL;
     }
 

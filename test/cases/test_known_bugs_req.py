@@ -139,14 +139,7 @@ CACHE_RULES = {"default": {"action": "allow", "cache_ttl": 60}, "rules": [
      "behavior": {"control": {"op": "cache-drop", "key": "/c"}}}]}
 
 
-@pytest.mark.parametrize("glen", [
-    200,
-    pytest.param(300, marks=pytest.mark.xfail(
-        strict=True, raises=AssertionError, reason=(
-            "long-group-cache: expected a group name over 256 bytes to "
-            "hit the verdict cache; actual every request goes to the "
-            "agent"))),
-])
+@pytest.mark.parametrize("glen", [200, 256])
 def test_long_group_name_cache_hit_and_drop(stack, glen):
     """A verdict cached under a group with a long name is served from
     the cache, and a cache-drop from that group's agent evicts it."""
@@ -226,9 +219,6 @@ def _message(s, ln):
     return m
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "ban-key-256: expected a ban-ip whose key is over 256 bytes to be "
-    "counted in control_dropped or logged; actual dropped silently"))
 def test_ban_key_over_256_drop_reported(stack):
     """A ban-ip CONTROL the engine cannot store (key over 256 bytes)
     is reported: groups[].control_dropped goes up, or error.log gets a

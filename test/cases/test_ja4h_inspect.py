@@ -81,11 +81,11 @@ def test_ja4h_inspect_off_big_cookie_conn_survives(stack):
     assert st == 200
     n = _notify_for(a, "/a")
     assert "ja4h" not in n
-    conns = a.stats()["conns"]
+    conns = a.fresh_stats()["conns"]
     st, _, _ = s.request("/b")
     assert st == 200
     _notify_for(a, "/b")
-    assert a.stats()["conns"] == conns
+    assert a.fresh_stats()["conns"] == conns
 
 
 def test_ja4h_inspect_off_var_read_before_notify(stack):

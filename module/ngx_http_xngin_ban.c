@@ -433,16 +433,20 @@ ngx_http_xngin_ban_check(ngx_http_xngin_main_conf_t *mmcf, ngx_uint_t kind,
 /* ---------- CONTROL frame (agent-pushed ops, even sids) ---------- */
 
 /* count a CONTROL op that took no effect; log at most once a second
-   per group */
+   per group.  A line error_log filters out does not take the second's
+   slot, so an info drop does not hide a warn one */
 static void
-ngx_http_xngin_control_drop(ngx_http_xngin_conn_t *c, const char *why)
+ngx_http_xngin_control_drop(ngx_http_xngin_conn_t *c, ngx_uint_t level,
+    const char *why)
 {
     ngx_http_xngin_group_t  *g = c->agent->group;
     ngx_atomic_uint_t        n;
 
     n = ngx_http_xngin_stat_inc(&g->stats->control_dropped);
 
-    if (g->control_log == ngx_time()) {
+    if (g->control_log == ngx_time()
+        || ngx_cycle->log->log_level < level)
+    {
         return;
     }
 
@@ -450,13 +454,13 @@ ngx_http_xngin_control_drop(ngx_http_xngin_conn_t *c, const char *why)
 
     if (!ngx_http_xngin_stats_reported(g)) {
         /* no zone node: n is a count shared with other such groups */
-        ngx_log_error(NGX_LOG_WARN, ngx_cycle->log, 0,
+        ngx_log_error(level, ngx_cycle->log, 0,
                       "xngin: CONTROL op from %V %s (group \"%V\")",
                       &c->agent->url_text, why, &g->name);
         return;
     }
 
-    ngx_log_error(NGX_LOG_WARN, ngx_cycle->log, 0,
+    ngx_log_error(level, ngx_cycle->log, 0,
                   "xngin: CONTROL op from %V %s; CONTROL ops "
                   "dropped in group \"%V\": %uA", &c->agent->url_text,
                   why, &g->name, n);
@@ -490,7 +494,7 @@ ngx_http_xngin_control(ngx_http_xngin_conn_t *c, u_char *payload,
         }
 
         if (c->nctl >= c->agent->group->control_rate) {
-            ngx_http_xngin_control_drop(c, "over control_rate");
+            ngx_http_xngin_control_drop(c, NGX_LOG_WARN, "over control_rate");
             return NGX_OK;
         }
 
@@ -498,7 +502,7 @@ ngx_http_xngin_control(ngx_http_xngin_conn_t *c, u_char *payload,
     }
 
     if (malformed) {
-        ngx_http_xngin_control_drop(c, "does not decode");
+        ngx_http_xngin_control_drop(c, NGX_LOG_WARN, "does not decode");
         return NGX_OK;
     }
 
@@ -532,23 +536,35 @@ ngx_http_xngin_control(ngx_http_xngin_conn_t *c, u_char *payload,
     }
 
     if (op.len == 6 && ngx_memcmp(op.data, "ban-ip", 6) == 0) {
+        if (ip.len > XNAP_BAN_MAX_KEY) {
+            ngx_http_xngin_control_drop(c, NGX_LOG_INFO,
+                                        "not stored: ip over 256 bytes");
+            return NGX_OK;
+        }
+
         if (ip.len
             && ngx_http_xngin_ban_add(mmcf, XNAP_BAN_IP, &ip, ttl,
                                       c->agent->group)
                == NGX_DECLINED)
         {
-            ngx_http_xngin_control_drop(c, "not stored: ban store full");
+            ngx_http_xngin_control_drop(c, NGX_LOG_WARN, "not stored: ban store full");
         }
         return NGX_OK;
     }
 
     if (op.len == 7 && ngx_memcmp(op.data, "ban-ja4", 7) == 0) {
+        if (ja4.len > XNAP_BAN_MAX_KEY) {
+            ngx_http_xngin_control_drop(c, NGX_LOG_INFO,
+                                        "not stored: ja4 over 256 bytes");
+            return NGX_OK;
+        }
+
         if (ja4.len
             && ngx_http_xngin_ban_add(mmcf, XNAP_BAN_JA4, &ja4,
                                       ttl, c->agent->group)
                == NGX_DECLINED)
         {
-            ngx_http_xngin_control_drop(c, "not stored: ban store full");
+            ngx_http_xngin_control_drop(c, NGX_LOG_WARN, "not stored: ban store full");
         }
         return NGX_OK;
     }

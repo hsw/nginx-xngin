@@ -132,6 +132,9 @@ typedef ngx_http_core_loc_conf_t  ngx_http_xngin_loc_t;
 /* max_streams bound; each conn's stream table is the next power of two
    >= 2 x its max_streams (16 B a slot: 2 MiB at this bound) */
 #define XNAP_MAX_STREAMS        65536
+/* longest xngin_group name: the verdict cache and the ban store keep it
+   with each entry */
+#define XNGIN_GROUP_NAME_MAX    256
 /* default send_queue: 4 x max_frame x max_streams, at most this (the
    value at 512 streams and 16 KiB frames): it bounds what a stalled
    agent costs, it is no reservation per stream */
