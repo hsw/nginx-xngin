@@ -128,12 +128,14 @@ _DISCON_RULES = {"default": {"action": "allow"}, "rules": [
 
 
 @pytest.mark.parametrize("fail,want", [("close", 503), ("open", 200)])
-def test_discon_fails_in_flight_requests(stack, fail, want):
-    """DISCON from the only agent: the request it answers and another
-    request in flight on the same conn both follow the fail policy at
-    once (err=down), not at xngin_timeout. The engine connects again
-    and the next request gets the agent's verdict."""
-    s = _stack(stack, [_DISCON_RULES], timeout="5s", fail=fail).start()
+def test_discon_drains_in_flight_requests(stack, fail, want):
+    """DISCON from the only agent drains its conn: the request it
+    answers and another request in flight on the same conn, which the
+    agent never answers, keep their streams until xngin_timeout and
+    then follow the fail policy (err=timeout). Once both have ended the
+    conn closes, the engine connects again and the next request gets
+    the agent's verdict."""
+    s = _stack(stack, [_DISCON_RULES], timeout="1s", fail=fail).start()
     a = s.agents[0]
     res = {}
 
@@ -157,8 +159,11 @@ def test_discon_fails_in_flight_requests(stack, fail, want):
     for uri in ("/hang", "/discon"):
         status, end = res[uri]
         assert status == want, (uri, status)
-        assert end - t0 < 2.0, f"{uri} took {end - t0:.2f}s"
-        assert _line(s, uri) == f"{want} err=down agent={a.addr}"
+        # /hang's timeout started before t0, /discon's at it
+        assert end - t0 < 3.0, f"{uri} took {end - t0:.2f}s"
+        assert _line(s, uri) == f"{want} err=timeout agent={a.addr}"
+    took = res["/discon"][1] - t0
+    assert took >= 0.9, f"/discon ended {took:.2f}s after the DISCON"
 
     _wait_reconnected(s, a)
     assert s.request("/after")[0] == 403
@@ -167,17 +172,19 @@ def test_discon_fails_in_flight_requests(stack, fail, want):
 
 
 def test_discon_retries_on_backup_agent(stack):
-    """DISCON from the primary agent: the request it answers is sent
-    again to the backup agent and gets its verdict. The primary
-    connects again and serves the next request."""
+    """DISCON from the primary agent drains its conn: the request it
+    answers keeps its stream until xngin_timeout, then is sent again to
+    the backup agent and gets its verdict. The drained primary conn
+    closes, connects again and serves the next request."""
     backup = {"default": {"action": "deny", "status": 409}, "rules": []}
-    s = _stack(stack, [_DISCON_RULES, backup], timeout="5s", fail="close",
+    s = _stack(stack, [_DISCON_RULES, backup], timeout="1s", fail="close",
                server_suffix=["", " backup"]).start()
     a0, a1 = s.agents
     status, took = _timed(s, "/discon")
     assert status == 409, status
-    assert took < 2.0, f"took {took:.2f}s"
-    assert _line(s, "/discon") == f"409 err=- agent={a1.addr}"
+    assert 0.9 <= took < 3.0, f"took {took:.2f}s"
+    # the retry keeps the timeout that sent it to the backup
+    assert _line(s, "/discon") == f"409 err=timeout agent={a1.addr}"
     assert a0.fresh_stats()["notifies"] == 1
     assert a1.fresh_stats()["notifies"] == 1
 
