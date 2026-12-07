@@ -131,8 +131,7 @@ def test_held_verdict_gets_full_timeout(stack):
     assert _no_ready_conn(s)
     st, took = _timed(s)
     assert st == 403, f"{st} after {took:.2f}s"
-    time.sleep(0.7)                     # stub stats refresh
-    assert s.agents[0].stats().get("notifies", 0) == 1
+    assert s.agents[0].fresh_stats().get("notifies", 0) == 1
     assert _group(s)["held"] == 1
     log = s.wait_log(lambda l: "\n403 " in "\n" + l)
     assert "\n403 " in "\n" + log, log
