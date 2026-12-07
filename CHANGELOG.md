@@ -426,6 +426,11 @@
   (and is not stored) either way
 - `xngin_status` JSON escapes group names and agent addresses; a quote
   or backslash in one produced invalid JSON
+- A DISCON from an agent closed its conn without a word in error.log.
+  The engine now logs the agent, the DISCON's `code` and its `reason`
+  (cut at 256 bytes, bytes outside printable ASCII shown as `?`): at
+  info for code 0 (normal), at warn for any other code, for none, and
+  for a payload that does not decode
 - A verdict with an entry that does not decode (a truncated value, a
   length past the end of the frame or of its KVL, an overlong varint)
   applied the fields read before that entry and dropped the rest; the
