@@ -1834,10 +1834,14 @@ def test_tap_slow_clients_never_starve_requests(stack):
     agent already has (LAST|TRUNCATED).  The send queue is large enough
     that its half mark does not cut them first"""
     src = _big_html() * 40          # ~8 MiB: beyond loopback buffering
+    # the request's NOTIFY queues behind MiBs of tap frames on the one
+    # agent conn: a stub that reads them slower than xngin_timeout on a
+    # busy host would time the request out, which ABORTs its stream
+    # and retries (aborts 1); slots are what this test is about
     be, s = _tap(stack, {"/t/slow": {"headers": {"Content-Type":
                                                  "text/html"},
                                      "body": src}},
-                 extra="xngin_res_body_max 7m;",
+                 extra="xngin_res_body_max 7m;", timeout="10s",
                  group_extra="max_streams 4; send_queue 64m;")
     cs = []
     try:
