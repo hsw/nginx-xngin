@@ -88,6 +88,11 @@ Every value in a KV payload is: `type: u8` then the encoding below.
 UINT32 and UINT64 share one encoding; the engine and the SDKs accept either
 tag for an unsigned field.
 
+Tags 0x0D–0xFF are reserved for later types. A value with a reserved tag is
+encoded as STR and BIN are, varint byte-len + that many bytes, so a decoder
+that does not know the type can step over it; the engine skips such an entry,
+whatever its name, and decodes the rest of the payload.
+
 A STR or KV name that carries request or response data (e.g. header names
 and values, `host`, `uri`, `vars`) is passed as the engine received it and may
 not be valid UTF-8. Agents MUST NOT reject the frame for it; an SDK MAY decode
@@ -175,13 +180,13 @@ v1 is `http-request`:
 | `method`      | STR          |                                           |
 | `scheme`      | STR          | `http` or `https`                         |
 | `host`        | STR          | Host header value, may be empty           |
-| `uri`         | STR          | original request URI incl. args           |
+| `uri`         | STR          | the client's request target, path and query (an absolute-form target's scheme and authority are not included). In a subrequest, and after a `rewrite` or an internal redirect (`try_files`, `index`, `error_page`, a named location), the request's current URI (as rewritten) instead, then `?` and the current args when there are any. The `http-response` NOTIFY (§4.5) always carries the client's target |
 | `http-version`| STR          | `1.0`, `1.1`, `2.0`, `3.0`                |
 | `headers`     | KVL          | lower-cased names; one entry per value    |
-| `src-ip`      | IPV4 / IPV6  |                                           |
-| `src-port`    | UINT64       |                                           |
-| `dst-ip`      | IPV4 / IPV6  | local address, best effort                |
-| `dst-port`    | UINT64       |                                           |
+| `src-ip`      | IPV4 / IPV6  | client address (after `realip`); absent when it is not an IP address (a Unix-socket client) |
+| `src-port`    | UINT64       | present with `src-ip`                     |
+| `dst-ip`      | IPV4 / IPV6  | local address, best effort; absent on a Unix-socket listener, even when `realip` gives the client an IP address |
+| `dst-port`    | UINT64       | present with `dst-ip`                     |
 | `tls`         | TRUE / FALSE |                                           |
 | `tls-version` | STR          | negotiated version, when `tls`            |
 | `sni`         | STR          | client SNI, when `tls` and sent           |
@@ -267,6 +272,11 @@ KV payload:
 
 A VERDICT with no `action` is a protocol error and MUST be treated as `deny 500`
 in blocking mode (fail-closed semantics inside the agent decision itself).
+A VERDICT with an entry that does not decode is a protocol error of another
+kind: the engine applies none of it. A blocking inspection, of the request or
+of a held response, then gets the step's `xngin_fail` policy; for an async
+step the exchange goes on unchanged and only the log records it
+(`err=proto`).
 
 Deny and redirect are terminal answers: the engine owns the response and
 ends the request — the upstream exchange is never started for a request
@@ -348,7 +358,8 @@ With `control_rate` set on the agent group, the engine applies at most
 that many CONTROL frames per conn per second and drops the rest (no
 limit by default). A ban the store has no room for is dropped too: a full
 store evicts the soonest-expiring ban of the same kind (`ban-ip` or
-`ban-ja4`), and with none to evict the new ban is not stored. Dropped ops
+`ban-ja4`), and with none to evict the new ban is not stored. A CONTROL
+frame with an entry that does not decode is dropped as a whole. Dropped ops
 are counted per group in `xngin_status` (`control_dropped`) and logged at
 `warn`, at most once a second per group.
 
@@ -378,6 +389,20 @@ subrequest output (SSI includes, addition-module bodies, `mirror`
 subrequests) passes to the client unseen, and the agent sees the pre-SSI
 template. Whether subrequests are inspected at the *request* (access)
 phase is governed by `xngin_internal` (default on).
+
+With a response cache (`proxy_cache` and the like) hold inspects a
+response when it is fetched and again every cached body it serves and
+would inspect when fetched (not one over the cap under
+`xngin_res_oversize pass` or outside `xngin_response_types`). A tap
+copies a cache miss and a cached body (HIT, STALE, UPDATING,
+REVALIDATED) like any response, so only as far as their bytes pass
+through memory (§4.5.1). Cache fills whose body never passes
+nginx's output filters are not inspected at all: the background cache
+update subrequest, a HEAD nginx converts to GET, and a conditional
+request answered 304 while the upstream 200 is stored. Hold keeps a
+response out of the cache when it answers in its place or passes it
+uninspected before the body has been stored; a tap never changes what
+is stored (config-reference, *Responses and `proxy_cache`*).
 
 BODY frames carry the body as it enters the xngin filter, undecoded: what
 the upstream, `gzip_static` or the content handler produced, before
@@ -414,9 +439,9 @@ engine used to enforce:
 | `status`      | UINT32  | response status; in a tap, the status the client gets |
 | `http-version`| STR     | request HTTP version, as in `http-request`   |
 | `method`      | STR     | original request method                      |
-| `uri`         | STR     | original request URI incl. args              |
+| `uri`         | STR     | the client's request target, path and query, as the `http-request` NOTIFY sends it without a rewrite or internal redirect (§4.1) |
 | `request-id`  | STR     | same id as the matching `http-request`; absent when the request had none |
-| `src-ip`      | IPV4 / IPV6 | client address; absent for a non-IP client (Unix socket) |
+| `src-ip`      | IPV4 / IPV6 | client address (after `realip`); absent when it is not an IP address (a Unix-socket client) |
 | `headers`     | KVL     | response headers, lower-cased names; filtered by `xngin_header_include`/`xngin_header_exclude` except `content-encoding`, which is always sent when present at capture |
 | `content-type`| STR     | response Content-Type, when set; not filtered |
 | `content-length` | UINT64 | response Content-Length, when known; not filtered; absent in a tap when the request carries `Range` and the response is a `200` nginx could range itself |
@@ -511,9 +536,10 @@ The engine sends the NOTIFY with `ASYNC` (+`HAS_BODY` unless the response
 declares an empty body) once the response headers have passed nginx's
 header filters, then copies the first `xngin_res_body_max` body bytes as
 BODY frames, packed up to the frame size, while the response streams to
-the client. Nothing waits for the agent: the client response and the
-upstream request are those of `xngin_response off` — the client's
-`Range` is forwarded, and an upstream `206` is tapped as that window.
+the client. Nothing waits for the agent: the client response, the
+upstream request and what nginx caches are those of `xngin_response
+off` — the client's `Range` is forwarded, and an upstream `206` is
+tapped as that window.
 
 The stream ends with:
 
