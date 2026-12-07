@@ -135,7 +135,7 @@ def test_discon_drains_in_flight_requests(stack, fail, want):
     then follow the fail policy (err=timeout). Once both have ended the
     conn closes, the engine connects again and the next request gets
     the agent's verdict."""
-    s = _stack(stack, [_DISCON_RULES], timeout="1s", fail=fail).start()
+    s = _stack(stack, [_DISCON_RULES], timeout="2s", fail=fail).start()
     a = s.agents[0]
     res = {}
 
@@ -148,22 +148,28 @@ def test_discon_drains_in_flight_requests(stack, fail, want):
     try:
         cs = stacklib.poll(lambda: _conns(s, a.addr),
                            lambda cs: sum(c["streams"] for c in cs) == 1,
-                           3.0)
+                           1.0)
         assert sum(c["streams"] for c in cs) == 1, cs
-        # both clocks run from the request that brings the DISCON
+        # the DISCON comes about 1 s into /hang's 2 s timeout (its
+        # stream was seen just now): /hang can't have timed out and been
+        # retried on the conn before it
+        time.sleep(1.0)
         t0 = time.monotonic()
         st = s.request("/discon")[0]
         res["/discon"] = (st, time.monotonic())
     finally:
         th.join(10)
     for uri in ("/hang", "/discon"):
-        status, end = res[uri]
+        status, _ = res[uri]
         assert status == want, (uri, status)
-        # /hang's timeout started before t0, /discon's at it
-        assert end - t0 < 3.0, f"{uri} took {end - t0:.2f}s"
         assert _line(s, uri) == f"{want} err=timeout agent={a.addr}"
-    took = res["/discon"][1] - t0
-    assert took >= 0.9, f"/discon ended {took:.2f}s after the DISCON"
+    # /hang keeps its own deadline (about t0 + 1 s), the DISCON does not
+    # restart it; /discon waits out its full timeout from t0
+    hang_end = res["/hang"][1] - t0
+    discon_end = res["/discon"][1] - t0
+    assert 0.5 < hang_end < 1.6, f"/hang ended {hang_end:.2f}s after t0"
+    assert 1.9 <= discon_end < 3.5, \
+        f"/discon ended {discon_end:.2f}s after it was sent"
 
     _wait_reconnected(s, a)
     assert s.request("/after")[0] == 403
@@ -182,7 +188,7 @@ def test_discon_retries_on_backup_agent(stack):
     a0, a1 = s.agents
     status, took = _timed(s, "/discon")
     assert status == 409, status
-    assert 0.9 <= took < 3.0, f"took {took:.2f}s"
+    assert 0.9 <= took < 3.0, f"/discon took {took:.2f}s after it was sent"
     # the retry keeps the timeout that sent it to the backup
     assert _line(s, "/discon") == f"409 err=timeout agent={a1.addr}"
     assert a0.fresh_stats()["notifies"] == 1

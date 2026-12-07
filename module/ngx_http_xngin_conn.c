@@ -131,7 +131,9 @@ ngx_http_xngin_conn_drained(ngx_event_t *ev)
 {
     ngx_http_xngin_conn_t  *c = ev->data;
 
-    if (!c->draining || c->down || c->nstreams || c->out) {
+    if (!c->draining || c->down || c->reset || c->nstreams || c->out) {
+        /* reset: the posted flush closes it, with the warning that a
+           stream could not be ended */
         return;
     }
 
