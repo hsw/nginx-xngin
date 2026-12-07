@@ -3,9 +3,10 @@
 ## Setup
 
 You need: an nginx source tarball, clang/gcc, Go 1.22+, the Rust
-toolchain, and Python 3 + pytest. The commands below build and test
-everything; `.github/workflows/ci.yml` has the exact configure flags
-and steps CI runs.
+toolchain, and Python 3 + pytest (add `brotli zstandard h2` for the
+compression and HTTP/2 cases, which skip without them). The commands
+below build and test everything; `.github/workflows/ci.yml` has the
+exact configure flags and steps CI runs.
 
 ```sh
 # build the module against nginx source
@@ -69,6 +70,12 @@ python3 -m pytest test/cases -q -m serial
 - A fixed sleep is fine only where time is what the test checks
   (timers, pacing) or for an absence check with nothing later to
   wait on.
+- A test that pins a peer's premature close (an `"upstream prematurely
+  closed"` error-log line, for one) must close inside the handler with
+  `c.shutdown(socket.SHUT_WR)` right after the last send. The backend's
+  teardown `close()` can lag a descheduled thread by more than the
+  module's fail-close abort (~1ms), which then closes the conn with the
+  FIN unread — the EOF is never processed and the line never appears.
 - Mark a test `@pytest.mark.serial`, with a comment saying why, when
   it fails under other workers' load (CPU pinning, tight timing
   bounds) or tests the serial-only `bind(0)` port path.

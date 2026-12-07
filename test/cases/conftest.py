@@ -7,6 +7,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 "..", "harness"))
 
 import stacklib  # noqa: E402
+from dnsstub import DnsStub  # noqa: E402
 from stacklib import Stack  # noqa: E402
 
 
@@ -72,3 +73,18 @@ def stack(tmp_path):
             errors.append(e)
     if errors:
         raise errors[0]
+
+
+@pytest.fixture
+def dns_stub():
+    """DnsStub(answer) factory: every stub it made stops at teardown"""
+    stubs = []
+
+    def make(answer):
+        d = DnsStub(answer)
+        stubs.append(d)
+        return d
+
+    yield make
+    for d in stubs:
+        d.close()

@@ -86,6 +86,7 @@ held response is stored — allowed ones included. A one-time warning is
 logged per worker the first time this bites. Responses that are never
 held (agent unreachable under `xngin_fail open`, `CAP_RESP` not
 negotiated, `xngin_response` off or `async`) still store normally.
+`proxy_cache` differs: see *Responses and `proxy_cache`*.
 
 **Uninspectable response shapes** (`xngin_response on`): some responses
 cannot be held for a verdict and pass through uninspected under *every*
@@ -93,6 +94,19 @@ fail mode — `xngin_fail` governs agent health (timeout/down), not
 structural uninspectability:
 
 - streamed responses (`proxy_buffering off`, `X-Accel-Buffering: no`)
+  read from a live upstream connection; a cache hit or stale answer in
+  such a location, or a local body reached from it by an internal
+  redirect, is held (but see the next item)
+- the `error_page` page of a response an nginx filter finalized: the
+  not-modified filter's `412` (failed `If-Unmodified-Since` or
+  `If-Match`), `image_filter` and `xslt` errors. Once the NOTIFY is
+  sent, the agent has it headers-only, the page goes out without
+  waiting, and the verdict is ignored, also under `xngin_fail close`.
+  Before that the page is checked like any response: no ready agent in
+  the response group, a NOTIFY that cannot be sent, or a declared
+  length over the cap under `xngin_res_oversize fail` runs the fail
+  policy (`fail close` answers 503 instead of the page, `fail open`
+  sends it)
 - `text/event-stream` (SSE) and `application/grpc*` bodies
 - responses assembled by the `slice` module: subrequest bodies re-enter
   the chain below the response filter, so only slice 1 could ever be
@@ -104,9 +118,12 @@ structural uninspectability:
   client can skip response inspection
 
 Uninspectable-but-failable cases run the fail policy instead:
-dead/saturated RESP conns, bodies over `xngin_res_body_max` under
-`xngin_res_oversize fail`, and the upstream's `206` to the client's
-`Range` under `xngin_res_range fail`.
+dead/saturated RESP conns (but a declared length over
+`xngin_res_body_max` under `xngin_res_oversize pass` passes, except
+the upstream's `206` to the client's `Range` under `xngin_res_range
+fail`), bodies over `xngin_res_body_max` under `xngin_res_oversize
+fail`, and the upstream's `206` to the client's `Range` under
+`xngin_res_range fail`.
 
 **Hold side effects** (`xngin_response on`): 103 Early Hints are
 dropped wherever `xngin_response on` is set. Under `xngin_res_range
@@ -190,9 +207,9 @@ window; `pass` lets the upstream send just the window.
 
 **Async response tap** (`xngin_response async`; wire behaviour: SPEC
 §4.5.1). The tap is passive: the client response, the upstream request
-(`Range` included) and the access-log `$xngin_*` variables are those of
-`xngin_response off` (`$xngin_tap` aside, which reports the tap), and no
-client byte waits for the agent.
+(`Range` included), what nginx caches and the access-log `$xngin_*`
+variables are those of `xngin_response off` (`$xngin_tap` aside, which
+reports the tap), and no client byte waits for the agent.
 
 - Independent of `xngin_enable`, which controls request inspection
   only: a tap needs `xngin_response_group` or `xngin_group`, works under
@@ -218,29 +235,32 @@ client byte waits for the agent.
   room the tap counts as `queue`, when it cannot be queued as
   `aborted`), and the agent's truncated flag, which marks every
   truncation reason. File-backed are:
-  - static files;
-  - cache hits (`proxy_cache`, `fastcgi_cache`, `uwsgi_cache`,
-    `scgi_cache`);
-  - every cacheable cache miss, from byte 0: nginx writes the upstream
-    body to the cache temp file and sends it from there (`proxy_store`
-    too). Both need response buffering; an upstream
+  - every cacheable cache miss (`proxy_cache`, `fastcgi_cache`,
+    `uwsgi_cache`, `scgi_cache`; a `proxy_cache_bypass` refill and
+    `proxy_store` too), from byte 0: nginx writes the upstream body to
+    the cache temp file and sends it from there. The agent gets the
+    headers and an empty `LAST|TRUNCATED`. A miss needs response
+    buffering to become file-backed: an upstream
     `X-Accel-Buffering: no` sends the body from memory and skips the
     cache;
+  - cache hits (`HIT`, `STALE`, `UPDATING`, `REVALIDATED`): the same;
   - a proxied body from where it spilled to a temp file (the client
-    reads slower than the upstream sends and `proxy_buffers` are full).
+    reads slower than the upstream sends and `proxy_buffers` are full);
+  - static files, also after an internal redirect from a proxied
+    response (`X-Accel-Redirect`, `error_page`).
 
   `sendfile off` covers all of them: nginx then reads file bodies into
-  memory before the tap sees them. nginx keeps the setting on the
-  connection and each location it runs sets it again, so a subrequest
-  (a `mirror` target, for one) in a location with `sendfile on` turns
-  it back on for the main response. Setting it at `server` level avoids
-  that.
-  `proxy_max_temp_file_size 0` covers only the spill, and not for a
-  cacheable response, which goes to the cache temp file regardless.
+  memory, at the client's pace, before the tap sees them. nginx keeps
+  the setting on the connection and each location it runs sets it
+  again, so a subrequest (a `mirror` target, for one) in a location
+  with `sendfile on` turns it back on for the main response. Setting it
+  at `server` level avoids that.
   Under TLS without kTLS (HTTP/2 and HTTP/3 included) nginx already
   reads file bodies into memory, so nothing changes there, and the same
   holds for a response a body-rewriting filter handles (`gzip`,
   `gunzip`, `sub_filter`, `ssi`, `charset` recoding).
+  Hold mode (`xngin_response on`) has nginx read such bodies into
+  memory and inspects them.
 - Streamed responses (`proxy_buffering off`, SSE) are tapped as they
   flow, up to the cap or `xngin_tap_timeout`. Not tapped: responses
   assembled by `slice` (warned once per worker), subrequest output, the
@@ -458,6 +478,147 @@ xngin_agent_conns{group="waf",agent="unix:/run/xngin/waf.sock",state="down"} 0
 
 The endpoint works the same on Angie. A scrape config and alert
 examples: `docs/examples.md` §12.
+
+**Which response bodies the async tap sees.** On a client connection
+where nginx uses `sendfile` (`sendfile on`, HTTP/1.x or h2c without
+TLS, or kTLS) and no body-rewriting filter handles the response:
+
+| response | body tapped | how it shows |
+|---|---|---|
+| proxied, buffered, kept in memory (not cacheable, the client keeps up) | in full, up to the cap | `LAST`; past the cap `LAST\|TRUNCATED`, `tap_trunc` |
+| proxied with `proxy_buffering off` or `X-Accel-Buffering: no`, streamed from the upstream | in full, up to the cap, as it streams | as above; `LAST\|TRUNCATED`, `tap_trunc` also at `xngin_tap_timeout` |
+| cacheable cache miss (`proxy_cache_bypass` refill and `proxy_store` too) | no | headers, empty `LAST\|TRUNCATED`, `tap_trunc` |
+| buffered body that spills to `proxy_temp_path` (slow client) | the bytes before the spill point | `LAST\|TRUNCATED`, `tap_trunc` |
+| cache `HIT`, `STALE`, `UPDATING`, `REVALIDATED` (also in a location with `proxy_buffering off` or `proxy_no_cache`) | no | headers, empty `LAST\|TRUNCATED`, `tap_trunc` |
+| static file | no | headers, empty `LAST\|TRUNCATED`, `tap_trunc` |
+| `X-Accel-Redirect` or `error_page` to a file | no | headers, empty `LAST\|TRUNCATED`, `tap_trunc` |
+| subrequests (SSI includes, `mirror`, background cache update) and responses assembled by `slice` | not tapped | no stream, no counter (`slice`: a warning once per worker) |
+
+With `sendfile off`, under TLS without kTLS, or with a body-rewriting
+filter, nginx reads file bodies into memory as the client takes them,
+and every row but the last is tapped like the first.
+
+To inspect every response body:
+
+- `xngin_response on` (hold) on the locations that need it. It holds
+  and inspects every response it can hold, cache hits included, at the
+  cost of holding the response until the verdict. A body over
+  `xngin_res_body_max` follows `xngin_res_oversize` (the default `pass`
+  releases it uninspected); *Uninspectable response shapes* lists the
+  other exceptions, among them filter-finalized error pages, which the
+  agent sees headers-only (with no agent ready they follow the fail
+  policy).
+- A proxied location under async: `proxy_buffering off` keeps a body
+  streamed from the upstream in memory, and it is tapped up to the cap.
+  It rules out response buffering (nginx reads the upstream at the
+  client's pace) and stops the location from filling the cache, but
+  not from looking it up: with `proxy_cache` on a zone another location
+  fills, a hit is sent from the cache file and not tapped. Leave
+  `proxy_cache` off, or bypass the lookup with `proxy_cache_bypass`.
+  All of this holds only while buffering stays off: an upstream that
+  answers `X-Accel-Buffering: yes` turns it back on for that response,
+  which nginx then buffers like any other (a cacheable one is stored
+  and sent from the cache temp file, an uncached one can spill to a
+  temp file), and on a `sendfile` connection the tap ends at the first
+  file buf. Add
+  `proxy_ignore_headers X-Accel-Buffering` where the setting must hold.
+- `proxy_max_temp_file_size 0` stops the spill: nginx reads the
+  upstream at the client's pace, and the tap sees the body up to the
+  cap. It does not help a cacheable miss, which nginx writes to the
+  cache temp file whatever the limit.
+- `sendfile off` has nginx read file bodies into memory for every
+  response of the location, cache misses and hits included; the client
+  is then sent the body from memory, not with `sendfile`.
+- A cacheable miss under async on a `sendfile` connection: apart from
+  hold mode and `sendfile off`, only a response nginx does not store is
+  tapped. `proxy_no_cache` with a condition that matches the requests
+  that must be inspected keeps those responses out of the cache, so
+  they are tapped like an uncached response (which can still spill, see
+  above). `proxy_no_cache` governs storage only: pair it with
+  `proxy_cache_bypass`, which governs the lookup, on the same condition
+  so they are not served from the cache either. `proxy_cache_bypass`
+  alone does not help: nginx stores the refetched response and sends it
+  from the cache temp file.
+
+Under async, all of these but hold have the tap follow the client: with
+`proxy_buffering off`, `proxy_max_temp_file_size 0`, `sendfile off` or
+TLS without kTLS a client that reads slowly enough keeps the tap open
+past `xngin_tap_timeout`, which ends it `LAST|TRUNCATED` (`tap_trunc`).
+Hold reads the whole body before the client gets any of it.
+
+**Responses and `proxy_cache`** (`fastcgi_cache`, `uwsgi_cache` and
+`scgi_cache` alike).
+
+- `xngin_response async` never changes what nginx stores or serves. It
+  taps a cache miss and an answer from the cache file
+  (`$upstream_cache_status` `HIT`, `STALE`, `UPDATING`, `REVALIDATED`)
+  like any other response. On a `sendfile` connection both are
+  file-backed: the agent gets the headers and an empty
+  `LAST|TRUNCATED`, counted in `tap_trunc` (see *Which response bodies
+  the async tap sees*).
+- `xngin_response on` holds a cached body like any other response: a
+  response the location inspects is inspected when it is fetched, and
+  every hit through a held location that hold inspects is inspected
+  again and gets a fresh verdict, which may differ from the one at
+  fetch time when the request or the agent's policy differs. A hit hold does not inspect at all
+  (over the cap under `xngin_res_oversize pass`, a type outside
+  `xngin_response_types`) gets no verdict. nginx stores the upstream
+  body once it has read all of it. A response the module passes
+  uninspected or answers in place of before that point is not stored:
+  a body over `xngin_res_body_max` under `xngin_res_oversize pass`
+  (declared, whether or not an agent can take it; or found mid-body), the
+  `xngin_fail` policy at header time (either fail mode: no agent can
+  serve, the NOTIFY cannot be sent, or a declared length over the cap
+  under `xngin_res_oversize fail`), a deny, redirect or replacement
+  verdict that comes while the body is still downloading, the agent
+  conn lost mid-download, and a request verdict that replaces the body
+  (`res-body`). nginx then deletes the cache temp file (of a
+  `proxy_cache_bypass` fill too) and releases the entry, so a
+  `proxy_cache_lock` waiter fetches it itself.
+  An outcome known only after the body ended is stored as fetched: an
+  allowed response, a verdict on the complete body (deny included), and
+  the `xngin_fail` policy when the verdict does not come.
+
+**Invariant exceptions**: responses stored, and then served from the
+cache, without a complete inspection. The module does not mark them;
+the general tap counters are the only trace.
+
+- Under async, a cacheable miss on a `sendfile` connection: the agent
+  gets its headers only (`tap_trunc`), and so do its hits.
+- An async tap that did not finish: `xngin_tap_timeout`, the send-queue
+  mark, a tap skipped for lack of room (`tap_dropped`), the agent conn
+  lost, the request aborted. The response is stored as fetched; its
+  hits are tapped like any other response.
+- A cache miss requested with `Range` that nginx ranges itself (the
+  upstream sends `Accept-Ranges`): nginx fetches and stores the whole
+  body, and the tap sees at most the client's window (none on a
+  `sendfile` connection). With several ranges (`multipart/byteranges`)
+  the tap is dropped at the start (`tap_dropped`) and sees nothing.
+- Under async, a request verdict that replaces the body (`res-body`):
+  the upstream body is fetched and stored, but not tapped.
+- Responses a location does not inspect at all are stored and served
+  exactly as without xngin: types outside `xngin_response_types` and
+  responses assembled by `slice` in both modes; under `xngin_response
+  on` also SSE and gRPC bodies and responses of a group whose agents do
+  not take response inspection, which pass through unheld.
+- Background cache update (`proxy_cache_background_update on`): the
+  refresh runs as a subrequest whose body never passes the output
+  filters, so the refreshed body is stored uninspected in both modes.
+  Held hits inspect it. With `proxy_cache_background_update off` the
+  request that finds the entry expired fetches it and is inspected as
+  a miss.
+- Fills whose body never reaches the client: a `HEAD` nginx converts
+  to `GET` (`proxy_cache_convert_head on`, the default) and a
+  conditional request nginx answers `304` while it stores the upstream
+  `200`. The body is stored uninspected; a held location inspects it on
+  its first hit.
+- The `xngin_fail` policy of a held response that runs after the body
+  ended (the verdict did not come) leaves the body stored uninspected;
+  held hits inspect it again.
+- A location without xngin (or with `xngin_response off`) that shares
+  the zone and key serves whatever is stored, a body a held location
+  denies included, and stores what it fetches uninspected. Give
+  inspected locations a zone or key of their own.
 
 ## Agent group directives
 
