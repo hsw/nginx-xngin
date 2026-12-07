@@ -309,6 +309,8 @@ sent once per conn; the engine closes a conn that sends a second one.
 
 `DISCON` KV: `code` UINT32 (0=normal, 1=protocol error, 2=overloaded),
 `reason` STR.
+The engine logs a DISCON's code and reason and closes the conn; the
+streams on it are handled as after a read failure (§7).
 
 `PING`/`PONG` KV: `data` BIN — echoed verbatim. Used for health and RTT.
 The engine keeps at most one PONG queued per conn and queues none while the
