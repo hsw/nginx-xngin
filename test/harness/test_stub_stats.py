@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import sys
+import threading
 import time
 
 import pytest
@@ -49,13 +50,15 @@ def agents():
             pass
 
 
-def _read_loop(path, secs, check=None):
-    """read the stats file in a tight loop; every read must parse.
-    check(snapshot) runs on each one as it is read, so no snapshot (a
-    big one is MiBs) is kept; returns the seqs read"""
+def _read_loop(path, done, secs=20.0, check=None):
+    """read the stats file in a tight loop until done(seqs) holds or
+    secs pass; every read must parse. check(snapshot) runs on each one
+    as it is read, so no snapshot (a big one is MiBs) is kept; returns
+    the seqs read. The deadline is only a cap: a slow runner reads for
+    longer instead of seeing fewer writes in a fixed window"""
     seqs = []
     deadline = time.monotonic() + secs
-    while time.monotonic() < deadline:
+    while time.monotonic() < deadline and not (seqs and done(seqs)):
         try:
             with open(path) as f:
                 text = f.read()
@@ -76,9 +79,9 @@ def test_stats_never_partial_and_seq_advances(tmp_path, agents):
     a = stacklib.Agent(str(tmp_path), 0, ALLOW)
     agents.append(a)
     a.start(str(tmp_path))
-    seqs = _read_loop(a.stats_file, 2.0)
+    seqs = _read_loop(a.stats_file, lambda s: len(set(s)) >= 21)
     assert seqs == sorted(seqs), "seq went backwards"
-    assert seqs[-1] - seqs[0] >= 20, (seqs[0], seqs[-1])
+    assert len(set(seqs)) >= 21, (seqs[0], seqs[-1], len(set(seqs)))
 
 
 def test_big_stats_never_partial(tmp_path, agents):
@@ -89,17 +92,21 @@ def test_big_stats_never_partial(tmp_path, agents):
              "--rules", a.rules_file, "--stats", a.stats_file]
     agents.append(a)
     a.start(str(tmp_path))
-    bodies = [0]
+    # distinct published snapshots that carried a whole big body; once
+    # one has, every later snapshot must carry one too
+    bodies = set()
 
     def whole_body(snap):
         b = snap.get("last_body")
         if b:
             assert len(b) == 4 << 20 and b == b[0] * len(b)
-            bodies[0] += 1
-    seqs = _read_loop(a.stats_file, 2.0, whole_body)
-    assert bodies[0] >= 5, bodies[0]
+            bodies.add(snap["seq"])
+        else:
+            assert not bodies, f"seq {snap['seq']} lost the body"
+    seqs = _read_loop(a.stats_file, lambda s: len(bodies) >= 5,
+                      check=whole_body)
+    assert len(bodies) >= 5, len(bodies)
     assert seqs == sorted(seqs), "seq went backwards"
-    assert len(set(seqs)) >= 5, len(set(seqs))
 
 
 class _FlakyOs:
@@ -109,6 +116,7 @@ class _FlakyOs:
     def __init__(self):
         self.calls = 0
         self.published = []
+        self.errors = []
 
     def __getattr__(self, name):
         return getattr(os, name)
@@ -118,8 +126,11 @@ class _FlakyOs:
         if self.calls % 2 == 0:
             raise OSError("injected write failure")
         os.replace(src, dst)
-        with open(dst) as f:
-            self.published.append(json.load(f)["seq"])
+        try:
+            with open(dst) as f:
+                self.published.append(json.load(f)["seq"])
+        except Exception as e:  # the writer swallows errors: keep it
+            self.errors.append(repr(e))
 
 
 def test_failed_write_takes_no_seq(tmp_path, monkeypatch):
@@ -131,14 +142,33 @@ def test_failed_write_takes_no_seq(tmp_path, monkeypatch):
     monkeypatch.setattr(stub_agent, "os", flaky)
     monkeypatch.setattr(stub_agent, "STATS_PERIOD", 0.005)
 
+    # 7 attempts: 4 published around 3 injected failures, the last one
+    # after the third failure. Run until then, not for a fixed window (a
+    # slow runner fits fewer 5 ms periods in any wall time), in a thread
+    # so a writer that stops yielding fails the test instead of hanging it
+    early = []
+
     async def run():
+        w = asyncio.ensure_future(
+            stub_agent.stats_writer(str(tmp_path / "stats.json")))
+        while flaky.calls < 7 and not w.done():
+            await asyncio.sleep(0.01)
+        if w.done():
+            early.append(repr(w.exception()))
+            return
+        w.cancel()
         try:
-            await asyncio.wait_for(
-                stub_agent.stats_writer(str(tmp_path / "stats.json")), 0.3)
-        except TimeoutError:
+            await w
+        except asyncio.CancelledError:
             pass
-    asyncio.run(run())
-    assert flaky.calls >= 6, flaky.calls
+    t = threading.Thread(target=asyncio.run, args=(run(),), daemon=True)
+    t.start()
+    t.join(10)
+    assert not t.is_alive(), f"writer stuck after {flaky.calls} writes"
+    assert not early, f"writer ended by itself: {early}"
+    assert not flaky.errors, flaky.errors
+    assert flaky.calls >= 7 and len(flaky.published) >= 4, \
+        (flaky.calls, flaky.published)
     pub = flaky.published
     assert pub == list(range(1, len(pub) + 1)), pub
 
