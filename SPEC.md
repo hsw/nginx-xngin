@@ -390,6 +390,20 @@ subrequests) passes to the client unseen, and the agent sees the pre-SSI
 template. Whether subrequests are inspected at the *request* (access)
 phase is governed by `xngin_internal` (default on).
 
+With a response cache (`proxy_cache` and the like) hold inspects a
+response when it is fetched and again every cached body it serves and
+would inspect when fetched (not one over the cap under
+`xngin_res_oversize pass` or outside `xngin_response_types`). A tap
+copies a cache miss and a cached body (HIT, STALE, UPDATING,
+REVALIDATED) like any response, so only as far as their bytes pass
+through memory (§4.5.1). Cache fills whose body never passes
+nginx's output filters are not inspected at all: the background cache
+update subrequest, a HEAD nginx converts to GET, and a conditional
+request answered 304 while the upstream 200 is stored. Hold keeps a
+response out of the cache when it answers in its place or passes it
+uninspected before the body has been stored; a tap never changes what
+is stored (config-reference, *Responses and `proxy_cache`*).
+
 BODY frames carry the body as it enters the xngin filter, undecoded: what
 the upstream, `gzip_static` or the content handler produced, before
 nginx's later output filters (`add_header`/`expires`, `gunzip`,
@@ -522,9 +536,10 @@ The engine sends the NOTIFY with `ASYNC` (+`HAS_BODY` unless the response
 declares an empty body) once the response headers have passed nginx's
 header filters, then copies the first `xngin_res_body_max` body bytes as
 BODY frames, packed up to the frame size, while the response streams to
-the client. Nothing waits for the agent: the client response and the
-upstream request are those of `xngin_response off` — the client's
-`Range` is forwarded, and an upstream `206` is tapped as that window.
+the client. Nothing waits for the agent: the client response, the
+upstream request and what nginx caches are those of `xngin_response
+off` — the client's `Range` is forwarded, and an upstream `206` is
+tapped as that window.
 
 The stream ends with:
 

@@ -3,9 +3,10 @@
 ## Setup
 
 You need: an nginx source tarball, clang/gcc, Go 1.22+, the Rust
-toolchain, and Python 3 + pytest. The commands below build and test
-everything; `.github/workflows/ci.yml` has the exact configure flags
-and steps CI runs.
+toolchain, and Python 3 + pytest (add `brotli zstandard h2` for the
+compression and HTTP/2 cases, which skip without them). The commands
+below build and test everything; `.github/workflows/ci.yml` has the
+exact configure flags and steps CI runs.
 
 ```sh
 # build the module against nginx source
