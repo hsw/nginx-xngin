@@ -295,14 +295,20 @@ def _fail_close_stack(stack, raw_backend, cause, extra="", gone=False,
     h = slow_handler(head, pieces, gap=8)
     if gone:
         # the premature close must reach the conn while it still reads:
-        # the backend's teardown close can lag a descheduled thread, and
-        # the fail-close abort (~1ms) then closes the conn first — the
-        # EOF is never read and "upstream prematurely closed" is never
-        # logged.  Half-close inside the handler, right after the last
-        # byte, so the FIN queues behind the body
+        # the fail-close abort (~1ms after the headers, or after the
+        # over-cap bytes) closes it with an unread FIN, and "upstream
+        # prematurely closed" is never logged.  A half-close right after
+        # the last send can still come too late from a descheduled
+        # backend thread, so the socket is corked: the kernel holds the
+        # last partial segment (the headers alone; the over-cap
+        # chunk's tail, the bytes before it staying under the cap)
+        # until the half-close, which sends it with the FIN
         inner = h
 
         def h(c, req):
+            cork = getattr(socket, "TCP_CORK", None)
+            if cork is not None:
+                c.setsockopt(socket.IPPROTO_TCP, cork, 1)
             inner(c, req)
             c.shutdown(socket.SHUT_WR)
     be = raw_backend({"/fc": h})
