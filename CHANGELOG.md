@@ -477,7 +477,9 @@
   for a ClientHello near the 64 KiB capture cap, so a client holding
   many such handshakes open grew the worker by that much each. The
   parse now keeps only the fingerprint's parts and frees the rest at
-  once
+  once. JA4 is also no longer computed for a request NOTIFY or a
+  `$xngin_ja4`/`$xngin_ja4one` read on a server without
+  `xngin_tls_inspect`, where neither carries it
 - An allowed subrequest that was the active request (an
   `auth_request`, the first SSI include) was run a second time after
   the verdict resumed it. On freenginx 1.30 an included file served
