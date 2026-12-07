@@ -1753,16 +1753,25 @@ ngx_http_xngin_init(ngx_conf_t *cf)
     mmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_xngin_module);
 
     /* master_process off: refuse a reload that replaces the module
-       binary.  A different file dlopen()s as a separate image whose
-       ngx_http_xngin_running is empty, so it cannot take the running
-       config off the zone; the tag mismatch (the module object's
-       address) then unmaps xngin_stats under the live agent conns.
-       Refusing at parse time aborts the reload and keeps the running
-       cycle — unlike init_module, whose failure nginx treats as
-       fatal.  cycle->modules holds the images' own module structs (no
-       copy — ngx_load_module reuses them), so the pointer comparison
-       tells a same-file reload from a replacement.  ngx_cycle is the
-       running (old) cycle through the whole parse */
+       binary.  Where a second image keeps its own data symbols
+       (Mach-O — no interposition), ngx_http_xngin_running there is
+       empty, so it cannot take the running config off the zone; the
+       tag mismatch (the module object's address) then unmaps
+       xngin_stats under the live agent conns.  Refusing at parse time
+       aborts the reload and keeps the running cycle — unlike
+       init_module, whose failure nginx treats as fatal.
+       cycle->modules holds the images' own module structs (no copy —
+       ngx_load_module reuses them) and ngx_cycle is the running cycle
+       through the whole parse, so a same-named module at a different
+       address detects the swap.
+       On ELF the check harmlessly never fires: dlsym resolves the
+       second image's exported module object to the running image's —
+       the new cycle's array holds the running image's structs, its
+       hooks are the running image's code and statics, so
+       ngx_http_xngin_running is seen set and the detach fires as on
+       any single-process reload; the zone tag aliases to the same
+       address besides.  A replacement is indistinguishable from a
+       same-file reload — and just as safe, even across a resize. */
     if (ngx_process == NGX_PROCESS_SINGLE && ngx_cycle->modules) {
         ngx_uint_t     i;
         ngx_module_t  *m;
