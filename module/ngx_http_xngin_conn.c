@@ -67,6 +67,46 @@ xnap_enc_kv_str(u_char *p, const char *name, u_char *val, size_t len)
 }
 
 
+/* ---------- agent conn gauges ---------- */
+
+/* move this worker's gauge slot of the conn's agent by what changed
+   since the last call: idempotent, so it is called after every change
+   of ready, down, nstreams or out_bytes.  Single writer: plain
+   stores; unsigned wrap-around makes a negative delta a subtraction */
+static ngx_inline void
+ngx_http_xngin_conn_gauge(ngx_http_xngin_conn_t *c)
+{
+    ngx_http_xngin_gauge_t  *s;
+
+    s = c->agent->gauge;
+    if (s == NULL) {
+        return;
+    }
+
+    if (c->gauge_ready != c->ready) {
+        s->ready += c->ready ? 1 : (ngx_atomic_uint_t) -1;
+        c->gauge_ready = c->ready;
+    }
+
+    if (c->gauge_down != c->down) {
+        s->down += c->down ? 1 : (ngx_atomic_uint_t) -1;
+        c->gauge_down = c->down;
+    }
+
+    if (c->gauge_streams != c->nstreams) {
+        s->streams += (ngx_atomic_uint_t) c->nstreams
+                      - (ngx_atomic_uint_t) c->gauge_streams;
+        c->gauge_streams = c->nstreams;
+    }
+
+    if (c->gauge_queued != c->out_bytes) {
+        s->queued += (ngx_atomic_uint_t) c->out_bytes
+                     - (ngx_atomic_uint_t) c->gauge_queued;
+        c->gauge_queued = c->out_bytes;
+    }
+}
+
+
 /* ---------- stream table (open addressing, backward-shift del) ---------- */
 
 /* the table is a power of two >= 2 x max_streams_conf, so it is never
@@ -97,6 +137,7 @@ ngx_http_xngin_stream_add(ngx_http_xngin_conn_t *c, uint64_t sid,
             st->id = sid;
             st->ctx = ctx;
             c->nstreams++;
+            ngx_http_xngin_conn_gauge(c);
             return;
         }
     }
@@ -165,6 +206,7 @@ ngx_http_xngin_stream_del(ngx_http_xngin_conn_t *c, uint64_t sid)
     st->ctx = NULL;
     if (c->nstreams) {
         c->nstreams--;
+        ngx_http_xngin_conn_gauge(c);
     }
 
     /* backward-shift the rest of the cluster (Knuth 6.4R): an entry
@@ -418,11 +460,13 @@ ngx_http_xngin_conn_connect(ngx_http_xngin_conn_t *c)
 
     if (addr == NULL) {
         c->down = 1;
+        ngx_http_xngin_conn_gauge(c);
         ngx_add_timer(c->timer, XNAP_RECONNECT_DELAY);
         return;
     }
 
     c->down = 0;   /* attempting connect */
+    ngx_http_xngin_conn_gauge(c);
 
     pc = &c->pc;
     ngx_memzero(pc, sizeof(ngx_peer_connection_t));
@@ -448,6 +492,7 @@ ngx_http_xngin_conn_connect(ngx_http_xngin_conn_t *c)
                       "xngin: connect to agent %V failed", &c->agent->url_text);
         c->down = 1;
         c->attempt_failed = 1;
+        ngx_http_xngin_conn_gauge(c);
         ngx_add_timer(c->timer, XNAP_RECONNECT_DELAY);
         return;
     }
@@ -698,6 +743,7 @@ ngx_http_xngin_out_consume(ngx_http_xngin_conn_t *c, size_t n)
     size_t           i;
 
     c->out_bytes -= n;
+    ngx_http_xngin_conn_gauge(c);
 
     while (c->out && n > 0) {
         pkt = c->out;
@@ -791,6 +837,7 @@ ngx_http_xngin_conn_queue(ngx_http_xngin_conn_t *c, u_char type,
     pkt->frame = pkt->data;
 
     c->out_bytes += pkt->last - pkt->pos;
+    ngx_http_xngin_conn_gauge(c);
     pkt->charge = sizeof(ngx_xnap_pkt_t) + pkt->cap;
     c->out_mem += pkt->charge;
 
@@ -860,6 +907,7 @@ ngx_http_xngin_conn_queue_head(ngx_http_xngin_conn_t *c, u_char type,
     }
     c->out_req += pkt->last - pkt->pos;
     c->out_bytes += pkt->last - pkt->pos;
+    ngx_http_xngin_conn_gauge(c);
     pkt->charge = sizeof(ngx_xnap_pkt_t) + pkt->cap;
     c->out_mem += pkt->charge;
     pkt->tap = 0;
@@ -974,6 +1022,7 @@ ngx_http_xngin_conn_queue_ref(ngx_http_xngin_conn_t *c, u_char type,
     ext->owner = owner;
 
     c->out_bytes += (pkt->last - pkt->pos) + (ext->last - ext->pos);
+    ngx_http_xngin_conn_gauge(c);
     pkt->charge = sizeof(ngx_xnap_pkt_t) + pkt->cap;
     ext->charge = sizeof(ngx_xnap_pkt_t) + len;
     c->out_mem += pkt->charge + ext->charge;
@@ -1201,6 +1250,7 @@ ngx_http_xngin_conn_pkt_commit(ngx_http_xngin_conn_t *c, ngx_xnap_pkt_t *pkt,
     pkt->last = payload + payload_len;
 
     c->out_bytes += pkt->last - pkt->pos;
+    ngx_http_xngin_conn_gauge(c);
     pkt->charge = sizeof(ngx_xnap_pkt_t) + pkt->cap;
     c->out_mem += pkt->charge;
 
@@ -1687,13 +1737,20 @@ ngx_http_xngin_conn_frame(ngx_http_xngin_conn_t *c, u_char type,
     uint64_t               ms = 0;
     uint64_t               mf = XNAP_DEFAULT_MAX_FRAME;
     uint32_t               caps = 0;
+    ngx_int_t              kv = NGX_OK;
 
     /* the KV frames the engine decodes: a KVL past the nesting cap
-       makes the frame malformed (SPEC §3.2), like a bad header */
-    if ((type == XNAP_FRAME_AGENT_HELLO || type == XNAP_FRAME_VERDICT
-         || type == XNAP_FRAME_CONTROL)
-        && ngx_xnap_kvl_depth_check(payload, len) != NGX_OK)
+       makes the frame malformed (SPEC §3.2), like a bad header.  A
+       VERDICT or CONTROL with an entry that does not decode is dropped
+       instead, a VERDICT failing its request (the frame boundary still
+       holds, the conn stays); an AGENT_HELLO fails the handshake */
+    if (type == XNAP_FRAME_AGENT_HELLO || type == XNAP_FRAME_VERDICT
+        || type == XNAP_FRAME_CONTROL)
     {
+        kv = ngx_xnap_kv_check(payload, len);
+    }
+
+    if (kv == NGX_ERROR) {
         ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
                       "xngin: KVL nested deeper than %d levels in "
                       "frame type %d from %V",
@@ -1718,6 +1775,10 @@ ngx_http_xngin_conn_frame(ngx_http_xngin_conn_t *c, u_char type,
         rb.err = 0;
 
         while (ngx_xnap_rbuf_kv(&rb, &name, &v) == NGX_OK) {
+            if (ngx_xnap_kv_reserved(ngx_cycle->log, &name, &v)) {
+                continue;
+            }
+
             if (name.len == 7 && ngx_memcmp(name.data, "version", 7) == 0) {
                 ver = v.u;
             } else if (name.len == 11
@@ -1733,6 +1794,13 @@ ngx_http_xngin_conn_frame(ngx_http_xngin_conn_t *c, u_char type,
             {
                 caps = (uint32_t) v.u;
             }
+        }
+
+        if (kv == NGX_DECLINED) {
+            ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
+                          "xngin: AGENT_HELLO from %V does not decode",
+                          &c->agent->url_text);
+            return NGX_ERROR;
         }
 
         if (rb.err || ver != XNAP_VERSION) {
@@ -1761,6 +1829,7 @@ ngx_http_xngin_conn_frame(ngx_http_xngin_conn_t *c, u_char type,
         c->ready = 1;
         c->down = 0;
         c->attempt_failed = 0;
+        ngx_http_xngin_conn_gauge(c);
         c->missed_pongs = 0;
         ngx_add_timer(c->timer, c->agent->group->ping_interval);
 
@@ -1778,9 +1847,11 @@ ngx_http_xngin_conn_frame(ngx_http_xngin_conn_t *c, u_char type,
         }
         ctx->rx_us = c->rx_us;  /* recv time of the delivering read event */
         if (ctx->is_resp) {
-            return ngx_http_xngin_resp_verdict(c, ctx, sid, payload, len);
+            return ngx_http_xngin_resp_verdict(c, ctx, sid, payload, len,
+                                               kv == NGX_DECLINED);
         }
-        return ngx_http_xngin_verdict(c, ctx, sid, payload, len);
+        return ngx_http_xngin_verdict(c, ctx, sid, payload, len,
+                                      kv == NGX_DECLINED);
 
     case XNAP_FRAME_PING:
         /* one PONG queued at a time, and none over the send-queue
@@ -1805,7 +1876,7 @@ ngx_http_xngin_conn_frame(ngx_http_xngin_conn_t *c, u_char type,
                           "AGENT_HELLO", &c->agent->url_text);
             return NGX_OK;
         }
-        return ngx_http_xngin_control(c, payload, len);
+        return ngx_http_xngin_control(c, payload, len, kv == NGX_DECLINED);
 
     case XNAP_FRAME_BODY:
         /* agent-pushed replacement body on a body-stream stream */
@@ -2116,6 +2187,7 @@ ngx_http_xngin_conn_close(ngx_http_xngin_conn_t *c)
 
     /* fail in-flight streams, then wipe the table */
     ngx_http_xngin_conn_fail_streams(c);
+    ngx_http_xngin_conn_gauge(c);
 
     if (c->timer->timer_set) {
         ngx_del_timer(c->timer);

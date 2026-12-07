@@ -3,6 +3,7 @@ response: the response ends at the headers. No held, replacement or
 still-arriving upstream body byte may follow them, or the next response
 on the keep-alive connection starts with those bytes."""
 
+import threading
 import time
 
 import pytest
@@ -100,8 +101,66 @@ def test_early_allow_status_header_only_drops_upstream_tail(
                                       "status": status}}])
     s = stack(agents_rules=[r], loc_blocks=blocks).start()
     wire, _, _ = raw_exchange(s.listen_port, PIPE, timeout=5.0)
+    # strict whatever the status: no upstream tail, no injected response
+    assert b"zzzz" not in wire, wire[:300]
+    assert b"X-Injected" not in wire and b"PWNED" not in wire, wire[:300]
+    _check(wire, status)
+
+
+@pytest.mark.parametrize("status", [204, 304])
+def test_early_allow_after_first_body_chunk_drops_upstream_tail(
+        stack, raw_backend, status):
+    """The same early allow, sent by the agent once the first held body
+    chunk reaches it. The upstream holds the rest back until the client
+    has the header-only response, so nginx has handled the verdict
+    while the tail was still to come: strict, no race. The module stops
+    the upstream there, so the tail may never be read; none of it may
+    reach the client. A 503 or a missing header-only response fails."""
+    total, pieces = 200000, 5
+    head = (b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n"
+            b"Content-Length: %d\r\nConnection: close\r\n\r\n" % total)
+    body = INJECT + b"z" * (total - len(INJECT))
+    step = total // pieces
+    parts = [body[i:i + step] for i in range(0, total, step)]
+    gate, done = threading.Event(), threading.Event()
+    tail = {}
+
+    def gated(c, _req):
+        try:
+            c.sendall(head + parts[0])
+            tail["gated"] = gate.wait(5.0)
+            for p in parts[1:]:
+                time.sleep(0.05)
+                c.sendall(p)    # nginx stops the upstream: ends here
+        finally:
+            done.set()
+
+    def head_seen(buf):
+        if b"\r\n\r\n" in buf:
+            gate.set()
+        return False
+
+    be = raw_backend({"/f": gated})
+    blocks = xloc("= /f", f"proxy_pass http://{be.addr};").replace(
+        "xngin_res_body_max 64k;", "xngin_res_body_max 1m;") + NEXT
+    r = rules(res_rules=[{"match": {}, "behavior": {"early": "body"},
+                          "verdict": {"action": "allow",
+                                      "status": status}}])
+    s = stack(agents_rules=[r], loc_blocks=blocks).start()
+    wire, eof, _ = raw_exchange(s.listen_port, PIPE, timeout=5.0,
+                                until=head_seen)
+    assert eof, wire[-300:]
+    assert done.wait(5.0), "backend still sending"
+    assert tail.get("gated"), "no response head before the upstream tail"
     assert b"zzzz" not in wire, wire[:300]
     _check(wire, status)
+    st = s.agents[0].fresh_stats()
+    # the agent had the first chunk, not the whole body: its verdict
+    # answered a BODY frame without LAST (a first chunk marked LAST
+    # would get the same verdict from the stub's end-of-body path)
+    assert 0 < st["body_bytes"] < total, st["body_bytes"]
+    (f,) = [r for r in st["res_streams"] if r["uri"] == "/f"]
+    assert f["frames"] >= 1 and not f["last"] and not f["aborted"], f
 
 
 @pytest.mark.parametrize("upstream", ["sending", "ends", "cut"])

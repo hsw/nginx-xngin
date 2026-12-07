@@ -1,5 +1,6 @@
 """End-to-end scenario tests: nginx + xngin module + stub agent + backend."""
 
+import hashlib
 import http.client
 import json
 import os
@@ -13,6 +14,7 @@ import pytest
 
 import h2fp as h2
 import stacklib
+from resp_tap_util import wait_stats
 
 requires_h2 = pytest.mark.skipif(
     not stacklib.HAVE_H2, reason="nginx built without http_v2")
@@ -43,8 +45,7 @@ def test_deny(stack):
     assert st == 200
     st, _, body = s.request("/admin/panel")
     assert st == 403
-    time.sleep(0.3)
-    assert "act=deny" in s.access_log()
+    assert "act=deny" in s.wait_log("act=deny")
 
 
 def test_deny_custom_body(stack):
@@ -124,12 +125,12 @@ def test_cached_deny_no_fallback(stack):
               ).start()
     st, _, body = s.request("/evil")
     assert st == 403 and body == b"cached deny body"
-    time.sleep(0.7)
     # second hit is served from the verdict cache
-    notifies = s.agents[0].stats().get("notifies", 0)
+    notifies = s.agents[0].fresh_stats().get("notifies", 0)
+    assert notifies >= 1
     st, _, body = s.request("/evil")
     assert st == 403 and body == b"cached deny body"
-    assert s.agents[0].stats().get("notifies", 0) == notifies
+    assert s.agents[0].fresh_stats().get("notifies", 0) == notifies
 
 
 def test_redirect(stack):
@@ -195,11 +196,85 @@ def test_header_set_dedicated_slots(stack):
     assert bh.get("x-echo-ua") == "rewritten-ua"
 
 
+# hdr_set Host: $host comes from the agent's value as nginx derives it
+# from a client Host (port stripped past an IPv6 literal's brackets,
+# trailing dot dropped, lowercased); $http_host stays the raw value
+HOST_VALID = {          # case: (agent Host, expected $host)
+    "ipv6-port": ("[::1]:8080", "[::1]"),
+    "ipv6": ("[::1]", "[::1]"),
+    "dot-port": ("Example.COM.:80", "example.com"),
+    "dot": ("example.com.", "example.com"),
+    "upper": ("WWW.Example.TEST", "www.example.test"),
+    "port": ("example.test:8080", "example.test"),
+    "lead-dot": (".Example.TEST", ".example.test"),
+}
+# values nginx answers 400 for as a client Host
+HOST_INVALID = {
+    "slash": "a/b",
+    "dotdot": "a..b",
+    "dot-only": ".",
+    "open-bracket": "[::1",
+    "after-bracket": "[::1]x",
+    "bad-port": "example.test:65536",
+    "empty": "",
+}
+HOST_FALLBACK = "fallback.test"   # the server_name $host falls back to
+
+
+def _host_stack(stack, cases):
+    rules = {"default": {"action": "allow"}, "rules": [
+        {"match": {"uri_contains": f"/a/{k}/"},
+         "verdict": {"action": "allow", "hdr_set": {"Host": v}}}
+        for k, v in cases.items()]}
+    return stack(agents_rules=[rules],
+                 srv_extra=f"server_name {HOST_FALLBACK};",
+                 loc_extra="proxy_set_header x-echo-host $host;"
+                           " proxy_set_header x-echo-http-host $http_host;",
+                 sub="hdr-set-host").start()
+
+
+def _echo_hosts(s, path, host=None):
+    """($host, $http_host) as the upstream got them; None when empty
+    (proxy_set_header omits an empty value)"""
+    st, _, body = s.request(path,
+                            headers={"Host": host} if host is not None
+                            else None)
+    assert st == 200, (path, st)
+    bh = json.loads(body)["headers"]
+    return bh.get("x-echo-host"), bh.get("x-echo-http-host")
+
+
+def test_hdr_set_host_derives_like_nginx(stack):
+    """$host after an agent hdr_set of Host is what nginx derives from
+    the same value sent as the client's Host header."""
+    s = _host_stack(stack, {k: v for k, (v, _) in HOST_VALID.items()})
+    client = {k: _echo_hosts(s, f"/c/{k}/", host=v)[0]
+              for k, (v, _) in HOST_VALID.items()}
+    want = {k: h for k, (_, h) in HOST_VALID.items()}
+    assert client == want, "setup: nginx's own $host differs"
+    got = {k: _echo_hosts(s, f"/a/{k}/") for k in HOST_VALID}
+    assert got == {k: (h, v) for k, (v, h) in HOST_VALID.items()}
+
+
+def test_hdr_set_host_invalid_falls_back(stack):
+    """An agent Host that nginx would reject from a client still goes
+    upstream as set, but gives no $host of its own: $host falls back to
+    server_name, as for an empty Host."""
+    s = _host_stack(stack, HOST_INVALID)
+    # freenginx takes any port number from a client; the module keeps
+    # nginx's bound everywhere
+    bad = [k for k, v in HOST_INVALID.items() if k != "bad-port"
+           and s.request(f"/c/{k}/", headers={"Host": v})[0] != 400]
+    assert not bad, f"setup: nginx accepts these client Hosts: {bad}"
+    got = {k: _echo_hosts(s, f"/a/{k}/") for k in HOST_INVALID}
+    assert got == {k: (HOST_FALLBACK, v or None)
+                   for k, v in HOST_INVALID.items()}
+
+
 def test_vars_exposed(stack):
     s = stack(agents_rules=[ALLOW]).start()
     s.request("/")
-    time.sleep(0.3)
-    assert "rule=default-allow" in s.access_log()
+    assert "rule=default-allow" in s.wait_log("rule=default-allow")
 
 
 def test_async_mode(stack):
@@ -225,8 +300,8 @@ def test_async_body_inspect_streams(stack):
     assert st == 200
     assert _chunked_post(s.listen_port, "/post",
                          b"async chunked body") == 200
-    time.sleep(0.7)
-    st = s.agents[0].stats()
+    st = wait_stats(s.agents[0],
+                    lambda st: st["bodies"] >= 2 and st["body_bytes"] > 0)
     assert st["bodies"] >= 2 and st["body_bytes"] > 0
 
 
@@ -238,8 +313,7 @@ def test_timeout_fail_close(stack):
     s = stack(agents_rules=[rules], timeout="150ms", fail="close").start()
     st, _, _ = s.request("/")
     assert st == 503
-    time.sleep(0.3)
-    assert "err=timeout" in s.access_log()
+    assert "err=timeout" in s.wait_log("err=timeout")
 
 
 def test_timeout_fail_open(stack):
@@ -430,11 +504,12 @@ def test_oversize_notify_fails_locally(stack):
     assert st == 503             # fail=close default; agent saw nothing
     st, _, _ = s.request("/")    # the agent conn survived
     assert st == 200
-    time.sleep(0.7)
     # notifies: only the healthy second request — the 20KB one was
     # never emitted to the agent (the start() probe hits the
-    # xngin-less /__xngin_probe__ location and dispatches nothing)
-    assert s.agents[0].stats()["notifies"] == 1
+    # xngin-less /__xngin_probe__ location and dispatches nothing).
+    # The second request's verdict came after its NOTIFY on the same
+    # conn, so a snapshot taken now holds both if both were sent.
+    assert s.agents[0].fresh_stats()["notifies"] == 1
 
 
 def test_oversize_notify_slims_and_passes(stack):
@@ -448,8 +523,7 @@ def test_oversize_notify_slims_and_passes(stack):
     cookie = "sess=" + "y" * 8100
     st, _, _ = s.request("/", headers={"cookie": cookie})
     assert st == 200
-    time.sleep(0.7)
-    ntf = s.agents[0].stats()["last_notify"]
+    ntf = s.agents[0].fresh_stats()["last_notify"]
     assert ntf["ja4h"]
     assert "ja4h-raw" not in ntf      # slim path re-encoded it away
     assert any(h[0] == "cookie" and h[1].startswith("sess=yyyy")
@@ -464,12 +538,15 @@ def test_cookie_notify_bound_not_truncated(stack):
     cookie = "sess=" + "y" * 2000
     st, _, _ = s.request("/", headers={"cookie": cookie})
     assert st == 200
+    # the cookie request's own NOTIFY, whole: the cookie and both
+    # fingerprint fields
+    ntf = s.agents[0].fresh_stats()["last_notify"]
+    assert any(h[0] == "cookie" and h[1] == cookie
+               for h in ntf["headers"]), ntf["headers"]
+    assert cookie in ntf["ja4h-raw"], ntf["ja4h-raw"][:200]
+    assert ntf["ja4h"]
     st, _, _ = s.request("/")         # conn survived -> co-tenant ok
     assert st == 200
-    time.sleep(0.7)
-    ntf = s.agents[0].stats()["last_notify"]
-    assert ntf["ja4h-raw"]
-    assert ntf["ja4h"]
 
 
 def test_body_inspect(stack):
@@ -495,12 +572,8 @@ def test_request_body_len_uint64(stack):
     st, _, _ = s.request("/post", method="POST", data=b"x" * 10,
                          headers={"content-type": "text/plain"})
     assert st == 200
-    end = time.time() + 3
-    while True:
-        stats = s.agents[0].stats()
-        if stats["last_size_types"] or time.time() > end:
-            break
-        time.sleep(0.1)
+    stats = stacklib.poll(s.agents[0].stats,
+                          lambda st: st["last_size_types"], 3)
     assert stats["last_notify"]["body-len"] == 10
     assert stats["last_size_types"] == {"body-len": 6}
     assert stats["size_not_u64"] == 0
@@ -532,8 +605,7 @@ def test_chunked_body_inspect(stack):
     assert _chunked_post(s.listen_port, "/post",
                          b"x=1 union select password") == 403
     assert _chunked_post(s.listen_port, "/post", b"harmless") == 200
-    time.sleep(0.7)
-    st = s.agents[0].stats()
+    st = s.agents[0].fresh_stats()
     assert st["bodies"] >= 1 and st["body_bytes"] > 0
 
 
@@ -580,8 +652,7 @@ def test_chunked_body_tempfile_spill_pass(stack):
     marker = b"x=1 union select inside the prefix "
     body = marker + b"u" * 80000
     assert _chunked_post(s.listen_port, "/post", body) == 403
-    time.sleep(0.7)
-    st = s.agents[0].stats()
+    st = s.agents[0].fresh_stats()
     assert st["body_trunc"] == 1
     assert st["last_body"].startswith(marker.decode())
     assert st["body_bytes"] == 16 * 1024    # exactly the capped prefix
@@ -662,8 +733,7 @@ def test_body_over_cap_pass(stack):
                          data=b"0123456789abcdefTAIL",
                          headers={"content-type": "text/plain"})
     assert st == 200
-    time.sleep(0.7)
-    stats = s.agents[0].stats()
+    stats = s.agents[0].fresh_stats()
     assert stats["body_bytes"] == 32          # two 16-byte prefixes
     assert stats["body_trunc"] == 2
     assert stats["last_notify"].get("body-truncated") is True
@@ -719,8 +789,7 @@ def test_h2_body_inspect_no_content_length(stack):
               loc_extra="xngin_body_inspect on; xngin_body_max 16k;").start()
     assert post("/post", b"x=1 union select password") == 403
     assert post("/post", b"harmless") == 200
-    time.sleep(0.7)
-    st = s.agents[0].stats()
+    st = s.agents[0].fresh_stats()
     assert st["bodies"] >= 1 and st["body_bytes"] > 0
 
 
@@ -761,18 +830,27 @@ def test_h2_http_version_notify(stack):
 
     s = stack(agents_rules=[ALLOW], srv_extra="http2 on;").start()
     h2_get("/")
-    time.sleep(0.7)
-    assert s.agents[0].stats()["last_notify"]["http-version"] == "2.0"
+    assert s.agents[0].fresh_stats()["last_notify"]["http-version"] \
+        == "2.0"
     st, _, _ = s.request("/")   # h1 comparison
     assert st == 200
-    time.sleep(0.7)
-    assert s.agents[0].stats()["last_notify"]["http-version"] == "1.1"
+    assert s.agents[0].fresh_stats()["last_notify"]["http-version"] \
+        == "1.1"
+
+
+def _no_agent(msg):
+    """an example agent that cannot be built skips its tests; with
+    XNGIN_REQUIRE_CARGO=1 (the CI jobs, which build the agents before
+    the tests) it fails them instead"""
+    if os.environ.get("XNGIN_REQUIRE_CARGO") == "1":
+        pytest.fail(f"{msg} (XNGIN_REQUIRE_CARGO=1)")
+    pytest.skip(msg)
 
 
 @pytest.fixture(scope="module")
 def miniwaf_bin():
     """release-build the mini_waf example agent; skip when cargo or
-    the toolchain is missing."""
+    the toolchain is missing (see _no_agent)."""
     repo = os.path.abspath(os.path.join(os.path.dirname(__file__),
                                         "..", ".."))
     bindir = os.path.join(repo, "agents", "rust")
@@ -781,10 +859,10 @@ def miniwaf_bin():
             ["cargo", "build", "--release", "--example", "mini_waf"],
             cwd=bindir, capture_output=True, text=True, timeout=600)
     except OSError:
-        pytest.skip("cargo unavailable")
+        _no_agent("cargo unavailable")
     b = os.path.join(bindir, "target", "release", "examples", "mini_waf")
     if r.returncode != 0 or not os.path.exists(b):
-        pytest.skip("mini_waf build failed")
+        _no_agent(f"mini_waf build failed: {r.stderr[-3000:]}")
     return b
 
 
@@ -813,9 +891,10 @@ def test_verdict_cache(stack):
     assert st == 403
     time.sleep(0.3)
     st_, _, _ = s.request("/")
-    assert "cache=hit" in s.access_log()
-    # only the first request reached the agent
-    assert s.agents[0].stats()["notifies"] <= 3
+    assert "cache=hit" in s.wait_log("cache=hit")
+    # only the first request reached the agent: a sync NOTIFY is in
+    # before its response, so a snapshot taken now holds every one
+    assert s.agents[0].fresh_stats()["notifies"] == 1
 
 
 def test_cache_deny_replaces_allow(stack):
@@ -860,8 +939,7 @@ def test_cache_deny_replaces_allow(stack):
     st, _, _ = s.request("/?k=x")
     assert st == 403
 
-    time.sleep(0.3)
-    assert "cache=hit" in s.access_log()
+    assert "cache=hit" in s.wait_log("cache=hit")
 
 
 def test_cache_crc32_collision(stack):
@@ -894,10 +972,12 @@ def test_cache_crc32_collision(stack):
     st, _, _ = s.request(f"/?k={k1}")
     assert st == 200
 
-    time.sleep(0.3)
     # both repeats were hits — a key hidden behind its crc32 sibling
-    # would have fallen through to the agent again
-    assert s.access_log().count("cache=hit") == 2
+    # would have fallen through to the agent again. Wait for the lines
+    # of all four requests (the probe's has act=-), then count
+    log = s.wait_log(lambda log: log.count(" act=allow ")
+                     + log.count(" act=deny ") >= 4)
+    assert log.count("cache=hit") == 2, log
 
 
 def test_stream_table_churn(stack):
@@ -971,12 +1051,8 @@ def test_tcp_agent(stack):
 
 
 def _wait_hello(agent):
-    for _ in range(30):
-        hello = (agent.stats() or {}).get("hello")
-        if hello:
-            return hello
-        time.sleep(0.1)
-    return None
+    return stacklib.poll(lambda: agent.stats().get("hello"),
+                         bool, 3.0) or None
 
 
 def test_tls_inspect(stack):
@@ -1031,7 +1107,7 @@ def test_tls_deny(stack):
         s2.request("/")
 
     # handshake died before any HTTP request reached the agent
-    assert (s2.agents[0].stats() or {}).get("notifies", 0) == 0
+    assert s2.agents[0].stats().get("notifies", 0) == 0
 
 
 def test_tls_deny_nonmatch(stack):
@@ -1138,14 +1214,9 @@ RESPOND = "xngin_response on; xngin_res_body_max 64k;"
 
 
 def _wait_stats(agent, key, timeout=2.0):
-    """poll agent stats until *key* is truthy (stats flush is periodic)."""
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        v = (agent.stats() or {}).get(key)
-        if v:
-            return v
-        time.sleep(0.1)
-    return (agent.stats() or {}).get(key)
+    """poll agent stats until *key* is truthy; its last value."""
+    return stacklib.poll(lambda: agent.stats().get(key), bool,
+                         timeout)
 
 
 def test_http_response_inspect(stack):
@@ -1165,7 +1236,7 @@ def test_http_response_inspect(stack):
     assert body == b"masked"
     lr = _wait_stats(s.agents[0], "last_response")
     assert lr and lr["status"] == 200 and lr["uri"] == "/tag"
-    assert "res=pii-redact" in s.access_log()
+    assert "res=pii-redact" in s.wait_log("res=pii-redact")
 
 
 def test_response_allow_passthrough(stack):
@@ -1348,14 +1419,24 @@ GO = os.environ.get("XNGIN_GO", "go")
 
 @pytest.fixture(scope="module")
 def ja4_bin(tmp_path_factory):
+    """the ja4-fp agent: XNGIN_JA4_BIN, built before the tests (CI),
+    must be there; without it, a local go build (see _no_agent)"""
+    pre = os.environ.get("XNGIN_JA4_BIN")
+    if pre:
+        if not os.access(pre, os.X_OK):
+            pytest.fail(f"XNGIN_JA4_BIN={pre} is not an executable")
+        return pre
     out = tmp_path_factory.mktemp("bin") / "ja4-fp"
-    r = subprocess.run(
-        [GO, "build", "-o", str(out), "./cmd/ja4-fp"],
-        cwd=os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                         "..", "..", "agents", "go"),
-        capture_output=True, text=True)
+    try:
+        r = subprocess.run(
+            [GO, "build", "-o", str(out), "./cmd/ja4-fp"],
+            cwd=os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                             "..", "..", "agents", "go"),
+            capture_output=True, text=True, timeout=300)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        _no_agent(f"ja4-fp build failed: {e}")
     if r.returncode != 0:
-        pytest.skip(f"ja4-fp build failed: {r.stderr}")
+        _no_agent(f"ja4-fp build failed: {r.stderr}")
     return str(out)
 
 
@@ -1373,11 +1454,14 @@ def test_ja4_agent(stack, ja4_bin):
     assert re.match(r"^t[0-9a-z]{2}[di][0-9]{4}[0-9a-z]{2}"
                     r"_[0-9a-f]{12}_[0-9a-f]{12}$", ja4)
     assert hdrs.get("x-ja4-raw", "").startswith(ja4[:10])
-    time.sleep(0.3)
-    log = s.access_log()
-    assert f"aja4={ja4}" in log
-    assert "jm=1" in log          # agent JA4 == engine JA4
-    assert "ja4=" + ja4 in log    # $xngin_ja4 is the same value
+    log = s.wait_log(f" aja4={ja4} ")
+    line = next((ln for ln in log.splitlines() if f" aja4={ja4} " in ln),
+                None)
+    assert line, log
+    f = dict(kv.split("=", 1) for kv in line.split()[1:] if "=" in kv)
+    assert f["aja4"] == ja4, line
+    assert f["ja4"] == ja4, line   # $xngin_ja4 is the same value
+    assert f["jm"] == "1", line    # agent JA4 == engine JA4
 
     # oracle: capture ch-raw on a stub-backed stack (same python TLS
     # client → same JA4), recompute, must match the agent headers exactly
@@ -1498,17 +1582,6 @@ def test_mtls_ip_server_name_mismatch(stack):
 # borrowed BODY payloads (zero-copy) + request cleanup                 #
 # ------------------------------------------------------------------ #
 
-def _poll_stats(fn, pred, timeout=5.0):
-    deadline = time.time() + timeout
-    last = None
-    while time.time() < deadline:
-        last = fn()
-        if last is not None and pred(last):
-            return last
-        time.sleep(0.1)
-    return last
-
-
 def test_body_borrow_conn_close(stack):
     """A stalled agent leaves borrowed BODY pkts queued on the conn;
     the client then closes mid-flight.  Request cleanup must
@@ -1529,9 +1602,8 @@ def test_body_borrow_conn_close(stack):
                  + b"\r\n\r\n" + body)
     sock.close()   # close while the agent conn queue is backlogged
 
-    st = _poll_stats(s.agents[0].stats,
-                     lambda d: d.get("body_bytes", 0) >= len(body))
-    assert st is not None and st["body_bytes"] == len(body)
+    st = wait_stats(s.agents[0], lambda d: d["body_bytes"] >= len(body))
+    assert st.get("body_bytes") == len(body), st
     assert "exited on signal" not in s.error_log()
 
 
@@ -1551,11 +1623,10 @@ def test_resp_borrow_conn_close(stack):
     time.sleep(0.5)   # let the backend deliver + frames queue up
     sock.close()
 
-    st = _poll_stats(s.agents[0].stats,
-                     lambda d: d.get("body_bytes", 0) >= 512 * 1024,
-                     timeout=8)
+    st = wait_stats(s.agents[0], lambda d: d["body_bytes"] >= 512 * 1024,
+                    timeout=8)
     # other requests (e.g. fixture warmup) may contribute bytes too
-    assert st is not None and st["body_bytes"] >= 512 * 1024
+    assert st.get("body_bytes", 0) >= 512 * 1024, st
     assert "exited on signal" not in s.error_log()
 
 
@@ -1780,6 +1851,122 @@ def test_response_notify_context(stack):
     assert dict(kvs["vars"]).get("tenant") == "acme"
 
 
+# ---- NOTIFY for a client on a `listen unix:` server ----
+
+UNIX_DENY = {"default": {"action": "allow"},
+             "res_default": {"action": "allow"},
+             "rules": [{"match": {"uri_contains": "/deny"},
+                        "verdict": {"action": "deny", "status": 403}}]}
+
+
+def _unix_listen_path(tmp_path):
+    """a `listen unix:` path under tmp_path while it fits sun_path,
+    else in /tmp like the harness's own sockets"""
+    p = os.path.join(str(tmp_path), "u.sock")
+    if len(p) >= 100:
+        tag = hashlib.sha1(str(tmp_path).encode()).hexdigest()[:12]
+        p = f"/tmp/xngin-{os.getpid()}-{tag}-u.sock"
+    # a stale socket from an earlier failed start would fail the bind
+    try:
+        os.unlink(p)
+    except OSError:
+        pass
+    return p
+
+
+def _unix_get(path, uri):
+    """HTTP/1.1 GET over a unix socket: the response status"""
+    c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    c.settimeout(5)
+    try:
+        c.connect(path)
+        c.sendall(f"GET {uri} HTTP/1.1\r\nHost: u.test\r\n"
+                  "Connection: close\r\n\r\n".encode())
+        data = b""
+        while b"\r\n" not in data:
+            d = c.recv(65536)
+            if not d:
+                break
+            data += d
+    finally:
+        c.close()
+    return int(data.split(None, 2)[1]) if data else None
+
+
+def _stats_for(agent, key, uri, timeout=3.0):
+    """stub stats[key] (last_notify or last_response) once it is the
+    NOTIFY for *uri*"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        v = (agent.stats() or {}).get(key) or {}
+        if v.get("uri") == uri:
+            return v
+        time.sleep(0.05)
+    raise AssertionError(f"no {key} for {uri}")
+
+
+NO_ADDR = ("src-ip", "src-port", "dst-ip", "dst-port")
+
+
+@pytest.mark.parametrize("fail", ["open", "close"])
+def test_unix_listen_notify(stack, tmp_path, fail):
+    """A request on a `listen unix:` server has no IP addresses: its
+    NOTIFY leaves out src-ip/src-port and dst-ip/dst-port and keeps
+    every other field. The engine wrote the "src-ip" name with no value,
+    the agent could not decode the frame and closed the conn: the
+    request got the fail policy and the conn was lost for the requests
+    after it."""
+    usock = _unix_listen_path(tmp_path)
+    s = stack(agents_rules=[UNIX_DENY], fail=fail,
+              srv_extra=f"listen unix:{usock};").start()
+    a = s.agents[0]
+    st, _, _ = s.request("/tcp-before")
+    assert st == 200
+    _stats_for(a, "last_notify", "/tcp-before")
+    conns = a.stats()["conns"]
+
+    assert _unix_get(usock, "/deny/u") == 403
+    n = _stats_for(a, "last_notify", "/deny/u")
+    assert not [k for k in NO_ADDR if k in n], n
+    assert n["method"] == "GET" and n["http-version"] == "1.1"
+    assert n["host"] == "u.test"
+    assert ["host", "u.test"] in n["headers"], n["headers"]
+    assert n.get("tls") is not True
+
+    assert _unix_get(usock, "/ok/u") == 200
+    _stats_for(a, "last_notify", "/ok/u")
+
+    # the TCP listener still sends the whole address pair
+    st, _, _ = s.request("/deny/tcp")
+    assert st == 403
+    n = _stats_for(a, "last_notify", "/deny/tcp")
+    assert n["src-ip"] == "127.0.0.1" and n["src-port"] > 0
+    # dst-ip is best effort: the wildcard listen address here
+    assert "dst-ip" in n and n["dst-port"] == s.listen_port
+    assert a.stats()["conns"] == conns, "agent conn dropped"
+
+
+@pytest.mark.parametrize("mode", ["on", "async"])
+def test_unix_listen_response_notify(stack, tmp_path, mode):
+    """the http-response NOTIFY for a unix-socket client has no src-ip,
+    held or tapped, and the request NOTIFY before it decodes"""
+    usock = _unix_listen_path(tmp_path)
+    s = stack(agents_rules=[UNIX_DENY], loc_extra=f"xngin_response {mode};",
+              srv_extra=f"listen unix:{usock};").start()
+    a = s.agents[0]
+    st, _, _ = s.request("/tcp-before")
+    assert st == 200
+    lr = _stats_for(a, "last_response", "/tcp-before")
+    assert lr["kvs"]["src-ip"] == "127.0.0.1"
+    conns = a.stats()["conns"]
+
+    assert _unix_get(usock, "/r/u") == 200
+    lr = _stats_for(a, "last_response", "/r/u")
+    assert "src-ip" not in lr["kvs"], lr["kvs"]
+    assert lr["status"] == 200 and lr["kvs"]["method"] == "GET"
+    assert a.stats()["conns"] == conns, "agent conn dropped"
+
+
 # ---- operational edges: rich cache, $xngin_agent, status, internal ----
 
 def test_cache_deny_body_replay(stack):
@@ -1797,22 +1984,20 @@ def test_cache_deny_body_replay(stack):
     st, hdrs, body = s.request("/")
     assert st == 451 and body == b"BRANDED-BLOCK"
     assert hdrs.get("x-block-ref") == "r-1"
-    time.sleep(0.7)
-    n1 = s.agents[0].stats().get("notifies", 0)
+    n1 = s.agents[0].fresh_stats().get("notifies", 0)
+    assert n1 >= 1
     st, hdrs, body = s.request("/")
     assert st == 451 and body == b"BRANDED-BLOCK"
     assert hdrs.get("x-block-ref") == "r-1"
-    assert "cache=hit" in s.access_log()
-    assert s.agents[0].stats().get("notifies", 0) == n1
+    assert "cache=hit" in s.wait_log("cache=hit")
+    assert s.agents[0].fresh_stats().get("notifies", 0) == n1
 
 
 def test_xngin_agent_var(stack):
     """$xngin_agent names the conn that served the decision."""
     s = stack(agents_rules=[ALLOW]).start()
     s.request("/")
-    time.sleep(0.3)
-    log = s.access_log()
-    assert "agent=unix:" in log
+    assert "agent=unix:" in s.wait_log("agent=unix:")
 
 
 def test_xngin_status_endpoint(stack):
@@ -1895,7 +2080,7 @@ def test_send_queue_high_water_fails_pick(stack):
     # once over high-water, dispatches fail at pick (err=down), not on
     # the 100ms verdict timer (err=timeout)
     s.request("/")
-    assert "err=down" in s.access_log()
+    assert "err=down" in s.wait_log("err=down")
 
 
 def test_group_max_streams_caps_pick(stack):
@@ -1924,7 +2109,7 @@ def test_group_max_streams_caps_pick(stack):
     b.join()
     assert got["/slow"] == 200
     assert got["/fast"] == 503
-    assert "err=down" in s.access_log()
+    assert "err=down" in s.wait_log("err=down")
 
 
 def test_async_shed_counter(stack):
@@ -1950,8 +2135,7 @@ def test_xngin_internal_off(stack):
               "location @nf { xngin_enable on; xngin_group waf;"
               " xngin_internal off; empty_gif; }")
     s = stack(agents_rules=[ALLOW], loc_blocks=blocks).start()
-    time.sleep(0.7)
-    n1 = s.agents[0].stats().get("notifies", 0)
+    n1 = s.agents[0].fresh_stats().get("notifies", 0)
     st, _, _ = s.request("/gone")
     assert st == 200
     time.sleep(0.7)
@@ -1966,12 +2150,11 @@ def test_xngin_internal_default(stack):
               "location @nf { xngin_enable on; xngin_group waf;"
               " xngin_timeout 300ms; empty_gif; }")
     s = stack(agents_rules=[ALLOW], loc_blocks=blocks).start()
-    time.sleep(0.7)
-    n1 = s.agents[0].stats().get("notifies", 0)
+    n1 = s.agents[0].fresh_stats().get("notifies", 0)
     st, _, _ = s.request("/gone")
     assert st == 200
-    time.sleep(0.7)
-    assert s.agents[0].stats().get("notifies", 0) > n1
+    st = wait_stats(s.agents[0], lambda st: st["notifies"] > n1)
+    assert st.get("notifies", 0) > n1
 
 
 # ---- group balancing: backup, hash pick, DNS re-resolution ----
@@ -1998,8 +2181,8 @@ def test_backup_failover(stack):
             break
         time.sleep(0.25)
     assert denied, "backup agent never picked up traffic"
-    time.sleep(0.7)
-    assert s.agents[1].stats().get("notifies", 0) >= 1
+    st = wait_stats(s.agents[1], lambda st: st["notifies"] >= 1)
+    assert st.get("notifies", 0) >= 1
 
 
 def test_balance_hash(stack):
@@ -2017,61 +2200,7 @@ def test_balance_hash(stack):
     assert st1 in (418, 419)
 
 
-def _dns_reply(q, ip):
-    """minimal answer echoing the question section; A queries get an A
-    record, anything else (e.g. AAAA) gets an empty NOERROR."""
-    import struct
-    if len(q) < 12:
-        return None
-    i = 12
-    while i < len(q) and q[i]:
-        i += q[i] + 1
-    i += 1                      # root label
-    qtype = struct.unpack(">H", q[i:i + 2])[0] if i + 2 <= len(q) else 0
-    i += 4                      # qtype + qclass
-    if i > len(q):
-        return None
-    hdr = bytearray(q[:12])
-    hdr[2] = 0x81
-    hdr[3] = 0x80
-    hdr[8] = hdr[9] = hdr[10] = hdr[11] = 0
-    if qtype == 1:              # A
-        hdr[6] = 0
-        hdr[7] = 1
-        ans = (b"\xc0\x0c" + struct.pack(">HHIH", 1, 1, 1, 4)
-               + socket.inet_aton(ip))
-        return bytes(hdr) + q[12:i] + ans
-    hdr[6] = hdr[7] = 0         # no records for other qtypes
-    return bytes(hdr) + q[12:i]
-
-
-class _DnsStub:
-    """one-question DNS responder; answer_ip() decides per query."""
-
-    def __init__(self, answer_ip):
-        from stacklib import free_port
-        self.answer_ip = answer_ip
-        self.port = free_port()
-        self.queries = 0
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.sock.bind(("127.0.0.1", self.port))
-        import threading
-        self.t = threading.Thread(target=self._run, daemon=True)
-        self.t.start()
-
-    def _run(self):
-        while True:
-            try:
-                data, peer = self.sock.recvfrom(512)
-            except OSError:
-                return
-            self.queries += 1
-            resp = _dns_reply(data, self.answer_ip())
-            if resp:
-                self.sock.sendto(resp, peer)
-
-
-def test_resolve_rediscovery(stack):
+def test_resolve_rediscovery(dns_stub, stack):
     """server ... resolve: unresolvable at config load, then DNS brings
     up the right address after a refresh."""
     state = {"n": 0}
@@ -2082,7 +2211,7 @@ def test_resolve_rediscovery(stack):
         # the conn bound to the stale IP must be recycled
         return "10.255.255.1" if state["n"] <= 2 else "127.0.0.1"
 
-    dns = _DnsStub(answer)
+    dns = dns_stub(answer)
     s = stack(agents_rules=[ALLOW], tcp_agents=True,
               server_hosts=["agent.test"],
               server_suffix=[" resolve"],
@@ -2102,12 +2231,12 @@ def test_resolve_rediscovery(stack):
     assert st == 200, "agent never came up after DNS change"
 
 
-def test_resolve_uses_resolver_of_a_later_server(stack):
+def test_resolve_uses_resolver_of_a_later_server(dns_stub, stack):
     """a group referenced from a server{} without `resolver` and from a
     later one with it re-resolves through the configured one: a server
     with no resolver has none, even where the server (Angie) gives
     every location one built from /etc/resolv.conf"""
-    dns = _DnsStub(lambda: "127.0.0.1")
+    dns = dns_stub(lambda: "127.0.0.1")
     port = stacklib.free_port()
     s = stack(agents_rules=[ALLOW], tcp_agents=True,
               server_hosts=["agent.test"], server_suffix=[" resolve"],
@@ -2165,7 +2294,7 @@ def test_resolve_without_resolver_warns(stack):
         'configured' in s.error_log()
 
 
-def test_reresolve_of_connecting_conn_still_holds(stack):
+def test_reresolve_of_connecting_conn_still_holds(dns_stub, stack):
     """A conn to an address DNS drops (connected, no AGENT_HELLO yet) is
     closed by the re-resolve: that is not a failed attempt, so its
     attempt at the new address holds requests again during the
@@ -2177,7 +2306,7 @@ def test_reresolve_of_connecting_conn_still_holds(stack):
         # the first resolution (A + AAAA query) answers 127.0.0.2
         return "127.0.0.2" if state["n"] <= 2 else "127.0.0.1"
 
-    dns = _DnsStub(answer)
+    dns = dns_stub(answer)
     s = stack(agents_rules=[dict(ALLOW, hello_delay=1.0)], tcp_agents=True,
               server_hosts=["agent.test"], server_suffix=[" resolve"],
               group_extra="resolve_interval 5s;",
@@ -2225,9 +2354,9 @@ def test_chain_two_groups(stack):
               loc_group=CHAIN2).start()
     st, _, _ = s.request("/")
     assert st == 451
-    time.sleep(0.7)
-    assert s.agents[0].stats().get("notifies", 0) >= 1
-    assert s.agents[1].stats().get("notifies", 0) >= 1
+    for a in s.agents:
+        st = wait_stats(a, lambda st: st["notifies"] >= 1)
+        assert st.get("notifies", 0) >= 1
 
 
 def test_chain_first_denies(stack):
@@ -2249,8 +2378,8 @@ def test_chain_all_allow(stack):
               loc_group=CHAIN2).start()
     st, _, _ = s.request("/")
     assert st == 200
-    time.sleep(0.7)
-    assert s.agents[1].stats().get("notifies", 0) >= 1
+    st = wait_stats(s.agents[1], lambda st: st["notifies"] >= 1)
+    assert st.get("notifies", 0) >= 1
 
 
 def test_request_id_stable_across_steps(stack):
@@ -2263,9 +2392,8 @@ def test_request_id_stable_across_steps(stack):
               loc_group=CHAIN2).start()
     st, _, _ = s.request("/")
     assert st == 200
-    time.sleep(0.7)
-    rid1 = s.agents[0].stats()["last_notify"]["request-id"]
-    rid2 = s.agents[1].stats()["last_notify"]["request-id"]
+    rid1 = s.agents[0].fresh_stats()["last_notify"]["request-id"]
+    rid2 = s.agents[1].fresh_stats()["last_notify"]["request-id"]
     assert rid1 == rid2
     assert all(c.isdigit() or c == "-" for c in rid1)
 
@@ -2279,8 +2407,8 @@ def test_chain_step_fail_open(stack):
                         "            xngin_group waf2;").start()
     st, _, _ = s.request("/")
     assert st == 200
-    time.sleep(0.7)
-    assert s.agents[0].stats().get("notifies", 0) >= 1
+    st = wait_stats(s.agents[0], lambda st: st["notifies"] >= 1)
+    assert st.get("notifies", 0) >= 1
 
 
 def test_chain_step_fail_close(stack):
@@ -2323,8 +2451,8 @@ def test_control_caps(stack):
     """ENGINE_HELLO advertises CAP_PUSH so agents may send CONTROL."""
     s = stack(agents_rules=[ALLOW]).start()
     s.request("/")
-    time.sleep(0.6)
-    eh = (s.agents[0].stats() or {}).get("engine_hello") or {}
+    eh = wait_stats(s.agents[0],
+                    lambda st: st["engine_hello"]).get("engine_hello") or {}
     assert eh.get("capabilities", 0) & 0x10
 
 
@@ -2533,14 +2661,13 @@ def test_control_cache_drop(stack):
               main_extra="xngin_cache_zone vcache:1m;").start()
     s.request("/cache-me")
     s.request("/cache-me")            # replayed from cache
-    time.sleep(0.6)
-    n0 = (s.agents[0].stats() or {}).get("notifies", 0)
+    n0 = s.agents[0].fresh_stats().get("notifies", 0)
     s.request("/drop")                # pushes cache-drop "/cache-me"
     time.sleep(0.3)
     s.request("/cache-me")            # back to the agent
     s.request("/cache-me")            # cached again
-    time.sleep(0.6)
-    n1 = (s.agents[0].stats() or {}).get("notifies", 0)
+    # sync verdicts: every NOTIFY was in before its response came back
+    n1 = s.agents[0].fresh_stats().get("notifies", 0)
     assert n1 - n0 == 2               # drop + re-decide, then hit
 
 
@@ -2573,8 +2700,7 @@ def test_resp_gzip_inspect(stack):
     hdrs = {k.lower(): v for k, v in hdrs.items()}
     assert hdrs.get("content-encoding") == "gzip"
     assert json.loads(_gz.decompress(body))["path"] == "/gzip"
-    time.sleep(0.6)
-    stt = s.agents[0].stats() or {}
+    stt = s.agents[0].fresh_stats()
     ln = stt.get("last_body") or ""
     assert '"path": "/gzip"' in ln         # agent decoded the wire body
     wire = stt.get("last_body_wire") or ""
@@ -2612,8 +2738,7 @@ def test_resp_gzip_multimember_allow(stack):
     assert hdrs.get("content-encoding") == "gzip"
     # the client decodes the whole member series
     assert _gz.decompress(body) == b"benign member one HIDDEN-SECOND-MEMBER"
-    time.sleep(0.6)
-    ln = (s.agents[0].stats() or {}).get("last_body") or ""
+    ln = s.agents[0].fresh_stats().get("last_body") or ""
     assert "benign member one" in ln and "HIDDEN-SECOND-MEMBER" in ln
 
 
@@ -2641,8 +2766,7 @@ def test_resp_gzip_trailing_junk(stack):
     s = stack(agents_rules=[rules], loc_extra=RESPOND).start()
     st, _, _ = s.request("/gzip-tail")
     assert st == 403
-    time.sleep(0.6)
-    assert (s.agents[0].stats() or {}).get("body_undecodable") == 1
+    assert s.agents[0].fresh_stats().get("body_undecodable") == 1
 
 
 def test_resp_br_trailing(stack):
@@ -2711,12 +2835,12 @@ def test_resp_own_deny_not_inspected(stack):
                   "verdict": {"action": "deny", "status": 403}}]}
     s = stack(agents_rules=[rules], loc_extra=RESPOND).start()
     s.request("/")                         # upstream resp → inspected
-    time.sleep(0.6)
-    n0 = (s.agents[0].stats() or {}).get("res_notifies", 0)
+    n0 = s.agents[0].fresh_stats().get("res_notifies", 0)
+    assert n0 >= 1
     st, _, _ = s.request("/no")
     assert st == 403
     time.sleep(0.6)
-    n1 = (s.agents[0].stats() or {}).get("res_notifies", 0)
+    n1 = s.agents[0].stats().get("res_notifies", 0)
     assert n1 == n0                        # deny page not re-inspected
 
 
@@ -2797,8 +2921,8 @@ def test_control_cache_drop_scoped(stack):
         }''').start()
     s.request("/cb")                     # stored under group gB
     s.request("/cb")                     # replayed from cache
-    time.sleep(0.7)
-    n0 = s.agents[1].stats().get("notifies", 0)
+    n0 = s.agents[1].fresh_stats().get("notifies", 0)
+    assert n0 >= 1
     s.request("/drop")                   # gA pushes cache-drop "/cb"
     time.sleep(0.3)
     s.request("/cb")                     # entry survives: no re-decide
@@ -2841,9 +2965,8 @@ def test_cache_group_scoped(stack):
     assert s.request("/?k=x")[0] == 403       # gA stores a deny
     assert s.request("/b?k=x")[0] == 200      # gB: gA's deny is invisible
     assert s.request("/?k=x")[0] == 403       # gB's allow did not replace it
-    time.sleep(0.7)
-    n_a = s.agents[0].stats().get("notifies", 0)
-    n_b = s.agents[1].stats().get("notifies", 0)
+    n_a = s.agents[0].fresh_stats().get("notifies", 0)
+    n_b = s.agents[1].fresh_stats().get("notifies", 0)
 
     assert s.request("/?k=x")[0] == 403       # replayed from gA's entry
     assert s.request("/b?k=x")[0] == 200      # replayed from gB's entry
@@ -2860,8 +2983,8 @@ def test_cache_group_scoped(stack):
     assert s.agents[1].stats().get("notifies", 0) == n_b
 
     assert s.request("/?k=x")[0] == 403       # gA's node gone: re-decide
-    time.sleep(0.7)
-    assert s.agents[0].stats().get("notifies", 0) == n_a2 + 1
+    # sync verdict: its NOTIFY was in before the 403 came back
+    assert s.agents[0].fresh_stats().get("notifies", 0) == n_a2 + 1
 
 
 def test_control_before_hello_ignored(stack):
@@ -2884,12 +3007,11 @@ def test_chain_cache_ttl_does_not_skip_step(stack):
               loc_extra="xngin_cache_key $uri;",
               main_extra="xngin_cache_zone vcache:1m;").start()
     assert s.request("/c")[0] == 200
-    time.sleep(0.7)
-    n0 = s.agents[0].stats().get("notifies", 0)
+    n0 = s.agents[0].fresh_stats().get("notifies", 0)
     assert s.request("/c")[0] == 200
-    time.sleep(0.7)
-    # step 1 was consulted again — no location-wide allow replay
-    assert s.agents[0].stats().get("notifies", 0) == n0 + 1
+    # step 1 was consulted again — no location-wide allow replay; sync
+    # verdicts: its NOTIFY was in before the response came back
+    assert s.agents[0].fresh_stats().get("notifies", 0) == n0 + 1
 
 
 def test_cache_deny_keepalive(stack):
@@ -2940,8 +3062,7 @@ def test_resp_gzip_wire_cap_counts_wire_bytes(stack):
     s = stack(agents_rules=[rules], loc_extra=RESPOND).start()
     st, _, _ = s.request("/gzip-big")
     assert st == 500                     # inspected: agent's deny
-    time.sleep(0.6)
-    stt = s.agents[0].stats() or {}
+    stt = s.agents[0].fresh_stats()
     wire = stt.get("last_body_wire") or ""
     assert 0 < len(wire) // 2 < 4096     # the small wire body reached it
     assert (stt.get("last_body") or "") == "P" * (200 * 1024)
@@ -2957,7 +3078,7 @@ def test_resp_wire_over_cap_bypasses(stack):
     assert st == 200                     # bypass, not inspected
     assert body == b"B" * (512 * 1024)
     time.sleep(0.6)
-    assert (s.agents[0].stats() or {}).get("res_notifies", 0) == 0
+    assert s.agents[0].stats().get("res_notifies", 0) == 0
 
 
 def _keepalive_gets(conn, path, n):
@@ -3040,8 +3161,7 @@ def test_response_oversize_fail_declared(stack):
                         " xngin_res_oversize fail;").start()
     st, _, _ = s.request("/big")         # 512KB declared body
     assert st == 503
-    time.sleep(0.3)
-    assert "err=oversize" in s.access_log()
+    assert "err=oversize" in s.wait_log("err=oversize")
 
 
 def test_response_oversize_fail_undeclared(stack):
@@ -3071,8 +3191,7 @@ def test_response_oversize_fail_gzip(stack):
                         " xngin_res_oversize fail;").start()
     st, _, _ = s.request("/gzip-big")
     assert st == 403                     # agent's undecodable deny
-    time.sleep(0.6)
-    assert (s.agents[0].stats() or {}).get("last_undecodable") \
+    assert s.agents[0].fresh_stats().get("last_undecodable") \
         == "over-decoded-cap"
 
 
@@ -3129,13 +3248,8 @@ def _h2_request(s, use_ssl, settings=H2_SETTINGS, window=H2_WINDOW,
 
 def _last_notify(agent, timeout=2.0):
     """poll agent stats until a notify has landed."""
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        n = (agent.stats() or {}).get("last_notify")
-        if n:
-            return n
-        time.sleep(0.1)
-    return (agent.stats() or {}).get("last_notify") or {}
+    return stacklib.poll(lambda: agent.stats().get("last_notify"),
+                         bool, timeout) or {}
 
 
 @requires_h2
@@ -3334,6 +3448,9 @@ def _pin_worker_idle(s):
     return cpu
 
 
+# serial: pinned to the highest allowed CPU, where other xdist
+# workers' load would starve the SCHED_IDLE worker
+@pytest.mark.serial
 @requires_h2
 def test_h2fp_tls_handshake_done_in_first_call(stack):
     """Every inspected TLS h2 connection (no 0-RTT) gets an h2
@@ -3379,6 +3496,9 @@ def test_h2fp_tls_handshake_done_in_first_call(stack):
     assert not miss, f"{len(miss)}/{n} conns without h2 fp: {miss[:5]}"
 
 
+# serial: pinned to the highest allowed CPU, where other xdist
+# workers' load would starve the SCHED_IDLE worker
+@pytest.mark.serial
 @requires_h2
 def test_h2fp_tls_fin_after_client_hello(stack):
     """A client that sends a ClientHello offering h2 and then shuts down
@@ -3565,7 +3685,7 @@ def test_ja4t(stack):
     assert jt and re.match(r"^\d+_[0-9-]+_\d+_\d+$", jt)
     kinds = jt.split("_")[1].split("-")
     assert "2" in kinds                # MSS option is always sent
-    h = (s.agents[0].stats() or {}).get("hello") or {}
+    h = s.agents[0].stats().get("hello") or {}
     assert h.get("ja4t") == jt
 
 
@@ -3656,11 +3776,8 @@ def test_h3fp_big_headers_and_reuse(stack):
     assert rc.stdout.split() == ["200", "200"], \
         f"curl h3 failed: {rc.stdout!r} {rc.stderr}"
 
-    deadline = time.time() + 5
-    while time.time() < deadline \
-            and (s.agents[0].stats() or {}).get("notifies", 0) < 2:
-        time.sleep(0.1)
-    st = s.agents[0].stats() or {}
+    st = stacklib.poll(s.agents[0].stats,
+                       lambda st: st.get("notifies", 0) >= 2, 5)
     assert st.get("notifies", 0) >= 2
 
     # stats.hello tracks the latest notify: request 2's stream

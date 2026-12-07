@@ -17,13 +17,21 @@ jobs:
 
   integration:
     runs-on: ubuntu-latest
+    env:
+      XNGIN_NGINX_BIN: ${{ github.workspace }}/install/sbin/nginx
+      XNGIN_MODULE_SO: ${{ github.workspace }}/nginx-1.31.8/objs/ngx_http_xngin_module.so
+      # tests that need cargo or an encoder fail here instead of
+      # skipping (test_leak_watch.py)
+      XNGIN_REQUIRE_CARGO: "1"
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
         with: { python-version: '3.12' }
       - uses: actions/setup-go@v6
-        with: { go-version: '1.22', cache: false }
-      - uses: dtolnay/rust-toolchain@stable
+        with: { go-version: '1.22', cache: true,
+                cache-dependency-path: agents/go/go.sum }
+      - id: rust
+        uses: dtolnay/rust-toolchain@stable
       - run: |
           sudo apt-get update
           sudo apt-get install -y libpcre2-dev zlib1g-dev libssl-dev
@@ -45,14 +53,19 @@ jobs:
                       --with-threads --with-file-aio --with-debug \
                       --prefix=$PWD/../install
           make -j"$(nproc)" && make install
-      - run: pip install pytest brotli zstandard h2
-      - env:
-          XNGIN_NGINX_BIN: ${{ github.workspace }}/install/sbin/nginx
-          XNGIN_MODULE_SO: ${{ github.workspace }}/nginx-1.31.8/objs/ngx_http_xngin_module.so
-          # tests that need cargo or an encoder fail here instead of
-          # skipping (test_leak_watch.py)
-          XNGIN_REQUIRE_CARGO: "1"
-        run: python3 -m pytest test/cases -q -rfExX
+      - run: pip install pytest pytest-xdist brotli zstandard h2
+      # the example agents, built before the tests; the Rust build is
+      # cached (see the action)
+      - uses: ./.github/actions/example-agents
+        with:
+          rust-cachekey: ${{ steps.rust.outputs.cachekey }}
+      # tests marked serial need the host to themselves: they run
+      # after the parallel step, also when its tests failed, but not
+      # when an earlier step did and it never ran
+      - id: par
+        run: python3 -m pytest test/cases -q -rfEsxX -n 4 --dist load -m 'not serial'
+      - if: ${{ !cancelled() && (steps.par.outcome == 'success' || steps.par.outcome == 'failure') }}
+        run: python3 -m pytest test/cases -q -rfEsxX -m serial
 
   # The same suite on nginx forks: Angie keeps some core structures
   # in its own shape, freenginx numbers its versions on its own (see
@@ -70,13 +83,19 @@ jobs:
               url: 'https://freenginx.org/download/freenginx-1.30.3.tar.gz',
               bin: nginx }
     name: integration (${{ matrix.name }})
+    env:
+      XNGIN_NGINX_BIN: ${{ github.workspace }}/install/sbin/${{ matrix.bin }}
+      XNGIN_MODULE_SO: ${{ github.workspace }}/${{ matrix.src }}/objs/ngx_http_xngin_module.so
+      XNGIN_REQUIRE_CARGO: "1"
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
         with: { python-version: '3.12' }
       - uses: actions/setup-go@v6
-        with: { go-version: '1.22', cache: false }
-      - uses: dtolnay/rust-toolchain@stable
+        with: { go-version: '1.22', cache: true,
+                cache-dependency-path: agents/go/go.sum }
+      - id: rust
+        uses: dtolnay/rust-toolchain@stable
       - run: |
           sudo apt-get update
           sudo apt-get install -y libpcre2-dev zlib1g-dev libssl-dev
@@ -91,12 +110,15 @@ jobs:
                       --with-http_auth_request_module \
                       --prefix=$PWD/../install
           make -j"$(nproc)" && make install
-      - run: pip install pytest brotli zstandard h2
-      - env:
-          XNGIN_NGINX_BIN: ${{ github.workspace }}/install/sbin/${{ matrix.bin }}
-          XNGIN_MODULE_SO: ${{ github.workspace }}/${{ matrix.src }}/objs/ngx_http_xngin_module.so
-          XNGIN_REQUIRE_CARGO: "1"
-        run: python3 -m pytest test/cases -q -rfExX
+      - run: pip install pytest pytest-xdist brotli zstandard h2
+      # example agents: see the integration job
+      - uses: ./.github/actions/example-agents
+        with:
+          rust-cachekey: ${{ steps.rust.outputs.cachekey }}
+      - id: par
+        run: python3 -m pytest test/cases -q -rfEsxX -n 4 --dist load -m 'not serial'
+      - if: ${{ !cancelled() && (steps.par.outcome == 'success' || steps.par.outcome == 'failure') }}
+        run: python3 -m pytest test/cases -q -rfEsxX -m serial
 
   # Line/branch/function coverage of module/ from the integration
   # suite: gcov counters from a --coverage -O0 build, reported with
@@ -109,12 +131,22 @@ jobs:
   # integration job).
   coverage:
     runs-on: ubuntu-latest
+    env:
+      XNGIN_NGINX_BIN: ${{ github.workspace }}/install/sbin/nginx
+      XNGIN_MODULE_SO: ${{ github.workspace }}/nginx-1.31.8/objs/ngx_http_xngin_module.so
+      # Stack.stop() waits for nginx to exit, so its counters are
+      # written before the next step reads them
+      XNGIN_COVERAGE: "1"
+      XNGIN_REQUIRE_CARGO: "1"
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
         with: { python-version: '3.12' }
       - uses: actions/setup-go@v6
-        with: { go-version: '1.22', cache: false }
+        with: { go-version: '1.22', cache: true,
+                cache-dependency-path: agents/go/go.sum }
+      - id: rust
+        uses: dtolnay/rust-toolchain@stable
       - run: |
           sudo apt-get update
           sudo apt-get install -y libpcre2-dev zlib1g-dev libssl-dev
@@ -130,13 +162,23 @@ jobs:
                       --with-ld-opt='--coverage' \
                       --prefix=$PWD/../install
           make -j"$(nproc)" && make install
-      - run: pip install pytest brotli zstandard h2 'gcovr==8.*'
+      - run: pip install pytest pytest-xdist brotli zstandard h2 'gcovr==8.*'
+      # example agents: see the integration job
+      # not a gate here either (see above); the unit and integration
+      # jobs fail on a broken agent build
+      - uses: ./.github/actions/example-agents
+        continue-on-error: true
+        with:
+          rust-cachekey: ${{ steps.rust.outputs.cachekey }}
+      # parallel nginx processes merge their counters into the same
+      # .gcda files; gcov locks each file while it merges
       - name: integration tests (counters only)
-        env:
-          XNGIN_NGINX_BIN: ${{ github.workspace }}/install/sbin/nginx
-          XNGIN_MODULE_SO: ${{ github.workspace }}/nginx-1.31.8/objs/ngx_http_xngin_module.so
         run: |
-          python3 -m pytest test/cases -q -rfE \
+          python3 -m pytest test/cases -q -rfEs -n 4 --dist load -m 'not serial' \
+            || echo "::warning::tests failed in the coverage build; the integration job gates them"
+      - name: integration tests, serial (counters only)
+        run: |
+          python3 -m pytest test/cases -q -rfEs -m serial \
             || echo "::warning::tests failed in the coverage build; the integration job gates them"
       - name: coverage report
         run: |
@@ -171,10 +213,18 @@ jobs:
     runs-on: ubuntu-latest
     env:
       ASAN_LOG_DIR: ${{ github.workspace }}/asan-logs
+      XNGIN_NGINX_BIN: ${{ github.workspace }}/install/sbin/nginx
+      XNGIN_MODULE_SO: ${{ github.workspace }}/nginx-1.31.8/objs/ngx_http_xngin_module.so
+      XNGIN_REQUIRE_CARGO: "1"
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
         with: { python-version: '3.12' }
+      - uses: actions/setup-go@v6
+        with: { go-version: '1.22', cache: true,
+                cache-dependency-path: agents/go/go.sum }
+      - id: rust
+        uses: dtolnay/rust-toolchain@stable
       - run: |
           sudo apt-get update
           sudo apt-get install -y libpcre2-dev zlib1g-dev libssl-dev
@@ -196,44 +246,77 @@ jobs:
                    | sed 's/-fno-sanitize=nonnull-attribute//')
           rm -f objs/addon/module/*.o objs/ngx_http_xngin_module.so
           make -f objs/Makefile modules CFLAGS="$cflags"
-      - run: pip install pytest brotli zstandard h2
-      - name: integration tests under ASan + UBSan
-        env:
-          XNGIN_NGINX_BIN: ${{ github.workspace }}/install/sbin/nginx
-          XNGIN_MODULE_SO: ${{ github.workspace }}/nginx-1.31.8/objs/ngx_http_xngin_module.so
-          # Reports go to files: nginx redirects worker stderr into each
-          # test's error.log, where a report would not fail the job.
-          # detect_leaks=0: nginx deliberately exits without freeing
-          # its cycle/worker pools, which LeakSanitizer reports as leaks.
-          # detect_odr_violation=0: a dynamic module's generated
-          # *_modules.c defines ngx_module_names/ngx_modules again, which
-          # ASan reports as an ODR violation at load_module time.
-          ASAN_OPTIONS: log_path=${{ env.ASAN_LOG_DIR }}/asan:detect_leaks=0:detect_odr_violation=0:abort_on_error=0
-          # UBSan (gcc's libubsan) initializes on its first report, after
-          # nginx's setproctitle has overwritten /proc/self/environ, so
-          # UBSAN_OPTIONS is never read: reports go to the worker's
-          # stderr = each test's error.log under --basetemp; checked below.
+      - run: pip install pytest pytest-xdist brotli zstandard h2
+      # example agents: see the integration job
+      - uses: ./.github/actions/example-agents
+        with:
+          rust-cachekey: ${{ steps.rust.outputs.cachekey }}
+      # Reports go to files: nginx redirects worker stderr into each
+      # test's error.log, where a report would not fail the job.
+      # detect_leaks=0: nginx deliberately exits without freeing
+      # its cycle/worker pools, which LeakSanitizer reports as leaks.
+      # detect_odr_violation=0: a dynamic module's generated
+      # *_modules.c defines ngx_module_names/ngx_modules again, which
+      # ASan reports as an ODR violation at load_module time.
+      # Set here, after the build: both test steps get it.
+      - name: ASan options
         run: |
           mkdir -p "$ASAN_LOG_DIR"
-          python3 -m pytest test/cases -q -rfExX --basetemp="$ASAN_LOG_DIR/pytest"
+          echo "ASAN_OPTIONS=log_path=$ASAN_LOG_DIR/asan:detect_leaks=0:detect_odr_violation=0:abort_on_error=0" >> "$GITHUB_ENV"
+      # UBSan (gcc's libubsan) initializes on its first report, after
+      # nginx's setproctitle has overwritten /proc/self/environ, so
+      # UBSAN_OPTIONS is never read: reports go to the worker's
+      # stderr = each test's error.log under --basetemp; checked below.
+      - id: par
+        name: integration tests under ASan + UBSan
+        run: |
+          python3 -m pytest test/cases -q -rfEsxX -n 4 --dist load -m 'not serial' \
+            --basetemp="$ASAN_LOG_DIR/pytest"
+      # pytest empties --basetemp at start: its own directory, so the
+      # parallel step's error.log files stay for the scan
+      - name: integration tests under ASan + UBSan, serial
+        if: ${{ !cancelled() && (steps.par.outcome == 'success' || steps.par.outcome == 'failure') }}
+        run: |
+          python3 -m pytest test/cases -q -rfEsxX -m serial \
+            --basetemp="$ASAN_LOG_DIR/pytest-serial"
       - name: fail on sanitizer reports
         if: always()
+        env:
+          PAR: ${{ steps.par.outcome }}
         run: |
           rc=0
           if ls "$ASAN_LOG_DIR"/asan.* >/dev/null 2>&1; then
             for f in "$ASAN_LOG_DIR"/asan.*; do echo "== $f"; cat "$f"; done
             rc=1
           fi
-          g=0
-          grep -r "runtime error:" "$ASAN_LOG_DIR/pytest" --include=error.log > ubsan.txt || g=$?
+          # the test steps' --basetemp dirs; none when an earlier step
+          # failed and the tests never ran
+          dirs=()
+          case $PAR in success|failure)
+            if [ -d "$ASAN_LOG_DIR/pytest" ]; then
+              dirs+=("$ASAN_LOG_DIR/pytest")
+            else
+              echo "no $ASAN_LOG_DIR/pytest to scan for UBSan reports"
+              rc=1
+            fi ;;
+          esac
+          if [ -d "$ASAN_LOG_DIR/pytest-serial" ]; then
+            dirs+=("$ASAN_LOG_DIR/pytest-serial")
+          fi
+          g=1
+          if [ "${#dirs[@]}" -gt 0 ]; then
+            g=0
+            grep -r "runtime error:" "${dirs[@]}" --include=error.log > ubsan.txt || g=$?
+          fi
           if [ "$g" -gt 1 ]; then
-            echo "cannot scan $ASAN_LOG_DIR/pytest for UBSan reports"
+            echo "cannot scan ${dirs[*]} for UBSan reports"
             rc=1
           elif [ "$g" = 0 ]; then
             echo "== UBSan reports (count, site)"
             sed -E 's/^[^:]*error\.log://; s#^.*/module/#module/#; s/ 0x[0-9a-f]+//g' ubsan.txt \
               | sort | uniq -c | sort -rn
-            sed 's#^.*/pytest/##; s#/.*##' ubsan.txt | sort -u > ubsan-tests.txt
+            sed -E 's#^.*/pytest(-serial)?/(popen-gw[0-9]+/)?##; s#/.*##' ubsan.txt \
+              | sort -u > ubsan-tests.txt
             echo "== tests ($(wc -l < ubsan-tests.txt), first 20)"
             head -20 ubsan-tests.txt
             rc=1
@@ -259,6 +342,7 @@ jobs:
       AWSLC_TAG: v5.15.0
       NGINX_VER: 1.31.8
       XNGIN_AWSLC_WORK: ${{ github.workspace }}/awslc-work
+      XNGIN_REQUIRE_CARGO: "1"
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -266,7 +350,10 @@ jobs:
       # Go: AWS-LC codegen on a cache miss, and the suite builds the
       # Go example agents
       - uses: actions/setup-go@v6
-        with: { go-version: '1.22', cache: false }
+        with: { go-version: '1.22', cache: true,
+                cache-dependency-path: agents/go/go.sum }
+      - id: rust
+        uses: dtolnay/rust-toolchain@stable
       - run: |
           sudo apt-get update
           sudo apt-get install -y libpcre2-dev zlib1g-dev cmake ninja-build
@@ -299,5 +386,12 @@ jobs:
         with:
           path: ${{ env.XNGIN_AWSLC_WORK }}/awslc-install
           key: ${{ steps.awslc-cache.outputs.cache-primary-key }}
-      - run: pip install pytest brotli zstandard h2
-      - run: python3 -m pytest test/cases -q -rfExX
+      - run: pip install pytest pytest-xdist brotli zstandard h2
+      # example agents: see the integration job
+      - uses: ./.github/actions/example-agents
+        with:
+          rust-cachekey: ${{ steps.rust.outputs.cachekey }}
+      - id: par
+        run: python3 -m pytest test/cases -q -rfEsxX -n 4 --dist load -m 'not serial'
+      - if: ${{ !cancelled() && (steps.par.outcome == 'success' || steps.par.outcome == 'failure') }}
+        run: python3 -m pytest test/cases -q -rfEsxX -m serial

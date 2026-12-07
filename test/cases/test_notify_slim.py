@@ -19,7 +19,7 @@ BIG_HDRS = "large_client_header_buffers 4 32k;"
 def _notify_for(agent, uri, timeout=2.0):
     deadline = time.time() + timeout
     while time.time() < deadline:
-        n = (agent.stats() or {}).get("last_notify") or {}
+        n = agent.stats().get("last_notify") or {}
         if n.get("uri") == uri:
             return n
         time.sleep(0.05)
