@@ -29,7 +29,7 @@ xngin_ban_zone bans:1m;         # shm zone for CONTROL-pushed bans;
 
 | directive | default | notes |
 |---|---|---|
-| `xngin_agent_group name { … }` | — | named pool of agent servers (see §Agent group directives); shareable across vhosts |
+| `xngin_agent_group name { … }` | — | named pool of agent servers (see §Agent group directives); shareable across vhosts. The name is at most 256 bytes |
 | `xngin_cache_zone name:size` | — | shm zone for the verdict cache; without it `cache-ttl` verdicts are not stored |
 | `xngin_ban_zone name:size` | — | shm zone for CONTROL-pushed bans (cross-worker); without it bans are per-worker |
 
@@ -60,7 +60,7 @@ xngin_ban_zone bans:1m;         # shm zone for CONTROL-pushed bans;
 | `xngin_header_include <name> …` | — | header allowlist for NOTIFY `headers`/`req-headers` KVLs (several names per directive, repeatable; when set, only listed names are sent; a level with its own list replaces the inherited one). The response `headers` KVL always carries `content-encoding` when the response has one, listed or not — the agent needs it to decode the body; one added by `add_header` or a filter after xngin is not seen (SPEC §4.5) |
 | `xngin_header_exclude <name> …` | — | header blocklist (several names per directive, repeatable; a level with its own list replaces the inherited one); use to strip `cookie`, `authorization`, etc. before they cross to remote agents. Excluding `content-encoding` does not remove it from the response `headers` KVL when the response has one (limits: SPEC §4.5) |
 | `xngin_internal on\|off` | on | governs access-phase inspection of subrequests and internal redirects: `on` (default) inspects them like main requests; `off` skips them (`r->internal`, `r != r->main`) — prevents double-counting rate-limit decisions on `error_page`/`try_files` hops. Subrequest *output* is never response-inspected regardless (see `xngin_response`) |
-| `xngin_status` | — | takes no arguments — installs a JSON status content handler on its location (worker, group, conn, and verdict-cache counters). Per group: `shed` (async notifies dropped), `held` (requests held for a connecting conn), `held_timeout` (held requests whose `xngin_timeout` ran out while held), `tap_sent`/`tap_trunc`/`tap_dropped` (async response taps, see *Async response tap*), `control_dropped` (agent CONTROL ops dropped: over `control_rate`, or a ban the ban store had no room for). Usage: `location = /xngin-status { xngin_status; }` |
+| `xngin_status` | — | takes no arguments — installs a JSON status content handler on its location (worker, group, conn, and verdict-cache counters). Per group: `shed` (async notifies dropped), `held` (requests held for a connecting conn), `held_timeout` (held requests whose `xngin_timeout` ran out while held), `tap_sent`/`tap_trunc`/`tap_dropped` (async response taps, see *Async response tap*), `control_dropped` (agent CONTROL ops dropped: over `control_rate`, a ban the ban store had no room for, or a ban whose `ip`/`ja4` is over 256 bytes). Usage: `location = /xngin-status { xngin_status; }` |
 
 **`proxy_request_buffering` interaction**: when `xngin_body_inspect` is
 on, the engine performs its own buffered body read (the agent verdict
@@ -363,8 +363,9 @@ CONTROL frames on even sid 2 — no stream, no reply, local enforcement:
 CONTROL frames are ignored until the conn's AGENT_HELLO completes. With
 `control_rate` set, a conn applies at most that many CONTROL frames per
 second and drops the rest; a ban the store has no room for is dropped too (a full store evicts the soonest-expiring ban
-of the same kind first). Dropped ops count in `xngin_status`
-`control_dropped` and are logged at `warn`, at most once a second.
+of the same kind first), and so is a ban whose `ip` or `ja4` is over 256
+bytes. Dropped ops count in `xngin_status` `control_dropped` and are
+logged at `warn` (an oversized key at `info`), at most once a second.
 
 Bans live in `xngin_ban_zone` when configured (cross-worker) or
 per-worker otherwise; they expire at `ttl` (capped at one day).

@@ -759,6 +759,16 @@ ngx_http_xngin_agent_group(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 
     value = cf->args->elts;
 
+    /* the verdict cache and the ban store keep the name with each
+       entry they store for the group */
+    if (value[1].len > XNGIN_GROUP_NAME_MAX) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "xngin_agent_group name is %uz bytes long, "
+                           "over the limit of %d", value[1].len,
+                           XNGIN_GROUP_NAME_MAX);
+        return NGX_CONF_ERROR;
+    }
+
     if (ngx_http_xngin_group_find(mmcf, &value[1])) {
         return "duplicate xngin agent group";
     }
