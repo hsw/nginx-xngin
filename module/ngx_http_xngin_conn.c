@@ -1724,6 +1724,71 @@ ngx_http_xngin_conn_write(ngx_event_t *ev)
 
 /* ---------- recv / frame dispatch ---------- */
 
+#define XNAP_DISCON_REASON_MAX  256
+
+/* Log the code and reason of an agent's DISCON (SPEC §4.4).  A payload
+ * that does not decode is logged up to where it stops, at warn.  The reason is
+ * the agent's own text: it is cut at XNAP_DISCON_REASON_MAX bytes and
+ * bytes outside printable ASCII are logged as '?'. */
+static void
+ngx_http_xngin_discon_log(ngx_http_xngin_conn_t *c, u_char *payload,
+    size_t len)
+{
+    u_char            reason[XNAP_DISCON_REASON_MAX];
+    size_t            n, i;
+    uint64_t          code = 0;
+    ngx_int_t         rc;
+    ngx_uint_t        level, has_code = 0;
+    ngx_str_t         name, text = ngx_null_string;
+    ngx_xnap_val_t    v;
+    ngx_xnap_rbuf_t   rb;
+    const char       *bad;
+    static const char *names[] = { "normal", "protocol error", "overloaded" };
+
+    rb.pos = payload;
+    rb.end = payload + len;
+    rb.err = 0;
+
+    while ((rc = ngx_xnap_rbuf_kv(&rb, &name, &v)) == NGX_OK) {
+        if (name.len == 4 && ngx_memcmp(name.data, "code", 4) == 0
+            && (v.type == XNAP_VT_UINT32 || v.type == XNAP_VT_UINT64))
+        {
+            code = v.u;
+            has_code = 1;
+
+        } else if (name.len == 6 && ngx_memcmp(name.data, "reason", 6) == 0
+                   && v.type == XNAP_VT_STR)
+        {
+            text = v.s;
+        }
+    }
+
+    n = ngx_min(text.len, XNAP_DISCON_REASON_MAX);
+    for (i = 0; i < n; i++) {
+        reason[i] = (text.data[i] >= 0x20 && text.data[i] < 0x7f)
+                    ? text.data[i] : '?';
+    }
+
+    bad = (rc == NGX_ERROR) ? ", the rest does not decode" : "";
+
+    if (!has_code) {
+        ngx_log_error(NGX_LOG_WARN, ngx_cycle->log, 0,
+                      "xngin: agent %V sent DISCON without a code, "
+                      "reason \"%*s\"%s%s", &c->agent->url_text,
+                      n, reason, text.len > n ? "..." : "", bad);
+        return;
+    }
+
+    level = (code == 0 && rc != NGX_ERROR) ? NGX_LOG_INFO : NGX_LOG_WARN;
+
+    ngx_log_error(level, ngx_cycle->log, 0,
+                  "xngin: agent %V sent DISCON code %uL (%s), "
+                  "reason \"%*s\"%s%s", &c->agent->url_text, code,
+                  code < 3 ? names[code] : "unknown",
+                  n, reason, text.len > n ? "..." : "", bad);
+}
+
+
 static ngx_int_t
 ngx_http_xngin_conn_frame(ngx_http_xngin_conn_t *c, u_char type,
     uint32_t flags, uint64_t sid, uint64_t fid,
@@ -1895,6 +1960,9 @@ ngx_http_xngin_conn_frame(ngx_http_xngin_conn_t *c, u_char type,
         return NGX_OK;
 
     case XNAP_FRAME_DISCON:
+        /* the agent closes the conn: the engine closes it now, and the
+           streams on it fail or retry like on a lost conn */
+        ngx_http_xngin_discon_log(c, payload, len);
         return NGX_ERROR;
 
     default:
