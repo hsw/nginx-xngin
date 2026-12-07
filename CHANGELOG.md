@@ -472,6 +472,10 @@
   `[emerg]`: the group's TLS context had no log for the SSL error
   report. A reload to such a config took the running master down; it
   now logs the `[emerg]` and keeps serving the old config
+- A deny answered from the verdict cache cut the Content-Type to 256
+  bytes and `$xngin_reason` to 1024 bytes, so a hit could differ from
+  the live deny it was stored from. Both are now stored whole; a
+  verdict too large for a cache entry is not cached, as before
 - The JA4 parse kept its sorted cipher and extension lists and their
   joined text with the TLS connection until it closed: about 300 KiB
   for a ClientHello near the 64 KiB capture cap, so a client holding
