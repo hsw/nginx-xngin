@@ -73,3 +73,33 @@ def test_reply_cgi_style(proto):
 def test_unknown_path_404():
     out, _ = _exchange("scgi", {}, {"REQUEST_URI": "/nope"})
     assert out.startswith(b"Status: 404 X\r\n")
+
+
+@pytest.mark.parametrize("proto", ["scgi", "uwsgi"])
+def test_short_body_is_no_request(proto):
+    """a request whose body ends short of CONTENT_LENGTH (the peer
+    closed) is not a request: no reply, nothing recorded"""
+    a, b = socket.socketpair()
+    try:
+        a.sendall(ENC[proto]({"REQUEST_URI": "/x"}, b"posted")[:-2])
+        a.shutdown(socket.SHUT_WR)
+        b.settimeout(10)
+        assert {"scgi": sb.read_scgi, "uwsgi": sb.read_uwsgi}[proto](b) \
+            is None
+    finally:
+        a.close()
+        b.close()
+
+
+@pytest.mark.parametrize("proto", ["scgi", "uwsgi"])
+def test_content_length_first(proto):
+    """CONTENT_LENGTH is the first param, as nginx sends it"""
+    a, b = socket.socketpair()
+    try:
+        a.sendall(ENC[proto]({"REQUEST_URI": "/x", "HTTP_HOST": "h"}))
+        b.settimeout(10)
+        params, _ = {"scgi": sb.read_scgi, "uwsgi": sb.read_uwsgi}[proto](b)
+        assert list(params)[0] == "CONTENT_LENGTH", params
+    finally:
+        a.close()
+        b.close()

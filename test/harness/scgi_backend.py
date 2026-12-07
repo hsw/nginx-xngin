@@ -47,14 +47,14 @@ class _Reader:
 
 def encode_scgi(params, body=b""):
     """a request as nginx sends it (for tests of the responder)"""
-    p = dict(params, CONTENT_LENGTH=str(len(body)))
+    p = dict(CONTENT_LENGTH=str(len(body)), **params)
     h = b"".join(k.encode() + b"\0" + v.encode() + b"\0"
                  for k, v in p.items())
     return b"%d:%s,%s" % (len(h), h, body)
 
 
 def encode_uwsgi(params, body=b""):
-    p = dict(params, CONTENT_LENGTH=str(len(body)))
+    p = dict(CONTENT_LENGTH=str(len(body)), **params)
     v = b"".join(struct.pack("<H", len(k)) + k.encode()
                  + struct.pack("<H", len(x)) + x.encode()
                  for k, x in p.items())
@@ -62,7 +62,8 @@ def encode_uwsgi(params, body=b""):
 
 
 def read_scgi(sock):
-    """(params, body) of one SCGI request, or None at EOF"""
+    """(params, body) of one SCGI request, or None at EOF (a short body
+    included)"""
     rd = _Reader(sock)
     n = rd.until(b":")
     if n is None or not rd.need(int(n) + 1):
@@ -71,11 +72,12 @@ def read_scgi(sock):
     rd.take(1)                                  # the netstring's ","
     params = {f[i].decode("latin-1"): f[i + 1].decode("latin-1")
               for i in range(0, len(f) - 1, 2)}
-    return params, _body(rd, params)
+    return _request(rd, params)
 
 
 def read_uwsgi(sock):
-    """(params, body) of one uwsgi request, or None at EOF"""
+    """(params, body) of one uwsgi request, or None at EOF (a short body
+    included)"""
     rd = _Reader(sock)
     if not rd.need(4):
         return None
@@ -92,13 +94,16 @@ def read_uwsgi(sock):
         vl = struct.unpack("<H", v[i:i + 2])[0]
         params[k.decode("latin-1")] = v[i + 2:i + 2 + vl].decode("latin-1")
         i += 2 + vl
-    return params, _body(rd, params)
+    return _request(rd, params)
 
 
-def _body(rd, params):
+def _request(rd, params):
+    """(params, body), or None when the body ends short of
+    CONTENT_LENGTH"""
     n = int(params.get("CONTENT_LENGTH") or 0)
-    rd.need(n)
-    return rd.take(n)
+    if not rd.need(n):
+        return None
+    return params, rd.take(n)
 
 
 class CgiResponder:

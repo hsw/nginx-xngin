@@ -86,9 +86,6 @@ def test_vector(vec):
         pytest.fail(f"unknown kind {kind}")
 
 
-
-
-
 def test_notify_full_body_flag():
     """FULL_BODY is NOTIFY bit 10, apart from HAS_BODY and ASYNC, and a
     frame keeps it (and any bit the codec does not know)"""
