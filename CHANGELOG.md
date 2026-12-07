@@ -53,6 +53,11 @@
 - `$xngin_tap`: the outcome of the request's response tap (`done`,
   `trunc_cap|file|queue|timeout`, `dropped`, `aborted`), for access
   logs
+- config reference, *Which response bodies the async tap sees*: which
+  bodies an async tap copies in full, which end `LAST|TRUNCATED` (a
+  cacheable cache miss, a cache hit and a body spilled to a temp file on
+  a `sendfile` connection, counted in `tap_trunc`), and the settings
+  that give full inspection
 - Builds and runs on Angie 1.12.x and, best-effort, freenginx
   1.30.x/1.31.x (CI: Angie 1.12.6, freenginx 1.30.3). Notes on where
   they differ: config reference, *nginx forks*
@@ -239,6 +244,16 @@
   body as one `206`) (#34)
 
 ### Changed
+- `xngin_response on` keeps a response out of `proxy_cache` (and the
+  other `*_cache` directives) when the module passes it uninspected or
+  answers in its place before nginx stores it: a body over
+  `xngin_res_body_max` under `xngin_res_oversize pass`, the
+  `xngin_fail` policy at header time, a deny, redirect or replacement
+  verdict while the body still downloads, the agent conn lost
+  mid-download, a request verdict that replaces the body (`res-body`).
+  nginx deletes the cache temp file (of a `proxy_cache_bypass` fill
+  too) and releases the entry. A verdict on the complete body, deny
+  included, comes after the body was stored; hold hits inspect it again
 - `xngin_status` group counters (`shed`, `held`, `held_timeout`,
   `tap_*`, `control_dropped`) count for the whole instance in a shared
   memory zone (`xngin_stats`, a reserved zone name) instead of per
@@ -367,6 +382,48 @@
   parallel run its own ports (CONTRIBUTING.md)
 
 ### Fixed
+- `xngin_response on` passed a response uninspected as a streamed one
+  in a location with `proxy_buffering off` (or after a cached
+  `X-Accel-Buffering: no`) when the body came from the cache file (a
+  hit filled by a buffered location on the zone, a stale answer) or
+  was a local body reached by `X-Accel-Redirect` or `error_page`. Only
+  a body read from a live upstream connection streams; these are now
+  held
+- `xngin_response on`: a response body frame that could not be queued
+  for lack of memory left the agent a body with a gap in it, which it
+  could allow; the stream now ends (the agent conn is closed when its
+  ABORT cannot be queued either) and the `xngin_fail` policy runs
+  when the body has arrived. When the frame belonged to a held body
+  resent after a lost agent conn, the stream was dropped without an
+  ABORT and the agent kept waiting for its end; it now ends the same
+  way. Without memory for the module's state of a held response, the
+  response went out uninspected, under `xngin_fail close` too, and was
+  stored; it is now kept out of the cache, and `fail close` ends the
+  request. Without memory for the held copy of a body the request
+  ended, but nginx still stored the body; it is now kept out of the
+  cache
+- `xngin_response on` took a cache hit or stale answer longer than one
+  output buffer for an upstream that died mid-body: the `xngin_fail`
+  policy answered it (503 under `fail close`, an allowed hit
+  included), and the bytes that tripped the check followed that answer
+  on the wire. A cached body is now held like a fetched one, and no
+  body byte follows a fail answer
+- `xngin_response on` answered 503 under `xngin_fail close` to a static
+  file longer than one output buffer reached from a proxied response by
+  `X-Accel-Redirect` or `error_page` (`proxy_intercept_errors`): it was
+  taken for an upstream that died mid-body. It is now held and released
+  like any local body
+- `xngin_response on` with `aio threads` answered 503 under `xngin_fail
+  close` (or released the held part under `fail open`) to a response
+  nginx buffered to a temp file, a cacheable one included: the temp file
+  is read in a thread, so body buffers can reach the hold after the
+  upstream has finished, which was taken for an upstream that died
+  mid-body. An upstream that finished its body cleanly no longer counts
+- `xngin_response on` with `xngin_res_oversize pass` answered a
+  response whose declared length is over `xngin_res_body_max` with the
+  `xngin_fail` policy (503 under `fail close`) when no agent could take
+  it, though with an agent up it passes uninspected; it now passes
+  (and is not stored) either way
 - `xngin_status` JSON escapes group names and agent addresses; a quote
   or backslash in one produced invalid JSON
 - An agent that read slowly but steadily had its conn closed as
@@ -376,6 +433,34 @@
   restarts on every write to the agent; the check, on the ping timer,
   closes the conn only when nothing was written for 30 s. `send_queue`
   still bounds a slow agent's backlog
+- A verdict with an entry that does not decode (a truncated value, a
+  length past the end of the frame or of its KVL, an overlong varint)
+  applied the fields read before that entry and dropped the rest; the
+  request then got whatever action had been read by then (none: a 500).
+  Such a verdict now fails as a whole: none of it applies, the step's
+  `xngin_fail` policy answers (`close`: 503), `$xngin_error` is `proto`
+  and error.log names the agent. A response verdict fails the same
+  way; of an async verdict no field is taken, and it logs `proto` too.
+  A CONTROL frame with such an entry applied the op read before it; it
+  is now dropped as a whole and counted in `control_dropped`. The agent
+  conn stays open, except for a KVL nested past the depth limit, which
+  still closes it
+- A verdict entry of a value type the engine does not know dropped
+  every field after it. Tags 0x0D–0xFF are now reserved for later
+  types and framed like STR and BIN (SPEC §2.2): the engine skips such
+  an entry, with a debug log line, and applies the rest. AGENT_HELLO
+  and CONTROL frames skip it the same way, whatever its name
+- SPEC §4.1 said the `http-request` NOTIFY `uri` is the original
+  request URI. In a subrequest and after a rewrite or an internal
+  redirect the engine sends the request's current URI and args, and
+  the spec now says so; both NOTIFYs' `uri` rows also say that an
+  absolute-form target's scheme and authority are not included
+- A request on a `listen unix:` server sent a malformed NOTIFY: the
+  `src-ip` and `dst-ip` names went out with no value. The agent could
+  not decode it and closed the conn, so the request got the
+  `xngin_fail` policy (`err=down`), and so could requests on other
+  listeners while the conn reconnected. `src-ip`/`src-port` and
+  `dst-ip`/`dst-port` are now left out for a non-IP address (SPEC §4.1)
 - An allowed subrequest that was the active request (an
   `auth_request`, the first SSI include) was run a second time after
   the verdict resumed it. On freenginx 1.30 an included file served
@@ -781,3 +866,11 @@
   that `xngin_header_include`/`xngin_header_exclude` keep out of the
   NOTIFY no longer size its send packet, so a large excluded header
   no longer counts against `send_queue` and sheds async steps
+- `$host` after an agent `hdr-set` of Host is now derived from the new
+  value as nginx derives it from a client's Host: the port is stripped
+  past an IPv6 literal's brackets (`[::1]:8080` gave `[`), a trailing
+  dot is dropped and the name is lowercased. A value nginx would answer
+  400 for (`a/b`, `a..b`, `[::1`, a port over 65535) is still the
+  request's Host header (`$http_host`), but `$host` falls back to
+  `server_name`, as for an empty Host, and a warning is logged; it was
+  cut at the first `:` and could carry `/` or `..`

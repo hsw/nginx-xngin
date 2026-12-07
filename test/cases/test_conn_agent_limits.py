@@ -7,6 +7,8 @@ import os
 import signal
 import time
 
+import xnap
+
 ALLOW = {"default": {"action": "allow"}, "rules": []}
 STATUS = "location = /status { xngin_status; }"
 
@@ -205,3 +207,39 @@ def test_stopped_agent_closed_as_stalled(stack):
     _wait(lambda: s.request("/")[0] == 200
           and s.agents[0].stats()["notifies"] > base, 10,
           "a NOTIFY on the new conn")
+
+
+def _entry(name, tag, value):
+    """one KV entry with its value bytes as given"""
+    return (bytes([len(name)]) + name.encode() + bytes([tag]) + value)
+
+
+def test_hello_reserved_type_entries_skipped(stack):
+    """AGENT_HELLO entries of a reserved value type (SPEC §2.2) are
+    skipped, even under a known name: a reserved-type `version` after
+    the real one does not clear it, and the first conn handshakes."""
+    raw = (_entry("version", 0x0d, b"\x00")
+           + _entry("capabilities", 0x0e, b"\x01\x00"))
+    rules = dict(ALLOW, hello_raw_kv_hex=raw.hex())
+    s = stack(agents_rules=[rules], agent_ready=False,
+              loc_blocks=STATUS).start()
+    _wait(lambda: [c for c in _conns(s) if c["ready"]], 8, "a ready conn")
+    assert s.request("/")[0] == 200
+    assert s.agents[0].fresh_stats()["conns"] == 1, "the agent reconnected"
+    assert "version mismatch" not in s.error_log()
+
+
+def test_hello_malformed_nested_entry_fails_handshake(stack):
+    """An AGENT_HELLO whose nested KVL holds an entry that does not
+    decode is malformed as a whole: the handshake fails, though the
+    top-level entries around it decode."""
+    inner = (xnap.enc_kv("a", "1")
+             + _entry("b", xnap.VT_STR, xnap.enc_varint(50) + b"ab"))
+    raw = _entry("x-ext", xnap.VT_KVL, xnap.enc_varint(len(inner)) + inner)
+    rules = dict(ALLOW, hello_raw_kv_hex=raw.hex())
+    s = stack(agents_rules=[rules], agent_ready=False,
+              loc_blocks=STATUS).start()
+    _wait(lambda: "AGENT_HELLO from" in s.error_log()
+          and "does not decode" in s.error_log(), 8,
+          "the malformed HELLO logged")
+    assert not [c for c in _conns(s) if c["ready"]], _conns(s)
