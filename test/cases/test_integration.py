@@ -2833,16 +2833,16 @@ def test_cache_group_scoped(stack):
     assert s.request("/?k=x")[0] == 403       # replayed from gA's entry
     assert s.request("/b?k=x")[0] == 200      # replayed from gB's entry
     time.sleep(0.7)
-    assert s.agents[0].stats().get("notifies", 0) == n_a
-    assert s.agents[1].stats().get("notifies", 0) == n_b
+    assert s.agents[0].fresh_stats().get("notifies", 0) == n_a
+    assert s.agents[1].fresh_stats().get("notifies", 0) == n_b
 
     s.request("/drop")                        # gA pushes cache-drop "x"
     time.sleep(0.7)
-    n_a2 = s.agents[0].stats().get("notifies", 0)  # /drop counted too
+    n_a2 = s.agents[0].fresh_stats().get("notifies", 0)  # /drop counted too
 
     assert s.request("/b?k=x")[0] == 200      # gB's entry survives
     time.sleep(0.7)
-    assert s.agents[1].stats().get("notifies", 0) == n_b
+    assert s.agents[1].fresh_stats().get("notifies", 0) == n_b
 
     assert s.request("/?k=x")[0] == 403       # gA's node gone: re-decide
     # sync verdict: its NOTIFY was in before the 403 came back
