@@ -1,9 +1,9 @@
 #include "ngx_http_xngin_module.h"
 
 
-/* stored reason/body are clamped so one slab entry stays sane next to
-   an 80KB-minimum zone; a larger payload simply isn't cached */
-#define XNAP_CACHE_REASON_MAX  1024
+/* a verdict is stored whole or not at all, so a hit replays what the
+   miss sent; the caps keep one slab entry sane next to an 80KB-minimum
+   zone, and a larger payload simply isn't cached */
 #define XNAP_CACHE_BODY_MAX    (64 * 1024)
 #define XNAP_CACHE_NODE_MAX    (80 * 1024)
 #define XNAP_CACHE_TTL_MAX     86400
@@ -494,8 +494,12 @@ ngx_http_xngin_cache_store(ngx_http_request_t *r,
 
     action = ctx->deny_status ? ctx->deny_status : (ngx_int_t) NGX_DECLINED;
 
-    rlen = (u_short) ngx_min(ctx->reason.len, XNAP_CACHE_REASON_MAX);
-    ctlen = (u_short) ngx_min(ctx->deny_ctype.len, 256);
+    if (ctx->reason.len > 0xffff || ctx->deny_ctype.len > 0xffff) {
+        return;
+    }
+
+    rlen = (u_short) ctx->reason.len;
+    ctlen = (u_short) ctx->deny_ctype.len;
 
     tail_len = rlen + ctx->deny_body.len + ctlen
                + ngx_http_xngin_kv_tail_len(ctx->res_hdr_set)

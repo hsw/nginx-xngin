@@ -337,6 +337,10 @@
   parallel run its own ports (CONTRIBUTING.md)
 
 ### Fixed
+- A deny answered from the verdict cache cut the Content-Type to 256
+  bytes and `$xngin_reason` to 1024 bytes, so a hit could differ from
+  the live deny it was stored from. Both are now stored whole; a
+  verdict too large for a cache entry is not cached, as before
 - An allowed subrequest that was the active request (an
   `auth_request`, the first SSI include) was run a second time after
   the verdict resumed it. On freenginx 1.30 an included file served
