@@ -29,7 +29,7 @@ xngin_ban_zone bans:1m;         # shm zone for CONTROL-pushed bans;
 
 | directive | default | notes |
 |---|---|---|
-| `xngin_agent_group name { … }` | — | named pool of agent servers (see §Agent group directives); shareable across vhosts. The name must be valid UTF-8 |
+| `xngin_agent_group name { … }` | — | named pool of agent servers (see §Agent group directives); shareable across vhosts. The name must be valid UTF-8 and at most 256 bytes |
 | `xngin_cache_zone name:size` | — | shm zone for the verdict cache; without it `cache-ttl` verdicts are not stored |
 | `xngin_ban_zone name:size` | — | shm zone for CONTROL-pushed bans (cross-worker); without it bans are per-worker |
 
@@ -434,7 +434,7 @@ counted request. With a master process reloads behave as above.
 | `tap_trunc_queue` | `xngin_tap_truncated_total{reason="queue"}` | ... where the next frame would pass the tap share of the send queue: the agent reads too slowly, body bytes it should have had are lost |
 | `tap_trunc_timeout` | `xngin_tap_truncated_total{reason="timeout"}` | ... still open at `xngin_tap_timeout` |
 | `tap_trunc` | — | the sum of the four |
-| `control_dropped` | `xngin_control_dropped_total` | agent CONTROL ops dropped: over `control_rate`, or a ban the ban store had no room for |
+| `control_dropped` | `xngin_control_dropped_total` | agent CONTROL ops dropped: over `control_rate`, a frame with an entry that does not decode, a ban the ban store had no room for, or a ban whose `ip`/`ja4` is over 256 bytes |
 
 A truncated tap counts one reason: the one that ended it, except that a
 final frame dropped for send-queue room counts as `queue` whatever cut
@@ -714,9 +714,11 @@ CONTROL frames on even sid 2 — no stream, no reply, local enforcement:
 
 CONTROL frames are ignored until the conn's AGENT_HELLO completes. With
 `control_rate` set, a conn applies at most that many CONTROL frames per
-second and drops the rest; a ban the store has no room for is dropped too (a full store evicts the soonest-expiring ban
-of the same kind first). Dropped ops count in `xngin_status`
-`control_dropped` and are logged at `warn`, at most once a second.
+second and drops the rest; a frame with an entry that does not decode is
+dropped as a whole; a ban the store has no room for is dropped too (a full store evicts the soonest-expiring ban
+of the same kind first), and so is a ban whose `ip` or `ja4` is over 256
+bytes. Dropped ops count in `xngin_status` `control_dropped` and are
+logged at `warn` (an oversized key at `info`), at most once a second.
 
 Bans live in `xngin_ban_zone` when configured (cross-worker) or
 per-worker otherwise; they expire at `ttl` (capped at one day).
