@@ -1919,11 +1919,8 @@ ngx_http_xngin_deny_content(ngx_http_request_t *r)
         return NGX_HTTP_INTERNAL_SERVER_ERROR;
     }
 
-    /* a cached deny can fire before any body read — consume whatever
-       the client still owes or the keep-alive conn desynchronizes */
-    if (ngx_http_discard_request_body(r) != NGX_OK) {
-        return NGX_ERROR;
-    }
+    /* the caller (ngx_http_xngin_terminal) has already discarded the
+       unread client body */
 
     ctx->own_resp = 1;
     r->headers_out.status = ctx->deny_status;

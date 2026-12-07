@@ -124,6 +124,10 @@ http {{
 
     server {{
         listen {listen_port}{listen_opts};
+        # the stack's timeout for every location of this server, the
+        # loc_blocks ones included (else the module's 50 ms default): a
+        # test that wants another value sets it in its location
+        xngin_timeout {timeout};
         {srv_extra}
 
         location / {{
@@ -736,6 +740,7 @@ class Stack:
         self.agent_ready = agent_ready
         self.backend_delay = backend_delay
         self.workers = workers
+        self.timeout = timeout   # xngin_timeout of the generated server
         self.listen_port = free_port()
         # one per-worker TCP listen for the readiness server (workers > 1)
         self.ready_port = free_port() if workers > 1 else None
