@@ -995,8 +995,18 @@ class Stack:
     def _launched(self):
         """the launcher daemonised (exit 0): nginx has bound every
         listen. Until then whatever answers on the port may be another
-        server, even another nginx, while ours still retries its bind"""
-        return self._launcher is None or self._launcher.poll() == 0
+        server, even another nginx, while ours still retries its bind.
+        A daemon off nginx IS the launcher: still running is all the
+        startup there is, and only its own bound listen answers the
+        probe with 204"""
+        if self._launcher is None or self._launcher.poll() == 0:
+            return True
+        try:
+            with open(self.conf) as f:
+                foreground = "daemon off" in f.read()
+        except OSError:
+            foreground = False
+        return foreground and self._launcher.poll() is None
 
     def wait_nginx(self, timeout=10.0):
         """nginx is up: its launcher daemonised (exit 0, so nginx has
