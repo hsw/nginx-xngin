@@ -2940,6 +2940,47 @@ ngx_http_xngin_terminal(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
 }
 
 
+/* the HTTP/2 connection a request's stream runs on, or NULL.  Taken
+   before a finalize from a foreign event, for ngx_http_xngin_h2_flush
+   after it */
+ngx_connection_t *
+ngx_http_xngin_h2_conn(ngx_http_request_t *r)
+{
+#if (NGX_HTTP_V2)
+    if (r->stream) {
+        return r->stream->connection->connection;
+    }
+#endif
+
+    return NULL;
+}
+
+
+/* a stream finalized from a foreign event (verdict, timer, agent conn)
+   only queues its RST_STREAM: ngx_http_v2_close_stream leaves the
+   output queue to the connection's next event while other streams are
+   open, so a reset waited for a sibling stream's answer.  Stock nginx
+   closes such streams inside the connection's own handlers, which send
+   the queue on their way out.  Post the connection's write event to do
+   the same; with nothing queued it only runs the idle check a close
+   would run anyway.  An event already posted moves to the tail: it
+   must run after the events posted before this call (a subrequest's
+   parent, which ends the stream when it runs) */
+void
+ngx_http_xngin_h2_flush(ngx_connection_t *hc)
+{
+    if (hc == NULL || hc->destroyed || hc->fd == (ngx_socket_t) -1) {
+        return;
+    }
+
+    if (hc->write->posted) {
+        ngx_delete_posted_event(hc->write);
+    }
+
+    ngx_post_event(hc->write, &ngx_posted_events);
+}
+
+
 /* has the client already gone?  Mirrors the detection in
    ngx_http_test_reading without installing a handler — a parked
    request resolved by a foreign event (agent conn fail, timeout)
@@ -3061,6 +3102,7 @@ ngx_http_xngin_resume(ngx_http_request_t *r, ngx_int_t status)
                that already left: emitting a 503 is wasted work and
                mislabels the log — record the close as 499 instead */
             ngx_connection_t *c = r->connection;
+            ngx_connection_t *hc = ngx_http_xngin_h2_conn(r);
 
             /* finalize only posts terminate_handler (the request has a
                write handler); from this foreign event nothing else runs
@@ -3068,24 +3110,31 @@ ngx_http_xngin_resume(ngx_http_request_t *r, ngx_int_t status)
                and the client fd stay until the next client event */
             ngx_http_finalize_request(r, NGX_HTTP_CLIENT_CLOSED_REQUEST);
             ngx_http_run_posted_requests(c);
+            ngx_http_xngin_h2_flush(hc);
             return;
         }
 
         if (r != r->main) {
             ngx_connection_t *c = r->connection;
+            ngx_connection_t *hc = ngx_http_xngin_h2_conn(r);
 
             /* the subrequest finalize only posts the parent into
                posted_requests — from this foreign event nothing else
                drives ngx_http_run_posted_requests, so the parent (and
                the whole SSI page) would stall until client timeout.
-               terminal frees r — the captured conn carries the post */
+               terminal frees r — the captured conn carries the post.
+               A terminate-bound status ends the main request when that
+               event runs: the h2 flush, posted after it, sends the
+               reset */
             (void) ngx_http_xngin_terminal(r, ctx);
             ngx_post_event(c->write, &ngx_posted_events);
+            ngx_http_xngin_h2_flush(hc);
             return;
         }
 
         {
             ngx_connection_t *c = r->connection;
+            ngx_connection_t *hc = ngx_http_xngin_h2_conn(r);
 
             /* a terminate-bound finalize (408/444/499, NGX_ERROR from
                the deny page write) only posts terminate_handler, as
@@ -3095,6 +3144,7 @@ ngx_http_xngin_resume(ngx_http_request_t *r, ngx_int_t status)
                handler instead */
             (void) ngx_http_xngin_terminal(r, ctx);
             ngx_http_run_posted_requests(c);
+            ngx_http_xngin_h2_flush(hc);
         }
         return;
     }

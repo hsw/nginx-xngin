@@ -367,6 +367,11 @@
   parallel run its own ports (CONTRIBUTING.md)
 
 ### Fixed
+- HTTP/2: a stream the module closed without a response (a request or
+  response deny with 444, 408 or 499, a client that had already gone)
+  was reset only when another stream on the same connection next had
+  something to send, e.g. after a sibling's `xngin_timeout`. The reset
+  now goes out at once
 - `xngin_status` JSON escapes group names and agent addresses; a quote
   or backslash in one produced invalid JSON
 - A request with an invalid chunked body that the module answered
