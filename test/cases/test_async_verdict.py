@@ -466,3 +466,27 @@ def test_async_verdict_wrong_type_fields_ignored(stack):
 
 
 ALLOW = {"default": {"action": "allow"}, "rules": []}
+
+
+def test_async_verdict_unknown_value_type_skipped(stack):
+    """an entry of a reserved type is skipped: the score after it is
+    still taken"""
+    verdict = {"action": "allow", "score": 9,
+               "raw_kv": [["x-future", 0x0d, "00"]]}
+    _, head = _async_head(stack, verdict,
+                          "add_header x-score $xngin_score always;")
+    assert "x-score: 9" in head, head
+
+
+def test_async_verdict_malformed_applies_nothing(stack):
+    """an entry that does not decode voids the whole verdict: the vars
+    before it are not taken either, and the log says err=proto"""
+    verdict = {"action": "allow", "vars": {"xinj": "1"}, "score": 9,
+               "raw_kv": [["x", xnap.VT_UINT32, "80" * 10 + "00"]]}
+    s, head = _async_head(stack, verdict,
+                          "add_header x-var $xngin_xinj always;\n"
+                          "            add_header x-act $xngin_action "
+                          "always;")
+    assert "x-var:" not in head, head
+    assert "x-act:" not in head, head
+    assert "err=proto" in s.wait_log("err=proto"), s.access_log()

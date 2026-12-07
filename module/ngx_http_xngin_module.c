@@ -1184,11 +1184,23 @@ ngx_http_xngin_group_ssl(ngx_conf_t *cf, ngx_http_xngin_group_t *g)
         return NGX_CONF_ERROR;
     }
 
+    ssl->log = cf->log;
+
     if (ngx_ssl_create(ssl, NGX_SSL_TLSv1_2|NGX_SSL_TLSv1_3, cf->log)
         != NGX_OK)
     {
         return NGX_CONF_ERROR;
     }
+
+    /* free the OpenSSL heap ctx with the config pool (reload cycle),
+       also when a cert or CA file below fails to load */
+    cln = ngx_pool_cleanup_add(cf->pool, 0);
+    if (cln == NULL) {
+        ngx_ssl_cleanup_ctx(ssl);
+        return NGX_CONF_ERROR;
+    }
+    cln->handler = ngx_ssl_cleanup_ctx;
+    cln->data = ssl;
 
     if (g->ssl_cert.len) {
         if (!g->ssl_key.len) {
@@ -1212,14 +1224,6 @@ ngx_http_xngin_group_ssl(ngx_conf_t *cf, ngx_http_xngin_group_t *g)
 
     /* client mode: handshake must fail on an unverifiable agent cert */
     SSL_CTX_set_verify(ssl->ctx, SSL_VERIFY_PEER, NULL);
-
-    /* free the OpenSSL heap ctx with the config pool (reload cycle) */
-    cln = ngx_pool_cleanup_add(cf->pool, 0);
-    if (cln == NULL) {
-        return NGX_CONF_ERROR;
-    }
-    cln->handler = ngx_ssl_cleanup_ctx;
-    cln->data = ssl;
 
     g->ssl = ssl;
     return NGX_CONF_OK;
@@ -1806,6 +1810,15 @@ ngx_http_xngin_init(ngx_conf_t *cf)
     }
 
     *h = ngx_http_xngin_subrequest_handler;
+
+    /* pushed after the rewrite module's: runs before it, so before a
+       `return` in a location entered by a redirect */
+    h = ngx_array_push(&cmcf->phases[NGX_HTTP_REWRITE_PHASE].handlers);
+    if (h == NULL) {
+        return NGX_ERROR;
+    }
+
+    *h = ngx_http_xngin_resp_entry_handler;
 
     /* the response header/body filters install from the separate
        ngx_http_xngin_filter_module (HTTP_FILTER) postconfiguration —

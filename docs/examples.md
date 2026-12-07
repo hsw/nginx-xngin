@@ -370,6 +370,12 @@ Notes:
   first), but an agent that reads its conn in order sees request frames
   behind the tap bytes it has already received.
 - `xngin_enable off` does not stop a tap; `xngin_response off` does.
+- The tap copies only body bytes that pass through memory. With
+  `sendfile on` (no TLS, or kTLS) a cacheable `proxy_cache` miss, a
+  cache hit and a proxied body spilled to a temp file reach it as file
+  buffers and end `LAST|TRUNCATED`, counted in `tap_trunc`. The config
+  reference, *Which response bodies the async tap sees*, lists the
+  cases and the settings that inspect every body.
 
 ## 11. Data-leak monitoring (leak_watch example)
 
