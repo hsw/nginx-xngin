@@ -472,6 +472,12 @@
   `[emerg]`: the group's TLS context had no log for the SSL error
   report. A reload to such a config took the running master down; it
   now logs the `[emerg]` and keeps serving the old config
+- `$xngin_error` read empty after an internal redirect: a fail-close
+  503 or an upstream error sent to an `error_page` logged `-`, so the
+  access log lost why the request failed. It now keeps the error of
+  the step before the hop, unless the new location's own step sets
+  one. The other `$xngin_*` variables still read the new location
+  alone
 - An allowed subrequest that was the active request (an
   `auth_request`, the first SSI include) was run a second time after
   the verdict resumed it. On freenginx 1.30 an included file served
