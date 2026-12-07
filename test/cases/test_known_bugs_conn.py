@@ -329,9 +329,6 @@ def _discon_logged(line):
         and "overloaded-test" in msg
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "discon-log: DISCON from the agent: expected the DISCON code and "
-    "reason in error.log, actual nothing logged"))
 def test_discon_code_and_reason_logged(stack):
     """An agent sends DISCON (code 2 overloaded, a reason): the engine
     logs the disconnect with the agent's code and reason. SPEC 4.4
