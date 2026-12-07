@@ -472,6 +472,12 @@
   `[emerg]`: the group's TLS context had no log for the SSL error
   report. A reload to such a config took the running master down; it
   now logs the `[emerg]` and keeps serving the old config
+- The JA4 parse kept its sorted cipher and extension lists and their
+  joined text with the TLS connection until it closed: about 300 KiB
+  for a ClientHello near the 64 KiB capture cap, so a client holding
+  many such handshakes open grew the worker by that much each. The
+  parse now keeps only the fingerprint's parts and frees the rest at
+  once
 - An allowed subrequest that was the active request (an
   `auth_request`, the first SSI include) was run a second time after
   the verdict resumed it. On freenginx 1.30 an included file served
