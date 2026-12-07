@@ -17,8 +17,10 @@ import stacklib
 ALLOW = {"default": {"action": "allow"}, "rules": []}
 
 
-def _stats(agent, settle=0.7):
-    # the stub agent rewrites its stats file every 0.5 s
+def _stats(agent, settle):
+    """stats after a `settle` window the test observes (e.g. past
+    xngin_timeout); a test that only needs what the agent had by the
+    response reads agent.fresh_stats()"""
     time.sleep(settle)
     return agent.stats()
 
@@ -125,7 +127,8 @@ def test_chained_streamed_replacements_do_not_concatenate(stack):
                             headers={"content-type": "text/plain"})
     assert st == 200
     assert json.loads(body)["body"] == "SECOND-REPL"
-    stats = _stats(s.agents[1])
+    # sync steps: step 2's body was in before the response came back
+    stats = s.agents[1].fresh_stats()
     assert stats["last_body"] == "FIRST-REPL"
     # a completely read (and replaced) body is not flagged partial
     assert "body-truncated" not in stats["last_notify"]
@@ -151,7 +154,7 @@ def test_chained_h2_body_not_truncated(stack):
         input=b"h2-body-" * 4, capture_output=True, timeout=10)
     assert rc.stdout == b"200 2", rc
     for a in s.agents:
-        stats = _stats(a)
+        stats = a.fresh_stats()
         assert stats["last_body"] == "h2-body-" * 4
         assert "body-truncated" not in stats["last_notify"]
         assert stats.get("body_trunc", 0) == 0, stats
@@ -227,7 +230,9 @@ def test_error_page_hop_flags_partial_body_truncated(stack, tmp_path,
     got = _send_parts(s.listen_port, b"/u/x", [GOOD_CHUNK, FAILING[status]])
     assert got.startswith(b"HTTP/1.1 " + status.encode()), got[:60]
     assert got.endswith(b"hop\n"), got[-60:]
-    stats = _stats(s.agents[1])
+    # the hop target's step is sync: its NOTIFY and BODY were in
+    # before the hop page came back
+    stats = s.agents[1].fresh_stats()
     assert stats.get("notifies", 0) == 1, stats
     assert stats["last_notify"].get("body-truncated") is True
     assert stats.get("body_trunc", 0) == 1, stats
@@ -246,10 +251,9 @@ def test_error_page_hop_complete_body_not_truncated(stack, tmp_path):
     """Control: the body read completed and the request hops later (the
     upstream is down -> 502).  The hop target's agent gets the whole
     body, not flagged truncated."""
-    closed = socket.socket()
-    closed.bind(("127.0.0.1", 0))
-    port = closed.getsockname()[1]
-    closed.close()
+    # nothing listens there: unlike a closed bind(0) port, free_port()
+    # keeps other xdist workers' listeners off it
+    port = stacklib.free_port()
     extra = (f"location /c/ {{ client_max_body_size 40; "
              f"error_page 502 /insp/hop.txt; "
              f"proxy_pass http://127.0.0.1:{port}; }}\n")
@@ -257,7 +261,7 @@ def test_error_page_hop_complete_body_not_truncated(stack, tmp_path):
     got = _send_parts(s.listen_port, b"/c/x",
                       [GOOD_CHUNK, b"0\r\n\r\n"])
     assert got.startswith(b"HTTP/1.1 502"), got[:60]
-    stats = _stats(s.agents[1])
+    stats = s.agents[1].fresh_stats()
     assert stats.get("notifies", 0) == 1, stats
     assert "body-truncated" not in stats["last_notify"]
     assert stats.get("body_trunc", 0) == 0, stats
@@ -380,7 +384,7 @@ def test_invalid_chunked_body_answered_at_once(stack, path):
     until the client gives up."""
     s = _bad_body_stack(stack, path)
     if path.startswith("cached_"):
-        n = _stats(s.agents[0])["notifies"]
+        n = s.agents[0].fresh_stats()["notifies"]
     got = _exchange(s.listen_port, BAD_CHUNKED)
     want = BAD_BODY_ANSWER[path]
     if want:
@@ -392,7 +396,7 @@ def test_invalid_chunked_body_answered_at_once(stack, path):
     assert _logged(s, status), s.access_log()[-400:]
     assert "client sent invalid chunked body" in s.error_log() or not want
     if path.startswith("cached_"):
-        assert _stats(s.agents[0])["notifies"] == n, "not a cache hit"
+        assert s.agents[0].fresh_stats()["notifies"] == n, "not a cache hit"
 
 
 @pytest.mark.parametrize("path", [

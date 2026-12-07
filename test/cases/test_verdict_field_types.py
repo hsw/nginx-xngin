@@ -7,8 +7,8 @@ headers and vars it never meant to send.
 """
 
 import json
-import time
 
+import stacklib
 import xnap
 
 
@@ -68,13 +68,10 @@ def _strlist(*names):
 
 
 def _res_notified(s, deadline=3.0):
-    """the agent saw the http-response stream (stats lag ~0.5s)"""
-    end = time.time() + deadline
-    while time.time() < end:
-        if s.agents[0].stats().get("res_notifies", 0) >= 1:
-            return True
-        time.sleep(0.1)
-    return False
+    """the agent saw the http-response stream"""
+    return stacklib.poll(
+        lambda: s.agents[0].stats().get("res_notifies", 0),
+        lambda n: n >= 1, deadline) >= 1
 
 
 def _resp_stack(stack, req_verdict, res_verdict):
