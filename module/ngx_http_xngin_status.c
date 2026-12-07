@@ -29,7 +29,7 @@ ngx_http_xngin_status_bound(ngx_http_xngin_main_conf_t *mmcf)
         for (j = 0; j < g->agents.nelts; j++) {
             n += a[j].url_text.len + 96;
             for (c = a[j].conns; c; c = c->next) {
-                n += 192;
+                n += 224;
             }
         }
     }
@@ -132,11 +132,13 @@ ngx_http_xngin_status_handler(ngx_http_request_t *r)
                         *p++ = ',';
                     }
                     p = ngx_sprintf(p,
-                        "{\"ready\":%s,\"down\":%s,\"ssl\":%s,"
+                        "{\"ready\":%s,\"draining\":%s,\"down\":%s,"
+                        "\"ssl\":%s,"
                         "\"streams\":%ui,\"max_streams\":%ui,"
                         "\"out_bytes\":%uz,\"rtt_ms\":%M,"
                         "\"missed_pongs\":%ui}",
                         c->ready ? "true" : "false",
+                        c->draining ? "true" : "false",
                         c->down ? "true" : "false",
                         c->ssl ? "true" : "false",
                         c->nstreams, c->max_streams, c->out_bytes,

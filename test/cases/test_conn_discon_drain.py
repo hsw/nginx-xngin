@@ -1,0 +1,206 @@
+"""DISCON drains the agent's conn: no new stream goes to it, the streams
+in flight on it still get their verdicts (or their xngin_timeout), and
+the engine closes it once the last one ends, then connects again. A
+DISCON with nothing in flight closes the conn at once. An agent that
+closes the conn while it drains fails or retries the rest like on any
+lost conn."""
+
+import os
+import signal
+import threading
+import time
+
+import pytest
+
+import stacklib
+import xnap
+
+LOG_FORMAT = ("log_format dlog "
+              "'$uri $status err=$xngin_error agent=$xngin_agent';")
+LOG = "access_log logs/drain.log dlog;"
+
+# DISCON code 2 (overloaded), sent by the stub in place of a verdict
+DISCON = xnap.enc_frame(
+    xnap.FT_DISCON, 0, 0, 0,
+    xnap.enc_kv("code", xnap.Raw(xnap.VT_UINT32, xnap.enc_varint(2)))
+    + xnap.enc_kv("reason", "drain-test"))
+
+# the stub answers a conn's NOTIFYs in order: /slow's verdict is held
+# back, so it is still in flight when a later request brings the DISCON
+RULES = {"default": {"action": "allow"}, "rules": [
+    # the DISCON, then the held verdicts
+    {"match": {"uri_contains": "/discon"},
+     "behavior": {"raw_hex": DISCON.hex(), "then_held": True}},
+    # the DISCON alone: the held verdicts never go out
+    {"match": {"uri_contains": "/dsolo"},
+     "behavior": {"raw_hex": DISCON.hex()}},
+    # the verdict, then the DISCON: nothing left in flight
+    {"match": {"uri_contains": "/bye"}, "verdict": {"action": "allow"},
+     "behavior": {"after_hex": DISCON.hex()}},
+    {"match": {"uri_contains": "/slow"},
+     "verdict": {"action": "deny", "status": 409},
+     "behavior": {"hold": True}},
+    {"match": {"uri_contains": "/after"},
+     "verdict": {"action": "deny", "status": 403}}]}
+
+BACKUP = {"default": {"action": "deny", "status": 418}, "rules": []}
+
+
+def _stack(stack, agents_rules, **kw):
+    return stack(agents_rules=agents_rules, main_extra=LOG_FORMAT,
+                 srv_extra=LOG, loglevel="info", **kw).start()
+
+
+def _conns(s, addr):
+    for g in s.status()["groups"]:
+        for a in g["agents"]:
+            if a["addr"] == addr:
+                return a["conns"]
+    return []
+
+
+def _streams(s, addr):
+    return sum(c["streams"] for c in _conns(s, addr))
+
+
+def _line(s, uri):
+    """the drain.log line of `uri` (waits for it), without the uri"""
+    log = s.wait_log(lambda t: stacklib.uri_lines(t, uri), name="drain.log")
+    lines = stacklib.uri_lines(log, uri)
+    assert len(lines) == 1, lines
+    return lines[0].split(" ", 1)[1]
+
+
+class _Bg:
+    """a request in a thread: (status, end time)"""
+
+    def __init__(self, s, path):
+        self.res = None
+        self.th = threading.Thread(target=self._run, args=(s, path))
+        self.th.start()
+
+    def _run(self, s, path):
+        st = s.request(path)[0]
+        self.res = (st, time.monotonic())
+
+    def join(self, timeout=15):
+        self.th.join(timeout)
+        assert self.res is not None, "request did not finish"
+        return self.res
+
+
+def _wait_streams(s, addr, n, timeout=3.0):
+    got = stacklib.poll(lambda: _streams(s, addr), lambda v: v >= n,
+                        timeout)
+    assert got >= n, _conns(s, addr)
+
+
+def _wait_ready(s, a, timeout=5.0):
+    cs = stacklib.poll(lambda: _conns(s, a.addr),
+                       lambda cs: cs and all(c["ready"] and not c["draining"]
+                                             for c in cs), timeout)
+    assert cs and all(c["ready"] and not c["draining"] for c in cs), cs
+
+
+def test_in_flight_stream_gets_its_verdict_after_discon(stack):
+    """/slow is in flight when /discon brings the DISCON, and its
+    verdict comes after it on the same conn: /slow gets that verdict
+    (409), not the fail policy.  The /discon stream, which the DISCON
+    answered, waits for xngin_timeout and then gets the fail policy: the
+    draining conn takes no retry.  Then the conn closes and connects
+    again"""
+    s = _stack(stack, [RULES], timeout="3s", fail="close")
+    a = s.agents[0]
+    slow = _Bg(s, "/slow")
+    _wait_streams(s, a.addr, 1)
+    t0 = time.monotonic()
+    disc = _Bg(s, "/discon")
+    st, end = slow.join()
+    assert st == 409, st
+    assert end - t0 < 1.5, f"/slow took {end - t0:.2f}s"
+    cs = _conns(s, a.addr)
+    assert len(cs) == 1 and cs[0]["draining"] and cs[0]["streams"] == 1, cs
+    st, end = disc.join()
+    assert st == 503, st
+    assert end - t0 >= 2.5, f"/discon took {end - t0:.2f}s"
+    assert _line(s, "/discon").startswith("503 err=timeout"), \
+        _line(s, "/discon")
+    _wait_ready(s, a)
+    assert s.request("/after")[0] == 403
+    assert a.fresh_stats()["conns"] == 2
+    log = s.error_log()
+    assert "conn drained after DISCON, closing" in log, log[-600:]
+
+
+def test_new_request_during_drain_skips_the_conn(stack):
+    """while the primary drains, a new request goes to the backup agent:
+    the primary sees no NOTIFY for it.  The DISCON's own stream, at its
+    xngin_timeout, is retried on the backup, not on the draining conn"""
+    s = _stack(stack, [RULES, BACKUP], timeout="3s", fail="close",
+               server_suffix=["", " backup"])
+    a0, a1 = s.agents
+    slow = _Bg(s, "/slow")
+    _wait_streams(s, a0.addr, 1)
+    disc = _Bg(s, "/discon")
+    assert slow.join()[0] == 409
+    cs = _conns(s, a0.addr)
+    assert any(c["draining"] for c in cs), cs
+    n0 = a0.fresh_stats()["notifies"]
+    assert s.request("/new")[0] == 418
+    assert _line(s, "/new") == f"418 err=- agent={a1.addr}"
+    assert a0.fresh_stats()["notifies"] == n0
+    assert disc.join()[0] == 418
+    assert _line(s, "/discon").endswith(f"agent={a1.addr}"), \
+        _line(s, "/discon")
+
+
+def test_agent_closes_while_draining(stack):
+    """the primary dies while /slow and the DISCON's own stream are in
+    flight on its draining conn: both are sent again to the backup at
+    once, as on any lost conn"""
+    s = _stack(stack, [RULES, BACKUP], timeout="6s", fail="close",
+               server_suffix=["", " backup"])
+    a0, a1 = s.agents
+    slow = _Bg(s, "/slow")
+    _wait_streams(s, a0.addr, 1)
+    disc = _Bg(s, "/dsolo")
+    cs = stacklib.poll(lambda: _conns(s, a0.addr),
+                       lambda cs: any(c["draining"] for c in cs), 2.0)
+    assert any(c["draining"] and c["streams"] == 2 for c in cs), cs
+    t0 = time.monotonic()
+    os.kill(a0.proc.pid, signal.SIGKILL)
+    for bg in (slow, disc):
+        st, end = bg.join()
+        assert st == 418, st
+        assert end - t0 < 1.0, f"took {end - t0:.2f}s after the kill"
+
+
+def test_discon_with_nothing_in_flight_closes_at_once(stack):
+    """the DISCON comes after the verdict of the conn's only stream:
+    no stream is left, so the conn closes at once and connects again"""
+    s = _stack(stack, [RULES], timeout="3s", fail="close")
+    a = s.agents[0]
+    assert s.request("/bye")[0] == 200
+    log = s.wait_log("sent DISCON", name="error.log")
+    assert "sent DISCON code 2 (overloaded)" in log, log[-600:]
+    assert "conn drained after DISCON" not in log
+    conns = stacklib.poll(lambda: a.fresh_stats().get("conns", 0),
+                          lambda n: n >= 2, 5.0)
+    assert conns >= 2, conns
+    _wait_ready(s, a)
+    assert s.request("/after")[0] == 403
+
+
+@pytest.mark.parametrize("fail,want", [("close", 503), ("open", 200)])
+def test_silent_agent_after_discon_times_out(stack, fail, want):
+    """the agent sends DISCON and nothing more: the stream it answered
+    waits for xngin_timeout, then gets the fail policy (one agent: no
+    other conn to retry on)"""
+    s = _stack(stack, [RULES], timeout="1s", fail=fail)
+    t0 = time.monotonic()
+    st = s.request("/dsolo")[0]
+    took = time.monotonic() - t0
+    assert st == want, st
+    assert took >= 0.9, f"answered after {took:.2f}s"
+    assert _line(s, "/dsolo").startswith(f"{want} err=timeout"), \
+        _line(s, "/dsolo")

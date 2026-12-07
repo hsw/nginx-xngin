@@ -167,6 +167,14 @@ ngx_http_xngin_stream_del(ngx_http_xngin_conn_t *c, uint64_t sid)
         c->nstreams--;
     }
 
+    /* a draining conn's last stream: close it from the conn timer,
+       not here, where the caller may still queue a frame on it (an
+       ABORT after a timeout) and a close would wake held requests
+       inside the caller's frame */
+    if (c->draining && c->nstreams == 0 && !c->down) {
+        ngx_add_timer(c->timer, 1);
+    }
+
     /* backward-shift the rest of the cluster (Knuth 6.4R): an entry
        at j can slide into the gap g iff probing from its home r
        reaches g at-or-before j — keeps every probe chain contiguous
@@ -381,6 +389,7 @@ ngx_http_xngin_conn_free_worker(ngx_http_xngin_main_conf_t *mmcf,
                     c->streams[k].id = 0;
                 }
                 c->nstreams = 0;
+                c->draining = 0;
 
                 nc = c->pc.connection;
                 if (nc) {
@@ -1864,10 +1873,19 @@ ngx_http_xngin_conn_frame(ngx_http_xngin_conn_t *c, u_char type,
         return NGX_OK;
 
     case XNAP_FRAME_DISCON:
-        /* the agent closes the conn: the engine closes it now, and the
-           streams on it fail or retry like on a lost conn */
+        /* the agent is leaving: no new streams go to this conn.  The
+           ones in flight still get their verdicts; the engine closes
+           the conn once the last of them ends (verdict, xngin_timeout,
+           abort), or at once when none is open.  An agent that closes
+           first fails or retries them like on any lost conn */
         ngx_http_xngin_discon_log(c, payload, len);
-        return NGX_ERROR;
+
+        if (c->nstreams == 0) {
+            return NGX_ERROR;
+        }
+
+        c->draining = 1;
+        return NGX_OK;
 
     default:
         ngx_log_error(NGX_LOG_WARN, ngx_cycle->log, 0,
@@ -2084,6 +2102,7 @@ ngx_http_xngin_conn_close(ngx_http_xngin_conn_t *c)
 
     c->down = 1;
     c->ready = 0;
+    c->draining = 0;
     c->hello_sent = 0;
     c->missed_pongs = 0;
 
@@ -2234,6 +2253,14 @@ ngx_http_xngin_conn_timer(ngx_event_t *ev)
         return;
     }
 
+    if (c->draining && c->nstreams == 0) {
+        ngx_log_error(NGX_LOG_INFO, ngx_cycle->log, 0,
+                      "xngin: agent %V conn drained after DISCON, closing",
+                      &c->agent->url_text);
+        ngx_http_xngin_conn_close(c);
+        return;
+    }
+
     if (c->missed_pongs >= XNAP_MAX_PONG_MISSES) {
         ngx_log_error(NGX_LOG_WARN, ngx_cycle->log, 0,
                       "xngin: agent %V missed pongs, closing",
@@ -2294,7 +2321,7 @@ ngx_http_xngin_group_ready(ngx_http_xngin_group_t *g)
 
     for (i = 0; i < g->agents.nelts; i++) {
         for (c = a[i].conns; c; c = c->next) {
-            if (c->ready && !c->down) {
+            if (c->ready && !c->down && !c->draining) {
                 return 1;
             }
         }
@@ -2413,7 +2440,8 @@ ngx_http_xngin_conn_usable(ngx_http_xngin_conn_t *c, uint32_t caps,
         return 0;
     }
 
-    return c->ready && !c->down && c->nstreams < c->max_streams
+    return c->ready && !c->down && !c->draining
+           && c->nstreams < c->max_streams
            && c->out_mem < ngx_http_xngin_out_hwm(c)
            && (c->agent_caps & caps) == caps;
 }

@@ -361,6 +361,9 @@ struct ngx_http_xngin_conn_s {
     unsigned                attempt_failed:1; /* last attempt ended
                                              before AGENT_HELLO: later
                                              attempts hold no requests */
+    unsigned                draining:1;   /* the agent sent DISCON: no
+                                             new streams; closed once
+                                             the last one ends */
 };
 
 #define XNAP_MAX_ADDRS          8

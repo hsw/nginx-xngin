@@ -31,6 +31,9 @@ rules also take stall_ms (stop reading the conn for that long, then
 resume). control: CONTROL ops sent after the verdict; with control_once
 the rule sends them on its first match only, in the whole stub process
 (a NOTIFY the engine sends again after a timeout gets no second burst).
+after_hex: these exact bytes go out right after the verdict (and its
+controls), in the same write. then_held (with raw_hex): the verdicts
+held so far go out right after the raw bytes.
 early (NOTIFY with a body): the verdict goes out on the NOTIFY;
 early "body": on the first BODY frame that is not the last one.
 
@@ -668,7 +671,10 @@ class Conn:
             return b"\xff\xff\xff\xff garbage-not-a-frame"
         if behavior.get("raw_hex"):
             stats.verdicts += 1
-            return bytes.fromhex(behavior["raw_hex"])
+            out = bytes.fromhex(behavior["raw_hex"])
+            if behavior.get("then_held"):
+                out, self.held = out + self.held, b""
+            return out
         if behavior.get("delay_ms"):
             await asyncio.sleep(behavior["delay_ms"] / 1000)
 
@@ -682,7 +688,8 @@ class Conn:
         out = (xnap.enc_frame(xnap.FT_VERDICT, xnap.FL_FIN, sid, 0,
                               payload)
                + self.enc_stream_body(sid, behavior)
-               + self.enc_controls(controls))
+               + self.enc_controls(controls)
+               + bytes.fromhex(behavior.get("after_hex", "")))
         if behavior.get("hold"):
             self.held += out
             return None
