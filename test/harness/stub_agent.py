@@ -93,6 +93,7 @@ class Stats:
         self.last_request = None    # the last http-request NOTIFY
         self.controls = 0
         self.engine_hello = None
+        self.hellos = 0         # ENGINE_HELLOs: engine conns, not accepts
         self.last_body = None
         self.last_body_wire = None
         self.last_undecodable = None
@@ -416,6 +417,7 @@ class Conn:
 
     async def handle(self, fr):
         if fr.type == xnap.FT_ENGINE_HELLO:
+            stats.hellos += 1
             try:
                 stats.engine_hello = kvs_json(fr.kvs())
             except Exception:

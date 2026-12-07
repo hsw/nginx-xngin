@@ -343,8 +343,8 @@ KV payload:
 | name    | type   | notes                                       |
 |---------|--------|---------------------------------------------|
 | `op`    | STR    | `ban-ip` / `ban-ja4` / `cache-drop`         |
-| `ip`    | STR    | client address, for `ban-ip`                |
-| `ja4`   | STR    | JA4 fingerprint, for `ban-ja4`              |
+| `ip`    | STR    | client address, for `ban-ip` (at most 256 bytes) |
+| `ja4`   | STR    | JA4 fingerprint, for `ban-ja4` (at most 256 bytes) |
 | `key`   | STR    | raw `xngin_cache_key` value, for `cache-drop` |
 | `ttl`   | UINT32 | ban lifetime seconds (default 300, max 86400) |
 
@@ -374,9 +374,10 @@ that many CONTROL frames per conn per second and drops the rest (no
 limit by default). A ban the store has no room for is dropped too: a full
 store evicts the soonest-expiring ban of the same kind (`ban-ip` or
 `ban-ja4`), and with none to evict the new ban is not stored. A CONTROL
-frame with an entry that does not decode is dropped as a whole. Dropped ops
-are counted per group in `xngin_status` (`control_dropped`) and logged at
-`warn`, at most once a second per group.
+frame with an entry that does not decode is dropped as a whole. A ban whose
+`ip` or `ja4` is over 256 bytes is dropped as well. Dropped ops are counted
+per group in `xngin_status` (`control_dropped`) and logged at `warn` (at
+`info` for a key over 256 bytes), at most once a second per group.
 
 ### 4.5 NOTIFY — `http-response`
 

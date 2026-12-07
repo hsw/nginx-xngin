@@ -1232,7 +1232,8 @@ static ngx_http_xngin_prom_family_t  ngx_http_xngin_prom_groups[] = {
 
     { ngx_string("xngin_control_dropped_total"),
       ngx_string("CONTROL ops from agents that took no effect: over "
-                 "control_rate, or no room in the ban store."),
+                 "control_rate, a frame that does not decode, no room "
+                 "in the ban store, or a ban key over 256 bytes."),
       ngx_string("counter"), ngx_null_string, 1,
       { { ngx_null_string, XNAP_PROM_STAT(control_dropped) } } },
 
