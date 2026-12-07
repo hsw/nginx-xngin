@@ -299,7 +299,20 @@ def _fail_close_stack(stack, raw_backend, cause, extra="", gone=False,
                 b"\r\nContent-Length: " + n + b"\r\nConnection: close"
                 b"\r\n\r\n")
         pieces = [] if gone else [b"z" * 1000] * 2
-    be = raw_backend({"/fc": slow_handler(head, pieces, gap=8)})
+    h = slow_handler(head, pieces, gap=8)
+    if gone:
+        # the premature close must reach the conn while it still reads:
+        # the backend's teardown close can lag a descheduled thread, and
+        # the fail-close abort (~1ms) then closes the conn first — the
+        # EOF is never read and "upstream prematurely closed" is never
+        # logged.  Half-close inside the handler, right after the last
+        # byte, so the FIN queues behind the body
+        inner = h
+
+        def h(c, req):
+            inner(c, req)
+            c.shutdown(socket.SHUT_WR)
+    be = raw_backend({"/fc": h})
     kw = {}
     if cause.startswith("oversize"):
         extra += " xngin_res_oversize fail;"

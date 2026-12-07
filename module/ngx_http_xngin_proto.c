@@ -198,36 +198,43 @@ ngx_xnap_wbuf_kv_bool(ngx_xnap_wbuf_t *wb, const char *name, unsigned v)
 }
 
 
+/* an IP address KV; NGX_DECLINED with nothing written for an address of
+   another family (a unix-socket peer), so the caller leaves the field
+   out */
 ngx_int_t
 ngx_xnap_wbuf_kv_ip(ngx_xnap_wbuf_t *wb, const char *name, struct sockaddr *sa)
 {
-    if (ngx_xnap_wbuf_kv_name(wb, name) != NGX_OK) {
+    u_char       vt;
+    size_t       len;
+    const void  *addr;
+
+    switch (sa->sa_family) {
+
+    case AF_INET:
+        vt = XNAP_VT_IPV4;
+        addr = &((struct sockaddr_in *) sa)->sin_addr;
+        len = 4;
+        break;
+
+#if (NGX_HAVE_INET6)
+    case AF_INET6:
+        vt = XNAP_VT_IPV6;
+        addr = &((struct sockaddr_in6 *) sa)->sin6_addr;
+        len = 16;
+        break;
+#endif
+
+    default:
+        return NGX_DECLINED;
+    }
+
+    if (ngx_xnap_wbuf_kv_name(wb, name) != NGX_OK
+        || ngx_xnap_wbuf_u8(wb, vt) != NGX_OK)
+    {
         return NGX_ERROR;
     }
 
-    if (sa->sa_family == AF_INET) {
-        struct sockaddr_in *sin = (struct sockaddr_in *) sa;
-
-        if (ngx_xnap_wbuf_u8(wb, XNAP_VT_IPV4) != NGX_OK) {
-            return NGX_ERROR;
-        }
-
-        return ngx_xnap_wbuf_bytes(wb, &sin->sin_addr, 4);
-    }
-
-#if (NGX_HAVE_INET6)
-    if (sa->sa_family == AF_INET6) {
-        struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *) sa;
-
-        if (ngx_xnap_wbuf_u8(wb, XNAP_VT_IPV6) != NGX_OK) {
-            return NGX_ERROR;
-        }
-
-        return ngx_xnap_wbuf_bytes(wb, &sin6->sin6_addr, 16);
-    }
-#endif
-
-    return NGX_ERROR;
+    return ngx_xnap_wbuf_bytes(wb, addr, len);
 }
 
 
@@ -382,8 +389,15 @@ ngx_xnap_rbuf_val(ngx_xnap_rbuf_t *rb, ngx_xnap_val_t *v)
         return NGX_OK;
 
     default:
-        rb->err = 1;
-        return NGX_ERROR;
+        /* a reserved tag: a type this engine does not know, framed as
+           STR/BIN are (SPEC §2.2).  The value is stepped over and left
+           zero; the caller skips the entry by its type */
+        n = ngx_xnap_rbuf_varint(rb);
+        if (rb->err || ngx_xnap_rbuf_need64(rb, n) != NGX_OK) {
+            return NGX_ERROR;
+        }
+        rb->pos += n;
+        return NGX_OK;
     }
 }
 
@@ -410,6 +424,24 @@ ngx_xnap_rbuf_kv(ngx_xnap_rbuf_t *rb, ngx_str_t *name, ngx_xnap_val_t *v)
 }
 
 
+/* an entry of a reserved type (SPEC §2.2): its value was stepped over
+   and left zero, so a parser that dispatches by name must skip it
+   before the name is looked at */
+ngx_uint_t
+ngx_xnap_kv_reserved(ngx_log_t *log, ngx_str_t *name, ngx_xnap_val_t *v)
+{
+    if (!XNAP_VT_RESERVED(v->type)) {
+        return 0;
+    }
+
+    ngx_log_debug2(NGX_LOG_DEBUG_HTTP, log, 0,
+                   "xngin: KV entry \"%V\" of unknown type 0x%02xd "
+                   "skipped", name, (int) v->type);
+
+    return 1;
+}
+
+
 ngx_int_t
 ngx_xnap_rbuf_strlist_next(ngx_xnap_rbuf_t *rb, ngx_str_t *s)
 {
@@ -429,20 +461,22 @@ ngx_xnap_rbuf_strlist_next(ngx_xnap_rbuf_t *rb, ngx_str_t *s)
 
 
 /*
- * KVL nesting cap (SPEC §3.2): NGX_ERROR when a KV payload holds a KVL
- * nested deeper than XNAP_MAX_KVL_DEPTH, a top-level KVL value being
- * level 1.  The walk keeps an explicit stack of parent ends instead of
- * recursing.  Only depth is checked: an entry that does not parse ends
- * the walk of its KVL (or of the payload), and the payload's own parser
- * handles it as before.
+ * Walk a KV payload and every KVL in it.  NGX_ERROR: a KVL nested
+ * deeper than XNAP_MAX_KVL_DEPTH, a top-level KVL value being level 1
+ * (SPEC §3.2).  NGX_DECLINED: an entry does not decode, at any level.
+ * The walk keeps an explicit stack of parent ends instead of
+ * recursing.  An entry that does not decode ends the walk of its KVL
+ * (or of the payload) but not of the parent, so the depth found is the
+ * same whether or not some entry is malformed.
  */
 
 ngx_int_t
-ngx_xnap_kvl_depth_check(u_char *payload, size_t len)
+ngx_xnap_kv_check(u_char *payload, size_t len)
 {
     u_char           *ends[XNAP_MAX_KVL_DEPTH];
+    ngx_int_t         rc;
     ngx_str_t         name;
-    ngx_uint_t        depth;
+    ngx_uint_t        depth, bad;
     ngx_xnap_val_t    v;
     ngx_xnap_rbuf_t   rb;
 
@@ -451,10 +485,13 @@ ngx_xnap_kvl_depth_check(u_char *payload, size_t len)
     rb.err = 0;
 
     depth = 0;   /* KVLs enclosing the entries rb walks */
+    bad = 0;
 
     for ( ;; ) {
 
-        if (ngx_xnap_rbuf_kv(&rb, &name, &v) == NGX_OK) {
+        rc = ngx_xnap_rbuf_kv(&rb, &name, &v);
+
+        if (rc == NGX_OK) {
 
             if (v.type != XNAP_VT_KVL) {
                 continue;
@@ -471,10 +508,14 @@ ngx_xnap_kvl_depth_check(u_char *payload, size_t len)
             continue;
         }
 
-        /* end of this KVL, or an entry that does not parse */
+        /* end of this KVL, or an entry that does not decode */
+
+        if (rc == NGX_ERROR) {
+            bad = 1;
+        }
 
         if (depth == 0) {
-            return NGX_OK;
+            return bad ? NGX_DECLINED : NGX_OK;
         }
 
         rb.pos = rb.end;
