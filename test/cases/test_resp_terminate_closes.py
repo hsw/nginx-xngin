@@ -195,3 +195,36 @@ def test_h2_request_deny_terminate_resets_stream(stack, status):
     assert p.returncode != 28, "stream stayed open (curl timed out)"
     assert p.stdout == ("403" if status == 403 else "000"), p
     assert _logged_status(s, status), _log_lines(s)[-3:]
+
+
+def test_h2_request_deny_444_with_sibling_stream_open(stack):
+    """h2: one stream gets a live 444 deny while another stream on the
+    same connection waits for its verdict.  The 444 stream gets no
+    response and ends no later than the sibling's answer (its
+    xngin_timeout, fail close: 503); the reset goes out with the
+    connection's next write, as for any stream nginx closes outside
+    the connection's own handlers."""
+    r = {"default": {"action": "allow"}, "rules": [
+        {"match": {"uri_contains": "/evil"},
+         "verdict": {"action": "deny", "status": 444}},
+        {"match": {"uri_contains": "/hang"}, "behavior": {"drop": True}}]}
+    s = stack(agents_rules=[r], srv_extra="http2 on;", timeout="3s",
+              fail="close").start()
+    base = f"http://127.0.0.1:{s.listen_port}"
+    p = subprocess.run(
+        ["curl", "-s", "--http2-prior-knowledge", "--parallel",
+         "-m", "8", "-o", "/dev/null", "-o", "/dev/null",
+         "-w", "%{url_effective} %{http_code} %{time_total} "
+               "%{num_connects}\n",
+         f"{base}/hang", f"{base}/evil"],
+        capture_output=True, text=True, timeout=15)
+    got = {ln.split()[0].rsplit("/", 1)[1]: ln.split()[1:]
+           for ln in p.stdout.splitlines()}
+    assert set(got) == {"hang", "evil"}, p
+    # one connection, both streams on it
+    assert sum(int(v[2]) for v in got.values()) == 1, got
+    assert got["evil"][0] == "000", got
+    assert got["hang"][0] == "503", got
+    assert float(got["hang"][1]) >= 2.5, got
+    assert float(got["evil"][1]) <= float(got["hang"][1]) + 0.5, got
+    assert _logged_status(s, 444), _log_lines(s)[-3:]

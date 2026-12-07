@@ -331,13 +331,18 @@
 
 ### Fixed
 - A request with an invalid chunked body that the module answered
-  itself now gets nginx's 400 at once and the connection closes, as
-  with stock nginx. A live deny with a custom body sent nothing and
-  held the connection until the client closed it (logged as 000); a
-  cached deny with a custom body closed with no response; an IP ban
-  and a cached deny without a body answered 500; a live deny without
-  a body and a fail-close after the agent timeout answered their own
-  403/503
+  itself is now answered at once and the connection closes, as with
+  stock nginx: a deny with a custom body gets the 400 a stock content
+  handler gives, and an answer without a body (deny, IP ban, cached
+  deny, fail-close) keeps its status, as a stock `deny` does. A live
+  deny with a custom body sent nothing and held the connection until
+  the client closed it (logged as 000); a cached deny with a custom
+  body closed with no response; an IP ban and a cached deny without a
+  body answered 500
+- The module's own answers no longer send `100 Continue` to a client
+  that asked with `Expect: 100-continue`, so the client does not upload
+  a body that is refused anyway. An IP ban, a cached deny and a deny
+  with a custom body sent it before their answer
 - A live request deny with status 444, 408 or 499 and no custom body
   sent nothing and left the connection (or the h2 stream) open, and
   the request unlogged, until the client sent more or closed it. It
