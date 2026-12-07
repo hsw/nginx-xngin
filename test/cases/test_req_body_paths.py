@@ -26,7 +26,7 @@ def _stats(agent, settle):
     xngin_timeout); a test that only needs what the agent had by the
     response reads agent.fresh_stats()"""
     time.sleep(settle)
-    return agent.stats()
+    return agent.fresh_stats()
 
 
 # ---- subrequest with the parent's body headers ----

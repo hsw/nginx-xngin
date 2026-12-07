@@ -96,6 +96,6 @@ def test_ssi_deny_first_allow_postponed_include_runs_once(stack, tmp_path):
     while s.agents[0].stats().get("verdicts", 0) < 2:
         assert time.monotonic() < deadline, "the includes were not decided"
         time.sleep(0.05)
-    assert s.agents[0].stats().get("notifies") == 2
+    assert s.agents[0].fresh_stats().get("notifies") == 2
     log = s.error_log()
     assert "header already sent" not in log and "[alert]" not in log, log
