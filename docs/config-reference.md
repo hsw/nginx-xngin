@@ -434,7 +434,7 @@ counted request. With a master process reloads behave as above.
 | `tap_trunc_queue` | `xngin_tap_truncated_total{reason="queue"}` | ... where the next frame would pass the tap share of the send queue: the agent reads too slowly, body bytes it should have had are lost |
 | `tap_trunc_timeout` | `xngin_tap_truncated_total{reason="timeout"}` | ... still open at `xngin_tap_timeout` |
 | `tap_trunc` | — | the sum of the four |
-| `control_dropped` | `xngin_control_dropped_total` | agent CONTROL ops dropped: over `control_rate`, a ban the ban store had no room for, or a ban whose `ip`/`ja4` is over 256 bytes |
+| `control_dropped` | `xngin_control_dropped_total` | agent CONTROL ops dropped: over `control_rate`, a frame with an entry that does not decode, a ban the ban store had no room for, or a ban whose `ip`/`ja4` is over 256 bytes |
 
 A truncated tap counts one reason: the one that ended it, except that a
 final frame dropped for send-queue room counts as `queue` whatever cut
@@ -712,7 +712,8 @@ CONTROL frames on even sid 2 — no stream, no reply, local enforcement:
 
 CONTROL frames are ignored until the conn's AGENT_HELLO completes. With
 `control_rate` set, a conn applies at most that many CONTROL frames per
-second and drops the rest; a ban the store has no room for is dropped too (a full store evicts the soonest-expiring ban
+second and drops the rest; a frame with an entry that does not decode is
+dropped as a whole; a ban the store has no room for is dropped too (a full store evicts the soonest-expiring ban
 of the same kind first), and so is a ban whose `ip` or `ja4` is over 256
 bytes. Dropped ops count in `xngin_status` `control_dropped` and are
 logged at `warn` (an oversized key at `info`), at most once a second.
