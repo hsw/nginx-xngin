@@ -57,6 +57,24 @@ python3 -m pytest test/cases -q
 ```
 
 ## Gotchas learned
+- `master_process off` runs reloads inline: `ngx_single_process_cycle`
+  calls `ngx_init_cycle` in the serving process, `init_process` hooks do
+  NOT run again (the new config's agent conns are never started), the old
+  cycle's pool lingers in `ngx_old_cycles` until its connections close,
+  and an shm zone the new config does not reuse is `ngx_shm_free`d
+  (unmapped) right in `ngx_init_cycle`. The module tracks the config the
+  process actually runs in the `ngx_http_xngin_running` static (set in
+  init_process): a single-process reload's init_module calls
+  `ngx_http_xngin_stats_detach` on it while the zone is still mapped, and
+  a pool cleanup cancels its conn timers when the cycle is freed.
+  Detection via `ngx_process == NGX_PROCESS_SINGLE && ngx_http_xngin_running`
+  is what makes it safe: in master mode init_module runs in the master,
+  where the static is always NULL — keying on the config (`ccf->master`)
+  instead misfires on a master-loop reload that merely flips the
+  directive. Stock nginx can't even accept client connections after a
+  single-process reload ("worker_connections are not enough" — the event
+  module's init_process never re-runs), so post-reload probes must check
+  liveness, not served requests.
 - Socket read/write events carry `ngx_connection_t*` in `ev->data`; get the
   app ptr via `nc->data`. Timer events carry your own `ev->data`.
 - `ngx_http_read_client_request_body` returns NGX_OK on the fast path after
