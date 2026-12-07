@@ -1515,16 +1515,21 @@ def test_tap_skips_own_deny_error_page(stack, target):
     be = Backend({"/t/p": {"headers": {"Content-Type": "text/html"},
                            "body": HTML}})
     try:
+        # xngin_timeout 2s: the module default (50ms) can be outwaited by
+        # a healthy verdict on a loaded -n runner, surfacing a spurious
+        # 503 in place of the deny
         s = stack(agents_rules=[{"default": {"action": "deny",
                                              "status": 403},
                                  "rules": []}], loc_blocks=(
             f"location /t/ {{ xngin_enable on; xngin_group waf; "
-            f"xngin_response async; error_page 403 {target}; "
+            f"xngin_timeout 2s; xngin_response async; "
+            f"error_page 403 {target}; "
             f"proxy_pass http://127.0.0.1:{be.port}; }}\n"
-            "location = /err.html { xngin_group waf; "
+            "location = /err.html { xngin_group waf; xngin_timeout 2s; "
             "xngin_response async; default_type text/html; "
             "return 200 \"<html>denied</html>\"; }\n"
-            "location @err { xngin_group waf; xngin_response async; "
+            "location @err { xngin_group waf; xngin_timeout 2s; "
+            "xngin_response async; "
             "default_type text/html; "
             "return 403 \"<html>denied</html>\"; }\n"
             "location = /status { xngin_status; }\n")).start()
