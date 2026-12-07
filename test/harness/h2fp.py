@@ -53,20 +53,39 @@ def priority_frame(sid, exclusive, depends, weight):
                  + bytes([weight - 1]))
 
 
+def hpack_int(value, prefix, flags=0):
+    """HPACK integer (RFC 7541 5.1) with a `prefix`-bit prefix; `flags`
+    fills the first byte's bits above the prefix."""
+    top = (1 << prefix) - 1
+    if value < top:
+        return bytes([flags | value])
+    out = [flags | top]
+    value -= top
+    while value >= 0x80:
+        out.append(0x80 | (value & 0x7F))
+        value >>= 7
+    out.append(value)
+    return bytes(out)
+
+
+def _str(s):
+    """HPACK string literal, not Huffman-coded."""
+    return hpack_int(len(s), 7) + s.encode()
+
+
 def idx(i):
-    """HPACK static-table indexed field (i < 128)."""
-    return bytes([0x80 | i])
+    """HPACK static-table indexed field."""
+    return hpack_int(i, 7, 0x80)
 
 
 def lit_name_ref(name_idx, value):
     """HPACK literal-with-incremental-indexing, indexed name."""
-    return bytes([0x40 | name_idx, len(value)]) + value.encode()
+    return hpack_int(name_idx, 6, 0x40) + _str(value)
 
 
 def lit_name(name, value):
     """HPACK literal-with-incremental-indexing, literal name."""
-    return bytes([0x40, len(name)]) + name.encode() \
-        + bytes([len(value)]) + value.encode()
+    return bytes([0x40]) + _str(name) + _str(value)
 
 
 # static-table indices for the pseudo headers
@@ -132,7 +151,12 @@ def h2_handshake(sock, settings, window_inc, priorities,
                           extra=extra)
     parts.append(frame(HEADERS, 0x1 | 0x4, sid, block))  # END_STREAM|END_HEADERS
     sock.sendall(b"".join(parts))
+    return read_answer(sock, sid, timeout)
 
+
+def read_answer(sock, sid=3, timeout=5):
+    """bytes read back until the server answers (or refuses) stream
+    `sid`, closes the conn, or `timeout` seconds pass"""
     # one deadline for the whole read: a server that keeps sending
     # frames without answering must not extend it recv by recv
     out = b""
