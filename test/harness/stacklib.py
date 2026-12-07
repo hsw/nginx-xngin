@@ -184,14 +184,18 @@ _ports_given = set()
 # worker count gives both the same slices) and serial runs take bind(0)
 # ports. So free_port() holds every port it hands out: a TCP socket of
 # its own stays bound to it, until release_ports() at the end of the
-# test. A probe of another session (no SO_REUSEADDR) sees it busy, the
-# kernel's bind(0) and connect() never pick it, and a port a test
-# keeps closed on purpose stays closed (a connect is refused). The
-# hold binds without SO_REUSEADDR, so taking a port is one atomic
-# step, and turns SO_REUSEADDR on afterwards: a socket that sets it
-# too and is not listening lets another such socket bind and listen
-# on its port (Linux), which nginx, the harness backend and the stub
-# agents all do. Linux only; elsewhere the probe is released at once.
+# test. Another session running this harness sees it busy (its probe
+# and hold bind without SO_REUSEADDR), the kernel's bind(0) and
+# connect() never pick it, and a port a test keeps closed on purpose
+# stays closed (a connect is refused). A program outside the harness,
+# or an older harness that probes and then binds with SO_REUSEADDR,
+# can still take it. The hold binds without SO_REUSEADDR, so taking a
+# port is one atomic step, and turns SO_REUSEADDR on afterwards: a
+# socket that sets it too and is not listening lets another such
+# socket bind and listen on its port (Linux), which nginx, the harness
+# backend and the stub agents all do. Only TCP on IPv4 is held: UDP
+# (dnsstub, QUIC listens) is checked free once, as is ::1 by the tests
+# that need it. Linux only; elsewhere the probe is released at once.
 HOLD_PORTS = sys.platform.startswith("linux")
 _held = {}               # port: the bound socket that holds it
 

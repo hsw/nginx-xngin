@@ -2,9 +2,10 @@
 own slice of the range below the kernel's ephemeral ports, skipping
 ports busy on TCP or UDP. Without xdist, in a replacement worker, and
 where the kernel leaves the default range too small, it keeps the old
-bind(0) path. On Linux every port it hands out stays held (bound) by
-a socket of the run until the test ends, so another session never
-takes it.
+bind(0) path. On Linux every port it hands out stays held (a TCP/IPv4
+socket of the run stays bound to it) until the test ends, so another
+session running this harness never takes it; UDP is checked free once,
+not held.
 
 The slices are built from injected /proc contents and environments, so
 these tests never take ports from the slice of the xdist worker that

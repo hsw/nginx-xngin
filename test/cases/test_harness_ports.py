@@ -27,11 +27,13 @@ def test_free_port_never_repeats():
 
 @pytest.mark.parametrize("answer", ["at once", "stalled"])
 def test_stack_start_skips_a_port_another_server_holds(stack, answer):
-    """free_port() closes its probe socket before nginx binds, so another
-    server can take the port in between. That server must not pass for
-    nginx, even one that answers like it, nor hold start() up with an
-    answer it stalls: start() has to see nginx's bind failure and move
-    on, without probing the port before its launcher daemonised"""
+    """free_port() holds the port until the test ends, but a socket
+    with SO_REUSEADDR can still bind and listen on it (as nginx does),
+    so a server outside the harness can take it before nginx. That
+    server must not pass for nginx, even one that answers like it, nor
+    hold start() up with an answer it stalls: start() has to see
+    nginx's bind failure and move on, without probing the port before
+    its launcher daemonised"""
     s = stack(agents_rules=[{"default": {"action": "allow"}}])
     hits = []
 

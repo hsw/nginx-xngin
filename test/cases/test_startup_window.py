@@ -204,6 +204,9 @@ def test_failed_attempt_holds_nothing(stack):
     g = _group(s)
     assert (g["held"], g["held_timeout"]) == (held, 0), \
         f"held after a failed attempt: {g}; request times: {took}"
+    # at once: a loose bound for a busy host, well below the 3 s a
+    # request waits for a verdict
+    assert max(took) < 2.0, f"request times: {took}"
 
 
 def test_saturated_ready_conn_not_held(stack):

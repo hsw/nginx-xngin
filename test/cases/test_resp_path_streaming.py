@@ -301,8 +301,12 @@ def _fail_close_stack(stack, raw_backend, cause, extra="", gone=False,
         # the last send can still come too late from a descheduled
         # backend thread, so the socket is corked: the kernel holds the
         # last partial segment (the headers alone; the over-cap
-        # chunk's tail, the bytes before it staying under the cap)
-        # until the half-close, which sends it with the FIN
+        # chunk's tail) until the half-close, which sends it with the
+        # FIN. A cork holds data for at most 200 ms (tcp(7)), longer
+        # than the thread lags. oversize-chunked relies on loopback's
+        # MSS (about 65483 bytes): the full segment that goes out before
+        # the tail stays under the 64k cap. No TCP_CORK (not Linux): no
+        # cork, the race stays
         inner = h
 
         def h(c, req):
