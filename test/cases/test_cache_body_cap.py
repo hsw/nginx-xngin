@@ -41,8 +41,9 @@ def _warm(stack):
 
 
 def _notifies(s):
-    time.sleep(0.7)          # stub stats refresh every 0.5 s
-    return s.agents[0].stats()["notifies"]
+    # a 413 can come back while a NOTIFY sent before it is on its way
+    time.sleep(0.7)
+    return s.agents[0].fresh_stats()["notifies"]
 
 
 def test_cached_allow_refuses_declared_over_cap_body(stack):

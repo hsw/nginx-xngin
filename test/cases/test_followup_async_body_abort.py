@@ -119,4 +119,4 @@ def test_async_body_completed_stream_not_aborted(stack):
     st = _wait(s.agents[0], lambda x: x.get("verdicts", 0) >= 2)
     assert _req_notifies(st) == 2 and st["verdicts"] == 2
     time.sleep(0.6)
-    assert s.agents[0].stats()["aborts"] == 0
+    assert s.agents[0].fresh_stats()["aborts"] == 0

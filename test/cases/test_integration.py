@@ -1031,7 +1031,7 @@ def test_tls_deny(stack):
         s2.request("/")
 
     # handshake died before any HTTP request reached the agent
-    assert s2.agents[0].stats().get("notifies", 0) == 0
+    assert s2.agents[0].fresh_stats().get("notifies", 0) == 0
 
 
 def test_tls_deny_nonmatch(stack):
@@ -1202,9 +1202,9 @@ def test_response_cap_bypass(stack):
     assert st == 200                      # not the res deny
     echo = json.loads(body)
     assert echo["body"] == big.decode()   # full body came back uninspected
-    time.sleep(0.7)                       # outlive the stats flush interval
+    time.sleep(0.7)                       # room for a stray NOTIFY
     # the oversized response bypassed inspection entirely
-    assert s.agents[0].stats().get("res_notifies", 0) == before
+    assert s.agents[0].fresh_stats().get("res_notifies", 0) == before
 
 
 def test_response_timeout_fail_close(stack):
@@ -1311,8 +1311,8 @@ def test_resp_no_resp_cap_passthrough(stack):
     st, _, body = s.request("/")
     assert st == 200
     assert json.loads(body)["path"] == "/"
-    time.sleep(0.7)
-    assert s.agents[0].stats().get("res_notifies", 0) == 0
+    time.sleep(0.7)                       # room for a stray NOTIFY
+    assert s.agents[0].fresh_stats().get("res_notifies", 0) == 0
 
 
 def test_res_deny_content_type_no_dup(stack):
@@ -1946,9 +1946,9 @@ def test_xngin_internal_off(stack):
     n1 = s.agents[0].fresh_stats().get("notifies", 0)
     st, _, _ = s.request("/gone")
     assert st == 200
-    time.sleep(0.7)
+    time.sleep(0.7)                       # room for a stray NOTIFY
     # /gone has no xngin; @nf declined internally -> agent untouched
-    assert s.agents[0].stats().get("notifies", 0) == n1
+    assert s.agents[0].fresh_stats().get("notifies", 0) == n1
 
 
 def test_xngin_internal_default(stack):
@@ -1975,9 +1975,9 @@ def test_backup_failover(stack):
               server_suffix=["", " backup"]).start()
     st, _, _ = s.request("/")
     assert st == 200
-    time.sleep(0.7)
-    assert s.agents[0].stats().get("notifies", 0) >= 1
-    assert s.agents[1].stats().get("notifies", 0) == 0
+    time.sleep(0.7)                       # room for a stray NOTIFY
+    assert s.agents[0].fresh_stats().get("notifies", 0) >= 1
+    assert s.agents[1].fresh_stats().get("notifies", 0) == 0
 
     s.agents[0].kill()
 
@@ -2228,9 +2228,9 @@ def test_chain_first_denies(stack):
               loc_group=CHAIN2).start()
     st, _, _ = s.request("/")
     assert st == 403
-    time.sleep(0.7)
-    assert s.agents[0].stats().get("notifies", 0) >= 1
-    assert s.agents[1].stats().get("notifies", 0) == 0
+    time.sleep(0.7)                       # room for a stray NOTIFY
+    assert s.agents[0].fresh_stats().get("notifies", 0) >= 1
+    assert s.agents[1].fresh_stats().get("notifies", 0) == 0
 
 
 def test_chain_all_allow(stack):
@@ -2282,8 +2282,8 @@ def test_chain_step_fail_close(stack):
                         "            xngin_group waf2;").start()
     st, _, _ = s.request("/")
     assert st == 503
-    time.sleep(0.7)
-    assert s.agents[1].stats().get("notifies", 0) == 0
+    time.sleep(0.7)                       # room for a stray NOTIFY
+    assert s.agents[1].fresh_stats().get("notifies", 0) == 0
 
 
 def test_chain_step_timeout(stack):
@@ -2701,8 +2701,8 @@ def test_resp_own_deny_not_inspected(stack):
     assert n0 >= 1
     st, _, _ = s.request("/no")
     assert st == 403
-    time.sleep(0.6)
-    n1 = s.agents[0].stats().get("res_notifies", 0)
+    time.sleep(0.6)                       # room for a stray NOTIFY
+    n1 = s.agents[0].fresh_stats().get("res_notifies", 0)
     assert n1 == n0                        # deny page not re-inspected
 
 
@@ -2745,13 +2745,17 @@ def test_control_ban_ip_scoped(stack):
          "verdict": {"action": "allow"},
          "behavior": {"control": {"op": "ban-ip", "ip": "127.0.0.1",
                                   "ttl": 60}}}]}
-    s = stack(agents_rules=[rules_a, ALLOW],
+    # a verdict later than the timeout is a fail-close 503, which a
+    # loaded runner can cause (/other would have the module's 50 ms);
+    # nothing here depends on the timeout
+    s = stack(agents_rules=[rules_a, ALLOW], timeout="5s",
               extra_groups={"gA": [0], "gB": [1]},
               loc_group="xngin_group gA;",
               loc_blocks='''
         location /other {
             xngin_enable on;
             xngin_group gB;
+            xngin_timeout 5s;
             proxy_pass http://backend;
         }''').start()
     assert s.request("/other")[0] == 200
@@ -2787,9 +2791,10 @@ def test_control_cache_drop_scoped(stack):
     assert n0 >= 1
     s.request("/drop")                   # gA pushes cache-drop "/cb"
     time.sleep(0.3)
-    s.request("/cb")                     # entry survives: no re-decide
-    time.sleep(0.7)
-    assert s.agents[1].stats().get("notifies", 0) == n0
+    # entry survives: no re-decide (a re-decide past the timeout is a
+    # 503 the count alone would miss)
+    assert s.request("/cb")[0] == 200
+    assert s.agents[1].fresh_stats().get("notifies", 0) == n0
 
 
 def test_cache_group_scoped(stack):
@@ -2939,8 +2944,8 @@ def test_resp_wire_over_cap_bypasses(stack):
     st, _, body = s.request("/big")
     assert st == 200                     # bypass, not inspected
     assert body == b"B" * (512 * 1024)
-    time.sleep(0.6)
-    assert s.agents[0].stats().get("res_notifies", 0) == 0
+    time.sleep(0.6)                       # room for a stray NOTIFY
+    assert s.agents[0].fresh_stats().get("res_notifies", 0) == 0
 
 
 def _keepalive_gets(conn, path, n):
