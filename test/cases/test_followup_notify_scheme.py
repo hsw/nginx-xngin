@@ -4,21 +4,16 @@ absolute-form request lines (and h2/h3). Every ordinary HTTP/1.x
 request, TLS included, sends an empty scheme.
 """
 
-import time
-
 import pytest
+
+import stacklib
 
 ALLOW = {"default": {"action": "allow"}, "rules": []}
 
 
 def _last_notify(agent, timeout=3.0):
-    end = time.time() + timeout
-    while time.time() < end:
-        n = agent.stats().get("last_notify")
-        if n:
-            return n
-        time.sleep(0.1)
-    return None
+    return stacklib.poll(lambda: agent.stats().get("last_notify"),
+                         bool, timeout) or None
 
 
 @pytest.mark.parametrize("use_ssl", [False, True], ids=["http", "https"])

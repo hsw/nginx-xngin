@@ -1,0 +1,614 @@
+# xngin — build & test notes
+
+## Layout
+- `SPEC.md` — XNAP wire protocol spec (normative, read first)
+- `module/` — ngx_http_xngin_module (C, no external deps)
+- `ssl-fingerprint/` — standalone patch-free JA4/h2 fingerprint .so
+  pair (phuslu/nginx-ssl-fingerprint parity minus JA3); see gotchas
+- `agents/go/` — xngin-go SDK + `cmd/edge-guard` (ACL + rate-limit agent)
+- `agents/rust/` — xngin-rs SDK + `examples/mini_waf.rs` (regex WAF
+  agent) + `examples/crs_waf/` (OWASP CRS agent via zentinel-modsec;
+  per-vhost rulesets selected by `xngin_var waf_profile`)
+- `test/harness/` — Python ref codec (`xnap.py`), scriptable `stub_agent.py`,
+  `stacklib.py` test stack, codec unit tests
+- `test/conformance/` — shared `vectors.json` consumed by all three codecs;
+  regenerate with `python3 test/conformance/gen_vectors.py`
+- `test/cases/` — pytest integration suite
+- `test/bench/` — `bench.py` lane harness + `echo_agent.c` (minimal C
+  XNAP agent; bench.py cc-compiles it for the `c-echo` lane) +
+  `bench_fp.py` (per-connection h2/h3 fingerprint cost)
+- `test/fuzz/`, `docker-compose.yml`, `test/Dockerfile`
+- `packaging/` — `dist` workflow driver: `build.sh` (in-distro-container
+  orchestrator), `smoke.sh` (load + live TLS + negative control),
+  `resolve-version.sh` (deb/rpm/apk repo version queries),
+  `keys/mdounin.key` (GPG for pre-1.23 tarballs); `docs/packaging.md`
+
+## Build the module (macOS/Linux)
+Module has no external deps (XNAP v2: response decode is agent-side —
+BODY frames carry wire bytes, `xngin_res_body_max` caps wire size).
+Only what nginx itself needs (pcre2; openssl for the TLS/mTLS bits).
+```sh
+curl -sO https://nginx.org/download/nginx-<VER>.tar.gz && tar xzf nginx-<VER>.tar.gz
+cd nginx-<VER>
+./configure --add-dynamic-module=<repo>/module \
+            --with-cc-opt="-I/opt/homebrew/include" \
+            --with-ld-opt="-L/opt/homebrew/lib"   # macOS Homebrew pcre2
+make modules && make                            # .so lands in objs/
+```
+
+## Tests
+```sh
+# codec + conformance (all three SDKs)
+python3 -m pytest test/harness -q
+(cd agents/go && go test ./...)
+(cd agents/rust && cargo test)
+
+# integration (needs NGINX_BIN + MODULE_SO env vars)
+export XNGIN_NGINX_BIN=/path/to/nginx
+export XNGIN_MODULE_SO=/path/to/objs/ngx_http_xngin_module.so
+python3 -m pytest test/cases -q
+```
+
+## Agents
+```sh
+(cd agents/go && go run ./cmd/edge-guard -listen unix:/tmp/eg.sock -rate 50)
+(cd agents/rust && cargo run --example mini_waf -- --listen unix:/tmp/waf.sock)
+(cd agents/rust && cargo run --example crs_waf -- --profile default=/path/rules.conf)
+```
+
+## Gotchas learned
+- `master_process off` runs reloads inline: `ngx_single_process_cycle`
+  calls `ngx_init_cycle` in the serving process, `init_process` hooks do
+  NOT run again (the new config's agent conns are never started), the old
+  cycle's pool lingers in `ngx_old_cycles` until its connections close,
+  and an shm zone the new config does not reuse is `ngx_shm_free`d
+  (unmapped) right in `ngx_init_cycle`. The module tracks the config the
+  process actually runs in the `ngx_http_xngin_running` static (set in
+  init_process): a single-process reload's init_module calls
+  `ngx_http_xngin_stats_detach` on it while the zone is still mapped, and
+  a pool cleanup cancels its conn timers when the cycle is freed.
+  Detection via `ngx_process == NGX_PROCESS_SINGLE && ngx_http_xngin_running`
+  is what makes it safe: in master mode init_module runs in the master,
+  where the static is always NULL — keying on the config (`ccf->master`)
+  instead misfires on a master-loop reload that merely flips the
+  directive. Stock nginx can't even accept client connections after a
+  single-process reload ("worker_connections are not enough" — the event
+  module's init_process never re-runs), so post-reload probes must check
+  liveness, not served requests.
+  A single-process reload that swaps `load_module` to a DIFFERENT file
+  loads a second image — but what that means splits on the loader.
+  Mach-O (macOS) binds symbols per-image: the new image's statics are
+  empty and its module object address differs, so the zone tag differs
+  and the old zone would be unmapped under live agent conns — the
+  module refuses such a reload at postconfiguration by scanning the
+  running cycle's `cycle->modules` for a same-named module at a
+  different address (`ngx_cycle` points to the running cycle through
+  the whole parse; a parse error aborts the reload harmlessly —
+  `ngx_init_cycle` returning NULL in the single-process loop keeps the
+  old cycle, unlike init_module failure which nginx treats as fatal).
+  ELF (Linux) interposes exported data symbols: dlsym in the second
+  image resolves `ngx_http_xngin_module` to the FIRST definition, so
+  the new cycle's module array literally contains the running image's
+  objects and runs the running image's code+statics —
+  `ngx_http_xngin_running` is seen set, the detach fires as on any
+  single-process reload, and the zone tag aliases to the same address.
+  A replacement is indistinguishable from a same-file reload — and
+  just as safe, even across a resize — and the scan can never detect
+  it. Plain `cp` copies of a .so are separate images on BOTH platforms
+  (glibc keys on dev+ino, not content), so the copy-based test
+  exercises real behavior on each.
+- Socket read/write events carry `ngx_connection_t*` in `ev->data`; get the
+  app ptr via `nc->data`. Timer events carry your own `ev->data`.
+- `ngx_http_read_client_request_body` returns NGX_OK on the fast path after
+  calling post_handler inline — do NOT return NGX_DONE for it; continue.
+  It returns NGX_AGAIN/NGX_DONE when reading is pending.
+- Request body lands in `rb->bufs` chain; `rb->buf` only for single-buf mode.
+- AF_UNIX sun_path is ~104 bytes on macOS — keep test socket paths in /tmp.
+- `ngx_str_set` with a ternary doesn't compile; branch explicitly.
+- Verdict cache uses engine-side `xngin_cache_key` — agent only supplies ttl.
+- nginx >= 1.29.2 occupies `SSL_CTX_set_client_hello_cb` itself (SNI via
+  `ngx_ssl_client_hello_callback` + `ngx_ssl_client_hello_arg` in ctx
+  ex_data). Never overwrite the cb — swap the stored arg (first member =
+  `servername` fn ptr) and chain to the saved arg. On older nginx a raw
+  `client_hello_cb` is fine (slot unused).
+- `SSL_ERROR_WANT_CLIENT_HELLO_CB` is unhandled by `ngx_ssl_handshake` —
+  `SSL_CLIENT_HELLO_RETRY` kills the connection; no agent round-trips at
+  hello time. Deny must be local/synchronous.
+- `client_hello_cb` fires on the *default* server's ctx per listen socket,
+  pre-SNI — `xngin_tls_inspect` only makes sense there.
+- `SSL_CTX_set_msg_callback` gives the full raw handshake msg (4-byte
+  header included); filter `write_p==0 && SSL3_RT_HANDSHAKE &&
+  buf[0]==SSL3_MT_CLIENT_HELLO`. Keep the first CH (HRR sends two).
+- A body filter cannot "hold" output by returning NGX_OK — upstream
+  finalizes the request anyway (pool freed, conn closed). To hold a
+  response: take a `r->main->count++` ref (`ctx->resp_counted`) — each
+  `ngx_http_finalize_request` consumes one ref via close_request, and
+  terminate paths force-reset the count so they self-balance.  Do NOT
+  use a bit in `r->buffered`: the divert installs `test_reading`,
+  which 499s a half-closed client mid-hold even under
+  `proxy_ignore_client_abort` (a FIN can't be told from a close).
+  Unhold by context: event context (verdicts/timers/conn-fail) may
+  `ngx_http_finalize_request` inline; FILTER context must not — a
+  finalize frees the pool under upstream's caller.  In filters,
+  decrement the ref when a producer close is pending (`u == NULL` or
+  `u->cleanup != NULL`); when `u->cleanup == NULL` (upstream inside or
+  past finalize_request — it NULLs cleanup at the top, then pushes
+  terminal bufs through the chain), arm a deferred finalize on the
+  stream timer instead (resp_unhold_filter / resp_finalize_ev).
+  Stream-slot invariant: at most ONE c->streams[] entry per ctx —
+  ctx->conn/stream_id track it, ctx_abort reaps it.  An async step
+  leaves its slot live when advance() moves on; the next dispatch MUST
+  del the tracked slot before overwriting (orphaned slots point at the
+  freed ctx — conn_free_worker/fail_streams UAF at request teardown).
+  Local ASan lane: configure a second tree with
+  `--with-cc-opt='-fsanitize=address,undefined -fno-sanitize=alignment -fno-sanitize=nonnull-attribute -DNGX_DEBUG_PALLOC=1 -g'`
+  + `--with-ld-opt='-fsanitize=address,undefined'`, then
+  `ASAN_OPTIONS=log_path=<dir>/asan:detect_leaks=0:detect_odr_violation=0`
+  + pytest --basetemp=<dir>/pytest; works on macOS/Apple clang.
+  nonnull-attribute is off because nginx core memcpy(dst,NULL,0)s empty
+  strings on purpose (proxy vars.uri — gcc-only report; Apple clang
+  doesn't flag it).
+  Event-context finalizes on a LIVE-upstream request go through
+  resp_finalize(): ngx_http_terminate_request's cleanup sweep fires a
+  still-armed upstream_cleanup whose nested close drops a count ref —
+  at count==1 the pool frees mid-sweep (ASan UAF on `cln->next`; stock
+  paths disarm `*u->cleanup` via upstream_finalize_request first).
+  The spare `count++` self-balances (terminate_handler force-resets).
+  Same trap after terminal(): ngx_http_xngin_terminal's finalize frees
+  `r` — hoist `r != r->main` and `r->connection` into locals BEFORE
+  calling it (resume's post-finalize `r->main` read UAF'd).
+- Upstream often sends `last_buf` as a standalone EMPTY buf. Dropping
+  zero-size bufs loses the terminal flag → write filter postpones the
+  chain (< postpone_output) → nothing ever reaches the client. Append a
+  special empty buf carrying `last_buf`/`last_in_chain` instead. Zero-size
+  NON-special bufs error the write filter outright — never emit them.
+- `ngx_snprintf`: `%x`/`%u` are FLAGS, not conversions — `%uxc` sets hex
+  then consumes `%c` (single char). Connection numbers use `%uA`
+  (`ngx_atomic_uint_t`), like `$connection`.
+- `proxy_pass` keeps the upstream `headers_out.status_line` verbatim —
+  overriding `headers_out.status` is not enough; clear `status_line` too
+  or the wire shows the upstream status.
+- VERDICT is a single frame: fields (e.g. a large `req-body`) must fit
+  the negotiated `max-frame-size` (16k default); big payload tests should
+  route bodies through BODY frames/echo, not the verdict.
+- stub_agent stats flush every 0.5s — poll `stats()` or sleep 0.7s+ in
+  tests; don't assert on stats immediately after a request.
+- `ngx_http_read_client_request_body` takes a `r->main->count` ref that
+  stock callers release when the *content*-phase checker finalizes
+  NGX_DONE. The *access*-phase checker does not finalize NGX_DONE —
+  release the ref yourself (`r->main->count--`) before returning from
+  the handler's first run, or the request ends with count 2, keepalive
+  never re-arms, and the NEXT request on that connection stalls in
+  test_reading. Symptom: first POST works, second POST on the same
+  keep-alive conn hangs before reaching the handler.
+- Agent mTLS (`ssl on` in the group) needs `--with-http_ssl_module`;
+  the engine is the TLS CLIENT, the agent is the TLS server.
+- `ngx_ssl_create_connection` allocates from `c->pool` — agent conns
+  from `ngx_event_connect_peer` have NO pool → segfault in ngx_pcalloc.
+  Create a small `nc->pool` first and `ngx_destroy_pool` it in
+  conn_close (same as ngx_http_upstream does).
+- During `ngx_ssl_handshake`, openssl hijacks `rev/wev->handler` with
+  its own `ngx_ssl_handshake_handler` — restore `conn_read`/`conn_write`
+  in `c->ssl->handler` before resuming normal I/O.
+- TLS conns can't `writev` — drain the pkt queue via `nc->send`
+  (= `ngx_ssl_send`) one pkt at a time when `c->ssl`.
+- Config-time: `ssl on` requires `ssl_trusted_certificate` (engine
+  verifies agent cert; VERIFY_PEER + explicit X509_V_OK check +
+  optional `ngx_ssl_check_host` via `ssl_server_name` which doubles as
+  SNI — IPs send no SNI).
+- stacklib `gen_mtls_certs(root)` makes CA + agent + engine certs via
+  openssl; `Stack(mtls=True)` wires `ssl on` + engine client cert into
+  the group and `--tls-cert/--tls-key/--tls-client-ca` into the stub.
+  Knobs: `agent_tls=False` (plaintext agent), `wrong_ca=True`,
+  `client_cert=False` — all should yield fail-close 503.
+- Re-running `./configure` for `make modules` MUST repeat the original
+  args exactly (`--without-http_rewrite_module` etc.) or the .so
+  signature mismatches: "module is not binary compatible".
+- macOS: overwriting a dlopen'd .so in place invalidates its code
+  signature — the process dies with `Killed: 9` ("Code Signature
+  Invalid" in the .ips crash report). `rm` the old .so first, then cp.
+- If the .so is built missing a source file (e.g. ./configure ran while
+  sources were stashed), `load_module` fails on the undefined symbol —
+  every stack() test errors "nginx didn't start"; check the error log
+  for `dlopen`.
+- `ngx_http_optimize_servers` runs AFTER http postconfig —
+  `cycle->listening`, `ls->handler`, `ls->servers`, and per-addr
+  `conf.default_server`/`conf.ssl`/`conf.quic` do NOT exist at
+  postconfiguration. Listener swaps (`ls->handler`) belong in the
+  module's `init_module` (ngx_module_t slot), which runs after
+  ngx_open_listening_sockets. When sweeping `cycle->listening`, filter
+  `ls->handler == ngx_http_init_connection` — stream{} listeners share
+  the array with a different `ls->servers` port-struct type.
+- TLS recv tee seam: `c->recv = ngx_ssl_recv` is only assigned inside
+  ngx_ssl_handshake right before `c->ssl->handler(c)` — wrapping at
+  ClientHello time gets overwritten. Swap `c->ssl->handler` at the
+  client-Finished msg_cb instead.
+- QUIC: `ls->handler` (ngx_http_init_connection) dispatches BOTH the
+  session conn (c->quic==NULL) and stream conns (c->quic =
+  ngx_quic_stream_t*, ->parent = session conn). Stream conns inherit
+  `sc->ssl = c->ssl`, so a hello stored via SSL app_data is reachable
+  from r->connection on h3 requests.
+- NEVER allocate an ex_data index in the module (SSL_get_ex_new_index /
+  SSL_CTX_get_ex_new_index): when nginx and the .so link separate copies
+  of the TLS lib (e.g. static AWS-LC via --with-ld-opt .a paths on BOTH
+  link lines), each copy keeps its own ex-index counter — the .so's
+  index 1 collided with ngx_ssl_connection_index == 1, SSL_get_ex_data
+  returned the ngx_connection_t as a hello_t, and h->h2fp writes landed
+  at c+0x90 == c->quic (SIGSEGV at +0x38 in ngx_http_xngin_h3fp_get).
+  SSL_set_app_data/SSL_get_app_data (reserved slot 0, never dynamically
+  allocated) is collision-proof AGAINST nginx/AWS-LC — but NOT against a
+  second .so in this repo: ngx_http_xngin and the ssl-fingerprint pair
+  each claim slot 0 for their hello struct, and co-loaded they
+  type-confuse each other's structs → worker SIGSEGV on every request
+  (found by the dist pipeline smoke on debian13). Same for
+  `SSL_CTX_set_msg_callback` — one cb per ctx, second installer wins,
+  and NO `SSL_CTX_get_msg_callback` exists in OpenSSL to chain with.
+  Resolution: the families are MUTUALLY EXCLUSIVE — never load_module
+  ngx_http_xngin together with either ssl-fingerprint module. The dist
+  packages encode this (Conflicts on deb/rpm, !deps on apk) and
+  packaging/smoke.sh refuses mixed --so sets; CI smokes each family
+  separately. (A magic-tagged list + trampoline registry sharing the
+  slots was implemented and reverted — keep it that way; the
+  standalone module stays standalone.)
+  Reading/set ex_data with an index nginx allocated is still safe (per-
+  object storage) — only per-class index ALLOCATION is global state.
+- AWS-LC lane: `test/awslc/build.sh` builds nginx+module against latest
+  AWS-LC (v5.15.0 resolved) into /tmp/nginx-awslc, floors at v1.58.0
+  (v1.56-1.57 defines SSL_CLIENT_HELLO_SUCCESS but lacks
+  SSL_client_hello_get0_legacy_version/get1_extensions_present →
+  compile break; <1.56 stubs out all TLS fp). QUIC=0 drops v3. Lane is
+  green: full suite passes incl. h3fp (q-JA4, quic-tp).
+- h3-fp SETTINGS pairs are `;`-separated (`6:123;1:0|m,s,a,p`), matching
+  the Akamai h2 oracle in h2fp.py — a `,` regex in test_h3fp_quic was a
+  latent bug (never ran; no QUIC build existed before these lanes).
+- Hello field gating scope: capture flags (hello->tlsfp / ->h2fp) must
+  come from the SSL_CTX owner (default server of the listen) — the ctx
+  that installed the callback — NOT the request's routed/sni-picked
+  xscf. Routed-server gating suppressed ja4 on a non-default vhost and
+  broke ban-ja4 pushes (agent substitutes `$hello` from the notify).
+- h2/h3 fingerprinting lives in module/ngx_http_xngin_h2fp.c: pool-
+  cleanup conn ctx, recv tee, h2 frame parser + HPACK-lite (pseudo-
+  header order only, no Huffman), QPACK-lite for h3 control-stream
+  SETTINGS + first field section. `xngin_h2_inspect` srv flag.
+  h2/h3 tests: `test/harness/h2fp.py` oracle + raw-frame client;
+  `Stack(quic=True)` adds `listen <port> quic;` (needs ssl=True);
+  h3 client = `curl --http3-only` (system curl has ngtcp2/nghttp3),
+  aioquic is pip-installed too.
+- The live build tree is `/tmp/nginx-src/nginx-1.31.8` (the
+  `/tmp/nginx-1.31.8` dir is a stale partial copy — `make modules`
+  fails there on missing src files). Use
+  `XNGIN_MODULE_SO=/tmp/nginx-src/nginx-1.31.8/objs/ngx_http_xngin_module.so`,
+  not the stacklib default.
+- Stack.wait_ready probes `location = /__xngin_probe__` (a `return 204`
+  with no xngin_enable) — NEVER `location /`: probing the xngin path
+  dispatches a real NOTIFY to whichever agent conn finished its hello
+  first, which raced backup picks (backup agent got a notify+verdict,
+  test_backup_failover flaked in CI). notify counts in tests are now
+  exact — none include a probe request.
+- `test/bench/bench_ja4.py` measures `xngin_tls_inspect` (JA4) cost per
+  handshake: off/on ports, interleaved blocks, wall median + worker
+  CPU/conn via /proc/<wpid>/stat (needs Linux). Result: ~+20µs CPU/conn
+  on both OpenSSL 3.5.9 and AWS-LC 5.15.0 (≈1-2% of the ~1ms handshake).
+  EVP_MD_CTX reuse in tls.c's sha256_hex12 (same pattern as ja4h.c)
+  removed ~80µs/conn of OpenSSL-3 provider-fetch+ctx-alloc that
+  EVP_Digest(EVP_sha256()) paid per call — AWS-LC never had that cost
+  (no provider model), which is why JA4 first appeared cheaper there.
+  Remote bench host: ssh into a private Alpine box (no sudo —
+  ~/awslc-tools venv has cmake/ninja, ~/go-sdk, ~/bashpkg/bin/bash,
+  lanes at ~/xngin-build-ossl and ~/xngin-build-awslc).
+- `test/bench/bench_fp_compare.py` benches our JA4 vs
+  phuslu/nginx-ssl-fingerprint (nginx+openssl source patches) on
+  identical nginx-1.31.9 + openssl-3.6.2 (in-tree build, both lanes
+  same version; remote lanes under ~/xngin-build-phuslu/install-*).
+  Their ja_data serialize runs UNCONDITIONALLY in nginx's
+  client_hello cb (~+5µs/conn even with `ja3 off; ja4 off` — flags
+  only gate lazy ngx_ssl_ja4 at $http_ssl_ja4 access, ~<10µs).
+  Ours now lazy too: cb keeps only ch_raw capture (~5µs); JA4 is
+  eager ONLY when a hello-time deny can fire (tls_deny or reachable
+  groups, want=XNAP_JA4_JA4 only), else ja4_ensure(c,h,want)
+  byte-parses once (state stashed on hello->ja4_parse) and emits
+  ja4/ja4one independently on first read — notify/res paths pass
+  JA4|JA4ONE, $xngin_ja4 passes JA4 only. ja4l stays at client-
+  Finished (deferring changes what TCP_INFO measures). Stress bench
+  (48thr 20s, worker saturated ~1030c/s): phuslu ≈ +0-0.5%,
+  xngin ≈ -1.2%/+12µs (hello+ch_raw+ja4l+ja4 scope vs their one
+  var). Post-lazy: byte-identical JA4 strings;
+  byte-identical JA4 strings. Lazy-alloc trap: h lives on the
+  SESSION ssl's app_data — an h3 stream conn's pool dies with the
+  stream, so ensure() resolves c->quic->parent for allocs (same
+  walk as h3fp_get). Note: musl lacks linux/mman.h — ~/linuxhdr +
+  ~/gccwrap/gcc (ABSOLUTE /usr/bin/gcc, never bare `gcc`: wrapper
+  on PATH would self-recurse) inject -I for in-tree openssl builds.
+- `ssl-fingerprint/` — standalone, patch-free .so pair with phuslu
+  feature parity minus JA3: ngx_http_ssl_fingerprint_module
+  (`ja4` directive, `$http_ssl_{ja4,greased}`, `$http2_fingerprint`)
+  + ngx_stream_ssl_fingerprint_preread_module (`ja4`,
+  `$stream_ssl_{ja4,greased}`; `#if (NGX_STREAM_SSL)` guarded).
+  Core (`ngx_ssl_fingerprint.c`): msg_cb captures first raw CH into
+  c->pool via SSL app_data slot 0; lazy JA4 parse+SHA256 (EVP_MD_CTX
+  reuse) on first var read. `ngx_ssl_fp_h2.c` (h2 recv tee + emit,
+  http .so only). Build: repeat vanilla ./configure args exactly +
+  `--add-dynamic-module=<repo>/ssl-fingerprint`; stream .so needs
+  `--with-stream --with-stream_ssl_module`. `make modules` after
+  re-configure descends into in-tree openssl because
+  .openssl/include/openssl/ssl.h depends on objs/Makefile —
+  `find ../openssl-*/.openssl -exec touch {} +` skips the rebuild
+  (musl's missing linux/mman.h workaround then isn't even needed).
+  Cross-.so trap: shared ngx_ssl_fingerprint.o calls
+  ngx_ssl_fp_h2_hook which lives only in the http .so — declare it
+  `extern ... __attribute__((weak))` so the stream .so resolves NULL,
+  and split the cb into ngx_ssl_fp_msg_cb / _h2 variants chosen per
+  setter (msg_cb_set vs msg_cb_set_h2) so a stream ctx can NEVER
+  install the h2 tee even if -Wl,-E interposition binds the weak ref
+  to the http .so's def when both are loaded.
+- `test/bench/fp_parity.py` — byte-identical check vs phuslu lanes
+  (pyssl t13/t12, s_client -quiet, curl h1/h2, greased-ch): PASS 6/6,
+  incl. h2fp `3:100;4:65536;2:0|1048510465|0|m,s,a,p`. GREASE probe
+  (`grease_tls12.py`) is a ~370-line pure-Python TLS 1.2 client
+  (RSA kx + inline AES-128-CBC) that GENERATES a CH leading with
+  GREASE 0x0a0a cipher + 0x1a1a group — wire-level CH injection can
+  never work (modified hello desyncs the TLS1.3 transcript →
+  bad_record_mac), and Go/pyssl refuse to emit arbitrary codepoints.
+- Standalone-vs-phuslu stress (48thr 15s x2 runs, ~1020 c/s
+  saturated): phuslu on-off +15/+26us cpu/conn (-16/-26 c/s),
+  standalone +3/+17us (-3/-19 c/s), vanilla baseline ±7us —
+  equivalent output at equal-or-lower cost, no source patches.
+- A stalled agent reader still absorbs ~290KB on Linux before the
+  engine sees EAGAIN (asyncio's 64KB userspace drain + peer rcvbuf +
+  the SENDER's unix-socket sk_sndbuf ~220KB — Linux AF_UNIX has a real
+  send buffer, macOS ~70KB slack). Buffer-fill tests must pump >>300KB;
+  nginx has no SO_SNDBUF knob for outbound agent conns.
+- stub_agent serializes `handle()` per conn: a `delay_ms` verdict
+  blocks every stream queued behind it on that conn — later verdicts
+  land in notify order, not delay order. Use this to order same-key
+  cache stores deterministically (e.g. deny with a longer delay
+  replaces an allow sent earlier).
+- The verdict cache rbtree keys on crc32 only — equal-hash nodes need
+  a byte-compare walk of BOTH subtrees (rotations park them either
+  side). `zlib.crc32 == ngx_crc32_long`, so test key pairs can be
+  precomputed in Python (e.g. k29685295/k32060020 → 0x3973d855).
+- FIPS crypto stack per side: engine → OpenSSL FIPS provider;
+  Go SDK → stdlib `crypto/tls` with `GOFIPS140=v1.0.0` (Go 1.24+) or
+  `GOEXPERIMENT=boringcrypto`; Rust SDK → rustls + aws-lc-rs
+  (FIPS 140-3 validated); Python harness → `ssl` on FIPS OpenSSL.
+- `r->reading_body` is only set for UNBUFFERED body reads
+  (`request_body_no_buffering`) and v2/v3 — a buffered read-in-flight
+  does NOT set it. To force "answer then close" on a pending buffered
+  read, set `r->keepalive = 0; r->lingering_close = 1;` directly
+  (ngx_http_finalize_connection derives the same pair from
+  reading_body).
+- Borrowed (zero-copy) pkts: `ngx_xnap_pkt_t.owner != NULL` means
+  pos..last references pool memory; `cap == 0` keeps it off the
+  freelist. `ngx_http_xngin_ctx_abort` (request cleanup, pool still
+  valid) sweeps ALL group conns via `ngx_http_xngin_group_materialize`
+  to convert still-queued borrowed pkts to owned copies.
+- macOS loopback TCP input delivery is kernel-coalesced under moderate
+  concurrent load: one-way send->recv latency inflates ~15us -> ~370us
+  even between two bare Python processes. Every XNAP round-trip pays it
+  twice, so `*-tcp` bench lanes cap ~27-38k rps vs ~46k UDS regardless
+  of agent (stub and mini_waf direct-drive to the same ~60-75k
+  ceiling; high in-flight escapes the coalescing entirely ~200k+).
+  Not fixable in userspace: nodelay, keepalive counts, max_streams and
+  runtime flavor all measured flat. Diagnose transport-vs-agent gaps
+  with `cargo test --test direct_bench -- --ignored` (XNAP_ADDR/CONNS/
+  INFLIGHT env) bypassing nginx.
+- QUIC + `worker_processes >1` on loopback is flaky: datagrams landing
+  on the wrong worker are forwarded via socketpairs with ms-level
+  stalls and occasional client-visible timeouts (~40% of aioquic conns
+  timed out at 4 workers; 1 worker is clean). bench_fp.py therefore
+  uses a single worker.
+- aioquic handshakes swing ±0.5ms+ run to run (pure-Python crypto):
+  never run all "off" samples then all "on" — a sequential ordering
+  once produced a phantom "+1ms h3 handshake cost". bench_fp.py
+  interleaves off/on and reports an `h3-aa` (off vs off) noise floor.
+  For sub-µs questions, time inside nginx with temporary
+  `clock_gettime` + `ngx_log_error(WARN)` instead (servername hook
+  measured 4µs TCP / 6µs QUIC).
+- Each h3 request is a fresh QUIC *stream conn* through `ls->handler`;
+  the h3 tee skips streams the session agg can't learn from
+  (uni after `seen_settings`, bidi after `seen_headers`) and every
+  stream restores `c->recv` on `XFPS_DONE`/`XFPS_BAD` — keep both or
+  warm h3 requests regain a per-request buffer + tee.
+- JA4 conformance is tracked against FoxIO technical_details/JA4.md
+  plus the FoxIO python/rust references + Wireshark (the spec text is
+  ambiguous on several edges):
+  version = supported_versions > CH legacy_version (record version is
+  NOT part of the fingerprint — OpenSSL's msg-cb `version` arg and
+  `SSL_client_hello_get0_legacy_version` disagree for TLS≤1.2);
+  'd' on mere SNI-ext presence; JA4_c is `000000000000` when the
+  sorted ext list (SNI/ALPN excluded) is empty — sig_algs only join
+  via `_` when present; JA4_r drops the `_sigalgs` section entirely
+  when no sig-algs exist; ALPN takes the FIRST value verbatim — empty
+  → `00`, GREASE → hex (`1a`), never skips to the next value.
+  Engine JA4 byte-parses `hello->ch_raw` (the OpenSSL API drops
+  unknown exts like ECH/ALPS → wrong counts); engine tls.c,
+  test/harness/ja4.py oracle, and Go ComputeJA4 must stay in
+  lockstep. JA4H header-name case and Accept-Language digits remain
+  an open conformance question (AGENTS-md history vs audit-FoxIO
+  references disagree) — currently lowercase/digit-bearing as
+  shipped.
+- `ngx_del_timer` is unconditional — it rbtree-deletes whether or not
+  the event was ever armed. Guard it on `ev->timer_set`, NEVER
+  `!ev->timedout`: `timedout` latches 1 after the first expiry and stays
+  0 before the first `ngx_add_timer`, so `!timedout` is true exactly in
+  the "never armed" window where del_timer null-derefs in
+  `ngx_rbtree_min`. conn_close once crashed the worker on the first
+  agent-conn failure of a worker's lifetime (mTLS wrong-CA loop);
+  symptom was a client-side ECONNRESET racing the worker respawn, and
+  `test_mtls_*` error logs show "exited on signal" when it regresses.
+- `ngx_queue_insert_after(h, x)` is an alias for insert_head and its
+  macro body references `h` THREE times while mutating it — never pass
+  a mutable expression like `ngx_queue_prev(q)` as `h`: step 2 writes
+  `q->prev = x`, then step 3 reads the NEW `q->prev` so `x->prev = x`
+  (self-link) and step 4 writes `x->next = x`. Node detaches as a
+  self-loop, later node_free double-rbtree_deletes → SIGSEGV at 0x8
+  in `ngx_rbtree_min` (left==NULL after the first delete zeroed links).
+  To insert before q use `ngx_queue_insert_before(q, x)` (= insert_tail;
+  reads `(h)->prev` only before writing it) or a temp for `h`.
+- The ban/cache rbtrees key on crc32 but order equal-hash nodes by
+  (key, group) in the insert comparator — with a tiebreak the order is
+  total and find is a directed descent; WITHOUT a tiebreak rotations
+  park equal-hash nodes on either side and you must subtree-walk.
+- CI builds nginx with `--with-http_ssl_module --with-http_v2_module`
+  only (ubuntu OpenSSL 3.0 has no QUIC API, so no v3). Any static
+  function whose call sites are all `#if (NGX_QUIC)`-guarded MUST have
+  its decl + definition guarded too — unused-function trips -Werror
+  on the no-QUIC build (this broke CI on the h2fp PR). fp tests gate
+  on `stacklib.HAVE_H2` / `HAVE_H3` / `HAVE_CURL_H3` (nginx -V +
+  curl --version detection at harness import).
+- JA4+ suite (ja4one / ja4h / ja4t / ja4l) ports FoxIO semantics —
+  FoxIO's reference implementations are FoxIO-License-1.1 (source-
+  available, not OSS), so the C here was reimplemented from the spec
+  behaviors, not lifted:
+  - JA4one drops psk (0x0029 — OpenSSL's `TLSEXT_TYPE_psk`, not
+    `TLSEXT_TYPE_pre_shared_key`) and padding (0x0015) from BOTH the
+    count and hash; its _c section excludes sig_algs entirely
+    (unlike JA4_c's `exts_sigalgs` input).
+  - JA4H names hash must be LOWERCASE: `h[i].key` on h1 is wire case —
+    use `h[i].lowcase_key` (NULL on h2 → fall back to key, which h2
+    already sends lowercase). `r->headers_in` has NO `accept_language`
+    slot — find it by name in the walk.
+  - `ngx_snprintf` has no `%s`-with-precision gotcha resolved by
+    emitting fixed 12-byte pieces with `ngx_cpymem` — and `a[12]`-style
+    scratch buffers need EXACT write accounting: a "0000\0" memcpy of
+    5 bytes into a[8..11] once stack-smashed the worker (signal 5,
+    only when Accept-Language was present — the is_cr strncasecmp bug
+    had masked it).
+  - JA4T needs `TCP_SAVE_SYN` on the LISTEN socket (capture is
+    listener-scoped: one server's `xngin_tcp_inspect` captures every
+    server sharing the address) + `TCP_SAVED_SYN` per accepted conn in
+    the ls->handler wrap (h2fp.c; self-defined sockopt values 27/28,
+    gated `#if (NGX_LINUX)` — `ls->protocol != 0` rejects MPTCP on
+    nginx >= 1.29.7). Parser (ja4t.c) is pure bytes, always compiled.
+    EOL kind 0 and post-EOL kinds LIST but MSS/wscale only count
+    pre-EOL; absent sections render "00".
+  - `r->http_major`/`http_minor` are unset (0/0) on h2/h3 requests —
+    fingerprint version digits come from `r->http_version`; tests
+    infer the version for "0.0" notifies from h2-fp/h3-fp presence.
+  - JA4L spec times the TCP handshake — unreachable from userspace;
+    we emit `rtt_us/2_ttl` from CH→client-Finished (msg_cb
+    timestamps, `ngx_gettimeofday` for real µs — `ngx_time_t` has no
+    `usec` field) + `IP_TTL`/`IPV6_UNICAST_HOPS` getsockopt.
+- `ngx_http_top_request_body_filter` runs AFTER the length/chunked
+  decoders and BEFORE save_filter — the `in` chain carries decoded
+  body bytes (h1 chunked framing is already stripped; h2/h3 deliver
+  decoded DATA). Chaining at `top` is the right seam for body
+  inspection. A filter error >= NGX_HTTP_SPECIAL_RESPONSE (e.g. 413)
+  aborts the body read like client_max_body_size does — tear the ctx
+  down yourself first (del_timer guarded on timer_set, ABORT +
+  stream_del, release ctx->counted, state=DONE, lingering_close=1).
+- `request_body_in_single_buf` is only meaningful for declared-length
+  non-chunked bodies that fit client_body_buffer_size — never set it
+  for chunked/undeclared reads or over-cap bodies; the flag switches
+  the streaming filter to zero-copy borrows of buffers that get
+  recycled mid-upload there.
+- Tests: `http.client` `request(..., encode_chunked=True)` sends a
+  real h1 chunked POST; hyper-h2 is pip-installed for h2c clients;
+  `go_agent=[bin, "--listen", "{listen}"]` slots a foreign agent
+  binary into a stack() lane (mini_waf fixture builds via
+  `cargo build --release --example mini_waf`).
+- `xngin_body_uninspectable deny|pass` (default deny): over-cap bodies
+  → 413 (up front when declared, mid-read for chunked/undeclared);
+  pass streams a body_max prefix + LAST|TRUNCATED. Agents with body
+  rules must treat `body-truncated`/TRUNCATED as deny — engine-local
+  refusals set `own_resp` so xngin_response doesn't re-inspect them.
+- stacklib `Stack(root, agents_rules, ...)` takes a list of RULE DICTS —
+  a malformed spec (e.g. a tuple) lands in rules.json and the stub's
+  `run()` crashes on `rules.get` right after `conns += 1`: stats then
+  show conns climbing (engine reconnects on the handshake deadline)
+  with `engine_hello`/`notifies` stuck at None/0 — looks exactly like
+  an engine-side handshake bug but isn't.
+- Version-gated nginx APIs in use: `ngx_http_validate_host` gained a
+  4th (port) arg in 1.29.4; `clcf->predicate_locations` is >=1.31.5;
+  `headers_in.proxy_authorization` >=1.29.7; `headers_in.count`
+  >=1.29.8. All sites are `nginx_version >=` `#if`d — keep the pattern
+  when adding more.
+- `NGX_SSL` vs `NGX_HTTP_SSL`: stream/mail-SSL-only builds have
+  OpenSSL + ngx_ssl_t but no `ngx_http_ssl_module` symbol — gating
+  http-side SSL code on `NGX_SSL` compiles but dlopen-fails on the
+  missing ctx_index. Everything touching http ssl confs/ctx_index uses
+  `NGX_HTTP_SSL`; pure OpenSSL code (h2fp ssl_wrap, ja4h EVP) uses
+  `NGX_SSL`.
+- h2 PRIORITY self-dependency (sid==dep) is a protocol error on
+  nginx <=1.30.x (conn killed before HEADERS) but ignored entirely on
+  >=1.31 (dep tree removed) — tests exercising PRIORITY must use
+  sid != dep to be version-portable.
+- `ngx_ssl_cleanup_ctx` is the pool-cleanup for an `ngx_ssl_t` created
+  by `ngx_ssl_create` — without it each reload leaks the group's
+  OpenSSL heap ctx.
+- QUIC + vanilla OpenSSL <3.5 (`NGX_QUIC_OPENSSL_COMPAT`, defined in
+  `ngx_event_quic.h` — include it under `#if (NGX_QUIC)` or the macro
+  is invisible): nginx installs `ngx_quic_compat_message_callback`
+  per-SSL (`ngx_event_quic_openssl_compat.c`), which SHADOWS our
+  ctx-level `SSL_CTX_set_msg_callback` — and OpenSSL has no msg-cb
+  getter to chain it. ch_raw/JA4/JA4L are unrecoverable there → the
+  hello marks `fp_skip` (emitted as the `fp-skipped` NOTIFY field);
+  `quic-tp`/`quic-tps` ARE still reachable via
+  `SSL_client_hello_get0_ext(s, 0x39, ...)` inside the hello cb.
+- TLS msg cb is detached per-conn at client Finished
+  (`SSL_set_msg_callback(ssl, NULL)`) — the ctx cb stays installed for
+  future conns; only the per-SSL copy drops, so post-handshake records
+  (NST, KeyUpdate) stop dispatching for that conn's lifetime.
+- "Was a variable referenced in config?" → `cmcf->variables` (indexed
+  vars — every `ngx_http_get_variable_index` caller lands there, incl.
+  `ngx_http_compile_complex_value` inside `xngin_var`), NOT
+  `cmcf->variables_keys` (all DEFINED vars). Used at postconfig to
+  gate the ~7 `gettimeofday`s/req on `$xngin_*_us` presence
+  (`mmcf->timing`) and JA4 compute on `$xngin_ja4{,one}` (`ja4_var`).
+- JA4 consumer gate (tls.c): JA4 is computed only when
+  `tctx->tls || ts->deny || ts->groups || mmcf->ja4_var` — the deny
+  term keeps fail-closed intact (`denied` treats absent JA4 as deny
+  only when static rules exist). Groups term covers ban-ja4 pushes
+  (agent sends just the ja4 string; hello must have computed it).
+- Posted-events for agent conns use a module-owned `ngx_event_t`
+  embedded in the conn struct (`post_ev`) — NEVER post `pc.connection
+  ->write`: the posted queue calls `ev->handler` after the nginx
+  connection is freed on close (UAF). `conn_close` must
+  `ngx_delete_posted_event` if `post_ev.posted`.
+- `ngx_queue` expiry sweeps: the verdict-cache queue is recency-
+  ordered (LRU), not expiry-ordered — tail-only early-stop strands
+  expired nodes behind a live tail. Every 64th expire call walks the
+  whole queue (`sweep_ctr`); save `ngx_queue_next` BEFORE freeing.
+
+## dist pipeline (packaging/)
+Local cell repro: `docker run --rm -v $PWD:/src:ro -v /tmp/out:/out
+-e TARGET=debian13 debian:13-slim bash /src/packaging/build.sh`
+(toggles: SKIP_DISTRO/SKIP_ORG/SKIP_SMOKE). Notes learned the hard way:
+- Debian splits stream into `libnginx-mod-stream` (`ngx_stream_module.so`)
+  — stream-fp distro package must Depends on it AND its conf needs a
+  `70-mod-` prefix so it loads after `50-mod-stream.conf` (`-` < `.`
+  byte-wise). EPEL/rpm puts module confs in `/usr/share/nginx/modules/`
+  with ABSOLUTE load_module paths (no symlink), `nginx(abi) = V.R`
+  provided by `nginx-core`, epoch `2:` on nginx.org Requires.
+- `apk info -v` prints an info dump not a version on apk3; use
+  `apk mkpkg` on apk3 (Alpine ≥3.22) else hand-rolled v2 tar (needs
+  explicit `./`-prefixed paths, not `./` glob entries).
+- Alpine `nginx -V` replay fails on `--with-file-aio` (probe can't run
+  in-container) — when the distro build is `--with-compat`, fall back
+  to the canonical compat configure; the signature is fixed per
+  version so the .so still loads.
+- EPEL `nginx-core` file-conflicts with the nginx.org package —
+  `dnf remove` it before org-lane install (--allowerasing doesn't
+  cover file conflicts).
+- nginx <1.20 needs PCRE1 (--without-pcre2? no: `--with-pcre` picks
+  pcre1 by default; just don't pass rewrite off) — ubuntu22.04 is
+  the floor test cell (nginx 1.18).
+- Distro tarballs pre-1.23 are signed by Maxim Dounin's key —
+  vendored at `packaging/keys/mdounin.key`.
+- Compile floors (verified): http fp ≤1.18 (OpenSSL 1.1.1+ is the real
+  dep), stream fp ~1.26 (`ngx_stream_ssl_srv_conf_t`), xngin ≥1.29/1.30
+  (`ngx_http_top_early_hints_filter`, `headers_out.proxy_authenticate`).
+- xngin and the ssl-fingerprint pair are mutually exclusive (slot-0 +
+  ctx msg-cb collision — see ex_data gotcha): packages Conflicts each
+  other, smoke.sh refuses mixed --so sets, and build.sh smokes the fp
+  family and xngin in separate passes per lane.
+- Signature check: `load_module` compares the .so's `NGX_MODULE_SIGNATURE`
+  bitstring to the binary's (extract via `strings bin | grep '^8,'`).
+  Alpine <3.23 nginx is NOT --with-compat but its binary defines
+  NGX_HTTP_HEADERS anyway (bit _30) — probably a build-time -D.  We
+  verify the sig post-build and retry once with the compat-block ABI
+  defines via --with-cc-opt (cc-opt doesn't affect the signature).
+  linux-headers is needed for --with-file-aio's probe (linux/aio_abi.h)
+  on apk; libaio-dev does NOT satisfy it.
+- Ubuntu 26.x renamed libxml2 → optional replay-support debs install
+  per-package with || true (compat fallback covers missing ones).
