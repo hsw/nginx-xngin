@@ -15,6 +15,8 @@ import socket
 import threading
 import time
 
+from resp_tap_util import wait_stat  # noqa: F401 (the tests' import)
+
 
 class Req:
     def __init__(self, method, path, headers, body, raw):
@@ -252,17 +254,6 @@ def dead_sock(tag):
     one process apart"""
     tag = str(tag).rsplit(":", 1)[-1]
     return f"unix:/tmp/xngin-dead-{os.getpid()}-{tag}.sock"
-
-
-def wait_stat(agent, key, pred=bool, timeout=2.0):
-    deadline = time.time() + timeout
-    v = None
-    while time.time() < deadline:
-        v = (agent.stats() or {}).get(key)
-        if pred(v):
-            return v
-        time.sleep(0.1)
-    return v
 
 
 try:

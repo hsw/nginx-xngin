@@ -174,9 +174,11 @@ def test_tap_independent_of_enable(stack):
         for p in paths:
             st, _, body, _ = raw_get(s.listen_port, p)
             assert st == 200 and body == BODY, (p, st)
-        wait_stats(s.agents[0], lambda x: len(x["res_streams"]) >= 2)
-        time.sleep(0.6)
-        st = s.agents[0].stats()
+        # one agent conn: the last request's tap ends after every frame
+        # of the requests before it
+        assert s.keepalive == 1
+        st = wait_stats(s.agents[0], lambda x: any(
+            r["uri"] == "/t/a" and r["last"] for r in x["res_streams"]))
         rs = sorted((r["uri"], r["len"], r["last"])
                     for r in res_streams(s.agents[0])
                     if r["uri"][:3] in ("/r/", "/t/"))
@@ -194,9 +196,13 @@ def test_request_pick_counts_streams_only(stack):
     stall = {"default": {"action": "allow"}, "rules": [
         {"match": {"uri_contains": "/stall"},
          "behavior": {"stall": True}}]}
+    # a log of its own with the URI: the shared format has none
     s = stack(agents_rules=[stall, ALLOW], timeout="200ms", fail="open",
+              main_extra="log_format pickuri '$uri $status "
+                         "err=$xngin_error';",
               loc_extra="xngin_body_inspect on; xngin_body_max 4m; "
-                        "client_max_body_size 8m;").start()
+                        "client_max_body_size 8m; "
+                        "access_log logs/uri.log pickuri;").start()
     s.request("/stall")                 # agent 0 stops reading
     # times out on agent 0 too, its body still queued there
     s.request("/big", method="POST", data=b"x" * (3 << 20))
@@ -205,5 +211,9 @@ def test_request_pick_counts_streams_only(stack):
     s.request("/x")
     time.sleep(0.6)
     assert s.agents[1].stats()["notifies"] == a1 == 0
-    log = s.access_log().strip().splitlines()
-    assert "err=timeout" in log[-1], log[-3:]
+    # /x's own line: it timed out on agent 0 as well
+    def x_lines(log):
+        return [ln for ln in log.splitlines() if ln.startswith("/x ")]
+    log = s.wait_log(x_lines, name="uri.log")
+    assert len(x_lines(log)) == 1, log
+    assert " err=timeout" in x_lines(log)[0], log

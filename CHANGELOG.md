@@ -343,6 +343,13 @@
 - Verdict-cache expiry sweeps the whole LRU queue every 64th call —
   expired entries parked behind a live tail are reaped periodically
   instead of only under eviction pressure
+- Test suite and CI: the stub agent replaces its stats file atomically
+  every 50 ms with a write counter (`seq`), and tests wait on it
+  (`Agent.fresh_stats`, `wait_stats`, `Stack.wait_log`,
+  `stacklib.poll`) instead of sleeping. CI runs the integration suites
+  with pytest-xdist (`-n 4`, then the `serial`-marked tests alone) and
+  caches the example agents' Rust build; `XNGIN_PORT_RANGE` gives a
+  parallel run its own ports (CONTRIBUTING.md)
 
 ### Fixed
 - `xngin_response on` passed a response uninspected as a streamed one

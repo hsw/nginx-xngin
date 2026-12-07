@@ -133,7 +133,7 @@ def test_reason_crlf_cache_replay_not_injected(stack):
         head, where = _injected(_raw_get(s.listen_port))
         assert head.startswith(b"HTTP/1.1 200"), (n, head)
         assert not where, f"{n}: X-Injected header in: {', '.join(where)}"
-    assert "cache=hit" in s.access_log()
+    assert "cache=hit" in s.wait_log("cache=hit")
 
 
 def test_reason_clean_still_surfaces(stack):
