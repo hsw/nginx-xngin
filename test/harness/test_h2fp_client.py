@@ -135,3 +135,25 @@ def test_handshake_deadline_holds_against_a_chatty_server():
     assert out.startswith(_settings() + ping), out[:40]
     assert not h2._answered(out)
     assert 0.3 <= took < 1.0, took
+
+
+@pytest.mark.parametrize("value, prefix, flags, wire", [
+    (10, 5, 0, b"\x0a"),                     # RFC 7541 C.1.1
+    (1337, 5, 0, b"\x1f\x9a\x0a"),           # RFC 7541 C.1.2
+    (42, 8, 0, b"\x2a"),                     # RFC 7541 C.1.3
+    (126, 7, 0, b"\x7e"),
+    (127, 7, 0, b"\x7f\x00"),                # the prefix filled exactly
+    (200, 7, 0x80, b"\xff\x49"),
+    (58, 6, 0x40, b"\x7a"),
+])
+def test_hpack_int(value, prefix, flags, wire):
+    assert h2.hpack_int(value, prefix, flags) == wire
+
+
+def test_literal_with_long_value():
+    """a value of 127 bytes or more takes a multi-byte length"""
+    v = "x" * 300
+    assert h2.lit_name_ref(58, v) == b"\x7a\x7f\xad\x01" + v.encode()
+    assert h2.lit_name("x-a", v) == (b"\x40\x03x-a\x7f\xad\x01"
+                                     + v.encode())
+    assert h2.lit_name_ref(4, "/") == b"\x44\x01/"     # short: unchanged
