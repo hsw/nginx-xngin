@@ -48,9 +48,20 @@ client ──► nginx worker ──► [access phase] ngx_http_xngin_module
   Bodies over `xngin_res_body_max` are passed through uninspected
   instead of truncated, unless `xngin_res_oversize fail` applies the
   `xngin_fail` policy. With `xngin_response async` the filters hold
-  nothing: the header filter sends an `ASYNC` NOTIFY and the body
-  filter copies the first `xngin_res_body_max` bytes as BODY frames
-  while every buffer passes on unchanged (SPEC §4.5.1).
+  nothing: the header filter sends an `ASYNC` NOTIFY and the first
+  `xngin_res_body_max` bytes go out as BODY frames while every buffer
+  passes on unchanged (SPEC §4.5.1). For a buffered body from a live
+  upstream (`u->pipe->input_ctx == r`: proxy, fastcgi, uwsgi, scgi)
+  `tap_open` wraps `u->input_filter_init`; that wrapper calls the
+  original and then wraps the final `u->pipe->input_filter`, so the
+  copy runs on the bytes nginx reads from the upstream, before any
+  cache or temp-file write, at upstream pace. Both wrappers find their
+  hook by walking `r->pool->cleanup`, never `r->ctx`, and `tap_unhook`
+  puts the originals back when the tap ends. The pipe wrapper ends the
+  tap `LAST` once the upstream body ends (`upstream_done`, or
+  `p->length` 0); the body filter only watches for `last_buf` (a body
+  delimited by the upstream's close). Other responses are copied in
+  the body filter.
 - **Verdict cache** (`ngx_http_xngin_cache.c`) — optional shm zone
   (`xngin_cache_zone`) rbtree + LRU queue keyed by an engine-side
   `xngin_cache_key` template; agents opt a verdict in with `cache-ttl`.
@@ -97,7 +108,10 @@ client ──► nginx worker ──► [access phase] ngx_http_xngin_module
 7. Failure paths: conn death → stream replay on another conn (once;
    response taps are not replayed);
    timeout → `xngin_fail open|close`; agent `ABORT` → same as conn death.
-   Request cleanup sends `ABORT` best-effort.
+   Request cleanup sends `ABORT` best-effort; a tap at the upstream
+   input whose upstream body has ended gets `LAST` there instead (a
+   client gone during a cacheable or stored fetch, a Range window, a
+   filter-finalized response).
 
 ## Scaling
 

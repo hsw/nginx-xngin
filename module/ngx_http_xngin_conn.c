@@ -1188,9 +1188,12 @@ ngx_http_xngin_conn_pkt_reserve(ngx_http_xngin_conn_t *c, size_t cap,
  * and the headroom, so it is under 2 x (bytes + XNAP_PKT_HEADROOM), or
  * the 512-byte class.  *pkt NULL: a new pkt; else the first `fill`
  * payload bytes move to the new one and the old pkt goes back to its
- * freelist.  Past the last class (a max-frame-size over 16 KiB) the pkt
- * is an exact allocation grown by realloc, at least doubled.  On
- * failure *pkt is unchanged and still the caller's
+ * freelist.  On failure *pkt is unchanged and still the caller's.
+ * The realloc fallback past the last class is unreachable while
+ * max_frame cannot grow past 16 KiB (the default, which an agent can
+ * only lower): a frame's payload then always fits the 16 KiB class.
+ * It stays for a larger frame size: an exact allocation grown by
+ * realloc, at least doubled
  */
 ngx_int_t
 ngx_http_xngin_conn_pkt_stage(ngx_http_xngin_conn_t *c, ngx_xnap_pkt_t **pkt,
@@ -1224,6 +1227,8 @@ ngx_http_xngin_conn_pkt_stage(ngx_http_xngin_conn_t *c, ngx_xnap_pkt_t **pkt,
         *pkt = np;
         return NGX_OK;
     }
+
+    /* past the last class: unreachable today (see above) */
 
     if (old) {
         cap = ngx_max(cap, 2 * old->cap);

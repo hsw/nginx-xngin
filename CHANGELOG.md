@@ -64,14 +64,16 @@
   a `206` nginx cuts from a body the tap copies at the upstream input
   (a cache miss, `proxy_force_ranges on`). Agents MUST ignore unknown
   flag bits, so older agents read such a tap as a plain body. SDKs:
-  `FL_NOTIFY_FULL_BODY` and `NotifyView::full_body()` (Rust),
-  `FlagNotifyFullBody` (Go)
+  `FL_NOTIFY_FULL_BODY`, `NotifyView::full_body()` and
+  `Request::full_body` (Rust), `FlagNotifyFullBody` and
+  `Request.FullBody` (Go); the leak_watch event gains `full_body`
 - Builds and runs on Angie 1.12.x and, best-effort, freenginx
   1.30.x/1.31.x (CI: Angie 1.12.6, freenginx 1.30.3). Notes on where
   they differ: config reference, *nginx forks*
 - `xngin_tap_timeout <time>` (server, location; 1ms–10m, default 10s):
   how long an async response tap may stay open before it ends
-  `LAST|TRUNCATED` (was a fixed 10 s)
+  `LAST|TRUNCATED` (was a fixed 10 s); `LAST` when it copies at the
+  upstream input and the upstream body has ended
 - `control_rate n|off` (`xngin_agent_group`, default `off`): the most
   CONTROL frames a conn applies per second; the rest are dropped and
   counted in `control_dropped`. Each ban is applied under the ban
@@ -129,7 +131,8 @@
   `scgi_pass`) is copied as nginx reads it from the upstream, before
   it is written to the cache or a temp file, so cache misses and
   bodies that spill for a slow client are tapped in full, at the
-  upstream's pace; other bodies are copied as they go to the client.
+  upstream's pace, and end `LAST` when the upstream body ends, not at
+  the client's pace; other bodies are copied as they go to the client.
   The module never reads a file: a body nginx sends from a file with
   `sendfile` (a cache hit, a static file) ends `LAST|TRUNCATED` where
   its file-backed bytes start. Works without
@@ -613,7 +616,8 @@
   fits the bytes it has staged (under twice those), taken from the
   agent conn's buffer cache; for a buffered body with a declared
   length it holds the rest of the current frame, which saves the
-  copies of growing it
+  copies of growing it. The agent conn's buffer cache can hold up to
+  112 KiB more for it (320 KiB per conn)
 - ENGINE_HELLO advertised `max-streams` 256 whatever `max_streams` was;
   it now sends the conn's configured value. After a reconnect a conn
   kept the previous agent's lower `max-streams`; it now negotiates

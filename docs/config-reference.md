@@ -52,7 +52,7 @@ xngin_ban_zone bans:1m;         # shm zone for CONTROL-pushed bans;
 | `xngin_cache_key $expr` | — | engine-side cache key template (complex value, e.g. `$binary_remote_addr`) |
 | `xngin_response off\|on\|async` | off | send the response to the agent as a second `http-response` stream (status + headers + body). `on` (hold): hold the response until the agent's verdict, which may rewrite or deny it; needs `xngin_enable on` and `xngin_group`. `async` (tap): copy the first `xngin_res_body_max` body bytes to the agent while the response goes to the client unchanged; no verdict is awaited (see *Async response tap*). BODY frames carry the body undecoded, before nginx's own later output filters (`gzip`, `gunzip`, `sub_filter`, SSI, …) — agents decode `Content-Encoding` themselves and own the undecodable/over-decoded-size policy (SPEC §4.5). Requires the agent to negotiate `CAP_RESP` (a tap also `CAP_ASYNC`, and `CAP_BODY` for a body) — otherwise the response passes through (taps count `tap_dropped`). Main-request responses only: subrequest output (SSI includes, addition-module bodies, `mirror` subrequests) is not inspected — the agent sees the pre-SSI template. `nginx -t` warns in a location where it has no effect (no group; `on` without `xngin_enable on` or without `xngin_group`) |
 | `xngin_response_types mime …` | `*` | Content-Types sent to the agent in both modes (http, server, location). `*` (default) = every response, also one without Content-Type; a list never matches a response without Content-Type. A response of another type is neither held nor tapped |
-| `xngin_tap_timeout <time>` | 10s | `xngin_response async`: a tap still open this long after its NOTIFY ends `LAST\|TRUNCATED` with the bytes already sent, freeing its stream; the client response is not affected. 1ms–10m (server, location) |
+| `xngin_tap_timeout <time>` | 10s | `xngin_response async`: a tap still open this long after its NOTIFY ends `LAST\|TRUNCATED` with the bytes already sent (`LAST` when it copies at the upstream input and the upstream body has ended), freeing its stream; the client response is not affected. 1ms–10m (server, location) |
 | `xngin_res_body_max 64k` | 64k | response body capture cap for `http-response`, applied to WIRE bytes (before any `Content-Encoding` decode — the decoded-size bound is the agent's job). Hold: larger bodies follow `xngin_res_oversize` (never truncated). Async: the bytes copied per response; a longer body ends the copy with `LAST\|TRUNCATED` |
 | `xngin_res_oversize pass\|fail` | pass | hold mode: policy for responses over `xngin_res_body_max` — declared Content-Length and undeclared-length bodies growing past the cap mid-download. `pass`: release uninspected. `fail`: run the `xngin_fail` policy (503 under `fail close`, pass-through under `fail open`) |
 | `xngin_res_range strip\|pass\|fail` | strip | hold mode: the client's `Range`. `strip`: not forwarded upstream where a response can be held, so a held body is the whole body (unless the upstream answers `206` unasked). `pass`: forwarded; the upstream's `206` to it passes uninspected under every `xngin_fail` mode and agent state, so any client can skip response inspection (`Range: bytes=0-` gets the whole body as one `206`). `fail`: forwarded; the upstream's `206` to it runs the `xngin_fail` policy where it would be held or passes only for its declared length, with `$xngin_error` = `range` (`down` or `oversize` when dead agents or `xngin_res_oversize fail` decide first; 503 under `fail close`; under `fail open` it passes, as under `pass`). A held `200` ignores `Range` in all three; with `proxy_cache` nginx leaves `Range` out of a cacheable request unless `proxy_set_header Range` puts it back, and forwards one at or past `proxy_cache_max_range_offset`, which makes the request uncacheable (see *Hold side effects*). (server, location) |
@@ -218,10 +218,12 @@ reports the tap), and no client byte waits for the agent.
 - The stream ends `LAST`, or `LAST|TRUNCATED` when the agent has only a
   prefix: the body is longer than `xngin_res_body_max`, the tap was open
   `xngin_tap_timeout` (default 10s; `xngin_timeout` does not apply),
-  file-backed bytes
-  follow, or the conn's send queue reached its `send_queue` mark (half
-  of it on a group that also serves request inspection or hold).
-  `ABORT` when the request ends first. A verdict only stops the copy;
+  file-backed bytes follow, a copy at the upstream input ended with
+  fewer bytes than the upstream declared, or the conn's send queue
+  reached its `send_queue` mark (half of it on a group that also serves
+  request inspection or hold). `ABORT` when the request ends first (a
+  copy at the upstream input ends `LAST` instead once the upstream
+  body has ended, see below). A verdict only stops the copy;
   `xngin_fail`, `xngin_res_oversize` and `xngin_res_range` do not
   apply.
 - Where the copy runs. A buffered response from a live upstream
@@ -232,10 +234,17 @@ reports the tap), and no client byte waits for the agent.
   `proxy_store` fetch and a body that spills to `proxy_temp_path` for
   a slow client are tapped in full, up to the cap. That copy runs at
   the upstream's pace, whatever the client does (unless
-  `proxy_max_temp_file_size 0`, see the limits below), and can end
-  before the client has the body. A slow upstream, not a slow client,
-  keeps it open until `xngin_tap_timeout`; when the upstream has sent
-  the whole body by then, the stream still ends `LAST`. When the
+  `proxy_max_temp_file_size 0`, see the limits below), and ends `LAST`
+  as soon as the upstream body ends (its `Content-Length` reached, the
+  last chunk, FastCGI's end of request), before the client has the
+  body, also where nginx reads the temp file back into memory for a
+  slow client (TLS without kTLS, `sendfile off`). A slow upstream keeps
+  it open, up to `xngin_tap_timeout`. A body that ends with the
+  upstream closing the connection ends when nginx passes its end on to
+  the client, which there is at the client's pace; `xngin_tap_timeout`
+  then ends it `LAST` when the upstream has sent it all. A copy that
+  ends with fewer bytes than the upstream declared (`proxy_method HEAD`
+  for a client's `GET`) ends `LAST|TRUNCATED`, reason `file`. When the
   client leaves and nginx goes on with the fetch (a cacheable or
   stored response), the copy goes on too and ends `LAST` with the
   whole fetched body, so the agent can see more than the client got;
@@ -254,8 +263,9 @@ reports the tap), and no client byte waits for the agent.
   §3.3) and the full upstream length in `content-length` and
   `body-len`, and the BODY frames carry the upstream body up to the
   cap, not the client's window. A window past `xngin_res_body_max` is
-  therefore not in the copy. A multi-range request copied there is
-  tapped as one body from byte 0 as well. An upstream's own `206` (the
+  therefore not in the copy. nginx ranges these responses as a single
+  range only, so a multi-range request there gets the whole `200`,
+  tapped whole, without the flag. An upstream's own `206` (the
   `Range` forwarded, no cache) is tapped as that window, without the
   flag, and so is a `Range` nginx answers as the response goes to the
   client (`proxy_force_ranges on` with `proxy_buffering off`).
@@ -279,6 +289,10 @@ reports the tap), and no client byte waits for the agent.
     that frame is queued: when it is dropped for send-queue room the
     tap counts as `queue`, when it cannot be queued as `aborted`), and
     the agent's truncated flag, which marks every truncation reason.
+    Reason `file` also marks a copy at the upstream input that ends
+    without the bytes the upstream declared, and a `FULL_BODY` tap
+    whose upstream input could not be hooked (no memory): the source
+    side had no bytes for the tap.
 
   `sendfile off` covers them: nginx then reads file bodies into
   memory, at the client's pace, before the tap sees them. nginx keeps
@@ -464,7 +478,7 @@ counted request. With a master process reloads behave as above.
 | `tap_sent` | `xngin_tap_total{result="sent"}` | async response taps opened (NOTIFY queued); every truncated tap is one of them |
 | `tap_dropped` | `xngin_tap_total{result="dropped"}` | taps skipped, never opened (see *Async response tap*) |
 | `tap_trunc_cap` | `xngin_tap_truncated_total{reason="cap"}` | taps ended `LAST\|TRUNCATED` at `xngin_res_body_max`: expected |
-| `tap_trunc_file` | `xngin_tap_truncated_total{reason="file"}` | ... at file-backed bytes (`sendfile`): a config matter |
+| `tap_trunc_file` | `xngin_tap_truncated_total{reason="file"}` | ... at file-backed bytes (`sendfile`): a config matter; also a copy at the upstream input that ended with fewer bytes than the upstream declared, or a `FULL_BODY` tap whose upstream input could not be hooked (no memory) |
 | `tap_trunc_queue` | `xngin_tap_truncated_total{reason="queue"}` | ... where the next frame would pass the tap share of the send queue: the agent reads too slowly, body bytes it should have had are lost |
 | `tap_trunc_timeout` | `xngin_tap_truncated_total{reason="timeout"}` | ... still open at `xngin_tap_timeout` |
 | `tap_trunc` | — | the sum of the four |

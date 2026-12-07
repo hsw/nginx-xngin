@@ -82,8 +82,13 @@ python3 -m pytest test/cases -q -m serial
   touching those sites.
 - **feature configs**: the module must compile with
   `--without-http_ssl_module` (all OpenSSL surfaces are `#if (NGX_SSL)`
-  guarded) and with `--with-stream_ssl_module` alone (`NGX_SSL` but no
-  `NGX_HTTP_SSL` — tls.c falls to stubs).
+  guarded), with `--with-stream_ssl_module` alone (`NGX_SSL` but no
+  `NGX_HTTP_SSL` — tls.c falls to stubs) and with
+  `--without-http-cache` (cache code stays under `#if (NGX_HTTP_CACHE)`;
+  tests that need `*_cache` skip there via `stacklib.HAVE_CACHE`).
+- **optional filter modules**: the image_filter and gunzip tap tests
+  skip unless nginx is built `--with-http_image_filter_module` (libgd)
+  and `--with-http_gunzip_module`; only the CI ASan job builds them.
 - **static build**: `--add-module` must land the HTTP_FILTER module in
   the right chain slot; run the suite once with `XNGIN_MODULE_SO=""`
   against a static binary.

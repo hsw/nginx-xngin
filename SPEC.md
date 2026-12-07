@@ -547,7 +547,10 @@ not the client's window.
 The stream ends with:
 
 - `LAST`: the whole body was copied. At the upstream input that is
-  when the upstream body ended, also after the client left while nginx
+  when the upstream body ended (its declared length reached, the last
+  chunk, the end of a FastCGI request; for a body delimited by the
+  upstream's close, when nginx passes that end on), whatever the
+  client still has to read, also after the client left while nginx
   finished a cacheable or stored fetch: the agent can then have more
   than the client got.
 - the NOTIFY alone (no `HAS_BODY`): the response declared an empty body.
@@ -561,9 +564,11 @@ The stream ends with:
   reached file-backed bytes (a cache hit or a static file nginx sends
   with sendfile), or the next frame would take the conn's send queue to
   its `send_queue` mark (half of it when the group also serves request
-  inspection or hold). A `FULL_BODY` tap whose upstream input could not
-  be hooked also ends this way, with no BODY bytes: the client's window
-  is never sent under the flag.
+  inspection or hold). A copy at the upstream input whose upstream
+  body ended with fewer bytes than the upstream declared ends this way
+  too, and so does a `FULL_BODY` tap whose upstream input could not be
+  hooked (no memory), with no BODY bytes: the client's window is never
+  sent under the flag.
 - `ABORT`: the request ended before the copy did (client gone while
   nginx stopped the fetch, upstream error), or the engine failed to
   queue a frame.

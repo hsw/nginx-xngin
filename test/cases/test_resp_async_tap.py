@@ -1822,21 +1822,27 @@ def test_tap_never_reads_file_backed_body(stack, tmp_path):
     assert "signal" not in s.error_log()
 
 
-def test_tap_slow_clients_never_starve_requests(stack):
-    """slow taps (clients that don't read, a slow upstream) hold their
-    stream slots: they may take at most half a conn's max-streams, so request
-    inspection keeps working, and a deadline ends them with what the
-    agent already has (LAST|TRUNCATED).  The send queue is large enough
-    that its half mark does not cut them first.  A buffered upstream
-    body is tapped as it arrives from the upstream, whatever the client
-    does, so the upstream paces these taps here: it sends the ~8 MiB in
-    ~13 s, and at the deadline each tap holds less than its 7 MiB cap"""
+@pytest.mark.parametrize("pace", ["upstream", "client"])
+def test_tap_slow_taps_never_starve_requests(stack, pace):
+    """slow taps hold their stream slots: they may take at most half a
+    conn's max-streams, so request inspection keeps working, and a
+    deadline ends them with what the agent already has
+    (LAST|TRUNCATED).  The send queue is large enough that its half
+    mark does not cut them first.  upstream: a buffered body is tapped
+    as it arrives from the upstream, whatever the client does, so a
+    slow upstream paces these taps (~8 MiB in ~13 s).  client:
+    proxy_buffering off, the body filter's source, so clients that do
+    not read pace them.  At the deadline each tap holds less than its
+    7 MiB cap"""
     src = _big_html() * 40          # ~8 MiB: beyond loopback buffering
-    be, s = _tap(stack, {"/t/slow": {"headers": {"Content-Type":
-                                                 "text/html"},
-                                     "body": src, "chunk": 65536,
-                                     "pace": 0.1}},
-                 extra="xngin_res_body_max 7m;",
+    rt = {"headers": {"Content-Type": "text/html"}, "body": src,
+          "chunk": 65536}
+    extra = "xngin_res_body_max 7m;"
+    if pace == "upstream":
+        rt["pace"] = 0.1
+    else:
+        extra += " proxy_buffering off;"
+    be, s = _tap(stack, {"/t/slow": rt}, extra=extra,
                  group_extra="max_streams 4; send_queue 64m;")
     cs = []
     try:
@@ -1860,7 +1866,13 @@ def test_tap_slow_clients_never_starve_requests(stack):
         assert g["tap_trunc"] == 2, g
         assert g["agents"][0]["conns"][0]["streams"] == 0, g
         for c in cs:
-            assert _drain(c) == src
+            got = _drain(c)
+            if pace == "upstream":
+                assert got == src
+            else:
+                # unbuffered: the backend gives up on the stalled send
+                # after its 10 s socket timeout
+                assert got and src.startswith(got), len(got)
         assert "signal" not in s.error_log()
     finally:
         for c in cs:
