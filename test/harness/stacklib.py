@@ -178,8 +178,51 @@ _ports_given = set()
 # until the first one's nginx binds it. So each worker hands out ports
 # from its own slice of XNGIN_PORT_RANGE (default: 10000 up to the
 # kernel's lowest ephemeral port): no worker picks another's ports, and
-# no bind(0) or connect() of anyone gets one either. Two parallel
-# sessions on one host give each a disjoint XNGIN_PORT_RANGE.
+# no bind(0) or connect() of anyone gets one either.
+#
+# Two sessions on one host still share the default range (the same
+# worker count gives both the same slices) and serial runs take bind(0)
+# ports. So free_port() holds every port it hands out: a TCP socket of
+# its own stays bound to it, until release_ports() at the end of the
+# test. A probe of another session (no SO_REUSEADDR) sees it busy, the
+# kernel's bind(0) and connect() never pick it, and a port a test
+# keeps closed on purpose stays closed (a connect is refused). The
+# hold binds without SO_REUSEADDR, so taking a port is one atomic
+# step, and turns SO_REUSEADDR on afterwards: a socket that sets it
+# too and is not listening lets another such socket bind and listen
+# on its port (Linux), which nginx, the harness backend and the stub
+# agents all do. Linux only; elsewhere the probe is released at once.
+HOLD_PORTS = sys.platform.startswith("linux")
+_held = {}               # port: the bound socket that holds it
+
+
+def hold_port(port):
+    """take port for this test when no TCP socket of anyone is bound
+    to it (TIME_WAIT conns included) and it is free on UDP: keep a TCP
+    socket bound to it until release_ports(). False when busy. Without
+    HOLD_PORTS it only probes (port_is_free)"""
+    if not HOLD_PORTS:
+        return port_is_free(port)
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind(("", port))
+    except OSError:
+        s.close()
+        return False
+    if not _udp_free(port):
+        s.close()
+        return False
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    _held[port] = s
+    return True
+
+
+def release_ports():
+    """close every hold free_port() took: the end of a test, once its
+    stacks stopped (their own sockets keep the ports theirs while they
+    run)"""
+    while _held:
+        _held.popitem()[1].close()
 PORT_BASE = 10000
 MIN_SLICE = 200          # fewer ports per worker: XNGIN_PORT_RANGE fails,
                          # the default range falls back to bind(0)
@@ -225,9 +268,21 @@ def port_is_free(port):
     return True
 
 
+def _udp_free(port):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.bind(("", port))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
 class PortSlice:
     """ports [start, end) handed out in order, each at most once; busy
-    ones are passed over"""
+    ones are passed over. is_free(port) takes a port that is free
+    (default: hold_port)"""
 
     def __init__(self, start, end, is_free=None):
         self.start, self.end = start, end
@@ -238,7 +293,7 @@ class PortSlice:
         return f"PortSlice[{self.start}, {self.end})"
 
     def take(self):
-        is_free = self.is_free or port_is_free
+        is_free = self.is_free or hold_port
         while self.next < self.end:
             p = self.next
             self.next += 1
@@ -298,7 +353,9 @@ def worker_slice(env=None, read=None, is_free=None):
 
 def free_port():
     """a port no other part of the run uses yet, for another process
-    to bind or for a test to leave closed"""
+    to bind or for a test to leave closed. Held until the test ends
+    (see HOLD_PORTS): a socket a test binds to it must set
+    SO_REUSEADDR first"""
     global _worker_ports
     if "PYTEST_XDIST_WORKER" in os.environ:
         if _worker_ports is None:
@@ -312,6 +369,10 @@ def free_port():
         if p not in _ports_given:
             _ports_given.add(p)
             return p
+        # handed out by an earlier test: let it go again
+        s = _held.pop(p, None)
+        if s is not None:
+            s.close()
     raise RuntimeError(f"free_port: bind(0) returned only ports this "
                        f"process handed out before, {BIND0_TRIES} times")
 
@@ -320,13 +381,21 @@ BIND0_TRIES = 1000
 
 
 def _bind0_port():
-    """a port the kernel picks for bind(0), released again"""
+    """a port the kernel picks for bind(0): held as hold_port() holds
+    one (released at once without HOLD_PORTS)"""
     s = socket.socket()
     try:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-    finally:
+        s.bind(("", 0))
+        p = s.getsockname()[1]
+    except BaseException:
         s.close()
+        raise
+    if HOLD_PORTS:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        _held[p] = s
+    else:
+        s.close()
+    return p
 
 
 # how often the harness re-checks a condition it waits for
@@ -933,9 +1002,10 @@ class Stack:
                 self._track_group()
                 return
             except RuntimeError:
-                # free_port() race: the probe socket is closed before
-                # nginx binds, so another process can grab the port —
-                # retry on a fresh one when bind() was the failure
+                # a server outside the harness (or one with
+                # SO_REUSEADDR, which the hold lets in) took the port
+                # before nginx: retry on a fresh one when bind() was
+                # the failure
                 try:
                     bind_failed = "could not bind" in self.error_log()
                 except OSError:
@@ -1138,9 +1208,27 @@ class Stack:
                 raise RuntimeError(
                     f"agent conns not ready after {timeout}s ({last}); "
                     "pass agent_ready=False for agents that never finish "
-                    "HELLO on purpose; see "
-                    + os.path.join(self.root, "logs", "error.log"))
+                    "HELLO on purpose; " + self._nginx_state())
             time.sleep(0.02)
+
+    def _nginx_state(self, tail=4000):
+        """for a failed wait: whether the master still runs, and the
+        end of error.log (a CI job log has no other copy of it)"""
+        try:
+            master = self.master_pid()
+            state = f"master {master} " + (
+                "running" if _alive(master) else "gone")
+        except (OSError, ValueError) as e:
+            state = f"no master pid ({e!r})"
+        path = os.path.join(self.root, "logs", "error.log")
+        try:
+            with open(path, errors="replace") as f:
+                log = f.read()
+        except OSError as e:
+            log = f"(unreadable: {e!r})"
+        if len(log) > tail:
+            log = "...\n" + log[-tail:]
+        return f"{state}; {path}:\n{log}"
 
     def _ready_status(self, tcp=False):
         if tcp:

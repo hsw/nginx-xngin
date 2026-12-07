@@ -20,6 +20,9 @@ def test_free_port_never_repeats():
         p = stacklib.free_port()
         assert p not in seen, p
         seen.add(p)
+        # no 3000 held sockets: a released port is one bind(0) may
+        # return again, which free_port() must pass over
+        stacklib.release_ports()
 
 
 @pytest.mark.parametrize("answer", ["at once", "stalled"])
