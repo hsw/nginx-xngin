@@ -1112,9 +1112,9 @@ def test_unsatisfiable_range_oversize_fail_open_error_page(
     wire, resps, tail = _exchange(s, "range_last", UNSAT)
     _assert_next(wire, resps, tail, 416)
     assert resps[0][2] == b"CUSTOM416", wire[:300]
-    # error_page's internal redirect clears the 416's module ctx: the
-    # logged err= is the error page location's
-    assert _errs(s, 2) == ["-", "-"]
+    # the error page location's own step sets no error: the logged err=
+    # is the 416's, kept across the error_page hop
+    assert _errs(s, 2) == ["-", "oversize"]
     _no_alerts(s)
 
 
