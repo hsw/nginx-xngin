@@ -69,8 +69,9 @@ def test_expired_entries_reclaimed_before_live_tail(stack):
     assert get("N") == 453               # store into a full zone
     assert get("L") == 451
     assert get("N") == 453
-    time.sleep(0.3)
-    lines = s.access_log().splitlines()
+    log = s.wait_log(lambda t: len(re.findall(r"^451 ", t, re.M)) >= 2
+                     and len(re.findall(r"^453 ", t, re.M)) >= 2)
+    lines = log.splitlines()
     last = {st: l for l in lines
             for st in re.findall(r"^(\d{3}) ", l)}
     assert "cache=hit" in last["451"], "live entry L was evicted"
