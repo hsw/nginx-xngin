@@ -23,6 +23,12 @@ on:
         type: boolean
         default: false
 
+# a superseded run on the same ref (e.g. a PR branch re-pushed) has
+# nothing to tell us — cancel it instead of running it out
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 

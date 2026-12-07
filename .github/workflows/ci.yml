@@ -1,6 +1,12 @@
 name: CI
 on: [push, pull_request, merge_group]
 
+# a superseded run on the same ref (e.g. a PR branch re-pushed) has
+# nothing to tell us — cancel it instead of running it out
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   unit:
     runs-on: ubuntu-latest
