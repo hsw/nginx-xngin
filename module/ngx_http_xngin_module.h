@@ -97,6 +97,10 @@ typedef ngx_http_core_loc_conf_t  ngx_http_xngin_loc_t;
 #define XNAP_VT_KVL     0x0B
 #define XNAP_VT_STRLIST 0x0C
 
+/* tags above the last known type are reserved for later ones, framed
+   as STR/BIN (SPEC §2.2): a decoder steps over the value */
+#define XNAP_VT_RESERVED(t)  ((t) > XNAP_VT_STRLIST)
+
 /* generic stream flags */
 #define XNAP_FL_FIN    0x01
 #define XNAP_FL_ABORT  0x02
@@ -260,7 +264,9 @@ ngx_int_t  ngx_xnap_rbuf_val(ngx_xnap_rbuf_t *rb, ngx_xnap_val_t *v);
 ngx_int_t  ngx_xnap_rbuf_kv(ngx_xnap_rbuf_t *rb, ngx_str_t *name,
             ngx_xnap_val_t *v);
 ngx_int_t  ngx_xnap_rbuf_strlist_next(ngx_xnap_rbuf_t *rb, ngx_str_t *s);
-ngx_int_t  ngx_xnap_kvl_depth_check(u_char *payload, size_t len);
+ngx_int_t  ngx_xnap_kv_check(u_char *payload, size_t len);
+ngx_uint_t ngx_xnap_kv_reserved(ngx_log_t *log, ngx_str_t *name,
+            ngx_xnap_val_t *v);
 
 size_t     ngx_xnap_varint_len(uint64_t v);
 
@@ -944,7 +950,7 @@ ngx_uint_t  ngx_http_xngin_range_forwarded(ngx_http_request_t *r,
 extern u_char  ngx_http_xngin_range_agent[];
 ngx_int_t   ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c,
                 ngx_http_xngin_ctx_t *ctx, uint64_t sid,
-                u_char *payload, size_t len);
+                u_char *payload, size_t len, ngx_uint_t malformed);
 ngx_msec_t  ngx_http_xngin_step_timeout(ngx_http_xngin_loc_conf_t *lcf,
                 ngx_http_xngin_ctx_t *ctx);
 ngx_uint_t  ngx_http_xngin_step_fail(ngx_http_xngin_loc_conf_t *lcf,
@@ -992,7 +998,7 @@ ngx_int_t   ngx_http_xngin_body_filter(ngx_http_request_t *r,
                 ngx_chain_t *in);
 ngx_int_t   ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
                 ngx_http_xngin_ctx_t *ctx, uint64_t sid,
-                u_char *payload, size_t len);
+                u_char *payload, size_t len, ngx_uint_t malformed);
 void        ngx_http_xngin_resp_conn_failed(ngx_http_xngin_ctx_t *ctx);
 ngx_int_t   ngx_http_xngin_resp_release(ngx_http_xngin_ctx_t *ctx,
                 ngx_chain_t *body);
@@ -1047,7 +1053,7 @@ ngx_int_t   ngx_http_xngin_ban_add(ngx_http_xngin_main_conf_t *mmcf,
 ngx_int_t   ngx_http_xngin_ban_check(ngx_http_xngin_main_conf_t *mmcf,
                 ngx_uint_t kind, ngx_str_t *key, ngx_array_t *groups);
 ngx_int_t   ngx_http_xngin_control(ngx_http_xngin_conn_t *c,
-                u_char *payload, size_t len);
+                u_char *payload, size_t len, ngx_uint_t malformed);
 
 /* ---------- streamed replacement ---------- */
 

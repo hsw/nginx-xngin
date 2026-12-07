@@ -1737,13 +1737,20 @@ ngx_http_xngin_conn_frame(ngx_http_xngin_conn_t *c, u_char type,
     uint64_t               ms = 0;
     uint64_t               mf = XNAP_DEFAULT_MAX_FRAME;
     uint32_t               caps = 0;
+    ngx_int_t              kv = NGX_OK;
 
     /* the KV frames the engine decodes: a KVL past the nesting cap
-       makes the frame malformed (SPEC §3.2), like a bad header */
-    if ((type == XNAP_FRAME_AGENT_HELLO || type == XNAP_FRAME_VERDICT
-         || type == XNAP_FRAME_CONTROL)
-        && ngx_xnap_kvl_depth_check(payload, len) != NGX_OK)
+       makes the frame malformed (SPEC §3.2), like a bad header.  A
+       VERDICT or CONTROL with an entry that does not decode is dropped
+       instead, a VERDICT failing its request (the frame boundary still
+       holds, the conn stays); an AGENT_HELLO fails the handshake */
+    if (type == XNAP_FRAME_AGENT_HELLO || type == XNAP_FRAME_VERDICT
+        || type == XNAP_FRAME_CONTROL)
     {
+        kv = ngx_xnap_kv_check(payload, len);
+    }
+
+    if (kv == NGX_ERROR) {
         ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
                       "xngin: KVL nested deeper than %d levels in "
                       "frame type %d from %V",
@@ -1768,6 +1775,10 @@ ngx_http_xngin_conn_frame(ngx_http_xngin_conn_t *c, u_char type,
         rb.err = 0;
 
         while (ngx_xnap_rbuf_kv(&rb, &name, &v) == NGX_OK) {
+            if (ngx_xnap_kv_reserved(ngx_cycle->log, &name, &v)) {
+                continue;
+            }
+
             if (name.len == 7 && ngx_memcmp(name.data, "version", 7) == 0) {
                 ver = v.u;
             } else if (name.len == 11
@@ -1783,6 +1794,13 @@ ngx_http_xngin_conn_frame(ngx_http_xngin_conn_t *c, u_char type,
             {
                 caps = (uint32_t) v.u;
             }
+        }
+
+        if (kv == NGX_DECLINED) {
+            ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
+                          "xngin: AGENT_HELLO from %V does not decode",
+                          &c->agent->url_text);
+            return NGX_ERROR;
         }
 
         if (rb.err || ver != XNAP_VERSION) {
@@ -1829,9 +1847,11 @@ ngx_http_xngin_conn_frame(ngx_http_xngin_conn_t *c, u_char type,
         }
         ctx->rx_us = c->rx_us;  /* recv time of the delivering read event */
         if (ctx->is_resp) {
-            return ngx_http_xngin_resp_verdict(c, ctx, sid, payload, len);
+            return ngx_http_xngin_resp_verdict(c, ctx, sid, payload, len,
+                                               kv == NGX_DECLINED);
         }
-        return ngx_http_xngin_verdict(c, ctx, sid, payload, len);
+        return ngx_http_xngin_verdict(c, ctx, sid, payload, len,
+                                      kv == NGX_DECLINED);
 
     case XNAP_FRAME_PING:
         /* one PONG queued at a time, and none over the send-queue
@@ -1856,7 +1876,7 @@ ngx_http_xngin_conn_frame(ngx_http_xngin_conn_t *c, u_char type,
                           "AGENT_HELLO", &c->agent->url_text);
             return NGX_OK;
         }
-        return ngx_http_xngin_control(c, payload, len);
+        return ngx_http_xngin_control(c, payload, len, kv == NGX_DECLINED);
 
     case XNAP_FRAME_BODY:
         /* agent-pushed replacement body on a body-stream stream */

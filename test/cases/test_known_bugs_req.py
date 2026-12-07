@@ -96,15 +96,11 @@ def _require_later_fields(s):
                     f"{st} x-injected={inj} x-var={var} {line}")
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "verdict-unknown-type: expected an entry of an unknown value type "
-    "skipped and the later fields applied; actual every later field "
-    "dropped"))
 def test_unknown_value_type_skipped(stack):
     """A well-formed verdict entry of a value type the engine does not
     know is skipped: the hdr-set, vars and score after it still apply.
-    The test assumes a future type is framed like STR (a varint length,
-    then the bytes); the spec does not fix that framing yet."""
+    A reserved tag's value is framed like STR (a varint length, then
+    the bytes), as SPEC.md says; this one is empty."""
     tag = 0x0d
     if tag in {v for k, v in vars(xnap).items() if k.startswith("VT_")}:
         pytest.fail(f"setup: type {tag:#x} is assigned")
@@ -117,10 +113,6 @@ def test_unknown_value_type_skipped(stack):
     assert "score=42" in line, line
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "verdict-decode-partial: expected a malformed verdict entry to fail "
-    "the verdict as a protocol error (fail policy, err=proto, logged); "
-    "actual the fields before it apply, the rest are dropped silently"))
 @pytest.mark.parametrize("bad", [
     ["x", xnap.VT_UINT32, "80" * 10 + "00"],     # 11-byte varint
     ["x", xnap.VT_STR, "c801" + "61"],           # length past the end
