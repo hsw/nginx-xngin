@@ -4,9 +4,14 @@
 `res-hdr-unset` STRLISTs.  A STR or BIN carrying the bytes of a valid
 KVL must not be parsed as one: an agent bug would otherwise apply
 headers and vars it never meant to send.
+
+An entry of a value type the engine does not know is skipped; an entry
+that does not decode fails the whole verdict.
 """
 
 import json
+
+import pytest
 
 import stacklib
 import xnap
@@ -118,3 +123,220 @@ def test_typed_fields_still_apply_in_response_verdict(stack):
     names = {k.lower() for k in hdrs}
     assert "x-injected" in names and "x-var" in names
     assert "x-backend-tag" not in names
+
+
+# ---- verdict entries that do not decode, value types the engine does
+# not know.  A reserved type tag (0x0D-0xFF) is framed like STR and BIN
+# (SPEC §2.2): the engine skips that entry and applies the rest.  An
+# entry that does not decode fails the whole verdict as a protocol
+# error: nothing of it applies and the step's fail policy answers.
+
+def _entry(name, tag, value):
+    """one KV entry with its value bytes as given"""
+    return xnap.enc_varint(len(name)) + name.encode() + bytes([tag]) + value
+
+
+def _lp(data):
+    """length-prefixed data, as STR/BIN/KVL and the reserved types"""
+    return xnap.enc_varint(len(data)) + data
+
+
+# build_verdict puts these before raw_kv ...
+BEFORE = {"hdr_set": {"x-before": "1"}, "vars": {"xbefore": "1"},
+          "res_hdr_set": {"x-res-before": "1"}}
+
+
+HDR_AFTER = xnap.enc_kv("x-after", "1")
+# ... and these after it, with score after raw_kv
+AFTER = [["hdr-set", *_as(xnap.VT_KVL, HDR_AFTER)],
+         ["vars", *_as(xnap.VT_KVL, xnap.enc_kv("xafter", "1"))]]
+
+V_LOG_FORMAT = ("log_format vlog '$uri $status score=$xngin_score "
+                "err=$xngin_error';")
+V_LOC = ("add_header x-var-before $xngin_xbefore always; "
+         "add_header x-var-after $xngin_xafter always; "
+         "access_log logs/v.log vlog;")
+
+
+def _verdict(mid=None, last=None, after=AFTER):
+    """allow with BEFORE, then *mid* (a raw_kv entry), AFTER and score,
+    then *last* (raw entry bytes) as the frame's last entry"""
+    v = dict(BEFORE, action="allow", score=42,
+             raw_kv=([mid] if mid else []) + after)
+    if last is not None:
+        v["raw_kv_hex"] = last.hex()
+    return v
+
+
+def _path_rules(paths):
+    """a verdict per path; /ok gets the verdict with nothing under
+    test"""
+    return {"default": {"action": "allow"}, "rules": [
+        {"match": {"uri_contains": p}, "verdict": v}
+        for p, v in [("/ok", _verdict())] + list(paths.items())]}
+
+
+def _v_stack(stack, paths, **kw):
+    return stack(agents_rules=[_path_rules(paths)], main_extra=V_LOG_FORMAT,
+                 loc_extra=V_LOC, **kw).start()
+
+
+def _seen(s, path):
+    """(status, header names the upstream got, response headers, the
+    request's v.log line) for a request of *path*"""
+    st, hdrs, body = s.request(path)
+    try:
+        echoed = {k.lower() for k in json.loads(body)["headers"]}
+    except (ValueError, KeyError, TypeError):
+        echoed = set()
+    log = s.wait_log(lambda t: stacklib.uri_lines(t, path), name="v.log")
+    lines = stacklib.uri_lines(log, path)
+    assert lines, f"no v.log line for {path}"
+    return st, echoed, {k.lower(): v for k, v in hdrs.items()}, lines[-1]
+
+
+def _all_applied(s, path):
+    st, echoed, hdrs, line = _seen(s, path)
+    assert st == 200, (path, line)
+    assert {"x-before", "x-after"} <= echoed, (path, echoed)
+    assert hdrs.get("x-var-before") == "1", (path, hdrs)
+    assert hdrs.get("x-var-after") == "1", (path, hdrs)
+    assert "x-res-before" in hdrs, (path, hdrs)
+    assert "score=42" in line and "err=proto" not in line, (path, line)
+
+
+UNKNOWN = {
+    # an empty value of the first reserved tag, mid-verdict
+    "/u-mid": _verdict(mid=["x-future", 0x0d, "00"]),
+    # the last tag, a value with bytes in it
+    "/u-high": _verdict(mid=["x-future", 0xff, _lp(b"abc").hex()]),
+    # the frame's last entry
+    "/u-last": _verdict(last=_entry("x-future", 0x0e, _lp(b"zz"))),
+    # inside the hdr-set KVL, before the header it sets
+    "/u-nested": _verdict(after=[
+        ["hdr-set", *_as(xnap.VT_KVL,
+                         _entry("x-future", 0x0d, _lp(b"q")) + HDR_AFTER)],
+        AFTER[1]]),
+}
+
+
+def test_unknown_value_type_entry_skipped(stack):
+    """An entry of a reserved type is skipped wherever it is: the
+    fields before and after it apply.  A debug build logs the skip"""
+    debug = stacklib.HAVE_DEBUG
+    s = _v_stack(stack, UNKNOWN, loglevel="debug" if debug else "warn")
+    _all_applied(s, "/ok")
+    for path in UNKNOWN:
+        _all_applied(s, path)
+    if debug:
+        log = s.error_log()
+        for tag in ("0d", "ff", "0e"):
+            assert (f'KV entry "x-future" of unknown type 0x{tag} '
+                    "skipped") in log, tag
+
+
+# entries that do not decode; mid: a raw_kv entry with AFTER behind it,
+# last: the frame's last entry
+MALFORMED = {
+    # 11 varint bytes: past what a 64-bit value takes
+    "overlong-varint": {"mid": ["x", xnap.VT_UINT32, "80" * 10 + "00"]},
+    # a STR length far past the frame end
+    "str-past-end": {"mid": ["x", xnap.VT_STR,
+                             xnap.enc_varint(100000).hex() + "61"]},
+    # an entry inside the hdr-set KVL runs past the KVL's end
+    "kvl-entry-past-end": {"mid": ["hdr-set", *_as(
+        xnap.VT_KVL, xnap.enc_kv("x-nested", "1")
+        + _entry("y", xnap.VT_STR, xnap.enc_varint(50) + b"ab"))]},
+    # a varint cut off by the frame end
+    "truncated-varint": {"last": _entry("x", xnap.VT_INT32, b"\x80")},
+    # 3 of an IPV6's 16 bytes
+    "truncated-ipv6": {"last": _entry("x", xnap.VT_IPV6, b"\x01\x02\x03")},
+    # a name length past the frame end
+    "name-past-end": {"last": xnap.enc_varint(100000) + b"x"},
+    # a reserved type whose length runs past the frame end: not
+    # skippable, so malformed
+    "reserved-past-end": {"last": _entry("x", 0x0d,
+                                         xnap.enc_varint(100000) + b"a")},
+}
+
+
+@pytest.mark.parametrize("fail", ["close", "open"])
+@pytest.mark.parametrize("form", list(MALFORMED))
+def test_malformed_verdict_is_protocol_error(stack, form, fail):
+    """A verdict with an entry that does not decode applies nothing:
+    not the fields before the entry, not those after it.  The step's
+    fail policy answers (close: 503; open: the request goes upstream
+    unchanged), the access log has err=proto and error.log says why"""
+    s = _v_stack(stack, {"/m": _verdict(**MALFORMED[form])}, fail=fail)
+    _all_applied(s, "/ok")
+    conns = s.agents[0].fresh_stats()["conns"]
+    err0 = len(s.error_log())
+    st, echoed, hdrs, line = _seen(s, "/m")
+    assert st == (503 if fail == "close" else 200), line
+    assert "err=proto" in line, line
+    assert "score=42" not in line, line
+    assert not {"x-before", "x-after", "x-nested"} & echoed, echoed
+    assert not {"x-var-before", "x-var-after", "x-res-before"} & set(hdrs), \
+        hdrs
+    new = s.error_log()[err0:]
+    assert "does not decode" in new, new
+    _same_conn(s, conns, "/ok2")
+
+
+def _same_conn(s, conns, path):
+    """a request after the malformed verdict gets its verdict on the
+    same agent conn: the stub accepted no new one"""
+    st, _, _, line = _seen(s, path)
+    assert st == 200 and "err=-" in line, line
+    assert s.agents[0].fresh_stats()["conns"] == conns, "agent reconnected"
+
+
+# the response verdict's parser: res-hdr-set and vars before the entry
+# under test, the same and score after it
+RES_BEFORE = {"res_hdr_set": {"x-res-before": "1"}, "vars": {"xbefore": "1"}}
+RES_AFTER = [["res-hdr-set",
+              *_as(xnap.VT_KVL, xnap.enc_kv("x-res-after", "1"))],
+             ["vars", *_as(xnap.VT_KVL, xnap.enc_kv("xafter", "1"))]]
+
+
+def _res_v_stack(stack, mid, res_rules=(), **kw):
+    res = dict(RES_BEFORE, action="allow", score=42,
+               raw_kv=[mid] + RES_AFTER)
+    rules = {"default": {"action": "allow"}, "rules": [],
+             "res_default": res, "res_rules": list(res_rules)}
+    return stack(agents_rules=[rules], main_extra=V_LOG_FORMAT,
+                 loc_extra="xngin_response on; " + V_LOC, **kw).start()
+
+
+def test_unknown_value_type_skipped_in_response_verdict(stack):
+    s = _res_v_stack(stack, ["x-future", 0x0d, _lp(b"abc").hex()])
+    st, _, hdrs, line = _seen(s, "/r")
+    assert _res_notified(s), "response verdict path not reached"
+    assert st == 200, line
+    assert {"x-res-before", "x-res-after"} <= set(hdrs), hdrs
+    assert hdrs.get("x-var-before") == "1", hdrs
+    assert hdrs.get("x-var-after") == "1", hdrs
+    assert "score=42" in line and "err=proto" not in line, line
+
+
+@pytest.mark.parametrize("fail", ["close", "open"])
+def test_malformed_response_verdict_is_protocol_error(stack, fail):
+    """close: 503 instead of the held response; open: the upstream
+    response as it was.  Either way nothing of the verdict applies"""
+    s = _res_v_stack(stack, MALFORMED["overlong-varint"]["mid"], fail=fail,
+                     res_rules=[{"match": {"uri_contains": "/ok"},
+                                 "verdict": {"action": "allow"}}])
+    conns = s.agents[0].fresh_stats()["conns"]
+    err0 = len(s.error_log())
+    st, _, hdrs, line = _seen(s, "/r")
+    assert _res_notified(s), "response verdict path not reached"
+    if fail == "close":
+        assert st == 503, line
+    else:
+        assert st == 200 and "x-backend-tag" in hdrs, (line, hdrs)
+    assert "err=proto" in line and "score=42" not in line, line
+    assert not {"x-res-before", "x-res-after", "x-var-before",
+                "x-var-after"} & set(hdrs), hdrs
+    new = s.error_log()[err0:]
+    assert "does not decode" in new, new
+    _same_conn(s, conns, "/ok")
