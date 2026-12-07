@@ -370,10 +370,12 @@ Notes:
   first), but an agent that reads its conn in order sees request frames
   behind the tap bytes it has already received.
 - `xngin_enable off` does not stop a tap; `xngin_response off` does.
-- The tap copies only body bytes that pass through memory. With
-  `sendfile on` (no TLS, or kTLS) a cacheable `proxy_cache` miss, a
-  cache hit and a proxied body spilled to a temp file reach it as file
-  buffers and end `LAST|TRUNCATED`, counted in `tap_trunc`. The config
+- The module never reads a file for the tap. A buffered proxied body
+  (a `proxy_cache` miss and a body that spills to a temp file
+  included) is copied as nginx reads it from the upstream. With
+  `sendfile on` (no TLS, or kTLS) a cache hit or a static file reaches
+  the tap as file buffers and ends `LAST|TRUNCATED`, counted in
+  `tap_trunc_file`; hence `sendfile off` in `/files/` above. The config
   reference, *Which response bodies the async tap sees*, lists the
   cases and the settings that inspect every body.
 

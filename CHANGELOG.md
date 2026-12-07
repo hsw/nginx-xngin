@@ -55,9 +55,17 @@
   logs
 - config reference, *Which response bodies the async tap sees*: which
   bodies an async tap copies in full, which end `LAST|TRUNCATED` (a
-  cacheable cache miss, a cache hit and a body spilled to a temp file on
-  a `sendfile` connection, counted in `tap_trunc`), and the settings
-  that give full inspection
+  cache hit or a static file nginx sends with `sendfile`, counted in
+  `tap_trunc_file`), the settings that give full inspection, and the
+  tap's limits
+- NOTIFY flag `FULL_BODY` (bit 10, SPEC §3.3): the tap's BODY frames
+  carry the upstream body from byte 0, not the client's `Range` window,
+  and `content-length`/`body-len` give the full upstream length. Set on
+  a `206` nginx cuts from a body the tap copies at the upstream input
+  (a cache miss, `proxy_force_ranges on`). Agents MUST ignore unknown
+  flag bits, so older agents read such a tap as a plain body. SDKs:
+  `FL_NOTIFY_FULL_BODY` and `NotifyView::full_body()` (Rust),
+  `FlagNotifyFullBody` (Go)
 - Builds and runs on Angie 1.12.x and, best-effort, freenginx
   1.30.x/1.31.x (CI: Angie 1.12.6, freenginx 1.30.3). Notes on where
   they differ: config reference, *nginx forks*
@@ -116,8 +124,15 @@
   goes to the client unchanged; the upstream request is unchanged too
   (`Range` forwarded). No verdict is awaited; a tap is skipped when no
   agent conn has room, cut at 10 s or at the conn's send-queue mark
-  (half of it on a group that also inspects requests), and ends where
-  file-backed body bytes start (`sendfile on`). Works without
+  (half of it on a group that also inspects requests). A buffered body
+  from a live upstream (`proxy_pass`, `fastcgi_pass`, `uwsgi_pass`,
+  `scgi_pass`) is copied as nginx reads it from the upstream, before
+  it is written to the cache or a temp file, so cache misses and
+  bodies that spill for a slow client are tapped in full, at the
+  upstream's pace; other bodies are copied as they go to the client.
+  The module never reads a file: a body nginx sends from a file with
+  `sendfile` (a cache hit, a static file) ends `LAST|TRUNCATED` where
+  its file-backed bytes start. Works without
   `xngin_enable`; stops with `xngin_response off`. SPEC §4.5.1,
   config-reference "Async response tap"
 - `xngin_response_types mime ...` (http, server, location; default
