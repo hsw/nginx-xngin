@@ -426,6 +426,34 @@
   (and is not stored) either way
 - `xngin_status` JSON escapes group names and agent addresses; a quote
   or backslash in one produced invalid JSON
+- A verdict with an entry that does not decode (a truncated value, a
+  length past the end of the frame or of its KVL, an overlong varint)
+  applied the fields read before that entry and dropped the rest; the
+  request then got whatever action had been read by then (none: a 500).
+  Such a verdict now fails as a whole: none of it applies, the step's
+  `xngin_fail` policy answers (`close`: 503), `$xngin_error` is `proto`
+  and error.log names the agent. A response verdict fails the same
+  way; of an async verdict no field is taken, and it logs `proto` too.
+  A CONTROL frame with such an entry applied the op read before it; it
+  is now dropped as a whole and counted in `control_dropped`. The agent
+  conn stays open, except for a KVL nested past the depth limit, which
+  still closes it
+- A verdict entry of a value type the engine does not know dropped
+  every field after it. Tags 0x0D–0xFF are now reserved for later
+  types and framed like STR and BIN (SPEC §2.2): the engine skips such
+  an entry, with a debug log line, and applies the rest. AGENT_HELLO
+  and CONTROL frames skip it the same way, whatever its name
+- SPEC §4.1 said the `http-request` NOTIFY `uri` is the original
+  request URI. In a subrequest and after a rewrite or an internal
+  redirect the engine sends the request's current URI and args, and
+  the spec now says so; both NOTIFYs' `uri` rows also say that an
+  absolute-form target's scheme and authority are not included
+- A request on a `listen unix:` server sent a malformed NOTIFY: the
+  `src-ip` and `dst-ip` names went out with no value. The agent could
+  not decode it and closed the conn, so the request got the
+  `xngin_fail` policy (`err=down`), and so could requests on other
+  listeners while the conn reconnected. `src-ip`/`src-port` and
+  `dst-ip`/`dst-port` are now left out for a non-IP address (SPEC §4.1)
 - A request with an invalid chunked body that the module answered
   itself is now answered at once and the connection closes, as with
   stock nginx: a deny with a custom body gets the 400 a stock content
@@ -848,3 +876,11 @@
   that `xngin_header_include`/`xngin_header_exclude` keep out of the
   NOTIFY no longer size its send packet, so a large excluded header
   no longer counts against `send_queue` and sheds async steps
+- `$host` after an agent `hdr-set` of Host is now derived from the new
+  value as nginx derives it from a client's Host: the port is stripped
+  past an IPv6 literal's brackets (`[::1]:8080` gave `[`), a trailing
+  dot is dropped and the name is lowercased. A value nginx would answer
+  400 for (`a/b`, `a..b`, `[::1`, a port over 65535) is still the
+  request's Host header (`$http_host`), but `$host` falls back to
+  `server_name`, as for an empty Host, and a warning is logged; it was
+  cut at the first `:` and could carry `/` or `..`

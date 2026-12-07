@@ -3011,14 +3011,8 @@ ngx_http_xngin_resp_notify(ngx_http_request_t *r,
                            ctx->request_id.len);
     }
 
-    if (r->connection->sockaddr->sa_family == AF_INET
-#if (NGX_HAVE_INET6)
-        || r->connection->sockaddr->sa_family == AF_INET6
-#endif
-        )
-    {
-        ngx_xnap_wbuf_kv_ip(wb, "src-ip", r->connection->sockaddr);
-    }
+    /* absent for a non-IP (unix-socket) client */
+    ngx_xnap_wbuf_kv_ip(wb, "src-ip", r->connection->sockaddr);
 
     /* response headers as a filtered KVL; content-encoding bypasses
        the filters */
@@ -3528,7 +3522,8 @@ ngx_http_xngin_resp_fail(ngx_http_xngin_ctx_t *rctx, const char *err)
 /* verdict on an http-response stream */
 ngx_int_t
 ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
-    ngx_http_xngin_ctx_t *rctx, uint64_t sid, u_char *payload, size_t len)
+    ngx_http_xngin_ctx_t *rctx, uint64_t sid, u_char *payload, size_t len,
+    ngx_uint_t malformed)
 {
     ngx_http_request_t     *r;
     ngx_http_xngin_ctx_t   *ctx;
@@ -3551,6 +3546,12 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
         /* async tap: the verdict is informational — it only stops the
            copy early; drop the stream */
         if (rctx->conn == c && rctx->stream_id == sid) {
+            if (malformed) {
+                ngx_log_error(NGX_LOG_WARN, ngx_cycle->log, 0,
+                              "xngin: response tap verdict from %V does "
+                              "not decode, the tap ends",
+                              &c->agent->url_text);
+            }
             /* the agent ended it: nothing it wanted is missing */
             rctx->parent->tap_outcome = NGX_HTTP_XNGIN_TAP_DONE;
             ngx_http_xngin_tap_finish(rctx, 0);
@@ -3585,11 +3586,27 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
         ngx_del_timer(rctx->timer);
     }
 
+    if (malformed) {
+        /* an entry does not decode: none of the verdict applies (its
+           fields are applied as they are read), the fail policy
+           answers */
+        ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+                      "xngin: response verdict from %V does not decode, "
+                      "failing the response as a protocol error",
+                      &c->agent->url_text);
+        ngx_http_xngin_resp_fail_finish(rctx, "proto");
+        return NGX_OK;
+    }
+
     rb.pos = payload;
     rb.end = payload + len;
     rb.err = 0;
 
     while ((rc = ngx_xnap_rbuf_kv(&rb, &name, &v)) == NGX_OK) {
+
+        if (ngx_xnap_kv_reserved(r->connection->log, &name, &v)) {
+            continue;
+        }
 
         if (name.len == 6 && ngx_memcmp(name.data, "action", 6) == 0) {
             (void) ngx_http_xngin_pool_copy(r->pool, &action,

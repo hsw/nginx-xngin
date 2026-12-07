@@ -28,9 +28,11 @@ garbage (send malformed bytes instead of a frame), raw_hex (send these
 exact bytes instead of a verdict), hold (keep the verdict back and send
 it in one write with the next request verdict on the conn); response
 rules also take stall_ms (stop reading the conn for that long, then
-resume). control: CONTROL ops sent after the verdict; with control_once
-the rule sends them on its first match only, in the whole stub process
-(a NOTIFY the engine sends again after a timeout gets no second burst).
+resume). control: CONTROL ops sent after the verdict (an op's
+raw_kv_hex: pre-encoded KV entries appended to its payload); with
+control_once the rule sends them on its first match only, in the whole
+stub process (a NOTIFY the engine sends again after a timeout gets no
+second burst).
 early (NOTIFY with a body): the verdict goes out on the NOTIFY;
 early "body": on the first BODY frame that is not the last one.
 
@@ -39,6 +41,8 @@ Misbehaving-agent hooks (top-level rules keys):
       overrides "max_frame", "max_streams"; "close": close the conn
       right after AGENT_HELLO; "hello_again": {max_frame, max_streams}
       sends a second AGENT_HELLO right after the first
+  "hello_raw_kv_hex": "..."  pre-encoded KV entries at the end of every
+      AGENT_HELLO
   "ping_burst": {"count": N, "size": S, "stall": bool}  on SIGUSR1 every
       live conn sends N PINGs carrying S data bytes (after it stops
       reading when "stall"), then a frame of unassigned type 0x63 as an
@@ -324,6 +328,8 @@ class Conn:
         p += xnap.enc_kv("capabilities", xnap.Raw(
             xnap.VT_UINT32, xnap.enc_varint(caps)))
         p += xnap.enc_kv("agent-id", "xnap-stub/1")
+        # rules.hello_raw_kv_hex: pre-encoded KV entries appended as is
+        p += bytes.fromhex(self.rules.get("hello_raw_kv_hex", ""))
         return xnap.enc_frame(xnap.FT_AGENT_HELLO, 0, 0, 0, bytes(p))
 
     async def ping_burst(self, burst):
@@ -625,6 +631,10 @@ class Conn:
                 if k == "ttl":
                     p += xnap.enc_kv("ttl", xnap.Raw(
                         xnap.VT_UINT32, xnap.enc_varint(v)))
+                    continue
+                if k == "raw_kv_hex":
+                    # pre-encoded KV entries, appended as is
+                    p += bytes.fromhex(v)
                     continue
                 if k == "ja4" and v == "$hello":
                     v = (stats.hello or {}).get("ja4", "")
