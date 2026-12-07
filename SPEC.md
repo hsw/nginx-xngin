@@ -596,9 +596,10 @@ boundaries.
 `status` is the one the client gets, e.g. `416`, or `206` for a Range
 nginx answers from a full response. Copied at the upstream input, such
 a `206` carries `FULL_BODY` and the BODY frames carry the upstream body
-from byte 0 (so a window past `xngin_res_body_max` is not in the copy),
-and a `multipart/byteranges` `206` is tapped the same way, as that one
-body. Copied as it streams to the client, such a Range's BODY frames
+from byte 0 (so a window past `xngin_res_body_max` is not in the copy);
+nginx ranges such a response as a single range only, so a multi-range
+request there gets the whole `200`, tapped whole without the flag.
+Copied as it streams to the client, such a Range's BODY frames
 carry the window the client gets, neither `content-length` nor
 `body-len` is sent, and a multi-range request nginx answers with a
 `multipart/byteranges` body is not tapped. Exception: a filter that defers
