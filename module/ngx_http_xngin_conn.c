@@ -11,6 +11,9 @@ ngx_atomic_uint_t  ngx_http_xngin_borrowed_pkts = 0;
 static void ngx_http_xngin_conn_read(ngx_event_t *ev);
 static void ngx_http_xngin_conn_write(ngx_event_t *ev);
 static void ngx_http_xngin_conn_posted_flush(ngx_event_t *ev);
+static void ngx_http_xngin_conn_drained(ngx_event_t *ev);
+static ngx_inline void ngx_http_xngin_conn_drain_check(
+    ngx_http_xngin_conn_t *c);
 static void ngx_http_xngin_conn_timer(ngx_event_t *ev);
 static void ngx_http_xngin_conn_close(ngx_http_xngin_conn_t *c);
 static void ngx_http_xngin_conn_connect(ngx_http_xngin_conn_t *c);
@@ -104,6 +107,38 @@ ngx_http_xngin_conn_gauge(ngx_http_xngin_conn_t *c)
                      - (ngx_atomic_uint_t) c->gauge_queued;
         c->gauge_queued = c->out_bytes;
     }
+}
+
+
+/* ---------- drain after DISCON ---------- */
+
+/* a draining conn may have nothing left: check from a posted event,
+   not here, where the caller may still queue a frame on the conn (an
+   ABORT after a timeout) or add its stream back (a streamed body
+   replacement), and a close would wake held requests inside the
+   caller's frame */
+static ngx_inline void
+ngx_http_xngin_conn_drain_check(ngx_http_xngin_conn_t *c)
+{
+    if (!c->drain_ev.posted) {
+        ngx_post_event(&c->drain_ev, &ngx_posted_events);
+    }
+}
+
+
+static void
+ngx_http_xngin_conn_drained(ngx_event_t *ev)
+{
+    ngx_http_xngin_conn_t  *c = ev->data;
+
+    if (!c->draining || c->down || c->nstreams || c->out) {
+        return;
+    }
+
+    ngx_log_error(NGX_LOG_INFO, ngx_cycle->log, 0,
+                  "xngin: agent %V conn drained after DISCON, closing",
+                  &c->agent->url_text);
+    ngx_http_xngin_conn_close(c);
 }
 
 
@@ -209,12 +244,8 @@ ngx_http_xngin_stream_del(ngx_http_xngin_conn_t *c, uint64_t sid)
         ngx_http_xngin_conn_gauge(c);
     }
 
-    /* a draining conn's last stream: close it from the conn timer,
-       not here, where the caller may still queue a frame on it (an
-       ABORT after a timeout) and a close would wake held requests
-       inside the caller's frame */
-    if (c->draining && c->nstreams == 0 && !c->down) {
-        ngx_add_timer(c->timer, 1);
+    if (c->draining && c->nstreams == 0) {
+        ngx_http_xngin_conn_drain_check(c);
     }
 
     /* backward-shift the rest of the cluster (Knuth 6.4R): an entry
@@ -354,6 +385,9 @@ ngx_http_xngin_conn_init_worker(ngx_http_xngin_main_conf_t *mmcf,
                 c->post_ev.handler = ngx_http_xngin_conn_posted_flush;
                 c->post_ev.data = c;
                 c->post_ev.log = cycle->log;
+                c->drain_ev.handler = ngx_http_xngin_conn_drained;
+                c->drain_ev.data = c;
+                c->drain_ev.log = cycle->log;
 
                 c->next = a[j].conns;
                 a[j].conns = c;
@@ -421,6 +455,10 @@ ngx_http_xngin_conn_free_worker(ngx_http_xngin_main_conf_t *mmcf,
 
                 if (c->post_ev.posted) {
                     ngx_delete_posted_event(&c->post_ev);
+                }
+
+                if (c->drain_ev.posted) {
+                    ngx_delete_posted_event(&c->drain_ev);
                 }
 
                 for (k = 0; k < c->streams_cap; k++) {
@@ -778,6 +816,9 @@ ngx_http_xngin_out_consume(ngx_http_xngin_conn_t *c, size_t n)
         if (c->out == NULL) {
             c->out_tail = &c->out;
             c->tap_link = NULL;
+            if (c->draining && c->nstreams == 0) {
+                ngx_http_xngin_conn_drain_check(c);
+            }
         }
         c->out_mem -= pkt->charge;
         if (pkt->owner) {
@@ -1790,7 +1831,7 @@ ngx_http_xngin_conn_frame(ngx_http_xngin_conn_t *c, u_char type,
     /* the KV frames the engine decodes: a KVL past the nesting cap
        makes the frame malformed (SPEC §3.2), like a bad header */
     if ((type == XNAP_FRAME_AGENT_HELLO || type == XNAP_FRAME_VERDICT
-         || type == XNAP_FRAME_CONTROL)
+         || type == XNAP_FRAME_CONTROL || type == XNAP_FRAME_DISCON)
         && ngx_xnap_kvl_depth_check(payload, len) != NGX_OK)
     {
         ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
@@ -1927,11 +1968,13 @@ ngx_http_xngin_conn_frame(ngx_http_xngin_conn_t *c, u_char type,
         /* the agent is leaving: no new streams go to this conn.  The
            ones in flight still get their verdicts; the engine closes
            the conn once the last of them ends (verdict, xngin_timeout,
-           abort), or at once when none is open.  An agent that closes
-           first fails or retries them like on any lost conn */
+           abort) and the frames queued for the agent (a response
+           tap's tail) are written, or at once when there is neither.
+           An agent that closes first fails or retries them like on
+           any lost conn */
         ngx_http_xngin_discon_log(c, payload, len);
 
-        if (c->nstreams == 0) {
+        if (c->nstreams == 0 && c->out == NULL) {
             return NGX_ERROR;
         }
 
@@ -2167,6 +2210,10 @@ ngx_http_xngin_conn_close(ngx_http_xngin_conn_t *c)
         ngx_delete_posted_event(&c->post_ev);
     }
 
+    if (c->drain_ev.posted) {
+        ngx_delete_posted_event(&c->drain_ev);
+    }
+
     c->ssl_ready = 0;
 
     if (c->pc.connection) {
@@ -2301,14 +2348,6 @@ ngx_http_xngin_conn_timer(ngx_event_t *ev)
         ngx_log_error(NGX_LOG_WARN, ngx_cycle->log, 0,
                       "xngin: agent %V send queue stalled (%uz bytes), "
                       "closing", &c->agent->url_text, c->out_bytes);
-        ngx_http_xngin_conn_close(c);
-        return;
-    }
-
-    if (c->draining && c->nstreams == 0) {
-        ngx_log_error(NGX_LOG_INFO, ngx_cycle->log, 0,
-                      "xngin: agent %V conn drained after DISCON, closing",
-                      &c->agent->url_text);
         ngx_http_xngin_conn_close(c);
         return;
     }

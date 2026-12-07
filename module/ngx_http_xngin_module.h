@@ -304,6 +304,8 @@ struct ngx_http_xngin_conn_s {
     ngx_event_t             post_ev;    /* posted flush event (module-
                                            owned: outlives conn_close,
                                            unlike pc.connection->write) */
+    ngx_event_t             drain_ev;   /* posted when a draining conn
+                                           may have nothing left */
 
     ngx_xnap_stream_t      *streams;
     ngx_uint_t              streams_cap;

@@ -253,8 +253,9 @@
   conn at once. The engine sends no new request on the conn, lets the
   ones in flight get their verdicts (or reach `xngin_timeout`, then be
   retried on another conn or get the `xngin_fail` policy), and closes
-  the conn when the last one ends, then connects again. A DISCON with
-  nothing in flight still closes the conn at once. `xngin_status` shows
+  the conn when the last stream has ended and what is queued for the
+  agent is written, then connects again. A DISCON with nothing in
+  flight still closes the conn at once. `xngin_status` shows
   a draining conn with `"draining": true`
 - Default `max_streams` 4096 (was 256); `max_streams` and `server
   max_streams=` accept 1–65536 (was 1–512). Each agent conn's stream

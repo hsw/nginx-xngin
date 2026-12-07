@@ -5,6 +5,7 @@ DISCON with nothing in flight closes the conn at once. An agent that
 closes the conn while it drains fails or retries the rest like on any
 lost conn."""
 
+import json
 import os
 import signal
 import threading
@@ -74,13 +75,14 @@ def _line(s, uri):
 class _Bg:
     """a request in a thread: (status, end time)"""
 
-    def __init__(self, s, path):
+    def __init__(self, s, path, **kw):
         self.res = None
-        self.th = threading.Thread(target=self._run, args=(s, path))
+        self.body = None
+        self.th = threading.Thread(target=self._run, args=(s, path, kw))
         self.th.start()
 
-    def _run(self, s, path):
-        st = s.request(path)[0]
+    def _run(self, s, path, kw):
+        st, _, self.body = s.request(path, timeout=12, **kw)
         self.res = (st, time.monotonic())
 
     def join(self, timeout=15):
@@ -136,7 +138,7 @@ def test_new_request_during_drain_skips_the_conn(stack):
     """while the primary drains, a new request goes to the backup agent:
     the primary sees no NOTIFY for it.  The DISCON's own stream, at its
     xngin_timeout, is retried on the backup, not on the draining conn"""
-    s = _stack(stack, [RULES, BACKUP], timeout="3s", fail="close",
+    s = _stack(stack, [RULES, BACKUP], timeout="8s", fail="close",
                server_suffix=["", " backup"])
     a0, a1 = s.agents
     slow = _Bg(s, "/slow")
@@ -148,6 +150,9 @@ def test_new_request_during_drain_skips_the_conn(stack):
     n0 = a0.fresh_stats()["notifies"]
     assert s.request("/new")[0] == 418
     assert _line(s, "/new") == f"418 err=- agent={a1.addr}"
+    # still the same drain: /new was picked while the primary drained
+    cs = _conns(s, a0.addr)
+    assert len(cs) == 1 and cs[0]["draining"], cs
     assert a0.fresh_stats()["notifies"] == n0
     assert disc.join()[0] == 418
     assert _line(s, "/discon").endswith(f"agent={a1.addr}"), \
@@ -183,12 +188,13 @@ def test_discon_with_nothing_in_flight_closes_at_once(stack):
     assert s.request("/bye")[0] == 200
     log = s.wait_log("sent DISCON", name="error.log")
     assert "sent DISCON code 2 (overloaded)" in log, log[-600:]
-    assert "conn drained after DISCON" not in log
     conns = stacklib.poll(lambda: a.fresh_stats().get("conns", 0),
                           lambda n: n >= 2, 5.0)
     assert conns >= 2, conns
     _wait_ready(s, a)
     assert s.request("/after")[0] == 403
+    # closed as a protocol close, not drained
+    assert "conn drained after DISCON" not in s.error_log()
 
 
 @pytest.mark.parametrize("fail,want", [("close", 503), ("open", 200)])
@@ -204,3 +210,28 @@ def test_silent_agent_after_discon_times_out(stack, fail, want):
     assert took >= 0.9, f"answered after {took:.2f}s"
     assert _line(s, "/dsolo").startswith(f"{want} err=timeout"), \
         _line(s, "/dsolo")
+
+
+def test_streamed_body_replacement_on_a_draining_conn(stack):
+    """a held body-stream verdict arrives after the DISCON: its stream
+    leaves the table and comes back for the BODY frames, which must
+    not end the drain early.  The request gets the replaced body, and
+    the conn closes once the DISCON's own stream times out"""
+    rules = {"default": {"action": "allow"}, "rules": [
+        {"match": {"uri_contains": "/discon"},
+         "behavior": {"raw_hex": DISCON.hex(), "then_held": True}},
+        {"match": {"uri_contains": "/bstream"},
+         "verdict": {"action": "allow", "body_stream": True},
+         "behavior": {"hold": True, "stream_body": "REPLACED-BODY"}}]}
+    s = _stack(stack, [rules], timeout="3s", fail="close",
+               loc_extra="xngin_body_inspect on; xngin_body_replace on;")
+    a = s.agents[0]
+    bs = _Bg(s, "/bstream", method="POST", data=b"original")
+    _wait_streams(s, a.addr, 1)
+    disc = _Bg(s, "/discon")
+    st, end = bs.join()
+    assert st == 200, st
+    assert json.loads(bs.body)["body"] == "REPLACED-BODY", bs.body
+    assert disc.join()[0] == 503
+    _wait_ready(s, a)
+    assert "conn drained after DISCON, closing" in s.error_log()
