@@ -328,7 +328,6 @@ verdict is optional and only stops the copy.
 http {
     xngin_agent_group waf     { server unix:/run/xngin/waf.sock; }
     xngin_agent_group monitor { server unix:/run/xngin/monitor.sock; }
-    proxy_cache_path /var/cache/nginx/api keys_zone=api:10m;
 
     server {
         location / {
@@ -337,15 +336,6 @@ http {
             xngin_response_group monitor;       # taps on their own conns
             xngin_response_types text/html text/plain application/json;
             xngin_res_body_max 256k;            # bytes copied per response
-            proxy_pass http://backend;
-        }
-
-        location /api/ {
-            xngin_response async;               # tap without request inspection
-            xngin_response_group monitor;
-            proxy_cache api;                    # misses tapped as fetched,
-            # xngin_response_cached on;         # hits too with this line
-            proxy_cache_key $scheme$host$request_uri:v2;  # see the rollout note
             proxy_pass http://backend;
         }
 
@@ -368,29 +358,24 @@ Notes:
   §4.5). A body nginx compresses itself (`gzip on`) is copied before
   compression.
 - `xngin_status` per group: `tap_sent` (taps opened), `tap_trunc`
-  (ended `LAST|TRUNCATED`: the cap, the 10 s limit, file-backed bytes or
-  the send-queue mark), `tap_dropped` (skipped, never queued: no ready
-  conn with the caps and a free stream, a NOTIFY that does not fit the
-  conn's tap share of the send queue, or a multi-range response nginx
-  builds itself).
+  (ended `LAST|TRUNCATED`), split by reason into `tap_trunc_cap` (the
+  cap), `tap_trunc_file` (file-backed bytes), `tap_trunc_queue` (the
+  send-queue mark) and `tap_trunc_timeout` (`xngin_tap_timeout`),
+  `tap_dropped` (skipped, never queued: no ready conn with the caps and
+  a free stream, a NOTIFY that does not fit the conn's tap share of the
+  send queue, or a multi-range response nginx builds itself). Per
+  request, `$xngin_tap` in `log_format`; monitoring: §12.
 - The separate group keeps tap bytes off the conns that carry blocking
   request inspection. One shared group works too (request frames go
   first), but an agent that reads its conn in order sees request frames
   behind the tap bytes it has already received.
 - `xngin_enable off` does not stop a tap; `xngin_response off` does.
-- With `sendfile on`, a tapped proxied body (a cacheable miss, a hit
-  under `xngin_response_cached on`, a body spilled to a temp file) is
-  read into memory once more and still sent with sendfile; a static file
-  is not read, so `/files/` sets `sendfile off`.
-- With `proxy_cache`, a response is tapped when it is fetched; hits are
-  not tapped unless `xngin_response_cached on`. A tap that did not
-  finish (timeout, send-queue mark, no room) leaves its response cached
-  uninspected, as do a background cache update, a `HEAD` nginx converts
-  to `GET` and a `304` nginx answers while storing the `200`
-  (config-reference, *Invariant exceptions*).
-- Rollout: entries cached before the location was tapped are served as
-  hits and never tapped. Change `proxy_cache_key` (the `:v2` suffix
-  above) or purge the zone when enabling the tap on a cached location.
+- The tap copies only body bytes that pass through memory. With
+  `sendfile on` (no TLS, or kTLS) a cacheable `proxy_cache` miss, a
+  cache hit and a proxied body spilled to a temp file reach it as file
+  buffers and end `LAST|TRUNCATED`, counted in `tap_trunc`. The config
+  reference, *Which response bodies the async tap sees*, lists the
+  cases and the settings that inspect every body.
 
 ## 11. Data-leak monitoring (leak_watch example)
 
@@ -444,3 +429,99 @@ Result: a response whose decoded body contains `Traceback (most recent
 call last)` within the first `--max-decoded` bytes (of a copy of at
 most `xngin_res_body_max` raw bytes) goes to the client unchanged, and
 the agent appends one event line to `leaks.jsonl`.
+
+## 12. Monitoring (xngin_status, Prometheus)
+
+`xngin_status` reports counters and agent gauges for the whole nginx
+instance, whichever worker answers (config-reference, *Status and
+metrics*). Serve both formats on a port only the monitoring host
+reaches, and log each tap's outcome:
+
+```nginx
+http {
+    xngin_agent_group monitor { server unix:/run/xngin/monitor.sock; }
+    log_format tap '$remote_addr "$request" $status tap=$xngin_tap';
+
+    server {
+        listen 8080;
+        allow 192.0.2.10;                       # the Prometheus host
+        deny all;
+        location = /xngin-status  { xngin_status; }             # JSON
+        location = /xngin-metrics { xngin_status prometheus; }  # text 0.0.4
+    }
+
+    server {
+        location / {
+            xngin_response async;
+            xngin_response_group monitor;
+            access_log /var/log/nginx/tap.log tap;
+            proxy_pass http://backend;
+        }
+    }
+}
+```
+
+The log line carries `tap=done`, `tap=trunc_queue`, `tap=dropped`,
+`tap=aborted`, … per response (`tap=-` without a tap), so truncation and
+drops can be counted by host or URI from the logs.
+
+Scrape config (one target per nginx instance; any worker answers for
+all):
+
+```yaml
+scrape_configs:
+  - job_name: xngin
+    metrics_path: /xngin-metrics
+    static_configs:
+      - targets: ["web1.example.com:8080", "web2.example.com:8080"]
+```
+
+Alert rules. Counters restart from zero on an nginx restart or a group
+rename, so use `rate()`/`increase()`, never raw values. A truncated tap
+is one of the `result="sent"` taps; tap attempts are `sent` + `dropped`.
+
+```yaml
+groups:
+  - name: xngin
+    rules:
+      # the agent reads too slowly: tap frames hit the send-queue mark
+      # and body bytes it should have had are lost
+      - alert: XnginTapQueueTruncation
+        expr: sum by (instance, group) (rate(xngin_tap_truncated_total{reason="queue"}[5m])) > 0
+        for: 10m
+        annotations:
+          summary: "{{ $labels.group }}: response taps cut at the send queue"
+
+      # taps never opened: no ready conn with room, or the agents are down
+      - alert: XnginTapsDropped
+        expr: |
+          sum by (instance, group) (rate(xngin_tap_total{result="dropped"}[5m]))
+            / sum by (instance, group) (rate(xngin_tap_total[5m])) > 0.01
+        for: 10m
+        annotations:
+          summary: "{{ $labels.group }}: over 1% of response taps dropped"
+
+      # coverage: the share of tap attempts the agent got whole or up to
+      # the configured cap (cut at the cap is expected; dropped, file,
+      # queue and timeout cuts are not)
+      - alert: XnginTapCoverageLow
+        expr: |
+          (
+            sum by (instance, group) (rate(xngin_tap_total{result="sent"}[5m]))
+            - sum by (instance, group) (rate(xngin_tap_truncated_total{reason!="cap"}[5m]))
+          )
+            / sum by (instance, group) (rate(xngin_tap_total[5m])) < 0.95
+        for: 15m
+        annotations:
+          summary: "{{ $labels.group }}: agents see under 95% of tapped responses"
+```
+
+Taps that end without `LAST` (the request ended first, a frame could
+not be queued, the agent sent ABORT or a verdict, or its conn was lost)
+have no counter of their own: they stay in `result="sent"`, so they
+count as covered here; `$xngin_tap` shows them as `aborted`, or `done`
+when a verdict ended the tap.
+
+`xngin_agent_conns{state="ready"}` at 0 means no worker has a ready
+conn to that agent; after a reload it can exceed the steady value while
+old workers drain.

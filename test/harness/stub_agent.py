@@ -28,7 +28,11 @@ garbage (send malformed bytes instead of a frame), raw_hex (send these
 exact bytes instead of a verdict), hold (keep the verdict back and send
 it in one write with the next request verdict on the conn); response
 rules also take stall_ms (stop reading the conn for that long, then
-resume).
+resume). control: CONTROL ops sent after the verdict; with control_once
+the rule sends them on its first match only, in the whole stub process
+(a NOTIFY the engine sends again after a timeout gets no second burst).
+early (NOTIFY with a body): the verdict goes out on the NOTIFY;
+early "body": on the first BODY frame that is not the last one.
 
 Misbehaving-agent hooks (top-level rules keys):
   "hello_seq": [{...}, ...]  per accepted conn, in order: AGENT_HELLO
@@ -40,7 +44,9 @@ Misbehaving-agent hooks (top-level rules keys):
       reading when "stall"), then a frame of unassigned type 0x63 as an
       end marker (the engine logs "unknown frame type 99")
 
-Stats file is refreshed every 0.5s: {"notifies": N, "verdicts": N, ...}
+Stats file is rewritten atomically (temp file + rename) every 50 ms:
+{"seq": N, "gen": G, "notifies": N, ...}; "seq" counts the writes,
+"gen" is a token of this stub process (a restart starts a new one).
 """
 
 import argparse
@@ -65,10 +71,12 @@ class Stats:
         self.body_bytes = 0
         self.pings = 0
         self.conns = 0
+        self.live = []          # seqs of the conns open now
         self.aborts = 0
         self.hello = None
         self.last_response = None
         self.last_notify = None
+        self.last_request = None    # the last http-request NOTIFY
         self.controls = 0
         self.engine_hello = None
         self.last_body = None
@@ -84,6 +92,8 @@ class Stats:
         # NOTIFY size fields (body-len, content-length) not tagged UINT64
         self.size_not_u64 = 0
         self.last_size_types = None   # {name: tag} of the last NOTIFY
+        # {name: tag} of the address fields of the last NOTIFY
+        self.last_addr_types = None
         # per http-response stream log (last 200): async flag, response
         # headers, tapped/held body length + sha256, LAST/TRUNCATED/ABORT
         self.res_streams = []
@@ -95,9 +105,13 @@ class Stats:
         self.res_aborted = 0
         self.res_open = 0
         self.res_open_max = 0
+        # TLS listener: the SNI of each ClientHello (last 32), None for
+        # a ClientHello without one
+        self.tls_sni = []
 
 
 stats = Stats()
+controls_sent = set()   # ids of control_once rules that sent theirs
 live_conns = set()
 
 
@@ -337,6 +351,7 @@ class Conn:
         self.seq = stats.conns - 1
         self.w = writer
         live_conns.add(self)
+        stats.live = sorted(c.seq for c in live_conns)
         try:
             rcvbuf = self.rules.get("rcvbuf")
             if rcvbuf:
@@ -376,6 +391,7 @@ class Conn:
             pass
         finally:
             live_conns.discard(self)
+            stats.live = sorted(c.seq for c in live_conns)
             try:
                 writer.close()
             except Exception:
@@ -447,6 +463,9 @@ class Conn:
                         stats.res_trunc += 1
                 if fr.flags & xnap.FL_BODY_TRUNCATED:
                     stats.body_trunc += 1
+                if (st.get("early_on_body")
+                        and not fr.flags & xnap.FL_BODY_LAST):
+                    return await self.decide_early(fr.sid, on_body=True)
                 if fr.flags & xnap.FL_BODY_LAST:
                     if st["msg"] != "http-response":
                         stats.req_last += 1
@@ -464,9 +483,13 @@ class Conn:
                 raise
             headers = xnap.headers_dict(kvs)
             kd = dict(kvs)
-            size_types = {k: v for k, v in fr.notify_types().items()
+            types = fr.notify_types()
+            size_types = {k: v for k, v in types.items()
                           if k in ("content-length", "body-len")}
             stats.last_size_types = size_types
+            stats.last_addr_types = {
+                k: v for k, v in types.items()
+                if k in ("src-ip", "dst-ip", "src-port", "dst-port")}
             stats.size_not_u64 += sum(v != xnap.VT_UINT64
                                       for v in size_types.values())
             if "ja4" in kd or "ch-raw" in kd or "h2-fp" in kd \
@@ -492,6 +515,8 @@ class Conn:
                     "quic-tp": quic_tp.hex(),
                 }
             stats.last_notify = kvs_json(kvs)
+            if msg == "http-request":
+                stats.last_request = stats.last_notify
             if msg == "http-response":
                 stats.res_notifies += 1
                 stats.last_response = {
@@ -536,10 +561,12 @@ class Conn:
 
         return None
 
-    async def decide_early(self, sid):
+    async def decide_early(self, sid, on_body=False):
         """Speculative verdict on NOTIFY for rules marked
         behavior.early — the stream stays open when no early rule
-        matches (normal decide runs at BODY LAST)."""
+        matches (normal decide runs at BODY LAST). early "body": the
+        NOTIFY only marks the stream, the verdict goes out from the
+        first BODY frame before the last (on_body)."""
         st = self.streams.get(sid)
         if st is None:
             return None
@@ -560,6 +587,9 @@ class Conn:
                 break
 
         if rule is None or not rule.get("behavior", {}).get("early"):
+            return None
+        if rule["behavior"]["early"] == "body" and not on_body:
+            st["early_on_body"] = True
             return None
 
         self.streams.pop(sid, None)
@@ -659,10 +689,15 @@ class Conn:
 
         stats.verdicts += 1
         payload = build_verdict(verdict)
+        controls = behavior.get("control", [])
+        if controls and behavior.get("control_once"):
+            if id(rule) in controls_sent:
+                controls = []
+            controls_sent.add(id(rule))
         out = (xnap.enc_frame(xnap.FT_VERDICT, xnap.FL_FIN, sid, 0,
                               payload)
                + self.enc_stream_body(sid, behavior)
-               + self.enc_controls(behavior.get("control", [])))
+               + self.enc_controls(controls))
         if behavior.get("hold"):
             self.held += out
             return None
@@ -742,14 +777,61 @@ class Conn:
                 + self.enc_stream_body(sid, behavior))
 
 
+STATS_PERIOD = 0.05
+# this process's writer generation: fresh_stats() tells a restarted
+# stub's seq from the old one's by it
+STATS_GEN = os.urandom(8).hex()
+_BIG_STR = 1 << 16
+
+
+class _StatsJSON:
+    """Writes stats as JSON. A large top-level string (a decoded or wire
+    body can be tens of MiB) is encoded once per value, not per write,
+    and goes to the file without further copies."""
+
+    def __init__(self):
+        self.big = {}       # key -> (str value, its JSON bytes)
+
+    def dump(self, d, f):
+        big, sep = {}, b"{"
+        for k, v in d.items():
+            if isinstance(v, str) and len(v) >= _BIG_STR:
+                c = self.big.get(k)
+                if c is None or c[0] is not v:
+                    c = (v, json.dumps(v).encode())
+                big[k] = c
+                e = c[1]
+            else:
+                e = json.dumps(v, default=_j).encode()
+            f.write(sep + json.dumps(k).encode() + b": ")
+            f.write(e)
+            sep = b", "
+        f.write(b"}")
+        self.big = big
+
+
 async def stats_writer(path):
+    """Rewrite the stats file every STATS_PERIOD through <path>.tmp and
+    os.replace(), so a reader never sees a partial file; "seq" counts
+    the published writes (a failed one takes no number, or the next
+    would skip one and pass fresh_stats() early). A slow write
+    (multi-MiB bodies) stretches the period to 4x its cost: the writer
+    never holds the loop for more than ~20 %."""
+    enc = _StatsJSON()
+    tmp = path + ".tmp"
+    seq = 0
     while True:
+        t0 = time.monotonic()
         try:
-            with open(path, "w") as f:
-                json.dump(stats.__dict__, f, default=_j)
+            with open(tmp, "wb") as f:
+                enc.dump({"seq": seq + 1, "gen": STATS_GEN,
+                          **stats.__dict__}, f)
+            os.replace(tmp, path)
+            seq += 1
         except Exception:
             pass
-        await asyncio.sleep(0.5)
+        await asyncio.sleep(max(STATS_PERIOD,
+                                4 * (time.monotonic() - t0)))
 
 
 async def main():
@@ -775,6 +857,11 @@ async def main():
         if args.tls_client_ca:
             ctx.load_verify_locations(args.tls_client_ca)
             ctx.verify_mode = _ssl.CERT_REQUIRED
+
+        def sni(_sslobj, name, _ctx):
+            stats.tls_sni.append(name)
+            del stats.tls_sni[:-32]
+        ctx.sni_callback = sni
 
     async def cb(r, w):
         await Conn(rules).run(r, w)

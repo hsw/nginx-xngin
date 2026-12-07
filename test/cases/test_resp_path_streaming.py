@@ -227,7 +227,10 @@ def _pinned(s, path):
     return buf, eof, t
 
 
-NEXT = "location = /next { return 200 \"SECOND\\n\"; }\n"
+# /next logs to a file of its own: proof that nginx has logged the
+# pipelined request before it (see _logged_503)
+NEXT = ("location = /next { access_log logs/next.log combined; "
+        "return 200 \"SECOND\\n\"; }\n")
 
 
 def _wait_path(path, timeout=5):
@@ -320,19 +323,28 @@ def _assert_503_framed(resp):
     assert body == FC_503_END, body
 
 
-def _logged_503(s, cause, wait=3.0):
-    """the access-log lines of the 503 for *cause*.  A connection that
-    closes with a pipelined request unread goes through lingering close:
-    the client sees EOF at the write shutdown, before the request is
-    freed and logged, so the line may lag the client's EOF a little"""
+def _logged_503(s, cause, next_served=False):
+    """the access log's fail-close 503 lines for `cause`, once the
+    connection's last request is logged (fails after 5 s without it):
+    the pipelined /next's own line in next.log when it was served, else
+    the 503 itself. The client can see the end of the connection before
+    the log phase, e.g. in a lingering close after a pipelined request.
+    nginx logs a request before it starts the next one on the
+    connection, so by then every 503 of it is in"""
     err = cause.split("-")[0]
-    deadline = time.monotonic() + wait
-    while True:
-        lines = [ln for ln in s.access_log().splitlines()
-                 if ln.startswith("503 ") and f"err={err}" in ln]
-        if lines or time.monotonic() >= deadline:
-            return lines
-        time.sleep(0.05)
+
+    def is_503(ln):
+        return ln.startswith("503 ") and f"err={err}" in ln
+    if next_served:
+        nxt = s.wait_log(lambda log: '"GET /next ' in log, name="next.log")
+        assert '"GET /next ' in nxt, f"/next not logged within 5 s: {nxt}"
+        log = s.access_log()
+    else:
+        log = s.wait_log(lambda log: any(
+            is_503(ln) for ln in log.splitlines()))
+    lines = [ln for ln in log.splitlines() if is_503(ln)]
+    assert lines, f"no 503 err={err} line within 5 s: {log}"
+    return lines
 
 
 @pytest.mark.parametrize("cause", ["oversize", "oversize-chunked", "down"])
@@ -394,7 +406,8 @@ def test_fail_close_503_keeps_conn(stack, raw_backend, cause, rate,
         assert hdrs.get("x-edit") == ["kept"], hdrs
     assert resps[1][2] == b"SECOND\n" and tail == b"", buf[-300:]
     assert eof and t < (6 if "limit_rate" in rate else 3), t
-    assert len(_logged_503(s, cause)) == 1, s.access_log()
+    assert len(_logged_503(s, cause, next_served=True)) == 1, \
+        s.access_log()
     if upstream == "gone":
         # the race this variant pins: upstream's end came first
         assert "upstream prematurely closed" in s.error_log()
@@ -463,7 +476,8 @@ def test_fail_close_503_after_mid_download_death_drains(stack, raw_backend,
         assert len(resps) == 1 and tail == b"", buf[-300:]
         assert "upstream prematurely closed" in s.error_log()
     assert eof and t < 10, (t, buf[-120:])
-    assert len(_logged_503(s, "down")) == 1, s.access_log()
+    assert len(_logged_503(s, "down", next_served=dies == "agent")) == 1, \
+        s.access_log()
 
 
 def test_module_body_drains_under_limit_rate(stack, raw_backend):
@@ -553,9 +567,12 @@ def test_replacement_after_upstream_end_drains(stack, raw_backend,
         assert b"SECOND" not in buf and not buf.endswith(b"0\r\n\r\n"), \
             (t, buf[-300:])
         assert eof and t < 10, (t, buf[-120:])
-        assert [ln for ln in s.access_log().splitlines()
-                if ln.startswith("200 ") and f"err={err}" in ln], \
-            s.access_log()
+
+        def logged(log):
+            return any(ln.startswith("200 ") and f"err={err}" in ln
+                       for ln in log.splitlines())
+        log = s.wait_log(logged)
+        assert logged(log), log
         return
     assert b"ORIGINAL-UPSTREAM-BODY" not in buf, buf[:300]
     resps, tail = split_responses(buf)
@@ -566,7 +583,8 @@ def test_replacement_after_upstream_end_drains(stack, raw_backend,
     else:
         assert [r[0] for r in resps] == [503, 200], (t, buf[:300])
         _assert_503_framed(resps[0])
-        assert len(_logged_503(s, err)) == 1, s.access_log()
+        assert len(_logged_503(s, err, next_served=True)) == 1, \
+            s.access_log()
     assert resps[1][2] == b"SECOND\n" and tail == b"", buf[-300:]
     assert eof and t < 10, (t, buf[-120:])
 

@@ -78,8 +78,11 @@ def _run(stack, xngin):
         log = s.error_log()
         assert "exited on signal" not in log
         assert "AddressSanitizer" not in log
-        return [l.split(" ", 1)[0] for l in s.access_log().splitlines()
-                if l.startswith(("200", "499"))]
+        # the lines of the four upstream requests can follow the probe
+        def ended(log):
+            return [l.split(" ", 1)[0] for l in log.splitlines()
+                    if l.startswith(("200", "499"))]
+        return ended(s.wait_log(lambda log: len(ended(log)) >= 4))
     finally:
         be.close()
 

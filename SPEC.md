@@ -379,12 +379,13 @@ subrequests) passes to the client unseen, and the agent sees the pre-SSI
 template. Whether subrequests are inspected at the *request* (access)
 phase is governed by `xngin_internal` (default on).
 
-With a response cache (`proxy_cache` and the like) a response is
-inspected when it is fetched. Hold inspects again every cached body it
-serves and would inspect when fetched (not one over the cap under
-`xngin_res_oversize pass` or outside `xngin_response_types`); a tap
-skips one (HIT, STALE, UPDATING, REVALIDATED) unless
-`xngin_response_cached on`. Cache fills whose body never passes
+With a response cache (`proxy_cache` and the like) hold inspects a
+response when it is fetched and again every cached body it serves and
+would inspect when fetched (not one over the cap under
+`xngin_res_oversize pass` or outside `xngin_response_types`). A tap
+copies a cache miss and a cached body (HIT, STALE, UPDATING,
+REVALIDATED) like any response, so only as far as their bytes pass
+through memory (§4.5.1). Cache fills whose body never passes
 nginx's output filters are not inspected at all: the background cache
 update subrequest, a HEAD nginx converts to GET, and a conditional
 request answered 304 while the upstream 200 is stored. Hold keeps a
@@ -538,12 +539,9 @@ The stream ends with:
   (default 10s) after the NOTIFY (a slow upstream or client paces it;
   the last BODY carries `LAST|TRUNCATED`, possibly empty, and the client
   response goes on unchanged), the next body bytes are file-backed
-  and not an upstream response (a static file with sendfile: the engine
-  reads no file; for an upstream response, a cache file or a spilled
-  temp file, it has nginx read the body into memory, unless
-  `xngin_res_body_max` is 0), or the next frame would take the conn's
-  send queue to its `send_queue` mark (half of it when the group also
-  serves request inspection or hold).
+  (sendfile; the engine reads no file for a tap), or the next frame
+  would take the conn's send queue to its `send_queue` mark (half of it
+  when the group also serves request inspection or hold).
 - `ABORT`: the request ended before the copy did (client gone, upstream
   error), or the engine failed to queue a frame.
 - no further frame: the agent sent a VERDICT (it stops the copy), or the

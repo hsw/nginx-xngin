@@ -3,9 +3,10 @@
 ## Setup
 
 You need: an nginx source tarball, clang/gcc, Go 1.22+, the Rust
-toolchain, and Python 3 with `pip install pytest brotli zstandard h2`
-(without `h2` the HTTP/2 cases skip). `AGENTS.md` has the authoritative
-build/test commands — read it first.
+toolchain, and Python 3 + pytest (add `brotli zstandard h2` for the
+compression and HTTP/2 cases, which skip without them). The commands
+below build and test everything; `.github/workflows/ci.yml` has the
+exact configure flags and steps CI runs.
 
 ```sh
 # build the module against nginx source
@@ -22,6 +23,56 @@ export XNGIN_NGINX_BIN=/path/to/nginx
 export XNGIN_MODULE_SO=/path/to/objs/ngx_http_xngin_module.so
 python3 -m pytest test/cases -q
 ```
+
+### Parallel runs
+
+CI runs the integration suite with pytest-xdist
+(`pip install pytest-xdist`), in two steps:
+
+```sh
+python3 -m pytest test/cases -q -n 4 --dist load -m 'not serial'
+python3 -m pytest test/cases -q -m serial
+```
+
+- The second command runs the tests marked `serial` alone. Always
+  pass `-m 'not serial'` with `-n`: from `-n 8` up, one of them needs
+  more ports than a worker's slice holds.
+- Each worker hands out ports from its own slice of
+  `XNGIN_PORT_RANGE` (`first-last`; default 10000 up to the kernel's
+  lowest ephemeral port from `/proc/sys/net/ipv4/ip_local_port_range`,
+  or Linux's default 32768 with a warning where that file cannot be
+  read), so workers never collide with each other or with the kernel's own
+  port picks. A slice must hold at least 200 ports. Two parallel runs
+  on one host need disjoint ranges, e.g. `XNGIN_PORT_RANGE=10000-21383`
+  for one and `21384-32767` for the other.
+- A run without `-n` picks ports with `bind(0)` as before. So do a
+  worker xdist starts in place of a crashed one, and every worker when
+  the kernel's ephemeral ports start too low to leave the default
+  range 200 ports per worker (with a warning).
+- The ja4-fp agent tests run `XNGIN_JA4_BIN` when it is set (CI
+  builds it before the tests) and build it with `go` otherwise.
+- With a `--coverage` build set `XNGIN_COVERAGE=1`: each test then
+  waits for nginx to exit, so gcov has written its counters.
+
+### Writing integration tests
+
+- Don't wait for stub stats with a fixed `time.sleep()`. The stub
+  rewrites its stats file every 50 ms or so; poll it instead:
+  - `agent.fresh_stats()` after a synchronous response: a snapshot
+    taken after the call, so it holds that request's NOTIFY/BODY;
+  - `wait_stats(agent, pred)` or `wait_stat(agent, key, pred)`
+    (`test/harness/resp_tap_util.py`) for async events such as tap
+    streams;
+  - `stack.wait_log(text)` for access log lines (`name=` for another
+    file under `logs/`): nginx writes them after the response, so the
+    client can finish first;
+  - `stacklib.poll(fetch, pred, timeout)` for anything else.
+- A fixed sleep is fine only where time is what the test checks
+  (timers, pacing) or for an absence check with nothing later to
+  wait on.
+- Mark a test `@pytest.mark.serial`, with a comment saying why, when
+  it fails under other workers' load (CPU pinning, tight timing
+  bounds) or tests the serial-only `bind(0)` port path.
 
 ## Build matrix to check before merging
 

@@ -7,20 +7,16 @@ deny-only server completes every handshake. Fixed: a matching JA4 is
 refused with or without tls_inspect (or the config is rejected).
 """
 
-import time
-
 import pytest
+
+import stacklib
 
 ALLOW = {"default": {"action": "allow"}, "rules": []}
 
 
 def _wait_hello(agent):
-    for _ in range(30):
-        hello = (agent.stats() or {}).get("hello")
-        if hello:
-            return hello
-        time.sleep(0.1)
-    return None
+    return stacklib.poll(lambda: agent.stats().get("hello"),
+                         bool, 3.0) or None
 
 
 def test_tls_deny_without_tls_inspect(stack):

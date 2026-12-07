@@ -75,6 +75,8 @@ static ngx_int_t ngx_http_xngin_var_rtt(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, uintptr_t data);
 static ngx_int_t ngx_http_xngin_var_us(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, uintptr_t data);
+static ngx_int_t ngx_http_xngin_var_tap(ngx_http_request_t *r,
+    ngx_http_variable_value_t *v, uintptr_t data);
 static ngx_int_t ngx_http_xngin_var_cache(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, uintptr_t data);
 static ngx_int_t ngx_http_xngin_var_ja4(ngx_http_request_t *r,
@@ -262,13 +264,6 @@ static ngx_command_t ngx_http_xngin_commands[] = {
       offsetof(ngx_http_xngin_loc_conf_t, tap_timeout),
       &ngx_http_xngin_timeout_post },
 
-    { ngx_string("xngin_response_cached"),
-      NGX_HTTP_MAIN_CONF|NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_FLAG,
-      ngx_conf_set_flag_slot,
-      NGX_HTTP_LOC_CONF_OFFSET,
-      offsetof(ngx_http_xngin_loc_conf_t, response_cached),
-      NULL },
-
     { ngx_string("xngin_cache_key"),
       NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_TAKE1,
       ngx_http_xngin_cache_key_set,
@@ -319,7 +314,7 @@ static ngx_command_t ngx_http_xngin_commands[] = {
       NULL },
 
     { ngx_string("xngin_status"),
-      NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_NOARGS,
+      NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_NOARGS|NGX_CONF_TAKE1,
       ngx_http_xngin_status_loc,
       NGX_HTTP_LOC_CONF_OFFSET,
       0,
@@ -410,6 +405,10 @@ static ngx_http_variable_t ngx_http_xngin_vars[] = {
 
     { ngx_string("xngin_cache"), NULL,
       ngx_http_xngin_var_cache, 0,
+      NGX_HTTP_VAR_NOCACHEABLE, 0 },
+
+    { ngx_string("xngin_tap"), NULL,
+      ngx_http_xngin_var_tap, 0,
       NGX_HTTP_VAR_NOCACHEABLE, 0 },
 
     { ngx_string("xngin_ja4"), NULL,
@@ -527,7 +526,6 @@ ngx_http_xngin_create_loc_conf(ngx_conf_t *cf)
     lcf->upload_drain = NGX_CONF_UNSET;
     lcf->response = NGX_CONF_UNSET_UINT;
     lcf->tap_timeout = NGX_CONF_UNSET_MSEC;
-    lcf->response_cached = NGX_CONF_UNSET;
     lcf->res_body_max = NGX_CONF_UNSET_SIZE;
     lcf->res_oversize = NGX_CONF_UNSET_UINT;
     lcf->res_range = NGX_CONF_UNSET_UINT;
@@ -610,7 +608,6 @@ ngx_http_xngin_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
                               XNAP_RESP_OFF);
     ngx_conf_merge_msec_value(conf->tap_timeout, prev->tap_timeout,
                               XNAP_TAP_TIMEOUT);
-    ngx_conf_merge_value(conf->response_cached, prev->response_cached, 0);
 
     /* xngin_response_types unset at every level: all types, as "*" */
     if (conf->res_types_keys == NULL && prev->res_types_keys == NULL
@@ -749,6 +746,65 @@ ngx_http_xngin_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
 
 /* ---------- directive handlers ---------- */
 
+/* s is valid UTF-8 (no overlong forms, surrogates or code points past
+   U+10FFFF): group names and server addresses go into xngin_status as
+   they are, and JSON and Prometheus text are UTF-8 */
+static ngx_uint_t
+ngx_http_xngin_utf8_valid(ngx_str_t *s)
+{
+    u_char      *p, *last;
+    uint32_t     u, min;
+    ngx_uint_t   n;
+
+    p = s->data;
+    last = p + s->len;
+
+    while (p < last) {
+        u = *p++;
+
+        if (u < 0x80) {
+            continue;
+        }
+
+        if (u >= 0xc2 && u <= 0xdf) {
+            n = 1;
+            u &= 0x1f;
+            min = 0x80;
+
+        } else if (u >= 0xe0 && u <= 0xef) {
+            n = 2;
+            u &= 0x0f;
+            min = 0x800;
+
+        } else if (u >= 0xf0 && u <= 0xf4) {
+            n = 3;
+            u &= 0x07;
+            min = 0x10000;
+
+        } else {
+            return 0;
+        }
+
+        if ((size_t) (last - p) < n) {
+            return 0;
+        }
+
+        while (n--) {
+            if ((*p & 0xc0) != 0x80) {
+                return 0;
+            }
+            u = (u << 6) | (*p++ & 0x3f);
+        }
+
+        if (u < min || u > 0x10ffff || (u >= 0xd800 && u <= 0xdfff)) {
+            return 0;
+        }
+    }
+
+    return 1;
+}
+
+
 static char *
 ngx_http_xngin_agent_group(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 {
@@ -767,6 +823,10 @@ ngx_http_xngin_agent_group(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     }
 
     value = cf->args->elts;
+
+    if (!ngx_http_xngin_utf8_valid(&value[1])) {
+        return "name is not valid UTF-8";
+    }
 
     if (ngx_http_xngin_group_find(mmcf, &value[1])) {
         return "duplicate xngin agent group";
@@ -835,6 +895,10 @@ ngx_http_xngin_agent_conf(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     }
 
     if (ngx_strcmp(value[0].data, "server") == 0) {
+        if (!ngx_http_xngin_utf8_valid(&value[1])) {
+            return "xngin: server address is not valid UTF-8";
+        }
+
         a = ngx_array_push(&g->agents);
         if (a == NULL) {
             return NGX_CONF_ERROR;
@@ -1629,14 +1693,30 @@ ngx_http_xngin_header_add(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 }
 
 
-/* xngin_status: stub_status-style content handler */
+/* xngin_status [json|prometheus]: stub_status-style content handler */
 static char *
 ngx_http_xngin_status_loc(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 {
+    ngx_str_t                *value;
     ngx_http_core_loc_conf_t *clcf;
 
     clcf = ngx_http_conf_get_module_loc_conf(cf, ngx_http_core_module);
     clcf->handler = ngx_http_xngin_status_handler;
+
+    if (cf->args->nelts == 1) {
+        return NGX_CONF_OK;
+    }
+
+    value = cf->args->elts;
+
+    if (ngx_strcmp(value[1].data, "prometheus") == 0) {
+        clcf->handler = ngx_http_xngin_status_prom_handler;
+
+    } else if (ngx_strcmp(value[1].data, "json") != 0) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "invalid parameter \"%V\"", &value[1]);
+        return NGX_CONF_ERROR;
+    }
 
     return NGX_CONF_OK;
 }
@@ -1671,6 +1751,47 @@ ngx_http_xngin_init(ngx_conf_t *cf)
 
     cmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_core_module);
     mmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_xngin_module);
+
+    /* master_process off: refuse a reload that replaces the module
+       binary.  Where a second image keeps its own data symbols
+       (Mach-O — no interposition), ngx_http_xngin_running there is
+       empty, so it cannot take the running config off the zone; the
+       tag mismatch (the module object's address) then unmaps
+       xngin_stats under the live agent conns.  Refusing at parse time
+       aborts the reload and keeps the running cycle — unlike
+       init_module, whose failure nginx treats as fatal.
+       cycle->modules holds the images' own module structs (no copy —
+       ngx_load_module reuses them) and ngx_cycle is the running cycle
+       through the whole parse, so a same-named module at a different
+       address detects the swap.
+       On ELF the check harmlessly never fires: dlsym resolves the
+       second image's exported module object to the running image's —
+       the new cycle's array holds the running image's structs, its
+       hooks are the running image's code and statics, so
+       ngx_http_xngin_running is seen set and the detach fires as on
+       any single-process reload; the zone tag aliases to the same
+       address besides.  A replacement is indistinguishable from a
+       same-file reload — and just as safe, even across a resize. */
+    if (ngx_process == NGX_PROCESS_SINGLE && ngx_cycle->modules) {
+        ngx_uint_t     i;
+        ngx_module_t  *m;
+
+        for (i = 0; ngx_cycle->modules[i]; i++) {
+            m = ngx_cycle->modules[i];
+
+            if (m != (ngx_module_t *) &ngx_http_xngin_module
+                && m->name
+                && ngx_strcmp(m->name, "ngx_http_xngin_module") == 0)
+            {
+                ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                    "a reload with master_process off cannot replace "
+                    "the xngin module binary: the running cycle's agent "
+                    "connections still count into its stats zone; "
+                    "restart nginx to upgrade the module");
+                return NGX_ERROR;
+            }
+        }
+    }
 
     h = ngx_array_push(&cmcf->phases[NGX_HTTP_ACCESS_PHASE].handlers);
     if (h == NULL) {
@@ -1739,6 +1860,10 @@ ngx_http_xngin_init(ngx_conf_t *cf)
     }
 
     if (ngx_http_xngin_check_conns(cf) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
+    if (ngx_http_xngin_stats_zone_add(cf, mmcf) != NGX_OK) {
         return NGX_ERROR;
     }
 
@@ -1831,6 +1956,13 @@ ngx_http_xngin_timeout_check(ngx_conf_t *cf, void *post, void *data)
 }
 
 
+/* the config whose agent conns this process runs (init_process).  With
+   master_process off a reload leaves it running: nginx keeps the old
+   cycle with its connections and timers, and runs no init_process for
+   the new one */
+static ngx_http_xngin_main_conf_t  *ngx_http_xngin_running;
+
+
 /* listeners + ls->handler only exist after ngx_http_optimize_servers,
    which runs after http postconfig — hook the ls swap at init_module */
 static ngx_int_t
@@ -1840,7 +1972,63 @@ ngx_http_xngin_init_module(ngx_cycle_t *cycle)
         return NGX_ERROR;
     }
 
+    /* a reload with master_process off, past the point where it can
+       fail: the old xngin_stats zone is unmapped next when the new
+       config resizes or drops it */
+    if (ngx_process == NGX_PROCESS_SINGLE && ngx_http_xngin_running) {
+        ngx_http_xngin_stats_detach(ngx_http_xngin_running);
+    }
+
     return NGX_OK;
+}
+
+
+/* master_process off: once a reload leaves the running config's cycle
+   without an open connection (no listening socket, its agents down),
+   ngx_clean_old_cycles frees that cycle's pool with the config in it.
+   Its conn and resolve timers would fire into the freed pool, and a
+   later reload or the stop would reach it through
+   ngx_http_xngin_running: cancel them and forget the config first */
+static void
+ngx_http_xngin_running_cleanup(void *data)
+{
+    ngx_http_xngin_main_conf_t  *mmcf = data;
+
+    ngx_uint_t                   i, j;
+    ngx_http_xngin_group_t     **g;
+    ngx_http_xngin_agent_t      *a;
+
+    if (ngx_http_xngin_running != mmcf) {
+        /* exit_process ran */
+        return;
+    }
+
+    ngx_http_xngin_running = NULL;
+
+    /* no gauge release: the reload took the config off the zone, or
+       dropped the module and with it the zone */
+    ngx_http_xngin_conn_free_worker(mmcf, (ngx_cycle_t *) ngx_cycle);
+
+    if (mmcf->groups == NULL) {
+        return;
+    }
+
+    g = mmcf->groups->elts;
+
+    for (i = 0; i < mmcf->groups->nelts; i++) {
+        if (g[i]->resolve_timer && g[i]->resolve_timer->timer_set) {
+            ngx_del_timer(g[i]->resolve_timer);
+        }
+
+        a = g[i]->agents.elts;
+        for (j = 0; j < g[i]->agents.nelts; j++) {
+            if (a[j].rctx) {
+                ngx_resolve_name_done(a[j].rctx);
+                a[j].rctx = NULL;
+                a[j].resolving = 0;
+            }
+        }
+    }
 }
 
 
@@ -1848,6 +2036,7 @@ static ngx_int_t
 ngx_http_xngin_init_process(ngx_cycle_t *cycle)
 {
     ngx_http_xngin_main_conf_t *mmcf;
+    ngx_pool_cleanup_t         *cln;
 
     if (ngx_process != NGX_PROCESS_WORKER
         && ngx_process != NGX_PROCESS_SINGLE)
@@ -1860,6 +2049,22 @@ ngx_http_xngin_init_process(ngx_cycle_t *cycle)
         return NGX_OK;
     }
 
+    /* before the conns exist: they publish into the slots */
+    ngx_http_xngin_gauges_claim(mmcf, cycle);
+
+    ngx_http_xngin_running = mmcf;
+
+    if (ngx_process == NGX_PROCESS_SINGLE) {
+        /* added after load_module's: runs before the module's unload */
+        cln = ngx_pool_cleanup_add(cycle->pool, 0);
+        if (cln == NULL) {
+            return NGX_ERROR;
+        }
+
+        cln->handler = ngx_http_xngin_running_cleanup;
+        cln->data = mmcf;
+    }
+
     return ngx_http_xngin_conn_init_worker(mmcf, cycle);
 }
 
@@ -1869,12 +2074,17 @@ ngx_http_xngin_exit_process(ngx_cycle_t *cycle)
 {
     ngx_http_xngin_main_conf_t *mmcf;
 
-    mmcf = ngx_http_cycle_get_module_main_conf(cycle, ngx_http_xngin_module);
+    /* the running config, not the cycle's: with master_process off
+       the cycle may be a reload's, whose conns were never started */
+    mmcf = ngx_http_xngin_running;
     if (mmcf == NULL) {
         return;
     }
 
+    ngx_http_xngin_running = NULL;
+
     ngx_http_xngin_conn_free_worker(mmcf, cycle);
+    ngx_http_xngin_gauges_release(mmcf);
 }
 
 
@@ -2557,7 +2767,7 @@ ngx_http_xngin_advance(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
             }
 
             ngx_http_xngin_park(ctx, g);
-            g->held++;
+            (void) ngx_http_xngin_stat_inc(&g->stats->held);
 
         } else if (rc != NGX_OK) {
             ngx_str_set(&ctx->error, "down");
@@ -2565,7 +2775,7 @@ ngx_http_xngin_advance(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
             if (ctx->async) {
                 /* shed the notify — every conn is full, down, or over
                    its send-queue high-water; count it for status */
-                g->shed++;
+                (void) ngx_http_xngin_stat_inc(&g->stats->shed);
                 ctx->step++;   /* async can't block — move on */
                 continue;
             }
@@ -3097,6 +3307,47 @@ ngx_http_xngin_var_us(ngx_http_request_t *r,
 
     v->len = ngx_sprintf(p, "%L", *field) - p;
     v->data = p;
+    v->valid = 1;
+    v->no_cacheable = 0;
+    v->not_found = 0;
+    return NGX_OK;
+}
+
+
+/* the response tap's outcome so far (ngx_http_xngin_tap_e); not found
+   without a tap.  Read from the ctx of the request it is evaluated on:
+   taps run on the main request only, so a subrequest (or a request
+   whose ctx an internal redirect cleared) has none */
+static ngx_int_t
+ngx_http_xngin_var_tap(ngx_http_request_t *r,
+    ngx_http_variable_value_t *v, uintptr_t data)
+{
+    ngx_http_xngin_ctx_t  *ctx = ngx_http_xngin_get_ctx(r, v);
+    ngx_str_t             *s;
+
+    static ngx_str_t  names[] = {
+        ngx_null_string,                /* NGX_HTTP_XNGIN_TAP_NONE */
+        ngx_string("dropped"),
+        ngx_string("sent"),
+        ngx_string("aborted"),
+        ngx_string("done"),             /* + NGX_HTTP_XNGIN_TRUNC_* */
+        ngx_string("trunc_cap"),
+        ngx_string("trunc_file"),
+        ngx_string("trunc_queue"),
+        ngx_string("trunc_timeout")
+    };
+
+    if (ctx == NULL || ctx->tap_outcome == NGX_HTTP_XNGIN_TAP_NONE
+        || ctx->tap_outcome >= sizeof(names) / sizeof(names[0]))
+    {
+        v->not_found = 1;
+        return NGX_OK;
+    }
+
+    s = &names[ctx->tap_outcome];
+
+    v->data = s->data;
+    v->len = s->len;
     v->valid = 1;
     v->no_cacheable = 0;
     v->not_found = 0;

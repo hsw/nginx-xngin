@@ -15,6 +15,7 @@ import pytest
 from resp_path_util import http_resp, raw_backend, raw_exchange  # noqa
 from resp_tap_util import (FRAME, Backend, group_stat, raw_get,
                            res_streams, wait_stats)
+import stacklib
 from stacklib import HAVE_EARLY_HINTS, HAVE_SLICE, free_port
 
 ALLOW = {"default": {"action": "allow"}, "rules": []}
@@ -457,6 +458,8 @@ def test_tap_open_taps_stop_at_half_the_send_queue(stack):
         assert "err=down" not in s.access_log()
         assert g["tap_sent"] == n + 1 and g["tap_dropped"] == 0, g
         assert g["tap_trunc"] > 0, g
+        # every cut is at the send queue (the body fits the cap)
+        assert g["tap_trunc_queue"] == g["tap_trunc"], g
         q = g["agents"][0]["conns"][0]["out_bytes"]
         assert q < 512 * 1024 // 2, q
         _, rs = _one(s, "/t/big", timeout=30, n=n)
@@ -488,12 +491,21 @@ def _tap(stack, routes, extra="", agents_rules=None, path="/t/",
 
 def _one(s, uri, timeout=5.0, n=1):
     """stats once n tapped streams for uri have finished (LAST or ABORT):
-    the client's response completes before the agent drains its copy"""
+    the client's response completes before the agent drains its copy.
+    Callers also bound absence checks by it (a tap of an earlier request
+    came in first), which holds on one agent conn only"""
+    assert s.keepalive == 1, "one agent conn needed, see the docstring"
     st = wait_stats(s.agents[0], lambda x: sum(
         uri in (r.get("uri") or "") and (r["last"] or r["aborted"])
         for r in x["res_streams"]) >= n, timeout)
     rs = [r for r in st.get("res_streams", []) if uri in (r.get("uri") or "")]
     return st, rs
+
+
+def _wait_lines(s, name, n):
+    """lines of log file *name* once it has *n*"""
+    return s.wait_log(lambda log: len(log.splitlines()) >= n,
+                      name=name).splitlines()
 
 
 def _slow_client(port, path):
@@ -595,27 +607,48 @@ def test_tap_prefix_truncated_cl_chunked_close(stack):
         be.close()
 
 
-@pytest.mark.parametrize("sendfile", ["off", "on"])
-def test_tap_body_over_proxy_buffers_temp_file(stack, sendfile):
+@pytest.mark.parametrize("mode", ["sendfile_off", "sendfile_off_timeout",
+                                  "sendfile_on", "no_temp_file",
+                                  "no_temp_file_timeout"])
+def test_tap_body_over_proxy_buffers_temp_file(stack, mode):
     """upstream faster than the client: the proxied body spills to a
-    temp file.  nginx reads it back into memory for the tap (with
-    sendfile on too: a tapped upstream response asks for memory bufs),
-    so the agent gets the whole prefix"""
+    temp file.  sendfile off: nginx reads it back into memory, at the
+    client's pace, and the tap copies the whole prefix unless the client
+    holds it past xngin_tap_timeout; sendfile on: the copy ends at the
+    first file-backed buf (LAST|TRUNCATED, counted in tap_trunc), the
+    tap never reads the file.  proxy_max_temp_file_size 0: nothing spills, nginx
+    reads the upstream at the client's pace and the tap copies it all,
+    unless the client holds it past xngin_tap_timeout, which ends it
+    LAST|TRUNCATED.  The client gets the same bytes in each case"""
     src = _big_html() * 40          # ~8 MiB: beyond loopback buffering
+    no_temp = mode.startswith("no_temp_file")
+    temp = "0" if no_temp else "10m"
+    tmo = " xngin_tap_timeout 300ms;" if mode.endswith("_timeout") else ""
+    sendfile = "off" if mode.startswith("sendfile_off") else "on"
     be, s = _tap(stack, {"/t/tf": {"headers": {"Content-Type": "text/html"},
                                    "body": src}},
                  extra="proxy_buffers 4 4k; proxy_buffer_size 4k; "
-                       "proxy_max_temp_file_size 10m; "
+                       f"proxy_max_temp_file_size {temp}; "
                        f"proxy_temp_file_write_size 8k; sendfile {sendfile};"
-                       " xngin_res_body_max 16m;")
+                       " xngin_res_body_max 16m;" + tmo)
     try:
         c = _slow_client(s.listen_port, "/t/tf")
         time.sleep(1.0)            # let nginx spill to the temp file
         assert _drain(c) == src
         # the proxied body went through a temp file (warn level)
-        assert "buffered to a temporary file" in s.error_log()
-        _check_prefix(s, "/t/tf", src, cap=16 << 20)
-        assert group_stat(s)["tap_trunc"] == 0
+        spilled = "buffered to a temporary file" in s.error_log()
+        assert spilled == (not no_temp)
+        if mode in ("sendfile_off", "no_temp_file"):
+            _check_prefix(s, "/t/tf", src, cap=16 << 20)
+            assert group_stat(s)["tap_trunc"] == 0
+            return
+        _, rs = _one(s, "/t/tf")
+        assert len(rs) == 1, rs
+        r = rs[0]
+        assert r["last"] and r["trunc"] and not r["aborted"], r
+        assert r["len"] < len(src), r["len"]
+        assert r["sha"] == hashlib.sha256(src[:r["len"]]).hexdigest()
+        assert group_stat(s)["tap_trunc"] == 1
     finally:
         be.close()
 
@@ -683,10 +716,12 @@ def test_tap_mime_filter(stack):
     try:
         for u in routes:
             assert raw_get(s.listen_port, u)[0] == 200
-        _one(s, "/t/json")
-        time.sleep(0.7)
-        uris = [r["uri"] for r in res_streams(s.agents[0])]
-        assert sorted(uris) == ["/t/html", "/t/json"]
+        # one agent conn: a tap of an earlier response would have come
+        # in before the last one's stream
+        st, (js,) = _one(s, "/t/json")
+        assert js["last"] and not js["aborted"], js
+        uris = [r["uri"] for r in st["res_streams"]]
+        assert sorted(uris) == ["/t/html", "/t/json"], uris
     finally:
         be.close()
 
@@ -748,8 +783,10 @@ def test_hold_mode_types_filter(stack):
             "xngin_response_types text/html;")).start()
         for u in routes:
             assert s.request(u)[0] == 200
-        time.sleep(0.7)
-        uris = sorted(r["uri"] for r in res_streams(s.agents[0]))
+        # hold mode: /t/html's stream was in before its response; one
+        # agent conn: a /t/png stream would have come in before it
+        uris = sorted(r["uri"]
+                      for r in s.agents[0].fresh_stats()["res_streams"])
         assert uris == ["/t/html"]
     finally:
         be.close()
@@ -769,8 +806,8 @@ def test_hold_mode_types_http_level(stack):
                                   "xngin_response on;")).start()
         for u in routes:
             assert s.request(u)[0] == 200
-        time.sleep(0.7)
-        uris = sorted(r["uri"] for r in res_streams(s.agents[0]))
+        uris = sorted(r["uri"]
+                      for r in s.agents[0].fresh_stats()["res_streams"])
         assert uris == ["/t/html"]
     finally:
         be.close()
@@ -816,13 +853,16 @@ def test_tap_skips_head_204_304(stack):
         assert raw_get(s.listen_port, "/t/nm")[0] == 304
         assert raw_get(s.listen_port, "/t/pr")[0] == 206
         assert raw_get(s.listen_port, "/t/p")[0] == 200
-        _one(s, "/t/p", n=2)
-        time.sleep(0.7)
-        rs = res_streams(s.agents[0])
-        assert [(r["uri"]) for r in rs] == ["/t/pr", "/t/p"]
+        # one agent conn: a tap of the HEAD, 204 or 304 would have come
+        # in before the final GET's stream ends
+        st = wait_stats(s.agents[0], lambda x: any(
+            r["uri"] == "/t/p" and r["last"] for r in x["res_streams"]))
+        rs = st["res_streams"]
+        assert [(r["uri"]) for r in rs] == ["/t/pr", "/t/p"], rs
         pr, p = rs
         assert pr["status"] == 206 and pr["last"], pr
         assert pr["len"] == pr["body_len"] == pr["content_length"] == 10
+        assert p["last"] and not p["aborted"], p
         assert p["len"] == len(HTML)
     finally:
         be.close()
@@ -1418,7 +1458,7 @@ def test_tap_proxied_precondition_failed_static_page(stack, tmp_path):
     validators of those only) goes to an error_page static file while
     the upstream that answered is still live: the file is a local body,
     tapped like any static file with sendfile on (headers and an empty
-    LAST|TRUNCATED), not read into memory as an upstream body"""
+    LAST|TRUNCATED)"""
     d = tmp_path / "www"
     d.mkdir()
     (d / "p.html").write_bytes(HTML)
@@ -1492,12 +1532,13 @@ def test_tap_skips_own_deny_error_page(stack, target):
         assert st == 403 and body == b"<html>denied</html>"
         # the same page reached directly is an ordinary tapped response
         assert raw_get(s.listen_port, "/err.html")[0] == 200
-        _one(s, "/err.html")
-        time.sleep(0.7)
-        st = s.agents[0].stats()
+        # one agent conn: a tap of the denied request's error page
+        # would have come in before the direct page's stream
+        st, (ep,) = _one(s, "/err.html")
+        assert ep["last"] and not ep["aborted"], ep
         # the denied request's NOTIFY + the direct page's tap
         assert st["notifies"] == 2 and st["res_notifies"] == 1, st
-        assert [r["uri"] for r in res_streams(s.agents[0])] == ["/err.html"]
+        assert [r["uri"] for r in st["res_streams"]] == ["/err.html"]
     finally:
         be.close()
 
@@ -1676,8 +1717,7 @@ def test_tap_early_mutating_verdict_changes_nothing(stack, verdict):
         assert not r["last"] and not r["aborted"], r
         assert st["verdicts"] == 1 and st["aborts"] == 0, st
         assert st["body_bytes"] < 64 * 1024, st["body_bytes"]
-        with open(os.path.join(s.root, "logs", "ev.log")) as f:
-            lines = dict(l.split(" ", 1) for l in f.read().splitlines())
+        lines = dict(l.split(" ", 1) for l in _wait_lines(s, "ev.log", 2))
         assert lines["/async/ev"] == lines["/off/ev"], lines
         g = group_stat(s)
         assert g["tap_sent"] == 1 and g["tap_trunc"] == 0, g
@@ -1840,30 +1880,35 @@ def test_tap_redirect_after_mirror_subrequest(stack):
             "error_page 404 =200 /page.html; "
             f"proxy_pass http://127.0.0.1:{be.port}; }}\n"
             "location = /m { internal; xngin_enable on; xngin_group waf; "
+            f"log_subrequest on; {stacklib.URI_LOG} "
             f"proxy_pass http://127.0.0.1:{be.port}/mirror; }}\n"
             "location = /page.html { xngin_response async; "
             "xngin_response_group waf; default_type text/html; "
-            "return 200 \"<html>page</html>\"; }\n")).start()
+            "return 200 \"<html>page</html>\"; }\n"),
+            main_extra=stacklib.URI_LOG_FORMAT).start()
         st, _, body, _ = raw_get(s.listen_port, "/t/p")
         assert st == 200 and body == b"<html>page</html>"
         stats, rs = _one(s, "/")         # NOTIFY uri: the original
         assert len(rs) == 1 and rs[0]["async"], rs
         assert rs[0]["len"] == len(b"<html>page</html>"), rs
-        time.sleep(0.7)
-        # the mirror's request NOTIFY (denied) and the tap
-        stats = s.agents[0].stats()
+        # the mirror's request NOTIFY (denied) and the tap; one agent
+        # conn: the mirror's NOTIFY came in before the tap's stream
         assert stats["notifies"] == 2 and stats["res_notifies"] == 1, stats
+        # the mirror is done, denied: it would have hit the backend
+        # before its log line
+        log = s.wait_log(lambda log: stacklib.uri_lines(log, "/m"),
+                         name="uri.log")
+        assert stacklib.uri_lines(log, "/m") == ["/m 403"], log
         assert not any(h[1] == "/mirror" for h in be.hits), be.hits
     finally:
         be.close()
 
 
-def test_tap_response_group_gets_resolver(stack):
+def test_tap_response_group_gets_resolver(dns_stub, stack):
     """a group referenced only by xngin_response_group still gets the
     resolver for `server ... resolve`: its agent comes up once DNS
     answers and taps reach it"""
-    from test_integration import _DnsStub
-    dns = _DnsStub(lambda: "127.0.0.1")
+    dns = dns_stub(lambda: "127.0.0.1")
     be = Backend({"/r/p": {"headers": {"Content-Type": "text/html"},
                            "body": HTML}})
     try:
@@ -2073,6 +2118,9 @@ def _inspected_under_load(s, path, secs, size):
     return sts, len(lat), lat[len(lat) // 2], bad
 
 
+# serial: the off and tap phases run one after the other, so other xdist
+# workers' load landing on one phase skews the latency compare
+@pytest.mark.serial
 @pytest.mark.parametrize("groups", ["shared", "separate"])
 def test_tap_load_leaves_request_inspection_alone(stack, groups):
     """taps on the group that also inspects requests (default 50ms
@@ -2303,9 +2351,7 @@ def test_tap_log_vars_same_as_off(stack):
             assert raw_get(s.listen_port, f"/{p}/a")[2] == HTML
         _one(s, "/a/a")
         _one(s, "/r/a")
-        time.sleep(0.3)
-        with open(os.path.join(s.root, "logs", "xv.log")) as f:
-            lines = dict(l.split(" ", 1) for l in f.read().splitlines())
+        lines = dict(l.split(" ", 1) for l in _wait_lines(s, "xv.log", 3))
         assert lines["/a/a"] == lines["/o/a"], lines
         assert "score=- " in lines["/a/a"] and "cache=- " in lines["/a/a"]
         r = dict(kv.split("=", 1) for kv in lines["/r/a"].split())
@@ -2340,9 +2386,7 @@ def test_tap_vars_and_key_leave_log_as_off(stack):
             assert raw_get(s.listen_port, f"/{p}/a")[2] == HTML
         _, (r,) = _one(s, "/a/a")
         assert r["last"] and "vars" in r["keys"], r
-        time.sleep(0.3)
-        with open(os.path.join(s.root, "logs", "lv.log")) as f:
-            lines = dict(l.split(" ", 1) for l in f.read().splitlines())
+        lines = dict(l.split(" ", 1) for l in _wait_lines(s, "lv.log", 2))
         assert lines["/o/a"] == "yes yes", lines
         assert lines["/a/a"] == lines["/o/a"], lines
     finally:
@@ -2374,9 +2418,7 @@ def test_tap_keeps_request_id(stack):
         lr = stats["last_response"]
         assert lr["uri"] == "/rid/a", lr
         assert dict(lr["kvs"]["vars"]).get("rid") == rid, (lr, rid)
-        time.sleep(0.3)
-        with open(os.path.join(s.root, "logs", "rid.log")) as f:
-            assert f.read().splitlines() == [f"/rid/a {rid}"]
+        assert _wait_lines(s, "rid.log", 1) == [f"/rid/a {rid}"]
     finally:
         be.close()
 
@@ -2408,9 +2450,7 @@ def test_tap_var_map_leaves_location_captures(stack):
         stats, (r,) = _one(s, "/a/rx/part")
         assert r["last"], r
         assert dict(stats["last_response"]["kvs"]["vars"]).get("m") == "rx"
-        time.sleep(0.3)
-        with open(os.path.join(s.root, "logs", "rx.log")) as f:
-            lines = f.read().splitlines()
+        lines = _wait_lines(s, "rx.log", 2)
         assert lines == ["/o/rx/part part", "/a/rx/part part"], lines
     finally:
         be.close()
@@ -2440,9 +2480,10 @@ def test_tap_skips_sliced_responses(stack, tmp_path):
         st, _, body, _ = raw_get(s.listen_port, "/sl/f.html")
         assert st == 200 and body == data
     assert raw_get(s.listen_port, "/un/f.html")[2] == data
+    # one agent conn: a tap of a sliced response would have come in
+    # before the /un/ stream
     _, (r,) = _one(s, "/un/f.html")
     assert r["len"] == len(data) and r["last"] and not r["trunc"], r
-    time.sleep(0.3)
     assert res_streams(s.agents[0], "/sl/") == []
     g = group_stat(s)
     assert g["tap_sent"] == 1 and g["tap_dropped"] == 0, g

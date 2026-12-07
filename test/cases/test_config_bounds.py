@@ -3,8 +3,7 @@ weight=, the agent conns all groups open per worker against
 worker_connections (512 in the harness), the per-conn stream count
 (`max_streams`, which sizes each conn's stream table), and the verdict
 and tap timeouts; also the `xngin_res_range` keywords.
-Each bad value fails `nginx -t`; the boundary value passes.
-Also the parsing of `xngin_response_cached` (on|off at every level)."""
+Each bad value fails `nginx -t`; the boundary value passes."""
 
 import subprocess
 
@@ -157,30 +156,6 @@ def test_tap_timeout_bounds_accepted(stack, value):
     # server level, as xngin_response
     _ok(stack(agents_rules=[rules()],
               srv_extra=f"xngin_tap_timeout {value};"))
-
-
-def _cached_loc(value):
-    return (f"location /tap/ {{ xngin_response async; "
-            f"xngin_response_group waf; xngin_response_cached {value}; "
-            f"proxy_pass http://127.0.0.1:1; }}")
-
-
-@pytest.mark.parametrize("level", ["http", "server", "location"])
-@pytest.mark.parametrize("value", ["on", "off"])
-def test_response_cached_accepted(stack, level, value):
-    d = f"xngin_response_cached {value};"
-    if level == "http":
-        kw = {"main_extra": d}
-    elif level == "server":
-        kw = {"srv_extra": d}
-    else:
-        kw = {"loc_blocks": _cached_loc(value)}
-    _ok(stack(agents_rules=[rules()], **kw))
-
-
-def test_response_cached_invalid_rejected(stack):
-    _fails(stack(agents_rules=[rules()], loc_blocks=_cached_loc("yes")),
-           "invalid value")
 
 
 def _res_range(*values):
