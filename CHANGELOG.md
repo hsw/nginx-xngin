@@ -380,6 +380,11 @@
   with pytest-xdist (`-n 4`, then the `serial`-marked tests alone) and
   caches the example agents' Rust build; `XNGIN_PORT_RANGE` gives a
   parallel run its own ports (CONTRIBUTING.md)
+- The `http-response` NOTIFY carries `ja4` and `ja4one` only under
+  `xngin_tls_inspect`, as SPEC §4.5 says and as the request NOTIFY
+  already did. A server that captures the ClientHello only for
+  `xngin_h2_inspect` or `xngin_tls_deny` sent both in the response
+  NOTIFY and no longer does
 
 ### Fixed
 - `xngin_response on` passed a response uninspected as a streamed one
