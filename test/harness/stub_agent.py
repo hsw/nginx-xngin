@@ -28,9 +28,11 @@ garbage (send malformed bytes instead of a frame), raw_hex (send these
 exact bytes instead of a verdict), hold (keep the verdict back and send
 it in one write with the next request verdict on the conn); response
 rules also take stall_ms (stop reading the conn for that long, then
-resume). control: CONTROL ops sent after the verdict; with control_once
-the rule sends them on its first match only, in the whole stub process
-(a NOTIFY the engine sends again after a timeout gets no second burst).
+resume). control: CONTROL ops sent after the verdict (an op's
+raw_kv_hex: pre-encoded KV entries appended to its payload); with
+control_once the rule sends them on its first match only, in the whole
+stub process (a NOTIFY the engine sends again after a timeout gets no
+second burst).
 after_hex: these exact bytes go out right after the verdict (and its
 controls), in the same write. then_held (with raw_hex): the verdicts
 held so far go out right after the raw bytes. held_after: the verdicts
@@ -45,6 +47,8 @@ Misbehaving-agent hooks (top-level rules keys):
       overrides "max_frame", "max_streams"; "close": close the conn
       right after AGENT_HELLO; "hello_again": {max_frame, max_streams}
       sends a second AGENT_HELLO right after the first
+  "hello_raw_kv_hex": "..."  pre-encoded KV entries at the end of every
+      AGENT_HELLO
   "ping_burst": {"count": N, "size": S, "stall": bool}  on SIGUSR1 every
       live conn sends N PINGs carrying S data bytes (after it stops
       reading when "stall"), then a frame of unassigned type 0x63 as an
@@ -81,10 +85,12 @@ class Stats:
         self.body_bytes = 0
         self.pings = 0
         self.conns = 0
+        self.live = []          # seqs of the conns open now
         self.aborts = 0
         self.hello = None
         self.last_response = None
         self.last_notify = None
+        self.last_request = None    # the last http-request NOTIFY
         self.controls = 0
         self.engine_hello = None
         self.last_body = None
@@ -100,6 +106,8 @@ class Stats:
         # NOTIFY size fields (body-len, content-length) not tagged UINT64
         self.size_not_u64 = 0
         self.last_size_types = None   # {name: tag} of the last NOTIFY
+        # {name: tag} of the address fields of the last NOTIFY
+        self.last_addr_types = None
         # per http-response stream log (last 200): async flag, response
         # headers, tapped/held body length + sha256, LAST/TRUNCATED/ABORT
         self.res_streams = []
@@ -111,6 +119,9 @@ class Stats:
         self.res_aborted = 0
         self.res_open = 0
         self.res_open_max = 0
+        # TLS listener: the SNI of each ClientHello (last 32), None for
+        # a ClientHello without one
+        self.tls_sni = []
 
 
 stats = Stats()
@@ -328,6 +339,8 @@ class Conn:
         p += xnap.enc_kv("capabilities", xnap.Raw(
             xnap.VT_UINT32, xnap.enc_varint(caps)))
         p += xnap.enc_kv("agent-id", "xnap-stub/1")
+        # rules.hello_raw_kv_hex: pre-encoded KV entries appended as is
+        p += bytes.fromhex(self.rules.get("hello_raw_kv_hex", ""))
         return xnap.enc_frame(xnap.FT_AGENT_HELLO, 0, 0, 0, bytes(p))
 
     async def ping_burst(self, burst):
@@ -355,6 +368,7 @@ class Conn:
         self.seq = stats.conns - 1
         self.w = writer
         live_conns.add(self)
+        stats.live = sorted(c.seq for c in live_conns)
         try:
             rcvbuf = self.rules.get("rcvbuf")
             if rcvbuf:
@@ -394,6 +408,7 @@ class Conn:
             pass
         finally:
             live_conns.discard(self)
+            stats.live = sorted(c.seq for c in live_conns)
             try:
                 writer.close()
             except Exception:
@@ -485,9 +500,13 @@ class Conn:
                 raise
             headers = xnap.headers_dict(kvs)
             kd = dict(kvs)
-            size_types = {k: v for k, v in fr.notify_types().items()
+            types = fr.notify_types()
+            size_types = {k: v for k, v in types.items()
                           if k in ("content-length", "body-len")}
             stats.last_size_types = size_types
+            stats.last_addr_types = {
+                k: v for k, v in types.items()
+                if k in ("src-ip", "dst-ip", "src-port", "dst-port")}
             stats.size_not_u64 += sum(v != xnap.VT_UINT64
                                       for v in size_types.values())
             if "ja4" in kd or "ch-raw" in kd or "h2-fp" in kd \
@@ -513,6 +532,8 @@ class Conn:
                     "quic-tp": quic_tp.hex(),
                 }
             stats.last_notify = kvs_json(kvs)
+            if msg == "http-request":
+                stats.last_request = stats.last_notify
             if msg == "http-response":
                 stats.res_notifies += 1
                 stats.last_response = {
@@ -621,6 +642,10 @@ class Conn:
                 if k == "ttl":
                     p += xnap.enc_kv("ttl", xnap.Raw(
                         xnap.VT_UINT32, xnap.enc_varint(v)))
+                    continue
+                if k == "raw_kv_hex":
+                    # pre-encoded KV entries, appended as is
+                    p += bytes.fromhex(v)
                     continue
                 if k == "ja4" and v == "$hello":
                     v = (stats.hello or {}).get("ja4", "")
@@ -878,6 +903,11 @@ async def main():
         if args.tls_client_ca:
             ctx.load_verify_locations(args.tls_client_ca)
             ctx.verify_mode = _ssl.CERT_REQUIRED
+
+        def sni(_sslobj, name, _ctx):
+            stats.tls_sni.append(name)
+            del stats.tls_sni[:-32]
+        ctx.sni_callback = sni
 
     async def cb(r, w):
         await Conn(rules).run(r, w)
