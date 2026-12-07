@@ -75,6 +75,22 @@ python3 -m pytest test/cases -q
   single-process reload ("worker_connections are not enough" — the event
   module's init_process never re-runs), so post-reload probes must check
   liveness, not served requests.
+  A single-process reload that swaps `load_module` to a DIFFERENT file
+  loads a second image whose statics are empty — it cannot detach the
+  running config, and the zone tag (the module object's address) differs,
+  so the old zone would be unmapped under live agent conns. The module
+  refuses such a reload at postconfiguration: `ngx_cycle` still points to
+  the running cycle through the whole parse (`cf->cycle` is the new one),
+  `cycle->modules` holds the images' own structs (no copy), so a scan for
+  a same-named module at a different address detects the replacement, and
+  a parse error aborts the reload harmlessly — `ngx_init_cycle` returning
+  NULL in the single-process loop just keeps the old cycle (unlike
+  init_module failure, which nginx treats as fatal). Only forward-
+  protection is possible: the check must exist in the NEW image, and a
+  reload that drops `load_module` entirely runs no xngin code at all
+  (documented xfail). macOS dyld does NOT dedupe plain `cp` copies of a
+  .so — they load as separate images, so the copy-based test exercises
+  the real hazard.
 - Socket read/write events carry `ngx_connection_t*` in `ev->data`; get the
   app ptr via `nc->data`. Timer events carry your own `ev->data`.
 - `ngx_http_read_client_request_body` returns NGX_OK on the fast path after

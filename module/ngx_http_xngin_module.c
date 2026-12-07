@@ -1752,6 +1752,38 @@ ngx_http_xngin_init(ngx_conf_t *cf)
     cmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_core_module);
     mmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_xngin_module);
 
+    /* master_process off: refuse a reload that replaces the module
+       binary.  A different file dlopen()s as a separate image whose
+       ngx_http_xngin_running is empty, so it cannot take the running
+       config off the zone; the tag mismatch (the module object's
+       address) then unmaps xngin_stats under the live agent conns.
+       Refusing at parse time aborts the reload and keeps the running
+       cycle — unlike init_module, whose failure nginx treats as
+       fatal.  cycle->modules holds the images' own module structs (no
+       copy — ngx_load_module reuses them), so the pointer comparison
+       tells a same-file reload from a replacement.  ngx_cycle is the
+       running (old) cycle through the whole parse */
+    if (ngx_process == NGX_PROCESS_SINGLE && ngx_cycle->modules) {
+        ngx_uint_t     i;
+        ngx_module_t  *m;
+
+        for (i = 0; ngx_cycle->modules[i]; i++) {
+            m = ngx_cycle->modules[i];
+
+            if (m != (ngx_module_t *) &ngx_http_xngin_module
+                && m->name
+                && ngx_strcmp(m->name, "ngx_http_xngin_module") == 0)
+            {
+                ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                    "a reload with master_process off cannot replace "
+                    "the xngin module binary: the running cycle's agent "
+                    "connections still count into its stats zone; "
+                    "restart nginx to upgrade the module");
+                return NGX_ERROR;
+            }
+        }
+    }
+
     h = ngx_array_push(&cmcf->phases[NGX_HTTP_ACCESS_PHASE].handlers);
     if (h == NULL) {
         return NGX_ERROR;

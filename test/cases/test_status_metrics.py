@@ -9,6 +9,7 @@ import http.client
 import json
 import os
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -1550,3 +1551,56 @@ http {{
     _single_reload(s, proc, conf)
     _stays_up(proc, 3.5, lambda: s.error_log()[-2000:])
     _quit(proc, lambda: s.error_log()[-2000:])
+
+
+@pytest.mark.skipif("ASAN_OPTIONS" in os.environ,
+                    reason="the unfixed crash writes a sanitizer report")
+@pytest.mark.skipif(not stacklib.MODULE_SO,
+                    reason="a static module cannot be replaced")
+def test_single_process_reload_module_replaced(stack, tmp_path):
+    """master_process off: a reload whose load_module points at a copy
+    of the module under another filename dlopen()s a second image —
+    its ngx_http_xngin_running is empty, so it cannot take the running
+    config off the zone, and the zone tag (the module object's
+    address) differs, so nginx would unmap xngin_stats under the live
+    agent conns.  The reload is therefore refused at parse time: the
+    running cycle keeps its config, counters and gauges stay reported,
+    and a graceful stop is clean"""
+    other = os.path.join(str(tmp_path), "ngx_http_xngin_module_next.so")
+    shutil.copy(stacklib.MODULE_SO, other)
+
+    s, proc = _single_stack(stack)
+    assert not s.worker_pids()
+
+    kc = http.client.HTTPConnection("127.0.0.1", s.listen_port, timeout=5)
+    st, body = _kget(kc, "/st")
+    assert st == 200 and "stats" not in _group(json.loads(body), DEAD), body
+
+    with open(s.conf) as f:
+        conf = f.read()
+    line = f"load_module {stacklib.MODULE_SO};"
+    assert line in conf
+    conf = conf.replace(line, f"load_module {other};", 1)
+    _single_reload(s, proc, conf)
+
+    _until(lambda: "cannot replace" in s.error_log(),
+           why=lambda: s.error_log()[-2000:])
+
+    # the old cycle's pings (one a second) and connect retries: the
+    # reload was refused before any of it committed, so the running
+    # config is still on the zone and counting
+    _stays_up(proc, 3.5, lambda: s.error_log()[-2000:])
+    kc2 = http.client.HTTPConnection("127.0.0.1", s.listen_port, timeout=5)
+    assert _kget(kc2, "/kshed/1")[0] == 200
+    _until(lambda: _group(json.loads(_kget(kc2, "/st")[1]), DEAD)["shed"] >= 1,
+           why=lambda: s.error_log()[-2000:])
+    st, body = _kget(kc2, "/st")
+    kc2.close()
+    kc.close()
+    doc = json.loads(body)
+    assert st == 200 and all("stats" not in g for g in doc["groups"]), body
+    _quit(proc, lambda: s.error_log()[-2000:])
+    bad = [l for l in s.error_log().splitlines()
+           if re.search(r"\[(emerg|alert)\]", l)
+           and "cannot replace" not in l]
+    assert not bad, s.error_log()
