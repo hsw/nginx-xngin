@@ -1,5 +1,13 @@
 name: CI
-on: [push, pull_request, merge_group]
+# push on main/tags only: a same-repo PR branch would otherwise run
+# every lane twice (once per event), and branch-only pushes get their
+# coverage from pull_request anyway
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  merge_group:
 
 # a superseded run on the same ref (e.g. a PR branch re-pushed) has
 # nothing to tell us — cancel it instead of running it out
