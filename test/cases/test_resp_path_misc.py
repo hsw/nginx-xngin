@@ -220,7 +220,7 @@ def test_head_no_response_round_trip(stack):
         assert buf.startswith(b"HTTP/1.1 200")
     # the request NOTIFYs prove the stats are flushed
     wait_stat(s.agents[0], "notifies", lambda v: (v or 0) >= 2)
-    assert (s.agents[0].stats().get("res_notifies") or 0) == 0
+    assert (s.agents[0].fresh_stats().get("res_notifies") or 0) == 0
 
 
 def test_directives_allowed_in_server_context(stack):

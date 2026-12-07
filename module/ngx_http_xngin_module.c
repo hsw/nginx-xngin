@@ -824,6 +824,16 @@ ngx_http_xngin_agent_group(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 
     value = cf->args->elts;
 
+    /* the verdict cache and the ban store keep the name with each
+       entry they store for the group */
+    if (value[1].len > XNGIN_GROUP_NAME_MAX) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "xngin_agent_group name is %uz bytes long, "
+                           "over the limit of %d", value[1].len,
+                           XNGIN_GROUP_NAME_MAX);
+        return NGX_CONF_ERROR;
+    }
+
     if (!ngx_http_xngin_utf8_valid(&value[1])) {
         return "name is not valid UTF-8";
     }
@@ -2506,9 +2516,8 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
             }
         }
         ctx->own_resp = 1;
-        if (ngx_http_discard_request_body(r) != NGX_OK) {
-            return NGX_HTTP_INTERNAL_SERVER_ERROR;
-        }
+        /* finalized as a stock deny is: the special response handler
+           discards the unread body after any error_page hop */
         ngx_http_finalize_request(r, NGX_HTTP_FORBIDDEN);
         return NGX_DONE;
     }
@@ -2539,8 +2548,11 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
         && r->headers_in.content_length_n > (off_t) lcf->body_max)
     {
         ctx->own_resp = 1;
+        /* as nginx's own 413 for client_max_body_size: the body is
+           not invited (no 100 Continue) and is drained */
+        r->expect_tested = 1;
         if (ngx_http_discard_request_body(r) != NGX_OK) {
-            return NGX_HTTP_INTERNAL_SERVER_ERROR;
+            r->keepalive = 0;
         }
         return NGX_HTTP_REQUEST_ENTITY_TOO_LARGE;
     }
@@ -2587,11 +2599,7 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
                        try_files fallbacks */
                     return ngx_http_xngin_terminal(r, ctx);
                 }
-                /* the unread client body must still be consumed or the
-                   next keep-alive request desynchronizes */
-                if (ngx_http_discard_request_body(r) != NGX_OK) {
-                    return NGX_HTTP_INTERNAL_SERVER_ERROR;
-                }
+                /* finalized as a live deny without a page is */
                 ngx_http_finalize_request(r, cstatus);
                 return NGX_DONE;
             }
@@ -2948,8 +2956,24 @@ ngx_http_xngin_terminal(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
     ngx_int_t  rc;
 
     if (ctx->deny_body.len) {
-        rc = ngx_http_xngin_deny_content(r);
+        /* a page of the module's own, sent like a content handler's:
+           the body the client still owes is discarded first, or the
+           next keep-alive request desynchronizes.  It is never invited
+           (no 100 Continue), and a body nginx can't parse (invalid
+           chunked) gets the discard's 400 instead of the page */
+        r->expect_tested = 1;
+        rc = ngx_http_discard_request_body(r);
+
+        if (rc == NGX_OK) {
+            rc = ngx_http_xngin_deny_content(r);
+        }
+
     } else {
+        /* a bare status is finalized as a stock deny is: the special
+           response handler discards the body after any error_page hop
+           (no 100 Continue, keepalive off when it can't be parsed, the
+           status kept), and a terminate-bound status (444, 408, 499)
+           closes without reading it */
         rc = ctx->status;
     }
 
@@ -3102,7 +3126,18 @@ ngx_http_xngin_resume(ngx_http_request_t *r, ngx_int_t status)
             return;
         }
 
-        (void) ngx_http_xngin_terminal(r, ctx);
+        {
+            ngx_connection_t *c = r->connection;
+
+            /* a terminate-bound finalize (408/444/499, NGX_ERROR from
+               the deny page write) only posts terminate_handler, as
+               above.  Resume always runs from a foreign event (verdict,
+               timer, agent conn), never inside this request's own
+               handler: an inline outcome returns through the phase
+               handler instead */
+            (void) ngx_http_xngin_terminal(r, ctx);
+            ngx_http_run_posted_requests(c);
+        }
         return;
     }
 
