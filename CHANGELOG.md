@@ -337,6 +337,11 @@
   parallel run its own ports (CONTRIBUTING.md)
 
 ### Fixed
+- A DISCON from an agent closed its conn without a word in error.log.
+  The engine now logs the agent, the DISCON's `code` and its `reason`
+  (cut at 256 bytes, bytes outside printable ASCII shown as `?`): at
+  info for code 0 (normal), at warn for any other code, for none, and
+  for a payload that does not decode
 - An allowed subrequest that was the active request (an
   `auth_request`, the first SSI include) was run a second time after
   the verdict resumed it. On freenginx 1.30 an included file served
