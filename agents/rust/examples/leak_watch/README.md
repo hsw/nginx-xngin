@@ -175,7 +175,7 @@ magic prefix).
 One line per hit (keys are sorted):
 
 ```json
-{"client_ip":"192.0.2.10","ct":"text/html","encoding":"gzip","host":"www.example.com","kind":"pm","matched":"Traceback (most recent call last)","method":"GET","request_id":"","status":500,"truncated":false,"ts":1764680000.123,"uri":"/orders?id=7","x_request_id":"4f6c1d2e9a0b"}
+{"client_ip":"192.0.2.10","ct":"text/html","encoding":"gzip","full_body":false,"host":"www.example.com","kind":"pm","matched":"Traceback (most recent call last)","method":"GET","request_id":"","status":500,"truncated":false,"ts":1764680000.123,"uri":"/orders?id=7","x_request_id":"4f6c1d2e9a0b"}
 ```
 
 | field | value |
@@ -192,6 +192,15 @@ One line per hit (keys are sorted):
 | `ct` | the response `Content-Type`; `""` without one |
 | `encoding` | the `Content-Encoding` as sent (e.g. `x-gzip`), or the sniffed coding; `""` for none |
 | `truncated` | the body was not scanned whole (see above) |
+| `full_body` | the NOTIFY carried `FULL_BODY`: the scanned body is the upstream body from byte 0, not the Range window of the client's 206, so the hit may lie outside the bytes the client got |
+
+The scanned bytes are the ones the engine copied, which are not always
+the ones the client got. Under `FULL_BODY` (a Range nginx answered from
+a live upstream's 200) they are the whole upstream body up to the cap,
+while `status` stays the client's 206. When the client goes away during
+a cacheable or `proxy_store` fetch, nginx completes the fetch, and the
+engine copies the body to its end: a hit may lie past what the client
+received.
 
 Fields from the client's bytes are JSON-escaped, invalid UTF-8 becomes
 U+FFFD, and U+0085, U+2028 and U+2029 are escaped too, so one event is

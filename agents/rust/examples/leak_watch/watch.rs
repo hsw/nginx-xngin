@@ -407,6 +407,7 @@ impl Sink {
             "ct": lossy(v.get_bytes("content-type")),
             "encoding": self.encoding,
             "truncated": truncated,
+            "full_body": v.full_body(),
         });
         // the client's own ID, first value; absent when the header was
         // not sent or filtered out of `req-headers`

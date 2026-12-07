@@ -1338,6 +1338,36 @@ async fn buffered_response_tap_is_unchanged() {
     assert_eq!(stats.taps_skipped(), 0);
 }
 
+/// Echoes `full_body` of the request `handle` saw.
+struct SeenFull;
+
+#[async_trait]
+impl AgentHandler for SeenFull {
+    async fn handle(&self, req: &Request) -> Verdict {
+        let mut v = Verdict::allow();
+        v.reason = Some(format!("{}|{}", req.async_mode, req.full_body));
+        v
+    }
+}
+
+#[tokio::test]
+async fn buffered_tap_reports_full_body() {
+    // NOTIFY FULL_BODY (a Range window nginx cut, tapped from byte 0)
+    // reaches `handle` as `full_body`; without the flag it is false
+    let mut c = spawn_conn(SeenFull);
+    handshake(&mut c).await;
+
+    send(&mut c, &resp_notify(1, "/f", TAP | FL_NOTIFY_FULL_BODY)).await;
+    send(&mut c, &body(1, FL_BODY_LAST, 0, b"whole")).await;
+    let fs = read_through(&mut c, FT_VERDICT, 1).await;
+    assert_eq!(reason_str(verdict_for(&fs, 1)), "true|true");
+
+    send(&mut c, &resp_notify(3, "/w", TAP)).await;
+    send(&mut c, &body(3, FL_BODY_LAST, 0, b"window")).await;
+    let fs = read_through(&mut c, FT_VERDICT, 3).await;
+    assert_eq!(reason_str(verdict_for(&fs, 3)), "true|false");
+}
+
 // ---------- tap slots: freed on time, never lost ----------
 
 /// ABORT frees a buffered tap's slot in the same read pass: a tap that

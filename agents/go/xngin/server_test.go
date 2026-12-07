@@ -430,6 +430,7 @@ func TestStreamContextCancelledAfterVerdict(t *testing.T) {
 type tapCall struct {
 	msg   string
 	async bool
+	full  bool
 	body  string
 	trunc bool
 }
@@ -440,8 +441,8 @@ type tapRecorder struct {
 }
 
 func (h tapRecorder) Handle(_ context.Context, r *Request) (*Verdict, error) {
-	h.calls <- tapCall{msg: r.Msg, async: r.Async, body: string(r.Body),
-		trunc: r.BodyTruncated}
+	h.calls <- tapCall{msg: r.Msg, async: r.Async, full: r.FullBody,
+		body: string(r.Body), trunc: r.BodyTruncated}
 	return Allow(), nil
 }
 
@@ -582,6 +583,30 @@ func TestAsyncResponseTapLastTruncated(t *testing.T) {
 		t.Fatalf("handler saw %+v, want %+v", c, want)
 	}
 	awaitFrame(t, ch, FrameVerdict)
+}
+
+// A NOTIFY flagged FULL_BODY (a Range window nginx cut, tapped from
+// byte 0) reaches the handler with FullBody set; without the flag it
+// is unset.
+func TestAsyncResponseTapFullBody(t *testing.T) {
+	for _, full := range []bool{true, false} {
+		h := tapRecorder{calls: make(chan tapCall, 4)}
+		a, ch, _ := tapConn(t, &Server{Handler: h})
+		n := tapNotify(1, true)
+		if full {
+			n.Flags |= FlagNotifyFullBody
+		}
+		send(t, a, n)
+		send(t, a, &Frame{Type: FrameBody, Flags: FlagBodyLast, SID: 1,
+			Payload: []byte("whole")})
+		c := awaitTapCall(t, h.calls)
+		want := tapCall{msg: "http-response", async: true, full: full,
+			body: "whole"}
+		if c != want {
+			t.Fatalf("full=%v: handler saw %+v, want %+v", full, c, want)
+		}
+		awaitFrame(t, ch, FrameVerdict)
+	}
 }
 
 // ABORT ends a tap before its copy did: the handler is never called

@@ -23,7 +23,7 @@ use common::{encode, gz, header, page, MAX_DECODED};
 use phrases::{Matcher, RE_WINDOW};
 use tap::{drive, event, pm_watch, watch_with, Notify, LIST};
 use watch::Watch;
-use xngin_rs::{AgentHandler, NotifyView, Request};
+use xngin_rs::{AgentHandler, NotifyView, Request, FL_NOTIFY_FULL_BODY};
 
 fn keys(e: &serde_json::Value) -> BTreeSet<String> {
     e.as_object().unwrap().keys().cloned().collect()
@@ -94,6 +94,7 @@ fn event_has_the_documented_fields_only() {
         "ct",
         "encoding",
         "truncated",
+        "full_body",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -111,6 +112,22 @@ fn event_has_the_documented_fields_only() {
     assert_eq!(e["x_request_id"], "req-7f3a");
     // no rule id, no message: a single rule needs neither
     assert!(e.get("rule").is_none() && e.get("msg").is_none());
+}
+
+#[test]
+fn full_body_from_the_notify_flag() {
+    // FULL_BODY: the scanned body is the upstream body from byte 0, not
+    // the client's 206 window; the event says so
+    let p = page_with(b"Fatal error");
+    for full in [false, true] {
+        let mut n = Notify::default();
+        if full {
+            n.flags |= FL_NOTIFY_FULL_BODY;
+        }
+        let (w, rx) = pm_watch();
+        assert!(sink(&w, &n, &p, 1000));
+        assert_eq!(event(&rx)["full_body"], full, "{full}");
+    }
 }
 
 #[test]

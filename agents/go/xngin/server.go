@@ -33,6 +33,11 @@ type Request struct {
 	Body []byte
 	// Async is true when the engine flagged NOTIFY ASYNC.
 	Async bool
+	// FullBody is true when the engine flagged NOTIFY FULL_BODY: the
+	// BODY frames carry the upstream body from byte 0, not the Range
+	// window the client gets (status 206); content-length and body-len
+	// give the full upstream length (SPEC §4.5.1).
+	FullBody bool
 	// BodyTruncated reports the body is not complete: the NOTIFY
 	// carried body-truncated (over xngin_body_max, or no capture ran at
 	// all, so Body may be empty; SPEC §4.1), or the last BODY frame was
@@ -542,6 +547,7 @@ func (s *Server) serveConn(c net.Conn) {
 					req: &Request{
 						Msg: msg, Fields: fields, Header: hdrs,
 						Async:         fr.flags&FlagNotifyAsync != 0,
+						FullBody:      fr.flags&FlagNotifyFullBody != 0,
 						BodyTruncated: trunc,
 					},
 					ctx:    ctx,
