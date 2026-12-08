@@ -2607,9 +2607,11 @@ def test_reresolve_of_connecting_conn_still_holds(dns_stub, stack):
               group_extra="resolve_interval 5s;",
               main_extra=f"resolver 127.0.0.1:{dns.port} valid=1s;",
               timeout="3s", loglevel="notice", agent_ready=False)
-    # listens but never accepts: the connect completes, HELLO never comes
+    # listens but never accepts: the connect completes, HELLO never comes.
+    # SO_REUSEADDR, as the stub sets it: the harness holds the port
     silent = socket.socket()
     try:
+        silent.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         silent.bind(("127.0.0.2", s.agents[0].port))
         silent.listen(8)
         s.start()

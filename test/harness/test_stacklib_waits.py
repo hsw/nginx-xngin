@@ -228,6 +228,23 @@ def agent(tmp_path):
         pass
 
 
+def test_wait_agents_timeout_shows_nginx_state_and_error_log(tmp_path):
+    """the "agent conns not ready" failure carries the end of nginx's
+    error.log and whether the master runs: a CI job log has no other
+    copy of them"""
+    s = _stack(tmp_path)
+    s.agents[0].proc = FakeLauncher(None)      # the agent still runs
+    with open(os.path.join(s.root, "logs", "error.log"), "w") as f:
+        f.write("x" * 6000 + "\n[emerg] bind() to 0.0.0.0:1 failed\n")
+    with pytest.raises(RuntimeError) as e:
+        s.wait_agents(timeout=0.1)
+    msg = str(e.value)
+    assert msg.startswith("agent conns not ready after 0.1s"), msg
+    assert "no master pid" in msg, msg
+    assert msg.endswith("[emerg] bind() to 0.0.0.0:1 failed\n"), msg
+    assert len(msg) < 5000, len(msg)
+
+
 def test_agent_start_is_synchronous(tmp_path, agent):
     agent.start(str(tmp_path))
     assert os.path.exists(agent.stats_file)
