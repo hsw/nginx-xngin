@@ -94,6 +94,15 @@ class RecordReader:
             self.buf += d
         return True
 
+    def is_fastcgi(self):
+        """the first record header opens a FastCGI request: version 1,
+        BEGIN_REQUEST, its 8-byte body (False at EOF before a whole
+        header, or on other bytes)"""
+        if not self._need(_HDR.size):
+            return False
+        version, rtype, _, clen, _ = _HDR.unpack(self.buf[:_HDR.size])
+        return version == VERSION and rtype == BEGIN_REQUEST and clen == 8
+
     def read(self):
         """(type, request id, content) or None at EOF"""
         if not self._need(_HDR.size):
@@ -160,7 +169,10 @@ class FcgiResponder:
     STDOUT nor END_REQUEST (the caller closes the connection).  tail:
     raw bytes sent after the records of a short reply, before the close
     (a malformed record header, say).
-    conns counts the connections served, requests lists (connection
+    conns counts the connections served: those whose first record
+    header is a BEGIN_REQUEST.  Any other connection (one that sends
+    nothing, or another protocol from a process that dialed this port)
+    is closed unserved and not counted.  requests lists (connection
     number, params) per request, held the paths whose END_REQUEST is
     being held back (end_delay), done the paths whose reply went out in
     full."""
@@ -173,9 +185,14 @@ class FcgiResponder:
         self.done = []
 
     def __call__(self, c, _req=None):
+        rd = RecordReader(c)
+        try:
+            if not rd.is_fastcgi():
+                return
+        except OSError:
+            return
         self.conns += 1
         conn = self.conns
-        rd = RecordReader(c)
         try:
             while True:
                 req = self._read_request(rd)
