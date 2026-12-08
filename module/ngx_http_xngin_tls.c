@@ -516,25 +516,68 @@ ngx_http_xngin_sha256_hex12(const u_char *data, size_t len, u_char out[13])
 
 /* parse-once state for JA4/JA4one — stashed on hello->ja4_parse so a
    lazy second emit (e.g. $xngin_ja4one after $xngin_ja4) never
-   re-parses the ClientHello */
+   re-parses the ClientHello.  Only the heads and hashes are kept: the
+   sorted lists and their joined text are as large as the hello's and
+   are freed before the parse returns */
 typedef struct {
-    u_char    *e_raw;   /* sorted JA4_c ext list, "%04xd,"-joined */
-    size_t     e_len;
-    u_char    *d_raw;   /* sorted sig-algs list */
-    size_t     d_len;
-    uint16_t  *one;     /* sorted JA4one ext list (u16s) */
-    size_t     one_n;
     u_char     a[11];   /* ja4_a head */
     u_char     a1[11];  /* ja4one_a head */
     u_char     b[13];   /* cipher-list hash, shared by both */
+    u_char     c[13];   /* JA4_c: extensions, then sig-algs */
+    u_char     o[13];   /* JA4one_c: extensions without psk, padding */
 } ngx_http_xngin_ja4_parse_t;
+
+
+/* hash12 of the u16 list `a` joined as "%04x,", then '_' and the list
+   `b` joined the same way when `b` has any; an empty `a` hashes to
+   000000000000 whatever `b` holds */
+static ngx_int_t
+ngx_http_xngin_ja4_hash_lists(ngx_log_t *log, uint16_t *a, size_t na,
+    uint16_t *b, size_t nb, u_char out[13])
+{
+    u_char  *buf, *p;
+    size_t   i;
+
+    if (na == 0) {
+        ngx_memcpy(out, "000000000000", 13);
+        return NGX_OK;
+    }
+
+    buf = ngx_alloc(na * 5 + 1 + nb * 5, log);
+    if (buf == NULL) {
+        return NGX_ERROR;
+    }
+
+    p = buf;
+    for (i = 0; i < na; i++) {
+        if (i) {
+            *p++ = ',';
+        }
+        p = ngx_snprintf(p, 5, "%04xd", a[i]);
+    }
+
+    if (nb) {
+        *p++ = '_';
+        for (i = 0; i < nb; i++) {
+            if (i) {
+                *p++ = ',';
+            }
+            p = ngx_snprintf(p, 5, "%04xd", b[i]);
+        }
+    }
+
+    ngx_http_xngin_sha256_hex12(buf, p - buf, out);
+    ngx_free(buf);
+
+    return NGX_OK;
+}
 
 
 static ngx_http_xngin_ja4_parse_t *
 ngx_http_xngin_ja4_parse(SSL *s, ngx_connection_t *c,
     ngx_http_xngin_hello_t *h)
 {
-    ngx_http_xngin_ja4_parse_t *ps;
+    ngx_http_xngin_ja4_parse_t *ps, st;
     const unsigned char *cipher_bytes = NULL;
     const unsigned char *ext_data = NULL;
     size_t               cipher_len = 0, ext_data_len = 0, i;
@@ -545,9 +588,6 @@ ngx_http_xngin_ja4_parse(SSL *s, ngx_connection_t *c,
     u_char               alpn_chars[2] = {'0', '0'};
     u_char               ver_chars[2];
     u_char               tchar = 't';
-    u_char              *p;
-    u_char              *b_raw = NULL, *e_raw = NULL, *d_raw = NULL;
-    size_t               b_len = 0, e_len = 0, d_len = 0;
     uint16_t            *ciphers = NULL;
     size_t               cipher_count = 0;
     uint16_t            *extensions = NULL;
@@ -557,10 +597,7 @@ ngx_http_xngin_ja4_parse(SSL *s, ngx_connection_t *c,
     uint16_t            *sig_algs = NULL;
     size_t               sig_count = 0;
 
-    ps = ngx_pcalloc(c->pool, sizeof(ngx_http_xngin_ja4_parse_t));
-    if (ps == NULL) {
-        return NULL;
-    }
+    ps = NULL;
 
     /* JA4 fingerprints the wire bytes: the OpenSSL client-hello API
        reports only the extensions it knows (ECH 0xfe0d, ALPS 0x44cd
@@ -603,10 +640,9 @@ ngx_http_xngin_ja4_parse(SSL *s, ngx_connection_t *c,
             goto parsed;
         }
         if (clen >= 2) {
-            ciphers = ngx_pnalloc(c->pool,
-                                  (clen / 2) * sizeof(uint16_t));
+            ciphers = ngx_alloc((clen / 2) * sizeof(uint16_t), c->log);
             if (ciphers == NULL) {
-                return NULL;
+                goto done;
             }
             for (i = 0; i + 1 < clen; i += 2) {
                 uint16_t cs = ((uint16_t) bp[i] << 8) | bp[i + 1];
@@ -637,11 +673,10 @@ ngx_http_xngin_ja4_parse(SSL *s, ngx_connection_t *c,
         }
         be = bp + u;                                 /* bound ext block */
 
-        extensions = ngx_palloc(c->pool,
-                                (u / 4 + 1) * sizeof(uint16_t));
-        ext_one = ngx_palloc(c->pool, (u / 4 + 1) * sizeof(uint16_t));
+        extensions = ngx_alloc((u / 4 + 1) * sizeof(uint16_t), c->log);
+        ext_one = ngx_alloc((u / 4 + 1) * sizeof(uint16_t), c->log);
         if (extensions == NULL || ext_one == NULL) {
-            return NULL;
+            goto done;
         }
 
         while ((size_t) (be - bp) >= 4) {
@@ -728,10 +763,9 @@ ngx_http_xngin_ja4_parse(SSL *s, ngx_connection_t *c,
         if (sg != NULL && sg_len >= 2) {
             size_t list_len = ((size_t) sg[0] << 8) | sg[1];
 
-            sig_algs = ngx_pnalloc(c->pool,
-                                   (sg_len / 2) * sizeof(uint16_t));
+            sig_algs = ngx_alloc((sg_len / 2) * sizeof(uint16_t), c->log);
             if (sig_algs == NULL) {
-                return NULL;
+                goto done;
             }
             for (i = 2; i + 1 < sg_len && i < 2 + list_len; i += 2) {
                 uint16_t sa = ((uint16_t) sg[i] << 8) | sg[i + 1];
@@ -750,10 +784,10 @@ parsed:
 
         cipher_len = SSL_client_hello_get0_ciphers(s, &cipher_bytes);
         if (cipher_len >= 2) {
-            ciphers = ngx_pnalloc(c->pool,
-                                  (cipher_len / 2) * sizeof(uint16_t));
+            ciphers = ngx_alloc((cipher_len / 2) * sizeof(uint16_t),
+                                c->log);
             if (ciphers == NULL) {
-                return NULL;
+                goto done;
             }
             for (i = 0; i + 1 < cipher_len; i += 2) {
                 uint16_t cs = ((uint16_t) cipher_bytes[i] << 8)
@@ -768,11 +802,11 @@ parsed:
                                                    &ext_len)
             == 1)
         {
-            extensions = ngx_palloc(c->pool, ext_len * sizeof(uint16_t));
-            ext_one = ngx_palloc(c->pool, ext_len * sizeof(uint16_t));
+            extensions = ngx_alloc(ext_len * sizeof(uint16_t) + 1, c->log);
+            ext_one = ngx_alloc(ext_len * sizeof(uint16_t) + 1, c->log);
             if (extensions == NULL || ext_one == NULL) {
                 OPENSSL_free(ext_list);
-                return NULL;
+                goto done;
             }
             for (i = 0; i < ext_len; i++) {
                 uint16_t et = (uint16_t) ext_list[i];
@@ -857,10 +891,10 @@ parsed:
         {
             size_t list_len = ((size_t) ext_data[0] << 8) | ext_data[1];
 
-            sig_algs = ngx_pnalloc(c->pool,
-                                   (ext_data_len / 2) * sizeof(uint16_t));
+            sig_algs = ngx_alloc((ext_data_len / 2) * sizeof(uint16_t),
+                                 c->log);
             if (sig_algs == NULL) {
-                return NULL;
+                goto done;
             }
             for (i = 2; i + 1 < ext_data_len && i < 2 + list_len; i += 2) {
                 uint16_t sa = ((uint16_t) ext_data[i] << 8)
@@ -897,78 +931,53 @@ parsed:
     }
 #endif
 
-    ngx_snprintf(ps->a, sizeof(ps->a) - 1, "%c%c%c%c%02ui%02ui%c%c",
+    ngx_memzero(&st, sizeof(ngx_http_xngin_ja4_parse_t));
+
+    ngx_snprintf(st.a, sizeof(st.a) - 1, "%c%c%c%c%02ui%02ui%c%c",
                  tchar,
                  ver_chars[0], ver_chars[1], sni_char,
                  (ngx_uint_t) (cipher_count > 99 ? 99 : cipher_count),
                  (ngx_uint_t) (ext_total > 99 ? 99 : ext_total),
                  alpn_chars[0], alpn_chars[1]);
-    ps->a[10] = '\0';
+    st.a[10] = '\0';
 
     /* JA4one_a: same head but the extension count is the JA4one list */
-    ngx_snprintf(ps->a1, sizeof(ps->a1) - 1, "%c%c%c%c%02ui%02ui%c%c",
+    ngx_snprintf(st.a1, sizeof(st.a1) - 1, "%c%c%c%c%02ui%02ui%c%c",
                  tchar,
                  ver_chars[0], ver_chars[1], sni_char,
                  (ngx_uint_t) (cipher_count > 99 ? 99 : cipher_count),
                  (ngx_uint_t) (ext_one_count > 99 ? 99 : ext_one_count),
                  alpn_chars[0], alpn_chars[1]);
-    ps->a1[10] = '\0';
+    st.a1[10] = '\0';
 
-    if (cipher_count) {
-        b_raw = ngx_pnalloc(c->pool, cipher_count * 5);
-        if (b_raw == NULL) {
-            return NULL;
-        }
-        p = b_raw;
-        for (i = 0; i < cipher_count; i++) {
-            if (i) {
-                *p++ = ',';
-            }
-            p = ngx_snprintf(p, 5, "%04xd", ciphers[i]);
-        }
-        b_len = p - b_raw;
+    if (ngx_http_xngin_ja4_hash_lists(c->log, ciphers, cipher_count,
+                                      NULL, 0, st.b)
+           != NGX_OK
+        || ngx_http_xngin_ja4_hash_lists(c->log, extensions, ext_filtered,
+                                         sig_algs, sig_count, st.c)
+           != NGX_OK
+        || ngx_http_xngin_ja4_hash_lists(c->log, ext_one, ext_one_count,
+                                         NULL, 0, st.o)
+           != NGX_OK)
+    {
+        goto done;
     }
 
-    if (ext_filtered) {
-        e_raw = ngx_pnalloc(c->pool, ext_filtered * 5);
-        if (e_raw == NULL) {
-            return NULL;
-        }
-        p = e_raw;
-        for (i = 0; i < ext_filtered; i++) {
-            if (i) {
-                *p++ = ',';
-            }
-            p = ngx_snprintf(p, 5, "%04xd", extensions[i]);
-        }
-        e_len = p - e_raw;
+    ps = ngx_palloc(c->pool, sizeof(ngx_http_xngin_ja4_parse_t));
+    if (ps == NULL) {
+        goto done;
     }
 
-    if (sig_count) {
-        d_raw = ngx_pnalloc(c->pool, sig_count * 5);
-        if (d_raw == NULL) {
-            return NULL;
-        }
-        p = d_raw;
-        for (i = 0; i < sig_count; i++) {
-            if (i) {
-                *p++ = ',';
-            }
-            p = ngx_snprintf(p, 5, "%04xd", sig_algs[i]);
-        }
-        d_len = p - d_raw;
-    }
-
-    ngx_http_xngin_sha256_hex12(b_raw, b_len, ps->b);
-
-    ps->e_raw = e_raw;
-    ps->e_len = e_len;
-    ps->d_raw = d_raw;
-    ps->d_len = d_len;
-    ps->one = ext_one;
-    ps->one_n = ext_one_count;
-
+    *ps = st;
     h->ja4_parse = ps;
+
+done:
+
+    ngx_free(ciphers);
+    ngx_free(extensions);
+    ngx_free(ext_one);
+    ngx_free(sig_algs);
+
     return ps;
 }
 
@@ -980,29 +989,10 @@ static void
 ngx_http_xngin_ja4_emit(ngx_connection_t *c, ngx_http_xngin_hello_t *h,
     ngx_http_xngin_ja4_parse_t *ps)
 {
-    u_char   c_hash[13], *c_in, *p;
-    size_t   c_len;
-
-    if (ps->e_len == 0) {
-        ngx_memcpy(c_hash, "000000000000", 13);
-    } else {
-        c_in = ngx_pnalloc(c->pool, ps->e_len + 1 + ps->d_len + 1);
-        if (c_in == NULL) {
-            return;
-        }
-        p = ngx_cpymem(c_in, ps->e_raw, ps->e_len);
-        if (ps->d_len) {
-            *p++ = '_';
-            p = ngx_cpymem(p, ps->d_raw, ps->d_len);
-        }
-        c_len = p - c_in;
-        ngx_http_xngin_sha256_hex12(c_in, c_len, c_hash);
-    }
-
     h->ja4.data = ngx_pnalloc(c->pool, 37);
     if (h->ja4.data) {
         h->ja4.len = ngx_snprintf(h->ja4.data, 37, "%s_%s_%s",
-                                  ps->a, ps->b, c_hash) - h->ja4.data;
+                                  ps->a, ps->b, ps->c) - h->ja4.data;
         h->ja4.data[h->ja4.len] = '\0';
         /* produced after all (accessor fallback — ch_raw was over-cap
            or the msg cb was shadowed): unmark it */
@@ -1017,30 +1007,10 @@ static void
 ngx_http_xngin_ja4one_emit(ngx_connection_t *c,
     ngx_http_xngin_hello_t *h, ngx_http_xngin_ja4_parse_t *ps)
 {
-    u_char   o_hash[13], *o_raw = NULL, *p;
-    size_t   o_len = 0, i;
-
-    if (ps->one_n) {
-        o_raw = ngx_pnalloc(c->pool, ps->one_n * 5);
-        if (o_raw == NULL) {
-            return;
-        }
-        p = o_raw;
-        for (i = 0; i < ps->one_n; i++) {
-            if (i) {
-                *p++ = ',';
-            }
-            p = ngx_snprintf(p, 5, "%04xd", ps->one[i]);
-        }
-        o_len = p - o_raw;
-    }
-
-    ngx_http_xngin_sha256_hex12(o_raw, o_len, o_hash);
-
     h->ja4one.data = ngx_pnalloc(c->pool, 37);
     if (h->ja4one.data) {
         h->ja4one.len = ngx_snprintf(h->ja4one.data, 37, "%s_%s_%s",
-                                     ps->a1, ps->b, o_hash)
+                                     ps->a1, ps->b, ps->o)
                         - h->ja4one.data;
         h->ja4one.data[h->ja4one.len] = '\0';
     }

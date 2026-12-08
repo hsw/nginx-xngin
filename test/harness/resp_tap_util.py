@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import re
+import select
 import socket
 import subprocess
 import threading
@@ -34,13 +35,15 @@ class Backend:
     `head_gate`: threading.Event to wait for (at most 10 s) before the
     status line.
     Unknown path -> 404.  `done` lists the paths whose reply went out
-    in full."""
+    in full; `closed` the paths whose peer closed the connection while
+    their reply waited on its `gate`."""
 
     def __init__(self, routes):
         self.routes = routes
         self.hits = []
         self.req_headers = []     # per hit, lower-case header dict
         self.done = []            # paths whose whole reply was sent
+        self.closed = []          # paths whose peer closed during a gate
         self.sock = socket.socket()
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.sock.bind(("127.0.0.1", 0))
@@ -94,7 +97,7 @@ class Backend:
                     c.sendall(b"HTTP/1.1 404 Not Found\r\n"
                               b"Content-Length: 0\r\n\r\n")
                     continue
-                ok = self._reply(c, method, rt)
+                ok = self._reply(c, method, path, rt)
                 if rt.get("cut") is None:
                     self.done.append(path)
                 if not ok:
@@ -104,7 +107,23 @@ class Backend:
         finally:
             c.close()
 
-    def _reply(self, c, method, rt):
+    def _gate_wait(self, c, ev, path):
+        """ev.wait(10), noting in `closed` a peer that closes the
+        connection meanwhile"""
+        end = time.time() + 10
+        watch = True
+        while not ev.wait(0.02) and time.time() < end:
+            if not watch or not select.select([c], [], [], 0)[0]:
+                continue
+            watch = False
+            try:
+                eof = c.recv(1, socket.MSG_PEEK) == b""
+            except OSError:
+                eof = True
+            if eof:
+                self.closed.append(path)
+
+    def _reply(self, c, method, path, rt):
         if rt.get("head_delay"):
             time.sleep(rt["head_delay"])
         if rt.get("head_gate"):
@@ -134,7 +153,7 @@ class Backend:
             if mode == "chunked":
                 first = b"%x\r\n" % len(first) + first + b"\r\n"
             c.sendall(head + first)
-            ev.wait(10)
+            self._gate_wait(c, ev, path)
         else:
             c.sendall(head)
         if rt.get("delay"):

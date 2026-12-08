@@ -55,25 +55,15 @@
   logs
 - config reference, *Which response bodies the async tap sees*: which
   bodies an async tap copies in full, which end `LAST|TRUNCATED` (a
-  cache hit or a static file nginx sends with `sendfile`, counted in
-  `tap_trunc_file`), the settings that give full inspection, and the
-  tap's limits
-- NOTIFY flag `FULL_BODY` (bit 10, SPEC §3.3): the tap's BODY frames
-  carry the upstream body from byte 0, not the client's `Range` window,
-  and `content-length`/`body-len` give the full upstream length. Set on
-  a `206` nginx cuts from a body the tap copies at the upstream input
-  (a cache miss, `proxy_force_ranges on`). Agents MUST ignore unknown
-  flag bits, so older agents read such a tap as a plain body. SDKs:
-  `FL_NOTIFY_FULL_BODY`, `NotifyView::full_body()` and
-  `Request::full_body` (Rust), `FlagNotifyFullBody` and
-  `Request.FullBody` (Go); the leak_watch event gains `full_body`
+  cacheable cache miss, a cache hit and a body spilled to a temp file on
+  a `sendfile` connection, counted in `tap_trunc`), and the settings
+  that give full inspection
 - Builds and runs on Angie 1.12.x and, best-effort, freenginx
   1.30.x/1.31.x (CI: Angie 1.12.6, freenginx 1.30.3). Notes on where
   they differ: config reference, *nginx forks*
 - `xngin_tap_timeout <time>` (server, location; 1ms–10m, default 10s):
   how long an async response tap may stay open before it ends
-  `LAST|TRUNCATED` (was a fixed 10 s); `LAST` when it copies at the
-  upstream input and the upstream body has ended
+  `LAST|TRUNCATED` (was a fixed 10 s)
 - `control_rate n|off` (`xngin_agent_group`, default `off`): the most
   CONTROL frames a conn applies per second; the rest are dropped and
   counted in `control_dropped`. Each ban is applied under the ban
@@ -126,21 +116,8 @@
   goes to the client unchanged; the upstream request is unchanged too
   (`Range` forwarded). No verdict is awaited; a tap is skipped when no
   agent conn has room, cut at 10 s or at the conn's send-queue mark
-  (half of it on a group that also inspects requests). A buffered body
-  from a live upstream (`proxy_pass`, `fastcgi_pass`, `uwsgi_pass`,
-  `scgi_pass`) whose headers still carry the upstream's
-  `Content-Length` and `Content-Encoding` is copied as nginx reads it
-  from the upstream, before it is written to the cache or a temp
-  file, so cache misses and bodies that spill for a slow client are
-  tapped in full, at the upstream's pace, and end `LAST` when the
-  upstream body ends (its declared length, the last chunk, the end of
-  a FastCGI request, or the upstream's close of a body with neither a
-  length nor chunking), not at the client's pace; other bodies are
-  copied as they go to the client. A filter module that changes the
-  body must load before xngin.
-  The module never reads a file: a body nginx sends from a file with
-  `sendfile` (a cache hit, a static file) ends `LAST|TRUNCATED` where
-  its file-backed bytes start. Works without
+  (half of it on a group that also inspects requests), and ends where
+  file-backed body bytes start (`sendfile on`). Works without
   `xngin_enable`; stops with `xngin_response off`. SPEC §4.5.1,
   config-reference "Async response tap"
 - `xngin_response_types mime ...` (http, server, location; default
@@ -411,6 +388,11 @@
   with pytest-xdist (`-n 4`, then the `serial`-marked tests alone) and
   caches the example agents' Rust build; `XNGIN_PORT_RANGE` gives a
   parallel run its own ports (CONTRIBUTING.md)
+- The `http-response` NOTIFY carries `ja4` and `ja4one` only under
+  `xngin_tls_inspect`, as SPEC §4.5 says and as the request NOTIFY
+  already did. A server that captures the ClientHello only for
+  `xngin_h2_inspect` or `xngin_tls_deny` sent both in the response
+  NOTIFY and no longer does
 
 ### Fixed
 - `xngin_response on` passed a response uninspected as a streamed one
@@ -534,6 +516,14 @@
   logged at info. An `xngin_agent_group` name over 256 bytes now fails
   `nginx -t`; such a group's verdicts were never served from the cache
   and `cache-drop` from its agents had nothing to evict
+- The JA4 parse kept its sorted cipher and extension lists and their
+  joined text with the TLS connection until it closed: about 300 KiB
+  for a ClientHello near the 64 KiB capture cap, so a client holding
+  many such handshakes open grew the worker by that much each. The
+  parse now keeps only the fingerprint's parts and frees the rest at
+  once. JA4 is also no longer computed for a request NOTIFY or a
+  `$xngin_ja4`/`$xngin_ja4one` read on a server without
+  `xngin_tls_inspect`, where neither carries it
 - An allowed subrequest that was the active request (an
   `auth_request`, the first SSI include) was run a second time after
   the verdict resumed it. On freenginx 1.30 an included file served
@@ -648,6 +638,40 @@
   allocated left a half-filled entry in the response headers, which
   crashed the worker when they were walked or written; it is now
   dropped whole
+- `xngin_response on`: an answer the module gives in place of a
+  response the upstream was still sending (an early deny page,
+  redirect or `res-body` verdict, a streamed replacement that ended
+  first, the `xngin_fail close` 503 when the agent stalls past
+  `xngin_timeout`, dies or sends a replacement over
+  `xngin_res_body_max`, or a malformed verdict) was cut off for a
+  client that had not taken it in at once (`limit_rate`, a slow
+  reader), and the keep-alive connection was closed. The headers of an
+  early allow with a 204 or 304 status stalled half-written, also past
+  the upstream's end, or were cut off when the upstream closed short of
+  its length. The upstream is now stopped, the answer written in full,
+  and the keep-alive connection serves the next request. A `xngin_fail
+  open` release of the held bytes short of their end is still
+  terminated: the incomplete response ends where the write stopped (a
+  slow client loses what was still queued) and the connection closes.
+  With `proxy_cache`, such an early 204 or 304 allow no longer stores
+  the upstream's body, which it now stops
+- `xngin_response on` with `aio threads` and `aio_write on`: when the
+  module stopped the upstream for its own answer while the cache temp
+  file write was still running in a thread, it ended the request under
+  that write: the request's memory was freed while the thread still
+  used it (keep-alive), or the connection was never closed. The request
+  now ends once the write completes
+- `xngin_response on`: a response verdict whose `res-body` could not
+  be copied for lack of memory passed the upstream body as a plain
+  allow, also under `xngin_fail close`. The fail policy now answers,
+  with `$xngin_error` = `error` (also for a lost `action` or
+  `location`, which reported `proto`)
+- `xngin_response on`: an early allow verdict without `res-body` that
+  came before the first body byte reached the hold (`aio_write on`
+  delays it by the cache temp file write) was taken for a failed
+  allocation: a 503 under `xngin_fail close`, `$xngin_error` = `error`
+  under `fail open`. The headers now go out, the body follows as it
+  arrives, and a 204 or 304 status ends the response at the headers
 - h2 fingerprint: the capture buffer (up to 8 KiB) and the header
   block buffer were freed only on the window-exceeded path; after a
   fingerprint completed they stayed allocated for the life of the
@@ -702,12 +726,7 @@
   the array is sized once
 - An async response tap waiting for more body bytes held a whole frame
   (up to 16 KiB, not charged to `send_queue`) from its first bytes on;
-  for a body of unknown length it now holds the smallest buffer that
-  fits the bytes it has staged (under twice those), taken from the
-  agent conn's buffer cache; for a buffered body with a declared
-  length it holds the rest of the current frame, which saves the
-  copies of growing it. The agent conn's buffer cache can hold up to
-  112 KiB more for it (320 KiB per conn)
+  it now holds about the bytes it has staged
 - ENGINE_HELLO advertised `max-streams` 256 whatever `max_streams` was;
   it now sends the conn's configured value. After a reconnect a conn
   kept the previous agent's lower `max-streams`; it now negotiates
@@ -952,3 +971,20 @@
   request's Host header (`$http_host`), but `$host` falls back to
   `server_name`, as for an empty Host, and a warning is logged; it was
   cut at the first `:` and could carry `/` or `..`
+- A variable read before the verdict now gives the edited header or body
+  afterwards. nginx keeps a variable's first read for the rest of the
+  request, so after a server-level `set $x $host`, an `if`, or an
+  `xngin_var` in the NOTIFY, `$host`, `$http_<name>`, `$cookie_<name>`,
+  `$content_type` and `$content_length` kept the client's value past an
+  agent `hdr-set`/`hdr-unset`, and `$content_length` and `$request_body`
+  past a `req-body` replacement, in `proxy_set_header`, the access log
+  and maps evaluated after the verdict. An edit now drops the cached
+  values of the variables over that header or body; a map evaluated
+  before the edit keeps its cached result unless it is `volatile`. A
+  replacement body is in memory, so `$request_body_file` is empty after
+  it instead of naming the original upload's file. An inspected
+  subrequest shares its parent's variables: its edits refresh none of
+  them, so a value the parent has read is not replaced by the
+  subrequest's. A `set $http_<name>` or `set $cookie_<name>` anywhere in
+  the configuration keeps that variable the operator's own: it is not
+  refreshed

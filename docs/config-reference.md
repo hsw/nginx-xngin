@@ -643,8 +643,10 @@ Hold reads the whole body before the client gets any of it.
   `xngin_fail` policy at header time (either fail mode: no agent can
   serve, the NOTIFY cannot be sent, or a declared length over the cap
   under `xngin_res_oversize fail`), a deny, redirect or replacement
-  verdict that comes while the body is still downloading, the agent
-  conn lost mid-download, and a request verdict that replaces the body
+  verdict that comes while the body is still downloading (also an
+  allow whose 204 or 304 status ends the response at its headers: the
+  module then stops the upstream), the agent conn lost
+  mid-download, and a request verdict that replaces the body
   (`res-body`). nginx then deletes the cache temp file (of a
   `proxy_cache_bypass` fill too) and releases the entry, so a
   `proxy_cache_lock` waiter fetches it itself.
@@ -735,7 +737,7 @@ Requires nginx built `--with-http_ssl_module` and OpenSSL >= 1.1.1.
 | `$xngin_action` | allow / deny / redirect |
 | `$xngin_score` | agent score (int) |
 | `$xngin_reason` | agent reason string |
-| `$xngin_error` | timeout / down / proto / oversize (hold: over `xngin_res_body_max` under `xngin_res_oversize fail`) / range (hold: the upstream's `206` to the client's `Range` under `xngin_res_range fail`) / repl (a response replacement body over `xngin_res_body_max`, or no memory for it) / repl-too-big, repl-alloc (a request replacement body over `xngin_body_max`, or no memory for it) / error (no memory to apply a response verdict or to hold a response) (empty when clean) |
+| `$xngin_error` | timeout / down / proto / oversize (hold: over `xngin_res_body_max` under `xngin_res_oversize fail`) / range (hold: the upstream's `206` to the client's `Range` under `xngin_res_range fail`) / repl (a response replacement body over `xngin_res_body_max`, or no memory for it) / repl-too-big, repl-alloc (a request replacement body over `xngin_body_max`, or no memory for it) / error (no memory to apply a response verdict or to hold a response) (empty when clean). After an internal redirect (`error_page`, `try_files`) it keeps the error of the step before the hop, unless the new location's own step sets one; the other `$xngin_*` variables read the new location alone |
 | `$xngin_agent_rtt_us` | engine↔agent round-trip, microseconds |
 | `$xngin_encode_us` | engine CPU: NOTIFY/BODY encode + queue, microseconds |
 | `$xngin_syscall_us` | time inside agent-conn send/recv calls (incl. TLS record I/O), microseconds |

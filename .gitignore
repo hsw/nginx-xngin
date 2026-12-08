@@ -50,6 +50,7 @@ desktop.ini
 *.so.*
 *.dylib
 *.d
+!/changelog.d/
 *.gcda
 *.gcno
 objs/

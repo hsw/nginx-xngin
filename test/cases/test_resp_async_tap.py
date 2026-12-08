@@ -1849,7 +1849,14 @@ def test_tap_slow_taps_never_starve_requests(stack, pace):
         rt["pace"] = 0.1
     else:
         extra += " proxy_buffering off;"
-    be, s = _tap(stack, {"/t/slow": rt}, extra=extra,
+    # the module queues the request's NOTIFY ahead of its queued tap
+    # frames, but a stub that stalls longer than xngin_timeout on a busy
+    # host (300 ms by default) still times the request out, which ABORTs
+    # its stream and retries (aborts 1). Slots are what this test is
+    # about, so the stack waits up to 10 s for a verdict (the client
+    # gives up after 5 s); test_tap_load_leaves_request_inspection_alone
+    # covers the request's latency under taps
+    be, s = _tap(stack, {"/t/slow": rt}, extra=extra, timeout="10s",
                  group_extra="max_streams 4; send_queue 64m;")
     cs = []
     try:

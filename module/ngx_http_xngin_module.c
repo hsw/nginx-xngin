@@ -102,6 +102,8 @@ static ngx_int_t ngx_http_xngin_var_agent(ngx_http_request_t *r,
 static char *ngx_http_xngin_timeout_check(ngx_conf_t *cf, void *post,
     void *data);
 static ngx_int_t ngx_http_xngin_check_conns(ngx_conf_t *cf);
+static ngx_int_t ngx_http_xngin_hdr_vars_init(ngx_conf_t *cf,
+    ngx_http_core_main_conf_t *cmcf, ngx_http_xngin_main_conf_t *mmcf);
 
 static ngx_conf_post_t  ngx_http_xngin_timeout_post =
     { ngx_http_xngin_timeout_check };
@@ -1893,8 +1895,89 @@ ngx_http_xngin_init(ngx_conf_t *cf)
         }
     }
 
+    if (ngx_http_xngin_hdr_vars_init(cf, cmcf, mmcf) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
     if (ngx_http_xngin_tls_init(cf) != NGX_OK) {
         return NGX_ERROR;
+    }
+
+    return NGX_OK;
+}
+
+
+/* the indexed variables that read request headers or the body:
+   $host, $content_type, $content_length, $http_*, $cookie_*,
+   $request_body, $request_body_file.  nginx keeps a variable's first
+   read for the rest of the request, so an agent header edit or body
+   replacement drops their values (ngx_http_xngin_hdr_vars_flush).
+   Not refreshed: a name with a `set` anywhere in the configuration
+   (`set $http_x ...` holds the operator's value, not the header's),
+   and a variable first indexed by a module whose postconfiguration
+   runs after this one */
+static ngx_int_t
+ngx_http_xngin_hdr_vars_init(ngx_conf_t *cf,
+    ngx_http_core_main_conf_t *cmcf, ngx_http_xngin_main_conf_t *mmcf)
+{
+    ngx_str_t            *n;
+    ngx_uint_t            i, k, *ip;
+    ngx_hash_key_t       *key;
+    ngx_http_variable_t  *v, *av;
+
+    v = cmcf->variables.elts;
+
+    for (i = 0; i < cmcf->variables.nelts; i++) {
+        n = &v[i].name;
+
+        if (!((n->len > 5 && ngx_strncmp(n->data, "http_", 5) == 0)
+              || (n->len > 7 && ngx_strncmp(n->data, "cookie_", 7) == 0)
+              || (n->len == 4 && ngx_strncmp(n->data, "host", 4) == 0)
+              || (n->len == 12
+                  && ngx_strncmp(n->data, "content_type", 12) == 0)
+              || (n->len == 14
+                  && ngx_strncmp(n->data, "content_length", 14) == 0)
+              || (n->len == 12
+                  && ngx_strncmp(n->data, "request_body", 12) == 0)
+              || (n->len == 17
+                  && ngx_strncmp(n->data, "request_body_file", 17) == 0)))
+        {
+            continue;
+        }
+
+        if (cmcf->variables_keys) {
+            key = cmcf->variables_keys->keys.elts;
+
+            for (k = 0; k < cmcf->variables_keys->keys.nelts; k++) {
+                av = key[k].value;
+
+                if ((av->flags & NGX_HTTP_VAR_CHANGEABLE)
+                    && key[k].key.len == n->len
+                    && ngx_strncmp(key[k].key.data, n->data, n->len) == 0)
+                {
+                    break;
+                }
+            }
+
+            if (k < cmcf->variables_keys->keys.nelts) {
+                continue;
+            }
+        }
+
+        if (mmcf->hdr_vars == NULL) {
+            mmcf->hdr_vars = ngx_array_create(cf->pool, 4,
+                                              sizeof(ngx_uint_t));
+            if (mmcf->hdr_vars == NULL) {
+                return NGX_ERROR;
+            }
+        }
+
+        ip = ngx_array_push(mmcf->hdr_vars);
+        if (ip == NULL) {
+            return NGX_ERROR;
+        }
+
+        *ip = i;
     }
 
     return NGX_OK;
@@ -2203,6 +2286,17 @@ ngx_http_xngin_persist_save(ngx_http_request_t *r,
 }
 
 
+/* a findable pointer to each of the request's ctxs, for
+   $xngin_error after an internal redirect: the hop zeroes r->ctx, and
+   the request's cleanups have run by the time the access log is
+   written.  The pool's cleanups run after that */
+static void
+ngx_http_xngin_ctx_mark(void *data)
+{
+    /* presence is the point — the handler address IS the marker */
+}
+
+
 /* allocate + register the request ctx — shared by the phase handler
    and the header filter (local `return` answers never reach the
    handler but their responses are still inspectable) */
@@ -2211,6 +2305,7 @@ ngx_http_xngin_ctx_new(ngx_http_request_t *r)
 {
     ngx_http_xngin_ctx_t  *ctx;
     ngx_http_cleanup_t    *cln;
+    ngx_pool_cleanup_t    *pcln;
 
     ctx = ngx_pcalloc(r->pool, sizeof(ngx_http_xngin_ctx_t));
     if (ctx == NULL) {
@@ -2233,6 +2328,13 @@ ngx_http_xngin_ctx_new(ngx_http_request_t *r)
     }
     cln->handler = ngx_http_xngin_req_cleanup;
     cln->data = ctx;
+
+    pcln = ngx_pool_cleanup_add(r->pool, 0);
+    if (pcln == NULL) {
+        return NULL;
+    }
+    pcln->handler = ngx_http_xngin_ctx_mark;
+    pcln->data = ctx;
 
     ngx_http_set_ctx(r, ctx, ngx_http_xngin_module);
 
@@ -3330,17 +3432,57 @@ ngx_http_xngin_var_reason(ngx_http_request_t *r,
 }
 
 
+/* $xngin_error after an internal redirect (error_page, try_files): the
+   hop zeroes r->ctx.  Without an error of the current location's own,
+   the newest earlier ctx of this request (not a subrequest's) with one
+   gives the request's error.  Only this variable reads the earlier
+   ctxs: everything else goes on the current ctx alone */
+static ngx_str_t *
+ngx_http_xngin_redirected_error(ngx_http_request_t *r,
+    ngx_http_xngin_ctx_t *cur)
+{
+    ngx_pool_cleanup_t   *cln;
+    ngx_http_xngin_ctx_t *c;
+
+    if (!r->internal) {
+        return NULL;
+    }
+
+    for (cln = r->pool->cleanup; cln; cln = cln->next) {
+        if (cln->handler != ngx_http_xngin_ctx_mark) {
+            continue;
+        }
+        c = cln->data;
+        if (c != cur && c->r == r && c->error.len) {
+            return &c->error;
+        }
+    }
+
+    return NULL;
+}
+
+
 static ngx_int_t
 ngx_http_xngin_var_error(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, uintptr_t data)
 {
-    ngx_http_xngin_ctx_t *ctx = ngx_http_xngin_get_ctx(r, v);
-    if (ctx == NULL || ctx->error.len == 0) {
+    ngx_http_xngin_ctx_t *ctx;
+    ngx_str_t            *err;
+
+    ctx = ngx_http_get_module_ctx(r, ngx_http_xngin_module);
+
+    if (ctx && ctx->error.len) {
+        err = &ctx->error;
+    } else {
+        err = ngx_http_xngin_redirected_error(r, ctx);
+    }
+
+    if (err == NULL) {
         v->not_found = 1;
         return NGX_OK;
     }
-    v->data = ctx->error.data;
-    v->len = ctx->error.len;
+    v->data = err->data;
+    v->len = err->len;
     v->valid = 1;
     v->no_cacheable = 0;
     v->not_found = 0;
@@ -3483,7 +3625,9 @@ ngx_http_xngin_var_ja4(ngx_http_request_t *r,
     ngx_http_xngin_hello_t *hello;
 
     hello = ngx_http_xngin_tls_hello(r->connection);
-    ngx_http_xngin_ja4_ensure(r->connection, hello, XNAP_JA4_JA4);
+    if (hello != NULL && hello->tlsfp) {
+        ngx_http_xngin_ja4_ensure(r->connection, hello, XNAP_JA4_JA4);
+    }
     if (hello == NULL || !hello->tlsfp || hello->ja4.len == 0) {
         v->not_found = 1;
         return NGX_OK;
@@ -3505,7 +3649,9 @@ ngx_http_xngin_var_ja4one(ngx_http_request_t *r,
     ngx_http_xngin_hello_t *hello;
 
     hello = ngx_http_xngin_tls_hello(r->connection);
-    ngx_http_xngin_ja4_ensure(r->connection, hello, XNAP_JA4_JA4ONE);
+    if (hello != NULL && hello->tlsfp) {
+        ngx_http_xngin_ja4_ensure(r->connection, hello, XNAP_JA4_JA4ONE);
+    }
     if (hello == NULL || !hello->tlsfp || hello->ja4one.len == 0) {
         v->not_found = 1;
         return NGX_OK;
