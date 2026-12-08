@@ -2327,12 +2327,84 @@ ngx_http_xngin_host_len(u_char *h, size_t len)
 }
 
 
+/* drop the cached values of the variables that read header name: one
+   read before the verdict (rewrite's set, an if, the NOTIFY's
+   xngin_var) would keep the client's header for the rest of the
+   request.  $http_<name>, $host, $content_type match name as nginx
+   matches $http_ names: lowercase, '-' as '_'; so "request_body"
+   names that variable itself */
+static void
+ngx_http_xngin_hdr_vars_flush(ngx_http_request_t *r, ngx_str_t *name)
+{
+    u_char                       ch;
+    ngx_str_t                    vn;
+    ngx_uint_t                   i, k, *idx;
+    ngx_http_variable_t         *v;
+    ngx_http_core_main_conf_t   *cmcf;
+    ngx_http_xngin_main_conf_t  *mmcf;
+
+    /* a subrequest shares its parent's r->variables, not its edited
+       headers (ngx_http_xngin_hdr_own): a refresh would put its own
+       values in the parent's cache.  It goes on reading the parent's */
+    if (r != r->main) {
+        return;
+    }
+
+    mmcf = ngx_http_get_module_main_conf(r, ngx_http_xngin_module);
+    if (mmcf->hdr_vars == NULL) {
+        return;
+    }
+
+    cmcf = ngx_http_get_module_main_conf(r, ngx_http_core_module);
+    v = cmcf->variables.elts;
+    idx = mmcf->hdr_vars->elts;
+
+    for (i = 0; i < mmcf->hdr_vars->nelts; i++) {
+        vn = v[idx[i]].name;
+
+        if (vn.len > 7 && ngx_strncmp(vn.data, "cookie_", 7) == 0) {
+            vn.len = sizeof("cookie") - 1;
+
+        } else if (vn.len > 5 && ngx_strncmp(vn.data, "http_", 5) == 0) {
+            vn.data += 5;
+            vn.len -= 5;
+        }
+
+        if (vn.len != name->len) {
+            continue;
+        }
+
+        for (k = 0; k < vn.len; k++) {
+            ch = name->data[k];
+
+            if (ch >= 'A' && ch <= 'Z') {
+                ch |= 0x20;
+
+            } else if (ch == '-') {
+                ch = '_';
+            }
+
+            if (vn.data[k] != ch) {
+                break;
+            }
+        }
+
+        if (k == vn.len) {
+            r->variables[idx[i]].valid = 0;
+            r->variables[idx[i]].not_found = 0;
+        }
+    }
+}
+
+
 /* derived headers_in scalars for name; new = the elt now in force
    (NULL once the header is gone) */
 static void
 ngx_http_xngin_hdr_in_derive(ngx_http_request_t *r, ngx_str_t *name,
     ngx_table_elt_t *new)
 {
+    ngx_http_xngin_hdr_vars_flush(r, name);
+
     if (name->len == sizeof("host") - 1
         && ngx_strncasecmp(name->data, (u_char *) "host", name->len)
            == 0)
@@ -3105,6 +3177,7 @@ ngx_http_xngin_apply_req_body(ngx_http_request_t *r,
     ngx_chain_t               *cl;
     ngx_buf_t                 *b;
     ngx_str_t                  cl_val, cl_key, te_name, cl_name;
+    ngx_str_t                  rb_name, rbf_name;
     ngx_uint_t                 n, gone;
     ngx_table_elt_t           *h, **map;
     ngx_table_elt_t           *stack_map[2 * NGX_HTTP_XNGIN_HDR_STACK];
@@ -3126,6 +3199,8 @@ ngx_http_xngin_apply_req_body(ngx_http_request_t *r,
 
     ngx_str_set(&te_name, "transfer-encoding");
     ngx_str_set(&cl_name, "content-length");
+    ngx_str_set(&rb_name, "request_body");
+    ngx_str_set(&rbf_name, "request_body_file");
 
     /* the framing headers change with the body: a subrequest that
        cannot get its own header list keeps both as they are */
@@ -3230,6 +3305,11 @@ ngx_http_xngin_apply_req_body(ngx_http_request_t *r,
     rb->bufs = cl;
     rb->buf = NULL;
 
+    /* the body is in memory now: $request_body_file must not name the
+       original's file.  Upstream sends rb->bufs; the file's cleanup is
+       a pool cleanup of its own and stays */
+    rb->temp_file = NULL;
+
     n = ngx_http_xngin_hdr_count(r, &te_name, &gone);
     ngx_http_xngin_hdr_remove(r, &te_name, n, gone, map);
     r->headers_in.chunked = 0;
@@ -3238,16 +3318,20 @@ ngx_http_xngin_apply_req_body(ngx_http_request_t *r,
         n = ngx_http_xngin_hdr_count(r, &cl_name, &gone);
         ngx_http_xngin_hdr_remove(r, &cl_name, n, gone, map);
         r->headers_in.content_length_n = -1;
-        return;
+
+    } else {
+        /* there or pushed above; the removal may have moved it */
+        h = ngx_http_xngin_hdr_first(r, &cl_name);
+        if (h) {
+            h->value = cl_val;
+        }
+        r->headers_in.content_length = h;
+        r->headers_in.content_length_n = (off_t) ctx->req_body.len;
     }
 
-    /* there or pushed above; the removal may have moved it */
-    h = ngx_http_xngin_hdr_first(r, &cl_name);
-    if (h) {
-        h->value = cl_val;
-    }
-    r->headers_in.content_length = h;
-    r->headers_in.content_length_n = (off_t) ctx->req_body.len;
+    ngx_http_xngin_hdr_vars_flush(r, &cl_name);
+    ngx_http_xngin_hdr_vars_flush(r, &rb_name);
+    ngx_http_xngin_hdr_vars_flush(r, &rbf_name);
 }
 
 

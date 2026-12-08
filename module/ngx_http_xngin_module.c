@@ -102,6 +102,8 @@ static ngx_int_t ngx_http_xngin_var_agent(ngx_http_request_t *r,
 static char *ngx_http_xngin_timeout_check(ngx_conf_t *cf, void *post,
     void *data);
 static ngx_int_t ngx_http_xngin_check_conns(ngx_conf_t *cf);
+static ngx_int_t ngx_http_xngin_hdr_vars_init(ngx_conf_t *cf,
+    ngx_http_core_main_conf_t *cmcf, ngx_http_xngin_main_conf_t *mmcf);
 
 static ngx_conf_post_t  ngx_http_xngin_timeout_post =
     { ngx_http_xngin_timeout_check };
@@ -1893,8 +1895,89 @@ ngx_http_xngin_init(ngx_conf_t *cf)
         }
     }
 
+    if (ngx_http_xngin_hdr_vars_init(cf, cmcf, mmcf) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
     if (ngx_http_xngin_tls_init(cf) != NGX_OK) {
         return NGX_ERROR;
+    }
+
+    return NGX_OK;
+}
+
+
+/* the indexed variables that read request headers or the body:
+   $host, $content_type, $content_length, $http_*, $cookie_*,
+   $request_body, $request_body_file.  nginx keeps a variable's first
+   read for the rest of the request, so an agent header edit or body
+   replacement drops their values (ngx_http_xngin_hdr_vars_flush).
+   Not refreshed: a name with a `set` anywhere in the configuration
+   (`set $http_x ...` holds the operator's value, not the header's),
+   and a variable first indexed by a module whose postconfiguration
+   runs after this one */
+static ngx_int_t
+ngx_http_xngin_hdr_vars_init(ngx_conf_t *cf,
+    ngx_http_core_main_conf_t *cmcf, ngx_http_xngin_main_conf_t *mmcf)
+{
+    ngx_str_t            *n;
+    ngx_uint_t            i, k, *ip;
+    ngx_hash_key_t       *key;
+    ngx_http_variable_t  *v, *av;
+
+    v = cmcf->variables.elts;
+
+    for (i = 0; i < cmcf->variables.nelts; i++) {
+        n = &v[i].name;
+
+        if (!((n->len > 5 && ngx_strncmp(n->data, "http_", 5) == 0)
+              || (n->len > 7 && ngx_strncmp(n->data, "cookie_", 7) == 0)
+              || (n->len == 4 && ngx_strncmp(n->data, "host", 4) == 0)
+              || (n->len == 12
+                  && ngx_strncmp(n->data, "content_type", 12) == 0)
+              || (n->len == 14
+                  && ngx_strncmp(n->data, "content_length", 14) == 0)
+              || (n->len == 12
+                  && ngx_strncmp(n->data, "request_body", 12) == 0)
+              || (n->len == 17
+                  && ngx_strncmp(n->data, "request_body_file", 17) == 0)))
+        {
+            continue;
+        }
+
+        if (cmcf->variables_keys) {
+            key = cmcf->variables_keys->keys.elts;
+
+            for (k = 0; k < cmcf->variables_keys->keys.nelts; k++) {
+                av = key[k].value;
+
+                if ((av->flags & NGX_HTTP_VAR_CHANGEABLE)
+                    && key[k].key.len == n->len
+                    && ngx_strncmp(key[k].key.data, n->data, n->len) == 0)
+                {
+                    break;
+                }
+            }
+
+            if (k < cmcf->variables_keys->keys.nelts) {
+                continue;
+            }
+        }
+
+        if (mmcf->hdr_vars == NULL) {
+            mmcf->hdr_vars = ngx_array_create(cf->pool, 4,
+                                              sizeof(ngx_uint_t));
+            if (mmcf->hdr_vars == NULL) {
+                return NGX_ERROR;
+            }
+        }
+
+        ip = ngx_array_push(mmcf->hdr_vars);
+        if (ip == NULL) {
+            return NGX_ERROR;
+        }
+
+        *ip = i;
     }
 
     return NGX_OK;
