@@ -23,9 +23,10 @@ S_TABLE, S_PUSH, S_STREAMS, S_WINDOW, S_FRAME, S_HDR_LIST = range(1, 7)
 
 
 def is_grease16(i):
-    """0x?a?a pattern: TLS (RFC 8701) and h2 SETTINGS GREASE
-    (draft-bishop-httpbis-grease §4.2) share the reservation."""
-    return (i & 0x0F0F) == 0x0A0A and (i >> 8) == (i & 0xFF)
+    """h2 SETTINGS GREASE (draft-bishop-httpbis-grease §4.2): 0x?a?a
+    with independent high nibbles (0x1a2a counts) — looser than TLS
+    GREASE (RFC 8701), which needs both bytes equal."""
+    return (i & 0x0F0F) == 0x0A0A
 
 
 def akamai_fp(settings, window_update, priorities, order):

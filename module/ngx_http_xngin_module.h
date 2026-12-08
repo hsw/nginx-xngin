@@ -1177,10 +1177,9 @@ ngx_http_xngin_pool_copy(ngx_pool_t *pool, ngx_str_t *dst,
     return NGX_OK;
 }
 
-/* GREASE value of the TLS-style 0x?a?a pattern: each nibble-pair
-   repeated (0x0a0a, 0x1a1a, ... 0xfafa).  TLS ciphers/groups/versions
-   (RFC 8701) and HTTP/2 SETTINGS ids (draft-bishop-httpbis-grease
-   §4.2 — what Chromium sends) share the reservation */
+/* TLS GREASE value (RFC 8701): 0x?a?a with both bytes equal (0x0a0a,
+   0x1a1a, ... 0xfafa).  HTTP/2 SETTINGS GREASE is looser — see
+   ngx_http_xngin_h2_is_grease */
 static ngx_inline ngx_int_t
 ngx_http_xngin_is_grease(uint16_t v)
 {

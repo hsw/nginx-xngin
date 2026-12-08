@@ -163,12 +163,14 @@ def test_first_flight_in_small_pieces(stack, ssl):
 
 
 def test_grease_settings_normalized(stack):
-    """GREASE setting ids (the 0x?a?a pattern Chromium sends) collapse
-    to the bare GREASE token instead of a per-connection id:value pair;
-    unknown non-GREASE ids stay numeric."""
+    """GREASE setting ids (the 0x?a?a pattern Chromium sends, high
+    nibbles independent: 0x1a2a counts) collapse to the bare GREASE
+    token instead of a per-connection id:value pair; unknown non-GREASE
+    ids, including 0x?a?a near-misses, stay numeric."""
     s = _stack(stack)
     settings = [(h2.S_TABLE, 65536), (0x4A4A, 3982149893),
-                (h2.S_WINDOW, 6291456), (10, 5), (0x2A2A, 7)]
+                (h2.S_WINDOW, 6291456), (10, 5), (0x2A2A, 7),
+                (0x1A2A, 7), (0xFA0A, 1), (0x1A2B, 9), (0x1B2A, 9)]
     flight = (h2.PREFACE + h2.settings_frame(settings)
               + h2.window_update(0, WINDOW)
               + h2.frame(h2.HEADERS, 0x5, 3, _block("/grease")))

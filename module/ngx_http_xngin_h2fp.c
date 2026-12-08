@@ -171,6 +171,16 @@ static u_char   ngx_http_xngin_qpack_letter(uint64_t idx);
 static u_char   ngx_http_xngin_name_letter(u_char *p, size_t n);
 
 
+/* h2 GREASE setting identifier: 0x?a?a (draft-bishop-httpbis-grease
+   §4.2).  Unlike TLS GREASE the two high nibbles are independent —
+   Chromium picks each at random (0x1a2a is GREASE) */
+static ngx_inline ngx_uint_t
+ngx_http_xngin_h2_is_grease(uint16_t id)
+{
+    return (id & 0x0f0f) == 0x0a0a;
+}
+
+
 /* h3 GREASE setting identifier: 0x1f*N + 0x21 (RFC 9114 §7.2.4.1) */
 static ngx_inline ngx_uint_t
 ngx_http_xngin_h3_is_grease(uint64_t id)
@@ -802,7 +812,7 @@ ngx_http_xngin_h2fp_frame(ngx_connection_t *c, ngx_http_xngin_h2fp_t *f,
                 /* 0x?a?a settings are GREASE (draft-bishop-httpbis-
                    grease §4.2 — what Chromium sends): a bare token, not
                    the per-connection id:value */
-                if (ngx_http_xngin_is_grease(id)) {
+                if (ngx_http_xngin_h2_is_grease(id)) {
                     tl = ngx_snprintf(tmp, sizeof(tmp), "GREASE") - tmp;
                 } else {
                     tl = ngx_snprintf(tmp, sizeof(tmp), "%uD:%uD",
