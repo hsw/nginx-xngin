@@ -186,10 +186,12 @@ def test_h3fp_empty_grease_frame_ends_control_read(stack):
     assert ctrl_frames == "GREASE"
 
 
-# 30 distinct non-GREASE settings with 8-byte values: a ~650-byte h3-fp
-BIG_SETTINGS = encode_frame(FrameType.SETTINGS, b"".join(
-    encode_uint_var(0x100 + i) + encode_uint_var((1 << 61) + i)
-    for i in range(30)))
+def _big_settings():
+    """30 distinct non-GREASE settings with 8-byte values: a ~650-byte
+    h3-fp."""
+    return encode_frame(FrameType.SETTINGS, b"".join(
+        encode_uint_var(0x100 + i) + encode_uint_var((1 << 61) + i)
+        for i in range(30)))
 NOTIFY_CAP = 2048
 FRAME_HDR = 7   # type, 4-byte flags, 1-byte sid and fid varints
 
@@ -212,7 +214,7 @@ def test_h3fp_dropped_when_only_it_overflows_notify(stack):
     s = stack(agents_rules=[ALLOW], ssl=True, quic=True,
               srv_extra=srv).start()
     asyncio.run(asyncio.wait_for(send_synthetic_h3(
-        s.listen_port, _padded_get(pad0), BIG_SETTINGS), 15))
+        s.listen_port, _padded_get(pad0), _big_settings()), 15))
     st = stacklib.poll(s.agents[0].stats,
                        lambda st: st.get("notifies", 0) >= 1, 3.0)
     full = st["last_notify_len"]
@@ -228,7 +230,7 @@ def test_h3fp_dropped_when_only_it_overflows_notify(stack):
     s = stack(agents_rules=[rules], ssl=True, quic=True,
               srv_extra=srv).start()
     asyncio.run(asyncio.wait_for(send_synthetic_h3(
-        s.listen_port, _padded_get(pad), BIG_SETTINGS), 15))
+        s.listen_port, _padded_get(pad), _big_settings()), 15))
     st = stacklib.poll(s.agents[0].stats,
                        lambda st: st.get("notifies", 0) >= 1, 3.0)
     assert st.get("notifies", 0) >= 1, "NOTIFY never reached the agent"
