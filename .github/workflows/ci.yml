@@ -16,6 +16,30 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changelog:
+    # CHANGELOG.md is assembled at release from changelog.d/ fragments
+    # (README there); a PR editing it is what the fragment scheme exists
+    # to prevent — every append to the same list conflicts on github.com
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with: { fetch-depth: 0 }
+      - run: |
+          set -e
+          files=$(git diff --name-only "origin/${{ github.base_ref }}...HEAD")
+          if printf '%s\n' "$files" | grep -qx 'CHANGELOG.md'; then
+            echo '::error file=CHANGELOG.md::CHANGELOG.md is assembled at release; add changelog.d/<pr>.<breaking|added|changed|fixed>.md instead'
+            exit 1
+          fi
+          bad=$(printf '%s\n' "$files" | grep '^changelog\.d/' \
+                | grep -vxE 'changelog\.d/(README\.md|assemble\.py)' \
+                | grep -vE '^changelog\.d/[A-Za-z0-9._-]+\.(breaking|added|changed|fixed)\.md$' || true)
+          if [ -n "$bad" ]; then
+            echo "::error::changelog.d fragments must be <name>.<category>.md, category breaking|added|changed|fixed:" && printf '%s\n' "$bad"
+            exit 1
+          fi
+
   unit:
     runs-on: ubuntu-latest
     steps:

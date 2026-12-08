@@ -18,6 +18,11 @@
   XNAP agent; bench.py cc-compiles it for the `c-echo` lane) +
   `bench_fp.py` (per-connection h2/h3 fingerprint cost)
 - `test/fuzz/`, `docker-compose.yml`, `test/Dockerfile`
+- `changelog.d/` — per-PR changelog fragments (`<pr>.<category>.md`,
+  category breaking|added|changed|fixed); `CHANGELOG.md` is assembled
+  at release via `changelog.d/assemble.py` and must NOT be edited in
+  a PR (CI enforces; fragment edits can never conflict). Revising an
+  existing entry: full new bullet text + `<!-- revises -->` note
 - `packaging/` — `dist` workflow driver: `build.sh` (in-distro-container
   orchestrator), `smoke.sh` (load + live TLS + negative control),
   `resolve-version.sh` (deb/rpm/apk repo version queries),
