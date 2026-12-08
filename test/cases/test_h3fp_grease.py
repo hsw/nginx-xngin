@@ -120,8 +120,8 @@ def test_h3fp_grease_settings_and_quic_gir(stack, monkeypatch):
     fp = hello["h3-fp"]
     assert fp, "no h3-fp captured"
     parts = fp.split("|")
-    assert len(parts) == 5, fp
-    settings, ctrl_frames, uni_types, qpack, order = parts
+    assert len(parts) == 6, fp
+    settings, ctrl_frames, uni_types, qpack, order, huff = parts
     entries = settings.split(";")
     assert entries.count("GREASE") >= 2, fp
     assert all(e == "GREASE" or re.match(r"^[0-9]+:[0-9]+$", e)
@@ -131,6 +131,7 @@ def test_h3fp_grease_settings_and_quic_gir(stack, monkeypatch):
     assert uni_types == "0,2,3", fp
     assert qpack == "0:0:0:3:1:0:0:0", fp
     assert re.match(r"^[msap](,[msap])*$", order), fp
+    assert huff == "all", fp
 
     # quic-tps: the injected GREASE param collapses; google_initial_rtt
     # stays numeric in the list and sets the quic-gir flag

@@ -1076,6 +1076,13 @@ ngx_str_t  *ngx_http_xngin_h3fp_get(ngx_connection_t *c);
 ngx_uint_t  ngx_http_xngin_h2fp_skipped(ngx_connection_t *c);
 ngx_uint_t  ngx_http_xngin_h3fp_skipped(ngx_connection_t *c);
 
+/* RFC 7541 Huffman lengths, shared by HPACK and QPACK */
+
+size_t      ngx_http_xngin_hpack_huffman_encode_len(u_char *src,
+                size_t len);
+ngx_int_t   ngx_http_xngin_hpack_huffman_decode_len(u_char *src,
+                size_t len, size_t *out);
+
 /* ---------- fingerprints (ja4h.c / ja4t.c / h2fp.c) ---------- */
 
 ngx_int_t   ngx_http_xngin_ja4h(ngx_http_request_t *r, ngx_str_t *fp,

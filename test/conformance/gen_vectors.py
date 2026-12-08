@@ -23,12 +23,15 @@ V = []
 FP = []
 
 
-def fp(name, kind, wire, expect, gir=None, order=None, truncated=False):
+def fp(name, kind, wire, expect, gir=None, order=None, huff=None,
+       truncated=False):
     e = {"name": name, "kind": kind, "hex": wire.hex(), "expect": expect}
     if gir is not None:
         e["gir"] = gir
     if order is not None:
         e["order"] = order
+    if huff is not None:
+        e["huff"] = huff
     if truncated:
         e["truncated"] = True
     FP.append(e)
@@ -58,6 +61,19 @@ fp("h3-settings-grease-large-n", "h3-settings",
                       (0x21 - 1, 0)]),
    "GREASE;31034:5;32:0")  # N=1000 greases; id+1 and id 0x20 do not
 
+def qpack_name_ref(idx, value, huffman):
+    """Literal field line referencing QPACK static name idx 0/1."""
+    return bytes([0x40 | 0x10 | idx]) \
+        + fp_oracle.enc_string(value, 7, huffman)
+
+
+def qpack_huff_get(authority_huff, path, path_huff):
+    """GET with literal :authority and :path values, rest indexed."""
+    return (b"\x00\x00" + bytes([0xD1, 0xD7])
+            + qpack_name_ref(0, b"www.example.com", authority_huff)
+            + qpack_name_ref(1, path, path_huff))
+
+
 # QPACK field-section summaries for the h3 stream fingerprint.  These
 # fixtures intentionally include representation shapes aioquic never emits
 # (dynamic and post-base references); the parser is responsible only for
@@ -65,26 +81,43 @@ fp("h3-settings-grease-large-n", "h3-settings",
 qpack_simple = (b"\x00\x00" + bytes([0xD1, 0xD7, 0x50, 0x09])
                 + b"127.0.0.1" + bytes([0xC1]))
 fp("qpack-static-mix", "qpack", qpack_simple,
-   "0:0:0:3:1:0:0:0", order="m,s,a,p")
+   "0:0:0:3:1:0:0:0", order="m,s,a,p", huff="none")
 
 qpack_mixed = (b"\x00\x00" + bytes([0xD1, 0x50, 0x01]) + b"h"
                + bytes([0x21]) + b"x" + bytes([0x01]) + b"y"
                + bytes([0x80, 0x10, 0x00, 0x01]) + b"z")
 fp("qpack-representation-mix", "qpack", qpack_mixed,
-   "0:0:1:2:1:1:1:1", order="m,a")
+   "0:0:1:2:1:1:1:1", order="m,a", huff="none")
 
 # the prefix renders as sent: encoded Required Insert Count, then the
 # signed Base offset (S=0: +DeltaBase, S=1: -(DeltaBase + 1))
 fp("qpack-base-positive", "qpack", bytes([5, 2]),
-   "5:2:1:0:0:0:0:0", order="")
+   "5:2:1:0:0:0:0:0", order="", huff="u")
 fp("qpack-base-negative", "qpack", bytes([2, 0x85]),
-   "2:-6:1:0:0:0:0:0", order="")
+   "2:-6:1:0:0:0:0:0", order="", huff="u")
 # a valid dynamic-table request: one insert, encoded RIC 2
 # (insert count 1 mod 2*MaxEntries + 1), Base = RIC, one dynamic
 # indexed line at relative index 0 — Base 1 once decoded, never 2
 fp("qpack-dynamic-ref", "qpack", bytes([2, 0x00, 0x80]),
-   "2:0:1:1:0:0:0:0", order="")
-fp("qpack-truncated", "qpack", qpack_simple, "u", truncated=True)
+   "2:0:1:1:0:0:0:0", order="", huff="u")
+fp("qpack-truncated", "qpack", qpack_simple, "u", huff="u",
+   truncated=True)
+
+# Huffman-use classes.  www.example.com and /www.example.com are shorter
+# Huffman-coded; /~~ is longer (ties would be neutral), so these exercise
+# both choice directions rather than just the H bit.
+for name, ah, path, ph, huff in [
+    ("qpack-huffman-all", True, b"/www.example.com", True, "all"),
+    ("qpack-huffman-none", False, b"/www.example.com", False, "none"),
+    ("qpack-huffman-if-shorter", True, b"/~~", False, "if_shorter"),
+    ("qpack-huffman-mixed", False, b"/~~", True, "mixed"),
+]:
+    fp(name, "qpack", qpack_huff_get(ah, path, ph),
+       "0:0:0:2:2:0:0:0", order="m,s,a,p", huff=huff)
+
+# eight one bits are not a valid code plus EOS-prefix padding
+fp("qpack-huffman-invalid", "qpack", b"\x00\x00\x50\x81\xff",
+   "0:0:0:0:1:0:0:0", order="a", huff="u")
 
 # QUIC transport-parameter normalization: 31*N + 27 -> GREASE
 # (RFC 9000 §18.1); 0x3127 (google_initial_rtt) stays numeric in the

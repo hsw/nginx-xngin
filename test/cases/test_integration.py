@@ -4044,7 +4044,7 @@ def test_h3fp_quic(stack):
 
     rc = subprocess.run(
         ["curl", "--http3-only", "-k", "-s", "-o", "/dev/null",
-         "-w", "%{http_code}",
+         "-w", "%{http_code}", "-H", "X-Huff-Raw: /~~",
          f"https://127.0.0.1:{s.listen_port}/"],
         capture_output=True, text=True, timeout=15)
     assert rc.stdout == "200", f"curl h3 failed: {rc.stderr}"
@@ -4061,14 +4061,14 @@ def test_h3fp_quic(stack):
     assert re.match(r"^([0-9]+|GREASE)(,([0-9]+|GREASE))*$",
                     hello["quic-tps"]), hello["quic-tps"]
 
-    # h3-fp: settings|ctrl_frames|uni_types|qpack|order — nghttp3
+    # h3-fp: settings|ctrl_frames|uni_types|qpack|order|huff — nghttp3
     # sends >=1 setting and pseudo headers for a GET; GREASE values
     # normalize to the bare token
     fp = hello["h3-fp"]
     assert fp, "no h3-fp captured"
     parts = fp.split("|")
-    assert len(parts) == 5, fp
-    settings, ctrl_frames, uni_types, qpack, order = parts
+    assert len(parts) == 6, fp
+    settings, ctrl_frames, uni_types, qpack, order, huff = parts
     assert re.match(r"^([0-9]+:[0-9]+|GREASE)(;([0-9]+:[0-9]+|GREASE))*$",
                     settings), fp
     assert re.match(r"^$|^([0-9]+|GREASE)(,([0-9]+|GREASE))*$",
@@ -4079,6 +4079,7 @@ def test_h3fp_quic(stack):
         r"^[0-9]+:-?[0-9]+:[01]:[0-9]+:[0-9]+:[0-9]+:[0-9]+:[0-9]+$",
         qpack), fp
     assert re.match(r"^[msap](,[msap])*$", order), fp
+    assert huff == "if_shorter", fp
     assert not hello["h2-fp"]
 
 
@@ -4109,10 +4110,11 @@ def test_h3fp_big_headers_and_reuse(stack):
     fp = (st.get("hello") or {}).get("h3-fp")
     assert fp, "second request lost h3-fp"
     parts = fp.split("|")
-    assert len(parts) == 5, fp
-    settings, _, _, qpack, order = parts
+    assert len(parts) == 6, fp
+    settings, _, _, qpack, order, huff = parts
     assert settings, fp
     assert qpack == "u" or re.match(
         r"^[0-9]+:-?[0-9]+:[01]:[0-9]+:[0-9]+:[0-9]+:[0-9]+:[0-9]+$",
         qpack), fp
     assert sorted(order.split(",")) == ["a", "m", "p", "s"], fp
+    assert huff == "u", fp

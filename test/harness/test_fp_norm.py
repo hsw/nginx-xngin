@@ -39,6 +39,9 @@ def test_fp_vector(vec):
         if "order" in vec:
             assert fp_oracle.parse_qpack_field_section(wire)[8] \
                 == vec["order"]
+        if "huff" in vec:
+            assert fp_oracle.qpack_huffman(
+                wire, truncated=vec.get("truncated", False)) == vec["huff"]
 
     else:
         pytest.fail(f"unknown fp kind {vec['kind']}")
@@ -71,3 +74,31 @@ def test_qvarint_roundtrip():
         wire = fp_oracle.enc_qvarint(v)
         got, pos = fp_oracle.qvarint(wire, 0)
         assert got == v and pos == len(wire)
+
+
+def test_huffman_rfc7541_examples():
+    examples = [
+        (b"www.example.com", "f1e3c2e5f23a6ba0ab90f4ff"),
+        (b"no-cache", "a8eb10649cbf"),
+        (b"custom-key", "25a849e95ba97d7f"),
+        (b"custom-value", "25a849e95bb8e8b4bf"),
+        (b"private", "aec3771a4b"),
+    ]
+    for raw, hexwire in examples:
+        wire = bytes.fromhex(hexwire)
+        assert fp_oracle.huffman_encode(raw) == wire
+        assert fp_oracle.huffman_encode_len(raw) == len(wire)
+        assert fp_oracle.huffman_decode_len(wire) == len(raw)
+
+
+def test_huffman_rejects_eos_and_bad_padding():
+    with pytest.raises(ValueError):
+        fp_oracle.huffman_decode_len(bytes.fromhex("3fffffff"))
+    with pytest.raises(ValueError):
+        fp_oracle.huffman_decode_len(b"\x00")
+
+
+def test_huffman_empty_string():
+    assert fp_oracle.huffman_encode(b"") == b""
+    assert fp_oracle.huffman_encode_len(b"") == 0
+    assert fp_oracle.huffman_decode_len(b"") == 0

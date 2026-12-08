@@ -844,42 +844,88 @@
       "kind": "qpack",
       "hex": "0000d1d750093132372e302e302e31c1",
       "expect": "0:0:0:3:1:0:0:0",
-      "order": "m,s,a,p"
+      "order": "m,s,a,p",
+      "huff": "none"
     },
     {
       "name": "qpack-representation-mix",
       "kind": "qpack",
       "hex": "0000d150016821780179801000017a",
       "expect": "0:0:1:2:1:1:1:1",
-      "order": "m,a"
+      "order": "m,a",
+      "huff": "none"
     },
     {
       "name": "qpack-base-positive",
       "kind": "qpack",
       "hex": "0502",
       "expect": "5:2:1:0:0:0:0:0",
-      "order": ""
+      "order": "",
+      "huff": "u"
     },
     {
       "name": "qpack-base-negative",
       "kind": "qpack",
       "hex": "0285",
       "expect": "2:-6:1:0:0:0:0:0",
-      "order": ""
+      "order": "",
+      "huff": "u"
     },
     {
       "name": "qpack-dynamic-ref",
       "kind": "qpack",
       "hex": "020080",
       "expect": "2:0:1:1:0:0:0:0",
-      "order": ""
+      "order": "",
+      "huff": "u"
     },
     {
       "name": "qpack-truncated",
       "kind": "qpack",
       "hex": "0000d1d750093132372e302e302e31c1",
       "expect": "u",
+      "huff": "u",
       "truncated": true
+    },
+    {
+      "name": "qpack-huffman-all",
+      "kind": "qpack",
+      "hex": "0000d1d7508cf1e3c2e5f23a6ba0ab90f4ff518c63c78f0b97c8e9ae82ae43d3",
+      "expect": "0:0:0:2:2:0:0:0",
+      "order": "m,s,a,p",
+      "huff": "all"
+    },
+    {
+      "name": "qpack-huffman-none",
+      "kind": "qpack",
+      "hex": "0000d1d7500f7777772e6578616d706c652e636f6d51102f7777772e6578616d706c652e636f6d",
+      "expect": "0:0:0:2:2:0:0:0",
+      "order": "m,s,a,p",
+      "huff": "none"
+    },
+    {
+      "name": "qpack-huffman-if-shorter",
+      "kind": "qpack",
+      "hex": "0000d1d7508cf1e3c2e5f23a6ba0ab90f4ff51032f7e7e",
+      "expect": "0:0:0:2:2:0:0:0",
+      "order": "m,s,a,p",
+      "huff": "if_shorter"
+    },
+    {
+      "name": "qpack-huffman-mixed",
+      "kind": "qpack",
+      "hex": "0000d1d7500f7777772e6578616d706c652e636f6d518463ffbffd",
+      "expect": "0:0:0:2:2:0:0:0",
+      "order": "m,s,a,p",
+      "huff": "mixed"
+    },
+    {
+      "name": "qpack-huffman-invalid",
+      "kind": "qpack",
+      "hex": "00005081ff",
+      "expect": "0:0:0:0:1:0:0:0",
+      "order": "a",
+      "huff": "u"
     },
     {
       "name": "quic-tps-plain",
