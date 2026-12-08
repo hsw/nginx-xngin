@@ -39,7 +39,7 @@ fn sample() -> NotifyView {
 fn view_msg_flags_and_scalars() {
     let v = sample();
     assert_eq!(v.msg(), "http-response");
-    assert!(v.is_async() && v.has_body());
+    assert!(v.is_async() && v.has_body() && !v.full_body());
     assert_eq!(v.flags(), FL_NOTIFY_ASYNC | FL_NOTIFY_HAS_BODY);
     assert_eq!(v.get("status").and_then(|x| x.as_u64()), Some(502));
     assert_eq!(v.get("delta").and_then(|x| x.as_i64()), Some(-3));
@@ -185,13 +185,25 @@ fn view_accepts_what_the_owned_codec_accepts() {
 }
 
 #[test]
+fn view_full_body_flag() {
+    let p = payload("http-response", &[("status", Value::Uint(206))]);
+    let f = FL_NOTIFY_ASYNC | FL_NOTIFY_HAS_BODY | FL_NOTIFY_FULL_BODY;
+    let v = NotifyView::parse(&p, f).unwrap();
+    assert!(v.is_async() && v.has_body() && v.full_body());
+    assert_eq!(v.flags(), f);
+    // a bit no SDK knows yet is kept, not rejected
+    let v = NotifyView::parse(&p, FL_NOTIFY_ASYNC | 1 << 15).unwrap();
+    assert!(!v.full_body() && v.flags() & 1 << 15 != 0);
+}
+
+#[test]
 fn view_owns_its_bytes_and_a_clone_owns_a_copy() {
     let p = payload("m", &[("k", Value::Str("v".into()))]);
     let v = NotifyView::parse(&p, 0).unwrap();
     drop(p);
     let w = v.clone();
     assert_eq!(w.get_str("k"), Some("v"));
-    assert!(!w.is_async() && !w.has_body());
+    assert!(!w.is_async() && !w.has_body() && !w.full_body());
     assert_eq!(w.payload(), v.payload());
     // a clone never shares the buffer it came from (in the server: the
     // connection's read buffer)

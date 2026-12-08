@@ -203,6 +203,16 @@ frame("control-cache-drop", xnap.FT_CONTROL, 0, 2, 0,
       [("op", "cache-drop"),
        ("key", "/cached-uri")])
 
+# NOTIFY flag words, header only (a NOTIFY payload starts with its
+# msg-name, which the frame kind does not model): FULL_BODY (bit 10) on
+# an async response tap, and a bit no codec knows, which a decoder
+# keeps (SPEC §3.3)
+frame("notify-flags-full-body", xnap.FT_NOTIFY,
+      xnap.FL_NOTIFY_ASYNC | xnap.FL_NOTIFY_HAS_BODY
+      | xnap.FL_NOTIFY_FULL_BODY, 1, 0, [])
+frame("notify-flags-unknown-bit", xnap.FT_NOTIFY,
+      xnap.FL_NOTIFY_ASYNC | 1 << 15, 3, 0, [])
+
 # KVL nesting cap (SPEC §3.2): exactly the cap decodes, one more is
 # malformed
 KVL_DEPTH = xnap.MAX_KVL_DEPTH

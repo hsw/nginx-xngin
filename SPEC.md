@@ -155,8 +155,12 @@ Frame-specific flags (bits 8+):
 |--------|-----|--------------|------------------------------------------|
 | NOTIFY | 8   | HAS_BODY     | BODY frames follow                       |
 | NOTIFY | 9   | ASYNC        | verdict must not block the request       |
+| NOTIFY | 10  | FULL_BODY    | BODY is the upstream body from byte 0, not the client's Range window (§4.5.1) |
 | BODY   | 8   | LAST         | final body chunk                         |
 | BODY   | 9   | TRUNCATED    | the body is partial: it exceeded the capture cap, the request-body read failed part-way, or, in a response tap, the copy stopped early (§4.5.1) |
+
+Unknown flag bits MUST be ignored: a receiver acts on the bits it knows
+and does not reject a frame for one it does not.
 
 ### 3.4 Stream and frame ids
 
@@ -411,8 +415,9 @@ response when it is fetched and again every cached body it serves and
 would inspect when fetched (not one over the cap under
 `xngin_res_oversize pass` or outside `xngin_response_types`). A tap
 copies a cache miss and a cached body (HIT, STALE, UPDATING,
-REVALIDATED) like any response, so only as far as their bytes pass
-through memory (§4.5.1). Cache fills whose body never passes
+REVALIDATED) like any response: a miss as nginx reads it from the
+upstream, a cached body only as far as its bytes pass through memory
+(§4.5.1). Cache fills whose body never passes
 nginx's output filters are not inspected at all: the background cache
 update subrequest, a HEAD nginx converts to GET, and a conditional
 request answered 304 while the upstream 200 is stored. Hold keeps a
@@ -460,12 +465,12 @@ engine used to enforce:
 | `src-ip`      | IPV4 / IPV6 | client address (after `realip`); absent when it is not an IP address (a Unix-socket client) |
 | `headers`     | KVL     | response headers, lower-cased names; filtered by `xngin_header_include`/`xngin_header_exclude` except `content-encoding`, which is always sent when present at capture |
 | `content-type`| STR     | response Content-Type, when set; not filtered |
-| `content-length` | UINT64 | response Content-Length, when known; not filtered; absent in a tap when the request carries `Range` and the response is a `200` nginx could range itself |
+| `content-length` | UINT64 | response Content-Length, when known; not filtered; absent in a tap when the request carries `Range` and the response is a `200` nginx could range itself, unless the tap copies a live buffered upstream body at the upstream input: that copy starts at byte 0 and this is the full upstream length (a `206` nginx cuts from it carries `FULL_BODY`, §4.5.1) |
 | `req-headers` | KVL     | request headers (filtered), for correlation; dropped when the NOTIFY would exceed `max-frame-size` |
 | `ja4`         | STR     | client JA4, when the ClientHello was captured (`xngin_tls_inspect`) |
 | `ja4one`      | STR     | client JA4one, same rule as `ja4`            |
 | `vars`        | KVL     | the same `xngin_var` set as the request      |
-| `body-len`    | UINT64  | declared Content-Length when known (wire bytes); absent like `content-length` |
+| `body-len`    | UINT64  | declared Content-Length when known (wire bytes); absent, or the full upstream length, like `content-length` |
 
 Response BODY frames follow with `LAST` on the final chunk (or a lone
 `body-len`-less NOTIFY when the response was empty). As with
@@ -551,26 +556,69 @@ so this is still possible — unlike mid-stream failures).
 The engine sends the NOTIFY with `ASYNC` (+`HAS_BODY` unless the response
 declares an empty body) once the response headers have passed nginx's
 header filters, then copies the first `xngin_res_body_max` body bytes as
-BODY frames, packed up to the frame size, while the response streams to
-the client. Nothing waits for the agent: the client response, the
-upstream request and what nginx caches are those of `xngin_response
-off` — the client's `Range` is forwarded, and an upstream `206` is
-tapped as that window.
+BODY frames, packed up to the frame size. A buffered response from a
+live upstream connection (nginx's proxy, FastCGI, uwsgi and SCGI
+modules) is copied as nginx reads it from the upstream, before nginx
+writes it to a cache or temp file (the *upstream input*); any other
+response is copied as it streams to the client. The copy moves to the
+upstream input only while the response headers that reach the module
+still declare the upstream's body: the `Content-Length` and
+`Content-Encoding` the upstream sent. Both copies carry the same bytes:
+nginx's own body filters run after the module's, and a filter module
+that changes the body must too (loaded before the module), else a copy
+at the upstream input whose headers it left unchanged carries the
+upstream's bytes. The engine never reads a file for a tap. Nothing waits for the
+agent: the client response, the upstream request and what nginx caches
+are those of `xngin_response off` — the client's `Range` is forwarded,
+and an upstream `206` is tapped as that window. A `Range` nginx answers
+itself from a full upstream response copied at the upstream input (a
+cache miss, `proxy_force_ranges`) is tapped from byte 0 instead: the
+NOTIFY carries `FULL_BODY`, `content-length` and `body-len` give the
+full upstream length (§4.5), and BODY frames carry the upstream body,
+not the client's window.
 
 The stream ends with:
 
-- `LAST`: the whole body was copied.
+- `LAST`: the whole body was copied. At the upstream input that is
+  when the upstream body ended (its declared length reached, the last
+  chunk, the end of a FastCGI request; for a body with neither a
+  declared length nor chunking, the upstream's close without a read
+  error), whatever the
+  client still has to read, also after the client left while nginx
+  finished a cacheable or stored fetch: the agent can then have more
+  than the client got. A read error after that end (the upstream
+  resets the connection once it sent the body) does not change it:
+  nginx completes such a fetch too. In one corner Angie fails a fetch
+  whose tap ended `LAST` with the whole body: its HTTP/3 proxy, a body
+  without a declared length that ends with a trailers frame, when Angie
+  parses that frame only after a failed read or the end of the
+  upstream stream. The client's response is then cut and nothing is
+  cached.
 - the NOTIFY alone (no `HAS_BODY`): the response declared an empty body.
 - `LAST|TRUNCATED`: the agent has a prefix. The body is longer than
   `xngin_res_body_max`, the tap was still open `xngin_tap_timeout`
-  (default 10s) after the NOTIFY (a slow upstream or client paces it;
-  the last BODY carries `LAST|TRUNCATED`, possibly empty, and the client
-  response goes on unchanged), the next body bytes are file-backed
-  (sendfile; the engine reads no file for a tap), or the next frame
-  would take the conn's send queue to its `send_queue` mark (half of it
-  when the group also serves request inspection or hold).
-- `ABORT`: the request ended before the copy did (client gone, upstream
-  error), or the engine failed to queue a frame.
+  (default 10s) after the NOTIFY (the upstream paces a copy at the
+  upstream input, the upstream and the client any other; the last BODY
+  carries `LAST|TRUNCATED`, possibly empty, and the client response goes
+  on unchanged; a copy at the upstream input whose upstream body has
+  ended ends `LAST`), a copy made as the response streams to the client
+  reached file-backed bytes (a cache hit or a static file nginx sends
+  with sendfile), or the next frame would take the conn's send queue to
+  its `send_queue` mark (half of it when the group also serves request
+  inspection or hold). A copy at the upstream input whose upstream
+  body ended without an upstream error but with fewer bytes than the
+  upstream declared (`proxy_method HEAD` for a client's `GET`) ends
+  this way too, and so does a `FULL_BODY` tap whose upstream input
+  could not be hooked (no memory, or nginx ended the upstream before
+  its input filter init), with no BODY bytes: the client's
+  window is never sent under the flag.
+- `ABORT`: the request ended before the copy did (client gone while
+  nginx stopped the fetch, upstream error before the body's end, also
+  a FastCGI stdout closed short of its Content-Length, which nginx
+  with `fastcgi_keep_conn` may finalize as complete, or upstream bytes
+  nginx's input filter rejects, such as a malformed FastCGI record,
+  even one right before the upstream closes), or the engine
+  failed to queue a frame.
 - no further frame: the agent sent a VERDICT (it stops the copy), or the
   conn failed (taps are not replayed).
 
@@ -593,13 +641,20 @@ frame on the conn is sent ahead of queued tap frames, at frame
 boundaries.
 
 `status` is the one the client gets, e.g. `416`, or `206` for a Range
-nginx answers from a full response; for such a Range, BODY frames carry
-the window the client gets, and neither `content-length` nor
-`body-len` is sent. A multi-range request nginx answers with a
+nginx answers from a full response. Copied at the upstream input, such
+a `206` carries `FULL_BODY` and the BODY frames carry the upstream body
+from byte 0 (so a window past `xngin_res_body_max` is not in the copy);
+nginx ranges such a response as a single range only, so a multi-range
+request there gets the whole `200`, tapped whole without the flag.
+Copied as it streams to the client, such a Range's BODY frames
+carry the window the client gets, neither `content-length` nor
+`body-len` is sent, and a multi-range request nginx answers with a
 `multipart/byteranges` body is not tapped. Exception: a filter that defers
 its header to the body (`image_filter`, `xslt`) leaves the earlier status,
 and the BODY frames carry its input, not its output. When that filter
-fails and answers with its own error, the stream ends with `ABORT`.
+fails and answers with its own error, a copy at the upstream input ends
+`LAST` with the filter's input once the fetch completes (`ABORT` when
+it does not); any other ends with `ABORT`.
 
 ## 5. Connection state machine
 

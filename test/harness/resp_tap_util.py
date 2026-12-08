@@ -1,12 +1,20 @@
 """Helpers for the async response tap tests: a scriptable HTTP/1.1
 backend (Content-Length, chunked or close-delimited bodies, optional
-mid-body stall/close), stub-stats polling and the /status group view."""
+mid-body stall/close), stub-stats polling, the /status group view, and
+how many file bytes the nginx worker read."""
 
+import functools
+import hashlib
 import json
+import os
+import re
 import select
 import socket
+import subprocess
 import threading
 import time
+
+import pytest
 
 import stacklib
 
@@ -194,6 +202,41 @@ def res_streams(agent, uri_part=None):
     return out
 
 
+def wait_notify(s, uri):
+    """the agent has the response NOTIFY for uri"""
+    st = wait_stats(s.agents[0], lambda x: any(
+        uri in (r.get("uri") or "") for r in x["res_streams"]))
+    assert any(uri in (r.get("uri") or "") for r in st["res_streams"]), \
+        f"no NOTIFY for {uri}"
+
+
+def brief(rs):
+    """streams in one line for an assertion message (pytest shortens a
+    long dict)"""
+    return "; ".join(f"{r.get('uri')} {r.get('status')} len={r['len']}"
+                     + "".join(f" {k}" for k in ("last", "trunc", "aborted")
+                               if r[k])
+                     for r in rs)
+
+
+def check_tap(rs, body, cap):
+    """one stream that carries body up to the cap and ended LAST (with
+    TRUNCATED only when the body is over the cap)"""
+    assert len(rs) == 1, brief(rs)
+    r = rs[0]
+    n = min(cap, len(body))
+    assert r["last"] and not r["aborted"], brief(rs)
+    assert r["len"] == n, (n, brief(rs))
+    assert r["trunc"] == (len(body) > cap), brief(rs)
+    assert r["sha"] == sha(body[:n]), brief(rs)
+
+
+def no_alerts(s):
+    """the stack's error log has no [alert] and no [emerg]"""
+    log = s.error_log()
+    assert "[alert]" not in log and "[emerg]" not in log, log[-2000:]
+
+
 def raw_get(port, path, method="GET", headers=None, timeout=5):
     """one request on a fresh connection; returns (status, headers,
     body, elapsed) — reads a Content-Length or close-delimited body"""
@@ -240,3 +283,88 @@ def group_stat(s, name="waf"):
     st, _, body = s.request("/status")
     assert st == 200
     return next(g for g in json.loads(body)["groups"] if g["name"] == name)
+
+
+def body_of(n, tag=b""):
+    """an n-byte HTML-ish body, `tag` after the opening tag"""
+    head = b"<html>" + tag
+    pat = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\n"
+    out = head + pat * ((n - len(head)) // len(pat) + 1)
+    return out[:n]
+
+
+def sha(b):
+    return hashlib.sha256(b).hexdigest()
+
+
+@functools.lru_cache(maxsize=None)
+def nginx_built_with(flag):
+    """this nginx was configured with `flag` (e.g. --with-debug)"""
+    out = subprocess.run([stacklib.NGINX_BIN, "-V"], capture_output=True,
+                         text=True, timeout=30)
+    return flag in out.stderr
+
+
+# what a tapped request may read beyond the untapped one: the agent's
+# replies on its conn, and run-to-run noise; below the smallest cap
+READ_SLACK = 16384
+
+
+def worker_rchar(s):
+    """bytes the nginx worker has read so far: /proc/<pid>/io rchar,
+    which read(), pread() and sendfile() add to (native file AIO does
+    not).  The test is skipped without a readable procfs"""
+    if not os.path.exists("/proc/self/io"):
+        pytest.skip("no /proc/<pid>/io")
+
+    def worker(p):
+        try:
+            with open(f"/proc/{p}/cmdline", "rb") as f:
+                return b"worker process" in f.read()
+        except OSError:
+            return False
+
+    # the master's other children are the cache manager and loader
+    pids = [p for p in s.worker_pids() if worker(p)]
+    if len(pids) != 1:
+        pytest.skip(f"no single readable worker: {pids}")
+    try:
+        with open(f"/proc/{pids[0]}/io") as f:
+            for ln in f:
+                k, v = ln.split(":")
+                if k == "rchar":
+                    return int(v)
+    except (OSError, ValueError):
+        pass
+    pytest.skip("/proc/<pid>/io not readable")
+
+
+_READ_RE = re.compile(r" (thread )?read: (\d+), (\w+), (\d+), (\d+)$")
+_AIO_RE = re.compile(r" aio complete:\d @(\d+):(\d+) ")
+
+
+def debug_reads(path, start):
+    """bytes nginx read from files into memory, from the debug log past
+    offset `start`: ngx_read_file, thread and native AIO reads.  The
+    last two log the same read when they start it and when they collect
+    it, so such a read counts once"""
+    seen, total = set(), 0
+    with open(path, "rb") as f:
+        f.seek(start)
+        for n, ln in enumerate(f.read().decode(errors="replace")
+                               .splitlines()):
+            m = _READ_RE.search(ln)
+            if m:
+                thread, fd, buf, size, off = m.groups()
+                # every sync read counts
+                key = ("t", fd, buf, off) if thread else n
+            else:
+                m = _AIO_RE.search(ln)
+                if not m:
+                    continue
+                off, size = m.groups()
+                key = ("a", off)
+            if key not in seen:
+                seen.add(key)
+                total += int(size)
+    return total

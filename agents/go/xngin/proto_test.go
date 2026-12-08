@@ -103,6 +103,28 @@ func TestFrameRoundTrip(t *testing.T) {
 	}
 }
 
+func TestNotifyFlagsRoundTrip(t *testing.T) {
+	if FlagNotifyFullBody != 1<<10 ||
+		FlagNotifyFullBody&(FlagNotifyHasBody|FlagNotifyAsync) != 0 {
+		t.Fatalf("FlagNotifyFullBody=%#x", FlagNotifyFullBody)
+	}
+	// FULL_BODY and a bit no SDK knows yet both survive the frame
+	for _, fl := range []uint32{
+		FlagNotifyAsync | FlagNotifyHasBody | FlagNotifyFullBody,
+		FlagNotifyAsync | 1<<15,
+	} {
+		f := &Frame{Type: FrameNotify, Flags: fl, SID: 1}
+		frames, rest, err := ParseFrames(f.Marshal())
+		if err != nil || len(rest) != 0 || len(frames) != 1 {
+			t.Fatalf("parse: frames=%d rest=%d err=%v",
+				len(frames), len(rest), err)
+		}
+		if frames[0].Flags != fl {
+			t.Fatalf("flags %#x want %#x", frames[0].Flags, fl)
+		}
+	}
+}
+
 func TestParseFramesPartial(t *testing.T) {
 	f := (&Frame{Type: FramePing, SID: 1, Payload: []byte("ab")}).Marshal()
 	for cut := 1; cut < len(f); cut++ {

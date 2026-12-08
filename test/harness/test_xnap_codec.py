@@ -86,4 +86,15 @@ def test_vector(vec):
         pytest.fail(f"unknown kind {kind}")
 
 
-
+def test_notify_full_body_flag():
+    """FULL_BODY is NOTIFY bit 10, apart from HAS_BODY and ASYNC, and a
+    frame keeps it (and any bit the codec does not know)"""
+    assert xnap.FL_NOTIFY_FULL_BODY == 1 << 10
+    assert not xnap.FL_NOTIFY_FULL_BODY & (xnap.FL_NOTIFY_HAS_BODY
+                                           | xnap.FL_NOTIFY_ASYNC)
+    for fl in (xnap.FL_NOTIFY_ASYNC | xnap.FL_NOTIFY_HAS_BODY
+               | xnap.FL_NOTIFY_FULL_BODY, xnap.FL_NOTIFY_ASYNC | 1 << 15):
+        frames, rest = xnap.feed(xnap.enc_frame(xnap.FT_NOTIFY, fl, 1, 0,
+                                                b""))
+        assert rest == b"" and len(frames) == 1
+        assert frames[0].flags == fl

@@ -247,6 +247,9 @@ jobs:
   # memcpy(dst, NULL, 0) for empty strings (e.g. proxy vars.uri). The
   # module objects are rebuilt with that check on, so the same UB in
   # module code still fails the job.
+  # image_filter (libgd) and gunzip are built here only: the tests of a
+  # filter that finalizes a tapped response mid-body (image_filter) and
+  # of gunzip under the tap skip in the other jobs.
   integration-asan:
     runs-on: ubuntu-latest
     env:
@@ -265,7 +268,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
       - run: |
           sudo apt-get update
-          sudo apt-get install -y libpcre2-dev zlib1g-dev libssl-dev
+          sudo apt-get install -y libpcre2-dev zlib1g-dev libssl-dev libgd-dev
       - name: build nginx + module (ASan, UBSan, NGX_DEBUG_PALLOC)
         run: |
           curl -fsSL https://nginx.org/download/nginx-1.31.8.tar.gz | tar xz
@@ -274,6 +277,8 @@ jobs:
                       --with-http_ssl_module --with-http_v2_module \
                       --with-http_slice_module \
                       --with-http_auth_request_module \
+                      --with-http_image_filter_module \
+                      --with-http_gunzip_module \
                       --with-debug \
                       --with-cc-opt='-fsanitize=address,undefined -fno-sanitize=alignment -fno-sanitize=nonnull-attribute -DNGX_DEBUG_PALLOC=1 -fno-omit-frame-pointer -g' \
                       --with-ld-opt='-fsanitize=address,undefined' \

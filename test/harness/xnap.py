@@ -42,6 +42,8 @@ FL_FIN = 0x01
 FL_ABORT = 0x02
 FL_NOTIFY_HAS_BODY = 1 << 8
 FL_NOTIFY_ASYNC = 1 << 9
+# BODY is the upstream body from byte 0, not the client's Range window
+FL_NOTIFY_FULL_BODY = 1 << 10
 FL_BODY_LAST = 1 << 8
 FL_BODY_TRUNCATED = 1 << 9
 

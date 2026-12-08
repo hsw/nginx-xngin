@@ -43,6 +43,11 @@ pub struct Request {
     pub body: Vec<u8>,
     /// The engine flagged the NOTIFY ASYNC.
     pub async_mode: bool,
+    /// The engine flagged the NOTIFY FULL_BODY: the BODY frames carry
+    /// the upstream body from byte 0, not the Range window the client
+    /// gets (`status` 206); `content-length` and `body-len` give the
+    /// full upstream length (SPEC §4.5.1).
+    pub full_body: bool,
     /// The body is not complete: the NOTIFY carried `body-truncated`
     /// (over `xngin_body_max`, or no capture ran at all, so `body` may
     /// be empty; SPEC §4.1), or the last BODY frame was
@@ -1117,6 +1122,7 @@ fn build_request(msg: String, kvs: Vec<(String, Value)>,
     let mut req = Request {
         msg,
         async_mode: flags & FL_NOTIFY_ASYNC != 0,
+        full_body: flags & FL_NOTIFY_FULL_BODY != 0,
         ..Default::default()
     };
     for (k, v) in kvs {

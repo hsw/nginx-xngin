@@ -1,15 +1,17 @@
 """Response inspection on proxied responses served from proxy_cache, with
 sendfile on.
 
-Async mode (`xngin_response async`): the tap copies only body bytes
-nginx holds in memory and never reads a file.  With sendfile on a plain
-or kTLS connection nginx hands a cacheable MISS (from byte 0), a cache
-HIT or STALE answer and a body spilled to a temp file on as file bufs:
-the tap ends LAST|TRUNCATED at the first one, tap_trunc counts it, and
-the client gets the same bytes as without xngin.  A tapped response
-reads no more file bytes than an untapped one.  Under TLS without kTLS
-nginx reads those bodies into memory itself, and the tap copies them up
-to the cap.  Static files are tapped the same way.
+Async mode (`xngin_response async`): the tap never reads a file.  A
+body fetched from a buffered upstream (a cacheable MISS, a BYPASS, a
+body spilled to a temp file) is copied where it arrives from the
+upstream, before nginx writes it to the cache or temp file: up to the
+cap, whatever the client gets.  With sendfile on a plain or kTLS
+connection nginx hands a cache HIT or STALE answer on as file bufs: the
+tap ends LAST|TRUNCATED at the first one, tap_trunc counts it, and the
+client gets the same bytes as without xngin.  A tapped response reads
+no more file bytes than an untapped one.  Under TLS without kTLS nginx
+reads a HIT into memory itself, and the tap copies it up to the cap.
+Static files are tapped the same way.
 
 Hold mode (`xngin_response on`): a cache HIT or a STALE answer of any
 size is held, inspected in full and then released or denied as a whole,
@@ -39,9 +41,7 @@ a response was stored (HIT) or not (MISS).
 """
 
 import functools
-import hashlib
 import os
-import re
 import shutil
 import socket
 import ssl
@@ -53,7 +53,10 @@ import time
 import pytest
 
 import stacklib
-from resp_tap_util import Backend, group_stat, raw_get, wait_stats
+from resp_tap_util import (READ_SLACK, Backend, body_of, check_tap,
+                           debug_reads, group_stat, nginx_built_with,
+                           no_alerts, raw_get, sha, wait_notify, wait_stats,
+                           worker_rchar)
 
 SIZES = {"4k": 4096, "64k": 65536, "1m": 1048576}
 
@@ -126,17 +129,6 @@ RET = "local page"
 
 PROTOS = ["h1", "h2tls"]
 TAP_PROTOS = ["h1", "h2tls", "h1ktls", "h2ktls"]
-
-
-def _body_of(n, tag=b""):
-    head = b"<html>" + tag
-    pat = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\n"
-    out = head + pat * ((n - len(head)) // len(pat) + 1)
-    return out[:n]
-
-
-def _sha(b):
-    return hashlib.sha256(b).hexdigest()
 
 
 def _reply(body, **kw):
@@ -515,7 +507,7 @@ def _check_held(s, uri, body, n=1):
     assert len(rs) == n, rs
     for r in rs:
         assert r["last"] and not r["aborted"], r
-        assert r["len"] == len(body) and r["sha"] == _sha(body), r
+        assert r["len"] == len(body) and r["sha"] == sha(body), r
 
 
 def _warm(s, proto, opath, key):
@@ -548,11 +540,6 @@ def _taps(s):
     return g["tap_sent"], g["tap_dropped"]
 
 
-def _no_alerts(s):
-    log = s.error_log()
-    assert "[alert]" not in log and "[emerg]" not in log, log[-2000:]
-
-
 # ---- hold: HIT ---------------------------------------------------------
 
 @pytest.mark.parametrize("size", list(SIZES))
@@ -560,7 +547,7 @@ def _no_alerts(s):
 def test_hold_cache_hit_allowed_full_body(cached, proto, size):
     """an allowed HIT is answered 200 with the whole cached body; the
     agent inspected all of it"""
-    body = _body_of(SIZES[size])
+    body = body_of(SIZES[size])
     be, s = cached(proto, {"/o/a": _reply(body)})
     _warm(s, proto, "/o/a", "a")
 
@@ -572,14 +559,14 @@ def test_hold_cache_hit_allowed_full_body(cached, proto, size):
     assert [h[1] for h in be.hits] == ["/o/a?k=a"]
 
     _check_held(s, "/h/a", body)
-    _no_alerts(s)
+    no_alerts(s)
 
 
 @pytest.mark.parametrize("proto", PROTOS)
 def test_hold_cache_hit_denied_no_body_after(cached, proto):
     """a denied 64k HIT gets the deny answer and not one byte of the
     cached body, before or after it"""
-    body = _body_of(SIZES["64k"], b"DENYME")
+    body = body_of(SIZES["64k"], b"DENYME")
     be, s = cached(proto, {"/o/d": _reply(body)})
     _warm(s, proto, "/o/d", "d")
 
@@ -593,7 +580,7 @@ def test_hold_cache_hit_denied_no_body_after(cached, proto):
     rs = _agent_stream(s, "/h/d")
     assert len(rs) == 1 and rs[0]["last"] and not rs[0]["aborted"], rs
     assert rs[0]["len"] == len(body)
-    _no_alerts(s)
+    no_alerts(s)
 
 
 # ---- hold: STALE served at request start -------------------------------
@@ -605,11 +592,11 @@ def test_hold_cache_stale_64k(cached, proto, verdict):
     expired 64k entry is answered STALE from the cache file at request
     start while the refresh runs; it is held and inspected like a HIT.
     The refresh is gated so it cannot finish first."""
-    v1 = _body_of(SIZES["64k"], b"DENYME" if verdict == "deny" else b"ONE")
+    v1 = body_of(SIZES["64k"], b"DENYME" if verdict == "deny" else b"ONE")
     gate = threading.Event()
     be, s = cached(proto, {
         "/o/s": _reply(v1, headers=AGE1),
-        "/h/s": _reply(_body_of(SIZES["64k"], b"TWO"), headers=AGE1,
+        "/h/s": _reply(body_of(SIZES["64k"], b"TWO"), headers=AGE1,
                        gate=(0, gate))})
     try:
         _warm(s, proto, "/o/s", "s")
@@ -631,7 +618,7 @@ def test_hold_cache_stale_64k(cached, proto, verdict):
     # the refresh itself went upstream (a subrequest, not inspected)
     _wait_done(be, "/h/s?k=s")
     assert [h[1] for h in be.hits] == ["/o/s?k=s", "/h/s?k=s"], be.hits
-    _no_alerts(s)
+    no_alerts(s)
 
 
 # ---- async tap: file-backed bodies end the copy -------------------------
@@ -643,13 +630,7 @@ FILE_PROTOS = ("h1", "h1ktls", "h2ktls")
 
 
 def _check_tap(rs, body, cap=CAP):
-    assert len(rs) == 1, rs
-    r = rs[0]
-    n = min(cap, len(body))
-    assert r["last"] and not r["aborted"], r
-    assert r["len"] == n, (r["len"], n)
-    assert r["trunc"] == (len(body) > cap), r
-    assert r["sha"] == _sha(body[:n]), r
+    check_tap(rs, body, cap)
 
 
 def _check_file_tap(rs, body, proto, cap=CAP):
@@ -673,25 +654,26 @@ def _file_trunc(proto, body, cap=CAP):
 
 @pytest.mark.parametrize("size", list(SIZES))
 @pytest.mark.parametrize("proto", TAP_PROTOS)
-def test_tap_cache_miss_file_bufs_truncated(cached, proto, size):
+def test_tap_cache_miss_tapped_from_upstream(cached, proto, size):
     """a cacheable MISS with sendfile on: nginx writes the body to the
-    cache temp file and sends it from there, so a plain or kTLS tap ends
-    LAST|TRUNCATED before any body byte and tap_trunc counts it; the
-    client gets the whole body, and the response is stored as without
-    xngin (the observer location gets a HIT)"""
-    body = _body_of(SIZES[size])
+    cache temp file and sends it from there, while the tap copies it as
+    it arrives from the upstream: up to the cap, LAST (LAST|TRUNCATED
+    over the cap) on every connection; the client gets the whole body,
+    and the response is stored as without xngin (the observer location
+    gets a HIT)"""
+    body = body_of(SIZES[size])
     be, s = cached(proto, {"/t/m": _reply(body)})
     st, hd, got, tail, _ = _get_checked(s, proto, "/t/m?k=m")
     assert st == 200 and hd.get("x-cache") == "MISS", (st, hd)
     assert got == body and tail == b""
 
-    _check_file_tap(_agent_stream(s, "/t/m"), body, proto)
-    assert group_stat(s)["tap_trunc"] == _file_trunc(proto, body)
+    _check_tap(_agent_stream(s, "/t/m"), body)
+    assert group_stat(s)["tap_trunc"] == int(len(body) > CAP)
 
     st, hd, got, _, _ = _get(s, proto, "/o/m?k=m")
     assert st == 200 and hd.get("x-cache") == "HIT" and got == body
     assert [h[1] for h in be.hits] == ["/t/m?k=m"]
-    _no_alerts(s)
+    no_alerts(s)
 
 
 @pytest.mark.parametrize("setting", ["no_cache", "unbuffered",
@@ -705,13 +687,13 @@ def test_tap_cache_miss_settings(cached, setting):
     the cache file and not tapped; with proxy_buffering off,
     proxy_cache_bypass skips the lookup and the body is tapped again.
     proxy_max_temp_file_size 0 still has nginx write a cacheable response
-    to the cache temp file: the tap ends LAST|TRUNCATED and the response
-    is stored.  sendfile off: nginx
+    to the cache temp file: the tap copies it from the upstream up to
+    the cap and the response is stored.  sendfile off: nginx
     reads the cache temp file into memory for the client, the tap copies
     the MISS and then the HIT up to the cap"""
     loc = {"no_cache": "/tn/", "unbuffered": "/tb/", "no_temp_file": "/tm/",
            "sendfile_off": "/to/"}[setting]
-    body = _body_of(SIZES["1m"])
+    body = body_of(SIZES["1m"])
     be, s = cached("h1", _routes("m", _reply(body), loc))
     st, hd, got, tail, _ = _get(s, "h1", f"{loc}m?k=m")
     assert st == 200 and hd.get("x-cache") == "MISS", (st, hd)
@@ -730,11 +712,11 @@ def test_tap_cache_miss_settings(cached, setting):
         _check_tap(rs, body)
         _hit_tapped(s, "h1", loc, "m", body, 1, memory=True)
     else:
-        _check_file_tap(rs, body, "h1")
+        _check_tap(rs, body)
         assert _observed(s, "h1", "m", body) == "HIT"
     assert group_stat(s)["tap_trunc"] == {"no_temp_file": 1,
                                           "unbuffered": 3}.get(setting, 2)
-    _no_alerts(s)
+    no_alerts(s)
 
 
 @pytest.mark.parametrize("ignored", [False, True])
@@ -742,20 +724,17 @@ def test_tap_cache_unbuffered_x_accel_buffering(cached, ignored):
     """proxy_buffering off and an upstream that answers
     X-Accel-Buffering: yes (h1): nginx buffers that response after all,
     so a cacheable MISS and a proxy_cache_bypass refill are stored and
-    sent from the cache temp file, and the tap ends LAST|TRUNCATED
-    before any body byte.  proxy_ignore_headers X-Accel-Buffering keeps
-    buffering off: both are tapped up to the cap and the MISS is not
-    stored"""
+    sent from the cache temp file, and the tap copies them from the
+    upstream up to the cap.  proxy_ignore_headers X-Accel-Buffering
+    keeps buffering off: both are tapped up to the cap from the body
+    filter and the MISS is not stored"""
     loc = "/ty/" if ignored else "/tb/"
-    body = _body_of(SIZES["1m"])
+    body = body_of(SIZES["1m"])
     hdrs = dict(CC, **{"X-Accel-Buffering": "yes"})
     be, s = cached("h1", _routes("m", _reply(body, headers=hdrs), loc))
 
     def check(rs):
-        if ignored:
-            _check_tap(rs, body)
-        else:
-            _check_file_tap(rs, body, "h1")
+        _check_tap(rs, body)
 
     st, hd, got, tail, _ = _get(s, "h1", f"{loc}m?k=m")
     assert st == 200 and hd.get("x-cache") == "MISS", (st, hd)
@@ -773,92 +752,19 @@ def test_tap_cache_unbuffered_x_accel_buffering(cached, ignored):
     check(rs[-1:])
     assert group_stat(s)["tap_trunc"] == 2
     assert len(_fetches(be)) == (3 if ignored else 2), be.hits
-    _no_alerts(s)
+    no_alerts(s)
 
 
 @pytest.mark.parametrize("proto", ["h1", "h1ktls"])
 def test_tap_uncached_sendfile_full_copy(cached, proto):
     """an uncached proxied response with sendfile on (the client keeps
     up: nothing spills) is copied up to the cap"""
-    body = _body_of(SIZES["1m"])
+    body = body_of(SIZES["1m"])
     be, s = cached(proto, {"/u/p": _reply(body)})
     st, _, got, _, _ = _get_checked(s, proto, "/u/p")
     assert st == 200 and got == body
     _check_tap(_agent_stream(s, "/u/p"), body)
-    _no_alerts(s)
-
-
-@functools.lru_cache(maxsize=None)
-def _has_debug():
-    """this nginx was built --with-debug (debug log lines)"""
-    out = subprocess.run([stacklib.NGINX_BIN, "-V"], capture_output=True,
-                         text=True, timeout=30)
-    return "--with-debug" in out.stderr
-
-
-# what a tapped request may read beyond the untapped one: the agent's
-# replies on its conn, and run-to-run noise; below the smallest cap
-READ_SLACK = 16384
-
-
-def _worker_rchar(s):
-    """bytes the nginx worker has read so far: /proc/<pid>/io rchar,
-    which read(), pread() and sendfile() add to (native file AIO does
-    not).  The test is skipped without a readable procfs"""
-    if not os.path.exists("/proc/self/io"):
-        pytest.skip("no /proc/<pid>/io")
-
-    def worker(p):
-        try:
-            with open(f"/proc/{p}/cmdline", "rb") as f:
-                return b"worker process" in f.read()
-        except OSError:
-            return False
-
-    # the master's other children are the cache manager and loader
-    pids = [p for p in s.worker_pids() if worker(p)]
-    if len(pids) != 1:
-        pytest.skip(f"no single readable worker: {pids}")
-    try:
-        with open(f"/proc/{pids[0]}/io") as f:
-            for ln in f:
-                k, v = ln.split(":")
-                if k == "rchar":
-                    return int(v)
-    except (OSError, ValueError):
-        pass
-    pytest.skip("/proc/<pid>/io not readable")
-
-
-_READ_RE = re.compile(r" (thread )?read: (\d+), (\w+), (\d+), (\d+)$")
-_AIO_RE = re.compile(r" aio complete:\d @(\d+):(\d+) ")
-
-
-def _debug_reads(path, start):
-    """bytes nginx read from files into memory, from the debug log past
-    offset `start`: ngx_read_file, thread and native AIO reads.  The
-    last two log the same read when they start it and when they collect
-    it, so such a read counts once"""
-    seen, total = set(), 0
-    with open(path, "rb") as f:
-        f.seek(start)
-        for n, ln in enumerate(f.read().decode(errors="replace")
-                               .splitlines()):
-            m = _READ_RE.search(ln)
-            if m:
-                thread, fd, buf, size, off = m.groups()
-                # every sync read counts
-                key = ("t", fd, buf, off) if thread else n
-            else:
-                m = _AIO_RE.search(ln)
-                if not m:
-                    continue
-                off, size = m.groups()
-                key = ("a", off)
-            if key not in seen:
-                seen.add(key)
-                total += int(size)
-    return total
+    no_alerts(s)
 
 
 def _h1_get_slow(port, path, slow, tls=False, timeout=10):
@@ -897,14 +803,6 @@ def _h1_get_slow(port, path, slow, tls=False, timeout=10):
     return int(lines[0].split()[1]), hdrs, rest
 
 
-@functools.lru_cache(maxsize=None)
-def _has_file_aio():
-    """this nginx was built --with-file-aio (aio on)"""
-    out = subprocess.run([stacklib.NGINX_BIN, "-V"], capture_output=True,
-                         text=True, timeout=30)
-    return "--with-file-aio" in out.stderr
-
-
 @pytest.mark.parametrize("aio", ["off", "threads", "threads_write", "on"])
 @pytest.mark.parametrize("phase", ["miss", "hit", "miss1m", "hit1m",
                                    "spill"])
@@ -923,16 +821,16 @@ def test_tap_reads_no_file(cached, tmp_path, proto, phase, aio):
     through a 512 KiB socket buffer and then drain at once.
     threads_write: the cache temp file is written in threads too
     (aio_write on)"""
-    if aio.startswith("threads") and not _has_threads():
+    if aio.startswith("threads") and not nginx_built_with("--with-threads"):
         pytest.skip("nginx built without threads")
-    if aio == "on" and not _has_file_aio():
+    if aio == "on" and not nginx_built_with("--with-file-aio"):
         pytest.skip("nginx built without file AIO")
     debug = aio == "on" or phase == "spill"
-    if debug and not _has_debug():
+    if debug and not nginx_built_with("--with-debug"):
         pytest.skip("nginx built without debug log")
     hit = phase.startswith("hit")
     cap = CAP if phase in ("miss", "hit") else 1 << 20
-    body = _body_of((4 << 20) + 12345 + 2 * cap)
+    body = body_of((4 << 20) + 12345 + 2 * cap)
     loc = {"spill": "/uq/"}.get(phase, "/tq/" if cap > CAP else "/t/")
     wire = proto.replace("slow", "")
     tls = wire != "h1"
@@ -986,7 +884,7 @@ def test_tap_reads_no_file(cached, tmp_path, proto, phase, aio):
         if debug:
             r0 = dbg.stat().st_size
         else:
-            r0 = _worker_rchar(s)
+            r0 = worker_rchar(s)
         st, hd, got = fetch(f"{path}{'&' if '?' in path else '?'}m={tag}")
         assert st == 200 and hd.get("x-cache") == xcache, (st, hd)
         if port is not None and wire.endswith("ktls") and got != body:
@@ -999,10 +897,10 @@ def test_tap_reads_no_file(cached, tmp_path, proto, phase, aio):
             assert got == body
         if debug:
             # reads into memory only: sendfile bytes are not in them
-            return _debug_reads(dbg, r0)
+            return debug_reads(dbg, r0)
         # less what this response sent, so a short response neither
         # hides reads nor counts as them
-        return _worker_rchar(s) - r0 - sent_bytes(tag)
+        return worker_rchar(s) - r0 - sent_bytes(tag)
 
     if phase == "spill":
         base = reads("/ou/r", None, "base")
@@ -1020,10 +918,11 @@ def test_tap_reads_no_file(cached, tmp_path, proto, phase, aio):
     assert len(rs) == 1, rs
     r = rs[0]
     assert r["last"] and r["trunc"] and not r["aborted"], r
-    assert r["len"] <= cap and r["sha"] == _sha(body[:r["len"]]), r
-    if phase != "spill":
-        assert r["len"] == 0, r
-    _no_alerts(s)
+    # a MISS and a spill: the cap, copied from the upstream; a HIT: the
+    # copy ends at the cache file's first buf
+    assert r["len"] == (0 if hit else cap), r
+    assert r["sha"] == sha(body[:r["len"]]), r
+    no_alerts(s)
 
 
 def _xa(path):
@@ -1036,7 +935,7 @@ def test_tap_x_accel_static_unchanged(cached, src):
     HIT, to a URI or a named location) to a static file with sendfile
     on: the file is tapped but not read (headers and an empty
     LAST|TRUNCATED); the client gets the file"""
-    body = _body_of(SIZES["64k"])
+    body = body_of(SIZES["64k"])
     if src == "uncached":
         be, s = cached("h1", {"/u/x": {"headers": _xa("/s/f.html"),
                                        "body": b""}})
@@ -1061,7 +960,7 @@ def test_tap_x_accel_static_unchanged(cached, src):
     assert r["len"] == 0 and r["trunc"] and r["last"], r
     assert not r["aborted"]
     assert len(be.hits) == 1, be.hits
-    _no_alerts(s)
+    no_alerts(s)
 
 
 @pytest.mark.parametrize("route", ["x_accel", "error_page_412",
@@ -1087,7 +986,7 @@ def test_tap_cache_hit_to_named_local_handler(cached, route):
         hdrs = dict(CC, **{"Accept-Ranges": "bytes"})
         if route == "error_page_416_return":
             want = RET.encode()
-    body = _body_of(SIZES["4k"])
+    body = body_of(SIZES["4k"])
     be, s = cached("h1", {"/o/g": _reply(body, headers=hdrs)})
     _warm(s, "h1", "/o/g", "g")
 
@@ -1100,8 +999,8 @@ def test_tap_cache_hit_to_named_local_handler(cached, route):
     assert len(rs) == 1, rs
     r = rs[0]
     assert r["last"] and not r["aborted"] and not r["trunc"], r
-    assert r["len"] == len(got) and r["sha"] == _sha(got), r
-    _no_alerts(s)
+    assert r["len"] == len(got) and r["sha"] == sha(got), r
+    no_alerts(s)
 
 
 # ---- async tap: responses served from the cache file -------------------
@@ -1112,9 +1011,9 @@ def test_tap_cache_hit_client_gone_after_last(cached, tmp_path):
     ABORT and no other frame follows the LAST, tap_trunc counts once,
     and the stream slot is free for the next tap (keepalive 1,
     max_streams 2: one conn)"""
-    if not _has_threads():
+    if not nginx_built_with("--with-threads"):
         pytest.skip("nginx built without threads")
-    body = _body_of(SIZES["1m"])
+    body = body_of(SIZES["1m"])
     sent = tmp_path / "sent.log"
     # a small send buffer keeps most of the body in nginx
     port = stacklib.free_port()
@@ -1167,7 +1066,7 @@ def test_tap_cache_hit_client_gone_after_last(cached, tmp_path):
     assert [c["streams"] for c in group_stat(s)["agents"][0]["conns"]] \
         == [0]
     assert _taps(s) == (2, 0)
-    _no_alerts(s)
+    no_alerts(s)
 
 
 def _check_hit_trunc(s, uri, body):
@@ -1188,7 +1087,7 @@ def test_tap_cache_hit_as_error_page(cached, src):
     cached body under the error status, from a local `return 404` or
     from an intercepted upstream 404.  The HIT is tapped like any
     other"""
-    body = _body_of(SIZES["64k"])
+    body = body_of(SIZES["64k"])
     be, s = cached("h1", {"/o/e": _reply(body),
                           "/tp/x": {"status": 404, "body": b"nf",
                                     "headers": {"Content-Type":
@@ -1201,13 +1100,13 @@ def test_tap_cache_hit_as_error_page(cached, src):
     assert got == body and tail == b""
     assert _check_hit_trunc(s, f"{loc}x", body)["status"] == 404
     assert len(_fetches(be)) == (1 if src == "return" else 2), be.hits
-    _no_alerts(s)
+    no_alerts(s)
 
 
 def test_tap_cache_hit_in_named_location(cached):
     """a HIT served by a cached named location (reached by try_files)
     is tapped like one in a prefix location"""
-    body = _body_of(SIZES["64k"])
+    body = body_of(SIZES["64k"])
     be, s = cached("h1", {"/o/a": _reply(body)})
     _warm(s, "h1", "/o/a", "a")
 
@@ -1216,7 +1115,7 @@ def test_tap_cache_hit_in_named_location(cached):
     assert got == body and tail == b""
     assert _check_hit_trunc(s, "/n/a", body)["status"] == 200
     assert len(_fetches(be)) == 1, be.hits
-    _no_alerts(s)
+    no_alerts(s)
 
 
 @pytest.mark.parametrize("warmed", ["observer", "self"])
@@ -1227,7 +1126,7 @@ def test_tap_cache_hit_tapped(cached, proto, warmed):
     first buf (tap_trunc counts it), under TLS without kTLS the body up
     to the cap.  The client gets the cached body.  Filled by the
     observer or by a tapped MISS on the same location"""
-    body = _body_of(SIZES["64k"])
+    body = body_of(SIZES["64k"])
     be, s = cached(proto, {"/o/a": {"headers": CC, "body": body},
                            "/t/a": {"headers": CC, "body": body}})
     if warmed == "observer":
@@ -1235,9 +1134,9 @@ def test_tap_cache_hit_tapped(cached, proto, warmed):
     else:
         st, hd, got, _, _ = _get_checked(s, proto, "/t/a?k=a")
         assert st == 200 and hd.get("x-cache") == "MISS" and got == body
-        _check_file_tap(_agent_stream(s, "/t/a"), body, proto)
+        # copied from the upstream: the whole 64 KiB body, LAST
+        _check_tap(_agent_stream(s, "/t/a"), body)
     misses = 0 if warmed == "observer" else 1
-    trunc = _file_trunc(proto, body)
     assert _taps(s) == (misses, 0)
 
     st, hd, got, tail, _ = _get_checked(s, proto, "/t/a?k=a")
@@ -1249,8 +1148,8 @@ def test_tap_cache_hit_tapped(cached, proto, warmed):
     assert len(rs) == misses + 1, rs
     _check_file_tap(rs[-1:], body, proto)
     assert _taps(s) == (misses + 1, 0)
-    assert group_stat(s)["tap_trunc"] == trunc * (misses + 1)
-    _no_alerts(s)
+    assert group_stat(s)["tap_trunc"] == _file_trunc(proto, body)
+    no_alerts(s)
 
 
 @pytest.mark.parametrize("proto", PROTOS)
@@ -1259,11 +1158,11 @@ def test_tap_cache_stale(cached, proto):
     start (use_stale updating, background update gated so it cannot
     finish first) is tapped like a HIT.  The refresh subrequest is never
     tapped"""
-    v1 = _body_of(SIZES["64k"], b"ONE")
+    v1 = body_of(SIZES["64k"], b"ONE")
     gate = threading.Event()
     be, s = cached(proto, {
         "/o/s": _reply(v1, headers=AGE1),
-        "/t/s": _reply(_body_of(SIZES["64k"], b"TWO"), headers=AGE1,
+        "/t/s": _reply(body_of(SIZES["64k"], b"TWO"), headers=AGE1,
                        gate=(0, gate))})
     try:
         _warm(s, proto, "/o/s", "s")
@@ -1280,7 +1179,7 @@ def test_tap_cache_stale(cached, proto):
 
     _check_file_tap(_streams_after_sentinel(s, proto, "/t/s"), v1, proto)
     assert _taps(s) == (2, 0)                # + the sentinel
-    _no_alerts(s)
+    no_alerts(s)
 
 
 @pytest.mark.parametrize("verdict", ["allow", "deny"])
@@ -1291,7 +1190,7 @@ def test_hold_cache_hit_held(cached, proto, buffering, verdict):
     proxy_buffering off (a HIT filled by a buffered location on the zone
     is read from the cache file, not streamed from the upstream)"""
     loc = "/h/" if buffering == "on" else "/hb/"
-    body = _body_of(SIZES["64k"], b"DENYME" if verdict == "deny" else b"ONE")
+    body = body_of(SIZES["64k"], b"DENYME" if verdict == "deny" else b"ONE")
     be, s = cached(proto, {"/o/a": {"headers": CC, "body": body}})
     _warm(s, proto, "/o/a", "a")
 
@@ -1305,7 +1204,7 @@ def test_hold_cache_hit_held(cached, proto, buffering, verdict):
     assert tail == b""
 
     _check_held(s, f"{loc}a", body)
-    _no_alerts(s)
+    no_alerts(s)
 
 
 # ---- hold: what is stored ----------------------------------------------
@@ -1387,7 +1286,7 @@ def _lose_agent_mid_download(s, proto, path, gate, uri, open_tap=False):
     open_tap: first check that uri's tap has not ended"""
     try:
         join = _bg_get(s, proto, path)
-        _wait_notify(s, uri)
+        wait_notify(s, uri)
         if open_tap:
             _check_tap_open(s, uri)
         _kill_agent(s)
@@ -1411,25 +1310,10 @@ def _check_tap_open(s, uri):
     assert not r["last"] and not r["trunc"] and not r["aborted"], r
 
 
-def _wait_notify(s, uri):
-    """the agent has the response NOTIFY for uri"""
-    st = wait_stats(s.agents[0], lambda x: any(
-        uri in (r.get("uri") or "") for r in x["res_streams"]))
-    assert any(uri in (r.get("uri") or "") for r in st["res_streams"]), st
-
-
 def _gated(body, gate, mode="cl"):
     """a reply that sends its head and the first 4 KiB, then waits for
     gate"""
     return _reply(body, mode=mode, gate=(4096, gate))
-
-
-@functools.lru_cache(maxsize=None)
-def _has_threads():
-    """this nginx was built --with-threads (aio threads)"""
-    out = subprocess.run([stacklib.NGINX_BIN, "-V"], capture_output=True,
-                         text=True, timeout=30)
-    return "--with-threads" in out.stderr
 
 
 @pytest.mark.parametrize("aio", ["off", "threads"])
@@ -1439,9 +1323,9 @@ def test_hold_allowed_miss_stored(cached, proto, aio):
     copy_filter reads the cache temp file in a thread: body bufs reach
     the hold after the upstream has finished, which is no failure; the
     agent inspected the whole body either way"""
-    if aio == "threads" and not _has_threads():
+    if aio == "threads" and not nginx_built_with("--with-threads"):
         pytest.skip("nginx built without threads")
-    body = _body_of(SIZES["64k" if aio == "off" else "1m"])
+    body = body_of(SIZES["64k" if aio == "off" else "1m"])
     be, s = cached(proto, _routes("a", _reply(body), "/h/"),
                    srv_more=f"aio {aio}; ")
     st, hd, got, tail, _ = _get(s, proto, "/h/a?k=a")
@@ -1450,7 +1334,7 @@ def test_hold_allowed_miss_stored(cached, proto, aio):
     _check_held(s, "/h/a", body)
     assert _observed(s, proto, "a", body) == "HIT"
     assert len(_fetches(be)) == 1, be.hits
-    _no_alerts(s)
+    no_alerts(s)
 
 
 @pytest.mark.parametrize("proto", PROTOS)
@@ -1458,7 +1342,7 @@ def test_hold_denied_after_body_stored_denied_again(cached, proto):
     """a body verdict arrives after the cache commit: a DENY on the whole
     body leaves the entry stored.  A later HIT on the hold location is
     inspected and denied again; a location without xngin serves it"""
-    body = _body_of(SIZES["64k"], b"DENYME")
+    body = body_of(SIZES["64k"], b"DENYME")
     be, s = cached(proto, _routes("d", _reply(body), "/h/"))
     st, hd, got, tail, _ = _get(s, proto, "/h/d?k=d")
     assert st == 403 and b"0123456789" not in got and tail == b"", st
@@ -1472,7 +1356,7 @@ def test_hold_denied_after_body_stored_denied_again(cached, proto):
     rs = _agent_stream(s, "/h/d", n=2)
     assert len(rs) == 2, rs
     assert all(r["last"] and r["len"] == len(body) for r in rs), rs
-    _no_alerts(s)
+    no_alerts(s)
 
 
 @pytest.mark.parametrize("mode", ["cl", "chunked"])
@@ -1481,7 +1365,7 @@ def test_hold_oversize_pass_not_stored(cached, proto, mode):
     """xngin_res_oversize pass (the default) passes a body over the cap
     through uninspected: declared over it (decided at header time) or
     found over it mid-body (chunked).  It is not stored"""
-    body = _body_of(SIZES["1m"])
+    body = body_of(SIZES["1m"])
     be, s = cached(proto, _routes("p", _reply(body, mode=mode),
                                   "/hp/"))
     st, hd, got, tail, _ = _get(s, proto, "/hp/p?k=p")
@@ -1496,7 +1380,7 @@ def test_hold_oversize_pass_not_stored(cached, proto, mode):
         assert rs == []
     else:
         assert len(rs) == 1 and rs[0]["aborted"], rs
-    _no_alerts(s)
+    no_alerts(s)
 
 
 @pytest.mark.parametrize("proto", PROTOS)
@@ -1505,7 +1389,7 @@ def test_hold_oversize_pass_agent_lost_not_stored(cached, proto):
     headers: a body declared over the cap still passes through under
     xngin_res_oversize pass (it would not be inspected with the agent
     up either), not the xngin_fail close answer.  It is not stored"""
-    body = _body_of(SIZES["1m"])
+    body = body_of(SIZES["1m"])
     gate = threading.Event()
     be, s = cached(proto, _routes("q", _reply(body, head_gate=gate),
                                   "/hp/"))
@@ -1524,14 +1408,14 @@ def test_hold_oversize_pass_agent_lost_not_stored(cached, proto):
     assert got == body and tail == b""
 
     assert _observed(s, proto, "q", body) == "MISS"
-    _no_alerts(s)
+    no_alerts(s)
 
 
 @pytest.mark.parametrize("proto", PROTOS)
 def test_hold_fail_open_agent_down_not_stored(cached, proto):
     """hold under xngin_fail open with the agent down: the response is
     released uninspected at header time and not stored"""
-    body = _body_of(SIZES["64k"])
+    body = body_of(SIZES["64k"])
     be, s = cached(proto, _routes("a", _reply(body), "/ho/"))
     _kill_agent(s)
 
@@ -1541,7 +1425,7 @@ def test_hold_fail_open_agent_down_not_stored(cached, proto):
 
     assert _observed(s, proto, "a", body) == "MISS"
     assert len(_fetches(be)) == 2, be.hits
-    _no_alerts(s)
+    no_alerts(s)
 
 
 EARLY = {"early": (403, None), "eredir": (302, None),
@@ -1555,7 +1439,7 @@ def test_hold_early_verdict_not_stored(cached, proto, verdict):
     """a deny, redirect, replacement or streamed replacement verdict that
     arrives before the body ends (the upstream stalls after 4 KiB until
     the client has the answer): not stored"""
-    body = _body_of(SIZES["1m"])
+    body = body_of(SIZES["1m"])
     gate = threading.Event()
     be, s = cached(proto, {f"/h/{verdict}": _gated(body, gate),
                            f"/o/{verdict}": _reply(body)})
@@ -1575,7 +1459,7 @@ def test_hold_early_verdict_not_stored(cached, proto, verdict):
 
     assert _observed(s, proto, verdict, body) == "MISS"
     assert len(_fetches(be)) == 2, be.hits
-    _no_alerts(s)
+    no_alerts(s)
 
 
 # an LD_PRELOAD shim, built per test from this source: every positioned
@@ -1854,9 +1738,9 @@ def test_hold_stop_with_cache_write_in_flight(cached, tmp_path, proto,
     upstream for its own answer.  The thread task belongs to the
     request: the request must outlive it and still end once it
     completes (see _get_parked).  Not stored"""
-    if not _has_threads():
+    if not nginx_built_with("--with-threads"):
         pytest.skip("nginx built without threads")
-    body = _body_of(SIZES["1m"])
+    body = body_of(SIZES["1m"])
     gate = threading.Event()
     env, wg = _gate_env(tmp_path)
     be, s = cached("h1" if proto == "h1ka" else proto,
@@ -1880,7 +1764,7 @@ def test_hold_stop_with_cache_write_in_flight(cached, tmp_path, proto,
 
     assert _observed(s, "h1" if proto == "h1ka" else proto, verdict,
                      body) == "MISS"
-    _no_alerts(s)
+    no_alerts(s)
 
 
 # the module's answers in place of a held response whose in-file body
@@ -1917,9 +1801,9 @@ def _copy_rig(cached, tmp_path, proto, name, gated, warm=False):
     """(backend, stack, path, its upstream gate, the read gate or None)
     for COPY_ANSWERS[name] under aio threads; warm: the entry is stored
     first (a HIT)"""
-    if not _has_threads():
+    if not nginx_built_with("--with-threads"):
         pytest.skip("nginx built without threads")
-    body = _body_of(SIZES["1m"])
+    body = body_of(SIZES["1m"])
     gate = threading.Event()
     env, rg = _gate_env(tmp_path, "read") if gated else (None, None)
     be, s = cached("h1" if proto == "h1ka" else proto,
@@ -1957,8 +1841,8 @@ def test_hold_stop_with_copy_read_in_flight(cached, tmp_path, proto, name):
     _wait_done(be, path, 2, must=False)
 
     assert _observed(s, "h1" if proto == "h1ka" else proto, name,
-                     _body_of(SIZES["1m"])) == "MISS"
-    _no_alerts(s)
+                     body_of(SIZES["1m"])) == "MISS"
+    no_alerts(s)
 
 
 @pytest.mark.parametrize("name", list(COPY_ANSWERS))
@@ -1982,7 +1866,7 @@ def test_hold_stop_after_copy_read_done(cached, tmp_path, proto, name):
         assert el < 5, el
     finally:
         gate.set()
-    _no_alerts(s)
+    no_alerts(s)
 
 
 @pytest.mark.parametrize("name", list(COPY_ANSWERS))
@@ -2007,7 +1891,7 @@ def test_hold_hit_answer_with_copy_read_in_flight(cached, tmp_path, proto,
         rg.release()
         gate.set()
     assert path not in [h[1] for h in be.hits]
-    _no_alerts(s)
+    no_alerts(s)
 
 
 @pytest.mark.parametrize("sendfile", ["on", "off"])
@@ -2021,11 +1905,11 @@ def test_hold_static_deny_with_copy_read(cached, tmp_path, proto, held,
     _get_parked).  Only the 403 and its page go out, none of the file;
     the request ends and is logged, and a keep-alive connection serves
     the next request"""
-    if not _has_threads():
+    if not nginx_built_with("--with-threads"):
         pytest.skip("nginx built without threads")
     (tmp_path / "www" / "st").mkdir()
     (tmp_path / "www" / "st" / "early.html").write_bytes(
-        _body_of(400 * 1024))
+        body_of(400 * 1024))
     env, rg = _gate_env(tmp_path, "read")
     if not held:
         rg.release()
@@ -2057,7 +1941,7 @@ def test_hold_static_deny_with_copy_read(cached, tmp_path, proto, held,
     finally:
         rg.release()
     assert rg.entered(), "no thread file read: aio threads not engaged"
-    _no_alerts(s)
+    no_alerts(s)
 
 
 # an early allow whose replacement takes seconds under limit_rate 2k
@@ -2072,9 +1956,9 @@ def test_hold_stop_rate_limited_answer_after_write(cached, tmp_path,
     flight, and the rate delay runs out while the write is held.  Once
     the write completes, the rest of the answer goes out at the rate,
     not after send_timeout"""
-    if not _has_threads():
+    if not nginx_built_with("--with-threads"):
         pytest.skip("nginx built without threads")
-    body = _body_of(SIZES["1m"])
+    body = body_of(SIZES["1m"])
     gate = threading.Event()
     env, wg = _gate_env(tmp_path)
     rules = dict(RULES, res_rules=[
@@ -2132,7 +2016,7 @@ def test_hold_stop_rate_limited_answer_after_write(cached, tmp_path,
         wg.release()
         gate.set()
     assert "client timed out" not in s.error_log()
-    _no_alerts(s)
+    no_alerts(s)
 
 
 @pytest.mark.parametrize("phase", ["miss", "hit"])
@@ -2147,9 +2031,9 @@ def test_hold_rate_limited_answer_after_copy_read(cached, tmp_path, proto,
     runs out.  Once the read completes, the rest of the answer goes out
     at the rate, not after send_timeout, and an HTTP/2 stream ends
     without a reset"""
-    if not _has_threads():
+    if not nginx_built_with("--with-threads"):
         pytest.skip("nginx built without threads")
-    body = _body_of(SIZES["1m"])
+    body = body_of(SIZES["1m"])
     gate = threading.Event()
     env, rg = _gate_env(tmp_path, "read")
     rules = dict(RULES, res_rules=[
@@ -2222,7 +2106,7 @@ def test_hold_rate_limited_answer_after_copy_read(cached, tmp_path, proto,
     if phase == "hit":
         assert path not in [h[1] for h in be.hits]
     assert "client timed out" not in s.error_log()
-    _no_alerts(s)
+    no_alerts(s)
 
 
 # proxy_store, with a declared length over the cap under
@@ -2243,9 +2127,9 @@ def test_fail_close_abort_with_store_write_in_flight(cached, tmp_path,
     (see test_hold_stop_with_cache_write_in_flight): the request
     outlives the write and still ends once it completes; nothing is
     stored"""
-    if not _has_threads():
+    if not nginx_built_with("--with-threads"):
         pytest.skip("nginx built without threads")
-    body = _body_of(SIZES["1m"])
+    body = body_of(SIZES["1m"])
     gate = threading.Event()
     store = tmp_path / "store"
     store.mkdir()
@@ -2264,7 +2148,7 @@ def test_fail_close_abort_with_store_write_in_flight(cached, tmp_path,
         wg.release()
         gate.set()
     assert not list(store.rglob("f")), list(store.rglob("*"))
-    _no_alerts(s)
+    no_alerts(s)
 
 
 @pytest.mark.parametrize("fail", ["open", "close"])
@@ -2274,7 +2158,7 @@ def test_hold_agent_lost_mid_download_not_stored(cached, proto, fail):
     policy answers once the body is in (the whole body under fail open,
     503 under fail close), and the body is not stored"""
     loc = "/ho/" if fail == "open" else "/h/"
-    body = _body_of(262144)
+    body = body_of(262144)
     gate = threading.Event()
     be, s = cached(proto, {f"{loc}l": _gated(body, gate),
                            "/o/l": _reply(body)})
@@ -2289,7 +2173,7 @@ def test_hold_agent_lost_mid_download_not_stored(cached, proto, fail):
 
     assert _observed(s, proto, "l", body) == "MISS"
     assert len(_fetches(be)) == 2, be.hits
-    _no_alerts(s)
+    no_alerts(s)
 
 
 def test_hold_not_stored_frees_cache_lock(cached, tmp_path):
@@ -2297,7 +2181,7 @@ def test_hold_not_stored_frees_cache_lock(cached, tmp_path):
     not stored (agent lost mid-download) goes upstream and stores the
     entry once the held response ends; the held response's cache temp
     file is gone and no node stays locked"""
-    body = _body_of(262144)
+    body = body_of(262144)
     gate = threading.Event()
     lock = ("proxy_cache_lock on; proxy_cache_lock_timeout 20s; "
             "proxy_cache_lock_age 20s;")
@@ -2305,7 +2189,7 @@ def test_hold_not_stored_frees_cache_lock(cached, tmp_path):
                           "/o/l": _reply(body)}, main_more=lock)
     try:
         ja = _bg_get(s, "h1", "/ho/l?k=l")
-        _wait_notify(s, "/ho/l")
+        wait_notify(s, "/ho/l")
         jb = _bg_get(s, "h1", "/o/l?k=l")
         time.sleep(0.5)
         assert len(_fetches(be)) == 1, be.hits      # the waiter waits
@@ -2328,7 +2212,7 @@ def test_hold_not_stored_frees_cache_lock(cached, tmp_path):
     assert _observed(s, "h1", "l", body) == "HIT"
     files = _cache_files(tmp_path / "cache")
     assert len(files) == 1 and len(files[0]) == 32, files
-    _no_alerts(s)
+    no_alerts(s)
 
 
 # ---- async: a tap never changes what is stored ---------------------------
@@ -2354,7 +2238,7 @@ def test_tap_timeout_miss_stored(cached, proto):
     the agent has) leaves the response stored as without xngin; its HIT
     is tapped.  The upstream stays stalled until the agent has the
     LAST, so only the timer can have ended the tap"""
-    body = _body_of(SIZES["64k"])
+    body = body_of(SIZES["64k"])
     gate = threading.Event()
     be, s = cached(proto, {"/tt/w": _gated(body, gate)})
     t0 = time.time()
@@ -2376,14 +2260,14 @@ def test_tap_timeout_miss_stored(cached, proto):
     assert _observed(s, proto, "w", body) == "HIT"
     _hit_tapped(s, proto, "/tt/", "w", body, 1)
     assert len(_fetches(be)) == 1, be.hits
-    _no_alerts(s)
+    no_alerts(s)
 
 
 @pytest.mark.parametrize("proto", PROTOS)
 def test_tap_dropped_miss_stored(cached, proto):
     """a tap dropped at the start (no agent conn) leaves the response
     stored; its HIT is dropped too"""
-    body = _body_of(SIZES["64k"])
+    body = body_of(SIZES["64k"])
     be, s = cached(proto, _routes("d", _reply(body), "/t/"))
     _kill_agent(s)
 
@@ -2397,7 +2281,7 @@ def test_tap_dropped_miss_stored(cached, proto):
     assert st == 200 and hd.get("x-cache") == "HIT" and got == body
     assert _taps(s) == (0, 2)
     assert len(_fetches(be)) == 1, be.hits
-    _no_alerts(s)
+    no_alerts(s)
 
 
 @pytest.mark.parametrize("proto", ["h2tls"])
@@ -2405,7 +2289,7 @@ def test_tap_agent_lost_miss_stored(cached, proto):
     """the agent conn is lost while a tapped MISS downloads (its tap has
     not ended): the client gets the whole body and the response is
     stored; its HIT is tapped or, while no agent conn is up, dropped"""
-    body = _body_of(262144)
+    body = body_of(262144)
     gate = threading.Event()
     be, s = cached(proto, {"/t/l": _gated(body, gate)})
     st, hd, got, tail, _ = _lose_agent_mid_download(s, proto, "/t/l?k=l",
@@ -2420,7 +2304,7 @@ def test_tap_agent_lost_miss_stored(cached, proto):
     assert st == 200 and hd.get("x-cache") == "HIT" and got == body
     assert sum(_taps(s)) == 2, _taps(s)
     assert len(_fetches(be)) == 1, be.hits
-    _no_alerts(s)
+    no_alerts(s)
 
 
 def test_tap_queue_cut_miss_stored(cached):
@@ -2429,7 +2313,7 @@ def test_tap_queue_cut_miss_stored(cached):
     HTTP/2 over TLS: nginx reads the cache temp file into memory, so the
     tap copies until the cut (on a sendfile connection it would end at
     the first file buf)"""
-    body = _body_of(SIZES["1m"])
+    body = body_of(SIZES["1m"])
     rules = dict(RULES, rcvbuf=1024,
                  res_rules=RULES["res_rules"] + [{
                      "match": {"uri_contains": "/u/stall"},
@@ -2452,31 +2336,27 @@ def test_tap_queue_cut_miss_stored(cached):
     assert rs[0]["len"] < len(body), rs
 
     assert len(_fetches(be)) == 2, be.hits  # /u/stall, /tq/q
-    _no_alerts(s)
+    no_alerts(s)
 
 
 @pytest.mark.parametrize("sendfile", ["on", "off"])
 def test_tap_range_window_miss_stored(cached, sendfile):
     """a Range request on a cacheable MISS (the upstream allows ranges):
     nginx fetches and stores the whole response and answers the window
-    from the cache temp file, so the tap (h1, sendfile) ends with an
-    empty LAST|TRUNCATED; with sendfile off nginx reads the window into
-    memory and the tap has exactly it.  The tap changes neither the
+    from the cache temp file (sendfile off: read into memory); the tap
+    copies the fetched body from byte 0 as it arrives from the upstream
+    and ends LAST once the fetch completes.  The tap changes neither the
     answer nor the stored entry.  The HIT on the tap location is
     tapped"""
     loc = "/t/" if sendfile == "on" else "/to/"
-    body = _body_of(SIZES["64k"])
+    body = body_of(SIZES["64k"])
     hdrs = dict(CC, **{"Accept-Ranges": "bytes"})
     be, s = cached("h1", _routes("r", _reply(body, headers=hdrs), loc))
     rng = {"Range": "bytes=100-199"}
     st, hd, got, _ = raw_get(s.listen_port, f"{loc}r?k=r", headers=rng)
     assert st == 206 and hd.get("x-cache") == "MISS", (st, hd)
     assert got == body[100:200]
-    rs = _agent_stream(s, f"{loc}r")
-    if sendfile == "on":
-        _check_file_tap(rs, got, "h1")
-    else:
-        _check_tap(rs, got)
+    _check_tap(_agent_stream(s, f"{loc}r"), body)
 
     # a location without xngin answers the same from the stored entry
     st, hd, got2, _ = raw_get(s.listen_port, "/o/r?k=r", headers=rng)
@@ -2485,7 +2365,7 @@ def test_tap_range_window_miss_stored(cached, sendfile):
 
     _hit_tapped(s, "h1", loc, "r", body, 1, memory=sendfile == "off")
     assert len(_fetches(be)) == 1, be.hits
-    _no_alerts(s)
+    no_alerts(s)
 
 
 # ---- documented exceptions: fills that never reach the filters ----------
@@ -2503,14 +2383,14 @@ def _fill_then_hit(s, be, loc, key, body):
     assert got == body and tail == b""
     _check_file_tap(_agent_stream(s, f"{loc}{key}"), body, "h1")
     assert len(_fetches(be)) == 1, be.hits
-    _no_alerts(s)
+    no_alerts(s)
 
 
 def test_head_converted_fill_not_tapped(cached):
     """HEAD on a cold cache (proxy_cache_convert_head on): nginx fetches
     and stores the GET body, the client gets the headers; nothing is
     tapped"""
-    body = _body_of(SIZES["64k"])
+    body = body_of(SIZES["64k"])
     be, s = cached("h1", _routes("h", _reply(body), "/t/"))
     st, hd, got, _ = raw_get(s.listen_port, "/t/h?k=h", method="HEAD")
     assert st == 200 and hd.get("x-cache") == "MISS" and got == b""
@@ -2521,7 +2401,7 @@ def test_head_converted_fill_not_tapped(cached):
 def test_conditional_304_fill_not_tapped(cached):
     """a conditional GET on a cold cache: nginx fetches and stores the
     upstream 200 and answers 304; nothing is tapped"""
-    body = _body_of(SIZES["64k"])
+    body = body_of(SIZES["64k"])
     hdrs = dict(CC, ETag='"v1"')
     be, s = cached("h1", _routes("e", _reply(body, headers=hdrs), "/t/"))
     st, hd, got, _ = raw_get(s.listen_port, "/t/e?k=e",
@@ -2536,7 +2416,7 @@ def test_conditional_304_fill_not_held(cached):
     response reaches the xngin filters (not_modified runs first), so
     nothing is held while nginx stores the upstream 200; the first held
     HIT inspects the stored body"""
-    body = _body_of(SIZES["64k"])
+    body = body_of(SIZES["64k"])
     hdrs = dict(CC, ETag='"v1"')
     be, s = cached("h1", _routes("e", _reply(body, headers=hdrs), "/h/"))
     st, hd, got, _ = raw_get(s.listen_port, "/h/e?k=e",
@@ -2552,7 +2432,7 @@ def test_conditional_304_fill_not_held(cached):
     assert got == body and tail == b""
     _check_held(s, "/h/e", body)
     assert len(_fetches(be)) == 1, be.hits
-    _no_alerts(s)
+    no_alerts(s)
 
 
 # ---- bodies from the cache file after the upstream answered --------------
@@ -2596,7 +2476,7 @@ def test_cache_body_after_upstream_answer(cached, mode, how):
     it like a HIT"""
     n, kind = MODES[mode]
     loc = {"hold": "/hr/", "tap": "/tr/"}[kind]
-    body = _body_of(n, b"ONE")
+    body = body_of(n, b"ONE")
     if how == "revalidated":
         reply = {"status": 304, "headers": {"ETag": '"v1"',
                                             "Cache-Control": "max-age=600"}}
@@ -2615,7 +2495,7 @@ def test_cache_body_after_upstream_answer(cached, mode, how):
         assert be.req_headers[-1].get("if-none-match") == '"v1"'
 
     _check_cached_body(s, loc, kind, body)
-    _no_alerts(s)
+    no_alerts(s)
 
 
 @pytest.mark.parametrize("mode", list(MODES))
@@ -2627,10 +2507,10 @@ def test_cache_updating(cached, mode):
     HIT"""
     n, kind = MODES[mode]
     loc = {"hold": "/h/", "tap": "/t/"}[kind]
-    body = _body_of(n, b"ONE")
+    body = body_of(n, b"ONE")
     gate = threading.Event()
     be, s = _expired(cached, "h1", loc, body,
-                     _reply(_body_of(n, b"TWO"), headers=SHORT,
+                     _reply(body_of(n, b"TWO"), headers=SHORT,
                             gate=(0, gate)))
     second = {}
 
@@ -2651,7 +2531,7 @@ def test_cache_updating(cached, mode):
     assert _fetches(be) == ["/o/v?k=v", f"{loc}v?k=v"], be.hits
 
     _check_cached_body(s, loc, kind, body, 2)
-    _no_alerts(s)
+    no_alerts(s)
 
 
 # ---- hold: a local body after an internal redirect ------------------------
@@ -2667,7 +2547,7 @@ def test_hold_local_body_after_redirect(cached, src, size):
     is inspected in full and released (xngin_fail close).  From a
     location with proxy_buffering off the file is held too: it is not a
     streamed upstream body"""
-    body = _body_of(SIZES[size])
+    body = body_of(SIZES[size])
     xa = {"headers": _xa("/hs/f.html"), "body": b""}
     e404 = {"status": 404, "headers": CC, "body": b"<html>not here"}
     if src == "xaccel":
@@ -2700,14 +2580,14 @@ def test_hold_local_body_after_redirect(cached, src, size):
     assert len(be.hits) == 1, be.hits
 
     _check_held(s, uri, body, rounds)
-    _no_alerts(s)
+    no_alerts(s)
 
 
 def test_hold_upstream_dies_mid_hold_no_bytes_after(cached):
     """an uncached held response whose upstream closes before the
     declared length: xngin_fail close answers 503, and no upstream byte
     follows it on the wire"""
-    body = _body_of(262144)
+    body = body_of(262144)
     be, s = cached("h1", {"/hx/d": {"headers": {"Content-Type":
                                                 "text/html"},
                                     "body": body, "chunk": 16384,
@@ -2717,7 +2597,7 @@ def test_hold_upstream_dies_mid_hold_no_bytes_after(cached):
     assert b"0123456789" not in got
     assert tail == b"", tail[:200]
     assert el < 5, el
-    _no_alerts(s)
+    no_alerts(s)
 
 
 # ---- hold: more ways a response is not stored -----------------------------
@@ -2727,7 +2607,7 @@ def test_hold_fail_close_agent_down_not_stored(cached, proto):
     """hold under xngin_fail close, the agent lost between the request
     verdict and the response headers: 503 at header time, the response
     is not stored"""
-    body = _body_of(SIZES["64k"])
+    body = body_of(SIZES["64k"])
     gate = threading.Event()
     be, s = cached(proto, {"/h/a": _reply(body, head_gate=gate),
                            "/o/a": _reply(body)})
@@ -2744,14 +2624,14 @@ def test_hold_fail_close_agent_down_not_stored(cached, proto):
 
     assert _observed(s, proto, "a", body) == "MISS"
     assert len(_fetches(be)) == 2, be.hits
-    _no_alerts(s)
+    no_alerts(s)
 
 
 @pytest.mark.parametrize("proto", PROTOS)
 def test_hold_oversize_fail_not_stored(cached, proto):
     """xngin_res_oversize fail: a body declared over the cap runs the
     fail policy at header time (503 under close); not stored"""
-    body = _body_of(SIZES["1m"])
+    body = body_of(SIZES["1m"])
     be, s = cached(proto, _routes("f", _reply(body), "/hf/"))
     st, hd, got, tail, _ = _get(s, proto, "/hf/f?k=f")
     assert st == 503, (st, hd)
@@ -2759,7 +2639,7 @@ def test_hold_oversize_fail_not_stored(cached, proto):
 
     assert _observed(s, proto, "f", body) == "MISS"
     assert len(_fetches(be)) == 2, be.hits
-    _no_alerts(s)
+    no_alerts(s)
 
 
 @pytest.mark.parametrize("proto", PROTOS)
@@ -2768,7 +2648,7 @@ def test_hold_timeout_after_body_stored(cached, proto):
     it runs out only once the body is in and nginx stored it: 503 under
     xngin_fail close, the body stays stored uninspected (a documented
     exception; a held HIT inspects it again)"""
-    body = _body_of(SIZES["64k"])
+    body = body_of(SIZES["64k"])
     be, s = cached(proto, _routes("hdrop", _reply(body), "/ht/"))
     st, hd, got, tail, el = _get(s, proto, "/ht/hdrop?k=hdrop")
     assert st == 503, (st, hd)
@@ -2777,14 +2657,14 @@ def test_hold_timeout_after_body_stored(cached, proto):
 
     assert _observed(s, proto, "hdrop", body) == "HIT"
     assert len(_fetches(be)) == 1, be.hits
-    _no_alerts(s)
+    no_alerts(s)
 
 
 @pytest.mark.parametrize("proto", PROTOS)
 def test_hold_request_res_body_not_stored(cached, proto):
     """a request verdict that replaces the response body: the upstream
     body is fetched but neither held nor sent; it is not stored"""
-    body = _body_of(SIZES["64k"])
+    body = body_of(SIZES["64k"])
     be, s = cached(proto, _routes("rqbody", _reply(body), "/h/"))
     st, hd, got, tail, _ = _get(s, proto, "/h/rqbody?k=rqbody")
     assert st == 200 and got == b"REQREPL" and tail == b"", (st, hd, got)
@@ -2792,7 +2672,7 @@ def test_hold_request_res_body_not_stored(cached, proto):
 
     assert _observed(s, proto, "rqbody", body) == "MISS"
     assert len(_fetches(be)) == 2, be.hits
-    _no_alerts(s)
+    no_alerts(s)
 
 
 def _cache_files(d):
@@ -2818,9 +2698,9 @@ def test_hold_bypass_not_stored_no_temp_left(cached, tmp_path, zone, how):
     loc, obs = ("/h/", "/o/") if zone == "cm" else ("/hn/", "/on/")
     cdir = tmp_path / ("cache" if zone == "cm" else "cache2")
     key = "l" if how == "lost" else how
-    body = _body_of(262144)
+    body = body_of(262144)
     gate = threading.Event()
-    be, s = cached("h1", {f"{loc}{key}": _gated(_body_of(262144, b"NEW"),
+    be, s = cached("h1", {f"{loc}{key}": _gated(body_of(262144, b"NEW"),
                                                 gate),
                           f"{obs}{key}": _reply(body)})
     st, hd, _, _, _ = _get(s, "h1", f"{obs}{key}?k={key}")
@@ -2847,7 +2727,7 @@ def test_hold_bypass_not_stored_no_temp_left(cached, tmp_path, zone, how):
     st, hd, got, _, _ = _get(s, "h1", f"{obs}{key}?k={key}")
     assert st == 200 and hd.get("x-cache") == "HIT", (st, hd)
     assert got == body
-    _no_alerts(s)
+    no_alerts(s)
 
 
 # ---- async: fresh upstream responses on a cached location ----------------
@@ -2856,7 +2736,7 @@ def test_tap_cache_hit_x_accel_to_proxied(cached):
     """a cached X-Accel-Redirect reply (HIT) redirected to an uncached
     proxied location: that response is fresh from the upstream and is
     tapped in full (the agent sees the client's URI)"""
-    body = _body_of(SIZES["1m"])
+    body = body_of(SIZES["1m"])
     be, s = cached("h1", {"/o/x": {"headers": _xa("/u/p"), "body": b""},
                           "/u/p": _reply(body)})
     st, hd, _, _, _ = _get(s, "h1", "/o/x?k=x")
@@ -2866,26 +2746,25 @@ def test_tap_cache_hit_x_accel_to_proxied(cached):
     assert st == 200 and got == body and tail == b""
     _check_tap(_agent_stream(s, "/t/x"), body)
     assert _fetches(be) == ["/o/x?k=x", "/u/p"], be.hits
-    _no_alerts(s)
+    no_alerts(s)
 
 
 @pytest.mark.parametrize("proto", PROTOS)
 def test_tap_cache_bypass_tapped(cached, proto):
     """proxy_cache_bypass over a stored entry: the response comes from
     the upstream (BYPASS) and nginx stores it again, so it is tapped like
-    a MISS: h1 ends LAST|TRUNCATED at the cache temp file, h2 over TLS
-    gets the body up to the cap"""
-    body = _body_of(SIZES["1m"])
+    a MISS: from the upstream, up to the cap"""
+    body = body_of(SIZES["1m"])
     be, s = cached(proto, _routes("a", _reply(body), "/t/"))
     _warm(s, proto, "/o/a", "a")
 
     st, hd, got, tail, _ = _get(s, proto, "/t/a?k=a&b=1")
     assert st == 200 and hd.get("x-cache") == "BYPASS", (st, hd)
     assert got == body and tail == b""
-    _check_file_tap(_agent_stream(s, "/t/a"), body, proto)
+    _check_tap(_agent_stream(s, "/t/a"), body)
     assert group_stat(s)["tap_trunc"] == 1
     assert _fetches(be) == ["/o/a?k=a", "/t/a?k=a&b=1"], be.hits
-    _no_alerts(s)
+    no_alerts(s)
 
 
 @pytest.mark.parametrize("mode", ["hold", "tap"])
@@ -2926,4 +2805,4 @@ def test_ssi_many_cached_includes_after_redirect(cached, tmp_path, mode):
         _check_tap(_agent_stream(s, f"{loc}a"), tpl.encode())
     assert _streams_after_sentinel(s, "h1", "/t/i") == []
     assert _fetches(be) == ["/o/i?k=i", f"{loc}a"], be.hits
-    _no_alerts(s)
+    no_alerts(s)

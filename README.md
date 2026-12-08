@@ -82,11 +82,14 @@ or a FoxIO nginx patch (JA4T).
   anything reaches the client. `xngin_response async` copies the first
   `xngin_res_body_max` bytes to the agent instead, without holding the
   response or changing anything the client gets (best effort: shed when
-  the agent has no room). The tap copies only body bytes that pass
-  through memory: with `sendfile`, a cacheable cache miss, a cache hit
-  and a body spilled to a temp file end `LAST|TRUNCATED` (counted in
-  `tap_trunc`); hold inspects them. BODY frames carry the body
-  undecoded — the upstream's encoding, before nginx's own
+  the agent has no room). A buffered proxied body (cache misses and
+  bodies that spill to a temp file included) is copied as nginx reads
+  it from the upstream. The module never reads a file: where nginx
+  sends a cache hit or a static file with `sendfile` (no TLS, or
+  kTLS), the tap ends `LAST|TRUNCATED` (counted in `tap_trunc_file`);
+  under TLS without kTLS, with `sendfile off` or in hold mode the
+  agent gets them. BODY frames carry the body undecoded — the
+  upstream's encoding, before nginx's own
   `gzip`/`sub_filter`/SSI; SDK helpers decode gzip/deflate/br/zstd with
   a bounded output size, and agents own the undecodable policy. Oversize and uninspectable shapes
   have explicit pass/fail policies in hold mode, not silent truncation.

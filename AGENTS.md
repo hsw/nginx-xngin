@@ -10,7 +10,10 @@
   agent) + `examples/crs_waf/` (OWASP CRS agent via zentinel-modsec;
   per-vhost rulesets selected by `xngin_var waf_profile`)
 - `test/harness/` — Python ref codec (`xnap.py`), scriptable `stub_agent.py`,
-  `stacklib.py` test stack, codec unit tests
+  `stacklib.py` test stack, codec unit tests, upstream responders
+  `fcgi_backend.py` (FastCGI) and `scgi_backend.py` (SCGI/uwsgi, over
+  `RawBackend`) with their unit tests, and `resp_tap_util.py` (tap test
+  helpers, read-volume probes `worker_rchar`/`debug_reads`)
 - `test/conformance/` — shared `vectors.json` consumed by all three codecs;
   regenerate with `python3 test/conformance/gen_vectors.py`
 - `test/cases/` — pytest integration suite
@@ -460,7 +463,8 @@ python3 -m pytest test/cases -q
   its decl + definition guarded too — unused-function trips -Werror
   on the no-QUIC build (this broke CI on the h2fp PR). fp tests gate
   on `stacklib.HAVE_H2` / `HAVE_H3` / `HAVE_CURL_H3` (nginx -V +
-  curl --version detection at harness import).
+  curl --version detection at harness import); tests that need
+  `*_cache` gate on `stacklib.HAVE_CACHE` (`--without-http-cache`).
 - JA4+ suite (ja4one / ja4h / ja4t / ja4l) ports FoxIO semantics —
   FoxIO's reference implementations are FoxIO-License-1.1 (source-
   available, not OSS), so the C here was reimplemented from the spec
@@ -574,6 +578,27 @@ python3 -m pytest test/cases -q
   ordered (LRU), not expiry-ordered — tail-only early-stop strands
   expired nodes behind a live tail. Every 64th expire call walks the
   whole queue (`sweep_ctr`); save `ngx_queue_next` BEFORE freeing.
+- Tapping at the upstream input (event pipe) rests on nginx facts:
+  `u->pipe->input_filter` is final only after `u->input_filter_init`
+  runs (proxy installs its chunked filter there), so a wrap set from the
+  header filter is overwritten: wrap the init.
+  `ngx_http_filter_finalize_request()` (image_filter, xslt) zeroes every
+  other module's `r->ctx` slot mid-body, so state the pipe hook needs
+  must not be reachable only through `r->ctx` (hence the pool-cleanup
+  lookup). The singlepart range filter sets `last_buf` at the end of
+  the client's window and drops later bufs: `last_buf` is not the
+  upstream end. Without sendfile (TLS without kTLS, `sendfile off`) the
+  copy filter holds `last_buf` until the client drained the temp file,
+  so the end comes from the pipe: `upstream_done`, `p->length` 0
+  after the input filter (the pipe sets `upstream_done` from it after
+  its read loop; fastcgi keeps `p->length` >= 1 until END_REQUEST), or
+  for a close-delimited body `upstream_eof` without `upstream_error` at
+  `p->length` -1 (nginx's own test for a complete fetch; the pipe
+  passes the last part-filled buffer to the input filter after the
+  close, and an input filter's `NGX_ERROR` there aborts the fetch
+  without setting `upstream_error`). On
+  a client abort the event pipe of a cacheable or `*_store` fetch keeps
+  reading, and upstream finalize skips `send_special(LAST)`.
 
 ## dist pipeline (packaging/)
 Local cell repro: `docker run --rm -v $PWD:/src:ro -v /tmp/out:/out

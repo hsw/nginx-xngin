@@ -1246,9 +1246,9 @@ static ngx_http_xngin_prom_family_t  ngx_http_xngin_prom_groups[] = {
 
     { ngx_string("xngin_tap_truncated_total"),
       ngx_string("Response taps that ended truncated, by reason: cap "
-                 "(xngin_res_body_max), file (a file-backed buffer), "
-                 "queue (no room in the send queue), timeout "
-                 "(xngin_tap_timeout)."),
+                 "(xngin_res_body_max), file (a file-backed buffer, or "
+                 "no upstream bytes for the tap), queue (no room in the "
+                 "send queue), timeout (xngin_tap_timeout)."),
       ngx_string("counter"), ngx_string("reason"), 4,
       { { ngx_string("cap"), XNAP_PROM_STAT(tap_trunc_cap) },
         { ngx_string("file"), XNAP_PROM_STAT(tap_trunc_file) },

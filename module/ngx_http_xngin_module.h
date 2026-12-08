@@ -106,10 +106,12 @@ typedef ngx_http_core_loc_conf_t  ngx_http_xngin_loc_t;
 #define XNAP_FL_ABORT  0x02
 
 /* frame-specific flags */
-#define XNAP_FL_NOTIFY_HAS_BODY (1 << 8)
-#define XNAP_FL_NOTIFY_ASYNC    (1 << 9)
-#define XNAP_FL_BODY_LAST       (1 << 8)
-#define XNAP_FL_BODY_TRUNCATED  (1 << 9)
+#define XNAP_FL_NOTIFY_HAS_BODY  (1 << 8)
+#define XNAP_FL_NOTIFY_ASYNC     (1 << 9)
+/* BODY is the upstream body from byte 0, not the client's Range window */
+#define XNAP_FL_NOTIFY_FULL_BODY (1 << 10)
+#define XNAP_FL_BODY_LAST        (1 << 8)
+#define XNAP_FL_BODY_TRUNCATED   (1 << 9)
 
 /* capabilities */
 #define XNAP_CAP_BODY   0x01
@@ -139,8 +141,7 @@ typedef ngx_http_core_loc_conf_t  ngx_http_xngin_loc_t;
    value at 512 streams and 16 KiB frames): it bounds what a stalled
    agent costs, it is no reservation per stream */
 #define XNAP_SEND_QUEUE_DEFAULT_MAX  ((size_t) 32 * 1024 * 1024)
-#define XNAP_PKT_NCLASS         3   /* freelist size classes */
-#define XNAP_STAGE_MIN          512 /* smallest tap staging pkt (data[]) */
+#define XNAP_PKT_NCLASS         6   /* freelist size classes */
 #define XNAP_RBUF_SIZE          65536
 #define XNAP_MAX_WEIGHT         256  /* server weight= upper bound */
 #define XNAP_MAX_TIMEOUT        600000 /* xngin_timeout and step timeout=
@@ -279,6 +280,7 @@ typedef struct ngx_http_xngin_ctx_s   ngx_http_xngin_ctx_t;
 typedef struct ngx_http_xngin_conn_s  ngx_http_xngin_conn_t;
 typedef struct ngx_http_xngin_agent_s ngx_http_xngin_agent_t;
 typedef struct ngx_http_xngin_group_s ngx_http_xngin_group_t;
+typedef struct ngx_http_xngin_tap_hook_s ngx_http_xngin_tap_hook_t;
 
 typedef struct ngx_xnap_pkt_s {
     struct ngx_xnap_pkt_s *next;
@@ -722,20 +724,36 @@ struct ngx_http_xngin_ctx_s {
                                                 request step decided */
     unsigned                  tap_pending:1; /* NOTIFY in tap_pkt, not
                                                 queued yet (tap_open) */
+    unsigned                  tap_input:1;   /* the body can be tapped at
+                                                the upstream input: a
+                                                live buffered upstream
+                                                (tap_start) */
+    /* the copy runs at the upstream input (the pipe filter); the body
+       filter only watches for the end */
+    unsigned                  tap_src_pipe:1;
+    /* NOTIFY FULL_BODY: a Range window nginx cut from the upstream
+       body, tapped from byte 0 */
+    unsigned                  tap_full_body:1;
     unsigned                  tap_outcome:4; /* ngx_http_xngin_tap_e
                                                 (req ctx, set via the
                                                 resp ctx's parent) */
     size_t                    tap_len;       /* bytes copied to the agent */
-    ngx_xnap_pkt_t           *tap_pkt;       /* malloc'd, not queued:
-                                                the pending NOTIFY until
-                                                tap_open, then the BODY
-                                                frame being filled across
-                                                body-filter calls */
+    size_t                    tap_max;       /* xngin_res_body_max at
+                                                tap_start */
+    ngx_http_xngin_tap_hook_t *tap_hook;     /* the upstream-input hook
+                                                feeding this tap, until
+                                                the tap ends */
+    ngx_xnap_pkt_t           *tap_pkt;       /* not queued: the pending
+                                                NOTIFY until tap_open,
+                                                then the BODY frame being
+                                                filled across calls */
     size_t                    tap_fill;      /* ... payload bytes in it */
     size_t                    tap_pcap;      /* ... the frame's payload
-                                                once full: the pkt holds
-                                                only the bytes at hand
-                                                (conn_pkt_stage) */
+                                                once full: the pkt is the
+                                                class for the bytes at
+                                                hand or (buffered) the
+                                                declared rest of the
+                                                frame (conn_pkt_stage) */
     ngx_http_xngin_ctx_t     *parent;        /* req ctx, when is_resp */
     ngx_http_xngin_ctx_t     *resp_ctx;      /* resp ctx, when !is_resp */
     ngx_chain_t              *resp_held;
@@ -930,7 +948,7 @@ ngx_int_t   ngx_http_xngin_conn_pkt_commit(ngx_http_xngin_conn_t *c,
                 ngx_xnap_pkt_t *pkt, u_char type, uint32_t flags,
                 uint64_t sid, uint64_t fid, size_t payload_len);
 ngx_int_t   ngx_http_xngin_conn_pkt_stage(ngx_http_xngin_conn_t *c,
-                ngx_xnap_pkt_t **pkt, size_t need, size_t full);
+                ngx_xnap_pkt_t **pkt, size_t fill, size_t need, size_t full);
 
 void        ngx_http_xngin_conn_flush_conn(ngx_http_xngin_conn_t *c);
 void        ngx_http_xngin_conn_post(ngx_http_xngin_conn_t *c);
