@@ -1004,6 +1004,12 @@ ngx_uint_t  ngx_http_xngin_step_fail(ngx_http_xngin_loc_conf_t *lcf,
                 ngx_http_xngin_ctx_t *ctx);
 ngx_uint_t  ngx_http_xngin_step_mode(ngx_http_xngin_loc_conf_t *lcf,
                 ngx_http_xngin_ctx_t *ctx);
+/* build_notify slim levels: full; without the optional bulk fields
+   (ch-raw, quic-tp, ja4h-raw); additionally without h3-fp */
+#define XNGIN_NOTIFY_FULL      0
+#define XNGIN_NOTIFY_SLIM      1
+#define XNGIN_NOTIFY_NO_H3FP   2
+
 ngx_int_t   ngx_http_xngin_build_notify(ngx_http_request_t *r,
                 ngx_http_xngin_ctx_t *ctx, ngx_xnap_wbuf_t *wb,
                 unsigned slim);

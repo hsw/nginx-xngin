@@ -133,7 +133,7 @@ def lit_skip(buf, pos, pfx):
 def parse_qpack_field_section(data):
     """Independently parse one QPACK field section.
 
-    Returns (ric, base, dyn, indexed, name_ref, literal,
+    Returns (encoded_ric, delta_base, dyn, indexed, name_ref, literal,
     post_base_indexed, post_base_name_ref, order).  This mirrors the
     representation classification the engine fingerprints; it is not a
     general-purpose QPACK decoder.
@@ -144,12 +144,10 @@ def parse_qpack_field_section(data):
         raise ValueError("truncated field-section prefix")
     sign = bool(data[pos] & 0x80)
     delta, pos = pfx_int(data, pos, 7)
-    if not sign:
-        base = ric + delta
-    elif ric > delta:
-        base = ric - delta - 1
-    else:
-        base = -(delta - ric + 1)
+    # encoded RIC as sent (decoding it needs the decoder's table state,
+    # RFC 9204 §4.5.1.1) and the signed Base offset from the decoded
+    # RIC: Base = RIC + delta_base (§4.5.1.2)
+    delta_base = -(delta + 1) if sign else delta
 
     dyn = bool(ric)
     counts = dict(indexed=0, name_ref=0, literal=0,
@@ -195,7 +193,7 @@ def parse_qpack_field_section(data):
             dyn = True
             pos = lit_skip(data, pos, 7)
 
-    return (ric, base, int(dyn), counts["indexed"], counts["name_ref"],
+    return (ric, delta_base, int(dyn), counts["indexed"], counts["name_ref"],
             counts["literal"], counts["post_base_indexed"],
             counts["post_base_name_ref"], ",".join(order))
 

@@ -96,8 +96,8 @@ struct ngx_http_xngin_h2fp_s {
     ngx_uint_t                uni_len;
     uint32_t                  winupd;
 
-    uint64_t                  qpack_ric;
-    int64_t                   qpack_base;
+    uint64_t                  qpack_eric;        /* encoded RIC */
+    int64_t                   qpack_delta_base;
     uint32_t                  qpack_indexed;
     uint32_t                  qpack_name_ref;
     uint32_t                  qpack_literal;
@@ -570,7 +570,7 @@ ngx_http_xngin_h3_agg_done(ngx_http_xngin_h2fp_t *agg)
     } else {
         q = ngx_snprintf(qpack, sizeof(qpack),
                          "%uL:%L:%uD:%uD:%uD:%uD:%uD:%uD",
-                         agg->qpack_ric, agg->qpack_base,
+                         agg->qpack_eric, agg->qpack_delta_base,
                          (uint32_t) agg->qpack_dyn,
                          agg->qpack_indexed, agg->qpack_name_ref,
                          agg->qpack_literal, agg->qpack_post_indexed,
@@ -1060,31 +1060,22 @@ ngx_http_xngin_qpack_letter(uint64_t idx)
    representation mix.  Dynamic/post-base refs can't be pseudo entries on
    a first request (the dyn table starts empty), so they are skipped for
    ordering but still counted */
+/* the field-section prefix as sent: decoding the Required Insert Count
+   (RFC 9204 §4.5.1.1) needs the decoder's table state, so the fp keeps
+   the encoded count and the signed Base offset — Base = decoded RIC +
+   delta_base (S=0: +DeltaBase, S=1: -(DeltaBase + 1), §4.5.1.2) */
 static int64_t
-ngx_http_xngin_qpack_base(uint64_t ric, uint64_t delta, unsigned sign)
+ngx_http_xngin_qpack_delta_base(uint64_t delta, unsigned sign)
 {
-    uint64_t u;
-
     if (!sign) {
-        if (ric > (uint64_t) INT64_MAX
-            || delta > (uint64_t) INT64_MAX - ric)
-        {
-            return INT64_MAX;
-        }
-        return (int64_t) (ric + delta);
+        return delta > (uint64_t) INT64_MAX ? INT64_MAX : (int64_t) delta;
     }
 
-    if (ric > delta) {
-        u = ric - delta - 1;
-        return u > (uint64_t) INT64_MAX ? INT64_MAX : (int64_t) u;
-    }
-
-    if (delta - ric >= (uint64_t) INT64_MAX) {
+    if (delta >= (uint64_t) INT64_MAX) {
         return INT64_MIN;
     }
 
-    u = delta - ric + 1;
-    return -(int64_t) u;
+    return -(int64_t) delta - 1;
 }
 
 
@@ -1112,8 +1103,8 @@ ngx_http_xngin_qpack(ngx_http_xngin_h2fp_t *agg, u_char *p, u_char *end,
     }
 
     agg->qpack_seen = 1;
-    agg->qpack_ric = ric;
-    agg->qpack_base = ngx_http_xngin_qpack_base(ric, delta, sign);
+    agg->qpack_eric = ric;
+    agg->qpack_delta_base = ngx_http_xngin_qpack_delta_base(delta, sign);
     if (ric) {
         agg->qpack_dyn = 1;
     }
@@ -1218,8 +1209,10 @@ ngx_http_xngin_h3_stream(ngx_connection_t *c, ngx_http_xngin_h2fp_t *f)
 {
     ngx_http_xngin_h2fp_t  *agg = f->agg;
 
-    while (f->pos < f->len && f->state != XFPS_DONE
-           && f->state != XFPS_BAD)
+    /* a zero-length payload is complete as soon as its frame header
+       is: run XFPS_PAY even when the read ended right at that header */
+    while ((f->pos < f->len || (f->state == XFPS_PAY && f->need == 0))
+           && f->state != XFPS_DONE && f->state != XFPS_BAD)
     {
         if (f->state == XFPS_H3_TYPE) {
             u_char   *p;

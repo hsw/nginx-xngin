@@ -857,14 +857,21 @@
       "name": "qpack-base-positive",
       "kind": "qpack",
       "hex": "0502",
-      "expect": "5:7:1:0:0:0:0:0",
+      "expect": "5:2:1:0:0:0:0:0",
       "order": ""
     },
     {
       "name": "qpack-base-negative",
       "kind": "qpack",
       "hex": "0285",
-      "expect": "2:-4:1:0:0:0:0:0",
+      "expect": "2:-6:1:0:0:0:0:0",
+      "order": ""
+    },
+    {
+      "name": "qpack-dynamic-ref",
+      "kind": "qpack",
+      "hex": "020080",
+      "expect": "2:0:1:1:0:0:0:0",
       "order": ""
     },
     {

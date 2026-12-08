@@ -66,7 +66,14 @@ if HAVE_AIOQUIC:
     class RawH3Client(QuicConnectionProtocol):
         pass
 
-    async def send_synthetic_h3(port, block=None):
+    DEFAULT_CONTROL = (encode_frame(FrameType.SETTINGS, b"")
+                       + encode_frame(H3_GREASE_N1, b"")
+                       + encode_frame(PRIORITY_UPDATE, b"\x00u=3"))
+
+    async def send_synthetic_h3(port, block=None, control_frames=None):
+        """control_frames (after the stream type) go out and are acked
+        before any other stream, so the engine reads them as one chunk
+        ending exactly at their last byte"""
         cfg = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN,
                                 verify_mode=ssl.CERT_NONE)
         async with aquic_connect("127.0.0.1", port, configuration=cfg,
@@ -75,12 +82,13 @@ if HAVE_AIOQUIC:
 
             control = quic.get_next_available_stream_id(
                 is_unidirectional=True)
-            control_bytes = (
-                encode_uint_var(0)
-                + encode_frame(FrameType.SETTINGS, b"")
-                + encode_frame(H3_GREASE_N1, b"")
-                + encode_frame(PRIORITY_UPDATE, b"\x00u=3"))
+            control_bytes = encode_uint_var(0) + (
+                DEFAULT_CONTROL if control_frames is None
+                else control_frames)
             quic.send_stream_data(control, control_bytes)
+            if control_frames is not None:
+                proto.transmit()
+                await proto.ping()
 
             # Deliberately reverse aioquic's usual encoder-then-decoder
             # creation order: the fingerprint must record 0,3,2.
@@ -138,3 +146,93 @@ def test_h3fp_truncated_headers_marks_qpack_unknown(stack):
     assert len(parts) == 5, fp
     assert parts[3] == "u", fp
     assert parts[4] == "m,s,a,p", fp
+
+
+def _h3fp_for(s, control_frames=None, block=None):
+    asyncio.run(asyncio.wait_for(
+        send_synthetic_h3(s.listen_port, block, control_frames), 15))
+    hello = stacklib.poll(lambda: s.agents[0].stats().get("hello"),
+                          lambda h: bool(h and h.get("h3-fp")), 3.0)
+    assert hello, "agent saw no hello fields"
+    parts = hello["h3-fp"].split("|")
+    assert len(parts) == 5, hello["h3-fp"]
+    return parts
+
+
+def test_h3fp_empty_settings_ends_control_read(stack):
+    """an empty SETTINGS frame that is the last byte of the control read
+    is complete at its header: the request still gets an h3-fp"""
+    s = stack(agents_rules=[ALLOW], ssl=True, quic=True,
+              srv_extra="xngin_h2_inspect on;").start()
+    settings, ctrl_frames, uni_types, qpack, order = _h3fp_for(
+        s, control_frames=encode_frame(FrameType.SETTINGS, b""))
+    assert settings == "" and ctrl_frames == ""
+    assert uni_types == "0,3,2"
+    assert qpack == "0:0:0:3:1:0:0:0"
+    assert order == "m,s,a,p"
+
+
+def test_h3fp_empty_grease_frame_ends_control_read(stack):
+    """an empty GREASE frame that ends the control read is recorded
+    before the first request HEADERS freezes ctrl_frames"""
+    s = stack(agents_rules=[ALLOW], ssl=True, quic=True,
+              srv_extra="xngin_h2_inspect on;").start()
+    settings, ctrl_frames, _, _, _ = _h3fp_for(
+        s, control_frames=(encode_frame(FrameType.SETTINGS,
+                                        encode_uint_var(1)
+                                        + encode_uint_var(0))
+                           + encode_frame(H3_GREASE_N1, b"")))
+    assert settings == "1:0"
+    assert ctrl_frames == "GREASE"
+
+
+# 30 distinct non-GREASE settings with 8-byte values: a ~650-byte h3-fp
+BIG_SETTINGS = encode_frame(FrameType.SETTINGS, b"".join(
+    encode_uint_var(0x100 + i) + encode_uint_var((1 << 61) + i)
+    for i in range(30)))
+NOTIFY_CAP = 2048
+FRAME_HDR = 7   # type, 4-byte flags, 1-byte sid and fid varints
+
+
+def _padded_get(pad):
+    value = b"v" * pad
+    return qpack_static_get() + bytes([0x21]) + b"x" \
+        + enc_pfx_int(len(value), 7) + value
+
+
+def test_h3fp_dropped_when_only_it_overflows_notify(stack):
+    """a request NOTIFY over max-frame-size only because of h3-fp goes
+    out without it, flagged in fp-skipped, instead of failing the step
+    (503 under xngin_fail close)"""
+    srv = ("xngin_h2_inspect on; xngin_fail close;"
+           " xngin_ja4h_inspect off;")
+
+    # measure the full NOTIFY at the default 16 KiB cap
+    pad0 = 200
+    s = stack(agents_rules=[ALLOW], ssl=True, quic=True,
+              srv_extra=srv).start()
+    asyncio.run(asyncio.wait_for(send_synthetic_h3(
+        s.listen_port, _padded_get(pad0), BIG_SETTINGS), 15))
+    st = stacklib.poll(s.agents[0].stats,
+                       lambda st: st.get("notifies", 0) >= 1, 3.0)
+    full = st["last_notify_len"]
+    fp_len = len(st["hello"]["h3-fp"])
+    assert fp_len > 500, st["hello"]["h3-fp"]
+    s.stop()
+
+    # same connection shape, padded ~32 bytes past a 2 KiB cap
+    over = 32
+    pad = pad0 + (NOTIFY_CAP - FRAME_HDR - full) + over
+    assert 128 <= pad < 16384    # header-value varint size unchanged
+    rules = dict(ALLOW, hello_seq=[{"max_frame": NOTIFY_CAP}] * 16)
+    s = stack(agents_rules=[rules], ssl=True, quic=True,
+              srv_extra=srv).start()
+    asyncio.run(asyncio.wait_for(send_synthetic_h3(
+        s.listen_port, _padded_get(pad), BIG_SETTINGS), 15))
+    st = stacklib.poll(s.agents[0].stats,
+                       lambda st: st.get("notifies", 0) >= 1, 3.0)
+    assert st.get("notifies", 0) >= 1, "NOTIFY never reached the agent"
+    n = st["last_request"]
+    assert "h3-fp" not in n
+    assert "h3-fp" in (n.get("fp-skipped") or "").split(",")
+    assert st["last_notify_len"] + FRAME_HDR <= NOTIFY_CAP

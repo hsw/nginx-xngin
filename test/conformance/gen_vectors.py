@@ -73,10 +73,17 @@ qpack_mixed = (b"\x00\x00" + bytes([0xD1, 0x50, 0x01]) + b"h"
 fp("qpack-representation-mix", "qpack", qpack_mixed,
    "0:0:1:2:1:1:1:1", order="m,a")
 
+# the prefix renders as sent: encoded Required Insert Count, then the
+# signed Base offset (S=0: +DeltaBase, S=1: -(DeltaBase + 1))
 fp("qpack-base-positive", "qpack", bytes([5, 2]),
-   "5:7:1:0:0:0:0:0", order="")
+   "5:2:1:0:0:0:0:0", order="")
 fp("qpack-base-negative", "qpack", bytes([2, 0x85]),
-   "2:-4:1:0:0:0:0:0", order="")
+   "2:-6:1:0:0:0:0:0", order="")
+# a valid dynamic-table request: one insert, encoded RIC 2
+# (insert count 1 mod 2*MaxEntries + 1), Base = RIC, one dynamic
+# indexed line at relative index 0 — Base 1 once decoded, never 2
+fp("qpack-dynamic-ref", "qpack", bytes([2, 0x00, 0x80]),
+   "2:0:1:1:0:0:0:0", order="")
 fp("qpack-truncated", "qpack", qpack_simple, "u", truncated=True)
 
 # QUIC transport-parameter normalization: 31*N + 27 -> GREASE
