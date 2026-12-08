@@ -3,7 +3,7 @@
 Unlike the aioquic H3Connection tests, this client writes the h3 stream
 bytes itself: post-SETTINGS control frames, decoder-before-encoder
 unidirectional stream ordering, and a hand-built static-table QPACK field
-section.  That makes the five-part h3 fingerprint deterministic.
+section.  That makes the six-part h3 fingerprint deterministic.
 """
 
 import asyncio
@@ -11,6 +11,7 @@ import ssl
 
 import pytest
 
+import fp_oracle
 import stacklib
 
 try:
@@ -38,6 +39,19 @@ def qpack_static_get():
     """Minimal static-table GET: :method, :scheme, :authority, :path."""
     return (b"\x00\x00" + bytes([0xD1, 0xD7, 0x50, 0x09])
             + b"127.0.0.1" + bytes([0xC1]))
+
+
+def qpack_name_ref(idx, value, huffman):
+    """Literal field line referencing QPACK static name idx 0/1."""
+    return bytes([0x40 | 0x10 | idx]) \
+        + fp_oracle.enc_string(value, 7, huffman)
+
+
+def qpack_huff_get(authority_huff, path, path_huff):
+    """GET whose authority/path literals have controlled Huffman bits."""
+    return (b"\x00\x00" + bytes([0xD1, 0xD7])
+            + qpack_name_ref(0, b"www.example.com", authority_huff)
+            + qpack_name_ref(1, path, path_huff))
 
 
 def enc_pfx_int(v, pfx):
@@ -121,13 +135,14 @@ def test_h3fp_stream_order_control_frames_and_qpack(stack):
     assert hello, "agent saw no hello fields"
     fp = hello["h3-fp"]
     parts = fp.split("|")
-    assert len(parts) == 5, fp
-    settings, ctrl_frames, uni_types, qpack, order = parts
+    assert len(parts) == 6, fp
+    settings, ctrl_frames, uni_types, qpack, order, huff = parts
     assert settings == "", fp
     assert ctrl_frames == "GREASE,984832", fp
     assert uni_types == "0,3,2", fp
     assert qpack == "0:0:0:3:1:0:0:0", fp
     assert order == "m,s,a,p", fp
+    assert huff == "none", fp
 
 
 def test_h3fp_truncated_headers_marks_qpack_unknown(stack):
@@ -143,9 +158,10 @@ def test_h3fp_truncated_headers_marks_qpack_unknown(stack):
     assert hello, "agent saw no hello fields"
     fp = hello["h3-fp"]
     parts = fp.split("|")
-    assert len(parts) == 5, fp
+    assert len(parts) == 6, fp
     assert parts[3] == "u", fp
     assert parts[4] == "m,s,a,p", fp
+    assert parts[5] == "u", fp
 
 
 def _h3fp_for(s, control_frames=None, block=None):
@@ -155,8 +171,34 @@ def _h3fp_for(s, control_frames=None, block=None):
                           lambda h: bool(h and h.get("h3-fp")), 3.0)
     assert hello, "agent saw no hello fields"
     parts = hello["h3-fp"].split("|")
-    assert len(parts) == 5, hello["h3-fp"]
+    assert len(parts) == 6, hello["h3-fp"]
     return parts
+
+
+def test_h3fp_qpack_huffman_classes(stack):
+    """End-to-end Huffman classes on valid request field sections."""
+    s = stack(agents_rules=[ALLOW], ssl=True, quic=True,
+              srv_extra="xngin_h2_inspect on;").start()
+
+    cases = [
+        (qpack_huff_get(True, b"/www.example.com", True), "all"),
+        (qpack_huff_get(False, b"/www.example.com", False), "none"),
+        (qpack_huff_get(True, b"/~~", False), "if_shorter"),
+        (qpack_huff_get(False, b"/~~", True), "mixed"),
+    ]
+    for block, want in cases:
+        before = s.agents[0].stats().get("notifies", 0)
+        asyncio.run(asyncio.wait_for(
+            send_synthetic_h3(s.listen_port, block), 15))
+        st = stacklib.poll(s.agents[0].stats,
+                           lambda st: st.get("notifies", 0) > before, 3.0)
+        fp = (st.get("hello") or {}).get("h3-fp")
+        assert fp, "agent saw no h3-fp"
+        parts = fp.split("|")
+        assert len(parts) == 6, fp
+        assert parts[3] == "0:0:0:2:2:0:0:0", fp
+        assert parts[4] == "m,s,a,p", fp
+        assert parts[5] == want, fp
 
 
 def test_h3fp_empty_settings_ends_control_read(stack):
@@ -164,12 +206,13 @@ def test_h3fp_empty_settings_ends_control_read(stack):
     is complete at its header: the request still gets an h3-fp"""
     s = stack(agents_rules=[ALLOW], ssl=True, quic=True,
               srv_extra="xngin_h2_inspect on;").start()
-    settings, ctrl_frames, uni_types, qpack, order = _h3fp_for(
+    settings, ctrl_frames, uni_types, qpack, order, huff = _h3fp_for(
         s, control_frames=encode_frame(FrameType.SETTINGS, b""))
     assert settings == "" and ctrl_frames == ""
     assert uni_types == "0,3,2"
     assert qpack == "0:0:0:3:1:0:0:0"
     assert order == "m,s,a,p"
+    assert huff == "none"
 
 
 def test_h3fp_empty_grease_frame_ends_control_read(stack):
@@ -177,7 +220,7 @@ def test_h3fp_empty_grease_frame_ends_control_read(stack):
     before the first request HEADERS freezes ctrl_frames"""
     s = stack(agents_rules=[ALLOW], ssl=True, quic=True,
               srv_extra="xngin_h2_inspect on;").start()
-    settings, ctrl_frames, _, _, _ = _h3fp_for(
+    settings, ctrl_frames, *_ = _h3fp_for(
         s, control_frames=(encode_frame(FrameType.SETTINGS,
                                         encode_uint_var(1)
                                         + encode_uint_var(0))

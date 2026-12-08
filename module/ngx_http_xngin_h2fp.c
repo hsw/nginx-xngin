@@ -103,6 +103,9 @@ struct ngx_http_xngin_h2fp_s {
     uint32_t                  qpack_literal;
     uint32_t                  qpack_post_indexed;
     uint32_t                  qpack_post_name_ref;
+    uint32_t                  qpack_huffman;
+    uint32_t                  qpack_raw;
+    uint32_t                  qpack_not_shortest;
 
     unsigned                  winupd_seen:1;
     unsigned                  seen_settings:1;
@@ -117,6 +120,7 @@ struct ngx_http_xngin_h2fp_s {
     unsigned                  qpack_seen:1;
     unsigned                  qpack_dyn:1;
     unsigned                  qpack_trunc:1;
+    unsigned                  qpack_huff_bad:1;
 
     ngx_str_t                 fp;       /* result */
     ngx_str_t                 ja4t;     /* JA4T from the conn's SYN */
@@ -145,6 +149,13 @@ typedef struct {
     ngx_str_t                 ja4t;
     ngx_int_t                 syn_ttl;
 } ngx_http_xngin_syn_t;
+
+
+typedef struct {
+    u_char                 *data;
+    uint64_t                len;
+    unsigned                huffman:1;
+} ngx_http_xngin_qpack_str_t;
 
 
 static ngx_array_t *ngx_http_xngin_ls_wraps;   /* ngx_http_xngin_ls_wrap_t */
@@ -183,6 +194,9 @@ static ngx_int_t ngx_http_xngin_pfx_int(u_char **pp, u_char *end,
                     unsigned pfx, uint64_t *out);
 static ngx_int_t ngx_http_xngin_lit_skip(u_char **pp, u_char *end,
                     unsigned pfx);
+static ngx_int_t ngx_http_xngin_qpack_lit(ngx_http_xngin_h2fp_t *agg,
+                    u_char **pp, u_char *end, unsigned pfx,
+                    ngx_http_xngin_qpack_str_t *str);
 static ngx_int_t ngx_http_xngin_lit_name(u_char **pp, u_char *end,
                     unsigned pfx, u_char *letter);
 static u_char   ngx_http_xngin_h2_letter(uint64_t idx);
@@ -554,8 +568,8 @@ static void
 ngx_http_xngin_h3_agg_done(ngx_http_xngin_h2fp_t *agg)
 {
     u_char             *p, *q;
-    u_char              qpack[96];
-    size_t              len, qlen;
+    u_char              qpack[96], huff[16];
+    size_t              len, qlen, hlen;
     ngx_connection_t   *c;
 
     if (agg->done || agg->agg_conn == NULL) {
@@ -578,8 +592,27 @@ ngx_http_xngin_h3_agg_done(ngx_http_xngin_h2fp_t *agg)
         qlen = q - qpack;
     }
 
+    if (!agg->qpack_seen || agg->qpack_trunc || agg->qpack_huff_bad
+        || agg->qpack_huffman + agg->qpack_raw == 0)
+    {
+        huff[0] = 'u';
+        hlen = 1;
+    } else if (agg->qpack_raw == 0) {
+        ngx_memcpy(huff, "all", 3);
+        hlen = 3;
+    } else if (agg->qpack_huffman == 0) {
+        ngx_memcpy(huff, "none", 4);
+        hlen = 4;
+    } else if (agg->qpack_not_shortest == 0) {
+        ngx_memcpy(huff, "if_shorter", 10);
+        hlen = 10;
+    } else {
+        ngx_memcpy(huff, "mixed", 5);
+        hlen = 5;
+    }
+
     len = agg->set_len + 1 + agg->ctrl_len + 1 + agg->uni_len + 1
-          + qlen + 1 + agg->ord_len;
+          + qlen + 1 + agg->ord_len + 1 + hlen;
     agg->fp.data = ngx_pnalloc(c->pool, len);
     if (agg->fp.data == NULL) {
         return;
@@ -595,6 +628,8 @@ ngx_http_xngin_h3_agg_done(ngx_http_xngin_h2fp_t *agg)
     p = ngx_cpymem(p, qpack, qlen);
     *p++ = '|';
     p = ngx_cpymem(p, agg->ord, agg->ord_len);
+    *p++ = '|';
+    p = ngx_cpymem(p, huff, hlen);
     agg->fp.len = p - agg->fp.data;
 }
 
@@ -650,6 +685,57 @@ ngx_http_xngin_lit_skip(u_char **pp, u_char *end, unsigned pfx)
     }
     if ((uint64_t) (end - p) < n) {
         return NGX_ERROR;
+    }
+
+    *pp = p + n;
+    return NGX_OK;
+}
+
+
+/* read one QPACK string literal and count the encoder's Huffman choice:
+   H=1 is non-shortest when the coded form is longer than the decoded
+   string, H=0 when Huffman coding it would have been shorter.  Ties are
+   neutral.  The length-only decoder validates EOS/padding; a bad coded
+   string makes the fingerprint component unknown but does not disturb
+   the representation walk itself */
+static ngx_int_t
+ngx_http_xngin_qpack_lit(ngx_http_xngin_h2fp_t *agg, u_char **pp,
+    u_char *end, unsigned pfx, ngx_http_xngin_qpack_str_t *str)
+{
+    uint64_t  n;
+    size_t    raw, coded;
+    u_char   *p = *pp;
+
+    if (p >= end) {
+        return NGX_ERROR;
+    }
+
+    str->huffman = (*p & (1u << pfx)) != 0;
+    if (ngx_http_xngin_pfx_int(&p, end, pfx, &n) != NGX_OK) {
+        return NGX_ERROR;
+    }
+    if ((uint64_t) (end - p) < n) {
+        return NGX_ERROR;
+    }
+
+    str->data = p;
+    str->len = n;
+
+    if (str->huffman) {
+        agg->qpack_huffman++;
+        if (ngx_http_xngin_hpack_huffman_decode_len(p, (size_t) n, &raw)
+            != NGX_OK)
+        {
+            agg->qpack_huff_bad = 1;
+        } else if (n > (uint64_t) raw) {
+            agg->qpack_not_shortest++;
+        }
+    } else {
+        agg->qpack_raw++;
+        coded = ngx_http_xngin_hpack_huffman_encode_len(p, (size_t) n);
+        if ((uint64_t) coded < n) {
+            agg->qpack_not_shortest++;
+        }
     }
 
     *pp = p + n;
@@ -1110,7 +1196,8 @@ ngx_http_xngin_qpack(ngx_http_xngin_h2fp_t *agg, u_char *p, u_char *end,
     }
 
     while (p < end) {
-        uint64_t  v;
+        uint64_t                    v;
+        ngx_http_xngin_qpack_str_t  str;
 
         b = *p;
 
@@ -1143,41 +1230,32 @@ ngx_http_xngin_qpack(ngx_http_xngin_h2fp_t *agg, u_char *p, u_char *end,
             } else {
                 agg->qpack_dyn = 1;
             }
-            if (ngx_http_xngin_lit_skip(&p, end, 7) != NGX_OK) {
+            if (ngx_http_xngin_qpack_lit(agg, &p, end, 7, &str)
+                != NGX_OK)
+            {
                 return;
             }
             continue;
         }
 
         if ((b & 0xe0) == 0x20) {             /* literal, literal name */
-            /* name length (3-bit prefix) + huff bit 0x08 packed in b */
-            uint64_t  n = b & 7;
-            unsigned  m, i;
-
             agg->qpack_literal++;
-            p++;
-            if (n == 7) {
-                m = 0;
-                for (i = 0; i < 10 && p < end; i++) {
-                    n += (uint64_t) (*p & 0x7f) << m;
-                    m += 7;
-                    if (!(*p++ & 0x80)) {
-                        break;
-                    }
-                }
-            }
-            if ((uint64_t) (end - p) < n) {
+            if (ngx_http_xngin_qpack_lit(agg, &p, end, 3, &str)
+                != NGX_OK)
+            {
                 return;
             }
             letter = 0;
-            if (!(b & 0x08) && n && n <= 10) {
-                letter = ngx_http_xngin_name_letter(p, n);
+            if (!str.huffman && str.len && str.len <= 10) {
+                letter = ngx_http_xngin_name_letter(str.data,
+                                                    (size_t) str.len);
             }
-            p += n;
             if (letter) {
                 ngx_http_xngin_h2fp_ord(agg, letter);
             }
-            if (ngx_http_xngin_lit_skip(&p, end, 7) != NGX_OK) {
+            if (ngx_http_xngin_qpack_lit(agg, &p, end, 7, &str)
+                != NGX_OK)
+            {
                 return;
             }
             continue;
@@ -1198,7 +1276,7 @@ ngx_http_xngin_qpack(ngx_http_xngin_h2fp_t *agg, u_char *p, u_char *end,
         }
         agg->qpack_post_name_ref++;
         agg->qpack_dyn = 1;
-        if (ngx_http_xngin_lit_skip(&p, end, 7) != NGX_OK) {
+        if (ngx_http_xngin_qpack_lit(agg, &p, end, 7, &str) != NGX_OK) {
             return;
         }
     }
