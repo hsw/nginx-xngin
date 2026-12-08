@@ -388,6 +388,11 @@
   with pytest-xdist (`-n 4`, then the `serial`-marked tests alone) and
   caches the example agents' Rust build; `XNGIN_PORT_RANGE` gives a
   parallel run its own ports (CONTRIBUTING.md)
+- The `http-response` NOTIFY carries `ja4` and `ja4one` only under
+  `xngin_tls_inspect`, as SPEC §4.5 says and as the request NOTIFY
+  already did. A server that captures the ClientHello only for
+  `xngin_h2_inspect` or `xngin_tls_deny` sent both in the response
+  NOTIFY and no longer does
 
 ### Fixed
 - `xngin_response on` passed a response uninspected as a streamed one
@@ -511,6 +516,14 @@
   logged at info. An `xngin_agent_group` name over 256 bytes now fails
   `nginx -t`; such a group's verdicts were never served from the cache
   and `cache-drop` from its agents had nothing to evict
+- The JA4 parse kept its sorted cipher and extension lists and their
+  joined text with the TLS connection until it closed: about 300 KiB
+  for a ClientHello near the 64 KiB capture cap, so a client holding
+  many such handshakes open grew the worker by that much each. The
+  parse now keeps only the fingerprint's parts and frees the rest at
+  once. JA4 is also no longer computed for a request NOTIFY or a
+  `$xngin_ja4`/`$xngin_ja4one` read on a server without
+  `xngin_tls_inspect`, where neither carries it
 - An allowed subrequest that was the active request (an
   `auth_request`, the first SSI include) was run a second time after
   the verdict resumed it. On freenginx 1.30 an included file served

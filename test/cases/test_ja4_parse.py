@@ -467,3 +467,31 @@ def test_hello_over_capture_cap(stack):
     assert _fp_line(s, "/big") == ("200", o_ja4, "-")
     err = s.error_log()
     assert "[alert]" not in err and "[crit]" not in err, err
+
+
+@pytest.mark.parametrize("srv, sent", [
+    ("xngin_tls_inspect on;", True),
+    ("xngin_h2_inspect on;", False),
+    (f"xngin_tls_deny {DECOY};", False),
+], ids=["tls_inspect", "h2_inspect", "tls_deny"])
+def test_ja4_in_notifies_only_under_tls_inspect(stack, srv, sent):
+    """SPEC 4.1 and 4.5: the request and the response NOTIFY carry ja4
+    and ja4one when xngin_tls_inspect captured the hello. A server that
+    captures it only for xngin_h2_inspect or xngin_tls_deny sends them
+    in neither."""
+    s = stack(agents_rules=[ALLOW], ssl=True, srv_extra=srv,
+              loc_extra="xngin_response on;").start()
+    status, _, _, _ = _get(s, _client_ctx(), "/r")
+    assert status == b"HTTP/1.1 200 OK", status
+    a = s.agents[0]
+    req = stacklib.poll(lambda: a.stats().get("last_request") or {},
+                        lambda n: n.get("uri") == "/r", 3.0)
+    res = stacklib.poll(lambda: a.stats().get("last_response") or {},
+                        lambda n: n.get("uri") == "/r", 3.0)
+    assert req.get("uri") == "/r" and res.get("uri") == "/r", (req, res)
+    res = res["kvs"]
+    for key in ("ja4", "ja4one"):
+        assert (key in req) == sent, (key, req)
+        assert (key in res) == sent, (key, res)
+        if sent:
+            assert res[key] == req[key]
