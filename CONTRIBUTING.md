@@ -124,3 +124,10 @@ python3 -m pytest test/cases -q -m serial
 
 Keep changes small and focused. Describe *why*, and paste test
 evidence in the PR. See `.github/PULL_REQUEST_TEMPLATE.md`.
+
+### Changelog
+
+`CHANGELOG.md` is assembled at release time — PRs never edit it.
+A user-visible change adds a fragment `changelog.d/<pr>.<category>.md`
+(category `breaking`/`added`/`changed`/`fixed`); see
+`changelog.d/README.md`. CI fails a PR that touches `CHANGELOG.md`.
