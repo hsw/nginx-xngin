@@ -102,6 +102,8 @@ static ngx_int_t ngx_http_xngin_var_agent(ngx_http_request_t *r,
 static char *ngx_http_xngin_timeout_check(ngx_conf_t *cf, void *post,
     void *data);
 static ngx_int_t ngx_http_xngin_check_conns(ngx_conf_t *cf);
+static ngx_int_t ngx_http_xngin_hdr_vars_init(ngx_conf_t *cf,
+    ngx_http_core_main_conf_t *cmcf, ngx_http_xngin_main_conf_t *mmcf);
 
 static ngx_conf_post_t  ngx_http_xngin_timeout_post =
     { ngx_http_xngin_timeout_check };
@@ -1893,8 +1895,89 @@ ngx_http_xngin_init(ngx_conf_t *cf)
         }
     }
 
+    if (ngx_http_xngin_hdr_vars_init(cf, cmcf, mmcf) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
     if (ngx_http_xngin_tls_init(cf) != NGX_OK) {
         return NGX_ERROR;
+    }
+
+    return NGX_OK;
+}
+
+
+/* the indexed variables that read request headers or the body:
+   $host, $content_type, $content_length, $http_*, $cookie_*,
+   $request_body, $request_body_file.  nginx keeps a variable's first
+   read for the rest of the request, so an agent header edit or body
+   replacement drops their values (ngx_http_xngin_hdr_vars_flush).
+   Not refreshed: a name with a `set` anywhere in the configuration
+   (`set $http_x ...` holds the operator's value, not the header's),
+   and a variable first indexed by a module whose postconfiguration
+   runs after this one */
+static ngx_int_t
+ngx_http_xngin_hdr_vars_init(ngx_conf_t *cf,
+    ngx_http_core_main_conf_t *cmcf, ngx_http_xngin_main_conf_t *mmcf)
+{
+    ngx_str_t            *n;
+    ngx_uint_t            i, k, *ip;
+    ngx_hash_key_t       *key;
+    ngx_http_variable_t  *v, *av;
+
+    v = cmcf->variables.elts;
+
+    for (i = 0; i < cmcf->variables.nelts; i++) {
+        n = &v[i].name;
+
+        if (!((n->len > 5 && ngx_strncmp(n->data, "http_", 5) == 0)
+              || (n->len > 7 && ngx_strncmp(n->data, "cookie_", 7) == 0)
+              || (n->len == 4 && ngx_strncmp(n->data, "host", 4) == 0)
+              || (n->len == 12
+                  && ngx_strncmp(n->data, "content_type", 12) == 0)
+              || (n->len == 14
+                  && ngx_strncmp(n->data, "content_length", 14) == 0)
+              || (n->len == 12
+                  && ngx_strncmp(n->data, "request_body", 12) == 0)
+              || (n->len == 17
+                  && ngx_strncmp(n->data, "request_body_file", 17) == 0)))
+        {
+            continue;
+        }
+
+        if (cmcf->variables_keys) {
+            key = cmcf->variables_keys->keys.elts;
+
+            for (k = 0; k < cmcf->variables_keys->keys.nelts; k++) {
+                av = key[k].value;
+
+                if ((av->flags & NGX_HTTP_VAR_CHANGEABLE)
+                    && key[k].key.len == n->len
+                    && ngx_strncmp(key[k].key.data, n->data, n->len) == 0)
+                {
+                    break;
+                }
+            }
+
+            if (k < cmcf->variables_keys->keys.nelts) {
+                continue;
+            }
+        }
+
+        if (mmcf->hdr_vars == NULL) {
+            mmcf->hdr_vars = ngx_array_create(cf->pool, 4,
+                                              sizeof(ngx_uint_t));
+            if (mmcf->hdr_vars == NULL) {
+                return NGX_ERROR;
+            }
+        }
+
+        ip = ngx_array_push(mmcf->hdr_vars);
+        if (ip == NULL) {
+            return NGX_ERROR;
+        }
+
+        *ip = i;
     }
 
     return NGX_OK;
@@ -2963,6 +3046,47 @@ ngx_http_xngin_terminal(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
 }
 
 
+/* the HTTP/2 connection a request's stream runs on, or NULL.  Taken
+   before a finalize from a foreign event, for ngx_http_xngin_h2_flush
+   after it */
+ngx_connection_t *
+ngx_http_xngin_h2_conn(ngx_http_request_t *r)
+{
+#if (NGX_HTTP_V2)
+    if (r->stream) {
+        return r->stream->connection->connection;
+    }
+#endif
+
+    return NULL;
+}
+
+
+/* a stream finalized from a foreign event (verdict, timer, agent conn)
+   only queues its RST_STREAM: ngx_http_v2_close_stream leaves the
+   output queue to the connection's next event while other streams are
+   open, so a reset waited for a sibling stream's answer.  Stock nginx
+   closes such streams inside the connection's own handlers, which send
+   the queue on their way out.  Post the connection's write event to do
+   the same; with nothing queued it only runs the idle check a close
+   would run anyway.  An event already posted moves to the tail: it
+   must run after the events posted before this call (a subrequest's
+   parent, which ends the stream when it runs) */
+void
+ngx_http_xngin_h2_flush(ngx_connection_t *hc)
+{
+    if (hc == NULL || hc->destroyed || hc->fd == (ngx_socket_t) -1) {
+        return;
+    }
+
+    if (hc->write->posted) {
+        ngx_delete_posted_event(hc->write);
+    }
+
+    ngx_post_event(hc->write, &ngx_posted_events);
+}
+
+
 /* has the client already gone?  Mirrors the detection in
    ngx_http_test_reading without installing a handler — a parked
    request resolved by a foreign event (agent conn fail, timeout)
@@ -3084,6 +3208,7 @@ ngx_http_xngin_resume(ngx_http_request_t *r, ngx_int_t status)
                that already left: emitting a 503 is wasted work and
                mislabels the log — record the close as 499 instead */
             ngx_connection_t *c = r->connection;
+            ngx_connection_t *hc = ngx_http_xngin_h2_conn(r);
 
             /* finalize only posts terminate_handler (the request has a
                write handler); from this foreign event nothing else runs
@@ -3091,24 +3216,31 @@ ngx_http_xngin_resume(ngx_http_request_t *r, ngx_int_t status)
                and the client fd stay until the next client event */
             ngx_http_finalize_request(r, NGX_HTTP_CLIENT_CLOSED_REQUEST);
             ngx_http_run_posted_requests(c);
+            ngx_http_xngin_h2_flush(hc);
             return;
         }
 
         if (r != r->main) {
             ngx_connection_t *c = r->connection;
+            ngx_connection_t *hc = ngx_http_xngin_h2_conn(r);
 
             /* the subrequest finalize only posts the parent into
                posted_requests — from this foreign event nothing else
                drives ngx_http_run_posted_requests, so the parent (and
                the whole SSI page) would stall until client timeout.
-               terminal frees r — the captured conn carries the post */
+               terminal frees r — the captured conn carries the post.
+               A terminate-bound status ends the main request when that
+               event runs: the h2 flush, posted after it, sends the
+               reset */
             (void) ngx_http_xngin_terminal(r, ctx);
             ngx_post_event(c->write, &ngx_posted_events);
+            ngx_http_xngin_h2_flush(hc);
             return;
         }
 
         {
             ngx_connection_t *c = r->connection;
+            ngx_connection_t *hc = ngx_http_xngin_h2_conn(r);
 
             /* a terminate-bound finalize (408/444/499, NGX_ERROR from
                the deny page write) only posts terminate_handler, as
@@ -3118,6 +3250,7 @@ ngx_http_xngin_resume(ngx_http_request_t *r, ngx_int_t status)
                handler instead */
             (void) ngx_http_xngin_terminal(r, ctx);
             ngx_http_run_posted_requests(c);
+            ngx_http_xngin_h2_flush(hc);
         }
         return;
     }
@@ -3433,7 +3566,9 @@ ngx_http_xngin_var_ja4(ngx_http_request_t *r,
     ngx_http_xngin_hello_t *hello;
 
     hello = ngx_http_xngin_tls_hello(r->connection);
-    ngx_http_xngin_ja4_ensure(r->connection, hello, XNAP_JA4_JA4);
+    if (hello != NULL && hello->tlsfp) {
+        ngx_http_xngin_ja4_ensure(r->connection, hello, XNAP_JA4_JA4);
+    }
     if (hello == NULL || !hello->tlsfp || hello->ja4.len == 0) {
         v->not_found = 1;
         return NGX_OK;
@@ -3455,7 +3590,9 @@ ngx_http_xngin_var_ja4one(ngx_http_request_t *r,
     ngx_http_xngin_hello_t *hello;
 
     hello = ngx_http_xngin_tls_hello(r->connection);
-    ngx_http_xngin_ja4_ensure(r->connection, hello, XNAP_JA4_JA4ONE);
+    if (hello != NULL && hello->tlsfp) {
+        ngx_http_xngin_ja4_ensure(r->connection, hello, XNAP_JA4_JA4ONE);
+    }
     if (hello == NULL || !hello->tlsfp || hello->ja4one.len == 0) {
         v->not_found = 1;
         return NGX_OK;

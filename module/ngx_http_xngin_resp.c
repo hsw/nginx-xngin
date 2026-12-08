@@ -915,6 +915,7 @@ ngx_http_xngin_resp_finalize_now(ngx_http_xngin_ctx_t *ctx, ngx_int_t rc)
 {
     ngx_http_request_t  *r = ctx->r;
     ngx_connection_t    *c = r->connection;
+    ngx_connection_t    *hc = ngx_http_xngin_h2_conn(r);
     ngx_uint_t           held = ctx->resp_counted;
 
     ctx->resp_counted = 0;
@@ -941,6 +942,7 @@ ngx_http_xngin_resp_finalize_now(ngx_http_xngin_ctx_t *ctx, ngx_int_t rc)
        by the page write) only queues terminate_handler on
        posted_requests; nothing on this foreign event runs it */
     ngx_http_run_posted_requests(c);
+    ngx_http_xngin_h2_flush(hc);
 }
 
 
@@ -1332,7 +1334,7 @@ ngx_http_xngin_resp_negotiated(ngx_http_xngin_group_t *g)
 
     for (i = 0; i < g->agents.nelts; i++) {
         for (c = a[i].conns; c; c = c->next) {
-            if (c->ready) {
+            if (c->ready && !c->draining) {
                 return (c->agent_caps & XNAP_CAP_RESP) ? -2 : 0;
             }
         }
@@ -3271,7 +3273,12 @@ ngx_http_xngin_resp_notify(ngx_http_request_t *r,
     {
         ngx_http_xngin_hello_t *hello;
 
+        /* as in the request NOTIFY: only under xngin_tls_inspect, not
+           for a hello captured for h2_inspect or tls_deny alone */
         hello = ngx_http_xngin_tls_hello(r->connection);
+        if (hello && !hello->tlsfp) {
+            hello = NULL;
+        }
         ngx_http_xngin_ja4_ensure(r->connection, hello,
             XNAP_JA4_JA4 | XNAP_JA4_JA4ONE);
         if (hello && hello->ja4.len) {

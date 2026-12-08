@@ -313,6 +313,8 @@ struct ngx_http_xngin_conn_s {
     ngx_event_t             post_ev;    /* posted flush event (module-
                                            owned: outlives conn_close,
                                            unlike pc.connection->write) */
+    ngx_event_t             drain_ev;   /* posted when a draining conn
+                                           may have nothing left */
 
     ngx_xnap_stream_t      *streams;
     ngx_uint_t              streams_cap;
@@ -377,6 +379,9 @@ struct ngx_http_xngin_conn_s {
     unsigned                attempt_failed:1; /* last attempt ended
                                              before AGENT_HELLO: later
                                              attempts hold no requests */
+    unsigned                draining:1;   /* the agent sent DISCON: no
+                                             new streams; closed once
+                                             the last one ends */
     unsigned                reset:1;      /* close on the posted event
                                              (conn_reset) */
     unsigned                gauge_ready:1;
@@ -748,6 +753,9 @@ typedef struct {
     ngx_shm_zone_t           *ban_zone;
     /* $request_id: a tap keeps it once generated */
     ngx_int_t                 request_id_index;
+    /* ngx_uint_t: indexes of the variables that read request headers,
+       NULL when none is indexed (ngx_http_xngin_hdr_vars_flush) */
+    ngx_array_t              *hdr_vars;
     unsigned                  timing:1;   /* a $xngin_*_us var is
                                              configured → measure */
 } ngx_http_xngin_main_conf_t;
@@ -957,6 +965,8 @@ ngx_http_xngin_ctx_t *ngx_http_xngin_tap_ctx_new(ngx_http_request_t *r);
 void        ngx_http_xngin_persist_save(ngx_http_request_t *r,
                 ngx_http_xngin_ctx_t *ctx);
 void        ngx_http_xngin_timeout(ngx_event_t *ev);
+ngx_connection_t *ngx_http_xngin_h2_conn(ngx_http_request_t *r);
+void        ngx_http_xngin_h2_flush(ngx_connection_t *hc);
 ngx_int_t   ngx_http_xngin_hdr_unset(ngx_http_request_t *r,
                                            ngx_str_t *name);
 ngx_int_t   ngx_http_xngin_hdr_copy(ngx_http_request_t *r);

@@ -53,6 +53,15 @@ def pytest_sessionfinish(session):
         session.exitstatus = pytest.ExitCode.TESTS_FAILED
 
 
+@pytest.fixture(autouse=True)
+def _release_ports():
+    """the ports free_port() held for a test go back once its
+    fixtures (stacks first) are torn down: autouse, so set up
+    before them and torn down after"""
+    yield
+    stacklib.release_ports()
+
+
 @pytest.fixture
 def stack(tmp_path):
     stacks = []

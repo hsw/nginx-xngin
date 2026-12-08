@@ -1,0 +1,4 @@
+# CHANGELOG.md is assembled at release from changelog.d/ fragments
+# (never edited in a PR); union stays as a fallback for stragglers —
+# it only helps local merges, github.com ignores merge drivers
+CHANGELOG.md merge=union

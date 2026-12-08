@@ -264,6 +264,14 @@
   its shape, apart from such `"stats":false` entries, which have no
   counter or gauge keys; `conns` is still the answering worker's own
   view
+- A DISCON from an agent no longer fails the requests in flight on that
+  conn at once. The engine sends no new request on the conn, lets the
+  ones in flight get their verdicts (or reach `xngin_timeout`, then be
+  retried on another conn or get the `xngin_fail` policy), and closes
+  the conn when the last stream has ended and what is queued for the
+  agent is written, then connects again. A DISCON with no stream open
+  and nothing queued still closes the conn at once. `xngin_status` shows
+  a draining conn with `"draining": true`
 - Default `max_streams` 4096 (was 256); `max_streams` and `server
   max_streams=` accept 1–65536 (was 1–512). Each agent conn's stream
   table is sized from its `max_streams` (a power of two ≥ 2 ×
@@ -380,6 +388,11 @@
   with pytest-xdist (`-n 4`, then the `serial`-marked tests alone) and
   caches the example agents' Rust build; `XNGIN_PORT_RANGE` gives a
   parallel run its own ports (CONTRIBUTING.md)
+- The `http-response` NOTIFY carries `ja4` and `ja4one` only under
+  `xngin_tls_inspect`, as SPEC §4.5 says and as the request NOTIFY
+  already did. A server that captures the ClientHello only for
+  `xngin_h2_inspect` or `xngin_tls_deny` sent both in the response
+  NOTIFY and no longer does
 
 ### Fixed
 - `xngin_response on` passed a response uninspected as a streamed one
@@ -424,6 +437,11 @@
   `xngin_fail` policy (503 under `fail close`) when no agent could take
   it, though with an agent up it passes uninspected; it now passes
   (and is not stored) either way
+- HTTP/2: a stream the module closed without a response (a request or
+  response deny with 444, 408 or 499, a client that had already gone)
+  was reset only when another stream on the same connection next had
+  something to send, e.g. after a sibling's `xngin_timeout`. The reset
+  now goes out at once
 - `xngin_status` JSON escapes group names and agent addresses; a quote
   or backslash in one produced invalid JSON
 - An agent that read slowly but steadily had its conn closed as
@@ -498,6 +516,14 @@
   logged at info. An `xngin_agent_group` name over 256 bytes now fails
   `nginx -t`; such a group's verdicts were never served from the cache
   and `cache-drop` from its agents had nothing to evict
+- The JA4 parse kept its sorted cipher and extension lists and their
+  joined text with the TLS connection until it closed: about 300 KiB
+  for a ClientHello near the 64 KiB capture cap, so a client holding
+  many such handshakes open grew the worker by that much each. The
+  parse now keeps only the fingerprint's parts and frees the rest at
+  once. JA4 is also no longer computed for a request NOTIFY or a
+  `$xngin_ja4`/`$xngin_ja4one` read on a server without
+  `xngin_tls_inspect`, where neither carries it
 - An allowed subrequest that was the active request (an
   `auth_request`, the first SSI include) was run a second time after
   the verdict resumed it. On freenginx 1.30 an included file served
@@ -635,18 +661,6 @@
   that write: the request's memory was freed while the thread still
   used it (keep-alive), or the connection was never closed. The request
   now ends once the write completes
-- `xngin_response on` with `aio threads`: a status-only deny (nginx's
-  own error page) of a held response, when it came while nginx was
-  reading body bytes from the temp or cache file or the static file,
-  sent those bytes of the denied body along with the page: between the
-  deny's headers and the page over HTTP/1.1, past the page's length
-  over HTTP/2. They are now discarded before the page goes out
-- `xngin_response on` with `aio threads`: an answer of the module's own
-  (a deny, a redirect, a replacement body, a 204 or 304 status, the
-  `xngin_fail close` 503) to a held cache hit, when it came while nginx
-  was still reading the cached body, never ended the request: the
-  HTTP/1.1 connection stayed open after the answer, the HTTP/2 request
-  was never logged. The request now ends once the read completes
 - `xngin_response on`: a response verdict whose `res-body` could not
   be copied for lack of memory passed the upstream body as a plain
   allow, also under `xngin_fail close`. The fail policy now answers,
@@ -957,3 +971,20 @@
   request's Host header (`$http_host`), but `$host` falls back to
   `server_name`, as for an empty Host, and a warning is logged; it was
   cut at the first `:` and could carry `/` or `..`
+- A variable read before the verdict now gives the edited header or body
+  afterwards. nginx keeps a variable's first read for the rest of the
+  request, so after a server-level `set $x $host`, an `if`, or an
+  `xngin_var` in the NOTIFY, `$host`, `$http_<name>`, `$cookie_<name>`,
+  `$content_type` and `$content_length` kept the client's value past an
+  agent `hdr-set`/`hdr-unset`, and `$content_length` and `$request_body`
+  past a `req-body` replacement, in `proxy_set_header`, the access log
+  and maps evaluated after the verdict. An edit now drops the cached
+  values of the variables over that header or body; a map evaluated
+  before the edit keeps its cached result unless it is `volatile`. A
+  replacement body is in memory, so `$request_body_file` is empty after
+  it instead of naming the original upload's file. An inspected
+  subrequest shares its parent's variables: its edits refresh none of
+  them, so a value the parent has read is not replaced by the
+  subrequest's. A `set $http_<name>` or `set $cookie_<name>` anywhere in
+  the configuration keeps that variable the operator's own: it is not
+  refreshed

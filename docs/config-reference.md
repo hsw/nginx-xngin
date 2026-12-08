@@ -404,10 +404,12 @@ counted request. With a master process reloads behave as above.
    "control_dropped":0,
    "agents":[{"addr":"unix:/run/xngin/waf.sock","conns_ready":8,
      "conns_down":0,"streams":3,"queued_bytes":0,
-     "conns":[{"ready":true,"down":false,"ssl":false,"streams":1,
-       "max_streams":4096,"out_bytes":0,"rtt_ms":0,"missed_pongs":0},
-       {"ready":true,"down":false,"ssl":false,"streams":0,
-       "max_streams":4096,"out_bytes":0,"rtt_ms":0,"missed_pongs":0}]}]}],
+     "conns":[{"ready":true,"draining":false,"down":false,"ssl":false,
+       "streams":1,"max_streams":4096,"out_bytes":0,"rtt_ms":0,
+       "missed_pongs":0},
+       {"ready":true,"draining":false,"down":false,"ssl":false,
+       "streams":0,"max_streams":4096,"out_bytes":0,"rtt_ms":0,
+       "missed_pongs":0}]}]}],
  "cache":{"enabled":true,"hits":10,"misses":3,"entries":3}}
 ```
 
@@ -415,7 +417,10 @@ counted request. With a master process reloads behave as above.
 - Group counters and agent gauges: instance-wide, see the tables below.
 - `conns`: this worker's own conns to the agent, one entry each (every
   worker has its own); another worker answers with its own list. The
-  agent gauges are the sum over every worker's list.
+  agent gauges are the sum over every worker's list. `draining`: the
+  agent sent DISCON; the conn takes no new request and closes once the
+  ones in flight end and what is queued for the agent is written
+  (`ready` stays true, and it counts in `conns_ready`).
 - `cache`: the verdict cache (`xngin_cache_zone`).
 - Group names and addresses are JSON-escaped; `addr` is the `server`
   argument as written.

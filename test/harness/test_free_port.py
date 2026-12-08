@@ -2,7 +2,10 @@
 own slice of the range below the kernel's ephemeral ports, skipping
 ports busy on TCP or UDP. Without xdist, in a replacement worker, and
 where the kernel leaves the default range too small, it keeps the old
-bind(0) path.
+bind(0) path. On Linux every port it hands out stays held (a TCP/IPv4
+socket of the run stays bound to it) until the test ends, so another
+session running this harness never takes it; UDP is checked free once,
+not held.
 
 The slices are built from injected /proc contents and environments, so
 these tests never take ports from the slice of the xdist worker that
@@ -123,49 +126,169 @@ def test_real_probe_skips_a_port_busy_on_one_protocol(kind, addr):
 
 
 class _FakeSocket:
-    """records the probe's binds; a bind of a (kind, port) in `busy`
-    fails as the kernel's would"""
-    binds = []
+    """records what the probe and the hold do to their sockets; a bind
+    of a (kind, port) in `busy` fails as the kernel's would"""
+    ops = []
     busy = set()
 
     def __init__(self, family, kind):
         self.family, self.kind = family, kind
 
-    def setsockopt(self, *a):
-        raise AssertionError(f"setsockopt{a}: the probe takes no options")
+    def setsockopt(self, level, opt, value):
+        _FakeSocket.ops.append(("setsockopt", self.kind, opt))
 
     def bind(self, addr):
-        _FakeSocket.binds.append((self.family, self.kind, addr))
+        _FakeSocket.ops.append(("bind", self.kind, addr))
         if (self.kind, addr[1]) in _FakeSocket.busy:
             raise OSError(98, "Address already in use")
 
     def close(self):
-        pass
+        _FakeSocket.ops.append(("close", self.kind))
 
 
-@pytest.mark.parametrize("busy,free", [
+BUSY_CASES = [
     (set(), True),
     ({(socket.SOCK_STREAM, 20000)}, False),
     ({(socket.SOCK_DGRAM, 20000)}, False),
-])
-def test_probe_binds_the_wildcard_on_tcp_and_udp(monkeypatch, busy, free):
-    """the probe's bind results injected: a port is free only when the
-    wildcard address binds on TCP and on UDP, without SO_REUSEADDR"""
-    monkeypatch.setattr(_FakeSocket, "binds", [])
+]
+TCP_BIND = ("bind", socket.SOCK_STREAM, ("", 20000))
+UDP_BIND = ("bind", socket.SOCK_DGRAM, ("", 20000))
+
+
+def _fake(monkeypatch, busy):
+    monkeypatch.setattr(_FakeSocket, "ops", [])
     monkeypatch.setattr(_FakeSocket, "busy", busy)
     monkeypatch.setattr(stacklib.socket, "socket", _FakeSocket)
+    monkeypatch.setattr(stacklib, "_held", {})
+
+
+@pytest.mark.parametrize("busy,free", BUSY_CASES)
+def test_probe_binds_the_wildcard_on_tcp_and_udp(monkeypatch, busy, free):
+    """the probe's bind results injected: a port is free only when the
+    wildcard address binds on TCP and on UDP, without SO_REUSEADDR;
+    the probe keeps no socket"""
+    _fake(monkeypatch, busy)
     assert stacklib.port_is_free(20000) is free
-    want = [(socket.AF_INET, socket.SOCK_STREAM, ("", 20000)),
-            (socket.AF_INET, socket.SOCK_DGRAM, ("", 20000))]
-    assert _FakeSocket.binds == (want if free or
-                                 (socket.SOCK_DGRAM, 20000) in busy
-                                 else want[:1])
+    binds = [op for op in _FakeSocket.ops if op[0] == "bind"]
+    assert binds == ([TCP_BIND] if (socket.SOCK_STREAM, 20000) in busy
+                     else [TCP_BIND, UDP_BIND])
+    assert not [op for op in _FakeSocket.ops if op[0] == "setsockopt"]
+    assert len([op for op in _FakeSocket.ops if op[0] == "close"]) \
+        == len(binds)
+
+
+@pytest.mark.parametrize("busy,free", BUSY_CASES)
+def test_hold_binds_without_options_then_keeps_tcp(monkeypatch, busy,
+                                                   free):
+    """the hold takes a port in one bind without SO_REUSEADDR (so two
+    holds, or a hold and a probe, can never both get it), checks UDP,
+    and only then turns SO_REUSEADDR on for the TCP socket it keeps;
+    a busy port leaves nothing held"""
+    monkeypatch.setattr(stacklib, "HOLD_PORTS", True)
+    _fake(monkeypatch, busy)
+    assert stacklib.hold_port(20000) is free
+    ops = _FakeSocket.ops
+    if free:
+        assert ops == [TCP_BIND, UDP_BIND, ("close", socket.SOCK_DGRAM),
+                       ("setsockopt", socket.SOCK_STREAM,
+                        socket.SO_REUSEADDR)]
+        assert list(stacklib._held) == [20000]
+        stacklib.release_ports()
+        assert ops[-1] == ("close", socket.SOCK_STREAM)
+        assert stacklib._held == {}
+    else:
+        assert not [op for op in ops if op[0] == "setsockopt"]
+        assert stacklib._held == {}
     sl = stacklib.PortSlice(20000, 20001)
     if free:
         assert sl.take() == 20000
     else:
         with pytest.raises(RuntimeError):
             sl.take()
+
+
+needs_hold = pytest.mark.skipif(not stacklib.HOLD_PORTS,
+                                reason="ports are held on Linux only")
+
+
+def _hold_one():
+    """a port below every worker slice held by hold_port()"""
+    for port in range(stacklib.PORT_BASE - 1, stacklib.PORT_BASE - 200,
+                      -1):
+        if stacklib.hold_port(port):
+            return port
+    pytest.fail(f"no port to hold in {stacklib.PORT_BASE - 200}-"
+                f"{stacklib.PORT_BASE - 1}")
+
+
+@needs_hold
+def test_held_port_is_busy_for_every_other_taker():
+    """what another session does with a port this one holds: its probe
+    and its hold see it busy, its bind(0) never returns it"""
+    port = _hold_one()
+    assert not stacklib.port_is_free(port)
+    assert not stacklib.hold_port(port)
+    with pytest.raises(OSError):
+        socket.socket().bind(("127.0.0.1", port))
+
+
+@needs_hold
+@pytest.mark.parametrize("reuse", [False, True], ids=["plain", "reuseaddr"])
+def test_bind0_never_picks_a_held_port(reuse):
+    """the ports a serial run holds lie in the kernel's ephemeral range,
+    where the bind(0) picks of other sessions' servers land: those
+    (resp_tap_util.Backend, RawBackend) set SO_REUSEADDR as the hold
+    does, and still must never get a held port"""
+    for _ in range(300):
+        stacklib._bind0_port()
+    held = set(stacklib._held)
+    assert len(held) == 300
+    socks = []
+    try:
+        for _ in range(2000):
+            s = socket.socket()
+            socks.append(s)
+            if reuse:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.bind(("127.0.0.1", 0))
+            assert s.getsockname()[1] not in held
+            if len(socks) >= 200:
+                socks.pop(0).close()
+    finally:
+        for s in socks:
+            s.close()
+
+
+@needs_hold
+def test_held_port_refuses_connects_and_lets_its_server_listen():
+    """a port held for a test to leave closed refuses a connect; the
+    server the port was held for (SO_REUSEADDR, as nginx, the backend
+    and the stub set it) binds and listens on it while the hold stays,
+    and is reached there"""
+    port = _hold_one()
+    with pytest.raises(ConnectionRefusedError):
+        socket.create_connection(("127.0.0.1", port), 1).close()
+    for addr in ("", "127.0.0.1"):
+        srv = socket.socket()
+        try:
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind((addr, port))
+            srv.listen(8)
+            c = socket.create_connection(("127.0.0.1", port), 1)
+            a, _ = srv.accept()
+            a.close()
+            c.close()
+        finally:
+            srv.close()
+
+
+@needs_hold
+def test_release_ports_frees_the_held_ports():
+    port = _hold_one()
+    assert port in stacklib._held
+    stacklib.release_ports()
+    assert stacklib._held == {}
+    assert stacklib.port_is_free(port)
 
 
 def _bindable(port):
@@ -344,7 +467,7 @@ def test_under_xdist_free_port_uses_the_worker_slice(monkeypatch):
     monkeypatch.setattr(stacklib, "_read_proc", _reader(PROC))
     # a private slice for this test: the worker's own stays untouched
     monkeypatch.setattr(stacklib, "_worker_ports", None)
-    monkeypatch.setattr(stacklib, "port_is_free", _all_free)
+    monkeypatch.setattr(stacklib, "hold_port", _all_free)
     p = stacklib.free_port()
     assert stacklib._worker_ports is not None
     assert 15692 <= p < 21384

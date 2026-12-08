@@ -272,6 +272,128 @@ def test_hdr_set_host_invalid_falls_back(stack):
                    for k, v in HOST_INVALID.items()}
 
 
+# variables over the headers an agent edits, read once before the
+# verdict and again upstream after it; nginx caches a variable's first
+# read for the rest of the request
+EDIT_VARS = {"x-echo-host": "$host", "x-echo-http-host": "$http_host",
+             "x-echo-foo": "$http_x_foo", "x-echo-new": "$http_x_new",
+             "x-echo-a": "$cookie_a", "x-echo-cookie": "$http_cookie"}
+EDIT_CLIENT = {"Host": "client.test", "X-Foo": "client-foo",
+               "Cookie": "a=client"}
+EDIT_EARLY = "|".join(EDIT_VARS.values())
+
+
+def _edit_stack(stack, reader, verdict):
+    """reader: what reads the variables before the verdict — a
+    server-level rewrite `set`, or the NOTIFY's own xngin_var"""
+    rules = {"default": {"action": "allow"}, "rules": [
+        {"match": {"uri_contains": "/a/"},
+         "verdict": dict(action="allow", **verdict)}]}
+    echo = " ".join(f"proxy_set_header {h} {v};"
+                    for h, v in EDIT_VARS.items())
+    srv = f"server_name {HOST_FALLBACK};"
+    loc = echo
+    if reader == "set":
+        srv += f' set $early "{EDIT_EARLY}";'
+        loc += " proxy_set_header x-early $early;"
+    else:
+        loc += f' xngin_var early "{EDIT_EARLY}";'
+    return stack(agents_rules=[rules], srv_extra=srv, loc_extra=loc,
+                 sub="hdr-edit-vars").start()
+
+
+def _edit_echo(s, path):
+    st, _, body = s.request(path, headers=EDIT_CLIENT)
+    assert st == 200, (path, st)
+    bh = json.loads(body)["headers"]
+    return {h: bh.get(h) for h in ["x-early", *EDIT_VARS]}
+
+
+EDIT_SEEN = {"x-echo-host": "client.test", "x-echo-http-host": "client.test",
+             "x-echo-foo": "client-foo", "x-echo-new": None,
+             "x-echo-a": "client", "x-echo-cookie": "a=client"}
+
+
+def _edit_check(s, reader, want):
+    early = ("client.test|client.test|client-foo||client|a=client"
+             if reader == "set" else None)
+    assert _edit_echo(s, "/c/") == {"x-early": early, **EDIT_SEEN}, \
+        "setup: unedited request"
+    assert _edit_echo(s, "/a/") == {"x-early": early, **want}
+
+
+@pytest.mark.parametrize("reader", ["set", "xngin_var"])
+def test_hdr_set_refreshes_vars_read_early(stack, reader):
+    """A variable read before the verdict (rewrite `set`, xngin_var)
+    gives the agent-set header afterwards, not its cached client value:
+    $host, $http_host, $http_<name> of a sent and of a new header,
+    $cookie_<name>, $http_cookie."""
+    s = _edit_stack(stack, reader, {"hdr_set": {
+        "Host": "agent.test", "X-Foo": "agent-foo", "X-New": "agent-new",
+        "Cookie": "a=agent"}})
+    _edit_check(s, reader, {
+        "x-echo-host": "agent.test", "x-echo-http-host": "agent.test",
+        "x-echo-foo": "agent-foo", "x-echo-new": "agent-new",
+        "x-echo-a": "agent", "x-echo-cookie": "a=agent"})
+
+
+def test_hdr_set_keeps_set_http_var(stack):
+    """An operator's `set $http_x_foo` is no header read: an agent
+    hdr_set of X-Foo leaves its value alone."""
+    rules = {"default": {"action": "allow",
+                         "hdr_set": {"X-Foo": "agent-foo"}}, "rules": []}
+    s = stack(agents_rules=[rules], srv_extra="set $http_x_foo op;",
+              loc_extra="proxy_set_header x-echo-foo $http_x_foo;",
+              sub="hdr-edit-vars").start()
+    st, _, body = s.request("/", headers={"X-Foo": "client-foo"})
+    assert st == 200
+    bh = json.loads(body)["headers"]
+    assert (bh.get("x-foo"), bh.get("x-echo-foo")) == ("agent-foo", "op")
+
+
+def test_subrequest_hdr_set_keeps_parent_vars(stack, tmp_path):
+    """An inspected subrequest edits headers of its own but shares its
+    parent's variable cache: the parent's $http_host after the include
+    is still the client's, not the subrequest's agent-set Host."""
+    www = tmp_path / "www"
+    (www / "page").mkdir(parents=True)
+    # SSI reads a variable through the cache only once it is indexed:
+    # the subrequest's proxy_set_header indexes $http_host
+    (www / "page" / "p.html").write_text(
+        '<!--# echo var="http_host" -->|'
+        '<!--# include virtual="/sub/x" wait="yes" -->|'
+        '<!--# echo var="http_host" -->')
+    rules = {"default": {"action": "allow"}, "rules": [
+        {"match": {"uri_contains": "/sub/"},
+         "verdict": {"action": "allow", "hdr_set": {
+             "Host": "agent.test", "X-Foo": "agent-foo"}}}]}
+    loc = (f"location /page/ {{ ssi on; root {www}; }}\n"
+           f"location /sub/ {{ xngin_enable on; xngin_group waf; "
+           f"xngin_timeout 2s; proxy_set_header x-echo-host $http_host; "
+           f"proxy_pass http://backend; }}\n")
+    s = stack(agents_rules=[rules], loc_blocks=loc,
+              sub="hdr-edit-vars").start()
+    st, _, body = s.request("/page/p.html",
+                            headers={"Host": "client.test"})
+    assert st == 200
+    before, inc, after = body.decode().split("|")
+    # the edit took in the subrequest (proxy sends its own Host)
+    assert json.loads(inc)["headers"].get("x-foo") == "agent-foo"
+    assert (before, after) == ("client.test", "client.test")
+
+
+@pytest.mark.parametrize("reader", ["set", "xngin_var"])
+def test_hdr_unset_refreshes_vars_read_early(stack, reader):
+    """A variable read before the verdict is empty after an agent
+    hdr_unset of its header; $host falls back to server_name."""
+    s = _edit_stack(stack, reader,
+                    {"hdr_unset": ["host", "x-foo", "cookie"]})
+    _edit_check(s, reader, {
+        "x-echo-host": HOST_FALLBACK, "x-echo-http-host": None,
+        "x-echo-foo": None, "x-echo-new": None,
+        "x-echo-a": None, "x-echo-cookie": None})
+
+
 def test_vars_exposed(stack):
     s = stack(agents_rules=[ALLOW]).start()
     s.request("/")
@@ -1137,6 +1259,87 @@ def test_req_body_mutation(stack):
     assert echo["body"] == "REWRITTEN-BY-AGENT"
     # Content-Length must match the replacement, not the original
     assert int(echo["headers"]["content-length"]) == len("REWRITTEN-BY-AGENT")
+
+
+def test_req_body_refreshes_length_vars_read_early(stack):
+    """$content_length and $http_content_length read before the verdict
+    give the replacement body's length afterwards."""
+    rules = {"default": {"action": "allow",
+                         "req_body": "REWRITTEN-BY-AGENT"},
+             "rules": []}
+    s = stack(agents_rules=[rules],
+              srv_extra='set $early "$content_length|$http_content_length";',
+              loc_extra="xngin_body_inspect on; xngin_body_max 16k; "
+                        "proxy_set_header x-early $early; "
+                        "proxy_set_header x-echo-cl $content_length; "
+                        "proxy_set_header x-echo-http-cl "
+                        "$http_content_length;").start()
+    st, _, body = s.request("/post", method="POST", data=b"original body",
+                            headers={"content-type": "text/plain"})
+    assert st == 200
+    bh = json.loads(body)["headers"]
+    n = str(len("REWRITTEN-BY-AGENT"))
+    assert (bh.get("x-early"), bh.get("x-echo-cl"),
+            bh.get("x-echo-http-cl")) == ("13|13", n, n)
+
+
+def _req_body_stack(stack, body, srv_extra="", loc_extra=""):
+    rules = {"default": {"action": "allow", "req_body": body}, "rules": []}
+    return stack(agents_rules=[rules], srv_extra=srv_extra,
+                 loc_extra="xngin_body_inspect on; xngin_body_max 16k; "
+                           + loc_extra).start()
+
+
+def test_req_body_refreshes_body_var_read_early(stack):
+    """$request_body read before the body (not found then) gives the
+    replacement body afterwards."""
+    s = _req_body_stack(stack, "REWRITTEN-BY-AGENT",
+                        srv_extra='set $early "$request_body";',
+                        loc_extra="proxy_set_header x-echo-body "
+                                  "$request_body;")
+    st, _, body = s.request("/post", method="POST", data=b"original body",
+                            headers={"content-type": "text/plain"})
+    assert st == 200
+    echo = json.loads(body)
+    assert (echo["body"], echo["headers"].get("x-echo-body")) == (
+        "REWRITTEN-BY-AGENT", "REWRITTEN-BY-AGENT")
+
+
+def test_req_body_drops_original_body_file(stack):
+    """With client_body_in_file_only the original upload sits in a file;
+    a replacement body is in memory, so $request_body_file no longer
+    names the original's file."""
+    s = _req_body_stack(stack, "REWRITTEN-BY-AGENT",
+                        loc_extra="client_body_in_file_only clean; "
+                                  "proxy_set_header x-echo-file "
+                                  "$request_body_file;")
+    st, _, body = s.request("/post", method="POST", data=b"original body",
+                            headers={"content-type": "text/plain"})
+    assert st == 200
+    echo = json.loads(body)
+    assert (echo["body"], echo["headers"].get("x-echo-file")) == (
+        "REWRITTEN-BY-AGENT", None)
+
+
+def test_req_body_empty_chunked_refreshes_length_var(stack):
+    """An empty replacement of a chunked body leaves no Content-Length:
+    $content_length read before the verdict is empty afterwards."""
+    s = _req_body_stack(stack, "",
+                        srv_extra='set $early "$content_length";',
+                        loc_extra="proxy_set_header x-echo-cl "
+                                  "$content_length;")
+    c = http.client.HTTPConnection("127.0.0.1", s.listen_port, timeout=5)
+    try:
+        c.request("POST", "/post", body=b"original body",
+                  encode_chunked=True,
+                  headers={"content-type": "text/plain"})
+        r = c.getresponse()
+        st, body = r.status, r.read()
+    finally:
+        c.close()
+    assert st == 200
+    echo = json.loads(body)
+    assert (echo["body"], echo["headers"].get("x-echo-cl")) == ("", None)
 
 
 def test_res_hdr_mutation(stack):
@@ -2404,9 +2607,11 @@ def test_reresolve_of_connecting_conn_still_holds(dns_stub, stack):
               group_extra="resolve_interval 5s;",
               main_extra=f"resolver 127.0.0.1:{dns.port} valid=1s;",
               timeout="3s", loglevel="notice", agent_ready=False)
-    # listens but never accepts: the connect completes, HELLO never comes
+    # listens but never accepts: the connect completes, HELLO never comes.
+    # SO_REUSEADDR, as the stub sets it: the harness holds the port
     silent = socket.socket()
     try:
+        silent.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         silent.bind(("127.0.0.2", s.agents[0].port))
         silent.listen(8)
         s.start()
