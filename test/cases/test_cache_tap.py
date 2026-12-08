@@ -1740,7 +1740,7 @@ def test_hold_stop_with_cache_write_in_flight(cached, tmp_path, proto,
     completes (see _get_parked).  Not stored"""
     if not nginx_built_with("--with-threads"):
         pytest.skip("nginx built without threads")
-    body = _body_of(SIZES["1m"])
+    body = body_of(SIZES["1m"])
     gate = threading.Event()
     env, wg = _gate_env(tmp_path)
     be, s = cached("h1" if proto == "h1ka" else proto,
@@ -1764,7 +1764,7 @@ def test_hold_stop_with_cache_write_in_flight(cached, tmp_path, proto,
 
     assert _observed(s, "h1" if proto == "h1ka" else proto, verdict,
                      body) == "MISS"
-    _no_alerts(s)
+    no_alerts(s)
 
 
 # the module's answers in place of a held response whose in-file body
@@ -1803,7 +1803,7 @@ def _copy_rig(cached, tmp_path, proto, name, gated, warm=False):
     first (a HIT)"""
     if not nginx_built_with("--with-threads"):
         pytest.skip("nginx built without threads")
-    body = _body_of(SIZES["1m"])
+    body = body_of(SIZES["1m"])
     gate = threading.Event()
     env, rg = _gate_env(tmp_path, "read") if gated else (None, None)
     be, s = cached("h1" if proto == "h1ka" else proto,
@@ -1841,8 +1841,8 @@ def test_hold_stop_with_copy_read_in_flight(cached, tmp_path, proto, name):
     _wait_done(be, path, 2, must=False)
 
     assert _observed(s, "h1" if proto == "h1ka" else proto, name,
-                     _body_of(SIZES["1m"])) == "MISS"
-    _no_alerts(s)
+                     body_of(SIZES["1m"])) == "MISS"
+    no_alerts(s)
 
 
 @pytest.mark.parametrize("name", list(COPY_ANSWERS))
@@ -1866,7 +1866,7 @@ def test_hold_stop_after_copy_read_done(cached, tmp_path, proto, name):
         assert el < 5, el
     finally:
         gate.set()
-    _no_alerts(s)
+    no_alerts(s)
 
 
 @pytest.mark.parametrize("name", list(COPY_ANSWERS))
@@ -1891,7 +1891,7 @@ def test_hold_hit_answer_with_copy_read_in_flight(cached, tmp_path, proto,
         rg.release()
         gate.set()
     assert path not in [h[1] for h in be.hits]
-    _no_alerts(s)
+    no_alerts(s)
 
 
 @pytest.mark.parametrize("sendfile", ["on", "off"])
@@ -1909,7 +1909,7 @@ def test_hold_static_deny_with_copy_read(cached, tmp_path, proto, held,
         pytest.skip("nginx built without threads")
     (tmp_path / "www" / "st").mkdir()
     (tmp_path / "www" / "st" / "early.html").write_bytes(
-        _body_of(400 * 1024))
+        body_of(400 * 1024))
     env, rg = _gate_env(tmp_path, "read")
     if not held:
         rg.release()
@@ -1941,7 +1941,7 @@ def test_hold_static_deny_with_copy_read(cached, tmp_path, proto, held,
     finally:
         rg.release()
     assert rg.entered(), "no thread file read: aio threads not engaged"
-    _no_alerts(s)
+    no_alerts(s)
 
 
 # an early allow whose replacement takes seconds under limit_rate 2k
@@ -1958,7 +1958,7 @@ def test_hold_stop_rate_limited_answer_after_write(cached, tmp_path,
     not after send_timeout"""
     if not nginx_built_with("--with-threads"):
         pytest.skip("nginx built without threads")
-    body = _body_of(SIZES["1m"])
+    body = body_of(SIZES["1m"])
     gate = threading.Event()
     env, wg = _gate_env(tmp_path)
     rules = dict(RULES, res_rules=[
@@ -2016,7 +2016,7 @@ def test_hold_stop_rate_limited_answer_after_write(cached, tmp_path,
         wg.release()
         gate.set()
     assert "client timed out" not in s.error_log()
-    _no_alerts(s)
+    no_alerts(s)
 
 
 @pytest.mark.parametrize("phase", ["miss", "hit"])
@@ -2033,7 +2033,7 @@ def test_hold_rate_limited_answer_after_copy_read(cached, tmp_path, proto,
     without a reset"""
     if not nginx_built_with("--with-threads"):
         pytest.skip("nginx built without threads")
-    body = _body_of(SIZES["1m"])
+    body = body_of(SIZES["1m"])
     gate = threading.Event()
     env, rg = _gate_env(tmp_path, "read")
     rules = dict(RULES, res_rules=[
@@ -2106,7 +2106,7 @@ def test_hold_rate_limited_answer_after_copy_read(cached, tmp_path, proto,
     if phase == "hit":
         assert path not in [h[1] for h in be.hits]
     assert "client timed out" not in s.error_log()
-    _no_alerts(s)
+    no_alerts(s)
 
 
 # proxy_store, with a declared length over the cap under
@@ -2129,7 +2129,7 @@ def test_fail_close_abort_with_store_write_in_flight(cached, tmp_path,
     stored"""
     if not nginx_built_with("--with-threads"):
         pytest.skip("nginx built without threads")
-    body = _body_of(SIZES["1m"])
+    body = body_of(SIZES["1m"])
     gate = threading.Event()
     store = tmp_path / "store"
     store.mkdir()
@@ -2148,7 +2148,7 @@ def test_fail_close_abort_with_store_write_in_flight(cached, tmp_path,
         wg.release()
         gate.set()
     assert not list(store.rglob("f")), list(store.rglob("*"))
-    _no_alerts(s)
+    no_alerts(s)
 
 
 @pytest.mark.parametrize("fail", ["open", "close"])
