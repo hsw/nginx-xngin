@@ -33,6 +33,13 @@ def test_fp_vector(vec):
         assert tps == vec["expect"]
         assert gir == vec.get("gir", False)
 
+    elif vec["kind"] == "qpack":
+        assert fp_oracle.qpack_summary(
+            wire, truncated=vec.get("truncated", False)) == vec["expect"]
+        if "order" in vec:
+            assert fp_oracle.parse_qpack_field_section(wire)[8] \
+                == vec["order"]
+
     else:
         pytest.fail(f"unknown fp kind {vec['kind']}")
 

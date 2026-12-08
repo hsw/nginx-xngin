@@ -90,6 +90,7 @@ class Stats:
         self.hello = None
         self.last_response = None
         self.last_notify = None
+        self.last_notify_len = 0    # payload bytes of the last NOTIFY
         self.last_request = None    # the last http-request NOTIFY
         self.controls = 0
         self.engine_hello = None
@@ -495,6 +496,7 @@ class Conn:
 
         if fr.type == xnap.FT_NOTIFY:
             stats.notifies += 1
+            stats.last_notify_len = len(fr.payload)
             try:
                 msg, kvs = fr.notify_msg()
             except Exception:

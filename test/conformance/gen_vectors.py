@@ -23,10 +23,14 @@ V = []
 FP = []
 
 
-def fp(name, kind, wire, expect, gir=None):
+def fp(name, kind, wire, expect, gir=None, order=None, truncated=False):
     e = {"name": name, "kind": kind, "hex": wire.hex(), "expect": expect}
     if gir is not None:
         e["gir"] = gir
+    if order is not None:
+        e["order"] = order
+    if truncated:
+        e["truncated"] = True
     FP.append(e)
 
 
@@ -53,6 +57,34 @@ fp("h3-settings-grease-large-n", "h3-settings",
    h3_control_stream([(0x21 + 0x1F * 1000, 5), (0x21 + 0x1F * 1000 + 1, 5),
                       (0x21 - 1, 0)]),
    "GREASE;31034:5;32:0")  # N=1000 greases; id+1 and id 0x20 do not
+
+# QPACK field-section summaries for the h3 stream fingerprint.  These
+# fixtures intentionally include representation shapes aioquic never emits
+# (dynamic and post-base references); the parser is responsible only for
+# the wire-level representation mix, not dynamic-table resolution.
+qpack_simple = (b"\x00\x00" + bytes([0xD1, 0xD7, 0x50, 0x09])
+                + b"127.0.0.1" + bytes([0xC1]))
+fp("qpack-static-mix", "qpack", qpack_simple,
+   "0:0:0:3:1:0:0:0", order="m,s,a,p")
+
+qpack_mixed = (b"\x00\x00" + bytes([0xD1, 0x50, 0x01]) + b"h"
+               + bytes([0x21]) + b"x" + bytes([0x01]) + b"y"
+               + bytes([0x80, 0x10, 0x00, 0x01]) + b"z")
+fp("qpack-representation-mix", "qpack", qpack_mixed,
+   "0:0:1:2:1:1:1:1", order="m,a")
+
+# the prefix renders as sent: encoded Required Insert Count, then the
+# signed Base offset (S=0: +DeltaBase, S=1: -(DeltaBase + 1))
+fp("qpack-base-positive", "qpack", bytes([5, 2]),
+   "5:2:1:0:0:0:0:0", order="")
+fp("qpack-base-negative", "qpack", bytes([2, 0x85]),
+   "2:-6:1:0:0:0:0:0", order="")
+# a valid dynamic-table request: one insert, encoded RIC 2
+# (insert count 1 mod 2*MaxEntries + 1), Base = RIC, one dynamic
+# indexed line at relative index 0 — Base 1 once decoded, never 2
+fp("qpack-dynamic-ref", "qpack", bytes([2, 0x00, 0x80]),
+   "2:0:1:1:0:0:0:0", order="")
+fp("qpack-truncated", "qpack", qpack_simple, "u", truncated=True)
 
 # QUIC transport-parameter normalization: 31*N + 27 -> GREASE
 # (RFC 9000 §18.1); 0x3127 (google_initial_rtt) stays numeric in the

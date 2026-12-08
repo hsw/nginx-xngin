@@ -239,6 +239,17 @@ ngx_http_xngin_req_ja4h(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
 }
 
 
+static ngx_uint_t
+ngx_http_xngin_notify_has_h3fp(ngx_http_request_t *r)
+{
+    ngx_str_t  *fp;
+
+    fp = ngx_http_xngin_h3fp_get(r->connection);
+
+    return (fp && fp->len) ? 1 : 0;
+}
+
+
 ngx_int_t
 ngx_http_xngin_build_notify(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
     ngx_xnap_wbuf_t *wb, unsigned slim)
@@ -246,6 +257,7 @@ ngx_http_xngin_build_notify(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
     struct sockaddr        *sa;
     ngx_http_xngin_loc_conf_t *lcf;
     ngx_str_t                  scheme;
+    unsigned                   h3fp_dropped = 0;
 
     /* message name */
     ngx_str_t msg = ngx_string("http-request");
@@ -428,7 +440,11 @@ ngx_http_xngin_build_notify(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
 
         fp = ngx_http_xngin_h3fp_get(r->connection);
         if (fp && fp->len) {
-            ngx_xnap_wbuf_kv_str(wb, "h3-fp", fp->data, fp->len);
+            if (slim < XNGIN_NOTIFY_NO_H3FP) {
+                ngx_xnap_wbuf_kv_str(wb, "h3-fp", fp->data, fp->len);
+            } else {
+                h3fp_dropped = 1;
+            }
         }
 
         fp = ngx_http_xngin_ja4t_get(r->connection);
@@ -475,7 +491,7 @@ ngx_http_xngin_build_notify(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
             }
             e = ngx_cpymem(e, "h2-fp", 5);
         }
-        if (ngx_http_xngin_h3fp_skipped(r->connection)) {
+        if (h3fp_dropped || ngx_http_xngin_h3fp_skipped(r->connection)) {
             if (e != skb) {
                 *e++ = ',';
             }
@@ -1191,10 +1207,17 @@ ngx_http_xngin_dispatch(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
         ngx_http_xngin_pkt_discard(conn, pkt);
 
         if (slim) {
-            /* over the cap even without the optional fields: fail
-               the step locally — emitting it would get the conn
-               killed by the agent */
-            goto failed;
+            /* over the cap even without the optional fields: last
+               resort drops h3-fp (reported in fp-skipped) — it fits
+               the same bound; else fail the step locally, emitting
+               it would get the conn killed by the agent */
+            if (slim == XNGIN_NOTIFY_NO_H3FP
+                || !ngx_http_xngin_notify_has_h3fp(r))
+            {
+                goto failed;
+            }
+            slim = XNGIN_NOTIFY_NO_H3FP;
+            continue;
         }
 
         /* the full encode fit the pkt, so bound - opt holds the slim
@@ -1209,23 +1232,24 @@ ngx_http_xngin_dispatch(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
             goto failed;
         }
 
-        if (ngx_http_xngin_frame_fits(conn, ctx->stream_id, ctx->frame_id,
-                                      wb.pos - wb.start) != NGX_OK)
+        /* over the negotiated frame cap: drop the optional bulk
+           fields (ch-raw, ja4h-raw, quic-tp), then h3-fp (reported in
+           fp-skipped), re-encoding each time; if it still doesn't
+           fit, fail the step locally — emitting it would get the conn
+           killed by the agent */
+        while (ngx_http_xngin_frame_fits(conn, ctx->stream_id,
+                                         ctx->frame_id, wb.pos - wb.start)
+               != NGX_OK)
         {
-            if (slim) {
-                /* already slim: fail the step locally */
+            if (slim == XNGIN_NOTIFY_NO_H3FP
+                || (slim && !ngx_http_xngin_notify_has_h3fp(r)))
+            {
                 goto failed;
             }
+            slim++;
 
-            /* over the negotiated frame cap: drop the optional bulk
-               fields (ch-raw, ja4h-raw, quic-tp) and re-encode; if it
-               still doesn't fit, fail the step locally — emitting it
-               would get the conn killed by the agent */
             ngx_xnap_wbuf_init(&wb, r->pool, 2048);
-            if (ngx_http_xngin_build_notify(r, ctx, &wb, 1) != NGX_OK
-                || ngx_http_xngin_frame_fits(conn, ctx->stream_id,
-                        ctx->frame_id, wb.pos - wb.start) != NGX_OK)
-            {
+            if (ngx_http_xngin_build_notify(r, ctx, &wb, slim) != NGX_OK) {
                 goto failed;
             }
         }
