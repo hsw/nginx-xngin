@@ -38,6 +38,11 @@ static ngx_int_t ngx_http_xngin_early_hints_filter(ngx_http_request_t *r);
 static void    ngx_http_xngin_resp_terminate(ngx_http_xngin_ctx_t *ctx);
 static void    ngx_http_xngin_resp_timeout(ngx_event_t *ev);
 static void    ngx_http_xngin_resp_finalize_ev(ngx_event_t *ev);
+static void    ngx_http_xngin_resp_finalize(ngx_http_xngin_ctx_t *ctx,
+                   ngx_int_t rc);
+static void    ngx_http_xngin_resp_stop(ngx_http_xngin_ctx_t *ctx,
+                   ngx_int_t rc);
+static void    ngx_http_xngin_resp_aio_wait(ngx_http_request_t *r);
 static ngx_int_t ngx_http_xngin_resp_dispatch(ngx_http_xngin_ctx_t *rctx);
 ngx_int_t      ngx_http_xngin_resp_fail(ngx_http_xngin_ctx_t *rctx,
                    const char *err);
@@ -820,26 +825,20 @@ ngx_http_xngin_resp_release_filter(ngx_http_xngin_ctx_t *ctx,
    posted conn event can't be used — send_response overwrites
    r->write_event_handler AFTER the header filter returns.
 
-   upstream's cleanup finalizes with NGX_DONE, which drops upstream's
-   own count ref: take one first for the finalize below.  An upstream
-   that ended meanwhile has finalized the request itself (the body
-   filter keeps the 503's keep-alive if that end was premature) */
+   An upstream that ended meanwhile has finalized the request itself
+   (the body filter keeps the 503's keep-alive if that end was
+   premature) */
 static void
 ngx_http_xngin_resp_abort_ev(ngx_event_t *ev)
 {
     ngx_http_xngin_ctx_t  *rctx = ev->data;
     ngx_http_request_t    *r = rctx->parent->r;
-    ngx_connection_t      *c = r->connection;
 
     if (r->upstream == NULL || r->upstream->cleanup == NULL) {
         return;
     }
 
-    r->main->count++;
-    (*r->upstream->cleanup)(r);
-
-    ngx_http_finalize_request(r, NGX_OK);
-    ngx_http_run_posted_requests(c);
+    ngx_http_xngin_resp_stop(rctx->parent, NGX_OK);
 }
 
 
@@ -880,10 +879,11 @@ ngx_http_xngin_resp_finalize(ngx_http_xngin_ctx_t *ctx, ngx_int_t rc)
         /* the module answers in place of a held upstream response (a
            status-only deny): end the upstream first, as
            proxy_intercept_errors does, or the rest of its body is
-           passed on after the page.  Its finalize (NGX_DONE) drops
-           upstream's own ref and clears u->cleanup; the hold ref
-           backs this finalize, so no spare below */
-        (*r->upstream->cleanup)(r);
+           passed on after the page.  The hold ref backs the
+           finalize resp_stop runs (here again, the upstream gone) */
+        ctx->resp_counted = 1;
+        ngx_http_xngin_resp_stop(ctx, rc);
+        return;
     }
 
     if (r->upstream != NULL && r->upstream->cleanup != NULL
@@ -932,6 +932,77 @@ ngx_http_xngin_resp_finalize_ev(ngx_event_t *ev)
     ngx_http_xngin_ctx_t *rctx = ev->data;
 
     ngx_http_xngin_resp_finalize(rctx->parent, NGX_OK);
+}
+
+
+/* EVENT-CONTEXT: end a still-running upstream whose rest is void (the
+   module answers in its place), then finalize with rc as upstream's
+   own end would, so the answer still queued for a slow client drains.
+   The cleanup finalizes with NGX_DONE, which drops upstream's own count
+   ref and clears u->cleanup; the hold ref backs the finalize, or a
+   spare taken here when it is gone (counted as the hold's).
+
+   With aio_write the upstream's cache temp file write may still run in
+   a thread: its task lives in the request pool, and nothing else holds
+   the request for it — stock nginx never ends the upstream while it
+   writes (process_request returns on p->writing), and terminate waits
+   on a blocked request.  Finalizing now would free the pool under the
+   thread (keep-alive), or drop the count to 0 while blocked, after
+   which no one closes the request.  Keep the hold ref and finalize from
+   the write's completion handler, which calls r->write_event_handler:
+   upstream's own would re-enter the stopped event pipe */
+static void
+ngx_http_xngin_resp_stop(ngx_http_xngin_ctx_t *ctx, ngx_int_t rc)
+{
+    ngx_http_request_t  *r = ctx->r;
+
+    if (!ctx->resp_counted) {
+        r->main->count++;
+        ctx->resp_counted = 1;
+    }
+
+    (*r->upstream->cleanup)(r);
+
+    if (r->aio) {
+        ctx->resp_aio_rc = rc;
+        r->write_event_handler = ngx_http_xngin_resp_aio_wait;
+        return;
+    }
+
+    ngx_http_xngin_resp_finalize(ctx, rc);
+}
+
+
+/* r->write_event_handler while resp_stop waits for the stopped
+   upstream's aio write: the write's completion handler calls it, and
+   so may a client write event before then */
+static void
+ngx_http_xngin_resp_aio_wait(ngx_http_request_t *r)
+{
+    ngx_http_xngin_ctx_t  *ctx;
+
+    if (r->aio) {
+        return;
+    }
+
+    ctx = ngx_http_get_module_ctx(r, ngx_http_xngin_module);
+    if (ctx == NULL || !ctx->resp_counted) {
+        /* not expected: no hold ref to finalize with */
+        ngx_http_finalize_request(r, NGX_ERROR);
+        return;
+    }
+
+    /* a client write event or an expired limit_rate delay that came
+       while parked ended here, and an already-writable socket gives no
+       new edge: an answer still buffered would wait in the writer the
+       finalize installs until send_timeout.  Post a write pass first —
+       a close drops it, a keep-alive conn runs its empty handler, the
+       writer re-arms an event still delayed.  The wait is over: the
+       finalize sets the handler the pass runs */
+    r->write_event_handler = ngx_http_request_empty_handler;
+    ngx_post_event(r->connection->write, &ngx_posted_events);
+
+    ngx_http_xngin_resp_finalize(ctx, ctx->resp_aio_rc);
 }
 
 
@@ -1022,14 +1093,37 @@ ngx_http_xngin_resp_finish(ngx_http_xngin_ctx_t *ctx)
         return;
     }
 
+    if (!ctx->resp_body_done && (ctx->res_body_set || r->header_only)
+        && ctx->resp_sent_end && !r->connection->error
+        && ngx_http_xngin_resp_upstream_live(r))
+    {
+        /* a whole terminal answer (deny/503/redirect/replacement, or
+           headers that end the response: a 204/304 status, HEAD) went
+           out while the upstream is still delivering: the rest of its
+           body is void.  Stop the upstream, then finalize as for a
+           body seen to the end, so the answer still queued for a slow
+           or rate-limited client drains and the keep-alive survives —
+           as resp_abort_ev does for the filter-context fail policy.
+           The aborted fill is not stored (the cache update runs only at the
+           upstream's own end); nostore also has the cleanup delete a
+           proxy_cache_bypass fill's temp file, which a header-only
+           answer has not marked yet */
+        ngx_http_xngin_resp_nostore(r);
+        ngx_http_xngin_resp_stop(ctx, NGX_OK);
+        return;
+    }
+
     if (!ctx->resp_body_done) {
         if (ctx->res_body_set) {
-            /* terminal answer (deny/503/redirect/replacement) emitted
-               while upstream is still delivering: the original is
-               void, so terminate now — its cleanup sweep kills the
-               upstream conn and releases the keep-alive slot instead
-               of pinning it until upstream EOF (and terminate's own
-               handler force-resets count, reaping the request) */
+            /* terminal answer emitted while upstream is still
+               delivering, and it cannot drain: a client conn error, a
+               partial answer (fail open releases the held bytes short
+               of their end, and no LAST follows them), or an upstream
+               this location did not start.  The original is void, so
+               terminate now — its cleanup sweep kills the upstream conn
+               and releases the keep-alive slot instead of pinning it
+               until upstream EOF (and terminate's own handler
+               force-resets count, reaping the request) */
             ngx_http_xngin_resp_terminate(ctx);
             return;
         }
@@ -3543,6 +3637,7 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
     ngx_chain_t            *out;
     ngx_http_xngin_loc_conf_t *lcf;
     unsigned                 bstream = 0;
+    unsigned                 nomem = 0;
 
     if (rctx->tap) {
         /* async tap: the verdict is informational — it only stops the
@@ -3611,13 +3706,18 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
         }
 
         if (name.len == 6 && ngx_memcmp(name.data, "action", 6) == 0) {
-            (void) ngx_http_xngin_pool_copy(r->pool, &action,
-                                            v.s.data, v.s.len);
+            if (ngx_http_xngin_pool_copy(r->pool, &action,
+                                         v.s.data, v.s.len) != NGX_OK)
+            {
+                nomem = 1;
+            }
         }
         else if (name.len == 6 && ngx_memcmp(name.data, "status", 6) == 0) {
             status = (ngx_int_t) v.i;
         }
         else if (name.len == 4 && ngx_memcmp(name.data, "body", 4) == 0) {
+            /* a deny whose page (or its content-type) is lost still
+               denies, with the status page */
             (void) ngx_http_xngin_pool_copy(r->pool, &body,
                                             v.s.data, v.s.len);
         }
@@ -3643,8 +3743,11 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
         else if (name.len == 8
                  && ngx_memcmp(name.data, "res-body", 8) == 0)
         {
-            (void) ngx_http_xngin_pool_copy(r->pool, &res_body,
-                                            v.s.data, v.s.len);
+            if (ngx_http_xngin_pool_copy(r->pool, &res_body,
+                                         v.s.data, v.s.len) != NGX_OK)
+            {
+                nomem = 1;
+            }
         }
         else if (name.len == 4 && ngx_memcmp(name.data, "vars", 4) == 0
                  && v.type == XNAP_VT_KVL)
@@ -3655,8 +3758,11 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
         else if (name.len == 8
                  && ngx_memcmp(name.data, "location", 8) == 0)
         {
-            (void) ngx_http_xngin_pool_copy(r->pool, &location,
-                                            v.s.data, v.s.len);
+            if (ngx_http_xngin_pool_copy(r->pool, &location,
+                                         v.s.data, v.s.len) != NGX_OK)
+            {
+                nomem = 1;
+            }
         }
         else if (name.len == 6 && ngx_memcmp(name.data, "reason", 6) == 0) {
             /* surfaces as $xngin_reason: same CR/LF/NUL check as vars */
@@ -3676,6 +3782,15 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
             /* TRUE or any nonzero uint opts in; FALSE/0 opts out */
             bstream = (v.type == XNAP_VT_TRUE || v.u != 0);
         }
+    }
+
+    if (nomem) {
+        /* the verdict can't be applied as sent: a lost res-body would
+           pass the upstream body as a plain allow.  Fail policy, as for
+           the other per-request alloc failures below, before the
+           verdict touches the response */
+        ngx_http_xngin_resp_fail_finish(rctx, "error");
+        return NGX_OK;
     }
 
     /* the response outcome IS the request's xngin action — a resp deny
@@ -3837,15 +3952,20 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
         ctx->res_body = res_body;
         ctx->res_body_set = 1;
         out = ngx_http_xngin_mem_chain(r, &res_body);
-    } else {
-        out = ctx->resp_held;
-    }
 
-    if (out == NULL) {
-        /* same: alloc failure in a per-request verdict must not kill
-           the shared agent conn nor hang the held request */
-        ngx_http_xngin_resp_fail_finish(rctx, "error");
-        return NGX_OK;
+        if (out == NULL) {
+            /* same: alloc failure in a per-request verdict must not
+               kill the shared agent conn nor hang the held request */
+            ngx_http_xngin_resp_fail_finish(rctx, "error");
+            return NGX_OK;
+        }
+
+    } else {
+        /* the held body; none yet when an early verdict lands before
+           the first body byte: the headers go out alone (a 204 or 304
+           status ends the response there) and the body passes as it
+           arrives */
+        out = ctx->resp_held;
     }
 
     rc = ngx_http_xngin_resp_release(ctx, out);

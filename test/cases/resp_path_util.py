@@ -296,6 +296,9 @@ def chunk(b):
 # Agent for streamed replacements: answers every http-response stream
 # with allow + body-stream, then sends the replacement in N BODY frames
 # GAP ms apart. MODE=last decides at BODY LAST, MODE=early at NOTIFY.
+# DIE: the process exits where the LAST frame was due.
+# SYNC: a PING follows the verdict, and the PONG (nginx answers frames
+# of one conn in order) creates this file: nginx has taken the verdict.
 # Request streams go to the stock stub logic (rules file).
 REPL_AGENT = r'''
 import asyncio, os, sys
@@ -314,9 +317,13 @@ async def run(self, reader, writer):
 async def repl(self, sid):
     self.w.write(xnap.enc_frame(xnap.FT_VERDICT, xnap.FL_FIN, sid, 0,
                  sa.build_verdict(VERDICT)))
+    if SYNC:
+        self.w.write(xnap.enc_frame(xnap.FT_PING, 0, 0, 0, b"sync"))
     await self.w.drain()
     for i in range(N):
         await asyncio.sleep(GAP)
+        if DIE and i == N - 1:
+            os._exit(0)
         fl = xnap.FL_BODY_LAST if i == N - 1 else 0
         self.w.write(xnap.enc_frame(xnap.FT_BODY, fl, sid, i + 1,
                                     f"REDACTED-PART-{i}\n".encode()))
@@ -331,6 +338,9 @@ _handle = sa.Conn.handle
 
 
 async def handle(self, fr):
+    if SYNC and fr.type == xnap.FT_PONG and fr.payload == b"sync":
+        open(SYNC, "w").close()
+        return None
     if MODE == "early" and fr.type == xnap.FT_NOTIFY:
         msg, kvs = fr.notify_msg()
         if msg == "http-response":
@@ -351,19 +361,24 @@ asyncio.run(sa.main())
 '''
 
 
-def repl_agent_cmd(tmp_path, mode, n, gap_ms, res_hdr_set=None):
+def repl_agent_cmd(tmp_path, mode, n, gap_ms, res_hdr_set=None, die=False,
+                   sync=None, verdict=None):
     """go_agent= argv for Stack: the streamed-replacement agent.
-    res_hdr_set: response headers its verdict sets for the replacement"""
+    res_hdr_set: response headers its verdict sets for the replacement;
+    die: the agent exits instead of sending the replacement's last frame;
+    sync: a path the agent creates once nginx has taken its verdict;
+    verdict: sent instead of allow + body-stream (n 0: no BODY frames)"""
     import os
     import sys
     harness = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                            "..", "harness")
     script = os.path.join(str(tmp_path), "repl_agent.py")
     with open(script, "w") as f:
-        verdict = {"action": "allow", "body_stream": 1}
+        verdict = dict(verdict or {"action": "allow", "body_stream": 1})
         if res_hdr_set:
             verdict["res_hdr_set"] = res_hdr_set
         f.write(f"HARNESS = {harness!r}\nVERDICT = {verdict!r}\n"
+                f"DIE = {bool(die)!r}\nSYNC = {sync and str(sync)!r}\n"
                 + REPL_AGENT)
     return [sys.executable, script, mode, str(n), str(gap_ms),
             "--listen", "{listen}"]

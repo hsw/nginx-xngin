@@ -716,7 +716,7 @@ class Stack:
                  loc_group="xngin_group waf;", server_blocks=None,
                  module_so=None, backend_delay=0, agent_ready=True,
                  keepalive=1, worker_connections=512, workers=1,
-                 agent_san=None):
+                 agent_san=None, nginx_env=None):
         """workers: worker_processes (default 1). With N > 1 the main
         listen is reuseport (new client connections spread over the
         workers), the stack waits at start() until every worker has a
@@ -728,6 +728,10 @@ class Stack:
         "the" conn list, reload notes on the old worker) must keep
         workers=1. Linux only for N > 1 (reuseport)."""
         self.module_so = MODULE_SO if module_so is None else module_so
+        # nginx_env: extra environment for the nginx master (an
+        # LD_PRELOAD shim, sanitizer options); workers are forked from
+        # it, so what it loads at start stays loaded in them
+        self.nginx_env = nginx_env
         if sub:
             root = os.path.join(root, sub)
         self.root = root
@@ -924,9 +928,13 @@ class Stack:
 
     def _start_nginx(self):
         for _ in range(3):
+            env = None
+            if self.nginx_env:
+                env = dict(os.environ, **self.nginx_env)
             self._launcher = subprocess.Popen(
                 [NGINX_BIN, "-c", self.conf, "-p", self.root],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                env=env)
             self.procs.append(self._launcher)
             try:
                 self.wait_nginx()

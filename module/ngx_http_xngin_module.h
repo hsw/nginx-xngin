@@ -734,6 +734,9 @@ struct ngx_http_xngin_ctx_s {
     ngx_chain_t              *resp_held;
     ngx_chain_t             **resp_held_tail;
     size_t                    resp_held_len;
+    ngx_int_t                 resp_aio_rc;   /* the finalize parked until
+                                                the stopped upstream's
+                                                aio write completes */
 };
 
 typedef struct {

@@ -625,6 +625,40 @@
   allocated left a half-filled entry in the response headers, which
   crashed the worker when they were walked or written; it is now
   dropped whole
+- `xngin_response on`: an answer the module gives in place of a
+  response the upstream was still sending (an early deny page,
+  redirect or `res-body` verdict, a streamed replacement that ended
+  first, the `xngin_fail close` 503 when the agent stalls past
+  `xngin_timeout`, dies or sends a replacement over
+  `xngin_res_body_max`, or a malformed verdict) was cut off for a
+  client that had not taken it in at once (`limit_rate`, a slow
+  reader), and the keep-alive connection was closed. The headers of an
+  early allow with a 204 or 304 status stalled half-written, also past
+  the upstream's end, or were cut off when the upstream closed short of
+  its length. The upstream is now stopped, the answer written in full,
+  and the keep-alive connection serves the next request. A `xngin_fail
+  open` release of the held bytes short of their end is still
+  terminated: the incomplete response ends where the write stopped (a
+  slow client loses what was still queued) and the connection closes.
+  With `proxy_cache`, such an early 204 or 304 allow no longer stores
+  the upstream's body, which it now stops
+- `xngin_response on` with `aio threads` and `aio_write on`: when the
+  module stopped the upstream for its own answer while the cache temp
+  file write was still running in a thread, it ended the request under
+  that write: the request's memory was freed while the thread still
+  used it (keep-alive), or the connection was never closed. The request
+  now ends once the write completes
+- `xngin_response on`: a response verdict whose `res-body` could not
+  be copied for lack of memory passed the upstream body as a plain
+  allow, also under `xngin_fail close`. The fail policy now answers,
+  with `$xngin_error` = `error` (also for a lost `action` or
+  `location`, which reported `proto`)
+- `xngin_response on`: an early allow verdict without `res-body` that
+  came before the first body byte reached the hold (`aio_write on`
+  delays it by the cache temp file write) was taken for a failed
+  allocation: a 503 under `xngin_fail close`, `$xngin_error` = `error`
+  under `fail open`. The headers now go out, the body follows as it
+  arrives, and a 204 or 304 status ends the response at the headers
 - h2 fingerprint: the capture buffer (up to 8 KiB) and the header
   block buffer were freed only on the window-exceeded path; after a
   fingerprint completed they stayed allocated for the life of the

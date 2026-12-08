@@ -233,6 +233,13 @@ NEXT = ("location = /next { access_log logs/next.log combined; "
         "return 200 \"SECOND\\n\"; }\n")
 
 
+def _wait_path(path, timeout=5):
+    """until *path* exists, at most *timeout* s"""
+    end = time.monotonic() + timeout
+    while not os.path.exists(path) and time.monotonic() < end:
+        time.sleep(0.01)
+
+
 def test_early_deny_releases_keepalive_conn(stack, raw_backend):
     """Item 14 / RP-26: an early response deny on a slow 400 kB upstream
     (4 s) answers 403 at once but pins the connection until upstream EOF.
@@ -530,17 +537,28 @@ def test_replacement_after_upstream_end_drains(stack, raw_backend,
     n = 8 if held == "over_cap" else 4
     pieces = [chunk(b"ORIGINAL-UPSTREAM-BODY " + b"x" * 9977)
               for _ in range(n)] + [b"0\r\n\r\n"]
-    # the body starts once the verdict is in (over the cap first, the
-    # original would pass) and ends well before the agent's next move
-    be = raw_backend({"/rw": slow_handler(head, pieces, 0.01,
-                                          first_delay=0.3)})
+    # the body starts once nginx has taken the verdict (over the cap
+    # first, the original would pass) and ends well before the agent's
+    # next move
+    sync = tmp_path / "verdict-taken"
+
+    def h(c, _req):
+        c.sendall(head)
+        _wait_path(sync)
+        for p in pieces:
+            time.sleep(0.01)
+            c.sendall(p)
+
+    be = raw_backend({"/rw": h})
     # padded past the client's first limit_rate allowance (64 B, or
     # 128 B across a second boundary)
     pad = {"X-Pad": "p" * 100}
     if agent == "stall":
-        cmd, tmo = repl_agent_cmd(tmp_path, "early", 3, 1500, pad), "1s"
+        cmd, tmo = repl_agent_cmd(tmp_path, "early", 3, 1500, pad,
+                                  sync=sync), "1s"
     else:
-        cmd, tmo = repl_agent_cmd(tmp_path, "early", 2, 500, pad), "2s"
+        cmd, tmo = repl_agent_cmd(tmp_path, "early", 2, 500, pad,
+                                  sync=sync), "2s"
     # fail open: no limit_rate, so a reused connection shows /next
     # behind the unterminated body instead of a slow drain
     limit = "limit_rate 64; " if fail == "close" else ""
@@ -582,6 +600,317 @@ def test_replacement_after_upstream_end_drains(stack, raw_backend,
             s.access_log()
     assert resps[1][2] == b"SECOND\n" and tail == b"", buf[-300:]
     assert eof and t < 10, (t, buf[-120:])
+
+
+# ---- a terminal answer released while the upstream is still sending ----
+
+LIVE_HEAD = (b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+             b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+# the upstream holds its last piece (and its end) back this long, unless
+# nginx closes the connection first: an answer that drains before then
+# drained while the upstream was live
+LIVE_WAIT = 10
+
+
+def _live_upstream(pieces, first_delay=0.0, wait=LIVE_WAIT, ready=None):
+    """chunked upstream: LIVE_HEAD, then *pieces* 10 ms apart, then the
+    rest held back for *wait* s.  ready: a path the pieces wait for (at
+    most 5 s) instead of first_delay.  .stopped is set when nginx closed
+    the connection before the rest went out"""
+    stopped = threading.Event()
+
+    def h(c, _req):
+        try:
+            c.sendall(LIVE_HEAD)
+            if ready is not None:
+                _wait_path(ready)
+            elif first_delay:
+                time.sleep(first_delay)
+            for p in pieces:
+                time.sleep(0.01)
+                c.sendall(p)
+            c.settimeout(wait)
+            if c.recv(1) == b"":
+                stopped.set()
+                return
+        except socket.timeout:
+            pass
+        except OSError:
+            # a send or the wait failed: nginx closed (or reset) it
+            stopped.set()
+            return
+        c.sendall(chunk(b"y" * 100) + b"0\r\n\r\n")
+
+    h.stopped = stopped
+    return h
+
+
+def _dechunk_prefix(b):
+    """the data of a chunked body that may stop anywhere"""
+    out = b""
+    while True:
+        ln, sep, rest = b.partition(b"\r\n")
+        if not sep:
+            return out
+        n = int(ln.split(b";")[0], 16)
+        out += rest[:n]
+        if n == 0 or len(rest) < n + 2:
+            return out
+        b = rest[n + 2:]
+
+
+def _orig_pieces(n):
+    return [chunk(b"ORIGINAL-UPSTREAM-BODY " + b"x" * 9977)
+            for _ in range(n)]
+
+
+def _assert_drained(buf, eof, t, h, statuses):
+    """the module's answer arrived complete, the upstream's held-back
+    rest never followed it, and the keep-alive connection served the
+    pipelined /next well before the upstream would have ended"""
+    assert b"ORIGINAL-UPSTREAM-BODY" not in buf and b"yyyy" not in buf, \
+        buf[:300]
+    resps, tail = split_responses(buf)
+    assert [r[0] for r in resps] == statuses, (t, buf[:300])
+    assert resps[-1][2] == b"SECOND\n" and tail == b"", (t, buf[-300:])
+    assert eof and t < LIVE_WAIT - 2, (t, buf[-120:])
+    # the upstream's handler sees the close on its own thread
+    assert h.stopped.wait(2)
+    return resps
+
+
+@pytest.mark.parametrize("agent,held", [
+    ("replacement", "over_cap"),
+    ("replacement", "under_cap"),
+    ("stall", "over_cap"),
+    ("stall", "under_cap"),
+    ("too_big", "over_cap"),
+    ("die", "over_cap"),
+    ("die", "under_cap"),
+])
+def test_replacement_while_upstream_sends_drains(stack, raw_backend,
+                                                 tmp_path, agent, held):
+    """an early streamed-replacement verdict, and the replacement (or
+    the fail-close 503 once the agent stalls past xngin_timeout, sends a
+    replacement over xngin_res_body_max, or dies mid-replacement) is
+    complete while the upstream is still sending.  The module stops the
+    upstream and its answer reaches a rate-limited client in full; the
+    keep-alive connection serves the pipelined /next.  Over the cap the
+    hold has dropped the upstream's bytes and stopped collecting them;
+    under it the hold is still collecting"""
+    n = 7 if held == "over_cap" else 3
+    # the body starts once nginx has taken the verdict (over the cap
+    # first, the original would pass)
+    sync = tmp_path / "verdict-taken"
+    h = _live_upstream(_orig_pieces(n), ready=sync)
+    be = raw_backend({"/rw": h})
+    # padded past the client's first limit_rate allowance
+    pad = {"X-Pad": "p" * 100}
+    if agent == "stall":
+        cmd, tmo = repl_agent_cmd(tmp_path, "early", 3, 1500, pad,
+                                  sync=sync), "1s"
+    elif agent == "die":
+        cmd, tmo = repl_agent_cmd(tmp_path, "early", 3, 500, pad,
+                                  die=True, sync=sync), "5s"
+    else:
+        cmd, tmo = repl_agent_cmd(tmp_path, "early", 2, 500, pad,
+                                  sync=sync), "2s"
+    blocks = xloc("/rw", f"limit_rate 64; sendfile off; "
+                         f"proxy_pass http://{be.addr};",
+                  extra="xngin_fail close;", timeout=tmo) + NEXT
+    if agent == "too_big":
+        # the second 16 B replacement frame goes over the cap
+        blocks = blocks.replace("xngin_res_body_max 64k;",
+                                "xngin_res_body_max 24;")
+    s = stack(agents_rules=[rules()], loc_blocks=blocks,
+              go_agent=cmd).start()
+    buf, eof, t = raw_exchange(s.listen_port,
+                               _get("/rw", close=False) + _get("/next"),
+                               timeout=LIVE_WAIT + 5)
+    if agent == "replacement":
+        resps = _assert_drained(buf, eof, t, h, [200, 200])
+        assert resps[0][1].get("content-length") == ["32"], resps[0][1]
+        assert resps[0][2] == b"REDACTED-PART-0\nREDACTED-PART-1\n"
+        assert [ln for ln in s.access_log().splitlines()
+                if ln.startswith("200 act=allow ") and "err=-" in ln], \
+            s.access_log()
+        return
+    resps = _assert_drained(buf, eof, t, h, [503, 200])
+    _assert_503_framed(resps[0])
+    err = {"stall": "timeout", "too_big": "repl", "die": "down"}[agent]
+    assert len(_logged_503(s, err, next_served=True)) == 1, \
+        s.access_log()
+
+
+@pytest.mark.parametrize("agent,held", [
+    ("stall", "over_cap"),
+    ("stall", "under_cap"),
+    ("too_big", "over_cap"),
+])
+def test_partial_fail_open_release_while_upstream_sends_closes(
+        stack, raw_backend, tmp_path, agent, held):
+    """the same streamed replacement under fail open: the agent stalls
+    (or goes over the cap) while the upstream is still sending, and
+    fail open releases the held upstream bytes, short of their end.
+    No end follows them, so the response is terminated: the client
+    gets the held bytes and then the close — never /next behind an
+    unterminated body, nor a wait for the upstream"""
+    n = 7 if held == "over_cap" else 3
+    sync = tmp_path / "verdict-taken"
+    h = _live_upstream(_orig_pieces(n), ready=sync)
+    be = raw_backend({"/rw": h})
+    if agent == "stall":
+        cmd, tmo = repl_agent_cmd(tmp_path, "early", 3, 1500,
+                                  sync=sync), "1s"
+    else:
+        cmd, tmo = repl_agent_cmd(tmp_path, "early", 2, 500,
+                                  sync=sync), "2s"
+    blocks = xloc("/rw", f"sendfile off; proxy_pass http://{be.addr};",
+                  extra="xngin_fail open;", timeout=tmo) + NEXT
+    if agent == "too_big":
+        blocks = blocks.replace("xngin_res_body_max 64k;",
+                                "xngin_res_body_max 24;")
+    s = stack(agents_rules=[rules()], loc_blocks=blocks,
+              go_agent=cmd).start()
+    buf, eof, t = raw_exchange(s.listen_port,
+                               _get("/rw", close=False) + _get("/next"),
+                               timeout=LIVE_WAIT + 5)
+    assert buf.startswith(b"HTTP/1.1 200 "), (t, buf[:300])
+    assert b"SECOND" not in buf and b"yyyy" not in buf, (t, buf[-300:])
+    assert not buf.endswith(b"0\r\n\r\n"), (t, buf[-300:])
+    # what the hold had taken in when the fail policy ran (the pipe
+    # passes on whole buffers only): a prefix of the upstream's body
+    got = _dechunk_prefix(buf.partition(b"\r\n\r\n")[2])
+    orig = b"".join(p[p.index(b"\r\n") + 2:-2] for p in _orig_pieces(n))
+    assert len(got) >= 1000 and orig.startswith(got), (len(got), got[:80])
+    assert eof and t < LIVE_WAIT - 2, (t, buf[-120:])
+    err = {"stall": "timeout", "too_big": "repl"}[agent]
+    assert [ln for ln in s.access_log().splitlines()
+            if ln.startswith("200 ") and f"err={err}" in ln], \
+        s.access_log()
+
+
+EARLY_PAD = {"X-Pad": "p" * 100}
+
+
+@pytest.mark.parametrize("verdict", [
+    "deny", "redirect", "res_body", "malformed", "deny_mirror"])
+def test_early_terminal_verdict_while_upstream_sends_drains(
+        stack, raw_backend, tmp_path, verdict):
+    """an early response verdict whose answer replaces the upstream's
+    (a deny page, a redirect, allow with a res-body, or the fail-close
+    503 of a malformed verdict) lands while the upstream is still
+    sending: the module stops the upstream, its answer reaches a
+    rate-limited client in full and the pipelined /next is served.
+    deny_mirror: the location also mirrors the request, a subrequest
+    the stop must leave alone: it completes with its own response"""
+    v = {"deny": {"action": "deny", "status": 403, "body": "DENIED\n"},
+         "redirect": {"action": "redirect", "status": 302,
+                      "location": "https://example.test/moved"},
+         "res_body": {"action": "allow", "res_body": "REPLACED\n"},
+         "malformed": {"action": "bogus"},
+         }.get(verdict, {"action": "deny", "status": 403,
+                         "body": "DENIED\n"})
+    v = dict(v, res_hdr_set=EARLY_PAD)
+    h = _live_upstream(_orig_pieces(3))
+    routes = {"/ev": h}
+    mirror = ""
+    extra_loc = ""
+    main = ""
+    mlog = tmp_path / "mirror.log"
+    if verdict == "deny_mirror":
+        # still in flight when the verdict lands
+        routes["/mirror"] = slow_handler(b"", [http_resp(body=b"m\n")],
+                                         0, first_delay=2.0)
+        mirror = "mirror /mirror; "
+        # the subrequest logs itself once it is done
+        main = "log_format mirror '$uri $status $upstream_status';"
+        extra_loc = ("location = /mirror { internal; log_subrequest on; "
+                     f"access_log {mlog} mirror; "
+                     "proxy_pass http://{be}; }\n")
+    be = raw_backend(routes)
+    blocks = xloc("/ev", f"limit_rate 64; sendfile off; {mirror}"
+                         f"proxy_pass http://{be.addr};",
+                  extra="xngin_fail close;") + NEXT
+    blocks += extra_loc.replace("{be}", be.addr)
+    r = rules(res_rules=[{"match": {}, "behavior": {"early": True},
+                          "verdict": v}])
+    s = stack(agents_rules=[r], loc_blocks=blocks,
+              main_extra=main).start()
+    buf, eof, t = raw_exchange(s.listen_port,
+                               _get("/ev", close=False) + _get("/next"),
+                               timeout=LIVE_WAIT + 5)
+    status = {"redirect": 302, "res_body": 200, "malformed": 503
+              }.get(verdict, 403)
+    resps = _assert_drained(buf, eof, t, h, [status, 200])
+    hdrs, body = resps[0][1], resps[0][2]
+    assert "transfer-encoding" not in hdrs, hdrs
+    assert hdrs.get("x-pad") == ["p" * 100], hdrs
+    if verdict == "malformed":
+        _assert_503_framed(resps[0])
+        assert len(_logged_503(s, "proto", next_served=True)) == 1, \
+            s.access_log()
+        return
+    want = {"redirect": b"", "res_body": b"REPLACED\n"}.get(verdict,
+                                                           b"DENIED\n")
+    assert hdrs.get("content-length") == [str(len(want))], hdrs
+    assert body == want, body
+    if verdict == "redirect":
+        assert hdrs.get("location") == ["https://example.test/moved"]
+    assert [ln for ln in s.access_log().splitlines()
+            if ln.startswith(f"{status} ")], s.access_log()
+    if verdict == "deny_mirror":
+        assert [x for x in be.hits if x[1] == "/mirror"], be.hits
+        # the request's keep-alive waits for the mirror, so its line is
+        # in before the client's EOF; the poll only covers the write
+        end = time.monotonic() + 2
+        while not (mlog.exists() and mlog.read_text()) \
+                and time.monotonic() < end:
+            time.sleep(0.05)
+        assert mlog.read_text().splitlines() == ["/mirror 200 200"], \
+            mlog.read_text()
+
+
+@pytest.mark.parametrize("status", [None, 204, 304])
+def test_early_allow_before_first_body_byte(stack, raw_backend, tmp_path,
+                                            status):
+    """an early allow verdict (no res-body) that lands while no body
+    byte is held yet: the upstream sends its body only once nginx has
+    taken the verdict.  A plain allow passes the headers and then the
+    body as it arrives; a 204 or 304 status ends the response at the
+    headers.  The pipelined /next is served either way, and nothing is
+    taken for a failure"""
+    body = b"ORIGINAL-UPSTREAM-BODY " + b"x" * 977
+    head = (b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+            b"Content-Length: %d\r\nConnection: close\r\n\r\n"
+            % len(body))
+    sync = tmp_path / "verdict-taken"
+
+    def h(c, _req):
+        c.sendall(head)
+        _wait_path(sync)
+        c.sendall(body)
+
+    be = raw_backend({"/ea": h})
+    v = {"action": "allow"}
+    if status:
+        v["status"] = status
+    s = stack(agents_rules=[rules()],
+              loc_blocks=xloc("= /ea", f"proxy_pass http://{be.addr};")
+              + NEXT,
+              go_agent=repl_agent_cmd(tmp_path, "early", 0, 0, sync=sync,
+                                      verdict=v)).start()
+    buf, eof, t = raw_exchange(s.listen_port,
+                               _get("/ea", close=False) + _get("/next"),
+                               timeout=6)
+    resps, tail = split_responses(buf, head_only_first=bool(status))
+    assert [x[0] for x in resps] == [status or 200, 200], (t, buf[:300])
+    assert resps[0][2] == (b"" if status else body), buf[:300]
+    assert resps[1][2] == b"SECOND\n" and tail == b"", buf[-300:]
+    assert eof and t < 4, t
+    assert [ln for ln in s.access_log().splitlines()
+            if ln.startswith(f"{status or 200} act=allow ")
+            and " err=- " in ln], s.access_log()
 
 
 # ---- unbounded-content-type bypass + mid-body over-cap pass ----
