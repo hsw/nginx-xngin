@@ -531,6 +531,7 @@ class Conn:
                     "h2-fp": kd.get("h2-fp"),
                     "h3-fp": kd.get("h3-fp"),
                     "quic-tps": kd.get("quic-tps"),
+                    "quic-gir": kd.get("quic-gir"),
                     "quic-tp": quic_tp.hex(),
                 }
             stats.last_notify = kvs_json(kvs)

@@ -85,12 +85,13 @@ def _exchange(s, chunks, ssl=False, gap=0.0):
         sock.close()
 
 
-def _check(s, out, path, priorities=(), order=ORDER, args=""):
+def _check(s, out, path, priorities=(), order=ORDER, args="",
+           settings=SETTINGS):
     """served, and the fingerprint in the access log and the NOTIFY is
     the oracle's; `args`: the request's query string, which the NOTIFY
     uri carries and $uri does not"""
     assert _served(out), out[:200]
-    want = h2.akamai_fp(SETTINGS, WINDOW, list(priorities), order)
+    want = h2.akamai_fp(settings, WINDOW, list(priorities), order)
     log = s.wait_log(lambda t: stacklib.uri_lines(t, path), name="h2fp.log")
     assert stacklib.uri_lines(log, path) == [f"{path} 200 {want}"], log
     n = stacklib.poll(lambda: s.agents[0].stats().get("last_notify") or {},
@@ -159,6 +160,20 @@ def test_first_flight_in_small_pieces(stack, ssl):
     out = _exchange(s, [flight[i:i + 7] for i in range(0, len(flight), 7)],
                     ssl=ssl, gap=0.025)
     _check(s, out, "/drip")
+
+
+def test_grease_settings_normalized(stack):
+    """GREASE setting ids (the 0x?a?a pattern Chromium sends) collapse
+    to the bare GREASE token instead of a per-connection id:value pair;
+    unknown non-GREASE ids stay numeric."""
+    s = _stack(stack)
+    settings = [(h2.S_TABLE, 65536), (0x4A4A, 3982149893),
+                (h2.S_WINDOW, 6291456), (10, 5), (0x2A2A, 7)]
+    flight = (h2.PREFACE + h2.settings_frame(settings)
+              + h2.window_update(0, WINDOW)
+              + h2.frame(h2.HEADERS, 0x5, 3, _block("/grease")))
+    out = _exchange(s, [flight])
+    _check(s, out, "/grease", settings=settings)
 
 
 def test_header_block_over_4k_across_continuation(stack):

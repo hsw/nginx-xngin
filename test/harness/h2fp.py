@@ -22,9 +22,18 @@ PUSH, PING, GOAWAY, WINDOW_UPDATE, CONTINUATION = 0x5, 0x6, 0x7, 0x8, 0x9
 S_TABLE, S_PUSH, S_STREAMS, S_WINDOW, S_FRAME, S_HDR_LIST = range(1, 7)
 
 
+def is_grease16(i):
+    """0x?a?a pattern: TLS (RFC 8701) and h2 SETTINGS GREASE
+    (draft-bishop-httpbis-grease §4.2) share the reservation."""
+    return (i & 0x0F0F) == 0x0A0A and (i >> 8) == (i & 0xFF)
+
+
 def akamai_fp(settings, window_update, priorities, order):
-    """Canonical fingerprint from the frames a client sent."""
-    s = ";".join(f"{i}:{v}" for i, v in settings)
+    """Canonical fingerprint from the frames a client sent.  GREASE
+    setting ids render as the bare token GREASE, like the engine's
+    normalization (and the BrowserLeaks reference format)."""
+    s = ";".join("GREASE" if is_grease16(i) else f"{i}:{v}"
+                 for i, v in settings)
     p = ",".join(f"{sid}:{int(ex)}:{dep}:{w}"
                  for sid, ex, dep, w in priorities) or "0"
     letters = order.split(",") if isinstance(order, str) else order

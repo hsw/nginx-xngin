@@ -397,6 +397,9 @@ ngx_http_xngin_build_notify(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
                                          hello->quic_tps.data,
                                          hello->quic_tps.len);
                 }
+                if (hello->quic_gir) {
+                    ngx_xnap_wbuf_kv_bool(wb, "quic-gir", 1);
+                }
                 if (!slim && hello->quic_tp.len) {
                     ngx_xnap_wbuf_kv_name(wb, "quic-tp");
                     ngx_xnap_wbuf_u8(wb, XNAP_VT_BIN);

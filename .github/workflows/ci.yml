@@ -374,8 +374,9 @@ jobs:
 
   # Same suite against nginx + module built with AWS-LC (static) via
   # test/awslc/build.sh, including --with-http_v3_module: AWS-LC has
-  # the QUIC TLS API. The runner's curl has no HTTP/3, so the h3 tests
-  # skip themselves (stacklib.HAVE_CURL_H3).
+  # the QUIC TLS API. The runner's curl has no HTTP/3, so the curl-h3
+  # tests skip themselves (stacklib.HAVE_CURL_H3); the aioquic-based
+  # ones (test_h3fp_grease.py) do run.
   # AWSLC_TAG is pinned for reproducible runs; to bump it, change the
   # tag here (the cache key follows). The script's default, used
   # locally, is the latest AWS-LC release tag.
@@ -429,7 +430,7 @@ jobs:
         with:
           path: ${{ env.XNGIN_AWSLC_WORK }}/awslc-install
           key: ${{ steps.awslc-cache.outputs.cache-primary-key }}
-      - run: pip install pytest pytest-xdist brotli zstandard h2
+      - run: pip install pytest pytest-xdist brotli zstandard h2 aioquic
       # example agents: see the integration job
       - uses: ./.github/actions/example-agents
         with:
