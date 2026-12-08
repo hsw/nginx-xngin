@@ -668,7 +668,7 @@ Requires nginx built `--with-http_ssl_module` and OpenSSL >= 1.1.1.
 | `$xngin_action` | allow / deny / redirect |
 | `$xngin_score` | agent score (int) |
 | `$xngin_reason` | agent reason string |
-| `$xngin_error` | timeout / down / proto / oversize (hold: over `xngin_res_body_max` under `xngin_res_oversize fail`) / range (hold: the upstream's `206` to the client's `Range` under `xngin_res_range fail`) / repl (a response replacement body over `xngin_res_body_max`, or no memory for it) / repl-too-big, repl-alloc (a request replacement body over `xngin_body_max`, or no memory for it) / error (no memory to apply a response verdict or to hold a response) (empty when clean) |
+| `$xngin_error` | timeout / down / proto / oversize (hold: over `xngin_res_body_max` under `xngin_res_oversize fail`) / range (hold: the upstream's `206` to the client's `Range` under `xngin_res_range fail`) / repl (a response replacement body over `xngin_res_body_max`, or no memory for it) / repl-too-big, repl-alloc (a request replacement body over `xngin_body_max`, or no memory for it) / error (no memory to apply a response verdict or to hold a response) (empty when clean). After an internal redirect (`error_page`, `try_files`) it keeps the error of the step before the hop, unless the new location's own step sets one; the other `$xngin_*` variables read the new location alone |
 | `$xngin_agent_rtt_us` | engine↔agent round-trip, microseconds |
 | `$xngin_encode_us` | engine CPU: NOTIFY/BODY encode + queue, microseconds |
 | `$xngin_syscall_us` | time inside agent-conn send/recv calls (incl. TLS record I/O), microseconds |
