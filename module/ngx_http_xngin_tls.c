@@ -430,13 +430,6 @@ ngx_http_xngin_ja4l(ngx_connection_t *c, ngx_http_xngin_hello_t *h)
 }
 
 
-static ngx_inline ngx_int_t
-ngx_http_xngin_is_grease(uint16_t v)
-{
-    return ((v & 0x0f0f) == 0x0a0a) && ((v >> 8) == (v & 0xff));
-}
-
-
 static int
 ngx_http_xngin_cmp_u16(const void *a, const void *b)
 {
@@ -1109,8 +1102,10 @@ ngx_http_xngin_quic_tp_parse(ngx_connection_t *c,
     ngx_memcpy(h->quic_tp.data, p, n);
     h->quic_tp.len = n;
 
-    /* ordered id list, decimal */
-    cap = n * 6 + 1;
+    /* ordered id list, decimal; GREASE ids (RFC 9000 §18.1: 31*N+27)
+       normalize to the literal token so the fingerprint is stable
+       across connections */
+    cap = n * 6 + 16;
     h->quic_tps.data = ngx_pnalloc(c->pool, cap);
     if (h->quic_tps.data == NULL) {
         return;
@@ -1119,7 +1114,8 @@ ngx_http_xngin_quic_tp_parse(ngx_connection_t *c,
     e = p + n;
     while (p < e) {
         uint64_t  id;
-        u_char   *w;
+        u_char   *w, tmp[24];
+        size_t    tl;
 
         id = ngx_http_xngin_qvarint(&p, e);
         if (id == (uint64_t) -1) {
@@ -1131,12 +1127,28 @@ ngx_http_xngin_quic_tp_parse(ngx_connection_t *c,
         }
         p += v;
 
+        if (id == 0x3127) {
+            /* google_initial_rtt: Chrome sends it only with a cached
+               RTT estimate — a returning-client signal, surfaced as
+               the quic-gir notify flag */
+            h->quic_gir = 1;
+        }
+
+        if (id >= 27 && (id - 27) % 31 == 0) {
+            tl = ngx_snprintf(tmp, sizeof(tmp), "GREASE") - tmp;
+        } else {
+            tl = ngx_snprintf(tmp, sizeof(tmp), "%uL", id) - tmp;
+        }
+
+        if (h->quic_tps.len + 1 + tl > cap) {
+            break;
+        }
         w = h->quic_tps.data + h->quic_tps.len;
         if (h->quic_tps.len) {
             *w++ = ',';
         }
-        h->quic_tps.len = ngx_snprintf(w, cap - (w - h->quic_tps.data),
-                                       "%uL", id) - h->quic_tps.data;
+        ngx_memcpy(w, tmp, tl);
+        h->quic_tps.len = w + tl - h->quic_tps.data;
     }
 }
 

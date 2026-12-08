@@ -802,6 +802,10 @@ typedef struct {
                                             the lazy ja4/ja4one emits */
     ngx_uint_t                fp_skip;   /* XFP_SKIP_* — asked-for fps
                                             that couldn't be produced */
+    unsigned                  quic_gir:1; /* transport params carried
+                                            google_initial_rtt (0x3127):
+                                            a cached-RTT / returning-
+                                            client signal */
     unsigned                  tlsfp:1;   /* hello was captured for
                                             xngin_tls_inspect */
     unsigned                  h2fp:1;    /* conn wants the h2 recv tee */
@@ -1172,6 +1176,16 @@ ngx_http_xngin_pool_copy(ngx_pool_t *pool, ngx_str_t *dst,
     dst->len = len;
     return NGX_OK;
 }
+
+/* TLS GREASE value (RFC 8701): 0x?a?a with both bytes equal (0x0a0a,
+   0x1a1a, ... 0xfafa).  HTTP/2 SETTINGS GREASE is looser — see
+   ngx_http_xngin_h2_is_grease */
+static ngx_inline ngx_int_t
+ngx_http_xngin_is_grease(uint16_t v)
+{
+    return ((v & 0x0f0f) == 0x0a0a) && ((v >> 8) == (v & 0xff));
+}
+
 
 /* QUIC varint: 2-bit length prefix; (uint64_t)-1 on truncation */
 static ngx_inline uint64_t

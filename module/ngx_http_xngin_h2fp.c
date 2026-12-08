@@ -171,6 +171,24 @@ static u_char   ngx_http_xngin_qpack_letter(uint64_t idx);
 static u_char   ngx_http_xngin_name_letter(u_char *p, size_t n);
 
 
+/* h2 GREASE setting identifier: 0x?a?a (draft-bishop-httpbis-grease
+   §4.2).  Unlike TLS GREASE the two high nibbles are independent —
+   Chromium picks each at random (0x1a2a is GREASE) */
+static ngx_inline ngx_uint_t
+ngx_http_xngin_h2_is_grease(uint16_t id)
+{
+    return (id & 0x0f0f) == 0x0a0a;
+}
+
+
+/* h3 GREASE setting identifier: 0x1f*N + 0x21 (RFC 9114 §7.2.4.1) */
+static ngx_inline ngx_uint_t
+ngx_http_xngin_h3_is_grease(uint64_t id)
+{
+    return id >= 0x21 && (id - 0x21) % 0x1f == 0;
+}
+
+
 /* ---------- ctx storage: pool cleanup walk ---------- */
 
 static void
@@ -791,8 +809,15 @@ ngx_http_xngin_h2fp_frame(ngx_connection_t *c, ngx_http_xngin_h2fp_t *f,
                 u_char    tmp[16];
                 size_t    tl;
 
-                tl = ngx_snprintf(tmp, sizeof(tmp), "%uD:%uD",
-                                  (uint32_t) id, v) - tmp;
+                /* 0x?a?a settings are GREASE (draft-bishop-httpbis-
+                   grease §4.2 — what Chromium sends): a bare token, not
+                   the per-connection id:value */
+                if (ngx_http_xngin_h2_is_grease(id)) {
+                    tl = ngx_snprintf(tmp, sizeof(tmp), "GREASE") - tmp;
+                } else {
+                    tl = ngx_snprintf(tmp, sizeof(tmp), "%uD:%uD",
+                                      (uint32_t) id, v) - tmp;
+                }
                 if (f->set_len + 1 + tl <= XNAP_FP_SET_CAP) {
                     if (f->set_len) {
                         f->set[f->set_len++] = ';';
@@ -1170,8 +1195,15 @@ ngx_http_xngin_h3_stream(ngx_connection_t *c, ngx_http_xngin_h2fp_t *f)
                     if (v == (uint64_t) -1) {
                         break;
                     }
-                    tl = ngx_snprintf(tmp, sizeof(tmp), "%uL:%uL",
-                                      id, v) - tmp;
+                    /* GREASE settings normalize to a bare token —
+                       raw ids differ per connection (BrowserLeaks
+                       reference format) */
+                    if (ngx_http_xngin_h3_is_grease(id)) {
+                        tl = ngx_snprintf(tmp, sizeof(tmp), "GREASE") - tmp;
+                    } else {
+                        tl = ngx_snprintf(tmp, sizeof(tmp), "%uL:%uL",
+                                          id, v) - tmp;
+                    }
                     if (agg->set_len + 1 + tl <= XNAP_FP_SET_CAP) {
                         if (agg->set_len) {
                             agg->set[agg->set_len++] = ';';

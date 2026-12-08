@@ -819,5 +819,46 @@
       "ftype": 5,
       "hex": "a30105000000011b0006616374696f6e0905616c6c6f7704766172730b8601016b0b8101016b0b7d016b0b79016b0b75016b0b71016b0b6d016b0b69016b0b65016b0b61016b0b5d016b0b59016b0b55016b0b51016b0b4d016b0b49016b0b45016b0b41016b0b3d016b0b39016b0b35016b0b31016b0b2d016b0b29016b0b25016b0b21016b0b1d016b0b19016b0b15016b0b11016b0b0d016b0b09016b0b05016b090176"
     }
+  ],
+  "fp": [
+    {
+      "name": "h3-settings-plain",
+      "kind": "h3-settings",
+      "hex": "00040c015000071006800100000801",
+      "expect": "1:4096;7:16;6:65536;8:1"
+    },
+    {
+      "name": "h3-settings-grease",
+      "kind": "h3-settings",
+      "hex": "00040e01500021010680010000404044d2",
+      "expect": "1:4096;GREASE;6:65536;GREASE"
+    },
+    {
+      "name": "h3-settings-grease-large-n",
+      "kind": "h3-settings",
+      "hex": "00040c80007939058000793a052000",
+      "expect": "GREASE;31034:5;32:0"
+    },
+    {
+      "name": "quic-tps-plain",
+      "kind": "quic-tps",
+      "hex": "00010101020203",
+      "expect": "0,1",
+      "gir": false
+    },
+    {
+      "name": "quic-tps-grease-gir",
+      "kind": "quic-tps",
+      "hex": "1b000101023a017871270400000064",
+      "expect": "GREASE,1,GREASE,12583",
+      "gir": true
+    },
+    {
+      "name": "quic-tps-grease-neighbors",
+      "kind": "quic-tps",
+      "hex": "1a001b001c003a00",
+      "expect": "26,GREASE,28,GREASE",
+      "gir": false
+    }
   ]
 }

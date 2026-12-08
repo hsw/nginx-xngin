@@ -4055,16 +4055,19 @@ def test_h3fp_quic(stack):
     # JA4 transport char is 'q' on QUIC
     assert hello["ja4"].startswith("q"), hello["ja4"]
 
-    # transport params: raw ext + ordered id list
+    # transport params: raw ext + ordered id list (GREASE ids
+    # normalize to the literal token)
     assert hello["quic-tp"]
-    assert re.match(r"^[0-9]+(,[0-9]+)*$", hello["quic-tps"])
+    assert re.match(r"^([0-9]+|GREASE)(,([0-9]+|GREASE))*$",
+                    hello["quic-tps"]), hello["quic-tps"]
 
     # h3-fp: settings|order — nghttp3 sends >=1 setting and pseudo
-    # headers for a GET
+    # headers for a GET; GREASE settings normalize to the bare token
     fp = hello["h3-fp"]
     assert fp, "no h3-fp captured"
     settings, _, order = fp.rpartition("|")
-    assert re.match(r"^[0-9]+:[0-9]+(;[0-9]+:[0-9]+)*$", settings), fp
+    assert re.match(r"^([0-9]+:[0-9]+|GREASE)(;([0-9]+:[0-9]+|GREASE))*$",
+                    settings), fp
     assert re.match(r"^[msap](,[msap])*$", order), fp
     assert not hello["h2-fp"]
 

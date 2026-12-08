@@ -11,8 +11,62 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "harness"))
 import xnap  # noqa: E402
+import fp_oracle  # noqa: E402
 
 V = []
+
+# fingerprint-normalization fixtures: engine-side (C) normalization
+# that the wire codecs do not implement.  A sibling of "vectors" so the
+# Go/Rust/Python codec conformance suites (which iterate "vectors")
+# skip it; validated by test/harness/test_fp_norm.py and the e2e fp
+# tests.
+FP = []
+
+
+def fp(name, kind, wire, expect, gir=None):
+    e = {"name": name, "kind": kind, "hex": wire.hex(), "expect": expect}
+    if gir is not None:
+        e["gir"] = gir
+    FP.append(e)
+
+
+def h3_control_stream(pairs):
+    """h3 control-stream prefix: type 0x00, then a SETTINGS frame."""
+    payload = b"".join(fp_oracle.enc_qvarint(i) + fp_oracle.enc_qvarint(v)
+                       for i, v in pairs)
+    return (fp_oracle.enc_qvarint(0) + fp_oracle.enc_qvarint(0x04)
+            + fp_oracle.enc_qvarint(len(payload)) + payload)
+
+
+def tp_blob(*tps):
+    return b"".join(fp_oracle.enc_tp(pid, val) for pid, val in tps)
+
+
+# h3 SETTINGS normalization: 0x1f*N + 0x21 -> GREASE (RFC 9114 §7.2.4.1)
+fp("h3-settings-plain", "h3-settings",
+   h3_control_stream([(1, 4096), (7, 16), (6, 65536), (8, 1)]),
+   "1:4096;7:16;6:65536;8:1")
+fp("h3-settings-grease", "h3-settings",
+   h3_control_stream([(1, 4096), (0x21, 1), (6, 65536), (0x40, 1234)]),
+   "1:4096;GREASE;6:65536;GREASE")
+fp("h3-settings-grease-large-n", "h3-settings",
+   h3_control_stream([(0x21 + 0x1F * 1000, 5), (0x21 + 0x1F * 1000 + 1, 5),
+                      (0x21 - 1, 0)]),
+   "GREASE;31034:5;32:0")  # N=1000 greases; id+1 and id 0x20 do not
+
+# QUIC transport-parameter normalization: 31*N + 27 -> GREASE
+# (RFC 9000 §18.1); 0x3127 (google_initial_rtt) stays numeric in the
+# list and sets the gir flag
+fp("quic-tps-plain", "quic-tps",
+   tp_blob((0, b"\x01"), (1, b"\x02\x03")),
+   "0,1", gir=False)
+fp("quic-tps-grease-gir", "quic-tps",
+   tp_blob((0x1B, b""), (1, b"\x02"), (0x3A, b"x"),
+           (0x3127, b"\x00\x00\x00\x64")),
+   "GREASE,1,GREASE,12583", gir=True)
+fp("quic-tps-grease-neighbors", "quic-tps",
+   tp_blob((0x1B - 1, b""), (0x1B, b""), (0x1B + 1, b""), (0x3A, b"")),
+   "26,GREASE,28,GREASE", gir=False)
 
 
 def decode_expect(wire):
@@ -223,5 +277,6 @@ malformed_frame("verdict-kvl-depth-33", xnap.FT_VERDICT, xnap.FL_FIN, 27, 0,
 
 out = os.path.join(os.path.dirname(__file__), "vectors.json")
 with open(out, "w") as f:
-    json.dump({"protocol": "XNAP", "version": 2, "vectors": V}, f, indent=2)
-print(f"wrote {len(V)} vectors -> {out}")
+    json.dump({"protocol": "XNAP", "version": 2, "vectors": V,
+               "fp": FP}, f, indent=2)
+print(f"wrote {len(V)} vectors + {len(FP)} fp fixtures -> {out}")
