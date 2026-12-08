@@ -54,7 +54,9 @@ or a FoxIO nginx patch (JA4T).
 - **Fingerprint clients without patches.** `xngin_tls_inspect`
   captures the raw ClientHello plus computed JA4 and JA4one (stable
   across resumption), QUIC transport params on h3. `xngin_h2_inspect`
-  produces Akamai-format h2 and h3 fingerprints over TLS, h2c, and
+  produces Akamai-format h2 fingerprints and five-part h3 stream
+  fingerprints (settings, control frames, unidirectional stream
+  ordering, QPACK mix, pseudo-header order) over TLS, h2c, and
   QUIC. `xngin_tcp_inspect` adds JA4T + JA4L from the saved SYN
   (Linux). JA4H rides every request (`xngin_ja4h_inspect off` drops
   it from the NOTIFY). All of it lands in the NOTIFY

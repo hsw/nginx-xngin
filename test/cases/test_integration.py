@@ -4061,13 +4061,23 @@ def test_h3fp_quic(stack):
     assert re.match(r"^([0-9]+|GREASE)(,([0-9]+|GREASE))*$",
                     hello["quic-tps"]), hello["quic-tps"]
 
-    # h3-fp: settings|order — nghttp3 sends >=1 setting and pseudo
-    # headers for a GET; GREASE settings normalize to the bare token
+    # h3-fp: settings|ctrl_frames|uni_types|qpack|order — nghttp3
+    # sends >=1 setting and pseudo headers for a GET; GREASE values
+    # normalize to the bare token
     fp = hello["h3-fp"]
     assert fp, "no h3-fp captured"
-    settings, _, order = fp.rpartition("|")
+    parts = fp.split("|")
+    assert len(parts) == 5, fp
+    settings, ctrl_frames, uni_types, qpack, order = parts
     assert re.match(r"^([0-9]+:[0-9]+|GREASE)(;([0-9]+:[0-9]+|GREASE))*$",
                     settings), fp
+    assert re.match(r"^$|^([0-9]+|GREASE)(,([0-9]+|GREASE))*$",
+                    ctrl_frames), fp
+    assert re.match(r"^$|^([0-9]+|GREASE)(,([0-9]+|GREASE))*$",
+                    uni_types), fp
+    assert qpack == "u" or re.match(
+        r"^[0-9]+:-?[0-9]+:[01]:[0-9]+:[0-9]+:[0-9]+:[0-9]+:[0-9]+$",
+        qpack), fp
     assert re.match(r"^[msap](,[msap])*$", order), fp
     assert not hello["h2-fp"]
 
@@ -4098,6 +4108,11 @@ def test_h3fp_big_headers_and_reuse(stack):
     # stats.hello tracks the latest notify: request 2's stream
     fp = (st.get("hello") or {}).get("h3-fp")
     assert fp, "second request lost h3-fp"
-    settings, _, order = fp.rpartition("|")
+    parts = fp.split("|")
+    assert len(parts) == 5, fp
+    settings, _, _, qpack, order = parts
     assert settings, fp
+    assert qpack == "u" or re.match(
+        r"^[0-9]+:-?[0-9]+:[01]:[0-9]+:[0-9]+:[0-9]+:[0-9]+:[0-9]+$",
+        qpack), fp
     assert sorted(order.split(",")) == ["a", "m", "p", "s"], fp

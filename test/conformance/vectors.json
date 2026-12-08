@@ -840,6 +840,41 @@
       "expect": "GREASE;31034:5;32:0"
     },
     {
+      "name": "qpack-static-mix",
+      "kind": "qpack",
+      "hex": "0000d1d750093132372e302e302e31c1",
+      "expect": "0:0:0:3:1:0:0:0",
+      "order": "m,s,a,p"
+    },
+    {
+      "name": "qpack-representation-mix",
+      "kind": "qpack",
+      "hex": "0000d150016821780179801000017a",
+      "expect": "0:0:1:2:1:1:1:1",
+      "order": "m,a"
+    },
+    {
+      "name": "qpack-base-positive",
+      "kind": "qpack",
+      "hex": "0502",
+      "expect": "5:7:1:0:0:0:0:0",
+      "order": ""
+    },
+    {
+      "name": "qpack-base-negative",
+      "kind": "qpack",
+      "hex": "0285",
+      "expect": "2:-4:1:0:0:0:0:0",
+      "order": ""
+    },
+    {
+      "name": "qpack-truncated",
+      "kind": "qpack",
+      "hex": "0000d1d750093132372e302e302e31c1",
+      "expect": "u",
+      "truncated": true
+    },
+    {
       "name": "quic-tps-plain",
       "kind": "quic-tps",
       "hex": "00010101020203",

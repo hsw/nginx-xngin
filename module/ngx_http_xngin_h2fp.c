@@ -48,6 +48,8 @@
 #define XNAP_FP_HBLK_CAP 65536  /* assembled header block cap */
 #define XNAP_FP_PRI_CAP  256    /* "sid:excl:dep:weight,..." text */
 #define XNAP_FP_ORD_CAP  128    /* "m,a,s,p" text */
+#define XNAP_FP_H3_CTRL_CAP 128 /* post-SETTINGS control frame types */
+#define XNAP_FP_H3_UNI_CAP  128 /* unidirectional stream types */
 #define XNAP_FP_MAX_SETTINGS   32
 
 /* protos */
@@ -88,7 +90,19 @@ struct ngx_http_xngin_h2fp_s {
     ngx_uint_t                pri_len;
     u_char                    ord[XNAP_FP_ORD_CAP];
     ngx_uint_t                ord_len;
+    u_char                    ctrl[XNAP_FP_H3_CTRL_CAP];
+    ngx_uint_t                ctrl_len;
+    u_char                    uni[XNAP_FP_H3_UNI_CAP];
+    ngx_uint_t                uni_len;
     uint32_t                  winupd;
+
+    uint64_t                  qpack_ric;
+    int64_t                   qpack_base;
+    uint32_t                  qpack_indexed;
+    uint32_t                  qpack_name_ref;
+    uint32_t                  qpack_literal;
+    uint32_t                  qpack_post_indexed;
+    uint32_t                  qpack_post_name_ref;
 
     unsigned                  winupd_seen:1;
     unsigned                  seen_settings:1;
@@ -100,6 +114,9 @@ struct ngx_http_xngin_h2fp_s {
     unsigned                  fp_skip:1;  /* window exceeded → no fp;
                                              on h3 stream ctxs set on
                                              the session agg instead */
+    unsigned                  qpack_seen:1;
+    unsigned                  qpack_dyn:1;
+    unsigned                  qpack_trunc:1;
 
     ngx_str_t                 fp;       /* result */
     ngx_str_t                 ja4t;     /* JA4T from the conn's SYN */
@@ -144,7 +161,9 @@ static void     ngx_http_xngin_hpack(ngx_http_xngin_h2fp_t *f, u_char *p,
 static void     ngx_http_xngin_h3_stream(ngx_connection_t *c,
                     ngx_http_xngin_h2fp_t *f);
 static void     ngx_http_xngin_qpack(ngx_http_xngin_h2fp_t *agg, u_char *p,
-                    u_char *end);
+                    u_char *end, ngx_uint_t trunc);
+static void     ngx_http_xngin_h3_list_add(u_char *dst, ngx_uint_t *len,
+                    size_t cap, uint64_t id);
 static void     ngx_http_xngin_ls_handler(ngx_connection_t *c);
 #if (NGX_LINUX)
 static ngx_uint_t ngx_http_xngin_syn_eligible(ngx_listening_t *ls);
@@ -405,15 +424,21 @@ ngx_http_xngin_h2fp_recv(ngx_connection_t *c, u_char *buf, size_t size)
         ngx_http_xngin_h2fp_feed(c, f);
 
         if (m < (size_t) n && f->state != XFPS_DONE) {
-            /* fingerprint window exceeded → no fp: mark it on the
-               durable ctx (h3 stream ctxs are transient — the agent
-               learns about them through the session agg) */
-            if (f->agg) {
-                f->agg->fp_skip = 1;
+            if (f->proto == XNFP_H3S && f->agg && f->agg->done) {
+                /* trailing h3 traffic after the aggregate completed is
+                   outside the fingerprint window, not an overflow */
+                f->state = XFPS_DONE;
             } else {
-                f->fp_skip = 1;
+                /* fingerprint window exceeded → no fp: mark it on the
+                   durable ctx (h3 stream ctxs are transient — the agent
+                   learns about them through the session agg) */
+                if (f->agg) {
+                    f->agg->fp_skip = 1;
+                } else {
+                    f->fp_skip = 1;
+                }
+                f->state = XFPS_BAD;
             }
-            f->state = XFPS_BAD;
         }
     }
 
@@ -455,6 +480,30 @@ ngx_http_xngin_h2fp_ord(ngx_http_xngin_h2fp_t *f, u_char ch)
         }
         f->ord[f->ord_len++] = ch;
     }
+}
+
+
+static void
+ngx_http_xngin_h3_list_add(u_char *dst, ngx_uint_t *len, size_t cap,
+    uint64_t id)
+{
+    u_char  tmp[24];
+    size_t  tl;
+
+    if (ngx_http_xngin_h3_is_grease(id)) {
+        tl = ngx_snprintf(tmp, sizeof(tmp), "GREASE") - tmp;
+    } else {
+        tl = ngx_snprintf(tmp, sizeof(tmp), "%uL", id) - tmp;
+    }
+
+    if (*len + (*len ? 1 : 0) + tl > cap) {
+        return;
+    }
+    if (*len) {
+        dst[(*len)++] = ',';
+    }
+    ngx_memcpy(dst + *len, tmp, tl);
+    *len += tl;
 }
 
 
@@ -504,8 +553,9 @@ ngx_http_xngin_h2fp_done(ngx_connection_t *c, ngx_http_xngin_h2fp_t *f)
 static void
 ngx_http_xngin_h3_agg_done(ngx_http_xngin_h2fp_t *agg)
 {
-    u_char             *p;
-    size_t              len;
+    u_char             *p, *q;
+    u_char              qpack[96];
+    size_t              len, qlen;
     ngx_connection_t   *c;
 
     if (agg->done || agg->agg_conn == NULL) {
@@ -514,7 +564,22 @@ ngx_http_xngin_h3_agg_done(ngx_http_xngin_h2fp_t *agg)
     agg->done = 1;
     c = agg->agg_conn;
 
-    len = agg->set_len + 1 + agg->ord_len;
+    if (!agg->qpack_seen || agg->qpack_trunc) {
+        qpack[0] = 'u';
+        qlen = 1;
+    } else {
+        q = ngx_snprintf(qpack, sizeof(qpack),
+                         "%uL:%L:%uD:%uD:%uD:%uD:%uD:%uD",
+                         agg->qpack_ric, agg->qpack_base,
+                         (uint32_t) agg->qpack_dyn,
+                         agg->qpack_indexed, agg->qpack_name_ref,
+                         agg->qpack_literal, agg->qpack_post_indexed,
+                         agg->qpack_post_name_ref);
+        qlen = q - qpack;
+    }
+
+    len = agg->set_len + 1 + agg->ctrl_len + 1 + agg->uni_len + 1
+          + qlen + 1 + agg->ord_len;
     agg->fp.data = ngx_pnalloc(c->pool, len);
     if (agg->fp.data == NULL) {
         return;
@@ -522,6 +587,12 @@ ngx_http_xngin_h3_agg_done(ngx_http_xngin_h2fp_t *agg)
 
     p = agg->fp.data;
     p = ngx_cpymem(p, agg->set, agg->set_len);
+    *p++ = '|';
+    p = ngx_cpymem(p, agg->ctrl, agg->ctrl_len);
+    *p++ = '|';
+    p = ngx_cpymem(p, agg->uni, agg->uni_len);
+    *p++ = '|';
+    p = ngx_cpymem(p, qpack, qlen);
     *p++ = '|';
     p = ngx_cpymem(p, agg->ord, agg->ord_len);
     agg->fp.len = p - agg->fp.data;
@@ -985,35 +1056,85 @@ ngx_http_xngin_qpack_letter(uint64_t idx)
 }
 
 
-/* QPACK-lite over one field section: pseudo-header order only.
-   Dynamic/post-base refs can't be pseudo entries on a first request
-   (the dyn table starts empty), so they are skipped */
-static void
-ngx_http_xngin_qpack(ngx_http_xngin_h2fp_t *agg, u_char *p, u_char *end)
+/* QPACK-lite over one field section: pseudo-header order plus the
+   representation mix.  Dynamic/post-base refs can't be pseudo entries on
+   a first request (the dyn table starts empty), so they are skipped for
+   ordering but still counted */
+static int64_t
+ngx_http_xngin_qpack_base(uint64_t ric, uint64_t delta, unsigned sign)
 {
-    uint64_t  v;
-    u_char    b, letter;
+    uint64_t u;
 
-    /* field-section prefix: RequiredInsertCount(8) + Base(7) */
-    if (ngx_http_xngin_pfx_int(&p, end, 8, &v) != NGX_OK) {
+    if (!sign) {
+        if (ric > (uint64_t) INT64_MAX
+            || delta > (uint64_t) INT64_MAX - ric)
+        {
+            return INT64_MAX;
+        }
+        return (int64_t) (ric + delta);
+    }
+
+    if (ric > delta) {
+        u = ric - delta - 1;
+        return u > (uint64_t) INT64_MAX ? INT64_MAX : (int64_t) u;
+    }
+
+    if (delta - ric >= (uint64_t) INT64_MAX) {
+        return INT64_MIN;
+    }
+
+    u = delta - ric + 1;
+    return -(int64_t) u;
+}
+
+
+static void
+ngx_http_xngin_qpack(ngx_http_xngin_h2fp_t *agg, u_char *p, u_char *end,
+    ngx_uint_t trunc)
+{
+    uint64_t  ric, delta;
+    u_char    b, letter;
+    unsigned  sign;
+
+    agg->qpack_trunc = trunc ? 1 : 0;
+
+    /* field-section prefix: RequiredInsertCount(8), then the Base sign
+       bit packed above the Base delta's 7-bit prefix */
+    if (ngx_http_xngin_pfx_int(&p, end, 8, &ric) != NGX_OK) {
         return;
     }
-    if (ngx_http_xngin_pfx_int(&p, end, 7, &v) != NGX_OK) {
+    if (p >= end) {
         return;
+    }
+    sign = *p & 0x80;
+    if (ngx_http_xngin_pfx_int(&p, end, 7, &delta) != NGX_OK) {
+        return;
+    }
+
+    agg->qpack_seen = 1;
+    agg->qpack_ric = ric;
+    agg->qpack_base = ngx_http_xngin_qpack_base(ric, delta, sign);
+    if (ric) {
+        agg->qpack_dyn = 1;
     }
 
     while (p < end) {
+        uint64_t  v;
+
         b = *p;
 
         if (b & 0x80) {                       /* indexed field line */
             if (ngx_http_xngin_pfx_int(&p, end, 6, &v) != NGX_OK) {
                 return;
             }
+            agg->qpack_indexed++;
             if (b & 0x40) {                   /* static */
                 letter = ngx_http_xngin_qpack_letter(v);
                 if (letter) {
                     ngx_http_xngin_h2fp_ord(agg, letter);
                 }
+            } else {
+                agg->qpack_dyn = 1;
             }
             continue;
         }
@@ -1022,11 +1143,14 @@ ngx_http_xngin_qpack(ngx_http_xngin_h2fp_t *agg, u_char *p, u_char *end)
             if (ngx_http_xngin_pfx_int(&p, end, 4, &v) != NGX_OK) {
                 return;
             }
+            agg->qpack_name_ref++;
             if (b & 0x10) {                   /* static */
                 letter = ngx_http_xngin_qpack_letter(v);
                 if (letter) {
                     ngx_http_xngin_h2fp_ord(agg, letter);
                 }
+            } else {
+                agg->qpack_dyn = 1;
             }
             if (ngx_http_xngin_lit_skip(&p, end, 7) != NGX_OK) {
                 return;
@@ -1039,6 +1163,7 @@ ngx_http_xngin_qpack(ngx_http_xngin_h2fp_t *agg, u_char *p, u_char *end)
             uint64_t  n = b & 7;
             unsigned  m, i;
 
+            agg->qpack_literal++;
             p++;
             if (n == 7) {
                 m = 0;
@@ -1071,6 +1196,8 @@ ngx_http_xngin_qpack(ngx_http_xngin_h2fp_t *agg, u_char *p, u_char *end)
             if (ngx_http_xngin_pfx_int(&p, end, 4, &v) != NGX_OK) {
                 return;
             }
+            agg->qpack_post_indexed++;
+            agg->qpack_dyn = 1;
             continue;
         }
 
@@ -1078,12 +1205,13 @@ ngx_http_xngin_qpack(ngx_http_xngin_h2fp_t *agg, u_char *p, u_char *end)
         if (ngx_http_xngin_pfx_int(&p, end, 3, &v) != NGX_OK) {
             return;
         }
+        agg->qpack_post_name_ref++;
+        agg->qpack_dyn = 1;
         if (ngx_http_xngin_lit_skip(&p, end, 7) != NGX_OK) {
             return;
         }
     }
 }
-
 
 static void
 ngx_http_xngin_h3_stream(ngx_connection_t *c, ngx_http_xngin_h2fp_t *f)
@@ -1115,6 +1243,10 @@ ngx_http_xngin_h3_stream(ngx_connection_t *c, ngx_http_xngin_h2fp_t *f)
             }
             f->pos = p - f->buf;
             f->h3_is_control = (t == 0x00);
+            if (agg) {
+                ngx_http_xngin_h3_list_add(agg->uni, &agg->uni_len,
+                                           XNAP_FP_H3_UNI_CAP, t);
+            }
 
             /* encoder(0x02)/decoder(0x03)/push streams carry no fp data */
             if (!f->h3_is_control) {
@@ -1213,24 +1345,29 @@ ngx_http_xngin_h3_stream(ngx_connection_t *c, ngx_http_xngin_h2fp_t *f)
                     }
                 }
             }
+            if (agg->seen_settings && f->ftype != 0x04) {
+                ngx_http_xngin_h3_list_add(agg->ctrl, &agg->ctrl_len,
+                                           XNAP_FP_H3_CTRL_CAP, f->ftype);
+            }
         } else if (f->ftype == 0x01) {                       /* HEADERS */
             if (!agg->seen_headers) {
                 agg->seen_headers = 1;
                 ngx_http_xngin_qpack(agg, f->buf + f->pos,
-                                     f->buf + f->pos + f->need);
+                                     f->buf + f->pos + f->need, f->trunc);
             }
         }
 
-        if (agg->set_len && agg->ord_len) {
+        if (agg->seen_settings && agg->seen_headers) {
             ngx_http_xngin_h3_agg_done(agg);
         }
 
         f->pos += f->need;
 
-        /* control stream: SETTINGS is its only fp frame; request
-           stream: only the first HEADERS matters — stop teeing */
-        if ((f->h3_is_control && f->ftype == 0x04)
-            || (!f->h3_is_control && f->ftype == 0x01))
+        /* request streams only contribute their first HEADERS; control
+           streams stay open until the aggregate completes at a HEADERS
+           frame so post-SETTINGS control frames are captured */
+        if ((!f->h3_is_control && f->ftype == 0x01)
+            || (f->h3_is_control && agg->done))
         {
             f->state = XFPS_DONE;
             return;
@@ -1272,13 +1409,14 @@ ngx_http_xngin_ls_handler(ngx_connection_t *c)
             pc = qs->parent;
             agg = pc ? ngx_http_xngin_h2fp_find(pc) : NULL;
 
-            /* session already has what this stream could add: the
-               control SETTINGS (uni) / first request HEADERS (bidi) —
-               later streams pay nothing */
+            /* later request streams contribute nothing after the first
+               HEADERS.  Uni streams stay tee'd until the aggregate
+               completes: stream-type ordering and post-SETTINGS control
+               frames arrive exactly there */
             if (agg != NULL
                 && (agg->done
-                    || ((qs->id & NGX_QUIC_STREAM_UNIDIRECTIONAL)
-                        ? agg->seen_settings : agg->seen_headers)))
+                    || (!(qs->id & NGX_QUIC_STREAM_UNIDIRECTIONAL)
+                        && agg->seen_headers)))
             {
                 goto next;
             }
