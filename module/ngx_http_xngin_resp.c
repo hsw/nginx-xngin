@@ -40,8 +40,13 @@ static void    ngx_http_xngin_resp_timeout(ngx_event_t *ev);
 static void    ngx_http_xngin_resp_finalize_ev(ngx_event_t *ev);
 static void    ngx_http_xngin_resp_finalize(ngx_http_xngin_ctx_t *ctx,
                    ngx_int_t rc);
+static void    ngx_http_xngin_resp_finalize_now(ngx_http_xngin_ctx_t *ctx,
+                   ngx_int_t rc);
 static void    ngx_http_xngin_resp_stop(ngx_http_xngin_ctx_t *ctx,
                    ngx_int_t rc);
+static void    ngx_http_xngin_resp_settle(ngx_http_xngin_ctx_t *ctx,
+                   ngx_int_t rc);
+static ngx_int_t ngx_http_xngin_resp_void_copied(ngx_http_xngin_ctx_t *ctx);
 static void    ngx_http_xngin_resp_aio_wait(ngx_http_request_t *r);
 static ngx_int_t ngx_http_xngin_resp_dispatch(ngx_http_xngin_ctx_t *rctx);
 ngx_int_t      ngx_http_xngin_resp_fail(ngx_http_xngin_ctx_t *rctx,
@@ -867,23 +872,62 @@ static void
 ngx_http_xngin_resp_finalize(ngx_http_xngin_ctx_t *ctx, ngx_int_t rc)
 {
     ngx_http_request_t  *r = ctx->r;
+    ngx_uint_t           live;
+
+    if (ctx->resp_counted && !r->connection->error) {
+        live = (r->upstream != NULL && r->upstream->cleanup != NULL);
+
+        if (rc >= NGX_HTTP_SPECIAL_RESPONSE) {
+            /* the module answers in place of a held response (a
+               status-only deny, a special rc from a filter below): end
+               a still-running upstream first, as proxy_intercept_errors
+               does, or the rest of its body is passed on after the
+               page; and the page must not carry what the copy filter
+               still has of the original (resp_settle).  The hold ref
+               backs the finalize */
+            if (live) {
+                ngx_http_xngin_resp_stop(ctx, rc);
+            } else {
+                ngx_http_xngin_resp_settle(ctx, rc);
+            }
+            return;
+        }
+
+        if (rc == NGX_OK && !live && ctx->resp_sent && ctx->resp_sent_end
+            && (ctx->res_body_set || r->header_only))
+        {
+            /* a whole answer of the module's own replaced the response
+               (a body, or headers that end it), and no upstream is
+               left to stop — a cache hit, or one that finished: the
+               copy filter may still be reading the void original */
+            ngx_http_xngin_resp_settle(ctx, rc);
+            return;
+        }
+    }
+
+    ngx_http_xngin_resp_finalize_now(ctx, rc);
+}
+
+
+/* resp_finalize past the special-answer check: resp_settle ends here */
+static void
+ngx_http_xngin_resp_finalize_now(ngx_http_xngin_ctx_t *ctx, ngx_int_t rc)
+{
+    ngx_http_request_t  *r = ctx->r;
     ngx_connection_t    *c = r->connection;
     ngx_connection_t    *hc = ngx_http_xngin_h2_conn(r);
     ngx_uint_t           held = ctx->resp_counted;
 
     ctx->resp_counted = 0;
 
-    if (held && rc >= NGX_HTTP_SPECIAL_RESPONSE && !r->connection->error
-        && r->upstream != NULL && r->upstream->cleanup != NULL)
-    {
-        /* the module answers in place of a held upstream response (a
-           status-only deny): end the upstream first, as
-           proxy_intercept_errors does, or the rest of its body is
-           passed on after the page.  The hold ref backs the
-           finalize resp_stop runs (here again, the upstream gone) */
-        ctx->resp_counted = 1;
-        ngx_http_xngin_resp_stop(ctx, rc);
-        return;
+    if (ctx->resp_writer) {
+        /* one finalize for two refs, the hold's and the producer's
+           (resp_settle): drop the hold's */
+        ctx->resp_writer = 0;
+        if (held) {
+            r->main->count--;
+            held = 0;
+        }
     }
 
     if (r->upstream != NULL && r->upstream->cleanup != NULL
@@ -940,17 +984,7 @@ ngx_http_xngin_resp_finalize_ev(ngx_event_t *ev)
    own end would, so the answer still queued for a slow client drains.
    The cleanup finalizes with NGX_DONE, which drops upstream's own count
    ref and clears u->cleanup; the hold ref backs the finalize, or a
-   spare taken here when it is gone (counted as the hold's).
-
-   With aio_write the upstream's cache temp file write may still run in
-   a thread: its task lives in the request pool, and nothing else holds
-   the request for it — stock nginx never ends the upstream while it
-   writes (process_request returns on p->writing), and terminate waits
-   on a blocked request.  Finalizing now would free the pool under the
-   thread (keep-alive), or drop the count to 0 while blocked, after
-   which no one closes the request.  Keep the hold ref and finalize from
-   the write's completion handler, which calls r->write_event_handler:
-   upstream's own would re-enter the stopped event pipe */
+   spare taken here when it is gone (counted as the hold's) */
 static void
 ngx_http_xngin_resp_stop(ngx_http_xngin_ctx_t *ctx, ngx_int_t rc)
 {
@@ -963,23 +997,98 @@ ngx_http_xngin_resp_stop(ngx_http_xngin_ctx_t *ctx, ngx_int_t rc)
 
     (*r->upstream->cleanup)(r);
 
-    if (r->aio) {
-        ctx->resp_aio_rc = rc;
-        r->write_event_handler = ngx_http_xngin_resp_aio_wait;
-        return;
-    }
-
-    ngx_http_xngin_resp_finalize(ctx, rc);
+    ngx_http_xngin_resp_settle(ctx, rc);
 }
 
 
-/* r->write_event_handler while resp_stop waits for the stopped
-   upstream's aio write: the write's completion handler calls it, and
-   so may a client write event before then */
+/* EVENT-CONTEXT, the hold ref counted, nothing more to come from the
+   producer: finalize with rc once the request's file I/O is done and
+   the copy filter has no original left (resp_void_copied).
+
+   With aio_write the upstream's cache temp file write may still run in
+   a thread, and with aio threads the copy filter's read of an in-file
+   buf: the task lives in the request pool, and nothing else holds the
+   request for it — stock nginx never ends the upstream while it writes
+   (process_request returns on p->writing), and terminate waits on a
+   blocked request.  Finalizing now would free the pool under the
+   thread (keep-alive), or drop the count to 0 while blocked, after
+   which no one closes the request.  Keep the hold ref and finalize from
+   the I/O's completion handler, which calls r->write_event_handler:
+   upstream's own would re-enter the stopped event pipe */
+static void
+ngx_http_xngin_resp_settle(ngx_http_xngin_ctx_t *ctx, ngx_int_t rc)
+{
+    ngx_http_request_t  *r = ctx->r;
+
+    if (r->http_state == NGX_HTTP_WRITING_REQUEST_STATE
+        && r->write_event_handler != ngx_http_request_empty_handler
+        && r->write_event_handler != ngx_http_xngin_resp_aio_wait)
+    {
+        /* the producer's finalize found output buffered (a cache hit
+           whose file the copy filter still reads) and left
+           ngx_http_writer to close with its count ref.  The finalize
+           here stands in for it: the handler is replaced while parked,
+           and once the copy filter is drained nothing wakes it */
+        ctx->resp_writer = 1;
+    }
+
+    switch (ngx_http_xngin_resp_void_copied(ctx)) {
+
+    case NGX_AGAIN:
+        ctx->resp_aio_rc = rc;
+        r->write_event_handler = ngx_http_xngin_resp_aio_wait;
+        return;
+
+    case NGX_ERROR:
+        rc = NGX_ERROR;
+        break;
+    }
+
+    ngx_http_xngin_resp_finalize_now(ctx, rc);
+}
+
+
+/* the copy filter sits above this module's body filter, and may still
+   have bytes of the original body it has not passed down when the
+   module answers in its place: an in-file buf (temp or cache file)
+   whose aio read is in flight, or whose completed thread read nothing
+   has pulled on yet (the event pipe calls the filters again only for
+   new upstream data).  The next output — the answer's page among
+   them — would push those bytes on ahead of it.  Pull them through here, swallowed (resp_void), reading
+   what is left of the buf to discard it.  NGX_AGAIN while a read (or
+   another aio op of the request) is in flight: its completion handler
+   calls r->write_event_handler; resp_void stays set until then */
+static ngx_int_t
+ngx_http_xngin_resp_void_copied(ngx_http_xngin_ctx_t *ctx)
+{
+    ngx_http_request_t  *r = ctx->r;
+    ngx_int_t            rc;
+
+    rc = NGX_OK;
+
+    if (!r->aio && (r->buffered & NGX_HTTP_COPY_BUFFERED)) {
+        ctx->resp_void = 1;
+        rc = ngx_http_output_filter(r, NULL);
+    }
+
+    if (rc != NGX_ERROR && r->aio) {
+        return NGX_AGAIN;
+    }
+
+    ctx->resp_void = 0;
+
+    return (rc == NGX_ERROR) ? NGX_ERROR : NGX_OK;
+}
+
+
+/* r->write_event_handler while resp_settle waits for the request's aio
+   op: its completion handler calls it, and so may a client write event
+   before then */
 static void
 ngx_http_xngin_resp_aio_wait(ngx_http_request_t *r)
 {
     ngx_http_xngin_ctx_t  *ctx;
+    ngx_int_t              rc;
 
     if (r->aio) {
         return;
@@ -989,6 +1098,12 @@ ngx_http_xngin_resp_aio_wait(ngx_http_request_t *r)
     if (ctx == NULL || !ctx->resp_counted) {
         /* not expected: no hold ref to finalize with */
         ngx_http_finalize_request(r, NGX_ERROR);
+        return;
+    }
+
+    rc = ngx_http_xngin_resp_void_copied(ctx);
+    if (rc == NGX_AGAIN) {
+        /* the copy filter posted the next read */
         return;
     }
 
@@ -1002,7 +1117,9 @@ ngx_http_xngin_resp_aio_wait(ngx_http_request_t *r)
     r->write_event_handler = ngx_http_request_empty_handler;
     ngx_post_event(r->connection->write, &ngx_posted_events);
 
-    ngx_http_xngin_resp_finalize(ctx, ctx->resp_aio_rc);
+    ngx_http_xngin_resp_finalize_now(ctx,
+                                     rc == NGX_ERROR ? NGX_ERROR
+                                                     : ctx->resp_aio_rc);
 }
 
 
@@ -1747,6 +1864,14 @@ ngx_http_xngin_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
 
     if (ctx == NULL || r != r->main) {
         return ngx_http_xngin_next_body(r, in);
+    }
+
+    if (ctx->resp_void) {
+        /* resp_void_copied pulls the original the copy filter still
+           has: none of it goes on, and nothing is flushed — the
+           headers of the answer may not be out yet */
+        ngx_http_xngin_chain_consume(in);
+        return NGX_OK;
     }
 
     /* async tap: copy a prefix to the agent, pass everything on */

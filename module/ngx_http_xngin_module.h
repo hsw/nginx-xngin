@@ -705,6 +705,13 @@ struct ngx_http_xngin_ctx_s {
                                                 ended in last_buf (or
                                                 headers only) */
     unsigned                  resp_counted:1;/* hold's r->main->count ref */
+    unsigned                  resp_void:1;   /* the body filter swallows
+                                                all: the copy filter's
+                                                leftover original is
+                                                pulled through */
+    unsigned                  resp_writer:1; /* resp_settle took over
+                                                the producer's pending
+                                                ngx_http_writer */
     unsigned                  fail_keepalive:1; /* the fail-close 503 went
                                                 out keep-alive while the
                                                 upstream still ran */
@@ -735,8 +742,8 @@ struct ngx_http_xngin_ctx_s {
     ngx_chain_t             **resp_held_tail;
     size_t                    resp_held_len;
     ngx_int_t                 resp_aio_rc;   /* the finalize parked until
-                                                the stopped upstream's
-                                                aio write completes */
+                                                an aio write or read of
+                                                the request completes */
 };
 
 typedef struct {

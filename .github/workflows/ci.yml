@@ -81,7 +81,8 @@ jobs:
           # has no QUIC TLS API, so --with-http_v3_module won't
           # configure. h3 tests skip themselves (stacklib.HAVE_H3).
           # threads, file AIO and the debug log: the aio threads/on
-          # cases and the tests that count file reads in the debug log
+          # cases (they build their LD_PRELOAD shim with the runner's
+          # cc) and the tests that count file reads in the debug log
           # skip without them.
           ./configure --add-dynamic-module=$GITHUB_WORKSPACE/module \
                       --with-http_ssl_module --with-http_v2_module \
