@@ -597,9 +597,14 @@ ngx_http_xngin_body_chain_size(ngx_http_request_t *r)
         if (cl->buf == NULL) {
             continue;
         }
-        size += cl->buf->in_file
-                ? cl->buf->file_last - cl->buf->file_pos
-                : (off_t) (cl->buf->last - cl->buf->pos);
+        if (cl->buf->in_file) {
+            size += cl->buf->file_last - cl->buf->file_pos;
+
+        } else if (cl->buf->pos != NULL && cl->buf->last != NULL) {
+            /* a data-less buf (the terminal last_buf of a chunked
+               body) has NULL pointers: zero bytes, no subtraction */
+            size += cl->buf->last - cl->buf->pos;
+        }
     }
 
     return size;
@@ -748,12 +753,21 @@ ngx_http_xngin_send_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
         /* an empty chunked body, or xngin_body_max 0: the NOTIFY said
            HAS_BODY, so the stream still ends with an empty LAST
            (TRUNCATED under the zero cap), as streamed */
-        return ngx_http_xngin_conn_queue(ctx->conn, XNAP_FRAME_BODY,
-                                         XNAP_FL_BODY_LAST
-                                         | (trunc ? XNAP_FL_BODY_TRUNCATED
-                                                  : 0),
-                                         ctx->stream_id, ctx->frame_id++,
-                                         NULL, 0);
+        if (ngx_http_xngin_conn_queue(ctx->conn, XNAP_FRAME_BODY,
+                                      XNAP_FL_BODY_LAST
+                                      | (trunc ? XNAP_FL_BODY_TRUNCATED
+                                               : 0),
+                                      ctx->stream_id, ctx->frame_id,
+                                      NULL, 0)
+            != NGX_OK)
+        {
+            return NGX_ERROR;
+        }
+
+        /* the id is used only once the frame is queued: the caller's
+           ABORT takes the next one, with no gap (SPEC 3.4) */
+        ctx->frame_id++;
+        return NGX_OK;
     }
 
     /* frame payload must fit the negotiated max-frame-size */
@@ -801,7 +815,7 @@ ngx_http_xngin_send_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
             last = pos + flen;
         }
 
-        if (pos >= last) {
+        if (pos == NULL || pos >= last) {
             continue;
         }
 
@@ -820,12 +834,13 @@ ngx_http_xngin_send_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
 
             if (ngx_http_xngin_conn_queue_ref(ctx->conn, XNAP_FRAME_BODY,
                                               flags, ctx->stream_id,
-                                              ctx->frame_id++, pos, n,
+                                              ctx->frame_id, pos, n,
                                               r->pool)
                 != NGX_OK)
             {
                 return NGX_ERROR;
             }
+            ctx->frame_id++;
             pos += n;
         }
     }
@@ -3288,6 +3303,13 @@ ngx_http_xngin_hdr_first(ngx_http_request_t *r, ngx_str_t *name)
  * the new body through it would replace the parent's body, and every
  * later subrequest's, with this one's.  Such a subrequest gets its own
  * copy of the body object first.
+ *
+ * freenginx: after an unbuffered read (proxy_request_buffering off,
+ * rb->no_buffering) every later ngx_http_read_client_request_body call
+ * sets discard_body and clears rb->bufs.  In an error_page hop the
+ * hop's proxy makes that call after this step, so a replacement
+ * installed there is dropped and the upstream gets the request with
+ * no body.  Later agent steps still see the replacement.
  */
 void
 ngx_http_xngin_apply_req_body(ngx_http_request_t *r,

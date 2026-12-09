@@ -153,6 +153,13 @@ python3 -m pytest test/cases -q
   it clear; `r->main->reading_body` stays set until the unbuffered read
   completes (freenginx clears it and `rb->bufs` at that call).
   `ngx_http_xngin_body_chain` gives no body while either is set.
+  freenginx clears `rb->bufs` at EVERY later read call after an
+  unbuffered read (`rb->no_buffering`, request_body.c), even one that
+  completed: a `req-body` replacement installed in an `error_page` hop
+  reaches the hop's later agent steps, but the hop's proxy then reads
+  the body, the replacement is dropped and the upstream gets the
+  request with no body (no Content-Length, no body bytes). Stock nginx
+  and Angie keep it and send it.
 - AF_UNIX sun_path is ~104 bytes on macOS — keep test socket paths in /tmp.
 - `ngx_str_set` with a ternary doesn't compile; branch explicitly.
 - Verdict cache uses engine-side `xngin_cache_key` — agent only supplies ttl.
