@@ -250,6 +250,24 @@ def rules(res_default=None, res_rules=None, default=None, req_rules=None,
     return r
 
 
+def res_notifies(st):
+    """http-response NOTIFYs in a stub stats snapshot"""
+    return st.get("res_notifies", 0)
+
+
+def req_notifies(st):
+    """http-request NOTIFYs in a stub stats snapshot"""
+    return st.get("notifies", 0) - res_notifies(st)
+
+
+def hits(s):
+    """the backend's request count, through a plain
+    `location = /__hits__ { proxy_pass http://backend; }`"""
+    st, _, body = s.request("/__hits__")
+    assert st == 200
+    return json.loads(body)["hits"]
+
+
 def dead_sock(tag):
     """a unix socket no agent listens on (a dead group member); *tag*
     (a port, or an `addr:port` whose port is used) keeps the stacks of

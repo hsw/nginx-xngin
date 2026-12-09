@@ -17,6 +17,7 @@ import socket
 import time
 
 import stacklib
+from resp_path_util import req_notifies
 
 ALLOW = {"default": {"action": "allow"}, "rules": []}
 ASYNC_BODY = ("xngin_mode async; xngin_body_inspect on; "
@@ -26,10 +27,6 @@ ASYNC_BODY = ("xngin_mode async; xngin_body_inspect on; "
 def _wait(agent, pred, timeout=3.0):
     """Poll the stub's stats file; returns the last snapshot."""
     return stacklib.poll(agent.stats, pred, timeout)
-
-
-def _req_notifies(st):
-    return st.get("notifies", 0) - st.get("res_notifies", 0)
 
 
 def test_async_body_discarded_by_static_location_aborts(stack, tmp_path):
@@ -46,7 +43,7 @@ def test_async_body_discarded_by_static_location_aborts(stack, tmp_path):
                                   "application/x-www-form-urlencoded"})
     assert st == 405
     st = _wait(s.agents[0], lambda x: x.get("aborts", 0) >= 1)
-    assert _req_notifies(st) == 1
+    assert req_notifies(st) == 1
     assert st["aborts"] == 1, "async body stream left open on the agent"
     assert st["bodies"] == 0 and st["verdicts"] == 0
 
@@ -61,7 +58,7 @@ def test_async_body_client_gone_mid_upload_aborts(stack):
                   b"Content-Type: application/x-www-form-urlencoded\r\n"
                   b"Content-Length: 100000\r\n\r\n" + b"a=" + b"1" * 4000)
         st = _wait(s.agents[0], lambda x: x.get("bodies", 0) >= 1)
-        assert _req_notifies(st) == 1 and st["bodies"] >= 1
+        assert req_notifies(st) == 1 and st["bodies"] >= 1
     finally:
         c.close()
     st = _wait(s.agents[0], lambda x: x.get("aborts", 0) >= 1)
@@ -83,7 +80,7 @@ def test_async_body_over_cap_413_aborts(stack):
                   b"Transfer-Encoding: chunked\r\n\r\n"
                   b"200\r\n" + b"a" * 0x200 + b"\r\n")
         st = _wait(s.agents[0], lambda x: x.get("bodies", 0) >= 1)
-        assert _req_notifies(st) == 1 and st["bodies"] >= 1
+        assert req_notifies(st) == 1 and st["bodies"] >= 1
         c.sendall(b"800\r\n" + b"b" * 0x800 + b"\r\n0\r\n\r\n")
         resp = b""
         while b"\r\n" not in resp:
@@ -117,6 +114,6 @@ def test_async_body_completed_stream_not_aborted(stack):
     finally:
         c.close()
     st = _wait(s.agents[0], lambda x: x.get("verdicts", 0) >= 2)
-    assert _req_notifies(st) == 2 and st["verdicts"] == 2
+    assert req_notifies(st) == 2 and st["verdicts"] == 2
     time.sleep(0.6)
     assert s.agents[0].fresh_stats()["aborts"] == 0

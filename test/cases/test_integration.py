@@ -16,6 +16,7 @@ import pytest
 import h2fp as h2
 import stacklib
 import xnap
+from resp_path_util import hits
 from resp_tap_util import wait_stats
 
 requires_h2 = pytest.mark.skipif(
@@ -550,8 +551,7 @@ def test_conn_fail_no_duplicate_upstream(stack):
          "verdict": {"action": "allow"},
          "behavior": {"delay_ms": 600}}]}
     s = stack(agents_rules=[rules], timeout="200ms", fail="open").start()
-    _, _, body = s.request("/__hits__")
-    base = json.loads(body)["hits"]
+    base = hits(s)
 
     def kill():
         time.sleep(0.2)   # mid-verdict
@@ -565,9 +565,7 @@ def test_conn_fail_no_duplicate_upstream(stack):
     assert st == 200
     t.join()
     time.sleep(0.7)   # past xngin_timeout — the stale timer fired if left
-    st, _, body = s.request("/__hits__")
-    assert st == 200
-    assert json.loads(body)["hits"] == base + 1
+    assert hits(s) == base + 1
 
 
 def test_nested_location_inherits_xngin(stack):

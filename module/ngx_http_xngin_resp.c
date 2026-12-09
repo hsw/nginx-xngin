@@ -192,6 +192,8 @@ static ngx_command_t ngx_http_xngin_filter_commands[] = {
 };
 
 
+/* r->ctx slot reserved for the main mark: see
+   ngx_http_xngin_main_mark_handler (ngx_http_xngin_module.c) */
 ngx_module_t ngx_http_xngin_filter_module = {
     NGX_MODULE_V1,
     &ngx_http_xngin_filter_module_ctx,     /* module context */

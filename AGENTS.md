@@ -696,6 +696,27 @@ python3 -m pytest test/cases -q
   "valid, then wrong-typed" pair). Wrong-type
   tests need well-formed values: the KVL pre-walk fails a verdict whose
   KVL value does not decode as one (err=proto), whatever its name.
+- `rewrite` (any flag, server or location level, identity too) sets
+  `r->internal` but keeps `r->ctx`. Internal redirects
+  (`ngx_http_internal_redirect`, `ngx_http_named_location`: error_page,
+  try_files, index, X-Accel-Redirect, post_action, njs) set it AND zero
+  `r->ctx`; a subrequest starts with a zeroed `ctx`. POST_READ runs
+  once per main request (internal ones enter at
+  `server_rewrite_index`). So `r->internal` alone cannot tell a rewrite
+  from a hop: when some location has `xngin_internal off`
+  (`mmcf->internal_off`, the one main-conf flag set in merge_loc_conf
+  rather than derived at postconfiguration — every merge precedes
+  postconfiguration), a POST_READ handler stores a static sentinel in
+  `ngx_http_xngin_filter_module`'s ctx slot, and `off` skips only
+  `r != r->main` or (`r->internal` and not
+  `ngx_http_xngin_main_marked`). That slot is reserved for the mark:
+  only the `ngx_http_xngin_main_mark_set`/`_marked` accessor pair in
+  ngx_http_xngin_module.c touches it — never store a ctx there, never
+  read it as one. Phase handlers run in
+  reverse push order: a module whose postconfiguration runs after
+  ours has its POST_READ handler run first, and its `NGX_OK` ends the
+  phase before the mark (stock realip declines) — `off` then skips
+  rewritten requests again.
 
 ## dist pipeline (packaging/)
 Local cell repro: `docker run --rm -v $PWD:/src:ro -v /tmp/out:/out

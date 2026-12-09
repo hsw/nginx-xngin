@@ -83,7 +83,7 @@ defaults.
 | `xngin_cache_key` | engine-side verdict-cache key template |
 | `xngin_header_include` / `xngin_header_exclude` | per-vhost header hygiene toward the agent |
 | `xngin_ja4h_inspect` | per-request JA4H in the NOTIFY; `off` on vhosts behind another proxy |
-| `xngin_internal` | skip subrequests/internal redirects |
+| `xngin_internal` | `off` skips request inspection of subrequests and internal redirects (`error_page`, `try_files`, named locations); rewritten requests are still inspected |
 
 ## Telling the agent which policy applies
 

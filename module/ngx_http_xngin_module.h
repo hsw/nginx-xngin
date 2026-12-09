@@ -222,6 +222,7 @@ typedef ngx_http_core_loc_conf_t  ngx_http_xngin_loc_t;
 #define XNAP_TAP_TIMEOUT    10000
 
 extern ngx_module_t ngx_http_xngin_module;
+extern ngx_module_t ngx_http_xngin_filter_module;
 
 /* ---------- codec ---------- */
 
@@ -787,6 +788,8 @@ typedef struct {
     ngx_array_t              *hdr_vars;
     unsigned                  timing:1;   /* a $xngin_*_us var is
                                              configured → measure */
+    unsigned                  internal_off:1; /* some location has
+                                                 xngin_internal off */
 } ngx_http_xngin_main_conf_t;
 
 typedef struct {

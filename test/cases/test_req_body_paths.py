@@ -15,7 +15,7 @@ import time
 import pytest
 
 import stacklib
-from resp_path_util import chunk, raw_exchange, split_responses
+from resp_path_util import chunk, hits, raw_exchange, split_responses
 from resp_tap_util import wait_stats
 
 ALLOW = {"default": {"action": "allow"}, "rules": []}
@@ -592,12 +592,6 @@ PLAIN = ("location = /__hits__ { proxy_pass http://backend; }\n"
          "location /plain/ { proxy_pass http://backend; }\n")
 
 
-def _hits(s):
-    st, _, body = s.request("/__hits__")
-    assert st == 200
-    return json.loads(body)["hits"]
-
-
 @pytest.mark.parametrize("fail", ["close", "open"])
 def test_agent_dies_mid_upload_fail_policy_after_upload(stack, fail):
     """The agent dies while a body streams to it.  The body cannot be
@@ -610,7 +604,7 @@ def test_agent_dies_mid_upload_fail_policy_after_upload(stack, fail):
               loc_extra="xngin_body_inspect on; xngin_body_max 16k;",
               loc_blocks=PLAIN).start()
     a = s.agents[0]
-    hits = _hits(s)
+    h0 = hits(s)
     body = b"".join(b"%05d." % i for i in range(1000))[:6000]
     c = socket.create_connection(("127.0.0.1", s.listen_port), timeout=5)
     try:
@@ -653,7 +647,7 @@ def test_agent_dies_mid_upload_fail_policy_after_upload(stack, fail):
     assert [ln.split(" act=")[0] for ln in log.splitlines()
             if "err=down" in ln] == [str(resps[0][0])], log
     # the upstream saw /plain/next, and /up only when failing open
-    assert _hits(s) == hits + (1 if fail == "close" else 2)
+    assert hits(s) == h0 + (1 if fail == "close" else 2)
 
 
 # ---- a chain step that fails inline ----
@@ -713,14 +707,14 @@ def test_chain_step_over_frame_cap_fails_close(stack):
     once, step 2 is never asked, the upstream never sees the request,
     and step 1's agent conn stays up."""
     s = _chain_stack(stack, "fail=close")
-    hits = _hits(s)
+    h0 = hits(s)
     conns = [_conn_ids(a) for a in s.agents]
     st, _, _ = _post_inline(s.listen_port, b"harmless")
     assert st == 503
     log = s.wait_log("err=down")
     assert [ln.split(" rtt=")[0] for ln in log.splitlines()
             if "err=down" in ln] == ["503 act=- score=0 err=down"], log
-    assert _hits(s) == hits
+    assert hits(s) == h0
     for a, before in zip(s.agents, conns):
         stats = a.fresh_stats()
         assert stats.get("notifies", 0) == 0, stats
@@ -734,14 +728,14 @@ def test_chain_step_over_frame_cap_fails_open(stack):
     agent gets nothing and its conn stays up.  $xngin_error keeps the
     failed step's down."""
     s = _chain_stack(stack, "fail=open")
-    hits = _hits(s)
+    h0 = hits(s)
     conns = _conn_ids(s.agents[0])
     st, _, _ = _post_inline(s.listen_port, b"evil")
     assert st == 403
     st, _, body = _post_inline(s.listen_port, b"harmless")
     assert st == 200
     assert json.loads(body)["body"] == "harmless"
-    assert _hits(s) == hits + 1
+    assert hits(s) == h0 + 1
     stats = s.agents[1].fresh_stats()
     assert stats.get("notifies", 0) == 2, stats
     assert stats["last_body"] == "harmless"
