@@ -907,52 +907,97 @@ def test_types_match_local_response(stack, mode):
 
 
 @pytest.mark.parametrize("mode", ["async", "on"])
-def test_types_param_entry_warns_never_matches(stack, mode):
+def test_types_param_entry_normalized(stack, mode):
     """a list entry with a parameter or trailing whitespace loads with
-    a warning (startup error log and `nginx -t`) and never matches, not
-    even the identical upstream value or a local `default_type "image/png "`,
-    which the bare entry matches.  An entry with an inner space is its
-    own media type: no warning, it matches that value"""
+    a warning (startup error log and `nginx -t`) and lists its media
+    type: it matches that type with any parameters or none, also a
+    local `default_type "image/png "`.  Entries equal after the cut are
+    duplicates nginx skips with its own warning; `"*;x"` is `*`.  An
+    entry with an inner space is its own media type: no warning"""
     routes = {"/t/semi": {"headers": {"Content-Type": "text/html;foo=bar"},
                           "body": HTML},
+              "/t/bare": {"headers": {"Content-Type": "text/html"},
+                          "body": HTML},
+              "/t/other": {"headers": {"Content-Type": "TEXT/HTML; b=c"},
+                           "body": HTML},
               "/t/sp": {"headers": {"Content-Type": "text/plain; a=b"},
                         "body": HTML},
               "/t/json": {"headers": {"Content-Type": "application/json"},
                           "body": HTML},
+              "/t/jsonp": {"headers": {
+                  "Content-Type": "application/json; profile=y"},
+                  "body": HTML},
+              "/t/css": {"headers": {"Content-Type": "text/css"},
+                         "body": HTML},
               "/t/isp": {"headers": {"Content-Type": "text/ x"},
+                         "body": HTML},
+              "/t/xml": {"headers": {"Content-Type": "application/xml"},
                          "body": HTML}}
     be = Backend(routes)
-    png = ("location = /l/{} {{ xngin_group waf; {} "
-           'default_type "image/png "; return 200 "png"; }}\n')
+    loc = ("location = /l/{} {{ xngin_group waf; {} "
+           'default_type "{}"; return 200 "png"; }}\n')
     try:
         s = stack(agents_rules=[ALLOW], loc_blocks=_loc(be.port, _mode_extra(
             mode, 'xngin_response_types "text/html;foo=bar" '
                   '"text/plain; a=b" "image/png " application/json '
-                  '"text/ x";'))
-                  + png.format("q", _mode_extra(
-                      mode, 'xngin_response_types "image/png ";'))
-                  + png.format("b", _mode_extra(
-                      mode, "xngin_response_types image/png;"))
+                  '"application/json; profile=x" "TEXT/CSS ;q=1" '
+                  'text/css "text/ x";'))
+                  + loc.format("q", _mode_extra(
+                      mode, 'xngin_response_types "image/png ";'),
+                      "image/png ")
+                  + loc.format("b", _mode_extra(
+                      mode, "xngin_response_types image/png;"),
+                      "image/png; a=b")
+                  + loc.format("s", _mode_extra(
+                      mode, 'xngin_response_types "*;x";'), "image/gif")
                   ).start()
         rc, err = s.nginx_t()
         assert rc == 0, err
         for log in (s.error_log(), err):
-            for e in ("text/html;foo=bar", "text/plain; a=b", "image/png "):
-                msg = (f'xngin: "xngin_response_types" entry "{e}" has a '
-                       'parameter or trailing whitespace and never matches')
+            for e, mt in (("text/html;foo=bar", "text/html"),
+                          ("text/plain; a=b", "text/plain"),
+                          ("image/png ", "image/png"),
+                          ("application/json; profile=x",
+                           "application/json"),
+                          ("TEXT/CSS ;q=1", "TEXT/CSS"),
+                          ("*;x", "*")):
+                msg = (f'xngin: "xngin_response_types" entry "{e}" is '
+                       f'read as "{mt}": parameters and trailing '
+                       'whitespace are ignored')
                 assert [ln for ln in log.splitlines()
                         if msg in ln and "[warn]" in ln], (e, log)
-            assert "\"application/json\" has" not in log, log
-            assert "\"text/ x\" has" not in log, log
-            assert "\"image/png\" has" not in log, log
-        for u in ("/t/semi", "/t/sp", "/l/q", "/t/json", "/t/isp", "/l/b"):
+            for d in ("application/json", "text/css"):
+                assert f'duplicate MIME type "{d}"' in log, (d, log)
+            for e in ("application/json", "text/css", "text/ x",
+                      "image/png"):
+                assert f'entry "{e}" is read' not in log, (e, log)
+        # the uninspected one first: one agent conn, see _inspected
+        uris = ["/t/xml"] + [u for u in routes if u != "/t/xml"]
+        for u in uris + ["/l/q", "/l/b", "/l/s"]:
             st, _, body, _ = raw_get(s.listen_port, u)
             want = b"png" if u.startswith("/l/") else HTML
             assert st == 200 and body == want, (u, st)
-        got = _inspected(s, ["/t/json", "/t/isp", "/l/b"])
-        assert got["/l/b"]["content_type"] == "image/png ", got
+        got = _inspected(s, uris[1:] + ["/l/q", "/l/b", "/l/s"])
+        for u in uris[1:]:
+            assert got[u]["content_type"] == routes[u]["headers"][
+                "Content-Type"], (u, got[u])
+        assert got["/l/q"]["content_type"] == "image/png ", got
+        assert got["/l/b"]["content_type"] == "image/png; a=b", got
     finally:
         be.close()
+
+
+@pytest.mark.parametrize("entry", [";x=y", " ", ""],
+                         ids=["param", "space", "empty"])
+def test_types_entry_without_media_type_fails(stack, entry):
+    """an entry with no media type before its parameters lists nothing:
+    the config fails instead of loading a list that never matches it"""
+    s = stack(agents_rules=[ALLOW], loc_blocks=_loc(1, _mode_extra(
+        "async", f'xngin_response_types text/html "{entry}";')))
+    rc, err = s.nginx_t()
+    assert rc != 0, err
+    assert (f'xngin: "xngin_response_types" entry "{entry}" has no media '
+            'type') in err, err
 
 
 @pytest.mark.parametrize("mode", ["async", "on"])

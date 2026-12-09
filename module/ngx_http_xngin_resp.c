@@ -1468,7 +1468,7 @@ ngx_http_xngin_ct_byteranges(ngx_str_t *ct)
 /* the media type of a Content-Type value: the bytes before the first
    `;`, trailing SP/HTAB trimmed (RFC 9110 8.3.1: parameters are not
    part of it).  The type list, the SSE/gRPC skip and the config-time
-   check of xngin_response_types entries all use it */
+   normalization of xngin_response_types entries all use it */
 void
 ngx_http_xngin_media_type(ngx_str_t *ct, ngx_str_t *mt)
 {

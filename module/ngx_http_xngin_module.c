@@ -1464,10 +1464,12 @@ ngx_http_xngin_res_range(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 }
 
 
-/* xngin_response_types: ngx_http_types_slot, plus a warning for an
-   entry that can never match: one that is not its own media type (has
-   a parameter or trailing whitespace), as responses are matched on the
-   media type (resp.c test_type) */
+/* xngin_response_types: ngx_http_types_slot on each entry's media type
+   (resp.c test_type matches responses on it): parameters and trailing
+   whitespace are cut off with a warning, so `"application/json;
+   profile=x"` lists application/json.  An entry with no media type
+   (`";x=y"`, `""`) fails the config.  Entries equal after the cut are
+   duplicates, which the slot skips with a warning */
 static char *
 ngx_http_xngin_res_types(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 {
@@ -1478,12 +1480,23 @@ ngx_http_xngin_res_types(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     for (i = 1; i < cf->args->nelts; i++) {
         ngx_http_xngin_media_type(&value[i], &mt);
 
+        if (mt.len == 0) {
+            ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                               "xngin: \"xngin_response_types\" entry "
+                               "\"%V\" has no media type", &value[i]);
+            return NGX_CONF_ERROR;
+        }
+
         if (mt.len != value[i].len) {
             ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
                                "xngin: \"xngin_response_types\" entry "
-                               "\"%V\" has a parameter or trailing "
-                               "whitespace and never matches, list the "
-                               "bare media type", &value[i]);
+                               "\"%V\" is read as \"%V\": parameters "
+                               "and trailing whitespace are ignored",
+                               &value[i], &mt);
+
+            /* mt is a prefix of the entry: the slot lowercases it in
+               place and NUL-terminates it at the new length */
+            value[i].len = mt.len;
         }
     }
 

@@ -372,9 +372,10 @@ Notes:
   behind the tap bytes it has already received.
 - `xngin_enable off` does not stop a tap; `xngin_response off` does.
 - `xngin_response_types` matches the media type before any parameter,
-  case-insensitive (`nginx -t` warns about an entry with a parameter,
-  which never matches). Unlisted or missing types, and an empty media
-  type such as `;x=y`, pass untapped; use `*` to tap every type.
+  case-insensitive. An entry with a parameter lists its media type
+  (`nginx -t` warns that the parameter is ignored). Unlisted or
+  missing types, and an empty media type such as `;x=y`, pass
+  untapped; use `*` to tap every type.
 - The module never reads a file for the tap. A buffered proxied body
   (a `proxy_cache` miss and a body that spills to a temp file
   included) is copied as nginx reads it from the upstream. With

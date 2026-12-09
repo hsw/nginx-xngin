@@ -590,7 +590,10 @@ python3 -m pytest test/cases -q
   media type (`ngx_http_xngin_media_type` / `ngx_http_xngin_test_type`,
   resp.c), lowercased into a stack copy: `ngx_http_merge_types` builds
   the list hash with 64-byte buckets, so no entry is longer than 46
-  bytes on 64-bit (54 on 32-bit).
+  bytes on 64-bit (54 on 32-bit). Configured entries are cut to their
+  media type the same way before `ngx_http_types_slot`, which
+  lowercases and NUL-terminates the arg in place and only warns on a
+  duplicate (two entries equal after the cut load fine).
 - "Was a variable referenced in config?" → `cmcf->variables` (indexed
   vars — every `ngx_http_get_variable_index` caller lands there, incl.
   `ngx_http_compile_complex_value` inside `xngin_var`), NOT
