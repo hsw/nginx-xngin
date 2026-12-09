@@ -8,6 +8,7 @@ static ngx_int_t ngx_http_xngin_chain_next(ngx_http_request_t *r,
                 ngx_http_xngin_loc_conf_t *lcf);
 static ngx_int_t ngx_http_xngin_body_in_mem(ngx_http_request_t *r);
 static ngx_int_t ngx_http_xngin_body_partial(ngx_http_request_t *r);
+static ngx_chain_t *ngx_http_xngin_body_chain(ngx_http_request_t *r);
 static ngx_int_t ngx_http_xngin_hdr_set(ngx_http_request_t *r,
                 ngx_str_t *name, ngx_str_t *value);
 ngx_int_t    ngx_http_xngin_hdr_unset(ngx_http_request_t *r,
@@ -585,14 +586,9 @@ ngx_http_xngin_build_notify(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
 static ngx_int_t
 ngx_http_xngin_body_in_mem(ngx_http_request_t *r)
 {
-    ngx_http_request_body_t *rb = r->request_body;
-    ngx_chain_t             *cl;
+    ngx_chain_t  *cl;
 
-    if (rb == NULL) {
-        return 0;
-    }
-
-    for (cl = rb->bufs; cl; cl = cl->next) {
+    for (cl = ngx_http_xngin_body_chain(r); cl; cl = cl->next) {
         if (cl->buf == NULL) {
             continue;
         }
@@ -604,18 +600,40 @@ ngx_http_xngin_body_in_mem(ngx_http_request_t *r)
         }
     }
 
-    /* never rb->buf: rb->bufs is NULL with data there only mid-read
-       after a spill or after a failed read, and then it holds raw wire
-       bytes (chunk framing, undecoded data, a pipelined request) */
-
     return 0;
+}
+
+
+/* the body from its start: rb->bufs, never rb->buf, which can hold raw
+   wire bytes (see AGENTS.md).  After a spill nginx moves rb->bufs into
+   the temp file and empties it; only a read that completes links the
+   file back in front.  A failed read leaves just the chunks saved
+   since the spill: not the body's start, so no body */
+static ngx_chain_t *
+ngx_http_xngin_body_chain(ngx_http_request_t *r)
+{
+    ngx_http_request_body_t *rb = r->request_body;
+
+    if (rb == NULL) {
+        return NULL;
+    }
+
+    if (rb->temp_file && rb->temp_file->file.offset > 0
+        && ngx_http_xngin_body_partial(r)
+        && !(rb->bufs && rb->bufs->buf && rb->bufs->buf->in_file))
+    {
+        return NULL;
+    }
+
+    return rb->bufs;
 }
 
 
 /* the body read stopped part-way: nginx failed it (bad chunk 400,
    client_max_body_size 413) and error_page kept the request alive.
-   rb then holds only the prefix saved so far; nginx itself treats a
-   body as read once rest is 0 and the last buf saved */
+   rb->bufs then holds only what was saved so far (after a spill: not
+   the start, see body_chain); nginx itself treats a body as read once
+   rest is 0 and the last buf saved */
 static ngx_int_t
 ngx_http_xngin_body_partial(ngx_http_request_t *r)
 {
@@ -630,7 +648,7 @@ ngx_http_xngin_send_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
 {
     ngx_http_request_body_t     *rb = r->request_body;
     ngx_http_xngin_loc_conf_t   *lcf;
-    ngx_chain_t                 *cl;
+    ngx_chain_t                 *body, *cl;
     size_t                       chunk_max, n, flen, remaining = 0;
     ssize_t                      nrd;
     u_char                      *pos, *last;
@@ -641,14 +659,10 @@ ngx_http_xngin_send_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
         return NGX_OK;
     }
 
-    /* the body is rb->bufs alone (see body_in_mem): with it empty the
-       NOTIFY already announced the body as absent or truncated */
-    if (rb->bufs == NULL) {
-        return NGX_OK;
-    }
+    body = ngx_http_xngin_body_chain(r);
 
     /* count bytes so LAST lands on the final chunk */
-    for (cl = rb->bufs; cl; cl = cl->next) {
+    for (cl = body; cl; cl = cl->next) {
         if (cl->buf == NULL) {
             continue;
         }
@@ -678,7 +692,7 @@ ngx_http_xngin_send_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
     /* frame payload must fit the negotiated max-frame-size */
     chunk_max = ngx_http_xngin_chunk_max(ctx->conn);
 
-    for (cl = rb->bufs; cl && remaining; cl = cl->next) {
+    for (cl = body; cl && remaining; cl = cl->next) {
         if (cl->buf == NULL) {
             continue;
         }

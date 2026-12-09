@@ -127,12 +127,17 @@ python3 -m pytest test/cases -q
   It returns NGX_AGAIN/NGX_DONE when reading is pending.
 - Request body lands in `rb->bufs` chain: every successful read links its
   data there through the save filter, single-buf mode included.
-  `rb->bufs` is NULL with data in `rb->buf` only mid-read after a spill
-  to the temp file and after a failed read (bad chunk 400, 413;
-  freenginx clears `rb->bufs` on every failed read) — then `rb->buf`
-  holds raw wire bytes: chunk framing, undecoded data, a pipelined
-  request. Never use `rb->buf` as body data (an `error_page` hop once
-  forwarded it to the agent and the upstream).
+  `rb->bufs` is NULL with data in `rb->buf` mid-read after a spill to
+  the temp file, after a failed read (bad chunk 400, 413; freenginx
+  clears `rb->bufs` on every failed read) and after an unbuffered
+  upstream send (`proxy_request_buffering off`: ngx_http_upstream sets
+  `request_body->bufs = NULL`) — then `rb->buf` holds raw wire bytes:
+  chunk framing, undecoded data, a pipelined request. Never use
+  `rb->buf` as body data (an `error_page` hop once forwarded it to the
+  agent and the upstream). After a spill a later read saves into
+  `rb->bufs` again and only a completed read links the file part in
+  front (an `in_file` buf): a failed read leaves just the post-spill
+  chunks there, which `body_chain` (req.c) takes for no body.
 - AF_UNIX sun_path is ~104 bytes on macOS — keep test socket paths in /tmp.
 - `ngx_str_set` with a ternary doesn't compile; branch explicitly.
 - Verdict cache uses engine-side `xngin_cache_key` — agent only supplies ttl.
