@@ -50,7 +50,6 @@ static char *ngx_http_xngin_group_arg(ngx_conf_t *cf, ngx_str_t *field,
 
 
 static ngx_int_t ngx_http_xngin_handler(ngx_http_request_t *r);
-static ngx_int_t ngx_http_xngin_main_mark_handler(ngx_http_request_t *r);
 static ngx_int_t ngx_http_xngin_range_strip(ngx_http_request_t *r,
     ngx_http_xngin_loc_conf_t *lcf);
 static void ngx_http_xngin_body_post(ngx_http_request_t *r);
@@ -643,6 +642,12 @@ ngx_http_xngin_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
 
     /* resolve group names → group pointers */
     mmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_xngin_module);
+
+    /* every merge precedes postconfiguration (ngx_http_block), which
+       registers the main mark only when this is set */
+    if (!conf->internal_req) {
+        mmcf->internal_off = 1;
+    }
 
     tap = (conf->response == XNAP_RESP_ASYNC);
 
@@ -1764,7 +1769,10 @@ ngx_http_xngin_subrequest_handler(ngx_http_request_t *r)
    enter the phase engine at server_rewrite_index.  The mark lives in
    the filter module's ctx slot, which holds nothing else: the main
    module's slot means "resolved ctx" to every reader, and a request
-   variable would survive the hops */
+   variable would survive the hops.  Registered only when some location
+   has xngin_internal off.  A POST_READ handler of a module whose
+   postconfiguration runs after ours runs first, and its NGX_OK ends the
+   phase before the mark: off then skips rewritten requests again */
 static ngx_uint_t  ngx_http_xngin_main_mark;
 
 static ngx_int_t
@@ -1774,6 +1782,14 @@ ngx_http_xngin_main_mark_handler(ngx_http_request_t *r)
                      ngx_http_xngin_filter_module);
 
     return NGX_DECLINED;
+}
+
+
+static ngx_inline ngx_uint_t
+ngx_http_xngin_main_marked(ngx_http_request_t *r)
+{
+    return ngx_http_get_module_ctx(r, ngx_http_xngin_filter_module)
+           == &ngx_http_xngin_main_mark;
 }
 
 
@@ -1831,12 +1847,14 @@ ngx_http_xngin_init(ngx_conf_t *cf)
         }
     }
 
-    h = ngx_array_push(&cmcf->phases[NGX_HTTP_POST_READ_PHASE].handlers);
-    if (h == NULL) {
-        return NGX_ERROR;
-    }
+    if (mmcf->internal_off) {
+        h = ngx_array_push(&cmcf->phases[NGX_HTTP_POST_READ_PHASE].handlers);
+        if (h == NULL) {
+            return NGX_ERROR;
+        }
 
-    *h = ngx_http_xngin_main_mark_handler;
+        *h = ngx_http_xngin_main_mark_handler;
+    }
 
     h = ngx_array_push(&cmcf->phases[NGX_HTTP_ACCESS_PHASE].handlers);
     if (h == NULL) {
@@ -2577,12 +2595,11 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
        resolved ctx is planted for the header filter to pick up.  A
        rewrite sets r->internal too, yet the request is no hop: its
        main mark survives (see ngx_http_xngin_main_mark_handler) and it
-       is inspected */
+       is inspected.  A subrequest never has the mark either; the
+       r != r->main term spells that case out */
     if (!lcf->internal_req
         && (r != r->main
-            || (r->internal
-                && ngx_http_get_module_ctx(r, ngx_http_xngin_filter_module)
-                   == NULL)))
+            || (r->internal && !ngx_http_xngin_main_marked(r))))
     {
         if (lcf->response != XNAP_RESP_ON) {
             return NGX_DECLINED;

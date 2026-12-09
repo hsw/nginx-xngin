@@ -10,6 +10,7 @@ raw_exchange / split_responses: client side for wire-level checks
 (pipelined requests over one socket, framing parsed by hand).
 """
 
+import json
 import os
 import socket
 import threading
@@ -246,6 +247,19 @@ def rules(res_default=None, res_rules=None, default=None, req_rules=None,
          "res_rules": res_rules or []}
     r.update(kw)
     return r
+
+
+def req_notifies(st):
+    """http-request NOTIFYs in a stub stats snapshot"""
+    return st.get("notifies", 0) - st.get("res_notifies", 0)
+
+
+def hits(s):
+    """the backend's request count, through a plain
+    `location = /__hits__ { proxy_pass http://backend; }`"""
+    st, _, body = s.request("/__hits__")
+    assert st == 200
+    return json.loads(body)["hits"]
 
 
 def dead_sock(tag):

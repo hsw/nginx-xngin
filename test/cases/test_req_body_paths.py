@@ -16,6 +16,7 @@ import pytest
 
 import stacklib
 from resp_path_util import chunk, raw_exchange, split_responses
+from resp_path_util import hits as _hits
 from resp_tap_util import wait_stats
 
 ALLOW = {"default": {"action": "allow"}, "rules": []}
@@ -590,12 +591,6 @@ def test_chained_chunked_body_over_cap_pass(stack, buffer):
 
 PLAIN = ("location = /__hits__ { proxy_pass http://backend; }\n"
          "location /plain/ { proxy_pass http://backend; }\n")
-
-
-def _hits(s):
-    st, _, body = s.request("/__hits__")
-    assert st == 200
-    return json.loads(body)["hits"]
 
 
 @pytest.mark.parametrize("fail", ["close", "open"])
