@@ -583,6 +583,9 @@ static const ngx_uint_t ngx_xnap_pkt_coarse[XNAP_PKT_NCLASS] = {
     0, 3, 3, 3, 5, 5
 };
 
+/* the 4 KiB class: conn_pkt_fit's floor */
+#define XNAP_PKT_FIT_MIN  3
+
 
 /* the smallest class whose pkt holds `cap` bytes of data[];
    XNAP_PKT_NCLASS above the last class */
@@ -1314,11 +1317,13 @@ ngx_http_xngin_conn_pkt_stage(ngx_http_xngin_conn_t *c, ngx_xnap_pkt_t **pkt,
 /*
  * A pkt holding `len` payload bytes moves to the coarse class a pkt
  * reserved for `len` bytes would take (conn_pkt_reserve) when that is
- * smaller than its own.  For a tap's NOTIFY encoded into a pkt
- * reserved from the fast-path bound: the tap is charged its pkt's cap
- * against the tap share of the send queue (conn_tap_room) until
- * tap_open, and the bound's fixed allowances can lift the reservation
- * a class above what was encoded.  On failure the pkt stays as it is
+ * smaller than its own, but never below 4 KiB: the class every
+ * fast-path bound reserves at least (its fixed allowance alone is
+ * past 512 bytes).  For a tap's NOTIFY encoded into a pkt reserved
+ * from that bound: the tap is charged its pkt's cap against the tap
+ * share of the send queue (conn_tap_room) until tap_open, and the
+ * bound's fixed allowances can lift a NOTIFY of a few KiB into the
+ * 16 KiB class.  On failure the pkt stays as it is
  */
 void
 ngx_http_xngin_conn_pkt_fit(ngx_http_xngin_conn_t *c, ngx_xnap_pkt_t **pkt,
@@ -1333,7 +1338,7 @@ ngx_http_xngin_conn_pkt_fit(ngx_http_xngin_conn_t *c, ngx_xnap_pkt_t **pkt,
         return;
     }
 
-    i = ngx_xnap_pkt_coarse[i];
+    i = ngx_max(ngx_xnap_pkt_coarse[i], XNAP_PKT_FIT_MIN);
 
     if (ngx_xnap_pkt_class_cap[i] >= (*pkt)->cap) {
         return;
