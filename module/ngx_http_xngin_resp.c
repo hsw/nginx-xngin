@@ -1462,60 +1462,58 @@ ngx_http_xngin_ct_byteranges(ngx_str_t *ct)
 }
 
 
-/* ngx_http_test_content_type on the media type: the bytes before the
-   first `;`, trailing SP/HTAB trimmed, lowercased (RFC 9110 8.3.1;
-   parameters are not part of the match).  nginx's own test hashes
-   content_type_len bytes, which the upstream copy cuts only at
-   `; charset=`, so any other parameter would miss the list.  Delegates
-   when the lengths agree; otherwise hashes a private copy and never
-   touches the headers_out content_type_lowcase/hash cache, which the
-   filters after this one (gzip, sub, ssi, ...) read for
-   content_type_len bytes */
+/* the media type of a Content-Type value: the bytes before the first
+   `;`, trailing SP/HTAB trimmed (RFC 9110 8.3.1: parameters are not
+   part of it).  The type list and the SSE/gRPC skip both use it */
+static ngx_str_t
+ngx_http_xngin_media_type(ngx_str_t *ct)
+{
+    u_char     *q;
+    ngx_str_t   mt;
+
+    mt.data = ct->data;
+    q = ngx_strlchr(ct->data, ct->data + ct->len, ';');
+    mt.len = q ? (size_t) (q - ct->data) : ct->len;
+
+    while (mt.len && (mt.data[mt.len - 1] == ' '
+                      || mt.data[mt.len - 1] == '\t'))
+    {
+        mt.len--;
+    }
+
+    return mt;
+}
+
+
+/* ngx_http_test_content_type on the lowercased media type.  nginx's
+   own test hashes content_type_len bytes, which the upstream copy cuts
+   only at `; charset=`, so any other parameter would miss the list.
+   It also caches content_type_lowcase/hash for that length, which the
+   filters after this one (charset, gzip, sub, ssi, ...) read: this
+   test lowercases into a stack copy and never touches that cache.
+   ngx_http_merge_types builds the list hash with 64-byte buckets,
+   which refuses an entry over 54 bytes: a longer type can match
+   none, so the copy needs no allocation */
 static void *
 ngx_http_xngin_test_type(ngx_http_request_t *r, ngx_hash_t *types_hash)
 {
-    u_char      c, *p, *lowcase;
-    size_t      len, i;
+    u_char      lowcase[128];
+    ngx_str_t   mt;
     ngx_uint_t  hash;
 
     if (types_hash->size == 0) {
         return (void *) 4;
     }
 
-    p = r->headers_out.content_type.data;
+    mt = ngx_http_xngin_media_type(&r->headers_out.content_type);
 
-    for (len = 0; len < r->headers_out.content_type.len; len++) {
-        if (p[len] == ';') {
-            break;
-        }
-    }
-
-    while (len && (p[len - 1] == ' ' || p[len - 1] == '\t')) {
-        len--;
-    }
-
-    if (len == 0) {
+    if (mt.len == 0 || mt.len > sizeof(lowcase)) {
         return NULL;
     }
 
-    if (len == r->headers_out.content_type_len) {
-        return ngx_http_test_content_type(r, types_hash);
-    }
+    hash = ngx_hash_strlow(lowcase, mt.data, mt.len);
 
-    lowcase = ngx_pnalloc(r->pool, len);
-    if (lowcase == NULL) {
-        return NULL;
-    }
-
-    hash = 0;
-
-    for (i = 0; i < len; i++) {
-        c = ngx_tolower(p[i]);
-        hash = ngx_hash(hash, c);
-        lowcase[i] = c;
-    }
-
-    return ngx_hash_find(types_hash, hash, lowcase, len);
+    return ngx_hash_find(types_hash, hash, lowcase, mt.len);
 }
 
 
@@ -1559,30 +1557,26 @@ ngx_http_xngin_resp_eligible(ngx_http_request_t *r,
        stream the client must see live, and gRPC bodies are
        length-prefixed-message frames whose semantics complete only in
        the trailers — both are uninspectable as buffered entities, so
-       pass through like !buffering rather than holding to EOF */
+       pass through like !buffering rather than holding to EOF.  Matched
+       on the media type, whatever the parameters, as the type list */
     {
-        ngx_str_t *ct = &r->headers_out.content_type;
+        ngx_str_t  mt;
 
-        if (ct->len == sizeof("text/event-stream") - 1
-            && ngx_strncasecmp(ct->data, (u_char *) "text/event-stream",
-                               ct->len) == 0)
+        mt = ngx_http_xngin_media_type(&r->headers_out.content_type);
+
+        if (mt.len == sizeof("text/event-stream") - 1
+            && ngx_strncasecmp(mt.data, (u_char *) "text/event-stream",
+                               mt.len) == 0)
         {
             return 0;
         }
 
-        if (ct->len > sizeof("application/grpc") - 1
-            && ngx_strncasecmp(ct->data, (u_char *) "application/grpc",
+        if (mt.len >= sizeof("application/grpc") - 1
+            && ngx_strncasecmp(mt.data, (u_char *) "application/grpc",
                                sizeof("application/grpc") - 1) == 0
-            && (ct->data[sizeof("application/grpc") - 1] == '+'
-                || ct->data[sizeof("application/grpc") - 1] == '-'
-                || ct->data[sizeof("application/grpc") - 1] == ';'))
-        {
-            return 0;
-        }
-
-        if (ct->len == sizeof("application/grpc") - 1
-            && ngx_strncasecmp(ct->data, (u_char *) "application/grpc",
-                               ct->len) == 0)
+            && (mt.len == sizeof("application/grpc") - 1
+                || mt.data[sizeof("application/grpc") - 1] == '+'
+                || mt.data[sizeof("application/grpc") - 1] == '-'))
         {
             return 0;
         }

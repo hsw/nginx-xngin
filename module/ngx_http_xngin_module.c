@@ -33,6 +33,8 @@ static char *ngx_http_xngin_res_oversize(ngx_conf_t *cf,
     ngx_command_t *cmd, void *conf);
 static char *ngx_http_xngin_res_range(ngx_conf_t *cf,
     ngx_command_t *cmd, void *conf);
+static char *ngx_http_xngin_res_types(ngx_conf_t *cf,
+    ngx_command_t *cmd, void *conf);
 static char *ngx_http_xngin_cache_key_set(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
 static char *ngx_http_xngin_tls_deny_add(ngx_conf_t *cf, ngx_command_t *cmd,
@@ -233,7 +235,7 @@ static ngx_command_t ngx_http_xngin_commands[] = {
     { ngx_string("xngin_response_types"),
       NGX_HTTP_MAIN_CONF|NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF
       |NGX_CONF_1MORE,
-      ngx_http_types_slot,
+      ngx_http_xngin_res_types,
       NGX_HTTP_LOC_CONF_OFFSET,
       offsetof(ngx_http_xngin_loc_conf_t, res_types_keys),
       NULL },
@@ -1459,6 +1461,34 @@ ngx_http_xngin_res_range(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     }
 
     return NGX_CONF_OK;
+}
+
+
+/* xngin_response_types: ngx_http_types_slot, plus a warning for an
+   entry that can never match — responses are matched on the media
+   type, without parameters or whitespace (resp.c test_type) */
+static char *
+ngx_http_xngin_res_types(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
+{
+    ngx_str_t   *value = cf->args->elts;
+    ngx_uint_t   i, j;
+
+    for (i = 1; i < cf->args->nelts; i++) {
+        for (j = 0; j < value[i].len; j++) {
+            if (value[i].data[j] == ';' || value[i].data[j] == ' '
+                || value[i].data[j] == '\t')
+            {
+                ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
+                                   "xngin_response_types \"%V\" never "
+                                   "matches: responses are matched on the "
+                                   "media type without parameters; list "
+                                   "the bare type", &value[i]);
+                break;
+            }
+        }
+    }
+
+    return ngx_http_types_slot(cf, cmd, conf);
 }
 
 
