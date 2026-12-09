@@ -915,3 +915,76 @@ def test_chain_step_over_frame_cap_fails_open(stack):
     log = s.wait_log(lambda t: t.count("err=down") >= 2)
     assert [ln.split(" score=")[0] for ln in log.splitlines()
             if "err=down" in ln] == ["403 act=deny", "200 act=allow"], log
+
+
+# ---- a successful read: single buffer, body in a file, spilled ----
+
+READ_MODES = {
+    # Content-Length within xngin_body_max: one contiguous buffer
+    # (request_body_in_single_buf; a single step borrows its bytes)
+    "single_buf": "xngin_body_max 16k;",
+    # the whole body in a temp file
+    "in_file": "xngin_body_max 16k; client_body_in_file_only on; "
+               "proxy_set_header x-echo-file $request_body_file;",
+    # over the cap under pass, read past client_body_buffer_size into
+    # a temp file: the agent gets the capped prefix
+    "spill_pass": "xngin_body_max 1k; xngin_body_uninspectable pass; "
+                  "client_body_buffer_size 2k;",
+}
+
+
+@pytest.mark.parametrize("steps", [1, 2])
+@pytest.mark.parametrize("mode", sorted(READ_MODES))
+def test_read_body_streams_forwards_and_replaces(stack, mode, steps):
+    """A body read in full reaches the agent and the upstream intact
+    whether it sits in one buffer, in a file or spilled to a file, and
+    a body-stream verdict still replaces it.  One step streams the
+    body as it is read; a two-step chain reads it first and sends it
+    from rb->bufs."""
+    rules = {"default": {"action": "allow"}, "rules": [
+        {"match": {"uri_contains": "/repl"},
+         "verdict": {"action": "allow", "body_stream": True},
+         "behavior": {"stream_body": "STREAMED-REPL"}}]}
+    chain = {}
+    if steps == 2:
+        chain = {"extra_groups": {"s1": [0], "s2": [1]},
+                 "loc_group": "xngin_group s1;\n            "
+                              "xngin_group s2;"}
+    s = stack(agents_rules=[rules] * steps,
+              loc_extra="xngin_body_inspect on; " + READ_MODES[mode],
+              **chain).start()
+    body = b"".join(b"%05d." % i for i in range(2000))[:8000]
+    hdrs = {"content-type": "text/plain"}
+    st, _, got = s.request("/p", method="POST", data=body, headers=hdrs)
+    assert st == 200
+    echo = json.loads(got)
+    assert echo["body"] == body.decode()
+    if mode == "in_file":
+        assert echo["headers"].get("x-echo-file")
+    capped = mode == "spill_pass"
+    if capped:
+        assert "buffered to a temporary file" in s.error_log()
+    for a in s.agents:
+        stats = a.fresh_stats()
+        assert stats.get("notifies", 0) == 1, stats
+        if capped and steps == 2:
+            # a chain cannot stream a capped prefix of a declared
+            # over-cap body: headers-only, flagged (the chunked form is
+            # read and sent from rb->bufs, see
+            # test_chained_chunked_body_over_cap_pass)
+            assert stats["last_notify"].get("body-truncated") is True
+            assert stats.get("bodies", 0) == 0, stats
+            assert not stats.get("last_body"), stats
+            continue
+        assert stats["last_body"] == body[:1024 if capped else None].decode()
+        assert stats.get("body_trunc", 0) == (1 if capped else 0), stats
+
+    st, _, got = s.request("/repl", method="POST", data=body, headers=hdrs)
+    assert st == 200
+    if capped and steps == 2:
+        # nothing captured, nothing to replace: the original goes on
+        assert json.loads(got)["body"] == body.decode()
+        assert "req-body ignored, request body not captured" \
+            in s.error_log()
+    else:
+        assert json.loads(got)["body"] == "STREAMED-REPL"
