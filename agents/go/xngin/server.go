@@ -170,7 +170,10 @@ func anyMap(m map[string]string) map[string]Value {
 }
 
 // Handler decides one request. It must be safe for concurrent use;
-// each stream is handled in its own goroutine.
+// each stream is handled in its own goroutine. A panic in Handle or
+// EarlyVerdict fails only its stream: it is logged with its stack and
+// answered Deny(500, "agent error"), and the conn and the process stay
+// up. Goroutines a handler starts itself are not covered.
 type Handler interface {
 	Handle(ctx context.Context, req *Request) (*Verdict, error)
 }
@@ -211,7 +214,7 @@ type Server struct {
 	// TLSConfig enables TLS (optionally mutual) on the listener — the
 	// engine connects as the TLS client. Build it with TLSConfig().
 	TLSConfig *tls.Config
-	Logger    *log.Logger // nil -> silent
+	Logger    *log.Logger // nil -> silent, panic logs included
 
 	connsMu sync.Mutex
 	conns   map[*writeQueue]struct{}

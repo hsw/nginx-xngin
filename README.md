@@ -201,7 +201,8 @@ func main() {
 [SPEC.md](SPEC.md)); `r.Header` is the filtered header multi-map and
 `r.Body` accumulates streamed BODY frames. `EarlyHandler` agents can
 verdict before the body finishes arriving, and `Server.PushControl`
-sends ban/cache-drop ops on the push channel.
+sends ban/cache-drop ops on the push channel. A panic in a handler
+fails only its stream (deny 500); the conn and the agent stay up.
 
 The Rust SDK (`agents/rust/`) exposes the same surface, plus
 streaming body sinks for response taps and a separate tap budget;
