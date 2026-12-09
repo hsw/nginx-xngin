@@ -50,6 +50,7 @@ static char *ngx_http_xngin_group_arg(ngx_conf_t *cf, ngx_str_t *field,
 
 
 static ngx_int_t ngx_http_xngin_handler(ngx_http_request_t *r);
+static ngx_int_t ngx_http_xngin_main_mark_handler(ngx_http_request_t *r);
 static ngx_int_t ngx_http_xngin_range_strip(ngx_http_request_t *r,
     ngx_http_xngin_loc_conf_t *lcf);
 static void ngx_http_xngin_body_post(ngx_http_request_t *r);
@@ -1755,6 +1756,27 @@ ngx_http_xngin_subrequest_handler(ngx_http_request_t *r)
 }
 
 
+/* marks the main request before any rewrite: a rewrite keeps r->ctx
+   (and sets r->internal), an internal redirect or named location zeroes
+   it, and a subrequest starts with its own zeroed array — so under
+   xngin_internal off the mark tells a rewritten request (inspect) from
+   a hop (skip).  POST_READ runs once per main request: internal ones
+   enter the phase engine at server_rewrite_index.  The mark lives in
+   the filter module's ctx slot, which holds nothing else: the main
+   module's slot means "resolved ctx" to every reader, and a request
+   variable would survive the hops */
+static ngx_uint_t  ngx_http_xngin_main_mark;
+
+static ngx_int_t
+ngx_http_xngin_main_mark_handler(ngx_http_request_t *r)
+{
+    ngx_http_set_ctx(r, &ngx_http_xngin_main_mark,
+                     ngx_http_xngin_filter_module);
+
+    return NGX_DECLINED;
+}
+
+
 /* ---------- init ---------- */
 
 static ngx_int_t
@@ -1808,6 +1830,13 @@ ngx_http_xngin_init(ngx_conf_t *cf)
             }
         }
     }
+
+    h = ngx_array_push(&cmcf->phases[NGX_HTTP_POST_READ_PHASE].handlers);
+    if (h == NULL) {
+        return NGX_ERROR;
+    }
+
+    *h = ngx_http_xngin_main_mark_handler;
 
     h = ngx_array_push(&cmcf->phases[NGX_HTTP_ACCESS_PHASE].handlers);
     if (h == NULL) {
@@ -2542,11 +2571,19 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
     }
 
     /* xngin_internal off: the REQUEST stays uninspected on internal
-       redirects and subrequests (auth_request double-counting a rate
-       limiter, e.g.) — but hold mode still applies, so Range follows
-       xngin_res_range (range_strip) and a resolved ctx is planted for
-       the header filter to pick up */
-    if (!lcf->internal_req && (r->internal || r != r->main)) {
+       redirects, named locations and subrequests (auth_request
+       double-counting a rate limiter, e.g.) — but hold mode still
+       applies, so Range follows xngin_res_range (range_strip) and a
+       resolved ctx is planted for the header filter to pick up.  A
+       rewrite sets r->internal too, yet the request is no hop: its
+       main mark survives (see ngx_http_xngin_main_mark_handler) and it
+       is inspected */
+    if (!lcf->internal_req
+        && (r != r->main
+            || (r->internal
+                && ngx_http_get_module_ctx(r, ngx_http_xngin_filter_module)
+                   == NULL)))
+    {
         if (lcf->response != XNAP_RESP_ON) {
             return NGX_DECLINED;
         }

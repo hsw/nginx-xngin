@@ -215,6 +215,7 @@ typedef ngx_http_core_loc_conf_t  ngx_http_xngin_loc_t;
 #define XNAP_TAP_TIMEOUT    10000
 
 extern ngx_module_t ngx_http_xngin_module;
+extern ngx_module_t ngx_http_xngin_filter_module;
 
 /* ---------- codec ---------- */
 
