@@ -211,7 +211,7 @@ v1 is `http-request`:
 | `vars`        | KVL          | nginx variables captured via `xngin_var` (e.g. `$ssl_client_s_dn`, GeoIP, userid) |
 | `fp-skipped`  | STR          | comma-joined names of fingerprints that were configured but could not be produced — `ch-raw`, `ja4` (covers `ja4one`), `ja4l`, `quic-tp`, `h2-fp`, `h3-fp`. Causes: a capture window overflow (h2 >8KB, h3 >2KB, CH >64KB), or the ctx-level TLS message callback being shadowed by nginx's per-SSL QUIC openssl-compat callback (then `ch-raw,ja4,ja4l` are listed and `quic-tp` is still captured via the `SSL_client_hello` accessor). Lets agents distinguish "absent" from "lost". |
 | `body-len`    | UINT64       | declared Content-Length when known        |
-| `body-truncated` | TRUE      | present when the body was not — or will not be — captured in full: it exceeded `xngin_body_max`; no capture ran at all (e.g. a subrequest, which never reads a body, or an `error_page` hop after an unbuffered upstream, `proxy_request_buffering off`, read the body or part of it); or nginx failed the read part-way and `error_page` sent the request here. BODY frames then carry the decoded prefix nginx kept in memory, ending `LAST\|TRUNCATED`; when it kept no prefix in memory (nothing saved yet, part of the body already written to a temporary file, an unbuffered read, or freenginx, which keeps none after a failed read), the NOTIFY has no `HAS_BODY` and no BODY frame follows |
+| `body-truncated` | TRUE      | present when the body was not — or will not be — captured in full: it exceeded `xngin_body_max`; no capture ran at all (e.g. a subrequest, which never reads a body, or an `error_page` hop after an unbuffered upstream, `proxy_request_buffering off`, read the body or part of it); or nginx failed the read part-way and `error_page` sent the request here. Over the cap, BODY frames carry the first `xngin_body_max` bytes, from memory or a temporary file, ending `LAST\|TRUNCATED`. After a failed read they carry the decoded prefix nginx kept in memory, ending `LAST\|TRUNCATED`; when it kept no prefix in memory (nothing saved yet, part of the body already written to a temporary file, an unbuffered read, or freenginx, which keeps none after a failed read), and when no capture ran, the NOTIFY has no `HAS_BODY` and no BODY frame follows. A replacement an earlier step installed (`req-body`) counts as captured in full, and so does an empty chunked body read in full into memory (`HAS_BODY`, one empty BODY frame with `LAST`) |
 
 `headers` is filtered by `xngin_header_include` / `xngin_header_exclude`
 when configured — sensitive values such as `cookie` and `authorization`
@@ -230,7 +230,8 @@ case the engine stops sending BODY frames for that stream.
 Bodies without a declared length (HTTP/1.1 `Transfer-Encoding: chunked`,
 HTTP/2 and HTTP/3 DATA without `content-length`) stream through the same
 BODY frames — `HAS_BODY` is set on the NOTIFY, `body-len` simply stays
-absent. `xngin_body_max` applies to them mid-stream: under
+absent; an empty one ends with one empty BODY frame carrying `LAST`.
+`xngin_body_max` applies to them mid-stream: under
 `xngin_body_uninspectable deny` (the default) the engine fails the read
 with `413` once the body grows past the cap (a declared over-cap length is
 refused up front, before the NOTIFY); under `pass` the engine forwards the

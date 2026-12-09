@@ -550,13 +550,18 @@ def test_error_page_hop_forwards_no_raw_body_bytes(stack, trigger):
     assert not stats.get("last_body"), stats
 
 
-def test_second_hop_after_unbuffered_failure_sends_no_body(stack):
+@pytest.mark.parametrize("codes,parts", [
+    ("400", [b"5\r\nhello\r\n", MID]),
+    ("502", [b"5\r\nhello\r\n0\r\n\r\n"])], ids=["mid_400", "done_502"])
+def test_second_hop_after_unbuffered_failure_sends_no_body(stack, codes,
+                                                           parts):
     """An unbuffered read fails mid-upload with a piece from the middle
-    of the body in rb->bufs.  error_page hops to a location without
+    of the body in rb->bufs (or completes, and the upstream that took
+    the body away fails).  error_page hops to a location without
     xngin whose buffered proxy resets request_body_no_buffering and
     fails (502), and a second error_page hops into an inspected
     location.  Its agent still gets no body: the piece is not the
-    body's start."""
+    body's start, and an emptied rb->bufs is not an empty body."""
     recs = {"closer": _Recorder(answer=False), "u": _Recorder()}
     down = stacklib.free_port()
     try:
@@ -566,7 +571,7 @@ def test_second_hop_after_unbuffered_failure_sends_no_body(stack):
                 f"keepalive 2; }}\n")
         loc = ("location /u/ { recursive_error_pages on; "
                "client_body_buffer_size 64k; "
-               + UNBUF.format(codes="400").format(target="@relay")
+               + UNBUF.format(codes=codes).format(target="@relay")
                + " }\n"
                "location @relay { recursive_error_pages on; "
                "proxy_next_upstream off; error_page 502 = @hop; " + UP +
@@ -577,8 +582,7 @@ def test_second_hop_after_unbuffered_failure_sends_no_body(stack):
         s = stack(agents_rules=[ALLOW, ALLOW], extra_groups={"hop": [1]},
                   server_suffix=["", " backup"], main_extra=main,
                   loc_blocks=loc).start()
-        got = _send_parts(s.listen_port, b"/u/x",
-                          [b"5\r\nhello\r\n", MID])
+        got = _send_parts(s.listen_port, b"/u/x", parts)
         raw = recs["u"].settled()
     finally:
         for r in recs.values():
@@ -592,6 +596,49 @@ def test_second_hop_after_unbuffered_failure_sends_no_body(stack):
     assert stats["last_notify"].get("body-truncated") is True, stats
     assert stats.get("bodies", 0) == 0, stats
     assert not stats.get("last_body"), stats
+
+
+def test_hop_after_unbuffered_failure_chain_inspects_replacement(stack):
+    """An unbuffered upstream took the body and failed (502); the
+    error_page hop inspects in a two-step chain.  Step 1 gets no body
+    (the upstream has it) and installs a replacement; step 2 inspects
+    that replacement as a complete body, and the upstream gets it."""
+    recs = {"closer": _Recorder(answer=False), "u": _Recorder()}
+    repl = {"default": {"action": "allow", "req_body": "REPLACED"},
+            "rules": []}
+    try:
+        main = (f"upstream closer {{ server 127.0.0.1:"
+                f"{recs['closer'].port}; }}\n"
+                f"upstream rec_u {{ server 127.0.0.1:{recs['u'].port}; "
+                f"keepalive 2; }}\n")
+        loc = ("location /u/ { "
+               + UNBUF.format(codes="502").format(target="@hop") + " }\n"
+               "location @hop { xngin_enable on; xngin_group s1; "
+               "xngin_group s2; xngin_timeout 3s; xngin_body_inspect on; "
+               "xngin_body_replace on; " + UP +
+               " proxy_pass http://rec_u; }\n")
+        s = stack(agents_rules=[repl, ALLOW],
+                  extra_groups={"s1": [0], "s2": [1]},
+                  server_suffix=["", " backup"], main_extra=main,
+                  loc_blocks=loc).start()
+        got = _send_parts(s.listen_port, b"/u/x",
+                          [b"5\r\nhello\r\n0\r\n\r\n"])
+        raw = recs["u"].settled()
+    finally:
+        for r in recs.values():
+            r.close()
+    assert got.startswith(b"HTTP/1.1 200"), got[:200]
+    reqs, rest = _split_requests(b"".join(raw))
+    assert len(reqs) == 1 and rest == b"", raw
+    assert reqs[0][1] == b"REPLACED", raw
+    first = s.agents[0].fresh_stats()
+    assert first["last_notify"].get("body-truncated") is True, first
+    assert first.get("bodies", 0) == 0, first
+    second = s.agents[1].fresh_stats()
+    assert second.get("notifies", 0) == 1, second
+    assert "body-truncated" not in second["last_notify"], second
+    assert second.get("body_trunc", 0) == 0, second
+    assert second["last_body"] == "REPLACED", second
 
 
 # ---- invalid chunked body on the module's own answers ----
@@ -911,6 +958,30 @@ def test_chained_chunked_body_over_cap_pass(stack, buffer, cap):
         assert stats["last_body"] == body[:cap].decode()
         # the read is complete before the NOTIFY: it is flagged too
         assert stats["last_notify"].get("body-truncated") is True
+
+
+def test_chained_empty_chunked_body_not_truncated(stack):
+    """A chunked POST whose body is empty (just the last chunk) into a
+    two-step chain: read in full, buffered.  Each step's agent gets the
+    whole, empty, body: one empty BODY frame carrying LAST, neither the
+    frame nor the NOTIFY flagged truncated."""
+    s = stack(agents_rules=[ALLOW, ALLOW],
+              extra_groups={"s1": [0], "s2": [1]},
+              loc_group="xngin_group s1;\n            xngin_group s2;",
+              loc_extra="xngin_body_inspect on;", timeout="2s").start()
+    st, _, got = _post_chunked(s.listen_port, b"/p", b"")
+    assert st == 200
+    assert json.loads(got)["body"] == ""
+    for a in s.agents:
+        stats = a.fresh_stats()
+        assert stats.get("notifies", 0) == 1, stats
+        assert stats.get("aborts", 0) == 0, stats
+        assert stats.get("bodies", 0) == 1, stats
+        assert stats.get("req_last", 0) == 1, stats
+        assert stats.get("body_bytes", 0) == 0, stats
+        assert stats.get("body_trunc", 0) == 0, stats
+        assert stats["last_body"] == ""
+        assert "body-truncated" not in stats["last_notify"], stats
 
 
 # ---- the agent dies during a streamed upload ----

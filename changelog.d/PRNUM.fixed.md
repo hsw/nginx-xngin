@@ -25,3 +25,14 @@
   `error_page` hop inherits) was announced to the agent and never
   ended, so the step waited out `xngin_timeout`. The body now ends
   with one empty BODY frame flagged `LAST|TRUNCATED`
+- An empty chunked request body that nginx had read in full before
+  the NOTIFY (a location with several `xngin_group` steps, or an
+  `error_page` hop) was announced as `body-truncated` with no BODY
+  frames, so an agent following the spec could deny a complete
+  request. It now gets `HAS_BODY` and one empty BODY frame flagged
+  `LAST`
+- When a request body sent from its temporary file came back from a
+  short read, the agent got part of the body and never its end, and
+  the step waited out `xngin_timeout`. The engine now reads on until
+  the body is in; when the file ends early or the read fails, it
+  aborts the stream and `xngin_fail` applies at once
