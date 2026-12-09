@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
-	"fmt"
 	"log"
 	"net"
 	"runtime/debug"
@@ -233,37 +232,30 @@ type Server struct {
 // multi-KB log line. The one-line message is logged for every panic.
 const panicStackEvery = time.Minute
 
-// panicStack returns the calling goroutine's stack when one is due for
-// the log, else nil. Call it from the recovering deferred function:
-// the panicking frames are still on the stack there.
-func (s *Server) panicStack() []byte {
-	if s.Logger == nil {
-		return nil
-	}
-	now := time.Now().UnixNano()
-	last := s.panicStackAt.Load()
-	if last != 0 && now-last < int64(panicStackEvery) {
-		return nil
-	}
-	if !s.panicStackAt.CompareAndSwap(last, now) {
-		return nil
-	}
-	return debug.Stack()
-}
-
-// logPanic logs a recovered panic. A Logger that panics in turn is
-// ignored: a recovered panic must not become a crash.
-func (s *Server) logPanic(what, why string, stack []byte) {
+// logPanic logs a recovered panic: the message every time, with the
+// goroutine's stack at most once per panicStackEvery. Call it from the
+// recovering deferred function, after the stream's verdict went out:
+// the panicking frames are still on the stack there. A Logger that
+// panics in turn is ignored: a recovered panic must not become a crash.
+func (s *Server) logPanic(format string, args ...any) {
 	if s.Logger == nil {
 		return
 	}
 	defer func() { _ = recover() }()
-	if stack == nil {
-		s.Logger.Printf("xngin: %s: %s", what, why)
+	now := time.Now().UnixNano()
+	last := s.panicStackAt.Load()
+	if (last != 0 && now-last < int64(panicStackEvery)) ||
+		!s.panicStackAt.CompareAndSwap(last, now) {
+		s.Logger.Printf(format, args...)
 		return
 	}
-	s.Logger.Printf("xngin: %s: %s\n%s", what, why, stack)
+	s.Logger.Printf(format+"\n%s",
+		append(args[:len(args):len(args)], debug.Stack())...)
 }
+
+// agentError is the verdict for a stream whose callback failed: it
+// returned an error, panicked or called runtime.Goexit.
+func agentError() *Verdict { return Deny(500, "agent error") }
 
 // acceptPause is how long Serve waits after a temporary accept error.
 // Out of descriptors (EMFILE, ENFILE), every accept fails until
@@ -468,8 +460,8 @@ func (s *Server) serveConn(c net.Conn) {
 	defer c.Close()
 	defer func() {
 		if r := recover(); r != nil {
-			s.logPanic(fmt.Sprintf("connection %v", c.RemoteAddr()),
-				fmt.Sprintf("panic: %v", r), s.panicStack())
+			s.logPanic("xngin: connection %v: panic: %v",
+				c.RemoteAddr(), r)
 		}
 	}()
 
@@ -646,18 +638,20 @@ func (s *Server) streamTask(st *streamState, sid uint64, hasBody bool,
 		if finished {
 			return
 		}
-		why := "runtime.Goexit in a callback"
-		if r := recover(); r != nil {
-			why = fmt.Sprintf("panic: %v", r)
-		}
+		r := recover()
 		mu.Lock()
 		if streams[sid] == st {
 			delete(streams, sid)
 		}
 		mu.Unlock()
-		// answer first: a slow or failing Logger must not hold it back
-		s.sendVerdict(wq, sid, Deny(500, "agent error"))
-		s.logPanic(fmt.Sprintf("stream %d", sid), why, s.panicStack())
+		// answer first: formatting the panic value or a slow or
+		// failing Logger must not hold it back
+		s.sendVerdict(wq, sid, agentError())
+		if r != nil {
+			s.logPanic("xngin: sid %d: panic: %v", sid, r)
+		} else {
+			s.logPanic("xngin: sid %d: runtime.Goexit in a callback", sid)
+		}
 	}()
 
 	s.runStream(st, sid, hasBody, early, wq, mu, streams)
@@ -676,7 +670,7 @@ func (s *Server) runStream(st *streamState, sid uint64, hasBody bool,
 				if s.Logger != nil {
 					s.Logger.Printf("xngin: early handler error: %v", err)
 				}
-				v = Deny(500, "agent error")
+				v = agentError()
 			}
 			if v != nil {
 				mu.Lock()
@@ -714,7 +708,7 @@ func (s *Server) handleStream(st *streamState, sid uint64,
 		if s.Logger != nil {
 			s.Logger.Printf("xngin: handler error: %v", err)
 		}
-		v = Deny(500, "agent error")
+		v = agentError()
 	}
 	if v == nil {
 		v = Allow()

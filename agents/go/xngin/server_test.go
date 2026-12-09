@@ -890,27 +890,38 @@ func TestPushControlTooDeep(t *testing.T) {
 }
 
 // verdictOf decodes a VERDICT frame's action, status and reason.
-func verdictOf(t *testing.T, f Frame) (action string, status any,
-	reason any) {
+func verdictOf(t *testing.T, f Frame) (action string, status int64,
+	reason string) {
 	t.Helper()
 	pairs, err := ParseKV(f.Payload)
 	if err != nil {
 		t.Fatal(err)
 	}
 	a, _ := PairsGet(pairs, "action")
-	status, _ = PairsGet(pairs, "status")
-	reason, _ = PairsGet(pairs, "reason")
+	st, _ := PairsGet(pairs, "status")
+	r, _ := PairsGet(pairs, "reason")
 	action, _ = a.(string)
+	status, _ = st.(int64) // int32 on the wire, decoded as int64
+	reason, _ = r.(string)
 	return action, status, reason
 }
 
 // isAgentError reports whether f is the agent's answer to a failed
-// callback: Deny(500, "agent error").
+// callback, agentError(): Deny(500, "agent error").
 func isAgentError(t *testing.T, f Frame) bool {
 	t.Helper()
+	v := agentError()
 	action, status, reason := verdictOf(t, f)
-	return action == "deny" && fmt.Sprint(status) == "500" &&
-		reason == "agent error"
+	return action == v.Action && status == int64(v.Status) &&
+		reason == v.Reason
+}
+
+// The answer to a failed callback is part of the documented contract.
+func TestAgentErrorVerdict(t *testing.T) {
+	v := agentError()
+	if v.Action != "deny" || v.Status != 500 || v.Reason != "agent error" {
+		t.Fatalf("agentError() = %+v, want Deny(500, \"agent error\")", v)
+	}
 }
 
 // verdicts collects the VERDICT frames read from ch until want of them
@@ -928,7 +939,7 @@ func verdicts(t *testing.T, ch <-chan Frame, want int) map[uint64]Frame {
 	return got
 }
 
-func panicNotify(sid uint64, flags uint32, id string) *Frame {
+func idNotify(sid uint64, flags uint32, id string) *Frame {
 	return &Frame{Type: FrameNotify, Flags: flags, SID: sid,
 		Payload: notifyPayload("http-request", Pair{"id", id})}
 }
@@ -943,18 +954,13 @@ func TestHandlerPanicFailsOnlyItsStream(t *testing.T) {
 	logs := &lockedBuf{}
 	srv := &Server{
 		Logger: log.New(logs, "", 0),
-		Handler: HandlerFunc(
-			func(_ context.Context, r *Request) (*Verdict, error) {
-				if r.Get("id") == "boom" {
-					panic("handler boom")
-				}
-				return Allow(), nil
-			}),
+		Handler: failingCallbacks{id: "boom",
+			handle: func() { panic("handler boom") }},
 	}
 	a, ch, _ := tapConn(t, srv)
 
-	send(t, a, panicNotify(1, 0, "boom"))
-	send(t, a, panicNotify(3, 0, "ok"))
+	send(t, a, idNotify(1, 0, "boom"))
+	send(t, a, idNotify(3, 0, "ok"))
 
 	got := verdicts(t, ch, 2)
 	if !isAgentError(t, got[1]) {
@@ -967,8 +973,8 @@ func TestHandlerPanicFailsOnlyItsStream(t *testing.T) {
 	}
 
 	// the conn is still up for later streams
-	send(t, a, panicNotify(5, 0, "boom"))
-	send(t, a, panicNotify(7, 0, "ok"))
+	send(t, a, idNotify(5, 0, "boom"))
+	send(t, a, idNotify(7, 0, "ok"))
 	got = verdicts(t, ch, 2)
 	if !isAgentError(t, got[5]) {
 		t.Fatal("second panicking stream: not deny 500 agent error")
@@ -979,8 +985,8 @@ func TestHandlerPanicFailsOnlyItsStream(t *testing.T) {
 
 	// each log line follows its verdict: wait for both
 	logged := func(out string) bool {
-		return strings.Contains(out, "stream 1: panic: handler boom") &&
-			strings.Contains(out, "stream 5: panic: handler boom")
+		return strings.Contains(out, "xngin: sid 1: panic: handler boom") &&
+			strings.Contains(out, "xngin: sid 5: panic: handler boom")
 	}
 	deadline := time.Now().Add(2 * time.Second)
 	for !logged(logs.String()) && time.Now().Before(deadline) {
@@ -997,6 +1003,29 @@ func TestHandlerPanicFailsOnlyItsStream(t *testing.T) {
 	}
 }
 
+// blockingValue is a panic value whose String blocks until release is
+// closed.
+type blockingValue struct{ release chan struct{} }
+
+func (v blockingValue) String() string {
+	<-v.release
+	return "blocking value"
+}
+
+// The deny goes out before the panic value is formatted for the log: a
+// String method that blocks must not hold the verdict back.
+func TestPanicDenyBeforeFormatting(t *testing.T) {
+	v := blockingValue{release: make(chan struct{})}
+	defer close(v.release)
+	srv := &Server{Logger: log.New(&lockedBuf{}, "", 0),
+		Handler: failingCallbacks{handle: func() { panic(v) }}}
+	a, ch, _ := tapConn(t, srv)
+	send(t, a, idNotify(1, 0, "boom"))
+	if f := awaitFrame(t, ch, FrameVerdict); !isAgentError(t, f) {
+		t.Fatal("not agentError()")
+	}
+}
+
 // An EarlyVerdict that panics answers its stream deny 500 at once:
 // Handle never runs for it, its later BODY frames bring no second
 // verdict, and a later stream on the conn is still answered. That the
@@ -1005,7 +1034,7 @@ func TestEarlyVerdictPanicFailsOnlyItsStream(t *testing.T) {
 	h := idRecorder{ids: make(chan string, 8), panicID: "boom"}
 	a, ch, served := tapConn(t, &Server{Handler: h})
 
-	send(t, a, panicNotify(1, FlagNotifyHasBody, "boom"))
+	send(t, a, idNotify(1, FlagNotifyHasBody, "boom"))
 	f := awaitFrame(t, ch, FrameVerdict)
 	if f.SID != 1 || !isAgentError(t, f) {
 		a, st, r := verdictOf(t, f)
@@ -1015,7 +1044,7 @@ func TestEarlyVerdictPanicFailsOnlyItsStream(t *testing.T) {
 	send(t, a, &Frame{Type: FrameBody, Flags: FlagBodyLast, SID: 1,
 		Payload: []byte("b")})
 
-	send(t, a, panicNotify(3, FlagNotifyHasBody, "ok"))
+	send(t, a, idNotify(3, FlagNotifyHasBody, "ok"))
 	send(t, a, &Frame{Type: FrameBody, Flags: FlagBodyLast, SID: 3,
 		Payload: []byte("x")})
 	f = awaitFrame(t, ch, FrameVerdict)
@@ -1045,22 +1074,28 @@ func TestEarlyVerdictPanicFailsOnlyItsStream(t *testing.T) {
 }
 
 // failingCallbacks makes EarlyVerdict or Handle panic or call
-// runtime.Goexit, per its fields.
+// runtime.Goexit, per its fields: for every request, or only for those
+// whose id field is id when it is set.
 type failingCallbacks struct {
+	id            string
 	early, handle func()
 }
 
-func (h failingCallbacks) Handle(_ context.Context, _ *Request) (*Verdict,
+func (h failingCallbacks) fails(r *Request) bool {
+	return h.id == "" || r.Get("id") == h.id
+}
+
+func (h failingCallbacks) Handle(_ context.Context, r *Request) (*Verdict,
 	error) {
-	if h.handle != nil {
+	if h.handle != nil && h.fails(r) {
 		h.handle()
 	}
 	return Allow(), nil
 }
 
-func (h failingCallbacks) EarlyVerdict(_ context.Context, _ *Request) (
+func (h failingCallbacks) EarlyVerdict(_ context.Context, r *Request) (
 	*Verdict, error) {
-	if h.early != nil {
+	if h.early != nil && h.fails(r) {
 		h.early()
 	}
 	return nil, nil
