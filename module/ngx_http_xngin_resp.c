@@ -1462,6 +1462,63 @@ ngx_http_xngin_ct_byteranges(ngx_str_t *ct)
 }
 
 
+/* ngx_http_test_content_type on the media type: the bytes before the
+   first `;`, trailing SP/HTAB trimmed, lowercased (RFC 9110 8.3.1;
+   parameters are not part of the match).  nginx's own test hashes
+   content_type_len bytes, which the upstream copy cuts only at
+   `; charset=`, so any other parameter would miss the list.  Delegates
+   when the lengths agree; otherwise hashes a private copy and never
+   touches the headers_out content_type_lowcase/hash cache, which the
+   filters after this one (gzip, sub, ssi, ...) read for
+   content_type_len bytes */
+static void *
+ngx_http_xngin_test_type(ngx_http_request_t *r, ngx_hash_t *types_hash)
+{
+    u_char      c, *p, *lowcase;
+    size_t      len, i;
+    ngx_uint_t  hash;
+
+    if (types_hash->size == 0) {
+        return (void *) 4;
+    }
+
+    p = r->headers_out.content_type.data;
+
+    for (len = 0; len < r->headers_out.content_type.len; len++) {
+        if (p[len] == ';') {
+            break;
+        }
+    }
+
+    while (len && (p[len - 1] == ' ' || p[len - 1] == '\t')) {
+        len--;
+    }
+
+    if (len == 0) {
+        return NULL;
+    }
+
+    if (len == r->headers_out.content_type_len) {
+        return ngx_http_test_content_type(r, types_hash);
+    }
+
+    lowcase = ngx_pnalloc(r->pool, len);
+    if (lowcase == NULL) {
+        return NULL;
+    }
+
+    hash = 0;
+
+    for (i = 0; i < len; i++) {
+        c = ngx_tolower(p[i]);
+        hash = ngx_hash(hash, c);
+        lowcase[i] = c;
+    }
+
+    return ngx_hash_find(types_hash, hash, lowcase, len);
+}
+
+
 /* 1 = hold for inspection, 0 = pass through, -1 = declared length is
    over res_body_max under xngin_res_oversize=fail, -2 = RESP agents
    exist but none can serve, -3 = upstream 206 to a client Range under
@@ -1558,7 +1615,7 @@ ngx_http_xngin_resp_eligible(ngx_http_request_t *r,
               && r->upstream->headers_in.status_n
                  == NGX_HTTP_PARTIAL_CONTENT);
 
-    if (ngx_http_test_content_type(r, &lcf->res_types) == NULL) {
+    if (ngx_http_xngin_test_type(r, &lcf->res_types) == NULL) {
         /* a multipart/byteranges 206 carries parts of the entity,
            whatever their type: fail must not let a multi-range Range
            slip past a restricted xngin_response_types */
@@ -2103,7 +2160,7 @@ ngx_http_xngin_tap_start(ngx_http_request_t *r,
     }
 
     /* no Content-Type never matches a type list (`*` taps it) */
-    if (ngx_http_test_content_type(r, &lcf->res_types) == NULL) {
+    if (ngx_http_xngin_test_type(r, &lcf->res_types) == NULL) {
         return ctx;
     }
 

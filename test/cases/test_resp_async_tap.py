@@ -816,6 +816,117 @@ def test_hold_mode_types_http_level(stack):
         be.close()
 
 
+# ---- xngin_response_types matches the media type -------------------
+
+# Content-Type values the upstream sends verbatim; a list naming
+# text/html and application/json covers each.  nginx's own type test
+# hashes the value up to `; charset=` only, so all but the last one
+# missed the list before the match moved to the media type
+TYPED_IN = [
+    "application/json; profile=x",
+    "Application/JSON; Profile=X",
+    "text/html; foo=bar; charset=utf-8",
+    "text/html ;charset=utf-8",
+    "text/html\t;foo=bar",
+    "application/json;odata.metadata=minimal",
+    "TEXT/HTML; Charset=UTF-8",
+]
+# not covered by the list: an unlisted type with a parameter, an empty
+# media type, no Content-Type at all
+TYPED_OUT = ["image/png; q=1", ";x=y", None]
+
+
+def _typed_routes():
+    routes = {}
+    for i, ct in enumerate(TYPED_OUT):
+        routes[f"/t/out{i}"] = ({"headers": {"Content-Type": ct}}
+                                if ct else {}) | {"body": HTML}
+    for i, ct in enumerate(TYPED_IN):
+        routes[f"/t/in{i}"] = {"headers": {"Content-Type": ct},
+                               "body": HTML}
+    return routes
+
+
+@pytest.mark.parametrize("mode", ["async", "on"])
+@pytest.mark.parametrize("types", ["text/html application/json", None])
+def test_types_match_media_type(stack, mode, types):
+    """a listed type is inspected whatever its parameters, case and
+    whitespace before `;`; the response NOTIFY keeps the full value.
+    Unlisted, empty and missing types stay uninspected under a list;
+    without a list everything is inspected"""
+    routes = _typed_routes()
+    be = Backend(routes)
+    extra = f"xngin_response {mode}; " + (
+        f"xngin_response_types {types};" if types else "")
+    if mode == "on":
+        extra = "xngin_enable on; " + extra
+    try:
+        s = stack(agents_rules=[ALLOW],
+                  loc_blocks=_loc(be.port, extra)).start()
+        # uninspected ones first: one agent conn, so their streams would
+        # have come in before the last listed one's
+        for u in routes:
+            st, _, body, _ = raw_get(s.listen_port, u)
+            assert st == 200 and body == HTML, (u, st)
+        want = sorted(u for u in routes
+                      if types is None or u.startswith("/t/in"))
+        last = f"/t/in{len(TYPED_IN) - 1}"
+        st, _ = _one(s, last)
+        st = wait_stats(s.agents[0], lambda x: len(
+            [r for r in x["res_streams"] if r["last"]]) >= len(want))
+        got = {r["uri"]: r for r in st["res_streams"]}
+        assert sorted(got) == want, sorted(got)
+        for u, rt in routes.items():
+            if u in got:
+                r = got[u]
+                assert r["last"] and not r["aborted"], (u, r)
+                assert r["content_type"] == rt.get(
+                    "headers", {}).get("Content-Type"), (u, r)
+    finally:
+        be.close()
+
+
+@pytest.mark.parametrize("mode", ["async", "on"])
+def test_types_match_keeps_gzip_type_cache(stack, mode):
+    """the private media-type match leaves nginx's Content-Type cache
+    alone: gzip still decides on the value up to `; charset=` —
+    `application/json; profile=x` is not gzipped (stock nginx), while
+    `text/html; charset=utf-8` is; both are inspected"""
+    body = b'{"k": "' + b"v" * 4000 + b'"}'
+    routes = {"/t/json": {"headers": {
+                  "Content-Type": "application/json; profile=x"},
+                  "body": body},
+              "/t/html": {"headers": {
+                  "Content-Type": "text/html; charset=utf-8"},
+                  "body": HTML * 20}}
+    be = Backend(routes)
+    # text/html is in every gzip_types list; naming it again warns
+    extra = (f"xngin_response {mode}; "
+             "xngin_response_types text/html application/json; "
+             "gzip on; gzip_min_length 1; gzip_types application/json;")
+    if mode == "on":
+        extra = "xngin_enable on; " + extra
+    try:
+        s = stack(agents_rules=[ALLOW],
+                  loc_blocks=_loc(be.port, extra)).start()
+        ae = {"Accept-Encoding": "gzip"}
+        st, h, b, _ = raw_get(s.listen_port, "/t/json", headers=ae)
+        assert st == 200 and "content-encoding" not in h, h
+        assert b == body
+        st, h, b, _ = raw_get(s.listen_port, "/t/html", headers=ae)
+        assert st == 200 and h.get("content-encoding") == "gzip", h
+        assert gzip.decompress(b) == HTML * 20
+        st, _ = _one(s, "/t/html")
+        got = {r["uri"]: r for r in st["res_streams"]}
+        assert sorted(got) == ["/t/html", "/t/json"], sorted(got)
+        # the agent sees the body before gzip
+        assert got["/t/json"]["sha"] == hashlib.sha256(body).hexdigest()
+        assert got["/t/html"]["sha"] == hashlib.sha256(
+            HTML * 20).hexdigest()
+    finally:
+        be.close()
+
+
 def test_tap_header_include_keeps_classification_headers(stack):
     """xngin_header_include filters response headers too, but never
     content-type / content-encoding / content-length: the agent needs
