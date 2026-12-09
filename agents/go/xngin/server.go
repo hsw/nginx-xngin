@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log"
 	"net"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -586,6 +587,34 @@ func (s *Server) streamTask(st *streamState, sid uint64, hasBody bool,
 	// an uncancelled child stays registered until the conn ends
 	defer st.cancel()
 
+	// A panic in a callback fails only this stream: the agent answers
+	// it like a handler error, and the conn and the process stay up.
+	// Never ABORT here — the engine would retry and then apply its fail
+	// policy, so under fail open a request that panics the agent would
+	// pass. sent keeps a panic after the verdict from answering twice.
+	sent := false
+	defer func() {
+		r := recover()
+		if r == nil {
+			return
+		}
+		if s.Logger != nil {
+			s.Logger.Printf("xngin: stream %d: panic: %v\n%s",
+				sid, r, debug.Stack())
+		}
+		if sent {
+			return
+		}
+		mu.Lock()
+		st.decided = true
+		if streams[sid] == st {
+			delete(streams, sid)
+		}
+		mu.Unlock()
+		sent = true
+		s.sendVerdict(wq, sid, Deny(500, "agent error"))
+	}()
+
 	if hasBody {
 		if early != nil {
 			v, err := early.EarlyVerdict(st.ctx, st.req)
@@ -600,6 +629,7 @@ func (s *Server) streamTask(st *streamState, sid uint64, hasBody bool,
 				st.decided = true
 				delete(streams, sid)
 				mu.Unlock()
+				sent = true
 				s.sendVerdict(wq, sid, v)
 				return
 			}
@@ -617,11 +647,12 @@ func (s *Server) streamTask(st *streamState, sid uint64, hasBody bool,
 		st.req.BodyTruncated = st.req.BodyTruncated || st.trunc
 		mu.Unlock()
 	}
-	s.handleStream(st, sid, wq, mu, streams)
+	s.handleStream(st, sid, wq, mu, streams, &sent)
 }
 
 func (s *Server) handleStream(st *streamState, sid uint64,
-	wq *writeQueue, mu *sync.Mutex, streams map[uint64]*streamState) {
+	wq *writeQueue, mu *sync.Mutex, streams map[uint64]*streamState,
+	sent *bool) {
 	mu.Lock()
 	delete(streams, sid)
 	mu.Unlock()
@@ -636,6 +667,7 @@ func (s *Server) handleStream(st *streamState, sid uint64,
 	if v == nil {
 		v = Allow()
 	}
+	*sent = true
 	s.sendVerdict(wq, sid, v)
 }
 
