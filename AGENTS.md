@@ -13,9 +13,11 @@
 - `test/harness/` — Python ref codec (`xnap.py`), scriptable `stub_agent.py`,
   `stacklib.py` test stack, codec unit tests, upstream responders
   `fcgi_backend.py` (FastCGI) and `scgi_backend.py` (SCGI/uwsgi, over
-  `RawBackend`) with their unit tests, and `resp_tap_util.py` (tap test
+  `RawBackend`) with their unit tests, `resp_tap_util.py` (tap test
   helpers, read-volume probes `worker_rchar`/`debug_reads`, strict
-  Prometheus parser `prom_parse` with an Angie mode)
+  Prometheus parser `prom_parse` with an Angie mode), and
+  `test_wireshark_xngin.py` (tshark runs the Wireshark dissector vs
+  `xnap.py`; fails instead of skipping without tshark when `CI` is set)
 - `test/conformance/` — shared `vectors.json` consumed by all three codecs;
   regenerate with `python3 test/conformance/gen_vectors.py`
 - `test/cases/` — pytest integration suite
@@ -23,6 +25,8 @@
   XNAP agent; bench.py cc-compiles it for the `c-echo` lane) +
   `bench_fp.py` (per-connection h2/h3 fingerprint cost)
 - `test/fuzz/`, `docker-compose.yml`, `test/Dockerfile`
+- `tools/wireshark/` — `xngin.lua` Wireshark/tshark XNAP dissector
+  (filter `xngin`) + `README.md` (loading, filters, capture recipes)
 - `changelog.d/` — per-PR changelog fragments (`<pr>.<category>.md`,
   category breaking|added|changed|fixed); `CHANGELOG.md` is assembled
   at release via `changelog.d/assemble.py` and must NOT be edited in
@@ -52,6 +56,11 @@ make modules && make                            # .so lands in objs/
 python3 -m pytest test/harness -q
 (cd agents/go && go test ./...)
 (cd agents/rust && cargo test)
+
+# Wireshark dissector only (part of test/harness; needs tshark, written
+# for 4.2+ and tested on 4.6, and Linux memfd; skips without them unless
+# CI is set)
+python3 -m pytest test/harness/test_wireshark_xngin.py -q
 
 # integration (needs NGINX_BIN + MODULE_SO env vars)
 export XNGIN_NGINX_BIN=/path/to/nginx
@@ -681,6 +690,30 @@ python3 -m pytest test/cases -q
   ours has its POST_READ handler run first, and its `NGX_OK` ends the
   phase before the mark (stock realip declines) — `off` then skips
   rewritten requests again.
+- Wireshark dissector (`tools/wireshark/xngin.lua`) is Lua 5.2–5.4
+  common subset: no bitwise operators, `utf8`, `string.pack` or `bit32`,
+  and never mix UInt64/Int64 with Lua numbers (5.2 raises on a mixed
+  `<`; `UInt64 == 6` is always false). tshark 4.2 packages may embed
+  Lua 5.2 and newer ones 5.4, so check syntax with both `luac -p`.
+  `tcp.stream` is nil on a pass that builds no tree (first pass of
+  `tshark -2`, GUI file load): per-conn state is keyed by the
+  address/port pair and reset by an ENGINE_HELLO at a segment start
+  after frames either way (port reuse; a second ENGINE_HELLO on one
+  conn looks the same, a documented limitation), and
+  per-packet tables carry first-pass results to later passes (per PDU
+  ones are keyed by the PDU's ordinal in the packet: TCP hands over a
+  reassembled frame and the rest of the segment, both at offset 0).
+  `xngin.dissector` reads back as the dissector handle: calling it
+  from the heuristic goes through `call_dissector` and leaves
+  `can_desegment` 0, so call the Lua function itself. tshark
+  exits 0 on a Lua error or a missing script, so the test checks
+  stderr (less the one warning tshark prints when run as root; as root
+  tshark loads no user Lua script, so only the plain-tshark checks pass
+  there) and the PDML (a dissector bug is `_ws.dissector_bug` in 4.4+,
+  `_ws.malformed.dissector_bug` in 4.2); `-2` refuses a pipe or stdin,
+  so the test hands tshark memfd fds. CI runs the runner image's distro tshark (its
+  version is in the `tshark -v` log line): 4.2/Lua 5.2 is covered only
+  while that image ships 4.2; past that, `luac -p` 5.2 is the guard.
 
 ## dist pipeline (packaging/)
 Local cell repro: `docker run --rm -v $PWD:/src:ro -v /tmp/out:/out

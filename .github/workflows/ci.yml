@@ -49,6 +49,12 @@ jobs:
       - uses: actions/setup-go@v6
         with: { go-version: '1.22', cache: false }
       - uses: dtolnay/rust-toolchain@stable
+      # tshark for the Wireshark dissector test (test_wireshark_xngin.py),
+      # which fails instead of skipping when CI is set and tshark is missing
+      - run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y tshark
+          tshark -v
       - run: pip install pytest && python3 -m pytest test/harness -q
       - run: cd agents/go && go test ./... && go vet ./... && go build ./...
       - run: cd agents/rust && cargo test
