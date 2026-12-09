@@ -604,13 +604,9 @@ ngx_http_xngin_body_in_mem(ngx_http_request_t *r)
         }
     }
 
-    if (rb->buf
-        && (rb->buf->in_file
-            ? rb->buf->file_last > rb->buf->file_pos
-            : rb->buf->last > rb->buf->pos))
-    {
-        return 1;
-    }
+    /* never rb->buf: rb->bufs is NULL with data there only mid-read
+       after a spill or after a failed read, and then it holds raw wire
+       bytes (chunk framing, undecoded data, a pipelined request) */
 
     return 0;
 }
@@ -645,22 +641,10 @@ ngx_http_xngin_send_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
         return NGX_OK;
     }
 
-    /* single contiguous buf: normalize into a one-link chain */
+    /* the body is rb->bufs alone (see body_in_mem): with it empty the
+       NOTIFY already announced the body as absent or truncated */
     if (rb->bufs == NULL) {
-        if (rb->buf == NULL
-            || (rb->buf->in_file
-                ? rb->buf->file_last == rb->buf->file_pos
-                : rb->buf->last == rb->buf->pos))
-        {
-            return NGX_OK;
-        }
-        cl = ngx_alloc_chain_link(r->pool);
-        if (cl == NULL) {
-            return NGX_ERROR;
-        }
-        cl->buf = rb->buf;
-        cl->next = NULL;
-        rb->bufs = cl;
+        return NGX_OK;
     }
 
     /* count bytes so LAST lands on the final chunk */

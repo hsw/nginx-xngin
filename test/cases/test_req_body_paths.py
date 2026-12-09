@@ -230,7 +230,9 @@ def test_error_page_hop_flags_partial_body_truncated(stack, tmp_path,
     chunk over client_max_body_size -> 413) after the first chunk was
     saved.  The error_page target is inspected with the request body it
     inherits: that prefix must reach its agent flagged truncated, in
-    the NOTIFY and on the last BODY frame, not as a complete body."""
+    the NOTIFY and on the last BODY frame, not as a complete body.
+    freenginx drops the saved prefix on a failed read: the NOTIFY
+    flags the body truncated and no body goes out."""
     s = _hop_stack(stack, tmp_path)
     got = _send_parts(s.listen_port, b"/u/x", [GOOD_CHUNK, FAILING[status]])
     assert got.startswith(b"HTTP/1.1 " + status.encode()), got[:60]
@@ -240,15 +242,12 @@ def test_error_page_hop_flags_partial_body_truncated(stack, tmp_path,
     stats = s.agents[1].fresh_stats()
     assert stats.get("notifies", 0) == 1, stats
     assert stats["last_notify"].get("body-truncated") is True
-    assert stats.get("body_trunc", 0) == 1, stats
     if stacklib.IS_FREENGINX:
-        # strict by hand: only the body is the expected failure here
-        if stats["last_body"] == "A" * 16:
-            pytest.fail("freenginx sends the saved prefix now: drop the "
-                        "expected failure")
-        pytest.xfail("freenginx drops the saved body on a failed read; "
-                     "the module then forwards the read buffer (fix "
-                     "pending)")
+        assert stats.get("bodies", 0) == 0, stats
+        assert stats.get("body_trunc", 0) == 0, stats
+        assert not stats.get("last_body"), stats
+        return
+    assert stats.get("body_trunc", 0) == 1, stats
     assert stats["last_body"] == "A" * 16
 
 
@@ -402,13 +401,7 @@ def _raw_hop_stack(stack, recs, origin):
                  loc_blocks=loc).start()
 
 
-RAW_XFAIL = pytest.mark.xfail(
-    strict=True, raises=AssertionError,
-    reason="rb->buf raw fallback; fixed in the next commit")
-
-
-@pytest.mark.parametrize("trigger", [pytest.param(t, marks=RAW_XFAIL)
-                                     for t in RAW_HOP])
+@pytest.mark.parametrize("trigger", list(RAW_HOP))
 def test_error_page_hop_forwards_no_raw_body_bytes(stack, trigger):
     """nginx fails a chunked body read with nothing in rb->bufs while
     rb->buf still holds raw wire bytes: chunk framing, and data never
