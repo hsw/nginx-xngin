@@ -169,3 +169,41 @@ def test_end_gate_releases_end_request():
         a.close()
         b.close()
     assert h.done == ["/g"]
+
+
+# what an xngin engine sends first on a connect to a port it takes for
+# an agent's (an XNAP HELLO): not a FastCGI record header
+HELLO = b"c\x01\x00\x00\x00\x00\x00\x00\x07version" + bytes(85)
+
+
+@pytest.mark.parametrize("data", [
+    b"", HELLO, fb.record(fb.BEGIN_REQUEST, 1, pad=False),
+    fb.record(fb.PARAMS, 1, pad=False)],
+    ids=["silent", "hello", "empty-begin", "params-first"])
+def test_stray_connection_not_served(data):
+    """a connection that sends nothing, or anything but a BEGIN_REQUEST
+    record first, is left unserved: not counted and nothing raised, and
+    the next FastCGI connection is connection 1"""
+    h = fb.FcgiResponder({"/x": {"body": b"ok"}})
+    a, b = socket.socketpair()
+    try:
+        a.sendall(data)
+        a.shutdown(socket.SHUT_WR)
+        h(b)
+    finally:
+        a.close()
+        b.close()
+    assert h.conns == 0 and h.requests == []
+    a, b = socket.socketpair()
+    a.settimeout(10)
+    t = threading.Thread(target=h, args=(b,), daemon=True)
+    t.start()
+    try:
+        a.sendall(fb.encode_request({"REQUEST_URI": "/x"}))
+        out, end, _ = fb.read_reply(fb.RecordReader(a))
+        t.join(10)
+    finally:
+        a.close()
+        b.close()
+    assert end and out.endswith(b"ok")
+    assert h.conns == 1 and [c for c, _ in h.requests] == [1]
