@@ -6,7 +6,9 @@
  * counters and agent conn gauges (xngin_stats zone), this worker's
  * agent connections (per-worker view — each worker owns its own conns)
  * and the shared verdict-cache counters.  "xngin_status prometheus"
- * gives the instance-wide part in the Prometheus text format.
+ * gives the instance-wide part in the Prometheus text format.  On
+ * Angie that part is also in its API tree under /status/http/xngin/
+ * (the "Angie API" section at the end, built only #if (NGX_API)).
  */
 
 
@@ -896,6 +898,68 @@ ngx_http_xngin_gauge_sum(ngx_http_xngin_agent_t *a,
 }
 
 
+static ngx_uint_t
+ngx_http_xngin_agent_same_addr(ngx_http_xngin_agent_t *a,
+    ngx_http_xngin_agent_t *b)
+{
+    return a->url_text.len == b->url_text.len
+           && ngx_memcmp(a->url_text.data, b->url_text.data,
+                         a->url_text.len) == 0;
+}
+
+
+/* the agent reported for its address: the first with a zone node (a
+   group may list an address twice; Prometheus needs one series, the
+   API one key) */
+static ngx_uint_t
+ngx_http_xngin_agent_first(ngx_http_xngin_group_t *g, ngx_uint_t j)
+{
+    ngx_uint_t               k;
+    ngx_http_xngin_agent_t  *a;
+
+    a = g->agents.elts;
+
+    if (a[j].gauges == NULL) {
+        return 0;
+    }
+
+    for (k = 0; k < j; k++) {
+        if (a[k].gauges && ngx_http_xngin_agent_same_addr(&a[k], &a[j])) {
+            return 0;
+        }
+    }
+
+    return 1;
+}
+
+
+/* the instance-wide gauges of agent j of the group as xngin_status
+   prometheus and the Angie API report them: 0 when another agent is
+   reported for its address (or it has no zone node), else 1 with the
+   gauges of every agent of the group with that address added to *sum */
+static ngx_uint_t
+ngx_http_xngin_agent_gauges(ngx_http_xngin_group_t *g, ngx_uint_t j,
+    ngx_http_xngin_gauge_sum_t *sum)
+{
+    ngx_uint_t               k;
+    ngx_http_xngin_agent_t  *a;
+
+    if (!ngx_http_xngin_agent_first(g, j)) {
+        return 0;
+    }
+
+    a = g->agents.elts;
+
+    for (k = j; k < g->agents.nelts; k++) {
+        if (a[k].gauges && ngx_http_xngin_agent_same_addr(&a[k], &a[j])) {
+            ngx_http_xngin_gauge_sum(&a[k], sum);
+        }
+    }
+
+    return 1;
+}
+
+
 /* ---------- output ---------- */
 
 typedef struct {
@@ -905,16 +969,43 @@ typedef struct {
 } ngx_http_xngin_cache_stats_t;
 
 
+/* the cache counters, read together under the zone's mutex; all zero
+   without a cache zone */
+static void
+ngx_http_xngin_cache_snapshot(ngx_http_xngin_main_conf_t *mmcf,
+    ngx_http_xngin_cache_stats_t *cs)
+{
+    ngx_slab_pool_t               *shpool;
+    ngx_http_xngin_cache_shctx_t  *sh;
+
+    ngx_memzero(cs, sizeof(ngx_http_xngin_cache_stats_t));
+
+    if (mmcf->cache_zone == NULL) {
+        return;
+    }
+
+    sh = mmcf->cache_zone->data;
+    if (sh == NULL) {
+        return;
+    }
+
+    shpool = (ngx_slab_pool_t *) mmcf->cache_zone->shm.addr;
+    ngx_shmtx_lock(&shpool->mutex);
+    cs->nhit = sh->nhit;
+    cs->nmiss = sh->nmiss;
+    cs->nent = sh->nentries;
+    ngx_shmtx_unlock(&shpool->mutex);
+}
+
+
 /* the method check, the body discard and the cache counters both
    formats start with */
 static ngx_int_t
 ngx_http_xngin_status_prepare(ngx_http_request_t *r,
     ngx_http_xngin_cache_stats_t *cs)
 {
-    ngx_int_t                      rc;
-    ngx_slab_pool_t               *shpool;
-    ngx_http_xngin_main_conf_t    *mmcf;
-    ngx_http_xngin_cache_shctx_t  *sh;
+    ngx_int_t                    rc;
+    ngx_http_xngin_main_conf_t  *mmcf;
 
     if (!(r->method & (NGX_HTTP_GET | NGX_HTTP_HEAD))) {
         return NGX_HTTP_NOT_ALLOWED;
@@ -927,21 +1018,9 @@ ngx_http_xngin_status_prepare(ngx_http_request_t *r,
         return rc;
     }
 
-    ngx_memzero(cs, sizeof(ngx_http_xngin_cache_stats_t));
-
     mmcf = ngx_http_get_module_main_conf(r, ngx_http_xngin_module);
 
-    if (mmcf->cache_zone) {
-        sh = mmcf->cache_zone->data;
-        if (sh) {
-            shpool = (ngx_slab_pool_t *) mmcf->cache_zone->shm.addr;
-            ngx_shmtx_lock(&shpool->mutex);
-            cs->nhit = sh->nhit;
-            cs->nmiss = sh->nmiss;
-            cs->nent = sh->nentries;
-            ngx_shmtx_unlock(&shpool->mutex);
-        }
-    }
+    ngx_http_xngin_cache_snapshot(mmcf, cs);
 
     return NGX_OK;
 }
@@ -1192,7 +1271,10 @@ ngx_http_xngin_status_handler(ngx_http_request_t *r)
 
 /* a family: HELP and TYPE once, then its samples.  label/value pairs
    name the samples of a group family (an offset into the group stats)
-   or an agent family (an offset into ngx_http_xngin_gauge_sum_t) */
+   or an agent family (an offset into ngx_http_xngin_gauge_sum_t).
+   module/prometheus_xngin.conf repeats the families of the tables
+   below (names, labels, types, HELP texts) for Angie's API tree;
+   test/cases/test_angie_api.py compares the two outputs */
 typedef struct {
     ngx_str_t                name;
     ngx_str_t                help;
@@ -1375,41 +1457,6 @@ ngx_http_xngin_prom_heads(ngx_http_xngin_prom_family_t *f, ngx_uint_t n,
 }
 
 
-static ngx_uint_t
-ngx_http_xngin_agent_same_addr(ngx_http_xngin_agent_t *a,
-    ngx_http_xngin_agent_t *b)
-{
-    return a->url_text.len == b->url_text.len
-           && ngx_memcmp(a->url_text.data, b->url_text.data,
-                         a->url_text.len) == 0;
-}
-
-
-/* the agent printed for its address: the first with a zone node, the
-   gauges of the group's other agents of that address added in (a
-   group may list an address twice; Prometheus needs one series) */
-static ngx_uint_t
-ngx_http_xngin_prom_agent_first(ngx_http_xngin_group_t *g, ngx_uint_t j)
-{
-    ngx_uint_t               k;
-    ngx_http_xngin_agent_t  *a;
-
-    a = g->agents.elts;
-
-    if (a[j].gauges == NULL) {
-        return 0;
-    }
-
-    for (k = 0; k < j; k++) {
-        if (a[k].gauges && ngx_http_xngin_agent_same_addr(&a[k], &a[j])) {
-            return 0;
-        }
-    }
-
-    return 1;
-}
-
-
 ngx_int_t
 ngx_http_xngin_status_prom_handler(ngx_http_request_t *r)
 {
@@ -1417,7 +1464,7 @@ ngx_http_xngin_status_prom_handler(ngx_http_request_t *r)
     u_char                        *p, *last;
     ngx_int_t                      rc;
     ngx_buf_t                     *b;
-    ngx_uint_t                     i, j, k, f, s, nagents, ngs, nas;
+    ngx_uint_t                     i, j, f, s, nagents, ngs, nas;
     ngx_atomic_uint_t              n;
     ngx_http_xngin_group_t       **g;
     ngx_http_xngin_agent_t        *a;
@@ -1505,21 +1552,8 @@ ngx_http_xngin_status_prom_handler(ngx_http_request_t *r)
 
         gs = sums;
         for (i = 0; i < mmcf->groups->nelts; i++) {
-            a = g[i]->agents.elts;
             for (j = 0; j < g[i]->agents.nelts; j++, gs++) {
-                if (!ngx_http_xngin_prom_agent_first(g[i], j)) {
-                    continue;
-                }
-
-                for (k = j; k < g[i]->agents.nelts; k++) {
-                    if (a[k].gauges == NULL
-                        || !ngx_http_xngin_agent_same_addr(&a[k], &a[j]))
-                    {
-                        continue;
-                    }
-
-                    ngx_http_xngin_gauge_sum(&a[k], gs);
-                }
+                (void) ngx_http_xngin_agent_gauges(g[i], j, gs);
             }
         }
 
@@ -1531,7 +1565,7 @@ ngx_http_xngin_status_prom_handler(ngx_http_request_t *r)
             for (i = 0; i < mmcf->groups->nelts; i++) {
                 a = g[i]->agents.elts;
                 for (j = 0; j < g[i]->agents.nelts; j++, gs++) {
-                    if (!ngx_http_xngin_prom_agent_first(g[i], j)) {
+                    if (!ngx_http_xngin_agent_first(g[i], j)) {
                         continue;
                     }
 
@@ -1561,3 +1595,357 @@ ngx_http_xngin_status_prom_handler(ngx_http_request_t *r)
 
     return ngx_http_xngin_status_send(r, b, &type);
 }
+
+
+#if (NGX_API)
+
+/* ---------- Angie API ---------- */
+
+/*
+ * /status/http/xngin/ in Angie's API tree: the instance-wide part of
+ * xngin_status, keyed by group name.
+ *
+ *   groups/<group>/   shed, held, held_timeout, control_dropped,
+ *                     taps/{sent,dropped},
+ *                     taps_truncated/{cap,file,queue,timeout},
+ *                     agents/<address>/{conns/{ready,down},streams,
+ *                                       queued_bytes}
+ *   cache/            hits, misses, entries (with xngin_cache_zone)
+ *
+ * The keys are the label values of the xngin_status prometheus
+ * families (group, agent, result, reason, state): keep them so.  A
+ * group without a zone node has no counters, an agent without one no
+ * key, and an address listed twice in a group is one key with the
+ * sum, all as in xngin_status prometheus.  Angie joins the keys with
+ * '/' into the paths a GET names and a template matches, so a group
+ * whose name holds a '/' is left out: its paths could be those of
+ * another group's keys (agent <a> of group "x/agents/unix:/d" would
+ * be agent "unix:/d/agents/<a>" of group "x").  xngin_status shows
+ * it.  With no '/' in a group key the group is one path segment, and
+ * an agent's address is everything between "agents/" and its leaf
+ * names.  An address with a '/' (a unix socket) is a key Angie splits
+ * a GET path at: such an agent is read through its group or the
+ * agents object.  The handlers read the config of ngx_cycle on every
+ * request, so a reload needs nothing here (with master_process off
+ * that is the config of the last reload, not the one serving the
+ * request).  Something absent is left out (an iterator skips it, a
+ * handler declines): Angie's Prometheus renders the whole /status
+ * tree on every scrape, and one NGX_ERROR fails all of it.
+ */
+
+typedef struct {
+    ngx_api_iter_ctx_t         ictx;     /* first: an iterator gets it */
+    ngx_http_xngin_group_t   **group;
+    ngx_http_xngin_group_t   **last;
+} ngx_http_xngin_api_groups_t;
+
+typedef struct {
+    ngx_api_iter_ctx_t         ictx;     /* first: an iterator gets it */
+    ngx_http_xngin_group_t    *group;
+    ngx_uint_t                 next;     /* the agent to look at next */
+    ngx_http_xngin_gauge_sum_t sum;      /* the agent's: its leaves copy
+                                            it before the next step */
+} ngx_http_xngin_api_agents_t;
+
+
+static ngx_int_t ngx_http_xngin_api_stat_handler(ngx_api_entry_data_t data,
+    ngx_api_ctx_t *actx, void *ctx);
+static ngx_int_t ngx_http_xngin_api_uint_handler(ngx_api_entry_data_t data,
+    ngx_api_ctx_t *actx, void *ctx);
+static ngx_int_t ngx_http_xngin_api_groups_handler(ngx_api_entry_data_t data,
+    ngx_api_ctx_t *actx, void *ctx);
+static ngx_int_t ngx_http_xngin_api_groups_iter(ngx_api_iter_ctx_t *ictx,
+    ngx_api_ctx_t *actx);
+static ngx_int_t ngx_http_xngin_api_agents_handler(ngx_api_entry_data_t data,
+    ngx_api_ctx_t *actx, void *ctx);
+static ngx_int_t ngx_http_xngin_api_agents_iter(ngx_api_iter_ctx_t *ictx,
+    ngx_api_ctx_t *actx);
+static ngx_int_t ngx_http_xngin_api_cache_handler(ngx_api_entry_data_t data,
+    ngx_api_ctx_t *actx, void *ctx);
+
+
+/* a counter of the group (the ctx) */
+#define XNAP_API_STAT(n, f)                                                  \
+    { .name = ngx_string(n),                                                 \
+      .handler = ngx_http_xngin_api_stat_handler,                            \
+      .data.off = offsetof(ngx_http_xngin_group_stats_t, f) }
+
+/* a gauge of the agent (the ctx: its ngx_http_xngin_gauge_sum_t) */
+#define XNAP_API_GAUGE(n, f)                                                 \
+    { .name = ngx_string(n),                                                 \
+      .handler = ngx_api_struct_atomic_handler,                              \
+      .data.off = offsetof(ngx_http_xngin_gauge_sum_t, f) }
+
+/* a cache counter (the ctx: an ngx_http_xngin_cache_stats_t) */
+#define XNAP_API_CACHE(n, f)                                                 \
+    { .name = ngx_string(n),                                                 \
+      .handler = ngx_http_xngin_api_uint_handler,                            \
+      .data.off = offsetof(ngx_http_xngin_cache_stats_t, f) }
+
+static ngx_api_entry_t  ngx_http_xngin_api_agent_conns[] = {
+    XNAP_API_GAUGE("ready", ready),
+    XNAP_API_GAUGE("down", down),
+    ngx_api_null_entry
+};
+
+static ngx_api_entry_t  ngx_http_xngin_api_agent[] = {
+
+    {
+        .name      = ngx_string("conns"),
+        .handler   = ngx_api_object_handler,
+        .data.ents = ngx_http_xngin_api_agent_conns
+    },
+
+    XNAP_API_GAUGE("streams", streams),
+    XNAP_API_GAUGE("queued_bytes", queued),
+    ngx_api_null_entry
+};
+
+static ngx_api_entry_t  ngx_http_xngin_api_taps[] = {
+    XNAP_API_STAT("sent", tap_sent),
+    XNAP_API_STAT("dropped", tap_dropped),
+    ngx_api_null_entry
+};
+
+static ngx_api_entry_t  ngx_http_xngin_api_taps_truncated[] = {
+    XNAP_API_STAT("cap", tap_trunc_cap),
+    XNAP_API_STAT("file", tap_trunc_file),
+    XNAP_API_STAT("queue", tap_trunc_queue),
+    XNAP_API_STAT("timeout", tap_trunc_timeout),
+    ngx_api_null_entry
+};
+
+/* a group with a zone node */
+static ngx_api_entry_t  ngx_http_xngin_api_group[] = {
+    XNAP_API_STAT("shed", shed),
+    XNAP_API_STAT("held", held),
+    XNAP_API_STAT("held_timeout", held_timeout),
+    XNAP_API_STAT("control_dropped", control_dropped),
+
+    {
+        .name      = ngx_string("taps"),
+        .handler   = ngx_api_object_handler,
+        .data.ents = ngx_http_xngin_api_taps
+    },
+
+    {
+        .name      = ngx_string("taps_truncated"),
+        .handler   = ngx_api_object_handler,
+        .data.ents = ngx_http_xngin_api_taps_truncated
+    },
+
+    {
+        .name      = ngx_string("agents"),
+        .handler   = ngx_http_xngin_api_agents_handler
+    },
+
+    ngx_api_null_entry
+};
+
+/* a group without one: its counters are never reported, the gauges
+   of its agents that have a node are */
+static ngx_api_entry_t  ngx_http_xngin_api_group_void[] = {
+
+    {
+        .name      = ngx_string("agents"),
+        .handler   = ngx_http_xngin_api_agents_handler
+    },
+
+    ngx_api_null_entry
+};
+
+static ngx_api_entry_t  ngx_http_xngin_api_cache[] = {
+    XNAP_API_CACHE("hits", nhit),
+    XNAP_API_CACHE("misses", nmiss),
+    XNAP_API_CACHE("entries", nent),
+    ngx_api_null_entry
+};
+
+static ngx_api_entry_t  ngx_http_xngin_api_entries[] = {
+
+    {
+        .name      = ngx_string("groups"),
+        .handler   = ngx_http_xngin_api_groups_handler
+    },
+
+    {
+        .name      = ngx_string("cache"),
+        .handler   = ngx_http_xngin_api_cache_handler,
+        .data.ents = ngx_http_xngin_api_cache
+    },
+
+    ngx_api_null_entry
+};
+
+static ngx_api_entry_t  ngx_http_xngin_api_entry = {
+    .name      = ngx_string("xngin"),
+    .handler   = ngx_api_object_handler,
+    .data.ents = ngx_http_xngin_api_entries
+};
+
+
+/* postconfiguration: each cycle has its own API tree */
+ngx_int_t
+ngx_http_xngin_api_init(ngx_conf_t *cf)
+{
+    return ngx_api_add(cf->cycle, "/status/http", &ngx_http_xngin_api_entry);
+}
+
+
+static ngx_int_t
+ngx_http_xngin_api_stat_handler(ngx_api_entry_data_t data,
+    ngx_api_ctx_t *actx, void *ctx)
+{
+    ngx_http_xngin_group_t  *g = ctx;
+
+    data.num = ((ngx_http_xngin_stat_t *)
+                ((u_char *) g->stats + data.off))->n;
+
+    return ngx_api_number_handler(data, actx, ctx);
+}
+
+
+/* an ngx_uint_t of the ctx, read unsigned: Angie's
+   ngx_api_struct_int_handler reads an ngx_int_t, which turns a count
+   past 2^31 negative on a 32-bit build */
+static ngx_int_t
+ngx_http_xngin_api_uint_handler(ngx_api_entry_data_t data,
+    ngx_api_ctx_t *actx, void *ctx)
+{
+    data.num = *(ngx_uint_t *) ((u_char *) ctx + data.off);
+
+    return ngx_api_number_handler(data, actx, ctx);
+}
+
+
+static ngx_int_t
+ngx_http_xngin_api_groups_handler(ngx_api_entry_data_t data,
+    ngx_api_ctx_t *actx, void *ctx)
+{
+    ngx_http_xngin_main_conf_t   *mmcf;
+    ngx_http_xngin_api_groups_t   it;
+
+    ngx_memzero(&it, sizeof(ngx_http_xngin_api_groups_t));
+
+    /* the names live in the config */
+    it.ictx.entry.handler = ngx_api_object_handler;
+    it.ictx.read_only = 1;
+
+    /* Angie walks ngx_cycle's tree, which has this entry only if the
+       cycle's http block ran this module's postconfiguration */
+    mmcf = ngx_http_cycle_get_module_main_conf(ngx_cycle,
+                                               ngx_http_xngin_module);
+
+    if (mmcf->groups) {
+        it.group = mmcf->groups->elts;
+        it.last = it.group + mmcf->groups->nelts;
+    }
+
+    return ngx_api_object_iterate(ngx_http_xngin_api_groups_iter, &it.ictx,
+                                  actx);
+}
+
+
+static ngx_int_t
+ngx_http_xngin_api_groups_iter(ngx_api_iter_ctx_t *ictx, ngx_api_ctx_t *actx)
+{
+    ngx_http_xngin_group_t       *g;
+    ngx_http_xngin_api_groups_t  *it;
+
+    it = (ngx_http_xngin_api_groups_t *) ictx;
+
+    for ( ;; ) {
+        if (it->group == it->last) {
+            return NGX_DECLINED;
+        }
+
+        g = *it->group++;
+
+        /* not a group with a '/' in its name (see above) */
+        if (ngx_strlchr(g->name.data, g->name.data + g->name.len, '/')
+            == NULL)
+        {
+            break;
+        }
+    }
+
+    ictx->entry.name = g->name;
+    ictx->entry.data.ents = ngx_http_xngin_stats_reported(g)
+                            ? ngx_http_xngin_api_group
+                            : ngx_http_xngin_api_group_void;
+    ictx->ctx = g;
+
+    return NGX_OK;
+}
+
+
+/* the agents of the group (the ctx) that xngin_status prometheus
+   reports, keyed by address */
+static ngx_int_t
+ngx_http_xngin_api_agents_handler(ngx_api_entry_data_t data,
+    ngx_api_ctx_t *actx, void *ctx)
+{
+    ngx_http_xngin_api_agents_t  it;
+
+    ngx_memzero(&it, sizeof(ngx_http_xngin_api_agents_t));
+
+    /* the addresses live in the config */
+    it.ictx.entry.handler = ngx_api_object_handler;
+    it.ictx.entry.data.ents = ngx_http_xngin_api_agent;
+    it.ictx.read_only = 1;
+    it.group = ctx;
+
+    return ngx_api_object_iterate(ngx_http_xngin_api_agents_iter, &it.ictx,
+                                  actx);
+}
+
+
+static ngx_int_t
+ngx_http_xngin_api_agents_iter(ngx_api_iter_ctx_t *ictx, ngx_api_ctx_t *actx)
+{
+    ngx_uint_t                    j;
+    ngx_http_xngin_agent_t       *a;
+    ngx_http_xngin_api_agents_t  *it;
+
+    it = (ngx_http_xngin_api_agents_t *) ictx;
+    a = it->group->agents.elts;
+
+    ngx_memzero(&it->sum, sizeof(ngx_http_xngin_gauge_sum_t));
+
+    while (it->next < it->group->agents.nelts) {
+        j = it->next++;
+
+        if (ngx_http_xngin_agent_gauges(it->group, j, &it->sum)) {
+            ictx->entry.name = a[j].url_text;
+            ictx->ctx = &it->sum;
+            return NGX_OK;
+        }
+    }
+
+    return NGX_DECLINED;
+}
+
+
+/* the verdict cache's counters, read together as xngin_status reads
+   them; no key without a cache zone */
+static ngx_int_t
+ngx_http_xngin_api_cache_handler(ngx_api_entry_data_t data,
+    ngx_api_ctx_t *actx, void *ctx)
+{
+    ngx_http_xngin_main_conf_t    *mmcf;
+    ngx_http_xngin_cache_stats_t   cs;
+
+    mmcf = ngx_http_cycle_get_module_main_conf(ngx_cycle,
+                                               ngx_http_xngin_module);
+
+    if (mmcf->cache_zone == NULL) {
+        return NGX_DECLINED;
+    }
+
+    /* the leaves copy the counters */
+    ngx_http_xngin_cache_snapshot(mmcf, &cs);
+
+    return ngx_api_object_handler(data, actx, &cs);
+}
+
+#endif
