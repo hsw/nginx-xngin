@@ -4115,9 +4115,14 @@ ngx_http_xngin_resp_dispatch(ngx_http_xngin_ctx_t *rctx)
         flags |= XNAP_FL_NOTIFY_HAS_BODY;
     }
 
+    /* xngin_var values: evaluated once per dispatch, for the bound
+       and every encode */
+    if (ngx_http_xngin_vars_prepare(r, ctx) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
     /* fast path: encode the NOTIFY straight into a send pkt — no
        staging buffer, no payload memcpy */
-    ctx->vars_vals = NULL;          /* evaluated once per dispatch */
     bound = ngx_http_xngin_resp_notify_bound(r, ctx);
     buf = ngx_http_xngin_conn_pkt_reserve(conn, bound, &pkt);
     if (buf) {
@@ -4128,6 +4133,9 @@ ngx_http_xngin_resp_dispatch(ngx_http_xngin_ctx_t *rctx)
                                          wb.pos - buf) == NGX_OK)
         {
             if (rctx->tap) {
+                /* charged by its pkt's cap until tap_open: the class
+                   of what was encoded, not of the bound */
+                ngx_http_xngin_conn_pkt_fit(conn, &pkt, wb.pos - buf);
                 ngx_http_xngin_tap_pend(rctx, pkt, wb.pos - buf);
                 return NGX_OK;
             }

@@ -677,9 +677,10 @@ struct ngx_http_xngin_ctx_s {
     ngx_str_t                 ja4h_raw;
     unsigned                  ja4h_done:1;
     ngx_str_t                *vars_vals;  /* xngin_var values of the
-                                             NOTIFY a dispatch encodes:
-                                             evaluated once for its bound
-                                             and every (re-)encode */
+                                             NOTIFY a dispatch encodes
+                                             (vars_prepare): its bound
+                                             and every (re-)encode read
+                                             only these */
 
     /* verdict-time mutations */
     ngx_str_t                 req_body;
@@ -964,6 +965,8 @@ ngx_int_t   ngx_http_xngin_conn_pkt_commit(ngx_http_xngin_conn_t *c,
                 uint64_t sid, uint64_t fid, size_t payload_len);
 ngx_int_t   ngx_http_xngin_conn_pkt_stage(ngx_http_xngin_conn_t *c,
                 ngx_xnap_pkt_t **pkt, size_t fill, size_t need, size_t full);
+void        ngx_http_xngin_conn_pkt_fit(ngx_http_xngin_conn_t *c,
+                ngx_xnap_pkt_t **pkt, size_t len);
 
 void        ngx_http_xngin_conn_flush_conn(ngx_http_xngin_conn_t *c);
 void        ngx_http_xngin_conn_post(ngx_http_xngin_conn_t *c);
@@ -1036,6 +1039,8 @@ unsigned    ngx_http_xngin_hdr_pass(ngx_http_xngin_loc_conf_t *lcf,
 ngx_int_t   ngx_http_xngin_emit_headers(ngx_xnap_wbuf_t *wb,
                 const char *kvl_name, ngx_list_t *list,
                 ngx_http_xngin_loc_conf_t *lcf, ngx_uint_t coding);
+ngx_int_t   ngx_http_xngin_vars_prepare(ngx_http_request_t *r,
+                ngx_http_xngin_ctx_t *ctx);
 ngx_int_t   ngx_http_xngin_emit_vars(ngx_http_request_t *r,
                 ngx_http_xngin_ctx_t *ctx, ngx_xnap_wbuf_t *wb,
                 ngx_http_xngin_loc_conf_t *lcf);

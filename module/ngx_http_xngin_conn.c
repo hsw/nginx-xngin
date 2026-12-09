@@ -1311,6 +1311,46 @@ ngx_http_xngin_conn_pkt_stage(ngx_http_xngin_conn_t *c, ngx_xnap_pkt_t **pkt,
 }
 
 
+/*
+ * A pkt holding `len` payload bytes moves to the coarse class a pkt
+ * reserved for `len` bytes would take (conn_pkt_reserve) when that is
+ * smaller than its own.  For a tap's NOTIFY encoded into a pkt
+ * reserved from the fast-path bound: the tap is charged its pkt's cap
+ * against the tap share of the send queue (conn_tap_room) until
+ * tap_open, and the bound's fixed allowances can lift the reservation
+ * a class above what was encoded.  On failure the pkt stays as it is
+ */
+void
+ngx_http_xngin_conn_pkt_fit(ngx_http_xngin_conn_t *c, ngx_xnap_pkt_t **pkt,
+    size_t len)
+{
+    ngx_uint_t       i;
+    ngx_xnap_pkt_t  *np;
+
+    i = ngx_http_xngin_pkt_class(XNAP_PKT_HEADROOM + len);
+
+    if (i == XNAP_PKT_NCLASS) {
+        return;
+    }
+
+    i = ngx_xnap_pkt_coarse[i];
+
+    if (ngx_xnap_pkt_class_cap[i] >= (*pkt)->cap) {
+        return;
+    }
+
+    np = ngx_http_xngin_pkt_class_get(c, i);
+    if (np == NULL) {
+        return;
+    }
+
+    ngx_memcpy(np->data + XNAP_PKT_HEADROOM,
+               (*pkt)->data + XNAP_PKT_HEADROOM, len);
+    ngx_http_xngin_pkt_put(c, *pkt);
+    *pkt = np;
+}
+
+
 ngx_int_t
 ngx_http_xngin_conn_pkt_commit(ngx_http_xngin_conn_t *c, ngx_xnap_pkt_t *pkt,
     u_char type, uint32_t flags, uint64_t sid, uint64_t fid,

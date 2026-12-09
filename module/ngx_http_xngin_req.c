@@ -185,28 +185,29 @@ ngx_http_xngin_emit_headers(ngx_xnap_wbuf_t *wb, const char *kvl_name,
 }
 
 
-/* the xngin_var values of the NOTIFY being encoded: evaluated once per
-   dispatch (which resets ctx->vars_vals), so its bound and every
-   (re-)encode see the same values.  NULL: no vars or no memory */
-static ngx_str_t *
-ngx_http_xngin_vars_vals(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
-    ngx_http_xngin_loc_conf_t *lcf)
+/* the xngin_var snapshot of the NOTIFY a dispatch encodes: evaluated
+   once, before its bound, into ctx->vars_vals; the bound and every
+   (re-)encode read only that snapshot, so they see the same values.
+   NGX_ERROR (no memory) fails the dispatch before a pkt is reserved */
+ngx_int_t
+ngx_http_xngin_vars_prepare(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
 {
+    ngx_http_xngin_loc_conf_t *lcf;
     ngx_http_xngin_named_cv_t *v;
     ngx_str_t                 *vals;
     ngx_uint_t                 i;
 
-    if (lcf->vars == NULL || lcf->vars->nelts == 0) {
-        return NULL;
-    }
+    ctx->vars_vals = NULL;
 
-    if (ctx && ctx->vars_vals) {
-        return ctx->vars_vals;
+    lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
+
+    if (lcf->vars == NULL || lcf->vars->nelts == 0) {
+        return NGX_OK;
     }
 
     vals = ngx_palloc(r->pool, lcf->vars->nelts * sizeof(ngx_str_t));
     if (vals == NULL) {
-        return NULL;
+        return NGX_ERROR;
     }
 
     v = lcf->vars->elts;
@@ -218,11 +219,9 @@ ngx_http_xngin_vars_vals(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
         }
     }
 
-    if (ctx) {
-        ctx->vars_vals = vals;
-    }
+    ctx->vars_vals = vals;
 
-    return vals;
+    return NGX_OK;
 }
 
 
@@ -240,7 +239,9 @@ ngx_http_xngin_emit_vars(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
         return NGX_OK;
     }
 
-    vals = ngx_http_xngin_vars_vals(r, ctx, lcf);
+    /* only the dispatch's snapshot (vars_prepare): a second
+       evaluation could differ from what the bound counted */
+    vals = ctx ? ctx->vars_vals : NULL;
     if (vals == NULL) {
         return NGX_ERROR;
     }
@@ -854,7 +855,7 @@ ngx_http_xngin_headers_bound(ngx_list_t *list,
    instead (resp_notify_bound adds its "headers"): its uri is the
    original request target, its "req-headers" are filtered without
    the content-encoding exemption, and it has no ja4h.  The xngin_var
-   values are evaluated here and kept on ctx for the encode */
+   values come from ctx->vars_vals, which vars_prepare filled */
 size_t
 ngx_http_xngin_notify_bound(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
     size_t *slimmable, ngx_uint_t resp)
@@ -868,8 +869,9 @@ ngx_http_xngin_notify_bound(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
 
     lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
 
-    /* xngin_var values at their real size: a value has no length cap */
-    vals = ngx_http_xngin_vars_vals(r, ctx, lcf);
+    /* xngin_var values at their real size (a value has no length
+       cap), from the dispatch's snapshot (vars_prepare) */
+    vals = ctx ? ctx->vars_vals : NULL;
     if (vals) {
         v = lcf->vars->elts;
         for (i = 0; i < lcf->vars->nelts; i++) {
@@ -1241,13 +1243,18 @@ ngx_http_xngin_dispatch(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
         flags |= XNAP_FL_NOTIFY_ASYNC;
     }
 
+    /* xngin_var values: evaluated once per dispatch, for the bound
+       and every encode */
+    if (ngx_http_xngin_vars_prepare(r, ctx) != NGX_OK) {
+        goto failed;
+    }
+
     /* fast path: encode the NOTIFY straight into a send pkt — no
        staging buffer, no payload memcpy.  Over the negotiated frame
        cap the optional bulk fields (ch-raw, ja4h-raw, quic-tp) are
        dropped and the slim NOTIFY goes into a new pkt; when those
        fields alone exceed the cap the full one can never fit, so
        slim is encoded straight away */
-    ctx->vars_vals = NULL;          /* evaluated once per dispatch */
     bound = ngx_http_xngin_notify_bound(r, ctx, &opt, 0);
     slim = (ngx_http_xngin_frame_fits(conn, ctx->stream_id, ctx->frame_id,
                                       opt) != NGX_OK);

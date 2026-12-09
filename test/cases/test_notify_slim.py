@@ -188,8 +188,9 @@ def test_excluded_header_not_charged_to_send_queue(stack):
 
 # a tap location whose NOTIFY fits a 4 KiB send pkt: with send_queue
 # 12k a tap may queue a pkt under 6k (half the mark: the group also
-# serves blocking steps), so a bound that over-counts by a few KiB takes
-# an 8 KiB pkt and drops the tap
+# serves blocking steps), so a tap NOTIFY held in a pkt sized by an
+# over-counting bound (8 or 16 KiB), or by its fixed allowances on top
+# of a NOTIFY of a few KiB, is dropped
 TAP_12K = "send_queue 12k;"
 
 
@@ -210,8 +211,8 @@ def test_excluded_content_encoding_not_charged_to_tap_notify(stack):
     """the response NOTIFY must be sized by the headers it encodes.
     Its req-headers never carry an excluded Content-Encoding, body
     inspection or not; its headers never carry an excluded upstream
-    response header.  A 6000-byte one of either counted in the bound
-    would take an 8 KiB pkt and drop the tap (see TAP_12K)"""
+    response header.  A 6000-byte one of either counted for the tap's
+    pkt would drop the tap (see TAP_12K)"""
     s = stack(agents_rules=[ALLOW], srv_extra=BIG_HDRS,
               group_extra=TAP_12K,
               loc_blocks=_tap_loc(
@@ -238,11 +239,16 @@ def test_xngin_vars_sized_by_value(stack):
     """the NOTIFY bound counts each xngin_var at its evaluated size, not
     a flat budget per var: 24 one-byte vars fit the tap's 4 KiB pkt
     (a 280-byte budget each would take an 8 KiB one and drop the tap,
-    see TAP_12K), and a 5000-byte value reaches both NOTIFYs whole"""
+    see TAP_12K).  A 3000-byte var still fits a 4 KiB pkt once
+    encoded, and the tap holds it in one: the bound's fixed allowances
+    on top of it would take a 16 KiB pkt and drop the tap.  A
+    5000-byte value reaches both NOTIFYs whole"""
     many = " ".join(f"xngin_var v{i:02d} x;" for i in range(24))
     s = stack(agents_rules=[ALLOW], group_extra=TAP_12K,
               loc_extra="xngin_response on; xngin_var long $http_x_long;",
-              loc_blocks=_tap_loc("/tap/", many)).start()
+              loc_blocks=_tap_loc("/tap/", many)
+              + _tap_loc("/tapm/", "xngin_header_exclude x-mid; "
+                                   "xngin_var mid $http_x_mid;")).start()
     a = s.agents[0]
     assert s.request("/tap/v")[0] == 200
     g = _taps(s, 1)
@@ -250,6 +256,14 @@ def test_xngin_vars_sized_by_value(stack):
     res = a.fresh_stats()["last_response"]
     assert res["uri"] == "/tap/v"
     assert dict(res["kvs"]["vars"]) == {f"v{i:02d}": "x" for i in range(24)}
+
+    mid = "M" * 3000
+    assert s.request("/tapm/v", headers={"X-Mid": mid})[0] == 200
+    g = _taps(s, 2)
+    assert g["tap_sent"] == 2 and g["tap_dropped"] == 0, g
+    res = a.fresh_stats()["last_response"]
+    assert res["uri"] == "/tapm/v"
+    assert dict(res["kvs"]["vars"]) == {"mid": mid}
 
     long = "L" * 5000
     assert s.request("/long", headers={"X-Long": long})[0] == 200
@@ -289,10 +303,12 @@ def test_content_encoding_at_default_header_limit(stack):
     header line fits 8 KiB, so a Content-Encoding value is at most 8172
     bytes: that one passes `xngin_header_exclude content-encoding`
     under body inspection and reaches the agent whole, a NOTIFY under
-    the 16 KiB frame cap.  One byte more is nginx's own 400.  The
-    buffers admit several such lines, and every one is forwarded: two
-    put the NOTIFY over the cap, so the step fails (503 under fail
-    close) with no NOTIFY sent"""
+    the 16 KiB frame cap.  One byte more is nginx's own 400.  The cap
+    bounds the whole NOTIFY, not one line: the buffers admit several
+    such lines, and every one is forwarded, so two put the NOTIFY over
+    the cap, and so does one next to an 8180-byte header that fits
+    alone; each time the step fails (503 under fail close) with no
+    NOTIFY sent"""
     s = stack(agents_rules=[ALLOW],
               loc_extra="xngin_body_inspect on; "
                         "xngin_header_exclude content-encoding;").start()
@@ -309,9 +325,16 @@ def test_content_encoding_at_default_header_limit(stack):
            f"Content-Encoding: {ce}\r\nConnection: close\r\n\r\n")
     buf, _, _ = raw_exchange(s.listen_port, two.encode())
     assert buf.startswith(b"HTTP/1.1 503 "), buf[:40]
+
+    pad = "p" * 8180
+    assert s.request("/pad", headers={"X-Pad": pad})[0] == 200
+    n = _notify_for(a, "/pad")
+    assert [h[1] for h in n["headers"] if h[0] == "x-pad"] == [pad]
+    assert s.request("/padce", headers={"X-Pad": pad,
+                                        "Content-Encoding": ce})[0] == 503
     _conn_survived(s, a, conns)
-    # /ce and /after: none for /two
-    assert a.fresh_stats()["notifies"] == 2
+    # /ce, /pad and /after: none for /two or /padce
+    assert a.fresh_stats()["notifies"] == 3
 
 
 def test_long_content_encoding_under_body_inspect(stack):
