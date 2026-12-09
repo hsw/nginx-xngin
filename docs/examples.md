@@ -479,6 +479,15 @@ scrape_configs:
       - targets: ["web1.example.com:8080", "web2.example.com:8080"]
 ```
 
+On Angie, `prometheus xngin;` can serve the same series in place of
+`xngin_status prometheus` (config-reference, *Angie API and
+Prometheus*, with its limits); the scrape config and rules below stay.
+
+```nginx
+include /etc/angie/prometheus_xngin.conf;  # http block, from module/
+location = /xngin-metrics { prometheus xngin; }  # the 8080 server
+```
+
 Alert rules. Counters restart from zero on an nginx restart or a group
 rename, so use `rate()`/`increase()`, never raw values. A truncated tap
 is one of the `result="sent"` taps; tap attempts are `sent` + `dropped`.
