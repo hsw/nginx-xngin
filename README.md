@@ -211,8 +211,9 @@ copy. Goroutines a handler starts itself are not covered.
 
 The Rust SDK (`agents/rust/`) exposes the same surface, plus
 streaming body sinks for response taps and a separate tap budget (a
-panicking Rust handler ends its stream with no verdict, so the
-engine's `xngin_fail` decides);
+panicking Rust handler ends its stream with no verdict: under
+blocking inspection the engine's `xngin_fail` decides, an async
+request proceeds anyway);
 the Python stub (`test/harness/stub_agent.py`) is a readable minimal
 implementation — XNAP is small enough to implement from the spec in
 an afternoon.

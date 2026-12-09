@@ -609,6 +609,11 @@ python3 -m pytest test/cases -q
   formats its own type overflows the stack, a fatal error no recover
   stops. Recovery goes by a `finished` flag, not by `recover() != nil`:
   under `GODEBUG=panicnil=1` a `panic(nil)` recovers as nil.
+  The `net.Conn` is the caller's (Serve takes any listener): every
+  `Write`/`Close`/`RemoteAddr` call on it is guarded (`writeOne`/
+  `writeBatch`, `closeConn`, `remoteAddr`), and a failed write shuts
+  the write queue under its mutex before releasing the writer claim —
+  a part-written frame must never be followed by another.
   `guardDecode`'s recover covers only its own goroutine: keep zstd at
   `WithDecoderConcurrency(1)` or a decoder panic escapes it. The Rust
   SDK sends no verdict on a handler panic.

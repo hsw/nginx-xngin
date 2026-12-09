@@ -223,8 +223,9 @@ type Server struct {
 	// Logger gets errors and recovered panics: one line per panic,
 	// with its stack at most once a minute. A panic value is logged by
 	// its text when it is a string or an error, else by its type only.
-	// Writes are synchronous: a Logger that blocks stalls the code that
-	// logs (a panicking stream logs after its verdict and its release).
+	// Writes are synchronous, so a Logger must not block: one that does
+	// stalls the code that logs (a panicking stream logs after its
+	// verdict and its release).
 	// nil -> silent, panic logs included.
 	Logger *log.Logger
 
@@ -419,7 +420,9 @@ func (q *writeQueue) enqueue(b []byte) {
 
 		q.mu.Lock()
 		q.writing = false
-		if len(q.queue) > 0 {
+		if err != nil {
+			q.shutLocked()
+		} else if len(q.queue) > 0 {
 			// run() may have skipped a wake while we held the claim
 			select {
 			case q.wake <- struct{}{}:
@@ -428,7 +431,7 @@ func (q *writeQueue) enqueue(b []byte) {
 		}
 		q.mu.Unlock()
 		if err != nil {
-			q.closeConn() // unblock the reader so serveConn returns
+			closeConn(q.c) // unblock the reader so serveConn returns
 		}
 		return
 	}
@@ -472,9 +475,12 @@ func (q *writeQueue) run() {
 
 		q.mu.Lock()
 		q.writing = false
+		if err != nil {
+			q.shutLocked()
+		}
 		q.mu.Unlock()
 		if err != nil {
-			q.closeConn() // unblock the reader so serveConn returns
+			closeConn(q.c) // unblock the reader so serveConn returns
 			return
 		}
 	}
@@ -484,23 +490,29 @@ func (q *writeQueue) run() {
 var errWritePanic = errors.New("xngin: conn write panicked")
 
 // writeOne and writeBatch write to the conn, which comes from the
-// caller's net.Listener: a Write that panics is a failed write. The
-// caller then releases the writer claim and closes the conn, as for a
-// write error, instead of a crash (in run() or in a stream's deferred
-// recover) or a claim left set that strands every later frame.
+// caller's net.Listener: a Write that panics (a nil panic under
+// GODEBUG=panicnil=1 included) is a failed write. The caller then shuts
+// the queue and closes the conn, as for a write error, instead of a
+// crash (in run() or in a stream's deferred recover) or a claim left
+// set that strands every later frame.
 func (q *writeQueue) writeOne(b []byte) (err error) {
+	finished := false
 	defer func() {
-		if recover() != nil {
+		_ = recover()
+		if !finished {
 			err = errWritePanic
 		}
 	}()
 	_, err = q.c.Write(b)
+	finished = true
 	return err
 }
 
 func (q *writeQueue) writeBatch(batch [][]byte) (err error) {
+	finished := false
 	defer func() {
-		if recover() != nil {
+		_ = recover()
+		if !finished {
 			err = errWritePanic
 		}
 	}()
@@ -509,36 +521,56 @@ func (q *writeQueue) writeBatch(batch [][]byte) (err error) {
 	v := make(net.Buffers, len(batch))
 	copy(v, batch)
 	_, err = v.WriteTo(q.c)
+	finished = true
 	return err
 }
 
-// closeConn closes the conn after a failed write; a Close that panics
-// is ignored, like the write's own panic.
-func (q *writeQueue) closeConn() {
-	defer func() { _ = recover() }()
-	q.c.Close()
+// shutLocked closes the queue, q.mu held: queued frames are dropped,
+// later enqueues drop theirs, and run() stops. A failed write calls it
+// before it releases the writer claim: the write may have left part of
+// a frame on the wire, so no other frame may follow it.
+func (q *writeQueue) shutLocked() {
+	if q.closed {
+		return
+	}
+	q.closed = true
+	for _, b := range q.queue {
+		marshalPool.Put(b[:0])
+	}
+	q.queue = nil
+	close(q.stop)
 }
 
 func (q *writeQueue) close() {
 	q.mu.Lock()
-	if !q.closed {
-		q.closed = true
-		for _, b := range q.queue {
-			marshalPool.Put(b[:0])
-		}
-		q.queue = nil
-		close(q.stop)
-	}
+	q.shutLocked()
 	q.mu.Unlock()
 	<-q.finished
 }
 
+// closeConn closes a conn the caller's net.Listener gave. A Close that
+// panics is ignored, as a Write that panics is a failed write.
+func closeConn(c net.Conn) {
+	defer func() { _ = recover() }()
+	c.Close()
+}
+
+// remoteAddr names a conn in a log line; "unknown" when its RemoteAddr
+// is nil or RemoteAddr or String panics.
+func remoteAddr(c net.Conn) (addr string) {
+	addr = "unknown"
+	defer func() { _ = recover() }()
+	return c.RemoteAddr().String()
+}
+
 func (s *Server) serveConn(c net.Conn) {
-	defer c.Close()
+	defer closeConn(c)
 	defer func() {
-		if r := recover(); r != nil {
-			s.logPanic("xngin: connection %v: panic: %s",
-				c.RemoteAddr(), panicText(r))
+		// the log arguments call into the caller's conn: only build
+		// them when there is a Logger
+		if r := recover(); r != nil && s.Logger != nil {
+			s.logPanic("xngin: connection %s: panic: %s",
+				remoteAddr(c), panicText(r))
 		}
 	}()
 

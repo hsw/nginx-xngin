@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"runtime"
@@ -1126,13 +1127,25 @@ func TestPanicLogBlockedReleasesStream(t *testing.T) {
 	}
 }
 
-// panicConn panics in the Write numbered panicAt (from 1); entered,
-// when set, gets a token as each Write starts.
+// panicConn is a conn that fails on demand. The Write numbered panicAt
+// (from 1) panics, with nil when nilPanic is set, once hold (when set)
+// is closed; entered, when set, gets a token as each Write starts.
+// Close, when closeGate is set, sends a token on closing and waits for
+// closeGate before it closes the conn. closePanic makes Close close the
+// conn and then panic; readPanic and addrPanic make Read and RemoteAddr
+// panic.
 type panicConn struct {
 	net.Conn
-	writes  atomic.Int64
-	panicAt int64
-	entered chan struct{}
+	writes     atomic.Int64
+	panicAt    int64
+	nilPanic   bool
+	entered    chan struct{}
+	hold       chan struct{}
+	closing    chan struct{}
+	closeGate  chan struct{}
+	closePanic bool
+	readPanic  bool
+	addrPanic  bool
 }
 
 func (c *panicConn) Write(b []byte) (int, error) {
@@ -1141,32 +1154,83 @@ func (c *panicConn) Write(b []byte) (int, error) {
 		c.entered <- struct{}{}
 	}
 	if n == c.panicAt {
-		panic("write boom")
+		if c.hold != nil {
+			<-c.hold
+		}
+		var v any = "write boom"
+		if c.nilPanic {
+			v = nil
+		}
+		panic(v)
 	}
 	return c.Conn.Write(b)
 }
 
+func (c *panicConn) Read(b []byte) (int, error) {
+	if c.readPanic {
+		panic("read boom")
+	}
+	return c.Conn.Read(b)
+}
+
+func (c *panicConn) Close() error {
+	if c.closeGate != nil {
+		c.closing <- struct{}{}
+		<-c.closeGate
+	}
+	err := c.Conn.Close()
+	if c.closePanic {
+		panic("close boom")
+	}
+	return err
+}
+
+func (c *panicConn) RemoteAddr() net.Addr {
+	if c.addrPanic {
+		panic("addr boom")
+	}
+	return c.Conn.RemoteAddr()
+}
+
 // A conn Write that panics — Serve takes any net.Listener, so the conn
 // is the caller's — is a failed write: the agent closes that conn and
-// serveConn returns, with no second verdict queued behind the failed
-// one and no crash, both for a verdict and for the deny that answers a
-// panicking handler.
+// serveConn returns, with no crash, both for a verdict and for the deny
+// that answers a panicking handler. A frame queued behind the failed
+// write never goes out: the write may have left part of a frame on the
+// wire. A nil panic (GODEBUG=panicnil=1) fails the write too, and a
+// Close that panics in turn is contained.
 func TestConnWritePanicClosesConn(t *testing.T) {
+	panicky := failingCallbacks{handle: func() { panic("boom") }}
 	for _, tc := range []struct {
-		name string
-		h    Handler
+		name                       string
+		h                          Handler
+		queued, nilPanic, badClose bool
 	}{
-		{"verdict", failingCallbacks{}},
-		{"panic deny", failingCallbacks{handle: func() { panic("boom") }}},
+		{name: "verdict", h: failingCallbacks{}},
+		{name: "panic deny", h: panicky},
+		{name: "verdict, frame queued", h: failingCallbacks{}, queued: true},
+		{name: "panic deny, frame queued", h: panicky, queued: true},
+		{name: "verdict, nil panic", h: failingCallbacks{}, nilPanic: true},
+		{name: "panic deny, nil panic", h: panicky, nilPanic: true},
+		{name: "verdict, Close panics", h: failingCallbacks{},
+			badClose: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.nilPanic {
+				panicNilCompat(t)
+			}
 			a, b := net.Pipe()
 			defer a.Close()
 			// write 1 is AGENT_HELLO, write 2 the stream's verdict
-			c := &panicConn{Conn: b, panicAt: 2}
+			c := &panicConn{Conn: b, panicAt: 2, nilPanic: tc.nilPanic,
+				closePanic: tc.badClose, entered: make(chan struct{}, 8)}
+			if tc.queued {
+				c.hold = make(chan struct{})
+			}
+			srv := &Server{Handler: tc.h}
 			served := make(chan struct{})
 			go func() {
-				(&Server{Handler: tc.h}).serveConn(c)
+				srv.serveConn(c)
 				close(served)
 			}()
 			handshake(t, a)
@@ -1174,6 +1238,17 @@ func TestConnWritePanicClosesConn(t *testing.T) {
 			ch := make(chan Frame, 8)
 			go drainConn(a, ch)
 			send(t, a, idNotify(1, 0, "x"))
+			if tc.queued {
+				<-c.entered // AGENT_HELLO
+				<-c.entered // the verdict, held before it panics
+				// the verdict holds the writer claim: this frame
+				// is queued behind it
+				if err := srv.PushControl(ControlOp{Op: "ban-ip",
+					IP: "203.0.113.7"}); err != nil {
+					t.Fatal(err)
+				}
+				close(c.hold)
+			}
 			select {
 			case f, ok := <-ch:
 				if ok {
@@ -1195,16 +1270,51 @@ func TestConnWritePanicClosesConn(t *testing.T) {
 	}
 }
 
+// readUntilClosed reads frames from a until the other end closes it,
+// or fails after 2 s.
+func readUntilClosed(a net.Conn) ([]Frame, error) {
+	a.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var frames []Frame
+	var buf []byte
+	tmp := make([]byte, 4096)
+	for {
+		n, err := a.Read(tmp)
+		if err == io.EOF {
+			return frames, nil
+		}
+		if err != nil {
+			return frames, fmt.Errorf("conn not closed: %w", err)
+		}
+		buf = append(buf, tmp[:n]...)
+		var fs []Frame
+		if fs, buf, err = ParseFrames(buf); err != nil {
+			return frames, err
+		}
+		frames = append(frames, fs...)
+	}
+}
+
 // A Write that panics in the writer goroutine (frames queued behind a
 // write in flight, sent alone or as one batch) releases the writer
-// claim and closes the conn instead of crashing the agent.
+// claim and closes the conn instead of crashing the agent; so does a
+// nil panic under GODEBUG=panicnil=1. A frame enqueued after the
+// failure, before the conn is closed, is dropped, not written after
+// the failed one.
 func TestWriteQueueRunWritePanic(t *testing.T) {
-	for _, queued := range []int{1, 2} {
-		t.Run(fmt.Sprint(queued), func(t *testing.T) {
+	for _, tc := range []struct {
+		queued   int
+		nilPanic bool
+	}{{1, false}, {2, false}, {1, true}, {2, true}} {
+		t.Run(fmt.Sprint(tc.queued, tc.nilPanic), func(t *testing.T) {
+			if tc.nilPanic {
+				panicNilCompat(t)
+			}
 			a, b := net.Pipe()
 			defer a.Close()
-			c := &panicConn{Conn: b, panicAt: 2,
-				entered: make(chan struct{}, 8)}
+			c := &panicConn{Conn: b, panicAt: 2, nilPanic: tc.nilPanic,
+				entered:   make(chan struct{}, 8),
+				closing:   make(chan struct{}, 1),
+				closeGate: make(chan struct{})}
 			q := newWriteQueue(c)
 			frame := func(sid uint64) []byte {
 				return marshalBuf(&Frame{Type: FramePong, SID: sid})
@@ -1212,17 +1322,34 @@ func TestWriteQueueRunWritePanic(t *testing.T) {
 			// write 1 claims the writer and blocks: nobody reads yet
 			go q.enqueue(frame(1))
 			<-c.entered
-			for i := 0; i < queued; i++ {
+			for i := 0; i < tc.queued; i++ {
 				q.enqueue(frame(uint64(3 + 2*i)))
 			}
-			ch := make(chan Frame, 8)
-			go drainConn(a, ch)
-			var got []Frame
-			for f := range ch {
-				got = append(got, f)
+			type result struct {
+				frames []Frame
+				err    error
 			}
-			if len(got) != 1 || got[0].SID != 1 {
+			read := make(chan result, 1)
+			go func() {
+				fs, err := readUntilClosed(a)
+				read <- result{fs, err}
+			}()
+			select {
+			case <-c.closing:
+			case <-time.After(2 * time.Second):
+				t.Fatal("conn not closed after a panicking write")
+			}
+			q.enqueue(frame(99))
+			close(c.closeGate)
+			r := <-read
+			if r.err != nil {
+				t.Fatal(r.err)
+			}
+			if got := r.frames; len(got) != 1 || got[0].SID != 1 {
 				t.Fatalf("frames %+v, want sid 1 alone", got)
+			}
+			if n := c.writes.Load(); n != 2 {
+				t.Fatalf("%d writes, want 2", n)
 			}
 			q.close() // returns once run() has ended
 			q.mu.Lock()
@@ -1230,6 +1357,40 @@ func TestWriteQueueRunWritePanic(t *testing.T) {
 			q.mu.Unlock()
 			if writing {
 				t.Fatal("writer claim left set")
+			}
+		})
+	}
+}
+
+// A conn whose Read panics ends its serveConn without a crash, and so
+// do a RemoteAddr and a Close that panic in turn. With a Logger the
+// panic is logged, the address as "unknown"; without one RemoteAddr is
+// never called.
+func TestConnReadPanicContained(t *testing.T) {
+	for _, logged := range []bool{false, true} {
+		t.Run(fmt.Sprint(logged), func(t *testing.T) {
+			a, b := net.Pipe()
+			defer a.Close()
+			c := &panicConn{Conn: b, readPanic: true, addrPanic: true,
+				closePanic: true}
+			logs := &lockedBuf{}
+			srv := &Server{Handler: failingCallbacks{}}
+			if logged {
+				srv.Logger = log.New(logs, "", 0)
+			}
+			served := make(chan struct{})
+			go func() {
+				srv.serveConn(c)
+				close(served)
+			}()
+			select {
+			case <-served:
+			case <-time.After(2 * time.Second):
+				t.Fatal("serveConn did not return")
+			}
+			want := "xngin: connection unknown: panic: read boom\n"
+			if got := logs.String(); logged && !strings.HasPrefix(got, want) {
+				t.Fatalf("log %q, want it to start %q", got, want)
 			}
 		})
 	}

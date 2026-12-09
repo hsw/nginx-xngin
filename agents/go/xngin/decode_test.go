@@ -749,6 +749,9 @@ func TestRequestDecodedPrefix(t *testing.T) {
 // These tests run guardDecode, decodePrefix's guard, around stand-in
 // decoders: no real decoder panics on demand.
 func TestGuardDecodePanic(t *testing.T) {
+	// the nil case expects the default *runtime.PanicNilError, also
+	// when the suite runs under GODEBUG=panicnil=1
+	t.Setenv("GODEBUG", "panicnil=0")
 	// fmt's %v walks this slice until the stack overflows, a fatal
 	// error: the message must not format it
 	loop := []any{nil}
@@ -780,9 +783,10 @@ func TestGuardDecodePanic(t *testing.T) {
 	}
 }
 
-// Under GODEBUG=panicnil=1 a panic(nil) recovers as nil: the guard
-// still sees a decode that did not return.
-func TestGuardDecodeNilPanicCompat(t *testing.T) {
+// panicNilCompat sets GODEBUG=panicnil=1 for the test, under which a
+// panic(nil) recovers as nil, and checks that the mode is in effect.
+func panicNilCompat(t *testing.T) {
+	t.Helper()
 	t.Setenv("GODEBUG", "panicnil=1")
 	var nilValue any
 	recovered := func() (v any) {
@@ -792,6 +796,13 @@ func TestGuardDecodeNilPanicCompat(t *testing.T) {
 	if recovered != nil {
 		t.Fatalf("GODEBUG=panicnil=1 not in effect: recovered %T", recovered)
 	}
+}
+
+// Under GODEBUG=panicnil=1 a panic(nil) recovers as nil: the guard
+// still sees a decode that did not return.
+func TestGuardDecodeNilPanicCompat(t *testing.T) {
+	panicNilCompat(t)
+	var nilValue any
 	out, tr, err := guardDecode(func() ([]byte, bool, error) {
 		panic(nilValue)
 	})

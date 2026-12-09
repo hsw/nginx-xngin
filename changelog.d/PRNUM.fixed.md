@@ -10,6 +10,10 @@
   `Request.DecodedBody`, `Request.DecodedPrefix`) went up to the
   caller, and when it came from a stream handler it crashed the agent.
   It is now returned as an undecodable `DecodeError`
-- Go SDK: a conn whose `Write` panicked crashed the agent, or left
-  the conn's writer stuck so that no later verdict went out. The
-  write now counts as failed and that conn is closed
+- Go SDK: a conn whose `Write` or `Close` panicked crashed the agent
+  (a `Write` panic could instead leave the conn's writer stuck so that
+  no later verdict went out), as did a `RemoteAddr` that panicked while
+  a connection's panic was logged. A write that panics now counts as
+  failed and that conn is closed. After a failed write of any kind,
+  the frames queued behind it are dropped rather than sent after a
+  part-written frame
