@@ -10,6 +10,7 @@ import json
 import shutil
 import socket
 import subprocess
+import threading
 import time
 
 import pytest
@@ -270,6 +271,181 @@ def test_error_page_hop_complete_body_not_truncated(stack, tmp_path):
     assert "body-truncated" not in stats["last_notify"]
     assert stats.get("body_trunc", 0) == 0, stats
     assert stats["last_body"] == "A" * 16
+
+
+# ---- error_page hop never forwards raw request bytes ----
+
+class _Recorder:
+    """A keepalive upstream that keeps every byte nginx sends on each
+    conn.  It frames requests by Content-Length alone and answers each
+    one without closing, so bytes past a declared body are taken as
+    the next request, as a real keepalive backend takes them."""
+
+    def __init__(self):
+        self.sock = socket.socket()
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(16)
+        self.port = self.sock.getsockname()[1]
+        self.conns = []         # bytearray per accepted conn
+        self.last = time.monotonic()
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self):
+        while True:
+            try:
+                c, _ = self.sock.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._serve, args=(c,),
+                             daemon=True).start()
+
+    def _serve(self, c):
+        buf = bytearray()
+        self.conns.append(buf)
+        self.last = time.monotonic()
+        answered = 0
+        try:
+            while True:
+                d = c.recv(65536)
+                if not d:
+                    break
+                buf += d
+                self.last = time.monotonic()
+                n = len(_split_requests(bytes(buf))[0])
+                for _ in range(answered, n):
+                    c.sendall(b"HTTP/1.1 200 OK\r\n"
+                              b"Content-Length: 2\r\n\r\nok")
+                answered = n
+        except OSError:
+            pass
+        finally:
+            c.close()
+
+    def settled(self, idle=0.3, limit=3.0):
+        """the bytes of every conn once nothing arrived for `idle`"""
+        stacklib.poll(lambda: time.monotonic() - self.last,
+                      lambda t: t >= idle, limit)
+        return [bytes(b) for b in self.conns]
+
+    def close(self):
+        self.sock.close()
+
+
+def _split_requests(raw):
+    """[(head, body)] framed by Content-Length (a body short of it is
+    taken as it is), and the bytes after the last complete head"""
+    reqs, pos = [], 0
+    while True:
+        end = raw.find(b"\r\n\r\n", pos)
+        if end < 0:
+            return reqs, raw[pos:]
+        head = raw[pos:end]
+        n = 0
+        for ln in head.split(b"\r\n")[1:]:
+            k, _, v = ln.partition(b":")
+            if k.strip().lower() == b"content-length":
+                n = int(v.strip() or 0)
+        reqs.append((head, raw[end + 4:end + 4 + n]))
+        pos = end + 4 + n
+
+
+# marks every byte of the client's body that is not decoded body data
+MARK = b"SMUGGLED"
+# an invalid chunk size line that is also a complete request
+SMUGGLE = b"GET /" + MARK + b" HTTP/1.1\r\nHost: x\r\n\r\n"
+# one valid chunk whose wire bytes fill a 1k body buffer exactly
+FILL_1K = b"3f9\r\n" + b"A" * 0x3f9 + b"\r\n"
+# a first chunk over the limit, nothing saved before it
+OVER = b"100\r\n" + MARK * 32 + b"\r\n0\r\n\r\n"
+
+# trigger -> (origin location directives, body parts after the head)
+RAW_HOP = {
+    # bad chunk size before the first chunk is saved: nginx 400
+    "bad_chunk_400": ("", [SMUGGLE]),
+    # first chunk over client_max_body_size: nginx 413
+    "over_max_413": ("client_max_body_size 40;", [OVER]),
+    # valid chunks spilled to a temp file past client_body_buffer_size
+    # (nginx empties rb->bufs and reuses rb->buf), then a bad one; the
+    # module raises client_body_buffer_size to xngin_body_max, so the
+    # cap comes down too and the body past it passes uninspected
+    "spill_400": ("xngin_body_max 1k; xngin_body_uninspectable pass; "
+                  "client_body_buffer_size 1k;",
+                  [FILL_1K, FILL_1K, SMUGGLE]),
+    # the module's own mid-read 413 (xngin_body_uninspectable deny):
+    # the decoder stops at the last chunk, so what the client sent
+    # after it in the same read (here a pipelined request) stays in
+    # rb->buf
+    "xngin_413": ("xngin_body_max 64;", [OVER + SMUGGLE]),
+}
+
+
+def _raw_hop_stack(stack, recs, origin):
+    """/u/ and /c/ read the body the same way and hop on its failure
+    to a proxying location: @hop inspects the body, @plain (the
+    control) does not.  Each proxies to its own keepalive recorder."""
+    up = ('proxy_http_version 1.1; proxy_set_header Connection ""; '
+          'proxy_set_header Host x; '
+          'proxy_read_timeout 2s;')
+    main = "".join(f"upstream rec_{n} {{ server 127.0.0.1:{r.port}; "
+                   f"keepalive 2; }}\n" for n, r in recs.items())
+    loc = "".join(
+        f"location /{lane}/ {{ xngin_enable on; xngin_group waf; "
+        f"xngin_timeout 3s; xngin_body_inspect on; {origin} "
+        f"error_page 400 413 = {target}; proxy_pass http://backend; }}\n"
+        for lane, target in (("u", "@hop"), ("c", "@plain")))
+    loc += (f"location @hop {{ xngin_enable on; xngin_group waf; "
+            f"xngin_timeout 3s; xngin_body_inspect on; {up} "
+            f"proxy_pass http://rec_u; }}\n"
+            f"location @plain {{ {up} proxy_pass http://rec_c; }}\n")
+    return stack(agents_rules=[ALLOW], main_extra=main,
+                 loc_blocks=loc).start()
+
+
+RAW_XFAIL = pytest.mark.xfail(
+    strict=True, raises=AssertionError,
+    reason="rb->buf raw fallback; fixed in the next commit")
+
+
+@pytest.mark.parametrize("trigger", [pytest.param(t, marks=RAW_XFAIL)
+                                     for t in RAW_HOP])
+def test_error_page_hop_forwards_no_raw_body_bytes(stack, trigger):
+    """nginx fails a chunked body read with nothing in rb->bufs while
+    rb->buf still holds raw wire bytes: chunk framing, and data never
+    decoded, or bytes past the last chunk.  error_page hops into a
+    location that inspects the body and proxies it to a keepalive
+    upstream.  None of those raw bytes may reach the agent as body or
+    the upstream after the request: there they would be a second
+    request nobody inspected.  The upstream gets what it gets with no
+    inspection in the hop (stock nginx may declare a length it does
+    not send: not checked here)."""
+    origin, parts = RAW_HOP[trigger]
+    recs = {"u": _Recorder(), "c": _Recorder()}
+    try:
+        s = _raw_hop_stack(stack, recs, origin)
+        got = {lane: _send_parts(s.listen_port, b"/%s/x" % lane.encode(),
+                                 parts)
+               for lane in ("c", "u")}
+        raw = {lane: r.settled() for lane, r in recs.items()}
+    finally:
+        for r in recs.values():
+            r.close()
+    for lane in ("c", "u"):
+        assert got[lane].startswith(b"HTTP/1.1 200"), (lane,
+                                                       got[lane][:200])
+    # the control: stock nginx forwards one request, nothing raw
+    assert len(raw["c"]) == 1, raw["c"]
+    reqs, rest = _split_requests(raw["c"][0])
+    assert len(reqs) == 1 and rest == b"", raw["c"]
+    assert MARK not in raw["c"][0], raw["c"]
+    hop = b"".join(raw["u"])
+    assert MARK not in hop, hop
+    reqs, rest = _split_requests(hop)
+    assert len(reqs) == 1 and rest == b"", hop
+    assert hop == raw["c"][0].replace(b" /c/x ", b" /u/x ", 1), hop
+    # the hop's step is sync: its BODY was in before the answer
+    last = s.agents[0].fresh_stats().get("last_body") or ""
+    assert MARK.decode() not in last, last
 
 
 # ---- invalid chunked body on the module's own answers ----
