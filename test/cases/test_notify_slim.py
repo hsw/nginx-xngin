@@ -287,8 +287,11 @@ def test_xngin_var_tap_leaves_uncached_pkt(stack):
     the 16 KiB pkt class while its bound, the fixed allowances on top,
     reserves an exact pkt past that class: the encoded NOTIFY moves to
     a 16 KiB pkt and the exact one is freed, and the tap goes out whole.
-    Two header lines under nginx's default 8 KiB each make the var"""
-    s = stack(agents_rules=[ALLOW], group_extra="send_queue 40k;",
+    Half of send_queue 34600 (the group also inspects requests at /)
+    holds the 16 KiB pkt but not the exact one (about 1.7 KiB more), so
+    a tap left in the bound's pkt is dropped.  Two header lines under
+    nginx's default 8 KiB each make the var"""
+    s = stack(agents_rules=[ALLOW], group_extra="send_queue 34600;",
               loc_blocks=_tap_loc("/tapx/", "xngin_header_exclude x-a x-b; "
                                   "xngin_var big $http_x_a$http_x_b;"))
     s.start()
@@ -299,7 +302,10 @@ def test_xngin_var_tap_leaves_uncached_pkt(stack):
                                              "X-B": "b" * b})[0] == 200
         g = _taps(s, n)
         assert g["tap_sent"] == n and g["tap_dropped"] == 0, g
-        st = a.fresh_stats()
+        # tap_sent counts a queued NOTIFY: wait until the stub has it
+        st = stacklib.poll(a.stats,
+                           lambda st: st.get("res_notifies", 0) >= n, 2.0)
+        assert st["res_notifies"] == n, st
         assert dict(st["last_response"]["kvs"]["vars"]) == {
             "big": "a" * 8000 + "b" * b}
         return st["last_notify_len"]
@@ -376,8 +382,8 @@ def test_content_encoding_at_default_header_limit(stack):
 
 def test_long_content_encoding_under_body_inspect(stack):
     """models a raised large_client_header_buffers (BIG_HDRS, 4 32k):
-    only past the default limit can one header push a NOTIFY over the
-    16 KiB cap.  Under body inspection Content-Encoding passes
+    only past the default limit can one header line alone, with no
+    other large field beside it, push a NOTIFY over the 16 KiB cap.  Under body inspection Content-Encoding passes
     `xngin_header_exclude content-encoding` and counts toward the cap
     like any header that is sent: a ~9 KiB one still reaches the agent,
     a ~20 KiB one puts the NOTIFY over the cap, so the step fails

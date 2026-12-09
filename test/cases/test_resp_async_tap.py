@@ -440,7 +440,11 @@ def test_tap_near_cap_notify_charged_its_length(stack):
                           lambda g: g["tap_sent"] + g["tap_dropped"] >= n,
                           2.0)
         assert g["tap_sent"] == n and g["tap_dropped"] == 0, g
-        return a.fresh_stats()["last_notify_len"]
+        # tap_sent counts a queued NOTIFY: wait until the stub has it
+        st = stacklib.poll(a.stats,
+                           lambda st: st.get("res_notifies", 0) >= n, 2.0)
+        assert st["res_notifies"] == n, st
+        return st["last_notify_len"]
 
     try:
         want = 16365      # 32 + payload > 16384; header + payload <= it

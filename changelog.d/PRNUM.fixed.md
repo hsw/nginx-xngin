@@ -18,12 +18,16 @@
   their own. Such a NOTIFY is not sent, like any over-cap NOTIFY: a
   blocking step follows `xngin_fail` (503 under `fail close`), an
   async step is shed
-- The size a response tap's NOTIFY is charged against the send queue
-  is that of what it encodes: it no longer counts response headers the
-  filters leave out, a flat allowance per `xngin_var` in place of its
-  value, after an internal redirect the new target in place of the
-  original URI the NOTIFY carries, the fast-path size estimate's
-  fixed allowances, or a larger buffer left over when the NOTIFY was
-  re-encoded to fit the agent's `max-frame-size`; each could drop a
-  tap with room to spare.
+- A response tap's NOTIFY is charged against the send queue by the
+  buffer that holds it (allocation, metadata and frame headroom), and
+  that buffer is now chosen from the NOTIFY's encoded length: a 4 KiB
+  buffer at least, a 16 KiB one when the NOTIFY and headroom need more
+  than 4 KiB, and an exact allocation of the two when they need more
+  than 16 KiB. The size no longer follows the fast-path estimate, which
+  counted response headers the filters leave out, a flat allowance per
+  `xngin_var` in place of its value, after an internal redirect the
+  new target in place of the original URI the NOTIFY carries, and
+  fixed allowances on top, nor a larger buffer left over when the
+  NOTIFY was re-encoded to fit the agent's `max-frame-size`; each
+  could drop a tap with room to spare.
   `xngin_var` values are evaluated once per NOTIFY
