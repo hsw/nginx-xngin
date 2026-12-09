@@ -646,12 +646,15 @@ python3 -m pytest test/cases -q
   once per main request (internal ones enter at
   `server_rewrite_index`). So `r->internal` alone cannot tell a rewrite
   from a hop: when some location has `xngin_internal off`
-  (`mmcf->internal_off`, set in merge_loc_conf — every merge precedes
+  (`mmcf->internal_off`, the one main-conf flag set in merge_loc_conf
+  rather than derived at postconfiguration — every merge precedes
   postconfiguration), a POST_READ handler stores a static sentinel in
   `ngx_http_xngin_filter_module`'s ctx slot, and `off` skips only
   `r != r->main` or (`r->internal` and not
   `ngx_http_xngin_main_marked`). That slot is reserved for the mark:
-  never store a ctx there, never read it as one. Phase handlers run in
+  only the `ngx_http_xngin_main_mark_set`/`_marked` accessor pair in
+  ngx_http_xngin_module.c touches it — never store a ctx there, never
+  read it as one. Phase handlers run in
   reverse push order: a module whose postconfiguration runs after
   ours has its POST_READ handler run first, and its `NGX_OK` ends the
   phase before the mark (stock realip declines) — `off` then skips
