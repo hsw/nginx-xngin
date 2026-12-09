@@ -1249,6 +1249,19 @@ ngx_http_xngin_resp_finish(ngx_http_xngin_ctx_t *ctx)
         return;
     }
 
+    if (!ctx->resp_body_done && ctx->res_body_set && ctx->resp_sent_end
+        && r->upstream == NULL && !r->connection->error)
+    {
+        /* a whole answer in place of a local body (a static file): no
+           upstream to stop, but the copy filter may still read the
+           void original (an aio threads read in flight).  Finalize as
+           for a body seen to the end: resp_finalize settles that read
+           first, so the answer still queued for a slow or rate-limited
+           client drains and the keep-alive survives */
+        ngx_http_xngin_resp_finalize(ctx, NGX_OK);
+        return;
+    }
+
     if (!ctx->resp_body_done && (ctx->res_body_set || r->header_only)
         && ctx->resp_sent_end && !r->connection->error
         && ngx_http_xngin_resp_upstream_live(r))
@@ -1271,7 +1284,7 @@ ngx_http_xngin_resp_finish(ngx_http_xngin_ctx_t *ctx)
 
     if (!ctx->resp_body_done) {
         if (ctx->res_body_set) {
-            /* terminal answer emitted while upstream is still
+            /* terminal answer emitted while the producer is still
                delivering, and it cannot drain: a client conn error, or
                an upstream this location did not start.  The original
                is void, so terminate now — its cleanup sweep kills the

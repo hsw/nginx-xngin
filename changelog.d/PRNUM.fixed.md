@@ -21,5 +21,13 @@
   the like). The original now goes out with them.
 - When the engine drops a stream whose streamed replacement is due
   (the replacement over its cap, or a second response VERDICT), it now
-  sends `ABORT` for the stream; the agent used to get no word and kept
-  streaming BODY frames the engine discarded.
+  sends `ABORT` for the stream, best effort as on the timeout path; the
+  agent used to get no word and kept streaming BODY frames the engine
+  discarded.
+- `xngin_response on` with `aio threads`: when the module answered a
+  held local response (a static file) with a body of its own (a deny
+  page, a `res-body` or streamed replacement, the fail-close 503) while
+  the copy filter's thread read of the file was in flight, the request
+  was terminated: an answer still queued for a slow or rate-limited
+  client was cut off and the keep-alive connection closed. The answer
+  now drains once the read completes, and the keep-alive survives.

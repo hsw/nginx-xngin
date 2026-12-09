@@ -760,11 +760,14 @@ def test_replacement_due_upstream_dies_mid_hold(stack, raw_backend,
     s = stack(agents_rules=[rules()], loc_blocks=blocks,
               go_agent=repl_agent_cmd(tmp_path, "early", 3, 3000,
                                       sync=sync)).start()
-    # the hold took the piece in: the event pipe's readv() counts in
-    # the worker's rchar (the agent conn's recv() does not)
-    base = worker_rchar(s)
-    h.held = lambda: wait_until(
-        lambda: worker_rchar(s) - base >= len(DIES_PIECE))
+    if how == "reset":
+        # a reset discards a piece nginx has not read: wait until the
+        # hold took it in (the event pipe's readv() counts in the
+        # worker's rchar, the agent conn's recv() does not).  A FIN
+        # comes after the piece, which nginx reads first
+        base = worker_rchar(s)
+        h.held = lambda: wait_until(
+            lambda: worker_rchar(s) - base >= len(DIES_PIECE))
     buf, eof, t = raw_exchange(s.listen_port,
                                _get("/rw", close=False) + _get("/next"),
                                timeout=8)
@@ -882,6 +885,7 @@ def test_second_verdict_during_replacement_503(stack, raw_backend,
 
 
 @pytest.mark.skipif(not stacklib.HAVE_H2, reason="nginx built without http_v2")
+@pytest.mark.skipif(not stacklib.HAVE_CURL_H2, reason="curl without HTTP/2")
 @pytest.mark.parametrize("mode,err", [("last", "timeout"), ("early", "down")])
 def test_h2_fail_open_after_replacement_verdict_503(stack, raw_backend,
                                                     tmp_path, mode, err):

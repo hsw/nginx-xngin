@@ -713,7 +713,9 @@ engine connect → ENGINE_HELLO → AGENT_HELLO → READY
   drops a stream whose replacement is due (a replacement over its cap,
   `xngin_body_max` on the request stream or `xngin_res_body_max` on
   the response, or a second response VERDICT) it sends `ABORT` for it,
-  so the agent stops streaming. After a `deny`,
+  so the agent stops streaming. That `ABORT` is best effort: when it
+  cannot be queued none is sent, and the agent's side of the stream
+  stays open until the conn ends. After a `deny`,
   `redirect` or `res-body` verdict the answer goes out at once; only
   an internal allocation failure while applying it can still fail, and
   that gets the `503` too.

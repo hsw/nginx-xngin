@@ -3191,7 +3191,9 @@ def test_streamed_req_replace_over_cap_aborts(stack):
     st, _, _ = s.request("/p", method="POST", data=b"original",
                          headers={"content-type": "text/plain"})
     assert st == 503
-    assert s.agents[0].fresh_stats().get("aborts", 0) == 1
+    # the ABORT is posted: the client can have its 503 first
+    st = wait_stats(s.agents[0], lambda d: d["aborts"] >= 1)
+    assert st.get("aborts", 0) == 1, st
     def logged(log):
         return any(ln.startswith("503 ") and "err=repl" in ln
                    for ln in log.splitlines())

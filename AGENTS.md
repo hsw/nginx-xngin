@@ -674,7 +674,8 @@ python3 -m pytest test/cases -q
   error (503), never as a release of the held original. Engine-side
   drops of a due replacement (that verdict, over-cap or unallocatable
   BODY) go through `ngx_http_xngin_repl_drop`, which ABORTs the stream
-  (queued + posted flush: it runs inside the agent conn's frame parser).
+  best effort (queued + posted flush: it runs inside the agent conn's
+  frame parser; a failed queue sends none).
 - Test trap: a strict xfail can hide a racy reproduction. An undeclared
   body that crosses `xngin_res_body_max` before the verdict
   legitimately passes under fail open; hold tests that need a committed
