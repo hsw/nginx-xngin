@@ -180,11 +180,17 @@ python3 -m pytest test/cases -q
   Same trap after terminal(): ngx_http_xngin_terminal's finalize frees
   `r` — hoist `r != r->main` and `r->connection` into locals BEFORE
   calling it (resume's post-finalize `r->main` read UAF'd). It can
-  free `c` too: a background subrequest (mirror) finalizes through
+  close `c` too: a background subrequest (mirror) finalizes through
   ngx_http_finalize_connection, and holding the last ref of a finished
-  main request it closes the conn — never post `c->write` after it;
-  hoist `r->background` and use ngx_http_run_posted_requests(c), which
-  stops on `c->destroyed` (ngx_http_free_request sets it, h2 too).
+  main request it closes the conn (h2: the stream's fake conn) — never
+  post `c->write` after it: what is freed is the request pool and
+  `c->pool` (the `c->log->data` ctx with it), and `c->data` is
+  recycled (free-list link). The `ngx_connection_t` itself is not
+  freed (a `cycle->connections` slot, or an h2 fake conn on the h2c
+  free list), so reading `c->destroyed` stays valid: hoist
+  `r->background` and use ngx_http_run_posted_requests(c), which stops
+  on `c->destroyed` (ngx_http_free_request sets it, h2 too) — as stock
+  ngx_http_request_handler does after terminate_request.
 - Upstream often sends `last_buf` as a standalone EMPTY buf. Dropping
   zero-size bufs loses the terminal flag → write filter postpones the
   chain (< postpone_output) → nothing ever reaches the client. Append a

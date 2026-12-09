@@ -5,16 +5,32 @@ holds the last reference to the main request then, so its finalize
 closes the HTTP/2 stream, or a `Connection: close` connection, while
 the module is still resuming it from the agent's event: nothing may
 touch the connection after that finalize (a write event posted there
-ran on freed memory: a worker crash or heap use-after-free)."""
+ran on freed memory: a worker crash or heap use-after-free). The same
+outcome landing while the main request still runs leaves the
+connection alive."""
 
+import asyncio
 import os
 import re
+import select
 import socket
+import ssl
 import threading
 
 import pytest
 
 import stacklib
+from resp_tap_util import Backend
+
+try:
+    from aioquic.asyncio import connect as aquic_connect
+    from aioquic.asyncio.protocol import QuicConnectionProtocol
+    from aioquic.h3.connection import H3_ALPN, H3Connection
+    from aioquic.h3.events import DataReceived, HeadersReceived
+    from aioquic.quic.configuration import QuicConfiguration
+    HAVE_AIOQUIC = True
+except ImportError:
+    HAVE_AIOQUIC = False
 
 SUBLOG = "log_format sublog '$uri $status';"
 MAIN = "location /m/ { mirror /evil/m; proxy_pass http://backend; }\n"
@@ -66,9 +82,13 @@ def _response(sock):
     return int(head.split(b" ", 2)[1])
 
 
-def _send(sock, close):
+def _ask(sock, close):
     conn = "Connection: close\r\n" if close else ""
     sock.sendall(f"GET /m/x HTTP/1.1\r\nHost: t\r\n{conn}\r\n".encode())
+
+
+def _send(sock, close):
+    _ask(sock, close)
     return _response(sock)
 
 
@@ -103,6 +123,16 @@ def _asan_reports(pids):
         return []
     return [f"{m.group(1)}.{p}" for p in pids
             if os.path.exists(f"{m.group(1)}.{p}")]
+
+
+def _assert_alive(s, master, workers):
+    """the stack still serves, and no worker crashed or reported"""
+    assert s.request("/__xngin_probe__")[0] == 204
+    log = s.error_log()
+    assert "exited on signal" not in log
+    assert "AddressSanitizer" not in log
+    assert s.worker_pids() == workers
+    assert _asan_reports({master} | workers) == []
 
 
 @pytest.mark.parametrize("leg", list(LEGS))
@@ -152,12 +182,7 @@ def test_mirror_terminal_after_main_done(stack, leg):
     assert all(ln == f"/evil/m {status}" for ln in lines), \
         [ln for ln in lines if ln != f"/evil/m {status}"][:5]
 
-    assert s.request("/__xngin_probe__")[0] == 204
-    log = s.error_log()
-    assert "exited on signal" not in log
-    assert "AddressSanitizer" not in log
-    assert s.worker_pids() == workers
-    assert _asan_reports({master} | workers) == []
+    _assert_alive(s, master, workers)
 
 
 H2_STREAMS = 20
@@ -211,9 +236,161 @@ def test_h2_mirror_terminal_after_main_done(stack, leg):
 
     lines = _wait_lines(s, H2_STREAMS)
     assert lines == [f"/evil/m {status}"] * H2_STREAMS, lines[-5:]
-    assert s.request("/__xngin_probe__")[0] == 204
-    log = s.error_log()
-    assert "exited on signal" not in log
-    assert "AddressSanitizer" not in log
-    assert s.worker_pids() == workers
-    assert _asan_reports({master} | workers) == []
+    _assert_alive(s, master, workers)
+
+
+LIVE = 5          # requests per conn kind while the main request runs
+
+
+@pytest.mark.parametrize("leg", list(LEGS))
+def test_mirror_terminal_while_main_runs(stack, leg):
+    """the mirror's outcome lands while the main request still waits on
+    its upstream (held until the mirror's log line is written): the
+    mirror's finalize only drops its reference, the connection and the
+    main request live on, and what the resume runs afterwards runs on
+    a live connection. `Connection: close` and keep-alive conns"""
+    behavior, timeout, status = LEGS[leg]
+    route = {"body": b"main"}
+    be = Backend({"/m/x": route})
+    try:
+        s = stack(agents_rules=[_rules(behavior)], main_extra=SUBLOG,
+                  loc_blocks=("location /m/ { mirror /evil/m; "
+                              f"proxy_pass http://127.0.0.1:{be.port}; }}\n"
+                              + _target(timeout))).start()
+        master = s.master_pid()
+        workers = s.worker_pids()
+        n = 0
+
+        def one(c, close):
+            nonlocal n
+            n += 1
+            gate = threading.Event()
+            route["head_gate"] = gate
+            _ask(c, close)
+            try:
+                # the main request waits at its upstream, the mirror
+                # ends meanwhile
+                hits = stacklib.poll(lambda: len(be.hits),
+                                     lambda v: v >= n, 5)
+                assert hits == n, (n, be.hits)
+                lines = _wait_lines(s, n)
+                assert len(lines) == n, (n, lines[-5:])
+                assert not select.select([c], [], [], 0)[0], \
+                    "main answered before its upstream did"
+                assert s.worker_pids() == workers, \
+                    f"worker died at request {n}"
+            finally:
+                gate.set()
+            assert _response(c) == 200
+            if close:
+                assert c.recv(1) == b""
+
+        for _ in range(LIVE):
+            with socket.create_connection(("127.0.0.1", s.listen_port),
+                                          timeout=5) as c:
+                one(c, close=True)
+        with socket.create_connection(("127.0.0.1", s.listen_port),
+                                      timeout=5) as c:
+            for _ in range(LIVE):
+                one(c, close=False)
+
+        lines = _wait_lines(s, n)
+        assert lines == [f"/evil/m {status}"] * n, lines[-5:]
+        _assert_alive(s, master, workers)
+    finally:
+        be.close()
+
+
+H3_STREAMS = 20
+# the main request's log line is written when it is freed: after the
+# mirror let go of it, whichever way the mirror ended
+H3_MAIN = ("location /m/ { mirror /evil/m; access_log logs/main.log "
+           "sublog; proxy_pass http://backend; }\n")
+
+
+def _main_lines(s):
+    try:
+        return s.log("main.log").splitlines()
+    except FileNotFoundError:
+        return []
+
+
+if HAVE_AIOQUIC:
+    class _H3Client(QuicConnectionProtocol):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+            self.h3 = None
+            self.events = asyncio.Queue()
+
+        def quic_event_received(self, event):
+            if self.h3 is not None:
+                for ev in self.h3.handle_event(event):
+                    self.events.put_nowait(ev)
+
+    async def _h3_streams(s, workers):
+        """H3_STREAMS requests on one QUIC connection, each answered
+        before its mirror ends; the connection stays open until the
+        mirror is done"""
+        cfg = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN,
+                                verify_mode=ssl.CERT_NONE)
+        async with aquic_connect("127.0.0.1", s.listen_port,
+                                 configuration=cfg,
+                                 create_protocol=_H3Client) as proto:
+            proto.h3 = H3Connection(proto._quic)
+            for n in range(1, H3_STREAMS + 1):
+                sid = proto._quic.get_next_available_stream_id()
+                proto.h3.send_headers(
+                    sid, [(b":method", b"GET"), (b":scheme", b"https"),
+                          (b":authority", b"t"), (b":path", b"/m/x")],
+                    end_stream=True)
+                proto.transmit()
+                st, done = 0, False
+                while not done:
+                    ev = await asyncio.wait_for(proto.events.get(), 10)
+                    if getattr(ev, "stream_id", None) != sid:
+                        continue
+                    if isinstance(ev, HeadersReceived):
+                        st = int(dict(ev.headers)[b":status"])
+                    if isinstance(ev, (HeadersReceived, DataReceived)):
+                        done = ev.stream_ended
+                assert st == 200, (n, st)
+                logged = await asyncio.to_thread(
+                    stacklib.poll, lambda: _main_lines(s),
+                    lambda v: len(v) >= n, 5)
+                assert len(logged) == n, (n, logged[-5:])
+                assert s.worker_pids() == workers, \
+                    f"worker died at stream {n}"
+
+
+@pytest.mark.skipif(not stacklib.HAVE_H3,
+                    reason="nginx built without http_v3")
+@pytest.mark.skipif(not HAVE_AIOQUIC, reason="aioquic not installed")
+@pytest.mark.parametrize("leg", list(LEGS))
+def test_h3_mirror_terminal_after_main_done(stack, leg):
+    """the same over HTTP/3: the mirror's outcome ends the request
+    stream (its own connection) while the QUIC connection lives on.
+    The module takes a request stream whose request side ended (FIN
+    read: rev->eof) for a client gone, so on h3 the outcome currently
+    takes the client-gone path (the mirror finalized 499, the main
+    request terminated, no mirror log line) instead of the terminal
+    one; either way nothing may touch the stream after it ends"""
+    behavior, timeout, status = LEGS[leg]
+    s = stack(agents_rules=[_rules(behavior)], main_extra=SUBLOG,
+              ssl=True, quic=True,
+              loc_blocks=H3_MAIN + _target(timeout)).start()
+    master = s.master_pid()
+    workers = s.worker_pids()
+
+    asyncio.run(asyncio.wait_for(_h3_streams(s, workers),
+                                 H3_STREAMS * 6 + 10))
+
+    assert _main_lines(s) == ["/m/x 200"] * H3_STREAMS
+    # every mirror reached the agent (the stub takes a conn's NOTIFYs
+    # one at a time, each after the leg's delay); those that ended on
+    # the terminal path logged its status
+    st = stacklib.poll(s.agents[0].stats,
+                       lambda v: v.get("notifies", 0) >= H3_STREAMS, 15)
+    assert st.get("notifies", 0) >= H3_STREAMS, st
+    lines = _sub_lines(s)
+    assert all(ln == f"/evil/m {status}" for ln in lines), lines[-5:]
+    _assert_alive(s, master, workers)
