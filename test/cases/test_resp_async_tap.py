@@ -910,8 +910,9 @@ def test_types_match_local_response(stack, mode):
 def test_types_param_entry_warns_never_matches(stack, mode):
     """a list entry with a parameter or trailing whitespace loads with
     a warning (startup error log and `nginx -t`) and never matches, not
-    even the identical upstream value.  An entry with an inner space is
-    its own media type: no warning, it matches that value"""
+    even the identical upstream value or a local `default_type "image/png "`,
+    which the bare entry matches.  An entry with an inner space is its
+    own media type: no warning, it matches that value"""
     routes = {"/t/semi": {"headers": {"Content-Type": "text/html;foo=bar"},
                           "body": HTML},
               "/t/sp": {"headers": {"Content-Type": "text/plain; a=b"},
@@ -921,11 +922,17 @@ def test_types_param_entry_warns_never_matches(stack, mode):
               "/t/isp": {"headers": {"Content-Type": "text/ x"},
                          "body": HTML}}
     be = Backend(routes)
+    png = ("location = /l/{} {{ xngin_group waf; {} "
+           'default_type "image/png "; return 200 "png"; }}\n')
     try:
         s = stack(agents_rules=[ALLOW], loc_blocks=_loc(be.port, _mode_extra(
             mode, 'xngin_response_types "text/html;foo=bar" '
                   '"text/plain; a=b" "image/png " application/json '
                   '"text/ x";'))
+                  + png.format("q", _mode_extra(
+                      mode, 'xngin_response_types "image/png ";'))
+                  + png.format("b", _mode_extra(
+                      mode, "xngin_response_types image/png;"))
                   ).start()
         rc, err = s.nginx_t()
         assert rc == 0, err
@@ -937,10 +944,13 @@ def test_types_param_entry_warns_never_matches(stack, mode):
                         if msg in ln and "[warn]" in ln], (e, log)
             assert "\"application/json\" has" not in log, log
             assert "\"text/ x\" has" not in log, log
-        for u in ("/t/semi", "/t/sp", "/t/json", "/t/isp"):
+            assert "\"image/png\" has" not in log, log
+        for u in ("/t/semi", "/t/sp", "/l/q", "/t/json", "/t/isp", "/l/b"):
             st, _, body, _ = raw_get(s.listen_port, u)
-            assert st == 200 and body == HTML, (u, st)
-        _inspected(s, ["/t/json", "/t/isp"])
+            want = b"png" if u.startswith("/l/") else HTML
+            assert st == 200 and body == want, (u, st)
+        got = _inspected(s, ["/t/json", "/t/isp", "/l/b"])
+        assert got["/l/b"]["content_type"] == "image/png ", got
     finally:
         be.close()
 

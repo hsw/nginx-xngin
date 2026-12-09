@@ -111,7 +111,8 @@ structural uninspectability:
   `application/grpc+…`/`application/grpc-…` variants (`+proto`, `-web`)
   bodies, whatever their parameters (matched on the media type, as
   `xngin_response_types`); another type such as `application/grpcx` is
-  held
+  not exempt and stays eligible for hold under the normal checks
+  (`xngin_response_types` and the rest of this list)
 - responses assembled by the `slice` module: subrequest bodies re-enter
   the chain below the response filter, so only slice 1 could ever be
   held. A one-time warning is logged per worker when a sliced response
