@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -1003,26 +1004,234 @@ func TestHandlerPanicFailsOnlyItsStream(t *testing.T) {
 	}
 }
 
-// blockingValue is a panic value whose String blocks until release is
-// closed.
-type blockingValue struct{ release chan struct{} }
+// recursiveStringer formats itself with %v: fmt recurses until the
+// stack overflows, a fatal error no recover stops.
+type recursiveStringer struct{ depth int }
 
-func (v blockingValue) String() string {
-	<-v.release
-	return "blocking value"
+func (v recursiveStringer) String() string {
+	return fmt.Sprintf("%v", recursiveStringer{v.depth + 1})
 }
 
-// The deny goes out before the panic value is formatted for the log: a
-// String method that blocks must not hold the verdict back.
-func TestPanicDenyBeforeFormatting(t *testing.T) {
-	v := blockingValue{release: make(chan struct{})}
-	defer close(v.release)
-	srv := &Server{Logger: log.New(&lockedBuf{}, "", 0),
-		Handler: failingCallbacks{handle: func() { panic(v) }}}
+// panickyError is an error whose Error method panics.
+type panickyError struct{}
+
+func (panickyError) Error() string { panic("Error boom") }
+
+// The log line of a recovered panic never formats the panic value with
+// %v: a value fmt would recurse on (a String method that formats its
+// own type, a self-referential slice) is logged by its type, or the
+// agent would crash on the log line. Strings and errors keep their
+// text, cut to panicTextMax bytes.
+func TestPanicLogNeverFormatsValue(t *testing.T) {
+	loop := []any{nil}
+	loop[0] = loop
+	long := strings.Repeat("x", 3*panicTextMax)
+	values := map[string]any{
+		"stringer": recursiveStringer{},
+		"loop":     loop,
+		"error":    errors.New("bad input"),
+		"errpanic": panickyError{},
+		"long":     long,
+	}
+	logs := &lockedBuf{}
+	srv := &Server{Logger: log.New(logs, "", 0), Handler: HandlerFunc(
+		func(_ context.Context, r *Request) (*Verdict, error) {
+			panic(values[r.Get("id")])
+		})}
 	a, ch, _ := tapConn(t, srv)
+	sids := map[string]uint64{}
+	sid := uint64(1)
+	for id := range values {
+		sids[id] = sid
+		send(t, a, idNotify(sid, 0, id))
+		sid += 2
+	}
+	for _, f := range verdicts(t, ch, len(values)) {
+		if !isAgentError(t, f) {
+			t.Fatalf("sid %d: not agentError()", f.SID)
+		}
+	}
+	want := map[string]string{
+		"stringer": "panic: value of type xngin.recursiveStringer\n",
+		"loop":     "panic: value of type []interface {}\n",
+		"error":    "panic: bad input\n",
+		"errpanic": "panic: xngin.panickyError (Error panicked)\n",
+		"long":     "panic: " + long[:panicTextMax] + "...\n",
+	}
+	lines := func(out string) bool {
+		for id, w := range want {
+			if !strings.Contains(out,
+				fmt.Sprintf("xngin: sid %d: %s", sids[id], w)) {
+				return false
+			}
+		}
+		return true
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for !lines(logs.String()) && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if out := logs.String(); !lines(out) {
+		t.Fatalf("log lines missing, want %q in:\n%s", want, out)
+	}
+}
+
+// blockingWriter is a log sink whose Write blocks until release is
+// closed; entered is closed when the first Write starts.
+type blockingWriter struct {
+	once             sync.Once
+	entered, release chan struct{}
+}
+
+func (w *blockingWriter) Write(p []byte) (int, error) {
+	w.once.Do(func() { close(w.entered) })
+	<-w.release
+	return len(p), nil
+}
+
+// A Logger that blocks holds back nothing of a panicking stream: the
+// deny goes out first, the stream's context is cancelled, and the conn
+// still tears down while the log write is stuck.
+func TestPanicLogBlockedReleasesStream(t *testing.T) {
+	w := &blockingWriter{entered: make(chan struct{}),
+		release: make(chan struct{})}
+	defer close(w.release)
+	ctxs := make(chan context.Context, 1)
+	srv := &Server{Logger: log.New(w, "", 0), Handler: HandlerFunc(
+		func(ctx context.Context, _ *Request) (*Verdict, error) {
+			ctxs <- ctx
+			panic("boom")
+		})}
+	a, ch, served := tapConn(t, srv)
 	send(t, a, idNotify(1, 0, "boom"))
 	if f := awaitFrame(t, ch, FrameVerdict); !isAgentError(t, f) {
 		t.Fatal("not agentError()")
+	}
+	ctx := <-ctxs
+	select {
+	case <-w.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("panic never logged")
+	}
+	select {
+	case <-ctx.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("stream context not cancelled while the log write blocks")
+	}
+	a.Close()
+	select {
+	case <-served:
+	case <-time.After(2 * time.Second):
+		t.Fatal("serveConn did not return while the log write blocks")
+	}
+}
+
+// panicConn panics in the Write numbered panicAt (from 1); entered,
+// when set, gets a token as each Write starts.
+type panicConn struct {
+	net.Conn
+	writes  atomic.Int64
+	panicAt int64
+	entered chan struct{}
+}
+
+func (c *panicConn) Write(b []byte) (int, error) {
+	n := c.writes.Add(1)
+	if c.entered != nil {
+		c.entered <- struct{}{}
+	}
+	if n == c.panicAt {
+		panic("write boom")
+	}
+	return c.Conn.Write(b)
+}
+
+// A conn Write that panics — Serve takes any net.Listener, so the conn
+// is the caller's — is a failed write: the agent closes that conn and
+// serveConn returns, with no second verdict queued behind the failed
+// one and no crash, both for a verdict and for the deny that answers a
+// panicking handler.
+func TestConnWritePanicClosesConn(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		h    Handler
+	}{
+		{"verdict", failingCallbacks{}},
+		{"panic deny", failingCallbacks{handle: func() { panic("boom") }}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, b := net.Pipe()
+			defer a.Close()
+			// write 1 is AGENT_HELLO, write 2 the stream's verdict
+			c := &panicConn{Conn: b, panicAt: 2}
+			served := make(chan struct{})
+			go func() {
+				(&Server{Handler: tc.h}).serveConn(c)
+				close(served)
+			}()
+			handshake(t, a)
+			a.SetReadDeadline(time.Time{})
+			ch := make(chan Frame, 8)
+			go drainConn(a, ch)
+			send(t, a, idNotify(1, 0, "x"))
+			select {
+			case f, ok := <-ch:
+				if ok {
+					t.Fatalf("frame type %x sid %d after the failed write",
+						f.Type, f.SID)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("conn not closed after a panicking write")
+			}
+			select {
+			case <-served:
+			case <-time.After(2 * time.Second):
+				t.Fatal("serveConn did not return")
+			}
+			if n := c.writes.Load(); n != 2 {
+				t.Fatalf("%d writes, want 2", n)
+			}
+		})
+	}
+}
+
+// A Write that panics in the writer goroutine (frames queued behind a
+// write in flight, sent alone or as one batch) releases the writer
+// claim and closes the conn instead of crashing the agent.
+func TestWriteQueueRunWritePanic(t *testing.T) {
+	for _, queued := range []int{1, 2} {
+		t.Run(fmt.Sprint(queued), func(t *testing.T) {
+			a, b := net.Pipe()
+			defer a.Close()
+			c := &panicConn{Conn: b, panicAt: 2,
+				entered: make(chan struct{}, 8)}
+			q := newWriteQueue(c)
+			frame := func(sid uint64) []byte {
+				return marshalBuf(&Frame{Type: FramePong, SID: sid})
+			}
+			// write 1 claims the writer and blocks: nobody reads yet
+			go q.enqueue(frame(1))
+			<-c.entered
+			for i := 0; i < queued; i++ {
+				q.enqueue(frame(uint64(3 + 2*i)))
+			}
+			ch := make(chan Frame, 8)
+			go drainConn(a, ch)
+			var got []Frame
+			for f := range ch {
+				got = append(got, f)
+			}
+			if len(got) != 1 || got[0].SID != 1 {
+				t.Fatalf("frames %+v, want sid 1 alone", got)
+			}
+			q.close() // returns once run() has ended
+			q.mu.Lock()
+			writing := q.writing
+			q.mu.Unlock()
+			if writing {
+				t.Fatal("writer claim left set")
+			}
+		})
 	}
 }
 

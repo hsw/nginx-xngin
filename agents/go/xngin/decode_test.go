@@ -6,9 +6,11 @@ import (
 	"compress/gzip"
 	"compress/zlib"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"math"
+	"strings"
 	"testing"
 
 	"github.com/andybalholm/brotli"
@@ -744,36 +746,73 @@ func TestRequestDecodedPrefix(t *testing.T) {
 	wantPrefixUndecodable(t, out, tr, err)
 }
 
-// decodeThatPanics stands in for decodePrefix around a decoder that
-// panics after it already set a partial result. These tests cover the
-// helper only: no decoder panics on demand, and decodePrefix has no
-// seam to make one, so its deferred recoverDecode call is unexercised.
-func decodeThatPanics(v any) (body []byte, truncated bool, err error) {
-	defer recoverDecode(&body, &truncated, &err)
-	body, truncated = []byte("partial"), true
-	panic(v)
-}
-
-func TestRecoverDecodePanic(t *testing.T) {
-	for _, v := range []any{"boom", fmt.Errorf("index out of range")} {
-		out, tr, err := decodeThatPanics(v)
+// These tests run guardDecode, decodePrefix's guard, around stand-in
+// decoders: no real decoder panics on demand.
+func TestGuardDecodePanic(t *testing.T) {
+	// fmt's %v walks this slice until the stack overflows, a fatal
+	// error: the message must not format it
+	loop := []any{nil}
+	loop[0] = loop
+	var nilValue any
+	for _, tc := range []struct {
+		v   any
+		why string // after "decoder panic: "
+	}{
+		{"boom", "boom"},
+		{fmt.Errorf("index out of range"), "index out of range"},
+		{loop, "value of type []interface {}"},
+		// a *runtime.PanicNilError by default; its text varies by
+		// Go release
+		{nilValue, ""},
+	} {
+		out, tr, err := guardDecode(func() ([]byte, bool, error) {
+			panic(tc.v)
+		})
 		undecodable(t, err)
 		if out != nil || tr {
-			t.Fatalf("%v: want no body, got %q truncated %v", v, out, tr)
+			t.Fatalf("%s: want no body, got %q truncated %v", tc.why, out, tr)
 		}
-		want := fmt.Sprintf("xngin: undecodable body: decoder panic: %v", v)
-		if err.Error() != want {
-			t.Fatalf("got %q, want %q", err, want)
+		want := "xngin: undecodable body: decoder panic: " + tc.why
+		if got := err.Error(); got != want && (tc.why != "" ||
+			!strings.Contains(got, "panic called with nil argument")) {
+			t.Fatalf("got %q, want %q", got, want)
 		}
 	}
 }
 
-func TestRecoverDecodeNoPanic(t *testing.T) {
-	out, tr, err := func() (body []byte, truncated bool, err error) {
-		defer recoverDecode(&body, &truncated, &err)
-		return []byte("ok"), true, nil
+// Under GODEBUG=panicnil=1 a panic(nil) recovers as nil: the guard
+// still sees a decode that did not return.
+func TestGuardDecodeNilPanicCompat(t *testing.T) {
+	t.Setenv("GODEBUG", "panicnil=1")
+	var nilValue any
+	recovered := func() (v any) {
+		defer func() { v = recover() }()
+		panic(nilValue)
 	}()
+	if recovered != nil {
+		t.Fatalf("GODEBUG=panicnil=1 not in effect: recovered %T", recovered)
+	}
+	out, tr, err := guardDecode(func() ([]byte, bool, error) {
+		panic(nilValue)
+	})
+	undecodable(t, err)
+	if out != nil || tr ||
+		err.Error() != "xngin: undecodable body: decoder panic" {
+		t.Fatalf("got %q %v %v", out, tr, err)
+	}
+}
+
+func TestGuardDecodeNoPanic(t *testing.T) {
+	out, tr, err := guardDecode(func() ([]byte, bool, error) {
+		return []byte("ok"), true, nil
+	})
 	if err != nil || string(out) != "ok" || !tr {
 		t.Fatalf("got %q %v %v", out, tr, err)
+	}
+	want := errors.New("bad")
+	if _, _, err := guardDecode(func() ([]byte, bool, error) {
+		return nil, false, want
+	}); err != want {
+		t.Fatalf("got %v, want the decoder's own error", err)
 	}
 }

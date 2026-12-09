@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"runtime/debug"
@@ -11,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 // Request is one NOTIFY stream delivered to a Handler.
@@ -175,7 +177,9 @@ func anyMap(m map[string]string) map[string]Value {
 // EarlyVerdict (or a runtime.Goexit there) fails only its stream: it is
 // answered Deny(500, "agent error") whatever the engine's fail policy,
 // then logged through Server.Logger, and the conn and the process stay
-// up. Goroutines a handler starts itself are not covered.
+// up. The engine applies that verdict as any other: an async request
+// inspection only logs it, and a response tap only stops its copy.
+// Goroutines a handler starts itself are not covered.
 type Handler interface {
 	Handle(ctx context.Context, req *Request) (*Verdict, error)
 }
@@ -217,8 +221,11 @@ type Server struct {
 	// engine connects as the TLS client. Build it with TLSConfig().
 	TLSConfig *tls.Config
 	// Logger gets errors and recovered panics: one line per panic,
-	// with its stack at most once a minute. nil -> silent, panic logs
-	// included.
+	// with its stack at most once a minute. A panic value is logged by
+	// its text when it is a string or an error, else by its type only.
+	// Writes are synchronous: a Logger that blocks stalls the code that
+	// logs (a panicking stream logs after its verdict and its release).
+	// nil -> silent, panic logs included.
 	Logger *log.Logger
 
 	connsMu sync.Mutex
@@ -251,6 +258,41 @@ func (s *Server) logPanic(format string, args ...any) {
 	}
 	s.Logger.Printf(format+"\n%s",
 		append(args[:len(args):len(args)], debug.Stack())...)
+}
+
+// panicTextMax bounds a panic message in a log line.
+const panicTextMax = 1024
+
+// panicText renders a recovered panic value for a log line without
+// formatting it with %v: fmt walks a self-referential slice or map, or
+// a String method that formats its own receiver, until the stack
+// overflows — a fatal error no recover stops. A string is logged as
+// is, an error by its Error method; any other value by its type only.
+// The text is cut to panicTextMax bytes. An Error method that panics
+// is caught; one that never returns or recurses is not, as in any
+// other log line that prints that error.
+func panicText(v any) (text string) {
+	switch x := v.(type) {
+	case string:
+		text = x
+	case error:
+		defer func() {
+			if recover() != nil {
+				text = fmt.Sprintf("%T (Error panicked)", x)
+			}
+		}()
+		text = x.Error()
+	default:
+		return fmt.Sprintf("value of type %T", v)
+	}
+	if len(text) > panicTextMax {
+		i := panicTextMax
+		for i > 0 && !utf8.RuneStart(text[i]) {
+			i--
+		}
+		text = text[:i] + "..."
+	}
+	return text
 }
 
 // agentError is the verdict for a stream whose callback failed: it
@@ -372,7 +414,7 @@ func (q *writeQueue) enqueue(b []byte) {
 		q.writing = true
 		q.mu.Unlock()
 
-		_, err := q.c.Write(b)
+		err := q.writeOne(b)
 		marshalPool.Put(b[:0])
 
 		q.mu.Lock()
@@ -386,7 +428,7 @@ func (q *writeQueue) enqueue(b []byte) {
 		}
 		q.mu.Unlock()
 		if err != nil {
-			q.c.Close() // unblock the reader so serveConn returns
+			q.closeConn() // unblock the reader so serveConn returns
 		}
 		return
 	}
@@ -420,13 +462,9 @@ func (q *writeQueue) run() {
 
 		var err error
 		if len(batch) == 1 {
-			_, err = q.c.Write(batch[0])
+			err = q.writeOne(batch[0])
 		} else {
-			// WriteTo consumes the slice it is given; pass a copy so
-			// the originals stay whole for the pool return below.
-			v := make(net.Buffers, len(batch))
-			copy(v, batch)
-			_, err = v.WriteTo(q.c)
+			err = q.writeBatch(batch)
 		}
 		for _, b := range batch {
 			marshalPool.Put(b[:0])
@@ -436,10 +474,49 @@ func (q *writeQueue) run() {
 		q.writing = false
 		q.mu.Unlock()
 		if err != nil {
-			q.c.Close() // unblock the reader so serveConn returns
+			q.closeConn() // unblock the reader so serveConn returns
 			return
 		}
 	}
+}
+
+// errWritePanic is a conn write that panicked.
+var errWritePanic = errors.New("xngin: conn write panicked")
+
+// writeOne and writeBatch write to the conn, which comes from the
+// caller's net.Listener: a Write that panics is a failed write. The
+// caller then releases the writer claim and closes the conn, as for a
+// write error, instead of a crash (in run() or in a stream's deferred
+// recover) or a claim left set that strands every later frame.
+func (q *writeQueue) writeOne(b []byte) (err error) {
+	defer func() {
+		if recover() != nil {
+			err = errWritePanic
+		}
+	}()
+	_, err = q.c.Write(b)
+	return err
+}
+
+func (q *writeQueue) writeBatch(batch [][]byte) (err error) {
+	defer func() {
+		if recover() != nil {
+			err = errWritePanic
+		}
+	}()
+	// WriteTo consumes the slice it is given; pass a copy so the
+	// originals stay whole for the caller's pool return.
+	v := make(net.Buffers, len(batch))
+	copy(v, batch)
+	_, err = v.WriteTo(q.c)
+	return err
+}
+
+// closeConn closes the conn after a failed write; a Close that panics
+// is ignored, like the write's own panic.
+func (q *writeQueue) closeConn() {
+	defer func() { _ = recover() }()
+	q.c.Close()
 }
 
 func (q *writeQueue) close() {
@@ -460,8 +537,8 @@ func (s *Server) serveConn(c net.Conn) {
 	defer c.Close()
 	defer func() {
 		if r := recover(); r != nil {
-			s.logPanic("xngin: connection %v: panic: %v",
-				c.RemoteAddr(), r)
+			s.logPanic("xngin: connection %v: panic: %s",
+				c.RemoteAddr(), panicText(r))
 		}
 	}()
 
@@ -622,11 +699,6 @@ func (s *Server) serveConn(c net.Conn) {
 func (s *Server) streamTask(st *streamState, sid uint64, hasBody bool,
 	early EarlyHandler, wq *writeQueue, wg *sync.WaitGroup,
 	mu *sync.Mutex, streams map[uint64]*streamState) {
-	defer wg.Done()
-	// release the stream's context: it is a child of the conn's, and
-	// an uncancelled child stays registered until the conn ends
-	defer st.cancel()
-
 	// finished is set once runStream returned, its verdict (if any)
 	// sent. Anything else is a callback that panicked or called
 	// runtime.Goexit: that fails only this stream, answered like a
@@ -636,6 +708,11 @@ func (s *Server) streamTask(st *streamState, sid uint64, hasBody bool,
 	finished := false
 	defer func() {
 		if finished {
+			// release the stream's context: it is a child of the
+			// conn's, and an uncancelled child stays registered until
+			// the conn ends
+			st.cancel()
+			wg.Done()
 			return
 		}
 		r := recover()
@@ -644,13 +721,19 @@ func (s *Server) streamTask(st *streamState, sid uint64, hasBody bool,
 			delete(streams, sid)
 		}
 		mu.Unlock()
-		// answer first: formatting the panic value or a slow or
-		// failing Logger must not hold it back
+		// answer and release the stream before logging: a slow Logger
+		// must hold back neither the verdict nor the handler's context
+		// nor serveConn's teardown. The panicking frames stay on the
+		// stack for logPanic: this deferred call is still running.
 		s.sendVerdict(wq, sid, agentError())
+		st.cancel()
+		wg.Done()
 		if r != nil {
-			s.logPanic("xngin: sid %d: panic: %v", sid, r)
+			s.logPanic("xngin: sid %d: panic: %s", sid, panicText(r))
 		} else {
-			s.logPanic("xngin: sid %d: runtime.Goexit in a callback", sid)
+			// runtime.Goexit, or panic(nil) under GODEBUG=panicnil=1
+			s.logPanic("xngin: sid %d: callback did not return "+
+				"(runtime.Goexit or nil panic)", sid)
 		}
 	}()
 

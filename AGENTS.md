@@ -604,9 +604,14 @@ python3 -m pytest test/cases -q
   `Deny(500, "agent error")` — never ABORT (the engine retries, then
   applies `xngin_fail`: under fail open the request would pass).
   `runStream` must send nothing after its verdict, or the recover
-  could answer twice. `decodePrefix`'s recover covers only its own
-  goroutine: keep zstd at `WithDecoderConcurrency(1)` or a decoder
-  panic escapes it. The Rust SDK sends no verdict on a handler panic.
+  could answer twice. Never format a recovered panic value with `%v`
+  (`panicText`): a self-referential slice or a String method that
+  formats its own type overflows the stack, a fatal error no recover
+  stops. Recovery goes by a `finished` flag, not by `recover() != nil`:
+  under `GODEBUG=panicnil=1` a `panic(nil)` recovers as nil.
+  `guardDecode`'s recover covers only its own goroutine: keep zstd at
+  `WithDecoderConcurrency(1)` or a decoder panic escapes it. The Rust
+  SDK sends no verdict on a handler panic.
 
 ## dist pipeline (packaging/)
 Local cell repro: `docker run --rm -v $PWD:/src:ro -v /tmp/out:/out
