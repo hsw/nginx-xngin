@@ -450,8 +450,10 @@ connections and starts none for the new one, yet unmaps the old zone
 when the new configuration resizes or drops it. So from the first
 reload on, the running configuration counts into nothing: its groups
 and agents show `"stats":false` and have no Prometheus series until
-nginx is restarted. Do not drop `load_module` of xngin in such a
-reload: no xngin code runs then to take the running configuration off
+nginx is restarted. Angie's API tree and `prometheus xngin;` show the
+new configuration instead, which serves no requests: its groups with
+the counts frozen at the reload, its agents at zero. Do not drop `load_module` of xngin in such
+a reload: no xngin code runs then to take the running configuration off
 the zone, and nginx crashes at its next agent connect, ping or
 counted request. With a master process reloads behave as above.
 
@@ -530,7 +532,7 @@ the same address twice gets one series for it, the sum of both (JSON
 lists each). The per-worker `conns` list and `worker` are JSON only.
 
 ```text
-# HELP xngin_tap_truncated_total Response taps that ended truncated, by reason: cap (xngin_res_body_max), file (a file-backed buffer), queue (no room in the send queue), timeout (xngin_tap_timeout).
+# HELP xngin_tap_truncated_total Response taps that ended truncated, by reason: cap (xngin_res_body_max), file (a file-backed buffer, or no upstream bytes for the tap), queue (no room in the send queue), timeout (xngin_tap_timeout).
 # TYPE xngin_tap_truncated_total counter
 xngin_tap_truncated_total{group="waf",reason="cap"} 5
 xngin_tap_truncated_total{group="waf",reason="file"} 0
@@ -542,8 +544,76 @@ xngin_agent_conns{group="waf",agent="unix:/run/xngin/waf.sock",state="ready"} 8
 xngin_agent_conns{group="waf",agent="unix:/run/xngin/waf.sock",state="down"} 0
 ```
 
-The endpoint works the same on Angie. A scrape config and alert
-examples: `docs/examples.md` §12.
+The endpoint works the same on Angie, which can also serve these
+numbers itself (below). A scrape config and alert examples:
+`docs/examples.md` §12.
+
+**Angie API and Prometheus.** On Angie with its API tree (built by
+default; its `api` or `metric` module enables it) the module also adds
+the instance-wide part of `xngin_status` to the tree, under
+`/status/http/xngin/`:
+
+```text
+/status/http/xngin/
+  groups/<group>/
+    shed, held, held_timeout, control_dropped
+    taps/              sent, dropped
+    taps_truncated/    cap, file, queue, timeout
+    agents/<address>/
+      conns/           ready, down
+      streams, queued_bytes
+  cache/               hits, misses, entries   (with xngin_cache_zone)
+```
+
+Values are those of the tables above (`taps/sent` is `tap_sent`,
+`conns/ready` is `conns_ready`; no `tap_trunc` sum), keyed by group
+name and `server` address as written. A group shown as
+`"stats":false` keeps only its `agents`, an agent shown so has no key,
+and an address listed twice is one key with the sum. `conns` here is
+the summed gauges; the per-worker list is in `xngin_status` JSON.
+Reloads act as on `xngin_status` (but see **`master_process off`**
+above).
+
+`module/prometheus_xngin.conf` holds `prometheus_template xngin`, one
+entry per `xngin_status prometheus` family (same names, labels, types
+and HELP). Copy the file next to Angie's configuration and include it
+as is rather than copying entries into another template: it changes
+with the module and is tested against `xngin_status`. It needs Angie's
+`prometheus` module and PCRE (both in a default build); the `api`
+location is only for reading the tree as JSON.
+
+```nginx
+include /etc/angie/prometheus_xngin.conf;   # http block; copied from module/
+
+location /status/   { api /status/;     allow 127.0.0.1; deny all; }   # optional
+location = /metrics { prometheus xngin; allow 127.0.0.1; deny all; }
+```
+
+`prometheus xngin;` returns the samples of `xngin_status prometheus`
+(which stays available), within the limits below. The text differs: a
+leading `# Angie Prometheus template "xngin"` comment, `# HELP` and
+`# TYPE` only for families with samples, `Content-Type: text/plain`.
+
+Limits, from how Angie builds paths and series:
+
+- `"`, `\` or a newline in a group name or address: no series in
+  `prometheus xngin;` (Angie copies label values unescaped, and one bad
+  line fails the scrape). The API JSON and `xngin_status` show it.
+- `/` in a group name: the group is left out of the API tree, since
+  Angie joins keys with `/` (`x/agents/unix:/d` would read as an agent
+  of group `x`). Read it through `xngin_status`.
+- The empty group name has series (`group=""`) but no GET path: the
+  API skips empty segments, so `/status/http/xngin/groups//shed` names
+  a group `shed`. Read it through `groups`.
+- A `unix:` address with `/` keeps its slashes in the key, so a GET
+  naming it is a 404; read it through its group or `agents`. Other
+  addresses read by name.
+- A series whose template path
+  (`/http/xngin/groups/<group>/agents/<address>/conns/ready`) is over
+  2048 bytes is not rendered.
+
+nginx and freenginx have no API tree; there `xngin_status` is the
+endpoint.
 
 **Which response bodies the async tap sees.** The module never reads a
 file for the tap; it copies bytes nginx holds in memory, from one of
@@ -825,6 +895,9 @@ differently:
   that listener: no h2 fingerprint and no `ja4t` for that server. Use
   the port-only form (`acme_http_port 80;`, the default) or `listen
   ... bind`.
+- **Angie, API and Prometheus.** The status is also in Angie's API
+  tree and `prometheus`: *Angie API and Prometheus* under *Status and
+  metrics*.
 - **freenginx ≥ 1.31.6, named captures.** A named regex capture
   whose name is a writable builtin variable (`(?<limit_rate>...)`)
   sets that builtin through its setter. In a `map` evaluated by

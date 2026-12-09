@@ -113,7 +113,8 @@ or a FoxIO nginx patch (JA4T).
   `$xngin_error`, `$xngin_agent` (failover-visible in the access log),
   `$xngin_reason`/`$xngin_score`, `$xngin_tap`, and an `xngin_status`
   handler with instance-wide group counters and agent gauges, as JSON
-  or Prometheus text.
+  or Prometheus text; on Angie also in its API tree, with a template
+  for its `prometheus`.
 - **Optional mTLS to agents.** `ssl on` in the agent group — engine
   verifies agent certs and can present its own; FIPS-capable stacks
   on every SDK (OpenSSL FIPS / boringcrypto / aws-lc-rs).
@@ -395,7 +396,7 @@ and patch-free TLS/TCP/h2/h3 fingerprint visibility.
 | path | what |
 |---|---|
 | `SPEC.md` | XNAP wire protocol (v1) |
-| `module/` | the nginx module (C) |
+| `module/` | the nginx module (C) and `prometheus_xngin.conf` (Angie Prometheus template) |
 | `ssl-fingerprint/` | standalone patch-free JA4/h2 fingerprint module pair — phuslu/nginx-ssl-fingerprint parity without source patches |
 | `agents/go/` | `xngin-go` SDK + **edge-guard** (IP ACL + rate limit) and **ja4-fp** (JA4 fingerprint → headers + vars) agents |
 | `agents/rust/` | `xngin-rs` SDK + **mini-waf** (regex rules + anomaly score), **crs-waf** (OWASP CRS via `zentinel-modsec`, per-vhost rulesets) and **leak-watch** (phrase/regex search in async response taps, JSONL events, never blocks) agents |

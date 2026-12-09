@@ -430,9 +430,13 @@ typedef enum {
    a fixed offset) so an API module can point at single counters.
    A new counter also goes into ngx_http_xngin_status_handler() (JSON
    keys; ngx_http_xngin_status_bound() allows 24 chars a key),
-   ngx_http_xngin_prom_groups[] (Prometheus families), the
-   xngin_status tables in docs/config-reference.md and the key lists
-   in test/cases/test_status_metrics.py */
+   ngx_http_xngin_prom_groups[] (Prometheus families),
+   ngx_http_xngin_api_group[], _api_taps[] or _api_taps_truncated[]
+   (Angie API tree), module/prometheus_xngin.conf (its family for
+   Angie), the xngin_status tables and the Angie API tree in
+   docs/config-reference.md and the key lists in
+   test/cases/test_status_metrics.py, test_angie_api.py and
+   test/harness/resp_tap_util.py */
 typedef struct {
     ngx_http_xngin_stat_t    shed;        /* async notifies not sent: no
                                              conn ready with a free stream
@@ -1142,6 +1146,9 @@ void        ngx_http_xngin_gauges_claim(ngx_http_xngin_main_conf_t *mmcf,
 void        ngx_http_xngin_gauges_release(ngx_http_xngin_main_conf_t *mmcf);
 void        ngx_http_xngin_stats_detach(ngx_http_xngin_main_conf_t *mmcf);
 ngx_uint_t  ngx_http_xngin_stats_reported(ngx_http_xngin_group_t *g);
+#if (NGX_API)
+ngx_int_t   ngx_http_xngin_api_init(ngx_conf_t *cf);
+#endif
 
 /* ---------- module glue ---------- */
 
