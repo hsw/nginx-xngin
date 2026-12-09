@@ -277,8 +277,17 @@ KV payload:
 | `reason`    | STR     | logged via `$xngin_reason`                   |
 | `score`     | INT32   | logged via `$xngin_score`                    |
 
-A VERDICT with no `action` is a protocol error and MUST be treated as `deny 500`
-in blocking mode (fail-closed semantics inside the agent decision itself).
+A request VERDICT with no `action`, or one other than `allow`, `deny` or
+`redirect`, is a protocol error and MUST be treated as `deny 500` in blocking
+mode (fail-closed semantics inside the agent decision itself), whatever
+`xngin_fail` says. A held response's VERDICT without a valid `action` is
+rejected instead and gets the step's `xngin_fail` policy (§4.5).
+A KVL or STRLIST field of another type is ignored, as if absent (a STR
+`hdr-set` carrying the bytes of a KVL applies nothing). A response VERDICT
+(§4.5) ignores a wrong-typed `action`, `body`, `content-type`, `location`,
+`res-body`, `reason` (each STR or BIN) and `body-stream` (TRUE or UINT) the
+same way: a STRLIST `body-stream`'s item count is no opt-in, an IPV4
+`action` no `deny`.
 A VERDICT with an entry that does not decode is a protocol error of another
 kind: the engine applies none of it. A blocking inspection, of the request or
 of a held response, then gets the step's `xngin_fail` policy; for an async
@@ -542,7 +551,7 @@ gets the fail policy. Such a location uses `strip`.
 
 The response VERDICT uses the same fields as §4.3 with these differences:
 
-- `action allow` (default): `res-hdr-set`/`res-hdr-unset`/`res-body`
+- `action allow`: `res-hdr-set`/`res-hdr-unset`/`res-body`
   rewrite the held response; `vars` are recorded too late for headers
   already sent on the request pass but still reach the access log.
   `body-stream` on `allow` keeps the stream open so the agent can
@@ -559,10 +568,11 @@ response while no valid response verdict voided it (a
 `body-stream` replacement that then fails gets the `503` under either
 mode, §6), `close` emits 503 (headers haven't been sent yet, so this
 is still possible — unlike mid-stream failures). A verdict the engine
-rejects (`$xngin_error` `proto`: an unknown `action`, a `redirect`
-without `location`) does not void the original: under `open` it
-passes, whatever `res-body` or `body-stream` the verdict carries (its
-`res-hdr-set`/`res-hdr-unset` still apply).
+rejects (`$xngin_error` `proto`: a missing or unknown `action`, a
+`redirect` without `location`) does not void the original: under
+`open` it passes, whatever `res-body` or `body-stream` the verdict
+carries (its `res-hdr-set`/`res-hdr-unset` still apply). A missing
+`action` is no `deny 500` here, unlike on the request stream (§4.3).
 
 #### 4.5.1 Async response tap (`xngin_response async`)
 
@@ -706,9 +716,9 @@ engine connect → ENGINE_HELLO → AGENT_HELLO → READY
   `503` whatever `xngin_fail` says: the verdict voided the held
   original, so `fail open` never releases it. The same holds for an
   early `body-stream` verdict whose upstream dies mid-hold before
-  `LAST` while the held body is still under `xngin_res_body_max` (over
-  it the hold has stopped collecting, and the replacement or its
-  failure answers), and for a second VERDICT on the stream before
+  `LAST` while the held body is still at or below
+  `xngin_res_body_max` (over it the hold has stopped collecting, and
+  the replacement or its failure answers), and for a second VERDICT on the stream before
   `LAST` (a protocol error, `$xngin_error` `proto`). When the engine
   drops a stream whose replacement is due (a replacement over its cap,
   `xngin_body_max` on the request stream or `xngin_res_body_max` on

@@ -246,7 +246,9 @@ def msg_match(st, m, header_key):
 
 def build_verdict(v):
     payload = bytearray()
-    payload += xnap.enc_kv("action", v.get("action", "allow"))
+    if v.get("action", "allow") is not None:
+        # "action": None leaves the field out (a protocol error)
+        payload += xnap.enc_kv("action", v.get("action", "allow"))
     if "status" in v:
         payload += xnap.enc_kv("status", xnap.Raw(
             xnap.VT_INT32, xnap.enc_svarint(v["status"])))

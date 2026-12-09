@@ -363,6 +363,9 @@ def assert_fail_close_503(s, buf, err):
 # VERDICT2: a second VERDICT sent right after the first.
 # SYNC: a PING follows the verdict, and the PONG (nginx answers frames
 # of one conn in order) creates this file: nginx has taken the verdict.
+# GATE: until this file exists (at most 10 s) a BODY frame goes out
+# every 100 ms, which keeps re-arming xngin_timeout; the N frames
+# follow, so a stall (GAP over xngin_timeout) starts only then.
 # Request streams go to the stock stub logic (rules file).
 REPL_AGENT = r'''
 import asyncio, os, sys
@@ -387,12 +390,23 @@ async def repl(self, sid):
     if SYNC:
         self.w.write(xnap.enc_frame(xnap.FT_PING, 0, 0, 0, b"sync"))
     await self.w.drain()
+    fid = 0
+    if GATE:
+        for _ in range(100):
+            if os.path.exists(GATE):
+                break
+            await asyncio.sleep(0.1)
+            fid += 1
+            self.w.write(xnap.enc_frame(xnap.FT_BODY, 0, sid, fid,
+                                        b"REDACTED-PART-k\n"))
+            await self.w.drain()
     for i in range(N):
         await asyncio.sleep(GAP)
         if DIE and i == N - 1:
             os._exit(0)
         fl = xnap.FL_BODY_LAST if i == N - 1 else 0
-        self.w.write(xnap.enc_frame(xnap.FT_BODY, fl, sid, i + 1,
+        fid += 1
+        self.w.write(xnap.enc_frame(xnap.FT_BODY, fl, sid, fid,
                                     f"REDACTED-PART-{i}\n".encode()))
         await self.w.drain()
 
@@ -429,14 +443,17 @@ asyncio.run(sa.main())
 
 
 def repl_agent_cmd(tmp_path, mode, n, gap_ms, res_hdr_set=None, die=False,
-                   sync=None, verdict=None, verdict2=None, stats=None):
+                   sync=None, verdict=None, verdict2=None, stats=None,
+                   gate=None):
     """go_agent= argv for Stack: the streamed-replacement agent.
     res_hdr_set: response headers its verdict sets for the replacement;
     die: the agent exits instead of sending the replacement's last frame;
     sync: a path the agent creates once nginx has taken its verdict;
     verdict: sent instead of allow + body-stream (n 0: no BODY frames);
     verdict2: a second VERDICT on the same stream right after it;
-    stats: a path for the stub's stats file (repl_agent_aborts)"""
+    stats: a path for the stub's stats file (repl_agent_aborts);
+    gate: a path whose creation ends the frames that keep the
+    replacement alive before the n frames"""
     import os
     import sys
     harness = os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -449,6 +466,7 @@ def repl_agent_cmd(tmp_path, mode, n, gap_ms, res_hdr_set=None, die=False,
         f.write(f"HARNESS = {harness!r}\nVERDICT = {verdict!r}\n"
                 f"DIE = {bool(die)!r}\nSYNC = {sync and str(sync)!r}\n"
                 f"VERDICT2 = {verdict2!r}\n"
+                f"GATE = {gate and str(gate)!r}\n"
                 + REPL_AGENT)
     return [sys.executable, script, mode, str(n), str(gap_ms),
             "--listen", "{listen}"] + (["--stats", str(stats)]

@@ -3,7 +3,7 @@
   to it (a `body-stream` verdict, then `xngin_timeout` between
   replacement frames, the agent conn lost, the replacement over
   `xngin_res_body_max`, or the upstream dying mid-hold after an early
-  `body-stream` verdict while the held body was still under
+  `body-stream` verdict while the held body was still at or below
   `xngin_res_body_max`), the original body the verdict replaced went
   out, without its `Content-Length` and `Content-Encoding` or cut
   short. Such a failure now gets the 503 as under `fail close`;
@@ -14,7 +14,7 @@
   `xngin_fail` mode. It is now a protocol error (`$xngin_error`
   `proto`) and gets the 503.
 - `xngin_response on` with `xngin_fail open`: a response verdict the
-  engine rejects (an unknown `action`, or `redirect` without
+  engine rejects (a missing or unknown `action`, or `redirect` without
   `location`) that carried `res-body` or `body-stream` released the
   original without its representation headers (`Content-Type`,
   `Content-Encoding`, `ETag`, `Last-Modified`, `Cache-Control` and
@@ -31,3 +31,11 @@
   was terminated: an answer still queued for a slow or rate-limited
   client was cut off and the keep-alive connection closed. The answer
   now drains once the read completes, and the keep-alive survives.
+- Response verdicts: a field of the wrong wire type decided the held
+  response. A STRLIST `body-stream` opted in by its item count (the
+  engine then waited for a replacement that never came, until
+  `xngin_timeout` handed the response to the fail policy), and
+  `action`, `location` and `res-body` of a non-string type (IPV4, KVL,
+  UINT) were read as their raw bytes or as an empty body. Such fields
+  are now ignored, as a wrong-typed `res-hdr-set` already was;
+  `body-stream` counts only as TRUE or a nonzero UINT.

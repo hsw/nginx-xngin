@@ -4580,7 +4580,13 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
             continue;
         }
 
-        if (name.len == 6 && ngx_memcmp(name.data, "action", 6) == 0) {
+        /* a field of another type than its own is ignored, like a
+           STR hdr-set: an IPV4 "deny" or a STRLIST's item count must
+           not decide the response (wrong-typed action: rejected as a
+           missing one) */
+        if (name.len == 6 && ngx_memcmp(name.data, "action", 6) == 0
+            && XNAP_VT_STRING(v.type))
+        {
             kind = ngx_http_xngin_resp_action_kind(&v.s);
             if (ngx_http_xngin_pool_copy(r->pool, &action,
                                          v.s.data, v.s.len) != NGX_OK)
@@ -4591,14 +4597,17 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
         else if (name.len == 6 && ngx_memcmp(name.data, "status", 6) == 0) {
             status = (ngx_int_t) v.i;
         }
-        else if (name.len == 4 && ngx_memcmp(name.data, "body", 4) == 0) {
+        else if (name.len == 4 && ngx_memcmp(name.data, "body", 4) == 0
+                 && XNAP_VT_STRING(v.type))
+        {
             /* a deny whose page (or its content-type) is lost still
                denies, with the status page */
             (void) ngx_http_xngin_pool_copy(r->pool, &body,
                                             v.s.data, v.s.len);
         }
         else if (name.len == 12
-                 && ngx_memcmp(name.data, "content-type", 12) == 0)
+                 && ngx_memcmp(name.data, "content-type", 12) == 0
+                 && XNAP_VT_STRING(v.type))
         {
             (void) ngx_http_xngin_pool_copy(r->pool, &ctype,
                                             v.s.data, v.s.len);
@@ -4617,7 +4626,8 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
                                                v.u);
         }
         else if (name.len == 8
-                 && ngx_memcmp(name.data, "res-body", 8) == 0)
+                 && ngx_memcmp(name.data, "res-body", 8) == 0
+                 && XNAP_VT_STRING(v.type))
         {
             has_res_body = 1;
             if (ngx_http_xngin_pool_copy(r->pool, &res_body,
@@ -4633,7 +4643,8 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
             ngx_http_xngin_parse_vars(r, ctx, v.sub, v.sub_len);
         }
         else if (name.len == 8
-                 && ngx_memcmp(name.data, "location", 8) == 0)
+                 && ngx_memcmp(name.data, "location", 8) == 0
+                 && XNAP_VT_STRING(v.type))
         {
             has_location = (v.s.len != 0);
             if (ngx_http_xngin_pool_copy(r->pool, &location,
@@ -4642,7 +4653,9 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
                 nomem = 1;
             }
         }
-        else if (name.len == 6 && ngx_memcmp(name.data, "reason", 6) == 0) {
+        else if (name.len == 6 && ngx_memcmp(name.data, "reason", 6) == 0
+                 && XNAP_VT_STRING(v.type))
+        {
             /* surfaces as $xngin_reason: same CR/LF/NUL check as vars */
             if (ngx_http_xngin_hdr_sane(NULL, &v.s) == NGX_OK
                 && ngx_http_xngin_pool_copy(r->pool, &reason,
@@ -4657,8 +4670,10 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
         else if (name.len == 11
                  && ngx_memcmp(name.data, "body-stream", 11) == 0)
         {
-            /* TRUE or any nonzero uint opts in; FALSE/0 opts out */
-            bstream = (v.type == XNAP_VT_TRUE || v.u != 0);
+            /* TRUE or a nonzero UINT opts in; FALSE, 0 and any other
+               type opt out */
+            bstream = (v.type == XNAP_VT_TRUE
+                       || (XNAP_VT_UINT(v.type) && v.u != 0));
         }
     }
 

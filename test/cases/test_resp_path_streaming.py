@@ -709,19 +709,28 @@ DIES_HEAD = (b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
 DIES_PIECE = b"ORIGINAL-UPSTREAM-BODY " + b"x" * 9977
 
 
-def _dying_upstream(how):
-    """DIES_HEAD, then one piece of its 40000 declared bytes, then the
-    upstream dies: a FIN short of the length, or a reset (how).
-    .ready(), set before the request, waits before the piece, .held()
-    after it; each returns whether its event came (.late when one did
-    not)"""
+# an undeclared length: chunked, the piece its one chunk, never the
+# terminal chunk.  A declared length over xngin_res_body_max is not held
+DIES_CHUNKED_HEAD = (b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+                     b"Transfer-Encoding: chunked\r\n\r\n")
+
+
+def _dying_upstream(how, chunked=False):
+    """DIES_HEAD, then one piece of its 40000 declared bytes (chunked:
+    DIES_CHUNKED_HEAD and the piece as one chunk), then the upstream
+    dies: a FIN short of the end, or a reset (how).  .ready(), set
+    before the request, waits before the piece, .held() after it; each
+    returns whether its event came (.late when one did not).  .wire is
+    the piece as sent"""
     late = threading.Event()
+    head = DIES_CHUNKED_HEAD if chunked else DIES_HEAD
+    wire = chunk(DIES_PIECE) if chunked else DIES_PIECE
 
     def h(c, _req):
-        c.sendall(DIES_HEAD)
+        c.sendall(head)
         if h.ready is not None and not h.ready():
             late.set()
-        c.sendall(DIES_PIECE)
+        c.sendall(wire)
         # a reset discards a piece nginx has not read yet
         if h.held is not None and not h.held():
             late.set()
@@ -732,6 +741,7 @@ def _dying_upstream(how):
 
     h.late = late
     h.ready = h.held = None
+    h.wire = wire
     return h
 
 
@@ -742,21 +752,28 @@ def _assert_upstream_died(s, how):
         assert "reset by peer" in s.error_log()
 
 
+@pytest.mark.parametrize("held", ["under_cap", "at_cap"])
 @pytest.mark.parametrize("how", ["close", "reset"])
 def test_replacement_due_upstream_dies_mid_hold(stack, raw_backend,
-                                                tmp_path, how):
+                                                tmp_path, how, held):
     """fail open, an early streamed-replacement verdict, then the
-    upstream dies mid-body (closes short of its length, or resets) while
+    upstream dies mid-body (closes short of its end, or resets) while
     the replacement is still due.  The verdict voided the original: the
     client gets the fail-close 503 at once (err=down, not a wait for
     xngin_timeout), no original and no part of the replacement, and the
-    connection closes after it"""
+    connection closes after it.  at_cap: the held body is exactly
+    xngin_res_body_max (an undeclared length), which the hold still
+    collects: only a body over the cap stops it"""
     sync = tmp_path / "verdict-taken"
-    h = _dying_upstream(how)
+    h = _dying_upstream(how, chunked=held == "at_cap")
     h.ready = lambda: wait_path(sync)
     be = raw_backend({"/rw": h})
     blocks = xloc("/rw", f"proxy_pass http://{be.addr};",
                   extra="xngin_fail open;", timeout="10s") + NEXT
+    if held == "at_cap":
+        assert "xngin_res_body_max 64k;" in blocks
+        blocks = blocks.replace("xngin_res_body_max 64k;",
+                                f"xngin_res_body_max {len(DIES_PIECE)};")
     s = stack(agents_rules=[rules()], loc_blocks=blocks,
               go_agent=repl_agent_cmd(tmp_path, "early", 3, 3000,
                                       sync=sync)).start()
@@ -767,7 +784,7 @@ def test_replacement_due_upstream_dies_mid_hold(stack, raw_backend,
         # comes after the piece, which nginx reads first
         base = worker_rchar(s)
         h.held = lambda: wait_until(
-            lambda: worker_rchar(s) - base >= len(DIES_PIECE))
+            lambda: worker_rchar(s) - base >= len(h.wire))
     buf, eof, t = raw_exchange(s.listen_port,
                                _get("/rw", close=False) + _get("/next"),
                                timeout=8)
@@ -816,16 +833,18 @@ def test_no_verdict_upstream_dies_mid_hold_fail_open(stack, raw_backend,
     {"action": "bogus", "res_body": "REPLACED\n"},
     {"action": "bogus", "body_stream": 1},
     {"action": "redirect", "res_body": "REPLACED\n"},
+    {"action": None, "res_body": "REPLACED\n"},
 ], ids=["unknown", "unknown-res_body", "unknown-body_stream",
-        "redirect-no-location"])
+        "redirect-no-location", "omitted-res_body"])
 def test_rejected_verdict_fail_open_releases_original(
         stack, raw_backend, tmp_path, verdict):
-    """fail open, a response verdict the engine rejects (an unknown
-    action, a redirect without a location; err=proto) does not void the
-    original, whatever replacement it carries: the original body goes
-    out, framed by its own Content-Length, not the 503, and with its
-    representation headers (a carried res-body or body-stream once
-    scrubbed them)"""
+    """fail open, a response verdict the engine rejects (an unknown or
+    omitted action, a redirect without a location; err=proto) does not
+    void the original, whatever replacement it carries: the original
+    body goes out, framed by its own Content-Length, not the 503, and
+    with its representation headers (a carried res-body or body-stream
+    once scrubbed them).  An omitted action is no deny 500 here, unlike
+    on the request stream: the fail policy answers"""
     be = raw_backend({"/rj": http_resp(200, {"Content-Type": "text/plain",
                                              "ETag": '"orig-1"'}, ORIG)})
     blocks = xloc("= /rj", f"proxy_pass http://{be.addr};",

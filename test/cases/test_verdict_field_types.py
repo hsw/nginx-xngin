@@ -88,6 +88,9 @@ def _resp_stack(stack, req_verdict, res_verdict):
 
 
 def test_wrong_typed_fields_ignored_in_response_verdict(stack):
+    """...and a STRLIST `body-stream` (its item count is no opt-in) or
+    `res-body` replaces nothing: the upstream's response goes out at
+    once, no replacement is waited for"""
     req = {"action": "allow",
            "raw_kv": [["hdr-unset", *_as(xnap.VT_STR,
                                           _strlist("x-keep"))]]}
@@ -98,18 +101,64 @@ def test_wrong_typed_fields_ignored_in_response_verdict(stack):
                        *_as(xnap.VT_BIN, xnap.enc_kv("x-inj-bin", "1"))],
                       ["res-hdr-unset",
                        *_as(xnap.VT_STR, _strlist("x-backend-tag"))],
-                      ["vars", *_as(xnap.VT_STR, VAR)]]}
+                      ["vars", *_as(xnap.VT_STR, VAR)],
+                      ["body-stream", xnap.VT_STRLIST,
+                       _strlist("1").hex()],
+                      ["res-body", xnap.VT_STRLIST,
+                       _strlist("REPLACED").hex()]]}
     s = _resp_stack(stack, req, res)
     st, hdrs, body = s.request("/t", headers={"x-keep": "1"})
-    assert st == 200
+    assert st == 200, (st, body[:200])
     assert _res_notified(s), "response verdict path not reached"
     names = {k.lower() for k in hdrs}
     assert "x-inj-str" not in names, "STR res-hdr-set applied"
     assert "x-inj-bin" not in names, "BIN res-hdr-set applied"
     assert "x-var" not in names, "STR vars parsed as vars"
     assert "x-backend-tag" in names, "STR res-hdr-unset applied"
+    assert b"REPLACED" not in body, "STRLIST res-body applied"
     echoed = {k.lower() for k in json.loads(body)["headers"]}
     assert "x-keep" in echoed, "STR hdr-unset applied"
+
+
+# a field that decides the held response (action, location, res-body)
+# counts only with a string type: a value of another type carries
+# bytes (IPV4, a KVL's entries) or nothing (UINT32) the agent never
+# sent as a string.
+# The upstream's response goes out unchanged, or, for a redirect left
+# without a location, the verdict is rejected (err=proto) and the fail
+# policy answers (close here: 503)
+WRONG_TYPED = {
+    "action-ipv4": ({"action": "allow",
+                     "raw_kv": [["action", xnap.VT_IPV4,
+                                 b"deny".hex()]]}, 200),
+    "res-body-kvl": ({"action": "allow",
+                      "raw_kv": [["res-body",
+                                  *_as(xnap.VT_KVL,
+                                       xnap.enc_kv("REPLACED", "1"))]]},
+                     200),
+    "res-body-uint": ({"action": "allow",
+                       "raw_kv": [["res-body", xnap.VT_UINT32,
+                                   xnap.enc_varint(7).hex()]]}, 200),
+    "location-ipv4": ({"action": "redirect",
+                       "raw_kv": [["location", xnap.VT_IPV4,
+                                   b"/x/y".hex()]]}, 503),
+}
+
+
+@pytest.mark.parametrize("form", list(WRONG_TYPED))
+def test_wrong_typed_deciding_field_ignored_in_response_verdict(stack,
+                                                                form):
+    res, want = WRONG_TYPED[form]
+    s = _resp_stack(stack, {"action": "allow"}, res)
+    st, hdrs, body = s.request("/t")
+    assert _res_notified(s), "response verdict path not reached"
+    assert st == want, (form, st, body[:200])
+    names = {k.lower() for k in hdrs}
+    assert "location" not in names, hdrs
+    assert b"REPLACED" not in body, body[:200]
+    if want == 200:
+        assert "x-backend-tag" in names, hdrs
+        assert "headers" in json.loads(body), body[:200]
 
 
 def test_typed_fields_still_apply_in_response_verdict(stack):
