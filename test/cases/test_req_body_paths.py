@@ -272,7 +272,8 @@ def test_error_page_hop_complete_body_not_truncated(stack, tmp_path):
     assert stats["last_body"] == "A" * 16
 
 
-@pytest.mark.skipif(not stacklib.HAVE_H2, reason="needs http_v2_module")
+@pytest.mark.skipif(not stacklib.HAVE_H2 or not stacklib.HAVE_CURL_H2,
+                    reason="needs http_v2_module and curl with HTTP/2")
 def test_error_page_hop_h2_over_max_sends_no_body(stack, tmp_path):
     """h2: DATA past client_max_body_size fails the read (413) before
     any of it is saved, and error_page hops into an inspected location.
@@ -372,7 +373,10 @@ class _Recorder:
 
 def _split_requests(raw):
     """[(head, body)] framed by Content-Length (a body short of it is
-    taken as it is), and the bytes after the last complete head"""
+    taken as it is), and the bytes after the last complete head.  A
+    chunked head takes every byte after it as its body: after a failed
+    unbuffered read stock nginx sends the hop's body unframed under
+    Transfer-Encoding: chunked"""
     reqs, pos = [], 0
     while True:
         end = raw.find(b"\r\n\r\n", pos)
@@ -382,8 +386,11 @@ def _split_requests(raw):
         n = 0
         for ln in head.split(b"\r\n")[1:]:
             k, _, v = ln.partition(b":")
-            if k.strip().lower() == b"content-length":
+            k = k.strip().lower()
+            if k == b"content-length":
                 n = int(v.strip() or 0)
+            elif k == b"transfer-encoding":
+                n = len(raw) - end - 4
         reqs.append((head, raw[end + 4:end + 4 + n]))
         pos = end + 4 + n
 
@@ -415,33 +422,52 @@ def _inspected(extra=""):
 SPILL = _inspected("xngin_body_max 1k; xngin_body_uninspectable pass; "
                    "client_body_buffer_size 1k;")
 
-# trigger -> (origin location directives, body parts after the head)
+# an unbuffered origin proxying to `closer`
+UNBUF = ("proxy_request_buffering off; proxy_next_upstream off; " + UP +
+         " error_page {codes} = {{target}}; proxy_pass http://closer;")
+
+# one client write of valid chunk data past the 8k a chunked read asks
+# for at a time (large_client_header_buffers), then a bad size line:
+# with room in the body buffer (no flush) nginx reads it in two passes
+# of one read call, the first saves its data in rb->bufs, the second
+# fails
+MID = b"3000\r\n" + b"B" * 0x3000 + b"\r\n" + SMUGGLE
+
+# trigger -> (origin location directives, body parts after the head,
+# the byte the control's hop forwards as its whole body, if any: that
+# rb->bufs held a piece of the body, so the trigger hit its case;
+# freenginx clears rb->bufs on a failed read and forwards none)
 RAW_HOP = {
     # bad chunk size before the first chunk is saved: nginx 400
-    "bad_chunk_400": (_inspected(), [SMUGGLE]),
+    "bad_chunk_400": (_inspected(), [SMUGGLE], None),
     # first chunk over client_max_body_size: nginx 413
-    "over_max_413": (_inspected("client_max_body_size 40;"), [OVER]),
+    "over_max_413": (_inspected("client_max_body_size 40;"), [OVER],
+                     None),
     # valid chunks spilled to a temp file past client_body_buffer_size
     # (nginx empties rb->bufs and reuses rb->buf), then a bad one
-    "spill_400": (SPILL, [FILL_1K, FILL_1K, SMUGGLE]),
+    "spill_400": (SPILL, [FILL_1K, FILL_1K, SMUGGLE], None),
     # a spill, then a chunk saved in rb->bufs by a read of its own,
     # then a bad one: rb->bufs holds only that chunk, from the middle
     # of the body, while its start sits in the temp file
     "spill_tail_400": (SPILL, [FILL_1K, b"10\r\n" + b"B" * 16 + b"\r\n",
-                               SMUGGLE]),
+                               SMUGGLE], b"B"),
     # the module's own mid-read 413 (xngin_body_uninspectable deny):
     # the decoder stops at the last chunk, so what the client sent
     # after it in the same read (here a pipelined request) stays in
     # rb->buf
-    "xngin_413": (_inspected("xngin_body_max 64;"), [OVER + SMUGGLE]),
+    "xngin_413": (_inspected("xngin_body_max 64;"), [OVER + SMUGGLE],
+                  None),
     # a successful unbuffered read: the upstream sent the body and
     # emptied rb->bufs, then failed (502); the pipelined request read
     # with the last chunk stays in rb->buf
-    "unbuffered_502": ("proxy_request_buffering off; "
-                       "proxy_next_upstream off; " + UP +
-                       " error_page 502 = {target}; "
-                       "proxy_pass http://closer;",
-                       [b"5\r\nhello\r\n0\r\n\r\n" + SMUGGLE]),
+    "unbuffered_502": (UNBUF.format(codes="502"),
+                       [b"5\r\nhello\r\n0\r\n\r\n" + SMUGGLE], None),
+    # an unbuffered read that fails mid-upload (400) after the upstream
+    # took the first chunk: rb->bufs holds what the failing read call
+    # saved before the bad size line, from the middle of the body
+    "unbuffered_mid_400": ("client_body_buffer_size 64k; "
+                           + UNBUF.format(codes="400"),
+                           [b"5\r\nhello\r\n", MID], b"B"),
 }
 
 
@@ -479,7 +505,7 @@ def test_error_page_hop_forwards_no_raw_body_bytes(stack, trigger):
     and no BODY, and the upstream gets exactly the bytes the control
     hop without xngin sends (stock nginx may declare a length it does
     not send: not checked here)."""
-    origin, parts = RAW_HOP[trigger]
+    origin, parts, tail = RAW_HOP[trigger]
     recs = {"u": _Recorder(), "c": _Recorder(),
             "closer": _Recorder(answer=False)}
     try:
@@ -495,12 +521,21 @@ def test_error_page_hop_forwards_no_raw_body_bytes(stack, trigger):
         assert got[lane].startswith(b"HTTP/1.1 200"), (lane,
                                                        got[lane][:200])
     if trigger.startswith("spill"):
-        assert "buffered to a temporary file" in s.error_log()
+        # each lane spilled: the warning names its request
+        spilled = [ln for ln in s.error_log().splitlines()
+                   if "buffered to a temporary file" in ln]
+        for lane in ("c", "u"):
+            assert any(f'"POST /{lane}/x ' in ln for ln in spilled), \
+                (lane, spilled)
     # the control: stock nginx forwards one request, nothing raw
     assert len(raw["c"]) == 1, raw["c"]
     reqs, rest = _split_requests(raw["c"][0])
     assert len(reqs) == 1 and rest == b"", raw["c"]
     assert MARK not in raw["c"][0], raw["c"]
+    if tail is not None and not stacklib.IS_FREENGINX:
+        # rb->bufs held a piece of the body when the read failed
+        body = reqs[0][1]
+        assert body and body == tail * len(body), raw["c"]
     hop = b"".join(raw["u"])
     assert MARK not in hop, hop
     assert hop == raw["c"][0].replace(b" /c/x ", b" /u/x ", 1), hop
@@ -801,20 +836,23 @@ def _post_chunked(port, path, body, piece=1000):
     return resps[0]
 
 
-@pytest.mark.parametrize("buffer", ["64k", "2k"])
-def test_chained_chunked_body_over_cap_pass(stack, buffer):
+@pytest.mark.parametrize("buffer,cap", [("64k", 1024), ("2k", 1024),
+                                        ("64k", 0)])
+def test_chained_chunked_body_over_cap_pass(stack, buffer, cap):
     """A chunked POST over xngin_body_max into a two-step chain under
     xngin_body_uninspectable pass: a chain cannot stream, so the body
     is read in full first (in memory, or spilled to a temp file past
     client_body_buffer_size).  Each step's agent gets the first
-    body_max bytes closed LAST|TRUNCATED, and the upstream still gets
-    the whole body."""
+    body_max bytes closed LAST|TRUNCATED (with a zero cap, one empty
+    BODY frame carrying it, as a streamed body gets), and the upstream
+    still gets the whole body."""
     s = stack(agents_rules=[ALLOW, ALLOW],
               extra_groups={"s1": [0], "s2": [1]},
               loc_group="xngin_group s1;\n            xngin_group s2;",
-              loc_extra="xngin_body_inspect on; xngin_body_max 1k; "
+              loc_extra=f"xngin_body_inspect on; xngin_body_max {cap}; "
                         "xngin_body_uninspectable pass; "
-                        f"client_body_buffer_size {buffer};").start()
+                        f"client_body_buffer_size {buffer};",
+              timeout="2s").start()
     body = b"".join(b"%05d." % i for i in range(2000))[:10000]
     st, _, got = _post_chunked(s.listen_port, b"/p", body)
     assert st == 200
@@ -822,9 +860,11 @@ def test_chained_chunked_body_over_cap_pass(stack, buffer):
     for a in s.agents:
         stats = a.fresh_stats()
         assert stats.get("notifies", 0) == 1, stats
-        assert stats.get("body_bytes", 0) == 1024, stats
+        assert stats.get("aborts", 0) == 0, stats
+        assert stats.get("bodies", 0) >= 1, stats
+        assert stats.get("body_bytes", 0) == cap, stats
         assert stats.get("body_trunc", 0) == 1, stats
-        assert stats["last_body"] == body[:1024].decode()
+        assert stats["last_body"] == body[:cap].decode()
         # the read is complete before the NOTIFY: it is flagged too
         assert stats["last_notify"].get("body-truncated") is True
 

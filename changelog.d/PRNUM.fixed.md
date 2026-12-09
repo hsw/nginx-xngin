@@ -15,6 +15,11 @@
   413 for a body over `xngin_body_max`) and after an unbuffered
   upstream (`proxy_request_buffering off`) had sent the body and
   failed, e.g. into `error_page 502`. After a failed read that
-  followed a spill to a temporary file, the agent got a piece from the
-  middle of the body as if it were its start. Such a hop now gets
-  `body-truncated` with no BODY frames
+  followed a spill to a temporary file, or an unbuffered read that
+  failed mid-upload, the agent got a piece from the middle of the body
+  as if it were its start. Such a hop now gets `body-truncated` with
+  no BODY frames
+- With `xngin_body_max 0` and `xngin_body_uninspectable pass`, a
+  location with several `xngin_group` steps announced a body to each
+  agent and never ended it, so each step waited out `xngin_timeout`.
+  The body now ends with one empty BODY frame flagged `LAST|TRUNCATED`

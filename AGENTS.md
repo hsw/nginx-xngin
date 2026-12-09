@@ -136,9 +136,19 @@ python3 -m pytest test/cases -q
   `rb->buf` as body data (an `error_page` hop once forwarded it to the
   agent and the upstream).
 - After a request-body spill a later read saves into `rb->bufs` again,
-  and only a completed read links the file part in front (an `in_file`
-  buf): a failed read leaves just the post-spill chunks there, which
-  `ngx_http_xngin_body_chain` (req.c) takes for no body.
+  and only a completed save links the file part in front (an `in_file`
+  buf): a failed read or a failed final write leaves just the
+  post-spill chunks there, which `ngx_http_xngin_body_chain` (req.c)
+  takes for no body. The save filter sets `last_saved` before it links
+  the last buf, so a complete in-memory chain is one ending in
+  `last_buf`, not just `rest == 0 && last_saved`.
+- Unbuffered (`request_body_no_buffering`, which a failed or partial
+  read leaves set into an `error_page` hop) the upstream takes
+  `rb->bufs` piece by piece, so whatever is there is never the body's
+  start: a failed read keeps what the failing read call saved first —
+  one call runs two filter passes when a recv returns exactly the
+  `rb->rest` it asked for (8k for chunked) with room left in `rb->buf`.
+  `ngx_http_xngin_body_chain` gives no body while the flag is set.
 - AF_UNIX sun_path is ~104 bytes on macOS — keep test socket paths in /tmp.
 - `ngx_str_set` with a ternary doesn't compile; branch explicitly.
 - Verdict cache uses engine-side `xngin_cache_key` — agent only supplies ttl.
