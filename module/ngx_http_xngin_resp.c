@@ -778,7 +778,8 @@ ngx_http_xngin_resp_release_body(ngx_http_xngin_ctx_t *ctx,
     }
 
     /* whole answer or not: a held chain short of the upstream's end
-       (fail open after the hold stopped collecting) has no last_buf */
+       (fail open after the upstream died mid-hold, before any verdict)
+       has no last_buf */
     ctx->resp_sent_end = r->header_only;
     for (cl = body; cl; cl = cl->next) {
         if (cl->buf->last_buf) {
@@ -1239,10 +1240,11 @@ ngx_http_xngin_resp_finish(ngx_http_xngin_ctx_t *ctx)
            over the cap while a streamed replacement was due stops
            collecting, so its end never set resp_body_done.  Nothing is
            left to stop — finalize as for a body seen to the end, so the
-           answer drains and the keep-alive survives.  res_body_set
-           makes it a whole answer: the replacement, or the fail-close
-           503 that a failure after the verdict sends under either fail
-           mode — never held bytes short of their end */
+           answer drains and the keep-alive survives.  Under
+           res_body_set the answer is the replacement or the fail-close
+           503 (sent under either fail mode once a verdict voided the
+           original), never held bytes; resp_sent_end: it went out
+           whole */
         ngx_http_xngin_resp_finalize(ctx, NGX_OK);
         return;
     }
@@ -4365,6 +4367,7 @@ ngx_http_xngin_resp_fail(ngx_http_xngin_ctx_t *rctx, const char *err)
     ngx_http_xngin_loc_conf_t *lcf;
     ngx_str_t                  body;
     ngx_chain_t               *out;
+    ngx_uint_t                 override;
 
     lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
 
@@ -4381,25 +4384,19 @@ ngx_http_xngin_resp_fail(ngx_http_xngin_ctx_t *rctx, const char *err)
     ctx->error = rctx->error;
 
     /*
-     * fail open passes the original only while no response verdict has
-     * decided on it.  res_body_set here means a response verdict
-     * (deny, redirect, res-body, body-stream; early or final) voided
-     * the original before this failure: a request-time res-body never
-     * reaches the hold, and only the fail-close branch below sets the
-     * flag inside this function.  Unless the answer is already out
-     * (resp_sent: the release below is then a no-op, as before),
-     * nothing has reached the wire yet — a streamed replacement goes
-     * out only at its BODY LAST — so the fail-close 503 can still
-     * answer whatever xngin_fail says
+     * fail open passes the original only while no valid response
+     * verdict voided it (res_body_set, see resp_verdict).  After one,
+     * nothing is on the wire yet — a streamed replacement goes out only
+     * at its BODY LAST — so the fail-close 503 answers instead.  The
+     * resp_sent term is defensive: release is a no-op once the answer
+     * is out
      */
+    override = 0;
     if (lcf->fail == XNAP_FAIL_OPEN) {
         if (!ctx->res_body_set || ctx->resp_sent) {
             return ngx_http_xngin_resp_release(ctx, ctx->resp_held);
         }
-
-        ngx_log_error(NGX_LOG_INFO, r->connection->log, 0,
-                      "xngin: response %s after a verdict replaced it, "
-                      "fail open overridden: 503", err);
+        override = 1;
     }
 
     /* headers never reached the wire: same fail-close reply as the
@@ -4421,6 +4418,12 @@ ngx_http_xngin_resp_fail(ngx_http_xngin_ctx_t *rctx, const char *err)
         r->keepalive = 0;
         r->connection->error = 1;
         return NGX_ERROR;
+    }
+
+    if (override) {
+        ngx_log_error(NGX_LOG_INFO, r->connection->log, 0,
+                      "xngin: response failed (%s) after a verdict voided "
+                      "the original, fail open overridden", err);
     }
 
     /* a verdict that already scrubbed for its own body (a replacement,
@@ -4453,8 +4456,12 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
     ngx_int_t               rc;
     ngx_chain_t            *out;
     ngx_http_xngin_loc_conf_t *lcf;
+    ngx_str_t                raw_action = ngx_null_string;
     unsigned                 bstream = 0;
     unsigned                 nomem = 0;
+    unsigned                 has_res_body = 0;
+    unsigned                 has_location = 0;
+    unsigned                 voids;
 
     if (rctx->tap) {
         /* async tap: the verdict is informational — it only stops the
@@ -4479,6 +4486,22 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
 
     ctx = rctx->parent;
     r = ctx->r;
+
+    if (rctx->repl_wait) {
+        /* a second VERDICT while the replacement its body-stream
+           verdict announced is due: a protocol error.  That verdict
+           voided the original (res_body_set), so the 503 answers under
+           either fail mode, never the held original */
+        ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+                      "xngin: response verdict from %V during a streamed "
+                      "replacement, failing the response as a protocol "
+                      "error", &c->agent->url_text);
+        ngx_http_xngin_stream_del(c, rctx->stream_id);
+        rctx->conn = NULL;
+        rctx->repl_wait = 0;
+        ngx_http_xngin_resp_fail_finish(rctx, "proto");
+        return NGX_OK;
+    }
 
     if (rctx->sent_at) {
         rctx->agent_rtt = ngx_http_xngin_now_us() - rctx->sent_at;
@@ -4523,6 +4546,7 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
         }
 
         if (name.len == 6 && ngx_memcmp(name.data, "action", 6) == 0) {
+            raw_action = v.s;   /* payload outlives this call */
             if (ngx_http_xngin_pool_copy(r->pool, &action,
                                          v.s.data, v.s.len) != NGX_OK)
             {
@@ -4560,6 +4584,7 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
         else if (name.len == 8
                  && ngx_memcmp(name.data, "res-body", 8) == 0)
         {
+            has_res_body = 1;
             if (ngx_http_xngin_pool_copy(r->pool, &res_body,
                                          v.s.data, v.s.len) != NGX_OK)
             {
@@ -4575,6 +4600,7 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
         else if (name.len == 8
                  && ngx_memcmp(name.data, "location", 8) == 0)
         {
+            has_location = (v.s.len != 0);
             if (ngx_http_xngin_pool_copy(r->pool, &location,
                                          v.s.data, v.s.len) != NGX_OK)
             {
@@ -4601,11 +4627,30 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
         }
     }
 
+    /* a valid verdict that voids the upstream's body: deny, redirect
+       with a location, allow with res-body or body-stream.  A rejected
+       one (unknown action, redirect without location) does not void
+       it: the fail policy answers it as if no body decision had come
+       (its res-hdr ops still apply, as before) */
+    voids = (raw_action.len == 4
+             && ngx_memcmp(raw_action.data, "deny", 4) == 0)
+            || (raw_action.len == 8
+                && ngx_memcmp(raw_action.data, "redirect", 8) == 0
+                && has_location)
+            || (raw_action.len == 5
+                && ngx_memcmp(raw_action.data, "allow", 5) == 0
+                && (has_res_body || bstream));
+
     if (nomem) {
         /* the verdict can't be applied as sent: a lost res-body would
            pass the upstream body as a plain allow.  Fail policy, as for
            the other per-request alloc failures below, before the
-           verdict touches the response */
+           verdict touches the response — but the agent decided: a
+           verdict that voids the original gets the 503 under fail open
+           too (untestable: no fault injection) */
+        if (voids) {
+            ctx->res_body_set = 1;
+        }
         ngx_http_xngin_resp_fail_finish(rctx, "error");
         return NGX_OK;
     }
@@ -4619,12 +4664,7 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
     /* a module-generated body (deny, res-body, streamed replacement)
        voids the upstream's representation headers — scrub them before
        any res-hdr ops so agent mutations still apply */
-    if ((action.len == 4 && ngx_memcmp(action.data, "deny", 4) == 0)
-        || (action.len == 8
-            && ngx_memcmp(action.data, "redirect", 8) == 0
-            && location.len)
-        || res_body.data != NULL || bstream)
-    {
+    if (voids) {
         ctx->res_body_set = 1;
         ngx_http_xngin_resp_entity_scrub(r, ctx);
         /* denied or replaced: the upstream body is not stored.  An
@@ -4827,7 +4867,8 @@ ngx_http_xngin_resp_repl_done(ngx_http_xngin_ctx_t *rctx)
         cl->buf->last_in_chain = 1;
     }
 
-    ctx->res_body_set = 1;   /* release clears C-L/ETag */
+    /* set already by the body-stream verdict; release clears C-L/ETag */
+    ctx->res_body_set = 1;
     rc = ngx_http_xngin_resp_release(ctx, rctx->repl);
     if (rc == NGX_ERROR) {
         ngx_http_xngin_resp_terminate(ctx);

@@ -1,16 +1,18 @@
-"""Known bugs at af9bf62, response path. Each test is xfail(strict): when
-the bug is fixed the test XPASSes and CI fails until the marker is
-removed."""
+"""Known bugs at af9bf62, response path. Each open bug's test is
+xfail(strict): when the bug is fixed the test XPASSes and CI fails until
+the marker is removed. Fixed bugs' tests stay here unmarked."""
 
 import os
 import sys
+import threading
 import time
 
 import pytest
 
-from resp_path_util import (chunk, http_resp, raw_backend,  # noqa: F401
+from resp_path_util import (assert_503_framed, chunk,  # noqa: F401
+                            http_resp, logged_503, raw_backend,
                             raw_exchange, repl_agent_cmd, rules,
-                            split_responses, xloc)
+                            split_responses, wait_path, xloc)
 
 
 def _get(path):
@@ -87,9 +89,6 @@ def _die_agent_cmd(tmp_path):
     return [sys.executable, script, "--listen", "{listen}"]
 
 
-FC_503_END = b"503 Service Unavailable\n"
-
-
 def _assert_fail_close_503(s, buf, err):
     """the whole exchange is the fail-close 503, framed by its own
     Content-Length: neither original nor partial replacement bytes, and
@@ -98,16 +97,9 @@ def _assert_fail_close_503(s, buf, err):
     assert b"REDACTED-PART-" not in buf, buf[:300]
     resps, tail = split_responses(buf)
     assert [r[0] for r in resps] == [503], buf[:300]
-    _, hdrs, body = resps[0]
-    assert hdrs.get("content-length") == [str(len(FC_503_END))], hdrs
-    assert "transfer-encoding" not in hdrs, hdrs
-    assert body == FC_503_END and tail == b"", buf[-300:]
-
-    def logged(log):
-        return any(ln.startswith("503 ") and f"err={err}" in ln
-                   for ln in log.splitlines())
-    log = s.wait_log(logged)
-    assert logged(log), log
+    assert_503_framed(resps[0])
+    assert tail == b"", buf[-300:]
+    assert len(logged_503(s, err)) == 1, s.access_log()
 
 
 @pytest.mark.parametrize("how", ["stall", "disconnect"])
@@ -125,11 +117,12 @@ def test_abandoned_replacement_fail_open_no_original(stack, raw_backend,
         cmd, tmo = _die_agent_cmd(tmp_path), "2s"
     blocks = xloc("= /rp", f"proxy_pass http://{be.addr};",
                   extra="xngin_fail open;", timeout=tmo)
-    s = stack(agents_rules=[rules()], loc_blocks=blocks, go_agent=cmd
-              ).start()
+    s = stack(agents_rules=[rules()], loc_blocks=blocks, go_agent=cmd,
+              loglevel="info").start()
     buf, eof, _ = raw_exchange(s.listen_port, _get("/rp"), timeout=6.0)
     assert eof, buf[-120:]
     _assert_fail_close_503(s, buf, "timeout" if how == "stall" else "down")
+    assert "fail open overridden" in s.error_log(), s.error_log()[-2000:]
 
 
 def test_capped_early_replacement_stall_fail_open_no_original(
@@ -143,17 +136,24 @@ def test_capped_early_replacement_stall_fail_open_no_original(
     pieces = [chunk(b"ORIGINAL-UPSTREAM-BODY " + b"x" * 9977)
               for _ in range(20)] + [b"0\r\n\r\n"]
     # the body starts once nginx has taken the verdict: over the cap
-    # without one, fail open passes the original uninspected
+    # without one, fail open passes the original uninspected.  The
+    # first 8 pieces (80 kB) cross the 64k cap within ~0.1 s, the rest
+    # trickle for ~1.2 s more, so the upstream is still sending when
+    # the agent's stall times out (500 ms): the 503 must stop it
     sync = tmp_path / "verdict-taken"
+    late, stopped = threading.Event(), threading.Event()
 
     def h(c, _req):
         c.sendall(head)
-        end = time.monotonic() + 5
-        while not os.path.exists(sync) and time.monotonic() < end:
-            time.sleep(0.01)
-        for p in pieces:
-            time.sleep(0.03)
-            c.sendall(p)
+        if not wait_path(sync):
+            late.set()
+        try:
+            for i, p in enumerate(pieces):
+                time.sleep(0.01 if i < 8 else 0.1)
+                c.sendall(p)
+        except OSError:
+            # nginx closed (or reset) the upstream conn
+            stopped.set()
 
     be = raw_backend({"/rc": h})
     blocks = xloc("= /rc", f"proxy_pass http://{be.addr};",
@@ -162,5 +162,7 @@ def test_capped_early_replacement_stall_fail_open_no_original(
               go_agent=repl_agent_cmd(tmp_path, "early", 3, 900,
                                       sync=sync)).start()
     buf, eof, _ = raw_exchange(s.listen_port, _get("/rc"), timeout=6.0)
+    assert not late.is_set(), "nginx never took the agent's verdict"
     assert eof, buf[-120:]
     _assert_fail_close_503(s, buf, "timeout")
+    assert stopped.wait(3), "the upstream was not stopped"

@@ -293,10 +293,57 @@ def chunk(b):
     return b"%x\r\n%s\r\n" % (len(b), b)
 
 
+def wait_path(path, timeout=5):
+    """until *path* exists, at most *timeout* s; whether it does"""
+    end = time.monotonic() + timeout
+    while not os.path.exists(path) and time.monotonic() < end:
+        time.sleep(0.01)
+    return os.path.exists(path)
+
+
+# ---- the fail-close 503 ----
+
+FC_503_END = b"503 Service Unavailable\n"
+
+
+def assert_503_framed(resp):
+    """the 503 is delimited by its own Content-Length, never by a
+    chunked encoding or the connection's close"""
+    _, hdrs, body = resp
+    assert hdrs.get("content-length") == [str(len(FC_503_END))], hdrs
+    assert "transfer-encoding" not in hdrs, hdrs
+    assert body == FC_503_END, body
+
+
+def logged_503(s, cause, next_served=False):
+    """the access log's fail-close 503 lines for `cause`, once the
+    connection's last request is logged (fails after 5 s without it):
+    the pipelined /next's own line in next.log when it was served, else
+    the 503 itself. The client can see the end of the connection before
+    the log phase, e.g. in a lingering close after a pipelined request.
+    nginx logs a request before it starts the next one on the
+    connection, so by then every 503 of it is in"""
+    err = cause.split("-")[0]
+
+    def is_503(ln):
+        return ln.startswith("503 ") and f"err={err}" in ln
+    if next_served:
+        nxt = s.wait_log(lambda log: '"GET /next ' in log, name="next.log")
+        assert '"GET /next ' in nxt, f"/next not logged within 5 s: {nxt}"
+        log = s.access_log()
+    else:
+        log = s.wait_log(lambda log: any(
+            is_503(ln) for ln in log.splitlines()))
+    lines = [ln for ln in log.splitlines() if is_503(ln)]
+    assert lines, f"no 503 err={err} line within 5 s: {log}"
+    return lines
+
+
 # Agent for streamed replacements: answers every http-response stream
 # with allow + body-stream, then sends the replacement in N BODY frames
 # GAP ms apart. MODE=last decides at BODY LAST, MODE=early at NOTIFY.
 # DIE: the process exits where the LAST frame was due.
+# VERDICT2: a second VERDICT sent right after the first.
 # SYNC: a PING follows the verdict, and the PONG (nginx answers frames
 # of one conn in order) creates this file: nginx has taken the verdict.
 # Request streams go to the stock stub logic (rules file).
@@ -317,6 +364,9 @@ async def run(self, reader, writer):
 async def repl(self, sid):
     self.w.write(xnap.enc_frame(xnap.FT_VERDICT, xnap.FL_FIN, sid, 0,
                  sa.build_verdict(VERDICT)))
+    if VERDICT2:
+        self.w.write(xnap.enc_frame(xnap.FT_VERDICT, xnap.FL_FIN, sid, 0,
+                     sa.build_verdict(VERDICT2)))
     if SYNC:
         self.w.write(xnap.enc_frame(xnap.FT_PING, 0, 0, 0, b"sync"))
     await self.w.drain()
@@ -362,12 +412,13 @@ asyncio.run(sa.main())
 
 
 def repl_agent_cmd(tmp_path, mode, n, gap_ms, res_hdr_set=None, die=False,
-                   sync=None, verdict=None):
+                   sync=None, verdict=None, verdict2=None):
     """go_agent= argv for Stack: the streamed-replacement agent.
     res_hdr_set: response headers its verdict sets for the replacement;
     die: the agent exits instead of sending the replacement's last frame;
     sync: a path the agent creates once nginx has taken its verdict;
-    verdict: sent instead of allow + body-stream (n 0: no BODY frames)"""
+    verdict: sent instead of allow + body-stream (n 0: no BODY frames);
+    verdict2: a second VERDICT on the same stream right after it"""
     import os
     import sys
     harness = os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -379,6 +430,7 @@ def repl_agent_cmd(tmp_path, mode, n, gap_ms, res_hdr_set=None, die=False,
             verdict["res_hdr_set"] = res_hdr_set
         f.write(f"HARNESS = {harness!r}\nVERDICT = {verdict!r}\n"
                 f"DIE = {bool(die)!r}\nSYNC = {sync and str(sync)!r}\n"
+                f"VERDICT2 = {verdict2!r}\n"
                 + REPL_AGENT)
     return [sys.executable, script, mode, str(n), str(gap_ms),
             "--listen", "{listen}"]
