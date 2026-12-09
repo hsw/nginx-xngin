@@ -285,9 +285,12 @@ rejected instead and gets the step's `xngin_fail` policy (§4.5).
 A KVL or STRLIST field of another type is ignored, as if absent (a STR
 `hdr-set` carrying the bytes of a KVL applies nothing). A response VERDICT
 (§4.5) ignores a wrong-typed `action`, `body`, `content-type`, `location`,
-`res-body`, `reason` (each STR or BIN) and `body-stream` (TRUE or UINT) the
-same way: a STRLIST `body-stream`'s item count is no opt-in, an IPV4
-`action` no `deny`.
+`res-body`, `reason` (each STR or BIN), `status`, `score` (each INT32 or
+INT64) and `body-stream` (TRUE, FALSE or UINT) the same way: a STRLIST
+`body-stream`'s item count is no opt-in, an IPV4 `action` no `deny`. A
+skipped entry neither sets nor clears its field: an earlier entry of the
+same name stands. A response `location` with CR, LF or NUL is skipped
+too.
 A VERDICT with an entry that does not decode is a protocol error of another
 kind: the engine applies none of it. A blocking inspection, of the request or
 of a held response, then gets the step's `xngin_fail` policy; for an async
@@ -569,7 +572,7 @@ response while no valid response verdict voided it (a
 mode, §6), `close` emits 503 (headers haven't been sent yet, so this
 is still possible — unlike mid-stream failures). A verdict the engine
 rejects (`$xngin_error` `proto`: a missing or unknown `action`, a
-`redirect` without `location`) does not void the original: under
+`redirect` without a usable `location`) does not void the original: under
 `open` it passes, whatever `res-body` or `body-stream` the verdict
 carries (its `res-hdr-set`/`res-hdr-unset` still apply). A missing
 `action` is no `deny 500` here, unlike on the request stream (§4.3).

@@ -161,6 +161,47 @@ def test_wrong_typed_deciding_field_ignored_in_response_verdict(stack,
         assert "headers" in json.loads(body), body[:200]
 
 
+# `status` and `score` are INT32/INT64: an entry of another type is
+# skipped and the earlier value stands (UINT and STR carry no v.i)
+WRONG_INT = (xnap.enc_kv("status", xnap.Raw(xnap.VT_UINT32,
+                                            xnap.enc_varint(302)))
+             + xnap.enc_kv("status", "302")
+             + xnap.enc_kv("score", "7")
+             + xnap.enc_kv("score", xnap.Raw(xnap.VT_UINT32,
+                                             xnap.enc_varint(7)))).hex()
+
+
+def _score_stack(stack, req, res):
+    rules = {"default": req, "rules": [], "res_default": res,
+             "res_rules": []}
+    return stack(agents_rules=[rules], main_extra=V_LOG_FORMAT,
+                 loc_extra="xngin_response on; "
+                           "access_log logs/v.log vlog;").start()
+
+
+def test_wrong_typed_status_score_skipped_in_response_verdict(stack):
+    """a deny's status and score survive later wrong-typed entries"""
+    s = _score_stack(stack, {"action": "allow"},
+                     {"action": "deny", "status": 451, "score": 42,
+                      "raw_kv_hex": WRONG_INT})
+    st, _, _, line = _seen(s, "/r")
+    assert _res_notified(s), "response verdict path not reached"
+    assert st == 451, line
+    assert "score=42" in line and "err=proto" not in line, line
+
+
+def test_wrong_typed_score_keeps_request_score(stack):
+    """a response verdict whose only score is wrong-typed leaves the
+    request verdict's score in place"""
+    s = _score_stack(stack, {"action": "allow", "score": 42},
+                     {"action": "allow",
+                      "raw_kv_hex": xnap.enc_kv("score", "7").hex()})
+    st, _, _, line = _seen(s, "/r")
+    assert _res_notified(s), "response verdict path not reached"
+    assert st == 200, line
+    assert "score=42" in line, line
+
+
 def test_typed_fields_still_apply_in_response_verdict(stack):
     res = {"action": "allow", "res_hdr_unset": ["x-backend-tag"],
            "raw_kv": [["res-hdr-set", *_as(xnap.VT_KVL, HDR)],

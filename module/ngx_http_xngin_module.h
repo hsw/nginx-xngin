@@ -101,10 +101,12 @@ typedef ngx_http_core_loc_conf_t  ngx_http_xngin_loc_t;
    as STR/BIN (SPEC §2.2): a decoder steps over the value */
 #define XNAP_VT_RESERVED(t)  ((t) > XNAP_VT_STRLIST)
 
-/* a string field (STR or BIN; v.s also carries IPV4/IPV6/KVL bytes)
-   and an unsigned one (v.u also carries a STRLIST's item count) */
+/* a string field (STR or BIN; v.s also carries IPV4/IPV6/KVL bytes),
+   an unsigned one (v.u also carries a STRLIST's item count) and a
+   signed one (v.i: 0 for every other type) */
 #define XNAP_VT_STRING(t)    ((t) == XNAP_VT_STR || (t) == XNAP_VT_BIN)
 #define XNAP_VT_UINT(t)      ((t) == XNAP_VT_UINT32 || (t) == XNAP_VT_UINT64)
+#define XNAP_VT_INT(t)       ((t) == XNAP_VT_INT32 || (t) == XNAP_VT_INT64)
 
 /* generic stream flags */
 #define XNAP_FL_FIN    0x01

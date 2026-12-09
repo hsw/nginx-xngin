@@ -36,6 +36,13 @@
   engine then waited for a replacement that never came, until
   `xngin_timeout` handed the response to the fail policy), and
   `action`, `location` and `res-body` of a non-string type (IPV4, KVL,
-  UINT) were read as their raw bytes or as an empty body. Such fields
-  are now ignored, as a wrong-typed `res-hdr-set` already was;
-  `body-stream` counts only as TRUE or a nonzero UINT.
+  UINT) were read as their raw bytes or as an empty body; a
+  non-integer `status` or `score` overwrote an earlier one with 0 (a
+  deny's status then fell back to 403, the request verdict's score was
+  lost from the log). Such entries are now skipped, as a wrong-typed
+  `res-hdr-set` already was, and an earlier entry of the same name
+  stands; `body-stream` counts only as TRUE or a nonzero UINT.
+- Response verdicts: a `redirect` whose `location` held CR, LF or NUL
+  sent it as the `Location` header, splitting the response. Such a
+  location is now skipped like a missing one (the redirect is
+  rejected and `xngin_fail` answers), as on the request stream.

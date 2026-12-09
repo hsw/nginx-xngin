@@ -687,8 +687,13 @@ python3 -m pytest test/cases -q
 - Verdict fields must gate on `v.type`: `ngx_xnap_rbuf_val` fills
   `v.s` for STR, BIN, KVL, IPV4 and IPV6, and `v.u` for UINT and for a
   STRLIST's item count. resp_verdict reads string fields only under
-  `XNAP_VT_STRING` and `body-stream` as TRUE or `XNAP_VT_UINT`
-  (a STRLIST `body-stream` once committed a replacement). Wrong-type
+  `XNAP_VT_STRING`, `status`/`score` under `XNAP_VT_INT` and
+  `body-stream` as TRUE, FALSE or `XNAP_VT_UINT` (a STRLIST
+  `body-stream` once committed a replacement). The gate goes in the
+  `else if` condition, not inside the branch: a wrong-typed entry must
+  skip, not clear an earlier one of the same name (duplicates are
+  legal; stub `raw_kv_hex` lands after every field, so it builds the
+  "valid, then wrong-typed" pair). Wrong-type
   tests need well-formed values: the KVL pre-walk fails a verdict whose
   KVL value does not decode as one (err=proto), whatever its name.
 

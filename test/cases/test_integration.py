@@ -15,6 +15,7 @@ import pytest
 
 import h2fp as h2
 import stacklib
+import xnap
 from resp_tap_util import wait_stats
 
 requires_h2 = pytest.mark.skipif(
@@ -3146,13 +3147,29 @@ def test_resp_own_deny_not_inspected(stack):
     assert n1 == n0                        # deny page not re-inspected
 
 
-def test_streamed_res_replace(stack):
+# a later `body-stream` entry of another type than TRUE/FALSE/UINT
+# (appended after the valid UINT one) is skipped: the opt-in stands
+STREAM_DUP = {
+    "single": "",
+    "dup-str": xnap.enc_kv("body-stream", "0").hex(),
+    "dup-int32": xnap.enc_kv("body-stream", xnap.Raw(
+        xnap.VT_INT32, xnap.enc_svarint(0))).hex(),
+    "dup-strlist-empty": xnap.enc_kv("body-stream",
+                                     xnap.StrList([])).hex(),
+}
+
+
+@pytest.mark.parametrize("dup", list(STREAM_DUP))
+def test_streamed_res_replace(stack, dup):
     """body-stream verdict + BODY frames replace the response body."""
+    verdict = {"action": "allow", "body_stream": True}
+    if STREAM_DUP[dup]:
+        verdict["raw_kv_hex"] = STREAM_DUP[dup]
     rules = {"default": {"action": "allow"},
              "res_default": {"action": "allow", "body_stream": True},
              "rules": [], "res_rules": [
                  {"match": {"body_contains": '"path": "/"'},
-                  "verdict": {"action": "allow", "body_stream": True},
+                  "verdict": verdict,
                   "behavior": {"stream_body": "STREAMED-REPLACEMENT"}}]}
     s = stack(agents_rules=[rules], loc_extra=RESPOND).start()
     st, _, body = s.request("/")

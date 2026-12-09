@@ -4580,10 +4580,12 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
             continue;
         }
 
-        /* a field of another type than its own is ignored, like a
-           STR hdr-set: an IPV4 "deny" or a STRLIST's item count must
-           not decide the response (wrong-typed action: rejected as a
-           missing one) */
+        /* an entry of another type than its field's is skipped, like a
+           STR hdr-set: it neither sets nor clears the field, so an
+           earlier entry of the same name stands.  An IPV4 "deny", a
+           STRLIST's item count or a UINT status (v.i 0) must not decide
+           the response (wrong-typed action: rejected as a missing
+           one) */
         if (name.len == 6 && ngx_memcmp(name.data, "action", 6) == 0
             && XNAP_VT_STRING(v.type))
         {
@@ -4594,7 +4596,9 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
                 nomem = 1;
             }
         }
-        else if (name.len == 6 && ngx_memcmp(name.data, "status", 6) == 0) {
+        else if (name.len == 6 && ngx_memcmp(name.data, "status", 6) == 0
+                 && XNAP_VT_INT(v.type))
+        {
             status = (ngx_int_t) v.i;
         }
         else if (name.len == 4 && ngx_memcmp(name.data, "body", 4) == 0
@@ -4644,8 +4648,12 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
         }
         else if (name.len == 8
                  && ngx_memcmp(name.data, "location", 8) == 0
-                 && XNAP_VT_STRING(v.type))
+                 && XNAP_VT_STRING(v.type)
+                 && ngx_http_xngin_hdr_sane(NULL, &v.s) == NGX_OK)
         {
+            /* becomes the Location header: a value with CR/LF/NUL is
+               skipped like a wrong-typed one, as on the request
+               stream (no location: the redirect is rejected) */
             has_location = (v.s.len != 0);
             if (ngx_http_xngin_pool_copy(r->pool, &location,
                                          v.s.data, v.s.len) != NGX_OK)
@@ -4664,14 +4672,17 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
                 ctx->reason = reason;
             }
         }
-        else if (name.len == 5 && ngx_memcmp(name.data, "score", 5) == 0) {
+        else if (name.len == 5 && ngx_memcmp(name.data, "score", 5) == 0
+                 && XNAP_VT_INT(v.type))
+        {
             ctx->score = v.i;
         }
         else if (name.len == 11
-                 && ngx_memcmp(name.data, "body-stream", 11) == 0)
+                 && ngx_memcmp(name.data, "body-stream", 11) == 0
+                 && (v.type == XNAP_VT_TRUE || v.type == XNAP_VT_FALSE
+                     || XNAP_VT_UINT(v.type)))
         {
-            /* TRUE or a nonzero UINT opts in; FALSE, 0 and any other
-               type opt out */
+            /* TRUE or a nonzero UINT opts in, FALSE or 0 opts out */
             bstream = (v.type == XNAP_VT_TRUE
                        || (XNAP_VT_UINT(v.type) && v.u != 0));
         }
