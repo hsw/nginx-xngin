@@ -1452,9 +1452,10 @@ ngx_http_xngin_resp_sliced(ngx_http_request_t *r)
 
 
 /* a multipart/byteranges Content-Type: a prefix match on the whole
-   value, not the media type.  It errs toward holding (it lets a 206 of
-   an unlisted type be held under xngin_res_range fail), so an exact
-   compare could only release more */
+   value, not the media type.  It errs toward caution: under
+   xngin_res_range fail a 206 of an unlisted type stays subject to the
+   range fail policy, and a tap of a multi-range body is dropped rather
+   than misframed.  An exact media-type compare could only exempt more */
 static ngx_uint_t
 ngx_http_xngin_ct_byteranges(ngx_str_t *ct)
 {
@@ -1474,6 +1475,13 @@ ngx_http_xngin_media_type(ngx_str_t *ct, ngx_str_t *mt)
     u_char  *q;
 
     mt->data = ct->data;
+
+    /* no Content-Type: data may be NULL, and NULL + 0 is undefined */
+    if (ct->len == 0) {
+        mt->len = 0;
+        return;
+    }
+
     q = ngx_strlchr(ct->data, ct->data + ct->len, ';');
     mt->len = q ? (size_t) (q - ct->data) : ct->len;
 

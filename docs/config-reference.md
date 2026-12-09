@@ -107,8 +107,11 @@ structural uninspectability:
   length over the cap under `xngin_res_oversize fail` runs the fail
   policy (`fail close` answers 503 instead of the page, `fail open`
   sends it)
-- `text/event-stream` (SSE) and `application/grpc*` bodies, whatever
-  their parameters (matched on the media type, as `xngin_response_types`)
+- `text/event-stream` (SSE), `application/grpc` and its
+  `application/grpc+…`/`application/grpc-…` variants (`+proto`, `-web`)
+  bodies, whatever their parameters (matched on the media type, as
+  `xngin_response_types`); another type such as `application/grpcx` is
+  held
 - responses assembled by the `slice` module: subrequest bodies re-enter
   the chain below the response filter, so only slice 1 could ever be
   held. A one-time warning is logged per worker when a sliced response
