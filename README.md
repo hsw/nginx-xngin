@@ -201,11 +201,15 @@ func main() {
 [SPEC.md](SPEC.md)); `r.Header` is the filtered header multi-map and
 `r.Body` accumulates streamed BODY frames. `EarlyHandler` agents can
 verdict before the body finishes arriving, and `Server.PushControl`
-sends ban/cache-drop ops on the push channel. A panic in a handler
-fails only its stream (deny 500); the conn and the agent stay up.
+sends ban/cache-drop ops on the push channel. A panic in `Handle` or
+`EarlyVerdict` fails only its stream (deny 500, logged through
+`Server.Logger`); the conn and the agent stay up. Goroutines a
+handler starts itself are not covered.
 
 The Rust SDK (`agents/rust/`) exposes the same surface, plus
-streaming body sinks for response taps and a separate tap budget;
+streaming body sinks for response taps and a separate tap budget (a
+panicking Rust handler ends its stream with no verdict, so the
+engine's `xngin_fail` decides);
 the Python stub (`test/harness/stub_agent.py`) is a readable minimal
 implementation — XNAP is small enough to implement from the spec in
 an afternoon.

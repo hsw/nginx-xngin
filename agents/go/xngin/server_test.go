@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -798,7 +800,12 @@ func deepNotify(sid uint64, flags uint32, id string, levels int) *Frame {
 	return &Frame{Type: FrameNotify, Flags: flags, SID: sid, Payload: p}
 }
 
-type idRecorder struct{ ids chan string }
+// idRecorder records each callback with the request's id; EarlyVerdict
+// panics for the id panicID, when set.
+type idRecorder struct {
+	ids     chan string
+	panicID string
+}
 
 func (h idRecorder) Handle(_ context.Context, r *Request) (*Verdict, error) {
 	h.ids <- "handle:" + r.Fields["id"].(string)
@@ -807,7 +814,11 @@ func (h idRecorder) Handle(_ context.Context, r *Request) (*Verdict, error) {
 
 func (h idRecorder) EarlyVerdict(_ context.Context, r *Request) (*Verdict,
 	error) {
-	h.ids <- "early:" + r.Fields["id"].(string)
+	id := r.Fields["id"].(string)
+	h.ids <- "early:" + id
+	if h.panicID != "" && id == h.panicID {
+		panic("early boom")
+	}
 	return nil, nil
 }
 
@@ -878,17 +889,28 @@ func TestPushControlTooDeep(t *testing.T) {
 	}
 }
 
-// verdictOf decodes a VERDICT frame's action and status.
-func verdictOf(t *testing.T, f Frame) (string, any) {
+// verdictOf decodes a VERDICT frame's action, status and reason.
+func verdictOf(t *testing.T, f Frame) (action string, status any,
+	reason any) {
 	t.Helper()
 	pairs, err := ParseKV(f.Payload)
 	if err != nil {
 		t.Fatal(err)
 	}
-	action, _ := PairsGet(pairs, "action")
-	status, _ := PairsGet(pairs, "status")
-	s, _ := action.(string)
-	return s, status
+	a, _ := PairsGet(pairs, "action")
+	status, _ = PairsGet(pairs, "status")
+	reason, _ = PairsGet(pairs, "reason")
+	action, _ = a.(string)
+	return action, status, reason
+}
+
+// isAgentError reports whether f is the agent's answer to a failed
+// callback: Deny(500, "agent error").
+func isAgentError(t *testing.T, f Frame) bool {
+	t.Helper()
+	action, status, reason := verdictOf(t, f)
+	return action == "deny" && fmt.Sprint(status) == "500" &&
+		reason == "agent error"
 }
 
 // verdicts collects the VERDICT frames read from ch until want of them
@@ -913,8 +935,10 @@ func panicNotify(sid uint64, flags uint32, id string) *Frame {
 
 // A Handle that panics fails only its own stream: the agent answers it
 // deny 500 (never ABORT, which the engine would retry and then send to
-// its fail policy), logs the panic with a stack, and the next stream on
-// the same conn still gets its verdict.
+// its fail policy), logs the panic, and the next stream on the same
+// conn still gets its verdict. (A panic the SDK did not recover would
+// kill the test binary.) Only the first panic's stack is logged; a
+// second panic soon after gets the one-line message alone.
 func TestHandlerPanicFailsOnlyItsStream(t *testing.T) {
 	logs := &lockedBuf{}
 	srv := &Server{
@@ -927,66 +951,61 @@ func TestHandlerPanicFailsOnlyItsStream(t *testing.T) {
 				return Allow(), nil
 			}),
 	}
-	a, ch, served := tapConn(t, srv)
+	a, ch, _ := tapConn(t, srv)
 
 	send(t, a, panicNotify(1, 0, "boom"))
 	send(t, a, panicNotify(3, 0, "ok"))
 
 	got := verdicts(t, ch, 2)
-	if action, status := verdictOf(t, got[1]); action != "deny" ||
-		fmt.Sprint(status) != "500" {
-		t.Fatalf("panicking stream: action=%v status=%v", action, status)
+	if !isAgentError(t, got[1]) {
+		a, st, r := verdictOf(t, got[1])
+		t.Fatalf("panicking stream: action=%v status=%v reason=%v",
+			a, st, r)
 	}
-	if action, _ := verdictOf(t, got[3]); action != "allow" {
+	if action, _, _ := verdictOf(t, got[3]); action != "allow" {
 		t.Fatalf("second stream: action=%v", action)
 	}
 
-	// the conn is still up for a later stream
-	send(t, a, panicNotify(5, 0, "ok"))
-	if f := awaitFrame(t, ch, FrameVerdict); f.SID != 5 {
-		t.Fatalf("verdict for sid %d, want 5", f.SID)
+	// the conn is still up for later streams
+	send(t, a, panicNotify(5, 0, "boom"))
+	send(t, a, panicNotify(7, 0, "ok"))
+	got = verdicts(t, ch, 2)
+	if !isAgentError(t, got[5]) {
+		t.Fatal("second panicking stream: not deny 500 agent error")
 	}
-	select {
-	case <-served:
-		t.Fatal("serveConn returned after a handler panic")
-	default:
+	if action, _, _ := verdictOf(t, got[7]); action != "allow" {
+		t.Fatalf("stream 7: action=%v", action)
+	}
+
+	// the log line follows the verdict: wait for it
+	deadline := time.Now().Add(2 * time.Second)
+	for !strings.Contains(logs.String(), "stream 5: panic") &&
+		time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
 	}
 	out := logs.String()
 	if !strings.Contains(out, "stream 1: panic: handler boom") ||
-		!strings.Contains(out, "goroutine ") {
-		t.Fatalf("panic not logged with a stack:\n%s", out)
+		!strings.Contains(out, "stream 5: panic: handler boom") {
+		t.Fatalf("panics not logged:\n%s", out)
+	}
+	if n := strings.Count(out, "[running]:"); n != 1 {
+		t.Fatalf("%d stacks logged, want 1:\n%s", n, out)
 	}
 }
 
-type panicEarly struct{ calls chan string }
-
-func (h panicEarly) Handle(_ context.Context, r *Request) (*Verdict, error) {
-	h.calls <- "handle:" + r.Get("id")
-	return Allow(), nil
-}
-
-func (h panicEarly) EarlyVerdict(_ context.Context, r *Request) (*Verdict,
-	error) {
-	h.calls <- "early:" + r.Get("id")
-	if r.Get("id") == "boom" {
-		panic("early boom")
-	}
-	return nil, nil
-}
-
-// An EarlyVerdict that panics answers its stream deny 500 at once and
-// closes it: the BODY frames that follow are dropped, Handle never runs
-// for it and no second verdict follows; a later stream on the conn is
-// still answered.
+// An EarlyVerdict that panics answers its stream deny 500 at once:
+// Handle never runs for it, its later BODY frames bring no second
+// verdict, and a later stream on the conn is still answered. That the
+// stream leaves the stream map is TestStreamTaskCallbackFailure's.
 func TestEarlyVerdictPanicFailsOnlyItsStream(t *testing.T) {
-	h := panicEarly{calls: make(chan string, 8)}
+	h := idRecorder{ids: make(chan string, 8), panicID: "boom"}
 	a, ch, served := tapConn(t, &Server{Handler: h})
 
 	send(t, a, panicNotify(1, FlagNotifyHasBody, "boom"))
 	f := awaitFrame(t, ch, FrameVerdict)
-	if action, status := verdictOf(t, f); f.SID != 1 ||
-		action != "deny" || fmt.Sprint(status) != "500" {
-		t.Fatalf("sid %d: action=%v status=%v", f.SID, action, status)
+	if f.SID != 1 || !isAgentError(t, f) {
+		a, st, r := verdictOf(t, f)
+		t.Fatalf("sid %d: action=%v status=%v reason=%v", f.SID, a, st, r)
 	}
 	send(t, a, &Frame{Type: FrameBody, SID: 1, Payload: []byte("a")})
 	send(t, a, &Frame{Type: FrameBody, Flags: FlagBodyLast, SID: 1,
@@ -996,7 +1015,7 @@ func TestEarlyVerdictPanicFailsOnlyItsStream(t *testing.T) {
 	send(t, a, &Frame{Type: FrameBody, Flags: FlagBodyLast, SID: 3,
 		Payload: []byte("x")})
 	f = awaitFrame(t, ch, FrameVerdict)
-	if action, _ := verdictOf(t, f); f.SID != 3 || action != "allow" {
+	if action, _, _ := verdictOf(t, f); f.SID != 3 || action != "allow" {
 		t.Fatalf("sid %d: action=%v, want sid 3 allow", f.SID, action)
 	}
 
@@ -1006,18 +1025,107 @@ func TestEarlyVerdictPanicFailsOnlyItsStream(t *testing.T) {
 		t.Fatalf("frame type %x sid %d after the last verdict",
 			fs[0].Type, fs[0].SID)
 	}
-	select {
-	case <-served:
-		t.Fatal("serveConn returned after an early handler panic")
-	default:
-	}
-	close(h.calls)
+	// serveConn waits for every stream goroutine before it returns, so
+	// none can still record a call once served is closed
+	a.Close()
+	<-served
+	close(h.ids)
 	var calls []string
-	for c := range h.calls {
+	for c := range h.ids {
 		calls = append(calls, c)
 	}
 	want := "early:boom early:ok handle:ok"
 	if got := strings.Join(calls, " "); got != want {
 		t.Fatalf("callbacks: %q, want %q", got, want)
+	}
+}
+
+// failingCallbacks makes EarlyVerdict or Handle panic or call
+// runtime.Goexit, per its fields.
+type failingCallbacks struct {
+	early, handle func()
+}
+
+func (h failingCallbacks) Handle(_ context.Context, _ *Request) (*Verdict,
+	error) {
+	if h.handle != nil {
+		h.handle()
+	}
+	return Allow(), nil
+}
+
+func (h failingCallbacks) EarlyVerdict(_ context.Context, _ *Request) (
+	*Verdict, error) {
+	if h.early != nil {
+		h.early()
+	}
+	return nil, nil
+}
+
+// streamTask answers a callback that panics or calls runtime.Goexit
+// with exactly one Deny(500, "agent error") and removes the stream
+// from the conn's map; a stream that ends normally gets its own
+// verdict alone.
+func TestStreamTaskCallbackFailure(t *testing.T) {
+	boom := func() { panic("boom") }
+	for _, tc := range []struct {
+		name    string
+		hasBody bool
+		h       failingCallbacks
+		action  string
+	}{
+		{"early panic", true, failingCallbacks{early: boom}, "deny"},
+		{"early goexit", true, failingCallbacks{early: runtime.Goexit},
+			"deny"},
+		{"handle panic", false, failingCallbacks{handle: boom}, "deny"},
+		{"handle goexit", false, failingCallbacks{handle: runtime.Goexit},
+			"deny"},
+		{"no failure", false, failingCallbacks{}, "allow"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, b := net.Pipe()
+			ch := make(chan Frame, 8)
+			go drainConn(a, ch)
+			wq := newWriteQueue(b)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			st := &streamState{req: &Request{Msg: "http-request"},
+				ctx: ctx, cancel: cancel, done: make(chan struct{})}
+			streams := map[uint64]*streamState{1: st}
+			var (
+				mu sync.Mutex
+				wg sync.WaitGroup
+			)
+			srv := &Server{Handler: tc.h}
+			wg.Add(1)
+			// own goroutine: a Goexit ends the goroutine it runs in
+			go srv.streamTask(st, 1, tc.hasBody, tc.h, wq, &wg, &mu,
+				streams)
+			wg.Wait()
+
+			mu.Lock()
+			n := len(streams)
+			mu.Unlock()
+			if n != 0 {
+				t.Fatalf("%d streams left in the map", n)
+			}
+			wq.close()
+			b.Close()
+			var got []Frame
+			for f := range ch {
+				got = append(got, f)
+			}
+			if len(got) != 1 || got[0].Type != FrameVerdict ||
+				got[0].SID != 1 {
+				t.Fatalf("frames: %+v, want one VERDICT for sid 1", got)
+			}
+			action, _, _ := verdictOf(t, got[0])
+			if action != tc.action {
+				t.Fatalf("action %q, want %q", action, tc.action)
+			}
+			if tc.action == "deny" && !isAgentError(t, got[0]) {
+				t.Fatal("not Deny(500, \"agent error\")")
+			}
+		})
 	}
 }

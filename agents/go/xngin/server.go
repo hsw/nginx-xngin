@@ -4,11 +4,13 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -171,8 +173,9 @@ func anyMap(m map[string]string) map[string]Value {
 
 // Handler decides one request. It must be safe for concurrent use;
 // each stream is handled in its own goroutine. A panic in Handle or
-// EarlyVerdict fails only its stream: it is logged with its stack and
-// answered Deny(500, "agent error"), and the conn and the process stay
+// EarlyVerdict (or a runtime.Goexit there) fails only its stream: it is
+// answered Deny(500, "agent error") whatever the engine's fail policy,
+// then logged through Server.Logger, and the conn and the process stay
 // up. Goroutines a handler starts itself are not covered.
 type Handler interface {
 	Handle(ctx context.Context, req *Request) (*Verdict, error)
@@ -214,10 +217,52 @@ type Server struct {
 	// TLSConfig enables TLS (optionally mutual) on the listener — the
 	// engine connects as the TLS client. Build it with TLSConfig().
 	TLSConfig *tls.Config
-	Logger    *log.Logger // nil -> silent, panic logs included
+	// Logger gets errors and recovered panics: one line per panic,
+	// with its stack at most once a minute. nil -> silent, panic logs
+	// included.
+	Logger *log.Logger
 
 	connsMu sync.Mutex
 	conns   map[*writeQueue]struct{}
+
+	panicStackAt atomic.Int64 // unix ns of the last panic stack logged
+}
+
+// panicStackEvery spaces out the stacks of recovered panics: a request
+// that trips a handler bug can be repeated at will, and each stack is a
+// multi-KB log line. The one-line message is logged for every panic.
+const panicStackEvery = time.Minute
+
+// panicStack returns the calling goroutine's stack when one is due for
+// the log, else nil. Call it from the recovering deferred function:
+// the panicking frames are still on the stack there.
+func (s *Server) panicStack() []byte {
+	if s.Logger == nil {
+		return nil
+	}
+	now := time.Now().UnixNano()
+	last := s.panicStackAt.Load()
+	if last != 0 && now-last < int64(panicStackEvery) {
+		return nil
+	}
+	if !s.panicStackAt.CompareAndSwap(last, now) {
+		return nil
+	}
+	return debug.Stack()
+}
+
+// logPanic logs a recovered panic. A Logger that panics in turn is
+// ignored: a recovered panic must not become a crash.
+func (s *Server) logPanic(what, why string, stack []byte) {
+	if s.Logger == nil {
+		return
+	}
+	defer func() { _ = recover() }()
+	if stack == nil {
+		s.Logger.Printf("xngin: %s: %s", what, why)
+		return
+	}
+	s.Logger.Printf("xngin: %s: %s\n%s", what, why, stack)
 }
 
 // acceptPause is how long Serve waits after a temporary accept error.
@@ -422,9 +467,9 @@ func (q *writeQueue) close() {
 func (s *Server) serveConn(c net.Conn) {
 	defer c.Close()
 	defer func() {
-		if r := recover(); r != nil && s.Logger != nil {
-			s.Logger.Printf("xngin: connection %v: panic: %v",
-				c.RemoteAddr(), r)
+		if r := recover(); r != nil {
+			s.logPanic(fmt.Sprintf("connection %v", c.RemoteAddr()),
+				fmt.Sprintf("panic: %v", r), s.panicStack())
 		}
 	}()
 
@@ -590,34 +635,40 @@ func (s *Server) streamTask(st *streamState, sid uint64, hasBody bool,
 	// an uncancelled child stays registered until the conn ends
 	defer st.cancel()
 
-	// A panic in a callback fails only this stream: the agent answers
-	// it like a handler error, and the conn and the process stay up.
-	// Never ABORT here — the engine would retry and then apply its fail
-	// policy, so under fail open a request that panics the agent would
-	// pass. sent keeps a panic after the verdict from answering twice.
-	sent := false
+	// finished is set once runStream returned, its verdict (if any)
+	// sent. Anything else is a callback that panicked or called
+	// runtime.Goexit: that fails only this stream, answered like a
+	// handler error, and the conn and the process stay up. Never ABORT
+	// here — the engine would retry and then apply its fail policy, so
+	// under fail open a request that panics the agent would pass.
+	finished := false
 	defer func() {
-		r := recover()
-		if r == nil {
+		if finished {
 			return
 		}
-		if s.Logger != nil {
-			s.Logger.Printf("xngin: stream %d: panic: %v\n%s",
-				sid, r, debug.Stack())
-		}
-		if sent {
-			return
+		why := "runtime.Goexit in a callback"
+		if r := recover(); r != nil {
+			why = fmt.Sprintf("panic: %v", r)
 		}
 		mu.Lock()
-		st.decided = true
 		if streams[sid] == st {
 			delete(streams, sid)
 		}
 		mu.Unlock()
-		sent = true
+		// answer first: a slow or failing Logger must not hold it back
 		s.sendVerdict(wq, sid, Deny(500, "agent error"))
+		s.logPanic(fmt.Sprintf("stream %d", sid), why, s.panicStack())
 	}()
 
+	s.runStream(st, sid, hasBody, early, wq, mu, streams)
+	finished = true
+}
+
+// runStream is streamTask's work. Nothing may run after a verdict is
+// sent: streamTask answers a stream whose runStream did not return.
+func (s *Server) runStream(st *streamState, sid uint64, hasBody bool,
+	early EarlyHandler, wq *writeQueue, mu *sync.Mutex,
+	streams map[uint64]*streamState) {
 	if hasBody {
 		if early != nil {
 			v, err := early.EarlyVerdict(st.ctx, st.req)
@@ -632,7 +683,6 @@ func (s *Server) streamTask(st *streamState, sid uint64, hasBody bool,
 				st.decided = true
 				delete(streams, sid)
 				mu.Unlock()
-				sent = true
 				s.sendVerdict(wq, sid, v)
 				return
 			}
@@ -650,12 +700,11 @@ func (s *Server) streamTask(st *streamState, sid uint64, hasBody bool,
 		st.req.BodyTruncated = st.req.BodyTruncated || st.trunc
 		mu.Unlock()
 	}
-	s.handleStream(st, sid, wq, mu, streams, &sent)
+	s.handleStream(st, sid, wq, mu, streams)
 }
 
 func (s *Server) handleStream(st *streamState, sid uint64,
-	wq *writeQueue, mu *sync.Mutex, streams map[uint64]*streamState,
-	sent *bool) {
+	wq *writeQueue, mu *sync.Mutex, streams map[uint64]*streamState) {
 	mu.Lock()
 	delete(streams, sid)
 	mu.Unlock()
@@ -670,7 +719,6 @@ func (s *Server) handleStream(st *streamState, sid uint64,
 	if v == nil {
 		v = Allow()
 	}
-	*sent = true
 	s.sendVerdict(wq, sid, v)
 }
 

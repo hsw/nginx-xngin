@@ -599,6 +599,14 @@ python3 -m pytest test/cases -q
   without setting `upstream_error`). On
   a client abort the event pipe of a cacheable or `*_store` fetch keeps
   reading, and upstream finalize skips `send_special(LAST)`.
+- Go SDK panic containment: `streamTask` answers a stream whose
+  callback panicked or called `runtime.Goexit` with
+  `Deny(500, "agent error")` — never ABORT (the engine retries, then
+  applies `xngin_fail`: under fail open the request would pass).
+  `runStream` must send nothing after its verdict, or the recover
+  could answer twice. `decodePrefix`'s recover covers only its own
+  goroutine: keep zstd at `WithDecoderConcurrency(1)` or a decoder
+  panic escapes it. The Rust SDK sends no verdict on a handler panic.
 
 ## dist pipeline (packaging/)
 Local cell repro: `docker run --rm -v $PWD:/src:ro -v /tmp/out:/out

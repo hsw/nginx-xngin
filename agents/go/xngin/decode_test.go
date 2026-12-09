@@ -745,7 +745,9 @@ func TestRequestDecodedPrefix(t *testing.T) {
 }
 
 // decodeThatPanics stands in for decodePrefix around a decoder that
-// panics after it already set a partial result.
+// panics after it already set a partial result. These tests cover the
+// helper only: no decoder panics on demand, and decodePrefix has no
+// seam to make one, so its deferred recoverDecode call is unexercised.
 func decodeThatPanics(v any) (body []byte, truncated bool, err error) {
 	defer recoverDecode(&body, &truncated, &err)
 	body, truncated = []byte("partial"), true

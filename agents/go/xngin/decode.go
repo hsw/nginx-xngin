@@ -162,6 +162,11 @@ func asciiLower(s string) string {
 // zlib wrapper first and falls back to raw deflate; a zlib header with
 // FDICT is not zlib (no preset dictionaries). A zstd frame needing a
 // window over 8 MB is undecodable (RFC 9659).
+//
+// A panic inside a decoder is recovered and returned as an undecodable
+// *DecodeError (Why "decoder panic: ..."); this covers only the calling
+// goroutine. DecodePrefix, Request.DecodedBody and Request.DecodedPrefix
+// do the same.
 func DecodeBody(enc string, wire []byte, cap int64) ([]byte, error) {
 	out, truncated, err := decodePrefix(enc, wire, cap)
 	return wholeBody(out, truncated, err, cap)
@@ -195,7 +200,8 @@ func DecodePrefix(enc string, wire []byte, cap int64) (body []byte,
 // recoverDecode, deferred in decodePrefix, turns a decoder panic into
 // an undecodable body: a crafted wire body that trips a decoder bug
 // must fail its own decode, not the agent process. It only sees panics
-// raised in the decoding goroutine.
+// raised in the decoding goroutine. The panic's stack is not kept: Why
+// carries the panic value alone.
 func recoverDecode(body *[]byte, truncated *bool, err *error) {
 	if v := recover(); v != nil {
 		*body, *truncated = nil, false
