@@ -572,7 +572,8 @@ python3 -m pytest test/cases -q
   `xngin_response_types` and the hold's SSE/gRPC skip on the media type
   (`ngx_http_xngin_media_type` / `ngx_http_xngin_test_type`, resp.c),
   lowercased into a stack copy: `ngx_http_merge_types` builds the list
-  hash with 64-byte buckets, so no entry is longer than 54 bytes.
+  hash with 64-byte buckets, so no entry is longer than 46 bytes on
+  64-bit (54 on 32-bit).
 - "Was a variable referenced in config?" → `cmcf->variables` (indexed
   vars — every `ngx_http_get_variable_index` caller lands there, incl.
   `ngx_http_compile_complex_value` inside `xngin_var`), NOT

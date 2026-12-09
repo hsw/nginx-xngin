@@ -1465,26 +1465,25 @@ ngx_http_xngin_res_range(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 
 
 /* xngin_response_types: ngx_http_types_slot, plus a warning for an
-   entry that can never match — responses are matched on the media
-   type, without parameters or whitespace (resp.c test_type) */
+   entry that can never match: one that is not its own media type (has
+   a parameter or trailing whitespace), as responses are matched on the
+   media type (resp.c test_type) */
 static char *
 ngx_http_xngin_res_types(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 {
     ngx_str_t   *value = cf->args->elts;
-    ngx_uint_t   i, j;
+    ngx_str_t    mt;
+    ngx_uint_t   i;
 
     for (i = 1; i < cf->args->nelts; i++) {
-        for (j = 0; j < value[i].len; j++) {
-            if (value[i].data[j] == ';' || value[i].data[j] == ' '
-                || value[i].data[j] == '\t')
-            {
-                ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
-                                   "xngin_response_types \"%V\" never "
-                                   "matches: responses are matched on the "
-                                   "media type without parameters; list "
-                                   "the bare type", &value[i]);
-                break;
-            }
+        ngx_http_xngin_media_type(&value[i], &mt);
+
+        if (mt.len != value[i].len) {
+            ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
+                               "xngin: \"xngin_response_types\" entry "
+                               "\"%V\" has a parameter or trailing "
+                               "whitespace and never matches, list the "
+                               "bare media type", &value[i]);
         }
     }
 

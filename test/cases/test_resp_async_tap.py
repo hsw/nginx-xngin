@@ -851,7 +851,9 @@ def _mode_extra(mode, rest):
 
 def _inspected(s, want):
     """the response streams once `want` (URIs) all ended: exactly one
-    complete stream per URI"""
+    complete stream per URI.  Callers request uninspected URIs first and
+    rely on one agent conn to have seen any stream of theirs by then"""
+    assert s.keepalive == 1, "one agent conn needed, see the docstring"
     st = wait_stats(s.agents[0], lambda x: len(
         [r for r in x["res_streams"] if r["last"]]) >= len(want))
     rs = st["res_streams"]
@@ -906,33 +908,39 @@ def test_types_match_local_response(stack, mode):
 
 @pytest.mark.parametrize("mode", ["async", "on"])
 def test_types_param_entry_warns_never_matches(stack, mode):
-    """a list entry with a parameter or whitespace loads with a warning
-    (startup error log and `nginx -t`) and never matches, not even the
-    identical upstream value"""
+    """a list entry with a parameter or trailing whitespace loads with
+    a warning (startup error log and `nginx -t`) and never matches, not
+    even the identical upstream value.  An entry with an inner space is
+    its own media type: no warning, it matches that value"""
     routes = {"/t/semi": {"headers": {"Content-Type": "text/html;foo=bar"},
                           "body": HTML},
               "/t/sp": {"headers": {"Content-Type": "text/plain; a=b"},
                         "body": HTML},
               "/t/json": {"headers": {"Content-Type": "application/json"},
-                          "body": HTML}}
+                          "body": HTML},
+              "/t/isp": {"headers": {"Content-Type": "text/ x"},
+                         "body": HTML}}
     be = Backend(routes)
     try:
         s = stack(agents_rules=[ALLOW], loc_blocks=_loc(be.port, _mode_extra(
             mode, 'xngin_response_types "text/html;foo=bar" '
-                  '"text/plain; a=b" "image/png " application/json;'))
+                  '"text/plain; a=b" "image/png " application/json '
+                  '"text/ x";'))
                   ).start()
         rc, err = s.nginx_t()
         assert rc == 0, err
         for log in (s.error_log(), err):
             for e in ("text/html;foo=bar", "text/plain; a=b", "image/png "):
-                msg = f'xngin_response_types "{e}" never matches'
+                msg = (f'xngin: "xngin_response_types" entry "{e}" has a '
+                       'parameter or trailing whitespace and never matches')
                 assert [ln for ln in log.splitlines()
                         if msg in ln and "[warn]" in ln], (e, log)
-            assert "application/json\" never" not in log, log
-        for u in ("/t/semi", "/t/sp", "/t/json"):
+            assert "\"application/json\" has" not in log, log
+            assert "\"text/ x\" has" not in log, log
+        for u in ("/t/semi", "/t/sp", "/t/json", "/t/isp"):
             st, _, body, _ = raw_get(s.listen_port, u)
             assert st == 200 and body == HTML, (u, st)
-        _inspected(s, ["/t/json"])
+        _inspected(s, ["/t/json", "/t/isp"])
     finally:
         be.close()
 
