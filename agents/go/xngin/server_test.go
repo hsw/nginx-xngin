@@ -1146,6 +1146,7 @@ type panicConn struct {
 	closePanic bool
 	readPanic  bool
 	addrPanic  bool
+	addrCalls  atomic.Int64
 }
 
 func (c *panicConn) Write(b []byte) (int, error) {
@@ -1186,6 +1187,7 @@ func (c *panicConn) Close() error {
 }
 
 func (c *panicConn) RemoteAddr() net.Addr {
+	c.addrCalls.Add(1)
 	if c.addrPanic {
 		panic("addr boom")
 	}
@@ -1391,6 +1393,13 @@ func TestConnReadPanicContained(t *testing.T) {
 			want := "xngin: connection unknown: panic: read boom\n"
 			if got := logs.String(); logged && !strings.HasPrefix(got, want) {
 				t.Fatalf("log %q, want it to start %q", got, want)
+			}
+			wantCalls := int64(0)
+			if logged {
+				wantCalls = 1
+			}
+			if n := c.addrCalls.Load(); n != wantCalls {
+				t.Fatalf("RemoteAddr called %d times, want %d", n, wantCalls)
 			}
 		})
 	}
