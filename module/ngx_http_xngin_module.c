@@ -1464,35 +1464,71 @@ ngx_http_xngin_res_range(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 }
 
 
+/* a config entry for a log message: at most its first 64 bytes, cut
+   before a NUL, with "..." when shortened (a long entry would fill the
+   message buffer before the text after it) */
+static void
+ngx_http_xngin_conf_excerpt(ngx_str_t *s, ngx_str_t *ex, char **more)
+{
+    u_char  *nul;
+
+    *ex = *s;
+
+    if (ex->len > 64) {
+        ex->len = 64;
+    }
+
+    nul = ngx_strlchr(ex->data, ex->data + ex->len, '\0');
+    if (nul) {
+        ex->len = nul - ex->data;
+    }
+
+    *more = (ex->len < s->len) ? "..." : "";
+}
+
+
 /* xngin_response_types: ngx_http_types_slot on each entry's media type
    (resp.c test_type matches responses on it): parameters and trailing
-   whitespace are cut off with a warning, so `"application/json;
-   profile=x"` lists application/json.  An entry with no media type
-   (`";x=y"`, `""`) fails the config.  Entries equal after the cut are
+   SP/HTAB are cut off with a warning, so `"application/json;
+   profile=x"` lists application/json and `"*;x"` is `*`.  An entry
+   with no media type (`";x=y"`, `""`) or a NUL in it fails the config:
+   the slot's duplicate check compares NUL-terminated strings, so
+   `"a\0b"` would hide a later `a`.  Entries equal after the cut are
    duplicates, which the slot skips with a warning */
 static char *
 ngx_http_xngin_res_types(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 {
+    char        *more, *mtmore;
     ngx_str_t   *value = cf->args->elts;
-    ngx_str_t    mt;
+    ngx_str_t    mt, ex, mtex;
     ngx_uint_t   i;
 
     for (i = 1; i < cf->args->nelts; i++) {
         ngx_http_xngin_media_type(&value[i], &mt);
+        ngx_http_xngin_conf_excerpt(&value[i], &ex, &more);
 
         if (mt.len == 0) {
             ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
                                "xngin: \"xngin_response_types\" entry "
-                               "\"%V\" has no media type", &value[i]);
+                               "has no media type: \"%V%s\"", &ex, more);
+            return NGX_CONF_ERROR;
+        }
+
+        if (ngx_strlchr(mt.data, mt.data + mt.len, '\0') != NULL) {
+            ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                               "xngin: \"xngin_response_types\" entry "
+                               "has a NUL byte in its media type: "
+                               "\"%V%s\"", &ex, more);
             return NGX_CONF_ERROR;
         }
 
         if (mt.len != value[i].len) {
+            ngx_http_xngin_conf_excerpt(&mt, &mtex, &mtmore);
             ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
                                "xngin: \"xngin_response_types\" entry "
-                               "\"%V\" is read as \"%V\": parameters "
-                               "and trailing whitespace are ignored",
-                               &value[i], &mt);
+                               "is read as \"%V%s\", parameters and "
+                               "trailing whitespace ignored: \"%V%s\"",
+                               &mtex, mtmore, &ex, more);
 
             /* mt is a prefix of the entry: the slot lowercases it in
                place and NUL-terminates it at the new length */

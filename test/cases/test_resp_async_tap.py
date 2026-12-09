@@ -796,22 +796,26 @@ def test_hold_mode_types_filter(stack):
 
 
 def test_hold_mode_types_http_level(stack):
-    """xngin_response_types in http{} reaches hold-mode locations"""
+    """xngin_response_types in http{} reaches hold-mode locations; a
+    parameterized entry is inherited as its media type"""
     routes = {"/t/png": {"headers": {"Content-Type": "image/png"},
                          "body": BIG[:1000]},
               "/t/html": {"headers": {"Content-Type": "text/html"},
-                          "body": HTML}}
+                          "body": HTML},
+              "/t/htmlp": {"headers": {
+                  "Content-Type": "Text/HTML; charset=utf-8"},
+                  "body": HTML}}
     be = Backend(routes)
     try:
         s = stack(agents_rules=[ALLOW],
-                  main_extra="xngin_response_types text/html;",
+                  main_extra='xngin_response_types "text/html; a=b";',
                   loc_blocks=_loc(be.port, "xngin_enable on; "
                                   "xngin_response on;")).start()
         for u in routes:
             assert s.request(u)[0] == 200
         uris = sorted(r["uri"]
                       for r in s.agents[0].fresh_stats()["res_streams"])
-        assert uris == ["/t/html"]
+        assert uris == ["/t/html", "/t/htmlp"]
     finally:
         be.close()
 
@@ -961,16 +965,16 @@ def test_types_param_entry_normalized(stack, mode):
                            "application/json"),
                           ("TEXT/CSS ;q=1", "TEXT/CSS"),
                           ("*;x", "*")):
-                msg = (f'xngin: "xngin_response_types" entry "{e}" is '
-                       f'read as "{mt}": parameters and trailing '
-                       'whitespace are ignored')
+                msg = (f'xngin: "xngin_response_types" entry is read '
+                       f'as "{mt}", parameters and trailing whitespace '
+                       f'ignored: "{e}"')
                 assert [ln for ln in log.splitlines()
                         if msg in ln and "[warn]" in ln], (e, log)
             for d in ("application/json", "text/css"):
                 assert f'duplicate MIME type "{d}"' in log, (d, log)
             for e in ("application/json", "text/css", "text/ x",
                       "image/png"):
-                assert f'entry "{e}" is read' not in log, (e, log)
+                assert f'ignored: "{e}"' not in log, (e, log)
         # the uninspected one first: one agent conn, see _inspected
         uris = ["/t/xml"] + [u for u in routes if u != "/t/xml"]
         for u in uris + ["/l/q", "/l/b", "/l/s"]:
@@ -996,8 +1000,54 @@ def test_types_entry_without_media_type_fails(stack, entry):
         "async", f'xngin_response_types text/html "{entry}";')))
     rc, err = s.nginx_t()
     assert rc != 0, err
-    assert (f'xngin: "xngin_response_types" entry "{entry}" has no media '
-            'type') in err, err
+    assert ('xngin: "xngin_response_types" entry has no media type: '
+            f'"{entry}"') in err, err
+
+
+@pytest.mark.parametrize("types,ok,msg", [
+    ('"text/html\0x"', False,
+     'has a NUL byte in its media type: "text/html..."'),
+    ('"text/html\0x" "text/html; profile=x"', False,
+     'has a NUL byte in its media type: "text/html..."'),
+    ('"text/html; a=\0"', True,
+     'is read as "text/html", parameters and trailing whitespace '
+     'ignored: "text/html; a=..."'),
+], ids=["bare", "dup", "param"])
+def test_types_entry_nul(stack, types, ok, msg):
+    """a NUL byte in an entry's media type fails the config (nginx's
+    duplicate check stops at a NUL, so `text/html<NUL>x` would hide a
+    later `text/html`); one in a parameter is cut off with it.  The log
+    excerpt stops before the NUL"""
+    s = stack(agents_rules=[ALLOW], loc_blocks=_loc(1, _mode_extra(
+        "async", f"xngin_response_types {types};")))
+    with open(s.conf, "rb") as f:
+        assert b"\0" in f.read()
+    rc, err = s.nginx_t()
+    assert (rc == 0) == ok, err
+    assert f'xngin: "xngin_response_types" entry {msg}' in err, err
+    assert "\0" not in err, err
+
+
+def test_types_entry_log_bounded(stack):
+    """the log names the media type first and quotes at most 64 bytes
+    of the entry, so a long parameter cannot push the media type out of
+    the message"""
+    pv = "x" * 2500
+    s = stack(agents_rules=[ALLOW], loc_blocks=_loc(1, _mode_extra(
+        "async", f'xngin_response_types "text/html; p={pv}";')))
+    rc, err = s.nginx_t()
+    assert rc == 0, err
+    ex = ("text/html; p=" + pv)[:64]
+    assert ('xngin: "xngin_response_types" entry is read as "text/html", '
+            f'parameters and trailing whitespace ignored: "{ex}..."'
+            ) in err, err
+    s = stack(agents_rules=[ALLOW], loc_blocks=_loc(1, _mode_extra(
+        "async", f'xngin_response_types "; p={pv}";')))
+    rc, err = s.nginx_t()
+    assert rc != 0, err
+    ex = ("; p=" + pv)[:64]
+    assert ('xngin: "xngin_response_types" entry has no media type: '
+            f'"{ex}..."') in err, err
 
 
 @pytest.mark.parametrize("mode", ["async", "on"])
