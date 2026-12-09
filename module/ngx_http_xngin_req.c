@@ -706,17 +706,33 @@ ngx_http_xngin_body_replaced(ngx_http_request_body_t *rb)
    (rb->bufs NULL) is no empty body.  The NOTIFY then says HAS_BODY
    and an empty LAST ends the stream, so the agent sees the whole,
    empty, body rather than body-truncated.  Content-Length: 0 keeps
-   its headers-only NOTIFY.  client_body_in_file_only changes nothing
-   here: for an empty body nginx creates the temp file but writes
-   nothing, so the terminal last_buf stays in rb->bufs and no file buf
-   is linked */
+   its headers-only NOTIFY.  Under client_body_in_file_only nginx and
+   Angie create the temp file for an empty body but write nothing: the
+   terminal last_buf stays in rb->bufs and no file buf is linked.
+   freenginx writes that last_buf (zero bytes) and frees the chain:
+   rb->bufs NULL, and the proof is the empty temp file, which only a
+   buffered save that reached its last_buf leaves (an unbuffered read
+   never writes one, a spill leaves bytes in it) */
 static ngx_uint_t
 ngx_http_xngin_body_present(ngx_http_request_t *r)
 {
-    return ngx_http_xngin_body_chain_size(r) != 0
-           || (r->headers_in.chunked
-               && ngx_http_xngin_body_chain(r) != NULL
-               && !ngx_http_xngin_body_partial(r));
+    ngx_http_request_body_t *rb = r->request_body;
+
+    if (ngx_http_xngin_body_chain_size(r) != 0) {
+        return 1;
+    }
+
+    if (!r->headers_in.chunked || ngx_http_xngin_body_partial(r)) {
+        return 0;
+    }
+
+    if (ngx_http_xngin_body_chain(r) != NULL) {
+        return 1;
+    }
+
+    return rb != NULL && rb->bufs == NULL
+           && !r->request_body_no_buffering && !r->main->reading_body
+           && rb->temp_file != NULL && rb->temp_file->file.offset == 0;
 }
 
 

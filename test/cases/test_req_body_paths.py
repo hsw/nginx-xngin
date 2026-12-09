@@ -971,7 +971,7 @@ def test_chained_empty_chunked_body_not_truncated(stack, file_only):
     frame nor the NOTIFY flagged truncated.  Under
     client_body_in_file_only nginx creates the temp file but writes
     nothing to it: the saved last_buf still marks the empty body
-    complete."""
+    complete (freenginx frees that buf: the empty file marks it)."""
     extra = "xngin_body_inspect on;"
     if file_only:
         extra += (" client_body_in_file_only on;"
