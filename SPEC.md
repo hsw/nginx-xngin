@@ -227,11 +227,12 @@ sent: a NOTIFY it pushes over the cap even without the optional bulk
 fields is not sent; a blocking step then gets the `xngin_fail` policy,
 an async step is shed and the request goes on. Under nginx's default
 `large_client_header_buffers 4 8k` one header line is at most 8 KiB,
-so one Content-Encoding line cannot push a NOTIFY past the default 16
-KiB `max-frame-size`; the same buffers admit up to four such lines,
-and two already can. The `req-headers` copy in the `http-response`
-NOTIFY (§4.5) has no such exemption, so it can lack a
-`content-encoding` this NOTIFY carried. `ja4h-raw` follows the
+while `max-frame-size` (16 KiB by default) bounds the whole NOTIFY:
+one Content-Encoding line pushes it over when the other fields already
+take more than the rest, and the same buffers admit up to four such
+lines, two of which are over on their own. The `req-headers` copy in
+the `http-response` NOTIFY (§4.5) has no such exemption, so it can
+lack a `content-encoding` this NOTIFY carried. `ja4h-raw` follows the
 filters, also without the exemption (excluded names redact out;
 `cookie` excluded → the field is omitted); `ja4h` itself is a hash and
 is emitted whether or not `cookie` is excluded. `xngin_ja4h_inspect
