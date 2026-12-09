@@ -113,7 +113,8 @@ or a FoxIO nginx patch (JA4T).
   `$xngin_error`, `$xngin_agent` (failover-visible in the access log),
   `$xngin_reason`/`$xngin_score`, `$xngin_tap`, and an `xngin_status`
   handler with instance-wide group counters and agent gauges, as JSON
-  or Prometheus text.
+  or Prometheus text; on Angie also in its API tree, with a template
+  for its `prometheus`.
 - **Optional mTLS to agents.** `ssl on` in the agent group — engine
   verifies agent certs and can present its own; FIPS-capable stacks
   on every SDK (OpenSSL FIPS / boringcrypto / aws-lc-rs).
@@ -201,10 +202,19 @@ func main() {
 [SPEC.md](SPEC.md)); `r.Header` is the filtered header multi-map and
 `r.Body` accumulates streamed BODY frames. `EarlyHandler` agents can
 verdict before the body finishes arriving, and `Server.PushControl`
-sends ban/cache-drop ops on the push channel.
+sends ban/cache-drop ops on the push channel. A panic in `Handle` or
+`EarlyVerdict` fails only its stream: the agent answers it deny 500
+and logs it through `Server.Logger`; the conn and the agent stay up.
+What the deny does is the engine's usual: a blocking inspection
+denies the request, an async one (`xngin_mode async`) only logs the
+verdict, and a response tap (`xngin_response async`) only stops its
+copy. Goroutines a handler starts itself are not covered.
 
 The Rust SDK (`agents/rust/`) exposes the same surface, plus
-streaming body sinks for response taps and a separate tap budget;
+streaming body sinks for response taps and a separate tap budget (a
+panicking Rust handler ends its stream with no verdict: under
+blocking inspection the engine's `xngin_fail` decides, an async
+request proceeds anyway);
 the Python stub (`test/harness/stub_agent.py`) is a readable minimal
 implementation — XNAP is small enough to implement from the spec in
 an afternoon.
@@ -386,7 +396,7 @@ and patch-free TLS/TCP/h2/h3 fingerprint visibility.
 | path | what |
 |---|---|
 | `SPEC.md` | XNAP wire protocol (v1) |
-| `module/` | the nginx module (C) |
+| `module/` | the nginx module (C) and `prometheus_xngin.conf` (Angie Prometheus template) |
 | `ssl-fingerprint/` | standalone patch-free JA4/h2 fingerprint module pair — phuslu/nginx-ssl-fingerprint parity without source patches |
 | `agents/go/` | `xngin-go` SDK + **edge-guard** (IP ACL + rate limit) and **ja4-fp** (JA4 fingerprint → headers + vars) agents |
 | `agents/rust/` | `xngin-rs` SDK + **mini-waf** (regex rules + anomaly score), **crs-waf** (OWASP CRS via `zentinel-modsec`, per-vhost rulesets) and **leak-watch** (phrase/regex search in async response taps, JSONL events, never blocks) agents |

@@ -2,7 +2,8 @@
 
 ## Layout
 - `SPEC.md` — XNAP wire protocol spec (normative, read first)
-- `module/` — ngx_http_xngin_module (C, no external deps)
+- `module/` — ngx_http_xngin_module (C, no external deps), plus
+  `prometheus_xngin.conf` (Angie `prometheus_template`, not compiled)
 - `ssl-fingerprint/` — standalone patch-free JA4/h2 fingerprint .so
   pair (phuslu/nginx-ssl-fingerprint parity minus JA3); see gotchas
 - `agents/go/` — xngin-go SDK + `cmd/edge-guard` (ACL + rate-limit agent)
@@ -13,7 +14,8 @@
   `stacklib.py` test stack, codec unit tests, upstream responders
   `fcgi_backend.py` (FastCGI) and `scgi_backend.py` (SCGI/uwsgi, over
   `RawBackend`) with their unit tests, and `resp_tap_util.py` (tap test
-  helpers, read-volume probes `worker_rchar`/`debug_reads`)
+  helpers, read-volume probes `worker_rchar`/`debug_reads`, strict
+  Prometheus parser `prom_parse` with an Angie mode)
 - `test/conformance/` — shared `vectors.json` consumed by all three codecs;
   regenerate with `python3 test/conformance/gen_vectors.py`
 - `test/cases/` — pytest integration suite
@@ -105,6 +107,19 @@ python3 -m pytest test/cases -q
   it. Plain `cp` copies of a .so are separate images on BOTH platforms
   (glibc keys on dev+ino, not content), so the copy-based test
   exercises real behavior on each.
+- Angie API tree (`#if (NGX_API)`: Angie's flag, unrelated to
+  `XNGIN_NGX_API`): handlers walk `ngx_api_root(ngx_cycle)` and read
+  the main conf of the cycle that registered the entry (after a
+  `master_process off` reload: the new config).
+  `prometheus` renders the WHOLE `/status` tree on every scrape: one
+  `NGX_ERROR` anywhere fails all scrapes (`prometheus all;` too), so
+  absent data declines or is skipped. `ngx_api_object_handler` hands
+  one ctx to every child (a group's: the group, not its stats); leaf
+  handlers copy at once, so an iterator may reuse one struct.
+  Keys join into paths by `/`, unescaped: the groups iterator skips
+  names with `/` (`x/agents/<a>` would alias group `x`). Template
+  syntax traps (escaping, caseless regex, first match wins): the
+  header of `module/prometheus_xngin.conf`.
 - Socket read/write events carry `ngx_connection_t*` in `ev->data`; get the
   app ptr via `nc->data`. Timer events carry your own `ev->data`.
 - `ngx_http_read_client_request_body` returns NGX_OK on the fast path after
@@ -464,7 +479,8 @@ python3 -m pytest test/cases -q
   on the no-QUIC build (this broke CI on the h2fp PR). fp tests gate
   on `stacklib.HAVE_H2` / `HAVE_H3` / `HAVE_CURL_H3` (nginx -V +
   curl --version detection at harness import); tests that need
-  `*_cache` gate on `stacklib.HAVE_CACHE` (`--without-http-cache`).
+  `*_cache` gate on `stacklib.HAVE_CACHE` (`--without-http-cache`);
+  Angie API tests on `HAVE_API`/`HAVE_PROMETHEUS` (the latter needs PCRE).
 - JA4+ suite (ja4one / ja4h / ja4t / ja4l) ports FoxIO semantics —
   FoxIO's reference implementations are FoxIO-License-1.1 (source-
   available, not OSS), so the C here was reimplemented from the spec
@@ -616,6 +632,29 @@ python3 -m pytest test/cases -q
   without setting `upstream_error`). On
   a client abort the event pipe of a cacheable or `*_store` fetch keeps
   reading, and upstream finalize skips `send_special(LAST)`.
+- Go SDK panic containment: `streamTask` answers a stream whose
+  callback panicked or called `runtime.Goexit` with
+  `Deny(500, "agent error")` — never ABORT (the engine retries, then
+  applies `xngin_fail`: under fail open the request would pass).
+  `runStream` must send nothing after its verdict, or the recover
+  could answer twice. Never format a recovered panic value with `%v`
+  (`panicText`): a self-referential slice or a String method that
+  formats its own type overflows the stack, a fatal error no recover
+  stops. Recovery goes by a `finished` flag, not by `recover() != nil`:
+  under `GODEBUG=panicnil=1` a `panic(nil)` recovers as nil.
+  The `net.Conn` is the caller's (Serve takes any listener): every
+  `Write`/`Close`/`RemoteAddr` call on it is guarded (`writeQueue.write`,
+  `closeConn`, `remoteAddr`), and a failed write shuts the write queue
+  under its mutex before releasing the writer claim — a part-written
+  frame must never be followed by another. Cleanup after a caller call
+  goes in a defer, never after the call: a `runtime.Goexit` in `Write`
+  skips the rest of the frame (the claim release, the queue shut, and in
+  `streamTask`'s recover the stream's `st.cancel`/`wg.Done`). A `Close`
+  that does not return may leave the transport open: `closeConn` then
+  expires the deadline so serveConn's `Read` returns.
+  `guardDecode`'s recover covers only its own goroutine: keep zstd at
+  `WithDecoderConcurrency(1)` or a decoder panic escapes it. The Rust
+  SDK sends no verdict on a handler panic.
 
 ## dist pipeline (packaging/)
 Local cell repro: `docker run --rm -v $PWD:/src:ro -v /tmp/out:/out

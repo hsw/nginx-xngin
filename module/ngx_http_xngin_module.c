@@ -1932,6 +1932,13 @@ ngx_http_xngin_init(ngx_conf_t *cf)
         return NGX_ERROR;
     }
 
+#if (NGX_API)
+    /* /status/http/xngin in Angie's API tree */
+    if (ngx_http_xngin_api_init(cf) != NGX_OK) {
+        return NGX_ERROR;
+    }
+#endif
+
     return NGX_OK;
 }
 

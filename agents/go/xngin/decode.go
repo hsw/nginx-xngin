@@ -162,6 +162,11 @@ func asciiLower(s string) string {
 // zlib wrapper first and falls back to raw deflate; a zlib header with
 // FDICT is not zlib (no preset dictionaries). A zstd frame needing a
 // window over 8 MB is undecodable (RFC 9659).
+//
+// A panic inside a decoder is recovered and returned as an undecodable
+// *DecodeError (Why "decoder panic: ..."); this covers only the calling
+// goroutine. DecodePrefix, Request.DecodedBody and Request.DecodedPrefix
+// do the same.
 func DecodeBody(enc string, wire []byte, cap int64) ([]byte, error) {
 	out, truncated, err := decodePrefix(enc, wire, cap)
 	return wholeBody(out, truncated, err, cap)
@@ -194,7 +199,41 @@ func DecodePrefix(enc string, wire []byte, cap int64) (body []byte,
 
 // decodePrefix is DecodePrefix without the cap clamp: DecodeBody keeps
 // reporting a negative cap as OverCap.
-func decodePrefix(enc string, wire []byte, cap int64) (body []byte,
+func decodePrefix(enc string, wire []byte, cap int64) ([]byte, bool,
+	error) {
+	return guardDecode(func() ([]byte, bool, error) {
+		return decodeWire(enc, wire, cap)
+	})
+}
+
+// guardDecode runs decode and turns a decode that did not return — a
+// decoder panic — into an undecodable body: a crafted wire body that
+// trips a decoder bug must fail its own decode, not the agent process.
+// It goes by whether decode returned, not by recover's value alone:
+// under GODEBUG=panicnil=1 a panic(nil) recovers as nil. It only sees
+// panics raised in the decoding goroutine. The panic's stack is not
+// kept: Why carries the panic value alone (panicText).
+func guardDecode(decode func() ([]byte, bool, error)) (body []byte,
+	truncated bool, err error) {
+	finished := false
+	defer func() {
+		if finished {
+			return
+		}
+		v := recover()
+		why := "decoder panic"
+		if v != nil {
+			why += ": " + panicText(v)
+		}
+		body, truncated, err = nil, false, &DecodeError{Why: why}
+	}()
+	body, truncated, err = decode()
+	finished = true
+	return body, truncated, err
+}
+
+// decodeWire is decodePrefix's work, unguarded.
+func decodeWire(enc string, wire []byte, cap int64) (body []byte,
 	truncated bool, err error) {
 	enc = strings.TrimSpace(enc)
 	if strings.Contains(enc, ",") {
@@ -219,7 +258,9 @@ func decodePrefix(enc string, wire []byte, cap int64) (body []byte,
 		return readCapped(brotli.NewReader(src), cap)
 	case "zstd":
 		// RFC 9659: zstd content coding windows are at most 8 MB.
-		// One in-memory body: decode it in this goroutine.
+		// One in-memory body: decode it in this goroutine. Concurrency
+		// 1 starts no decoder goroutines, so a zstd panic reaches
+		// guardDecode instead of killing the process.
 		r, err := zstd.NewReader(src, zstd.WithDecoderMaxWindow(8<<20),
 			zstd.WithDecoderConcurrency(1))
 		if err != nil {

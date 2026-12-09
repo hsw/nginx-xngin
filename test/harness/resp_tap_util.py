@@ -1,7 +1,8 @@
 """Helpers for the async response tap tests: a scriptable HTTP/1.1
 backend (Content-Length, chunked or close-delimited bodies, optional
-mid-body stall/close), stub-stats polling, the /status group view, and
-how many file bytes the nginx worker read."""
+mid-body stall/close), stub-stats polling, the /status group view, how
+many file bytes the nginx worker read, and a strict parser of the
+Prometheus text format."""
 
 import functools
 import hashlib
@@ -368,3 +369,124 @@ def debug_reads(path, start):
                 seen.add(key)
                 total += int(size)
     return total
+
+
+# ---- Prometheus text format ------------------------------------------
+
+_LABEL = r'[a-zA-Z_][a-zA-Z0-9_]*="(?:[^"\\\n]|\\[\\"n])*"'
+_SAMPLE = re.compile(r'^([a-zA-Z_:][a-zA-Z0-9_:]*)'
+                     rf'(?:\{{({_LABEL}(?:,{_LABEL})*)\}})? (0|[1-9]\d*)$')
+_LABEL_RE = re.compile(r'([a-zA-Z_][a-zA-Z0-9_]*)="((?:[^"\\\n]|'
+                       r'\\[\\"n])*)"')
+
+
+def _unescape(v):
+    return re.sub(r'\\(.)', lambda m: {"\\": "\\", '"': '"',
+                                       "n": "\n"}[m[1]], v)
+
+
+_ANGIE_HEAD = re.compile(r'# Angie Prometheus template "[^"\n]*"')
+
+
+def prom_parse(text, angie=False):
+    """strict 0.0.4 parser: {family: {"type", "help", "samples":
+    {sorted label tuple: int}}}. Every family starts with HELP then
+    TYPE, its samples follow contiguously, counters end in _total.
+    angie: the output of Angie's `prometheus`, which starts with one
+    `# Angie Prometheus template "<name>"` line"""
+    assert text.endswith("\n"), text[-200:]
+    lines = text[:-1].split("\n")
+    if angie:
+        assert _ANGIE_HEAD.fullmatch(lines[0]), lines[0]
+        lines = lines[1:]
+    fams, cur, want_type = {}, None, False
+    for line in lines:
+        if line.startswith("# HELP "):
+            assert not want_type, line
+            name, help_ = line[7:].split(" ", 1)
+            assert name not in fams, f"family {name} twice"
+            assert help_.strip(), line
+            fams[name] = {"help": help_, "type": None, "samples": {}}
+            cur, want_type = name, True
+            continue
+        if line.startswith("# TYPE "):
+            name, typ = line[7:].split(" ")
+            assert want_type and name == cur, line
+            assert typ in ("counter", "gauge"), line
+            assert name.endswith("_total") == (typ == "counter"), line
+            fams[name]["type"] = typ
+            want_type = False
+            continue
+        assert not want_type and not line.startswith("#"), line
+        m = _SAMPLE.match(line)
+        assert m, f"bad sample line {line!r}"
+        assert m[1] == cur, f"{m[1]} outside its family ({cur})"
+        labels = {}
+        for k, v in _LABEL_RE.findall(m[2] or ""):
+            assert k not in labels, line
+            labels[k] = _unescape(v)
+        key = tuple(sorted(labels.items()))
+        assert key not in fams[cur]["samples"], f"duplicate {line!r}"
+        fams[cur]["samples"][key] = int(m[3])
+    assert not want_type
+    return fams
+
+
+GROUP_FAMS = {
+    "xngin_shed_total": {None: "shed"},
+    "xngin_held_total": {None: "held"},
+    "xngin_held_timeout_total": {None: "held_timeout"},
+    "xngin_control_dropped_total": {None: "control_dropped"},
+    "xngin_tap_total": {("result", "sent"): "tap_sent",
+                        ("result", "dropped"): "tap_dropped"},
+    "xngin_tap_truncated_total": {
+        ("reason", "cap"): "tap_trunc_cap",
+        ("reason", "file"): "tap_trunc_file",
+        ("reason", "queue"): "tap_trunc_queue",
+        ("reason", "timeout"): "tap_trunc_timeout"},
+}
+AGENT_FAMS = {
+    "xngin_agent_conns": {("state", "ready"): "conns_ready",
+                          ("state", "down"): "conns_down"},
+    "xngin_agent_streams": {None: "streams"},
+    "xngin_agent_queued_bytes": {None: "queued_bytes"},
+}
+
+
+def prom_expect(doc):
+    """the samples the Prometheus output must hold for a JSON status:
+    {family: {label tuple: value}}; an agent address listed twice in a
+    group is one series, the sum"""
+    out = {}
+    if doc["groups"]:
+        for fam, spec in GROUP_FAMS.items():
+            out[fam] = {}
+            for g in doc["groups"]:
+                if g.get("stats") is False:
+                    continue
+                for extra, key in spec.items():
+                    lab = {"group": g["name"]}
+                    if extra:
+                        lab[extra[0]] = extra[1]
+                    out[fam][tuple(sorted(lab.items()))] = g[key]
+        for fam, spec in AGENT_FAMS.items():
+            out[fam] = {}
+            for g in doc["groups"]:
+                for a in g["agents"]:
+                    if a.get("stats") is False:
+                        continue
+                    for extra, key in spec.items():
+                        lab = {"group": g["name"], "agent": a["addr"]}
+                        if extra:
+                            lab[extra[0]] = extra[1]
+                        k = tuple(sorted(lab.items()))
+                        out[fam][k] = out[fam].get(k, 0) + a[key]
+    if doc["cache"]["enabled"]:
+        out["xngin_cache_hits_total"] = {(): doc["cache"]["hits"]}
+        out["xngin_cache_misses_total"] = {(): doc["cache"]["misses"]}
+        out["xngin_cache_entries"] = {(): doc["cache"]["entries"]}
+    return out
+
+
+def prom_samples(fams):
+    return {n: f["samples"] for n, f in fams.items()}

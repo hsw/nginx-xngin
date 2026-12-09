@@ -78,7 +78,11 @@ client ──► nginx worker ──► [access phase] ngx_http_xngin_module
   every worker), per agent a gauge slot per worker process (claimed by
   pid at worker start, written with plain stores by its owner only,
   summed over live pids by the reader). A reload keeps the nodes by
-  name.
+  name. On Angie (`#if (NGX_API)`) postconfiguration also adds the
+  group counters, agent gauges and verdict-cache counters to Angie's
+  API tree (`/status/http/xngin/`, read per request from this zone and
+  the cache zone); `module/prometheus_xngin.conf` renders them through
+  Angie's `prometheus` as the `xngin_status prometheus` families.
 - **Agents** — any process speaking XNAP. Two SDKs provided: `xngin-go`
   and `xngin-rs`. A Python stub (`test/harness/stub_agent.py`) serves as
   the third reference implementation and the test double.
