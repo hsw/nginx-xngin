@@ -5,6 +5,7 @@ truncation reasons and $xngin_tap, the per-worker gauge slots (drain,
 killed worker, queued bytes), and the Prometheus output against the
 JSON."""
 
+import contextlib
 import http.client
 import json
 import os
@@ -21,7 +22,8 @@ import urllib.request
 import pytest
 
 import stacklib
-from resp_tap_util import Backend, group_stat, raw_get, wait_stats
+from resp_tap_util import (Backend, group_stat, prom_expect, prom_parse,
+                           prom_samples, raw_get, wait_stats)
 from stacklib import free_port
 
 ALLOW = {"default": {"action": "allow"}, "rules": []}
@@ -220,7 +222,9 @@ def _shm_maps(pid):
         return sum(1 for l in f if l.rstrip().endswith("/dev/zero (deleted)"))
 
 
-def _bare_conf(root, port, group):
+def _bare_conf(root, port, group, locs=""):
+    """one worker, no stack: group (any http-level text), the status
+    at /s and /p, locs (each line ending in a newline) after them"""
     so = stacklib.MODULE_SO
     return f"""
 {"load_module " + so + ";" if so else ""}
@@ -235,40 +239,39 @@ http {{
         listen 127.0.0.1:{port};
         location = /s {{ xngin_status; }}
         location = /p {{ xngin_status prometheus; }}
-    }}
+{locs}    }}
 }}
 """
 
 
-def test_no_groups_no_zone(tmp_path):
-    """without an agent group the status still answers, with no group,
-    and no xngin_stats zone exists; a reload adding a group adds one
-    zone, removing it again drops it; with a cache zone and no group
-    the Prometheus output has the cache families only"""
-    root = str(tmp_path)
-    port = free_port()
+def _listening(port):
+    """a connect to 127.0.0.1:port succeeds"""
+    try:
+        socket.create_connection(("127.0.0.1", port), timeout=1).close()
+        return True
+    except OSError:
+        return False
+
+
+@contextlib.contextmanager
+def _bare_nginx(root, port, text):
+    """nginx started from config text (_bare_conf, listening on port)
+    in root; yields (master pid, reload(text)) once it accepts
+    connections; reload returns once the old workers are gone (the
+    listening socket stays open across it); a graceful stop at the
+    end"""
     conf = os.path.join(root, "nginx.conf")
-    group = (f"xngin_agent_group g1 {{ server {_dead_sock()}; }}")
+    pidfile = os.path.join(root, "nginx.pid")
     with open(conf, "w") as f:
-        f.write(_bare_conf(root, port, ""))
+        f.write(text)
     subprocess.run([stacklib.NGINX_BIN, "-c", conf, "-p", root],
                    check=True, capture_output=True)
-    pidfile = os.path.join(root, "nginx.pid")
     try:
         _until(lambda: os.path.exists(pidfile))
         with open(pidfile) as f:
             master = int(f.read())
-
-        def status():
-            end = time.monotonic() + 10
-            while True:
-                try:
-                    with urllib.request.urlopen(
-                            f"http://127.0.0.1:{port}/s", timeout=5) as r:
-                        return r.status, json.loads(r.read())
-                except OSError:
-                    assert time.monotonic() < end
-                    time.sleep(0.05)
+        _until(lambda: _listening(port),
+               why=lambda: f"nothing listens on {port}")
 
         def workers():
             out = subprocess.run(["pgrep", "-P", str(master)],
@@ -283,6 +286,30 @@ def test_no_groups_no_zone(tmp_path):
             _until(workers, lambda w: w and w.isdisjoint(old),
                    why=lambda: "reload did not take")
             assert stacklib.wait_gone(old, 10)
+
+        yield master, reload
+    finally:
+        if os.path.exists(pidfile):
+            with open(pidfile) as f:
+                m = int(f.read())
+            os.kill(m, signal.SIGQUIT)
+            stacklib.wait_gone([m], 10)
+
+
+def test_no_groups_no_zone(tmp_path):
+    """without an agent group the status still answers, with no group,
+    and no xngin_stats zone exists; a reload adding a group adds one
+    zone, removing it again drops it; with a cache zone and no group
+    the Prometheus output has the cache families only"""
+    root = str(tmp_path)
+    port = free_port()
+    group = (f"xngin_agent_group g1 {{ server {_dead_sock()}; }}")
+    with _bare_nginx(root, port,
+                     _bare_conf(root, port, "")) as (master, reload):
+        def status():
+            with urllib.request.urlopen(
+                    f"http://127.0.0.1:{port}/s", timeout=5) as r:
+                return r.status, json.loads(r.read())
 
         def metrics():
             st, hdrs, body, _ = raw_get(port, "/p")
@@ -299,7 +326,7 @@ def test_no_groups_no_zone(tmp_path):
         st, doc = status()
         assert [g["name"] for g in doc["groups"]] == ["g1"], doc
         assert _shm_maps(master) == base + 1
-        fams = _prom_parse(metrics())
+        fams = prom_parse(metrics())
         assert fams["xngin_shed_total"]["samples"] == {
             (("group", "g1"),): 0}
 
@@ -310,8 +337,8 @@ def test_no_groups_no_zone(tmp_path):
 
         # a cache zone without groups: only the cache families
         reload(_bare_conf(root, port, "xngin_cache_zone vc:1m;"))
-        fams = _prom_parse(metrics())
-        assert _prom_samples(fams) == {
+        fams = prom_parse(metrics())
+        assert prom_samples(fams) == {
             "xngin_cache_hits_total": {(): 0},
             "xngin_cache_misses_total": {(): 0},
             "xngin_cache_entries": {(): 0}}, fams
@@ -319,12 +346,6 @@ def test_no_groups_no_zone(tmp_path):
             el = f.read()
         # connect() to the missing socket logs [crit] itself
         assert not re.search(r"\[(emerg|alert)\]", el), el
-    finally:
-        if os.path.exists(pidfile):
-            with open(pidfile) as f:
-                m = int(f.read())
-            os.kill(m, signal.SIGQUIT)
-            stacklib.wait_gone([m], 10)
 
 
 def test_rename_reloads_reuse_room(stack):
@@ -523,9 +544,12 @@ def test_trunc_reason_file(stack, tmp_path):
     assert log["/t/q.html"] == "dropped", log
 
 
-def test_trunc_reason_queue(stack):
-    """a flushed frame past the tap share of the send queue (the agent
-    not reading) is dropped: counted as queue only"""
+@contextlib.contextmanager
+def _queue_trunc_stack(stack, main_extra="", locs=""):
+    """a started stack (main_extra and locs added to its config) whose
+    one agent stops reading after the tap of /t/prime, then a tap of
+    /t/fl whose flushed frames go past the tap share of waf's send
+    queue: it ends truncated at the queue"""
     src = _big()
     rules = dict(ALLOW, rcvbuf=1024, res_rules=[{
         "match": {"uri_contains": "/t/prime"},
@@ -535,21 +559,28 @@ def test_trunc_reason_queue(stack):
                             "chunk": 8000, "pace": 0.02}})
     try:
         s = stack(agents_rules=[rules], group_extra="send_queue 16k;",
-                  main_extra=TAPLOG,
+                  main_extra=TAPLOG + main_extra,
                   loc_blocks=_tap_loc(be.port, "xngin_res_body_max 1m; "
-                                      "proxy_buffering off;")).start()
+                                      "proxy_buffering off;") + locs).start()
         assert raw_get(s.listen_port, "/t/prime")[0] == 200
         wait_stats(s.agents[0], lambda x: any(
             "/t/prime" in (r.get("uri") or "") and r["last"]
             for r in x["res_streams"]))       # the agent stalls now
         assert raw_get(s.listen_port, "/t/fl")[2] == src
+        yield s
+    finally:
+        be.close()
+
+
+def test_trunc_reason_queue(stack):
+    """a flushed frame past the tap share of the send queue (the agent
+    not reading) is dropped: counted as queue only"""
+    with _queue_trunc_stack(stack) as s:
         got, g = _trunc_after(s, "/t/fl")
         assert got == (0, 0, 1, 0), g
         log = _tap_log(s, ("/t/prime", "/t/fl"))
         assert log["/t/prime"] == "done", log
         assert log["/t/fl"] == "trunc_queue", log
-    finally:
-        be.close()
 
 
 def test_trunc_reason_timeout(stack):
@@ -836,7 +867,7 @@ def test_gauges_queued_bytes(stack):
 
         _, text, doc = _metrics_and_json(s)
         assert _gauges(doc)[3] > 0, "the stall ended too early"
-        assert _prom_samples(_prom_parse(text)) == _prom_expect(doc), text
+        assert prom_samples(prom_parse(text)) == prom_expect(doc), text
         # ready, down, streams and queued apart: no agent family can be
         # printed from another's field unnoticed
         _assert_tells_apart([a for g in doc["groups"] for a in g["agents"]],
@@ -902,6 +933,28 @@ def _status_of(s, pid):
 NOROOM = "no room in the \"xngin_stats\" zone"
 
 
+def _reorder(conf, addrs, order):
+    """conf with the agent addresses addrs (each in it once) put in
+    order: order[k] where addrs[k] was"""
+    for k, d in enumerate(addrs):
+        conf = conf.replace(d, f"@{k}@")
+    for k, d in enumerate(order):
+        conf = conf.replace(f"@{k}@", d)
+    return conf
+
+
+def _rename_or_rotate(base, addrs, i, name, order):
+    """the config of reload i of those that fill the zone: an odd i
+    renames group g00 of base, an even one rotates its agents addrs
+    (either way each agent gets a new node). Returns the group's
+    (name, order) and the config"""
+    if i % 2:
+        name = f"g{i:02d}"
+    else:
+        order = order[1:] + order[:1]
+    return name, order, _reorder(base.replace("g00", name), addrs, order)
+
+
 def test_reload_without_room_degrades(stack):
     """renames and agent reorders while every generation keeps a worker
     busy: the zone runs out of room, yet each reload takes. First only
@@ -941,15 +994,7 @@ def test_reload_without_room_degrades(stack):
     try:
         for i in range(1, 9):
             holds.append(_hold_conn(s))
-            if i % 2:
-                name = f"g{i:02d}"
-            else:
-                order = order[1:] + order[:1]
-            conf = base.replace("g00", name)
-            for k, d in enumerate(ds):
-                conf = conf.replace(d, f"@{k}@")
-            for k, d in enumerate(order):
-                conf = conf.replace(f"@{k}@", d)
+            name, order, conf = _rename_or_rotate(base, ds, i, name, order)
             pid = _reload_draining(s, conf)
             gens.add(pid)
             left = _group(_status_of(s, pid), name)
@@ -991,8 +1036,8 @@ def test_reload_without_room_degrades(stack):
 
         st, hdrs, body, _ = raw_get(s.listen_port, "/metrics")
         assert st == 200
-        fams = _prom_parse(body.decode())
-        assert _prom_samples(fams) == _prom_expect(_status_of(s, pid)), \
+        fams = prom_parse(body.decode())
+        assert prom_samples(fams) == prom_expect(_status_of(s, pid)), \
             body.decode()
         groups = {dict(k)["group"] for f in fams.values()
                   for k in f["samples"]}
@@ -1015,116 +1060,6 @@ def test_reload_without_room_degrades(stack):
 
 
 # ---- Prometheus text format ------------------------------------------
-
-_LABEL = r'[a-zA-Z_][a-zA-Z0-9_]*="(?:[^"\\\n]|\\[\\"n])*"'
-_SAMPLE = re.compile(r'^([a-zA-Z_:][a-zA-Z0-9_:]*)'
-                     rf'(?:\{{({_LABEL}(?:,{_LABEL})*)\}})? (0|[1-9]\d*)$')
-_LABEL_RE = re.compile(r'([a-zA-Z_][a-zA-Z0-9_]*)="((?:[^"\\\n]|'
-                       r'\\[\\"n])*)"')
-
-
-def _unescape(v):
-    return re.sub(r'\\(.)', lambda m: {"\\": "\\", '"': '"',
-                                       "n": "\n"}[m[1]], v)
-
-
-def _prom_parse(text):
-    """strict 0.0.4 parser: {family: {"type", "help", "samples":
-    {sorted label tuple: int}}}. Every family starts with HELP then
-    TYPE, its samples follow contiguously, counters end in _total"""
-    assert text.endswith("\n"), text[-200:]
-    fams, cur, want_type = {}, None, False
-    for line in text[:-1].split("\n"):
-        if line.startswith("# HELP "):
-            assert not want_type, line
-            name, help_ = line[7:].split(" ", 1)
-            assert name not in fams, f"family {name} twice"
-            assert help_.strip(), line
-            fams[name] = {"help": help_, "type": None, "samples": {}}
-            cur, want_type = name, True
-            continue
-        if line.startswith("# TYPE "):
-            name, typ = line[7:].split(" ")
-            assert want_type and name == cur, line
-            assert typ in ("counter", "gauge"), line
-            assert name.endswith("_total") == (typ == "counter"), line
-            fams[name]["type"] = typ
-            want_type = False
-            continue
-        assert not want_type and not line.startswith("#"), line
-        m = _SAMPLE.match(line)
-        assert m, f"bad sample line {line!r}"
-        assert m[1] == cur, f"{m[1]} outside its family ({cur})"
-        labels = {}
-        for k, v in _LABEL_RE.findall(m[2] or ""):
-            assert k not in labels, line
-            labels[k] = _unescape(v)
-        key = tuple(sorted(labels.items()))
-        assert key not in fams[cur]["samples"], f"duplicate {line!r}"
-        fams[cur]["samples"][key] = int(m[3])
-    assert not want_type
-    return fams
-
-
-GROUP_FAMS = {
-    "xngin_shed_total": {None: "shed"},
-    "xngin_held_total": {None: "held"},
-    "xngin_held_timeout_total": {None: "held_timeout"},
-    "xngin_control_dropped_total": {None: "control_dropped"},
-    "xngin_tap_total": {("result", "sent"): "tap_sent",
-                        ("result", "dropped"): "tap_dropped"},
-    "xngin_tap_truncated_total": {
-        ("reason", "cap"): "tap_trunc_cap",
-        ("reason", "file"): "tap_trunc_file",
-        ("reason", "queue"): "tap_trunc_queue",
-        ("reason", "timeout"): "tap_trunc_timeout"},
-}
-AGENT_FAMS = {
-    "xngin_agent_conns": {("state", "ready"): "conns_ready",
-                          ("state", "down"): "conns_down"},
-    "xngin_agent_streams": {None: "streams"},
-    "xngin_agent_queued_bytes": {None: "queued_bytes"},
-}
-
-
-def _prom_expect(doc):
-    """the samples the Prometheus output must hold for a JSON status:
-    {family: {label tuple: value}}; an agent address listed twice in a
-    group is one series, the sum"""
-    out = {}
-    if doc["groups"]:
-        for fam, spec in GROUP_FAMS.items():
-            out[fam] = {}
-            for g in doc["groups"]:
-                if g.get("stats") is False:
-                    continue
-                for extra, key in spec.items():
-                    lab = {"group": g["name"]}
-                    if extra:
-                        lab[extra[0]] = extra[1]
-                    out[fam][tuple(sorted(lab.items()))] = g[key]
-        for fam, spec in AGENT_FAMS.items():
-            out[fam] = {}
-            for g in doc["groups"]:
-                for a in g["agents"]:
-                    if a.get("stats") is False:
-                        continue
-                    for extra, key in spec.items():
-                        lab = {"group": g["name"], "agent": a["addr"]}
-                        if extra:
-                            lab[extra[0]] = extra[1]
-                        k = tuple(sorted(lab.items()))
-                        out[fam][k] = out[fam].get(k, 0) + a[key]
-    if doc["cache"]["enabled"]:
-        out["xngin_cache_hits_total"] = {(): doc["cache"]["hits"]}
-        out["xngin_cache_misses_total"] = {(): doc["cache"]["misses"]}
-        out["xngin_cache_entries"] = {(): doc["cache"]["entries"]}
-    return out
-
-
-def _prom_samples(fams):
-    return {n: f["samples"] for n, f in fams.items()}
-
 
 PROM_CT = "text/plain; version=0.0.4; charset=utf-8"
 
@@ -1161,12 +1096,17 @@ def _assert_tells_apart(rows, keys):
 SLOW_HELLO = 7
 
 
-def test_prometheus_matches_json(stack, tmp_path):
-    """every family has HELP and TYPE, counters end in _total, each
-    value equals the JSON one, with every two counters of a group (and
-    the cache counters) apart in value, so a family printed from the
-    wrong field shows; an address listed twice in a group is one
-    series; HEAD answers the headers only, POST 405"""
+@contextlib.contextmanager
+def _busy_stack(stack, tmp_path, main_extra="", locs=""):
+    """a started stack (main_extra and locs added to its config) after
+    traffic that moves every group counter but tap_trunc_queue, each
+    to a value of its own in some group: waf taps sent and truncated
+    at the cap, at a file-backed buffer and at xngin_tap_timeout,
+    CONTROL ops over control_rate; requests held in "slow", two of them
+    until xngin_timeout; steps shed and taps dropped in DEAD; "dup"
+    lists one address twice; a verdict cache with hits 3, misses 4,
+    entries 2. /status and /metrics serve xngin_status. Yields (the
+    stack, the address "dup" lists)"""
     dead, dup = _dead_sock(), _dead_sock()
     flood = [{"op": "ban-ip", "ip": "10.9.%d.%d" % (i >> 8, i & 0xff),
               "ttl": 60} for i in range(40)]
@@ -1191,7 +1131,7 @@ def test_prometheus_matches_json(stack, tmp_path):
                   extra_groups={DEAD: [dead], "dup": [dup, dup],
                                 "slow": [1]},
                   group_extra="control_rate 1;",
-                  main_extra="xngin_cache_zone vc:1m;",
+                  main_extra="xngin_cache_zone vc:1m;\n" + main_extra,
                   loc_blocks=(
                       f"location /tap/ {{ {tap} "
                       "proxy_pass http://backend; }\n"
@@ -1211,7 +1151,8 @@ def test_prometheus_matches_json(stack, tmp_path):
                       f"location /drop/ {{ xngin_group {DEAD}; "
                       "xngin_response async; proxy_pass http://backend; }\n"
                       "location = /status { xngin_status json; }\n"
-                      "location = /metrics { xngin_status prometheus; }\n"))
+                      "location = /metrics { xngin_status prometheus; }\n"
+                      + locs))
         # the slow agent says AGENT_HELLO SLOW_HELLO s after each accept:
         # start() must not wait for it
         s.wait_addrs.discard(s.agents[1].addr)
@@ -1234,12 +1175,23 @@ def test_prometheus_matches_json(stack, tmp_path):
         _until(lambda: group_stat(s),
                lambda g: g["tap_sent"] == 11 and g["tap_trunc"] == 6
                and g["control_dropped"] >= 30)
+        yield s, dup
+    finally:
+        be.close()
 
+
+def test_prometheus_matches_json(stack, tmp_path):
+    """every family has HELP and TYPE, counters end in _total, each
+    value equals the JSON one, with every two counters of a group (and
+    the cache counters) apart in value, so a family printed from the
+    wrong field shows; an address listed twice in a group is one
+    series; HEAD answers the headers only, POST 405"""
+    with _busy_stack(stack, tmp_path) as (s, dup):
         hdrs, text, doc = _metrics_and_json(s)
         assert hdrs["content-type"] == PROM_CT, hdrs
         assert int(hdrs["content-length"]) == len(text.encode())
-        fams = _prom_parse(text)
-        assert _prom_samples(fams) == _prom_expect(doc), text
+        fams = prom_parse(text)
+        assert prom_samples(fams) == prom_expect(doc), text
         for f in fams.values():
             assert f["help"] and f["type"]
 
@@ -1268,8 +1220,6 @@ def test_prometheus_matches_json(stack, tmp_path):
                               headers={"Content-Length": "3"})
         assert st == 405
         assert s.request("/metrics", method="POST", data=b"abc")[0] == 405
-    finally:
-        be.close()
 
 
 def test_prometheus_label_escaping(stack):
@@ -1295,8 +1245,8 @@ def test_prometheus_label_escaping(stack):
     hdrs, text, doc = _metrics_and_json(s)
     assert [g["name"] for g in doc["groups"]] == ["waf", gname]
     assert _group(doc, gname)["agents"][0]["addr"] == addr
-    fams = _prom_parse(text)
-    assert _prom_samples(fams) == _prom_expect(doc), text
+    fams = prom_parse(text)
+    assert prom_samples(fams) == prom_expect(doc), text
     assert 'group="q\\"b\\\\s\\nn\u00e9\u20ac\U0001f600' \
         + '\\"\\\\' * 120 + '"' in text, text
     assert 'agent="unix:/tmp/xngin-%d-q\\"b\\\\s-%d.sock"' % (pid, port) \
@@ -1355,12 +1305,13 @@ def test_status_format_argument(tmp_path):
 
 # ---- master_process off: a reload keeps the old cycle running --------
 
-def _single_stack(stack):
+def _single_stack(stack, locs=""):
     """master_process off, daemon off (the stack's nginx Popen is nginx
     itself, so its exit status is seen), a short ping interval: the
     running config's agent conn pings every second, the dead group's
     conn retries its connect; /kshed/ counts on a keepalive client
-    connection and answers from nginx itself, so the connection stays"""
+    connection and answers from nginx itself, so the connection stays;
+    locs: more locations"""
     s = stack(agents_rules=[ALLOW], group_extra="ping_interval 1s;",
               loglevel="notice", extra_groups={DEAD: [_dead_sock()]},
               loc_blocks=f"""
@@ -1369,7 +1320,7 @@ def _single_stack(stack):
             empty_gif;
         }}
         location = /st {{ xngin_status; }}
-""")
+""" + locs)
     with open(s.conf) as f:
         conf = f.read()
     with open(s.conf, "w") as f:
