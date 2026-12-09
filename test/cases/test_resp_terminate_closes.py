@@ -12,8 +12,8 @@ import pytest
 
 import h2fp as h2
 import stacklib
-from resp_path_util import (raw_backend, rules,  # noqa: F401
-                            slow_handler, xloc)
+from resp_path_util import (raw_backend, repl_agent_cmd,  # noqa: F401
+                            rules, slow_handler, xloc)
 
 
 def _read_until_eof(sock, timeout):
@@ -336,3 +336,85 @@ def test_h2_subrequest_deny_444_with_sibling_stream_open(stack,
     took, frames = _h2_reset_beside_hang(s, "/sub")
     assert took is not None, frames
     assert not any(sid == 1 for _, _, sid in frames), frames
+
+
+# ---- h2: fail open after a replacement verdict ----
+
+def _h2c_streams(port, paths, timeout=6):
+    """the paths one after another on one plaintext h2 connection, each
+    once the previous stream ended: [(status, body, reset error code or
+    None)], one per stream answered before the timeout or the close"""
+    h2c = pytest.importorskip("h2.connection")
+    h2cfg = pytest.importorskip("h2.config")
+    h2e = pytest.importorskip("h2.events")
+    sock = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+    conn = h2c.H2Connection(config=h2cfg.H2Configuration(client_side=True))
+    conn.initiate_connection()
+    out = []
+    deadline = time.monotonic() + timeout
+    try:
+        for path in paths:
+            sid = conn.get_next_available_stream_id()
+            conn.send_headers(sid, [(":method", "GET"), (":path", path),
+                                    (":scheme", "http"),
+                                    (":authority", "localhost")],
+                              end_stream=True)
+            sock.sendall(conn.data_to_send())
+            status, body, done, reset = 0, b"", False, None
+            while not done:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return out
+                sock.settimeout(left)
+                try:
+                    d = sock.recv(65536)
+                except (socket.timeout, OSError):
+                    return out
+                if not d:
+                    return out
+                for ev in conn.receive_data(d):
+                    if getattr(ev, "stream_id", None) != sid:
+                        continue
+                    if isinstance(ev, h2e.ResponseReceived):
+                        status = int(dict(ev.headers)[b":status"])
+                    elif isinstance(ev, h2e.DataReceived):
+                        body += ev.data
+                        conn.acknowledge_received_data(
+                            ev.flow_controlled_length, sid)
+                    elif isinstance(ev, h2e.StreamEnded):
+                        done = True
+                    elif isinstance(ev, h2e.StreamReset):
+                        done, reset = True, ev.error_code
+                pending = conn.data_to_send()
+                if pending:
+                    sock.sendall(pending)
+            out.append((status, body, reset))
+        return out
+    finally:
+        sock.close()
+
+
+@requires_h2
+def test_h2_fail_open_after_replacement_verdict_503(stack, raw_backend,
+                                                    tmp_path):
+    """h2, fail open: the agent's streamed replacement stalls past
+    xngin_timeout.  The verdict voided the original, so the stream gets
+    the fail-close 503 (no original DATA, no part of the replacement),
+    and a second stream on the same connection is still served"""
+    orig = b'{"marker": "ORIGINAL-UPSTREAM-BODY"}\n'
+    be = raw_backend({"/rp": (b"HTTP/1.1 200 OK\r\nContent-Type: "
+                              b"text/plain\r\nContent-Length: %d\r\n\r\n"
+                              % len(orig)) + orig})
+    blocks = (xloc("= /rp", f"proxy_pass http://{be.addr};",
+                   extra="xngin_fail open;", timeout="500ms")
+              + "location = /next { return 200 \"SECOND\\n\"; }\n")
+    s = stack(agents_rules=[rules()], loc_blocks=blocks,
+              srv_extra="http2 on;",
+              go_agent=repl_agent_cmd(tmp_path, "last", 4, 900)).start()
+    got = _h2c_streams(s.listen_port, ["/rp", "/next"])
+    assert len(got) == 2, got
+    assert got[0] == (503, b"503 Service Unavailable\n", None), got
+    assert got[1] == (200, b"SECOND\n", None), got
+    assert [ln for ln in s.access_log().splitlines()
+            if ln.startswith("503 ") and "err=timeout" in ln], \
+        s.access_log()

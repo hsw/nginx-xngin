@@ -1239,11 +1239,10 @@ ngx_http_xngin_resp_finish(ngx_http_xngin_ctx_t *ctx)
            over the cap while a streamed replacement was due stops
            collecting, so its end never set resp_body_done.  Nothing is
            left to stop — finalize as for a body seen to the end, so the
-           answer drains and the keep-alive survives.  Only a whole
-           answer: fail open releases the held bytes short of their end,
-           and no LAST follows them (the upstream's was swallowed) —
-           a chunked body would never terminate on a reused conn, so
-           that one still terminates below */
+           answer drains and the keep-alive survives.  res_body_set
+           makes it a whole answer: the replacement, or the fail-close
+           503 that a failure after the verdict sends under either fail
+           mode — never held bytes short of their end */
         ngx_http_xngin_resp_finalize(ctx, NGX_OK);
         return;
     }
@@ -1271,14 +1270,12 @@ ngx_http_xngin_resp_finish(ngx_http_xngin_ctx_t *ctx)
     if (!ctx->resp_body_done) {
         if (ctx->res_body_set) {
             /* terminal answer emitted while upstream is still
-               delivering, and it cannot drain: a client conn error, a
-               partial answer (fail open releases the held bytes short
-               of their end, and no LAST follows them), or an upstream
-               this location did not start.  The original is void, so
-               terminate now — its cleanup sweep kills the upstream conn
-               and releases the keep-alive slot instead of pinning it
-               until upstream EOF (and terminate's own handler
-               force-resets count, reaping the request) */
+               delivering, and it cannot drain: a client conn error, or
+               an upstream this location did not start.  The original
+               is void, so terminate now — its cleanup sweep kills the
+               upstream conn and releases the keep-alive slot instead
+               of pinning it until upstream EOF (and terminate's own
+               handler force-resets count, reaping the request) */
             ngx_http_xngin_resp_terminate(ctx);
             return;
         }
@@ -3555,8 +3552,9 @@ ngx_http_xngin_resp_collect(ngx_http_request_t *r,
            marker, or the write handler re-filtering NULL) means
            upstream died mid-hold — nothing ever reached the client
            (held headers included), so emit the fail-policy answer
-           ourselves: partial held response under fail open, the 503
-           under fail close.
+           ourselves: the partial held response under fail open, the
+           503 under fail close or once a response verdict (an early
+           body-stream) voided the original.
          */
         for (cl = in; cl; cl = cl->next) {
             if (cl->buf && cl->buf->last_buf) {
@@ -4350,9 +4348,10 @@ ngx_http_xngin_resp_conn_failed(ngx_http_xngin_ctx_t *rctx)
 
 
 /*
- * fail policy on the response path.  Releases (fail open) or emits the
- * fail-close 503 and returns the release rc; NGX_ERROR when the 503
- * can't be built.  Only filter-context callers use it directly (they
+ * fail policy on the response path.  Releases the held original (fail
+ * open, while no response verdict replaced it) or emits the fail-close
+ * 503 and returns the release rc; NGX_ERROR when the 503 can't be
+ * built.  Only filter-context callers use it directly (they
  * must not finalize: that frees the request under its caller).
  * Event-context callers (timers, conn failures, verdicts,
  * replacements) use ngx_http_xngin_resp_fail_finish() instead, which
@@ -4381,8 +4380,26 @@ ngx_http_xngin_resp_fail(ngx_http_xngin_ctx_t *rctx, const char *err)
     rctx->error.len = ngx_strlen(err);
     ctx->error = rctx->error;
 
+    /*
+     * fail open passes the original only while no response verdict has
+     * decided on it.  res_body_set here means a response verdict
+     * (deny, redirect, res-body, body-stream; early or final) voided
+     * the original before this failure: a request-time res-body never
+     * reaches the hold, and only the fail-close branch below sets the
+     * flag inside this function.  Unless the answer is already out
+     * (resp_sent: the release below is then a no-op, as before),
+     * nothing has reached the wire yet — a streamed replacement goes
+     * out only at its BODY LAST — so the fail-close 503 can still
+     * answer whatever xngin_fail says
+     */
     if (lcf->fail == XNAP_FAIL_OPEN) {
-        return ngx_http_xngin_resp_release(ctx, ctx->resp_held);
+        if (!ctx->res_body_set || ctx->resp_sent) {
+            return ngx_http_xngin_resp_release(ctx, ctx->resp_held);
+        }
+
+        ngx_log_error(NGX_LOG_INFO, r->connection->log, 0,
+                      "xngin: response %s after a verdict replaced it, "
+                      "fail open overridden: 503", err);
     }
 
     /* headers never reached the wire: same fail-close reply as the
@@ -4796,10 +4813,10 @@ ngx_http_xngin_resp_repl_done(ngx_http_xngin_ctx_t *rctx)
         ngx_str_t empty = ngx_null_string;
         rctx->repl = ngx_http_xngin_mem_chain(r, &empty);
         if (rctx->repl == NULL) {
-            /* per-request alloc failure: the fail policy decides (fail
-               open releases the held original, fail close never does)
-               and ends the request — a bare return parks it on the
-               count ref forever */
+            /* per-request alloc failure: the fail-close 503 answers
+               whatever xngin_fail says (the body-stream verdict voided
+               the held original) and ends the request — a bare return
+               parks it on the count ref forever */
             ngx_http_xngin_resp_fail_finish(rctx, "repl");
             return;
         }

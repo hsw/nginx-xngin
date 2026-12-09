@@ -4,12 +4,13 @@ removed."""
 
 import os
 import sys
+import time
 
 import pytest
 
 from resp_path_util import (chunk, http_resp, raw_backend,  # noqa: F401
                             raw_exchange, repl_agent_cmd, rules,
-                            slow_handler, split_responses, xloc)
+                            split_responses, xloc)
 
 
 def _get(path):
@@ -86,15 +87,36 @@ def _die_agent_cmd(tmp_path):
     return [sys.executable, script, "--listen", "{listen}"]
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "#11-11: expected no original body after a replacement verdict; "
-    "actual fail open releases the original on stall/disconnect"))
+FC_503_END = b"503 Service Unavailable\n"
+
+
+def _assert_fail_close_503(s, buf, err):
+    """the whole exchange is the fail-close 503, framed by its own
+    Content-Length: neither original nor partial replacement bytes, and
+    the access log carries err=<err>"""
+    assert b"ORIGINAL-UPSTREAM-BODY" not in buf, buf[:300]
+    assert b"REDACTED-PART-" not in buf, buf[:300]
+    resps, tail = split_responses(buf)
+    assert [r[0] for r in resps] == [503], buf[:300]
+    _, hdrs, body = resps[0]
+    assert hdrs.get("content-length") == [str(len(FC_503_END))], hdrs
+    assert "transfer-encoding" not in hdrs, hdrs
+    assert body == FC_503_END and tail == b"", buf[-300:]
+
+    def logged(log):
+        return any(ln.startswith("503 ") and f"err={err}" in ln
+                   for ln in log.splitlines())
+    log = s.wait_log(logged)
+    assert logged(log), log
+
+
 @pytest.mark.parametrize("how", ["stall", "disconnect"])
 def test_abandoned_replacement_fail_open_no_original(stack, raw_backend,
                                                      tmp_path, how):
-    """Fail open, agent stalls past xngin_timeout or disconnects in the
-    middle of a streamed replacement: the original body must never be
-    released once a replacement verdict exists."""
+    """#11-11: fail open, agent stalls past xngin_timeout or disconnects
+    in the middle of a streamed replacement.  The replacement verdict
+    voided the original, so it is never released: the client gets the
+    fail-close 503."""
     be = raw_backend({"/rp": http_resp(200, {"Content-Type": "text/plain"},
                                        ORIG)})
     if how == "stall":
@@ -105,29 +127,40 @@ def test_abandoned_replacement_fail_open_no_original(stack, raw_backend,
                   extra="xngin_fail open;", timeout=tmo)
     s = stack(agents_rules=[rules()], loc_blocks=blocks, go_agent=cmd
               ).start()
-    buf, _, _ = raw_exchange(s.listen_port, _get("/rp"), timeout=6.0)
-    assert buf.startswith(b"HTTP/1.1 "), buf[:80]
-    assert b"ORIGINAL-UPSTREAM-BODY" not in buf, buf[:300]
+    buf, eof, _ = raw_exchange(s.listen_port, _get("/rp"), timeout=6.0)
+    assert eof, buf[-120:]
+    _assert_fail_close_503(s, buf, "timeout" if how == "stall" else "down")
 
 
-
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "#11-11: expected no original after a capped early replacement stalls; "
-    "actual truncated original, broken chunking"))
 def test_capped_early_replacement_stall_fail_open_no_original(
         stack, raw_backend, tmp_path):
-    """Fail open, early streamed replacement, upstream body over the cap,
-    then the agent stalls past xngin_timeout: the original body must not
-    be released (today: a truncated original, chunked framing broken)."""
+    """#11-11: fail open, early streamed replacement, upstream body over
+    the cap, then the agent stalls past xngin_timeout.  The original is
+    never released (it was: a truncated original with broken chunked
+    framing); the client gets the fail-close 503."""
     head = (b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
             b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
     pieces = [chunk(b"ORIGINAL-UPSTREAM-BODY " + b"x" * 9977)
               for _ in range(20)] + [b"0\r\n\r\n"]
-    be = raw_backend({"/rc": slow_handler(head, pieces, 0.03)})
+    # the body starts once nginx has taken the verdict: over the cap
+    # without one, fail open passes the original uninspected
+    sync = tmp_path / "verdict-taken"
+
+    def h(c, _req):
+        c.sendall(head)
+        end = time.monotonic() + 5
+        while not os.path.exists(sync) and time.monotonic() < end:
+            time.sleep(0.01)
+        for p in pieces:
+            time.sleep(0.03)
+            c.sendall(p)
+
+    be = raw_backend({"/rc": h})
     blocks = xloc("= /rc", f"proxy_pass http://{be.addr};",
                   extra="xngin_fail open;", timeout="500ms")
     s = stack(agents_rules=[rules()], loc_blocks=blocks,
-              go_agent=repl_agent_cmd(tmp_path, "early", 3, 900)).start()
-    buf, _, _ = raw_exchange(s.listen_port, _get("/rc"), timeout=6.0)
-    assert buf.startswith(b"HTTP/1.1 "), buf[:80]
-    assert b"ORIGINAL-UPSTREAM-BODY" not in buf, buf[:300]
+              go_agent=repl_agent_cmd(tmp_path, "early", 3, 900,
+                                      sync=sync)).start()
+    buf, eof, _ = raw_exchange(s.listen_port, _get("/rc"), timeout=6.0)
+    assert eof, buf[-120:]
+    _assert_fail_close_503(s, buf, "timeout")
