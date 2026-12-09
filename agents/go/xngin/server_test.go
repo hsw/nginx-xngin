@@ -977,19 +977,23 @@ func TestHandlerPanicFailsOnlyItsStream(t *testing.T) {
 		t.Fatalf("stream 7: action=%v", action)
 	}
 
-	// the log line follows the verdict: wait for it
+	// each log line follows its verdict: wait for both
+	logged := func(out string) bool {
+		return strings.Contains(out, "stream 1: panic: handler boom") &&
+			strings.Contains(out, "stream 5: panic: handler boom")
+	}
 	deadline := time.Now().Add(2 * time.Second)
-	for !strings.Contains(logs.String(), "stream 5: panic") &&
-		time.Now().Before(deadline) {
+	for !logged(logs.String()) && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	out := logs.String()
-	if !strings.Contains(out, "stream 1: panic: handler boom") ||
-		!strings.Contains(out, "stream 5: panic: handler boom") {
+	if !logged(out) {
 		t.Fatalf("panics not logged:\n%s", out)
 	}
-	if n := strings.Count(out, "[running]:"); n != 1 {
-		t.Fatalf("%d stacks logged, want 1:\n%s", n, out)
+	// one stack, and the panic's own: it holds the panicking handler
+	if n := strings.Count(out, "[running]:"); n != 1 ||
+		!strings.Contains(out, "TestHandlerPanicFailsOnlyItsStream.func") {
+		t.Fatalf("%d stacks logged, want 1 of the panic:\n%s", n, out)
 	}
 }
 
