@@ -660,6 +660,23 @@ python3 -m pytest test/cases -q
   `guardDecode`'s recover covers only its own goroutine: keep zstd at
   `WithDecoderConcurrency(1)` or a decoder panic escapes it. The Rust
   SDK sends no verdict on a handler panic.
+- Hold-mode fail open passes the original only while no valid response
+  verdict has voided it. `ctx->res_body_set` marks it void (set in
+  resp_verdict for deny, redirect with location, allow with `res-body`
+  or `body-stream` — only after the action validated; a rejected
+  verdict, err=proto, does not void it), and resp_fail routes
+  `res_body_set && !resp_sent` to the fail-close 503 under either mode.
+  That is always still possible: a streamed replacement is buffered in
+  `rctx->repl` and nothing reaches the wire before its BODY LAST.
+  A request-time `res-body` never reaches the hold (resp_skip). While
+  `repl_wait` the stream is re-registered in state SENT, so a second
+  VERDICT would be accepted — resp_verdict treats it as a protocol
+  error (503), never as a release of the held original.
+- Test trap: a strict xfail can hide a racy reproduction. An undeclared
+  body that crosses `xngin_res_body_max` before the verdict
+  legitimately passes under fail open; hold tests that need a committed
+  verdict gate the upstream body on the agent's sync file
+  (`repl_agent_cmd(..., sync=)`) and assert the wait did not time out.
 
 ## dist pipeline (packaging/)
 Local cell repro: `docker run --rm -v $PWD:/src:ro -v /tmp/out:/out

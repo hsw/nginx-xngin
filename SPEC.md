@@ -492,6 +492,10 @@ bytes — including for a compressed body.
 `xngin_res_oversize fail` replaces both releases with the
 `xngin_fail` policy — `503` under `fail close`, pass-through under
 `fail open` — for operators who want over-cap responses fail-closed.
+While a `body-stream` replacement is due (an early verdict before its
+`LAST`), neither applies: the original's over-cap rest is discarded
+and the replacement goes on; if the replacement then fails, the `503`
+answers under either `xngin_fail` mode (§6).
 
 The client's `Range` follows `xngin_res_range`. Under `strip` (default)
 the engine removes it from the upstream request, so a held body is the
@@ -551,10 +555,14 @@ The response VERDICT uses the same fields as §4.3 with these differences:
 - `reason`/`score` update `$xngin_reason`/`$xngin_score` for the log.
 
 Timeout/error policy follows `xngin_fail`: `open` releases the buffered
-response unmodified while no response verdict replaced it (after one,
-a failure gets the `503` under either mode, §6), `closed` emits 503
-(headers haven't been sent yet, so this is still possible — unlike
-mid-stream failures).
+response unmodified while no valid response verdict replaced it (a
+`body-stream` replacement that then fails gets the `503` under either
+mode, §6), `close` emits 503 (headers haven't been sent yet, so this
+is still possible — unlike mid-stream failures). A verdict the engine
+rejects (`$xngin_error` `proto`: an unknown `action`, a `redirect`
+without `location`) does not void the original: under `open` it
+passes, whatever `res-body` or `body-stream` the verdict carries (its
+`res-hdr-set`/`res-hdr-unset` still apply).
 
 #### 4.5.1 Async response tap (`xngin_response async`)
 
@@ -696,9 +704,13 @@ engine connect → ENGINE_HELLO → AGENT_HELLO → READY
   that does not complete (`xngin_timeout` between frames, the agent conn
   lost, the replacement over `xngin_res_body_max`) gets the fail-close
   `503` whatever `xngin_fail` says: the verdict voided the held
-  original, so `fail open` never releases it. The same holds for a
-  failure after a response `deny`, `redirect` or `res-body` verdict,
-  e.g. the upstream dying mid-hold after an early verdict.
+  original, so `fail open` never releases it. The same holds for an
+  early `body-stream` verdict whose upstream dies mid-hold before
+  `LAST`, and for a second VERDICT on the stream before `LAST` (a
+  protocol error, `$xngin_error` `proto`). After a `deny`, `redirect`
+  or `res-body` verdict the answer goes out at once; only an internal
+  allocation failure while applying it can still fail, and that gets
+  the `503` too.
 - `res-hdr-set` / `res-hdr-unset`: applied to the downstream response headers
   before they reach the client (works in both blocking and ASYNC modes).
 - `res-body`: the upstream request still runs; the response body is replaced
@@ -724,7 +736,9 @@ engine connect → ENGINE_HELLO → AGENT_HELLO → READY
 - Connect/write/read failure on a conn: conn marked down; in-flight streams are
   replayed on another ready conn in the same group (new stream-id, frame-id
   reset), at most once per stream. If no conn is ready, the location's
-  `xngin_fail` policy applies to affected requests. Async response taps
+  `xngin_fail` policy applies to affected requests. A held response
+  whose streamed replacement is under way is not replayed: it gets the
+  fail-close `503` whatever `xngin_fail` says (§6). Async response taps
   (§4.5.1) are not replayed; their streams just end.
 - No conn of the group ready (either tier), but one still connecting
   (TCP/TLS handshake or HELLO sent: worker start, reload): a new dispatch of
