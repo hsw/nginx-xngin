@@ -3953,7 +3953,7 @@ ngx_http_xngin_resp_notify(ngx_http_request_t *r,
     }
 #endif
 
-    if (ngx_http_xngin_emit_vars(r, wb, lcf) != NGX_OK) {
+    if (ngx_http_xngin_emit_vars(r, ctx, wb, lcf) != NGX_OK) {
         return NGX_ERROR;
     }
 
@@ -4012,37 +4012,21 @@ ngx_http_xngin_resp_send_body(ngx_http_xngin_ctx_t *rctx,
 }
 
 
-/* resp_notify fast-path bound: the request-side bound plus the
-   headers_out "headers" KVL the response message adds */
+/* resp_notify fast-path bound: the request-side bound in its
+   response form plus the headers_out "headers" KVL the response
+   message adds, selected as resp_notify encodes it (filters, with the
+   content-encoding exemption) */
 static size_t
-ngx_http_xngin_resp_notify_bound(ngx_http_request_t *r)
+ngx_http_xngin_resp_notify_bound(ngx_http_request_t *r,
+    ngx_http_xngin_ctx_t *ctx)
 {
-    ngx_list_part_t  *part;
-    ngx_table_elt_t  *h;
-    ngx_uint_t        i;
-    size_t            bound;
+    ngx_http_xngin_loc_conf_t *lcf;
+    size_t                     bound;
 
-    /* no ctx: resp_notify never emits ja4h/ja4h-raw, so the request-
-       side bound must not compute JA4H just to size them.  coding 0:
-       "req-headers" applies the filters to content-encoding too */
-    bound = ngx_http_xngin_notify_bound(r, NULL, NULL, 0);
+    lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
 
-    part = &r->headers_out.headers.part;
-    h = part->elts;
-    for (i = 0; ; i++) {
-        if (i >= part->nelts) {
-            if (part->next == NULL) {
-                break;
-            }
-            part = part->next;
-            h = part->elts;
-            i = 0;
-        }
-        if (h[i].hash == 0) {
-            continue;
-        }
-        bound += h[i].key.len + h[i].value.len + 24;
-    }
+    bound = ngx_http_xngin_notify_bound(r, ctx, NULL, 1)
+            + ngx_http_xngin_headers_bound(&r->headers_out.headers, lcf, 1);
 
     /* content-type / content-length fields */
     bound += r->headers_out.content_type.len + 24 + NGX_OFF_T_LEN + 24;
@@ -4133,7 +4117,8 @@ ngx_http_xngin_resp_dispatch(ngx_http_xngin_ctx_t *rctx)
 
     /* fast path: encode the NOTIFY straight into a send pkt — no
        staging buffer, no payload memcpy */
-    bound = ngx_http_xngin_resp_notify_bound(r);
+    ctx->vars_vals = NULL;          /* evaluated once per dispatch */
+    bound = ngx_http_xngin_resp_notify_bound(r, ctx);
     buf = ngx_http_xngin_conn_pkt_reserve(conn, bound, &pkt);
     if (buf) {
         ngx_xnap_wbuf_init_fixed(&wb, buf, buf + bound);

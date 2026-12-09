@@ -85,8 +85,8 @@ ngx_http_xngin_hdr_emit(ngx_http_xngin_loc_conf_t *lcf, ngx_str_t *key,
 
 /* the "coding" argument for the http-request "headers" KVL: under body
    inspection the BODY frames carry the coded request body, so
-   content-encoding bypasses the filters.  build_notify and the
-   notify_bound call in dispatch both take it from here */
+   content-encoding bypasses the filters.  build_notify and
+   notify_bound both take it from here */
 static ngx_inline ngx_uint_t
 ngx_http_xngin_req_hdr_coding(ngx_http_xngin_loc_conf_t *lcf)
 {
@@ -185,10 +185,51 @@ ngx_http_xngin_emit_headers(ngx_xnap_wbuf_t *wb, const char *kvl_name,
 }
 
 
+/* the xngin_var values of the NOTIFY being encoded: evaluated once per
+   dispatch (which resets ctx->vars_vals), so its bound and every
+   (re-)encode see the same values.  NULL: no vars or no memory */
+static ngx_str_t *
+ngx_http_xngin_vars_vals(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
+    ngx_http_xngin_loc_conf_t *lcf)
+{
+    ngx_http_xngin_named_cv_t *v;
+    ngx_str_t                 *vals;
+    ngx_uint_t                 i;
+
+    if (lcf->vars == NULL || lcf->vars->nelts == 0) {
+        return NULL;
+    }
+
+    if (ctx && ctx->vars_vals) {
+        return ctx->vars_vals;
+    }
+
+    vals = ngx_palloc(r->pool, lcf->vars->nelts * sizeof(ngx_str_t));
+    if (vals == NULL) {
+        return NULL;
+    }
+
+    v = lcf->vars->elts;
+
+    for (i = 0; i < lcf->vars->nelts; i++) {
+        if (ngx_http_complex_value(r, v[i].cv, &vals[i]) != NGX_OK) {
+            vals[i].len = 0;
+            vals[i].data = NULL;
+        }
+    }
+
+    if (ctx) {
+        ctx->vars_vals = vals;
+    }
+
+    return vals;
+}
+
+
 /* xngin_var entries as a "vars" KVL — forwarded nginx variables */
 ngx_int_t
-ngx_http_xngin_emit_vars(ngx_http_request_t *r, ngx_xnap_wbuf_t *wb,
-    ngx_http_xngin_loc_conf_t *lcf)
+ngx_http_xngin_emit_vars(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
+    ngx_xnap_wbuf_t *wb, ngx_http_xngin_loc_conf_t *lcf)
 {
     ngx_http_xngin_named_cv_t *v;
     ngx_str_t                 *vals;
@@ -199,7 +240,7 @@ ngx_http_xngin_emit_vars(ngx_http_request_t *r, ngx_xnap_wbuf_t *wb,
         return NGX_OK;
     }
 
-    vals = ngx_palloc(r->pool, lcf->vars->nelts * sizeof(ngx_str_t));
+    vals = ngx_http_xngin_vars_vals(r, ctx, lcf);
     if (vals == NULL) {
         return NGX_ERROR;
     }
@@ -207,10 +248,6 @@ ngx_http_xngin_emit_vars(ngx_http_request_t *r, ngx_xnap_wbuf_t *wb,
     v = lcf->vars->elts;
 
     for (i = 0; i < lcf->vars->nelts; i++) {
-        if (ngx_http_complex_value(r, v[i].cv, &vals[i]) != NGX_OK) {
-            vals[i].len = 0;
-            vals[i].data = NULL;
-        }
         kvl_len += ngx_xnap_varint_len(v[i].name.len) + v[i].name.len
                    + 1 + ngx_xnap_varint_len(vals[i].len) + vals[i].len;
     }
@@ -589,7 +626,7 @@ ngx_http_xngin_build_notify(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
     }
 
     /* operator-configured variable forwarding */
-    if (ngx_http_xngin_emit_vars(r, wb, lcf) != NGX_OK || wb->err) {
+    if (ngx_http_xngin_emit_vars(r, ctx, wb, lcf) != NGX_OK || wb->err) {
         return NGX_ERROR;
     }
 
@@ -770,43 +807,20 @@ ngx_http_xngin_send_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
 }
 
 
-/* upper bound for the encoded NOTIFY payload — cheap over-estimate so
-   the frame can be encoded straight into a send pkt without a staging
-   copy; a miss just falls back to the pool wbuf + copy path.
-   *slimmable (may be NULL) gets the raw bytes of the optional bulk
-   fields a slim NOTIFY drops (ch-raw, quic-tp, ja4h-raw): only those
-   the full encode emits and the bound counts, so it is a lower bound
-   for what slim saves and bound - *slimmable still bounds the slim
-   NOTIFY.  "coding" is the emit_headers argument the counted headers
-   KVL is encoded with: req_hdr_coding for the request NOTIFY
-   "headers", 0 for the response NOTIFY "req-headers" */
+/* upper bound for a headers KVL emit_headers encodes with the same
+   "coding": only what it puts on the wire — an excluded header would
+   size (and charge to the send queue) a pkt far over the encoded
+   frame */
 size_t
-ngx_http_xngin_notify_bound(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
-    size_t *slimmable, ngx_uint_t coding)
+ngx_http_xngin_headers_bound(ngx_list_t *list,
+    ngx_http_xngin_loc_conf_t *lcf, ngx_uint_t coding)
 {
-    ngx_list_part_t           *part;
-    ngx_table_elt_t           *h;
-    ngx_uint_t                 i;
-    ngx_http_xngin_loc_conf_t *lcf;
-    size_t                     bound = 1024;   /* fixed fields + TLS strings */
-    size_t                     opt = 0;
+    ngx_list_part_t  *part;
+    ngx_table_elt_t  *h;
+    ngx_uint_t        i;
+    size_t            bound = 0;
 
-    lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
-
-    /* xngin_var values: name + generous 256B per value; a bigger value
-       just misses the fast path and falls back to the pool wbuf */
-    if (lcf->vars) {
-        bound += lcf->vars->nelts * 280;
-    }
-
-    bound += ((r != r->main || r->internal)
-              ? r->uri.len + 1 + r->args.len : r->unparsed_uri.len)
-             + r->method_name.len + r->schema.len;
-    if (r->headers_in.host) {
-        bound += r->headers_in.host->value.len;
-    }
-
-    part = &r->headers_in.headers.part;
+    part = &list->part;
     h = part->elts;
     for (i = 0; ; i++) {
         if (i >= part->nelts) {
@@ -817,16 +831,64 @@ ngx_http_xngin_notify_bound(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
             h = part->elts;
             i = 0;
         }
-        /* only what emit_headers puts on the wire: an excluded header
-           would size (and charge to the send queue) a pkt far over
-           the encoded frame */
-        if (h[i].hash == 0
+        if (h[i].hash == 0 || h[i].key.len == 0
             || !ngx_http_xngin_hdr_emit(lcf, &h[i].key, coding))
         {
             continue;
         }
         bound += h[i].key.len + h[i].value.len + 24;
     }
+
+    return bound;
+}
+
+
+/* upper bound for the encoded NOTIFY payload — cheap over-estimate so
+   the frame can be encoded straight into a send pkt without a staging
+   copy; a miss just falls back to the pool wbuf + copy path.
+   *slimmable (may be NULL) gets the raw bytes of the optional bulk
+   fields a slim NOTIFY drops (ch-raw, quic-tp, ja4h-raw): only those
+   the full encode emits and the bound counts, so it is a lower bound
+   for what slim saves and bound - *slimmable still bounds the slim
+   NOTIFY.  "resp" sizes the request part of the http-response NOTIFY
+   instead (resp_notify_bound adds its "headers"): its uri is the
+   original request target, its "req-headers" are filtered without
+   the content-encoding exemption, and it has no ja4h.  The xngin_var
+   values are evaluated here and kept on ctx for the encode */
+size_t
+ngx_http_xngin_notify_bound(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
+    size_t *slimmable, ngx_uint_t resp)
+{
+    ngx_uint_t                 i;
+    ngx_http_xngin_loc_conf_t *lcf;
+    ngx_http_xngin_named_cv_t *v;
+    ngx_str_t                 *vals;
+    size_t                     bound = 1024;   /* fixed fields + TLS strings */
+    size_t                     opt = 0;
+
+    lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
+
+    /* xngin_var values at their real size: a value has no length cap */
+    vals = ngx_http_xngin_vars_vals(r, ctx, lcf);
+    if (vals) {
+        v = lcf->vars->elts;
+        for (i = 0; i < lcf->vars->nelts; i++) {
+            bound += v[i].name.len + vals[i].len + 24;
+        }
+    }
+
+    /* the uri each encoder emits: build_notify the effective one on a
+       subrequest or after an internal redirect, resp_notify always
+       the original target */
+    bound += ((!resp && (r != r->main || r->internal))
+              ? r->uri.len + 1 + r->args.len : r->unparsed_uri.len)
+             + r->method_name.len + r->schema.len;
+    if (r->headers_in.host) {
+        bound += r->headers_in.host->value.len;
+    }
+
+    bound += ngx_http_xngin_headers_bound(&r->headers_in.headers, lcf,
+                 resp ? 0 : ngx_http_xngin_req_hdr_coding(lcf));
 
 #if (NGX_SSL)
     if (r->connection->ssl && r->connection->ssl->handshaked) {
@@ -869,7 +931,8 @@ ngx_http_xngin_notify_bound(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
         }
     }
 
-    if (ctx && lcf->ja4h_inspect) {
+    /* resp_notify never emits ja4h/ja4h-raw: no JA4H just to size them */
+    if (!resp && ctx && lcf->ja4h_inspect) {
         ngx_http_xngin_req_ja4h(r, ctx);
         bound += ctx->ja4h.len + ctx->ja4h_raw.len;
 
@@ -1184,8 +1247,8 @@ ngx_http_xngin_dispatch(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
        dropped and the slim NOTIFY goes into a new pkt; when those
        fields alone exceed the cap the full one can never fit, so
        slim is encoded straight away */
-    bound = ngx_http_xngin_notify_bound(r, ctx, &opt,
-                                        ngx_http_xngin_req_hdr_coding(lcf));
+    ctx->vars_vals = NULL;          /* evaluated once per dispatch */
+    bound = ngx_http_xngin_notify_bound(r, ctx, &opt, 0);
     slim = (ngx_http_xngin_frame_fits(conn, ctx->stream_id, ctx->frame_id,
                                       opt) != NGX_OK);
     if (slim) {

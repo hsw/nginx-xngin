@@ -212,8 +212,9 @@ def test_request_no_coding_no_key_added(stack, raw_backend):
     assert st == 200
     ln = _last_notify(s, "/ce-qn")
     assert "content-encoding" not in _pairs(ln), ln
-    assert wait_stat(s.agents[0], "last_body",
-                     lambda v: v == "plain body\n")
+    want = b"plain body\n".hex()
+    assert wait_stat(s.agents[0], "last_req_body_wire",
+                     lambda v: v == want) == want
 
 
 def _gz_upload(stack, raw_backend, path, extra, chunked=False):
@@ -237,8 +238,8 @@ def _gz_upload(stack, raw_backend, path, extra, chunked=False):
     assert ln.get("body-len") == (None if chunked else len(GZ)), ln
     # the BODY frames carry the coded bytes as received: decoding is
     # the agent's
-    want = GZ.decode(errors="replace")
-    assert wait_stat(s.agents[0], "last_body", lambda v: v == want)
+    assert wait_stat(s.agents[0], "last_req_body_wire",
+                     lambda v: v == GZ.hex()) == GZ.hex()
     return _pairs(ln), ln
 
 
