@@ -179,7 +179,12 @@ python3 -m pytest test/cases -q
   The spare `count++` self-balances (terminate_handler force-resets).
   Same trap after terminal(): ngx_http_xngin_terminal's finalize frees
   `r` — hoist `r != r->main` and `r->connection` into locals BEFORE
-  calling it (resume's post-finalize `r->main` read UAF'd).
+  calling it (resume's post-finalize `r->main` read UAF'd). It can
+  free `c` too: a background subrequest (mirror) finalizes through
+  ngx_http_finalize_connection, and holding the last ref of a finished
+  main request it closes the conn — never post `c->write` after it;
+  hoist `r->background` and use ngx_http_run_posted_requests(c), which
+  stops on `c->destroyed` (ngx_http_free_request sets it, h2 too).
 - Upstream often sends `last_buf` as a standalone EMPTY buf. Dropping
   zero-size bufs loses the terminal flag → write filter postpones the
   chain (< postpone_output) → nothing ever reaches the client. Append a
