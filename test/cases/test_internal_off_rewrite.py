@@ -60,32 +60,36 @@ def _target(i):
     return f"location /t/ {{ {_xng(i)} proxy_pass http://backend; }}\n"
 
 
-# case -> builder(internal) -> (srv_extra, loc_blocks, path). The deny
-# token stays in the part of the URI each rewrite keeps.
+# case -> builder(internal) -> (srv_extra, loc_blocks, client prefix,
+# the URI prefix the rewrite leaves). The test sends the names
+# percent-encoded: only a rewrite that ran puts the decoded form into
+# the agent's `uri` and the backend path, also for the identity one.
 REWRITE_CASES = {
     "last": lambda i: (
         "", f"location /rl/ {{ {_xng(i)} "
-            "rewrite ^/rl/(.*)$ /t/$1 last; }\n" + _target(i), "/rl/"),
+            "rewrite ^/rl/(.*)$ /t/$1 last; }\n" + _target(i),
+        "/rl/", "/t/"),
     "break": lambda i: (
         "", f"location /rb/ {{ {_xng(i)} "
             "rewrite ^/rb/(.*)$ /b/$1 break; "
-            "proxy_pass http://backend; }\n", "/rb/"),
+            "proxy_pass http://backend; }\n", "/rb/", "/b/"),
     "no_flag": lambda i: (
         "", f"location /rn/ {{ {_xng(i)} "
-            "rewrite ^/rn/(.*)$ /t/$1; }\n" + _target(i), "/rn/"),
+            "rewrite ^/rn/(.*)$ /t/$1; }\n" + _target(i), "/rn/", "/t/"),
     "identity": lambda i: (
         "", f"location /ri/ {{ {_xng(i)} "
             "rewrite ^(.*)$ $1 break; "
-            "proxy_pass http://backend; }\n", "/ri/"),
+            "proxy_pass http://backend; }\n", "/ri/", "/ri/"),
     # a location without xngin rewrites into an `off` one
     "last_from_plain": lambda i: (
         "", "location /rp/ { rewrite ^/rp/(.*)$ /t/$1 last; }\n"
-            + _target(i), "/rp/"),
+            + _target(i), "/rp/", "/t/"),
     # server-level rewrite (before any location) and server-level
     # `off` inherited by the target location
     "server": lambda i: (
         f"xngin_internal {i}; rewrite ^/rs/(.*)$ /t/$1;",
-        f"location /t/ {{ {XNG} proxy_pass http://backend; }}\n", "/rs/"),
+        f"location /t/ {{ {XNG} proxy_pass http://backend; }}\n",
+        "/rs/", "/t/"),
 }
 
 
@@ -93,17 +97,19 @@ REWRITE_CASES = {
 @pytest.mark.parametrize("case", list(REWRITE_CASES))
 def test_rewritten_request_inspected(stack, case, internal):
     """a rewritten main request is inspected once in the location it
-    ends up in, under `off` as under `on`: the agent's deny applies and
-    a clean request still reaches the backend"""
-    srv, blocks, prefix = REWRITE_CASES[case](internal)
+    ends up in, under `off` as under `on`: the agent sees the rewritten
+    URI and its deny applies, and a clean request reaches the backend
+    under the rewritten path"""
+    srv, blocks, prefix, to = REWRITE_CASES[case](internal)
     s = stack(agents_rules=[EVIL], timeout="5s", srv_extra=srv,
               loc_blocks=blocks).start()
-    st, body, n, last = _probe(s, prefix + "evil")
+    st, body, n, last = _probe(s, prefix + "%65vil")
     assert (st, n) == (403, 1), (st, body[:80], n, last)
-    assert "evil" in (last or {}).get("uri", ""), last
-    st, body, n, _ = _probe(s, prefix + "ok")
+    assert (last or {}).get("uri") == to + "evil", last
+    st, body, n, last = _probe(s, prefix + "%6Fk")
     assert (st, n) == (200, 1), (st, body[:80], n)
-    assert json.loads(body)["path"].endswith("/ok"), body[:120]
+    assert (last or {}).get("uri") == to + "ok", last
+    assert json.loads(body)["path"] == to + "ok", body[:120]
 
 
 BODY_CASES = {
@@ -142,12 +148,20 @@ HOLD_REWRITE_CASES = {
 }
 
 
+# EVIL plus a response rule: the backend echoes the path, so a request
+# for .../resdeny gets a response body the agent denies with a 409
+EVIL_RES = dict(EVIL, res_rules=[{"match": {"body_contains": "resdeny"},
+                                  "verdict": {"action": "deny",
+                                              "status": 409}}])
+
+
 @pytest.mark.parametrize("case", list(HOLD_REWRITE_CASES))
 def test_rewritten_request_held(stack, case):
     """a rewrite into an `off` hold location (`xngin_response on`) gets
     the whole path: one request NOTIFY whose deny applies, then the
-    held response with its own NOTIFY, Range stripped upstream"""
-    s = stack(agents_rules=[EVIL], timeout="5s",
+    held response with its own NOTIFY, Range stripped upstream, and
+    the agent's response deny replaces the body"""
+    s = stack(agents_rules=[EVIL_RES], timeout="5s",
               loc_blocks=HOLD_REWRITE_CASES[case]).start()
     a = s.agents[0]
     r0 = res_notifies(a.fresh_stats())
@@ -158,6 +172,11 @@ def test_rewritten_request_held(stack, case):
     assert res_notifies(a.fresh_stats()) - r0 == 1
     st, body, n, _ = _probe(s, "/rh/evil")
     assert (st, n) == (403, 1), (st, body[:80], n)
+    r0 = res_notifies(a.fresh_stats())
+    st, body, n, _ = _probe(s, "/rh/resdeny")
+    assert (st, n) == (409, 1), (st, body[:120], n)
+    assert b"resdeny" not in body, body[:120]
+    assert res_notifies(a.fresh_stats()) - r0 == 1
 
 
 @pytest.mark.parametrize("hop", ["try_files_named", "error_page_uri"])
@@ -245,6 +264,10 @@ HOPS = {
         "location /h/ { mirror /evil/m; proxy_pass http://backend; }\n"
         + _uri(x), "/h/x", 2),
     "ssi": _hop_ssi,
+    # after the main response, as a header-only internal redirect
+    "post_action": lambda x, www, rb: (
+        "location /h/ { post_action /evil/pa; "
+        "proxy_pass http://backend; }\n" + _uri(x), "/h/x", 2),
     # a hop whose target rewrites again stays a hop
     "error_page_rewrite": lambda x, www, rb: (
         "location /h/ { root /nonexistent; error_page 404 = /x/a; }\n"
@@ -256,8 +279,9 @@ HOPS = {
         "proxy_pass http://backend; }\n", "/h/x", 1),
 }
 HOP_CASES = list(HOPS)
-# a denied SSI include leaves the main response's status alone
-HOP_STATUS_ON = {"ssi": 200}
+# a denied SSI include or post_action leaves the main response's
+# status alone
+HOP_STATUS_ON = {"ssi": 200, "post_action": 200}
 
 
 def _hop_blocks(hop, x, tmp_path, raw_backend):
@@ -290,8 +314,9 @@ def test_hop_into_off_location_skipped(stack, raw_backend, tmp_path, hop):
     n0 = req_notifies(a.fresh_stats())
     st, _, body = s.request(path, headers=HOP_HDR)
     assert st == 200, (st, body[:120])
-    # a mirror subrequest may still run after the response: wait until
-    # the backend saw it (an inspected one would wait for its verdict)
+    # a mirror subrequest or a post_action may still run after the
+    # response: wait until the backend saw it (an inspected one would
+    # wait for its verdict)
     assert stacklib.poll(lambda: hits(s) - h0, lambda d: d >= nhits,
                          5) >= nhits
     assert req_notifies(a.fresh_stats()) - n0 == 0
@@ -313,7 +338,15 @@ def test_hop_into_on_location_inspected(stack, raw_backend, tmp_path, hop):
     blocks, path, _ = _hop_blocks(hop, _xng("on"), tmp_path, raw_backend)
     s = stack(agents_rules=[EVIL], timeout="5s",
               loc_blocks=blocks + CONTROL).start()
+    a = s.agents[0]
+    n0 = req_notifies(a.fresh_stats())
     st, body, n, last = _probe(s, path, headers=HOP_HDR)
+    if hop == "post_action":
+        # its NOTIFY follows the response
+        n = stacklib.poll(lambda: req_notifies(a.fresh_stats()) - n0,
+                          lambda d: d >= 1, 5)
+        last = a.fresh_stats().get("last_request")
+        assert (last or {}).get("uri") == "/evil/pa", last
     assert (st, n) == (HOP_STATUS_ON.get(hop, 403), 1), (st, body[:120],
                                                          n, last)
     _control(s)
