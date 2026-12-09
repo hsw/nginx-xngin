@@ -312,6 +312,9 @@ Notes:
   the decoded body. An undecodable body
   (unsupported or stacked coding, corrupt, truncated, trailing bytes)
   is denied 403.
+- Request bodies are scanned as received: a coded upload
+  (`Content-Encoding: gzip` and the like) is not decoded, so phase-2
+  rules see the compressed bytes (a known limitation).
 - `zentinel-modsec` is young; its measured CRS gaps (a handful of inert
   operators, `XML:` targets flattened) are documented in its README —
   read them before relying on it for a boundary that matters.

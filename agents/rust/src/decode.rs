@@ -1,10 +1,13 @@
-//! Response body decoding (XNAP v2, SPEC §4.5).
+//! Body decoding (XNAP v2, SPEC §4.2, §4.5).
 //!
-//! `http-response` BODY frames carry the response's wire bytes — the
-//! same bytes the client receives. When `Content-Encoding` applies the
-//! agent decodes itself and owns the policies the engine used to
-//! enforce: bounded decoded size (decompression bombs) and an
-//! undecodable verdict for anything that doesn't decode exactly.
+//! BODY frames carry bodies undecoded: `http-response` ones the
+//! response's wire bytes — the same bytes the client receives — and
+//! `http-request` ones (`xngin_body_inspect`) the client's body with
+//! the transfer framing removed but its `Content-Encoding` still
+//! applied (SPEC §4.1, §4.2). When `Content-Encoding` applies the
+//! agent decodes itself and owns the policies that come with it:
+//! bounded decoded size (decompression bombs) and an undecodable
+//! verdict for anything that doesn't decode exactly.
 //!
 //! [`decode_body`] and [`decode_prefix`] decode a whole held body in
 //! one call; [`StreamDecoder`] decodes a body pushed in pieces as they
@@ -324,8 +327,9 @@ pub fn decode_prefix(enc: Option<&str>, wire: &[u8], cap: usize)
 }
 
 impl Request {
-    /// Decode `self.body` per the response's `content-encoding` header
-    /// (SPEC §4.5). `cap` bounds the decoded size — a wire body under
+    /// Decode `self.body` per the `content-encoding` header in
+    /// `self.headers` (SPEC §4.1, §4.5). `cap` bounds the decoded
+    /// size — a wire body under `xngin_body_max` or
     /// `xngin_res_body_max` may still inflate far past it.
     ///
     /// Exactly one header value carrying one token is decodable;

@@ -186,7 +186,7 @@ v1 is `http-request`:
 | `host`        | STR          | Host header value, may be empty           |
 | `uri`         | STR          | the client's request target, path and query (an absolute-form target's scheme and authority are not included). In a subrequest, and after a `rewrite` or an internal redirect (`try_files`, `index`, `error_page`, a named location), the request's current URI (as rewritten) instead, then `?` and the current args when there are any. The `http-response` NOTIFY (§4.5) always carries the client's target |
 | `http-version`| STR          | `1.0`, `1.1`, `2.0`, `3.0`                |
-| `headers`     | KVL          | lower-cased names; one entry per value    |
+| `headers`     | KVL          | lower-cased names; one entry per value; filtered by `xngin_header_include`/`xngin_header_exclude`; with `xngin_body_inspect on` `content-encoding` is always sent when present |
 | `src-ip`      | IPV4 / IPV6  | client address (after `realip`); absent when it is not an IP address (a Unix-socket client) |
 | `src-port`    | UINT64       | present with `src-ip`                     |
 | `dst-ip`      | IPV4 / IPV6  | local address, best effort; absent on a Unix-socket listener, even when `realip` gives the client an IP address |
@@ -213,12 +213,23 @@ v1 is `http-request`:
 | `body-len`    | UINT64       | declared Content-Length when known        |
 | `body-truncated` | TRUE      | present when the body was not — or will not be — captured in full: it exceeded `xngin_body_max`, no capture ran at all (e.g. a subrequest, which never reads a body), or only a prefix was read before nginx failed the read and `error_page` sent the request here |
 
-`headers` is filtered by `xngin_header_include` / `xngin_header_exclude`
-when configured — sensitive values such as `cookie` and `authorization`
-only cross the wire when the operator allows them. `ja4h-raw` follows
-the same gate (excluded names redact out; `cookie` excluded → the field
-is omitted); `ja4h` itself is a hash and is emitted whether or not
-`cookie` is excluded.
+`headers` is filtered by `xngin_header_include` /
+`xngin_header_exclude` when configured — sensitive values such as
+`cookie` and `authorization` only cross the wire when the operator
+allows them. One name is exempt where the location inspects the
+request body (`xngin_body_inspect on`): there `headers` always carries
+`content-encoding` when the request has one — every value, in order —
+whatever the filters say, because the BODY frames carry the coded body
+(§4.2) and the agent decodes it by that header. Without body
+inspection no BODY frames follow and the filters apply to it as to any
+name. The exempt header counts toward `max-frame-size` like any header
+sent: a NOTIFY it pushes over the cap even without the optional bulk
+fields is not sent, and the step gets the `xngin_fail` policy. The
+`req-headers` copy in the `http-response` NOTIFY (§4.5) has no such
+exemption, so it can lack a `content-encoding` this NOTIFY carried.
+`ja4h-raw` follows the filters, also without the exemption (excluded
+names redact out; `cookie` excluded → the field is omitted); `ja4h`
+itself is a hash and is emitted whether or not `cookie` is excluded.
 `xngin_ja4h_inspect off` drops both fields.
 
 ### 4.2 BODY
@@ -226,6 +237,15 @@ is omitted); `ja4h` itself is a hash and is emitted whether or not
 Payload is raw body bytes. Chunks are arbitrary; `LAST` flag marks the end.
 An agent MAY return a VERDICT before `LAST` (headers-only decision), in which
 case the engine stops sending BODY frames for that stream.
+
+Request BODY frames carry the body with the transfer framing removed
+(HTTP/1.1 chunked, HTTP/2 and HTTP/3 DATA frames) but not decoded: a
+request sent with a `Content-Encoding` (e.g. `gzip`) arrives coded, and
+the NOTIFY `headers` always carry that Content-Encoding (§4.1). The
+engine never decodes a request body: an agent that inspects a coded
+request body decodes it itself, under the rules §4.5 sets for response
+bodies — it bounds the decoded size (`xngin_body_max` caps the coded
+bytes only) and treats what it cannot decode as undecodable.
 
 Bodies without a declared length (HTTP/1.1 `Transfer-Encoding: chunked`,
 HTTP/2 and HTTP/3 DATA without `content-length`) stream through the same
@@ -467,7 +487,7 @@ engine used to enforce:
 | `headers`     | KVL     | response headers, lower-cased names; filtered by `xngin_header_include`/`xngin_header_exclude` except `content-encoding`, which is always sent when present at capture |
 | `content-type`| STR     | response Content-Type, when set; not filtered |
 | `content-length` | UINT64 | response Content-Length, when known; not filtered; absent in a tap when the request carries `Range` and the response is a `200` nginx could range itself, unless the tap copies a live buffered upstream body at the upstream input: that copy starts at byte 0 and this is the full upstream length (a `206` nginx cuts from it carries `FULL_BODY`, §4.5.1) |
-| `req-headers` | KVL     | request headers (filtered), for correlation; dropped when the NOTIFY would exceed `max-frame-size` |
+| `req-headers` | KVL     | request headers (filtered), for correlation; filtered without the `content-encoding` exemption of the `http-request` `headers` (§4.1); dropped when the NOTIFY would exceed `max-frame-size` |
 | `ja4`         | STR     | client JA4, when the ClientHello was captured (`xngin_tls_inspect`) |
 | `ja4one`      | STR     | client JA4one, same rule as `ja4`            |
 | `vars`        | KVL     | the same `xngin_var` set as the request      |
