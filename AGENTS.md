@@ -558,6 +558,21 @@ python3 -m pytest test/cases -q
   (`SSL_set_msg_callback(ssl, NULL)`) — the ctx cb stays installed for
   future conns; only the per-SSL copy drops, so post-handshake records
   (NST, KeyUpdate) stop dispatching for that conn's lifetime.
+- `ngx_http_test_content_type` hashes `r->headers_out.content_type_len`
+  bytes, not the media type. Only `ngx_http_upstream_copy_content_type`
+  shortens that length, and only at `;` + spaces + `charset=` (TAB not
+  skipped). Any other parameter, whitespace before `;`, or a
+  `default_type`/`types` value with parameters keeps the full length,
+  and a module that leaves `content_type_len` 0 never matches. The
+  function caches `content_type_lowcase`/`content_type_hash` for that
+  length in `r->headers_out`; charset, addition, gzip, ssi, sub and
+  xslt read the cache later in the filter chain (autoindex, range,
+  stub_status, image_filter, xslt reset it), so code here must never
+  write the cache with a different length. xngin matches
+  `xngin_response_types` and the hold's SSE/gRPC skip on the media type
+  (`ngx_http_xngin_media_type` / `ngx_http_xngin_test_type`, resp.c),
+  lowercased into a stack copy: `ngx_http_merge_types` builds the list
+  hash with 64-byte buckets, so no entry is longer than 54 bytes.
 - "Was a variable referenced in config?" → `cmcf->variables` (indexed
   vars — every `ngx_http_get_variable_index` caller lands there, incl.
   `ngx_http_compile_complex_value` inside `xngin_var`), NOT

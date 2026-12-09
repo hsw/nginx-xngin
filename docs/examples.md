@@ -372,8 +372,9 @@ Notes:
   behind the tap bytes it has already received.
 - `xngin_enable off` does not stop a tap; `xngin_response off` does.
 - `xngin_response_types` matches the media type before any parameter,
-  case-insensitive. Unlisted, missing or unparseable types pass
-  uninspected; use `*` where response rules enforce.
+  case-insensitive (`nginx -t` warns about an entry with a parameter,
+  which never matches). Unlisted or missing types, and an empty media
+  type such as `;x=y`, pass untapped; use `*` to tap every type.
 - The module never reads a file for the tap. A buffered proxied body
   (a `proxy_cache` miss and a body that spills to a temp file
   included) is copied as nginx reads it from the upstream. With
@@ -437,8 +438,10 @@ most `xngin_res_body_max` raw bytes) goes to the client unchanged, and
 the agent appends one event line to `leaks.jsonl`.
 
 `xngin_response_types` matches the media type before any parameter;
-unlisted, missing or unparseable types pass uninspected (use `*` where
-response rules enforce).
+unlisted or missing types, and an empty media type such as `;x=y`, pass
+untapped, so a leak in a skipped type (`application/problem+json`, a
+backend that echoes a client-chosen type) goes unseen. Use `*` to tap
+every type.
 
 ## 12. Monitoring (xngin_status, Prometheus)
 
