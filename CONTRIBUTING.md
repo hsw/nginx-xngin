@@ -95,6 +95,9 @@ python3 -m pytest test/cases -q -m serial
 - **optional filter modules**: the image_filter and gunzip tap tests
   skip unless nginx is built `--with-http_image_filter_module` (libgd)
   and `--with-http_gunzip_module`; only the CI ASan job builds them.
+- **Angie**: the API tree (`#if (NGX_API)`) and
+  `module/prometheus_xngin.conf` are tested only on Angie with its
+  default `api` and `prometheus` modules (CI `integration (angie)`).
 - **static build**: `--add-module` must land the HTTP_FILTER module in
   the right chain slot; run the suite once with `XNGIN_MODULE_SO=""`
   against a static binary.
