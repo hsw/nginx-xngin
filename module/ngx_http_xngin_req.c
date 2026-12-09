@@ -611,7 +611,10 @@ ngx_http_xngin_body_chain_size(ngx_http_request_t *r)
    Unbuffered (proxy_request_buffering off), the upstream takes
    rb->bufs piece by piece as it reads, and a read that fails or a
    send that fails leaves whatever piece came last: never known to be
-   the start, so no body.  After a spill nginx moves rb->bufs into the
+   the start, so no body.  request_body_no_buffering marks that only
+   until the next read call (an error_page target's proxy resets it);
+   reading_body stays set until the unbuffered read completes.  After
+   a spill nginx moves rb->bufs into the
    temp file and empties it; only a save that completes links the
    file back in front.  A failed read, or a failed final write, leaves
    just the chunks saved since the spill: not the start, so no body */
@@ -620,7 +623,9 @@ ngx_http_xngin_body_chain(ngx_http_request_t *r)
 {
     ngx_http_request_body_t *rb = r->request_body;
 
-    if (rb == NULL || r->request_body_no_buffering) {
+    if (rb == NULL || r->request_body_no_buffering
+        || r->main->reading_body)
+    {
         return NULL;
     }
 

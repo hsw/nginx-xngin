@@ -550,6 +550,50 @@ def test_error_page_hop_forwards_no_raw_body_bytes(stack, trigger):
     assert not stats.get("last_body"), stats
 
 
+def test_second_hop_after_unbuffered_failure_sends_no_body(stack):
+    """An unbuffered read fails mid-upload with a piece from the middle
+    of the body in rb->bufs.  error_page hops to a location without
+    xngin whose buffered proxy resets request_body_no_buffering and
+    fails (502), and a second error_page hops into an inspected
+    location.  Its agent still gets no body: the piece is not the
+    body's start."""
+    recs = {"closer": _Recorder(answer=False), "u": _Recorder()}
+    down = stacklib.free_port()
+    try:
+        main = (f"upstream closer {{ server 127.0.0.1:"
+                f"{recs['closer'].port}; }}\n"
+                f"upstream rec_u {{ server 127.0.0.1:{recs['u'].port}; "
+                f"keepalive 2; }}\n")
+        loc = ("location /u/ { recursive_error_pages on; "
+               "client_body_buffer_size 64k; "
+               + UNBUF.format(codes="400").format(target="@relay")
+               + " }\n"
+               "location @relay { recursive_error_pages on; "
+               "proxy_next_upstream off; error_page 502 = @hop; " + UP +
+               f" proxy_pass http://127.0.0.1:{down}; }}\n"
+               "location @hop { xngin_enable on; xngin_group hop; "
+               "xngin_timeout 3s; xngin_body_inspect on; " + UP +
+               " proxy_pass http://rec_u; }\n")
+        s = stack(agents_rules=[ALLOW, ALLOW], extra_groups={"hop": [1]},
+                  server_suffix=["", " backup"], main_extra=main,
+                  loc_blocks=loc).start()
+        got = _send_parts(s.listen_port, b"/u/x",
+                          [b"5\r\nhello\r\n", MID])
+        raw = recs["u"].settled()
+    finally:
+        for r in recs.values():
+            r.close()
+    assert got.startswith(b"HTTP/1.1 200"), got[:200]
+    hop = b"".join(raw)
+    assert MARK not in hop, hop
+    stats = s.agents[1].fresh_stats()
+    assert stats.get("notifies", 0) == 1, stats
+    assert stats["last_notify"]["uri"] == "/u/x", stats["last_notify"]
+    assert stats["last_notify"].get("body-truncated") is True, stats
+    assert stats.get("bodies", 0) == 0, stats
+    assert not stats.get("last_body"), stats
+
+
 # ---- invalid chunked body on the module's own answers ----
 
 # the body is invalid from its first byte: nginx's discard (or read)

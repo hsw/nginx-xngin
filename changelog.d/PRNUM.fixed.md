@@ -19,7 +19,9 @@
   failed mid-upload, the agent got a piece from the middle of the body
   as if it were its start. Such a hop now gets `body-truncated` with
   no BODY frames
-- With `xngin_body_max 0` and `xngin_body_uninspectable pass`, a
-  location with several `xngin_group` steps announced a body to each
-  agent and never ended it, so each step waited out `xngin_timeout`.
-  The body now ends with one empty BODY frame flagged `LAST|TRUNCATED`
+- With `xngin_body_max 0`, a body nginx had read in full before the
+  NOTIFY (a chunked body under `xngin_body_uninspectable pass` in a
+  location with several `xngin_group` steps, or the body an
+  `error_page` hop inherits) was announced to the agent and never
+  ended, so the step waited out `xngin_timeout`. The body now ends
+  with one empty BODY frame flagged `LAST|TRUNCATED`
