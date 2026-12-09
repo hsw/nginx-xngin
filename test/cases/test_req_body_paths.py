@@ -963,18 +963,30 @@ def test_chained_chunked_body_over_cap_pass(stack, buffer, cap):
         assert stats["last_notify"].get("body-truncated") is True
 
 
-def test_chained_empty_chunked_body_not_truncated(stack):
+@pytest.mark.parametrize("file_only", [False, True])
+def test_chained_empty_chunked_body_not_truncated(stack, file_only):
     """A chunked POST whose body is empty (just the last chunk) into a
     two-step chain: read in full, buffered.  Each step's agent gets the
     whole, empty, body: one empty BODY frame carrying LAST, neither the
-    frame nor the NOTIFY flagged truncated."""
+    frame nor the NOTIFY flagged truncated.  Under
+    client_body_in_file_only nginx creates the temp file but writes
+    nothing to it: the saved last_buf still marks the empty body
+    complete."""
+    extra = "xngin_body_inspect on;"
+    if file_only:
+        extra += (" client_body_in_file_only on;"
+                  " proxy_set_header x-echo-file $request_body_file;")
     s = stack(agents_rules=[ALLOW, ALLOW],
               extra_groups={"s1": [0], "s2": [1]},
               loc_group="xngin_group s1;\n            xngin_group s2;",
-              loc_extra="xngin_body_inspect on;", timeout="2s").start()
+              loc_extra=extra, timeout="2s").start()
     st, _, got = _post_chunked(s.listen_port, b"/p", b"")
     assert st == 200
-    assert json.loads(got)["body"] == ""
+    echo = json.loads(got)
+    assert echo["body"] == ""
+    if file_only:
+        # nginx took its empty-body file-only branch: a temp file exists
+        assert echo["headers"].get("x-echo-file"), echo["headers"]
     for a in s.agents:
         stats = a.fresh_stats()
         assert stats.get("notifies", 0) == 1, stats

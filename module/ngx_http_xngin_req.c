@@ -601,8 +601,9 @@ ngx_http_xngin_body_chain_size(ngx_http_request_t *r)
             size += cl->buf->file_last - cl->buf->file_pos;
 
         } else if (cl->buf->pos != NULL && cl->buf->last != NULL) {
-            /* a data-less buf (the terminal last_buf of a chunked
-               body) has NULL pointers: zero bytes, no subtraction */
+            /* a data-less special buf (the terminal last_buf of a
+               chunked or Content-Length: 0 body) has NULL pointers:
+               zero bytes, no subtraction */
             size += cl->buf->last - cl->buf->pos;
         }
     }
@@ -705,8 +706,10 @@ ngx_http_xngin_body_replaced(ngx_http_request_body_t *rb)
    (rb->bufs NULL) is no empty body.  The NOTIFY then says HAS_BODY
    and an empty LAST ends the stream, so the agent sees the whole,
    empty, body rather than body-truncated.  Content-Length: 0 keeps
-   its headers-only NOTIFY.  With client_body_in_file_only nginx
-   leaves no buf for an empty body: still flagged truncated */
+   its headers-only NOTIFY.  client_body_in_file_only changes nothing
+   here: for an empty body nginx creates the temp file but writes
+   nothing, so the terminal last_buf stays in rb->bufs and no file buf
+   is linked */
 static ngx_uint_t
 ngx_http_xngin_body_present(ngx_http_request_t *r)
 {
