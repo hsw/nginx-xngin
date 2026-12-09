@@ -1023,7 +1023,8 @@ ngx_int_t   ngx_http_xngin_build_notify(ngx_http_request_t *r,
 ngx_int_t   ngx_http_xngin_frame_fits(ngx_http_xngin_conn_t *conn,
                 uint64_t sid, uint64_t fid, size_t payload_len);
 size_t      ngx_http_xngin_notify_bound(ngx_http_request_t *r,
-                ngx_http_xngin_ctx_t *ctx, size_t *slimmable);
+                ngx_http_xngin_ctx_t *ctx, size_t *slimmable,
+                ngx_uint_t coding);
 unsigned    ngx_http_xngin_hdr_pass(ngx_http_xngin_loc_conf_t *lcf,
                 ngx_str_t *key);
 ngx_int_t   ngx_http_xngin_emit_headers(ngx_xnap_wbuf_t *wb,

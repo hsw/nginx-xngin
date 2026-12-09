@@ -61,10 +61,12 @@ ngx_http_xngin_hdr_pass(ngx_http_xngin_loc_conf_t *lcf, ngx_str_t *key)
 }
 
 
-/* the filter gate for emit_headers: with "coding" set (http-response
-   "headers") content-encoding always passes — the agent decodes the
-   BODY frames by it, so a filter hiding it would make the agent
-   inspect compressed bytes as plaintext */
+/* the filter gate for emit_headers: with "coding" set (the
+   http-response "headers" KVL, and the http-request one in a location
+   with xngin_body_inspect on) content-encoding always passes — BODY
+   frames carry the coded bytes and the agent decodes them by it, so a
+   filter hiding it would make the agent inspect compressed bytes as
+   plaintext */
 static unsigned
 ngx_http_xngin_hdr_emit(ngx_http_xngin_loc_conf_t *lcf, ngx_str_t *key,
     ngx_uint_t coding)
@@ -78,6 +80,17 @@ ngx_http_xngin_hdr_emit(ngx_http_xngin_loc_conf_t *lcf, ngx_str_t *key,
     }
 
     return ngx_http_xngin_hdr_pass(lcf, key);
+}
+
+
+/* the "coding" argument for the http-request "headers" KVL: under body
+   inspection the BODY frames carry the coded request body, so
+   content-encoding bypasses the filters.  build_notify and the
+   notify_bound call in dispatch both take it from here */
+static ngx_inline ngx_uint_t
+ngx_http_xngin_req_hdr_coding(ngx_http_xngin_loc_conf_t *lcf)
+{
+    return lcf->body_inspect;
 }
 
 
@@ -328,9 +341,11 @@ ngx_http_xngin_build_notify(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
         ngx_xnap_wbuf_kv_str(wb, "http-version", vbuf, v - vbuf);
     }
 
-    /* request headers as a filtered KVL */
+    /* request headers as a filtered KVL (content-encoding exemption:
+       req_hdr_coding) */
     if (ngx_http_xngin_emit_headers(wb, "headers", &r->headers_in.headers,
-                                    lcf, 0) != NGX_OK)
+                                    lcf, ngx_http_xngin_req_hdr_coding(lcf))
+        != NGX_OK)
     {
         return NGX_ERROR;
     }
@@ -762,10 +777,12 @@ ngx_http_xngin_send_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
    fields a slim NOTIFY drops (ch-raw, quic-tp, ja4h-raw): only those
    the full encode emits and the bound counts, so it is a lower bound
    for what slim saves and bound - *slimmable still bounds the slim
-   NOTIFY */
+   NOTIFY.  "coding" is the emit_headers argument the counted headers
+   KVL is encoded with: req_hdr_coding for the request NOTIFY
+   "headers", 0 for the response NOTIFY "req-headers" */
 size_t
 ngx_http_xngin_notify_bound(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
-    size_t *slimmable)
+    size_t *slimmable, ngx_uint_t coding)
 {
     ngx_list_part_t           *part;
     ngx_table_elt_t           *h;
@@ -803,7 +820,9 @@ ngx_http_xngin_notify_bound(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
         /* only what emit_headers puts on the wire: an excluded header
            would size (and charge to the send queue) a pkt far over
            the encoded frame */
-        if (h[i].hash == 0 || !ngx_http_xngin_hdr_pass(lcf, &h[i].key)) {
+        if (h[i].hash == 0
+            || !ngx_http_xngin_hdr_emit(lcf, &h[i].key, coding))
+        {
             continue;
         }
         bound += h[i].key.len + h[i].value.len + 24;
@@ -1165,7 +1184,8 @@ ngx_http_xngin_dispatch(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
        dropped and the slim NOTIFY goes into a new pkt; when those
        fields alone exceed the cap the full one can never fit, so
        slim is encoded straight away */
-    bound = ngx_http_xngin_notify_bound(r, ctx, &opt);
+    bound = ngx_http_xngin_notify_bound(r, ctx, &opt,
+                                        ngx_http_xngin_req_hdr_coding(lcf));
     slim = (ngx_http_xngin_frame_fits(conn, ctx->stream_id, ctx->frame_id,
                                       opt) != NGX_OK);
     if (slim) {

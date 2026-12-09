@@ -11,6 +11,8 @@ import http.client
 import ssl
 import time
 
+import stacklib
+
 ALLOW = {"default": {"action": "allow"}, "rules": []}
 
 BIG_HDRS = "large_client_header_buffers 4 32k;"
@@ -181,3 +183,65 @@ def test_excluded_header_not_charged_to_send_queue(stack):
     for _ in range(20):
         assert s.request("/pad", headers={"x-pad": "p" * 20000})[0] == 200
     assert s.status()["groups"][0]["shed"] == shed
+
+
+def test_excluded_content_encoding_not_charged_to_tap_notify(stack):
+    """the response NOTIFY's req-headers never carry an excluded
+    Content-Encoding, body inspection or not, so it must not size the
+    NOTIFY's send pkt: with send_queue 12k a tap may queue a pkt under
+    6k (half the mark: the group also serves blocking steps).  The
+    NOTIFY fits a 4 KiB pkt; a 6000-byte excluded Content-Encoding
+    counted in its bound would take an 8 KiB one and drop the tap"""
+    s = stack(agents_rules=[ALLOW], srv_extra=BIG_HDRS,
+              group_extra="send_queue 12k;",
+              loc_blocks="location /tap/ { xngin_response async; "
+                         "xngin_response_group waf; "
+                         "xngin_body_inspect on; "
+                         "xngin_header_exclude content-encoding; "
+                         "proxy_pass http://backend; }\n").start()
+    st, _, _ = s.request("/tap/ce", headers={"Content-Encoding": "g" * 6000})
+    assert st == 200
+
+    def tap(g):
+        return g["tap_sent"] + g["tap_dropped"] >= 1
+
+    g = stacklib.poll(lambda: s.status()["groups"][0], tap, 2.0)
+    assert g["tap_sent"] == 1 and g["tap_dropped"] == 0, g
+
+
+def test_long_content_encoding_under_body_inspect(stack):
+    """under body inspection Content-Encoding passes
+    `xngin_header_exclude content-encoding` and counts toward the cap
+    like any header that is sent: a ~9 KiB one still reaches the agent,
+    a ~20 KiB one puts the NOTIFY over the cap, so the step fails
+    (503 under fail close) with no NOTIFY sent and the agent conn kept.
+    Without body inspection the exclude applies and the same 20 KiB
+    header never reaches the NOTIFY"""
+    ex = "xngin_header_exclude content-encoding;"
+    s = stack(agents_rules=[ALLOW], srv_extra=BIG_HDRS,
+              loc_extra="xngin_body_inspect on; " + ex,
+              loc_blocks="location /plain/ { xngin_enable on; "
+                         "xngin_group waf; xngin_fail close; "
+                         f"{ex} proxy_pass http://backend; }}\n").start()
+    a = s.agents[0]
+    assert s.request("/before")[0] == 200
+    _notify_for(a, "/before")
+    conns = a.fresh_stats()["conns"]
+
+    ce9 = "g" * 9000
+    assert s.request("/ce9", headers={"Content-Encoding": ce9})[0] == 200
+    n = _notify_for(a, "/ce9")
+    assert [h[1] for h in n["headers"]
+            if h[0] == "content-encoding"] == [ce9]
+
+    ce20 = "g" * 20000
+    assert s.request("/ce20", headers={"Content-Encoding": ce20})[0] == 503
+
+    assert s.request("/plain/ce20",
+                     headers={"Content-Encoding": ce20})[0] == 200
+    n = _notify_for(a, "/plain/ce20")
+    assert all(h[0] != "content-encoding" for h in n["headers"])
+
+    _conn_survived(s, a, conns)
+    # /before, /ce9, /plain/ce20 and /after: none for /ce20
+    assert a.fresh_stats()["notifies"] == 4

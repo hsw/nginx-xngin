@@ -3896,7 +3896,8 @@ ngx_http_xngin_resp_notify(ngx_http_request_t *r,
     ngx_xnap_wbuf_kv_ip(wb, "src-ip", r->connection->sockaddr);
 
     /* response headers as a filtered KVL; content-encoding bypasses
-       the filters */
+       the filters, as in the request NOTIFY "headers" under body
+       inspection */
     if (ngx_http_xngin_emit_headers(wb, "headers", &r->headers_out.headers,
                                     lcf, 1) != NGX_OK)
     {
@@ -4022,8 +4023,9 @@ ngx_http_xngin_resp_notify_bound(ngx_http_request_t *r)
     size_t            bound;
 
     /* no ctx: resp_notify never emits ja4h/ja4h-raw, so the request-
-       side bound must not compute JA4H just to size them */
-    bound = ngx_http_xngin_notify_bound(r, NULL, NULL);
+       side bound must not compute JA4H just to size them.  coding 0:
+       "req-headers" applies the filters to content-encoding too */
+    bound = ngx_http_xngin_notify_bound(r, NULL, NULL, 0);
 
     part = &r->headers_out.headers.part;
     h = part->elts;
