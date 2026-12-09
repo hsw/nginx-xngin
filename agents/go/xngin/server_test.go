@@ -1018,21 +1018,46 @@ type panickyError struct{}
 
 func (panickyError) Error() string { panic("Error boom") }
 
+// nilPanicError is an error whose Error method panics with nil.
+type nilPanicError struct{}
+
+func (nilPanicError) Error() string {
+	var v any
+	panic(v)
+}
+
 // The log line of a recovered panic never formats the panic value with
 // %v: a value fmt would recurse on (a String method that formats its
 // own type, a self-referential slice) is logged by its type, or the
 // agent would crash on the log line. Strings and errors keep their
-// text, cut to panicTextMax bytes.
+// text, cut to panicTextMax bytes, with line breaks escaped so that one
+// panic is one log line. An Error method that panics leaves the error's
+// type, also with a nil panic under GODEBUG=panicnil=1, where recover
+// returns nil.
 func TestPanicLogNeverFormatsValue(t *testing.T) {
+	for _, compat := range []bool{false, true} {
+		t.Run(fmt.Sprint("panicnil=", compat), func(t *testing.T) {
+			if compat {
+				panicNilCompat(t)
+			}
+			testPanicLogNeverFormatsValue(t)
+		})
+	}
+}
+
+func testPanicLogNeverFormatsValue(t *testing.T) {
 	loop := []any{nil}
 	loop[0] = loop
 	long := strings.Repeat("x", 3*panicTextMax)
 	values := map[string]any{
-		"stringer": recursiveStringer{},
-		"loop":     loop,
-		"error":    errors.New("bad input"),
-		"errpanic": panickyError{},
-		"long":     long,
+		"stringer":  recursiveStringer{},
+		"loop":      loop,
+		"error":     errors.New("bad input"),
+		"errpanic":  panickyError{},
+		"errnil":    nilPanicError{},
+		"long":      long,
+		"multiline": "line one\r\nline two\n",
+		"errlines":  errors.New("bad\ninput"),
 	}
 	logs := &lockedBuf{}
 	srv := &Server{Logger: log.New(logs, "", 0), Handler: HandlerFunc(
@@ -1053,11 +1078,14 @@ func TestPanicLogNeverFormatsValue(t *testing.T) {
 		}
 	}
 	want := map[string]string{
-		"stringer": "panic: value of type xngin.recursiveStringer\n",
-		"loop":     "panic: value of type []interface {}\n",
-		"error":    "panic: bad input\n",
-		"errpanic": "panic: xngin.panickyError (Error panicked)\n",
-		"long":     "panic: " + long[:panicTextMax] + "...\n",
+		"stringer":  "panic: value of type xngin.recursiveStringer\n",
+		"loop":      "panic: value of type []interface {}\n",
+		"error":     "panic: bad input\n",
+		"errpanic":  "panic: xngin.panickyError (Error panicked)\n",
+		"errnil":    "panic: xngin.nilPanicError (Error panicked)\n",
+		"long":      "panic: " + long[:panicTextMax] + "...\n",
+		"multiline": `panic: line one\r\nline two\n` + "\n",
+		"errlines":  `panic: bad\ninput` + "\n",
 	}
 	lines := func(out string) bool {
 		for id, w := range want {
@@ -1074,6 +1102,71 @@ func TestPanicLogNeverFormatsValue(t *testing.T) {
 	}
 	if out := logs.String(); !lines(out) {
 		t.Fatalf("log lines missing, want %q in:\n%s", want, out)
+	}
+}
+
+// blockingError is an error whose Error method counts its calls and
+// blocks until release is closed.
+type blockingError struct {
+	calls   *atomic.Int64
+	release chan struct{}
+}
+
+func (e blockingError) Error() string {
+	e.calls.Add(1)
+	<-e.release
+	return "blocked"
+}
+
+// goroutineID returns the calling goroutine's number, as stacks print it.
+func goroutineID() string {
+	buf := make([]byte, 64)
+	buf = buf[:runtime.Stack(buf, false)]
+	return strings.Fields(string(buf))[1]
+}
+
+// goroutineAlive reports whether goroutine id still exists.
+func goroutineAlive(id string) bool {
+	buf := make([]byte, 1<<16)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			return strings.Contains("\n"+string(buf[:n]),
+				"\ngoroutine "+id+" [")
+		}
+		buf = make([]byte, 2*len(buf))
+	}
+}
+
+// Without a Logger the panic value is never formatted: its Error method
+// (the caller's code, which may block) is not called for a line nobody
+// logs, and the stream's goroutine ends once the deny is out.
+func TestPanicNoLoggerNeverFormats(t *testing.T) {
+	var calls atomic.Int64
+	release := make(chan struct{})
+	defer close(release)
+	gid := make(chan string, 1)
+	srv := &Server{Handler: HandlerFunc(
+		func(context.Context, *Request) (*Verdict, error) {
+			gid <- goroutineID()
+			panic(blockingError{&calls, release})
+		})}
+	a, ch, _ := tapConn(t, srv)
+	send(t, a, idNotify(1, 0, "boom"))
+	if f := awaitFrame(t, ch, FrameVerdict); !isAgentError(t, f) {
+		t.Fatal("not agentError()")
+	}
+	id := <-gid
+	deadline := time.Now().Add(2 * time.Second)
+	for goroutineAlive(id) {
+		if time.Now().After(deadline) {
+			t.Fatalf("stream goroutine still running, Error called %d times",
+				calls.Load())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if n := calls.Load(); n != 0 {
+		t.Fatalf("Error called %d times without a Logger", n)
 	}
 }
 
@@ -1128,24 +1221,29 @@ func TestPanicLogBlockedReleasesStream(t *testing.T) {
 }
 
 // panicConn is a conn that fails on demand. The Write numbered panicAt
-// (from 1) panics, with nil when nilPanic is set, once hold (when set)
-// is closed; entered, when set, gets a token as each Write starts.
-// Close, when closeGate is set, sends a token on closing and waits for
-// closeGate before it closes the conn. closePanic makes Close close the
-// conn and then panic; readPanic and addrPanic make Read and RemoteAddr
-// panic.
+// (from 1) panics, with nil when nilPanic is set, or calls
+// runtime.Goexit when goexit is set, once hold (when set) is closed;
+// entered, when set, gets a token as each Write starts. Close, when
+// closeGate is set, sends a token on closing and waits for closeGate
+// before it closes the conn. closePanic makes Close close the conn and
+// then panic, closeEarly makes it panic without closing the conn;
+// readPanic and addrPanic make Read and RemoteAddr panic, and addr,
+// when set, is RemoteAddr's.
 type panicConn struct {
 	net.Conn
 	writes     atomic.Int64
 	panicAt    int64
 	nilPanic   bool
+	goexit     bool
 	entered    chan struct{}
 	hold       chan struct{}
 	closing    chan struct{}
 	closeGate  chan struct{}
 	closePanic bool
+	closeEarly bool
 	readPanic  bool
 	addrPanic  bool
+	addr       net.Addr
 	addrCalls  atomic.Int64
 }
 
@@ -1157,6 +1255,9 @@ func (c *panicConn) Write(b []byte) (int, error) {
 	if n == c.panicAt {
 		if c.hold != nil {
 			<-c.hold
+		}
+		if c.goexit {
+			runtime.Goexit()
 		}
 		var v any = "write boom"
 		if c.nilPanic {
@@ -1179,6 +1280,9 @@ func (c *panicConn) Close() error {
 		c.closing <- struct{}{}
 		<-c.closeGate
 	}
+	if c.closeEarly {
+		panic("close boom")
+	}
 	err := c.Conn.Close()
 	if c.closePanic {
 		panic("close boom")
@@ -1191,6 +1295,9 @@ func (c *panicConn) RemoteAddr() net.Addr {
 	if c.addrPanic {
 		panic("addr boom")
 	}
+	if c.addr != nil {
+		return c.addr
+	}
 	return c.Conn.RemoteAddr()
 }
 
@@ -1199,14 +1306,18 @@ func (c *panicConn) RemoteAddr() net.Addr {
 // serveConn returns, with no crash, both for a verdict and for the deny
 // that answers a panicking handler. A frame queued behind the failed
 // write never goes out: the write may have left part of a frame on the
-// wire. A nil panic (GODEBUG=panicnil=1) fails the write too, and a
-// Close that panics in turn is contained.
+// wire. A nil panic (GODEBUG=panicnil=1) and a runtime.Goexit fail the
+// write too — a Goexit in the deny's write still releases the stream,
+// or serveConn would wait for it forever. A Close that panics in turn
+// is contained, and one that panics before closing the conn expires
+// its deadline instead, so serveConn's Read still returns.
 func TestConnWritePanicClosesConn(t *testing.T) {
 	panicky := failingCallbacks{handle: func() { panic("boom") }}
 	for _, tc := range []struct {
 		name                       string
 		h                          Handler
 		queued, nilPanic, badClose bool
+		goexit, closeEarly         bool
 	}{
 		{name: "verdict", h: failingCallbacks{}},
 		{name: "panic deny", h: panicky},
@@ -1214,8 +1325,16 @@ func TestConnWritePanicClosesConn(t *testing.T) {
 		{name: "panic deny, frame queued", h: panicky, queued: true},
 		{name: "verdict, nil panic", h: failingCallbacks{}, nilPanic: true},
 		{name: "panic deny, nil panic", h: panicky, nilPanic: true},
+		{name: "verdict, Goexit", h: failingCallbacks{}, goexit: true},
+		{name: "panic deny, Goexit", h: panicky, goexit: true},
+		{name: "verdict, frame queued, Goexit", h: failingCallbacks{},
+			queued: true, goexit: true},
 		{name: "verdict, Close panics", h: failingCallbacks{},
 			badClose: true},
+		{name: "verdict, Close panics before closing",
+			h: failingCallbacks{}, closeEarly: true},
+		{name: "panic deny, Goexit, Close panics before closing",
+			h: panicky, goexit: true, closeEarly: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.nilPanic {
@@ -1225,7 +1344,8 @@ func TestConnWritePanicClosesConn(t *testing.T) {
 			defer a.Close()
 			// write 1 is AGENT_HELLO, write 2 the stream's verdict
 			c := &panicConn{Conn: b, panicAt: 2, nilPanic: tc.nilPanic,
-				closePanic: tc.badClose, entered: make(chan struct{}, 8)}
+				goexit: tc.goexit, closePanic: tc.badClose,
+				closeEarly: tc.closeEarly, entered: make(chan struct{}, 8)}
 			if tc.queued {
 				c.hold = make(chan struct{})
 			}
@@ -1251,19 +1371,34 @@ func TestConnWritePanicClosesConn(t *testing.T) {
 				}
 				close(c.hold)
 			}
-			select {
-			case f, ok := <-ch:
-				if ok {
+			if tc.closeEarly {
+				// the conn stays open: only serveConn ends
+				select {
+				case <-served:
+				case <-time.After(2 * time.Second):
+					t.Fatal("serveConn did not return")
+				}
+				select {
+				case f := <-ch:
 					t.Fatalf("frame type %x sid %d after the failed write",
 						f.Type, f.SID)
+				default:
 				}
-			case <-time.After(2 * time.Second):
-				t.Fatal("conn not closed after a panicking write")
-			}
-			select {
-			case <-served:
-			case <-time.After(2 * time.Second):
-				t.Fatal("serveConn did not return")
+			} else {
+				select {
+				case f, ok := <-ch:
+					if ok {
+						t.Fatalf("frame type %x sid %d after the failed "+
+							"write", f.Type, f.SID)
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatal("conn not closed after a panicking write")
+				}
+				select {
+				case <-served:
+				case <-time.After(2 * time.Second):
+					t.Fatal("serveConn did not return")
+				}
 			}
 			if n := c.writes.Load(); n != 2 {
 				t.Fatalf("%d writes, want 2", n)
@@ -1298,22 +1433,24 @@ func readUntilClosed(a net.Conn) ([]Frame, error) {
 
 // A Write that panics in the writer goroutine (frames queued behind a
 // write in flight, sent alone or as one batch) releases the writer
-// claim and closes the conn instead of crashing the agent; so does a
-// nil panic under GODEBUG=panicnil=1. A frame enqueued after the
-// failure, before the conn is closed, is dropped, not written after
-// the failed one.
+// claim and closes the conn instead of crashing the agent; so do a nil
+// panic under GODEBUG=panicnil=1 and a runtime.Goexit. A frame
+// enqueued after the failure, before the conn is closed, is dropped,
+// not written after the failed one.
 func TestWriteQueueRunWritePanic(t *testing.T) {
 	for _, tc := range []struct {
-		queued   int
-		nilPanic bool
-	}{{1, false}, {2, false}, {1, true}, {2, true}} {
-		t.Run(fmt.Sprint(tc.queued, tc.nilPanic), func(t *testing.T) {
+		queued           int
+		nilPanic, goexit bool
+	}{{1, false, false}, {2, false, false}, {1, true, false},
+		{2, true, false}, {1, false, true}, {2, false, true}} {
+		t.Run(fmt.Sprint(tc.queued, tc.nilPanic, tc.goexit), func(t *testing.T) {
 			if tc.nilPanic {
 				panicNilCompat(t)
 			}
 			a, b := net.Pipe()
 			defer a.Close()
 			c := &panicConn{Conn: b, panicAt: 2, nilPanic: tc.nilPanic,
+				goexit:    tc.goexit,
 				entered:   make(chan struct{}, 8),
 				closing:   make(chan struct{}, 1),
 				closeGate: make(chan struct{})}
@@ -1364,17 +1501,30 @@ func TestWriteQueueRunWritePanic(t *testing.T) {
 	}
 }
 
+// testAddr is a net.Addr with a given String.
+type testAddr string
+
+func (testAddr) Network() string  { return "test" }
+func (a testAddr) String() string { return string(a) }
+
 // A conn whose Read panics ends its serveConn without a crash, and so
 // do a RemoteAddr and a Close that panic in turn. With a Logger the
-// panic is logged, the address as "unknown"; without one RemoteAddr is
-// never called.
+// panic is logged, the address as "unknown" (or with its line breaks
+// escaped); without one RemoteAddr is never called.
 func TestConnReadPanicContained(t *testing.T) {
-	for _, logged := range []bool{false, true} {
-		t.Run(fmt.Sprint(logged), func(t *testing.T) {
+	for _, tc := range []struct {
+		logged bool
+		addr   string
+	}{{false, ""}, {true, ""}, {true, "host\r\nxngin: forged"}} {
+		t.Run(fmt.Sprint(tc.logged, tc.addr != ""), func(t *testing.T) {
+			logged := tc.logged
 			a, b := net.Pipe()
 			defer a.Close()
-			c := &panicConn{Conn: b, readPanic: true, addrPanic: true,
-				closePanic: true}
+			c := &panicConn{Conn: b, readPanic: true,
+				addrPanic: tc.addr == "", closePanic: true}
+			if tc.addr != "" {
+				c.addr = testAddr(tc.addr)
+			}
 			logs := &lockedBuf{}
 			srv := &Server{Handler: failingCallbacks{}}
 			if logged {
@@ -1391,6 +1541,10 @@ func TestConnReadPanicContained(t *testing.T) {
 				t.Fatal("serveConn did not return")
 			}
 			want := "xngin: connection unknown: panic: read boom\n"
+			if tc.addr != "" {
+				want = `xngin: connection host\r\nxngin: forged: ` +
+					"panic: read boom\n"
+			}
 			if got := logs.String(); logged && !strings.HasPrefix(got, want) {
 				t.Fatalf("log %q, want it to start %q", got, want)
 			}

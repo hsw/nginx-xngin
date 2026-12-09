@@ -4,7 +4,8 @@
   `xngin_fail` says (under blocking inspection a request that panics
   the agent no longer passes under fail open; an async inspection only
   logs the verdict, a response tap only stops its copy), then logged
-  through `Server.Logger`, with its stack at most once a minute. A
+  as one line through `Server.Logger`, with its stack at most once a
+  minute. A
   `runtime.Goexit` in a handler is answered the same way
 - Go SDK: a panic inside a body decoder (`DecodeBody`, `DecodePrefix`,
   `Request.DecodedBody`, `Request.DecodedPrefix`) went up to the
@@ -13,7 +14,8 @@
 - Go SDK: a conn whose `Write` or `Close` panicked crashed the agent
   (a `Write` panic could instead leave the conn's writer stuck so that
   no later verdict went out), as did a `RemoteAddr` that panicked while
-  a connection's panic was logged. A write that panics now counts as
-  failed and that conn is closed. After a failed write of any kind,
+  a connection's panic was logged. A write that panics or calls
+  `runtime.Goexit` now counts as failed and that conn is closed (its
+  deadline expired when `Close` panics before closing it). After a failed write of any kind,
   the frames queued behind it are dropped rather than sent after a
   part-written frame

@@ -222,11 +222,12 @@ type Server struct {
 	TLSConfig *tls.Config
 	// Logger gets errors and recovered panics: one line per panic,
 	// with its stack at most once a minute. A panic value is logged by
-	// its text when it is a string or an error, else by its type only.
-	// Writes are synchronous, so a Logger must not block: one that does
+	// its text when it is a string or an error (line breaks escaped),
+	// else by its type only. Writes are synchronous, so a Logger must not block: one that does
 	// stalls the code that logs (a panicking stream logs after its
 	// verdict and its release).
-	// nil -> silent, panic logs included.
+	// nil -> silent, panic logs included: a panic value's Error method
+	// is then never called.
 	Logger *log.Logger
 
 	connsMu sync.Mutex
@@ -269,23 +270,31 @@ const panicTextMax = 1024
 // a String method that formats its own receiver, until the stack
 // overflows — a fatal error no recover stops. A string is logged as
 // is, an error by its Error method; any other value by its type only.
-// The text is cut to panicTextMax bytes. An Error method that panics
-// is caught; one that never returns or recurses is not, as in any
-// other log line that prints that error.
+// The text is one line (logText). An Error method that panics, with
+// nil under GODEBUG=panicnil=1 too, leaves its type and "Error
+// panicked"; one that never returns or recurses is not caught, as in
+// any other log line that prints that error.
 func panicText(v any) (text string) {
 	switch x := v.(type) {
 	case string:
-		text = x
+		return logText(x)
 	case error:
-		defer func() {
-			if recover() != nil {
-				text = fmt.Sprintf("%T (Error panicked)", x)
-			}
-		}()
-		text = x.Error()
+		// set before Error runs: if it does not return, this stays
+		text = fmt.Sprintf("%T (Error panicked)", x)
+		defer func() { _ = recover() }()
+		return logText(x.Error())
 	default:
 		return fmt.Sprintf("value of type %T", v)
 	}
+}
+
+// logLineBreaks escapes the line breaks of a log text.
+var logLineBreaks = strings.NewReplacer("\r", `\r`, "\n", `\n`)
+
+// logText makes a caller-supplied text one bounded log line: cut to
+// panicTextMax bytes (at a rune boundary, "..." appended), then CR and
+// LF escaped as \r and \n, so one message cannot pass for several.
+func logText(text string) string {
 	if len(text) > panicTextMax {
 		i := panicTextMax
 		for i > 0 && !utf8.RuneStart(text[i]) {
@@ -293,7 +302,7 @@ func panicText(v any) (text string) {
 		}
 		text = text[:i] + "..."
 	}
-	return text
+	return logLineBreaks.Replace(text)
 }
 
 // agentError is the verdict for a stream whose callback failed: it
@@ -414,25 +423,7 @@ func (q *writeQueue) enqueue(b []byte) {
 		// ordered first because the queue is empty.
 		q.writing = true
 		q.mu.Unlock()
-
-		err := q.writeOne(b)
-		marshalPool.Put(b[:0])
-
-		q.mu.Lock()
-		q.writing = false
-		if err != nil {
-			q.shutLocked()
-		} else if len(q.queue) > 0 {
-			// run() may have skipped a wake while we held the claim
-			select {
-			case q.wake <- struct{}{}:
-			default:
-			}
-		}
-		q.mu.Unlock()
-		if err != nil {
-			closeConn(q.c) // unblock the reader so serveConn returns
-		}
+		q.write(b, nil)
 		return
 	}
 	q.queue = append(q.queue, b)
@@ -463,72 +454,70 @@ func (q *writeQueue) run() {
 		q.queue = nil
 		q.mu.Unlock()
 
-		var err error
+		var ok bool
 		if len(batch) == 1 {
-			err = q.writeOne(batch[0])
+			ok = q.write(batch[0], nil)
 		} else {
-			err = q.writeBatch(batch)
+			ok = q.write(nil, batch)
 		}
-		for _, b := range batch {
-			marshalPool.Put(b[:0])
-		}
-
-		q.mu.Lock()
-		q.writing = false
-		if err != nil {
-			q.shutLocked()
-		}
-		q.mu.Unlock()
-		if err != nil {
-			closeConn(q.c) // unblock the reader so serveConn returns
+		if !ok {
 			return
 		}
 	}
 }
 
-// errWritePanic is a conn write that panicked.
-var errWritePanic = errors.New("xngin: conn write panicked")
-
-// writeOne and writeBatch write to the conn, which comes from the
-// caller's net.Listener: a Write that panics (a nil panic under
-// GODEBUG=panicnil=1 included) is a failed write. The caller then shuts
-// the queue and closes the conn, as for a write error, instead of a
-// crash (in run() or in a stream's deferred recover) or a claim left
-// set that strands every later frame.
-func (q *writeQueue) writeOne(b []byte) (err error) {
-	finished := false
+// write writes one frame b, or a batch when batch is not nil, under
+// the writer claim the caller took, then returns the buffers to the
+// pool and releases the claim. The conn is the caller's (Serve takes
+// any net.Listener), so all of that is deferred: a Write that panics
+// (with nil under GODEBUG=panicnil=1 too) or calls runtime.Goexit is a
+// failed write, not a crash or a claim left set that strands every
+// later frame. A failed write shuts the queue before the claim is
+// released — it may have left part of a frame on the wire, so no
+// other frame may follow it — and closes the conn so serveConn
+// returns. write reports whether the write succeeded.
+func (q *writeQueue) write(b []byte, batch [][]byte) (ok bool) {
 	defer func() {
 		_ = recover()
-		if !finished {
-			err = errWritePanic
+		if batch == nil {
+			marshalPool.Put(b[:0])
+		}
+		for _, b := range batch {
+			marshalPool.Put(b[:0])
+		}
+		q.mu.Lock()
+		q.writing = false
+		if !ok {
+			q.shutLocked()
+		} else if len(q.queue) > 0 {
+			// run() may have skipped a wake while the claim was held
+			select {
+			case q.wake <- struct{}{}:
+			default:
+			}
+		}
+		q.mu.Unlock()
+		if !ok {
+			closeConn(q.c)
 		}
 	}()
-	_, err = q.c.Write(b)
-	finished = true
-	return err
-}
-
-func (q *writeQueue) writeBatch(batch [][]byte) (err error) {
-	finished := false
-	defer func() {
-		_ = recover()
-		if !finished {
-			err = errWritePanic
-		}
-	}()
-	// WriteTo consumes the slice it is given; pass a copy so the
-	// originals stay whole for the caller's pool return.
-	v := make(net.Buffers, len(batch))
-	copy(v, batch)
-	_, err = v.WriteTo(q.c)
-	finished = true
-	return err
+	var err error
+	if batch == nil {
+		_, err = q.c.Write(b)
+	} else {
+		// WriteTo consumes the slice it is given; pass a copy so the
+		// originals stay whole for the pool return.
+		v := make(net.Buffers, len(batch))
+		copy(v, batch)
+		_, err = v.WriteTo(q.c)
+	}
+	ok = err == nil
+	return ok
 }
 
 // shutLocked closes the queue, q.mu held: queued frames are dropped,
 // later enqueues drop theirs, and run() stops. A failed write calls it
-// before it releases the writer claim: the write may have left part of
-// a frame on the wire, so no other frame may follow it.
+// before it releases the writer claim (write).
 func (q *writeQueue) shutLocked() {
 	if q.closed {
 		return
@@ -549,18 +538,29 @@ func (q *writeQueue) close() {
 }
 
 // closeConn closes a conn the caller's net.Listener gave. A Close that
-// panics is ignored, as a Write that panics is a failed write.
+// does not return (it panics, with nil under GODEBUG=panicnil=1 too,
+// or calls runtime.Goexit) may have left the transport open, with
+// serveConn blocked in Read on it: the conn's deadline is then set to
+// now, best effort, which fails that Read and any Write.
 func closeConn(c net.Conn) {
-	defer func() { _ = recover() }()
+	closed := false
+	defer func() {
+		_ = recover()
+		if !closed {
+			defer func() { _ = recover() }()
+			c.SetDeadline(time.Now())
+		}
+	}()
 	c.Close()
+	closed = true
 }
 
-// remoteAddr names a conn in a log line; "unknown" when its RemoteAddr
-// is nil or RemoteAddr or String panics.
+// remoteAddr names a conn in a log line (logText); "unknown" when its
+// RemoteAddr is nil or RemoteAddr or String panics.
 func remoteAddr(c net.Conn) (addr string) {
 	addr = "unknown"
 	defer func() { _ = recover() }()
-	return c.RemoteAddr().String()
+	return logText(c.RemoteAddr().String())
 }
 
 func (s *Server) serveConn(c net.Conn) {
@@ -756,10 +756,21 @@ func (s *Server) streamTask(st *streamState, sid uint64, hasBody bool,
 		// answer and release the stream before logging: a slow Logger
 		// must hold back neither the verdict nor the handler's context
 		// nor serveConn's teardown. The panicking frames stay on the
-		// stack for logPanic: this deferred call is still running.
-		s.sendVerdict(wq, sid, agentError())
-		st.cancel()
-		wg.Done()
+		// stack for logPanic: this deferred call is still running. The
+		// release is deferred around the send: a conn Write that calls
+		// runtime.Goexit ends this goroutine inside it.
+		func() {
+			defer func() {
+				st.cancel()
+				wg.Done()
+			}()
+			s.sendVerdict(wq, sid, agentError())
+		}()
+		if s.Logger == nil {
+			// panicText may call the panic value's Error method: not
+			// for a line nobody logs
+			return
+		}
 		if r != nil {
 			s.logPanic("xngin: sid %d: panic: %s", sid, panicText(r))
 		} else {
