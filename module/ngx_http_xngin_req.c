@@ -6,9 +6,9 @@ void         ngx_http_xngin_fail(ngx_http_xngin_ctx_t *ctx,
 static ngx_int_t ngx_http_xngin_chain_next(ngx_http_request_t *r,
                 ngx_http_xngin_ctx_t *ctx,
                 ngx_http_xngin_loc_conf_t *lcf);
-static ngx_int_t ngx_http_xngin_body_in_mem(ngx_http_request_t *r);
-static ngx_int_t ngx_http_xngin_body_partial(ngx_http_request_t *r);
+static size_t ngx_http_xngin_body_chain_size(ngx_http_request_t *r);
 static ngx_chain_t *ngx_http_xngin_body_chain(ngx_http_request_t *r);
+static ngx_int_t ngx_http_xngin_body_partial(ngx_http_request_t *r);
 static ngx_int_t ngx_http_xngin_hdr_set(ngx_http_request_t *r,
                 ngx_str_t *name, ngx_str_t *value);
 ngx_int_t    ngx_http_xngin_hdr_unset(ngx_http_request_t *r,
@@ -553,7 +553,8 @@ ngx_http_xngin_build_notify(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
     {
         unsigned has_body;
 
-        has_body = ctx->body_stream || ngx_http_xngin_body_in_mem(r);
+        has_body = ctx->body_stream
+                   || ngx_http_xngin_body_chain_size(r) != 0;
 
         if (lcf->body_inspect
             && (r->headers_in.content_length_n > (off_t) lcf->body_max
@@ -583,32 +584,32 @@ ngx_http_xngin_build_notify(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
 }
 
 
-static ngx_int_t
-ngx_http_xngin_body_in_mem(ngx_http_request_t *r)
+static size_t
+ngx_http_xngin_body_chain_size(ngx_http_request_t *r)
 {
+    size_t        size = 0;
     ngx_chain_t  *cl;
 
     for (cl = ngx_http_xngin_body_chain(r); cl; cl = cl->next) {
         if (cl->buf == NULL) {
             continue;
         }
-        if (cl->buf->in_file
-            ? cl->buf->file_last > cl->buf->file_pos
-            : cl->buf->last > cl->buf->pos)
-        {
-            return 1;
-        }
+        size += cl->buf->in_file
+                ? (size_t) (cl->buf->file_last - cl->buf->file_pos)
+                : (size_t) (cl->buf->last - cl->buf->pos);
     }
 
-    return 0;
+    return size;
 }
 
 
-/* the body from its start: rb->bufs, never rb->buf, which can hold raw
-   wire bytes (see AGENTS.md).  After a spill nginx moves rb->bufs into
-   the temp file and empties it; only a read that completes links the
-   file back in front.  A failed read leaves just the chunks saved
-   since the spill: not the body's start, so no body */
+/* the body from its start: rb->bufs, never rb->buf.  After a failed
+   read or an unbuffered upstream send rb->buf holds raw wire bytes:
+   chunk framing, data never decoded, a pipelined request.  After a
+   spill nginx moves rb->bufs into the temp file and empties it; only
+   a read that completes links the file back in front.  A failed read
+   leaves just the chunks saved since the spill: not the body's start,
+   so no body */
 static ngx_chain_t *
 ngx_http_xngin_body_chain(ngx_http_request_t *r)
 {
@@ -646,31 +647,16 @@ ngx_http_xngin_body_partial(ngx_http_request_t *r)
 ngx_int_t
 ngx_http_xngin_send_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
 {
-    ngx_http_request_body_t     *rb = r->request_body;
     ngx_http_xngin_loc_conf_t   *lcf;
-    ngx_chain_t                 *body, *cl;
-    size_t                       chunk_max, n, flen, remaining = 0;
+    ngx_chain_t                 *cl;
+    size_t                       chunk_max, n, flen, remaining;
     ssize_t                      nrd;
     u_char                      *pos, *last;
     uint32_t                     flags;
     unsigned                     trunc = 0;
 
-    if (rb == NULL) {
-        return NGX_OK;
-    }
-
-    body = ngx_http_xngin_body_chain(r);
-
     /* count bytes so LAST lands on the final chunk */
-    for (cl = body; cl; cl = cl->next) {
-        if (cl->buf == NULL) {
-            continue;
-        }
-        remaining += cl->buf->in_file
-                     ? (size_t) (cl->buf->file_last - cl->buf->file_pos)
-                     : (size_t) (cl->buf->last - cl->buf->pos);
-    }
-
+    remaining = ngx_http_xngin_body_chain_size(r);
     if (remaining == 0) {
         return NGX_OK;
     }
@@ -692,7 +678,9 @@ ngx_http_xngin_send_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
     /* frame payload must fit the negotiated max-frame-size */
     chunk_max = ngx_http_xngin_chunk_max(ctx->conn);
 
-    for (cl = body; cl && remaining; cl = cl->next) {
+    for (cl = ngx_http_xngin_body_chain(r); cl && remaining;
+         cl = cl->next)
+    {
         if (cl->buf == NULL) {
             continue;
         }
@@ -1142,7 +1130,8 @@ ngx_http_xngin_dispatch(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
     }
 
     has_body = lcf->body_inspect
-               && (ctx->body_stream || ngx_http_xngin_body_in_mem(r));
+               && (ctx->body_stream
+                   || ngx_http_xngin_body_chain_size(r) != 0);
 
     ctx->conn = conn;
     ctx->agent_name = conn->agent->url_text;

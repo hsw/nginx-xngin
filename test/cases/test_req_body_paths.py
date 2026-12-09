@@ -111,9 +111,9 @@ def test_subrequest_inherited_over_cap_length_is_not_refused(stack):
 
 # ---- chained streamed replacements ----
 
-def _stream_repl(text):
-    return {"default": {"action": "allow", "body_stream": True},
-            "rules": [{"match": {"uri_contains": "/p"},
+def _stream_repl(text, uri="/p"):
+    return {"default": {"action": "allow"},
+            "rules": [{"match": {"uri_contains": uri},
                        "verdict": {"action": "allow", "body_stream": True},
                        "behavior": {"stream_body": text}}]}
 
@@ -306,7 +306,7 @@ class _Recorder:
 
     def __init__(self, answer=True):
         self.answer = answer
-        self.errors = []        # bytes it could not frame
+        self.errors = []        # (error, conn bytes): bad Content-Length
         self.sock = socket.socket()
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.sock.bind(("127.0.0.1", 0))
@@ -355,8 +355,9 @@ class _Recorder:
 
     def settled(self, idle=0.3, limit=3.0):
         """the bytes of every conn once nothing arrived for `idle`"""
-        stacklib.poll(lambda: time.monotonic() - self.last,
-                      lambda t: t >= idle, limit)
+        idled = stacklib.poll(lambda: time.monotonic() - self.last,
+                              lambda t: t >= idle, limit)
+        assert idled >= idle, "recorder never went idle"
         assert not self.errors, self.errors
         return [bytes(b) for b in self.conns]
 
@@ -470,14 +471,14 @@ def _raw_hop_stack(stack, recs, origin):
 def test_error_page_hop_forwards_no_raw_body_bytes(stack, trigger):
     """rb->bufs holds no body, or not the body from its start, while
     rb->buf holds raw wire bytes: chunk framing, data never decoded,
-    or bytes past the last chunk.  error_page hops into
-    a location that inspects the body and proxies it to a keepalive
-    upstream.  None of those bytes may reach the agent as body or the
-    upstream after the request, where they would be a second request
-    nobody inspected: the hop's agent gets a NOTIFY flagged
-    body-truncated and no BODY, and the upstream gets what it gets
-    with no inspection in the hop (stock nginx may declare a length it
-    does not send: not checked here)."""
+    or bytes past the last chunk.  error_page hops into a location
+    that inspects the body and proxies it to a keepalive upstream.
+    None of those bytes may reach the agent as body or the upstream
+    after the request, where they would be a second request nobody
+    inspected: the hop's agent gets a NOTIFY flagged body-truncated
+    and no BODY, and the upstream gets exactly the bytes the control
+    hop without xngin sends (stock nginx may declare a length it does
+    not send: not checked here)."""
     origin, parts = RAW_HOP[trigger]
     recs = {"u": _Recorder(), "c": _Recorder(),
             "closer": _Recorder(answer=False)}
@@ -992,6 +993,8 @@ def test_chain_step_over_frame_cap_fails_open(stack):
 
 # ---- a successful read: single buffer, body in a file, spilled ----
 
+# xngin_body_max of spill_pass: the agent gets this many bytes
+SPILL_CAP = 1024
 READ_MODES = {
     # Content-Length within xngin_body_max: one contiguous buffer
     # (request_body_in_single_buf; a single step borrows its bytes)
@@ -1001,19 +1004,13 @@ READ_MODES = {
                "proxy_set_header x-echo-file $request_body_file;",
     # over the cap under pass, read past client_body_buffer_size into
     # a temp file: the agent gets the capped prefix
-    "spill_pass": "xngin_body_max 1k; xngin_body_uninspectable pass; "
+    "spill_pass": f"xngin_body_max {SPILL_CAP}; "
+                  "xngin_body_uninspectable pass; "
                   "client_body_buffer_size 2k;",
 }
 
 
-STREAM_REPL = {"default": {"action": "allow"}, "rules": [
-    {"match": {"uri_contains": "/repl"},
-     "verdict": {"action": "allow", "body_stream": True},
-     "behavior": {"stream_body": "STREAMED-REPL"}}]}
-CHAIN = {"extra_groups": {"s1": [0], "s2": [1]},
-         "loc_group": "xngin_group s1;\n            xngin_group s2;"}
 READ_BODY = b"".join(b"%05d." % i for i in range(2000))[:8000]
-TEXT = {"content-type": "text/plain"}
 
 
 # a chain does not stream a capped prefix: see the test below
@@ -1027,27 +1024,32 @@ def test_read_body_streams_forwards_and_replaces(stack, mode, steps):
     body as it is read; a two-step chain reads it first and sends it
     from rb->bufs, and its second step gets the first one's
     replacement."""
-    s = stack(agents_rules=[STREAM_REPL] * steps,
+    chain = ({"extra_groups": {"s1": [0], "s2": [1]},
+              "loc_group": "xngin_group s1;\n            xngin_group s2;"}
+             if steps == 2 else {})
+    s = stack(agents_rules=[_stream_repl("STREAMED-REPL", uri="/repl")]
+              * steps,
               loc_extra="xngin_body_inspect on; " + READ_MODES[mode],
-              **(CHAIN if steps == 2 else {})).start()
-    body = READ_BODY
-    st, _, got = s.request("/p", method="POST", data=body, headers=TEXT)
+              **chain).start()
+    st, _, got = s.request("/p", method="POST", data=READ_BODY,
+                           headers={"content-type": "text/plain"})
     assert st == 200
     echo = json.loads(got)
-    assert echo["body"] == body.decode()
+    assert echo["body"] == READ_BODY.decode()
     if mode == "in_file":
         assert echo["headers"].get("x-echo-file")
     capped = mode == "spill_pass"
     if capped:
         assert "buffered to a temporary file" in s.error_log()
-    seen = body[:1024 if capped else None].decode()
+    seen = READ_BODY[:SPILL_CAP if capped else None].decode()
     for a in s.agents:
         stats = a.fresh_stats()
         assert stats.get("notifies", 0) == 1, stats
         assert stats["last_body"] == seen
         assert stats.get("body_trunc", 0) == (1 if capped else 0), stats
 
-    st, _, got = s.request("/repl", method="POST", data=body, headers=TEXT)
+    st, _, got = s.request("/repl", method="POST", data=READ_BODY,
+                           headers={"content-type": "text/plain"})
     assert st == 200
     assert json.loads(got)["body"] == "STREAMED-REPL"
     lasts = [a.fresh_stats().get("last_body") for a in s.agents]
@@ -1066,13 +1068,15 @@ def test_chained_declared_over_cap_pass_ignores_replacement(stack):
     original goes upstream.  This pins the current behaviour; whether
     an explicit replacement should apply there (or fail the step) is
     still open."""
-    s = stack(agents_rules=[STREAM_REPL] * 2,
-              loc_extra="xngin_body_inspect on; " + READ_MODES["spill_pass"],
-              **CHAIN).start()
-    body = READ_BODY
-    st, _, got = s.request("/p", method="POST", data=body, headers=TEXT)
+    s = stack(agents_rules=[_stream_repl("STREAMED-REPL", uri="/repl")] * 2,
+              extra_groups={"s1": [0], "s2": [1]},
+              loc_group="xngin_group s1;\n            xngin_group s2;",
+              loc_extra="xngin_body_inspect on; " + READ_MODES["spill_pass"]
+              ).start()
+    st, _, got = s.request("/p", method="POST", data=READ_BODY,
+                           headers={"content-type": "text/plain"})
     assert st == 200
-    assert json.loads(got)["body"] == body.decode()
+    assert json.loads(got)["body"] == READ_BODY.decode()
     assert "buffered to a temporary file" in s.error_log()
     for a in s.agents:
         stats = a.fresh_stats()
@@ -1080,8 +1084,9 @@ def test_chained_declared_over_cap_pass_ignores_replacement(stack):
         assert stats["last_notify"].get("body-truncated") is True
         assert stats.get("bodies", 0) == 0, stats
         assert not stats.get("last_body"), stats
-    st, _, got = s.request("/repl", method="POST", data=body, headers=TEXT)
+    st, _, got = s.request("/repl", method="POST", data=READ_BODY,
+                           headers={"content-type": "text/plain"})
     assert st == 200
-    assert json.loads(got)["body"] == body.decode()
+    assert json.loads(got)["body"] == READ_BODY.decode()
     assert "req-body ignored, request body not captured" \
         in s.error_log()
