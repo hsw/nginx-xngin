@@ -9,6 +9,7 @@ import time
 
 import pytest
 
+from resp_path_util import req_notifies
 from resp_tap_util import Backend, raw_get, res_streams, wait_stats
 
 ALLOW = {"default": {"action": "allow"}, "rules": []}
@@ -185,7 +186,7 @@ def test_tap_independent_of_enable(stack):
         assert rs == [("/r/a", len(BODY), True),
                       ("/t/a", len(BODY), True)], rs
         # request inspection only where xngin_enable is on
-        assert st["notifies"] - st["res_notifies"] == 1, st
+        assert req_notifies(st) == 1, st
     finally:
         be.close()
 
