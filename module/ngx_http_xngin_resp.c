@@ -1451,14 +1451,104 @@ ngx_http_xngin_resp_sliced(ngx_http_request_t *r)
 }
 
 
-/* a multipart/byteranges Content-Type: prefix match, the type keeps
-   its boundary parameter */
+/* a multipart/byteranges Content-Type: a prefix match on the whole
+   value, not the media type.  It errs toward caution: under
+   xngin_res_range fail a 206 of an unlisted type stays subject to the
+   range fail policy, and a tap of a multi-range body is dropped rather
+   than misframed.  An exact media-type compare could only exempt more */
 static ngx_uint_t
 ngx_http_xngin_ct_byteranges(ngx_str_t *ct)
 {
     return ct->len >= sizeof("multipart/byteranges") - 1
            && ngx_strncasecmp(ct->data, (u_char *) "multipart/byteranges",
                               sizeof("multipart/byteranges") - 1) == 0;
+}
+
+
+/* the media type of a Content-Type value: the bytes before the first
+   `;`, trailing SP/HTAB trimmed (RFC 9110 8.3.1: parameters are not
+   part of it).  The type list, the SSE/gRPC skip and the config-time
+   normalization of xngin_response_types entries all use it */
+void
+ngx_http_xngin_media_type(ngx_str_t *ct, ngx_str_t *mt)
+{
+    u_char  *q;
+
+    mt->data = ct->data;
+
+    /* no Content-Type: data may be NULL, and NULL + 0 is undefined */
+    if (ct->len == 0) {
+        mt->len = 0;
+        return;
+    }
+
+    q = ngx_strlchr(ct->data, ct->data + ct->len, ';');
+    mt->len = q ? (size_t) (q - ct->data) : ct->len;
+
+    while (mt->len && (mt->data[mt->len - 1] == ' '
+                       || mt->data[mt->len - 1] == '\t'))
+    {
+        mt->len--;
+    }
+}
+
+
+/* an inherently streamed media type: SSE, or gRPC (application/grpc,
+   +proto/-web and similar variants) */
+static ngx_uint_t
+ngx_http_xngin_ct_streamed(ngx_str_t *mt)
+{
+    size_t  n;
+
+    if (mt->len == sizeof("text/event-stream") - 1
+        && ngx_strncasecmp(mt->data, (u_char *) "text/event-stream",
+                           mt->len) == 0)
+    {
+        return 1;
+    }
+
+    n = sizeof("application/grpc") - 1;
+
+    return mt->len >= n
+           && ngx_strncasecmp(mt->data, (u_char *) "application/grpc", n)
+              == 0
+           && (mt->len == n || mt->data[n] == '+' || mt->data[n] == '-');
+}
+
+
+/* the lowercase copy of a media type: larger than any key of a
+   types hash.  ngx_http_merge_types builds that hash with 64-byte
+   buckets, which refuse an entry over 46 bytes on 64-bit (54 on
+   32-bit); a longer media type can match none */
+#define NGX_HTTP_XNGIN_TYPE_MAX  128
+
+/* ngx_http_test_content_type on the lowercased media type: 1 = listed
+   (or the list is `*`), 0 = not.  nginx's own test hashes
+   content_type_len bytes, which the upstream copy cuts only at
+   `; charset=`, so any other parameter would miss the list.  It also
+   caches content_type_lowcase/hash for that length, which the filters
+   after this one (charset, gzip, sub, ssi, ...) read: this test
+   lowercases into a stack copy and never touches that cache */
+static ngx_uint_t
+ngx_http_xngin_test_type(ngx_http_request_t *r, ngx_hash_t *types_hash)
+{
+    u_char      lowcase[NGX_HTTP_XNGIN_TYPE_MAX];
+    ngx_str_t   mt;
+    ngx_uint_t  hash;
+
+    if (types_hash->size == 0) {
+        return 1;
+    }
+
+    ngx_http_xngin_media_type(&r->headers_out.content_type, &mt);
+
+    if (mt.len == 0 || mt.len > sizeof(lowcase)) {
+        return 0;
+    }
+
+    hash = ngx_hash_strlow(lowcase, mt.data, mt.len);
+
+    return ngx_hash_find(types_hash, hash, lowcase, mt.len) != NULL;
 }
 
 
@@ -1472,6 +1562,7 @@ ngx_http_xngin_resp_eligible(ngx_http_request_t *r,
     ngx_http_xngin_ctx_t *ctx, ngx_http_xngin_loc_conf_t *lcf)
 {
     ngx_int_t                rc;
+    ngx_str_t                mt;
     ngx_uint_t               ranged;
     ngx_http_xngin_group_t  *g;
 
@@ -1502,33 +1593,12 @@ ngx_http_xngin_resp_eligible(ngx_http_request_t *r,
        stream the client must see live, and gRPC bodies are
        length-prefixed-message frames whose semantics complete only in
        the trailers — both are uninspectable as buffered entities, so
-       pass through like !buffering rather than holding to EOF */
-    {
-        ngx_str_t *ct = &r->headers_out.content_type;
+       pass through like !buffering rather than holding to EOF.  Matched
+       on the media type, whatever the parameters, as the type list */
+    ngx_http_xngin_media_type(&r->headers_out.content_type, &mt);
 
-        if (ct->len == sizeof("text/event-stream") - 1
-            && ngx_strncasecmp(ct->data, (u_char *) "text/event-stream",
-                               ct->len) == 0)
-        {
-            return 0;
-        }
-
-        if (ct->len > sizeof("application/grpc") - 1
-            && ngx_strncasecmp(ct->data, (u_char *) "application/grpc",
-                               sizeof("application/grpc") - 1) == 0
-            && (ct->data[sizeof("application/grpc") - 1] == '+'
-                || ct->data[sizeof("application/grpc") - 1] == '-'
-                || ct->data[sizeof("application/grpc") - 1] == ';'))
-        {
-            return 0;
-        }
-
-        if (ct->len == sizeof("application/grpc") - 1
-            && ngx_strncasecmp(ct->data, (u_char *) "application/grpc",
-                               ct->len) == 0)
-        {
-            return 0;
-        }
+    if (ngx_http_xngin_ct_streamed(&mt)) {
+        return 0;
     }
 
     /* a sliced response reassembles through subrequests whose bodies
@@ -1558,7 +1628,7 @@ ngx_http_xngin_resp_eligible(ngx_http_request_t *r,
               && r->upstream->headers_in.status_n
                  == NGX_HTTP_PARTIAL_CONTENT);
 
-    if (ngx_http_test_content_type(r, &lcf->res_types) == NULL) {
+    if (!ngx_http_xngin_test_type(r, &lcf->res_types)) {
         /* a multipart/byteranges 206 carries parts of the entity,
            whatever their type: fail must not let a multi-range Range
            slip past a restricted xngin_response_types */
@@ -2103,7 +2173,7 @@ ngx_http_xngin_tap_start(ngx_http_request_t *r,
     }
 
     /* no Content-Type never matches a type list (`*` taps it) */
-    if (ngx_http_test_content_type(r, &lcf->res_types) == NULL) {
+    if (!ngx_http_xngin_test_type(r, &lcf->res_types)) {
         return ctx;
     }
 

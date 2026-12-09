@@ -38,31 +38,6 @@ def test_nobody_deny_drops_upstream_headers(stack, raw_backend):
     assert "x-upstream-secret" not in resps[0][1], wire[:300]
 
 
-# ---- streaming ----
-
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "#11-9: expected SSE with a CT parameter not held (200); "
-    "actual held and denied (exact CT length match)"))
-@pytest.mark.parametrize("ct", [b"text/event-stream; charset=utf-8",
-                                b"text/event-stream;charset=UTF-8"])
-def test_sse_with_parameters_not_held(stack, raw_backend, ct):
-    """`text/event-stream` with a media-type parameter is the same
-    unbounded stream as the bare type: it must not be held."""
-    body = b"data: e0\n\n" * 3
-    resp = (b"HTTP/1.1 200 OK\r\nContent-Type: " + ct + b"\r\n"
-            b"Content-Length: " + str(len(body)).encode() +
-            b"\r\nConnection: close\r\n\r\n" + body)
-    be = raw_backend({"/sse": resp})
-    r = rules(res_default={"action": "deny", "status": 403,
-                           "body": "NOPE"})
-    s = stack(agents_rules=[r],
-              loc_blocks=xloc("/sse", f"proxy_pass http://{be.addr};")
-              ).start()
-    buf, _, _ = raw_exchange(s.listen_port, _get("/sse"), timeout=4.0)
-    assert buf.startswith(b"HTTP/1.1 200"), buf[:80]
-    assert body in buf, buf[:300]
-
-
 ORIG = b'{"marker": "ORIGINAL-UPSTREAM-BODY"}\n'
 
 # allow + body-stream verdict, two replacement BODY frames, then the

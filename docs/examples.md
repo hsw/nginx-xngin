@@ -371,6 +371,13 @@ Notes:
   first), but an agent that reads its conn in order sees request frames
   behind the tap bytes it has already received.
 - `xngin_enable off` does not stop a tap; `xngin_response off` does.
+- `xngin_response_types` matches the media type before any parameter,
+  case-insensitive. A config entry with a parameter lists its media
+  type (`nginx -t` warns that the parameter is ignored); a config entry
+  with no media type, such as `";x=y"`, fails the config. A response
+  whose Content-Type is unlisted, missing or has no media type (the
+  header `Content-Type: ;x=y`) passes untapped; use `*` to tap every
+  type.
 - The module never reads a file for the tap. A buffered proxied body
   (a `proxy_cache` miss and a body that spills to a temp file
   included) is copied as nginx reads it from the upstream. With
@@ -432,6 +439,12 @@ Result: a response whose decoded body contains `Traceback (most recent
 call last)` within the first `--max-decoded` bytes (of a copy of at
 most `xngin_res_body_max` raw bytes) goes to the client unchanged, and
 the agent appends one event line to `leaks.jsonl`.
+
+`xngin_response_types` matches the media type before any parameter;
+unlisted or missing types, and an empty media type such as `;x=y`, pass
+untapped, so a leak in a skipped type (`application/problem+json`, a
+backend that echoes a client-chosen type) goes unseen. Use `*` to tap
+every type.
 
 ## 12. Monitoring (xngin_status, Prometheus)
 

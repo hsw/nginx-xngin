@@ -796,22 +796,302 @@ def test_hold_mode_types_filter(stack):
 
 
 def test_hold_mode_types_http_level(stack):
-    """xngin_response_types in http{} reaches hold-mode locations"""
+    """xngin_response_types in http{} reaches hold-mode locations; a
+    parameterized entry is inherited as its media type"""
     routes = {"/t/png": {"headers": {"Content-Type": "image/png"},
                          "body": BIG[:1000]},
               "/t/html": {"headers": {"Content-Type": "text/html"},
-                          "body": HTML}}
+                          "body": HTML},
+              "/t/htmlp": {"headers": {
+                  "Content-Type": "Text/HTML; charset=utf-8"},
+                  "body": HTML}}
     be = Backend(routes)
     try:
         s = stack(agents_rules=[ALLOW],
-                  main_extra="xngin_response_types text/html;",
+                  main_extra='xngin_response_types "text/html; a=b";',
                   loc_blocks=_loc(be.port, "xngin_enable on; "
                                   "xngin_response on;")).start()
         for u in routes:
             assert s.request(u)[0] == 200
         uris = sorted(r["uri"]
                       for r in s.agents[0].fresh_stats()["res_streams"])
-        assert uris == ["/t/html"]
+        assert uris == ["/t/html", "/t/htmlp"]
+    finally:
+        be.close()
+
+
+# ---- xngin_response_types matches the media type -------------------
+
+TYPE_LIST = "text/html application/json"
+
+# (Content-Type the upstream sends verbatim, covered by TYPE_LIST).
+# nginx's own type test hashes the value up to `; charset=` only (a
+# local or third-party type: the whole value), so every listed one but
+# `TEXT/HTML; Charset=UTF-8` (a guard for the charset cut) missed the
+# list before the match moved to the media type.  Not covered: an
+# unlisted type with a parameter, near misses, a media type longer than
+# any list entry can be, an empty media type, no Content-Type at all
+TYPED = [
+    ("image/png; q=1", False),
+    ("application/vnd." + "x" * 150 + "; v=1", False),
+    ("text/htm; a=b", False),
+    ("text/htmlx; a=b", False),
+    (";x=y", False),
+    (None, False),
+    ("application/json; profile=x", True),
+    ("Application/JSON; Profile=X", True),
+    ("text/html; foo=bar; charset=utf-8", True),
+    ("text/html ;charset=utf-8", True),
+    ("text/html\t;foo=bar", True),
+    ("application/json;odata.metadata=minimal", True),
+    ("TEXT/HTML; Charset=UTF-8", True),
+]
+
+
+def _mode_extra(mode, rest):
+    return ("xngin_enable on; " if mode == "on" else "") + (
+        f"xngin_response {mode}; {rest}")
+
+
+def _inspected(s, want):
+    """the response streams once `want` (URIs) all ended: exactly one
+    complete stream per URI.  Callers request uninspected URIs first and
+    rely on one agent conn to have seen any stream of theirs by then"""
+    assert s.keepalive == 1, "one agent conn needed, see the docstring"
+    st = wait_stats(s.agents[0], lambda x: len(
+        [r for r in x["res_streams"] if r["last"]]) >= len(want))
+    rs = st["res_streams"]
+    assert sorted(r["uri"] for r in rs) == sorted(want), rs
+    for r in rs:
+        assert r["last"] and not r["aborted"], r
+    return {r["uri"]: r for r in rs}
+
+
+@pytest.mark.parametrize("mode", ["async", "on"])
+@pytest.mark.parametrize("types", [TYPE_LIST, "*"], ids=["list", "star"])
+def test_types_match_media_type(stack, mode, types):
+    """a listed type is inspected whatever its parameters, case and
+    whitespace before `;`; the response NOTIFY keeps the full value.
+    Unlisted, near-miss, empty and missing types stay uninspected under
+    a list; `*` inspects everything"""
+    routes = {f"/t/{i}": ({"headers": {"Content-Type": ct}} if ct else {})
+              | {"body": HTML} for i, (ct, _) in enumerate(TYPED)}
+    be = Backend(routes)
+    try:
+        s = stack(agents_rules=[ALLOW], loc_blocks=_loc(be.port, _mode_extra(
+            mode, f"xngin_response_types {types};"))).start()
+        # uninspected ones first: one agent conn, so their streams would
+        # have come in before the last listed one's
+        for u in routes:
+            st, _, body, _ = raw_get(s.listen_port, u)
+            assert st == 200 and body == HTML, (u, st)
+        want = {f"/t/{i}": ct for i, (ct, listed) in enumerate(TYPED)
+                if listed or types == "*"}
+        got = _inspected(s, want)
+        for u, ct in want.items():
+            assert got[u]["content_type"] == ct, (u, got[u])
+    finally:
+        be.close()
+
+
+@pytest.mark.parametrize("mode", ["async", "on"])
+def test_types_match_local_response(stack, mode):
+    """a local response keeps its whole `default_type` as the type
+    nginx tests (no charset cut): a parameterized one is still
+    matched on its media type"""
+    s = stack(agents_rules=[ALLOW], loc_blocks=(
+        "location /l/ { xngin_group waf; "
+        + _mode_extra(mode, "xngin_response_types application/json; ")
+        + 'default_type "application/json; profile=x"; '
+        'return 200 "{}"; }\n')).start()
+    st, _, body, _ = raw_get(s.listen_port, "/l/a")
+    assert st == 200 and body == b"{}", (st, body)
+    got = _inspected(s, ["/l/a"])
+    assert got["/l/a"]["content_type"] == "application/json; profile=x"
+
+
+@pytest.mark.parametrize("mode", ["async", "on"])
+def test_types_param_entry_normalized(stack, mode):
+    """a list entry with a parameter or trailing whitespace loads with
+    a warning (startup error log and `nginx -t`) and lists its media
+    type: it matches that type with any parameters or none, also a
+    local `default_type "image/png "`.  Entries equal after the cut are
+    duplicates nginx skips with its own warning; `"*;x"` is `*`.  An
+    entry with an inner space is its own media type: no warning"""
+    routes = {"/t/semi": {"headers": {"Content-Type": "text/html;foo=bar"},
+                          "body": HTML},
+              "/t/bare": {"headers": {"Content-Type": "text/html"},
+                          "body": HTML},
+              "/t/other": {"headers": {"Content-Type": "TEXT/HTML; b=c"},
+                           "body": HTML},
+              "/t/sp": {"headers": {"Content-Type": "text/plain; a=b"},
+                        "body": HTML},
+              "/t/json": {"headers": {"Content-Type": "application/json"},
+                          "body": HTML},
+              "/t/jsonp": {"headers": {
+                  "Content-Type": "application/json; profile=y"},
+                  "body": HTML},
+              "/t/css": {"headers": {"Content-Type": "text/css"},
+                         "body": HTML},
+              "/t/isp": {"headers": {"Content-Type": "text/ x"},
+                         "body": HTML},
+              "/t/xml": {"headers": {"Content-Type": "application/xml"},
+                         "body": HTML}}
+    be = Backend(routes)
+    loc = ("location = /l/{} {{ xngin_group waf; {} "
+           'default_type "{}"; return 200 "png"; }}\n')
+    try:
+        s = stack(agents_rules=[ALLOW], loc_blocks=_loc(be.port, _mode_extra(
+            mode, 'xngin_response_types "text/html;foo=bar" '
+                  '"text/plain; a=b" "image/png " application/json '
+                  '"application/json; profile=x" "TEXT/CSS ;q=1" '
+                  'text/css "text/ x";'))
+                  + loc.format("q", _mode_extra(
+                      mode, 'xngin_response_types "image/png ";'),
+                      "image/png ")
+                  + loc.format("b", _mode_extra(
+                      mode, "xngin_response_types image/png;"),
+                      "image/png; a=b")
+                  + loc.format("s", _mode_extra(
+                      mode, 'xngin_response_types "*;x";'), "image/gif")
+                  ).start()
+        rc, err = s.nginx_t()
+        assert rc == 0, err
+        for log in (s.error_log(), err):
+            for e, mt in (("text/html;foo=bar", "text/html"),
+                          ("text/plain; a=b", "text/plain"),
+                          ("image/png ", "image/png"),
+                          ("application/json; profile=x",
+                           "application/json"),
+                          ("TEXT/CSS ;q=1", "TEXT/CSS"),
+                          ("*;x", "*")):
+                msg = (f'xngin: "xngin_response_types" entry is read '
+                       f'as "{mt}", parameters and trailing whitespace '
+                       f'ignored: "{e}"')
+                assert [ln for ln in log.splitlines()
+                        if msg in ln and "[warn]" in ln], (e, log)
+            for d in ("application/json", "text/css"):
+                assert f'duplicate MIME type "{d}"' in log, (d, log)
+            for e in ("application/json", "text/css", "text/ x",
+                      "image/png"):
+                assert f'ignored: "{e}"' not in log, (e, log)
+        # the uninspected one first: one agent conn, see _inspected
+        uris = ["/t/xml"] + [u for u in routes if u != "/t/xml"]
+        for u in uris + ["/l/q", "/l/b", "/l/s"]:
+            st, _, body, _ = raw_get(s.listen_port, u)
+            want = b"png" if u.startswith("/l/") else HTML
+            assert st == 200 and body == want, (u, st)
+        got = _inspected(s, uris[1:] + ["/l/q", "/l/b", "/l/s"])
+        for u in uris[1:]:
+            assert got[u]["content_type"] == routes[u]["headers"][
+                "Content-Type"], (u, got[u])
+        assert got["/l/q"]["content_type"] == "image/png ", got
+        assert got["/l/b"]["content_type"] == "image/png; a=b", got
+    finally:
+        be.close()
+
+
+@pytest.mark.parametrize("entry", [";x=y", " ", ""],
+                         ids=["param", "space", "empty"])
+def test_types_entry_without_media_type_fails(stack, entry):
+    """an entry with no media type before its parameters lists nothing:
+    the config fails instead of loading a list that never matches it"""
+    s = stack(agents_rules=[ALLOW], loc_blocks=_loc(1, _mode_extra(
+        "async", f'xngin_response_types text/html "{entry}";')))
+    rc, err = s.nginx_t()
+    assert rc != 0, err
+    assert ('xngin: "xngin_response_types" entry has no media type: '
+            f'"{entry}"') in err, err
+
+
+@pytest.mark.parametrize("types,ok,msg", [
+    ('"text/html\0x"', False,
+     'has a NUL byte in its media type: "text/html..."'),
+    ('"text/html\0x" "text/html; profile=x"', False,
+     'has a NUL byte in its media type: "text/html..."'),
+    ('"text/html; a=\0"', True,
+     'is read as "text/html", parameters and trailing whitespace '
+     'ignored: "text/html; a=..."'),
+], ids=["bare", "dup", "param"])
+def test_types_entry_nul(stack, types, ok, msg):
+    """a NUL byte in an entry's media type fails the config (nginx's
+    duplicate check stops at a NUL, so `text/html<NUL>x` would hide a
+    later `text/html`); one in a parameter is cut off with it.  The log
+    excerpt stops before the NUL"""
+    s = stack(agents_rules=[ALLOW], loc_blocks=_loc(1, _mode_extra(
+        "async", f"xngin_response_types {types};")))
+    with open(s.conf, "rb") as f:
+        assert b"\0" in f.read()
+    rc, err = s.nginx_t()
+    assert (rc == 0) == ok, err
+    assert f'xngin: "xngin_response_types" entry {msg}' in err, err
+    assert "\0" not in err, err
+
+
+def test_types_entry_log_bounded(stack):
+    """the log names the media type first and quotes at most 64 bytes
+    of the entry, so a long parameter cannot push the media type out of
+    the message"""
+    pv = "x" * 2500
+    s = stack(agents_rules=[ALLOW], loc_blocks=_loc(1, _mode_extra(
+        "async", f'xngin_response_types "text/html; p={pv}";')))
+    rc, err = s.nginx_t()
+    assert rc == 0, err
+    ex = ("text/html; p=" + pv)[:64]
+    assert ('xngin: "xngin_response_types" entry is read as "text/html", '
+            f'parameters and trailing whitespace ignored: "{ex}..."'
+            ) in err, err
+    s = stack(agents_rules=[ALLOW], loc_blocks=_loc(1, _mode_extra(
+        "async", f'xngin_response_types "; p={pv}";')))
+    rc, err = s.nginx_t()
+    assert rc != 0, err
+    ex = ("; p=" + pv)[:64]
+    assert ('xngin: "xngin_response_types" entry has no media type: '
+            f'"{ex}..."') in err, err
+
+
+@pytest.mark.parametrize("mode", ["async", "on"])
+def test_types_match_keeps_gzip_type_cache(stack, mode):
+    """the media-type match leaves nginx's Content-Type cache alone:
+    gzip still decides on the value up to `; charset=` (the whole
+    value without one).  `application/json;profile=x` is gzipped only
+    through a full-length cache entry, `application/json; profile=x`
+    is not gzipped (stock), `text/html; charset=utf-8` is; all three
+    are inspected before gzip"""
+    body = b'{"k": "' + b"v" * 4000 + b'"}'
+    page = HTML * 20
+    routes = {"/t/json": {"headers": {
+                  "Content-Type": "application/json; profile=x"},
+                  "body": body},
+              "/t/jsonp": {"headers": {
+                  "Content-Type": "application/json;profile=x"},
+                  "body": body},
+              "/t/html": {"headers": {
+                  "Content-Type": "text/html; charset=utf-8"},
+                  "body": page}}
+    be = Backend(routes)
+    # text/html is in every gzip_types list; naming it again warns
+    extra = _mode_extra(mode, "xngin_response_types text/html "
+                        "application/json; gzip on; gzip_min_length 1; "
+                        'gzip_types "application/json;profile=x";')
+    try:
+        s = stack(agents_rules=[ALLOW],
+                  loc_blocks=_loc(be.port, extra)).start()
+        ae = {"Accept-Encoding": "gzip"}
+        st, h, b, _ = raw_get(s.listen_port, "/t/json", headers=ae)
+        assert st == 200 and "content-encoding" not in h, h
+        assert b == body
+        st, h, b, _ = raw_get(s.listen_port, "/t/jsonp", headers=ae)
+        assert st == 200 and h.get("content-encoding") == "gzip", h
+        assert gzip.decompress(b) == body
+        st, h, b, _ = raw_get(s.listen_port, "/t/html", headers=ae)
+        assert st == 200 and h.get("content-encoding") == "gzip", h
+        assert gzip.decompress(b) == page
+        got = _inspected(s, routes)
+        # the agent sees the body before gzip
+        for u, rt in routes.items():
+            assert got[u]["sha"] == hashlib.sha256(
+                rt["body"]).hexdigest(), u
     finally:
         be.close()
 

@@ -1062,6 +1062,7 @@ ngx_int_t   ngx_http_xngin_resp_release(ngx_http_xngin_ctx_t *ctx,
 void        ngx_http_xngin_resp_finish(ngx_http_xngin_ctx_t *ctx);
 void        ngx_http_xngin_resp_abort(ngx_http_xngin_ctx_t *ctx);
 ngx_int_t   ngx_http_xngin_resp_entry_handler(ngx_http_request_t *r);
+void        ngx_http_xngin_media_type(ngx_str_t *ct, ngx_str_t *mt);
 
 /* ---------- tls ---------- */
 
