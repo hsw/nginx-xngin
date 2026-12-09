@@ -1,7 +1,8 @@
 //! Body decoding (XNAP v2, SPEC §4.2, §4.5).
 //!
 //! BODY frames carry bodies undecoded: `http-response` ones the
-//! response's wire bytes — the same bytes the client receives — and
+//! response's wire bytes as xngin captures them (a later nginx filter
+//! can still change what the client receives, SPEC §4.5) and
 //! `http-request` ones (`xngin_body_inspect`) the client's body with
 //! the transfer framing removed but its `Content-Encoding` still
 //! applied (SPEC §4.1, §4.2). When `Content-Encoding` applies the
@@ -328,12 +329,14 @@ pub fn decode_prefix(enc: Option<&str>, wire: &[u8], cap: usize)
 
 impl Request {
     /// Decode `self.body` per the `content-encoding` header in
-    /// `self.headers` (SPEC §4.1, §4.5). `cap` bounds the decoded
-    /// size — a wire body under `xngin_body_max` or
-    /// `xngin_res_body_max` may still inflate far past it.
+    /// `self.headers` (SPEC §4.1, §4.5). `cap` bounds the size a
+    /// decompression may reach — a wire body under `xngin_body_max` or
+    /// `xngin_res_body_max` may still inflate far past it. Without the
+    /// header, or with an empty or `identity` value, nothing is decoded
+    /// and `self.body` comes back whole, whatever its size.
     ///
-    /// Exactly one header value carrying one token is decodable;
-    /// anything else is [`DecodeError::Undecodable`].
+    /// Otherwise exactly one header value carrying one token is
+    /// decodable; anything else is [`DecodeError::Undecodable`].
     pub fn decoded_body(&self, cap: usize) -> Result<Vec<u8>, DecodeError> {
         whole_body(self.decoded_prefix(cap), cap)
     }
