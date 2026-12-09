@@ -743,3 +743,35 @@ func TestRequestDecodedPrefix(t *testing.T) {
 	out, tr, err = r.DecodedPrefix(testCap)
 	wantPrefixUndecodable(t, out, tr, err)
 }
+
+// decodeThatPanics stands in for decodePrefix around a decoder that
+// panics after it already set a partial result.
+func decodeThatPanics(v any) (body []byte, truncated bool, err error) {
+	defer recoverDecode(&body, &truncated, &err)
+	body, truncated = []byte("partial"), true
+	panic(v)
+}
+
+func TestRecoverDecodePanic(t *testing.T) {
+	for _, v := range []any{"boom", fmt.Errorf("index out of range")} {
+		out, tr, err := decodeThatPanics(v)
+		undecodable(t, err)
+		if out != nil || tr {
+			t.Fatalf("%v: want no body, got %q truncated %v", v, out, tr)
+		}
+		want := fmt.Sprintf("xngin: undecodable body: decoder panic: %v", v)
+		if err.Error() != want {
+			t.Fatalf("got %q, want %q", err, want)
+		}
+	}
+}
+
+func TestRecoverDecodeNoPanic(t *testing.T) {
+	out, tr, err := func() (body []byte, truncated bool, err error) {
+		defer recoverDecode(&body, &truncated, &err)
+		return []byte("ok"), true, nil
+	}()
+	if err != nil || string(out) != "ok" || !tr {
+		t.Fatalf("got %q %v %v", out, tr, err)
+	}
+}
