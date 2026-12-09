@@ -242,7 +242,9 @@ SHOULD treat either as a deny signal.
 
 In the agent→engine direction, BODY frames carry a streamed replacement
 body after a `body-stream` VERDICT (§4.3): the stream stays open, the
-agent streams the new body, and `LAST` applies it.
+agent streams the new body, and `LAST` applies it. A replacement of a
+held response that never reaches `LAST` gets the fail-close `503`,
+whatever `xngin_fail` says (§6).
 
 With `xngin_body_inspect on` the engine dispatches the `http-request`
 NOTIFY as soon as the request headers are parsed — while the client
@@ -549,8 +551,10 @@ The response VERDICT uses the same fields as §4.3 with these differences:
 - `reason`/`score` update `$xngin_reason`/`$xngin_score` for the log.
 
 Timeout/error policy follows `xngin_fail`: `open` releases the buffered
-response unmodified, `closed` emits 503 (headers haven't been sent yet,
-so this is still possible — unlike mid-stream failures).
+response unmodified while no response verdict replaced it (after one,
+a failure gets the `503` under either mode, §6), `closed` emits 503
+(headers haven't been sent yet, so this is still possible — unlike
+mid-stream failures).
 
 #### 4.5.1 Async response tap (`xngin_response async`)
 
@@ -688,7 +692,13 @@ engine connect → ENGINE_HELLO → AGENT_HELLO → READY
   replacement. On the request stream it replaces the upstream-bound
   body (like `req-body`); on an `http-response` stream it replaces the
   held response (like `res-body`) — this is the path for payloads that
-  do not fit a single frame.
+  do not fit a single frame. On an `http-response` stream a replacement
+  that does not complete (`xngin_timeout` between frames, the agent conn
+  lost, the replacement over `xngin_res_body_max`) gets the fail-close
+  `503` whatever `xngin_fail` says: the verdict voided the held
+  original, so `fail open` never releases it. The same holds for a
+  failure after a response `deny`, `redirect` or `res-body` verdict,
+  e.g. the upstream dying mid-hold after an early verdict.
 - `res-hdr-set` / `res-hdr-unset`: applied to the downstream response headers
   before they reach the client (works in both blocking and ASYNC modes).
 - `res-body`: the upstream request still runs; the response body is replaced
