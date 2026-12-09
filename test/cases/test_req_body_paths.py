@@ -602,7 +602,9 @@ def test_hop_after_unbuffered_failure_chain_inspects_replacement(stack):
     """An unbuffered upstream took the body and failed (502); the
     error_page hop inspects in a two-step chain.  Step 1 gets no body
     (the upstream has it) and installs a replacement; step 2 inspects
-    that replacement as a complete body, and the upstream gets it."""
+    that replacement as a complete body, and the upstream gets it.
+    freenginx drops the body of an unbuffered read at every later read
+    call (the hop's proxy included): its upstream gets none."""
     recs = {"closer": _Recorder(answer=False), "u": _Recorder()}
     repl = {"default": {"action": "allow", "req_body": "REPLACED"},
             "rules": []}
@@ -630,7 +632,8 @@ def test_hop_after_unbuffered_failure_chain_inspects_replacement(stack):
     assert got.startswith(b"HTTP/1.1 200"), got[:200]
     reqs, rest = _split_requests(b"".join(raw))
     assert len(reqs) == 1 and rest == b"", raw
-    assert reqs[0][1] == b"REPLACED", raw
+    assert reqs[0][1] == (b"" if stacklib.IS_FREENGINX else b"REPLACED"), \
+        raw
     first = s.agents[0].fresh_stats()
     assert first["last_notify"].get("body-truncated") is True, first
     assert first.get("bodies", 0) == 0, first
