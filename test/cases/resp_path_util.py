@@ -10,11 +10,13 @@ raw_exchange / split_responses: client side for wire-level checks
 (pipelined requests over one socket, framing parsed by hand).
 """
 
+import json
 import os
 import socket
 import threading
 import time
 
+import stacklib
 from resp_tap_util import wait_stat  # noqa: F401 (the tests' import)
 
 
@@ -293,12 +295,14 @@ def chunk(b):
     return b"%x\r\n%s\r\n" % (len(b), b)
 
 
+def wait_until(pred, timeout=5):
+    """until pred() is true, at most *timeout* s; whether it is"""
+    return bool(stacklib.poll(pred, bool, timeout, interval=0.01))
+
+
 def wait_path(path, timeout=5):
     """until *path* exists, at most *timeout* s; whether it does"""
-    end = time.monotonic() + timeout
-    while not os.path.exists(path) and time.monotonic() < end:
-        time.sleep(0.01)
-    return os.path.exists(path)
+    return wait_until(lambda: os.path.exists(path), timeout)
 
 
 # ---- the fail-close 503 ----
@@ -337,6 +341,19 @@ def logged_503(s, cause, next_served=False):
     lines = [ln for ln in log.splitlines() if is_503(ln)]
     assert lines, f"no 503 err={err} line within 5 s: {log}"
     return lines
+
+
+def assert_fail_close_503(s, buf, err):
+    """the whole exchange is the fail-close 503, framed by its own
+    Content-Length: neither original nor partial replacement bytes, and
+    the access log carries err=<err>"""
+    assert b"ORIGINAL-UPSTREAM-BODY" not in buf, buf[:300]
+    assert b"REDACTED-PART-" not in buf, buf[:300]
+    resps, tail = split_responses(buf)
+    assert [r[0] for r in resps] == [503], buf[:300]
+    assert_503_framed(resps[0])
+    assert tail == b"", buf[-300:]
+    assert len(logged_503(s, err)) == 1, s.access_log()
 
 
 # Agent for streamed replacements: answers every http-response stream
@@ -412,13 +429,14 @@ asyncio.run(sa.main())
 
 
 def repl_agent_cmd(tmp_path, mode, n, gap_ms, res_hdr_set=None, die=False,
-                   sync=None, verdict=None, verdict2=None):
+                   sync=None, verdict=None, verdict2=None, stats=None):
     """go_agent= argv for Stack: the streamed-replacement agent.
     res_hdr_set: response headers its verdict sets for the replacement;
     die: the agent exits instead of sending the replacement's last frame;
     sync: a path the agent creates once nginx has taken its verdict;
     verdict: sent instead of allow + body-stream (n 0: no BODY frames);
-    verdict2: a second VERDICT on the same stream right after it"""
+    verdict2: a second VERDICT on the same stream right after it;
+    stats: a path for the stub's stats file (repl_agent_aborts)"""
     import os
     import sys
     harness = os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -433,4 +451,17 @@ def repl_agent_cmd(tmp_path, mode, n, gap_ms, res_hdr_set=None, die=False,
                 f"VERDICT2 = {verdict2!r}\n"
                 + REPL_AGENT)
     return [sys.executable, script, mode, str(n), str(gap_ms),
-            "--listen", "{listen}"]
+            "--listen", "{listen}"] + (["--stats", str(stats)]
+                                       if stats else [])
+
+
+def repl_agent_aborts(stats, timeout=3):
+    """the ABORT frames the replacement agent got, once there is one
+    (its stats flush every 0.5 s), else after *timeout* s"""
+    def aborts():
+        try:
+            with open(stats) as f:
+                return json.load(f).get("aborts", 0)
+        except (OSError, ValueError):
+            return 0
+    return stacklib.poll(aborts, bool, timeout)

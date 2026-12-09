@@ -778,8 +778,8 @@ ngx_http_xngin_resp_release_body(ngx_http_xngin_ctx_t *ctx,
     }
 
     /* whole answer or not: a held chain short of the upstream's end
-       (fail open after the upstream died mid-hold, before any verdict)
-       has no last_buf */
+       (an early allow, or fail open before any verdict, while the
+       upstream still sends) has no last_buf */
     ctx->resp_sent_end = r->header_only;
     for (cl = body; cl; cl = cl->next) {
         if (cl->buf->last_buf) {
@@ -1243,8 +1243,8 @@ ngx_http_xngin_resp_finish(ngx_http_xngin_ctx_t *ctx)
            answer drains and the keep-alive survives.  Under
            res_body_set the answer is the replacement or the fail-close
            503 (sent under either fail mode once a verdict voided the
-           original), never held bytes; resp_sent_end: it went out
-           whole */
+           original), never held bytes, and each ends in last_buf;
+           the resp_sent_end term is defensive */
         ngx_http_xngin_resp_finalize(ctx, NGX_OK);
         return;
     }
@@ -4435,6 +4435,30 @@ ngx_http_xngin_resp_fail(ngx_http_xngin_ctx_t *rctx, const char *err)
 }
 
 
+/* a response verdict's action, classified once for the void check and
+   the dispatch */
+#define NGX_HTTP_XNGIN_RV_OTHER     0
+#define NGX_HTTP_XNGIN_RV_DENY      1
+#define NGX_HTTP_XNGIN_RV_REDIRECT  2
+#define NGX_HTTP_XNGIN_RV_ALLOW     3
+
+
+static ngx_uint_t
+ngx_http_xngin_resp_action_kind(ngx_str_t *a)
+{
+    if (a->len == 4 && ngx_memcmp(a->data, "deny", 4) == 0) {
+        return NGX_HTTP_XNGIN_RV_DENY;
+    }
+    if (a->len == 8 && ngx_memcmp(a->data, "redirect", 8) == 0) {
+        return NGX_HTTP_XNGIN_RV_REDIRECT;
+    }
+    if (a->len == 5 && ngx_memcmp(a->data, "allow", 5) == 0) {
+        return NGX_HTTP_XNGIN_RV_ALLOW;
+    }
+    return NGX_HTTP_XNGIN_RV_OTHER;
+}
+
+
 /* verdict on an http-response stream */
 ngx_int_t
 ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
@@ -4447,6 +4471,7 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
     ngx_str_t               name;
     ngx_xnap_val_t          v;
     ngx_str_t               action = ngx_null_string;
+    ngx_uint_t              kind = NGX_HTTP_XNGIN_RV_OTHER;
     ngx_int_t               status = 0;
     ngx_str_t               body = ngx_null_string;
     ngx_str_t               ctype = ngx_null_string;
@@ -4456,7 +4481,6 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
     ngx_int_t               rc;
     ngx_chain_t            *out;
     ngx_http_xngin_loc_conf_t *lcf;
-    ngx_str_t                raw_action = ngx_null_string;
     unsigned                 bstream = 0;
     unsigned                 nomem = 0;
     unsigned                 has_res_body = 0;
@@ -4491,15 +4515,13 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
         /* a second VERDICT while the replacement its body-stream
            verdict announced is due: a protocol error.  That verdict
            voided the original (res_body_set), so the 503 answers under
-           either fail mode, never the held original */
+           either fail mode, never the held original; the agent gets an
+           ABORT */
         ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
                       "xngin: response verdict from %V during a streamed "
                       "replacement, failing the response as a protocol "
                       "error", &c->agent->url_text);
-        ngx_http_xngin_stream_del(c, rctx->stream_id);
-        rctx->conn = NULL;
-        rctx->repl_wait = 0;
-        ngx_http_xngin_resp_fail_finish(rctx, "proto");
+        ngx_http_xngin_repl_drop(c, rctx, "proto");
         return NGX_OK;
     }
 
@@ -4546,7 +4568,7 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
         }
 
         if (name.len == 6 && ngx_memcmp(name.data, "action", 6) == 0) {
-            raw_action = v.s;   /* payload outlives this call */
+            kind = ngx_http_xngin_resp_action_kind(&v.s);
             if (ngx_http_xngin_pool_copy(r->pool, &action,
                                          v.s.data, v.s.len) != NGX_OK)
             {
@@ -4632,13 +4654,9 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
        one (unknown action, redirect without location) does not void
        it: the fail policy answers it as if no body decision had come
        (its res-hdr ops still apply, as before) */
-    voids = (raw_action.len == 4
-             && ngx_memcmp(raw_action.data, "deny", 4) == 0)
-            || (raw_action.len == 8
-                && ngx_memcmp(raw_action.data, "redirect", 8) == 0
-                && has_location)
-            || (raw_action.len == 5
-                && ngx_memcmp(raw_action.data, "allow", 5) == 0
+    voids = kind == NGX_HTTP_XNGIN_RV_DENY
+            || (kind == NGX_HTTP_XNGIN_RV_REDIRECT && has_location)
+            || (kind == NGX_HTTP_XNGIN_RV_ALLOW
                 && (has_res_body || bstream));
 
     if (nomem) {
@@ -4678,7 +4696,7 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
        on conflict — it was the request-time decision) */
     ngx_http_xngin_res_hdr_apply(r, rctx);
 
-    if (action.len == 4 && ngx_memcmp(action.data, "deny", 4) == 0) {
+    if (kind == NGX_HTTP_XNGIN_RV_DENY) {
         r->headers_out.status = (status >= 400 && status < 600)
                                 ? status : NGX_HTTP_FORBIDDEN;
         r->headers_out.status_line.len = 0;   /* regenerate status line */
@@ -4725,9 +4743,7 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
         return NGX_OK;
     }
 
-    if (action.len == 8 && ngx_memcmp(action.data, "redirect", 8) == 0
-        && location.len)
-    {
+    if (kind == NGX_HTTP_XNGIN_RV_REDIRECT && has_location) {
         ngx_table_elt_t  *loch;
 
         /* same terminal answer as the request-side redirect: 3xx +
@@ -4774,7 +4790,7 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
         return NGX_OK;
     }
 
-    if (action.len != 5 || ngx_memcmp(action.data, "allow", 5) != 0) {
+    if (kind != NGX_HTTP_XNGIN_RV_ALLOW) {
         ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
                       "xngin: malformed resp verdict action \"%V\"", &action);
         ngx_http_xngin_resp_fail_finish(rctx, "proto");

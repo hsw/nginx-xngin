@@ -3176,6 +3176,29 @@ def test_streamed_req_replace(stack):
     assert json.loads(body)["body"] == "REPLACED-REQ-BODY"
 
 
+def test_streamed_req_replace_over_cap_aborts(stack):
+    """a streamed request-body replacement over xngin_body_max: the
+    engine drops the stream, the agent gets an ABORT for it, and the
+    fail policy answers (fail close: 503)"""
+    rules = {"default": {"action": "allow", "body_stream": True},
+             "rules": [
+                 {"match": {"uri_contains": "/p"},
+                  "verdict": {"action": "allow", "body_stream": True},
+                  "behavior": {"stream_body": "R" * 40}}]}
+    s = stack(agents_rules=[rules],
+              loc_extra="xngin_body_inspect on; xngin_body_max 16; "
+                        "xngin_body_replace on;").start()
+    st, _, _ = s.request("/p", method="POST", data=b"original",
+                         headers={"content-type": "text/plain"})
+    assert st == 503
+    assert s.agents[0].fresh_stats().get("aborts", 0) == 1
+    def logged(log):
+        return any(ln.startswith("503 ") and "err=repl" in ln
+                   for ln in log.splitlines())
+    log = s.wait_log(logged)
+    assert logged(log), log
+
+
 # ---- review-fix regressions ----
 
 def test_control_ban_ip_scoped(stack):

@@ -9,10 +9,10 @@ import time
 
 import pytest
 
-from resp_path_util import (assert_503_framed, chunk,  # noqa: F401
-                            http_resp, logged_503, raw_backend,
-                            raw_exchange, repl_agent_cmd, rules,
-                            split_responses, wait_path, xloc)
+from resp_path_util import (assert_fail_close_503, chunk,  # noqa: F401
+                            http_resp, raw_backend, raw_exchange,
+                            repl_agent_cmd, rules, split_responses,
+                            wait_path, xloc)
 
 
 def _get(path):
@@ -89,19 +89,6 @@ def _die_agent_cmd(tmp_path):
     return [sys.executable, script, "--listen", "{listen}"]
 
 
-def _assert_fail_close_503(s, buf, err):
-    """the whole exchange is the fail-close 503, framed by its own
-    Content-Length: neither original nor partial replacement bytes, and
-    the access log carries err=<err>"""
-    assert b"ORIGINAL-UPSTREAM-BODY" not in buf, buf[:300]
-    assert b"REDACTED-PART-" not in buf, buf[:300]
-    resps, tail = split_responses(buf)
-    assert [r[0] for r in resps] == [503], buf[:300]
-    assert_503_framed(resps[0])
-    assert tail == b"", buf[-300:]
-    assert len(logged_503(s, err)) == 1, s.access_log()
-
-
 @pytest.mark.parametrize("how", ["stall", "disconnect"])
 def test_abandoned_replacement_fail_open_no_original(stack, raw_backend,
                                                      tmp_path, how):
@@ -121,7 +108,7 @@ def test_abandoned_replacement_fail_open_no_original(stack, raw_backend,
               loglevel="info").start()
     buf, eof, _ = raw_exchange(s.listen_port, _get("/rp"), timeout=6.0)
     assert eof, buf[-120:]
-    _assert_fail_close_503(s, buf, "timeout" if how == "stall" else "down")
+    assert_fail_close_503(s, buf, "timeout" if how == "stall" else "down")
     assert "fail open overridden" in s.error_log(), s.error_log()[-2000:]
 
 
@@ -164,5 +151,5 @@ def test_capped_early_replacement_stall_fail_open_no_original(
     buf, eof, _ = raw_exchange(s.listen_port, _get("/rc"), timeout=6.0)
     assert not late.is_set(), "nginx never took the agent's verdict"
     assert eof, buf[-120:]
-    _assert_fail_close_503(s, buf, "timeout")
+    assert_fail_close_503(s, buf, "timeout")
     assert stopped.wait(3), "the upstream was not stopped"

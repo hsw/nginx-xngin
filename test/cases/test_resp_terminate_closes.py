@@ -12,8 +12,8 @@ import pytest
 
 import h2fp as h2
 import stacklib
-from resp_path_util import (raw_backend, repl_agent_cmd,  # noqa: F401
-                            rules, slow_handler, xloc)
+from resp_path_util import (raw_backend, rules,  # noqa: F401
+                            slow_handler, xloc)
 
 
 def _read_until_eof(sock, timeout):
@@ -336,47 +336,3 @@ def test_h2_subrequest_deny_444_with_sibling_stream_open(stack,
     took, frames = _h2_reset_beside_hang(s, "/sub")
     assert took is not None, frames
     assert not any(sid == 1 for _, _, sid in frames), frames
-
-
-# ---- h2: fail open after a replacement verdict ----
-# (not a terminate: the 503 answers on the stream and the conn lives on)
-
-@requires_h2
-@pytest.mark.parametrize("mode,err", [("last", "timeout"), ("early", "down")])
-def test_h2_fail_open_after_replacement_verdict_503(stack, raw_backend,
-                                                    tmp_path, mode, err):
-    """h2, fail open: the agent's streamed replacement stalls past
-    xngin_timeout (last: verdict at the body's end) or the agent dies
-    before its LAST (early: verdict at the NOTIFY).  The verdict voided
-    the original, so the stream gets the fail-close 503 (no original
-    DATA, no part of the replacement), and a second stream on the same
-    connection is still served"""
-    orig = b'{"marker": "ORIGINAL-UPSTREAM-BODY"}\n'
-    be = raw_backend({"/rp": (b"HTTP/1.1 200 OK\r\nContent-Type: "
-                              b"text/plain\r\nContent-Length: %d\r\n\r\n"
-                              % len(orig)) + orig})
-    if mode == "last":
-        cmd, tmo = repl_agent_cmd(tmp_path, "last", 4, 900), "500ms"
-    else:
-        cmd, tmo = repl_agent_cmd(tmp_path, "early", 3, 300,
-                                  die=True), "5s"
-    blocks = (xloc("= /rp", f"proxy_pass http://{be.addr};",
-                   extra="xngin_fail open;", timeout=tmo)
-              + "location = /next { return 200 \"SECOND\\n\"; }\n")
-    s = stack(agents_rules=[rules()], loc_blocks=blocks,
-              srv_extra="http2 on;", go_agent=cmd).start()
-    base = f"http://127.0.0.1:{s.listen_port}"
-    # num_connects 0: the second stream reused the first one's conn
-    p = subprocess.run(["curl", "-s", "--http2-prior-knowledge", "-m", "6",
-                        "-w", "\n%{http_code} %{num_connects}\n",
-                        f"{base}/rp", f"{base}/next"],
-                       capture_output=True, text=True)
-    assert p.returncode == 0, p
-    assert p.stdout == ("503 Service Unavailable\n\n503 1\n"
-                        "SECOND\n\n200 0\n"), p.stdout
-
-    def logged(log):
-        return any(ln.startswith("503 ") and f"err={err}" in ln
-                   for ln in log.splitlines())
-    log = s.wait_log(logged)
-    assert logged(log), log

@@ -1,6 +1,47 @@
 #include "ngx_http_xngin_module.h"
 
 
+/*
+ * the engine gives up a stream whose streamed replacement is due (the
+ * replacement over its cap, no memory for it, a second VERDICT):
+ * unregister it, ABORT it so the agent stops streaming BODY frames the
+ * engine would drop, and run the fail policy.  Agent-event context (a
+ * frame of conn c is being dispatched): the ABORT is queued and flushed
+ * on the posted event, not written inline under the frame parser.  Only
+ * while the stream is still ours on a live conn, as the timeout path
+ */
+void
+ngx_http_xngin_repl_drop(ngx_http_xngin_conn_t *c,
+    ngx_http_xngin_ctx_t *ctx, const char *err)
+{
+    ngx_uint_t  ours = (ctx->conn == c);
+
+    ngx_http_xngin_stream_del(c, ctx->stream_id);
+    ctx->conn = NULL;
+    ctx->repl_wait = 0;
+
+    if (ours) {
+        /* best effort, as on the timeout path: a failed queue leaves
+           the stream to the conn's end */
+        if (ngx_http_xngin_conn_queue(c, XNAP_FRAME_ABORT, 0,
+                                      ctx->stream_id, ctx->frame_id,
+                                      NULL, 0)
+            == NGX_OK)
+        {
+            ctx->frame_id++;
+            ngx_http_xngin_conn_post(c);
+        }
+    }
+
+    if (ctx->is_resp) {
+        /* release + finalize like a verdict */
+        ngx_http_xngin_resp_fail_finish(ctx, err);
+    } else {
+        ngx_http_xngin_fail(ctx, err);
+    }
+}
+
+
 /* append an agent-pushed BODY frame to the replacement accumulator;
    on FL_BODY_LAST hand off to the direction-specific finalizer */
 ngx_int_t
@@ -20,16 +61,8 @@ ngx_http_xngin_repl_body(ngx_http_xngin_conn_t *c,
 
     if (ctx->repl_len + len > cap) {
         /* oversized replacement: drop the stream, fail policy decides */
-        ngx_http_xngin_stream_del(c, ctx->stream_id);
-        ctx->conn = NULL;
-        ctx->repl_wait = 0;
         ngx_str_set(&ctx->error, "repl-too-big");
-        if (ctx->is_resp) {
-            /* agent-event context: release + finalize like a verdict */
-            ngx_http_xngin_resp_fail_finish(ctx, "repl");
-        } else {
-            ngx_http_xngin_fail(ctx, "repl");
-        }
+        ngx_http_xngin_repl_drop(c, ctx, "repl");
         return NGX_OK;
     }
 
@@ -41,15 +74,8 @@ ngx_http_xngin_repl_body(ngx_http_xngin_conn_t *c,
             /* per-request alloc failure must not kill the shared agent
                conn — drop this stream and run the request's fail
                policy, same as the oversize path */
-            ngx_http_xngin_stream_del(c, ctx->stream_id);
-            ctx->conn = NULL;
-            ctx->repl_wait = 0;
             ngx_str_set(&ctx->error, "repl-alloc");
-            if (ctx->is_resp) {
-                ngx_http_xngin_resp_fail_finish(ctx, "repl");
-            } else {
-                ngx_http_xngin_fail(ctx, "repl");
-            }
+            ngx_http_xngin_repl_drop(c, ctx, "repl");
             return NGX_OK;
         }
         ngx_memcpy(data, payload, len);

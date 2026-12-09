@@ -555,7 +555,7 @@ The response VERDICT uses the same fields as §4.3 with these differences:
 - `reason`/`score` update `$xngin_reason`/`$xngin_score` for the log.
 
 Timeout/error policy follows `xngin_fail`: `open` releases the buffered
-response unmodified while no valid response verdict replaced it (a
+response while no valid response verdict voided it (a
 `body-stream` replacement that then fails gets the `503` under either
 mode, §6), `close` emits 503 (headers haven't been sent yet, so this
 is still possible — unlike mid-stream failures). A verdict the engine
@@ -706,11 +706,17 @@ engine connect → ENGINE_HELLO → AGENT_HELLO → READY
   `503` whatever `xngin_fail` says: the verdict voided the held
   original, so `fail open` never releases it. The same holds for an
   early `body-stream` verdict whose upstream dies mid-hold before
-  `LAST`, and for a second VERDICT on the stream before `LAST` (a
-  protocol error, `$xngin_error` `proto`). After a `deny`, `redirect`
-  or `res-body` verdict the answer goes out at once; only an internal
-  allocation failure while applying it can still fail, and that gets
-  the `503` too.
+  `LAST` while the held body is still under `xngin_res_body_max` (over
+  it the hold has stopped collecting, and the replacement or its
+  failure answers), and for a second VERDICT on the stream before
+  `LAST` (a protocol error, `$xngin_error` `proto`). When the engine
+  drops a stream whose replacement is due (a replacement over its cap,
+  `xngin_body_max` on the request stream or `xngin_res_body_max` on
+  the response, or a second response VERDICT) it sends `ABORT` for it,
+  so the agent stops streaming. After a `deny`,
+  `redirect` or `res-body` verdict the answer goes out at once; only
+  an internal allocation failure while applying it can still fail, and
+  that gets the `503` too.
 - `res-hdr-set` / `res-hdr-unset`: applied to the downstream response headers
   before they reach the client (works in both blocking and ASYNC modes).
 - `res-body`: the upstream request still runs; the response body is replaced

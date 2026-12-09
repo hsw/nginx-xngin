@@ -1125,6 +1125,8 @@ ngx_int_t   ngx_http_xngin_control(ngx_http_xngin_conn_t *c,
 ngx_int_t   ngx_http_xngin_repl_body(ngx_http_xngin_conn_t *c,
                 ngx_http_xngin_ctx_t *ctx, uint32_t flags,
                 u_char *payload, size_t len);
+void        ngx_http_xngin_repl_drop(ngx_http_xngin_conn_t *c,
+                ngx_http_xngin_ctx_t *ctx, const char *err);
 void        ngx_http_xngin_req_repl_done(ngx_http_xngin_ctx_t *ctx);
 void        ngx_http_xngin_resp_repl_done(ngx_http_xngin_ctx_t *ctx);
 void        ngx_http_xngin_fail(ngx_http_xngin_ctx_t *ctx,
