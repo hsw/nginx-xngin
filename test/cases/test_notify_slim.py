@@ -12,6 +12,7 @@ import ssl
 import time
 
 import stacklib
+from resp_path_util import raw_exchange
 
 ALLOW = {"default": {"action": "allow"}, "rules": []}
 
@@ -264,8 +265,7 @@ def test_response_notify_sized_by_original_uri(stack):
     after an internal redirect, and is sized by it: a redirect from a
     short URI to a 5000-byte target keeps the tap in its 4 KiB pkt (the
     target's size counted would drop it, see TAP_12K); one from a
-    1000-byte URI to a short target reports, and is sized by, the long
-    one"""
+    1000-byte URI to a short target reports the long one"""
     # the target comes from a header the NOTIFY leaves out
     s = stack(agents_rules=[ALLOW], group_extra=TAP_12K,
               loc_blocks=_tap_loc("/tap/", "xngin_header_exclude x-to;")
@@ -288,8 +288,11 @@ def test_content_encoding_at_default_header_limit(stack):
     """under nginx's default large_client_header_buffers (4 8k) one
     header line fits 8 KiB, so a Content-Encoding value is at most 8172
     bytes: that one passes `xngin_header_exclude content-encoding`
-    under body inspection and reaches the agent whole, a NOTIFY well
-    under the 16 KiB frame cap.  One byte more is nginx's own 400"""
+    under body inspection and reaches the agent whole, a NOTIFY under
+    the 16 KiB frame cap.  One byte more is nginx's own 400.  The
+    buffers admit several such lines, and every one is forwarded: two
+    put the NOTIFY over the cap, so the step fails (503 under fail
+    close) with no NOTIFY sent"""
     s = stack(agents_rules=[ALLOW],
               loc_extra="xngin_body_inspect on; "
                         "xngin_header_exclude content-encoding;").start()
@@ -301,7 +304,14 @@ def test_content_encoding_at_default_header_limit(stack):
             if h[0] == "content-encoding"] == [ce]
     assert s.request("/over", headers={"Content-Encoding": ce + "g"})[0] \
         == 400
-    _conn_survived(s, a, a.fresh_stats()["conns"])
+    conns = a.fresh_stats()["conns"]
+    two = (f"GET /two HTTP/1.1\r\nHost: a\r\nContent-Encoding: {ce}\r\n"
+           f"Content-Encoding: {ce}\r\nConnection: close\r\n\r\n")
+    buf, _, _ = raw_exchange(s.listen_port, two.encode())
+    assert buf.startswith(b"HTTP/1.1 503 "), buf[:40]
+    _conn_survived(s, a, conns)
+    # /ce and /after: none for /two
+    assert a.fresh_stats()["notifies"] == 2
 
 
 def test_long_content_encoding_under_body_inspect(stack):

@@ -18,15 +18,15 @@
   `xngin_header_include` list without it or `xngin_header_exclude
   content-encoding`, the client's Content-Encoding counts toward
   `max-frame-size`. Under nginx's default `large_client_header_buffers
-  4 8k` it is at most 8 KiB and cannot push the NOTIFY past the
-  default 16 KiB frame alone; with raised header buffers (or many
-  other headers) the NOTIFY can go over the cap and is then not sent,
-  like any over-cap NOTIFY: a blocking step follows `xngin_fail` (503
-  under `fail close`), an async step is shed. `req-headers` in the
+  4 8k` one Content-Encoding line is at most 8 KiB and cannot push the
+  NOTIFY past the default 16 KiB frame, but the client may send
+  several, and two such lines can; the NOTIFY is then not sent, like
+  any over-cap NOTIFY: a blocking step follows `xngin_fail` (503 under
+  `fail close`), an async step is shed. `req-headers` in the
   `http-response` NOTIFY and `ja4h-raw` keep the plain filter
-- A response tap's NOTIFY no longer takes more of the send queue than
-  it carries: response headers the filters leave out, the flat
-  per-`xngin_var` allowance and, after an internal redirect, the new
-  target's length were counted in its size, so such a tap could be
-  dropped with room to spare. `xngin_var` values are evaluated once
-  per NOTIFY
+- The size a response tap's NOTIFY is charged against the send queue
+  no longer counts response headers the filters leave out, a flat
+  allowance per `xngin_var` in place of its value, or, after an
+  internal redirect, the new target in place of the original URI the
+  NOTIFY carries; each could drop a tap with room to spare.
+  `xngin_var` values are evaluated once per NOTIFY
