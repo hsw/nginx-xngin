@@ -12,7 +12,7 @@ import ssl
 import time
 
 import stacklib
-from resp_path_util import raw_exchange
+from resp_path_util import http_resp, raw_backend, raw_exchange  # noqa
 
 ALLOW = {"default": {"action": "allow"}, "rules": []}
 
@@ -193,6 +193,9 @@ def test_excluded_header_not_charged_to_send_queue(stack):
 # of a NOTIFY of a few KiB, is dropped
 TAP_12K = "send_queue 12k;"
 
+# bytes of a send pkt before its payload, for the frame header
+XNAP_PKT_HEADROOM = 32
+
 
 def _tap_loc(path, extra=""):
     return (f"location {path} {{ xngin_response async; "
@@ -207,31 +210,36 @@ def _taps(s, n):
                          2.0)
 
 
-def test_excluded_content_encoding_not_charged_to_tap_notify(stack):
+def test_excluded_content_encoding_not_charged_to_tap_notify(stack,
+                                                            raw_backend):
     """the response NOTIFY must be sized by the headers it encodes.
     Its req-headers never carry an excluded Content-Encoding, body
     inspection or not; its headers never carry an excluded upstream
     response header.  A 6000-byte one of either counted for the tap's
     pkt would drop the tap (see TAP_12K)"""
+    tap = ("xngin_body_inspect on; "
+           "xngin_header_exclude content-encoding x-big; "
+           "proxy_buffer_size 8k;")
+    # /tap/pad/ answers with a 6000-byte x-big response header
+    be = raw_backend({"/": http_resp(200, headers={"X-Big": "b" * 6000},
+                                     body=b"ok\n")})
     s = stack(agents_rules=[ALLOW], srv_extra=BIG_HDRS,
               group_extra=TAP_12K,
-              loc_blocks=_tap_loc(
-                  "/tap/", "xngin_body_inspect on; "
-                  "xngin_header_exclude content-encoding x-big; "
-                  "proxy_buffer_size 8k;")).start()
+              loc_blocks=_tap_loc("/tap/", tap)
+              + _tap_loc("/tap/pad/", tap).replace(
+                  "http://backend", f"http://{be.addr}")).start()
     st, _, _ = s.request("/tap/ce", headers={"Content-Encoding": "g" * 6000})
     assert st == 200
     g = _taps(s, 1)
     assert g["tap_sent"] == 1 and g["tap_dropped"] == 0, g
 
-    # the backend answers with a 6000-byte x-big response header
-    st, hdrs, _ = s.request("/tap/pad", headers={"X-Resp-Pad": "6000"})
+    st, hdrs, _ = s.request("/tap/pad/")
     hdrs = {k.lower(): v for k, v in hdrs.items()}
     assert st == 200 and len(hdrs["x-big"]) == 6000
     g = _taps(s, 2)
     assert g["tap_sent"] == 2 and g["tap_dropped"] == 0, g
     res = s.agents[0].fresh_stats()["last_response"]
-    assert res["uri"] == "/tap/pad"
+    assert res["uri"] == "/tap/pad/"
     assert "x-big" not in res["headers"]
 
 
@@ -272,6 +280,35 @@ def test_xngin_vars_sized_by_value(stack):
                        == "/long", 2.0)
     assert dict(st["last_request"]["vars"]) == {"long": long}
     assert dict(st["last_response"]["kvs"]["vars"]) == {"long": long}
+
+
+def test_xngin_var_tap_leaves_uncached_pkt(stack):
+    """sized by value, an xngin_var can put a tap's NOTIFY a little under
+    the 16 KiB pkt class while its bound, the fixed allowances on top,
+    reserves an exact pkt past that class: the encoded NOTIFY moves to
+    a 16 KiB pkt and the exact one is freed, and the tap goes out whole.
+    Two header lines under nginx's default 8 KiB each make the var"""
+    s = stack(agents_rules=[ALLOW], group_extra="send_queue 40k;",
+              loc_blocks=_tap_loc("/tapx/", "xngin_header_exclude x-a x-b; "
+                                  "xngin_var big $http_x_a$http_x_b;"))
+    s.start()
+    a = s.agents[0]
+
+    def tap(n, b):
+        assert s.request("/tapx/v", headers={"X-A": "a" * 8000,
+                                             "X-B": "b" * b})[0] == 200
+        g = _taps(s, n)
+        assert g["tap_sent"] == n and g["tap_dropped"] == 0, g
+        st = a.fresh_stats()
+        assert dict(st["last_response"]["kvs"]["vars"]) == {
+            "big": "a" * 8000 + "b" * b}
+        return st["last_notify_len"]
+
+    # a NOTIFY 128 bytes short of the 16 KiB class: its bound, over
+    # 256 bytes above what is encoded, is past the class
+    want = 16384 - XNAP_PKT_HEADROOM - 128
+    n = tap(1, 100)
+    assert tap(2, 100 + want - n) == want
 
 
 def test_response_notify_sized_by_original_uri(stack):

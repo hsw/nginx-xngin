@@ -965,8 +965,8 @@ ngx_int_t   ngx_http_xngin_conn_pkt_commit(ngx_http_xngin_conn_t *c,
                 uint64_t sid, uint64_t fid, size_t payload_len);
 ngx_int_t   ngx_http_xngin_conn_pkt_stage(ngx_http_xngin_conn_t *c,
                 ngx_xnap_pkt_t **pkt, size_t fill, size_t need, size_t full);
-void        ngx_http_xngin_conn_pkt_fit(ngx_http_xngin_conn_t *c,
-                ngx_xnap_pkt_t **pkt, size_t len);
+ngx_int_t   ngx_http_xngin_conn_tap_pkt(ngx_http_xngin_conn_t *c,
+                ngx_xnap_pkt_t **pkt, u_char *src, size_t len);
 
 void        ngx_http_xngin_conn_flush_conn(ngx_http_xngin_conn_t *c);
 void        ngx_http_xngin_conn_post(ngx_http_xngin_conn_t *c);

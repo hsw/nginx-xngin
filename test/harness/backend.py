@@ -128,9 +128,6 @@ class H(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("content-type", "application/json")
         self.send_header("x-backend-tag", "backend")
-        if self.headers.get("x-resp-pad"):
-            # a response header of the requested size
-            self.send_header("x-big", "b" * int(self.headers["x-resp-pad"]))
         self.send_header("content-length", str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)

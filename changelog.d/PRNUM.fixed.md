@@ -22,6 +22,8 @@
   is that of what it encodes: it no longer counts response headers the
   filters leave out, a flat allowance per `xngin_var` in place of its
   value, after an internal redirect the new target in place of the
-  original URI the NOTIFY carries, or the fast-path size estimate's
-  fixed allowances; each could drop a tap with room to spare.
+  original URI the NOTIFY carries, the fast-path size estimate's
+  fixed allowances, or a larger buffer left over when the NOTIFY was
+  re-encoded to fit the agent's `max-frame-size`; each could drop a
+  tap with room to spare.
   `xngin_var` values are evaluated once per NOTIFY

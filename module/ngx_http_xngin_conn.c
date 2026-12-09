@@ -583,8 +583,8 @@ static const ngx_uint_t ngx_xnap_pkt_coarse[XNAP_PKT_NCLASS] = {
     0, 3, 3, 3, 5, 5
 };
 
-/* the 4 KiB class: conn_pkt_fit's floor */
-#define XNAP_PKT_FIT_MIN  3
+/* the 4 KiB class: the smallest a tap's NOTIFY waits in (conn_tap_pkt) */
+#define XNAP_PKT_TAP_MIN  3
 
 
 /* the smallest class whose pkt holds `cap` bytes of data[];
@@ -1315,44 +1315,68 @@ ngx_http_xngin_conn_pkt_stage(ngx_http_xngin_conn_t *c, ngx_xnap_pkt_t **pkt,
 
 
 /*
- * A pkt holding `len` payload bytes moves to the coarse class a pkt
- * reserved for `len` bytes would take (conn_pkt_reserve) when that is
- * smaller than its own, but never below 4 KiB: the class every
- * fast-path bound reserves at least (its fixed allowance alone is
- * past 512 bytes).  For a tap's NOTIFY encoded into a pkt reserved
- * from that bound: the tap is charged its pkt's cap against the tap
- * share of the send queue (conn_tap_room) until tap_open, and the
- * bound's fixed allowances can lift a NOTIFY of a few KiB into the
- * 16 KiB class.  On failure the pkt stays as it is
+ * The pkt a tap's NOTIFY of `len` payload bytes at `src` waits in
+ * until tap_open queues it.  The tap is charged that pkt's cap against
+ * the tap share of the send queue (conn_tap_room) meanwhile, so it is
+ * sized from the encoded length, never from a bound: the coarse class
+ * of `len` (as conn_pkt_reserve picks it) but at least the 4 KiB
+ * class, which every fast-path bound reserves (its fixed allowance
+ * alone is past 512 bytes), so a NOTIFY is charged the same on either
+ * dispatch path; past the last class an exact pkt of `len` and the
+ * headroom.  A class pkt comes from that class, never from a larger
+ * freelist.  *pkt: the pkt `src` was encoded into, or NULL; it is kept
+ * when no larger than the target, else `src` is copied into a new pkt
+ * first and the old one goes back to its freelist.  On failure *pkt
+ * is unchanged
  */
-void
-ngx_http_xngin_conn_pkt_fit(ngx_http_xngin_conn_t *c, ngx_xnap_pkt_t **pkt,
-    size_t len)
+ngx_int_t
+ngx_http_xngin_conn_tap_pkt(ngx_http_xngin_conn_t *c, ngx_xnap_pkt_t **pkt,
+    u_char *src, size_t len)
 {
+    size_t           cap;
     ngx_uint_t       i;
     ngx_xnap_pkt_t  *np;
 
-    i = ngx_http_xngin_pkt_class(XNAP_PKT_HEADROOM + len);
-
-    if (i == XNAP_PKT_NCLASS) {
-        return;
+    if (c->down || c->pc.connection == NULL) {
+        return NGX_ERROR;
     }
 
-    i = ngx_max(ngx_xnap_pkt_coarse[i], XNAP_PKT_FIT_MIN);
+    cap = XNAP_PKT_HEADROOM + len;
+    i = ngx_http_xngin_pkt_class(cap);
 
-    if (ngx_xnap_pkt_class_cap[i] >= (*pkt)->cap) {
-        return;
+    if (i < XNAP_PKT_NCLASS) {
+        i = ngx_max(ngx_xnap_pkt_coarse[i], XNAP_PKT_TAP_MIN);
+        cap = ngx_xnap_pkt_class_cap[i];
     }
 
-    np = ngx_http_xngin_pkt_class_get(c, i);
+    if (*pkt && (*pkt)->cap <= cap) {
+        return NGX_OK;
+    }
+
+    if (i < XNAP_PKT_NCLASS) {
+        np = ngx_http_xngin_pkt_class_get(c, i);
+
+    } else {
+        np = ngx_alloc(sizeof(ngx_xnap_pkt_t) + cap, ngx_cycle->log);
+        if (np) {
+            np->cap = cap;
+            np->owner = NULL;
+        }
+    }
+
     if (np == NULL) {
-        return;
+        return NGX_ERROR;
     }
 
-    ngx_memcpy(np->data + XNAP_PKT_HEADROOM,
-               (*pkt)->data + XNAP_PKT_HEADROOM, len);
-    ngx_http_xngin_pkt_put(c, *pkt);
+    ngx_memcpy(np->data + XNAP_PKT_HEADROOM, src, len);
+
+    if (*pkt) {
+        ngx_http_xngin_pkt_put(c, *pkt);
+    }
+
     *pkt = np;
+
+    return NGX_OK;
 }
 
 

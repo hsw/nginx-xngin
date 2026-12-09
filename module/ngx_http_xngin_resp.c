@@ -4059,7 +4059,7 @@ ngx_http_xngin_resp_dispatch(ngx_http_xngin_ctx_t *rctx)
     u_char                    *buf;
     off_t                      blen;
     int64_t                    t0;
-    size_t                     bound;
+    size_t                     bound, len;
     ngx_int_t                  rc, sent_notify = 0;
     uint32_t                   flags = 0, caps;
 
@@ -4127,16 +4127,19 @@ ngx_http_xngin_resp_dispatch(ngx_http_xngin_ctx_t *rctx)
     buf = ngx_http_xngin_conn_pkt_reserve(conn, bound, &pkt);
     if (buf) {
         ngx_xnap_wbuf_init_fixed(&wb, buf, buf + bound);
-        if (ngx_http_xngin_resp_notify(r, ctx, &wb, blen, 0) == NGX_OK
+        rc = ngx_http_xngin_resp_notify(r, ctx, &wb, blen, 0);
+        len = wb.pos - buf;
+
+        if (rc == NGX_OK
             && ngx_http_xngin_frame_fits(conn, rctx->stream_id,
-                                         rctx->frame_id,
-                                         wb.pos - buf) == NGX_OK)
+                                         rctx->frame_id, len) == NGX_OK)
         {
             if (rctx->tap) {
-                /* charged by its pkt's cap until tap_open: the class
-                   of what was encoded, not of the bound */
-                ngx_http_xngin_conn_pkt_fit(conn, &pkt, wb.pos - buf);
-                ngx_http_xngin_tap_pend(rctx, pkt, wb.pos - buf);
+                /* charged by its pkt's cap until tap_open: a pkt sized
+                   from what was encoded, not from the bound; without
+                   memory for one the bound's pkt stays */
+                (void) ngx_http_xngin_conn_tap_pkt(conn, &pkt, buf, len);
+                ngx_http_xngin_tap_pend(rctx, pkt, len);
                 return NGX_OK;
             }
 
@@ -4144,8 +4147,7 @@ ngx_http_xngin_resp_dispatch(ngx_http_xngin_ctx_t *rctx)
 
             rc = ngx_http_xngin_conn_pkt_commit(conn, pkt,
                         XNAP_FRAME_NOTIFY, flags,
-                        rctx->stream_id, rctx->frame_id++,
-                        wb.pos - buf);
+                        rctx->stream_id, rctx->frame_id++, len);
             if (rc == NGX_OK) {
                 sent_notify = 1;
             } else {
@@ -4187,13 +4189,16 @@ ngx_http_xngin_resp_dispatch(ngx_http_xngin_ctx_t *rctx)
         }
 
         if (rctx->tap) {
-            buf = ngx_http_xngin_conn_pkt_reserve(conn, wb.pos - wb.start,
-                                                  &pkt);
-            if (buf == NULL) {
+            /* a pkt of the class of what was encoded: not one the
+               fast path discarded, sized from the bound */
+            len = wb.pos - wb.start;
+            pkt = NULL;
+            if (ngx_http_xngin_conn_tap_pkt(conn, &pkt, wb.start, len)
+                != NGX_OK)
+            {
                 return NGX_ERROR;
             }
-            ngx_memcpy(buf, wb.start, wb.pos - wb.start);
-            ngx_http_xngin_tap_pend(rctx, pkt, wb.pos - wb.start);
+            ngx_http_xngin_tap_pend(rctx, pkt, len);
             return NGX_OK;
         }
 
