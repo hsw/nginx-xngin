@@ -249,9 +249,14 @@ def rules(res_default=None, res_rules=None, default=None, req_rules=None,
     return r
 
 
+def res_notifies(st):
+    """http-response NOTIFYs in a stub stats snapshot"""
+    return st.get("res_notifies", 0)
+
+
 def req_notifies(st):
     """http-request NOTIFYs in a stub stats snapshot"""
-    return st.get("notifies", 0) - st.get("res_notifies", 0)
+    return st.get("notifies", 0) - res_notifies(st)
 
 
 def hits(s):
