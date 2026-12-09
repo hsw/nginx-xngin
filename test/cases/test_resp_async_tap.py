@@ -907,7 +907,8 @@ def test_types_match_local_response(stack, mode):
 @pytest.mark.parametrize("mode", ["async", "on"])
 def test_types_param_entry_warns_never_matches(stack, mode):
     """a list entry with a parameter or whitespace loads with a warning
-    and never matches, not even the identical upstream value"""
+    (startup error log and `nginx -t`) and never matches, not even the
+    identical upstream value"""
     routes = {"/t/semi": {"headers": {"Content-Type": "text/html;foo=bar"},
                           "body": HTML},
               "/t/sp": {"headers": {"Content-Type": "text/plain; a=b"},
@@ -918,14 +919,16 @@ def test_types_param_entry_warns_never_matches(stack, mode):
     try:
         s = stack(agents_rules=[ALLOW], loc_blocks=_loc(be.port, _mode_extra(
             mode, 'xngin_response_types "text/html;foo=bar" '
-                  '"text/plain; a=b" "image/png " application/json;')))
+                  '"text/plain; a=b" "image/png " application/json;'))
+                  ).start()
         rc, err = s.nginx_t()
         assert rc == 0, err
-        for e in ("text/html;foo=bar", "text/plain; a=b", "image/png "):
-            assert f'[warn] xngin_response_types "{e}" never matches' \
-                in err, (e, err)
-        assert "application/json\" never" not in err, err
-        s.start()
+        for log in (s.error_log(), err):
+            for e in ("text/html;foo=bar", "text/plain; a=b", "image/png "):
+                msg = f'xngin_response_types "{e}" never matches'
+                assert [ln for ln in log.splitlines()
+                        if msg in ln and "[warn]" in ln], (e, log)
+            assert "application/json\" never" not in log, log
         for u in ("/t/semi", "/t/sp", "/t/json"):
             st, _, body, _ = raw_get(s.listen_port, u)
             assert st == 200 and body == HTML, (u, st)
