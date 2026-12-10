@@ -569,7 +569,12 @@ The response VERDICT uses the same fields as §4.3 with these differences:
   stream a replacement body back via BODY frames (§4.2).
 - `action deny`: the held response is discarded; the engine emits
   `status` (default 403) + `body`/`content-type` exactly like a request
-  deny. `redirect` behaves likewise.
+  deny. `redirect` behaves likewise. Without a `body`, nginx's error
+  page for `status` (or the location's `error_page` for it) answers and
+  carries none of the upstream's headers, as with
+  `proxy_intercept_errors`; the verdict's own `res-hdr-set` still
+  applies (on nginx's page also that of the request verdict, which
+  does not follow an `error_page` hop).
 - `hdr-set`/`hdr-unset`/`req-body`/`cache-ttl` are meaningless here —
   the upstream exchange is over — and are ignored.
 - `reason`/`score` update `$xngin_reason`/`$xngin_score` for the log.

@@ -4623,6 +4623,19 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
     ctx->action = action;
     ctx->resp_logged = 1;
 
+    if (action.len == 4 && ngx_memcmp(action.data, "deny", 4) == 0
+        && body.len == 0)
+    {
+        /* a status-only deny answers with nginx's error page (or an
+           error_page hop), which describes nothing of the upstream's
+           response: like proxy_intercept_errors it carries none of
+           its headers — internal ones and cookies included, not just
+           the representation the scrub below knows.  Before the
+           res-hdr ops, so the verdict's own still apply; the status
+           is set below */
+        ngx_http_clean_header(r);
+    }
+
     /* a module-generated body (deny, res-body, streamed replacement)
        voids the upstream's representation headers — scrub them before
        any res-hdr ops so agent mutations still apply */

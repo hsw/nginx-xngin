@@ -191,3 +191,106 @@ def test_res_hdr_unset_last_modified(stack, raw_backend):
     h = _wire(s.listen_port, "/u/last-modified")
     assert "last-modified" not in h, h
     assert h.get("etag") == ['"v1"'], h
+
+
+# ------------------------------------- status-only response deny
+
+_UP_HDRS = {"Content-Type": "application/json",
+            "X-Upstream-Secret": "s3cr3t",
+            "Set-Cookie": "sid=LEAK; Path=/",
+            "ETag": '"v1"',
+            "Last-Modified": "Wed, 21 Oct 2015 07:28:00 GMT",
+            "Server": "upstream-server"}
+
+
+def _get(path):
+    return (f"GET {path} HTTP/1.1\r\nHost: example.test\r\n"
+            f"Connection: close\r\n\r\n").encode()
+
+
+def _deny_rules(body=None):
+    d = {"action": "deny", "status": 403,
+         "res_hdr_set": {"X-Verdict": "res"}}
+    if body is not None:
+        d["body"] = body
+    return rules(res_default=d,
+                 default={"action": "allow",
+                          "res_hdr_set": {"X-Req-Verdict": "req"}})
+
+
+@pytest.mark.parametrize("body", [None, "BLOCKED\n"])
+def test_response_deny_verdict_headers(stack, raw_backend, body):
+    """A response deny, with or without a body, carries the res-hdr-set
+    of its own verdict and of the request verdict. Without a body (the
+    status goes to nginx's error page) it carries none of the
+    upstream's headers."""
+    be = raw_backend({"/rd": http_resp(200, _UP_HDRS, b'{"secret": 1}\n')})
+    s = stack(agents_rules=[_deny_rules(body)],
+              loc_blocks=xloc("= /rd", f"proxy_pass http://{be.addr};")
+              ).start()
+    wire, _, _ = raw_exchange(s.listen_port, _get("/rd"))
+    resps, _ = split_responses(wire)
+    assert resps and resps[0][0] == 403, wire[:300]
+    h = resps[0][1]
+    assert h.get("x-verdict") == ["res"], wire[:400]
+    assert h.get("x-req-verdict") == ["req"], wire[:400]
+    for n in ("set-cookie", "etag", "last-modified"):
+        assert n not in h, wire[:400]
+    if body is None:
+        assert "x-upstream-secret" not in h, wire[:400]
+        assert h.get("server") != ["upstream-server"], wire[:400]
+        assert h.get("content-type") == ["text/html"], wire[:400]
+        assert b"403 Forbidden" in resps[0][2]
+    else:
+        assert resps[0][2] == body.encode()
+
+
+def test_response_deny_nobody_error_page(stack, raw_backend):
+    """A status-only response deny handed to an error_page location:
+    the page carries none of the upstream's headers, only the deny's
+    own res-hdr-set"""
+    be = raw_backend({"/rd": http_resp(200, _UP_HDRS, b'{"secret": 1}\n')})
+    loc = xloc("= /rd", f"proxy_pass http://{be.addr};",
+               extra="error_page 403 /denied.html;")
+    loc += "location = /denied.html { internal; return 200 \"denied\\n\"; }\n"
+    s = stack(agents_rules=[_deny_rules()], loc_blocks=loc).start()
+    wire, _, _ = raw_exchange(s.listen_port, _get("/rd"))
+    resps, _ = split_responses(wire)
+    assert resps and resps[0][0] == 403, wire[:300]
+    h = resps[0][1]
+    assert resps[0][2] == b"denied\n", wire[:400]
+    for n in ("x-upstream-secret", "set-cookie", "etag", "last-modified"):
+        assert n not in h, wire[:400]
+    # the deny's own res-hdr-set follows the hop
+    assert h.get("x-verdict") == ["res"], wire[:400]
+
+
+def test_response_deny_nobody_early_live_upstream(stack, raw_backend):
+    """An early status-only deny while the upstream is still sending:
+    the page carries none of the upstream's headers, and the pipelined
+    next request is answered after it"""
+    total, pieces = 400000, 8
+    head = (b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n"
+            b"X-Upstream-Secret: s3cr3t\r\nSet-Cookie: sid=LEAK\r\n"
+            b"Content-Length: %d\r\nConnection: close\r\n\r\n" % total)
+    be = raw_backend({"/ed": slow_handler(
+        head, [b"z" * (total // pieces)] * pieces, 0.2)})
+    blocks = xloc("/ed", f"proxy_pass http://{be.addr};").replace(
+        "xngin_res_body_max 64k;", "xngin_res_body_max 1m;")
+    blocks += "location = /next { return 200 \"next\\n\"; }\n"
+    r = rules(res_rules=[{"match": {}, "behavior": {"early": True},
+                          "verdict": {"action": "deny", "status": 403,
+                                      "res_hdr_set": {"X-Verdict": "res"}}}])
+    s = stack(agents_rules=[r], loc_blocks=blocks).start()
+    c = socket.create_connection(("127.0.0.1", s.listen_port), timeout=3)
+    c.sendall(b"GET /ed HTTP/1.1\r\nHost: a\r\n\r\n"
+              b"GET /next HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+    buf = _read_until_eof(c, 5.0)
+    c.close()
+    assert b"zzzz" not in buf
+    resps, tail = split_responses(buf)
+    assert [x[0] for x in resps] == [403, 200] and not tail, \
+        (resps, tail[:60])
+    h = resps[0][1]
+    assert "x-upstream-secret" not in h and "set-cookie" not in h, h
+    assert h.get("x-verdict") == ["res"], h
