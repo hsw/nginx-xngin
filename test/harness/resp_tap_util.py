@@ -108,10 +108,10 @@ class Backend:
         finally:
             c.close()
 
-    def _gate_wait(self, c, ev, path):
-        """ev.wait(10), noting in `closed` a peer that closes the
+    def _gate_wait(self, c, ev, path, limit=10):
+        """ev.wait(limit), noting in `closed` a peer that closes the
         connection meanwhile"""
-        end = time.time() + 10
+        end = time.time() + limit
         watch = True
         while not ev.wait(0.02) and time.time() < end:
             if not watch or not select.select([c], [], [], 0)[0]:
@@ -154,7 +154,7 @@ class Backend:
             if mode == "chunked":
                 first = b"%x\r\n" % len(first) + first + b"\r\n"
             c.sendall(head + first)
-            self._gate_wait(c, ev, path)
+            self._gate_wait(c, ev, path, rt.get("gate_max", 10))
         else:
             c.sendall(head)
         if rt.get("delay"):

@@ -177,6 +177,8 @@ fn fixed_counters() -> Counters {
         hits: 108,
         events_dropped: 109,
         aborted: 110,
+        held: 111,
+        held_hits: 112,
     }
 }
 
@@ -199,6 +201,8 @@ async fn families_match_the_inputs() {
         hits,
         events_dropped,
         aborted,
+        held,
+        held_hits,
     } = fixed_counters();
     let (w, _rx) = pm_watch();
     let mut srv = Server::new(w.clone());
@@ -256,6 +260,24 @@ async fn families_match_the_inputs() {
             && stats.taps_skipped() == 6
     })
     .await;
+    // held responses: eleven request streams, eight of them left open
+    // in their sinks (a body without LAST), three without a body
+    let mut out = Vec::new();
+    for sid in (37..).step_by(2).take(11) {
+        let mut n = Notify::default().held();
+        if sid > 51 {
+            n.flags = 0;
+        }
+        out.extend(Frame::new(FT_NOTIFY, n.flags, sid, 0, n.payload()).marshal());
+        if n.flags != 0 {
+            out.extend(Frame::new(FT_BODY, 0, sid, 0, b"nothing yet".to_vec()).marshal());
+        }
+    }
+    c.write_all(&out).await.unwrap();
+    wait_for("eleven request streams, eight open", || {
+        stats.requests() == 11 && stats.requests_open() == 8
+    })
+    .await;
     // an idle conn, and one closed on a bad frame
     let mut idle = UnixStream::connect(&path.0).await.unwrap();
     handshake(&mut idle).await;
@@ -279,6 +301,8 @@ async fn families_match_the_inputs() {
         ("leak_watch_hits_total", "counter", hits),
         ("leak_watch_events_dropped_total", "counter", events_dropped),
         ("leak_watch_aborted_total", "counter", aborted),
+        ("leak_watch_held_total", "counter", held),
+        ("leak_watch_held_hits_total", "counter", held_hits),
         ("leak_watch_write_errors_total", "counter", 17),
         ("leak_watch_reloads_total", "counter", 18),
         ("leak_watch_reload_errors_total", "counter", 19),
@@ -288,6 +312,8 @@ async fn families_match_the_inputs() {
         ("xngin_rs_accept_errors_total", "counter", 0),
         ("xngin_rs_protocol_errors_total", "counter", 1),
         ("xngin_rs_notify_errors_total", "counter", 5),
+        ("xngin_rs_requests_total", "counter", 11),
+        ("xngin_rs_requests_open", "gauge", 8),
         ("xngin_rs_taps_total", "counter", 7),
         ("xngin_rs_taps_open", "gauge", 4),
         ("xngin_rs_taps_skipped_total", "counter", 6),
@@ -306,8 +332,7 @@ async fn families_match_the_inputs() {
         assert!(!e.help[*name].is_empty(), "{name}: empty HELP");
         assert_eq!(e.get(name), Some(*v as i64), "{name}\n{text}");
     }
-    // nothing more: a tap-only agent has no request families, and
-    // every family is in the table
+    // nothing more: every family is in the table
     let families: BTreeSet<&str> = e
         .samples
         .keys()

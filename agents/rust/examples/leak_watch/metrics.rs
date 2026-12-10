@@ -108,16 +108,15 @@ const fn gauge(name: &'static str, help: &'static str, get: fn(&Now) -> u64) -> 
 }
 
 /// Every family without labels, in the order the README lists them.
-/// `xngin_rs_requests*` are left out: a tap-only agent never has any.
 const FAMILIES: &[Family] = &[
     counter(
         "leak_watch_responses_total",
-        "Taps that ended: last frame, hit, cap, decode end, unsupported coding, or no body.",
+        "Responses (taps and held ones) that ended: last frame, hit, cap, decode end, unsupported coding, or no body.",
         |n| n.c.responses,
     ),
     counter(
         "leak_watch_truncated_total",
-        "Ended taps whose body was not scanned whole (cut by the engine or over --max-decoded).",
+        "Ended responses whose body was not scanned whole (cut by the engine or over --max-decoded).",
         |n| n.c.truncated,
     ),
     counter(
@@ -137,12 +136,12 @@ const FAMILIES: &[Family] = &[
     ),
     counter(
         "leak_watch_no_encoding_total",
-        "Taps without Content-Encoding or with one empty value.",
+        "Responses without Content-Encoding or with one empty value.",
         |n| n.c.no_encoding,
     ),
     counter(
         "leak_watch_sniffed_total",
-        "Taps without Content-Encoding or with one empty value, decoded by their magic bytes.",
+        "Responses without Content-Encoding or with one empty value, decoded by their magic bytes.",
         |n| n.c.sniffed,
     ),
     counter(
@@ -157,8 +156,18 @@ const FAMILIES: &[Family] = &[
     ),
     counter(
         "leak_watch_aborted_total",
-        "Taps that ended before their last frame (ABORT, repeated NOTIFY, lost conn, shutdown).",
+        "Responses that ended before their last frame (ABORT, repeated NOTIFY, lost conn, shutdown).",
         |n| n.c.aborted,
+    ),
+    counter(
+        "leak_watch_held_total",
+        "Held responses (xngin_response on) that ended, of leak_watch_responses_total.",
+        |n| n.c.held,
+    ),
+    counter(
+        "leak_watch_held_hits_total",
+        "Hits on held responses, of leak_watch_hits_total: each one a deny under --action deny.",
+        |n| n.c.held_hits,
     ),
     counter(
         "leak_watch_write_errors_total",
@@ -204,6 +213,16 @@ const FAMILIES: &[Family] = &[
         "xngin_rs_notify_errors_total",
         "NOTIFYs dropped because they did not parse.",
         |n| n.s.notify_errors(),
+    ),
+    counter(
+        "xngin_rs_requests_total",
+        "Request streams dispatched: NOTIFYs that parsed and are not taps (held responses, request steps).",
+        |n| n.s.requests(),
+    ),
+    gauge(
+        "xngin_rs_requests_open",
+        "Request streams open now, until their verdict is queued or the stream ends.",
+        |n| n.s.requests_open(),
     ),
     counter(
         "xngin_rs_taps_total",

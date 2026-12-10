@@ -1,7 +1,8 @@
-//! leak_watch handler: the event a tap's sink writes (NOTIFY fields ->
-//! one JSON line per hit), and `handle`, which scans nothing: a held
-//! response, a body-less tap and a request get a plain allow, and a
-//! body-less tap is counted.
+//! leak_watch handler: the event a response's sink writes (NOTIFY
+//! fields -> one JSON line per hit), `early_verdict`, which allows a
+//! request with a body at its NOTIFY, and `handle`, which scans nothing:
+//! a body-less response and a body-less request get a plain allow, and a
+//! body-less response is counted.
 
 #[allow(dead_code)]
 mod common;
@@ -21,8 +22,11 @@ use std::sync::mpsc::sync_channel;
 
 use common::{encode, gz, header, page, MAX_DECODED};
 use phrases::{Matcher, RE_WINDOW};
-use tap::{drive, event, pm_watch, watch_with, Notify, LIST};
-use watch::Watch;
+use tap::{
+    assert_mode_action, drive, drive_held, drive_held_pieces, event, pm_watch, pm_watch_action,
+    ts_masked, watch_with, Notify, LIST,
+};
+use watch::{Action, Watch};
 use xngin_rs::{AgentHandler, NotifyView, Request, FL_NOTIFY_FULL_BODY};
 
 fn keys(e: &serde_json::Value) -> BTreeSet<String> {
@@ -95,6 +99,8 @@ fn event_has_the_documented_fields_only() {
         "encoding",
         "truncated",
         "full_body",
+        "mode",
+        "action",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -108,6 +114,7 @@ fn event_has_the_documented_fields_only() {
     assert!(sink(&w, &n, &body, 1000));
     let e = event(&rx);
     assert_eq!(keys(&e), all);
+    assert_mode_action(&e, "tap", "log");
     assert_eq!(e["client_ip"], "192.0.2.7");
     assert_eq!(e["x_request_id"], "req-7f3a");
     // no rule id, no message: a single rule needs neither
@@ -224,6 +231,7 @@ fn event_line_has_no_raw_line_separators() {
     );
     let e: serde_json::Value = serde_json::from_str(&line).unwrap();
     assert_eq!(e["uri"], n.uri.as_str());
+    assert_eq!(ts_masked(&watch::json_line(&e)), ts_masked(&line));
 }
 
 #[test]
@@ -311,26 +319,118 @@ fn unsupported_encoding_counted() {
 
 #[tokio::test]
 async fn handle_allows_without_scanning() {
-    // everything without a sink reaches handle, which never scans: a tap
-    // without a body (never offered a sink; counted), a held response
-    // (hold mode: the SDK buffers it for handle) and a request
-    let (w, rx) = pm_watch();
-    for (msg, async_mode) in [
-        ("http-response", true),
-        ("http-response", false),
-        ("http-request", true),
-    ] {
-        let r = Request {
-            msg: msg.into(),
-            body: b"SQL syntax error; Fatal error".to_vec(),
-            async_mode,
+    // everything without a sink reaches handle, which never scans: a
+    // response without a body (never offered a sink; counted, a held
+    // one in `held` too) and a request without one; under deny too
+    for action in [Action::Log, Action::Deny(403)] {
+        let (w, rx) = pm_watch_action(action);
+        for (msg, async_mode) in [
+            ("http-response", true),
+            ("http-response", false),
+            ("http-request", true),
+            ("http-request", false),
+        ] {
+            let r = Request {
+                msg: msg.into(),
+                body: b"SQL syntax error; Fatal error".to_vec(),
+                async_mode,
+                ..Default::default()
+            };
+            let v = w.handle(&r).await;
+            assert_eq!(v.action, "allow", "{msg} {async_mode}");
+            assert!(v.status.is_none() && v.reason.is_none());
+        }
+        assert!(rx.try_recv().is_err());
+        let c = w.counters();
+        assert_eq!(
+            (c.responses, c.held, c.hits, c.held_hits, c.truncated),
+            (2, 1, 0, 0, 0)
+        );
+    }
+}
+
+#[tokio::test]
+async fn early_verdict_allows_requests_only() {
+    // a request with a body is allowed at its NOTIFY (the engine then
+    // sends no BODY frames); a response is never asked here (a sink
+    // takes it), and gets None if it were
+    for action in [Action::Log, Action::Deny(403)] {
+        let (w, rx) = pm_watch_action(action);
+        for async_mode in [false, true] {
+            let r = Request {
+                msg: "http-request".into(),
+                async_mode,
+                ..Default::default()
+            };
+            let v = w.early_verdict(&r).await.expect("an early verdict");
+            assert_eq!(v.action, "allow");
+            assert!(v.status.is_none() && v.reason.is_none());
+            let r = Request {
+                msg: "http-response".into(),
+                async_mode,
+                ..Default::default()
+            };
+            assert!(w.early_verdict(&r).await.is_none());
+        }
+        assert!(rx.try_recv().is_err());
+        assert_eq!(w.counters().responses, 0);
+    }
+}
+
+#[tokio::test]
+async fn header_only_held_response_counted_like_an_empty_body() {
+    // a held response that ends with its NOTIFY gets the counters an
+    // empty held body gets through a sink, `held` included
+    let ces: [&[&str]; 4] = [&[], &["gzip"], &["compress"], &["gzip", "br"]];
+    let (by_handle, _rx) = pm_watch_action(Action::Deny(403));
+    let (by_sink, _rx2) = pm_watch_action(Action::Deny(403));
+    for ce in ces {
+        let mut r = Request {
+            msg: "http-response".into(),
             ..Default::default()
         };
-        assert_eq!(w.handle(&r).await.action, "allow", "{msg} {async_mode}");
+        if !ce.is_empty() {
+            let v = ce.iter().map(|s| s.to_string()).collect();
+            r.headers.insert("content-encoding".into(), v);
+        }
+        assert_eq!(by_handle.handle(&r).await.action, "allow");
+        let n = Notify {
+            ces: ce.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        }
+        .held();
+        let (_, end) = drive_held_pieces(&by_sink, &n.view(), &[]);
+        assert!(end.verdict().is_none());
     }
+    let (h, s) = (by_handle.counters(), by_sink.counters());
+    let pick = |c: watch::Counters| (c.responses, c.held, c.unsupported, c.no_encoding, c.hits);
+    assert_eq!(pick(h), (4, 4, 2, 1, 0));
+    assert_eq!(pick(h), pick(s));
+}
+
+#[test]
+fn held_deny_event_and_full_queue() {
+    // a held deny writes an event with every documented field, `mode`
+    // and `action` included; a full queue drops the event, not the deny,
+    // and the hit is still counted
+    let (tx, rx) = sync_channel(1);
+    let w = Watch::new(tap::pm(), MAX_DECODED, tx).with_action(Action::Deny(502));
+    let n = Notify::ce("gzip").held();
+    let body = gz(&page_with(b"Fatal error"));
+    for _ in 0..3 {
+        let (_, end) = drive_held(&w, &n.view(), &body, 1000);
+        tap::assert_leak_deny(end.verdict(), 502);
+    }
+    let e = event(&rx);
+    assert_mode_action(&e, "hold", "deny");
+    assert_eq!(e["encoding"], "gzip");
+    assert_eq!(e["matched"], "Fatal error");
     assert!(rx.try_recv().is_err());
     let c = w.counters();
-    assert_eq!((c.responses, c.hits, c.truncated), (1, 0, 0));
+    assert_eq!(
+        (c.responses, c.held, c.hits, c.held_hits, c.events_dropped),
+        (3, 3, 3, 3, 2)
+    );
 }
 
 #[tokio::test]
@@ -427,4 +527,63 @@ fn host_from_req_headers_is_case_insensitive() {
     n.req_headers.clear();
     assert!(sink(&w, &n, b"Fatal error", 1000));
     assert_eq!(event(&rx)["host"], "");
+}
+
+#[test]
+fn event_line_is_pinned() {
+    // the exact line, ts aside: keys sorted, as a serde_json map writes
+    // them; a reader may depend on the order and spelling
+    let mut n = Notify::ce("gzip");
+    n.src_ip = Some("192.0.2.7".parse().unwrap());
+    n.req_headers
+        .push(("x-request-id".into(), "req-\"7f3a\"\u{2028}".into()));
+    let (w, rx) = pm_watch();
+    assert!(sink(&w, &n, &gz(&page_with(b"Fatal error")), 1000));
+    let tap = rx.try_recv().expect("event");
+    assert_eq!(
+        ts_masked(&tap),
+        concat!(
+            r#"{"action":"log","client_ip":"192.0.2.7","ct":"text/html","encoding":"gzip","#,
+            r#""full_body":false,"host":"shop.example","kind":"pm","matched":"Fatal error","#,
+            r#""method":"GET","mode":"tap","request_id":"rid-1","status":500,"truncated":false,"#,
+            r#""ts":TS,"uri":"/p?x=1","x_request_id":"req-\"7f3a\"\u2028"}"#,
+        )
+    );
+
+    // no src-ip (a unix-socket client), no x-request-id: no such keys
+    let (w, rx) = pm_watch();
+    assert!(sink(
+        &w,
+        &Notify::default(),
+        &page_with(b"Fatal error"),
+        1000
+    ));
+    let bare = rx.try_recv().expect("event");
+    assert_eq!(
+        ts_masked(&bare),
+        concat!(
+            r#"{"action":"log","ct":"text/html","encoding":"","full_body":false,"#,
+            r#""host":"shop.example","kind":"pm","matched":"Fatal error","method":"GET","#,
+            r#""mode":"tap","request_id":"rid-1","status":500,"truncated":false,"ts":TS,"#,
+            r#""uri":"/p?x=1"}"#,
+        )
+    );
+
+    let mut n = Notify::default().held();
+    n.src_ip = Some("2001:db8::1".parse().unwrap());
+    n.uri = "/a?b=\u{e9}\t".into();
+    let (w, rx) = pm_watch_action(Action::Deny(502));
+    let (_, end) = drive_held_pieces(&w, &n.view(), &[b"x Traceback (most recent call last)"]);
+    tap::assert_leak_deny(end.verdict(), 502);
+    let held = rx.try_recv().expect("event");
+    assert_eq!(
+        ts_masked(&held),
+        concat!(
+            r#"{"action":"deny","client_ip":"2001:db8::1","ct":"text/html","encoding":"","#,
+            r#""full_body":false,"host":"shop.example","kind":"pm","#,
+            r#""matched":"Traceback (most recent call last)","method":"GET","mode":"hold","#,
+            r#""request_id":"rid-1","status":500,"truncated":false,"ts":TS,"#,
+            "\"uri\":\"/a?b=\u{e9}\\t\"}",
+        )
+    );
 }
