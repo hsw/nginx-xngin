@@ -280,6 +280,37 @@ ngx_int_t  ngx_xnap_kv_check(u_char *payload, size_t len);
 ngx_uint_t ngx_xnap_kv_reserved(ngx_log_t *log, ngx_str_t *name,
             ngx_xnap_val_t *v);
 
+/* VERDICT field ids (SPEC §4.3), from ngx_xnap_verdict_field() */
+#define XNAP_VF_NONE            0   /* skip: unknown name or wrong type */
+#define XNAP_VF_ACTION          1
+#define XNAP_VF_STATUS          2
+#define XNAP_VF_BODY            3
+#define XNAP_VF_CONTENT_TYPE    4
+#define XNAP_VF_LOCATION        5
+#define XNAP_VF_HDR_SET         6
+#define XNAP_VF_HDR_UNSET       7
+#define XNAP_VF_REQ_BODY        8
+#define XNAP_VF_RES_HDR_SET     9
+#define XNAP_VF_RES_HDR_UNSET   10
+#define XNAP_VF_RES_BODY        11
+#define XNAP_VF_VARS            12
+#define XNAP_VF_CACHE_KEY       13
+#define XNAP_VF_CACHE_TTL       14
+#define XNAP_VF_REASON          15
+#define XNAP_VF_SCORE           16
+#define XNAP_VF_BODY_STREAM     17
+
+/* a verdict's action, from ngx_xnap_action() */
+#define XNAP_ACT_NONE           0   /* missing or unknown */
+#define XNAP_ACT_ALLOW          1
+#define XNAP_ACT_DENY           2
+#define XNAP_ACT_REDIRECT       3
+
+ngx_uint_t ngx_xnap_verdict_field(ngx_log_t *log, ngx_str_t *name,
+            ngx_xnap_val_t *v);
+ngx_uint_t ngx_xnap_action(ngx_str_t *a);
+ngx_str_t *ngx_xnap_action_name(ngx_uint_t act);
+
 size_t     ngx_xnap_varint_len(uint64_t v);
 
 /* ---------- structures ---------- */

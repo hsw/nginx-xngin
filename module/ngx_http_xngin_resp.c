@@ -4450,30 +4450,6 @@ ngx_http_xngin_resp_fail(ngx_http_xngin_ctx_t *rctx, const char *err)
 }
 
 
-/* a response verdict's action, classified once for the void check and
-   the dispatch */
-#define NGX_HTTP_XNGIN_RV_OTHER     0
-#define NGX_HTTP_XNGIN_RV_DENY      1
-#define NGX_HTTP_XNGIN_RV_REDIRECT  2
-#define NGX_HTTP_XNGIN_RV_ALLOW     3
-
-
-static ngx_uint_t
-ngx_http_xngin_resp_action_kind(ngx_str_t *a)
-{
-    if (a->len == 4 && ngx_memcmp(a->data, "deny", 4) == 0) {
-        return NGX_HTTP_XNGIN_RV_DENY;
-    }
-    if (a->len == 8 && ngx_memcmp(a->data, "redirect", 8) == 0) {
-        return NGX_HTTP_XNGIN_RV_REDIRECT;
-    }
-    if (a->len == 5 && ngx_memcmp(a->data, "allow", 5) == 0) {
-        return NGX_HTTP_XNGIN_RV_ALLOW;
-    }
-    return NGX_HTTP_XNGIN_RV_OTHER;
-}
-
-
 /* verdict on an http-response stream */
 ngx_int_t
 ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
@@ -4485,8 +4461,8 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
     ngx_xnap_rbuf_t         rb;
     ngx_str_t               name;
     ngx_xnap_val_t          v;
-    ngx_str_t               action = ngx_null_string;
-    ngx_uint_t              kind = NGX_HTTP_XNGIN_RV_OTHER;
+    ngx_str_t               action = ngx_null_string;  /* for the log */
+    ngx_uint_t              kind = XNAP_ACT_NONE;
     ngx_int_t               status = 0;
     ngx_str_t               body = ngx_null_string;
     ngx_str_t               ctype = ngx_null_string;
@@ -4578,94 +4554,75 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
 
     while ((rc = ngx_xnap_rbuf_kv(&rb, &name, &v)) == NGX_OK) {
 
-        if (ngx_xnap_kv_reserved(r->connection->log, &name, &v)) {
-            continue;
-        }
+        /* the field table skips an entry of another type than its
+           field's: an earlier entry of the same name stands.  An IPV4
+           "deny", a STRLIST's item count or a UINT status (v.i 0) must
+           not decide the response (wrong-typed action: rejected as a
+           missing one) */
+        switch (ngx_xnap_verdict_field(r->connection->log, &name, &v)) {
 
-        /* an entry of another type than its field's is skipped, like a
-           STR hdr-set: it neither sets nor clears the field, so an
-           earlier entry of the same name stands.  An IPV4 "deny", a
-           STRLIST's item count or a UINT status (v.i 0) must not decide
-           the response (wrong-typed action: rejected as a missing
-           one) */
-        if (name.len == 6 && ngx_memcmp(name.data, "action", 6) == 0
-            && XNAP_VT_STRING(v.type))
-        {
-            kind = ngx_http_xngin_resp_action_kind(&v.s);
-            if (ngx_http_xngin_pool_copy(r->pool, &action,
-                                         v.s.data, v.s.len) != NGX_OK)
-            {
-                nomem = 1;
-            }
-        }
-        else if (name.len == 6 && ngx_memcmp(name.data, "status", 6) == 0
-                 && XNAP_VT_INT(v.type))
-        {
+        case XNAP_VF_ACTION:
+            /* the last one decides; any other value than the three
+               known ones is rejected below */
+            action = v.s;
+            kind = ngx_xnap_action(&v.s);
+            break;
+
+        case XNAP_VF_STATUS:
             status = (ngx_int_t) v.i;
-        }
-        else if (name.len == 4 && ngx_memcmp(name.data, "body", 4) == 0
-                 && XNAP_VT_STRING(v.type))
-        {
+            break;
+
+        case XNAP_VF_BODY:
             /* a deny whose page (or its content-type) is lost still
                denies, with the status page */
             (void) ngx_http_xngin_pool_copy(r->pool, &body,
                                             v.s.data, v.s.len);
-        }
-        else if (name.len == 12
-                 && ngx_memcmp(name.data, "content-type", 12) == 0
-                 && XNAP_VT_STRING(v.type))
-        {
+            break;
+
+        case XNAP_VF_CONTENT_TYPE:
             (void) ngx_http_xngin_pool_copy(r->pool, &ctype,
                                             v.s.data, v.s.len);
-        }
-        else if (name.len == 11
-                 && ngx_memcmp(name.data, "res-hdr-set", 11) == 0
-                 && v.type == XNAP_VT_KVL)
-        {
+            break;
+
+        case XNAP_VF_RES_HDR_SET:
             ngx_http_xngin_parse_res_hdr_set(r, rctx, v.sub, v.sub_len);
-        }
-        else if (name.len == 13
-                 && ngx_memcmp(name.data, "res-hdr-unset", 13) == 0
-                 && v.type == XNAP_VT_STRLIST)
-        {
+            break;
+
+        case XNAP_VF_RES_HDR_UNSET:
             ngx_http_xngin_parse_res_hdr_unset(r, rctx, v.sub, v.sub_len,
                                                v.u);
-        }
-        else if (name.len == 8
-                 && ngx_memcmp(name.data, "res-body", 8) == 0
-                 && XNAP_VT_STRING(v.type))
-        {
+            break;
+
+        case XNAP_VF_RES_BODY:
             has_res_body = 1;
             if (ngx_http_xngin_pool_copy(r->pool, &res_body,
                                          v.s.data, v.s.len) != NGX_OK)
             {
                 nomem = 1;
             }
-        }
-        else if (name.len == 4 && ngx_memcmp(name.data, "vars", 4) == 0
-                 && v.type == XNAP_VT_KVL)
-        {
+            break;
+
+        case XNAP_VF_VARS:
             /* response vars land on the parent ctx → $xngin_<name> */
             ngx_http_xngin_parse_vars(r, ctx, v.sub, v.sub_len);
-        }
-        else if (name.len == 8
-                 && ngx_memcmp(name.data, "location", 8) == 0
-                 && XNAP_VT_STRING(v.type)
-                 && ngx_http_xngin_hdr_sane(NULL, &v.s) == NGX_OK)
-        {
+            break;
+
+        case XNAP_VF_LOCATION:
             /* becomes the Location header: a value with CR/LF/NUL is
                skipped like a wrong-typed one, as on the request
                stream (no location: the redirect is rejected) */
+            if (ngx_http_xngin_hdr_sane(NULL, &v.s) != NGX_OK) {
+                break;
+            }
             has_location = (v.s.len != 0);
             if (ngx_http_xngin_pool_copy(r->pool, &location,
                                          v.s.data, v.s.len) != NGX_OK)
             {
                 nomem = 1;
             }
-        }
-        else if (name.len == 6 && ngx_memcmp(name.data, "reason", 6) == 0
-                 && XNAP_VT_STRING(v.type))
-        {
+            break;
+
+        case XNAP_VF_REASON:
             /* surfaces as $xngin_reason: same CR/LF/NUL check as vars */
             if (ngx_http_xngin_hdr_sane(NULL, &v.s) == NGX_OK
                 && ngx_http_xngin_pool_copy(r->pool, &reason,
@@ -4673,20 +4630,22 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
             {
                 ctx->reason = reason;
             }
-        }
-        else if (name.len == 5 && ngx_memcmp(name.data, "score", 5) == 0
-                 && XNAP_VT_INT(v.type))
-        {
+            break;
+
+        case XNAP_VF_SCORE:
             ctx->score = v.i;
-        }
-        else if (name.len == 11
-                 && ngx_memcmp(name.data, "body-stream", 11) == 0
-                 && (v.type == XNAP_VT_TRUE || v.type == XNAP_VT_FALSE
-                     || XNAP_VT_UINT(v.type)))
-        {
+            break;
+
+        case XNAP_VF_BODY_STREAM:
             /* TRUE or a nonzero UINT opts in, FALSE or 0 opts out */
             bstream = (v.type == XNAP_VT_TRUE
-                       || (XNAP_VT_UINT(v.type) && v.u != 0));
+                       || (v.type != XNAP_VT_FALSE && v.u != 0));
+            break;
+
+        default:
+            /* request-only fields (hdr-set, req-body, cache-ttl, ...),
+               skipped and unknown entries */
+            break;
         }
     }
 
@@ -4695,9 +4654,9 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
        one (unknown action, redirect without location) does not void
        it: the fail policy answers it as if no body decision had come
        (its res-hdr ops still apply, as before) */
-    voids = kind == NGX_HTTP_XNGIN_RV_DENY
-            || (kind == NGX_HTTP_XNGIN_RV_REDIRECT && has_location)
-            || (kind == NGX_HTTP_XNGIN_RV_ALLOW
+    voids = kind == XNAP_ACT_DENY
+            || (kind == XNAP_ACT_REDIRECT && has_location)
+            || (kind == XNAP_ACT_ALLOW
                 && (has_res_body || bstream));
 
     if (nomem) {
@@ -4717,7 +4676,7 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
     /* the response outcome IS the request's xngin action — a resp deny
        must log act=deny, not the request verdict's allow.  A late async
        request verdict leaves these log fields alone from now on */
-    ctx->action = action;
+    ctx->action = *ngx_xnap_action_name(kind);
     ctx->resp_logged = 1;
 
     /* a module-generated body (deny, res-body, streamed replacement)
@@ -4737,7 +4696,7 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
        on conflict — it was the request-time decision) */
     ngx_http_xngin_res_hdr_apply(r, rctx);
 
-    if (kind == NGX_HTTP_XNGIN_RV_DENY) {
+    if (kind == XNAP_ACT_DENY) {
         r->headers_out.status = (status >= 400 && status < 600)
                                 ? status : NGX_HTTP_FORBIDDEN;
         r->headers_out.status_line.len = 0;   /* regenerate status line */
@@ -4784,7 +4743,7 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
         return NGX_OK;
     }
 
-    if (kind == NGX_HTTP_XNGIN_RV_REDIRECT && has_location) {
+    if (kind == XNAP_ACT_REDIRECT && has_location) {
         ngx_table_elt_t  *loch;
 
         /* same terminal answer as the request-side redirect: 3xx +
@@ -4831,7 +4790,7 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
         return NGX_OK;
     }
 
-    if (kind != NGX_HTTP_XNGIN_RV_ALLOW) {
+    if (kind != XNAP_ACT_ALLOW) {
         ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
                       "xngin: malformed resp verdict action \"%V\"", &action);
         ngx_http_xngin_resp_fail_finish(rctx, "proto");

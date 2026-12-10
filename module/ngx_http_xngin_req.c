@@ -3478,10 +3478,11 @@ ngx_http_xngin_chain_next(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
 /* the log fields of an async step's verdict: $xngin_action,
    $xngin_reason, $xngin_score and the vars.  The values reach
    add_header, proxy_set_header and map as well as the log, so they get
-   the type and value checks of the fields that become headers: action
-   only as a STR naming a known action, reason free of CR/LF/NUL, score
-   as an INT, vars as a KVL (parse_vars checks each value).  A field
-   that fails its check is ignored.
+   the type and value checks of the fields that become headers: the
+   field table's types (ngx_xnap_verdict_field), an action only when it
+   names a known one (the engine's copy of the name, never the agent's
+   bytes), a reason free of CR/LF/NUL, vars checked value by value
+   (parse_vars).  A field that fails its check is ignored.
 
    A response verdict that has already landed (xngin_response on)
    decided what the client got, and its action, reason and score stay:
@@ -3494,52 +3495,49 @@ ngx_http_xngin_verdict_log(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
     ngx_xnap_rbuf_t  rb;
     ngx_str_t        name;
     ngx_xnap_val_t   v;
-    ngx_uint_t       fields;
+    ngx_uint_t       fields, act;
 
     rb.pos = payload;
     rb.end = payload + len;
     rb.err = 0;
 
     fields = !ctx->resp_logged;
+    act = XNAP_ACT_NONE;
 
     while (ngx_xnap_rbuf_kv(&rb, &name, &v) == NGX_OK) {
 
-        if (ngx_xnap_kv_reserved(r->connection->log, &name, &v)) {
-            continue;
-        }
+        switch (ngx_xnap_verdict_field(r->connection->log, &name, &v)) {
 
-        if (name.len == 6 && ngx_memcmp(name.data, "action", 6) == 0) {
-            if (fields && v.type == XNAP_VT_STR
-                && ((v.s.len == 5 && ngx_memcmp(v.s.data, "allow", 5) == 0)
-                    || (v.s.len == 4
-                        && ngx_memcmp(v.s.data, "deny", 4) == 0)
-                    || (v.s.len == 8
-                        && ngx_memcmp(v.s.data, "redirect", 8) == 0)))
-            {
-                (void) ngx_http_xngin_pool_copy(r->pool, &ctx->action,
-                                                v.s.data, v.s.len);
-            }
-        }
-        else if (name.len == 6 && ngx_memcmp(name.data, "reason", 6) == 0) {
-            if (fields && v.type == XNAP_VT_STR
-                && ngx_http_xngin_hdr_sane(NULL, &v.s) == NGX_OK)
-            {
+        case XNAP_VF_ACTION:
+            /* the last one decides, as on the blocking paths */
+            act = ngx_xnap_action(&v.s);
+            break;
+
+        case XNAP_VF_REASON:
+            if (fields && ngx_http_xngin_hdr_sane(NULL, &v.s) == NGX_OK) {
                 (void) ngx_http_xngin_pool_copy(r->pool, &ctx->reason,
                                                 v.s.data, v.s.len);
             }
-        }
-        else if (name.len == 5 && ngx_memcmp(name.data, "score", 5) == 0) {
-            if (fields
-                && (v.type == XNAP_VT_INT32 || v.type == XNAP_VT_INT64))
-            {
+            break;
+
+        case XNAP_VF_SCORE:
+            if (fields) {
                 ctx->score = v.i;
             }
+            break;
+
+        case XNAP_VF_VARS:
+            ngx_http_xngin_parse_vars(r, ctx, v.sub, v.sub_len);
+            break;
+
+        default:
+            /* the rest is not logged: the request already went on */
+            break;
         }
-        else if (name.len == 4 && ngx_memcmp(name.data, "vars", 4) == 0) {
-            if (v.type == XNAP_VT_KVL) {
-                ngx_http_xngin_parse_vars(r, ctx, v.sub, v.sub_len);
-            }
-        }
+    }
+
+    if (fields && act != XNAP_ACT_NONE) {
+        ctx->action = *ngx_xnap_action_name(act);
     }
 }
 
@@ -3560,7 +3558,8 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
     ngx_xnap_rbuf_t            rb;
     ngx_str_t                  name;
     ngx_xnap_val_t             v;
-    ngx_str_t                  action = ngx_null_string;
+    ngx_str_t                  action = ngx_null_string;  /* for the log */
+    ngx_uint_t                 act = XNAP_ACT_NONE;
     ngx_int_t                  status = 0;
     ngx_str_t                  location = ngx_null_string;
     uint64_t                   cache_ttl = 0;
@@ -3669,72 +3668,56 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
 
     while ((rc = ngx_xnap_rbuf_kv(&rb, &name, &v)) == NGX_OK) {
 
-        if (ngx_xnap_kv_reserved(r->connection->log, &name, &v)) {
-            continue;
-        }
-
-        /* an entry of another type than its field's is skipped, as on
-           the response stream: it neither sets nor clears the field,
-           so an earlier entry of the same name stands.  An IPV4
+        /* the field table skips an entry of another type than its
+           field's: an earlier entry of the same name stands.  An IPV4
            "deny", a KVL's entries as a req-body, a UINT req-body (an
            empty body upstream) or a STRLIST's item count as a TTL or a
-           body-stream opt-in must not decide the request (wrong-typed
-           action: a missing one, deny 500) */
-        if (name.len == 6 && ngx_memcmp(name.data, "action", 6) == 0
-            && XNAP_VT_STRING(v.type))
-        {
-            (void) ngx_http_xngin_pool_copy(r->pool, &action,
-                                            v.s.data, v.s.len);
-        }
-        else if (name.len == 6 && ngx_memcmp(name.data, "status", 6) == 0
-                 && XNAP_VT_INT(v.type))
-        {
+           body-stream opt-in must not decide the request */
+        switch (ngx_xnap_verdict_field(r->connection->log, &name, &v)) {
+
+        case XNAP_VF_ACTION:
+            /* the last one decides; any other value than the three
+               known ones is an unknown action (deny 500 below) */
+            action = v.s;
+            act = ngx_xnap_action(&v.s);
+            break;
+
+        case XNAP_VF_STATUS:
             status = (ngx_int_t) v.i;
-        }
-        else if (name.len == 4 && ngx_memcmp(name.data, "body", 4) == 0
-                 && XNAP_VT_STRING(v.type))
-        {
+            break;
+
+        case XNAP_VF_BODY:
             (void) ngx_http_xngin_pool_copy(r->pool, &ctx->deny_body,
                                             v.s.data, v.s.len);
-        }
-        else if (name.len == 12
-                 && ngx_memcmp(name.data, "content-type", 12) == 0
-                 && XNAP_VT_STRING(v.type))
-        {
+            break;
+
+        case XNAP_VF_CONTENT_TYPE:
             if (ngx_http_xngin_hdr_sane(NULL, &v.s) == NGX_OK) {
                 (void) ngx_http_xngin_pool_copy(r->pool, &ctx->deny_ctype,
                                                 v.s.data, v.s.len);
             }
-        }
-        else if (name.len == 8
-                 && ngx_memcmp(name.data, "location", 8) == 0
-                 && XNAP_VT_STRING(v.type))
-        {
+            break;
+
+        case XNAP_VF_LOCATION:
             if (ngx_http_xngin_hdr_sane(NULL, &v.s) == NGX_OK
                 && ngx_http_xngin_pool_copy(r->pool, &location,
                                             v.s.data, v.s.len) == NGX_OK)
             {
                 mutable = 1;
             }
-        }
-        else if (name.len == 7
-                 && ngx_memcmp(name.data, "hdr-set", 7) == 0
-                 && v.type == XNAP_VT_KVL)
-        {
+            break;
+
+        case XNAP_VF_HDR_SET:
             ngx_http_xngin_parse_hdr_set(r, v.sub, v.sub_len);
             mutable = 1;
-        }
-        else if (name.len == 9
-                 && ngx_memcmp(name.data, "hdr-unset", 9) == 0
-                 && v.type == XNAP_VT_STRLIST)
-        {
+            break;
+
+        case XNAP_VF_HDR_UNSET:
             ngx_http_xngin_parse_hdr_unset(r, v.sub, v.sub_len, v.u);
             mutable = 1;
-        }
-        else if (name.len == 8
-                 && ngx_memcmp(name.data, "req-body", 8) == 0
-                 && XNAP_VT_STRING(v.type))
-        {
+            break;
+
+        case XNAP_VF_REQ_BODY:
             if (ngx_http_xngin_pool_copy(r->pool, &ctx->req_body,
                                          v.s.data, v.s.len) == NGX_OK)
             {
@@ -3742,75 +3725,64 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
                 req_body = 1;
                 mutable = 1;
             }
-        }
-        else if (name.len == 11
-                 && ngx_memcmp(name.data, "res-hdr-set", 11) == 0
-                 && v.type == XNAP_VT_KVL)
-        {
+            break;
+
+        case XNAP_VF_RES_HDR_SET:
             ngx_http_xngin_parse_res_hdr_set(r, ctx, v.sub, v.sub_len);
-        }
-        else if (name.len == 13
-                 && ngx_memcmp(name.data, "res-hdr-unset", 13) == 0
-                 && v.type == XNAP_VT_STRLIST)
-        {
+            break;
+
+        case XNAP_VF_RES_HDR_UNSET:
             ngx_http_xngin_parse_res_hdr_unset(r, ctx, v.sub, v.sub_len, v.u);
-        }
-        else if (name.len == 8
-                 && ngx_memcmp(name.data, "res-body", 8) == 0
-                 && XNAP_VT_STRING(v.type))
-        {
+            break;
+
+        case XNAP_VF_RES_BODY:
             if (ngx_http_xngin_pool_copy(r->pool, &ctx->res_body,
                                          v.s.data, v.s.len) == NGX_OK)
             {
                 ctx->res_body_set = 1;
                 mutable = 1;
             }
-        }
-        else if (name.len == 4 && ngx_memcmp(name.data, "vars", 4) == 0
-                 && v.type == XNAP_VT_KVL)
-        {
+            break;
+
+        case XNAP_VF_VARS:
             ngx_http_xngin_parse_vars(r, ctx, v.sub, v.sub_len);
             mutable = 1;   /* vars would be lost on a cache hit */
-        }
-        else if (name.len == 9
-                 && ngx_memcmp(name.data, "cache-ttl", 9) == 0
-                 && XNAP_VT_UINT(v.type))
-        {
+            break;
+
+        case XNAP_VF_CACHE_TTL:
             /* past 32 bits: the longest TTL, not a wrapped one */
             cache_ttl = ngx_min(v.u, NGX_MAX_UINT32_VALUE);
-        }
-        else if (name.len == 9
-                 && ngx_memcmp(name.data, "cache-key", 9) == 0)
-        {
-            /* accepted for forward-compat; engine key is authoritative */
-        }
-        else if (name.len == 6 && ngx_memcmp(name.data, "reason", 6) == 0
-                 && XNAP_VT_STRING(v.type))
-        {
+            break;
+
+        case XNAP_VF_REASON:
             /* surfaces as $xngin_reason (and is replayed from the
                verdict cache): same CR/LF/NUL check as vars */
             if (ngx_http_xngin_hdr_sane(NULL, &v.s) == NGX_OK) {
                 (void) ngx_http_xngin_pool_copy(r->pool, &ctx->reason,
                                                 v.s.data, v.s.len);
             }
-        }
-        else if (name.len == 5 && ngx_memcmp(name.data, "score", 5) == 0
-                 && XNAP_VT_INT(v.type))
-        {
+            break;
+
+        case XNAP_VF_SCORE:
             ctx->score = v.i;
-        }
-        else if (name.len == 11
-                 && ngx_memcmp(name.data, "body-stream", 11) == 0
-                 && (v.type == XNAP_VT_TRUE || v.type == XNAP_VT_FALSE
-                     || XNAP_VT_UINT(v.type)))
-        {
+            break;
+
+        case XNAP_VF_BODY_STREAM:
             /* TRUE or a nonzero UINT opts in, FALSE or 0 opts out */
             bstream = (v.type == XNAP_VT_TRUE
-                       || (XNAP_VT_UINT(v.type) && v.u != 0));
+                       || (v.type != XNAP_VT_FALSE && v.u != 0));
+            break;
+
+        default:
+            /* cache-key: accepted for forward-compat, the engine key is
+               authoritative; skipped and unknown entries */
+            break;
         }
     }
 
-    ctx->action = action;
+    /* $xngin_action: the engine's name of a known action, never the
+       agent's bytes (empty for an unknown one) */
+    ctx->action = *ngx_xnap_action_name(act);
 
     /* res-hdr ops / res-body must survive an internal redirect: the
        hop zeroes r->ctx but a later ctx still owes the client these
@@ -3838,7 +3810,7 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
     }
 
     /* apply */
-    if (action.len == 5 && ngx_memcmp(action.data, "allow", 5) == 0) {
+    if (act == XNAP_ACT_ALLOW) {
         if (bstream) {
             /*
              * streamed request-body replacement: keep the stream
@@ -3888,7 +3860,7 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
         return NGX_OK;
     }
 
-    if (action.len == 4 && ngx_memcmp(action.data, "deny", 4) == 0) {
+    if (act == XNAP_ACT_DENY) {
         ctx->deny_status = (status >= 400 && status < 600)
                            ? status : NGX_HTTP_FORBIDDEN;
 
@@ -3909,9 +3881,7 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
         return NGX_OK;
     }
 
-    if (action.len == 8 && ngx_memcmp(action.data, "redirect", 8) == 0
-        && location.len)
-    {
+    if (act == XNAP_ACT_REDIRECT && location.len) {
         ngx_table_elt_t  *loch;
 
         loch = ngx_list_push(&r->headers_out.headers);
