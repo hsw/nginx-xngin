@@ -931,6 +931,12 @@ ngx_http_xngin_agent_conf(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
         a->group = g;
         a->url_text = value[1];
 
+        /* two independent 32-bit hashes: agents of a group draw apart
+           unless their urls collide in both */
+        a->hash_seed = (uint64_t) ngx_crc32_long(value[1].data,
+                                                 value[1].len) << 32
+                       | ngx_murmur_hash2(value[1].data, value[1].len);
+
         /* pre-scan: "resolve" tolerates names that don't resolve at
            config load (k8s Service etc.) */
         for (i = 2; i < cf->args->nelts; i++) {

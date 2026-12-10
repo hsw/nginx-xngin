@@ -2739,6 +2739,62 @@ ngx_http_xngin_conn_lighter(ngx_http_xngin_conn_t *c,
 }
 
 
+/* murmur3's 64-bit finalizer: every input bit flips each output bit
+   with probability about 1/2 */
+static ngx_inline uint64_t
+ngx_http_xngin_mix64(uint64_t k)
+{
+    k ^= k >> 33;
+    k *= 0xff51afd7ed558ccdULL;
+    k ^= k >> 33;
+    k *= 0xc4ceb9fe1a85ec53ULL;
+    k ^= k >> 33;
+
+    return k;
+}
+
+
+/* -log2(h / 2^64) in fixed point with 24 fraction bits: 1 (2^-24) for
+   h near 2^64 up to 64 << 24 for h == 1, 65 << 24 for h == 0.  The
+   fraction comes from repeated squaring of the 32-bit mantissa, so the
+   result is monotonic in h with an error under 2^-23 */
+static uint64_t
+ngx_http_xngin_neglog2(uint64_t h)
+{
+    uint64_t    x, frac;
+    ngx_uint_t  e, i;
+
+    if (h == 0) {
+        return (uint64_t) 65 << 24;
+    }
+
+    /* h = x * 2^(e - 63) with the top bit of x set */
+    e = 63;
+
+    for (i = 32; i; i >>= 1) {
+        if ((h >> (64 - i)) == 0) {
+            h <<= i;
+            e -= i;
+        }
+    }
+
+    x = h >> 32;                /* the mantissa in [1, 2), 31 fraction bits */
+    frac = 0;
+
+    for (i = 0; i < 24; i++) {
+        x = (x * x) >> 31;
+        frac <<= 1;
+
+        if (x >= ((uint64_t) 1 << 32)) {
+            x >>= 1;
+            frac |= 1;
+        }
+    }
+
+    return ((uint64_t) (64 - e) << 24) - frac;
+}
+
+
 /* two tiers: primary servers first, "backup" servers only when no
    primary conn can serve */
 static ngx_http_xngin_conn_t *
@@ -2749,15 +2805,25 @@ ngx_http_xngin_pick_tier(ngx_http_xngin_group_t *g, uint32_t caps,
     ngx_http_xngin_agent_t *a = g->agents.elts;
     ngx_http_xngin_agent_t *ba = NULL;
     ngx_http_xngin_conn_t  *c, *best = NULL;
-    uint64_t                score, best_score = 0;
+    uint64_t                kh, h, bh, l, bl;
 
     if (key) {
         /*
-         * Rendezvous-style pick: score each agent that can serve right
-         * now from (key, agent-url, weight) and take the argmax.  Only
-         * the losing agent's keys remap when it drops out; keepalive
-         * conns of one agent collapse to a single bucket.
+         * Weighted rendezvous (highest random weight) hashing: each
+         * agent that can serve right now draws h, uniform over 64 bits,
+         * from (key, agent url), and the agent with the least
+         * -ln(h / 2^64) / weight wins.  Each agent wins a key with the
+         * probability weight / (sum of the weights); only the keys of
+         * an agent that drops out remap, and they spread over the rest
+         * in the same proportion.  Agents of equal weight compare h
+         * alone, which orders them the same way, so the logarithm is
+         * only taken between agents of different weights.  keepalive
+         * conns of one agent share its keys.
          */
+        kh = ngx_crc32_long(key->data, key->len);
+        bh = 0;
+        bl = 0;
+
         for (i = 0; i < g->agents.nelts; i++) {
             if (!!a[i].backup != backup) {
                 continue;
@@ -2772,16 +2838,42 @@ ngx_http_xngin_pick_tier(ngx_http_xngin_group_t *g, uint32_t caps,
                 continue;
             }
 
-            score = ngx_crc32_long(key->data, key->len)
-                    * 0x9e3779b97f4a7c15ULL
-                    ^ ngx_crc32_long(a[i].url_text.data,
-                                     a[i].url_text.len);
-            score *= a[i].weight;
+            h = ngx_http_xngin_mix64(kh ^ a[i].hash_seed);
 
-            if (ba == NULL || score > best_score) {
+            if (ba == NULL) {
                 ba = &a[i];
-                best_score = score;
+                bh = h;
+                bl = 0;
+                continue;
             }
+
+            if (a[i].weight == ba->weight) {
+                /* -ln(h) falls as h grows: compare h (ties: earlier) */
+                if (h <= bh) {
+                    continue;
+                }
+
+                l = 0;
+
+            } else {
+                /* l / w < bl / bw, cross-multiplied: l < 2^31 and
+                   w <= 256, so neither product overflows */
+                l = ngx_http_xngin_neglog2(h);
+
+                if (bl == 0) {
+                    bl = ngx_http_xngin_neglog2(bh);
+                }
+
+                if (l * ba->weight > bl * a[i].weight
+                    || (l * ba->weight == bl * a[i].weight && h <= bh))
+                {
+                    continue;
+                }
+            }
+
+            ba = &a[i];
+            bh = h;
+            bl = l;
         }
 
         if (ba == NULL) {

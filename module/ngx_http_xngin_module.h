@@ -495,6 +495,7 @@ typedef struct {
 
 struct ngx_http_xngin_agent_s {
     ngx_str_t                url_text;
+    uint64_t                 hash_seed;  /* balance hash: from url_text */
     ngx_addr_t               addr;
     ngx_uint_t               weight;
     ngx_uint_t               max_streams;
