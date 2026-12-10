@@ -281,7 +281,8 @@ HOPS = {
 HOP_CASES = list(HOPS)
 # a denied SSI include or post_action leaves the main response's
 # status alone
-HOP_STATUS_ON = {"ssi": 200, "post_action": 200}
+# a denied mirror subrequest leaves the main response alone
+HOP_STATUS_ON = {"ssi": 200, "post_action": 200, "mirror": 200}
 
 
 def _hop_blocks(hop, x, tmp_path, raw_backend):
@@ -329,8 +330,7 @@ def test_hop_into_off_location_skipped(stack, raw_backend, tmp_path, hop):
     _control(s)
 
 
-# mirror is left out: a denied background subrequest is a separate case
-@pytest.mark.parametrize("hop", [h for h in HOP_CASES if h != "mirror"])
+@pytest.mark.parametrize("hop", HOP_CASES)
 def test_hop_into_on_location_inspected(stack, raw_backend, tmp_path, hop):
     """the same hops into an `on` location send exactly one NOTIFY each
     and the agent's deny applies"""
