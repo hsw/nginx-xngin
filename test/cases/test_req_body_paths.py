@@ -268,8 +268,11 @@ def test_chain_step_after_failed_req_replacement_applies(stack):
     """step 1 answers body-stream and never streams the replacement:
     xngin_timeout fails the step, fail open moves the chain on.  Step
     2's verdict is a verdict of its own stream, not a second VERDICT
-    during step 1's replacement: its hdr-set applies"""
-    step1 = {"default": {"action": "allow", "body_stream": True},
+    during step 1's replacement: its hdr-set applies.  The req-body
+    step 1's verdict carried was to be replaced by the stream: step 2's
+    allow does not apply it either"""
+    step1 = {"default": {"action": "allow", "body_stream": True,
+                         "req_body": "STEP1-BODY"},
              "rules": []}
     step2 = {"default": {"action": "allow", "hdr_set": {"x-step2": "1"}},
              "rules": []}

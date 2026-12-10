@@ -734,9 +734,10 @@ engine connect → ENGINE_HELLO → AGENT_HELLO → READY
   `xngin_fail` policy, a second VERDICT before `LAST` included (a
   protocol error, `$xngin_error` `proto`, never applied as a verdict):
   `close` answers `503`, `open` sends the request upstream with its
-  original body and with the headers and vars the `body-stream`
-  verdict set (a `req-body` it carried is dropped: the streamed body
-  replaces it), or moves a chain on to its next step. When the
+  original body and with the rest of the `body-stream` verdict
+  (`hdr-set`/`hdr-unset`, `vars`, the `res-*` fields) applied; a
+  `req-body` it carried is dropped (the streamed body replaces it). In
+  a chain `open` moves on to the next step instead. When the
   engine drops a stream whose replacement is due (a replacement over
   its cap, `xngin_body_max` on the request stream or
   `xngin_res_body_max` on the response, or a second VERDICT on either
