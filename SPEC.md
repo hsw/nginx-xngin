@@ -717,6 +717,11 @@ engine connect → ENGINE_HELLO → AGENT_HELLO → READY
   do not fit a single frame.
 - `res-hdr-set` / `res-hdr-unset`: applied to the downstream response headers
   before they reach the client (works in both blocking and ASYNC modes).
+  A `res-hdr-set` of `content-length` or `transfer-encoding` is ignored
+  and logged at `warn`, from any verdict and on a cached replay: nginx
+  frames the body it sends, and an agent value would desync the
+  client's connection. `hdr-set` refuses the same names on the request
+  side.
 - `res-body`: the upstream request still runs; the response body is replaced
   with this value as it streams to the client (Content-Length/ETag cleared).
   For agent-driven *inspection* of the real response body, see `http-response`

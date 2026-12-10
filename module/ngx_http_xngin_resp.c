@@ -397,6 +397,26 @@ ngx_http_xngin_res_hdr_unset_one(ngx_http_request_t *r, ngx_str_t *name)
 }
 
 
+/*
+ * Content-Length and Transfer-Encoding frame the body nginx sends, and
+ * nginx sets both for the bytes it actually has.  An agent value says
+ * nothing about those bytes: a length that differs from the body, or
+ * a Transfer-Encoding next to a Content-Length, desyncs the client's
+ * keep-alive connection.  The request side refuses the same names.
+ */
+static ngx_uint_t
+ngx_http_xngin_res_hdr_framing(ngx_str_t *name)
+{
+    return (name->len == sizeof("content-length") - 1
+            && ngx_strncasecmp(name->data, (u_char *) "content-length",
+                               name->len) == 0)
+        || (name->len == sizeof("transfer-encoding") - 1
+            && ngx_strncasecmp(name->data,
+                               (u_char *) "transfer-encoding",
+                               name->len) == 0);
+}
+
+
 static ngx_int_t
 ngx_http_xngin_res_hdr_set_one(ngx_http_request_t *r, ngx_str_t *name,
     ngx_str_t *value)
@@ -414,20 +434,25 @@ ngx_http_xngin_res_hdr_set_one(ngx_http_request_t *r, ngx_str_t *name,
         return NGX_ERROR;
     }
 
+    /* every source ends here: request and response verdicts, held and
+       non-held responses, verdict-cache replays */
+    if (ngx_http_xngin_res_hdr_framing(name)) {
+        ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+                      "xngin: ignoring agent res-hdr-set of framing "
+                      "header %V", name);
+        return NGX_DECLINED;
+    }
+
     /*
-     * Dedicated-slot names: the header filter emits
-     * headers_out.content_type / content_length_n itself — a parallel
-     * headers-list entry duplicates the header on the wire (upstream
-     * keeps them in the slots, so the list walk below can also never
-     * find and replace them).  Suppress any stray list copy and set
-     * only the slot.
+     * Dedicated-slot name: the header filter emits
+     * headers_out.content_type itself — a parallel headers-list entry
+     * duplicates the header on the wire (upstream keeps it in the
+     * slot, so the list walk below can also never find and replace
+     * it).  Suppress any stray list copy and set only the slot.
      */
-    if ((name->len == sizeof("content-type") - 1
-         && ngx_strncasecmp(name->data, (u_char *) "content-type",
-                            name->len) == 0)
-        || (name->len == sizeof("content-length") - 1
-            && ngx_strncasecmp(name->data, (u_char *) "content-length",
-                               name->len) == 0))
+    if (name->len == sizeof("content-type") - 1
+        && ngx_strncasecmp(name->data, (u_char *) "content-type",
+                           name->len) == 0)
     {
         part = &r->headers_out.headers.part;
         h = part->elts;
@@ -457,18 +482,13 @@ ngx_http_xngin_res_hdr_set_one(ngx_http_request_t *r, ngx_str_t *name,
             return NGX_ERROR;
         }
 
-        if (name->len == sizeof("content-type") - 1) {
-            r->headers_out.content_type = nv;
-            r->headers_out.content_type_len = nv.len;
-            /* stale upstream charset would be appended to the wire form */
-            ngx_str_null(&r->headers_out.charset);
-            r->headers_out.override_charset = NULL;
-            r->headers_out.content_type_lowcase = NULL;
-            r->headers_out.content_type_hash = 0;
-        } else {
-            off_t n = ngx_atoof(nv.data, nv.len);
-            r->headers_out.content_length_n = (n == NGX_ERROR) ? -1 : n;
-        }
+        r->headers_out.content_type = nv;
+        r->headers_out.content_type_len = nv.len;
+        /* stale upstream charset would be appended to the wire form */
+        ngx_str_null(&r->headers_out.charset);
+        r->headers_out.override_charset = NULL;
+        r->headers_out.content_type_lowcase = NULL;
+        r->headers_out.content_type_hash = 0;
 
         return NGX_OK;
     }

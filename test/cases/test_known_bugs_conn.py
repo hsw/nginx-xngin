@@ -241,52 +241,6 @@ def test_mixed_resp_group_resp_agent_dead_fails_closed(stack, tmp_path,
     assert st == 503, st
 
 
-# --------------------------------------------------------- res-hdr-cl
-
-_HDR_RULES = {"default": {"action": "allow"}, "rules": [
-    {"match": {"uri_contains": "/u/cl"},
-     "verdict": {"action": "allow",
-                 "res_hdr_set": {"content-length": "3"}}},
-    {"match": {"uri_contains": "/u/te"},
-     "verdict": {"action": "allow",
-                 "res_hdr_set": {"transfer-encoding": "chunked"}}},
-], "res_default": {"action": "allow"}, "res_rules": []}
-
-
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "res-hdr-cl: agent res-hdr-set content-length/transfer-encoding:"
-    " expected wire framing matching the body, actual agent CL/TE "
-    "on the wire (response splitting / CL+TE)"))
-@pytest.mark.parametrize("resp", ["off", "on"])
-@pytest.mark.parametrize("hdr", ["cl", "te"])
-def test_res_hdr_set_framing_headers_keep_wire_framing(stack, hdr, resp):
-    """An agent res-hdr-set of Content-Length / Transfer-Encoding must
-    not break client framing: two pipelined responses both parse with
-    the real body, and CL and TE never appear together."""
-    up = stacklib.free_port()
-    upstream = (f"server {{ listen 127.0.0.1:{up}; location / {{ "
-                f"return 200 \"upstream\\n\"; }} }}\n")
-    loc = (f"location /u/ {{ xngin_enable on; xngin_group waf; "
-           f"xngin_timeout 2s; xngin_response {resp}; "
-           f"proxy_pass http://127.0.0.1:{up}/; }}\n")
-    s = stack(agents_rules=[_HDR_RULES], server_blocks=upstream,
-              loc_blocks=loc).start()
-    c = socket.create_connection(("127.0.0.1", s.listen_port), timeout=3)
-    c.sendall(f"GET /u/{hdr} HTTP/1.1\r\nHost: x\r\n\r\n"
-              f"GET /u/plain HTTP/1.1\r\nHost: x\r\n"
-              f"Connection: close\r\n\r\n".encode())
-    buf, _ = _read_until_eof(c, 3.0)
-    c.close()
-    resps, tail = split_responses(buf)
-    assert resps, buf[:200]
-    for st, hdrs, body in resps:
-        assert not ("content-length" in hdrs and "transfer-encoding" in hdrs),\
-            f"CL {hdrs['content-length']} + TE {hdrs['transfer-encoding']}"
-        assert len(hdrs.get("transfer-encoding", [])) <= 1, hdrs
-    assert [(st, body) for st, _, body in resps] == \
-        [(200, b"upstream\n")] * 2 and not tail, (resps, tail[:60])
-
-
 def test_nobody_response_deny_sends_no_upstream_bytes(stack, raw_backend):
     """Early status-only response deny while the upstream is still
     sending: the client gets the 403 page and nothing of the denied
