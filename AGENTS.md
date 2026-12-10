@@ -31,7 +31,9 @@
   category breaking|added|changed|fixed); `CHANGELOG.md` is assembled
   at release via `changelog.d/assemble.py` and must NOT be edited in
   a PR (CI enforces; fragment edits can never conflict). Revising an
-  existing entry: full new bullet text + `<!-- revises -->` note
+  existing entry: full new bullet text + `<!-- revises -->` note.
+  A name must miss `.gitignore`'s fuzzing globs (`crash-*`, `leak-*`,
+  `timeout-*`, `oom-*`): `leak-watch-x.added.md` is silently ignored
 - `packaging/` — `dist` workflow driver: `build.sh` (in-distro-container
   orchestrator), `smoke.sh` (load + live TLS + negative control),
   `resolve-version.sh` (deb/rpm/apk repo version queries),
