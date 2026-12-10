@@ -30,5 +30,8 @@ libc = "0.2"
 # leak_watch: the longest match of a --re-file line
 regex-syntax = "0.8"
 serde_json = "1"
+# leak_watch --metrics-listen: the text exposition format and the
+# process collector (Linux only; no protobuf)
+prometheus = { version = "0.14", default-features = false, features = ["process"] }
 rcgen = "0.13"
 zentinel-modsec = "0.5"
