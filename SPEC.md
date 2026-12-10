@@ -570,18 +570,21 @@ The response VERDICT uses the same fields as §4.3 with these differences:
 - `action deny`: the held response is discarded; the engine emits
   `status` (default 403) + `body`/`content-type` exactly like a request
   deny. `redirect` behaves likewise. Without a `body`, nginx's error
-  page for `status` (or the location's `error_page` for it) answers and
-  carries none of the upstream's headers, as with
-  `proxy_intercept_errors`; the verdict's own `res-hdr-set` still
-  applies (on nginx's page also that of the request verdict, which
-  does not follow an `error_page` hop).
+  page for `status` (or the location's `error_page` for it) answers.
+  Either answer carries none of the upstream's headers, as with
+  `proxy_intercept_errors`: only the verdict's own `res-hdr-set` and
+  that of the request verdict apply (the latter does not follow an
+  `error_page` hop).
 - `hdr-set`/`hdr-unset`/`req-body`/`cache-ttl` are meaningless here —
   the upstream exchange is over — and are ignored.
 - `reason`/`score` update `$xngin_reason`/`$xngin_score` for the log.
 
 Timeout/error policy follows `xngin_fail`: `open` releases the buffered
 response unmodified, `closed` emits 503 (headers haven't been sent yet,
-so this is still possible — unlike mid-stream failures).
+so this is still possible — unlike mid-stream failures). The 503 carries
+none of the upstream's headers, nor those of a response verdict whose
+answer failed; the request verdict's `res-hdr-set` still applies, except
+for the representation headers the 503 does not have.
 
 #### 4.5.1 Async response tap (`xngin_response async`)
 

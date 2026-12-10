@@ -4410,7 +4410,13 @@ ngx_http_xngin_resp_fail(ngx_http_xngin_ctx_t *rctx, const char *err)
     }
 
     /* headers never reached the wire: same fail-close reply as the
-       request path (503) */
+       request path (503).  nginx's own answer carries none of the
+       upstream's headers, nor those of a verdict whose answer failed;
+       the request verdict's res-hdr ops still apply at release */
+    if (!ctx->resp_sent) {
+        ngx_http_clean_header(r);
+    }
+
     r->headers_out.status = NGX_HTTP_SERVICE_UNAVAILABLE;
     r->headers_out.status_line.len = 0;
     r->headers_out.status_line.data = NULL;
@@ -4623,16 +4629,20 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
     ctx->action = action;
     ctx->resp_logged = 1;
 
-    if (action.len == 4 && ngx_memcmp(action.data, "deny", 4) == 0
-        && body.len == 0)
+    if (!ctx->resp_sent
+        && ((action.len == 4 && ngx_memcmp(action.data, "deny", 4) == 0)
+            || (action.len == 8
+                && ngx_memcmp(action.data, "redirect", 8) == 0
+                && location.len)))
     {
-        /* a status-only deny answers with nginx's error page (or an
-           error_page hop), which describes nothing of the upstream's
-           response: like proxy_intercept_errors it carries none of
-           its headers — internal ones and cookies included, not just
-           the representation the scrub below knows.  Before the
-           res-hdr ops, so the verdict's own still apply; the status
-           is set below */
+        /* a deny (the agent's page, or nginx's error page and any
+           error_page hop for a bare status) or a redirect answers in
+           place of the upstream's response and describes nothing of
+           it: like proxy_intercept_errors it carries none of its
+           headers — internal ones included, not just the
+           representation the scrub below knows.  Before the res-hdr
+           ops, so the verdict's own still apply; the status is set
+           below */
         ngx_http_clean_header(r);
     }
 

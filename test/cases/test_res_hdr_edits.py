@@ -11,8 +11,8 @@ import pytest
 
 import stacklib
 from resp_path_util import (http_resp, raw_backend, raw_exchange,  # noqa: F401
-                            req_notifies, rules, slow_handler,
-                            split_responses, xloc)
+                            repl_agent_cmd, req_notifies, res_notifies,
+                            rules, slow_handler, split_responses, xloc)
 
 
 def _read_until_eof(sock, timeout):
@@ -220,10 +220,9 @@ def _deny_rules(body=None):
 
 @pytest.mark.parametrize("body", [None, "BLOCKED\n"])
 def test_response_deny_verdict_headers(stack, raw_backend, body):
-    """A response deny, with or without a body, carries the res-hdr-set
-    of its own verdict and of the request verdict. Without a body (the
-    status goes to nginx's error page) it carries none of the
-    upstream's headers."""
+    """A response deny, with or without a body (the status goes to
+    nginx's error page), carries none of the upstream's headers, only
+    the res-hdr-set of its own verdict and of the request verdict."""
     be = raw_backend({"/rd": http_resp(200, _UP_HDRS, b'{"secret": 1}\n')})
     s = stack(agents_rules=[_deny_rules(body)],
               loc_blocks=xloc("= /rd", f"proxy_pass http://{be.addr};")
@@ -234,11 +233,10 @@ def test_response_deny_verdict_headers(stack, raw_backend, body):
     h = resps[0][1]
     assert h.get("x-verdict") == ["res"], wire[:400]
     assert h.get("x-req-verdict") == ["req"], wire[:400]
-    for n in ("set-cookie", "etag", "last-modified"):
+    for n in ("x-upstream-secret", "set-cookie", "etag", "last-modified"):
         assert n not in h, wire[:400]
+    assert h.get("server") != ["upstream-server"], wire[:400]
     if body is None:
-        assert "x-upstream-secret" not in h, wire[:400]
-        assert h.get("server") != ["upstream-server"], wire[:400]
         assert h.get("content-type") == ["text/html"], wire[:400]
         assert b"403 Forbidden" in resps[0][2]
     else:
@@ -294,3 +292,90 @@ def test_response_deny_nobody_early_live_upstream(stack, raw_backend):
     h = resps[0][1]
     assert "x-upstream-secret" not in h and "set-cookie" not in h, h
     assert h.get("x-verdict") == ["res"], h
+
+
+def test_response_redirect_drops_upstream_headers(stack, raw_backend):
+    """A response redirect answers with its own 3xx and Location: none
+    of the upstream's headers, only the res-hdr-set of the redirect
+    verdict and of the request verdict"""
+    be = raw_backend({"/rd": http_resp(200, _UP_HDRS, b'{"secret": 1}\n')})
+    r = rules(res_default={"action": "redirect", "status": 302,
+                           "location": "/elsewhere",
+                           "res_hdr_set": {"X-Verdict": "res"}},
+              default={"action": "allow",
+                       "res_hdr_set": {"X-Req-Verdict": "req"}})
+    s = stack(agents_rules=[r],
+              loc_blocks=xloc("= /rd", f"proxy_pass http://{be.addr};")
+              ).start()
+    wire, _, _ = raw_exchange(s.listen_port, _get("/rd"))
+    resps, _ = split_responses(wire)
+    assert resps and resps[0][0] == 302, wire[:300]
+    h = resps[0][1]
+    loc = h.get("location", [])
+    assert len(loc) == 1 and loc[0].endswith("/elsewhere"), wire[:400]
+    assert h.get("x-verdict") == ["res"], wire[:400]
+    assert h.get("x-req-verdict") == ["req"], wire[:400]
+    for n in ("x-upstream-secret", "set-cookie", "etag", "last-modified"):
+        assert n not in h, wire[:400]
+    assert h.get("server") != ["upstream-server"], wire[:400]
+
+
+def _fail_close_loc(be, how):
+    """a held location whose response gets the fail-close 503: the
+    agent never answers (timer), or the declared length is over
+    xngin_res_body_max under xngin_res_oversize fail (header filter)"""
+    loc = xloc("= /rd", f"proxy_pass http://{be.addr};",
+               extra="xngin_fail close;",
+               timeout="300ms" if how == "timeout" else "2s")
+    if how == "oversize":
+        loc = loc.replace("xngin_res_body_max 64k;",
+                          "xngin_res_body_max 4; xngin_res_oversize fail;")
+    return loc
+
+
+@pytest.mark.parametrize("how", ["timeout", "oversize"])
+def test_fail_close_503_drops_upstream_headers(stack, raw_backend, how):
+    """The fail-close 503 is nginx's own answer: none of the upstream's
+    headers, Set-Cookie and internal ones included; the request
+    verdict's res-hdr-set still applies"""
+    be = raw_backend({"/rd": http_resp(200, _UP_HDRS, b'{"secret": 1}\n')})
+    r = rules(res_rules=[{"match": {}, "behavior": {"drop": True},
+                          "verdict": {"action": "allow"}}],
+              default={"action": "allow",
+                       "res_hdr_set": {"X-Req-Verdict": "req"}})
+    s = stack(agents_rules=[r], loc_blocks=_fail_close_loc(be, how)).start()
+    wire, _, _ = raw_exchange(s.listen_port, _get("/rd"))
+    resps, _ = split_responses(wire)
+    assert resps and resps[0][0] == 503, wire[:300]
+    h = resps[0][1]
+    assert resps[0][2] == b"503 Service Unavailable\n", wire[:400]
+    assert h.get("x-req-verdict") == ["req"], wire[:400]
+    for n in ("x-upstream-secret", "set-cookie", "etag", "last-modified"):
+        assert n not in h, wire[:400]
+    assert h.get("server") != ["upstream-server"], wire[:400]
+    # the oversize 503 comes from the header filter, before any
+    # http-response NOTIFY; the timeout one after it
+    res = res_notifies(s.agents[0].fresh_stats())
+    assert (res == 0) == (how == "oversize"), res
+
+
+def test_fail_close_503_after_failed_replacement(stack, raw_backend,
+                                                 tmp_path):
+    """A streamed replacement runs over xngin_res_body_max: the 503 in
+    its place carries neither the upstream's headers nor the
+    replacement verdict's res-hdr-set"""
+    be = raw_backend({"/rp": http_resp(200, _UP_HDRS, b"original\n")})
+    blocks = xloc("/rp", f"proxy_pass http://{be.addr};",
+                  extra="xngin_fail close;").replace(
+        "xngin_res_body_max 64k;", "xngin_res_body_max 64;")
+    agent = repl_agent_cmd(tmp_path, "last", 10, 20,
+                           res_hdr_set={"X-Verdict": "res"})
+    s = stack(agents_rules=[rules()], loc_blocks=blocks,
+              go_agent=agent).start()
+    wire, _, _ = raw_exchange(s.listen_port, _get("/rp"))
+    resps, _ = split_responses(wire)
+    assert resps and resps[0][0] == 503, wire[:300]
+    h = resps[0][1]
+    assert resps[0][2] == b"503 Service Unavailable\n", wire[:400]
+    for n in ("x-upstream-secret", "x-verdict", "set-cookie", "etag"):
+        assert n not in h, wire[:400]
