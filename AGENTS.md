@@ -9,7 +9,14 @@
 - `agents/go/` — xngin-go SDK + `cmd/edge-guard` (ACL + rate-limit agent)
 - `agents/rust/` — xngin-rs SDK + `examples/mini_waf.rs` (regex WAF
   agent) + `examples/crs_waf/` (OWASP CRS agent via zentinel-modsec;
-  per-vhost rulesets selected by `xngin_var waf_profile`)
+  per-vhost rulesets selected by `xngin_var waf_profile`) +
+  `examples/leak_watch/` (phrase/regex search in async response taps,
+  JSONL events; `metrics.rs` = Prometheus collector + blocking
+  `/metrics` server). Tests: `tests/leak_watch_*.rs` (include the
+  example's modules by `#[path]`), `tests/server_stats.rs`
+  (`ServerStats` through a real `Server::listen`), shared fixtures in
+  `tests/common/` (`tls.rs`: throwaway CA + client config;
+  `listen.rs`: `Server::listen` on a temp socket, XNAP handshake)
 - `test/harness/` — Python ref codec (`xnap.py`), scriptable `stub_agent.py`,
   `stacklib.py` test stack, codec unit tests, upstream responders
   `fcgi_backend.py` (FastCGI) and `scgi_backend.py` (SCGI/uwsgi, over
@@ -69,6 +76,15 @@ export XNGIN_NGINX_BIN=/path/to/nginx
 export XNGIN_MODULE_SO=/path/to/objs/ngx_http_xngin_module.so
 python3 -m pytest test/cases -q
 ```
+- Rust formatting: CI runs no `cargo fmt --check`, and much of
+  `agents/rust` is not rustfmt-clean (most of `src/`, mini_waf,
+  crs_waf; list them with `cargo fmt --check | grep '^Diff in'`). Run
+  `rustfmt` only on the files you touch that are clean (it follows
+  `mod`/`#[path]` into other files: check `git status` after), and
+  keep edits to unclean files hand-formatted.
+- `test_leak_watch.py::test_metrics_conns_match_engine` needs a module
+  built from a tree with `xngin_status prometheus`; an older .so fails
+  the config with "invalid number of arguments".
 
 ## Agents
 ```sh
