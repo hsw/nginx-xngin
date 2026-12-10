@@ -170,7 +170,7 @@ fn drive_iter<'a>(
     let mut n = 0;
     for c in pieces {
         n += 1;
-        if s.chunk(c) == Flow::Stop {
+        if matches!(s.chunk(c), Flow::Stop) {
             return (n, true);
         }
     }

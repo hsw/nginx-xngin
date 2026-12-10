@@ -552,3 +552,27 @@ when a verdict ended the tap.
 `xngin_agent_conns{state="ready"}` at 0 means no worker has a ready
 conn to that agent; after a reload it can exceed the steady value while
 old workers drain.
+
+## 13. Deciding on a body before it ends (sink_gate example)
+
+A Rust agent can take the body of a blocking request or a held
+response (`xngin_response on`) through a `BodySink` and answer before
+the body ends. `agents/rust/examples/sink_gate.rs` denies as soon as a
+marker shows up, across BODY frames too; its module docs give the flags
+and what it does with truncated and encoded bodies, and the SDK's
+`sink` module docs the rules.
+
+```sh
+(cd agents/rust && cargo run --release --example sink_gate -- \
+    --listen unix:/run/xngin/waf.sock --deny-marker EVIL --status 403)
+```
+
+```nginx
+location /upload/ {
+    xngin_enable on;
+    xngin_group waf;
+    xngin_body_inspect on;          # stream the request body
+    xngin_response on;              # hold the response, sink it too
+    proxy_pass http://backend;
+}
+```
