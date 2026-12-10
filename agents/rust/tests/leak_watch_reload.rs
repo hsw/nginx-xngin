@@ -470,7 +470,7 @@ fn stop_keeps_a_failed_reload_uncounted() {
 fn a_stop_takes_a_reload_with_its_line() {
     // the worker pauses in `say`: after the reload took effect, before
     // its line is out. A stop that comes then waits on `said` for the
-    // line, so its stats never show a counter without one
+    // line, so the agent never exits with a reload unsaid
     let f = dir("said").join("pm.txt");
     std::fs::write(&f, A).unwrap();
     let (w, _rx, mut r) = loaded(ListKind::Pm, &f, ListOpts::default());
@@ -500,9 +500,9 @@ fn a_stop_takes_a_reload_with_its_line() {
     assert_eq!(counts(&w), (1, 0));
     assert!(matches!(said.try_lock(), Err(TryLockError::WouldBlock)));
     go.send(()).unwrap();
-    // the stop's final stats line: after the reload's line
+    // the stop, before its exit: after the reload's line
     {
-        let _stats = said.lock().unwrap();
+        let _exit = said.lock().unwrap();
         assert!(line.load(SeqCst));
         assert_eq!(counts(&w), (1, 0));
     }
@@ -516,8 +516,8 @@ fn a_stop_takes_a_reload_with_its_line() {
 #[test]
 fn said_is_not_held_through_the_compile() {
     // the read and compile run between the two asks of `stopping`:
-    // `said` is free at the first (a stop's stats line does not wait
-    // for a compile) and held at the second; the old list is freed
+    // `said` is free at the first (a stop does not wait for a
+    // compile) and held at the second; the old list is freed
     // after `said` is released
     let f = dir("said-compile").join("pm.txt");
     std::fs::write(&f, A).unwrap();
