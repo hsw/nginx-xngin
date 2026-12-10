@@ -7,7 +7,13 @@ the module is still resuming it from the agent's event: nothing may
 touch the connection after that finalize (a write event posted there
 ran on freed memory: a worker crash or heap use-after-free). The same
 outcome landing while the main request still runs leaves the
-connection alive."""
+connection alive.
+
+The allow and fail-open legs resume the mirror into its phases: the
+module posts the connection's write event while the mirror still holds
+its reference, before anything finalizes it, and a close that follows
+drops the posted event. Two mirrors resolved in one timer pass put a
+terminal finalize between that post and its run."""
 
 import asyncio
 import os
@@ -36,26 +42,40 @@ SUBLOG = "log_format sublog '$uri $status';"
 MAIN = "location /m/ { mirror /evil/m; proxy_pass http://backend; }\n"
 
 
-def _target(timeout):
+def _target(timeout, fail="close"):
     return ("location /evil/ { xngin_enable on; xngin_group waf; "
-            f"xngin_timeout {timeout}; log_subrequest on; "
-            "access_log logs/sub.log sublog; proxy_pass http://backend; }\n")
+            f"xngin_timeout {timeout}; xngin_fail {fail}; "
+            "log_subrequest on; access_log logs/sub.log sublog; "
+            "proxy_pass http://backend; }\n")
 
 
-def _rules(behavior):
+def _rules(behavior, action="deny"):
+    verdict = {"action": action}
+    if action == "deny":
+        verdict["status"] = 403
     return {"default": {"action": "allow"},
             "rules": [{"match": {"uri_contains": "/evil/"},
-                       "verdict": {"action": "deny", "status": 403},
-                       "behavior": behavior}]}
+                       "verdict": verdict, "behavior": behavior}]}
 
 
-# leg -> (agent behavior, the target's xngin_timeout, mirror status):
-# a deny that comes after the main response, and an agent too slow for
-# the timeout (the fail-close 503 comes from the timer)
+# leg -> (agent verdict, agent behavior, the target's xngin_timeout and
+# xngin_fail, mirror status): a deny or an allow that comes after the
+# main response, and an agent too slow for the timeout (the fail-close
+# 503 or the fail-open pass comes from the timer)
 LEGS = {
-    "deny": ({"delay_ms": 50}, "5s", 403),
-    "fail_close": ({"delay_ms": 500}, "100ms", 503),
+    "deny": ("deny", {"delay_ms": 50}, "5s", "close", 403),
+    "fail_close": ("deny", {"delay_ms": 500}, "100ms", "close", 503),
+    "allow": ("allow", {"delay_ms": 50}, "5s", "close", 200),
+    "fail_open": ("deny", {"delay_ms": 500}, "100ms", "open", 200),
 }
+TERMINAL_LEGS = ["deny", "fail_close"]
+
+
+def _leg(leg):
+    """(agent rules, target location block, mirror status) of *leg*"""
+    action, behavior, timeout, fail, status = LEGS[leg]
+    return _rules(behavior, action), _target(timeout, fail), status
+
 
 SEQ = 20          # fresh conns, one request each
 KEEPALIVE = 10    # requests on one keep-alive conn
@@ -137,9 +157,9 @@ def _assert_alive(s, master, workers):
 
 @pytest.mark.parametrize("leg", list(LEGS))
 def test_mirror_terminal_after_main_done(stack, leg):
-    behavior, timeout, status = LEGS[leg]
-    s = stack(agents_rules=[_rules(behavior)], main_extra=SUBLOG,
-              loc_blocks=MAIN + _target(timeout)).start()
+    rules, target, status = _leg(leg)
+    s = stack(agents_rules=[rules], main_extra=SUBLOG,
+              loc_blocks=MAIN + target).start()
     master = s.master_pid()
     workers = s.worker_pids()
 
@@ -188,28 +208,20 @@ def test_mirror_terminal_after_main_done(stack, leg):
 H2_STREAMS = 20
 
 
-@pytest.mark.parametrize("leg", list(LEGS))
-def test_h2_mirror_terminal_after_main_done(stack, leg):
-    """the same over HTTP/2: the mirror's finalize closes the stream
-    (its fake connection) while the connection lives on"""
-    if not stacklib.HAVE_H2:
-        pytest.skip("nginx built without http_v2")
-    h2c = pytest.importorskip("h2.connection")
-    h2cfg = pytest.importorskip("h2.config")
-    h2e = pytest.importorskip("h2.events")
-    behavior, timeout, status = LEGS[leg]
-    s = stack(agents_rules=[_rules(behavior)], main_extra=SUBLOG,
-              srv_extra="http2 on;",
-              loc_blocks=MAIN + _target(timeout)).start()
-    master = s.master_pid()
-    workers = s.worker_pids()
+def _h2_requests(s, workers, streams, per):
+    """*streams* requests one after another on one HTTP/2 connection,
+    each answered 200 before its mirrors end; after each, wait for its
+    *per* mirror log lines"""
+    import h2.config as h2cfg
+    import h2.connection as h2c
+    import h2.events as h2e
 
     with socket.create_connection(("127.0.0.1", s.listen_port),
                                   timeout=5) as c:
         conn = h2c.H2Connection(config=h2cfg.H2Configuration(
             client_side=True))
         conn.initiate_connection()
-        for n in range(1, H2_STREAMS + 1):
+        for n in range(1, streams + 1):
             sid = conn.get_next_available_stream_id()
             conn.send_headers(sid, [(":method", "GET"), (":path", "/m/x"),
                                     (":scheme", "http"),
@@ -231,8 +243,25 @@ def test_h2_mirror_terminal_after_main_done(stack, leg):
                 if out:
                     c.sendall(out)
             assert st == 200, (n, st)
-            _wait_lines(s, n)
+            _wait_lines(s, n * per)
             assert s.worker_pids() == workers, f"worker died at stream {n}"
+
+
+@pytest.mark.parametrize("leg", list(LEGS))
+def test_h2_mirror_terminal_after_main_done(stack, leg):
+    """the same over HTTP/2: the mirror's finalize closes the stream
+    (its fake connection) while the connection lives on"""
+    if not stacklib.HAVE_H2:
+        pytest.skip("nginx built without http_v2")
+    pytest.importorskip("h2.connection")
+    rules, target, status = _leg(leg)
+    s = stack(agents_rules=[rules], main_extra=SUBLOG,
+              srv_extra="http2 on;",
+              loc_blocks=MAIN + target).start()
+    master = s.master_pid()
+    workers = s.worker_pids()
+
+    _h2_requests(s, workers, H2_STREAMS, 1)
 
     lines = _wait_lines(s, H2_STREAMS)
     assert lines == [f"/evil/m {status}"] * H2_STREAMS, lines[-5:]
@@ -249,14 +278,14 @@ def test_mirror_terminal_while_main_runs(stack, leg):
     mirror's finalize only drops its reference, the connection and the
     main request live on, and what the resume runs afterwards runs on
     a live connection. `Connection: close` and keep-alive conns"""
-    behavior, timeout, status = LEGS[leg]
+    rules, target, status = _leg(leg)
     route = {"body": b"main"}
     be = Backend({"/m/x": route})
     try:
-        s = stack(agents_rules=[_rules(behavior)], main_extra=SUBLOG,
+        s = stack(agents_rules=[rules], main_extra=SUBLOG,
                   loc_blocks=("location /m/ { mirror /evil/m; "
                               f"proxy_pass http://127.0.0.1:{be.port}; }}\n"
-                              + _target(timeout))).start()
+                              + target)).start()
         master = s.master_pid()
         workers = s.worker_pids()
         n = 0
@@ -299,6 +328,67 @@ def test_mirror_terminal_while_main_runs(stack, leg):
         _assert_alive(s, master, workers)
     finally:
         be.close()
+
+
+# two mirrors, both timing out in one timer pass (equal timeouts armed
+# in one event expire in arming order): the fail-open one resumes into
+# its phases and finishes inline (empty_gif), the fail-close one ends
+# terminal. Open first: its resume posts the connection's write event,
+# then the terminal resume runs the posted requests, the open mirror
+# among them, which finishes and, holding the last reference, closes
+# the connection while that write event is still posted
+def _two_targets():
+    common = ("xngin_enable on; xngin_group waf; xngin_timeout 100ms; "
+              "log_subrequest on; access_log logs/sub.log sublog;")
+    return (f"location /evil/open/ {{ {common} xngin_fail open; "
+            "empty_gif; }\n"
+            f"location /evil/close/ {{ {common} "
+            "proxy_pass http://backend; }\n")
+
+
+TWO_ORDERS = {"open_first": ("open", "close"),
+              "close_first": ("close", "open")}
+
+
+@pytest.mark.parametrize("proto", ["h1", "h2"])
+@pytest.mark.parametrize("order", list(TWO_ORDERS))
+def test_two_mirrors_resolved_in_one_pass(stack, order, proto):
+    if proto == "h2":
+        if not stacklib.HAVE_H2:
+            pytest.skip("nginx built without http_v2")
+        pytest.importorskip("h2.connection")
+    first, second = TWO_ORDERS[order]
+    main = ("location /m/ { "
+            f"mirror /evil/{first}/m; mirror /evil/{second}/m; "
+            "proxy_pass http://backend; }\n")
+    s = stack(agents_rules=[_rules({"drop": True})], main_extra=SUBLOG,
+              srv_extra="http2 on;" if proto == "h2" else "",
+              loc_blocks=main + _two_targets()).start()
+    master = s.master_pid()
+    workers = s.worker_pids()
+
+    if proto == "h2":
+        n = H2_STREAMS
+        _h2_requests(s, workers, n, 2)
+    else:
+        n = 0
+        for _ in range(SEQ):
+            n += 1
+            _held_close(s)
+            _wait_lines(s, 2 * n)
+            assert s.worker_pids() == workers, \
+                f"worker died at request {n}"
+        with socket.create_connection(("127.0.0.1", s.listen_port),
+                                      timeout=5) as c:
+            for _ in range(KEEPALIVE):
+                assert _send(c, close=False) == 200
+                n += 1
+                _wait_lines(s, 2 * n)
+
+    lines = _wait_lines(s, 2 * n)
+    assert sorted(lines) == sorted(["/evil/open/m 200",
+                                    "/evil/close/m 503"] * n), lines[-6:]
+    _assert_alive(s, master, workers)
 
 
 H3_STREAMS = 20
@@ -365,7 +455,7 @@ if HAVE_AIOQUIC:
 @pytest.mark.skipif(not stacklib.HAVE_H3,
                     reason="nginx built without http_v3")
 @pytest.mark.skipif(not HAVE_AIOQUIC, reason="aioquic not installed")
-@pytest.mark.parametrize("leg", list(LEGS))
+@pytest.mark.parametrize("leg", TERMINAL_LEGS)
 def test_h3_mirror_terminal_after_main_done(stack, leg):
     """the same over HTTP/3: the mirror's outcome ends the request
     stream (its own connection) while the QUIC connection lives on.
@@ -374,10 +464,10 @@ def test_h3_mirror_terminal_after_main_done(stack, leg):
     takes the client-gone path (the mirror finalized 499, the main
     request terminated, no mirror log line) instead of the terminal
     one; either way nothing may touch the stream after it ends"""
-    behavior, timeout, status = LEGS[leg]
-    s = stack(agents_rules=[_rules(behavior)], main_extra=SUBLOG,
+    rules, target, status = _leg(leg)
+    s = stack(agents_rules=[rules], main_extra=SUBLOG,
               ssl=True, quic=True,
-              loc_blocks=H3_MAIN + _target(timeout)).start()
+              loc_blocks=H3_MAIN + target).start()
     master = s.master_pid()
     workers = s.worker_pids()
 

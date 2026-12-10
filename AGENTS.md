@@ -208,6 +208,12 @@ python3 -m pytest test/cases -q
   `r->background` and use ngx_http_run_posted_requests(c), which stops
   on `c->destroyed` (ngx_http_free_request sets it, h2 too) — as stock
   ngx_http_request_handler does after terminate_request.
+  A post made BEFORE any finalize (post_phases on allow/fail-open)
+  is safe: the mirror's own count ref keeps the conn alive, a later
+  close unposts it (ngx_close_connection, ngx_http_v2_close_stream),
+  and set_keepalive / set_lingering_close switch `c->write->handler`
+  to ngx_http_empty_handler, so the post runs that, FIFO, before the
+  conn reads its next request.
 - Upstream often sends `last_buf` as a standalone EMPTY buf. Dropping
   zero-size bufs loses the terminal flag → write filter postpones the
   chain (< postpone_output) → nothing ever reaches the client. Append a
