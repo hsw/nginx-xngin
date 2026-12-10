@@ -1855,20 +1855,24 @@ def test_hold_over_cap_aborts(stack, tmp_path, leak_watch_bin, oversize):
     ABORT (a slow nginx reads the body in large pieces)"""
     gate = threading.Event()
     # past the cap by more than the part-filled proxy buffer nginx
-    # keeps back while the upstream stalls
+    # keeps back while the upstream stalls (4k buffers set explicitly:
+    # the default is a page, 64k on some arm64 kernels); the gate
+    # outlasts the ABORT wait so a slow runner cannot release the
+    # phrase early
     first = _noise(90_000)
     body = first + b" SQL syntax error " + _noise(1000)
     routes = {"/big": dict(_route("text/plain", body), mode="chunked",
-                           gate=(len(first), gate))}
+                           gate=(len(first), gate), gate_max=60)}
     be = Backend(routes)
     got, t = {}, None
     try:
         s, ev = _start(stack, tmp_path, leak_watch_bin, be, "--pm-file", PM,
                        extra=("--action", "deny"),
-                       loc=_hold("64k") + f" xngin_res_oversize {oversize};")
+                       loc=_hold("64k") + f" xngin_res_oversize {oversize};"
+                       " proxy_buffer_size 4k; proxy_buffers 8 4k;")
         t = _get_in_thread(s, "/w/big", got)
         # the ABORT went out with the phrase still held at the gate
-        st = _wait_stats(s, {"aborted": 1})
+        st = _wait_stats(s, {"aborted": 1}, timeout=30)
         assert st.get("aborted") == 1 and "/big" not in be.done, st
         gate.set()
         t.join(15)
