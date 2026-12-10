@@ -9,7 +9,10 @@
 - `agents/go/` — xngin-go SDK + `cmd/edge-guard` (ACL + rate-limit agent)
 - `agents/rust/` — xngin-rs SDK + `examples/mini_waf.rs` (regex WAF
   agent) + `examples/crs_waf/` (OWASP CRS agent via zentinel-modsec;
-  per-vhost rulesets selected by `xngin_var waf_profile`)
+  per-vhost rulesets selected by `xngin_var waf_profile`) +
+  `examples/leak_watch/` (response-tap agent: phrase/regex list hits
+  in decoded bodies logged as JSON lines; SIGHUP reloads the list,
+  `--check-config` checks a start's flags; see its README)
 - `test/harness/` — Python ref codec (`xnap.py`), scriptable `stub_agent.py`,
   `stacklib.py` test stack, codec unit tests, upstream responders
   `fcgi_backend.py` (FastCGI) and `scgi_backend.py` (SCGI/uwsgi, over
@@ -73,6 +76,8 @@ python3 -m pytest test/cases -q
 (cd agents/go && go run ./cmd/edge-guard -listen unix:/tmp/eg.sock -rate 50)
 (cd agents/rust && cargo run --example mini_waf -- --listen unix:/tmp/waf.sock)
 (cd agents/rust && cargo run --example crs_waf -- --profile default=/path/rules.conf)
+(cd agents/rust && cargo run --example leak_watch -- --listen unix:/tmp/lw.sock --pm-file /path/leaks.txt)
+(cd agents/rust && cargo run --example leak_watch -- --check-config --listen unix:/tmp/lw.sock --pm-file /path/leaks.txt)
 ```
 
 ## Gotchas learned
