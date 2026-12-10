@@ -583,6 +583,9 @@ static const ngx_uint_t ngx_xnap_pkt_coarse[XNAP_PKT_NCLASS] = {
     0, 3, 3, 3, 5, 5
 };
 
+/* the 4 KiB class: the smallest a tap's NOTIFY waits in (conn_tap_pkt) */
+#define XNAP_PKT_TAP_MIN  3
+
 
 /* the smallest class whose pkt holds `cap` bytes of data[];
    XNAP_PKT_NCLASS above the last class */
@@ -1305,6 +1308,72 @@ ngx_http_xngin_conn_pkt_stage(ngx_http_xngin_conn_t *c, ngx_xnap_pkt_t **pkt,
     }
 
     np->cap = cap;
+    *pkt = np;
+
+    return NGX_OK;
+}
+
+
+/*
+ * The pkt a tap's NOTIFY of `len` payload bytes at `src` waits in
+ * until tap_open queues it.  The tap is charged that pkt's cap against
+ * the tap share of the send queue (conn_tap_room) meanwhile, so it is
+ * sized from the encoded length, never from a bound: the coarse class
+ * of `len` (as conn_pkt_reserve picks it) but at least the 4 KiB
+ * class, which every fast-path bound reserves (its fixed allowance
+ * alone is past 512 bytes), so a NOTIFY is charged the same on either
+ * dispatch path; past the last class an exact pkt of `len` and the
+ * headroom.  A class pkt comes from that class, never from a larger
+ * freelist.  *pkt: the pkt `src` was encoded into, or NULL; it is kept
+ * when no larger than the target, else `src` is copied into a new pkt
+ * first and the old one goes back to its freelist.  On failure *pkt
+ * is unchanged
+ */
+ngx_int_t
+ngx_http_xngin_conn_tap_pkt(ngx_http_xngin_conn_t *c, ngx_xnap_pkt_t **pkt,
+    u_char *src, size_t len)
+{
+    size_t           cap;
+    ngx_uint_t       i;
+    ngx_xnap_pkt_t  *np;
+
+    if (c->down || c->pc.connection == NULL) {
+        return NGX_ERROR;
+    }
+
+    cap = XNAP_PKT_HEADROOM + len;
+    i = ngx_http_xngin_pkt_class(cap);
+
+    if (i < XNAP_PKT_NCLASS) {
+        i = ngx_max(ngx_xnap_pkt_coarse[i], XNAP_PKT_TAP_MIN);
+        cap = ngx_xnap_pkt_class_cap[i];
+    }
+
+    if (*pkt && (*pkt)->cap <= cap) {
+        return NGX_OK;
+    }
+
+    if (i < XNAP_PKT_NCLASS) {
+        np = ngx_http_xngin_pkt_class_get(c, i);
+
+    } else {
+        np = ngx_alloc(sizeof(ngx_xnap_pkt_t) + cap, ngx_cycle->log);
+        if (np) {
+            np->cap = cap;
+            np->owner = NULL;
+        }
+    }
+
+    if (np == NULL) {
+        return NGX_ERROR;
+    }
+
+    ngx_memcpy(np->data + XNAP_PKT_HEADROOM, src, len);
+
+    if (*pkt) {
+        ngx_http_xngin_pkt_put(c, *pkt);
+    }
+
     *pkt = np;
 
     return NGX_OK;
