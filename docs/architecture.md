@@ -127,8 +127,9 @@ client ──► nginx worker ──► [access phase] ngx_http_xngin_module
 ## Scaling
 
 - `xngin_agent_group` lists N `server` entries (unix or host:port),
-  `weight=` multiplies conn count, `keepalive` sets conns per worker per
-  weight unit. Agents can be local (UDS, ~0.1 ms RTT) or remote (TCP).
+  `weight=` multiplies conn count (and sets the agent's share of keys
+  under `balance hash`, weighted rendezvous hashing), `keepalive` sets
+  conns per worker per weight unit. Agents can be local (UDS, ~0.1 ms RTT) or remote (TCP).
 - Streams cap (`max-streams`, negotiated) bounds per-conn concurrency;
   excess requests shed per fail policy after timeout.
 - Every nginx worker has its own pool — no locks on the hot path until a
