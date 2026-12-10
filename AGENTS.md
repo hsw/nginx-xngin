@@ -3,19 +3,27 @@
 ## Layout
 - `SPEC.md` — XNAP wire protocol spec (normative, read first)
 - `module/` — ngx_http_xngin_module (C, no external deps), plus
-  `prometheus_xngin.conf` (Angie `prometheus_template`, not compiled)
+  `prometheus_xngin.conf` (Angie `prometheus_template`, not compiled);
+  a new counter or gauge also gets its row in `docs/metrics.md`
 - `ssl-fingerprint/` — standalone patch-free JA4/h2 fingerprint .so
   pair (phuslu/nginx-ssl-fingerprint parity minus JA3); see gotchas
 - `agents/go/` — xngin-go SDK + `cmd/edge-guard` (ACL + rate-limit agent)
 - `agents/rust/` — xngin-rs SDK + `examples/mini_waf.rs` (regex WAF
   agent) + `examples/crs_waf/` (OWASP CRS agent via zentinel-modsec;
-  per-vhost rulesets selected by `xngin_var waf_profile`)
+  per-vhost rulesets selected by `xngin_var waf_profile`) +
+  `examples/leak_watch/` (response-tap agent: phrase/regex list hits
+  in decoded bodies logged as JSON lines; SIGHUP reloads the list,
+  `--check-config` checks a start's flags; see its README) +
+  `examples/sink_gate.rs` (body-sink deny/panic example; fixture for
+  `test/cases/test_sdk_sink.py`)
 - `test/harness/` — Python ref codec (`xnap.py`), scriptable `stub_agent.py`,
   `stacklib.py` test stack, codec unit tests, upstream responders
   `fcgi_backend.py` (FastCGI) and `scgi_backend.py` (SCGI/uwsgi, over
-  `RawBackend`) with their unit tests, and `resp_tap_util.py` (tap test
+  `RawBackend`) with their unit tests, `resp_tap_util.py` (tap test
   helpers, read-volume probes `worker_rchar`/`debug_reads`, strict
-  Prometheus parser `prom_parse` with an Angie mode)
+  Prometheus parser `prom_parse` with an Angie mode), and
+  `test_wireshark_xngin.py` (tshark runs the Wireshark dissector vs
+  `xnap.py`; fails instead of skipping without tshark when `CI` is set)
 - `test/conformance/` — shared `vectors.json` consumed by all three codecs;
   regenerate with `python3 test/conformance/gen_vectors.py`
 - `test/cases/` — pytest integration suite
@@ -23,6 +31,8 @@
   XNAP agent; bench.py cc-compiles it for the `c-echo` lane) +
   `bench_fp.py` (per-connection h2/h3 fingerprint cost)
 - `test/fuzz/`, `docker-compose.yml`, `test/Dockerfile`
+- `tools/wireshark/` — `xngin.lua` Wireshark/tshark XNAP dissector
+  (filter `xngin`) + `README.md` (loading, filters, capture recipes)
 - `changelog.d/` — per-PR changelog fragments (`<pr>.<category>.md`,
   category breaking|added|changed|fixed); `CHANGELOG.md` is assembled
   at release via `changelog.d/assemble.py` and must NOT be edited in
@@ -53,6 +63,11 @@ python3 -m pytest test/harness -q
 (cd agents/go && go test ./...)
 (cd agents/rust && cargo test)
 
+# Wireshark dissector only (part of test/harness; needs tshark, written
+# for 4.2+ and tested on 4.6, and Linux memfd; skips without them unless
+# CI is set)
+python3 -m pytest test/harness/test_wireshark_xngin.py -q
+
 # integration (needs NGINX_BIN + MODULE_SO env vars)
 export XNGIN_NGINX_BIN=/path/to/nginx
 export XNGIN_MODULE_SO=/path/to/objs/ngx_http_xngin_module.so
@@ -64,6 +79,8 @@ python3 -m pytest test/cases -q
 (cd agents/go && go run ./cmd/edge-guard -listen unix:/tmp/eg.sock -rate 50)
 (cd agents/rust && cargo run --example mini_waf -- --listen unix:/tmp/waf.sock)
 (cd agents/rust && cargo run --example crs_waf -- --profile default=/path/rules.conf)
+(cd agents/rust && cargo run --example leak_watch -- --listen unix:/tmp/lw.sock --pm-file /path/leaks.txt)
+(cd agents/rust && cargo run --example leak_watch -- --check-config --listen unix:/tmp/lw.sock --pm-file /path/leaks.txt)
 ```
 
 ## Gotchas learned
@@ -230,6 +247,11 @@ python3 -m pytest test/cases -q
   route bodies through BODY frames/echo, not the verdict.
 - stub_agent stats flush every 0.5s — poll `stats()` or sleep 0.7s+ in
   tests; don't assert on stats immediately after a request.
+- `XNGIN_FAILED_LOGS=<dir>` makes test/cases copy a failed test's
+  tmp_path files (nginx error.log, agent/backend logs, nginx.conf) to
+  `<dir>/<test id>-<hash>/` after its teardown; the integration CI jobs
+  set it and upload the dir as `failed-test-logs*-<attempt>` when they
+  fail — read those first on a CI-only flake.
 - `ngx_http_read_client_request_body` takes a `r->main->count` ref that
   stock callers release when the *content*-phase checker finalizes
   NGX_DONE. The *access*-phase checker does not finalize NGX_DONE —
@@ -448,7 +470,10 @@ python3 -m pytest test/cases -q
   Not fixable in userspace: nodelay, keepalive counts, max_streams and
   runtime flavor all measured flat. Diagnose transport-vs-agent gaps
   with `cargo test --test direct_bench -- --ignored` (XNAP_ADDR/CONNS/
-  INFLIGHT env) bypassing nginx.
+  INFLIGHT env) bypassing nginx; XNAP_BODY=N sends POST NOTIFYs with
+  HAS_BODY, then the N-byte body in BODY frames split at the
+  negotiated max-frame-size (last one BODY|LAST), the only bench that
+  drives the body-carrying (sink offer) path.
 - QUIC + `worker_processes >1` on loopback is flaky: datagrams landing
   on the wrong worker are forwarded via socketpairs with ms-level
   stalls and occasional client-visible timeouts (~40% of aioquic conns
@@ -565,7 +590,15 @@ python3 -m pytest test/cases -q
   real h1 chunked POST; hyper-h2 is pip-installed for h2c clients;
   `go_agent=[bin, "--listen", "{listen}"]` slots a foreign agent
   binary into a stack() lane (mini_waf fixture builds via
-  `cargo build --release --example mini_waf`).
+  `cargo build --release --example mini_waf`). The mini_waf and
+  leak_watch fixtures look for the binary under `agents/rust/target`
+  whatever `CARGO_TARGET_DIR` says (sink_gate's honours it): with it
+  set they skip, fail or run a stale binary, so unset it for pytest.
+- Held responses (`xngin_response on`) reach the agent per nginx body
+  buffer: the event pipe keeps a part-filled buffer until it fills or
+  the upstream body ends, so an early (sink) deny is early per buffer,
+  not per byte. A test of an early held deny must put the marker in
+  buffers the upstream's first part fills (test_sdk_sink sends 64 KB).
 - `xngin_body_uninspectable deny|pass` (default deny): over-cap bodies
   → 413 (up front when declared, mid-read for chunked/undeclared);
   pass streams a body_max prefix + LAST|TRUNCATED. Agents with body
@@ -715,6 +748,30 @@ python3 -m pytest test/cases -q
   ours has its POST_READ handler run first, and its `NGX_OK` ends the
   phase before the mark (stock realip declines) — `off` then skips
   rewritten requests again.
+- Wireshark dissector (`tools/wireshark/xngin.lua`) is Lua 5.2–5.4
+  common subset: no bitwise operators, `utf8`, `string.pack` or `bit32`,
+  and never mix UInt64/Int64 with Lua numbers (5.2 raises on a mixed
+  `<`; `UInt64 == 6` is always false). tshark 4.2 packages may embed
+  Lua 5.2 and newer ones 5.4, so check syntax with both `luac -p`.
+  `tcp.stream` is nil on a pass that builds no tree (first pass of
+  `tshark -2`, GUI file load): per-conn state is keyed by the
+  address/port pair and reset by an ENGINE_HELLO at a segment start
+  after frames either way (port reuse; a second ENGINE_HELLO on one
+  conn looks the same, a documented limitation), and
+  per-packet tables carry first-pass results to later passes (per PDU
+  ones are keyed by the PDU's ordinal in the packet: TCP hands over a
+  reassembled frame and the rest of the segment, both at offset 0).
+  `xngin.dissector` reads back as the dissector handle: calling it
+  from the heuristic goes through `call_dissector` and leaves
+  `can_desegment` 0, so call the Lua function itself. tshark
+  exits 0 on a Lua error or a missing script, so the test checks
+  stderr (less the one warning tshark prints when run as root; as root
+  tshark loads no user Lua script, so only the plain-tshark checks pass
+  there) and the PDML (a dissector bug is `_ws.dissector_bug` in 4.4+,
+  `_ws.malformed.dissector_bug` in 4.2); `-2` refuses a pipe or stdin,
+  so the test hands tshark memfd fds. CI runs the runner image's distro tshark (its
+  version is in the `tshark -v` log line): 4.2/Lua 5.2 is covered only
+  while that image ships 4.2; past that, `luac -p` 5.2 is the guard.
 
 ## dist pipeline (packaging/)
 Local cell repro: `docker run --rm -v $PWD:/src:ro -v /tmp/out:/out

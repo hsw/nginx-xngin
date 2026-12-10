@@ -1,10 +1,14 @@
-// Response body decoding (XNAP v2, SPEC §4.5).
+// Body decoding (XNAP v2, SPEC §4.2, §4.5).
 //
-// http-response BODY frames carry the response's wire bytes — the same
-// bytes the client receives. When Content-Encoding applies the agent
-// decodes itself and owns the policies the engine used to enforce:
-// bounded decoded size (decompression bombs) and an undecodable
-// verdict for anything that doesn't decode exactly.
+// BODY frames carry bodies undecoded: http-response ones the
+// response's wire bytes as xngin captures them (a later nginx filter
+// can still change what the client receives, SPEC §4.5) and
+// http-request ones (xngin_body_inspect) the client's body with the
+// transfer framing removed but its Content-Encoding still applied
+// (SPEC §4.1, §4.2). When Content-Encoding applies the agent decodes
+// itself and owns the policies that come with it: bounded decoded
+// size (decompression bombs) and an undecodable verdict for anything
+// that doesn't decode exactly.
 
 package xngin
 
@@ -276,12 +280,15 @@ func decodeWire(enc string, wire []byte, cap int64) (body []byte,
 	}
 }
 
-// DecodedBody decodes r.Body per the response's content-encoding
-// header (SPEC §4.5). cap bounds the decoded size — a wire body under
-// xngin_res_body_max may still inflate far past it.
+// DecodedBody decodes r.Body per the content-encoding header in
+// r.Header (SPEC §4.1, §4.5). cap bounds the size a decompression
+// may reach — a wire body under xngin_body_max or xngin_res_body_max
+// may still inflate far past it. Without the header, or with an empty
+// or identity value, nothing is decoded and r.Body comes back whole,
+// whatever its size.
 //
-// Exactly one header value carrying one token is decodable; anything
-// else is a *DecodeError.
+// Otherwise exactly one header value carrying one token is decodable;
+// anything else is a *DecodeError.
 func (r *Request) DecodedBody(cap int64) ([]byte, error) {
 	out, truncated, err := r.decodedPrefix(cap)
 	return wholeBody(out, truncated, err, cap)

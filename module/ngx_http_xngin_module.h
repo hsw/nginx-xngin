@@ -434,8 +434,7 @@ typedef enum {
    ngx_http_xngin_prom_groups[] (Prometheus families),
    ngx_http_xngin_api_group[], _api_taps[] or _api_taps_truncated[]
    (Angie API tree), module/prometheus_xngin.conf (its family for
-   Angie), the xngin_status tables and the Angie API tree in
-   docs/config-reference.md and the key lists in
+   Angie), the metrics tables in docs/metrics.md and the key lists in
    test/cases/test_status_metrics.py, test_angie_api.py and
    test/harness/resp_tap_util.py */
 typedef struct {
@@ -676,6 +675,11 @@ struct ngx_http_xngin_ctx_s {
                                              computed once per request */
     ngx_str_t                 ja4h_raw;
     unsigned                  ja4h_done:1;
+    ngx_str_t                *vars_vals;  /* xngin_var values of the
+                                             NOTIFY a dispatch encodes
+                                             (vars_prepare): its bound
+                                             and every (re-)encode read
+                                             only these */
 
     /* verdict-time mutations */
     ngx_str_t                 req_body;
@@ -960,6 +964,8 @@ ngx_int_t   ngx_http_xngin_conn_pkt_commit(ngx_http_xngin_conn_t *c,
                 uint64_t sid, uint64_t fid, size_t payload_len);
 ngx_int_t   ngx_http_xngin_conn_pkt_stage(ngx_http_xngin_conn_t *c,
                 ngx_xnap_pkt_t **pkt, size_t fill, size_t need, size_t full);
+ngx_int_t   ngx_http_xngin_conn_tap_pkt(ngx_http_xngin_conn_t *c,
+                ngx_xnap_pkt_t **pkt, u_char *src, size_t len);
 
 void        ngx_http_xngin_conn_flush_conn(ngx_http_xngin_conn_t *c);
 void        ngx_http_xngin_conn_post(ngx_http_xngin_conn_t *c);
@@ -1023,14 +1029,20 @@ ngx_int_t   ngx_http_xngin_build_notify(ngx_http_request_t *r,
 ngx_int_t   ngx_http_xngin_frame_fits(ngx_http_xngin_conn_t *conn,
                 uint64_t sid, uint64_t fid, size_t payload_len);
 size_t      ngx_http_xngin_notify_bound(ngx_http_request_t *r,
-                ngx_http_xngin_ctx_t *ctx, size_t *slimmable);
+                ngx_http_xngin_ctx_t *ctx, size_t *slimmable,
+                ngx_uint_t resp);
+size_t      ngx_http_xngin_headers_bound(ngx_list_t *list,
+                ngx_http_xngin_loc_conf_t *lcf, ngx_uint_t coding);
 unsigned    ngx_http_xngin_hdr_pass(ngx_http_xngin_loc_conf_t *lcf,
                 ngx_str_t *key);
 ngx_int_t   ngx_http_xngin_emit_headers(ngx_xnap_wbuf_t *wb,
                 const char *kvl_name, ngx_list_t *list,
                 ngx_http_xngin_loc_conf_t *lcf, ngx_uint_t coding);
+ngx_int_t   ngx_http_xngin_vars_prepare(ngx_http_request_t *r,
+                ngx_http_xngin_ctx_t *ctx);
 ngx_int_t   ngx_http_xngin_emit_vars(ngx_http_request_t *r,
-                ngx_xnap_wbuf_t *wb, ngx_http_xngin_loc_conf_t *lcf);
+                ngx_http_xngin_ctx_t *ctx, ngx_xnap_wbuf_t *wb,
+                ngx_http_xngin_loc_conf_t *lcf);
 ngx_int_t   ngx_http_xngin_send_body(ngx_http_request_t *r,
                 ngx_http_xngin_ctx_t *ctx);
 void        ngx_http_xngin_req_ja4h(ngx_http_request_t *r,

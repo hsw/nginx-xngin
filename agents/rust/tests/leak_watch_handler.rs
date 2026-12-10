@@ -400,7 +400,8 @@ fn hits_counted_per_list_entry() {
     }
     assert!(!sink(&w, &Notify::default(), b"nothing", 1000));
     let h = w.counters_handle();
-    assert_eq!(h.pattern_hits(), [1, 0, 2]);
+    let by_entry: Vec<(String, u64)> = LIST.lines().map(String::from).zip([1, 0, 2]).collect();
+    assert_eq!(w.list_handle().pattern_hits(), by_entry);
     assert_eq!((h.counters().hits, h.counters().events_dropped), (3, 2));
     let j = h.counters().json();
     for k in [

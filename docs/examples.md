@@ -312,6 +312,9 @@ Notes:
   the decoded body. An undecodable body
   (unsupported or stacked coding, corrupt, truncated, trailing bytes)
   is denied 403.
+- Request bodies are scanned as received: a coded upload
+  (`Content-Encoding: gzip` and the like) is not decoded, so phase-2
+  rules see the compressed bytes (a known limitation).
 - `zentinel-modsec` is young; its measured CRS gaps (a handful of inert
   operators, `XML:` targets flattened) are documented in its README —
   read them before relying on it for a boundary that matters.
@@ -365,7 +368,8 @@ Notes:
   a free stream, a NOTIFY that does not fit the conn's tap share of the
   send queue, or a multi-range response nginx builds itself from a
   body it does not copy at the upstream input, a cache hit for one).
-  Per request, `$xngin_tap` in `log_format`; monitoring: §12.
+  Per request, `$xngin_tap` in `log_format`; monitoring: §12 and
+  [metrics.md](metrics.md#group-counters).
 - The separate group keeps tap bytes off the conns that carry blocking
   request inspection. One shared group works too (request frames go
   first), but an agent that reads its conn in order sees request frames
@@ -449,9 +453,9 @@ every type.
 ## 12. Monitoring (xngin_status, Prometheus)
 
 `xngin_status` reports counters and agent gauges for the whole nginx
-instance, whichever worker answers (config-reference, *Status and
-metrics*). Serve both formats on a port only the monitoring host
-reaches, and log each tap's outcome:
+instance, whichever worker answers ([metrics.md](metrics.md)). Serve
+both formats on a port only the monitoring host reaches, and log each
+tap's outcome:
 
 ```nginx
 http {
@@ -493,8 +497,9 @@ scrape_configs:
 ```
 
 On Angie, `prometheus xngin;` can serve the same series in place of
-`xngin_status prometheus` (config-reference, *Angie API and
-Prometheus*, with its limits); the scrape config and rules below stay.
+`xngin_status prometheus`
+([metrics.md](metrics.md#angie-api-and-prometheus-xngin), limits
+included); the scrape config and rules below stay.
 
 ```nginx
 include /etc/angie/prometheus_xngin.conf;  # http block, from module/
@@ -550,3 +555,27 @@ when a verdict ended the tap.
 `xngin_agent_conns{state="ready"}` at 0 means no worker has a ready
 conn to that agent; after a reload it can exceed the steady value while
 old workers drain.
+
+## 13. Deciding on a body before it ends (sink_gate example)
+
+A Rust agent can take the body of a blocking request or a held
+response (`xngin_response on`) through a `BodySink` and answer before
+the body ends. `agents/rust/examples/sink_gate.rs` denies as soon as a
+marker shows up, across BODY frames too; its module docs give the flags
+and what it does with truncated and encoded bodies, and the SDK's
+`sink` module docs the rules.
+
+```sh
+(cd agents/rust && cargo run --release --example sink_gate -- \
+    --listen unix:/run/xngin/waf.sock --deny-marker EVIL --status 403)
+```
+
+```nginx
+location /upload/ {
+    xngin_enable on;
+    xngin_group waf;
+    xngin_body_inspect on;          # stream the request body
+    xngin_response on;              # hold the response, sink it too
+    proxy_pass http://backend;
+}
+```
