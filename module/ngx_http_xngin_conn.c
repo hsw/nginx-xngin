@@ -2761,7 +2761,7 @@ ngx_http_xngin_mix64(uint64_t k)
 static uint64_t
 ngx_http_xngin_neglog2(uint64_t h)
 {
-    uint64_t    x, frac;
+    uint64_t    x, frac, b;
     ngx_uint_t  e, i;
 
     if (h == 0) {
@@ -2782,13 +2782,12 @@ ngx_http_xngin_neglog2(uint64_t h)
     frac = 0;
 
     for (i = 0; i < 24; i++) {
+        /* x^2 in [1, 4): the bit above the mantissa is the next
+           fraction bit; take it without a branch */
         x = (x * x) >> 31;
-        frac <<= 1;
-
-        if (x >= ((uint64_t) 1 << 32)) {
-            x >>= 1;
-            frac |= 1;
-        }
+        b = x >> 32;
+        frac = (frac << 1) | b;
+        x >>= b;
     }
 
     return ((uint64_t) (64 - e) << 24) - frac;
