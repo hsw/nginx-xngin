@@ -164,6 +164,8 @@ http {
 
 Build steps for the module are below; the full directive and verdict
 reference is [docs/config-reference.md](docs/config-reference.md).
+The status endpoint and its metrics are in
+[docs/metrics.md](docs/metrics.md).
 
 ## Writing an agent
 
@@ -402,7 +404,7 @@ and patch-free TLS/TCP/h2/h3 fingerprint visibility.
 | `agents/rust/` | `xngin-rs` SDK + **mini-waf** (regex rules + anomaly score), **crs-waf** (OWASP CRS via `zentinel-modsec`, per-vhost rulesets) and **leak-watch** (phrase/regex search in async response taps, JSONL events, never blocks) agents |
 | `test/` | pytest harness, scriptable stub agent (3rd impl), conformance vectors, benches, fuzz targets |
 | `packaging/` | `dist` workflow driver — per-distro container builds, smoke validation, .deb/.rpm/.apk packaging |
-| `docs/` | architecture, latency analysis, benchmarks, config reference, examples, multi-vhost policies, packaging |
+| `docs/` | architecture, latency analysis, benchmarks, config reference, metrics, examples, multi-vhost policies, packaging |
 | `tools/wireshark/` | Wireshark/tshark Lua dissector for XNAP (filter `xngin`; written for Wireshark 4.2+, tested on 4.6); see its README |
 
 See `CONTRIBUTING.md` for build/test commands.

@@ -3,7 +3,8 @@
 ## Layout
 - `SPEC.md` — XNAP wire protocol spec (normative, read first)
 - `module/` — ngx_http_xngin_module (C, no external deps), plus
-  `prometheus_xngin.conf` (Angie `prometheus_template`, not compiled)
+  `prometheus_xngin.conf` (Angie `prometheus_template`, not compiled);
+  a new counter or gauge also gets its row in `docs/metrics.md`
 - `ssl-fingerprint/` — standalone patch-free JA4/h2 fingerprint .so
   pair (phuslu/nginx-ssl-fingerprint parity minus JA3); see gotchas
 - `agents/go/` — xngin-go SDK + `cmd/edge-guard` (ACL + rate-limit agent)

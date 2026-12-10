@@ -365,7 +365,8 @@ Notes:
   a free stream, a NOTIFY that does not fit the conn's tap share of the
   send queue, or a multi-range response nginx builds itself from a
   body it does not copy at the upstream input, a cache hit for one).
-  Per request, `$xngin_tap` in `log_format`; monitoring: §12.
+  Per request, `$xngin_tap` in `log_format`; monitoring: §12 and
+  [metrics.md](metrics.md#group-counters).
 - The separate group keeps tap bytes off the conns that carry blocking
   request inspection. One shared group works too (request frames go
   first), but an agent that reads its conn in order sees request frames
@@ -449,9 +450,9 @@ every type.
 ## 12. Monitoring (xngin_status, Prometheus)
 
 `xngin_status` reports counters and agent gauges for the whole nginx
-instance, whichever worker answers (config-reference, *Status and
-metrics*). Serve both formats on a port only the monitoring host
-reaches, and log each tap's outcome:
+instance, whichever worker answers ([metrics.md](metrics.md)). Serve
+both formats on a port only the monitoring host reaches, and log each
+tap's outcome:
 
 ```nginx
 http {
@@ -493,8 +494,9 @@ scrape_configs:
 ```
 
 On Angie, `prometheus xngin;` can serve the same series in place of
-`xngin_status prometheus` (config-reference, *Angie API and
-Prometheus*, with its limits); the scrape config and rules below stay.
+`xngin_status prometheus`
+([metrics.md](metrics.md#angie-api-and-prometheus-xngin), limits
+included); the scrape config and rules below stay.
 
 ```nginx
 include /etc/angie/prometheus_xngin.conf;  # http block, from module/
