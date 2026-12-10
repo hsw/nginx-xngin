@@ -403,6 +403,7 @@ and patch-free TLS/TCP/h2/h3 fingerprint visibility.
 | `test/` | pytest harness, scriptable stub agent (3rd impl), conformance vectors, benches, fuzz targets |
 | `packaging/` | `dist` workflow driver — per-distro container builds, smoke validation, .deb/.rpm/.apk packaging |
 | `docs/` | architecture, latency analysis, benchmarks, config reference, examples, multi-vhost policies, packaging |
+| `tools/wireshark/` | Wireshark/tshark Lua dissector for XNAP (filter `xngin`; written for Wireshark 4.2+, tested on 4.6); see its README |
 
 See `CONTRIBUTING.md` for build/test commands.
 
