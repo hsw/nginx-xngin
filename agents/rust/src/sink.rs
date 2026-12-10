@@ -74,9 +74,11 @@ use crate::proto::{
     ProtoError, Reader, ValueRef, FL_NOTIFY_ASYNC, FL_NOTIFY_FULL_BODY, FL_NOTIFY_HAS_BODY,
     MAX_KVL_DEPTH,
 };
+use crate::server::Verdict;
 
-/// What a [`BodySink`] wants after a chunk.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What a [`BodySink`] wants after a chunk. Not `PartialEq`: test a
+/// value with `matches!`.
+#[derive(Debug)]
 pub enum Flow {
     /// keep feeding BODY frames
     Continue,
@@ -85,6 +87,11 @@ pub enum Flow {
     /// the engine's copy (the client response is unaffected); see
     /// [`crate::sink`].
     Stop,
+    /// done with this verdict: the SDK drops the sink and ignores the
+    /// stream's later BODY frames. On a tap it acts as [`Flow::Stop`]:
+    /// the engine ignores a tap verdict's fields, so the SDK answers a
+    /// plain `allow` before `LAST` and nothing on it.
+    Verdict(Box<Verdict>),
 }
 
 /// Per-stream body consumer returned by
@@ -120,8 +127,9 @@ pub enum Flow {
 ///         Flow::Continue
 ///     }
 ///
-///     fn finish(self: Box<Self>, _truncated: bool) {
+///     fn finish(self: Box<Self>, _truncated: bool) -> Option<Verdict> {
 ///         self.total.fetch_add(self.seen, Ordering::Relaxed);
+///         None
 ///     }
 /// }
 ///
@@ -151,8 +159,8 @@ pub enum Flow {
 /// assert_eq!(view.msg(), "http-response");
 ///
 /// let mut sink = agent.body_sink(&view).unwrap();
-/// assert_eq!(sink.chunk(b"hello, "), Flow::Continue);
-/// assert_eq!(sink.chunk(b"world"), Flow::Continue);
+/// assert!(matches!(sink.chunk(b"hello, "), Flow::Continue));
+/// assert!(matches!(sink.chunk(b"world"), Flow::Continue));
 /// sink.finish(false);
 /// assert_eq!(agent.total.load(Ordering::Relaxed), 12);
 /// ```
@@ -161,8 +169,10 @@ pub trait BodySink: Send {
     fn chunk(&mut self, data: &[u8]) -> Flow;
 
     /// BODY `LAST` arrived; `truncated` is its TRUNCATED flag: the sink
-    /// saw a prefix of the body (SPEC §4.5.1 lists why).
-    fn finish(self: Box<Self>, truncated: bool);
+    /// saw a prefix of the body (SPEC §4.5.1 lists why). Returns the
+    /// stream's verdict, `None` for a plain `allow`; a tap sends none,
+    /// so the SDK ignores what a tap's `finish` returns.
+    fn finish(self: Box<Self>, truncated: bool) -> Option<Verdict>;
 }
 
 /// Walk one typed value that sits inside `depth` enclosing KVLs,

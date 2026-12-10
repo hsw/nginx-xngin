@@ -266,11 +266,14 @@ enum Ev {
 type Log = Arc<std::sync::Mutex<Vec<Ev>>>;
 
 /// Records every call. A chunk "panic" panics in `chunk`; after a
-/// chunk "panic-finish", `finish` panics.
+/// chunk "panic-finish", `finish` panics. A chunk "deny" returns
+/// [`Flow::Verdict`] with a 403 deny (reason "sink"); after a chunk
+/// "finish-deny", `finish` returns that deny.
 struct Rec {
     log: Log,
     stop_on: Option<&'static [u8]>,
     panic_finish: bool,
+    deny_finish: bool,
 }
 
 impl Rec {
@@ -279,6 +282,7 @@ impl Rec {
             log: log.clone(),
             stop_on,
             panic_finish: false,
+            deny_finish: false,
         })
     }
 }
@@ -288,15 +292,18 @@ impl BodySink for Rec {
         self.log.lock().unwrap().push(Ev::Chunk(data.to_vec()));
         assert_ne!(data, b"panic", "sink chunk panics");
         self.panic_finish |= data == b"panic-finish";
+        self.deny_finish |= data == b"finish-deny";
         match self.stop_on {
             Some(s) if data == s => Flow::Stop,
+            _ if data == b"deny" => Flow::Verdict(Box::new(Verdict::deny(403, "sink"))),
             _ => Flow::Continue,
         }
     }
 
-    fn finish(self: Box<Self>, truncated: bool) {
+    fn finish(self: Box<Self>, truncated: bool) -> Option<Verdict> {
         self.log.lock().unwrap().push(Ev::Finish(truncated));
         assert!(!self.panic_finish, "sink finish panics");
+        self.deny_finish.then(|| Verdict::deny(403, "sink"))
     }
 }
 
@@ -593,7 +600,9 @@ impl BodySink for DropPanics {
         Flow::Continue
     }
 
-    fn finish(self: Box<Self>, _truncated: bool) {}
+    fn finish(self: Box<Self>, _truncated: bool) -> Option<Verdict> {
+        None
+    }
 }
 
 impl Drop for DropPanics {
@@ -638,6 +647,63 @@ async fn conn_close_drops_every_sink_when_a_drop_panics() {
         log.lock().unwrap().len() == 8
     })
     .await;
+}
+
+/// On a tap `Flow::Verdict` is a `Stop`: a plain allow before LAST (the
+/// engine ignores a tap verdict's fields), nothing on the LAST frame,
+/// no `finish`, and later BODY frames reach no sink.
+#[tokio::test]
+async fn sink_verdict_on_a_tap_is_a_plain_allow() {
+    let (h, log) = sinker(None);
+    let mut c = spawn_conn(h);
+    handshake(&mut c).await;
+
+    send(&mut c, &tap(1)).await;
+    send(&mut c, &body(1, 0, 0, b"deny")).await;
+    let fs = read_through(&mut c, FT_VERDICT, 1).await;
+    assert!(is_plain_allow(verdict_for(&fs, 1)));
+    send(&mut c, &body(1, 0, 1, b"more")).await;
+    send(&mut c, &body(1, FL_BODY_LAST, 2, b"x")).await;
+    // the same verdict on the LAST frame: nothing
+    send(&mut c, &tap(3)).await;
+    send(&mut c, &body(3, FL_BODY_LAST, 0, b"deny")).await;
+    let fs = settle(&mut c).await;
+    assert_eq!(verdict_sids(&fs), Vec::<u64>::new(), "second verdict");
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec![
+            Ev::Open("/1".into()),
+            Ev::Chunk(b"deny".to_vec()),
+            Ev::Drop,
+            Ev::Open("/3".into()),
+            Ev::Chunk(b"deny".to_vec()),
+            Ev::Drop
+        ]
+    );
+}
+
+/// A tap sends no verdict at LAST: what its `finish` returns is dropped.
+#[tokio::test]
+async fn tap_finish_verdict_is_not_sent() {
+    let (h, log) = sinker(None);
+    let mut c = spawn_conn(h);
+    handshake(&mut c).await;
+
+    send(&mut c, &tap(1)).await;
+    send(&mut c, &body(1, 0, 0, b"finish-deny")).await;
+    send(&mut c, &body(1, FL_BODY_LAST, 1, b"x")).await;
+    let fs = settle(&mut c).await;
+    assert_eq!(verdict_sids(&fs), Vec::<u64>::new());
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec![
+            Ev::Open("/1".into()),
+            Ev::Chunk(b"finish-deny".to_vec()),
+            Ev::Chunk(b"x".to_vec()),
+            Ev::Finish(false),
+            Ev::Drop
+        ]
+    );
 }
 
 #[tokio::test]

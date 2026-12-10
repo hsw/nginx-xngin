@@ -868,35 +868,40 @@ impl BodySink for Sink {
         }
     }
 
-    fn finish(mut self: Box<Self>, truncated: bool) {
+    fn finish(mut self: Box<Self>, truncated: bool) -> Option<Verdict> {
         // an unsupported coding, empty: a body byte would have stopped
         // the tap in `feed`, which has no `finish`
         if self.dec.is_none() {
             self.unsupported();
-            return;
+            return None;
         }
         if !self.got_body {
             // empty body: nothing to decode
             self.end(truncated, Outcome::Ok);
-            return;
+            return None;
         }
         // the body ended inside a magic prefix: identity, and a hit or
         // the cap found there ends the tap with the engine's flag
         if let Some(held) = self.sniffing.take() {
-            if self.feed(&[&held], truncated) == Flow::Stop {
-                return;
+            if matches!(self.feed(&[&held], truncated), Flow::Stop) {
+                return None;
             }
         }
-        let Some(dec) = &mut self.dec else { return };
+        let Some(dec) = &mut self.dec else {
+            return None;
+        };
         let o = dec.finish(&mut taker(&mut self.cur, &self.list.m, self.w.max_decoded));
         self.end(truncated, o);
+        // a tap: no verdict
+        None
     }
 }
 
 #[async_trait]
 impl AgentHandler for Watch {
     fn body_sink(&self, view: &NotifyView) -> Option<Box<dyn BodySink>> {
-        if view.msg() != "http-response" {
+        // taps only: a held response or a request goes to `handle`
+        if view.msg() != "http-response" || !view.is_async() {
             return None;
         }
         // a repeated header is one list (RFC 9110 5.3), which the

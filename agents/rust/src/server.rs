@@ -836,8 +836,10 @@ fn end_stream(sinks: &mut Sinks, streams: &Streams, sid: u64) {
 }
 
 /// Feed one BODY frame to the sink of `sid`; false when the sid has no
-/// sink. The sink ends at LAST, at [`Flow::Stop`] or on a panic; a
-/// stop before LAST appends the allow that stops the copy to `out`.
+/// sink. The sink ends at LAST, at [`Flow::Stop`] or [`Flow::Verdict`]
+/// or on a panic; a stop before LAST appends the allow that stops the
+/// copy to `out`. A tap sends no verdict of its own: `finish`'s is
+/// dropped.
 fn feed_sink(sinks: &mut Sinks, out: &mut Vec<u8>, sid: u64, flags: u32, payload: &[u8]) -> bool {
     let Entry::Occupied(mut e) = sinks.0.entry(sid) else {
         return false;
@@ -856,8 +858,9 @@ fn feed_sink(sinks: &mut Sinks, out: &mut Vec<u8>, sid: u64, flags: u32, payload
             let OpenSink { sink, _tap } = e.remove();
             let _ = guarded(move || sink.finish(flags & FL_BODY_TRUNCATED != 0));
         }
-        // Stop or a panic
-        Some(Flow::Stop) | None => {
+        // Stop, a verdict (on a tap: a plain allow, its fields ignored)
+        // or a panic
+        Some(Flow::Stop | Flow::Verdict(_)) | None => {
             end_sink(e.remove());
             if !last {
                 push_allow_verdict(out, sid);
