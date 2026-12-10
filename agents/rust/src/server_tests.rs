@@ -2477,3 +2477,445 @@ fn stale_socket_is_removed_only_while_unchanged() {
     assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}");
     std::fs::remove_dir_all(&d).unwrap();
 }
+
+// ---------- ServerStats: request and tap gauges never drift ----------
+
+/// Wait until no stream is open and the conn's read loop ended (the
+/// client end dropped first).
+async fn all_closed(stats: &ServerStats) {
+    wait_for("every gauge back to 0", || {
+        stats.requests_open() == 0 && stats.taps_open() == 0 && stats.conns_open() == 0
+    })
+    .await;
+}
+
+/// ABORT on a buffered tap frees its slot and its count.
+#[tokio::test]
+async fn stats_abort_on_a_buffered_tap() {
+    let calls: Entered = Default::default();
+    let (mut c, stats) = spawn_server(server_with(Seen { calls }, 256, Some(4)));
+    handshake(&mut c).await;
+
+    send(&mut c, &tap(1)).await;
+    send(&mut c, &body(1, 0, 0, b"x")).await;
+    settle(&mut c).await;
+    assert_eq!((stats.taps(), stats.taps_open()), (1, 1));
+    send(&mut c, &abort(1)).await;
+    settle(&mut c).await;
+    wait_for("the aborted tap's slot", || stats.taps_open() == 0).await;
+    assert_eq!(
+        (stats.taps(), stats.requests(), stats.notify_errors()),
+        (1, 0, 0)
+    );
+    drop(c);
+    all_closed(&stats).await;
+}
+
+/// ABORT on a sink tap frees its slot and its count.
+#[tokio::test]
+async fn stats_abort_on_a_sink_tap() {
+    let (h, _log) = sinker(None);
+    let (mut c, stats) = spawn_server(server_with(h, 256, Some(4)));
+    handshake(&mut c).await;
+
+    send(&mut c, &tap(1)).await;
+    send(&mut c, &tap(3)).await;
+    send(&mut c, &body(1, 0, 0, b"x")).await;
+    settle(&mut c).await;
+    assert_eq!((stats.taps(), stats.taps_open()), (2, 2));
+    send(&mut c, &abort(1)).await;
+    settle(&mut c).await;
+    wait_for("the aborted sink's slot", || stats.taps_open() == 1).await;
+    // LAST ends the other sink
+    send(&mut c, &body(3, FL_BODY_LAST, 0, b"y")).await;
+    settle(&mut c).await;
+    wait_for("the finished sink's slot", || stats.taps_open() == 0).await;
+    assert_eq!(stats.taps(), 2);
+    drop(c);
+    all_closed(&stats).await;
+}
+
+/// ABORT on a request stream still reading its body ends the stream
+/// and its count; the conn stays up.
+#[tokio::test]
+async fn stats_abort_on_a_request_stream() {
+    let calls: Entered = Default::default();
+    let (mut c, stats) = spawn_server(server_with(
+        Seen {
+            calls: calls.clone(),
+        },
+        256,
+        Some(4),
+    ));
+    handshake(&mut c).await;
+
+    send(&mut c, &req_notify(1, "/r", FL_NOTIFY_HAS_BODY)).await;
+    send(&mut c, &body(1, 0, 0, b"part")).await;
+    settle(&mut c).await;
+    wait_for("the request stream open", || stats.requests_open() == 1).await;
+    send(&mut c, &abort(1)).await;
+    settle(&mut c).await;
+    wait_for("the aborted stream's count", || stats.requests_open() == 0).await;
+    assert_eq!((stats.requests(), stats.conns_open()), (1, 1));
+    assert!(calls.lock().unwrap().is_empty(), "handle ran");
+    drop(c);
+    all_closed(&stats).await;
+}
+
+/// A repeated NOTIFY on a sid ends the stream it had: a request stream's
+/// task and a tap's slot each go, the new stream is counted once.
+#[tokio::test]
+async fn stats_repeated_notify_on_a_sid() {
+    let calls: Entered = Default::default();
+    let (mut c, stats) = spawn_server(server_with(Seen { calls }, 256, Some(4)));
+    handshake(&mut c).await;
+
+    send(&mut c, &tap(1)).await;
+    send(&mut c, &tap(1)).await;
+    send(&mut c, &req_notify(3, "/r", FL_NOTIFY_HAS_BODY)).await;
+    send(&mut c, &req_notify(3, "/r", FL_NOTIFY_HAS_BODY)).await;
+    settle(&mut c).await;
+    assert_eq!((stats.taps(), stats.requests()), (2, 2));
+    wait_for("one stream open per sid", || {
+        stats.taps_open() == 1 && stats.requests_open() == 1
+    })
+    .await;
+
+    send(&mut c, &body(1, FL_BODY_LAST, 0, b"x")).await;
+    send(&mut c, &body(3, FL_BODY_LAST, 0, b"y")).await;
+    let fs = read_verdicts(&mut c, &[1, 3]).await;
+    assert_eq!(verdict_sids(&fs).len(), 2);
+    wait_for("both streams ended", || {
+        stats.taps_open() == 0 && stats.requests_open() == 0
+    })
+    .await;
+    drop(c);
+    all_closed(&stats).await;
+}
+
+/// The conn's end (EOF) with buffered streams and an open sink: every
+/// stream ends with it.
+#[tokio::test]
+async fn stats_conn_eof_with_streams_buffered() {
+    let (h, _gate, _entered, log) = parked();
+    let (mut c, stats) = spawn_server(server_with(h, 256, Some(4)));
+    handshake(&mut c).await;
+
+    send(&mut c, &tap(1)).await;
+    send(&mut c, &resp_notify(3, "/sink3", TAP)).await;
+    send(&mut c, &req_notify(5, "/r5", FL_NOTIFY_HAS_BODY)).await;
+    send(&mut c, &body(5, 0, 0, b"part")).await;
+    settle(&mut c).await;
+    assert!(log.lock().unwrap().contains(&Ev::Open("/sink3".into())));
+    wait_for("three streams open", || {
+        stats.taps_open() == 2 && stats.requests_open() == 1 && stats.conns_open() == 1
+    })
+    .await;
+    assert_eq!((stats.taps(), stats.requests()), (2, 1));
+    drop(c);
+    all_closed(&stats).await;
+}
+
+/// A request and a tap inside `handle` when the conn ends keep their
+/// counts until the calls return: the gauges can be non-zero with no
+/// conn open, and fall to 0 once the handlers finish. Requests queued
+/// for the request slot (`max_streams` 1, held by the parked call) stay
+/// counted through an ABORT and the conn's end, until each gets the
+/// slot, makes the calls it still has and exits.
+#[tokio::test]
+async fn stats_handlers_outlive_their_conn() {
+    let (h, gate, entered, _log) = parked();
+    let (mut c, stats) = spawn_server(server_with(h, 1, Some(4)));
+    handshake(&mut c).await;
+
+    // response inspection without a body: a request stream that parks
+    send(&mut c, &resp_notify(1, "/req", 0)).await;
+    // a buffered tap that parks at LAST
+    send(&mut c, &tap(3)).await;
+    send(&mut c, &body(3, FL_BODY_LAST, 0, b"x")).await;
+    wait_for("both handle calls", || {
+        has(&entered, "/req") && has(&entered, "/3")
+    })
+    .await;
+    // queued behind /req for the one request slot, then aborted: one
+    // without a body (`handle` waits) and one with (`early_verdict`)
+    send(&mut c, &req_notify(5, "/q5", 0)).await;
+    send(&mut c, &req_notify(7, "/q7", FL_NOTIFY_HAS_BODY)).await;
+    send(&mut c, &abort(5)).await;
+    send(&mut c, &abort(7)).await;
+    settle(&mut c).await;
+    assert_eq!((stats.requests(), stats.taps()), (3, 1));
+    assert_eq!((stats.requests_open(), stats.taps_open()), (3, 1));
+    drop(c);
+    wait_for("the conn's read loop ended", || stats.conns_open() == 0).await;
+    assert_eq!((stats.requests_open(), stats.taps_open()), (3, 1));
+    assert!(!has(&entered, "/q5") && !has(&entered, "/q7"));
+    // closed gate: both calls return, the queued ones get the slot
+    gate.close();
+    all_closed(&stats).await;
+    // the aborted body stream ended after `early_verdict`
+    assert!(has(&entered, "/q5") && !has(&entered, "/q7"));
+}
+
+/// A panic in `handle` (a request with no body, a tap at LAST) or in
+/// `early_verdict` (a tap, a request with a body) ends the stream and
+/// its count.
+#[tokio::test]
+async fn stats_handler_panics() {
+    let calls: Entered = Default::default();
+    let (mut c, stats) = spawn_server(server_with(
+        Seen {
+            calls: calls.clone(),
+        },
+        256,
+        Some(4),
+    ));
+    handshake(&mut c).await;
+    send(&mut c, &req_notify(1, "/panic", 0)).await;
+    send(&mut c, &resp_notify(3, "/panic", TAP)).await;
+    send(&mut c, &body(3, FL_BODY_LAST, 0, b"x")).await;
+    wait_for("both handle calls", || calls.lock().unwrap().len() == 2).await;
+    wait_for("both streams ended", || {
+        stats.requests_open() == 0 && stats.taps_open() == 0
+    })
+    .await;
+    assert_eq!((stats.requests(), stats.taps()), (1, 1));
+    drop(c);
+    all_closed(&stats).await;
+
+    let gate = Arc::new(Semaphore::new(0));
+    let entered: Entered = Default::default();
+    let (mut c, stats) = spawn_server(server_with(
+        ParkedEarly {
+            gate,
+            entered: entered.clone(),
+        },
+        256,
+        Some(4),
+    ));
+    handshake(&mut c).await;
+    send(&mut c, &resp_notify(1, "/panic", TAP)).await;
+    send(&mut c, &req_notify(3, "/panic-req", FL_NOTIFY_HAS_BODY)).await;
+    wait_for("both early_verdict calls", || {
+        has(&entered, "in:/panic") && has(&entered, "in:/panic-req")
+    })
+    .await;
+    wait_for("both streams ended", || {
+        stats.requests_open() == 0 && stats.taps_open() == 0
+    })
+    .await;
+    assert_eq!((stats.requests(), stats.taps()), (1, 1));
+    drop(c);
+    all_closed(&stats).await;
+}
+
+/// A `body_sink` panic ends the tap: counted in `taps`, its slot free.
+#[tokio::test]
+async fn stats_body_sink_panic() {
+    let (h, _log) = sinker(None);
+    let (mut c, stats) = spawn_server(server_with(h, 256, Some(4)));
+    handshake(&mut c).await;
+
+    send(&mut c, &resp_notify(1, "/boom", TAP)).await;
+    let fs = read_through(&mut c, FT_VERDICT, 1).await;
+    assert!(is_plain_allow(verdict_for(&fs, 1)));
+    assert_eq!((stats.taps(), stats.taps_open()), (1, 0));
+    drop(c);
+    all_closed(&stats).await;
+}
+
+/// A `body_sink` that parks until the test lets it go, then declines;
+/// `handle` answers deny.
+struct PausedSink {
+    entered: Arc<AtomicBool>,
+    go: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+#[async_trait]
+impl AgentHandler for PausedSink {
+    async fn handle(&self, _req: &Request) -> Verdict {
+        Verdict::deny(403, "handle")
+    }
+
+    fn body_sink(&self, _view: &NotifyView) -> Option<Box<dyn BodySink>> {
+        self.entered.store(true, Ordering::SeqCst);
+        // a timeout, so a failed assert cannot hang the read loop
+        let _ = self
+            .go
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5));
+        None
+    }
+}
+
+/// `taps` counts a tap with a body as its NOTIFY parses: it reads 1
+/// while `body_sink` runs, and stays 1 once the declined tap goes on to
+/// the buffered path and `handle`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stats_taps_counted_before_body_sink() {
+    let (go, rx) = std::sync::mpsc::channel();
+    let entered = Arc::new(AtomicBool::new(false));
+    let srv = server_with(
+        PausedSink {
+            entered: entered.clone(),
+            go: std::sync::Mutex::new(rx),
+        },
+        256,
+        Some(4),
+    );
+    let (mut c, stats) = spawn_server(srv);
+    handshake(&mut c).await;
+
+    send(&mut c, &tap(1)).await;
+    // no settle: the read loop is parked inside body_sink
+    wait_for("body_sink entered", || entered.load(Ordering::SeqCst)).await;
+    assert_eq!((stats.taps(), stats.taps_open()), (1, 1));
+    go.send(()).unwrap();
+
+    send(&mut c, &body(1, FL_BODY_LAST, 0, b"x")).await;
+    let fs = read_through(&mut c, FT_VERDICT, 1).await;
+    assert_eq!(reason(verdict_for(&fs, 1)), Some(Value::Str("handle".into())));
+    wait_for("the tap's slot", || stats.taps_open() == 0).await;
+    assert_eq!((stats.taps(), stats.notify_errors()), (1, 0));
+    drop(c);
+    all_closed(&stats).await;
+}
+
+/// A sink's `Flow::Stop` frees the slot; so does a sink whose `Drop`
+/// panics, at ABORT and at the conn's end.
+#[tokio::test]
+async fn stats_sink_stop_and_drop_panic() {
+    let (h, _log) = sinker(Some(b"stop"));
+    let (mut c, stats) = spawn_server(server_with(h, 256, Some(4)));
+    handshake(&mut c).await;
+    send(&mut c, &tap(1)).await;
+    send(&mut c, &body(1, 0, 0, b"stop")).await;
+    let fs = read_through(&mut c, FT_VERDICT, 1).await;
+    assert!(is_plain_allow(verdict_for(&fs, 1)));
+    assert_eq!((stats.taps(), stats.taps_open()), (1, 0));
+    drop(c);
+    all_closed(&stats).await;
+
+    let log: Log = Default::default();
+    let (mut c, stats) = spawn_server(server_with(DropPanicker(log.clone()), 256, Some(4)));
+    handshake(&mut c).await;
+    for sid in [1u64, 3, 5] {
+        send(&mut c, &tap(sid)).await;
+    }
+    send(&mut c, &abort(1)).await;
+    settle(&mut c).await;
+    assert_eq!((stats.taps(), stats.taps_open()), (3, 2));
+    drop(c);
+    all_closed(&stats).await;
+    assert_eq!(log.lock().unwrap().len(), 3);
+}
+
+/// A tap given a slot whose NOTIFY then does not parse counts in
+/// `notify_errors`, not `taps`; so does a malformed request NOTIFY.
+/// `taps + taps_skipped + malformed tap NOTIFYs` is every tap NOTIFY.
+#[tokio::test]
+async fn stats_malformed_notifies_and_the_tap_sum() {
+    let (h, _log) = sinker(None);
+    let (mut c, stats) = spawn_server(server_with(h, 256, Some(2)));
+    handshake(&mut c).await;
+
+    let malformed = |msg: &str, flags: u32, sid: u64| {
+        let mut p = notify_payload(msg, &[]);
+        p.extend_from_slice(&[1, b'k', 0x7f]); // unknown value type
+        Frame::new(FT_NOTIFY, flags, sid, 0, p)
+    };
+    // tap NOTIFYs: two sinks (holding both slots), one malformed while a
+    // slot was free, two skipped (a malformed one among them: no slot,
+    // so never parsed), one body-less tap once a slot is free
+    send(&mut c, &tap(1)).await;
+    send(&mut c, &malformed("http-response", TAP, 3)).await;
+    send(&mut c, &tap(5)).await;
+    send(&mut c, &tap(7)).await;
+    send(&mut c, &malformed("http-response", TAP, 9)).await;
+    // a malformed request NOTIFY, with and without a body
+    send(&mut c, &malformed("http-request", 0, 11)).await;
+    send(&mut c, &malformed("http-request", FL_NOTIFY_HAS_BODY, 13)).await;
+    settle(&mut c).await;
+    assert_eq!(stats.taps(), 2);
+    assert_eq!(stats.taps_skipped(), 2);
+    assert_eq!(stats.notify_errors(), 3);
+    assert_eq!(stats.taps_open(), 2);
+    assert_eq!((stats.requests(), stats.requests_open()), (0, 0));
+
+    send(&mut c, &abort(1)).await;
+    send(&mut c, &resp_notify(15, "/15", FL_NOTIFY_ASYNC)).await;
+    let fs = read_through(&mut c, FT_VERDICT, 15).await;
+    assert_eq!(verdict_sids(&fs), vec![15]);
+    let tap_notifies = 6;
+    let malformed_taps = 1;
+    assert_eq!(
+        stats.taps() + stats.taps_skipped() + malformed_taps,
+        tap_notifies
+    );
+    assert_eq!(stats.taps(), 3);
+    drop(c);
+    all_closed(&stats).await;
+}
+
+/// `requests_open` counts a request stream while its handler runs, with
+/// and without a body, and falls once the task ends. The slow streams
+/// are response inspection (no ASYNC: request streams, not taps), which
+/// `Parked` holds until its gate closes.
+#[tokio::test]
+async fn stats_requests_open_during_a_slow_handler() {
+    let (h, gate, entered, _log) = parked();
+    let (mut c, stats) = spawn_server(server_with(h, 256, None));
+    handshake(&mut c).await;
+
+    send(&mut c, &resp_notify(1, "/slow1", 0)).await;
+    send(&mut c, &resp_notify(3, "/slow3", FL_NOTIFY_HAS_BODY)).await;
+    send(&mut c, &body(3, FL_BODY_LAST, 0, b"x")).await;
+    send(&mut c, &req_notify(5, "/fast", 0)).await;
+    let fs = read_through(&mut c, FT_VERDICT, 5).await;
+    assert_eq!(verdict_sids(&fs), vec![5]);
+    // the fast stream's task ends just after its verdict is queued
+    wait_for("both slow handlers parked", || {
+        has(&entered, "/slow1") && has(&entered, "/slow3") && stats.requests_open() == 2
+    })
+    .await;
+    assert_eq!((stats.requests(), stats.taps()), (3, 0));
+
+    gate.close();
+    let fs = read_verdicts(&mut c, &[1, 3]).await;
+    assert_eq!(verdict_sids(&fs).len(), 2);
+    wait_for("both slow streams ended", || stats.requests_open() == 0).await;
+    drop(c);
+    all_closed(&stats).await;
+}
+
+/// A tap slot and its count in `taps_open` are taken and given back as
+/// one step. This thread takes the conn's only slot over and over and
+/// reads the gauge right after; another thread frees each slot it is
+/// handed. The gauge never counts more slots than the budget has, and
+/// once it reads 0 the slot can be taken.
+#[test]
+fn tap_slot_reuse_keeps_the_gauge_in_step() {
+    let stats = Arc::new(ServerStats::default());
+    let taps = TapBudget::new(Arc::new(Semaphore::new(1)), stats.clone());
+    let (tx, rx) = std::sync::mpsc::sync_channel::<TapSlot>(1);
+    let freer = std::thread::spawn(move || rx.into_iter().for_each(drop));
+    let t = std::time::Instant::now();
+    let (mut taken, mut most) = (0u32, 0u64);
+    while taken < 100_000 && t.elapsed() < Duration::from_secs(5) {
+        let seen_free = stats.taps_open() == 0;
+        match taps.take() {
+            Some(slot) => {
+                most = most.max(stats.taps_open());
+                taken += 1;
+                tx.send(slot).unwrap();
+            }
+            None => assert!(!seen_free, "taps_open read 0 with the slot taken"),
+        }
+    }
+    drop(tx);
+    freer.join().unwrap();
+    assert!(taken > 1000, "{taken}");
+    assert_eq!(most, 1, "taps_open over the budget");
+    assert_eq!(stats.taps_open(), 0);
+}
