@@ -1486,7 +1486,7 @@ http {{
 def test_single_process_reload_module_dropped(stack):
     """master_process off: a reload to a config without the module.
     The running config's connect retries write gauges into the unmapped
-    zone; documented in config-reference.md"""
+    zone; documented in docs/metrics.md"""
     s, proc = _single_stack(stack)
     conf = f"""
 error_log {s.root}/logs/error.log notice;

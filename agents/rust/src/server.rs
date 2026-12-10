@@ -18,7 +18,10 @@ use tokio_rustls::TlsAcceptor;
 use crate::proto::*;
 use crate::sink::{BodySink, Flow, NotifyView};
 
-/// One NOTIFY stream, as [`AgentHandler::handle`] gets it.
+/// One NOTIFY stream, as [`AgentHandler::handle`] gets it. A stream
+/// with a body that a [`BodySink`] took (see
+/// [`AgentHandler::body_sink`]) never becomes a `Request`: its sink
+/// decides it instead.
 ///
 /// An `http-response` NOTIFY flagged ASYNC is a response tap (SPEC
 /// §4.5.1): the engine copies the body without waiting for the agent.
@@ -27,10 +30,10 @@ use crate::sink::{BodySink, Flow, NotifyView};
 /// runs at once), with `ABORT` (no `handle` call), or with no further
 /// frame after the agent's verdict or a conn failure. A verdict is
 /// optional and only stops the copy: [`AgentHandler::early_verdict`] or
-/// a [`BodySink`] returning [`Flow::Stop`] can do that; the verdict
-/// `handle` returns comes after the copy ended, and the engine ignores
-/// it. A tap that finds no tap slot free is skipped; see
-/// [`crate::sink`].
+/// a [`BodySink`] returning [`Flow::Stop`] or [`Flow::Verdict`] can do
+/// that; the verdict `handle` returns comes after the copy ended, and
+/// the engine ignores it. A tap that finds no tap slot free is skipped;
+/// see [`crate::sink`].
 #[derive(Debug, Default)]
 pub struct Request {
     /// The NOTIFY message name: "http-request", or "http-response"
@@ -238,8 +241,10 @@ pub trait AgentHandler: Send + Sync + 'static {
     async fn handle(&self, req: &Request) -> Verdict;
 
     /// Opt-in early verdict (SPEC §4.2): called once per NOTIFY that
-    /// carries HAS_BODY, before the request body finishes uploading —
-    /// on the stream's own task, so it cannot stall the read loop.
+    /// carries HAS_BODY, unless a sink took the stream
+    /// ([`body_sink`](Self::body_sink)), before the request body
+    /// finishes uploading — on the stream's own task, so it cannot
+    /// stall the read loop.
     /// Return `Some` to answer immediately and close the stream (the
     /// engine stops sending BODY); `None` keeps accumulating BODY
     /// frames and calls [`handle`](Self::handle) at LAST. `req.body`
@@ -253,12 +258,14 @@ pub trait AgentHandler: Send + Sync + 'static {
         None
     }
 
-    /// Opt-in streaming path for response taps with a body. Return a
-    /// [`BodySink`] to get the tap's BODY frames as they arrive instead
-    /// of a buffered [`handle`](Self::handle) call; `None` (the default)
-    /// keeps `handle`. Offered only a tap that got a tap slot; never a
-    /// body-less tap or any other stream. Called inline on the
-    /// connection's read loop: keep it cheap. The rules (slots,
+    /// Opt-in streaming path for streams with a body. Return a
+    /// [`BodySink`] to get the stream's BODY frames as they arrive
+    /// instead of a buffered [`handle`](Self::handle) call; `None` (the
+    /// default) keeps `handle`. Offered every NOTIFY with HAS_BODY (a
+    /// response tap only once it got a tap slot), so check
+    /// `view.msg()` and `view.is_async()`: a sink replaces `handle`
+    /// and decides a request or held response itself. Called inline on
+    /// the connection's read loop: keep it cheap. The rules (slots,
     /// endings, verdicts, panics) are in [`crate::sink`].
     fn body_sink(&self, _view: &NotifyView) -> Option<Box<dyn BodySink>> {
         None
@@ -290,7 +297,8 @@ pub struct Server<H> {
     /// Per connection: request streams whose handler calls run at
     /// once (more wait for a slot); advertised as `max-streams`
     /// (default [`DEFAULT_MAX_STREAMS`]). The engine uses the smaller
-    /// of this and its own `max_streams`.
+    /// of this and its own `max_streams`. A stream a sink took holds no
+    /// slot (see [`crate::sink`]); the engine's limit bounds those.
     pub max_streams: u32,
     /// Per connection: tap slots for response taps (an `http-response`
     /// NOTIFY flagged ASYNC). `None` (the default) means twice
@@ -422,7 +430,13 @@ impl ServerStats {
 
     /// Request streams dispatched, a counter: every NOTIFY that parsed
     /// and is not a response tap (`http-request`, and `http-response`
-    /// for response inspection).
+    /// for response inspection), blocking or an async step, whether a
+    /// handler or a [`BodySink`] decides it. A stream with a body counts
+    /// as its NOTIFY parses, before
+    /// [`body_sink`](AgentHandler::body_sink) is called, so one whose
+    /// `body_sink` panics counts too. Every such NOTIFY that reaches
+    /// dispatch lands in exactly one of `requests` and
+    /// [`notify_errors`](Self::notify_errors).
     pub fn requests(&self) -> u64 {
         self.requests.load(Ordering::Relaxed)
     }
@@ -434,13 +448,17 @@ impl ServerStats {
     /// Request streams open now, a gauge: from dispatch until the
     /// stream's task ends (its verdict queued, its stream ended by an
     /// ABORT, a repeated NOTIFY or the end of its connection, or a
-    /// handler panic). A handler call already running finishes after its
-    /// connection closed, so this can be non-zero with no connection
-    /// open. So does a task still waiting for a request slot (all
-    /// `max_streams` taken by running calls): an ABORT or the end of
-    /// its connection does not wake it, it stays counted until it gets
-    /// the slot, makes the calls it still has and exits (an aborted
-    /// stream with a body: `early_verdict` only).
+    /// handler panic). A stream a [`BodySink`] took has no task: it
+    /// counts from before `body_sink` is called until its sink ended
+    /// and the verdict or ABORT that ends it was queued (a `body_sink`
+    /// panic included), or until an ABORT, a repeated NOTIFY or the end
+    /// of its connection dropped the sink. A handler call already
+    /// running finishes after its connection closed, so this can be
+    /// non-zero with no connection open. So does a task still waiting
+    /// for a request slot (all `max_streams` taken by running calls): an
+    /// ABORT or the end of its connection does not wake it, it stays
+    /// counted until it gets the slot, makes the calls it still has and
+    /// exits (an aborted stream with a body: `early_verdict` only).
     pub fn requests_open(&self) -> u64 {
         self.requests_open.load(Ordering::Relaxed)
     }
@@ -448,8 +466,11 @@ impl ServerStats {
     /// Response taps given a tap slot whose NOTIFY parsed, a counter,
     /// counted as the NOTIFY parses: before
     /// [`body_sink`](AgentHandler::body_sink) is called for a tap with a
-    /// body. Every tap NOTIFY that reaches dispatch lands in exactly one
-    /// of `taps`, [`taps_skipped`](Self::taps_skipped) and
+    /// body. Only `http-response` NOTIFYs flagged ASYNC are taps: a
+    /// blocking stream or an async request step that a sink takes holds
+    /// no tap slot and counts in [`requests`](Self::requests). Every tap
+    /// NOTIFY that reaches dispatch lands in exactly one of `taps`,
+    /// [`taps_skipped`](Self::taps_skipped) and
     /// [`notify_errors`](Self::notify_errors). One that does not is in
     /// none: a frame that cannot be decoded closes the connection before
     /// any frame of the same read is dispatched, complete ones included
@@ -467,8 +488,9 @@ impl ServerStats {
     /// [`BodySink`], or inside a handler call. A slot is freed when the
     /// tap ends: at LAST for a sink, after `handle` (or an early
     /// verdict) for a buffered tap, at an ABORT, a repeated NOTIFY, a
-    /// [`Flow::Stop`], a panic or the end of the connection. A tap
-    /// inside [`early_verdict`](AgentHandler::early_verdict) or
+    /// [`Flow::Stop`] or [`Flow::Verdict`], a panic or the end of the
+    /// connection. A tap inside
+    /// [`early_verdict`](AgentHandler::early_verdict) or
     /// [`handle`](AgentHandler::handle) keeps its slot until the call
     /// returns, so this can be non-zero with no connection open.
     pub fn taps_open(&self) -> u64 {
@@ -832,14 +854,26 @@ where
     }
 }
 
+/// Append `v` for `sid` to `out`: a bare allow from its pre-encoded
+/// payload, anything else marshalled.
+fn push_verdict(out: &mut Vec<u8>, sid: u64, v: &Verdict) {
+    if v.is_plain_allow() {
+        push_allow_verdict(out, sid);
+    } else {
+        encode_frame_into(out, FT_VERDICT, FL_FIN, sid, 0, &v.marshal());
+    }
+}
+
+/// Append an agent ABORT for `sid` to `out`: the engine fails the
+/// stream as `xngin_fail` says.
+fn push_abort(out: &mut Vec<u8>, sid: u64) {
+    encode_frame_into(out, FT_ABORT, 0, sid, 0, &[]);
+}
+
 fn send_verdict(wtx: &mpsc::UnboundedSender<Vec<u8>>, sid: u64,
                 v: Verdict) {
     let mut out = Vec::new();
-    if v.is_plain_allow() {
-        push_allow_verdict(&mut out, sid);
-    } else {
-        encode_frame_into(&mut out, FT_VERDICT, FL_FIN, sid, 0, &v.marshal());
-    }
+    push_verdict(&mut out, sid, &v);
     let _ = wtx.send(out);
 }
 
@@ -1000,11 +1034,50 @@ async fn stream_task<H>(
     send_verdict(&wtx, sid, v);
 }
 
-/// A tap's body sink; sinks are owned by the read loop alone (no lock).
+/// What kind of stream a sink serves; it decides what the stream's end
+/// sends (see [`sink_answer`]).
+///
+/// A tap counts in [`ServerStats::taps_open`] through its slot; the
+/// other kinds are request streams and hold their count in
+/// [`ServerStats::requests_open`] (see [`SinkKind::release`]).
+enum SinkKind {
+    /// A response tap, holding its tap slot until the sink ends: no
+    /// verdict is due; one before `LAST` only stops the engine's copy.
+    Tap { _slot: TapSlot },
+    /// A blocking request or held response: the engine waits for the
+    /// verdict; a sink that fails ends it with ABORT.
+    Blocking(Held),
+    /// An async request step: a verdict releases the stream early and is
+    /// logged; a sink that fails sends an allow with reason
+    /// [`SINK_FAILED`], so the log tells it from a clean scan.
+    AsyncStep(Held),
+}
+
+impl SinkKind {
+    /// After the stream's end queued its frame in the read pass's
+    /// output: a tap's slot is freed now (whoever reads the frame finds
+    /// it free), a request stream's `requests_open` hold goes to
+    /// `answered`, which the read loop drops once it handed the output
+    /// to the writer, as a buffered stream's task drops its hold after
+    /// queueing its verdict.
+    fn release(self, answered: &mut Vec<Held>) {
+        match self {
+            SinkKind::Tap { .. } => {}
+            SinkKind::Blocking(open) | SinkKind::AsyncStep(open) => answered.push(open),
+        }
+    }
+}
+
+/// The `reason` of the allow that ends an async step whose sink failed:
+/// it shows in `$xngin_reason`.
+const SINK_FAILED: &str = "sink-failed";
+
+/// An open body sink; sinks are owned by the read loop alone (no lock).
 struct OpenSink {
     sink: Box<dyn BodySink>,
-    /// the tap's slot, freed when the sink ends
-    _tap: TapSlot,
+    kind: SinkKind,
+    /// the NOTIFY carried `body-truncated`
+    notify_truncated: bool,
 }
 
 /// A conn's open sinks. When the conn ends, each is dropped on its own
@@ -1033,7 +1106,8 @@ fn guarded<T>(f: impl FnOnce() -> T) -> Option<T> {
     std::panic::catch_unwind(AssertUnwindSafe(f)).ok()
 }
 
-/// Drop an ended sink, freeing its tap slot; a panicking `Drop` is
+/// Drop an ended sink that sends nothing, freeing its tap slot or its
+/// count in [`ServerStats::requests_open`]; a panicking `Drop` is
 /// caught too.
 fn end_sink(sink: OpenSink) {
     let _ = guarded(move || drop(sink));
@@ -1041,7 +1115,7 @@ fn end_sink(sink: OpenSink) {
 
 /// End whatever `sid` had (ABORT, or a NOTIFY reusing the sid): an open
 /// sink is dropped, a buffered stream's task wakes to nothing. A tap
-/// slot either held is free when this returns.
+/// slot either held is free when this returns. Sends nothing.
 fn end_stream(sinks: &mut Sinks, streams: &Streams, sid: u64) {
     if let Some(old) = sinks.0.remove(&sid) {
         end_sink(old);
@@ -1049,10 +1123,59 @@ fn end_stream(sinks: &mut Sinks, streams: &Streams, sid: u64) {
     streams.lock().unwrap().remove(&sid);
 }
 
+/// How a sink stream ended, for the one frame its end sends.
+enum Outcome {
+    /// `Stop`, or `finish` returned `None`
+    Allow,
+    Verdict(Box<Verdict>),
+    /// a panic in the sink's code, its `Drop` included
+    Failed,
+}
+
+/// The one frame that ends a sink stream before its `LAST` (a tap) or
+/// at any point (a blocking stream or an async step); the rules are
+/// the [`crate::sink`] tables. A sink cannot send the BODY frames a
+/// `body_stream` verdict announces: on a blocking stream, which would
+/// wait for them, it fails; an async step's verdict goes out without
+/// the flag, as the engine reads none there.
+fn sink_answer(out: &mut Vec<u8>, sid: u64, kind: &SinkKind, o: Outcome) {
+    match (kind, o) {
+        // its fields ignored: the allow only stops the copy
+        (SinkKind::Tap { .. }, _) | (_, Outcome::Allow) => push_allow_verdict(out, sid),
+        (SinkKind::Blocking(_), Outcome::Verdict(v)) if !v.body_stream => {
+            push_verdict(out, sid, &v)
+        }
+        (SinkKind::Blocking(_), _) => push_abort(out, sid),
+        (SinkKind::AsyncStep(_), Outcome::Verdict(mut v)) => {
+            v.body_stream = false;
+            push_verdict(out, sid, &v)
+        }
+        (SinkKind::AsyncStep(_), Outcome::Failed) => {
+            let v = Verdict {
+                reason: Some(SINK_FAILED.into()),
+                ..Verdict::allow()
+            };
+            push_verdict(out, sid, &v)
+        }
+    }
+}
+
 /// Feed one BODY frame to the sink of `sid`; false when the sid has no
-/// sink. The sink ends at LAST, at [`Flow::Stop`] or on a panic; a
-/// stop before LAST appends the allow that stops the copy to `out`.
-fn feed_sink(sinks: &mut Sinks, out: &mut Vec<u8>, sid: u64, flags: u32, payload: &[u8]) -> bool {
+/// sink. The sink ends at LAST, at [`Flow::Stop`] or [`Flow::Verdict`]
+/// or on a panic; it is dropped before anything is sent.
+///
+/// A tap gets [`sink_answer`]'s frame only before LAST (none after:
+/// the engine freed the tap once it queued LAST); a blocking or
+/// async-step stream gets it on the LAST frame too. The ended stream's
+/// count is released as [`SinkKind::release`] says.
+fn feed_sink(
+    sinks: &mut Sinks,
+    out: &mut Vec<u8>,
+    answered: &mut Vec<Held>,
+    sid: u64,
+    flags: u32,
+    payload: &[u8],
+) -> bool {
     let Entry::Occupied(mut e) = sinks.0.entry(sid) else {
         return false;
     };
@@ -1063,21 +1186,36 @@ fn feed_sink(sinks: &mut Sinks, out: &mut Vec<u8>, sid: u64, flags: u32, payload
     } else {
         guarded(|| e.get_mut().sink.chunk(payload))
     };
-    match flow {
-        Some(Flow::Continue) if !last => {}
+    if matches!(flow, Some(Flow::Continue)) && !last {
+        return true;
+    }
+    let OpenSink {
+        sink,
+        kind,
+        notify_truncated,
+    } = e.remove();
+    let outcome = match flow {
         Some(Flow::Continue) => {
-            // no verdict: the engine freed the tap once it queued LAST
-            let OpenSink { sink, _tap } = e.remove();
-            let _ = guarded(move || sink.finish(flags & FL_BODY_TRUNCATED != 0));
-        }
-        // Stop or a panic
-        Some(Flow::Stop) | None => {
-            end_sink(e.remove());
-            if !last {
-                push_allow_verdict(out, sid);
+            let truncated = notify_truncated || flags & FL_BODY_TRUNCATED != 0;
+            // `finish` owns the sink: a panicking `Drop` is its panic
+            match guarded(move || sink.finish(truncated)) {
+                Some(Some(v)) => Outcome::Verdict(Box::new(v)),
+                Some(None) => Outcome::Allow,
+                None => Outcome::Failed,
             }
         }
+        // Stop, a verdict or a panic: the sink is dropped before
+        // anything is sent, and a panicking `Drop` fails the stream
+        flow => match (guarded(move || drop(sink)), flow) {
+            (None, _) | (_, None) => Outcome::Failed,
+            (Some(()), Some(Flow::Verdict(v))) => Outcome::Verdict(v),
+            (Some(()), Some(_)) => Outcome::Allow,
+        },
+    };
+    if !(last && matches!(kind, SinkKind::Tap { .. })) {
+        sink_answer(out, sid, &kind, outcome);
     }
+    kind.release(answered);
     true
 }
 
@@ -1087,68 +1225,113 @@ const READ_CHUNK: usize = 64 * 1024;
 /// Spare read capacity below which the buffer grows by [`READ_CHUNK`].
 const READ_LOW_WATER: usize = 16 * 1024;
 
-/// What [`admit_tap`] left for the read loop to do with a tap.
-enum TapAdmit {
-    /// Nothing: skipped, given a sink, or ended by a `body_sink` panic.
+/// What [`admit`] left for the read loop to do with a NOTIFY.
+enum Admit {
+    /// Nothing: a skipped tap, a sink, or a `body_sink` panic.
     Done,
-    /// The buffered path, holding the tap's slot; `counted`: already
-    /// in [`ServerStats::taps`] (its NOTIFY parsed here).
-    Buffered { slot: TapSlot, counted: bool },
+    /// The buffered path, with what [`admit`] took for the stream.
+    Buffered(Pending),
 }
 
-/// Admit a response tap at its NOTIFY (`notify` = its payload). It
-/// takes a slot now, never waiting (the read loop must not block), or
-/// is skipped: a plain allow stops the engine's copy, and its BODY
-/// frames find no stream. A tap with a body whose NOTIFY parses counts
-/// in [`ServerStats::taps`] at once, then is offered a sink; any other
-/// tap is counted (or dropped) by the buffered path.
-fn admit_tap<H: AgentHandler>(
+/// A stream [`admit`] leaves to the buffered path.
+enum Pending {
+    /// Not counted yet: a NOTIFY without a body, or one the view could
+    /// not read; the buffered path counts it once its NOTIFY parses. A
+    /// tap brings its slot.
+    Uncounted(Option<TapSlot>),
+    /// Counted here, as its NOTIFY parsed before `body_sink` declined
+    /// it: in [`ServerStats::taps`] with its slot, or in
+    /// [`ServerStats::requests`] with its `requests_open` hold (the
+    /// [`SinkKind`] a sink would have got).
+    Counted(SinkKind),
+}
+
+/// The NOTIFY's `body-truncated`, read as [`build_request`] does: the
+/// last one counts, and only a `true` BOOL sets it.
+fn notify_says_truncated(view: &NotifyView) -> bool {
+    view.fields()
+        .filter(|(k, _)| *k == b"body-truncated")
+        .last()
+        .is_some_and(|(_, v)| matches!(v, ValueRef::Bool(true)))
+}
+
+/// Admit a NOTIFY (`notify` = its payload). A response tap takes a tap
+/// slot now, never waiting (the read loop must not block), or is
+/// skipped: a plain allow stops the engine's copy, and its BODY frames
+/// find no stream. Any stream with a body is then offered a sink; only
+/// a tap's holds a slot, as sink code runs on the read loop and never
+/// waits for one. A `body_sink` panic ends the stream as a failed sink
+/// does ([`sink_answer`]).
+///
+/// A stream with a body whose NOTIFY the view reads is counted at once,
+/// before `body_sink` runs: in [`ServerStats::taps`] (a tap) or in
+/// [`ServerStats::requests`] and `requests_open` (any other stream), so
+/// a `body_sink` panic still counts. Any other stream is counted (or
+/// dropped) by the buffered path.
+fn admit<H: AgentHandler>(
     handler: &H,
     taps: &TapBudget,
     sinks: &mut Sinks,
     out: &mut Vec<u8>,
+    answered: &mut Vec<Held>,
     h: &FrameHdr,
     notify: Bytes,
-) -> TapAdmit {
+) -> Admit {
     let stats = &taps.stats;
-    let Some(slot) = taps.take() else {
-        stats.count_skipped_tap();
-        push_allow_verdict(out, h.sid);
-        return TapAdmit::Done;
+    let tap = if is_tap(h.flags, &notify) {
+        let Some(slot) = taps.take() else {
+            stats.count_skipped_tap();
+            push_allow_verdict(out, h.sid);
+            return Admit::Done;
+        };
+        Some(slot)
+    } else {
+        None
     };
     if h.flags & FL_NOTIFY_HAS_BODY == 0 {
-        return TapAdmit::Buffered {
-            slot,
-            counted: false,
-        };
+        return Admit::Buffered(Pending::Uncounted(tap));
     }
     // a malformed NOTIFY goes on to the buffered path, which drops it
     let Ok(view) = NotifyView::shared(notify, h.flags) else {
-        return TapAdmit::Buffered {
-            slot,
-            counted: false,
-        };
+        return Admit::Buffered(Pending::Uncounted(tap));
     };
-    // counted before the call: the tap has its slot and a parsed
-    // NOTIFY while body_sink runs. The buffered path's parse takes
-    // what the view took (NotifyView::layout), so it cannot then fail
-    stats.count_tap();
+    // counted before the call: the stream holds its slot or count and
+    // has a parsed NOTIFY while body_sink runs. The buffered path's
+    // parse takes what the view took (NotifyView::layout), so it cannot
+    // then fail
+    let kind = match tap {
+        Some(_slot) => {
+            stats.count_tap();
+            SinkKind::Tap { _slot }
+        }
+        None => {
+            stats.count_request();
+            let open = Held::new(stats, |s| &s.requests_open);
+            if view.is_async() {
+                SinkKind::AsyncStep(open)
+            } else {
+                SinkKind::Blocking(open)
+            }
+        }
+    };
     match guarded(|| handler.body_sink(&view)) {
         Some(Some(sink)) => {
-            sinks.0.insert(h.sid, OpenSink { sink, _tap: slot });
-            TapAdmit::Done
+            let open = OpenSink {
+                sink,
+                kind,
+                notify_truncated: notify_says_truncated(&view),
+            };
+            sinks.0.insert(h.sid, open);
         }
         // declined: the buffered path
-        Some(None) => TapAdmit::Buffered {
-            slot,
-            counted: true,
-        },
-        // panicked: the tap ends, its slot freed
+        Some(None) => return Admit::Buffered(Pending::Counted(kind)),
+        // panicked: the stream ends
         None => {
-            push_allow_verdict(out, h.sid);
-            TapAdmit::Done
+            sink_answer(out, h.sid, &kind, Outcome::Failed);
+            kind.release(answered);
         }
     }
+    Admit::Done
 }
 
 pub(crate) async fn conn<H>(sock: Box<dyn Io>, handler: Arc<H>, cfg: Arc<ConnCfg>)
@@ -1200,6 +1383,9 @@ pub(crate) async fn conn_with_streams<H>(
     let mut sinks = Sinks::default();
     // frames produced by one read pass, handed to the writer at once
     let mut out: Vec<u8> = Vec::new();
+    // `requests_open` holds of the sink streams `out` answers, dropped
+    // once `out` went to the writer
+    let mut answered: Vec<Held> = Vec::new();
     let mut buf = BytesMut::with_capacity(READ_CHUNK);
 
     loop {
@@ -1269,7 +1455,7 @@ pub(crate) async fn conn_with_streams<H>(
                 }
                 FT_ABORT => end_stream(&mut sinks, &streams, h.sid),
                 FT_BODY => {
-                    if feed_sink(&mut sinks, &mut out, h.sid, h.flags, payload) {
+                    if feed_sink(&mut sinks, &mut out, &mut answered, h.sid, h.flags, payload) {
                         continue;
                     }
                     let mut map = streams.lock().unwrap();
@@ -1292,14 +1478,17 @@ pub(crate) async fn conn_with_streams<H>(
                     // a repeated NOTIFY replaces what the sid had, and
                     // its tap slot is free before this one takes one
                     end_stream(&mut sinks, &streams, h.sid);
-                    let (tap, counted) = if is_tap(h.flags, payload) {
-                        let notify = chunk.slice(range);
-                        match admit_tap(&*handler, &taps, &mut sinks, &mut out, &h, notify) {
-                            TapAdmit::Done => continue,
-                            TapAdmit::Buffered { slot, counted } => (Some(slot), counted),
-                        }
-                    } else {
-                        (None, false)
+                    let pending = match admit(
+                        &*handler,
+                        &taps,
+                        &mut sinks,
+                        &mut out,
+                        &mut answered,
+                        &h,
+                        chunk.slice(range),
+                    ) {
+                        Admit::Done => continue,
+                        Admit::Buffered(pending) => pending,
                     };
                     let req = match parse_notify(payload) {
                         Ok((msg, kvs)) => build_request(msg, kvs, h.flags),
@@ -1311,18 +1500,24 @@ pub(crate) async fn conn_with_streams<H>(
                     };
                     // a request stream waits for a request slot per
                     // handler call; a tap holds its tap slot instead
-                    let rs = if tap.is_some() {
-                        if !counted {
+                    let (tap, open) = match pending {
+                        Pending::Uncounted(Some(slot)) => {
                             cfg.stats.count_tap();
+                            (Some(slot), None)
                         }
-                        None
-                    } else {
-                        cfg.stats.count_request();
-                        Some(ReqStream {
-                            sem: sem.clone(),
-                            _open: Held::new(&cfg.stats, |s| &s.requests_open),
-                        })
+                        Pending::Uncounted(None) => {
+                            cfg.stats.count_request();
+                            (None, Some(Held::new(&cfg.stats, |s| &s.requests_open)))
+                        }
+                        Pending::Counted(SinkKind::Tap { _slot }) => (Some(_slot), None),
+                        Pending::Counted(SinkKind::Blocking(open) | SinkKind::AsyncStep(open)) => {
+                            (None, Some(open))
+                        }
                     };
+                    let rs = open.map(|_open| ReqStream {
+                        sem: sem.clone(),
+                        _open,
+                    });
                     if h.flags & FL_NOTIFY_HAS_BODY != 0 {
                         let (tx, rx) = oneshot::channel();
                         streams.lock().unwrap().insert(
@@ -1363,6 +1558,7 @@ pub(crate) async fn conn_with_streams<H>(
         if !out.is_empty() {
             let _ = wtx.send(std::mem::take(&mut out));
         }
+        answered.clear();
         if discon {
             return;
         }
@@ -1388,6 +1584,8 @@ fn build_request(msg: String, kvs: Vec<(String, Value)>,
                     }
                 }
             }
+            // keep in step with `notify_says_truncated`, which reads
+            // the same rule off a sink's NOTIFY
             "body-truncated" => {
                 req.body_truncated = matches!(v, Value::Bool(true));
             }

@@ -3,7 +3,8 @@
 ## Layout
 - `SPEC.md` — XNAP wire protocol spec (normative, read first)
 - `module/` — ngx_http_xngin_module (C, no external deps), plus
-  `prometheus_xngin.conf` (Angie `prometheus_template`, not compiled)
+  `prometheus_xngin.conf` (Angie `prometheus_template`, not compiled);
+  a new counter or gauge also gets its row in `docs/metrics.md`
 - `ssl-fingerprint/` — standalone patch-free JA4/h2 fingerprint .so
   pair (phuslu/nginx-ssl-fingerprint parity minus JA3); see gotchas
 - `agents/go/` — xngin-go SDK + `cmd/edge-guard` (ACL + rate-limit agent)
@@ -13,7 +14,9 @@
   `examples/leak_watch/` (response-tap agent: phrase/regex list hits
   in decoded bodies logged as JSON lines; SIGHUP reloads the list,
   `--check-config` checks a start's flags; `metrics.rs` = Prometheus
-  collector + blocking `/metrics` server; see its README). Tests:
+  collector + blocking `/metrics` server; see its README) +
+  `examples/sink_gate.rs` (body-sink deny/panic example; fixture for
+  `test/cases/test_sdk_sink.py`). Tests:
   `tests/leak_watch_*.rs` (include the example's modules by
   `#[path]`), `tests/server_stats.rs` (`ServerStats` through a real
   `Server::listen`), shared fixtures in `tests/common/` (`tls.rs`:
@@ -227,6 +230,11 @@ python3 -m pytest test/cases -q
   route bodies through BODY frames/echo, not the verdict.
 - stub_agent stats flush every 0.5s — poll `stats()` or sleep 0.7s+ in
   tests; don't assert on stats immediately after a request.
+- `XNGIN_FAILED_LOGS=<dir>` makes test/cases copy a failed test's
+  tmp_path files (nginx error.log, agent/backend logs, nginx.conf) to
+  `<dir>/<test id>-<hash>/` after its teardown; the integration CI jobs
+  set it and upload the dir as `failed-test-logs*-<attempt>` when they
+  fail — read those first on a CI-only flake.
 - `ngx_http_read_client_request_body` takes a `r->main->count` ref that
   stock callers release when the *content*-phase checker finalizes
   NGX_DONE. The *access*-phase checker does not finalize NGX_DONE —
@@ -445,7 +453,10 @@ python3 -m pytest test/cases -q
   Not fixable in userspace: nodelay, keepalive counts, max_streams and
   runtime flavor all measured flat. Diagnose transport-vs-agent gaps
   with `cargo test --test direct_bench -- --ignored` (XNAP_ADDR/CONNS/
-  INFLIGHT env) bypassing nginx.
+  INFLIGHT env) bypassing nginx; XNAP_BODY=N sends POST NOTIFYs with
+  HAS_BODY, then the N-byte body in BODY frames split at the
+  negotiated max-frame-size (last one BODY|LAST), the only bench that
+  drives the body-carrying (sink offer) path.
 - QUIC + `worker_processes >1` on loopback is flaky: datagrams landing
   on the wrong worker are forwarded via socketpairs with ms-level
   stalls and occasional client-visible timeouts (~40% of aioquic conns
@@ -562,7 +573,15 @@ python3 -m pytest test/cases -q
   real h1 chunked POST; hyper-h2 is pip-installed for h2c clients;
   `go_agent=[bin, "--listen", "{listen}"]` slots a foreign agent
   binary into a stack() lane (mini_waf fixture builds via
-  `cargo build --release --example mini_waf`).
+  `cargo build --release --example mini_waf`). The mini_waf and
+  leak_watch fixtures look for the binary under `agents/rust/target`
+  whatever `CARGO_TARGET_DIR` says (sink_gate's honours it): with it
+  set they skip, fail or run a stale binary, so unset it for pytest.
+- Held responses (`xngin_response on`) reach the agent per nginx body
+  buffer: the event pipe keeps a part-filled buffer until it fills or
+  the upstream body ends, so an early (sink) deny is early per buffer,
+  not per byte. A test of an early held deny must put the marker in
+  buffers the upstream's first part fills (test_sdk_sink sends 64 KB).
 - `xngin_body_uninspectable deny|pass` (default deny): over-cap bodies
   → 413 (up front when declared, mid-read for chunked/undeclared);
   pass streams a body_max prefix + LAST|TRUNCATED. Agents with body

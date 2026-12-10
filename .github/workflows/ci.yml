@@ -67,6 +67,7 @@ jobs:
       # tests that need cargo or an encoder fail here instead of
       # skipping (test_leak_watch.py)
       XNGIN_REQUIRE_CARGO: "1"
+      XNGIN_FAILED_LOGS: ${{ github.workspace }}/failed-test-logs
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -110,6 +111,13 @@ jobs:
         run: python3 -m pytest test/cases -q -rfEsxX -n 4 --dist load -m 'not serial'
       - if: ${{ !cancelled() && (steps.par.outcome == 'success' || steps.par.outcome == 'failure') }}
         run: python3 -m pytest test/cases -q -rfEsxX -m serial
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: failed-test-logs-${{ github.run_attempt }}
+          path: ${{ env.XNGIN_FAILED_LOGS }}
+          if-no-files-found: ignore
+          retention-days: 14
 
   # The same suite on nginx forks: Angie keeps some core structures
   # in its own shape, freenginx numbers its versions on its own (see
@@ -130,6 +138,7 @@ jobs:
     env:
       XNGIN_NGINX_BIN: ${{ github.workspace }}/install/sbin/${{ matrix.bin }}
       XNGIN_MODULE_SO: ${{ github.workspace }}/${{ matrix.src }}/objs/ngx_http_xngin_module.so
+      XNGIN_FAILED_LOGS: ${{ github.workspace }}/failed-test-logs
       XNGIN_REQUIRE_CARGO: "1"
     steps:
       - uses: actions/checkout@v6
@@ -163,6 +172,13 @@ jobs:
         run: python3 -m pytest test/cases -q -rfEsxX -n 4 --dist load -m 'not serial'
       - if: ${{ !cancelled() && (steps.par.outcome == 'success' || steps.par.outcome == 'failure') }}
         run: python3 -m pytest test/cases -q -rfEsxX -m serial
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: failed-test-logs-${{ matrix.name }}-${{ github.run_attempt }}
+          path: ${{ env.XNGIN_FAILED_LOGS }}
+          if-no-files-found: ignore
+          retention-days: 14
 
   # Line/branch/function coverage of module/ from the integration
   # suite: gcov counters from a --coverage -O0 build, reported with
@@ -263,6 +279,7 @@ jobs:
       XNGIN_NGINX_BIN: ${{ github.workspace }}/install/sbin/nginx
       XNGIN_MODULE_SO: ${{ github.workspace }}/nginx-1.31.8/objs/ngx_http_xngin_module.so
       XNGIN_REQUIRE_CARGO: "1"
+      XNGIN_FAILED_LOGS: ${{ github.workspace }}/failed-test-logs
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -377,6 +394,13 @@ jobs:
         with:
           name: asan-logs
           path: ${{ env.ASAN_LOG_DIR }}
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: failed-test-logs-asan-${{ github.run_attempt }}
+          path: ${{ env.XNGIN_FAILED_LOGS }}
+          if-no-files-found: ignore
+          retention-days: 14
 
   # Same suite against nginx + module built with AWS-LC (static) via
   # test/awslc/build.sh, including --with-http_v3_module: AWS-LC has
@@ -393,6 +417,7 @@ jobs:
       NGINX_VER: 1.31.8
       XNGIN_AWSLC_WORK: ${{ github.workspace }}/awslc-work
       XNGIN_REQUIRE_CARGO: "1"
+      XNGIN_FAILED_LOGS: ${{ github.workspace }}/failed-test-logs
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -445,3 +470,10 @@ jobs:
         run: python3 -m pytest test/cases -q -rfEsxX -n 4 --dist load -m 'not serial'
       - if: ${{ !cancelled() && (steps.par.outcome == 'success' || steps.par.outcome == 'failure') }}
         run: python3 -m pytest test/cases -q -rfEsxX -m serial
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: failed-test-logs-awslc-${{ github.run_attempt }}
+          path: ${{ env.XNGIN_FAILED_LOGS }}
+          if-no-files-found: ignore
+          retention-days: 14

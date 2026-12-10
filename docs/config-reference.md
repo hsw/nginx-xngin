@@ -60,7 +60,7 @@ xngin_ban_zone bans:1m;         # shm zone for CONTROL-pushed bans;
 | `xngin_header_include <name> …` | — | header allowlist for NOTIFY `headers`/`req-headers` KVLs (several names per directive, repeatable; when set, only listed names are sent; a level with its own list replaces the inherited one). The response `headers` KVL always carries `content-encoding` when the response has one, listed or not — the agent needs it to decode the body; one added by `add_header` or a filter after xngin is not seen (SPEC §4.5) |
 | `xngin_header_exclude <name> …` | — | header blocklist (several names per directive, repeatable; a level with its own list replaces the inherited one); use to strip `cookie`, `authorization`, etc. before they cross to remote agents. Excluding `content-encoding` does not remove it from the response `headers` KVL when the response has one (limits: SPEC §4.5) |
 | `xngin_internal on\|off` | on | governs access-phase inspection of subrequests and internal redirects: `on` (default) inspects them like main requests; `off` skips them — prevents double-counting rate-limit decisions on `error_page`/`try_files` hops. Under `off` the main request is inspected, also after a `rewrite` that lets it reach the access phase (`last`, `break` or no flag, at server or location level); skipped are internal redirects of any origin (e.g. `error_page`, a `try_files` fallback, `index`, `X-Accel-Redirect`, a named location, `post_action`, njs `r.internalRedirect()`), also when the new location rewrites the request again, and subrequests (`auth_request`, `mirror`, SSI includes). Under either value a `rewrite … redirect\|permanent` or a rewrite-phase `return` answers before the access phase, so that request is not inspected. `off` assumes the location before the hop already inspected the request: one that reaches an xngin location only through a hop from a location without xngin is never inspected. `xngin_enable` at server level closes that gap only for requests that reach the access phase: an `error_page` hop out of a rewrite-phase `return` still leaves the request uninspected. A skipped hop keeps the response handling of its target location, as under `on`: the same hold eligibility (an `xngin_response on` target holds the response; a `post_action` response is header-only and never held) and `Range` handling per `xngin_res_range`. The main request is told from a hop by a mark set in the post-read phase; a third-party post-read handler that runs before it and ends the phase (returns `NGX_OK`) makes `off` skip rewritten requests too. Subrequest *output* is never response-inspected regardless (see `xngin_response`) |
-| `xngin_status [json\|prometheus]` | — | installs a status content handler on its location (server, location): the instance-wide group counters, agent gauges and verdict-cache counters, as JSON (no argument or `json`, also this worker's agent conns) or in the Prometheus text format (`prometheus`). See *Status and metrics*. Usage: `location = /xngin-status { xngin_status; }` |
+| `xngin_status [json\|prometheus]` | — | installs a status content handler on its location (server, location): the instance-wide group counters, agent gauges and verdict-cache counters, as JSON (no argument or `json`, also this worker's agent conns) or in the Prometheus text format (`prometheus`). See [metrics.md](metrics.md). Usage: `location = /xngin-status { xngin_status; }` |
 
 **`proxy_request_buffering` interaction**: when `xngin_body_inspect` is
 on, the engine performs its own buffered body read (the agent verdict
@@ -224,7 +224,8 @@ reports the tap), and no client byte waits for the agent.
   prefix: the body is longer than `xngin_res_body_max`, the tap was open
   `xngin_tap_timeout` (default 10s; `xngin_timeout` does not apply),
   file-backed bytes follow, a copy at the upstream input ended with
-  fewer bytes than the upstream declared, or the conn's send queue
+  fewer bytes than the upstream declared and no upstream error, or the
+  conn's send queue
   reached its `send_queue` mark (half of it on a group that also serves
   request inspection or hold). `ABORT` when the request ends first (a
   copy at the upstream input ends `LAST` instead once the upstream
@@ -248,7 +249,10 @@ reports the tap), and no client byte waits for the agent.
   `sendfile off`). A slow upstream keeps it open, up to
   `xngin_tap_timeout`. A copy that
   ends with fewer bytes than the upstream declared (`proxy_method HEAD`
-  for a client's `GET`) ends `LAST|TRUNCATED`, reason `file`. When the
+  for a client's `GET`) ends `LAST|TRUNCATED`, reason `file`, when
+  nginx saw no upstream error; after one it ends `ABORT` when the
+  request ends, or `LAST|TRUNCATED`, reason `timeout`, if
+  `xngin_tap_timeout` comes first. When the
   client leaves and nginx goes on with the fetch (a cacheable or
   stored response), the copy goes on too and ends `LAST` with the
   whole fetched body, so the agent can see more than the client got;
@@ -307,7 +311,8 @@ reports the tap), and no client byte waits for the agent.
     tap counts as `queue`, when it cannot be queued as `aborted`), and
     the agent's truncated flag, which marks every truncation reason.
     Reason `file` also marks a copy at the upstream input that ends
-    without the bytes the upstream declared, and a `FULL_BODY` tap
+    without the bytes the upstream declared and without an upstream
+    error, and a `FULL_BODY` tap
     whose upstream input could not be hooked (no memory, or nginx ended
     the upstream before its input filter init): the source side had no
     bytes for the tap.
@@ -360,265 +365,8 @@ reports the tap), and no client byte waits for the agent.
 - `xngin_status` per group: `tap_sent` (taps opened), `tap_trunc`
   (ended `LAST|TRUNCATED`, split by reason into `tap_trunc_cap`,
   `tap_trunc_file`, `tap_trunc_queue`, `tap_trunc_timeout`),
-  `tap_dropped` (skipped); per request: `$xngin_tap`. See *Status and
-  metrics*.
-
-## Status and metrics
-
-`xngin_status` installs a content handler on its location: JSON with no
-argument or `json`, the Prometheus text format 0.0.4 with `prometheus`
-(`Content-Type: text/plain; version=0.0.4; charset=utf-8`); any other
-argument fails the configuration. It answers GET and HEAD; other methods
-get 405, and a request body is read and discarded. Restrict access as
-for `stub_status`:
-
-```nginx
-location = /xngin-status  { xngin_status;            allow 127.0.0.1; deny all; }
-location = /xngin-metrics { xngin_status prometheus; allow 127.0.0.1; deny all; }
-```
-
-**Instance-wide.** The group counters and agent gauges live in a shared
-memory zone the module adds when at least one `xngin_agent_group` is
-configured. Every worker counts into it, so whichever worker answers
-reports the whole nginx instance: one scrape target per instance is
-enough. A counted event costs one atomic increment; a gauge is a plain
-store into the worker's own slot. The zone is named `xngin_stats`: with
-an agent group configured, any other zone of that name
-(`xngin_cache_zone` and `xngin_ban_zone` included) fails the
-configuration ("already declared for a different use"). Without an
-agent group there
-is no zone: JSON lists no groups, and the Prometheus output has only the
-verdict-cache families (an empty body without `xngin_cache_zone`). The
-verdict-cache counters live in the cache zone and were instance-wide
-already.
-
-**Restart and reload.** A restart (stop and start, or a binary upgrade)
-starts every counter from zero. A reload keeps each group's counters
-under its name:
-
-- when the zone size stays the same nginx keeps the zone, and old
-  workers still draining count into the same counters as the new ones.
-  The size is three times the memory pages of each group's and each
-  agent's entry; an entry holds the group name (and the agent's
-  address), so the size follows the number of groups and agents, and a
-  name or address long enough to need one more page (with 4 KiB pages:
-  a group name past about 2800 bytes, a group name and address past
-  about 4000 together) changes it too. A rename or a reorder within
-  those lengths keeps it;
-- with a group or agent added or removed, or a name crossing such a
-  length, the zone is made anew at its new size: the counters are
-  copied over by group name at the reload, and what old workers count
-  after that is lost;
-- a renamed group starts from zero, the others keep their counts. A
-  name that returns after an earlier rename may resume its old counts,
-  while the zone still holds them.
-
-Prometheus `rate()` and `increase()` treat a drop to zero as a counter
-reset.
-
-Agent gauges are kept per agent: group name, place in the group and
-address. While old workers drain after a reload that keeps the zone and
-the agent, their conns count too, so `conns_ready` can exceed the steady
-value until they exit. After a rename, a reorder, an address change or a
-new zone size, old workers' conns are left out of the new view. A worker
-that dies without exiting (killed, crashed) cannot release its slot: the
-next status read skips and frees it, so its conns drop out. A slot is
-known by its pid only: while another process runs under the dead
-worker's pid, its last values still count (a new worker with that pid
-takes the slot over and starts it from zero).
-
-Counts can go astray, but never the zone's memory, in two rare cases:
-several reloads in quick succession, before a generation's workers have
-started, can let such a worker count into another group's or agent's
-entry until it exits; and a status read that frees a dead worker's slot
-just as a new worker reuses that pid can leave two workers on one slot.
-
-Each agent has `NGX_MAX_PROCESSES` (1024) slots, shared by the workers
-of every generation still running. A worker that finds none free logs
-a `warn` and its conns are left out of the gauges; its own status
-shows that agent as `"stats":false` (no Prometheus series). One that
-gets no slot for any agent of a group also leaves its counts for that
-group out, and its own status shows the group so too.
-
-**No room.** The zone keeps room for the counters of names old workers
-may still use. A reload that needs more (many renames or reorders while
-old workers drain long requests) still takes: what does not fit is
-logged at `warn` and left out. Such a group or agent shows
-`"stats":false` in JSON, without its counter or gauge keys, and has no
-Prometheus series; requests through it are served as usual. A later
-reload with room brings them back; what such a group counted meanwhile
-is not reported.
-
-**`master_process off`.** A reload in single-process mode leaves the
-running configuration in charge: nginx keeps its agent and client
-connections and starts none for the new one, yet unmaps the old zone
-when the new configuration resizes or drops it. So from the first
-reload on, the running configuration counts into nothing: its groups
-and agents show `"stats":false` and have no Prometheus series until
-nginx is restarted. Angie's API tree and `prometheus xngin;` show the
-new configuration instead, which serves no requests: its groups with
-the counts frozen at the reload, its agents at zero. Do not drop `load_module` of xngin in such
-a reload: no xngin code runs then to take the running configuration off
-the zone, and nginx crashes at its next agent connect, ping or
-counted request. With a master process reloads behave as above.
-
-**JSON** (`xngin_status;`):
-
-```json
-{"worker":4242,
- "groups":[{"name":"waf","shed":0,"held":2,"held_timeout":0,
-   "tap_sent":120,"tap_trunc":7,"tap_trunc_cap":5,"tap_trunc_file":0,
-   "tap_trunc_queue":2,"tap_trunc_timeout":0,"tap_dropped":1,
-   "control_dropped":0,
-   "agents":[{"addr":"unix:/run/xngin/waf.sock","conns_ready":8,
-     "conns_down":0,"streams":3,"queued_bytes":0,
-     "conns":[{"ready":true,"draining":false,"down":false,"ssl":false,
-       "streams":1,"max_streams":4096,"out_bytes":0,"rtt_ms":0,
-       "missed_pongs":0},
-       {"ready":true,"draining":false,"down":false,"ssl":false,
-       "streams":0,"max_streams":4096,"out_bytes":0,"rtt_ms":0,
-       "missed_pongs":0}]}]}],
- "cache":{"enabled":true,"hits":10,"misses":3,"entries":3}}
-```
-
-- `worker`: pid of the worker that answered.
-- Group counters and agent gauges: instance-wide, see the tables below.
-- `conns`: this worker's own conns to the agent, one entry each (every
-  worker has its own); another worker answers with its own list. The
-  agent gauges are the sum over every worker's list. `draining`: the
-  agent sent DISCON; the conn takes no new request and closes once the
-  ones in flight end and what is queued for the agent is written
-  (`ready` stays true, and it counts in `conns_ready`).
-- `cache`: the verdict cache (`xngin_cache_zone`).
-- Group names and addresses are JSON-escaped; `addr` is the `server`
-  argument as written.
-
-**Group counters** (Prometheus labels: `group`, plus the one shown):
-
-| JSON key | Prometheus | counts |
-|---|---|---|
-| `shed` | `xngin_shed_total` | async request inspections not sent: no conn of the group was ready with a free stream and send-queue room (all down or connecting, stream tables full, or send queues at their mark), or the NOTIFY could not be built or queued (over the agent's max frame size, no memory) |
-| `held` | `xngin_held_total` | requests held while no conn of the group was ready yet |
-| `held_timeout` | `xngin_held_timeout_total` | held requests whose `xngin_timeout` ran out while held |
-| `tap_sent` | `xngin_tap_total{result="sent"}` | async response taps opened (NOTIFY queued); every truncated tap is one of them |
-| `tap_dropped` | `xngin_tap_total{result="dropped"}` | taps skipped, never opened (see *Async response tap*) |
-| `tap_trunc_cap` | `xngin_tap_truncated_total{reason="cap"}` | taps ended `LAST\|TRUNCATED` at `xngin_res_body_max`: expected |
-| `tap_trunc_file` | `xngin_tap_truncated_total{reason="file"}` | ... at file-backed bytes (`sendfile`): a config matter; also a copy at the upstream input that ended with fewer bytes than the upstream declared, or a `FULL_BODY` tap whose upstream input could not be hooked (no memory, or nginx ended the upstream before its input filter init) |
-| `tap_trunc_queue` | `xngin_tap_truncated_total{reason="queue"}` | ... where the next frame would pass the tap share of the send queue: the agent reads too slowly, body bytes it should have had are lost |
-| `tap_trunc_timeout` | `xngin_tap_truncated_total{reason="timeout"}` | ... still open at `xngin_tap_timeout` |
-| `tap_trunc` | — | the sum of the four |
-| `control_dropped` | `xngin_control_dropped_total` | agent CONTROL ops dropped: over `control_rate`, a frame with an entry that does not decode, a ban the ban store had no room for, or a ban whose `ip`/`ja4` is over 256 bytes |
-
-A truncated tap counts one reason: the one that ended it, except that a
-final frame dropped for send-queue room counts as `queue` whatever cut
-the copy (the agent lost bytes it would have had). A tap whose `LAST`
-could not be queued ends with `ABORT` and counts no reason. A tap that
-ends without `LAST` (the request ended first, the agent sent ABORT or a
-verdict, or its conn was lost) stays in `tap_sent` and has no counter
-of its own; `$xngin_tap` shows it per request, as `aborted`, or as
-`done` when a verdict ended it.
-
-**Agent gauges** (labels `group`, `agent`, plus the one shown), summed
-over every worker:
-
-| JSON key | Prometheus | value |
-|---|---|---|
-| `conns_ready` | `xngin_agent_conns{state="ready"}` | conns past AGENT_HELLO |
-| `conns_down` | `xngin_agent_conns{state="down"}` | conns waiting to reconnect. A conn that is connecting or in its handshake is neither ready nor down, so ready + down can be less than the configured conns |
-| `streams` | `xngin_agent_streams` | open streams |
-| `queued_bytes` | `xngin_agent_queued_bytes` | frame bytes queued to the agent and not yet written to the socket (the `conns` `out_bytes`, summed) |
-
-**Prometheus** (`xngin_status prometheus;`): the families above, then,
-with `xngin_cache_zone`, `xngin_cache_hits_total`,
-`xngin_cache_misses_total` and the gauge `xngin_cache_entries` (no
-labels). Every family has `# HELP` and `# TYPE`; counters end in
-`_total`. Label values escape `\`, `"` and newline. A group that lists
-the same address twice gets one series for it, the sum of both (JSON
-lists each). The per-worker `conns` list and `worker` are JSON only.
-
-```text
-# HELP xngin_tap_truncated_total Response taps that ended truncated, by reason: cap (xngin_res_body_max), file (a file-backed buffer, or no upstream bytes for the tap), queue (no room in the send queue), timeout (xngin_tap_timeout).
-# TYPE xngin_tap_truncated_total counter
-xngin_tap_truncated_total{group="waf",reason="cap"} 5
-xngin_tap_truncated_total{group="waf",reason="file"} 0
-xngin_tap_truncated_total{group="waf",reason="queue"} 2
-xngin_tap_truncated_total{group="waf",reason="timeout"} 0
-# HELP xngin_agent_conns Agent connections of all workers: ready (past AGENT_HELLO) or down (waiting to reconnect).
-# TYPE xngin_agent_conns gauge
-xngin_agent_conns{group="waf",agent="unix:/run/xngin/waf.sock",state="ready"} 8
-xngin_agent_conns{group="waf",agent="unix:/run/xngin/waf.sock",state="down"} 0
-```
-
-The endpoint works the same on Angie, which can also serve these
-numbers itself (below). A scrape config and alert examples:
-`docs/examples.md` §12.
-
-**Angie API and Prometheus.** On Angie with its API tree (built by
-default; its `api` or `metric` module enables it) the module also adds
-the instance-wide part of `xngin_status` to the tree, under
-`/status/http/xngin/`:
-
-```text
-/status/http/xngin/
-  groups/<group>/
-    shed, held, held_timeout, control_dropped
-    taps/              sent, dropped
-    taps_truncated/    cap, file, queue, timeout
-    agents/<address>/
-      conns/           ready, down
-      streams, queued_bytes
-  cache/               hits, misses, entries   (with xngin_cache_zone)
-```
-
-Values are those of the tables above (`taps/sent` is `tap_sent`,
-`conns/ready` is `conns_ready`; no `tap_trunc` sum), keyed by group
-name and `server` address as written. A group shown as
-`"stats":false` keeps only its `agents`, an agent shown so has no key,
-and an address listed twice is one key with the sum. `conns` here is
-the summed gauges; the per-worker list is in `xngin_status` JSON.
-Reloads act as on `xngin_status` (but see **`master_process off`**
-above).
-
-`module/prometheus_xngin.conf` holds `prometheus_template xngin`, one
-entry per `xngin_status prometheus` family (same names, labels, types
-and HELP). Copy the file next to Angie's configuration and include it
-as is rather than copying entries into another template: it changes
-with the module and is tested against `xngin_status`. It needs Angie's
-`prometheus` module and PCRE (both in a default build); the `api`
-location is only for reading the tree as JSON.
-
-```nginx
-include /etc/angie/prometheus_xngin.conf;   # http block; copied from module/
-
-location /status/   { api /status/;     allow 127.0.0.1; deny all; }   # optional
-location = /metrics { prometheus xngin; allow 127.0.0.1; deny all; }
-```
-
-`prometheus xngin;` returns the samples of `xngin_status prometheus`
-(which stays available), within the limits below. The text differs: a
-leading `# Angie Prometheus template "xngin"` comment, `# HELP` and
-`# TYPE` only for families with samples, `Content-Type: text/plain`.
-
-Limits, from how Angie builds paths and series:
-
-- `"`, `\` or a newline in a group name or address: no series in
-  `prometheus xngin;` (Angie copies label values unescaped, and one bad
-  line fails the scrape). The API JSON and `xngin_status` show it.
-- `/` in a group name: the group is left out of the API tree, since
-  Angie joins keys with `/` (`x/agents/unix:/d` would read as an agent
-  of group `x`). Read it through `xngin_status`.
-- The empty group name has series (`group=""`) but no GET path: the
-  API skips empty segments, so `/status/http/xngin/groups//shed` names
-  a group `shed`. Read it through `groups`.
-- A `unix:` address with `/` keeps its slashes in the key, so a GET
-  naming it is a 404; read it through its group or `agents`. Other
-  addresses read by name.
-- A series whose template path
-  (`/http/xngin/groups/<group>/agents/<address>/conns/ready`) is over
-  2048 bytes is not rendered.
-
-nginx and freenginx have no API tree; there `xngin_status` is the
-endpoint.
+  `tap_dropped` (skipped); per request: `$xngin_tap`. See
+  [metrics.md](metrics.md#group-counters).
 
 **Which response bodies the async tap sees.** The module never reads a
 file for the tap; it copies bytes nginx holds in memory, from one of
@@ -771,6 +519,11 @@ the general tap counters are the only trace.
   denies included, and stores what it fetches uninspected. Give
   inspected locations a zone or key of their own.
 
+## Status and metrics
+
+The status endpoint (`xngin_status`), the counters it reports and
+Angie's API tree are described in [metrics.md](metrics.md).
+
 ## Agent group directives
 
 | directive | default | notes |
@@ -825,7 +578,7 @@ Requires nginx built `--with-http_ssl_module` and OpenSSL >= 1.1.1.
 | `$xngin_h2fp` | HTTP/2 connection fingerprint (Akamai format), when `xngin_h2_inspect` captured it |
 | `$xngin_h3fp` | HTTP/3 fingerprint, when `xngin_h2_inspect` captured it |
 | `$xngin_agent` | agent URL that served the last decision (failover-visible in access log) |
-| `$xngin_tap` | outcome of the request's async response tap (`xngin_response async`): `done` (the whole body went out with `LAST`; a response without a body is complete with the NOTIFY alone, no BODY frame; or the agent ended the tap with a verdict, without `LAST`); `trunc_cap`, `trunc_file`, `trunc_queue`, `trunc_timeout` (`LAST\|TRUNCATED` and why, as the `tap_trunc_*` counters); `dropped` (skipped, counted in `tap_dropped`); `aborted` (ended without `LAST`: the request ended first, a frame could not be queued, the agent sent ABORT or its conn was lost); `sent` (open; a log never shows it: a tap still open when the request ends is ended before the access log runs, `aborted`, or `done` when it copies at the upstream input and the upstream body has ended). Not found (`-` in a log) when the request had no tap: no `xngin_response async`, a type outside `xngin_response_types`, an untapped response (HEAD, 304, …), or a response whose header did not go out. Taps run on the main request only, so it is not found in a subrequest. Meant for `log_format`; read elsewhere, its value depends on when it is read |
+| `$xngin_tap` | outcome of the request's async response tap (`xngin_response async`): `done` (the whole body went out with `LAST`; a response whose length is known to be zero is complete with the NOTIFY alone, no BODY frame, while an empty body of unknown length ends with an empty `LAST`; or the agent ended the tap with a verdict, without `LAST`); `trunc_cap`, `trunc_file`, `trunc_queue`, `trunc_timeout` (`LAST\|TRUNCATED` and why, as the `tap_trunc_*` counters); `dropped` (skipped, counted in `tap_dropped`); `aborted` (ended without `LAST`: the request ended first, a frame could not be queued, the agent sent ABORT or its conn was lost); `sent` (open; a log never shows it: a tap still open when the request ends is ended before the access log runs, `aborted`, or `done` when it copies at the upstream input and the upstream body has ended). Not found (`-` in a log) when the request had no tap: no `xngin_response async`, a type outside `xngin_response_types`, an untapped response (HEAD, 304, …), or a response whose header did not go out. Taps run on the main request only, so it is not found in a subrequest. Meant for `log_format`; read elsewhere, its value depends on when it is read |
 | `$xngin_<name>` | any key from verdict `vars` (e.g. vars `rule` → `$xngin_rule`); response-stream vars also land here |
 
 ## Verdict fields
@@ -901,8 +654,8 @@ differently:
   the port-only form (`acme_http_port 80;`, the default) or `listen
   ... bind`.
 - **Angie, API and Prometheus.** The status is also in Angie's API
-  tree and `prometheus`: *Angie API and Prometheus* under *Status and
-  metrics*.
+  tree and `prometheus`:
+  [metrics.md](metrics.md#angie-api-and-prometheus-xngin).
 - **freenginx ≥ 1.31.6, named captures.** A named regex capture
   whose name is a writable builtin variable (`(?<limit_rate>...)`)
   sets that builtin through its setter. In a `map` evaluated by

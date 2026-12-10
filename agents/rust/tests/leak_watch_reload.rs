@@ -62,14 +62,14 @@ fn open_tap_finishes_on_its_list() {
     let (w, rx) = watch(&[A, B]);
     let mut old1 = w.body_sink(&view("")).unwrap();
     let mut old2 = w.body_sink(&view("")).unwrap();
-    assert_eq!(old1.chunk(b"<html>nothing yet "), Flow::Continue);
-    assert_eq!(old2.chunk(b"<html>nothing yet "), Flow::Continue);
+    assert!(matches!(old1.chunk(b"<html>nothing yet "), Flow::Continue));
+    assert!(matches!(old2.chunk(b"<html>nothing yet "), Flow::Continue));
     w.list_handle().swap(pm(&[B, C]));
 
     // new-only: no hit on the old list
-    assert_eq!(old1.chunk(C.as_bytes()), Flow::Continue);
+    assert!(matches!(old1.chunk(C.as_bytes()), Flow::Continue));
     // old-only: still a hit
-    assert_eq!(old1.chunk(A.as_bytes()), Flow::Stop);
+    assert!(matches!(old1.chunk(A.as_bytes()), Flow::Stop));
     let e = event(&rx);
     assert_eq!(
         (e["kind"].as_str(), e["matched"].as_str()),
@@ -79,7 +79,7 @@ fn open_tap_finishes_on_its_list() {
 
     // an entry in both: index 1 on the old list, 0 on the new one; the
     // shared counter takes the hit
-    assert_eq!(old2.chunk(B.as_bytes()), Flow::Stop);
+    assert!(matches!(old2.chunk(B.as_bytes()), Flow::Stop));
     assert_eq!(event(&rx)["matched"], B);
     drop(old2);
     assert_eq!(hits(&w), by_entry(&[(B, 1), (C, 0)]));
@@ -149,10 +149,10 @@ fn old_tap_hit_after_two_swaps_counts_where_the_entry_is() {
     // a tap on the first list, the entry carried through two swaps
     let (w, rx) = watch(&[A, B]);
     let mut old = w.body_sink(&view("")).unwrap();
-    assert_eq!(old.chunk(b"x"), Flow::Continue);
+    assert!(matches!(old.chunk(b"x"), Flow::Continue));
     w.list_handle().swap(pm(&[C, A]));
     w.list_handle().swap(pm(&[D, C, A]));
-    assert_eq!(old.chunk(A.as_bytes()), Flow::Stop);
+    assert!(matches!(old.chunk(A.as_bytes()), Flow::Stop));
     assert_eq!(event(&rx)["matched"], A);
     drop(old);
     assert_eq!(hits(&w), by_entry(&[(D, 0), (C, 0), (A, 1)]));
@@ -248,7 +248,7 @@ fn reload_of_a_changed_list_swaps_it_in() {
     assert!(hit(&w, C));
     assert!(!hit(&w, A));
     assert_eq!(event(&rx)["matched"], C);
-    assert_eq!(old.chunk(A.as_bytes()), Flow::Stop);
+    assert!(matches!(old.chunk(A.as_bytes()), Flow::Stop));
     assert_eq!(event(&rx)["matched"], A);
 
     // read again: nothing new

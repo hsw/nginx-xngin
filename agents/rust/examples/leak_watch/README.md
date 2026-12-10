@@ -14,9 +14,12 @@ the agent. The agent takes each tap's BODY frames through an SDK
 across frame boundaries. The first hit writes the event and stops the
 copy (`Flow::Stop`).
 
-Only taps are scanned. A held response (`xngin_response on`) is
-buffered by the SDK and gets a plain `allow` at its last frame, with no
-scan, so use `xngin_response async`.
+Only taps are scanned, by leak_watch's own choice for now: the SDK
+offers a sink for every stream with a body, and leak_watch's
+`body_sink` declines all but response taps (it checks `http-response`
+and `is_async`). A held response (`xngin_response on`) therefore goes
+to `handle` and gets a plain `allow` at its last frame, with no scan,
+so use `xngin_response async`.
 
 nginx side: [docs/examples.md §11](../../../../docs/examples.md#11-data-leak-monitoring-leak_watch-example).
 
@@ -574,7 +577,7 @@ the sum of the series need not equal `hits`.
 The Rust SDK's counters for the agent's listener (`ServerStats`, see
 `Server::stats`) are exported as `xngin_rs_*`. The engine reports its
 side of the same conns as `xngin_agent_*`
-([config reference, *Status and metrics*](../../../../docs/config-reference.md#status-and-metrics));
+([metrics.md, *Metrics*](../../../../docs/metrics.md#metrics));
 the names do not collide, so both can go to one Prometheus.
 
 | metric | type | value |
