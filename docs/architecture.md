@@ -83,6 +83,7 @@ client ──► nginx worker ──► [access phase] ngx_http_xngin_module
   API tree (`/status/http/xngin/`, read per request from this zone and
   the cache zone); `module/prometheus_xngin.conf` renders them through
   Angie's `prometheus` as the `xngin_status prometheus` families.
+  Operator reference: [metrics.md](metrics.md).
 - **Agents** — any process speaking XNAP. Two SDKs provided: `xngin-go`
   and `xngin-rs`. A Python stub (`test/harness/stub_agent.py`) serves as
   the third reference implementation and the test double.
