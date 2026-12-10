@@ -5,3 +5,7 @@
   real `Content-Length`, desynced the client's keep-alive connection.
   Both names are now ignored with a warning, as `hdr-set` already does
   on the request side
+- `res-hdr-unset` of `Date` or `Link` also removed `ETag`, and of
+  `Cache-Control`, `Content-Range` or `Accept-Ranges` also removed
+  `Last-Modified`, so clients lost the validators they revalidate
+  with. An unset now removes only the header it names

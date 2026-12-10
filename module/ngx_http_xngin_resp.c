@@ -369,10 +369,12 @@ ngx_http_xngin_res_hdr_unset_one(ngx_http_request_t *r, ngx_str_t *name)
         return;
     }
 
-    if (name->len == sizeof("etag") - 1) {
+    /* res_slot matched the whole name: Date and Link are as long as
+       ETag, Cache-Control and two more as long as Last-Modified */
+    if (slot == &r->headers_out.etag) {
         ngx_http_clear_etag(r);
 
-    } else if (name->len == sizeof("last-modified") - 1) {
+    } else if (slot == &r->headers_out.last_modified) {
         ngx_http_clear_last_modified(r);
     }
 

@@ -130,3 +130,64 @@ def test_res_hdr_set_framing_cached_replay(stack, hdr, resp):
     # both requests were cache hits: no request NOTIFY (a held
     # response still sends its http-response NOTIFY)
     assert req_notifies(s.agents[0].fresh_stats()) == n0
+
+
+# ------------------------------------------ unset of a slot header
+
+_VALIDATORS = {"ETag": '"v1"',
+               "Last-Modified": "Wed, 21 Oct 2015 07:28:00 GMT",
+               "Cache-Control": "max-age=60",
+               "Link": "</style.css>; rel=preload",
+               "Accept-Ranges": "bytes",
+               "Content-Type": "text/plain"}
+
+
+def _unset_stack(stack, raw_backend):
+    be = raw_backend({"/": http_resp(200, _VALIDATORS, b"payload\n")})
+    names = ["date", "link", "cache-control", "content-range",
+             "accept-ranges", "ETag", "last-modified"]
+    r = rules(req_rules=[
+        {"match": {"uri_contains": f"/u/{n.lower()}"},
+         "verdict": {"action": "allow", "res_hdr_unset": [n]}}
+        for n in names])
+    loc = (f"location /u/ {{ xngin_enable on; xngin_group waf; "
+           f"xngin_timeout 2s; proxy_pass http://{be.addr}/; }}\n")
+    return stack(agents_rules=[r], loc_blocks=loc).start()
+
+
+def _wire(port, path):
+    wire, _, _ = raw_exchange(port, (
+        f"GET {path} HTTP/1.1\r\nHost: x\r\n"
+        f"Connection: close\r\n\r\n").encode())
+    resps, _ = split_responses(wire)
+    assert resps and resps[0][0] == 200, wire[:300]
+    return resps[0][1]
+
+
+@pytest.mark.parametrize("name", ["date", "link", "cache-control",
+                                  "content-range", "accept-ranges"])
+def test_res_hdr_unset_keeps_validators(stack, raw_backend, name):
+    """Unsetting a header whose name is as long as ETag (date, link) or
+    Last-Modified (cache-control, content-range, accept-ranges) removes
+    that header only: both validators stay"""
+    s = _unset_stack(stack, raw_backend)
+    h = _wire(s.listen_port, f"/u/{name}")
+    assert name not in h, h
+    assert h.get("etag") == ['"v1"'], h
+    assert h.get("last-modified") == [_VALIDATORS["Last-Modified"]], h
+
+
+def test_res_hdr_unset_etag(stack, raw_backend):
+    """control: unset ETag (any case) drops ETag, keeps Last-Modified"""
+    s = _unset_stack(stack, raw_backend)
+    h = _wire(s.listen_port, "/u/etag")
+    assert "etag" not in h, h
+    assert h.get("last-modified") == [_VALIDATORS["Last-Modified"]], h
+
+
+def test_res_hdr_unset_last_modified(stack, raw_backend):
+    """control: unset last-modified drops Last-Modified, keeps ETag"""
+    s = _unset_stack(stack, raw_backend)
+    h = _wire(s.listen_port, "/u/last-modified")
+    assert "last-modified" not in h, h
+    assert h.get("etag") == ['"v1"'], h
