@@ -24,7 +24,7 @@
 //! The sink keeps the last `marker length - 1` bytes of each chunk, so a
 //! marker split across two BODY frames is still found, and holds no more
 //! of the body than that. Such a find is logged to stderr
-//! ("sink-gate: <which> marker across BODY frames").
+//! (`sink-gate: <which> marker across BODY frames`).
 
 use std::env;
 use std::sync::Arc;
