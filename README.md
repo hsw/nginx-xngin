@@ -107,7 +107,8 @@ or a FoxIO nginx patch (JA4T).
   `xngin_header_exclude` decide which headers ever cross to an agent
   — `cookie` and `authorization` stay inside nginx unless you say
   otherwise. The response's `content-encoding` (as present when xngin
-  captures the response) always goes, so the agent can decode the body.
+  captures the response) always goes, and so does the request's under
+  `xngin_body_inspect on`, so the agent can decode the body.
 - **Observe the engine itself.** `$xngin_agent_rtt_us` split into
   encode/syscall/agent-side microseconds, `$xngin_cache`,
   `$xngin_error`, `$xngin_agent` (failover-visible in the access log),
