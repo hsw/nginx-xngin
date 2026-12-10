@@ -1847,24 +1847,44 @@ def test_hold_over_cap_aborts(stack, tmp_path, leak_watch_bin, oversize):
     gets the engine's ABORT, with the phrase past the cap: the sink is
     dropped unended (`aborted`), there is no event and no deny. The
     engine then releases the response intact (xngin_res_oversize pass)
-    or runs its fail policy (`fail` under xngin_fail close: 503)"""
-    body = _noise(100_000) + b" SQL syntax error " + _noise(1000)
-    routes = {"/big": dict(_route("text/plain", body), mode="chunked")}
+    or runs its fail policy (`fail` under xngin_fail close: 503).
+    The upstream stalls after 90 KB of noise and sends the phrase only
+    once the agent counted the ABORT: the engine streams all the bytes
+    nginx hands it in one go before it checks the cap, so a phrase in
+    the piece that crosses the cap reaches the agent ahead of the
+    ABORT (a slow nginx reads the body in large pieces)"""
+    gate = threading.Event()
+    # past the cap by more than the part-filled proxy buffer nginx
+    # keeps back while the upstream stalls
+    first = _noise(90_000)
+    body = first + b" SQL syntax error " + _noise(1000)
+    routes = {"/big": dict(_route("text/plain", body), mode="chunked",
+                           gate=(len(first), gate))}
     be = Backend(routes)
+    got, t = {}, None
     try:
         s, ev = _start(stack, tmp_path, leak_watch_bin, be, "--pm-file", PM,
                        extra=("--action", "deny"),
                        loc=_hold("64k") + f" xngin_res_oversize {oversize};")
-        st, _, got, _ = raw_get(s.listen_port, "/w/big", headers=HOST)
+        t = _get_in_thread(s, "/w/big", got)
+        # the ABORT went out with the phrase still held at the gate
+        st = _wait_stats(s, {"aborted": 1})
+        assert st.get("aborted") == 1 and "/big" not in be.done, st
+        gate.set()
+        t.join(15)
+        code, _, out, _ = got["/w/big"]
         if oversize == "pass":
-            assert st == 200 and got == body, (st, len(got))
+            assert code == 200 and out == body, (code, len(out))
         else:
-            assert st == 503 and b"SQL syntax" not in got, (st, len(got))
+            assert code == 503 and b"SQL syntax" not in out, (code, len(out))
         st = _wait_stats(s, {"aborted": 1})
         assert (st.get("aborted"), st["responses"], st["hits"],
                 st["held"]) == (1, 0, 0, 0), st
         assert _no_events(ev)
     finally:
+        gate.set()
+        if t:
+            t.join(15)
         be.close()
 
 
