@@ -10,6 +10,8 @@ that does not decode fails the whole verdict.
 """
 
 import json
+import socket
+import time
 
 import pytest
 
@@ -120,74 +122,12 @@ def test_wrong_typed_fields_ignored_in_response_verdict(stack):
     assert "x-keep" in echoed, "STR hdr-unset applied"
 
 
-# a field that decides the held response (action, location, res-body)
-# counts only with a string type: a value of another type carries
-# bytes (IPV4, a KVL's entries) or nothing (UINT32) the agent never
-# sent as a string.
-# The upstream's response goes out unchanged, or, for a redirect left
-# without a location, the verdict is rejected (err=proto) and the fail
-# policy answers (close here: 503)
-WRONG_TYPED = {
-    "action-ipv4": ({"action": "allow",
-                     "raw_kv": [["action", xnap.VT_IPV4,
-                                 b"deny".hex()]]}, 200),
-    "res-body-kvl": ({"action": "allow",
-                      "raw_kv": [["res-body",
-                                  *_as(xnap.VT_KVL,
-                                       xnap.enc_kv("REPLACED", "1"))]]},
-                     200),
-    "res-body-uint": ({"action": "allow",
-                       "raw_kv": [["res-body", xnap.VT_UINT32,
-                                   xnap.enc_varint(7).hex()]]}, 200),
-    "location-ipv4": ({"action": "redirect",
-                       "raw_kv": [["location", xnap.VT_IPV4,
-                                   b"/x/y".hex()]]}, 503),
-}
-
-
-@pytest.mark.parametrize("form", list(WRONG_TYPED))
-def test_wrong_typed_deciding_field_ignored_in_response_verdict(stack,
-                                                                form):
-    res, want = WRONG_TYPED[form]
-    s = _resp_stack(stack, {"action": "allow"}, res)
-    st, hdrs, body = s.request("/t")
-    assert _res_notified(s), "response verdict path not reached"
-    assert st == want, (form, st, body[:200])
-    names = {k.lower() for k in hdrs}
-    assert "location" not in names, hdrs
-    assert b"REPLACED" not in body, body[:200]
-    if want == 200:
-        assert "x-backend-tag" in names, hdrs
-        assert "headers" in json.loads(body), body[:200]
-
-
-# `status` and `score` are INT32/INT64: an entry of another type is
-# skipped and the earlier value stands (UINT and STR carry no v.i)
-WRONG_INT = (xnap.enc_kv("status", xnap.Raw(xnap.VT_UINT32,
-                                            xnap.enc_varint(302)))
-             + xnap.enc_kv("status", "302")
-             + xnap.enc_kv("score", "7")
-             + xnap.enc_kv("score", xnap.Raw(xnap.VT_UINT32,
-                                             xnap.enc_varint(7)))).hex()
-
-
 def _score_stack(stack, req, res):
     rules = {"default": req, "rules": [], "res_default": res,
              "res_rules": []}
     return stack(agents_rules=[rules], main_extra=V_LOG_FORMAT,
                  loc_extra="xngin_response on; "
                            "access_log logs/v.log vlog;").start()
-
-
-def test_wrong_typed_status_score_skipped_in_response_verdict(stack):
-    """a deny's status and score survive later wrong-typed entries"""
-    s = _score_stack(stack, {"action": "allow"},
-                     {"action": "deny", "status": 451, "score": 42,
-                      "raw_kv_hex": WRONG_INT})
-    st, _, _, line = _seen(s, "/r")
-    assert _res_notified(s), "response verdict path not reached"
-    assert st == 451, line
-    assert "score=42" in line and "err=proto" not in line, line
 
 
 def test_wrong_typed_score_keeps_request_score(stack):
@@ -432,123 +372,310 @@ def test_malformed_response_verdict_is_protocol_error(stack, fail):
     _same_conn(s, conns, "/ok")
 
 
-# ---- request verdicts: fields of the wrong type are skipped too.
-# action, body, content-type, location, req-body, res-body and reason
-# count only as STR or BIN, status and score as INT, cache-ttl as UINT,
-# body-stream as TRUE, FALSE or UINT.  Each wrong-typed entry below
-# comes after a valid one of the same name, or stands alone
+# ---- every field of the verdict field table against a wrong type ----
+# The engine looks every VERDICT field up in one table (SPEC §4.3) that
+# gives the types it counts as: action, body, content-type, location,
+# req-body, res-body, reason and cache-key STR or BIN; status and score
+# INT; cache-ttl UINT; body-stream TRUE, FALSE or UINT; hdr-set,
+# res-hdr-set and vars KVL; hdr-unset and res-hdr-unset STRLIST.  Each
+# row below sends a valid entry, then one of the same name and a type
+# the decoder still fills a value for (v.s for IPV4/KVL/STR, v.u for a
+# STRLIST's item count, nothing in v.i for a UINT), and checks that the
+# valid one stands.  A wrong-typed hdr-unset/res-hdr-unset carries no
+# item count, so it could not clear anything even if taken: those rows
+# check only that the valid entry applies; cache-key has no effect
+# either way.  One stack per path (request, held response, async log),
+# one URI per row.
 
-REQ_WRONG = {
-    # an IPV4 "deny" after the allow is no deny
-    "/action-ipv4": ({"action": "allow",
-                      "raw_kv": [["action", xnap.VT_IPV4,
-                                  b"deny".hex()]]}, 200),
-    # alone it is no action at all: a missing action is deny 500
-    "/action-only-ipv4": ({"action": None,
-                           "raw_kv": [["action", xnap.VT_IPV4,
-                                       b"deny".hex()]]}, 500),
-    # a req-body of a KVL's bytes, or of nothing (UINT, STRLIST)
-    "/req-body-kvl": ({"action": "allow",
-                       "raw_kv": [["req-body",
-                                   *_as(xnap.VT_KVL,
-                                        xnap.enc_kv("REPLACED", "1"))]]},
-                      200),
-    "/req-body-uint": ({"action": "allow",
-                        "raw_kv": [["req-body", xnap.VT_UINT32,
-                                    xnap.enc_varint(7).hex()]]}, 200),
-    "/res-body-kvl": ({"action": "allow",
-                       "raw_kv": [["res-body",
-                                   *_as(xnap.VT_KVL,
-                                        xnap.enc_kv("REPLACED", "1"))]]},
-                      200),
-    "/res-body-strlist": ({"action": "allow",
-                           "raw_kv": [["res-body", xnap.VT_STRLIST,
-                                       _strlist("REPLACED").hex()]]}, 200),
-    # a redirect left without a location is no redirect: deny 500
-    "/location-ipv4": ({"action": "redirect",
-                        "raw_kv": [["location", xnap.VT_IPV4,
-                                    b"/x/y".hex()]]}, 500),
-    # the deny page and its type: nginx's own 403 page
-    "/body-kvl": ({"action": "deny",
-                   "raw_kv": [["body",
-                               *_as(xnap.VT_KVL,
-                                    xnap.enc_kv("REPLACED", "1"))]]}, 403),
-    "/ctype-ipv4": ({"action": "deny", "body": "DENY-PAGE\n",
-                     "content_type": "text/plain",
-                     "raw_kv": [["content-type", xnap.VT_IPV4,
-                                 b"x/yz".hex()]]}, 403),
-}
+def _raw(name, tag, data):
+    """a raw KV entry: *data* is the value's bytes after the tag"""
+    return xnap.enc_kv(name, xnap.Raw(tag, data))
 
 
-REQ_V_FORMAT = ("log_format rvlog '$uri $status score=$xngin_score "
-                "reason=$xngin_reason err=$xngin_error';")
+def _wrong(name, tag, inner):
+    """a wrong-typed entry whose payload is length-prefixed *inner*"""
+    return _raw(name, tag, _lp(inner))
 
 
-def _req_wrong_stack(stack, paths, **kw):
-    return stack(agents_rules=[_path_rules(paths)], main_extra=REQ_V_FORMAT,
-                 loc_extra="xngin_body_inspect on; "
-                           "access_log logs/rv.log rvlog;", **kw).start()
+EMPTY_STRLIST = xnap.enc_varint(0)
+
+# field -> (valid verdict, wrong-typed entry)
+F_ACTION = ({"action": "allow"}, _raw("action", xnap.VT_IPV4, b"deny"))
+F_STATUS = ({"action": "deny", "status": 451},
+            _raw("status", xnap.VT_UINT32, xnap.enc_varint(302)))
+F_BODY = ({"action": "deny", "body": "DENY-PAGE\n"},
+          _wrong("body", xnap.VT_KVL, xnap.enc_kv("WRONG", "1")))
+F_CTYPE = ({"action": "deny", "body": "P\n", "content_type": "text/plain"},
+           _raw("content-type", xnap.VT_IPV4, b"x/yz"))
+F_LOCATION = ({"action": "redirect", "location": "/good"},
+              _raw("location", xnap.VT_IPV4, b"/x/y"))
+F_HDR_SET = ({"action": "allow", "hdr_set": {"x-hs": "1"}},
+             _wrong("hdr-set", xnap.VT_STR, xnap.enc_kv("x-hs-wrong", "1")))
+F_HDR_UNSET = ({"action": "allow", "hdr_unset": ["x-del"]},
+               _wrong("hdr-unset", xnap.VT_STR, _strlist("x-keep")))
+F_REQ_BODY = ({"action": "allow", "req_body": "VALID-BODY"},
+              _raw("req-body", xnap.VT_UINT32, xnap.enc_varint(7)))
+F_RES_HDR_SET = ({"action": "allow", "res_hdr_set": {"x-rhs": "1"}},
+                 _wrong("res-hdr-set", xnap.VT_BIN,
+                        xnap.enc_kv("x-rhs-wrong", "1")))
+F_RES_HDR_UNSET = ({"action": "allow", "res_hdr_unset": ["x-backend-tag"]},
+                   _wrong("res-hdr-unset", xnap.VT_STR,
+                          _strlist("content-type")))
+F_RES_BODY = ({"action": "allow", "res_body": "VALID-RES"},
+              _wrong("res-body", xnap.VT_KVL, xnap.enc_kv("WRONG", "1")))
+F_VARS = ({"action": "allow", "vars": {"xv": "1"}},
+          _wrong("vars", xnap.VT_STR, xnap.enc_kv("xvw", "1")))
+F_CACHE_KEY = ({"action": "allow",
+                "raw_kv": [["cache-key", *_as(xnap.VT_STR, b"k")]]},
+               _raw("cache-key", xnap.VT_IPV4, b"abcd"))
+F_CACHE_TTL = ({"action": "allow", "cache_ttl": 60},
+               _raw("cache-ttl", xnap.VT_STRLIST, EMPTY_STRLIST))
+F_REASON = ({"action": "allow", "reason": "ok"},
+            _raw("reason", xnap.VT_IPV4, b"abcd"))
+F_SCORE = ({"action": "allow", "score": 42},
+           _raw("score", xnap.VT_UINT32, xnap.enc_varint(7)))
+F_BODY_STREAM = ({"action": "allow", "body_stream": True},
+                 _raw("body-stream", xnap.VT_STRLIST, EMPTY_STRLIST))
+
+F_LOG_FORMAT = ("log_format flog '$uri $status act=$xngin_action "
+                "score=$xngin_score reason=$xngin_reason v=$xngin_xv "
+                "vw=$xngin_xvw cache=$xngin_cache err=$xngin_error';")
+F_LOC = ("add_header x-v $xngin_xv always; "
+         "add_header x-vw $xngin_xvw always; "
+         "access_log logs/f.log flog;")
 
 
-def _rv_line(s, path):
-    log = s.wait_log(lambda t: stacklib.uri_lines(t, path), name="rv.log")
+class _Seen:
+    """one request's outcome: status, response headers (lowercase),
+    body, the upstream's echo (or None) and the f.log line"""
+
+    def __init__(self, st, hdrs, body, line):
+        self.st, self.body, self.line = st, body, line
+        self.hdrs = {k.lower(): v for k, v in hdrs.items()}
+        try:
+            self.echo = json.loads(body)
+        except (ValueError, TypeError):
+            self.echo = None
+
+    def echoed(self):
+        return {k.lower(): v for k, v in self.echo["headers"].items()}
+
+
+def _f_line(s, path):
+    log = s.wait_log(lambda t: stacklib.uri_lines(t, path), name="f.log")
     lines = stacklib.uri_lines(log, path)
-    assert lines, f"no rv.log line for {path}"
+    assert lines, f"no f.log line for {path}"
     return lines[-1]
 
 
-@pytest.mark.parametrize("path", list(REQ_WRONG))
-def test_wrong_typed_field_ignored_in_request_verdict(stack, path):
-    v, want = REQ_WRONG[path]
-    s = _req_wrong_stack(stack, {path: v})
-    st, hdrs, body = s.request(path, method="POST", data=b"original",
-                               headers={"content-type": "text/plain"})
-    hdrs = {k.lower(): v for k, v in hdrs.items()}
-    assert st == want, (st, hdrs, body[:200])
-    assert "location" not in hdrs, hdrs
-    assert b"REPLACED" not in body, body[:200]
-    if want == 200:
-        echo = json.loads(body)
-        assert echo["body"] == "original", echo
-    if path == "/ctype-ipv4":
-        assert body == b"DENY-PAGE\n", body[:200]
-        assert hdrs.get("content-type") == "text/plain", hdrs
-    if path == "/body-kvl":
-        assert b"403 Forbidden" in body, body[:200]
-    if want == 500:
-        assert "malformed verdict action" in s.error_log()
+def _f_request(s, path, **kw):
+    st, hdrs, body = s.request(path, **kw)
+    return _Seen(st, hdrs, body, _f_line(s, path))
 
 
-def test_wrong_typed_status_score_reason_skipped_in_request_verdict(stack):
-    """a deny's status, score and reason survive later wrong-typed
-    entries: UINT and STR status and score, an IPV4 reason"""
-    wrong = (bytes.fromhex(WRONG_INT)
-             + xnap.enc_kv("reason", xnap.Raw(xnap.VT_IPV4, b"abcd")))
-    s = _req_wrong_stack(stack, {"/r": {"action": "deny", "status": 451,
-                                        "score": 42, "reason": "ok",
-                                        "raw_kv_hex": wrong.hex()}})
-    st, _, _ = s.request("/r")
-    line = _rv_line(s, "/r")
-    assert st == 451, line
-    assert "score=42" in line and "reason=ok " in line, line
-    assert "err=-" in line, line
+def _f_rows(rows):
+    """per-URI rules for *rows*"""
+    out = []
+    for field, (valid, wrong, behavior, _) in rows.items():
+        v = dict(valid, raw_kv_hex=wrong.hex())
+        out.append({"match": {"uri_contains": f"/v/{field}/"},
+                    "verdict": v, "behavior": behavior})
+    return out
 
 
-def test_wrong_typed_cache_ttl_ignored_in_request_verdict(stack):
-    """a STRLIST cache-ttl's item count is no TTL: nothing is cached and
-    the next request goes to the agent"""
-    rules = {"default": {"action": "allow",
-                         "raw_kv": [["cache-ttl", xnap.VT_STRLIST,
-                                     _strlist("a", "b", "c").hex()]]},
-             "rules": []}
+def _run_rows(s, rows, send, extra=None):
+    """every row, then *extra* (a check of its own); all failures are
+    reported together"""
+    bad = []
+    for field, (_, _, _, check) in rows.items():
+        seen = send(s, f"/v/{field}/")
+        try:
+            check(seen)
+        except AssertionError as e:
+            bad.append(f"{field}: {e} ({seen.st} {seen.line})")
+    if extra is not None:
+        try:
+            extra()
+        except AssertionError as e:
+            bad.append(str(e))
+    assert not bad, "\n".join(bad)
+
+
+def _ok_echo(seen):
+    assert seen.st == 200 and seen.echo is not None, seen.body[:200]
+
+
+REQ_ROWS = {
+    "action": (*F_ACTION, {}, _ok_echo),
+    "status": (*F_STATUS, {}, lambda x: _eq(x.st, 451)),
+    "body": (*F_BODY, {}, lambda x: _eq(x.body, b"DENY-PAGE\n")),
+    "content-type": (*F_CTYPE, {},
+                     lambda x: _eq(x.hdrs.get("content-type"),
+                                   "text/plain")),
+    "location": (*F_LOCATION, {},
+                 lambda x: (_eq(x.st, 302),
+                            _eq(x.hdrs.get("location", "").rsplit(
+                                "/", 1)[-1], "good"))),
+    "hdr-set": (*F_HDR_SET, {},
+                lambda x: (_ok_echo(x), _eq(x.echoed().get("x-hs"), "1"),
+                           _eq("x-hs-wrong" in x.echoed(), False))),
+    "hdr-unset": (*F_HDR_UNSET, {},
+                  lambda x: (_ok_echo(x),
+                             _eq("x-del" in x.echoed(), False),
+                             _eq("x-keep" in x.echoed(), True))),
+    "req-body": (*F_REQ_BODY, {},
+                 lambda x: (_ok_echo(x),
+                            _eq(x.echo["body"], "VALID-BODY"))),
+    "res-hdr-set": (*F_RES_HDR_SET, {},
+                    lambda x: (_eq(x.hdrs.get("x-rhs"), "1"),
+                               _eq("x-rhs-wrong" in x.hdrs, False))),
+    "res-hdr-unset": (*F_RES_HDR_UNSET, {},
+                      lambda x: (_eq("x-backend-tag" in x.hdrs, False),
+                                 _eq("content-type" in x.hdrs, True))),
+    "res-body": (*F_RES_BODY, {}, lambda x: _eq(x.body, b"VALID-RES")),
+    "vars": (*F_VARS, {},
+             lambda x: (_eq(x.hdrs.get("x-v"), "1"),
+                        _eq("x-vw" in x.hdrs, False))),
+    "cache-key": (*F_CACHE_KEY, {}, _ok_echo),
+    # checked below: the second request is a cache hit
+    "cache-ttl": (*F_CACHE_TTL, {}, _ok_echo),
+    "reason": (*F_REASON, {}, lambda x: _eq("reason=ok " in x.line, True)),
+    "score": (*F_SCORE, {}, lambda x: _eq("score=42 " in x.line, True)),
+    "body-stream": (*F_BODY_STREAM, {"stream_body": "STREAMED"},
+                    lambda x: (_ok_echo(x),
+                               _eq(x.echo["body"], "STREAMED"))),
+}
+
+
+def _eq(got, want):
+    assert got == want, f"{got!r} != {want!r}"
+
+
+def test_every_field_wrong_type_skipped_in_request_verdict(stack):
+    rules = {"default": {"action": "allow"},
+             "rules": _f_rows(REQ_ROWS)}
     s = stack(agents_rules=[rules],
-              loc_extra="xngin_cache_key $binary_remote_addr;",
-              main_extra="xngin_cache_zone vcache:1m;").start()
-    for _ in range(2):
-        st, _, _ = s.request("/c")
-        assert st == 200
-    assert s.agents[0].fresh_stats()["notifies"] == 2
-    assert "cache=hit" not in s.access_log()
+              main_extra=F_LOG_FORMAT + " xngin_cache_zone vcache:1m;",
+              loc_extra="xngin_body_inspect on; xngin_body_replace on; "
+                        "xngin_cache_key $uri; " + F_LOC).start()
+
+    def send(s, path):
+        return _f_request(s, path, method="POST", data=b"original",
+                          headers={"content-type": "text/plain",
+                                   "x-del": "1", "x-keep": "1"})
+    def cached():
+        # the valid cache-ttl stands: the verdict was stored
+        again = send(s, "/v/cache-ttl/")
+        assert "cache=hit" in again.line, f"cache-ttl: {again.line}"
+    _run_rows(s, REQ_ROWS, send, cached)
+
+
+RES_ROWS = {k: REQ_ROWS[k] for k in (
+    "action", "status", "body", "content-type", "location",
+    "res-hdr-set", "res-hdr-unset", "res-body", "vars", "reason",
+    "score")}
+RES_ROWS["action"] = (*F_ACTION, {},
+                      lambda x: (_ok_echo(x),
+                                 _eq("x-backend-tag" in x.hdrs, True)))
+RES_ROWS["body-stream"] = (*F_BODY_STREAM, {"stream_body": "STREAMED"},
+                           lambda x: _eq(x.body, b"STREAMED"))
+
+
+def test_every_field_wrong_type_skipped_in_response_verdict(stack):
+    """the response verdict applies the response fields of the table;
+    request-only ones (hdr-set, hdr-unset, req-body, cache-*) are not
+    applied there whatever their type"""
+    rules = {"default": {"action": "allow"}, "rules": [],
+             "res_default": {"action": "allow"},
+             "res_rules": _f_rows(RES_ROWS)}
+    s = stack(agents_rules=[rules], main_extra=F_LOG_FORMAT,
+              loc_extra="xngin_response on; " + F_LOC).start()
+    _run_rows(s, RES_ROWS, lambda s, p: _f_request(s, p))
+    assert s.agents[0].fresh_stats().get("res_notifies", 0) >= len(RES_ROWS)
+
+
+ASYNC_ROWS = {
+    "action": (*F_ACTION, {}, lambda x: _eq(" act=allow " in x.line, True)),
+    "reason": REQ_ROWS["reason"],
+    "score": REQ_ROWS["score"],
+    "vars": (*F_VARS, {},
+             lambda x: (_eq(" v=1 " in x.line, True),
+                        _eq(" vw=- " in x.line, True))),
+    # not a wrong type: a BIN action counts on the async path as on
+    # the blocking ones, and the last one decides
+    "action-bin": ({"action": "allow"},
+                   _wrong("action", xnap.VT_BIN, b"deny"), {},
+                   lambda x: _eq(" act=deny " in x.line, True)),
+}
+
+
+def test_every_logged_field_wrong_type_skipped_in_async_verdict(stack):
+    """an async step's verdict is only logged: its action, reason,
+    score and vars go through the same table.  Each request holds its
+    body back until the verdict landed, so the log line sees it"""
+    rules = {"default": {"action": "allow"},
+             "rules": _f_rows(ASYNC_ROWS)}
+    s = stack(agents_rules=[rules], timeout="5s", main_extra=F_LOG_FORMAT,
+              loc_extra="xngin_mode async; " + F_LOC).start()
+    a = s.agents[0]
+
+    def send(s, path):
+        n = a.stats().get("verdicts", 0)
+        sock = socket.create_connection(("127.0.0.1", s.listen_port), 5)
+        sock.sendall(f"POST {path} HTTP/1.1\r\nHost: x\r\n"
+                     "Content-Length: 5\r\nConnection: close\r\n\r\n"
+                     .encode())
+        stacklib.poll(lambda: a.stats().get("verdicts", 0),
+                      lambda v: v > n, 3)
+        time.sleep(0.1)
+        sock.sendall(b"x" * 5)
+        data = b""
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+        sock.close()
+        st = int(data.split(None, 2)[1])
+        return _Seen(st, {}, b"", _f_line(s, path))
+    _run_rows(s, ASYNC_ROWS, send)
+
+
+def test_lone_wrong_typed_deciding_field(stack):
+    """a wrong-typed entry with no valid one before it: an IPV4 action
+    is a missing action (deny 500), a redirect whose only location is
+    IPV4 is left without one (deny 500), a UINT req-body is no empty
+    body (the original goes upstream)"""
+    rules = {"default": {"action": "allow"}, "rules": [
+        {"match": {"uri_contains": "/lone-action"},
+         "verdict": {"action": None, "raw_kv_hex":
+                     _raw("action", xnap.VT_IPV4, b"deny").hex()}},
+        {"match": {"uri_contains": "/lone-location"},
+         "verdict": {"action": "redirect", "raw_kv_hex":
+                     _raw("location", xnap.VT_IPV4, b"/x/y").hex()}},
+        {"match": {"uri_contains": "/lone-req-body"},
+         "verdict": {"action": "allow", "raw_kv_hex":
+                     F_REQ_BODY[1].hex()}}]}
+    s = stack(agents_rules=[rules], main_extra=F_LOG_FORMAT,
+              loc_extra="xngin_body_inspect on; " + F_LOC).start()
+    for path in ("/lone-action", "/lone-location"):
+        st, hdrs, _ = s.request(path)
+        assert st == 500, (path, st)
+        assert "location" not in {k.lower() for k in hdrs}, hdrs
+    assert "malformed verdict action" in s.error_log()
+    st, _, body = s.request("/lone-req-body", method="POST",
+                            data=b"original",
+                            headers={"content-type": "text/plain"})
+    assert st == 200 and json.loads(body)["body"] == "original", body[:200]
+    # a held response's redirect left without a location is rejected
+    # (err=proto): the fail policy answers, close here
+    s = _resp_stack(stack, {"action": "allow"},
+                    {"action": "redirect", "raw_kv_hex":
+                     _raw("location", xnap.VT_IPV4, b"/x/y").hex()})
+    st, hdrs, _ = s.request("/t")
+    assert _res_notified(s), "response verdict path not reached"
+    assert st == 503, st
+    assert "location" not in {k.lower() for k in hdrs}, hdrs
 
 
 @pytest.mark.parametrize("fail", ["close", "open"])
@@ -571,3 +698,28 @@ def test_strlist_body_stream_ignored_in_request_verdict(stack, fail):
     log = s.wait_log(lambda t: "\n200 " in t)
     lines = [ln for ln in log.splitlines() if ln.startswith("200 ")]
     assert len(lines) == 1 and "err=-" in lines[0], log
+
+
+def test_unknown_action_not_in_xngin_action(stack):
+    """$xngin_action holds the engine's name of a known action, never
+    the agent's bytes: an unknown action (deny 500 on the request
+    stream, rejected on a held response) leaves it empty, so the value
+    cannot reach add_header"""
+    bogus = "bogus\r\nx-inj: 1"
+    rules = {"default": {"action": "allow"},
+             "rules": [{"match": {"uri_contains": "/u-req"},
+                        "verdict": {"action": bogus}}],
+             "res_default": {"action": "allow"},
+             "res_rules": [{"match": {"uri_contains": "/u-res"},
+                            "verdict": {"action": bogus}}]}
+    s = stack(agents_rules=[rules], main_extra=F_LOG_FORMAT,
+              loc_extra="xngin_response on; "
+                        "add_header x-act $xngin_action always; "
+                        + F_LOC).start()
+    for path, want in (("/u-req", 500), ("/u-res", 503)):
+        seen = _f_request(s, path)
+        assert seen.st == want, (path, seen.st, seen.line)
+        assert "x-act" not in seen.hdrs and "x-inj" not in seen.hdrs, \
+            (path, seen.hdrs)
+        assert " act=- " in seen.line, (path, seen.line)
+    assert _res_notified(s), "response verdict path not reached"
