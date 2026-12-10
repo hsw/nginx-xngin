@@ -13,7 +13,9 @@
   per-vhost rulesets selected by `xngin_var waf_profile`) +
   `examples/leak_watch/` (response-tap agent: phrase/regex list hits
   in decoded bodies logged as JSON lines; SIGHUP reloads the list,
-  `--check-config` checks a start's flags; see its README)
+  `--check-config` checks a start's flags; see its README) +
+  `examples/sink_gate.rs` (body-sink deny/panic example; fixture for
+  `test/cases/test_sdk_sink.py`)
 - `test/harness/` — Python ref codec (`xnap.py`), scriptable `stub_agent.py`,
   `stacklib.py` test stack, codec unit tests, upstream responders
   `fcgi_backend.py` (FastCGI) and `scgi_backend.py` (SCGI/uwsgi, over
@@ -429,7 +431,10 @@ python3 -m pytest test/cases -q
   Not fixable in userspace: nodelay, keepalive counts, max_streams and
   runtime flavor all measured flat. Diagnose transport-vs-agent gaps
   with `cargo test --test direct_bench -- --ignored` (XNAP_ADDR/CONNS/
-  INFLIGHT env) bypassing nginx.
+  INFLIGHT env) bypassing nginx; XNAP_BODY=N sends POST NOTIFYs with
+  HAS_BODY, then the N-byte body in BODY frames split at the
+  negotiated max-frame-size (last one BODY|LAST), the only bench that
+  drives the body-carrying (sink offer) path.
 - QUIC + `worker_processes >1` on loopback is flaky: datagrams landing
   on the wrong worker are forwarded via socketpairs with ms-level
   stalls and occasional client-visible timeouts (~40% of aioquic conns
@@ -546,7 +551,15 @@ python3 -m pytest test/cases -q
   real h1 chunked POST; hyper-h2 is pip-installed for h2c clients;
   `go_agent=[bin, "--listen", "{listen}"]` slots a foreign agent
   binary into a stack() lane (mini_waf fixture builds via
-  `cargo build --release --example mini_waf`).
+  `cargo build --release --example mini_waf`). The mini_waf and
+  leak_watch fixtures look for the binary under `agents/rust/target`
+  whatever `CARGO_TARGET_DIR` says (sink_gate's honours it): with it
+  set they skip, fail or run a stale binary, so unset it for pytest.
+- Held responses (`xngin_response on`) reach the agent per nginx body
+  buffer: the event pipe keeps a part-filled buffer until it fills or
+  the upstream body ends, so an early (sink) deny is early per buffer,
+  not per byte. A test of an early held deny must put the marker in
+  buffers the upstream's first part fills (test_sdk_sink sends 64 KB).
 - `xngin_body_uninspectable deny|pass` (default deny): over-cap bodies
   → 413 (up front when declared, mid-read for chunked/undeclared);
   pass streams a body_max prefix + LAST|TRUNCATED. Agents with body

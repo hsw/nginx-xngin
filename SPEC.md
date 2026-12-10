@@ -745,3 +745,10 @@ engine connect → ENGINE_HELLO → AGENT_HELLO → READY
   re-established.
 - Version/handshake failure ⇒ conn closed and retried after 1 s.
 - Request cancelled by client ⇒ engine sends ABORT for the stream (best effort).
+- Agent ABORT for a stream ⇒ that stream alone fails: once the engine holds
+  the whole body (or there is none) it is retried, at most once per stream,
+  on any ready conn of the group, the same conn included, and when it was
+  retried already or no conn is ready the `xngin_fail` policy applies
+  (`$xngin_error` `down`); mid-body (upload or held download still in
+  flight) the policy applies at the body's end, without a retry; an async
+  step or a response tap just ends.
