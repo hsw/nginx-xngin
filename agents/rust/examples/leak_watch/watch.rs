@@ -19,13 +19,19 @@
 //! is a decode step and a scan, and an event is handed to the writer
 //! thread with `try_send`. A full queue drops the event (counted in
 //! `events_dropped`); the sink never waits.
+//!
+//! The list lives in a [`ListHandle`] slot that a reload can swap. A
+//! sink takes the list once, when its tap starts, and keeps it to the
+//! end: a swap only affects taps that start after it. A [`Reloader`]
+//! reads the list's file again and swaps in what it compiles to.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use std::sync::mpsc::SyncSender;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -33,7 +39,7 @@ use serde_json::{json, Value};
 use xngin_rs::decode::{Outcome, Progress, StreamDecoder};
 use xngin_rs::{AgentHandler, BodySink, Flow, NotifyView, Request, ValueRef, Verdict};
 
-use crate::phrases::{Matcher, Scan};
+use crate::phrases::{compile, ListKind, ListOpts, Matcher, Scan};
 
 /// A snapshot of the counters (see the README's Stats).
 #[derive(Debug, Default, Clone, Copy)]
@@ -115,8 +121,6 @@ struct Atomics {
     hits: AtomicU64,
     events_dropped: AtomicU64,
     aborted: AtomicU64,
-    /// hits per list entry, by index (logged or dropped)
-    pattern_hits: Vec<AtomicU64>,
 }
 
 /// Add one.
@@ -159,19 +163,371 @@ impl CountersHandle {
     pub fn counters(&self) -> Counters {
         self.0.snapshot()
     }
+}
 
-    /// Hits per list entry, by index: `patterns()[i]` had `[i]` hits.
-    pub fn pattern_hits(&self) -> Vec<u64> {
-        self.0
-            .pattern_hits
+/// A compiled list with a hit counter per entry (logged or dropped
+/// hits). The counters are shared with the lists swapped in after it
+/// (see [`ListHandle::swap`]): a tap still running on this list counts
+/// its hit where the current list reports it.
+pub struct List {
+    pub m: Matcher,
+    /// by entry index, as `m.patterns()`
+    hits: Vec<Arc<AtomicU64>>,
+}
+
+impl List {
+    /// `m` with fresh counters.
+    fn new(m: Matcher) -> List {
+        let hits = m.patterns().iter().map(|_| Arc::default()).collect();
+        List { m, hits }
+    }
+
+    /// `m` with the counters of `old` carried over: an entry takes the
+    /// counter of the first `old` entry with the same text that no
+    /// earlier entry took; any other entry starts at 0. Later copies of
+    /// a repeated line get fresh counters (only the first copy can
+    /// hit), and an entry dropped from the list loses its counter.
+    fn carry(m: Matcher, old: &List) -> List {
+        let mut prev: HashMap<&str, &Arc<AtomicU64>> = HashMap::new();
+        for (p, h) in old.m.patterns().iter().zip(&old.hits) {
+            prev.entry(p.as_str()).or_insert(h);
+        }
+        let hits = m
+            .patterns()
             .iter()
-            .map(|h| h.load(Relaxed))
-            .collect()
+            .map(|p| {
+                prev.remove(p.as_str())
+                    .map_or_else(Arc::default, Arc::clone)
+            })
+            .collect();
+        List { m, hits }
     }
 }
 
+/// The slot of the current list. Holds no event sender: see
+/// [`ListHandle`].
+struct Lists {
+    cur: RwLock<Arc<List>>,
+    /// lists a [`Reloader`] swapped in
+    reloads: AtomicU64,
+    /// reloads that kept the old list (see [`Reload::Kept`])
+    reload_errors: AtomicU64,
+}
+
+/// The current list, shared by the [`Watch`] and whoever reloads or
+/// reports it. Cheap to clone; unlike a [`Watch`], it holds no event
+/// sender, so it does not keep the writer's queue open.
+#[derive(Clone)]
+pub struct ListHandle(Arc<Lists>);
+
+impl ListHandle {
+    fn new(m: Matcher) -> ListHandle {
+        ListHandle(Arc::new(Lists {
+            cur: RwLock::new(Arc::new(List::new(m))),
+            reloads: AtomicU64::new(0),
+            reload_errors: AtomicU64::new(0),
+        }))
+    }
+
+    /// The list now. A poisoned lock is used as is: its critical
+    /// sections only clone or store an `Arc`.
+    pub fn current(&self) -> Arc<List> {
+        Arc::clone(&self.0.cur.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Make `m` the current list, with the counters carried over as in
+    /// [`List::carry`]. Taps already open finish on the list they took.
+    ///
+    /// One writer at a time: the agent swaps from its one reload thread.
+    /// Two concurrent swaps could both carry from the same old list, and
+    /// the one stored last would drop the counters of an entry that only
+    /// the other one's list had.
+    #[allow(dead_code)] // the agent's reloader stores a carried list; tests use this
+    pub fn swap(&self, m: Matcher) {
+        // built outside the slot's lock: a sink starting meanwhile
+        // takes the old list without waiting
+        let new = List::carry(m, &self.current());
+        // and freed outside it, when no tap holds it any more
+        drop(self.store(new));
+    }
+
+    /// Make `new` the current list; the old one is returned for the
+    /// caller to drop where freeing it blocks nobody.
+    fn store(&self, new: List) -> Arc<List> {
+        let mut cur = self.0.cur.write().unwrap_or_else(PoisonError::into_inner);
+        std::mem::replace(&mut *cur, Arc::new(new))
+    }
+
+    /// Hits per entry of the current list, in list order: since the
+    /// entry came into the list (carried over from the lists before
+    /// that had it).
+    pub fn pattern_hits(&self) -> Vec<(String, u64)> {
+        let l = self.current();
+        l.m.patterns()
+            .iter()
+            .zip(&l.hits)
+            .map(|(p, h)| (p.clone(), h.load(Relaxed)))
+            .collect()
+    }
+
+    /// `(reloads, reload_errors)`: lists a [`Reloader`] swapped in, and
+    /// reloads that kept the old list.
+    pub fn reload_counts(&self) -> (u64, u64) {
+        (
+            self.0.reloads.load(Relaxed),
+            self.0.reload_errors.load(Relaxed),
+        )
+    }
+
+    /// Count a list a [`Reloader`] swapped in.
+    fn count_reload(&self) {
+        inc(&self.0.reloads);
+    }
+
+    /// Count a reload that kept the old list.
+    fn count_reload_error(&self) {
+        inc(&self.0.reload_errors);
+    }
+}
+
+/// What one [`Reloader::reload`] did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Reload {
+    /// the file has the bytes last read: nothing done
+    Unchanged,
+    /// the file has the running list's bytes again, after a reload that
+    /// failed: nothing compiled or swapped
+    Reverted,
+    /// a new list of `n` patterns of `kind` swapped in
+    Swapped { n: usize, kind: ListKind },
+    /// the file could not be read or compiled: the running list of `n`
+    /// patterns stays
+    Kept { err: String, n: usize },
+    /// the path is not a regular file (a FIFO would block the read):
+    /// nothing read. `first`: the first time this reloader saw that
+    NotRegular { first: bool },
+    /// a stop began: nothing swapped, counted or noted, as if this
+    /// reload had not run
+    Stopping,
+}
+
+/// What a [`Reloader`] read last, compared with the next read.
+enum Seen {
+    /// the running list's bytes (also at start)
+    Running,
+    /// other bytes, which did not compile
+    Bad(Vec<u8>),
+    /// nothing: the file could not be read
+    Unreadable,
+}
+
+/// What a read that did not find the bytes last read asks for, before a
+/// stop is checked and it takes effect.
+enum Step {
+    NotRegular,
+    Unreadable(String),
+    Reverted,
+    Bad(Vec<u8>, String),
+    /// the new list, its counters already carried over
+    Good(Vec<u8>, List),
+}
+
+/// Reloads the list from its file into a [`ListHandle`]: same path,
+/// kind and options as the list it started with. Holds the handle only,
+/// never a [`Watch`].
+///
+/// A file is compiled only when its bytes differ from the last ones
+/// read, good or bad: a reload of an unchanged file (a logrotate
+/// SIGHUP), or of the same broken edit again, is silent and cheap.
+///
+/// The one writer of its [`ListHandle`] (see [`ListHandle::swap`]).
+pub struct Reloader {
+    lists: ListHandle,
+    path: String,
+    opts: ListOpts,
+    /// the bytes of the running list
+    running: Vec<u8>,
+    /// what the last read found
+    seen: Seen,
+    /// a [`Reload::NotRegular`] was returned already
+    not_regular: bool,
+}
+
+impl Reloader {
+    /// `initial`: the bytes the running list was compiled from.
+    pub fn new(lists: ListHandle, path: String, opts: ListOpts, initial: Vec<u8>) -> Reloader {
+        Reloader {
+            lists,
+            path,
+            opts,
+            running: initial,
+            seen: Seen::Running,
+            not_regular: false,
+        }
+    }
+
+    /// The list file's path.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// Read the file again and swap in its list if it changed and
+    /// compiles; keep the running list otherwise.
+    ///
+    /// `stopping` is asked before the read and again just before the
+    /// outcome takes effect (the swap, a counter, the state the next
+    /// reload compares with). Once it says yes the reload returns
+    /// [`Reload::Stopping`] and changes nothing; any other outcome has
+    /// taken effect, and is the caller's to report.
+    #[allow(dead_code)] // the agent uses reload_said; tests use this
+    pub fn reload(&mut self, stopping: &dyn Fn() -> bool) -> Reload {
+        self.reload_said(stopping, &Mutex::new(()), |_| {})
+    }
+
+    /// [`Reloader::reload`], with `say` called on the outcome before the
+    /// reload returns, unless the file was unchanged or a stop came
+    /// first. The second ask of `stopping`, the effect and `say` all
+    /// run under `said` (never the read or the compile, so a stop does
+    /// not wait for those): a stop that sets what `stopping` reads, then
+    /// takes `said`, sees each counter a reload moved together with
+    /// what `say` made of it, and no reload takes effect after that.
+    /// The new list's counters are carried over before `said` is taken,
+    /// and the old list is dropped after it is released. A poisoned
+    /// `said` is used as is.
+    pub fn reload_said(
+        &mut self,
+        stopping: &dyn Fn() -> bool,
+        said: &Mutex<()>,
+        say: impl FnOnce(&Reload),
+    ) -> Reload {
+        if stopping() {
+            return Reload::Stopping;
+        }
+        let Some(step) = self.step() else {
+            return Reload::Unchanged;
+        };
+        let guard = said.lock().unwrap_or_else(PoisonError::into_inner);
+        if stopping() {
+            drop(guard);
+            return Reload::Stopping;
+        }
+        let (r, old) = self.apply(step);
+        say(&r);
+        drop(guard);
+        drop(old);
+        r
+    }
+
+    /// Make what a read found take effect; a swap returns the old list.
+    fn apply(&mut self, step: Step) -> (Reload, Option<Arc<List>>) {
+        let n = self.lists.current().m.patterns().len();
+        let r = match step {
+            Step::NotRegular => {
+                let first = !self.not_regular;
+                self.not_regular = true;
+                Reload::NotRegular { first }
+            }
+            Step::Unreadable(err) => {
+                self.seen = Seen::Unreadable;
+                self.kept(err, n)
+            }
+            Step::Reverted => {
+                self.seen = Seen::Running;
+                Reload::Reverted
+            }
+            Step::Bad(b, err) => {
+                self.seen = Seen::Bad(b);
+                self.kept(err, n)
+            }
+            Step::Good(b, l) => {
+                let (n, kind) = (l.m.patterns().len(), l.m.list_kind());
+                let old = self.lists.store(l);
+                self.running = b;
+                self.seen = Seen::Running;
+                self.lists.count_reload();
+                return (Reload::Swapped { n, kind }, Some(old));
+            }
+        };
+        (r, None)
+    }
+
+    /// Read the file and compile it if it is new; changes nothing. None:
+    /// the file has the bytes last read.
+    fn step(&self) -> Option<Step> {
+        let b = match self.read() {
+            Ok(Some(b)) => b,
+            Ok(None) => return Some(Step::NotRegular),
+            Err(err) => return Some(Step::Unreadable(err)),
+        };
+        if b == self.running {
+            return match self.seen {
+                Seen::Running => None,
+                _ => Some(Step::Reverted),
+            };
+        }
+        if matches!(&self.seen, Seen::Bad(last) if *last == b) {
+            return None;
+        }
+        let kind = self.lists.current().m.list_kind();
+        Some(match compile(kind, &b, &self.opts) {
+            // one reloader per list: the current list is still the
+            // one the swap replaces
+            Ok(m) => Step::Good(b, List::carry(m, &self.lists.current())),
+            Err(err) => Step::Bad(b, err),
+        })
+    }
+
+    /// The file's bytes; None when it is not a regular file. The type is
+    /// checked before the open (a FIFO is never opened) and again on the
+    /// open file, non-blocking, in case the path was replaced between.
+    fn read(&self) -> Result<Option<Vec<u8>>, String> {
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
+        let err = |e: std::io::Error| e.to_string();
+        if !std::fs::metadata(&self.path).map_err(err)?.is_file() {
+            return Ok(None);
+        }
+        let mut f = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&self.path)
+            .map_err(err)?;
+        if !f.metadata().map_err(err)?.is_file() {
+            return Ok(None);
+        }
+        let mut b = Vec::new();
+        f.read_to_end(&mut b).map_err(err)?;
+        Ok(Some(b))
+    }
+
+    /// `n`: the running list's entries.
+    fn kept(&self, err: String, n: usize) -> Reload {
+        self.lists.count_reload_error();
+        Reload::Kept { err, n }
+    }
+}
+
+/// `err` on one line: a journal makes each line of a message an entry
+/// of its own, and the regex crate's errors span lines (the pattern,
+/// a drawing of carets under the bad spot, the cause). Lines are
+/// trimmed and joined with "; " (with " " after one ending in ':');
+/// the caret drawing and empty lines go.
+pub fn one_line(err: &str) -> String {
+    let mut s = String::new();
+    for l in err.lines().map(str::trim) {
+        if l.is_empty() || l.chars().all(|c| c == '^' || c == ' ') {
+            continue;
+        }
+        if !s.is_empty() {
+            s.push_str(if s.ends_with(':') { " " } else { "; " });
+        }
+        s.push_str(l);
+    }
+    s
+}
+
 struct Inner {
-    m: Matcher,
+    lists: ListHandle,
     /// decoded bytes scanned per response (`--max-decoded`)
     max_decoded: usize,
     events: SyncSender<String>,
@@ -187,13 +543,10 @@ impl Watch {
     /// queue, one JSON line per hit.
     pub fn new(m: Matcher, max_decoded: usize, events: SyncSender<String>) -> Watch {
         Watch(Arc::new(Inner {
+            lists: ListHandle::new(m),
             max_decoded,
             events,
-            c: Arc::new(Atomics {
-                pattern_hits: m.patterns().iter().map(|_| AtomicU64::new(0)).collect(),
-                ..Atomics::default()
-            }),
-            m,
+            c: Arc::default(),
         }))
     }
 
@@ -209,6 +562,12 @@ impl Watch {
     /// queue open.
     pub fn counters_handle(&self) -> CountersHandle {
         CountersHandle(Arc::clone(&self.0.c))
+    }
+
+    /// The list slot, without the rest of the watch (see
+    /// [`ListHandle`]).
+    pub fn list_handle(&self) -> ListHandle {
+        self.0.lists.clone()
     }
 }
 
@@ -323,14 +682,20 @@ impl Cursor {
 
 /// The decoder's output callback: each new piece of output goes to
 /// [`Cursor::take`] under `--max-decoded`.
-fn taker<'a>(cur: &'a mut Cursor, w: &'a Inner) -> impl FnMut(&[u8], usize) -> bool + 'a {
-    let (m, max) = (&w.m, w.max_decoded);
+fn taker<'a>(
+    cur: &'a mut Cursor,
+    m: &'a Matcher,
+    max: usize,
+) -> impl FnMut(&[u8], usize) -> bool + 'a {
     move |b, at| cur.take(m, max, &b[at..])
 }
 
 /// The sink of one response tap.
 struct Sink {
     w: Arc<Inner>,
+    /// the list when the tap started: the scan, the hit index, its
+    /// counter and the event's `kind` and `matched` all go by it
+    list: Arc<List>,
     view: NotifyView,
     /// the event's `encoding`: Content-Encoding as sent (repeated values
     /// joined with ","), or the sniffed coding
@@ -391,14 +756,14 @@ impl Sink {
 
     /// Write the event of a hit on pattern `i`.
     fn emit(&self, i: usize, truncated: bool) {
-        let w = &self.w;
+        let (w, l) = (&self.w, &self.list);
         inc(&w.c.hits);
-        inc(&w.c.pattern_hits[i]);
+        inc(&l.hits[i]);
         let v = &self.view;
         let mut ev = json!({
             "ts": now(),
-            "kind": w.m.kind(),
-            "matched": w.m.patterns()[i],
+            "kind": l.m.kind(),
+            "matched": l.m.patterns()[i],
             "host": lossy(v.kvl_bytes("req-headers", "host")),
             "method": lossy(v.get_bytes("method")),
             "uri": lossy(v.get_bytes("uri")),
@@ -464,7 +829,7 @@ impl Sink {
             return Flow::Stop;
         };
         let p = {
-            let mut out = taker(&mut self.cur, &self.w);
+            let mut out = taker(&mut self.cur, &self.list.m, self.w.max_decoded);
             let mut p = Progress::More;
             for d in pieces.iter().filter(|d| !d.is_empty()) {
                 p = dec.push(d, &mut out);
@@ -523,7 +888,7 @@ impl BodySink for Sink {
             }
         }
         let Some(dec) = &mut self.dec else { return };
-        let o = dec.finish(&mut taker(&mut self.cur, &self.w));
+        let o = dec.finish(&mut taker(&mut self.cur, &self.list.m, self.w.max_decoded));
         self.end(truncated, o);
     }
 }
@@ -544,18 +909,20 @@ impl AgentHandler for Watch {
         if encoding.is_empty() {
             inc(&self.0.c.no_encoding);
         }
+        let list = self.0.lists.current();
         Some(Box::new(Sink {
             w: Arc::clone(&self.0),
-            view: view.clone(),
-            dec: decoder(&encoding, self.0.max_decoded),
-            sniffing: encoding.is_empty().then(Vec::new),
-            encoding,
             cur: Cursor {
-                scan: self.0.m.stream_capped(self.0.max_decoded),
+                scan: list.m.stream_capped(self.0.max_decoded),
                 seen: 0,
                 cut: false,
                 hit: None,
             },
+            list,
+            view: view.clone(),
+            dec: decoder(&encoding, self.0.max_decoded),
+            sniffing: encoding.is_empty().then(Vec::new),
+            encoding,
             got_body: false,
             ended: false,
         }))

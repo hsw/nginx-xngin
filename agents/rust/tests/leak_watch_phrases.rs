@@ -698,10 +698,11 @@ fn load_needs_exactly_one_list() {
     assert_eq!(RE_WINDOW, 4096);
     assert!(!o.pm_icase && !o.re_icase);
 
-    let m = load(Some(&pm_path), None, &o).unwrap();
+    let (m, b) = load(Some(&pm_path), None, &o).unwrap();
+    assert_eq!(b, LIST.as_bytes());
     assert_eq!(m.kind(), "pm");
     assert_eq!(m.first(b"sql syntax error"), None);
-    let m = load(
+    let (m, _) = load(
         Some(&pm_path),
         None,
         &ListOpts {
@@ -712,10 +713,10 @@ fn load_needs_exactly_one_list() {
     .unwrap();
     assert_eq!(m.first(b"sql syntax error"), Some(0));
 
-    let m = load(None, Some(&re_path), &o).unwrap();
+    let (m, _) = load(None, Some(&re_path), &o).unwrap();
     assert_eq!(m.kind(), "re");
     assert_eq!(m.first(b"traceback (most recent call last)"), None);
-    let m = load(
+    let (m, _) = load(
         None,
         Some(&re_path),
         &ListOpts {
@@ -742,6 +743,12 @@ fn load_needs_exactly_one_list() {
     let bad = tmp_file("bad.txt", "ok\n(unclosed\n");
     let e = load(None, Some(&bad), &o).err().expect("bad regex: error");
     assert!(e.contains("line 2"), "{e}");
+    let latin1 = tmp_file("latin1.txt", "ok\n");
+    std::fs::write(&latin1, b"caf\xe9\n").unwrap();
+    let e = load(Some(&latin1), None, &o)
+        .err()
+        .expect("not UTF-8: error");
+    assert!(e.contains(&latin1) && e.contains("UTF-8"), "{e}");
     let missing = load(Some("/nonexistent/leak_watch/pm.txt"), None, &o)
         .err()
         .expect("missing file");
