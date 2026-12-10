@@ -19,7 +19,11 @@ use common::{
     zst, FRAME, MAX_DECODED,
 };
 use phrases::{Matcher, RE_WINDOW};
-use tap::{drive, drive_pieces, event, pm, pm_watch, view, watch_with, Notify, LIST};
+use tap::{
+    assert_leak_deny, assert_mode_action, drive, drive_held, drive_held_pieces, drive_pieces,
+    event, held_view, pm, pm_watch, pm_watch_action, view, watch_with, Held, Notify, LIST,
+};
+use watch::Action;
 use xngin_rs::decode::{Outcome, Progress, StreamDecoder};
 use xngin_rs::{enc_varint, AgentHandler, Flow, NotifyView, FL_NOTIFY_ASYNC, FL_NOTIFY_HAS_BODY};
 
@@ -176,25 +180,29 @@ fn hit_split_between_two_pushes() {
 
 #[test]
 fn sink_only_for_responses() {
-    let (w, _rx) = pm_watch();
-    let mut p = Vec::new();
-    enc_varint(&mut p, "http-request".len() as u64);
-    p.extend_from_slice(b"http-request");
-    let v = NotifyView::parse(&p, FL_NOTIFY_ASYNC | FL_NOTIFY_HAS_BODY).unwrap();
-    assert!(w.body_sink(&v).is_none());
+    // a request, blocking or an async step, gets no sink under either
+    // action: `early_verdict` allows it
+    for action in [Action::Log, Action::Deny(403)] {
+        let (w, _rx) = pm_watch_action(action);
+        let mut p = Vec::new();
+        enc_varint(&mut p, "http-request".len() as u64);
+        p.extend_from_slice(b"http-request");
+        for flags in [FL_NOTIFY_HAS_BODY, FL_NOTIFY_ASYNC | FL_NOTIFY_HAS_BODY] {
+            let v = NotifyView::parse(&p, flags).unwrap();
+            assert!(w.body_sink(&v).is_none(), "{action:?} {flags:#x}");
+        }
+    }
 }
 
 #[test]
-fn no_sink_for_a_held_response() {
-    // a held response (not ASYNC) stays on `handle`, whatever its coding
-    let (w, _rx) = pm_watch();
-    for ce in ["", "gzip"] {
-        let v = Notify {
-            flags: FL_NOTIFY_HAS_BODY,
-            ..Notify::ce(ce)
+fn sink_for_a_held_response_too() {
+    // a held response (not ASYNC) gets a sink like a tap, whatever its
+    // coding and the action
+    for action in [Action::Log, Action::Deny(403)] {
+        let (w, _rx) = pm_watch_action(action);
+        for ce in ["", "gzip"] {
+            assert!(w.body_sink(&held_view(ce)).is_some(), "{ce:?}");
         }
-        .view();
-        assert!(w.body_sink(&v).is_none(), "{ce:?}");
     }
 }
 
@@ -960,4 +968,331 @@ fn sink_dropped_without_finish_counts_as_aborted() {
         (0, 0, 0, 0, 0)
     );
     assert_eq!((c.aborted, c.no_encoding), (2, 1));
+}
+
+// ---------- held responses (`xngin_response on`) ----------
+
+#[test]
+fn held_log_hit_allows_before_last() {
+    // hold + log: the hit writes its event and ends the stream with a
+    // plain allow, before LAST
+    let (w, rx) = pm_watch_action(Action::Log);
+    let body = [page(5_000), b"Fatal error".to_vec(), page(20_000)].concat();
+    let (n, end) = drive_held(&w, &held_view(""), &body, 4096);
+    assert!(matches!(end, Held::Stop), "{end:?}");
+    let frames = body.len().div_ceil(4096);
+    assert!(n < frames, "before LAST: {n} of {frames}");
+    let e = event(&rx);
+    assert_eq!(e["matched"], "Fatal error");
+    assert_mode_action(&e, "hold", "log");
+    assert!(rx.try_recv().is_err(), "one event");
+    let c = w.counters();
+    assert_eq!(
+        (c.responses, c.hits, c.held, c.held_hits, c.aborted),
+        (1, 1, 1, 1, 0)
+    );
+}
+
+#[test]
+fn held_deny_hit_denies_at_once() {
+    // hold + deny: the hit's frame ends the stream with the deny; the
+    // later frames are never fed
+    for ce in ["", "gzip", "br"] {
+        let (w, rx) = pm_watch_action(Action::Deny(451));
+        let body = [page(5_000), b"SQL syntax error".to_vec(), page(60_000)].concat();
+        let data = encode(ce, &body);
+        let (n, end) = drive_held(&w, &held_view(ce), &data, 1000);
+        assert!(matches!(end, Held::Verdict(_)), "{ce:?}: {end:?}");
+        assert_leak_deny(end.verdict(), 451);
+        assert!(n < data.len().div_ceil(1000), "{ce:?}: later BODY ignored");
+        let e = event(&rx);
+        assert_eq!(e["matched"], "SQL syntax error", "{ce:?}");
+        assert_eq!(e["encoding"], ce);
+        assert_mode_action(&e, "hold", "deny");
+        assert!(rx.try_recv().is_err(), "{ce:?}: one event");
+        let c = w.counters();
+        assert_eq!(
+            (c.responses, c.hits, c.held, c.held_hits, c.aborted),
+            (1, 1, 1, 1, 0),
+            "{ce:?}"
+        );
+    }
+}
+
+#[test]
+fn held_deny_hit_in_the_last_frame() {
+    // the match completes in the last BODY frame: still a deny from
+    // `chunk`, before `finish`
+    let (w, rx) = pm_watch_action(Action::Deny(403));
+    let body = b"aaaa Fatal error";
+    let (n, end) = drive_held(&w, &held_view(""), body, 5);
+    assert_eq!(n, body.len().div_ceil(5));
+    assert!(matches!(end, Held::Verdict(_)), "{end:?}");
+    assert_leak_deny(end.verdict(), 403);
+    assert_eq!(event(&rx)["action"], "deny");
+    assert_eq!((w.counters().hits, w.counters().held_hits), (1, 1));
+}
+
+#[test]
+fn held_deny_hit_in_the_decoder_flush() {
+    // a zlib-wrapped deflate start gives its output only at finish
+    // (sink_hit_out_of_finish): the hit found there is a deny from
+    // `finish`, with one event and one count
+    let p = [b"<p>Fatal error</p>".to_vec(), page(20_000)].concat();
+    let data = zlib(&p);
+    let (w, rx) = pm_watch_action(Action::Deny(403));
+    let (n, end) = drive_held_pieces(&w, &held_view("deflate"), &[&data[..200]]);
+    assert_eq!(n, 1);
+    assert!(matches!(end, Held::Finish(Some(_))), "{end:?}");
+    assert_leak_deny(end.verdict(), 403);
+    let e = event(&rx);
+    assert_eq!(
+        (e["matched"].as_str(), e["action"].as_str()),
+        (Some("Fatal error"), Some("deny"))
+    );
+    assert!(rx.try_recv().is_err(), "one event");
+    let c = w.counters();
+    assert_eq!((c.responses, c.hits, c.held, c.held_hits), (1, 1, 1, 1));
+
+    // the same body as a tap under --action deny: the hit in the flush
+    // is logged, and `finish` gives no verdict (drive checks it)
+    let (w, rx) = pm_watch_action(Action::Deny(403));
+    assert_eq!(
+        drive_pieces(&w, &view("deflate"), &[&data[..200]], false),
+        (1, false)
+    );
+    let e = event(&rx);
+    assert_eq!(e["matched"], "Fatal error");
+    assert_mode_action(&e, "tap", "log");
+    assert!(rx.try_recv().is_err(), "one event");
+    let c = w.counters();
+    assert_eq!((c.responses, c.hits, c.held, c.held_hits), (1, 1, 0, 0));
+}
+
+#[test]
+fn held_deny_regex_across_a_frame_boundary() {
+    // a --re-file match split across two BODY frames, in every coding:
+    // the deny comes from the second frame's `chunk`
+    let a = [page(5_000), b"xx ORA-12".to_vec()].concat();
+    let b = [b"345 yy".to_vec(), page(3_000)].concat();
+    for (enc, wire, cut) in split_bodies(&a, &b) {
+        let m = Matcher::re("SQL syntax error\nORA-\\d{5}\n", false, RE_WINDOW).unwrap();
+        let (w, rx) = watch_with(m, MAX_DECODED);
+        let w = w.with_action(Action::Deny(403));
+        let (n, end) =
+            drive_held_pieces(&w, &held_view(header(enc)), &[&wire[..cut], &wire[cut..]]);
+        assert_eq!(n, 2, "{enc:?}");
+        assert!(matches!(end, Held::Verdict(_)), "{enc:?}: {end:?}");
+        assert_leak_deny(end.verdict(), 403);
+        let e = event(&rx);
+        assert_eq!(
+            (e["kind"].as_str(), e["matched"].as_str()),
+            (Some("re"), Some("ORA-\\d{5}")),
+            "{enc:?}"
+        );
+        assert_mode_action(&e, "hold", "deny");
+        assert!(rx.try_recv().is_err(), "{enc:?}: one event");
+    }
+}
+
+#[test]
+fn held_hit_in_a_magic_prefix() {
+    // "(" is the first byte of the zstd magic. Hold + log sniffs as a
+    // tap does: the byte is held until finish, scanned there as
+    // identity, and the hit is logged with a plain allow. Hold + deny
+    // does not sniff: the byte is scanned as it comes, and the deny
+    // comes from that frame
+    let m = || Matcher::pm("(\n", false).unwrap();
+    let (w, rx) = watch_with(m(), MAX_DECODED);
+    let (n, end) = drive_held_pieces(&w, &held_view(""), &[b"("]);
+    assert_eq!(n, 1);
+    assert!(matches!(end, Held::Finish(None)), "{end:?}");
+    let e = event(&rx);
+    assert_eq!(
+        (e["matched"].as_str(), e["action"].as_str()),
+        (Some("("), Some("log"))
+    );
+    assert!(rx.try_recv().is_err(), "one event");
+    let c = w.counters();
+    assert_eq!((c.responses, c.hits, c.held, c.held_hits), (1, 1, 1, 1));
+
+    let (w, rx) = watch_with(m(), MAX_DECODED);
+    let w = w.with_action(Action::Deny(403));
+    let (n, end) = drive_held_pieces(&w, &held_view(""), &[b"("]);
+    assert_eq!(n, 1);
+    assert!(matches!(end, Held::Verdict(_)), "{end:?}");
+    assert_leak_deny(end.verdict(), 403);
+    assert_eq!(event(&rx)["action"], "deny");
+    assert!(rx.try_recv().is_err(), "one event");
+    let c = w.counters();
+    assert_eq!((c.responses, c.hits, c.held, c.held_hits), (1, 1, 1, 1));
+}
+
+#[test]
+fn held_without_a_hit_is_allowed() {
+    // no hit, a --max-decoded cut, an unsupported coding, an empty body:
+    // no verdict (a plain allow) and no event, under either action
+    for action in [Action::Log, Action::Deny(403)] {
+        let (w, rx) = watch_with(pm(), 4096);
+        let w = w.with_action(action);
+        let clean = page(3_000);
+        let (_, end) = drive_held(&w, &held_view(""), &clean, 4096);
+        assert!(
+            matches!(end, Held::Finish(None)),
+            "{action:?} clean: {end:?}"
+        );
+        let gzc = gz(&clean);
+        let (_, end) = drive_held(&w, &held_view("gzip"), &gzc, 4096);
+        assert!(end.verdict().is_none(), "{action:?} clean gzip: {end:?}");
+        // the hit lies past the cap
+        let late = [page(5_000), b"Fatal error".to_vec()].concat();
+        let (n, end) = drive_held(&w, &held_view(""), &late, 4096);
+        assert!(
+            matches!(end, Held::Stop) && n == 2,
+            "{action:?} cut: {end:?}"
+        );
+        let (n, end) = drive_held_pieces(&w, &held_view("compress"), &[b"Fatal error"]);
+        assert!(
+            matches!(end, Held::Stop) && n == 1,
+            "{action:?} unsupported: {end:?}"
+        );
+        let (_, end) = drive_held_pieces(&w, &held_view("compress"), &[]);
+        assert!(
+            matches!(end, Held::Finish(None)),
+            "{action:?} empty: {end:?}"
+        );
+        let (_, end) = drive_held_pieces(&w, &held_view(""), &[]);
+        assert!(
+            matches!(end, Held::Finish(None)),
+            "{action:?} empty: {end:?}"
+        );
+        // a broken coding: corrupt from the first byte, or after some
+        // clean output
+        let (_, end) = drive_held_pieces(&w, &held_view("gzip"), &[b"not gzip at all"]);
+        assert!(end.verdict().is_none(), "{action:?} broken: {end:?}");
+        let bad = valid_then_corrupt("deflate", &page(2_000));
+        let (_, end) = drive_held(&w, &held_view("deflate"), &bad, 4096);
+        assert!(end.verdict().is_none(), "{action:?} partial: {end:?}");
+        assert!(rx.try_recv().is_err(), "{action:?}");
+        let c = w.counters();
+        assert_eq!(
+            (
+                c.responses,
+                c.held,
+                c.hits,
+                c.held_hits,
+                c.truncated,
+                c.unsupported,
+                c.decode_error,
+                c.decode_partial
+            ),
+            (8, 8, 0, 0, 1, 2, 1, 1),
+            "{action:?}"
+        );
+    }
+}
+
+#[test]
+fn held_sink_dropped_without_finish_counts_as_aborted() {
+    // an engine ABORT (a held body over xngin_res_body_max) drops the
+    // sink with no finish: `aborted`, no verdict, not in `held`
+    let (w, rx) = pm_watch_action(Action::Deny(403));
+    let mut s = w.body_sink(&held_view("")).unwrap();
+    assert!(matches!(s.chunk(&page(5_000)), Flow::Continue));
+    drop(s);
+    assert!(rx.try_recv().is_err());
+    let c = w.counters();
+    assert_eq!((c.aborted, c.responses, c.held, c.hits), (1, 0, 0, 0));
+}
+
+#[test]
+fn held_deny_does_not_sniff() {
+    // a gzip body without Content-Encoding (an opaque .tar.gz download)
+    // whose content holds a phrase: hold + deny scans the bytes as they
+    // are and finds nothing; hold + log and a tap sniff it as before
+    let p = [page(9_000), b"SQL syntax error".to_vec(), page(9_000)].concat();
+    let data = gz(&p);
+    let (w, rx) = pm_watch_action(Action::Deny(403));
+    let (_, end) = drive_held(&w, &held_view(""), &data, 4096);
+    assert!(matches!(end, Held::Finish(None)), "{end:?}");
+    assert!(rx.try_recv().is_err());
+    let c = w.counters();
+    assert_eq!((c.sniffed, c.no_encoding, c.hits, c.held), (0, 1, 0, 1));
+    // the same watch's taps still sniff
+    assert!(drive(&w, &view(""), &data, 4096, false).1);
+    assert_eq!(event(&rx)["action"], "log");
+
+    let (w, rx) = pm_watch_action(Action::Log);
+    let (_, end) = drive_held(&w, &held_view(""), &data, 4096);
+    assert!(matches!(end, Held::Stop), "{end:?}");
+    let e = event(&rx);
+    assert_eq!(
+        (e["encoding"].as_str(), e["mode"].as_str()),
+        (Some("gzip"), Some("hold"))
+    );
+    let c = w.counters();
+    assert_eq!((c.sniffed, c.hits, c.held_hits), (1, 1, 1));
+}
+
+#[test]
+fn tap_under_deny_only_logs() {
+    // a tap cannot deny: under --action deny its hit is a plain Stop and
+    // its event says `log`
+    let (w, rx) = pm_watch_action(Action::Deny(403));
+    let mut s = w.body_sink(&view("")).unwrap();
+    assert!(matches!(s.chunk(b"x Fatal error x"), Flow::Stop));
+    drop(s);
+    assert_mode_action(&event(&rx), "tap", "log");
+    // no hit, and the engine's cut (LAST|TRUNCATED): as under log
+    let clean = page(10_000);
+    assert!(!drive(&w, &view(""), &clean, 4096, false).1);
+    assert!(!drive(&w, &view(""), &clean, 4096, true).1);
+    assert!(rx.try_recv().is_err());
+    let c = w.counters();
+    assert_eq!(
+        (c.responses, c.hits, c.truncated, c.held, c.held_hits),
+        (3, 1, 1, 0, 0)
+    );
+}
+
+#[test]
+fn held_counters_only_on_held_responses() {
+    // the same bodies as taps and as held responses: every counter but
+    // `held`/`held_hits` is the same, and taps leave those at 0
+    let bodies: Vec<(&str, Vec<u8>)> = vec![
+        ("", page(10_000)),
+        ("", [page(3_000), b"Fatal error".to_vec()].concat()),
+        (
+            "gzip",
+            gz(&[page(3_000), b"SQL syntax error".to_vec()].concat()),
+        ),
+        ("gzip", b"not gzip".to_vec()),
+        ("compress", b"xx".to_vec()),
+        ("", gz(&page(10_000))),
+    ];
+    let (tap, _rx) = pm_watch_action(Action::Deny(403));
+    let (hold, _rx2) = pm_watch_action(Action::Log);
+    for (ce, b) in &bodies {
+        drive(&tap, &view(ce), b, 1000, false);
+        drive_held(&hold, &held_view(ce), b, 1000);
+    }
+    let (t, h) = (tap.counters(), hold.counters());
+    assert_eq!((t.held, t.held_hits), (0, 0));
+    assert_eq!((h.held, h.held_hits), (6, 2));
+    let pick = |c: watch::Counters| {
+        (
+            c.responses,
+            c.truncated,
+            c.decode_partial,
+            c.decode_error,
+            c.unsupported,
+            c.no_encoding,
+            c.sniffed,
+            c.hits,
+            c.events_dropped,
+            c.aborted,
+        )
+    };
+    assert_eq!(pick(t), pick(h));
+    assert_eq!(pick(t), (6, 0, 0, 1, 1, 3, 1, 2, 0, 0));
 }
