@@ -56,12 +56,17 @@ async fn read_through(
     out
 }
 
+/// The one frame for `sid` among `fs` whose type is one of `types`.
+fn one_of<'a>(fs: &'a [Frame], sid: u64, types: &[u8]) -> &'a Frame {
+    let mut v = fs.iter().filter(|f| types.contains(&f.typ) && f.sid == sid);
+    let f = v.next().unwrap_or_else(|| panic!("no {types:?} frame for {sid}"));
+    assert!(v.next().is_none(), "two {types:?} frames for {sid}");
+    f
+}
+
 /// The one verdict for `sid` among `fs`.
 fn verdict_for(fs: &[Frame], sid: u64) -> &Frame {
-    let mut v = fs.iter().filter(|f| f.typ == FT_VERDICT && f.sid == sid);
-    let f = v.next().unwrap_or_else(|| panic!("no verdict for {sid}"));
-    assert!(v.next().is_none(), "two verdicts for {sid}");
-    f
+    one_of(fs, sid, &[FT_VERDICT])
 }
 
 fn spawn_conn<H: AgentHandler>(handler: H) -> DuplexStream {
@@ -265,15 +270,55 @@ enum Ev {
 
 type Log = Arc<std::sync::Mutex<Vec<Ev>>>;
 
+/// The deny a [`Rec`] answers: 403, reason "sink".
+fn sink_deny() -> Verdict {
+    Verdict::deny(403, "sink")
+}
+
+/// An allow that keeps the stream open for agent BODY frames, with a
+/// reason and a score to show which fields survive.
+fn body_stream_allow() -> Verdict {
+    Verdict {
+        body_stream: true,
+        reason: Some("stream".into()),
+        score: Some(7),
+        ..Verdict::allow()
+    }
+}
+
+/// [`body_stream_allow`] as an async step sends it: the flag dropped,
+/// the other fields kept.
+fn is_body_stream_allow_unflagged(f: &Frame) -> bool {
+    f.typ == FT_VERDICT
+        && f.kvs().unwrap()
+            == vec![
+                ("action".to_string(), Value::Str("allow".into())),
+                ("reason".to_string(), Value::Str("stream".into())),
+                ("score".to_string(), Value::Int(7)),
+            ]
+}
+
+/// The allow that ends an async step whose sink failed.
+fn is_sink_failed(f: &Frame) -> bool {
+    f.typ == FT_VERDICT
+        && f.kvs().unwrap()
+            == vec![
+                ("action".to_string(), Value::Str("allow".into())),
+                ("reason".to_string(), Value::Str("sink-failed".into())),
+            ]
+}
+
 /// Records every call. A chunk "panic" panics in `chunk`; after a
 /// chunk "panic-finish", `finish` panics. A chunk "deny" returns
-/// [`Flow::Verdict`] with a 403 deny (reason "sink"); after a chunk
-/// "finish-deny", `finish` returns that deny.
+/// [`Flow::Verdict`] with [`sink_deny`], a chunk "stream" one with
+/// [`body_stream_allow`]. The last chunk starting "finish-" picks what
+/// `finish` returns: "finish-deny" [`sink_deny`], "finish-req-body" an
+/// allow with `req-body` "new", "finish-stream" [`body_stream_allow`].
 struct Rec {
     log: Log,
     stop_on: Option<&'static [u8]>,
     panic_finish: bool,
-    deny_finish: bool,
+    finish_with: Option<Vec<u8>>,
 }
 
 impl Rec {
@@ -282,7 +327,7 @@ impl Rec {
             log: log.clone(),
             stop_on,
             panic_finish: false,
-            deny_finish: false,
+            finish_with: None,
         })
     }
 }
@@ -292,10 +337,13 @@ impl BodySink for Rec {
         self.log.lock().unwrap().push(Ev::Chunk(data.to_vec()));
         assert_ne!(data, b"panic", "sink chunk panics");
         self.panic_finish |= data == b"panic-finish";
-        self.deny_finish |= data == b"finish-deny";
+        if data.starts_with(b"finish-") {
+            self.finish_with = Some(data.to_vec());
+        }
         match self.stop_on {
             Some(s) if data == s => Flow::Stop,
-            _ if data == b"deny" => Flow::Verdict(Box::new(Verdict::deny(403, "sink"))),
+            _ if data == b"deny" => Flow::Verdict(Box::new(sink_deny())),
+            _ if data == b"stream" => Flow::Verdict(Box::new(body_stream_allow())),
             _ => Flow::Continue,
         }
     }
@@ -303,7 +351,15 @@ impl BodySink for Rec {
     fn finish(self: Box<Self>, truncated: bool) -> Option<Verdict> {
         self.log.lock().unwrap().push(Ev::Finish(truncated));
         assert!(!self.panic_finish, "sink finish panics");
-        self.deny_finish.then(|| Verdict::deny(403, "sink"))
+        match self.finish_with.as_deref() {
+            Some(b"finish-deny") => Some(sink_deny()),
+            Some(b"finish-req-body") => Some(Verdict {
+                req_body: Some(b"new".to_vec()),
+                ..Verdict::allow()
+            }),
+            Some(b"finish-stream") => Some(body_stream_allow()),
+            _ => None,
+        }
     }
 }
 
@@ -313,12 +369,15 @@ impl Drop for Rec {
     }
 }
 
-/// A sink for every tap the server offers (uri "/boom" makes
-/// `body_sink` panic); every other stream goes to `handle`, which answers
-/// deny so a misrouted stream is visible in its verdict.
+/// A [`Rec`] sink for every tap the server offers, or with `all` for
+/// every stream with a body but those whose uri starts "/buf" (uri
+/// "/boom" makes `body_sink` panic); every other stream goes to
+/// `handle`, which answers deny so a misrouted stream is visible in its
+/// verdict.
 struct Sinker {
     log: Log,
     stop_on: Option<&'static [u8]>,
+    all: bool,
 }
 
 #[async_trait]
@@ -328,19 +387,29 @@ impl AgentHandler for Sinker {
     }
 
     fn body_sink(&self, view: &NotifyView) -> Option<Box<dyn BodySink>> {
+        let tap = view.is_async() && view.msg() == "http-response";
         let uri = view.get_str("uri").unwrap_or("");
+        if !(tap || self.all) || uri.starts_with("/buf") {
+            return None;
+        }
         assert_ne!(uri, "/boom", "body_sink panics");
         self.log.lock().unwrap().push(Ev::Open(uri.into()));
         Some(Rec::new(&self.log, self.stop_on))
     }
 }
 
+/// A [`Sinker`] for taps only.
 fn sinker(stop_on: Option<&'static [u8]>) -> (Sinker, Log) {
+    sinker_with(stop_on, false)
+}
+
+fn sinker_with(stop_on: Option<&'static [u8]>, all: bool) -> (Sinker, Log) {
     let log: Log = Default::default();
     (
         Sinker {
             log: log.clone(),
             stop_on,
+            all,
         },
         log,
     )
@@ -349,23 +418,11 @@ fn sinker(stop_on: Option<&'static [u8]>) -> (Sinker, Log) {
 const TAP: u32 = FL_NOTIFY_ASYNC | FL_NOTIFY_HAS_BODY;
 
 fn resp_notify(sid: u64, uri: &str, flags: u32) -> Frame {
-    Frame::new(
-        FT_NOTIFY,
-        flags,
-        sid,
-        0,
-        notify_payload("http-response", &[("uri", Value::Str(uri.into()))]),
-    )
+    open_notify("http-response", sid, uri, flags, &[])
 }
 
 fn req_notify(sid: u64, uri: &str, flags: u32) -> Frame {
-    Frame::new(
-        FT_NOTIFY,
-        flags,
-        sid,
-        0,
-        notify_payload("http-request", &[("uri", Value::Str(uri.into()))]),
-    )
+    open_notify("http-request", sid, uri, flags, &[])
 }
 
 /// A response tap with a body, uri "/{sid}".
@@ -387,11 +444,7 @@ fn is_plain_allow(f: &Frame) -> bool {
 }
 
 fn reason(f: &Frame) -> Option<Value> {
-    f.kvs()
-        .unwrap()
-        .into_iter()
-        .find(|(k, _)| k == "reason")
-        .map(|kv| kv.1)
+    kv(f, "reason")
 }
 
 /// A raw STR KV whose bytes need not be UTF-8.
@@ -528,8 +581,9 @@ async fn sink_stop_answers_at_once_and_ignores_late_body() {
     );
 }
 
-/// Taps get sinks and no verdict; every other stream, an async request
-/// body included, is buffered for `handle` without a `body_sink` call.
+/// A handler that sinks only taps: they get sinks and no verdict; every
+/// stream it declines, an async request body included, is buffered for
+/// `handle`.
 #[tokio::test]
 async fn sink_streams_interleave_and_others_use_handle() {
     let (h, log) = sinker(None);
@@ -592,12 +646,18 @@ async fn conn_close_drops_open_sinks() {
         .any(|e| matches!(e, Ev::Finish(_))));
 }
 
-/// A sink whose `Drop` logs, then panics (unless already unwinding).
+/// A sink whose `Drop` logs, then panics (unless already unwinding). A
+/// chunk "deny" returns [`Flow::Verdict`] with [`sink_deny`], a chunk
+/// "stop" [`Flow::Stop`].
 struct DropPanics(Log);
 
 impl BodySink for DropPanics {
-    fn chunk(&mut self, _data: &[u8]) -> Flow {
-        Flow::Continue
+    fn chunk(&mut self, data: &[u8]) -> Flow {
+        match data {
+            b"deny" => Flow::Verdict(Box::new(sink_deny())),
+            b"stop" => Flow::Stop,
+            _ => Flow::Continue,
+        }
     }
 
     fn finish(self: Box<Self>, _truncated: bool) -> Option<Verdict> {
@@ -917,6 +977,688 @@ async fn sink_burst_keeps_frame_order() {
         .collect();
     assert_eq!(order, (0..200u32).map(|i| i as u8).collect::<Vec<_>>());
     assert_eq!(log.iter().filter(|e| **e == Ev::Finish(false)).count(), 2);
+}
+
+// ---------- sinks on blocking and async-step streams ----------
+
+/// The msg names of a blocking stream with a body: a request and a held
+/// response (`xngin_response on`, not ASYNC).
+const BLOCKING: [&str; 2] = ["http-request", "http-response"];
+
+/// A NOTIFY for `msg` with uri `uri`, then `extra`.
+fn open_notify(msg: &str, sid: u64, uri: &str, flags: u32, extra: &[(&str, Value)]) -> Frame {
+    let mut kvs = vec![("uri", Value::Str(uri.into()))];
+    kvs.extend(extra.iter().cloned());
+    Frame::new(FT_NOTIFY, flags, sid, 0, notify_payload(msg, &kvs))
+}
+
+/// A blocking NOTIFY with a body.
+fn held(msg: &str, sid: u64, uri: &str) -> Frame {
+    open_notify(msg, sid, uri, FL_NOTIFY_HAS_BODY, &[])
+}
+
+/// An async request step with a body.
+fn async_step(sid: u64, uri: &str) -> Frame {
+    req_notify(sid, uri, FL_NOTIFY_ASYNC | FL_NOTIFY_HAS_BODY)
+}
+
+/// The (type, sid) of every VERDICT and ABORT among `fs`, in order.
+fn answers(fs: &[Frame]) -> Vec<(u8, u64)> {
+    fs.iter()
+        .filter(|f| f.typ == FT_VERDICT || f.typ == FT_ABORT)
+        .map(|f| (f.typ, f.sid))
+        .collect()
+}
+
+/// The value of the `name` field of `f`.
+fn kv(f: &Frame, name: &str) -> Option<Value> {
+    f.kvs()
+        .unwrap()
+        .into_iter()
+        .find(|(k, _)| k == name)
+        .map(|kv| kv.1)
+}
+
+/// The frame is [`sink_deny`], sent as is.
+fn is_sink_deny(f: &Frame) -> bool {
+    f.typ == FT_VERDICT
+        && kv(f, "action") == Some(Value::Str("deny".into()))
+        && kv(f, "status") == Some(Value::Int(403))
+        && kv(f, "reason") == Some(Value::Str("sink".into()))
+}
+
+/// The one frame for `sid` among `fs`, VERDICT or ABORT.
+fn answer_for(fs: &[Frame], sid: u64) -> &Frame {
+    one_of(fs, sid, &[FT_VERDICT, FT_ABORT])
+}
+
+fn finishes(log: &Log) -> usize {
+    log.lock()
+        .unwrap()
+        .iter()
+        .filter(|e| matches!(e, Ev::Finish(_)))
+        .count()
+}
+
+fn drops(log: &Log) -> usize {
+    log.lock().unwrap().iter().filter(|e| **e == Ev::Drop).count()
+}
+
+/// A verdict from `chunk` goes out before LAST, the sink is dropped
+/// without `finish`, and the stream's later BODY frames reach nothing.
+#[tokio::test]
+async fn blocking_sink_denies_before_last() {
+    for msg in BLOCKING {
+        let (h, log) = sinker_with(None, true);
+        let mut c = spawn_conn(h);
+        handshake(&mut c).await;
+
+        send(&mut c, &held(msg, 1, "/1")).await;
+        send(&mut c, &body(1, 0, 0, b"a")).await;
+        send(&mut c, &body(1, 0, 1, b"deny")).await;
+        let fs = read_through(&mut c, FT_VERDICT, 1).await;
+        assert!(is_sink_deny(answer_for(&fs, 1)), "{msg}");
+        send(&mut c, &body(1, 0, 2, b"more")).await;
+        send(&mut c, &body(1, FL_BODY_LAST, 3, b"x")).await;
+        let late = settle(&mut c).await;
+        assert_eq!(answers(&fs), vec![(FT_VERDICT, 1)], "{msg}");
+        assert_eq!(answers(&late), vec![], "{msg}");
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                Ev::Open("/1".into()),
+                Ev::Chunk(b"a".to_vec()),
+                Ev::Chunk(b"deny".to_vec()),
+                Ev::Drop
+            ],
+            "{msg}"
+        );
+    }
+}
+
+/// `Stop` before LAST is a plain allow, sent at once.
+#[tokio::test]
+async fn blocking_sink_stop_is_an_allow() {
+    for msg in BLOCKING {
+        let (h, log) = sinker_with(Some(b"stop"), true);
+        let mut c = spawn_conn(h);
+        handshake(&mut c).await;
+
+        send(&mut c, &held(msg, 1, "/1")).await;
+        send(&mut c, &body(1, 0, 0, b"stop")).await;
+        let fs = read_through(&mut c, FT_VERDICT, 1).await;
+        assert!(is_plain_allow(answer_for(&fs, 1)), "{msg}");
+        send(&mut c, &body(1, FL_BODY_LAST, 1, b"x")).await;
+        let late = settle(&mut c).await;
+        assert_eq!(answers(&late), vec![], "{msg}");
+        assert_eq!(finishes(&log), 0, "{msg}");
+    }
+}
+
+/// At LAST, `finish` decides: `None` is a plain allow, `Some` is sent;
+/// an empty LAST reaches `finish` too.
+#[tokio::test]
+async fn blocking_sink_finish_decides() {
+    for msg in BLOCKING {
+        let (h, log) = sinker_with(None, true);
+        let mut c = spawn_conn(h);
+        handshake(&mut c).await;
+
+        send(&mut c, &held(msg, 1, "/1")).await;
+        send(&mut c, &body(1, FL_BODY_LAST, 0, b"x")).await;
+        send(&mut c, &held(msg, 3, "/3")).await;
+        send(&mut c, &body(3, 0, 0, b"finish-deny")).await;
+        send(&mut c, &body(3, FL_BODY_LAST, 1, b"y")).await;
+        // an empty LAST
+        send(&mut c, &held(msg, 5, "/5")).await;
+        send(&mut c, &body(5, 0, 0, b"finish-deny")).await;
+        send(&mut c, &body(5, FL_BODY_LAST, 1, b"")).await;
+        send(&mut c, &held(msg, 7, "/7")).await;
+        send(&mut c, &body(7, 0, 0, b"ab")).await;
+        send(&mut c, &body(7, FL_BODY_LAST, 1, b"")).await;
+        let fs = settle(&mut c).await;
+        assert_eq!(
+            answers(&fs),
+            vec![(FT_VERDICT, 1), (FT_VERDICT, 3), (FT_VERDICT, 5), (FT_VERDICT, 7)],
+            "{msg}"
+        );
+        assert!(is_plain_allow(answer_for(&fs, 1)), "{msg}");
+        assert!(is_sink_deny(answer_for(&fs, 3)), "{msg}");
+        assert!(is_sink_deny(answer_for(&fs, 5)), "{msg}");
+        assert!(is_plain_allow(answer_for(&fs, 7)), "{msg}");
+        assert_eq!(finishes(&log), 4, "{msg}");
+        assert!(!log.lock().unwrap().contains(&Ev::Chunk(Vec::new())), "{msg}");
+    }
+}
+
+/// On the LAST frame `Stop` is an allow, a verdict is sent and a panic
+/// is an ABORT; none of them calls `finish`.
+#[tokio::test]
+async fn blocking_sink_outcomes_on_the_last_frame() {
+    for msg in BLOCKING {
+        let (h, log) = sinker_with(Some(b"stop"), true);
+        let mut c = spawn_conn(h);
+        handshake(&mut c).await;
+
+        send(&mut c, &held(msg, 1, "/1")).await;
+        send(&mut c, &body(1, FL_BODY_LAST, 0, b"stop")).await;
+        send(&mut c, &held(msg, 3, "/3")).await;
+        send(&mut c, &body(3, FL_BODY_LAST, 0, b"deny")).await;
+        send(&mut c, &held(msg, 5, "/5")).await;
+        send(&mut c, &body(5, FL_BODY_LAST, 0, b"panic")).await;
+        let fs = settle(&mut c).await;
+        assert_eq!(
+            answers(&fs),
+            vec![(FT_VERDICT, 1), (FT_VERDICT, 3), (FT_ABORT, 5)],
+            "{msg}"
+        );
+        assert!(is_plain_allow(answer_for(&fs, 1)), "{msg}");
+        assert!(is_sink_deny(answer_for(&fs, 3)), "{msg}");
+        assert_eq!(finishes(&log), 0, "{msg}");
+    }
+}
+
+/// A panic in `body_sink`, `chunk` or `finish` ends a blocking stream
+/// with an ABORT and no VERDICT; later BODY frames reach nothing and
+/// the conn serves other streams.
+#[tokio::test]
+async fn blocking_sink_panics_send_abort() {
+    for msg in BLOCKING {
+        let (h, log) = sinker_with(None, true);
+        let mut c = spawn_conn(h);
+        handshake(&mut c).await;
+
+        send(&mut c, &held(msg, 1, "/boom")).await;
+        let fs = read_through(&mut c, FT_ABORT, 1).await;
+        assert_eq!(answers(&fs), vec![(FT_ABORT, 1)], "{msg}");
+        send(&mut c, &body(1, FL_BODY_LAST, 0, b"late")).await;
+        send(&mut c, &held(msg, 3, "/3")).await;
+        send(&mut c, &body(3, 0, 0, b"panic")).await;
+        send(&mut c, &body(3, FL_BODY_LAST, 1, b"late")).await;
+        send(&mut c, &held(msg, 5, "/5")).await;
+        send(&mut c, &body(5, 0, 0, b"panic-finish")).await;
+        send(&mut c, &body(5, FL_BODY_LAST, 1, b"x")).await;
+        send(&mut c, &held(msg, 7, "/7")).await;
+        send(&mut c, &body(7, FL_BODY_LAST, 0, b"x")).await;
+        let fs = settle(&mut c).await;
+        assert_eq!(
+            answers(&fs),
+            vec![(FT_ABORT, 3), (FT_ABORT, 5), (FT_VERDICT, 7)],
+            "{msg}"
+        );
+        assert!(is_plain_allow(answer_for(&fs, 7)), "{msg}");
+        assert_eq!(drops(&log), 3, "{msg}");
+        let log = log.lock().unwrap();
+        assert!(!log.contains(&Ev::Open("/boom".into())), "{msg}");
+        assert!(!log.contains(&Ev::Chunk(b"late".to_vec())), "{msg}");
+    }
+}
+
+/// The sink is dropped before its verdict is encoded: a `Drop` that
+/// panics after a verdict or a `Stop` from `chunk`, or inside `finish`,
+/// turns a blocking stream's answer into an ABORT alone, and an async
+/// step's into the `sink-failed` allow. On an engine ABORT or a
+/// repeated NOTIFY it sends nothing.
+#[tokio::test]
+async fn sink_drop_panic_replaces_the_verdict() {
+    let log: Log = Default::default();
+    let mut c = spawn_conn(DropPanicker(log.clone()));
+    handshake(&mut c).await;
+
+    // (label, the stream's NOTIFY, the answer each failed sink sends)
+    type Open = fn(u64, &str) -> Frame;
+    type Failed = fn(&Frame) -> bool;
+    let cases: [(&str, Open, Failed); 3] = [
+        (BLOCKING[0], |sid, uri| held(BLOCKING[0], sid, uri), |f| f.typ == FT_ABORT),
+        (BLOCKING[1], |sid, uri| held(BLOCKING[1], sid, uri), |f| f.typ == FT_ABORT),
+        ("async step", async_step, is_sink_failed),
+    ];
+    let mut dropped = 0;
+    for (label, open, failed) in cases {
+        send(&mut c, &open(1, "/1")).await;
+        send(&mut c, &body(1, 0, 0, b"deny")).await;
+        send(&mut c, &open(3, "/3")).await;
+        send(&mut c, &body(3, 0, 0, b"stop")).await;
+        send(&mut c, &open(5, "/5")).await;
+        send(&mut c, &body(5, FL_BODY_LAST, 0, b"x")).await;
+        // endings that send nothing
+        send(&mut c, &open(7, "/7")).await;
+        send(&mut c, &body(7, 0, 0, b"a")).await;
+        send(&mut c, &abort(7)).await;
+        send(&mut c, &open(9, "/old")).await;
+        send(&mut c, &body(9, 0, 0, b"a")).await;
+        send(&mut c, &open(9, "/new")).await;
+        send(&mut c, &abort(9)).await;
+        let fs = settle(&mut c).await;
+        dropped += 6;
+        assert_eq!(log.lock().unwrap().len(), dropped, "{label}: every sink dropped");
+        let sids: Vec<u64> = answers(&fs).iter().map(|a| a.1).collect();
+        assert_eq!(sids, [1, 3, 5], "{label}");
+        for sid in [1, 3, 5] {
+            assert!(failed(answer_for(&fs, sid)), "{label}: sid {sid}");
+        }
+    }
+}
+
+/// A `body_stream` verdict cannot be served by a sink: ABORT on a
+/// blocking stream, from `chunk` or from `finish`; on an async step,
+/// where the engine reads no BODY frames, the verdict goes out without
+/// the flag, its other fields kept.
+#[tokio::test]
+async fn sink_body_stream_verdict_is_refused() {
+    for msg in BLOCKING {
+        let (h, _log) = sinker_with(None, true);
+        let mut c = spawn_conn(h);
+        handshake(&mut c).await;
+
+        send(&mut c, &held(msg, 1, "/1")).await;
+        send(&mut c, &body(1, 0, 0, b"stream")).await;
+        send(&mut c, &held(msg, 3, "/3")).await;
+        send(&mut c, &body(3, 0, 0, b"finish-stream")).await;
+        send(&mut c, &body(3, FL_BODY_LAST, 1, b"x")).await;
+        let fs = settle(&mut c).await;
+        assert_eq!(answers(&fs), vec![(FT_ABORT, 1), (FT_ABORT, 3)], "{msg}");
+    }
+    let (h, _log) = sinker_with(None, true);
+    let mut c = spawn_conn(h);
+    handshake(&mut c).await;
+    send(&mut c, &async_step(1, "/1")).await;
+    send(&mut c, &body(1, 0, 0, b"stream")).await;
+    send(&mut c, &async_step(3, "/3")).await;
+    send(&mut c, &body(3, 0, 0, b"finish-stream")).await;
+    send(&mut c, &body(3, FL_BODY_LAST, 1, b"x")).await;
+    let fs = settle(&mut c).await;
+    assert_eq!(answers(&fs), vec![(FT_VERDICT, 1), (FT_VERDICT, 3)]);
+    assert!(is_body_stream_allow_unflagged(answer_for(&fs, 1)));
+    assert!(is_body_stream_allow_unflagged(answer_for(&fs, 3)));
+}
+
+/// `finish` can replace the request body.
+#[tokio::test]
+async fn sink_finish_sends_req_body() {
+    for msg in BLOCKING {
+        let (h, _log) = sinker_with(None, true);
+        let mut c = spawn_conn(h);
+        handshake(&mut c).await;
+
+        send(&mut c, &held(msg, 1, "/1")).await;
+        send(&mut c, &body(1, 0, 0, b"finish-req-body")).await;
+        send(&mut c, &body(1, FL_BODY_LAST, 1, b"x")).await;
+        let fs = settle(&mut c).await;
+        let v = answer_for(&fs, 1);
+        assert_eq!(v.typ, FT_VERDICT, "{msg}");
+        assert_eq!(kv(v, "action"), Some(Value::Str("allow".into())), "{msg}");
+        assert_eq!(kv(v, "req-body"), Some(Value::Bin(b"new".to_vec())), "{msg}");
+    }
+}
+
+/// `finish(true)` from LAST|TRUNCATED, and from a NOTIFY's
+/// `body-truncated` with a plain LAST (the last such field counts, and
+/// only a `true` BOOL sets it, as in a [`Request`]), on every stream
+/// kind: blocking, async step and tap.
+#[tokio::test]
+async fn sink_finish_merges_truncated() {
+    let kinds = [
+        ("http-request", FL_NOTIFY_HAS_BODY),
+        ("http-response", FL_NOTIFY_HAS_BODY),
+        ("http-request", FL_NOTIFY_ASYNC | FL_NOTIFY_HAS_BODY),
+        ("http-response", TAP),
+    ];
+    for (msg, flags) in kinds {
+        let (h, log) = sinker_with(None, true);
+        let mut c = spawn_conn(h);
+        handshake(&mut c).await;
+
+        let bt = |v: Value| ("body-truncated", v);
+        let cases: [&[(&str, Value)]; 7] = [
+            &[],
+            &[bt(Value::Bool(true))],
+            &[bt(Value::Bool(true)), bt(Value::Bool(false))],
+            &[bt(Value::Bool(false))],
+            &[bt(Value::Int(1))],
+            &[bt(Value::Str("true".into()))],
+            &[bt(Value::Bool(false)), bt(Value::Bool(true))],
+        ];
+        // sid 1: LAST|TRUNCATED, no field; then one sid per case
+        send(&mut c, &open_notify(msg, 1, "/1", flags, &[])).await;
+        send(&mut c, &body(1, 0, 0, b"a")).await;
+        send(&mut c, &body(1, FL_BODY_LAST | FL_BODY_TRUNCATED, 1, b"b")).await;
+        for (i, extra) in cases[1..].iter().enumerate() {
+            let sid = 3 + 2 * i as u64;
+            send(&mut c, &open_notify(msg, sid, "/n", flags, extra)).await;
+            send(&mut c, &body(sid, FL_BODY_LAST, 0, b"c")).await;
+        }
+        let fs = settle(&mut c).await;
+        let tap = msg == "http-response" && flags == TAP;
+        let want = if tap { 0 } else { cases.len() };
+        assert_eq!(answers(&fs).len(), want, "{msg} {flags:#x}");
+        let ends: Vec<bool> = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                Ev::Finish(t) => Some(*t),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            ends,
+            vec![true, true, false, false, false, false, true],
+            "{msg} {flags:#x}"
+        );
+    }
+}
+
+/// An async request step: a verdict is sent as is (the engine logs its
+/// action, reason, score and vars); a panic anywhere gives the
+/// `sink-failed` allow, never an ABORT.
+#[tokio::test]
+async fn async_step_sink_verdicts_and_panics() {
+    let (h, _log) = sinker_with(None, true);
+    let mut c = spawn_conn(h);
+    handshake(&mut c).await;
+
+    send(&mut c, &async_step(1, "/1")).await;
+    send(&mut c, &body(1, 0, 0, b"deny")).await;
+    send(&mut c, &async_step(3, "/3")).await;
+    send(&mut c, &body(3, 0, 0, b"finish-deny")).await;
+    send(&mut c, &body(3, FL_BODY_LAST, 1, b"x")).await;
+    send(&mut c, &async_step(5, "/boom")).await;
+    send(&mut c, &async_step(7, "/7")).await;
+    send(&mut c, &body(7, 0, 0, b"panic")).await;
+    send(&mut c, &async_step(9, "/9")).await;
+    send(&mut c, &body(9, 0, 0, b"panic-finish")).await;
+    send(&mut c, &body(9, FL_BODY_LAST, 1, b"x")).await;
+    send(&mut c, &async_step(11, "/11")).await;
+    send(&mut c, &body(11, FL_BODY_LAST, 0, b"panic")).await;
+    let fs = settle(&mut c).await;
+    assert_eq!(
+        answers(&fs),
+        [1u64, 3, 5, 7, 9, 11]
+            .iter()
+            .map(|s| (FT_VERDICT, *s))
+            .collect::<Vec<_>>()
+    );
+    assert!(is_sink_deny(answer_for(&fs, 1)));
+    assert!(is_sink_deny(answer_for(&fs, 3)));
+    for sid in [5, 7, 9, 11] {
+        assert!(is_sink_failed(answer_for(&fs, sid)), "sid {sid}");
+    }
+}
+
+/// An engine ABORT or a conn close ends an open blocking sink with no
+/// frame and no `finish`; its `Drop` runs.
+#[tokio::test]
+async fn blocking_sink_abort_and_close_send_nothing() {
+    for msg in BLOCKING {
+        let (h, log) = sinker_with(None, true);
+        let mut c = spawn_conn(h);
+        handshake(&mut c).await;
+
+        send(&mut c, &held(msg, 1, "/1")).await;
+        send(&mut c, &body(1, 0, 0, b"a")).await;
+        send(&mut c, &abort(1)).await;
+        send(&mut c, &body(1, FL_BODY_LAST, 1, b"late")).await;
+        send(&mut c, &held(msg, 3, "/3")).await;
+        send(&mut c, &body(3, 0, 0, b"b")).await;
+        let fs = settle(&mut c).await;
+        assert_eq!(answers(&fs), vec![], "{msg}");
+        assert_eq!(drops(&log), 1, "{msg}");
+        drop(c);
+        wait_for("sink drop on conn close", || drops(&log) == 2).await;
+        assert_eq!(finishes(&log), 0, "{msg}");
+    }
+}
+
+/// A repeated NOTIFY drops an open blocking sink with no ABORT; the new
+/// stream on the sid is answered as usual.
+#[tokio::test]
+async fn repeated_notify_replaces_an_open_blocking_sink() {
+    for msg in BLOCKING {
+        let (h, log) = sinker_with(None, true);
+        let mut c = spawn_conn(h);
+        handshake(&mut c).await;
+
+        send(&mut c, &held(msg, 1, "/old")).await;
+        send(&mut c, &body(1, 0, 0, b"a")).await;
+        send(&mut c, &held(msg, 1, "/new")).await;
+        send(&mut c, &body(1, FL_BODY_LAST, 0, b"b")).await;
+        let fs = settle(&mut c).await;
+        assert_eq!(answers(&fs), vec![(FT_VERDICT, 1)], "{msg}");
+        assert!(is_plain_allow(answer_for(&fs, 1)), "{msg}");
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                Ev::Open("/old".into()),
+                Ev::Chunk(b"a".to_vec()),
+                Ev::Drop,
+                Ev::Open("/new".into()),
+                Ev::Chunk(b"b".to_vec()),
+                Ev::Finish(false),
+                Ev::Drop
+            ],
+            "{msg}"
+        );
+    }
+}
+
+/// A stream whose sink the handler declines is buffered for `handle`.
+#[tokio::test]
+async fn declined_sink_still_buffers() {
+    for msg in BLOCKING {
+        let (h, log) = sinker_with(None, true);
+        let mut c = spawn_conn(h);
+        handshake(&mut c).await;
+
+        send(&mut c, &held(msg, 1, "/buf1")).await;
+        send(&mut c, &body(1, 0, 0, b"ab")).await;
+        send(&mut c, &body(1, FL_BODY_LAST, 1, b"c")).await;
+        let fs = read_through(&mut c, FT_VERDICT, 1).await;
+        assert_eq!(
+            reason(answer_for(&fs, 1)),
+            Some(Value::Str(format!("handle:{msg}:3")))
+        );
+        assert!(log.lock().unwrap().is_empty(), "{msg}");
+    }
+}
+
+/// Open blocking and async-step sinks hold no request slot: with
+/// `max_streams` 1, a buffered stream and a body-less one still get
+/// their `handle` calls.
+#[tokio::test]
+async fn blocking_sinks_hold_no_request_slot() {
+    let (h, log) = sinker_with(None, true);
+    let (mut c, _stats) = spawn_server(server_with(h, 1, None));
+    handshake(&mut c).await;
+
+    for (sid, msg) in [(1u64, BLOCKING[0]), (3, BLOCKING[1])] {
+        send(&mut c, &held(msg, sid, &format!("/{sid}"))).await;
+        send(&mut c, &body(sid, 0, 0, b"a")).await;
+    }
+    send(&mut c, &async_step(9, "/9")).await;
+    send(&mut c, &body(9, 0, 0, b"a")).await;
+    send(&mut c, &held(BLOCKING[0], 5, "/buf5")).await;
+    send(&mut c, &body(5, FL_BODY_LAST, 0, b"x")).await;
+    send(&mut c, &req_notify(7, "/7", 0)).await;
+    let fs = read_verdicts(&mut c, &[5, 7]).await;
+    assert_eq!(answers(&fs), vec![(FT_VERDICT, 5), (FT_VERDICT, 7)]);
+    assert_eq!(finishes(&log), 0, "the sinks are still open");
+
+    send(&mut c, &body(1, FL_BODY_LAST, 1, b"b")).await;
+    send(&mut c, &body(3, FL_BODY_LAST, 1, b"b")).await;
+    send(&mut c, &body(9, FL_BODY_LAST, 1, b"b")).await;
+    let fs = settle(&mut c).await;
+    assert_eq!(
+        answers(&fs),
+        vec![(FT_VERDICT, 1), (FT_VERDICT, 3), (FT_VERDICT, 9)]
+    );
+}
+
+/// An async step's sink ends as a blocking one does: `Stop` is an
+/// allow before LAST and on it, a verdict on the LAST frame is sent,
+/// `finish` decides at LAST (an empty LAST too); an engine ABORT, a
+/// repeated NOTIFY and a conn close send nothing.
+#[tokio::test]
+async fn async_step_sink_ends_like_a_blocking_one() {
+    let (h, log) = sinker_with(Some(b"stop"), true);
+    let mut c = spawn_conn(h);
+    handshake(&mut c).await;
+
+    send(&mut c, &async_step(1, "/1")).await;
+    send(&mut c, &body(1, 0, 0, b"stop")).await;
+    let fs = read_through(&mut c, FT_VERDICT, 1).await;
+    assert_eq!(answers(&fs), vec![(FT_VERDICT, 1)]);
+    send(&mut c, &body(1, FL_BODY_LAST, 1, b"late")).await;
+    send(&mut c, &async_step(3, "/3")).await;
+    send(&mut c, &body(3, FL_BODY_LAST, 0, b"stop")).await;
+    send(&mut c, &async_step(5, "/5")).await;
+    send(&mut c, &body(5, 0, 0, b"a")).await;
+    send(&mut c, &body(5, FL_BODY_LAST, 1, b"b")).await;
+    send(&mut c, &async_step(7, "/7")).await;
+    send(&mut c, &body(7, 0, 0, b"finish-deny")).await;
+    send(&mut c, &body(7, FL_BODY_LAST, 1, b"")).await;
+    send(&mut c, &async_step(9, "/9")).await;
+    send(&mut c, &body(9, FL_BODY_LAST, 0, b"deny")).await;
+    send(&mut c, &async_step(11, "/11")).await;
+    send(&mut c, &body(11, 0, 0, b"a")).await;
+    send(&mut c, &abort(11)).await;
+    send(&mut c, &async_step(13, "/old")).await;
+    send(&mut c, &body(13, 0, 0, b"a")).await;
+    send(&mut c, &async_step(13, "/new")).await;
+    send(&mut c, &body(13, FL_BODY_LAST, 0, b"b")).await;
+    send(&mut c, &async_step(15, "/15")).await;
+    send(&mut c, &body(15, 0, 0, b"a")).await;
+    let fs = settle(&mut c).await;
+    assert_eq!(
+        answers(&fs),
+        [3u64, 5, 7, 9, 13]
+            .iter()
+            .map(|s| (FT_VERDICT, *s))
+            .collect::<Vec<_>>()
+    );
+    for sid in [3, 5, 13] {
+        assert!(is_plain_allow(answer_for(&fs, sid)), "sid {sid}");
+    }
+    assert!(is_sink_deny(answer_for(&fs, 7)));
+    assert!(is_sink_deny(answer_for(&fs, 9)));
+    assert!(!log.lock().unwrap().contains(&Ev::Chunk(b"late".to_vec())));
+    assert_eq!(finishes(&log), 3, "sids 5, 7 and 13");
+
+    drop(c);
+    wait_for("every sink dropped on conn close", || drops(&log) == 9).await;
+    assert_eq!(finishes(&log), 3, "no finish at conn close");
+}
+
+/// A DISCON ends the conn with every open sink dropped: no frame for
+/// any of them, no `finish`, and the conn closes.
+#[tokio::test]
+async fn discon_drops_open_sinks_without_a_frame() {
+    let (h, log) = sinker_with(None, true);
+    let mut c = spawn_conn(h);
+    handshake(&mut c).await;
+
+    let mut out = Vec::new();
+    for (sid, f) in [
+        (1u64, held(BLOCKING[0], 1, "/1")),
+        (3, held(BLOCKING[1], 3, "/3")),
+        (5, async_step(5, "/5")),
+        (7, tap(7)),
+    ] {
+        out.extend(f.marshal());
+        out.extend(body(sid, 0, 0, b"a").marshal());
+    }
+    out.extend(Frame::new(FT_PING, 0, 0, 0, b"p".to_vec()).marshal());
+    out.extend(Frame::new(FT_DISCON, 0, 0, 0, Vec::new()).marshal());
+    c.write_all(&out).await.unwrap();
+    let mut fs = read_through(&mut c, FT_PONG, 0).await;
+    let mut rest = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), c.read_to_end(&mut rest))
+        .await
+        .expect("conn still open after DISCON")
+        .unwrap();
+    fs.extend(feed(&mut rest).unwrap());
+    assert_eq!(answers(&fs), vec![]);
+    wait_for("every sink dropped on DISCON", || drops(&log) == 4).await;
+    assert_eq!(finishes(&log), 0);
+}
+
+/// Answers early for every stream it is asked about, and opens a
+/// [`Rec`] sink for a uri starting "/sink"; records each uri
+/// `early_verdict` saw.
+struct EarlySinker {
+    early: Entered,
+    log: Log,
+}
+
+#[async_trait]
+impl AgentHandler for EarlySinker {
+    async fn handle(&self, _req: &Request) -> Verdict {
+        Verdict::deny(500, "handle must not run")
+    }
+
+    async fn early_verdict(&self, req: &Request) -> Option<Verdict> {
+        let uri = req.get("uri").unwrap_or("").to_string();
+        self.early.lock().unwrap().push(uri);
+        Some(Verdict::deny(451, "early"))
+    }
+
+    fn body_sink(&self, view: &NotifyView) -> Option<Box<dyn BodySink>> {
+        let uri = view.get_str("uri")?;
+        if !uri.starts_with("/sink") {
+            return None;
+        }
+        Some(Rec::new(&self.log, None))
+    }
+}
+
+/// A stream given a sink never reaches `early_verdict`; one whose sink
+/// is declined does.
+#[tokio::test]
+async fn early_verdict_skips_sink_streams() {
+    let early: Entered = Default::default();
+    let mut c = spawn_conn(EarlySinker {
+        early: early.clone(),
+        log: Default::default(),
+    });
+    handshake(&mut c).await;
+
+    send(&mut c, &held(BLOCKING[0], 1, "/sink1")).await;
+    send(&mut c, &held(BLOCKING[1], 3, "/sink3")).await;
+    send(&mut c, &async_step(5, "/sink5")).await;
+    for sid in [1u64, 3, 5] {
+        send(&mut c, &body(sid, FL_BODY_LAST, 0, b"a")).await;
+    }
+    send(&mut c, &held(BLOCKING[0], 7, "/buf7")).await;
+    let fs = read_verdicts(&mut c, &[1, 3, 5, 7]).await;
+    for sid in [1, 3, 5] {
+        assert!(is_plain_allow(answer_for(&fs, sid)), "sid {sid}");
+    }
+    assert_eq!(kv(answer_for(&fs, 7), "reason"), Some(Value::Str("early".into())));
+    assert_eq!(*early.lock().unwrap(), vec!["/buf7".to_string()]);
+}
+
+/// Blocking sinks take no tap slot, and a tap over the tap budget is
+/// still skipped while they are open.
+#[tokio::test]
+async fn tap_budget_ignores_blocking_sinks() {
+    let (h, log) = sinker_with(None, true);
+    let (mut c, stats) = spawn_server(server_with(h, 256, Some(1)));
+    handshake(&mut c).await;
+
+    send(&mut c, &held(BLOCKING[0], 1, "/1")).await;
+    send(&mut c, &held(BLOCKING[1], 3, "/3")).await;
+    send(&mut c, &tap(5)).await;
+    send(&mut c, &tap(7)).await;
+    let fs = read_through(&mut c, FT_VERDICT, 7).await;
+    assert_eq!(answers(&fs), vec![(FT_VERDICT, 7)]);
+    assert!(is_plain_allow(answer_for(&fs, 7)));
+    assert_eq!(stats.taps_skipped(), 1);
+    let log = log.lock().unwrap();
+    let opened: Vec<&Ev> = log.iter().filter(|e| matches!(e, Ev::Open(_))).collect();
+    assert_eq!(
+        opened,
+        vec![&Ev::Open("/1".into()), &Ev::Open("/3".into()), &Ev::Open("/5".into())]
+    );
 }
 
 struct Echo;
@@ -1241,7 +1983,8 @@ async fn over_budget_sink_tap_is_refused_without_eviction() {
 }
 
 /// An open sink tap holds only its tap slot: with one request slot,
-/// request NOTIFYs are answered while the sink is still open.
+/// request NOTIFYs (whose bodies the taps-only handler declines) are
+/// answered while the sink is still open.
 #[tokio::test]
 async fn open_sink_tap_leaves_the_request_slot_free() {
     let (h, log) = sinker(None);

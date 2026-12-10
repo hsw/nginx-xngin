@@ -1,18 +1,35 @@
-//! Streaming body sinks for response taps.
+//! Streaming body sinks.
 //!
-//! # Response taps
+//! [`AgentHandler::body_sink`](crate::AgentHandler::body_sink) is offered
+//! every NOTIFY with a body (`HAS_BODY`): a blocking `http-request`, an
+//! async request step (`http-request` flagged ASYNC), a held response
+//! (`xngin_response on`) and a response tap (`xngin_response async`).
+//! A handler that returns a [`BodySink`] takes the stream off the
+//! [`handle`](crate::AgentHandler::handle) path: no
+//! [`Request`](crate::Request) is built, no body is buffered,
+//! [`early_verdict`](crate::AgentHandler::early_verdict) is not called,
+//! and each BODY frame's bytes go to [`BodySink::chunk`] in place.
 //!
-//! An `http-response` NOTIFY flagged ASYNC is a response tap (SPEC
-//! §4.5.1): the engine copies a prefix of the response body to the agent
-//! without waiting for it. A tap needs no verdict: one sent before BODY
-//! `LAST` only stops the copy, and the engine ignores one sent after.
+//! **A sink replaces `handle`**: it decides a request or a held response
+//! by itself. Check [`NotifyView::msg`] and [`NotifyView::is_async`] and
+//! return `None` for the streams the sink is not meant for. `None` (the
+//! default) keeps the buffered path: `early_verdict`, then `handle` at
+//! `LAST`. A stream without a body is never offered: it goes to
+//! `handle` at once.
 //!
+//! # Slots
+//!
+//! - **No request slot.** Sink code runs inline on the connection's read
+//!   loop, which never waits, so a sink for a blocking request, an async
+//!   step or a held response takes none of the `max_streams` slots that
+//!   `handle` and `early_verdict` calls wait for. The engine bounds how
+//!   many are open: it uses the smaller of both sides' `max-streams`.
 //! - **Tap slots.** Each connection has
 //!   [`Server::max_tap_streams`](crate::Server::max_tap_streams) of them,
-//!   apart from the `max_streams` slots request inspection waits for. A
-//!   tap takes one at its NOTIFY and holds it until its sink ends or its
-//!   [`handle`](crate::AgentHandler::handle) returns. ABORT frees it at
-//!   once, unless the tap is inside
+//!   apart from the `max_streams` slots. A tap takes one at its NOTIFY,
+//!   before `body_sink` is offered, and holds it until its sink ends or
+//!   its [`handle`](crate::AgentHandler::handle) returns. ABORT frees it
+//!   at once, unless the tap is inside
 //!   [`early_verdict`](crate::AgentHandler::early_verdict): then when
 //!   that call returns, so the slots bound the handler calls running.
 //! - **Skipped taps.** A tap that finds no slot free is skipped: no
@@ -21,52 +38,109 @@
 //!   BODY frames, and counts it in
 //!   [`ServerStats::taps_skipped`](crate::ServerStats::taps_skipped).
 //!
-//! # Sinks
+//! # Verdicts
 //!
-//! [`AgentHandler::body_sink`](crate::AgentHandler::body_sink) is offered
-//! each tap with a body (NOTIFY `ASYNC|HAS_BODY`) that got a slot. A
-//! handler that returns a [`BodySink`] takes the tap off the
-//! [`handle`](crate::AgentHandler::handle) path: no
-//! [`Request`](crate::Request) is built, no body is buffered, and each
-//! BODY frame's bytes go to [`BodySink::chunk`] in place. A handler that
-//! returns `None` gets the tap buffered, and `handle` at `LAST`. A tap
-//! without a body is never offered: it goes to `handle` at once. Other
-//! streams, async request bodies included, always take the buffered
-//! path.
+//! What a sink's verdict does depends on the stream:
 //!
+//! | stream | a verdict from the sink | a failed sink |
+//! |---|---|---|
+//! | blocking `http-request`, held `http-response` | applied, early too (SPEC §4.2, §4.5) | ABORT: the engine applies `xngin_fail`, after one retry when it holds the whole body (see *A panic may run twice*) |
+//! | async request step | logged by the engine (`$xngin_action`, `$xngin_reason`, ...); releases the stream, not enforced | an `allow` with reason `sink-failed`, so `$xngin_reason` tells it from a clean scan |
+//! | response tap | acts as [`Flow::Stop`]: the engine ignores a tap verdict's fields | see [Response taps](#response-taps) |
+//!
+//! A blocking or async-step sink ends with exactly one frame, a VERDICT
+//! or an ABORT, on whatever BODY frame it ends, `LAST` included, unless
+//! the engine or the connection ends the stream first:
+//!
+//! | how the sink ends | frame sent | `finish` called |
+//! |---|---|---|
+//! | `LAST` (an empty one too) after [`Flow::Continue`] | `finish`'s verdict; `None` is a plain `allow` | yes |
+//! | [`Flow::Stop`] | a plain `allow` | no |
+//! | [`Flow::Verdict`] | that verdict | no |
+//! | a panic in `body_sink`, `chunk`, `finish` or the sink's `Drop` | ABORT on a blocking stream, the `sink-failed` `allow` on an async step | - |
+//! | a verdict with `body_stream` set | ABORT on a blocking stream; on an async step that verdict without the flag | - |
+//! | engine ABORT, a repeated NOTIFY on the stream id, a closed connection, DISCON | nothing | no |
+//!
+//! The stream's later BODY frames are dropped. Put abort handling in
+//! `Drop`: it is all a sink gets on the endings that send nothing.
+//!
+//! - **Drop order.** The sink is dropped before its frame is encoded, so
+//!   a panic in its `Drop` replaces the verdict it gave with a failed
+//!   sink's frame. On an ending that sends nothing, a `Drop` panic sends
+//!   nothing either.
+//! - **`body_stream` is unsupported.** A sink has no way to send the BODY
+//!   frames a `body_stream` verdict announces (SPEC §4.3), so on a
+//!   blocking stream the SDK fails the stream instead of leaving the
+//!   engine to wait for them until `xngin_timeout`. An async step's
+//!   engine reads no BODY frames: the SDK sends the verdict without the
+//!   flag, and its log fields are kept.
+//! - **A panic may run twice.** After an agent ABORT the engine retries
+//!   the stream once, on any ready connection (the same one too), when
+//!   it already holds the whole body; mid-body it applies `xngin_fail`
+//!   at the body's end instead (SPEC §7). A sink that panics on some
+//!   input can see that input twice for one request.
+//! - **Held responses.** The engine sends a held body's BODY frames as
+//!   nginx passes body buffers on, and nginx's event pipe keeps a
+//!   part-filled buffer until it fills or the upstream body ends. So an
+//!   early deny lands per buffer, not per byte. A held body that grows
+//!   past `xngin_res_body_max` makes the engine ABORT the stream (SPEC
+//!   §4.5).
+//!
+//! # Response taps
+//!
+//! An `http-response` NOTIFY flagged ASYNC is a response tap (SPEC
+//! §4.5.1): the engine copies a prefix of the response body to the agent
+//! without waiting for it. A tap needs no verdict: one sent before BODY
+//! `LAST` only stops the copy, and the engine ignores one sent after.
 //! A sink tap ends with exactly one of:
 //!
 //! - BODY `LAST` or `LAST|TRUNCATED`: [`BodySink::finish`], then a drop;
-//!   no verdict (the engine freed the stream once it queued `LAST`).
-//! - [`Flow::Stop`] from `chunk`: a drop, no `finish`. Before `LAST` the
-//!   SDK answers a plain `allow`, which stops the copy; on the `LAST`
-//!   frame it answers nothing.
+//!   no verdict (the engine freed the stream once it queued `LAST`), and
+//!   what `finish` returns is ignored.
+//! - [`Flow::Stop`] or [`Flow::Verdict`] from `chunk`: a drop, no
+//!   `finish`. Before `LAST` the SDK answers a plain `allow`, which stops
+//!   the copy; on the `LAST` frame it answers nothing.
 //! - ABORT, a repeated NOTIFY on the stream id, or a closed connection: a
-//!   drop, no `finish`, no verdict. Put abort handling in `Drop`.
-//! - A panic in `body_sink`, `chunk`, `finish` or the sink's `Drop`: the
-//!   SDK catches it and drops the sink. A panic in `body_sink`, or in
-//!   `chunk` before `LAST`, ends the tap as [`Flow::Stop`] does: a plain
-//!   `allow`. A panic in `finish` or `Drop` adds no verdict of its own:
-//!   the ending that dropped the sink decides, so `LAST`, ABORT, a
-//!   repeated NOTIFY and a closed connection still send none. The
-//!   connection and its other streams go on. The SDK logs
-//!   nothing (the process's panic hook still runs). Built with
-//!   `panic = "abort"`, the process still dies; and as anywhere in Rust,
-//!   a `Drop` that panics while a panic unwinds (out of `finish`, which
-//!   owns the sink) aborts it.
+//!   drop, no `finish`, no verdict.
+//! - A panic in `body_sink`, or in `chunk` before `LAST`: a plain
+//!   `allow`, as [`Flow::Stop`]. A panic in `finish` or `Drop` adds no
+//!   verdict of its own: the ending that dropped the sink decides, so
+//!   `LAST`, ABORT, a repeated NOTIFY and a closed connection still send
+//!   none.
 //!
 //! Either way the tap's slot is free once the sink ends.
 //!
-//! **Known limit:** sink callbacks run inline on the connection's read
-//! loop, so one connection's sinks share one core. Keep them cheap and
-//! never block: a slow sink delays every other stream on that
-//! connection, request NOTIFYs included. Hand heavy work to another
-//! task.
+//! # Panics
 //!
-//! The SDK does not decode the body: a sink sees the BODY bytes
-//! undecoded, as SPEC §4.5 describes; check `content-encoding` in the
-//! `headers` field and push the chunks through a
-//! [`StreamDecoder`](crate::decode::StreamDecoder) to read them decoded.
+//! The SDK catches a panic in `body_sink`, `chunk`, `finish` or the
+//! sink's `Drop` and drops the sink; the stream ends as the tables above
+//! say, and the connection and its other streams go on. The SDK logs
+//! nothing (the process's panic hook still runs). Built with
+//! `panic = "abort"`, the process still dies; and as anywhere in Rust, a
+//! `Drop` that panics while a panic unwinds (out of `finish`, which owns
+//! the sink) aborts it.
+//!
+//! # Truncated bodies
+//!
+//! `finish`'s `truncated` is true when the last BODY frame was
+//! `LAST|TRUNCATED` or the NOTIFY carried `body-truncated` (SPEC §4.1,
+//! §4.2, §4.5.1 list why), on taps too: the merge
+//! [`Request::body_truncated`](crate::Request::body_truncated) does. The
+//! sink saw a prefix of the body, or none of it. An agent with body
+//! rules SHOULD treat it as a deny signal (SPEC §4.2).
+//!
+//! # Known limit
+//!
+//! Sink callbacks run inline on the connection's read loop, so one
+//! connection's sinks share one core. Keep them cheap and never block: a
+//! slow sink delays every other stream on that connection, the verdicts
+//! of blocking requests included. Hand heavy work to another task.
+//!
+//! The SDK does not decode the body: a sink sees the BODY bytes as the
+//! engine sends them, a response body undecoded (SPEC §4.5); check
+//! `content-encoding` in the `headers` field and push the chunks through
+//! a [`StreamDecoder`](crate::decode::StreamDecoder) to read them
+//! decoded.
 
 use bytes::Bytes;
 
@@ -82,15 +156,11 @@ use crate::server::Verdict;
 pub enum Flow {
     /// keep feeding BODY frames
     Continue,
-    /// done: the SDK drops the sink and ignores the stream's later BODY
-    /// frames. Before `LAST` it also answers a plain `allow`, which stops
-    /// the engine's copy (the client response is unaffected); see
-    /// [`crate::sink`].
+    /// done, a plain `allow`: no `finish` call, later BODY frames
+    /// dropped; what it does per stream is in [`crate::sink`]
     Stop,
-    /// done with this verdict: the SDK drops the sink and ignores the
-    /// stream's later BODY frames. On a tap it acts as [`Flow::Stop`]:
-    /// the engine ignores a tap verdict's fields, so the SDK answers a
-    /// plain `allow` before `LAST` and nothing on it.
+    /// done with this verdict: no `finish` call, later BODY frames
+    /// dropped; what it does per stream is in [`crate::sink`]
     Verdict(Box<Verdict>),
 }
 
@@ -143,7 +213,12 @@ pub enum Flow {
 ///         Verdict::allow()
 ///     }
 ///
-///     fn body_sink(&self, _view: &NotifyView) -> Option<Box<dyn BodySink>> {
+///     fn body_sink(&self, view: &NotifyView) -> Option<Box<dyn BodySink>> {
+///         // taps only: a sink would replace `handle` for a request or
+///         // a held response
+///         if view.msg() != "http-response" || !view.is_async() {
+///             return None;
+///         }
 ///         Some(Box::new(Counter { seen: 0, total: self.total.clone() }))
 ///     }
 /// }
@@ -168,10 +243,10 @@ pub trait BodySink: Send {
     /// One BODY frame's bytes, borrowed from the read buffer.
     fn chunk(&mut self, data: &[u8]) -> Flow;
 
-    /// BODY `LAST` arrived; `truncated` is its TRUNCATED flag: the sink
-    /// saw a prefix of the body (SPEC §4.5.1 lists why). Returns the
-    /// stream's verdict, `None` for a plain `allow`; a tap sends none,
-    /// so the SDK ignores what a tap's `finish` returns.
+    /// BODY `LAST` arrived; `truncated`: the sink saw a prefix of the
+    /// body, or none of it ([Truncated bodies](crate::sink#truncated-bodies)).
+    /// Returns the stream's verdict, `None` for a plain `allow`; a tap's
+    /// is ignored ([`crate::sink`]).
     fn finish(self: Box<Self>, truncated: bool) -> Option<Verdict>;
 }
 
