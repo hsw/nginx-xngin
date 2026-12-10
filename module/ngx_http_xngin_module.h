@@ -741,6 +741,11 @@ struct ngx_http_xngin_ctx_s {
        same stream; the agent streams the new body and terminates with
        FL_BODY_LAST.  Applies to both req_body and res_body. */
     unsigned                  repl_wait:1;   /* awaiting agent BODY frames */
+    unsigned                  committed:1;   /* request stream: a body-stream
+                                            verdict voided the original
+                                            body and its replacement is
+                                            not in place yet (see
+                                            ngx_http_xngin_committed) */
     ngx_chain_t              *repl;
     ngx_chain_t             **repl_tail;
     size_t                    repl_len;
@@ -1181,6 +1186,11 @@ ngx_int_t   ngx_http_xngin_repl_body(ngx_http_xngin_conn_t *c,
 void        ngx_http_xngin_repl_drop(ngx_http_xngin_conn_t *c,
                 ngx_http_xngin_ctx_t *ctx, const char *err);
 void        ngx_http_xngin_req_repl_done(ngx_http_xngin_ctx_t *ctx);
+ngx_uint_t  ngx_http_xngin_committed(ngx_http_xngin_ctx_t *ctx);
+ngx_uint_t  ngx_http_xngin_fail_policy(ngx_http_xngin_loc_conf_t *lcf,
+                ngx_http_xngin_ctx_t *ctx, const char *err);
+ngx_uint_t  ngx_http_xngin_repl_verdict(ngx_http_xngin_conn_t *c,
+                ngx_http_xngin_ctx_t *ctx, uint64_t sid);
 void        ngx_http_xngin_resp_repl_done(ngx_http_xngin_ctx_t *ctx);
 void        ngx_http_xngin_fail(ngx_http_xngin_ctx_t *ctx,
                 const char *err);

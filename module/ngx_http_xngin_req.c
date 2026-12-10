@@ -1232,8 +1232,11 @@ ngx_http_xngin_dispatch(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
 
     ctx->conn = conn;
     ctx->agent_name = conn->agent->url_text;
-    /* a new stream owes no replacement: a failed one's wait (timeout,
-       lost conn) must not make this stream's verdict a second one */
+    /* a new stream owes no replacement: the VERDICT gate in conn.c
+       must not take this stream's verdict for a second one.  A failed
+       replacement (timeout, lost conn) leaves repl_wait set, but its
+       committed decision fails the request closed, so no later step
+       dispatches after it; this clear is defensive */
     ctx->repl_wait = 0;
     ctx->stream_id = conn->next_sid;
     conn->next_sid += 2;
@@ -1956,7 +1959,7 @@ ngx_http_xngin_fail(ngx_http_xngin_ctx_t *ctx, const char *err)
         return;
     }
 
-    if (ngx_http_xngin_step_fail(lcf, ctx) == XNAP_FAIL_OPEN) {
+    if (ngx_http_xngin_fail_policy(lcf, ctx, err) == XNAP_FAIL_OPEN) {
         /* a mid-chain fail-open step doesn't block the request —
            later steps still apply */
         if (ctx->step + 1 < lcf->steps->nelts) {
@@ -1997,6 +2000,8 @@ ngx_http_xngin_req_repl_done(ngx_http_xngin_ctx_t *ctx)
     }
     ctx->req_body.len = p - ctx->req_body.data;
     ctx->req_body_set = 1;
+    /* the replacement is in place: a later step's failure may pass it */
+    ctx->committed = 0;
 
     lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
     if (ngx_http_xngin_ctx_moved(r, ctx, lcf)) {
@@ -3612,21 +3617,6 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
         return NGX_OK;
     }
 
-    if (ctx->repl_wait) {
-        /* a second VERDICT while the replacement its body-stream
-           verdict announced is due: a protocol error, as on the
-           response stream.  The agent gets an ABORT and the step's
-           fail policy answers, as for a replacement that fails
-           otherwise (fail open: the original body goes upstream) */
-        ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
-                      "xngin: verdict from %V during a streamed "
-                      "replacement, failing the request as a protocol "
-                      "error", &c->agent->url_text);
-        ngx_str_set(&ctx->error, "proto");
-        ngx_http_xngin_repl_drop(c, ctx, "proto");
-        return NGX_OK;
-    }
-
     if (ctx->sent_at) {
         ctx->agent_rtt = ngx_http_xngin_now_us() - ctx->sent_at;
         ctx->sys_us += ctx->rx_us;
@@ -3821,10 +3811,13 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
             ctx->conn = c;
             ctx->state = XNAP_ST_SENT;
             ctx->repl_wait = 1;
-            /* the streamed body replaces a req-body of the same
-               verdict: one the replacement fails to come for must not
-               go upstream either (body_post would apply it after a
-               mid-upload verdict) */
+            /* the verdict voided the original body: until the
+               replacement is in place a failure answers the fail-close
+               503, whatever xngin_fail says (fail_policy) */
+            ctx->committed = 1;
+            /* the streamed body supersedes a req-body of the same
+               verdict: body_post must not apply it after a mid-upload
+               verdict */
             if (req_body) {
                 ctx->req_body_set = 0;
             }

@@ -4382,7 +4382,6 @@ ngx_http_xngin_resp_fail(ngx_http_xngin_ctx_t *rctx, const char *err)
     ngx_http_xngin_loc_conf_t *lcf;
     ngx_str_t                  body;
     ngx_chain_t               *out;
-    ngx_uint_t                 override;
 
     lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
 
@@ -4400,18 +4399,13 @@ ngx_http_xngin_resp_fail(ngx_http_xngin_ctx_t *rctx, const char *err)
 
     /*
      * fail open passes the original only while no valid response
-     * verdict voided it (res_body_set, see resp_verdict).  After one,
-     * nothing is on the wire yet — a streamed replacement goes out only
-     * at its BODY LAST — so the fail-close 503 answers instead.  The
-     * resp_sent term is defensive: release is a no-op once the answer
-     * is out
+     * verdict voided it (a committed decision: res_body_set, see
+     * resp_verdict and ngx_http_xngin_committed).  After one, nothing
+     * is on the wire yet — a streamed replacement goes out only at its
+     * BODY LAST — so the fail-close 503 answers instead
      */
-    override = 0;
-    if (lcf->fail == XNAP_FAIL_OPEN) {
-        if (!ctx->res_body_set || ctx->resp_sent) {
-            return ngx_http_xngin_resp_release(ctx, ctx->resp_held);
-        }
-        override = 1;
+    if (ngx_http_xngin_fail_policy(lcf, rctx, err) == XNAP_FAIL_OPEN) {
+        return ngx_http_xngin_resp_release(ctx, ctx->resp_held);
     }
 
     /* headers never reached the wire: same fail-close reply as the
@@ -4433,12 +4427,6 @@ ngx_http_xngin_resp_fail(ngx_http_xngin_ctx_t *rctx, const char *err)
         r->keepalive = 0;
         r->connection->error = 1;
         return NGX_ERROR;
-    }
-
-    if (override) {
-        ngx_log_error(NGX_LOG_INFO, r->connection->log, 0,
-                      "xngin: response failed (%s) after a verdict voided "
-                      "the original, fail open overridden", err);
     }
 
     /* a verdict that already scrubbed for its own body (a replacement,
@@ -4501,20 +4489,6 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
 
     ctx = rctx->parent;
     r = ctx->r;
-
-    if (rctx->repl_wait) {
-        /* a second VERDICT while the replacement its body-stream
-           verdict announced is due: a protocol error.  That verdict
-           voided the original (res_body_set), so the 503 answers under
-           either fail mode, never the held original; the agent gets an
-           ABORT */
-        ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
-                      "xngin: response verdict from %V during a streamed "
-                      "replacement, failing the response as a protocol "
-                      "error", &c->agent->url_text);
-        ngx_http_xngin_repl_drop(c, rctx, "proto");
-        return NGX_OK;
-    }
 
     if (rctx->sent_at) {
         rctx->agent_rtt = ngx_http_xngin_now_us() - rctx->sent_at;

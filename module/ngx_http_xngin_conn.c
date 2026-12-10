@@ -2085,6 +2085,11 @@ ngx_http_xngin_conn_frame(ngx_http_xngin_conn_t *c, u_char type,
             return NGX_OK;  /* late verdict for aborted stream */
         }
         ctx->rx_us = c->rx_us;  /* recv time of the delivering read event */
+        /* a second VERDICT while a streamed replacement is due: one
+           gate for both streams, as for BODY below */
+        if (ngx_http_xngin_repl_verdict(c, ctx, sid)) {
+            return NGX_OK;
+        }
         if (ctx->is_resp) {
             return ngx_http_xngin_resp_verdict(c, ctx, sid, payload, len,
                                                kv == NGX_DECLINED);

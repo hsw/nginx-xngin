@@ -3130,7 +3130,8 @@ ngx_http_xngin_body_post(ngx_http_request_t *r)
            the request body has been fully consumed */
         ctx->state = XNAP_ST_DONE;
         ctx->status = (ctx->async
-                      || ngx_http_xngin_step_fail(lcf, ctx) == XNAP_FAIL_OPEN)
+                       || ngx_http_xngin_fail_policy(lcf, ctx, "down")
+                          == XNAP_FAIL_OPEN)
                       ? NGX_DECLINED : NGX_HTTP_SERVICE_UNAVAILABLE;
         ngx_str_set(&ctx->error, "down");
         ctx->cache_status = XNAP_CACHE_BYPASS;
