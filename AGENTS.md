@@ -648,6 +648,12 @@ python3 -m pytest test/cases -q
   hello marks `fp_skip` (emitted as the `fp-skipped` NOTIFY field);
   `quic-tp`/`quic-tps` ARE still reachable via
   `SSL_client_hello_get0_ext(s, 0x39, ...)` inside the hello cb.
+  That pointer is OpenSSL memory, valid only inside the cb: `quic_tp`
+  is a copy there, but points into `ch_raw` on the normal path. The
+  capture runs only under `tlsfp` (nothing else reads it), and
+  `quic_tps` renders into a fixed 512-byte buffer: the list grows
+  up to 3.5 bytes per input byte (`GREASE,` from a 2-byte
+  zero-length param), and slim NOTIFYs keep it.
 - TLS msg cb is detached per-conn at client Finished
   (`SSL_set_msg_callback(ssl, NULL)`) — the ctx cb stays installed for
   future conns; only the per-SSL copy drops, so post-handshake records
