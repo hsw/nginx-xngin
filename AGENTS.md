@@ -11,8 +11,9 @@
 - `agents/rust/` — xngin-rs SDK + `examples/mini_waf.rs` (regex WAF
   agent) + `examples/crs_waf/` (OWASP CRS agent via zentinel-modsec;
   per-vhost rulesets selected by `xngin_var waf_profile`) +
-  `examples/leak_watch/` (response-tap agent: phrase/regex list hits
-  in decoded bodies logged as JSON lines; SIGHUP reloads the list,
+  `examples/leak_watch/` (response-body agent for taps and held
+  responses: phrase/regex list hits in decoded bodies logged as JSON
+  lines, `--action deny` denies held hits; SIGHUP reloads the list,
   `--check-config` checks a start's flags; see its README) +
   `examples/sink_gate.rs` (body-sink deny/panic example; fixture for
   `test/cases/test_sdk_sink.py`)

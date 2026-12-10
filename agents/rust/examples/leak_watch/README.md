@@ -1,27 +1,74 @@
 # leak_watch
 
 An xngin agent that watches response bodies for data leaks: SQL errors,
-stack traces, keys, as the CRS "data leakages" response rules do. It is
-a monitor. It never blocks: every answer is `allow`, and each hit is one
-JSON line in an event log.
+stack traces, keys, as the CRS "data leakages" response rules do. Each
+hit is one JSON line in an event log. By default it is a monitor and
+answers `allow` to everything; with `--action deny` it also denies a
+held response that hits.
 
-It works on async response taps (`xngin_response async`): nginx copies
-the first `xngin_res_body_max` body bytes to the agent while the
-response goes to the client unchanged, so the client never waits for
-the agent. The agent takes each tap's BODY frames through an SDK
-`BodySink` as they arrive, decodes them per `Content-Encoding`
+It scans both kinds of response stream:
+
+- async response taps (`xngin_response async`): nginx copies the first
+  `xngin_res_body_max` body bytes to the agent while the response goes
+  to the client unchanged, so the client never waits for the agent;
+- held responses (`xngin_response on`): nginx holds the response until
+  the agent's verdict, so the client waits for the scan.
+
+The agent takes each response's BODY frames through an SDK `BodySink`
+as they arrive, decodes them per `Content-Encoding`
 (`xngin_rs::decode::StreamDecoder`) and searches the decoded bytes,
-across frame boundaries. The first hit writes the event and stops the
-copy (`Flow::Stop`).
+across frame boundaries. The first hit writes the event and ends the
+stream:
 
-Only taps are scanned, by leak_watch's own choice for now: the SDK
-offers a sink for every stream with a body, and leak_watch's
-`body_sink` declines all but response taps (it checks `http-response`
-and `is_async`). A held response (`xngin_response on`) therefore goes
-to `handle` and gets a plain `allow` at its last frame, with no scan,
-so use `xngin_response async`.
+| stream | hit, `--action log` | hit, `--action deny` | no hit |
+|---|---|---|---|
+| tap | event, the copy stops | the same: a tap cannot deny | no event; the scan ends at the body's end, the engine's cut, the `--max-decoded` cut, an unsupported coding or a corrupt one |
+| held | event, `allow` at once | event, deny with `--deny-status` and reason `leak` | `allow` at the body's end, the `--max-decoded` cut, an unsupported coding or a corrupt one |
+| request | allowed at its NOTIFY, not scanned | the same | the same |
+
+A request is allowed at its NOTIFY (`early_verdict`), so the engine
+sends no request body and the agent buffers none: a request group may
+point at leak_watch. `--action deny` with only taps configured in
+nginx blocks nothing.
 
 nginx side: [docs/examples.md §11](../../../../docs/examples.md#11-data-leak-monitoring-leak_watch-example).
+
+## Held responses
+
+Hold costs the client the scan: nginx sends no byte of the response
+until the verdict. Under hold:
+
+- the verdict reason is `leak` (`$xngin_reason`); the matched entry is
+  only in the event;
+- a body whose declared length is over `xngin_res_body_max` never
+  reaches the agent. A body of unknown length (chunked) streams to the
+  agent until it grows past the cap. A verdict that comes back before
+  then ends the hold: a hit is denied under `--action deny`; an `allow`
+  (a hit under `--action log`, the `--max-decoded` cut, an unsupported
+  or corrupt coding) releases the response, and the rest of the body
+  passes unscanned, even under `xngin_res_oversize fail`. A body still
+  being scanned when it grows past the cap gets the engine's ABORT
+  (`aborted`, no event): the engine releases the response, or fails it
+  under `xngin_res_oversize fail`;
+- a hit past `--max-decoded` is not found, so it is not denied;
+- under `--action deny`, a body without `Content-Encoding` is scanned
+  as it is, never sniffed (see [Decoding and sizes](#decoding-and-sizes)):
+  an opaque download such as a `.tar.gz` is not denied for what it
+  holds decompressed. `--action log` sniffs as on a tap, so as a
+  shadow of `deny` it can differ: a body without `Content-Encoding`
+  that starts with the gzip or zstd magic is decoded under `log` and
+  may log a hit that `deny` would not act on (or, if it fails to
+  decode, count as `decode_error` where `deny` scans it as is). The
+  event does not say whether its `encoding` was sniffed; `sniffed`
+  bounds how many responses (taps included) this can concern;
+- a deny that comes while the upstream body is still downloading keeps
+  the response out of `proxy_cache`; a deny that comes after nginx read
+  the whole upstream body (a hit in the last frame, say) does not, and
+  every cached serve of it is held and scanned again, as hold does for
+  every cached response.
+
+nginx's side of hold (`xngin_fail`, `xngin_timeout`, `proxy_cache`):
+[docs/examples.md §11](../../../../docs/examples.md#11-data-leak-monitoring-leak_watch-example).
 
 ## Run
 
@@ -45,7 +92,10 @@ cargo run --release --example leak_watch -- \
 | `--stats-interval S` | 60 | seconds between stats lines on stderr; `0`: none |
 | `--stats-json` | off | the stats line as one JSON object, with hits per list entry |
 | `--threads N` | 2 | tokio worker threads |
-| `--tap-max N` | twice the SDK's `Server::max_streams` | tap slots per agent conn (`Server::max_tap_streams`) |
+| `--tap-max N` | twice `--max-streams` | tap slots per agent conn (`Server::max_tap_streams`) |
+| `--action log\|deny` | `log` | what a hit on a held response does: `log` writes the event and allows, `deny` also denies the response. A tap only logs |
+| `--deny-status N` | 403 | the status of a deny, 400 to 599; only with `--action deny` |
+| `--max-streams N` | 4096 (the SDK's) | the `max-streams` the agent advertises (`Server::max_streams`): the engine keeps at most that many streams open per agent conn, held responses included. A held response (or a request step) that finds every conn full is not held: it gets nginx's `xngin_fail` (default `close`: a 503; `open`: it passes unscanned), under `--action log` too, and a tap is skipped, unscanned; so a low value trades memory for failed or unscanned responses (see [Scaling](#scaling)) |
 | `--check-config` | off | check the list and `--events`, print one line and exit (see [Checking a configuration](#checking-a-configuration)) |
 
 Exactly one of `--pm-file` and `--re-file` is required. A bad start
@@ -54,7 +104,9 @@ unreadable (named by its path), non-UTF-8 or empty list, a bad regex
 (named by its line number), a set of regexes over the regex crate's
 size limit, a switch of the other list kind (`--pm-icase` with
 `--re-file`, `--re-icase` or `--re-window` with `--pm-file`), a
-malformed number, `--re-window` above 1 MiB, or `--max-decoded 0`.
+malformed number, `--re-window` above 1 MiB, `--max-decoded 0`, an
+`--action` other than `log` or `deny`, a `--deny-status` outside 400
+to 599 or without `--action deny`, or `--max-streams 0`.
 An events file that cannot be opened, a runtime that cannot start or
 an address it cannot listen on exits with status 1.
 
@@ -92,11 +144,11 @@ Traceback (most recent call last)
   `(?m)`, `(?x)`, `(?-u)`. `--re-icase` makes every line
   case-insensitive; a line's own `(?-i)` wins.
 
-A process runs one list. A location sends its taps to one
-`xngin_response_group`, and each tap to one conn of it, so two agents
-would each see only part of the traffic. To search phrases and regexes
-together, write the phrases as regexes (escape `.`, `(`, `[` and the
-like). Use `--re-file` with `(?i)` for non-ASCII case folding, or for
+A process runs one list. A location sends its responses (taps or
+held ones) to one `xngin_response_group`, and each response to one
+conn of it, so two agents would each see only part of the traffic. To
+search phrases and regexes together, write the phrases as regexes
+(escape `.`, `(`, `[` and the like). Use `--re-file` with `(?i)` for non-ASCII case folding, or for
 a list where only some lines ignore case.
 
 The body arrives in pieces (BODY frames, then decoder output). A phrase
@@ -137,21 +189,23 @@ Regexes cost more than phrases, in two ways:
 `Content-Encoding` `gzip` (`x-gzip`), `deflate`, `br` and `zstd` are
 decoded, and `identity` is scanned as is. A body without the header is
 scanned as is too, unless it starts with the gzip or zstd magic bytes:
-then it is decoded as that (`sniffed`). A list of codings (`gzip, br`,
-a repeated header, even `identity, gzip`) or an unknown one is not
-scanned (`unsupported`). The engine sends `content-encoding` even when
+then it is decoded as that (`sniffed`), except on a held response
+under `--action deny`, which is always scanned as is. A list of codings
+(`gzip, br`, a repeated header, even `identity, gzip`) or an unknown
+one is not scanned (`unsupported`). The engine sends `content-encoding` even when
 header filters would drop it.
 
 Sniffing has a blind spot: a body without the header that starts with
 the gzip or zstd magic and then fails to decode counts as
 `decode_error` and is not scanned as plain text. Whoever controls the
-response body can use that to hide it from the monitor.
+response body can use that to hide it from the monitor. A held
+response under `--action deny` has no such blind spot, and no sniffing.
 
 Two sizes bound a response, independently:
 
 | setting | where | bounds |
 |---|---|---|
-| `xngin_res_body_max` | nginx | raw (still coded) bytes the engine copies per response |
+| `xngin_res_body_max` | nginx | raw (still coded) bytes the engine copies per tap; a held body over it is released or failed, not cut (see [Held responses](#held-responses)) |
 | `--max-decoded` | leak_watch | decoded bytes scanned per response; identity bodies too |
 
 A coded body decodes to several times its raw size, so a cap equal to
@@ -164,7 +218,8 @@ linearly with the decoded bytes it scans.
 
 `truncated` (in the event and as a counter) means the body was not
 scanned whole: the engine cut the copy (BODY `LAST|TRUNCATED`, see
-[docs/examples.md §10](../../../../docs/examples.md#10-async-response-tap))
+[docs/examples.md §10](../../../../docs/examples.md#10-async-response-tap);
+taps only, the engine never cuts a held body)
 or decoded output went past `--max-decoded`, for identity and coded
 bodies alike (a body of exactly `--max-decoded` bytes is whole). The
 engine's flag comes with the last frame, so a tap that stops early (a
@@ -183,17 +238,19 @@ magic prefix).
 One line per hit (keys are sorted):
 
 ```json
-{"client_ip":"192.0.2.10","ct":"text/html","encoding":"gzip","full_body":false,"host":"www.example.com","kind":"pm","matched":"Traceback (most recent call last)","method":"GET","request_id":"","status":500,"truncated":false,"ts":1764680000.123,"uri":"/orders?id=7","x_request_id":"4f6c1d2e9a0b"}
+{"action":"log","client_ip":"192.0.2.10","ct":"text/html","encoding":"gzip","full_body":false,"host":"www.example.com","kind":"pm","matched":"Traceback (most recent call last)","method":"GET","mode":"tap","request_id":"","status":500,"truncated":false,"ts":1764680000.123,"uri":"/orders?id=7","x_request_id":"4f6c1d2e9a0b"}
 ```
 
 | field | value |
 |---|---|
 | `ts` | Unix time of the hit, in seconds |
+| `mode` | `tap` (`xngin_response async`) or `hold` (`xngin_response on`) |
+| `action` | what the hit did: `deny` (a held response under `--action deny`) or `log` (everything else, a tap under `--action deny` included) |
 | `kind` | `pm` (`--pm-file`) or `re` (`--re-file`) |
 | `matched` | the list entry that hit, as written in the file (a regex: its source); never body bytes |
 | `host` | the request's `Host` header from `req-headers`; `""` without one |
 | `method`, `uri` | the request's method, and its URI as the client sent it: with its full query string (tokens and personal data included), not normalized |
-| `status` | the status the client got |
+| `status` | the response's status as nginx had it: on a tap, the one the client got; on a held response, the upstream's, also when a deny replaced it |
 | `request_id` | the engine's `request-id`, the same as in the request's NOTIFY; `""` where the location has no request inspection |
 | `x_request_id` | the first `X-Request-ID` request header; absent without one |
 | `client_ip` | the client address (`src-ip`); absent when the client connected over a unix socket |
@@ -233,11 +290,12 @@ pipeline needs one, add a field in `Sink::emit` (`watch.rs`) or map
 
 Events go to a writer thread through a queue of 16384 lines. When it is
 full the event is dropped (`events_dropped`); a scan never waits for
-the log. The thread writes in batches of at most 256 lines and flushes
-after each one.
+the log. A deny still happens without its event, and still counts in
+`hits` and `held_hits`. The thread writes in batches of at most 256
+lines and flushes after each one.
 
 SIGTERM or SIGINT stops the agent cleanly: it stops listening, ends its
-conns (a tap still open counts as `aborted`), writes every event still
+conns (a response still open counts as `aborted`), writes every event still
 queued, prints a last stats line (unless `--stats-interval 0`) and
 exits 0. It waits for the writer up to 5 s after the signal. When the
 events output is stuck (a full disk, a pipe nobody reads), or on a
@@ -269,11 +327,12 @@ free of default ACLs (`getfacl -d DIR` lists none).
 SIGHUP also reads the list file again: the same path, as the same kind
 (`--pm-file` or `--re-file`), with the same options. Changing any of
 those takes a restart. The new list is compiled on a thread of its
-own, then swapped in at once. Taps already open finish on the list
-they started with; taps that start after the swap use the new one.
-A list is freed when the last tap on it ends, so the agent can hold
-several compiled lists at once: the running one, the one a reload is
-compiling, and every earlier one that a tap still open runs on (a long
+own, then swapped in at once. Responses (taps and held ones) already
+open finish on the list they started with; those that start after the
+swap use the new one. A list is freed when the last response on it
+ends, so the agent can hold several compiled lists at once: the running
+one, the one a reload is compiling, and every earlier one that a
+response still open runs on (a long
 response can outlive more than one reload). Size `MemoryMax` for all
 of them.
 
@@ -393,6 +452,8 @@ RuntimeDirectory=leak_watch
 RuntimeDirectoryMode=0750
 LogsDirectory=leak_watch
 LogsDirectoryMode=0750
+# to deny held responses add --action deny, and size --max-streams
+# (see Scaling)
 ExecStart=/usr/local/bin/leak_watch \
     --listen unix:/run/leak_watch/leak.sock \
     --pm-file /etc/leak_watch/leaks.txt \
@@ -400,8 +461,9 @@ ExecStart=/usr/local/bin/leak_watch \
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 # a decoder's state is not bounded by --max-decoded (up to 16 MiB for a
-# brotli window): size this, and --tap-max, from a load test; a list
-# reload compiles a new list while open taps keep the older ones
+# brotli window): size this, and --tap-max (and --max-streams for held
+# responses), from a load test; a list
+# reload compiles a new list while open responses keep the older ones
 MemoryMax=<from a load test>
 
 [Install]
@@ -444,32 +506,50 @@ edited meanwhile; a stop during startup takes effect once it is up.
 ## Scaling
 
 Sinks run inline on their connection's read loop: one agent conn
-decodes and scans its taps one at a time, on one core. To use more
+decodes and scans its responses one at a time, on one core. To use more
 cores, give the agent more conns (each nginx worker opens `keepalive` ×
 `weight` per `server` of the `xngin_agent_group`) and set `--threads`
 to match. Give the taps a group of their own, as
 [§10](../../../../docs/examples.md#10-async-response-tap) shows.
+
+A held response's verdict waits behind the scans of the other
+responses on its conn, so the client of a held response waits for
+them too: keep held and tapped responses in separate groups, and size
+`xngin_timeout` for that wait.
+
+Each open response keeps its decoder's state, which `--max-decoded`
+does not bound (up to 16 MiB for a brotli window). Taps are bounded
+per conn by `--tap-max`; held responses by `--max-streams`, the most
+the engine keeps open on one conn. Size memory for held responses as
+`--max-streams` × agent conns × decoder state. Do not lower
+`--max-streams` to save memory without counting the streams a conn
+needs at peak: once every conn of the group is full, the engine does
+not hold a new response (or inspect a request) but runs `xngin_fail`
+(by default a 503, with `open` the response passes unscanned), and it
+skips a new tap, unscanned.
 
 ## Stats
 
 Every `--stats-interval` seconds, on stderr:
 
 ```text
-leak_watch: stats responses=N truncated=N decode_partial=N decode_error=N unsupported=N no_encoding=N sniffed=N hits=N events_dropped=N aborted=N reloads=N reload_errors=N taps_skipped=N write_errors=N lost=N
+leak_watch: stats responses=N truncated=N decode_partial=N decode_error=N unsupported=N no_encoding=N sniffed=N hits=N events_dropped=N aborted=N held=N held_hits=N reloads=N reload_errors=N taps_skipped=N write_errors=N lost=N
 ```
 
 | counter | counts |
 |---|---|
-| `responses` | taps that ended: the last frame, a hit, the cap, the end of decoding or an unsupported coding, and taps without a body (`Content-Length: 0`). Not a tap that ended early (`aborted`), nor a skipped one |
+| `responses` | responses, taps and held ones alike, that ended: the last frame, a hit, the `--max-decoded` cap, the end of decoding or an unsupported coding, and responses without a body (`Content-Length: 0`). Not one that ended early (`aborted`), nor a skipped tap |
 | `truncated` | responses not scanned whole (see Decoding and sizes) |
 | `decode_partial` | coded bodies corrupt after some output (a body the engine cut counts as `truncated` instead) |
 | `decode_error` | coded bodies corrupt before any output (a body the engine cut counts as `truncated` instead) |
 | `unsupported` | responses with a list of codings or an unknown one, not scanned, an empty body included; never in `truncated` |
-| `no_encoding` | taps without `Content-Encoding`, counted when the tap starts |
-| `sniffed` | of those, bodies decoded by their magic bytes, counted when sniffed |
+| `no_encoding` | responses without `Content-Encoding`, counted when the response starts |
+| `sniffed` | of those, bodies decoded by their magic bytes, counted when sniffed (never a held response under `--action deny`) |
 | `hits` | hits, logged or dropped |
 | `events_dropped` | events lost to a full queue |
-| `aborted` | taps that ended before their last frame: the engine aborted them, the conn was lost, or the agent stopped. Their bodies were not scanned whole and they are not in `responses` |
+| `aborted` | responses that ended before their last frame: the engine aborted them (a held body that grew past `xngin_res_body_max` among them), the conn was lost, or the agent stopped. Their bodies were not scanned whole and they are not in `responses` |
+| `held` | of `responses`, held ones (`xngin_response on`) |
+| `held_hits` | of `hits`, hits on held responses; under `--action deny` each one is a deny |
 | `reloads` | lists a SIGHUP swapped in (see [Reloading the list](#reloading-the-list)) |
 | `reload_errors` | reloads that kept the old list: its file could not be read or compiled. Alert on any rise |
 | `taps_skipped` | taps the SDK skipped because their conn had no tap slot free: not scanned at all. When it grows, raise `--tap-max` |
@@ -482,15 +562,15 @@ of each entry of the current list that hit, since the entry came into
 the list, in list order, each named as in an event's `matched`:
 
 ```json
-{"aborted":0,"decode_error":0,"decode_partial":0,"events_dropped":0,"hits":3,"lost":0,"no_encoding":3,"pattern_hits":[{"hits":2,"matched":"SQL syntax error"},{"hits":1,"matched":"Traceback (most recent call last)"}],"reload_errors":0,"reloads":0,"responses":3,"sniffed":0,"taps_skipped":0,"truncated":0,"ts":1764680000.5,"unsupported":0,"write_errors":0}
+{"aborted":0,"decode_error":0,"decode_partial":0,"events_dropped":0,"held":0,"held_hits":0,"hits":3,"lost":0,"no_encoding":3,"pattern_hits":[{"hits":2,"matched":"SQL syntax error"},{"hits":1,"matched":"Traceback (most recent call last)"}],"reload_errors":0,"reloads":0,"responses":3,"sniffed":0,"taps_skipped":0,"truncated":0,"ts":1764680000.5,"unsupported":0,"write_errors":0}
 ```
 
 After a reload an entry keeps its count when the list before had the
 same line, a new entry starts at 0, and a dropped one leaves the
-report; an entry dropped and added back later starts at 0 again. A tap
-that began before the reload goes on counting on the entries of its
-own list: its hit on an entry the reload dropped is in `hits` but in
-no `pattern_hits` entry. So the sum of `pattern_hits` need not equal
+report; an entry dropped and added back later starts at 0 again. A
+response that began before the reload goes on counting on the entries
+of its own list: its hit on an entry the reload dropped is in `hits`
+but in no `pattern_hits` entry. So the sum of `pattern_hits` need not equal
 `hits`.
 
 ## Build
@@ -522,14 +602,16 @@ noted:
 | gzip | 21 |
 | br | 35 |
 | zstd | 36 |
-| identity, hit 1 KiB in | 3.5 |
+| identity, hit 1 KiB in | 2.2 |
 
 An identity body comes in BODY frames of 16 KiB less 32 bytes: two
 full ones and a 64-byte rest; the hit row stops in the first. The page
 is synthetic text that compresses well, so each coded body is a few
 KiB in one frame and the time is mostly decoding; real pages differ.
-NOTIFY parsing and socket I/O are not included. To measure on your
-machine, in the shell where you exported `RUSTFLAGS` as in Build:
+NOTIFY parsing and socket I/O are not included. A held response costs
+the agent the same per response; its client also waits for the
+verdict. To measure on your machine, in the shell where you exported
+`RUSTFLAGS` as in Build:
 
 ```sh
 cargo test --release --test leak_watch_bench -- --ignored --nocapture --exact cost_per_tap

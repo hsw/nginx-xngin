@@ -19,6 +19,10 @@ or issue number, `<category>` one of:
 | `changed`   | `### Changed`           |
 | `fixed`     | `### Fixed`             |
 
+A name other than a number must not start with `crash-`, `leak-`,
+`timeout-` or `oom-`: `.gitignore` ignores fuzzer output by those
+prefixes anywhere in the tree, so such a fragment is never committed.
+
 A fragment holds one or more bullets, each a `- ` line followed by
 indented continuation lines, exactly as entries read in `CHANGELOG.md`
 (a leading `-` is added at assembly if the first line lacks one).
