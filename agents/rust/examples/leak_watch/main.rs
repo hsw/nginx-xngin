@@ -7,9 +7,13 @@
 //!              [--stats-interval S] [--stats-json] [--threads N] [--tap-max N]
 //!   leak_watch --listen ADDR --re-file regexes.txt [--re-icase] \
 //!              [--re-window N] [...]
+//!   leak_watch --check-config [the flags of a start]
 //!
 //! Defaults: see `usage`. A bad command line or list exits with status
 //! 2; failing to open --events, start the runtime or listen, with 1.
+//! --check-config loads the list and checks --events as a start would,
+//! with the same exit statuses, prints one line to stdout and exits 0
+//! (see `check_config`).
 //! SIGTERM or SIGINT: stop listening, write the queued events and exit
 //! 0; if the writer is not done 5 s after the signal (or on a second
 //! signal), exit 1 with the events possibly lost counted as `lost`.
@@ -41,7 +45,9 @@ mod watch;
 
 use std::fs::OpenOptions;
 use std::io::{BufWriter, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -51,7 +57,7 @@ use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::Notify;
 use xngin_rs::Server;
 
-use phrases::ListOpts;
+use phrases::{ListKind, ListOpts};
 use watch::{Reload, Reloader, Watch};
 
 /// `eprintln!` that ignores a failed write: with stderr gone (a closed
@@ -307,7 +313,7 @@ fn usage() -> ! {
         "usage: leak_watch --listen ADDR (--pm-file FILE [--pm-icase] |\n\
          \x20                 --re-file FILE [--re-icase] [--re-window {}])\n\
          \x20      [--events PATH|-] [--max-decoded {}] [--stats-interval {}]\n\
-         \x20      [--stats-json] [--threads {}] [--tap-max N]",
+         \x20      [--stats-json] [--threads {}] [--tap-max N] [--check-config]",
         phrases::RE_WINDOW,
         DEFAULT_MAX_DECODED,
         DEFAULT_STATS_INTERVAL,
@@ -333,11 +339,13 @@ struct Opts {
     stats_json: bool,
     threads: usize,
     tap_max: Option<u32>,
+    check_config: bool,
 }
 
 fn parse_args(args: &[String]) -> Opts {
     let (mut listen, mut pm_file, mut re_file, mut re_window) = (None, None, None, None);
     let (mut pm_icase, mut re_icase, mut stats_json) = (false, false, false);
+    let mut check_config = false;
     let mut events = "-".to_string();
     let (mut max_decoded, mut stats_interval, mut threads) =
         (DEFAULT_MAX_DECODED, DEFAULT_STATS_INTERVAL, DEFAULT_THREADS);
@@ -349,6 +357,7 @@ fn parse_args(args: &[String]) -> Opts {
             "--pm-icase" => pm_icase = true,
             "--re-icase" => re_icase = true,
             "--stats-json" => stats_json = true,
+            "--check-config" => check_config = true,
             "--listen" => listen = Some(val()),
             "--pm-file" => pm_file = Some(val()),
             "--re-file" => re_file = Some(val()),
@@ -393,7 +402,162 @@ fn parse_args(args: &[String]) -> Opts {
         stats_json,
         threads,
         tap_max,
+        check_config,
     }
+}
+
+/// --check-config: the checks of a start that need no runtime, with
+/// its exit statuses, then exit 0 with one line on stdout. Installs no
+/// signal handler and creates nothing: the list is loaded and compiled
+/// (exit 2 on an error), and --events (unless `-`) is checked by
+/// [`check_events`] (exit 1 on an error), which opens an existing path
+/// for appending and closes it, except a FIFO, never opened. The listen
+/// address is not looked at: the SDK has no parser to check its syntax
+/// with, and binding it, even to test it, would disturb a running
+/// agent's socket. Checks run as the user running this, so run it as
+/// the service user.
+fn check_config(o: &Opts) -> ! {
+    let (m, _) = phrases::load(o.pm_file.as_deref(), o.re_file.as_deref(), &o.lists)
+        .unwrap_or_else(|e| die(&e));
+    let fifo = o.events != "-"
+        && check_events(&o.events).unwrap_or_else(|e| fail(&format!("{}: {e}", o.events)));
+    let events = if fifo {
+        "; events: a FIFO, a start waits for a reader"
+    } else {
+        ""
+    };
+    let searcher = match (m.list_kind(), m.is_packed()) {
+        (ListKind::Pm, true) => ", packed searcher",
+        (ListKind::Pm, false) => ", automaton searcher",
+        (ListKind::Re, _) => "",
+    };
+    // a closed stdout loses the line, not the exit status
+    let _ = writeln!(
+        std::io::stdout(),
+        "leak_watch: config ok: {} {} patterns, window {}{searcher}{events}",
+        m.patterns().len(),
+        m.kind(),
+        m.kept()
+    );
+    std::process::exit(0);
+}
+
+/// Can a start open `path` for --events? Without creating it, and
+/// without waiting. `Ok(true)`: it is a FIFO, which a start waits on
+/// for a reader.
+/// - a FIFO is not opened (a write end opened and closed would give a
+///   reader waiting in its open an end of file): it needs write
+///   permission;
+/// - any other existing path is opened for appending, non-blocking, and
+///   closed (a socket or a device with no driver fails as at start);
+/// - a missing one needs a directory to create it in that this user
+///   may write and search: the one of the last name in the path, after
+///   following a symlink to a missing target as a start's create does
+///   (an empty directory part is the current one); a missing path whose
+///   last name is `.` or `..` (or a link to one) fails as a start does,
+///   since what is missing is a directory on the way;
+/// - a path, or the target of such a link, ending in `/` fails as in
+///   a start's create (see [`slash_name`]), existing or not.
+///
+/// A start's open also creates (`O_CREAT`), which this cannot try: the
+/// kernel can refuse that for a file it could otherwise open (see
+/// `protected_regular` and `protected_fifos` in proc(5)).
+fn check_events(path: &str) -> std::io::Result<bool> {
+    use std::os::unix::fs::FileTypeExt;
+    let path = Path::new(path);
+    if let Some(r) = slash_name(path) {
+        return r;
+    }
+    match std::fs::metadata(path) {
+        Ok(m) if m.file_type().is_fifo() => {
+            access(path, libc::W_OK)?;
+            return Ok(true);
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let target = link_target(path)?;
+            if let Some(r) = slash_name(&target) {
+                return r;
+            }
+            // `.`, `..` or an empty path: nothing a create can make
+            if dot_name(&target) {
+                return Err(e);
+            }
+            let dir = match target.parent() {
+                Some(d) if !d.as_os_str().is_empty() => d,
+                _ => Path::new("."),
+            };
+            access(dir, libc::W_OK | libc::X_OK)?;
+            return Ok(false);
+        }
+        Err(e) => return Err(e),
+    }
+    OpenOptions::new()
+        .append(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .map(|_| false)
+}
+
+/// The last name in `p`, as written (`Path` drops a trailing `.`), is
+/// `.` or `..`, or there is none (an empty path, or `/`): never a name
+/// a create makes. Slashes at the end are skipped.
+fn dot_name(p: &Path) -> bool {
+    let b = p.as_os_str().as_bytes();
+    let b = &b[..b.iter().rposition(|&c| c != b'/').map_or(0, |i| i + 1)];
+    let name = b.rsplit(|&c| c == b'/').next().unwrap_or(b);
+    matches!(name, b"" | b"." | b"..")
+}
+
+/// A create of a name ending in `/` (`Path` itself ignores the slash)
+/// fails with EISDIR, existing or not, once the directory it is in is
+/// found, which takes a directory there (ENOTDIR otherwise) and search
+/// permission on it only: the error a start's create gives. None for any other name, and for a last name that
+/// [`dot_name`] refuses, which a start's open looks up as any other
+/// path.
+fn slash_name(p: &Path) -> Option<std::io::Result<bool>> {
+    if !p.as_os_str().as_bytes().ends_with(b"/") || dot_name(p) {
+        return None;
+    }
+    // `join("")` adds a `/`: the lookup then wants a directory
+    let found = match p.parent() {
+        Some(d) if !d.as_os_str().is_empty() => access(&d.join(""), libc::X_OK),
+        _ => access(Path::new("."), libc::X_OK),
+    };
+    Some(found.and(Err(std::io::Error::from_raw_os_error(libc::EISDIR))))
+}
+
+/// Where a create of `path` lands: `path` itself, or the end of its
+/// chain of symlinks (a relative target is in the link's directory).
+/// Called once an open of `path` found it missing (not ELOOP), so the
+/// chain is within the kernel's limit; the count here only bounds the
+/// loop.
+fn link_target(path: &Path) -> std::io::Result<PathBuf> {
+    let mut p = path.to_path_buf();
+    // the kernel follows up to 40 links in one lookup, then looks up
+    // the name the last one gives
+    for _ in 0..=40 {
+        match std::fs::read_link(&p) {
+            // `join` keeps an absolute target as it is
+            Ok(t) => p = p.parent().map_or_else(|| t.clone(), |d| d.join(&t)),
+            // not a link (EINVAL), or missing: the name a create makes
+            Err(e) if e.raw_os_error() == Some(libc::EINVAL) => return Ok(p),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(p),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::from_raw_os_error(libc::ELOOP))
+}
+
+/// access(2): may this user `mode` (`W_OK`, `X_OK`) `path`?
+fn access(path: &Path, mode: libc::c_int) -> std::io::Result<()> {
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    // SAFETY: a NUL-terminated path; access only reads it
+    if unsafe { libc::access(c.as_ptr(), mode) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn main() {
@@ -405,6 +569,9 @@ fn main() {
         })
         .collect();
     let o = parse_args(&args);
+    if o.check_config {
+        check_config(&o);
+    }
     let stop = Arc::new(Notify::new());
     // before the signals: a SIGHUP during startup is queued, not lost
     let (reload_tx, reload_rx) = sync_channel::<()>(1);

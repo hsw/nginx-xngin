@@ -184,9 +184,8 @@ impl Matcher {
         &self.pats
     }
 
-    /// A phrase list searched by the packed searcher, for tests.
-    #[doc(hidden)]
-    #[allow(dead_code)]
+    /// A phrase list searched by the packed searcher, not the
+    /// automaton: see [`PmSearch`] (it also depends on the CPU).
     pub fn is_packed(&self) -> bool {
         matches!(
             self.engine,
@@ -197,9 +196,7 @@ impl Matcher {
         )
     }
 
-    /// Bytes a [`Scan`] keeps between pieces, for tests.
-    #[doc(hidden)]
-    #[allow(dead_code)]
+    /// Bytes a [`Scan`] keeps between pieces: the effective window.
     pub fn kept(&self) -> usize {
         self.keep()
     }

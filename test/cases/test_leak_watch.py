@@ -11,6 +11,7 @@ import pathlib
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -387,7 +388,9 @@ def _run(sock_dir, binary, *args, **kw):
                           capture_output=True, text=True, timeout=10, **kw)
 
 
-def test_startup_errors(tmp_path, sock_dir, leak_watch_bin):
+def _startup_errors(tmp_path):
+    """(args, names): command lines a start refuses with status 2, and
+    what the message names"""
     pm = tmp_path / "pm.txt"
     pm.write_text(PM)
     re_ok = tmp_path / "re.txt"
@@ -395,7 +398,7 @@ def test_startup_errors(tmp_path, sock_dir, leak_watch_bin):
     bad = tmp_path / "bad.txt"
     bad.write_text("# c\nORA-\\d{5}\nunclosed(\n")
     missing = str(tmp_path / "missing.txt")
-    for args, names in [
+    return pm, re_ok, [
         # exactly one list: both, or neither, is an error
         (("--pm-file", str(pm), "--re-file", str(re_ok)),
          ["--pm-file", "--re-file"]),
@@ -416,7 +419,12 @@ def test_startup_errors(tmp_path, sock_dir, leak_watch_bin):
         (("--pm-file", str(pm), "--max-decoded", "0"), ["--max-decoded"]),
         (("--pm-file", str(pm), "--max-decoded", "abc"), ["--max-decoded"]),
         (("--pm-file", str(pm), "--no-such-flag", "1"), ["usage"]),
-    ]:
+    ]
+
+
+def test_startup_errors(tmp_path, sock_dir, leak_watch_bin):
+    pm, re_ok, cases = _startup_errors(tmp_path)
+    for args, names in cases:
         r = _run(sock_dir, leak_watch_bin, *args)
         assert r.returncode == 2, (args, r.returncode, r.stderr)
         for n in names:
@@ -457,6 +465,288 @@ def test_startup_errors(tmp_path, sock_dir, leak_watch_bin):
             assert r.returncode == code, (args, r.returncode)
     finally:
         os.close(wr)
+
+
+def _check(sock_dir, binary, *args, **kw):
+    return _run(sock_dir, binary, "--check-config", *args, **kw)
+
+
+_CHECK_OK = re.compile(r"leak_watch: config ok: (\d+) (pm|re) patterns, "
+                       r"window (\d+)(, (packed|automaton) searcher)?"
+                       r"(; events: a FIFO, a start waits for a reader)?\n")
+
+
+def _check_ok(r):
+    """the fields of --check-config's summary line; it exited 0, said
+    nothing on stderr and printed exactly that line"""
+    assert (r.returncode, r.stderr) == (0, ""), (r.returncode, r.stderr)
+    m = _CHECK_OK.fullmatch(r.stdout)
+    assert m, r.stdout
+    return m
+
+
+def test_check_config(tmp_path, sock_dir, leak_watch_bin):
+    """--check-config loads the list and reports it: count, kind and the
+    effective window (pm: the longest phrase less one; re: the window
+    capped by the longest match); nothing is created"""
+    pm = tmp_path / "pm.txt"
+    pm.write_text(PM)
+    re_ok = tmp_path / "re.txt"
+    re_ok.write_text(RE)
+    m = _check_ok(_check(sock_dir, leak_watch_bin, "--pm-file", str(pm)))
+    # the packed searcher depends on the CPU
+    assert m.group(1, 2, 3) == ("2", "pm", str(len(
+        "Traceback (most recent call last)") - 1)), m.group(0)
+    assert m.group(5) in ("packed", "automaton") and not m.group(6), m[0]
+    m = _check_ok(_check(sock_dir, leak_watch_bin, "--re-file", str(re_ok),
+                         "--re-icase", "--stats-json"))
+    assert m.group(1, 2) == ("2", "re") and not m.group(4), m.group(0)
+    assert 0 < int(m.group(3)) < 4096, m.group(0)
+    m = _check_ok(_check(sock_dir, leak_watch_bin, "--re-file", str(re_ok),
+                         "--re-window", "10"))
+    assert m.group(3) == "10", m.group(0)
+    # a missing events file is not created, nor the listen socket
+    ev = tmp_path / "ev.jsonl"
+    _check_ok(_check(sock_dir, leak_watch_bin, "--pm-file", str(pm),
+                     "--events", str(ev)))
+    assert not ev.exists()
+    assert list(sock_dir.iterdir()) == []
+    # a bare name is in the current directory
+    _check_ok(_check(sock_dir, leak_watch_bin, "--pm-file", str(pm),
+                     "--events", "ev.jsonl", cwd=tmp_path))
+    assert not ev.exists()
+    # an existing file is opened, not changed
+    ev.write_text("old\n")
+    st = ev.stat()
+    _check_ok(_check(sock_dir, leak_watch_bin, "--pm-file", str(pm),
+                     "--events", str(ev)))
+    assert ev.read_text() == "old\n" and ev.stat().st_mtime_ns == \
+        st.st_mtime_ns
+    # a FIFO nobody reads: a start would wait for a reader, the check
+    # does not
+    fifo = tmp_path / "ev.fifo"
+    os.mkfifo(fifo)
+    t0 = time.monotonic()
+    m = _check_ok(_check(sock_dir, leak_watch_bin, "--pm-file", str(pm),
+                         "--events", str(fifo)))
+    assert m.group(6) and time.monotonic() - t0 < 3, m.group(0)
+    # nor opens it: a reader waiting in its open for a writer (a
+    # shipper's `cat`) goes on waiting, and would read an end of file
+    # after a write end opened and closed
+    opened = threading.Event()
+
+    def reader():
+        with open(fifo, "rb") as f:
+            opened.set()
+            f.read()
+    t = threading.Thread(target=reader, daemon=True)
+    t.start()
+    time.sleep(0.2)                    # into its open (not a check)
+    _check_ok(_check(sock_dir, leak_watch_bin, "--pm-file", str(pm),
+                     "--events", str(fifo)))
+    assert not opened.wait(0.5), "the check opened the FIFO"
+    # let the reader go: a writer of our own
+    os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+    t.join(5)
+    assert opened.is_set() and not t.is_alive()
+    # stdout a pipe nobody reads: the line is lost, the status is not
+    # (a panicking println! exits 101)
+    rd, wr = os.pipe()
+    os.close(rd)
+    try:
+        r = subprocess.run([leak_watch_bin, "--check-config", "--listen",
+                            f"unix:{sock_dir}/lw.sock", "--pm-file",
+                            str(pm)], stdout=wr, stderr=subprocess.PIPE,
+                           text=True, timeout=10)
+    finally:
+        os.close(wr)
+    assert (r.returncode, r.stderr) == (0, ""), (r.returncode, r.stderr)
+
+
+def _link_chain(d, n):
+    """a chain of `n` symlinks in new directory `d`, the last one to the
+    missing `d/target`; its first link"""
+    d.mkdir()
+    prev = "target"
+    for i in range(n, 0, -1):
+        (d / f"l{i}").symlink_to(prev)
+        prev = f"l{i}"
+    return d / prev
+
+
+def test_check_config_errors(tmp_path, sock_dir, leak_watch_bin):
+    """every command line a start refuses fails --check-config the same
+    way (status 2, same message); an events path a start could not open
+    exits 1"""
+    pm, _, cases = _startup_errors(tmp_path)
+    for args, names in cases:
+        start = _run(sock_dir, leak_watch_bin, *args)
+        r = _check(sock_dir, leak_watch_bin, *args)
+        assert (r.returncode, r.stdout) == (2, ""), (args, r.returncode)
+        assert r.stderr == start.stderr, (args, r.stderr, start.stderr)
+        for n in names:
+            assert n in r.stderr, (args, r.stderr)
+    r = _check(sock_dir, leak_watch_bin, "--pm-file", str(pm), b"\xff")
+    assert r.returncode == 2 and "UTF-8" in r.stderr, r.stderr
+    nodir = sock_dir / "no-such-dir"
+    ev = nodir / "ev.jsonl"
+    r = _check(sock_dir, leak_watch_bin, "--pm-file", str(pm),
+               "--events", str(ev))
+    assert (r.returncode, r.stdout) == (1, ""), (r.returncode, r.stderr)
+    assert f"leak_watch: {ev}: " in r.stderr, r.stderr
+    assert not nodir.exists()
+    # paths a start fails to open, before it listens: the same status
+    # and message. A unix socket fails as at start (ENXIO on Linux, as
+    # a FIFO with no reader would in a non-blocking open)
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(str(sock_dir / "ev.sock"))
+    dangling = tmp_path / "ev-link"
+    dangling.symlink_to(nodir / "ev.jsonl")
+    # a name ending in "/" (pathlib would drop the slash): a create
+    # fails with EISDIR, existing or not, once its directory is found
+    slash_link = tmp_path / "ev-slash-link"
+    slash_link.symlink_to(f"{tmp_path}/ev-missing/")
+    # a last name "." or ".." (pathlib would drop a "."): what is
+    # missing is the directory before it
+    dot_link = tmp_path / "ev-dot-link"
+    dot_link.symlink_to(f"{nodir}/.")
+    # more links than a lookup follows
+    loop = _link_chain(tmp_path / "chain41", 41)
+    try:
+        for p, want in [(sock_dir / "ev.sock", ""),
+                        (tmp_path, "Is a directory"),
+                        # a create follows the link: its target's
+                        # directory is missing
+                        (dangling, "No such file or directory"),
+                        (f"{sock_dir}/ev-missing/", "Is a directory"),
+                        (f"{pm}/", "Is a directory"),
+                        # its directory part is a file
+                        (f"{pm}/ev/", "Not a directory"),
+                        (slash_link, "Is a directory"),
+                        (f"{nodir}/ev-missing/",
+                         "No such file or directory"),
+                        (f"{nodir}/.", "No such file or directory"),
+                        (f"{nodir}/./", "No such file or directory"),
+                        (f"{nodir}/..", "No such file or directory"),
+                        (dot_link, "No such file or directory"),
+                        (f"{pm}/.", "Not a directory"),
+                        (f"{tmp_path}/.", "Is a directory"),
+                        (loop, "Too many levels of symbolic links")]:
+            args = ("--pm-file", str(pm), "--events", str(p))
+            start = _run(sock_dir, leak_watch_bin, *args)
+            r = _check(sock_dir, leak_watch_bin, *args)
+            assert (start.returncode, r.returncode, r.stdout) == \
+                (1, 1, ""), (p, start.stderr, r.stderr)
+            assert r.stderr == start.stderr, (p, start.stderr, r.stderr)
+            assert r.stderr.startswith(f"leak_watch: {p}: ") and \
+                want in r.stderr, (p, r.stderr)
+        assert not nodir.exists()
+        assert not (sock_dir / "ev-missing").exists()
+        assert not (tmp_path / "ev-missing").exists()
+        assert not (tmp_path / "chain41" / "target").exists()
+    finally:
+        srv.close()
+    # a link to a missing file in a directory that exists: a start
+    # creates the target (then fails to listen here), the check passes
+    # and creates nothing
+    target = tmp_path / "linked" / "ev.jsonl"
+    target.parent.mkdir()
+    link = tmp_path / "ev-ok-link"
+    link.symlink_to(os.path.relpath(target, tmp_path))
+    _check_ok(_check(sock_dir, leak_watch_bin, "--pm-file", str(pm),
+                     "--events", str(link)))
+    assert not target.exists()
+    start = _run(sock_dir, leak_watch_bin, "--pm-file", str(pm),
+                 "--events", str(link),
+                 "--listen", f"unix:{nodir}/lw.sock")
+    assert start.returncode == 1 and str(nodir) in start.stderr, \
+        start.stderr
+    assert target.exists()
+    # as many links as a lookup follows (40 on Linux), to a file to
+    # create: the same
+    if sys.platform.startswith("linux"):
+        target = tmp_path / "chain40" / "target"
+        head = _link_chain(target.parent, 40)
+        _check_ok(_check(sock_dir, leak_watch_bin, "--pm-file", str(pm),
+                         "--events", str(head)))
+        assert not target.exists()
+        start = _run(sock_dir, leak_watch_bin, "--pm-file", str(pm),
+                     "--events", str(head),
+                     "--listen", f"unix:{nodir}/lw.sock")
+        assert start.returncode == 1 and str(nodir) in start.stderr, \
+            start.stderr
+        assert target.exists()
+    # the listen address is not looked at
+    _check_ok(_check(sock_dir, leak_watch_bin, "--pm-file", str(pm),
+                     "--listen", f"unix:{nodir}/lw.sock"))
+    # stderr a pipe nobody reads: the message is lost, the exit status
+    # is not
+    rd, wr = os.pipe()
+    os.close(rd)
+    try:
+        for args, code in [(("--max-decoded", "0"), 2),
+                           (("--events", str(ev)), 1)]:
+            r = subprocess.run([leak_watch_bin, "--check-config",
+                                "--listen", f"unix:{sock_dir}/lw.sock",
+                                "--pm-file", str(pm), *args],
+                               stdout=subprocess.DEVNULL, stderr=wr,
+                               timeout=10)
+            assert r.returncode == code, (args, r.returncode)
+    finally:
+        os.close(wr)
+
+
+def test_check_config_permissions(tmp_path, sock_dir, leak_watch_bin):
+    """an events path this user may not create or append to exits 1"""
+    if os.geteuid() == 0:
+        pytest.skip("root may write anywhere")
+    pm = tmp_path / "pm.txt"
+    pm.write_text(PM)
+    ro = tmp_path / "ro"
+    ro.mkdir()
+    (ro / "ev.jsonl").write_text("")
+    ro.chmod(0o500)
+    try:
+        r = _check(sock_dir, leak_watch_bin, "--pm-file", str(pm),
+                   "--events", str(ro / "new.jsonl"))
+        assert r.returncode == 1 and "Permission denied" in r.stderr, \
+            (r.returncode, r.stderr)
+        (ro / "ev.jsonl").chmod(0o400)
+        r = _check(sock_dir, leak_watch_bin, "--pm-file", str(pm),
+                   "--events", str(ro / "ev.jsonl"))
+        assert r.returncode == 1 and "Permission denied" in r.stderr, \
+            (r.returncode, r.stderr)
+        # a FIFO is not opened, but needs write permission as at start
+        fifo = tmp_path / "ro.fifo"
+        os.mkfifo(fifo, 0o400)
+        args = ("--pm-file", str(pm), "--events", str(fifo))
+        start = _run(sock_dir, leak_watch_bin, *args)
+        r = _check(sock_dir, leak_watch_bin, *args)
+        assert (start.returncode, r.returncode) == (1, 1), \
+            (start.stderr, r.stderr)
+        assert r.stderr == start.stderr and "Permission denied" in \
+            r.stderr, (start.stderr, r.stderr)
+    finally:
+        ro.chmod(0o700)
+
+
+def test_check_config_leaves_the_listen_socket(tmp_path, sock_dir,
+                                               leak_watch_bin):
+    """--check-config with the arguments of a running agent: its socket
+    stays as it is and still accepts"""
+    pm = tmp_path / "pm.txt"
+    pm.write_text(PM)
+    path = sock_dir / "lw.sock"
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
+        srv.bind(str(path))
+        srv.listen(4)
+        ino = path.stat().st_ino
+        _check_ok(_check(sock_dir, leak_watch_bin, "--pm-file", str(pm)))
+        assert path.stat().st_ino == ino
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c:
+            c.connect(str(path))
+            srv.settimeout(5)
+            srv.accept()[0].close()
 
 
 def _stalled_writer(stack, tmp_path, binary, be, n):
@@ -999,8 +1289,8 @@ _HUGE_RE = "".join(f"leak{i:05d}-[a-z]+\\d{{2,8}}\n" for i in range(3000))
 
 @pytest.mark.parametrize("big", [_SLOW_RE, _HUGE_RE],
                          ids=["compiles", "too-large"])
-def test_sighup_then_sigterm_stops_promptly(stack, tmp_path, leak_watch_bin,
-                                            big):
+def test_sighup_then_sigterm_stops_promptly(stack, tmp_path, sock_dir,
+                                            leak_watch_bin, big):
     """a stop right behind a SIGHUP that asks to compile a large list
     does not wait for the reload: the reload thread keeps no event
     sender, so the writer ends at once, nothing is lost and the exit is
@@ -1016,6 +1306,15 @@ def test_sighup_then_sigterm_stops_promptly(stack, tmp_path, leak_watch_bin,
         proc = s.agents[0].proc
         assert raw_get(s.listen_port, "/w/p", headers=HOST)[0] == 200
         _settled(s, ev, 1, 1)
+        # the case is what it says: the list compiles, or is too large
+        chk = tmp_path / "big.txt"
+        chk.write_text(big)
+        r = _check(sock_dir, leak_watch_bin, "--re-file", str(chk))
+        if big is _SLOW_RE:
+            _check_ok(r)
+        else:
+            assert r.returncode == 2 and "size limit" in r.stderr, \
+                (r.returncode, r.stderr)
         _replace(tmp_path / "list.txt", big)
         os.rename(ev, tmp_path / "events.jsonl.1")
         proc.send_signal(signal.SIGHUP)
