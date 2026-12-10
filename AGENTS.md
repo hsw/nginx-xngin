@@ -211,6 +211,11 @@ python3 -m pytest test/cases -q
   route bodies through BODY frames/echo, not the verdict.
 - stub_agent stats flush every 0.5s — poll `stats()` or sleep 0.7s+ in
   tests; don't assert on stats immediately after a request.
+- `XNGIN_FAILED_LOGS=<dir>` makes test/cases copy a failed test's
+  tmp_path files (nginx error.log, agent/backend logs, nginx.conf) to
+  `<dir>/<test id>-<hash>/` after its teardown; the integration CI jobs
+  set it and upload the dir as `failed-test-logs*-<attempt>` when they
+  fail — read those first on a CI-only flake.
 - `ngx_http_read_client_request_body` takes a `r->main->count` ref that
   stock callers release when the *content*-phase checker finalizes
   NGX_DONE. The *access*-phase checker does not finalize NGX_DONE —

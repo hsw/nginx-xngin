@@ -1,5 +1,11 @@
+import glob
+import hashlib
 import os
+import re
+import shutil
+import stat
 import sys
+import time
 
 import pytest
 
@@ -17,6 +23,76 @@ def pytest_configure(config):
         "serial: needs the host to itself or tests the serial-only path; "
         "a parallel run deselects it (-n 4 -m 'not serial') and runs it "
         "in a serial step (-m serial)")
+
+
+# XNGIN_FAILED_LOGS=<dir>: a failed test's tmp_path files (error.log,
+# agent and backend logs, nginx.conf, stats) are copied to
+# <dir>/<test id>-<hash>/, so CI can upload what a flake left behind
+# (tmp_path lives in the runner's /tmp and is gone with it). The copy
+# runs after teardown, once the stacks stopped and wrote their last
+# lines; failed.txt names the failed phases. nginx's *_temp dirs,
+# sockets and files over FAILED_LOG_MAX are skipped, and no error of
+# the copy reaches the test report
+FAILED_LOGS = os.environ.get("XNGIN_FAILED_LOGS")
+FAILED_LOG_MAX = 4 << 20
+FAILED_LOG_WAIT = 3.0
+_failed_phases = pytest.StashKey()
+
+
+def _save_failed_logs(item, phases):
+    src = item.funcargs.get("tmp_path")
+    if src is None or not os.path.isdir(src):
+        return
+    tag = hashlib.sha1(item.nodeid.encode()).hexdigest()[:8]
+    name = re.sub(r"[^A-Za-z0-9_.-]+", "_", item.nodeid)[:160]
+    dst = os.path.join(FAILED_LOGS, f"{name}-{tag}")
+    os.makedirs(dst, exist_ok=True)
+    # stop() sends nginx SIGQUIT without waiting (but in a coverage
+    # run): give its shutdown lines time to land; the master removes
+    # nginx.pid as it exits
+    deadline = time.monotonic() + FAILED_LOG_WAIT
+    pidfiles = glob.glob(os.path.join(src, "**", "nginx.pid"),
+                         recursive=True)
+    while any(map(os.path.exists, pidfiles)):
+        if time.monotonic() > deadline:
+            break
+        time.sleep(0.05)
+    running = [os.path.relpath(p, src) for p in pidfiles
+               if os.path.exists(p)]
+    with open(os.path.join(dst, "failed.txt"), "w") as f:
+        f.write(f"{item.nodeid}\nfailed in: {' '.join(phases)}\n")
+        if running:
+            f.write(f"nginx still running at the copy: {running}\n")
+    for root, dirs, files in os.walk(src):
+        dirs[:] = [d for d in dirs if not d.endswith("_temp")]
+        for fn in files:
+            p = os.path.join(root, fn)
+            try:
+                st = os.lstat(p)
+                if (not stat.S_ISREG(st.st_mode)
+                        or st.st_size > FAILED_LOG_MAX):
+                    continue
+                out = os.path.join(dst, os.path.relpath(p, src))
+                os.makedirs(os.path.dirname(out), exist_ok=True)
+                shutil.copyfile(p, out)
+            except OSError:
+                continue
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    outcome = yield
+    if not FAILED_LOGS:
+        return
+    rep = outcome.get_result()
+    failed = item.stash.setdefault(_failed_phases, [])
+    if rep.failed:
+        failed.append(rep.when)
+    if rep.when == "teardown" and failed:
+        try:
+            _save_failed_logs(item, failed)
+        except Exception as e:  # never turn a failure into INTERNALERROR
+            sys.stderr.write(f"XNGIN_FAILED_LOGS: {item.nodeid}: {e!r}\n")
 
 
 # masters an xdist worker reported still running at its session end
