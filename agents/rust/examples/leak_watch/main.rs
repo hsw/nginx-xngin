@@ -13,8 +13,10 @@
 //! SIGTERM or SIGINT: stop listening, write the queued events and exit
 //! 0; if the writer is not done 5 s after the signal (or on a second
 //! signal), exit 1 with the events possibly lost counted as `lost`.
-//! SIGHUP: reopen --events (after a rotation renamed it). All three are
-//! handled from the start, before the lists load.
+//! SIGHUP: reopen --events (after a rotation renamed it) and reload the
+//! list from its file (see `watch::Reloader`): a list that fails to load
+//! leaves the old one running. All three are handled from the start,
+//! before the lists load.
 //!
 //! nginx copies response bodies to the agent with `xngin_response
 //! async` (a tap: the client never waits for the agent). Each body is
@@ -41,8 +43,8 @@ use std::fs::OpenOptions;
 use std::io::{BufWriter, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::mpsc::{sync_channel, RecvTimeoutError};
-use std::sync::{Arc, OnceLock};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use tokio::signal::unix::{signal, SignalKind};
@@ -50,7 +52,7 @@ use tokio::sync::Notify;
 use xngin_rs::Server;
 
 use phrases::ListOpts;
-use watch::Watch;
+use watch::{Reload, Reloader, Watch};
 
 /// `eprintln!` that ignores a failed write: with stderr gone (a closed
 /// pipe) a diagnostic is lost, but the event writer thread and the
@@ -141,12 +143,15 @@ const WRITER_BATCH: u64 = 256;
 /// Handle SIGTERM, SIGINT and SIGHUP from now on, on a thread of their
 /// own; called before anything slow, so a reload or a stop during
 /// startup does not kill the agent (SIGHUP's default action would).
-/// SIGHUP sets [`REOPEN`]. The first SIGTERM or SIGINT sets [`STOP`] and
-/// wakes `stop`; a later one sets [`HURRY`]. The thread writes nothing,
-/// so a stuck stderr cannot hold it, and it is the stop's watchdog: it
-/// exits 1 [`STOP_WAIT`] plus [`STOP_MARGIN`] after the first stop
-/// signal, or [`STOP_MARGIN`] after a second one.
-fn handle_signals(stop: Arc<Notify>) {
+/// SIGHUP sets [`REOPEN`] and asks the list reload thread for a reload
+/// through `reload` (one slot: a burst of SIGHUPs is one more reload;
+/// one during startup waits for the thread). The first SIGTERM or
+/// SIGINT sets [`STOP`] and wakes `stop`; a later one sets [`HURRY`].
+/// The thread writes nothing, so a stuck stderr cannot hold it, and it
+/// is the stop's watchdog: it exits 1 [`STOP_WAIT`] plus
+/// [`STOP_MARGIN`] after the first stop signal, or [`STOP_MARGIN`]
+/// after a second one.
+fn handle_signals(stop: Arc<Notify>, reload: SyncSender<()>) {
     async fn until(t: Option<tokio::time::Instant>) {
         match t {
             Some(t) => tokio::time::sleep_until(t).await,
@@ -181,6 +186,7 @@ fn handle_signals(stop: Arc<Notify>) {
                 let name = tokio::select! {
                     _ = hup.recv() => {
                         REOPEN.store(true, Relaxed);
+                        let _ = reload.try_send(());
                         continue;
                     }
                     _ = term.recv() => "SIGTERM",
@@ -229,6 +235,58 @@ fn reopen(w: &mut BufWriter<Box<dyn Write + Send>>, path: &str) {
     match open_events(path) {
         Ok(f) => *w = BufWriter::new(Box::new(f)),
         Err(e) => say!("leak_watch: reopen {path}: {e}; still writing to the old file"),
+    }
+}
+
+/// Taken by a reload from the moment it checks for a stop to take
+/// effect until it has said what it did (see
+/// [`Reloader::reload_said`]), by every stats line, and by the stop
+/// before it exits. So a stats line has a reload's counter only with
+/// the reload's line before it, and its `reloads` and `pattern_hits`
+/// are of the same list; and a reload that took effect is said before
+/// the exit, with or without stats.
+static SAID: Mutex<()> = Mutex::new(());
+
+/// The list reload thread: one reload per request on `rx`, never on the
+/// signal thread (the stop's watchdog), the event writer or a tokio
+/// worker, since compiling a large list takes a while. The reloader
+/// holds the list handle only, so the thread never keeps the event
+/// queue open; it is not joined. Once a stop began, a reload that has
+/// not taken effect yet does nothing and says nothing; one that did
+/// is said before the stop's final stats line and the exit.
+fn reload_lists(rx: Receiver<()>, mut r: Reloader) {
+    let stopping = || STOP.get().is_some();
+    let spawned = std::thread::Builder::new()
+        .name("list-reload".into())
+        .spawn(move || {
+            for () in rx {
+                let path = r.path().to_owned();
+                r.reload_said(&stopping, &SAID, |r| say_reload(&path, r));
+            }
+        });
+    if let Err(e) = spawned {
+        fail(&format!("list reload thread: {e}"));
+    }
+}
+
+/// The stderr line for a reload that took effect, if it needs one.
+fn say_reload(path: &str, r: &Reload) {
+    // a line break in the name would split the line
+    let path = path.replace('\n', "\\n").replace('\r', "\\r");
+    match r {
+        Reload::Unchanged | Reload::Stopping | Reload::NotRegular { first: false } => {}
+        Reload::NotRegular { first: true } => {
+            say!("leak_watch: reload {path}: not a regular file; list reload needs one")
+        }
+        Reload::Reverted => say!("leak_watch: {path} is the running list again"),
+        Reload::Swapped { n, kind } => {
+            let kind = kind.name();
+            say!("leak_watch: reloaded {path}: {n} {kind} patterns")
+        }
+        Reload::Kept { err, n } => {
+            let err = watch::one_line(err);
+            say!("leak_watch: reload {path}: {err}; keeping the old list ({n} patterns)")
+        }
     }
 }
 
@@ -348,9 +406,11 @@ fn main() {
         .collect();
     let o = parse_args(&args);
     let stop = Arc::new(Notify::new());
-    handle_signals(stop.clone());
+    // before the signals: a SIGHUP during startup is queued, not lost
+    let (reload_tx, reload_rx) = sync_channel::<()>(1);
+    handle_signals(stop.clone(), reload_tx);
     // startup errors exit here, before anything listens
-    let m = phrases::load(o.pm_file.as_deref(), o.re_file.as_deref(), &o.lists)
+    let (m, list_bytes) = phrases::load(o.pm_file.as_deref(), o.re_file.as_deref(), &o.lists)
         .unwrap_or_else(|e| die(&e));
     let npat = m.patterns().len();
     let kind = m.kind();
@@ -393,11 +453,21 @@ fn main() {
     });
 
     let watch = Watch::new(m, o.max_decoded, tx);
-    // the stats need the counters and the list only: a Watch kept here
-    // would keep the event queue open, and the writer could never be
-    // joined
+    // the stats and the reload thread need the counters and the list
+    // only: a Watch kept here would keep the event queue open, and the
+    // writer could never be joined
     let counts = watch.counters_handle();
     let lists = watch.list_handle();
+    let list_path = o.pm_file.as_ref().or(o.re_file.as_ref());
+    reload_lists(
+        reload_rx,
+        Reloader::new(
+            lists.clone(),
+            list_path.expect("load checked it").clone(),
+            o.lists.clone(),
+            list_bytes,
+        ),
+    );
     let mut srv = Server::new(watch);
     srv.agent_id = "leak-watch/1.0".into();
     srv.max_tap_streams = o.tap_max;
@@ -405,18 +475,25 @@ fn main() {
     let stats_json = o.stats_json;
     let final_counts = counts.clone();
     let stats_line = move || {
-        let (c, skipped, errors, lost) = (
+        let _said = SAID.lock().unwrap_or_else(PoisonError::into_inner);
+        let (c, (reloads, reload_errors), skipped, errors, lost) = (
             counts.counters(),
+            lists.reload_counts(),
             stats.taps_skipped(),
             WRITE_ERRORS.load(Relaxed),
             LOST.load(Relaxed),
         );
         if !stats_json {
-            say!("leak_watch: stats {c} taps_skipped={skipped} write_errors={errors} lost={lost}");
+            say!(
+                "leak_watch: stats {c} reloads={reloads} reload_errors={reload_errors} \
+                 taps_skipped={skipped} write_errors={errors} lost={lost}"
+            );
             return;
         }
         let mut v = c.json();
         v["ts"] = watch::now().into();
+        v["reloads"] = reloads.into();
+        v["reload_errors"] = reload_errors.into();
         v["taps_skipped"] = skipped.into();
         v["write_errors"] = errors.into();
         v["lost"] = lost.into();
@@ -482,6 +559,9 @@ fn main() {
         let queued = c.hits - c.events_dropped;
         LOST.store(queued.saturating_sub(WRITTEN.load(Relaxed)), Relaxed);
     }
+    // a reload past its last stop check has said what it did once SAID
+    // is free; no reload takes effect after that
+    drop(SAID.lock().unwrap_or_else(PoisonError::into_inner));
     if o.stats_interval > 0 {
         stats_line();
     }

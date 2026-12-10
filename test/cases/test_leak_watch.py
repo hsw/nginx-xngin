@@ -3,6 +3,7 @@ to end: phrases (--pm-file) or regexes (--re-file) found in tapped
 response bodies, any Content-Encoding, one JSON event line per hit.
 The agent only watches: every response reaches the client as is."""
 
+import errno
 import gzip
 import json
 import os
@@ -176,24 +177,38 @@ def _events(ev, n, timeout=5.0):
     return out
 
 
+def _log(s):
+    """the agent's stderr so far: `s` is a stack (its agent0.log) or the
+    path of a file the agent's stderr goes to"""
+    p = s if isinstance(s, (str, os.PathLike)) else \
+        os.path.join(s.root, "agent0.log")
+    with open(p) as f:
+        return f.read()
+
+
+def _stats_lines(s):
+    """the agent's complete stats lines so far, text or JSON"""
+    return [x for x in _log(s).splitlines(keepends=True)
+            if x.endswith("\n") and (x.startswith("leak_watch: stats ")
+                                     or x.startswith("{"))]
+
+
 def _stats(s):
     """the agent's last complete stats line (ending in a newline) as
     {counter: value}, {} before one: a line caught mid-write is ignored"""
-    with open(os.path.join(s.root, "agent0.log")) as f:
-        lines = [x for x in f.read().splitlines(keepends=True)
-                 if x.startswith("leak_watch: stats ") and x.endswith("\n")]
+    lines = [x for x in _stats_lines(s) if not x.startswith("{")]
     if not lines:
         return {}
     return {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", lines[-1])}
 
 
-def _wait_stats(s, want, timeout=10.0):
-    """the stats once every counter in `want` reached its value (or at
-    the timeout)"""
+def _wait_stats(s, want, timeout=10.0, read=_stats):
+    """the stats `read` gives (`_stats_json`: the JSON line) once every
+    counter in `want` reached its value (or at the timeout)"""
     end = time.time() + timeout
-    st = _stats(s)
+    st = read(s)
     while time.time() < end:
-        st = _stats(s)
+        st = read(s)
         if st and all(st.get(k, -1) >= v for k, v in want.items()):
             break
         time.sleep(0.2)
@@ -362,9 +377,13 @@ def sock_dir():
     shutil.rmtree(d, ignore_errors=True)
 
 
+def _argv(sock_dir, binary, *args):
+    """the agent's command line, listening in `sock_dir`"""
+    return [binary, "--listen", f"unix:{sock_dir}/lw.sock", *args]
+
+
 def _run(sock_dir, binary, *args, **kw):
-    return subprocess.run([binary, "--listen",
-                           f"unix:{sock_dir}/lw.sock", *args],
+    return subprocess.run(_argv(sock_dir, binary, *args),
                           capture_output=True, text=True, timeout=10, **kw)
 
 
@@ -652,30 +671,376 @@ def test_sighup_reopens_events(stack, tmp_path, leak_watch_bin):
 def test_signals_during_startup(tmp_path, sock_dir, leak_watch_bin):
     """a SIGHUP while the lists load (a reload right after systemd
     started the agent) does not kill it, and a SIGTERM then stops it
-    once it is up"""
+    once it is up, promptly. The queued list reload finds a FIFO list,
+    which it cannot reload; whether it says so depends on whether the
+    stop came first (nothing syncs the reload thread with the signal
+    thread), so that note is the one reload line allowed"""
     pm = tmp_path / "pm.fifo"
     os.mkfifo(pm)
-    sock = sock_dir / "lw.sock"
     proc = subprocess.Popen(
-        [leak_watch_bin, "--listen", f"unix:{sock}", "--pm-file", str(pm),
-         "--events", str(tmp_path / "ev.jsonl"), "--stats-interval", "0"],
+        _argv(sock_dir, leak_watch_bin, "--pm-file", str(pm),
+              "--events", str(tmp_path / "ev.jsonl"),
+              "--stats-interval", "0"),
         stderr=subprocess.PIPE, text=True)
     try:
         # opening the FIFO blocks the load until the list is written
-        time.sleep(0.5)
+        _wait_caught(proc.pid, [signal.SIGHUP, signal.SIGTERM])
         proc.send_signal(signal.SIGHUP)
         time.sleep(0.3)
         assert proc.poll() is None, "SIGHUP during startup killed it"
         proc.send_signal(signal.SIGTERM)
-        with open(pm, "w") as f:
-            f.write(PM)
+        _write_fifo(pm, proc, PM)
+        t0 = time.monotonic()
         _, err = proc.communicate(timeout=10)
+        assert time.monotonic() - t0 < 3, time.monotonic() - t0
         assert proc.returncode == 0, (proc.returncode, err)
         assert "listening on" in err and "SIGTERM, stopping" in err, err
+        fifo_note = (f"leak_watch: reload {pm}: not a regular file; "
+                     "list reload needs one")
+        assert [x for x in err.splitlines() if "reload" in x] in \
+            ([], [fifo_note]), err
+        assert "running list" not in err, err
     finally:
         if proc.poll() is None:
             proc.kill()
             proc.wait()
+
+
+def test_sighup_during_startup_unchanged_list(tmp_path, sock_dir,
+                                              leak_watch_bin):
+    """a SIGHUP while the agent starts, with the list file as it was
+    loaded: no reload says or counts anything. A dropped request would
+    pass too: that a startup SIGHUP is taken is
+    test_sighup_fifo_list_said_once's"""
+    pm = tmp_path / "pm.txt"
+    pm.write_text(PM)
+    # the start waits in the open of the events FIFO, after the load
+    # and before the reload thread starts
+    ev = tmp_path / "ev.fifo"
+    os.mkfifo(ev)
+    log = tmp_path / "agent.log"
+    proc = _spawn(sock_dir, leak_watch_bin, log, "--pm-file", str(pm),
+                  "--events", str(ev), "--stats-interval", "1")
+    rd = None
+    try:
+        _wait_caught(proc.pid, [signal.SIGHUP, signal.SIGTERM])
+        proc.send_signal(signal.SIGHUP)
+        # a reader lets the start go on; it stays open for the reopen
+        # the SIGHUP also asks for (non-blocking: an agent that exited
+        # never opens the write end)
+        rd = os.open(ev, os.O_RDONLY | os.O_NONBLOCK)
+        assert "listening on" in _wait_log(log, "listening on"), _log(log)
+        _quiet_reload(log)
+        assert "leak_watch: reload" not in _log(log), _log(log)
+        st = _stats(log)
+        assert (st["reloads"], st["reload_errors"]) == (0, 0), st
+        _stop(proc)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        if rd is not None:
+            os.close(rd)
+
+
+def test_sighup_fifo_list_said_once(tmp_path, sock_dir, leak_watch_bin):
+    """a list that is a FIFO loads at start but cannot be reloaded: the
+    first SIGHUP says so, later ones say nothing; nothing is counted.
+    The first one comes while the start waits for the list, before the
+    reload thread runs: its note shows a startup SIGHUP is queued and
+    taken, not dropped"""
+    pm = tmp_path / "pm.fifo"
+    os.mkfifo(pm)
+    log = tmp_path / "agent.log"
+    proc = _spawn(sock_dir, leak_watch_bin, log, "--pm-file", str(pm),
+                  "--stats-interval", "1")
+    try:
+        _wait_caught(proc.pid, [signal.SIGHUP, signal.SIGTERM])
+        proc.send_signal(signal.SIGHUP)
+        # the load ends only once the list is written
+        _write_fifo(pm, proc, PM)
+        assert "listening on" in _wait_log(log, "listening on"), _log(log)
+        note = (f"leak_watch: reload {pm}: not a regular file; "
+                "list reload needs one\n")
+        assert note in _wait_log(log, note), _log(log)
+        proc.send_signal(signal.SIGHUP)
+        _quiet_reload(log)
+        assert _log(log).count("leak_watch: reload") == 1, _log(log)
+        st = _stats(log)
+        assert (st["reloads"], st["reload_errors"]) == (0, 0), st
+        _stop(proc)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
+def _replace(path, text):
+    """write the list as a deploy should: a temp file renamed over it, so
+    a reload never reads half of it"""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text)
+    os.replace(tmp, path)
+
+
+def _wait_log(s, needle, timeout=10.0):
+    """the agent's stderr once it has `needle` (or at the timeout)"""
+    end = time.time() + timeout
+    log = _log(s)
+    while needle not in log and time.time() < end:
+        time.sleep(0.05)
+        log = _log(s)
+    return log
+
+
+def _quiet_reload(s, timeout=10.0):
+    """after a SIGHUP whose reload says nothing: wait for two more stats
+    lines (--stats-interval 1). Not a strict sync point (the reload
+    runs on a thread of its own), but by then a reload thread that is
+    not stuck has long read the file: a line or a counter it should
+    not have written would be there"""
+    n = len(_stats_lines(s)) + 2
+    end = time.time() + timeout
+    while len(_stats_lines(s)) < n and time.time() < end:
+        time.sleep(0.1)
+    assert len(_stats_lines(s)) >= n, _log(s)
+
+
+def _wait_caught(pid, sigs, timeout=5.0):
+    """once process `pid` has a handler for each signal in `sigs`
+    (SigCgt in /proc/<pid>/status); without /proc, a short wait"""
+    status = f"/proc/{pid}/status"
+    if not os.path.exists(status):
+        time.sleep(0.5)
+        return
+    want = sum(1 << (int(sig) - 1) for sig in sigs)
+    end = time.time() + timeout
+    while time.time() < end:
+        with open(status) as f:
+            cgt = next(int(x.split()[1], 16) for x in f
+                       if x.startswith("SigCgt:"))
+        if cgt & want == want:
+            return
+        time.sleep(0.02)
+    pytest.fail(f"no handler for {sigs} after {timeout} s")
+
+
+def _fifo_writer(path, proc, timeout=10.0):
+    """a blocking write end of FIFO `path`, once `proc` opened (or waits
+    in its open of) the read end; fails instead of hanging when `proc`
+    exits first or after `timeout`"""
+    end = time.monotonic() + timeout
+    while True:
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+        except OSError as e:
+            if e.errno != errno.ENXIO:     # ENXIO: no reader yet
+                raise
+        else:
+            os.set_blocking(fd, True)
+            return fd
+        if proc.poll() is not None:
+            pytest.fail(f"exited {proc.returncode} before opening {path}")
+        if time.monotonic() > end:
+            pytest.fail(f"{path} not opened for reading after {timeout}s")
+        time.sleep(0.01)
+
+
+def _write_fifo(path, proc, text):
+    """write `text` to FIFO `path` for `proc` to read, then close it"""
+    fd = _fifo_writer(path, proc)
+    try:
+        os.write(fd, text.encode())
+    finally:
+        os.close(fd)
+
+
+def _spawn(sock_dir, binary, log, *args):
+    """the agent on its own (no stack), stderr into the file `log`"""
+    with open(log, "w") as f:
+        return subprocess.Popen(_argv(sock_dir, binary, *args),
+                                stdout=subprocess.DEVNULL, stderr=f)
+
+
+def _stop(proc):
+    """SIGTERM: it exits 0, promptly"""
+    proc.send_signal(signal.SIGTERM)
+    assert proc.wait(timeout=10) == 0
+
+
+def test_sighup_reloads_the_list(stack, tmp_path, leak_watch_bin):
+    """SIGHUP with the list unchanged does nothing; after an edit it
+    swaps the new list in (new taps hit its phrases, not the dropped
+    ones) and still reopens a rotated --events"""
+    routes = {"/sql": _route("text/html", _page(b"SQL syntax error")),
+              "/new": _route("text/html", _page(b"a new leak phrase"))}
+    be = Backend(routes)
+    try:
+        s, ev = _start(stack, tmp_path, leak_watch_bin, be, "--pm-file", PM)
+        proc = s.agents[0].proc
+        lst = tmp_path / "list.txt"
+        assert raw_get(s.listen_port, "/w/sql", headers=HOST)[0] == 200
+        assert [e["uri"] for e in _settled(s, ev, 1, 1)] == ["/w/sql"]
+        assert raw_get(s.listen_port, "/w/new", headers=HOST)[0] == 200
+        _settled(s, ev, 2, 1)
+
+        # unchanged: nothing to say or count
+        proc.send_signal(signal.SIGHUP)
+        _quiet_reload(s)
+        assert "leak_watch: reload" not in _log(s), _log(s)
+        st = _stats(s)
+        assert (st["reloads"], st["reload_errors"]) == (0, 0), st
+        # an edit together with a rotation
+        old = tmp_path / "events.jsonl.1"
+        os.rename(ev, old)
+        _replace(lst, "Traceback (most recent call last)\nnew leak phrase\n")
+        proc.send_signal(signal.SIGHUP)
+        log = _wait_log(s, "leak_watch: reloaded")
+        assert f"leak_watch: reloaded {lst}: 2 pm patterns" in log, log
+        st = _wait_stats(s, {"reloads": 1})
+        assert (st["reloads"], st["reload_errors"]) == (1, 0), st
+        # the writer reopened: a new event goes to the new file
+        end = time.time() + 5
+        while not ev.exists() and time.time() < end:
+            time.sleep(0.05)
+        assert ev.exists(), "no new events file after SIGHUP"
+
+        for u in ("/sql", "/new"):
+            assert raw_get(s.listen_port, "/w" + u, headers=HOST)[0] == 200
+        st = _wait_stats(s, {"responses": 4, "hits": 2})
+        assert (st["responses"], st["hits"]) == (4, 2), st
+        assert [(e["uri"], e["matched"]) for e in _events(ev, 1)] \
+            == [("/w/new", "new leak phrase")]
+        assert [json.loads(x)["uri"] for x in
+                old.read_text().splitlines()] == ["/w/sql"]
+        log = _log(s)
+        assert log.count("leak_watch: reloaded") == 1, log
+        assert "leak_watch: reload " not in log, log
+        assert proc.poll() is None
+    finally:
+        be.close()
+
+
+def test_sighup_keeps_the_list_on_a_bad_one(stack, tmp_path,
+                                             leak_watch_bin):
+    """a list that does not compile leaves the old one running: the
+    error names its line, reload_errors counts it once (the same broken
+    file again is silent), and the agent goes on. The running list put
+    back is said as such, a file that cannot be read is reported, and a
+    good edit then goes in"""
+    routes = {"/fatal": _route("text/html", _page(b"a Fatal Error here")),
+              "/ora": _route("text/html", _page(b"ORA-12345"))}
+    be = Backend(routes)
+    try:
+        s, ev = _start(stack, tmp_path, leak_watch_bin, be, "--re-file", RE)
+        proc = s.agents[0].proc
+        lst = tmp_path / "list.txt"
+        _replace(lst, "# c\nORA-\\d{5}\nunclosed(\n")
+        proc.send_signal(signal.SIGHUP)
+        st = _wait_stats(s, {"reload_errors": 1})
+        assert (st["reloads"], st["reload_errors"]) == (0, 1), st
+        # on one line, unlike the error at start: a journal would split
+        # the regex crate's lines into entries
+        log = _wait_log(s, "keeping the old list (2 patterns)\n")
+        assert re.search(rf"^leak_watch: reload {re.escape(str(lst))}: "
+                         r"line 3: regex parse error: unclosed\(; "
+                         r"error: unclosed group; "
+                         r"keeping the old list \(2 patterns\)$",
+                         log, re.M), log
+        # the old list: its second line still hits
+        assert raw_get(s.listen_port, "/w/fatal", headers=HOST)[0] == 200
+        assert [e["matched"] for e in _settled(s, ev, 1, 1)] \
+            == ["(?i)fatal error"]
+        assert proc.poll() is None
+
+        # the same broken file again: silent
+        proc.send_signal(signal.SIGHUP)
+        _quiet_reload(s)
+        st = _stats(s)
+        assert (st["reloads"], st["reload_errors"]) == (0, 1), st
+        assert _log(s).count("leak_watch: reload") == 1, _log(s)
+        # the running list's bytes back: said, nothing counted
+        _replace(lst, RE)
+        proc.send_signal(signal.SIGHUP)
+        again = f"leak_watch: {lst} is the running list again\n"
+        assert again in _wait_log(s, again), _log(s)
+        # no file: every SIGHUP while it is missing says so
+        os.rename(lst, tmp_path / "list.txt.away")
+        gone = (f"leak_watch: reload {lst}: No such file or directory "
+                "(os error 2); keeping the old list (2 patterns)\n")
+        proc.send_signal(signal.SIGHUP)
+        assert gone in _wait_log(s, gone), _log(s)
+        st = _wait_stats(s, {"reload_errors": 2})
+        assert (st["reloads"], st["reload_errors"]) == (0, 2), st
+        # a good edit
+        _replace(lst, "ORA-\\d{5}\n")
+        proc.send_signal(signal.SIGHUP)
+        log = _wait_log(s, "leak_watch: reloaded")
+        assert f"leak_watch: reloaded {lst}: 1 re patterns" in log, log
+        st = _wait_stats(s, {"reloads": 1})
+        assert (st["reloads"], st["reload_errors"]) == (1, 2), st
+        assert log.count("keeping the old list") == 2, log
+        assert log.count("is the running list again") == 1, log
+        for u in ("/fatal", "/ora"):
+            assert raw_get(s.listen_port, "/w" + u, headers=HOST)[0] == 200
+        assert [e["uri"] for e in _settled(s, ev, 3, 2)] \
+            == ["/w/fatal", "/w/ora"]
+        assert proc.poll() is None
+    finally:
+        be.close()
+
+
+# a list that compiles, slowly: about a second (release build), just
+# under the regex size limit
+_SLOW_RE = "".join(f"leak{i:06d}x\n" for i in range(25000))
+# a list over the size limit: about as slow to fail
+_HUGE_RE = "".join(f"leak{i:05d}-[a-z]+\\d{{2,8}}\n" for i in range(3000))
+
+
+@pytest.mark.parametrize("big", [_SLOW_RE, _HUGE_RE],
+                         ids=["compiles", "too-large"])
+def test_sighup_then_sigterm_stops_promptly(stack, tmp_path, leak_watch_bin,
+                                            big):
+    """a stop right behind a SIGHUP that asks to compile a large list
+    does not wait for the reload: the reload thread keeps no event
+    sender, so the writer ends at once, nothing is lost and the exit is
+    0. The SIGHUP is handled before the SIGTERM is sent (its events
+    reopen is seen). The reload then most likely is still compiling and
+    takes no effect, but nothing here holds it: a reload that took
+    effect first is allowed, with its line before the final stats line
+    that counts it. That a stop keeps a pending reload from taking
+    effect is the Rust reload tests'"""
+    be = Backend({"/p": _route("text/html", _page(b"ORA-12345"))})
+    try:
+        s, ev = _start(stack, tmp_path, leak_watch_bin, be, "--re-file", RE)
+        proc = s.agents[0].proc
+        assert raw_get(s.listen_port, "/w/p", headers=HOST)[0] == 200
+        _settled(s, ev, 1, 1)
+        _replace(tmp_path / "list.txt", big)
+        os.rename(ev, tmp_path / "events.jsonl.1")
+        proc.send_signal(signal.SIGHUP)
+        end = time.monotonic() + 5
+        while not ev.exists() and time.monotonic() < end:
+            time.sleep(0.01)
+        assert ev.exists(), "SIGHUP not handled: no events reopen"
+        t0 = time.monotonic()
+        proc.send_signal(signal.SIGTERM)
+        assert proc.wait(timeout=10) == 0
+        assert time.monotonic() - t0 < 3, time.monotonic() - t0
+        log = _log(s)
+        assert "SIGTERM, stopping" in log, log
+        assert "did not finish" not in log, log
+        # the final stats line, written after the stop
+        st = _stats(s)
+        assert (st["hits"], st["lost"], st["events_dropped"]) == (1, 0, 0), st
+        said = [x for x in log.splitlines() if "leak_watch: reload" in x]
+        assert len(said) == st["reloads"] + st["reload_errors"] <= 1, \
+            (said, st)
+        assert st["reloads"] == sum("reloaded" in x for x in said), log
+        assert st["reload_errors"] == \
+            sum("keeping the old list" in x for x in said), log
+    finally:
+        be.close()
 
 
 def test_events_file_mode(tmp_path, sock_dir, leak_watch_bin):
@@ -756,7 +1121,8 @@ def test_stats_line(stack, tmp_path, leak_watch_bin):
         st = _stats(s)
         for k in ("truncated", "decode_partial", "decode_error",
                   "unsupported", "sniffed", "events_dropped",
-                  "aborted", "taps_skipped", "write_errors", "lost"):
+                  "aborted", "reloads", "reload_errors", "taps_skipped",
+                  "write_errors", "lost"):
             assert st[k] == 0, st
         assert st["no_encoding"] == 1, st
     finally:
@@ -788,9 +1154,7 @@ def test_empty_bodies_counted(stack, tmp_path, leak_watch_bin):
 
 def _stats_json(s):
     """the agent's last complete JSON stats line, {} before one"""
-    with open(os.path.join(s.root, "agent0.log")) as f:
-        lines = [x for x in f.read().splitlines(keepends=True)
-                 if x.startswith("{") and x.endswith("\n")]
+    lines = [x for x in _stats_lines(s) if x.startswith("{")]
     return json.loads(lines[-1]) if lines else {}
 
 
@@ -818,10 +1182,49 @@ def test_stats_json(stack, tmp_path, leak_watch_bin):
             {"matched": "Traceback (most recent call last)", "hits": 1}], st
         for k in ("truncated", "decode_partial", "decode_error",
                   "unsupported", "sniffed", "events_dropped", "aborted",
-                  "taps_skipped", "write_errors", "lost"):
+                  "reloads", "reload_errors", "taps_skipped",
+                  "write_errors", "lost"):
             assert st[k] == 0, (k, st)
         assert st["no_encoding"] == 3 and st["ts"] > 0, st
         assert _stats(s) == {}, "a text stats line too"
+    finally:
+        be.close()
+
+
+def test_stats_json_pattern_hits_across_a_reload(stack, tmp_path,
+                                                 leak_watch_bin):
+    """after a reload, `pattern_hits` keeps the count of an entry both
+    lists have, drops an entry the new list lacks, and lists a new one
+    only once it hit"""
+    routes = {"/a": _route("text/html", _page(b"SQL syntax error")),
+              "/b": _route("text/html",
+                           _page(b"Traceback (most recent call last)")),
+              "/new": _route("text/html", _page(b"a new leak phrase"))}
+    be = Backend(routes)
+    try:
+        s, ev = _start(stack, tmp_path, leak_watch_bin, be, "--pm-file", PM,
+                       extra=("--stats-json",))
+        for u in ("/a", "/b", "/a"):
+            assert raw_get(s.listen_port, "/w" + u, headers=HOST)[0] == 200
+        st = _wait_stats(s, {"responses": 3, "hits": 3}, read=_stats_json)
+        assert (st["responses"], st["hits"]) == (3, 3), st
+        assert len(_events(ev, 3)) == 3
+        lst = tmp_path / "list.txt"
+        _replace(lst, "new leak phrase\nSQL syntax error\n")
+        s.agents[0].proc.send_signal(signal.SIGHUP)
+        assert f"leak_watch: reloaded {lst}: 2 pm patterns" in \
+            _wait_log(s, "leak_watch: reloaded"), _log(s)
+        st = _wait_stats(s, {"reloads": 1}, read=_stats_json)
+        assert st["reloads"] == 1, st
+        assert st["pattern_hits"] == [
+            {"matched": "SQL syntax error", "hits": 2}], st
+        for u in ("/new", "/a", "/b"):
+            assert raw_get(s.listen_port, "/w" + u, headers=HOST)[0] == 200
+        st = _wait_stats(s, {"responses": 6, "hits": 5}, read=_stats_json)
+        assert (st["responses"], st["hits"]) == (6, 5), st
+        assert st["pattern_hits"] == [
+            {"matched": "new leak phrase", "hits": 1},
+            {"matched": "SQL syntax error", "hits": 3}], st
     finally:
         be.close()
 
