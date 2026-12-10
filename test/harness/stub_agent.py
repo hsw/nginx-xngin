@@ -97,6 +97,8 @@ class Stats:
         self.hellos = 0         # ENGINE_HELLOs: engine conns, not accepts
         self.last_body = None
         self.last_body_wire = None
+        # the last http-request stream's BODY bytes, hex
+        self.last_req_body_wire = None
         self.last_undecodable = None
         self.body_undecodable = 0
         self.body_trunc = 0
@@ -681,6 +683,7 @@ class Conn:
 
         kvs, headers = st["kvs"], st["headers"]
         stats.last_body = b"".join(st["bodies"]).decode(errors="replace")
+        stats.last_req_body_wire = b"".join(st["bodies"]).hex()
         rule = None
         for r in self.rules.get("rules", []):
             if match_rule(r, kvs, headers):

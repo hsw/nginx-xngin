@@ -420,6 +420,40 @@ def test_tap_notify_counts_against_send_queue(stack):
         be.close()
 
 
+def test_tap_near_cap_notify_charged_its_length(stack):
+    """a NOTIFY within the 16 KiB frame cap but past the 16 KiB pkt
+    class (its payload and the pkt headroom) waits in an exact pkt of
+    its length, not in the larger one its bound reserved: half of
+    send_queue 33200 (the group also inspects requests at /) holds it,
+    so the tap is sent.  The request headers it carries fit nginx's
+    default buffers"""
+    be, s = _tap(stack, {"/t/n": {"headers": {"Content-Type": "text/html"},
+                                  "body": b""}},
+                 group_extra="send_queue 33200;")
+    a = s.agents[0]
+
+    def tap(n, b):
+        st, _, _, _ = raw_get(s.listen_port, "/t/n", headers={
+            "X-A": "a" * 8000, "X-B": "b" * b})
+        assert st == 200
+        g = stacklib.poll(lambda: group_stat(s),
+                          lambda g: g["tap_sent"] + g["tap_dropped"] >= n,
+                          2.0)
+        assert g["tap_sent"] == n and g["tap_dropped"] == 0, g
+        # tap_sent counts a queued NOTIFY: wait until the stub has it
+        st = stacklib.poll(a.stats,
+                           lambda st: st.get("res_notifies", 0) >= n, 2.0)
+        assert st["res_notifies"] == n, st
+        return st["last_notify_len"]
+
+    try:
+        want = 16365      # 32 + payload > 16384; header + payload <= it
+        n = tap(1, 200)
+        assert 16384 - 32 < tap(2, 200 + want - n) == want
+    finally:
+        be.close()
+
+
 def test_tap_open_taps_stop_at_half_the_send_queue(stack):
     """taps already open when the agent stalls end LAST|TRUNCATED where
     a frame would take the send queue to half its mark: many concurrent
@@ -1546,6 +1580,30 @@ def test_tap_notify_over_frame_cap(stack):
                     if "/t/hd" in (r.get("uri") or "")]
         g = group_stat(s)
         assert g["tap_sent"] == 1 and g["tap_dropped"] == 1, g
+    finally:
+        be.close()
+
+
+def test_tap_slim_notify_under_reduced_frame_cap(stack):
+    """under an agent's 8 KiB frame cap a NOTIFY with 10 KB of request
+    headers goes slim (no req-headers) and waits in a 4 KiB pkt: not in
+    the 16 KiB one the full NOTIFY was encoded into and gave back, which
+    half of send_queue 16k would not hold.  First NOTIFY on the conn,
+    so no 4 KiB pkt is on its freelist yet"""
+    rules = dict(ALLOW, hello_seq=[{"max_frame": 8192}])
+    ct = {"Content-Type": "text/html", "X-R": "r" * 600}
+    be, s = _tap(stack, {"/t/s": {"headers": ct, "body": HTML}},
+                 agents_rules=[rules], group_extra="send_queue 16k;")
+    try:
+        st, _, body, _ = raw_get(s.listen_port, "/t/s", headers={
+            "X-A": "a" * 5000, "X-B": "b" * 5000})
+        assert st == 200 and body == HTML
+        g = stacklib.poll(lambda: group_stat(s),
+                          lambda g: g["tap_sent"] + g["tap_dropped"], 2.0)
+        assert g["tap_sent"] == 1 and g["tap_dropped"] == 0, g
+        _, (r,) = _one(s, "/t/s")
+        assert r["last"] and r["len"] == len(HTML), r
+        assert "req-headers" not in r["keys"] and "uri" in r["keys"], r
     finally:
         be.close()
 
