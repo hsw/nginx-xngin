@@ -704,7 +704,12 @@ python3 -m pytest test/cases -q
   A request-time `res-body` never reaches the hold (resp_skip). While
   `repl_wait` the stream is re-registered in state SENT, so a second
   VERDICT would be accepted — resp_verdict treats it as a protocol
-  error (503), never as a release of the held original. Engine-side
+  error (503), never as a release of the held original;
+  ngx_http_xngin_verdict does the same on the request stream (fail
+  policy there). The request ctx outlives its stream across a chain:
+  dispatch clears `repl_wait`, else a step after a timed-out
+  replacement (fail open) would take its own verdict for a second
+  one. Engine-side
   drops of a due replacement (that verdict, over-cap or unallocatable
   BODY) go through `ngx_http_xngin_repl_drop`, which ABORTs the stream
   best effort (queued + posted flush: it runs inside the agent conn's
@@ -719,10 +724,12 @@ python3 -m pytest test/cases -q
   `gate=` file the test creates once `worker_rchar` shows the read.
 - Verdict fields must gate on `v.type`: `ngx_xnap_rbuf_val` fills
   `v.s` for STR, BIN, KVL, IPV4 and IPV6, and `v.u` for UINT and for a
-  STRLIST's item count. resp_verdict reads string fields only under
-  `XNAP_VT_STRING`, `status`/`score` under `XNAP_VT_INT` and
-  `body-stream` as TRUE, FALSE or `XNAP_VT_UINT` (a STRLIST
-  `body-stream` once committed a replacement). The gate goes in the
+  STRLIST's item count. resp_verdict and ngx_http_xngin_verdict read
+  string fields only under `XNAP_VT_STRING`, `status`/`score` under
+  `XNAP_VT_INT`, `cache-ttl` under `XNAP_VT_UINT` and `body-stream` as
+  TRUE, FALSE or `XNAP_VT_UINT` (a STRLIST `body-stream` once
+  committed a replacement, a UINT `req-body` emptied the upstream
+  body). The gate goes in the
   `else if` condition, not inside the branch: a wrong-typed entry must
   skip, not clear an earlier one of the same name (duplicates are
   legal; stub `raw_kv_hex` lands after every field, so it builds the

@@ -1148,6 +1148,9 @@ ngx_http_xngin_dispatch(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
 
     ctx->conn = conn;
     ctx->agent_name = conn->agent->url_text;
+    /* a new stream owes no replacement: a failed one's wait (timeout,
+       lost conn) must not make this stream's verdict a second one */
+    ctx->repl_wait = 0;
     ctx->stream_id = conn->next_sid;
     conn->next_sid += 2;
     ctx->frame_id = 0;
@@ -3473,6 +3476,7 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
     uint64_t                   cache_ttl = 0;
     unsigned                   mutable = 0;   /* verdict has side effects */
     unsigned                   bstream = 0;
+    unsigned                   req_body = 0;  /* this verdict's req-body */
     unsigned                   final_step;
     ngx_int_t                  rc;
 
@@ -3516,6 +3520,21 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
         /* stale frame: an earlier step's stream — e.g. an async step's
            late verdict landing after the chain moved to another conn's
            stream (stream ids collide across connections) */
+        return NGX_OK;
+    }
+
+    if (ctx->repl_wait) {
+        /* a second VERDICT while the replacement its body-stream
+           verdict announced is due: a protocol error, as on the
+           response stream.  The agent gets an ABORT and the step's
+           fail policy answers, as for a replacement that fails
+           otherwise (fail open: the original body goes upstream) */
+        ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+                      "xngin: verdict from %V during a streamed "
+                      "replacement, failing the request as a protocol "
+                      "error", &c->agent->url_text);
+        ngx_str_set(&ctx->error, "proto");
+        ngx_http_xngin_repl_drop(c, ctx, "proto");
         return NGX_OK;
     }
 
@@ -3564,19 +3583,33 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
             continue;
         }
 
-        if (name.len == 6 && ngx_memcmp(name.data, "action", 6) == 0) {
+        /* an entry of another type than its field's is skipped, as on
+           the response stream: it neither sets nor clears the field,
+           so an earlier entry of the same name stands.  An IPV4
+           "deny", a KVL's entries as a req-body, a UINT req-body (an
+           empty body upstream) or a STRLIST's item count as a TTL or a
+           body-stream opt-in must not decide the request (wrong-typed
+           action: a missing one, deny 500) */
+        if (name.len == 6 && ngx_memcmp(name.data, "action", 6) == 0
+            && XNAP_VT_STRING(v.type))
+        {
             (void) ngx_http_xngin_pool_copy(r->pool, &action,
                                             v.s.data, v.s.len);
         }
-        else if (name.len == 6 && ngx_memcmp(name.data, "status", 6) == 0) {
+        else if (name.len == 6 && ngx_memcmp(name.data, "status", 6) == 0
+                 && XNAP_VT_INT(v.type))
+        {
             status = (ngx_int_t) v.i;
         }
-        else if (name.len == 4 && ngx_memcmp(name.data, "body", 4) == 0) {
+        else if (name.len == 4 && ngx_memcmp(name.data, "body", 4) == 0
+                 && XNAP_VT_STRING(v.type))
+        {
             (void) ngx_http_xngin_pool_copy(r->pool, &ctx->deny_body,
                                             v.s.data, v.s.len);
         }
         else if (name.len == 12
-                 && ngx_memcmp(name.data, "content-type", 12) == 0)
+                 && ngx_memcmp(name.data, "content-type", 12) == 0
+                 && XNAP_VT_STRING(v.type))
         {
             if (ngx_http_xngin_hdr_sane(NULL, &v.s) == NGX_OK) {
                 (void) ngx_http_xngin_pool_copy(r->pool, &ctx->deny_ctype,
@@ -3584,7 +3617,8 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
             }
         }
         else if (name.len == 8
-                 && ngx_memcmp(name.data, "location", 8) == 0)
+                 && ngx_memcmp(name.data, "location", 8) == 0
+                 && XNAP_VT_STRING(v.type))
         {
             if (ngx_http_xngin_hdr_sane(NULL, &v.s) == NGX_OK
                 && ngx_http_xngin_pool_copy(r->pool, &location,
@@ -3608,12 +3642,14 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
             mutable = 1;
         }
         else if (name.len == 8
-                 && ngx_memcmp(name.data, "req-body", 8) == 0)
+                 && ngx_memcmp(name.data, "req-body", 8) == 0
+                 && XNAP_VT_STRING(v.type))
         {
             if (ngx_http_xngin_pool_copy(r->pool, &ctx->req_body,
                                          v.s.data, v.s.len) == NGX_OK)
             {
                 ctx->req_body_set = 1;
+                req_body = 1;
                 mutable = 1;
             }
         }
@@ -3630,7 +3666,8 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
             ngx_http_xngin_parse_res_hdr_unset(r, ctx, v.sub, v.sub_len, v.u);
         }
         else if (name.len == 8
-                 && ngx_memcmp(name.data, "res-body", 8) == 0)
+                 && ngx_memcmp(name.data, "res-body", 8) == 0
+                 && XNAP_VT_STRING(v.type))
         {
             if (ngx_http_xngin_pool_copy(r->pool, &ctx->res_body,
                                          v.s.data, v.s.len) == NGX_OK)
@@ -3646,16 +3683,20 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
             mutable = 1;   /* vars would be lost on a cache hit */
         }
         else if (name.len == 9
-                 && ngx_memcmp(name.data, "cache-ttl", 9) == 0)
+                 && ngx_memcmp(name.data, "cache-ttl", 9) == 0
+                 && XNAP_VT_UINT(v.type))
         {
-            cache_ttl = v.u;
+            /* past 32 bits: the longest TTL, not a wrapped one */
+            cache_ttl = ngx_min(v.u, NGX_MAX_UINT32_VALUE);
         }
         else if (name.len == 9
                  && ngx_memcmp(name.data, "cache-key", 9) == 0)
         {
             /* accepted for forward-compat; engine key is authoritative */
         }
-        else if (name.len == 6 && ngx_memcmp(name.data, "reason", 6) == 0) {
+        else if (name.len == 6 && ngx_memcmp(name.data, "reason", 6) == 0
+                 && XNAP_VT_STRING(v.type))
+        {
             /* surfaces as $xngin_reason (and is replayed from the
                verdict cache): same CR/LF/NUL check as vars */
             if (ngx_http_xngin_hdr_sane(NULL, &v.s) == NGX_OK) {
@@ -3663,14 +3704,19 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
                                                 v.s.data, v.s.len);
             }
         }
-        else if (name.len == 5 && ngx_memcmp(name.data, "score", 5) == 0) {
+        else if (name.len == 5 && ngx_memcmp(name.data, "score", 5) == 0
+                 && XNAP_VT_INT(v.type))
+        {
             ctx->score = v.i;
         }
         else if (name.len == 11
-                 && ngx_memcmp(name.data, "body-stream", 11) == 0)
+                 && ngx_memcmp(name.data, "body-stream", 11) == 0
+                 && (v.type == XNAP_VT_TRUE || v.type == XNAP_VT_FALSE
+                     || XNAP_VT_UINT(v.type)))
         {
-            /* TRUE or any nonzero uint opts in; FALSE/0 opts out */
-            bstream = (v.type == XNAP_VT_TRUE || v.u != 0);
+            /* TRUE or a nonzero UINT opts in, FALSE or 0 opts out */
+            bstream = (v.type == XNAP_VT_TRUE
+                       || (XNAP_VT_UINT(v.type) && v.u != 0));
         }
     }
 
@@ -3713,6 +3759,13 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
             ctx->conn = c;
             ctx->state = XNAP_ST_SENT;
             ctx->repl_wait = 1;
+            /* the streamed body replaces a req-body of the same
+               verdict: one the replacement fails to come for must not
+               go upstream either (body_post would apply it after a
+               mid-upload verdict) */
+            if (req_body) {
+                ctx->req_body_set = 0;
+            }
             /* each step's replacement stands alone: drop what an
                earlier step streamed (already applied to rb->bufs) */
             ctx->repl = NULL;

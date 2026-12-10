@@ -603,6 +603,11 @@ On `http-response` streams the `res-*` fields, `vars`, `reason`, `score`
 and `action deny`/`redirect` apply; `hdr-*`, `req-body` and `cache-ttl`
 are ignored (the upstream exchange is already done).
 
+An entry of another type than its field's is skipped on either stream,
+as if absent (an earlier entry of the same name stands): the STR fields
+take STR or BIN, `status`/`score` INT32 or INT64, `cache-ttl` UINT32 or
+UINT64, `body-stream` TRUE, FALSE or UINT (SPEC §4.3).
+
 ## CONTROL ops (agent → engine)
 
 When the engine advertises `CAP_PUSH` (it always does), agents may send

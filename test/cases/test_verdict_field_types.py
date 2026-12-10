@@ -430,3 +430,144 @@ def test_malformed_response_verdict_is_protocol_error(stack, fail):
     new = s.error_log()[err0:]
     assert "does not decode" in new, new
     _same_conn(s, conns, "/ok")
+
+
+# ---- request verdicts: fields of the wrong type are skipped too.
+# action, body, content-type, location, req-body, res-body and reason
+# count only as STR or BIN, status and score as INT, cache-ttl as UINT,
+# body-stream as TRUE, FALSE or UINT.  Each wrong-typed entry below
+# comes after a valid one of the same name, or stands alone
+
+REQ_WRONG = {
+    # an IPV4 "deny" after the allow is no deny
+    "/action-ipv4": ({"action": "allow",
+                      "raw_kv": [["action", xnap.VT_IPV4,
+                                  b"deny".hex()]]}, 200),
+    # alone it is no action at all: a missing action is deny 500
+    "/action-only-ipv4": ({"action": None,
+                           "raw_kv": [["action", xnap.VT_IPV4,
+                                       b"deny".hex()]]}, 500),
+    # a req-body of a KVL's bytes, or of nothing (UINT, STRLIST)
+    "/req-body-kvl": ({"action": "allow",
+                       "raw_kv": [["req-body",
+                                   *_as(xnap.VT_KVL,
+                                        xnap.enc_kv("REPLACED", "1"))]]},
+                      200),
+    "/req-body-uint": ({"action": "allow",
+                        "raw_kv": [["req-body", xnap.VT_UINT32,
+                                    xnap.enc_varint(7).hex()]]}, 200),
+    "/res-body-kvl": ({"action": "allow",
+                       "raw_kv": [["res-body",
+                                   *_as(xnap.VT_KVL,
+                                        xnap.enc_kv("REPLACED", "1"))]]},
+                      200),
+    "/res-body-strlist": ({"action": "allow",
+                           "raw_kv": [["res-body", xnap.VT_STRLIST,
+                                       _strlist("REPLACED").hex()]]}, 200),
+    # a redirect left without a location is no redirect: deny 500
+    "/location-ipv4": ({"action": "redirect",
+                        "raw_kv": [["location", xnap.VT_IPV4,
+                                    b"/x/y".hex()]]}, 500),
+    # the deny page and its type: nginx's own 403 page
+    "/body-kvl": ({"action": "deny",
+                   "raw_kv": [["body",
+                               *_as(xnap.VT_KVL,
+                                    xnap.enc_kv("REPLACED", "1"))]]}, 403),
+    "/ctype-ipv4": ({"action": "deny", "body": "DENY-PAGE\n",
+                     "content_type": "text/plain",
+                     "raw_kv": [["content-type", xnap.VT_IPV4,
+                                 b"x/yz".hex()]]}, 403),
+}
+
+
+REQ_V_FORMAT = ("log_format rvlog '$uri $status score=$xngin_score "
+                "reason=$xngin_reason err=$xngin_error';")
+
+
+def _req_wrong_stack(stack, paths, **kw):
+    return stack(agents_rules=[_path_rules(paths)], main_extra=REQ_V_FORMAT,
+                 loc_extra="xngin_body_inspect on; "
+                           "access_log logs/rv.log rvlog;", **kw).start()
+
+
+def _rv_line(s, path):
+    log = s.wait_log(lambda t: stacklib.uri_lines(t, path), name="rv.log")
+    lines = stacklib.uri_lines(log, path)
+    assert lines, f"no rv.log line for {path}"
+    return lines[-1]
+
+
+@pytest.mark.parametrize("path", list(REQ_WRONG))
+def test_wrong_typed_field_ignored_in_request_verdict(stack, path):
+    v, want = REQ_WRONG[path]
+    s = _req_wrong_stack(stack, {path: v})
+    st, hdrs, body = s.request(path, method="POST", data=b"original",
+                               headers={"content-type": "text/plain"})
+    hdrs = {k.lower(): v for k, v in hdrs.items()}
+    assert st == want, (st, hdrs, body[:200])
+    assert "location" not in hdrs, hdrs
+    assert b"REPLACED" not in body, body[:200]
+    if want == 200:
+        echo = json.loads(body)
+        assert echo["body"] == "original", echo
+    if path == "/ctype-ipv4":
+        assert body == b"DENY-PAGE\n", body[:200]
+        assert hdrs.get("content-type") == "text/plain", hdrs
+    if path == "/body-kvl":
+        assert b"403 Forbidden" in body, body[:200]
+    if want == 500:
+        assert "malformed verdict action" in s.error_log()
+
+
+def test_wrong_typed_status_score_reason_skipped_in_request_verdict(stack):
+    """a deny's status, score and reason survive later wrong-typed
+    entries: UINT and STR status and score, an IPV4 reason"""
+    wrong = (bytes.fromhex(WRONG_INT)
+             + xnap.enc_kv("reason", xnap.Raw(xnap.VT_IPV4, b"abcd")))
+    s = _req_wrong_stack(stack, {"/r": {"action": "deny", "status": 451,
+                                        "score": 42, "reason": "ok",
+                                        "raw_kv_hex": wrong.hex()}})
+    st, _, _ = s.request("/r")
+    line = _rv_line(s, "/r")
+    assert st == 451, line
+    assert "score=42" in line and "reason=ok " in line, line
+    assert "err=-" in line, line
+
+
+def test_wrong_typed_cache_ttl_ignored_in_request_verdict(stack):
+    """a STRLIST cache-ttl's item count is no TTL: nothing is cached and
+    the next request goes to the agent"""
+    rules = {"default": {"action": "allow",
+                         "raw_kv": [["cache-ttl", xnap.VT_STRLIST,
+                                     _strlist("a", "b", "c").hex()]]},
+             "rules": []}
+    s = stack(agents_rules=[rules],
+              loc_extra="xngin_cache_key $binary_remote_addr;",
+              main_extra="xngin_cache_zone vcache:1m;").start()
+    for _ in range(2):
+        st, _, _ = s.request("/c")
+        assert st == 200
+    assert s.agents[0].fresh_stats()["notifies"] == 2
+    assert "cache=hit" not in s.access_log()
+
+
+@pytest.mark.parametrize("fail", ["close", "open"])
+def test_strlist_body_stream_ignored_in_request_verdict(stack, fail):
+    """a STRLIST body-stream's item count is no opt-in: the allow goes
+    upstream with the original body at once instead of waiting
+    xngin_timeout for a replacement (then: err=timeout, 503 under fail
+    close)"""
+    rules = {"default": {"action": "allow",
+                         "raw_kv": [["body-stream", xnap.VT_STRLIST,
+                                     _strlist("1").hex()]]},
+             "rules": []}
+    s = stack(agents_rules=[rules], timeout="1s", fail=fail,
+              loc_extra="xngin_body_inspect on; "
+                        "xngin_body_replace on;").start()
+    st, _, body = s.request("/p", method="POST", data=b"original",
+                            headers={"content-type": "text/plain"})
+    assert st == 200, body[:200]
+    assert json.loads(body)["body"] == "original"
+    log = s.wait_log(lambda t: "\n200 " in t)
+    lines = [ln for ln in log.splitlines() if ln.startswith("200 ")]
+    assert len(lines) == 1 and "err=-" in lines[0], log

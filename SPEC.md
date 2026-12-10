@@ -282,15 +282,22 @@ A request VERDICT with no `action`, or one other than `allow`, `deny` or
 mode (fail-closed semantics inside the agent decision itself), whatever
 `xngin_fail` says. A held response's VERDICT without a valid `action` is
 rejected instead and gets the step's `xngin_fail` policy (§4.5).
-A KVL or STRLIST field of another type is ignored, as if absent (a STR
-`hdr-set` carrying the bytes of a KVL applies nothing). A response VERDICT
-(§4.5) ignores a wrong-typed `action`, `body`, `content-type`, `location`,
-`res-body`, `reason` (each STR or BIN), `status`, `score` (each INT32 or
-INT64) and `body-stream` (TRUE, FALSE or UINT) the same way: a STRLIST
-`body-stream`'s item count is no opt-in, an IPV4 `action` no `deny`. A
-skipped entry neither sets nor clears its field: an earlier entry of the
-same name stands. A response `location` with CR, LF or NUL is skipped
-too.
+A field of another type than its own is ignored, as if absent, in a
+request and a response VERDICT alike: `action`, `body`, `content-type`,
+`location`, `req-body`, `res-body` and `reason` count only as STR or BIN,
+`status` and `score` as INT32 or INT64, `cache-ttl` as UINT32 or UINT64,
+`body-stream` as TRUE, FALSE or UINT, `hdr-set`, `res-hdr-set` and `vars`
+as KVL, `hdr-unset` and `res-hdr-unset` as STRLIST. So a STR `hdr-set`
+carrying the bytes of a KVL applies nothing, a STRLIST `body-stream`'s or
+`cache-ttl`'s item count is no opt-in or TTL, an IPV4 `action` no `deny`
+and a UINT `req-body` no empty body. A skipped entry neither sets nor
+clears its field: an earlier entry of the same name stands. A skipped
+`action` counts as a missing one, and a `redirect` left without a
+`location` as an unknown action: `deny 500` on the request stream,
+rejected on a held response (§4.5). A `location` or `reason` with CR, LF
+or NUL is skipped too, and so is a request VERDICT's `content-type` (a
+response VERDICT's sets no header). An async step's verdict, which is only
+logged, takes `action` and `reason` as STR only.
 A VERDICT with an entry that does not decode is a protocol error of another
 kind: the engine applies none of it. A blocking inspection, of the request or
 of a held response, then gets the step's `xngin_fail` policy; for an async
@@ -722,13 +729,21 @@ engine connect → ENGINE_HELLO → AGENT_HELLO → READY
   `LAST` while the held body is still at or below
   `xngin_res_body_max` (over it the hold has stopped collecting, and
   the replacement or its failure answers), and for a second VERDICT on the stream before
-  `LAST` (a protocol error, `$xngin_error` `proto`). When the engine
-  drops a stream whose replacement is due (a replacement over its cap,
-  `xngin_body_max` on the request stream or `xngin_res_body_max` on
-  the response, or a second response VERDICT) it sends `ABORT` for it,
-  so the agent stops streaming. That `ABORT` is best effort: when it
-  cannot be queued none is sent, and the agent's side of the stream
-  stays open until the conn ends. After a `deny`,
+  `LAST` (a protocol error, `$xngin_error` `proto`). On the request
+  stream a replacement that does not complete gets the step's
+  `xngin_fail` policy, a second VERDICT before `LAST` included (a
+  protocol error, `$xngin_error` `proto`, never applied as a verdict):
+  `close` answers `503`, `open` sends the request upstream with its
+  original body and with the headers and vars the `body-stream`
+  verdict set (a `req-body` it carried is dropped: the streamed body
+  replaces it), or moves a chain on to its next step. When the
+  engine drops a stream whose replacement is due (a replacement over
+  its cap, `xngin_body_max` on the request stream or
+  `xngin_res_body_max` on the response, or a second VERDICT on either
+  stream) it sends `ABORT` for it, so the agent stops streaming. That
+  `ABORT` is best effort: when it cannot be queued none is sent, and
+  the agent's side of the stream stays open until the conn ends. After
+  a `deny`,
   `redirect` or `res-body` verdict the answer goes out at once; only
   an internal allocation failure while applying it can still fail, and
   that gets the `503` too.

@@ -1,6 +1,7 @@
 """Request-body paths outside the plain single-request upload: a
 subrequest that inherits the parent's body headers, a sequential chain
-where every step streams a body replacement, an error_page hop after
+where every step streams a body replacement, a second VERDICT while a
+streamed replacement is due, an error_page hop after
 nginx failed the body read part-way, a chunked body over the cap in a
 chain, an agent that dies while the body streams to it, and a chain
 step that fails before it sends anything.
@@ -176,6 +177,114 @@ def test_chained_streamed_replacements_cap_counts_each_step(stack):
                             headers={"content-type": "text/plain"})
     assert st == 200
     assert json.loads(body)["body"] == "B" * 12
+
+
+# ---- a second VERDICT while a streamed replacement is due ----
+
+@pytest.mark.parametrize("fail", ["close", "open"])
+def test_second_verdict_during_req_replacement(stack, fail):
+    """a body-stream verdict, then a second VERDICT (an allow with a
+    hdr-set) on the same stream before the replacement's LAST: a
+    protocol error (err=proto), not a verdict.  The agent gets an ABORT
+    for the stream, the fail policy answers (close: 503; open: the
+    request goes upstream with its original body) and the second
+    verdict's hdr-set is not applied.  The next request is served on
+    the same agent conn"""
+    rules = {"default": {"action": "allow"}, "rules": [
+        {"match": {"uri_contains": "/p"},
+         "verdict": {"action": "allow", "body_stream": True},
+         "behavior": {"verdict2": {"action": "allow",
+                                   "hdr_set": {"x-second": "1"}},
+                      "stream_body": "REPLACED-REQ-BODY"}}]}
+    s = stack(agents_rules=[rules], fail=fail,
+              loc_extra="xngin_body_inspect on; "
+                        "xngin_body_replace on;").start()
+    conns = s.agents[0].fresh_stats()["conns"]
+    st, _, body = s.request("/p", method="POST", data=b"original",
+                            headers={"content-type": "text/plain"})
+    assert b"REPLACED-REQ-BODY" not in body, body[:200]
+    if fail == "close":
+        assert st == 503, body[:200]
+    else:
+        assert st == 200, body[:200]
+        echo = json.loads(body)
+        assert echo["body"] == "original", echo
+        assert "x-second" not in {k.lower() for k in echo["headers"]}, echo
+    want = f"{st} act="
+
+    def logged(log):
+        return any(ln.startswith(want) and "err=proto" in ln
+                   for ln in log.splitlines())
+    log = s.wait_log(logged)
+    assert logged(log), log
+    assert "during a streamed replacement" in s.error_log()
+    st_ = wait_stats(s.agents[0], lambda d: d["aborts"] >= 1)
+    assert st_.get("aborts", 0) == 1, st_
+    st, _, body = s.request("/ok", method="POST", data=b"next",
+                            headers={"content-type": "text/plain"})
+    assert st == 200 and json.loads(body)["body"] == "next"
+    assert s.agents[0].fresh_stats()["conns"] == conns, "agent reconnected"
+
+
+def test_second_verdict_mid_upload_drops_req_body(stack):
+    """the body-stream verdict lands while the upload is in flight and
+    also carries a req-body; a second VERDICT then fails the step (fail
+    open).  The streamed body was to replace that req-body, so neither
+    goes upstream once the read ends: the original body does"""
+    rules = {"default": {"action": "allow"}, "rules": [
+        {"match": {"uri_contains": "/p"},
+         "verdict": {"action": "allow", "body_stream": True,
+                     "req_body": "VERDICT-BODY"},
+         "behavior": {"early": True, "verdict2": {"action": "allow"}}}]}
+    s = stack(agents_rules=[rules], fail="open",
+              loc_extra="xngin_body_inspect on; "
+                        "xngin_body_replace on;").start()
+    sock = socket.create_connection(("127.0.0.1", s.listen_port), 5)
+    sock.settimeout(5)
+    sock.sendall(b"POST /p HTTP/1.1\r\nHost: x\r\nConnection: close\r\n"
+                 b"Content-Type: text/plain\r\nContent-Length: 8\r\n\r\n"
+                 b"orig")
+    # both verdicts land while the rest of the body is held back
+    st = wait_stats(s.agents[0], lambda d: d["aborts"] >= 1)
+    assert st.get("aborts", 0) == 1, st
+    sock.sendall(b"inal")
+    buf = b""
+    while True:
+        data = sock.recv(65536)
+        if not data:
+            break
+        buf += data
+    sock.close()
+    resps, _ = split_responses(buf)
+    assert [r[0] for r in resps] == [200], buf[:300]
+    echo = json.loads(resps[0][2])
+    assert echo["body"] == "original", echo
+    assert "during a streamed replacement" in s.error_log()
+    log = s.wait_log("err=proto")
+    assert "err=proto" in log, log
+
+
+def test_chain_step_after_failed_req_replacement_applies(stack):
+    """step 1 answers body-stream and never streams the replacement:
+    xngin_timeout fails the step, fail open moves the chain on.  Step
+    2's verdict is a verdict of its own stream, not a second VERDICT
+    during step 1's replacement: its hdr-set applies"""
+    step1 = {"default": {"action": "allow", "body_stream": True},
+             "rules": []}
+    step2 = {"default": {"action": "allow", "hdr_set": {"x-step2": "1"}},
+             "rules": []}
+    s = stack(agents_rules=[step1, step2], fail="open", timeout="500ms",
+              extra_groups={"s1": [0], "s2": [1]},
+              loc_group="xngin_group s1;\n            xngin_group s2;",
+              loc_extra="xngin_body_inspect on; "
+                        "xngin_body_replace on;").start()
+    st, _, body = s.request("/p", method="POST", data=b"original",
+                            headers={"content-type": "text/plain"})
+    assert st == 200, body[:200]
+    echo = json.loads(body)
+    assert echo["body"] == "original", echo
+    assert "x-step2" in {k.lower() for k in echo["headers"]}, echo
+    assert "during a streamed replacement" not in s.error_log()
 
 
 # ---- error_page hop after a failed body read ----
