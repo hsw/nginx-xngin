@@ -361,7 +361,7 @@ reports the tap), and no client byte waits for the agent.
   (ended `LAST|TRUNCATED`, split by reason into `tap_trunc_cap`,
   `tap_trunc_file`, `tap_trunc_queue`, `tap_trunc_timeout`),
   `tap_dropped` (skipped); per request: `$xngin_tap`. See
-  [metrics.md](metrics.md#metrics).
+  [metrics.md](metrics.md#group-counters).
 
 **Which response bodies the async tap sees.** The module never reads a
 file for the tap; it copies bytes nginx holds in memory, from one of

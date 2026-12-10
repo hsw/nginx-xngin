@@ -434,8 +434,7 @@ typedef enum {
    ngx_http_xngin_prom_groups[] (Prometheus families),
    ngx_http_xngin_api_group[], _api_taps[] or _api_taps_truncated[]
    (Angie API tree), module/prometheus_xngin.conf (its family for
-   Angie), the metrics tables and the Angie API tree in
-   docs/metrics.md and the key lists in
+   Angie), the metrics tables in docs/metrics.md and the key lists in
    test/cases/test_status_metrics.py, test_angie_api.py and
    test/harness/resp_tap_util.py */
 typedef struct {

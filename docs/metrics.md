@@ -1,37 +1,34 @@
 # xngin metrics
 
 xngin counts per agent group, keeps gauges per agent and reports the
-verdict-cache counters; the [Metrics](#metrics) tables list them all.
-Two endpoints serve them: [`xngin_status`](#xngin_status) (JSON or the
-Prometheus text format) and, on Angie, the API tree and
-[`prometheus xngin;`](#angie-api-and-prometheus-xngin). The
-`xngin_status` directive row is in the
-[config reference](config-reference.md#location--server-context).
+verdict-cache values; the [Metrics](#metrics) tables list them all.
+[`xngin_status`](#xngin_status) serves them as JSON or in the Prometheus
+text format. The endpoint works the same on Angie, which can also serve
+these numbers itself, in its [API tree](#angie-api-and-prometheus-xngin)
+and through [`prometheus xngin;`](#prometheus-xngin). nginx and
+freenginx have no API tree; there `xngin_status` is the endpoint.
 
 ## Counters: scope and lifetime
 
 ### Instance-wide
 
-The group counters and agent gauges live in a shared
-memory zone the module adds when at least one `xngin_agent_group` is
-configured. Every worker counts into it, so whichever worker answers
-reports the whole nginx instance: one scrape target per instance is
-enough. A counted event costs one atomic increment; a gauge is a plain
-store into the worker's own slot. The zone is named `xngin_stats`: with
-an agent group configured, any other zone of that name
-(`xngin_cache_zone` and `xngin_ban_zone` included) fails the
-configuration ("already declared for a different use"). Without an
-agent group there
-is no zone: JSON lists no groups, and the Prometheus output has only the
-verdict-cache families (an empty body without `xngin_cache_zone`). The
-verdict-cache counters live in the cache zone and were instance-wide
-already.
+The group counters and agent gauges live in a shared memory zone the
+module adds when at least one `xngin_agent_group` is configured. Every
+worker counts into it, so whichever worker answers reports the whole
+nginx instance: one scrape target per instance is enough. A counted
+event costs one atomic increment; a gauge is a plain store into the
+worker's own slot. The zone is named `xngin_stats`: with an agent group
+configured, any other zone of that name (`xngin_cache_zone` and
+`xngin_ban_zone` included) fails the configuration ("already declared
+for a different use"). Without an agent group there is no zone: JSON
+lists no groups, and the Prometheus output has only the verdict-cache
+families (an empty body without `xngin_cache_zone`). The verdict-cache
+values live in the cache zone and are instance-wide too.
 
 ### Restart and reload
 
-A restart (stop and start, or a binary upgrade)
-starts every counter from zero. A reload keeps each group's counters
-under its name:
+A restart (stop and start, or a binary upgrade) starts every counter
+from zero. A reload keeps each group's counters under its name:
 
 - when the zone size stays the same nginx keeps the zone, and old
   workers still draining count into the same counters as the new ones.
@@ -55,14 +52,14 @@ reset.
 
 Agent gauges are kept per agent: group name, place in the group and
 address. While old workers drain after a reload that keeps the zone and
-the agent, their conns count too, so `conns_ready` can exceed the steady
-value until they exit. After a rename, a reorder, an address change or a
-new zone size, old workers' conns are left out of the new view. A worker
-that dies without exiting (killed, crashed) cannot release its slot: the
-next status read skips and frees it, so its conns drop out. A slot is
-known by its pid only: while another process runs under the dead
-worker's pid, its last values still count (a new worker with that pid
-takes the slot over and starts it from zero).
+the agent, their conns count too, so [`conns_ready`](#agent-gauges) can
+exceed the steady value until they exit. After a rename, a reorder, an
+address change or a new zone size, old workers' conns are left out of
+the new view. A worker that dies without exiting (killed, crashed)
+cannot release its slot: the next status read skips and frees it, so its
+conns drop out. A slot is known by its pid only: while another process
+runs under the dead worker's pid, its last values still count (a new
+worker with that pid takes the slot over and starts it from zero).
 
 Counts can go astray, but never the zone's memory, in two rare cases:
 several reloads in quick succession, before a generation's workers have
@@ -71,37 +68,37 @@ entry until it exits; and a status read that frees a dead worker's slot
 just as a new worker reuses that pid can leave two workers on one slot.
 
 Each agent has `NGX_MAX_PROCESSES` (1024) slots, shared by the workers
-of every generation still running. A worker that finds none free logs
-a `warn` and its conns are left out of the gauges; its own status
-shows that agent as `"stats":false` (no Prometheus series). One that
-gets no slot for any agent of a group also leaves its counts for that
-group out, and its own status shows the group so too.
+of every generation still running. A worker that finds none free logs a
+`warn` and its conns are left out of the gauges; its own status shows
+that agent as [`"stats":false`](#no-room) (no Prometheus series). One
+that gets no slot for any agent of a group also leaves its counts for
+that group out, and its own status shows the group so too.
 
 ### No room
 
-The zone keeps room for the counters of names old workers
-may still use. A reload that needs more (many renames or reorders while
-old workers drain long requests) still takes: what does not fit is
-logged at `warn` and left out. Such a group or agent shows
-`"stats":false` in JSON, without its counter or gauge keys, and has no
-Prometheus series; requests through it are served as usual. A later
-reload with room brings them back; what such a group counted meanwhile
-is not reported.
+The zone keeps room for the counters of names old workers may still use.
+A reload that needs more (many renames or reorders while old workers
+drain long requests) still takes: what does not fit is logged at `warn`
+and left out. Such a group or agent shows `"stats":false` in JSON,
+without its counter or gauge keys, and has no Prometheus series;
+requests through it are served as usual. A later reload with room brings
+them back; what such a group counted meanwhile is not reported.
 
 ### `master_process off`
 
-A reload in single-process mode leaves the
-running configuration in charge: nginx keeps its agent and client
-connections and starts none for the new one, yet unmaps the old zone
-when the new configuration resizes or drops it. So from the first
-reload on, the running configuration counts into nothing: its groups
-and agents show `"stats":false` and have no Prometheus series until
-nginx is restarted. Angie's API tree and `prometheus xngin;` show the
-new configuration instead, which serves no requests: its groups with
-the counts frozen at the reload, its agents at zero. Do not drop `load_module` of xngin in such
-a reload: no xngin code runs then to take the running configuration off
-the zone, and nginx crashes at its next agent connect, ping or
-counted request. With a master process reloads behave as above.
+A reload in single-process mode leaves the running configuration in
+charge: nginx keeps its agent and client connections and starts none for
+the new one, yet unmaps the old zone when the new configuration resizes
+or drops it. So from the first reload on, the running configuration
+counts into nothing: its groups and agents show `"stats":false` and have
+no Prometheus series until nginx is restarted. Angie's API tree and
+`prometheus xngin;` show the new configuration instead, which serves no
+requests: its groups with the counts frozen at the reload, its agents at
+zero. Do not drop `load_module` of xngin in such a reload: no xngin code
+runs then to take the running configuration off the zone, and nginx
+crashes at its next agent connect, ping or counted request. With a
+master process reloads behave as described in
+[Restart and reload](#restart-and-reload) and [No room](#no-room).
 
 ## Metrics
 
@@ -113,13 +110,13 @@ to `/status/http/xngin/`.
 
 Prometheus labels: `group`, plus the one shown.
 
-| JSON key | Prometheus | Angie API | counts |
+| JSON key | Prometheus | Angie API | value |
 |---|---|---|---|
 | `shed` | `xngin_shed_total` | `groups/<group>/shed` | async request inspections not sent: no conn of the group was ready with a free stream and send-queue room (all down or connecting, stream tables full, or send queues at their mark), or the NOTIFY could not be built or queued (over the agent's max frame size, no memory) |
 | `held` | `xngin_held_total` | `groups/<group>/held` | requests held while no conn of the group was ready yet |
 | `held_timeout` | `xngin_held_timeout_total` | `groups/<group>/held_timeout` | held requests whose `xngin_timeout` ran out while held |
 | `tap_sent` | `xngin_tap_total{result="sent"}` | `groups/<group>/taps/sent` | async response taps opened (NOTIFY queued); every truncated tap is one of them |
-| `tap_dropped` | `xngin_tap_total{result="dropped"}` | `groups/<group>/taps/dropped` | taps skipped, never opened (see [config reference](config-reference.md), *Async response tap*) |
+| `tap_dropped` | `xngin_tap_total{result="dropped"}` | `groups/<group>/taps/dropped` | taps skipped, never opened (see [config-reference.md](config-reference.md), *Async response tap*) |
 | `tap_trunc_cap` | `xngin_tap_truncated_total{reason="cap"}` | `groups/<group>/taps_truncated/cap` | taps ended `LAST\|TRUNCATED` at `xngin_res_body_max`: expected |
 | `tap_trunc_file` | `xngin_tap_truncated_total{reason="file"}` | `groups/<group>/taps_truncated/file` | ... at file-backed bytes (`sendfile`): a config matter; also a copy at the upstream input that ended with fewer bytes than the upstream declared, or a `FULL_BODY` tap whose upstream input could not be hooked (no memory, or nginx ended the upstream before its input filter init) |
 | `tap_trunc_queue` | `xngin_tap_truncated_total{reason="queue"}` | `groups/<group>/taps_truncated/queue` | ... where the next frame would pass the tap share of the send queue: the agent reads too slowly, body bytes it should have had are lost |
@@ -146,7 +143,7 @@ summed over every worker.
 | `conns_ready` | `xngin_agent_conns{state="ready"}` | `groups/<group>/agents/<address>/conns/ready` | conns past AGENT_HELLO |
 | `conns_down` | `xngin_agent_conns{state="down"}` | `groups/<group>/agents/<address>/conns/down` | conns waiting to reconnect. A conn that is connecting or in its handshake is neither ready nor down, so ready + down can be less than the configured conns |
 | `streams` | `xngin_agent_streams` | `groups/<group>/agents/<address>/streams` | open streams |
-| `queued_bytes` | `xngin_agent_queued_bytes` | `groups/<group>/agents/<address>/queued_bytes` | frame bytes queued to the agent and not yet written to the socket (the `conns` `out_bytes`, summed) |
+| `queued_bytes` | `xngin_agent_queued_bytes` | `groups/<group>/agents/<address>/queued_bytes` | frame bytes queued to the agent and not yet written to the socket (the [`conns`](#json) `out_bytes`, summed) |
 
 ### Verdict cache
 
@@ -156,27 +153,33 @@ other two are counters.
 
 | JSON key (under `cache`) | Prometheus | Angie API | value |
 |---|---|---|---|
+| `enabled` | — | — | `true` with `xngin_cache_zone`; without it `false`, and the other three are 0 |
 | `hits` | `xngin_cache_hits_total` | `cache/hits` | verdict cache hits |
 | `misses` | `xngin_cache_misses_total` | `cache/misses` | verdict cache misses |
 | `entries` | `xngin_cache_entries` | `cache/entries` | verdicts in the cache |
 
 ## `xngin_status`
 
-`xngin_status` installs a content handler on its location: JSON with no
-argument or `json`, the Prometheus text format 0.0.4 with `prometheus`
-(`Content-Type: text/plain; version=0.0.4; charset=utf-8`); any other
-argument fails the configuration. It answers GET and HEAD; other methods
-get 405, and a request body is read and discarded. Restrict access as
-for `stub_status`:
+`xngin_status` (server, location) installs a content handler on its
+location: JSON with no argument or `json`, the Prometheus text format
+0.0.4 with `prometheus` (`Content-Type: text/plain; version=0.0.4;
+charset=utf-8`); any other argument fails the configuration. It answers
+GET and HEAD; other methods get 405, and a request body is read and
+discarded. Restrict access as for `stub_status`:
 
 ```nginx
 location = /xngin-status  { xngin_status;            allow 127.0.0.1; deny all; }
 location = /xngin-metrics { xngin_status prometheus; allow 127.0.0.1; deny all; }
 ```
 
+The directive is listed with the others in the
+[config-reference.md](config-reference.md#location--server-context).
+
 ### JSON
 
-`xngin_status;`:
+`xngin_status;` (or `xngin_status json;`) returns the values of
+[Metrics](#metrics), the group counters and agent gauges
+instance-wide, plus this worker's own conns:
 
 ```json
 {"worker":4242,
@@ -196,8 +199,6 @@ location = /xngin-metrics { xngin_status prometheus; allow 127.0.0.1; deny all; 
 ```
 
 - `worker`: pid of the worker that answered.
-- Group counters and agent gauges: instance-wide, see
-  [Metrics](#metrics).
 - `conns`: this worker's own conns to the agent, one entry each (every
   worker has its own); another worker answers with its own list. The
   agent gauges are the sum over every worker's list. `draining`: the
@@ -211,13 +212,12 @@ location = /xngin-metrics { xngin_status prometheus; allow 127.0.0.1; deny all; 
 ### Prometheus
 
 `xngin_status prometheus;` returns the group-counter and agent-gauge
-families of [Metrics](#metrics), then,
-with `xngin_cache_zone`, `xngin_cache_hits_total`,
-`xngin_cache_misses_total` and the gauge `xngin_cache_entries` (no
-labels). Every family has `# HELP` and `# TYPE`; counters end in
-`_total`. Label values escape `\`, `"` and newline. A group that lists
-the same address twice gets one series for it, the sum of both (JSON
-lists each). The per-worker `conns` list and `worker` are JSON only.
+families of [Metrics](#metrics), then the verdict-cache ones (only
+with `xngin_cache_zone`). Every family has `# HELP` and `# TYPE`;
+counters end in `_total`. Label values escape `\`, `"` and newline. A
+group that lists the same address twice gets one series for it, the
+sum of both (JSON lists each). The per-worker `conns` list and
+`worker` are JSON only.
 
 ```text
 # HELP xngin_tap_truncated_total Response taps that ended truncated, by reason: cap (xngin_res_body_max), file (a file-backed buffer, or no upstream bytes for the tap), queue (no room in the send queue), timeout (xngin_tap_timeout).
@@ -232,40 +232,23 @@ xngin_agent_conns{group="waf",agent="unix:/run/xngin/waf.sock",state="ready"} 8
 xngin_agent_conns{group="waf",agent="unix:/run/xngin/waf.sock",state="down"} 0
 ```
 
-The endpoint works the same on Angie, which can also serve these
-numbers itself ([Angie API and `prometheus xngin`](#angie-api-and-prometheus-xngin)).
 A scrape config and alert examples:
 [examples.md §12](examples.md#12-monitoring-xngin_status-prometheus).
 
 ## Angie API and `prometheus xngin`
 
-On Angie with its API tree (built by
-default; its `api` or `metric` module enables it) the module also adds
-the instance-wide part of `xngin_status` to the tree, under
-`/status/http/xngin/`:
-
-```text
-/status/http/xngin/
-  groups/<group>/
-    shed, held, held_timeout, control_dropped
-    taps/              sent, dropped
-    taps_truncated/    cap, file, queue, timeout
-    agents/<address>/
-      conns/           ready, down
-      streams, queued_bytes
-  cache/               hits, misses, entries   (with xngin_cache_zone)
-```
-
-The path of each value is in the Angie API column of the
-[Metrics](#metrics) tables. Values are keyed by group
-name and `server` address as written. A group shown as
+On Angie with its API tree (built by default; its `api` or `metric`
+module enables it) the module also adds the instance-wide part of
+`xngin_status` to the tree; the Angie API column of the
+[Metrics](#metrics) tables gives the path of each value. Values are
+keyed by group name and `server` address as written. A group shown as
 `"stats":false` keeps only its `agents`, an agent shown so has no key,
 and an address listed twice is one key with the sum. `conns` here is
 the summed gauges; the per-worker list is in `xngin_status` JSON.
 Reloads act as on `xngin_status` (but see
 [`master_process off`](#master_process-off)).
 
-### `prometheus xngin;`
+### `prometheus xngin`
 
 `module/prometheus_xngin.conf` holds `prometheus_template xngin`, one
 entry per `xngin_status prometheus` family (same names, labels, types
@@ -293,7 +276,7 @@ From how Angie builds paths and series:
 
 - `"`, `\` or a newline in a group name or address: no series in
   `prometheus xngin;` (Angie copies label values unescaped, and one bad
-  line fails the scrape). The API JSON and `xngin_status` show it.
+  line fails the scrape). The API tree and `xngin_status` show it.
 - `/` in a group name: the group is left out of the API tree, since
   Angie joins keys with `/` (`x/agents/unix:/d` would read as an agent
   of group `x`). Read it through `xngin_status`.
@@ -306,6 +289,3 @@ From how Angie builds paths and series:
 - A series whose template path
   (`/http/xngin/groups/<group>/agents/<address>/conns/ready`) is over
   2048 bytes is not rendered.
-
-nginx and freenginx have no API tree; there `xngin_status` is the
-endpoint.

@@ -1,3 +1,2 @@
-- The status endpoint, its counters and Angie's API tree are
-  documented in `docs/metrics.md`, moved out of
-  `docs/config-reference.md`
+- `docs/metrics.md`: the status endpoint, its metrics and Angie's API
+  tree, moved out of `docs/config-reference.md`
