@@ -34,15 +34,16 @@ from zero. A reload keeps each group's counters under its name:
   workers still draining count into the same counters as the new ones.
   The size is three times the memory pages of each group's and each
   agent's entry; an entry holds the group name (and the agent's
-  address), so the size follows the number of groups and agents, and a
-  name or address long enough to need one more page (with 4 KiB pages:
-  a group name past about 2800 bytes, a group name and address past
-  about 4000 together) changes it too. A rename or a reorder within
-  those lengths keeps it;
-- with a group or agent added or removed, or a name crossing such a
-  length, the zone is made anew at its new size: the counters are
-  copied over by group name at the reload, and what old workers count
-  after that is lost;
+  address), so the size follows the number of groups and agents. A
+  group name (at most 256 bytes) always fits its entry's page; only an
+  address long enough to need one more page changes the size too (with
+  4 KiB pages: a group name and address past about 4000 bytes
+  together). A rename, a reorder or a new address within that length
+  keeps it;
+- when the size changes (more or fewer groups or agents, or an address
+  crossing that length), the zone is made anew at its new size: the
+  counters are copied over by group name at the reload, and what old
+  workers count after that is lost;
 - a renamed group starts from zero, the others keep their counts. A
   name that returns after an earlier rename may resume its old counts,
   while the zone still holds them.
@@ -79,10 +80,12 @@ that group out, and its own status shows the group so too.
 The zone keeps room for the counters of names old workers may still use.
 A reload that needs more (many renames or reorders while old workers
 drain long requests) still takes: what does not fit is logged at `warn`
-and left out. Such a group or agent shows `"stats":false` in JSON,
-without its counter or gauge keys, and has no Prometheus series;
-requests through it are served as usual. A later reload with room brings
-them back; what such a group counted meanwhile is not reported.
+and left out. Such a group shows `"stats":false` in JSON without its
+counter keys and has no counter series, while its agents that found
+room keep their gauges; such an agent shows it without its gauge keys
+and has no series. Requests through either are served as usual. A later
+reload with room brings them back; what such a group counted meanwhile
+is not reported.
 
 ### `master_process off`
 
@@ -96,7 +99,11 @@ no Prometheus series until nginx is restarted. Angie's API tree and
 requests: its groups with the counts frozen at the reload, its agents at
 zero. Do not drop `load_module` of xngin in such a reload: no xngin code
 runs then to take the running configuration off the zone, and nginx
-crashes at its next agent connect, ping or counted request. With a
+crashes at its next agent connect, ping or counted request. Do not
+resize, rename or drop `xngin_cache_zone` in such a reload either:
+nginx unmaps the old zone, which the running configuration still uses,
+and crashes at its next use of that zone: an `xngin_status` request,
+or a verdict-cache lookup or store on a request; restart instead. With a
 master process reloads behave as described in
 [Restart and reload](#restart-and-reload) and [No room](#no-room).
 
@@ -112,14 +119,14 @@ Prometheus labels: `group`, plus the one shown.
 
 | JSON key | Prometheus | Angie API | value |
 |---|---|---|---|
-| `shed` | `xngin_shed_total` | `groups/<group>/shed` | async request inspections not sent: no conn of the group was ready with a free stream and send-queue room (all down or connecting, stream tables full, or send queues at their mark), or the NOTIFY could not be built or queued (over the agent's max frame size, no memory) |
-| `held` | `xngin_held_total` | `groups/<group>/held` | requests held while no conn of the group was ready yet |
-| `held_timeout` | `xngin_held_timeout_total` | `groups/<group>/held_timeout` | held requests whose `xngin_timeout` ran out while held |
+| `shed` | `xngin_shed_total` | `groups/<group>/shed` | async request inspections not sent: no conn of the group was ready, not draining, with a free stream and send-queue room (all down, connecting or draining, stream tables full, or send queues at their mark), or the NOTIFY could not be built or queued (over the agent's max frame size, no memory); also those whose buffered request body could not be read or queued after the NOTIFY (no memory, a temp-file read error): the agent may still get the NOTIFY, without the body's `LAST` |
+| `held` | `xngin_held_total` | `groups/<group>/held` | requests held for a connecting conn while no conn of the group was ready (draining ones do not count) |
+| `held_timeout` | `xngin_held_timeout_total` | `groups/<group>/held_timeout` | held requests whose step timeout (`xngin_timeout`, or the step's `timeout=`) ran out while held |
 | `tap_sent` | `xngin_tap_total{result="sent"}` | `groups/<group>/taps/sent` | async response taps opened (NOTIFY queued); every truncated tap is one of them |
 | `tap_dropped` | `xngin_tap_total{result="dropped"}` | `groups/<group>/taps/dropped` | taps skipped, never opened (see [config-reference.md](config-reference.md), *Async response tap*) |
 | `tap_trunc_cap` | `xngin_tap_truncated_total{reason="cap"}` | `groups/<group>/taps_truncated/cap` | taps ended `LAST\|TRUNCATED` at `xngin_res_body_max`: expected |
-| `tap_trunc_file` | `xngin_tap_truncated_total{reason="file"}` | `groups/<group>/taps_truncated/file` | ... at file-backed bytes (`sendfile`): a config matter; also a copy at the upstream input that ended with fewer bytes than the upstream declared, or a `FULL_BODY` tap whose upstream input could not be hooked (no memory, or nginx ended the upstream before its input filter init) |
-| `tap_trunc_queue` | `xngin_tap_truncated_total{reason="queue"}` | `groups/<group>/taps_truncated/queue` | ... where the next frame would pass the tap share of the send queue: the agent reads too slowly, body bytes it should have had are lost |
+| `tap_trunc_file` | `xngin_tap_truncated_total{reason="file"}` | `groups/<group>/taps_truncated/file` | ... at file-backed bytes (`sendfile`): a config matter; also a copy at the upstream input that ended with fewer bytes than the upstream declared while nginx saw no upstream error, or a `FULL_BODY` tap whose upstream input could not be hooked (no memory, or nginx ended the upstream before its input filter init) |
+| `tap_trunc_queue` | `xngin_tap_truncated_total{reason="queue"}` | `groups/<group>/taps_truncated/queue` | ... where the next frame would pass the tap share of the send queue: body bytes the agent should have had are lost; the agent reads too slowly for the traffic on its conn, or `send_queue` is too small for the window (a large `xngin_res_body_max`, an agent announcing few streams) |
 | `tap_trunc_timeout` | `xngin_tap_truncated_total{reason="timeout"}` | `groups/<group>/taps_truncated/timeout` | ... still open at `xngin_tap_timeout` |
 | `tap_trunc` | — | — | the sum of the four |
 | `control_dropped` | `xngin_control_dropped_total` | `groups/<group>/control_dropped` | agent CONTROL ops dropped: over `control_rate`, a frame with an entry that does not decode, a ban the ban store had no room for, or a ban whose `ip`/`ja4` is over 256 bytes |
@@ -131,7 +138,10 @@ could not be queued ends with `ABORT` and counts no reason. A tap that
 ends without `LAST` (the request ended first, the agent sent ABORT or a
 verdict, or its conn was lost) stays in `tap_sent` and has no counter
 of its own; `$xngin_tap` shows it per request, as `aborted`, or as
-`done` when a verdict ended it.
+`done` when a verdict ended it. A tap of a response whose length is
+known to be zero is complete with its NOTIFY alone: no BODY frame, only
+`tap_sent` counts it, and `$xngin_tap` shows `done`. An empty body of
+unknown length (chunked) still ends with an empty `LAST`.
 
 ### Agent gauges
 
@@ -216,8 +226,9 @@ families of [Metrics](#metrics), then the verdict-cache ones (only
 with `xngin_cache_zone`). Every family has `# HELP` and `# TYPE`;
 counters end in `_total`. Label values escape `\`, `"` and newline. A
 group that lists the same address twice gets one series for it, the
-sum of both (JSON lists each). The per-worker `conns` list and
-`worker` are JSON only.
+sum of both (JSON lists each); an entry shown as `"stats":false` adds
+nothing, and with both so there is no series. The per-worker `conns`
+list and `worker` are JSON only.
 
 ```text
 # HELP xngin_tap_truncated_total Response taps that ended truncated, by reason: cap (xngin_res_body_max), file (a file-backed buffer, or no upstream bytes for the tap), queue (no room in the send queue), timeout (xngin_tap_timeout).
@@ -243,8 +254,9 @@ module enables it) the module also adds the instance-wide part of
 [Metrics](#metrics) tables gives the path of each value. Values are
 keyed by group name and `server` address as written. A group shown as
 `"stats":false` keeps only its `agents`, an agent shown so has no key,
-and an address listed twice is one key with the sum. `conns` here is
-the summed gauges; the per-worker list is in `xngin_status` JSON.
+and an address listed twice is one key with the sum (an entry shown so
+adds nothing, and with both so there is no key). `conns` here is the
+summed gauges; the per-worker list is in `xngin_status` JSON.
 Reloads act as on `xngin_status` (but see
 [`master_process off`](#master_process-off)).
 
