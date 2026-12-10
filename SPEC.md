@@ -729,7 +729,10 @@ engine connect → ENGINE_HELLO → AGENT_HELLO → READY
   and logged at `warn`, from any verdict and on a cached replay: nginx
   frames the body it sends, and an agent value would desync the
   client's connection. `hdr-set` refuses the same names on the request
-  side.
+  side. A `res-hdr-set` name that is not an RFC 9110 field-name token
+  (whitespace, a control, a separator, a non-ASCII byte) is ignored and
+  logged at `warn` too: it would be malformed on the wire, and a
+  lenient client may read `Content-Length ` as `Content-Length`.
 - `res-body`: the upstream request still runs; the response body is replaced
   with this value as it streams to the client (Content-Length/ETag cleared).
   For agent-driven *inspection* of the real response body, see `http-response`

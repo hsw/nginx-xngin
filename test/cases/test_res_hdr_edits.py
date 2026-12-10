@@ -379,3 +379,42 @@ def test_fail_close_503_after_failed_replacement(stack, raw_backend,
     assert resps[0][2] == b"503 Service Unavailable\n", wire[:400]
     for n in ("x-upstream-secret", "x-verdict", "set-cookie", "etag"):
         assert n not in h, wire[:400]
+
+
+# ------------------------------------------- malformed header names
+
+@pytest.mark.parametrize("name", ["Content-Length ", "Transfer-Encoding\t",
+                                  " content-length", "X-Bad Name",
+                                  "X-Bad\x01", "X-Bad(paren)",
+                                  "X-Bad\x7f", "X-Bad\xc3\xa9"])
+@pytest.mark.parametrize("resp", ["off", "on"])
+def test_res_hdr_set_drops_non_token_names(stack, name, resp):
+    """A res-hdr-set name that is not an RFC 9110 token (whitespace,
+    controls, separators, non-ASCII) never reaches the wire, so a
+    lookalike of a framing name can't slip past the framing check;
+    valid names of the same verdict still apply"""
+    up = stacklib.free_port()
+    upstream = (f"server {{ listen 127.0.0.1:{up}; location / {{ "
+                f"return 200 \"upstream\\n\"; }} }}\n")
+    r = rules(req_rules=[{"match": {"uri_contains": "/u/x"}, "verdict": {
+        "action": "allow", "res_hdr_set": {name: "3", "x-kept": "yes"}}}])
+    loc = (f"location /u/ {{ xngin_enable on; xngin_group waf; "
+           f"xngin_timeout 2s; xngin_response {resp}; "
+           f"proxy_pass http://127.0.0.1:{up}/; }}\n")
+    s = stack(agents_rules=[r], server_blocks=upstream,
+              loc_blocks=loc).start()
+    c = socket.create_connection(("127.0.0.1", s.listen_port), timeout=3)
+    c.sendall(b"GET /u/x HTTP/1.1\r\nHost: x\r\n\r\n"
+              b"GET /u/plain HTTP/1.1\r\nHost: x\r\n"
+              b"Connection: close\r\n\r\n")
+    buf = _read_until_eof(c, 3.0)
+    c.close()
+    head = buf.partition(b"\r\n\r\n")[0]
+    assert name.encode("utf-8") not in head, head
+    resps, tail = split_responses(buf)
+    _assert_framing(resps, tail)
+    assert resps[0][1].get("x-kept") == ["yes"], resps[0][1]
+    log = s.error_log()
+    assert "invalid name" in log
+    # the warning shows the name with controls replaced
+    assert "\x01" not in log and "\x7f" not in log and "\t" not in log

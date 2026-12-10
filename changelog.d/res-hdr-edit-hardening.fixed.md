@@ -16,3 +16,8 @@
   headers. These answers now carry none of the upstream's headers, as
   with `proxy_intercept_errors`: only the `res-hdr-set` of the deny or
   redirect verdict and of the request verdict apply
+- `res-hdr-set` sent header names that are not RFC 9110 tokens as
+  given: whitespace, controls, separators and non-ASCII bytes reached
+  the wire, and `Content-Length ` (trailing space) passed the check
+  above while a lenient client could still read it as
+  `Content-Length`. Such names are now ignored with a warning

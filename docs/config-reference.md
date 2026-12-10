@@ -592,7 +592,7 @@ Requires nginx built `--with-http_ssl_module` and OpenSSL >= 1.1.1.
 | `location` | STR | redirect target |
 | `hdr-set` / `hdr-unset` | KVL / STRLIST | request headers set/stripped upstream |
 | `req-body` | BIN/STR | replace upstream-bound request body (needs `xngin_body_inspect`) |
-| `res-hdr-set` / `res-hdr-unset` | KVL / STRLIST | response headers set/stripped toward the client; a set of `content-length` or `transfer-encoding` is ignored (nginx frames the body) |
+| `res-hdr-set` / `res-hdr-unset` | KVL / STRLIST | response headers set/stripped toward the client; a set of `content-length` or `transfer-encoding`, or of a name that is not an RFC 9110 token, is ignored (nginx frames the body) |
 | `res-body` | BIN/STR | replace the response body (C-L/ETag cleared) |
 | `vars` | KVL | exposed as `$xngin_<name>` |
 | `cache-ttl` | UINT32 | verdict cache seconds |
