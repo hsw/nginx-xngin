@@ -39,9 +39,10 @@ ORDER = "p,s,a,m"
 
 # every shape of server name on one listen: exact, leading wildcard
 # (also nested: *.sub.example.com sits below *.example.com), the
-# ".example.net" form, trailing wildcards (nested too) and a regex
+# ".example.net" form (with *.sub.example.net below it: a nested hash
+# tagged 2, not 3), trailing wildcards (nested too) and a regex
 NAMES = ["a.example.com", "*.example.com", "*.sub.example.com",
-         ".example.net", "www.foo.*", "www.foo.bar.*",
+         ".example.net", "*.sub.example.net", "www.foo.*", "www.foo.bar.*",
          r"~^re\d+\.example\.org$"]
 
 FP_LOG = ("log_format fp '$host h2=$xngin_h2fp ja4t=$xngin_ja4t';")
@@ -85,22 +86,55 @@ def test_wildcard_names_test_start_reload(stack):
     old = s.worker_pids()
     assert old
     os.kill(master, signal.SIGHUP)
-    assert stacklib.wait_gone(old), "old worker did not exit on reload"
+    gone = stacklib.wait_gone(old)
     assert stacklib._alive(master), "master died on reload"
+    assert gone, "old worker did not exit on reload"
     s.wait_ready()
 
     assert s.request("/")[0] == 200
     for host in ("a.example.com", "x.example.com", "y.sub.example.com",
-                 "example.net", "www.foo.org", "www.foo.bar.org",
-                 "re7.example.org"):
+                 "example.net", "x.example.net", "y.sub.example.net",
+                 "www.foo.org", "www.foo.bar.org", "re7.example.org"):
         assert s.request("/", headers={"Host": host})[0] == 204, host
+    _no_crash(s)
+
+
+def test_reload_into_wildcard_names(stack):
+    """a running nginx with exact names only reloads into a config that
+    adds wildcard and regex names: the master survives the SIGHUP (its
+    init_module walks the new config) and the new worker serves them"""
+    extra = None
+
+    def blocks(s):
+        nonlocal extra
+        extra = os.path.join(s.root, "wildcard.conf")
+        open(extra, "w").close()
+        return (_server(s.listen_port, "a.example.com")
+                + f"\n    include {extra};\n")
+
+    s = stack(agents_rules=[ALLOW], server_blocks=blocks).start()
+    assert s.request("/", headers={"Host": "a.example.com"})[0] == 204
+
+    with open(extra, "w") as f:
+        f.write("".join(_server(s.listen_port, n)
+                        for n in NAMES if n != "a.example.com"))
+    master = s.master_pid()
+    old = s.worker_pids()
+    os.kill(master, signal.SIGHUP)
+    gone = stacklib.wait_gone(old)
+    assert stacklib._alive(master), "master died on reload"
+    assert gone, "old worker did not exit on reload"
+    s.wait_ready()
+    assert s.request("/", headers={"Host": "x.example.com"})[0] == 204
+    assert s.request("/", headers={"Host": "www.foo.org"})[0] == 204
     _no_crash(s)
 
 
 # (flagged server name, Host that reaches it, decoy or None). Alone, the
 # flagged server sits in a tagged bucket entry of a nested wildcard hash;
 # the decoy makes nginx keep it only as the `value` of a nested wildcard
-# hash instead: in no exact hash and no bucket entry
+# hash instead: in no exact hash and no bucket entry. The regex case
+# covers the regex list beside a wildcard hash
 WILDCARDS = [
     pytest.param("*.example.com", "x.example.com", None, id="head"),
     pytest.param("*.example.com", "x.example.com", "*.sub.example.com",
@@ -108,6 +142,8 @@ WILDCARDS = [
     pytest.param("www.foo.*", "www.foo.org", None, id="tail"),
     pytest.param("www.foo.*", "www.foo.org", "www.foo.bar.*",
                  id="tail-nested"),
+    pytest.param(r"~^re\d+\.example\.org$", "re7.example.org",
+                 "*.example.com", id="regex"),
 ]
 
 
