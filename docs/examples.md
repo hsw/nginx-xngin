@@ -449,9 +449,9 @@ every type.
 ## 12. Monitoring (xngin_status, Prometheus)
 
 `xngin_status` reports counters and agent gauges for the whole nginx
-instance, whichever worker answers (config-reference, *Status and
-metrics*). Serve both formats on a port only the monitoring host
-reaches, and log each tap's outcome:
+instance, whichever worker answers ([metrics.md](metrics.md)). Serve
+both formats on a port only the monitoring host reaches, and log each
+tap's outcome:
 
 ```nginx
 http {
@@ -493,8 +493,9 @@ scrape_configs:
 ```
 
 On Angie, `prometheus xngin;` can serve the same series in place of
-`xngin_status prometheus` (config-reference, *Angie API and
-Prometheus*, with its limits); the scrape config and rules below stay.
+`xngin_status prometheus`
+([metrics.md](metrics.md#angie-api-and-prometheus-xngin), with its
+[limits](metrics.md#limits)); the scrape config and rules below stay.
 
 ```nginx
 include /etc/angie/prometheus_xngin.conf;  # http block, from module/

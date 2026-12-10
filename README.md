@@ -163,7 +163,8 @@ http {
 ```
 
 Build steps for the module are below; the full directive and verdict
-reference is [docs/config-reference.md](docs/config-reference.md).
+reference is [docs/config-reference.md](docs/config-reference.md);
+the status endpoint and its metrics are in [docs/metrics.md](docs/metrics.md).
 
 ## Writing an agent
 

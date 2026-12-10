@@ -60,7 +60,7 @@ xngin_ban_zone bans:1m;         # shm zone for CONTROL-pushed bans;
 | `xngin_header_include <name> …` | — | header allowlist for NOTIFY `headers`/`req-headers` KVLs (several names per directive, repeatable; when set, only listed names are sent; a level with its own list replaces the inherited one). The response `headers` KVL always carries `content-encoding` when the response has one, listed or not — the agent needs it to decode the body; one added by `add_header` or a filter after xngin is not seen (SPEC §4.5) |
 | `xngin_header_exclude <name> …` | — | header blocklist (several names per directive, repeatable; a level with its own list replaces the inherited one); use to strip `cookie`, `authorization`, etc. before they cross to remote agents. Excluding `content-encoding` does not remove it from the response `headers` KVL when the response has one (limits: SPEC §4.5) |
 | `xngin_internal on\|off` | on | governs access-phase inspection of subrequests and internal redirects: `on` (default) inspects them like main requests; `off` skips them — prevents double-counting rate-limit decisions on `error_page`/`try_files` hops. Under `off` the main request is inspected, also after a `rewrite` that lets it reach the access phase (`last`, `break` or no flag, at server or location level); skipped are internal redirects of any origin (e.g. `error_page`, a `try_files` fallback, `index`, `X-Accel-Redirect`, a named location, `post_action`, njs `r.internalRedirect()`), also when the new location rewrites the request again, and subrequests (`auth_request`, `mirror`, SSI includes). Under either value a `rewrite … redirect\|permanent` or a rewrite-phase `return` answers before the access phase, so that request is not inspected. `off` assumes the location before the hop already inspected the request: one that reaches an xngin location only through a hop from a location without xngin is never inspected. `xngin_enable` at server level closes that gap only for requests that reach the access phase: an `error_page` hop out of a rewrite-phase `return` still leaves the request uninspected. A skipped hop keeps the response handling of its target location, as under `on`: the same hold eligibility (an `xngin_response on` target holds the response; a `post_action` response is header-only and never held) and `Range` handling per `xngin_res_range`. The main request is told from a hop by a mark set in the post-read phase; a third-party post-read handler that runs before it and ends the phase (returns `NGX_OK`) makes `off` skip rewritten requests too. Subrequest *output* is never response-inspected regardless (see `xngin_response`) |
-| `xngin_status [json\|prometheus]` | — | installs a status content handler on its location (server, location): the instance-wide group counters, agent gauges and verdict-cache counters, as JSON (no argument or `json`, also this worker's agent conns) or in the Prometheus text format (`prometheus`). See *Status and metrics*. Usage: `location = /xngin-status { xngin_status; }` |
+| `xngin_status [json\|prometheus]` | — | installs a status content handler on its location (server, location): the instance-wide group counters, agent gauges and verdict-cache counters, as JSON (no argument or `json`, also this worker's agent conns) or in the Prometheus text format (`prometheus`). See [metrics.md](metrics.md). Usage: `location = /xngin-status { xngin_status; }` |
 
 **`proxy_request_buffering` interaction**: when `xngin_body_inspect` is
 on, the engine performs its own buffered body read (the agent verdict
@@ -360,8 +360,8 @@ reports the tap), and no client byte waits for the agent.
 - `xngin_status` per group: `tap_sent` (taps opened), `tap_trunc`
   (ended `LAST|TRUNCATED`, split by reason into `tap_trunc_cap`,
   `tap_trunc_file`, `tap_trunc_queue`, `tap_trunc_timeout`),
-  `tap_dropped` (skipped); per request: `$xngin_tap`. See *Status and
-  metrics*.
+  `tap_dropped` (skipped); per request: `$xngin_tap`. See
+  [metrics.md](metrics.md#metrics).
 
 **Which response bodies the async tap sees.** The module never reads a
 file for the tap; it copies bytes nginx holds in memory, from one of
@@ -649,8 +649,8 @@ differently:
   the port-only form (`acme_http_port 80;`, the default) or `listen
   ... bind`.
 - **Angie, API and Prometheus.** The status is also in Angie's API
-  tree and `prometheus`: *Angie API and Prometheus* under *Status and
-  metrics*.
+  tree and `prometheus`:
+  [metrics.md](metrics.md#angie-api-and-prometheus-xngin).
 - **freenginx ≥ 1.31.6, named captures.** A named regex capture
   whose name is a writable builtin variable (`(?<limit_rate>...)`)
   sets that builtin through its setter. In a `map` evaluated by
