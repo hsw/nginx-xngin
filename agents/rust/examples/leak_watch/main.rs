@@ -1,10 +1,12 @@
 //! leak_watch: an xngin agent that watches response bodies for data
 //! leaks (SQL errors, stack traces, secrets), like the CRS "data
-//! leakages" response rules, in monitoring mode.
+//! leakages" response rules: a monitor by default, optionally a
+//! blocker of held responses.
 //!
 //!   leak_watch --listen unix:/run/leak_watch.sock --pm-file phrases.txt \
 //!              [--pm-icase] [--events PATH|-] [--max-decoded N] \
-//!              [--stats-interval S] [--stats-json] [--threads N] [--tap-max N]
+//!              [--stats-interval S] [--stats-json] [--threads N] [--tap-max N] \
+//!              [--action log|deny] [--deny-status N] [--max-streams N]
 //!   leak_watch --listen ADDR --re-file regexes.txt [--re-icase] \
 //!              [--re-window N] [...]
 //!   leak_watch --check-config [the flags of a start]
@@ -22,13 +24,14 @@
 //! leaves the old one running. All three are handled from the start,
 //! before the lists load.
 //!
-//! nginx copies response bodies to the agent with `xngin_response
-//! async` (a tap: the client never waits for the agent). Each body is
-//! decoded per Content-Encoding and searched as its BODY frames arrive,
-//! for any phrase of --pm-file or any regex of --re-file (see
+//! nginx sends response bodies to the agent with `xngin_response
+//! async` (a tap: the client never waits for the agent) or
+//! `xngin_response on` (held: the client waits for the verdict). Each
+//! body is decoded per Content-Encoding and searched as its BODY frames
+//! arrive, for any phrase of --pm-file or any regex of --re-file (see
 //! `phrases.rs`). The first hit writes one JSON line to --events
-//! (stdout by default) and stops the tap. The agent always answers
-//! allow.
+//! (stdout by default) and ends the stream. Requests are allowed at
+//! their NOTIFY, unscanned.
 //!
 //! Two sizes, independent of each other:
 //! - the engine's `xngin_res_body_max`: raw (still coded) bytes the
@@ -39,6 +42,15 @@
 //! (`Server::max_tap_streams`, default twice `max_streams`); a tap
 //! that finds no slot free is not scanned and counts as
 //! `taps_skipped` in the stats line.
+//!
+//! --action deny (with --deny-status, default 403) denies a held
+//! response that hits, with reason `leak`; the default `log` only
+//! writes the event and allows. A tap is never denied. --max-streams
+//! sets the `max-streams` the agent advertises (`Server::max_streams`),
+//! which bounds the held responses open per connection, and with it
+//! the --tap-max default. A held response that finds every connection
+//! full is not held: nginx runs its `xngin_fail` policy (a 503 by
+//! default); a tap is skipped, unscanned.
 
 mod phrases;
 mod watch;
@@ -58,7 +70,7 @@ use tokio::sync::Notify;
 use xngin_rs::Server;
 
 use phrases::{ListKind, ListOpts};
-use watch::{Reload, Reloader, Watch};
+use watch::{Action, Reload, Reloader, Watch};
 
 /// `eprintln!` that ignores a failed write: with stderr gone (a closed
 /// pipe) a diagnostic is lost, but the event writer thread and the
@@ -78,6 +90,9 @@ const DEFAULT_STATS_INTERVAL: u64 = 60;
 
 /// Default --threads: tokio worker threads.
 const DEFAULT_THREADS: usize = 2;
+
+/// Default --deny-status.
+const DEFAULT_DENY_STATUS: u16 = 403;
 
 /// Event lines queued for the writer thread; more are dropped.
 const EVENT_QUEUE: usize = 16 * 1024;
@@ -313,11 +328,15 @@ fn usage() -> ! {
         "usage: leak_watch --listen ADDR (--pm-file FILE [--pm-icase] |\n\
          \x20                 --re-file FILE [--re-icase] [--re-window {}])\n\
          \x20      [--events PATH|-] [--max-decoded {}] [--stats-interval {}]\n\
-         \x20      [--stats-json] [--threads {}] [--tap-max N] [--check-config]",
+         \x20      [--stats-json] [--threads {}] [--tap-max N]\n\
+         \x20      [--action log|deny] [--deny-status {}] [--max-streams {}]\n\
+         \x20      [--check-config]",
         phrases::RE_WINDOW,
         DEFAULT_MAX_DECODED,
         DEFAULT_STATS_INTERVAL,
-        DEFAULT_THREADS
+        DEFAULT_THREADS,
+        DEFAULT_DENY_STATUS,
+        xngin_rs::DEFAULT_MAX_STREAMS
     );
     std::process::exit(2);
 }
@@ -339,6 +358,8 @@ struct Opts {
     stats_json: bool,
     threads: usize,
     tap_max: Option<u32>,
+    action: Action,
+    max_streams: Option<u32>,
     check_config: bool,
 }
 
@@ -349,7 +370,7 @@ fn parse_args(args: &[String]) -> Opts {
     let mut events = "-".to_string();
     let (mut max_decoded, mut stats_interval, mut threads) =
         (DEFAULT_MAX_DECODED, DEFAULT_STATS_INTERVAL, DEFAULT_THREADS);
-    let mut tap_max = None;
+    let (mut tap_max, mut max_streams, mut action, mut deny_status) = (None, None, None, None);
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let mut val = || it.next().unwrap_or_else(|| usage()).clone();
@@ -367,6 +388,9 @@ fn parse_args(args: &[String]) -> Opts {
             "--stats-interval" => stats_interval = num(flag, &val()),
             "--threads" => threads = num(flag, &val()),
             "--tap-max" => tap_max = Some(num(flag, &val())),
+            "--max-streams" => max_streams = Some(num(flag, &val())),
+            "--action" => action = Some(val()),
+            "--deny-status" => deny_status = Some(num(flag, &val())),
             _ => usage(),
         }
     }
@@ -387,6 +411,21 @@ fn parse_args(args: &[String]) -> Opts {
     if max_decoded == 0 {
         die("--max-decoded must be at least 1");
     }
+    if max_streams == Some(0) {
+        die("--max-streams must be at least 1");
+    }
+    let action = match action.as_deref() {
+        None | Some("log") if deny_status.is_some() => {
+            // a status that would never be sent
+            die("--deny-status goes with --action deny")
+        }
+        None | Some("log") => Action::Log,
+        Some("deny") => match deny_status.unwrap_or(DEFAULT_DENY_STATUS) {
+            n @ 400..=599 => Action::Deny(n),
+            n => die(&format!("--deny-status is 400 to 599, not {n}")),
+        },
+        Some(a) => die(&format!("bad --action: {a} (log or deny)")),
+    };
     Opts {
         listen: listen.unwrap_or_else(|| die("--listen ADDR is required")),
         pm_file,
@@ -402,6 +441,8 @@ fn parse_args(args: &[String]) -> Opts {
         stats_json,
         threads,
         tap_max,
+        action,
+        max_streams,
         check_config,
     }
 }
@@ -619,7 +660,7 @@ fn main() {
         }
     });
 
-    let watch = Watch::new(m, o.max_decoded, tx);
+    let watch = Watch::new(m, o.max_decoded, tx).with_action(o.action);
     // the stats and the reload thread need the counters and the list
     // only: a Watch kept here would keep the event queue open, and the
     // writer could never be joined
@@ -638,6 +679,9 @@ fn main() {
     let mut srv = Server::new(watch);
     srv.agent_id = "leak-watch/1.0".into();
     srv.max_tap_streams = o.tap_max;
+    if let Some(n) = o.max_streams {
+        srv.max_streams = n;
+    }
     let stats = srv.stats();
     let stats_json = o.stats_json;
     let final_counts = counts.clone();
@@ -696,8 +740,9 @@ fn main() {
             });
         }
         say!(
-            "leak_watch: listening on {} ({npat} {kind} patterns)",
-            o.listen
+            "leak_watch: listening on {} ({npat} {kind} patterns, action {})",
+            o.listen,
+            o.action
         );
         tokio::select! {
             r = srv.listen(&o.listen) => {

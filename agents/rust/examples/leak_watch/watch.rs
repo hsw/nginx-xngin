@@ -562,8 +562,6 @@ pub fn one_line(err: &str) -> String {
 /// What a hit on a held response does (`--action`). A tap cannot deny:
 /// its hits are only logged, whatever the action.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-// the agent sets it from its flags; until then only the tests build a deny
-#[allow(dead_code)]
 pub enum Action {
     /// log the hit, allow the response
     #[default]
@@ -622,7 +620,6 @@ impl Watch {
 
     /// This watch with `action`. Set it before the watch is cloned
     /// (panics otherwise): every clone and sink shares one action.
-    #[allow(dead_code)] // the agent sets it from its flags; tests use this
     pub fn with_action(mut self, action: Action) -> Watch {
         Arc::get_mut(&mut self.0)
             .expect("with_action before any clone")

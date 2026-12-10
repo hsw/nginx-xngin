@@ -418,7 +418,29 @@ def _startup_errors(tmp_path):
         # numbers
         (("--pm-file", str(pm), "--max-decoded", "0"), ["--max-decoded"]),
         (("--pm-file", str(pm), "--max-decoded", "abc"), ["--max-decoded"]),
-        (("--pm-file", str(pm), "--no-such-flag", "1"), ["usage"]),
+        # the usage text names every flag, the hold ones included
+        (("--pm-file", str(pm), "--no-such-flag", "1"),
+         ["usage", "--action log|deny", "--deny-status", "--max-streams"]),
+        # --action: log or deny; --deny-status: 400 to 599, with deny
+        (("--pm-file", str(pm), "--action", "block"), ["--action", "block"]),
+        (("--pm-file", str(pm), "--action", "Deny"), ["--action"]),
+        (("--pm-file", str(pm), "--action", "deny", "--deny-status", "399"),
+         ["--deny-status is 400 to 599"]),
+        (("--pm-file", str(pm), "--action", "deny", "--deny-status", "600"),
+         ["--deny-status is 400 to 599"]),
+        (("--pm-file", str(pm), "--action", "deny", "--deny-status", "65536"),
+         ["--deny-status"]),
+        (("--pm-file", str(pm), "--action", "deny", "--deny-status", "4o3"),
+         ["--deny-status"]),
+        (("--pm-file", str(pm), "--deny-status", "403"),
+         ["--deny-status goes with --action deny"]),
+        (("--pm-file", str(pm), "--action", "log", "--deny-status", "403"),
+         ["--deny-status goes with --action deny"]),
+        (("--pm-file", str(pm), "--action"), ["usage"]),
+        # --max-streams: at least 1
+        (("--pm-file", str(pm), "--max-streams", "0"), ["--max-streams"]),
+        (("--pm-file", str(pm), "--max-streams", "-1"), ["--max-streams"]),
+        (("--pm-file", str(pm), "--max-streams", "x"), ["--max-streams"]),
     ]
 
 
@@ -505,6 +527,13 @@ def test_check_config(tmp_path, sock_dir, leak_watch_bin):
     m = _check_ok(_check(sock_dir, leak_watch_bin, "--re-file", str(re_ok),
                          "--re-window", "10"))
     assert m.group(3) == "10", m.group(0)
+    # the action and stream flags at their bounds
+    for args in [("--action", "log"), ("--action", "deny"),
+                 ("--action", "deny", "--deny-status", "400"),
+                 ("--deny-status", "599", "--action", "deny"),
+                 ("--max-streams", "1"), ("--max-streams", "4294967295")]:
+        _check_ok(_check(sock_dir, leak_watch_bin, "--pm-file", str(pm),
+                         *args))
     # a missing events file is not created, nor the listen socket
     ev = tmp_path / "ev.jsonl"
     _check_ok(_check(sock_dir, leak_watch_bin, "--pm-file", str(pm),
