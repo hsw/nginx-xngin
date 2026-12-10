@@ -224,7 +224,8 @@ reports the tap), and no client byte waits for the agent.
   prefix: the body is longer than `xngin_res_body_max`, the tap was open
   `xngin_tap_timeout` (default 10s; `xngin_timeout` does not apply),
   file-backed bytes follow, a copy at the upstream input ended with
-  fewer bytes than the upstream declared, or the conn's send queue
+  fewer bytes than the upstream declared and no upstream error, or the
+  conn's send queue
   reached its `send_queue` mark (half of it on a group that also serves
   request inspection or hold). `ABORT` when the request ends first (a
   copy at the upstream input ends `LAST` instead once the upstream
@@ -248,7 +249,10 @@ reports the tap), and no client byte waits for the agent.
   `sendfile off`). A slow upstream keeps it open, up to
   `xngin_tap_timeout`. A copy that
   ends with fewer bytes than the upstream declared (`proxy_method HEAD`
-  for a client's `GET`) ends `LAST|TRUNCATED`, reason `file`. When the
+  for a client's `GET`) ends `LAST|TRUNCATED`, reason `file`, when
+  nginx saw no upstream error; after one it ends `ABORT` when the
+  request ends, or `LAST|TRUNCATED`, reason `timeout`, if
+  `xngin_tap_timeout` comes first. When the
   client leaves and nginx goes on with the fetch (a cacheable or
   stored response), the copy goes on too and ends `LAST` with the
   whole fetched body, so the agent can see more than the client got;
@@ -307,7 +311,8 @@ reports the tap), and no client byte waits for the agent.
     tap counts as `queue`, when it cannot be queued as `aborted`), and
     the agent's truncated flag, which marks every truncation reason.
     Reason `file` also marks a copy at the upstream input that ends
-    without the bytes the upstream declared, and a `FULL_BODY` tap
+    without the bytes the upstream declared and without an upstream
+    error, and a `FULL_BODY` tap
     whose upstream input could not be hooked (no memory, or nginx ended
     the upstream before its input filter init): the source side had no
     bytes for the tap.
@@ -573,7 +578,7 @@ Requires nginx built `--with-http_ssl_module` and OpenSSL >= 1.1.1.
 | `$xngin_h2fp` | HTTP/2 connection fingerprint (Akamai format), when `xngin_h2_inspect` captured it |
 | `$xngin_h3fp` | HTTP/3 fingerprint, when `xngin_h2_inspect` captured it |
 | `$xngin_agent` | agent URL that served the last decision (failover-visible in access log) |
-| `$xngin_tap` | outcome of the request's async response tap (`xngin_response async`): `done` (the whole body went out with `LAST`; a response without a body is complete with the NOTIFY alone, no BODY frame; or the agent ended the tap with a verdict, without `LAST`); `trunc_cap`, `trunc_file`, `trunc_queue`, `trunc_timeout` (`LAST\|TRUNCATED` and why, as the `tap_trunc_*` counters); `dropped` (skipped, counted in `tap_dropped`); `aborted` (ended without `LAST`: the request ended first, a frame could not be queued, the agent sent ABORT or its conn was lost); `sent` (open; a log never shows it: a tap still open when the request ends is ended before the access log runs, `aborted`, or `done` when it copies at the upstream input and the upstream body has ended). Not found (`-` in a log) when the request had no tap: no `xngin_response async`, a type outside `xngin_response_types`, an untapped response (HEAD, 304, …), or a response whose header did not go out. Taps run on the main request only, so it is not found in a subrequest. Meant for `log_format`; read elsewhere, its value depends on when it is read |
+| `$xngin_tap` | outcome of the request's async response tap (`xngin_response async`): `done` (the whole body went out with `LAST`; a response whose length is known to be zero is complete with the NOTIFY alone, no BODY frame, while an empty body of unknown length ends with an empty `LAST`; or the agent ended the tap with a verdict, without `LAST`); `trunc_cap`, `trunc_file`, `trunc_queue`, `trunc_timeout` (`LAST\|TRUNCATED` and why, as the `tap_trunc_*` counters); `dropped` (skipped, counted in `tap_dropped`); `aborted` (ended without `LAST`: the request ended first, a frame could not be queued, the agent sent ABORT or its conn was lost); `sent` (open; a log never shows it: a tap still open when the request ends is ended before the access log runs, `aborted`, or `done` when it copies at the upstream input and the upstream body has ended). Not found (`-` in a log) when the request had no tap: no `xngin_response async`, a type outside `xngin_response_types`, an untapped response (HEAD, 304, …), or a response whose header did not go out. Taps run on the main request only, so it is not found in a subrequest. Meant for `log_format`; read elsewhere, its value depends on when it is read |
 | `$xngin_<name>` | any key from verdict `vars` (e.g. vars `rule` → `$xngin_rule`); response-stream vars also land here |
 
 ## Verdict fields
