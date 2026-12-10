@@ -1,17 +1,19 @@
 //! Fixtures of the leak_watch test crates that include the example's
-//! `watch` module: response NOTIFYs, a watch with the test list and a
-//! sink driver. Included as `#[path = "common/tap.rs"] mod tap;`.
+//! `watch` module: response NOTIFYs (taps and held responses), a watch
+//! with the test list and sink drivers. Included as
+//! `#[path = "common/tap.rs"] mod tap;`.
 
 use std::net::IpAddr;
 use std::sync::mpsc::{sync_channel, Receiver};
 
 use xngin_rs::{
-    enc_kv, enc_varint, AgentHandler, Flow, NotifyView, Value, FL_NOTIFY_ASYNC, FL_NOTIFY_HAS_BODY,
+    enc_kv, enc_varint, AgentHandler, Flow, NotifyView, Value, Verdict, FL_NOTIFY_ASYNC,
+    FL_NOTIFY_HAS_BODY,
 };
 
 use crate::common::MAX_DECODED;
 use crate::phrases::Matcher;
-use crate::watch::Watch;
+use crate::watch::{json_line, Action, Watch};
 
 /// An `http-response` NOTIFY of a tap, in the engine's shape:
 /// `content-type` is a top-level field (never in `headers`), the host is
@@ -107,11 +109,25 @@ impl Notify {
     pub fn view(&self) -> NotifyView {
         NotifyView::parse(&self.payload(), self.flags).unwrap()
     }
+
+    /// This NOTIFY as a held response's (`xngin_response on`): `HAS_BODY`
+    /// without `ASYNC`.
+    pub fn held(self) -> Notify {
+        Notify {
+            flags: FL_NOTIFY_HAS_BODY,
+            ..self
+        }
+    }
 }
 
 /// A tap with one Content-Encoding header (none for `""`).
 pub fn view(ce: &str) -> NotifyView {
     Notify::ce(ce).view()
+}
+
+/// A held response with one Content-Encoding header (none for `""`).
+pub fn held_view(ce: &str) -> NotifyView {
+    Notify::ce(ce).held().view()
 }
 
 /// No suffix of one phrase is a prefix of another (ASCII case folded).
@@ -133,6 +149,12 @@ pub fn pm_watch() -> (Watch, Receiver<String>) {
     watch_with(pm(), MAX_DECODED)
 }
 
+/// [`pm_watch`] with `action`.
+pub fn pm_watch_action(action: Action) -> (Watch, Receiver<String>) {
+    let (w, rx) = pm_watch();
+    (w.with_action(action), rx)
+}
+
 /// The next event: one line, valid JSON.
 pub fn event(rx: &Receiver<String>) -> serde_json::Value {
     let line = rx.try_recv().expect("event");
@@ -140,7 +162,20 @@ pub fn event(rx: &Receiver<String>) -> serde_json::Value {
         !line.contains('\n') && !line.contains('\r'),
         "one line: {line:?}"
     );
-    serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line:?}"))
+    let v = serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line:?}"));
+    // the line is what serializing its own parse writes: keys sorted, the
+    // same escapes (ts aside: parsing a float may round its last digit)
+    assert_eq!(ts_masked(&json_line(&v)), ts_masked(&line));
+    v
+}
+
+/// An event `line` with the value of `ts` replaced by `TS`, after
+/// checking it is a number.
+pub fn ts_masked(line: &str) -> String {
+    let at = line.find(",\"ts\":").expect("ts") + 6;
+    let end = at + line[at..].find(',').expect("a key after ts");
+    assert!(line[at..end].parse::<f64>().unwrap() > 1.0e9, "{line}");
+    format!("{}TS{}", &line[..at], &line[end..])
 }
 
 /// Drive a sink like the SDK: BODY frames of `size`, then finish with the
@@ -170,10 +205,81 @@ fn drive_iter<'a>(
     let mut n = 0;
     for c in pieces {
         n += 1;
-        if matches!(s.chunk(c), Flow::Stop) {
+        if !matches!(s.chunk(c), Flow::Continue) {
             return (n, true);
         }
     }
-    s.finish(truncated);
+    let fin = s.finish(truncated);
+    // a tap never gets a verdict, whatever the action
+    assert!(!v.is_async() || fin.is_none(), "a tap's finish: {fin:?}");
     (n, false)
+}
+
+/// How a held response's sink ended.
+#[derive(Debug)]
+pub enum Held {
+    /// [`Flow::Stop`] from `chunk`: a plain `allow` before `LAST`
+    Stop,
+    /// [`Flow::Verdict`] from `chunk`
+    Verdict(Verdict),
+    /// what `finish` returned at `LAST`
+    Finish(Option<Verdict>),
+}
+
+impl Held {
+    /// The verdict the SDK sends: None for a plain `allow`.
+    pub fn verdict(&self) -> Option<&Verdict> {
+        match self {
+            Held::Stop | Held::Finish(None) => None,
+            Held::Verdict(v) | Held::Finish(Some(v)) => Some(v),
+        }
+    }
+}
+
+/// Drive a held response's sink like the SDK: BODY frames of `size`,
+/// then `finish` (never TRUNCATED: a held body over `xngin_res_body_max`
+/// is ABORTed instead) unless a frame ended it. (frames fed, the ending)
+pub fn drive_held(w: &Watch, v: &NotifyView, body: &[u8], size: usize) -> (usize, Held) {
+    drive_held_iter(w, v, body.chunks(size.max(1)))
+}
+
+/// [`drive_held`] with the frames given.
+pub fn drive_held_pieces(w: &Watch, v: &NotifyView, pieces: &[&[u8]]) -> (usize, Held) {
+    drive_held_iter(w, v, pieces.iter().copied())
+}
+
+fn drive_held_iter<'a>(
+    w: &Watch,
+    v: &NotifyView,
+    pieces: impl IntoIterator<Item = &'a [u8]>,
+) -> (usize, Held) {
+    assert!(!v.is_async(), "a held response");
+    let mut s = w.body_sink(v).expect("a sink for a held response");
+    let mut n = 0;
+    for c in pieces {
+        n += 1;
+        match s.chunk(c) {
+            Flow::Continue => {}
+            Flow::Stop => return (n, Held::Stop),
+            Flow::Verdict(v) => return (n, Held::Verdict(*v)),
+        }
+    }
+    (n, Held::Finish(s.finish(false)))
+}
+
+/// Assert event `e`'s `mode` and `action`.
+pub fn assert_mode_action(e: &serde_json::Value, mode: &str, action: &str) {
+    assert_eq!(
+        (e["mode"].as_str(), e["action"].as_str()),
+        (Some(mode), Some(action)),
+        "{e}"
+    );
+}
+
+/// Assert `v` is the deny leak_watch sends: `status`, reason `leak`.
+pub fn assert_leak_deny(v: Option<&Verdict>, status: i32) {
+    let v = v.expect("a deny verdict");
+    assert_eq!(v.action, "deny");
+    assert_eq!(v.status, Some(status));
+    assert_eq!(v.reason.as_deref(), Some("leak"));
 }
