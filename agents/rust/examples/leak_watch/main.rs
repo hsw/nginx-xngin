@@ -4,19 +4,22 @@
 //!
 //!   leak_watch --listen unix:/run/leak_watch.sock --pm-file phrases.txt \
 //!              [--pm-icase] [--events PATH|-] [--max-decoded N] \
-//!              [--stats-interval S] [--stats-json] [--threads N] [--tap-max N]
+//!              [--metrics-listen IP:PORT] [--threads N] [--tap-max N]
 //!   leak_watch --listen ADDR --re-file regexes.txt [--re-icase] \
 //!              [--re-window N] [...]
 //!   leak_watch --check-config [the flags of a start]
 //!
 //! Defaults: see `usage`. A bad command line or list exits with status
-//! 2; failing to open --events, start the runtime or listen, with 1.
+//! 2; failing to open --events, bind --metrics-listen, start the
+//! runtime or listen, with 1.
 //! --check-config loads the list and checks --events as a start would,
 //! with the same exit statuses, prints one line to stdout and exits 0
 //! (see `check_config`).
 //! SIGTERM or SIGINT: stop listening, write the queued events and exit
 //! 0; if the writer is not done 5 s after the signal (or on a second
-//! signal), exit 1 with the events possibly lost counted as `lost`.
+//! signal), exit 1 with one warning line: it counts the events
+//! possibly lost when there are any, and only says the writer did not
+//! finish in time when there are none.
 //! SIGHUP: reopen --events (after a rotation renamed it) and reload the
 //! list from its file (see `watch::Reloader`): a list that fails to load
 //! leaves the old one running. All three are handled from the start,
@@ -36,15 +39,23 @@
 //! - --max-decoded: decoded bytes scanned per response (default 256 KiB).
 //!
 //! --tap-max sets the SDK's tap budget per connection
-//! (`Server::max_tap_streams`, default twice `max_streams`); a tap
-//! that finds no slot free is not scanned and counts as
-//! `taps_skipped` in the stats line.
+//! (`Server::max_tap_streams`, default twice `max_streams`, 0 means
+//! 1); a tap that finds no slot free is not scanned and counts in
+//! `xngin_rs_taps_skipped_total`.
+//!
+//! --metrics-listen serves `GET /metrics` (Prometheus text format) on
+//! an IP literal and port, e.g. `127.0.0.1:9464` or `[::1]:9464`: the
+//! counters, the SDK's stats and, on Linux, the process's (see
+//! `metrics.rs`). Off by default; no auth, so bind it to localhost.
+//! It runs on a thread of its own, not on the agent's runtime.
 
+mod metrics;
 mod phrases;
 mod watch;
 
 use std::fs::OpenOptions;
 use std::io::{BufWriter, Write};
+use std::net::{SocketAddr, TcpListener};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -55,14 +66,14 @@ use std::time::{Duration, Instant};
 
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::Notify;
-use xngin_rs::Server;
+use xngin_rs::{Server, ServerStats};
 
 use phrases::{ListKind, ListOpts};
-use watch::{Reload, Reloader, Watch};
+use watch::{CountersHandle, ListHandle, Reload, Reloader, Watch};
 
 /// `eprintln!` that ignores a failed write: with stderr gone (a closed
-/// pipe) a diagnostic is lost, but the event writer thread and the
-/// stats task keep running instead of panicking.
+/// pipe) a diagnostic is lost, but the event writer and list reload
+/// threads keep running instead of panicking.
 macro_rules! say {
     ($($t:tt)*) => {{
         let _ = writeln!(std::io::stderr(), $($t)*);
@@ -73,17 +84,16 @@ macro_rules! say {
 /// README says how to size it).
 const DEFAULT_MAX_DECODED: usize = 256 * 1024;
 
-/// Default --stats-interval, in seconds.
-const DEFAULT_STATS_INTERVAL: u64 = 60;
-
 /// Default --threads: tokio worker threads.
 const DEFAULT_THREADS: usize = 2;
 
 /// Event lines queued for the writer thread; more are dropped.
 const EVENT_QUEUE: usize = 16 * 1024;
 
-/// Failed event writes or flushes (disk full, closed pipe, ...): events
-/// were lost.
+/// Failed event write and flush attempts (disk full, closed pipe, ...):
+/// attempts, not lost events, since a failed flush may leave bytes
+/// buffered that a later flush writes. A SIGHUP moves them to the new
+/// file; at a stop the last flush is the last try.
 static WRITE_ERRORS: AtomicU64 = AtomicU64::new(0);
 
 /// Count a failed event write; the first failure is reported.
@@ -116,11 +126,6 @@ fn open_events(path: &str) -> std::io::Result<std::fs::File> {
 /// Events the writer has handed to the output in a batch it finished
 /// (or failed to: see `write_errors`).
 static WRITTEN: AtomicU64 = AtomicU64::new(0);
-
-/// Events possibly lost when a stop gave up waiting for the writer: the
-/// ones still queued, plus the writer's unfinished batch (some of which
-/// may have reached the output).
-static LOST: AtomicU64 = AtomicU64::new(0);
 
 /// How long a stop waits for the writer, from the first stop signal.
 const STOP_WAIT: Duration = Duration::from_secs(5);
@@ -231,26 +236,41 @@ fn wait_for_writer(writer: &std::thread::JoinHandle<()>) -> bool {
     true
 }
 
-/// SIGHUP: write out what the old file still has buffered, then go on in
-/// a fresh open of `path` (a rotation renamed the old one). If the open
-/// fails, keep writing to the old file.
+/// SIGHUP: go on in a fresh open of `path` (a rotation renamed the old
+/// file), after writing to the old file what it still has buffered. If
+/// that flush fails (a full disk, a file at its size cap), the failure
+/// counts in `write_errors` and the bytes it left go to the new file
+/// instead, ahead of the next event: the old fd is closed either way,
+/// so a deleted or full old file cannot hold the agent. If the open
+/// fails, keep writing to the old file, buffered bytes included; the
+/// next SIGHUP tries again.
 fn reopen(w: &mut BufWriter<Box<dyn Write + Send>>, path: &str) {
-    if let Err(e) = w.flush() {
+    let f = match open_events(path) {
+        Ok(f) => f,
+        Err(e) => {
+            say!("leak_watch: reopen {path}: {e}; still writing to the old file");
+            return;
+        }
+    };
+    let flushed = w.flush();
+    let old = std::mem::replace(w, BufWriter::new(Box::new(f)));
+    if let Err(e) = flushed {
         write_failed(e);
-    }
-    match open_events(path) {
-        Ok(f) => *w = BufWriter::new(Box::new(f)),
-        Err(e) => say!("leak_watch: reopen {path}: {e}; still writing to the old file"),
+        say!("leak_watch: reopen {path}: the old file's buffered events did not flush; writing them to the new file");
+        // into_parts: dropping the old BufWriter would try its file once
+        // more, uncounted
+        let left = old.into_parts().1.unwrap_or_else(|p| p.into_inner());
+        if let Err(e) = w.write_all(&left).and_then(|()| w.flush()) {
+            write_failed(e);
+        }
     }
 }
 
 /// Taken by a reload from the moment it checks for a stop to take
 /// effect until it has said what it did (see
-/// [`Reloader::reload_said`]), by every stats line, and by the stop
-/// before it exits. So a stats line has a reload's counter only with
-/// the reload's line before it, and its `reloads` and `pattern_hits`
-/// are of the same list; and a reload that took effect is said before
-/// the exit, with or without stats.
+/// [`Reloader::reload_said`]), and by the stop before it exits: a
+/// reload that took effect is said before the exit, ahead of the stop's
+/// last line.
 static SAID: Mutex<()> = Mutex::new(());
 
 /// The list reload thread: one reload per request on `rx`, never on the
@@ -259,7 +279,7 @@ static SAID: Mutex<()> = Mutex::new(());
 /// holds the list handle only, so the thread never keeps the event
 /// queue open; it is not joined. Once a stop began, a reload that has
 /// not taken effect yet does nothing and says nothing; one that did
-/// is said before the stop's final stats line and the exit.
+/// is said before the exit.
 fn reload_lists(rx: Receiver<()>, mut r: Reloader) {
     let stopping = || STOP.get().is_some();
     let spawned = std::thread::Builder::new()
@@ -302,7 +322,8 @@ fn die(msg: &str) -> ! {
     std::process::exit(2);
 }
 
-/// An I/O or runtime failure (events file, runtime, listen): exit 1.
+/// An I/O or runtime failure (events file, metrics or agent listen,
+/// runtime): exit 1.
 fn fail(msg: &str) -> ! {
     say!("leak_watch: {msg}");
     std::process::exit(1);
@@ -312,18 +333,18 @@ fn usage() -> ! {
     say!(
         "usage: leak_watch --listen ADDR (--pm-file FILE [--pm-icase] |\n\
          \x20                 --re-file FILE [--re-icase] [--re-window {}])\n\
-         \x20      [--events PATH|-] [--max-decoded {}] [--stats-interval {}]\n\
-         \x20      [--stats-json] [--threads {}] [--tap-max N] [--check-config]",
+         \x20      [--events PATH|-] [--max-decoded {}]\n\
+         \x20      [--metrics-listen IP:PORT] [--threads {}] [--tap-max N] [--check-config]",
         phrases::RE_WINDOW,
         DEFAULT_MAX_DECODED,
-        DEFAULT_STATS_INTERVAL,
         DEFAULT_THREADS
     );
     std::process::exit(2);
 }
 
-/// Value of numeric flag `flag`; exits on a malformed number.
-fn num<T: std::str::FromStr>(flag: &str, v: &str) -> T {
+/// The value `v` of flag `flag` parsed as a `T`; exits on a malformed
+/// value.
+fn parsed<T: std::str::FromStr>(flag: &str, v: &str) -> T {
     v.parse()
         .unwrap_or_else(|_| die(&format!("bad {flag}: {v}")))
 }
@@ -335,8 +356,7 @@ struct Opts {
     lists: ListOpts,
     events: String,
     max_decoded: usize,
-    stats_interval: u64,
-    stats_json: bool,
+    metrics_listen: Option<SocketAddr>,
     threads: usize,
     tap_max: Option<u32>,
     check_config: bool,
@@ -344,29 +364,28 @@ struct Opts {
 
 fn parse_args(args: &[String]) -> Opts {
     let (mut listen, mut pm_file, mut re_file, mut re_window) = (None, None, None, None);
-    let (mut pm_icase, mut re_icase, mut stats_json) = (false, false, false);
+    let (mut pm_icase, mut re_icase) = (false, false);
     let mut check_config = false;
     let mut events = "-".to_string();
-    let (mut max_decoded, mut stats_interval, mut threads) =
-        (DEFAULT_MAX_DECODED, DEFAULT_STATS_INTERVAL, DEFAULT_THREADS);
-    let mut tap_max = None;
+    let (mut max_decoded, mut threads) = (DEFAULT_MAX_DECODED, DEFAULT_THREADS);
+    let (mut tap_max, mut metrics_listen) = (None, None);
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let mut val = || it.next().unwrap_or_else(|| usage()).clone();
         match flag.as_str() {
             "--pm-icase" => pm_icase = true,
             "--re-icase" => re_icase = true,
-            "--stats-json" => stats_json = true,
             "--check-config" => check_config = true,
             "--listen" => listen = Some(val()),
             "--pm-file" => pm_file = Some(val()),
             "--re-file" => re_file = Some(val()),
-            "--re-window" => re_window = Some(num(flag, &val())),
+            "--re-window" => re_window = Some(parsed(flag, &val())),
             "--events" => events = val(),
-            "--max-decoded" => max_decoded = num(flag, &val()),
-            "--stats-interval" => stats_interval = num(flag, &val()),
-            "--threads" => threads = num(flag, &val()),
-            "--tap-max" => tap_max = Some(num(flag, &val())),
+            "--max-decoded" => max_decoded = parsed(flag, &val()),
+            // an IP literal and a port only: no DNS, no unix socket
+            "--metrics-listen" => metrics_listen = Some(parsed(flag, &val())),
+            "--threads" => threads = parsed(flag, &val()),
+            "--tap-max" => tap_max = Some(parsed(flag, &val())),
             _ => usage(),
         }
     }
@@ -398,8 +417,7 @@ fn parse_args(args: &[String]) -> Opts {
         },
         events,
         max_decoded,
-        stats_interval,
-        stats_json,
+        metrics_listen,
         threads,
         tap_max,
         check_config,
@@ -414,8 +432,9 @@ fn parse_args(args: &[String]) -> Opts {
 /// for appending and closes it, except a FIFO, never opened. The listen
 /// address is not looked at: the SDK has no parser to check its syntax
 /// with, and binding it, even to test it, would disturb a running
-/// agent's socket. Checks run as the user running this, so run it as
-/// the service user.
+/// agent's socket; --metrics-listen likewise (a running agent holds the
+/// port, so a bind would fail), its syntax is checked by the parse.
+/// Checks run as the user running this, so run it as the service user.
 fn check_config(o: &Opts) -> ! {
     let (m, _) = phrases::load(o.pm_file.as_deref(), o.re_file.as_deref(), &o.lists)
         .unwrap_or_else(|e| die(&e));
@@ -560,6 +579,36 @@ fn access(path: &Path, mode: libc::c_int) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Serve `/metrics` on `l` from a thread of its own; returns the
+/// address it serves on.
+fn start_metrics(
+    l: TcpListener,
+    counts: CountersHandle,
+    lists: ListHandle,
+    server: Arc<ServerStats>,
+) -> SocketAddr {
+    let at = l
+        .local_addr()
+        .unwrap_or_else(|e| fail(&format!("--metrics-listen: {e}")));
+    let (l1, l2) = (lists.clone(), lists.clone());
+    let registry = metrics::registry(metrics::Inputs {
+        counters: Box::new(move || counts.counters()),
+        server,
+        write_errors: Box::new(|| WRITE_ERRORS.load(Relaxed)),
+        reloads: Box::new(move || l1.reload_counts().0),
+        reload_errors: Box::new(move || l2.reload_counts().1),
+        // the current list's: a reload changes the entries
+        pattern_hits: metrics::pattern_hits(lists),
+    });
+    // not on the runtime: sinks saturate it exactly when the metrics
+    // matter; process exit ends the thread
+    std::thread::Builder::new()
+        .name("metrics".into())
+        .spawn(move || metrics::serve(l, registry))
+        .unwrap_or_else(|e| fail(&format!("metrics thread: {e}")));
+    at
+}
+
 fn main() {
     let args: Vec<String> = std::env::args_os()
         .skip(1)
@@ -590,6 +639,11 @@ fn main() {
         Box::new(open_events(&o.events).unwrap_or_else(|e| fail(&format!("{}: {e}", o.events))))
     };
     let path = (o.events != "-").then(|| o.events.clone());
+    // bound before the agent listens: a bad address exits before nginx
+    // can connect
+    let metrics_listener = o.metrics_listen.map(|a| {
+        TcpListener::bind(a).unwrap_or_else(|e| fail(&format!("--metrics-listen {a}: {e}")))
+    });
     let writer = std::thread::spawn(move || {
         let mut w = BufWriter::new(out);
         loop {
@@ -617,10 +671,17 @@ fn main() {
                 }
             }
         }
+        // the last try for bytes an earlier flush left buffered, counted
+        // like any other; into_parts then drops them, where dropping the
+        // BufWriter would try once more uncounted
+        if let Err(e) = w.flush() {
+            write_failed(e);
+        }
+        drop(w.into_parts());
     });
 
     let watch = Watch::new(m, o.max_decoded, tx);
-    // the stats and the reload thread need the counters and the list
+    // the metrics and the reload thread need the counters and the list
     // only: a Watch kept here would keep the event queue open, and the
     // writer could never be joined
     let counts = watch.counters_handle();
@@ -638,42 +699,7 @@ fn main() {
     let mut srv = Server::new(watch);
     srv.agent_id = "leak-watch/1.0".into();
     srv.max_tap_streams = o.tap_max;
-    let stats = srv.stats();
-    let stats_json = o.stats_json;
-    let final_counts = counts.clone();
-    let stats_line = move || {
-        let _said = SAID.lock().unwrap_or_else(PoisonError::into_inner);
-        let (c, (reloads, reload_errors), skipped, errors, lost) = (
-            counts.counters(),
-            lists.reload_counts(),
-            stats.taps_skipped(),
-            WRITE_ERRORS.load(Relaxed),
-            LOST.load(Relaxed),
-        );
-        if !stats_json {
-            say!(
-                "leak_watch: stats {c} reloads={reloads} reload_errors={reload_errors} \
-                 taps_skipped={skipped} write_errors={errors} lost={lost}"
-            );
-            return;
-        }
-        let mut v = c.json();
-        v["ts"] = watch::now().into();
-        v["reloads"] = reloads.into();
-        v["reload_errors"] = reload_errors.into();
-        v["taps_skipped"] = skipped.into();
-        v["write_errors"] = errors.into();
-        v["lost"] = lost.into();
-        // the entries of the current list that hit so far, in list order
-        v["pattern_hits"] = lists
-            .pattern_hits()
-            .into_iter()
-            .filter(|(_, n)| *n > 0)
-            .map(|(p, n)| serde_json::json!({"matched": p, "hits": n}))
-            .collect::<Vec<_>>()
-            .into();
-        say!("{}", watch::json_line(&v));
-    };
+    let metrics_at = metrics_listener.map(|l| start_metrics(l, counts.clone(), lists, srv.stats()));
 
     // a small fixed runtime: the default (a thread per core) mostly
     // burns CPU parking and stealing at this per-stream cost
@@ -682,21 +708,12 @@ fn main() {
         .enable_all()
         .build()
         .unwrap_or_else(|e| fail(&format!("runtime: {e}")));
-    let periodic = stats_line.clone();
+    let metrics_note = metrics_at
+        .map(|a| format!(", metrics on http://{a}/metrics"))
+        .unwrap_or_default();
     rt.block_on(async move {
-        if o.stats_interval > 0 {
-            let every = Duration::from_secs(o.stats_interval);
-            tokio::spawn(async move {
-                let mut t = tokio::time::interval(every);
-                t.tick().await;
-                loop {
-                    t.tick().await;
-                    periodic();
-                }
-            });
-        }
         say!(
-            "leak_watch: listening on {} ({npat} {kind} patterns)",
+            "leak_watch: listening on {} ({npat} {kind} patterns){metrics_note}",
             o.listen
         );
         tokio::select! {
@@ -720,23 +737,24 @@ fn main() {
     if finished && writer.join().is_err() {
         fail("the event writer panicked");
     }
-    if !finished {
-        // every hit is in: the sinks are gone with the runtime
-        let c = final_counts.counters();
-        let queued = c.hits - c.events_dropped;
-        LOST.store(queued.saturating_sub(WRITTEN.load(Relaxed)), Relaxed);
-    }
     // a reload past its last stop check has said what it did once SAID
     // is free; no reload takes effect after that
     drop(SAID.lock().unwrap_or_else(PoisonError::into_inner));
-    if o.stats_interval > 0 {
-        stats_line();
-    }
     if !finished {
-        say!(
-            "leak_watch: the event writer did not finish; at most {} events lost",
-            LOST.load(Relaxed)
-        );
+        // every hit is in: the sinks are gone with the runtime
+        let c = counts.counters();
+        let queued = c.hits - c.events_dropped;
+        // events possibly lost: the ones still queued, plus the
+        // writer's unfinished batch (some of which may have reached
+        // the output)
+        let lost = queued.saturating_sub(WRITTEN.load(Relaxed));
+        // the one count /metrics cannot report: the process is ending
+        if lost > 0 {
+            say!("leak_watch: the event writer did not finish; at most {lost} events lost");
+        } else {
+            // stuck with nothing queued (in a SIGHUP reopen, say)
+            say!("leak_watch: the event writer did not finish in time");
+        }
         std::process::exit(1);
     }
 }

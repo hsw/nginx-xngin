@@ -11,14 +11,16 @@
 //! engine sends it whatever `xngin_header_include`/`exclude` say). A
 //! body without one (an upstream that compresses without saying so, or
 //! a `proxy_hide_header Content-Encoding`) that starts with the gzip or
-//! zstd magic is decoded as such (`sniffed`); `no_encoding` counts taps
-//! without the header. Exactly one coding is decoded: a list (`gzip,
-//! br`, or repeated header lines) is `unsupported` and not scanned.
+//! zstd magic is decoded as such (`sniffed`), as is one whose single
+//! header value is empty; `no_encoding` counts both. Exactly one coding
+//! is decoded: a list (`gzip, br`, or repeated header lines) is
+//! `unsupported` and not scanned.
 //!
 //! Sinks run inline on the connection's read loop: the work per frame
 //! is a decode step and a scan, and an event is handed to the writer
-//! thread with `try_send`. A full queue drops the event (counted in
-//! `events_dropped`); the sink never waits.
+//! thread with `try_send`. A full queue, or a writer that is gone (its
+//! receiver dropped), drops the event (counted in `events_dropped`);
+//! the sink never waits.
 //!
 //! The list lives in a [`ListHandle`] slot that a reload can swap. A
 //! sink takes the list once, when its tap starts, and keeps it to the
@@ -27,7 +29,6 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::fmt;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use std::sync::mpsc::SyncSender;
@@ -41,7 +42,7 @@ use xngin_rs::{AgentHandler, BodySink, Flow, NotifyView, Request, ValueRef, Verd
 
 use crate::phrases::{compile, ListKind, ListOpts, Matcher, Scan};
 
-/// A snapshot of the counters (see the README's Stats).
+/// A snapshot of the counters (exported by `metrics.rs`).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Counters {
     /// taps that ended: last frame, hit, cap, decode end or unsupported
@@ -50,62 +51,26 @@ pub struct Counters {
     /// of those, bodies not scanned whole: the engine cut the tap, or
     /// decoded output went past --max-decoded
     pub truncated: u64,
-    /// coded bodies corrupt after some output (not a cut tap)
+    /// coded bodies corrupt after some output (a cut tap only when the
+    /// corruption shows inside a frame, before the engine's flag)
     pub decode_partial: u64,
-    /// coded bodies corrupt before any output (not a cut tap)
+    /// coded bodies corrupt before any output (likewise)
     pub decode_error: u64,
     /// responses with a list of codings or an unknown one, not scanned
     pub unsupported: u64,
-    /// taps without Content-Encoding, counted when the tap starts
+    /// taps without Content-Encoding or with one empty value, counted
+    /// when the tap starts
     pub no_encoding: u64,
     /// of those, bodies decoded by their magic bytes
     pub sniffed: u64,
     /// hits, logged or dropped
     pub hits: u64,
-    /// events lost to a full queue
+    /// events lost to a full queue or a writer that is gone (its
+    /// receiver dropped)
     pub events_dropped: u64,
     /// taps whose sink was dropped before their end (ABORT, a repeated
     /// NOTIFY, a lost conn, shutdown): not in `responses`
     pub aborted: u64,
-}
-
-impl Counters {
-    /// The counters as a JSON object, keyed as in the stats line.
-    pub fn json(&self) -> Value {
-        json!({
-            "responses": self.responses,
-            "truncated": self.truncated,
-            "decode_partial": self.decode_partial,
-            "decode_error": self.decode_error,
-            "unsupported": self.unsupported,
-            "no_encoding": self.no_encoding,
-            "sniffed": self.sniffed,
-            "hits": self.hits,
-            "events_dropped": self.events_dropped,
-            "aborted": self.aborted,
-        })
-    }
-}
-
-impl fmt::Display for Counters {
-    /// `name=value` pairs, for the stats line.
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "responses={} truncated={} decode_partial={} decode_error={} unsupported={} \
-             no_encoding={} sniffed={} hits={} events_dropped={} aborted={}",
-            self.responses,
-            self.truncated,
-            self.decode_partial,
-            self.decode_error,
-            self.unsupported,
-            self.no_encoding,
-            self.sniffed,
-            self.hits,
-            self.events_dropped,
-            self.aborted
-        )
-    }
 }
 
 /// The live counters, one atomic per [`Counters`] field.
@@ -634,7 +599,7 @@ fn lossy(b: Option<&[u8]>) -> Cow<'_, str> {
     String::from_utf8_lossy(b.unwrap_or(b""))
 }
 
-pub fn now() -> f64 {
+fn now() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
@@ -644,7 +609,7 @@ pub fn now() -> f64 {
 /// One JSON line. serde_json escapes quotes, backslashes and control
 /// characters; U+0085, U+2028 and U+2029 are escaped as well, since
 /// some JSON-lines readers split lines on them.
-pub fn json_line(v: &Value) -> String {
+fn json_line(v: &Value) -> String {
     let s = v.to_string();
     if !s.contains(['\u{85}', '\u{2028}', '\u{2029}']) {
         return s;
@@ -742,7 +707,9 @@ impl Sink {
         }
         match o {
             // a cut tap ends a coded stream mid-way, before or after some
-            // output: truncated, not partial or error
+            // output: truncated, not partial or error. Only known at
+            // finish: a stream found corrupt in a chunk (the last frame's
+            // included) ends here with engine_cut false
             Outcome::Partial if !engine_cut => inc(&c.decode_partial),
             Outcome::Error if !engine_cut => inc(&c.decode_error),
             _ => {}

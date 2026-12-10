@@ -1,7 +1,8 @@
 """nginx + xngin (async response tap) + the leak_watch example agent end
 to end: phrases (--pm-file) or regexes (--re-file) found in tapped
 response bodies, any Content-Encoding, one JSON event line per hit.
-The agent only watches: every response reaches the client as is."""
+The agent only watches: every response reaches the client as is. Its
+counters are read from --metrics-listen's /metrics."""
 
 import errno
 import gzip
@@ -9,6 +10,7 @@ import json
 import os
 import pathlib
 import re
+import select
 import shutil
 import signal
 import socket
@@ -17,10 +19,12 @@ import sys
 import tempfile
 import threading
 import time
+import weakref
 
 import pytest
 
-from resp_tap_util import FRAME, Backend, raw_get
+import stacklib
+from resp_tap_util import FRAME, Backend, prom_parse, raw_get
 
 ALLOW = {"default": {"action": "allow"}, "rules": []}
 
@@ -148,18 +152,31 @@ def _pm_routes(codecs):
     return r
 
 
-def _start(stack, tmp_path, binary, be, flag, text, extra=(), wrap=()):
-    """`wrap`: argv in front of the agent's (a launcher that execs it)"""
+# the /metrics port each stack's agent was given (_start's `metrics`)
+_GIVEN_PORT = weakref.WeakKeyDictionary()
+
+
+def _start(stack, tmp_path, binary, be, flag, text, extra=(), wrap=(),
+           loc_extra="", metrics=0):
+    """`wrap`: argv in front of the agent's (a launcher that execs it).
+    `metrics`: the loopback port of the agent's /metrics (see _metrics),
+    0 for one the agent picks and names on stderr, None for no
+    --metrics-listen"""
     lst = tmp_path / "list.txt"
     lst.write_text(text)
     ev = tmp_path / "events.jsonl"
+    m = () if metrics is None else ("--metrics-listen",
+                                    f"127.0.0.1:{metrics}")
     s = stack(agents_rules=[ALLOW],
               go_agent=[*wrap, binary, "--listen", "{listen}", flag, str(lst),
-                        "--events", str(ev), "--stats-interval", "1",
-                        *extra],
+                        "--events", str(ev), *m, *extra],
               loc_blocks=(f"location /w/ {{ {LOC}\n    "
-                          f"proxy_pass http://127.0.0.1:{be.port}/; }}\n"))
-    return s.start(), ev
+                          f"proxy_pass http://127.0.0.1:{be.port}/; }}\n"
+                          + loc_extra))
+    s = s.start()
+    if metrics:
+        _GIVEN_PORT[s] = metrics
+    return s, ev
 
 
 def _events(ev, n, timeout=5.0):
@@ -187,32 +204,52 @@ def _log(s):
         return f.read()
 
 
-def _stats_lines(s):
-    """the agent's complete stats lines so far, text or JSON"""
-    return [x for x in _log(s).splitlines(keepends=True)
-            if x.endswith("\n") and (x.startswith("leak_watch: stats ")
-                                     or x.startswith("{"))]
+def _metrics_port(s):
+    """the port of the agent's /metrics: the one _start was given, or
+    the one its startup line names (`s` as in _log)"""
+    if not isinstance(s, (str, os.PathLike)) and s in _GIVEN_PORT:
+        return _GIVEN_PORT[s]
+    m = re.search(r"metrics on http://127\.0\.0\.1:(\d+)/metrics\n",
+                  _log(s))
+    assert m, _log(s)[-2000:]
+    return int(m[1])
+
+
+def _metrics(s):
+    """the agent's /metrics, parsed strictly (prom_parse)"""
+    st, h, body, _ = raw_get(_metrics_port(s), "/metrics")
+    assert st == 200, (st, body[:300])
+    assert h["content-type"] == "text/plain; version=0.0.4; charset=utf-8", h
+    return prom_parse(body.decode())
+
+
+def _flat(fams):
+    """{short name: value} of the families without labels, the prefix
+    (leak_watch_, xngin_rs_) and _total dropped: responses, hits,
+    reloads, taps_skipped, conns_open, ..."""
+    out = {}
+    for name, f in fams.items():
+        m = re.fullmatch(r"(?:leak_watch|xngin_rs)_(\w+?)(?:_total)?", name)
+        if m and list(f["samples"]) == [()]:
+            out[m[1]] = f["samples"][()]
+    return out
 
 
 def _stats(s):
-    """the agent's last complete stats line (ending in a newline) as
-    {counter: value}, {} before one: a line caught mid-write is ignored"""
-    lines = [x for x in _stats_lines(s) if not x.startswith("{")]
-    if not lines:
-        return {}
-    return {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", lines[-1])}
+    """the agent's counters now, as {short name: value} (see _flat)"""
+    return _flat(_metrics(s))
 
 
-def _wait_stats(s, want, timeout=10.0, read=_stats):
-    """the stats `read` gives (`_stats_json`: the JSON line) once every
-    counter in `want` reached its value (or at the timeout)"""
+def _wait_stats(s, want, timeout=10.0):
+    """the counters once every one in `want` reached its value (or at
+    the timeout)"""
     end = time.time() + timeout
-    st = read(s)
+    st = _stats(s)
     while time.time() < end:
-        st = read(s)
-        if st and all(st.get(k, -1) >= v for k, v in want.items()):
+        if all(st.get(k, -1) >= v for k, v in want.items()):
             break
         time.sleep(0.2)
+        st = _stats(s)
     return st
 
 
@@ -419,6 +456,19 @@ def _startup_errors(tmp_path):
         (("--pm-file", str(pm), "--max-decoded", "0"), ["--max-decoded"]),
         (("--pm-file", str(pm), "--max-decoded", "abc"), ["--max-decoded"]),
         (("--pm-file", str(pm), "--no-such-flag", "1"), ["usage"]),
+        # gone: /metrics replaced the stats line
+        (("--pm-file", str(pm), "--stats-interval", "1"), ["usage"]),
+        (("--pm-file", str(pm), "--stats-json"), ["usage"]),
+        # an IP literal and a port: no name, no default port, no socket
+        (("--pm-file", str(pm), "--metrics-listen", "localhost:9464"),
+         ["bad --metrics-listen: localhost:9464"]),
+        (("--pm-file", str(pm), "--metrics-listen", "127.0.0.1"),
+         ["bad --metrics-listen"]),
+        (("--pm-file", str(pm), "--metrics-listen", ":9464"),
+         ["bad --metrics-listen"]),
+        (("--pm-file", str(pm), "--metrics-listen",
+          f"unix:{tmp_path}/m.sock"), ["bad --metrics-listen"]),
+        (("--pm-file", str(pm), "--metrics-listen"), ["usage"]),
     ]
 
 
@@ -450,6 +500,16 @@ def test_startup_errors(tmp_path, sock_dir, leak_watch_bin):
         r = _run(sock_dir, leak_watch_bin, *args)
         assert r.returncode == 1, (args, r.returncode, r.stderr)
         assert str(nodir) in r.stderr, (args, r.stderr)
+    # a --metrics-listen address in use: exit 1 before the agent listens
+    with socket.socket() as held:
+        held.bind(("127.0.0.1", 0))
+        held.listen()
+        at = "127.0.0.1:%d" % held.getsockname()[1]
+        r = _run(sock_dir, leak_watch_bin, "--pm-file", str(pm),
+                 "--metrics-listen", at)
+        assert r.returncode == 1, (r.returncode, r.stderr)
+        assert f"--metrics-listen {at}" in r.stderr, r.stderr
+        assert not (sock_dir / "lw.sock").exists()
     # stderr a pipe nobody reads: the message is lost, the exit status
     # is not (a panicking eprintln! exits 101)
     rd, wr = os.pipe()
@@ -499,7 +559,7 @@ def test_check_config(tmp_path, sock_dir, leak_watch_bin):
         "Traceback (most recent call last)") - 1)), m.group(0)
     assert m.group(5) in ("packed", "automaton") and not m.group(6), m[0]
     m = _check_ok(_check(sock_dir, leak_watch_bin, "--re-file", str(re_ok),
-                         "--re-icase", "--stats-json"))
+                         "--re-icase", "--threads", "3"))
     assert m.group(1, 2) == ("2", "re") and not m.group(4), m.group(0)
     assert 0 < int(m.group(3)) < 4096, m.group(0)
     m = _check_ok(_check(sock_dir, leak_watch_bin, "--re-file", str(re_ok),
@@ -733,15 +793,21 @@ def test_check_config_permissions(tmp_path, sock_dir, leak_watch_bin):
 def test_check_config_leaves_the_listen_socket(tmp_path, sock_dir,
                                                leak_watch_bin):
     """--check-config with the arguments of a running agent: its socket
-    stays as it is and still accepts"""
+    stays as it is and still accepts; its --metrics-listen port, held,
+    is not bound (a start would fail on it)"""
     pm = tmp_path / "pm.txt"
     pm.write_text(PM)
     path = sock_dir / "lw.sock"
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv, \
+            socket.socket() as held:
         srv.bind(str(path))
         srv.listen(4)
+        held.bind(("127.0.0.1", 0))
+        held.listen()
+        at = "127.0.0.1:%d" % held.getsockname()[1]
         ino = path.stat().st_ino
-        _check_ok(_check(sock_dir, leak_watch_bin, "--pm-file", str(pm)))
+        _check_ok(_check(sock_dir, leak_watch_bin, "--pm-file", str(pm),
+                         "--metrics-listen", at))
         assert path.stat().st_ino == ino
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c:
             c.connect(str(path))
@@ -798,8 +864,7 @@ def test_stop_writes_every_queued_event(stack, tmp_path, leak_watch_bin,
     try:
         s, rd = _stalled_writer(stack, tmp_path, leak_watch_bin, be, n)
         proc = s.agents[0].proc
-        # a tap held open mid-body: the stop aborts it, so only a stats
-        # line printed after the stop counts it
+        # a tap held open mid-body: the stop aborts it
         t = threading.Thread(target=raw_get, args=(s.listen_port, "/w/open"),
                              kwargs=dict(headers=HOST, timeout=15))
         t.start()
@@ -810,18 +875,19 @@ def test_stop_writes_every_queued_event(stack, tmp_path, leak_watch_bin,
         assert _stats(s)["aborted"] == 0
         proc.send_signal(sig)
         # unread, the FIFO keeps the writer blocked: the agent waits for
-        # it instead of exiting with events still queued
-        time.sleep(1.0)
+        # it instead of exiting with events still queued, and /metrics
+        # still answers meanwhile, with the open tap counted aborted
+        st = _wait_stats(s, {"aborted": 1})
+        assert (st["hits"], st["events_dropped"], st["write_errors"],
+                st["aborted"]) == (n, 0, 0, 1), st
         assert proc.poll() is None, "exited before writing its events"
         lines = _read_all(rd).decode().splitlines()
         assert proc.wait(timeout=10) == 0
         assert len(lines) == n, len(lines)
         assert all(json.loads(x)["matched"] == "SQL syntax error"
                    for x in lines)
-        # the last stats line comes after the writer is done
-        st = _stats(s)
-        assert (st["hits"], st["events_dropped"], st["write_errors"],
-                st["lost"], st["aborted"]) == (n, 0, 0, 0, 1), st
+        # nothing lost: no warning
+        assert "events lost" not in _log(s), _log(s)
     finally:
         gate.set()
         if t is not None:
@@ -855,13 +921,18 @@ def test_stop_gives_up_on_a_stuck_writer(stack, tmp_path, leak_watch_bin,
         took = time.time() - t0
         assert ((took < 2.0) if second is not None
                 else (4.5 < took < 6.5)), took
-        st = _stats(s)
-        assert st["hits"] == n and 0 < st["lost"] <= n, st
+        # the exit's one warning counts the events possibly lost
+        warn = re.findall(r"the event writer did not finish; at most "
+                          r"(\d+) events lost\n", _log(s))
+        assert len(warn) == 1, _log(s)[-2000:]
+        assert "did not finish in time" not in _log(s)
+        lost = int(warn[0])
+        assert 0 < lost <= n, lost
         # lost is an upper bound: what reached the pipe plus what was
         # counted lost covers every event (a batch half in the pipe
         # counts as lost whole)
         whole = [x for x in _read_all(rd).split(b"\n")[:-1]]
-        assert len(whole) + st["lost"] >= n, (len(whole), st)
+        assert len(whole) + lost >= n, (len(whole), lost)
     finally:
         if rd is not None:
             os.close(rd)
@@ -870,8 +941,8 @@ def test_stop_gives_up_on_a_stuck_writer(stack, tmp_path, leak_watch_bin,
 
 def test_stop_bounded_with_stderr_stuck(stack, tmp_path, leak_watch_bin):
     """events (stdout) and stderr share a pipe nobody reads: the stop
-    diagnostic and the stats lines block as well as the writer, yet the
-    agent exits 1 within the stop's bound"""
+    diagnostic and the lost-events warning block as well as the writer,
+    yet the agent exits 1 within the stop's bound"""
     n = 400
     be = Backend({"/p": _route("text/html", _page(b"SQL syntax error"))})
     out = tmp_path / "out.fifo"
@@ -892,6 +963,40 @@ def test_stop_bounded_with_stderr_stuck(stack, tmp_path, leak_watch_bin):
         assert time.time() - t0 < 6.5, time.time() - t0
     finally:
         os.close(rd)
+        be.close()
+
+
+def test_stop_gives_up_on_a_writer_stuck_reopening(stack, tmp_path,
+                                                   leak_watch_bin):
+    """the writer is stuck with nothing queued: a SIGHUP reopens an
+    --events FIFO nobody reads any more, and the open blocks. The stop
+    gives up after 5 s and exits 1 with a warning that counts nothing"""
+    be = Backend({"/p": _route("text/html", _page(b"nothing here"))})
+    ev = tmp_path / "events.jsonl"
+    os.mkfifo(ev)
+    rd = os.open(ev, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        s, _ = _start(stack, tmp_path, leak_watch_bin, be, "--pm-file", PM)
+        proc = s.agents[0].proc
+        # the agent opened the FIFO at startup; with no reader left its
+        # reopen blocks
+        os.close(rd)
+        rd = None
+        proc.send_signal(signal.SIGHUP)
+        time.sleep(0.5)             # the writer looks every 100 ms
+        assert proc.poll() is None
+        t0 = time.time()
+        proc.send_signal(signal.SIGTERM)
+        assert proc.wait(timeout=8) == 1
+        took = time.time() - t0
+        assert 4.5 < took < 6.5, took
+        log = _log(s)
+        assert "events lost" not in log, log[-2000:]
+        assert log.count("the event writer did not finish in time\n") == 1, \
+            log[-2000:]
+    finally:
+        if rd is not None:
+            os.close(rd)
         be.close()
 
 
@@ -939,7 +1044,9 @@ def test_sighup_reopens_events(stack, tmp_path, leak_watch_bin):
               for u in ("/a", "/b")}
     be = Backend(routes)
     try:
-        s, ev = _start(stack, tmp_path, leak_watch_bin, be, "--pm-file", PM)
+        # the default: no --metrics-listen, the taps scanned all the same
+        s, ev = _start(stack, tmp_path, leak_watch_bin, be, "--pm-file", PM,
+                       metrics=None)
         assert raw_get(s.listen_port, "/w/a", headers=HOST)[0] == 200
         assert [e["uri"] for e in _events(ev, 1)] == ["/w/a"]
         old = tmp_path / "events.jsonl.1"
@@ -954,6 +1061,98 @@ def test_sighup_reopens_events(stack, tmp_path, leak_watch_bin):
         assert [json.loads(x)["uri"] for x in
                 old.read_text().splitlines()] == ["/w/a"]
         assert s.agents[0].proc.poll() is None
+        assert "metrics on " not in _log(s), _log(s)
+    finally:
+        be.close()
+
+
+# Run argv[2:] with files capped at argv[1] bytes (a write past the cap
+# fails with EFBIG: SIGXFSZ is ignored, and stays ignored across exec).
+_FSIZE_CAP = (
+    "import os, resource, signal, sys\n"
+    "signal.signal(signal.SIGXFSZ, signal.SIG_IGN)\n"
+    "n = int(sys.argv[1])\n"
+    "resource.setrlimit(resource.RLIMIT_FSIZE, (n, n))\n"
+    "os.execv(sys.argv[2], sys.argv[2:])\n")
+
+
+def _held(proc, path):
+    """the fds of `proc` open on `path` (a deleted file's link ends in
+    ' (deleted)')"""
+    d = f"/proc/{proc.pid}/fd"
+    out = []
+    for fd in os.listdir(d):
+        try:
+            link = os.readlink(os.path.join(d, fd))
+        except FileNotFoundError:
+            continue
+        if link == str(path) or link == f"{path} (deleted)":
+            out.append(fd)
+    return out
+
+
+@pytest.mark.parametrize("how", ["renamed", "deleted", "split"])
+def test_sighup_moves_events_a_flush_could_not_write(stack, tmp_path,
+                                                     leak_watch_bin, how):
+    """a rotation while the events file is full (at its size cap): the
+    event the writer still buffers cannot be flushed to it, so the SIGHUP
+    counts the failed flush in write_errors and writes the event to the
+    new file, and the agent lets go of the old one. `deleted`: the
+    rotation removes the full file too (a compressing logrotate); the
+    agent holds no fd to it, so its space is freed. `split`: the file
+    had room for the first bytes of the line only; the rest starts the
+    new file, nothing lost or written twice"""
+    cap = 16384
+    room = 10 if how == "split" else 0
+    routes = {u: _route("text/html", _page(b"SQL syntax error"))
+              for u in ("/a", "/b")}
+    be = Backend(routes)
+    try:
+        ev = tmp_path / "events.jsonl"
+        ev.write_bytes(b"\n" * (cap - room))   # the next write fails
+        s, _ = _start(stack, tmp_path, leak_watch_bin, be, "--pm-file", PM,
+                      wrap=(sys.executable, "-I", "-c", _FSIZE_CAP,
+                            str(cap)))
+        proc = s.agents[0].proc
+        assert raw_get(s.listen_port, "/w/a", headers=HOST)[0] == 200
+        # the batch's flush failed once; the event (the part the file
+        # did not take) stays buffered
+        st = _wait_stats(s, {"write_errors": 1, "hits": 1})
+        assert (st["write_errors"], st["hits"]) == (1, 1), st
+        assert ev.stat().st_size == cap
+        old = tmp_path / "events.jsonl.1"
+        os.rename(ev, old)
+        assert _held(proc, old)
+        head = old.read_bytes()[cap - room:]
+        if how == "deleted":
+            os.unlink(old)
+        proc.send_signal(signal.SIGHUP)
+        # the reopen's flush fails too: counted, and the event goes on
+        # in the new file
+        end = time.time() + 5
+        while time.time() < end and not (
+                ev.exists() and ev.read_bytes().endswith(b"\n")):
+            time.sleep(0.05)
+        line = head + ev.read_bytes()
+        assert line.count(b"\n") == 1 and line.endswith(b"\n"), \
+            (line[:300], _log(s)[-2000:])
+        assert json.loads(line)["uri"] == "/w/a"
+        st = _wait_stats(s, {"write_errors": 2})
+        assert st["write_errors"] == 2, st
+        assert "did not flush; writing them to the new file" in \
+            _log(s), _log(s)[-2000:]
+        assert _held(proc, old) == []
+        if how != "deleted":
+            assert old.stat().st_size == cap
+        assert raw_get(s.listen_port, "/w/b", headers=HOST)[0] == 200
+        end = time.time() + 5
+        while time.time() < end and ev.read_bytes().count(b"\n") < 2:
+            time.sleep(0.05)
+        rest = ev.read_bytes()[len(line) - room:]
+        assert json.loads(rest)["uri"] == "/w/b", rest[:300]
+        st = _wait_stats(s, {"hits": 2})
+        assert (st["write_errors"], st["hits"]) == (2, 2), st
+        assert proc.poll() is None
     finally:
         be.close()
 
@@ -969,8 +1168,7 @@ def test_signals_during_startup(tmp_path, sock_dir, leak_watch_bin):
     os.mkfifo(pm)
     proc = subprocess.Popen(
         _argv(sock_dir, leak_watch_bin, "--pm-file", str(pm),
-              "--events", str(tmp_path / "ev.jsonl"),
-              "--stats-interval", "0"),
+              "--events", str(tmp_path / "ev.jsonl")),
         stderr=subprocess.PIPE, text=True)
     try:
         # opening the FIFO blocks the load until the list is written
@@ -990,6 +1188,45 @@ def test_signals_during_startup(tmp_path, sock_dir, leak_watch_bin):
         assert [x for x in err.splitlines() if "reload" in x] in \
             ([], [fifo_note]), err
         assert "running list" not in err, err
+        # no --metrics-listen: no metrics address
+        assert "metrics on " not in err, err
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
+def test_metrics_listen_ipv6(tmp_path, sock_dir, leak_watch_bin):
+    """--metrics-listen takes an IPv6 literal in brackets: the startup
+    line names the address, and /metrics answers on it"""
+    try:
+        with socket.socket(socket.AF_INET6) as t:
+            t.bind(("::1", 0))
+    except OSError as e:
+        pytest.skip(f"no IPv6 loopback: {e}")
+    pm = tmp_path / "pm.txt"
+    pm.write_text(PM)
+    proc = subprocess.Popen(
+        [leak_watch_bin, "--listen", f"unix:{sock_dir}/lw.sock",
+         "--pm-file", str(pm), "--events", str(tmp_path / "ev.jsonl"),
+         "--metrics-listen", "[::1]:0"],
+        stderr=subprocess.PIPE, text=True)
+    try:
+        ready, _, _ = select.select([proc.stderr], [], [], 10)
+        assert ready, "no startup line"
+        line = proc.stderr.readline()
+        m = re.search(r"metrics on http://\[::1\]:(\d+)/metrics$", line)
+        assert m, line
+        with socket.create_connection(("::1", int(m[1])), timeout=5) as c:
+            c.sendall(b"GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n")
+            out = b""
+            while d := c.recv(65536):
+                out += d
+        assert out.startswith(b"HTTP/1.1 200 "), out[:200]
+        assert b"\nleak_watch_hits_total 0\n" in out, out[-2000:]
+        proc.send_signal(signal.SIGTERM)
+        _, err = proc.communicate(timeout=10)
+        assert proc.returncode == 0, (proc.returncode, err)
     finally:
         if proc.poll() is None:
             proc.kill()
@@ -1010,7 +1247,7 @@ def test_sighup_during_startup_unchanged_list(tmp_path, sock_dir,
     os.mkfifo(ev)
     log = tmp_path / "agent.log"
     proc = _spawn(sock_dir, leak_watch_bin, log, "--pm-file", str(pm),
-                  "--events", str(ev), "--stats-interval", "1")
+                  "--events", str(ev), "--metrics-listen", "127.0.0.1:0")
     rd = None
     try:
         _wait_caught(proc.pid, [signal.SIGHUP, signal.SIGTERM])
@@ -1019,7 +1256,8 @@ def test_sighup_during_startup_unchanged_list(tmp_path, sock_dir,
         # the SIGHUP also asks for (non-blocking: an agent that exited
         # never opens the write end)
         rd = os.open(ev, os.O_RDONLY | os.O_NONBLOCK)
-        assert "listening on" in _wait_log(log, "listening on"), _log(log)
+        # the whole startup line, /metrics address included
+        assert "/metrics\n" in _wait_log(log, "/metrics\n"), _log(log)
         _quiet_reload(log)
         assert "leak_watch: reload" not in _log(log), _log(log)
         st = _stats(log)
@@ -1043,13 +1281,14 @@ def test_sighup_fifo_list_said_once(tmp_path, sock_dir, leak_watch_bin):
     os.mkfifo(pm)
     log = tmp_path / "agent.log"
     proc = _spawn(sock_dir, leak_watch_bin, log, "--pm-file", str(pm),
-                  "--stats-interval", "1")
+                  "--metrics-listen", "127.0.0.1:0")
     try:
         _wait_caught(proc.pid, [signal.SIGHUP, signal.SIGTERM])
         proc.send_signal(signal.SIGHUP)
         # the load ends only once the list is written
         _write_fifo(pm, proc, PM)
-        assert "listening on" in _wait_log(log, "listening on"), _log(log)
+        # the whole startup line, /metrics address included
+        assert "/metrics\n" in _wait_log(log, "/metrics\n"), _log(log)
         note = (f"leak_watch: reload {pm}: not a regular file; "
                 "list reload needs one\n")
         assert note in _wait_log(log, note), _log(log)
@@ -1083,17 +1322,16 @@ def _wait_log(s, needle, timeout=10.0):
     return log
 
 
-def _quiet_reload(s, timeout=10.0):
-    """after a SIGHUP whose reload says nothing: wait for two more stats
-    lines (--stats-interval 1). Not a strict sync point (the reload
+def _quiet_reload(s, wait=1.5):
+    """after a SIGHUP whose reload says nothing: wait `wait` seconds,
+    scraping /metrics meanwhile. Not a strict sync point (the reload
     runs on a thread of its own), but by then a reload thread that is
     not stuck has long read the file: a line or a counter it should
     not have written would be there"""
-    n = len(_stats_lines(s)) + 2
-    end = time.time() + timeout
-    while len(_stats_lines(s)) < n and time.time() < end:
-        time.sleep(0.1)
-    assert len(_stats_lines(s)) >= n, _log(s)
+    end = time.time() + wait
+    while time.time() < end:
+        _stats(s)
+        time.sleep(0.2)
 
 
 def _wait_caught(pid, sigs, timeout=5.0):
@@ -1297,15 +1535,18 @@ def test_sighup_then_sigterm_stops_promptly(stack, tmp_path, sock_dir,
     0. The SIGHUP is handled before the SIGTERM is sent (its events
     reopen is seen). The reload then most likely is still compiling and
     takes no effect, but nothing here holds it: a reload that took
-    effect first is allowed, with its line before the final stats line
-    that counts it. That a stop keeps a pending reload from taking
-    effect is the Rust reload tests'"""
+    effect first is allowed, its line said before the exit. That a stop
+    keeps a pending reload from taking effect is the Rust reload
+    tests'"""
     be = Backend({"/p": _route("text/html", _page(b"ORA-12345"))})
     try:
         s, ev = _start(stack, tmp_path, leak_watch_bin, be, "--re-file", RE)
         proc = s.agents[0].proc
         assert raw_get(s.listen_port, "/w/p", headers=HOST)[0] == 200
         _settled(s, ev, 1, 1)
+        st = _stats(s)
+        assert (st["events_dropped"], st["reloads"], st["reload_errors"]) \
+            == (0, 0, 0), st
         # the case is what it says: the list compiles, or is too large
         chk = tmp_path / "big.txt"
         chk.write_text(big)
@@ -1329,15 +1570,15 @@ def test_sighup_then_sigterm_stops_promptly(stack, tmp_path, sock_dir,
         log = _log(s)
         assert "SIGTERM, stopping" in log, log
         assert "did not finish" not in log, log
-        # the final stats line, written after the stop
-        st = _stats(s)
-        assert (st["hits"], st["lost"], st["events_dropped"]) == (1, 0, 0), st
+        # the one event in the rotated file, none after it
+        assert ev.read_text() == "", log
+        assert len((tmp_path / "events.jsonl.1").read_text()
+                   .splitlines()) == 1, log
+        # at most the one reload, said before the exit
         said = [x for x in log.splitlines() if "leak_watch: reload" in x]
-        assert len(said) == st["reloads"] + st["reload_errors"] <= 1, \
-            (said, st)
-        assert st["reloads"] == sum("reloaded" in x for x in said), log
-        assert st["reload_errors"] == \
-            sum("keeping the old list" in x for x in said), log
+        assert len(said) <= 1, said
+        assert all("reloaded" in x or "keeping the old list" in x
+                   for x in said), said
     finally:
         be.close()
 
@@ -1381,34 +1622,54 @@ def test_event_write_fails_with_stderr_broken(stack, tmp_path,
                                               leak_watch_bin):
     """an event write fails while stderr is a closed pipe: the failure
     cannot be reported, but the writer lives on, and once the events
-    file takes writes again the next hit's event lands there"""
+    file takes writes again the next hit's event lands there. A stop
+    while writes fail again exits 0 at once: a failed write is counted,
+    it does not hold the writer up"""
     cap = 4096
     routes = {u: _route("text/html", _page(b"SQL syntax error"))
-              for u in ("/a", "/b")}
+              for u in ("/a", "/b", "/c")}
     be = Backend(routes)
     try:
         ev = tmp_path / "events.jsonl"
         ev.write_bytes(b"\n" * cap)        # full: the next write fails
+        # stderr is gone, so the port cannot come from the startup line
         s, _ = _start(stack, tmp_path, leak_watch_bin, be, "--pm-file", PM,
                       wrap=(sys.executable, "-I", "-c", _BROKEN_STDERR,
-                            str(cap)))
+                            str(cap)),
+                      metrics=stacklib.free_port())
         st, _, _, _ = raw_get(s.listen_port, "/w/a", headers=HOST)
         assert st == 200
-        time.sleep(1.0)                    # the writer tries and fails
+        # the writer tried and failed: counted on /metrics
+        st = _wait_stats(s, {"write_errors": 1})
+        assert st.get("write_errors", 0) >= 1 and st["hits"] == 1, st
         assert ev.stat().st_size == cap
         os.truncate(ev, 0)
         st, _, _, _ = raw_get(s.listen_port, "/w/b", headers=HOST)
         assert st == 200
         uris = {e["uri"] for e in _events(ev, 2)}
         assert "/w/b" in uris, (uris, ev.read_bytes()[:200])
-        assert s.agents[0].proc.poll() is None
+        proc = s.agents[0].proc
+        assert proc.poll() is None
+        # full again, to the byte: the next write fails whole
+        errs = _stats(s)["write_errors"]
+        ev.write_bytes(b"\n" * cap)
+        st, _, _, _ = raw_get(s.listen_port, "/w/c", headers=HOST)
+        assert st == 200
+        st = _wait_stats(s, {"write_errors": errs + 1, "hits": 3})
+        assert st["write_errors"] > errs and st["hits"] == 3, st
+        t0 = time.time()
+        proc.send_signal(signal.SIGTERM)
+        assert proc.wait(timeout=10) == 0
+        # well before the 5 s a blocked writer would be given
+        assert time.time() - t0 < 3.0, time.time() - t0
+        assert ev.stat().st_size == cap
     finally:
         be.close()
 
 
-def test_stats_line(stack, tmp_path, leak_watch_bin):
-    """--stats-interval prints the counters, the SDK's skipped taps
-    among them"""
+def test_metrics_counters(stack, tmp_path, leak_watch_bin):
+    """/metrics: the counters, the SDK's among them, every family with
+    HELP and TYPE (prom_parse), process_* on Linux"""
     routes = {"/p": _route("text/html",
                            _page(b"Traceback (most recent call last)"))}
     be = Backend(routes)
@@ -1417,14 +1678,82 @@ def test_stats_line(stack, tmp_path, leak_watch_bin):
         st, _, _, _ = raw_get(s.listen_port, "/w/p", headers=HOST)
         assert st == 200
         assert len(_settled(s, ev, 1, 1)) == 1
-        st = _stats(s)
+        # the tap's slot goes just after its end is counted
+        end = time.time() + 10
+        while True:
+            fams = _metrics(s)
+            st = _flat(fams)
+            if st["taps_open"] == 0 or time.time() > end:
+                break
+            time.sleep(0.05)
         for k in ("truncated", "decode_partial", "decode_error",
                   "unsupported", "sniffed", "events_dropped",
                   "aborted", "reloads", "reload_errors", "taps_skipped",
-                  "write_errors", "lost"):
-            assert st[k] == 0, st
-        assert st["no_encoding"] == 1, st
+                  "write_errors", "tls_errors",
+                  "accept_errors", "protocol_errors", "notify_errors",
+                  "taps_open"):
+            assert st[k] == 0, (k, st)
+        assert (st["no_encoding"], st["taps"]) == (1, 1), st
+        assert st["conns_accepted"] >= 1 and st["conns_open"] >= 1, st
+        # a tap-only agent: no request-stream families
+        assert not [f for f in fams if f.startswith("xngin_rs_requests")]
+        if sys.platform == "linux":
+            assert fams["process_resident_memory_bytes"]["samples"][()] > 0
+            assert "process_cpu_seconds_total" in fams
     finally:
+        be.close()
+
+
+# the engine's own agent metrics, to compare the agent's conns with
+STATUS_LOC = "location = /xstatus { xngin_status prometheus; }\n"
+
+
+def test_metrics_conns_match_engine(stack, tmp_path, leak_watch_bin):
+    """the agent's open conns equal the engine's ready conns to it"""
+    be = Backend({"/p": _route("text/html", _page(b"nothing here"))})
+    try:
+        s, _ = _start(stack, tmp_path, leak_watch_bin, be, "--pm-file", PM,
+                      loc_extra=STATUS_LOC)
+        end = time.time() + 10
+        while True:
+            st, _, body, _ = raw_get(s.listen_port, "/xstatus")
+            assert st == 200, body[:300]
+            conns = prom_parse(body.decode())["xngin_agent_conns"]["samples"]
+            ready = sum(v for k, v in conns.items()
+                        if dict(k)["state"] == "ready")
+            mine = _stats(s)["conns_open"]
+            if (ready > 0 and mine == ready) or time.time() > end:
+                break
+            time.sleep(0.2)
+        assert ready > 0 and mine == ready, (mine, conns)
+    finally:
+        be.close()
+
+
+def test_sigterm_with_a_scrape_held_open(stack, tmp_path, leak_watch_bin):
+    """a scrape conn that never sends its request (and one stuck mid-
+    head) does not delay the stop: exit 0 well before the 5 s conn
+    deadline, with no lost-events warning"""
+    be = Backend({"/p": _route("text/html", _page(b"nothing here"))})
+    held = []
+    try:
+        s, _ = _start(stack, tmp_path, leak_watch_bin, be, "--pm-file", PM)
+        port = _metrics_port(s)
+        for head in (b"", b"GET /metrics HTTP/1.1\r\nHost: x\r\n"):
+            c = socket.create_connection(("127.0.0.1", port), timeout=5)
+            c.sendall(head)
+            held.append(c)
+        # the conns are taken: a scrape still works next to them
+        assert _stats(s)["responses"] == 0
+        proc = s.agents[0].proc
+        t0 = time.time()
+        proc.send_signal(signal.SIGTERM)
+        assert proc.wait(timeout=10) == 0
+        assert time.time() - t0 < 2.0, time.time() - t0
+        assert "events lost" not in _log(s), _log(s)
+    finally:
+        for c in held:
+            c.close()
         be.close()
 
 
@@ -1451,87 +1780,106 @@ def test_empty_bodies_counted(stack, tmp_path, leak_watch_bin):
         be.close()
 
 
-def _stats_json(s):
-    """the agent's last complete JSON stats line, {} before one"""
-    lines = [x for x in _stats_lines(s) if x.startswith("{")]
-    return json.loads(lines[-1]) if lines else {}
-
-
-def test_stats_json(stack, tmp_path, leak_watch_bin):
-    """--stats-json: the stats as one JSON object per line, with the
-    hits of each list entry that hit; no text stats line"""
+def test_metrics_pattern_hits(stack, tmp_path, leak_watch_bin):
+    """leak_watch_pattern_hits_total: absent before the first hit, then
+    one series per list entry that hit; no stats line on stderr"""
     routes = {"/a": _route("text/html", _page(b"SQL syntax error")),
               "/b": _route("text/html",
                            _page(b"Traceback (most recent call last)"))}
     be = Backend(routes)
     try:
-        s, ev = _start(stack, tmp_path, leak_watch_bin, be, "--pm-file", PM,
-                       extra=("--stats-json",))
+        s, ev = _start(stack, tmp_path, leak_watch_bin, be, "--pm-file", PM)
+        fams = _metrics(s)
+        assert "leak_watch_pattern_hits_total" not in fams, fams.keys()
+        assert _flat(fams)["hits"] == 0
         for u in ("/a", "/b", "/a"):
             assert raw_get(s.listen_port, "/w" + u, headers=HOST)[0] == 200
-        end = time.time() + 10
-        st = _stats_json(s)
-        while st.get("responses") != 3 and time.time() < end:
-            time.sleep(0.2)
-            st = _stats_json(s)
-        assert st.get("responses") == 3 and st["hits"] == 3, st
-        assert len(_events(ev, 3)) == 3
-        assert st["pattern_hits"] == [
-            {"matched": "SQL syntax error", "hits": 2},
-            {"matched": "Traceback (most recent call last)", "hits": 1}], st
+        assert len(_settled(s, ev, 3, 3)) == 3
+        fams = _metrics(s)
+        f = fams["leak_watch_pattern_hits_total"]
+        assert f["type"] == "counter", f
+        assert f["samples"] == {
+            (("matched", "SQL syntax error"),): 2,
+            (("matched", "Traceback (most recent call last)"),): 1}, f
+        st = _flat(fams)
         for k in ("truncated", "decode_partial", "decode_error",
                   "unsupported", "sniffed", "events_dropped", "aborted",
                   "reloads", "reload_errors", "taps_skipped",
-                  "write_errors", "lost"):
+                  "write_errors"):
             assert st[k] == 0, (k, st)
-        assert st["no_encoding"] == 3 and st["ts"] > 0, st
-        assert _stats(s) == {}, "a text stats line too"
+        assert st["no_encoding"] == 3, st
+        assert "leak_watch: stats" not in _log(s)
     finally:
         be.close()
 
 
-def test_stats_json_pattern_hits_across_a_reload(stack, tmp_path,
-                                                 leak_watch_bin):
-    """after a reload, `pattern_hits` keeps the count of an entry both
-    lists have, drops an entry the new list lacks, and lists a new one
-    only once it hit"""
+def _pattern_hits(s):
+    """leak_watch_pattern_hits_total as {entry: hits}, {} before a hit"""
+    f = _metrics(s).get("leak_watch_pattern_hits_total")
+    return {dict(k)["matched"]: v for k, v in f["samples"].items()} \
+        if f else {}
+
+
+def test_metrics_across_reloads(stack, tmp_path, leak_watch_bin):
+    """/metrics after a good reload: leak_watch_reloads_total 1, and
+    the pattern hits are the new list's (an entry both lists have keeps
+    its count, one the new list lacks goes, a new one shows once it
+    hit). After a list that does not compile: reload_errors_total 1,
+    the old list still scans and counts"""
     routes = {"/a": _route("text/html", _page(b"SQL syntax error")),
               "/b": _route("text/html",
                            _page(b"Traceback (most recent call last)")),
               "/new": _route("text/html", _page(b"a new leak phrase"))}
     be = Backend(routes)
     try:
-        s, ev = _start(stack, tmp_path, leak_watch_bin, be, "--pm-file", PM,
-                       extra=("--stats-json",))
+        s, ev = _start(stack, tmp_path, leak_watch_bin, be, "--pm-file", PM)
+        proc = s.agents[0].proc
         for u in ("/a", "/b", "/a"):
             assert raw_get(s.listen_port, "/w" + u, headers=HOST)[0] == 200
-        st = _wait_stats(s, {"responses": 3, "hits": 3}, read=_stats_json)
-        assert (st["responses"], st["hits"]) == (3, 3), st
-        assert len(_events(ev, 3)) == 3
+        assert len(_settled(s, ev, 3, 3)) == 3
+        st = _stats(s)
+        assert (st["reloads"], st["reload_errors"]) == (0, 0), st
         lst = tmp_path / "list.txt"
         _replace(lst, "new leak phrase\nSQL syntax error\n")
-        s.agents[0].proc.send_signal(signal.SIGHUP)
+        proc.send_signal(signal.SIGHUP)
         assert f"leak_watch: reloaded {lst}: 2 pm patterns" in \
             _wait_log(s, "leak_watch: reloaded"), _log(s)
-        st = _wait_stats(s, {"reloads": 1}, read=_stats_json)
-        assert st["reloads"] == 1, st
-        assert st["pattern_hits"] == [
-            {"matched": "SQL syntax error", "hits": 2}], st
+        st = _wait_stats(s, {"reloads": 1})
+        assert (st["reloads"], st["reload_errors"]) == (1, 0), st
+        assert _pattern_hits(s) == {"SQL syntax error": 2}
         for u in ("/new", "/a", "/b"):
             assert raw_get(s.listen_port, "/w" + u, headers=HOST)[0] == 200
-        st = _wait_stats(s, {"responses": 6, "hits": 5}, read=_stats_json)
-        assert (st["responses"], st["hits"]) == (6, 5), st
-        assert st["pattern_hits"] == [
-            {"matched": "new leak phrase", "hits": 1},
-            {"matched": "SQL syntax error", "hits": 3}], st
+        assert len(_settled(s, ev, 6, 5)) == 5
+        assert _pattern_hits(s) == {"new leak phrase": 1,
+                                    "SQL syntax error": 3}
+
+        # not UTF-8: the list does not compile, the running one stays
+        tmp = lst.with_name("list.txt.tmp")
+        tmp.write_bytes(b"caf\xe9\n")
+        os.replace(tmp, lst)
+        proc.send_signal(signal.SIGHUP)
+        st = _wait_stats(s, {"reload_errors": 1})
+        assert (st["reloads"], st["reload_errors"]) == (1, 1), st
+        assert "keeping the old list (2 patterns)" in \
+            _wait_log(s, "keeping the old list"), _log(s)
+        for u in ("/new", "/b"):
+            assert raw_get(s.listen_port, "/w" + u, headers=HOST)[0] == 200
+        assert [e["matched"] for e in _settled(s, ev, 8, 6)[5:]] == \
+            ["new leak phrase"]
+        assert _pattern_hits(s) == {"new leak phrase": 2,
+                                    "SQL syntax error": 3}
+        st = _stats(s)
+        assert (st["reloads"], st["reload_errors"]) == (1, 1), st
+        assert proc.poll() is None
     finally:
         be.close()
 
 
-def test_tap_max(stack, tmp_path, leak_watch_bin):
-    """--tap-max 1: with one tap open on the agent's only conn, a second
-    one is skipped (taps_skipped) and never scanned; both clients get
-    their whole response"""
+@pytest.mark.parametrize("tap_max", ["1", "0"])
+def test_tap_max(stack, tmp_path, leak_watch_bin, tap_max):
+    """--tap-max 1 (and 0, which means 1): with one tap open on the
+    agent's only conn, a second one is skipped (taps_skipped) and never
+    scanned; both clients get their whole response"""
     gate = threading.Event()
     # the phrase comes after the gate: the admitted tap cannot hit and
     # close before the second one opens
@@ -1546,7 +1894,7 @@ def test_tap_max(stack, tmp_path, leak_watch_bin):
 
     try:
         s, ev = _start(stack, tmp_path, leak_watch_bin, be, "--pm-file", PM,
-                       extra=("--tap-max", "1"))
+                       extra=("--tap-max", tap_max))
         for u in routes:
             t = threading.Thread(target=get, args=(u,))
             t.start()

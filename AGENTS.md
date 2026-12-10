@@ -13,9 +13,15 @@
   per-vhost rulesets selected by `xngin_var waf_profile`) +
   `examples/leak_watch/` (response-tap agent: phrase/regex list hits
   in decoded bodies logged as JSON lines; SIGHUP reloads the list,
-  `--check-config` checks a start's flags; see its README) +
+  `--check-config` checks a start's flags; `metrics.rs` = Prometheus
+  collector + blocking `/metrics` server; see its README) +
   `examples/sink_gate.rs` (body-sink deny/panic example; fixture for
-  `test/cases/test_sdk_sink.py`)
+  `test/cases/test_sdk_sink.py`). Tests:
+  `tests/leak_watch_*.rs` (include the example's modules by
+  `#[path]`), `tests/server_stats.rs` (`ServerStats` through a real
+  `Server::listen`), shared fixtures in `tests/common/` (`tls.rs`:
+  throwaway CA + client config; `listen.rs`: `Server::listen` on a
+  temp socket, XNAP handshake)
 - `test/harness/` — Python ref codec (`xnap.py`), scriptable `stub_agent.py`,
   `stacklib.py` test stack, codec unit tests, upstream responders
   `fcgi_backend.py` (FastCGI) and `scgi_backend.py` (SCGI/uwsgi, over
@@ -37,7 +43,9 @@
   category breaking|added|changed|fixed); `CHANGELOG.md` is assembled
   at release via `changelog.d/assemble.py` and must NOT be edited in
   a PR (CI enforces; fragment edits can never conflict). Revising an
-  existing entry: full new bullet text + `<!-- revises -->` note
+  existing entry: full new bullet text + `<!-- revises -->` note.
+  A name must miss `.gitignore`'s fuzzing globs (`crash-*`, `leak-*`,
+  `timeout-*`, `oom-*`): `leak-watch-x.added.md` is silently ignored
 - `packaging/` — `dist` workflow driver: `build.sh` (in-distro-container
   orchestrator), `smoke.sh` (load + live TLS + negative control),
   `resolve-version.sh` (deb/rpm/apk repo version queries),
@@ -73,6 +81,15 @@ export XNGIN_NGINX_BIN=/path/to/nginx
 export XNGIN_MODULE_SO=/path/to/objs/ngx_http_xngin_module.so
 python3 -m pytest test/cases -q
 ```
+- Rust formatting: CI runs no `cargo fmt --check`, and much of
+  `agents/rust` is not rustfmt-clean (most of `src/`, mini_waf,
+  crs_waf; list them with `cargo fmt --check | grep '^Diff in'`). Run
+  `rustfmt` only on the files you touch that are clean (it follows
+  `mod`/`#[path]` into other files: check `git status` after), and
+  keep edits to unclean files hand-formatted.
+- `test_leak_watch.py::test_metrics_conns_match_engine` needs a module
+  built from a tree with `xngin_status prometheus`; an older .so fails
+  the config with "invalid number of arguments".
 
 ## Agents
 ```sh
