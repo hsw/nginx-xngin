@@ -693,23 +693,33 @@ python3 -m pytest test/cases -q
   `guardDecode`'s recover covers only its own goroutine: keep zstd at
   `WithDecoderConcurrency(1)` or a decoder panic escapes it. The Rust
   SDK sends no verdict on a handler panic.
-- Hold-mode fail open passes the original only while no valid response
-  verdict has voided it. `ctx->res_body_set` marks it void (set in
+- A committed decision fails closed on both streams.
+  `ngx_http_xngin_committed()` (repl.c) is the one notion: on a held
+  response `res_body_set && !resp_sent` (res_body_set is set in
   resp_verdict for deny, redirect with location, allow with `res-body`
-  or `body-stream` — only after the action validated; a rejected
-  verdict, err=proto, does not void it), and resp_fail routes
-  `res_body_set && !resp_sent` to the fail-close 503 under either mode.
-  That is always still possible: a streamed replacement is buffered in
-  `rctx->repl` and nothing reaches the wire before its BODY LAST.
-  A request-time `res-body` never reaches the hold (resp_skip). While
-  `repl_wait` the stream is re-registered in state SENT, so a second
-  VERDICT would be accepted — resp_verdict treats it as a protocol
-  error (503), never as a release of the held original;
-  ngx_http_xngin_verdict does the same on the request stream (fail
-  policy there). The request ctx outlives its stream across a chain:
-  dispatch clears `repl_wait`, else a step after a timed-out
-  replacement (fail open) would take its own verdict for a second
-  one. Engine-side
+  or `body-stream`, only after the action validated; a rejected
+  verdict, err=proto, does not void it), on the request stream
+  `ctx->committed`, set with `repl_wait` by an accepted `body-stream`
+  verdict and cleared only by `ngx_http_xngin_req_body_put` once the
+  swap succeeded (`apply_req_body` returns NGX_DECLINED for a body
+  not captured, NGX_ERROR on no memory: both 503 while committed;
+  mid-upload the put runs in body_post). Never key it on
+  `repl_wait` (repl_drop clears that before failing) or on the request
+  ctx's `res_body_set` (a request verdict's `res-body` sets it).
+  `ngx_http_xngin_fail_policy()` turns xngin_fail (the step's on the
+  request stream) into close while committed; ngx_http_xngin_fail,
+  body_post's `stream_failed` branch (mid-upload conn loss never
+  reaches ngx_http_xngin_fail) and resp_fail all go through it. A
+  request chain stops at that 503. A streamed response replacement is
+  buffered in `rctx->repl` and nothing reaches the wire before its
+  BODY LAST, so the 503 is always still possible. A request-time
+  `res-body` never reaches the hold (resp_skip). While `repl_wait` the
+  stream is re-registered in state SENT, so a second VERDICT would be
+  accepted: the VERDICT dispatch in conn.c gates it for both streams
+  (`ngx_http_xngin_repl_verdict`, next to the BODY gate) as a protocol
+  error, never a release of the original. Dispatch clears `repl_wait`
+  for each new stream (defensive: a committed failure never reaches a
+  later step). Engine-side
   drops of a due replacement (that verdict, over-cap or unallocatable
   BODY) go through `ngx_http_xngin_repl_drop`, which ABORTs the stream
   best effort (queued + posted flush: it runs inside the agent conn's
@@ -724,18 +734,21 @@ python3 -m pytest test/cases -q
   `gate=` file the test creates once `worker_rchar` shows the read.
 - Verdict fields must gate on `v.type`: `ngx_xnap_rbuf_val` fills
   `v.s` for STR, BIN, KVL, IPV4 and IPV6, and `v.u` for UINT and for a
-  STRLIST's item count. resp_verdict and ngx_http_xngin_verdict read
-  string fields only under `XNAP_VT_STRING`, `status`/`score` under
-  `XNAP_VT_INT`, `cache-ttl` under `XNAP_VT_UINT` and `body-stream` as
-  TRUE, FALSE or `XNAP_VT_UINT` (a STRLIST `body-stream` once
-  committed a replacement, a UINT `req-body` emptied the upstream
-  body). The gate goes in the
-  `else if` condition, not inside the branch: a wrong-typed entry must
-  skip, not clear an earlier one of the same name (duplicates are
-  legal; stub `raw_kv_hex` lands after every field, so it builds the
-  "valid, then wrong-typed" pair). Wrong-type
-  tests need well-formed values: the KVL pre-walk fails a verdict whose
-  KVL value does not decode as one (err=proto), whatever its name.
+  STRLIST's item count (a STRLIST `body-stream` once committed a
+  replacement, a UINT `req-body` emptied the upstream body). The one
+  place is the field table in proto.c: `ngx_xnap_verdict_field()`
+  returns the field id, or `XNAP_VF_NONE` for an unknown name, a
+  reserved type or a wrong type; the request, response and async-log
+  parsers switch on the id and keep their own apply logic. A new
+  verdict field goes into the table, never into a parser's own name
+  match. A skipped entry must not clear an earlier one of the same
+  name (duplicates are legal; stub `raw_kv_hex` lands after every
+  field, so it builds the "valid, then wrong-typed" pair).
+  `$xngin_action` gets `ngx_xnap_action_name()`, never the agent's
+  bytes. `test_verdict_field_types.py` iterates the table per path;
+  a new field gets a row there. Wrong-type tests need well-formed
+  values: the KVL pre-walk fails a verdict whose KVL value does not
+  decode as one (err=proto), whatever its name.
 - `rewrite` (any flag, server or location level, identity too) sets
   `r->internal` but keeps `r->ctx`. Internal redirects
   (`ngx_http_internal_redirect`, `ngx_http_named_location`: error_page,

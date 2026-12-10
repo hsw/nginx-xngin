@@ -1090,7 +1090,9 @@ ngx_int_t   ngx_http_xngin_send_body(ngx_http_request_t *r,
                 ngx_http_xngin_ctx_t *ctx);
 void        ngx_http_xngin_req_ja4h(ngx_http_request_t *r,
                 ngx_http_xngin_ctx_t *ctx);
-void        ngx_http_xngin_apply_req_body(ngx_http_request_t *r,
+ngx_int_t   ngx_http_xngin_apply_req_body(ngx_http_request_t *r,
+                ngx_http_xngin_ctx_t *ctx);
+ngx_int_t   ngx_http_xngin_req_body_put(ngx_http_request_t *r,
                 ngx_http_xngin_ctx_t *ctx);
 ngx_int_t   ngx_http_xngin_deny_content(ngx_http_request_t *r);
 void        ngx_http_xngin_parse_vars(ngx_http_request_t *r,

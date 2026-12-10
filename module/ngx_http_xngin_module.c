@@ -3116,10 +3116,16 @@ ngx_http_xngin_body_post(ngx_http_request_t *r)
         return;
     }
 
-    if (ctx->req_body_set && ctx->state == XNAP_ST_DONE) {
+    if (ctx->req_body_set && ctx->state == XNAP_ST_DONE
+        && ngx_http_xngin_req_body_put(r, ctx) != NGX_OK
+        && ctx->status == NGX_DECLINED)
+    {
         /* early verdict replaced the body while the upload was in
-           flight; safe to swap rb->bufs now that the read is done */
-        ngx_http_xngin_apply_req_body(r, ctx);
+           flight; safe to swap rb->bufs now that the read is done.  A
+           streamed replacement that cannot be put in place voided the
+           original: the fail-close 503 instead of the original body */
+        ctx->status = NGX_HTTP_SERVICE_UNAVAILABLE;
+        ctx->cache_status = XNAP_CACHE_BYPASS;
     }
 
     if (!ctx->dispatched) {

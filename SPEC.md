@@ -308,22 +308,30 @@ A request VERDICT with no `action`, or one other than `allow`, `deny` or
 mode (fail-closed semantics inside the agent decision itself), whatever
 `xngin_fail` says. A held response's VERDICT without a valid `action` is
 rejected instead and gets the step's `xngin_fail` policy (§4.5).
-A field of another type than its own is ignored, as if absent, in a
-request and a response VERDICT alike: `action`, `body`, `content-type`,
-`location`, `req-body`, `res-body` and `reason` count only as STR or BIN,
-`status` and `score` as INT32 or INT64, `cache-ttl` as UINT32 or UINT64,
-`body-stream` as TRUE, FALSE or UINT, `hdr-set`, `res-hdr-set` and `vars`
-as KVL, `hdr-unset` and `res-hdr-unset` as STRLIST. So a STR `hdr-set`
-carrying the bytes of a KVL applies nothing, a STRLIST `body-stream`'s or
-`cache-ttl`'s item count is no opt-in or TTL, an IPV4 `action` no `deny`
-and a UINT `req-body` no empty body. A skipped entry neither sets nor
-clears its field: an earlier entry of the same name stands. A skipped
+Every field has one set of types it counts as, the same in a request
+VERDICT, a response VERDICT and an async step's verdict (which is only
+logged): `action`, `body`, `content-type`, `location`, `req-body`,
+`res-body`, `reason` and `cache-key` count only as STR or BIN, `status`
+and `score` as INT32 or INT64, `cache-ttl` as UINT32 or UINT64 (a value
+past 32 bits is the longest TTL, not a wrapped one), `body-stream` as
+TRUE, FALSE or UINT, `hdr-set`, `res-hdr-set` and `vars` as KVL,
+`hdr-unset` and `res-hdr-unset` as STRLIST. An entry of another type is
+skipped, as if absent: a STR `hdr-set` carrying the bytes of a KVL
+applies nothing, a STRLIST `body-stream`'s or `cache-ttl`'s item count is
+no opt-in or TTL, an IPV4 `action` no `deny` and a UINT `req-body` no
+empty body. A skipped entry neither sets nor clears its field: an
+earlier entry of the same name stands. Of several `action` entries of a
+string type the last one is the verdict's action; a value other than
+`allow`, `deny` or `redirect` makes it an unknown action. A skipped
 `action` counts as a missing one, and a `redirect` left without a
 `location` as an unknown action: `deny 500` on the request stream,
-rejected on a held response (§4.5). A `location` or `reason` with CR, LF
-or NUL is skipped too, and so is a request VERDICT's `content-type` (a
-response VERDICT's sets no header). An async step's verdict, which is only
-logged, takes `action` and `reason` as STR only.
+rejected on a held response (§4.5), nothing applied for an async step.
+`$xngin_action` holds the engine's own name of a known action, never the
+agent's bytes, so a missing or unknown one (a `redirect` without a
+usable `location` included) leaves it empty; an async step's verdict
+with no `action` entry leaves it as it was. A
+`location` or `reason` with CR, LF or NUL is skipped too, and so is a
+request VERDICT's `content-type` (a response VERDICT's sets no header).
 A VERDICT with an entry that does not decode is a protocol error of another
 kind: the engine applies none of it. A blocking inspection, of the request or
 of a held response, then gets the step's `xngin_fail` policy; for an async
@@ -738,7 +746,8 @@ engine connect → ENGINE_HELLO → AGENT_HELLO → READY
 - `req-body`: replaces the body forwarded upstream (Content-Length and
   Transfer-Encoding are rewritten to match). Honored only when the engine
   captured the request body (`xngin_body_inspect`); an unread body cannot be
-  swapped and the field is ignored. Ignored in ASYNC mode — the request has
+  swapped and the field is ignored (a streamed `body-stream` replacement
+  gets the `503` instead, below). Ignored in ASYNC mode — the request has
   already been proxied.
 - `body-stream`: on an `allow` verdict the engine keeps the stream
   registered and the agent streams the replacement body back as BODY
@@ -746,28 +755,32 @@ engine connect → ENGINE_HELLO → AGENT_HELLO → READY
   replacement. On the request stream it replaces the upstream-bound
   body (like `req-body`); on an `http-response` stream it replaces the
   held response (like `res-body`) — this is the path for payloads that
-  do not fit a single frame. On an `http-response` stream a replacement
-  that does not complete (`xngin_timeout` between frames, the agent conn
-  lost, the replacement over `xngin_res_body_max`) gets the fail-close
-  `503` whatever `xngin_fail` says: the verdict voided the held
-  original, so `fail open` never releases it. The same holds for an
-  early `body-stream` verdict whose upstream dies mid-hold before
-  `LAST` while the held body is still at or below
-  `xngin_res_body_max` (over it the hold has stopped collecting, and
-  the replacement or its failure answers), and for a second VERDICT on the stream before
-  `LAST` (a protocol error, `$xngin_error` `proto`). On the request
-  stream a replacement that does not complete gets the step's
-  `xngin_fail` policy, a second VERDICT before `LAST` included (a
-  protocol error, `$xngin_error` `proto`, never applied as a verdict):
-  `close` answers `503`, `open` sends the request upstream with its
-  original body and with the rest of the `body-stream` verdict
-  (`hdr-set`/`hdr-unset`, `vars`, the `res-*` fields) applied; a
-  `req-body` it carried is dropped (the streamed body replaces it). In
-  a chain `open` moves on to the next step instead. When the
+  do not fit a single frame. A `body-stream` verdict voids the
+  original, on either stream: once the engine accepted it, a
+  replacement that does not complete (`xngin_timeout` between frames,
+  the agent conn lost, the replacement over its cap, `xngin_body_max`
+  on the request stream or `xngin_res_body_max` on the response, a
+  second VERDICT on the stream before `LAST`: a protocol error,
+  `$xngin_error` `proto`, never applied as a verdict) gets the
+  fail-close `503` whatever `xngin_fail` says. `fail open` never sends
+  the original request body upstream after it, nor releases the held
+  response. On the request stream that includes a verdict landing while
+  the upload is still in flight (the `503` answers once the upload is
+  in), and in a chain the request stops there: no later step runs.
+  So does a request replacement that completes but cannot be put in
+  place (a body the engine did not capture, `xngin_body_inspect off`,
+  or no memory to swap it in; `$xngin_error` `repl`).
+  Once the request replacement is in place, a later step's failure
+  gets that step's `xngin_fail` as before (`open` sends the
+  replacement). A `req-body` in the `body-stream` verdict itself is
+  superseded by the streamed body and never applied. On an
+  `http-response` stream the same holds for an early `body-stream`
+  verdict whose upstream dies mid-hold before `LAST` while the held
+  body is still at or below `xngin_res_body_max` (over it the hold has
+  stopped collecting, and the replacement or its failure answers). When the
   engine drops a stream whose replacement is due (a replacement over
-  its cap, `xngin_body_max` on the request stream or
-  `xngin_res_body_max` on the response, or a second VERDICT on either
-  stream) it sends `ABORT` for it, so the agent stops streaming. That
+  its cap or a second VERDICT, on either stream) it sends `ABORT` for
+  it, so the agent stops streaming. That
   `ABORT` is best effort: when it cannot be queued none is sent, and
   the agent's side of the stream stays open until the conn ends. After
   a `deny`,
@@ -799,9 +812,9 @@ engine connect → ENGINE_HELLO → AGENT_HELLO → READY
 - Connect/write/read failure on a conn: conn marked down; in-flight streams are
   replayed on another ready conn in the same group (new stream-id, frame-id
   reset), at most once per stream. If no conn is ready, the location's
-  `xngin_fail` policy applies to affected requests. A held response
-  whose streamed replacement is under way is not replayed: it gets the
-  fail-close `503` whatever `xngin_fail` says (§6). Async response taps
+  `xngin_fail` policy applies to affected requests. A request or held
+  response whose streamed replacement is under way is not replayed: it
+  gets the fail-close `503` whatever `xngin_fail` says (§6). Async response taps
   (§4.5.1) are not replayed; their streams just end.
 - No conn of the group ready (either tier), but one still connecting
   (TCP/TLS handshake or HELLO sent: worker start, reload): a new dispatch of

@@ -4650,7 +4650,9 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
     /* the response outcome IS the request's xngin action — a resp deny
        must log act=deny, not the request verdict's allow.  A late async
        request verdict leaves these log fields alone from now on */
-    ctx->action = *ngx_xnap_action_name(kind);
+    ctx->action = *ngx_xnap_action_name(
+                      (kind == XNAP_ACT_REDIRECT && !has_location)
+                      ? XNAP_ACT_NONE : kind);
     ctx->resp_logged = 1;
 
     /* a module-generated body (deny, res-body, streamed replacement)

@@ -382,9 +382,9 @@ def test_malformed_response_verdict_is_protocol_error(stack, fail):
 # the decoder still fills a value for (v.s for IPV4/KVL/STR, v.u for a
 # STRLIST's item count, nothing in v.i for a UINT), and checks that the
 # valid one stands.  A wrong-typed hdr-unset/res-hdr-unset carries no
-# item count, so it could not clear anything even if taken: those rows
-# check only that the valid entry applies; cache-key has no effect
-# either way.  One stack per path (request, held response, async log),
+# item count, so it could not clear anything even if taken, and
+# cache-key has no effect either way: for those rows a debug build's
+# skip log line is the check (_skips_logged, every row).  One stack per path (request, held response, async log),
 # one URI per row.
 
 def _raw(name, tag, data):
@@ -501,6 +501,19 @@ def _run_rows(s, rows, send, extra=None):
     assert not bad, "\n".join(bad)
 
 
+def _skips_logged(s, rows):
+    """a debug build logs every skipped wrong-typed entry: the check
+    that also covers the rows whose wrong entry has no effect to see
+    (hdr-unset, res-hdr-unset, cache-key)"""
+    if not stacklib.HAVE_DEBUG:
+        return
+    log = s.error_log()
+    for field, (_, wrong, _, _) in rows.items():
+        tag = wrong[1 + len(field)]
+        line = f'verdict field "{field}" of type 0x{tag:02x} skipped'
+        assert line in log, line
+
+
 def _ok_echo(seen):
     assert seen.st == 200 and seen.echo is not None, seen.body[:200]
 
@@ -555,6 +568,7 @@ def test_every_field_wrong_type_skipped_in_request_verdict(stack):
     rules = {"default": {"action": "allow"},
              "rules": _f_rows(REQ_ROWS)}
     s = stack(agents_rules=[rules],
+              loglevel="debug" if stacklib.HAVE_DEBUG else "warn",
               main_extra=F_LOG_FORMAT + " xngin_cache_zone vcache:1m;",
               loc_extra="xngin_body_inspect on; xngin_body_replace on; "
                         "xngin_cache_key $uri; " + F_LOC).start()
@@ -568,6 +582,7 @@ def test_every_field_wrong_type_skipped_in_request_verdict(stack):
         again = send(s, "/v/cache-ttl/")
         assert "cache=hit" in again.line, f"cache-ttl: {again.line}"
     _run_rows(s, REQ_ROWS, send, cached)
+    _skips_logged(s, REQ_ROWS)
 
 
 RES_ROWS = {k: REQ_ROWS[k] for k in (
@@ -589,8 +604,10 @@ def test_every_field_wrong_type_skipped_in_response_verdict(stack):
              "res_default": {"action": "allow"},
              "res_rules": _f_rows(RES_ROWS)}
     s = stack(agents_rules=[rules], main_extra=F_LOG_FORMAT,
+              loglevel="debug" if stacklib.HAVE_DEBUG else "warn",
               loc_extra="xngin_response on; " + F_LOC).start()
     _run_rows(s, RES_ROWS, lambda s, p: _f_request(s, p))
+    _skips_logged(s, RES_ROWS)
     assert s.agents[0].fresh_stats().get("res_notifies", 0) >= len(RES_ROWS)
 
 
@@ -602,10 +619,13 @@ ASYNC_ROWS = {
              lambda x: (_eq(" v=1 " in x.line, True),
                         _eq(" vw=- " in x.line, True))),
     # not a wrong type: a BIN action counts on the async path as on
-    # the blocking ones, and the last one decides
+    # the blocking ones, and the last one decides, an unknown one too
     "action-bin": ({"action": "allow"},
                    _wrong("action", xnap.VT_BIN, b"deny"), {},
                    lambda x: _eq(" act=deny " in x.line, True)),
+    "action-unknown": ({"action": "allow"},
+                       _wrong("action", xnap.VT_STR, b"bogus"), {},
+                       lambda x: _eq(" act=- " in x.line, True)),
 }
 
 
@@ -659,9 +679,11 @@ def test_lone_wrong_typed_deciding_field(stack):
     s = stack(agents_rules=[rules], main_extra=F_LOG_FORMAT,
               loc_extra="xngin_body_inspect on; " + F_LOC).start()
     for path in ("/lone-action", "/lone-location"):
-        st, hdrs, _ = s.request(path)
-        assert st == 500, (path, st)
-        assert "location" not in {k.lower() for k in hdrs}, hdrs
+        seen = _f_request(s, path)
+        assert seen.st == 500, (path, seen.st)
+        assert "location" not in seen.hdrs, seen.hdrs
+        # a redirect left without a location is no redirect in the log
+        assert " act=- " in seen.line, seen.line
     assert "malformed verdict action" in s.error_log()
     st, _, body = s.request("/lone-req-body", method="POST",
                             data=b"original",
@@ -669,13 +691,18 @@ def test_lone_wrong_typed_deciding_field(stack):
     assert st == 200 and json.loads(body)["body"] == "original", body[:200]
     # a held response's redirect left without a location is rejected
     # (err=proto): the fail policy answers, close here
-    s = _resp_stack(stack, {"action": "allow"},
-                    {"action": "redirect", "raw_kv_hex":
-                     _raw("location", xnap.VT_IPV4, b"/x/y").hex()})
-    st, hdrs, _ = s.request("/t")
+    rules = {"default": {"action": "allow"}, "rules": [],
+             "res_default": {"action": "redirect", "raw_kv_hex":
+                             _raw("location", xnap.VT_IPV4,
+                                  b"/x/y").hex()},
+             "res_rules": []}
+    s = stack(agents_rules=[rules], main_extra=F_LOG_FORMAT,
+              loc_extra="xngin_response on; " + F_LOC).start()
+    seen = _f_request(s, "/t")
     assert _res_notified(s), "response verdict path not reached"
-    assert st == 503, st
-    assert "location" not in {k.lower() for k in hdrs}, hdrs
+    assert seen.st == 503, seen.st
+    assert "location" not in seen.hdrs, seen.hdrs
+    assert " act=- " in seen.line, seen.line
 
 
 @pytest.mark.parametrize("fail", ["close", "open"])

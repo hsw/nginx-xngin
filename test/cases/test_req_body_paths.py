@@ -354,6 +354,20 @@ def test_second_verdict_mid_upload_fails_closed(stack):
     assert "during a streamed replacement" in s.error_log()
 
 
+def test_uncaptured_req_replacement_fails_closed(stack):
+    """xngin_body_inspect off: the engine does not capture the body, so
+    a streamed replacement that completes cannot be put in place.  The
+    verdict voided the original all the same: the 503 answers
+    ($xngin_error repl) instead of the original body going upstream"""
+    rules = _commit_rules({"stream_body": "REPLACED-REQ-BODY"})
+    s = stack(agents_rules=[rules], fail="open", loglevel="info",
+              loc_blocks=PLAIN, loc_extra="xngin_body_replace on;").start()
+    h0 = hits(s)
+    st, _, body = _post(s)
+    _fails_closed(s, st, body, "repl", h0)
+    assert "cannot be applied" in s.error_log()
+
+
 def test_chain_stops_after_failed_req_replacement(stack):
     """step 1 answers body-stream and never streams the replacement:
     xngin_timeout fails the step.  Its decision voided the original
