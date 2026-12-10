@@ -670,7 +670,7 @@ the names do not collide, so both can go to one Prometheus.
 | `xngin_rs_protocol_errors_total` | counter | connections closed on a frame that could not be decoded |
 | `xngin_rs_notify_errors_total` | counter | NOTIFYs dropped because they did not parse |
 | `xngin_rs_requests_total` | counter | request streams dispatched: every NOTIFY that parsed and is not a tap. Here, held responses and the request steps of a hold location, if they use this agent's group |
-| `xngin_rs_requests_open` | gauge | request streams open now: a held response from its NOTIFY until its verdict is queued or the engine ends it, at most `--max-streams` per conn |
+| `xngin_rs_requests_open` | gauge | request streams open now: a held response from its NOTIFY until its verdict is queued or the engine ends it. The engine opens at most `--max-streams` per conn, but a stream whose handler call is still running stays counted a little after its conn closed |
 | `xngin_rs_taps_total` | counter | taps given a tap slot whose NOTIFY parsed, counted as it parses (before the tap is scanned) |
 | `xngin_rs_taps_open` | gauge | taps holding a tap slot now: at most `--tap-max` per conn (1 when `--tap-max` is 0) |
 | `xngin_rs_taps_skipped_total` | counter | taps the SDK skipped because their conn had no tap slot free: not scanned at all. When it grows, raise `--tap-max` |
