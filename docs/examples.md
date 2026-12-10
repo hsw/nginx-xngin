@@ -312,6 +312,9 @@ Notes:
   the decoded body. An undecodable body
   (unsupported or stacked coding, corrupt, truncated, trailing bytes)
   is denied 403.
+- Request bodies are scanned as received: a coded upload
+  (`Content-Encoding: gzip` and the like) is not decoded, so phase-2
+  rules see the compressed bytes (a known limitation).
 - `zentinel-modsec` is young; its measured CRS gaps (a handful of inert
   operators, `XML:` targets flattened) are documented in its README —
   read them before relying on it for a boundary that matters.
@@ -395,7 +398,7 @@ or regexes from a list (SQL errors, stack traces, keys) and writes one
 JSON line per hit. On tapped responses (§10) it only logs, and no
 client byte waits for it. On held responses (`xngin_response on`) it
 logs too by default, and with `--action deny` denies a response that
-hits. Flags, list syntax, event fields and counters:
+hits. Flags, list syntax, event fields and metrics:
 [its README](../agents/rust/examples/leak_watch/README.md).
 
 ```sh

@@ -10,7 +10,11 @@ longer collide.
 ## Adding an entry
 
 Create `changelog.d/<name>.<category>.md` — `<name>` is usually the PR
-or issue number, `<category>` one of:
+or issue number, `<category>` one of the table below. The name must
+not match the fuzzing artifact globs in `.gitignore` (`crash-*`,
+`leak-*`, `timeout-*`, `oom-*`): git silently ignores such a file, so
+`leak-watch.added.md` would never be committed. Check with
+`git check-ignore -v changelog.d/<file>`.
 
 | category    | lands under             |
 | ----------- | ----------------------- |

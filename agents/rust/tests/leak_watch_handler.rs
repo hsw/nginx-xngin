@@ -437,8 +437,10 @@ fn held_deny_event_and_full_queue() {
 async fn header_only_tap_counted_like_an_empty_body() {
     // a tap that ends with its NOTIFY (Content-Length: 0) gets the
     // counters an empty body gets through a sink, coding included
-    let taps: [(&[&str], bool); 5] = [
+    let taps: [(&[&str], bool); 6] = [
         (&[], false),
+        // one empty value: no coding, as without the header
+        (&[""], false),
         (&["gzip"], false),
         (&["compress"], false),
         (&["gzip", "br"], false),
@@ -474,19 +476,26 @@ async fn header_only_tap_counted_like_an_empty_body() {
             c.hits,
         )
     };
-    assert_eq!(pick(h), (5, 2, 1, 1, 0));
+    assert_eq!(pick(h), (6, 2, 2, 1, 0));
     assert_eq!(pick(h), pick(s));
 }
 
 #[test]
 fn full_event_queue_drops_and_counts() {
-    let (tx, _rx) = sync_channel(1);
+    let (tx, rx) = sync_channel(1);
     let w = Watch::new(tap::pm(), MAX_DECODED, tx);
     for _ in 0..3 {
         assert!(sink(&w, &Notify::default(), b"Fatal error", 1000));
     }
     let c = w.counters();
     assert_eq!((c.hits, c.events_dropped), (3, 2));
+    // the writer is gone: its queue's slot free, the event dropped all
+    // the same
+    assert_eq!(rx.try_recv().map(|_| ()), Ok(()));
+    drop(rx);
+    assert!(sink(&w, &Notify::default(), b"Fatal error", 1000));
+    let c = w.counters();
+    assert_eq!((c.hits, c.events_dropped), (4, 3));
 }
 
 #[test]
@@ -503,25 +512,6 @@ fn hits_counted_per_list_entry() {
     let by_entry: Vec<(String, u64)> = LIST.lines().map(String::from).zip([1, 0, 2]).collect();
     assert_eq!(w.list_handle().pattern_hits(), by_entry);
     assert_eq!((h.counters().hits, h.counters().events_dropped), (3, 2));
-    let j = h.counters().json();
-    for k in [
-        "responses",
-        "truncated",
-        "decode_partial",
-        "decode_error",
-        "unsupported",
-        "no_encoding",
-        "sniffed",
-        "hits",
-        "events_dropped",
-        "aborted",
-        "held",
-        "held_hits",
-    ] {
-        assert!(j[k].is_u64(), "{k}: {j}");
-        assert!(h.counters().to_string().contains(&format!("{k}=")), "{k}");
-    }
-    assert_eq!(j["hits"], 3);
 }
 
 #[test]

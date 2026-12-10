@@ -16,17 +16,18 @@
 //! engine sends it whatever `xngin_header_include`/`exclude` say). A
 //! body without one (an upstream that compresses without saying so, or
 //! a `proxy_hide_header Content-Encoding`) that starts with the gzip or
-//! zstd magic is decoded as such (`sniffed`), except on a held response
-//! under `--action deny`: a deny goes by the declared coding only.
-//! `no_encoding` counts responses without the header. Exactly one
+//! zstd magic is decoded as such (`sniffed`), as is one whose single
+//! header value is empty, except on a held response under `--action
+//! deny`: a deny goes by the declared coding only. `no_encoding` counts
+//! responses without the header or with one empty value. Exactly one
 //! coding is decoded: a list (`gzip, br`, or repeated header lines) is
 //! `unsupported` and not scanned.
 //!
 //! Sinks run inline on the connection's read loop: the work per frame
 //! is a decode step and a scan, and an event is handed to the writer
-//! thread with `try_send`. A full queue drops the event (counted in
-//! `events_dropped`); the sink never waits, and a deny goes out
-//! without its event.
+//! thread with `try_send`. A full queue, or a writer that is gone (its
+//! receiver dropped), drops the event (counted in `events_dropped`);
+//! the sink never waits, and a deny goes out without its event.
 //!
 //! The list lives in a [`ListHandle`] slot that a reload can swap. A
 //! sink takes the list once, when its response starts, and keeps it to
@@ -46,13 +47,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use serde::Serialize;
-use serde_json::{json, Value};
 use xngin_rs::decode::{Outcome, Progress, StreamDecoder};
 use xngin_rs::{AgentHandler, BodySink, Flow, NotifyView, Request, ValueRef, Verdict};
 
 use crate::phrases::{compile, ListKind, ListOpts, Matcher, Scan};
 
-/// A snapshot of the counters (see the README's Stats).
+/// A snapshot of the counters (exported by `metrics.rs`).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Counters {
     /// responses (taps and held ones) that ended: last frame, hit, cap,
@@ -62,21 +62,23 @@ pub struct Counters {
     /// of those, bodies not scanned whole: the engine cut the tap, or
     /// decoded output went past --max-decoded
     pub truncated: u64,
-    /// coded bodies corrupt after some output (not a cut tap)
+    /// coded bodies corrupt after some output (a cut tap only when the
+    /// corruption shows inside a frame, before the engine's flag)
     pub decode_partial: u64,
-    /// coded bodies corrupt before any output (not a cut tap)
+    /// coded bodies corrupt before any output (likewise)
     pub decode_error: u64,
     /// responses with a list of codings or an unknown one, not scanned
     pub unsupported: u64,
-    /// responses without Content-Encoding, counted when the response
-    /// starts
+    /// responses without Content-Encoding or with one empty value,
+    /// counted when the response starts
     pub no_encoding: u64,
     /// of those, bodies decoded by their magic bytes (never a held
     /// response under `--action deny`, which does not sniff)
     pub sniffed: u64,
     /// hits, logged or dropped
     pub hits: u64,
-    /// events lost to a full queue
+    /// events lost to a full queue or a writer that is gone (its
+    /// receiver dropped)
     pub events_dropped: u64,
     /// responses whose sink was dropped before their end (ABORT, a held
     /// body over `xngin_res_body_max` among them, a repeated NOTIFY, a
@@ -87,50 +89,6 @@ pub struct Counters {
     /// of `hits`, hits on held responses: each one a deny under
     /// `--action deny`
     pub held_hits: u64,
-}
-
-impl Counters {
-    /// The counters as a JSON object, keyed as in the stats line.
-    pub fn json(&self) -> Value {
-        json!({
-            "responses": self.responses,
-            "truncated": self.truncated,
-            "decode_partial": self.decode_partial,
-            "decode_error": self.decode_error,
-            "unsupported": self.unsupported,
-            "no_encoding": self.no_encoding,
-            "sniffed": self.sniffed,
-            "hits": self.hits,
-            "events_dropped": self.events_dropped,
-            "aborted": self.aborted,
-            "held": self.held,
-            "held_hits": self.held_hits,
-        })
-    }
-}
-
-impl fmt::Display for Counters {
-    /// `name=value` pairs, for the stats line.
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "responses={} truncated={} decode_partial={} decode_error={} unsupported={} \
-             no_encoding={} sniffed={} hits={} events_dropped={} aborted={} held={} \
-             held_hits={}",
-            self.responses,
-            self.truncated,
-            self.decode_partial,
-            self.decode_error,
-            self.unsupported,
-            self.no_encoding,
-            self.sniffed,
-            self.hits,
-            self.events_dropped,
-            self.aborted,
-            self.held,
-            self.held_hits
-        )
-    }
 }
 
 /// The live counters, one atomic per [`Counters`] field.
@@ -711,21 +669,22 @@ fn lossy(b: Option<&[u8]>) -> Cow<'_, str> {
     String::from_utf8_lossy(b.unwrap_or(b""))
 }
 
-pub fn now() -> f64 {
+fn now() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0)
 }
 
-/// One JSON line. serde_json escapes quotes, backslashes and control
-/// characters; U+0085, U+2028 and U+2029 are escaped as well, since
-/// some JSON-lines readers split lines on them.
-pub fn json_line(v: &Value) -> String {
+/// `v` as one JSON line: the tests' reference for [`Event::line`].
+#[cfg(test)]
+pub fn json_line(v: &serde_json::Value) -> String {
     line_seps_escaped(v.to_string())
 }
 
-/// `s` with U+0085, U+2028 and U+2029 escaped (see [`json_line`]).
+/// `s`, serialized JSON, as one JSON line. serde_json escapes quotes,
+/// backslashes and control characters; U+0085, U+2028 and U+2029 are
+/// escaped as well, since some JSON-lines readers split lines on them.
 fn line_seps_escaped(s: String) -> String {
     if !s.contains(['\u{85}', '\u{2028}', '\u{2029}']) {
         return s;
@@ -737,8 +696,8 @@ fn line_seps_escaped(s: String) -> String {
 
 /// The event of one hit, as one JSON object. The fields are declared
 /// sorted, as a `serde_json::Map` keeps its keys: the line reads as
-/// [`json_line`] of the same fields in a `json!` object. Borrowed: no
-/// map, no owned keys or values.
+/// the same fields in a `json!` object would. Borrowed: no map, no
+/// owned keys or values.
 #[derive(Serialize)]
 struct Event<'a> {
     action: &'static str,
@@ -873,7 +832,9 @@ impl Sink {
         }
         match o {
             // a cut tap ends a coded stream mid-way, before or after some
-            // output: truncated, not partial or error
+            // output: truncated, not partial or error. Only known at
+            // finish: a stream found corrupt in a chunk (the last frame's
+            // included) ends here with engine_cut false
             Outcome::Partial if !engine_cut => inc(&c.decode_partial),
             Outcome::Error if !engine_cut => inc(&c.decode_error),
             _ => {}
