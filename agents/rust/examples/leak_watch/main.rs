@@ -392,11 +392,12 @@ fn main() {
         }
     });
 
-    let pats = m.patterns().to_vec();
     let watch = Watch::new(m, o.max_decoded, tx);
-    // the stats need the counters only: a Watch kept here would keep
-    // the event queue open, and the writer could never be joined
+    // the stats need the counters and the list only: a Watch kept here
+    // would keep the event queue open, and the writer could never be
+    // joined
     let counts = watch.counters_handle();
+    let lists = watch.list_handle();
     let mut srv = Server::new(watch);
     srv.agent_id = "leak-watch/1.0".into();
     srv.max_tap_streams = o.tap_max;
@@ -419,13 +420,12 @@ fn main() {
         v["taps_skipped"] = skipped.into();
         v["write_errors"] = errors.into();
         v["lost"] = lost.into();
-        // the entries that hit so far, in list order
-        v["pattern_hits"] = counts
+        // the entries of the current list that hit so far, in list order
+        v["pattern_hits"] = lists
             .pattern_hits()
-            .iter()
-            .zip(&pats)
-            .filter(|(n, _)| **n > 0)
-            .map(|(n, p)| serde_json::json!({"matched": p, "hits": n}))
+            .into_iter()
+            .filter(|(_, n)| *n > 0)
+            .map(|(p, n)| serde_json::json!({"matched": p, "hits": n}))
             .collect::<Vec<_>>()
             .into();
         say!("{}", watch::json_line(&v));

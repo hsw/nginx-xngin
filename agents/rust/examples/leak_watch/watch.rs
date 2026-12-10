@@ -19,13 +19,18 @@
 //! is a decode step and a scan, and an event is handed to the writer
 //! thread with `try_send`. A full queue drops the event (counted in
 //! `events_dropped`); the sink never waits.
+//!
+//! The list lives in a [`ListHandle`] slot that a reload can swap. A
+//! sink takes the list once, when its tap starts, and keeps it to the
+//! end: a swap only affects taps that start after it.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use std::sync::mpsc::SyncSender;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -115,8 +120,6 @@ struct Atomics {
     hits: AtomicU64,
     events_dropped: AtomicU64,
     aborted: AtomicU64,
-    /// hits per list entry, by index (logged or dropped)
-    pattern_hits: Vec<AtomicU64>,
 }
 
 /// Add one.
@@ -159,19 +162,109 @@ impl CountersHandle {
     pub fn counters(&self) -> Counters {
         self.0.snapshot()
     }
+}
 
-    /// Hits per list entry, by index: `patterns()[i]` had `[i]` hits.
-    pub fn pattern_hits(&self) -> Vec<u64> {
-        self.0
-            .pattern_hits
+/// A compiled list with a hit counter per entry (logged or dropped
+/// hits). The counters are shared with the lists swapped in after it
+/// (see [`ListHandle::swap`]): a tap still running on this list counts
+/// its hit where the current list reports it.
+pub struct List {
+    pub m: Matcher,
+    /// by entry index, as `m.patterns()`
+    hits: Vec<Arc<AtomicU64>>,
+}
+
+impl List {
+    /// `m` with fresh counters.
+    fn new(m: Matcher) -> List {
+        let hits = m.patterns().iter().map(|_| Arc::default()).collect();
+        List { m, hits }
+    }
+
+    /// `m` with the counters of `old` carried over: an entry takes the
+    /// counter of the first `old` entry with the same text that no
+    /// earlier entry took; any other entry starts at 0. Later copies of
+    /// a repeated line get fresh counters (only the first copy can
+    /// hit), and an entry dropped from the list loses its counter.
+    fn carry(m: Matcher, old: &List) -> List {
+        let mut prev: HashMap<&str, &Arc<AtomicU64>> = HashMap::new();
+        for (p, h) in old.m.patterns().iter().zip(&old.hits) {
+            prev.entry(p.as_str()).or_insert(h);
+        }
+        let hits = m
+            .patterns()
             .iter()
-            .map(|h| h.load(Relaxed))
+            .map(|p| {
+                prev.remove(p.as_str())
+                    .map_or_else(Arc::default, Arc::clone)
+            })
+            .collect();
+        List { m, hits }
+    }
+}
+
+/// The slot of the current list. Holds no event sender: see
+/// [`ListHandle`].
+struct Lists {
+    cur: RwLock<Arc<List>>,
+}
+
+/// The current list, shared by the [`Watch`] and whoever reloads or
+/// reports it. Cheap to clone; unlike a [`Watch`], it holds no event
+/// sender, so it does not keep the writer's queue open.
+#[derive(Clone)]
+pub struct ListHandle(Arc<Lists>);
+
+impl ListHandle {
+    fn new(m: Matcher) -> ListHandle {
+        ListHandle(Arc::new(Lists {
+            cur: RwLock::new(Arc::new(List::new(m))),
+        }))
+    }
+
+    /// The list now. A poisoned lock is used as is: its critical
+    /// sections only clone or store an `Arc`.
+    pub fn current(&self) -> Arc<List> {
+        Arc::clone(&self.0.cur.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Make `m` the current list, with the counters carried over as in
+    /// [`List::carry`]. Taps already open finish on the list they took.
+    ///
+    /// One writer at a time. Two concurrent swaps could both carry from
+    /// the same old list, and the one stored last would drop the
+    /// counters of an entry that only the other one's list had.
+    #[allow(dead_code)] // nothing in the agent swaps yet; tests use this
+    pub fn swap(&self, m: Matcher) {
+        // built outside the slot's lock: a sink starting meanwhile
+        // takes the old list without waiting
+        let new = List::carry(m, &self.current());
+        // and freed outside it, when no tap holds it any more
+        drop(self.store(new));
+    }
+
+    /// Make `new` the current list; the old one is returned for the
+    /// caller to drop where freeing it blocks nobody.
+    fn store(&self, new: List) -> Arc<List> {
+        let mut cur = self.0.cur.write().unwrap_or_else(PoisonError::into_inner);
+        std::mem::replace(&mut *cur, Arc::new(new))
+    }
+
+    /// Hits per entry of the current list, in list order: since the
+    /// entry came into the list (carried over from the lists before
+    /// that had it).
+    pub fn pattern_hits(&self) -> Vec<(String, u64)> {
+        let l = self.current();
+        l.m.patterns()
+            .iter()
+            .zip(&l.hits)
+            .map(|(p, h)| (p.clone(), h.load(Relaxed)))
             .collect()
     }
 }
 
 struct Inner {
-    m: Matcher,
+    lists: ListHandle,
     /// decoded bytes scanned per response (`--max-decoded`)
     max_decoded: usize,
     events: SyncSender<String>,
@@ -187,13 +280,10 @@ impl Watch {
     /// queue, one JSON line per hit.
     pub fn new(m: Matcher, max_decoded: usize, events: SyncSender<String>) -> Watch {
         Watch(Arc::new(Inner {
+            lists: ListHandle::new(m),
             max_decoded,
             events,
-            c: Arc::new(Atomics {
-                pattern_hits: m.patterns().iter().map(|_| AtomicU64::new(0)).collect(),
-                ..Atomics::default()
-            }),
-            m,
+            c: Arc::default(),
         }))
     }
 
@@ -209,6 +299,12 @@ impl Watch {
     /// queue open.
     pub fn counters_handle(&self) -> CountersHandle {
         CountersHandle(Arc::clone(&self.0.c))
+    }
+
+    /// The list slot, without the rest of the watch (see
+    /// [`ListHandle`]).
+    pub fn list_handle(&self) -> ListHandle {
+        self.0.lists.clone()
     }
 }
 
@@ -323,14 +419,20 @@ impl Cursor {
 
 /// The decoder's output callback: each new piece of output goes to
 /// [`Cursor::take`] under `--max-decoded`.
-fn taker<'a>(cur: &'a mut Cursor, w: &'a Inner) -> impl FnMut(&[u8], usize) -> bool + 'a {
-    let (m, max) = (&w.m, w.max_decoded);
+fn taker<'a>(
+    cur: &'a mut Cursor,
+    m: &'a Matcher,
+    max: usize,
+) -> impl FnMut(&[u8], usize) -> bool + 'a {
     move |b, at| cur.take(m, max, &b[at..])
 }
 
 /// The sink of one response tap.
 struct Sink {
     w: Arc<Inner>,
+    /// the list when the tap started: the scan, the hit index, its
+    /// counter and the event's `kind` and `matched` all go by it
+    list: Arc<List>,
     view: NotifyView,
     /// the event's `encoding`: Content-Encoding as sent (repeated values
     /// joined with ","), or the sniffed coding
@@ -391,14 +493,14 @@ impl Sink {
 
     /// Write the event of a hit on pattern `i`.
     fn emit(&self, i: usize, truncated: bool) {
-        let w = &self.w;
+        let (w, l) = (&self.w, &self.list);
         inc(&w.c.hits);
-        inc(&w.c.pattern_hits[i]);
+        inc(&l.hits[i]);
         let v = &self.view;
         let mut ev = json!({
             "ts": now(),
-            "kind": w.m.kind(),
-            "matched": w.m.patterns()[i],
+            "kind": l.m.kind(),
+            "matched": l.m.patterns()[i],
             "host": lossy(v.kvl_bytes("req-headers", "host")),
             "method": lossy(v.get_bytes("method")),
             "uri": lossy(v.get_bytes("uri")),
@@ -464,7 +566,7 @@ impl Sink {
             return Flow::Stop;
         };
         let p = {
-            let mut out = taker(&mut self.cur, &self.w);
+            let mut out = taker(&mut self.cur, &self.list.m, self.w.max_decoded);
             let mut p = Progress::More;
             for d in pieces.iter().filter(|d| !d.is_empty()) {
                 p = dec.push(d, &mut out);
@@ -523,7 +625,7 @@ impl BodySink for Sink {
             }
         }
         let Some(dec) = &mut self.dec else { return };
-        let o = dec.finish(&mut taker(&mut self.cur, &self.w));
+        let o = dec.finish(&mut taker(&mut self.cur, &self.list.m, self.w.max_decoded));
         self.end(truncated, o);
     }
 }
@@ -544,18 +646,20 @@ impl AgentHandler for Watch {
         if encoding.is_empty() {
             inc(&self.0.c.no_encoding);
         }
+        let list = self.0.lists.current();
         Some(Box::new(Sink {
             w: Arc::clone(&self.0),
-            view: view.clone(),
-            dec: decoder(&encoding, self.0.max_decoded),
-            sniffing: encoding.is_empty().then(Vec::new),
-            encoding,
             cur: Cursor {
-                scan: self.0.m.stream_capped(self.0.max_decoded),
+                scan: list.m.stream_capped(self.0.max_decoded),
                 seen: 0,
                 cut: false,
                 hit: None,
             },
+            list,
+            view: view.clone(),
+            dec: decoder(&encoding, self.0.max_decoded),
+            sniffing: encoding.is_empty().then(Vec::new),
+            encoding,
             got_body: false,
             ended: false,
         }))
