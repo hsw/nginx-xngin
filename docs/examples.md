@@ -392,7 +392,7 @@ Notes:
 `agents/rust/examples/leak_watch` searches tapped response bodies (§10)
 for phrases or regexes from a list (SQL errors, stack traces, keys) and
 writes one JSON line per hit. It never blocks, and no client byte waits
-for it. Flags, list syntax, event fields and counters:
+for it. Flags, list syntax, event fields and metrics:
 [its README](../agents/rust/examples/leak_watch/README.md).
 
 ```sh
@@ -408,7 +408,7 @@ EOT
 ```
 
 `--max-decoded` bounds the decoded bytes scanned per response (default
-64 KiB). A compressed copy of `xngin_res_body_max` bytes decodes to
+256 KiB). A compressed copy of `xngin_res_body_max` bytes decodes to
 several times that, so set it to at least `xngin_res_body_max`, higher
 to scan all of a compressed copy.
 

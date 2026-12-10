@@ -211,7 +211,8 @@ verdict, and a response tap (`xngin_response async`) only stops its
 copy. Goroutines a handler starts itself are not covered.
 
 The Rust SDK (`agents/rust/`) exposes the same surface, plus
-streaming body sinks for response taps and a separate tap budget (a
+streaming body sinks for response taps, a separate tap budget and
+`ServerStats` counters and gauges for its conns, streams and taps (a
 panicking Rust handler ends its stream with no verdict: under
 blocking inspection the engine's `xngin_fail` decides, an async
 request proceeds anyway);
@@ -399,7 +400,7 @@ and patch-free TLS/TCP/h2/h3 fingerprint visibility.
 | `module/` | the nginx module (C) and `prometheus_xngin.conf` (Angie Prometheus template) |
 | `ssl-fingerprint/` | standalone patch-free JA4/h2 fingerprint module pair — phuslu/nginx-ssl-fingerprint parity without source patches |
 | `agents/go/` | `xngin-go` SDK + **edge-guard** (IP ACL + rate limit) and **ja4-fp** (JA4 fingerprint → headers + vars) agents |
-| `agents/rust/` | `xngin-rs` SDK + **mini-waf** (regex rules + anomaly score), **crs-waf** (OWASP CRS via `zentinel-modsec`, per-vhost rulesets) and **leak-watch** (phrase/regex search in async response taps, JSONL events, never blocks) agents |
+| `agents/rust/` | `xngin-rs` SDK + **mini-waf** (regex rules + anomaly score), **crs-waf** (OWASP CRS via `zentinel-modsec`, per-vhost rulesets) and **leak-watch** (phrase/regex search in async response taps, JSONL events, Prometheus `/metrics`, never blocks) agents |
 | `test/` | pytest harness, scriptable stub agent (3rd impl), conformance vectors, benches, fuzz targets |
 | `packaging/` | `dist` workflow driver — per-distro container builds, smoke validation, .deb/.rpm/.apk packaging |
 | `docs/` | architecture, latency analysis, benchmarks, config reference, examples, multi-vhost policies, packaging |

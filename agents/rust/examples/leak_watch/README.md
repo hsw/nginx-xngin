@@ -39,10 +39,9 @@ cargo run --release --example leak_watch -- \
 | `--re-window N` | 4096 | bytes before a new piece of body that a regex match may start in (fewer when every line has a longest match); at most 1048576 (1 MiB) |
 | `--events PATH\|-` | `-` | event log, appended to (created with mode 0640, less the umask); `-` is stdout |
 | `--max-decoded N` | 262144 | decoded bytes scanned per response |
-| `--stats-interval S` | 60 | seconds between stats lines on stderr; `0`: none |
-| `--stats-json` | off | the stats line as one JSON object, with hits per list entry |
+| `--metrics-listen IP:PORT` | off | serve Prometheus metrics at `http://IP:PORT/metrics` (see Metrics); port `0` picks a free one |
 | `--threads N` | 2 | tokio worker threads |
-| `--tap-max N` | twice the SDK's `Server::max_streams` | tap slots per agent conn (`Server::max_tap_streams`) |
+| `--tap-max N` | twice the SDK's `Server::max_streams` | tap slots per agent conn (`Server::max_tap_streams`); `0` means 1 |
 | `--check-config` | off | check the list and `--events`, print one line and exit (see [Checking a configuration](#checking-a-configuration)) |
 
 Exactly one of `--pm-file` and `--re-file` is required. A bad start
@@ -51,9 +50,11 @@ unreadable (named by its path), non-UTF-8 or empty list, a bad regex
 (named by its line number), a set of regexes over the regex crate's
 size limit, a switch of the other list kind (`--pm-icase` with
 `--re-file`, `--re-icase` or `--re-window` with `--pm-file`), a
-malformed number, `--re-window` above 1 MiB, or `--max-decoded 0`.
+malformed number, `--re-window` above 1 MiB, `--max-decoded 0`, or a
+`--metrics-listen` that is not an IP address with a port.
 An events file that cannot be opened, a runtime that cannot start or
-an address it cannot listen on exits with status 1.
+an address it cannot listen on (`--listen` or `--metrics-listen`)
+exits with status 1.
 
 The list is read at start and again on SIGHUP (see
 [Reloading the list](#reloading-the-list)).
@@ -132,12 +133,12 @@ Regexes cost more than phrases, in two ways:
 ## Decoding and sizes
 
 `Content-Encoding` `gzip` (`x-gzip`), `deflate`, `br` and `zstd` are
-decoded, and `identity` is scanned as is. A body without the header is
-scanned as is too, unless it starts with the gzip or zstd magic bytes:
-then it is decoded as that (`sniffed`). A list of codings (`gzip, br`,
-a repeated header, even `identity, gzip`) or an unknown one is not
-scanned (`unsupported`). The engine sends `content-encoding` even when
-header filters would drop it.
+decoded, and `identity` is scanned as is. A body without the header,
+or with one empty value, is scanned as is too, unless it starts with
+the gzip or zstd magic bytes: then it is decoded as that (`sniffed`).
+A list of codings (`gzip, br`, a repeated header, even `identity,
+gzip`) or an unknown one is not scanned (`unsupported`). The engine
+sends `content-encoding` even when header filters would drop it.
 
 Sniffing has a blind spot: a body without the header that starts with
 the gzip or zstd magic and then fails to decode counts as
@@ -229,31 +230,44 @@ pipeline needs one, add a field in `Sink::emit` (`watch.rs`) or map
 `matched` to ids downstream.
 
 Events go to a writer thread through a queue of 16384 lines. When it is
-full the event is dropped (`events_dropped`); a scan never waits for
-the log. The thread writes in batches of at most 256 lines and flushes
+full, or the writer thread is gone (it panicked; the agent then exits 1
+at its stop), the event is dropped (`events_dropped`); a scan never
+waits for the log. The thread writes in batches of at most 256 lines and flushes
 after each one.
 
 SIGTERM or SIGINT stops the agent cleanly: it stops listening, ends its
 conns (a tap still open counts as `aborted`), writes every event still
-queued, prints a last stats line (unless `--stats-interval 0`) and
-exits 0. It waits for the writer up to 5 s after the signal. When the
-events output is stuck (a full disk, a pipe nobody reads), or on a
-second SIGTERM or SIGINT, it gives up and exits 1. The events it may
-not have written are counted as `lost` in the last stats line; that is
-an upper bound, since the writer's last batch counts whole even if part
-of it went out. If stderr is stuck too, the stats line and the messages
-may not get out, but the agent still exits 1 half a second later.
-Events still queued when it is killed (SIGKILL) or crashes are lost
-uncounted.
+queued and exits 0. It waits for the writer up to 5 s after the
+signal. A write that fails (a full disk, `ENOSPC`; a closed pipe) does
+not hold the writer up: it counts in `write_errors`, the writer goes on
+and finishes (its last flush tries once more what earlier failed
+flushes left buffered, a failure counted too, and then drops it), and the agent still exits 0 without the lost-events line
+below (the first failed write was reported on stderr when it came). When a write blocks instead (a pipe or FIFO
+nobody reads, a hung network mount), or on a second SIGTERM or SIGINT,
+the agent gives up and exits 1.
+It says so on stderr first, in one line: if events may not have been
+written, `at most N events lost`, an upper bound, since the writer's
+last batch counts whole even if part of it went out; if none were
+waiting (the writer stuck reopening a FIFO nobody reads, say), `the
+event writer did not finish in time`. This count is not a metric: the
+process is ending. If stderr is stuck too, the line may not get out,
+but the agent still exits 1 half a second later. Events still queued
+when it is killed (SIGKILL) or crashes are lost uncounted.
 
 SIGHUP reopens `--events PATH`: after a rotation renamed the file, the
 agent writes what it still buffers to the renamed one and goes on in a
-new file at the path (a reopen that fails keeps the old file, and says
-so on stderr). The writer reopens between batches, so a queue that
+new file at the path. If that write fails (a full disk, a file at its
+size cap), it counts in `write_errors` and the bytes the renamed file
+did not take go to the new file instead (when the renamed file took
+part of a line, the rest starts the new one), with a line on stderr;
+the old file is closed either way, so deleting it frees its space. If
+the open fails, the agent keeps writing to the old file, buffered bytes
+included, and says so on stderr; the next SIGHUP tries again. The
+writer reopens between batches, so a queue that
 never runs empty does not hold the rotation back. In logrotate, rename
 and send SIGHUP in `postrotate` rather than use `copytruncate`, which
 can lose lines written during the copy. The same SIGHUP also reloads
-the list (see below).
+the list, independently of the reopen (see below).
 
 Events hold client addresses and full URIs, query strings included.
 A file the agent creates gets mode 0640 (less the umask); an existing
@@ -273,6 +287,14 @@ several compiled lists at once: the running one, the one a reload is
 compiling, and every earlier one that a tap still open runs on (a long
 response can outlive more than one reload). Size `MemoryMax` for all
 of them.
+
+The events reopen and the list reload of one SIGHUP are independent:
+the writer reopens between batches (within 0.1 s of the signal when it
+is idle), and the reload runs on its own thread. Neither waits for the
+other, they come in no set order, and one that fails does not stop the
+other: a failed open keeps the old events file, a failed reload the
+old list. SIGHUPs that come while a reload runs make one more reload,
+not one each.
 
 The agent compares the file with the bytes it read last, good or bad.
 The same bytes: nothing is done or said, so a logrotate SIGHUP costs
@@ -299,7 +321,7 @@ counted.
 `systemctl reload` only sends the signal, and the reload runs after it,
 so the command succeeds whatever the file holds: a bad list shows only
 in that stderr line and in `reload_errors`. Alert on any rise of
-`reload_errors`.
+`reload_errors` (`increase(leak_watch_reload_errors_total[10m]) > 0`).
 
 Replace a list by rename: write the new one to a temporary file in the
 same directory, then `mv` it over the old one. An edit in place can be
@@ -315,14 +337,16 @@ running list and says once per process
 neither counter moves.
 
 The stop does not wait for a reload. A reload checks for SIGTERM or
-SIGINT before it reads the file and again just before it takes
-effect: once one has come, it swaps, counts and says nothing. A reload
-already past that second check still finishes and says what it did,
-and the stop waits for that line before it exits. A stats line waits
-for it too, so a counter never moves without its line, and `reloads`
-and `pattern_hits` in one line are of the same list.
+SIGINT before it reads the file and again just before it takes effect:
+once one has come, the reload ends there, with no swap, no counter
+moved and no stderr line. A reload already past that second check
+still finishes and says what it did, and the stop waits for that line
+before it exits. A scrape does not wait for a reload: for a moment one
+can show the new list's `pattern_hits` before `reloads` counts the
+swap, or the counter before the stderr line is out.
 
-How `pattern_hits` counts across reloads: see [Stats](#stats).
+How `pattern_hits` counts across reloads: see
+[leak_watch counters](#leak_watch-counters).
 
 ## Checking a configuration
 
@@ -393,7 +417,8 @@ LogsDirectoryMode=0750
 ExecStart=/usr/local/bin/leak_watch \
     --listen unix:/run/leak_watch/leak.sock \
     --pm-file /etc/leak_watch/leaks.txt \
-    --events /var/log/leak_watch/leaks.jsonl --tap-max 64
+    --events /var/log/leak_watch/leaks.jsonl --tap-max 64 \
+    --metrics-listen 127.0.0.1:9464
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 # a decoder's state is not bounded by --max-decoded (up to 16 MiB for a
@@ -406,8 +431,9 @@ WantedBy=multi-user.target
 ```
 
 nginx then names `server unix:/run/leak_watch/leak.sock;` in the
-agent group. The stats lines go to the journal; `systemctl reload`
-reloads the list and reopens the events file.
+agent group. Its messages go to the journal, its counters to
+Prometheus (see Metrics); `systemctl reload` reloads the list and
+reopens the events file.
 
 A list change then goes out as a check of the new file, with the
 unit's flags, followed by a rename and a reload:
@@ -417,7 +443,8 @@ cp leaks.txt /etc/leak_watch/leaks.txt.new
 runuser -u leak-watch -- /usr/local/bin/leak_watch --check-config \
     --listen unix:/run/leak_watch/leak.sock \
     --pm-file /etc/leak_watch/leaks.txt.new \
-    --events /var/log/leak_watch/leaks.jsonl --tap-max 64 &&
+    --events /var/log/leak_watch/leaks.jsonl --tap-max 64 \
+    --metrics-listen 127.0.0.1:9464 &&
 mv /etc/leak_watch/leaks.txt.new /etc/leak_watch/leaks.txt &&
 systemctl reload leak_watch
 ```
@@ -447,48 +474,145 @@ cores, give the agent more conns (each nginx worker opens `keepalive` ×
 to match. Give the taps a group of their own, as
 [§10](../../../../docs/examples.md#10-async-response-tap) shows.
 
-## Stats
+## Metrics
 
-Every `--stats-interval` seconds, on stderr:
+`--metrics-listen IP:PORT` serves `GET /metrics` in the Prometheus
+text format (version 0.0.4). It is off by default. The address is an
+IP address and a port, `127.0.0.1:9464` or `[::1]:9464`; a host name,
+an address without a port or a unix socket exits with status 2. With
+port `0` the system picks a free port, and the startup line on stderr
+names the address bound (`metrics on http://127.0.0.1:41234/metrics`).
 
-```text
-leak_watch: stats responses=N truncated=N decode_partial=N decode_error=N unsupported=N no_encoding=N sniffed=N hits=N events_dropped=N aborted=N reloads=N reload_errors=N taps_skipped=N write_errors=N lost=N
+The endpoint has no authentication and no TLS: bind it to localhost,
+or to an address only the Prometheus host reaches. The `matched`
+labels show the entries of the list, and the `process_*` series the
+agent's memory and descriptors.
+
+```yaml
+scrape_configs:
+  - job_name: leak_watch
+    static_configs:
+      - targets: ["127.0.0.1:9464"]
 ```
 
-| counter | counts |
+The server runs on a thread of its own, not on the agent's runtime, so
+a scrape is answered while the sinks keep every worker thread busy.
+`GET` and `HEAD` of `/metrics` answer 200; a query string (Prometheus
+`params`) is allowed and ignored, and so is the scheme and host of an
+absolute target (`GET http://host:port/metrics`). Another path answers
+404, another method on `/metrics` 405, a malformed request (a request
+line that is not `METHOD target HTTP/1.0` or `HTTP/1.1`, a method that
+is not an HTTP token, a target that is not ASCII, a target starting
+with `http:` or `https:` that does not go on with `//` and an authority
+that follows RFC 3986 and has a host, a head
+over 8 KiB or cut short by the client) 400, and a render failure 500.
+A connection whose first bytes cannot start a request line gets its
+400 at once, without waiting for a line end: a client of another
+protocol (an xngin engine whose agent address is this port, say) does
+not hold a slot until the deadline.
+A request whose method is `HEAD` gets no body, its 400 included. The
+header lines are not read. Lines end in CRLF. The body is never
+compressed (`Accept-Encoding` is ignored), and each connection closes
+after one response. At most 4 connections are served at once, each given 5 s in
+all to send its request and take the response; a connection beyond
+those is closed unanswered, so clients that hold the 4 slots make
+scrapes fail until they time out. Rendering is not timed: it reads
+counters and `/proc`, one scrape at a time. A render still running at
+the 5 s mark keeps its slot until it returns, and the connection then
+closes unanswered. A stop never waits for the metrics server.
+
+The values are read at each scrape. The `leak_watch_*` and
+`xngin_rs_*` series start at 0 when the agent starts; the process
+metrics report the process's current values from the first scrape.
+
+### leak_watch counters
+
+The other sections of this README name these counters without the
+`leak_watch_` prefix and the `_total` suffix (`aborted`,
+`events_dropped`).
+
+| metric | counts |
 |---|---|
-| `responses` | taps that ended: the last frame, a hit, the cap, the end of decoding or an unsupported coding, and taps without a body (`Content-Length: 0`). Not a tap that ended early (`aborted`), nor a skipped one |
-| `truncated` | responses not scanned whole (see Decoding and sizes) |
-| `decode_partial` | coded bodies corrupt after some output (a body the engine cut counts as `truncated` instead) |
-| `decode_error` | coded bodies corrupt before any output (a body the engine cut counts as `truncated` instead) |
-| `unsupported` | responses with a list of codings or an unknown one, not scanned, an empty body included; never in `truncated` |
-| `no_encoding` | taps without `Content-Encoding`, counted when the tap starts |
-| `sniffed` | of those, bodies decoded by their magic bytes, counted when sniffed |
-| `hits` | hits, logged or dropped |
-| `events_dropped` | events lost to a full queue |
-| `aborted` | taps that ended before their last frame: the engine aborted them, the conn was lost, or the agent stopped. Their bodies were not scanned whole and they are not in `responses` |
-| `reloads` | lists a SIGHUP swapped in (see [Reloading the list](#reloading-the-list)) |
-| `reload_errors` | reloads that kept the old list: its file could not be read or compiled. Alert on any rise |
-| `taps_skipped` | taps the SDK skipped because their conn had no tap slot free: not scanned at all. When it grows, raise `--tap-max` |
-| `write_errors` | failed event writes or flushes; the first is reported on stderr |
-| `lost` | at most this many events lost when a stop gave up on the writer (see Events); 0 otherwise |
+| `leak_watch_responses_total` | taps that ended: the last frame, a hit, the cap, the end of decoding or an unsupported coding, and taps without a body (`Content-Length: 0`). Not a tap that ended early (`aborted`), nor a skipped one |
+| `leak_watch_truncated_total` | responses not scanned whole (see Decoding and sizes) |
+| `leak_watch_decode_partial_total` | coded bodies corrupt after some output. A body the engine cut counts as `truncated` instead when the decoder fails only at its end; one found corrupt inside a frame, the last included, counts here, cut or not, since the engine's flag comes after it (see Decoding and sizes) |
+| `leak_watch_decode_error_total` | coded bodies corrupt before any output. A body the engine cut counts as `truncated` instead when the decoder fails only at its end; one found corrupt inside a frame, the last included, counts here, cut or not, since the engine's flag comes after it (see Decoding and sizes) |
+| `leak_watch_unsupported_total` | responses with a list of codings or an unknown one, not scanned, an empty body included; never in `truncated` |
+| `leak_watch_no_encoding_total` | taps without `Content-Encoding` or with one empty value, counted when the tap starts |
+| `leak_watch_sniffed_total` | of those, bodies decoded by their magic bytes, counted when sniffed |
+| `leak_watch_hits_total` | hits, logged or dropped |
+| `leak_watch_events_dropped_total` | events lost to a full queue or a writer thread that is gone |
+| `leak_watch_aborted_total` | taps that ended before their last frame: the engine aborted them (or sent a new NOTIFY on the stream), the conn was lost, or the agent stopped. Their bodies were not scanned whole and they are not in `responses` |
+| `leak_watch_write_errors_total` | failed event write and flush attempts (not lost events: a failed flush keeps its bytes for a later one, until the stop's last flush); the first is reported on stderr |
+| `leak_watch_reloads_total` | lists a SIGHUP swapped in (see [Reloading the list](#reloading-the-list)) |
+| `leak_watch_reload_errors_total` | reloads that kept the old list: its file could not be read or compiled. Alert on any rise |
+| `leak_watch_pattern_hits_total{matched="..."}` | hits per list entry (below) |
 
-With `--stats-json` the line is one JSON object instead (keys sorted),
-with the same counters, `ts` (Unix time) and `pattern_hits`: the hits
-of each entry of the current list that hit, since the entry came into
-the list, in list order, each named as in an event's `matched`:
-
-```json
-{"aborted":0,"decode_error":0,"decode_partial":0,"events_dropped":0,"hits":3,"lost":0,"no_encoding":3,"pattern_hits":[{"hits":2,"matched":"SQL syntax error"},{"hits":1,"matched":"Traceback (most recent call last)"}],"reload_errors":0,"reloads":0,"responses":3,"sniffed":0,"taps_skipped":0,"truncated":0,"ts":1764680000.5,"unsupported":0,"write_errors":0}
-```
+`leak_watch_pattern_hits_total` has one series per entry of the
+current list that hit since the entry came into the list, with
+`matched` set to the entry as written in the file (a regex: its
+source), as in an event's `matched`. Until the first reload its series
+sum to `leak_watch_hits_total` once the counts settle; a scrape taken
+while hits arrive may read the total before some of them. An entry
+that never hit has no series, so until the first hit the family is
+absent: write `sum(leak_watch_pattern_hits_total) or vector(0)` where
+an absent family matters. Two identical list lines make one series. A
+long entry makes a long label value: a scrape config whose
+`label_value_length_limit` is below it fails the whole scrape.
 
 After a reload an entry keeps its count when the list before had the
-same line, a new entry starts at 0, and a dropped one leaves the
-report; an entry dropped and added back later starts at 0 again. A tap
-that began before the reload goes on counting on the entries of its
-own list: its hit on an entry the reload dropped is in `hits` but in
-no `pattern_hits` entry. So the sum of `pattern_hits` need not equal
-`hits`.
+same line, a new entry has no series until it hits, and a dropped one
+leaves the scrape (Prometheus marks its series stale); an entry dropped
+and added back later starts at 0 again, which `rate()` and `increase()`
+take as a counter reset. A tap that began before the reload goes on
+counting on the entries of its own list: its hit on an entry the reload
+dropped is in `hits` but in no `pattern_hits` series. So after a reload
+the sum of the series need not equal `hits`.
+
+### SDK counters
+
+The Rust SDK's counters for the agent's listener (`ServerStats`, see
+`Server::stats`) are exported as `xngin_rs_*`. The engine reports its
+side of the same conns as `xngin_agent_*`
+([config reference, *Status and metrics*](../../../../docs/config-reference.md#status-and-metrics));
+the names do not collide, so both can go to one Prometheus.
+
+| metric | type | value |
+|---|---|---|
+| `xngin_rs_conns_accepted_total` | counter | connections the listener accepted, whether or not their handshake then succeeded |
+| `xngin_rs_conns_open` | gauge | connections open now, until their read loop ends. At steady state it equals the engine's `xngin_agent_conns{state="ready"}` for this agent (summed over the nginx instances that connect to it), plus the conns still in their handshake |
+| `xngin_rs_tls_errors_total` | counter | failed TLS handshakes; always 0 here, since leak_watch listens without TLS |
+| `xngin_rs_accept_errors_total` | counter | accept errors the listener survived (out of descriptors or memory) |
+| `xngin_rs_protocol_errors_total` | counter | connections closed on a frame that could not be decoded |
+| `xngin_rs_notify_errors_total` | counter | NOTIFYs dropped because they did not parse |
+| `xngin_rs_taps_total` | counter | taps given a tap slot whose NOTIFY parsed, counted as it parses (before the tap is scanned) |
+| `xngin_rs_taps_open` | gauge | taps holding a tap slot now: at most `--tap-max` per conn (1 when `--tap-max` is 0) |
+| `xngin_rs_taps_skipped_total` | counter | taps the SDK skipped because their conn had no tap slot free: not scanned at all. When it grows, raise `--tap-max` |
+
+Each tap NOTIFY the SDK dispatches counts once: in `taps`, in
+`taps_skipped`, or (a tap that took a slot and then did not parse) in
+`notify_errors`. A conn closed on a bad frame counts in
+`protocol_errors` only: the frames that came in the same read as the
+bad one, complete ones included, are dropped undispatched and
+uncounted. The SDK
+also counts request streams (`requests`, `requests_open`); leak_watch
+does not export them, since it only gets taps.
+
+### Process metrics
+
+On Linux only, the process collector of the `prometheus` crate adds
+`process_cpu_seconds_total`, `process_resident_memory_bytes`,
+`process_virtual_memory_bytes`, `process_open_fds`, `process_max_fds`,
+`process_threads` and `process_start_time_seconds`, read from `/proc`
+at each scrape. On other systems these series are absent.
+
+- `process_cpu_seconds_total` counts whole seconds: take its `rate()`
+  over minutes, not over a few scrapes.
+- `process_resident_memory_bytes` is sampled at the scrape. It misses
+  short peaks: a decoder's state is not bounded by `--max-decoded` (up
+  to 16 MiB for a brotli window) and lives only as long as its tap.
+  Size `MemoryMax` and `--tap-max` from a load test, or from
+  `max_over_time()` over a long busy period, not from one scrape.
 
 ## Build
 
