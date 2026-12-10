@@ -14,9 +14,12 @@ the agent. The agent takes each tap's BODY frames through an SDK
 across frame boundaries. The first hit writes the event and stops the
 copy (`Flow::Stop`).
 
-Only taps are scanned. A held response (`xngin_response on`) is
-buffered by the SDK and gets a plain `allow` at its last frame, with no
-scan, so use `xngin_response async`.
+Only taps are scanned, by leak_watch's own choice for now: the SDK
+offers a sink for every stream with a body, and leak_watch's
+`body_sink` declines all but response taps (it checks `http-response`
+and `is_async`). A held response (`xngin_response on`) therefore goes
+to `handle` and gets a plain `allow` at its last frame, with no scan,
+so use `xngin_response async`.
 
 nginx side: [docs/examples.md §11](../../../../docs/examples.md#11-data-leak-monitoring-leak_watch-example).
 
@@ -43,15 +46,20 @@ cargo run --release --example leak_watch -- \
 | `--stats-json` | off | the stats line as one JSON object, with hits per list entry |
 | `--threads N` | 2 | tokio worker threads |
 | `--tap-max N` | twice the SDK's `Server::max_streams` | tap slots per agent conn (`Server::max_tap_streams`) |
+| `--check-config` | off | check the list and `--events`, print one line and exit (see [Checking a configuration](#checking-a-configuration)) |
 
 Exactly one of `--pm-file` and `--re-file` is required. A bad start
 exits with status 2 before anything listens: both lists or neither, an
-unreadable (named by its path) or empty list, a bad regex (named by its
-line number), a switch of the other list kind (`--pm-icase` with
+unreadable (named by its path), non-UTF-8 or empty list, a bad regex
+(named by its line number), a set of regexes over the regex crate's
+size limit, a switch of the other list kind (`--pm-icase` with
 `--re-file`, `--re-icase` or `--re-window` with `--pm-file`), a
 malformed number, `--re-window` above 1 MiB, or `--max-decoded 0`.
 An events file that cannot be opened, a runtime that cannot start or
 an address it cannot listen on exits with status 1.
+
+The list is read at start and again on SIGHUP (see
+[Reloading the list](#reloading-the-list)).
 
 ## Lists
 
@@ -247,13 +255,124 @@ new file at the path (a reopen that fails keeps the old file, and says
 so on stderr). The writer reopens between batches, so a queue that
 never runs empty does not hold the rotation back. In logrotate, rename
 and send SIGHUP in `postrotate` rather than use `copytruncate`, which
-can lose lines written during the copy.
+can lose lines written during the copy. The same SIGHUP also reloads
+the list (see below).
 
 Events hold client addresses and full URIs, query strings included.
 A file the agent creates gets mode 0640 (less the umask); an existing
 one keeps its mode. A default ACL on the directory replaces the umask
 for new files and can give others access: keep the events directory
 free of default ACLs (`getfacl -d DIR` lists none).
+
+## Reloading the list
+
+SIGHUP also reads the list file again: the same path, as the same kind
+(`--pm-file` or `--re-file`), with the same options. Changing any of
+those takes a restart. The new list is compiled on a thread of its
+own, then swapped in at once. Taps already open finish on the list
+they started with; taps that start after the swap use the new one.
+A list is freed when the last tap on it ends, so the agent can hold
+several compiled lists at once: the running one, the one a reload is
+compiling, and every earlier one that a tap still open runs on (a long
+response can outlive more than one reload). Size `MemoryMax` for all
+of them.
+
+The agent compares the file with the bytes it read last, good or bad.
+The same bytes: nothing is done or said, so a logrotate SIGHUP costs
+little, also while a broken edit sits in the file. Other bytes, even a
+changed comment, are compiled:
+
+- a list that compiles replaces the running one, counts in `reloads`
+  and says `leak_watch: reloaded PATH: N pm patterns` (or `re`) on
+  stderr;
+- a list that does not keeps the running one, counts in
+  `reload_errors` and says, on one line,
+  `leak_watch: reload PATH: ERROR; keeping the old list (N patterns)`.
+  ERROR is one a start would exit 2 with: an unreadable or non-UTF-8
+  file, a list with no entries (blank lines and comments only), a bad
+  regex (named by its line number), or a set of regexes over the regex
+  crate's size limit.
+
+A file that cannot be read has no bytes to compare, so every SIGHUP
+while it stays unreadable reports and counts it again. A file put back
+to the running list's bytes after a failed reload says
+`leak_watch: PATH is the running list again`; nothing is compiled or
+counted.
+
+`systemctl reload` only sends the signal, and the reload runs after it,
+so the command succeeds whatever the file holds: a bad list shows only
+in that stderr line and in `reload_errors`. Alert on any rise of
+`reload_errors`.
+
+Replace a list by rename: write the new one to a temporary file in the
+same directory, then `mv` it over the old one. An edit in place can be
+read half written, and a half-written list that still compiles goes
+in. Every SIGHUP reloads, so a logrotate run also picks up an edit of
+the list file that was not meant to go in yet: keep drafts at another
+path.
+
+Only a regular file is reloaded. When the path is anything else (a
+FIFO, whose read would block, or a directory), the agent keeps the
+running list and says once per process
+`leak_watch: reload PATH: not a regular file; list reload needs one`;
+neither counter moves.
+
+The stop does not wait for a reload. A reload checks for SIGTERM or
+SIGINT before it reads the file and again just before it takes
+effect: once one has come, it swaps, counts and says nothing. A reload
+already past that second check still finishes and says what it did,
+and the stop waits for that line before it exits. A stats line waits
+for it too, so a counter never moves without its line, and `reloads`
+and `pattern_hits` in one line are of the same list.
+
+How `pattern_hits` counts across reloads: see [Stats](#stats).
+
+## Checking a configuration
+
+`--check-config` takes the command line of a start (the flags of the
+unit's `ExecStart`; `--listen` is still required) and makes the
+checks a start makes before it listens:
+
+- the command line parses and the list loads and compiles, with a
+  start's messages and exit status 2 when they do not;
+- `--events`, unless `-`: an existing path must open for appending
+  (a FIFO is only checked for write permission, see below), and a
+  missing one needs a directory that this user may write and search
+  to be created in (a bare name: the current directory; a symlink to
+  a missing file: the directory of its target, where a start creates
+  it). Otherwise, and for an empty path, one ending in `/` or whose
+  last name is `.` or `..` (or a symlink to such a path), which a
+  start cannot create, it exits 1.
+
+It creates and changes nothing: no events file, no socket, no signal
+handler. The listen address is not checked, not even its syntax: the
+SDK has no parser to check it with, and binding it would disturb the
+socket of the agent already running. Nor is the nginx side; that is
+`nginx -t`.
+
+A start opens the events path with `O_CREAT`, which the check cannot
+try without creating the file, and Linux can refuse that for a file or
+FIFO the check found writable: one in a sticky, world-writable
+directory such as `/tmp`, owned by neither the service user nor the
+directory's owner (`fs.protected_regular`, `fs.protected_fifos`). Keep
+the events file in a directory of the service's own.
+
+On success it prints one line to stdout and exits 0:
+
+```text
+leak_watch: config ok: 3 pm patterns, window 35, packed searcher
+```
+
+`window` is the bytes a scan keeps in front of a new piece of body:
+the longest phrase less one for `--pm-file`, `--re-window` or less for
+`--re-file` (see [Lists](#lists)). A phrase list names its searcher,
+`packed` or `automaton`, which depends on the CPU too. An events FIFO
+is not opened: a write end opened and closed would hand a reader
+waiting for one (a log shipper) an end of file. It passes with write
+permission and adds `; events: a FIFO, a start waits for a reader`.
+
+The checks run as the user that runs them: run it as the service user
+(`runuser -u leak-watch -- leak_watch --check-config ...`).
 
 ## Service
 
@@ -281,7 +400,8 @@ ExecStart=/usr/local/bin/leak_watch \
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 # a decoder's state is not bounded by --max-decoded (up to 16 MiB for a
-# brotli window): size this, and --tap-max, from a load test
+# brotli window): size this, and --tap-max, from a load test; a list
+# reload compiles a new list while open taps keep the older ones
 MemoryMax=<from a load test>
 
 [Install]
@@ -290,14 +410,36 @@ WantedBy=multi-user.target
 
 nginx then names `server unix:/run/leak_watch/leak.sock;` in the
 agent group. The stats lines go to the journal; `systemctl reload`
-reopens the events file.
+reloads the list and reopens the events file.
+
+A list change then goes out as a check of the new file, with the
+unit's flags, followed by a rename and a reload:
+
+```sh
+cp leaks.txt /etc/leak_watch/leaks.txt.new
+runuser -u leak-watch -- /usr/local/bin/leak_watch --check-config \
+    --listen unix:/run/leak_watch/leak.sock \
+    --pm-file /etc/leak_watch/leaks.txt.new \
+    --events /var/log/leak_watch/leaks.jsonl --tap-max 64 &&
+mv /etc/leak_watch/leaks.txt.new /etc/leak_watch/leaks.txt &&
+systemctl reload leak_watch
+```
+
+Use `reload` for a list change, not `restart`. A restart stops the
+running agent before the new one loads the list: a list that fails
+then leaves no agent running (the start exits 2), and nothing is
+scanned until the list is fixed. A reload with a bad list keeps the
+old one running. An `ExecStartPre=` with `--check-config` would not
+help a restart: it runs after the old agent has stopped and fails
+where the start would.
 
 The unit is `Type=simple`, so systemd counts the agent as started
 before it has loaded its lists and opened its socket, and a reload or
 a stop can come during that time. The agent handles SIGHUP, SIGTERM
 and SIGINT before it loads anything, so neither kills it uncleanly: a
-reload then at most reopens the file just opened, and a stop during
-startup takes effect once it is up.
+reload then reopens the events file just opened and, once the list is
+loaded, reads it again, which changes nothing unless the file was
+edited meanwhile; a stop during startup takes effect once it is up.
 
 ## Scaling
 
@@ -313,7 +455,7 @@ to match. Give the taps a group of their own, as
 Every `--stats-interval` seconds, on stderr:
 
 ```text
-leak_watch: stats responses=N truncated=N decode_partial=N decode_error=N unsupported=N no_encoding=N sniffed=N hits=N events_dropped=N aborted=N taps_skipped=N write_errors=N lost=N
+leak_watch: stats responses=N truncated=N decode_partial=N decode_error=N unsupported=N no_encoding=N sniffed=N hits=N events_dropped=N aborted=N reloads=N reload_errors=N taps_skipped=N write_errors=N lost=N
 ```
 
 | counter | counts |
@@ -328,18 +470,28 @@ leak_watch: stats responses=N truncated=N decode_partial=N decode_error=N unsupp
 | `hits` | hits, logged or dropped |
 | `events_dropped` | events lost to a full queue |
 | `aborted` | taps that ended before their last frame: the engine aborted them, the conn was lost, or the agent stopped. Their bodies were not scanned whole and they are not in `responses` |
+| `reloads` | lists a SIGHUP swapped in (see [Reloading the list](#reloading-the-list)) |
+| `reload_errors` | reloads that kept the old list: its file could not be read or compiled. Alert on any rise |
 | `taps_skipped` | taps the SDK skipped because their conn had no tap slot free: not scanned at all. When it grows, raise `--tap-max` |
 | `write_errors` | failed event writes or flushes; the first is reported on stderr |
 | `lost` | at most this many events lost when a stop gave up on the writer (see Events); 0 otherwise |
 
 With `--stats-json` the line is one JSON object instead (keys sorted),
 with the same counters, `ts` (Unix time) and `pattern_hits`: the hits
-of each list entry that hit since the start, in list order, each named
-as in an event's `matched`:
+of each entry of the current list that hit, since the entry came into
+the list, in list order, each named as in an event's `matched`:
 
 ```json
-{"aborted":0,"decode_error":0,"decode_partial":0,"events_dropped":0,"hits":3,"lost":0,"no_encoding":3,"pattern_hits":[{"hits":2,"matched":"SQL syntax error"},{"hits":1,"matched":"Traceback (most recent call last)"}],"responses":3,"sniffed":0,"taps_skipped":0,"truncated":0,"ts":1764680000.5,"unsupported":0,"write_errors":0}
+{"aborted":0,"decode_error":0,"decode_partial":0,"events_dropped":0,"hits":3,"lost":0,"no_encoding":3,"pattern_hits":[{"hits":2,"matched":"SQL syntax error"},{"hits":1,"matched":"Traceback (most recent call last)"}],"reload_errors":0,"reloads":0,"responses":3,"sniffed":0,"taps_skipped":0,"truncated":0,"ts":1764680000.5,"unsupported":0,"write_errors":0}
 ```
+
+After a reload an entry keeps its count when the list before had the
+same line, a new entry starts at 0, and a dropped one leaves the
+report; an entry dropped and added back later starts at 0 again. A tap
+that began before the reload goes on counting on the entries of its
+own list: its hit on an entry the reload dropped is in `hits` but in
+no `pattern_hits` entry. So the sum of `pattern_hits` need not equal
+`hits`.
 
 ## Build
 

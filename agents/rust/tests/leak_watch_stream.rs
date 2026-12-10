@@ -185,6 +185,20 @@ fn sink_only_for_responses() {
 }
 
 #[test]
+fn no_sink_for_a_held_response() {
+    // a held response (not ASYNC) stays on `handle`, whatever its coding
+    let (w, _rx) = pm_watch();
+    for ce in ["", "gzip"] {
+        let v = Notify {
+            flags: FL_NOTIFY_HAS_BODY,
+            ..Notify::ce(ce)
+        }
+        .view();
+        assert!(w.body_sink(&v).is_none(), "{ce:?}");
+    }
+}
+
+#[test]
 fn sink_hit_stops_at_once_with_the_event() {
     for dec in DECODED {
         let (w, rx) = watch_with(pm(), dec);
@@ -471,10 +485,12 @@ fn sink_sniffs_a_magic_split_across_frames() {
                 let mut s = w.body_sink(&view("")).unwrap();
                 let mut pos = 0;
                 for &k in first {
-                    assert_eq!(s.chunk(&data[pos..pos + k]), Flow::Continue);
+                    assert!(matches!(s.chunk(&data[pos..pos + k]), Flow::Continue));
                     pos += k;
                 }
-                let stopped = data[pos..].chunks(4096).any(|c| s.chunk(c) == Flow::Stop);
+                let stopped = data[pos..]
+                    .chunks(4096)
+                    .any(|c| matches!(s.chunk(c), Flow::Stop));
                 assert!(stopped, "{enc} {first:?}");
                 let e = event(&rx);
                 assert_eq!(e["matched"], "SQL syntax error", "{enc} {first:?}");
@@ -928,7 +944,7 @@ fn sink_dropped_without_finish_counts_as_aborted() {
     let (w, rx) = pm_watch();
     for (enc, body) in [("", page(5_000)), ("gzip", gz(&page(50_000)))] {
         let mut s = w.body_sink(&view(enc)).unwrap();
-        assert_eq!(s.chunk(&body[..1000]), Flow::Continue);
+        assert!(matches!(s.chunk(&body[..1000]), Flow::Continue));
         drop(s);
     }
     assert!(rx.try_recv().is_err());

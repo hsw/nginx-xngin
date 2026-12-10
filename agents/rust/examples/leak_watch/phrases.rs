@@ -25,6 +25,7 @@ pub const RE_WINDOW: usize = 4096;
 pub const RE_WINDOW_MAX: usize = 1 << 20;
 
 /// `--pm-icase`, `--re-icase` and `--re-window`.
+#[derive(Clone)]
 pub struct ListOpts {
     pub pm_icase: bool,
     pub re_icase: bool,
@@ -167,9 +168,14 @@ impl Matcher {
 
     /// "pm" or "re": the event's `kind`.
     pub fn kind(&self) -> &'static str {
+        self.list_kind().name()
+    }
+
+    /// The kind of list it was compiled from.
+    pub fn list_kind(&self) -> ListKind {
         match self.engine {
-            Engine::Pm { .. } => "pm",
-            Engine::Re { .. } => "re",
+            Engine::Pm { .. } => ListKind::Pm,
+            Engine::Re { .. } => ListKind::Re,
         }
     }
 
@@ -178,9 +184,8 @@ impl Matcher {
         &self.pats
     }
 
-    /// A phrase list searched by the packed searcher, for tests.
-    #[doc(hidden)]
-    #[allow(dead_code)]
+    /// A phrase list searched by the packed searcher, not the
+    /// automaton: see [`PmSearch`] (it also depends on the CPU).
     pub fn is_packed(&self) -> bool {
         matches!(
             self.engine,
@@ -191,9 +196,7 @@ impl Matcher {
         )
     }
 
-    /// Bytes a [`Scan`] keeps between pieces, for tests.
-    #[doc(hidden)]
-    #[allow(dead_code)]
+    /// Bytes a [`Scan`] keeps between pieces: the effective window.
     pub fn kept(&self) -> usize {
         self.keep()
     }
@@ -354,15 +357,47 @@ impl Scan {
     }
 }
 
-/// Load the one list given: `pm_file` (`--pm-file`) or `re_file`
-/// (`--re-file`).
-pub fn load(pm_file: Option<&str>, re_file: Option<&str>, o: &ListOpts) -> Result<Matcher, String> {
-    let read = |p: &str| std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}"));
-    match (pm_file, re_file) {
-        (Some(p), None) => Matcher::pm(&read(p)?, o.pm_icase).map_err(|e| format!("{p}: {e}")),
-        (None, Some(p)) => {
-            Matcher::re(&read(p)?, o.re_icase, o.re_window).map_err(|e| format!("{p}: {e}"))
+/// The kind of a list: `--pm-file` or `--re-file`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListKind {
+    Pm,
+    Re,
+}
+
+impl ListKind {
+    /// "pm" or "re", as [`Matcher::kind`].
+    pub fn name(self) -> &'static str {
+        match self {
+            ListKind::Pm => "pm",
+            ListKind::Re => "re",
         }
-        _ => Err("exactly one of --pm-file and --re-file is required".into()),
     }
+}
+
+/// Compile a list of `kind` from the file's bytes, with the options of
+/// the command line. The error does not name the file.
+pub fn compile(kind: ListKind, b: &[u8], o: &ListOpts) -> Result<Matcher, String> {
+    let text = std::str::from_utf8(b).map_err(|e| format!("not UTF-8: {e}"))?;
+    match kind {
+        ListKind::Pm => Matcher::pm(text, o.pm_icase),
+        ListKind::Re => Matcher::re(text, o.re_icase, o.re_window),
+    }
+}
+
+/// Load the one list given: `pm_file` (`--pm-file`) or `re_file`
+/// (`--re-file`). The file is read once; its bytes come back with the
+/// list, for a reload to compare with.
+pub fn load(
+    pm_file: Option<&str>,
+    re_file: Option<&str>,
+    o: &ListOpts,
+) -> Result<(Matcher, Vec<u8>), String> {
+    let (p, kind) = match (pm_file, re_file) {
+        (Some(p), None) => (p, ListKind::Pm),
+        (None, Some(p)) => (p, ListKind::Re),
+        _ => return Err("exactly one of --pm-file and --re-file is required".into()),
+    };
+    let b = std::fs::read(p).map_err(|e| format!("{p}: {e}"))?;
+    let m = compile(kind, &b, o).map_err(|e| format!("{p}: {e}"))?;
+    Ok((m, b))
 }
