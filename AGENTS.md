@@ -203,17 +203,27 @@ python3 -m pytest test/cases -q
   post `c->write` after it: what is freed is the request pool and
   `c->pool` (the `c->log->data` ctx with it), and `c->data` is
   recycled (free-list link). The `ngx_connection_t` itself is not
-  freed (a `cycle->connections` slot, or an h2 fake conn on the h2c
-  free list), so reading `c->destroyed` stays valid: hoist
-  `r->background` and use ngx_http_run_posted_requests(c), which stops
-  on `c->destroyed` (ngx_http_free_request sets it, h2 too) — as stock
-  ngx_http_request_handler does after terminate_request.
-  A post made BEFORE any finalize (post_phases on allow/fail-open)
-  is safe: the mirror's own count ref keeps the conn alive, a later
-  close unposts it (ngx_close_connection, ngx_http_v2_close_stream),
-  and set_keepalive / set_lingering_close switch `c->write->handler`
-  to ngx_http_empty_handler, so the post runs that, FIFO, before the
-  conn reads its next request.
+  freed at once — a `cycle->connections` slot, or an h2 fake conn on
+  the h2c free list — so reading `c->destroyed` stays valid for the
+  rest of the current handler only: the h2 fake conn lives in
+  `h2c->pool`, which the posted idle handler
+  (ngx_http_v2_handle_connection) destroys once no stream is left.
+  Hoist `r->background` and use ngx_http_run_posted_requests(c),
+  which stops on `c->destroyed` (ngx_http_free_request sets it, h2
+  too) — as stock ngx_http_request_handler does after
+  terminate_request.
+  A post made BEFORE any finalize (post_phases on allow/fail-open) is
+  safe: the mirror's own count ref keeps the conn alive at the post,
+  a later close unposts it (ngx_close_connection,
+  ngx_http_v2_close_stream), and set_keepalive (pipelined next
+  request too) / set_lingering_close switch `c->write->handler` to
+  ngx_http_empty_handler (TLS lingering defers the switch but keeps
+  the request alive). The post can outlive the request: a mirror that
+  finishes inline from another mirror's resume moves the conn to
+  keep-alive with it still queued. It then runs the empty handler —
+  or, under `accept_mutex on` (epoll events posted before timers
+  expire), lands as one spurious write event on the next request,
+  which phase handlers already take from any writable edge.
 - Upstream often sends `last_buf` as a standalone EMPTY buf. Dropping
   zero-size bufs loses the terminal flag → write filter postpones the
   chain (< postpone_output) → nothing ever reaches the client. Append a
