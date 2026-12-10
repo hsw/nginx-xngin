@@ -1,7 +1,9 @@
-"""nginx + xngin (async response tap) + the leak_watch example agent end
-to end: phrases (--pm-file) or regexes (--re-file) found in tapped
-response bodies, any Content-Encoding, one JSON event line per hit.
-The agent only watches: every response reaches the client as is."""
+"""nginx + xngin + the leak_watch example agent end to end: phrases
+(--pm-file) or regexes (--re-file) found in tapped (`xngin_response
+async`) or held (`xngin_response on`) response bodies, any
+Content-Encoding, one JSON event line per hit. A tap is only watched:
+its response reaches the client as is. A held response with a hit is
+denied under `--action deny`, else allowed."""
 
 import errno
 import gzip
@@ -21,6 +23,7 @@ import time
 import pytest
 
 from resp_tap_util import FRAME, Backend, raw_get
+from stacklib import poll
 
 ALLOW = {"default": {"action": "allow"}, "rules": []}
 
@@ -148,8 +151,34 @@ def _pm_routes(codecs):
     return r
 
 
-def _start(stack, tmp_path, binary, be, flag, text, extra=(), wrap=()):
-    """`wrap`: argv in front of the agent's (a launcher that execs it)"""
+def _hold(body_max="1m"):
+    """the directives of a location that holds its responses for
+    leak_watch (`xngin_response on`): the request step hold needs goes
+    to the same agent, request bodies are inspected (a POST would
+    stream BODY frames unless the agent answers at its NOTIFY), and
+    the request is logged to logs/leak.log too (LEAK_LOG)"""
+    return f"""xngin_enable on; xngin_group waf;
+    xngin_timeout 5s; xngin_fail close;
+    xngin_body_inspect on; xngin_body_max 1m;
+    xngin_response on; xngin_response_group waf;
+    xngin_res_body_max {body_max};
+    xngin_response_types text/plain text/html application/json;
+    xngin_header_include content-type host x-request-id;
+    access_log logs/access.log xnginlog;
+    access_log logs/leak.log leaklog;"""
+
+
+# the verdict as nginx logged it, for a _hold() location
+LEAK_LOG = ("log_format leaklog 'uri=$uri status=$status "
+            "act=$xngin_action reason=\"$xngin_reason\" "
+            "err=\"$xngin_error\" aus=$xngin_agent_us';")
+
+
+def _start(stack, tmp_path, binary, be, flag, text, extra=(), wrap=(),
+           loc=LOC):
+    """`wrap`: argv in front of the agent's (a launcher that execs it).
+    `loc`: the directives of location /w/ (default: a tap; _hold() for
+    held responses)"""
     lst = tmp_path / "list.txt"
     lst.write_text(text)
     ev = tmp_path / "events.jsonl"
@@ -157,8 +186,9 @@ def _start(stack, tmp_path, binary, be, flag, text, extra=(), wrap=()):
               go_agent=[*wrap, binary, "--listen", "{listen}", flag, str(lst),
                         "--events", str(ev), "--stats-interval", "1",
                         *extra],
-              loc_blocks=(f"location /w/ {{ {LOC}\n    "
-                          f"proxy_pass http://127.0.0.1:{be.port}/; }}\n"))
+              loc_blocks=(f"location /w/ {{ {loc}\n    "
+                          f"proxy_pass http://127.0.0.1:{be.port}/; }}\n"),
+              main_extra=LEAK_LOG)
     return s.start(), ev
 
 
@@ -217,8 +247,9 @@ def _wait_stats(s, want, timeout=10.0, read=_stats):
 
 
 def _settled(s, ev, responses, hits):
-    """the events once the agent counted `responses` ended taps and
-    `hits` hits: no tap is still on its way, so no event can follow"""
+    """the events once the agent counted `responses` ended responses and
+    `hits` hits: no response is still on its way, so no event can
+    follow"""
     st = _wait_stats(s, {"responses": responses, "hits": hits})
     assert st.get("responses") == responses, st
     assert st.get("hits") == hits, st
@@ -1619,4 +1650,442 @@ def test_agent_down_traffic_unaffected(stack, tmp_path, leak_watch_bin):
             assert el < 1.0, el            # never waits on a dead agent
         assert "signal" not in s.error_log()
     finally:
+        be.close()
+
+
+# ---- held responses (xngin_response on) ----
+
+def _leak_log(s, n, timeout=5.0):
+    """logs/leak.log's lines once there are `n`, as {uri: line}"""
+    log = s.wait_log(lambda t: t.count("\n") >= n, timeout, name="leak.log")
+    return {ln.split(" ", 1)[0].removeprefix("uri="): ln
+            for ln in log.splitlines()}
+
+
+def _gated_hit_first():
+    """the first part of a body whose upstream then stalls, with a hit
+    near its start: 64 KB follow the hit, as nginx passes a part-filled
+    proxy buffer on only at the end of the body, so the hit reaches the
+    agent while the upstream stalls"""
+    return _noise(1500) + b" SQL syntax error " + _noise(64000)
+
+
+def _no_events(ev):
+    """no event was written (the file is created at start)"""
+    return not ev.exists() or ev.read_text() == ""
+
+
+def test_hold_deny(stack, tmp_path, leak_watch_bin):
+    """--action deny --deny-status 502: a held response with a hit gets
+    the deny status and none of the upstream body; a hit in the first
+    part of a body whose upstream then stalls is denied while it
+    stalls, and nginx drops the upstream connection; a clean response
+    passes intact. nginx logs the verdict with reason `leak`; the
+    events say hold and deny; the JSON stats count held responses and
+    their hits"""
+    gate = threading.Event()
+    first = _gated_hit_first()
+    slow = first + _noise(40000)
+    routes = {
+        "/leak": _route("text/html", _page(b"SQL syntax error near '1'")),
+        "/slow": dict(_route("text/plain", slow), gate=(len(first), gate)),
+        "/clean": _route("text/html", _page(b"all good")),
+    }
+    be = Backend(routes)
+    try:
+        s, ev = _start(stack, tmp_path, leak_watch_bin, be, "--pm-file", PM,
+                       extra=("--action", "deny", "--deny-status", "502",
+                              "--stats-json"),
+                       loc=_hold())
+        st, _, body, _ = raw_get(s.listen_port, "/w/leak", headers=HOST)
+        assert st == 502, (st, body[:200])
+        assert b"SQL syntax" not in body and b"<h1>Error</h1>" not in body
+        try:
+            st, _, body, took = raw_get(s.listen_port, "/w/slow",
+                                        headers=HOST, timeout=10)
+            assert st == 502, (st, body[:200])
+            assert took < 2.5, took
+            assert first[:64] not in body and slow[-64:] not in body
+            closed = poll(lambda: be.closed, lambda c: "/slow" in c, 3)
+            assert "/slow" in closed, closed
+        finally:
+            gate.set()
+        st, _, body, _ = raw_get(s.listen_port, "/w/clean", headers=HOST)
+        assert st == 200 and body == routes["/clean"]["body"]
+        want = {"responses": 3, "hits": 2, "held": 3, "held_hits": 2}
+        st = _wait_stats(s, want, read=_stats_json)
+        assert {k: st.get(k) for k in want} == want, st
+        assert st["aborted"] == 0, st
+        got = {e["uri"]: e for e in _events(ev, 2)}
+        assert sorted(got) == ["/w/leak", "/w/slow"], got
+        for e in got.values():
+            assert (e["mode"], e["action"]) == ("hold", "deny"), e
+            assert e["matched"] == "SQL syntax error", e
+            assert e["status"] == 200, e
+        log = _leak_log(s, 3)
+        for u in ("/w/leak", "/w/slow"):
+            assert log[u].startswith(
+                f'uri={u} status=502 act=deny reason="leak" '), log
+        assert log["/w/clean"].startswith(
+            "uri=/w/clean status=200 act=allow "), log
+        assert "patterns, action deny 502)" in _log(s), _log(s)
+    finally:
+        gate.set()
+        be.close()
+
+
+def test_hold_log(stack, tmp_path, leak_watch_bin):
+    """the default --action log on held responses: a hit is an event
+    with action log, and the response passes intact"""
+    p = _page(b"Traceback (most recent call last): x")
+    routes = {"/leak": _route("text/html", p),
+              "/gz": _route("text/html", gzip.compress(p), "gzip")}
+    be = Backend(routes)
+    try:
+        s, ev = _start(stack, tmp_path, leak_watch_bin, be, "--pm-file", PM,
+                       loc=_hold())
+        for u in routes:
+            st, _, body, _ = raw_get(s.listen_port, "/w" + u, headers=HOST)
+            assert st == 200 and body == routes[u]["body"], u
+        got = {e["uri"]: e for e in _settled(s, ev, 2, 2)}
+        assert sorted(got) == ["/w/gz", "/w/leak"], got
+        for e in got.values():
+            assert (e["mode"], e["action"]) == ("hold", "log"), e
+        assert got["/w/gz"]["encoding"] == "gzip"
+        st = _stats(s)
+        assert (st["held"], st["held_hits"]) == (2, 2), st
+        log = _leak_log(s, 2)
+        for u in routes:
+            assert " status=200 act=allow " in log["/w" + u], log
+    finally:
+        be.close()
+
+
+def test_tap_deny_only_logs(stack, tmp_path, leak_watch_bin):
+    """--action deny on a tap: a tap cannot deny, so the response passes
+    intact and the event says tap and log; a body the 64k tap cuts
+    (LAST|TRUNCATED) with the phrase past the cut gives no event and
+    counts as truncated, as under log; no held counts"""
+    routes = {"/leak": _route("text/html", _page(b"SQL syntax error")),
+              "/big": _route("text/plain",
+                             _noise(100_000) + b" SQL syntax error ")}
+    be = Backend(routes)
+    try:
+        s, ev = _start(stack, tmp_path, leak_watch_bin, be, "--pm-file", PM,
+                       extra=("--action", "deny"))
+        for u in routes:
+            st, _, body, _ = raw_get(s.listen_port, "/w" + u, headers=HOST)
+            assert st == 200 and body == routes[u]["body"], u
+        got = _settled(s, ev, 2, 1)
+        assert [(e["uri"], e["mode"], e["action"]) for e in got] \
+            == [("/w/leak", "tap", "log")], got
+        st = _stats(s)
+        assert (st["truncated"], st["held"], st["held_hits"]) == (1, 0, 0), st
+    finally:
+        be.close()
+
+
+def test_hold_deny_max_decoded_and_gzip(stack, tmp_path, leak_watch_bin):
+    """--action deny --max-decoded 1024 on held responses: a phrase 2 KB
+    into the body lies past the cap, so the response passes intact
+    with no event; a gzip body whose phrase decodes within the cap is
+    denied"""
+    routes = {
+        "/far": _route("text/plain", b"x" * 2048 + b" SQL syntax error"),
+        "/gz": _route("text/plain", gzip.compress(
+            b"x" * 500 + b" SQL syntax error " + b"x" * 2048), "gzip"),
+    }
+    be = Backend(routes)
+    try:
+        s, ev = _start(stack, tmp_path, leak_watch_bin, be, "--pm-file", PM,
+                       extra=("--action", "deny", "--max-decoded", "1024"),
+                       loc=_hold())
+        st, _, body, _ = raw_get(s.listen_port, "/w/far", headers=HOST)
+        assert st == 200 and body == routes["/far"]["body"]
+        st, _, body, _ = raw_get(s.listen_port, "/w/gz", headers=HOST)
+        assert st == 403 and body != routes["/gz"]["body"], st
+        got = _settled(s, ev, 2, 1)
+        assert [(e["uri"], e["encoding"], e["action"]) for e in got] \
+            == [("/w/gz", "gzip", "deny")], got
+        # both decode past the cap in one piece: truncated, as on a tap
+        # (test_max_decoded)
+        st = _stats(s)
+        assert (st["truncated"], st["held"], st["held_hits"]) == (2, 2, 1), st
+    finally:
+        be.close()
+
+
+def test_hold_deny_unsupported_and_broken_coding(stack, tmp_path,
+                                                 leak_watch_bin):
+    """--action deny on held responses whose coding cannot be scanned (an
+    unsupported coding, a gzip body that is not gzip) with the phrase in
+    the wire bytes: no scan, so no deny and no event; each passes
+    intact and is counted"""
+    routes = {
+        "/x": _route("text/plain", b"x" * 100 + b" SQL syntax error",
+                     "compress"),
+        "/bad": _route("text/plain", b"not gzip SQL syntax error", "gzip"),
+    }
+    be = Backend(routes)
+    try:
+        s, ev = _start(stack, tmp_path, leak_watch_bin, be, "--pm-file", PM,
+                       extra=("--action", "deny"), loc=_hold())
+        for u in routes:
+            st, _, body, _ = raw_get(s.listen_port, "/w" + u, headers=HOST)
+            assert st == 200 and body == routes[u]["body"], (u, st)
+        assert _settled(s, ev, 2, 0) == []
+        st = _stats(s)
+        assert (st["held"], st["unsupported"], st["decode_error"]) \
+            == (2, 1, 1), st
+    finally:
+        be.close()
+
+
+@pytest.mark.parametrize("oversize", ["pass", "fail"])
+def test_hold_over_cap_aborts(stack, tmp_path, leak_watch_bin, oversize):
+    """a chunked held body that grows past xngin_res_body_max (64k)
+    gets the engine's ABORT, with the phrase past the cap: the sink is
+    dropped unended (`aborted`), there is no event and no deny. The
+    engine then releases the response intact (xngin_res_oversize pass)
+    or runs its fail policy (`fail` under xngin_fail close: 503)"""
+    body = _noise(100_000) + b" SQL syntax error " + _noise(1000)
+    routes = {"/big": dict(_route("text/plain", body), mode="chunked")}
+    be = Backend(routes)
+    try:
+        s, ev = _start(stack, tmp_path, leak_watch_bin, be, "--pm-file", PM,
+                       extra=("--action", "deny"),
+                       loc=_hold("64k") + f" xngin_res_oversize {oversize};")
+        st, _, got, _ = raw_get(s.listen_port, "/w/big", headers=HOST)
+        if oversize == "pass":
+            assert st == 200 and got == body, (st, len(got))
+        else:
+            assert st == 503 and b"SQL syntax" not in got, (st, len(got))
+        st = _wait_stats(s, {"aborted": 1})
+        assert (st.get("aborted"), st["responses"], st["hits"],
+                st["held"]) == (1, 0, 0, 0), st
+        assert _no_events(ev)
+    finally:
+        be.close()
+
+
+def test_hold_early_allow_then_over_cap(stack, tmp_path, leak_watch_bin):
+    """--action deny --max-decoded 1024 on a chunked held body that
+    grows past xngin_res_body_max (128k) under xngin_res_oversize fail,
+    with the phrase past both caps: the first part (upstream stalled
+    after it) is past --max-decoded, so the agent allows while the
+    upstream stalls. That ends the hold: the rest passes unscanned and
+    the oversize fail policy never runs (200, body intact, no abort)"""
+    gate = threading.Event()
+    first = _noise(65_518)
+    body = first + _noise(80_000) + b" SQL syntax error " + _noise(1000)
+    assert len(first) < 128 * 1024 < len(body)
+    routes = {"/big": dict(_route("text/plain", body), mode="chunked",
+                           gate=(len(first), gate))}
+    be = Backend(routes)
+    got, t = {}, None
+    try:
+        s, ev = _start(stack, tmp_path, leak_watch_bin, be, "--pm-file", PM,
+                       extra=("--action", "deny", "--max-decoded", "1024"),
+                       loc=_hold("128k") + " xngin_res_oversize fail;")
+        t = _get_in_thread(s, "/w/big", got)
+        # the allow went out with the upstream still held at the gate
+        _wait_stats(s, {"responses": 1})
+        open_ = poll(lambda: sum(c["streams"] for c in _conns(s)),
+                     lambda k: k == 0, 5)
+        assert open_ == 0 and "/w/big" not in got, (open_, got)
+        gate.set()
+        t.join(15)
+        code, _, out, _ = got["/w/big"]
+        assert code == 200 and out == body, (code, len(out))
+        st = _wait_stats(s, {"responses": 1})
+        assert (st.get("held"), st.get("truncated"), st.get("hits"),
+                st.get("aborted")) == (1, 1, 0, 0), st
+        assert _no_events(ev)
+        assert " status=200 act=allow " in _leak_log(s, 1)["/w/big"]
+    finally:
+        gate.set()
+        if t:
+            t.join(15)
+        be.close()
+
+
+@pytest.mark.parametrize("action", ["log", "deny"])
+def test_hold_post_allowed_at_notify(stack, tmp_path, leak_watch_bin,
+                                     action):
+    """a POST to a hold location that inspects request bodies: requests
+    are not scanned, so leak_watch allows at the NOTIFY under either
+    action and buffers no upload. The client stalls 1 s mid-upload:
+    the agent time nginx logs for both verdicts stays far below it, so
+    the request's verdict did not wait for the body's end. The upload,
+    with a phrase in it, reaches the upstream intact and gives no
+    event"""
+    routes = {"/up": _route("text/plain", b"stored")}
+    be = Backend(routes)
+    first = _noise(20000) + b" SQL syntax error " + _noise(2000)
+    rest = _noise(20000)
+    try:
+        s, ev = _start(stack, tmp_path, leak_watch_bin, be, "--pm-file", PM,
+                       extra=("--action", action), loc=_hold())
+        sock = socket.create_connection(("127.0.0.1", s.listen_port), 5)
+        try:
+            sock.settimeout(10)
+            sock.sendall(b"POST /w/up HTTP/1.1\r\nHost: www.example.com\r\n"
+                         b"Connection: close\r\nContent-Type: text/plain\r\n"
+                         b"Content-Length: %d\r\n\r\n"
+                         % (len(first) + len(rest)) + first)
+            time.sleep(1.0)
+            sock.sendall(rest)
+            buf = b""
+            while True:
+                d = sock.recv(65536)
+                if not d:
+                    break
+                buf += d
+        finally:
+            sock.close()
+        head, _, body = buf.partition(b"\r\n\r\n")
+        assert head.startswith(b"HTTP/1.1 200 "), head
+        assert body == b"stored", body[:200]
+        assert [(m, p) for m, p, _ in be.hits] == [("POST", "/up")]
+        assert be.hits[0][2] == first + rest
+        line = _leak_log(s, 1)["/w/up"]
+        assert " status=200 act=allow " in line, line
+        aus = int(re.search(r" aus=(\d+)", line).group(1))
+        assert aus < 500_000, line
+        st = _wait_stats(s, {"responses": 1})
+        assert (st.get("responses"), st["held"], st["hits"]) == (1, 1, 0), st
+        assert _no_events(ev)
+    finally:
+        be.close()
+
+
+def _conns(s):
+    """the stack's agent conns, as xngin_status lists them"""
+    return [c for g in s.status()["groups"] for a in g["agents"]
+            for c in a["conns"]]
+
+
+def _get_in_thread(s, path, got):
+    """GET `path` in a thread that puts its raw_get result in got[path]"""
+    def run():
+        got[path] = raw_get(s.listen_port, path, headers=HOST, timeout=15)
+    t = threading.Thread(target=run)
+    t.start()
+    return t
+
+
+@pytest.mark.parametrize("n,want", [(1, 503), (2, 200)])
+def test_max_streams(stack, tmp_path, leak_watch_bin, n, want):
+    """--max-streams N is the max-streams the agent advertises: the
+    engine's conn reports it, and keeps at most N streams open on it.
+    With a held response open on the only conn (its upstream stalls
+    mid-body), a second request needs another stream: at N=1 the conn
+    is full and the request gets the fail policy (503 under xngin_fail
+    close) at its request step; at N=2 it is inspected and passes. The
+    stalled response passes intact once the upstream goes on"""
+    gate = threading.Event()
+    # past nginx's proxy buffers, so the held stream is open and busy
+    first = _noise(70_000)
+    routes = {"/a": dict(_route("text/plain", first + _noise(10_000)),
+                         gate=(len(first), gate)),
+              "/b": _route("text/html", _page(b"all good"))}
+    be = Backend(routes)
+    got, t = {}, None
+    try:
+        s, _ = _start(stack, tmp_path, leak_watch_bin, be, "--pm-file", PM,
+                      extra=("--max-streams", str(n)), loc=_hold())
+        assert [c["max_streams"] for c in _conns(s)] == [n], _conns(s)
+        t = _get_in_thread(s, "/w/a", got)
+        busy = poll(lambda: sum(c["streams"] for c in _conns(s)),
+                    lambda k: k == 1, 5)
+        assert busy == 1, busy
+        st, _, body, _ = raw_get(s.listen_port, "/w/b", headers=HOST)
+        assert st == want, (st, body[:200])
+        if want == 200:
+            assert body == routes["/b"]["body"]
+        gate.set()
+        t.join(15)
+        st, _, body, _ = got["/w/a"]
+        assert st == 200 and body == routes["/a"]["body"], (st, len(body))
+    finally:
+        gate.set()
+        if t:
+            t.join(15)
+        be.close()
+
+
+def test_hold_log_allows_while_downloading(stack, tmp_path,
+                                          leak_watch_bin):
+    """--action log on a held response whose hit lies in the first part
+    of a body whose upstream then stalls: the event is written and the
+    response allowed (its stream closed) while the upstream still
+    stalls; the client then gets the whole body"""
+    gate = threading.Event()
+    first = _gated_hit_first()
+    slow = first + _noise(40000)
+    routes = {"/slow": dict(_route("text/plain", slow),
+                            gate=(len(first), gate))}
+    be = Backend(routes)
+    got, t = {}, None
+    try:
+        s, ev = _start(stack, tmp_path, leak_watch_bin, be, "--pm-file", PM,
+                       loc=_hold())
+        t = _get_in_thread(s, "/w/slow", got)
+        evs = _events(ev, 1)
+        assert [(e["uri"], e["mode"], e["action"]) for e in evs] \
+            == [("/w/slow", "hold", "log")], evs
+        # the verdict went out with the upstream still held at the gate
+        open_ = poll(lambda: sum(c["streams"] for c in _conns(s)),
+                     lambda k: k == 0, 5)
+        assert open_ == 0 and "/w/slow" not in got, (open_, got)
+        gate.set()
+        t.join(15)
+        st, _, body, _ = got["/w/slow"]
+        assert st == 200 and body == slow, (st, len(body))
+        st = _wait_stats(s, {"responses": 1, "hits": 1})
+        assert (st.get("held"), st.get("held_hits"), st.get("aborted")) \
+            == (1, 1, 0), st
+        assert " status=200 act=allow " in _leak_log(s, 1)["/w/slow"]
+    finally:
+        gate.set()
+        if t:
+            t.join(15)
+        be.close()
+
+
+def test_hold_deny_chunked_under_cap(stack, tmp_path, leak_watch_bin):
+    """--action deny on a chunked held body that will grow past
+    xngin_res_body_max (128k), with the hit in its first part and the
+    upstream stalled before the cap: the deny comes back first, so the
+    response is denied (reason leak), not aborted, and nginx drops the
+    upstream connection"""
+    gate = threading.Event()
+    first = _gated_hit_first()
+    body = first + _noise(80_000)
+    assert len(first) < 128 * 1024 < len(body)
+    routes = {"/big": dict(_route("text/plain", body), mode="chunked",
+                           gate=(len(first), gate))}
+    be = Backend(routes)
+    try:
+        s, ev = _start(stack, tmp_path, leak_watch_bin, be, "--pm-file", PM,
+                       extra=("--action", "deny"), loc=_hold("128k"))
+        try:
+            st, _, got, took = raw_get(s.listen_port, "/w/big",
+                                       headers=HOST, timeout=10)
+            assert st == 403, (st, got[:200])
+            assert took < 2.5, took
+            assert first[:64] not in got, len(got)
+            closed = poll(lambda: be.closed, lambda c: "/big" in c, 3)
+            assert "/big" in closed, closed
+        finally:
+            gate.set()
+        evs = _events(ev, 1)
+        assert [(e["uri"], e["mode"], e["action"]) for e in evs] \
+            == [("/w/big", "hold", "deny")], evs
+        st = _wait_stats(s, {"responses": 1, "hits": 1})
+        assert (st.get("held_hits"), st.get("aborted")) == (1, 0), st
+        assert _leak_log(s, 1)["/w/big"].startswith(
+            'uri=/w/big status=403 act=deny reason="leak" '), _leak_log(s, 1)
+    finally:
+        gate.set()
         be.close()
