@@ -689,8 +689,13 @@ def test_lone_wrong_typed_deciding_field(stack):
                             data=b"original",
                             headers={"content-type": "text/plain"})
     assert st == 200 and json.loads(body)["body"] == "original", body[:200]
-    # a held response's redirect left without a location is rejected
-    # (err=proto): the fail policy answers, close here
+
+
+def test_lone_wrong_typed_location_in_response_verdict(stack):
+    """a held response's redirect whose only location is IPV4 is left
+    without one and rejected (err=proto): the fail policy answers, close
+    here.  A stack of its own: two in one test share tmp_path, and the
+    second's nginx takes over the first's prefix and pid file"""
     rules = {"default": {"action": "allow"}, "rules": [],
              "res_default": {"action": "redirect", "raw_kv_hex":
                              _raw("location", xnap.VT_IPV4,

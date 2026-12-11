@@ -15,6 +15,8 @@ ngx_int_t    ngx_http_xngin_hdr_unset(ngx_http_request_t *r,
 static void  ngx_http_xngin_hdr_in_derive(ngx_http_request_t *r,
                 ngx_str_t *name, ngx_table_elt_t *new);
 static ngx_int_t ngx_http_xngin_hdr_own(ngx_http_request_t *r);
+static ngx_int_t ngx_http_xngin_req_body_swap(ngx_http_request_t *r,
+    ngx_str_t *body);
 ngx_int_t    ngx_http_xngin_apply_req_body(ngx_http_request_t *r,
                 ngx_http_xngin_ctx_t *ctx);
 
@@ -1823,13 +1825,21 @@ ngx_http_xngin_timeout(ngx_event_t *ev)
         return;
     }
 
-    if (ctx->body_stream && !ctx->body_read) {
+    if (ctx->body_stream && !ctx->body_read && !ctx->repl_wait) {
         /* the step timer bounds the verdict wait, not the upload —
            client_body_timeout already bounds the read.  The agent is
            still being fed BODY frames; leave the stream live and let
            body_post arm the real verdict timer when the read ends,
            instead of failing an upload for being slow. */
         return;
+    }
+
+    if (ctx->repl_wait && !ctx->body_read) {
+        /* a committed replacement the agent did not finish in time
+           while the upload is still in flight: the verdict is in, so
+           the timer bounds the replacement, not the upload.  The slot
+           goes now; the 503 answers once the upload is in */
+        ctx->body_stream = 0;
     }
 
     /* held for a connecting conn that did not get ready in time: the
@@ -3307,18 +3317,9 @@ ngx_int_t
 ngx_http_xngin_apply_req_body(ngx_http_request_t *r,
     ngx_http_xngin_ctx_t *ctx)
 {
-    ngx_http_request_body_t   *rb = r->request_body, *own;
     ngx_http_xngin_loc_conf_t *lcf;
-    ngx_http_request_t        *pr;
-    ngx_chain_t               *cl;
-    ngx_buf_t                 *b;
-    ngx_str_t                  cl_val, cl_key, te_name, cl_name;
-    ngx_str_t                  rb_name, rbf_name;
-    ngx_uint_t                 n, gone;
-    ngx_table_elt_t           *h, **map;
-    ngx_table_elt_t           *stack_map[2 * NGX_HTTP_XNGIN_HDR_STACK];
 
-    if (rb == NULL) {
+    if (r->request_body == NULL) {
         ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
                       "xngin: req-body ignored, request body not captured");
         return NGX_DECLINED;
@@ -3332,6 +3333,26 @@ ngx_http_xngin_apply_req_body(ngx_http_request_t *r,
                       "xngin_body_replace off");
         return NGX_DECLINED;
     }
+
+    return ngx_http_xngin_req_body_swap(r, &ctx->req_body);
+}
+
+
+/* swap the captured request body for *body, framing headers included;
+   NGX_ERROR (no memory) leaves the original body and framing as they
+   were */
+static ngx_int_t
+ngx_http_xngin_req_body_swap(ngx_http_request_t *r, ngx_str_t *body)
+{
+    ngx_http_request_body_t   *rb = r->request_body, *own;
+    ngx_http_request_t        *pr;
+    ngx_chain_t               *cl;
+    ngx_buf_t                 *b;
+    ngx_str_t                  cl_val, cl_key, te_name, cl_name;
+    ngx_str_t                  rb_name, rbf_name;
+    ngx_uint_t                 n, gone;
+    ngx_table_elt_t           *h, **map;
+    ngx_table_elt_t           *stack_map[2 * NGX_HTTP_XNGIN_HDR_STACK];
 
     ngx_str_set(&te_name, "transfer-encoding");
     ngx_str_set(&cl_name, "content-length");
@@ -3370,13 +3391,13 @@ ngx_http_xngin_apply_req_body(ngx_http_request_t *r,
     ngx_str_null(&cl_val);
     ngx_str_null(&cl_key);
 
-    if (ctx->req_body.len) {
+    if (body->len) {
         cl_val.data = ngx_pnalloc(r->pool, NGX_OFF_T_LEN);
         if (cl_val.data == NULL) {
             return NGX_ERROR;
         }
         cl_val.len = ngx_snprintf(cl_val.data, NGX_OFF_T_LEN, "%O",
-                                 (off_t) ctx->req_body.len) - cl_val.data;
+                                 (off_t) body->len) - cl_val.data;
 
         if (ngx_http_xngin_hdr_first(r, &cl_name) == NULL) {
             if (ngx_http_xngin_pool_copy(r->pool, &cl_key, cl_name.data,
@@ -3422,9 +3443,9 @@ ngx_http_xngin_apply_req_body(ngx_http_request_t *r,
 
     /* start/end too: an upstream retry rewinds every request buf to
        its start (ngx_http_upstream_reinit) */
-    b->start = ctx->req_body.data;
+    b->start = body->data;
     b->pos = b->start;
-    b->last = ctx->req_body.data + ctx->req_body.len;
+    b->last = body->data + body->len;
     b->end = b->last;
     b->memory = 1;
     b->last_buf = 1;
@@ -3450,7 +3471,7 @@ ngx_http_xngin_apply_req_body(ngx_http_request_t *r,
     ngx_http_xngin_hdr_remove(r, &te_name, n, gone, map);
     r->headers_in.chunked = 0;
 
-    if (ctx->req_body.len == 0) {
+    if (body->len == 0) {
         n = ngx_http_xngin_hdr_count(r, &cl_name, &gone);
         ngx_http_xngin_hdr_remove(r, &cl_name, n, gone, map);
         r->headers_in.content_length_n = -1;
@@ -3462,7 +3483,7 @@ ngx_http_xngin_apply_req_body(ngx_http_request_t *r,
             h->value = cl_val;
         }
         r->headers_in.content_length = h;
-        r->headers_in.content_length_n = (off_t) ctx->req_body.len;
+        r->headers_in.content_length_n = (off_t) body->len;
     }
 
     ngx_http_xngin_hdr_vars_flush(r, &cl_name);
@@ -3501,6 +3522,40 @@ ngx_http_xngin_req_body_put(ngx_http_request_t *r,
                   "applied, failing the request");
     ngx_str_set(&ctx->error, "repl");
     return NGX_ERROR;
+}
+
+
+/*
+ * A committed request decision failed: the agent voided the original
+ * body, and the 503 answers instead.  An error_page hop of that 503 (a
+ * named location keeps the method, and its proxy_pass sends
+ * r->request_body) must not carry the original upstream either: a body
+ * read in full is swapped for an empty one, so the hop still runs and
+ * its upstream gets no body.  A body the engine did not capture or did
+ * not read to the end (xngin_upload_drain off), or no memory for the
+ * swap: no error_page hop, the stock 503 answers
+ */
+void
+ngx_http_xngin_req_body_void(ngx_http_request_t *r,
+    ngx_http_xngin_ctx_t *ctx)
+{
+    ngx_str_t  empty;
+
+    if (ctx->body_read && !ctx->early_close && r->request_body) {
+        ngx_str_set(&empty, "");
+
+        if (ngx_http_xngin_req_body_swap(r, &empty) == NGX_OK) {
+            ngx_log_error(NGX_LOG_INFO, r->connection->log, 0,
+                          "xngin: original request body voided after a "
+                          "failed replacement");
+            return;
+        }
+    }
+
+    ngx_log_error(NGX_LOG_INFO, r->connection->log, 0,
+                  "xngin: original request body not voidable after a "
+                  "failed replacement, error_page skipped");
+    r->error_page = 1;
 }
 
 

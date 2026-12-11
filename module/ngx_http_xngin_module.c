@@ -3126,6 +3126,11 @@ ngx_http_xngin_body_post(ngx_http_request_t *r)
            original: the fail-close 503 instead of the original body */
         ctx->status = NGX_HTTP_SERVICE_UNAVAILABLE;
         ctx->cache_status = XNAP_CACHE_BYPASS;
+        /* the module's own answer, as resume marks one: never offered
+           to xngin_response, and finalized by terminal (which voids
+           the original body) */
+        ctx->own_resp = 1;
+        ctx->terminal = 1;
     }
 
     if (!ctx->dispatched) {
@@ -3141,6 +3146,11 @@ ngx_http_xngin_body_post(ngx_http_request_t *r)
                       ? NGX_DECLINED : NGX_HTTP_SERVICE_UNAVAILABLE;
         ngx_str_set(&ctx->error, "down");
         ctx->cache_status = XNAP_CACHE_BYPASS;
+
+        if (ctx->status != NGX_DECLINED) {
+            ctx->own_resp = 1;
+            ctx->terminal = 1;
+        }
     }
 
     /*
@@ -3192,6 +3202,12 @@ static ngx_int_t
 ngx_http_xngin_terminal(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
 {
     ngx_int_t  rc;
+
+    if (ctx->committed) {
+        /* a failed committed replacement: the original body must not
+           ride an error_page hop upstream */
+        ngx_http_xngin_req_body_void(r, ctx);
+    }
 
     if (ctx->deny_body.len) {
         /* a page of the module's own, sent like a content handler's:

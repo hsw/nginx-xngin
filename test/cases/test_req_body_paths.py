@@ -202,9 +202,10 @@ def _commit_stack(stack, behavior, fail="open", extra="", verdict=None,
                            + extra, **kw).start()
 
 
-def _fails_closed(s, st, body, err, h0):
+def _fails_closed(s, st, body, err, h0, fail="open"):
     """the fail-close 503 answered, logged with *err*; the upstream
-    never saw the request; error.log says fail open was overridden"""
+    never saw the request; under fail open error.log says it was
+    overridden"""
     assert st == 503, body[:200]
     assert b"REPLACED" not in body, body[:200]
     want = f"503 act="
@@ -214,7 +215,9 @@ def _fails_closed(s, st, body, err, h0):
                    for ln in log.splitlines())
     log = s.wait_log(logged)
     assert logged(log), log
-    assert "fail open overridden" in s.error_log(), s.error_log()[-2000:]
+    if fail == "open":
+        assert "fail open overridden" in s.error_log(), \
+            s.error_log()[-2000:]
     assert hits(s) == h0, "the original body went upstream"
 
 
@@ -366,6 +369,101 @@ def test_uncaptured_req_replacement_fails_closed(stack):
     st, _, body = _post(s)
     _fails_closed(s, st, body, "repl", h0)
     assert "cannot be applied" in s.error_log()
+
+
+FALLBACK = ("location = /__hits__ { proxy_pass http://backend; }\n"
+            "location @fallback { proxy_pass http://backend; }\n")
+
+COMMITTED_FAILS = {
+    # the whole body is in when the replacement stalls: xngin_timeout
+    "stall": ({}, "xngin_body_inspect on; ", {"timeout": "500ms"}, False),
+    # the conn is lost while the upload is in flight: body_post decides
+    "lost-mid-upload": ({"early": True}, "xngin_body_inspect on; ",
+                        {"timeout": "5s"}, True),
+    # the body was never captured: the replacement cannot be put in
+    "uncaptured": ({"stream_body": "REPLACED-REQ-BODY"},
+                   "xngin_body_inspect off; ", {}, False),
+}
+
+
+@pytest.mark.parametrize("fail", ["close", "open"])
+@pytest.mark.parametrize("how", list(COMMITTED_FAILS))
+def test_committed_fail_error_page_gets_no_original_body(stack, how, fail):
+    """`error_page 503 = @fallback` with a proxy_pass there: the
+    fail-close 503 of a committed replacement is redirected, and the
+    fallback upstream must not get the body the agent voided"""
+    behavior, inspect, kw, mid_upload = COMMITTED_FAILS[how]
+    s = stack(agents_rules=[_commit_rules(behavior)], fail=fail,
+              loglevel="info", loc_blocks=FALLBACK,
+              loc_extra=inspect + "xngin_body_replace on; "
+                        "error_page 503 = @fallback;", **kw).start()
+    sock = _raw_post(s, whole=not mid_upload)
+    if how == "lost-mid-upload":
+        a = s.agents[0]
+        st = wait_stats(a, lambda d: d.get("verdicts", 0) >= 1)
+        assert st.get("verdicts", 0) >= 1, st
+        a.kill()
+        _agent_gone(s)
+        sock.sendall(b"inal")
+    code, _, body = _read_all(sock)
+    assert b"orig" not in body, (code, body[:300])
+    assert b"REPLACED" not in body, (code, body[:300])
+    if code == 200:
+        # the fallback ran: on an empty body
+        echo = json.loads(body)
+        assert echo["body"] == "", echo
+
+
+@pytest.mark.parametrize("fail", ["close", "open"])
+def test_committed_fail_mid_upload_not_offered_to_response(stack, fail):
+    """the request agent's conn is lost after an early body-stream
+    verdict, mid-upload: the 503 body_post decides is
+    the module's own answer, so a healthy response agent never gets it
+    and cannot rewrite it"""
+    req = _commit_rules({"early": True})
+    resp = {"default": {"action": "allow"}, "rules": [], "res_rules": [],
+            "res_default": {"action": "deny", "status": 418,
+                            "body": "REWRITTEN"}}
+    s = stack(agents_rules=[req, resp], fail=fail, loglevel="info",
+              extra_groups={"areq": [0], "resp": [1]},
+              loc_group="xngin_group areq;", loc_blocks=PLAIN,
+              loc_extra="xngin_body_inspect on; xngin_body_replace on; "
+                        "xngin_response on; xngin_response_group resp;",
+              timeout="5s").start()
+    h0 = hits(s)
+    sock = _raw_post(s)
+    a = s.agents[0]
+    st = wait_stats(a, lambda d: d.get("verdicts", 0) >= 1)
+    assert st.get("verdicts", 0) >= 1, st
+    a.kill()
+    # the engine sees the conn close at once (EOF on its socket)
+    time.sleep(1.0)
+    sock.sendall(b"inal")
+    code, _, body = _read_all(sock)
+    assert b"REWRITTEN" not in body, (code, body[:200])
+    _fails_closed(s, code, body, "down", h0, fail)
+    time.sleep(0.7)
+    assert s.agents[1].fresh_stats().get("res_notifies", 0) == 0
+
+
+@pytest.mark.parametrize("fail", ["close", "open"])
+def test_req_replacement_stall_mid_upload_times_out(stack, fail):
+    """an early body-stream verdict, then no replacement frame, while
+    the client is slow to send the rest: xngin_timeout still bounds the
+    replacement (the agent gets its ABORT and the slot goes before the
+    upload ends), and the 503 answers once the upload is in"""
+    s = _commit_stack(stack, {"early": True}, fail=fail, timeout="300ms")
+    h0 = hits(s)
+    sock = _raw_post(s)
+    a = s.agents[0]
+    st = wait_stats(a, lambda d: d.get("verdicts", 0) >= 1)
+    assert st.get("verdicts", 0) >= 1, st
+    # the upload is still in flight: well past xngin_timeout
+    st = wait_stats(a, lambda d: d.get("aborts", 0) >= 1)
+    assert st.get("aborts", 0) == 1, st
+    sock.sendall(b"inal")
+    code, _, body = _read_all(sock)
+    _fails_closed(s, code, body, "timeout", h0, fail)
 
 
 def test_chain_stops_after_failed_req_replacement(stack):

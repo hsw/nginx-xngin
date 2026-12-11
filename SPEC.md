@@ -770,6 +770,14 @@ engine connect → ENGINE_HELLO → AGENT_HELLO → READY
   So does a request replacement that completes but cannot be put in
   place (a body the engine did not capture, `xngin_body_inspect off`,
   or no memory to swap it in; `$xngin_error` `repl`).
+  `xngin_timeout` bounds the replacement from the verdict on, also
+  while the upload is still in flight: the agent gets `ABORT` then and
+  the `503` answers once the upload is in. That `503` is the engine's
+  own answer: never offered to `xngin_response`, and an `error_page`
+  hop of it (e.g. `= @fallback` with a `proxy_pass`) gets an empty
+  request body; when the body was not captured or not read in full
+  (`xngin_upload_drain off`) no `error_page` hop runs and the stock
+  `503` answers.
   Once the request replacement is in place, a later step's failure
   gets that step's `xngin_fail` as before (`open` sends the
   replacement). A `req-body` in the `body-stream` verdict itself is
