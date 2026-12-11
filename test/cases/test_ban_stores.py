@@ -2,8 +2,9 @@
 local[:N] (per worker, a count) or shared:name:size (a shm zone);
 xngin_ban_zone name:size is shared:name:size on both kinds. An ip ban
 keys on the binary address: any spelling of one address, IPv4-mapped
-IPv6 included, matches the client. Config errors are in
-test_config_errors.py."""
+IPv6 included, matches the client. ttl 0 stores nothing; ENGINE_HELLO
+offers PUSH only when a CONTROL op can take effect. Config errors are
+in test_config_errors.py."""
 
 import errno
 import hashlib
@@ -419,3 +420,142 @@ def test_unix_listener_never_ip_banned(stack, tmp_path):
     _applied(s)
     assert s.request("/")[0] == 403
     assert _get(socket.AF_UNIX, usock, "/u") == 200
+
+
+# ---- ttl 0, PUSH advertisement, the JA4 hello gate ----
+
+# the last op of a push: its "ban added" line shows the engine read
+# every op before it
+SENTINEL = _ban("10.9.9.9")
+
+
+def _wait_sentinel(s):
+    err = s.wait_log('ban added for "10.9.9.9"', name="error.log")
+    assert 'ban added for "10.9.9.9"' in err, err
+    return err
+
+
+def test_ttl0_fresh_key_stores_nothing(stack):
+    """ttl 0 on a key with no ban stores nothing: the client is not
+    banned, nothing logs it as added and it is not a drop"""
+    s = stack(agents_rules=[_rules(("/ban", [_ban("127.0.0.1", 0),
+                                             SENTINEL]))],
+              loglevel="info").start()
+    assert s.request("/ban")[0] == 200
+    err = _wait_sentinel(s)
+    assert s.request("/")[0] == 200
+    added = [ln for ln in err.splitlines() if "ban added" in ln]
+    assert len(added) == 1, added
+    assert _dropped(s) == 0
+
+
+def test_ttl0_keeps_existing_ban(stack):
+    """ttl 0 is not an unban: a live ban keeps its expiry"""
+    s = stack(agents_rules=[_rules(("/ban", [_ban("127.0.0.1", 60),
+                                             _ban("127.0.0.1", 0),
+                                             SENTINEL]))],
+              loglevel="info").start()
+    assert s.request("/ban")[0] == 200
+    _wait_sentinel(s)
+    assert s.request("/")[0] == 403
+    assert _dropped(s) == 0
+
+
+def test_shorter_reban_does_not_shorten(stack):
+    """a re-ban with a shorter ttl keeps the longer expiry"""
+    s = stack(agents_rules=[_rules(("/ban", [_ban("127.0.0.1", 60),
+                                             _ban("127.0.0.1", 1),
+                                             SENTINEL]))],
+              loglevel="info").start()
+    assert s.request("/ban")[0] == 200
+    _wait_sentinel(s)
+    time.sleep(2.5)
+    assert s.request("/")[0] == 403
+
+
+def _caps(s):
+    s.request("/")
+    st = stacklib.poll(s.agents[0].stats, lambda x: x["engine_hello"], 5)
+    assert st["engine_hello"], st
+    return st["engine_hello"].get("capabilities", 0)
+
+
+BOTH_OFF = "xngin_ip_bans off; xngin_ja4_bans off;"
+
+
+@pytest.mark.parametrize("main,push", [
+    (BOTH_OFF, False),
+    ("xngin_ip_bans off;", True),
+    ("xngin_ja4_bans off;", True),
+    (BOTH_OFF + " xngin_cache_zone vc:1m;", True),
+    ("", True),
+], ids=["both-off", "ip-off", "ja4-off", "both-off-cache", "default"])
+def test_push_advertised(stack, main, push):
+    """ENGINE_HELLO advertises PUSH unless no CONTROL op could take
+    effect: both ban kinds off and no verdict cache for cache-drop"""
+    s = stack(agents_rules=[ALLOW], main_extra=main).start()
+    caps = _caps(s)
+    assert bool(caps & 0x10) == push, hex(caps)
+    assert caps & 0x0f == 0x0f, hex(caps)
+
+
+def test_control_without_push_still_read(stack):
+    """a CONTROL frame sent although PUSH is not advertised is read and
+    its op dropped; the conn keeps serving"""
+    s = stack(agents_rules=[_rules(("/ban", _ban("127.0.0.1")))],
+              main_extra=BOTH_OFF).start()
+    assert not _caps(s) & 0x10
+    time.sleep(0.7)             # the stub's stats flush every 0.5 s
+    hellos = s.agents[0].stats()["hellos"]
+    assert s.request("/ban")[0] == 200
+    _applied(s)
+    _wait_dropped(s, 1)
+    assert s.request("/")[0] == 200
+    time.sleep(0.7)             # the stub's stats flush every 0.5 s
+    assert s.agents[0].stats()["hellos"] == hellos, "conn was dropped"
+
+
+JA4_HDR = "add_header x-ja4 $xngin_ja4 always;"
+
+
+def _wait_hello(agent):
+    return stacklib.poll(lambda: agent.stats().get("hello"), bool, 3.0)
+
+
+def test_ja4_bans_off_ja4_still_emitted(stack):
+    """with ja4 bans off and no tls_deny, TLS requests succeed and JA4
+    still reaches the agent and $xngin_ja4"""
+    s = stack(agents_rules=[ALLOW], ssl=True,
+              srv_extra="xngin_tls_inspect on;",
+              loc_extra=JA4_HDR, main_extra="xngin_ja4_bans off;").start()
+    st, hdrs, _ = s.request("/")
+    assert st == 200
+    hello = _wait_hello(s.agents[0])
+    assert hello and hello.get("ja4"), hello
+    assert hdrs.get("x-ja4") == hello["ja4"], (hdrs, hello)
+
+
+EAGER = "xngin: ja4 computed at hello time"
+
+
+@pytest.mark.skipif(not stacklib.HAVE_DEBUG,
+                    reason="needs a --with-debug build")
+@pytest.mark.parametrize("main,srv,eager", [
+    ("", "", True),
+    ("xngin_ja4_bans off;", "", False),
+    ("xngin_ja4_bans off;",
+     "xngin_tls_deny t13d0000h2_000000000000_000000000000;", True),
+], ids=["bans-on", "bans-off", "bans-off-deny"])
+def test_ja4_hello_gate(stack, main, srv, eager):
+    """the hello callback computes JA4 only when a hello-time check
+    needs it: a reachable group while ja4 bans are on, or a tls_deny
+    list. Otherwise JA4 waits for its first read"""
+    s = stack(agents_rules=[ALLOW], ssl=True,
+              srv_extra="xngin_tls_inspect on; " + srv,
+              loc_extra=JA4_HDR, main_extra=main,
+              loglevel="debug").start()
+    st, hdrs, _ = s.request("/")
+    assert st == 200
+    assert hdrs.get("x-ja4"), hdrs
+    # the callback ran before the response: its line is in the log
+    assert (EAGER in s.error_log()) == eager, eager

@@ -51,7 +51,8 @@ typedef struct {
     ngx_array_t               *deny;    /* ngx_str_t, JA4 fingerprints */
     ngx_array_t               *groups;  /* ngx_http_xngin_group_t* this
                                            server's locations can reach:
-                                           scopes pushed JA4 bans */
+                                           scopes pushed JA4 bans; NULL
+                                           with ja4 bans off */
 } ngx_http_xngin_tls_srv_t;
 
 typedef struct {
@@ -1034,10 +1035,11 @@ ngx_http_xngin_ja4_compute(SSL *s, ngx_connection_t *c,
 
 
 /* lazy JA4: the ClientHello cb only captures ch_raw unless a ban can
-   fire at hello time (deny list / reachable groups) — the byte-parse
-   + hashes run on first consumer read (notify encode, $xngin_ja4*)
-   instead of inside the handshake.  ch_raw-only: the SSL_client_hello
-   accessor fallback is cb-scope and never valid here.
+   fire at hello time (deny list / reachable groups while ja4 bans are
+   on) — the byte-parse + hashes run on first consumer read (notify
+   encode, $xngin_ja4*) instead of inside the handshake.  ch_raw-only:
+   the SSL_client_hello accessor fallback is cb-scope and never valid
+   here.
    h lives on the SESSION ssl's app_data — an h3 request arrives on a
    stream conn whose pool dies with the stream, so allocs must go to
    the parent conn's pool. */
@@ -1437,7 +1439,8 @@ ngx_http_xngin_ssl_servername(ngx_ssl_conn_t *s, int *ad, void *arg)
 
             /* JA4 stays LAZY unless the deny check below needs it at
                hello time: a static tls_deny list, or groups that an
-               agent ban-ja4 push could target.  tls_inspect emission
+               agent ban-ja4 push could target (none are collected
+               with xngin_ja4_bans off).  tls_inspect emission
                and $xngin_ja4* vars compute on first read via
                ngx_http_xngin_ja4_ensure — off the handshake path.
                ch_raw absent (compat-shadowed cb or over-cap hello)
@@ -1447,6 +1450,8 @@ ngx_http_xngin_ssl_servername(ngx_ssl_conn_t *s, int *ad, void *arg)
                 && ((ts->deny && ts->deny->nelts)
                     || (ts->groups && ts->groups->nelts)))
             {
+                ngx_log_debug0(NGX_LOG_DEBUG_HTTP, c->log, 0,
+                               "xngin: ja4 computed at hello time");
                 ngx_http_xngin_ja4_compute(s, c, h, XNAP_JA4_JA4);
             }
 #if (NGX_QUIC)
@@ -1509,6 +1514,8 @@ ngx_http_xngin_ch_cb(SSL *s, int *al, void *arg)
                 && ((ts->deny && ts->deny->nelts)
                     || (ts->groups && ts->groups->nelts)))
             {
+                ngx_log_debug0(NGX_LOG_DEBUG_HTTP, c->log, 0,
+                               "xngin: ja4 computed at hello time");
                 ngx_http_xngin_ja4_compute(s, c, h, XNAP_JA4_JA4);
             }
 #if (NGX_QUIC)
@@ -1671,9 +1678,10 @@ static ngx_int_t
 ngx_http_xngin_tls_server_add(ngx_conf_t *cf, ngx_array_t *servers,
     ngx_http_core_srv_conf_t *cscf)
 {
-    ngx_http_xngin_tls_srv_t   *ts, *elts;
-    ngx_http_xngin_srv_conf_t  *xscf;
-    ngx_uint_t                  i;
+    ngx_http_xngin_tls_srv_t    *ts, *elts;
+    ngx_http_xngin_srv_conf_t   *xscf;
+    ngx_http_xngin_main_conf_t  *mmcf;
+    ngx_uint_t                   i;
 
     elts = servers->elts;
     for (i = 0; i < servers->nelts; i++) {
@@ -1691,6 +1699,15 @@ ngx_http_xngin_tls_server_add(ngx_conf_t *cf, ngx_array_t *servers,
 
     xscf = cscf->ctx->srv_conf[ngx_http_xngin_module.ctx_index];
     ts->deny = (xscf != NULL) ? xscf->tls_deny : NULL;
+
+    /* the groups exist only for the ban-ja4 check: with ja4 bans off
+       none is collected, so nothing forces JA4 at hello time for them
+       and the check is skipped */
+    mmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_xngin_module);
+    if (mmcf->bans[XNAP_BAN_JA4].mode == XNGIN_BANS_OFF) {
+        ts->groups = NULL;
+        return NGX_OK;
+    }
 
     ts->groups = ngx_array_create(cf->pool, 4,
                                   sizeof(ngx_http_xngin_group_t *));

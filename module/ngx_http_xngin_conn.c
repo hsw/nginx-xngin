@@ -1824,6 +1824,31 @@ ngx_http_xngin_ssl_check_name(ngx_connection_t *nc, ngx_str_t *name)
 #endif  /* NGX_SSL */
 
 
+/* PUSH only when a CONTROL op can take effect: some ban kind stores
+   bans, or a verdict cache exists for cache-drop.  A CONTROL frame
+   that arrives anyway is still read and dropped op by op */
+static ngx_uint_t
+ngx_http_xngin_conn_caps(void)
+{
+    ngx_uint_t                   caps;
+    ngx_http_xngin_main_conf_t  *mmcf;
+
+    caps = XNAP_CAP_BODY | XNAP_CAP_ASYNC | XNAP_CAP_VCACHE | XNAP_CAP_RESP;
+
+    mmcf = ngx_http_cycle_get_module_main_conf(ngx_cycle,
+                                               ngx_http_xngin_module);
+    if (mmcf == NULL
+        || mmcf->bans[XNAP_BAN_IP].mode != XNGIN_BANS_OFF
+        || mmcf->bans[XNAP_BAN_JA4].mode != XNGIN_BANS_OFF
+        || mmcf->cache_zone != NULL)
+    {
+        caps |= XNAP_CAP_PUSH;
+    }
+
+    return caps;
+}
+
+
 static void
 ngx_http_xngin_conn_write(ngx_event_t *ev)
 {
@@ -1861,8 +1886,7 @@ ngx_http_xngin_conn_write(ngx_event_t *ev)
            uses the smaller of the two) */
         p = xnap_enc_kv_uint(p, "max-streams", c->max_streams_conf);
         p = xnap_enc_kv_uint(p, "capabilities",
-                             XNAP_CAP_BODY | XNAP_CAP_ASYNC | XNAP_CAP_VCACHE
-                             | XNAP_CAP_RESP | XNAP_CAP_PUSH);
+                             ngx_http_xngin_conn_caps());
         p = xnap_enc_kv_str(p, "engine-id", e.data, e.len);
 
         c->hello_sent = 1;

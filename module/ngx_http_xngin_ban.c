@@ -477,6 +477,13 @@ ngx_http_xngin_ban_add(ngx_http_xngin_main_conf_t *mmcf, ngx_uint_t kind,
         return NGX_ERROR;
     }
 
+    if (ttl == 0) {
+        /* stores nothing: a new ban would be born expired, and an
+           existing one keeps its expiry (a re-ban never shortens).
+           Not an unban — no op lifts a ban early */
+        return NGX_OK;
+    }
+
     /* widen before clamp — a >2^32 ttl must saturate the cap, not
        wrap to a small value */
     ttl = ngx_min(ttl, (uint64_t) XNAP_BAN_TTL_MAX);
