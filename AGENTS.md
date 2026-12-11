@@ -712,10 +712,7 @@ python3 -m pytest test/cases -q
   `r->post_action` can NOT be borrowed the same way: the header
   filter sends no status line for a post_action request.  A 503 that
   body_post decides must set own_resp + terminal like resume's.
-- Two `stack()` calls in one test share `tmp_path`: the second nginx
-  takes over the first's prefix and pid file, the first master is
-  never signalled and conftest's session end kills it after 30 s
-  ("nginx masters [..] still ran", exit status 1). One stack per test. Never key it on
+  Never key it on
   `repl_wait` (repl_drop clears that before failing) or on the request
   ctx's `res_body_set` (a request verdict's `res-body` sets it).
   `ngx_http_xngin_fail_policy()` turns xngin_fail (the step's on the
@@ -736,6 +733,10 @@ python3 -m pytest test/cases -q
   BODY) go through `ngx_http_xngin_repl_drop`, which ABORTs the stream
   best effort (queued + posted flush: it runs inside the agent conn's
   frame parser; a failed queue sends none).
+- Two `stack()` calls in one test share `tmp_path`: the second nginx
+  takes over the first's prefix and pid file, the first master is
+  never signalled and conftest's session end kills it after 30 s
+  ("nginx masters [..] still ran", exit status 1). One stack per test.
 - Test trap: a strict xfail can hide a racy reproduction. An undeclared
   body that crosses `xngin_res_body_max` before the verdict
   legitimately passes under fail open; hold tests that need a committed
