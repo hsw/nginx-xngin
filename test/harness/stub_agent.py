@@ -847,6 +847,9 @@ class Conn:
 
 
 STATS_PERIOD = 0.05
+# the longest a slow write may stretch the period: fresh_stats() waits
+# for two writes
+STATS_MAX_PERIOD = 1.0
 # this process's writer generation: fresh_stats() tells a restarted
 # stub's seq from the old one's by it
 STATS_GEN = os.urandom(8).hex()
@@ -884,11 +887,15 @@ async def stats_writer(path):
     os.replace(), so a reader never sees a partial file; "seq" counts
     the published writes (a failed one takes no number, or the next
     would skip one and pass fresh_stats() early). A slow write
-    (multi-MiB bodies) stretches the period to 4x its cost: the writer
-    never holds the loop for more than ~20 %."""
+    (multi-MiB bodies) stretches the period to 4x its cost, so the
+    writer holds the loop for ~20 %, but never past STATS_MAX_PERIOD:
+    on a loaded host the process can lose the CPU mid-write, and 4x
+    that wait could silence the writer for longer than fresh_stats()
+    waits. A failed write is reported once per distinct error."""
     enc = _StatsJSON()
     tmp = path + ".tmp"
     seq = 0
+    last_err = None
     while True:
         t0 = time.monotonic()
         try:
@@ -897,10 +904,14 @@ async def stats_writer(path):
                           **stats.__dict__}, f)
             os.replace(tmp, path)
             seq += 1
-        except Exception:
-            pass
-        await asyncio.sleep(max(STATS_PERIOD,
-                                4 * (time.monotonic() - t0)))
+        except Exception as e:
+            if repr(e) != last_err:
+                last_err = repr(e)
+                print(f"stats write failed: {last_err}", file=sys.stderr,
+                      flush=True)
+        cost = time.monotonic() - t0
+        await asyncio.sleep(min(STATS_MAX_PERIOD,
+                                max(STATS_PERIOD, 4 * cost)))
 
 
 async def main():
