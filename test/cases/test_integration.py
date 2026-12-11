@@ -14,6 +14,7 @@ import pytest
 
 import h2fp as h2
 import stacklib
+import xnap
 from resp_path_util import hits
 from resp_tap_util import wait_stats
 
@@ -3124,13 +3125,29 @@ def test_resp_own_deny_not_inspected(stack):
     assert n1 == n0                        # deny page not re-inspected
 
 
-def test_streamed_res_replace(stack):
+# a later `body-stream` entry of another type than TRUE/FALSE/UINT
+# (appended after the valid UINT one) is skipped: the opt-in stands
+STREAM_DUP = {
+    "single": "",
+    "dup-str": xnap.enc_kv("body-stream", "0").hex(),
+    "dup-int32": xnap.enc_kv("body-stream", xnap.Raw(
+        xnap.VT_INT32, xnap.enc_svarint(0))).hex(),
+    "dup-strlist-empty": xnap.enc_kv("body-stream",
+                                     xnap.StrList([])).hex(),
+}
+
+
+@pytest.mark.parametrize("dup", list(STREAM_DUP))
+def test_streamed_res_replace(stack, dup):
     """body-stream verdict + BODY frames replace the response body."""
+    verdict = {"action": "allow", "body_stream": True}
+    if STREAM_DUP[dup]:
+        verdict["raw_kv_hex"] = STREAM_DUP[dup]
     rules = {"default": {"action": "allow"},
              "res_default": {"action": "allow", "body_stream": True},
              "rules": [], "res_rules": [
                  {"match": {"body_contains": '"path": "/"'},
-                  "verdict": {"action": "allow", "body_stream": True},
+                  "verdict": verdict,
                   "behavior": {"stream_body": "STREAMED-REPLACEMENT"}}]}
     s = stack(agents_rules=[rules], loc_extra=RESPOND).start()
     st, _, body = s.request("/")
@@ -3152,6 +3169,31 @@ def test_streamed_req_replace(stack):
                             headers={"content-type": "text/plain"})
     assert st == 200
     assert json.loads(body)["body"] == "REPLACED-REQ-BODY"
+
+
+def test_streamed_req_replace_over_cap_aborts(stack):
+    """a streamed request-body replacement over xngin_body_max: the
+    engine drops the stream, the agent gets an ABORT for it, and the
+    fail policy answers (fail close: 503)"""
+    rules = {"default": {"action": "allow", "body_stream": True},
+             "rules": [
+                 {"match": {"uri_contains": "/p"},
+                  "verdict": {"action": "allow", "body_stream": True},
+                  "behavior": {"stream_body": "R" * 40}}]}
+    s = stack(agents_rules=[rules],
+              loc_extra="xngin_body_inspect on; xngin_body_max 16; "
+                        "xngin_body_replace on;").start()
+    st, _, _ = s.request("/p", method="POST", data=b"original",
+                         headers={"content-type": "text/plain"})
+    assert st == 503
+    # the ABORT is posted: the client can have its 503 first
+    st = wait_stats(s.agents[0], lambda d: d["aborts"] >= 1)
+    assert st.get("aborts", 0) == 1, st
+    def logged(log):
+        return any(ln.startswith("503 ") and "err=repl" in ln
+                   for ln in log.splitlines())
+    log = s.wait_log(logged)
+    assert logged(log), log
 
 
 # ---- review-fix regressions ----

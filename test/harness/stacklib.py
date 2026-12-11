@@ -1098,6 +1098,10 @@ class Stack:
                                     f"listen {self.listen_port};")
                 conf = conf.replace(f"listen {old} ",
                                     f"listen {self.listen_port} ")
+                # and a listen on a specific address of the same port
+                # (`listen 127.0.0.1:<port> ssl;`) moves with it
+                conf = re.sub(rf"(listen\s+\S+:){old}(?=[ ;])",
+                              rf"\g<1>{self.listen_port}", conf)
                 if self.ready_port:
                     oldr, self.ready_port = self.ready_port, free_port()
                     conf = conf.replace(

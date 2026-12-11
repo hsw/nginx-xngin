@@ -117,7 +117,9 @@ client ──► nginx worker ──► [access phase] ngx_http_xngin_module
    VERDICT → emit mutated/denied/held response. `xngin_response async`
    copies a body prefix instead and awaits nothing.
 7. Failure paths: conn death → stream replay on another conn (once;
-   response taps are not replayed);
+   response taps are not replayed, and a request or held response
+   whose streamed replacement is under way gets the fail-close 503
+   under either `xngin_fail` mode: its verdict voided the original);
    timeout → `xngin_fail open|close`; agent `ABORT` → same as conn death.
    Request cleanup sends `ABORT` best-effort; a tap at the upstream
    input whose upstream body has ended gets `LAST` there instead (a

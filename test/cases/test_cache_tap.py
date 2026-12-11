@@ -1658,14 +1658,16 @@ def _h1_keepalive_get(port, path, on_done, timeout=10):
 
 
 def _get_parked(s, be, wg, proto, path, want, answered=True,
-                stopped=True):
+                stopped=True, fired=None):
     """GET path while a thread file op of the request (the cache temp
     file write, or the copy filter's read of the in-file body) is held
     at the gate.  While it is held: the op has reached the gate, the
     module has stopped the upstream, the answer is complete (answered: a
     status-only deny's page waits for the op) and the request has not
     ended (no access-log line); stopped=False: a HIT, no upstream to
-    stop.  Then the op is released and the request must
+    stop; fired: a callable that waits for evidence that the module
+    has answered (true once it did) before the op is released.  Then
+    the op is released and the request must
     end: h1 close: the connection closes; h1ka: the keep-alive
     connection answers the pipelined probe; h2: the request is logged
     while the connection stays open.  Returns (status, headers, body,
@@ -1714,6 +1716,8 @@ def _get_parked(s, be, wg, proto, path, want, answered=True,
             st = wait_stats(s.agents[0], lambda x: x["verdicts"] >= v0 + 2)
             assert st["verdicts"] >= v0 + 2, st["verdicts"]
             time.sleep(0.3)
+        if fired is not None:
+            assert fired(), "the module did not answer while the op is held"
         if answered:
             assert complete.wait(5), "no answer while the write is held"
         assert len(_access_lines(s)) == n0, _access_lines(s)[n0:]
@@ -1894,37 +1898,74 @@ def test_hold_hit_answer_with_copy_read_in_flight(cached, tmp_path, proto,
     no_alerts(s)
 
 
+# the module's answers in place of a held static file: (the file's
+# name, status, body; None: nginx's page).  page: a deny page on the
+# NOTIFY; repl_fail: a streamed replacement due on the NOTIFY that never
+# comes, whose failure (xngin_timeout) gets the fail-close 503 under fail
+# open.  Both are queued under limit_rate 40, so the request still has
+# to drain them
+STATIC_ANSWERS = {"deny": ("early", 403, None),
+                  "page": ("epage", 403, b"DENIED PAGE"),
+                  "repl_fail": ("erfail", 503, b"503 Service Unavailable\n")}
+STATIC_RULES = dict(RULES, res_rules=[
+    {"match": {"uri_contains": "/epage"},
+     "verdict": {"action": "deny", "status": 403, "body": "DENIED PAGE"},
+     "behavior": {"early": True}},
+    {"match": {"uri_contains": "/erfail"},
+     "verdict": {"action": "allow", "body_stream": 1},
+     "behavior": {"early": True}}] + RULES["res_rules"])
+
+
 @pytest.mark.parametrize("sendfile", ["on", "off"])
 @pytest.mark.parametrize("held", [False, True])
 @pytest.mark.parametrize("proto", ["h1", "h1ka", "h2tls"])
-def test_hold_static_deny_with_copy_read(cached, tmp_path, proto, held,
-                                         sendfile):
+@pytest.mark.parametrize("answer", list(STATIC_ANSWERS))
+def test_hold_static_deny_with_copy_read(cached, tmp_path, answer, proto,
+                                         held, sendfile):
     """a held static file under aio threads: the copy filter reads it in
-    a thread pool, and a status-only deny comes on the NOTIFY (reads
+    a thread pool, and the module's answer comes on the NOTIFY (reads
     run free) or lands while a read is held at the gate (see
-    _get_parked).  Only the 403 and its page go out, none of the file;
-    the request ends and is logged, and a keep-alive connection serves
-    the next request"""
+    _get_parked).  deny: a status-only deny.  page: a deny page.
+    repl_fail: an early streamed replacement that never comes, under
+    fail open: once xngin_timeout runs out (the agent gets an ABORT),
+    the fail-close 503 answers.  A page or 503 is queued under
+    limit_rate: with no upstream to stop, it drains once the read
+    completes.  Only the answer goes out, none of
+    the file; the request ends and is logged, and a keep-alive
+    connection serves the next request"""
     if not nginx_built_with("--with-threads"):
         pytest.skip("nginx built without threads")
+    name, want, page = STATIC_ANSWERS[answer]
     (tmp_path / "www" / "st").mkdir()
-    (tmp_path / "www" / "st" / "early.html").write_bytes(
+    (tmp_path / "www" / "st" / f"{name}.html").write_bytes(
         body_of(400 * 1024))
     env, rg = _gate_env(tmp_path, "read")
     if not held:
         rg.release()
+    if answer == "deny":
+        hold, rules = _hold(stale=False), LATE_RULES if held else RULES
+    else:
+        hold = _hold("open" if answer == "repl_fail" else "close",
+                     timeout="1s", stale=False) + "limit_rate 40; "
+        rules = STATIC_RULES
     be, s = cached("h1" if proto == "h1ka" else proto, {},
                    srv_more=f"aio threads; location /st/ {{ "
                             f"root {tmp_path / 'www'}; types {{ "
                             "text/html html; } default_type text/html; "
                             f"sendfile {sendfile}; "
-                            f"{_hold(stale=False)} }}\n",
-                   nginx_env=env, rules=LATE_RULES if held else RULES)
-    path = "/st/early.html"
+                            f"{hold} }}\n",
+                   nginx_env=env, rules=rules)
+    path = f"/st/{name}.html"
+    fired = None
+    if answer == "repl_fail":
+        def fired():
+            return wait_stats(s.agents[0], lambda x: x["aborts"] >= 1,
+                              timeout=5)["aborts"] >= 1
     try:
         if held:
-            st, hd, got, el = _get_parked(s, be, rg, proto, path, 403,
-                                          answered=False, stopped=False)
+            st, hd, got, el = _get_parked(s, be, rg, proto, path, want,
+                                          answered=False, stopped=False,
+                                          fired=fired)
         else:
             n0 = len(_access_lines(s))
             if proto == "h1ka":
@@ -1935,8 +1976,12 @@ def test_hold_static_deny_with_copy_read(cached, tmp_path, proto, held,
                 st, hd, got, tail, el = _get(s, proto, path)
                 assert tail == b"", (len(tail), tail[:200])
             lines = _wait_access_lines(s, n0 + 1)
-            assert lines[n0].split()[0] == "403", lines[n0:]
-        _check_answer("early", st, hd, got)
+            assert lines[n0].split()[0] == str(want), lines[n0:]
+        if answer == "deny":
+            _check_answer("early", st, hd, got)
+        else:
+            assert st == want, (st, hd)
+            assert got == page, (len(got), got[:200])
         assert el < 8, el
     finally:
         rg.release()
