@@ -3,6 +3,9 @@
 
 import http.client
 
+import pytest
+
+import xnap
 from resp_path_util import rules, wait_stat, xloc
 
 
@@ -105,3 +108,39 @@ def test_response_redirect_verdict(stack):
     st, h, body = _get(s, "/rd/x")
     assert st == 302, (st, body[:60])
     assert h.get("location") == "http://example.test/blocked"
+
+
+UNSAFE_LOCATION = "http://example.test/x\r\nx-injected: 1"
+LOCATION_FORMS = {
+    # the only location carries CR/LF: as if there were none
+    "unsafe": {"raw_kv_hex": xnap.enc_kv("location",
+                                         UNSAFE_LOCATION).hex()},
+    # an unsafe later entry is skipped: the earlier location stands
+    "safe-then-unsafe": {"location": "http://example.test/blocked",
+                         "raw_kv_hex": xnap.enc_kv(
+                             "location", UNSAFE_LOCATION).hex()},
+}
+
+
+@pytest.mark.parametrize("fail", ["close", "open"])
+@pytest.mark.parametrize("form", list(LOCATION_FORMS))
+def test_response_redirect_unsafe_location(stack, form, fail):
+    """A `location` with CR/LF/NUL never becomes the Location header.
+    Without a usable location the redirect is rejected and the fail
+    policy answers (close: 503, open: the upstream's response)"""
+    r = rules(res_default=dict({"action": "redirect", "status": 302},
+                               **LOCATION_FORMS[form]))
+    blocks = xloc("/rd/", "proxy_pass http://backend;",
+                  extra=f"xngin_fail {fail};")
+    s = stack(agents_rules=[r], loc_blocks=blocks).start()
+    st, h, body = _get(s, "/rd/x")
+    assert "x-injected" not in h, h
+    if form == "safe-then-unsafe":
+        assert st == 302, (st, body[:60])
+        assert h.get("location") == "http://example.test/blocked", h
+    elif fail == "close":
+        assert st == 503, (st, body[:60])
+        assert "location" not in h, h
+    else:
+        assert st == 200, (st, body[:60])
+        assert "location" not in h and "x-backend-tag" in h, h

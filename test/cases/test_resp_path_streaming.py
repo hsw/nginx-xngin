@@ -9,15 +9,21 @@ streamed replacement can be undone by a timeout or the cap path.
 
 import os
 import socket
+import struct
+import subprocess
 import threading
 import time
 
 import pytest
 
-from resp_path_util import (chunk, http_resp, raw_backend,  # noqa: F401
-                            raw_exchange, repl_agent_cmd, rules,
-                            slow_handler, split_responses, wait_stat,
-                            xloc)
+import stacklib
+from resp_path_util import (assert_503_framed,  # noqa: F401
+                            assert_fail_close_503, chunk, http_resp,
+                            logged_503, raw_backend, raw_exchange,
+                            repl_agent_aborts, repl_agent_cmd, rules,
+                            slow_handler, split_responses, wait_path,
+                            wait_stat, wait_until, xloc)
+from resp_tap_util import worker_rchar
 
 SSE_HEAD = (b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
             b"Cache-Control: no-cache\r\nConnection: close\r\n\r\n")
@@ -228,16 +234,9 @@ def _pinned(s, path):
 
 
 # /next logs to a file of its own: proof that nginx has logged the
-# pipelined request before it (see _logged_503)
+# pipelined request before it (see logged_503)
 NEXT = ("location = /next { access_log logs/next.log combined; "
         "return 200 \"SECOND\\n\"; }\n")
-
-
-def _wait_path(path, timeout=5):
-    """until *path* exists, at most *timeout* s"""
-    end = time.monotonic() + timeout
-    while not os.path.exists(path) and time.monotonic() < end:
-        time.sleep(0.01)
 
 
 def test_early_deny_releases_keepalive_conn(stack, raw_backend):
@@ -272,9 +271,6 @@ def test_oversize_fail_releases_keepalive_conn(stack, raw_backend):
 
 
 # ---- the fail-close 503 that stops a still-sending upstream ----
-
-FC_503_END = b"503 Service Unavailable\n"
-
 
 def _fail_close_stack(stack, raw_backend, cause, extra="", gone=False,
                       agent_rules=None):
@@ -337,39 +333,6 @@ def _fail_close_stack(stack, raw_backend, cause, extra="", gone=False,
                  **kw).start()
 
 
-def _assert_503_framed(resp):
-    """the 503 is delimited by its own Content-Length, never by a
-    chunked encoding or the connection's close"""
-    _, hdrs, body = resp
-    assert hdrs.get("content-length") == [str(len(FC_503_END))], hdrs
-    assert "transfer-encoding" not in hdrs, hdrs
-    assert body == FC_503_END, body
-
-
-def _logged_503(s, cause, next_served=False):
-    """the access log's fail-close 503 lines for `cause`, once the
-    connection's last request is logged (fails after 5 s without it):
-    the pipelined /next's own line in next.log when it was served, else
-    the 503 itself. The client can see the end of the connection before
-    the log phase, e.g. in a lingering close after a pipelined request.
-    nginx logs a request before it starts the next one on the
-    connection, so by then every 503 of it is in"""
-    err = cause.split("-")[0]
-
-    def is_503(ln):
-        return ln.startswith("503 ") and f"err={err}" in ln
-    if next_served:
-        nxt = s.wait_log(lambda log: '"GET /next ' in log, name="next.log")
-        assert '"GET /next ' in nxt, f"/next not logged within 5 s: {nxt}"
-        log = s.access_log()
-    else:
-        log = s.wait_log(lambda log: any(
-            is_503(ln) for ln in log.splitlines()))
-    lines = [ln for ln in log.splitlines() if is_503(ln)]
-    assert lines, f"no 503 err={err} line within 5 s: {log}"
-    return lines
-
-
 @pytest.mark.parametrize("cause", ["oversize", "oversize-chunked", "down"])
 def test_fail_close_503_complete_under_limit_rate(stack, raw_backend,
                                                   cause):
@@ -384,10 +347,10 @@ def test_fail_close_503_complete_under_limit_rate(stack, raw_backend,
     assert b"zzzz" not in buf, buf[:300]
     resps, tail = split_responses(buf)
     assert [r[0] for r in resps] == [503], (t, buf[:300])
-    _assert_503_framed(resps[0])
+    assert_503_framed(resps[0])
     assert tail == b"", (t, buf[-120:])
     assert eof and t < 6, (t, buf[-120:])
-    assert len(_logged_503(s, cause)) == 1, s.access_log()
+    assert len(logged_503(s, cause)) == 1, s.access_log()
 
 
 @pytest.mark.parametrize("cause", ["oversize", "oversize-chunked", "down"])
@@ -422,14 +385,14 @@ def test_fail_close_503_keeps_conn(stack, raw_backend, cause, rate,
     assert b"zzzz" not in buf, buf[:300]
     resps, tail = split_responses(buf)
     assert [r[0] for r in resps] == [503, 200], buf[:300]
-    _assert_503_framed(resps[0])
+    assert_503_framed(resps[0])
     if upstream == "edited":
         hdrs = resps[0][1]
         assert "content-encoding" not in hdrs, hdrs
         assert hdrs.get("x-edit") == ["kept"], hdrs
     assert resps[1][2] == b"SECOND\n" and tail == b"", buf[-300:]
     assert eof and t < (6 if "limit_rate" in rate else 3), t
-    assert len(_logged_503(s, cause, next_served=True)) == 1, \
+    assert len(logged_503(s, cause, next_served=True)) == 1, \
         s.access_log()
     if upstream == "gone":
         # the race this variant pins: upstream's end came first
@@ -491,7 +454,7 @@ def test_fail_close_503_after_mid_download_death_drains(stack, raw_backend,
     assert b"zzzz" not in buf, buf[:300]
     resps, tail = split_responses(buf)
     assert resps and resps[0][0] == 503, (t, buf[:300])
-    _assert_503_framed(resps[0])
+    assert_503_framed(resps[0])
     if dies == "agent":
         assert [r[0] for r in resps] == [503, 200], (t, buf[:300])
         assert resps[1][2] == b"SECOND\n" and tail == b"", buf[-300:]
@@ -499,7 +462,7 @@ def test_fail_close_503_after_mid_download_death_drains(stack, raw_backend,
         assert len(resps) == 1 and tail == b"", buf[-300:]
         assert "upstream prematurely closed" in s.error_log()
     assert eof and t < 10, (t, buf[-120:])
-    assert len(_logged_503(s, "down", next_served=dies == "agent")) == 1, \
+    assert len(logged_503(s, "down", next_served=dies == "agent")) == 1, \
         s.access_log()
 
 
@@ -529,7 +492,6 @@ def test_module_body_drains_under_limit_rate(stack, raw_backend):
     ("stall", "under_cap", "close"),
     ("too_big", "over_cap", "close"),
     ("stall", "over_cap", "open"),
-    ("too_big", "over_cap", "open"),
 ])
 def test_replacement_after_upstream_end_drains(stack, raw_backend,
                                                tmp_path, agent, held, fail):
@@ -539,9 +501,9 @@ def test_replacement_after_upstream_end_drains(stack, raw_backend,
     end.  The replacement (or the fail-close 503 once the agent stalls
     past xngin_timeout or its replacement goes over xngin_res_body_max)
     still reaches a rate-limited client in full, and the keep-alive
-    connection serves the pipelined /next.  Fail open releases the held
-    upstream bytes, which stop short of their end: the connection must
-    close after them, never carry /next behind an unterminated body"""
+    connection serves the pipelined /next.  Fail open answers the same
+    503: the verdict voided the original, so its held bytes never go
+    out"""
     head = (b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
             b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
     n = 8 if held == "over_cap" else 4
@@ -551,10 +513,12 @@ def test_replacement_after_upstream_end_drains(stack, raw_backend,
     # first, the original would pass) and ends well before the agent's
     # next move
     sync = tmp_path / "verdict-taken"
+    late = threading.Event()
 
     def h(c, _req):
         c.sendall(head)
-        _wait_path(sync)
+        if not wait_path(sync):
+            late.set()
         for p in pieces:
             time.sleep(0.01)
             c.sendall(p)
@@ -569,10 +533,7 @@ def test_replacement_after_upstream_end_drains(stack, raw_backend,
     else:
         cmd, tmo = repl_agent_cmd(tmp_path, "early", 2, 500, pad,
                                   sync=sync), "2s"
-    # fail open: no limit_rate, so a reused connection shows /next
-    # behind the unterminated body instead of a slow drain
-    limit = "limit_rate 64; " if fail == "close" else ""
-    blocks = xloc("/rw", f"{limit}sendfile off; "
+    blocks = xloc("/rw", f"limit_rate 64; sendfile off; "
                          f"proxy_pass http://{be.addr};",
                   extra=f"xngin_fail {fail};", timeout=tmo) + NEXT
     if agent == "too_big":
@@ -585,18 +546,7 @@ def test_replacement_after_upstream_end_drains(stack, raw_backend,
                                _get("/rw", close=False) + _get("/next"),
                                timeout=15)
     err = {"stall": "timeout", "too_big": "repl"}.get(agent)
-    if fail == "open":
-        assert buf.startswith(b"HTTP/1.1 200 "), (t, buf[:300])
-        assert b"SECOND" not in buf and not buf.endswith(b"0\r\n\r\n"), \
-            (t, buf[-300:])
-        assert eof and t < 10, (t, buf[-120:])
-
-        def logged(log):
-            return any(ln.startswith("200 ") and f"err={err}" in ln
-                       for ln in log.splitlines())
-        log = s.wait_log(logged)
-        assert logged(log), log
-        return
+    assert not late.is_set(), "nginx never took the agent's verdict"
     assert b"ORIGINAL-UPSTREAM-BODY" not in buf, buf[:300]
     resps, tail = split_responses(buf)
     if agent == "replacement":
@@ -604,9 +554,10 @@ def test_replacement_after_upstream_end_drains(stack, raw_backend,
         assert resps[0][1].get("content-length") == ["32"], resps[0][1]
         assert resps[0][2] == b"REDACTED-PART-0\nREDACTED-PART-1\n"
     else:
+        assert b"REDACTED-PART-" not in buf, buf[:300]
         assert [r[0] for r in resps] == [503, 200], (t, buf[:300])
-        _assert_503_framed(resps[0])
-        assert len(_logged_503(s, err, next_served=True)) == 1, \
+        assert_503_framed(resps[0])
+        assert len(logged_503(s, err, next_served=True)) == 1, \
             s.access_log()
     assert resps[1][2] == b"SECOND\n" and tail == b"", buf[-300:]
     assert eof and t < 10, (t, buf[-120:])
@@ -626,14 +577,16 @@ def _live_upstream(pieces, first_delay=0.0, wait=LIVE_WAIT, ready=None):
     """chunked upstream: LIVE_HEAD, then *pieces* 10 ms apart, then the
     rest held back for *wait* s.  ready: a path the pieces wait for (at
     most 5 s) instead of first_delay.  .stopped is set when nginx closed
-    the connection before the rest went out"""
+    the connection before the rest went out; .late when *ready* never
+    came"""
     stopped = threading.Event()
+    late = threading.Event()
 
     def h(c, _req):
         try:
             c.sendall(LIVE_HEAD)
-            if ready is not None:
-                _wait_path(ready)
+            if ready is not None and not wait_path(ready):
+                late.set()
             elif first_delay:
                 time.sleep(first_delay)
             for p in pieces:
@@ -652,21 +605,8 @@ def _live_upstream(pieces, first_delay=0.0, wait=LIVE_WAIT, ready=None):
         c.sendall(chunk(b"y" * 100) + b"0\r\n\r\n")
 
     h.stopped = stopped
+    h.late = late
     return h
-
-
-def _dechunk_prefix(b):
-    """the data of a chunked body that may stop anywhere"""
-    out = b""
-    while True:
-        ln, sep, rest = b.partition(b"\r\n")
-        if not sep:
-            return out
-        n = int(ln.split(b";")[0], 16)
-        out += rest[:n]
-        if n == 0 or len(rest) < n + 2:
-            return out
-        b = rest[n + 2:]
 
 
 def _orig_pieces(n):
@@ -678,6 +618,7 @@ def _assert_drained(buf, eof, t, h, statuses):
     """the module's answer arrived complete, the upstream's held-back
     rest never followed it, and the keep-alive connection served the
     pipelined /next well before the upstream would have ended"""
+    assert not h.late.is_set(), "nginx never took the agent's verdict"
     assert b"ORIGINAL-UPSTREAM-BODY" not in buf and b"yyyy" not in buf, \
         buf[:300]
     resps, tail = split_responses(buf)
@@ -689,17 +630,20 @@ def _assert_drained(buf, eof, t, h, statuses):
     return resps
 
 
-@pytest.mark.parametrize("agent,held", [
-    ("replacement", "over_cap"),
-    ("replacement", "under_cap"),
-    ("stall", "over_cap"),
-    ("stall", "under_cap"),
-    ("too_big", "over_cap"),
-    ("die", "over_cap"),
-    ("die", "under_cap"),
+@pytest.mark.parametrize("agent,held,fail", [
+    ("replacement", "over_cap", "close"),
+    ("replacement", "under_cap", "close"),
+    ("stall", "over_cap", "close"),
+    ("stall", "under_cap", "close"),
+    ("too_big", "over_cap", "close"),
+    ("die", "over_cap", "close"),
+    ("die", "under_cap", "close"),
+    ("too_big", "over_cap", "open"),
+    ("die", "under_cap", "open"),
 ])
 def test_replacement_while_upstream_sends_drains(stack, raw_backend,
-                                                 tmp_path, agent, held):
+                                                 tmp_path, agent, held,
+                                                 fail):
     """an early streamed-replacement verdict, and the replacement (or
     the fail-close 503 once the agent stalls past xngin_timeout, sends a
     replacement over xngin_res_body_max, or dies mid-replacement) is
@@ -707,11 +651,15 @@ def test_replacement_while_upstream_sends_drains(stack, raw_backend,
     upstream and its answer reaches a rate-limited client in full; the
     keep-alive connection serves the pipelined /next.  Over the cap the
     hold has dropped the upstream's bytes and stopped collecting them;
-    under it the hold is still collecting"""
+    under it the hold is still collecting.  Fail open answers the same
+    503: the verdict voided the original, so neither its held bytes nor
+    a part of the replacement go out.  An over-cap replacement also
+    gets the agent an ABORT"""
     n = 7 if held == "over_cap" else 3
     # the body starts once nginx has taken the verdict (over the cap
     # first, the original would pass)
     sync = tmp_path / "verdict-taken"
+    stats = tmp_path / "agent-stats.json"
     h = _live_upstream(_orig_pieces(n), ready=sync)
     be = raw_backend({"/rw": h})
     # padded past the client's first limit_rate allowance
@@ -724,10 +672,10 @@ def test_replacement_while_upstream_sends_drains(stack, raw_backend,
                                   die=True, sync=sync), "5s"
     else:
         cmd, tmo = repl_agent_cmd(tmp_path, "early", 2, 500, pad,
-                                  sync=sync), "2s"
+                                  sync=sync, stats=stats), "2s"
     blocks = xloc("/rw", f"limit_rate 64; sendfile off; "
                          f"proxy_pass http://{be.addr};",
-                  extra="xngin_fail close;", timeout=tmo) + NEXT
+                  extra=f"xngin_fail {fail};", timeout=tmo) + NEXT
     if agent == "too_big":
         # the second 16 B replacement frame goes over the cap
         blocks = blocks.replace("xngin_res_body_max 64k;",
@@ -737,6 +685,9 @@ def test_replacement_while_upstream_sends_drains(stack, raw_backend,
     buf, eof, t = raw_exchange(s.listen_port,
                                _get("/rw", close=False) + _get("/next"),
                                timeout=LIVE_WAIT + 5)
+    if agent == "too_big":
+        # the engine dropped the stream: the agent is told so
+        assert repl_agent_aborts(stats) == 1
     if agent == "replacement":
         resps = _assert_drained(buf, eof, t, h, [200, 200])
         assert resps[0][1].get("content-length") == ["32"], resps[0][1]
@@ -745,59 +696,245 @@ def test_replacement_while_upstream_sends_drains(stack, raw_backend,
                 if ln.startswith("200 act=allow ") and "err=-" in ln], \
             s.access_log()
         return
+    assert b"REDACTED-PART-" not in buf, buf[:300]
     resps = _assert_drained(buf, eof, t, h, [503, 200])
-    _assert_503_framed(resps[0])
+    assert_503_framed(resps[0])
     err = {"stall": "timeout", "too_big": "repl", "die": "down"}[agent]
-    assert len(_logged_503(s, err, next_served=True)) == 1, \
+    assert len(logged_503(s, err, next_served=True)) == 1, \
         s.access_log()
 
 
-@pytest.mark.parametrize("agent,held", [
-    ("stall", "over_cap"),
-    ("stall", "under_cap"),
-    ("too_big", "over_cap"),
-])
-def test_partial_fail_open_release_while_upstream_sends_closes(
-        stack, raw_backend, tmp_path, agent, held):
-    """the same streamed replacement under fail open: the agent stalls
-    (or goes over the cap) while the upstream is still sending, and
-    fail open releases the held upstream bytes, short of their end.
-    No end follows them, so the response is terminated: the client
-    gets the held bytes and then the close — never /next behind an
-    unterminated body, nor a wait for the upstream"""
-    n = 7 if held == "over_cap" else 3
-    sync = tmp_path / "verdict-taken"
-    h = _live_upstream(_orig_pieces(n), ready=sync)
-    be = raw_backend({"/rw": h})
-    if agent == "stall":
-        cmd, tmo = repl_agent_cmd(tmp_path, "early", 3, 1500,
-                                  sync=sync), "1s"
+DIES_HEAD = (b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+             b"Content-Length: 40000\r\n\r\n")
+DIES_PIECE = b"ORIGINAL-UPSTREAM-BODY " + b"x" * 9977
+
+
+# an undeclared length: chunked, the piece its one chunk, never the
+# terminal chunk.  A declared length over xngin_res_body_max is not held
+DIES_CHUNKED_HEAD = (b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+                     b"Transfer-Encoding: chunked\r\n\r\n")
+
+
+def _dying_upstream(how, chunked=False):
+    """DIES_HEAD, then one piece of its 40000 declared bytes (chunked:
+    DIES_CHUNKED_HEAD and the piece as one chunk), then the upstream
+    dies: a FIN short of the end, or a reset (how).  .ready(), set
+    before the request, waits before the piece, .held() after it; each
+    returns whether its event came (.late when one did not).  .wire is
+    the piece as sent"""
+    late = threading.Event()
+    head = DIES_CHUNKED_HEAD if chunked else DIES_HEAD
+    wire = chunk(DIES_PIECE) if chunked else DIES_PIECE
+
+    def h(c, _req):
+        c.sendall(head)
+        if h.ready is not None and not h.ready():
+            late.set()
+        c.sendall(wire)
+        # a reset discards a piece nginx has not read yet
+        if h.held is not None and not h.held():
+            late.set()
+        if how == "reset":
+            c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                         struct.pack("ii", 1, 0))
+        # the backend closes the socket on return
+
+    h.late = late
+    h.ready = h.held = None
+    h.wire = wire
+    return h
+
+
+def _assert_upstream_died(s, how):
+    if how == "close":
+        assert "upstream prematurely closed" in s.error_log()
     else:
-        cmd, tmo = repl_agent_cmd(tmp_path, "early", 2, 500,
-                                  sync=sync), "2s"
-    blocks = xloc("/rw", f"sendfile off; proxy_pass http://{be.addr};",
-                  extra="xngin_fail open;", timeout=tmo) + NEXT
-    if agent == "too_big":
+        assert "reset by peer" in s.error_log()
+
+
+@pytest.mark.parametrize("held", ["under_cap", "at_cap"])
+@pytest.mark.parametrize("how", ["close", "reset"])
+def test_replacement_due_upstream_dies_mid_hold(stack, raw_backend,
+                                                tmp_path, how, held):
+    """fail open, an early streamed-replacement verdict, then the
+    upstream dies mid-body (closes short of its end, or resets) while
+    the replacement is still due.  The verdict voided the original: the
+    client gets the fail-close 503 at once (err=down, not a wait for
+    xngin_timeout), no original and no part of the replacement, and the
+    connection closes after it.  at_cap: the held body is exactly
+    xngin_res_body_max (an undeclared length), which the hold still
+    collects: only a body over the cap stops it"""
+    sync = tmp_path / "verdict-taken"
+    h = _dying_upstream(how, chunked=held == "at_cap")
+    h.ready = lambda: wait_path(sync)
+    be = raw_backend({"/rw": h})
+    blocks = xloc("/rw", f"proxy_pass http://{be.addr};",
+                  extra="xngin_fail open;", timeout="10s") + NEXT
+    if held == "at_cap":
+        assert "xngin_res_body_max 64k;" in blocks
         blocks = blocks.replace("xngin_res_body_max 64k;",
-                                "xngin_res_body_max 24;")
+                                f"xngin_res_body_max {len(DIES_PIECE)};")
     s = stack(agents_rules=[rules()], loc_blocks=blocks,
-              go_agent=cmd).start()
+              go_agent=repl_agent_cmd(tmp_path, "early", 3, 3000,
+                                      sync=sync)).start()
+    if how == "reset":
+        # a reset discards a piece nginx has not read: wait until the
+        # hold took it in (the event pipe's readv() counts in the
+        # worker's rchar, the agent conn's recv() does not).  A FIN
+        # comes after the piece, which nginx reads first
+        base = worker_rchar(s)
+        h.held = lambda: wait_until(
+            lambda: worker_rchar(s) - base >= len(h.wire))
     buf, eof, t = raw_exchange(s.listen_port,
                                _get("/rw", close=False) + _get("/next"),
-                               timeout=LIVE_WAIT + 5)
+                               timeout=8)
+    assert not h.late.is_set(), \
+        "nginx never took the agent's verdict or read the piece"
+    assert eof and t < 5, (t, buf[-120:])
+    assert_fail_close_503(s, buf, "down")
+    _assert_upstream_died(s, how)
+
+
+@pytest.mark.parametrize("how", ["close", "reset"])
+def test_no_verdict_upstream_dies_mid_hold_fail_open(stack, raw_backend,
+                                                     how):
+    """fail open, no verdict yet (the stub decides at the body's end,
+    which never comes): the upstream dies mid-body once the agent has
+    the first held bytes.  Nothing voided the original, so fail open
+    releases what the hold had taken in — a 200 with a prefix of the
+    upstream's body, then the close (err=down) — never the 503"""
+    h = _dying_upstream(how)
+    be = raw_backend({"/nv": h})
+    blocks = xloc("/nv", f"proxy_pass http://{be.addr};",
+                  extra="xngin_fail open;", timeout="10s") + NEXT
+    s = stack(agents_rules=[rules()], loc_blocks=blocks).start()
+    h.held = lambda: wait_stat(s.agents[0], "bodies", timeout=5)
+    buf, eof, t = raw_exchange(s.listen_port,
+                               _get("/nv", close=False) + _get("/next"),
+                               timeout=8)
+    assert not h.late.is_set(), "the agent never got a held byte"
     assert buf.startswith(b"HTTP/1.1 200 "), (t, buf[:300])
-    assert b"SECOND" not in buf and b"yyyy" not in buf, (t, buf[-300:])
-    assert not buf.endswith(b"0\r\n\r\n"), (t, buf[-300:])
-    # what the hold had taken in when the fail policy ran (the pipe
-    # passes on whole buffers only): a prefix of the upstream's body
-    got = _dechunk_prefix(buf.partition(b"\r\n\r\n")[2])
-    orig = b"".join(p[p.index(b"\r\n") + 2:-2] for p in _orig_pieces(n))
-    assert len(got) >= 1000 and orig.startswith(got), (len(got), got[:80])
-    assert eof and t < LIVE_WAIT - 2, (t, buf[-120:])
-    err = {"stall": "timeout", "too_big": "repl"}[agent]
+    assert b"503 Service" not in buf and b"SECOND" not in buf, buf[-300:]
+    body = buf.partition(b"\r\n\r\n")[2]
+    assert len(body) >= 1000 and DIES_PIECE.startswith(body), \
+        (len(body), body[:80])
+    assert eof and t < 5, (t, buf[-120:])
+
+    def logged(log):
+        return any(ln.startswith("200 ") and "err=down" in ln
+                   for ln in log.splitlines())
+    log = s.wait_log(logged)
+    assert logged(log), log
+    _assert_upstream_died(s, how)
+
+
+@pytest.mark.parametrize("verdict", [
+    {"action": "bogus"},
+    {"action": "bogus", "res_body": "REPLACED\n"},
+    {"action": "bogus", "body_stream": 1},
+    {"action": "redirect", "res_body": "REPLACED\n"},
+    {"action": None, "res_body": "REPLACED\n"},
+], ids=["unknown", "unknown-res_body", "unknown-body_stream",
+        "redirect-no-location", "omitted-res_body"])
+def test_rejected_verdict_fail_open_releases_original(
+        stack, raw_backend, tmp_path, verdict):
+    """fail open, a response verdict the engine rejects (an unknown or
+    omitted action, a redirect without a location; err=proto) does not
+    void the original, whatever replacement it carries: the original
+    body goes out, framed by its own Content-Length, not the 503, and
+    with its representation headers (a carried res-body or body-stream
+    once scrubbed them).  An omitted action is no deny 500 here, unlike
+    on the request stream: the fail policy answers"""
+    be = raw_backend({"/rj": http_resp(200, {"Content-Type": "text/plain",
+                                             "ETag": '"orig-1"'}, ORIG)})
+    blocks = xloc("= /rj", f"proxy_pass http://{be.addr};",
+                  extra="xngin_fail open;") + NEXT
+    s = stack(agents_rules=[rules()], loc_blocks=blocks,
+              go_agent=repl_agent_cmd(tmp_path, "last", 0, 0,
+                                      verdict=verdict)).start()
+    buf, eof, t = raw_exchange(s.listen_port,
+                               _get("/rj", close=False) + _get("/next"),
+                               timeout=6)
+    resps, tail = split_responses(buf)
+    assert [r[0] for r in resps] == [200, 200], (t, buf[:300])
+    assert resps[0][1].get("content-length") == [str(len(ORIG))], resps[0]
+    assert resps[0][1].get("content-type") == ["text/plain"], resps[0]
+    assert resps[0][1].get("etag") == ['"orig-1"'], resps[0]
+    assert resps[0][2] == ORIG and b"REPLACED" not in buf, buf[:300]
+    assert resps[1][2] == b"SECOND\n" and tail == b"", buf[-300:]
+    nxt = s.wait_log(lambda log: '"GET /next ' in log, name="next.log")
+    assert '"GET /next ' in nxt, nxt
     assert [ln for ln in s.access_log().splitlines()
-            if ln.startswith("200 ") and f"err={err}" in ln], \
+            if ln.startswith("200 ") and "err=proto" in ln], \
         s.access_log()
+
+
+@pytest.mark.parametrize("fail", ["open", "close"])
+def test_second_verdict_during_replacement_503(stack, raw_backend,
+                                               tmp_path, fail):
+    """a body-stream verdict, then a second VERDICT (a plain allow) on
+    the same stream before the replacement's LAST: a protocol error
+    (err=proto).  The first verdict voided the original, so under
+    either fail mode the client gets the fail-close 503 — never the
+    held original — and the keep-alive connection serves /next.  The
+    agent gets an ABORT for the stream"""
+    be = raw_backend({"/sv": http_resp(200, {"Content-Type": "text/plain"},
+                                       ORIG)})
+    blocks = xloc("= /sv", f"proxy_pass http://{be.addr};",
+                  extra=f"xngin_fail {fail};") + NEXT
+    stats = tmp_path / "agent-stats.json"
+    s = stack(agents_rules=[rules()], loc_blocks=blocks,
+              go_agent=repl_agent_cmd(tmp_path, "last", 2, 300,
+                                      verdict2={"action": "allow"},
+                                      stats=stats)
+              ).start()
+    buf, eof, t = raw_exchange(s.listen_port,
+                               _get("/sv", close=False) + _get("/next"),
+                               timeout=6)
+    assert b"ORIGINAL-UPSTREAM-BODY" not in buf, buf[:300]
+    assert b"REDACTED-PART-" not in buf, buf[:300]
+    resps, tail = split_responses(buf)
+    assert [r[0] for r in resps] == [503, 200], (t, buf[:300])
+    assert_503_framed(resps[0])
+    assert resps[1][2] == b"SECOND\n" and tail == b"", buf[-300:]
+    assert len(logged_503(s, "proto", next_served=True)) == 1, \
+        s.access_log()
+    assert "during a streamed replacement" in s.error_log()
+    assert repl_agent_aborts(stats) == 1
+
+
+@pytest.mark.skipif(not stacklib.HAVE_H2, reason="nginx built without http_v2")
+@pytest.mark.skipif(not stacklib.HAVE_CURL_H2, reason="curl without HTTP/2")
+@pytest.mark.parametrize("mode,err", [("last", "timeout"), ("early", "down")])
+def test_h2_fail_open_after_replacement_verdict_503(stack, raw_backend,
+                                                    tmp_path, mode, err):
+    """h2, fail open: the agent's streamed replacement stalls past
+    xngin_timeout (last: verdict at the body's end) or the agent dies
+    before its LAST (early: verdict at the NOTIFY).  The verdict voided
+    the original, so the stream gets the fail-close 503 (no original
+    DATA, no part of the replacement), and a second stream on the same
+    connection is still served"""
+    be = raw_backend({"/rp": http_resp(200, {"Content-Type": "text/plain"},
+                                       ORIG)})
+    if mode == "last":
+        cmd, tmo = repl_agent_cmd(tmp_path, "last", 4, 900), "500ms"
+    else:
+        cmd, tmo = repl_agent_cmd(tmp_path, "early", 3, 300,
+                                  die=True), "5s"
+    blocks = xloc("= /rp", f"proxy_pass http://{be.addr};",
+                  extra="xngin_fail open;", timeout=tmo) + NEXT
+    s = stack(agents_rules=[rules()], loc_blocks=blocks,
+              srv_extra="http2 on;", go_agent=cmd).start()
+    base = f"http://127.0.0.1:{s.listen_port}"
+    # num_connects 0: the second stream reused the first one's conn
+    p = subprocess.run(["curl", "-s", "--http2-prior-knowledge", "-m", "6",
+                        "-w", "\n%{http_code} %{num_connects}\n",
+                        f"{base}/rp", f"{base}/next"],
+                       capture_output=True, text=True)
+    assert p.returncode == 0, p
+    assert p.stdout == ("503 Service Unavailable\n\n503 1\n"
+                        "SECOND\n\n200 0\n"), p.stdout
+    assert len(logged_503(s, err)) == 1, s.access_log()
 
 
 EARLY_PAD = {"X-Pad": "p" * 100}
@@ -861,8 +998,8 @@ def test_early_terminal_verdict_while_upstream_sends_drains(
     assert "transfer-encoding" not in hdrs, hdrs
     assert hdrs.get("x-pad") == ["p" * 100], hdrs
     if verdict == "malformed":
-        _assert_503_framed(resps[0])
-        assert len(_logged_503(s, "proto", next_served=True)) == 1, \
+        assert_503_framed(resps[0])
+        assert len(logged_503(s, "proto", next_served=True)) == 1, \
             s.access_log()
         return
     want = {"redirect": b"", "res_body": b"REPLACED\n"}.get(verdict,
@@ -899,10 +1036,12 @@ def test_early_allow_before_first_body_byte(stack, raw_backend, tmp_path,
             b"Content-Length: %d\r\nConnection: close\r\n\r\n"
             % len(body))
     sync = tmp_path / "verdict-taken"
+    late = threading.Event()
 
     def h(c, _req):
         c.sendall(head)
-        _wait_path(sync)
+        if not wait_path(sync):
+            late.set()
         c.sendall(body)
 
     be = raw_backend({"/ea": h})
@@ -917,6 +1056,7 @@ def test_early_allow_before_first_body_byte(stack, raw_backend, tmp_path,
     buf, eof, t = raw_exchange(s.listen_port,
                                _get("/ea", close=False) + _get("/next"),
                                timeout=6)
+    assert not late.is_set(), "nginx never took the agent's verdict"
     resps, tail = split_responses(buf, head_only_first=bool(status))
     assert [x[0] for x in resps] == [status or 200, 200], (t, buf[:300])
     assert resps[0][2] == (b"" if status else body), buf[:300]
