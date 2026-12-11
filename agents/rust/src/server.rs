@@ -323,12 +323,23 @@ pub struct Server<H> {
     stats: Arc<ServerStats>,
 }
 
-/// Counters of one [`Server`], summed over its connections. Get it
-/// with [`Server::stats`] before [`Server::listen`].
+/// Counters and gauges of one [`Server`], summed over its connections:
+/// plain atomics, read with `Relaxed` loads, so values read one after
+/// another need not be from one instant. Get it with [`Server::stats`]
+/// before [`Server::listen`].
 #[derive(Debug, Default)]
 pub struct ServerStats {
     taps_skipped: AtomicU64,
     accept_errors: AtomicU64,
+    conns_accepted: AtomicU64,
+    conns_open: AtomicU64,
+    tls_errors: AtomicU64,
+    protocol_errors: AtomicU64,
+    notify_errors: AtomicU64,
+    requests: AtomicU64,
+    requests_open: AtomicU64,
+    taps: AtomicU64,
+    taps_open: AtomicU64,
 }
 
 impl ServerStats {
@@ -354,6 +365,218 @@ impl ServerStats {
     fn count_accept_error(&self) {
         self.accept_errors.fetch_add(1, Ordering::Relaxed);
     }
+
+    /// Connections the listener took (see [`Server::listen`]), a
+    /// counter: every socket `accept` returned, whether or not its TLS
+    /// or XNAP handshake then succeeded.
+    pub fn conns_accepted(&self) -> u64 {
+        self.conns_accepted.load(Ordering::Relaxed)
+    }
+
+    fn count_accepted_conn(&self) {
+        self.conns_accepted.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Connections open now, a gauge: from just before the TLS accept
+    /// until the connection's read loop ends. It counts the read loop,
+    /// not the descriptor: the write side and handler calls still
+    /// running may hold the socket a little longer. A peer that
+    /// connects and never completes its TLS handshake stays counted
+    /// (there is no handshake timeout). At steady state it equals the
+    /// engine's `xngin_agent_conns{state="ready"}` for this agent, plus
+    /// the connections still in their TLS or XNAP handshake.
+    pub fn conns_open(&self) -> u64 {
+        self.conns_open.load(Ordering::Relaxed)
+    }
+
+    /// TLS handshakes that failed, a counter (listeners with
+    /// [`Server::tls`] only). A TCP health check that connects and
+    /// closes without a handshake counts here too.
+    pub fn tls_errors(&self) -> u64 {
+        self.tls_errors.load(Ordering::Relaxed)
+    }
+
+    fn count_tls_error(&self) {
+        self.tls_errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Connections closed because a frame could not be decoded, a
+    /// counter: a bad frame length, a frame over the `max-frame-size`
+    /// limit, or a short frame header. The complete frames that came
+    /// in the same read before it are dropped with the connection,
+    /// undispatched. Frames of an unknown type are ignored, not counted;
+    /// a NOTIFY that does not parse is dropped without closing the
+    /// connection, and does not count here either.
+    pub fn protocol_errors(&self) -> u64 {
+        self.protocol_errors.load(Ordering::Relaxed)
+    }
+
+    fn count_protocol_error(&self) {
+        self.protocol_errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// NOTIFYs dropped because they did not parse, a counter: no
+    /// handler call and no verdict, so the engine waits for its verdict
+    /// timeout on a request stream. A response tap's NOTIFY that took a
+    /// tap slot and then did not parse counts here, not in
+    /// [`taps`](Self::taps).
+    pub fn notify_errors(&self) -> u64 {
+        self.notify_errors.load(Ordering::Relaxed)
+    }
+
+    fn count_notify_error(&self) {
+        self.notify_errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Request streams dispatched, a counter: every NOTIFY that parsed
+    /// and is not a response tap (`http-request`, and `http-response`
+    /// for response inspection), blocking or an async step, whether a
+    /// handler or a [`BodySink`] decides it. A stream with a body counts
+    /// as its NOTIFY parses, before
+    /// [`body_sink`](AgentHandler::body_sink) is called, so one whose
+    /// `body_sink` panics counts too. Every such NOTIFY that reaches
+    /// dispatch lands in exactly one of `requests` and
+    /// [`notify_errors`](Self::notify_errors).
+    pub fn requests(&self) -> u64 {
+        self.requests.load(Ordering::Relaxed)
+    }
+
+    fn count_request(&self) {
+        self.requests.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Request streams open now, a gauge: from dispatch until the
+    /// stream's task ends (its verdict queued, its stream ended by an
+    /// ABORT, a repeated NOTIFY or the end of its connection, or a
+    /// handler panic). A stream a [`BodySink`] took has no task: it
+    /// counts from before `body_sink` is called until its sink ended
+    /// and the verdict or ABORT that ends it was queued (a `body_sink`
+    /// panic included), or until an ABORT, a repeated NOTIFY or the end
+    /// of its connection dropped the sink. A handler call already
+    /// running finishes after its connection closed, so this can be
+    /// non-zero with no connection open. So does a task still waiting
+    /// for a request slot (all `max_streams` taken by running calls): an
+    /// ABORT or the end of its connection does not wake it, it stays
+    /// counted until it gets the slot, makes the calls it still has and
+    /// exits (an aborted stream with a body: `early_verdict` only).
+    pub fn requests_open(&self) -> u64 {
+        self.requests_open.load(Ordering::Relaxed)
+    }
+
+    /// Response taps given a tap slot whose NOTIFY parsed, a counter,
+    /// counted as the NOTIFY parses: before
+    /// [`body_sink`](AgentHandler::body_sink) is called for a tap with a
+    /// body. Only `http-response` NOTIFYs flagged ASYNC are taps: a
+    /// blocking stream or an async request step that a sink takes holds
+    /// no tap slot and counts in [`requests`](Self::requests). Every tap
+    /// NOTIFY that reaches dispatch lands in exactly one of `taps`,
+    /// [`taps_skipped`](Self::taps_skipped) and
+    /// [`notify_errors`](Self::notify_errors). One that does not is in
+    /// none: a frame that cannot be decoded closes the connection before
+    /// any frame of the same read is dispatched, complete ones included
+    /// (only [`protocol_errors`](Self::protocol_errors) counts).
+    pub fn taps(&self) -> u64 {
+        self.taps.load(Ordering::Relaxed)
+    }
+
+    fn count_tap(&self) {
+        self.taps.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Response taps holding a tap slot now, a gauge (at most
+    /// [`Server::max_tap_streams`] per connection): buffered, in a
+    /// [`BodySink`], or inside a handler call. A slot is freed when the
+    /// tap ends: at LAST for a sink, after `handle` (or an early
+    /// verdict) for a buffered tap, at an ABORT, a repeated NOTIFY, a
+    /// [`Flow::Stop`] or [`Flow::Verdict`], a panic or the end of the
+    /// connection. A tap inside
+    /// [`early_verdict`](AgentHandler::early_verdict) or
+    /// [`handle`](AgentHandler::handle) keeps its slot until the call
+    /// returns, so this can be non-zero with no connection open.
+    pub fn taps_open(&self) -> u64 {
+        self.taps_open.load(Ordering::Relaxed)
+    }
+}
+
+/// Holds one count in a [`ServerStats`] gauge while it lives.
+struct Held {
+    stats: Arc<ServerStats>,
+    gauge: fn(&ServerStats) -> &AtomicU64,
+}
+
+impl Held {
+    fn new(stats: &Arc<ServerStats>, gauge: fn(&ServerStats) -> &AtomicU64) -> Self {
+        gauge(stats).fetch_add(1, Ordering::Relaxed);
+        Held {
+            stats: stats.clone(),
+            gauge,
+        }
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        (self.gauge)(&self.stats).fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// A conn's tap slots: the permits, and the lock under which a slot is
+/// taken or freed together with its count in
+/// [`ServerStats::taps_open`]. So the gauge never counts more slots
+/// than the conn has, and a reader that sees it fall finds the slot
+/// free: an admission waits out a release in flight.
+pub(crate) struct TapBudget {
+    sem: Arc<Semaphore>,
+    lock: Arc<Mutex<()>>,
+    stats: Arc<ServerStats>,
+}
+
+impl TapBudget {
+    pub(crate) fn new(sem: Arc<Semaphore>, stats: Arc<ServerStats>) -> Self {
+        TapBudget {
+            sem,
+            lock: Arc::default(),
+            stats,
+        }
+    }
+
+    /// A slot if one is free, never waiting for one.
+    pub(crate) fn take(&self) -> Option<TapSlot> {
+        let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let permit = self.sem.clone().try_acquire_owned().ok()?;
+        self.stats.taps_open.fetch_add(1, Ordering::Relaxed);
+        Some(TapSlot {
+            permit: Some(permit),
+            lock: self.lock.clone(),
+            stats: self.stats.clone(),
+        })
+    }
+}
+
+/// A response tap's slot: its permit from the conn's [`TapBudget`],
+/// and its count in [`ServerStats::taps_open`], both given back at
+/// drop under the budget's lock.
+pub(crate) struct TapSlot {
+    permit: Option<OwnedSemaphorePermit>,
+    lock: Arc<Mutex<()>>,
+    stats: Arc<ServerStats>,
+}
+
+impl Drop for TapSlot {
+    fn drop(&mut self) {
+        let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.stats.taps_open.fetch_sub(1, Ordering::Relaxed);
+        drop(self.permit.take());
+    }
+}
+
+/// A request stream's hold, owned by its task: the request semaphore
+/// each handler call waits on, and its count in
+/// [`ServerStats::requests_open`]. A tap has none; it holds a
+/// [`TapSlot`].
+struct ReqStream {
+    sem: Arc<Semaphore>,
+    _open: Held,
 }
 
 /// What a connection needs from its [`Server`], tap budget resolved.
@@ -516,14 +739,14 @@ pub(crate) struct Slot {
     /// ABORT or a repeated NOTIFY frees it at once; the task takes it
     /// for its `early_verdict` call (see [`stream_task`]), and gets it
     /// at LAST to hold through `handle`.
-    tap: Option<OwnedSemaphorePermit>,
+    tap: Option<TapSlot>,
 }
 
 /// What a stream task gets at LAST.
 struct Body {
     data: Vec<u8>,
     truncated: bool,
-    tap: Option<OwnedSemaphorePermit>,
+    tap: Option<TapSlot>,
 }
 
 pub(crate) type Streams = Arc<Mutex<HashMap<u64, Slot>>>;
@@ -579,6 +802,7 @@ where
         match accept().await {
             Ok(sock) => {
                 failing = false;
+                cfg.stats.count_accepted_conn();
                 tokio::spawn(conn(sock, handler.clone(), cfg.clone()));
             }
             Err(e) if matches!(e.kind(), ConnectionAborted | ConnectionReset | Interrupted) => {}
@@ -654,12 +878,13 @@ fn send_verdict(wtx: &mpsc::UnboundedSender<Vec<u8>>, sid: u64,
 }
 
 /// The request slot for one handler call: waited for on a request
-/// stream (`sem` set), so one slow handler stalls only itself; none
+/// stream (`rs` set), so one slow handler stalls only itself; none
 /// for a tap, which holds its own tap slot.
-async fn request_slot(sem: Option<&Semaphore>) -> Option<SemaphorePermit<'_>> {
-    match sem {
-        Some(s) => Some(
-            s.acquire()
+async fn request_slot(rs: Option<&ReqStream>) -> Option<SemaphorePermit<'_>> {
+    match rs {
+        Some(r) => Some(
+            r.sem
+                .acquire()
                 .await
                 .expect("the request semaphore is never closed"),
         ),
@@ -667,24 +892,25 @@ async fn request_slot(sem: Option<&Semaphore>) -> Option<SemaphorePermit<'_>> {
     }
 }
 
-/// Headers-only stream: run `handle` on its own task. `sem` is the
-/// request semaphore of a request stream; a tap brings its `tap` slot.
+/// Headers-only stream: run `handle` on its own task. A request stream
+/// brings its `rs` hold; a tap brings its `tap` slot.
 async fn decide_task<H>(
     handler: Arc<H>,
     wtx: mpsc::UnboundedSender<Vec<u8>>,
-    sem: Option<Arc<Semaphore>>,
-    tap: Option<OwnedSemaphorePermit>,
+    rs: Option<ReqStream>,
+    tap: Option<TapSlot>,
     req: Request,
     sid: u64,
 ) where
     H: AgentHandler,
 {
     let v = {
-        let _slot = request_slot(sem.as_deref()).await;
+        let _slot = request_slot(rs.as_ref()).await;
         handler.handle(&req).await
     };
-    // free the slot before the verdict goes out: whoever reads the
-    // verdict finds it free
+    // free a tap's slot before the verdict goes out: whoever reads the
+    // verdict finds it free. `rs` (requests_open) falls once the
+    // verdict is queued
     drop(tap);
     send_verdict(&wtx, sid, v);
 }
@@ -720,7 +946,7 @@ impl Drop for UnwindSlot<'_> {
 /// Body-carrying stream: the task owns the Request; the body arrives
 /// through the oneshot at LAST. `early_verdict` may answer first.
 ///
-/// A tap (`sem` None) holds its tap slot through `early_verdict`: the
+/// A tap (`rs` None) holds its tap slot through `early_verdict`: the
 /// task takes it out of the stream's Slot for the call, so an ABORT
 /// during the call cannot free it, and puts it back after. A tap that
 /// ended before the call gets none. The read loop takes a Slot out of
@@ -730,7 +956,7 @@ async fn stream_task<H>(
     handler: Arc<H>,
     streams: Streams,
     wtx: mpsc::UnboundedSender<Vec<u8>>,
-    sem: Option<Arc<Semaphore>>,
+    rs: Option<ReqStream>,
     mut req: Request,
     mut rx: oneshot::Receiver<Body>,
     sid: u64,
@@ -740,7 +966,7 @@ async fn stream_task<H>(
     let mut tap = None;
     // the body, when LAST came before the task took it from `rx`
     let mut last = None;
-    if sem.is_none() {
+    if rs.is_none() {
         let mut map = streams.lock().unwrap();
         match rx.try_recv() {
             Err(TryRecvError::Empty) => tap = map.get_mut(&sid).and_then(|s| s.tap.take()),
@@ -751,7 +977,7 @@ async fn stream_task<H>(
         }
     }
     let early = {
-        let _slot = request_slot(sem.as_deref()).await;
+        let _slot = request_slot(rs.as_ref()).await;
         // dropped before `tap`: on a panic the body buffer goes first
         let _unwind = UnwindSlot {
             streams: &streams,
@@ -763,7 +989,8 @@ async fn stream_task<H>(
     if let Some(v) = early {
         // end this stream, then free a tap's slot, before the verdict
         // goes out: the Slot and any body that came during the call go
-        // first, so the read loop never buffers past a freed slot
+        // first, so the read loop never buffers past a freed slot. `rs`
+        // falls once the verdict is queued
         remove_own_slot(&streams, sid, &mut rx);
         drop(rx);
         drop((tap, last));
@@ -799,26 +1026,46 @@ async fn stream_task<H>(
     req.body = b.data;
     req.body_truncated |= b.truncated;
     let v = {
-        let _slot = request_slot(sem.as_deref()).await;
+        let _slot = request_slot(rs.as_ref()).await;
         handler.handle(&req).await
     };
+    // as in decide_task: the tap's slot first, `rs` after the queueing
     drop(b.tap);
     send_verdict(&wtx, sid, v);
 }
 
 /// What kind of stream a sink serves; it decides what the stream's end
 /// sends (see [`sink_answer`]).
+///
+/// A tap counts in [`ServerStats::taps_open`] through its slot; the
+/// other kinds are request streams and hold their count in
+/// [`ServerStats::requests_open`] (see [`SinkKind::release`]).
 enum SinkKind {
     /// A response tap, holding its tap slot until the sink ends: no
     /// verdict is due; one before `LAST` only stops the engine's copy.
-    Tap { _slot: OwnedSemaphorePermit },
+    Tap { _slot: TapSlot },
     /// A blocking request or held response: the engine waits for the
     /// verdict; a sink that fails ends it with ABORT.
-    Blocking,
+    Blocking(Held),
     /// An async request step: a verdict releases the stream early and is
     /// logged; a sink that fails sends an allow with reason
     /// [`SINK_FAILED`], so the log tells it from a clean scan.
-    AsyncStep,
+    AsyncStep(Held),
+}
+
+impl SinkKind {
+    /// After the stream's end queued its frame in the read pass's
+    /// output: a tap's slot is freed now (whoever reads the frame finds
+    /// it free), a request stream's `requests_open` hold goes to
+    /// `answered`, which the read loop drops once it handed the output
+    /// to the writer, as a buffered stream's task drops its hold after
+    /// queueing its verdict.
+    fn release(self, answered: &mut Vec<Held>) {
+        match self {
+            SinkKind::Tap { .. } => {}
+            SinkKind::Blocking(open) | SinkKind::AsyncStep(open) => answered.push(open),
+        }
+    }
 }
 
 /// The `reason` of the allow that ends an async step whose sink failed:
@@ -859,8 +1106,9 @@ fn guarded<T>(f: impl FnOnce() -> T) -> Option<T> {
     std::panic::catch_unwind(AssertUnwindSafe(f)).ok()
 }
 
-/// Drop an ended sink that sends nothing, freeing its tap slot; a
-/// panicking `Drop` is caught too.
+/// Drop an ended sink that sends nothing, freeing its tap slot or its
+/// count in [`ServerStats::requests_open`]; a panicking `Drop` is
+/// caught too.
 fn end_sink(sink: OpenSink) {
     let _ = guarded(move || drop(sink));
 }
@@ -894,15 +1142,15 @@ fn sink_answer(out: &mut Vec<u8>, sid: u64, kind: &SinkKind, o: Outcome) {
     match (kind, o) {
         // its fields ignored: the allow only stops the copy
         (SinkKind::Tap { .. }, _) | (_, Outcome::Allow) => push_allow_verdict(out, sid),
-        (SinkKind::Blocking, Outcome::Verdict(v)) if !v.body_stream => {
+        (SinkKind::Blocking(_), Outcome::Verdict(v)) if !v.body_stream => {
             push_verdict(out, sid, &v)
         }
-        (SinkKind::Blocking, _) => push_abort(out, sid),
-        (SinkKind::AsyncStep, Outcome::Verdict(mut v)) => {
+        (SinkKind::Blocking(_), _) => push_abort(out, sid),
+        (SinkKind::AsyncStep(_), Outcome::Verdict(mut v)) => {
             v.body_stream = false;
             push_verdict(out, sid, &v)
         }
-        (SinkKind::AsyncStep, Outcome::Failed) => {
+        (SinkKind::AsyncStep(_), Outcome::Failed) => {
             let v = Verdict {
                 reason: Some(SINK_FAILED.into()),
                 ..Verdict::allow()
@@ -918,8 +1166,16 @@ fn sink_answer(out: &mut Vec<u8>, sid: u64, kind: &SinkKind, o: Outcome) {
 ///
 /// A tap gets [`sink_answer`]'s frame only before LAST (none after:
 /// the engine freed the tap once it queued LAST); a blocking or
-/// async-step stream gets it on the LAST frame too.
-fn feed_sink(sinks: &mut Sinks, out: &mut Vec<u8>, sid: u64, flags: u32, payload: &[u8]) -> bool {
+/// async-step stream gets it on the LAST frame too. The ended stream's
+/// count is released as [`SinkKind::release`] says.
+fn feed_sink(
+    sinks: &mut Sinks,
+    out: &mut Vec<u8>,
+    answered: &mut Vec<Held>,
+    sid: u64,
+    flags: u32,
+    payload: &[u8],
+) -> bool {
     let Entry::Occupied(mut e) = sinks.0.entry(sid) else {
         return false;
     };
@@ -959,6 +1215,7 @@ fn feed_sink(sinks: &mut Sinks, out: &mut Vec<u8>, sid: u64, flags: u32, payload
     if !(last && matches!(kind, SinkKind::Tap { .. })) {
         sink_answer(out, sid, &kind, outcome);
     }
+    kind.release(answered);
     true
 }
 
@@ -972,8 +1229,21 @@ const READ_LOW_WATER: usize = 16 * 1024;
 enum Admit {
     /// Nothing: a skipped tap, a sink, or a `body_sink` panic.
     Done,
-    /// The buffered path; a tap brings its slot.
-    Buffered(Option<OwnedSemaphorePermit>),
+    /// The buffered path, with what [`admit`] took for the stream.
+    Buffered(Pending),
+}
+
+/// A stream [`admit`] leaves to the buffered path.
+enum Pending {
+    /// Not counted yet: a NOTIFY without a body, or one the view could
+    /// not read; the buffered path counts it once its NOTIFY parses. A
+    /// tap brings its slot.
+    Uncounted(Option<TapSlot>),
+    /// Counted here, as its NOTIFY parsed before `body_sink` declined
+    /// it: in [`ServerStats::taps`] with its slot, or in
+    /// [`ServerStats::requests`] with its `requests_open` hold (the
+    /// [`SinkKind`] a sink would have got).
+    Counted(SinkKind),
 }
 
 /// The NOTIFY's `body-truncated`, read as [`build_request`] does: the
@@ -992,46 +1262,60 @@ fn notify_says_truncated(view: &NotifyView) -> bool {
 /// a tap's holds a slot, as sink code runs on the read loop and never
 /// waits for one. A `body_sink` panic ends the stream as a failed sink
 /// does ([`sink_answer`]).
+///
+/// A stream with a body whose NOTIFY the view reads is counted at once,
+/// before `body_sink` runs: in [`ServerStats::taps`] (a tap) or in
+/// [`ServerStats::requests`] and `requests_open` (any other stream), so
+/// a `body_sink` panic still counts. Any other stream is counted (or
+/// dropped) by the buffered path.
 fn admit<H: AgentHandler>(
     handler: &H,
-    tap_sem: &Arc<Semaphore>,
-    stats: &ServerStats,
+    taps: &TapBudget,
     sinks: &mut Sinks,
     out: &mut Vec<u8>,
+    answered: &mut Vec<Held>,
     h: &FrameHdr,
     notify: Bytes,
 ) -> Admit {
+    let stats = &taps.stats;
     let tap = if is_tap(h.flags, &notify) {
-        let Ok(permit) = tap_sem.clone().try_acquire_owned() else {
+        let Some(slot) = taps.take() else {
             stats.count_skipped_tap();
             push_allow_verdict(out, h.sid);
             return Admit::Done;
         };
-        Some(permit)
+        Some(slot)
     } else {
         None
     };
     if h.flags & FL_NOTIFY_HAS_BODY == 0 {
-        return Admit::Buffered(tap);
+        return Admit::Buffered(Pending::Uncounted(tap));
     }
     // a malformed NOTIFY goes on to the buffered path, which drops it
     let Ok(view) = NotifyView::shared(notify, h.flags) else {
-        return Admit::Buffered(tap);
+        return Admit::Buffered(Pending::Uncounted(tap));
     };
-    let sink = match guarded(|| handler.body_sink(&view)) {
-        Some(Some(sink)) => Some(sink),
-        // declined: the buffered path
-        Some(None) => return Admit::Buffered(tap),
-        // panicked: the stream ends
-        None => None,
-    };
+    // counted before the call: the stream holds its slot or count and
+    // has a parsed NOTIFY while body_sink runs. The buffered path's
+    // parse takes what the view took (NotifyView::layout), so it cannot
+    // then fail
     let kind = match tap {
-        Some(_slot) => SinkKind::Tap { _slot },
-        None if view.is_async() => SinkKind::AsyncStep,
-        None => SinkKind::Blocking,
+        Some(_slot) => {
+            stats.count_tap();
+            SinkKind::Tap { _slot }
+        }
+        None => {
+            stats.count_request();
+            let open = Held::new(stats, |s| &s.requests_open);
+            if view.is_async() {
+                SinkKind::AsyncStep(open)
+            } else {
+                SinkKind::Blocking(open)
+            }
+        }
     };
-    match sink {
-        Some(sink) => {
+    match guarded(|| handler.body_sink(&view)) {
+        Some(Some(sink)) => {
             let open = OpenSink {
                 sink,
                 kind,
@@ -1039,8 +1323,13 @@ fn admit<H: AgentHandler>(
             };
             sinks.0.insert(h.sid, open);
         }
-        // a tap's slot is freed with `kind`
-        None => sink_answer(out, h.sid, &kind, Outcome::Failed),
+        // declined: the buffered path
+        Some(None) => return Admit::Buffered(Pending::Counted(kind)),
+        // panicked: the stream ends
+        None => {
+            sink_answer(out, h.sid, &kind, Outcome::Failed);
+            kind.release(answered);
+        }
     }
     Admit::Done
 }
@@ -1067,11 +1356,16 @@ pub(crate) async fn conn_with_streams<H>(
     // declared first, so it drops last, after `sinks`: every return
     // path ends the buffered streams too
     let _end_streams = EndStreams(streams.clone());
+    let _open = Held::new(&cfg.stats, |s| &s.conns_open);
     let sock: Box<dyn Io> = match cfg.tls.clone() {
         Some(tls) => {
             match TlsAcceptor::from(tls).accept(sock).await {
                 Ok(s) => Box::new(s),
-                Err(_) => return,    // TLS handshake failed: drop conn
+                Err(_) => {
+                    // TLS handshake failed: drop conn
+                    cfg.stats.count_tls_error();
+                    return;
+                }
             }
         }
         None => sock,
@@ -1085,9 +1379,13 @@ pub(crate) async fn conn_with_streams<H>(
     // request streams and response taps have separate slots, so taps
     // never hold the slots request inspection waits for
     let sem = Arc::new(Semaphore::new(cfg.max_streams.max(1) as usize));
+    let taps = TapBudget::new(tap_sem, cfg.stats.clone());
     let mut sinks = Sinks::default();
     // frames produced by one read pass, handed to the writer at once
     let mut out: Vec<u8> = Vec::new();
+    // `requests_open` holds of the sink streams `out` answers, dropped
+    // once `out` went to the writer
+    let mut answered: Vec<Held> = Vec::new();
     let mut buf = BytesMut::with_capacity(READ_CHUNK);
 
     loop {
@@ -1120,7 +1418,10 @@ pub(crate) async fn conn_with_streams<H>(
                     spans.push((base, h));
                 }
                 Ok(None) => break,
-                Err(_) => return,
+                Err(_) => {
+                    cfg.stats.count_protocol_error();
+                    return;
+                }
             }
         }
         if off == 0 {
@@ -1154,7 +1455,7 @@ pub(crate) async fn conn_with_streams<H>(
                 }
                 FT_ABORT => end_stream(&mut sinks, &streams, h.sid),
                 FT_BODY => {
-                    if feed_sink(&mut sinks, &mut out, h.sid, h.flags, payload) {
+                    if feed_sink(&mut sinks, &mut out, &mut answered, h.sid, h.flags, payload) {
                         continue;
                     }
                     let mut map = streams.lock().unwrap();
@@ -1177,25 +1478,46 @@ pub(crate) async fn conn_with_streams<H>(
                     // a repeated NOTIFY replaces what the sid had, and
                     // its tap slot is free before this one takes one
                     end_stream(&mut sinks, &streams, h.sid);
-                    let tap = match admit(
+                    let pending = match admit(
                         &*handler,
-                        &tap_sem,
-                        &cfg.stats,
+                        &taps,
                         &mut sinks,
                         &mut out,
+                        &mut answered,
                         &h,
                         chunk.slice(range),
                     ) {
                         Admit::Done => continue,
-                        Admit::Buffered(tap) => tap,
+                        Admit::Buffered(pending) => pending,
                     };
                     let req = match parse_notify(payload) {
                         Ok((msg, kvs)) => build_request(msg, kvs, h.flags),
-                        Err(_) => continue,
+                        Err(_) => {
+                            // a tap's slot is freed here
+                            cfg.stats.count_notify_error();
+                            continue;
+                        }
                     };
                     // a request stream waits for a request slot per
                     // handler call; a tap holds its tap slot instead
-                    let req_sem = tap.is_none().then(|| sem.clone());
+                    let (tap, open) = match pending {
+                        Pending::Uncounted(Some(slot)) => {
+                            cfg.stats.count_tap();
+                            (Some(slot), None)
+                        }
+                        Pending::Uncounted(None) => {
+                            cfg.stats.count_request();
+                            (None, Some(Held::new(&cfg.stats, |s| &s.requests_open)))
+                        }
+                        Pending::Counted(SinkKind::Tap { _slot }) => (Some(_slot), None),
+                        Pending::Counted(SinkKind::Blocking(open) | SinkKind::AsyncStep(open)) => {
+                            (None, Some(open))
+                        }
+                    };
+                    let rs = open.map(|_open| ReqStream {
+                        sem: sem.clone(),
+                        _open,
+                    });
                     if h.flags & FL_NOTIFY_HAS_BODY != 0 {
                         let (tx, rx) = oneshot::channel();
                         streams.lock().unwrap().insert(
@@ -1210,7 +1532,7 @@ pub(crate) async fn conn_with_streams<H>(
                             handler.clone(),
                             streams.clone(),
                             wtx.clone(),
-                            req_sem,
+                            rs,
                             req,
                             rx,
                             h.sid,
@@ -1219,7 +1541,7 @@ pub(crate) async fn conn_with_streams<H>(
                         tokio::spawn(decide_task(
                             handler.clone(),
                             wtx.clone(),
-                            req_sem,
+                            rs,
                             tap,
                             req,
                             h.sid,
@@ -1236,6 +1558,7 @@ pub(crate) async fn conn_with_streams<H>(
         if !out.is_empty() {
             let _ = wtx.send(std::mem::take(&mut out));
         }
+        answered.clear();
         if discon {
             return;
         }

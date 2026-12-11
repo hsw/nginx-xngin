@@ -574,14 +574,22 @@ The response VERDICT uses the same fields as §4.3 with these differences:
   stream a replacement body back via BODY frames (§4.2).
 - `action deny`: the held response is discarded; the engine emits
   `status` (default 403) + `body`/`content-type` exactly like a request
-  deny. `redirect` behaves likewise.
+  deny. `redirect` behaves likewise. Without a `body`, nginx's error
+  page for `status` (or the location's `error_page` for it) answers.
+  Either answer carries none of the upstream's headers, as with
+  `proxy_intercept_errors`: only the verdict's own `res-hdr-set` and
+  that of the request verdict apply (the latter does not follow an
+  `error_page` hop).
 - `hdr-set`/`hdr-unset`/`req-body`/`cache-ttl` are meaningless here —
   the upstream exchange is over — and are ignored.
 - `reason`/`score` update `$xngin_reason`/`$xngin_score` for the log.
 
 Timeout/error policy follows `xngin_fail`: `open` releases the buffered
 response unmodified, `closed` emits 503 (headers haven't been sent yet,
-so this is still possible — unlike mid-stream failures).
+so this is still possible — unlike mid-stream failures). The 503 carries
+none of the upstream's headers, nor those of a response verdict whose
+answer failed; the request verdict's `res-hdr-set` still applies, except
+for the representation headers the 503 does not have.
 
 #### 4.5.1 Async response tap (`xngin_response async`)
 
@@ -722,6 +730,14 @@ engine connect → ENGINE_HELLO → AGENT_HELLO → READY
   do not fit a single frame.
 - `res-hdr-set` / `res-hdr-unset`: applied to the downstream response headers
   before they reach the client (works in both blocking and ASYNC modes).
+  A `res-hdr-set` of `content-length` or `transfer-encoding` is ignored
+  and logged at `warn`, from any verdict and on a cached replay: nginx
+  frames the body it sends, and an agent value would desync the
+  client's connection. `hdr-set` refuses the same names on the request
+  side. A `res-hdr-set` name that is not an RFC 9110 field-name token
+  (whitespace, a control, a separator, a non-ASCII byte) is ignored and
+  logged at `warn` too: it would be malformed on the wire, and a
+  lenient client may read `Content-Length ` as `Content-Length`.
 - `res-body`: the upstream request still runs; the response body is replaced
   with this value as it streams to the client (Content-Length/ETag cleared).
   For agent-driven *inspection* of the real response body, see `http-response`

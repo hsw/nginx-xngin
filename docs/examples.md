@@ -393,10 +393,12 @@ Notes:
 
 ## 11. Data-leak monitoring (leak_watch example)
 
-`agents/rust/examples/leak_watch` searches tapped response bodies (§10)
-for phrases or regexes from a list (SQL errors, stack traces, keys) and
-writes one JSON line per hit. It never blocks, and no client byte waits
-for it. Flags, list syntax, event fields and counters:
+`agents/rust/examples/leak_watch` searches response bodies for phrases
+or regexes from a list (SQL errors, stack traces, keys) and writes one
+JSON line per hit. On tapped responses (§10) it only logs, and no
+client byte waits for it. On held responses (`xngin_response on`) it
+logs too by default, and with `--action deny` denies a response that
+hits. Flags, list syntax, event fields and metrics:
 [its README](../agents/rust/examples/leak_watch/README.md).
 
 ```sh
@@ -412,7 +414,7 @@ EOT
 ```
 
 `--max-decoded` bounds the decoded bytes scanned per response (default
-64 KiB). A compressed copy of `xngin_res_body_max` bytes decodes to
+256 KiB). A compressed copy of `xngin_res_body_max` bytes decodes to
 several times that, so set it to at least `xngin_res_body_max`, higher
 to scan all of a compressed copy.
 
@@ -449,6 +451,78 @@ unlisted or missing types, and an empty media type such as `;x=y`, pass
 untapped, so a leak in a skipped type (`application/problem+json`, a
 backend that echoes a client-chosen type) goes unseen. Use `*` to tap
 every type.
+
+To block leaks, hold the response and start the agent with
+`--action deny` (`--deny-status`, default 403). Run it with
+`--action log` (the default) first to see what it would deny: the
+events say `"action":"log"`, `"mode":"hold"`. The two differ on one
+kind of body: `log` decodes a body without `Content-Encoding` that
+starts with the gzip or zstd magic, `deny` scans it as it is. Such a
+body can log a hit that `deny` would let through, or fail to decode
+(`decode_error`) where `deny` would scan it; `sniffed` counts these
+bodies, taps included.
+
+```nginx
+http {
+    xngin_agent_group waf       { server unix:/run/xngin/waf.sock; }
+    xngin_agent_group leaks_on  { server unix:/run/xngin/leak.sock; keepalive 4; }
+
+    server {
+        location /api/ {
+            xngin_enable on; xngin_group waf;   # hold needs a request step
+            xngin_response on;                  # hold: the client waits for the verdict
+            xngin_response_group leaks_on;      # held responses on conns of their own
+            xngin_response_types text/html text/plain application/json;
+            xngin_res_body_max 256k;            # larger bodies pass (see below)
+            xngin_timeout 200ms;                # verdict wait; the waf step's too
+            xngin_fail open;                    # default close: agent outage = 503
+            proxy_pass http://backend;
+        }
+    }
+}
+```
+
+The request step may use leak_watch's group too: it allows every
+request at its NOTIFY, unscanned, and takes no request body.
+
+Result: under `--action deny` a response whose decoded body contains a
+list entry within the first `--max-decoded` bytes gets the deny status
+instead of its body, with `$xngin_reason` `leak`; the event says
+`"action":"deny"`. Other responses go out unchanged once scanned.
+
+- `xngin_fail` defaults to `close`: an agent that is down or does not
+  answer in time gives the client a 503, under `--action log` too.
+- `xngin_timeout` bounds the wait for the verdict from the body's last
+  frame. It must cover the scan, and a verdict also waits behind the
+  scans of the other responses on the same agent conn: give held
+  responses a group of their own. Set in the location, it is the
+  request step's timeout there too.
+- The agent's `--max-streams` bounds the streams open per conn: a
+  response that finds every conn of `leaks_on` full is not held but
+  gets `xngin_fail` (a 503 under `close`, unscanned under `open`), so
+  size `keepalive` and `--max-streams` for the held responses open at
+  peak.
+- List text types in `xngin_response_types`: a held body of another
+  type costs the client the hold and the agent a decode for nothing.
+- A body declared over `xngin_res_body_max` is not scanned. One of
+  unknown length is scanned until it grows past the cap; if the scan
+  is still running then, the rest passes unscanned, or the response
+  fails under `xngin_res_oversize fail`. An `allow` that comes back
+  before the cap (a hit under `--action log`, the `--max-decoded`
+  cut, an unsupported or corrupt coding) ends the hold, and the rest
+  passes unscanned even under `xngin_res_oversize fail`.
+- Under `proxy_cache` hold inspects every cached serve again, so
+  `--action log` writes an event per cache hit of a leaking response.
+  A deny that comes while the body is still downloading keeps it out
+  of the cache; one that comes after nginx read the whole upstream
+  body does not, and each hit is denied again.
+- `--action deny` does not block taps: an `xngin_response async`
+  location only logs.
+
+Hold has side effects of its own (`Range`, 103 Early Hints) and
+response shapes it cannot hold: see *Hold side effects*,
+*Uninspectable response shapes* and *Responses and `proxy_cache`* in
+the [config reference](config-reference.md#location--server-context).
 
 ## 12. Monitoring (xngin_status, Prometheus)
 

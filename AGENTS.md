@@ -11,11 +11,18 @@
 - `agents/rust/` — xngin-rs SDK + `examples/mini_waf.rs` (regex WAF
   agent) + `examples/crs_waf/` (OWASP CRS agent via zentinel-modsec;
   per-vhost rulesets selected by `xngin_var waf_profile`) +
-  `examples/leak_watch/` (response-tap agent: phrase/regex list hits
-  in decoded bodies logged as JSON lines; SIGHUP reloads the list,
-  `--check-config` checks a start's flags; see its README) +
+  `examples/leak_watch/` (response-body agent for taps and held
+  responses: phrase/regex list hits in decoded bodies logged as JSON
+  lines, `--action deny` denies held hits; SIGHUP reloads the list,
+  `--check-config` checks a start's flags; `metrics.rs` = Prometheus
+  collector + blocking `/metrics` server; see its README) +
   `examples/sink_gate.rs` (body-sink deny/panic example; fixture for
-  `test/cases/test_sdk_sink.py`)
+  `test/cases/test_sdk_sink.py`). Tests:
+  `tests/leak_watch_*.rs` (include the example's modules by
+  `#[path]`), `tests/server_stats.rs` (`ServerStats` through a real
+  `Server::listen`), shared fixtures in `tests/common/` (`tls.rs`:
+  throwaway CA + client config; `listen.rs`: `Server::listen` on a
+  temp socket, XNAP handshake)
 - `test/harness/` — Python ref codec (`xnap.py`), scriptable `stub_agent.py`,
   `stacklib.py` test stack, codec unit tests, upstream responders
   `fcgi_backend.py` (FastCGI) and `scgi_backend.py` (SCGI/uwsgi, over
@@ -37,7 +44,9 @@
   category breaking|added|changed|fixed); `CHANGELOG.md` is assembled
   at release via `changelog.d/assemble.py` and must NOT be edited in
   a PR (CI enforces; fragment edits can never conflict). Revising an
-  existing entry: full new bullet text + `<!-- revises -->` note
+  existing entry: full new bullet text + `<!-- revises -->` note.
+  A name must miss `.gitignore`'s fuzzing globs (`crash-*`, `leak-*`,
+  `timeout-*`, `oom-*`): `leak-watch-x.added.md` is silently ignored
 - `packaging/` — `dist` workflow driver: `build.sh` (in-distro-container
   orchestrator), `smoke.sh` (load + live TLS + negative control),
   `resolve-version.sh` (deb/rpm/apk repo version queries),
@@ -73,6 +82,15 @@ export XNGIN_NGINX_BIN=/path/to/nginx
 export XNGIN_MODULE_SO=/path/to/objs/ngx_http_xngin_module.so
 python3 -m pytest test/cases -q
 ```
+- Rust formatting: CI runs no `cargo fmt --check`, and much of
+  `agents/rust` is not rustfmt-clean (most of `src/`, mini_waf,
+  crs_waf; list them with `cargo fmt --check | grep '^Diff in'`). Run
+  `rustfmt` only on the files you touch that are clean (it follows
+  `mod`/`#[path]` into other files: check `git status` after), and
+  keep edits to unclean files hand-formatted.
+- `test_leak_watch.py::test_metrics_conns_match_engine` needs a module
+  built from a tree with `xngin_status prometheus`; an older .so fails
+  the config with "invalid number of arguments".
 
 ## Agents
 ```sh
@@ -214,6 +232,12 @@ python3 -m pytest test/cases -q
   leaves its slot live when advance() moves on; the next dispatch MUST
   del the tracked slot before overwriting (orphaned slots point at the
   freed ctx — conn_free_worker/fail_streams UAF at request teardown).
+  conn_fail_streams takes each stream out through stream_del BEFORE
+  its callback: a fail can end the whole main request inline (a
+  client-gone 499 terminates it), whose sweep runs every sibling
+  subrequest ctx's ctx_abort -> stream_del on the same conn. Clearing
+  slots in place broke the probe chains, so such a del stopped at the
+  cleared slot and left a slot pointing at the freed ctx.
   Local ASan lane: configure a second tree with
   `--with-cc-opt='-fsanitize=address,undefined -fno-sanitize=alignment -fno-sanitize=nonnull-attribute -DNGX_DEBUG_PALLOC=1 -g'`
   + `--with-ld-opt='-fsanitize=address,undefined'`, then
@@ -230,7 +254,34 @@ python3 -m pytest test/cases -q
   The spare `count++` self-balances (terminate_handler force-resets).
   Same trap after terminal(): ngx_http_xngin_terminal's finalize frees
   `r` — hoist `r != r->main` and `r->connection` into locals BEFORE
-  calling it (resume's post-finalize `r->main` read UAF'd).
+  calling it (resume's post-finalize `r->main` read UAF'd). It can
+  close `c` too: a background subrequest (mirror) finalizes through
+  ngx_http_finalize_connection, and holding the last ref of a finished
+  main request it closes the conn (h2: the stream's fake conn) — never
+  post `c->write` after it: what is freed is the request pool and
+  `c->pool` (the `c->log->data` ctx with it), and `c->data` is
+  recycled (free-list link). The `ngx_connection_t` itself is not
+  freed at once — a `cycle->connections` slot, or an h2 fake conn on
+  the h2c free list — so reading `c->destroyed` stays valid for the
+  rest of the current handler only: the h2 fake conn lives in
+  `h2c->pool`, which the posted idle handler
+  (ngx_http_v2_handle_connection) destroys once no stream is left.
+  Hoist `r->background` and use ngx_http_run_posted_requests(c),
+  which stops on `c->destroyed` (ngx_http_free_request sets it, h2
+  too) — as stock ngx_http_request_handler does after
+  terminate_request.
+  A post made BEFORE any finalize (post_phases on allow/fail-open) is
+  safe: the mirror's own count ref keeps the conn alive at the post,
+  a later close unposts it (ngx_close_connection,
+  ngx_http_v2_close_stream), and set_keepalive (pipelined next
+  request too) / set_lingering_close switch `c->write->handler` to
+  ngx_http_empty_handler (TLS lingering defers the switch but keeps
+  the request alive). The post can outlive the request: a mirror that
+  finishes inline from another mirror's resume moves the conn to
+  keep-alive with it still queued. It then runs the empty handler —
+  or, under `accept_mutex on` (epoll events posted before timers
+  expire), lands as one spurious write event on the next request,
+  which phase handlers already take from any writable edge.
 - Upstream often sends `last_buf` as a standalone EMPTY buf. Dropping
   zero-size bufs loses the terminal flag → write filter postpones the
   chain (< postpone_output) → nothing ever reaches the client. Append a
