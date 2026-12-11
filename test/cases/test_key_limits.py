@@ -1,7 +1,8 @@
 """The 256-byte limits on names the shared stores keep: an
-xngin_agent_group name over 256 bytes fails `nginx -t`; a ban-ip or
-ban-ja4 CONTROL whose key is over 256 bytes is dropped, counted in
-control_dropped and logged at info."""
+xngin_agent_group name over 256 bytes fails `nginx -t`; a ban-ja4
+CONTROL whose key is over 256 bytes is dropped, counted in
+control_dropped and logged at info, and so is a ban-ip whose ip (over
+256 bytes or not) is not an address."""
 
 import pytest
 
@@ -63,14 +64,25 @@ def _control_dropped(s):
                for g in s.status().get("groups", []))
 
 
-@pytest.mark.parametrize("op,field", [("ban-ip", "ip"), ("ban-ja4", "ja4")])
-def test_ban_key_over_limit_dropped_and_logged(stack, op, field):
+# (op, key field, a key that is stored, how its "ban added" line shows
+# it, why the 257-byte key is dropped)
+KEY_CASES = [
+    ("ban-ip", "ip", "0:0:0:0:0:0:0:1", "::1", "ip is not an address"),
+    ("ban-ja4", "ja4", "1" * 256, "1" * 256, "ja4 over 256 bytes"),
+]
+
+
+@pytest.mark.parametrize("op,field,ok,shown,why", KEY_CASES,
+                         ids=["ip", "ja4"])
+def test_ban_key_over_limit_dropped_and_logged(stack, op, field, ok, shown,
+                                               why):
     """a 257-byte key is dropped: control_dropped goes up by one and
-    error.log has an info line naming why; a 256-byte key is not"""
+    error.log has an info line naming why; a 256-byte ja4 is stored,
+    and an ip is logged in its canonical form"""
     r = {"default": {"action": "allow"}, "rules": [
         {"match": {"uri_contains": "/ctl"}, "verdict": {"action": "allow"},
          "behavior": {"control": [
-             {"op": op, field: "1" * 256, "ttl": 60},
+             {"op": op, field: ok, "ttl": 60},
              {"op": op, field: "2" * 257, "ttl": 60},
              # an unknown op is logged: once its line is there, the
              # bans before it on the same conn have been handled
@@ -85,8 +97,8 @@ def test_ban_key_over_limit_dropped_and_logged(stack, op, field):
     lines = [ln for ln in err.splitlines() if "not stored" in ln]
     assert len(lines) == 1, lines
     assert "[info]" in lines[0], lines[0]
-    assert f"not stored: {field} over 256 bytes" in lines[0], lines[0]
-    assert f'{field} ban added for "{"1" * 256}"' in err
+    assert f"not stored: {why}" in lines[0], lines[0]
+    assert f'{field} ban added for "{shown}"' in err
     assert "2" * 257 not in err.replace(lines[0], "")
 
 

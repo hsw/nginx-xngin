@@ -1153,6 +1153,8 @@ ngx_int_t   ngx_http_xngin_ban_add(ngx_http_xngin_main_conf_t *mmcf,
                 ngx_http_xngin_group_t *group);
 ngx_int_t   ngx_http_xngin_ban_check(ngx_http_xngin_main_conf_t *mmcf,
                 ngx_uint_t kind, ngx_str_t *key, ngx_array_t *groups);
+ngx_int_t   ngx_http_xngin_ban_check_ip(ngx_http_xngin_main_conf_t *mmcf,
+                struct sockaddr *sa, ngx_array_t *groups);
 ngx_int_t   ngx_http_xngin_control(ngx_http_xngin_conn_t *c,
                 u_char *payload, size_t len, ngx_uint_t malformed);
 

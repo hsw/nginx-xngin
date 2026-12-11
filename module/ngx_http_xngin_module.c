@@ -2909,9 +2909,8 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
        403 through the checker, where `satisfy any` can soften it */
     mmcf = ngx_http_get_module_main_conf(r, ngx_http_xngin_module);
     if (mmcf && lcf->groups
-        && ngx_http_xngin_ban_check(mmcf, XNAP_BAN_IP,
-                                    &r->connection->addr_text,
-                                    lcf->groups))
+        && ngx_http_xngin_ban_check_ip(mmcf, r->connection->sockaddr,
+                                       lcf->groups))
     {
         /* the 403 page is the module's own answer: never held or
            tapped, here or after an error_page hop (which finds own_resp

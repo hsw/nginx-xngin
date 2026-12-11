@@ -1,10 +1,15 @@
 """Ban stores per kind: xngin_ip_bans / xngin_ja4_bans take off,
 local[:N] (per worker, a count) or shared:name:size (a shm zone);
-xngin_ban_zone name:size is shared:name:size on both kinds. Config
-errors are in test_config_errors.py."""
+xngin_ban_zone name:size is shared:name:size on both kinds. An ip ban
+keys on the binary address: any spelling of one address, IPv4-mapped
+IPv6 included, matches the client. Config errors are in
+test_config_errors.py."""
 
+import errno
+import hashlib
 import os
 import signal
+import socket
 import time
 
 import pytest
@@ -221,3 +226,196 @@ def test_reload_reclaims_moved_kind(stack, ja4):
     assert s.request("/banme")[0] == 200
     _applied(s)
     assert s.request("/")[0] == 403
+
+
+# ---- ip keys: the binary address ----
+
+def _have_ipv6_loopback():
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as t:
+            t.bind(("::1", 0))
+        return True
+    except OSError:
+        return False
+
+
+def _free_port_dual(tries=20):
+    """a port from the run's pool that a dual-stack [::] socket can
+    bind too: the pool probes IPv4 only (and holds its port, so the
+    probe needs SO_REUSEADDR, as nginx sets it)"""
+    for _ in range(tries):
+        p = stacklib.free_port()
+        try:
+            with socket.socket(socket.AF_INET6) as t:
+                t.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                t.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+                t.bind(("::", p))
+            return p
+        except OSError as e:
+            if e.errno != errno.EADDRINUSE:
+                raise
+    pytest.skip(f"no dual-stack port free in {tries} tries")
+
+
+def _free_port_v6(tries=20):
+    """a port from the run's pool that is also free on ::1"""
+    for _ in range(tries):
+        p = stacklib.free_port()
+        try:
+            with socket.socket(socket.AF_INET6) as t:
+                t.bind(("::1", p))
+            return p
+        except OSError as e:
+            if e.errno != errno.EADDRINUSE:
+                raise
+    pytest.skip(f"no port free on ::1 in {tries} tries")
+
+
+def _status(data):
+    return int(data.split(None, 2)[1]) if data else None
+
+
+def _get(family, addr, path):
+    """HTTP/1.1 GET over a socket of `family` to `addr`: the status"""
+    with socket.socket(family, socket.SOCK_STREAM) as c:
+        c.settimeout(5)
+        c.connect(addr)
+        c.sendall(f"GET {path} HTTP/1.1\r\nHost: b.test\r\n"
+                  "Connection: close\r\n\r\n".encode())
+        data = b""
+        while b"\r\n" not in data:
+            d = c.recv(65536)
+            if not d:
+                break
+            data += d
+    return _status(data)
+
+
+def _unix_listen_path(tmp_path):
+    """a `listen unix:` path under tmp_path while it fits sun_path,
+    else in /tmp like the harness's own sockets"""
+    p = os.path.join(str(tmp_path), "u.sock")
+    if len(p) >= 100:
+        tag = hashlib.sha1(str(tmp_path).encode()).hexdigest()[:12]
+        p = f"/tmp/xngin-{os.getpid()}-{tag}-u.sock"
+    try:
+        os.unlink(p)
+    except OSError:
+        pass
+    return p
+
+
+def test_ip_ban_v4_mapped_spelling(stack):
+    """a ban for ::ffff:127.0.0.1 is the ban of 127.0.0.1"""
+    s = stack(agents_rules=[_rules(("/ban", _ban("::ffff:127.0.0.1")))]
+              ).start()
+    assert s.request("/ban")[0] == 200
+    _applied(s)
+    assert s.request("/")[0] == 403
+    assert _dropped(s) == 0
+
+
+RA_LOG_FORMAT = "log_format ra '$uri $remote_addr';"
+RA_LOG = "access_log logs/ra.log ra;"
+
+
+def test_ip_ban_dual_stack_listener(stack):
+    """a client at 127.0.0.1 on a dual-stack listener has the address
+    ::ffff:127.0.0.1; a ban for 127.0.0.1 denies it there too"""
+    if not socket.has_ipv6:
+        pytest.skip("no IPv6 sockets on this host")
+    p = _free_port_dual()
+    s = stack(agents_rules=[_rules(("/ban", _ban("127.0.0.1")))],
+              srv_extra=f"listen [::]:{p} ipv6only=off;",
+              main_extra=RA_LOG_FORMAT, loc_extra=RA_LOG).start()
+    assert _get(socket.AF_INET, ("127.0.0.1", p), "/before") == 200
+    log = s.wait_log("/before ", name="ra.log")
+    assert "/before ::ffff:127.0.0.1" in log, \
+        "setup: the listener does not see a v4-mapped address: " + log
+
+    assert s.request("/ban")[0] == 200
+    _applied(s)
+    assert _get(socket.AF_INET, ("127.0.0.1", p), "/after") == 403
+    assert s.request("/")[0] == 403
+
+
+@pytest.mark.skipif(not _have_ipv6_loopback(), reason="no ::1 on this host")
+def test_ip_ban_ipv6_long_spelling(stack):
+    """a ban for 0:0:0:0:0:0:0:1 denies a client at ::1; a client at
+    127.0.0.1 is not banned by it"""
+    p6 = _free_port_v6()
+    s = stack(agents_rules=[_rules(("/ban", _ban("0:0:0:0:0:0:0:1")))],
+              srv_extra=f"listen [::1]:{p6};").start()
+    assert _get(socket.AF_INET6, ("::1", p6), "/before") == 200
+    assert s.request("/ban")[0] == 200
+    _applied(s)
+    assert _get(socket.AF_INET6, ("::1", p6), "/after") == 403
+    assert s.request("/")[0] == 200
+    assert _dropped(s) == 0
+
+
+# each a spelling an agent might mean as 127.0.0.1 (or near it): none is
+# an address, and storing any of them must not ban the test client
+BAD_IPS = [
+    ("127.0.0.1:80", "ip is not an address"),
+    ("[::1]", "ip is not an address"),
+    ("[::ffff:127.0.0.1]", "ip is not an address"),
+    ("10.0.0.0/8", "ip is not an address"),
+    ("127.0.0.1/32", "ip is not an address"),
+    ("::1%lo", "ip is not an address"),
+    ("localhost", "ip is not an address"),
+    ("1.2.3", "ip is not an address"),
+    ("127.1", "ip is not an address"),
+    ("0127.0.0.1", "ip is not an address"),
+    ("127.0.0.1 ", "ip is not an address"),
+    # inet_pton reads a C string: the NUL must not end the text early
+    ("127.0.0.1\x00x", "ip is not an address"),
+    ("1" * 300, "ip is not an address"),
+    ("", "no ip"),
+]
+
+
+@pytest.mark.parametrize("ip,why", BAD_IPS,
+                         ids=[f"bad{i}" for i in range(len(BAD_IPS))])
+def test_ip_not_an_address_dropped(stack, ip, why):
+    """an ip that is not a bare IPv4 or IPv6 address is not stored: it
+    is counted in control_dropped and logged at info"""
+    s = stack(agents_rules=[_rules(("/ban", _ban(ip)))],
+              loglevel="info").start()
+    assert s.request("/ban")[0] == 200
+    _applied(s)
+    assert s.request("/")[0] == 200
+    _wait_dropped(s, 1)
+    err = s.wait_log(f"not stored: {why}", name="error.log")
+    lines = [ln for ln in err.splitlines() if "not stored" in ln]
+    assert len(lines) == 1 and "[info]" in lines[0], lines
+    assert f"not stored: {why}" in lines[0], lines[0]
+    assert "ban added" not in err
+
+
+@pytest.mark.parametrize("op,why", [
+    ({"op": "ban-ip", "ttl": 60}, "no ip"),
+    ({"op": "ban-ja4", "ttl": 60}, "no ja4"),
+    ({"op": "ban-ja4", "ja4": "", "ttl": 60}, "no ja4"),
+], ids=["ip-absent", "ja4-absent", "ja4-empty"])
+def test_ban_without_key_dropped(stack, op, why):
+    """a ban with no key is counted and logged at info"""
+    s = stack(agents_rules=[_rules(("/ban", op))], loglevel="info").start()
+    assert s.request("/ban")[0] == 200
+    _applied(s)
+    _wait_dropped(s, 1)
+    err = s.wait_log(f"not stored: {why}", name="error.log")
+    assert any("[info]" in ln and f"not stored: {why}" in ln
+               for ln in err.splitlines()), err
+
+
+def test_unix_listener_never_ip_banned(stack, tmp_path):
+    """a client on a `listen unix:` server has no IP address: an ip
+    ban never applies to it"""
+    usock = _unix_listen_path(tmp_path)
+    s = stack(agents_rules=[_rules(("/ban", _ban("127.0.0.1")))],
+              srv_extra=f"listen unix:{usock};").start()
+    assert s.request("/ban")[0] == 200
+    _applied(s)
+    assert s.request("/")[0] == 403
+    assert _get(socket.AF_UNIX, usock, "/u") == 200

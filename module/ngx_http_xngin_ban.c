@@ -6,7 +6,8 @@
  * has its own store (xngin_ip_bans / xngin_ja4_bans): off, a per-worker
  * rbtree capped at a count (local, the default), or a shm zone shared
  * by all workers (shared, or the xngin_ban_zone alias for both kinds).
- * Two kinds naming one zone share its slab pool.
+ * Two kinds naming one zone share its slab pool.  An ip ban keys on
+ * the binary address (ngx_xngin_ban_ip_key), a ja4 ban on its text.
  *
  * Every ban records the group that pushed it; a lookup only matches
  * entries owned by one of the supplied groups, so an agent can only
@@ -37,6 +38,7 @@ typedef struct {
 } ngx_xngin_ban_shctx_t;
 
 #define XNAP_BAN_MAX_KEY     256
+#define XNAP_BAN_IP_KEY      16         /* longest ip key: IPv6 */
 #define XNAP_BAN_TTL_MAX     86400      /* one day; bounds zone pinning */
 #define XNAP_BAN_TAG         0x786e626e /* "xnbn" */
 
@@ -59,7 +61,7 @@ ngx_xngin_ban_rbtree_insert(ngx_rbtree_node_t *root,
         if (node->key != root->key) {
             p = (node->key < root->key) ? &root->left : &root->right;
         } else {
-            /* equal crc: byte compare key then group */
+            /* equal tree key: byte compare key then group */
             ngx_int_t rc = ngx_memn2cmp(n->data, t->data,
                                       n->key_len, t->key_len);
             if (rc == 0) {
@@ -91,6 +93,104 @@ ngx_xngin_ban_store_init(ngx_xngin_ban_store_t *st)
                     ngx_xngin_ban_rbtree_insert);
     ngx_queue_init(&st->queue);
     st->nentries = 0;
+}
+
+
+/* the rbtree key: an IPv4 ban's address itself (no hash, so no two
+   addresses share one), else the crc32 of the key bytes.  An IPv6 crc
+   may equal an IPv4 address: the (bytes, group) tiebreak still orders
+   them, the lengths differ */
+static uint32_t
+ngx_xngin_ban_hash(ngx_uint_t kind, u_char *key, size_t len)
+{
+    if (kind == XNAP_BAN_IP && len == 4) {
+        return ((uint32_t) key[0] << 24) | ((uint32_t) key[1] << 16)
+               | ((uint32_t) key[2] << 8) | key[3];
+    }
+
+    return ngx_crc32_long(key, len);
+}
+
+
+/* ip keys are the binary address: 4 bytes for IPv4, 16 for IPv6, and
+   an IPv4-mapped IPv6 address folds to its 4 IPv4 bytes, so a ban on
+   ::ffff:1.2.3.4 and a client at 1.2.3.4 (or one on a dual-stack
+   listener, seen as ::ffff:1.2.3.4) meet on one key.  0: the client
+   has no IP address (a unix socket) */
+static size_t
+ngx_xngin_ban_ip_key(struct sockaddr *sa, u_char *key)
+{
+#if (NGX_HAVE_INET6)
+    struct in6_addr  *a6;
+#endif
+
+    switch (sa->sa_family) {
+
+    case AF_INET:
+        ngx_memcpy(key, &((struct sockaddr_in *) sa)->sin_addr, 4);
+        return 4;
+
+#if (NGX_HAVE_INET6)
+    case AF_INET6:
+        a6 = &((struct sockaddr_in6 *) sa)->sin6_addr;
+
+        if (IN6_IS_ADDR_V4MAPPED(a6)) {
+            ngx_memcpy(key, &a6->s6_addr[12], 4);
+            return 4;
+        }
+
+        ngx_memcpy(key, a6->s6_addr, 16);
+        return 16;
+#endif
+
+    default:
+        return 0;
+    }
+}
+
+
+/* a CONTROL op's ip text to its key; 0 when it is not a bare IPv4 or
+   IPv6 address (no brackets, port, zone id, prefix or name).  libc
+   inet_pton, not ngx_inet_addr (takes "1..2.3", and returns
+   255.255.255.255 as its error value) or ngx_inet6_addr (no
+   ::ffff:a.b.c.d form): it is strict and takes both forms.  It reads a
+   C string, so a NUL inside the value must fail here rather than end
+   the text early */
+static size_t
+ngx_xngin_ban_ip_parse(ngx_str_t *ip, u_char *key)
+{
+    u_char            text[NGX_INET6_ADDRSTRLEN + 1];
+#if (NGX_HAVE_INET6)
+    struct in6_addr   a6;
+#endif
+
+    if (ip->len == 0 || ip->len > NGX_INET6_ADDRSTRLEN
+        || ngx_strlchr(ip->data, ip->data + ip->len, '\0') != NULL)
+    {
+        return 0;
+    }
+
+    ngx_memcpy(text, ip->data, ip->len);
+    text[ip->len] = '\0';
+
+    if (inet_pton(AF_INET, (char *) text, key) == 1) {
+        return 4;
+    }
+
+#if (NGX_HAVE_INET6)
+    if (inet_pton(AF_INET6, (char *) text, &a6) == 1) {
+
+        if (IN6_IS_ADDR_V4MAPPED(&a6)) {
+            ngx_memcpy(key, &a6.s6_addr[12], 4);
+            return 4;
+        }
+
+        ngx_memcpy(key, a6.s6_addr, 16);
+        return 16;
+    }
+#endif
+
+    return 0;
 }
 
 
@@ -367,9 +467,12 @@ ngx_http_xngin_ban_add(ngx_http_xngin_main_conf_t *mmcf, ngx_uint_t kind,
     size_t                 size;
     ngx_uint_t             added = 0;
     ngx_int_t              rc = NGX_OK;
+    u_char                 text[NGX_INET6_ADDRSTRLEN];
+    ngx_str_t              shown;
 
     if (key == NULL || key->len == 0 || key->len > XNAP_BAN_MAX_KEY
-        || group == NULL)
+        || group == NULL
+        || (kind == XNAP_BAN_IP && key->len != 4 && key->len != 16))
     {
         return NGX_ERROR;
     }
@@ -384,7 +487,7 @@ ngx_http_xngin_ban_add(ngx_http_xngin_main_conf_t *mmcf, ngx_uint_t kind,
         return NGX_ERROR;
     }
 
-    hash = ngx_crc32_long(key->data, key->len);
+    hash = ngx_xngin_ban_hash(kind, key->data, key->len);
 
     if (shpool) {
         ngx_shmtx_lock(&shpool->mutex);
@@ -448,10 +551,18 @@ done:
     }
 
     if (added) {
+        /* an ip shows in its canonical form, not as the agent spelt it */
+        shown = *key;
+        if (kind == XNAP_BAN_IP) {
+            shown.data = text;
+            shown.len = ngx_inet_ntop(key->len == 4 ? AF_INET : AF_INET6,
+                                      key->data, text, sizeof(text));
+        }
+
         ngx_log_error(NGX_LOG_NOTICE, ngx_cycle->log, 0,
                       "xngin: %s ban added for \"%V\" by group \"%V\" "
                       "(ttl %uL)",
-                      kind == XNAP_BAN_IP ? "ip" : "ja4", key,
+                      kind == XNAP_BAN_IP ? "ip" : "ja4", &shown,
                       &group->name, ttl);
     }
 
@@ -459,7 +570,8 @@ done:
 }
 
 
-/* banned iff any group in `groups` pushed a live ban for `key` */
+/* banned iff any group in `groups` pushed a live ban for `key` (for
+   XNAP_BAN_IP the binary key ngx_xngin_ban_ip_key builds) */
 ngx_int_t
 ngx_http_xngin_ban_check(ngx_http_xngin_main_conf_t *mmcf, ngx_uint_t kind,
     ngx_str_t *key, ngx_array_t *groups)
@@ -494,7 +606,7 @@ ngx_http_xngin_ban_check(ngx_http_xngin_main_conf_t *mmcf, ngx_uint_t kind,
         return 0;
     }
 
-    hash = ngx_crc32_long(key->data, key->len);
+    hash = ngx_xngin_ban_hash(kind, key->data, key->len);
     now = ngx_time();
     gp = groups->elts;
 
@@ -531,6 +643,30 @@ ngx_http_xngin_ban_check(ngx_http_xngin_main_conf_t *mmcf, ngx_uint_t kind,
     }
 
     return banned;
+}
+
+
+/* banned iff any group in `groups` pushed a live ban for the client
+   address `sa`; never for a client with no IP address */
+ngx_int_t
+ngx_http_xngin_ban_check_ip(ngx_http_xngin_main_conf_t *mmcf,
+    struct sockaddr *sa, ngx_array_t *groups)
+{
+    u_char     buf[XNAP_BAN_IP_KEY];
+    ngx_str_t  key;
+
+    if (mmcf->bans[XNAP_BAN_IP].mode == XNGIN_BANS_OFF) {
+        return 0;
+    }
+
+    key.len = ngx_xngin_ban_ip_key(sa, buf);
+    if (key.len == 0) {
+        return 0;
+    }
+
+    key.data = buf;
+
+    return ngx_http_xngin_ban_check(mmcf, XNAP_BAN_IP, &key, groups);
 }
 
 
@@ -585,6 +721,8 @@ ngx_http_xngin_control(ngx_http_xngin_conn_t *c, u_char *payload,
     ngx_str_t                   ip = ngx_null_string;
     ngx_str_t                   ja4 = ngx_null_string;
     ngx_str_t                   key = ngx_null_string;
+    ngx_str_t                   ipkey;
+    u_char                      ipbuf[XNAP_BAN_IP_KEY];
     uint64_t                    ttl = 300;
     ngx_int_t                   rc;
 
@@ -646,18 +784,26 @@ ngx_http_xngin_control(ngx_http_xngin_conn_t *c, u_char *payload,
             return NGX_OK;
         }
 
-        if (ip.len > XNAP_BAN_MAX_KEY) {
-            ngx_http_xngin_control_drop(c, NGX_LOG_INFO,
-                                        "not stored: ip over 256 bytes");
+        if (ip.len == 0) {
+            ngx_http_xngin_control_drop(c, NGX_LOG_INFO, "not stored: no ip");
             return NGX_OK;
         }
 
-        if (ip.len
-            && ngx_http_xngin_ban_add(mmcf, XNAP_BAN_IP, &ip, ttl,
-                                      c->agent->group)
-               == NGX_DECLINED)
+        ipkey.len = ngx_xngin_ban_ip_parse(&ip, ipbuf);
+        if (ipkey.len == 0) {
+            ngx_http_xngin_control_drop(c, NGX_LOG_INFO,
+                                        "not stored: ip is not an address");
+            return NGX_OK;
+        }
+
+        ipkey.data = ipbuf;
+
+        if (ngx_http_xngin_ban_add(mmcf, XNAP_BAN_IP, &ipkey, ttl,
+                                   c->agent->group)
+            == NGX_DECLINED)
         {
-            ngx_http_xngin_control_drop(c, NGX_LOG_WARN, "not stored: ban store full");
+            ngx_http_xngin_control_drop(c, NGX_LOG_WARN,
+                                        "not stored: ban store full");
         }
         return NGX_OK;
     }
@@ -669,18 +815,23 @@ ngx_http_xngin_control(ngx_http_xngin_conn_t *c, u_char *payload,
             return NGX_OK;
         }
 
+        if (ja4.len == 0) {
+            ngx_http_xngin_control_drop(c, NGX_LOG_INFO, "not stored: no ja4");
+            return NGX_OK;
+        }
+
         if (ja4.len > XNAP_BAN_MAX_KEY) {
             ngx_http_xngin_control_drop(c, NGX_LOG_INFO,
                                         "not stored: ja4 over 256 bytes");
             return NGX_OK;
         }
 
-        if (ja4.len
-            && ngx_http_xngin_ban_add(mmcf, XNAP_BAN_JA4, &ja4,
-                                      ttl, c->agent->group)
-               == NGX_DECLINED)
+        if (ngx_http_xngin_ban_add(mmcf, XNAP_BAN_JA4, &ja4, ttl,
+                                   c->agent->group)
+            == NGX_DECLINED)
         {
-            ngx_http_xngin_control_drop(c, NGX_LOG_WARN, "not stored: ban store full");
+            ngx_http_xngin_control_drop(c, NGX_LOG_WARN,
+                                        "not stored: ban store full");
         }
         return NGX_OK;
     }
