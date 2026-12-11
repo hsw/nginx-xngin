@@ -198,6 +198,12 @@ python3 -m pytest test/cases -q
   leaves its slot live when advance() moves on; the next dispatch MUST
   del the tracked slot before overwriting (orphaned slots point at the
   freed ctx — conn_free_worker/fail_streams UAF at request teardown).
+  conn_fail_streams takes each stream out through stream_del BEFORE
+  its callback: a fail can end the whole main request inline (a
+  client-gone 499 terminates it), whose sweep runs every sibling
+  subrequest ctx's ctx_abort -> stream_del on the same conn. Clearing
+  slots in place broke the probe chains, so such a del stopped at the
+  cleared slot and left a slot pointing at the freed ctx.
   Local ASan lane: configure a second tree with
   `--with-cc-opt='-fsanitize=address,undefined -fno-sanitize=alignment -fno-sanitize=nonnull-attribute -DNGX_DEBUG_PALLOC=1 -g'`
   + `--with-ld-opt='-fsanitize=address,undefined'`, then
