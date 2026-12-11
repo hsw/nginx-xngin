@@ -843,8 +843,12 @@ def test_early_terminal_verdict_while_upstream_sends_drains(
                          f"proxy_pass http://{be.addr};",
                   extra="xngin_fail close;") + NEXT
     blocks += extra_loc.replace("{be}", be.addr)
+    # the fail-close 503 drops the failed verdict's res-hdr-set: the
+    # request verdict pads it instead
+    dflt = {"action": "allow", "res_hdr_set": EARLY_PAD} \
+        if verdict == "malformed" else None
     r = rules(res_rules=[{"match": {}, "behavior": {"early": True},
-                          "verdict": v}])
+                          "verdict": v}], default=dflt)
     s = stack(agents_rules=[r], loc_blocks=blocks,
               main_extra=main).start()
     buf, eof, t = raw_exchange(s.listen_port,
