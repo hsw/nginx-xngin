@@ -730,8 +730,10 @@ class Agent:
             return seq >= seq0 + 2
 
         st = poll(self.stats, fresh, timeout)
-        assert fresh(st), \
-            f"agent{self.idx}: no fresh stats within {timeout} s"
+        assert fresh(st), (
+            f"agent{self.idx}: no fresh stats within {timeout} s "
+            f"(seq {seq0} -> {st.get('seq', 0)}, "
+            f"stub exit {self.proc.poll() if self.proc else None})")
         return st
 
     def kill(self):
