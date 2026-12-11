@@ -101,6 +101,13 @@ typedef ngx_http_core_loc_conf_t  ngx_http_xngin_loc_t;
    as STR/BIN (SPEC §2.2): a decoder steps over the value */
 #define XNAP_VT_RESERVED(t)  ((t) > XNAP_VT_STRLIST)
 
+/* a string field (STR or BIN; v.s also carries IPV4/IPV6/KVL bytes),
+   an unsigned one (v.u also carries a STRLIST's item count) and a
+   signed one (v.i: 0 for every other type) */
+#define XNAP_VT_STRING(t)    ((t) == XNAP_VT_STR || (t) == XNAP_VT_BIN)
+#define XNAP_VT_UINT(t)      ((t) == XNAP_VT_UINT32 || (t) == XNAP_VT_UINT64)
+#define XNAP_VT_INT(t)       ((t) == XNAP_VT_INT32 || (t) == XNAP_VT_INT64)
+
 /* generic stream flags */
 #define XNAP_FL_FIN    0x01
 #define XNAP_FL_ABORT  0x02
@@ -272,6 +279,37 @@ ngx_int_t  ngx_xnap_rbuf_strlist_next(ngx_xnap_rbuf_t *rb, ngx_str_t *s);
 ngx_int_t  ngx_xnap_kv_check(u_char *payload, size_t len);
 ngx_uint_t ngx_xnap_kv_reserved(ngx_log_t *log, ngx_str_t *name,
             ngx_xnap_val_t *v);
+
+/* VERDICT field ids (SPEC §4.3), from ngx_xnap_verdict_field() */
+#define XNAP_VF_NONE            0   /* skip: unknown name or wrong type */
+#define XNAP_VF_ACTION          1
+#define XNAP_VF_STATUS          2
+#define XNAP_VF_BODY            3
+#define XNAP_VF_CONTENT_TYPE    4
+#define XNAP_VF_LOCATION        5
+#define XNAP_VF_HDR_SET         6
+#define XNAP_VF_HDR_UNSET       7
+#define XNAP_VF_REQ_BODY        8
+#define XNAP_VF_RES_HDR_SET     9
+#define XNAP_VF_RES_HDR_UNSET   10
+#define XNAP_VF_RES_BODY        11
+#define XNAP_VF_VARS            12
+#define XNAP_VF_CACHE_KEY       13
+#define XNAP_VF_CACHE_TTL       14
+#define XNAP_VF_REASON          15
+#define XNAP_VF_SCORE           16
+#define XNAP_VF_BODY_STREAM     17
+
+/* a verdict's action, from ngx_xnap_action() */
+#define XNAP_ACT_NONE           0   /* missing or unknown */
+#define XNAP_ACT_ALLOW          1
+#define XNAP_ACT_DENY           2
+#define XNAP_ACT_REDIRECT       3
+
+ngx_uint_t ngx_xnap_verdict_field(ngx_log_t *log, ngx_str_t *name,
+            ngx_xnap_val_t *v);
+ngx_uint_t ngx_xnap_action(ngx_str_t *a);
+ngx_str_t *ngx_xnap_action_name(ngx_uint_t act);
 
 size_t     ngx_xnap_varint_len(uint64_t v);
 
@@ -703,6 +741,14 @@ struct ngx_http_xngin_ctx_s {
        same stream; the agent streams the new body and terminates with
        FL_BODY_LAST.  Applies to both req_body and res_body. */
     unsigned                  repl_wait:1;   /* awaiting agent BODY frames */
+    unsigned                  committed:1;   /* request stream: a body-stream
+                                            verdict voided the original
+                                            body and its replacement is
+                                            not in place yet (see
+                                            ngx_http_xngin_committed) */
+    unsigned                  sealed:1;      /* req_seal: no error_page
+                                            hop while committed */
+    unsigned                  seal_error_page:1;  /* r->error_page before */
     ngx_chain_t              *repl;
     ngx_chain_t             **repl_tail;
     size_t                    repl_len;
@@ -1047,7 +1093,13 @@ ngx_int_t   ngx_http_xngin_send_body(ngx_http_request_t *r,
                 ngx_http_xngin_ctx_t *ctx);
 void        ngx_http_xngin_req_ja4h(ngx_http_request_t *r,
                 ngx_http_xngin_ctx_t *ctx);
-void        ngx_http_xngin_apply_req_body(ngx_http_request_t *r,
+ngx_int_t   ngx_http_xngin_apply_req_body(ngx_http_request_t *r,
+                ngx_http_xngin_ctx_t *ctx);
+ngx_int_t   ngx_http_xngin_req_body_put(ngx_http_request_t *r,
+                ngx_http_xngin_ctx_t *ctx);
+void        ngx_http_xngin_req_seal(ngx_http_request_t *r,
+                ngx_http_xngin_ctx_t *ctx);
+void        ngx_http_xngin_req_unseal(ngx_http_request_t *r,
                 ngx_http_xngin_ctx_t *ctx);
 ngx_int_t   ngx_http_xngin_deny_content(ngx_http_request_t *r);
 void        ngx_http_xngin_parse_vars(ngx_http_request_t *r,
@@ -1140,7 +1192,14 @@ ngx_int_t   ngx_http_xngin_control(ngx_http_xngin_conn_t *c,
 ngx_int_t   ngx_http_xngin_repl_body(ngx_http_xngin_conn_t *c,
                 ngx_http_xngin_ctx_t *ctx, uint32_t flags,
                 u_char *payload, size_t len);
+void        ngx_http_xngin_repl_drop(ngx_http_xngin_conn_t *c,
+                ngx_http_xngin_ctx_t *ctx, const char *err);
 void        ngx_http_xngin_req_repl_done(ngx_http_xngin_ctx_t *ctx);
+ngx_uint_t  ngx_http_xngin_committed(ngx_http_xngin_ctx_t *ctx);
+ngx_uint_t  ngx_http_xngin_fail_policy(ngx_http_xngin_loc_conf_t *lcf,
+                ngx_http_xngin_ctx_t *ctx, const char *err);
+ngx_uint_t  ngx_http_xngin_repl_verdict(ngx_http_xngin_conn_t *c,
+                ngx_http_xngin_ctx_t *ctx, uint64_t sid);
 void        ngx_http_xngin_resp_repl_done(ngx_http_xngin_ctx_t *ctx);
 void        ngx_http_xngin_fail(ngx_http_xngin_ctx_t *ctx,
                 const char *err);

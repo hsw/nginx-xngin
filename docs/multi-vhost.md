@@ -170,9 +170,12 @@ the same key.
 
 ### JA4 bans and `xngin_tls_deny` across vhosts
 
-`xngin_tls_inspect on` still belongs on the **default server** of each
-`listen` — the ClientHello callback runs on the default server's
-SSL_CTX before SNI switching. But the ban check itself is now
+The ClientHello callback runs on the SSL_CTX of each `listen` address's
+**default server**, before SNI switching, and the module installs it
+only when that default server sets an xngin TLS directive
+(`xngin_tls_inspect`, `xngin_h2_inspect` or `xngin_tls_deny`). Capture
+(`xngin_tls_inspect`, and `xngin_h2_inspect` over TLS) follows the
+default server's own setting. But the ban check itself is
 per-server:
 
 - at hello time the engine decodes the SNI and resolves it to a server
@@ -190,7 +193,11 @@ Consequences for multi-vhost TLS:
 
 - every vhost keeps its own static `xngin_tls_deny` list — a
   non-default vhost can list JA4s without enabling `xngin_tls_inspect`
-  itself, as long as the default server captures hellos;
+  itself, as long as the default server of each of its TLS `listen`
+  addresses sets an xngin TLS directive. Where it sets none, the
+  vhost's list is not enforced on that address and nginx logs a
+  warning at config load (see
+  [config-reference](config-reference.md#tls-directives-on-vhosts));
 - per-tenant JA4 bans require per-tenant groups (the ban binds to
   "servers that can reach the pushing group"), or the shared group plus
   an agent that only pushes bans meant for all tenants.

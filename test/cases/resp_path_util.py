@@ -16,6 +16,7 @@ import socket
 import threading
 import time
 
+import stacklib
 from resp_tap_util import wait_stat  # noqa: F401 (the tests' import)
 
 
@@ -312,12 +313,77 @@ def chunk(b):
     return b"%x\r\n%s\r\n" % (len(b), b)
 
 
+def wait_until(pred, timeout=5):
+    """until pred() is true, at most *timeout* s; whether it is"""
+    return bool(stacklib.poll(pred, bool, timeout, interval=0.01))
+
+
+def wait_path(path, timeout=5):
+    """until *path* exists, at most *timeout* s; whether it does"""
+    return wait_until(lambda: os.path.exists(path), timeout)
+
+
+# ---- the fail-close 503 ----
+
+FC_503_END = b"503 Service Unavailable\n"
+
+
+def assert_503_framed(resp):
+    """the 503 is delimited by its own Content-Length, never by a
+    chunked encoding or the connection's close"""
+    _, hdrs, body = resp
+    assert hdrs.get("content-length") == [str(len(FC_503_END))], hdrs
+    assert "transfer-encoding" not in hdrs, hdrs
+    assert body == FC_503_END, body
+
+
+def logged_503(s, cause, next_served=False):
+    """the access log's fail-close 503 lines for `cause`, once the
+    connection's last request is logged (fails after 5 s without it):
+    the pipelined /next's own line in next.log when it was served, else
+    the 503 itself. The client can see the end of the connection before
+    the log phase, e.g. in a lingering close after a pipelined request.
+    nginx logs a request before it starts the next one on the
+    connection, so by then every 503 of it is in"""
+    err = cause.split("-")[0]
+
+    def is_503(ln):
+        return ln.startswith("503 ") and f"err={err}" in ln
+    if next_served:
+        nxt = s.wait_log(lambda log: '"GET /next ' in log, name="next.log")
+        assert '"GET /next ' in nxt, f"/next not logged within 5 s: {nxt}"
+        log = s.access_log()
+    else:
+        log = s.wait_log(lambda log: any(
+            is_503(ln) for ln in log.splitlines()))
+    lines = [ln for ln in log.splitlines() if is_503(ln)]
+    assert lines, f"no 503 err={err} line within 5 s: {log}"
+    return lines
+
+
+def assert_fail_close_503(s, buf, err):
+    """the whole exchange is the fail-close 503, framed by its own
+    Content-Length: neither original nor partial replacement bytes, and
+    the access log carries err=<err>"""
+    assert b"ORIGINAL-UPSTREAM-BODY" not in buf, buf[:300]
+    assert b"REDACTED-PART-" not in buf, buf[:300]
+    resps, tail = split_responses(buf)
+    assert [r[0] for r in resps] == [503], buf[:300]
+    assert_503_framed(resps[0])
+    assert tail == b"", buf[-300:]
+    assert len(logged_503(s, err)) == 1, s.access_log()
+
+
 # Agent for streamed replacements: answers every http-response stream
 # with allow + body-stream, then sends the replacement in N BODY frames
 # GAP ms apart. MODE=last decides at BODY LAST, MODE=early at NOTIFY.
 # DIE: the process exits where the LAST frame was due.
+# VERDICT2: a second VERDICT sent right after the first.
 # SYNC: a PING follows the verdict, and the PONG (nginx answers frames
 # of one conn in order) creates this file: nginx has taken the verdict.
+# GATE: until this file exists (at most 10 s) a BODY frame goes out
+# every 100 ms, which keeps re-arming xngin_timeout; the N frames
+# follow, so a stall (GAP over xngin_timeout) starts only then.
 # Request streams go to the stock stub logic (rules file).
 REPL_AGENT = r'''
 import asyncio, os, sys
@@ -336,15 +402,29 @@ async def run(self, reader, writer):
 async def repl(self, sid):
     self.w.write(xnap.enc_frame(xnap.FT_VERDICT, xnap.FL_FIN, sid, 0,
                  sa.build_verdict(VERDICT)))
+    if VERDICT2:
+        self.w.write(xnap.enc_frame(xnap.FT_VERDICT, xnap.FL_FIN, sid, 0,
+                     sa.build_verdict(VERDICT2)))
     if SYNC:
         self.w.write(xnap.enc_frame(xnap.FT_PING, 0, 0, 0, b"sync"))
     await self.w.drain()
+    fid = 0
+    if GATE:
+        for _ in range(100):
+            if os.path.exists(GATE):
+                break
+            await asyncio.sleep(0.1)
+            fid += 1
+            self.w.write(xnap.enc_frame(xnap.FT_BODY, 0, sid, fid,
+                                        b"REDACTED-PART-k\n"))
+            await self.w.drain()
     for i in range(N):
         await asyncio.sleep(GAP)
         if DIE and i == N - 1:
             os._exit(0)
         fl = xnap.FL_BODY_LAST if i == N - 1 else 0
-        self.w.write(xnap.enc_frame(xnap.FT_BODY, fl, sid, i + 1,
+        fid += 1
+        self.w.write(xnap.enc_frame(xnap.FT_BODY, fl, sid, fid,
                                     f"REDACTED-PART-{i}\n".encode()))
         await self.w.drain()
 
@@ -381,12 +461,17 @@ asyncio.run(sa.main())
 
 
 def repl_agent_cmd(tmp_path, mode, n, gap_ms, res_hdr_set=None, die=False,
-                   sync=None, verdict=None):
+                   sync=None, verdict=None, verdict2=None, stats=None,
+                   gate=None):
     """go_agent= argv for Stack: the streamed-replacement agent.
     res_hdr_set: response headers its verdict sets for the replacement;
     die: the agent exits instead of sending the replacement's last frame;
     sync: a path the agent creates once nginx has taken its verdict;
-    verdict: sent instead of allow + body-stream (n 0: no BODY frames)"""
+    verdict: sent instead of allow + body-stream (n 0: no BODY frames);
+    verdict2: a second VERDICT on the same stream right after it;
+    stats: a path for the stub's stats file (repl_agent_aborts);
+    gate: a path whose creation ends the frames that keep the
+    replacement alive before the n frames"""
     import os
     import sys
     harness = os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -398,6 +483,21 @@ def repl_agent_cmd(tmp_path, mode, n, gap_ms, res_hdr_set=None, die=False,
             verdict["res_hdr_set"] = res_hdr_set
         f.write(f"HARNESS = {harness!r}\nVERDICT = {verdict!r}\n"
                 f"DIE = {bool(die)!r}\nSYNC = {sync and str(sync)!r}\n"
+                f"VERDICT2 = {verdict2!r}\n"
+                f"GATE = {gate and str(gate)!r}\n"
                 + REPL_AGENT)
     return [sys.executable, script, mode, str(n), str(gap_ms),
-            "--listen", "{listen}"]
+            "--listen", "{listen}"] + (["--stats", str(stats)]
+                                       if stats else [])
+
+
+def repl_agent_aborts(stats, timeout=3):
+    """the ABORT frames the replacement agent got, once there is one
+    (its stats flush every 0.5 s), else after *timeout* s"""
+    def aborts():
+        try:
+            with open(stats) as f:
+                return json.load(f).get("aborts", 0)
+        except (OSError, ValueError):
+            return 0
+    return stacklib.poll(aborts, bool, timeout)
