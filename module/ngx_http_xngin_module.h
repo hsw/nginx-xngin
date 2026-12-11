@@ -82,6 +82,19 @@ typedef ngx_http_core_loc_conf_t  ngx_http_xngin_loc_t;
 #define XNAP_BAN_IP             0
 #define XNAP_BAN_JA4            1
 
+/* xngin_ip_bans / xngin_ja4_bans: where a kind's bans live */
+#define XNGIN_BANS_UNSET        0
+#define XNGIN_BANS_OFF          1
+#define XNGIN_BANS_LOCAL        2       /* per worker, capped count */
+#define XNGIN_BANS_SHARED       3       /* shm zone */
+
+/* which directive set a kind: the alias excludes the others */
+#define XNGIN_BANS_BY_KIND      1       /* xngin_ip_bans/xngin_ja4_bans */
+#define XNGIN_BANS_BY_ALIAS     2       /* xngin_ban_zone */
+
+#define XNGIN_BANS_LOCAL_CAP    1024    /* local: default count */
+#define XNGIN_BANS_LOCAL_MAX    1048576
+
 /* value types */
 #define XNAP_VT_NULL    0x00
 #define XNAP_VT_TRUE    0x01
@@ -774,10 +787,17 @@ struct ngx_http_xngin_ctx_s {
 };
 
 typedef struct {
+    ngx_uint_t                mode;       /* XNGIN_BANS_* */
+    ngx_uint_t                cap;        /* local: entries per worker */
+    ngx_shm_zone_t           *zone;       /* shared */
+    ngx_uint_t                set_by;     /* XNGIN_BANS_BY_* */
+} ngx_http_xngin_bans_t;
+
+typedef struct {
     ngx_array_t              *groups;     /* ngx_http_xngin_group_t *: a
                                              group never moves once parsed */
     ngx_shm_zone_t           *cache_zone;
-    ngx_shm_zone_t           *ban_zone;
+    ngx_http_xngin_bans_t     bans[2];    /* XNAP_BAN_IP / XNAP_BAN_JA4 */
     /* $request_id: a tap keeps it once generated */
     ngx_int_t                 request_id_index;
     /* ngx_uint_t: indexes of the variables that read request headers,
@@ -1127,6 +1147,7 @@ void        ngx_http_xngin_cache_drop(ngx_http_xngin_main_conf_t *mmcf,
 
 ngx_int_t   ngx_http_xngin_ban_zone_init(ngx_shm_zone_t *shm_zone,
                 void *data);
+void        ngx_http_xngin_ban_reclaim(ngx_http_xngin_main_conf_t *mmcf);
 ngx_int_t   ngx_http_xngin_ban_add(ngx_http_xngin_main_conf_t *mmcf,
                 ngx_uint_t kind, ngx_str_t *key, uint64_t ttl,
                 ngx_http_xngin_group_t *group);

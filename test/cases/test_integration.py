@@ -2811,9 +2811,9 @@ def test_control_ban_ip_ttl_widen(stack):
 
 
 def test_control_ban_local_cap(stack):
-    """the local (no ban_zone) store enforces its cap BEFORE alloc:
-    >XNAP_BAN_LOCAL_CAP pushes evict the soonest-expiring entries and
-    the store stays functional."""
+    """the default local store enforces its cap (1024) BEFORE alloc:
+    more pushes evict the soonest-expiring entries and the store stays
+    functional."""
     flood = [{"op": "ban-ip",
               "ip": "10.%d.%d.%d" % (i >> 16, (i >> 8) & 0xff, i & 0xff),
               "ttl": 60}

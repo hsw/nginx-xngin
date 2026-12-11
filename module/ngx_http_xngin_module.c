@@ -2,6 +2,7 @@
 
 
 static void *ngx_http_xngin_create_main_conf(ngx_conf_t *cf);
+static char *ngx_http_xngin_init_main_conf(ngx_conf_t *cf, void *conf);
 static void *ngx_http_xngin_create_srv_conf(ngx_conf_t *cf);
 static char *ngx_http_xngin_merge_srv_conf(ngx_conf_t *cf, void *parent,
     void *child);
@@ -20,6 +21,8 @@ static char *ngx_http_xngin_agent_conf(ngx_conf_t *cf, ngx_command_t *cmd,
 static char *ngx_http_xngin_cache_zone(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
 static char *ngx_http_xngin_ban_zone_set(ngx_conf_t *cf, ngx_command_t *cmd,
+    void *conf);
+static char *ngx_http_xngin_bans_set(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
 static char *ngx_http_xngin_group_set(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
@@ -139,6 +142,21 @@ static ngx_command_t ngx_http_xngin_commands[] = {
       ngx_http_xngin_ban_zone_set,
       NGX_HTTP_MAIN_CONF_OFFSET,
       0,
+      NULL },
+
+    /* offset: the ban kind the directive configures */
+    { ngx_string("xngin_ip_bans"),
+      NGX_HTTP_MAIN_CONF|NGX_CONF_TAKE1,
+      ngx_http_xngin_bans_set,
+      NGX_HTTP_MAIN_CONF_OFFSET,
+      XNAP_BAN_IP,
+      NULL },
+
+    { ngx_string("xngin_ja4_bans"),
+      NGX_HTTP_MAIN_CONF|NGX_CONF_TAKE1,
+      ngx_http_xngin_bans_set,
+      NGX_HTTP_MAIN_CONF_OFFSET,
+      XNAP_BAN_JA4,
       NULL },
 
     { ngx_string("xngin_enable"),
@@ -347,7 +365,7 @@ static ngx_http_module_t ngx_http_xngin_module_ctx = {
     ngx_http_xngin_init,                   /* postconfiguration */
 
     ngx_http_xngin_create_main_conf,       /* create main configuration */
-    NULL,                                  /* init main configuration */
+    ngx_http_xngin_init_main_conf,         /* init main configuration */
 
     ngx_http_xngin_create_srv_conf,        /* create server configuration */
     ngx_http_xngin_merge_srv_conf,         /* merge server configuration */
@@ -468,7 +486,33 @@ ngx_http_xngin_create_main_conf(ngx_conf_t *cf)
         return NULL;
     }
 
+    /*
+     * set by ngx_pcalloc():
+     *
+     *     mmcf->bans[].mode = XNGIN_BANS_UNSET;
+     *     mmcf->bans[].set_by = 0;
+     */
+
     return mmcf;
+}
+
+
+/* every http-level directive has run: a kind no directive set keeps
+   its bans per worker */
+static char *
+ngx_http_xngin_init_main_conf(ngx_conf_t *cf, void *conf)
+{
+    ngx_http_xngin_main_conf_t *mmcf = conf;
+    ngx_uint_t                  k;
+
+    for (k = 0; k < 2; k++) {
+        if (mmcf->bans[k].mode == XNGIN_BANS_UNSET) {
+            mmcf->bans[k].mode = XNGIN_BANS_LOCAL;
+            mmcf->bans[k].cap = XNGIN_BANS_LOCAL_CAP;
+        }
+    }
+
+    return NGX_CONF_OK;
 }
 
 
@@ -1316,16 +1360,62 @@ ngx_http_xngin_cache_zone(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 }
 
 
+/* declare a ban zone.  All three ban directives share ONE tag, so a
+   name given to both kinds (or to the alias and, across a reload, to
+   the new directives) is one zone with one pool, nginx refuses the
+   name at another size, and xngin_cache_zone / xngin_stats under the
+   same name are "a different use" */
+static ngx_shm_zone_t *
+ngx_http_xngin_ban_shared(ngx_conf_t *cf, ngx_str_t *name, ngx_str_t *s)
+{
+    ssize_t          size;
+    ngx_shm_zone_t  *zone;
+
+    if (name->len == 0) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0, "empty ban zone name");
+        return NULL;
+    }
+
+    size = ngx_parse_size(s);
+    if (size == NGX_ERROR || size < 81920) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "invalid zone size (min 80k)");
+        return NULL;
+    }
+
+    zone = ngx_shared_memory_add(cf, name, size,
+                                 &ngx_http_xngin_ban_zone_set);
+    if (zone == NULL) {
+        return NULL;
+    }
+
+    zone->init = ngx_http_xngin_ban_zone_init;
+    zone->data = NULL;
+
+    return zone;
+}
+
+
+/* xngin_ban_zone name:size — alias of shared:name:size on both kinds */
 static char *
 ngx_http_xngin_ban_zone_set(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 {
     ngx_http_xngin_main_conf_t *mmcf = conf;
     ngx_str_t                  *value, name, s;
-    ssize_t                     size;
+    ngx_shm_zone_t             *zone;
+    ngx_uint_t                  k;
     u_char                     *p;
 
-    if (mmcf->ban_zone) {
+    if (mmcf->bans[XNAP_BAN_IP].set_by == XNGIN_BANS_BY_ALIAS) {
         return "is duplicate";
+    }
+
+    if (mmcf->bans[XNAP_BAN_IP].set_by) {
+        return "is combined with xngin_ip_bans";
+    }
+
+    if (mmcf->bans[XNAP_BAN_JA4].set_by) {
+        return "is combined with xngin_ja4_bans";
     }
 
     value = cf->args->elts;
@@ -1341,19 +1431,99 @@ ngx_http_xngin_ban_zone_set(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     s.data = p + 1;
     s.len = value[1].data + value[1].len - (p + 1);
 
-    size = ngx_parse_size(&s);
-    if (size == NGX_ERROR || size < 81920) {
-        return "invalid zone size (min 80k)";
-    }
-
-    mmcf->ban_zone = ngx_shared_memory_add(cf, &name, size,
-                                           &ngx_http_xngin_ban_zone_set);
-    if (mmcf->ban_zone == NULL) {
+    zone = ngx_http_xngin_ban_shared(cf, &name, &s);
+    if (zone == NULL) {
         return NGX_CONF_ERROR;
     }
 
-    mmcf->ban_zone->init = ngx_http_xngin_ban_zone_init;
-    mmcf->ban_zone->data = NULL;
+    for (k = 0; k < 2; k++) {
+        mmcf->bans[k].mode = XNGIN_BANS_SHARED;
+        mmcf->bans[k].zone = zone;
+        mmcf->bans[k].set_by = XNGIN_BANS_BY_ALIAS;
+    }
+
+    return NGX_CONF_OK;
+}
+
+
+/* xngin_ip_bans / xngin_ja4_bans off | local[:N] | shared:name:size */
+static char *
+ngx_http_xngin_bans_set(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
+{
+    ngx_http_xngin_main_conf_t *mmcf = conf;
+    ngx_http_xngin_bans_t      *b = &mmcf->bans[cmd->offset];
+    ngx_str_t                  *value, v, name, s;
+    ngx_int_t                   n;
+    u_char                     *p;
+
+    if (b->set_by == XNGIN_BANS_BY_ALIAS) {
+        return "is combined with xngin_ban_zone";
+    }
+
+    if (b->set_by) {
+        return "is duplicate";
+    }
+
+    value = cf->args->elts;
+    v = value[1];
+
+    if (v.len == 3 && ngx_strncmp(v.data, "off", 3) == 0) {
+        b->mode = XNGIN_BANS_OFF;
+
+    } else if (v.len == 5 && ngx_strncmp(v.data, "local", 5) == 0) {
+        b->mode = XNGIN_BANS_LOCAL;
+        b->cap = XNGIN_BANS_LOCAL_CAP;
+
+    } else if (v.len > 6 && ngx_strncmp(v.data, "local:", 6) == 0) {
+        /* a count, like ssl_session_cache builtin:N: entries are
+           allocated per ban, nothing up front */
+        n = ngx_atoi(v.data + 6, v.len - 6);
+        if (n == NGX_ERROR || n > XNGIN_BANS_LOCAL_MAX) {
+            ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                               "invalid local ban count \"%V\" "
+                               "(1..%d)", &v, XNGIN_BANS_LOCAL_MAX);
+            return NGX_CONF_ERROR;
+        }
+
+        if (n == 0) {
+            ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                               "invalid local ban count \"%V\", "
+                               "use \"off\" to turn the bans off", &v);
+            return NGX_CONF_ERROR;
+        }
+
+        b->mode = XNGIN_BANS_LOCAL;
+        b->cap = n;
+
+    } else if (v.len >= 7 && ngx_strncmp(v.data, "shared:", 7) == 0) {
+        name.data = v.data + 7;
+        p = ngx_strlchr(name.data, v.data + v.len, ':');
+        if (p == NULL) {
+            ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                               "invalid value \"%V\", expected "
+                               "shared:name:size", &v);
+            return NGX_CONF_ERROR;
+        }
+
+        name.len = p - name.data;
+        s.data = p + 1;
+        s.len = v.data + v.len - s.data;
+
+        b->zone = ngx_http_xngin_ban_shared(cf, &name, &s);
+        if (b->zone == NULL) {
+            return NGX_CONF_ERROR;
+        }
+
+        b->mode = XNGIN_BANS_SHARED;
+
+    } else {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "invalid value \"%V\", expected off, "
+                           "local[:N] or shared:name:size", &v);
+        return NGX_CONF_ERROR;
+    }
+
+    b->set_by = XNGIN_BANS_BY_KIND;
 
     return NGX_CONF_OK;
 }
@@ -2208,8 +2378,17 @@ static ngx_http_xngin_main_conf_t  *ngx_http_xngin_running;
 static ngx_int_t
 ngx_http_xngin_init_module(ngx_cycle_t *cycle)
 {
+    ngx_http_xngin_main_conf_t  *mmcf;
+
     if (ngx_http_xngin_h2fp_init(cycle) != NGX_OK) {
         return NGX_ERROR;
+    }
+
+    /* a ban zone this config inherited may still hold live entries of
+       a kind the config no longer keeps there */
+    mmcf = ngx_http_cycle_get_module_main_conf(cycle, ngx_http_xngin_module);
+    if (mmcf != NULL) {
+        ngx_http_xngin_ban_reclaim(mmcf);
     }
 
     /* a reload with master_process off, past the point where it can
