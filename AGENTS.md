@@ -357,6 +357,13 @@ python3 -m pytest test/cases -q
   ngx_open_listening_sockets. When sweeping `cycle->listening`, filter
   `ls->handler == ngx_http_init_connection` — stream{} listeners share
   the array with a different `ls->servers` port-struct type.
+  Per-address server confs at that point: `addr_conf->default_server`
+  plus `virtual_names` (exact hash, `wc_head`/`wc_tail`, regex). Exact
+  hash values are plain `cscf`s; WILDCARD hash values are tagged in
+  the two low bits (0/1 `cscf`, 2/3 a nested `ngx_hash_wildcard_t`
+  whose own `value` is an untagged `cscf` or NULL — see
+  `ngx_hash_find_wc_head`). Untag and recurse, or the walk SIGSEGVs
+  `nginx -t`, start and the reloading master.
 - TLS recv tee seam: `c->recv = ngx_ssl_recv` is only assigned inside
   ngx_ssl_handshake right before `c->ssl->handler(c)` — wrapping at
   ClientHello time gets overwritten. Swap `c->ssl->handler` at the
