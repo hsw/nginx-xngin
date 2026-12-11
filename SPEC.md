@@ -773,11 +773,13 @@ engine connect → ENGINE_HELLO → AGENT_HELLO → READY
   `xngin_timeout` bounds the replacement from the verdict on, also
   while the upload is still in flight: the agent gets `ABORT` then and
   the `503` answers once the upload is in. That `503` is the engine's
-  own answer: never offered to `xngin_response`, and an `error_page`
-  hop of it (e.g. `= @fallback` with a `proxy_pass`) gets an empty
-  request body; when the body was not captured or not read in full
-  (`xngin_upload_drain off`) no `error_page` hop runs and the stock
-  `503` answers.
+  own answer, never offered to `xngin_response`. From the verdict
+  until the replacement is in place no `error_page` hop runs (e.g.
+  `= @fallback` with a `proxy_pass` would send the original body): the
+  `503`, or an error nginx raises from the body read (`413`, `408`,
+  `400`), answers as it is. `post_action` is the operator's own
+  routing and runs after every request, a `deny` included; it is not
+  covered.
   Once the request replacement is in place, a later step's failure
   gets that step's `xngin_fail` as before (`open` sends the
   replacement). A `req-body` in the `body-stream` verdict itself is

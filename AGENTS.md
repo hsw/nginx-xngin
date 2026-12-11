@@ -703,12 +703,15 @@ python3 -m pytest test/cases -q
   verdict and cleared only by `ngx_http_xngin_req_body_put` once the
   swap succeeded (`apply_req_body` returns NGX_DECLINED for a body
   not captured, NGX_ERROR on no memory: both 503 while committed;
-  mid-upload the put runs in body_post).  terminal() voids the
-  original of a still-committed request (req_body_void: an empty body
-  swapped in, else `r->error_page = 1`) — the special response handler
-  runs `error_page` BEFORE discarding the body, so a `= @fallback`
-  named location keeps POST and its proxy_pass sends rb->bufs.  A 503
-  that body_post decides must set own_resp + terminal like resume's.
+  mid-upload the put runs in body_post).  Commit also seals the
+  request (req_seal: `r->error_page = 1`, the saved value restored by
+  req_unseal once the put succeeds) — the special response handler
+  follows `error_page` BEFORE discarding the body, so a `= @fallback`
+  named location keeps POST and its proxy_pass sends rb->bufs; the
+  seal also covers 413/408/400 nginx raises from the body read.
+  `r->post_action` can NOT be borrowed the same way: the header
+  filter sends no status line for a post_action request.  A 503 that
+  body_post decides must set own_resp + terminal like resume's.
 - Two `stack()` calls in one test share `tmp_path`: the second nginx
   takes over the first's prefix and pid file, the first master is
   never signalled and conftest's session end kills it after 30 s

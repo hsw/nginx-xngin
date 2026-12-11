@@ -746,6 +746,9 @@ struct ngx_http_xngin_ctx_s {
                                             body and its replacement is
                                             not in place yet (see
                                             ngx_http_xngin_committed) */
+    unsigned                  sealed:1;      /* req_seal: no error_page
+                                            hop while committed */
+    unsigned                  seal_error_page:1;  /* r->error_page before */
     ngx_chain_t              *repl;
     ngx_chain_t             **repl_tail;
     size_t                    repl_len;
@@ -1094,7 +1097,9 @@ ngx_int_t   ngx_http_xngin_apply_req_body(ngx_http_request_t *r,
                 ngx_http_xngin_ctx_t *ctx);
 ngx_int_t   ngx_http_xngin_req_body_put(ngx_http_request_t *r,
                 ngx_http_xngin_ctx_t *ctx);
-void        ngx_http_xngin_req_body_void(ngx_http_request_t *r,
+void        ngx_http_xngin_req_seal(ngx_http_request_t *r,
+                ngx_http_xngin_ctx_t *ctx);
+void        ngx_http_xngin_req_unseal(ngx_http_request_t *r,
                 ngx_http_xngin_ctx_t *ctx);
 ngx_int_t   ngx_http_xngin_deny_content(ngx_http_request_t *r);
 void        ngx_http_xngin_parse_vars(ngx_http_request_t *r,

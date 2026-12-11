@@ -385,18 +385,18 @@ COMMITTED_FAILS = {
                    "xngin_body_inspect off; ", {}, False),
 }
 
-
 @pytest.mark.parametrize("fail", ["close", "open"])
 @pytest.mark.parametrize("how", list(COMMITTED_FAILS))
 def test_committed_fail_error_page_gets_no_original_body(stack, how, fail):
-    """`error_page 503 = @fallback` with a proxy_pass there: the
-    fail-close 503 of a committed replacement is redirected, and the
-    fallback upstream must not get the body the agent voided"""
+    """`error_page 503 = @fallback` with a proxy_pass there: a failed
+    committed replacement answers the 503 as it is, and the hop never
+    takes the body the agent voided to an upstream"""
     behavior, inspect, kw, mid_upload = COMMITTED_FAILS[how]
     s = stack(agents_rules=[_commit_rules(behavior)], fail=fail,
               loglevel="info", loc_blocks=FALLBACK,
               loc_extra=inspect + "xngin_body_replace on; "
                         "error_page 503 = @fallback;", **kw).start()
+    h0 = hits(s)
     sock = _raw_post(s, whole=not mid_upload)
     if how == "lost-mid-upload":
         a = s.agents[0]
@@ -406,12 +406,36 @@ def test_committed_fail_error_page_gets_no_original_body(stack, how, fail):
         _agent_gone(s)
         sock.sendall(b"inal")
     code, _, body = _read_all(sock)
-    assert b"orig" not in body, (code, body[:300])
-    assert b"REPLACED" not in body, (code, body[:300])
-    if code == 200:
-        # the fallback ran: on an empty body
-        echo = json.loads(body)
-        assert echo["body"] == "", echo
+    assert code == 503, (code, body[:300])
+    assert b"orig" not in body, body[:300]
+    assert hits(s) == h0, "error_page took the original body upstream"
+
+
+def test_committed_fail_mid_read_413_gets_no_hop(stack):
+    """an early body-stream verdict, then the chunked upload grows past
+    xngin_body_max: the 413 answers as it is, and `error_page 413 =
+    @fallback` does not take the body read so far to an upstream"""
+    s = stack(agents_rules=[_commit_rules({"early": True})],
+              fail="open", loglevel="info", loc_blocks=FALLBACK,
+              loc_extra="xngin_body_inspect on; xngin_body_replace on; "
+                        "xngin_body_max 1k; error_page 413 = @fallback;",
+              timeout="5s").start()
+    h0 = hits(s)
+    sock = socket.create_connection(("127.0.0.1", s.listen_port), 5)
+    sock.settimeout(5)
+    sock.sendall(b"POST /p HTTP/1.1\r\nHost: x\r\nConnection: close\r\n"
+                 b"Content-Type: text/plain\r\n"
+                 b"Transfer-Encoding: chunked\r\n\r\n" + chunk(b"orig"))
+    st = wait_stats(s.agents[0], lambda d: d.get("verdicts", 0) >= 1)
+    assert st.get("verdicts", 0) >= 1, st
+    try:
+        sock.sendall(chunk(b"x" * 2000) + b"0\r\n\r\n")
+    except OSError:
+        pass
+    code, _, body = _read_all(sock)
+    assert code == 413, (code, body[:300])
+    assert b"orig" not in body, body[:300]
+    assert hits(s) == h0, "error_page took the original body upstream"
 
 
 @pytest.mark.parametrize("fail", ["close", "open"])

@@ -3203,12 +3203,6 @@ ngx_http_xngin_terminal(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
 {
     ngx_int_t  rc;
 
-    if (ctx->committed) {
-        /* a failed committed replacement: the original body must not
-           ride an error_page hop upstream */
-        ngx_http_xngin_req_body_void(r, ctx);
-    }
-
     if (ctx->deny_body.len) {
         /* a page of the module's own, sent like a content handler's:
            the body the client still owes is discarded first, or the
