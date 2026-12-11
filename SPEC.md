@@ -372,17 +372,20 @@ gets no PONG.
 
 When the engine advertises PUSH (capability bit 16), an agent MAY send
 CONTROL frames on its own even sid (sid 2). They take effect locally and
-immediately — no stream is opened and no reply is sent.
+immediately — no stream is opened and no reply is sent. The engine
+advertises PUSH unless no op can take effect: both ban kinds are `off`
+and there is no `xngin_cache_zone`. A CONTROL frame that arrives anyway
+is read and its op dropped as below; the conn is kept.
 
 KV payload:
 
 | name    | type   | notes                                       |
 |---------|--------|---------------------------------------------|
 | `op`    | STR    | `ban-ip` / `ban-ja4` / `cache-drop`         |
-| `ip`    | STR    | client address, for `ban-ip` (at most 256 bytes) |
+| `ip`    | STR    | client address, for `ban-ip`: a bare IPv4 or IPv6 address |
 | `ja4`   | STR    | JA4 fingerprint, for `ban-ja4` (at most 256 bytes) |
 | `key`   | STR    | raw `xngin_cache_key` value, for `cache-drop` |
-| `ttl`   | UINT32 | ban lifetime seconds (default 300, max 86400) |
+| `ttl`   | UINT32 | ban lifetime seconds (default 300, max 86400); UINT64 is read too |
 
 CONTROL frames received before the conn's AGENT_HELLO completes are
 ignored.
@@ -400,20 +403,50 @@ Semantics — every pushed state is scoped to the agent's own group:
   raw `xngin_cache_key` value, but only when the entry was stored by a
   verdict from the pushing group.
 
-Bans live in the shared `xngin_ban_zone` when configured (visible to all
-workers) and otherwise in per-worker memory. Entries expire at `ttl`;
-the effective lifetime is capped at 86400 seconds.
+`ip` is a dotted IPv4 quad or an IPv6 address in text form, the
+`::ffff:a.b.c.d` form included; brackets, a zone id (`%eth0`), a port,
+a prefix length or a host name make it not an address. The engine
+bans the address, not the spelling: an IPv4-mapped IPv6 address is the
+IPv4 address, so a ban for `::ffff:1.2.3.4` and one for `1.2.3.4` both
+match a client at 1.2.3.4, also on a dual-stack listener that sees it
+as `::ffff:1.2.3.4`. A client with no IP address (a unix socket) is
+never ip-banned.
+
+`ttl`:
+
+- a ban expires `ttl` seconds after it is pushed; a `ttl` over 86400
+  (at any width) is 86400;
+- a re-ban of a live key extends it and never shortens it: the ban
+  expires at the later of its old expiry and now + `ttl`;
+- `ttl 0` stores nothing: a new ban is not added and an existing one
+  keeps its expiry. There is no op that lifts a ban early;
+- a `ttl` of a reserved type is skipped (§2.2), so the default applies;
+  one of another type that is not UINT32/UINT64 reads as 0, a STRLIST
+  as its entry count.
+
+Each ban kind has its own store, set by `xngin_ip_bans` and
+`xngin_ja4_bans`: `off` (the kind's ops are dropped), `local` (per
+worker, the default) or `shared` (a shm zone seen by all workers;
+`xngin_ban_zone` is `shared` for both kinds). A full store evicts the
+soonest-expiring ban of the same kind.
 Unknown `op` values are logged and ignored.
 
 With `control_rate` set on the agent group, the engine applies at most
 that many CONTROL frames per conn per second and drops the rest (no
-limit by default). A ban the store has no room for is dropped too: a full
-store evicts the soonest-expiring ban of the same kind (`ban-ip` or
-`ban-ja4`), and with none to evict the new ban is not stored. A CONTROL
-frame with an entry that does not decode is dropped as a whole. A ban whose
-`ip` or `ja4` is over 256 bytes is dropped as well. Dropped ops are counted
-per group in `xngin_status` (`control_dropped`) and logged at `warn` (at
-`info` for a key over 256 bytes), at most once a second per group.
+limit by default). Dropped ops are counted per group in `xngin_status`
+(`control_dropped`) and logged at most once a second per group, at the
+level the table gives. The cases are checked in this order:
+
+| case | log level |
+|---|---|
+| over `control_rate` | `warn` |
+| a frame with an entry that does not decode (dropped as a whole) | `warn` |
+| a ban of a kind that is `off` | `warn` |
+| `ip` / `ja4` absent or empty | `info` |
+| `ip` not an address, `ja4` over 256 bytes | `info` |
+| a shared store full, with no ban of the same kind to evict | `warn` |
+
+A `ttl 0` ban that passes these checks is not a drop.
 
 ### 4.5 NOTIFY — `http-response`
 

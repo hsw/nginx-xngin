@@ -21,8 +21,9 @@ xngin_agent_group waf {
 }
 
 xngin_cache_zone verdicts:8m;   # shm zone for verdict cache (name:size)
-xngin_ban_zone bans:1m;         # shm zone for CONTROL-pushed bans;
-                                # without it bans are per-worker
+xngin_ip_bans shared:bans:1m;   # CONTROL-pushed ip bans: one zone for
+xngin_ja4_bans shared:bans:1m;  # all workers, shared by both kinds
+                                # (default: local, per worker)
 ```
 
 ## HTTP context
@@ -31,7 +32,9 @@ xngin_ban_zone bans:1m;         # shm zone for CONTROL-pushed bans;
 |---|---|---|
 | `xngin_agent_group name { … }` | — | named pool of agent servers (see §Agent group directives); shareable across vhosts. The name must be valid UTF-8 and at most 256 bytes |
 | `xngin_cache_zone name:size` | — | shm zone for the verdict cache; without it `cache-ttl` verdicts are not stored |
-| `xngin_ban_zone name:size` | — | shm zone for CONTROL-pushed bans (cross-worker); without it bans are per-worker |
+| `xngin_ip_bans off\|local[:N]\|shared:name:size` | local | where `ban-ip` bans live (see *CONTROL ops*). `off`: ban-ip ops are dropped. `local`: per worker, at most `N` bans (1–1048576, default 1024), lost on reload and on worker respawn. `shared`: a shm zone of at least 80k seen by all workers; `xngin_ja4_bans` naming the same zone shares its pool, another name keeps the kinds apart |
+| `xngin_ja4_bans off\|local[:N]\|shared:name:size` | local | the same for `ban-ja4` bans. With `off` no ban check runs at hello time, so a handshake computes JA4 there only for an `xngin_tls_deny` list |
+| `xngin_ban_zone name:size` | — | alias of `shared:name:size` for both kinds; not combinable with `xngin_ip_bans` or `xngin_ja4_bans` |
 
 ## Location / server context
 
@@ -532,7 +535,7 @@ Angie's API tree are described in [metrics.md](metrics.md).
 | `balance hash <complex>` | — | sticky pick by a per-request key (e.g. `balance hash $binary_remote_addr;`): the key maps to an **agent**, then a live conn on it — `keepalive` conns of one agent share its bucket and a downed agent only remaps its own keys |
 | `resolve_interval <t>` | 30s | re-resolution period for `resolve` servers |
 | `keepalive n` | 2 | conns per worker per weight unit (1–64). Every worker opens `keepalive` × `weight` conns per server, summed over all groups; the sum must stay below `worker_connections` (`nginx -t` fails otherwise) |
-| `control_rate n\|off` | off | the most agent CONTROL frames (bans, unbans) a conn applies per second; the rest are dropped and counted in `xngin_status` `control_dropped`. Each ban is applied under the ban zone's mutex, which every worker's ban lookups share. The limit is per conn: an agent's total is `n` × its conns (`keepalive` × `weight` per worker) |
+| `control_rate n\|off` | off | the most agent CONTROL frames (`ban-ip`, `ban-ja4`, `cache-drop`) a conn applies per second; the rest are dropped and counted in `xngin_status` `control_dropped`. A ban in a `shared` store is applied under its zone's mutex, which every worker's ban lookups in that zone share. The limit is per conn: an agent's total is `n` × its conns (`keepalive` × `weight` per worker) |
 | `ping_interval t` | 10s | health/RTT probe (min 1s) |
 | `max_streams n` | 4096 | per-conn cap on open streams, 1–65536. Sent in ENGINE_HELLO; the conn uses the smaller of it and the agent's AGENT_HELLO `max-streams`. Each conn's stream table has a power of two ≥ 2 × `max_streams` slots of 16 B: 128 KiB at 4096 |
 | `send_queue <size>` | 4 × max-frame-size × max_streams, at most 32 MiB | per-conn cap on memory held by queued frames (allocated packet size, not payload bytes): a conn over it takes no new stream (blocking requests run `xngin_fail`, async ones are shed) and answers no agent PING |
@@ -605,25 +608,49 @@ are ignored (the upstream exchange is already done).
 
 ## CONTROL ops (agent → engine)
 
-When the engine advertises `CAP_PUSH` (it always does), agents may send
-CONTROL frames on even sid 2 — no stream, no reply, local enforcement:
+When the engine advertises `CAP_PUSH`, agents may send CONTROL frames
+on even sid 2 — no stream, no reply, local enforcement. The engine
+advertises it unless both `xngin_ip_bans` and `xngin_ja4_bans` are
+`off` and there is no `xngin_cache_zone`:
 
 | op | fields | effect |
 |---|---|---|
-| `ban-ip` | `ip`, `ttl` (s, default 300, max 86400) | requests are rejected with 403 — but only in locations whose `xngin_group` chain includes the pushing group |
+| `ban-ip` | `ip`, `ttl` (s, default 300, max 86400) | requests are rejected with 403 — but only in locations whose `xngin_group` chain includes the pushing group. `ip` is a bare IPv4 or IPv6 address; `::ffff:1.2.3.4` bans 1.2.3.4 |
 | `ban-ja4` | `ja4`, `ttl` | TLS ClientHello carrying the JA4 is aborted — only on servers whose locations use the pushing group (requires `xngin_tls_inspect` there) |
 | `cache-drop` | `key` | evicts the verdict-cache entry for the raw `xngin_cache_key` value — only when the entry was stored by the pushing group |
 
-CONTROL frames are ignored until the conn's AGENT_HELLO completes. With
-`control_rate` set, a conn applies at most that many CONTROL frames per
-second and drops the rest; a frame with an entry that does not decode is
-dropped as a whole; a ban the store has no room for is dropped too (a full store evicts the soonest-expiring ban
-of the same kind first), and so is a ban whose `ip` or `ja4` is over 256
-bytes. Dropped ops count in `xngin_status` `control_dropped` and are
-logged at `warn` (an oversized key at `info`), at most once a second.
+CONTROL frames are ignored until the conn's AGENT_HELLO completes. A
+ban expires at `ttl`, capped at one day; a re-ban extends a live ban and
+never shortens it, and `ttl 0` stores nothing (it does not lift a ban).
 
-Bans live in `xngin_ban_zone` when configured (cross-worker) or
-per-worker otherwise; they expire at `ttl` (capped at one day).
+Dropped ops count in `xngin_status` `control_dropped` and are logged at
+most once a second, at `warn`:
+
+- over `control_rate`;
+- a frame with an entry that does not decode (dropped as a whole);
+- a ban of a kind that is `off`;
+- a ban a `shared` store has no room for (a full store evicts the
+  soonest-expiring ban of the same kind first);
+
+and at `info`:
+
+- an empty or absent `ip` or `ja4`;
+- an `ip` that is not a bare address (a port, brackets, a prefix
+  length, a zone id or a host name);
+- a `ja4` over 256 bytes.
+
+Where bans live:
+
+- `local` (the default) keeps bans in each worker's own memory: a
+  worker holds the bans that arrived on its own agent conns, and all of
+  them are lost on reload and on worker respawn. A full local store
+  evicts the soonest-expiring ban of the kind;
+- `shared` keeps them in a shm zone every worker checks. They survive
+  a reload while the kind keeps the same zone name and size; a size
+  change, a move of the kind to `local`, `off` or another zone, a
+  restart or a binary upgrade clears them.
+
+Use `shared` for every kind that agents push bans for.
 
 ## nginx forks
 

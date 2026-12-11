@@ -18,7 +18,8 @@ worker counts into it, so whichever worker answers reports the whole
 nginx instance: one scrape target per instance is enough. A counted
 event costs one atomic increment; a gauge is a plain store into the
 worker's own slot. The zone is named `xngin_stats`: with an agent group
-configured, any other zone of that name (`xngin_cache_zone` and
+configured, any other zone of that name (`xngin_cache_zone`, a
+`shared:` zone of `xngin_ip_bans` or `xngin_ja4_bans`, and
 `xngin_ban_zone` included) fails the configuration ("already declared
 for a different use"). Without an agent group there is no zone: JSON
 lists no groups, and the Prometheus output has only the verdict-cache
@@ -129,7 +130,7 @@ Prometheus labels: `group`, plus the one shown.
 | `tap_trunc_queue` | `xngin_tap_truncated_total{reason="queue"}` | `groups/<group>/taps_truncated/queue` | ... where the next frame would pass the tap share of the send queue: body bytes the agent should have had are lost; the agent reads too slowly for the traffic on its conn, or `send_queue` is too small for the window (a large `xngin_res_body_max`, an agent announcing few streams) |
 | `tap_trunc_timeout` | `xngin_tap_truncated_total{reason="timeout"}` | `groups/<group>/taps_truncated/timeout` | ... still open at `xngin_tap_timeout` |
 | `tap_trunc` | — | — | the sum of the four |
-| `control_dropped` | `xngin_control_dropped_total` | `groups/<group>/control_dropped` | agent CONTROL ops dropped: over `control_rate`, a frame with an entry that does not decode, a ban the ban store had no room for, or a ban whose `ip`/`ja4` is over 256 bytes |
+| `control_dropped` | `xngin_control_dropped_total` | `groups/<group>/control_dropped` | agent CONTROL ops dropped: over `control_rate`, a frame with an entry that does not decode, a ban of a kind that is `off`, a ban with no `ip`/`ja4`, an `ip` that is not an address, a `ja4` over 256 bytes, or a ban a shared ban store had no room for |
 
 A truncated tap counts one reason: the one that ended it, except that a
 final frame dropped for send-queue room counts as `queue` whatever cut

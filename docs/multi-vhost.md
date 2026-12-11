@@ -8,7 +8,7 @@ The config model splits cleanly along that line:
   a named conn pool of agent servers, shared by every vhost that
   references it;
 - **the policy wiring** is all location-conf — every `xngin_*`
-  directive except the `http{}`-only group/cache/ban-zone definitions
+  directive except the `http{}`-only group/cache/ban-store definitions
   and the `server{}`-only TLS knobs (`xngin_tls_inspect`,
   `xngin_h2_inspect`, `xngin_tcp_inspect`, `xngin_tls_deny`; §below) is
   legal in `server{}` and `location{}` only — not `http{}`, there is no
@@ -32,7 +32,8 @@ http {
     }
 
     xngin_cache_zone verdicts:16m;
-    xngin_ban_zone bans:4m;
+    xngin_ip_bans shared:bans:4m;
+    xngin_ja4_bans shared:bans:4m;
 
     server {
         server_name a.example.com;
@@ -150,7 +151,7 @@ rules (see `examples.md` §9).
 | `cache-drop` CONTROL | evicts only entries stored by the pushing group |
 | `ban-ip` CONTROL | enforced only in locations whose `xngin_group` chain reaches the pushing group |
 | `ban-ja4` CONTROL / `xngin_tls_deny` | resolved per-server by SNI (below) |
-| ban store (`xngin_ban_zone`) | one shm zone; scoping is by group reach, not by vhost |
+| ban stores (`xngin_ip_bans`, `xngin_ja4_bans`) | one per kind, per worker (`local`) or a shm zone (`shared`); scoping is by group reach, not by vhost |
 
 ### Verdict cache
 
