@@ -369,10 +369,12 @@ ngx_http_xngin_res_hdr_unset_one(ngx_http_request_t *r, ngx_str_t *name)
         return;
     }
 
-    if (name->len == sizeof("etag") - 1) {
+    /* res_slot matched the whole name: Date and Link are as long as
+       ETag, Cache-Control and two more as long as Last-Modified */
+    if (slot == &r->headers_out.etag) {
         ngx_http_clear_etag(r);
 
-    } else if (name->len == sizeof("last-modified") - 1) {
+    } else if (slot == &r->headers_out.last_modified) {
         ngx_http_clear_last_modified(r);
     }
 
@@ -397,6 +399,65 @@ ngx_http_xngin_res_hdr_unset_one(ngx_http_request_t *r, ngx_str_t *name)
 }
 
 
+/*
+ * Content-Length and Transfer-Encoding frame the body nginx sends, and
+ * nginx sets both for the bytes it actually has.  An agent value says
+ * nothing about those bytes: a length that differs from the body, or
+ * a Transfer-Encoding next to a Content-Length, desyncs the client's
+ * keep-alive connection.  The request side refuses the same names.
+ */
+static ngx_uint_t
+ngx_http_xngin_res_hdr_framing(ngx_str_t *name)
+{
+    return (name->len == sizeof("content-length") - 1
+            && ngx_strncasecmp(name->data, (u_char *) "content-length",
+                               name->len) == 0)
+        || (name->len == sizeof("transfer-encoding") - 1
+            && ngx_strncasecmp(name->data,
+                               (u_char *) "transfer-encoding",
+                               name->len) == 0);
+}
+
+
+/*
+ * RFC 9110 field-name: a token.  A name with whitespace, a control,
+ * a separator or a non-ASCII byte is malformed on the wire, and a
+ * lenient client may still read "Content-Length " as Content-Length,
+ * past the exact-name framing check above.
+ */
+static ngx_uint_t
+ngx_http_xngin_res_hdr_token(ngx_str_t *name)
+{
+    u_char      ch;
+    ngx_uint_t  i;
+
+    if (name->len == 0) {
+        return 0;
+    }
+
+    for (i = 0; i < name->len; i++) {
+        ch = name->data[i];
+
+        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+            || (ch >= '0' && ch <= '9'))
+        {
+            continue;
+        }
+
+        switch (ch) {
+        case '!': case '#': case '$': case '%': case '&': case '\'':
+        case '*': case '+': case '-': case '.': case '^': case '_':
+        case '`': case '|': case '~':
+            continue;
+        }
+
+        return 0;
+    }
+
+    return 1;
+}
+
+
 static ngx_int_t
 ngx_http_xngin_res_hdr_set_one(ngx_http_request_t *r, ngx_str_t *name,
     ngx_str_t *value)
@@ -404,8 +465,25 @@ ngx_http_xngin_res_hdr_set_one(ngx_http_request_t *r, ngx_str_t *name,
     ngx_list_part_t   *part;
     ngx_table_elt_t   *h, *new;
     ngx_uint_t         i;
+    size_t             n;
     ngx_str_t          nk, nv;
-    u_char            *low;
+    u_char            *low, shown[64];
+
+    /* every source ends here: request and response verdicts, held and
+       non-held responses, verdict-cache replays.  The token check
+       comes first: it also refuses the CR, LF, NUL and colon
+       hdr_sane looks for, and only a token is logged as given */
+    if (!ngx_http_xngin_res_hdr_token(name)) {
+        n = ngx_min(name->len, sizeof(shown));
+        for (i = 0; i < n; i++) {
+            shown[i] = (name->data[i] > 0x20 && name->data[i] < 0x7f)
+                       ? name->data[i] : '?';
+        }
+        ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+                      "xngin: ignoring agent res-hdr-set with an invalid "
+                      "name \"%*s\"", n, shown);
+        return NGX_DECLINED;
+    }
 
     if (ngx_http_xngin_hdr_sane(name, value) != NGX_OK) {
         ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
@@ -414,20 +492,23 @@ ngx_http_xngin_res_hdr_set_one(ngx_http_request_t *r, ngx_str_t *name,
         return NGX_ERROR;
     }
 
+    if (ngx_http_xngin_res_hdr_framing(name)) {
+        ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+                      "xngin: ignoring agent res-hdr-set of framing "
+                      "header %V", name);
+        return NGX_DECLINED;
+    }
+
     /*
-     * Dedicated-slot names: the header filter emits
-     * headers_out.content_type / content_length_n itself — a parallel
-     * headers-list entry duplicates the header on the wire (upstream
-     * keeps them in the slots, so the list walk below can also never
-     * find and replace them).  Suppress any stray list copy and set
-     * only the slot.
+     * Dedicated-slot name: the header filter emits
+     * headers_out.content_type itself — a parallel headers-list entry
+     * duplicates the header on the wire (upstream keeps it in the
+     * slot, so the list walk below can also never find and replace
+     * it).  Suppress any stray list copy and set only the slot.
      */
-    if ((name->len == sizeof("content-type") - 1
-         && ngx_strncasecmp(name->data, (u_char *) "content-type",
-                            name->len) == 0)
-        || (name->len == sizeof("content-length") - 1
-            && ngx_strncasecmp(name->data, (u_char *) "content-length",
-                               name->len) == 0))
+    if (name->len == sizeof("content-type") - 1
+        && ngx_strncasecmp(name->data, (u_char *) "content-type",
+                           name->len) == 0)
     {
         part = &r->headers_out.headers.part;
         h = part->elts;
@@ -457,18 +538,13 @@ ngx_http_xngin_res_hdr_set_one(ngx_http_request_t *r, ngx_str_t *name,
             return NGX_ERROR;
         }
 
-        if (name->len == sizeof("content-type") - 1) {
-            r->headers_out.content_type = nv;
-            r->headers_out.content_type_len = nv.len;
-            /* stale upstream charset would be appended to the wire form */
-            ngx_str_null(&r->headers_out.charset);
-            r->headers_out.override_charset = NULL;
-            r->headers_out.content_type_lowcase = NULL;
-            r->headers_out.content_type_hash = 0;
-        } else {
-            off_t n = ngx_atoof(nv.data, nv.len);
-            r->headers_out.content_length_n = (n == NGX_ERROR) ? -1 : n;
-        }
+        r->headers_out.content_type = nv;
+        r->headers_out.content_type_len = nv.len;
+        /* stale upstream charset would be appended to the wire form */
+        ngx_str_null(&r->headers_out.charset);
+        r->headers_out.override_charset = NULL;
+        r->headers_out.content_type_lowcase = NULL;
+        r->headers_out.content_type_hash = 0;
 
         return NGX_OK;
     }
@@ -4409,7 +4485,13 @@ ngx_http_xngin_resp_fail(ngx_http_xngin_ctx_t *rctx, const char *err)
     }
 
     /* headers never reached the wire: same fail-close reply as the
-       request path (503) */
+       request path (503).  nginx's own answer carries none of the
+       upstream's headers, nor those of a verdict whose answer failed;
+       the request verdict's res-hdr ops still apply at release */
+    if (!ctx->resp_sent) {
+        ngx_http_clean_header(r);
+    }
+
     r->headers_out.status = NGX_HTTP_SERVICE_UNAVAILABLE;
     r->headers_out.status_line.len = 0;
     r->headers_out.status_line.data = NULL;
@@ -4654,6 +4736,21 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
                       (kind == XNAP_ACT_REDIRECT && !has_location)
                       ? XNAP_ACT_NONE : kind);
     ctx->resp_logged = 1;
+
+    if (!ctx->resp_sent
+        && (kind == XNAP_ACT_DENY
+            || (kind == XNAP_ACT_REDIRECT && has_location)))
+    {
+        /* a deny (the agent's page, or nginx's error page and any
+           error_page hop for a bare status) or a redirect answers in
+           place of the upstream's response and describes nothing of
+           it: like proxy_intercept_errors it carries none of its
+           headers — internal ones included, not just the
+           representation the scrub below knows.  Before the res-hdr
+           ops, so the verdict's own still apply; the status is set
+           below */
+        ngx_http_clean_header(r);
+    }
 
     /* a module-generated body (deny, res-body, streamed replacement)
        voids the upstream's representation headers — scrub them before

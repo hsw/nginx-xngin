@@ -3407,6 +3407,7 @@ ngx_http_xngin_resume(ngx_http_request_t *r, ngx_int_t status)
         if (r != r->main) {
             ngx_connection_t *c = r->connection;
             ngx_connection_t *hc = ngx_http_xngin_h2_conn(r);
+            ngx_uint_t        background = r->background;
 
             /* the subrequest finalize only posts the parent into
                posted_requests — from this foreign event nothing else
@@ -3415,9 +3416,23 @@ ngx_http_xngin_resume(ngx_http_request_t *r, ngx_int_t status)
                terminal frees r — the captured conn carries the post.
                A terminate-bound status ends the main request when that
                event runs: the h2 flush, posted after it, sends the
-               reset */
+               reset.
+               A background subrequest (mirror) finalizes through
+               ngx_http_finalize_connection: holding the last ref of a
+               finished main request it closes the conn, and a post
+               would run on the freed conn.  It posts no parent; run
+               what it queued (a terminate) as stock nginx does after
+               a foreign event (ngx_http_upstream_handler):
+               ngx_http_run_posted_requests stops on c->destroyed */
             (void) ngx_http_xngin_terminal(r, ctx);
-            ngx_post_event(c->write, &ngx_posted_events);
+
+            if (background) {
+                ngx_http_run_posted_requests(c);
+
+            } else {
+                ngx_post_event(c->write, &ngx_posted_events);
+            }
+
             ngx_http_xngin_h2_flush(hc);
             return;
         }

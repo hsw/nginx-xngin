@@ -1,33 +1,44 @@
-//! The leak_watch handler: monitoring only, every verdict is `allow`.
+//! The leak_watch handler: scans response bodies, logs each hit and,
+//! under `--action deny`, denies a held response that hits.
 //!
-//! Each response tap (`xngin_response async`) gets a [`BodySink`]: its
-//! BODY frames are decoded per Content-Encoding (gzip, deflate, br,
-//! zstd) and scanned as they arrive, up to `--max-decoded` decoded
-//! bytes. The first hit writes one JSON event line and stops the tap.
-//! Nothing else is scanned: a held response (hold mode), a tap without
-//! a body and request streams get a plain `allow` from `handle`.
+//! Each response with a body, a tap (`xngin_response async`) or a held
+//! one (`xngin_response on`), gets a [`BodySink`]: its BODY frames are
+//! decoded per Content-Encoding (gzip, deflate, br, zstd) and scanned as
+//! they arrive, up to `--max-decoded` decoded bytes. The first hit
+//! writes one JSON event line and ends the stream: a tap stops, a held
+//! response is allowed at once, or denied (reason `leak`) under
+//! [`Action::Deny`]. A tap is never denied. A held response without a
+//! hit is allowed at its end, the cap or an unsupported coding. A
+//! request is allowed at its NOTIFY (`early_verdict`), unscanned; a
+//! response without a body gets a plain `allow` from `handle`.
 //!
 //! Content-Encoding comes from the NOTIFY's response headers (the
 //! engine sends it whatever `xngin_header_include`/`exclude` say). A
 //! body without one (an upstream that compresses without saying so, or
 //! a `proxy_hide_header Content-Encoding`) that starts with the gzip or
-//! zstd magic is decoded as such (`sniffed`); `no_encoding` counts taps
-//! without the header. Exactly one coding is decoded: a list (`gzip,
-//! br`, or repeated header lines) is `unsupported` and not scanned.
+//! zstd magic is decoded as such (`sniffed`), as is one whose single
+//! header value is empty, except on a held response under `--action
+//! deny`: a deny goes by the declared coding only. `no_encoding` counts
+//! responses without the header or with one empty value. Exactly one
+//! coding is decoded: a list (`gzip, br`, or repeated header lines) is
+//! `unsupported` and not scanned.
 //!
 //! Sinks run inline on the connection's read loop: the work per frame
 //! is a decode step and a scan, and an event is handed to the writer
-//! thread with `try_send`. A full queue drops the event (counted in
-//! `events_dropped`); the sink never waits.
+//! thread with `try_send`. A full queue, or a writer that is gone (its
+//! receiver dropped), drops the event (counted in `events_dropped`);
+//! the sink never waits, and a deny goes out without its event.
 //!
 //! The list lives in a [`ListHandle`] slot that a reload can swap. A
-//! sink takes the list once, when its tap starts, and keeps it to the
-//! end: a swap only affects taps that start after it. A [`Reloader`]
-//! reads the list's file again and swaps in what it compiles to.
+//! sink takes the list once, when its response starts, and keeps it to
+//! the end: a swap only affects responses that start after it. A
+//! [`Reloader`] reads the list's file again and swaps in what it
+//! compiles to.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
+use std::net::IpAddr;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use std::sync::mpsc::SyncSender;
@@ -35,77 +46,49 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use serde_json::{json, Value};
+use serde::Serialize;
 use xngin_rs::decode::{Outcome, Progress, StreamDecoder};
 use xngin_rs::{AgentHandler, BodySink, Flow, NotifyView, Request, ValueRef, Verdict};
 
 use crate::phrases::{compile, ListKind, ListOpts, Matcher, Scan};
 
-/// A snapshot of the counters (see the README's Stats).
+/// A snapshot of the counters (exported by `metrics.rs`).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Counters {
-    /// taps that ended: last frame, hit, cap, decode end or unsupported
-    /// coding, and taps without a body (not an aborted tap)
+    /// responses (taps and held ones) that ended: last frame, hit, cap,
+    /// decode end or unsupported coding, and responses without a body
+    /// (not an aborted one)
     pub responses: u64,
     /// of those, bodies not scanned whole: the engine cut the tap, or
     /// decoded output went past --max-decoded
     pub truncated: u64,
-    /// coded bodies corrupt after some output (not a cut tap)
+    /// coded bodies corrupt after some output (a cut tap only when the
+    /// corruption shows inside a frame, before the engine's flag)
     pub decode_partial: u64,
-    /// coded bodies corrupt before any output (not a cut tap)
+    /// coded bodies corrupt before any output (likewise)
     pub decode_error: u64,
     /// responses with a list of codings or an unknown one, not scanned
     pub unsupported: u64,
-    /// taps without Content-Encoding, counted when the tap starts
+    /// responses without Content-Encoding or with one empty value,
+    /// counted when the response starts
     pub no_encoding: u64,
-    /// of those, bodies decoded by their magic bytes
+    /// of those, bodies decoded by their magic bytes (never a held
+    /// response under `--action deny`, which does not sniff)
     pub sniffed: u64,
     /// hits, logged or dropped
     pub hits: u64,
-    /// events lost to a full queue
+    /// events lost to a full queue or a writer that is gone (its
+    /// receiver dropped)
     pub events_dropped: u64,
-    /// taps whose sink was dropped before their end (ABORT, a repeated
-    /// NOTIFY, a lost conn, shutdown): not in `responses`
+    /// responses whose sink was dropped before their end (ABORT, a held
+    /// body over `xngin_res_body_max` among them, a repeated NOTIFY, a
+    /// lost conn, shutdown): not in `responses`
     pub aborted: u64,
-}
-
-impl Counters {
-    /// The counters as a JSON object, keyed as in the stats line.
-    pub fn json(&self) -> Value {
-        json!({
-            "responses": self.responses,
-            "truncated": self.truncated,
-            "decode_partial": self.decode_partial,
-            "decode_error": self.decode_error,
-            "unsupported": self.unsupported,
-            "no_encoding": self.no_encoding,
-            "sniffed": self.sniffed,
-            "hits": self.hits,
-            "events_dropped": self.events_dropped,
-            "aborted": self.aborted,
-        })
-    }
-}
-
-impl fmt::Display for Counters {
-    /// `name=value` pairs, for the stats line.
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "responses={} truncated={} decode_partial={} decode_error={} unsupported={} \
-             no_encoding={} sniffed={} hits={} events_dropped={} aborted={}",
-            self.responses,
-            self.truncated,
-            self.decode_partial,
-            self.decode_error,
-            self.unsupported,
-            self.no_encoding,
-            self.sniffed,
-            self.hits,
-            self.events_dropped,
-            self.aborted
-        )
-    }
+    /// of `responses`, held responses (`xngin_response on`)
+    pub held: u64,
+    /// of `hits`, hits on held responses: each one a deny under
+    /// `--action deny`
+    pub held_hits: u64,
 }
 
 /// The live counters, one atomic per [`Counters`] field.
@@ -121,6 +104,8 @@ struct Atomics {
     hits: AtomicU64,
     events_dropped: AtomicU64,
     aborted: AtomicU64,
+    held: AtomicU64,
+    held_hits: AtomicU64,
 }
 
 /// Add one.
@@ -128,10 +113,14 @@ fn inc(c: &AtomicU64) {
     c.fetch_add(1, Relaxed);
 }
 
-/// Count a finished tap in `responses`, after its other counters. The
-/// `Release` pairs with the `Acquire` load in [`Atomics::snapshot`]: a
-/// reader that sees this tap in `responses` sees its other increments too.
-fn inc_responses(c: &Atomics) {
+/// Count a finished response in `responses` (and in `held` when `hold`),
+/// after its other counters. The `Release` pairs with the `Acquire` load
+/// in [`Atomics::snapshot`]: a reader that sees this response in
+/// `responses` sees its other increments too.
+fn inc_responses(c: &Atomics, hold: bool) {
+    if hold {
+        inc(&c.held);
+    }
     c.responses.fetch_add(1, Release);
 }
 
@@ -150,6 +139,8 @@ impl Atomics {
             hits: self.hits.load(Relaxed),
             events_dropped: self.events_dropped.load(Relaxed),
             aborted: self.aborted.load(Relaxed),
+            held: self.held.load(Relaxed),
+            held_hits: self.held_hits.load(Relaxed),
         }
     }
 }
@@ -167,8 +158,8 @@ impl CountersHandle {
 
 /// A compiled list with a hit counter per entry (logged or dropped
 /// hits). The counters are shared with the lists swapped in after it
-/// (see [`ListHandle::swap`]): a tap still running on this list counts
-/// its hit where the current list reports it.
+/// (see [`ListHandle::swap`]): a response still running on this list
+/// counts its hit where the current list reports it.
 pub struct List {
     pub m: Matcher,
     /// by entry index, as `m.patterns()`
@@ -247,7 +238,7 @@ impl ListHandle {
         // built outside the slot's lock: a sink starting meanwhile
         // takes the old list without waiting
         let new = List::carry(m, &self.current());
-        // and freed outside it, when no tap holds it any more
+        // and freed outside it, when no response holds it any more
         drop(self.store(new));
     }
 
@@ -526,12 +517,45 @@ pub fn one_line(err: &str) -> String {
     s
 }
 
+/// What a hit on a held response does (`--action`). A tap cannot deny:
+/// its hits are only logged, whatever the action.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    /// log the hit, allow the response
+    #[default]
+    Log,
+    /// log the hit, deny the response with this status
+    Deny(u16),
+}
+
+impl Action {
+    /// The `--action` value: `log` or `deny`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Action::Log => "log",
+            Action::Deny(_) => "deny",
+        }
+    }
+}
+
+/// The name, and a deny's status after it (`deny 403`).
+impl fmt::Display for Action {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())?;
+        if let Action::Deny(n) = self {
+            write!(f, " {n}")?;
+        }
+        Ok(())
+    }
+}
+
 struct Inner {
     lists: ListHandle,
     /// decoded bytes scanned per response (`--max-decoded`)
     max_decoded: usize,
     events: SyncSender<String>,
     c: Arc<Atomics>,
+    action: Action,
 }
 
 /// The handler. Cheap to clone; every sink shares its state.
@@ -540,14 +564,25 @@ pub struct Watch(Arc<Inner>);
 
 impl Watch {
     /// `max_decoded`: `--max-decoded`; `events`: the writer thread's
-    /// queue, one JSON line per hit.
+    /// queue, one JSON line per hit. The action is [`Action::Log`]; see
+    /// [`Watch::with_action`].
     pub fn new(m: Matcher, max_decoded: usize, events: SyncSender<String>) -> Watch {
         Watch(Arc::new(Inner {
             lists: ListHandle::new(m),
             max_decoded,
             events,
             c: Arc::default(),
+            action: Action::Log,
         }))
+    }
+
+    /// This watch with `action`. Set it before the watch is cloned
+    /// (panics otherwise): every clone and sink shares one action.
+    pub fn with_action(mut self, action: Action) -> Watch {
+        Arc::get_mut(&mut self.0)
+            .expect("with_action before any clone")
+            .action = action;
+        self
     }
 
     /// The counters now (the tests read them here; the agent through a
@@ -572,7 +607,7 @@ impl Watch {
 }
 
 impl Inner {
-    /// Count a tap that ended with its NOTIFY (no BODY frames): the
+    /// Count a response that ended with its NOTIFY (no BODY frames): the
     /// coding as [`AgentHandler::body_sink`] classifies it, then as an
     /// empty body.
     fn header_only(&self, req: &Request) {
@@ -592,7 +627,7 @@ impl Inner {
             inc(&c.truncated);
         }
         // last: see `inc_responses`
-        inc_responses(c);
+        inc_responses(c, !req.async_mode);
     }
 }
 
@@ -634,18 +669,23 @@ fn lossy(b: Option<&[u8]>) -> Cow<'_, str> {
     String::from_utf8_lossy(b.unwrap_or(b""))
 }
 
-pub fn now() -> f64 {
+fn now() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0)
 }
 
-/// One JSON line. serde_json escapes quotes, backslashes and control
-/// characters; U+0085, U+2028 and U+2029 are escaped as well, since
-/// some JSON-lines readers split lines on them.
-pub fn json_line(v: &Value) -> String {
-    let s = v.to_string();
+/// `v` as one JSON line: the tests' reference for [`Event::line`].
+#[cfg(test)]
+pub fn json_line(v: &serde_json::Value) -> String {
+    line_seps_escaped(v.to_string())
+}
+
+/// `s`, serialized JSON, as one JSON line. serde_json escapes quotes,
+/// backslashes and control characters; U+0085, U+2028 and U+2029 are
+/// escaped as well, since some JSON-lines readers split lines on them.
+fn line_seps_escaped(s: String) -> String {
     if !s.contains(['\u{85}', '\u{2028}', '\u{2029}']) {
         return s;
     }
@@ -654,7 +694,52 @@ pub fn json_line(v: &Value) -> String {
         .replace('\u{2029}', "\\u2029")
 }
 
-/// The decoded side of one tap: the scan and how far it got.
+/// The event of one hit, as one JSON object. The fields are declared
+/// sorted, as a `serde_json::Map` keeps its keys: the line reads as
+/// the same fields in a `json!` object would. Borrowed: no map, no
+/// owned keys or values.
+#[derive(Serialize)]
+struct Event<'a> {
+    action: &'static str,
+    /// absent for a unix-socket client
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_ip: Option<IpAddr>,
+    ct: Cow<'a, str>,
+    encoding: &'a str,
+    full_body: bool,
+    host: Cow<'a, str>,
+    kind: &'static str,
+    matched: &'a str,
+    method: Cow<'a, str>,
+    mode: &'static str,
+    request_id: Cow<'a, str>,
+    status: i64,
+    truncated: bool,
+    /// `null` when not finite, as `Value::from(ts)` writes it
+    ts: f64,
+    uri: Cow<'a, str>,
+    /// the client's own ID, first value; absent when the header was not
+    /// sent or filtered out of `req-headers`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    x_request_id: Option<Cow<'a, str>>,
+}
+
+impl Event<'_> {
+    fn line(&self) -> String {
+        let cap = 256
+            + self.host.len()
+            + self.method.len()
+            + self.uri.len()
+            + self.request_id.len()
+            + self.ct.len()
+            + self.matched.len();
+        let mut buf = Vec::with_capacity(cap);
+        serde_json::to_writer(&mut buf, self).expect("into a Vec");
+        line_seps_escaped(String::from_utf8(buf).expect("serde_json writes UTF-8"))
+    }
+}
+
+/// The decoded side of one response: the scan and how far it got.
 struct Cursor {
     scan: Scan,
     /// decoded bytes scanned
@@ -690,13 +775,18 @@ fn taker<'a>(
     move |b, at| cur.take(m, max, &b[at..])
 }
 
-/// The sink of one response tap.
+/// The sink of one response: a tap or a held response.
 struct Sink {
     w: Arc<Inner>,
-    /// the list when the tap started: the scan, the hit index, its
+    /// the list when the response started: the scan, the hit index, its
     /// counter and the event's `kind` and `matched` all go by it
     list: Arc<List>,
     view: NotifyView,
+    /// a held response (`xngin_response on`), not a tap
+    hold: bool,
+    /// the status a hit denies with: a held response under `--action
+    /// deny` only
+    deny: Option<u16>,
     /// the event's `encoding`: Content-Encoding as sent (repeated values
     /// joined with ","), or the sniffed coding
     encoding: String,
@@ -731,7 +821,7 @@ fn decoder(ce: &str, max_decoded: usize) -> Option<StreamDecoder> {
 }
 
 impl Sink {
-    /// The tap is over: count it and write the event of a hit.
+    /// The response is over: count it and write the event of a hit.
     /// `engine_cut`: the engine cut the tap (BODY `LAST|TRUNCATED`).
     fn end(&mut self, engine_cut: bool, o: Outcome) {
         self.ended = true;
@@ -742,7 +832,9 @@ impl Sink {
         }
         match o {
             // a cut tap ends a coded stream mid-way, before or after some
-            // output: truncated, not partial or error
+            // output: truncated, not partial or error. Only known at
+            // finish: a stream found corrupt in a chunk (the last frame's
+            // included) ends here with engine_cut false
             Outcome::Partial if !engine_cut => inc(&c.decode_partial),
             Outcome::Error if !engine_cut => inc(&c.decode_error),
             _ => {}
@@ -751,41 +843,54 @@ impl Sink {
             self.emit(i, truncated);
         }
         // last: see `inc_responses`
-        inc_responses(c);
+        inc_responses(c, self.hold);
+    }
+
+    /// The verdict of a sink that ended: a deny for a hit on a held
+    /// response under `--action deny`; None (a plain `allow`) otherwise.
+    fn verdict(&self) -> Option<Verdict> {
+        match (self.cur.hit, self.deny) {
+            (Some(_), Some(n)) => Some(Verdict::deny(n.into(), "leak")),
+            _ => None,
+        }
     }
 
     /// Write the event of a hit on pattern `i`.
     fn emit(&self, i: usize, truncated: bool) {
         let (w, l) = (&self.w, &self.list);
         inc(&w.c.hits);
+        if self.hold {
+            inc(&w.c.held_hits);
+        }
         inc(&l.hits[i]);
         let v = &self.view;
-        let mut ev = json!({
-            "ts": now(),
-            "kind": l.m.kind(),
-            "matched": l.m.patterns()[i],
-            "host": lossy(v.kvl_bytes("req-headers", "host")),
-            "method": lossy(v.get_bytes("method")),
-            "uri": lossy(v.get_bytes("uri")),
-            "status": v.get("status").and_then(|s| s.as_i64()).unwrap_or(0),
-            "request_id": lossy(v.get_bytes("request-id")),
-            "ct": lossy(v.get_bytes("content-type")),
-            "encoding": self.encoding,
-            "truncated": truncated,
-            "full_body": v.full_body(),
-        });
-        // the client's own ID, first value; absent when the header was
-        // not sent or filtered out of `req-headers`
-        if let Some(id) = v.kvl_bytes("req-headers", "x-request-id") {
-            ev["x_request_id"] = String::from_utf8_lossy(id).into();
-        }
-        match v.get("src-ip") {
-            Some(ValueRef::Ipv4(a)) => ev["client_ip"] = a.to_string().into(),
-            Some(ValueRef::Ipv6(a)) => ev["client_ip"] = a.to_string().into(),
-            _ => {}
-        }
-        // full or closed: the event is dropped, never waited for
-        if w.events.try_send(json_line(&ev)).is_err() {
+        let ev = Event {
+            action: if self.deny.is_some() { "deny" } else { "log" },
+            client_ip: match v.get("src-ip") {
+                Some(ValueRef::Ipv4(a)) => Some(a.into()),
+                Some(ValueRef::Ipv6(a)) => Some(a.into()),
+                _ => None,
+            },
+            ct: lossy(v.get_bytes("content-type")),
+            encoding: &self.encoding,
+            full_body: v.full_body(),
+            host: lossy(v.kvl_bytes("req-headers", "host")),
+            kind: l.m.kind(),
+            matched: &l.m.patterns()[i],
+            method: lossy(v.get_bytes("method")),
+            mode: if self.hold { "hold" } else { "tap" },
+            request_id: lossy(v.get_bytes("request-id")),
+            status: v.get("status").and_then(|s| s.as_i64()).unwrap_or(0),
+            truncated,
+            ts: now(),
+            uri: lossy(v.get_bytes("uri")),
+            x_request_id: v
+                .kvl_bytes("req-headers", "x-request-id")
+                .map(String::from_utf8_lossy),
+        };
+        // full or closed: the event is dropped, never waited for (a
+        // deny still happens)
+        if w.events.try_send(ev.line()).is_err() {
             inc(&w.c.events_dropped);
         }
     }
@@ -812,13 +917,13 @@ impl Sink {
         self.feed(&[&held, data], false)
     }
 
-    /// A tap with an unsupported coding ends unscanned.
+    /// A response with an unsupported coding ends unscanned.
     fn unsupported(&mut self) {
         self.ended = true;
         let c = &self.w.c;
         inc(&c.unsupported);
         // last, as in `end`
-        inc_responses(c);
+        inc_responses(c, self.hold);
     }
 
     /// Decode and scan raw pieces, in order. `engine_cut`: as in
@@ -845,12 +950,17 @@ impl Sink {
             Progress::Stopped => self.end(engine_cut, Outcome::Ok),
             Progress::Done(o) => self.end(engine_cut, o),
         }
-        Flow::Stop
+        match self.verdict() {
+            Some(v) => Flow::Verdict(Box::new(v)),
+            None => Flow::Stop,
+        }
     }
 }
 
-/// A sink the SDK drops without an end: after `Flow::Stop` (counted by
-/// then) or the tap's end before `LAST` (not counted yet: `aborted`).
+/// A sink the SDK drops without an end: after `Flow::Stop` or
+/// `Flow::Verdict` (counted by then) or the stream's end before `LAST`
+/// (an engine ABORT, a held body over `xngin_res_body_max` included; not
+/// counted yet: `aborted`).
 impl Drop for Sink {
     fn drop(&mut self) {
         if !self.ended {
@@ -869,8 +979,8 @@ impl BodySink for Sink {
     }
 
     fn finish(mut self: Box<Self>, truncated: bool) -> Option<Verdict> {
-        // an unsupported coding, empty: a body byte would have stopped
-        // the tap in `feed`, which has no `finish`
+        // an unsupported coding, empty: a body byte would have ended
+        // the response in `feed`, which has no `finish`
         if self.dec.is_none() {
             self.unsupported();
             return None;
@@ -881,10 +991,13 @@ impl BodySink for Sink {
             return None;
         }
         // the body ended inside a magic prefix: identity, and a hit or
-        // the cap found there ends the tap with the engine's flag
+        // the cap found there ends the stream with the engine's flag.
+        // Only a sink without a deny sniffs (see `body_sink`), so that
+        // end is a plain allow
         if let Some(held) = self.sniffing.take() {
-            if matches!(self.feed(&[&held], truncated), Flow::Stop) {
-                return None;
+            debug_assert!(self.deny.is_none(), "a deny sink never sniffs");
+            if !matches!(self.feed(&[&held], truncated), Flow::Continue) {
+                return self.verdict();
             }
         }
         let Some(dec) = &mut self.dec else {
@@ -892,18 +1005,25 @@ impl BodySink for Sink {
         };
         let o = dec.finish(&mut taker(&mut self.cur, &self.list.m, self.w.max_decoded));
         self.end(truncated, o);
-        // a tap: no verdict
-        None
+        // a hit in the decoder's flush: a deny on a held response under
+        // `--action deny`, else a plain allow (a tap never has a deny)
+        self.verdict()
     }
 }
 
 #[async_trait]
 impl AgentHandler for Watch {
     fn body_sink(&self, view: &NotifyView) -> Option<Box<dyn BodySink>> {
-        // taps only: a held response or a request goes to `handle`
-        if view.msg() != "http-response" || !view.is_async() {
+        // responses only, taps and held ones: a request goes to
+        // `early_verdict`
+        if view.msg() != "http-response" {
             return None;
         }
+        let hold = !view.is_async();
+        let deny = match self.0.action {
+            Action::Deny(n) if hold => Some(n),
+            _ => None,
+        };
         // a repeated header is one list (RFC 9110 5.3), which the
         // decoder refuses
         let encoding = view
@@ -925,22 +1045,67 @@ impl AgentHandler for Watch {
             },
             list,
             view: view.clone(),
+            hold,
+            deny,
             dec: decoder(&encoding, self.0.max_decoded),
-            sniffing: encoding.is_empty().then(Vec::new),
+            // a deny goes by the declared coding only: an opaque
+            // download (a .tar.gz without Content-Encoding) is never
+            // denied for what it holds decompressed
+            sniffing: (encoding.is_empty() && deny.is_none()).then(Vec::new),
             encoding,
             got_body: false,
             ended: false,
         }))
     }
 
-    /// Everything without a sink: a held response, a tap without a
-    /// body, a request. Nothing to scan; a tap without a body (the
+    /// Requests are not scanned: one with a body is allowed at its
+    /// NOTIFY, so the engine sends no BODY frames and nothing is
+    /// buffered here.
+    async fn early_verdict(&self, req: &Request) -> Option<Verdict> {
+        (req.msg == "http-request").then(Verdict::allow)
+    }
+
+    /// Everything without a sink: a response without a body, a request
+    /// without one. Nothing to scan; a response without a body (the
     /// engine sends a `Content-Length: 0` one as a NOTIFY without
     /// `HAS_BODY`) is counted as an empty body is in [`Sink::finish`].
     async fn handle(&self, req: &Request) -> Verdict {
-        if req.msg == "http-response" && req.async_mode {
+        if req.msg == "http-response" {
             self.0.header_only(req);
         }
         Verdict::allow()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The derived line reads as `json_line` of the same fields in a
+    /// `serde_json::Map`: the fields are declared sorted.
+    #[test]
+    fn event_fields_sorted() {
+        let mut ev = Event {
+            action: "deny",
+            client_ip: Some("2001:db8::1".parse().unwrap()),
+            ct: "text/html".into(),
+            encoding: "gzip",
+            full_body: true,
+            host: "h\u{e9}\"x".into(),
+            kind: "pm",
+            matched: "Fatal\u{2028}error",
+            method: "GET".into(),
+            mode: "hold",
+            request_id: "rid\t1".into(),
+            status: 500,
+            truncated: true,
+            ts: 1.5,
+            uri: "/p?x=\u{85}".into(),
+            x_request_id: Some("req-\u{2029}".into()),
+        };
+        let want = |ev: &Event| json_line(&serde_json::to_value(ev).unwrap());
+        assert_eq!(ev.line(), want(&ev));
+        (ev.client_ip, ev.x_request_id, ev.ts) = (None, None, f64::NAN);
+        assert_eq!(ev.line(), want(&ev));
     }
 }

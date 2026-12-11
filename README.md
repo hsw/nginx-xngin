@@ -216,7 +216,8 @@ copy. Goroutines a handler starts itself are not covered.
 The Rust SDK (`agents/rust/`) exposes the same surface, plus
 streaming body sinks for every stream with a body (blocking requests,
 async steps, held responses and response taps; a sink can answer
-before the body ends) and a separate tap budget (a
+before the body ends), a separate tap budget and `ServerStats`
+counters and gauges for its conns, streams and taps (a
 panicking Rust `handle` ends its stream with no verdict: under
 blocking inspection the engine's `xngin_fail` decides, an async
 request proceeds anyway; a panicking body sink ends a blocking stream
@@ -407,7 +408,7 @@ and patch-free TLS/TCP/h2/h3 fingerprint visibility.
 | `module/` | the nginx module (C) and `prometheus_xngin.conf` (Angie Prometheus template) |
 | `ssl-fingerprint/` | standalone patch-free JA4/h2 fingerprint module pair — phuslu/nginx-ssl-fingerprint parity without source patches |
 | `agents/go/` | `xngin-go` SDK + **edge-guard** (IP ACL + rate limit) and **ja4-fp** (JA4 fingerprint → headers + vars) agents |
-| `agents/rust/` | `xngin-rs` SDK + **mini-waf** (regex rules + anomaly score), **crs-waf** (OWASP CRS via `zentinel-modsec`, per-vhost rulesets), **leak-watch** (phrase/regex search in async response taps, JSONL events, never blocks) and **sink-gate** (body-sink example: denies on a marker before the body ends) agents |
+| `agents/rust/` | `xngin-rs` SDK + **mini-waf** (regex rules + anomaly score), **crs-waf** (OWASP CRS via `zentinel-modsec`, per-vhost rulesets), **leak-watch** (phrase/regex search in response taps and held responses, JSONL events, Prometheus `/metrics`; logs by default, `--action deny` blocks held responses) and **sink-gate** (body-sink example: denies on a marker before the body ends) agents |
 | `test/` | pytest harness, scriptable stub agent (3rd impl), conformance vectors, benches, fuzz targets |
 | `packaging/` | `dist` workflow driver — per-distro container builds, smoke validation, .deb/.rpm/.apk packaging |
 | `docs/` | architecture, latency analysis, benchmarks, config reference, metrics, examples, multi-vhost policies, packaging |

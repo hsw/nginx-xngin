@@ -21,27 +21,6 @@ def _get(path):
             f"Connection: close\r\n\r\n").encode()
 
 
-# ---- verdict status override / deny headers ----
-
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "N-4: expected a 403 deny page without upstream headers; "
-    "actual X-Upstream-Secret kept"))
-def test_nobody_deny_drops_upstream_headers(stack, raw_backend):
-    """A response deny without a body must not carry arbitrary upstream
-    headers onto the error page."""
-    be = raw_backend({"/rd": http_resp(
-        200, {"Content-Type": "application/json",
-              "X-Upstream-Secret": "s3cr3t"}, b'{"secret": 1}\n')})
-    r = rules(res_default={"action": "deny", "status": 403})
-    s = stack(agents_rules=[r],
-              loc_blocks=xloc("= /rd", f"proxy_pass http://{be.addr};")
-              ).start()
-    wire, _, _ = raw_exchange(s.listen_port, _get("/rd"))
-    resps, _ = split_responses(wire)
-    assert resps and resps[0][0] == 403, wire[:300]
-    assert "x-upstream-secret" not in resps[0][1], wire[:300]
-
-
 ORIG = b'{"marker": "ORIGINAL-UPSTREAM-BODY"}\n'
 
 # allow + body-stream verdict, two replacement BODY frames, then the

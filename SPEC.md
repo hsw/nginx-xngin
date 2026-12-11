@@ -602,7 +602,12 @@ The response VERDICT uses the same fields as §4.3 with these differences:
   stream a replacement body back via BODY frames (§4.2).
 - `action deny`: the held response is discarded; the engine emits
   `status` (default 403) + `body`/`content-type` exactly like a request
-  deny. `redirect` behaves likewise.
+  deny. `redirect` behaves likewise. Without a `body`, nginx's error
+  page for `status` (or the location's `error_page` for it) answers.
+  Either answer carries none of the upstream's headers, as with
+  `proxy_intercept_errors`: only the verdict's own `res-hdr-set` and
+  that of the request verdict apply (the latter does not follow an
+  `error_page` hop).
 - `hdr-set`/`hdr-unset`/`req-body`/`cache-ttl` are meaningless here —
   the upstream exchange is over — and are ignored.
 - `reason`/`score` update `$xngin_reason`/`$xngin_score` for the log.
@@ -611,10 +616,13 @@ Timeout/error policy follows `xngin_fail`: `open` releases the buffered
 response while no valid response verdict voided it (a
 `body-stream` replacement that then fails gets the `503` under either
 mode, §6), `close` emits 503 (headers haven't been sent yet, so this
-is still possible — unlike mid-stream failures). A verdict the engine
-rejects (`$xngin_error` `proto`: a missing or unknown `action`, a
-`redirect` without a usable `location`) does not void the original: under
-`open` it passes, whatever `res-body` or `body-stream` the verdict
+is still possible — unlike mid-stream failures). The 503 carries none
+of the upstream's headers, nor those of a response verdict whose
+answer failed; the request verdict's `res-hdr-set` still applies,
+except for the representation headers the 503 does not have. A
+verdict the engine rejects (`$xngin_error` `proto`: a missing or
+unknown `action`, a `redirect` without a usable `location`) does not
+void the original: under `open` it passes, whatever `res-body` or `body-stream` the verdict
 carries (its `res-hdr-set`/`res-hdr-unset` still apply). A missing
 `action` is no `deny 500` here, unlike on the request stream (§4.3).
 
@@ -799,6 +807,14 @@ engine connect → ENGINE_HELLO → AGENT_HELLO → READY
   that gets the `503` too.
 - `res-hdr-set` / `res-hdr-unset`: applied to the downstream response headers
   before they reach the client (works in both blocking and ASYNC modes).
+  A `res-hdr-set` of `content-length` or `transfer-encoding` is ignored
+  and logged at `warn`, from any verdict and on a cached replay: nginx
+  frames the body it sends, and an agent value would desync the
+  client's connection. `hdr-set` refuses the same names on the request
+  side. A `res-hdr-set` name that is not an RFC 9110 field-name token
+  (whitespace, a control, a separator, a non-ASCII byte) is ignored and
+  logged at `warn` too: it would be malformed on the wire, and a
+  lenient client may read `Content-Length ` as `Content-Length`.
 - `res-body`: the upstream request still runs; the response body is replaced
   with this value as it streams to the client (Content-Length/ETag cleared).
   For agent-driven *inspection* of the real response body, see `http-response`

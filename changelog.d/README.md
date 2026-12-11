@@ -10,7 +10,11 @@ longer collide.
 ## Adding an entry
 
 Create `changelog.d/<name>.<category>.md` — `<name>` is usually the PR
-or issue number, `<category>` one of:
+or issue number, `<category>` one of the table below. The name must
+not match the fuzzing artifact globs in `.gitignore` (`crash-*`,
+`leak-*`, `timeout-*`, `oom-*`): git silently ignores such a file, so
+`leak-watch.added.md` would never be committed. Check with
+`git check-ignore -v changelog.d/<file>`.
 
 | category    | lands under             |
 | ----------- | ----------------------- |
@@ -18,6 +22,10 @@ or issue number, `<category>` one of:
 | `added`     | `### Added`             |
 | `changed`   | `### Changed`           |
 | `fixed`     | `### Fixed`             |
+
+A name other than a number must not start with `crash-`, `leak-`,
+`timeout-` or `oom-`: `.gitignore` ignores fuzzer output by those
+prefixes anywhere in the tree, so such a fragment is never committed.
 
 A fragment holds one or more bullets, each a `- ` line followed by
 indented continuation lines, exactly as entries read in `CHANGELOG.md`
