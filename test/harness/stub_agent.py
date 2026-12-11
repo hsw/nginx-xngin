@@ -39,6 +39,8 @@ held so far go out right after the raw bytes. held_after: the verdicts
 held so far go out after this one (and its after_hex), not before.
 body_delay_ms (with hold and stream_body): the BODY frame goes out
 that long after its held verdict is released, in a write of its own.
+verdict2 (request rules, early ones too): a second VERDICT on the
+same stream right after the first, before any stream_body frame.
 early (NOTIFY with a body): the verdict goes out on the NOTIFY;
 early "body": on the first BODY frame that is not the last one.
 
@@ -248,7 +250,9 @@ def msg_match(st, m, header_key):
 
 def build_verdict(v):
     payload = bytearray()
-    payload += xnap.enc_kv("action", v.get("action", "allow"))
+    if v.get("action", "allow") is not None:
+        # "action": None leaves the field out (a protocol error)
+        payload += xnap.enc_kv("action", v.get("action", "allow"))
     if "status" in v:
         payload += xnap.enc_kv("status", xnap.Raw(
             xnap.VT_INT32, xnap.enc_svarint(v["status"])))
@@ -633,8 +637,13 @@ class Conn:
             await asyncio.sleep(behavior["delay_ms"] / 1000)
         stats.verdicts += 1
         payload = build_verdict(verdict)
+        second = b""
+        if behavior.get("verdict2"):
+            second = xnap.enc_frame(xnap.FT_VERDICT, xnap.FL_FIN, sid, 0,
+                                    build_verdict(behavior["verdict2"]))
         return (xnap.enc_frame(xnap.FT_VERDICT, xnap.FL_FIN, sid, 0,
                                payload)
+                + second
                 + self.enc_stream_body(sid, behavior))
 
     def enc_controls(self, controls):
@@ -733,6 +742,10 @@ class Conn:
         if behavior.get("hold") and behavior.get("body_delay_ms"):
             self.held_later.append((behavior["body_delay_ms"], body))
             body = b""
+        if behavior.get("verdict2"):
+            payload2 = build_verdict(behavior["verdict2"])
+            body = xnap.enc_frame(xnap.FT_VERDICT, xnap.FL_FIN, sid, 0,
+                                  payload2) + body
         out = (xnap.enc_frame(xnap.FT_VERDICT, xnap.FL_FIN, sid, 0,
                               payload)
                + body

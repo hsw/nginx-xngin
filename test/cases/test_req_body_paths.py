@@ -1,10 +1,12 @@
 """Request-body paths outside the plain single-request upload: a
 subrequest that inherits the parent's body headers, a sequential chain
-where every step streams a body replacement, an error_page hop after
-nginx failed the body read part-way, a hop that replaces a body whose
-read is still open, a chunked body over the cap in a chain, an agent
-that dies while the body streams to it, and a chain step that fails
-before it sends anything.
+where every step streams a body replacement, a second VERDICT while a
+streamed replacement is due and other failures of a committed
+replacement, an error_page hop after nginx failed the body read
+part-way, a hop that replaces a body whose read is still open, a
+chunked body over the cap in a chain, an agent that dies while the
+body streams to it, and a chain step that fails before it sends
+anything.
 """
 
 import json
@@ -179,6 +181,366 @@ def test_chained_streamed_replacements_cap_counts_each_step(stack):
                             headers={"content-type": "text/plain"})
     assert st == 200
     assert json.loads(body)["body"] == "B" * 12
+
+
+# ---- a committed request-body replacement that fails ----
+# A body-stream verdict voids the original body.  Once it is accepted,
+# whatever ends the replacement before its LAST (xngin_timeout between
+# frames, the agent conn lost, a replacement over xngin_body_max, a
+# second VERDICT) answers the fail-close 503 under fail open too: the
+# original body never goes upstream, and a chain stops there.
+
+def _commit_rules(behavior, verdict=None):
+    return {"default": {"action": "allow"}, "rules": [
+        {"match": {"uri_contains": "/p"},
+         "verdict": verdict or {"action": "allow", "body_stream": True},
+         "behavior": behavior}]}
+
+
+def _commit_stack(stack, behavior, fail="open", extra="", verdict=None,
+                  **kw):
+    return stack(agents_rules=[_commit_rules(behavior, verdict)],
+                 fail=fail, loglevel="info", loc_blocks=PLAIN,
+                 loc_extra="xngin_body_inspect on; xngin_body_replace on; "
+                           + extra, **kw).start()
+
+
+def _fails_closed(s, st, body, err, h0, fail="open"):
+    """the fail-close 503 answered, logged with *err*; the upstream
+    never saw the request; under fail open error.log says it was
+    overridden"""
+    assert st == 503, body[:200]
+    assert b"REPLACED" not in body, body[:200]
+    want = f"503 act="
+
+    def logged(log):
+        return any(ln.startswith(want) and f"err={err} " in ln + " "
+                   for ln in log.splitlines())
+    log = s.wait_log(logged)
+    assert logged(log), log
+    if fail == "open":
+        assert "fail open overridden" in s.error_log(), \
+            s.error_log()[-2000:]
+    assert hits(s) == h0, "the original body went upstream"
+
+
+def _post(s, path=b"/p", body=b"original"):
+    return s.request(path.decode(), method="POST", data=body,
+                     headers={"content-type": "text/plain"})
+
+
+FAILED_REPL = {
+    # the agent never streams the replacement: xngin_timeout
+    "stall": ({}, "timeout", {"timeout": "500ms"}, ""),
+    # the replacement is over xngin_body_max
+    "over-cap": ({"stream_body": "REPLACED" * 512}, "repl-too-big", {},
+                 "xngin_body_max 1k;"),
+}
+
+
+@pytest.mark.parametrize("how", list(FAILED_REPL))
+def test_failed_req_replacement_fails_closed(stack, how):
+    behavior, err, kw, extra = FAILED_REPL[how]
+    s = _commit_stack(stack, behavior, extra=extra, **kw)
+    h0 = hits(s)
+    st, _, body = _post(s)
+    _fails_closed(s, st, body, err, h0)
+
+
+def _raw_post(s, whole=False):
+    """a POST of /p with an 8-byte body, its second half held back
+    unless *whole*; the socket"""
+    sock = socket.create_connection(("127.0.0.1", s.listen_port), 5)
+    sock.settimeout(5)
+    sock.sendall(b"POST /p HTTP/1.1\r\nHost: x\r\nConnection: close\r\n"
+                 b"Content-Type: text/plain\r\nContent-Length: 8\r\n\r\n"
+                 + (b"original" if whole else b"orig"))
+    return sock
+
+
+def _read_all(sock):
+    buf = b""
+    while True:
+        data = sock.recv(65536)
+        if not data:
+            break
+        buf += data
+    sock.close()
+    resps, _ = split_responses(buf)
+    assert len(resps) == 1, buf[:300]
+    return resps[0]
+
+
+def _agent_gone(s):
+    conns = stacklib.poll(
+        lambda: s.status()["groups"][0]["agents"][0]["conns"],
+        lambda cs: not any(x["ready"] for x in cs), 5)
+    assert not any(x["ready"] for x in conns), conns
+
+
+@pytest.mark.parametrize("mid_upload", [False, True])
+def test_conn_lost_during_req_replacement_fails_closed(stack, mid_upload):
+    """the agent conn is lost after the body-stream verdict, before the
+    replacement's LAST: with the whole body read (the stream is not
+    replayed: fail policy at once), or with the verdict landing while
+    the upload is in flight (the policy applies once the upload is
+    in)"""
+    s = _commit_stack(stack, {"early": True} if mid_upload else {},
+                      timeout="5s")
+    h0 = hits(s)
+    sock = _raw_post(s, whole=not mid_upload)
+    a = s.agents[0]
+    st = wait_stats(a, lambda d: d.get("verdicts", 0) >= 1)
+    assert st.get("verdicts", 0) >= 1, st
+    a.kill()
+    _agent_gone(s)
+    if mid_upload:
+        sock.sendall(b"inal")
+    code, _, body = _read_all(sock)
+    _fails_closed(s, code, body, "down", h0)
+
+
+@pytest.mark.parametrize("second", ["allow", "deny"])
+@pytest.mark.parametrize("fail", ["close", "open"])
+def test_second_verdict_during_req_replacement(stack, fail, second):
+    """a body-stream verdict, then a second VERDICT on the same stream
+    before the replacement's LAST: a protocol error (err=proto), never
+    applied as a verdict.  The agent gets an ABORT for the stream and
+    the fail-close 503 answers under either fail mode: a second deny
+    under fail open must not turn into the original body going
+    upstream, a second allow's hdr-set is not applied.  The next
+    request is served on the same agent conn"""
+    v2 = ({"action": "allow", "hdr_set": {"x-second": "1"}}
+          if second == "allow" else {"action": "deny", "status": 403})
+    s = _commit_stack(stack, {"verdict2": v2,
+                              "stream_body": "REPLACED-REQ-BODY"},
+                      fail=fail)
+    conns = s.agents[0].fresh_stats()["conns"]
+    h0 = hits(s)
+    st, _, body = _post(s)
+    assert st == 503, body[:200]
+    assert b"REPLACED-REQ-BODY" not in body, body[:200]
+
+    def logged(log):
+        return any(ln.startswith("503 act=") and "err=proto" in ln
+                   for ln in log.splitlines())
+    log = s.wait_log(logged)
+    assert logged(log), log
+    assert hits(s) == h0, "the request went upstream"
+    assert "request verdict from" in s.error_log()
+    assert "during a streamed replacement" in s.error_log()
+    if fail == "open":
+        assert "fail open overridden" in s.error_log()
+    st_ = wait_stats(s.agents[0], lambda d: d["aborts"] >= 1)
+    assert st_.get("aborts", 0) == 1, st_
+    st, _, body = s.request("/ok", method="POST", data=b"next",
+                            headers={"content-type": "text/plain"})
+    assert st == 200 and json.loads(body)["body"] == "next"
+    assert s.agents[0].fresh_stats()["conns"] == conns, "agent reconnected"
+
+
+def test_second_verdict_mid_upload_fails_closed(stack):
+    """the body-stream verdict lands while the upload is in flight and
+    carries a req-body too; a second VERDICT then fails the stream
+    (fail open).  Neither the req-body (the streamed body supersedes
+    it) nor the original body goes upstream: the 503 answers"""
+    s = _commit_stack(stack, {"early": True,
+                              "verdict2": {"action": "allow"}},
+                      verdict={"action": "allow", "body_stream": True,
+                               "req_body": "VERDICT-BODY"})
+    h0 = hits(s)
+    sock = _raw_post(s)
+    # both verdicts land while the rest of the body is held back
+    st = wait_stats(s.agents[0], lambda d: d["aborts"] >= 1)
+    assert st.get("aborts", 0) == 1, st
+    sock.sendall(b"inal")
+    code, _, body = _read_all(sock)
+    assert b"VERDICT-BODY" not in body, body[:200]
+    _fails_closed(s, code, body, "proto", h0)
+    assert "during a streamed replacement" in s.error_log()
+
+
+def test_uncaptured_req_replacement_fails_closed(stack):
+    """xngin_body_inspect off: the engine does not capture the body, so
+    a streamed replacement that completes cannot be put in place.  The
+    verdict voided the original all the same: the 503 answers
+    ($xngin_error repl) instead of the original body going upstream"""
+    rules = _commit_rules({"stream_body": "REPLACED-REQ-BODY"})
+    s = stack(agents_rules=[rules], fail="open", loglevel="info",
+              loc_blocks=PLAIN, loc_extra="xngin_body_replace on;").start()
+    h0 = hits(s)
+    st, _, body = _post(s)
+    _fails_closed(s, st, body, "repl", h0)
+    assert "cannot be applied" in s.error_log()
+
+
+FALLBACK = ("location = /__hits__ { proxy_pass http://backend; }\n"
+            "location @fallback { proxy_pass http://backend; }\n")
+
+COMMITTED_FAILS = {
+    # the whole body is in when the replacement stalls: xngin_timeout
+    "stall": ({}, "xngin_body_inspect on; ", {"timeout": "500ms"}, False),
+    # the conn is lost while the upload is in flight: body_post decides
+    "lost-mid-upload": ({"early": True}, "xngin_body_inspect on; ",
+                        {"timeout": "5s"}, True),
+    # the body was never captured: the replacement cannot be put in
+    "uncaptured": ({"stream_body": "REPLACED-REQ-BODY"},
+                   "xngin_body_inspect off; ", {}, False),
+}
+
+@pytest.mark.parametrize("fail", ["close", "open"])
+@pytest.mark.parametrize("how", list(COMMITTED_FAILS))
+def test_committed_fail_error_page_gets_no_original_body(stack, how, fail):
+    """`error_page 503 = @fallback` with a proxy_pass there: a failed
+    committed replacement answers the 503 as it is, and the hop never
+    takes the body the agent voided to an upstream"""
+    behavior, inspect, kw, mid_upload = COMMITTED_FAILS[how]
+    s = stack(agents_rules=[_commit_rules(behavior)], fail=fail,
+              loglevel="info", loc_blocks=FALLBACK,
+              loc_extra=inspect + "xngin_body_replace on; "
+                        "error_page 503 = @fallback;", **kw).start()
+    h0 = hits(s)
+    sock = _raw_post(s, whole=not mid_upload)
+    if how == "lost-mid-upload":
+        a = s.agents[0]
+        st = wait_stats(a, lambda d: d.get("verdicts", 0) >= 1)
+        assert st.get("verdicts", 0) >= 1, st
+        a.kill()
+        _agent_gone(s)
+        sock.sendall(b"inal")
+    code, _, body = _read_all(sock)
+    assert code == 503, (code, body[:300])
+    assert b"orig" not in body, body[:300]
+    assert hits(s) == h0, "error_page took the original body upstream"
+
+
+def test_committed_fail_mid_read_413_gets_no_hop(stack):
+    """an early body-stream verdict, then the chunked upload grows past
+    xngin_body_max: the 413 answers as it is, and `error_page 413 =
+    @fallback` does not take the body read so far to an upstream"""
+    s = stack(agents_rules=[_commit_rules({"early": True})],
+              fail="open", loglevel="info", loc_blocks=FALLBACK,
+              loc_extra="xngin_body_inspect on; xngin_body_replace on; "
+                        "xngin_body_max 1k; error_page 413 = @fallback;",
+              timeout="5s").start()
+    h0 = hits(s)
+    sock = socket.create_connection(("127.0.0.1", s.listen_port), 5)
+    sock.settimeout(5)
+    sock.sendall(b"POST /p HTTP/1.1\r\nHost: x\r\nConnection: close\r\n"
+                 b"Content-Type: text/plain\r\n"
+                 b"Transfer-Encoding: chunked\r\n\r\n" + chunk(b"orig"))
+    st = wait_stats(s.agents[0], lambda d: d.get("verdicts", 0) >= 1)
+    assert st.get("verdicts", 0) >= 1, st
+    try:
+        sock.sendall(chunk(b"x" * 2000) + b"0\r\n\r\n")
+    except OSError:
+        pass
+    code, _, body = _read_all(sock)
+    assert code == 413, (code, body[:300])
+    assert b"orig" not in body, body[:300]
+    assert hits(s) == h0, "error_page took the original body upstream"
+
+
+@pytest.mark.parametrize("fail", ["close", "open"])
+def test_committed_fail_mid_upload_not_offered_to_response(stack, fail):
+    """the request agent's conn is lost after an early body-stream
+    verdict, mid-upload: the 503 body_post decides is
+    the module's own answer, so a healthy response agent never gets it
+    and cannot rewrite it"""
+    req = _commit_rules({"early": True})
+    resp = {"default": {"action": "allow"}, "rules": [], "res_rules": [],
+            "res_default": {"action": "deny", "status": 418,
+                            "body": "REWRITTEN"}}
+    s = stack(agents_rules=[req, resp], fail=fail, loglevel="info",
+              extra_groups={"areq": [0], "resp": [1]},
+              loc_group="xngin_group areq;", loc_blocks=PLAIN,
+              loc_extra="xngin_body_inspect on; xngin_body_replace on; "
+                        "xngin_response on; xngin_response_group resp;",
+              timeout="5s").start()
+    h0 = hits(s)
+    sock = _raw_post(s)
+    a = s.agents[0]
+    st = wait_stats(a, lambda d: d.get("verdicts", 0) >= 1)
+    assert st.get("verdicts", 0) >= 1, st
+    a.kill()
+    # the engine sees the conn close at once (EOF on its socket)
+    time.sleep(1.0)
+    sock.sendall(b"inal")
+    code, _, body = _read_all(sock)
+    assert b"REWRITTEN" not in body, (code, body[:200])
+    _fails_closed(s, code, body, "down", h0, fail)
+    time.sleep(0.7)
+    assert s.agents[1].fresh_stats().get("res_notifies", 0) == 0
+
+
+@pytest.mark.parametrize("fail", ["close", "open"])
+def test_req_replacement_stall_mid_upload_times_out(stack, fail):
+    """an early body-stream verdict, then no replacement frame, while
+    the client is slow to send the rest: xngin_timeout still bounds the
+    replacement (the agent gets its ABORT and the slot goes before the
+    upload ends), and the 503 answers once the upload is in"""
+    s = _commit_stack(stack, {"early": True}, fail=fail, timeout="300ms")
+    h0 = hits(s)
+    sock = _raw_post(s)
+    a = s.agents[0]
+    st = wait_stats(a, lambda d: d.get("verdicts", 0) >= 1)
+    assert st.get("verdicts", 0) >= 1, st
+    # the upload is still in flight: well past xngin_timeout
+    st = wait_stats(a, lambda d: d.get("aborts", 0) >= 1)
+    assert st.get("aborts", 0) == 1, st
+    sock.sendall(b"inal")
+    code, _, body = _read_all(sock)
+    _fails_closed(s, code, body, "timeout", h0, fail)
+
+
+def test_chain_stops_after_failed_req_replacement(stack):
+    """step 1 answers body-stream and never streams the replacement:
+    xngin_timeout fails the step.  Its decision voided the original
+    body, so fail open does not move the chain on: step 2 would inspect
+    and could pass the original.  The 503 answers and step 2 is never
+    notified"""
+    step1 = {"default": {"action": "allow", "body_stream": True,
+                         "req_body": "STEP1-BODY"},
+             "rules": []}
+    step2 = {"default": {"action": "allow", "hdr_set": {"x-step2": "1"}},
+             "rules": []}
+    s = stack(agents_rules=[step1, step2], fail="open", timeout="500ms",
+              loglevel="info", loc_blocks=PLAIN,
+              extra_groups={"s1": [0], "s2": [1]},
+              loc_group="xngin_group s1;\n            xngin_group s2;",
+              loc_extra="xngin_body_inspect on; "
+                        "xngin_body_replace on;").start()
+    h0 = hits(s)
+    st, _, body = _post(s)
+    assert b"STEP1-BODY" not in body, body[:200]
+    _fails_closed(s, st, body, "timeout", h0)
+    assert s.agents[1].fresh_stats().get("notifies", 0) == 0
+    assert "during a streamed replacement" not in s.error_log()
+
+
+def test_chain_step_after_completed_req_replacement_fails_open(stack):
+    """step 1 streams its replacement to the end; step 2 then times out
+    under fail open.  The replacement is in place, so fail open passes
+    it upstream: the committed decision ended with the replacement"""
+    step1 = {"default": {"action": "allow"}, "rules": [
+        {"match": {"uri_contains": "/p"},
+         "verdict": {"action": "allow", "body_stream": True},
+         "behavior": {"stream_body": "STEP1-REPLACED"}}]}
+    step2 = {"default": {"action": "allow"}, "rules": [
+        {"match": {"uri_contains": "/p"}, "verdict": {"action": "allow"},
+         "behavior": {"drop": True}}]}
+    s = stack(agents_rules=[step1, step2], fail="open", timeout="500ms",
+              loglevel="info",
+              extra_groups={"s1": [0], "s2": [1]},
+              loc_group="xngin_group s1;\n            xngin_group s2;",
+              loc_extra="xngin_body_inspect on; "
+                        "xngin_body_replace on;").start()
+    st, _, body = _post(s)
+    assert st == 200, body[:200]
+    assert json.loads(body)["body"] == "STEP1-REPLACED"
+    assert "fail open overridden" not in s.error_log()
+    log = s.wait_log("err=timeout")
+    assert "err=timeout" in log, log
 
 
 # ---- error_page hop after a failed body read ----
@@ -1413,16 +1775,15 @@ def test_read_body_streams_forwards_and_replaces(stack, mode, steps):
         assert lasts[1] == "STREAMED-REPL", str(lasts[1])[:80]
 
 
-def test_chained_declared_over_cap_pass_ignores_replacement(stack):
+def test_chained_declared_over_cap_pass_fails_replacement(stack):
     """A two-step chain does not stream a capped prefix of a declared
     over-cap body under xngin_body_uninspectable pass: each step gets
     a headers-only NOTIFY flagged body-truncated (the chunked form is
     read and sent from rb->bufs, see
     test_chained_chunked_body_over_cap_pass).  A body-stream verdict
-    then has no captured body to replace: the engine logs it and the
-    original goes upstream.  This pins the current behaviour; whether
-    an explicit replacement should apply there (or fail the step) is
-    still open."""
+    then has no captured body to replace: the replacement is committed
+    but cannot be applied, so the request fails closed (503) and the
+    original never goes upstream."""
     s = stack(agents_rules=[_stream_repl("STREAMED-REPL", uri="/repl")] * 2,
               extra_groups={"s1": [0], "s2": [1]},
               loc_group="xngin_group s1;\n            xngin_group s2;",
@@ -1441,7 +1802,8 @@ def test_chained_declared_over_cap_pass_ignores_replacement(stack):
         assert not stats.get("last_body"), stats
     st, _, got = s.request("/repl", method="POST", data=READ_BODY,
                            headers={"content-type": "text/plain"})
-    assert st == 200
-    assert json.loads(got)["body"] == READ_BODY.decode()
-    assert "req-body ignored, request body not captured" \
-        in s.error_log()
+    assert st == 503
+    assert READ_BODY not in got
+    log = s.error_log()
+    assert "req-body ignored, request body not captured" in log
+    assert "replacement cannot be applied, failing the request" in log

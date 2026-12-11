@@ -442,6 +442,131 @@ ngx_xnap_kv_reserved(ngx_log_t *log, ngx_str_t *name, ngx_xnap_val_t *v)
 }
 
 
+/*
+ * VERDICT fields (SPEC §4.3): each name with the value types it counts
+ * as.  The decoder fills v.s for STR, BIN, KVL, IPV4 and IPV6 and v.u
+ * for UINT and a STRLIST's item count, so only the type tells what the
+ * agent sent.  The request, response and async-log parsers all look a
+ * field up here and apply it by id; what a field does stays theirs
+ */
+#define XNAP_VT_M(t)        (1u << (t))
+#define XNAP_VM_STRING      (XNAP_VT_M(XNAP_VT_STR) | XNAP_VT_M(XNAP_VT_BIN))
+#define XNAP_VM_INT         (XNAP_VT_M(XNAP_VT_INT32)                        \
+                             | XNAP_VT_M(XNAP_VT_INT64))
+#define XNAP_VM_UINT        (XNAP_VT_M(XNAP_VT_UINT32)                       \
+                             | XNAP_VT_M(XNAP_VT_UINT64))
+#define XNAP_VM_BOOL        (XNAP_VT_M(XNAP_VT_TRUE) | XNAP_VT_M(XNAP_VT_FALSE))
+
+typedef struct {
+    ngx_str_t   name;
+    ngx_uint_t  id;
+    uint32_t    types;
+} ngx_xnap_vfield_t;
+
+static ngx_xnap_vfield_t  ngx_xnap_vfields[] = {
+    { ngx_string("action"),        XNAP_VF_ACTION,        XNAP_VM_STRING },
+    { ngx_string("status"),        XNAP_VF_STATUS,        XNAP_VM_INT },
+    { ngx_string("body"),          XNAP_VF_BODY,          XNAP_VM_STRING },
+    { ngx_string("content-type"),  XNAP_VF_CONTENT_TYPE,  XNAP_VM_STRING },
+    { ngx_string("location"),      XNAP_VF_LOCATION,      XNAP_VM_STRING },
+    { ngx_string("hdr-set"),       XNAP_VF_HDR_SET,
+      XNAP_VT_M(XNAP_VT_KVL) },
+    { ngx_string("hdr-unset"),     XNAP_VF_HDR_UNSET,
+      XNAP_VT_M(XNAP_VT_STRLIST) },
+    { ngx_string("req-body"),      XNAP_VF_REQ_BODY,      XNAP_VM_STRING },
+    { ngx_string("res-hdr-set"),   XNAP_VF_RES_HDR_SET,
+      XNAP_VT_M(XNAP_VT_KVL) },
+    { ngx_string("res-hdr-unset"), XNAP_VF_RES_HDR_UNSET,
+      XNAP_VT_M(XNAP_VT_STRLIST) },
+    { ngx_string("res-body"),      XNAP_VF_RES_BODY,      XNAP_VM_STRING },
+    { ngx_string("vars"),          XNAP_VF_VARS,
+      XNAP_VT_M(XNAP_VT_KVL) },
+    { ngx_string("cache-key"),     XNAP_VF_CACHE_KEY,     XNAP_VM_STRING },
+    { ngx_string("cache-ttl"),     XNAP_VF_CACHE_TTL,     XNAP_VM_UINT },
+    { ngx_string("reason"),        XNAP_VF_REASON,        XNAP_VM_STRING },
+    { ngx_string("score"),         XNAP_VF_SCORE,         XNAP_VM_INT },
+    { ngx_string("body-stream"),   XNAP_VF_BODY_STREAM,
+      XNAP_VM_BOOL | XNAP_VM_UINT },
+};
+
+
+/*
+ * The id of a VERDICT entry, or XNAP_VF_NONE when it is to be skipped:
+ * a name the table does not know, a value of a reserved type, or a
+ * known field of another type than its own.  A skipped entry neither
+ * sets nor clears its field, so an earlier entry of the same name
+ * stands (duplicates are legal)
+ */
+ngx_uint_t
+ngx_xnap_verdict_field(ngx_log_t *log, ngx_str_t *name, ngx_xnap_val_t *v)
+{
+    ngx_uint_t          i;
+    ngx_xnap_vfield_t  *f;
+
+    if (ngx_xnap_kv_reserved(log, name, v)) {
+        return XNAP_VF_NONE;
+    }
+
+    for (i = 0; i < sizeof(ngx_xnap_vfields) / sizeof(ngx_xnap_vfields[0]);
+         i++)
+    {
+        f = &ngx_xnap_vfields[i];
+
+        if (f->name.len != name->len
+            || ngx_memcmp(f->name.data, name->data, name->len) != 0)
+        {
+            continue;
+        }
+
+        if (f->types & XNAP_VT_M(v->type)) {
+            return f->id;
+        }
+
+        ngx_log_debug2(NGX_LOG_DEBUG_HTTP, log, 0,
+                       "xngin: verdict field \"%V\" of type 0x%02xd "
+                       "skipped", name, (int) v->type);
+
+        return XNAP_VF_NONE;
+    }
+
+    return XNAP_VF_NONE;
+}
+
+
+/* a verdict's action (a string-typed `action` entry) as one of the
+   three the engine knows, XNAP_ACT_NONE for any other value */
+ngx_uint_t
+ngx_xnap_action(ngx_str_t *a)
+{
+    if (a->len == 5 && ngx_memcmp(a->data, "allow", 5) == 0) {
+        return XNAP_ACT_ALLOW;
+    }
+    if (a->len == 4 && ngx_memcmp(a->data, "deny", 4) == 0) {
+        return XNAP_ACT_DENY;
+    }
+    if (a->len == 8 && ngx_memcmp(a->data, "redirect", 8) == 0) {
+        return XNAP_ACT_REDIRECT;
+    }
+    return XNAP_ACT_NONE;
+}
+
+
+/* $xngin_action for a known action: the engine's own copy of the name,
+   never the agent's bytes; empty for XNAP_ACT_NONE */
+ngx_str_t *
+ngx_xnap_action_name(ngx_uint_t act)
+{
+    static ngx_str_t  names[] = {
+        ngx_null_string,
+        ngx_string("allow"),
+        ngx_string("deny"),
+        ngx_string("redirect"),
+    };
+
+    return &names[act <= XNAP_ACT_REDIRECT ? act : XNAP_ACT_NONE];
+}
+
+
 ngx_int_t
 ngx_xnap_rbuf_strlist_next(ngx_xnap_rbuf_t *rb, ngx_str_t *s)
 {
