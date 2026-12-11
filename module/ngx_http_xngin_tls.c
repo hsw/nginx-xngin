@@ -1808,15 +1808,18 @@ ngx_http_xngin_tls_hooked(ngx_http_core_srv_conf_t *cscf)
    once per (server, addr) at config load: postconfiguration runs once
    per parse (`nginx -t`, start, reload), never in workers.  cmcf->ports
    already holds every addr with its default server and server list
-   here, as in ngx_http_ssl_module's own postconfiguration check. */
+   here, as in ngx_http_ssl_module's own postconfiguration check.
+   A hooked default server still decides capture by its own inspect
+   flags (h->tlsfp / h->h2fp): a vhost's inspect flag the default
+   server lacks is dead too, and gets its own line. */
 static void
-ngx_http_xngin_tls_warn_unhooked(ngx_conf_t *cf,
+ngx_http_xngin_tls_warn_dead(ngx_conf_t *cf,
     ngx_http_core_main_conf_t *cmcf)
 {
     u_char                     *p, buf[64];
     char                       *suffix;
     ngx_str_t                   names, srv_name;
-    ngx_uint_t                  pi, a, i, dirs, n;
+    ngx_uint_t                  pi, a, i, dirs, ddirs, hooked, n;
     ngx_http_conf_port_t       *port;
     ngx_http_conf_addr_t       *addr;
     ngx_http_core_srv_conf_t  **srv, *dflt;
@@ -1836,9 +1839,14 @@ ngx_http_xngin_tls_warn_unhooked(ngx_conf_t *cf,
             }
 
             dflt = addr[a].default_server;
-            if (dflt == NULL || ngx_http_xngin_tls_hooked(dflt)) {
+            if (dflt == NULL) {
                 continue;
             }
+
+            /* a hooked default server's ctx applies its own inspect
+               flags to every vhost on the addr */
+            hooked = ngx_http_xngin_tls_hooked(dflt);
+            ddirs = hooked ? ngx_http_xngin_tls_dirs(dflt) : 0;
 
             srv = addr[a].servers.elts;
             for (i = 0; i < addr[a].servers.nelts; i++) {
@@ -1854,6 +1862,11 @@ ngx_http_xngin_tls_warn_unhooked(ngx_conf_t *cf,
                    — no ClientHello hook involved */
                 if (addr[a].opt.quic) {
                     dirs &= ~NGX_XNGIN_TLS_DIR_H2;
+                }
+
+                if (hooked) {
+                    dirs &= (NGX_XNGIN_TLS_DIR_INSPECT
+                             |NGX_XNGIN_TLS_DIR_H2) & ~ddirs;
                 }
 
                 if (dirs == 0) {
@@ -1885,6 +1898,26 @@ ngx_http_xngin_tls_warn_unhooked(ngx_conf_t *cf,
                 names.data = buf;
                 names.len = p - buf;
 
+                srv_name = srv[i]->server_name;
+
+                if (hooked) {
+                    ngx_log_error(NGX_LOG_WARN, cf->log, 0,
+                                  "xngin: %V of server%s%V%s in %s:%ui "
+                                  "%s no effect on \"listen %V %s\": "
+                                  "capture there follows the default "
+                                  "server of that listen (in %s:%ui), "
+                                  "which does not set %V",
+                                  &names,
+                                  srv_name.len ? " \"" : "", &srv_name,
+                                  srv_name.len ? "\"" : "",
+                                  srv[i]->file_name, srv[i]->line,
+                                  n > 1 ? "have" : "has",
+                                  &addr[a].opt.addr_text,
+                                  addr[a].opt.quic ? "quic" : "ssl",
+                                  dflt->file_name, dflt->line, &names);
+                    continue;
+                }
+
                 /* inspection follows the default server's own flags —
                    on QUIC only JA4/ClientHello capture does, h3-fp is
                    the listener tee's */
@@ -1902,8 +1935,6 @@ ngx_http_xngin_tls_warn_unhooked(ngx_conf_t *cf,
                              "server's own xngin_tls_inspect and "
                              "xngin_h2_inspect";
                 }
-
-                srv_name = srv[i]->server_name;
 
                 ngx_log_error(NGX_LOG_WARN, cf->log, 0,
                               "xngin: %V of server%s%V%s in %s:%ui "
@@ -1943,7 +1974,7 @@ ngx_http_xngin_tls_init(ngx_conf_t *cf)
     cmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_core_module);
     cscfp = cmcf->servers.elts;
 
-    ngx_http_xngin_tls_warn_unhooked(cf, cmcf);
+    ngx_http_xngin_tls_warn_dead(cf, cmcf);
 
     for (s = 0; s < cmcf->servers.nelts; s++) {
         if (!ngx_http_xngin_tls_hooked(cscfp[s])) {

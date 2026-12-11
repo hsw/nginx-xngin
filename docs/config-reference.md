@@ -593,7 +593,11 @@ Lines that list `xngin_tls_inspect` or `xngin_h2_inspect` add "capture
 then follows the default server's own xngin_tls_inspect and
 xngin_h2_inspect" (on a QUIC address: "... own xngin_tls_inspect"). A
 non-matching `xngin_tls_deny` on the default server is enough to apply
-the vhosts' deny lists without enabling capture.
+the vhosts' deny lists without enabling capture. When the default
+server does set an xngin TLS directive but not a vhost's
+`xngin_tls_inspect` (or, on a TLS address, `xngin_h2_inspect`), nginx
+warns too: that vhost flag has no effect, since capture on the listen
+follows the default server, which does not set it.
 
 ## Variables
 

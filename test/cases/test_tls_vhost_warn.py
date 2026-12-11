@@ -229,3 +229,62 @@ def test_quic_listen_h2_inspect_alone_no_warning(stack):
     warns = _warnings(s)
     assert len(warns) == 1, warns
     assert f'{s.listen_port} ssl"' in warns[0], warns
+
+
+def _vhost_inspect(s):
+    """api.test with xngin_tls_inspect and an xngin location, so its
+    requests reach the agent"""
+    return f"""
+    server {{
+        listen {s.listen_port} ssl;
+        server_name {VHOST};
+        ssl_certificate {s.cert};
+        ssl_certificate_key {s.key};
+        xngin_tls_inspect on;
+        location / {{
+            xngin_enable on;
+            xngin_group waf;
+            xngin_timeout 1s;
+            proxy_pass http://backend;
+        }}
+    }}"""
+
+
+def test_vhost_inspect_default_hooked_without_inspect(stack):
+    """the default server is hooked by a non-matching deny only: the
+    vhost's xngin_tls_inspect draws its own warning, and its requests
+    indeed carry no ja4 (capture follows the default server)"""
+    s = stack(agents_rules=[ALLOW], ssl=True,
+              srv_extra="xngin_tls_deny "
+                        "t13d0000h2_000000000000_000000000000;",
+              server_blocks=_vhost_inspect)
+    warns = _warnings(s)
+    assert len(warns) == 1, warns
+    w = warns[0]
+    assert f'xngin_tls_inspect of server "{VHOST}" in ' in w, w
+    assert f'has no effect on "listen 0.0.0.0:{s.listen_port} ssl": ' \
+        "capture there follows the default server of that listen " in w, w
+    assert w.endswith("which does not set xngin_tls_inspect"), w
+
+    s.start()
+    assert _tls_get(s.listen_port, VHOST) == 200
+    st = s.agents[0].fresh_stats()
+    assert st.get("notifies", 0) >= 1
+    hello = st.get("hello") or {}
+    assert hello.get("sni") == VHOST, hello
+    assert not hello.get("ja4"), hello
+
+
+def test_vhost_inspect_default_inspects(stack):
+    """the default server sets xngin_tls_inspect too: no warning, and
+    the vhost's requests carry ja4"""
+    s = stack(agents_rules=[ALLOW], ssl=True,
+              srv_extra="xngin_tls_inspect on;",
+              server_blocks=_vhost_inspect)
+    assert _warnings(s) == []
+
+    s.start()
+    assert _tls_get(s.listen_port, VHOST) == 200
+    hello = stacklib.poll(lambda: s.agents[0].stats().get("hello"),
+                          lambda h: bool(h and h.get("ja4")), 3.0)
+    assert hello and hello.get("sni") == VHOST, hello
