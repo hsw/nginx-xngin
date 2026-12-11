@@ -58,8 +58,8 @@ or a FoxIO nginx patch (JA4T).
   fingerprints (settings, control frames, unidirectional stream
   ordering, QPACK mix, pseudo-header order) over TLS, h2c, and
   QUIC. `xngin_tcp_inspect` adds JA4T + JA4L from the saved SYN
-  (Linux). JA4H rides every request (`xngin_ja4h_inspect off` drops
-  it from the NOTIFY). All of it lands in the NOTIFY
+  (Linux). `xngin_ja4h_inspect` adds the per-request JA4H to the
+  NOTIFY. All of it lands in the NOTIFY
   and as `$xngin_ja4*` / `$xngin_h2fp` / `$xngin_h3fp` / `$xngin_ja4t`
   / `$xngin_ja4l` variables; `fp-skipped` distinguishes "absent" from
   "lost". JA4 output is byte-identical to phuslu's patched build
