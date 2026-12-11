@@ -1,9 +1,10 @@
 """Request-body paths outside the plain single-request upload: a
 subrequest that inherits the parent's body headers, a sequential chain
 where every step streams a body replacement, an error_page hop after
-nginx failed the body read part-way, a chunked body over the cap in a
-chain, an agent that dies while the body streams to it, and a chain
-step that fails before it sends anything.
+nginx failed the body read part-way, a hop that replaces a body whose
+read is still open, a chunked body over the cap in a chain, an agent
+that dies while the body streams to it, and a chain step that fails
+before it sends anything.
 """
 
 import json
@@ -15,6 +16,7 @@ import time
 
 import pytest
 
+import h2fp
 import stacklib
 from resp_path_util import chunk, hits, raw_exchange, split_responses
 from resp_tap_util import wait_stats
@@ -642,6 +644,189 @@ def test_hop_after_unbuffered_failure_chain_inspects_replacement(stack):
     assert "body-truncated" not in second["last_notify"], second
     assert second.get("body_trunc", 0) == 0, second
     assert second["last_body"] == "REPLACED", second
+
+
+# ---- a read still open when a hop installs a replacement ----
+
+REPL = {"default": {"action": "allow", "req_body": "REPLACED"},
+        "rules": []}
+# step 2 holds its verdict: the window for the client's late bytes.
+# A verdict that came first would answer before them: the tests check
+# no answer is out when they send, so a slow run fails loudly
+SLOW = {"default": {"action": "allow"},
+        "rules": [{"match": {"uri_contains": "/u/"},
+                   "verdict": {"action": "allow"},
+                   "behavior": {"delay_ms": 4000}}]}
+# the origin's own agent answers deny on the NOTIFY, mid-upload
+EARLY_DENY = {"default": {"action": "allow"},
+              "rules": [{"match": {"uri_contains": "/u/"},
+                         "verdict": {"action": "deny", "status": 403},
+                         "behavior": {"early": True}}]}
+
+# origin -> how the read is left open when error_page hops: an
+# unbuffered read whose upstream refuses the connection (502), or the
+# module's own read cut short by an early deny under upload_drain off
+OPEN_READ = {
+    "unbuffered_502": ("proxy_request_buffering off; "
+                       "proxy_next_upstream off; error_page 502 = @hop; "
+                       + UP + " proxy_pass http://127.0.0.1:{down};"),
+    "early_deny_403": ("xngin_enable on; xngin_group waf; "
+                       "xngin_timeout 3s; xngin_body_inspect on; "
+                       "xngin_upload_drain off; error_page 403 = @hop; "
+                       + UP + " proxy_pass http://127.0.0.1:{down};"),
+}
+
+
+def _open_read_stack(stack, rec, origin, **kw):
+    """/u/ leaves the body read open and hops to @hop, a two-step chain
+    whose step 1 replaces the body and whose step 2 is slow"""
+    down = stacklib.free_port()
+    main = (f"upstream rec_u {{ server 127.0.0.1:{rec.port}; "
+            f"keepalive 2; }}\n")
+    loc = ("location /u/ { " + OPEN_READ[origin].format(down=down)
+           + " }\n"
+           "location @hop { xngin_enable on; xngin_group s1; "
+           "xngin_group s2; xngin_timeout 8s; xngin_body_inspect on; "
+           "xngin_body_replace on; " + UP + " proxy_pass http://rec_u; }\n")
+    return stack(agents_rules=[EARLY_DENY, REPL, SLOW],
+                 extra_groups={"s1": [1], "s2": [2]},
+                 server_suffix=["", " backup", " backup"], main_extra=main,
+                 loc_blocks=loc, **kw).start()
+
+
+def _step2_waits(s):
+    """step 2 has its NOTIFY: step 1's replacement is installed"""
+    st = stacklib.poll(lambda: s.agents[2].fresh_stats(),
+                       lambda x: x.get("notifies", 0) >= 1, 3.0)
+    assert st.get("notifies", 0) >= 1, st
+
+
+def _assert_replacement_alone(s, rec, origin):
+    raw = rec.settled()
+    hop = b"".join(raw)
+    assert MARK not in hop, hop
+    reqs, rest = _split_requests(hop)
+    assert len(reqs) == 1 and rest == b"", raw
+    # freenginx drops the body of an unbuffered read at the hop's read
+    dropped = stacklib.IS_FREENGINX and origin == "unbuffered_502"
+    assert reqs[0][1] == (b"" if dropped else b"REPLACED"), raw
+    second = s.agents[2].fresh_stats()
+    assert second.get("notifies", 0) == 1, second
+    assert second["last_body"] == "REPLACED", second
+    assert "exited on signal" not in s.error_log()
+
+
+def _h2_post_head(sid, path):
+    """HEADERS for an h2c POST without content-length, the stream left
+    open for DATA"""
+    block = (h2fp.idx(3) + h2fp.idx(6)            # :method POST, http
+             + h2fp.lit_name_ref(h2fp.IDX_PATH, path)
+             + h2fp.lit_name_ref(h2fp.IDX_AUTHORITY, "x"))
+    return h2fp.frame(h2fp.HEADERS, 0x4, sid, block)
+
+
+def _frames(data):
+    """[(type, flags, sid)] of the whole frames in data"""
+    out, off = [], 0
+    while off + 9 <= len(data):
+        ln = int.from_bytes(data[off:off + 3], "big")
+        if off + 9 + ln > len(data):
+            break
+        out.append((data[off + 3], data[off + 4],
+                    int.from_bytes(data[off + 5:off + 9], "big")
+                    & 0x7FFFFFFF))
+        off += 9 + ln
+    return out
+
+
+def _drain(sock, secs, until=None):
+    got = b""
+    sock.settimeout(0.1)
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < secs:
+        try:
+            d = sock.recv(65536)
+        except socket.timeout:
+            if until and until(got):
+                break
+            continue
+        if not d:
+            break
+        got += d
+    return got
+
+
+@pytest.mark.skipif(not stacklib.HAVE_H2, reason="needs http_v2_module")
+@pytest.mark.parametrize("origin", list(OPEN_READ))
+def test_h2_data_after_hop_replacement_is_not_body(stack, origin):
+    """h2: the body read is still open when error_page hops into a
+    two-step chain, and step 1 installs a replacement.  The client
+    sends DATA while step 2 waits: nginx pushes DATA into the request
+    body as it arrives, whoever reads it.  The replacement is the whole
+    body: the DATA reaches neither the upstream nor the agent, and the
+    worker survives it (the replacement once left rb->buf NULL under
+    the DATA path: SIGSEGV)."""
+    rec = _Recorder()
+    try:
+        s = _open_read_stack(stack, rec, origin, srv_extra="http2 on;")
+        sock = h2fp.connect("127.0.0.1", s.listen_port, use_ssl=False)
+        try:
+            sock.sendall(h2fp.PREFACE + h2fp.settings_frame([])
+                         + h2fp.settings_frame([], ack=True)
+                         + _h2_post_head(1, "/u/x"))
+            if origin == "early_deny_403":
+                sock.sendall(h2fp.frame(h2fp.DATA, 0, 1, b"x" * 16))
+            _step2_waits(s)
+            got = _drain(sock, 0.2)
+            # step 2 still holds the request: no answer on stream 1 yet
+            assert not any(t in (h2fp.HEADERS, h2fp.RST) and sid == 1
+                           for t, _, sid in _frames(got)), got
+            sock.sendall(h2fp.frame(h2fp.DATA, 0x1, 1,
+                                    MARK + b" " + SMUGGLE))
+            got += _drain(sock, 8, lambda g: (h2fp.DATA, 0x1, 1)
+                          in _frames(g))
+        finally:
+            sock.close()
+        frames = _frames(got)
+        assert (h2fp.HEADERS, 0x4, 1) in frames, frames
+        assert (h2fp.DATA, 0x1, 1) in frames, frames
+        _assert_replacement_alone(s, rec, origin)
+    finally:
+        rec.close()
+
+
+@pytest.mark.parametrize("origin", list(OPEN_READ))
+def test_h1_bytes_after_hop_replacement_are_not_body(stack, origin):
+    """The same hop over HTTP/1.1: the client sends the rest of its
+    chunked body and a pipelined request while step 2 waits.  The
+    upstream gets the replacement alone, never those bytes, and the
+    connection closes after the answer instead of taking them for the
+    next request."""
+    rec = _Recorder()
+    try:
+        s = _open_read_stack(stack, rec, origin)
+        sock = socket.create_connection(("127.0.0.1", s.listen_port),
+                                        timeout=5)
+        try:
+            sock.sendall(b"POST /u/x HTTP/1.1\r\nHost: x\r\n"
+                         b"Transfer-Encoding: chunked\r\n\r\n"
+                         b"5\r\nhello\r\n")
+            _step2_waits(s)
+            got = _drain(sock, 0.2)
+            assert got == b"", got
+            tail = MARK + b" " + SMUGGLE
+            sock.sendall(b"%x\r\n" % len(tail) + tail + b"\r\n0\r\n\r\n"
+                         + SMUGGLE)
+            got = _drain(sock, 8)
+        finally:
+            sock.close()
+        resps, rest = split_responses(got)
+        assert [r[0] for r in resps] == [200] and rest == b"", got
+        _assert_replacement_alone(s, rec, origin)
+        # the pipelined request never ran as one
+        assert "/SMUGGLED" not in s.access_log(), s.access_log()
+    finally:
+        rec.close()
 
 
 # ---- invalid chunked body on the module's own answers ----

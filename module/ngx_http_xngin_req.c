@@ -742,13 +742,14 @@ ngx_http_xngin_body_partial(ngx_http_request_t *r)
 }
 
 
-/* rb->bufs is the replacement apply_req_body installed: one buf with
+/* rb->bufs is the replacement apply_req_body installed: the buf with
    the module's tag.  The tag lives on the buf, not in r->ctx, which an
-   internal redirect zeroes */
+   internal redirect zeroes.  Nothing is ever linked behind it: the
+   request body filter drops what a read still delivers */
 static ngx_uint_t
 ngx_http_xngin_body_replaced(ngx_http_request_body_t *rb)
 {
-    return rb->bufs && rb->bufs->next == NULL && rb->bufs->buf
+    return rb->bufs && rb->bufs->buf
            && rb->bufs->buf->tag == (ngx_buf_tag_t) &ngx_http_xngin_module;
 }
 
@@ -1091,11 +1092,33 @@ ngx_http_xngin_request_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
     ngx_http_xngin_ctx_t      *ctx;
     ngx_http_xngin_conn_t     *conn;
     ngx_http_xngin_loc_conf_t *lcf;
+    ngx_http_request_body_t   *rb;
     size_t                     chunk_max, n, want, give, avail;
     u_char                    *pos;
     uint32_t                   flags;
     int64_t                    t0;
     unsigned                   last, over, qfail;
+
+    rb = r->request_body;
+
+    if (rb && ngx_http_xngin_body_replaced(rb)) {
+        /* the replacement is the whole body: what a read of the
+           original still delivers is consumed here, never saved behind
+           it.  apply_req_body stops such reads; this keeps rb->bufs
+           the replacement alone should one run anyway */
+        for (cl = in; cl; cl = cl->next) {
+            b = cl->buf;
+            if (b->last_buf) {
+                rb->last_saved = 1;
+            }
+            if (b->in_file) {
+                b->file_pos = b->file_last;
+            }
+            b->pos = b->last;
+        }
+
+        return NGX_OK;
+    }
 
     ctx = ngx_http_get_module_ctx(r, ngx_http_xngin_module);
     if (ctx == NULL || !ctx->body_track) {
@@ -3564,6 +3587,27 @@ ngx_http_xngin_apply_req_body(ngx_http_request_t *r,
        original's file.  Upstream sends rb->bufs; the file's cleanup is
        a pool cleanup of its own and stays */
     rb->temp_file = NULL;
+
+    /* the replacement is the whole body, so a read of the original
+       that is still open must deliver nothing more: an unbuffered read
+       whose upstream failed into an error_page hop, or a read an early
+       answer cut short.  h2 pushes DATA into the body as it arrives,
+       whoever reads it (and rb->buf is gone): skip it, as nginx does
+       after a failed read.  The bytes left unread end the connection */
+    if (r == r->main
+        && (r->reading_body
+            || (rb->rest >= 0 && !(rb->rest == 0 && rb->last_saved))))
+    {
+        r->reading_body = 0;
+        r->request_body_no_buffering = 0;
+        r->keepalive = 0;
+        r->lingering_close = 1;
+#if (NGX_HTTP_V2)
+        if (r->stream) {
+            r->stream->skip_data = 1;
+        }
+#endif
+    }
 
     n = ngx_http_xngin_hdr_count(r, &te_name, &gone);
     ngx_http_xngin_hdr_remove(r, &te_name, n, gone, map);
