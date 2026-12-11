@@ -285,11 +285,11 @@ KV payload:
 
 | name        | type    | notes                                        |
 |-------------|---------|----------------------------------------------|
-| `action`    | STR     | `allow` / `deny` / `redirect` (required)     |
-| `status`    | INT32   | HTTP status for `deny` (default 403)         |
+| `action`    | STR/BIN | `allow` / `deny` / `redirect` (required)     |
+| `status`    | INT32/INT64 | HTTP status for `deny` (default 403)     |
 | `body`      | BIN/STR | optional deny response body                  |
-| `content-type` | STR  | for deny `body`                              |
-| `location`  | STR     | URL for `redirect` (status 301/302/303/307)  |
+| `content-type` | STR/BIN | for deny `body`                           |
+| `location`  | STR/BIN | URL for `redirect` (status 301/302/303/307)  |
 | `hdr-set`   | KVL     | request headers added/replaced upstream      |
 | `hdr-unset` | STRLIST | request headers removed upstream             |
 | `req-body`  | BIN/STR | replace the request body forwarded upstream (see §6) |
@@ -297,11 +297,11 @@ KV payload:
 | `res-hdr-unset` | STRLIST | response headers removed                 |
 | `res-body`  | BIN/STR | replace the response body after upstream produces it |
 | `vars`      | KVL     | exposed to nginx as `$xngin_<name>`          |
-| `cache-key` | STR     | reserved (engine key is authoritative)       |
-| `cache-ttl` | UINT32  | seconds; >0 lets engine cache this verdict   |
-| `body-stream` | TRUE/UINT | on `allow`: keep the stream open; agent streams a replacement body back via BODY frames ending with LAST (§4.2) |
-| `reason`    | STR     | logged via `$xngin_reason`                   |
-| `score`     | INT32   | logged via `$xngin_score`                    |
+| `cache-key` | STR/BIN | reserved (engine key is authoritative)       |
+| `cache-ttl` | UINT32/UINT64 | seconds; >0 lets engine cache this verdict |
+| `body-stream` | TRUE/FALSE/UINT | on `allow`: keep the stream open; agent streams a replacement body back via BODY frames ending with LAST (§4.2) |
+| `reason`    | STR/BIN | logged via `$xngin_reason`                   |
+| `score`     | INT32/INT64 | logged via `$xngin_score`                |
 
 A request VERDICT with no `action`, or one other than `allow`, `deny` or
 `redirect`, is a protocol error and MUST be treated as `deny 500` in blocking
