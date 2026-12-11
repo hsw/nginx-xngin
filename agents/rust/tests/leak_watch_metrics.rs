@@ -1089,7 +1089,7 @@ fn http_other_protocol_answered_at_once() {
         deadline: Duration::from_secs(30),
         ..short(4)
     };
-    let a = start_with(cfg, || Ok("x 1\n".into()));
+    let start = || start_with(cfg, || Ok("x 1\n".into()));
     // a frame-len varint that is a token byte ('d'), then the type
     // 0x01: refused at the second byte; one refused at the first; and
     // a space first, an empty method (RFC 9112 section 3)
@@ -1099,6 +1099,11 @@ fn http_other_protocol_answered_at_once() {
         b" ",
         b" /metrics HTTP/1.1",
     ] {
+        // a server per round: the last round's scrape keeps its slot
+        // until the server reads the client's close, which may come
+        // after this round's clients are accepted; one over the cap is
+        // closed at accept, its hello unread, so it sees a reset
+        let a = start();
         let t = Instant::now();
         let mut held = Vec::new();
         for _ in 0..4 {
@@ -1119,7 +1124,7 @@ fn http_other_protocol_answered_at_once() {
         assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
     }
     // a method still coming in is waited for
-    let mut c = client(a);
+    let mut c = client(start());
     c.write_all(b"GE").unwrap();
     std::thread::sleep(Duration::from_millis(50));
     c.write_all(b"T /metrics HTTP/1.1\r\n\r\n").unwrap();

@@ -2458,24 +2458,50 @@ ngx_http_xngin_conn_close(ngx_http_xngin_conn_t *c)
 }
 
 
+/*
+ * A failed stream's callback can end other requests inline: a fail
+ * close that finds its client gone terminates the main request, which
+ * runs the cleanup of every ctx on it (sibling subrequests) and frees
+ * the pool.  Their cleanups stream_del their own streams on this conn.
+ * So each stream leaves the table through stream_del before its
+ * callback: the table stays a valid probe table, and a delete from a
+ * callback finds its stream wherever its probe chain put it.  Clearing
+ * the slot in place broke the chains through it, and such a delete
+ * stopped there and left its slot pointing at the freed ctx.
+ *
+ * stream_del's backward shift can move a later entry into slot i, so
+ * slot i is tested again until it is empty.  It never moves one into a
+ * slot below i: those are all empty, and a shift stops at an empty
+ * slot.  Nothing is added meanwhile: the conn is down, so no pick
+ * returns it.
+ */
 static void
 ngx_http_xngin_conn_fail_streams(ngx_http_xngin_conn_t *c)
 {
-    ngx_uint_t           i;
-    ngx_http_xngin_ctx_t *ctx;
+    uint64_t               id;
+    ngx_uint_t             i;
+    ngx_http_xngin_ctx_t  *ctx;
 
     for (i = 0; i < c->streams_cap; i++) {
-        if (c->streams[i].id) {
-            uint64_t id = c->streams[i].id;
+        while (c->streams[i].id) {
+            id = c->streams[i].id;
             ctx = c->streams[i].ctx;
-            c->streams[i].id = 0;
-            c->streams[i].ctx = NULL;
+
+            ngx_http_xngin_stream_del(c, id);
+
+            if (c->streams[i].id == id && c->streams[i].ctx == ctx) {
+                /* its probe chain did not reach it: clear it in place
+                   rather than spin on it */
+                c->streams[i].id = 0;
+                c->streams[i].ctx = NULL;
+            }
 
             if (ctx) {
                 ngx_http_xngin_ctx_conn_failed(c, ctx, id);
             }
         }
     }
+
     c->nstreams = 0;
 }
 
