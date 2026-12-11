@@ -130,7 +130,7 @@ Prometheus labels: `group`, plus the one shown.
 | `tap_trunc_queue` | `xngin_tap_truncated_total{reason="queue"}` | `groups/<group>/taps_truncated/queue` | ... where the next frame would pass the tap share of the send queue: body bytes the agent should have had are lost; the agent reads too slowly for the traffic on its conn, or `send_queue` is too small for the window (a large `xngin_res_body_max`, an agent announcing few streams) |
 | `tap_trunc_timeout` | `xngin_tap_truncated_total{reason="timeout"}` | `groups/<group>/taps_truncated/timeout` | ... still open at `xngin_tap_timeout` |
 | `tap_trunc` | — | — | the sum of the four |
-| `control_dropped` | `xngin_control_dropped_total` | `groups/<group>/control_dropped` | agent CONTROL ops dropped: over `control_rate`, a frame with an entry that does not decode, a ban of a kind that is `off`, a ban with no `ip`/`ja4`, an `ip` that is not an address, a `ja4` over 256 bytes, or a ban a shared ban store had no room for |
+| `control_dropped` | `xngin_control_dropped_total` | `groups/<group>/control_dropped` | agent CONTROL ops dropped: over `control_rate`, a frame with an entry that does not decode, a ban of a kind that is `off`, a ban with no `ip`/`ja4`, an `ip` that is not an address, a `ja4` over 256 bytes, a `ttl` that is not UINT32/UINT64, or a ban a shared ban store had no room for |
 
 A truncated tap counts one reason: the one that ended it, except that a
 final frame dropped for send-queue room counts as `queue` whatever cut

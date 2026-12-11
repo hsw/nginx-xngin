@@ -81,6 +81,7 @@ typedef ngx_http_core_loc_conf_t  ngx_http_xngin_loc_t;
 /* CONTROL ops target these ban stores */
 #define XNAP_BAN_IP             0
 #define XNAP_BAN_JA4            1
+#define XNAP_BAN_KINDS          2
 
 /* xngin_ip_bans / xngin_ja4_bans: where a kind's bans live */
 #define XNGIN_BANS_UNSET        0
@@ -797,7 +798,7 @@ typedef struct {
     ngx_array_t              *groups;     /* ngx_http_xngin_group_t *: a
                                              group never moves once parsed */
     ngx_shm_zone_t           *cache_zone;
-    ngx_http_xngin_bans_t     bans[2];    /* XNAP_BAN_IP / XNAP_BAN_JA4 */
+    ngx_http_xngin_bans_t     bans[XNAP_BAN_KINDS]; /* by XNAP_BAN_* */
     /* $request_id: a tap keeps it once generated */
     ngx_int_t                 request_id_index;
     /* ngx_uint_t: indexes of the variables that read request headers,

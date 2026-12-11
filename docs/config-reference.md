@@ -32,7 +32,7 @@ xngin_ja4_bans shared:bans:1m;  # all workers, shared by both kinds
 |---|---|---|
 | `xngin_agent_group name { … }` | — | named pool of agent servers (see §Agent group directives); shareable across vhosts. The name must be valid UTF-8 and at most 256 bytes |
 | `xngin_cache_zone name:size` | — | shm zone for the verdict cache; without it `cache-ttl` verdicts are not stored |
-| `xngin_ip_bans off\|local[:N]\|shared:name:size` | local | where `ban-ip` bans live (see *CONTROL ops*). `off`: ban-ip ops are dropped. `local`: per worker, at most `N` bans (1–1048576, default 1024), lost on reload and on worker respawn. `shared`: a shm zone of at least 80k seen by all workers; `xngin_ja4_bans` naming the same zone shares its pool, another name keeps the kinds apart |
+| `xngin_ip_bans off\|local[:N]\|shared:name:size` | local | where `ban-ip` bans live (see *CONTROL ops*). `off`: ban-ip ops are dropped. `local`: per worker, at most `N` bans (1–1048576, default 1024), lost on worker respawn and on reload, except a `master_process off` reload that keeps the kind `local`. `shared`: a shm zone of at least 80k seen by all workers; `xngin_ja4_bans` naming the same zone shares its pool, another name keeps the kinds apart |
 | `xngin_ja4_bans off\|local[:N]\|shared:name:size` | local | the same for `ban-ja4` bans. With `off` no ban check runs at hello time, so a handshake computes JA4 there only for an `xngin_tls_deny` list |
 | `xngin_ban_zone name:size` | — | alias of `shared:name:size` for both kinds; not combinable with `xngin_ip_bans` or `xngin_ja4_bans` |
 
@@ -615,13 +615,15 @@ advertises it unless both `xngin_ip_bans` and `xngin_ja4_bans` are
 
 | op | fields | effect |
 |---|---|---|
-| `ban-ip` | `ip`, `ttl` (s, default 300, max 86400) | requests are rejected with 403 — but only in locations whose `xngin_group` chain includes the pushing group. `ip` is a bare IPv4 or IPv6 address; `::ffff:1.2.3.4` bans 1.2.3.4 |
+| `ban-ip` | `ip`, `ttl` (s, default 300, max 86400) | requests are rejected with 403 — but only in locations whose `xngin_group` chain includes the pushing group. `ip` is a bare IPv4 or IPv6 address in text (STR), or an IPV4/IPV6 value; `::ffff:1.2.3.4` bans 1.2.3.4 |
 | `ban-ja4` | `ja4`, `ttl` | TLS ClientHello carrying the JA4 is aborted — only on servers whose locations use the pushing group (requires `xngin_tls_inspect` there) |
 | `cache-drop` | `key` | evicts the verdict-cache entry for the raw `xngin_cache_key` value — only when the entry was stored by the pushing group |
 
 CONTROL frames are ignored until the conn's AGENT_HELLO completes. A
 ban expires at `ttl`, capped at one day; a re-ban extends a live ban and
 never shortens it, and `ttl 0` stores nothing (it does not lift a ban).
+`ttl` is a UINT32 or UINT64; a signed integer (what an SDK's plain
+integer may encode to) or any other type drops the ban.
 
 Dropped ops count in `xngin_status` `control_dropped` and are logged at
 most once a second, at `warn`:
@@ -629,24 +631,30 @@ most once a second, at `warn`:
 - over `control_rate`;
 - a frame with an entry that does not decode (dropped as a whole);
 - a ban of a kind that is `off`;
-- a ban a `shared` store has no room for (a full store evicts the
-  soonest-expiring ban of the same kind first);
+- a ban a `shared` store has no room for after evicting up to four of
+  the soonest-expiring bans of the same kind (a freed entry makes room
+  only for a key of a similar size; the evicted bans stay gone);
 
 and at `info`:
 
 - an empty or absent `ip` or `ja4`;
 - an `ip` that is not a bare address (a port, brackets, a prefix
   length, a zone id or a host name);
-- a `ja4` over 256 bytes.
+- a `ja4` over 256 bytes;
+- a `ttl` that is not a UINT32 or UINT64.
 
 Where bans live:
 
 - `local` (the default) keeps bans in each worker's own memory: a
   worker holds the bans that arrived on its own agent conns, and all of
   them are lost on reload and on worker respawn. A full local store
-  evicts the soonest-expiring ban of the kind;
+  evicts the soonest-expiring ban of the kind. With `master_process
+  off` there are no new workers: a reload that keeps the kind `local`
+  keeps its bans (cut down to a lower `N` by the next ban), and one that
+  moves the kind to `off` or `shared` frees them;
 - `shared` keeps them in a shm zone every worker checks. They survive
-  a reload while the kind keeps the same zone name and size; a size
+  a reload while the kind keeps the same zone name and size, including
+  a switch from `xngin_ban_zone name:size` to `shared:name:size`; a size
   change, a move of the kind to `local`, `off` or another zone, a
   restart or a binary upgrade clears them.
 

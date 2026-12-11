@@ -151,7 +151,7 @@ rules (see `examples.md` §9).
 | `cache-drop` CONTROL | evicts only entries stored by the pushing group |
 | `ban-ip` CONTROL | enforced only in locations whose `xngin_group` chain reaches the pushing group |
 | `ban-ja4` CONTROL / `xngin_tls_deny` | resolved per-server by SNI (below) |
-| ban stores (`xngin_ip_bans`, `xngin_ja4_bans`) | one per kind, per worker (`local`) or a shm zone (`shared`); scoping is by group reach, not by vhost |
+| ban stores (`xngin_ip_bans`, `xngin_ja4_bans`) | one per kind (both kinds may name one shared zone), per worker (`local`) or a shm zone (`shared`); scoping is by group reach, not by vhost |
 
 ### Verdict cache
 

@@ -375,17 +375,18 @@ CONTROL frames on its own even sid (sid 2). They take effect locally and
 immediately — no stream is opened and no reply is sent. The engine
 advertises PUSH unless no op can take effect: both ban kinds are `off`
 and there is no `xngin_cache_zone`. A CONTROL frame that arrives anyway
-is read and its op dropped as below; the conn is kept.
+is read: a ban op is dropped as below (its kind is `off`) and a
+`cache-drop` does nothing; the conn is kept.
 
 KV payload:
 
 | name    | type   | notes                                       |
 |---------|--------|---------------------------------------------|
 | `op`    | STR    | `ban-ip` / `ban-ja4` / `cache-drop`         |
-| `ip`    | STR    | client address, for `ban-ip`: a bare IPv4 or IPv6 address |
+| `ip`    | STR / IPV4 / IPV6 | client address, for `ban-ip`: a bare IPv4 or IPv6 address in text, or the address as an IPV4/IPV6 value |
 | `ja4`   | STR    | JA4 fingerprint, for `ban-ja4` (at most 256 bytes) |
 | `key`   | STR    | raw `xngin_cache_key` value, for `cache-drop` |
-| `ttl`   | UINT32 | ban lifetime seconds (default 300, max 86400); UINT64 is read too |
+| `ttl`   | UINT32 | ban lifetime seconds (default 300, max 86400); UINT64 is read too, any other type drops the ban |
 
 CONTROL frames received before the conn's AGENT_HELLO completes are
 ignored.
@@ -405,7 +406,9 @@ Semantics — every pushed state is scoped to the agent's own group:
 
 `ip` is a dotted IPv4 quad or an IPv6 address in text form, the
 `::ffff:a.b.c.d` form included; brackets, a zone id (`%eth0`), a port,
-a prefix length or a host name make it not an address. The engine
+a prefix length or a host name make it not an address. An IPV4 or IPV6
+value is the address itself (its bytes are never read as text); a value
+of any other type is not an address. The engine
 bans the address, not the spelling: an IPv4-mapped IPv6 address is the
 IPv4 address, so a ban for `::ffff:1.2.3.4` and one for `1.2.3.4` both
 match a client at 1.2.3.4, also on a dual-stack listener that sees it
@@ -421,14 +424,18 @@ never ip-banned.
 - `ttl 0` stores nothing: a new ban is not added and an existing one
   keeps its expiry. There is no op that lifts a ban early;
 - a `ttl` of a reserved type is skipped (§2.2), so the default applies;
-  one of another type that is not UINT32/UINT64 reads as 0, a STRLIST
-  as its entry count.
+  a `ttl` of any other type that is not UINT32/UINT64 (a signed integer
+  included) drops the ban, as the table below gives.
 
 Each ban kind has its own store, set by `xngin_ip_bans` and
 `xngin_ja4_bans`: `off` (the kind's ops are dropped), `local` (per
 worker, the default) or `shared` (a shm zone seen by all workers;
-`xngin_ban_zone` is `shared` for both kinds). A full store evicts the
-soonest-expiring ban of the same kind.
+`xngin_ban_zone` is `shared` for both kinds). A full `local` store
+evicts the soonest-expiring ban of the same kind. A full `shared` store
+evicts the soonest-expiring bans of the same kind, at most four per new
+ban, and drops the new ban if it still does not fit: a freed entry
+makes room only for a key of a similar size. Bans evicted for a ban
+that is then dropped stay evicted.
 Unknown `op` values are logged and ignored.
 
 With `control_rate` set on the agent group, the engine applies at most
@@ -444,7 +451,8 @@ level the table gives. The cases are checked in this order:
 | a ban of a kind that is `off` | `warn` |
 | `ip` / `ja4` absent or empty | `info` |
 | `ip` not an address, `ja4` over 256 bytes | `info` |
-| a shared store full, with no ban of the same kind to evict | `warn` |
+| `ttl` not UINT32/UINT64 | `info` |
+| a shared store with no room for it after evicting up to four bans of the same kind | `warn` |
 
 A `ttl 0` ban that passes these checks is not a drop.
 

@@ -279,14 +279,14 @@ pub trait AgentHandler: Send + Sync + 'static {
 /// [`CAP_PUSH`], which it leaves out when no op can take effect
 /// (both ban kinds off and no verdict cache).
 ///
-/// `ip` is a `Value::Str` holding a bare IPv4 or IPv6 address: no
-/// brackets, port, prefix length, zone id or host name (the engine
-/// drops such a ban). The engine bans the address, so
-/// "::ffff:1.2.3.4" also bans a client at 1.2.3.4. `ttl` is a
-/// `Value::Uint` in seconds (absent: 300, capped at 86400; another
-/// type reads as 0, a `StrList` as its length). A ttl of 0 stores
-/// nothing and does not lift a ban; a re-ban never shortens a live
-/// one.
+/// `ip` is a `Value::Str` holding a bare IPv4 or IPv6 address (no
+/// brackets, port, prefix length, zone id or host name: the engine
+/// drops such a ban), or a `Value::Ipv4` / `Value::Ipv6`. The engine
+/// bans the address, so "::ffff:1.2.3.4" also bans a client at
+/// 1.2.3.4. `ttl` is a `Value::Uint` in seconds (absent: 300, capped
+/// at 86400); the engine drops a ban whose ttl has another type,
+/// `Value::Int` included. A ttl of 0 stores nothing and does not lift
+/// a ban; a re-ban never shortens a live one.
 pub fn control_frame(op: &str, fields: &[(&str, Value)]) -> Vec<u8> {
     let mut payload = Vec::new();
     enc_kv(&mut payload, "op", &Value::Str(op.into()));

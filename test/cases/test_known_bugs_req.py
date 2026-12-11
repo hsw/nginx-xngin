@@ -220,9 +220,9 @@ def _message(s, ln):
 
 
 def test_ban_key_over_256_drop_reported(stack):
-    """A ban-ip CONTROL the engine cannot store (key over 256 bytes)
-    is reported: groups[].control_dropped goes up, or error.log gets a
-    line about the ban after the CONTROL."""
+    """A ban-ip CONTROL the engine cannot store (a 300-byte ip, which is
+    not an address) is reported: groups[].control_dropped goes up, or
+    error.log gets a line about the ban after the CONTROL."""
     r = {"default": {"action": "allow"}, "rules": [
         {"match": {"uri_contains": "/ctl"}, "verdict": {"action": "allow"},
          "behavior": {"control": [

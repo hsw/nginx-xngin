@@ -843,17 +843,19 @@ func (s *Server) handleStream(st *streamState, sid uint64,
 }
 
 // ControlOp is an agent-pushed engine control action (CONTROL frame,
-// agent-allocated even sid 2 — requires the engine's CAP_PUSH, which
-// the engine leaves out when no op can take effect: both ban kinds off
-// and no verdict cache).
+// agent-allocated even sid 2). It requires the engine's CAP_PUSH,
+// which the engine leaves out when no op can take effect: both ban
+// kinds off and no verdict cache.
 //
 // IP is a bare IPv4 or IPv6 address in text form: no brackets, port,
 // prefix length, zone id or host name (the engine drops such a ban).
-// The engine bans the address, so "::ffff:1.2.3.4" also bans a client
-// at 1.2.3.4. TTL 0 is not sent and the engine applies its default
-// (300 s); a ttl of 0 sent through Args stores nothing and does not
-// lift a ban. A re-ban never shortens a live one; the engine caps the
-// ttl at 86400 s.
+// An "ip" in Args may also be a net.IP. The engine bans the address,
+// so "::ffff:1.2.3.4" also bans a client at 1.2.3.4. TTL 0 is not sent
+// and the engine applies its default (300 s). A ttl sent through Args
+// must be a uint32 or uint64: the engine drops a ban whose ttl has
+// another type, a plain int (sent as INT64) included; a ttl of 0
+// stores nothing and does not lift a ban. A re-ban never shortens a
+// live one; the engine caps the ttl at 86400 s.
 type ControlOp struct {
 	Op   string            // "ban-ip" | "ban-ja4" | "cache-drop"
 	IP   string            // for ban-ip: a bare IPv4/IPv6 address

@@ -162,6 +162,12 @@ CASES = {
                                            "xngin_cache_zone v:1m;"),
                            'the shared memory zone "v" is already '
                            'declared for a different use'),
+    # the stats zone is declared after every directive, so only this
+    # order exists
+    "bans-vs-stats-zone": (dict(main_extra="xngin_ip_bans "
+                                           "shared:xngin_stats:1m;"),
+                           'the shared memory zone "xngin_stats" is '
+                           'already declared for a different use'),
     # ---- server and location directives
     "mode-dup": (dict(loc_extra="xngin_mode async; xngin_mode blocking;"),
                  '"xngin_mode" directive is duplicate'),

@@ -32,7 +32,7 @@ typedef struct {
 } ngx_xngin_ban_store_t;
 
 typedef struct {
-    ngx_xngin_ban_store_t  stores[2];   /* XNAP_BAN_IP / XNAP_BAN_JA4 */
+    ngx_xngin_ban_store_t  stores[XNAP_BAN_KINDS]; /* by XNAP_BAN_* */
     uintptr_t              tag;         /* kind marker, verified on
                                            inherited-zone reuse */
 } ngx_xngin_ban_shctx_t;
@@ -40,6 +40,8 @@ typedef struct {
 #define XNAP_BAN_MAX_KEY     256
 #define XNAP_BAN_IP_KEY      16         /* longest ip key: IPv6 */
 #define XNAP_BAN_TTL_MAX     86400      /* one day; bounds zone pinning */
+#define XNAP_BAN_EVICT_MAX   4          /* evictions per ban in a full
+                                           shared store */
 #define XNAP_BAN_TAG         0x786e626e /* "xnbn" */
 
 
@@ -115,15 +117,29 @@ ngx_xngin_ban_hash(ngx_uint_t kind, u_char *key, size_t len)
 /* ip keys are the binary address: 4 bytes for IPv4, 16 for IPv6, and
    an IPv4-mapped IPv6 address folds to its 4 IPv4 bytes, so a ban on
    ::ffff:1.2.3.4 and a client at 1.2.3.4 (or one on a dual-stack
-   listener, seen as ::ffff:1.2.3.4) meet on one key.  0: the client
-   has no IP address (a unix socket) */
+   listener, seen as ::ffff:1.2.3.4) meet on one key.  The one fold
+   every side uses: the client address, an ip text and an IPV6 value.
+   Bytes, not a struct in6_addr: an IPV6 value is not aligned */
+static size_t
+ngx_xngin_ban_ip6_key(const u_char *a16, u_char *key)
+{
+    static const u_char  v4mapped[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                                          0xff, 0xff };
+
+    if (ngx_memcmp(a16, v4mapped, 12) == 0) {
+        ngx_memcpy(key, a16 + 12, 4);
+        return 4;
+    }
+
+    ngx_memcpy(key, a16, 16);
+    return 16;
+}
+
+
+/* the client's key; 0: it has no IP address (a unix socket) */
 static size_t
 ngx_xngin_ban_ip_key(struct sockaddr *sa, u_char *key)
 {
-#if (NGX_HAVE_INET6)
-    struct in6_addr  *a6;
-#endif
-
     switch (sa->sa_family) {
 
     case AF_INET:
@@ -132,15 +148,8 @@ ngx_xngin_ban_ip_key(struct sockaddr *sa, u_char *key)
 
 #if (NGX_HAVE_INET6)
     case AF_INET6:
-        a6 = &((struct sockaddr_in6 *) sa)->sin6_addr;
-
-        if (IN6_IS_ADDR_V4MAPPED(a6)) {
-            ngx_memcpy(key, &a6->s6_addr[12], 4);
-            return 4;
-        }
-
-        ngx_memcpy(key, a6->s6_addr, 16);
-        return 16;
+        return ngx_xngin_ban_ip6_key(
+                   ((struct sockaddr_in6 *) sa)->sin6_addr.s6_addr, key);
 #endif
 
     default:
@@ -179,14 +188,7 @@ ngx_xngin_ban_ip_parse(ngx_str_t *ip, u_char *key)
 
 #if (NGX_HAVE_INET6)
     if (inet_pton(AF_INET6, (char *) text, &a6) == 1) {
-
-        if (IN6_IS_ADDR_V4MAPPED(&a6)) {
-            ngx_memcpy(key, &a6.s6_addr[12], 4);
-            return 4;
-        }
-
-        ngx_memcpy(key, a6.s6_addr, 16);
-        return 16;
+        return ngx_xngin_ban_ip6_key(a6.s6_addr, key);
     }
 #endif
 
@@ -194,18 +196,41 @@ ngx_xngin_ban_ip_parse(ngx_str_t *ip, u_char *key)
 }
 
 
-/* the kind's store: NULL when its bans are off.  *sh_out is the zone's
-   ctx for a shared store (NULL for a local one): under the zone lock
-   both of its stores are expired, see ngx_xngin_ban_expire_zone */
-static ngx_xngin_ban_store_t *
-ngx_xngin_ban_store(ngx_http_xngin_main_conf_t *mmcf, ngx_uint_t kind,
-    ngx_slab_pool_t **shpool_out, ngx_xngin_ban_shctx_t **sh_out)
+/* a CONTROL op's ip value of XNAP type `type` to its key: text, or the
+   binary address an IPV4/IPV6 value carries; 0 when it is not an
+   address (a value of any other type never is) */
+static size_t
+ngx_xngin_ban_ip_value(ngx_uint_t type, ngx_str_t *v, u_char *key)
+{
+    switch (type) {
+
+    case XNAP_VT_STR:
+        return ngx_xngin_ban_ip_parse(v, key);
+
+    case XNAP_VT_IPV4:
+        ngx_memcpy(key, v->data, 4);
+        return 4;
+
+    case XNAP_VT_IPV6:
+        return ngx_xngin_ban_ip6_key(v->data, key);
+
+    default:
+        return 0;
+    }
+}
+
+
+/* the stores the kind's bans live in, its own at stores[kind]: the
+   zone's ctx with *shpool_out its pool (shared), or the worker's
+   static pair with *shpool_out NULL (local).  NULL when the kind's bans
+   are off, or a shared zone is not set up */
+static ngx_xngin_ban_shctx_t *
+ngx_xngin_ban_stores(ngx_http_xngin_main_conf_t *mmcf, ngx_uint_t kind,
+    ngx_slab_pool_t **shpool_out)
 {
     ngx_http_xngin_bans_t *b = &mmcf->bans[kind];
-    ngx_xngin_ban_shctx_t *sh;
 
     *shpool_out = NULL;
-    *sh_out = NULL;
 
     if (b->mode == XNGIN_BANS_SHARED) {
         if (b->zone == NULL || b->zone->data == NULL) {
@@ -213,9 +238,7 @@ ngx_xngin_ban_store(ngx_http_xngin_main_conf_t *mmcf, ngx_uint_t kind,
         }
 
         *shpool_out = (ngx_slab_pool_t *) b->zone->shm.addr;
-        sh = b->zone->data;
-        *sh_out = sh;
-        return &sh->stores[kind];
+        return b->zone->data;
     }
 
     if (b->mode != XNGIN_BANS_LOCAL) {
@@ -228,7 +251,7 @@ ngx_xngin_ban_store(ngx_http_xngin_main_conf_t *mmcf, ngx_uint_t kind,
         ngx_xngin_ban_local_ready = 1;
     }
 
-    return &ngx_xngin_ban_local.stores[kind];
+    return &ngx_xngin_ban_local;
 }
 
 
@@ -330,19 +353,14 @@ ngx_xngin_ban_expire(ngx_xngin_ban_store_t *st, ngx_slab_pool_t *shpool)
 }
 
 
-/* a zone reused across a reload may hold live entries of the kind the
-   config no longer keeps there: expiring only the incoming kind's store
-   would leave them pinning slab pages until their ttl runs out.  The
-   queues are expire-ordered, so the second pass stops at once */
+/* both stores of a pair: in a zone the two kinds share one pool, so
+   expired entries of the other kind would pin slab pages the incoming
+   kind needs until a ban of their own kind came along.  The queues
+   are expire-ordered, so a pass with nothing expired stops at once */
 static void
-ngx_xngin_ban_expire_zone(ngx_xngin_ban_store_t *st,
-    ngx_slab_pool_t *shpool, ngx_xngin_ban_shctx_t *sh)
+ngx_xngin_ban_expire_zone(ngx_xngin_ban_shctx_t *sh,
+    ngx_slab_pool_t *shpool)
 {
-    if (sh == NULL) {
-        ngx_xngin_ban_expire(st, shpool);
-        return;
-    }
-
     ngx_xngin_ban_expire(&sh->stores[XNAP_BAN_IP], shpool);
     ngx_xngin_ban_expire(&sh->stores[XNAP_BAN_JA4], shpool);
 }
@@ -396,11 +414,23 @@ ngx_http_xngin_ban_zone_init(ngx_shm_zone_t *shm_zone, void *data)
 }
 
 
+static void
+ngx_xngin_ban_drain(ngx_xngin_ban_store_t *st, ngx_slab_pool_t *shpool)
+{
+    while (!ngx_queue_empty(&st->queue)) {
+        ngx_xngin_ban_evict_one(st, shpool);
+    }
+}
+
+
 /* once per cycle, after the zones are set up (init_module): free every
    entry of a kind the new config does not keep in that zone — its bans
    now live elsewhere or are off, and eviction is per kind, so they
    would crowd out the kind the zone still serves for up to a day.  Old
-   workers still draining may add a few back; they expire as usual */
+   workers still draining may add a few back; they expire as usual.
+   With master_process off the process keeps its local stores across
+   the reload: a kind no longer local drops its bans there, so a later
+   reload back to local does not bring them back */
 void
 ngx_http_xngin_ban_reclaim(ngx_http_xngin_main_conf_t *mmcf)
 {
@@ -408,9 +438,8 @@ ngx_http_xngin_ban_reclaim(ngx_http_xngin_main_conf_t *mmcf)
     ngx_shm_zone_t         *zone;
     ngx_slab_pool_t        *shpool;
     ngx_xngin_ban_shctx_t  *sh;
-    ngx_xngin_ban_store_t  *st;
 
-    for (z = 0; z < 2; z++) {
+    for (z = 0; z < XNAP_BAN_KINDS; z++) {
         if (mmcf->bans[z].mode != XNGIN_BANS_SHARED) {
             continue;
         }
@@ -420,41 +449,36 @@ ngx_http_xngin_ban_reclaim(ngx_http_xngin_main_conf_t *mmcf)
             continue;
         }
 
-        if (z == XNAP_BAN_JA4
-            && mmcf->bans[XNAP_BAN_IP].mode == XNGIN_BANS_SHARED
-            && mmcf->bans[XNAP_BAN_IP].zone == zone)
-        {
-            /* the same zone, already seen for ip */
-            continue;
-        }
-
         shpool = (ngx_slab_pool_t *) zone->shm.addr;
         sh = zone->data;
 
         ngx_shmtx_lock(&shpool->mutex);
 
-        for (k = 0; k < 2; k++) {
-            if (mmcf->bans[k].mode == XNGIN_BANS_SHARED
-                && mmcf->bans[k].zone == zone)
+        for (k = 0; k < XNAP_BAN_KINDS; k++) {
+            if (mmcf->bans[k].mode != XNGIN_BANS_SHARED
+                || mmcf->bans[k].zone != zone)
             {
-                continue;
-            }
-
-            st = &sh->stores[k];
-            while (!ngx_queue_empty(&st->queue)) {
-                ngx_xngin_ban_node_free(st, shpool,
-                    ngx_queue_data(ngx_queue_head(&st->queue),
-                                   ngx_xngin_ban_node_t, queue));
+                ngx_xngin_ban_drain(&sh->stores[k], shpool);
             }
         }
 
         ngx_shmtx_unlock(&shpool->mutex);
     }
+
+    if (ngx_process == NGX_PROCESS_SINGLE && ngx_xngin_ban_local_ready) {
+        for (k = 0; k < XNAP_BAN_KINDS; k++) {
+            if (mmcf->bans[k].mode != XNGIN_BANS_LOCAL) {
+                ngx_xngin_ban_drain(&ngx_xngin_ban_local.stores[k], NULL);
+            }
+        }
+    }
 }
 
 
-/* NGX_DECLINED: no room for the ban (zone full, nothing of its kind to
-   evict); NGX_ERROR: bad key, or out of memory for the local store */
+/* key: an ip key (4 or 16 bytes, v4-mapped folded) or a ja4 text.
+   NGX_DECLINED: no room for the ban (zone full even after
+   XNAP_BAN_EVICT_MAX evictions of its kind); NGX_ERROR: bad key, or
+   out of memory for the local store */
 ngx_int_t
 ngx_http_xngin_ban_add(ngx_http_xngin_main_conf_t *mmcf, ngx_uint_t kind,
     ngx_str_t *key, uint64_t ttl, ngx_http_xngin_group_t *group)
@@ -465,14 +489,13 @@ ngx_http_xngin_ban_add(ngx_http_xngin_main_conf_t *mmcf, ngx_uint_t kind,
     ngx_slab_pool_t       *shpool;
     uint32_t               hash;
     size_t                 size;
-    ngx_uint_t             added = 0;
+    ngx_uint_t             i, added = 0;
     ngx_int_t              rc = NGX_OK;
     u_char                 text[NGX_INET6_ADDRSTRLEN];
     ngx_str_t              shown;
 
     if (key == NULL || key->len == 0 || key->len > XNAP_BAN_MAX_KEY
-        || group == NULL
-        || (kind == XNAP_BAN_IP && key->len != 4 && key->len != 16))
+        || group == NULL)
     {
         return NGX_ERROR;
     }
@@ -488,19 +511,21 @@ ngx_http_xngin_ban_add(ngx_http_xngin_main_conf_t *mmcf, ngx_uint_t kind,
        wrap to a small value */
     ttl = ngx_min(ttl, (uint64_t) XNAP_BAN_TTL_MAX);
 
-    st = ngx_xngin_ban_store(mmcf, kind, &shpool, &sh);
-    if (st == NULL) {
-        /* off: the CONTROL path drops it before getting here */
+    sh = ngx_xngin_ban_stores(mmcf, kind, &shpool);
+    if (sh == NULL) {
+        /* the CONTROL path drops an off kind before getting here; a
+           shared zone that is not set up stores nothing */
         return NGX_ERROR;
     }
 
+    st = &sh->stores[kind];
     hash = ngx_xngin_ban_hash(kind, key->data, key->len);
 
     if (shpool) {
         ngx_shmtx_lock(&shpool->mutex);
     }
 
-    ngx_xngin_ban_expire_zone(st, shpool, sh);
+    ngx_xngin_ban_expire_zone(sh, shpool);
 
     n = ngx_xngin_ban_find(st, hash, key->data, key->len,
                            group->name.data, (uint16_t) group->name.len);
@@ -528,14 +553,24 @@ ngx_http_xngin_ban_add(ngx_http_xngin_main_conf_t *mmcf, ngx_uint_t kind,
 
     n = shpool ? ngx_slab_alloc_locked(shpool, size)
                : ngx_alloc(size, ngx_cycle->log);
-    if (n == NULL && shpool) {
-        /* zone full: evict the soonest-expiring entry and retry */
+
+    /* zone full: evict the soonest-expiring entries of the kind, at
+       most XNAP_BAN_EVICT_MAX of them.  One eviction may not do: the
+       freed chunk can be of another slab size (ja4 keys differ in
+       length, and so do group names), and a page goes back to the pool
+       only once all of its chunks are free.  Unbounded, one ban of a
+       rare size could wipe the kind's store under the mutex */
+    for (i = 0; n == NULL && shpool && i < XNAP_BAN_EVICT_MAX; i++) {
+        if (ngx_queue_empty(&st->queue)) {
+            break;
+        }
         ngx_xngin_ban_evict_one(st, shpool);
         n = ngx_slab_alloc_locked(shpool, size);
     }
     if (n == NULL) {
-        /* shm: the zone is full; local: ngx_alloc failed (out of
-           memory, already logged) */
+        /* shm: still no room after the evictions (the bans they took
+           stay gone); local: ngx_alloc failed (out of memory, already
+           logged) */
         rc = shpool ? NGX_DECLINED : NGX_ERROR;
         goto done;
     }
@@ -599,11 +634,13 @@ ngx_http_xngin_ban_check(ngx_http_xngin_main_conf_t *mmcf, ngx_uint_t kind,
         return 0;
     }
 
-    st = ngx_xngin_ban_store(mmcf, kind, &shpool, &sh);
-    if (st == NULL) {
+    sh = ngx_xngin_ban_stores(mmcf, kind, &shpool);
+    if (sh == NULL) {
         /* off: no lookup */
         return 0;
     }
+
+    st = &sh->stores[kind];
 
     /* unlocked fast path: the local store cannot race; for the shm
        store a racy zero just means taking the lock anyway, and a racy
@@ -624,7 +661,7 @@ ngx_http_xngin_ban_check(ngx_http_xngin_main_conf_t *mmcf, ngx_uint_t kind,
     /* expired nodes are otherwise reaped only in ban_add — without
        this, once a single ban has ever existed nentries stays >0 and
        every request takes the shm lock forever */
-    ngx_xngin_ban_expire_zone(st, shpool, sh);
+    ngx_xngin_ban_expire_zone(sh, shpool);
 
     for (i = 0; i < groups->nelts; i++) {
         if (gp[i] == NULL) {
@@ -662,10 +699,6 @@ ngx_http_xngin_ban_check_ip(ngx_http_xngin_main_conf_t *mmcf,
     u_char     buf[XNAP_BAN_IP_KEY];
     ngx_str_t  key;
 
-    if (mmcf->bans[XNAP_BAN_IP].mode == XNGIN_BANS_OFF) {
-        return 0;
-    }
-
     key.len = ngx_xngin_ban_ip_key(sa, buf);
     if (key.len == 0) {
         return 0;
@@ -679,7 +712,7 @@ ngx_http_xngin_ban_check_ip(ngx_http_xngin_main_conf_t *mmcf,
 
 /* ---------- CONTROL frame (agent-pushed ops, even sids) ---------- */
 
-/* count a CONTROL op that took no effect; log at most once a second
+/* count a dropped CONTROL op; log at most once a second
    per group.  A line error_log filters out does not take the second's
    slot, so an info drop does not hide a warn one */
 static void
@@ -728,14 +761,17 @@ ngx_http_xngin_control(ngx_http_xngin_conn_t *c, u_char *payload,
     ngx_str_t                   ip = ngx_null_string;
     ngx_str_t                   ja4 = ngx_null_string;
     ngx_str_t                   key = ngx_null_string;
-    ngx_str_t                   ipkey;
+    ngx_str_t                   bkey;
+    ngx_uint_t                  ip_type = XNAP_VT_STR;
+    ngx_uint_t                  ttl_bad = 0;
+    ngx_uint_t                  kind;
     u_char                      ipbuf[XNAP_BAN_IP_KEY];
     uint64_t                    ttl = 300;
     ngx_int_t                   rc;
 
-    /* control_rate: ops per conn and second.  Each ban takes the ban
-       zone's mutex, shared by every worker's lookups; over the rate a
-       flood is dropped, not applied op by op */
+    /* control_rate: ops per conn and second.  A ban in a shared store
+       takes that zone's mutex, which every worker's lookups in the zone
+       share; over the rate a flood is dropped, not applied op by op */
     if (c->agent->group->control_rate) {
         if (c->ctl_sec != ngx_time()) {
             c->ctl_sec = ngx_time();
@@ -769,12 +805,18 @@ ngx_http_xngin_control(ngx_http_xngin_conn_t *c, u_char *payload,
             op = v.s;
         } else if (name.len == 2 && ngx_memcmp(name.data, "ip", 2) == 0) {
             ip = v.s;
+            ip_type = v.type;
         } else if (name.len == 3 && ngx_memcmp(name.data, "ja4", 3) == 0) {
             ja4 = v.s;
         } else if (name.len == 3 && ngx_memcmp(name.data, "key", 3) == 0) {
             key = v.s;
         } else if (name.len == 3 && ngx_memcmp(name.data, "ttl", 3) == 0) {
-            ttl = v.u;
+            /* only an unsigned ttl: v.u holds nothing for most other
+               types, and a STRLIST's entry count */
+            ttl_bad = (v.type != XNAP_VT_UINT32 && v.type != XNAP_VT_UINT64);
+            if (!ttl_bad) {
+                ttl = v.u;
+            }
         }
     }
 
@@ -785,43 +827,48 @@ ngx_http_xngin_control(ngx_http_xngin_conn_t *c, u_char *payload,
     }
 
     if (op.len == 6 && ngx_memcmp(op.data, "ban-ip", 6) == 0) {
-        if (mmcf->bans[XNAP_BAN_IP].mode == XNGIN_BANS_OFF) {
-            ngx_http_xngin_control_drop(c, NGX_LOG_WARN,
-                                        "not applied: ip bans are off");
-            return NGX_OK;
-        }
+        kind = XNAP_BAN_IP;
 
-        if (ip.len == 0) {
+    } else if (op.len == 7 && ngx_memcmp(op.data, "ban-ja4", 7) == 0) {
+        kind = XNAP_BAN_JA4;
+
+    } else if (op.len == 10 && ngx_memcmp(op.data, "cache-drop", 10) == 0) {
+        ngx_http_xngin_cache_drop(mmcf, &key, &c->agent->group->name);
+        return NGX_OK;
+
+    } else {
+        ngx_log_error(NGX_LOG_WARN, ngx_cycle->log, 0,
+                      "xngin: unknown CONTROL op \"%V\" from %V",
+                      &op, &c->agent->url_text);
+        return NGX_OK;
+    }
+
+    /* a ban: the drop cases in the order SPEC §4.6 lists them */
+
+    if (mmcf->bans[kind].mode == XNGIN_BANS_OFF) {
+        ngx_http_xngin_control_drop(c, NGX_LOG_WARN,
+                                    kind == XNAP_BAN_IP
+                                    ? "not applied: ip bans are off"
+                                    : "not applied: ja4 bans are off");
+        return NGX_OK;
+    }
+
+    if (kind == XNAP_BAN_IP) {
+        if (ip_type == XNAP_VT_STR && ip.len == 0) {
             ngx_http_xngin_control_drop(c, NGX_LOG_INFO, "not stored: no ip");
             return NGX_OK;
         }
 
-        ipkey.len = ngx_xngin_ban_ip_parse(&ip, ipbuf);
-        if (ipkey.len == 0) {
+        bkey.len = ngx_xngin_ban_ip_value(ip_type, &ip, ipbuf);
+        if (bkey.len == 0) {
             ngx_http_xngin_control_drop(c, NGX_LOG_INFO,
                                         "not stored: ip is not an address");
             return NGX_OK;
         }
 
-        ipkey.data = ipbuf;
+        bkey.data = ipbuf;
 
-        if (ngx_http_xngin_ban_add(mmcf, XNAP_BAN_IP, &ipkey, ttl,
-                                   c->agent->group)
-            == NGX_DECLINED)
-        {
-            ngx_http_xngin_control_drop(c, NGX_LOG_WARN,
-                                        "not stored: ban store full");
-        }
-        return NGX_OK;
-    }
-
-    if (op.len == 7 && ngx_memcmp(op.data, "ban-ja4", 7) == 0) {
-        if (mmcf->bans[XNAP_BAN_JA4].mode == XNGIN_BANS_OFF) {
-            ngx_http_xngin_control_drop(c, NGX_LOG_WARN,
-                                        "not applied: ja4 bans are off");
-            return NGX_OK;
-        }
-
+    } else {
         if (ja4.len == 0) {
             ngx_http_xngin_control_drop(c, NGX_LOG_INFO, "not stored: no ja4");
             return NGX_OK;
@@ -833,24 +880,22 @@ ngx_http_xngin_control(ngx_http_xngin_conn_t *c, u_char *payload,
             return NGX_OK;
         }
 
-        if (ngx_http_xngin_ban_add(mmcf, XNAP_BAN_JA4, &ja4, ttl,
-                                   c->agent->group)
-            == NGX_DECLINED)
-        {
-            ngx_http_xngin_control_drop(c, NGX_LOG_WARN,
-                                        "not stored: ban store full");
-        }
+        bkey = ja4;
+    }
+
+    if (ttl_bad) {
+        ngx_http_xngin_control_drop(c, NGX_LOG_INFO,
+                                    "not stored: ttl is not an unsigned "
+                                    "integer");
         return NGX_OK;
     }
 
-    if (op.len == 10 && ngx_memcmp(op.data, "cache-drop", 10) == 0) {
-        ngx_http_xngin_cache_drop(mmcf, &key, &c->agent->group->name);
-        return NGX_OK;
+    if (ngx_http_xngin_ban_add(mmcf, kind, &bkey, ttl, c->agent->group)
+        == NGX_DECLINED)
+    {
+        ngx_http_xngin_control_drop(c, NGX_LOG_WARN,
+                                    "not stored: ban store full");
     }
-
-    ngx_log_error(NGX_LOG_WARN, ngx_cycle->log, 0,
-                  "xngin: unknown CONTROL op \"%V\" from %V",
-                  &op, &c->agent->url_text);
 
     return NGX_OK;
 }

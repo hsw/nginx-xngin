@@ -435,11 +435,12 @@ python3 -m pytest test/cases -q
   only gate lazy ngx_ssl_ja4 at $http_ssl_ja4 access, ~<10µs).
   Ours now lazy too: cb keeps only ch_raw capture (~5µs); JA4 is
   eager ONLY when a hello-time deny can fire (tls_deny, or reachable
-  groups while ja4 bans are on; want=XNAP_JA4_JA4 only), else ja4_ensure(c,h,want)
-  byte-parses once (state stashed on hello->ja4_parse) and emits
-  ja4/ja4one independently on first read — notify/res paths pass
-  JA4|JA4ONE, $xngin_ja4 passes JA4 only. ja4l stays at client-
-  Finished (deferring changes what TCP_INFO measures). Stress bench
+  groups while ja4 bans are on; want=XNAP_JA4_JA4 only), else
+  ja4_ensure(c,h,want) byte-parses once (state stashed on
+  hello->ja4_parse) and emits ja4/ja4one independently on first
+  read — notify/res paths pass JA4|JA4ONE, $xngin_ja4 passes JA4
+  only. ja4l stays at client-Finished (deferring changes what
+  TCP_INFO measures). Stress bench
   (48thr 20s, worker saturated ~1030c/s): phuslu ≈ +0-0.5%,
   xngin ≈ -1.2%/+12µs (hello+ch_raw+ja4l+ja4 scope vs their one
   var). Post-lazy: byte-identical JA4 strings;

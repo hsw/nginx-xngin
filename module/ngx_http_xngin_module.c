@@ -144,19 +144,18 @@ static ngx_command_t ngx_http_xngin_commands[] = {
       0,
       NULL },
 
-    /* offset: the ban kind the directive configures */
     { ngx_string("xngin_ip_bans"),
       NGX_HTTP_MAIN_CONF|NGX_CONF_TAKE1,
       ngx_http_xngin_bans_set,
       NGX_HTTP_MAIN_CONF_OFFSET,
-      XNAP_BAN_IP,
+      offsetof(ngx_http_xngin_main_conf_t, bans[XNAP_BAN_IP]),
       NULL },
 
     { ngx_string("xngin_ja4_bans"),
       NGX_HTTP_MAIN_CONF|NGX_CONF_TAKE1,
       ngx_http_xngin_bans_set,
       NGX_HTTP_MAIN_CONF_OFFSET,
-      XNAP_BAN_JA4,
+      offsetof(ngx_http_xngin_main_conf_t, bans[XNAP_BAN_JA4]),
       NULL },
 
     { ngx_string("xngin_enable"),
@@ -505,7 +504,7 @@ ngx_http_xngin_init_main_conf(ngx_conf_t *cf, void *conf)
     ngx_http_xngin_main_conf_t *mmcf = conf;
     ngx_uint_t                  k;
 
-    for (k = 0; k < 2; k++) {
+    for (k = 0; k < XNAP_BAN_KINDS; k++) {
         if (mmcf->bans[k].mode == XNGIN_BANS_UNSET) {
             mmcf->bans[k].mode = XNGIN_BANS_LOCAL;
             mmcf->bans[k].cap = XNGIN_BANS_LOCAL_CAP;
@@ -1364,26 +1363,43 @@ ngx_http_xngin_cache_zone(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
    name given to both kinds (or to the alias and, across a reload, to
    the new directives) is one zone with one pool, nginx refuses the
    name at another size, and xngin_cache_zone / xngin_stats under the
-   same name are "a different use" */
+   same name are "a different use".  spec: the "name:size" part of the
+   directive's value; expected: its form, for the error */
 static ngx_shm_zone_t *
-ngx_http_xngin_ban_shared(ngx_conf_t *cf, ngx_str_t *name, ngx_str_t *s)
+ngx_http_xngin_ban_shared(ngx_conf_t *cf, ngx_str_t *value, ngx_str_t *spec,
+    const char *expected)
 {
+    u_char          *p;
     ssize_t          size;
+    ngx_str_t        name, s;
     ngx_shm_zone_t  *zone;
 
-    if (name->len == 0) {
+    p = ngx_strlchr(spec->data, spec->data + spec->len, ':');
+    if (p == NULL) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "invalid value \"%V\", expected %s",
+                           value, expected);
+        return NULL;
+    }
+
+    name.data = spec->data;
+    name.len = p - spec->data;
+    s.data = p + 1;
+    s.len = spec->data + spec->len - s.data;
+
+    if (name.len == 0) {
         ngx_conf_log_error(NGX_LOG_EMERG, cf, 0, "empty ban zone name");
         return NULL;
     }
 
-    size = ngx_parse_size(s);
+    size = ngx_parse_size(&s);
     if (size == NGX_ERROR || size < 81920) {
         ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
                            "invalid zone size (min 80k)");
         return NULL;
     }
 
-    zone = ngx_shared_memory_add(cf, name, size,
+    zone = ngx_shared_memory_add(cf, &name, size,
                                  &ngx_http_xngin_ban_zone_set);
     if (zone == NULL) {
         return NULL;
@@ -1401,10 +1417,9 @@ static char *
 ngx_http_xngin_ban_zone_set(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 {
     ngx_http_xngin_main_conf_t *mmcf = conf;
-    ngx_str_t                  *value, name, s;
+    ngx_str_t                  *value;
     ngx_shm_zone_t             *zone;
     ngx_uint_t                  k;
-    u_char                     *p;
 
     if (mmcf->bans[XNAP_BAN_IP].set_by == XNGIN_BANS_BY_ALIAS) {
         return "is duplicate";
@@ -1420,23 +1435,12 @@ ngx_http_xngin_ban_zone_set(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 
     value = cf->args->elts;
 
-    p = ngx_strlchr(value[1].data, value[1].data + value[1].len, ':');
-    if (p == NULL) {
-        return "expected name:size";
-    }
-
-    name.data = value[1].data;
-    name.len = p - value[1].data;
-
-    s.data = p + 1;
-    s.len = value[1].data + value[1].len - (p + 1);
-
-    zone = ngx_http_xngin_ban_shared(cf, &name, &s);
+    zone = ngx_http_xngin_ban_shared(cf, &value[1], &value[1], "name:size");
     if (zone == NULL) {
         return NGX_CONF_ERROR;
     }
 
-    for (k = 0; k < 2; k++) {
+    for (k = 0; k < XNAP_BAN_KINDS; k++) {
         mmcf->bans[k].mode = XNGIN_BANS_SHARED;
         mmcf->bans[k].zone = zone;
         mmcf->bans[k].set_by = XNGIN_BANS_BY_ALIAS;
@@ -1450,11 +1454,11 @@ ngx_http_xngin_ban_zone_set(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 static char *
 ngx_http_xngin_bans_set(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 {
-    ngx_http_xngin_main_conf_t *mmcf = conf;
-    ngx_http_xngin_bans_t      *b = &mmcf->bans[cmd->offset];
-    ngx_str_t                  *value, v, name, s;
-    ngx_int_t                   n;
-    u_char                     *p;
+    ngx_http_xngin_bans_t  *b;
+    ngx_str_t              *value, v, spec;
+    ngx_int_t               n;
+
+    b = (ngx_http_xngin_bans_t *) ((u_char *) conf + cmd->offset);
 
     if (b->set_by == XNGIN_BANS_BY_ALIAS) {
         return "is combined with xngin_ban_zone";
@@ -1496,20 +1500,11 @@ ngx_http_xngin_bans_set(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
         b->cap = n;
 
     } else if (v.len >= 7 && ngx_strncmp(v.data, "shared:", 7) == 0) {
-        name.data = v.data + 7;
-        p = ngx_strlchr(name.data, v.data + v.len, ':');
-        if (p == NULL) {
-            ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
-                               "invalid value \"%V\", expected "
-                               "shared:name:size", &v);
-            return NGX_CONF_ERROR;
-        }
+        spec.data = v.data + 7;
+        spec.len = v.len - 7;
 
-        name.len = p - name.data;
-        s.data = p + 1;
-        s.len = v.data + v.len - s.data;
-
-        b->zone = ngx_http_xngin_ban_shared(cf, &name, &s);
+        b->zone = ngx_http_xngin_ban_shared(cf, &v, &spec,
+                                            "shared:name:size");
         if (b->zone == NULL) {
             return NGX_CONF_ERROR;
         }
@@ -2906,8 +2901,13 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
 
     /* agent-pushed IP bans only bind groups this location consults;
        a ban is a hard deny — finalize it here rather than returning
-       403 through the checker, where `satisfy any` can soften it */
-    mmcf = ngx_http_get_module_main_conf(r, ngx_http_xngin_module);
+       403 through the checker, where `satisfy any` can soften it.
+       The store comes from the current cycle's config (ngx_cycle),
+       where CONTROL adds bans: with master_process off a conn opened
+       before a reload runs its requests on the old config, whose
+       shared zone the reload may have unmapped */
+    mmcf = ngx_http_cycle_get_module_main_conf(ngx_cycle,
+                                               ngx_http_xngin_module);
     if (mmcf && lcf->groups
         && ngx_http_xngin_ban_check_ip(mmcf, r->connection->sockaddr,
                                        lcf->groups))
