@@ -394,8 +394,12 @@ Semantics — every pushed state is scoped to the agent's own group:
   the pushing group.
 - `ban-ja4`: subsequent ClientHellos carrying `ja4` are aborted during
   the handshake — the TLS equivalent of `xngin_tls_deny`, but dynamic —
-  on servers with `xngin_tls_inspect` whose locations use the pushing
-  group.
+  on servers whose locations use the pushing group, picked by the
+  hello's SNI. The check runs in the ClientHello callback on the SSL_CTX
+  of the `listen` address's default server, before SNI switching, so it
+  applies only on addresses whose default server sets an xngin TLS
+  directive (`xngin_tls_inspect`, `xngin_h2_inspect` or
+  `xngin_tls_deny`); the server the ban binds needs none itself.
 - `cache-drop`: evicts the verdict-cache entry whose key equals the
   raw `xngin_cache_key` value, but only when the entry was stored by a
   verdict from the pushing group.
