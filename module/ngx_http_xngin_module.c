@@ -2708,11 +2708,22 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
         return NGX_DECLINED;
     }
 
+    ctx = ngx_http_get_module_ctx(r, ngx_http_xngin_module);
+
+    /* already dispatched, awaiting verdict (or fire-and-forget).  The
+       checker stays on this handler while it waits, so any writable
+       edge on the client conn runs it again: nothing below may answer
+       or change the request then — its stream, timer and suspend ref
+       belong to the wait, and the verdict would finalize it a second
+       time.  A ban pushed meanwhile is the verdict's to weigh, as for
+       a resolved request below */
+    if (ctx != NULL && ctx->dispatched && ctx->state != XNAP_ST_DONE) {
+        return ctx->async ? NGX_DECLINED : NGX_DONE;
+    }
+
     if (ngx_http_xngin_range_strip(r, lcf) != NGX_OK) {
         return NGX_HTTP_INTERNAL_SERVER_ERROR;
     }
-
-    ctx = ngx_http_get_module_ctx(r, ngx_http_xngin_module);
 
     /* resumed after verdict/timeout: return stored rc — a resolved
        request must not be re-checked against bans that its own
@@ -2762,11 +2773,6 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
         ctx->steps = lcf->steps;
         ctx->async = (lcf->mode == XNAP_MODE_ASYNC);
         ctx->cache_status = XNAP_CACHE_BYPASS;
-    }
-
-    /* already dispatched, awaiting verdict (or fire-and-forget) */
-    if (ctx->dispatched) {
-        return ctx->async ? NGX_DECLINED : NGX_DONE;
     }
 
     /* a declared body already over the inspection cap is refused
