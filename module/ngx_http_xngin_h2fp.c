@@ -1630,16 +1630,38 @@ ngx_http_xngin_syn_read(ngx_connection_t *c)
 #endif /* NGX_LINUX */
 
 
-/* walk a hash's packed buckets calling fn on each value */
+/* OR one server's inspect flags into *flags */
 static void
-ngx_http_xngin_each_hash(ngx_hash_t *hash, unsigned *flags)
+ngx_http_xngin_srv_wants(ngx_http_core_srv_conf_t *cscf, unsigned *flags)
 {
-    ngx_hash_elt_t              *e;
-    ngx_uint_t                   i;
-    ngx_http_core_srv_conf_t    *cscf;
-    ngx_http_xngin_srv_conf_t   *xscf;
+    ngx_http_xngin_srv_conf_t  *xscf;
 
-    if (hash == NULL) {
+    xscf = cscf->ctx->srv_conf[ngx_http_xngin_module.ctx_index];
+    if (xscf != NULL) {
+        if (xscf->h2_inspect) {
+            *flags |= 1;
+        }
+        if (xscf->tcp_inspect) {
+            *flags |= 2;
+        }
+    }
+}
+
+
+/* walk a server-name hash's packed buckets.  `wc` marks a wildcard
+   hash (ngx_hash_wildcard_init): its values carry a tag in the two
+   low bits — 0/1 a server conf, 2/3 a nested ngx_hash_wildcard_t
+   (ngx_hash_find_wc_head/_tail) whose own `value`, when set, is an
+   untagged server conf.  Exact-name hashes hold plain server confs */
+static void
+ngx_http_xngin_each_hash(ngx_hash_t *hash, ngx_uint_t wc, unsigned *flags)
+{
+    void                 *value;
+    ngx_uint_t            i;
+    ngx_hash_elt_t       *e;
+    ngx_hash_wildcard_t  *nested;
+
+    if (hash == NULL || hash->buckets == NULL) {
         return;
     }
 
@@ -1650,15 +1672,21 @@ ngx_http_xngin_each_hash(ngx_hash_t *hash, unsigned *flags)
         }
 
         while (e->value) {
-            cscf = e->value;
-            xscf = cscf->ctx->srv_conf[ngx_http_xngin_module.ctx_index];
-            if (xscf != NULL) {
-                if (xscf->h2_inspect) {
-                    *flags |= 1;
+            value = e->value;
+
+            if (wc && ((uintptr_t) value & 2)) {
+                nested = (ngx_hash_wildcard_t *)
+                             ((uintptr_t) value & (uintptr_t) ~3);
+                if (nested->value) {
+                    ngx_http_xngin_srv_wants(nested->value, flags);
                 }
-                if (xscf->tcp_inspect) {
-                    *flags |= 2;
+                ngx_http_xngin_each_hash(&nested->hash, 1, flags);
+
+            } else {
+                if (wc) {
+                    value = (void *) ((uintptr_t) value & (uintptr_t) ~3);
                 }
+                ngx_http_xngin_srv_wants(value, flags);
             }
 
             e = (ngx_hash_elt_t *)
@@ -1679,45 +1707,28 @@ ngx_http_xngin_addr_wants(ngx_http_addr_conf_t *conf)
 {
     unsigned                    flags = 0;
     ngx_http_virtual_names_t   *vn;
-    ngx_http_xngin_srv_conf_t  *xscf;
 #if (NGX_PCRE)
-    ngx_http_server_name_t     *sn;
     ngx_uint_t                  i;
 #endif
 
-    xscf = conf->default_server->ctx
-           ->srv_conf[ngx_http_xngin_module.ctx_index];
-    if (xscf != NULL) {
-        flags |= xscf->h2_inspect ? 1 : 0;
-        flags |= xscf->tcp_inspect ? 2 : 0;
-    }
+    ngx_http_xngin_srv_wants(conf->default_server, &flags);
 
     vn = conf->virtual_names;
     if (vn == NULL || flags == 3) {
         return flags;
     }
 
-    ngx_http_xngin_each_hash(&vn->names.hash, &flags);
+    ngx_http_xngin_each_hash(&vn->names.hash, 0, &flags);
     if (vn->names.wc_head) {
-        ngx_http_xngin_each_hash(&vn->names.wc_head->hash, &flags);
+        ngx_http_xngin_each_hash(&vn->names.wc_head->hash, 1, &flags);
     }
     if (vn->names.wc_tail) {
-        ngx_http_xngin_each_hash(&vn->names.wc_tail->hash, &flags);
+        ngx_http_xngin_each_hash(&vn->names.wc_tail->hash, 1, &flags);
     }
 
 #if (NGX_PCRE)
-    sn = vn->regex;
     for (i = 0; i < vn->nregex; i++) {
-        xscf = sn[i].server->ctx
-               ->srv_conf[ngx_http_xngin_module.ctx_index];
-        if (xscf != NULL) {
-            if (xscf->h2_inspect) {
-                flags |= 1;
-            }
-            if (xscf->tcp_inspect) {
-                flags |= 2;
-            }
-        }
+        ngx_http_xngin_srv_wants(vn->regex[i].server, &flags);
     }
 #endif
 
