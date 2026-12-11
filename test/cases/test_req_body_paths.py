@@ -2,20 +2,23 @@
 subrequest that inherits the parent's body headers, a sequential chain
 where every step streams a body replacement, a second VERDICT while a
 streamed replacement is due and other failures of a committed
-replacement, an error_page hop after
-nginx failed the body read part-way, a chunked body over the cap in a
-chain, an agent that dies while the body streams to it, and a chain
-step that fails before it sends anything.
+replacement, an error_page hop after nginx failed the body read
+part-way, a hop that replaces a body whose read is still open, a
+chunked body over the cap in a chain, an agent that dies while the
+body streams to it, and a chain step that fails before it sends
+anything.
 """
 
 import json
 import shutil
 import socket
 import subprocess
+import threading
 import time
 
 import pytest
 
+import h2fp
 import stacklib
 from resp_path_util import chunk, hits, raw_exchange, split_responses
 from resp_tap_util import wait_stats
@@ -112,9 +115,9 @@ def test_subrequest_inherited_over_cap_length_is_not_refused(stack):
 
 # ---- chained streamed replacements ----
 
-def _stream_repl(text):
-    return {"default": {"action": "allow", "body_stream": True},
-            "rules": [{"match": {"uri_contains": "/p"},
+def _stream_repl(text, uri="/p"):
+    return {"default": {"action": "allow"},
+            "rules": [{"match": {"uri_contains": uri},
                        "verdict": {"action": "allow", "body_stream": True},
                        "behavior": {"stream_body": text}}]}
 
@@ -548,7 +551,7 @@ FAILING = {"400": b"zz\r\nbad\r\n",
            "413": b"20\r\n" + b"B" * 32 + b"\r\n0\r\n\r\n"}
 
 
-def _hop_stack(stack, tmp_path, extra=""):
+def _hop_stack(stack, tmp_path, extra="", **kw):
     www = tmp_path / "www" / "insp"
     www.mkdir(parents=True)
     (www / "hop.txt").write_text("hop\n")
@@ -561,7 +564,7 @@ def _hop_stack(stack, tmp_path, extra=""):
            f"xngin_timeout 3s; xngin_body_inspect on; "
            f"root {tmp_path}/www; }}\n" + extra)
     return stack(agents_rules=[ALLOW, ALLOW],
-                 extra_groups={"hop": [1]}, loc_blocks=loc).start()
+                 extra_groups={"hop": [1]}, loc_blocks=loc, **kw).start()
 
 
 def _send_parts(port, path, parts):
@@ -591,7 +594,9 @@ def test_error_page_hop_flags_partial_body_truncated(stack, tmp_path,
     chunk over client_max_body_size -> 413) after the first chunk was
     saved.  The error_page target is inspected with the request body it
     inherits: that prefix must reach its agent flagged truncated, in
-    the NOTIFY and on the last BODY frame, not as a complete body."""
+    the NOTIFY and on the last BODY frame, not as a complete body.
+    freenginx drops the saved prefix on a failed read: the NOTIFY
+    flags the body truncated and no body goes out."""
     s = _hop_stack(stack, tmp_path)
     got = _send_parts(s.listen_port, b"/u/x", [GOOD_CHUNK, FAILING[status]])
     assert got.startswith(b"HTTP/1.1 " + status.encode()), got[:60]
@@ -601,15 +606,12 @@ def test_error_page_hop_flags_partial_body_truncated(stack, tmp_path,
     stats = s.agents[1].fresh_stats()
     assert stats.get("notifies", 0) == 1, stats
     assert stats["last_notify"].get("body-truncated") is True
-    assert stats.get("body_trunc", 0) == 1, stats
     if stacklib.IS_FREENGINX:
-        # strict by hand: only the body is the expected failure here
-        if stats["last_body"] == "A" * 16:
-            pytest.fail("freenginx sends the saved prefix now: drop the "
-                        "expected failure")
-        pytest.xfail("freenginx drops the saved body on a failed read; "
-                     "the module then forwards the read buffer (fix "
-                     "pending)")
+        assert stats.get("bodies", 0) == 0, stats
+        assert stats.get("body_trunc", 0) == 0, stats
+        assert not stats.get("last_body"), stats
+        return
+    assert stats.get("body_trunc", 0) == 1, stats
     assert stats["last_body"] == "A" * 16
 
 
@@ -632,6 +634,561 @@ def test_error_page_hop_complete_body_not_truncated(stack, tmp_path):
     assert "body-truncated" not in stats["last_notify"]
     assert stats.get("body_trunc", 0) == 0, stats
     assert stats["last_body"] == "A" * 16
+
+
+@pytest.mark.skipif(not stacklib.HAVE_H2 or not stacklib.HAVE_CURL_H2,
+                    reason="needs http_v2_module and curl with HTTP/2")
+def test_error_page_hop_h2_over_max_sends_no_body(stack, tmp_path):
+    """h2: DATA past client_max_body_size fails the read (413) before
+    any of it is saved, and error_page hops into an inspected location.
+    Its agent gets a NOTIFY flagged body-truncated and no BODY: the
+    refused DATA is not the body."""
+    s = _hop_stack(stack, tmp_path, srv_extra="http2 on;")
+    rc = subprocess.run(
+        ["curl", "-s", "--http2-prior-knowledge",
+         "-w", "%{http_code} %{http_version}", "-H", "Content-Length:",
+         "-H", "Transfer-Encoding:", "--data-binary", "@-",
+         s.url("/u/x")],
+        input=b"h2-body-" * 8, capture_output=True, timeout=10)
+    assert rc.stdout == b"hop\n413 2", rc
+    stats = s.agents[1].fresh_stats()
+    assert stats.get("notifies", 0) == 1, stats
+    assert stats["last_notify"].get("body-truncated") is True, stats
+    assert stats.get("bodies", 0) == 0, stats
+    assert not stats.get("last_body"), stats
+
+
+# ---- error_page hop never forwards raw request bytes ----
+
+class _Recorder:
+    """A keepalive upstream that keeps every byte nginx sends on each
+    conn.  It frames requests by Content-Length alone and answers each
+    one without closing, so bytes past a declared body are taken as
+    the next request, as a real keepalive backend takes them.  With
+    answer=False it answers nothing and closes the conn once the
+    terminating chunk of a chunked request is in: nginx fails the
+    request with 502."""
+
+    def __init__(self, answer=True):
+        self.answer = answer
+        self.errors = []        # (error, conn bytes): bad Content-Length
+        self.sock = socket.socket()
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(16)
+        self.port = self.sock.getsockname()[1]
+        self.conns = []         # bytearray per accepted conn
+        self.last = time.monotonic()
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self):
+        while True:
+            try:
+                c, _ = self.sock.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._serve, args=(c,),
+                             daemon=True).start()
+
+    def _serve(self, c):
+        buf = bytearray()
+        self.conns.append(buf)
+        self.last = time.monotonic()
+        answered = 0
+        try:
+            while True:
+                d = c.recv(65536)
+                if not d:
+                    break
+                buf += d
+                self.last = time.monotonic()
+                if not self.answer:
+                    if b"\r\n0\r\n\r\n" in buf:
+                        break
+                    continue
+                n = len(_split_requests(bytes(buf))[0])
+                for _ in range(answered, n):
+                    c.sendall(b"HTTP/1.1 200 OK\r\n"
+                              b"Content-Length: 2\r\n\r\nok")
+                answered = n
+        except ValueError as e:
+            self.errors.append((repr(e), bytes(buf)))
+        except OSError:
+            pass
+        finally:
+            c.close()
+
+    def settled(self, idle=0.3, limit=3.0):
+        """the bytes of every conn once nothing arrived for `idle`"""
+        idled = stacklib.poll(lambda: time.monotonic() - self.last,
+                              lambda t: t >= idle, limit)
+        assert idled >= idle, "recorder never went idle"
+        assert not self.errors, self.errors
+        return [bytes(b) for b in self.conns]
+
+    def close(self):
+        # close() alone does not wake the accept() thread on Linux
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self.sock.close()
+
+
+def _split_requests(raw):
+    """[(head, body)] framed by Content-Length (a body short of it is
+    taken as it is), and the bytes after the last complete head.  A
+    chunked head takes every byte after it as its body: after a failed
+    unbuffered read stock nginx sends the hop's body unframed under
+    Transfer-Encoding: chunked"""
+    reqs, pos = [], 0
+    while True:
+        end = raw.find(b"\r\n\r\n", pos)
+        if end < 0:
+            return reqs, raw[pos:]
+        head = raw[pos:end]
+        n = 0
+        for ln in head.split(b"\r\n")[1:]:
+            k, _, v = ln.partition(b":")
+            k = k.strip().lower()
+            if k == b"content-length":
+                n = int(v.strip() or 0)
+            elif k == b"transfer-encoding":
+                n = len(raw) - end - 4
+        reqs.append((head, raw[end + 4:end + 4 + n]))
+        pos = end + 4 + n
+
+
+# marks every byte of the client's body that is not decoded body data
+MARK = b"SMUGGLED"
+# an invalid chunk size line that is also a complete request
+SMUGGLE = b"GET /" + MARK + b" HTTP/1.1\r\nHost: x\r\n\r\n"
+# one valid chunk whose wire bytes fill a 1k body buffer exactly
+FILL_1K = b"3f9\r\n" + b"A" * 0x3f9 + b"\r\n"
+# a first chunk over the limit, nothing saved before it
+OVER = b"100\r\n" + MARK * 32 + b"\r\n0\r\n\r\n"
+
+# proxying to a keepalive recorder, Host pinned so the lanes compare
+UP = ('proxy_http_version 1.1; proxy_set_header Connection ""; '
+      'proxy_set_header Host x; proxy_read_timeout 2s;')
+
+
+def _inspected(extra=""):
+    """an origin that reads the body for its agent and hops when nginx
+    fails the read"""
+    return ("xngin_enable on; xngin_group waf; xngin_timeout 3s; "
+            "xngin_body_inspect on; " + extra +
+            " error_page 400 413 = {target}; proxy_pass http://backend;")
+
+
+# the module raises client_body_buffer_size to xngin_body_max, so the
+# cap comes down too; the body past it passes uninspected
+SPILL = _inspected("xngin_body_max 1k; xngin_body_uninspectable pass; "
+                   "client_body_buffer_size 1k;")
+
+# an unbuffered origin proxying to `closer`
+UNBUF = ("proxy_request_buffering off; proxy_next_upstream off; " + UP +
+         " error_page {codes} = {{target}}; proxy_pass http://closer;")
+
+# one client write of valid chunk data past the 8k a chunked read asks
+# for at a time (large_client_header_buffers), then a bad size line:
+# with room in the body buffer (no flush) nginx reads it in two passes
+# of one read call, the first saves its data in rb->bufs, the second
+# fails
+MID = b"3000\r\n" + b"B" * 0x3000 + b"\r\n" + SMUGGLE
+
+# trigger -> (origin location directives, body parts after the head,
+# the byte the control's hop forwards as its whole body, if any: that
+# rb->bufs held a piece of the body, so the trigger hit its case;
+# freenginx clears rb->bufs on a failed read and forwards none)
+RAW_HOP = {
+    # bad chunk size before the first chunk is saved: nginx 400
+    "bad_chunk_400": (_inspected(), [SMUGGLE], None),
+    # first chunk over client_max_body_size: nginx 413
+    "over_max_413": (_inspected("client_max_body_size 40;"), [OVER],
+                     None),
+    # valid chunks spilled to a temp file past client_body_buffer_size
+    # (nginx empties rb->bufs and reuses rb->buf), then a bad one
+    "spill_400": (SPILL, [FILL_1K, FILL_1K, SMUGGLE], None),
+    # a spill, then a chunk saved in rb->bufs by a read of its own,
+    # then a bad one: rb->bufs holds only that chunk, from the middle
+    # of the body, while its start sits in the temp file
+    "spill_tail_400": (SPILL, [FILL_1K, b"10\r\n" + b"B" * 16 + b"\r\n",
+                               SMUGGLE], b"B"),
+    # the module's own mid-read 413 (xngin_body_uninspectable deny):
+    # the decoder stops at the last chunk, so what the client sent
+    # after it in the same read (here a pipelined request) stays in
+    # rb->buf
+    "xngin_413": (_inspected("xngin_body_max 64;"), [OVER + SMUGGLE],
+                  None),
+    # a successful unbuffered read: the upstream sent the body and
+    # emptied rb->bufs, then failed (502); the pipelined request read
+    # with the last chunk stays in rb->buf
+    "unbuffered_502": (UNBUF.format(codes="502"),
+                       [b"5\r\nhello\r\n0\r\n\r\n" + SMUGGLE], None),
+    # an unbuffered read that fails mid-upload (400) after the upstream
+    # took the first chunk: rb->bufs holds what the failing read call
+    # saved before the bad size line, from the middle of the body
+    "unbuffered_mid_400": ("client_body_buffer_size 64k; "
+                           + UNBUF.format(codes="400"),
+                           [b"5\r\nhello\r\n", MID], b"B"),
+}
+
+
+def _raw_hop_stack(stack, recs, origin):
+    """/u/ and /c/ read the body the same way and hop on its failure
+    to a proxying location: @hop inspects the body on an agent of its
+    own, @plain (the control) does not.  Each proxies to its own
+    keepalive recorder; `closer` fails what it gets."""
+    main = "".join(f"upstream rec_{n} {{ server 127.0.0.1:{r.port}; "
+                   f"keepalive 2; }}\n" for n, r in recs.items()
+                   if n != "closer")
+    main += f"upstream closer {{ server 127.0.0.1:{recs['closer'].port}; }}\n"
+    loc = "".join(
+        f"location /{lane}/ {{ {origin.format(target=target)} }}\n"
+        for lane, target in (("u", "@hop"), ("c", "@plain")))
+    loc += (f"location @hop {{ xngin_enable on; xngin_group hop; "
+            f"xngin_timeout 3s; xngin_body_inspect on; {UP} "
+            f"proxy_pass http://rec_u; }}\n"
+            f"location @plain {{ {UP} proxy_pass http://rec_c; }}\n")
+    # the hop agent is a backup in waf: waf picks never reach it
+    return stack(agents_rules=[ALLOW, ALLOW], extra_groups={"hop": [1]},
+                 server_suffix=["", " backup"], main_extra=main,
+                 loc_blocks=loc).start()
+
+
+@pytest.mark.parametrize("trigger", list(RAW_HOP))
+def test_error_page_hop_forwards_no_raw_body_bytes(stack, trigger):
+    """rb->bufs holds no body, or not the body from its start, while
+    rb->buf holds raw wire bytes: chunk framing, data never decoded,
+    or bytes past the last chunk.  error_page hops into a location
+    that inspects the body and proxies it to a keepalive upstream.
+    None of those bytes may reach the agent as body or the upstream
+    after the request, where they would be a second request nobody
+    inspected: the hop's agent gets a NOTIFY flagged body-truncated
+    and no BODY, and the upstream gets exactly the bytes the control
+    hop without xngin sends (stock nginx may declare a length it does
+    not send: not checked here)."""
+    origin, parts, tail = RAW_HOP[trigger]
+    recs = {"u": _Recorder(), "c": _Recorder(),
+            "closer": _Recorder(answer=False)}
+    try:
+        s = _raw_hop_stack(stack, recs, origin)
+        got = {lane: _send_parts(s.listen_port, b"/%s/x" % lane.encode(),
+                                 parts)
+               for lane in ("c", "u")}
+        raw = {lane: recs[lane].settled() for lane in ("c", "u")}
+    finally:
+        for r in recs.values():
+            r.close()
+    for lane in ("c", "u"):
+        assert got[lane].startswith(b"HTTP/1.1 200"), (lane,
+                                                       got[lane][:200])
+    if trigger.startswith("spill"):
+        # each lane spilled: the warning names its request
+        spilled = [ln for ln in s.error_log().splitlines()
+                   if "buffered to a temporary file" in ln]
+        for lane in ("c", "u"):
+            assert any(f'"POST /{lane}/x ' in ln for ln in spilled), \
+                (lane, spilled)
+    # the control: stock nginx forwards one request, nothing raw
+    assert len(raw["c"]) == 1, raw["c"]
+    reqs, rest = _split_requests(raw["c"][0])
+    assert len(reqs) == 1 and rest == b"", raw["c"]
+    assert MARK not in raw["c"][0], raw["c"]
+    if tail is not None and not stacklib.IS_FREENGINX:
+        # rb->bufs held a piece of the body when the read failed
+        body = reqs[0][1]
+        assert body and body == tail * len(body), raw["c"]
+    hop = b"".join(raw["u"])
+    assert MARK not in hop, hop
+    assert hop == raw["c"][0].replace(b" /c/x ", b" /u/x ", 1), hop
+    # the hop's step is sync: its NOTIFY (and any BODY) was in before
+    # the upstream saw the request
+    stats = s.agents[1].fresh_stats()
+    assert stats.get("notifies", 0) == 1, stats
+    assert stats["last_notify"]["uri"] == "/u/x", stats["last_notify"]
+    assert stats["last_notify"].get("body-truncated") is True, stats
+    assert stats.get("bodies", 0) == 0, stats
+    assert stats.get("body_trunc", 0) == 0, stats
+    assert not stats.get("last_body"), stats
+
+
+@pytest.mark.parametrize("codes,parts", [
+    ("400", [b"5\r\nhello\r\n", MID]),
+    ("502", [b"5\r\nhello\r\n0\r\n\r\n"])], ids=["mid_400", "done_502"])
+def test_second_hop_after_unbuffered_failure_sends_no_body(stack, codes,
+                                                           parts):
+    """An unbuffered read fails mid-upload with a piece from the middle
+    of the body in rb->bufs (or completes, and the upstream that took
+    the body away fails).  error_page hops to a location without
+    xngin whose buffered proxy resets request_body_no_buffering and
+    fails (502), and a second error_page hops into an inspected
+    location.  Its agent still gets no body: the piece is not the
+    body's start, and an emptied rb->bufs is not an empty body."""
+    recs = {"closer": _Recorder(answer=False), "u": _Recorder()}
+    down = stacklib.free_port()
+    try:
+        main = (f"upstream closer {{ server 127.0.0.1:"
+                f"{recs['closer'].port}; }}\n"
+                f"upstream rec_u {{ server 127.0.0.1:{recs['u'].port}; "
+                f"keepalive 2; }}\n")
+        loc = ("location /u/ { recursive_error_pages on; "
+               "client_body_buffer_size 64k; "
+               + UNBUF.format(codes=codes).format(target="@relay")
+               + " }\n"
+               "location @relay { recursive_error_pages on; "
+               "proxy_next_upstream off; error_page 502 = @hop; " + UP +
+               f" proxy_pass http://127.0.0.1:{down}; }}\n"
+               "location @hop { xngin_enable on; xngin_group hop; "
+               "xngin_timeout 3s; xngin_body_inspect on; " + UP +
+               " proxy_pass http://rec_u; }\n")
+        s = stack(agents_rules=[ALLOW, ALLOW], extra_groups={"hop": [1]},
+                  server_suffix=["", " backup"], main_extra=main,
+                  loc_blocks=loc).start()
+        got = _send_parts(s.listen_port, b"/u/x", parts)
+        raw = recs["u"].settled()
+    finally:
+        for r in recs.values():
+            r.close()
+    assert got.startswith(b"HTTP/1.1 200"), got[:200]
+    hop = b"".join(raw)
+    assert MARK not in hop, hop
+    stats = s.agents[1].fresh_stats()
+    assert stats.get("notifies", 0) == 1, stats
+    assert stats["last_notify"]["uri"] == "/u/x", stats["last_notify"]
+    assert stats["last_notify"].get("body-truncated") is True, stats
+    assert stats.get("bodies", 0) == 0, stats
+    assert not stats.get("last_body"), stats
+
+
+def test_hop_after_unbuffered_failure_chain_inspects_replacement(stack):
+    """An unbuffered upstream took the body and failed (502); the
+    error_page hop inspects in a two-step chain.  Step 1 gets no body
+    (the upstream has it) and installs a replacement; step 2 inspects
+    that replacement as a complete body, and the upstream gets it.
+    freenginx drops the body of an unbuffered read at every later read
+    call (the hop's proxy included): its upstream gets none."""
+    recs = {"closer": _Recorder(answer=False), "u": _Recorder()}
+    repl = {"default": {"action": "allow", "req_body": "REPLACED"},
+            "rules": []}
+    try:
+        main = (f"upstream closer {{ server 127.0.0.1:"
+                f"{recs['closer'].port}; }}\n"
+                f"upstream rec_u {{ server 127.0.0.1:{recs['u'].port}; "
+                f"keepalive 2; }}\n")
+        loc = ("location /u/ { "
+               + UNBUF.format(codes="502").format(target="@hop") + " }\n"
+               "location @hop { xngin_enable on; xngin_group s1; "
+               "xngin_group s2; xngin_timeout 3s; xngin_body_inspect on; "
+               "xngin_body_replace on; " + UP +
+               " proxy_pass http://rec_u; }\n")
+        s = stack(agents_rules=[repl, ALLOW],
+                  extra_groups={"s1": [0], "s2": [1]},
+                  server_suffix=["", " backup"], main_extra=main,
+                  loc_blocks=loc).start()
+        got = _send_parts(s.listen_port, b"/u/x",
+                          [b"5\r\nhello\r\n0\r\n\r\n"])
+        raw = recs["u"].settled()
+    finally:
+        for r in recs.values():
+            r.close()
+    assert got.startswith(b"HTTP/1.1 200"), got[:200]
+    reqs, rest = _split_requests(b"".join(raw))
+    assert len(reqs) == 1 and rest == b"", raw
+    assert reqs[0][1] == (b"" if stacklib.IS_FREENGINX else b"REPLACED"), \
+        raw
+    first = s.agents[0].fresh_stats()
+    assert first["last_notify"].get("body-truncated") is True, first
+    assert first.get("bodies", 0) == 0, first
+    second = s.agents[1].fresh_stats()
+    assert second.get("notifies", 0) == 1, second
+    assert "body-truncated" not in second["last_notify"], second
+    assert second.get("body_trunc", 0) == 0, second
+    assert second["last_body"] == "REPLACED", second
+
+
+# ---- a read still open when a hop installs a replacement ----
+
+REPL = {"default": {"action": "allow", "req_body": "REPLACED"},
+        "rules": []}
+# step 2 holds its verdict: the window for the client's late bytes.
+# A verdict that came first would answer before them: the tests check
+# no answer is out when they send, so a slow run fails loudly
+SLOW = {"default": {"action": "allow"},
+        "rules": [{"match": {"uri_contains": "/u/"},
+                   "verdict": {"action": "allow"},
+                   "behavior": {"delay_ms": 4000}}]}
+# the origin's own agent answers deny on the NOTIFY, mid-upload
+EARLY_DENY = {"default": {"action": "allow"},
+              "rules": [{"match": {"uri_contains": "/u/"},
+                         "verdict": {"action": "deny", "status": 403},
+                         "behavior": {"early": True}}]}
+
+# origin -> how the read is left open when error_page hops: an
+# unbuffered read whose upstream refuses the connection (502), or the
+# module's own read cut short by an early deny under upload_drain off
+OPEN_READ = {
+    "unbuffered_502": ("proxy_request_buffering off; "
+                       "proxy_next_upstream off; error_page 502 = @hop; "
+                       + UP + " proxy_pass http://127.0.0.1:{down};"),
+    "early_deny_403": ("xngin_enable on; xngin_group waf; "
+                       "xngin_timeout 3s; xngin_body_inspect on; "
+                       "xngin_upload_drain off; error_page 403 = @hop; "
+                       + UP + " proxy_pass http://127.0.0.1:{down};"),
+}
+
+
+def _open_read_stack(stack, rec, origin, **kw):
+    """/u/ leaves the body read open and hops to @hop, a two-step chain
+    whose step 1 replaces the body and whose step 2 is slow"""
+    down = stacklib.free_port()
+    main = (f"upstream rec_u {{ server 127.0.0.1:{rec.port}; "
+            f"keepalive 2; }}\n")
+    loc = ("location /u/ { " + OPEN_READ[origin].format(down=down)
+           + " }\n"
+           "location @hop { xngin_enable on; xngin_group s1; "
+           "xngin_group s2; xngin_timeout 8s; xngin_body_inspect on; "
+           "xngin_body_replace on; " + UP + " proxy_pass http://rec_u; }\n")
+    return stack(agents_rules=[EARLY_DENY, REPL, SLOW],
+                 extra_groups={"s1": [1], "s2": [2]},
+                 server_suffix=["", " backup", " backup"], main_extra=main,
+                 loc_blocks=loc, **kw).start()
+
+
+def _step2_waits(s):
+    """step 2 has its NOTIFY: step 1's replacement is installed"""
+    st = stacklib.poll(lambda: s.agents[2].fresh_stats(),
+                       lambda x: x.get("notifies", 0) >= 1, 3.0)
+    assert st.get("notifies", 0) >= 1, st
+
+
+def _assert_replacement_alone(s, rec, origin):
+    raw = rec.settled()
+    hop = b"".join(raw)
+    assert MARK not in hop, hop
+    reqs, rest = _split_requests(hop)
+    assert len(reqs) == 1 and rest == b"", raw
+    # freenginx drops the body of an unbuffered read at the hop's read
+    dropped = stacklib.IS_FREENGINX and origin == "unbuffered_502"
+    assert reqs[0][1] == (b"" if dropped else b"REPLACED"), raw
+    second = s.agents[2].fresh_stats()
+    assert second.get("notifies", 0) == 1, second
+    assert second["last_body"] == "REPLACED", second
+    assert "exited on signal" not in s.error_log()
+
+
+def _h2_post_head(sid, path):
+    """HEADERS for an h2c POST without content-length, the stream left
+    open for DATA"""
+    block = (h2fp.idx(3) + h2fp.idx(6)            # :method POST, http
+             + h2fp.lit_name_ref(h2fp.IDX_PATH, path)
+             + h2fp.lit_name_ref(h2fp.IDX_AUTHORITY, "x"))
+    return h2fp.frame(h2fp.HEADERS, 0x4, sid, block)
+
+
+def _frames(data):
+    """[(type, flags, sid)] of the whole frames in data"""
+    out, off = [], 0
+    while off + 9 <= len(data):
+        ln = int.from_bytes(data[off:off + 3], "big")
+        if off + 9 + ln > len(data):
+            break
+        out.append((data[off + 3], data[off + 4],
+                    int.from_bytes(data[off + 5:off + 9], "big")
+                    & 0x7FFFFFFF))
+        off += 9 + ln
+    return out
+
+
+def _drain(sock, secs, until=None):
+    got = b""
+    sock.settimeout(0.1)
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < secs:
+        try:
+            d = sock.recv(65536)
+        except socket.timeout:
+            if until and until(got):
+                break
+            continue
+        if not d:
+            break
+        got += d
+    return got
+
+
+@pytest.mark.skipif(not stacklib.HAVE_H2, reason="needs http_v2_module")
+@pytest.mark.parametrize("origin", list(OPEN_READ))
+def test_h2_data_after_hop_replacement_is_not_body(stack, origin):
+    """h2: the body read is still open when error_page hops into a
+    two-step chain, and step 1 installs a replacement.  The client
+    sends DATA while step 2 waits: nginx pushes DATA into the request
+    body as it arrives, whoever reads it.  The replacement is the whole
+    body: the DATA reaches neither the upstream nor the agent, and the
+    worker survives it (the replacement once left rb->buf NULL under
+    the DATA path: SIGSEGV)."""
+    rec = _Recorder()
+    try:
+        s = _open_read_stack(stack, rec, origin, srv_extra="http2 on;")
+        sock = h2fp.connect("127.0.0.1", s.listen_port, use_ssl=False)
+        try:
+            sock.sendall(h2fp.PREFACE + h2fp.settings_frame([])
+                         + h2fp.settings_frame([], ack=True)
+                         + _h2_post_head(1, "/u/x"))
+            if origin == "early_deny_403":
+                sock.sendall(h2fp.frame(h2fp.DATA, 0, 1, b"x" * 16))
+            _step2_waits(s)
+            got = _drain(sock, 0.2)
+            # step 2 still holds the request: no answer on stream 1 yet
+            assert not any(t in (h2fp.HEADERS, h2fp.RST) and sid == 1
+                           for t, _, sid in _frames(got)), got
+            sock.sendall(h2fp.frame(h2fp.DATA, 0x1, 1,
+                                    MARK + b" " + SMUGGLE))
+            got += _drain(sock, 8, lambda g: (h2fp.DATA, 0x1, 1)
+                          in _frames(g))
+        finally:
+            sock.close()
+        frames = _frames(got)
+        assert (h2fp.HEADERS, 0x4, 1) in frames, frames
+        assert (h2fp.DATA, 0x1, 1) in frames, frames
+        _assert_replacement_alone(s, rec, origin)
+    finally:
+        rec.close()
+
+
+@pytest.mark.parametrize("origin", list(OPEN_READ))
+def test_h1_bytes_after_hop_replacement_are_not_body(stack, origin):
+    """The same hop over HTTP/1.1: the client sends the rest of its
+    chunked body and a pipelined request while step 2 waits.  The
+    upstream gets the replacement alone, never those bytes, and the
+    connection closes after the answer instead of taking them for the
+    next request."""
+    rec = _Recorder()
+    try:
+        s = _open_read_stack(stack, rec, origin)
+        sock = socket.create_connection(("127.0.0.1", s.listen_port),
+                                        timeout=5)
+        try:
+            sock.sendall(b"POST /u/x HTTP/1.1\r\nHost: x\r\n"
+                         b"Transfer-Encoding: chunked\r\n\r\n"
+                         b"5\r\nhello\r\n")
+            _step2_waits(s)
+            got = _drain(sock, 0.2)
+            assert got == b"", got
+            tail = MARK + b" " + SMUGGLE
+            sock.sendall(b"%x\r\n" % len(tail) + tail + b"\r\n0\r\n\r\n"
+                         + SMUGGLE)
+            got = _drain(sock, 8)
+        finally:
+            sock.close()
+        resps, rest = split_responses(got)
+        assert [r[0] for r in resps] == [200] and rest == b"", got
+        _assert_replacement_alone(s, rec, origin)
+        # the pipelined request never ran as one
+        assert "/SMUGGLED" not in s.access_log(), s.access_log()
+    finally:
+        rec.close()
 
 
 # ---- invalid chunked body on the module's own answers ----
@@ -920,20 +1477,23 @@ def _post_chunked(port, path, body, piece=1000):
     return resps[0]
 
 
-@pytest.mark.parametrize("buffer", ["64k", "2k"])
-def test_chained_chunked_body_over_cap_pass(stack, buffer):
+@pytest.mark.parametrize("buffer,cap", [("64k", 1024), ("2k", 1024),
+                                        ("64k", 0)])
+def test_chained_chunked_body_over_cap_pass(stack, buffer, cap):
     """A chunked POST over xngin_body_max into a two-step chain under
     xngin_body_uninspectable pass: a chain cannot stream, so the body
     is read in full first (in memory, or spilled to a temp file past
     client_body_buffer_size).  Each step's agent gets the first
-    body_max bytes closed LAST|TRUNCATED, and the upstream still gets
-    the whole body."""
+    body_max bytes closed LAST|TRUNCATED (with a zero cap, one empty
+    BODY frame carrying it, as a streamed body gets), and the upstream
+    still gets the whole body."""
     s = stack(agents_rules=[ALLOW, ALLOW],
               extra_groups={"s1": [0], "s2": [1]},
               loc_group="xngin_group s1;\n            xngin_group s2;",
-              loc_extra="xngin_body_inspect on; xngin_body_max 1k; "
+              loc_extra=f"xngin_body_inspect on; xngin_body_max {cap}; "
                         "xngin_body_uninspectable pass; "
-                        f"client_body_buffer_size {buffer};").start()
+                        f"client_body_buffer_size {buffer};",
+              timeout="2s").start()
     body = b"".join(b"%05d." % i for i in range(2000))[:10000]
     st, _, got = _post_chunked(s.listen_port, b"/p", body)
     assert st == 200
@@ -941,11 +1501,49 @@ def test_chained_chunked_body_over_cap_pass(stack, buffer):
     for a in s.agents:
         stats = a.fresh_stats()
         assert stats.get("notifies", 0) == 1, stats
-        assert stats.get("body_bytes", 0) == 1024, stats
+        assert stats.get("aborts", 0) == 0, stats
+        assert stats.get("bodies", 0) >= 1, stats
+        assert stats.get("body_bytes", 0) == cap, stats
         assert stats.get("body_trunc", 0) == 1, stats
-        assert stats["last_body"] == body[:1024].decode()
+        assert stats["last_body"] == body[:cap].decode()
         # the read is complete before the NOTIFY: it is flagged too
         assert stats["last_notify"].get("body-truncated") is True
+
+
+@pytest.mark.parametrize("file_only", [False, True])
+def test_chained_empty_chunked_body_not_truncated(stack, file_only):
+    """A chunked POST whose body is empty (just the last chunk) into a
+    two-step chain: read in full, buffered.  Each step's agent gets the
+    whole, empty, body: one empty BODY frame carrying LAST, neither the
+    frame nor the NOTIFY flagged truncated.  Under
+    client_body_in_file_only nginx creates the temp file but writes
+    nothing to it: the saved last_buf still marks the empty body
+    complete (freenginx frees that buf: the empty file marks it)."""
+    extra = "xngin_body_inspect on;"
+    if file_only:
+        extra += (" client_body_in_file_only on;"
+                  " proxy_set_header x-echo-file $request_body_file;")
+    s = stack(agents_rules=[ALLOW, ALLOW],
+              extra_groups={"s1": [0], "s2": [1]},
+              loc_group="xngin_group s1;\n            xngin_group s2;",
+              loc_extra=extra, timeout="2s").start()
+    st, _, got = _post_chunked(s.listen_port, b"/p", b"")
+    assert st == 200
+    echo = json.loads(got)
+    assert echo["body"] == ""
+    if file_only:
+        # nginx took its empty-body file-only branch: a temp file exists
+        assert echo["headers"].get("x-echo-file"), echo["headers"]
+    for a in s.agents:
+        stats = a.fresh_stats()
+        assert stats.get("notifies", 0) == 1, stats
+        assert stats.get("aborts", 0) == 0, stats
+        assert stats.get("bodies", 0) == 1, stats
+        assert stats.get("req_last", 0) == 1, stats
+        assert stats.get("body_bytes", 0) == 0, stats
+        assert stats.get("body_trunc", 0) == 0, stats
+        assert stats["last_body"] == ""
+        assert "body-truncated" not in stats["last_notify"], stats
 
 
 # ---- the agent dies during a streamed upload ----
@@ -1108,3 +1706,104 @@ def test_chain_step_over_frame_cap_fails_open(stack):
     log = s.wait_log(lambda t: t.count("err=down") >= 2)
     assert [ln.split(" score=")[0] for ln in log.splitlines()
             if "err=down" in ln] == ["403 act=deny", "200 act=allow"], log
+
+
+# ---- a successful read: single buffer, body in a file, spilled ----
+
+# xngin_body_max of spill_pass: the agent gets this many bytes
+SPILL_CAP = 1024
+READ_MODES = {
+    # Content-Length within xngin_body_max: one contiguous buffer
+    # (request_body_in_single_buf; a single step borrows its bytes)
+    "single_buf": "xngin_body_max 16k;",
+    # the whole body in a temp file
+    "in_file": "xngin_body_max 16k; client_body_in_file_only on; "
+               "proxy_set_header x-echo-file $request_body_file;",
+    # over the cap under pass, read past client_body_buffer_size into
+    # a temp file: the agent gets the capped prefix
+    "spill_pass": f"xngin_body_max {SPILL_CAP}; "
+                  "xngin_body_uninspectable pass; "
+                  "client_body_buffer_size 2k;",
+}
+
+
+READ_BODY = b"".join(b"%05d." % i for i in range(2000))[:8000]
+
+
+# a chain does not stream a capped prefix: see the test below
+@pytest.mark.parametrize("mode,steps", [
+    (m, n) for m in sorted(READ_MODES) for n in (1, 2)
+    if (m, n) != ("spill_pass", 2)])
+def test_read_body_streams_forwards_and_replaces(stack, mode, steps):
+    """A body read in full reaches the agent and the upstream intact
+    whether it sits in one buffer, in a file or spilled to a file, and
+    a body-stream verdict still replaces it.  One step streams the
+    body as it is read; a two-step chain reads it first and sends it
+    from rb->bufs, and its second step gets the first one's
+    replacement."""
+    chain = ({"extra_groups": {"s1": [0], "s2": [1]},
+              "loc_group": "xngin_group s1;\n            xngin_group s2;"}
+             if steps == 2 else {})
+    s = stack(agents_rules=[_stream_repl("STREAMED-REPL", uri="/repl")]
+              * steps,
+              loc_extra="xngin_body_inspect on; " + READ_MODES[mode],
+              **chain).start()
+    st, _, got = s.request("/p", method="POST", data=READ_BODY,
+                           headers={"content-type": "text/plain"})
+    assert st == 200
+    echo = json.loads(got)
+    assert echo["body"] == READ_BODY.decode()
+    if mode == "in_file":
+        assert echo["headers"].get("x-echo-file")
+    capped = mode == "spill_pass"
+    if capped:
+        assert "buffered to a temporary file" in s.error_log()
+    seen = READ_BODY[:SPILL_CAP if capped else None].decode()
+    for a in s.agents:
+        stats = a.fresh_stats()
+        assert stats.get("notifies", 0) == 1, stats
+        assert stats["last_body"] == seen
+        assert stats.get("body_trunc", 0) == (1 if capped else 0), stats
+
+    st, _, got = s.request("/repl", method="POST", data=READ_BODY,
+                           headers={"content-type": "text/plain"})
+    assert st == 200
+    assert json.loads(got)["body"] == "STREAMED-REPL"
+    lasts = [a.fresh_stats().get("last_body") for a in s.agents]
+    assert lasts[0] == seen, str(lasts[0])[:80]
+    if steps == 2:
+        assert lasts[1] == "STREAMED-REPL", str(lasts[1])[:80]
+
+
+def test_chained_declared_over_cap_pass_fails_replacement(stack):
+    """A two-step chain does not stream a capped prefix of a declared
+    over-cap body under xngin_body_uninspectable pass: each step gets
+    a headers-only NOTIFY flagged body-truncated (the chunked form is
+    read and sent from rb->bufs, see
+    test_chained_chunked_body_over_cap_pass).  A body-stream verdict
+    then has no captured body to replace: the replacement is committed
+    but cannot be applied, so the request fails closed (503) and the
+    original never goes upstream."""
+    s = stack(agents_rules=[_stream_repl("STREAMED-REPL", uri="/repl")] * 2,
+              extra_groups={"s1": [0], "s2": [1]},
+              loc_group="xngin_group s1;\n            xngin_group s2;",
+              loc_extra="xngin_body_inspect on; " + READ_MODES["spill_pass"]
+              ).start()
+    st, _, got = s.request("/p", method="POST", data=READ_BODY,
+                           headers={"content-type": "text/plain"})
+    assert st == 200
+    assert json.loads(got)["body"] == READ_BODY.decode()
+    assert "buffered to a temporary file" in s.error_log()
+    for a in s.agents:
+        stats = a.fresh_stats()
+        assert stats.get("notifies", 0) == 1, stats
+        assert stats["last_notify"].get("body-truncated") is True
+        assert stats.get("bodies", 0) == 0, stats
+        assert not stats.get("last_body"), stats
+    st, _, got = s.request("/repl", method="POST", data=READ_BODY,
+                           headers={"content-type": "text/plain"})
+    assert st == 503
+    assert READ_BODY not in got
+    log = s.error_log()
+    assert "req-body ignored, request body not captured" in log
+    assert "replacement cannot be applied, failing the request" in log

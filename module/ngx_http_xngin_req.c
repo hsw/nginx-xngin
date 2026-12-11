@@ -6,8 +6,11 @@ void         ngx_http_xngin_fail(ngx_http_xngin_ctx_t *ctx,
 static ngx_int_t ngx_http_xngin_chain_next(ngx_http_request_t *r,
                 ngx_http_xngin_ctx_t *ctx,
                 ngx_http_xngin_loc_conf_t *lcf);
-static ngx_int_t ngx_http_xngin_body_in_mem(ngx_http_request_t *r);
+static off_t ngx_http_xngin_body_chain_size(ngx_http_request_t *r);
+static ngx_chain_t *ngx_http_xngin_body_chain(ngx_http_request_t *r);
 static ngx_int_t ngx_http_xngin_body_partial(ngx_http_request_t *r);
+static ngx_uint_t ngx_http_xngin_body_replaced(ngx_http_request_body_t *rb);
+static ngx_uint_t ngx_http_xngin_body_present(ngx_http_request_t *r);
 static ngx_int_t ngx_http_xngin_hdr_set(ngx_http_request_t *r,
                 ngx_str_t *name, ngx_str_t *value);
 ngx_int_t    ngx_http_xngin_hdr_unset(ngx_http_request_t *r,
@@ -605,7 +608,7 @@ ngx_http_xngin_build_notify(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
     {
         unsigned has_body;
 
-        has_body = ctx->body_stream || ngx_http_xngin_body_in_mem(r);
+        has_body = ctx->body_stream || ngx_http_xngin_body_present(r);
 
         if (lcf->body_inspect
             && (r->headers_in.content_length_n > (off_t) lcf->body_max
@@ -635,107 +638,182 @@ ngx_http_xngin_build_notify(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
 }
 
 
-static ngx_int_t
-ngx_http_xngin_body_in_mem(ngx_http_request_t *r)
+/* off_t, not size_t: a file extent past 4 GiB must not wrap on a
+   32-bit build before send_body caps it at body_max */
+static off_t
+ngx_http_xngin_body_chain_size(ngx_http_request_t *r)
 {
-    ngx_http_request_body_t *rb = r->request_body;
-    ngx_chain_t             *cl;
+    off_t         size = 0;
+    ngx_chain_t  *cl;
 
-    if (rb == NULL) {
-        return 0;
-    }
-
-    for (cl = rb->bufs; cl; cl = cl->next) {
+    for (cl = ngx_http_xngin_body_chain(r); cl; cl = cl->next) {
         if (cl->buf == NULL) {
             continue;
         }
-        if (cl->buf->in_file
-            ? cl->buf->file_last > cl->buf->file_pos
-            : cl->buf->last > cl->buf->pos)
-        {
-            return 1;
+        if (cl->buf->in_file) {
+            size += cl->buf->file_last - cl->buf->file_pos;
+
+        } else if (cl->buf->pos != NULL && cl->buf->last != NULL) {
+            /* a data-less special buf (the terminal last_buf of a
+               chunked or Content-Length: 0 body) has NULL pointers:
+               zero bytes, no subtraction */
+            size += cl->buf->last - cl->buf->pos;
         }
     }
 
-    if (rb->buf
-        && (rb->buf->in_file
-            ? rb->buf->file_last > rb->buf->file_pos
-            : rb->buf->last > rb->buf->pos))
-    {
-        return 1;
+    return size;
+}
+
+
+/* the body from its start: rb->bufs, never rb->buf.  After a failed
+   read or an unbuffered upstream send rb->buf holds raw wire bytes:
+   chunk framing, data never decoded, a pipelined request.
+   Unbuffered (proxy_request_buffering off), the upstream takes
+   rb->bufs piece by piece as it reads, and a read that fails or a
+   send that fails leaves whatever piece came last: never known to be
+   the start, so no body.  request_body_no_buffering marks that only
+   until the next read call (an error_page target's proxy resets it);
+   reading_body stays set until the unbuffered read completes.  After
+   a spill nginx moves rb->bufs into the
+   temp file and empties it; only a save that completes links the
+   file back in front.  A failed read, or a failed final write, leaves
+   just the chunks saved since the spill: not the start, so no body.
+   A replacement the module installed is the whole body, whatever the
+   read that came before left in the flags */
+static ngx_chain_t *
+ngx_http_xngin_body_chain(ngx_http_request_t *r)
+{
+    ngx_http_request_body_t *rb = r->request_body;
+
+    if (rb == NULL) {
+        return NULL;
     }
 
-    return 0;
+    if (ngx_http_xngin_body_replaced(rb)) {
+        return rb->bufs;
+    }
+
+    if (r->request_body_no_buffering || r->main->reading_body) {
+        return NULL;
+    }
+
+    if (rb->temp_file && rb->temp_file->file.offset > 0
+        && !(rb->bufs && rb->bufs->buf && rb->bufs->buf->in_file))
+    {
+        return NULL;
+    }
+
+    return rb->bufs;
 }
 
 
 /* the body read stopped part-way: nginx failed it (bad chunk 400,
    client_max_body_size 413) and error_page kept the request alive.
-   rb then holds only the prefix saved so far; nginx itself treats a
-   body as read once rest is 0 and the last buf saved */
+   rb->bufs then holds only what was saved so far (after a spill: not
+   the start, see body_chain); nginx itself treats a body as read once
+   rest is 0 and the last buf saved.  The save filter sets last_saved
+   before it links that buf, so a link allocation failing there (500)
+   leaves an in-memory chain without its end: a complete in-memory
+   chain ends with last_buf, a complete spilled one starts with the
+   file buf */
 static ngx_int_t
 ngx_http_xngin_body_partial(ngx_http_request_t *r)
 {
     ngx_http_request_body_t *rb = r->request_body;
+    ngx_chain_t             *cl;
 
-    return rb != NULL && !(rb->rest == 0 && rb->last_saved);
+    if (rb == NULL || ngx_http_xngin_body_replaced(rb)) {
+        return 0;
+    }
+
+    if (rb->rest != 0 || !rb->last_saved) {
+        return 1;
+    }
+
+    if (rb->bufs == NULL || rb->bufs->buf == NULL
+        || rb->bufs->buf->in_file)
+    {
+        return 0;
+    }
+
+    for (cl = rb->bufs; cl->next; cl = cl->next) { /* void */ }
+
+    return cl->buf == NULL || !cl->buf->last_buf;
+}
+
+
+/* rb->bufs is the replacement apply_req_body installed: the buf with
+   the module's tag.  The tag lives on the buf, not in r->ctx, which an
+   internal redirect zeroes.  Nothing is ever linked behind it: the
+   request body filter drops what a read still delivers */
+static ngx_uint_t
+ngx_http_xngin_body_replaced(ngx_http_request_body_t *rb)
+{
+    return rb->bufs && rb->bufs->buf
+           && rb->bufs->buf->tag == (ngx_buf_tag_t) &ngx_http_xngin_module;
+}
+
+
+/* a body to frame: saved bytes, or a chunked body read in full that
+   turned out empty.  For the latter only nginx's own proof counts, the
+   saved terminal last_buf: a chain an unbuffered upstream took away
+   (rb->bufs NULL) is no empty body.  The NOTIFY then says HAS_BODY
+   and an empty LAST ends the stream, so the agent sees the whole,
+   empty, body rather than body-truncated.  Content-Length: 0 keeps
+   its headers-only NOTIFY.  Under client_body_in_file_only nginx and
+   Angie create the temp file for an empty body but write nothing: the
+   terminal last_buf stays in rb->bufs and no file buf is linked.
+   freenginx writes that last_buf (zero bytes) and frees the chain:
+   rb->bufs NULL, and the proof is the empty temp file, which only a
+   buffered save that reached its last_buf leaves (an unbuffered read
+   never writes one, a spill leaves bytes in it) */
+static ngx_uint_t
+ngx_http_xngin_body_present(ngx_http_request_t *r)
+{
+    ngx_http_request_body_t *rb = r->request_body;
+
+    if (ngx_http_xngin_body_chain_size(r) != 0) {
+        return 1;
+    }
+
+    if (!r->headers_in.chunked || ngx_http_xngin_body_partial(r)) {
+        return 0;
+    }
+
+    if (ngx_http_xngin_body_chain(r) != NULL) {
+        return 1;
+    }
+
+    return rb != NULL && rb->bufs == NULL
+           && !r->request_body_no_buffering && !r->main->reading_body
+           && rb->temp_file != NULL && rb->temp_file->file.offset == 0;
 }
 
 
 ngx_int_t
 ngx_http_xngin_send_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
 {
-    ngx_http_request_body_t     *rb = r->request_body;
     ngx_http_xngin_loc_conf_t   *lcf;
     ngx_chain_t                 *cl;
-    size_t                       chunk_max, n, flen, remaining = 0;
+    off_t                        size, fsize;
+    size_t                       chunk_max, n, flen, remaining;
     ssize_t                      nrd;
     u_char                      *pos, *last;
     uint32_t                     flags;
     unsigned                     trunc = 0;
 
-    if (rb == NULL) {
-        return NGX_OK;
-    }
-
-    /* single contiguous buf: normalize into a one-link chain */
-    if (rb->bufs == NULL) {
-        if (rb->buf == NULL
-            || (rb->buf->in_file
-                ? rb->buf->file_last == rb->buf->file_pos
-                : rb->buf->last == rb->buf->pos))
-        {
-            return NGX_OK;
-        }
-        cl = ngx_alloc_chain_link(r->pool);
-        if (cl == NULL) {
-            return NGX_ERROR;
-        }
-        cl->buf = rb->buf;
-        cl->next = NULL;
-        rb->bufs = cl;
-    }
-
     /* count bytes so LAST lands on the final chunk */
-    for (cl = rb->bufs; cl; cl = cl->next) {
-        if (cl->buf == NULL) {
-            continue;
-        }
-        remaining += cl->buf->in_file
-                     ? (size_t) (cl->buf->file_last - cl->buf->file_pos)
-                     : (size_t) (cl->buf->last - cl->buf->pos);
-    }
-
-    if (remaining == 0) {
-        return NGX_OK;
-    }
+    size = ngx_http_xngin_body_chain_size(r);
 
     lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
-    if (remaining > lcf->body_max) {
+    if (size > (off_t) lcf->body_max) {
         /* buffered read ran past the cap (client_body_buffer_size was
            raised above body_max): ship the prefix, flag it truncated */
         trunc = 1;
         remaining = lcf->body_max;
+
+    } else {
+        remaining = (size_t) size;
     }
 
     if (ngx_http_xngin_body_partial(r)) {
@@ -744,10 +822,33 @@ ngx_http_xngin_send_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
         trunc = 1;
     }
 
+    if (remaining == 0) {
+        /* an empty chunked body, or xngin_body_max 0: the NOTIFY said
+           HAS_BODY, so the stream still ends with an empty LAST
+           (TRUNCATED under the zero cap), as streamed */
+        if (ngx_http_xngin_conn_queue(ctx->conn, XNAP_FRAME_BODY,
+                                      XNAP_FL_BODY_LAST
+                                      | (trunc ? XNAP_FL_BODY_TRUNCATED
+                                               : 0),
+                                      ctx->stream_id, ctx->frame_id,
+                                      NULL, 0)
+            != NGX_OK)
+        {
+            return NGX_ERROR;
+        }
+
+        /* the id is used only once the frame is queued: the caller's
+           ABORT takes the next one, with no gap (SPEC 3.4) */
+        ctx->frame_id++;
+        return NGX_OK;
+    }
+
     /* frame payload must fit the negotiated max-frame-size */
     chunk_max = ngx_http_xngin_chunk_max(ctx->conn);
 
-    for (cl = rb->bufs; cl && remaining; cl = cl->next) {
+    for (cl = ngx_http_xngin_body_chain(r); cl && remaining;
+         cl = cl->next)
+    {
         if (cl->buf == NULL) {
             continue;
         }
@@ -759,23 +860,35 @@ ngx_http_xngin_send_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
             /* client_body_in_file_only: the body lives in a temp file —
                read the window back (bounded by remaining/body_max) so
                the agent sees the same bytes a memory buffer would carry */
-            flen = (size_t) (cl->buf->file_last - cl->buf->file_pos);
-            if (flen > remaining) {
-                flen = remaining;
-            }
+            fsize = cl->buf->file_last - cl->buf->file_pos;
+            flen = (fsize > (off_t) remaining) ? remaining
+                                               : (size_t) fsize;
             pos = ngx_pnalloc(r->pool, flen ? flen : 1);
             if (pos == NULL) {
                 return NGX_ERROR;
             }
-            nrd = ngx_read_file(cl->buf->file, pos, flen,
-                                cl->buf->file_pos);
-            if (nrd == NGX_ERROR) {
-                return NGX_ERROR;
+            /* read on until the window is in: a read can come back
+               short.  An error, or the file ending early, fails the
+               send: the caller aborts the announced stream */
+            for (n = 0; n < flen; n += nrd) {
+                nrd = ngx_read_file(cl->buf->file, pos + n, flen - n,
+                                    cl->buf->file_pos + (off_t) n);
+                if (nrd == NGX_ERROR || nrd == 0) {
+                    if (nrd == 0) {
+                        ngx_log_error(NGX_LOG_ALERT, r->connection->log,
+                                      0, "xngin: request body file \"%V\" "
+                                      "ended at %O of %O",
+                                      &cl->buf->file->name,
+                                      cl->buf->file_pos + (off_t) n,
+                                      cl->buf->file_pos + (off_t) flen);
+                    }
+                    return NGX_ERROR;
+                }
             }
-            last = pos + nrd;
+            last = pos + flen;
         }
 
-        if (pos >= last) {
+        if (pos == NULL || pos >= last) {
             continue;
         }
 
@@ -794,12 +907,13 @@ ngx_http_xngin_send_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
 
             if (ngx_http_xngin_conn_queue_ref(ctx->conn, XNAP_FRAME_BODY,
                                               flags, ctx->stream_id,
-                                              ctx->frame_id++, pos, n,
+                                              ctx->frame_id, pos, n,
                                               r->pool)
                 != NGX_OK)
             {
                 return NGX_ERROR;
             }
+            ctx->frame_id++;
             pos += n;
         }
     }
@@ -978,11 +1092,33 @@ ngx_http_xngin_request_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
     ngx_http_xngin_ctx_t      *ctx;
     ngx_http_xngin_conn_t     *conn;
     ngx_http_xngin_loc_conf_t *lcf;
+    ngx_http_request_body_t   *rb;
     size_t                     chunk_max, n, want, give, avail;
     u_char                    *pos;
     uint32_t                   flags;
     int64_t                    t0;
     unsigned                   last, over, qfail;
+
+    rb = r->request_body;
+
+    if (rb && ngx_http_xngin_body_replaced(rb)) {
+        /* the replacement is the whole body: what a read of the
+           original still delivers is consumed here, never saved behind
+           it.  apply_req_body stops such reads; this keeps rb->bufs
+           the replacement alone should one run anyway */
+        for (cl = in; cl; cl = cl->next) {
+            b = cl->buf;
+            if (b->last_buf) {
+                rb->last_saved = 1;
+            }
+            if (b->in_file) {
+                b->file_pos = b->file_last;
+            }
+            b->pos = b->last;
+        }
+
+        return NGX_OK;
+    }
 
     ctx = ngx_http_get_module_ctx(r, ngx_http_xngin_module);
     if (ctx == NULL || !ctx->body_track) {
@@ -1228,7 +1364,7 @@ ngx_http_xngin_dispatch(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
     }
 
     has_body = lcf->body_inspect
-               && (ctx->body_stream || ngx_http_xngin_body_in_mem(r));
+               && (ctx->body_stream || ngx_http_xngin_body_present(r));
 
     ctx->conn = conn;
     ctx->agent_name = conn->agent->url_text;
@@ -1367,8 +1503,23 @@ ngx_http_xngin_dispatch(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
            filter instead; send_body is the buffered/replay path */
         rc = ngx_http_xngin_send_body(r, ctx);
         if (rc != NGX_OK) {
+            /* the NOTIFY (and maybe some BODY) is queued: ABORT the
+               stream, or the agent waits for a LAST that never comes.
+               Queued and posted, not written inline: a failed write
+               closes the conn and fails its streams under our caller */
             ngx_http_xngin_stream_del(conn, ctx->stream_id);
             ctx->conn = NULL;
+            if (ngx_http_xngin_conn_queue(conn, XNAP_FRAME_ABORT, 0,
+                                          ctx->stream_id, ctx->frame_id,
+                                          NULL, 0)
+                == NGX_OK)
+            {
+                ctx->frame_id++;
+                ngx_http_xngin_conn_post(conn);
+
+            } else {
+                ngx_http_xngin_conn_reset(conn);
+            }
             return rc;
         }
     }
@@ -3307,6 +3458,13 @@ ngx_http_xngin_hdr_first(ngx_http_request_t *r, ngx_str_t *name)
  * later subrequest's, with this one's.  Such a subrequest gets its own
  * copy of the body object first.
  *
+ * freenginx: after an unbuffered read (proxy_request_buffering off,
+ * rb->no_buffering) every later ngx_http_read_client_request_body call
+ * sets discard_body and clears rb->bufs.  In an error_page hop the
+ * hop's proxy makes that call after this step, so a replacement
+ * installed there is dropped and the upstream gets the request with
+ * no body.  Later agent steps still see the replacement.
+ *
  * NGX_OK: the body is swapped.  NGX_DECLINED: it cannot be (not
  * captured, xngin_body_replace off).  NGX_ERROR: no memory for it.
  * Either way short of NGX_OK the original body and framing stand.
@@ -3437,6 +3595,8 @@ ngx_http_xngin_apply_req_body(ngx_http_request_t *r,
     b->memory = 1;
     b->last_buf = 1;
     b->last_in_chain = 1;
+    /* marks the body complete for later steps (body_replaced) */
+    b->tag = (ngx_buf_tag_t) &ngx_http_xngin_module;
 
     cl->buf = b;
     cl->next = NULL;
@@ -3453,6 +3613,27 @@ ngx_http_xngin_apply_req_body(ngx_http_request_t *r,
        original's file.  Upstream sends rb->bufs; the file's cleanup is
        a pool cleanup of its own and stays */
     rb->temp_file = NULL;
+
+    /* the replacement is the whole body, so a read of the original
+       that is still open must deliver nothing more: an unbuffered read
+       whose upstream failed into an error_page hop, or a read an early
+       answer cut short.  h2 pushes DATA into the body as it arrives,
+       whoever reads it (and rb->buf is gone): skip it, as nginx does
+       after a failed read.  The bytes left unread end the connection */
+    if (r == r->main
+        && (r->reading_body
+            || (rb->rest >= 0 && !(rb->rest == 0 && rb->last_saved))))
+    {
+        r->reading_body = 0;
+        r->request_body_no_buffering = 0;
+        r->keepalive = 0;
+        r->lingering_close = 1;
+#if (NGX_HTTP_V2)
+        if (r->stream) {
+            r->stream->skip_data = 1;
+        }
+#endif
+    }
 
     n = ngx_http_xngin_hdr_count(r, &te_name, &gone);
     ngx_http_xngin_hdr_remove(r, &te_name, n, gone, map);
