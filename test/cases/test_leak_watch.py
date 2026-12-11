@@ -2377,6 +2377,10 @@ def test_max_streams(stack, tmp_path, leak_watch_bin, n, want):
                       extra=("--max-streams", str(n)), loc=_hold())
         assert [c["max_streams"] for c in _conns(s)] == [n], _conns(s)
         t = _get_in_thread(s, "/w/a", got)
+        # the request step's stream closes on its verdict before nginx
+        # proxies, so once the upstream has the request the one busy
+        # stream is the held response, not the request step
+        assert poll(lambda: len(be.hits), lambda k: k >= 1, 5), be.hits
         busy = poll(lambda: sum(c["streams"] for c in _conns(s)),
                     lambda k: k == 1, 5)
         assert busy == 1, busy

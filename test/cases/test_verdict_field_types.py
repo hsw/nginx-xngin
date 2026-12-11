@@ -461,16 +461,26 @@ class _Seen:
         return {k.lower(): v for k, v in self.echo["headers"].items()}
 
 
-def _f_line(s, path):
-    log = s.wait_log(lambda t: stacklib.uri_lines(t, path), name="f.log")
+def _f_count(s, path):
+    """how many f.log lines *path* has so far"""
+    return len(stacklib.uri_lines(s.log("f.log"), path))
+
+
+def _f_line(s, path, before):
+    """the f.log line of the request sent once *path* had *before*
+    lines: nginx writes it after the response, so a repeated path
+    would otherwise read the previous request's line"""
+    log = s.wait_log(lambda t: len(stacklib.uri_lines(t, path)) > before,
+                     name="f.log")
     lines = stacklib.uri_lines(log, path)
-    assert lines, f"no f.log line for {path}"
-    return lines[-1]
+    assert len(lines) > before, f"no new f.log line for {path}"
+    return lines[before]
 
 
 def _f_request(s, path, **kw):
+    before = _f_count(s, path)
     st, hdrs, body = s.request(path, **kw)
-    return _Seen(st, hdrs, body, _f_line(s, path))
+    return _Seen(st, hdrs, body, _f_line(s, path, before))
 
 
 def _f_rows(rows):
@@ -640,6 +650,7 @@ def test_every_logged_field_wrong_type_skipped_in_async_verdict(stack):
     a = s.agents[0]
 
     def send(s, path):
+        before = _f_count(s, path)
         n = a.stats().get("verdicts", 0)
         sock = socket.create_connection(("127.0.0.1", s.listen_port), 5)
         sock.sendall(f"POST {path} HTTP/1.1\r\nHost: x\r\n"
@@ -657,7 +668,7 @@ def test_every_logged_field_wrong_type_skipped_in_async_verdict(stack):
             data += chunk
         sock.close()
         st = int(data.split(None, 2)[1])
-        return _Seen(st, {}, b"", _f_line(s, path))
+        return _Seen(st, {}, b"", _f_line(s, path, before))
     _run_rows(s, ASYNC_ROWS, send)
 
 
