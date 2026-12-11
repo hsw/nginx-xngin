@@ -1,15 +1,19 @@
-"""Known bugs at af9bf62, response path. Each test is xfail(strict): when
-the bug is fixed the test XPASSes and CI fails until the marker is
-removed."""
+"""Known bugs at af9bf62, response path. Each open bug's test is
+xfail(strict): when the bug is fixed the test XPASSes and CI fails until
+the marker is removed. Fixed bugs' tests stay here unmarked."""
 
 import os
 import sys
+import threading
+import time
 
 import pytest
 
-from resp_path_util import (chunk, http_resp, raw_backend,  # noqa: F401
-                            raw_exchange, repl_agent_cmd, rules,
-                            slow_handler, split_responses, xloc)
+from resp_path_util import (assert_fail_close_503, chunk,  # noqa: F401
+                            http_resp, raw_backend, raw_exchange,
+                            repl_agent_cmd, rules, split_responses,
+                            wait_path, wait_until, xloc)
+from resp_tap_util import worker_rchar
 
 
 def _get(path):
@@ -65,15 +69,13 @@ def _die_agent_cmd(tmp_path):
     return [sys.executable, script, "--listen", "{listen}"]
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "#11-11: expected no original body after a replacement verdict; "
-    "actual fail open releases the original on stall/disconnect"))
 @pytest.mark.parametrize("how", ["stall", "disconnect"])
 def test_abandoned_replacement_fail_open_no_original(stack, raw_backend,
                                                      tmp_path, how):
-    """Fail open, agent stalls past xngin_timeout or disconnects in the
-    middle of a streamed replacement: the original body must never be
-    released once a replacement verdict exists."""
+    """#11-11: fail open, agent stalls past xngin_timeout or disconnects
+    in the middle of a streamed replacement.  The replacement verdict
+    voided the original, so it is never released: the client gets the
+    fail-close 503."""
     be = raw_backend({"/rp": http_resp(200, {"Content-Type": "text/plain"},
                                        ORIG)})
     if how == "stall":
@@ -82,31 +84,65 @@ def test_abandoned_replacement_fail_open_no_original(stack, raw_backend,
         cmd, tmo = _die_agent_cmd(tmp_path), "2s"
     blocks = xloc("= /rp", f"proxy_pass http://{be.addr};",
                   extra="xngin_fail open;", timeout=tmo)
-    s = stack(agents_rules=[rules()], loc_blocks=blocks, go_agent=cmd
-              ).start()
-    buf, _, _ = raw_exchange(s.listen_port, _get("/rp"), timeout=6.0)
-    assert buf.startswith(b"HTTP/1.1 "), buf[:80]
-    assert b"ORIGINAL-UPSTREAM-BODY" not in buf, buf[:300]
+    s = stack(agents_rules=[rules()], loc_blocks=blocks, go_agent=cmd,
+              loglevel="info").start()
+    buf, eof, _ = raw_exchange(s.listen_port, _get("/rp"), timeout=6.0)
+    assert eof, buf[-120:]
+    assert_fail_close_503(s, buf, "timeout" if how == "stall" else "down")
+    assert "fail open overridden" in s.error_log(), s.error_log()[-2000:]
 
 
-
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "#11-11: expected no original after a capped early replacement stalls; "
-    "actual truncated original, broken chunking"))
 def test_capped_early_replacement_stall_fail_open_no_original(
         stack, raw_backend, tmp_path):
-    """Fail open, early streamed replacement, upstream body over the cap,
-    then the agent stalls past xngin_timeout: the original body must not
-    be released (today: a truncated original, chunked framing broken)."""
+    """#11-11: fail open, early streamed replacement, upstream body over
+    the cap, then the agent stalls past xngin_timeout.  The original is
+    never released (it was: a truncated original with broken chunked
+    framing); the client gets the fail-close 503."""
     head = (b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
             b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
     pieces = [chunk(b"ORIGINAL-UPSTREAM-BODY " + b"x" * 9977)
               for _ in range(20)] + [b"0\r\n\r\n"]
-    be = raw_backend({"/rc": slow_handler(head, pieces, 0.03)})
+    # the body starts once nginx has taken the verdict: over the cap
+    # without one, fail open passes the original uninspected.  The
+    # agent keeps its replacement alive until nginx has read the first
+    # 8 pieces (80 kB of body, over the 64k cap: the hold has stopped
+    # collecting); only then does it stall (500 ms).  The rest trickles
+    # for ~1.2 s more, so the upstream is still sending when the stall
+    # times out: the 503 must stop it
+    sync, gate = tmp_path / "verdict-taken", tmp_path / "over-cap"
+    late, crossed, stopped = (threading.Event(), threading.Event(),
+                              threading.Event())
+    over = sum(len(p) for p in pieces[:8])
+
+    def h(c, _req):
+        c.sendall(head)
+        if not wait_path(sync):
+            late.set()
+        try:
+            for i, p in enumerate(pieces):
+                time.sleep(0.01 if i < 8 else 0.1)
+                c.sendall(p)
+                if i == 7:
+                    # the event pipe's readv() counts in the worker's
+                    # rchar, the agent conn's recv() does not
+                    if wait_until(lambda: worker_rchar(s) - base >= over):
+                        crossed.set()
+                    gate.touch()
+        except OSError:
+            # nginx closed (or reset) the upstream conn
+            stopped.set()
+
+    be = raw_backend({"/rc": h})
     blocks = xloc("= /rc", f"proxy_pass http://{be.addr};",
                   extra="xngin_fail open;", timeout="500ms")
+    assert "xngin_res_body_max 64k;" in blocks and over > 65536
     s = stack(agents_rules=[rules()], loc_blocks=blocks,
-              go_agent=repl_agent_cmd(tmp_path, "early", 3, 900)).start()
-    buf, _, _ = raw_exchange(s.listen_port, _get("/rc"), timeout=6.0)
-    assert buf.startswith(b"HTTP/1.1 "), buf[:80]
-    assert b"ORIGINAL-UPSTREAM-BODY" not in buf, buf[:300]
+              go_agent=repl_agent_cmd(tmp_path, "early", 3, 900,
+                                      sync=sync, gate=gate)).start()
+    base = worker_rchar(s)
+    buf, eof, _ = raw_exchange(s.listen_port, _get("/rc"), timeout=8.0)
+    assert not late.is_set(), "nginx never took the agent's verdict"
+    assert crossed.is_set(), "nginx did not read past the cap"
+    assert eof, buf[-120:]
+    assert_fail_close_503(s, buf, "timeout")
+    assert stopped.wait(3), "the upstream was not stopped"

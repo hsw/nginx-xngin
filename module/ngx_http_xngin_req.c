@@ -18,7 +18,7 @@ ngx_int_t    ngx_http_xngin_hdr_unset(ngx_http_request_t *r,
 static void  ngx_http_xngin_hdr_in_derive(ngx_http_request_t *r,
                 ngx_str_t *name, ngx_table_elt_t *new);
 static ngx_int_t ngx_http_xngin_hdr_own(ngx_http_request_t *r);
-void         ngx_http_xngin_apply_req_body(ngx_http_request_t *r,
+ngx_int_t    ngx_http_xngin_apply_req_body(ngx_http_request_t *r,
                 ngx_http_xngin_ctx_t *ctx);
 
 /* ---------- NOTIFY construction ---------- */
@@ -1368,6 +1368,12 @@ ngx_http_xngin_dispatch(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
 
     ctx->conn = conn;
     ctx->agent_name = conn->agent->url_text;
+    /* a new stream owes no replacement: the VERDICT gate in conn.c
+       must not take this stream's verdict for a second one.  A failed
+       replacement (timeout, lost conn) leaves repl_wait set, but its
+       committed decision fails the request closed, so no later step
+       dispatches after it; this clear is defensive */
+    ctx->repl_wait = 0;
     ctx->stream_id = conn->next_sid;
     conn->next_sid += 2;
     ctx->frame_id = 0;
@@ -1968,13 +1974,21 @@ ngx_http_xngin_timeout(ngx_event_t *ev)
         return;
     }
 
-    if (ctx->body_stream && !ctx->body_read) {
+    if (ctx->body_stream && !ctx->body_read && !ctx->repl_wait) {
         /* the step timer bounds the verdict wait, not the upload —
            client_body_timeout already bounds the read.  The agent is
            still being fed BODY frames; leave the stream live and let
            body_post arm the real verdict timer when the read ends,
            instead of failing an upload for being slow. */
         return;
+    }
+
+    if (ctx->repl_wait && !ctx->body_read) {
+        /* a committed replacement the agent did not finish in time
+           while the upload is still in flight: the verdict is in, so
+           the timer bounds the replacement, not the upload.  The slot
+           goes now; the 503 answers once the upload is in */
+        ctx->body_stream = 0;
     }
 
     /* held for a connecting conn that did not get ready in time: the
@@ -2104,7 +2118,7 @@ ngx_http_xngin_fail(ngx_http_xngin_ctx_t *ctx, const char *err)
         return;
     }
 
-    if (ngx_http_xngin_step_fail(lcf, ctx) == XNAP_FAIL_OPEN) {
+    if (ngx_http_xngin_fail_policy(lcf, ctx, err) == XNAP_FAIL_OPEN) {
         /* a mid-chain fail-open step doesn't block the request —
            later steps still apply */
         if (ctx->step + 1 < lcf->steps->nelts) {
@@ -2133,6 +2147,8 @@ ngx_http_xngin_req_repl_done(ngx_http_xngin_ctx_t *ctx)
     ctx->req_body.data = ngx_pnalloc(r->pool,
                                      ctx->repl_len ? ctx->repl_len : 1);
     if (ctx->req_body.data == NULL) {
+        /* still committed: the 503 answers */
+        ngx_str_set(&ctx->error, "repl-alloc");
         ngx_http_xngin_fail(ctx, "nomem");
         return;
     }
@@ -2153,19 +2169,25 @@ ngx_http_xngin_req_repl_done(ngx_http_xngin_ctx_t *ctx)
     }
     final_step = (ctx->step + 1 >= lcf->steps->nelts);
 
+    /* the decision stays committed until the replacement is in place
+       (req_body_put): a body the engine did not capture, or no memory
+       to swap it in, answers the 503.  While the upload is still in
+       flight body_post puts it in once the read is done */
+
     if (!final_step) {
-        if (ctx->body_read) {
-            /* later steps must inspect the replacement, not the
-               original: swap rb->bufs before the next NOTIFY frames
-               its BODY */
-            ngx_http_xngin_apply_req_body(r, ctx);
+        /* later steps must inspect the replacement, not the original:
+           swap rb->bufs before the next NOTIFY frames its BODY */
+        if (ctx->body_read && ngx_http_xngin_req_body_put(r, ctx) != NGX_OK) {
+            ngx_http_xngin_fail(ctx, "repl");
+            return;
         }
         ngx_http_xngin_chain_next(r, ctx, lcf);
         return;
     }
 
-    if (ctx->body_read) {
-        ngx_http_xngin_apply_req_body(r, ctx);
+    if (ctx->body_read && ngx_http_xngin_req_body_put(r, ctx) != NGX_OK) {
+        ngx_http_xngin_fail(ctx, "repl");
+        return;
     }
 
     ngx_http_xngin_resume(r, NGX_DECLINED);
@@ -3442,8 +3464,12 @@ ngx_http_xngin_hdr_first(ngx_http_request_t *r, ngx_str_t *name)
  * hop's proxy makes that call after this step, so a replacement
  * installed there is dropped and the upstream gets the request with
  * no body.  Later agent steps still see the replacement.
+ *
+ * NGX_OK: the body is swapped.  NGX_DECLINED: it cannot be (not
+ * captured, xngin_body_replace off).  NGX_ERROR: no memory for it.
+ * Either way short of NGX_OK the original body and framing stand.
  */
-void
+ngx_int_t
 ngx_http_xngin_apply_req_body(ngx_http_request_t *r,
     ngx_http_xngin_ctx_t *ctx)
 {
@@ -3461,7 +3487,7 @@ ngx_http_xngin_apply_req_body(ngx_http_request_t *r,
     if (rb == NULL) {
         ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
                       "xngin: req-body ignored, request body not captured");
-        return;
+        return NGX_DECLINED;
     }
 
     lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
@@ -3470,7 +3496,7 @@ ngx_http_xngin_apply_req_body(ngx_http_request_t *r,
         ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
                       "xngin: agent sent req-body despite "
                       "xngin_body_replace off");
-        return;
+        return NGX_DECLINED;
     }
 
     ngx_str_set(&te_name, "transfer-encoding");
@@ -3481,13 +3507,13 @@ ngx_http_xngin_apply_req_body(ngx_http_request_t *r,
     /* the framing headers change with the body: a subrequest that
        cannot get its own header list keeps both as they are */
     if (ngx_http_xngin_hdr_own(r) != NGX_OK) {
-        return;
+        return NGX_ERROR;
     }
 
     b = ngx_calloc_buf(r->pool);
     cl = ngx_alloc_chain_link(r->pool);
     if (b == NULL || cl == NULL) {
-        return;
+        return NGX_ERROR;
     }
 
     own = NULL;
@@ -3499,7 +3525,7 @@ ngx_http_xngin_apply_req_body(ngx_http_request_t *r,
                 ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
                               "xngin: no memory for the subrequest's own "
                               "request body, req-body ignored");
-                return;
+                return NGX_ERROR;
             }
 
             *own = *rb;
@@ -3513,7 +3539,7 @@ ngx_http_xngin_apply_req_body(ngx_http_request_t *r,
     if (ctx->req_body.len) {
         cl_val.data = ngx_pnalloc(r->pool, NGX_OFF_T_LEN);
         if (cl_val.data == NULL) {
-            return;
+            return NGX_ERROR;
         }
         cl_val.len = ngx_snprintf(cl_val.data, NGX_OFF_T_LEN, "%O",
                                  (off_t) ctx->req_body.len) - cl_val.data;
@@ -3523,7 +3549,7 @@ ngx_http_xngin_apply_req_body(ngx_http_request_t *r,
                                          cl_name.len)
                 != NGX_OK)
             {
-                return;
+                return NGX_ERROR;
             }
         }
     }
@@ -3537,7 +3563,7 @@ ngx_http_xngin_apply_req_body(ngx_http_request_t *r,
         ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
                       "xngin: no memory for the req-body framing headers, "
                       "req-body ignored");
-        return;
+        return NGX_ERROR;
     }
 
     if (cl_key.len) {
@@ -3545,7 +3571,7 @@ ngx_http_xngin_apply_req_body(ngx_http_request_t *r,
            headers_in slot until the swap below */
         h = ngx_list_push(&r->headers_in.headers);
         if (h == NULL) {
-            return;
+            return NGX_ERROR;
         }
 
         h->next = NULL;
@@ -3631,7 +3657,76 @@ ngx_http_xngin_apply_req_body(ngx_http_request_t *r,
     ngx_http_xngin_hdr_vars_flush(r, &cl_name);
     ngx_http_xngin_hdr_vars_flush(r, &rb_name);
     ngx_http_xngin_hdr_vars_flush(r, &rbf_name);
+
+    return NGX_OK;
 }
+
+
+/*
+ * Put the replacement request body in place: a req-body, or a streamed
+ * one that completed.  A streamed replacement voided the original
+ * (ctx->committed), so one that cannot be applied — the body was not
+ * captured, or no memory to swap it in — must not let the original
+ * through: NGX_ERROR, and the caller answers the fail-close 503
+ * ($xngin_error repl).  A plain req-body that cannot be applied is
+ * ignored as before (SPEC §6): NGX_OK.  The committed decision ends
+ * once the replacement is in place
+ */
+ngx_int_t
+ngx_http_xngin_req_body_put(ngx_http_request_t *r,
+    ngx_http_xngin_ctx_t *ctx)
+{
+    if (ngx_http_xngin_apply_req_body(r, ctx) == NGX_OK) {
+        ctx->committed = 0;
+        ngx_http_xngin_req_unseal(r, ctx);
+        return NGX_OK;
+    }
+
+    if (!ctx->committed) {
+        return NGX_OK;
+    }
+
+    ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+                  "xngin: streamed request body replacement cannot be "
+                  "applied, failing the request");
+    ngx_str_set(&ctx->error, "repl");
+    return NGX_ERROR;
+}
+
+
+/*
+ * While a request replacement is committed the original body is void,
+ * but the special response handler follows error_page before it
+ * discards the body: a named location keeps the method, and its
+ * proxy_pass sends r->request_body.  The error can be the module's 503
+ * or one nginx raises itself from the body read (413, 408, 400).  Seal
+ * the request with the flag nginx sets once it served an error page, so
+ * the error answers as it is; unseal once the replacement is in place
+ */
+void
+ngx_http_xngin_req_seal(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
+{
+    if (ctx->sealed) {
+        return;
+    }
+
+    ctx->sealed = 1;
+    ctx->seal_error_page = r->error_page;
+    r->error_page = 1;
+}
+
+
+void
+ngx_http_xngin_req_unseal(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
+{
+    if (!ctx->sealed) {
+        return;
+    }
+
+    ctx->sealed = 0;
+    r->error_page = ctx->seal_error_page;
+}
+
 
 
 /* advance a sequential group chain past the just-allowed step: dispatch
@@ -3656,10 +3751,11 @@ ngx_http_xngin_chain_next(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
 /* the log fields of an async step's verdict: $xngin_action,
    $xngin_reason, $xngin_score and the vars.  The values reach
    add_header, proxy_set_header and map as well as the log, so they get
-   the type and value checks of the fields that become headers: action
-   only as a STR naming a known action, reason free of CR/LF/NUL, score
-   as an INT, vars as a KVL (parse_vars checks each value).  A field
-   that fails its check is ignored.
+   the type and value checks of the fields that become headers: the
+   field table's types (ngx_xnap_verdict_field), an action only when it
+   names a known one (the engine's copy of the name, never the agent's
+   bytes), a reason free of CR/LF/NUL, vars checked value by value
+   (parse_vars).  A field that fails its check is ignored.
 
    A response verdict that has already landed (xngin_response on)
    decided what the client got, and its action, reason and score stay:
@@ -3672,52 +3768,53 @@ ngx_http_xngin_verdict_log(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
     ngx_xnap_rbuf_t  rb;
     ngx_str_t        name;
     ngx_xnap_val_t   v;
-    ngx_uint_t       fields;
+    ngx_uint_t       fields, act, seen;
 
     rb.pos = payload;
     rb.end = payload + len;
     rb.err = 0;
 
     fields = !ctx->resp_logged;
+    act = XNAP_ACT_NONE;
+    seen = 0;
 
     while (ngx_xnap_rbuf_kv(&rb, &name, &v) == NGX_OK) {
 
-        if (ngx_xnap_kv_reserved(r->connection->log, &name, &v)) {
-            continue;
-        }
+        switch (ngx_xnap_verdict_field(r->connection->log, &name, &v)) {
 
-        if (name.len == 6 && ngx_memcmp(name.data, "action", 6) == 0) {
-            if (fields && v.type == XNAP_VT_STR
-                && ((v.s.len == 5 && ngx_memcmp(v.s.data, "allow", 5) == 0)
-                    || (v.s.len == 4
-                        && ngx_memcmp(v.s.data, "deny", 4) == 0)
-                    || (v.s.len == 8
-                        && ngx_memcmp(v.s.data, "redirect", 8) == 0)))
-            {
-                (void) ngx_http_xngin_pool_copy(r->pool, &ctx->action,
-                                                v.s.data, v.s.len);
-            }
-        }
-        else if (name.len == 6 && ngx_memcmp(name.data, "reason", 6) == 0) {
-            if (fields && v.type == XNAP_VT_STR
-                && ngx_http_xngin_hdr_sane(NULL, &v.s) == NGX_OK)
-            {
+        case XNAP_VF_ACTION:
+            /* the last one decides, as on the blocking paths */
+            act = ngx_xnap_action(&v.s);
+            seen = 1;
+            break;
+
+        case XNAP_VF_REASON:
+            if (fields && ngx_http_xngin_hdr_sane(NULL, &v.s) == NGX_OK) {
                 (void) ngx_http_xngin_pool_copy(r->pool, &ctx->reason,
                                                 v.s.data, v.s.len);
             }
-        }
-        else if (name.len == 5 && ngx_memcmp(name.data, "score", 5) == 0) {
-            if (fields
-                && (v.type == XNAP_VT_INT32 || v.type == XNAP_VT_INT64))
-            {
+            break;
+
+        case XNAP_VF_SCORE:
+            if (fields) {
                 ctx->score = v.i;
             }
+            break;
+
+        case XNAP_VF_VARS:
+            ngx_http_xngin_parse_vars(r, ctx, v.sub, v.sub_len);
+            break;
+
+        default:
+            /* the rest is not logged: the request already went on */
+            break;
         }
-        else if (name.len == 4 && ngx_memcmp(name.data, "vars", 4) == 0) {
-            if (v.type == XNAP_VT_KVL) {
-                ngx_http_xngin_parse_vars(r, ctx, v.sub, v.sub_len);
-            }
-        }
+    }
+
+    /* an unknown action leaves $xngin_action empty, as on the blocking
+       paths; a verdict with no action entry leaves it alone */
+    if (fields && seen) {
+        ctx->action = *ngx_xnap_action_name(act);
     }
 }
 
@@ -3738,12 +3835,14 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
     ngx_xnap_rbuf_t            rb;
     ngx_str_t                  name;
     ngx_xnap_val_t             v;
-    ngx_str_t                  action = ngx_null_string;
+    ngx_str_t                  action = ngx_null_string;  /* for the log */
+    ngx_uint_t                 act = XNAP_ACT_NONE;
     ngx_int_t                  status = 0;
     ngx_str_t                  location = ngx_null_string;
     uint64_t                   cache_ttl = 0;
     unsigned                   mutable = 0;   /* verdict has side effects */
     unsigned                   bstream = 0;
+    unsigned                   req_body = 0;  /* this verdict's req-body */
     unsigned                   final_step;
     ngx_int_t                  rc;
 
@@ -3831,121 +3930,124 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
 
     while ((rc = ngx_xnap_rbuf_kv(&rb, &name, &v)) == NGX_OK) {
 
-        if (ngx_xnap_kv_reserved(r->connection->log, &name, &v)) {
-            continue;
-        }
+        /* the field table skips an entry of another type than its
+           field's: an earlier entry of the same name stands.  An IPV4
+           "deny", a KVL's entries as a req-body, a UINT req-body (an
+           empty body upstream) or a STRLIST's item count as a TTL or a
+           body-stream opt-in must not decide the request */
+        switch (ngx_xnap_verdict_field(r->connection->log, &name, &v)) {
 
-        if (name.len == 6 && ngx_memcmp(name.data, "action", 6) == 0) {
-            (void) ngx_http_xngin_pool_copy(r->pool, &action,
-                                            v.s.data, v.s.len);
-        }
-        else if (name.len == 6 && ngx_memcmp(name.data, "status", 6) == 0) {
+        case XNAP_VF_ACTION:
+            /* the last one decides; any other value than the three
+               known ones is an unknown action (deny 500 below) */
+            action = v.s;
+            act = ngx_xnap_action(&v.s);
+            break;
+
+        case XNAP_VF_STATUS:
             status = (ngx_int_t) v.i;
-        }
-        else if (name.len == 4 && ngx_memcmp(name.data, "body", 4) == 0) {
+            break;
+
+        case XNAP_VF_BODY:
             (void) ngx_http_xngin_pool_copy(r->pool, &ctx->deny_body,
                                             v.s.data, v.s.len);
-        }
-        else if (name.len == 12
-                 && ngx_memcmp(name.data, "content-type", 12) == 0)
-        {
+            break;
+
+        case XNAP_VF_CONTENT_TYPE:
             if (ngx_http_xngin_hdr_sane(NULL, &v.s) == NGX_OK) {
                 (void) ngx_http_xngin_pool_copy(r->pool, &ctx->deny_ctype,
                                                 v.s.data, v.s.len);
             }
-        }
-        else if (name.len == 8
-                 && ngx_memcmp(name.data, "location", 8) == 0)
-        {
+            break;
+
+        case XNAP_VF_LOCATION:
             if (ngx_http_xngin_hdr_sane(NULL, &v.s) == NGX_OK
                 && ngx_http_xngin_pool_copy(r->pool, &location,
                                             v.s.data, v.s.len) == NGX_OK)
             {
                 mutable = 1;
             }
-        }
-        else if (name.len == 7
-                 && ngx_memcmp(name.data, "hdr-set", 7) == 0
-                 && v.type == XNAP_VT_KVL)
-        {
+            break;
+
+        case XNAP_VF_HDR_SET:
             ngx_http_xngin_parse_hdr_set(r, v.sub, v.sub_len);
             mutable = 1;
-        }
-        else if (name.len == 9
-                 && ngx_memcmp(name.data, "hdr-unset", 9) == 0
-                 && v.type == XNAP_VT_STRLIST)
-        {
+            break;
+
+        case XNAP_VF_HDR_UNSET:
             ngx_http_xngin_parse_hdr_unset(r, v.sub, v.sub_len, v.u);
             mutable = 1;
-        }
-        else if (name.len == 8
-                 && ngx_memcmp(name.data, "req-body", 8) == 0)
-        {
+            break;
+
+        case XNAP_VF_REQ_BODY:
             if (ngx_http_xngin_pool_copy(r->pool, &ctx->req_body,
                                          v.s.data, v.s.len) == NGX_OK)
             {
                 ctx->req_body_set = 1;
+                req_body = 1;
                 mutable = 1;
             }
-        }
-        else if (name.len == 11
-                 && ngx_memcmp(name.data, "res-hdr-set", 11) == 0
-                 && v.type == XNAP_VT_KVL)
-        {
+            break;
+
+        case XNAP_VF_RES_HDR_SET:
             ngx_http_xngin_parse_res_hdr_set(r, ctx, v.sub, v.sub_len);
-        }
-        else if (name.len == 13
-                 && ngx_memcmp(name.data, "res-hdr-unset", 13) == 0
-                 && v.type == XNAP_VT_STRLIST)
-        {
+            break;
+
+        case XNAP_VF_RES_HDR_UNSET:
             ngx_http_xngin_parse_res_hdr_unset(r, ctx, v.sub, v.sub_len, v.u);
-        }
-        else if (name.len == 8
-                 && ngx_memcmp(name.data, "res-body", 8) == 0)
-        {
+            break;
+
+        case XNAP_VF_RES_BODY:
             if (ngx_http_xngin_pool_copy(r->pool, &ctx->res_body,
                                          v.s.data, v.s.len) == NGX_OK)
             {
                 ctx->res_body_set = 1;
                 mutable = 1;
             }
-        }
-        else if (name.len == 4 && ngx_memcmp(name.data, "vars", 4) == 0
-                 && v.type == XNAP_VT_KVL)
-        {
+            break;
+
+        case XNAP_VF_VARS:
             ngx_http_xngin_parse_vars(r, ctx, v.sub, v.sub_len);
             mutable = 1;   /* vars would be lost on a cache hit */
-        }
-        else if (name.len == 9
-                 && ngx_memcmp(name.data, "cache-ttl", 9) == 0)
-        {
-            cache_ttl = v.u;
-        }
-        else if (name.len == 9
-                 && ngx_memcmp(name.data, "cache-key", 9) == 0)
-        {
-            /* accepted for forward-compat; engine key is authoritative */
-        }
-        else if (name.len == 6 && ngx_memcmp(name.data, "reason", 6) == 0) {
+            break;
+
+        case XNAP_VF_CACHE_TTL:
+            /* past 32 bits: the longest TTL, not a wrapped one */
+            cache_ttl = ngx_min(v.u, NGX_MAX_UINT32_VALUE);
+            break;
+
+        case XNAP_VF_REASON:
             /* surfaces as $xngin_reason (and is replayed from the
                verdict cache): same CR/LF/NUL check as vars */
             if (ngx_http_xngin_hdr_sane(NULL, &v.s) == NGX_OK) {
                 (void) ngx_http_xngin_pool_copy(r->pool, &ctx->reason,
                                                 v.s.data, v.s.len);
             }
-        }
-        else if (name.len == 5 && ngx_memcmp(name.data, "score", 5) == 0) {
+            break;
+
+        case XNAP_VF_SCORE:
             ctx->score = v.i;
-        }
-        else if (name.len == 11
-                 && ngx_memcmp(name.data, "body-stream", 11) == 0)
-        {
-            /* TRUE or any nonzero uint opts in; FALSE/0 opts out */
-            bstream = (v.type == XNAP_VT_TRUE || v.u != 0);
+            break;
+
+        case XNAP_VF_BODY_STREAM:
+            /* TRUE or a nonzero UINT opts in, FALSE or 0 opts out */
+            bstream = (v.type == XNAP_VT_TRUE
+                       || (v.type != XNAP_VT_FALSE && v.u != 0));
+            break;
+
+        default:
+            /* cache-key: accepted for forward-compat, the engine key is
+               authoritative; skipped and unknown entries */
+            break;
         }
     }
 
-    ctx->action = action;
+    /* $xngin_action: the engine's name of a known action, never the
+       agent's bytes: empty for an unknown one and for a redirect left
+       without a location (it answers as one, deny 500) */
+    ctx->action = *ngx_xnap_action_name(
+                      (act == XNAP_ACT_REDIRECT && location.len == 0)
+                      ? XNAP_ACT_NONE : act);
 
     /* res-hdr ops / res-body must survive an internal redirect: the
        hop zeroes r->ctx but a later ctx still owes the client these
@@ -3973,7 +4075,7 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
     }
 
     /* apply */
-    if (action.len == 5 && ngx_memcmp(action.data, "allow", 5) == 0) {
+    if (act == XNAP_ACT_ALLOW) {
         if (bstream) {
             /*
              * streamed request-body replacement: keep the stream
@@ -3984,6 +4086,19 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
             ctx->conn = c;
             ctx->state = XNAP_ST_SENT;
             ctx->repl_wait = 1;
+            /* the verdict voided the original body: until the
+               replacement is in place a failure answers the fail-close
+               503, whatever xngin_fail says (fail_policy), and no
+               error_page hop may carry the original to an upstream
+               (seal) */
+            ctx->committed = 1;
+            ngx_http_xngin_req_seal(r, ctx);
+            /* the streamed body supersedes a req-body of the same
+               verdict: body_post must not apply it after a mid-upload
+               verdict */
+            if (req_body) {
+                ctx->req_body_set = 0;
+            }
             /* each step's replacement stands alone: drop what an
                earlier step streamed (already applied to rb->bufs) */
             ctx->repl = NULL;
@@ -3995,17 +4110,25 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
             return NGX_OK;
         }
         if (!final_step) {
-            if (ctx->req_body_set && ctx->body_read) {
-                /* swap before the next step's BODY frames are framed */
-                ngx_http_xngin_apply_req_body(r, ctx);
+            /* swap before the next step's BODY frames are framed */
+            if (ctx->req_body_set && ctx->body_read
+                && ngx_http_xngin_req_body_put(r, ctx) != NGX_OK)
+            {
+                ngx_http_xngin_fail(ctx, "repl");
+                return NGX_OK;
             }
             ngx_http_xngin_chain_next(r, ctx, lcf);
             return NGX_OK;
         }
-        if (ctx->req_body_set && ctx->body_read) {
-            /* mid-upload early verdict: body_post applies once the
-               read machinery has finished with rb->bufs */
-            ngx_http_xngin_apply_req_body(r, ctx);
+        /* mid-upload early verdict: body_post applies once the read
+           machinery has finished with rb->bufs.  A streamed body an
+           earlier step deferred there goes in here when this step's
+           verdict comes after the read */
+        if (ctx->req_body_set && ctx->body_read
+            && ngx_http_xngin_req_body_put(r, ctx) != NGX_OK)
+        {
+            ngx_http_xngin_fail(ctx, "repl");
+            return NGX_OK;
         }
         if (ctx->cache_key_val.len && cache_ttl && !mutable) {
             ngx_http_xngin_cache_store(r, ctx, &ctx->cache_key_val,
@@ -4016,7 +4139,7 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
         return NGX_OK;
     }
 
-    if (action.len == 4 && ngx_memcmp(action.data, "deny", 4) == 0) {
+    if (act == XNAP_ACT_DENY) {
         ctx->deny_status = (status >= 400 && status < 600)
                            ? status : NGX_HTTP_FORBIDDEN;
 
@@ -4037,9 +4160,7 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
         return NGX_OK;
     }
 
-    if (action.len == 8 && ngx_memcmp(action.data, "redirect", 8) == 0
-        && location.len)
-    {
+    if (act == XNAP_ACT_REDIRECT && location.len) {
         ngx_table_elt_t  *loch;
 
         loch = ngx_list_push(&r->headers_out.headers);

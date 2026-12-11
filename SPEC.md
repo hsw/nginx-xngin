@@ -273,7 +273,9 @@ SHOULD treat either as a deny signal.
 
 In the agent→engine direction, BODY frames carry a streamed replacement
 body after a `body-stream` VERDICT (§4.3): the stream stays open, the
-agent streams the new body, and `LAST` applies it.
+agent streams the new body, and `LAST` applies it. A replacement of a
+held response that never reaches `LAST` gets the fail-close `503`,
+whatever `xngin_fail` says (§6).
 
 With `xngin_body_inspect on` the engine dispatches the `http-request`
 NOTIFY as soon as the request headers are parsed — while the client
@@ -288,11 +290,11 @@ KV payload:
 
 | name        | type    | notes                                        |
 |-------------|---------|----------------------------------------------|
-| `action`    | STR     | `allow` / `deny` / `redirect` (required)     |
-| `status`    | INT32   | HTTP status for `deny` (default 403)         |
+| `action`    | STR/BIN | `allow` / `deny` / `redirect` (required)     |
+| `status`    | INT32/INT64 | HTTP status for `deny` (default 403)     |
 | `body`      | BIN/STR | optional deny response body                  |
-| `content-type` | STR  | for deny `body`                              |
-| `location`  | STR     | URL for `redirect` (status 301/302/303/307)  |
+| `content-type` | STR/BIN | for deny `body`                           |
+| `location`  | STR/BIN | URL for `redirect` (status 301/302/303/307)  |
 | `hdr-set`   | KVL     | request headers added/replaced upstream      |
 | `hdr-unset` | STRLIST | request headers removed upstream             |
 | `req-body`  | BIN/STR | replace the request body forwarded upstream (see §6) |
@@ -300,14 +302,41 @@ KV payload:
 | `res-hdr-unset` | STRLIST | response headers removed                 |
 | `res-body`  | BIN/STR | replace the response body after upstream produces it |
 | `vars`      | KVL     | exposed to nginx as `$xngin_<name>`          |
-| `cache-key` | STR     | reserved (engine key is authoritative)       |
-| `cache-ttl` | UINT32  | seconds; >0 lets engine cache this verdict   |
-| `body-stream` | TRUE/UINT | on `allow`: keep the stream open; agent streams a replacement body back via BODY frames ending with LAST (§4.2) |
-| `reason`    | STR     | logged via `$xngin_reason`                   |
-| `score`     | INT32   | logged via `$xngin_score`                    |
+| `cache-key` | STR/BIN | reserved (engine key is authoritative)       |
+| `cache-ttl` | UINT32/UINT64 | seconds; >0 lets engine cache this verdict |
+| `body-stream` | TRUE/FALSE/UINT | on `allow`: keep the stream open; agent streams a replacement body back via BODY frames ending with LAST (§4.2) |
+| `reason`    | STR/BIN | logged via `$xngin_reason`                   |
+| `score`     | INT32/INT64 | logged via `$xngin_score`                |
 
-A VERDICT with no `action` is a protocol error and MUST be treated as `deny 500`
-in blocking mode (fail-closed semantics inside the agent decision itself).
+A request VERDICT with no `action`, or one other than `allow`, `deny` or
+`redirect`, is a protocol error and MUST be treated as `deny 500` in blocking
+mode (fail-closed semantics inside the agent decision itself), whatever
+`xngin_fail` says. A held response's VERDICT without a valid `action` is
+rejected instead and gets the step's `xngin_fail` policy (§4.5).
+Every field has one set of types it counts as, the same in a request
+VERDICT, a response VERDICT and an async step's verdict (which is only
+logged): `action`, `body`, `content-type`, `location`, `req-body`,
+`res-body`, `reason` and `cache-key` count only as STR or BIN, `status`
+and `score` as INT32 or INT64, `cache-ttl` as UINT32 or UINT64 (a value
+past 32 bits is the longest TTL, not a wrapped one), `body-stream` as
+TRUE, FALSE or UINT, `hdr-set`, `res-hdr-set` and `vars` as KVL,
+`hdr-unset` and `res-hdr-unset` as STRLIST. An entry of another type is
+skipped, as if absent: a STR `hdr-set` carrying the bytes of a KVL
+applies nothing, a STRLIST `body-stream`'s or `cache-ttl`'s item count is
+no opt-in or TTL, an IPV4 `action` no `deny` and a UINT `req-body` no
+empty body. A skipped entry neither sets nor clears its field: an
+earlier entry of the same name stands. Of several `action` entries of a
+string type the last one is the verdict's action; a value other than
+`allow`, `deny` or `redirect` makes it an unknown action. A skipped
+`action` counts as a missing one, and a `redirect` left without a
+`location` as an unknown action: `deny 500` on the request stream,
+rejected on a held response (§4.5), nothing applied for an async step.
+`$xngin_action` holds the engine's own name of a known action, never the
+agent's bytes, so a missing or unknown one (a `redirect` without a
+usable `location` included) leaves it empty; an async step's verdict
+with no `action` entry leaves it as it was. A
+`location` or `reason` with CR, LF or NUL is skipped too, and so is a
+request VERDICT's `content-type` (a response VERDICT's sets no header).
 A VERDICT with an entry that does not decode is a protocol error of another
 kind: the engine applies none of it. A blocking inspection, of the request or
 of a held response, then gets the step's `xngin_fail` policy; for an async
@@ -394,8 +423,12 @@ Semantics — every pushed state is scoped to the agent's own group:
   the pushing group.
 - `ban-ja4`: subsequent ClientHellos carrying `ja4` are aborted during
   the handshake — the TLS equivalent of `xngin_tls_deny`, but dynamic —
-  on servers with `xngin_tls_inspect` whose locations use the pushing
-  group.
+  on servers whose locations use the pushing group, picked by the
+  hello's SNI. The check runs in the ClientHello callback on the SSL_CTX
+  of the `listen` address's default server, before SNI switching, so it
+  applies only on addresses whose default server sets an xngin TLS
+  directive (`xngin_tls_inspect`, `xngin_h2_inspect` or
+  `xngin_tls_deny`); the server the ban binds needs none itself.
 - `cache-drop`: evicts the verdict-cache entry whose key equals the
   raw `xngin_cache_key` value, but only when the entry was stored by a
   verdict from the pushing group.
@@ -521,6 +554,10 @@ bytes — including for a compressed body.
 `xngin_res_oversize fail` replaces both releases with the
 `xngin_fail` policy — `503` under `fail close`, pass-through under
 `fail open` — for operators who want over-cap responses fail-closed.
+While a `body-stream` replacement is due (an early verdict before its
+`LAST`), neither applies: the original's over-cap rest is discarded
+and the replacement goes on; if the replacement then fails, the `503`
+answers under either `xngin_fail` mode (§6).
 
 The client's `Range` follows `xngin_res_range`. Under `strip` (default)
 the engine removes it from the upstream request, so a held body is the
@@ -567,7 +604,7 @@ gets the fail policy. Such a location uses `strip`.
 
 The response VERDICT uses the same fields as §4.3 with these differences:
 
-- `action allow` (default): `res-hdr-set`/`res-hdr-unset`/`res-body`
+- `action allow`: `res-hdr-set`/`res-hdr-unset`/`res-body`
   rewrite the held response; `vars` are recorded too late for headers
   already sent on the request pass but still reach the access log.
   `body-stream` on `allow` keeps the stream open so the agent can
@@ -585,11 +622,18 @@ The response VERDICT uses the same fields as §4.3 with these differences:
 - `reason`/`score` update `$xngin_reason`/`$xngin_score` for the log.
 
 Timeout/error policy follows `xngin_fail`: `open` releases the buffered
-response unmodified, `closed` emits 503 (headers haven't been sent yet,
-so this is still possible — unlike mid-stream failures). The 503 carries
-none of the upstream's headers, nor those of a response verdict whose
-answer failed; the request verdict's `res-hdr-set` still applies, except
-for the representation headers the 503 does not have.
+response while no valid response verdict voided it (a
+`body-stream` replacement that then fails gets the `503` under either
+mode, §6), `close` emits 503 (headers haven't been sent yet, so this
+is still possible — unlike mid-stream failures). The 503 carries none
+of the upstream's headers, nor those of a response verdict whose
+answer failed; the request verdict's `res-hdr-set` still applies,
+except for the representation headers the 503 does not have. A
+verdict the engine rejects (`$xngin_error` `proto`: a missing or
+unknown `action`, a `redirect` without a usable `location`) does not
+void the original: under `open` it passes, whatever `res-body` or `body-stream` the verdict
+carries (its `res-hdr-set`/`res-hdr-unset` still apply). A missing
+`action` is no `deny 500` here, unlike on the request stream (§4.3).
 
 #### 4.5.1 Async response tap (`xngin_response async`)
 
@@ -719,7 +763,8 @@ engine connect → ENGINE_HELLO → AGENT_HELLO → READY
 - `req-body`: replaces the body forwarded upstream (Content-Length and
   Transfer-Encoding are rewritten to match). Honored only when the engine
   captured the request body (`xngin_body_inspect`); an unread body cannot be
-  swapped and the field is ignored. Ignored in ASYNC mode — the request has
+  swapped and the field is ignored (a streamed `body-stream` replacement
+  gets the `503` instead, below). Ignored in ASYNC mode — the request has
   already been proxied.
 - `body-stream`: on an `allow` verdict the engine keeps the stream
   registered and the agent streams the replacement body back as BODY
@@ -727,7 +772,48 @@ engine connect → ENGINE_HELLO → AGENT_HELLO → READY
   replacement. On the request stream it replaces the upstream-bound
   body (like `req-body`); on an `http-response` stream it replaces the
   held response (like `res-body`) — this is the path for payloads that
-  do not fit a single frame.
+  do not fit a single frame. A `body-stream` verdict voids the
+  original, on either stream: once the engine accepted it, a
+  replacement that does not complete (`xngin_timeout` between frames,
+  the agent conn lost, the replacement over its cap, `xngin_body_max`
+  on the request stream or `xngin_res_body_max` on the response, a
+  second VERDICT on the stream before `LAST`: a protocol error,
+  `$xngin_error` `proto`, never applied as a verdict) gets the
+  fail-close `503` whatever `xngin_fail` says. `fail open` never sends
+  the original request body upstream after it, nor releases the held
+  response. On the request stream that includes a verdict landing while
+  the upload is still in flight (the `503` answers once the upload is
+  in), and in a chain the request stops there: no later step runs.
+  So does a request replacement that completes but cannot be put in
+  place (a body the engine did not capture, `xngin_body_inspect off`,
+  or no memory to swap it in; `$xngin_error` `repl`).
+  `xngin_timeout` bounds the replacement from the verdict on, also
+  while the upload is still in flight: the agent gets `ABORT` then and
+  the `503` answers once the upload is in. That `503` is the engine's
+  own answer, never offered to `xngin_response`. From the verdict
+  until the replacement is in place no `error_page` hop runs (e.g.
+  `= @fallback` with a `proxy_pass` would send the original body): the
+  `503`, or an error nginx raises from the body read (`413`, `408`,
+  `400`), answers as it is. `post_action` is the operator's own
+  routing and runs after every request, a `deny` included; it is not
+  covered.
+  Once the request replacement is in place, a later step's failure
+  gets that step's `xngin_fail` as before (`open` sends the
+  replacement). A `req-body` in the `body-stream` verdict itself is
+  superseded by the streamed body and never applied. On an
+  `http-response` stream the same holds for an early `body-stream`
+  verdict whose upstream dies mid-hold before `LAST` while the held
+  body is still at or below `xngin_res_body_max` (over it the hold has
+  stopped collecting, and the replacement or its failure answers). When the
+  engine drops a stream whose replacement is due (a replacement over
+  its cap or a second VERDICT, on either stream) it sends `ABORT` for
+  it, so the agent stops streaming. That
+  `ABORT` is best effort: when it cannot be queued none is sent, and
+  the agent's side of the stream stays open until the conn ends. After
+  a `deny`,
+  `redirect` or `res-body` verdict the answer goes out at once; only
+  an internal allocation failure while applying it can still fail, and
+  that gets the `503` too.
 - `res-hdr-set` / `res-hdr-unset`: applied to the downstream response headers
   before they reach the client (works in both blocking and ASYNC modes).
   A `res-hdr-set` of `content-length` or `transfer-encoding` is ignored
@@ -761,7 +847,9 @@ engine connect → ENGINE_HELLO → AGENT_HELLO → READY
 - Connect/write/read failure on a conn: conn marked down; in-flight streams are
   replayed on another ready conn in the same group (new stream-id, frame-id
   reset), at most once per stream. If no conn is ready, the location's
-  `xngin_fail` policy applies to affected requests. Async response taps
+  `xngin_fail` policy applies to affected requests. A request or held
+  response whose streamed replacement is under way is not replayed: it
+  gets the fail-close `503` whatever `xngin_fail` says (§6). Async response taps
   (§4.5.1) are not replayed; their streams just end.
 - No conn of the group ready (either tier), but one still connecting
   (TCP/TLS handshake or HELLO sent: worker start, reload): a new dispatch of
