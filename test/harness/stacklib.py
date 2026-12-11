@@ -104,9 +104,10 @@ HAVE_PROMETHEUS = IS_ANGIE and _knows(
 try:
     _cv = subprocess.run(["curl", "--version"], capture_output=True,
                          text=True, timeout=10).stdout
+    HAVE_CURL_H2 = "HTTP2" in _cv
     HAVE_CURL_H3 = "HTTP3" in _cv
 except OSError:
-    HAVE_CURL_H3 = False
+    HAVE_CURL_H2 = HAVE_CURL_H3 = False
 
 NGINX_CONF = """\
 {load_module}
