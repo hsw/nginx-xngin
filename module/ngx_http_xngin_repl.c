@@ -1,6 +1,125 @@
 #include "ngx_http_xngin_module.h"
 
 
+/*
+ * A committed decision: a valid verdict of the stream voided the
+ * original.  On the request stream that is a body-stream verdict whose
+ * replacement is not in place yet (ctx->committed, set with repl_wait,
+ * cleared once req_repl_done has the replacement); on a held response
+ * a deny, redirect, res-body or body-stream verdict whose answer is not
+ * out yet (res_body_set without resp_sent: nothing reaches the wire
+ * before a streamed replacement's LAST).  From then on the original
+ * must not pass, whatever xngin_fail says
+ */
+ngx_uint_t
+ngx_http_xngin_committed(ngx_http_xngin_ctx_t *ctx)
+{
+    if (ctx->is_resp) {
+        return ctx->parent->res_body_set && !ctx->parent->resp_sent;
+    }
+
+    return ctx->committed;
+}
+
+
+/*
+ * The fail mode a failed stream gets: xngin_fail (on the request
+ * stream the step's), but close once the stream committed a decision.
+ * Under fail open that answers the fail-close 503 instead of passing
+ * the original; on the request stream a chain then stops there too
+ * (a later step would pass the original body or inspect it)
+ */
+ngx_uint_t
+ngx_http_xngin_fail_policy(ngx_http_xngin_loc_conf_t *lcf,
+    ngx_http_xngin_ctx_t *ctx, const char *err)
+{
+    ngx_uint_t  mode;
+
+    mode = ctx->is_resp ? lcf->fail : ngx_http_xngin_step_fail(lcf, ctx);
+
+    if (mode == XNAP_FAIL_OPEN && ngx_http_xngin_committed(ctx)) {
+        ngx_log_error(NGX_LOG_INFO, ctx->r->connection->log, 0,
+                      "xngin: %s failed (%s) after a verdict voided the "
+                      "original, fail open overridden",
+                      ctx->is_resp ? "response" : "request", err);
+        return XNAP_FAIL_CLOSE;
+    }
+
+    return mode;
+}
+
+
+/*
+ * A VERDICT on a stream whose streamed replacement is due (repl_wait):
+ * the body-stream verdict before it already decided, so this one is a
+ * protocol error on either stream, never applied.  The stream is
+ * dropped with an ABORT and the fail policy answers — the body-stream
+ * verdict committed its decision, so that is the fail-close 503 (see
+ * ngx_http_xngin_fail_policy).  1 when the frame was taken here
+ */
+ngx_uint_t
+ngx_http_xngin_repl_verdict(ngx_http_xngin_conn_t *c,
+    ngx_http_xngin_ctx_t *ctx, uint64_t sid)
+{
+    if (!ctx->repl_wait || ctx->conn != c || ctx->stream_id != sid) {
+        return 0;
+    }
+
+    ngx_log_error(NGX_LOG_WARN, ctx->r->connection->log, 0,
+                  "xngin: %s verdict from %V during a streamed "
+                  "replacement, failing the stream as a protocol error",
+                  ctx->is_resp ? "response" : "request",
+                  &c->agent->url_text);
+
+    /* the response side sets it again from err */
+    ngx_str_set(&ctx->error, "proto");
+    ngx_http_xngin_repl_drop(c, ctx, "proto");
+
+    return 1;
+}
+
+
+/*
+ * the engine gives up a stream whose streamed replacement is due (the
+ * replacement over its cap, no memory for it, a second VERDICT):
+ * unregister it, ABORT it so the agent stops streaming BODY frames the
+ * engine would drop, and run the fail policy.  Agent-event context (a
+ * frame of conn c is being dispatched): the ABORT is queued and flushed
+ * on the posted event, not written inline under the frame parser.  Only
+ * while the stream is still ours on a live conn, as the timeout path
+ */
+void
+ngx_http_xngin_repl_drop(ngx_http_xngin_conn_t *c,
+    ngx_http_xngin_ctx_t *ctx, const char *err)
+{
+    ngx_uint_t  ours = (ctx->conn == c);
+
+    ngx_http_xngin_stream_del(c, ctx->stream_id);
+    ctx->conn = NULL;
+    ctx->repl_wait = 0;
+
+    if (ours) {
+        /* best effort, as on the timeout path: a failed queue leaves
+           the stream to the conn's end */
+        if (ngx_http_xngin_conn_queue(c, XNAP_FRAME_ABORT, 0,
+                                      ctx->stream_id, ctx->frame_id,
+                                      NULL, 0)
+            == NGX_OK)
+        {
+            ctx->frame_id++;
+            ngx_http_xngin_conn_post(c);
+        }
+    }
+
+    if (ctx->is_resp) {
+        /* release + finalize like a verdict */
+        ngx_http_xngin_resp_fail_finish(ctx, err);
+    } else {
+        ngx_http_xngin_fail(ctx, err);
+    }
+}
+
+
 /* append an agent-pushed BODY frame to the replacement accumulator;
    on FL_BODY_LAST hand off to the direction-specific finalizer */
 ngx_int_t
@@ -20,16 +139,8 @@ ngx_http_xngin_repl_body(ngx_http_xngin_conn_t *c,
 
     if (ctx->repl_len + len > cap) {
         /* oversized replacement: drop the stream, fail policy decides */
-        ngx_http_xngin_stream_del(c, ctx->stream_id);
-        ctx->conn = NULL;
-        ctx->repl_wait = 0;
         ngx_str_set(&ctx->error, "repl-too-big");
-        if (ctx->is_resp) {
-            /* agent-event context: release + finalize like a verdict */
-            ngx_http_xngin_resp_fail_finish(ctx, "repl");
-        } else {
-            ngx_http_xngin_fail(ctx, "repl");
-        }
+        ngx_http_xngin_repl_drop(c, ctx, "repl");
         return NGX_OK;
     }
 
@@ -41,15 +152,8 @@ ngx_http_xngin_repl_body(ngx_http_xngin_conn_t *c,
             /* per-request alloc failure must not kill the shared agent
                conn — drop this stream and run the request's fail
                policy, same as the oversize path */
-            ngx_http_xngin_stream_del(c, ctx->stream_id);
-            ctx->conn = NULL;
-            ctx->repl_wait = 0;
             ngx_str_set(&ctx->error, "repl-alloc");
-            if (ctx->is_resp) {
-                ngx_http_xngin_resp_fail_finish(ctx, "repl");
-            } else {
-                ngx_http_xngin_fail(ctx, "repl");
-            }
+            ngx_http_xngin_repl_drop(c, ctx, "repl");
             return NGX_OK;
         }
         ngx_memcpy(data, payload, len);

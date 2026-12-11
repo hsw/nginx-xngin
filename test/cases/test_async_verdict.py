@@ -447,13 +447,14 @@ def test_async_verdict_unknown_action_ignored(stack):
 
 
 def test_async_verdict_wrong_type_fields_ignored(stack):
-    """vars must be a KVL and score an INT: a STR carrying the bytes of
-    a valid KVL is not parsed as vars, a STR score leaves the INT one"""
+    """vars must be a KVL, score an INT and action a STR or BIN: a STR
+    carrying the bytes of a valid KVL is not parsed as vars, a STR
+    score leaves the INT one and an IPV4 action the STR one"""
     verdict = {"action": "allow", "score": 9,
                "raw_kv": [["vars", *_typed(xnap.VT_STR,
                                            xnap.enc_kv("xinj", "1"))],
                           ["score", *_typed(xnap.VT_STR, b"7")],
-                          ["action", *_typed(xnap.VT_BIN, b"deny")]]}
+                          ["action", xnap.VT_IPV4, b"deny".hex()]]}
     _, head = _async_head(stack, verdict,
                           "add_header x-var $xngin_xinj always;\n"
                           "            add_header x-act $xngin_action "
