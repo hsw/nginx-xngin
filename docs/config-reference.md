@@ -553,10 +553,51 @@ Requires nginx built `--with-http_ssl_module` and OpenSSL >= 1.1.1.
 
 | directive | default | notes |
 |---|---|---|
-| `xngin_tls_inspect on\|off` | off | capture the ClientHello on this server's SSL_CTX: raw bytes and a computed JA4 are stored per connection and forwarded in the NOTIFY (`ch-raw`, `ja4`). Set on the **default server** of each `listen` — the callback runs before SNI switching |
-| `xngin_h2_inspect on\|off` | off | capture the HTTP/2 connection fingerprint (`h2-fp`, Akamai format: SETTINGS pairs, connection WINDOW_UPDATE, PRIORITY frames, pseudo-header order) and the HTTP/3 stream fingerprint (`h3-fp`: `settings|ctrl_frames|uni_types|qpack|pseudo_header_order|huff`, including post-SETTINGS control-frame types, unidirectional stream-type ordering, the first QPACK field-section prefix/representation mix, and QPACK Huffman-use classification (`all`/`none`/`if_shorter`/`mixed`, or `u` when unknown)) by teeing connection bytes. GREASE settings (any `0x?a?a` in h2, high nibbles independent; `0x1f*N + 0x21` in h3) render as the bare token `GREASE` instead of an `id:value` pair, as do h3 GREASE frame and stream types, so browser fingerprints are stable across connections. Independent of `xngin_tls_inspect`; covers TLS (h2 via ALPN), cleartext h2c prior-knowledge, and QUIC listeners. Set on the **default server** of each `listen` |
+| `xngin_tls_inspect on\|off` | off | capture the ClientHello on this server's SSL_CTX: raw bytes and a computed JA4 are stored per connection and forwarded in the NOTIFY (`ch-raw`, `ja4`). Acts per `listen` address through its **default server**: the ClientHello callback runs on the default server's SSL_CTX before SNI switching, so capture follows the default server's own setting — on any other server of that `listen` this directive has no effect of its own. See [TLS directives on vhosts](#tls-directives-on-vhosts) |
+| `xngin_h2_inspect on\|off` | off | capture the HTTP/2 connection fingerprint (`h2-fp`, Akamai format: SETTINGS pairs, connection WINDOW_UPDATE, PRIORITY frames, pseudo-header order) and the HTTP/3 stream fingerprint (`h3-fp`: `settings|ctrl_frames|uni_types|qpack|pseudo_header_order|huff`, including post-SETTINGS control-frame types, unidirectional stream-type ordering, the first QPACK field-section prefix/representation mix, and QPACK Huffman-use classification (`all`/`none`/`if_shorter`/`mixed`, or `u` when unknown)) by teeing connection bytes. GREASE settings (any `0x?a?a` in h2, high nibbles independent; `0x1f*N + 0x21` in h3) render as the bare token `GREASE` instead of an `id:value` pair, as do h3 GREASE frame and stream types, so browser fingerprints are stable across connections. Independent of `xngin_tls_inspect`; covers TLS (h2 via ALPN), cleartext h2c prior-knowledge, and QUIC listeners. Over TLS (h2) it acts through the `listen` address's **default server** and follows that server's own setting, as `xngin_tls_inspect` does; on h2c and QUIC (h3) listeners any server on the address turns the tee on. See [TLS directives on vhosts](#tls-directives-on-vhosts) |
 | `xngin_tcp_inspect on\|off` | off | Linux only: sets `TCP_SAVE_SYN` on the listener and reads `TCP_SAVED_SYN` per accepted connection — emits the client's TCP-stack fingerprint `ja4t` (`$xngin_ja4t`, NOTIFY `ja4t`) and the SYN-TTL-derived half of `ja4l`. One server's flag covers every server sharing the `listen` address. MPTCP listeners (`listen ... multipath`) take no `TCP_SAVE_SYN` and are skipped. Independent of `xngin_tls_inspect` (works on cleartext too) |
-| `xngin_tls_deny <ja4>` | — | repeatable; aborts the TLS handshake (`illegal_parameter` alert) when the computed JA4 matches. Local/synchronous — no agent round-trip |
+| `xngin_tls_deny <ja4>` | — | repeatable; aborts the TLS handshake (`illegal_parameter` alert) when the computed JA4 matches. Local/synchronous — no agent round-trip. Each server's list applies to the hellos whose SNI selects that server (no SNI or an unknown name: the default server's list), but only on `listen` addresses whose **default server** sets at least one xngin TLS directive — elsewhere it is not enforced. See [TLS directives on vhosts](#tls-directives-on-vhosts) |
+
+### TLS directives on vhosts
+
+The xngin TLS directives (`xngin_tls_inspect`, `xngin_h2_inspect`,
+`xngin_tls_deny`) act per `listen` address, through that address's
+default server (`listen ... default_server`, else the first server
+listed for the address). OpenSSL runs the ClientHello callbacks on the
+connection's initial SSL_CTX, the default server's, before SNI selects
+a vhost; the module installs them only on the SSL_CTX of a server that
+sets one of these directives. So on a TLS or QUIC `listen`:
+
+- a vhost's `xngin_tls_deny` list, and `ban-ja4` for the groups its
+  locations use, apply only when the default server of that `listen`
+  sets at least one xngin TLS directive;
+- JA4/ClientHello capture and TLS h2 fingerprinting follow the default
+  server's own `xngin_tls_inspect` / `xngin_h2_inspect`, whatever the
+  vhost sets.
+
+`127.0.0.1:443` and `*:443` (`listen 443`) are different addresses with
+their own default servers, and a QUIC `listen` is a third. When a
+non-default server sets one of these directives on a TLS address whose
+default server sets none, nginx logs a warning at config load (`nginx
+-t`, start, reload), once per server and address. On a QUIC address
+the same holds for `xngin_tls_inspect` and `xngin_tls_deny` only: h3
+fingerprinting (`xngin_h2_inspect`) there comes from a listener tee
+that any server on the address turns on, needs no ClientHello hook, and
+is not reported:
+
+```
+[warn] xngin: xngin_tls_deny of server "api.example" in /etc/nginx/nginx.conf:57 has no effect on "listen 0.0.0.0:443 ssl" until the default server of that listen (in /etc/nginx/nginx.conf:30) sets xngin_tls_inspect, xngin_h2_inspect or xngin_tls_deny
+```
+
+Lines that list `xngin_tls_inspect` or `xngin_h2_inspect` add "capture
+then follows the default server's own xngin_tls_inspect and
+xngin_h2_inspect" (on a QUIC address: "... own xngin_tls_inspect"). A
+non-matching `xngin_tls_deny` on the default server is enough to apply
+the vhosts' deny lists without enabling capture. When the default
+server does set an xngin TLS directive but not a vhost's
+`xngin_tls_inspect` (or, on a TLS address, `xngin_h2_inspect`), nginx
+warns too: that vhost flag has no effect, since capture on the listen
+follows the default server, which does not set it.
 
 ## Variables
 
@@ -619,7 +660,7 @@ CONTROL frames on even sid 2 — no stream, no reply, local enforcement:
 | op | fields | effect |
 |---|---|---|
 | `ban-ip` | `ip`, `ttl` (s, default 300, max 86400) | requests are rejected with 403 — but only in locations whose `xngin_group` chain includes the pushing group |
-| `ban-ja4` | `ja4`, `ttl` | TLS ClientHello carrying the JA4 is aborted — only on servers whose locations use the pushing group (requires `xngin_tls_inspect` there) |
+| `ban-ja4` | `ja4`, `ttl` | TLS ClientHello carrying the JA4 is aborted — only on servers whose locations use the pushing group, picked by the hello's SNI, and only on `listen` addresses whose default server sets at least one xngin TLS directive (`xngin_tls_inspect`, `xngin_h2_inspect` or `xngin_tls_deny`) — the server the ban binds needs none of them itself; see [TLS directives on vhosts](#tls-directives-on-vhosts) |
 | `cache-drop` | `key` | evicts the verdict-cache entry for the raw `xngin_cache_key` value — only when the entry was stored by the pushing group |
 
 CONTROL frames are ignored until the conn's AGENT_HELLO completes. With
