@@ -96,8 +96,9 @@ HOPS = [
     # try_files into a location: its fallback URI
     ("/tf/a", "/hop/tf"),
     # try_files into a named location: the URI stays the client's,
-    # percent-decoded as nginx keeps it
-    ("/tn/a%20b", "/tn/a b"),
+    # re-escaped as proxy_pass sends it (so a decoded '?'/'%' stays in
+    # the path instead of splitting the NOTIFY target)
+    ("/tn/a%20b", "/tn/a%20b"),
 ]
 
 
