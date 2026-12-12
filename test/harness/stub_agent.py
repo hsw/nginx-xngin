@@ -269,6 +269,10 @@ def build_verdict(v):
         payload += xnap.enc_kv("hdr-unset", xnap.StrList(v["hdr_unset"]))
     if "req_body" in v:
         payload += xnap.enc_kv("req-body", v["req_body"])
+    if "req_uri" in v:
+        payload += xnap.enc_kv("req-uri", v["req_uri"])
+    if "req_args" in v:
+        payload += xnap.enc_kv("req-args", v["req_args"])
     if "res_hdr_set" in v:
         payload += xnap.enc_kv("res-hdr-set",
                                [(k, vv) for k, vv in v["res_hdr_set"].items()])
