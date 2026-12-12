@@ -442,7 +442,13 @@ Semantics — every pushed state is scoped to the agent's own group:
 
 `ip` is a dotted IPv4 quad or an IPv6 address in text form, the
 `::ffff:a.b.c.d` form included; brackets, a zone id (`%eth0`), a port,
-a prefix length or a host name make it not an address. An IPV4 or IPV6
+a prefix length or a host name make it not an address. The engine
+reads the text with nginx's own address parsers, the ones `allow` and
+`set_real_ip_from` use: an agent sends a well-formed address, as its
+platform formats one. A malformed spelling (an empty or zero-padded
+octet such as `1..2.3` or `01.2.3.4`) may be read as an address rather
+than dropped, and `255.255.255.255`, in the `::ffff:` form too, is not
+an address. An IPV4 or IPV6
 value is the address itself (its bytes are never read as text); a value
 of any other type is not an address. The engine
 bans the address, not the spelling: an IPv4-mapped IPv6 address is the

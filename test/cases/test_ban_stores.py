@@ -483,11 +483,12 @@ def test_ip_ban_v4_mapped_spelling(stack):
 
 
 @pytest.mark.parametrize("ip,shown", [
-    ("255.255.255.255", "255.255.255.255"),
+    ("0.0.0.0", "0.0.0.0"),
+    ("255.255.255.254", "255.255.255.254"),
     # 45 bytes, the longest text form
-    ("ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255",
-     "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"),
-], ids=["broadcast", "longest"])
+    ("ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.254",
+     "ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffe"),
+], ids=["zero", "high", "longest"])
 def test_ip_ban_edge_addresses_stored(stack, ip, shown):
     """the edge addresses are addresses: stored, not dropped"""
     s = stack(agents_rules=[_rules(("/ban", _ban(ip)))],
@@ -620,10 +621,15 @@ BAD_IPS = [
     ("localhost", "ip is not an address"),
     ("1.2.3", "ip is not an address"),
     ("127.1", "ip is not an address"),
-    ("0127.0.0.1", "ip is not an address"),
+    ("1.2.3.4.", "ip is not an address"),
+    ("1.2.3.256", "ip is not an address"),
+    ("1::2::3", "ip is not an address"),
     ("127.0.0.1 ", "ip is not an address"),
-    # inet_pton reads a C string: the NUL must not end the text early
+    # the parsers take a length: a NUL inside the value is no end of it
     ("127.0.0.1\x00x", "ip is not an address"),
+    # nginx's parsers return 255.255.255.255 as their error value
+    ("255.255.255.255", "ip is not an address"),
+    ("::ffff:255.255.255.255", "ip is not an address"),
     ("1" * 300, "ip is not an address"),
     ("", "no ip"),
 ]

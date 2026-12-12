@@ -159,36 +159,33 @@ ngx_xngin_ban_ip_key(struct sockaddr *sa, u_char *key)
 
 
 /* a CONTROL op's ip text to its key; 0 when it is not a bare IPv4 or
-   IPv6 address (no brackets, port, zone id, prefix or name).  libc
-   inet_pton, not ngx_inet_addr (takes "1..2.3", and returns
-   255.255.255.255 as its error value) or ngx_inet6_addr (no
-   ::ffff:a.b.c.d form): it is strict and takes both forms.  It reads a
-   C string, so a NUL inside the value must fail here rather than end
-   the text early */
+   IPv6 address (no brackets, port, zone id, prefix or name).  nginx's
+   own parsers, as allow/deny and set_real_ip_from use them: they are
+   lenient on malformed text (an empty or zero-padded octet reads as a
+   number) and take 255.255.255.255 for their error value, so that
+   address, mapped too, is not an address here (SPEC 4.6) */
 static size_t
 ngx_xngin_ban_ip_parse(ngx_str_t *ip, u_char *key)
 {
-    u_char            text[NGX_INET6_ADDRSTRLEN + 1];
+    in_addr_t  a4;
 #if (NGX_HAVE_INET6)
-    struct in6_addr   a6;
+    u_char     a6[16];
 #endif
 
-    if (ip->len == 0 || ip->len > NGX_INET6_ADDRSTRLEN
-        || ngx_strlchr(ip->data, ip->data + ip->len, '\0') != NULL)
-    {
+    if (ip->len == 0 || ip->len > NGX_INET6_ADDRSTRLEN) {
         return 0;
     }
 
-    ngx_memcpy(text, ip->data, ip->len);
-    text[ip->len] = '\0';
+    a4 = ngx_inet_addr(ip->data, ip->len);
 
-    if (inet_pton(AF_INET, (char *) text, key) == 1) {
+    if (a4 != INADDR_NONE) {
+        ngx_memcpy(key, &a4, 4);
         return 4;
     }
 
 #if (NGX_HAVE_INET6)
-    if (inet_pton(AF_INET6, (char *) text, &a6) == 1) {
-        return ngx_xngin_ban_ip6_key(a6.s6_addr, key);
+    if (ngx_inet6_addr(ip->data, ip->len, a6) == NGX_OK) {
+        return ngx_xngin_ban_ip6_key(a6, key);
     }
 #endif
 

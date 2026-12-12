@@ -756,9 +756,11 @@ python3 -m pytest test/cases -q
   (init_module) frees them, and add/check expire BOTH stores of a zone
   under its lock. ip keys are the binary address (v4-mapped folds to
   4 bytes; rbtree key = the IPv4 address itself, else crc32), parsed
-  with libc `inet_pton` — `ngx_inet_addr` takes `1..2.3` and cannot
-  return 255.255.255.255, `ngx_inet6_addr` lacks the `::ffff:a.b.c.d`
-  form.
+  with nginx's `ngx_inet_addr`/`ngx_inet6_addr` (owner choice: one
+  style with nginx). Both are lenient: `1..2.3` reads as 1.0.2.3,
+  `01.2.3.4` as 1.2.3.4, a lone leading `:` in IPv6 is skipped; and
+  255.255.255.255 is their error value `INADDR_NONE`, so that address
+  (`::ffff:` form too) is not an address. Agents send well-formed text.
 - Posted-events for agent conns use a module-owned `ngx_event_t`
   embedded in the conn struct (`post_ev`) — NEVER post `pc.connection
   ->write`: the posted queue calls `ev->handler` after the nginx
