@@ -295,7 +295,7 @@ KV payload:
 | `body`      | BIN/STR | optional deny response body                  |
 | `content-type` | STR/BIN | for deny `body`                           |
 | `location`  | STR/BIN | URL for `redirect` (status 301/302/303/307)  |
-| `hdr-set`   | KVL     | request headers added/replaced upstream      |
+| `hdr-set`   | KVL     | request headers added/replaced upstream; a set of `content-length` or `transfer-encoding`, or of a name that is not an RFC 9110 token, is ignored and logged at `warn` |
 | `hdr-unset` | STRLIST | request headers removed upstream             |
 | `req-body`  | BIN/STR | replace the request body forwarded upstream (see §6) |
 | `req-uri`   | STR/BIN | replace the request target forwarded upstream: `/path[?args]` (see §6) |
@@ -855,7 +855,8 @@ engine connect → ENGINE_HELLO → AGENT_HELLO → READY
   and logged at `warn`, from any verdict and on a cached replay: nginx
   frames the body it sends, and an agent value would desync the
   client's connection. `hdr-set` refuses the same names on the request
-  side. A `res-hdr-set` name that is not an RFC 9110 field-name token
+  side, and refuses a name that is not a token the same way. A
+  `res-hdr-set` name that is not an RFC 9110 field-name token
   (whitespace, a control, a separator, a non-ASCII byte) is ignored and
   logged at `warn` too: it would be malformed on the wire, and a
   lenient client may read `Content-Length ` as `Content-Length`.

@@ -631,7 +631,7 @@ follows the default server, which does not set it.
 | `body` | BIN/STR | deny body |
 | `content-type` | STR | deny body type |
 | `location` | STR | redirect target |
-| `hdr-set` / `hdr-unset` | KVL / STRLIST | request headers set/stripped upstream |
+| `hdr-set` / `hdr-unset` | KVL / STRLIST | request headers set/stripped upstream; a set of `content-length` or `transfer-encoding`, or of a name that is not an RFC 9110 token, is ignored |
 | `req-body` | BIN/STR | replace upstream-bound request body (needs `xngin_body_inspect`) |
 | `req-uri` | STR/BIN | rewrite the upstream-bound request target `/path[?args]` — a `rewrite ... break` at verdict time: no re-routing, `$uri`/`$args` update, `$request_uri` keeps the original (SPEC §6) |
 | `req-args` | STR/BIN | rewrite the query string alone, verbatim (empty clears it); `req-uri` wins when both are present |

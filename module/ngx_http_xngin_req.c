@@ -2358,6 +2358,64 @@ ngx_http_xngin_hdr_sane(ngx_str_t *name, ngx_str_t *value)
 }
 
 
+/*
+ * RFC 9110 field-name: a token.  A name with whitespace, a control,
+ * a separator or a non-ASCII byte is malformed on the wire, and a
+ * lenient peer may still read "Content-Length " as Content-Length,
+ * past the exact-name framing checks (hdr_framing, res_hdr_framing).
+ * Used for agent hdr-set (toward the upstream) and res-hdr-set
+ * (toward the client).
+ */
+ngx_uint_t
+ngx_http_xngin_hdr_token(ngx_str_t *name)
+{
+    u_char      ch;
+    ngx_uint_t  i;
+
+    if (name->len == 0) {
+        return 0;
+    }
+
+    for (i = 0; i < name->len; i++) {
+        ch = name->data[i];
+
+        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+            || (ch >= '0' && ch <= '9'))
+        {
+            continue;
+        }
+
+        switch (ch) {
+        case '!': case '#': case '$': case '%': case '&': case '\'':
+        case '*': case '+': case '-': case '.': case '^': case '_':
+        case '`': case '|': case '~':
+            continue;
+        }
+
+        return 0;
+    }
+
+    return 1;
+}
+
+
+/* a name that failed hdr_token, safe to log: at most `size` bytes,
+   controls, spaces and non-ASCII bytes shown as '?' */
+size_t
+ngx_http_xngin_hdr_shown(ngx_str_t *name, u_char *buf, size_t size)
+{
+    size_t  i, n;
+
+    n = ngx_min(name->len, size);
+    for (i = 0; i < n; i++) {
+        buf[i] = (name->data[i] > 0x20 && name->data[i] < 0x7f)
+                 ? name->data[i] : '?';
+    }
+
+    return n;
+}
+
+
 static ngx_int_t
 ngx_http_xngin_hdr_framing(ngx_str_t *name)
 {
@@ -2380,9 +2438,11 @@ static void
 ngx_http_xngin_parse_hdr_set(ngx_http_request_t *r,
     u_char *data, size_t len)
 {
+    size_t          n;
     ngx_xnap_rbuf_t rb;
     ngx_str_t       name;
     ngx_xnap_val_t  v;
+    u_char          shown[64];
 
     rb.pos = data;
     rb.end = data + len;
@@ -2392,6 +2452,16 @@ ngx_http_xngin_parse_hdr_set(ngx_http_request_t *r,
         if (ngx_xnap_kv_reserved(r->connection->log, &name, &v)
             || v.type != XNAP_VT_STR)
         {
+            continue;
+        }
+        /* the token check comes first: it also refuses the CR, LF,
+           NUL and colon hdr_sane looks for, and only a token is
+           logged as given */
+        if (!ngx_http_xngin_hdr_token(&name)) {
+            n = ngx_http_xngin_hdr_shown(&name, shown, sizeof(shown));
+            ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+                          "xngin: ignoring agent hdr-set with an invalid "
+                          "name \"%*s\"", n, shown);
             continue;
         }
         if (ngx_http_xngin_hdr_framing(&name)) {
@@ -3325,11 +3395,13 @@ ngx_http_xngin_hdr_unset(ngx_http_request_t *r, ngx_str_t *name)
 {
     ngx_uint_t         n, gone;
     ngx_table_elt_t   *stack_map[2 * NGX_HTTP_XNGIN_HDR_STACK], **map;
+    u_char             shown[64];
 
     if (ngx_http_xngin_hdr_sane(name, NULL) != NGX_OK) {
+        n = ngx_http_xngin_hdr_shown(name, shown, sizeof(shown));
         ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
                       "xngin: dropping unsafe agent hdr-unset "
-                      "(name %V)", name);
+                      "(name \"%*s\")", n, shown);
         return NGX_ERROR;
     }
 

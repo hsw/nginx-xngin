@@ -419,45 +419,6 @@ ngx_http_xngin_res_hdr_framing(ngx_str_t *name)
 }
 
 
-/*
- * RFC 9110 field-name: a token.  A name with whitespace, a control,
- * a separator or a non-ASCII byte is malformed on the wire, and a
- * lenient client may still read "Content-Length " as Content-Length,
- * past the exact-name framing check above.
- */
-static ngx_uint_t
-ngx_http_xngin_res_hdr_token(ngx_str_t *name)
-{
-    u_char      ch;
-    ngx_uint_t  i;
-
-    if (name->len == 0) {
-        return 0;
-    }
-
-    for (i = 0; i < name->len; i++) {
-        ch = name->data[i];
-
-        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
-            || (ch >= '0' && ch <= '9'))
-        {
-            continue;
-        }
-
-        switch (ch) {
-        case '!': case '#': case '$': case '%': case '&': case '\'':
-        case '*': case '+': case '-': case '.': case '^': case '_':
-        case '`': case '|': case '~':
-            continue;
-        }
-
-        return 0;
-    }
-
-    return 1;
-}
-
-
 static ngx_int_t
 ngx_http_xngin_res_hdr_set_one(ngx_http_request_t *r, ngx_str_t *name,
     ngx_str_t *value)
@@ -473,12 +434,8 @@ ngx_http_xngin_res_hdr_set_one(ngx_http_request_t *r, ngx_str_t *name,
        non-held responses, verdict-cache replays.  The token check
        comes first: it also refuses the CR, LF, NUL and colon
        hdr_sane looks for, and only a token is logged as given */
-    if (!ngx_http_xngin_res_hdr_token(name)) {
-        n = ngx_min(name->len, sizeof(shown));
-        for (i = 0; i < n; i++) {
-            shown[i] = (name->data[i] > 0x20 && name->data[i] < 0x7f)
-                       ? name->data[i] : '?';
-        }
+    if (!ngx_http_xngin_hdr_token(name)) {
+        n = ngx_http_xngin_hdr_shown(name, shown, sizeof(shown));
         ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
                       "xngin: ignoring agent res-hdr-set with an invalid "
                       "name \"%*s\"", n, shown);

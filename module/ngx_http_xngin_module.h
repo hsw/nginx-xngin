@@ -1122,6 +1122,9 @@ void        ngx_http_xngin_parse_res_hdr_unset(ngx_http_request_t *r,
                 ngx_http_xngin_ctx_t *ctx, u_char *data, size_t len,
                 uint64_t count);
 ngx_int_t   ngx_http_xngin_hdr_sane(ngx_str_t *name, ngx_str_t *value);
+ngx_uint_t  ngx_http_xngin_hdr_token(ngx_str_t *name);
+size_t      ngx_http_xngin_hdr_shown(ngx_str_t *name, u_char *buf,
+    size_t size);
 
 /* ---------- response layer ---------- */
 
