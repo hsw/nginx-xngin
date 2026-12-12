@@ -348,11 +348,14 @@ ngx_http_xngin_build_notify(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
                              r->headers_in.host->value.len);
     }
 
-    if (r != r->main || r->internal) {
+    if (r != r->main || r->internal || !r->valid_unparsed_uri) {
         /* sr->unparsed_uri is the PARENT's request target, and after
            any internal redirect (try_files, error_page, index,
-           rewrite...last) unparsed_uri still names hop 0 — emit the
-           effective uri (+args) or rules match the wrong location */
+           rewrite...last) unparsed_uri still names hop 0 — as it does
+           after a rewrite that cleared valid_unparsed_uri (set $args,
+           a verdict's req-uri/req-args) without marking the request
+           internal — emit the effective uri (+args) or rules match the
+           wrong location */
         if (r->args.len) {
             u_char *u = ngx_pnalloc(r->pool,
                                     r->uri.len + 1 + r->args.len);
@@ -3662,6 +3665,167 @@ ngx_http_xngin_apply_req_body(ngx_http_request_t *r,
 }
 
 
+/* a request-target rewrite value carries only bytes that can go on the
+   wire as they are: no control or space (they would break the request
+   line), no '#' (it ends the URI at the upstream parse — the wire form
+   is %23) */
+static ngx_int_t
+ngx_http_xngin_uri_sane(ngx_str_t *v)
+{
+    ngx_uint_t  i;
+
+    for (i = 0; i < v->len; i++) {
+        if (v->data[i] <= 0x20 || v->data[i] == 0x7f
+            || v->data[i] == '#')
+        {
+            return NGX_DECLINED;
+        }
+    }
+
+    return NGX_OK;
+}
+
+
+/*
+ * Swap in the agent's request-target rewrite: req-uri (the whole
+ * "/path[?args]") or req-args (the query alone), applied at verdict
+ * time — after the verdict arrives, before the resumed phases evaluate
+ * the URI for upstream, so rewrite-phase directives (set/rewrite) can
+ * no longer express it.  req-uri wins when both are present.
+ *
+ * req-args replaces r->args verbatim — escaping is the agent's
+ * responsibility, an empty value clears the query — and is otherwise
+ * a `set $args`: valid_unparsed_uri clears so upstream modules rebuild
+ * the target from r->uri/r->args.
+ *
+ * req-uri applies like a rewrite...break: the path decodes as a
+ * request-line URI does (ngx_http_parse_complex_uri — %XX, dot
+ * segments, merge_slashes), args after a '?' replace verbatim, no '?'
+ * keeps the request's args ("/path?" clears them), internal sets and
+ * valid_location/valid_unparsed_uri clear: no re-routing, upstream
+ * modules build the target from r->uri/r->args (a proxy_pass URI part
+ * no longer strips or prefixes), and $request_uri still names what the
+ * client asked for.  A value that is not "/..." or fails the parse is
+ * ignored with a warning — the original target stands, as for a denied
+ * body's bad content-type.
+ *
+ * NGX_OK: applied or ignored; NGX_ERROR: no memory, nothing applied.
+ */
+static ngx_int_t
+ngx_http_xngin_apply_req_uri(ngx_http_request_t *r,
+    ngx_http_xngin_ctx_t *ctx)
+{
+    ngx_http_core_srv_conf_t  *cscf;
+    ngx_str_t                  path, args, uri_save, exten_save;
+    u_char                    *p, *decoded, *uri_ext_save, *args_start_save;
+    u_char                    *uri_start_save, *uri_end_save;
+    ngx_uint_t                 plus_save, empty_path_save;
+    ngx_int_t                  rc;
+
+    ngx_str_null(&args);
+
+    if (!ctx->req_uri_set) {
+
+        if (ctx->req_args_set) {
+            if (ngx_http_xngin_uri_sane(&ctx->req_args) != NGX_OK) {
+                ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+                              "xngin: req-args carries an unescaped "
+                              "control, space or '#', ignored");
+                return NGX_OK;
+            }
+            r->args = ctx->req_args;
+            r->valid_unparsed_uri = 0;
+        }
+
+        return NGX_OK;
+    }
+
+    if (ctx->req_uri.len == 0 || ctx->req_uri.data[0] != '/') {
+        ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+                      "xngin: req-uri \"%V\" does not start with '/', "
+                      "ignored", &ctx->req_uri);
+        return NGX_OK;
+    }
+
+    if (ngx_http_xngin_uri_sane(&ctx->req_uri) != NGX_OK) {
+        ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+                      "xngin: req-uri carries an unescaped control, "
+                      "space or '#', ignored");
+        return NGX_OK;
+    }
+
+    p = ngx_strlchr(ctx->req_uri.data, ctx->req_uri.data + ctx->req_uri.len,
+                    '?');
+    if (p) {
+        path.data = ctx->req_uri.data;
+        path.len = p - ctx->req_uri.data;
+        args.data = p + 1;
+        args.len = ctx->req_uri.data + ctx->req_uri.len - (p + 1);
+
+    } else {
+        path = ctx->req_uri;
+    }
+
+    /* the parser reads one byte past uri_end */
+    decoded = ngx_pnalloc(r->pool, path.len + 1);
+    if (decoded == NULL) {
+        return NGX_ERROR;
+    }
+    decoded[path.len] = '\0';
+
+    /* ngx_http_parse_complex_uri reads r->uri_start..r->uri_end and
+       decodes into r->uri.data, overwriting r->uri_ext, r->args_start
+       and r->plus_in_uri — point it at the verdict's bytes and keep
+       the request's own state for a restore */
+    cscf = ngx_http_get_module_srv_conf(r, ngx_http_core_module);
+
+    uri_save = r->uri;
+    exten_save = r->exten;
+    uri_ext_save = r->uri_ext;
+    args_start_save = r->args_start;
+    uri_start_save = r->uri_start;
+    uri_end_save = r->uri_end;
+    plus_save = r->plus_in_uri;
+    empty_path_save = r->empty_path_in_uri;
+
+    r->uri_start = path.data;
+    r->uri_end = path.data + path.len;
+    r->uri.data = decoded;
+    r->empty_path_in_uri = 0;
+    r->plus_in_uri = 0;
+
+    rc = ngx_http_parse_complex_uri(r, cscf->merge_slashes);
+
+    r->uri_start = uri_start_save;
+    r->uri_end = uri_end_save;
+    r->args_start = args_start_save;
+    r->empty_path_in_uri = empty_path_save;
+
+    if (rc != NGX_OK) {
+        r->uri = uri_save;
+        r->exten = exten_save;
+        r->uri_ext = uri_ext_save;
+        r->plus_in_uri = plus_save;
+        ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+                      "xngin: req-uri \"%V\" does not parse as a URI, "
+                      "ignored", &ctx->req_uri);
+        return NGX_OK;
+    }
+
+    /* r->uri (decoded) and r->uri.len are the parser's; r->plus_in_uri
+       and r->uri_ext describe it now — the request's flags go with it */
+    if (p) {
+        r->args = args;
+    }
+    r->valid_unparsed_uri = 0;
+    r->valid_location = 0;
+    r->internal = 1;
+    ngx_http_set_exten(r);
+
+    return NGX_OK;
+}
+
+
 /*
  * Put the replacement request body in place: a req-body, or a streamed
  * one that completed.  A streamed replacement voided the original
@@ -3989,6 +4153,24 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
             }
             break;
 
+        case XNAP_VF_REQ_URI:
+            if (ngx_http_xngin_pool_copy(r->pool, &ctx->req_uri,
+                                         v.s.data, v.s.len) == NGX_OK)
+            {
+                ctx->req_uri_set = 1;
+                mutable = 1;
+            }
+            break;
+
+        case XNAP_VF_REQ_ARGS:
+            if (ngx_http_xngin_pool_copy(r->pool, &ctx->req_args,
+                                         v.s.data, v.s.len) == NGX_OK)
+            {
+                ctx->req_args_set = 1;
+                mutable = 1;
+            }
+            break;
+
         case XNAP_VF_RES_HDR_SET:
             ngx_http_xngin_parse_res_hdr_set(r, ctx, v.sub, v.sub_len);
             break;
@@ -4076,6 +4258,22 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
 
     /* apply */
     if (act == XNAP_ACT_ALLOW) {
+        /* the URI rewrite goes in at verdict time: a later step's
+           NOTIFY must carry it, and the resumed phases evaluate it for
+           upstream — no connection, cache or output state depends on
+           it yet, so nothing needs unwinding.  Each verdict's rewrite
+           applies once — the flags clear with it; a rewrite survives
+           on r->uri/r->args themselves */
+        if (ctx->req_uri_set || ctx->req_args_set) {
+            rc = ngx_http_xngin_apply_req_uri(r, ctx);
+            ctx->req_uri_set = 0;
+            ctx->req_args_set = 0;
+            if (rc != NGX_OK) {
+                ngx_str_set(&ctx->error, "nomem");
+                ngx_http_xngin_fail(ctx, "nomem");
+                return NGX_OK;
+            }
+        }
         if (bstream) {
             /*
              * streamed request-body replacement: keep the stream

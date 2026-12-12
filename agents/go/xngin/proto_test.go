@@ -209,3 +209,40 @@ func TestKVLDepthCap(t *testing.T) {
 		}
 	}
 }
+
+// ReqURI/ReqArgs marshal as "req-uri"/"req-args" STR entries; an empty
+// *ReqArgs still marshals — it clears the query.
+func TestVerdictMarshalReqURIReqArgs(t *testing.T) {
+	empty := ""
+	v := &Verdict{Action: "allow", ReqURI: "/new?x=1", ReqArgs: &empty}
+	wire, err := v.marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pairs, err := ParseKV(wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := PairsGet(pairs, "req-uri"); got != "/new?x=1" {
+		t.Fatalf("req-uri=%v", got)
+	}
+	if got, ok := PairsGet(pairs, "req-args"); got != "" || !ok {
+		t.Fatalf("req-args=%q ok=%v, want empty-but-present", got, ok)
+	}
+
+	v = &Verdict{Action: "allow"}
+	wire, err = v.marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pairs, err = ParseKV(wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := PairsGet(pairs, "req-uri"); ok {
+		t.Fatalf("plain allow carries req-uri=%v", got)
+	}
+	if got, ok := PairsGet(pairs, "req-args"); ok {
+		t.Fatalf("plain allow carries req-args=%v", got)
+	}
+}
