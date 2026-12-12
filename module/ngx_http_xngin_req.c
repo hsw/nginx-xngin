@@ -355,18 +355,30 @@ ngx_http_xngin_build_notify(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
            after a rewrite that cleared valid_unparsed_uri (set $args,
            a verdict's req-uri/req-args) without marking the request
            internal — emit the effective uri (+args) or rules match the
-           wrong location */
-        if (r->args.len) {
-            u_char *u = ngx_pnalloc(r->pool,
-                                    r->uri.len + 1 + r->args.len);
+           wrong location.  Escape r->uri as proxy_pass does so a
+           decoded '?' (%3F), '#', '%' or space stays in the path */
+        size_t  esc = 2 * ngx_escape_uri(NULL, r->uri.data, r->uri.len,
+                                         NGX_ESCAPE_URI);
+
+        if (esc || r->args.len) {
+            size_t  ulen = r->uri.len + esc
+                           + (r->args.len ? 1 + r->args.len : 0);
+            u_char *u = ngx_pnalloc(r->pool, ulen);
+            u_char *p;
             if (u == NULL) {
                 return NGX_ERROR;
             }
-            ngx_memcpy(u, r->uri.data, r->uri.len);
-            u[r->uri.len] = '?';
-            ngx_memcpy(u + r->uri.len + 1, r->args.data, r->args.len);
-            ngx_xnap_wbuf_kv_str(wb, "uri", u,
-                                 r->uri.len + 1 + r->args.len);
+            if (esc) {
+                p = (u_char *) ngx_escape_uri(u, r->uri.data, r->uri.len,
+                                              NGX_ESCAPE_URI);
+            } else {
+                p = ngx_cpymem(u, r->uri.data, r->uri.len);
+            }
+            if (r->args.len) {
+                *p++ = '?';
+                ngx_memcpy(p, r->args.data, r->args.len);
+            }
+            ngx_xnap_wbuf_kv_str(wb, "uri", u, ulen);
         } else {
             ngx_xnap_wbuf_kv_str(wb, "uri", r->uri.data, r->uri.len);
         }
@@ -996,14 +1008,20 @@ ngx_http_xngin_notify_bound(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
         }
     }
 
-    /* the uri each encoder emits: build_notify the effective one on a
-       subrequest, after an internal redirect, or after a rewrite that
-       cleared valid_unparsed_uri (set $args, req-uri/req-args);
-       resp_notify always the original target */
-    bound += ((!resp && (r != r->main || r->internal
-                         || !r->valid_unparsed_uri))
-              ? r->uri.len + 1 + r->args.len : r->unparsed_uri.len)
-             + r->method_name.len + r->schema.len;
+    /* the uri each encoder emits: build_notify the effective one
+       (escaped as proxy_pass does) on a subrequest, after an internal
+       redirect, or after a rewrite that cleared valid_unparsed_uri
+       (set $args, req-uri/req-args); resp_notify always the original
+       target */
+    if (!resp && (r != r->main || r->internal || !r->valid_unparsed_uri)) {
+        bound += r->uri.len
+                 + 2 * ngx_escape_uri(NULL, r->uri.data, r->uri.len,
+                                      NGX_ESCAPE_URI)
+                 + 1 + r->args.len;
+    } else {
+        bound += r->unparsed_uri.len;
+    }
+    bound += r->method_name.len + r->schema.len;
     if (r->headers_in.host) {
         bound += r->headers_in.host->value.len;
     }

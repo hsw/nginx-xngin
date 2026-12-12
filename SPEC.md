@@ -796,8 +796,11 @@ engine connect → ENGINE_HELLO → AGENT_HELLO → READY
   `set $args` at verdict time; an empty value clears the query, and a
   value carrying an unescaped control, space or `#` (so does
   `req-uri`, anywhere in it) is ignored with a warning since it can
-  never be valid wire data. `req-uri` wins when both are present —
-  an ignored `req-uri` suppresses a `req-args` too.
+  never be valid wire data. Like nginx's `set $args`, it clears
+  `valid_unparsed_uri`, so a URI-less `proxy_pass` rebuilds the
+  upstream path from the decoded `$uri` (e.g. `%2F` normalizes to `/`)
+  while `$request_uri` keeps the original target. `req-uri` wins when
+  both are present — an ignored `req-uri` suppresses a `req-args` too.
 - `body-stream`: on an `allow` verdict the engine keeps the stream
   registered and the agent streams the replacement body back as BODY
   frames on the same sid; the frame carrying `LAST` completes the

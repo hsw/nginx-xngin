@@ -274,3 +274,18 @@ def test_chain_second_step_sees_req_args(stack):
                         "            xngin_group waf2;").start()
     st, _, _ = s.request("/orig?a=b")
     assert st == 403
+
+
+def test_chain_second_step_preserves_escaped_question_mark(stack):
+    """%3F in a req-uri path stays escaped in step 2's NOTIFY, so step 2
+    does not split the path on a literal '?'."""
+    step1 = rw_rules({"req_uri": "/files/report%3Ffinal?view=1"})
+    step2 = {"default": {"action": "allow"}, "rules": [
+        {"match": {"uri_contains": "/files/report%3Ffinal?view=1"},
+         "verdict": {"action": "deny", "status": 403, "reason": "esc"}}]}
+    s = stack(agents_rules=[step1, step2],
+              extra_groups={"auth": [0], "waf2": [1]},
+              loc_group="xngin_group auth;\n"
+                        "            xngin_group waf2;").start()
+    st, _, _ = s.request("/orig?a=b")
+    assert st == 403
