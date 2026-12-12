@@ -101,6 +101,73 @@ CASES = {
                       "expected name:size"),
     "ban-zone-size": (dict(main_extra="xngin_ban_zone a:64k;"),
                       "invalid zone size (min 80k)"),
+    # ---- ban stores: xngin_ip_bans / xngin_ja4_bans, the alias
+    "ip-bans-local-0": (dict(main_extra="xngin_ip_bans local:0;"),
+                        'use "off" to turn the bans off'),
+    "ip-bans-local-x": (dict(main_extra="xngin_ip_bans local:x;"),
+                        'invalid local ban count "local:x"'),
+    "ip-bans-local-max": (dict(main_extra="xngin_ip_bans local:1048577;"),
+                          'invalid local ban count "local:1048577"'),
+    "ip-bans-local-empty": (dict(main_extra="xngin_ip_bans local:;"),
+                            "expected off, local[:N] or "
+                            "shared:name:size"),
+    "ip-bans-shared-bare": (dict(main_extra="xngin_ip_bans shared:;"),
+                            "expected shared:name:size"),
+    "ip-bans-shared-nosize": (dict(main_extra="xngin_ip_bans shared:n;"),
+                              "expected shared:name:size"),
+    "ip-bans-shared-noname": (dict(main_extra="xngin_ip_bans shared::1m;"),
+                              "empty ban zone name"),
+    "ip-bans-shared-small": (dict(main_extra="xngin_ip_bans shared:n:1k;"),
+                             "invalid zone size (min 80k)"),
+    "ip-bans-shared-badsize": (dict(main_extra="xngin_ip_bans shared:n:x;"),
+                               "invalid zone size (min 80k)"),
+    "ip-bans-value": (dict(main_extra="xngin_ip_bans foo;"),
+                      'invalid value "foo", expected off, local[:N] or '
+                      'shared:name:size'),
+    "ja4-bans-value": (dict(main_extra="xngin_ja4_bans on;"),
+                       'invalid value "on", expected off, local[:N] or '
+                       'shared:name:size'),
+    "ja4-bans-local-0": (dict(main_extra="xngin_ja4_bans local:0;"),
+                         'use "off" to turn the bans off'),
+    "ip-bans-dup": (dict(main_extra="xngin_ip_bans off; "
+                                    "xngin_ip_bans local;"),
+                    '"xngin_ip_bans" directive is duplicate'),
+    "ja4-bans-dup": (dict(main_extra="xngin_ja4_bans local:5; "
+                                     "xngin_ja4_bans local:5;"),
+                     '"xngin_ja4_bans" directive is duplicate'),
+    "alias-then-ip": (dict(main_extra="xngin_ban_zone b:1m; "
+                                      "xngin_ip_bans off;"),
+                      '"xngin_ip_bans" directive is combined with '
+                      'xngin_ban_zone'),
+    "ip-then-alias": (dict(main_extra="xngin_ip_bans local; "
+                                      "xngin_ban_zone b:1m;"),
+                      '"xngin_ban_zone" directive is combined with '
+                      'xngin_ip_bans'),
+    "alias-then-ja4": (dict(main_extra="xngin_ban_zone b:1m; "
+                                       "xngin_ja4_bans shared:b:1m;"),
+                       '"xngin_ja4_bans" directive is combined with '
+                       'xngin_ban_zone'),
+    "ja4-then-alias": (dict(main_extra="xngin_ja4_bans off; "
+                                       "xngin_ban_zone b:1m;"),
+                       '"xngin_ban_zone" directive is combined with '
+                       'xngin_ja4_bans'),
+    "bans-same-name-sizes": (dict(main_extra="xngin_ip_bans shared:b:1m; "
+                                             "xngin_ja4_bans shared:b:2m;"),
+                             'conflicts with already declared size'),
+    "bans-vs-cache-zone": (dict(main_extra="xngin_cache_zone v:1m; "
+                                           "xngin_ip_bans shared:v:1m;"),
+                           'the shared memory zone "v" is already '
+                           'declared for a different use'),
+    "cache-zone-vs-bans": (dict(main_extra="xngin_ja4_bans shared:v:1m; "
+                                           "xngin_cache_zone v:1m;"),
+                           'the shared memory zone "v" is already '
+                           'declared for a different use'),
+    # the stats zone is declared after every directive, so only this
+    # order exists
+    "bans-vs-stats-zone": (dict(main_extra="xngin_ip_bans "
+                                           "shared:xngin_stats:1m;"),
+                           'the shared memory zone "xngin_stats" is '
+                           'already declared for a different use'),
     # ---- server and location directives
     "mode-dup": (dict(loc_extra="xngin_mode async; xngin_mode blocking;"),
                  '"xngin_mode" directive is duplicate'),
@@ -166,5 +233,23 @@ def test_step_mode_and_valid_tls_deny_accepted(stack):
     s = stack(agents_rules=[ALLOW],
               loc_group="xngin_group waf mode=blocking fail=open;",
               srv_extra=f"xngin_tls_deny {JA4};")
+    out = _conf_test(s)
+    assert out.returncode == 0, out.stderr
+
+
+@pytest.mark.parametrize("bans", [
+    "xngin_ip_bans off; xngin_ja4_bans off;",
+    "xngin_ip_bans local; xngin_ja4_bans local:5;",
+    "xngin_ip_bans local:1048576;",
+    "xngin_ip_bans shared:b:1m; xngin_ja4_bans shared:b:1m;",
+    "xngin_ip_bans shared:b:1m; xngin_ja4_bans off;",
+    "xngin_ip_bans local:5; xngin_ja4_bans shared:j:80k;",
+    "xngin_ip_bans shared:i:1m; xngin_ja4_bans shared:j:1m;",
+    "xngin_ban_zone b:1m;",
+], ids=["off", "local", "local-max", "shared-same", "shared-off",
+        "local-shared", "shared-two", "alias"])
+def test_ban_stores_accepted(stack, bans):
+    """the good values next to the bad ones above"""
+    s = stack(agents_rules=[ALLOW], main_extra=bans)
     out = _conf_test(s)
     assert out.returncode == 0, out.stderr

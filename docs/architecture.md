@@ -137,6 +137,7 @@ client ──► nginx worker ──► [access phase] ngx_http_xngin_module
 - Streams cap (`max-streams`, negotiated) bounds per-conn concurrency;
   excess requests shed per fail policy after timeout.
 - Every nginx worker has its own pool — no locks on the hot path until a
-  shared zone is configured: `xngin_cache_zone` / `xngin_ban_zone`
-  lookups and stores take nginx's per-zone slab mutex briefly
-  (expire-ordered queues keep the hold O(1)).
+  shared zone is configured: `xngin_cache_zone` and `shared:` ban
+  store (`xngin_ip_bans`, `xngin_ja4_bans`) lookups and stores take
+  nginx's per-zone slab mutex briefly (expire-ordered queues keep the
+  hold O(1)).

@@ -67,8 +67,9 @@ or a FoxIO nginx patch (JA4T).
 - **Push enforcement back to the edge.** Agents send CONTROL ops —
   `ban-ip` (403 at access phase), `ban-ja4` (**abort matching
   ClientHellos mid-handshake**, no request ever forms), `cache-drop` —
-  scoped to the pushing agent group, with TTLs, optionally in a
-  cross-worker shm zone. Plus static `xngin_tls_deny <ja4>` for
+  scoped to the pushing agent group, with TTLs; each ban kind is kept
+  per worker, in a cross-worker shm zone, or turned off
+  (`xngin_ip_bans`, `xngin_ja4_bans`). Plus static `xngin_tls_deny <ja4>` for
   handshake-time denies with no agent round-trip.
 - **Stream bodies, verdict early.** Request and response bodies flow
   as BODY frames while the transfer is still in flight — upload and
