@@ -17,6 +17,8 @@ a socket backend instead.
 import socket
 import threading
 
+import pytest
+
 import stacklib
 
 
@@ -181,5 +183,41 @@ def test_hdr_set_content_length_keeps_framing(stack):
         assert int(cls[0]) == len(body), (
             f"upstream Content-Length {cls[0].decode()} but "
             f"{len(body)} body bytes: {body!r}")
+    finally:
+        be.close()
+
+
+@pytest.mark.parametrize("name", ["Content-Length ", "Transfer-Encoding\t",
+                                  " content-length", "X-Bad Name",
+                                  "X-Bad\x01", "X-Bad(paren)",
+                                  "X-Bad\x7f", "X-Bad\xc3\xa9"])
+def test_hdr_set_drops_non_token_names(stack, name):
+    """A request hdr-set name that is not an RFC 9110 token (whitespace,
+    controls, separators, non-ASCII) never reaches the upstream, so a
+    lookalike of a framing name can't slip past the exact-name framing
+    check; a valid name of the same verdict still applies and the
+    upstream sees one Content-Length that matches the body"""
+    be = RawBackend()
+    try:
+        rules = {"default": {"action": "allow"},
+                 "rules": [{"match": {"uri_contains": "/raw/badname"},
+                            "verdict": {"action": "allow",
+                                        "hdr_set": {name: "3",
+                                                    "x-kept": "yes"}}}]}
+        loc = (f"location /raw/ {{ xngin_enable on; xngin_group waf; "
+               f"xngin_timeout 2s; proxy_http_version 1.1; "
+               f"proxy_pass http://127.0.0.1:{be.port}; }}\n")
+        s = stack(agents_rules=[rules], loc_blocks=loc).start()
+        st, _, _ = s.request("/raw/badname", method="POST",
+                             data=b"0123456789",
+                             headers={"content-type": "text/plain"})
+        assert st == 200
+        assert len(be.reqs) == 1
+        head, body = be.reqs[0]
+        assert name.encode("utf-8") not in head, head
+        assert _hdr(head, "x-kept") == [b"yes"], head
+        assert _hdr(head, "content-length") == [b"10"], head
+        assert body == b"0123456789"
+        assert "invalid name" in s.error_log()
     finally:
         be.close()

@@ -134,9 +134,10 @@ UNSAFE_RULES = {"default": {"action": "allow"}, "rules": [
 
 def test_unsafe_header_entries_dropped(stack, raw_backend):
     """hdr-set entries with an empty name, CR/LF/NUL or ':' in the
-    name, or CR/LF/NUL in the value are dropped with a WARN each, and
-    so are hdr-unset names with CR/LF/NUL. A hdr-set value that is no
-    string is skipped. The safe entries after them still apply."""
+    name (not a token), or CR/LF/NUL in the value are dropped with a
+    WARN each, and so are hdr-unset names with CR/LF/NUL. A hdr-set
+    value that is no string is skipped. The safe entries after them
+    still apply."""
     be, got = _capture(raw_backend)
     s = stack(agents_rules=[UNSAFE_RULES],
               loc_blocks=_loc("/us/", be)).start()
@@ -157,9 +158,15 @@ def test_unsafe_header_entries_dropped(stack, raw_backend):
     assert _values(got[0], "x-keep") == ["k"]
     assert _values(got[0], "x-drop") == []
     err = s.error_log()
-    # the logged name may hold the CR/LF itself: count, not lines
-    assert err.count("dropping unsafe agent hdr-set") == 8, err[-2000:]
+    # the five bad names fail the token check, the three bad values
+    # the CR/LF/NUL check
+    assert err.count("ignoring agent hdr-set with an invalid name") == 5, \
+        err[-2000:]
+    assert err.count("dropping unsafe agent hdr-set") == 3, err[-2000:]
     assert err.count("dropping unsafe agent hdr-unset") == 2, err[-2000:]
+    # a CR/LF in a refused name is logged as '?', never as a line break
+    assert not [ln for ln in err.splitlines()
+                if ln.startswith(("x-keep", "name", "x-lf"))], err[-2000:]
 
 
 # ---- headers_in fields derived from a rewritten header ----
