@@ -231,3 +231,46 @@ def test_req_uri_on_response_verdict_ignored(stack):
     assert st == 200
     assert hdrs.get("x-res") == "yes"     # the response verdict applied
     assert echo_path(body) == "/orig?a=b"
+
+
+def test_req_uri_async_ignored(stack):
+    """ASYNC mode has already proxied the request: req-uri/req-args are
+    ignored."""
+    s = stack(agents_rules=[rw_rules({"req_uri": "/new?y=2",
+                                      "req_args": "z=3"})],
+              loc_extra="xngin_mode async;").start()
+    st, _, body = s.request("/orig?a=b")
+    assert st == 200
+    assert echo_path(body) == "/orig?a=b"
+
+
+@pytest.mark.parametrize("verdict,expected", [
+    ({"req_uri": "/new?y=2", "cache_ttl": 60}, "/new?y=2"),
+    ({"req_args": "y=2", "cache_ttl": 60}, "/orig?y=2"),
+])
+def test_rewrite_verdict_not_cached(stack, verdict, expected):
+    """verdicts carrying req-uri or req-args are mutable and never enter
+    the verdict cache — a second request still hits the agent and gets
+    rewritten."""
+    s = stack(agents_rules=[rw_rules(verdict)],
+              main_extra="xngin_cache_zone vc:1m;",
+              loc_extra="xngin_cache_key $uri;").start()
+    for _ in range(2):
+        st, _, body = s.request("/orig?a=b")
+        assert st == 200
+        assert echo_path(body) == expected
+
+
+def test_chain_second_step_sees_req_args(stack):
+    """req-args clears valid_unparsed_uri without setting r->internal:
+    step 2's NOTIFY still carries the rewritten query."""
+    step1 = rw_rules({"req_args": "tag=rewritten"})
+    step2 = {"default": {"action": "allow"}, "rules": [
+        {"match": {"uri_contains": "tag=rewritten"},
+         "verdict": {"action": "deny", "status": 403, "reason": "rw"}}]}
+    s = stack(agents_rules=[step1, step2],
+              extra_groups={"auth": [0], "waf2": [1]},
+              loc_group="xngin_group auth;\n"
+                        "            xngin_group waf2;").start()
+    st, _, _ = s.request("/orig?a=b")
+    assert st == 403

@@ -997,9 +997,11 @@ ngx_http_xngin_notify_bound(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
     }
 
     /* the uri each encoder emits: build_notify the effective one on a
-       subrequest or after an internal redirect, resp_notify always
-       the original target */
-    bound += ((!resp && (r != r->main || r->internal))
+       subrequest, after an internal redirect, or after a rewrite that
+       cleared valid_unparsed_uri (set $args, req-uri/req-args);
+       resp_notify always the original target */
+    bound += ((!resp && (r != r->main || r->internal
+                         || !r->valid_unparsed_uri))
               ? r->uri.len + 1 + r->args.len : r->unparsed_uri.len)
              + r->method_name.len + r->schema.len;
     if (r->headers_in.host) {
@@ -3717,9 +3719,9 @@ ngx_http_xngin_apply_req_uri(ngx_http_request_t *r,
 {
     ngx_http_core_srv_conf_t  *cscf;
     ngx_str_t                  path, args, uri_save, exten_save;
-    u_char                    *p, *decoded, *uri_ext_save, *args_start_save;
-    u_char                    *uri_start_save, *uri_end_save;
-    ngx_uint_t                 plus_save, empty_path_save;
+    u_char                    *p, *src, *decoded, *uri_ext_save;
+    u_char                    *args_start_save, *uri_start_save, *uri_end_save;
+    ngx_uint_t                 plus_save, quoted_save, empty_path_save;
     ngx_int_t                  rc;
 
     ngx_str_null(&args);
@@ -3766,17 +3768,25 @@ ngx_http_xngin_apply_req_uri(ngx_http_request_t *r,
         path = ctx->req_uri;
     }
 
-    /* the parser reads one byte past uri_end */
-    decoded = ngx_pnalloc(r->pool, path.len + 1);
+    /* ngx_http_parse_complex_uri reads one byte past r->uri_end
+       (ch = *p++ while p <= r->uri_end), expecting a trailing delimiter
+       as on the client request line — copy path with a NUL sentinel */
+    src = ngx_pnalloc(r->pool, path.len + 1);
+    if (src == NULL) {
+        return NGX_ERROR;
+    }
+    ngx_memcpy(src, path.data, path.len);
+    src[path.len] = '\0';
+
+    decoded = ngx_pnalloc(r->pool, path.len);
     if (decoded == NULL) {
         return NGX_ERROR;
     }
-    decoded[path.len] = '\0';
 
     /* ngx_http_parse_complex_uri reads r->uri_start..r->uri_end and
-       decodes into r->uri.data, overwriting r->uri_ext, r->args_start
-       and r->plus_in_uri — point it at the verdict's bytes and keep
-       the request's own state for a restore */
+       decodes into r->uri.data, overwriting r->uri_ext, r->args_start,
+       r->plus_in_uri and r->quoted_uri — point it at the verdict's
+       bytes and keep the request's own state for a restore */
     cscf = ngx_http_get_module_srv_conf(r, ngx_http_core_module);
 
     uri_save = r->uri;
@@ -3786,13 +3796,15 @@ ngx_http_xngin_apply_req_uri(ngx_http_request_t *r,
     uri_start_save = r->uri_start;
     uri_end_save = r->uri_end;
     plus_save = r->plus_in_uri;
+    quoted_save = r->quoted_uri;
     empty_path_save = r->empty_path_in_uri;
 
-    r->uri_start = path.data;
-    r->uri_end = path.data + path.len;
+    r->uri_start = src;
+    r->uri_end = src + path.len;
     r->uri.data = decoded;
     r->empty_path_in_uri = 0;
     r->plus_in_uri = 0;
+    r->quoted_uri = 0;
 
     rc = ngx_http_parse_complex_uri(r, cscf->merge_slashes);
 
@@ -3806,6 +3818,7 @@ ngx_http_xngin_apply_req_uri(ngx_http_request_t *r,
         r->exten = exten_save;
         r->uri_ext = uri_ext_save;
         r->plus_in_uri = plus_save;
+        r->quoted_uri = quoted_save;
         ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
                       "xngin: req-uri \"%V\" does not parse as a URI, "
                       "ignored", &ctx->req_uri);
