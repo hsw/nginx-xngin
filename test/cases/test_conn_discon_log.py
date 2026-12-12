@@ -61,7 +61,7 @@ def test_discon_logs_code_and_reason(stack, case):
     retry.  The error log has one line with the agent, its code and its
     reason, at the level the code calls for"""
     frame, level, want = CASES[case]
-    s = stack(agents_rules=[_rules(frame)], fail="close",
+    s = stack(agents_rules=[_rules(frame)], fail="close", timeout="300ms",
               loglevel="info").start()
     assert s.request("/discon")[0] == 503
     agent = s.agents[0].addr

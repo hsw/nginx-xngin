@@ -52,7 +52,10 @@ def test_client_gone_before_terminal_verdict_finalizes(stack, path, client):
     """A client that closes (or half-closes) before a deny or fail-close
     verdict arrives: the request must still finalize, close the client
     conn and write its access-log line."""
+    # the dropped verdict ends at a short timeout; the 300 ms deny
+    # keeps the default so the timeout cannot overtake it
     s = stack(agents_rules=[GONE_RULES], fail="close",
+              timeout="300ms" if path == "/hang" else "2s",
               main_extra=stacklib.URI_LOG_FORMAT,
               loc_extra=stacklib.URI_LOG).start()
     c = socket.create_connection(("127.0.0.1", s.listen_port), timeout=3)
