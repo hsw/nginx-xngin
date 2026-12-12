@@ -21,12 +21,14 @@ from resp_tap_util import wait_stat  # noqa: F401 (the tests' import)
 
 
 class Req:
-    def __init__(self, method, path, headers, body, raw):
+    def __init__(self, method, path, headers, body, raw, lines=None):
         self.method = method
         self.path = path
         self.headers = headers      # lower-case name -> value
         self.body = body
         self.raw = raw
+        # (lower-case name, value) of each header line, in wire order
+        self.lines = lines if lines is not None else []
 
 
 def _read_http_request(sock):
@@ -40,16 +42,18 @@ def _read_http_request(sock):
     lines = head.decode("latin-1").split("\r\n")
     method, path = lines[0].split(" ")[:2]
     headers = {}
+    hlines = []
     for ln in lines[1:]:
         k, _, v = ln.partition(":")
-        headers[k.strip().lower()] = v.strip()
+        hlines.append((k.strip().lower(), v.strip()))
+        headers[hlines[-1][0]] = hlines[-1][1]
     n = int(headers.get("content-length", "0") or 0)
     while len(rest) < n:
         chunk = sock.recv(65536)
         if not chunk:
             break
         rest += chunk
-    return Req(method, path, headers, rest[:n], data)
+    return Req(method, path, headers, rest[:n], data, hlines)
 
 
 def http_resp(status=200, headers=None, body=b"", reason="OK",

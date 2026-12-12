@@ -2475,77 +2475,27 @@ ngx_http_xngin_parse_hdr_set(ngx_http_request_t *r,
 }
 
 
-/* canonical name -> headers_in dedicated slot.  Same coverage as
-   ngx_http_headers_in[] (static inside nginx, unreachable here) */
-typedef struct {
-    ngx_str_t  name;
-    size_t     off;
-} ngx_http_xngin_hdr_slot_t;
+/*
+ * The headers_in member nginx points at the list elt of a header named
+ * in its ngx_http_headers_in[] table, as built into the running binary;
+ * NULL for an entry without one (offset 0, the header list itself:
+ * Proxy-Connection in nginx 1.31 and Angie is handler-only).  Only the
+ * names and offsets are used; the entries' handlers are never called
+ * here: they finalize the request with 400 on a duplicate or a bad
+ * value, which a verdict's edit must not do.  Each offset appears once
+ * in the table (nginx, Angie, freenginx): ngx_http_xngin_hdr_reloc_slots
+ * moves each slot once, and a second entry for it would read the moved
+ * pointer as an old one.
+ */
+static ngx_table_elt_t **
+ngx_http_xngin_hdr_in_slot(ngx_http_request_t *r, ngx_http_header_t *hh)
+{
+    if (hh->offset == 0) {
+        return NULL;
+    }
 
-static ngx_http_xngin_hdr_slot_t ngx_http_xngin_hdr_in_slots[] = {
-    { ngx_string("host"), offsetof(ngx_http_headers_in_t, host) },
-    { ngx_string("connection"),
-      offsetof(ngx_http_headers_in_t, connection) },
-    { ngx_string("if-modified-since"),
-      offsetof(ngx_http_headers_in_t, if_modified_since) },
-    { ngx_string("if-unmodified-since"),
-      offsetof(ngx_http_headers_in_t, if_unmodified_since) },
-    { ngx_string("if-match"), offsetof(ngx_http_headers_in_t, if_match) },
-    { ngx_string("if-none-match"),
-      offsetof(ngx_http_headers_in_t, if_none_match) },
-    { ngx_string("user-agent"),
-      offsetof(ngx_http_headers_in_t, user_agent) },
-    { ngx_string("referer"), offsetof(ngx_http_headers_in_t, referer) },
-    { ngx_string("content-length"),
-      offsetof(ngx_http_headers_in_t, content_length) },
-    { ngx_string("content-range"),
-      offsetof(ngx_http_headers_in_t, content_range) },
-    { ngx_string("content-type"),
-      offsetof(ngx_http_headers_in_t, content_type) },
-    { ngx_string("range"), offsetof(ngx_http_headers_in_t, range) },
-    { ngx_string("if-range"), offsetof(ngx_http_headers_in_t, if_range) },
-    { ngx_string("transfer-encoding"),
-      offsetof(ngx_http_headers_in_t, transfer_encoding) },
-    { ngx_string("te"), offsetof(ngx_http_headers_in_t, te) },
-    { ngx_string("expect"), offsetof(ngx_http_headers_in_t, expect) },
-    { ngx_string("upgrade"), offsetof(ngx_http_headers_in_t, upgrade) },
-#if (NGX_HTTP_GZIP || NGX_HTTP_HEADERS)
-    { ngx_string("accept-encoding"),
-      offsetof(ngx_http_headers_in_t, accept_encoding) },
-    { ngx_string("via"), offsetof(ngx_http_headers_in_t, via) },
-#endif
-    { ngx_string("authorization"),
-      offsetof(ngx_http_headers_in_t, authorization) },
-#if (XNGIN_NGX_API >= 1029007)
-    { ngx_string("proxy-authorization"),
-      offsetof(ngx_http_headers_in_t, proxy_authorization) },
-#endif
-    { ngx_string("keep-alive"),
-      offsetof(ngx_http_headers_in_t, keep_alive) },
-#if (NGX_HTTP_X_FORWARDED_FOR)
-    { ngx_string("x-forwarded-for"),
-      offsetof(ngx_http_headers_in_t, x_forwarded_for) },
-#endif
-#if (NGX_HTTP_REALIP)
-    { ngx_string("x-real-ip"),
-      offsetof(ngx_http_headers_in_t, x_real_ip) },
-#endif
-#if (NGX_HTTP_HEADERS)
-    { ngx_string("accept"), offsetof(ngx_http_headers_in_t, accept) },
-    { ngx_string("accept-language"),
-      offsetof(ngx_http_headers_in_t, accept_language) },
-#endif
-#if (NGX_HTTP_DAV)
-    { ngx_string("depth"), offsetof(ngx_http_headers_in_t, depth) },
-    { ngx_string("destination"),
-      offsetof(ngx_http_headers_in_t, destination) },
-    { ngx_string("overwrite"),
-      offsetof(ngx_http_headers_in_t, overwrite) },
-    { ngx_string("date"), offsetof(ngx_http_headers_in_t, date) },
-#endif
-    { ngx_string("cookie"), offsetof(ngx_http_headers_in_t, cookie) },
-    { ngx_null_string, 0 }
-};
+    return (ngx_table_elt_t **) ((u_char *) &r->headers_in + hh->offset);
+}
 
 
 /* point name's headers_in dedicated slot at new, the elt hdr-set just
@@ -2554,20 +2504,19 @@ static void
 ngx_http_xngin_hdr_in_sync(ngx_http_request_t *r, ngx_str_t *name,
     ngx_table_elt_t *new)
 {
-    ngx_uint_t         i;
-    ngx_table_elt_t  **slot;
+    ngx_table_elt_t    **slot;
+    ngx_http_header_t   *hh;
 
-    for (i = 0; ngx_http_xngin_hdr_in_slots[i].name.len; i++) {
-        if (name->len == ngx_http_xngin_hdr_in_slots[i].name.len
-            && ngx_strncasecmp(name->data,
-                               ngx_http_xngin_hdr_in_slots[i].name.data,
-                               name->len)
-               == 0)
+    for (hh = ngx_http_headers_in; hh->name.len; hh++) {
+        if (name->len == hh->name.len
+            && ngx_strncasecmp(name->data, hh->name.data, name->len) == 0)
         {
-            slot = (ngx_table_elt_t **)
-                   ((u_char *) &r->headers_in
-                    + ngx_http_xngin_hdr_in_slots[i].off);
-            *slot = new;
+            slot = ngx_http_xngin_hdr_in_slot(r, hh);
+            if (slot) {
+                *slot = new;
+            }
+
+            break;
         }
     }
 
@@ -2577,8 +2526,10 @@ ngx_http_xngin_hdr_in_sync(ngx_http_request_t *r, ngx_str_t *name,
 
 /* length of the host part of a Host value, port and trailing dot
    stripped; 0 when nginx would reject it from a client.  The rules of
-   nginx's ngx_http_validate_host, kept here because that function is
-   static in freenginx and its signature differs between servers */
+   nginx's ngx_http_validate_host, kept here rather than calling it:
+   freenginx's copy takes any port number (nginx's stops at 65535, and
+   so does this one on every server), and the signature differs between
+   servers */
 static size_t
 ngx_http_xngin_host_len(u_char *h, size_t len)
 {
@@ -2917,14 +2868,14 @@ static void
 ngx_http_xngin_hdr_reloc_slots(ngx_http_request_t *r,
     ngx_list_part_t *part, ngx_table_elt_t **map)
 {
-    ngx_uint_t         i;
-    ngx_table_elt_t  **slot;
+    ngx_table_elt_t    **slot;
+    ngx_http_header_t   *hh;
 
-    for (i = 0; ngx_http_xngin_hdr_in_slots[i].name.len; i++) {
-        slot = (ngx_table_elt_t **)
-               ((u_char *) &r->headers_in
-                + ngx_http_xngin_hdr_in_slots[i].off);
-        *slot = ngx_http_xngin_hdr_reloc(part, map, *slot);
+    for (hh = ngx_http_headers_in; hh->name.len; hh++) {
+        slot = ngx_http_xngin_hdr_in_slot(r, hh);
+        if (slot) {
+            *slot = ngx_http_xngin_hdr_reloc(part, map, *slot);
+        }
     }
 }
 
@@ -2992,10 +2943,11 @@ static void
 ngx_http_xngin_hdr_links(ngx_http_request_t *r, ngx_list_part_t *part,
     ngx_table_elt_t **map, ngx_table_elt_t **nxt, ngx_uint_t n)
 {
-    ngx_int_t          k;
-    ngx_uint_t         i, g;
-    ngx_list_part_t   *pt;
-    ngx_table_elt_t   *h, *p, **slot;
+    ngx_int_t            k;
+    ngx_uint_t           i, g;
+    ngx_list_part_t     *pt;
+    ngx_table_elt_t     *h, *p, **slot;
+    ngx_http_header_t   *hh;
 
     if (r->headers_in.multi_linked) {
         g = 0;
@@ -3015,10 +2967,11 @@ ngx_http_xngin_hdr_links(ngx_http_request_t *r, ngx_list_part_t *part,
         nxt[g] = NULL;
     }
 
-    for (i = 0; ngx_http_xngin_hdr_in_slots[i].name.len; i++) {
-        slot = (ngx_table_elt_t **)
-               ((u_char *) &r->headers_in
-                + ngx_http_xngin_hdr_in_slots[i].off);
+    for (hh = ngx_http_headers_in; hh->name.len; hh++) {
+        slot = ngx_http_xngin_hdr_in_slot(r, hh);
+        if (slot == NULL) {
+            continue;
+        }
 
         for (p = *slot; p; p = p->next) {
             k = ngx_http_xngin_hdr_index(part, p);

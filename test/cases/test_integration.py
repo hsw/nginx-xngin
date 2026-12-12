@@ -526,7 +526,9 @@ def test_client_abort_pending_stream_clean(stack):
         {"match": {"uri_contains": "/post"},
          "verdict": {"action": "allow"},
          "behavior": {"delay_ms": 800}}]}
-    s = stack(agents_rules=[rules]).start()
+    # the verdict timer, if the abort left it armed, fires at 500 ms:
+    # after the close, before the checks
+    s = stack(agents_rules=[rules], timeout="500ms").start()
     sock = socket.create_connection(("127.0.0.1", s.listen_port), 5)
     sock.sendall(b"POST /post HTTP/1.1\r\nHost: x\r\n"
                  b"Content-Length: 3\r\n\r\nabc")
@@ -832,7 +834,7 @@ def test_inline_body_verdict_drop_times_out(stack):
     rules = {"default": {"action": "allow"}, "rules": [
         {"match": {"uri_contains": "/post"},
          "behavior": {"drop": True}}]}
-    s = stack(agents_rules=[rules],
+    s = stack(agents_rules=[rules], timeout="300ms",
               loc_extra="xngin_body_inspect on; xngin_body_max 16k;"
               ).start()
     st, _, _ = s.request("/post", method="POST", data=b"hi",
