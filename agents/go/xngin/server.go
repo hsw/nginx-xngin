@@ -77,6 +77,16 @@ type Verdict struct {
 	// ReqBody replaces the request body forwarded upstream (non-nil to
 	// send; requires the engine captured the body).
 	ReqBody []byte
+	// ReqURI rewrites the request target forwarded upstream:
+	// "/path[?args]" in escaped form, applied like nginx's
+	// "rewrite ... break" — no '?' keeps the request's args,
+	// "/path?" clears them (SPEC §6). Non-empty to send.
+	ReqURI string
+	// ReqArgs replaces the query string forwarded upstream (no leading
+	// '?'; a pointer because an empty string is meaningful: it clears
+	// the query). Non-nil to send; ReqURI wins over it when both are
+	// set.
+	ReqArgs *string
 	// ResHeaders are applied to the client-bound response headers.
 	ResHeaders map[string]string
 	// ResUnsetHeaders removes client-bound response headers.
@@ -136,6 +146,12 @@ func (v *Verdict) marshalInto(out []byte) ([]byte, error) {
 	}
 	if v.ReqBody != nil {
 		put("req-body", v.ReqBody)
+	}
+	if v.ReqURI != "" {
+		put("req-uri", v.ReqURI)
+	}
+	if v.ReqArgs != nil {
+		put("req-args", *v.ReqArgs)
 	}
 	if len(v.ResHeaders) > 0 {
 		put("res-hdr-set", KVMap(anyMap(v.ResHeaders)))

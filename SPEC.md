@@ -184,7 +184,7 @@ v1 is `http-request`:
 | `method`      | STR          |                                           |
 | `scheme`      | STR          | `http` or `https`                         |
 | `host`        | STR          | Host header value, may be empty           |
-| `uri`         | STR          | the client's request target, path and query (an absolute-form target's scheme and authority are not included). In a subrequest, and after a `rewrite` or an internal redirect (`try_files`, `index`, `error_page`, a named location), the request's current URI (as rewritten) instead, then `?` and the current args when there are any. The `http-response` NOTIFY (§4.5) always carries the client's target |
+| `uri`         | STR          | the client's request target, path and query (an absolute-form target's scheme and authority are not included). In a subrequest, and after a `rewrite`, an internal redirect (`try_files`, `index`, `error_page`, a named location) or a `req-uri`/`req-args` rewrite applied by an earlier step's verdict, the request's current URI instead, re-encoded as upstream modules emit it (nginx keeps it percent-decoded — a decoded `?`, `#`, `%` or space must not corrupt the target an agent parses back out), then `?` and the current args when there are any. The `http-response` NOTIFY (§4.5) always carries the client's target |
 | `http-version`| STR          | `1.0`, `1.1`, `2.0`, `3.0`                |
 | `headers`     | KVL          | lower-cased names; one entry per value; filtered by `xngin_header_include`/`xngin_header_exclude`; with `xngin_body_inspect on` `content-encoding` is always sent when present |
 | `src-ip`      | IPV4 / IPV6  | client address (after `realip`); absent when it is not an IP address (a Unix-socket client) |
@@ -298,6 +298,8 @@ KV payload:
 | `hdr-set`   | KVL     | request headers added/replaced upstream      |
 | `hdr-unset` | STRLIST | request headers removed upstream             |
 | `req-body`  | BIN/STR | replace the request body forwarded upstream (see §6) |
+| `req-uri`   | STR/BIN | replace the request target forwarded upstream: `/path[?args]` (see §6) |
+| `req-args`  | STR/BIN | replace the query string alone — verbatim, no leading `?` (see §6) |
 | `res-hdr-set` | KVL   | response headers added/replaced toward the client |
 | `res-hdr-unset` | STRLIST | response headers removed                 |
 | `res-body`  | BIN/STR | replace the response body after upstream produces it |
@@ -316,7 +318,8 @@ rejected instead and gets the step's `xngin_fail` policy (§4.5).
 Every field has one set of types it counts as, the same in a request
 VERDICT, a response VERDICT and an async step's verdict (which is only
 logged): `action`, `body`, `content-type`, `location`, `req-body`,
-`res-body`, `reason` and `cache-key` count only as STR or BIN, `status`
+`req-uri`, `req-args`, `res-body`, `reason` and `cache-key` count only
+as STR or BIN, `status`
 and `score` as INT32 or INT64, `cache-ttl` as UINT32 or UINT64 (a value
 past 32 bits is the longest TTL, not a wrapped one), `body-stream` as
 TRUE, FALSE or UINT, `hdr-set`, `res-hdr-set` and `vars` as KVL,
@@ -658,8 +661,9 @@ The response VERDICT uses the same fields as §4.3 with these differences:
   `proxy_intercept_errors`: only the verdict's own `res-hdr-set` and
   that of the request verdict apply (the latter does not follow an
   `error_page` hop).
-- `hdr-set`/`hdr-unset`/`req-body`/`cache-ttl` are meaningless here —
-  the upstream exchange is over — and are ignored.
+- `hdr-set`/`hdr-unset`/`req-body`/`req-uri`/`req-args`/`cache-ttl`
+  are meaningless here — the upstream exchange is over — and are
+  ignored.
 - `reason`/`score` update `$xngin_reason`/`$xngin_score` for the log.
 
 Timeout/error policy follows `xngin_fail`: `open` releases the buffered
@@ -807,6 +811,37 @@ engine connect → ENGINE_HELLO → AGENT_HELLO → READY
   swapped and the field is ignored (a streamed `body-stream` replacement
   gets the `503` instead, below). Ignored in ASYNC mode — the request has
   already been proxied.
+- `req-uri`: rewrites the request target forwarded upstream — the full
+  `/path[?args]`. It applies on an `allow` verdict as the verdict lands,
+  before the request's processing resumes: the phases already ran, so
+  this is a `rewrite ... break` the rewrite phase can no longer
+  express — no location re-matching, no second pass of the pipeline. The
+  value is wire-format data the agent percent-encodes itself: the path
+  part decodes exactly as a client-sent request-line URI does
+  (`%XX` escapes resolve, dot segments merge, duplicate slashes
+  collapse under `merge_slashes`, a `%2F` becomes a path `/`), the upstream
+  request then carries nginx's canonical re-encoding of it, and a
+  value that does not start with `/` or fails that parse is ignored
+  with a warning — the original target stands. The query part after a
+  `?` replaces the args verbatim (escaping is the agent's own
+  responsibility: an unescaped `&` or `=` in a resolved value splits
+  the query), no `?` keeps the request's own args, and a trailing `?`
+  with nothing after it clears them. After the rewrite `$uri` and
+  `$args` name the new target — as do the NOTIFYs of the chain's
+  later steps — while `$request_uri` still names what the client
+  asked for, and a `proxy_pass` URI part neither strips nor prefixes
+  the rewritten target. Ignored in ASYNC mode (the request has
+  already been proxied) and meaningless on `deny`/`redirect`, which
+  never reach upstream.
+- `req-args`: the query string alone, replaced verbatim — a
+  `set $args` at verdict time; an empty value clears the query, and a
+  value carrying an unescaped control, space or `#` (so does
+  `req-uri`, anywhere in it) is ignored with a warning since it can
+  never be valid wire data. Like nginx's `set $args`, it clears
+  `valid_unparsed_uri`, so a URI-less `proxy_pass` rebuilds the
+  upstream path from the decoded `$uri` (e.g. `%2F` normalizes to `/`)
+  while `$request_uri` keeps the original target. `req-uri` wins when
+  both are present — an ignored `req-uri` suppresses a `req-args` too.
 - `body-stream`: on an `allow` verdict the engine keeps the stream
   registered and the agent streams the replacement body back as BODY
   frames on the same sid; the frame carrying `LAST` completes the
@@ -873,8 +908,9 @@ engine connect → ENGINE_HELLO → AGENT_HELLO → READY
 - `redirect`: engine emits 3xx with `Location`.
 - `cache-ttl`: the engine looks up a per-request key computed by its own
   `xngin_cache_key` config directive *before* dispatch. When a verdict carries
-  `cache-ttl` > 0 (and no `hdr-set`, `hdr-unset`, `req-body`, `res-body`,
-  `location`, `redirect` or `vars` — those verdicts are not cacheable),
+  `cache-ttl` > 0 (and no `hdr-set`, `hdr-unset`, `req-body`, `req-uri`,
+  `req-args`, `res-body`, `location`, `redirect` or `vars` — those
+  verdicts are not cacheable),
   the engine MAY store the verdict in shared memory under that key —
   including the deny `status`, `body`/`content-type`, and
   `res-hdr-set`/`res-hdr-unset` response mutations, which replay without

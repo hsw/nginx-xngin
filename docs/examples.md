@@ -653,3 +653,26 @@ location /upload/ {
     proxy_pass http://backend;
 }
 ```
+
+## 14. Request target rewrite (req-uri / req-args)
+
+Send the request upstream under a different target than the client
+asked for — a `rewrite ... break` decided by the agent at verdict
+time: no location re-matching, `$uri`/`$args` follow the rewrite,
+`$request_uri` still shows the original. `req-uri` carries the full
+`/path[?args]` percent-encoded as it should go on the wire; `req-args`
+replaces the query string alone (empty clears it). `req-uri` wins when
+both are set.
+
+```python
+{"match": {"uri_contains": "/legacy/"},
+ "verdict": {"action": "allow", "req_uri": "/v2/items?src=legacy"}}
+```
+
+Result: `GET /legacy/42?x=1` reaches upstream as `/v2/items?src=legacy`
+— the `?` in the value replaces the query wholesale; without it the
+client's args would carry over. Values are wire-format: escape `&`,
+`=`, spaces and non-ASCII bytes in any resolved data (`%26` must not
+become a parameter separator). A value that does not parse as a
+request-line URI is ignored with a warning and the original target
+stands.

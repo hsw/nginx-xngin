@@ -313,6 +313,8 @@ ngx_uint_t ngx_xnap_kv_reserved(ngx_log_t *log, ngx_str_t *name,
 #define XNAP_VF_REASON          15
 #define XNAP_VF_SCORE           16
 #define XNAP_VF_BODY_STREAM     17
+#define XNAP_VF_REQ_URI         18
+#define XNAP_VF_REQ_ARGS        19
 
 /* a verdict's action, from ngx_xnap_action() */
 #define XNAP_ACT_NONE           0   /* missing or unknown */
@@ -737,6 +739,8 @@ struct ngx_http_xngin_ctx_s {
     /* verdict-time mutations */
     ngx_str_t                 req_body;
     ngx_str_t                 res_body;
+    ngx_str_t                 req_uri;
+    ngx_str_t                 req_args;
     ngx_array_t              *res_hdr_set;   /* ngx_http_xngin_var_t */
     ngx_array_t              *res_hdr_unset; /* ngx_str_t */
 
@@ -747,6 +751,8 @@ struct ngx_http_xngin_ctx_s {
 
     unsigned                  req_body_set:1;
     unsigned                  res_body_set:1;
+    unsigned                  req_uri_set:1;
+    unsigned                  req_args_set:1;
     unsigned                  res_done:1;    /* replacement body emitted */
     unsigned                  entity_scrubbed:1; /* upstream representation
                                             headers already dropped for a

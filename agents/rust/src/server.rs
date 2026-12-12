@@ -96,6 +96,14 @@ pub struct Verdict {
     pub unset_headers: Vec<String>,
     /// replace the request body forwarded upstream (needs body capture)
     pub req_body: Option<Vec<u8>>,
+    /// rewrite the request target forwarded upstream: `/path[?args]`,
+    /// applied like nginx's `rewrite ... break` — escaped form, no '?'
+    /// keeps the request's args (SPEC §6)
+    pub req_uri: Option<String>,
+    /// replace the query string forwarded upstream (no leading '?';
+    /// an empty string clears it) — `req_uri` wins over it when both
+    /// are set
+    pub req_args: Option<String>,
     /// response headers set/replaced toward the client
     pub res_set_headers: Vec<(String, String)>,
     /// response headers removed toward the client
@@ -139,6 +147,8 @@ impl Verdict {
             set_headers,
             unset_headers,
             req_body,
+            req_uri,
+            req_args,
             res_set_headers,
             res_unset_headers,
             res_body,
@@ -156,6 +166,8 @@ impl Verdict {
             && set_headers.is_empty()
             && unset_headers.is_empty()
             && req_body.is_none()
+            && req_uri.is_none()
+            && req_args.is_none()
             && res_set_headers.is_empty()
             && res_unset_headers.is_empty()
             && res_body.is_none()
@@ -195,6 +207,12 @@ impl Verdict {
         }
         if let Some(b) = &self.req_body {
             enc_kv(&mut out, "req-body", &Value::Bin(b.clone()));
+        }
+        if let Some(u) = &self.req_uri {
+            enc_kv(&mut out, "req-uri", &Value::Str(u.clone()));
+        }
+        if let Some(a) = &self.req_args {
+            enc_kv(&mut out, "req-args", &Value::Str(a.clone()));
         }
         if !self.res_set_headers.is_empty() {
             let kvl: Vec<(String, Value)> = self

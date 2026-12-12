@@ -13,7 +13,8 @@ client ──► nginx worker ──► [access phase] ngx_http_xngin_module
                  ▼              │
             upstream ◄─── VERDICT: allow / deny / redirect /
                               hdr-set / hdr-unset / req-body /
-                              res-hdr-* / res-body / vars / cache-ttl
+                              req-uri / req-args / res-hdr-* /
+                              res-body / vars / cache-ttl
                  │
                  │   (optional) xngin_response on: response held,
                  │   second http-response NOTIFY → VERDICT → release;
@@ -110,7 +111,8 @@ client ──► nginx worker ──► [access phase] ngx_http_xngin_module
 5. `VERDICT` → apply action: resume phases (allow), return status (deny),
    set `r->content_handler` for custom deny body, set `Location` + 3xx
    (redirect), mutate `r->headers_in` (hdr-set/unset), swap the captured
-   request body (req-body), stash vars, and arm response mutations
+   request body (req-body), rewrite the request target
+   (req-uri/req-args), stash vars, and arm response mutations
    (res-hdr-*, res-body) for the output filters.
 6. Optional second round-trip (`xngin_response on`): response
    headers/body held → `http-response` NOTIFY + BODY frames → response

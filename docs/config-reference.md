@@ -636,6 +636,8 @@ follows the default server, which does not set it.
 | `location` | STR | redirect target |
 | `hdr-set` / `hdr-unset` | KVL / STRLIST | request headers set/stripped upstream |
 | `req-body` | BIN/STR | replace upstream-bound request body (needs `xngin_body_inspect`) |
+| `req-uri` | STR/BIN | rewrite the upstream-bound request target `/path[?args]` — a `rewrite ... break` at verdict time: no re-routing, `$uri`/`$args` update, `$request_uri` keeps the original (SPEC §6) |
+| `req-args` | STR/BIN | rewrite the query string alone, verbatim (empty clears it); `req-uri` wins when both are present |
 | `res-hdr-set` / `res-hdr-unset` | KVL / STRLIST | response headers set/stripped toward the client; a set of `content-length` or `transfer-encoding`, or of a name that is not an RFC 9110 token, is ignored (nginx frames the body) |
 | `res-body` | BIN/STR | replace the response body (C-L/ETag cleared) |
 | `vars` | KVL | exposed as `$xngin_<name>` |
@@ -644,8 +646,8 @@ follows the default server, which does not set it.
 | `reason` / `score` | STR / INT32 | `$xngin_reason` / `$xngin_score` |
 
 On `http-response` streams the `res-*` fields, `vars`, `reason`, `score`
-and `action deny`/`redirect` apply; `hdr-*`, `req-body` and `cache-ttl`
-are ignored (the upstream exchange is already done).
+and `action deny`/`redirect` apply; `hdr-*`, `req-body`, `req-uri`,
+`req-args` and `cache-ttl` are ignored (the upstream exchange is already done).
 
 Each field counts only with its own types, the same on either stream and
 in an async step's verdict; an entry of another type is skipped, as if
