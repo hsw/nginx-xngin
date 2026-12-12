@@ -933,10 +933,31 @@ def _single_reload(s, proc, old_main, new_main):
     assert "reconfiguring" in got, got[-2000:]
 
 
+def _accepted(listen_port, peer_port):
+    """the server side of 127.0.0.1:peer_port -> listen_port has left
+    the accept queue: /proc/net/tcp shows inode 0 until accept()"""
+    want = (f":{listen_port:04X}", f":{peer_port:04X}")
+    with open("/proc/net/tcp") as f:
+        for ln in f.read().splitlines()[1:]:
+            col = ln.split()
+            if col[1].endswith(want[0]) and col[2].endswith(want[1]):
+                return col[9] != "0"
+    return False
+
+
 def _keepalive(s):
+    """a client conn nginx has accepted: connect() returns once the
+    kernel completes the handshake, and a conn still in the accept
+    queue at a master_process off reload is accepted by the new cycle,
+    which has no connections to give it (stock nginx logs "worker_connections
+    are not enough" into the fd its old error log left free).  Linux
+    only: elsewhere the wait is skipped"""
     c = http.client.HTTPConnection("127.0.0.1", s.listen_port, timeout=5)
     c.connect()
     c.auto_open = 0
+    port = c.sock.getsockname()[1]
+    assert not os.path.exists("/proc/net/tcp") or stacklib.poll(lambda: _accepted(s.listen_port, port),
+                         lambda v: v, 5), "nginx never accepted the conn"
     return c
 
 
