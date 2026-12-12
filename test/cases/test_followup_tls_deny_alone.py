@@ -14,16 +14,11 @@ import stacklib
 ALLOW = {"default": {"action": "allow"}, "rules": []}
 
 
-def _wait_hello(agent):
-    return stacklib.poll(lambda: agent.stats().get("hello"),
-                         bool, 3.0) or None
-
-
 def test_tls_deny_without_tls_inspect(stack):
     s = stack(agents_rules=[ALLOW], ssl=True,
               srv_extra="xngin_tls_inspect on;").start()
     s.request("/")
-    hello = _wait_hello(s.agents[0])
+    hello = stacklib.wait_hello(s.agents[0])
     assert hello and hello["ja4"]
     ja4 = hello["ja4"]
 

@@ -158,7 +158,7 @@ def _ban_rules(raw):
 def test_control_reserved_type_entry_skipped(stack):
     """A CONTROL entry of a reserved value type (SPEC §2.2) is skipped,
     even under a known name: a reserved-type `ttl` leaves the ban its
-    default TTL instead of 0 (a ban that expires at once)."""
+    default TTL instead of 0 (which stores nothing)."""
     s = stack(agents_rules=[_ban_rules(_entry("ttl", 0x0d, b"\x00"))],
               loc_blocks=STATUS).start()
     assert s.request("/banme")[0] == 200

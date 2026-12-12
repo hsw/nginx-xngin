@@ -449,12 +449,13 @@ python3 -m pytest test/cases -q
   client_hello cb (~+5µs/conn even with `ja3 off; ja4 off` — flags
   only gate lazy ngx_ssl_ja4 at $http_ssl_ja4 access, ~<10µs).
   Ours now lazy too: cb keeps only ch_raw capture (~5µs); JA4 is
-  eager ONLY when a hello-time deny can fire (tls_deny or reachable
-  groups, want=XNAP_JA4_JA4 only), else ja4_ensure(c,h,want)
-  byte-parses once (state stashed on hello->ja4_parse) and emits
-  ja4/ja4one independently on first read — notify/res paths pass
-  JA4|JA4ONE, $xngin_ja4 passes JA4 only. ja4l stays at client-
-  Finished (deferring changes what TCP_INFO measures). Stress bench
+  eager ONLY when a hello-time deny can fire (tls_deny, or reachable
+  groups while ja4 bans are on; want=XNAP_JA4_JA4 only), else
+  ja4_ensure(c,h,want) byte-parses once (state stashed on
+  hello->ja4_parse) and emits ja4/ja4one independently on first
+  read — notify/res paths pass JA4|JA4ONE, $xngin_ja4 passes JA4
+  only. ja4l stays at client-Finished (deferring changes what
+  TCP_INFO measures). Stress bench
   (48thr 20s, worker saturated ~1030c/s): phuslu ≈ +0-0.5%,
   xngin ≈ -1.2%/+12µs (hello+ch_raw+ja4l+ja4 scope vs their one
   var). Post-lazy: byte-identical JA4 strings;
@@ -758,6 +759,26 @@ python3 -m pytest test/cases -q
   term keeps fail-closed intact (`denied` treats absent JA4 as deny
   only when static rules exist). Groups term covers ban-ja4 pushes
   (agent sends just the ja4 string; hello must have computed it).
+  With `xngin_ja4_bans off`, `tls_server_add` collects no groups
+  (`ts->groups` NULL): the term drops out of both eager gates and
+  `denied` skips the ban check — decided at config time, no
+  per-handshake mode test. `test_ja4_hello_gate` sees it through the
+  debug line "ja4 computed at hello time" (`--with-debug` builds).
+- Ban stores (ban.c): `xngin_ip_bans`, `xngin_ja4_bans` and the
+  `xngin_ban_zone` alias all declare zones with ONE shm tag
+  (`&ngx_http_xngin_ban_zone_set`): a name in both kinds is one zone
+  and one pool, nginx refuses it at another size, and a zone the alias
+  declared is reused when a reload switches to the new directives.
+  Eviction is per kind, so a reused zone can hold live entries of a
+  kind the new config keeps elsewhere: `ngx_http_xngin_ban_reclaim`
+  (init_module) frees them, and add/check expire BOTH stores of a zone
+  under its lock. ip keys are the binary address (v4-mapped folds to
+  4 bytes; rbtree key = the IPv4 address itself, else crc32), parsed
+  with nginx's `ngx_inet_addr`/`ngx_inet6_addr` (owner choice: one
+  style with nginx). Both are lenient: `1..2.3` reads as 1.0.2.3,
+  `01.2.3.4` as 1.2.3.4, a lone leading `:` in IPv6 is skipped; and
+  255.255.255.255 is their error value `INADDR_NONE`, so that address
+  (`::ffff:` form too) is not an address. Agents send well-formed text.
 - Posted-events for agent conns use a module-owned `ngx_event_t`
   embedded in the conn struct (`post_ev`) — NEVER post `pc.connection
   ->write`: the posted queue calls `ev->handler` after the nginx
