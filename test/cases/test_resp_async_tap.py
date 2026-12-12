@@ -1973,7 +1973,9 @@ def test_tap_max_streams_one(stack):
     be, s = _tap(stack, {"/t/p": {"headers": {"Content-Type": "text/html"},
                                   "body": src, "chunk": 256,
                                   "pace": 0.3}},
-                 group_extra="max_streams 1;")
+                 group_extra="max_streams 1;",
+                 # a late verdict would be retried: a second NOTIFY
+                 timeout="5s")
     out = {}
     t = threading.Thread(target=lambda: out.update(
         r=raw_get(s.listen_port, "/t/p", timeout=10)))
