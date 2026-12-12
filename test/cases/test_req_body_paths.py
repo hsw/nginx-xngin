@@ -312,9 +312,10 @@ def test_second_verdict_during_req_replacement(stack, fail, second):
     request is served on the same agent conn"""
     v2 = ({"action": "allow", "hdr_set": {"x-second": "1"}}
           if second == "allow" else {"action": "deny", "status": 403})
+    # a late verdict would be retried: a second NOTIFY and ABORT
     s = _commit_stack(stack, {"verdict2": v2,
                               "stream_body": "REPLACED-REQ-BODY"},
-                      fail=fail)
+                      fail=fail, timeout="5s")
     conns = s.agents[0].fresh_stats()["conns"]
     h0 = hits(s)
     st, _, body = _post(s)
@@ -347,7 +348,8 @@ def test_second_verdict_mid_upload_fails_closed(stack):
     s = _commit_stack(stack, {"early": True,
                               "verdict2": {"action": "allow"}},
                       verdict={"action": "allow", "body_stream": True,
-                               "req_body": "VERDICT-BODY"})
+                               "req_body": "VERDICT-BODY"},
+                      timeout="5s")
     h0 = hits(s)
     sock = _raw_post(s)
     # both verdicts land while the rest of the body is held back
@@ -1747,7 +1749,7 @@ def test_read_body_streams_forwards_and_replaces(stack, mode, steps):
     s = stack(agents_rules=[_stream_repl("STREAMED-REPL", uri="/repl")]
               * steps,
               loc_extra="xngin_body_inspect on; " + READ_MODES[mode],
-              **chain).start()
+              timeout="5s", **chain).start()
     st, _, got = s.request("/p", method="POST", data=READ_BODY,
                            headers={"content-type": "text/plain"})
     assert st == 200
@@ -1787,8 +1789,8 @@ def test_chained_declared_over_cap_pass_fails_replacement(stack):
     s = stack(agents_rules=[_stream_repl("STREAMED-REPL", uri="/repl")] * 2,
               extra_groups={"s1": [0], "s2": [1]},
               loc_group="xngin_group s1;\n            xngin_group s2;",
-              loc_extra="xngin_body_inspect on; " + READ_MODES["spill_pass"]
-              ).start()
+              loc_extra="xngin_body_inspect on; " + READ_MODES["spill_pass"],
+              timeout="5s").start()
     st, _, got = s.request("/p", method="POST", data=READ_BODY,
                            headers={"content-type": "text/plain"})
     assert st == 200
