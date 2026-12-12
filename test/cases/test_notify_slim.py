@@ -16,7 +16,7 @@ from resp_path_util import http_resp, raw_backend, raw_exchange  # noqa
 
 ALLOW = {"default": {"action": "allow"}, "rules": []}
 
-BIG_HDRS = "large_client_header_buffers 4 32k;"
+BIG_HDRS = "large_client_header_buffers 4 32k; xngin_ja4h_inspect on;"
 
 
 def _notify_for(agent, uri, timeout=2.0):

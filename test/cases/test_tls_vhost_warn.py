@@ -270,9 +270,9 @@ def test_vhost_inspect_default_hooked_without_inspect(stack):
     assert _tls_get(s.listen_port, VHOST) == 200
     st = s.agents[0].fresh_stats()
     assert st.get("notifies", 0) >= 1
-    hello = st.get("hello") or {}
-    assert hello.get("sni") == VHOST, hello
-    assert not hello.get("ja4"), hello
+    n = st.get("last_notify") or {}           # no fp field: no "hello"
+    assert n.get("sni") == VHOST, n
+    assert not n.get("ja4"), n
 
 
 def test_vhost_inspect_default_inspects(stack):

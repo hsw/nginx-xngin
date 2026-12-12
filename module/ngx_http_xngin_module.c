@@ -645,7 +645,7 @@ ngx_http_xngin_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
     ngx_conf_merge_msec_value(conf->timeout, prev->timeout, 50);
     ngx_conf_merge_uint_value(conf->fail, prev->fail, XNAP_FAIL_CLOSE);
     ngx_conf_merge_value(conf->body_inspect, prev->body_inspect, 0);
-    ngx_conf_merge_value(conf->ja4h_inspect, prev->ja4h_inspect, 1);
+    ngx_conf_merge_value(conf->ja4h_inspect, prev->ja4h_inspect, 0);
     ngx_conf_merge_size_value(conf->body_max, prev->body_max, 64 * 1024);
     ngx_conf_merge_uint_value(conf->body_uninspect, prev->body_uninspect,
                               XNAP_BODYUNSPEC_DENY);
