@@ -102,21 +102,6 @@ def _host_skip(variant, family, setup):
         raise
 
 
-def _free_port_v6(tries=20):
-    """a port from the run's pool that is also free on ::1: the pool
-    probes IPv4 only"""
-    for _ in range(tries):
-        p = stacklib.free_port()
-        try:
-            with socket.socket(socket.AF_INET6) as t:
-                t.bind(("::1", p))
-            return p
-        except OSError as e:
-            if e.errno != errno.EADDRINUSE:
-                raise
-    pytest.skip(f"no port free on ::1 in {tries} tries")
-
-
 def _host(family):
     return "127.0.0.1" if family == socket.AF_INET else "::1"
 
@@ -203,7 +188,9 @@ def test_ja4t_of_shaped_syn(stack, variant):
     srv_extra = "xngin_tcp_inspect on;"
     port = None
     if family == socket.AF_INET6:
-        port = _free_port_v6()
+        port = stacklib.free_port_v6()
+        if port is None:
+            pytest.skip("no port free on ::1 in 20 tries")
         srv_extra = f"listen [::1]:{port};\n        " + srv_extra
     s = stack(agents_rules=[ALLOW], srv_extra=srv_extra,
               main_extra="log_format ja4t '$uri $status $xngin_ja4t';",

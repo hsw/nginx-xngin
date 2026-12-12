@@ -5,6 +5,8 @@ Requires:
   XNGIN_MODULE_SO  module .so    (default /tmp/nginx-1.31.8/objs/...so)
 """
 
+import errno
+import hashlib
 import itertools
 import json
 import os
@@ -392,6 +394,43 @@ def free_port():
                        f"process handed out before, {BIND0_TRIES} times")
 
 
+def free_port_v6(addr="::1", dual=False, tries=20):
+    """a free_port() port that an IPv6 socket can bind on `addr` too:
+    the pool probes IPv4 only. dual: a dual-stack socket, which shares
+    the port with the pool's IPv4 hold, so the probe sets SO_REUSEADDR
+    as nginx does. None when `tries` ports were all in use on `addr`;
+    any other bind error raises"""
+    for _ in range(tries):
+        p = free_port()
+        try:
+            with socket.socket(socket.AF_INET6) as t:
+                if dual:
+                    t.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    t.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY,
+                                 0)
+                t.bind((addr, p))
+            return p
+        except OSError as e:
+            if e.errno != errno.EADDRINUSE:
+                raise
+    return None
+
+
+def unix_listen_path(tmp_path):
+    """a `listen unix:` path under tmp_path while it fits sun_path,
+    else in /tmp like the harness's own sockets"""
+    p = os.path.join(str(tmp_path), "u.sock")
+    if len(p) >= 100:
+        tag = hashlib.sha1(str(tmp_path).encode()).hexdigest()[:12]
+        p = f"/tmp/xngin-{os.getpid()}-{tag}-u.sock"
+    # a stale socket from an earlier failed start would fail the bind
+    try:
+        os.unlink(p)
+    except OSError:
+        pass
+    return p
+
+
 BIND0_TRIES = 1000
 
 
@@ -430,6 +469,12 @@ def poll(fetch, pred, timeout, interval=POLL_INTERVAL):
         if now >= deadline:
             return v
         time.sleep(min(interval, deadline - now))
+
+
+def wait_hello(agent, timeout=3.0):
+    """the TLS fields of the last hello a stub agent saw, None when it
+    saw none within `timeout` seconds"""
+    return poll(lambda: agent.stats().get("hello"), bool, timeout) or None
 
 
 def request_lines(log):

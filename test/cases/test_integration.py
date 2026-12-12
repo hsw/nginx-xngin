@@ -1,6 +1,5 @@
 """End-to-end scenario tests: nginx + xngin module + stub agent + backend."""
 
-import hashlib
 import http.client
 import json
 import os
@@ -1176,11 +1175,6 @@ def test_tcp_agent(stack):
     assert st == 200
 
 
-def _wait_hello(agent):
-    return stacklib.poll(lambda: agent.stats().get("hello"),
-                         bool, 3.0) or None
-
-
 def test_tls_inspect(stack):
     """xngin_tls_inspect captures ClientHello: ja4 + ch-raw reach the agent."""
     s = stack(agents_rules=[ALLOW], ssl=True,
@@ -1188,7 +1182,7 @@ def test_tls_inspect(stack):
     st, _, _ = s.request("/")
     assert st == 200
 
-    hello = _wait_hello(s.agents[0])
+    hello = stacklib.wait_hello(s.agents[0])
     assert hello, "agent did not see TLS fields"
 
     assert re.match(r"^[tq][0-9a-z]{2}[di][0-9]{4}[0-9a-z]{2}"
@@ -1221,7 +1215,7 @@ def test_tls_deny(stack):
     s = stack(agents_rules=[ALLOW], ssl=True,
               srv_extra="xngin_tls_inspect on;").start()
     s.request("/")
-    hello = _wait_hello(s.agents[0])
+    hello = stacklib.wait_hello(s.agents[0])
     assert hello and hello["ja4"]
     ja4 = hello["ja4"]
 
@@ -1676,7 +1670,7 @@ def test_ja4_agent(stack, ja4_bin):
                srv_extra="xngin_tls_inspect on;", sub="oracle").start()
     st2, _, _ = s2.request("/")
     assert st2 == 200
-    hello = _wait_hello(s2.agents[0])
+    hello = stacklib.wait_hello(s2.agents[0])
     assert hello and hello.get("ch_raw_hex")
 
     import ja4 as ja4_oracle
@@ -2157,21 +2151,6 @@ UNIX_DENY = {"default": {"action": "allow"},
                         "verdict": {"action": "deny", "status": 403}}]}
 
 
-def _unix_listen_path(tmp_path):
-    """a `listen unix:` path under tmp_path while it fits sun_path,
-    else in /tmp like the harness's own sockets"""
-    p = os.path.join(str(tmp_path), "u.sock")
-    if len(p) >= 100:
-        tag = hashlib.sha1(str(tmp_path).encode()).hexdigest()[:12]
-        p = f"/tmp/xngin-{os.getpid()}-{tag}-u.sock"
-    # a stale socket from an earlier failed start would fail the bind
-    try:
-        os.unlink(p)
-    except OSError:
-        pass
-    return p
-
-
 def _unix_get(path, uri):
     """HTTP/1.1 GET over a unix socket: the response status"""
     c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -2214,7 +2193,7 @@ def test_unix_listen_notify(stack, tmp_path, fail):
     the agent could not decode the frame and closed the conn: the
     request got the fail policy and the conn was lost for the requests
     after it."""
-    usock = _unix_listen_path(tmp_path)
+    usock = stacklib.unix_listen_path(tmp_path)
     s = stack(agents_rules=[UNIX_DENY], fail=fail,
               srv_extra=f"listen unix:{usock};").start()
     a = s.agents[0]
@@ -2248,7 +2227,7 @@ def test_unix_listen_notify(stack, tmp_path, fail):
 def test_unix_listen_response_notify(stack, tmp_path, mode):
     """the http-response NOTIFY for a unix-socket client has no src-ip,
     held or tapped, and the request NOTIFY before it decodes"""
-    usock = _unix_listen_path(tmp_path)
+    usock = stacklib.unix_listen_path(tmp_path)
     s = stack(agents_rules=[UNIX_DENY], loc_extra=f"xngin_response {mode};",
               srv_extra=f"listen unix:{usock};").start()
     a = s.agents[0]
@@ -2748,7 +2727,8 @@ def test_chain_step_timeout(stack):
 # ---- Phase 5: CONTROL push ops (ban-ip / ban-ja4 / cache-drop) ----
 
 def test_control_caps(stack):
-    """ENGINE_HELLO advertises CAP_PUSH so agents may send CONTROL."""
+    """ENGINE_HELLO advertises CAP_PUSH by default (ban kinds default
+    to local), so agents may send CONTROL."""
     s = stack(agents_rules=[ALLOW]).start()
     s.request("/")
     eh = wait_stats(s.agents[0],
@@ -2816,9 +2796,9 @@ def test_control_ban_ip_ttl_widen(stack):
 
 
 def test_control_ban_local_cap(stack):
-    """the local (no ban_zone) store enforces its cap BEFORE alloc:
-    >XNAP_BAN_LOCAL_CAP pushes evict the soonest-expiring entries and
-    the store stays functional."""
+    """the default local store enforces its cap (1024) BEFORE alloc:
+    more pushes evict the soonest-expiring entries and the store stays
+    functional."""
     flood = [{"op": "ban-ip",
               "ip": "10.%d.%d.%d" % (i >> 16, (i >> 8) & 0xff, i & 0xff),
               "ttl": 60}
@@ -2848,7 +2828,7 @@ def test_control_ban_ja4(stack):
     s = stack(agents_rules=[rules], ssl=True,
               srv_extra="xngin_tls_inspect on;").start()
     assert s.request("/")[0] == 200
-    hello = _wait_hello(s.agents[0])
+    hello = stacklib.wait_hello(s.agents[0])
     assert hello and hello["ja4"]
     assert s.request("/banja4")[0] == 200
     time.sleep(0.3)
@@ -4098,7 +4078,7 @@ def test_h3fp_quic(stack):
         capture_output=True, text=True, timeout=15)
     assert rc.stdout == "200", f"curl h3 failed: {rc.stderr}"
 
-    hello = _wait_hello(s.agents[0])
+    hello = stacklib.wait_hello(s.agents[0])
     assert hello, "agent saw no hello fields"
 
     # JA4 transport char is 'q' on QUIC

@@ -1313,9 +1313,12 @@ static ngx_http_xngin_prom_family_t  ngx_http_xngin_prom_groups[] = {
       { { ngx_null_string, XNAP_PROM_STAT(held_timeout) } } },
 
     { ngx_string("xngin_control_dropped_total"),
-      ngx_string("CONTROL ops from agents that took no effect: over "
-                 "control_rate, a frame that does not decode, no room "
-                 "in the ban store, or a ban key over 256 bytes."),
+      ngx_string("CONTROL ops from agents that were dropped: over "
+                 "control_rate, a frame that does not decode, a ban of "
+                 "a kind that is off, a ban with no key, an ip that is "
+                 "not an address, a ja4 over 256 bytes, a ttl that is "
+                 "not unsigned, or no room in a shared ban store after "
+                 "evicting up to four of its bans (they stay evicted)."),
       ngx_string("counter"), ngx_null_string, 1,
       { { ngx_null_string, XNAP_PROM_STAT(control_dropped) } } },
 
