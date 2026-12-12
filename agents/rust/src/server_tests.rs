@@ -3794,3 +3794,30 @@ fn tap_slot_reuse_keeps_the_gauge_in_step() {
     assert_eq!(most, 1, "taps_open over the budget");
     assert_eq!(stats.taps_open(), 0);
 }
+
+/// req_uri/req_args marshal as `req-uri`/`req-args` STR entries — and a
+/// verdict carrying them is not a plain allow (the fast path must not
+/// drop them).
+#[test]
+fn verdict_marshal_req_uri_req_args() {
+    let v = Verdict {
+        action: "allow".into(),
+        req_uri: Some("/new?x=1".into()),
+        req_args: Some("y=2".into()),
+        ..Default::default()
+    };
+    assert!(!v.is_plain_allow());
+    let f = Frame::new(FT_VERDICT, 0, 1, 0, v.marshal());
+    assert_eq!(kv(&f, "req-uri"), Some(Value::Str("/new?x=1".into())));
+    assert_eq!(kv(&f, "req-args"), Some(Value::Str("y=2".into())));
+
+    // an empty req-args is meaningful (clears the query): it marshals
+    let v = Verdict {
+        action: "allow".into(),
+        req_args: Some(String::new()),
+        ..Default::default()
+    };
+    assert!(!v.is_plain_allow());
+    let f = Frame::new(FT_VERDICT, 0, 1, 0, v.marshal());
+    assert_eq!(kv(&f, "req-args"), Some(Value::Str(String::new())));
+}

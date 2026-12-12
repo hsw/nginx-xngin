@@ -487,6 +487,8 @@ static ngx_xnap_vfield_t  ngx_xnap_vfields[] = {
     { ngx_string("score"),         XNAP_VF_SCORE,         XNAP_VM_INT },
     { ngx_string("body-stream"),   XNAP_VF_BODY_STREAM,
       XNAP_VM_BOOL | XNAP_VM_UINT },
+    { ngx_string("req-uri"),       XNAP_VF_REQ_URI,       XNAP_VM_STRING },
+    { ngx_string("req-args"),      XNAP_VF_REQ_ARGS,      XNAP_VM_STRING },
 };
 
 
