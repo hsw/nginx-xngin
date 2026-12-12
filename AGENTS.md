@@ -282,6 +282,14 @@ python3 -m pytest test/cases -q
   or, under `accept_mutex on` (epoll events posted before timers
   expire), lands as one spurious write event on the next request,
   which phase handlers already take from any writable edge.
+- While the phase handler returns NGX_DONE for a verdict wait, the
+  checker stays on it and every writable edge runs it again (epoll is
+  edge-triggered: once an EAGAIN armed the conn's write event, each
+  EPOLLIN edge reports EPOLLOUT too). Nothing ahead of the
+  `ctx->dispatched` return may answer the request (an IP ban once
+  did: the late verdict finalized it again). Test recipe: a big
+  response to a client with a small SO_RCVBUF on the same keep-alive
+  conn, then one pipelined byte while the next request waits.
 - Upstream often sends `last_buf` as a standalone EMPTY buf. Dropping
   zero-size bufs loses the terminal flag → write filter postpones the
   chain (< postpone_output) → nothing ever reaches the client. Append a
