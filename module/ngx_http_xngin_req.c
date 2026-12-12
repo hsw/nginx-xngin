@@ -575,7 +575,7 @@ ngx_http_xngin_build_notify(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
 
     /* JA4H: per-request HTTP fingerprint — computed once per request
        (cached on ctx); the request-level counterpart of the conn-level
-       h2/h3 fps.  xngin_ja4h_inspect off leaves it out of the NOTIFY;
+       h2/h3 fps.  Only xngin_ja4h_inspect on puts it in the NOTIFY;
        $xngin_ja4h still computes on read */
     if (ctx && lcf->ja4h_inspect) {
         ngx_http_xngin_req_ja4h(r, ctx);

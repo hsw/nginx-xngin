@@ -1427,7 +1427,7 @@ def test_tap_stream_released_at_last_without_verdict(stack):
 def test_tap_with_request_step_no_ja4h_on_response(stack):
     be, s = _tap(stack, {"/t/p": {"headers": {"Content-Type": "text/html"},
                                   "body": HTML}},
-                 extra="xngin_enable on;")
+                 extra="xngin_enable on; xngin_ja4h_inspect on;")
     try:
         st, _, body, _ = raw_get(s.listen_port, "/t/p",
                                  headers={"Accept-Language": "en-US",

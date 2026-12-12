@@ -642,7 +642,8 @@ def test_oversize_notify_slims_and_passes(stack):
     inspected.  A big cookie doubles as NOTIFY bulk: it ships once in
     the headers KVL and again in ja4h-raw."""
     s = stack(agents_rules=[ALLOW],
-              srv_extra="large_client_header_buffers 4 32k;").start()
+              srv_extra="large_client_header_buffers 4 32k; "
+                        "xngin_ja4h_inspect on;").start()
     cookie = "sess=" + "y" * 8100
     st, _, _ = s.request("/", headers={"cookie": cookie})
     assert st == 200
@@ -657,7 +658,8 @@ def test_cookie_notify_bound_not_truncated(stack):
     """H-3 regression: ja4h-raw re-emits every cookie name=value pair
     but the fast-path bound didn't count them — a ~2KB cookie produced
     a silently truncated NOTIFY frame that killed the agent conn."""
-    s = stack(agents_rules=[ALLOW]).start()
+    s = stack(agents_rules=[ALLOW],
+              srv_extra="xngin_ja4h_inspect on;").start()
     cookie = "sess=" + "y" * 2000
     st, _, _ = s.request("/", headers={"cookie": cookie})
     assert st == 200
@@ -3911,7 +3913,8 @@ def _ja4h_want(n):
 def test_ja4h_http1(stack):
     """ja4h over an h1 request with cookie/referer/lang matches oracle;
     ja4h-raw carries the unhashed input sections."""
-    s = stack(agents_rules=[ALLOW]).start()
+    s = stack(agents_rules=[ALLOW],
+              srv_extra="xngin_ja4h_inspect on;").start()
     st, _, _ = s.request("/p", headers={
         "Cookie": "a-b=1; a=2",
         "Referer": "https://ref/",
@@ -3928,7 +3931,8 @@ def test_ja4h_http1(stack):
 
 def test_ja4h_cookieless(stack):
     """no cookie/referer -> 'nn' flags and zero-hashed tail sections."""
-    s = stack(agents_rules=[ALLOW]).start()
+    s = stack(agents_rules=[ALLOW],
+              srv_extra="xngin_ja4h_inspect on;").start()
     st, _, _ = s.request("/", headers={"X-T": "1"})
     assert st == 200
     n = _last_notify(s.agents[0])
@@ -3943,7 +3947,8 @@ def test_ja4h_h2(stack):
     """ja4h over h2: pseudo headers are not in headers_in, regular
     headers fingerprint in wire order; version digits are '20'."""
     s = stack(agents_rules=[ALLOW], ssl=True,
-              srv_extra="xngin_h2_inspect on; http2 on;").start()
+              srv_extra="xngin_h2_inspect on; http2 on; "
+                        "xngin_ja4h_inspect on;").start()
     extra = [("cookie", "sid=9; theme=dark"),
              ("accept-language", "fr-CA"),
              ("x-trace", "t1")]
@@ -3967,7 +3972,8 @@ def test_ja4h_raw_cookie_excluded(stack):
     ja4h-raw at all — _c/_d are the cookie name=value pairs verbatim.
     ja4h (the digest) still emits, spec-conformant over all inputs."""
     s = stack(agents_rules=[ALLOW],
-              loc_extra="xngin_header_exclude cookie;").start()
+              loc_extra="xngin_header_exclude cookie; "
+                        "xngin_ja4h_inspect on;").start()
     st, _, _ = s.request("/", headers={
         "Cookie": "session=sekrit; theme=dark",
         "X-Trace": "t1",
@@ -3983,7 +3989,8 @@ def test_ja4h_raw_redacts_names(stack):
     """M-9: excluded non-cookie header names redact out of the raw _b
     section while _c/_d still carry the cookie data."""
     s = stack(agents_rules=[ALLOW],
-              loc_extra="xngin_header_exclude x-secret;").start()
+              loc_extra="xngin_header_exclude x-secret; "
+                        "xngin_ja4h_inspect on;").start()
     st, _, _ = s.request("/", headers={
         "Cookie": "session=sekrit",
         "X-Secret": "s3cr3t",
