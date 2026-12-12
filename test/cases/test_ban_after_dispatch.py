@@ -18,7 +18,7 @@ import stacklib
 import xnap
 
 BIG = 8 << 20          # well past what the socket buffers hold
-DELAY_MS = 1500        # the waiting request's verdict comes this late
+DELAY_MS = 3000        # the waiting request's verdict comes this late
 
 BAN = xnap.enc_frame(
     xnap.FT_CONTROL, 0, 2, 0,
@@ -104,16 +104,22 @@ def test_ban_pushed_while_waiting_leaves_request_to_verdict(stack, tmp_path,
         st, body = _read_response(c, 10)
         assert st == 200 and len(body) == BIG, (st, len(body))
 
+        # before the send: the agent's delay starts no earlier than this,
+        # while the stats the poll below reads lag by up to a flush
+        t0 = time.monotonic()
         c.sendall(b"GET /slow HTTP/1.1\r\nHost: t\r\n\r\n")
         got = stacklib.poll(a.stats, lambda x: x.get("notifies", 0) >= 1,
                             5.0)
         assert got.get("notifies", 0) >= 1, got
-        t0 = time.monotonic()
 
         os.kill(a.proc.pid, signal.SIGUSR1)
         time.sleep(0.3)
         # the ban is in force: a new conn is refused before any NOTIFY
         assert s.request("/other")[0] == 403
+
+        # the re-entry below must come while the verdict is still pending,
+        # or the run proves nothing about the waiting handler
+        assert time.monotonic() - t0 < DELAY_MS / 1000 - 0.5, "too late"
 
         # the first byte of a pipelined request: an EPOLLIN edge, which
         # also reports the armed write event and runs the phases again
@@ -129,7 +135,7 @@ def test_ban_pushed_while_waiting_leaves_request_to_verdict(stack, tmp_path,
         assert "[alert]" not in log, log
         # the verdict answered it, after the agent's delay
         assert st == want, (st, body)
-        assert waited >= DELAY_MS / 1000 - 0.3, waited
+        assert waited >= DELAY_MS / 1000 - 0.1, waited
 
         # the conn is still usable, and the ban applies to the next one
         c.sendall(b"ET /after HTTP/1.1\r\nHost: t\r\n\r\n")
