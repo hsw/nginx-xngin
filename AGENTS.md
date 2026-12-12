@@ -607,6 +607,9 @@ python3 -m pytest test/cases -q
   curl --version detection at harness import); tests that need
   `*_cache` gate on `stacklib.HAVE_CACHE` (`--without-http-cache`);
   Angie API tests on `HAVE_API`/`HAVE_PROMETHEUS` (the latter needs PCRE).
+  CONNECT tests gate on `HAVE_TUNNEL` (`tunnel_pass`; not in
+  freenginx); `HAVE_EARLY_HINTS`/`HAVE_PROXY_TRAILERS` likewise skip
+  on freenginx.
 - JA4+ suite (ja4one / ja4h / ja4t / ja4l) ports FoxIO semantics —
   FoxIO's reference implementations are FoxIO-License-1.1 (source-
   available, not OSS), so the C here was reimplemented from the spec
@@ -617,8 +620,9 @@ python3 -m pytest test/cases -q
     (unlike JA4_c's `exts_sigalgs` input).
   - JA4H names hash must be LOWERCASE: `h[i].key` on h1 is wire case —
     use `h[i].lowcase_key` (NULL on h2 → fall back to key, which h2
-    already sends lowercase). `r->headers_in` has NO `accept_language`
-    slot — find it by name in the walk.
+    already sends lowercase). `r->headers_in` has no `accept_language`
+    slot unless built with NGX_HTTP_HEADERS (`--with-compat`) — find
+    it by name in the walk.
   - `ngx_snprintf` has no `%s`-with-precision gotcha resolved by
     emitting fixed 12-byte pieces with `ngx_cpymem` — and `a[12]`-style
     scratch buffers need EXACT write accounting: a "0000\0" memcpy of
@@ -679,9 +683,17 @@ python3 -m pytest test/cases -q
   an engine-side handshake bug but isn't.
 - Version-gated nginx APIs in use: `ngx_http_validate_host` gained a
   4th (port) arg in 1.29.4; `clcf->predicate_locations` is >=1.31.5;
-  `headers_in.proxy_authorization` >=1.29.7; `headers_in.count`
-  >=1.29.8. All sites are `nginx_version >=` `#if`d — keep the pattern
-  when adding more.
+  `headers_out.proxy_authenticate` and `ls->protocol` >=1.29.7;
+  `headers_in.count` >=1.29.8. All sites are `nginx_version >=`
+  `#if`d — keep the pattern when adding more.
+- `ngx_http_headers_in[]` is `extern` (ngx_http_request.h) in nginx,
+  Angie and freenginx — iterate it for headers_in slots, never keep a
+  hand copy. Entries with `offset == 0` (Proxy-Connection on nginx
+  1.31 and Angie) have no slot: offset 0 is `headers_in.headers`, the
+  `ngx_list_t` itself, and writing it as `ngx_table_elt_t *` corrupts
+  the list (ASan SEGV in hdr_set). Never call `hh->handler` from
+  verdict context: unique/host/proxy_connection finalize the request
+  with 400.
 - `NGX_SSL` vs `NGX_HTTP_SSL`: stream/mail-SSL-only builds have
   OpenSSL + ngx_ssl_t but no `ngx_http_ssl_module` symbol — gating
   http-side SSL code on `NGX_SSL` compiles but dlopen-fails on the

@@ -42,13 +42,13 @@ def _slow_post(port, body):
 
 @pytest.mark.parametrize("fail", ["open", "close"])
 def test_slow_upload_body_still_inspected(stack, fail):
-    s = stack(agents_rules=[RULES], fail=fail,
+    s = stack(agents_rules=[RULES], fail=fail, timeout="300ms",
               loc_extra="xngin_body_inspect on; xngin_body_max 16k;").start()
     body = b"a=" + b"x" * 2000 + b"&q=1 union select password"
     assert _slow_post(s.listen_port, body) == 403
 
 
 def test_slow_harmless_upload_not_failed(stack):
-    s = stack(agents_rules=[RULES], fail="close",
+    s = stack(agents_rules=[RULES], fail="close", timeout="300ms",
               loc_extra="xngin_body_inspect on; xngin_body_max 16k;").start()
     assert _slow_post(s.listen_port, b"a=" + b"x" * 3000) == 200
