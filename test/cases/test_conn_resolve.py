@@ -72,7 +72,7 @@ def test_dns_failure_keeps_addresses(dns_stub, stack):
     rules = {"default": {"action": "deny", "status": 403}, "rules": [
         {"match": {"uri_contains": "/discon"},
          "behavior": {"raw_hex": DISCON}}]}
-    s = _stack(stack, dns, rules).start()
+    s = _stack(stack, dns, rules, timeout="300ms").start()
     a = s.agents[0]
     name = f"{NAME}:{a.port}"
     _wait_ready(s, name)
