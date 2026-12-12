@@ -790,7 +790,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class Stack:
-    def __init__(self, root, agents_rules, timeout="300ms", fail="close",
+    def __init__(self, root, agents_rules, timeout="2s", fail="close",
                  loc_extra="", main_extra="", tcp_agents=False,
                  loglevel="warn", ssl=False, srv_extra="",
                  http_ready=True, sub="", go_agent=None, mtls=False,
@@ -829,7 +829,11 @@ class Stack:
         self.agent_ready = agent_ready
         self.backend_delay = backend_delay
         self.workers = workers
-        self.timeout = timeout   # xngin_timeout of the generated server
+        # xngin_timeout of the generated server. 2 s: a slow runner can
+        # stall a verdict past a few hundred ms, and the retry that
+        # follows breaks exact counts. A test that waits for the
+        # timeout sets a short one itself
+        self.timeout = timeout
         self.listen_port = free_port()
         # one per-worker TCP listen for the readiness server (workers > 1)
         self.ready_port = free_port() if workers > 1 else None

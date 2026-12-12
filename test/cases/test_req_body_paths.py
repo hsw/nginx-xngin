@@ -1283,6 +1283,9 @@ def _bad_body_stack(stack, path):
         kw["loc_extra"] = INSPECT
         path = path[len("inspect_"):]
     v, b = VERDICTS[path]
+    if path == "fail":
+        # a dropped verdict: a short timeout ends it
+        kw["timeout"] = "300ms"
     return stack(agents_rules=[_evil(v, **b)], **kw).start()
 
 
