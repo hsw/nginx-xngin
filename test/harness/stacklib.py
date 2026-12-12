@@ -94,6 +94,7 @@ def _knows(directive, http=""):
 
 HAVE_EARLY_HINTS = _knows("early_hints 1;")  # not in freenginx
 HAVE_PROXY_TRAILERS = _knows("proxy_pass_trailers on;")  # not in freenginx
+HAVE_TUNNEL = _knows("tunnel_pass;")  # CONNECT; not in freenginx
 # Angie's API tree and its Prometheus renderer (both built by default);
 # the module's template matches paths by regex, which needs PCRE
 HAVE_API = IS_ANGIE and _knows("api /status/;")
