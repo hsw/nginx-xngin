@@ -22,6 +22,9 @@
 
 #define XNAP_CH_CAP  65536
 
+/* rendered quic-tps id list, bytes (cut at a whole id) */
+#define XNAP_QUIC_TPS_CAP  512
+
 /* JA4one drops the "dynamic" extensions that vary between fresh and
    resumed handshakes: pre_shared_key (0x0029) and padding (0x0015) */
 #define XNAP_JA4_EXT_PSK   0x0029
@@ -1082,41 +1085,55 @@ compute:
 /* QUIC transport parameters live in TLS extension 0x0039 inside the
    ClientHello.  Wire params are {varint id, varint len, value} tuples —
    keep the raw ext body plus the ordered param-id list.  Caller paths:
-   ch_raw byte-walk (normal) and the SSL_client_hello accessor (QUIC
-   openssl-compat, where the per-SSL msg cb is shadowed and ch_raw
-   never fills). */
+   ch_raw byte-walk (normal: p points into ch_raw, which lives as long
+   as the hello, so quic_tp aliases it) and the SSL_client_hello
+   accessor (QUIC openssl-compat, where the per-SSL msg cb is shadowed
+   and ch_raw never fills: p is OpenSSL memory, valid only inside the
+   hello cb, so quic_tp is a copy).  Runs once per hello, and only for
+   xngin_tls_inspect: nothing else reads these fields.
+
+   The id list renders at most 7 bytes ("GREASE,") per 2 input bytes —
+   a zero-length param with a 1-byte GREASE id; longer ids render
+   fewer bytes per input byte — so it is built in a fixed buffer of
+   XNAP_QUIC_TPS_CAP bytes, cut before the first id that does not fit,
+   and copied out at its exact length.  The walk itself goes on to the
+   end, so quic_gir does not depend on the cut. */
 static void
 ngx_http_xngin_quic_tp_parse(ngx_connection_t *c,
-    ngx_http_xngin_hello_t *h, u_char *p, size_t n)
+    ngx_http_xngin_hello_t *h, u_char *p, size_t n, ngx_uint_t copy)
 {
-    u_char   *e;
-    size_t    cap;
-    uint64_t  v;
+    u_char      *e, buf[XNAP_QUIC_TPS_CAP];
+    size_t       len;
+    uint64_t     v;
+    ngx_uint_t   cut;
 
-    if (h->quic_tp.data) {
+    if (h->quic_tp_seen || !h->tlsfp) {
         return;
     }
+    h->quic_tp_seen = 1;
 
-    h->quic_tp.data = ngx_pnalloc(c->pool, n);
-    if (h->quic_tp.data == NULL) {
-        return;
+    if (copy) {
+        h->quic_tp.data = ngx_pnalloc(c->pool, n);
+        if (h->quic_tp.data == NULL) {
+            return;
+        }
+        ngx_memcpy(h->quic_tp.data, p, n);
+
+    } else {
+        h->quic_tp.data = p;
     }
-    ngx_memcpy(h->quic_tp.data, p, n);
     h->quic_tp.len = n;
 
     /* ordered id list, decimal; GREASE ids (RFC 9000 §18.1: 31*N+27)
        normalize to the literal token so the fingerprint is stable
        across connections */
-    cap = n * 6 + 16;
-    h->quic_tps.data = ngx_pnalloc(c->pool, cap);
-    if (h->quic_tps.data == NULL) {
-        return;
-    }
-
+    len = 0;
+    cut = 0;
     e = p + n;
+
     while (p < e) {
         uint64_t  id;
-        u_char   *w, tmp[24];
+        u_char    tmp[24];
         size_t    tl;
 
         id = ngx_http_xngin_qvarint(&p, e);
@@ -1136,22 +1153,37 @@ ngx_http_xngin_quic_tp_parse(ngx_connection_t *c,
             h->quic_gir = 1;
         }
 
+        if (cut) {
+            continue;
+        }
+
         if (id >= 27 && (id - 27) % 31 == 0) {
             tl = ngx_snprintf(tmp, sizeof(tmp), "GREASE") - tmp;
         } else {
             tl = ngx_snprintf(tmp, sizeof(tmp), "%uL", id) - tmp;
         }
 
-        if (h->quic_tps.len + 1 + tl > cap) {
-            break;
+        if (len + (len ? 1 : 0) + tl > sizeof(buf)) {
+            cut = 1;
+            continue;
         }
-        w = h->quic_tps.data + h->quic_tps.len;
-        if (h->quic_tps.len) {
-            *w++ = ',';
+        if (len) {
+            buf[len++] = ',';
         }
-        ngx_memcpy(w, tmp, tl);
-        h->quic_tps.len = w + tl - h->quic_tps.data;
+        ngx_memcpy(buf + len, tmp, tl);
+        len += tl;
     }
+
+    if (len == 0) {
+        return;
+    }
+
+    h->quic_tps.data = ngx_pnalloc(c->pool, len);
+    if (h->quic_tps.data == NULL) {
+        return;
+    }
+    ngx_memcpy(h->quic_tps.data, buf, len);
+    h->quic_tps.len = len;
 }
 
 
@@ -1161,7 +1193,7 @@ ngx_http_xngin_quic_tp(ngx_connection_t *c, ngx_http_xngin_hello_t *h)
     u_char   *p, *end, *e;
     size_t    n;
 
-    if (h->quic_tp.data || h->ch_raw.len < 4 + 2 + 32 + 1) {
+    if (h->quic_tp_seen || !h->tlsfp || h->ch_raw.len < 4 + 2 + 32 + 1) {
         return;
     }
 
@@ -1187,7 +1219,7 @@ ngx_http_xngin_quic_tp(ngx_connection_t *c, ngx_http_xngin_hello_t *h)
         p += 4;
         if (p + n > e) { return; }
         if (et == 0x0039) {
-            ngx_http_xngin_quic_tp_parse(c, h, p, n);
+            ngx_http_xngin_quic_tp_parse(c, h, p, n, 0);
             return;
         }
         p += n;
@@ -1212,7 +1244,7 @@ ngx_http_xngin_quic_compat_hello(SSL *s, ngx_connection_t *c,
     h->fp_skip |= XFP_SKIP_CH | XFP_SKIP_JA4 | XFP_SKIP_JA4L;
 
     if (SSL_client_hello_get0_ext(s, 0x0039, &p, &len) == 1 && p) {
-        ngx_http_xngin_quic_tp_parse(c, h, (u_char *) p, len);
+        ngx_http_xngin_quic_tp_parse(c, h, (u_char *) p, len, 1);
     } else {
         h->fp_skip |= XFP_SKIP_QUIC_TP;
     }

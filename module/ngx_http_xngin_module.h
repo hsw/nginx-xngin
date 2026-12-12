@@ -878,8 +878,11 @@ typedef struct {
     ngx_str_t                 ja4one;    /* JA4one: JA4 minus the
                                             "dynamic" extensions
                                             (psk, padding) */
-    ngx_str_t                 quic_tp;   /* raw QUIC transport params ext */
-    ngx_str_t                 quic_tps;  /* ordered param-id list */
+    ngx_str_t                 quic_tp;   /* raw QUIC transport params ext
+                                            (points into ch_raw; a copy
+                                            under QUIC openssl-compat) */
+    ngx_str_t                 quic_tps;  /* ordered param-id list, at
+                                            most 512 bytes */
     int64_t                   ts_ch_us;  /* ClientHello arrival, µs (JA4L) */
     ngx_str_t                 ja4l;      /* "rtt/2_ttl" from CH→Finished */
     void                     *ja4_parse; /* ngx_http_xngin_ja4_parse_t:
@@ -891,6 +894,8 @@ typedef struct {
                                             google_initial_rtt (0x3127):
                                             a cached-RTT / returning-
                                             client signal */
+    unsigned                  quic_tp_seen:1; /* 0x39 ext parsed (an HRR
+                                            hello re-runs the cb) */
     unsigned                  tlsfp:1;   /* hello was captured for
                                             xngin_tls_inspect */
     unsigned                  h2fp:1;    /* conn wants the h2 recv tee */

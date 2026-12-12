@@ -160,3 +160,53 @@ def test_h3fp_no_gir_without_tp(stack):
     assert fp and "GREASE" in fp.split("|")[0], fp
     assert str(fp_oracle.GOOGLE_INITIAL_RTT) \
         not in hello["quic-tps"].split(",")
+
+
+# Engine-side cap on the rendered quic-tps id list (SPEC.md): the
+# list is a whole-id prefix of at most this many bytes.
+QUIC_TPS_CAP = 512
+
+# Zero-length GREASE params: 2 wire bytes each, 7 rendered bytes
+# ("GREASE,"), the densest input for the id list.  3000 of them make a
+# 6 KB extension whose uncapped list (~21 KB) does not fit the default
+# 16 KB frame even in a slim NOTIFY.
+TP_GREASE_FLOOD = 3000
+
+
+def test_quic_tps_capped(stack, monkeypatch):
+    """A ClientHello packed with empty GREASE transport params: quic-tps
+    is cut to a whole-id prefix within the cap instead of growing at
+    3.5 bytes per input byte, quic-gir still sees google_initial_rtt
+    placed after the cut, and quic-tp is the extension as sent."""
+    orig = QuicConnection._serialize_transport_parameters
+
+    def flooded(self):
+        return (orig(self)
+                + fp_oracle.enc_tp(TP_GREASE_N0, b"") * TP_GREASE_FLOOD
+                + fp_oracle.enc_tp(fp_oracle.GOOGLE_INITIAL_RTT,
+                                   (100).to_bytes(4, "big")))
+
+    monkeypatch.setattr(QuicConnection, "_serialize_transport_parameters",
+                        flooded)
+    s = stack(agents_rules=[ALLOW], ssl=True, quic=True,
+              srv_extra="xngin_tls_inspect on;").start()
+
+    status = asyncio.run(asyncio.wait_for(h3_status(s.listen_port), 15))
+    assert status == 200
+
+    hello = stacklib.poll(lambda: s.agents[0].stats().get("hello"),
+                          bool, 3.0)
+    assert hello, "agent saw no hello fields"
+
+    tp = bytes.fromhex(hello["quic-tp"])
+    assert len(tp) > 2 * TP_GREASE_FLOOD, len(tp)
+    assert tp in bytes.fromhex(hello["ch_raw_hex"])
+
+    full, gir = fp_oracle.quic_tps(tp)
+    assert gir
+    tps = hello["quic-tps"]
+    assert 0 < len(tps) <= QUIC_TPS_CAP, len(tps)
+    assert full.startswith(tps + ","), tps
+    assert len(tps) + len(",GREASE") > QUIC_TPS_CAP, tps
+    assert str(fp_oracle.GOOGLE_INITIAL_RTT) not in tps.split(",")
+    assert hello["quic-gir"] is True, hello
