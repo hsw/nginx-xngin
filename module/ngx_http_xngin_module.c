@@ -3416,6 +3416,15 @@ ngx_http_xngin_terminal(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
            status kept), and a terminate-bound status (444, 408, 499)
            closes without reading it */
         rc = ctx->status;
+
+        if (rc == NGX_DECLINED) {
+            /* a bug: a pass marked terminal answers nothing and runs
+               the phases into this handler again, recursing until the
+               stack overflows */
+            ngx_log_error(NGX_LOG_ALERT, r->connection->log, 0,
+                          "xngin: terminal answer without a status");
+            rc = NGX_HTTP_INTERNAL_SERVER_ERROR;
+        }
     }
 
     ngx_http_finalize_request(r, rc);
