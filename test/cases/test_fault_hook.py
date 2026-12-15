@@ -34,19 +34,41 @@ def _notifies(agent, n, timeout=3.0):
     raise AssertionError(f"agent saw fewer than {n} NOTIFYs")
 
 
+def _last_request(agent, n):
+    """the stub's view of the n-th request NOTIFY: its fields, less the
+    ones that differ per request, and its payload size less the
+    request-id's (its connection number can gain a digit)"""
+    st = stacklib.poll(agent.stats, lambda x: (x.get("notifies") or 0) >= n,
+                       3.0)
+    assert st["notifies"] == n, st
+    kvs = {k: v for k, v in st["last_request"].items()
+           if k not in ("request-id", "src-port")}
+    return kvs, st["last_notify_len"] - len(st["last_request"]["request-id"])
+
+
 def test_pkt_reserve_fault_takes_pool_path(stack):
     """the first request NOTIFY's encode-in-place pkt fails: the NOTIFY
     is encoded in the request pool and queued from there, so the agent
     still decides (403 from its rule), one WARN line names the
-    injection, and the next request takes the fast path again"""
+    injection, and the next request takes the fast path again. The
+    pool-path NOTIFY is the one the fast path sends for the same
+    request: same fields and values, same payload size"""
     s = _fault_stack(stack, "pkt_reserve:1")
     a = s.agents[0]
+    hdrs = {"X-Probe": "pool-path"}
 
-    st, _, _ = s.request("/admin/x")
+    st, _, _ = s.request("/admin/x?q=1", headers=hdrs)
     assert st == 403
+    pool = _last_request(a, 1)
+    st, _, _ = s.request("/admin/x?q=1", headers=hdrs)
+    assert st == 403
+    fast = _last_request(a, 2)
+    assert pool == fast
+    assert pool[0]["uri"] == "/admin/x?q=1" and pool[0]["method"] == "GET"
+    assert ["x-probe", "pool-path"] in pool[0]["headers"]
     st, _, _ = s.request("/ok")
     assert st == 200
-    _notifies(a, 2)
+    _notifies(a, 3)
 
     assert stacklib.fault_injections(s.error_log()) == [
         ("warn", "pkt_reserve", 1)]
