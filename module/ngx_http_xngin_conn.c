@@ -1490,6 +1490,43 @@ ngx_http_xngin_conn_reset(ngx_http_xngin_conn_t *c)
 }
 
 
+/*
+ * End a stream whose slot the caller has freed: ABORT it (`type` is
+ * XNAP_FRAME_ABORT, with XNAP_FRAME_TAP for a tap) at the stream's next
+ * frame id, which advances only when the frame was queued.  `send`
+ * writes at once, for event context; otherwise the flush is posted, as
+ * the caller may be inside a request or response filter, where a
+ * failing write would close the conn and fail its other streams.  An
+ * ABORT that cannot be queued resets the conn (conn_reset): the agent
+ * would keep the stream until the conn ends, while the freed slot here
+ * takes the next stream.
+ */
+void
+ngx_http_xngin_stream_abort(ngx_http_xngin_conn_t *c, u_char type,
+    uint64_t sid, uint64_t *fid, ngx_uint_t send)
+{
+    ngx_int_t  rc;
+
+    if (send) {
+        rc = ngx_http_xngin_conn_send(c, type, 0, sid, *fid, NULL, 0);
+
+    } else {
+        rc = ngx_http_xngin_conn_queue(c, type, 0, sid, *fid, NULL, 0);
+    }
+
+    if (rc != NGX_OK) {
+        ngx_http_xngin_conn_reset(c);
+        return;
+    }
+
+    (*fid)++;
+
+    if (!send) {
+        ngx_http_xngin_conn_post(c);
+    }
+}
+
+
 static ngx_int_t
 ngx_http_xngin_conn_flush(ngx_http_xngin_conn_t *c)
 {

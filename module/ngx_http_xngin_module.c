@@ -3313,6 +3313,22 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
             }
 
             /*
+             * ngx_http_read_client_request_body() takes a request
+             * reference that stock callers get released when the
+             * content-phase checker finalizes NGX_DONE.  The
+             * access-phase checker does not finalize NGX_DONE — our
+             * handler is re-entered on the verdict path instead — so
+             * release the reference here or the request ends with
+             * count 2, keepalive never re-arms, and the next request on
+             * this connection stalls in test_reading.  Before the
+             * terminal finalize below: with the reference still held,
+             * that finalize would only drop it, and the request would
+             * never be freed (a stream that lost a BODY frame fails
+             * closed in the inline body_post)
+             */
+            r->main->count--;
+
+            /*
              * Body post handler semantics: it IS the continuation — the
              * machinery never re-enters phases.  For NGX_OK the post
              * handler already ran inline (dispatch may have happened);
@@ -3331,18 +3347,6 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
             } else {
                 rc = NGX_DONE;            /* suspended: awaiting verdict */
             }
-
-            /*
-             * ngx_http_read_client_request_body() takes a request
-             * reference that stock callers get released when the
-             * content-phase checker finalizes NGX_DONE.  The
-             * access-phase checker does not finalize NGX_DONE — our
-             * handler is re-entered on the verdict path instead — so
-             * release the reference here or the request ends with
-             * count 2, keepalive never re-arms, and the next request on
-             * this connection stalls in test_reading.
-             */
-            r->main->count--;
 
             return rc;
         }

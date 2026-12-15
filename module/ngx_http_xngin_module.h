@@ -1112,6 +1112,8 @@ void        ngx_http_xngin_stream_add(ngx_http_xngin_conn_t *c, uint64_t sid,
 ngx_http_xngin_ctx_t *ngx_http_xngin_stream_find(ngx_http_xngin_conn_t *c,
                 uint64_t sid);
 void        ngx_http_xngin_stream_del(ngx_http_xngin_conn_t *c, uint64_t sid);
+void        ngx_http_xngin_stream_abort(ngx_http_xngin_conn_t *c,
+                u_char type, uint64_t sid, uint64_t *fid, ngx_uint_t send);
 
 /* ---------- request layer ---------- */
 
