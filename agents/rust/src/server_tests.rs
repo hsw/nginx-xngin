@@ -286,6 +286,33 @@ fn body_stream_allow() -> Verdict {
     }
 }
 
+/// [`body_stream_allow`] streaming `body`: from `res_body` on a
+/// response (`resp`), else from `req_body`.
+fn streamed(resp: bool, body: Vec<u8>) -> Verdict {
+    let mut v = body_stream_allow();
+    if resp {
+        v.res_body = Some(body);
+    } else {
+        v.req_body = Some(body);
+    }
+    v
+}
+
+/// The body field a stream of `msg` streams, as the test sinks name
+/// it: `res` on a response, else `req`.
+fn stream_kind(msg: &str) -> &'static [u8] {
+    if msg == "http-response" {
+        b"res"
+    } else {
+        b"req"
+    }
+}
+
+/// The replacement a [`Rec`] streams: more than two frames.
+fn sink_body() -> Vec<u8> {
+    pattern(40000)
+}
+
 /// [`body_stream_allow`] as an async step sends it: the flag dropped,
 /// the other fields kept.
 fn is_body_stream_allow_unflagged(f: &Frame) -> bool {
@@ -311,9 +338,12 @@ fn is_sink_failed(f: &Frame) -> bool {
 /// Records every call. A chunk "panic" panics in `chunk`; after a
 /// chunk "panic-finish", `finish` panics. A chunk "deny" returns
 /// [`Flow::Verdict`] with [`sink_deny`], a chunk "stream" one with
-/// [`body_stream_allow`]. The last chunk starting "finish-" picks what
-/// `finish` returns: "finish-deny" [`sink_deny`], "finish-req-body" an
-/// allow with `req-body` "new", "finish-stream" [`body_stream_allow`].
+/// [`body_stream_allow`], "stream-req" / "stream-res" one
+/// [`streamed`] with [`sink_body`]. The last chunk starting "finish-"
+/// picks what `finish` returns: "finish-deny" [`sink_deny`],
+/// "finish-req-body" an allow with `req-body` "new", "finish-stream"
+/// [`body_stream_allow`], "finish-stream-req" / "finish-stream-res"
+/// [`streamed`] with [`sink_body`].
 struct Rec {
     log: Log,
     stop_on: Option<&'static [u8]>,
@@ -344,6 +374,8 @@ impl BodySink for Rec {
             Some(s) if data == s => Flow::Stop,
             _ if data == b"deny" => Flow::Verdict(Box::new(sink_deny())),
             _ if data == b"stream" => Flow::Verdict(Box::new(body_stream_allow())),
+            _ if data == b"stream-req" => Flow::Verdict(Box::new(streamed(false, sink_body()))),
+            _ if data == b"stream-res" => Flow::Verdict(Box::new(streamed(true, sink_body()))),
             _ => Flow::Continue,
         }
     }
@@ -358,6 +390,8 @@ impl BodySink for Rec {
                 ..Verdict::allow()
             }),
             Some(b"finish-stream") => Some(body_stream_allow()),
+            Some(b"finish-stream-req") => Some(streamed(false, sink_body())),
+            Some(b"finish-stream-res") => Some(streamed(true, sink_body())),
             _ => None,
         }
     }
@@ -1240,24 +1274,50 @@ async fn sink_drop_panic_replaces_the_verdict() {
     }
 }
 
-/// A `body_stream` verdict cannot be served by a sink: ABORT on a
-/// blocking stream, from `chunk` or from `finish`; on an async step,
-/// where the engine reads no BODY frames, the verdict goes out without
-/// the flag, its other fields kept.
+/// A sink's `body_stream` verdict on a blocking stream streams the
+/// stream kind's body field after the VERDICT, from `chunk` or from
+/// `finish`; with that field unset it is a handler bug, answered deny
+/// 500 "agent error" (never ABORT). On an async step, where the engine
+/// reads no BODY frames, the verdict goes out without the flag and
+/// without `req_body`, its other fields kept.
 #[tokio::test]
-async fn sink_body_stream_verdict_is_refused() {
+async fn sink_body_stream_verdicts() {
     for msg in BLOCKING {
+        let kind = stream_kind(msg);
         let (h, _log) = sinker_with(None, true);
         let mut c = spawn_conn(h);
         handshake(&mut c).await;
 
+        // no body: agent error
         send(&mut c, &held(msg, 1, "/1")).await;
         send(&mut c, &body(1, 0, 0, b"stream")).await;
         send(&mut c, &held(msg, 3, "/3")).await;
         send(&mut c, &body(3, 0, 0, b"finish-stream")).await;
         send(&mut c, &body(3, FL_BODY_LAST, 1, b"x")).await;
+        // with the body: streamed
+        send(&mut c, &held(msg, 5, "/5")).await;
+        send(&mut c, &body(5, 0, 0, &[b"stream-", kind].concat())).await;
+        send(&mut c, &held(msg, 7, "/7")).await;
+        send(&mut c, &body(7, 0, 0, &[b"finish-stream-", kind].concat())).await;
+        send(&mut c, &body(7, FL_BODY_LAST, 1, b"x")).await;
         let fs = settle(&mut c).await;
-        assert_eq!(answers(&fs), vec![(FT_ABORT, 1), (FT_ABORT, 3)], "{msg}");
+        assert_eq!(
+            answers(&fs),
+            [1u64, 3, 5, 7]
+                .iter()
+                .map(|s| (FT_VERDICT, *s))
+                .collect::<Vec<_>>(),
+            "{msg}"
+        );
+        for sid in [1, 3] {
+            let v = answer_for(&fs, sid);
+            assert!(is_agent_error(v), "{msg}: sid {sid}");
+            assert_eq!(v.flags, FL_FIN, "{msg}: sid {sid}");
+        }
+        for sid in [5, 7] {
+            let of: Vec<Frame> = fs.iter().filter(|f| f.sid == sid).cloned().collect();
+            check_streamed(&of, &sink_body(), DEFAULT_MAX_FRAME as usize);
+        }
     }
     let (h, _log) = sinker_with(None, true);
     let mut c = spawn_conn(h);
@@ -1267,10 +1327,50 @@ async fn sink_body_stream_verdict_is_refused() {
     send(&mut c, &async_step(3, "/3")).await;
     send(&mut c, &body(3, 0, 0, b"finish-stream")).await;
     send(&mut c, &body(3, FL_BODY_LAST, 1, b"x")).await;
+    send(&mut c, &async_step(5, "/5")).await;
+    send(&mut c, &body(5, 0, 0, b"stream-req")).await;
+    send(&mut c, &async_step(7, "/7")).await;
+    send(&mut c, &body(7, 0, 0, b"finish-stream-req")).await;
+    send(&mut c, &body(7, FL_BODY_LAST, 1, b"x")).await;
     let fs = settle(&mut c).await;
-    assert_eq!(answers(&fs), vec![(FT_VERDICT, 1), (FT_VERDICT, 3)]);
-    assert!(is_body_stream_allow_unflagged(answer_for(&fs, 1)));
-    assert!(is_body_stream_allow_unflagged(answer_for(&fs, 3)));
+    assert_eq!(
+        answers(&fs),
+        [1u64, 3, 5, 7]
+            .iter()
+            .map(|s| (FT_VERDICT, *s))
+            .collect::<Vec<_>>()
+    );
+    for sid in [1, 3, 5, 7] {
+        assert!(
+            is_body_stream_allow_unflagged(answer_for(&fs, sid)),
+            "sid {sid}"
+        );
+    }
+    assert!(fs.iter().all(|f| f.typ != FT_BODY), "BODY on an async step");
+}
+
+/// A sink's streamed verdict honours [`Server::max_frame`] as a
+/// handler's does.
+#[tokio::test]
+async fn sink_body_stream_honours_max_frame() {
+    for msg in BLOCKING {
+        let kind = stream_kind(msg);
+        let (h, _log) = sinker_with(None, true);
+        let mut srv = server_with(h, 256, None);
+        srv.max_frame = 4096;
+        let (mut c, _) = spawn_server(srv);
+        handshake(&mut c).await;
+        send(&mut c, &held(msg, 1, "/1")).await;
+        send(&mut c, &body(1, 0, 0, &[b"stream-", kind].concat())).await;
+        send(&mut c, &held(msg, 3, "/3")).await;
+        send(&mut c, &body(3, 0, 0, &[b"finish-stream-", kind].concat())).await;
+        send(&mut c, &body(3, FL_BODY_LAST, 1, b"x")).await;
+        let fs = settle(&mut c).await;
+        for sid in [1, 3] {
+            let of: Vec<Frame> = fs.iter().filter(|f| f.sid == sid).cloned().collect();
+            check_streamed(&of, &sink_body(), 4096);
+        }
+    }
 }
 
 /// `finish` can replace the request body.
@@ -3820,4 +3920,460 @@ fn verdict_marshal_req_uri_req_args() {
     assert!(!v.is_plain_allow());
     let f = Frame::new(FT_VERDICT, 0, 1, 0, v.marshal());
     assert_eq!(kv(&f, "req-args"), Some(Value::Str(String::new())));
+}
+
+// ---------- body-stream replacements ----------
+
+/// A frame's wire size without its frame-len varint: the size
+/// max-frame-size bounds (SPEC §3).
+fn frame_size(f: &Frame) -> usize {
+    frame_header_len(f.sid, f.fid) + f.payload.len()
+}
+
+/// Bytes in which a lost, repeated or misplaced chunk shows.
+fn pattern(n: usize) -> Vec<u8> {
+    (0..n).map(|i| (i * 7 + (i >> 8)) as u8).collect()
+}
+
+/// The verdict a handler bug gets: deny 500 "agent error".
+fn is_agent_error(f: &Frame) -> bool {
+    f.typ == FT_VERDICT
+        && f.kvs().unwrap()
+            == vec![
+                ("action".to_string(), Value::Str("deny".into())),
+                ("status".to_string(), Value::Int(500)),
+                ("reason".to_string(), Value::Str("agent error".into())),
+            ]
+}
+
+/// The frames of `sid`, read up to and including the one that ends it
+/// (a VERDICT with FIN, or a BODY with LAST), then a PING round trip
+/// that proves no frame for `sid` follows.
+async fn sid_frames(c: &mut DuplexStream, sid: u64) -> Vec<Frame> {
+    let mut buf = Vec::new();
+    let mut out: Vec<Frame> = Vec::new();
+    let mut ended = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !ended || !buf.is_empty() {
+            let n = c.read_buf(&mut buf).await.unwrap();
+            assert!(n > 0, "conn closed after {} frames of sid {sid}", out.len());
+            for f in feed(&mut buf).unwrap() {
+                if f.sid != sid {
+                    continue;
+                }
+                assert!(!ended, "frame type {} for sid {sid} after its end", f.typ);
+                ended = (f.typ == FT_VERDICT && f.flags & FL_FIN != 0)
+                    || (f.typ == FT_BODY && f.flags & FL_BODY_LAST != 0);
+                out.push(f);
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out after {} frames of sid {sid}", out.len()));
+    for f in settle(c).await {
+        assert_ne!(
+            f.sid, sid,
+            "frame type {} for sid {sid} after its end",
+            f.typ
+        );
+    }
+    out
+}
+
+/// `frames` are a streamed replacement of `body`: a VERDICT with flags
+/// 0 and fid 0 that carries `body-stream` and neither `req-body` nor
+/// `res-body`, then BODY frames fid 1..n, flags 0 but LAST|FIN on the
+/// last one, every frame within `limit`, the payloads `body`.
+fn check_streamed(frames: &[Frame], body: &[u8], limit: usize) {
+    assert!(
+        frames.len() >= 2,
+        "{} frames, want a VERDICT and BODY frames",
+        frames.len()
+    );
+    let v = &frames[0];
+    assert_eq!(v.typ, FT_VERDICT);
+    assert_eq!((v.flags, v.fid), (0, 0), "VERDICT flags and fid");
+    assert_eq!(kv(v, "body-stream"), Some(Value::Uint(1)));
+    assert_eq!(kv(v, "action"), Some(Value::Str("allow".into())));
+    assert!(
+        kv(v, "req-body").is_none() && kv(v, "res-body").is_none(),
+        "VERDICT inlines the body"
+    );
+    assert!(
+        frame_size(v) <= limit,
+        "VERDICT {} bytes > cap {limit}",
+        frame_size(v)
+    );
+    let mut got = Vec::new();
+    let n = frames.len() - 1;
+    for (i, f) in frames[1..].iter().enumerate() {
+        assert_eq!(f.typ, FT_BODY, "frame {}", i + 1);
+        assert_eq!(f.fid, i as u64 + 1, "BODY {} fid", i + 1);
+        let want = if i + 1 == n { FL_BODY_LAST | FL_FIN } else { 0 };
+        assert_eq!(f.flags, want, "BODY {} flags", i + 1);
+        assert!(
+            frame_size(f) <= limit,
+            "BODY {} is {} bytes > cap {limit}",
+            i + 1,
+            frame_size(f)
+        );
+        got.extend_from_slice(&f.payload);
+    }
+    assert_eq!(got.len(), body.len(), "streamed length");
+    assert!(got == body, "streamed bytes differ");
+}
+
+/// Answers every stream with what its function makes of the request.
+struct Fixed<F>(F);
+
+#[async_trait]
+impl<F> AgentHandler for Fixed<F>
+where
+    F: Fn(&Request) -> Verdict + Send + Sync + 'static,
+{
+    async fn handle(&self, req: &Request) -> Verdict {
+        (self.0)(req)
+    }
+}
+
+/// [`Fixed`] from `early_verdict`; `handle` must not run.
+struct EarlyFixed<F>(F);
+
+#[async_trait]
+impl<F> AgentHandler for EarlyFixed<F>
+where
+    F: Fn(&Request) -> Verdict + Send + Sync + 'static,
+{
+    async fn handle(&self, _req: &Request) -> Verdict {
+        Verdict::deny(500, "handle must not run")
+    }
+
+    async fn early_verdict(&self, req: &Request) -> Option<Verdict> {
+        Some((self.0)(req))
+    }
+}
+
+/// An allow with `body_stream` streams the stream kind's body field:
+/// `req_body` on an http-request stream, `res_body` on an http-response
+/// stream. The first chunk budget is the cap less the BODY header of
+/// sid 1, fid 1: a body of exactly that size is one frame of the cap.
+#[tokio::test]
+async fn body_stream_sends_body_frames() {
+    let limit = DEFAULT_MAX_FRAME as usize;
+    let budget = limit - frame_header_len(1, 1);
+    for msg in BLOCKING {
+        let resp = msg == "http-response";
+        for n in [0, 1, budget - 1, budget, budget + 1, 2 * budget, 1 << 20] {
+            let mut c = spawn_conn(Fixed(move |_: &Request| streamed(resp, pattern(n))));
+            handshake(&mut c).await;
+            send(&mut c, &open_notify(msg, 1, "/", 0, &[])).await;
+            let fs = sid_frames(&mut c, 1).await;
+            check_streamed(&fs, &pattern(n), limit);
+            if n == budget {
+                assert_eq!(frame_size(&fs[1]), limit, "{msg}: one-chunk BODY");
+            }
+            if n <= budget {
+                assert_eq!(fs.len(), 2, "{msg}/{n}: one BODY frame");
+            }
+        }
+    }
+}
+
+/// A `max_frame` below the default lowers the chunk size: the agent
+/// announced it, so the negotiated max-frame-size is that.
+#[tokio::test]
+async fn body_stream_honours_max_frame() {
+    let mut srv = server_with(
+        Fixed(|_: &Request| streamed(false, pattern(10000))),
+        256,
+        None,
+    );
+    srv.max_frame = 4096;
+    let (mut c, _) = spawn_server(srv);
+    handshake(&mut c).await;
+    send(&mut c, &req_notify(1, "/", 0)).await;
+    let fs = sid_frames(&mut c, 1).await;
+    check_streamed(&fs, &pattern(10000), 4096);
+    assert_eq!(fs.len(), 4, "VERDICT + 3 BODY");
+}
+
+/// A `max_frame` above the default is clamped to it (the engine's
+/// max-frame-size is [`DEFAULT_MAX_FRAME`]), and one below the engine's
+/// minimum, [`MIN_MAX_FRAME`], is raised to it.
+#[tokio::test]
+async fn body_stream_frame_cap_bounds() {
+    for (max_frame, limit) in [
+        (65536u32, DEFAULT_MAX_FRAME as usize),
+        (512, MIN_MAX_FRAME as usize),
+    ] {
+        // exactly two full frames at sid 1, fid 1 and 2
+        let n = 2 * (limit - frame_header_len(1, 1));
+        let mut srv = server_with(
+            Fixed(move |_: &Request| streamed(false, pattern(n))),
+            256,
+            None,
+        );
+        srv.max_frame = max_frame;
+        let (mut c, _) = spawn_server(srv);
+        handshake(&mut c).await;
+        send(&mut c, &req_notify(1, "/", 0)).await;
+        let fs = sid_frames(&mut c, 1).await;
+        check_streamed(&fs, &pattern(n), limit);
+        assert_eq!(fs.len(), 3, "{max_frame}: VERDICT + 2 BODY");
+        for f in &fs[1..] {
+            assert_eq!(frame_size(f), limit, "{max_frame}: BODY fid {}", f.fid);
+        }
+    }
+}
+
+/// The chunk budget counts the sid and fid varints: a sid of two or
+/// three varint bytes (the engine's sids pass 127 after 64 streams on a
+/// conn) leaves that much less room, so a body of exactly the budget
+/// is one frame of exactly the cap, and one byte more is two frames.
+#[tokio::test]
+async fn body_stream_budget_counts_sid_varint() {
+    let limit = DEFAULT_MAX_FRAME as usize;
+    for sid in [129u64, 16385] {
+        let budget = limit - frame_header_len(sid, 1);
+        for (n, bodies) in [(budget, 1), (budget + 1, 2)] {
+            let mut c = spawn_conn(Fixed(move |_: &Request| streamed(false, pattern(n))));
+            handshake(&mut c).await;
+            send(&mut c, &req_notify(sid, "/", 0)).await;
+            let fs = sid_frames(&mut c, sid).await;
+            check_streamed(&fs, &pattern(n), limit);
+            assert_eq!(fs.len(), 1 + bodies, "sid {sid}, {n} bytes");
+            if bodies == 1 {
+                assert_eq!(frame_size(&fs[1]), limit, "sid {sid}: one-chunk BODY");
+            }
+        }
+    }
+}
+
+/// The chunk budget shrinks by one byte once the fid needs a two-byte
+/// varint (fid 128 on): with the smallest cap a body spans ~140
+/// frames, every one but the last exactly the cap.
+#[tokio::test]
+async fn body_stream_budget_counts_fid_varint() {
+    let limit = MIN_MAX_FRAME as usize;
+    let n = 140 * 1000;
+    let mut srv = server_with(
+        Fixed(move |_: &Request| streamed(false, pattern(n))),
+        256,
+        None,
+    );
+    srv.max_frame = limit as u32;
+    let (mut c, _) = spawn_server(srv);
+    handshake(&mut c).await;
+    send(&mut c, &req_notify(1, "/", 0)).await;
+    let fs = sid_frames(&mut c, 1).await;
+    check_streamed(&fs, &pattern(n), limit);
+    assert!(fs.len() >= 130, "{} frames, want fids past 127", fs.len());
+    for f in &fs[1..fs.len() - 1] {
+        assert_eq!(
+            f.payload.len(),
+            limit - frame_header_len(1, f.fid),
+            "BODY fid {}",
+            f.fid
+        );
+    }
+}
+
+/// An early verdict streams the same way.
+#[tokio::test]
+async fn body_stream_early_verdict() {
+    let mut c = spawn_conn(EarlyFixed(|_: &Request| streamed(false, pattern(40000))));
+    handshake(&mut c).await;
+    send(&mut c, &req_notify(1, "/", FL_NOTIFY_HAS_BODY)).await;
+    let fs = sid_frames(&mut c, 1).await;
+    check_streamed(&fs, &pattern(40000), DEFAULT_MAX_FRAME as usize);
+}
+
+/// Without `body_stream` a verdict encodes as before: one VERDICT with
+/// FIN, the body fields inline.
+#[tokio::test]
+async fn verdict_without_body_stream_unchanged() {
+    fn make() -> Verdict {
+        Verdict {
+            req_body: Some(b"rb".to_vec()),
+            res_body: Some(Vec::new()),
+            req_args: Some(String::new()),
+            set_headers: vec![("a".into(), "b".into())],
+            reason: Some("x".into()),
+            score: Some(3),
+            ..Verdict::allow()
+        }
+    }
+    for msg in BLOCKING {
+        let mut c = spawn_conn(Fixed(|_: &Request| make()));
+        handshake(&mut c).await;
+        send(&mut c, &open_notify(msg, 1, "/", 0, &[])).await;
+        let fs = sid_frames(&mut c, 1).await;
+        assert_eq!(fs.len(), 1, "{msg}: one VERDICT");
+        let f = &fs[0];
+        assert_eq!((f.typ, f.flags, f.fid), (FT_VERDICT, FL_FIN, 0), "{msg}");
+        assert_eq!(f.payload, make().marshal(), "{msg}");
+    }
+}
+
+/// `body_stream` with the stream kind's body field unset is a handler
+/// bug: answered deny 500 "agent error" (never ABORT). The other
+/// kind's field does not count.
+#[tokio::test]
+async fn body_stream_without_body_is_agent_error() {
+    for msg in BLOCKING {
+        let resp = msg == "http-response";
+        let mut c = spawn_conn(Fixed(move |_: &Request| streamed(!resp, b"x".to_vec())));
+        handshake(&mut c).await;
+        send(&mut c, &open_notify(msg, 1, "/", 0, &[])).await;
+        let fs = sid_frames(&mut c, 1).await;
+        assert_eq!(fs.len(), 1, "{msg}: one VERDICT");
+        assert_eq!(fs[0].flags, FL_FIN, "{msg}");
+        assert!(is_agent_error(&fs[0]), "{msg}");
+    }
+}
+
+/// Where the engine reads no BODY frames (an async step, a tap, or a
+/// verdict other than allow) the flag and the stream kind's body field
+/// are dropped, so a large body never lands inline in the VERDICT.
+#[tokio::test]
+async fn body_stream_dropped_where_not_streamed() {
+    fn big() -> Vec<u8> {
+        pattern(1 << 20)
+    }
+    type Make = fn(&Request) -> Verdict;
+    let cases: [(&str, &str, u32, &str, Make); 4] = [
+        (
+            "async request",
+            "http-request",
+            FL_NOTIFY_ASYNC,
+            "allow",
+            |_| streamed(false, big()),
+        ),
+        ("response tap", "http-response", TAP, "allow", |_| {
+            streamed(true, big())
+        }),
+        ("deny request", "http-request", 0, "deny", |_| Verdict {
+            body_stream: true,
+            req_body: Some(big()),
+            ..Verdict::deny(403, "no")
+        }),
+        ("redirect response", "http-response", 0, "redirect", |_| {
+            Verdict {
+                action: "redirect".into(),
+                location: Some("/x".into()),
+                body_stream: true,
+                res_body: Some(big()),
+                ..Default::default()
+            }
+        }),
+    ];
+    for (name, msg, flags, action, make) in cases {
+        let mut c = spawn_conn(Fixed(make));
+        handshake(&mut c).await;
+        send(&mut c, &open_notify(msg, 1, "/", flags, &[])).await;
+        if flags & FL_NOTIFY_HAS_BODY != 0 {
+            // a tap copies the body; `handle` runs at LAST
+            send(&mut c, &body(1, FL_BODY_LAST, 0, b"b")).await;
+        }
+        let fs = sid_frames(&mut c, 1).await;
+        assert_eq!(fs.len(), 1, "{name}: one VERDICT");
+        let f = &fs[0];
+        assert_eq!((f.typ, f.flags), (FT_VERDICT, FL_FIN), "{name}");
+        for field in ["body-stream", "req-body", "res-body"] {
+            assert!(kv(f, field).is_none(), "{name}: VERDICT carries {field}");
+        }
+        assert_eq!(kv(f, "action"), Some(Value::Str(action.into())), "{name}");
+        assert!(
+            frame_size(f) <= DEFAULT_MAX_FRAME as usize,
+            "{name}: VERDICT over the cap"
+        );
+    }
+}
+
+/// Answers a stream once both streams of
+/// [`body_stream_concurrent_streams`] are in `handle`, streaming the
+/// body its uri names.
+struct Paired(tokio::sync::Barrier);
+
+#[async_trait]
+impl AgentHandler for Paired {
+    async fn handle(&self, req: &Request) -> Verdict {
+        self.0.wait().await;
+        streamed(false, paired_body(req.get("uri").unwrap_or("")))
+    }
+}
+
+fn paired_body(uri: &str) -> Vec<u8> {
+    if uri == "/a" {
+        pattern(300000)
+    } else {
+        vec![b'z'; 200000]
+    }
+}
+
+/// Two streams replacing at once on one conn: each verdict's frames go
+/// to the writer as one message, so a sid's frames are contiguous, in
+/// order and complete, and nothing follows them.
+#[tokio::test]
+async fn body_stream_concurrent_streams() {
+    let mut c = spawn_conn(Paired(tokio::sync::Barrier::new(2)));
+    handshake(&mut c).await;
+    send(&mut c, &req_notify(1, "/a", 0)).await;
+    send(&mut c, &req_notify(3, "/b", 0)).await;
+    let mut buf = Vec::new();
+    let mut per: std::collections::HashMap<u64, Vec<Frame>> = Default::default();
+    let mut order: Vec<u64> = Vec::new(); // sid of each run of frames
+    let mut done = 0;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while done < 2 {
+            let n = c.read_buf(&mut buf).await.unwrap();
+            assert!(n > 0, "conn closed");
+            for f in feed(&mut buf).unwrap() {
+                done += (f.typ == FT_BODY && f.flags & FL_BODY_LAST != 0) as usize;
+                if order.last() != Some(&f.sid) {
+                    order.push(f.sid);
+                }
+                per.entry(f.sid).or_default().push(f);
+            }
+        }
+    })
+    .await
+    .expect("timed out");
+    assert_eq!(order.len(), 2, "frames of sids {order:?} interleave");
+    assert!(buf.is_empty(), "bytes after the second LAST");
+    for f in settle(&mut c).await {
+        assert!(
+            f.sid != 1 && f.sid != 3,
+            "frame type {} for sid {} after its end",
+            f.typ,
+            f.sid
+        );
+    }
+    check_streamed(&per[&1], &paired_body("/a"), DEFAULT_MAX_FRAME as usize);
+    check_streamed(&per[&3], &paired_body("/b"), DEFAULT_MAX_FRAME as usize);
+}
+
+/// The writer sends a message alone in the queue as it is and queued
+/// messages as one batch, past its batch buffer's capacity too: byte
+/// for byte and in order, either way.
+#[tokio::test]
+async fn writer_sends_lone_messages_and_batches_in_order() {
+    let (mut client, server) = tokio::io::duplex(1 << 20);
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let (stx, _srx) = tokio::sync::oneshot::channel();
+    // queued before the writer starts: one batch over WRITE_BATCH
+    let batch: Vec<Vec<u8>> = (0..4u8).map(|i| vec![i; 50_000]).collect();
+    for m in &batch {
+        tx.send(m.clone()).unwrap();
+    }
+    tokio::spawn(writer(server, rx, stx));
+    let mut got = vec![0; 200_000];
+    client.read_exact(&mut got).await.unwrap();
+    assert!(got == batch.concat(), "batch bytes differ");
+    for lone in [pattern(300_000), b"small".to_vec()] {
+        tx.send(lone.clone()).unwrap();
+        let mut got = vec![0; lone.len()];
+        client.read_exact(&mut got).await.unwrap();
+        assert!(got == lone, "lone message bytes differ");
+    }
 }
