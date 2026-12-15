@@ -62,6 +62,18 @@ location / {
 Result: `POST /preview` with any payload reaches upstream as
 `REWRITTEN-BY-AGENT` with a corrected `Content-Length`.
 
+A verdict is one frame (16 KiB by default), so a larger replacement
+goes as a body stream. In the Go and Rust SDKs set `BodyStream`
+(`body_stream`) on the allow, with the bytes in `ReqBody` (`req_body`),
+or in `ResBody` (`res_body`) on an `http-response` stream (§5); the SDK
+sends them as BODY frames after the VERDICT. The replacement must fit
+`xngin_body_max` (`xngin_res_body_max` for a response), else the engine
+answers 503.
+
+```go
+return &xngin.Verdict{Action: "allow", BodyStream: true, ReqBody: big}, nil
+```
+
 ## 3. Response headers (res-hdr-set / res-hdr-unset)
 
 Stamp headers on the downstream response, or strip leaky ones — no
@@ -131,6 +143,7 @@ Semantics:
   so `close` still yields 503).
 - Requires the agent to negotiate capability bit 8 (`CAP_RESP`); agents
   without it are skipped and responses pass through.
+- A replacement larger than one frame goes as a body stream (§2).
 
 ## 6. JA4 fingerprinting (ja4-fp agent)
 

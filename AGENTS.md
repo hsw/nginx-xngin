@@ -8,6 +8,8 @@
 - `ssl-fingerprint/` — standalone patch-free JA4/h2 fingerprint .so
   pair (phuslu/nginx-ssl-fingerprint parity minus JA3); see gotchas
 - `agents/go/` — xngin-go SDK + `cmd/edge-guard` (ACL + rate-limit agent)
+  + `internal/bodystreamagent` (test helper for
+  `test/cases/test_sdk_body_stream.py`)
 - `agents/rust/` — xngin-rs SDK + `examples/mini_waf.rs` (regex WAF
   agent) + `examples/crs_waf/` (OWASP CRS agent via zentinel-modsec;
   per-vhost rulesets selected by `xngin_var waf_profile`) +
@@ -17,7 +19,9 @@
   `--check-config` checks a start's flags; `metrics.rs` = Prometheus
   collector + blocking `/metrics` server; see its README) +
   `examples/sink_gate.rs` (body-sink deny/panic example; fixture for
-  `test/cases/test_sdk_sink.py`). Tests:
+  `test/cases/test_sdk_sink.py`) + `examples/body_stream_agent.rs`
+  (test helper for `test/cases/test_sdk_body_stream.py`, with the Go
+  twin `agents/go/internal/bodystreamagent`). Tests:
   `tests/leak_watch_*.rs` (include the example's modules by
   `#[path]`), `tests/server_stats.rs` (`ServerStats` through a real
   `Server::listen`), shared fixtures in `tests/common/` (`tls.rs`:
@@ -946,6 +950,12 @@ python3 -m pytest test/cases -q
   so the test hands tshark memfd fds. CI runs the runner image's distro tshark (its
   version is in the `tshark -v` log line): 4.2/Lua 5.2 is covered only
   while that image ships 4.2; past that, `luac -p` 5.2 is the guard.
+- A `body-stream` VERDICT goes out WITHOUT FIN — FIN means no more
+  frames on the stream (SPEC §3.3); the SDKs put `LAST|FIN` on the last
+  BODY frame. `stub_agent.py` sets FIN on the VERDICT and works only
+  because the engine ignores FIN: don't copy it. The Go SDK applies
+  the rules to a copy of the handler's verdict: a handler may return
+  one shared `*Verdict` from many goroutines.
 
 ## dist pipeline (packaging/)
 Local cell repro: `docker run --rm -v $PWD:/src:ro -v /tmp/out:/out

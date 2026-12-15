@@ -273,9 +273,11 @@ SHOULD treat either as a deny signal.
 
 In the agent→engine direction, BODY frames carry a streamed replacement
 body after a `body-stream` VERDICT (§4.3): the stream stays open, the
-agent streams the new body, and `LAST` applies it. A replacement of a
-held response that never reaches `LAST` gets the fail-close `503`,
-whatever `xngin_fail` says (§6).
+agent streams the new body, and `LAST` applies it. The `body-stream`
+VERDICT does not carry FIN (§3.3: more frames follow); the final BODY
+frame carries `LAST` (and FIN). The engine ignores FIN on agent frames.
+A replacement of a held response that never reaches `LAST` gets the
+fail-close `503`, whatever `xngin_fail` says (§6).
 
 With `xngin_body_inspect on` the engine dispatches the `http-request`
 NOTIFY as soon as the request headers are parsed — while the client
