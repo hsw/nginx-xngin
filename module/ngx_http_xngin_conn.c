@@ -907,6 +907,10 @@ ngx_http_xngin_conn_queue(ngx_http_xngin_conn_t *c, u_char type,
     flen += len;
     hlen = ngx_xnap_varint_len(flen);
 
+    if (sid && XNGIN_FAULT_HIT(CONN_QUEUE, type | tap)) {
+        return NGX_ERROR;
+    }
+
     pkt = ngx_http_xngin_pkt_get(c, hlen + flen);
     if (pkt == NULL) {
         return NGX_ERROR;
@@ -1077,6 +1081,10 @@ ngx_http_xngin_conn_queue_ref(ngx_http_xngin_conn_t *c, u_char type,
     flen += len;
     hlen = ngx_xnap_varint_len(flen);
 
+    if (sid && XNGIN_FAULT_HIT(CONN_QUEUE_REF, type)) {
+        return NGX_ERROR;
+    }
+
     pkt = ngx_http_xngin_pkt_get(c, hlen + flen - len);
     if (pkt == NULL) {
         return NGX_ERROR;
@@ -1228,6 +1236,10 @@ ngx_http_xngin_conn_pkt_reserve(ngx_http_xngin_conn_t *c, size_t cap,
     ngx_xnap_pkt_t *pkt;
 
     if (c->down || c->pc.connection == NULL) {
+        return NULL;
+    }
+
+    if (XNGIN_FAULT_HIT(PKT_RESERVE, 0)) {
         return NULL;
     }
 

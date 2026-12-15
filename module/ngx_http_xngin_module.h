@@ -23,6 +23,9 @@
 #define XNGIN_POST_REQUEST_DUPS  0
 #endif
 
+/* the element count of an array */
+#define XNAP_NELTS(a)  (sizeof(a) / sizeof((a)[0]))
+
 /* a resolver with configured servers: nginx keeps them in an array,
    Angie in a linked list.  Angie gives a location without `resolver`
    one built from the literal `conf`, which reads /etc/resolv.conf: its
@@ -58,6 +61,62 @@ typedef ngx_http_core_loc_conf_t  ngx_http_xngin_loc_t;
 #if (NGX_SSL)
 #include <ngx_event_openssl.h>
 #endif
+
+
+/*
+ * Fault hook, for tests of failure paths.  Compiled in only by
+ * -DXNGIN_FAULT (the coverage and ASan CI lanes): otherwise
+ * XNGIN_FAULT_HIT() is 0 and nothing of the hook is left in the .so.
+ *
+ *     XNGIN_FAULT=<site>[@<frame>]:<n>[,...]
+ *
+ * in the environment (nginx.conf needs `env XNGIN_FAULT;`), read once
+ * per worker at init_process.  An entry counts the hits of its site in
+ * that worker and fires at the n-th one only (n >= 1); entries of one
+ * site count independently, so "conn_queue:1,conn_queue:2" fails the
+ * first two, and two entries that match one hit both fire.  Every
+ * fired entry logs "xngin: fault <site> injected" at WARN: a test
+ * asserts the line, or a fault that never fired passes.  An invalid
+ * entry (an empty one too: ",," or a trailing comma) and every entry
+ * past the 8th in the list, valid or not, is logged at ALERT and
+ * ignored.  Sites:
+ *
+ *   pkt_reserve        conn_pkt_reserve() returns NULL: the encode-in-
+ *                      place pkt of a request or response NOTIFY
+ *   conn_queue         conn_queue() returns NGX_ERROR, as on a failed
+ *                      pkt allocation.  Only stream frames count (sid
+ *                      not 0): ENGINE_HELLO and PONG never consume a
+ *                      hit (PING is queued by conn_queue_head, no
+ *                      site).  "@<frame>" counts one frame type only:
+ *                      notify, body or abort, or tap-body, tap-abort
+ *                      for a response tap's frames.  Frames queued by
+ *                      conn_pkt_commit (a NOTIFY's fast path, a tap's
+ *                      filled BODY) or conn_queue_ref never get here
+ *   conn_queue_ref     conn_queue_ref() returns NGX_ERROR, as on a
+ *                      failed pkt allocation: the zero-copy BODY data
+ *                      frames of a request body read into one buffer
+ *                      and of a held response.  Stream frames only;
+ *                      "@<frame>" as for conn_queue.  An empty frame
+ *                      goes to conn_queue and counts there
+ */
+#if (XNGIN_FAULT)
+
+/* site indexes: ngx_http_xngin_fault_sites[] (module.c) names each */
+#define XNGIN_FAULT_PKT_RESERVE        0
+#define XNGIN_FAULT_CONN_QUEUE         1
+#define XNGIN_FAULT_CONN_QUEUE_REF     2
+
+#define XNGIN_FAULT_HIT(site, frame)                                         \
+    ngx_http_xngin_fault_hit(XNGIN_FAULT_ ## site, frame)
+
+ngx_uint_t ngx_http_xngin_fault_hit(ngx_uint_t site, ngx_uint_t frame);
+
+#else
+
+#define XNGIN_FAULT_HIT(site, frame)  0
+
+#endif
+
 
 #define XNAP_VERSION 2
 

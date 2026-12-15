@@ -99,6 +99,11 @@ jobs:
                       --with-threads --with-file-aio --with-debug \
                       --prefix=$PWD/../install
           make -j"$(nproc)" && make install
+          # a build without -DXNGIN_FAULT carries none of the fault hook
+          if grep -qa 'xngin: fault' objs/ngx_http_xngin_module.so; then
+            echo "::error::fault hook strings in a release build"
+            exit 1
+          fi
       - run: pip install pytest pytest-xdist brotli zstandard h2
       # the example agents, built before the tests; the Rust build is
       # cached (see the action)
@@ -234,13 +239,14 @@ jobs:
             echo "**HTTP/3 not measured:** the runner's OpenSSL (${ossl:-version unknown}) has no QUIC TLS API (needs 3.5.1+), so this build has no \`--with-http_v3_module\`." >> "$GITHUB_STEP_SUMMARY"
           fi
           # threads, file AIO and debug as in the integration job:
-          # the tests that need them skip otherwise
+          # the tests that need them skip otherwise.  -DXNGIN_FAULT:
+          # the module's fault hook (module.h), for the fault tests
           ./configure --add-dynamic-module=$GITHUB_WORKSPACE/module \
                       --with-http_ssl_module --with-http_v2_module $v3 \
                       --with-http_slice_module \
                       --with-http_auth_request_module \
                       --with-threads --with-file-aio --with-debug \
-                      --with-cc-opt='--coverage -O0 -g' \
+                      --with-cc-opt='--coverage -O0 -g -DXNGIN_FAULT' \
                       --with-ld-opt='--coverage' \
                       --prefix=$PWD/../install
           make -j"$(nproc)" && make install
@@ -292,6 +298,8 @@ jobs:
   # memcpy(dst, NULL, 0) for empty strings (e.g. proxy vars.uri). The
   # module objects are rebuilt with that check on, so the same UB in
   # module code still fails the job.
+  # -DXNGIN_FAULT compiles in the module's fault hook (module.h): the
+  # fault tests run here and in the coverage job only.
   # image_filter (libgd) and gunzip are built here only: the tests of a
   # filter that finalizes a tapped response mid-body (image_filter) and
   # of gunzip under the tap skip in the other jobs.
@@ -326,7 +334,7 @@ jobs:
                       --with-http_image_filter_module \
                       --with-http_gunzip_module \
                       --with-debug \
-                      --with-cc-opt='-fsanitize=address,undefined -fno-sanitize=alignment -fno-sanitize=nonnull-attribute -DNGX_DEBUG_PALLOC=1 -fno-omit-frame-pointer -g' \
+                      --with-cc-opt='-fsanitize=address,undefined -fno-sanitize=alignment -fno-sanitize=nonnull-attribute -DNGX_DEBUG_PALLOC=1 -DXNGIN_FAULT -fno-omit-frame-pointer -g' \
                       --with-ld-opt='-fsanitize=address,undefined' \
                       --prefix=$PWD/../install
           make -j"$(nproc)" && make install
