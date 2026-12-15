@@ -1997,12 +1997,17 @@ ngx_http_xngin_timeout(ngx_event_t *ev)
         return;
     }
 
-    if (ctx->body_stream && !ctx->body_read && !ctx->repl_wait) {
+    if ((ctx->body_stream || ctx->stream_failed)
+        && !ctx->body_read && !ctx->repl_wait)
+    {
         /* the step timer bounds the verdict wait, not the upload —
            client_body_timeout already bounds the read.  The agent is
            still being fed BODY frames; leave the stream live and let
            body_post arm the real verdict timer when the read ends,
-           instead of failing an upload for being slow. */
+           instead of failing an upload for being slow.  A stream lost
+           before its body's LAST waits the same way: the body can't be
+           replayed on another conn, so it is never retried — body_post
+           applies the fail policy once the upload is in. */
         return;
     }
 

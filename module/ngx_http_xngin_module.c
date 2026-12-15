@@ -3242,9 +3242,12 @@ ngx_http_xngin_advance(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
 
         if (!ctx->async) {
             /*
-             * Bound the whole upload+verdict window: a timeout during
-             * body_stream flags stream_failed and body_post resolves the
-             * request — the body can't be replayed on a fresh conn.
+             * The step timer bounds the verdict wait, not the upload
+             * (client_body_timeout does): it never retries while the
+             * body still streams to the agent (before its LAST).  A
+             * stream lost then flags stream_failed and body_post
+             * resolves the request by the fail policy — the body can't
+             * be replayed on a fresh conn.
              * block_reading, not test_reading: test_reading 499s a
              * half-closed client even under ignore_client_abort (a FIN
              * can't be told from a close), while a truly dead client
@@ -3337,10 +3340,10 @@ ngx_http_xngin_body_post(ngx_http_request_t *r)
         ngx_str_set(&ctx->error, "down");
         ctx->cache_status = XNAP_CACHE_BYPASS;
 
-        if (ctx->status != NGX_DECLINED) {
-            ctx->own_resp = 1;
-            ctx->terminal = 1;
-        }
+        /* the policy decides alone: a pass must not keep a terminal
+           answer marked, or terminal would finalize NGX_DECLINED */
+        ctx->own_resp = (ctx->status != NGX_DECLINED);
+        ctx->terminal = ctx->own_resp;
     }
 
     /*
