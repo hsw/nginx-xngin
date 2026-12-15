@@ -75,7 +75,8 @@ type Verdict struct {
 	SetHeaders  map[string]string // applied to upstream request
 	UnsetHeader []string
 	// ReqBody replaces the request body forwarded upstream (non-nil to
-	// send; requires the engine captured the body).
+	// send; requires the engine captured the body). With BodyStream on
+	// an http-request stream it is streamed as BODY frames instead.
 	ReqBody []byte
 	// ReqURI rewrites the request target forwarded upstream:
 	// "/path[?args]" in escaped form, applied like nginx's
@@ -91,14 +92,36 @@ type Verdict struct {
 	ResHeaders map[string]string
 	// ResUnsetHeaders removes client-bound response headers.
 	ResUnsetHeaders []string
-	// ResBody replaces the response body (non-nil to send).
+	// ResBody replaces the response body (non-nil to send). With
+	// BodyStream on an http-response stream it is streamed as BODY
+	// frames instead.
 	ResBody  []byte
 	Vars     map[string]string // exposed as $xngin_<name>
 	CacheTTL uint32            // >0 lets engine cache this verdict
-	// BodyStream asks the engine to keep the decision stream open so the
-	// agent can stream a replacement body back via BODY frames on the
-	// same sid (terminated by FL_BODY_LAST). Replaces ResBody/ReqBody
-	// for payloads larger than one frame.
+	// BodyStream sends the replacement body as BODY frames after the
+	// VERDICT instead of inline in it: the path for a replacement
+	// larger than one frame. On an allow the SDK takes the body from
+	// ReqBody on an http-request stream and from ResBody on an
+	// http-response stream, leaves that field out of the VERDICT, and
+	// sends the bytes in frames within max-frame-size, LAST on the
+	// final one (an empty body is one empty LAST frame). The body is
+	// copied once into the frames. With that field nil the verdict is a
+	// handler bug: the SDK logs it (Server.Logger) and answers
+	// Deny(500, "agent error"), as for a failed callback. On an async
+	// step or a response tap, and on a verdict other than allow, the
+	// engine reads no BODY frames: the SDK drops the flag and that
+	// field there.
+	//
+	// The engine applies the replacement only when it fits
+	// xngin_body_max (request) or xngin_res_body_max (response), 64 KiB
+	// by default — over it the engine sends ABORT and answers 503 — and
+	// on the request stream only under xngin_body_replace on (the
+	// default; off passes the original). The request stream needs
+	// xngin_body_inspect on and a request with a body, otherwise the
+	// engine answers 503 (the verdict voided the original); the
+	// response stream needs xngin_response on. An ABORT from the
+	// engine mid-replacement needs nothing from the handler: the engine
+	// drops the remaining frames.
 	BodyStream bool
 	Reason     string
 	Score      int64
@@ -427,22 +450,41 @@ func newWriteQueue(c net.Conn) *writeQueue {
 	return q
 }
 
-func (q *writeQueue) enqueue(b []byte) {
+// enqueue queues one frame; an uncontended producer writes it inline.
+func (q *writeQueue) enqueue(b []byte) { q.push(b, nil) }
+
+// enqueueAll queues bufs as one batch: no other producer's frame lands
+// between them. Like enqueue, an uncontended producer writes them
+// inline, here as one ordered net.Buffers write.
+func (q *writeQueue) enqueueAll(bufs [][]byte) { q.push(nil, bufs) }
+
+// push queues one frame b (batch nil) or a batch, the convention of
+// write; enqueue passes b alone so its hot path allocates no slice.
+func (q *writeQueue) push(b []byte, batch [][]byte) {
 	q.mu.Lock()
 	if q.closed {
 		q.mu.Unlock()
-		marshalPool.Put(b[:0])
+		if batch == nil {
+			marshalPool.Put(b[:0])
+		}
+		for _, b := range batch {
+			marshalPool.Put(b[:0])
+		}
 		return
 	}
 	if len(q.queue) == 0 && !q.writing {
-		// fast path: take the claim and write inline — the frame is
+		// fast path: take the claim and write inline — the frames are
 		// ordered first because the queue is empty.
 		q.writing = true
 		q.mu.Unlock()
-		q.write(b, nil)
+		q.write(b, batch)
 		return
 	}
-	q.queue = append(q.queue, b)
+	if batch == nil {
+		q.queue = append(q.queue, b)
+	} else {
+		q.queue = append(q.queue, batch...)
+	}
 	q.mu.Unlock()
 	select {
 	case q.wake <- struct{}{}:
@@ -780,7 +822,7 @@ func (s *Server) streamTask(st *streamState, sid uint64, hasBody bool,
 				st.cancel()
 				wg.Done()
 			}()
-			s.sendVerdict(wq, sid, agentError())
+			s.sendVerdict(wq, sid, st.req, agentError())
 		}()
 		if s.Logger == nil {
 			// panicText may call the panic value's Error method: not
@@ -819,7 +861,7 @@ func (s *Server) runStream(st *streamState, sid uint64, hasBody bool,
 				st.decided = true
 				delete(streams, sid)
 				mu.Unlock()
-				s.sendVerdict(wq, sid, v)
+				s.sendVerdict(wq, sid, st.req, v)
 				return
 			}
 		}
@@ -855,7 +897,7 @@ func (s *Server) handleStream(st *streamState, sid uint64,
 	if v == nil {
 		v = Allow()
 	}
-	s.sendVerdict(wq, sid, v)
+	s.sendVerdict(wq, sid, st.req, v)
 }
 
 // ControlOp is an agent-pushed engine control action (CONTROL frame,
@@ -941,17 +983,102 @@ func (s *Server) PushControl(op ControlOp) error {
 	return nil
 }
 
-func (s *Server) sendVerdict(wq *writeQueue, sid uint64, v *Verdict) {
+// sendVerdict answers stream sid, whose NOTIFY was req, with v. A
+// BodyStream verdict goes out as the VERDICT without FIN, then its
+// body as BODY frames (bodyStream, bodyFrames), all queued as one
+// batch (enqueueAll): in order, back-to-back, with no other frame
+// between them.
+func (s *Server) sendVerdict(wq *writeQueue, sid uint64, req *Request,
+	v *Verdict) {
+	var body []byte
+	if v.BodyStream {
+		v, body = s.bodyStream(sid, req, v)
+	}
 	payload, err := v.marshalInto(marshalPool.Get().([]byte)[:0])
 	if err != nil {
 		payload = append(payload[:0],
 			KVPairs(Pair{"action", "deny"},
 				Pair{"status", int32(500)})...)
+		body = nil
 	}
-	buf := marshalBuf(&Frame{Type: FrameVerdict, Flags: FlagFin,
+	flags := uint32(FlagFin)
+	if body != nil {
+		// BODY frames follow: FIN goes on the last of them
+		flags = 0
+	}
+	buf := marshalBuf(&Frame{Type: FrameVerdict, Flags: flags,
 		SID: sid, Payload: payload})
 	marshalPool.Put(payload[:0])
-	wq.enqueue(buf)
+	if body == nil {
+		wq.enqueue(buf)
+		return
+	}
+	wq.enqueueAll(bodyFrames([][]byte{buf}, sid, body, s.frameCap()))
+}
+
+// bodyStream applies the BodyStream rules to v for a stream whose
+// NOTIFY was req. It returns the verdict to send, a copy (the handler's
+// Verdict may be shared), and the body to stream after it: nil when no
+// BODY frames follow. The streamed field is ReqBody on a request stream
+// and ResBody on an http-response stream; it never stays inline while
+// the flag is set.
+func (s *Server) bodyStream(sid uint64, req *Request, v *Verdict) (
+	*Verdict, []byte) {
+	cp := *v
+	field, name := &cp.ReqBody, "ReqBody"
+	if req.Msg == "http-response" {
+		field, name = &cp.ResBody, "ResBody"
+	}
+	body := *field
+	*field = nil
+	if req.Async || cp.Action != "allow" {
+		// the engine reads no BODY frames here
+		cp.BodyStream = false
+		return &cp, nil
+	}
+	if body == nil {
+		if s.Logger != nil {
+			s.Logger.Printf("xngin: sid %d: body-stream verdict "+
+				"without %s", sid, name)
+		}
+		return agentError(), nil
+	}
+	return &cp, body
+}
+
+// frameCap is the largest frame the agent sends: the negotiated
+// max-frame-size, the smaller of Server.MaxFrame (0: DefaultMaxFrame)
+// and the engine's, which is DefaultMaxFrame. The minMaxFrame floor
+// (the engine's minimum) guards a misconfigured MaxFrame.
+func (s *Server) frameCap() int {
+	c := int(s.MaxFrame)
+	if c == 0 || c > DefaultMaxFrame {
+		c = DefaultMaxFrame
+	}
+	return max(c, minMaxFrame)
+}
+
+// bodyFrames appends body to bufs as BODY frames on sid, fid 1..n,
+// each frame within limit bytes (frame-len varint excluded, SPEC §3);
+// the last carries LAST|FIN. An empty body is one empty LAST|FIN
+// frame. Each frame is its own pooled buffer: the pool never holds a
+// buffer larger than one frame.
+func bodyFrames(bufs [][]byte, sid uint64, body []byte,
+	limit int) [][]byte {
+	for fid := uint64(1); ; fid++ {
+		n := limit - frameHeaderLen(sid, fid)
+		var flags uint32
+		if len(body) <= n {
+			n = len(body)
+			flags = FlagBodyLast | FlagFin
+		}
+		bufs = append(bufs, marshalBuf(&Frame{Type: FrameBody,
+			Flags: flags, SID: sid, FID: fid, Payload: body[:n]}))
+		if flags != 0 {
+			return bufs
+		}
+		body = body[n:]
+	}
 }
 
 // parseNotify decodes a NOTIFY payload. A malformed one (a KVL nested

@@ -71,6 +71,10 @@ const (
 // DefaultMaxFrame is the SPEC default max-frame-size.
 const DefaultMaxFrame = 16384
 
+// minMaxFrame is the smallest max-frame-size the engine negotiates
+// (SPEC §5).
+const minMaxFrame = 1024
+
 // MaxKVLDepth is the deepest KVL nesting the decoder accepts (SPEC
 // §3.2); a payload's KVL value is level 1. A deeper frame is
 // ErrProtocol.
@@ -441,11 +445,17 @@ func (f *Frame) Marshal() []byte {
 	return appendFrame(nil, f)
 }
 
+// frameHeaderLen is the length of a frame's type, flags, sid and fid:
+// frame-len minus the payload (SPEC §3).
+func frameHeaderLen(sid, fid uint64) int {
+	return 1 + 4 + varintLen(sid) + varintLen(fid)
+}
+
 // appendFrame encodes the frame onto dst with a single growth: the
 // frame-len varint prefix length and body length are both computable
 // up front, so no scratch body buffer is needed.
 func appendFrame(dst []byte, f *Frame) []byte {
-	blen := 1 + 4 + varintLen(f.SID) + varintLen(f.FID) + len(f.Payload)
+	blen := frameHeaderLen(f.SID, f.FID) + len(f.Payload)
 	if cap(dst)-len(dst) < varintLen(uint64(blen))+blen {
 		grown := make([]byte, len(dst), len(dst)+varintLen(uint64(blen))+blen)
 		copy(grown, dst)
