@@ -598,8 +598,10 @@ python3 -m pytest test/cases -q
   (key, group) in the insert comparator — with a tiebreak the order is
   total and find is a directed descent; WITHOUT a tiebreak rotations
   park equal-hash nodes on either side and you must subtree-walk.
-- CI builds nginx with `--with-http_ssl_module --with-http_v2_module`
-  only (ubuntu OpenSSL 3.0 has no QUIC API, so no v3). Any static
+- CI's stock-OpenSSL integration jobs (integration, forks, ASan)
+  build nginx without `--with-http_v3_module`; the coverage job adds
+  it when the runner's OpenSSL is 3.5.1+, integration-awslc always
+  has it. Any static
   function whose call sites are all `#if (NGX_QUIC)`-guarded MUST have
   its decl + definition guarded too — unused-function trips -Werror
   on the no-QUIC build (this broke CI on the h2fp PR). fp tests gate
