@@ -657,6 +657,24 @@ UINT64, `body-stream` TRUE, FALSE or UINT (SPEC §4.3). Of several
 `action` entries the last one decides; `$xngin_action` is set only for
 `allow`, `deny` or `redirect`, never to an agent's other value.
 
+A verdict is one frame: all its fields together must fit the negotiated
+`max-frame-size` (16 KiB by default). The engine closes an agent
+connection that sends a larger frame: its in-flight streams are
+replayed once on another ready connection or fall to `xngin_fail`
+(SPEC §7). The Go and Rust SDKs never send such a verdict: they cut an
+oversize `deny` to its `action` and `status` (a `redirect` keeps its
+`location` too), drop `reason` and `score` from an `allow`, and turn
+anything else, or an `allow` still too big, into a deny 500 "agent
+error"; none keeps `cache-ttl`. A `redirect` without a usable
+`location` (none, empty, or one with CR/LF/NUL), which the engine would
+reject, also becomes that deny 500. They count it
+(`Server.OversizeVerdicts()`, `ServerStats::oversize_verdicts()`) and
+log the first, then at most one a minute. On an async step, whose
+verdict is only logged, that deny 500 shows in `$xngin_action` and
+`$xngin_reason` though nothing is denied. A large block page belongs in
+nginx: a deny without `body` is answered by nginx's page for the status
+or the location's `error_page`.
+
 ## CONTROL ops (agent → engine)
 
 When the engine advertises `CAP_PUSH`, agents may send CONTROL frames
@@ -669,6 +687,15 @@ advertises it unless both `xngin_ip_bans` and `xngin_ja4_bans` are
 | `ban-ip` | `ip`, `ttl` (s, default 300, max 86400) | requests are rejected with 403 — but only in locations whose `xngin_group` chain includes the pushing group. `ip` is a bare IPv4 or IPv6 address in text (STR), or an IPV4/IPV6 value; `::ffff:1.2.3.4` bans 1.2.3.4 |
 | `ban-ja4` | `ja4`, `ttl` | TLS ClientHello carrying the JA4 is aborted — only on servers whose locations use the pushing group, picked by the hello's SNI, and only on `listen` addresses whose default server sets at least one xngin TLS directive (`xngin_tls_inspect`, `xngin_h2_inspect` or `xngin_tls_deny`) — the server the ban binds needs none of them itself; see [TLS directives on vhosts](#tls-directives-on-vhosts) |
 | `cache-drop` | `key` | evicts the verdict-cache entry for the raw `xngin_cache_key` value — only when the entry was stored by the pushing group |
+
+A CONTROL frame must fit the conn's negotiated `max-frame-size` like
+any other (the engine closes the conn otherwise). The Go SDK's
+`PushControl` sends only on conns whose handshake is done (never
+ahead of the AGENT_HELLO, always within the negotiated cap; with no
+such conn it returns an error), skips a conn the frame does not fit
+and returns an error, also when other conns got the op; the Rust SDK's
+`control_frame` only builds the bytes, and whoever writes them keeps
+that bound.
 
 CONTROL frames are ignored until the conn's AGENT_HELLO completes. A
 ban expires at `ttl`, capped at one day; a re-ban extends a live ban and

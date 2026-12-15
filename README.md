@@ -212,7 +212,10 @@ and logs it through `Server.Logger`; the conn and the agent stay up.
 What the deny does is the engine's usual: a blocking inspection
 denies the request, an async one (`xngin_mode async`) only logs the
 verdict, and a response tap (`xngin_response async`) only stops its
-copy. Goroutines a handler starts itself are not covered.
+copy. Goroutines a handler starts itself are not covered. A verdict
+too big for one frame (the negotiated `max-frame-size`, 16 KiB by
+default) is sent reduced and fail-closed instead
+([config-reference](docs/config-reference.md#verdict-fields)).
 
 The Rust SDK (`agents/rust/`) exposes the same surface, plus
 streaming body sinks for every stream with a body (blocking requests,
