@@ -193,6 +193,145 @@ def test_res_hdr_unset_last_modified(stack, raw_backend):
     assert h.get("etag") == ['"v1"'], h
 
 
+# --------------------------------- set of an upstream-passed header
+
+# 25 upstream headers: the list nginx copies them to holds 20 per part,
+# so the last five sit in its second part: entity headers a replacement
+# scrubs, a 12-byte name (the length of Content-Type) and, last, the
+# one the two-part test's res-hdr-unset removes
+LONG_LIST = ([(f"X-H-{i:02d}", f"v{i}") for i in range(21)]
+             + [("ETag", '"e1"'), ("Set-Cookie", "a=1"),
+                ("X-Twelve-Hdr", "t"), ("X-H-Last", "gone")])
+
+
+def _set_stack(stack, raw_backend, side, up_hdrs, res_hdr_set):
+    """`/u/x` proxies a raw upstream sending `up_hdrs`; the request
+    verdict (side "request", response not held) or the verdict on the
+    held response (side "response") carries `res_hdr_set`"""
+    be = raw_backend({"/": http_resp(200, up_hdrs, b"payload\n")})
+    rule = [{"match": {"uri_contains": "/u/x"},
+             "verdict": {"action": "allow", "res_hdr_set": res_hdr_set}}]
+    r = (rules(req_rules=rule) if side == "request"
+         else rules(res_rules=rule))
+    resp = "off" if side == "request" else "on"
+    loc = (f"location /u/ {{ xngin_enable on; xngin_group waf; "
+           f"xngin_timeout 2s; xngin_response {resp}; "
+           f"proxy_pass http://{be.addr}/; }}\n")
+    return stack(agents_rules=[r], loc_blocks=loc).start()
+
+
+def _wire_head(port, path):
+    wire, _, _ = raw_exchange(port, (
+        f"GET {path} HTTP/1.1\r\nHost: x\r\n"
+        f"Connection: close\r\n\r\n").encode())
+    resps, _ = split_responses(wire)
+    assert resps and resps[0][0] == 200, wire[:300]
+    assert resps[0][2] == b"payload\n", resps[0]
+    return wire.partition(b"\r\n\r\n")[0], resps[0][1]
+
+
+@pytest.mark.parametrize("side", ["request", "response"])
+def test_res_hdr_set_replaces_upstream_header(stack, raw_backend, side):
+    """A res-hdr-set of a header the upstream passed (one copy) replaces
+    its value in place: one header on the wire, under the upstream's
+    spelling of the name, with the verdict's value"""
+    s = _set_stack(stack, raw_backend, side,
+                   {"X-A": "old", "X-B": "kept"}, {"x-a": "new"})
+    head, h = _wire_head(s.listen_port, "/u/x")
+    assert h.get("x-a") == ["new"], h
+    assert h.get("x-b") == ["kept"], h
+    # replaced in place, not a pushed entry under the agent's name
+    assert b"\r\nX-A: new\r\n" in head + b"\r\n", head
+
+
+@pytest.mark.parametrize("side", ["request", "response"])
+def test_res_hdr_set_replaces_header_in_second_list_part(stack, raw_backend,
+                                                         side):
+    """Over 20 upstream headers the list walk crosses into the second
+    part: the set replaces the 24th header there, every other header
+    keeps its upstream value"""
+    s = _set_stack(stack, raw_backend, side, dict(LONG_LIST),
+                   {"x-twelve-hdr": "new"})
+    head, h = _wire_head(s.listen_port, "/u/x")
+    assert h.get("x-twelve-hdr") == ["new"], h
+    assert b"\r\nX-Twelve-Hdr: new\r\n" in head + b"\r\n", head
+    for k, v in LONG_LIST:
+        if k != "X-Twelve-Hdr":
+            assert h.get(k.lower()) == [v], (k, h)
+
+
+def _wire_headers(buf):
+    """(status line, [(name, value)] in wire order less Server/Date)"""
+    head = buf.partition(b"\r\n\r\n")[0].decode("latin-1").split("\r\n")
+    hs = [tuple(x.strip() for x in ln.split(":", 1)) for ln in head[1:]]
+    return head[0], [h for h in hs if h[0].lower() not in ("server",
+                                                           "date")]
+
+
+def test_res_hdr_ops_over_two_part_header_list(stack, raw_backend):
+    """res-hdr-set Content-Type (which blanks list entries of that name)
+    and res-hdr-unset of the upstream's last header walk the whole
+    two-part list; a res-body replacement's entity scrub does too.
+    Exact client headers, in order: /set has the new type and every
+    upstream header but the unset one; /repl has none of the
+    representation headers (type, ETag, Set-Cookie) and the rest"""
+    hdrs = dict(LONG_LIST, **{"Content-Type": "text/plain"})
+    be = raw_backend({"/set": http_resp(200, hdrs, b"hello"),
+                      "/repl": http_resp(200, hdrs, b"hello")})
+    blocks = (xloc("/set", f"proxy_pass http://{be.addr};")
+              + xloc("/repl", f"proxy_pass http://{be.addr};"))
+    r = {"default": {"action": "allow"},
+         "res_default": {"action": "allow"},
+         "res_rules": [
+             {"match": {"uri_contains": "/set"},
+              "verdict": {"action": "allow",
+                          "res_hdr_set": {"Content-Type": "text/x-edited"},
+                          "res_hdr_unset": ["X-H-Last"]}},
+             {"match": {"uri_contains": "/repl"},
+              "verdict": {"action": "allow", "res_body": "REPL"}}]}
+    s = stack(agents_rules=[r], loc_blocks=blocks).start()
+    req = b"GET %s HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"
+
+    buf, _, _ = raw_exchange(s.listen_port, req % b"/set")
+    assert _wire_headers(buf) == ("HTTP/1.1 200 OK", [
+        ("Content-Type", "text/x-edited"), ("Content-Length", "5"),
+        ("Connection", "close")] + LONG_LIST[:-1]), buf[:1200]
+    assert buf.endswith(b"\r\n\r\nhello"), buf[-80:]
+
+    scrubbed = ("etag", "set-cookie")
+    buf, _, _ = raw_exchange(s.listen_port, req % b"/repl")
+    assert _wire_headers(buf) == ("HTTP/1.1 200 OK", [
+        ("Content-Length", "4"), ("Connection", "close")]
+        + [h for h in LONG_LIST if h[0].lower() not in scrubbed]), \
+        buf[:1200]
+    assert buf.endswith(b"\r\n\r\nREPL"), buf[-80:]
+
+
+def test_res_hdr_unset_cached_replay(stack, raw_backend):
+    """A cached allow verdict replays its res-hdr-unset names (and its
+    set) on the hit: both requests lack the unset headers, and only the
+    first one reached the agent"""
+    be = raw_backend({"/": http_resp(200, {"X-Backend-Tag": "b1",
+                                           "X-Internal": "i1",
+                                           "X-Kept": "k1"},
+                                     b"payload\n")})
+    r = rules(default={"action": "allow", "cache_ttl": 60,
+                       "res_hdr_set": {"x-agent": "a1"},
+                       "res_hdr_unset": ["x-backend-tag", "X-Internal"]})
+    loc = (f"location /u/ {{ xngin_enable on; xngin_group waf; "
+           f"xngin_timeout 2s; xngin_cache_key $uri; "
+           f"proxy_pass http://{be.addr}/; }}\n")
+    s = stack(agents_rules=[r], loc_blocks=loc,
+              main_extra="xngin_cache_zone vc:1m;\n").start()
+    for _ in range(2):
+        _, h = _wire_head(s.listen_port, "/u/x")
+        assert "x-backend-tag" not in h and "x-internal" not in h, h
+        assert h.get("x-kept") == ["k1"], h
+        assert h.get("x-agent") == ["a1"], h
+    assert "cache=hit" in s.wait_log("cache=hit")
+    assert s.agents[0].fresh_stats()["notifies"] == 1
+
+
 # ------------------------------------- status-only response deny
 
 _UP_HDRS = {"Content-Type": "application/json",
