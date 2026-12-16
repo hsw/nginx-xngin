@@ -657,6 +657,20 @@ python3 -m pytest test/cases -q
   for chunked/undeclared reads or over-cap bodies; the flag switches
   the streaming filter to zero-copy borrows of buffers that get
   recycled mid-upload there.
+- The step timer never retries while the body still streams to the
+  agent (`ngx_http_xngin_timeout` returns early on `body_stream` or
+  `stream_failed`), and fails a request then only while a committed
+  replacement is due (`repl_wait`: the slot goes, the 503 answers
+  once the upload is in; `retried` was set at the verdict): a
+  blocking step's stream lost before its body's LAST (conn close or
+  agent ABORT) is resolved by body_post via the fail policy (a
+  committed replacement gets its 503 there, fail_policy overrides
+  open; an async step just ends). After a pass-mode LAST|TRUNCATED the upload
+  goes on with body_stream clear, and a loss or the timer still
+  retries. A truncated retry once landed a bare deny under fail open
+  in terminal() as NGX_DECLINED, re-running the phases until the stack
+  overflowed: body_post's fail-policy pass now clears terminal/own_resp,
+  and terminal() answers 500 + alert for NGX_DECLINED.
 - Tests: `http.client` `request(..., encode_chunked=True)` sends a
   real h1 chunked POST; hyper-h2 is pip-installed for h2c clients;
   `go_agent=[bin, "--listen", "{listen}"]` slots a foreign agent
