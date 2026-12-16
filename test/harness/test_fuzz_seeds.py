@@ -10,7 +10,7 @@ import pytest
 
 MODULE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..",
                       "fuzz", "module")
-TARGETS = ("ja4t", "ja4")
+TARGETS = ("ja4t", "ja4", "h2fp")
 
 
 def _diff(target):
@@ -57,3 +57,20 @@ def test_ja4_oracle():
     assert "cut-mid-ext" not in formed and "hs-len-short" not in formed
     assert mod.oracle(seeds["quic-tps-grease-gir"]).endswith(
         " GREASE,12583,GREASE 1")
+
+
+def test_h2fp_oracle():
+    """the oracles give most seeds an expected result: every QPACK
+    vector, every Huffman seed, the generated h2/h3 streams and HPACK
+    blocks"""
+    seeds = _diff("h2fp").seed_cases()
+    want = {n: e for n, (_, e) in seeds.items()}
+    assert want["qpack-vec-huffman-mixed"] == "|||0:0:0:2:2:0:0:0|m,s,a,p|mixed"
+    assert want["qpack-vec-truncated"] == "|||u|m,s,a,p|u"
+    assert want["huff-eos"] == "ERR 11"
+    assert want["h2-empty-headers-last"].endswith("|0|0| 0")
+    assert want["h3-request-first"].startswith("1:65536;6:262144;GREASE")
+    for prefix in ("h2-", "h3-chrome", "hpack-", "qpack-vec-", "huff-"):
+        named = [n for n in seeds if n.startswith(prefix)
+                 and n != "hpack-literal-cut"]
+        assert named and all(want[n] is not None for n in named), prefix

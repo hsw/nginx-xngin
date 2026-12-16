@@ -335,7 +335,7 @@ jobs:
           fz=$GITHUB_WORKSPACE/test/fuzz/module
           "$fz/build.sh" .
           # <target>:<rounds of generated inputs>
-          for tr in ja4t:5000 ja4:5000; do
+          for tr in ja4t:5000 ja4:5000 h2fp:1000; do
             t=${tr%%:*}
             objs/xngin-fuzz/fuzz_$t -runs=0 "$fz/seeds/$t"
             python3 "$fz/${t}_diff.py" objs/xngin-fuzz/fuzz_$t \

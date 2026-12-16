@@ -16,6 +16,19 @@ static ngx_open_file_t  fz_file;
 static ngx_cycle_t      fz_cycle;
 
 
+/*
+ * The tree's core objects are built with recoverable UBSan checks
+ * (-fsanitize=undefined alone): a report from nginx code a parser calls
+ * would only print and let the run pass.  Halt on it, as the harness's
+ * own -fno-sanitize-recover does.
+ */
+const char *
+__ubsan_default_options(void)
+{
+    return "halt_on_error=1:print_stacktrace=1";
+}
+
+
 /* nginx.o stand-ins: nothing in a harness reaches them */
 
 ngx_module_t  ngx_core_module;
