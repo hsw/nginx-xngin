@@ -8,7 +8,8 @@
 //! which allows.
 //!
 //!   sink_gate --listen unix:/tmp/xngin-gate.sock --deny-marker EVIL \
-//!             [--status 403] [--panic-marker BOOM]
+//!             [--status 403] [--panic-marker BOOM] \
+//!             [--deny-body-bytes N] [--allow-req-body-bytes N]
 //!
 //! Held responses are scanned as the engine sends them: wire bytes, not
 //! decoded. A gzip, br or zstd response carrying the marker passes; an
@@ -20,6 +21,13 @@
 //! response), and nginx applies `xngin_fail`; an async step gets an
 //! `allow` with reason `sink-failed`. It exists to exercise those
 //! paths; a real agent has no use for it.
+//!
+//! Test helpers, with no use in a real agent either:
+//! `--deny-body-bytes N` gives the marker deny an N-byte `body` (a
+//! block page); `--allow-req-body-bytes N` allows a request body
+//! without the marker with an N-byte `req-body` replacement. They make
+//! verdicts of a chosen size, to exercise the SDK's bound on a verdict
+//! frame (the negotiated `max-frame-size`).
 //!
 //! The sink keeps the last `marker length - 1` bytes of each chunk, so a
 //! marker split across two BODY frames is still found, and holds no more
@@ -37,6 +45,11 @@ struct Config {
     deny: Vec<u8>,
     panic: Option<Vec<u8>>,
     status: i32,
+    /// test helper: the marker deny's body size (`--deny-body-bytes`)
+    deny_body: Option<usize>,
+    /// test helper: the `req-body` size of a clean request's allow
+    /// (`--allow-req-body-bytes`)
+    allow_req_body: Option<usize>,
 }
 
 struct Gate(Arc<Config>);
@@ -46,6 +59,8 @@ struct GateSink {
     /// the previous chunks' last `keep` bytes
     tail: Vec<u8>,
     keep: usize,
+    /// a request body, not a held response
+    request: bool,
 }
 
 fn contains(hay: &[u8], needle: &[u8]) -> bool {
@@ -68,7 +83,12 @@ fn hit(seam: &[u8], data: &[u8], needle: &[u8], which: &str) -> bool {
 
 impl GateSink {
     fn deny(&self) -> Verdict {
-        Verdict::deny(self.cfg.status, "sink-gate: deny marker")
+        let mut v = Verdict::deny(self.cfg.status, "sink-gate: deny marker");
+        if let Some(n) = self.cfg.deny_body {
+            v.body = Some(vec![b'D'; n]);
+            v.content_type = Some("text/plain".into());
+        }
+        v
     }
 }
 
@@ -102,7 +122,13 @@ impl BodySink for GateSink {
     fn finish(self: Box<Self>, truncated: bool) -> Option<Verdict> {
         // no marker in what the sink saw: allow, unless part of the
         // body was never seen
-        truncated.then(|| Verdict::deny(self.cfg.status, "sink-gate: body truncated"))
+        if truncated {
+            return Some(Verdict::deny(self.cfg.status, "sink-gate: body truncated"));
+        }
+        let n = self.cfg.allow_req_body.filter(|_| self.request)?;
+        let mut v = Verdict::allow();
+        v.req_body = Some(vec![b'R'; n]);
+        Some(v)
     }
 }
 
@@ -124,6 +150,7 @@ impl AgentHandler for Gate {
             cfg: cfg.clone(),
             tail: Vec::new(),
             keep: longest.saturating_sub(1),
+            request: view.msg() != "http-response",
         }))
     }
 }
@@ -134,6 +161,8 @@ async fn main() -> std::io::Result<()> {
     let mut deny = b"EVIL".to_vec();
     let mut panic = None;
     let mut status = 403;
+    let mut deny_body = None;
+    let mut allow_req_body = None;
 
     let args: Vec<String> = env::args().collect();
     let mut i = 1;
@@ -144,6 +173,10 @@ async fn main() -> std::io::Result<()> {
             "--deny-marker" => deny = val().into_bytes(),
             "--panic-marker" => panic = Some(val().into_bytes()),
             "--status" => status = val().parse().expect("--status"),
+            "--deny-body-bytes" => deny_body = Some(val().parse().expect("--deny-body-bytes")),
+            "--allow-req-body-bytes" => {
+                allow_req_body = Some(val().parse().expect("--allow-req-body-bytes"))
+            }
             a => panic!("unknown argument {a}"),
         }
         i += 2;
@@ -152,7 +185,13 @@ async fn main() -> std::io::Result<()> {
     assert!(panic.as_ref().is_none_or(|p| !p.is_empty()), "--panic-marker must not be empty");
 
     eprintln!("sink-gate listening on {listen}");
-    let mut srv = Server::new(Gate(Arc::new(Config { deny, panic, status })));
+    let mut srv = Server::new(Gate(Arc::new(Config {
+        deny,
+        panic,
+        status,
+        deny_body,
+        allow_req_body,
+    })));
     srv.agent_id = "sink-gate/1.0".into();
     srv.listen(&listen).await
 }

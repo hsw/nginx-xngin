@@ -2,6 +2,7 @@ package xngin
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -1699,5 +1700,717 @@ func TestStreamTaskCallbackFailure(t *testing.T) {
 				t.Fatal("not Deny(500, \"agent error\")")
 			}
 		})
+	}
+}
+
+// ---------- frame cap: every agent frame fits the negotiated cap ----------
+
+// frameLen is a frame's frame-len as the engine measures it: the bytes
+// after the length varint (SPEC §3), counted on the wire encoding.
+func frameLen(f Frame) int {
+	b := f.Marshal()
+	_, n := binary.Uvarint(b)
+	return len(b) - n
+}
+
+// capConn starts a server conn with an ENGINE_HELLO carrying
+// engineMax as max-frame-size (nil: no such field) and hands every
+// later frame to a channel. Frames are read as the engine reads them,
+// capped at 16384: a larger one ends the read and closes the channel.
+func capConn(t *testing.T, srv *Server, engineMax Value) (net.Conn,
+	<-chan Frame) {
+	t.Helper()
+	a, b := net.Pipe()
+	go srv.serveConn(b)
+	t.Cleanup(func() { a.Close() })
+	kv := []Pair{{"version", uint32(Version)}}
+	if engineMax != nil {
+		kv = append(kv, Pair{"max-frame-size", engineMax})
+	}
+	go a.Write((&Frame{Type: FrameEngineHello,
+		Payload: KVPairs(kv...)}).Marshal())
+	readThrough(t, a, FrameAgentHello)
+	a.SetReadDeadline(time.Time{})
+	ch := make(chan Frame, 64)
+	go drainConn(a, ch)
+	return a, ch
+}
+
+// verdictTable answers each request with the verdict stored under its
+// id.
+type verdictTable map[string]*Verdict
+
+func (h verdictTable) Handle(_ context.Context, r *Request) (*Verdict,
+	error) {
+	return h[r.Fields["id"].(string)], nil
+}
+
+// askVerdict sends a NOTIFY for id on sid and returns its VERDICT.
+func askVerdict(t *testing.T, a net.Conn, ch <-chan Frame, sid uint64,
+	id string) Frame {
+	t.Helper()
+	go a.Write(idNotify(sid, 0, id).Marshal())
+	f := awaitFrame(t, ch, FrameVerdict)
+	if f.SID != sid {
+		t.Fatalf("verdict sid %d, want %d", f.SID, sid)
+	}
+	return f
+}
+
+// verdictKV decodes a VERDICT payload into a name -> value map.
+func verdictKV(t *testing.T, f Frame) map[string]Value {
+	t.Helper()
+	pairs, err := ParseKV(f.Payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := map[string]Value{}
+	for _, p := range pairs {
+		m[p.Name] = p.Value
+	}
+	return m
+}
+
+// wantFields fails unless the verdict carries exactly the named fields.
+func wantFields(t *testing.T, id string, kv map[string]Value,
+	names ...string) {
+	t.Helper()
+	if len(kv) != len(names) {
+		t.Fatalf("%s: verdict fields %v, want exactly %v", id, kv, names)
+	}
+	for _, n := range names {
+		if _, ok := kv[n]; !ok {
+			t.Fatalf("%s: verdict fields %v lack %q", id, kv, n)
+		}
+	}
+}
+
+func bytesOf(n int) []byte { return []byte(strings.Repeat("b", n)) }
+
+// denyBody is a Deny(403, "x") with an n-byte body.
+func denyBody(n int) *Verdict {
+	v := Deny(403, "x")
+	v.Body = bytesOf(n)
+	return v
+}
+
+// The boundary is the engine's own measure: at sid 1 a Deny(403, "x")
+// with a 16336-byte body is a 16384-byte frame and goes out unchanged;
+// one more byte and it degrades to a compact deny (action + status),
+// which drops body, content type, reason, vars and cache-ttl. At sid
+// 129 the sid takes two varint bytes, so the body that fits is one
+// byte shorter.
+func TestVerdictFrameCapBoundary(t *testing.T) {
+	big := denyBody(20000)
+	big.ContentType = "text/html"
+	big.Vars = map[string]string{"rule": "942100"}
+	big.CacheTTL = 60
+	big.Score = 7
+	srv := &Server{Handler: verdictTable{
+		"fit": denyBody(16336), "over": denyBody(16337), "big": big,
+		"fit129": denyBody(16335), "over129": denyBody(16336)}}
+	a, ch := capConn(t, srv, nil)
+
+	f := askVerdict(t, a, ch, 1, "fit")
+	if frameLen(f) != DefaultMaxFrame {
+		t.Fatalf("fit: frame-len %d, want %d", frameLen(f), DefaultMaxFrame)
+	}
+	kv := verdictKV(t, f)
+	if b, _ := kv["body"].([]byte); len(b) != 16336 || kv["reason"] != "x" {
+		t.Fatalf("fit: verdict changed: body %d bytes, reason %v",
+			len(b), kv["reason"])
+	}
+	if got := srv.OversizeVerdicts(); got != 0 {
+		t.Fatalf("fit: OversizeVerdicts = %d, want 0", got)
+	}
+
+	for i, id := range []string{"over", "big"} {
+		f = askVerdict(t, a, ch, 1, id)
+		if frameLen(f) > DefaultMaxFrame {
+			t.Fatalf("%s: frame-len %d over the cap %d", id, frameLen(f),
+				DefaultMaxFrame)
+		}
+		kv = verdictKV(t, f)
+		wantFields(t, id, kv, "action", "status")
+		if kv["action"] != "deny" || kv["status"] != int64(403) {
+			t.Fatalf("%s: verdict %v, want deny 403", id, kv)
+		}
+		if got := srv.OversizeVerdicts(); got != uint64(i+1) {
+			t.Fatalf("%s: OversizeVerdicts = %d, want %d", id, got, i+1)
+		}
+	}
+
+	f = askVerdict(t, a, ch, 129, "fit129")
+	if b, _ := verdictKV(t, f)["body"].([]byte); frameLen(f) !=
+		DefaultMaxFrame || len(b) != 16335 {
+		t.Fatalf("fit129: frame-len %d, body %d bytes", frameLen(f), len(b))
+	}
+	f = askVerdict(t, a, ch, 129, "over129")
+	wantFields(t, "over129", verdictKV(t, f), "action", "status")
+	if got := srv.OversizeVerdicts(); got != 3 {
+		t.Fatalf("over129: OversizeVerdicts = %d, want 3", got)
+	}
+}
+
+// An oversize verdict that is not a deny or a redirect cannot be cut
+// down without changing what reaches upstream or the client: it
+// becomes the agent-error deny 500, never cached. An allow whose
+// replacement body is lost would otherwise pass the original.
+func TestVerdictFrameCapAllowFailsClosed(t *testing.T) {
+	huge := strings.Repeat("v", 20000)
+	withTTL := func(v *Verdict) *Verdict { v.CacheTTL = 60; return v }
+	table := verdictTable{
+		"req-body": withTTL(&Verdict{Action: "allow", ReqBody: bytesOf(20000)}),
+		"res-body": withTTL(&Verdict{Action: "allow", ResBody: bytesOf(20000)}),
+		"vars": withTTL(&Verdict{Action: "allow",
+			Vars: map[string]string{"echo": huge}}),
+		"hdr-set": withTTL(&Verdict{Action: "allow",
+			SetHeaders: map[string]string{"X-Echo": huge}}),
+		"res-hdr-set": withTTL(&Verdict{Action: "allow",
+			ResHeaders: map[string]string{"X-Echo": huge}}),
+		"unknown": {Action: "tarpit", Reason: huge},
+		"redirect-huge": {Action: "redirect", Status: 302,
+			Location: "/" + huge},
+	}
+	srv := &Server{Handler: table}
+	a, ch := capConn(t, srv, nil)
+	n := uint64(0)
+	for id := range table {
+		f := askVerdict(t, a, ch, 1, id)
+		n++
+		if frameLen(f) > DefaultMaxFrame {
+			t.Fatalf("%s: frame-len %d over the cap", id, frameLen(f))
+		}
+		if !isAgentError(t, f) {
+			t.Fatalf("%s: verdict %v, want the agent-error deny 500", id,
+				verdictKV(t, f))
+		}
+		wantFields(t, id, verdictKV(t, f), "action", "status", "reason")
+		if got := srv.OversizeVerdicts(); got != n {
+			t.Fatalf("%s: OversizeVerdicts = %d, want %d", id, got, n)
+		}
+	}
+}
+
+// An oversize redirect keeps its target: action, status and location.
+func TestVerdictFrameCapRedirectKeepsLocation(t *testing.T) {
+	srv := &Server{Handler: verdictTable{"r": {Action: "redirect",
+		Status: 302, Location: "/login", Reason: strings.Repeat("r", 20000),
+		CacheTTL: 30}}}
+	a, ch := capConn(t, srv, nil)
+	f := askVerdict(t, a, ch, 1, "r")
+	if frameLen(f) > DefaultMaxFrame {
+		t.Fatalf("frame-len %d over the cap", frameLen(f))
+	}
+	kv := verdictKV(t, f)
+	wantFields(t, "r", kv, "action", "status", "location")
+	if kv["action"] != "redirect" || kv["status"] != int64(302) ||
+		kv["location"] != "/login" {
+		t.Fatalf("verdict %v, want redirect 302 /login", kv)
+	}
+}
+
+// An oversize redirect whose location the engine rejects (empty, or
+// with CR, LF or NUL) cannot keep it: the engine would answer the
+// reduced redirect with its fail policy, and on a held response
+// `xngin_fail open` passes the original. It becomes the agent-error
+// deny 500, on a request stream and on a held response alike.
+func TestVerdictFrameCapRedirectBadLocationFailsClosed(t *testing.T) {
+	huge := strings.Repeat("r", 20000)
+	table := verdictTable{}
+	for id, loc := range map[string]string{"none": "", "cr": "/a\rb",
+		"lf": "/a\nb", "nul": "/a\x00b"} {
+		table[id] = &Verdict{Action: "redirect", Status: 302,
+			Location: loc, Reason: huge, CacheTTL: 30}
+	}
+	srv := &Server{Handler: table}
+	a, ch := capConn(t, srv, nil)
+	sid, n := uint64(0), uint64(0)
+	for id := range table {
+		for _, msg := range []string{"http-request", "http-response"} {
+			sid += 2
+			go a.Write((&Frame{Type: FrameNotify, SID: sid,
+				Payload: notifyPayload(msg, Pair{"id", id})}).Marshal())
+			f := awaitFrame(t, ch, FrameVerdict)
+			what := id + " " + msg
+			n++
+			if f.SID != sid {
+				t.Fatalf("%s: verdict sid %d, want %d", what, f.SID, sid)
+			}
+			if frameLen(f) > DefaultMaxFrame {
+				t.Fatalf("%s: frame-len %d over the cap", what, frameLen(f))
+			}
+			if !isAgentError(t, f) {
+				t.Fatalf("%s: verdict %v, want the agent-error deny 500",
+					what, verdictKV(t, f))
+			}
+			wantFields(t, what, verdictKV(t, f), "action", "status",
+				"reason")
+			if got := srv.OversizeVerdicts(); got != n {
+				t.Fatalf("%s: OversizeVerdicts = %d, want %d", what, got, n)
+			}
+		}
+	}
+}
+
+func TestUsableLocation(t *testing.T) {
+	for loc, want := range map[string]bool{"": false, "/": true,
+		"https://example.com/x?y": true, "/a\rb": false, "/a\nb": false,
+		"/a\x00b": false} {
+		if got := usableLocation(loc); got != want {
+			t.Fatalf("usableLocation(%q) = %v, want %v", loc, got, want)
+		}
+	}
+}
+
+// The send cap is min(engine HELLO max-frame-size, Server.MaxFrame);
+// an engine HELLO without the field, or with 0, means 16384 (the
+// other fallbacks: TestSendCapFallbacks).
+func TestVerdictFrameCapNegotiated(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		engine    Value
+		own       uint32
+		wantLimit int
+	}{
+		{"engine-4096", uint64(4096), 0, 4096},
+		{"engine-absent", nil, 0, DefaultMaxFrame},
+		{"engine-0", uint64(0), 0, DefaultMaxFrame},
+		{"own-2048", uint64(16384), 2048, 2048},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// the largest body whose frame still fits the limit
+			at := tc.wantLimit
+			for {
+				p, _ := denyBody(at).marshal()
+				if frameLen(Frame{SID: 1, Payload: p}) <= tc.wantLimit {
+					break
+				}
+				at--
+			}
+			srv := &Server{MaxFrame: tc.own, Handler: verdictTable{
+				"at": denyBody(at), "over": denyBody(at + 1)}}
+			a, ch := capConn(t, srv, tc.engine)
+			f := askVerdict(t, a, ch, 1, "at")
+			if frameLen(f) != tc.wantLimit {
+				t.Fatalf("at: frame-len %d, want %d", frameLen(f),
+					tc.wantLimit)
+			}
+			if _, ok := verdictKV(t, f)["body"]; !ok {
+				t.Fatal("at: body dropped below the cap")
+			}
+			f = askVerdict(t, a, ch, 1, "over")
+			if frameLen(f) > tc.wantLimit {
+				t.Fatalf("over: frame-len %d over the cap %d", frameLen(f),
+					tc.wantLimit)
+			}
+			wantFields(t, "over", verdictKV(t, f), "action", "status")
+			if srv.OversizeVerdicts() != 1 {
+				t.Fatalf("OversizeVerdicts = %d, want 1",
+					srv.OversizeVerdicts())
+			}
+		})
+	}
+}
+
+// The early-verdict and failed-callback paths share the check: an
+// oversize early deny degrades like a final one.
+func TestVerdictFrameCapEarly(t *testing.T) {
+	v := Deny(403, "early")
+	v.Body = bytesOf(20000)
+	srv := &Server{Handler: earlyTable{v}}
+	a, ch := capConn(t, srv, nil)
+	go a.Write(idNotify(1, FlagNotifyHasBody, "e").Marshal())
+	f := awaitFrame(t, ch, FrameVerdict)
+	if frameLen(f) > DefaultMaxFrame {
+		t.Fatalf("frame-len %d over the cap", frameLen(f))
+	}
+	wantFields(t, "early", verdictKV(t, f), "action", "status")
+}
+
+type earlyTable struct{ v *Verdict }
+
+func (earlyTable) Handle(_ context.Context, _ *Request) (*Verdict, error) {
+	return Allow(), nil
+}
+
+func (h earlyTable) EarlyVerdict(_ context.Context, _ *Request) (*Verdict,
+	error) {
+	return h.v, nil
+}
+
+// The degrade is logged with sid, action, frame-len, cap, what was
+// sent and the counter total, at most once a minute; a verdict that
+// fits is neither logged nor counted. sendVerdict is called directly
+// on a bare write queue.
+func TestVerdictFrameCapLogThrottled(t *testing.T) {
+	send := func(srv *Server, vs map[uint64]*Verdict, sids ...uint64) []Frame {
+		a, b := net.Pipe()
+		ch := make(chan Frame, 8)
+		go drainConn(a, ch)
+		wq := newWriteQueue(b)
+		for _, sid := range sids {
+			srv.sendVerdict(wq, sid, vs[sid])
+		}
+		wq.close()
+		b.Close()
+		var got []Frame
+		for f := range ch {
+			got = append(got, f)
+		}
+		return got
+	}
+
+	logs := &lockedBuf{}
+	srv := &Server{Logger: log.New(logs, "", 0)}
+	got := send(srv, map[uint64]*Verdict{5: denyBody(20000),
+		7: denyBody(20000), 9: denyBody(10)}, 5, 7, 9)
+	out := logs.String()
+	if strings.Count(out, "\n") != 1 {
+		t.Fatalf("want one log line, got %q", out)
+	}
+	for _, want := range []string{
+		"sid 5:",
+		"deny verdict frame of 20049 bytes",
+		"max-frame-size 16384",
+		"sent deny 403 instead",
+		"(1 oversize verdicts so far)",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("log line %q lacks %q", out, want)
+		}
+	}
+	if srv.OversizeVerdicts() != 2 {
+		t.Fatalf("OversizeVerdicts = %d, want 2", srv.OversizeVerdicts())
+	}
+	if len(got) != 3 {
+		t.Fatalf("%d frames, want 3", len(got))
+	}
+	for i, sid := range []uint64{5, 7, 9} {
+		if got[i].SID != sid || frameLen(got[i]) > DefaultMaxFrame {
+			t.Fatalf("frame %d: sid %d frame-len %d, want sid %d within "+
+				"the cap", i, got[i].SID, frameLen(got[i]), sid)
+		}
+	}
+
+	// an agent's action is cut to one bounded line
+	logs = &lockedBuf{}
+	srv = &Server{Logger: log.New(logs, "", 0)}
+	send(srv, map[uint64]*Verdict{1: {Action: "a\nb" +
+		strings.Repeat("é", 20000)}}, 1)
+	out = strings.TrimSuffix(logs.String(), "\n")
+	if strings.Contains(out, "\n") {
+		t.Fatalf("log line %q has a line break", out)
+	}
+	if !strings.HasPrefix(out, `xngin: sid 1: a\nb`) ||
+		!strings.Contains(out, "... verdict frame of") || len(out) >= 1300 {
+		t.Fatalf("log line not bounded: %d bytes, starts %q", len(out),
+			out[:min(len(out), 40)])
+	}
+
+	// a Logger whose writer panics changes nothing of what is sent
+	srv = &Server{Logger: log.New(failingWriter{func() {
+		panic("writer")
+	}}, "", 0)}
+	got = send(srv, map[uint64]*Verdict{3: denyBody(20000)}, 3)
+	if len(got) != 1 || got[0].SID != 3 {
+		t.Fatalf("frames: %+v, want one VERDICT for sid 3", got)
+	}
+	if action, status, _ := verdictOf(t, got[0]); action != "deny" ||
+		status != 403 {
+		t.Fatalf("sent %s %d, want deny 403", action, status)
+	}
+}
+
+// failingWriter is a log writer that calls fail on every write.
+type failingWriter struct{ fail func() }
+
+func (w failingWriter) Write(p []byte) (int, error) {
+	w.fail()
+	return len(p), nil
+}
+
+// A Logger that panics or calls runtime.Goexit while it logs a
+// degraded verdict neither replaces the verdict nor gets the stream a
+// second one: streamTask sends the deny 403 alone.
+func TestVerdictFrameCapFailingLogger(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		fail func()
+	}{
+		{"panic", func() { panic("writer") }},
+		{"goexit", runtime.Goexit},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, b := net.Pipe()
+			ch := make(chan Frame, 8)
+			go drainConn(a, ch)
+			wq := newWriteQueue(b)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			st := &streamState{req: &Request{Msg: "http-request"},
+				ctx: ctx, cancel: cancel, done: make(chan struct{})}
+			streams := map[uint64]*streamState{1: st}
+			var (
+				mu sync.Mutex
+				wg sync.WaitGroup
+			)
+			srv := &Server{Logger: log.New(failingWriter{tc.fail}, "", 0),
+				Handler: HandlerFunc(func(context.Context, *Request) (
+					*Verdict, error) {
+					return denyBody(20000), nil
+				})}
+			wg.Add(1)
+			// own goroutine: a Goexit ends the goroutine it runs in
+			go srv.streamTask(st, 1, false, nil, wq, &wg, &mu, streams)
+			wg.Wait()
+			wq.close()
+			b.Close()
+			var got []Frame
+			for f := range ch {
+				got = append(got, f)
+			}
+			if len(got) != 1 || got[0].Type != FrameVerdict ||
+				got[0].SID != 1 {
+				t.Fatalf("frames: %+v, want one VERDICT for sid 1", got)
+			}
+			if action, status, _ := verdictOf(t, got[0]); action !=
+				"deny" || status != 403 {
+				t.Fatalf("sent %s %d, want deny 403", action, status)
+			}
+			if srv.OversizeVerdicts() != 1 {
+				t.Fatalf("OversizeVerdicts = %d, want 1",
+					srv.OversizeVerdicts())
+			}
+		})
+	}
+}
+
+// A CONTROL frame over a conn's cap is never queued there: PushControl
+// returns an error and the conn sees nothing of it.
+func TestPushControlOverCap(t *testing.T) {
+	srv := &Server{Handler: verdictTable{"ok": Allow()}}
+	a, ch := capConn(t, srv, uint64(4096))
+	err := srv.PushControl(ControlOp{Op: "cache-drop",
+		Key: strings.Repeat("k", 5000)})
+	if err == nil {
+		t.Fatal("PushControl over the cap returned nil")
+	}
+	if !strings.Contains(err.Error(), "max-frame-size") {
+		t.Fatalf("error %q does not name max-frame-size", err)
+	}
+	// the next frame on the conn is the verdict, not the CONTROL
+	verdictFirst(t, a, ch)
+	// one that fits still goes out
+	if err := srv.PushControl(ControlOp{Op: "cache-drop",
+		Key: strings.Repeat("k", 3000)}); err != nil {
+		t.Fatal(err)
+	}
+	if f := awaitFrame(t, ch, FrameControl); frameLen(f) > 4096 {
+		t.Fatalf("CONTROL frame-len %d over the cap", frameLen(f))
+	}
+}
+
+// With conns of different caps, PushControl queues the op where it
+// fits, skips the others and still returns an error naming how many.
+func TestPushControlOverCapPartial(t *testing.T) {
+	srv := &Server{Handler: verdictTable{"ok": Allow()}}
+	small, smallCh := capConn(t, srv, uint64(4096))
+	_, bigCh := capConn(t, srv, uint64(16384))
+	err := srv.PushControl(ControlOp{Op: "cache-drop",
+		Key: strings.Repeat("k", 5000)})
+	if err == nil || !strings.Contains(err.Error(), "on 1 of 2 engine") {
+		t.Fatalf("PushControl error %v, want one naming 1 of 2", err)
+	}
+	if f := awaitFrame(t, bigCh, FrameControl); frameLen(f) <= 4096 {
+		t.Fatalf("CONTROL frame-len %d, want over 4096", frameLen(f))
+	}
+	verdictFirst(t, small, smallCh)
+}
+
+// A conn joins PushControl only after its handshake: a push before
+// the ENGINE_HELLO finds no conn and queues nothing, and pushes that
+// race the hello never put a CONTROL ahead of the AGENT_HELLO or over
+// the cap the hello lowers.
+func TestPushControlDuringHandshake(t *testing.T) {
+	srv := &Server{Handler: verdictTable{"ok": Allow()}}
+	a, b := net.Pipe()
+	t.Cleanup(func() { a.Close() })
+	go srv.serveConn(b)
+	ch := make(chan Frame, 64)
+	go drainConn(a, ch)
+
+	big := ControlOp{Op: "cache-drop", Key: strings.Repeat("k", 5000)}
+	small := ControlOp{Op: "cache-drop", Key: "k"}
+	err := srv.PushControl(big)
+	if err == nil || !strings.Contains(err.Error(), "no engine connections") {
+		t.Fatalf("PushControl before the hello: err=%v", err)
+	}
+
+	stop := make(chan struct{})
+	pushed := make(chan struct{})
+	go func() {
+		defer close(pushed)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			srv.PushControl(big)
+			srv.PushControl(small)
+		}
+	}()
+	var once sync.Once
+	stopPush := func() {
+		once.Do(func() {
+			close(stop)
+			<-pushed
+		})
+	}
+	defer stopPush()
+	go a.Write((&Frame{Type: FrameEngineHello, Payload: KVPairs(
+		Pair{"version", uint32(Version)},
+		Pair{"max-frame-size", uint64(4096)})}).Marshal())
+
+	next := func() Frame {
+		t.Helper()
+		select {
+		case f := <-ch:
+			if f.Type == FrameControl && frameLen(f) > 4096 {
+				t.Fatalf("CONTROL frame-len %d over the cap", frameLen(f))
+			}
+			return f
+		case <-time.After(2 * time.Second):
+			t.Fatal("no frame")
+		}
+		return Frame{}
+	}
+	if f := next(); f.Type != FrameAgentHello {
+		t.Fatalf("frame type %x (len %d) before the AGENT_HELLO", f.Type,
+			frameLen(f))
+	}
+	// a CONTROL got through after the hello; then every frame up to a
+	// verdict is checked against the cap
+	for next().Type != FrameControl {
+	}
+	stopPush()
+	go a.Write(idNotify(1, 0, "ok").Marshal())
+	for next().Type != FrameVerdict {
+	}
+}
+
+// verdictFirst sends a NOTIFY for "ok" on sid 1 and fails unless the
+// next frame the conn sees is its verdict: nothing was queued before.
+func verdictFirst(t *testing.T, a net.Conn, ch <-chan Frame) {
+	t.Helper()
+	go a.Write(idNotify(1, 0, "ok").Marshal())
+	select {
+	case f := <-ch:
+		if f.Type != FrameVerdict {
+			t.Fatalf("frame type %x (len %d) before the verdict", f.Type,
+				frameLen(f))
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("no verdict")
+	}
+}
+
+// The send cap falls back to 16384 on anything but a non-zero UINT64
+// max-frame-size (SPEC types it so; the engine encodes a UINT), and on
+// a HELLO that does not decode; the agent's own cap still bounds it.
+func TestSendCapFallbacks(t *testing.T) {
+	hello := func(v Value) []byte {
+		return KVPairs(Pair{"version", uint32(Version)},
+			Pair{"max-frame-size", v})
+	}
+	for _, tc := range []struct {
+		name  string
+		hello []byte
+		own   uint32
+		want  uint32
+	}{
+		{"uint", hello(uint64(4096)), 16384, 4096},
+		{"int", hello(int64(1500)), 16384, 16384},
+		{"negative int", hello(int64(-1)), 16384, 16384},
+		{"str", hello("x"), 16384, 16384},
+		{"malformed", []byte{0xff, 0xff, 0xff}, 16384, 16384},
+		{"malformed, own 2048", []byte{0xff, 0xff, 0xff}, 2048, 2048},
+	} {
+		if got := negotiatedCap(tc.hello, tc.own); got != tc.want {
+			t.Errorf("%s: negotiatedCap = %d, want %d", tc.name, got, tc.want)
+		}
+	}
+}
+
+// An oversize allow first drops Reason and Score (and cache-ttl),
+// which set only log variables: what it changes still goes out. Still
+// too big, it fails closed.
+func TestVerdictFrameCapAllowDropsReasonScore(t *testing.T) {
+	info := &Verdict{Action: "allow", Reason: strings.Repeat("r", 20000),
+		Score: 9, CacheTTL: 60, Vars: map[string]string{"rule": "942100"}}
+	both := *info
+	both.ReqBody = bytesOf(20000)
+	srv := &Server{Handler: verdictTable{"info": info, "both": &both}}
+	a, ch := capConn(t, srv, nil)
+	kv := verdictKV(t, askVerdict(t, a, ch, 1, "info"))
+	wantFields(t, "info", kv, "action", "vars")
+	if kv["action"] != "allow" {
+		t.Fatalf("info: verdict %v, want allow", kv)
+	}
+	if f := askVerdict(t, a, ch, 1, "both"); !isAgentError(t, f) {
+		t.Fatalf("both: verdict %v, want the agent-error deny 500",
+			verdictKV(t, f))
+	}
+	if got := srv.OversizeVerdicts(); got != 2 {
+		t.Fatalf("OversizeVerdicts = %d, want 2", got)
+	}
+}
+
+// An oversize deny without a status degrades to a bare deny: no status
+// field, so the engine answers its default 403.
+func TestVerdictFrameCapDenyDefaultStatus(t *testing.T) {
+	srv := &Server{Handler: verdictTable{"d": {Action: "deny",
+		Body: bytesOf(20000)}}}
+	a, ch := capConn(t, srv, nil)
+	kv := verdictKV(t, askVerdict(t, a, ch, 1, "d"))
+	wantFields(t, "d", kv, "action")
+	if kv["action"] != "deny" {
+		t.Fatalf("verdict %v, want deny", kv)
+	}
+}
+
+// A body-carrying stream's verdict from Handle (after LAST) goes
+// through the same check.
+func TestVerdictFrameCapAfterBody(t *testing.T) {
+	srv := &Server{Handler: verdictTable{"b": denyBody(20000)}}
+	a, ch := capConn(t, srv, nil)
+	go func() {
+		a.Write(idNotify(1, FlagNotifyHasBody, "b").Marshal())
+		a.Write((&Frame{Type: FrameBody, Flags: FlagBodyLast, SID: 1,
+			Payload: []byte("a")}).Marshal())
+	}()
+	f := awaitFrame(t, ch, FrameVerdict)
+	kv := verdictKV(t, f)
+	wantFields(t, "after body", kv, "action", "status")
+	if kv["status"] != int64(403) || srv.OversizeVerdicts() != 1 {
+		t.Fatalf("verdict %v, OversizeVerdicts %d", kv,
+			srv.OversizeVerdicts())
+	}
+}
+
+// A log line names what was sent; an allow says what it lost and a
+// deny without status that the engine's default applies.
+func TestOversizeSentLabel(t *testing.T) {
+	for v, want := range map[*Verdict]string{
+		Deny(403, "x"):                    "deny 403",
+		agentError():                      "deny 500",
+		{Action: "deny"}:                  "deny (default status)",
+		{Action: "allow"}:                 "allow without reason and score",
+		{Action: "redirect", Status: 302}: "redirect 302",
+	} {
+		if got := sentLabel(v); got != want {
+			t.Errorf("sentLabel(%+v) = %q, want %q", v, got, want)
+		}
 	}
 }

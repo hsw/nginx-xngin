@@ -85,6 +85,14 @@ impl Request {
 }
 
 /// The decision returned for one stream.
+///
+/// A verdict goes out as one VERDICT frame, so its fields together
+/// (`body`, `req_body`, `res_body` above all) must fit the connection's
+/// negotiated `max-frame-size`: the smaller of the engine's and
+/// [`Server::max_frame`], 16384 by default. Over it the server sends a
+/// reduced verdict instead, as [`ServerStats::oversize_verdicts`]
+/// describes; serve large deny pages from nginx (`error_page`) and send
+/// a deny without `body`.
 #[derive(Debug, Default)]
 pub struct Verdict {
     pub action: String, // "allow" | "deny" | "redirect"
@@ -305,6 +313,14 @@ pub trait AgentHandler: Send + Sync + 'static {
 /// at 86400); the engine drops a ban whose ttl has another type,
 /// `Value::Int` included. A ttl of 0 stores nothing and does not lift
 /// a ban; a re-ban never shortens a live one.
+///
+/// This only builds the bytes: whoever writes them to an engine
+/// connection must keep the frame within that connection's negotiated
+/// `max-frame-size` (the smaller of the engine's ENGINE_HELLO value,
+/// 16384 when absent, and the agent's own). Its `frame-len` is the
+/// frame's length less its leading length varint; over the cap the
+/// engine closes the connection, replaying its in-flight streams once
+/// on another connection or leaving them to `xngin_fail`.
 pub fn control_frame(op: &str, fields: &[(&str, Value)]) -> Vec<u8> {
     let mut payload = Vec::new();
     enc_kv(&mut payload, "op", &Value::Str(op.into()));
@@ -343,6 +359,9 @@ pub struct Server<H> {
     /// [`ServerStats::taps_skipped`]; raise the budget if that count
     /// grows. The engine never replays a tap.
     pub max_tap_streams: Option<u32>,
+    /// The AGENT_HELLO `max-frame-size`: the largest frame the agent
+    /// takes, and also a bound on what it sends, as a connection's send
+    /// cap is the smaller of this and the engine's ENGINE_HELLO value.
     pub max_frame: u32,
     /// TLS on the listener (engine connects as the TLS client).
     /// Build via [`crate::tls::server_config`]; with a client CA it
@@ -368,6 +387,9 @@ pub struct ServerStats {
     requests_open: AtomicU64,
     taps: AtomicU64,
     taps_open: AtomicU64,
+    oversize_verdicts: AtomicU64,
+    /// unix ns of the last oversize log line (0: none yet)
+    oversize_logged_at: AtomicU64,
 }
 
 impl ServerStats {
@@ -524,7 +546,45 @@ impl ServerStats {
     pub fn taps_open(&self) -> u64 {
         self.taps_open.load(Ordering::Relaxed)
     }
+
+    /// Verdicts sent in a degraded form because their frame exceeded
+    /// the connection's negotiated `max-frame-size`, a counter: a deny
+    /// cut to its action and status, a redirect to action, status and
+    /// location, an allow without its `reason` and `score`, and
+    /// anything else (or an allow still too big) replaced by a deny 500
+    /// with reason "agent error". None of them carries a `cache-ttl`.
+    /// Counted before the verdict is queued. The first one, and then at
+    /// most one a minute, is also written to stderr, after the verdict
+    /// is queued and from a thread of its own, so a stderr that blocks
+    /// holds up no verdict.
+    pub fn oversize_verdicts(&self) -> u64 {
+        self.oversize_verdicts.load(Ordering::Relaxed)
+    }
+
+    /// Count a degraded verdict; the new total.
+    fn count_oversize(&self) -> u64 {
+        self.oversize_verdicts.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Whether an oversize log line may be written now, claiming the
+    /// slot when it may: one per [`OVERSIZE_LOG_EVERY`].
+    pub(crate) fn oversize_log_due(&self) -> bool {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| (d.as_nanos() as u64).max(1));
+        let last = self.oversize_logged_at.load(Ordering::Relaxed);
+        if last != 0 && now.saturating_sub(last) < OVERSIZE_LOG_EVERY.as_nanos() as u64 {
+            return false;
+        }
+        self.oversize_logged_at
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    }
 }
+
+/// Spacing of the stderr lines about degraded verdicts: an agent that
+/// echoes client data into its verdicts degrades on demand.
+const OVERSIZE_LOG_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Holds one count in a [`ServerStats`] gauge while it lives.
 struct Held {
@@ -615,6 +675,20 @@ pub(crate) struct ConnCfg {
     max_frame: u32,
     tls: Option<Arc<ServerConfig>>,
     stats: Arc<ServerStats>,
+    /// where a degraded verdict's log line goes: stderr, or a test's
+    /// probe
+    pub(crate) log: LogSink,
+}
+
+/// Writes one log line; called on a thread of its own (see
+/// [`VerdictTx::log`]).
+pub(crate) type LogSink = Arc<dyn Fn(String) + Send + Sync>;
+
+/// The default [`LogSink`]: the line on stderr, as accept errors are
+/// (not `eprintln!`, which panics if stderr is gone).
+fn stderr_line(line: String) {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr(), "{line}");
 }
 
 impl<H: AgentHandler> Server<H> {
@@ -646,6 +720,7 @@ impl<H: AgentHandler> Server<H> {
             max_frame: self.max_frame,
             tls: self.tls.clone(),
             stats: self.stats.clone(),
+            log: Arc::new(stderr_line),
         })
     }
 
@@ -882,14 +957,149 @@ where
     }
 }
 
+/// A conn's send cap from its ENGINE_HELLO payload: the smaller of the
+/// engine's `max-frame-size` and the agent's own, which the engine
+/// enforces on what it receives. An absent, zero or unreadable value
+/// (anything but the UINT64 SPEC §4.4 gives it) means the SPEC default.
+pub(crate) fn send_cap(hello: &[u8], own: u32) -> u32 {
+    let engine = Reader::new(hello)
+        .kv_list()
+        .ok()
+        .and_then(|kvs| kvs.into_iter().find(|(k, _)| k == "max-frame-size"))
+        .and_then(|(_, v)| match v {
+            Value::Uint(n) if n != 0 => Some(n),
+            _ => None,
+        })
+        .unwrap_or(DEFAULT_MAX_FRAME as u64);
+    engine.min(own as u64) as u32
+}
+
+/// The verdict a stream whose verdict cannot be sent gets.
+pub(crate) fn agent_error() -> Verdict {
+    Verdict::deny(500, "agent error")
+}
+
+/// Replace `v`, whose frame at `sid` exceeds `max`, by a verdict whose
+/// frame fits, and return that one encoded. It always fails closed and
+/// never carries a cache-ttl, so nothing degraded is cached: a deny
+/// keeps only its action and status (a deny without body is answered
+/// by nginx's page or the location's `error_page`), a redirect with a
+/// usable location its action, status and location, and an allow drops
+/// only `reason` and `score`, which set nothing but log variables.
+/// Anything else, or a form that still does not fit, becomes the
+/// agent-error deny 500: an allow cut further would let the original
+/// request or response through unsanitised, an ABORT would be retried
+/// and then left to the engine's fail policy, and so would a redirect
+/// the engine rejects for its location.
+fn fit_verdict(v: &mut Verdict, sid: u64, max: u32) -> Vec<u8> {
+    let reduced = match v.action.as_str() {
+        "deny" => Some(Verdict {
+            action: "deny".into(),
+            status: v.status,
+            ..Default::default()
+        }),
+        "redirect" if usable_location(v.location.as_deref()) => Some(Verdict {
+            action: "redirect".into(),
+            status: v.status,
+            location: v.location.take(),
+            ..Default::default()
+        }),
+        "allow" => Some(Verdict {
+            reason: None,
+            score: None,
+            cache_ttl: None,
+            ..std::mem::take(v)
+        }),
+        _ => None,
+    };
+    if let Some(r) = reduced {
+        let p = r.marshal();
+        if frame_len(sid, 0, p.len()) <= max as usize {
+            *v = r;
+            return p;
+        }
+    }
+    *v = agent_error();
+    v.marshal()
+}
+
+/// Whether the engine accepts `loc` as a redirect's location: present,
+/// not empty and free of CR, LF and NUL. It rejects any other redirect,
+/// which leaves the stream to its fail policy.
+pub(crate) fn usable_location(loc: Option<&str>) -> bool {
+    loc.is_some_and(|l| !l.is_empty() && !l.contains(['\r', '\n', '\0']))
+}
+
+/// Bytes of an agent's text a log line keeps.
+const LOG_TEXT_MAX: usize = 1024;
+
+/// An agent's text as one bounded log line: cut to [`LOG_TEXT_MAX`]
+/// bytes (at a char boundary, "..." appended), then CR and LF escaped
+/// as `\r` and `\n`, so one message cannot pass for several. The Go
+/// SDK's `logText` makes the same line.
+pub(crate) fn log_text(text: &str) -> String {
+    let mut t = text;
+    let mut cut = false;
+    if t.len() > LOG_TEXT_MAX {
+        let mut i = LOG_TEXT_MAX;
+        while !t.is_char_boundary(i) {
+            i -= 1;
+        }
+        t = &t[..i];
+        cut = true;
+    }
+    let mut out = t.replace('\r', "\\r").replace('\n', "\\n");
+    if cut {
+        out.push_str("...");
+    }
+    out
+}
+
+/// A degraded verdict as a log line names it.
+pub(crate) fn sent_label(v: &Verdict) -> String {
+    match (v.action.as_str(), v.status) {
+        ("allow", _) => "allow without reason and score".into(),
+        (a, Some(s)) => format!("{a} {s}"),
+        (a, None) => format!("{a} (default status)"),
+    }
+}
+
 /// Append `v` for `sid` to `out`: a bare allow from its pre-encoded
-/// payload, anything else marshalled.
-fn push_verdict(out: &mut Vec<u8>, sid: u64, v: &Verdict) {
+/// payload (its frame is far below any cap), anything else marshalled
+/// and, when its frame exceeds `max`, degraded by [`fit_verdict`] and
+/// counted in [`ServerStats::oversize_verdicts`]. The first degrade,
+/// and then at most one a minute, returns its log line, which the
+/// caller hands to [`VerdictTx::log`] once `out` is queued: nothing is
+/// written before the verdict is on its way.
+#[must_use = "a degrade's log line is to be logged once the verdict is queued"]
+pub(crate) fn push_verdict(
+    out: &mut Vec<u8>,
+    sid: u64,
+    v: &mut Verdict,
+    max: u32,
+    stats: &ServerStats,
+) -> Option<String> {
     if v.is_plain_allow() {
         push_allow_verdict(out, sid);
-    } else {
-        encode_frame_into(out, FT_VERDICT, FL_FIN, sid, 0, &v.marshal());
+        return None;
     }
+    let payload = v.marshal();
+    let flen = frame_len(sid, 0, payload.len());
+    if flen <= max as usize {
+        encode_frame_into(out, FT_VERDICT, FL_FIN, sid, 0, &payload);
+        return None;
+    }
+    let n = stats.count_oversize();
+    let action = log_text(&v.action);
+    let payload = fit_verdict(v, sid, max);
+    encode_frame_into(out, FT_VERDICT, FL_FIN, sid, 0, &payload);
+    stats.oversize_log_due().then(|| {
+        format!(
+            "xngin: sid {sid}: {action} verdict frame of {flen} bytes exceeds \
+             max-frame-size {max}, sent {} instead ({n} oversize verdicts so far)",
+            sent_label(v),
+        )
+    })
 }
 
 /// Append an agent ABORT for `sid` to `out`: the engine fails the
@@ -898,11 +1108,58 @@ fn push_abort(out: &mut Vec<u8>, sid: u64) {
     encode_frame_into(out, FT_ABORT, 0, sid, 0, &[]);
 }
 
-fn send_verdict(wtx: &mpsc::UnboundedSender<Vec<u8>>, sid: u64,
-                v: Verdict) {
-    let mut out = Vec::new();
-    push_verdict(&mut out, sid, &v);
-    let _ = wtx.send(out);
+/// Where a conn's verdicts go: its writer and its send cap, the
+/// negotiated `max-frame-size` no queued frame may exceed (the engine
+/// closes a conn that sends one). One per conn, shared by its stream
+/// tasks and reached by the read pass through [`Out`].
+struct VerdictTx {
+    wtx: mpsc::UnboundedSender<Vec<u8>>,
+    max: u32,
+    stats: Arc<ServerStats>,
+    log: LogSink,
+}
+
+impl VerdictTx {
+    /// [`push_verdict`] against this conn's cap and counters; the log
+    /// line it returns goes to [`log`](Self::log) once `out` is queued.
+    #[must_use = "a degrade's log line is to be logged once the verdict is queued"]
+    fn push(&self, out: &mut Vec<u8>, sid: u64, v: &mut Verdict) -> Option<String> {
+        push_verdict(out, sid, v, self.max, &self.stats)
+    }
+
+    /// Queue `v` for `sid`, then log its degrade, if any.
+    fn send(&self, sid: u64, mut v: Verdict) {
+        let mut out = Vec::new();
+        let line = self.push(&mut out, sid, &mut v);
+        let _ = self.wtx.send(out);
+        if let Some(line) = line {
+            self.log(line);
+        }
+    }
+
+    /// Write a degrade's log line on a thread of its own, called once
+    /// its verdict is queued: a stderr that blocks stalls neither the
+    /// conn's read loop nor a runtime worker, and holds up no verdict.
+    /// A detached thread, not the blocking pool, which a runtime's
+    /// shutdown waits for. The lines are throttled (one a minute), so
+    /// a stuck stderr strands at most one thread a minute. The line is
+    /// dropped when no thread can be started.
+    fn log(&self, line: String) {
+        let sink = self.log.clone();
+        let _ = std::thread::Builder::new()
+            .name("xngin-log".into())
+            .spawn(move || sink(line));
+    }
+}
+
+/// One read pass's frames, handed to the writer at once, the log lines
+/// of the degrades among them, written once the frames are queued, and
+/// the conn's [`VerdictTx`], whose cap the verdicts among them are
+/// checked against.
+struct Out {
+    frames: Vec<u8>,
+    logs: Vec<String>,
+    tx: Arc<VerdictTx>,
 }
 
 /// The request slot for one handler call: waited for on a request
@@ -924,7 +1181,7 @@ async fn request_slot(rs: Option<&ReqStream>) -> Option<SemaphorePermit<'_>> {
 /// brings its `rs` hold; a tap brings its `tap` slot.
 async fn decide_task<H>(
     handler: Arc<H>,
-    wtx: mpsc::UnboundedSender<Vec<u8>>,
+    tx: Arc<VerdictTx>,
     rs: Option<ReqStream>,
     tap: Option<TapSlot>,
     req: Request,
@@ -940,7 +1197,7 @@ async fn decide_task<H>(
     // verdict finds it free. `rs` (requests_open) falls once the
     // verdict is queued
     drop(tap);
-    send_verdict(&wtx, sid, v);
+    tx.send(sid, v);
 }
 
 /// End a body-carrying stream's Slot from its task. Closing the
@@ -983,7 +1240,7 @@ impl Drop for UnwindSlot<'_> {
 async fn stream_task<H>(
     handler: Arc<H>,
     streams: Streams,
-    wtx: mpsc::UnboundedSender<Vec<u8>>,
+    tx: Arc<VerdictTx>,
     rs: Option<ReqStream>,
     mut req: Request,
     mut rx: oneshot::Receiver<Body>,
@@ -1022,7 +1279,7 @@ async fn stream_task<H>(
         remove_own_slot(&streams, sid, &mut rx);
         drop(rx);
         drop((tap, last));
-        send_verdict(&wtx, sid, v);
+        tx.send(sid, v);
         return;
     }
     if let Some(slot) = tap {
@@ -1059,7 +1316,7 @@ async fn stream_task<H>(
     };
     // as in decide_task: the tap's slot first, `rs` after the queueing
     drop(b.tap);
-    send_verdict(&wtx, sid, v);
+    tx.send(sid, v);
 }
 
 /// What kind of stream a sink serves; it decides what the stream's end
@@ -1165,27 +1422,37 @@ enum Outcome {
 /// the [`crate::sink`] tables. A sink cannot send the BODY frames a
 /// `body_stream` verdict announces: on a blocking stream, which would
 /// wait for them, it fails; an async step's verdict goes out without
-/// the flag, as the engine reads none there.
-fn sink_answer(out: &mut Vec<u8>, sid: u64, kind: &SinkKind, o: Outcome) {
-    match (kind, o) {
+/// the flag, as the engine reads none there. A verdict goes through
+/// [`push_verdict`]'s check against the conn's cap; a degrade's log
+/// line waits in `out.logs` until the pass's frames are queued.
+fn sink_answer(out: &mut Out, sid: u64, kind: &SinkKind, o: Outcome) {
+    let (frames, tx) = (&mut out.frames, &out.tx);
+    let line = match (kind, o) {
         // its fields ignored: the allow only stops the copy
-        (SinkKind::Tap { .. }, _) | (_, Outcome::Allow) => push_allow_verdict(out, sid),
-        (SinkKind::Blocking(_), Outcome::Verdict(v)) if !v.body_stream => {
-            push_verdict(out, sid, &v)
+        (SinkKind::Tap { .. }, _) | (_, Outcome::Allow) => {
+            push_allow_verdict(frames, sid);
+            None
         }
-        (SinkKind::Blocking(_), _) => push_abort(out, sid),
+        (SinkKind::Blocking(_), Outcome::Verdict(mut v)) if !v.body_stream => {
+            tx.push(frames, sid, &mut v)
+        }
+        (SinkKind::Blocking(_), _) => {
+            push_abort(frames, sid);
+            None
+        }
         (SinkKind::AsyncStep(_), Outcome::Verdict(mut v)) => {
             v.body_stream = false;
-            push_verdict(out, sid, &v)
+            tx.push(frames, sid, &mut v)
         }
         (SinkKind::AsyncStep(_), Outcome::Failed) => {
-            let v = Verdict {
+            let mut v = Verdict {
                 reason: Some(SINK_FAILED.into()),
                 ..Verdict::allow()
             };
-            push_verdict(out, sid, &v)
+            tx.push(frames, sid, &mut v)
         }
-    }
+    };
+    out.logs.extend(line);
 }
 
 /// Feed one BODY frame to the sink of `sid`; false when the sid has no
@@ -1198,7 +1465,7 @@ fn sink_answer(out: &mut Vec<u8>, sid: u64, kind: &SinkKind, o: Outcome) {
 /// count is released as [`SinkKind::release`] says.
 fn feed_sink(
     sinks: &mut Sinks,
-    out: &mut Vec<u8>,
+    out: &mut Out,
     answered: &mut Vec<Held>,
     sid: u64,
     flags: u32,
@@ -1300,7 +1567,7 @@ fn admit<H: AgentHandler>(
     handler: &H,
     taps: &TapBudget,
     sinks: &mut Sinks,
-    out: &mut Vec<u8>,
+    out: &mut Out,
     answered: &mut Vec<Held>,
     h: &FrameHdr,
     notify: Bytes,
@@ -1309,7 +1576,7 @@ fn admit<H: AgentHandler>(
     let tap = if is_tap(h.flags, &notify) {
         let Some(slot) = taps.take() else {
             stats.count_skipped_tap();
-            push_allow_verdict(out, h.sid);
+            push_allow_verdict(&mut out.frames, h.sid);
             return Admit::Done;
         };
         Some(slot)
@@ -1409,8 +1676,22 @@ pub(crate) async fn conn_with_streams<H>(
     let sem = Arc::new(Semaphore::new(cfg.max_streams.max(1) as usize));
     let taps = TapBudget::new(tap_sem, cfg.stats.clone());
     let mut sinks = Sinks::default();
-    // frames produced by one read pass, handed to the writer at once
-    let mut out: Vec<u8> = Vec::new();
+    // frames produced by one read pass, handed to the writer at once;
+    // the cap is the SPEC default until the ENGINE_HELLO, which precedes
+    // every NOTIFY, gives the engine's
+    let conn_tx = |max| {
+        Arc::new(VerdictTx {
+            wtx: wtx.clone(),
+            max,
+            stats: cfg.stats.clone(),
+            log: cfg.log.clone(),
+        })
+    };
+    let mut out = Out {
+        frames: Vec::new(),
+        logs: Vec::new(),
+        tx: conn_tx(DEFAULT_MAX_FRAME.min(cfg.max_frame)),
+    };
     // `requests_open` holds of the sink streams `out` answers, dropped
     // once `out` went to the writer
     let mut answered: Vec<Held> = Vec::new();
@@ -1464,6 +1745,7 @@ pub(crate) async fn conn_with_streams<H>(
             let payload = &chunk[range.clone()];
             match h.typ {
                 FT_ENGINE_HELLO => {
+                    out.tx = conn_tx(send_cap(payload, cfg.max_frame));
                     let mut p = Vec::new();
                     enc_kv(&mut p, "version", &Value::Uint(VERSION as u64));
                     enc_kv(&mut p, "max-frame-size", &Value::Uint(cfg.max_frame as u64));
@@ -1476,10 +1758,10 @@ pub(crate) async fn conn_with_streams<H>(
                         ),
                     );
                     enc_kv(&mut p, "agent-id", &Value::Str(cfg.agent_id.clone()));
-                    encode_frame_into(&mut out, FT_AGENT_HELLO, 0, 0, 0, &p);
+                    encode_frame_into(&mut out.frames, FT_AGENT_HELLO, 0, 0, 0, &p);
                 }
                 FT_PING => {
-                    encode_frame_into(&mut out, FT_PONG, 0, h.sid, h.fid, payload);
+                    encode_frame_into(&mut out.frames, FT_PONG, 0, h.sid, h.fid, payload);
                 }
                 FT_ABORT => end_stream(&mut sinks, &streams, h.sid),
                 FT_BODY => {
@@ -1559,7 +1841,7 @@ pub(crate) async fn conn_with_streams<H>(
                         tokio::spawn(stream_task(
                             handler.clone(),
                             streams.clone(),
-                            wtx.clone(),
+                            out.tx.clone(),
                             rs,
                             req,
                             rx,
@@ -1568,7 +1850,7 @@ pub(crate) async fn conn_with_streams<H>(
                     } else {
                         tokio::spawn(decide_task(
                             handler.clone(),
-                            wtx.clone(),
+                            out.tx.clone(),
                             rs,
                             tap,
                             req,
@@ -1583,8 +1865,12 @@ pub(crate) async fn conn_with_streams<H>(
                 _ => {}
             }
         }
-        if !out.is_empty() {
-            let _ = wtx.send(std::mem::take(&mut out));
+        if !out.frames.is_empty() {
+            let _ = wtx.send(std::mem::take(&mut out.frames));
+        }
+        // the degrades' lines after their verdicts were queued
+        for line in out.logs.drain(..) {
+            out.tx.log(line);
         }
         answered.clear();
         if discon {
