@@ -16,6 +16,7 @@ in `module/`, one `fuzz_<target>.c` each, with a seed corpus in
 | target | parser | input |
 |--------|--------|-------|
 | `ja4t` | `ngx_http_xngin_ja4t_parse` | a raw SYN as `TCP_SAVED_SYN` returns it: IPv4 (with IP options) or IPv6 (with extension headers), TCP header + options |
+| `ja4` | `ngx_http_xngin_ja4_ensure` (the `ja4_parse` ClientHello walk), `quic_tp` (QUIC builds) | a ClientHello handshake message as the msg callback captures it into `ch_raw` |
 
 ### Build
 
@@ -37,11 +38,20 @@ A tree built for the fuzzers:
 curl -fsSL https://nginx.org/download/nginx-<VER>.tar.gz | tar xz
 cd nginx-<VER>
 ./configure --with-cc=clang --with-http_ssl_module --with-http_v2_module \
+    --with-http_v3_module \
     --with-cc-opt='-fsanitize=address,undefined -fno-sanitize=alignment,nonnull-attribute -DNGX_DEBUG_PALLOC=1 -fno-omit-frame-pointer -g' \
     --with-ld-opt='-fsanitize=address,undefined'
 make -j"$(nproc)" -f objs/Makefile binary
 <repo>/test/fuzz/module/build.sh . [out dir]    # default objs/xngin-fuzz
 ```
+
+`--with-http_v3_module` compiles the module's QUIC-only parsers (the
+`ja4` harness then walks the transport parameters too); a tree without
+it builds every harness, with those parts left out.
+
+Some parsers are static functions: the module exposes entry points to
+them only when compiled with `-DXNGIN_FUZZ`, which `build.sh` passes
+(`grep -n XNGIN_FUZZ module/`); a module build never defines it.
 
 `NGX_DEBUG_PALLOC=1` sends every pool allocation to `malloc`, so ASan
 sees the exact bounds of pool memory. `FUZZ_CC` picks the compiler,
@@ -63,6 +73,14 @@ python3 <repo>/test/fuzz/module/ja4t_diff.py objs/xngin-fuzz/fuzz_ja4t \
     --corpus <repo>/test/fuzz/module/seeds/ja4t --random 20000
 ```
 
+The other harnesses run the same way: `fuzz_<target>` over
+`seeds/<target>`, and `<target>_diff.py` for the differential:
+
+| target | oracle |
+|--------|--------|
+| `ja4t` | `test/harness/ja4t.py` |
+| `ja4` | `test/harness/ja4.py` (JA4, JA4one) and `fp_oracle.py` (quic-tps), on well-formed ClientHellos; a malformed one only has to give no fingerprint exactly when it is too short or not a ClientHello |
+
 With `XNGIN_FUZZ_PRINT=1` a harness prints `<input hex>\t<result>` per
 input (`NONE` when the parser declines); the differential runs the
 binary that way over the given files, exits non-zero on any
@@ -70,8 +88,8 @@ disagreement and lists the first ten. It also fails when fewer than
 half of the inputs have an expected result from the oracle, so a
 generator or oracle change cannot leave most inputs unchecked.
 
-The committed seeds are the output of `ja4t_diff.py --write-corpus
-module/seeds/ja4t` (`test/harness/test_fuzz_seeds.py` checks that, and
-the oracle's results on them): add a seed to `seeds()` there, not a
-file. A crash input libFuzzer finds goes into `seeds()` once the bug is
-fixed.
+The committed seeds are the output of `<target>_diff.py --write-corpus
+module/seeds/<target>` (`test/harness/test_fuzz_seeds.py` checks that,
+and the oracles' results on them): add a seed to `seeds()` there, not
+a file. A crash input libFuzzer finds goes into `seeds()` once the bug
+is fixed.

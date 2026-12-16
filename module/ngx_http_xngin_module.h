@@ -1191,12 +1191,23 @@ size_t      ngx_http_xngin_hpack_huffman_encode_len(u_char *src,
 ngx_int_t   ngx_http_xngin_hpack_huffman_decode_len(u_char *src,
                 size_t len, size_t *out);
 
+#if (XNGIN_FUZZ)
+/* entry points to static parsers for test/fuzz/module/, compiled only
+   with -DXNGIN_FUZZ (test/fuzz/module/build.sh) */
+#if (NGX_QUIC)
+void        ngx_http_xngin_fuzz_quic_tp(ngx_connection_t *c,
+                ngx_http_xngin_hello_t *h);
+#endif
+#endif
+
 /* ---------- fingerprints (ja4h.c / ja4t.c / h2fp.c) ---------- */
 
 /* output bounds, here for the test/fuzz/module harnesses too */
 #define XNAP_JA4T_MAX_KINDS  40     /* TCP options listed */
 /* win(5)+_+kinds(<=160)+_+mss(5)+_+wscale(3), slack for seps */
 #define XNAP_JA4T_CAP        (32 + XNAP_JA4T_MAX_KINDS * 4)
+#define XNAP_QUIC_TPS_CAP    512    /* rendered quic-tps id list, bytes
+                                       (cut at a whole id) */
 
 ngx_int_t   ngx_http_xngin_ja4h(ngx_http_request_t *r, ngx_str_t *fp,
                 ngx_str_t *raw);

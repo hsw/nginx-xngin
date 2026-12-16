@@ -328,13 +328,14 @@ jobs:
           cd nginx-fuzz
           ./configure --with-cc=clang \
                       --with-http_ssl_module --with-http_v2_module \
+                      --with-http_v3_module \
                       --with-cc-opt='-fsanitize=address,undefined -fno-sanitize=alignment,nonnull-attribute -DNGX_DEBUG_PALLOC=1 -fno-omit-frame-pointer -g' \
                       --with-ld-opt='-fsanitize=address,undefined'
           make -j"$(nproc)" -f objs/Makefile binary
           fz=$GITHUB_WORKSPACE/test/fuzz/module
           "$fz/build.sh" .
           # <target>:<rounds of generated inputs>
-          for tr in ja4t:5000; do
+          for tr in ja4t:5000 ja4:5000; do
             t=${tr%%:*}
             objs/xngin-fuzz/fuzz_$t -runs=0 "$fz/seeds/$t"
             python3 "$fz/${t}_diff.py" objs/xngin-fuzz/fuzz_$t \

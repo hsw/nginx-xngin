@@ -10,7 +10,7 @@ import pytest
 
 MODULE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..",
                       "fuzz", "module")
-TARGETS = ("ja4t",)
+TARGETS = ("ja4t", "ja4")
 
 
 def _diff(target):
@@ -42,3 +42,18 @@ def test_ja4t_oracle():
     declined = [n for n, d in seeds.items() if mod.oracle(d) == "NONE"]
     assert "v6-50" in declined and "v6-ext-len255-cut" in declined
     assert len(declined) < len(seeds)
+
+
+def test_ja4_oracle():
+    """every seed goes through the oracles, and the set keeps both
+    well-formed and malformed ClientHellos"""
+    mod = _diff("ja4")
+    seeds = mod.seeds()
+    for name, data in seeds.items():
+        want = mod.oracle(data)
+        assert want is None or not want.startswith("ERR"), name
+    formed = [n for n, d in seeds.items() if mod.well_formed(d)]
+    assert "chrome-ech" in formed and "no-ext-block" in formed
+    assert "cut-mid-ext" not in formed and "hs-len-short" not in formed
+    assert mod.oracle(seeds["quic-tps-grease-gir"]).endswith(
+        " GREASE,12583,GREASE 1")

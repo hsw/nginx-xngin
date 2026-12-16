@@ -34,8 +34,11 @@ out=${2:-$src/objs/xngin-fuzz}
 cc=${FUZZ_CC:-clang}
 mk=$src/objs/Makefile
 
-# harness name : module sources it needs (comma-separated)
-TARGETS="ja4t:ngx_http_xngin_ja4t.c"
+# harness name : module sources it needs (comma-separated); a harness
+# defines the few module symbols its sources reference but it does not
+# link (ngx_http_xngin_module and the like) itself
+TARGETS="ja4t:ngx_http_xngin_ja4t.c
+ja4:ngx_http_xngin_tls.c,ngx_http_xngin_h2fp.c,ngx_http_xngin_huffman.c,ngx_http_xngin_ja4t.c"
 
 if [ ! -f "$mk" ] || [ ! -f "$src/objs/ngx_auto_config.h" ]; then
     echo "$src is not configured (no objs/Makefile)" >&2
@@ -108,6 +111,10 @@ cflags="-g -O1 -fno-omit-frame-pointer -fsanitize=fuzzer,address,undefined"
 cflags="$cflags -fno-sanitize=alignment -fno-sanitize-recover=undefined"
 cflags="$cflags ${FUZZ_EXTRA_CFLAGS:-}"
 
+# XNGIN_FUZZ: the module's entry points to static parsers, compiled
+# for the harnesses only (grep XNGIN_FUZZ module/)
+fdefs="-DXNGIN_FUZZ=1"
+
 mkdir -p "$out/obj"
 
 # a fresh archive: the linker pulls only the core objects the harness
@@ -119,6 +126,9 @@ ar rcs "$out/libngx-core.a" $objs
 # shellcheck disable=SC2086
 $cc -c $cflags $defs $incs -o "$out/obj/fz_common.o" "$here/fz_common.c"
 
+# each module source once, whichever harnesses share it
+rm -f "$out"/obj/ngx_http_xngin_*.o
+
 for spec in $TARGETS; do
     name=${spec%%:*}
     mods=$(echo "${spec#*:}" | tr ',' ' ')
@@ -126,13 +136,15 @@ for spec in $TARGETS; do
 
     for m in $mods; do
         o=$out/obj/${m%.c}.o
-        # shellcheck disable=SC2086
-        $cc -c $cflags $defs $incs -o "$o" "$repo/module/$m"
+        if [ ! -f "$o" ]; then
+            # shellcheck disable=SC2086
+            $cc -c $cflags $fdefs $defs $incs -o "$o" "$repo/module/$m"
+        fi
         mobjs="$mobjs $o"
     done
 
     # shellcheck disable=SC2086
-    $cc -c $cflags $defs $incs -o "$out/obj/fuzz_$name.o" \
+    $cc -c $cflags $fdefs $defs $incs -o "$out/obj/fuzz_$name.o" \
         "$here/fuzz_$name.c"
 
     # shellcheck disable=SC2086
