@@ -425,7 +425,7 @@ impl Frame {
     }
 }
 
-pub(crate) fn varint_len(mut v: u64) -> usize {
+fn varint_len(mut v: u64) -> usize {
     let mut n = 1;
     while v >= 0x80 {
         v >>= 7;
@@ -437,10 +437,11 @@ pub(crate) fn varint_len(mut v: u64) -> usize {
 /// Bytes of the longest varint (a `u64`).
 const MAX_VARINT_LEN: usize = 10;
 
-/// The length of a frame's type, flags, sid and fid: frame-len minus
-/// the payload (SPEC.md §3).
-pub(crate) fn frame_header_len(sid: u64, fid: u64) -> usize {
-    1 + 4 + varint_len(sid) + varint_len(fid)
+/// The `frame-len` of a frame with this sid, fid and payload length, as
+/// the engine measures it against `max-frame-size`: the bytes after the
+/// length varint (SPEC §3).
+pub(crate) fn frame_len(sid: u64, fid: u64, payload_len: usize) -> usize {
+    1 + 4 + varint_len(sid) + varint_len(fid) + payload_len
 }
 
 /// Append one marshaled frame to `out` in a single pass (the frame
@@ -453,7 +454,7 @@ pub(crate) fn encode_frame_into(
     fid: u64,
     payload: &[u8],
 ) {
-    let flen = frame_header_len(sid, fid) + payload.len();
+    let flen = frame_len(sid, fid, payload.len());
     // the length varint, then the frame
     out.reserve(MAX_VARINT_LEN + flen);
     enc_varint(out, flen as u64);

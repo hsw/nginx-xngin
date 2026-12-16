@@ -445,17 +445,18 @@ func (f *Frame) Marshal() []byte {
 	return appendFrame(nil, f)
 }
 
-// frameHeaderLen is the length of a frame's type, flags, sid and fid:
-// frame-len minus the payload (SPEC §3).
-func frameHeaderLen(sid, fid uint64) int {
-	return 1 + 4 + varintLen(sid) + varintLen(fid)
+// frameLenOf is the frame-len of a frame with this sid, fid and
+// payload length, as the engine measures it against max-frame-size:
+// the bytes after the length varint (SPEC §3).
+func frameLenOf(sid, fid uint64, payloadLen int) int {
+	return 1 + 4 + varintLen(sid) + varintLen(fid) + payloadLen
 }
 
 // appendFrame encodes the frame onto dst with a single growth: the
 // frame-len varint prefix length and body length are both computable
 // up front, so no scratch body buffer is needed.
 func appendFrame(dst []byte, f *Frame) []byte {
-	blen := frameHeaderLen(f.SID, f.FID) + len(f.Payload)
+	blen := frameLenOf(f.SID, f.FID, len(f.Payload))
 	if cap(dst)-len(dst) < varintLen(uint64(blen))+blen {
 		grown := make([]byte, len(dst), len(dst)+varintLen(uint64(blen))+blen)
 		copy(grown, dst)

@@ -47,7 +47,7 @@ jobs:
       - uses: actions/setup-python@v6
         with: { python-version: '3.12' }
       - uses: actions/setup-go@v6
-        with: { go-version: '1.22', cache: false }
+        with: { go-version-file: agents/go/go.mod, cache: false }
       - uses: dtolnay/rust-toolchain@stable
       # tshark for the Wireshark dissector test (test_wireshark_xngin.py),
       # which fails instead of skipping when CI is set and tshark is missing
@@ -56,7 +56,7 @@ jobs:
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y tshark
           tshark -v
       - run: pip install pytest && python3 -m pytest test/harness -q
-      - run: cd agents/go && go test ./... && go vet ./... && go build ./...
+      - run: cd agents/go && go test -race ./... && go vet ./... && go build ./...
       - run: cd agents/rust && cargo test
 
   integration:
@@ -73,7 +73,7 @@ jobs:
       - uses: actions/setup-python@v6
         with: { python-version: '3.12' }
       - uses: actions/setup-go@v6
-        with: { go-version: '1.22', cache: true,
+        with: { go-version-file: agents/go/go.mod, cache: true,
                 cache-dependency-path: agents/go/go.sum }
       - id: rust
         uses: dtolnay/rust-toolchain@stable
@@ -145,7 +145,7 @@ jobs:
       - uses: actions/setup-python@v6
         with: { python-version: '3.12' }
       - uses: actions/setup-go@v6
-        with: { go-version: '1.22', cache: true,
+        with: { go-version-file: agents/go/go.mod, cache: true,
                 cache-dependency-path: agents/go/go.sum }
       - id: rust
         uses: dtolnay/rust-toolchain@stable
@@ -203,7 +203,7 @@ jobs:
       - uses: actions/setup-python@v6
         with: { python-version: '3.12' }
       - uses: actions/setup-go@v6
-        with: { go-version: '1.22', cache: true,
+        with: { go-version-file: agents/go/go.mod, cache: true,
                 cache-dependency-path: agents/go/go.sum }
       - id: rust
         uses: dtolnay/rust-toolchain@stable
@@ -285,7 +285,7 @@ jobs:
       - uses: actions/setup-python@v6
         with: { python-version: '3.12' }
       - uses: actions/setup-go@v6
-        with: { go-version: '1.22', cache: true,
+        with: { go-version-file: agents/go/go.mod, cache: true,
                 cache-dependency-path: agents/go/go.sum }
       - id: rust
         uses: dtolnay/rust-toolchain@stable
@@ -425,7 +425,7 @@ jobs:
       # Go: AWS-LC codegen on a cache miss, and the suite builds the
       # Go example agents
       - uses: actions/setup-go@v6
-        with: { go-version: '1.22', cache: true,
+        with: { go-version-file: agents/go/go.mod, cache: true,
                 cache-dependency-path: agents/go/go.sum }
       - id: rust
         uses: dtolnay/rust-toolchain@stable

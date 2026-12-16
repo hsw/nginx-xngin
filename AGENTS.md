@@ -19,9 +19,12 @@
   `--check-config` checks a start's flags; `metrics.rs` = Prometheus
   collector + blocking `/metrics` server; see its README) +
   `examples/sink_gate.rs` (body-sink deny/panic example; fixture for
-  `test/cases/test_sdk_sink.py`) + `examples/body_stream_agent.rs`
-  (test helper for `test/cases/test_sdk_body_stream.py`, with the Go
-  twin `agents/go/internal/bodystreamagent`). Tests:
+  `test/cases/test_sdk_sink.py` and, with its test-helper flags
+  `--deny-body-bytes`/`--allow-req-body-bytes`,
+  `test/cases/test_sdk_verdict_frame_cap.py`) +
+  `examples/body_stream_agent.rs` (test helper for
+  `test/cases/test_sdk_body_stream.py`, with the Go twin
+  `agents/go/internal/bodystreamagent`). Tests:
   `tests/leak_watch_*.rs` (include the example's modules by
   `#[path]`), `tests/server_stats.rs` (`ServerStats` through a real
   `Server::listen`), shared fixtures in `tests/common/` (`tls.rs`:
@@ -307,7 +310,19 @@ python3 -m pytest test/cases -q
   or the wire shows the upstream status.
 - VERDICT is a single frame: fields (e.g. a large `req-body`) must fit
   the negotiated `max-frame-size` (16k default); big payload tests should
-  route bodies through BODY frames/echo, not the verdict.
+  route bodies through BODY frames/echo, not the verdict. The engine
+  closes a conn on any oversize frame (its in-flight streams replay
+  once elsewhere or fall to `xngin_fail`), so the
+  Go/Rust SDKs check the frame-len (bytes after the length varint)
+  against min(ENGINE_HELLO max-frame-size, own MaxFrame/max_frame) and
+  degrade instead: deny → action+status, redirect → +location (only
+  a location the engine takes: non-empty, no CR/LF/NUL), allow
+  → minus reason/score, else (or still too big) deny 500 "agent
+  error", never cache-ttl; counted
+  in `OversizeVerdicts()`/`oversize_verdicts()`, logged ≤1/min. Go
+  `PushControl` skips conns the frame doesn't fit and returns an error;
+  a conn joins its set only once AGENT_HELLO is queued (cap set first);
+  Rust `control_frame()` only builds bytes (caller's check).
 - stub_agent stats flush every 0.5s — poll `stats()` or sleep 0.7s+ in
   tests; don't assert on stats immediately after a request.
 - `XNGIN_FAILED_LOGS=<dir>` makes test/cases copy a failed test's
@@ -661,6 +676,20 @@ python3 -m pytest test/cases -q
   for chunked/undeclared reads or over-cap bodies; the flag switches
   the streaming filter to zero-copy borrows of buffers that get
   recycled mid-upload there.
+- The step timer never retries while the body still streams to the
+  agent (`ngx_http_xngin_timeout` returns early on `body_stream` or
+  `stream_failed`), and fails a request then only while a committed
+  replacement is due (`repl_wait`: the slot goes, the 503 answers
+  once the upload is in; `retried` was set at the verdict): a
+  blocking step's stream lost before its body's LAST (conn close or
+  agent ABORT) is resolved by body_post via the fail policy (a
+  committed replacement gets its 503 there, fail_policy overrides
+  open; an async step just ends). After a pass-mode LAST|TRUNCATED the upload
+  goes on with body_stream clear, and a loss or the timer still
+  retries. A truncated retry once landed a bare deny under fail open
+  in terminal() as NGX_DECLINED, re-running the phases until the stack
+  overflowed: body_post's fail-policy pass now clears terminal/own_resp,
+  and terminal() answers 500 + alert for NGX_DECLINED.
 - Tests: `http.client` `request(..., encode_chunked=True)` sends a
   real h1 chunked POST; hyper-h2 is pip-installed for h2c clients;
   `go_agent=[bin, "--listen", "{listen}"]` slots a foreign agent

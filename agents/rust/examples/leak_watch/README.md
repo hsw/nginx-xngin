@@ -655,8 +655,9 @@ a reload the sum of the series need not equal `hits`.
 
 ### SDK counters
 
-The Rust SDK's counters for the agent's listener (`ServerStats`, see
-`Server::stats`) are exported as `xngin_rs_*`. The engine reports its
+These counters of the Rust SDK for the agent's listener (from
+`ServerStats`, see `Server::stats`) are exported as `xngin_rs_*`;
+`ServerStats` has others that are not. The engine reports its
 side of the same conns as `xngin_agent_*`
 ([metrics.md, *Metrics*](../../../../docs/metrics.md#metrics));
 the names do not collide, so both can go to one Prometheus.

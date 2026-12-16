@@ -669,7 +669,8 @@ struct ngx_http_xngin_ctx_s {
                                                 only */
     unsigned                  stream_failed:1; /* agent conn died while
                                                 streaming; resolve in
-                                                body_post/resp_collect */
+                                                body_post/resp_collect,
+                                                never retried */
     unsigned                  resp_body_done:1; /* upstream finished the
                                                 response body */
     unsigned                  resp_upstream_live:1; /* held at a live

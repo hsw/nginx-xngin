@@ -3924,12 +3924,6 @@ fn verdict_marshal_req_uri_req_args() {
 
 // ---------- body-stream replacements ----------
 
-/// A frame's wire size without its frame-len varint: the size
-/// max-frame-size bounds (SPEC §3).
-fn frame_size(f: &Frame) -> usize {
-    frame_header_len(f.sid, f.fid) + f.payload.len()
-}
-
 /// Bytes in which a lost, repeated or misplaced chunk shows.
 fn pattern(n: usize) -> Vec<u8> {
     (0..n).map(|i| (i * 7 + (i >> 8)) as u8).collect()
@@ -4000,9 +3994,9 @@ fn check_streamed(frames: &[Frame], body: &[u8], limit: usize) {
         "VERDICT inlines the body"
     );
     assert!(
-        frame_size(v) <= limit,
+        wire_frame_len(v) <= limit,
         "VERDICT {} bytes > cap {limit}",
-        frame_size(v)
+        wire_frame_len(v)
     );
     let mut got = Vec::new();
     let n = frames.len() - 1;
@@ -4012,10 +4006,10 @@ fn check_streamed(frames: &[Frame], body: &[u8], limit: usize) {
         let want = if i + 1 == n { FL_BODY_LAST | FL_FIN } else { 0 };
         assert_eq!(f.flags, want, "BODY {} flags", i + 1);
         assert!(
-            frame_size(f) <= limit,
+            wire_frame_len(f) <= limit,
             "BODY {} is {} bytes > cap {limit}",
             i + 1,
-            frame_size(f)
+            wire_frame_len(f)
         );
         got.extend_from_slice(&f.payload);
     }
@@ -4060,7 +4054,7 @@ where
 #[tokio::test]
 async fn body_stream_sends_body_frames() {
     let limit = DEFAULT_MAX_FRAME as usize;
-    let budget = limit - frame_header_len(1, 1);
+    let budget = limit - frame_len(1, 1, 0);
     for msg in BLOCKING {
         let resp = msg == "http-response";
         for n in [0, 1, budget - 1, budget, budget + 1, 2 * budget, 1 << 20] {
@@ -4070,7 +4064,7 @@ async fn body_stream_sends_body_frames() {
             let fs = sid_frames(&mut c, 1).await;
             check_streamed(&fs, &pattern(n), limit);
             if n == budget {
-                assert_eq!(frame_size(&fs[1]), limit, "{msg}: one-chunk BODY");
+                assert_eq!(wire_frame_len(&fs[1]), limit, "{msg}: one-chunk BODY");
             }
             if n <= budget {
                 assert_eq!(fs.len(), 2, "{msg}/{n}: one BODY frame");
@@ -4107,7 +4101,7 @@ async fn body_stream_frame_cap_bounds() {
         (512, MIN_MAX_FRAME as usize),
     ] {
         // exactly two full frames at sid 1, fid 1 and 2
-        let n = 2 * (limit - frame_header_len(1, 1));
+        let n = 2 * (limit - frame_len(1, 1, 0));
         let mut srv = server_with(
             Fixed(move |_: &Request| streamed(false, pattern(n))),
             256,
@@ -4121,7 +4115,7 @@ async fn body_stream_frame_cap_bounds() {
         check_streamed(&fs, &pattern(n), limit);
         assert_eq!(fs.len(), 3, "{max_frame}: VERDICT + 2 BODY");
         for f in &fs[1..] {
-            assert_eq!(frame_size(f), limit, "{max_frame}: BODY fid {}", f.fid);
+            assert_eq!(wire_frame_len(f), limit, "{max_frame}: BODY fid {}", f.fid);
         }
     }
 }
@@ -4134,7 +4128,7 @@ async fn body_stream_frame_cap_bounds() {
 async fn body_stream_budget_counts_sid_varint() {
     let limit = DEFAULT_MAX_FRAME as usize;
     for sid in [129u64, 16385] {
-        let budget = limit - frame_header_len(sid, 1);
+        let budget = limit - frame_len(sid, 1, 0);
         for (n, bodies) in [(budget, 1), (budget + 1, 2)] {
             let mut c = spawn_conn(Fixed(move |_: &Request| streamed(false, pattern(n))));
             handshake(&mut c).await;
@@ -4143,7 +4137,7 @@ async fn body_stream_budget_counts_sid_varint() {
             check_streamed(&fs, &pattern(n), limit);
             assert_eq!(fs.len(), 1 + bodies, "sid {sid}, {n} bytes");
             if bodies == 1 {
-                assert_eq!(frame_size(&fs[1]), limit, "sid {sid}: one-chunk BODY");
+                assert_eq!(wire_frame_len(&fs[1]), limit, "sid {sid}: one-chunk BODY");
             }
         }
     }
@@ -4171,7 +4165,7 @@ async fn body_stream_budget_counts_fid_varint() {
     for f in &fs[1..fs.len() - 1] {
         assert_eq!(
             f.payload.len(),
-            limit - frame_header_len(1, f.fid),
+            limit - frame_len(1, f.fid, 0),
             "BODY fid {}",
             f.fid
         );
@@ -4284,7 +4278,7 @@ async fn body_stream_dropped_where_not_streamed() {
         }
         assert_eq!(kv(f, "action"), Some(Value::Str(action.into())), "{name}");
         assert!(
-            frame_size(f) <= DEFAULT_MAX_FRAME as usize,
+            wire_frame_len(f) <= DEFAULT_MAX_FRAME as usize,
             "{name}: VERDICT over the cap"
         );
     }
@@ -4376,4 +4370,667 @@ async fn writer_sends_lone_messages_and_batches_in_order() {
         client.read_exact(&mut got).await.unwrap();
         assert!(got == lone, "lone message bytes differ");
     }
+}
+
+// ---------- frame cap: every agent frame fits the negotiated cap ----------
+
+/// Bytes of the varint for `v`.
+fn varint_len_of(v: u64) -> usize {
+    let mut b = Vec::new();
+    enc_varint(&mut b, v);
+    b.len()
+}
+
+/// A frame's frame-len as the engine measures it: the bytes after the
+/// length varint (SPEC §3).
+fn wire_frame_len(f: &Frame) -> usize {
+    1 + 4 + varint_len_of(f.sid) + varint_len_of(f.fid) + f.payload.len()
+}
+
+/// The field names of a VERDICT, in order.
+fn field_names(f: &Frame) -> Vec<String> {
+    f.kvs().unwrap().into_iter().map(|(k, _)| k).collect()
+}
+
+/// A `Verdict::deny(403, "x")` with an `n`-byte body.
+fn deny_body(n: usize) -> Verdict {
+    Verdict {
+        body: Some(vec![b'b'; n]),
+        ..Verdict::deny(403, "x")
+    }
+}
+
+/// The largest body of a [`deny_body`] whose frame at sid 1 fits `cap`.
+fn deny_body_at(cap: usize) -> usize {
+    let fits =
+        |n: usize| wire_frame_len(&Frame::new(FT_VERDICT, 0, 1, 0, deny_body(n).marshal())) <= cap;
+    let mut n = cap;
+    while !fits(n) {
+        n -= 1;
+    }
+    n
+}
+
+type Pick = Box<dyn Fn(&str) -> Verdict + Send + Sync>;
+
+/// Answers each stream with the verdict `pick` gives for its uri: from
+/// `early_verdict` when `early` is set, else from `handle`.
+struct ByUri {
+    pick: Pick,
+    early: bool,
+}
+
+#[async_trait]
+impl AgentHandler for ByUri {
+    async fn handle(&self, req: &Request) -> Verdict {
+        (self.pick)(req.get("uri").unwrap_or(""))
+    }
+
+    async fn early_verdict(&self, req: &Request) -> Option<Verdict> {
+        let uri = req.get("uri").unwrap_or("");
+        self.early.then(|| (self.pick)(uri))
+    }
+}
+
+fn by_uri(pick: impl Fn(&str) -> Verdict + Send + Sync + 'static) -> ByUri {
+    ByUri {
+        pick: Box::new(pick),
+        early: false,
+    }
+}
+
+/// A conn of a server with its own `max_frame`, after an ENGINE_HELLO
+/// whose `max-frame-size` is `engine` (None: no such field).
+async fn cap_conn<H: AgentHandler>(
+    h: H,
+    own: u32,
+    engine: Option<Value>,
+) -> (DuplexStream, Arc<ServerStats>) {
+    cap_conn_logged(h, own, engine, None).await
+}
+
+/// [`cap_conn`] whose degrade log lines go to `log` (None: stderr).
+async fn cap_conn_logged<H: AgentHandler>(
+    h: H,
+    own: u32,
+    engine: Option<Value>,
+    log: Option<LogSink>,
+) -> (DuplexStream, Arc<ServerStats>) {
+    let mut srv = server_with(h, 256, None);
+    srv.max_frame = own;
+    let (mut c, server) = tokio::io::duplex(64 * 1024);
+    let stats = srv.stats();
+    let mut cfg = srv.conn_cfg();
+    if let Some(log) = log {
+        Arc::get_mut(&mut cfg).unwrap().log = log;
+    }
+    tokio::spawn(conn(Box::new(server), Arc::new(srv.handler), cfg));
+    let mut p = Vec::new();
+    enc_kv(&mut p, "version", &Value::Uint(VERSION as u64));
+    if let Some(v) = engine {
+        enc_kv(&mut p, "max-frame-size", &v);
+    }
+    send(&mut c, &Frame::new(FT_ENGINE_HELLO, 0, 0, 0, p)).await;
+    read_through(&mut c, FT_AGENT_HELLO, 0).await;
+    (c, stats)
+}
+
+/// Send a headers-only request NOTIFY for `uri` on `sid` and return its
+/// VERDICT. Frames are read as the engine reads them, capped at 16384:
+/// a larger one fails the read.
+async fn ask(c: &mut DuplexStream, sid: u64, uri: &str) -> Frame {
+    send(c, &req_notify(sid, uri, 0)).await;
+    let fs = read_through(c, FT_VERDICT, sid).await;
+    verdict_for(&fs, sid).clone()
+}
+
+/// The verdict is a compact deny 403: action and status only.
+fn assert_compact_deny(f: &Frame, cap: usize, what: &str) {
+    let flen = wire_frame_len(f);
+    assert!(flen <= cap, "{what}: frame-len {flen} over the cap {cap}");
+    assert_eq!(field_names(f), ["action", "status"], "{what}");
+    assert_eq!(kv(f, "action"), Some(Value::Str("deny".into())), "{what}");
+    assert_eq!(kv(f, "status"), Some(Value::Int(403)), "{what}");
+}
+
+/// The verdict is the agent-error deny 500, with no cache-ttl.
+fn assert_agent_error(f: &Frame, cap: usize, what: &str) {
+    let flen = wire_frame_len(f);
+    assert!(flen <= cap, "{what}: frame-len {flen} over the cap {cap}");
+    assert_eq!(field_names(f), ["action", "status", "reason"], "{what}");
+    assert_eq!(kv(f, "action"), Some(Value::Str("deny".into())), "{what}");
+    assert_eq!(kv(f, "status"), Some(Value::Int(500)), "{what}");
+    let reason = Some(Value::Str("agent error".into()));
+    assert_eq!(kv(f, "reason"), reason, "{what}");
+}
+
+const CAP: usize = DEFAULT_MAX_FRAME as usize;
+
+/// The boundary is the engine's own measure: at sid 1 the largest
+/// `deny(403, "x")` body whose frame is 16384 bytes goes out unchanged
+/// (16336 bytes, as in the Go SDK); one more byte and it degrades to a
+/// compact deny (action + status), which drops body, content type,
+/// reason, vars and cache-ttl. At sid 129 the sid takes two varint
+/// bytes, so the body that fits is one byte shorter.
+#[tokio::test]
+async fn verdict_frame_cap_boundary() {
+    let at = deny_body_at(CAP);
+    assert_eq!(at, 16336, "same boundary as the Go SDK");
+    let (mut c, stats) = cap_conn(
+        by_uri(move |uri| match uri {
+            "/fit" => deny_body(at),
+            "/over" => deny_body(at + 1),
+            "/fit129" => deny_body(16335),
+            "/over129" => deny_body(16336),
+            _ => Verdict {
+                content_type: Some("text/html".into()),
+                vars: vec![("rule".into(), "942100".into())],
+                cache_ttl: Some(60),
+                score: Some(7),
+                ..deny_body(20000)
+            },
+        }),
+        DEFAULT_MAX_FRAME,
+        None,
+    )
+    .await;
+
+    let f = ask(&mut c, 1, "/fit").await;
+    assert_eq!(wire_frame_len(&f), CAP);
+    assert_eq!(kv(&f, "body"), Some(Value::Bin(vec![b'b'; at])));
+    assert_eq!(kv(&f, "reason"), Some(Value::Str("x".into())));
+    assert_eq!(stats.oversize_verdicts(), 0);
+
+    for (n, uri) in ["/over", "/big"].into_iter().enumerate() {
+        let f = ask(&mut c, 1, uri).await;
+        assert_compact_deny(&f, CAP, uri);
+        assert_eq!(stats.oversize_verdicts(), n as u64 + 1, "{uri}");
+    }
+
+    let f = ask(&mut c, 129, "/fit129").await;
+    assert_eq!(wire_frame_len(&f), CAP);
+    assert_eq!(kv(&f, "body"), Some(Value::Bin(vec![b'b'; 16335])));
+    let f = ask(&mut c, 129, "/over129").await;
+    assert_compact_deny(&f, CAP, "/over129");
+    assert_eq!(stats.oversize_verdicts(), 3);
+}
+
+/// An oversize verdict that is not a deny or a redirect cannot be cut
+/// down without changing what reaches upstream or the client: it
+/// becomes the agent-error deny 500, never cached. An allow whose
+/// replacement body is lost would otherwise pass the original.
+#[tokio::test]
+async fn verdict_frame_cap_allow_fails_closed() {
+    fn pick(uri: &str) -> Verdict {
+        let huge = "v".repeat(20000);
+        let allow = Verdict {
+            cache_ttl: Some(60),
+            ..Verdict::allow()
+        };
+        match uri {
+            "/req-body" => Verdict {
+                req_body: Some(vec![b'b'; 20000]),
+                ..allow
+            },
+            "/res-body" => Verdict {
+                res_body: Some(vec![b'b'; 20000]),
+                ..allow
+            },
+            "/vars" => Verdict {
+                vars: vec![("echo".into(), huge)],
+                ..allow
+            },
+            "/hdr-set" => Verdict {
+                set_headers: vec![("X-Echo".into(), huge)],
+                ..allow
+            },
+            "/res-hdr-set" => Verdict {
+                res_set_headers: vec![("X-Echo".into(), huge)],
+                ..allow
+            },
+            "/unknown" => Verdict {
+                action: "tarpit".into(),
+                reason: Some(huge),
+                ..Default::default()
+            },
+            _ => Verdict {
+                action: "redirect".into(),
+                status: Some(302),
+                location: Some(format!("/{huge}")),
+                ..Default::default()
+            },
+        }
+    }
+    let (mut c, stats) = cap_conn(by_uri(pick), DEFAULT_MAX_FRAME, None).await;
+    let uris = [
+        "/req-body",
+        "/res-body",
+        "/vars",
+        "/hdr-set",
+        "/res-hdr-set",
+        "/unknown",
+        "/redirect-huge",
+    ];
+    for (n, uri) in uris.into_iter().enumerate() {
+        let f = ask(&mut c, 1, uri).await;
+        assert_agent_error(&f, CAP, uri);
+        assert_eq!(stats.oversize_verdicts(), n as u64 + 1, "{uri}");
+    }
+}
+
+/// An oversize redirect keeps its target: action, status and location.
+#[tokio::test]
+async fn verdict_frame_cap_redirect_keeps_location() {
+    let (mut c, stats) = cap_conn(
+        by_uri(|_| Verdict {
+            action: "redirect".into(),
+            status: Some(302),
+            location: Some("/login".into()),
+            reason: Some("r".repeat(20000)),
+            cache_ttl: Some(30),
+            ..Default::default()
+        }),
+        DEFAULT_MAX_FRAME,
+        None,
+    )
+    .await;
+    let f = ask(&mut c, 1, "/r").await;
+    assert!(wire_frame_len(&f) <= CAP);
+    assert_eq!(field_names(&f), ["action", "status", "location"]);
+    assert_eq!(kv(&f, "action"), Some(Value::Str("redirect".into())));
+    assert_eq!(kv(&f, "status"), Some(Value::Int(302)));
+    assert_eq!(kv(&f, "location"), Some(Value::Str("/login".into())));
+    assert_eq!(stats.oversize_verdicts(), 1);
+}
+
+/// An oversize redirect whose location the engine rejects (none, empty,
+/// or with CR, LF or NUL) cannot keep it: the engine would answer the
+/// reduced redirect with its fail policy, and on a held response
+/// `xngin_fail open` passes the original. It becomes the agent-error
+/// deny 500, on a request stream and on a held response alike.
+#[tokio::test]
+async fn verdict_frame_cap_redirect_bad_location_fails_closed() {
+    fn pick(uri: &str) -> Verdict {
+        let location = match uri {
+            "/none" => None,
+            "/empty" => Some(String::new()),
+            "/cr" => Some("/a\rb".into()),
+            "/lf" => Some("/a\nb".into()),
+            _ => Some("/a\0b".into()),
+        };
+        Verdict {
+            action: "redirect".into(),
+            status: Some(302),
+            location,
+            reason: Some("r".repeat(20000)),
+            cache_ttl: Some(30),
+            ..Default::default()
+        }
+    }
+    let (mut c, stats) = cap_conn(by_uri(pick), DEFAULT_MAX_FRAME, None).await;
+    let mut sid = 0;
+    for uri in ["/none", "/empty", "/cr", "/lf", "/nul"] {
+        for msg in ["http-request", "http-response"] {
+            sid += 2;
+            send(&mut c, &open_notify(msg, sid, uri, 0, &[])).await;
+            let fs = read_through(&mut c, FT_VERDICT, sid).await;
+            let f = verdict_for(&fs, sid).clone();
+            assert_agent_error(&f, CAP, &format!("{uri} {msg}"));
+            assert_eq!(stats.oversize_verdicts(), sid / 2, "{uri} {msg}");
+        }
+    }
+}
+
+#[test]
+fn usable_location_is_the_engines_test() {
+    assert!(!usable_location(None));
+    assert!(!usable_location(Some("")));
+    assert!(usable_location(Some("/")));
+    assert!(usable_location(Some("https://example.com/x?y")));
+    for bad in ["/a\rb", "/a\nb", "/a\0b"] {
+        assert!(!usable_location(Some(bad)), "{bad:?}");
+    }
+}
+
+/// The send cap is min(engine HELLO max-frame-size, `Server::max_frame`);
+/// an engine HELLO without the field, or with 0, means 16384 (the other
+/// fallbacks: [`send_cap_fallbacks`]).
+#[tokio::test]
+async fn verdict_frame_cap_negotiated() {
+    const OWN: u32 = DEFAULT_MAX_FRAME;
+    let cases: [(&str, Option<Value>, u32, usize); 4] = [
+        ("engine-4096", Some(Value::Uint(4096)), OWN, 4096),
+        ("engine-absent", None, OWN, CAP),
+        ("engine-0", Some(Value::Uint(0)), OWN, CAP),
+        ("own-2048", Some(Value::Uint(16384)), 2048, 2048),
+    ];
+    for (name, engine, own, limit) in cases {
+        let at = deny_body_at(limit);
+        let (mut c, stats) = cap_conn(
+            by_uri(move |uri| deny_body(if uri == "/at" { at } else { at + 1 })),
+            own,
+            engine,
+        )
+        .await;
+        let f = ask(&mut c, 1, "/at").await;
+        assert_eq!(wire_frame_len(&f), limit, "{name}");
+        assert!(kv(&f, "body").is_some(), "{name}: body dropped");
+        assert_eq!(stats.oversize_verdicts(), 0, "{name}");
+        let f = ask(&mut c, 1, "/over").await;
+        assert_compact_deny(&f, limit, name);
+        assert_eq!(stats.oversize_verdicts(), 1, "{name}");
+    }
+}
+
+/// The early-verdict path shares the check: an oversize early deny
+/// degrades like a final one.
+#[tokio::test]
+async fn verdict_frame_cap_early() {
+    let (mut c, stats) = cap_conn(
+        ByUri {
+            pick: Box::new(|_| deny_body(20000)),
+            early: true,
+        },
+        DEFAULT_MAX_FRAME,
+        None,
+    )
+    .await;
+    send(&mut c, &req_notify(1, "/e", FL_NOTIFY_HAS_BODY)).await;
+    let fs = read_through(&mut c, FT_VERDICT, 1).await;
+    assert_compact_deny(verdict_for(&fs, 1), CAP, "early");
+    assert_eq!(stats.oversize_verdicts(), 1);
+}
+
+/// A sink that answers with `v`: on its first chunk when `on_chunk`,
+/// else from `finish`.
+struct OneShot {
+    v: Option<Verdict>,
+    on_chunk: bool,
+}
+
+impl BodySink for OneShot {
+    fn chunk(&mut self, _data: &[u8]) -> Flow {
+        match self.v.take() {
+            Some(v) if self.on_chunk => Flow::Verdict(Box::new(v)),
+            v => {
+                self.v = v;
+                Flow::Continue
+            }
+        }
+    }
+
+    fn finish(self: Box<Self>, _truncated: bool) -> Option<Verdict> {
+        self.v
+    }
+}
+
+/// Every stream with a body gets a [`OneShot`] sink with the verdict
+/// `pick` gives for its uri; a uri starting "/chunk" answers on the
+/// first chunk.
+struct SinkByUri(Pick);
+
+#[async_trait]
+impl AgentHandler for SinkByUri {
+    async fn handle(&self, _req: &Request) -> Verdict {
+        Verdict::deny(403, "handle must not run")
+    }
+
+    fn body_sink(&self, view: &NotifyView) -> Option<Box<dyn BodySink>> {
+        let uri = view.get_str("uri").unwrap_or("");
+        Some(Box::new(OneShot {
+            v: Some((self.0)(uri)),
+            on_chunk: uri.starts_with("/chunk"),
+        }))
+    }
+}
+
+/// A sink's verdict goes through the same check: on a blocking stream
+/// (before LAST and at it) and on an async step.
+#[tokio::test]
+async fn verdict_frame_cap_sinks() {
+    let (mut c, stats) = cap_conn(
+        SinkByUri(Box::new(|uri| {
+            if uri.ends_with("-allow") {
+                Verdict {
+                    req_body: Some(vec![b'b'; 20000]),
+                    ..Verdict::allow()
+                }
+            } else {
+                deny_body(20000)
+            }
+        })),
+        DEFAULT_MAX_FRAME,
+        None,
+    )
+    .await;
+    send(&mut c, &held("http-request", 1, "/chunk-deny")).await;
+    send(&mut c, &body(1, 0, 0, b"a")).await;
+    send(&mut c, &held("http-response", 3, "/finish-deny")).await;
+    send(&mut c, &body(3, FL_BODY_LAST, 0, b"a")).await;
+    send(&mut c, &held("http-request", 5, "/finish-allow")).await;
+    send(&mut c, &body(5, FL_BODY_LAST, 0, b"a")).await;
+    send(&mut c, &async_step(7, "/chunk-allow")).await;
+    send(&mut c, &body(7, 0, 0, b"a")).await;
+    send(&mut c, &Frame::new(FT_PING, 0, 0, 0, b"p".to_vec())).await;
+    let fs = read_through(&mut c, FT_PONG, 0).await;
+    let want: Vec<_> = [1, 3, 5, 7].map(|s| (FT_VERDICT, s)).into();
+    assert_eq!(answers(&fs), want);
+    assert_compact_deny(answer_for(&fs, 1), CAP, "blocking chunk deny");
+    assert_compact_deny(answer_for(&fs, 3), CAP, "blocking finish deny");
+    assert_agent_error(answer_for(&fs, 5), CAP, "blocking finish allow");
+    assert_agent_error(answer_for(&fs, 7), CAP, "async step allow");
+    assert_eq!(stats.oversize_verdicts(), 4);
+}
+
+/// The plain-allow fast path skips the check: its frame is tiny, under
+/// any cap an engine would announce, at the largest sid too.
+#[test]
+fn plain_allow_frame_fits_1024() {
+    let f = Frame::new(FT_VERDICT, FL_FIN, u64::MAX, 0, Verdict::allow().marshal());
+    assert!(wire_frame_len(&f) <= 1024, "{}", wire_frame_len(&f));
+}
+
+/// The send cap falls back to 16384 on anything but a non-zero UINT64
+/// `max-frame-size` (SPEC types it so; the engine encodes a UINT), and
+/// on a HELLO that does not decode; the agent's own cap still bounds it.
+#[test]
+fn send_cap_fallbacks() {
+    let hello = |v: Value| {
+        let mut p = Vec::new();
+        enc_kv(&mut p, "version", &Value::Uint(VERSION as u64));
+        enc_kv(&mut p, "max-frame-size", &v);
+        p
+    };
+    let cases: [(&str, Vec<u8>, u32, u32); 6] = [
+        ("uint", hello(Value::Uint(4096)), 16384, 4096),
+        ("int", hello(Value::Int(1500)), 16384, 16384),
+        ("negative int", hello(Value::Int(-1)), 16384, 16384),
+        ("str", hello(Value::Str("x".into())), 16384, 16384),
+        ("malformed", vec![0xff, 0xff, 0xff], 16384, 16384),
+        ("malformed, own 2048", vec![0xff, 0xff, 0xff], 2048, 2048),
+    ];
+    for (name, p, own, want) in cases {
+        assert_eq!(send_cap(&p, own), want, "{name}");
+    }
+}
+
+/// An oversize allow first drops `reason` and `score` (and cache-ttl),
+/// which set only log variables: what it changes still goes out. Still
+/// too big, it fails closed.
+#[tokio::test]
+async fn verdict_frame_cap_allow_drops_reason_score() {
+    let (mut c, stats) = cap_conn(
+        by_uri(|uri| {
+            let v = Verdict {
+                reason: Some("r".repeat(20000)),
+                score: Some(9),
+                cache_ttl: Some(60),
+                vars: vec![("rule".into(), "942100".into())],
+                ..Verdict::allow()
+            };
+            match uri {
+                "/info" => v,
+                _ => Verdict {
+                    req_body: Some(vec![b'b'; 20000]),
+                    ..v
+                },
+            }
+        }),
+        DEFAULT_MAX_FRAME,
+        None,
+    )
+    .await;
+    let f = ask(&mut c, 1, "/info").await;
+    assert!(wire_frame_len(&f) <= CAP);
+    assert_eq!(field_names(&f), ["action", "vars"]);
+    assert_eq!(kv(&f, "action"), Some(Value::Str("allow".into())));
+    assert_eq!(stats.oversize_verdicts(), 1);
+    let f = ask(&mut c, 1, "/info-and-req-body").await;
+    assert_agent_error(&f, CAP, "/info-and-req-body");
+    assert_eq!(stats.oversize_verdicts(), 2);
+}
+
+/// An oversize deny without a status degrades to a bare deny: no
+/// status field, so the engine answers its default 403.
+#[tokio::test]
+async fn verdict_frame_cap_deny_default_status() {
+    let (mut c, stats) = cap_conn(
+        by_uri(|_| Verdict {
+            action: "deny".into(),
+            body: Some(vec![b'b'; 20000]),
+            ..Default::default()
+        }),
+        DEFAULT_MAX_FRAME,
+        None,
+    )
+    .await;
+    let f = ask(&mut c, 1, "/d").await;
+    assert_eq!(field_names(&f), ["action"]);
+    assert_eq!(kv(&f, "action"), Some(Value::Str("deny".into())));
+    assert_eq!(stats.oversize_verdicts(), 1);
+}
+
+/// A body-carrying stream's verdict from `handle` (after LAST) goes
+/// through the same check.
+#[tokio::test]
+async fn verdict_frame_cap_after_body() {
+    let (mut c, stats) = cap_conn(by_uri(|_| deny_body(20000)), DEFAULT_MAX_FRAME, None).await;
+    send(&mut c, &req_notify(1, "/b", FL_NOTIFY_HAS_BODY)).await;
+    send(&mut c, &body(1, FL_BODY_LAST, 0, b"a")).await;
+    let fs = read_through(&mut c, FT_VERDICT, 1).await;
+    assert_compact_deny(verdict_for(&fs, 1), CAP, "after body");
+    assert_eq!(stats.oversize_verdicts(), 1);
+}
+
+/// A log line names what was sent; an allow says what it lost and a
+/// deny without status that the engine's default applies.
+#[test]
+fn oversize_sent_label() {
+    let bare_deny = Verdict {
+        action: "deny".into(),
+        ..Default::default()
+    };
+    assert_eq!(sent_label(&Verdict::deny(403, "x")), "deny 403");
+    assert_eq!(sent_label(&agent_error()), "deny 500");
+    assert_eq!(sent_label(&bare_deny), "deny (default status)");
+    assert_eq!(
+        sent_label(&Verdict::allow()),
+        "allow without reason and score"
+    );
+}
+
+/// An agent's text in a log line: one line, cut at 1024 bytes on a char
+/// boundary with "..." appended, as the Go SDK's `logText` cuts it.
+#[test]
+fn log_text_bounds_one_line() {
+    assert_eq!(log_text("deny"), "deny");
+    assert_eq!(log_text("a\r\nb"), "a\\r\\nb");
+    let long = format!("a\nb{}", "é".repeat(20000));
+    let got = log_text(&long);
+    assert!(!got.contains('\n') && got.ends_with("..."), "{got:?}");
+    // 3 ASCII bytes, then 2-byte chars: byte 1024 splits one, so the
+    // cut falls back to 1023 (3 + 510 * 2); the LF is 2 bytes escaped
+    assert_eq!(got.len(), 1 + 2 + 1 + 510 * 2 + 3);
+    let exact = "x".repeat(1024);
+    assert_eq!(log_text(&exact), exact);
+}
+
+/// A degrade is counted and claims the once-a-minute log slot (the line
+/// itself, on stderr, is checked end to end); a verdict that fits is
+/// neither counted nor logged, and every frame fits the cap.
+#[test]
+fn oversize_count_and_log_slot() {
+    // a blocking request stream at the default cap
+    fn push(out: &mut Vec<u8>, sid: u64, v: Verdict, stats: &ServerStats) -> Option<String> {
+        let to = Answering {
+            resp: false,
+            blocking: true,
+        };
+        let max = DEFAULT_MAX_FRAME;
+        push_verdict(out, sid, v, to, max, max as usize, stats)
+    }
+    let stats = ServerStats::default();
+    let mut out = Vec::new();
+    let line = push(&mut out, 9, deny_body(10), &stats);
+    assert_eq!(line, None);
+    assert_eq!(stats.oversize_verdicts(), 0);
+    assert!(stats.oversize_log_due(), "a fitting verdict took the slot");
+    let stats = ServerStats::default();
+    let mut lines = Vec::new();
+    for sid in [5, 7] {
+        lines.push(push(&mut out, sid, deny_body(20000), &stats));
+    }
+    assert!(lines[0].as_deref().is_some_and(|l| l.contains("sid 5")));
+    assert_eq!(lines[1], None, "throttled");
+    assert_eq!(stats.oversize_verdicts(), 2);
+    assert!(!stats.oversize_log_due(), "the first degrade took the slot");
+    let fs = feed(&mut out).unwrap();
+    assert_eq!(fs.iter().map(|f| f.sid).collect::<Vec<_>>(), [9, 5, 7]);
+}
+
+/// A degrade's log line is written once its verdict is queued, and off
+/// the conn's tasks: a log sink that blocks until the peer has read the
+/// verdict, as a stuck stderr would, holds up neither a handler's
+/// verdict (sent from its stream task) nor a sink's (sent by the read
+/// pass). Were the line written first, or on the runtime's thread, the
+/// sink would time out before the verdict went out.
+#[tokio::test]
+async fn verdict_frame_cap_log_after_queue() {
+    log_after_queue(by_uri(|_| deny_body(20000)), false).await;
+    log_after_queue(SinkByUri(Box::new(|_| deny_body(20000))), true).await;
+}
+
+async fn log_after_queue<H: AgentHandler>(h: H, sink: bool) {
+    let what = match sink {
+        true => "sink verdict",
+        false => "handler verdict",
+    };
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = std::sync::Mutex::new(released);
+    let (logged_tx, logged) = std::sync::mpsc::channel::<(String, bool)>();
+    let logged_tx = std::sync::Mutex::new(logged_tx);
+    let log: LogSink = Arc::new(move |line| {
+        let read = released
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .is_ok();
+        let _ = logged_tx.lock().unwrap().send((line, read));
+    });
+    let (mut c, stats) = cap_conn_logged(h, DEFAULT_MAX_FRAME, None, Some(log)).await;
+    let f = if sink {
+        send(&mut c, &held("http-request", 1, "/finish-deny")).await;
+        send(&mut c, &body(1, FL_BODY_LAST, 0, b"a")).await;
+        let fs = read_through(&mut c, FT_VERDICT, 1).await;
+        verdict_for(&fs, 1).clone()
+    } else {
+        ask(&mut c, 1, "/x").await
+    };
+    assert_compact_deny(&f, CAP, what);
+    release.send(()).unwrap();
+    let (line, read) = logged.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(read, "{what}: logged before the verdict was read");
+    assert!(line.contains("sid 1: deny verdict frame of"), "{line}");
+    assert!(line.contains("sent deny 403 instead (1 oversize"), "{line}");
+    assert_eq!(stats.oversize_verdicts(), 1, "{what}");
 }

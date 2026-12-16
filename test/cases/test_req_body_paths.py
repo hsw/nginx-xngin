@@ -259,21 +259,26 @@ def _raw_post(s, whole=False):
 
 
 def _read_all(sock):
+    """the one response the peer sends until EOF; a reset ends the read
+    too (a crashed worker), a stalled read raises"""
     buf = b""
-    while True:
-        data = sock.recv(65536)
-        if not data:
-            break
-        buf += data
+    try:
+        while True:
+            data = sock.recv(65536)
+            if not data:
+                break
+            buf += data
+    except ConnectionResetError:
+        pass
     sock.close()
     resps, _ = split_responses(buf)
     assert len(resps) == 1, buf[:300]
     return resps[0]
 
 
-def _agent_gone(s):
+def _agent_gone(s, idx=0):
     conns = stacklib.poll(
-        lambda: s.status()["groups"][0]["agents"][0]["conns"],
+        lambda: s.status()["groups"][0]["agents"][idx]["conns"],
         lambda cs: not any(x["ready"] for x in cs), 5)
     assert not any(x["ready"] for x in conns), conns
 
@@ -1383,6 +1388,14 @@ def _read_for(sock, secs):
         buf += d
 
 
+def _no_answer_yet(sock):
+    """nothing arrives within a short wait, the conn stays open"""
+    got, closed = _read_for(sock, 0.3)
+    assert (got, closed) == (b"", False), \
+        f"answered mid-upload: {got[:200]!r} closed={closed}"
+    sock.settimeout(5)
+
+
 @pytest.mark.parametrize("path", [
     "deny", "deny_body", "deny_444", "fail", "ban", "cached_deny",
     "cached_deny_body"])
@@ -1584,13 +1597,7 @@ def test_agent_dies_mid_upload_fail_policy_after_upload(stack, fail):
         assert not any(x["ready"] for x in conns), conns
         # the engine knows the agent is gone: still no answer while
         # the upload is short of its last byte
-        c.settimeout(0.3)
-        try:
-            early = c.recv(65536)
-        except socket.timeout:
-            early = None
-        assert early is None, f"answered mid-upload: {early[:200]!r}"
-        c.settimeout(5)
+        _no_answer_yet(c)
         c.sendall(body[2000:] + b"GET /plain/next HTTP/1.1\r\nHost: x\r\n"
                   b"Connection: close\r\n\r\n")
         buf = b""
@@ -1613,6 +1620,193 @@ def test_agent_dies_mid_upload_fail_policy_after_upload(stack, fail):
             if "err=down" in ln] == [str(resps[0][0])], log
     # the upstream saw /plain/next, and /up only when failing open
     assert hits(s) == h0 + (1 if fail == "close" else 2)
+
+
+LOST_STEP_TIMEOUT = 3
+# past the step timer, so it has surely fired
+TIMER_MARGIN = 0.5
+# past the step timer with room to spare: the timer fires mid-upload
+BODY_TIMEOUT = LOST_STEP_TIMEOUT + 3
+
+
+def _lost_stack(stack, fail, rules, extra=""):
+    return stack(agents_rules=rules, fail=fail,
+                 timeout=f"{LOST_STEP_TIMEOUT}s", loglevel="info",
+                 loc_extra="xngin_body_inspect on;" + extra,
+                 loc_blocks=PLAIN).start()
+
+
+def _lost_post(s, chunked):
+    """a socket with a POST of /evil sent up to half its body; the rest
+    of the body, to send later"""
+    sock = socket.create_connection(("127.0.0.1", s.listen_port), 5)
+    sock.settimeout(5)
+    head = (b"POST /evil HTTP/1.1\r\nHost: x\r\nConnection: close\r\n"
+            b"Content-Type: text/plain\r\n")
+    if chunked:
+        sock.sendall(head + b"Transfer-Encoding: chunked\r\n\r\n"
+                     + chunk(b"0123456789"))
+        return sock, chunk(b"abcdefghij") + b"0\r\n\r\n"
+    sock.sendall(head + b"Content-Length: 20\r\n\r\n0123456789")
+    return sock, b"abcdefghij"
+
+
+def _notified_agent(s, timeout):
+    """the index of the one agent that got the NOTIFY"""
+    got = stacklib.poll(
+        lambda: [i for i, a in enumerate(s.agents)
+                 if (a.stats().get("notifies") or 0) >= 1],
+        bool, timeout)
+    assert len(got) == 1, got
+    return got[0]
+
+
+def _kill_agent(s, idx):
+    s.agents[idx].kill()
+    _agent_gone(s, idx)
+
+
+def _finish_lost_post(sock, rest, t_seen, timer):
+    """after the loss: wait past the step timer armed at *t_seen* when
+    it `fires`, check nothing is answered yet, send the rest of the
+    body; the response"""
+    if timer == "fires":
+        time.sleep(max(0.0, t_seen + LOST_STEP_TIMEOUT + TIMER_MARGIN
+                       - time.monotonic()))
+    _no_answer_yet(sock)
+    sock.sendall(rest)
+    return _read_all(sock)
+
+
+def _fail_policy_applied(s, fail, code, body, h0):
+    """open passed the whole body upstream, close answered 503, both
+    logged err=down; the worker serves on"""
+    if fail == "open":
+        assert code == 200, body[:200]
+        assert json.loads(body)["body"] == "0123456789abcdefghij"
+    else:
+        assert code == 503, body[:200]
+    log = s.wait_log("err=down")
+    assert [ln.split(" act=")[0] for ln in log.splitlines()
+            if "err=down" in ln] == [str(code)], log
+    assert hits(s) == h0 + (1 if fail == "open" else 0)
+    _worker_fine(s)
+
+
+def _worker_fine(s):
+    """the worker serves on (the agents allow this path), and neither
+    crashed nor hit the status-less terminal answer"""
+    nst, _, nbody = s.request("/next")
+    assert nst == 200, nbody[:200]
+    err = s.error_log()
+    assert "exited on signal" not in err, err[-2000:]
+    assert "terminal answer without a status" not in err, err[-2000:]
+
+
+@pytest.mark.parametrize("fail,timer,drain,chunked", [
+    pytest.param("open", "fires", True, False, id="open-fires"),
+    pytest.param("close", "fires", True, False, id="close-fires"),
+    pytest.param("open", "idle", True, False, id="open-idle"),
+    pytest.param("close", "idle", True, False, id="close-idle"),
+    pytest.param("open", "fires", False, False, id="open-fires-nodrain"),
+    pytest.param("close", "fires", False, False, id="close-fires-nodrain"),
+    pytest.param("open", "fires", True, True, id="open-fires-chunked")])
+def test_conn_lost_mid_upload_applies_fail_policy(stack, fail, timer,
+                                                  drain, chunked):
+    """The conn that got the NOTIFY of a request dies while its body is
+    still uploading (another agent of the group would deny the path).
+    The stream can't be replayed with the body it lost, so no agent is
+    asked again (no retry with a truncated body), whether or not the
+    step timer fires before the upload ends, also under
+    xngin_upload_drain off.  Nothing answers before the upload is in;
+    then xngin_fail applies — open passes the whole body upstream,
+    close answers 503 (err=down) — and the worker survives to serve
+    the next request."""
+    s = _lost_stack(stack, fail, [_evil(DENY), _evil(DENY)],
+                    "" if drain else " xngin_upload_drain off;")
+    h0 = hits(s)
+    t0 = time.monotonic()
+    sock, rest = _lost_post(s, chunked)
+    try:
+        idx = _notified_agent(s, LOST_STEP_TIMEOUT)
+        # the step timer is armed by then
+        t_seen = time.monotonic()
+        _kill_agent(s, idx)
+        assert time.monotonic() - t0 < LOST_STEP_TIMEOUT, \
+            "precondition missed: loss after the step timer"
+        code, _, body = _finish_lost_post(sock, rest, t_seen, timer)
+    finally:
+        sock.close()
+    # no truncated retry: checked before any further request
+    st = s.agents[1 - idx].fresh_stats()
+    assert not st.get("notifies"), (st.get("notifies"), code)
+    _fail_policy_applied(s, fail, code, body, h0)
+
+
+@pytest.mark.parametrize("fail", ["open", "close"])
+def test_agent_abort_mid_upload_applies_fail_policy(stack, fail):
+    """The agent ABORTs a request's stream on its NOTIFY while the body
+    is still uploading; its conn stays ready.  The stream is not
+    replayed on that conn either once the step timer fires: the agent
+    sees one NOTIFY, and xngin_fail applies once the upload is in."""
+    s = _lost_stack(stack, fail, [_evil(DENY, early=True, abort=True)])
+    h0 = hits(s)
+    t0 = time.monotonic()
+    sock, rest = _lost_post(s, False)
+    try:
+        idx = _notified_agent(s, LOST_STEP_TIMEOUT)
+        t_seen = time.monotonic()
+        st = wait_stats(s.agents[idx],
+                        lambda x: (x.get("verdicts") or 0) >= 1)
+        assert st.get("verdicts") == 1, st
+        assert time.monotonic() - t0 < LOST_STEP_TIMEOUT, \
+            "precondition missed: loss after the step timer"
+        code, _, body = _finish_lost_post(sock, rest, t_seen, "fires")
+    finally:
+        sock.close()
+    # no truncated retry: checked before any further request
+    st = s.agents[idx].fresh_stats()
+    assert st.get("notifies") == 1, (st.get("notifies"), code)
+    _fail_policy_applied(s, fail, code, body, h0)
+
+
+def test_conn_lost_mid_upload_client_body_timeout(stack):
+    """Once the stream is lost mid-upload the step timer no longer ends
+    the request, also when it fires before the upload does:
+    client_body_timeout does, for a client that never sends the rest of
+    its body.  The engine has nothing to answer then (nginx closes as
+    on any body read timeout), no agent is asked again, and the worker
+    serves on."""
+    s = _lost_stack(stack, "close", [_evil(DENY), _evil(DENY)],
+                    f" client_body_timeout {BODY_TIMEOUT}s;")
+    h0 = hits(s)
+    t0 = time.monotonic()
+    sock, _ = _lost_post(s, False)
+    try:
+        idx = _notified_agent(s, LOST_STEP_TIMEOUT)
+        # the step timer is armed by then
+        t_seen = time.monotonic()
+        _kill_agent(s, idx)
+        assert time.monotonic() - t0 < LOST_STEP_TIMEOUT, \
+            "precondition missed: loss after the step timer"
+        # the step timer fires; nothing answers, the conn stays open
+        got, closed = _read_for(sock, t_seen + LOST_STEP_TIMEOUT
+                                + TIMER_MARGIN - time.monotonic())
+        assert (got, closed) == (b"", False), \
+            f"answered at the step timer: {got[:200]!r} closed={closed}"
+        assert time.monotonic() - t0 < BODY_TIMEOUT, \
+            "precondition missed: step timer after client_body_timeout"
+        buf, closed = _read_for(sock, t0 + 2 * BODY_TIMEOUT
+                                - time.monotonic())
+        assert closed, "client_body_timeout did not end the request"
+    finally:
+        sock.close()
+    resps, _ = split_responses(buf)
+    assert [r[0] for r in resps] in ([], [408]), buf[:300]
+    st = s.agents[1 - idx].fresh_stats()
+    assert not st.get("notifies"), st.get("notifies")
+    assert hits(s) == h0
+    _worker_fine(s)
 
 
 # ---- a chain step that fails inline ----

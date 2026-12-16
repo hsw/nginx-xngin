@@ -66,6 +66,13 @@ func (r *Request) GetIP(name string) net.IP {
 }
 
 // Verdict is the agent's decision for one stream.
+//
+// A verdict goes out as one VERDICT frame, so its fields together
+// (Body, ReqBody, ResBody above all) must fit the conn's negotiated
+// max-frame-size: the smaller of the engine's and MaxFrame, 16384 by
+// default. Over it the Server sends a reduced verdict instead, as
+// OversizeVerdicts describes; serve large deny pages from nginx
+// (error_page) and send a deny without Body.
 type Verdict struct {
 	Action      string            // "allow" | "deny" | "redirect" (required)
 	Status      int               // deny status (0 -> engine default 403)
@@ -255,16 +262,23 @@ type Server struct {
 	// MaxStreams is the AGENT_HELLO max-streams (0: DefaultMaxStreams).
 	// The engine uses the smaller of this and its own max_streams.
 	MaxStreams uint32
-	MaxFrame   uint32
+	// MaxFrame is the AGENT_HELLO max-frame-size (0: DefaultMaxFrame):
+	// the largest frame the agent takes, and also a bound on what it
+	// sends, as a conn's send cap is the smaller of this and the
+	// engine's ENGINE_HELLO value.
+	MaxFrame uint32
 	// TLSConfig enables TLS (optionally mutual) on the listener — the
 	// engine connects as the TLS client. Build it with TLSConfig().
 	TLSConfig *tls.Config
-	// Logger gets errors and recovered panics: one line per panic,
-	// with its stack at most once a minute. A panic value is logged by
+	// Logger gets errors, recovered panics and degraded oversize
+	// verdicts (the first, then at most one a minute; see
+	// OversizeVerdicts): one line per panic, with its stack at most
+	// once a minute. A panic value is logged by
 	// its text when it is a string or an error (line breaks escaped),
 	// else by its type only. Writes are synchronous, so a Logger must not block: one that does
 	// stalls the code that logs (a panicking stream logs after its
-	// verdict and its release).
+	// verdict and its release, a degraded verdict after it is queued).
+	// One that panics while logging a degraded verdict is ignored.
 	// nil -> silent, panic logs included: a panic value's Error method
 	// is then never called.
 	Logger *log.Logger
@@ -273,6 +287,35 @@ type Server struct {
 	conns   map[*writeQueue]struct{}
 
 	panicStackAt atomic.Int64 // unix ns of the last panic stack logged
+
+	oversize      atomic.Uint64 // verdicts degraded to fit the frame cap
+	oversizeLogAt atomic.Int64  // unix ns of the last oversize log line
+}
+
+// OversizeVerdicts is the number of verdicts sent in a degraded form
+// because their frame exceeded the conn's negotiated max-frame-size:
+// a deny cut to its action and status, a redirect to action, status
+// and location, an allow without its Reason and Score, and anything
+// else (or an allow still too big) replaced by the agent-error deny
+// 500. None of them carries a cache-ttl. The first one, and then at
+// most one a minute, is also written to Logger, after the verdict is
+// queued.
+func (s *Server) OversizeVerdicts() uint64 { return s.oversize.Load() }
+
+// oversizeLogEvery spaces out the log lines of degraded verdicts: an
+// agent that echoes client data into its verdicts degrades on demand.
+const oversizeLogEvery = time.Minute
+
+// due reports whether an event throttled to one per every may fire
+// now, and claims the slot when it may: at holds the unix ns of the
+// last one (0: none yet).
+func due(at *atomic.Int64, every time.Duration) bool {
+	now := time.Now().UnixNano()
+	last := at.Load()
+	if last != 0 && now-last < int64(every) {
+		return false
+	}
+	return at.CompareAndSwap(last, now)
 }
 
 // panicStackEvery spaces out the stacks of recovered panics: a request
@@ -290,10 +333,7 @@ func (s *Server) logPanic(format string, args ...any) {
 		return
 	}
 	defer func() { _ = recover() }()
-	now := time.Now().UnixNano()
-	last := s.panicStackAt.Load()
-	if (last != 0 && now-last < int64(panicStackEvery)) ||
-		!s.panicStackAt.CompareAndSwap(last, now) {
+	if !due(&s.panicStackAt, panicStackEvery) {
 		s.Logger.Printf(format, args...)
 		return
 	}
@@ -409,6 +449,7 @@ type streamState struct {
 	bodyDone bool          // LAST seen: body is now read-only
 	done     chan struct{} // closed at LAST; wakes the stream task
 	decided  bool          // early verdict sent; BODY is ignored
+	answered bool          // verdict queued (stream task's own)
 }
 
 // marshalPool recycles VERDICT/PONG/HELLO wire buffers: the writer
@@ -437,6 +478,27 @@ type writeQueue struct {
 	finished chan struct{}
 	closed   bool
 	writing  bool
+	// sendCap is the conn's negotiated max-frame-size: no frame whose
+	// frame-len exceeds it may be queued, or the engine closes the
+	// conn (its in-flight streams replayed once elsewhere or left to
+	// xngin_fail).
+	sendCap atomic.Uint32
+}
+
+// negotiatedCap is a conn's send cap: the smaller of the ENGINE_HELLO
+// max-frame-size and the agent's own, which the engine enforces on
+// what it receives. An absent, zero or unreadable value (anything but
+// the UINT64 SPEC §4.4 gives it) means the SPEC default.
+func negotiatedCap(hello []byte, own uint32) uint32 {
+	c := uint64(DefaultMaxFrame)
+	if pairs, err := ParseKV(hello); err == nil {
+		if n, _ := PairsGet(pairs, "max-frame-size"); n != nil {
+			if u, ok := n.(uint64); ok && u != 0 {
+				c = u
+			}
+		}
+	}
+	return uint32(min(c, uint64(own)))
 }
 
 func newWriteQueue(c net.Conn) *writeQueue {
@@ -446,6 +508,7 @@ func newWriteQueue(c net.Conn) *writeQueue {
 		stop:     make(chan struct{}),
 		finished: make(chan struct{}),
 	}
+	q.sendCap.Store(DefaultMaxFrame)
 	go q.run()
 	return q
 }
@@ -486,6 +549,24 @@ func (q *writeQueue) push(b []byte, batch [][]byte) {
 		q.queue = append(q.queue, batch...)
 	}
 	q.mu.Unlock()
+	q.wakeWriter()
+}
+
+// enqueueHeld queues b without writing it or waking the writer: it is
+// ordered before any later enqueue, and goes out at the next wake
+// (wakeWriter, or the one a later enqueue sends).
+func (q *writeQueue) enqueueHeld(b []byte) {
+	q.mu.Lock()
+	if q.closed {
+		q.mu.Unlock()
+		marshalPool.Put(b[:0])
+		return
+	}
+	q.queue = append(q.queue, b)
+	q.mu.Unlock()
+}
+
+func (q *writeQueue) wakeWriter() {
 	select {
 	case q.wake <- struct{}{}:
 	default:
@@ -659,13 +740,7 @@ func (s *Server) serveConn(c net.Conn) {
 		wg      sync.WaitGroup
 	)
 	wq := newWriteQueue(c)
-
-	s.connsMu.Lock()
-	if s.conns == nil {
-		s.conns = make(map[*writeQueue]struct{})
-	}
-	s.conns[wq] = struct{}{}
-	s.connsMu.Unlock()
+	wq.sendCap.Store(min(DefaultMaxFrame, maxFrame))
 
 	// teardown order: cancel handlers -> stop writer -> wait for stream
 	// goroutines -> close the socket. Defers run LIFO, so they are
@@ -701,6 +776,7 @@ func (s *Server) serveConn(c net.Conn) {
 			switch fr.typ {
 
 			case FrameEngineHello:
+				wq.sendCap.Store(negotiatedCap(fr.payload, maxFrame))
 				hello := KVPairs(
 					Pair{"version", uint32(Version)},
 					Pair{"max-frame-size", maxFrame},
@@ -710,8 +786,20 @@ func (s *Server) serveConn(c net.Conn) {
 							CapPush)},
 					Pair{"agent-id", agentID},
 				)
-				wq.enqueue(marshalBuf(&Frame{Type: FrameAgentHello,
+				// PushControl sees the conn only from here: its cap is
+				// the negotiated one, and the AGENT_HELLO is queued
+				// ahead of any CONTROL (the engine ignores one before
+				// it). The hello goes out after the registration, so
+				// a peer that read it finds the conn registered.
+				wq.enqueueHeld(marshalBuf(&Frame{Type: FrameAgentHello,
 					Payload: hello}))
+				s.connsMu.Lock()
+				if s.conns == nil {
+					s.conns = make(map[*writeQueue]struct{})
+				}
+				s.conns[wq] = struct{}{}
+				s.connsMu.Unlock()
+				wq.wakeWriter()
 
 			case FramePing:
 				wq.enqueue(marshalBuf(&Frame{Type: FramePong,
@@ -797,7 +885,11 @@ func (s *Server) streamTask(st *streamState, sid uint64, hasBody bool,
 	// under fail open a request that panics the agent would pass.
 	finished := false
 	defer func() {
-		if finished {
+		// answered: the stream's verdict is queued and only its
+		// oversize log line was being written, by a Logger that called
+		// runtime.Goexit (logOversize recovers a panic). A second
+		// verdict for the sid would follow the first.
+		if finished || st.answered {
 			// release the stream's context: it is a child of the
 			// conn's, and an uncancelled child stays registered until
 			// the conn ends
@@ -842,8 +934,9 @@ func (s *Server) streamTask(st *streamState, sid uint64, hasBody bool,
 	finished = true
 }
 
-// runStream is streamTask's work. Nothing may run after a verdict is
-// sent: streamTask answers a stream whose runStream did not return.
+// runStream is streamTask's work. Nothing but the verdict's own log
+// line may run after a verdict is sent: streamTask answers a stream
+// whose runStream did not return, unless answer marked it answered.
 func (s *Server) runStream(st *streamState, sid uint64, hasBody bool,
 	early EarlyHandler, wq *writeQueue, mu *sync.Mutex,
 	streams map[uint64]*streamState) {
@@ -861,7 +954,7 @@ func (s *Server) runStream(st *streamState, sid uint64, hasBody bool,
 				st.decided = true
 				delete(streams, sid)
 				mu.Unlock()
-				s.sendVerdict(wq, sid, st.req, v)
+				s.answer(st, wq, sid, v)
 				return
 			}
 		}
@@ -897,7 +990,7 @@ func (s *Server) handleStream(st *streamState, sid uint64,
 	if v == nil {
 		v = Allow()
 	}
-	s.sendVerdict(wq, sid, st.req, v)
+	s.answer(st, wq, sid, v)
 }
 
 // ControlOp is an agent-pushed engine control action (CONTROL frame,
@@ -923,7 +1016,15 @@ type ControlOp struct {
 	Args map[string]Value  // extra/forward-compat fields
 }
 
-// PushControl broadcasts a CONTROL op to every live engine conn.
+// controlSID is the stream id of agent-initiated CONTROL frames (SPEC §3.4).
+const controlSID = 2
+
+// PushControl broadcasts a CONTROL op to every live engine conn whose
+// handshake is done (ENGINE_HELLO answered); a conn still in its
+// handshake is not counted, and with no such conn PushControl returns
+// an error. A conn the frame does not fit (its negotiated
+// max-frame-size) is skipped, and PushControl then returns an error,
+// also when other conns got the op.
 func (s *Server) PushControl(op ControlOp) error {
 	payload, err := appendKV(nil, "op", op.Op)
 	if err != nil {
@@ -953,22 +1054,43 @@ func (s *Server) PushControl(op ControlOp) error {
 		return err
 	}
 
-	buf := marshalBuf(&Frame{Type: FrameControl, SID: 2, Payload: payload})
-
 	// snapshot the conn set: enqueue can write to the socket inline,
 	// and a stalled conn must not block registration/teardown under
 	// connsMu
 	s.connsMu.Lock()
-	conns := make([]*writeQueue, 0, len(s.conns))
+	total := len(s.conns)
+	conns := make([]*writeQueue, 0, total)
 	for wq := range s.conns {
 		conns = append(conns, wq)
 	}
 	s.connsMu.Unlock()
 
-	if len(conns) == 0 {
-		marshalPool.Put(buf[:0])
+	if total == 0 {
 		return errors.New("xngin: no engine connections")
 	}
+
+	// a frame over a conn's cap is never queued there: the engine
+	// would close that conn
+	flen := frameLenOf(controlSID, 0, len(payload))
+	fit := conns[:0]
+	for _, wq := range conns {
+		if flen <= int(wq.sendCap.Load()) {
+			fit = append(fit, wq)
+		}
+	}
+	conns = fit
+	var capErr error
+	if len(conns) < total {
+		capErr = fmt.Errorf("xngin: CONTROL frame of %d bytes exceeds "+
+			"max-frame-size on %d of %d engine connections",
+			flen, total-len(conns), total)
+	}
+	if len(conns) == 0 {
+		return capErr
+	}
+
+	buf := marshalBuf(&Frame{Type: FrameControl, SID: controlSID,
+		Payload: payload})
 
 	// enqueue takes ownership of its buffer (Puts it back after the
 	// write), so every conn needs a private copy — sharing buf would
@@ -980,16 +1102,44 @@ func (s *Server) PushControl(op ControlOp) error {
 		}
 		wq.enqueue(append(marshalPool.Get().([]byte)[:0], buf...))
 	}
-	return nil
+	return capErr
 }
 
-// sendVerdict answers stream sid, whose NOTIFY was req, with v. A
+// sendVerdict queues v for sid, whose NOTIFY was req, then logs its
+// degrade if it had one.
+func (s *Server) sendVerdict(wq *writeQueue, sid uint64, req *Request,
+	v *Verdict) {
+	s.logOversize(s.queueVerdict(wq, sid, req, v))
+}
+
+// answer is sendVerdict for st's stream: st is marked answered once
+// the verdict is queued, before the log, so a Logger that calls
+// runtime.Goexit does not get the stream a second verdict from
+// streamTask.
+func (s *Server) answer(st *streamState, wq *writeQueue, sid uint64,
+	v *Verdict) {
+	line := s.queueVerdict(wq, sid, st.req, v)
+	st.answered = true
+	s.logOversize(line)
+}
+
+// oversizeLine is the log line of a degraded verdict: format and args
+// for Logger.Printf.
+type oversizeLine struct {
+	format string
+	args   []any
+}
+
+// queueVerdict encodes v for sid, whose NOTIFY was req, degraded by
+// fitVerdict when its frame exceeds the conn's cap, and queues it. A
 // BodyStream verdict goes out as the VERDICT without FIN, then its
 // body as BODY frames (bodyStream, bodyFrames), all queued as one
 // batch (enqueueAll): in order, back-to-back, with no other frame
-// between them.
-func (s *Server) sendVerdict(wq *writeQueue, sid uint64, req *Request,
-	v *Verdict) {
+// between them; a degrade to anything but an allow drops the body. It
+// returns the degrade's log line when one is due, for the caller to
+// write once the verdict is on its way, else nil.
+func (s *Server) queueVerdict(wq *writeQueue, sid uint64, req *Request,
+	v *Verdict) *oversizeLine {
 	var body []byte
 	if v.BodyStream {
 		v, body = s.bodyStream(sid, req, v)
@@ -1001,6 +1151,23 @@ func (s *Server) sendVerdict(wq *writeQueue, sid uint64, req *Request,
 				Pair{"status", int32(500)})...)
 		body = nil
 	}
+	var line *oversizeLine
+	limit := int(wq.sendCap.Load())
+	if flen := frameLenOf(sid, 0, len(payload)); flen > limit {
+		var sent *Verdict
+		payload, sent = fitVerdict(payload[:0], v, sid, limit)
+		if sent.Action != "allow" {
+			// only an allow keeps its BodyStream
+			body = nil
+		}
+		n := s.oversize.Add(1)
+		if s.Logger != nil && due(&s.oversizeLogAt, oversizeLogEvery) {
+			line = &oversizeLine{"xngin: sid %d: %s verdict frame of %d " +
+				"bytes exceeds max-frame-size %d, sent %s instead " +
+				"(%d oversize verdicts so far)", []any{sid,
+				logText(v.Action), flen, limit, sentLabel(sent), n}}
+		}
+	}
 	flags := uint32(FlagFin)
 	if body != nil {
 		// BODY frames follow: FIN goes on the last of them
@@ -1011,9 +1178,10 @@ func (s *Server) sendVerdict(wq *writeQueue, sid uint64, req *Request,
 	marshalPool.Put(payload[:0])
 	if body == nil {
 		wq.enqueue(buf)
-		return
+		return line
 	}
 	wq.enqueueAll(bodyFrames([][]byte{buf}, sid, body, s.frameCap()))
+	return line
 }
 
 // bodyStream applies the BodyStream rules to v for a stream whose
@@ -1066,7 +1234,7 @@ func (s *Server) frameCap() int {
 func bodyFrames(bufs [][]byte, sid uint64, body []byte,
 	limit int) [][]byte {
 	for fid := uint64(1); ; fid++ {
-		n := limit - frameHeaderLen(sid, fid)
+		n := limit - frameLenOf(sid, fid, 0)
 		var flags uint32
 		if len(body) <= n {
 			n = len(body)
@@ -1079,6 +1247,77 @@ func bodyFrames(bufs [][]byte, sid uint64, body []byte,
 		}
 		body = body[n:]
 	}
+}
+
+// logOversize writes line (nil: nothing to log) to Logger. The verdict
+// is already queued; a Logger that panics is ignored, as in logPanic,
+// so it can neither crash the agent nor get the stream a second
+// verdict.
+func (s *Server) logOversize(line *oversizeLine) {
+	if line == nil || s.Logger == nil {
+		return
+	}
+	defer func() { _ = recover() }()
+	s.Logger.Printf(line.format, line.args...)
+}
+
+// fitVerdict encodes onto dst a verdict for v whose frame fits limit,
+// and returns it with the verdict it encoded. It always fails closed
+// and never carries a cache-ttl, so nothing degraded is cached: a deny
+// keeps only its action and status (a deny without body is answered by
+// nginx's page or the location's error_page), a redirect with a usable
+// location its action, status and location, and an allow drops only
+// Reason and Score, which set nothing but log variables. Anything
+// else, or a form that still does not fit, becomes the agent-error
+// deny 500: an allow cut further would let the original request or
+// response through unsanitised, an ABORT would be retried and then
+// left to the engine's fail policy, and so would a redirect the engine
+// rejects for its location.
+func fitVerdict(dst []byte, v *Verdict, sid uint64, limit int) ([]byte,
+	*Verdict) {
+	var c *Verdict
+	switch v.Action {
+	case "deny":
+		c = &Verdict{Action: "deny", Status: v.Status}
+	case "redirect":
+		if usableLocation(v.Location) {
+			c = &Verdict{Action: "redirect", Status: v.Status,
+				Location: v.Location}
+		}
+	case "allow":
+		r := *v
+		r.Reason, r.Score, r.CacheTTL = "", 0, 0
+		c = &r
+	}
+	if c != nil {
+		out, err := c.marshalInto(dst)
+		if err == nil && frameLenOf(sid, 0, len(out)) <= limit {
+			return out, c
+		}
+		dst = out[:0]
+	}
+	c = agentError()
+	out, _ := c.marshalInto(dst)
+	return out, c
+}
+
+// usableLocation reports whether the engine accepts loc as a
+// redirect's location: not empty and free of CR, LF and NUL. It
+// rejects any other redirect, which leaves the stream to its fail
+// policy.
+func usableLocation(loc string) bool {
+	return loc != "" && !strings.ContainsAny(loc, "\r\n\x00")
+}
+
+// sentLabel names a degraded verdict in a log line.
+func sentLabel(v *Verdict) string {
+	switch {
+	case v.Action == "allow":
+		return "allow without reason and score"
+	case v.Status == 0:
+		return v.Action + " (default status)"
+	}
+	return fmt.Sprintf("%s %d", v.Action, v.Status)
 }
 
 // parseNotify decodes a NOTIFY payload. A malformed one (a KVL nested
