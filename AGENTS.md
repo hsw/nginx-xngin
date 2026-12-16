@@ -982,9 +982,13 @@ python3 -m pytest test/cases -q
 - A `body-stream` VERDICT goes out WITHOUT FIN — FIN means no more
   frames on the stream (SPEC §3.3); the SDKs put `LAST|FIN` on the last
   BODY frame. `stub_agent.py` sets FIN on the VERDICT and works only
-  because the engine ignores FIN: don't copy it. The Go SDK applies
-  the rules to a copy of the handler's verdict: a handler may return
-  one shared `*Verdict` from many goroutines.
+  because the engine ignores FIN: don't copy it. The BODY frames are
+  chunked to the conn's negotiated cap, the same one the VERDICT is
+  checked against (floored at 1024 only to keep the chunk budget
+  positive); an oversize body-stream VERDICT degraded to anything but
+  an allow sends no BODY frames. The Go SDK applies the rules to a
+  copy of the handler's verdict: a handler may return one shared
+  `*Verdict` from many goroutines.
 
 ## dist pipeline (packaging/)
 Local cell repro: `docker run --rm -v $PWD:/src:ro -v /tmp/out:/out

@@ -237,6 +237,11 @@ func TestNoEarlyHandlerWaitsForLast(t *testing.T) {
 
 // drainConn pushes every decoded frame to ch until the conn errors.
 func drainConn(a net.Conn, ch chan<- Frame) {
+	drainConnMax(a, ch, DefaultMaxFrame)
+}
+
+// drainConnMax is drainConn reading frames of up to maxFrame bytes.
+func drainConnMax(a net.Conn, ch chan<- Frame, maxFrame uint32) {
 	defer close(ch)
 	var buf []byte
 	tmp := make([]byte, 4096)
@@ -246,7 +251,7 @@ func drainConn(a net.Conn, ch chan<- Frame) {
 			return
 		}
 		buf = append(buf, tmp[:n]...)
-		frames, rest, err := ParseFrames(buf)
+		frames, rest, err := ParseFramesMax(buf, maxFrame)
 		if err != nil {
 			return
 		}
@@ -1942,9 +1947,10 @@ func TestBodyStreamHonoursMaxFrame(t *testing.T) {
 	}
 }
 
-// Server.MaxFrame above the default is clamped to it (the engine's
-// max-frame-size is DefaultMaxFrame), and one below the engine's
-// minimum, minMaxFrame, is raised to it.
+// Server.MaxFrame above the default is clamped to the engine's
+// max-frame-size (here none announced: DefaultMaxFrame). A cap below
+// the SPEC minimum, minMaxFrame, is raised to it for the chunk budget:
+// the engine fails such a handshake, so no stream ever comes on it.
 func TestBodyStreamFrameCapBounds(t *testing.T) {
 	for _, tc := range []struct{ maxFrame, limit int }{
 		{65536, DefaultMaxFrame}, {512, minMaxFrame},
@@ -1971,6 +1977,88 @@ func TestBodyStreamFrameCapBounds(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The chunks follow the conn's negotiated max-frame-size, the smaller
+// of the ENGINE_HELLO value and Server.MaxFrame, below and above the
+// 16384 default alike: every BODY frame but the last is exactly that
+// cap, and none exceeds it.
+func TestBodyStreamNegotiatedCap(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		engine Value
+		own    uint32
+		limit  int
+	}{
+		{"engine-4096", uint64(4096), 0, 4096},
+		{"own-2048", uint64(65536), 2048, 2048},
+		{"engine-65536", uint64(65536), 65536, 65536},
+		{"engine-32768-own-65536", uint64(32768), 65536, 32768},
+		{"own-default", uint64(65536), 0, DefaultMaxFrame},
+		{"engine-absent", nil, 65536, DefaultMaxFrame},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// two full frames at fid 1 and 2, then one byte
+			body := pattern(2*(tc.limit-frameLenOf(1, 1, 0)) + 1)
+			srv := &Server{MaxFrame: tc.own, Handler: fixedVerdict(
+				&Verdict{Action: "allow", BodyStream: true,
+					ResBody: body})}
+			a, ch := capConnMax(t, srv, tc.engine, 1<<20)
+			send(t, a, streamNotify(1, "http-response", 0))
+			frames := sidFrames(t, a, ch, 1)
+			checkStreamed(t, frames, body, tc.limit)
+			if len(frames) != 4 {
+				t.Fatalf("%d frames, want VERDICT + 3 BODY", len(frames))
+			}
+			for _, f := range frames[1:3] {
+				if frameLen(f) != tc.limit {
+					t.Fatalf("BODY fid %d is %d bytes, want cap %d",
+						f.FID, frameLen(f), tc.limit)
+				}
+			}
+		})
+	}
+}
+
+// An oversize body-stream VERDICT degrades like any other: an allow
+// that fits once Reason is dropped still streams its body; one that
+// still does not fit becomes the agent-error deny, with FIN and no
+// BODY frames after it.
+func TestBodyStreamOversizeVerdict(t *testing.T) {
+	big := strings.Repeat("x", DefaultMaxFrame)
+	body := pattern(3 * DefaultMaxFrame)
+	t.Run("reason-dropped", func(t *testing.T) {
+		srv := &Server{Handler: fixedVerdict(&Verdict{Action: "allow",
+			BodyStream: true, ReqBody: body, Reason: big})}
+		a, ch, _ := tapConn(t, srv)
+		send(t, a, streamNotify(1, "http-request", 0))
+		frames := sidFrames(t, a, ch, 1)
+		checkStreamed(t, frames, body, DefaultMaxFrame)
+		if hasField(verdictPairs(t, frames[0]), "reason") {
+			t.Fatal("reason kept in the degraded VERDICT")
+		}
+		if srv.OversizeVerdicts() != 1 {
+			t.Fatalf("OversizeVerdicts = %d, want 1",
+				srv.OversizeVerdicts())
+		}
+	})
+	t.Run("agent-error", func(t *testing.T) {
+		srv := &Server{Handler: fixedVerdict(&Verdict{Action: "allow",
+			BodyStream: true, ReqBody: body,
+			SetHeaders: map[string]string{"x-big": big}})}
+		a, ch, _ := tapConn(t, srv)
+		send(t, a, streamNotify(1, "http-request", 0))
+		frames := sidFrames(t, a, ch, 1)
+		if len(frames) != 1 || frames[0].Flags != FlagFin ||
+			!isAgentError(t, frames[0]) {
+			t.Fatalf("%d frames, first flags %#x: want one agent-error "+
+				"VERDICT with FIN", len(frames), frames[0].Flags)
+		}
+		if srv.OversizeVerdicts() != 1 {
+			t.Fatalf("OversizeVerdicts = %d, want 1",
+				srv.OversizeVerdicts())
+		}
+	})
 }
 
 // The chunk budget counts the sid and fid varints: a sid of two or
@@ -2217,6 +2305,14 @@ func frameLen(f Frame) int {
 func capConn(t *testing.T, srv *Server, engineMax Value) (net.Conn,
 	<-chan Frame) {
 	t.Helper()
+	return capConnMax(t, srv, engineMax, DefaultMaxFrame)
+}
+
+// capConnMax is capConn reading frames of up to readMax bytes: an
+// engine that announced a max-frame-size above 16384.
+func capConnMax(t *testing.T, srv *Server, engineMax Value,
+	readMax uint32) (net.Conn, <-chan Frame) {
+	t.Helper()
 	a, b := net.Pipe()
 	go srv.serveConn(b)
 	t.Cleanup(func() { a.Close() })
@@ -2229,7 +2325,7 @@ func capConn(t *testing.T, srv *Server, engineMax Value) (net.Conn,
 	readThrough(t, a, FrameAgentHello)
 	a.SetReadDeadline(time.Time{})
 	ch := make(chan Frame, 64)
-	go drainConn(a, ch)
+	go drainConnMax(a, ch, readMax)
 	return a, ch
 }
 

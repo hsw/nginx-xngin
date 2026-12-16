@@ -110,8 +110,9 @@ type Verdict struct {
 	// larger than one frame. On an allow the SDK takes the body from
 	// ReqBody on an http-request stream and from ResBody on an
 	// http-response stream, leaves that field out of the VERDICT, and
-	// sends the bytes in frames within max-frame-size, LAST on the
-	// final one (an empty body is one empty LAST frame). The body is
+	// sends the bytes in frames within the conn's negotiated
+	// max-frame-size (see Verdict), LAST on the final one (an empty
+	// body is one empty LAST frame). The body is
 	// copied once into the frames. With that field nil the verdict is a
 	// handler bug: the SDK logs it (Server.Logger) and answers
 	// Deny(500, "agent error"), as for a failed callback. On an async
@@ -1180,7 +1181,11 @@ func (s *Server) queueVerdict(wq *writeQueue, sid uint64, req *Request,
 		wq.enqueue(buf)
 		return line
 	}
-	wq.enqueueAll(bodyFrames([][]byte{buf}, sid, body, s.frameCap()))
+	// the BODY frames share the VERDICT's cap; the floor only keeps the
+	// chunk budget positive on a conn whose cap is below the SPEC
+	// minimum, a handshake the engine fails, so no stream comes on it
+	wq.enqueueAll(bodyFrames([][]byte{buf}, sid, body,
+		max(limit, minMaxFrame)))
 	return line
 }
 
@@ -1214,20 +1219,9 @@ func (s *Server) bodyStream(sid uint64, req *Request, v *Verdict) (
 	return &cp, body
 }
 
-// frameCap is the largest frame the agent sends: the negotiated
-// max-frame-size, the smaller of Server.MaxFrame (0: DefaultMaxFrame)
-// and the engine's, which is DefaultMaxFrame. The minMaxFrame floor
-// (the engine's minimum) guards a misconfigured MaxFrame.
-func (s *Server) frameCap() int {
-	c := int(s.MaxFrame)
-	if c == 0 || c > DefaultMaxFrame {
-		c = DefaultMaxFrame
-	}
-	return max(c, minMaxFrame)
-}
-
 // bodyFrames appends body to bufs as BODY frames on sid, fid 1..n,
-// each frame within limit bytes (frame-len varint excluded, SPEC §3);
+// each frame's frame-len within limit, the conn's negotiated
+// max-frame-size (the length varint excluded, SPEC §3);
 // the last carries LAST|FIN. An empty body is one empty LAST|FIN
 // frame. Each frame is its own pooled buffer: the pool never holds a
 // buffer larger than one frame.

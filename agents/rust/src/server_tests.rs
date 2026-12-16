@@ -3944,6 +3944,12 @@ fn is_agent_error(f: &Frame) -> bool {
 /// (a VERDICT with FIN, or a BODY with LAST), then a PING round trip
 /// that proves no frame for `sid` follows.
 async fn sid_frames(c: &mut DuplexStream, sid: u64) -> Vec<Frame> {
+    sid_frames_max(c, sid, DEFAULT_MAX_FRAME).await
+}
+
+/// [`sid_frames`] reading frames of up to `max` bytes: an engine that
+/// announced a `max-frame-size` above 16384.
+async fn sid_frames_max(c: &mut DuplexStream, sid: u64, max: u32) -> Vec<Frame> {
     let mut buf = Vec::new();
     let mut out: Vec<Frame> = Vec::new();
     let mut ended = false;
@@ -3951,7 +3957,7 @@ async fn sid_frames(c: &mut DuplexStream, sid: u64) -> Vec<Frame> {
         while !ended || !buf.is_empty() {
             let n = c.read_buf(&mut buf).await.unwrap();
             assert!(n > 0, "conn closed after {} frames of sid {sid}", out.len());
-            for f in feed(&mut buf).unwrap() {
+            for f in feed_max(&mut buf, max).unwrap() {
                 if f.sid != sid {
                     continue;
                 }
@@ -4091,9 +4097,11 @@ async fn body_stream_honours_max_frame() {
     assert_eq!(fs.len(), 4, "VERDICT + 3 BODY");
 }
 
-/// A `max_frame` above the default is clamped to it (the engine's
-/// max-frame-size is [`DEFAULT_MAX_FRAME`]), and one below the engine's
-/// minimum, [`MIN_MAX_FRAME`], is raised to it.
+/// A `max_frame` above the default is clamped to the engine's
+/// max-frame-size (here none announced: [`DEFAULT_MAX_FRAME`]). A cap
+/// below the SPEC minimum, [`MIN_MAX_FRAME`], is raised to it for the
+/// chunk budget: the engine fails such a handshake, so no stream ever
+/// comes on it.
 #[tokio::test]
 async fn body_stream_frame_cap_bounds() {
     for (max_frame, limit) in [
@@ -4117,6 +4125,79 @@ async fn body_stream_frame_cap_bounds() {
         for f in &fs[1..] {
             assert_eq!(wire_frame_len(f), limit, "{max_frame}: BODY fid {}", f.fid);
         }
+    }
+}
+
+/// The chunks follow the conn's negotiated max-frame-size, the smaller
+/// of the ENGINE_HELLO value and `max_frame`, below and above the 16384
+/// default alike: every BODY frame but the last is exactly that cap,
+/// and none exceeds it.
+#[tokio::test]
+async fn body_stream_negotiated_cap() {
+    const DEF: u32 = DEFAULT_MAX_FRAME;
+    let big = || Some(Value::Uint(65536));
+    let cases: [(&str, Option<Value>, u32, usize); 6] = [
+        ("engine-4096", Some(Value::Uint(4096)), DEF, 4096),
+        ("own-2048", big(), 2048, 2048),
+        ("engine-65536", big(), 65536, 65536),
+        ("engine-32768", Some(Value::Uint(32768)), 65536, 32768),
+        ("own-default", big(), DEF, CAP),
+        ("engine-absent", None, 65536, CAP),
+    ];
+    for (name, engine, own, limit) in cases {
+        // two full frames at fid 1 and 2, then one byte
+        let n = 2 * (limit - frame_len(1, 1, 0)) + 1;
+        let (mut c, _) = cap_conn(
+            Fixed(move |_: &Request| streamed(true, pattern(n))),
+            own,
+            engine,
+        )
+        .await;
+        send(&mut c, &resp_notify(1, "/", 0)).await;
+        let fs = sid_frames_max(&mut c, 1, 1 << 20).await;
+        check_streamed(&fs, &pattern(n), limit);
+        assert_eq!(fs.len(), 4, "{name}: VERDICT + 3 BODY");
+        for f in &fs[1..3] {
+            assert_eq!(wire_frame_len(f), limit, "{name}: BODY fid {}", f.fid);
+        }
+    }
+}
+
+/// An oversize `body_stream` VERDICT degrades like any other: an allow
+/// that fits once `reason` is dropped still streams its body; one that
+/// still does not fit becomes the agent-error deny, with FIN and no
+/// BODY frames after it.
+#[tokio::test]
+async fn body_stream_oversize_verdict() {
+    let big = "x".repeat(CAP);
+    let n = 3 * CAP;
+    for keeps_body in [true, false] {
+        let big = big.clone();
+        let (mut c, stats) = cap_conn(
+            Fixed(move |_: &Request| {
+                let mut v = streamed(false, pattern(n));
+                if keeps_body {
+                    v.reason = Some(big.clone());
+                } else {
+                    v.set_headers = vec![("x-big".into(), big.clone())];
+                }
+                v
+            }),
+            DEFAULT_MAX_FRAME,
+            None,
+        )
+        .await;
+        send(&mut c, &req_notify(1, "/", 0)).await;
+        let fs = sid_frames(&mut c, 1).await;
+        if keeps_body {
+            check_streamed(&fs, &pattern(n), CAP);
+            assert!(kv(&fs[0], "reason").is_none(), "reason kept");
+        } else {
+            assert_eq!(fs.len(), 1, "BODY frames after the agent error");
+            assert_eq!(fs[0].flags, FL_FIN);
+            assert!(is_agent_error(&fs[0]));
+        }
+        assert_eq!(stats.oversize_verdicts(), 1, "keeps_body {keeps_body}");
     }
 }
 
@@ -4966,8 +5047,7 @@ fn oversize_count_and_log_slot() {
             resp: false,
             blocking: true,
         };
-        let max = DEFAULT_MAX_FRAME;
-        push_verdict(out, sid, v, to, max, max as usize, stats)
+        push_verdict(out, sid, v, to, DEFAULT_MAX_FRAME, stats)
     }
     let stats = ServerStats::default();
     let mut out = Vec::new();

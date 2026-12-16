@@ -130,9 +130,9 @@ pub struct Verdict {
     /// [`req_body`](Self::req_body) on an `http-request` stream and
     /// from [`res_body`](Self::res_body) on an `http-response` stream,
     /// leaves that field out of the VERDICT, and sends the bytes in
-    /// frames within max-frame-size, `LAST` on the final one (an empty
-    /// body is one empty `LAST` frame). The body is copied once into the
-    /// frames. With that field `None` the verdict is a handler bug: the
+    /// frames within the connection's negotiated `max-frame-size` (see
+    /// [`Verdict`]), `LAST` on the final one (an empty body is one empty
+    /// `LAST` frame). The body is copied once into the frames. With that field `None` the verdict is a handler bug: the
     /// SDK answers deny 500 with reason "agent error". On an async step
     /// or a response tap, and on a verdict other than allow, the engine
     /// reads no BODY frames: the SDK drops the flag and that field
@@ -1020,21 +1020,10 @@ impl Answering {
     }
 }
 
-/// The largest frame the agent sends: the negotiated max-frame-size,
-/// the smaller of [`Server::max_frame`] (0: [`DEFAULT_MAX_FRAME`]) and
-/// the engine's, which is [`DEFAULT_MAX_FRAME`]. The [`MIN_MAX_FRAME`]
-/// floor (the engine's minimum) guards a misconfigured `max_frame`.
-fn frame_cap(max_frame: u32) -> usize {
-    let c = match max_frame {
-        0 => DEFAULT_MAX_FRAME,
-        m => m.min(DEFAULT_MAX_FRAME),
-    };
-    c.max(MIN_MAX_FRAME) as usize
-}
-
-/// Append `body` as BODY frames on `sid` to `out`: fid 1..n, each frame
-/// within `limit` bytes (frame-len varint excluded, SPEC §3), the last
-/// one `LAST|FIN`. An empty body is one empty `LAST|FIN` frame.
+/// Append `body` as BODY frames on `sid` to `out`: fid 1..n, each
+/// frame's `frame-len` within `limit`, the conn's negotiated
+/// `max-frame-size` (the length varint excluded, SPEC §3), the last one
+/// `LAST|FIN`. An empty body is one empty `LAST|FIN` frame.
 fn push_body(out: &mut Vec<u8>, sid: u64, mut body: &[u8], limit: usize) {
     for fid in 1u64.. {
         let n = limit - frame_len(sid, fid, 0);
@@ -1161,7 +1150,7 @@ pub(crate) fn sent_label(v: &Verdict) -> String {
 ///
 /// A `body_stream` verdict for a blocking stream goes out as the
 /// VERDICT without FIN and without the streamed field, then that field
-/// as BODY frames within `frame_cap` ([`push_body`]); `to` says which
+/// as BODY frames within the same `max` ([`push_body`]); `to` says which
 /// field and whether the engine reads BODY frames at all. Elsewhere the
 /// flag and the field are dropped, and an allow without the field
 /// becomes [`agent_error`]: the wire never carries `body-stream`
@@ -1178,7 +1167,6 @@ pub(crate) fn push_verdict(
     mut v: Verdict,
     to: Answering,
     max: u32,
-    frame_cap: usize,
     stats: &ServerStats,
 ) -> Option<String> {
     let mut body = None;
@@ -1224,7 +1212,10 @@ pub(crate) fn push_verdict(
         Some(b) => {
             // BODY frames follow: FIN goes on the last of them
             encode_frame_into(out, FT_VERDICT, 0, sid, 0, &payload);
-            push_body(out, sid, &b, frame_cap);
+            // the floor only keeps the chunk budget positive on a conn
+            // whose cap is below the SPEC minimum, a handshake the
+            // engine fails, so no stream comes on it
+            push_body(out, sid, &b, max.max(MIN_MAX_FRAME) as usize);
         }
         None => encode_frame_into(out, FT_VERDICT, FL_FIN, sid, 0, &payload),
     }
@@ -1244,8 +1235,6 @@ fn push_abort(out: &mut Vec<u8>, sid: u64) {
 pub(crate) struct VerdictTx {
     wtx: mpsc::UnboundedSender<Vec<u8>>,
     max: u32,
-    /// the largest frame the agent sends BODY frames in ([`frame_cap`])
-    frame_cap: usize,
     stats: Arc<ServerStats>,
     log: LogSink,
 }
@@ -1255,7 +1244,7 @@ impl VerdictTx {
     /// line it returns goes to [`log`](Self::log) once `out` is queued.
     #[must_use = "a degrade's log line is to be logged once the verdict is queued"]
     fn push(&self, out: &mut Vec<u8>, sid: u64, v: Verdict, to: Answering) -> Option<String> {
-        push_verdict(out, sid, v, to, self.max, self.frame_cap, &self.stats)
+        push_verdict(out, sid, v, to, self.max, &self.stats)
     }
 
     /// Queue the answer `v` to `req` on `sid`, then log its degrade, if
@@ -1830,7 +1819,6 @@ pub(crate) async fn conn_with_streams<H>(
         Arc::new(VerdictTx {
             wtx: wtx.clone(),
             max,
-            frame_cap: frame_cap(cfg.max_frame),
             stats: cfg.stats.clone(),
             log: cfg.log.clone(),
         })
