@@ -4,7 +4,9 @@
 
 You need: an nginx source tarball, clang/gcc, Go 1.22+, the Rust
 toolchain, and Python 3 + pytest (add `brotli zstandard h2` for the
-compression and HTTP/2 cases, which skip without them). tshark
+compression and HTTP/2 cases, which skip without them). The module's
+parser fuzz harnesses need clang with its libFuzzer runtime
+(`test/fuzz/README.md`). tshark
 (Wireshark 4.2+, Linux) runs `test/harness/test_wireshark_xngin.py`;
 it skips without tshark or `os.memfd_create`, but fails when `CI` is
 set. The commands below build and test everything;
@@ -112,6 +114,12 @@ python3 -m pytest test/cases -q -m serial
   --with-ld-opt="-fsanitize=address,undefined -L/opt/homebrew/lib"`
   then run the full suite — pool violations (`NGX_DEBUG_PALLOC`
   poisons freed pool memory) and UB surface in the error log.
+- **parser fuzz harnesses** (C changes to the ClientHello/JA4, JA4T,
+  h2/h3/HPACK/QPACK/Huffman or XNAP decoders): build them per
+  `test/fuzz/README.md` (clang and its libFuzzer runtime, a separate
+  clang-built nginx tree), replay `seeds/<target>` with `-runs=0` and
+  run `<target>_diff.py`, as the CI ASan job does. New seeds go into
+  the generator's `seeds()`, never in as files.
 
 ## Rules
 

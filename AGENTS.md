@@ -37,7 +37,11 @@
 - `test/bench/` — `bench.py` lane harness + `echo_agent.c` (minimal C
   XNAP agent; bench.py cc-compiles it for the `c-echo` lane) +
   `bench_fp.py` (per-connection h2/h3 fingerprint cost)
-- `test/fuzz/`, `docker-compose.yml`, `test/Dockerfile`
+- `test/fuzz/` — SDK fuzz targets + `module/`: libFuzzer harnesses for
+  the module's C parsers (`fuzz_ja4t`/`fuzz_ja4`/`fuzz_h2fp`/`fuzz_xnap`,
+  committed `seeds/`, `<target>_diff.py` differentials vs the Python
+  oracles over the shared `fz_diff.py` driver); `docker-compose.yml`,
+  `test/Dockerfile`
 - `tools/wireshark/` — `xngin.lua` Wireshark/tshark XNAP dissector
   (filter `xngin`) + `README.md` (loading, filters, capture recipes)
 - `changelog.d/` — per-PR changelog fragments (`<pr>.<category>.md`,
@@ -91,6 +95,17 @@ python3 -m pytest test/cases -q
 - `test_leak_watch.py::test_metrics_conns_match_engine` needs a module
   built from a tree with `xngin_status prometheus`; an older .so fails
   the config with "invalid number of arguments".
+- Module fuzz build: `test/fuzz/module/build.sh <configured nginx tree>
+  [out]` (tree ran `make -f objs/Makefile binary`; clang
+  fuzzer+ASan+UBSan, `-DXNGIN_FUZZ=1`, core objects minus `nginx.o`,
+  `fz_common.c` stubs its other symbols). The core objects must be
+  clang-built too (gcc's sanitizer runtime does not mix). Static
+  parsers are exposed only under `#if (XNGIN_FUZZ)`. Seeds are
+  generator output (`<target>_diff.py --write-corpus`, checked by
+  `test/harness/test_fuzz_seeds.py`): add a seed to the generator, not
+  a file; `corpus/` is git-ignored. CI (integration-asan) replays the
+  seeds and runs the differentials, no mutation. Details:
+  `test/fuzz/README.md`.
 
 ## Agents
 ```sh
@@ -297,7 +312,10 @@ python3 -m pytest test/cases -q
   NON-special bufs error the write filter outright — never emit them.
 - `ngx_snprintf`: `%x`/`%u` are FLAGS, not conversions — `%uxc` sets hex
   then consumes `%c` (single char). Connection numbers use `%uA`
-  (`ngx_atomic_uint_t`), like `$connection`.
+  (`ngx_atomic_uint_t`), like `$connection`. `%L` negates a
+  negative value before printing it, which is UB at INT64_MIN (a
+  value that saturates there): print a sign and the `%uL` magnitude
+  (`0 - (uint64_t) v`), as h2fp.c's h3_agg_done does.
 - `proxy_pass` keeps the upstream `headers_out.status_line` verbatim —
   overriding `headers_out.status` is not enough; clear `status_line` too
   or the wire shows the upstream status.
