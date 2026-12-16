@@ -19,8 +19,9 @@ client does, and the module reads no file.
 - the client goes away during a cacheable fetch: nginx completes the
   fetch for the cache, and the tap ends LAST once it has
 - the upstream resets the connection right after the whole body: nginx
-  completes the fetch, and the tap ends LAST; a body short of its
-  declared length never ends plain LAST
+  completes the fetch, and the tap ends LAST (a held response, too, is
+  answered as inspected, not as an upstream that died mid-hold); a body
+  short of its declared length never ends plain LAST
 - image_filter rejects a cacheable body mid-response (a filter-finalized
   415): the original stream ends LAST with the filter's input once the
   fetch completes
@@ -1133,6 +1134,65 @@ def test_upstream_reset_after_whole_body_last(itap, mode, cached):
     assert be.outq and not any(be.outq), be.outq
     assert reset, "nginx never read the reset after the body"
     assert group_stat(s)["tap_trunc"] == 0
+    no_alerts(s)
+
+
+# a held response under fail close; the agent's allow marks the answer
+HOLD = ("xngin_enable on; xngin_group waf; xngin_response on; "
+        "xngin_res_body_max 1m; "
+        "xngin_timeout 8s; xngin_fail close; ")
+MARKED = {"default": {"action": "allow"},
+          "res_default": {"action": "allow",
+                          "res_hdr_set": {"X-Inspected": "yes"}}}
+
+
+@pytest.mark.parametrize("mode", ["cl", "chunked"])
+@pytest.mark.parametrize("cached", [True, False], ids=["cached", "uncached"])
+def test_upstream_reset_after_whole_body_held(itap, mode, cached):
+    """the same reset after the whole body, under a held response
+    (xngin_response on, fail close): nginx ends the fetch as done, so
+    the hold has the whole body, not an upstream that died mid-hold.
+    The agent gets the whole body ended LAST, and every client answer
+    is the inspected original (the agent's header on it, the body as
+    through xngin_response off), never the fail-close 503; the
+    cacheable one is stored.  Repeated until nginx logs the reset"""
+    body = body_of(RESET_BODY)
+    be = _ResetBackend(*_raw_reply(body, mode, CC if cached else NOCC),
+                       tail=RESET_TAIL, gap=RESET_GAP)
+    pr = f"{RESET_PIPE}proxy_pass http://{be.addr};"
+    cache = CACHE if cached else ""
+    try:
+        locs = (f"location /xh/ {{ {HOLD}{cache} {pr} }}\n"
+                f"        location /xrf/ {{ {OFF}{cache} {pr} }}\n")
+        if cached:
+            locs += f"        location /xro/ {{ {CACHE} {pr} }}\n"
+        _, s = itap({}, locs_more=locs, rules=MARKED)
+
+        want = _get(s.listen_port, "/xrf/b?k=twin")
+        assert want[0] == 200 and want[2] == body and want[3] == b"", \
+            want[:2]
+
+        reset = False
+        for i in range(6):
+            n0 = len(UP_RESET.findall(s.error_log()))
+            st, hd, got, tail = _get(s.listen_port, f"/xh/b{i}?k=k{i}")
+            assert (st, hd.get("x-inspected"), got, tail) == \
+                (200, "yes", body, b""), (i, st, hd)
+            rs = _ended(s, f"/xh/b{i}")
+            assert len(rs) == 1 and rs[0]["last"] and not rs[0]["aborted"], \
+                (i, brief(rs))
+            _check_tap(rs, body)
+            if cached:
+                st, hd, ob, _ = _get(s.listen_port, f"/xro/b?k=k{i}")
+                assert (st, hd.get("x-cache"), ob) == (200, "HIT", body), \
+                    (i, st, hd)
+            reset = len(UP_RESET.findall(s.error_log())) > n0
+            if reset:
+                break
+    finally:
+        be.stop()
+    assert be.outq and not any(be.outq), be.outq
+    assert reset, "nginx never read the reset after the body"
     no_alerts(s)
 
 

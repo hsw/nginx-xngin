@@ -617,7 +617,7 @@ follows the default server, which does not set it.
 | `$xngin_cache` | hit / miss / bypass / disabled |
 | `$xngin_ja4` | JA4 fingerprint of the ClientHello, when `xngin_tls_inspect` is on (also computed when a JA4 consumer exists — `xngin_tls_deny`, a reachable group, or a referenced `$xngin_ja4`/`$xngin_ja4one` var) |
 | `$xngin_ja4t` | JA4T TCP-stack fingerprint from the saved SYN, when `xngin_tcp_inspect` is on (Linux) |
-| `$xngin_ja4l` | JA4L latency/TTL measurement, when `xngin_tls_inspect` (TLS CH→Finished span) and/or `xngin_tcp_inspect` (SYN TTL) contributed |
+| `$xngin_ja4l` | JA4L `<rtt_us/2>_<ttl>`, only under `xngin_tls_inspect` (set at the client Finished). RTT is `TCP_INFO.tcpi_rtt` on a Linux TCP connection, else ClientHello→client Finished. TTL is the saved SYN's when `xngin_tcp_inspect` is also on, else `00`. `xngin_tcp_inspect` alone gives none |
 | NOTIFY `fp-skipped` | comma-joined names of fingerprints that were configured but could not be produced — `ch-raw`, `ja4`, `ja4l`, `quic-tp`, `h2-fp`, `h3-fp`. Causes: capture-window overflow (h2 >8KB, h3 >2KB, CH >64KB), or QUIC on an OpenSSL build without the QUIC API (nginx's per-SSL compat callback shadows the message hook — `quic-tp`/`quic-tps` are still captured via the `SSL_client_hello` accessor there) |
 | `$xngin_h2fp` | HTTP/2 connection fingerprint (Akamai format), when `xngin_h2_inspect` captured it |
 | `$xngin_h3fp` | HTTP/3 fingerprint, when `xngin_h2_inspect` captured it |

@@ -84,9 +84,10 @@ jobs:
         run: |
           curl -fsSL https://nginx.org/download/nginx-1.31.8.tar.gz | tar xz
           cd nginx-1.31.8
-          # v3/QUIC intentionally absent: ubuntu-latest's OpenSSL 3.0
-          # has no QUIC TLS API, so --with-http_v3_module won't
-          # configure. h3 tests skip themselves (stacklib.HAVE_H3).
+          # No --with-http_v3_module in this required job: h3 tests
+          # skip themselves (stacklib.HAVE_H3). The coverage job
+          # builds it when the runner's OpenSSL has the QUIC TLS API
+          # (3.5.1+), and integration-awslc always does.
           # threads, file AIO and the debug log: the aio threads/on
           # cases (they build their LD_PRELOAD shim with the runner's
           # cc) and the tests that count file reads in the debug log
@@ -187,8 +188,10 @@ jobs:
   # coverage artifact. Not a gate: test failures are gated by the
   # integration job, and the job fails only if no report comes out.
   # Counters are written when a process exits cleanly; code run only in
-  # a process killed by SIGKILL shows as uncovered. No HTTP/3 (see the
-  # integration job).
+  # a process killed by SIGKILL shows as uncovered. HTTP/3 is built
+  # only when the runner's OpenSSL has the QUIC TLS API (see the build
+  # step); without it the h3 code is not measured, and the job says so
+  # in a warning and in its summary.
   coverage:
     runs-on: ubuntu-latest
     env:
@@ -214,15 +217,35 @@ jobs:
         run: |
           curl -fsSL https://nginx.org/download/nginx-1.31.8.tar.gz | tar xz
           cd nginx-1.31.8
+          # HTTP/3 (the h3 fingerprint, QPACK, Huffman) needs the
+          # OpenSSL QUIC TLS API: nginx uses it from OpenSSL 3.5.1
+          # (ngx_event_quic.h). An older OpenSSL builds v3 only in
+          # nginx's compatibility mode, where the module's ClientHello
+          # capture does not work: build without v3 then, and say
+          # that h3 is not measured.
+          ossl=$(pkg-config --modversion openssl 2>/dev/null \
+                 || openssl version | awk '{print $2}' || true)
+          v3=
+          if [ -n "$ossl" ] &&
+             [ "$(printf '%s\n' 3.5.1 "$ossl" | sort -V | head -n1)" = 3.5.1 ]; then
+            v3=--with-http_v3_module
+          else
+            echo "::warning::the runner's OpenSSL (${ossl:-version unknown}) has no QUIC TLS API (needs 3.5.1+): coverage built without HTTP/3, h3 code not measured"
+            echo "**HTTP/3 not measured:** the runner's OpenSSL (${ossl:-version unknown}) has no QUIC TLS API (needs 3.5.1+), so this build has no \`--with-http_v3_module\`." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          # threads, file AIO and debug as in the integration job:
+          # the tests that need them skip otherwise
           ./configure --add-dynamic-module=$GITHUB_WORKSPACE/module \
-                      --with-http_ssl_module --with-http_v2_module \
+                      --with-http_ssl_module --with-http_v2_module $v3 \
                       --with-http_slice_module \
                       --with-http_auth_request_module \
+                      --with-threads --with-file-aio --with-debug \
                       --with-cc-opt='--coverage -O0 -g' \
                       --with-ld-opt='--coverage' \
                       --prefix=$PWD/../install
           make -j"$(nproc)" && make install
-      - run: pip install pytest pytest-xdist brotli zstandard h2 'gcovr==8.*'
+      # aioquic: the h3 tests that do not need an HTTP/3 curl
+      - run: pip install pytest pytest-xdist brotli zstandard h2 aioquic 'gcovr==8.*'
       # example agents: see the integration job
       # not a gate here either (see above); the unit and integration
       # jobs fail on a broken agent build

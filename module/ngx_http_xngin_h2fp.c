@@ -1591,8 +1591,8 @@ ngx_http_xngin_syn_read(ngx_connection_t *c)
         return;
     }
 
-    /* IP header TTL (v4) / hop limit (v6) — JA4L prefers the SYN's own
-       value over the conn's current getsockopt TTL */
+    /* IP header TTL (v4) / hop limit (v6): JA4L's TTL comes only from
+       the saved SYN */
     ttl = -1;
     if (n > 0) {
         switch (pkt[0] >> 4) {

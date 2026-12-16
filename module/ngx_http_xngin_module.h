@@ -271,14 +271,11 @@ void       ngx_xnap_wbuf_init_fixed(ngx_xnap_wbuf_t *wb, u_char *start,
 ngx_int_t  ngx_xnap_wbuf_u8(ngx_xnap_wbuf_t *wb, u_char b);
 ngx_int_t  ngx_xnap_wbuf_bytes(ngx_xnap_wbuf_t *wb, const void *p, size_t n);
 ngx_int_t  ngx_xnap_wbuf_varint(ngx_xnap_wbuf_t *wb, uint64_t v);
-ngx_int_t  ngx_xnap_wbuf_svarint(ngx_xnap_wbuf_t *wb, int64_t v);
 ngx_int_t  ngx_xnap_wbuf_kv_name(ngx_xnap_wbuf_t *wb, const char *name);
 ngx_int_t  ngx_xnap_wbuf_kv_str(ngx_xnap_wbuf_t *wb, const char *name,
             const void *val, size_t len);
 ngx_int_t  ngx_xnap_wbuf_kv_uint(ngx_xnap_wbuf_t *wb, const char *name,
             uint64_t v);
-ngx_int_t  ngx_xnap_wbuf_kv_int(ngx_xnap_wbuf_t *wb, const char *name,
-            int64_t v);
 ngx_int_t  ngx_xnap_wbuf_kv_bool(ngx_xnap_wbuf_t *wb, const char *name,
             unsigned v);
 ngx_int_t  ngx_xnap_wbuf_kv_ip(ngx_xnap_wbuf_t *wb, const char *name,
@@ -981,7 +978,6 @@ ngx_int_t   ngx_http_xngin_conn_init_worker(ngx_http_xngin_main_conf_t *mmcf,
                 ngx_cycle_t *cycle);
 void        ngx_http_xngin_conn_free_worker(ngx_http_xngin_main_conf_t *mmcf,
                 ngx_cycle_t *cycle);
-ngx_http_xngin_conn_t *ngx_http_xngin_conn_pick(ngx_http_xngin_group_t *g);
 ngx_http_xngin_conn_t *ngx_http_xngin_conn_pick_caps(
                 ngx_http_xngin_group_t *g, uint32_t caps);
 ngx_http_xngin_conn_t *ngx_http_xngin_pick(ngx_http_xngin_group_t *g,
