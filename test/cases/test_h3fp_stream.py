@@ -281,3 +281,37 @@ def test_h3fp_dropped_when_only_it_overflows_notify(stack):
     assert "h3-fp" not in n
     assert "h3-fp" in (n.get("fp-skipped") or "").split(",")
     assert st["last_notify_len"] + FRAME_HDR <= NOTIFY_CAP
+
+
+def test_h3fp_var_in_log_format(stack):
+    """$xngin_h3fp in a log_format equals the NOTIFY's h3-fp and the
+    oracle's six parts for the bytes the client sent: `;`-separated
+    SETTINGS pairs with GREASE collapsed, the post-SETTINGS control
+    frames, the uni stream order and the QPACK summary of the GET"""
+    s = stack(agents_rules=[ALLOW], ssl=True, quic=True,
+              srv_extra="xngin_h2_inspect on;",
+              main_extra="log_format h3fp '$uri $status $xngin_h3fp';",
+              loc_extra="access_log logs/h3fp.log h3fp;").start()
+    pairs = [(1, 0), (6, 123), (0x21 + 0x1F, 7)]
+    settings = encode_frame(FrameType.SETTINGS, b"".join(
+        encode_uint_var(i) + encode_uint_var(v) for i, v in pairs))
+    control = (settings + encode_frame(H3_GREASE_N1, b"")
+               + encode_frame(PRIORITY_UPDATE, b"\x00u=3"))
+    block = qpack_static_get()
+    want = "|".join([
+        fp_oracle.parse_h3_control_settings(encode_uint_var(0) + control),
+        f"GREASE,{PRIORITY_UPDATE}",
+        "0,3,2",
+        fp_oracle.qpack_summary(block),
+        fp_oracle.parse_qpack_field_section(block)[8],
+        fp_oracle.qpack_huffman(block)])
+    assert want.startswith("1:0;6:123;GREASE|"), want
+
+    asyncio.run(asyncio.wait_for(
+        send_synthetic_h3(s.listen_port, block, control), 15))
+
+    log = s.wait_log(lambda t: stacklib.uri_lines(t, "/"), name="h3fp.log")
+    assert stacklib.uri_lines(log, "/") == [f"/ 200 {want}"]
+    hello = stacklib.poll(lambda: s.agents[0].stats().get("hello"),
+                          lambda h: bool(h and h.get("h3-fp")), 3.0)
+    assert hello and hello["h3-fp"] == want, hello

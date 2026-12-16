@@ -367,9 +367,9 @@ ngx_http_xngin_rbio_cb(BIO *b, int oper, const char *argp, size_t len,
 /* JA4L: on Linux the kernel's own RTT estimate (TCP_INFO.tcpi_rtt)
    times the real SYN↔SYN/ACK exchange; elsewhere CH→client-Finished
    is the closest observable span.  Both are halved per the spec's
-   one-way convention and paired with the receive-side TTL — the
-   saved SYN's own IP TTL when TCP_SAVE_SYN captured one, else the
-   conn's getsockopt TTL (UDP sockets answer it too, so QUIC works). */
+   one-way convention and paired with the receive-side TTL: the saved
+   SYN's own IP TTL when TCP_SAVE_SYN captured one (xngin_tcp_inspect),
+   else `00` — the conn's getsockopt TTL is our outbound value */
 static void
 ngx_http_xngin_ja4l(ngx_connection_t *c, ngx_http_xngin_hello_t *h)
 {

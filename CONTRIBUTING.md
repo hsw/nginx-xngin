@@ -2,7 +2,7 @@
 
 ## Setup
 
-You need: an nginx source tarball, clang/gcc, Go 1.22+, the Rust
+You need: an nginx source tarball, clang/gcc, Go 1.26+, the Rust
 toolchain, and Python 3 + pytest (add `brotli zstandard h2` for the
 compression and HTTP/2 cases, which skip without them). The module's
 parser fuzz harnesses need clang with its libFuzzer runtime
@@ -132,10 +132,14 @@ python3 -m pytest test/cases -q -m serial
   capabilities, or directives.
 - The CI `coverage` job reports line, function and branch coverage of
   `module/` in its job summary; the HTML report is in the `coverage`
-  artifact. Locally: configure nginx with
-  `--with-cc-opt='--coverage -O0 -g' --with-ld-opt='--coverage'`, run
-  `test/cases`, then `gcovr --root . --filter module/ --object-directory
-  <nginx>/objs/addon/module --html-details coverage/index.html`.
+  artifact. Locally: configure a fresh nginx tree like the CI
+  `coverage` job (`--with-threads --with-file-aio --with-debug
+  --with-cc-opt='--coverage -O0 -g' --with-ld-opt='--coverage'`, plus
+  `--with-http_v3_module` on OpenSSL 3.5.1+), run `test/cases` with
+  `XNGIN_COVERAGE=1`, then `gcovr --root . --filter module/
+  <nginx>/objs/addon/module --html-details coverage/index.html` (the
+  object dir as a search path: `--object-directory` still scans all of
+  `--root` and merges in other trees' stale `.gcda`).
 - Never commit secrets, `.env` files, certs/keys, or `history_*.md`.
   `.gitignore` covers the usual cases — double-check `git status`
   before pushing.

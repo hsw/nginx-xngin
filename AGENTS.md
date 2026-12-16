@@ -17,7 +17,9 @@
   `--check-config` checks a start's flags; `metrics.rs` = Prometheus
   collector + blocking `/metrics` server; see its README) +
   `examples/sink_gate.rs` (body-sink deny/panic example; fixture for
-  `test/cases/test_sdk_sink.py`). Tests:
+  `test/cases/test_sdk_sink.py` and, with its test-helper flags
+  `--deny-body-bytes`/`--allow-req-body-bytes`,
+  `test/cases/test_sdk_verdict_frame_cap.py`). Tests:
   `tests/leak_watch_*.rs` (include the example's modules by
   `#[path]`), `tests/server_stats.rs` (`ServerStats` through a real
   `Server::listen`), shared fixtures in `tests/common/` (`tls.rs`:
@@ -92,6 +94,21 @@ python3 -m pytest test/cases -q
   `rustfmt` only on the files you touch that are clean (it follows
   `mod`/`#[path]` into other files: check `git status` after), and
   keep edits to unclean files hand-formatted.
+- Coverage (CI `coverage` job: required, but failed tests there
+  only warn — it fails only when no report comes out):
+  `--coverage -O0 -g` with threads, file-aio, debug; v3 per the
+  runner's OpenSSL (QUIC bullet below), and without it a
+  `::warning::` and a step-summary line say h3 is not measured;
+  aioquic is in its pip install. `XNGIN_COVERAGE=1` makes
+  `Stack.stop()` wait for nginx to exit (counters are written at
+  a clean exit only). Locally: gcov counters accumulate per tree
+  across runs and stale `.gcda` survive a module source change,
+  so measure in a fresh tree; pass `<tree>/objs/addon/module` to
+  gcovr as its search path (`gcovr --root . --filter module/
+  <tree>/objs/addon/module`) — `--object-directory` alone still
+  scans all of `--root`, and other trees' `.gcda` under it get
+  merged in. `COVERAGE=1 test/awslc/build.sh` gives a gcov AWS-LC
+  build (own `XNGIN_AWSLC_WORK`, or it replaces the plain one).
 - `test_leak_watch.py::test_metrics_conns_match_engine` needs a module
   built from a tree with `xngin_status prometheus`; an older .so fails
   the config with "invalid number of arguments".
@@ -321,7 +338,19 @@ python3 -m pytest test/cases -q
   or the wire shows the upstream status.
 - VERDICT is a single frame: fields (e.g. a large `req-body`) must fit
   the negotiated `max-frame-size` (16k default); big payload tests should
-  route bodies through BODY frames/echo, not the verdict.
+  route bodies through BODY frames/echo, not the verdict. The engine
+  closes a conn on any oversize frame (its in-flight streams replay
+  once elsewhere or fall to `xngin_fail`), so the
+  Go/Rust SDKs check the frame-len (bytes after the length varint)
+  against min(ENGINE_HELLO max-frame-size, own MaxFrame/max_frame) and
+  degrade instead: deny → action+status, redirect → +location (only
+  a location the engine takes: non-empty, no CR/LF/NUL), allow
+  → minus reason/score, else (or still too big) deny 500 "agent
+  error", never cache-ttl; counted
+  in `OversizeVerdicts()`/`oversize_verdicts()`, logged ≤1/min. Go
+  `PushControl` skips conns the frame doesn't fit and returns an error;
+  a conn joins its set only once AGENT_HELLO is queued (cap set first);
+  Rust `control_frame()` only builds bytes (caller's check).
 - stub_agent stats flush every 0.5s — poll `stats()` or sleep 0.7s+ in
   tests; don't assert on stats immediately after a request.
 - `XNGIN_FAILED_LOGS=<dir>` makes test/cases copy a failed test's
@@ -419,8 +448,9 @@ python3 -m pytest test/cases -q
   AWS-LC (v5.15.0 resolved) into /tmp/nginx-awslc, floors at v1.58.0
   (v1.56-1.57 defines SSL_CLIENT_HELLO_SUCCESS but lacks
   SSL_client_hello_get0_legacy_version/get1_extensions_present →
-  compile break; <1.56 stubs out all TLS fp). QUIC=0 drops v3. Lane is
-  green: full suite passes incl. h3fp (q-JA4, quic-tp).
+  compile break; <1.56 stubs out all TLS fp). QUIC=0 drops v3,
+  COVERAGE=1 builds with gcov. Lane is green: full suite passes incl.
+  h3fp (q-JA4, quic-tp).
 - h3-fp SETTINGS pairs are `;`-separated (`6:123;1:0|m,s,a,p`), matching
   the Akamai h2 oracle in h2fp.py — a `,` regex in test_h3fp_quic was a
   latent bug (never ran; no QUIC build existed before these lanes).
@@ -616,8 +646,10 @@ python3 -m pytest test/cases -q
   (key, group) in the insert comparator — with a tiebreak the order is
   total and find is a directed descent; WITHOUT a tiebreak rotations
   park equal-hash nodes on either side and you must subtree-walk.
-- CI builds nginx with `--with-http_ssl_module --with-http_v2_module`
-  only (ubuntu OpenSSL 3.0 has no QUIC API, so no v3). Any static
+- CI's stock-OpenSSL integration jobs (integration, forks, ASan)
+  build nginx without `--with-http_v3_module`; the coverage job adds
+  it when the runner's OpenSSL is 3.5.1+, integration-awslc always
+  has it. Any static
   function whose call sites are all `#if (NGX_QUIC)`-guarded MUST have
   its decl + definition guarded too — unused-function trips -Werror
   on the no-QUIC build (this broke CI on the h2fp PR). fp tests gate
@@ -658,10 +690,15 @@ python3 -m pytest test/cases -q
   - `r->http_major`/`http_minor` are unset (0/0) on h2/h3 requests —
     fingerprint version digits come from `r->http_version`; tests
     infer the version for "0.0" notifies from h2-fp/h3-fp presence.
-  - JA4L spec times the TCP handshake — unreachable from userspace;
-    we emit `rtt_us/2_ttl` from CH→client-Finished (msg_cb
-    timestamps, `ngx_gettimeofday` for real µs — `ngx_time_t` has no
-    `usec` field) + `IP_TTL`/`IPV6_UNICAST_HOPS` getsockopt.
+  - JA4L (tls.c `ngx_http_xngin_ja4l`, at client Finished) emits
+    `<rtt_us/2>_<ttl>`: rtt from `TCP_INFO.tcpi_rtt` on Linux, else
+    CH→client-Finished (msg_cb timestamps, `ngx_gettimeofday` for real
+    µs — `ngx_time_t` has no `usec` field). The TTL comes only from the
+    saved SYN (`xngin_tcp_inspect`): getsockopt `IP_TTL` on the
+    accepted socket returns OUR outbound TTL. So `xngin_tls_inspect`
+    alone gives `<us>_00`, both give `<us>_<ttl>`, and
+    `xngin_tcp_inspect` alone gives no `$xngin_ja4l` (not found: no
+    hello). Tested in `test_ja4l_var.py`.
 - `ngx_http_top_request_body_filter` runs AFTER the length/chunked
   decoders and BEFORE save_filter — the `in` chain carries decoded
   body bytes (h1 chunked framing is already stripped; h2/h3 deliver
@@ -675,6 +712,20 @@ python3 -m pytest test/cases -q
   for chunked/undeclared reads or over-cap bodies; the flag switches
   the streaming filter to zero-copy borrows of buffers that get
   recycled mid-upload there.
+- The step timer never retries while the body still streams to the
+  agent (`ngx_http_xngin_timeout` returns early on `body_stream` or
+  `stream_failed`), and fails a request then only while a committed
+  replacement is due (`repl_wait`: the slot goes, the 503 answers
+  once the upload is in; `retried` was set at the verdict): a
+  blocking step's stream lost before its body's LAST (conn close or
+  agent ABORT) is resolved by body_post via the fail policy (a
+  committed replacement gets its 503 there, fail_policy overrides
+  open; an async step just ends). After a pass-mode LAST|TRUNCATED the upload
+  goes on with body_stream clear, and a loss or the timer still
+  retries. A truncated retry once landed a bare deny under fail open
+  in terminal() as NGX_DECLINED, re-running the phases until the stack
+  overflowed: body_post's fail-policy pass now clears terminal/own_resp,
+  and terminal() answers 500 + alert for NGX_DECLINED.
 - Tests: `http.client` `request(..., encode_chunked=True)` sends a
   real h1 chunked POST; hyper-h2 is pip-installed for h2c clients;
   `go_agent=[bin, "--listen", "{listen}"]` slots a foreign agent

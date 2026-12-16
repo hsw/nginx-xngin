@@ -4,7 +4,6 @@ conn and log the request without waiting for another client event:
 nginx only queues its terminate handler on the posted requests."""
 
 import socket
-import struct
 import subprocess
 import time
 
@@ -12,8 +11,10 @@ import pytest
 
 import h2fp as h2
 import stacklib
-from resp_path_util import (raw_backend, rules,  # noqa: F401
-                            slow_handler, xloc)
+from resp_path_util import (live_held, raw_backend,  # noqa: F401
+                            res_notifies, reset_after, rules, slow_handler,
+                            xloc)
+from resp_tap_util import no_alerts, wait_stats
 
 
 def _read_until_eof(sock, timeout):
@@ -81,36 +82,108 @@ def test_status_only_terminate_closes_idle_client(stack, raw_backend,
         assert buf == b"", buf[:80]     # terminated: nothing sent
 
 
-@pytest.mark.parametrize("status", [403])
+# $bytes_sent: a write the client's reset failed sent nothing
+RST_LOG_FORMAT = "log_format rstlog '$uri $status $bytes_sent';"
+RST_LOG = "access_log logs/rst.log rstlog;"
+def _rst_logged(s, path, timeout):
+    log = s.wait_log(lambda log: stacklib.uri_lines(log, path),
+                     timeout=timeout, name="rst.log")
+    return [ln.split(" ")[1:] for ln in stacklib.uri_lines(log, path)]
+
+
+# early verdicts, delayed past the client's reset: the answer's header
+# write fails (c->error) and the finalize turns into terminate.
+# kind: (verdict, stub behavior, the status logged)
+RST_VERDICTS = {
+    "deny": ({"action": "deny", "status": 403}, {}, "403"),
+    "deny_body": ({"action": "deny", "status": 403, "body": "DENIED\n"},
+                  {}, "403"),
+    "redirect": ({"action": "redirect", "status": 302,
+                  "location": "/elsewhere"}, {}, "302"),
+    "body_stream": ({"action": "allow", "body_stream": 1},
+                    {"stream_body": "REPLACED\n"}, "200"),
+}
+
+
+@pytest.mark.parametrize("kind", list(RST_VERDICTS))
 def test_reset_client_page_write_fails_still_logged(stack, raw_backend,
-                                                    status):
+                                                    kind):
     """proxy_ignore_client_abort on, the client resets before a
-    delayed status-only deny; the page write fails (c->error) and the
-    finalize turns into terminate. The request must still be logged."""
-    total, pieces = 400000, 8
-    head = (b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream"
-            b"\r\nContent-Length: %d\r\n\r\n" % total)
-    be = raw_backend({"/ed": slow_handler(
-        head, [b"z" * (total // pieces)] * pieces, 0.5)})
+    delayed early verdict while the upstream is still sending; the
+    answer's write fails (c->error) and the finalize turns into
+    terminate (status-only deny: the special response; a deny page, a
+    redirect and a streamed replacement: the release).  The request
+    must still be logged, nothing sent, and the upstream conn closed"""
+    be = live_held(raw_backend, "/ed")
     blocks = xloc("/ed", f"proxy_pass http://{be.addr}; "
                          "proxy_ignore_client_abort on;",
-                  extra=stacklib.URI_LOG).replace(
+                  extra=RST_LOG).replace(
         "xngin_res_body_max 64k;", "xngin_res_body_max 1m;")
-    r = rules(res_rules=[{"match": {}, "behavior": {"early": True,
-                                                    "delay_ms": 400},
-                          "verdict": {"action": "deny", "status": status}}])
+    v, beh, status = RST_VERDICTS[kind]
+    r = rules(res_rules=[{"match": {}, "behavior": dict(
+        {"early": True, "delay_ms": 400}, **beh), "verdict": v}])
     s = stack(agents_rules=[r], loc_blocks=blocks,
-              main_extra=stacklib.URI_LOG_FORMAT).start()
-    c = socket.create_connection(("127.0.0.1", s.listen_port), timeout=3)
-    c.sendall(b"GET /ed HTTP/1.1\r\nHost: a\r\n\r\n")
-    time.sleep(0.1)
-    c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
-                 struct.pack("ii", 1, 0))
-    c.close()
-    # deny at 0.4 s, upstream ends ~3.5 s
-    log = s.wait_log(lambda log: stacklib.uri_lines(log, "/ed"),
-                     timeout=2.0, name="uri.log")
-    assert stacklib.uri_lines(log, "/ed"), "request not logged"
+              main_extra=RST_LOG_FORMAT).start()
+    # the reset lands well inside the agent's 400 ms delay
+    reset_after(s.listen_port, "/ed", lambda: be.hits)
+    # the verdict at 0.4 s; the upstream would end only after 10 s
+    logged = _rst_logged(s, "/ed", timeout=3.0)
+    assert logged == [[status, "0"]], logged
+    assert be.up_closed.wait(2), "the upstream conn stayed open"
+    no_alerts(s)
+
+
+def test_reset_client_fail_close_write_fails_still_logged(stack,
+                                                          raw_backend):
+    """fail close, the agent never answers a held, finished response;
+    the client resets before xngin_timeout: the 503's write fails and
+    the fail path terminates.  The request must still be logged with
+    nothing sent"""
+    body = b"z" * 1000
+    be = raw_backend({"/ft": (b"HTTP/1.1 200 OK\r\nContent-Length: %d"
+                              b"\r\n\r\n" % len(body)) + body})
+    blocks = xloc("/ft", f"proxy_pass http://{be.addr}; "
+                         "proxy_ignore_client_abort on; xngin_fail close;",
+                  extra=RST_LOG, timeout="1s")
+    r = rules(res_rules=[{"match": {}, "behavior": {"drop": True}}])
+    s = stack(agents_rules=[r], loc_blocks=blocks,
+              main_extra=RST_LOG_FORMAT).start()
+    # the reset lands well before the 1 s timeout; nginx ignores it
+    # until it writes the 503
+    reset_after(s.listen_port, "/ft", lambda: be.hits)
+    logged = _rst_logged(s, "/ft", timeout=3.0)
+    assert logged == [["503", "0"]], logged
+    no_alerts(s)
+
+
+def test_client_abort_mid_hold_logged_499(stack, raw_backend):
+    """proxy_ignore_client_abort off, the client resets while the hold
+    collects a still-sending upstream: nginx's broken-connection check
+    finalizes 499 with the hold's ref counted, which the teardown
+    drops.  The 499 is logged at once, the upstream conn closed, and
+    the next request (a new conn) is held and served"""
+    be = live_held(raw_backend, "/ca")
+    small = b"small body\n"
+    be.routes["/cs"] = (b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n"
+                        b"\r\n" % len(small)) + small
+    blocks = (xloc("/ca", f"proxy_pass http://{be.addr};",
+                   extra=RST_LOG).replace(
+        "xngin_res_body_max 64k;", "xngin_res_body_max 1m;")
+        + xloc("/cs", f"proxy_pass http://{be.addr};", extra=RST_LOG))
+    s = stack(agents_rules=[rules()], loc_blocks=blocks,
+              main_extra=RST_LOG_FORMAT).start()
+    # the response NOTIFY went out: the hold is on
+    reset_after(s.listen_port, "/ca",
+                 lambda: res_notifies(s.agents[0].stats()) >= 1)
+    t0 = time.monotonic()
+    logged = _rst_logged(s, "/ca", timeout=3.0)
+    assert logged == [["499", "0"]], (logged, time.monotonic() - t0)
+    assert be.up_closed.wait(2), "the upstream conn stayed open"
+    st, _, got = s.request("/cs")
+    assert (st, got) == (200, small)
+    assert res_notifies(wait_stats(
+        s.agents[0], lambda x: res_notifies(x) >= 2)) == 2
+    no_alerts(s)
 
 
 @pytest.mark.parametrize("status", [444, 403])

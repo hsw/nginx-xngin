@@ -101,13 +101,18 @@ def _loc(path, be, fail="close", res=False, extra="", body_max="1m"):
             f"proxy_pass http://127.0.0.1:{be.port}/; }}\n")
 
 
-def _start(stack, binary, blocks, panic=True, main=""):
+def _start(stack, binary, blocks, panic=True, main="", flags=(),
+           keepalive=None, status=STATUS):
+    """sink_gate denying with `status`, plus extra `flags`; `keepalive`
+    agent conns per worker (None: the stack's default)"""
     argv = [binary, "--listen", "{listen}", "--deny-marker", DENY,
-            "--status", str(STATUS)]
+            "--status", str(status)]
     if panic:
         argv += ["--panic-marker", BOOM]
+    argv += list(flags)
+    kw = {} if keepalive is None else {"keepalive": keepalive}
     return stack(agents_rules=[ALLOW], go_agent=argv,
-                 loc_blocks=blocks, main_extra=main).start()
+                 loc_blocks=blocks, main_extra=main, **kw).start()
 
 
 def _agent_log(s, text, timeout=5.0):

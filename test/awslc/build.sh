@@ -6,6 +6,14 @@
 #   AWSLC_TAG=v5.15.0 ./build.sh   # pinned tag (CI pins one in ci.yml)
 #   RUN_TESTS=0 ./build.sh         # build only; prints env exports
 #   QUIC=0 ./build.sh              # drop --with-http_v3_module
+#   COVERAGE=1 ./build.sh          # gcov build (--coverage -O0 -g); the
+#                                  # suite runs with XNGIN_COVERAGE=1, then
+#                                  # gcovr --root <repo> --filter module/
+#                                  #   <work>/nginx-<ver>/objs/addon/module
+#
+# XNGIN_AWSLC_WORK picks the work dir (default /tmp/nginx-awslc). The
+# nginx tree in it is rebuilt in place: give a coverage build its own
+# work dir, or it replaces the plain build there.
 #
 # Needs cmake, a C toolchain, Go and Perl (AWS-LC codegen). With no system
 # cmake:  python3 -m venv /tmp/awslc-tools
@@ -18,6 +26,7 @@ WORK="${XNGIN_AWSLC_WORK:-/tmp/nginx-awslc}"
 NGINX_VER="${NGINX_VER:-1.31.8}"
 AWSLC_TAG="${AWSLC_TAG:-latest}"
 QUIC="${QUIC:-1}"
+COVERAGE="${COVERAGE:-0}"
 RUN_TESTS="${RUN_TESTS:-1}"
 CMAKE="${CMAKE:-cmake}"
 
@@ -93,6 +102,10 @@ if [ -d /opt/homebrew/include ]; then
     CC_OPT="$CC_OPT -I/opt/homebrew/include"
     LD_OPT="$LD_OPT -L/opt/homebrew/lib"
 fi
+if [ "$COVERAGE" = 1 ]; then
+    CC_OPT="$CC_OPT --coverage -O0 -g"
+    LD_OPT="$LD_OPT --coverage"
+fi
 
 V3_FLAG=--with-http_v3_module
 [ "$QUIC" = 1 ] || V3_FLAG=
@@ -100,6 +113,7 @@ V3_FLAG=--with-http_v3_module
 cd "$WORK/nginx-$NGINX_VER"
 ./configure --add-dynamic-module="$REPO/module" \
     --with-http_ssl_module --with-http_v2_module $V3_FLAG \
+    --with-http_slice_module --with-http_auth_request_module \
     --with-cc-opt="$CC_OPT" \
     --with-ld-opt="$LD_OPT" \
     --prefix="$WORK/install"
@@ -122,10 +136,19 @@ if [ "$QUIC" = 1 ] && ! grep -q -- '--with-http_v3_module' <<<"$vout"; then
     exit 1
 fi
 
+# a coverage build's tests wait for nginx to exit, so its counters are
+# written before the next test starts
+if [ "$COVERAGE" = 1 ]; then
+    export XNGIN_COVERAGE=1
+fi
+
 if [ "$RUN_TESTS" = 1 ]; then
     exec env XNGIN_NGINX_BIN="$NGINX_BIN" XNGIN_MODULE_SO="$MODULE_SO" \
         python3 -m pytest "$REPO/test/cases" -q
 else
     echo "export XNGIN_NGINX_BIN=\"$NGINX_BIN\""
     echo "export XNGIN_MODULE_SO=\"$MODULE_SO\""
+    if [ "$COVERAGE" = 1 ]; then
+        echo "export XNGIN_COVERAGE=1"
+    fi
 fi

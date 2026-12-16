@@ -206,7 +206,7 @@ v1 is `http-request`:
 | `ja4h`        | STR          | JA4H request fingerprint `method+version+c/r+count+lang_header-hash_cookie-hash_pair-hash` (e.g. `ge11cn04enus_...`); present only with `xngin_ja4h_inspect on` |
 | `ja4h-raw`    | STR          | unhashed JA4H components `a_header-names_cookie-names_cookie-pairs` for debugging; honors `xngin_header_include`/`xngin_header_exclude` — excluded names redact out of `_b`, and the field is absent entirely when `cookie` is excluded (its `_c`/`_d` sections are the cookie name=value pairs verbatim) |
 | `ja4t`        | STR          | JA4T client TCP-stack fingerprint `window_option-kinds_mss_wscale` (e.g. `65535_2-4-8-1-3_1460_7`); Linux only — present when `xngin_tcp_inspect` is on and the kernel captured the SYN. Absent under SYN cookies, AF_UNIX, QUIC, MPTCP, or an L4 proxy (then it fingerprints the proxy's SYN) |
-| `ja4l`        | STR          | JA4L-style latency/TTL `rtt_us/2_ttl` (e.g. `37_64`). NOTE: the spec times the TCP handshake, which userspace cannot see. RTT is `TCP_INFO.tcpi_rtt` on Linux when `xngin_tcp_inspect` captured the SYN, else ClientHello→client-Finished (≈ one RTT + client Finished computation); TTL is the saved-SYN IP header TTL under `xngin_tcp_inspect`, else `00` (a socket's own TTL is its *outbound* value — the client's receive TTL is unobservable without a saved SYN). Under an L4 proxy both halves describe the proxy's hop, not the end client. Same presence rule as `ja4` |
+| `ja4l`        | STR          | JA4L-style latency/TTL `rtt_us/2_ttl` (e.g. `37_64`). NOTE: the spec times the TCP handshake, which userspace cannot see. RTT is `TCP_INFO.tcpi_rtt` on a Linux TCP connection, with or without `xngin_tcp_inspect`, else (other platforms, QUIC) ClientHello→client-Finished (≈ one RTT + client Finished computation); TTL is the saved-SYN IP header TTL under `xngin_tcp_inspect`, else `00` (a socket's own TTL is its *outbound* value — the client's receive TTL is unobservable without a saved SYN). Under an L4 proxy both halves describe the proxy's hop, not the end client. Same presence rule as `ja4` |
 | `request-id`  | STR          | engine request id, for log correlation    |
 | `vars`        | KVL          | nginx variables captured via `xngin_var` (e.g. `$ssl_client_s_dn`, GeoIP, userid) |
 | `fp-skipped`  | STR          | comma-joined names of fingerprints that were configured but could not be produced — `ch-raw`, `ja4` (covers `ja4one`), `ja4l`, `quic-tp`, `h2-fp`, `h3-fp`. Causes: a capture window overflow (h2 >8KB, h3 >2KB, CH >64KB), or the ctx-level TLS message callback being shadowed by nginx's per-SSL QUIC openssl-compat callback (then `ch-raw,ja4,ja4l` are listed and `quic-tp` is still captured via the `SSL_client_hello` accessor). Lets agents distinguish "absent" from "lost". |
@@ -352,9 +352,15 @@ deny, and a held response is discarded for a response deny. If the client
 upload is still in flight when the terminal verdict lands, the engine
 either drains the remainder to keep the connection alive
 (`xngin_upload_drain on`, the default) or answers immediately and closes
-the connection (`xngin_upload_drain off`). Agents therefore cannot rely on
-the request body reaching upstream after a deny — under `fail open` an
-in-flight upload continues to upstream even though the agent saw it denied.
+the connection (`xngin_upload_drain off`). Agents therefore cannot assume a
+body they saw reaches upstream only with their consent: under `fail open`
+a step whose inspection ends in the `xngin_fail` policy passes the request
+on with its body (to the next step or upstream). A stream lost or
+`ABORT`ed while the body still streams to the agent (before its `LAST`)
+gets the policy once the upload is in, without a retry, though the agent
+saw part of the body; an `xngin_timeout` or a later loss is retried once
+first (§7), and the retry's verdict decides. A streamed replacement under
+way is not retried either: its failure gets the `503` (§6).
 
 ### 4.4 HELLO / DISCON / PING
 
@@ -931,10 +937,15 @@ engine connect → ENGINE_HELLO → AGENT_HELLO → READY
 - Connect/write/read failure on a conn: conn marked down; in-flight streams are
   replayed on another ready conn in the same group (new stream-id, frame-id
   reset), at most once per stream. If no conn is ready, the location's
-  `xngin_fail` policy applies to affected requests. A request or held
-  response whose streamed replacement is under way is not replayed: it
-  gets the fail-close `503` whatever `xngin_fail` says (§6). Async response taps
-  (§4.5.1) are not replayed; their streams just end.
+  `xngin_fail` policy applies to affected requests. A blocking request
+  step whose body still streams to the agent (before its `LAST`) is not
+  replayed: once the upload is in, the `xngin_fail` policy applies
+  (`$xngin_error` `down`), unless a streamed replacement is under way
+  (below); an error nginx raises from the body read answers as it is.
+  A request or held response whose streamed replacement is under way is
+  not replayed: it gets the fail-close `503` whatever `xngin_fail` says
+  (§6). Async response taps (§4.5.1) are not replayed; their streams
+  just end.
 - No conn of the group ready (either tier), but one still connecting
   (TCP/TLS handshake or HELLO sent: worker start, reload): a new dispatch of
   a blocking step, first or later in a chain, waits for it instead of
@@ -965,9 +976,12 @@ engine connect → ENGINE_HELLO → AGENT_HELLO → READY
 - Version/handshake failure ⇒ conn closed and retried after 1 s.
 - Request cancelled by client ⇒ engine sends ABORT for the stream (best effort).
 - Agent ABORT for a stream ⇒ that stream alone fails: once the engine holds
-  the whole body (or there is none) it is retried, at most once per stream,
+  the whole body (or there is none, or a request body's `LAST` went to the
+  agent: an over-cap upload under `xngin_body_uninspectable pass` may still
+  be in flight) it is retried, at most once per stream,
   on any ready conn of the group, the same conn included, and when it was
   retried already or no conn is ready the `xngin_fail` policy applies
-  (`$xngin_error` `down`); mid-body (upload or held download still in
-  flight) the policy applies at the body's end, without a retry; an async
-  step or a response tap just ends.
+  (`$xngin_error` `down`); mid-body (a request body still streaming to
+  the agent, before its `LAST`, or a held download still in flight) the
+  policy applies at the body's end, without a retry; an async step or a
+  response tap just ends.
