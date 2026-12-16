@@ -4,9 +4,11 @@ Default off (neither ja4h nor ja4h-raw in the request NOTIFY). On sends
 both; $xngin_ja4h computes on read either way.
 """
 
+import socket
 import time
 
 import ja4h
+import stacklib
 
 ALLOW = {"default": {"action": "allow"}, "rules": []}
 HVER = {"1.0": 1000, "1.1": 1001}
@@ -123,3 +125,46 @@ def test_ja4h_inspect_off_var_read_before_notify(stack):
     n = _notify_for(s.agents[0], "/v")
     assert "ja4h" not in n and "ja4h-raw" not in n
     assert dict(n["vars"]).get("j") == _want(n)[0]
+
+
+def test_ja4h_var_without_xngin_ctx(stack):
+    """$xngin_ja4h read where xngin is not enabled (no request ctx)
+    computes from the request alone, into a per-request cache slot,
+    and equals the oracle and the NOTIFY's ja4h of the same request on
+    an xngin location"""
+    s = stack(agents_rules=[ALLOW], srv_extra=SRV_ON,
+              main_extra="log_format ja4h '$uri $status $xngin_ja4h';",
+              loc_blocks="location /plain { "
+                         "access_log logs/ja4h.log ja4h; "
+                         "add_header X-JA4H $xngin_ja4h always; "
+                         "proxy_pass http://backend; }").start()
+    hdrs = [("host", "localhost"), ("cookie", "sid=9; theme=dark"),
+            ("referer", "https://ref/"), ("x-trace", "t1"),
+            ("accept-language", "en-US,en;q=0.9"),
+            ("connection", "close")]
+    want, _ = ja4h.compute_ja4h("GET", HVER["1.1"], hdrs)
+
+    def get(path):
+        with socket.create_connection(("127.0.0.1", s.listen_port),
+                                      timeout=5) as c:
+            c.sendall((f"GET {path} HTTP/1.1\r\n"
+                       + "".join(f"{k}: {v}\r\n" for k, v in hdrs)
+                       + "\r\n").encode())
+            out = b""
+            while chunk := c.recv(65536):
+                out += chunk
+        head = out.split(b"\r\n\r\n", 1)[0].decode().split("\r\n")
+        return head[0], {k.lower(): v for k, v in
+                         (ln.split(": ", 1) for ln in head[1:])}
+
+    status, h = get("/plain")
+    assert status == "HTTP/1.1 200 OK", status
+    assert h.get("x-ja4h") == want
+    log = s.wait_log(lambda t: stacklib.uri_lines(t, "/plain"),
+                     name="ja4h.log")
+    assert stacklib.uri_lines(log, "/plain") == [f"/plain 200 {want}"]
+
+    # same request through the xngin ctx path
+    status, _ = get("/x")
+    assert status == "HTTP/1.1 200 OK", status
+    assert _notify_for(s.agents[0], "/x").get("ja4h") == want

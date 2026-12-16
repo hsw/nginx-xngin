@@ -209,6 +209,12 @@ HOST_VALID = {          # case: (agent Host, expected $host)
     "upper": ("WWW.Example.TEST", "www.example.test"),
     "port": ("example.test:8080", "example.test"),
     "lead-dot": (".Example.TEST", ".example.test"),
+    "unreserved": ("a-b_c~d.test", "a-b_c~d.test"),
+    "sub-delims": ("a!$&'()*+,;=b.test", "a!$&'()*+,;=b.test"),
+    "pct": ("a%41b.test", "a%41b.test"),
+    "ipv4-literal": ("[1.2.3.4]:80", "[1.2.3.4]"),
+    "literal-chars": ("[v1.A-b_~!$&'()*+,;=]", "[v1.a-b_~!$&'()*+,;=]"),
+    "max-port": ("example.test:65535", "example.test"),
 }
 # values nginx answers 400 for as a client Host
 HOST_INVALID = {
@@ -218,8 +224,19 @@ HOST_INVALID = {
     "open-bracket": "[::1",
     "after-bracket": "[::1]x",
     "bad-port": "example.test:65536",
+    "big-port": "example.test:70000",
     "empty": "",
+    "space": "a b",               # a byte hdr_sane lets through
+    "literal-dotdot": "[1..2]",
+    "literal-pct": "[::1%25]",    # '%' only outside a literal
+    "port-letter": "example.test:8a",
+    "port-sign": "example.test:+80",
 }
+# freenginx takes any port number, and a '%' inside an IP literal,
+# from a client; the module keeps nginx's rules everywhere
+HOST_PORT_RANGE = {"bad-port", "big-port"}
+HOST_FORK_ACCEPTS = HOST_PORT_RANGE | (
+    {"literal-pct"} if stacklib.IS_FREENGINX else set())
 HOST_FALLBACK = "fallback.test"   # the server_name $host falls back to
 
 
@@ -263,9 +280,7 @@ def test_hdr_set_host_invalid_falls_back(stack):
     upstream as set, but gives no $host of its own: $host falls back to
     server_name, as for an empty Host."""
     s = _host_stack(stack, HOST_INVALID)
-    # freenginx takes any port number from a client; the module keeps
-    # nginx's bound everywhere
-    bad = [k for k, v in HOST_INVALID.items() if k != "bad-port"
+    bad = [k for k, v in HOST_INVALID.items() if k not in HOST_FORK_ACCEPTS
            and s.request(f"/c/{k}/", headers={"Host": v})[0] != 400]
     assert not bad, f"setup: nginx accepts these client Hosts: {bad}"
     got = {k: _echo_hosts(s, f"/a/{k}/") for k in HOST_INVALID}

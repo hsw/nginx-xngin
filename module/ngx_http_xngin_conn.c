@@ -1249,11 +1249,11 @@ ngx_http_xngin_conn_pkt_reserve(ngx_http_xngin_conn_t *c, size_t cap,
  * the 512-byte class.  *pkt NULL: a new pkt; else the first `fill`
  * payload bytes move to the new one and the old pkt goes back to its
  * freelist.  On failure *pkt is unchanged and still the caller's.
- * The realloc fallback past the last class is unreachable while
- * max_frame cannot grow past 16 KiB (the default, which an agent can
- * only lower): a frame's payload then always fits the 16 KiB class.
- * It stays for a larger frame size: an exact allocation grown by
- * realloc, at least doubled
+ * A frame's payload always fits the last (16 KiB) class: max_frame
+ * cannot grow past the 16 KiB default (an agent can only lower it) and
+ * `full` is at most max_frame less the headroom.  A pkt past the last
+ * class is refused with an alert: a larger frame size needs a staging
+ * path for exact pkts first
  */
 ngx_int_t
 ngx_http_xngin_conn_pkt_stage(ngx_http_xngin_conn_t *c, ngx_xnap_pkt_t **pkt,
@@ -1272,42 +1272,25 @@ ngx_http_xngin_conn_pkt_stage(ngx_http_xngin_conn_t *c, ngx_xnap_pkt_t **pkt,
 
     i = ngx_http_xngin_pkt_class(cap);
 
-    if (i < XNAP_PKT_NCLASS) {
-        np = ngx_http_xngin_pkt_class_get(c, i);
-        if (np == NULL) {
-            return NGX_ERROR;
-        }
-
-        if (old) {
-            ngx_memcpy(np->data + XNAP_PKT_HEADROOM,
-                       old->data + XNAP_PKT_HEADROOM, fill);
-            ngx_http_xngin_pkt_put(c, old);
-        }
-
-        *pkt = np;
-        return NGX_OK;
-    }
-
-    /* past the last class: unreachable today (see above) */
-
-    if (old) {
-        cap = ngx_max(cap, 2 * old->cap);
-    }
-
-    cap = ngx_min(cap, XNAP_PKT_HEADROOM + full);
-
-    np = realloc(old, sizeof(ngx_xnap_pkt_t) + cap);
-    if (np == NULL) {
-        ngx_log_error(NGX_LOG_EMERG, ngx_cycle->log, ngx_errno,
-                      "realloc(%uz) failed", sizeof(ngx_xnap_pkt_t) + cap);
+    if (i == XNAP_PKT_NCLASS) {
+        /* unreachable while max_frame <= 16 KiB (see above) */
+        ngx_log_error(NGX_LOG_ALERT, ngx_cycle->log, 0,
+                      "xngin: tap pkt of %uz bytes past the last class",
+                      cap);
         return NGX_ERROR;
     }
 
-    if (old == NULL) {
-        np->owner = NULL;
+    np = ngx_http_xngin_pkt_class_get(c, i);
+    if (np == NULL) {
+        return NGX_ERROR;
     }
 
-    np->cap = cap;
+    if (old) {
+        ngx_memcpy(np->data + XNAP_PKT_HEADROOM,
+                   old->data + XNAP_PKT_HEADROOM, fill);
+        ngx_http_xngin_pkt_put(c, old);
+    }
+
     *pkt = np;
 
     return NGX_OK;
@@ -3004,13 +2987,6 @@ ngx_http_xngin_pick(ngx_http_xngin_group_t *g, uint32_t caps,
     }
 
     return ngx_http_xngin_pick_key(g, caps, NULL, tap_qmax);
-}
-
-
-ngx_http_xngin_conn_t *
-ngx_http_xngin_conn_pick(ngx_http_xngin_group_t *g)
-{
-    return ngx_http_xngin_pick_key(g, 0, NULL, 0);
 }
 
 

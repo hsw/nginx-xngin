@@ -9,6 +9,7 @@ import pytest
 import stacklib
 from resp_path_util import (http_resp, raw_backend, raw_exchange,  # noqa
                             rules, wait_stat, xloc)
+from resp_tap_util import wait_stats
 
 
 def _get(path, method="GET", extra=""):
@@ -235,3 +236,60 @@ def test_directives_allowed_in_server_context(stack):
                           "-p", s.root], capture_output=True, text=True,
                          timeout=10)
     assert out.returncode == 0, out.stderr
+
+
+def test_held_notify_slim_under_reduced_frame_cap(stack, raw_backend):
+    """a held (not tapped) response whose request carried 10 KB of
+    headers, inspected by a response agent with an 8 KiB frame cap: the
+    full response NOTIFY is over the cap, so the fast path gives its pkt
+    back and the pool path queues the slim NOTIFY (no req-headers) for
+    the hold. The agent decodes it and inspects the held body: an allow
+    delivers the response, a body match denies it. A request with small
+    headers keeps req-headers. The request step goes to an agent with
+    the default 16 KiB cap: its NOTIFY carries the same headers and has
+    no bulk field to drop"""
+    resp = rules(res_rules=[{"match": {"body_contains": "SLIM-LEAK"},
+                             "verdict": {"action": "deny", "status": 403}}],
+                 hello_seq=[{"max_frame": 8192}] * 16)
+    ok, leak = b"<html>slim ok</html>\n", b"<html>SLIM-LEAK</html>\n"
+    rh = {"Content-Type": "text/html", "X-R": "r" * 600}
+    be = raw_backend({"/h/ok": http_resp(200, rh, ok),
+                      "/h/leak": http_resp(200, rh, leak)})
+    loc = ("location /h/ { xngin_enable on; xngin_group areq; "
+           "xngin_response on; xngin_response_group resp; "
+           f"xngin_timeout 2s; proxy_pass http://{be.addr}; }}\n")
+    s = stack(agents_rules=[rules(), resp],
+              extra_groups={"areq": [0], "resp": [1]},
+              loc_blocks=loc).start()
+    a = s.agents[1]
+    big = {"X-A": "a" * 5000, "X-B": "b" * 5000}
+
+    def streams(n):
+        st = wait_stats(a, lambda x: sum(
+            r["last"] for r in x["res_streams"]) >= n)
+        return st, st["res_streams"]
+
+    st, _, body = s.request("/h/ok", headers=big)
+    assert (st, body) == (200, ok)
+    _, (res,) = streams(1)
+    conns = a.fresh_stats()["conns"]
+    assert res["uri"] == "/h/ok" and res["status"] == 200, res
+    assert not res["full_body"] and res["has_body"], res
+    assert res["last"] and res["len"] == len(ok), res
+    assert res["headers"]["x-r"] == ["r" * 600], res
+    assert "req-headers" not in res["keys"], res
+
+    st, _, _ = s.request("/h/leak", headers=big)
+    assert st == 403
+    _, rs = streams(2)
+    assert rs[1]["uri"] == "/h/leak" and rs[1]["len"] == len(leak)
+    assert "req-headers" not in rs[1]["keys"], rs[1]
+
+    st, _, body = s.request("/h/ok", headers={"X-A": "a" * 100})
+    assert (st, body) == (200, ok)
+    stats, rs = streams(3)
+    assert "req-headers" in rs[2]["keys"], rs[2]
+    assert stats["notifies"] == stats["res_notifies"] == 3, stats
+    assert stats["conns"] == conns, stats
+    req = s.agents[0].fresh_stats()
+    assert req["notifies"] == 3 and req.get("res_notifies", 0) == 0, req

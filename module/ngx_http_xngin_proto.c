@@ -127,13 +127,6 @@ ngx_xnap_wbuf_varint(ngx_xnap_wbuf_t *wb, uint64_t v)
 
 
 ngx_int_t
-ngx_xnap_wbuf_svarint(ngx_xnap_wbuf_t *wb, int64_t v)
-{
-    return ngx_xnap_wbuf_varint(wb, ((uint64_t) v << 1) ^ (uint64_t) (v >> 63));
-}
-
-
-ngx_int_t
 ngx_xnap_wbuf_kv_name(ngx_xnap_wbuf_t *wb, const char *name)
 {
     size_t len = ngx_strlen(name);
@@ -171,19 +164,6 @@ ngx_xnap_wbuf_kv_uint(ngx_xnap_wbuf_t *wb, const char *name, uint64_t v)
     }
 
     return ngx_xnap_wbuf_varint(wb, v);
-}
-
-
-ngx_int_t
-ngx_xnap_wbuf_kv_int(ngx_xnap_wbuf_t *wb, const char *name, int64_t v)
-{
-    if (ngx_xnap_wbuf_kv_name(wb, name) != NGX_OK
-        || ngx_xnap_wbuf_u8(wb, XNAP_VT_INT64) != NGX_OK)
-    {
-        return NGX_ERROR;
-    }
-
-    return ngx_xnap_wbuf_svarint(wb, v);
 }
 
 

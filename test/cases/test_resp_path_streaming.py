@@ -1164,3 +1164,69 @@ def test_wire_oversize_pass_keeps_full_wire(stack, raw_backend):
     rs, _ = split_responses(buf)
     assert rs and rs[0][2] == plain, \
         (len(rs[0][2]) if rs else None, len(plain))
+
+
+# ---- a local body over the cap, an empty streamed replacement ----
+
+@pytest.mark.parametrize("oversize", ["pass", "fail"])
+def test_autoindex_over_cap_in_ending_call(stack, tmp_path, oversize):
+    """autoindex makes its whole listing in one buffer that ends the
+    response: an undeclared local body crosses xngin_res_body_max in
+    the body-filter call that ends it.  pass: the listing goes out
+    whole (the twin's, without xngin), chunked and ended by the last
+    chunk, and the keep-alive conn serves the pipelined /next.  fail:
+    the fail policy (close) answers the 503, the conn kept as well"""
+    d = tmp_path / "www"
+    d.mkdir()
+    for i in range(100):
+        (d / f"file-{i:04d}-with-a-long-name.txt").write_bytes(b"x")
+    ai = f"autoindex on; alias {d}/;"
+    blocks = (f"location /ai/ {{ xngin_enable on; xngin_group waf; "
+              f"xngin_response on; xngin_res_body_max 1k; "
+              f"xngin_res_oversize {oversize}; xngin_fail close; {ai} }}\n"
+              f"location /twin/ {{ {ai} }}\n" + NEXT)
+    s = stack(agents_rules=[rules()], loc_blocks=blocks).start()
+    want, _, _ = raw_exchange(s.listen_port, _get("/twin/"))
+    want = split_responses(want)[0][0][2].replace(b"/twin/", b"/ai/")
+    assert len(want) > 4096 and b"file-0099" in want, len(want)
+    buf, eof, t = raw_exchange(s.listen_port,
+                               _get("/ai/", close=False) + _get("/next"),
+                               timeout=5)
+    resps, tail = split_responses(buf)
+    assert [r[0] for r in resps] == [200 if oversize == "pass" else 503,
+                                     200], buf[:300]
+    if oversize == "pass":
+        assert resps[0][1].get("transfer-encoding") == ["chunked"], \
+            resps[0][1]
+        assert resps[0][2] == want, (len(resps[0][2]), len(want))
+        assert b"\r\n0\r\n\r\nHTTP/1.1 200 " in buf, buf[-300:]
+    else:
+        assert_503_framed(resps[0])
+        assert len(logged_503(s, "oversize", next_served=True)) == 1, \
+            s.access_log()
+    assert resps[1][2] == b"SECOND\n" and tail == b"", buf[-300:]
+    assert eof, t
+
+
+def test_empty_streamed_replacement(stack, raw_backend):
+    """a body-stream verdict whose replacement is a single empty BODY
+    LAST: a 200 with Content-Length: 0 and no body, never the
+    original, and the keep-alive conn serves the pipelined /next"""
+    be = raw_backend({"/es": http_resp(200, {"Content-Type": "text/plain"},
+                                       ORIG)})
+    blocks = xloc("/es", f"proxy_pass http://{be.addr};") + NEXT
+    r = rules(res_rules=[{"match": {}, "behavior": {"stream_body": ""},
+                          "verdict": {"action": "allow",
+                                      "body_stream": 1}}])
+    s = stack(agents_rules=[r], loc_blocks=blocks).start()
+    buf, eof, t = raw_exchange(s.listen_port,
+                               _get("/es", close=False) + _get("/next"))
+    assert b"ORIGINAL-UPSTREAM-BODY" not in buf, buf[:300]
+    resps, tail = split_responses(buf)
+    assert [r[0] for r in resps] == [200, 200], buf[:300]
+    hdrs = resps[0][1]
+    assert hdrs.get("content-length") == ["0"], hdrs
+    assert "transfer-encoding" not in hdrs, hdrs
+    assert resps[0][2] == b"", resps[0][2][:80]
+    assert resps[1][2] == b"SECOND\n" and tail == b"", buf[-300:]
+    assert eof, t

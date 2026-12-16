@@ -13,6 +13,7 @@ raw_exchange / split_responses: client side for wire-level checks
 import json
 import os
 import socket
+import struct
 import threading
 import time
 
@@ -315,6 +316,49 @@ def slow_handler(head, pieces, gap, first_delay=0.0, close_early=False):
 
 def chunk(b):
     return b"%x\r\n%s\r\n" % (len(b), b)
+
+
+LIVE_TOTAL = 400000
+LIVE_HEAD = (b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream"
+             b"\r\nContent-Length: %d\r\n\r\n" % LIVE_TOTAL)
+
+
+def live_held(raw_backend, path, wait=10, routes=None):
+    """a backend that sends LIVE_HEAD and 50 kB of the body for *path*,
+    then holds the rest back for *wait* s unless nginx closes the
+    connection first (.up_closed is set then); *routes* go on the same
+    backend"""
+    closed = threading.Event()
+
+    def h(c, _req):
+        try:
+            c.sendall(LIVE_HEAD + b"z" * 50000)
+            c.settimeout(wait)
+            if c.recv(1) == b"":
+                closed.set()
+                return
+        except socket.timeout:
+            pass
+        except OSError:
+            closed.set()
+            return
+        c.sendall(b"z" * (LIVE_TOTAL - 50000))
+
+    be = raw_backend({path: h, **(routes or {})})
+    be.up_closed = closed
+    return be
+
+
+def reset_after(port, path, ready):
+    """send GET *path*, wait until ready() is true (at most 5 s), then
+    reset the connection (SO_LINGER 0 close: RST, not FIN)"""
+    c = socket.create_connection(("127.0.0.1", port), timeout=3)
+    c.sendall(b"GET %s HTTP/1.1\r\nHost: a\r\n\r\n" % path.encode())
+    ok = wait_until(ready)
+    c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                 struct.pack("ii", 1, 0))
+    c.close()
+    assert ok, "the request never reached the sync point"
 
 
 def wait_until(pred, timeout=5):
