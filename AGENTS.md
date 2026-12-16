@@ -88,6 +88,21 @@ python3 -m pytest test/cases -q
   `rustfmt` only on the files you touch that are clean (it follows
   `mod`/`#[path]` into other files: check `git status` after), and
   keep edits to unclean files hand-formatted.
+- Coverage (CI `coverage` job: required, but failed tests there
+  only warn — it fails only when no report comes out):
+  `--coverage -O0 -g` with threads, file-aio, debug; v3 per the
+  runner's OpenSSL (QUIC bullet below), and without it a
+  `::warning::` and a step-summary line say h3 is not measured;
+  aioquic is in its pip install. `XNGIN_COVERAGE=1` makes
+  `Stack.stop()` wait for nginx to exit (counters are written at
+  a clean exit only). Locally: gcov counters accumulate per tree
+  across runs and stale `.gcda` survive a module source change,
+  so measure in a fresh tree; pass `<tree>/objs/addon/module` to
+  gcovr as its search path (`gcovr --root . --filter module/
+  <tree>/objs/addon/module`) — `--object-directory` alone still
+  scans all of `--root`, and other trees' `.gcda` under it get
+  merged in. `COVERAGE=1 test/awslc/build.sh` gives a gcov AWS-LC
+  build (own `XNGIN_AWSLC_WORK`, or it replaces the plain one).
 - `test_leak_watch.py::test_metrics_conns_match_engine` needs a module
   built from a tree with `xngin_status prometheus`; an older .so fails
   the config with "invalid number of arguments".
@@ -401,8 +416,9 @@ python3 -m pytest test/cases -q
   AWS-LC (v5.15.0 resolved) into /tmp/nginx-awslc, floors at v1.58.0
   (v1.56-1.57 defines SSL_CLIENT_HELLO_SUCCESS but lacks
   SSL_client_hello_get0_legacy_version/get1_extensions_present →
-  compile break; <1.56 stubs out all TLS fp). QUIC=0 drops v3. Lane is
-  green: full suite passes incl. h3fp (q-JA4, quic-tp).
+  compile break; <1.56 stubs out all TLS fp). QUIC=0 drops v3,
+  COVERAGE=1 builds with gcov. Lane is green: full suite passes incl.
+  h3fp (q-JA4, quic-tp).
 - h3-fp SETTINGS pairs are `;`-separated (`6:123;1:0|m,s,a,p`), matching
   the Akamai h2 oracle in h2fp.py — a `,` regex in test_h3fp_quic was a
   latent bug (never ran; no QUIC build existed before these lanes).
@@ -642,10 +658,15 @@ python3 -m pytest test/cases -q
   - `r->http_major`/`http_minor` are unset (0/0) on h2/h3 requests —
     fingerprint version digits come from `r->http_version`; tests
     infer the version for "0.0" notifies from h2-fp/h3-fp presence.
-  - JA4L spec times the TCP handshake — unreachable from userspace;
-    we emit `rtt_us/2_ttl` from CH→client-Finished (msg_cb
-    timestamps, `ngx_gettimeofday` for real µs — `ngx_time_t` has no
-    `usec` field) + `IP_TTL`/`IPV6_UNICAST_HOPS` getsockopt.
+  - JA4L (tls.c `ngx_http_xngin_ja4l`, at client Finished) emits
+    `<rtt_us/2>_<ttl>`: rtt from `TCP_INFO.tcpi_rtt` on Linux, else
+    CH→client-Finished (msg_cb timestamps, `ngx_gettimeofday` for real
+    µs — `ngx_time_t` has no `usec` field). The TTL comes only from the
+    saved SYN (`xngin_tcp_inspect`): getsockopt `IP_TTL` on the
+    accepted socket returns OUR outbound TTL. So `xngin_tls_inspect`
+    alone gives `<us>_00`, both give `<us>_<ttl>`, and
+    `xngin_tcp_inspect` alone gives no `$xngin_ja4l` (not found: no
+    hello). Tested in `test_ja4l_var.py`.
 - `ngx_http_top_request_body_filter` runs AFTER the length/chunked
   decoders and BEFORE save_filter — the `in` chain carries decoded
   body bytes (h1 chunked framing is already stripped; h2/h3 deliver
