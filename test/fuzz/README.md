@@ -18,6 +18,7 @@ in `module/`, one `fuzz_<target>.c` each, with a seed corpus in
 | `ja4t` | `ngx_http_xngin_ja4t_parse` | a raw SYN as `TCP_SAVED_SYN` returns it: IPv4 (with IP options) or IPv6 (with extension headers), TCP header + options |
 | `ja4` | `ngx_http_xngin_ja4_ensure` (the `ja4_parse` ClientHello walk), `quic_tp` (QUIC builds) | a ClientHello handshake message as the msg callback captures it into `ch_raw` |
 | `h2fp` | the h2 recv tee and frame walk, HPACK-lite, the h3 stream walk, QPACK-lite, Huffman lengths (`ngx_http_xngin_h2fp.c`, `ngx_http_xngin_huffman.c`) | first byte picks the mode: h2 conn bytes, h3 uni and request streams, one HPACK block, one QPACK field section, encoder ops for the round trip, a Huffman string (layout: `fuzz_h2fp.c`) |
+| `xnap` | the agent-frame payload decoder (`ngx_http_xngin_proto.c`: varints, typed values, KV entries, KVL depth check, VERDICT field lookup) | first byte picks the mode: a frame payload, one typed value, varints |
 
 ### Build
 
@@ -82,13 +83,15 @@ The other harnesses run the same way: `fuzz_<target>` over
 | `ja4t` | `test/harness/ja4t.py` |
 | `ja4` | `test/harness/ja4.py` (JA4, JA4one) and `fp_oracle.py` (quic-tps), on well-formed ClientHellos; a malformed one only has to give no fingerprint exactly when it is too short or not a ClientHello |
 | `h2fp` | `test/harness/h2fp.py` (Akamai h2 fingerprint of the generated conns) and `fp_oracle.py` (QPACK field sections, h3 settings, Huffman lengths); in-process, the harness's own HPACK/QPACK/Huffman encoder for a round trip, and a canonical-code Huffman decoder |
+| `xnap` | `test/harness/xnap.py`'s reader, with the engine's rules where the agent side differs (varints modulo 2^64, STR bytes not UTF-8 checked, reserved types stepped over); in-process, `ngx_xnap_kv_check` against the recursive walk |
 
 With `XNGIN_FUZZ_PRINT=1` a harness prints `<input hex>\t<result>` per
 input (`NONE` when the parser declines); the differential runs the
 binary that way over the given files, exits non-zero on any
 disagreement and lists the first ten. It also fails when fewer than
 half of the inputs have an expected result from the oracle, so a
-generator or oracle change cannot leave most inputs unchecked.
+generator or oracle change cannot leave most inputs unchecked. The
+four scripts share their driver, `module/fz_diff.py`.
 
 The committed seeds are the output of `<target>_diff.py --write-corpus
 module/seeds/<target>` (`test/harness/test_fuzz_seeds.py` checks that,

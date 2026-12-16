@@ -4,13 +4,14 @@ oracles the differentials compare the module's output with give the
 seeds the results they should."""
 
 import importlib.util
+import json
 import os
 
 import pytest
 
 MODULE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..",
                       "fuzz", "module")
-TARGETS = ("ja4t", "ja4", "h2fp")
+TARGETS = ("ja4t", "ja4", "h2fp", "xnap")
 
 
 def _diff(target):
@@ -74,3 +75,25 @@ def test_h2fp_oracle():
         named = [n for n in seeds if n.startswith(prefix)
                  and n != "hpack-literal-cut"]
         assert named and all(want[n] is not None for n in named), prefix
+
+
+def test_xnap_oracle():
+    """every conformance vector is a seed (frames as their payloads),
+    rendered by the reference reader"""
+    mod = _diff("xnap")
+    seeds = mod.seeds()
+    for name, data in seeds.items():
+        assert mod.oracle(data) is not None, name
+    with open(os.path.join(MODULE, "..", "..", "conformance",
+                           "vectors.json")) as f:
+        vectors = json.load(f)["vectors"]
+    assert len([n for n in seeds if n.startswith("vec-")]) == len(vectors)
+    assert mod.oracle(seeds["vec-kv-action"]) \
+        == "616374696f6e=s616c6c6f77 check=OK"
+    assert mod.oracle(seeds["vec-verdict-kvl-depth-33"]).endswith(
+        " check=ERROR")
+    assert mod.oracle(seeds["kv-depth-33-after-bad"]).endswith(
+        " check=ERROR")
+    assert mod.oracle(seeds["kv-bad-inner-then-more"]).endswith(
+        ";616374696f6e=s616c6c6f77 check=DECLINED")
+    assert mod.oracle(seeds["value-int-min"]) == "i-9223372036854775808+0"

@@ -39,7 +39,8 @@ mk=$src/objs/Makefile
 # link (ngx_http_xngin_module and the like) itself
 TARGETS="ja4t:ngx_http_xngin_ja4t.c
 ja4:ngx_http_xngin_tls.c,ngx_http_xngin_h2fp.c,ngx_http_xngin_huffman.c,ngx_http_xngin_ja4t.c
-h2fp:ngx_http_xngin_h2fp.c,ngx_http_xngin_huffman.c,ngx_http_xngin_ja4t.c"
+h2fp:ngx_http_xngin_h2fp.c,ngx_http_xngin_huffman.c,ngx_http_xngin_ja4t.c
+xnap:ngx_http_xngin_proto.c"
 
 if [ ! -f "$mk" ] || [ ! -f "$src/objs/ngx_auto_config.h" ]; then
     echo "$src is not configured (no objs/Makefile)" >&2
