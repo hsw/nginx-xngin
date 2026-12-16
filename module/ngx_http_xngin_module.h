@@ -1193,6 +1193,11 @@ ngx_int_t   ngx_http_xngin_hpack_huffman_decode_len(u_char *src,
 
 /* ---------- fingerprints (ja4h.c / ja4t.c / h2fp.c) ---------- */
 
+/* output bounds, here for the test/fuzz/module harnesses too */
+#define XNAP_JA4T_MAX_KINDS  40     /* TCP options listed */
+/* win(5)+_+kinds(<=160)+_+mss(5)+_+wscale(3), slack for seps */
+#define XNAP_JA4T_CAP        (32 + XNAP_JA4T_MAX_KINDS * 4)
+
 ngx_int_t   ngx_http_xngin_ja4h(ngx_http_request_t *r, ngx_str_t *fp,
                 ngx_str_t *raw);
 ngx_int_t   ngx_http_xngin_ja4t_parse(u_char *pkt, size_t len,

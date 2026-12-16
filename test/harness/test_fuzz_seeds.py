@@ -1,0 +1,44 @@
+"""The module fuzz harnesses' committed seeds (test/fuzz/module/seeds/)
+are exactly what `<target>_diff.py --write-corpus` writes, and the
+oracles the differentials compare the module's output with give the
+seeds the results they should."""
+
+import importlib.util
+import os
+
+import pytest
+
+MODULE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..",
+                      "fuzz", "module")
+TARGETS = ("ja4t",)
+
+
+def _diff(target):
+    """the target's <target>_diff.py, loaded as a module"""
+    path = os.path.join(MODULE, f"{target}_diff.py")
+    spec = importlib.util.spec_from_file_location(f"{target}_diff", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_seeds_match_generator(target):
+    corpus = os.path.join(MODULE, "seeds", target)
+    seeds = _diff(target).seeds()
+    assert sorted(os.listdir(corpus)) == sorted(seeds)
+    for name, data in seeds.items():
+        with open(os.path.join(corpus, name), "rb") as f:
+            assert f.read() == data, name
+
+
+def test_ja4t_oracle():
+    """the oracle reads every seed without raising, and the set keeps
+    packets it declines and ones it fingerprints"""
+    mod = _diff("ja4t")
+    seeds = mod.seeds()
+    for name, data in seeds.items():
+        assert not mod.oracle(data).startswith("ERR"), name
+    declined = [n for n, d in seeds.items() if mod.oracle(d) == "NONE"]
+    assert "v6-50" in declined and "v6-ext-len255-cut" in declined
+    assert len(declined) < len(seeds)
