@@ -42,6 +42,10 @@ def compute_ja4t(pkt: bytes):
             off += adv
             if adv < 8 or off + 20 > len(pkt):
                 return None
+        # no extension headers: only the 40-byte fixed header was
+        # checked; the TCP header itself may be truncated
+        if off + 20 > len(pkt):
+            return None
     else:
         return None
 
