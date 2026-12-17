@@ -2452,6 +2452,203 @@ ngx_http_xngin_running_cleanup(void *data)
 }
 
 
+#if (XNGIN_FAULT)
+
+/* the fault hook (module.h): the entries of XNGIN_FAULT, per worker */
+
+#define XNGIN_FAULT_MAX  8
+
+typedef struct {
+    ngx_uint_t  site;
+    ngx_uint_t  frame;          /* conn_queue*: the frame type, 0 any */
+    ngx_uint_t  n;
+    ngx_uint_t  hits;
+} ngx_http_xngin_fault_t;
+
+
+typedef struct {
+    ngx_str_t   name;
+    ngx_uint_t  type;
+} ngx_http_xngin_fault_frame_t;
+
+
+/* indexed by the XNGIN_FAULT_<site> numbers (module.h) */
+static ngx_str_t  ngx_http_xngin_fault_sites[] = {
+    [XNGIN_FAULT_PKT_RESERVE] = ngx_string("pkt_reserve"),
+    [XNGIN_FAULT_CONN_QUEUE] = ngx_string("conn_queue"),
+    [XNGIN_FAULT_CONN_QUEUE_REF] = ngx_string("conn_queue_ref")
+};
+
+
+static ngx_http_xngin_fault_frame_t  ngx_http_xngin_fault_frames[] = {
+    { ngx_string("notify"), XNAP_FRAME_NOTIFY },
+    { ngx_string("body"), XNAP_FRAME_BODY },
+    { ngx_string("abort"), XNAP_FRAME_ABORT },
+    { ngx_string("tap-body"), XNAP_FRAME_TAP | XNAP_FRAME_BODY },
+    { ngx_string("tap-abort"), XNAP_FRAME_TAP | XNAP_FRAME_ABORT }
+};
+
+
+static ngx_http_xngin_fault_t  ngx_http_xngin_faults[XNGIN_FAULT_MAX];
+static ngx_uint_t              ngx_http_xngin_nfaults;
+
+
+static ngx_int_t
+ngx_http_xngin_fault_parse(u_char *p, u_char *last)
+{
+    u_char                        *colon, *at, *q;
+    ngx_int_t                      n;
+    ngx_uint_t                     i;
+    ngx_http_xngin_fault_t        *f;
+    ngx_http_xngin_fault_frame_t  *fr;
+
+    colon = NULL;
+
+    for (q = p; q < last; q++) {
+        if (*q == ':') {
+            colon = q;
+        }
+    }
+
+    if (colon == NULL) {
+        return NGX_ERROR;
+    }
+
+    n = ngx_atoi(colon + 1, last - colon - 1);
+    if (n == NGX_ERROR || n == 0) {
+        return NGX_ERROR;
+    }
+
+    f = &ngx_http_xngin_faults[ngx_http_xngin_nfaults];
+    f->n = n;
+    f->hits = 0;
+    f->frame = 0;
+
+    at = ngx_strlchr(p, colon, '@');
+    q = at ? at : colon;
+
+    for (i = 0; i < XNAP_NELTS(ngx_http_xngin_fault_sites); i++) {
+        if ((size_t) (q - p) == ngx_http_xngin_fault_sites[i].len
+            && ngx_strncmp(p, ngx_http_xngin_fault_sites[i].data, q - p) == 0)
+        {
+            break;
+        }
+    }
+
+    if (i == XNAP_NELTS(ngx_http_xngin_fault_sites)) {
+        return NGX_ERROR;
+    }
+
+    f->site = i;
+
+    if (at) {
+        if (f->site != XNGIN_FAULT_CONN_QUEUE
+            && f->site != XNGIN_FAULT_CONN_QUEUE_REF)
+        {
+            return NGX_ERROR;
+        }
+
+        at++;
+
+        for (i = 0; i < XNAP_NELTS(ngx_http_xngin_fault_frames); i++) {
+            fr = &ngx_http_xngin_fault_frames[i];
+
+            if ((size_t) (colon - at) == fr->name.len
+                && ngx_strncmp(at, fr->name.data, colon - at) == 0)
+            {
+                f->frame = fr->type;
+                break;
+            }
+        }
+
+        if (f->frame == 0) {
+            return NGX_ERROR;
+        }
+    }
+
+    ngx_http_xngin_nfaults++;
+
+    return NGX_OK;
+}
+
+
+static void
+ngx_http_xngin_fault_init(ngx_cycle_t *cycle)
+{
+    char        *env;
+    u_char      *p, *last, *comma;
+    ngx_uint_t   i;
+
+    ngx_http_xngin_nfaults = 0;
+
+    env = getenv("XNGIN_FAULT");
+    if (env == NULL || *env == '\0') {
+        return;
+    }
+
+    p = (u_char *) env;
+    last = p + ngx_strlen(p);
+
+    /* the cap counts entries in the list, valid or not; an empty one
+       (",," or a trailing comma) is invalid */
+
+    for (i = 0; /* void */ ; i++) {
+        comma = ngx_strlchr(p, last, ',');
+        if (comma == NULL) {
+            comma = last;
+        }
+
+        if (i >= XNGIN_FAULT_MAX) {
+            ngx_log_error(NGX_LOG_ALERT, cycle->log, 0,
+                          "xngin: XNGIN_FAULT entry \"%*s\" ignored: "
+                          "more than %d entries",
+                          comma - p, p, XNGIN_FAULT_MAX);
+
+        } else if (ngx_http_xngin_fault_parse(p, comma) != NGX_OK) {
+            ngx_log_error(NGX_LOG_ALERT, cycle->log, 0,
+                          "xngin: invalid XNGIN_FAULT entry \"%*s\"",
+                          comma - p, p);
+        }
+
+        if (comma == last) {
+            break;
+        }
+
+        p = comma + 1;
+    }
+}
+
+
+/* does this hit of `site` fail?  `frame`: conn_queue*'s frame type */
+ngx_uint_t
+ngx_http_xngin_fault_hit(ngx_uint_t site, ngx_uint_t frame)
+{
+    ngx_uint_t               i, fire;
+    ngx_http_xngin_fault_t  *f;
+
+    fire = 0;
+
+    for (i = 0; i < ngx_http_xngin_nfaults; i++) {
+        f = &ngx_http_xngin_faults[i];
+
+        if (f->site != site || (f->frame && f->frame != frame)) {
+            continue;
+        }
+
+        if (++f->hits == f->n) {
+            ngx_log_error(NGX_LOG_WARN, ngx_cycle->log, 0,
+                          "xngin: fault %V injected at hit %ui",
+                          &ngx_http_xngin_fault_sites[site], f->hits);
+            fire = 1;
+        }
+    }
+
+    return fire;
+}
+
+#endif
+
+
 static ngx_int_t
 ngx_http_xngin_init_process(ngx_cycle_t *cycle)
 {
@@ -2463,6 +2660,10 @@ ngx_http_xngin_init_process(ngx_cycle_t *cycle)
     {
         return NGX_OK;
     }
+
+#if (XNGIN_FAULT)
+    ngx_http_xngin_fault_init(cycle);
+#endif
 
     mmcf = ngx_http_cycle_get_module_main_conf(cycle, ngx_http_xngin_module);
     if (mmcf == NULL) {
@@ -3112,6 +3313,22 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
             }
 
             /*
+             * ngx_http_read_client_request_body() takes a request
+             * reference that stock callers get released when the
+             * content-phase checker finalizes NGX_DONE.  The
+             * access-phase checker does not finalize NGX_DONE — our
+             * handler is re-entered on the verdict path instead — so
+             * release the reference here or the request ends with
+             * count 2, keepalive never re-arms, and the next request on
+             * this connection stalls in test_reading.  Before the
+             * terminal finalize below: with the reference still held,
+             * that finalize would only drop it, and the request would
+             * never be freed (a stream that lost a BODY frame fails
+             * closed in the inline body_post)
+             */
+            r->main->count--;
+
+            /*
              * Body post handler semantics: it IS the continuation — the
              * machinery never re-enters phases.  For NGX_OK the post
              * handler already ran inline (dispatch may have happened);
@@ -3130,18 +3347,6 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
             } else {
                 rc = NGX_DONE;            /* suspended: awaiting verdict */
             }
-
-            /*
-             * ngx_http_read_client_request_body() takes a request
-             * reference that stock callers get released when the
-             * content-phase checker finalizes NGX_DONE.  The
-             * access-phase checker does not finalize NGX_DONE — our
-             * handler is re-entered on the verdict path instead — so
-             * release the reference here or the request ends with
-             * count 2, keepalive never re-arms, and the next request on
-             * this connection stalls in test_reading.
-             */
-            r->main->count--;
 
             return rc;
         }

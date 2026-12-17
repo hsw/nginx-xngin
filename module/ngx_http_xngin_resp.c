@@ -2501,11 +2501,13 @@ ngx_http_xngin_tap_open(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
 
     ngx_http_xngin_stream_add(conn, rctx->stream_id, rctx);
 
-    /* commit frees the pkt itself on error */
+    /* commit frees the pkt itself on error.  A tap frame takes its
+       frame id only once queued: the ABORT that may follow a failed
+       frame is the next one in the stream's sequence */
     if (ngx_http_xngin_conn_pkt_commit(conn, pkt,
                                        XNAP_FRAME_NOTIFY | XNAP_FRAME_TAP,
                                        flags, rctx->stream_id,
-                                       rctx->frame_id++, rctx->tap_fill)
+                                       rctx->frame_id, rctx->tap_fill)
         != NGX_OK)
     {
         ngx_http_xngin_stream_del(conn, rctx->stream_id);
@@ -2515,6 +2517,7 @@ ngx_http_xngin_tap_open(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
         goto drop;
     }
 
+    rctx->frame_id++;
     (void) ngx_http_xngin_stat_inc(&conn->agent->group->stats->tap_sent);
     ctx->tap_outcome = NGX_HTTP_XNGIN_TAP_SENT;
     ngx_http_xngin_conn_post(conn);
@@ -2565,6 +2568,9 @@ ngx_http_xngin_tap_drop(ngx_http_xngin_ctx_t *rctx)
  * local failure (`send_abort`: the agent got no LAST).  Nothing is
  * awaited after LAST, so the stream slot is freed now; a tap still
  * holding rctx->conn is open on the agent and resp_abort ABORTs it.
+ * An ABORT that cannot be queued resets the conn (posted close): the
+ * agent would keep the stream, and its tap permit, until the conn
+ * ends, while the freed slot takes the next stream.
  */
 static void
 ngx_http_xngin_tap_finish(ngx_http_xngin_ctx_t *rctx, ngx_uint_t send_abort)
@@ -2589,10 +2595,8 @@ ngx_http_xngin_tap_finish(ngx_http_xngin_ctx_t *rctx, ngx_uint_t send_abort)
 
     if (send_abort) {
         /* queue, not send: this may run inside the body filter */
-        (void) ngx_http_xngin_conn_queue(conn,
-                                         XNAP_FRAME_ABORT | XNAP_FRAME_TAP, 0,
-                                         rctx->stream_id, rctx->frame_id++,
-                                         NULL, 0);
+        ngx_http_xngin_stream_abort(conn, XNAP_FRAME_ABORT | XNAP_FRAME_TAP,
+                                    rctx->stream_id, &rctx->frame_id, 0);
     }
 
     ngx_http_xngin_conn_post(conn);
@@ -2640,12 +2644,16 @@ ngx_http_xngin_tap_last(ngx_http_xngin_ctx_t *rctx,
             goto failed;
         }
 
-    } else if (ngx_http_xngin_conn_queue(conn,
-                   XNAP_FRAME_BODY | XNAP_FRAME_TAP, flags,
-                   rctx->stream_id, rctx->frame_id++, NULL, 0)
-               != NGX_OK)
-    {
-        goto failed;
+    } else {
+        if (ngx_http_xngin_conn_queue(conn, XNAP_FRAME_BODY | XNAP_FRAME_TAP,
+                                      flags, rctx->stream_id, rctx->frame_id,
+                                      NULL, 0)
+            != NGX_OK)
+        {
+            goto failed;
+        }
+
+        rctx->frame_id++;
     }
 
     /* conn was picked from the group tap_start counted on */
@@ -2678,7 +2686,8 @@ failed:
 }
 
 
-/* queue the pending tap frame with `flags` */
+/* queue the pending tap frame with `flags`; its frame id is used only
+   once it is queued */
 static ngx_int_t
 ngx_http_xngin_tap_commit(ngx_http_xngin_ctx_t *rctx, uint32_t flags)
 {
@@ -2687,10 +2696,18 @@ ngx_http_xngin_tap_commit(ngx_http_xngin_ctx_t *rctx, uint32_t flags)
     rctx->tap_pkt = NULL;
 
     /* commit frees the pkt itself on error */
-    return ngx_http_xngin_conn_pkt_commit(rctx->conn, pkt,
-                                          XNAP_FRAME_BODY | XNAP_FRAME_TAP,
-                                          flags, rctx->stream_id,
-                                          rctx->frame_id++, rctx->tap_fill);
+    if (ngx_http_xngin_conn_pkt_commit(rctx->conn, pkt,
+                                       XNAP_FRAME_BODY | XNAP_FRAME_TAP,
+                                       flags, rctx->stream_id,
+                                       rctx->frame_id, rctx->tap_fill)
+        != NGX_OK)
+    {
+        return NGX_ERROR;
+    }
+
+    rctx->frame_id++;
+
+    return NGX_OK;
 }
 
 
@@ -3426,18 +3443,8 @@ ngx_http_xngin_resp_stream_lost(ngx_http_xngin_ctx_t *rctx)
     if (conn != NULL) {
         ngx_http_xngin_stream_del(conn, rctx->stream_id);
         rctx->conn = NULL;
-        if (ngx_http_xngin_conn_queue(conn, XNAP_FRAME_ABORT, 0,
-                                      rctx->stream_id, rctx->frame_id,
-                                      NULL, 0)
-            == NGX_OK)
-        {
-            rctx->frame_id++;
-            ngx_http_xngin_conn_post(conn);
-
-        } else {
-            /* the agent would wait for the stream's LAST */
-            ngx_http_xngin_conn_reset(conn);
-        }
+        ngx_http_xngin_stream_abort(conn, XNAP_FRAME_ABORT, rctx->stream_id,
+                                    &rctx->frame_id, 0);
     }
 
     rctx->body_stream = 0;
@@ -5186,10 +5193,9 @@ ngx_http_xngin_resp_abort(ngx_http_xngin_ctx_t *ctx)
                 ctx->tap_outcome = NGX_HTTP_XNGIN_TAP_ABORTED;
             }
 
-            ngx_http_xngin_conn_send(conn, XNAP_FRAME_ABORT
-                                     | (rctx->tap ? XNAP_FRAME_TAP : 0),
-                                     0, rctx->stream_id,
-                                     rctx->frame_id++, NULL, 0);
+            ngx_http_xngin_stream_abort(conn, XNAP_FRAME_ABORT
+                                        | (rctx->tap ? XNAP_FRAME_TAP : 0),
+                                        rctx->stream_id, &rctx->frame_id, 1);
         }
     }
 

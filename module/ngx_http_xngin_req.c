@@ -1112,6 +1112,44 @@ ngx_http_xngin_notify_bound(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
 
 static ngx_http_request_body_filter_pt ngx_http_xngin_next_body_filter;
 
+
+/*
+ * a BODY frame could not be queued on the live conn (no memory): the
+ * agent would judge a body with a hole in it, the next chunk taking the
+ * lost frame's place.  End the stream now: free the slot and ABORT it,
+ * queued and flushed on the posted event (this runs inside the request
+ * body filter, and a failing write would close the conn and fail its
+ * other streams from here), or reset the conn when the ABORT cannot be
+ * queued either.  A blocking step is then resolved by body_post under
+ * the fail policy, as for a conn lost mid-upload; an async step has
+ * nothing left to resolve.  The response side does the same
+ * (resp_stream_lost)
+ */
+static void
+ngx_http_xngin_req_stream_lost(ngx_http_xngin_ctx_t *ctx)
+{
+    ngx_http_xngin_conn_t  *conn = ctx->conn;
+
+    if (ctx->stream_async && ctx->atimer && ctx->atimer->timer_set) {
+        ngx_del_timer(ctx->atimer);
+    }
+
+    ngx_http_xngin_stream_del(conn, ctx->stream_id);
+    ctx->conn = NULL;
+    ngx_http_xngin_stream_abort(conn, XNAP_FRAME_ABORT, ctx->stream_id,
+                                &ctx->frame_id, 0);
+
+    ctx->body_stream = 0;
+
+    if (ctx->stream_async) {
+        ctx->stream_async = 0;
+        return;
+    }
+
+    ctx->stream_failed = 1;
+}
+
+
 static ngx_int_t
 ngx_http_xngin_request_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
 {
@@ -1240,12 +1278,13 @@ ngx_http_xngin_request_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
                 if (ngx_http_xngin_conn_queue(conn, XNAP_FRAME_BODY,
                                               XNAP_FL_BODY_LAST,
                                               ctx->stream_id,
-                                              ctx->frame_id++, NULL, 0)
+                                              ctx->frame_id, NULL, 0)
                     != NGX_OK)
                 {
                     qfail = 1;
                     goto done;
                 }
+                ctx->frame_id++;
                 ctx->body_stream = 0;
             }
             continue;
@@ -1272,19 +1311,22 @@ ngx_http_xngin_request_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
             if (r->request_body_in_single_buf) {
                 qrc = ngx_http_xngin_conn_queue_ref(
                     conn, XNAP_FRAME_BODY, flags, ctx->stream_id,
-                    ctx->frame_id++, pos, n, r->pool);
+                    ctx->frame_id, pos, n, r->pool);
             } else {
                 /* read buffer may be recycled mid-upload: copy */
                 qrc = ngx_http_xngin_conn_queue(
                     conn, XNAP_FRAME_BODY, flags, ctx->stream_id,
-                    ctx->frame_id++, pos, n);
+                    ctx->frame_id, pos, n);
             }
 
             if (qrc != NGX_OK) {
                 qfail = 1;
-                goto done;   /* conn_failed will resolve the request */
+                goto done;
             }
 
+            /* the id is used only once the frame is queued: a later
+               ABORT takes the next one, with no gap (SPEC 3.4) */
+            ctx->frame_id++;
             ctx->body_fwd += n;
             pos += n;
 
@@ -1300,13 +1342,10 @@ ngx_http_xngin_request_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
 
 done:
 
-    if (qfail && ctx->stream_async && ctx->state == XNAP_ST_DONE) {
-        /* an async stream that lost a frame never gets its full body
-           or its LAST: stop feeding it, and its timer, still armed
-           from dispatch, frees the slot.  A blocking stream keeps
-           body_stream: its verdict timer and conn_failed defer to
-           body_post while it is set */
-        ctx->body_stream = 0;
+    if (qfail && ctx->conn == conn) {
+        /* a lost frame, blocking or async step alike: no later BODY
+           or LAST may go out on the stream */
+        ngx_http_xngin_req_stream_lost(ctx);
 
     } else if (!ctx->body_stream && ctx->stream_async && ctx->conn == conn
                && ctx->state == XNAP_ST_DONE)

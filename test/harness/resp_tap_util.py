@@ -244,6 +244,24 @@ def no_alerts(s, crit=False):
     assert not lines, lines
 
 
+# the engine closed an agent conn whose stream's ABORT it could not
+# queue (conn_reset)
+CONN_RESET = "conn reset: a stream could not be ended"
+
+
+def conn_streams(s, name="waf"):
+    """the open stream count of each conn of the group's first agent"""
+    return [c["streams"] for c in group_stat(s, name)["agents"][0]["conns"]]
+
+
+def down_logged(s, status):
+    """the access log has a request answered `status` whose step
+    failed as down"""
+    pat = re.compile(rf"^{status} .* err=down ", re.M)
+    log = s.wait_log(lambda t: pat.search(t) is not None)
+    assert pat.search(log), log[-600:]
+
+
 def raw_get(port, path, method="GET", headers=None, timeout=5):
     """one request on a fresh connection; returns (status, headers,
     body, elapsed) — reads a Content-Length or close-delimited body"""
