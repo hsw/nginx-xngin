@@ -6,9 +6,10 @@
  *     (4-byte header included) before the state machine consumes them;
  *     the first ClientHello is memcpy'd into the connection pool.
  *   - The client's Finished is the earliest point where nginx has
- *     already assigned c->ssl->handler — swap it there to install the
- *     h2 recv tee, then drop the per-SSL msg callback so the rest of
- *     the connection's lifetime skips this dispatch entirely.
+ *     already assigned c->ssl->handler (the server flight arms a read
+ *     deferral that guarantees it) — swap it there to install the h2
+ *     recv tee, then drop the per-SSL msg callback so the rest of the
+ *     connection's lifetime skips this dispatch entirely.
  *   - JA4 is computed lazily on first variable access: ch_raw is
  *     byte-parsed once (the SSL_client_hello accessor family reports
  *     only extensions the TLS library knows — ECH, ALPS and friends
@@ -41,6 +42,9 @@ static void ngx_ssl_fp_msg_cb_h2(int write_p, int version,
 static void ngx_ssl_fp_msg_cb_body(int write_p, int version,
     int content_type, const void *buf, size_t len, SSL *ssl,
     ngx_uint_t h2);
+static void ngx_ssl_fp_h2_defer(ngx_connection_t *c, SSL *ssl);
+static long ngx_ssl_fp_rbio_cb(BIO *b, int oper, const char *argp,
+    size_t len, int argi, long argl, int ret, size_t *processed);
 
 
 ngx_ssl_fp_hello_t *
@@ -119,7 +123,15 @@ ngx_ssl_fp_msg_cb_body(int write_p, int version, int content_type,
     ngx_connection_t    *c;
     ngx_ssl_fp_hello_t  *h;
 
-    if (write_p || content_type != SSL3_RT_HANDSHAKE || len == 0) {
+    if (content_type != SSL3_RT_HANDSHAKE || len == 0) {
+        return;
+    }
+
+    if (write_p) {
+        c = ngx_ssl_get_connection(ssl);
+        if (c != NULL) {
+            ngx_ssl_fp_h2_defer(c, ssl);
+        }
         return;
     }
 
@@ -151,6 +163,10 @@ ngx_ssl_fp_msg_cb_body(int write_p, int version, int content_type,
         return;
     }
 
+    if (h2) {
+        h->h2fp = 1;
+    }
+
     if (h->ch_raw.data) {
         /* keep the FIRST ClientHello — an HRR second hello replaces
            it only in the transcript, not in the fingerprint */
@@ -169,6 +185,136 @@ ngx_ssl_fp_msg_cb_body(int write_p, int version, int content_type,
 
     ngx_memcpy(h->ch_raw.data, buf, len);
     h->ch_raw.len = len;
+}
+
+
+/* nginx assigns c->ssl->handler only when the first ngx_ssl_handshake()
+   call returns NGX_AGAIN.  If the client's Finished is already in the
+   socket when that call reads again after sending the server flight,
+   the handshake completes inside it, nginx runs the handshake handler
+   directly and h2 reads the preface before the Finished hook can install
+   the tee.  Called for each outbound handshake message: arm a one-shot
+   rbio callback that fails the next read of the first call with a retry
+   (unless the peer has already closed), so the Finished is always
+   processed with the handler assigned. */
+static void
+ngx_ssl_fp_h2_defer(ngx_connection_t *c, SSL *ssl)
+{
+    BIO                   *rbio;
+    unsigned int           alen;
+    const unsigned char   *alpn;
+    ngx_ssl_fp_hello_t    *h;
+
+    if (c->ssl == NULL || c->ssl->handler != NULL) {
+        return;
+    }
+
+#if (NGX_QUIC)
+    if (c->listening != NULL && c->listening->quic) {
+        return;
+    }
+#endif
+
+    h = ngx_ssl_fp_hello(c);
+    if (h == NULL || !h->h2fp || h->h2fp_defer) {
+        return;
+    }
+
+    /* nginx starts h2 on TLS only for ALPN "h2" */
+    SSL_get0_alpn_selected(ssl, &alpn, &alen);
+    if (alen != 2 || alpn[0] != 'h' || alpn[1] != '2') {
+        return;
+    }
+
+#ifdef SSL_READ_EARLY_DATA_SUCCESS
+    /* accepted 0-RTT delivers the preface before the Finished: the tee
+       cannot see it, a deferral would only delay the early data */
+    if (SSL_get_early_data_status(ssl) == SSL_EARLY_DATA_ACCEPTED) {
+        return;
+    }
+#endif
+
+    rbio = SSL_get_rbio(ssl);
+    if (rbio == NULL) {
+        return;
+    }
+
+    /* never displace a callback someone else set on the rbio; AWS-LC
+       has no getter for the callback itself, only for its arg */
+    if (BIO_get_callback_arg(rbio) != NULL) {
+        return;
+    }
+
+#ifndef OPENSSL_IS_AWSLC
+    if (BIO_get_callback_ex(rbio) != NULL) {
+        return;
+    }
+#ifndef OPENSSL_NO_DEPRECATED_3_0
+    if (BIO_get_callback(rbio) != NULL) {
+        return;
+    }
+#endif
+#endif
+
+    BIO_set_callback_arg(rbio, (char *) c);
+    BIO_set_callback_ex(rbio, ngx_ssl_fp_rbio_cb);
+
+    /* set only once armed: if the rbio could not take the callback,
+       the next outbound message of the first call tries again */
+    h->h2fp_defer = 1;
+}
+
+
+static long
+ngx_ssl_fp_rbio_cb(BIO *b, int oper, const char *argp, size_t len,
+    int argi, long argl, int ret, size_t *processed)
+{
+    u_char             ch;
+    ssize_t            n;
+    ngx_err_t          err;
+    ngx_connection_t  *c;
+
+    if (oper != BIO_CB_READ) {
+        return ret;
+    }
+
+    c = (ngx_connection_t *) BIO_get_callback_arg(b);
+
+    BIO_set_callback_ex(b, NULL);
+    BIO_set_callback_arg(b, NULL);
+
+    /* retry only while still inside the first ngx_ssl_handshake() call */
+    if (c == NULL || c->ssl->handler != NULL || c->ssl->handshaked) {
+        return ret;
+    }
+
+    /* the client's answer to the flight sent in this call arrives after
+       the event that started the call, so the event loop reports it
+       with a new read event.  A FIN or error that was already in the
+       socket before the call brings no new event: let the real read
+       report it, or the connection would wait for the timeout */
+    if (c->read->eof || c->read->pending_eof) {
+        return ret;
+    }
+
+    n = recv(c->fd, (char *) &ch, 1, MSG_PEEK);
+
+    if (n == 0) {
+        return ret;
+    }
+
+    if (n == -1) {
+        err = ngx_socket_errno;
+
+        if (err != NGX_EAGAIN) {
+            return ret;
+        }
+    }
+
+    BIO_clear_retry_flags(b);
+    BIO_set_retry_read(b);
+
+    return -1;
 }
 
 
@@ -250,14 +396,14 @@ ngx_ssl_fp_sha256_hex12(const u_char *data, size_t len, u_char out[13])
 
 
 /* parse-once state — stashed on hello->parse so a second lazy emit
-   (greased after ja4 or vice versa) never re-parses the ClientHello */
+   (greased after ja4 or vice versa) never re-parses the ClientHello.
+   Only the fingerprint pieces are kept: the sorted lists and their
+   joined text are as large as the hello's and are freed before the
+   parse returns */
 typedef struct {
-    u_char    *e_raw;   /* sorted JA4_c ext list, "%04xd,"-joined */
-    size_t     e_len;
-    u_char    *d_raw;   /* wire-order sig-algs list */
-    size_t     d_len;
     u_char     a[11];   /* ja4_a head */
     u_char     b[13];   /* cipher-list hash */
+    u_char     c[13];   /* extensions, then sig-algs */
 } ngx_ssl_fp_parse_t;
 
 
@@ -274,7 +420,8 @@ ngx_ssl_fp_parse(ngx_connection_t *c, ngx_ssl_fp_hello_t *h)
     u_char               ver_chars[2];
     u_char               tchar = 't';
     u_char              *b_raw = NULL, *e_raw = NULL, *d_raw = NULL;
-    size_t               b_len = 0, e_len = 0, d_len = 0;
+    u_char              *c_in = NULL;
+    size_t               b_len = 0, e_len = 0, d_len = 0, c_len;
     size_t               u, clen, i;
     uint16_t             highest_ver;
     uint16_t            *ciphers = NULL;
@@ -283,6 +430,7 @@ ngx_ssl_fp_parse(ngx_connection_t *c, ngx_ssl_fp_hello_t *h)
     size_t               ext_total = 0, ext_filtered = 0;
     uint16_t            *sig_algs = NULL;
     size_t               sig_count = 0;
+    ngx_uint_t           success = 0;
 
     if (h->ch_raw.data == NULL || h->ch_raw.len < 4 + 38
         || h->ch_raw.data[0] != SSL3_MT_CLIENT_HELLO)
@@ -305,28 +453,27 @@ ngx_ssl_fp_parse(ngx_connection_t *c, ngx_ssl_fp_hello_t *h)
     bp += 2 + 32;                                   /* ver + random */
 
     if ((size_t) (be - bp) < 1) {
-        return NULL;  /* malformed ClientHello */
+        goto done;  /* malformed ClientHello */
     }
     u = bp[0];
     bp += 1;
     if ((size_t) (be - bp) < u) {
-        return NULL;  /* malformed ClientHello */
+        goto done;  /* malformed ClientHello */
     }
     bp += u;                                        /* session id */
 
     if ((size_t) (be - bp) < 2) {
-        return NULL;  /* malformed ClientHello */
+        goto done;  /* malformed ClientHello */
     }
     clen = ((size_t) bp[0] << 8) | bp[1];
     bp += 2;
     if ((size_t) (be - bp) < clen) {
-        return NULL;  /* malformed ClientHello */
+        goto done;  /* malformed ClientHello */
     }
     if (clen >= 2) {
-        ciphers = ngx_pnalloc(c->pool,
-                              (clen / 2) * sizeof(uint16_t));
+        ciphers = ngx_alloc((clen / 2) * sizeof(uint16_t), c->log);
         if (ciphers == NULL) {
-            return NULL;
+            goto done;
         }
         for (i = 0; i + 1 < clen; i += 2) {
             uint16_t cs = ((uint16_t) bp[i] << 8) | bp[i + 1];
@@ -342,17 +489,17 @@ ngx_ssl_fp_parse(ngx_connection_t *c, ngx_ssl_fp_hello_t *h)
     bp += clen;
 
     if (bp >= be) {
-        return NULL;  /* malformed ClientHello */
+        goto done;  /* malformed ClientHello */
     }
     u = bp[0];
     bp += 1;
     if ((size_t) (be - bp) < u) {
-        return NULL;  /* malformed ClientHello */
+        goto done;  /* malformed ClientHello */
     }
     bp += u;                                        /* compression */
 
     if ((size_t) (be - bp) < 2) {
-        return NULL;  /* malformed ClientHello */
+        goto done;  /* malformed ClientHello */
     }
     u = ((size_t) bp[0] << 8) | bp[1];
     bp += 2;
@@ -361,10 +508,9 @@ ngx_ssl_fp_parse(ngx_connection_t *c, ngx_ssl_fp_hello_t *h)
     }
     be = bp + u;                                    /* bound ext block */
 
-    extensions = ngx_palloc(c->pool,
-                            (u / 4 + 1) * sizeof(uint16_t));
+    extensions = ngx_alloc((u / 4 + 1) * sizeof(uint16_t), c->log);
     if (extensions == NULL) {
-        return NULL;
+        goto done;
     }
 
     while ((size_t) (be - bp) >= 4) {
@@ -448,10 +594,9 @@ ngx_ssl_fp_parse(ngx_connection_t *c, ngx_ssl_fp_hello_t *h)
     if (sg != NULL && sg_len >= 2) {
         size_t list_len = ((size_t) sg[0] << 8) | sg[1];
 
-        sig_algs = ngx_pnalloc(c->pool,
-                               (sg_len / 2) * sizeof(uint16_t));
+        sig_algs = ngx_alloc((sg_len / 2) * sizeof(uint16_t), c->log);
         if (sig_algs == NULL) {
-            return NULL;
+            goto done;
         }
         for (i = 2; i + 1 < sg_len && i < 2 + list_len; i += 2) {
             uint16_t sa = ((uint16_t) sg[i] << 8) | sg[i + 1];
@@ -460,7 +605,6 @@ ngx_ssl_fp_parse(ngx_connection_t *c, ngx_ssl_fp_hello_t *h)
             }
         }
     }
-
 
     if (cipher_count > 1) {
         qsort(ciphers, cipher_count, sizeof(uint16_t),
@@ -490,9 +634,9 @@ ngx_ssl_fp_parse(ngx_connection_t *c, ngx_ssl_fp_hello_t *h)
     ps->a[10] = '\0';
 
     if (cipher_count) {
-        b_raw = ngx_pnalloc(c->pool, cipher_count * 5);
+        b_raw = ngx_alloc(cipher_count * 5, c->log);
         if (b_raw == NULL) {
-            return NULL;
+            goto done;
         }
         p = b_raw;
         for (i = 0; i < cipher_count; i++) {
@@ -505,9 +649,9 @@ ngx_ssl_fp_parse(ngx_connection_t *c, ngx_ssl_fp_hello_t *h)
     }
 
     if (ext_filtered) {
-        e_raw = ngx_pnalloc(c->pool, ext_filtered * 5);
+        e_raw = ngx_alloc(ext_filtered * 5, c->log);
         if (e_raw == NULL) {
-            return NULL;
+            goto done;
         }
         p = e_raw;
         for (i = 0; i < ext_filtered; i++) {
@@ -520,9 +664,9 @@ ngx_ssl_fp_parse(ngx_connection_t *c, ngx_ssl_fp_hello_t *h)
     }
 
     if (sig_count) {
-        d_raw = ngx_pnalloc(c->pool, sig_count * 5);
+        d_raw = ngx_alloc(sig_count * 5, c->log);
         if (d_raw == NULL) {
-            return NULL;
+            goto done;
         }
         p = d_raw;
         for (i = 0; i < sig_count; i++) {
@@ -536,10 +680,40 @@ ngx_ssl_fp_parse(ngx_connection_t *c, ngx_ssl_fp_hello_t *h)
 
     ngx_ssl_fp_sha256_hex12(b_raw, b_len, ps->b);
 
-    ps->e_raw = e_raw;
-    ps->e_len = e_len;
-    ps->d_raw = d_raw;
-    ps->d_len = d_len;
+    /* spec: sig_algs join the extension list with a '_' delimiter only
+       when present; an empty sorted ext list yields 000000000000
+       regardless */
+    if (e_len == 0) {
+        ngx_memcpy(ps->c, "000000000000", 13);
+    } else {
+        c_in = ngx_alloc(e_len + 1 + d_len + 1, c->log);
+        if (c_in == NULL) {
+            goto done;
+        }
+        p = ngx_cpymem(c_in, e_raw, e_len);
+        if (d_len) {
+            *p++ = '_';
+            p = ngx_cpymem(p, d_raw, d_len);
+        }
+        c_len = p - c_in;
+        ngx_ssl_fp_sha256_hex12(c_in, c_len, ps->c);
+    }
+
+    success = 1;
+
+done:
+
+    ngx_free(ciphers);
+    ngx_free(extensions);
+    ngx_free(sig_algs);
+    ngx_free(b_raw);
+    ngx_free(e_raw);
+    ngx_free(d_raw);
+    ngx_free(c_in);
+
+    if (!success) {
+        return NULL;
+    }
 
     h->parse = ps;
     return ps;
@@ -553,29 +727,10 @@ static void
 ngx_ssl_fp_ja4_emit(ngx_connection_t *c, ngx_ssl_fp_hello_t *h,
     ngx_ssl_fp_parse_t *ps)
 {
-    u_char   c_hash[13], *c_in, *p;
-    size_t   c_len;
-
-    if (ps->e_len == 0) {
-        ngx_memcpy(c_hash, "000000000000", 13);
-    } else {
-        c_in = ngx_pnalloc(c->pool, ps->e_len + 1 + ps->d_len + 1);
-        if (c_in == NULL) {
-            return;
-        }
-        p = ngx_cpymem(c_in, ps->e_raw, ps->e_len);
-        if (ps->d_len) {
-            *p++ = '_';
-            p = ngx_cpymem(p, ps->d_raw, ps->d_len);
-        }
-        c_len = p - c_in;
-        ngx_ssl_fp_sha256_hex12(c_in, c_len, c_hash);
-    }
-
     h->ja4.data = ngx_pnalloc(c->pool, 37);
     if (h->ja4.data) {
         h->ja4.len = ngx_snprintf(h->ja4.data, 37, "%s_%s_%s",
-                                  ps->a, ps->b, c_hash) - h->ja4.data;
+                                  ps->a, ps->b, ps->c) - h->ja4.data;
         h->ja4.data[h->ja4.len] = '\0';
     }
 }

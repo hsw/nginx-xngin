@@ -36,6 +36,16 @@
 #define NGXF_BAD      5
 
 
+/* h2 GREASE setting identifier: 0x?a?a (draft-bishop-httpbis-grease
+   §4.2).  Unlike TLS GREASE the two high nibbles are independent —
+   Chromium picks each at random (0x1a2a is GREASE) */
+static ngx_inline ngx_int_t
+ngx_ssl_fp_h2_is_grease(uint16_t id)
+{
+    return (id & 0x0f0f) == 0x0a0a;
+}
+
+
 typedef struct {
     ngx_recv_pt   saved;
     void        (*saved_ssl)(ngx_connection_t *c);
@@ -187,9 +197,9 @@ ngx_ssl_fp_h2_attach(ngx_connection_t *c)
 
 
 /* the Finished inbound handshake msg is the earliest point where
-   c->ssl->handler is already assigned (nginx sets it after the first
-   SSL_do_handshake) — swap it so we wrap c->recv once it becomes
-   ngx_ssl_recv */
+   c->ssl->handler is already assigned (the server flight arms a read
+   deferral that guarantees it) — swap it so we wrap c->recv once it
+   becomes ngx_ssl_recv */
 void
 ngx_ssl_fp_h2_hook(ngx_connection_t *c)
 {
@@ -268,18 +278,25 @@ ngx_ssl_fp_h2_recv(ngx_connection_t *c, u_char *buf, size_t size)
         }
     }
 
-    /* nothing more to learn — drop the tee for the rest of the conn;
-       the capture buffer (up to 8k) is a large-pool alloc — free it
-       now rather than pinning it until the connection closes */
-    if ((f->state == NGXF_BAD || f->state == NGXF_DONE)
-        && c->recv == ngx_ssl_fp_h2_recv)
-    {
-        c->recv = saved;
-        f->saved = NULL;
+    /* nothing more to learn — drop the tee for the rest of the conn.
+       The capture buffer (up to 8k) and the header-block buffer are
+       large-pool allocs — free them now rather than pinning them until
+       the connection closes; this is the tee's last call */
+    if (f->state == NGXF_BAD || f->state == NGXF_DONE) {
+        if (c->recv == ngx_ssl_fp_h2_recv) {
+            c->recv = saved;
+            f->saved = NULL;
+        }
         if (f->buf) {
             ngx_pfree(c->pool, f->buf);
             f->buf = NULL;
             f->cap = 0;
+        }
+        if (f->hblk) {
+            ngx_pfree(c->pool, f->hblk);
+            f->hblk = NULL;
+            f->hblk_len = 0;
+            f->hblk_cap = 0;
         }
     }
 
@@ -324,7 +341,7 @@ ngx_ssl_fp_h2_done(ngx_connection_t *c, ngx_ssl_fp_h2_t *f)
     /* settings — GREASE ids filtered at emit (phuslu semantics);
        their buffer stores the first 8 raw pairs */
     for (i = 0, j = 0; i < f->set_n; i++) {
-        if (ngx_ssl_fp_is_grease(f->set_ids[i])) {
+        if (ngx_ssl_fp_h2_is_grease(f->set_ids[i])) {
             continue;
         }
         if (j++ > 0) {
@@ -355,6 +372,12 @@ ngx_ssl_fp_h2_done(ngx_connection_t *c, ngx_ssl_fp_h2_t *f)
     }
 
     f->fp.len = p - f->fp.data;
+
+    /* nothing left to see — restore the conn's original recv fn */
+    if (f->saved != NULL && c->recv == ngx_ssl_fp_h2_recv) {
+        c->recv = f->saved;
+        f->saved = NULL;
+    }
 }
 
 
@@ -495,6 +518,10 @@ ngx_ssl_fp_hblk_add(ngx_connection_t *c, ngx_ssl_fp_h2_t *f,
         return NGX_ERROR;
     }
 
+    if (n == 0) {
+        return NGX_OK;      /* empty fragment; hblk may still be NULL */
+    }
+
     if (f->hblk_cap < f->hblk_len + n) {
         cap = f->hblk_cap ? f->hblk_cap : 4096;
         while (cap < f->hblk_len + n) {
@@ -504,7 +531,12 @@ ngx_ssl_fp_hblk_add(ngx_connection_t *c, ngx_ssl_fp_h2_t *f,
         if (nb == NULL) {
             return NGX_ERROR;
         }
-        ngx_memcpy(nb, f->hblk, f->hblk_len);
+        if (f->hblk_len) {
+            ngx_memcpy(nb, f->hblk, f->hblk_len);
+        }
+        if (f->hblk) {
+            ngx_pfree(c->pool, f->hblk);
+        }
         f->hblk = nb;
         f->hblk_cap = cap;
     }
@@ -702,8 +734,10 @@ ngx_ssl_fp_h2_feed(ngx_connection_t *c, ngx_ssl_fp_h2_t *f)
     static const u_char preface[] =
         "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";          /* 24 bytes */
 
-    while (f->pos < f->len && f->state != NGXF_DONE
-           && f->state != NGXF_BAD)
+    /* a zero-length payload is complete as soon as its frame header
+       is: run NGXF_PAY even when the read ended right at that header */
+    while ((f->pos < f->len || (f->state == NGXF_PAY && f->need == 0))
+           && f->state != NGXF_DONE && f->state != NGXF_BAD)
     {
         if (f->state == NGXF_PREFACE) {
             while (f->pos < f->len && f->pos < sizeof(preface) - 1) {
@@ -752,7 +786,7 @@ ngx_ssl_fp_h2_feed(ngx_connection_t *c, ngx_ssl_fp_h2_t *f)
         }
         ngx_ssl_fp_h2_frame(c, f, f->buf + f->pos, (uint32_t) f->need);
         f->pos += f->need;
-        f->state = NGXF_HDR;
+        f->state = (f->done ? NGXF_DONE : NGXF_HDR);
     }
 }
 

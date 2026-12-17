@@ -20,6 +20,7 @@
 
 #include <ngx_config.h>
 #include <ngx_core.h>
+#include <ngx_event.h>
 
 #if (NGX_SSL)
 #include <ngx_event_openssl.h>
@@ -41,6 +42,8 @@ typedef struct {
     void        *parse;       /* ngx_ssl_fp_parse_t, parse-once state */
     uint16_t     greased;     /* first GREASE cipher offered, 0 = none */
     unsigned     fp_skip:1;   /* CH over capture cap — no fingerprint */
+    unsigned     h2fp:1;      /* this ctx also wants the h2 recv tee */
+    unsigned     h2fp_defer:1;/* first-handshake read deferral is armed */
 } ngx_ssl_fp_hello_t;
 
 
