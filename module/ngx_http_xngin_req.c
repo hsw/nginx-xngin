@@ -2351,8 +2351,7 @@ ngx_http_xngin_deny_content(ngx_http_request_t *r)
                                       : (off_t) ctx->deny_body.len;
 
     if (ctx->deny_ctype.len) {
-        r->headers_out.content_type = ctx->deny_ctype;
-        r->headers_out.content_type_len = ctx->deny_ctype.len;
+        ngx_http_xngin_set_content_type(r, &ctx->deny_ctype);
     }
 
     rc = ngx_http_send_header(r);

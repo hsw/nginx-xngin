@@ -708,6 +708,10 @@ the configuration:
   cached and logs `$xngin_cache` `miss`.
 - The page goes through nginx's output filters like any response:
   `gzip on` compresses it for a 403 or 404 per the `gzip_*` rules.
+  `gzip_types` and the other `*_types` lists match the media type of
+  the verdict's `content-type`: a `charset` parameter is taken as
+  nginx takes an upstream's (the same for any agent `content-type`,
+  inline deny or `res-hdr-set`).
 - The engine adds no caching headers to a deny, and on the response
   stream none of the upstream's headers (`Cache-Control`, `Expires`,
   `ETag`, `Last-Modified`, `Set-Cookie` among them) reach the page; an

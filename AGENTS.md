@@ -793,7 +793,10 @@ python3 -m pytest test/cases -q
   the hashed bytes (`text/html ; charset=x` hashes `text/html `). Any
   other parameter, or a `default_type`/`types` value with parameters,
   keeps the full length, and a module that leaves `content_type_len` 0
-  never matches. The function caches `content_type_lowcase`/
+  never matches. Every agent `content-type` (deny, `res-hdr-set`)
+  goes through `ngx_http_xngin_set_content_type` (resp.c), which cuts
+  like the upstream copy: a full-length `text/html; charset=utf-8`
+  deny was never gzipped. The function caches `content_type_lowcase`/
   `content_type_hash` for that length in `r->headers_out`; charset,
   addition, gzip, ssi, sub and xslt read the cache later in the filter
   chain (autoindex, range, stub_status, image_filter, xslt reset it), so

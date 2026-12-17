@@ -9,6 +9,7 @@ never the 503 and never a pass.  $xngin_action stays deny and
 $xngin_error names the cause.
 """
 
+import gzip
 import json
 import socket
 import struct
@@ -1467,7 +1468,57 @@ def test_res_page_due_original_not_held(stack, raw_backend, cap):
     _no_alerts(s)
 
 
-# ---- the page and proxy_cache ----
+# ---- the page through nginx's output filters (gzip); proxy_cache ----
+
+# text/html is always in gzip_types (naming it again only warns)
+GZIP = "gzip on; gzip_min_length 1; "
+INLINE_PAGE = "<p>blocked</p>\n" * 400     # fits the VERDICT frame
+
+# case -> (verdict, stub behavior, Accept-Encoding, compressed)
+GZ_CASES = {
+    "streamed": (_deny(), {"stream_body_size": PAGE_LEN}, "gzip", True),
+    "inline": ({"action": "deny", "status": 403, "content_type": CTYPE,
+                "body": INLINE_PAGE}, {}, "gzip", True),
+    # nginx's gzip takes 200, 403 and 404 only
+    "451": (_deny({"status": 451}), {"stream_body_size": PAGE_LEN},
+            "gzip", False),
+    "no-ae": (_deny(), {"stream_body_size": PAGE_LEN}, None, False),
+}
+
+
+@pytest.mark.skipif(not stacklib.HAVE_GZIP, reason="no http_gzip_module")
+@pytest.mark.parametrize("case", list(GZ_CASES))
+@pytest.mark.parametrize("side", ["req", "res"])
+def test_deny_page_through_gzip(stack, side, case):
+    """a deny page goes through gzip like any response: a 403 to a
+    client that takes gzip is compressed, streamed or inline (the
+    content-type's charset parameter does not keep it out of
+    gzip_types); a 451, or a client that does not take gzip (urllib
+    sends identity), gets the page as is"""
+    verdict, behavior, ae, packed = GZ_CASES[case]
+    page = PAGE if behavior else INLINE_PAGE.encode()
+    if side == "req":
+        s = _stack(stack, behavior, verdict=verdict, extra=GZIP)
+        uri = "/p"
+    else:
+        s = _res_stack(stack, behavior, verdict=verdict, extra=GZIP)
+        uri = "/r"
+    st, hdrs, body = s.request(uri, headers={"Accept-Encoding": ae}
+                               if ae else None)
+    hl = _lower(hdrs)
+    assert st == verdict["status"], (st, body[:300])
+    assert hl.get("content-type") == CTYPE, hl
+    if packed:
+        assert hl.get("content-encoding") == "gzip", hl
+        assert "content-length" not in hl, hl
+        body = gzip.decompress(body)
+    else:
+        assert "content-encoding" not in hl, hl
+        assert hl.get("content-length") == str(len(page)), hl
+    assert body == page
+    _logged(s, st, "")
+    _no_alerts(s)
+
 
 # what an upstream says about caching its response
 UP_CACHE_HDRS = {"Content-Type": "text/html",

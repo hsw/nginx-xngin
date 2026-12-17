@@ -425,6 +425,71 @@ ngx_http_xngin_res_hdr_framing(ngx_str_t *name)
 }
 
 
+/*
+ * Set an agent's content-type (a res-hdr-set, a response deny, and the
+ * request deny in ngx_http_xngin_deny_content), taken the way nginx
+ * takes an upstream's (ngx_http_upstream_copy_content_type): the value
+ * goes out verbatim, but content_type_len stops at a "; charset="
+ * parameter and the charset lands in headers_out.charset, so
+ * gzip_types, ssi_types, charset_types and the like match the media
+ * type.  A stale upstream charset is dropped (it would be appended to
+ * the wire form), and the type lookup cache is reset for the new
+ * length.  *value* need not be NUL-terminated.
+ */
+void
+ngx_http_xngin_set_content_type(ngx_http_request_t *r, ngx_str_t *value)
+{
+    u_char  *p, *last, *end;
+
+    r->headers_out.content_type = *value;
+    r->headers_out.content_type_len = value->len;
+    ngx_str_null(&r->headers_out.charset);
+    r->headers_out.override_charset = NULL;
+    r->headers_out.content_type_lowcase = NULL;
+    r->headers_out.content_type_hash = 0;
+
+    end = value->data + value->len;
+
+    for (p = value->data; p < end; p++) {
+
+        if (*p != ';') {
+            continue;
+        }
+
+        last = p;
+
+        while (++p < end && *p == ' ') { /* void */ }
+
+        if (p == end) {
+            return;
+        }
+
+        if (end - p < 8
+            || ngx_strncasecmp(p, (u_char *) "charset=", 8) != 0)
+        {
+            continue;
+        }
+
+        p += 8;
+
+        r->headers_out.content_type_len = last - value->data;
+
+        if (p < end && *p == '"') {
+            p++;
+        }
+
+        if (end > p && *(end - 1) == '"') {
+            end--;
+        }
+
+        r->headers_out.charset.len = end - p;
+        r->headers_out.charset.data = p;
+
+        return;
+    }
+}
+
+
 static ngx_int_t
 ngx_http_xngin_res_hdr_set_one(ngx_http_request_t *r, ngx_str_t *name,
     ngx_str_t *value)
@@ -501,13 +566,7 @@ ngx_http_xngin_res_hdr_set_one(ngx_http_request_t *r, ngx_str_t *name,
             return NGX_ERROR;
         }
 
-        r->headers_out.content_type = nv;
-        r->headers_out.content_type_len = nv.len;
-        /* stale upstream charset would be appended to the wire form */
-        ngx_str_null(&r->headers_out.charset);
-        r->headers_out.override_charset = NULL;
-        r->headers_out.content_type_lowcase = NULL;
-        r->headers_out.content_type_hash = 0;
+        ngx_http_xngin_set_content_type(r, &nv);
 
         return NGX_OK;
     }

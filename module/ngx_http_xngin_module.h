@@ -1167,6 +1167,8 @@ void        ngx_http_xngin_filters_init(void);
 void        ngx_http_xngin_stream_filter_init(void);
 ngx_int_t   ngx_http_xngin_res_hdr_apply(ngx_http_request_t *r,
                 ngx_http_xngin_ctx_t *ctx);
+void        ngx_http_xngin_set_content_type(ngx_http_request_t *r,
+                ngx_str_t *value);
 ngx_int_t   ngx_http_xngin_header_filter(ngx_http_request_t *r);
 ngx_int_t   ngx_http_xngin_body_filter(ngx_http_request_t *r,
                 ngx_chain_t *in);
