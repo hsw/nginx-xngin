@@ -193,7 +193,10 @@ upstream.
 
 The body travels inside the verdict frame, so it must fit the
 negotiated `max-frame-size` (16 KiB by default) with the other fields.
-For a larger page send the deny without `body` and serve the page with
+A larger page can be streamed after the verdict (a deny with
+`body-stream`, SPEC §6; the Go and Rust SDKs do it on their own when
+the `Body`/`body` does not fit). A static page is still cheapest in
+nginx: send the deny without `body` and serve the page with
 `error_page 451 /blocked.html;` in the location.
 
 ## 8. mTLS agent transport

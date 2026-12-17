@@ -329,8 +329,12 @@ python3 -m pytest test/cases -q
   closes a conn on any oversize frame (its in-flight streams replay
   once elsewhere or fall to `xngin_fail`), so the
   Go/Rust SDKs check the frame-len (bytes after the length varint)
-  against min(ENGINE_HELLO max-frame-size, own MaxFrame/max_frame) and
-  degrade instead: deny → action+status, redirect → +location (only
+  against min(ENGINE_HELLO max-frame-size, own MaxFrame/max_frame).
+  A blocking deny that is too big only because of its Body/body goes
+  out as a deny page: the VERDICT without it, with `body-stream`, then
+  the page as BODY frames, `LAST|FIN` on the last (not counted as
+  oversize). Anything else degrades instead: deny (async step, or still
+  too big without its body) → action+status, redirect → +location (only
   a location the engine takes: non-empty, no CR/LF/NUL), allow
   → minus reason/score, else (or still too big) deny 500 "agent
   error", never cache-ttl; counted
@@ -898,18 +902,21 @@ python3 -m pytest test/cases -q
   verdict and cleared only by `ngx_http_xngin_req_body_put` once the
   swap succeeded (`apply_req_body` returns NGX_DECLINED for a body
   not captured, NGX_ERROR on no memory: both 503 while committed;
-  mid-upload the put runs in body_post).  Commit also seals the
-  request (req_seal: `r->error_page = 1`, the saved value restored by
-  req_unseal once the put succeeds) — the special response handler
-  follows `error_page` BEFORE discarding the body, so a `= @fallback`
-  named location keeps POST and its proxy_pass sends rb->bufs; the
-  seal also covers 413/408/400 nginx raises from the body read.
-  `r->post_action` can NOT be borrowed the same way: the header
-  filter sends no status line for a post_action request.  A 503 that
-  body_post decides must set own_resp + terminal like resume's.
-  Never key it on
-  `repl_wait` (repl_drop clears that before failing) or on the request
-  ctx's `res_body_set` (a request verdict's `res-body` sets it).
+  mid-upload the put runs in body_post).  A deny page (`repl_deny`)
+  sets it too, as a safety net: `req_deny_done` and `deny_bare` clear
+  it, and ngx_http_xngin_fail checks `repl_deny` before the fail
+  policy, so a failed page answers the bare deny status, never the
+  503.  Commit also seals the request (req_seal: `r->error_page = 1`,
+  the saved value restored by req_unseal once the put succeeds) — the
+  special response handler follows `error_page` BEFORE discarding the
+  body, so a `= @fallback` named location keeps POST and its
+  proxy_pass sends rb->bufs; the seal also covers 413/408/400 nginx
+  raises from the body read.  `r->post_action` can NOT be borrowed
+  the same way: the header filter sends no status line for a
+  post_action request.  A 503 that body_post decides must set
+  own_resp + terminal like resume's.  Never key it on `repl_wait`
+  (repl_drop clears that before failing) or on the request ctx's
+  `res_body_set` (a request verdict's `res-body` sets it).
   `ngx_http_xngin_fail_policy()` turns xngin_fail (the step's on the
   request stream) into close while committed; ngx_http_xngin_fail,
   body_post's `stream_failed` branch (mid-upload conn loss never
@@ -923,11 +930,25 @@ python3 -m pytest test/cases -q
   (`ngx_http_xngin_repl_verdict`, next to the BODY gate) as a protocol
   error, never a release of the original. Dispatch clears `repl_wait`
   for each new stream (defensive: a committed failure never reaches a
-  later step). Engine-side
-  drops of a due replacement (that verdict, over-cap or unallocatable
-  BODY) go through `ngx_http_xngin_repl_drop`, which ABORTs the stream
-  best effort (queued + posted flush: it runs inside the agent conn's
-  frame parser; a failed queue sends none).
+  later step). Engine-side drops of a due replacement (that verdict,
+  over-cap or unallocatable BODY) go through `ngx_http_xngin_repl_drop`,
+  which ABORTs the stream best effort (queued + posted flush: it runs
+  inside the agent conn's frame parser; a failed queue sends none).
+- Deny pages (`body-stream` on a deny, SPEC §6) traps. Request
+  stream: the verdict must clear `body_stream` (else a mid-upload
+  timeout or conn loss takes the `stream_failed`/body_post wait instead
+  of ngx_http_xngin_fail → `deny_bare`) and `body_track` (else a
+  chunked upload growing past `xngin_body_max` while the page is due
+  turns the deny into the uninspectable 413); a completed page keeps
+  the seal until the upload is in (body_post unseals), so a 413/408/400
+  from the read cannot hop to an `error_page`. Response stream: with a
+  page due, resp_collect swallows both the original and an upstream
+  death in FILTER context, keeping the hold ref, stream and timer and
+  never finalizing; the page's LAST (resp_repl_done) or
+  resp_fail_finish → resp_deny_bare answers from event context. The
+  page's `content-type` goes on at LAST, not at the verdict: a failed
+  page answers nginx's page or the `error_page`, which it does not
+  describe.
 - Two `stack()` calls in one test share `tmp_path`: the second nginx
   takes over the first's prefix and pid file, the first master is
   never signalled and conftest's session end kills it after 30 s
@@ -1004,8 +1025,8 @@ python3 -m pytest test/cases -q
   while that image ships 4.2; past that, `luac -p` 5.2 is the guard.
 - A `body-stream` VERDICT goes out WITHOUT FIN — FIN means no more
   frames on the stream (SPEC §3.3); the SDKs put `LAST|FIN` on the last
-  BODY frame. `stub_agent.py` sets FIN on the VERDICT and works only
-  because the engine ignores FIN: don't copy it. The BODY frames are
+  BODY frame. `stub_agent.py` does the same (`verdict_fin`,
+  `body_frames`); the engine ignores FIN either way. The BODY frames are
   chunked to the conn's negotiated cap, the same one the VERDICT is
   checked against (floored at 1024 only to keep the chunk budget
   positive); an oversize body-stream VERDICT degraded to anything but
