@@ -34,6 +34,14 @@
 #define NGX_SSL_FP_EXT_ALPN    0x0010
 #define NGX_SSL_FP_EXT_VER     0x002b
 
+#if defined(OPENSSL_IS_BORINGSSL) \
+    || (defined(LIBRESSL_VERSION_NUMBER) \
+        && LIBRESSL_VERSION_NUMBER < 0x30500000L)
+#define NGX_SSL_FP_BIO_CB_EX  0
+#else
+#define NGX_SSL_FP_BIO_CB_EX  1
+#endif
+
 
 static void ngx_ssl_fp_msg_cb(int write_p, int version, int content_type,
     const void *buf, size_t len, SSL *ssl, void *arg);
@@ -43,8 +51,10 @@ static void ngx_ssl_fp_msg_cb_body(int write_p, int version,
     int content_type, const void *buf, size_t len, SSL *ssl,
     ngx_uint_t h2);
 static void ngx_ssl_fp_h2_defer(ngx_connection_t *c, SSL *ssl);
+#if (NGX_SSL_FP_BIO_CB_EX)
 static long ngx_ssl_fp_rbio_cb(BIO *b, int oper, const char *argp,
     size_t len, int argi, long argl, int ret, size_t *processed);
+#endif
 
 
 ngx_ssl_fp_hello_t *
@@ -200,10 +210,14 @@ ngx_ssl_fp_msg_cb_body(int write_p, int version, int content_type,
 static void
 ngx_ssl_fp_h2_defer(ngx_connection_t *c, SSL *ssl)
 {
+#if (NGX_SSL_FP_BIO_CB_EX)
     BIO                   *rbio;
     unsigned int           alen;
     const unsigned char   *alpn;
     ngx_ssl_fp_hello_t    *h;
+#if !defined(OPENSSL_IS_AWSLC) && !defined(OPENSSL_NO_DEPRECATED_3_0)
+    BIO_callback_fn        old_cb;
+#endif
 
     if (c->ssl == NULL || c->ssl->handler != NULL) {
         return;
@@ -250,7 +264,15 @@ ngx_ssl_fp_h2_defer(ngx_connection_t *c, SSL *ssl)
         return;
     }
 #ifndef OPENSSL_NO_DEPRECATED_3_0
-    if (BIO_get_callback(rbio) != NULL) {
+#if defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
+    old_cb = BIO_get_callback(rbio);
+#if defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
+    if (old_cb != NULL) {
         return;
     }
 #endif
@@ -262,9 +284,11 @@ ngx_ssl_fp_h2_defer(ngx_connection_t *c, SSL *ssl)
     /* set only once armed: if the rbio could not take the callback,
        the next outbound message of the first call tries again */
     h->h2fp_defer = 1;
+#endif
 }
 
 
+#if (NGX_SSL_FP_BIO_CB_EX)
 static long
 ngx_ssl_fp_rbio_cb(BIO *b, int oper, const char *argp, size_t len,
     int argi, long argl, int ret, size_t *processed)
@@ -316,6 +340,7 @@ ngx_ssl_fp_rbio_cb(BIO *b, int oper, const char *argp, size_t len,
 
     return -1;
 }
+#endif
 
 
 static int
