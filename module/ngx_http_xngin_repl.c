@@ -4,12 +4,13 @@
 /*
  * A committed decision: a valid verdict of the stream voided the
  * original.  On the request stream that is a body-stream verdict whose
- * replacement is not in place yet (ctx->committed, set with repl_wait,
- * cleared once req_repl_done has the replacement); on a held response
- * a deny, redirect, res-body or body-stream verdict whose answer is not
- * out yet (res_body_set without resp_sent: nothing reaches the wire
- * before a streamed replacement's LAST).  From then on the original
- * must not pass, whatever xngin_fail says
+ * replacement or deny page is not in place yet (ctx->committed, set
+ * with repl_wait, cleared once req_body_put has the replacement in
+ * place, or by req_deny_done / deny_bare for a deny page); on a held
+ * response a deny, redirect, res-body or body-stream verdict whose
+ * answer is not out yet (res_body_set without resp_sent: nothing
+ * reaches the wire before a streamed replacement's LAST).  From then
+ * on the original must not pass, whatever xngin_fail says
  */
 ngx_uint_t
 ngx_http_xngin_committed(ngx_http_xngin_ctx_t *ctx)
@@ -55,7 +56,9 @@ ngx_http_xngin_fail_policy(ngx_http_xngin_loc_conf_t *lcf,
  * protocol error on either stream, never applied.  The stream is
  * dropped with an ABORT and the fail policy answers — the body-stream
  * verdict committed its decision, so that is the fail-close 503 (see
- * ngx_http_xngin_fail_policy).  1 when the frame was taken here
+ * ngx_http_xngin_fail_policy); a deny page answers the bare deny
+ * status instead (see ngx_http_xngin_fail).  1 when the frame was
+ * taken here
  */
 ngx_uint_t
 ngx_http_xngin_repl_verdict(ngx_http_xngin_conn_t *c,
@@ -83,7 +86,8 @@ ngx_http_xngin_repl_verdict(ngx_http_xngin_conn_t *c,
  * the engine gives up a stream whose streamed replacement is due (the
  * replacement over its cap, no memory for it, a second VERDICT):
  * unregister it, ABORT it so the agent stops streaming BODY frames the
- * engine would drop, and run the fail policy.  Agent-event context (a
+ * engine would drop, and run the fail policy (a deny page: the bare
+ * deny status, see ngx_http_xngin_fail).  Agent-event context (a
  * frame of conn c is being dispatched): the ABORT is queued and flushed
  * on the posted event, not written inline under the frame parser.  Only
  * while the stream is still ours on a live conn, as the timeout path
@@ -138,7 +142,8 @@ ngx_http_xngin_repl_body(ngx_http_xngin_conn_t *c,
     cap = ctx->is_resp ? lcf->res_body_max : lcf->body_max;
 
     if (ctx->repl_len + len > cap) {
-        /* oversized replacement: drop the stream, fail policy decides */
+        /* oversized replacement: drop the stream, fail policy decides
+           (a deny page: the bare deny status) */
         ngx_str_set(&ctx->error, "repl-too-big");
         ngx_http_xngin_repl_drop(c, ctx, "repl");
         return NGX_OK;
@@ -151,7 +156,8 @@ ngx_http_xngin_repl_body(ngx_http_xngin_conn_t *c,
         if (nb == NULL || nl == NULL || data == NULL) {
             /* per-request alloc failure must not kill the shared agent
                conn — drop this stream and run the request's fail
-               policy, same as the oversize path */
+               policy (a deny page: the bare deny status), same as the
+               oversize path */
             ngx_str_set(&ctx->error, "repl-alloc");
             ngx_http_xngin_repl_drop(c, ctx, "repl");
             return NGX_OK;
@@ -194,6 +200,8 @@ ngx_http_xngin_repl_body(ngx_http_xngin_conn_t *c,
 
     if (ctx->is_resp) {
         ngx_http_xngin_resp_repl_done(ctx);
+    } else if (ctx->repl_deny) {
+        ngx_http_xngin_req_deny_done(ctx);
     } else {
         ngx_http_xngin_req_repl_done(ctx);
     }

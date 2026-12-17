@@ -472,13 +472,14 @@ ngx_http_xngin_cache_store(ngx_http_request_t *r,
     ngx_http_xngin_cache_shctx_t *sh;
     ngx_http_xngin_cache_node_t  *n;
     ngx_slab_pool_t              *shpool;
-    size_t                        size, tail_len;
+    size_t                        size, tail_len, body_len;
     uint64_t                      key_h;
     ngx_int_t                     action;
     u_short                       rlen, ctlen;
     u_char                       *p;
     ngx_http_xngin_var_t         *kv;
     ngx_str_t                    *nm;
+    ngx_chain_t                  *cl;
     ngx_uint_t                    i;
 
     mmcf = ngx_http_get_module_main_conf(r, ngx_http_xngin_module);
@@ -501,11 +502,15 @@ ngx_http_xngin_cache_store(ngx_http_request_t *r,
     rlen = (u_short) ctx->reason.len;
     ctlen = (u_short) ctx->deny_ctype.len;
 
-    tail_len = rlen + ctx->deny_body.len + ctlen
+    /* a streamed deny page is a chain of the BODY frames: the node
+       takes the only copy of it */
+    body_len = ctx->deny_page ? ctx->deny_page_len : ctx->deny_body.len;
+
+    tail_len = rlen + body_len + ctlen
                + ngx_http_xngin_kv_tail_len(ctx->res_hdr_set)
                + ngx_http_xngin_str_tail_len(ctx->res_hdr_unset);
 
-    if (ctx->deny_body.len > XNAP_CACHE_BODY_MAX
+    if (body_len > XNAP_CACHE_BODY_MAX
         || tail_len > XNAP_CACHE_NODE_MAX)
     {
         return;
@@ -604,7 +609,7 @@ ngx_http_xngin_cache_store(ngx_http_request_t *r,
 fill:
 
     n->reason_len = rlen;
-    n->body_len = ctx->deny_body.len;
+    n->body_len = body_len;
     n->ctype_len = ctlen;
     n->hdrset_len = ngx_http_xngin_kv_tail_len(ctx->res_hdr_set);
     n->hdrunset_len = ngx_http_xngin_str_tail_len(ctx->res_hdr_unset);
@@ -615,7 +620,11 @@ fill:
     if (rlen) {
         p = ngx_cpymem(p, ctx->reason.data, rlen);
     }
-    if (ctx->deny_body.len) {
+    if (ctx->deny_page) {
+        for (cl = ctx->deny_page; cl; cl = cl->next) {
+            p = ngx_cpymem(p, cl->buf->pos, cl->buf->last - cl->buf->pos);
+        }
+    } else if (ctx->deny_body.len) {
         p = ngx_cpymem(p, ctx->deny_body.data, ctx->deny_body.len);
     }
     if (ctlen) {

@@ -719,6 +719,11 @@ struct ngx_http_xngin_ctx_s {
     ngx_array_t              *vars;       /* ngx_http_xngin_var_t */
     ngx_int_t                 deny_status;
     ngx_str_t                 deny_body;
+    ngx_chain_t              *deny_page;  /* a completed streamed deny
+                                             page: the BODY frames' chain,
+                                             sent as it is (no flattened
+                                             copy); deny_page_len bytes */
+    size_t                    deny_page_len;
     ngx_str_t                 deny_ctype;
     ngx_str_t                 cache_key_val; /* computed engine key */
     uint32_t                  cache_ttl;
@@ -762,9 +767,21 @@ struct ngx_http_xngin_ctx_s {
     unsigned                  repl_wait:1;   /* awaiting agent BODY frames */
     unsigned                  committed:1;   /* request stream: a body-stream
                                             verdict voided the original
-                                            body and its replacement is
-                                            not in place yet (see
+                                            body and its replacement or
+                                            deny page is not in place
+                                            yet (req_body_put, or
+                                            req_deny_done / deny_bare
+                                            clear it; see
                                             ngx_http_xngin_committed) */
+    unsigned                  repl_deny:1;   /* request or response
+                                            stream: the BODY frames due
+                                            are a deny page (body-stream
+                                            on a deny): its failure
+                                            answers the bare deny
+                                            status */
+    unsigned                  deny_cacheable:1; /* the deny page's verdict
+                                            may be cached once the page
+                                            completes (ttl in cache_ttl) */
     unsigned                  sealed:1;      /* req_seal: no error_page
                                             hop while committed */
     unsigned                  seal_error_page:1;  /* r->error_page before */
@@ -1231,6 +1248,7 @@ ngx_int_t   ngx_http_xngin_repl_body(ngx_http_xngin_conn_t *c,
 void        ngx_http_xngin_repl_drop(ngx_http_xngin_conn_t *c,
                 ngx_http_xngin_ctx_t *ctx, const char *err);
 void        ngx_http_xngin_req_repl_done(ngx_http_xngin_ctx_t *ctx);
+void        ngx_http_xngin_req_deny_done(ngx_http_xngin_ctx_t *ctx);
 ngx_uint_t  ngx_http_xngin_committed(ngx_http_xngin_ctx_t *ctx);
 ngx_uint_t  ngx_http_xngin_fail_policy(ngx_http_xngin_loc_conf_t *lcf,
                 ngx_http_xngin_ctx_t *ctx, const char *err);
@@ -1290,6 +1308,16 @@ ngx_http_xngin_t0(void)
         return 0;
     }
     return ngx_http_xngin_now_us();
+}
+
+/* forget the BODY frames a streamed replacement or deny page
+   collected (the pool keeps the memory) */
+static ngx_inline void
+ngx_http_xngin_repl_reset(ngx_http_xngin_ctx_t *ctx)
+{
+    ctx->repl = NULL;
+    ctx->repl_tail = NULL;
+    ctx->repl_len = 0;
 }
 
 /* pool-alloc + copy into an ngx_str_t; len=0 + NGX_ERROR on OOM —

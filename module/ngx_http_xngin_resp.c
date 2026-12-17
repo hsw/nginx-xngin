@@ -70,6 +70,12 @@ static void    ngx_http_xngin_resp_stop(ngx_http_xngin_ctx_t *ctx,
 static void    ngx_http_xngin_resp_settle(ngx_http_xngin_ctx_t *ctx,
                    ngx_int_t rc);
 static ngx_int_t ngx_http_xngin_resp_void_copied(ngx_http_xngin_ctx_t *ctx);
+static void    ngx_http_xngin_resp_deny_bare(ngx_http_xngin_ctx_t *ctx,
+                   ngx_int_t status);
+static void    ngx_http_xngin_resp_stream_end(ngx_http_xngin_ctx_t *rctx,
+                   const char *err);
+static void    ngx_http_xngin_resp_repl_wait(ngx_http_xngin_conn_t *c,
+                   ngx_http_xngin_ctx_t *rctx);
 static void    ngx_http_xngin_resp_aio_wait(ngx_http_request_t *r);
 static ngx_int_t ngx_http_xngin_resp_dispatch(ngx_http_xngin_ctx_t *rctx);
 ngx_int_t      ngx_http_xngin_resp_fail(ngx_http_xngin_ctx_t *rctx,
@@ -1348,15 +1354,91 @@ ngx_http_xngin_resp_finish(ngx_http_xngin_ctx_t *ctx)
 }
 
 
+/* EVENT-CONTEXT: a response deny answered with the bare status (no
+   page, or a streamed page that failed): hand the status to nginx's
+   special-response machinery so error_page can answer.  Tear the hold
+   down first: res_body_set must clear too (the verdict set it early for
+   the scrub), else the body filter swallows the generated page.  The
+   finalize consumes the hold's count ref */
+static void
+ngx_http_xngin_resp_deny_bare(ngx_http_xngin_ctx_t *ctx, ngx_int_t status)
+{
+    ctx->resp_hold = 0;
+    ctx->resp_sent = 1;
+    ctx->own_resp = 1;      /* also past an error_page hop */
+    ctx->res_body_set = 0;
+    ngx_http_xngin_resp_finalize(ctx, status);
+}
+
+
+/* the response stream's wait is over (a failure): no timer, state DONE,
+   the cause in $xngin_error */
+static void
+ngx_http_xngin_resp_stream_end(ngx_http_xngin_ctx_t *rctx, const char *err)
+{
+    if (rctx->timer && rctx->timer->timer_set) {
+        ngx_del_timer(rctx->timer);
+    }
+
+    rctx->state = XNAP_ST_DONE;
+    rctx->error.data = (u_char *) err;
+    rctx->error.len = ngx_strlen(err);
+    rctx->parent->error = rctx->error;
+}
+
+
+/* a body-stream response verdict accepted (a replacement on allow, the
+   deny page on deny): keep the stream registered (the verdict's early
+   teardown is undone) and wait for the agent's BODY frames up to LAST,
+   each gap bounded by xngin_timeout.  A loss mid-body is not retried:
+   the 503, or a deny page's bare status */
+static void
+ngx_http_xngin_resp_repl_wait(ngx_http_xngin_conn_t *c,
+    ngx_http_xngin_ctx_t *rctx)
+{
+    ngx_http_xngin_loc_conf_t *lcf;
+
+    lcf = ngx_http_get_module_loc_conf(rctx->r, ngx_http_xngin_module);
+
+    ngx_http_xngin_repl_reset(rctx);
+    ngx_http_xngin_stream_add(c, rctx->stream_id, rctx);
+    rctx->conn = c;
+    rctx->state = XNAP_ST_SENT;
+    rctx->repl_wait = 1;
+    rctx->retried = 1;
+    ngx_add_timer(rctx->timer, lcf->timeout);
+}
+
+
 /* EVENT-CONTEXT fail policy (a verdict or a streamed replacement that
    failed): run resp_fail, then end the request — terminate on NGX_ERROR
    (a lost 503 allocation among others), the special-response page on a
-   special rc, resp_finish otherwise */
+   special rc, resp_finish otherwise.  A streamed deny page that failed
+   answers the bare deny status here instead (every failure of a page
+   due ends in this function) */
 void
 ngx_http_xngin_resp_fail_finish(ngx_http_xngin_ctx_t *rctx,
     const char *err)
 {
     ngx_int_t  rc;
+
+    if (rctx->repl_deny) {
+        /* a deny page that did not complete (timeout, conn lost or
+           ABORT, over its cap, no memory, a second VERDICT): the
+           decision stands, only the page is lost — the bare deny
+           status under either fail mode, never the policy */
+        ngx_http_xngin_resp_stream_end(rctx, err);
+        rctx->repl_deny = 0;
+        rctx->repl_wait = 0;
+
+        ngx_log_error(NGX_LOG_INFO, rctx->r->connection->log, 0,
+                      "xngin: response deny page did not complete (%V), "
+                      "answering the deny status without it",
+                      &rctx->error);
+
+        ngx_http_xngin_resp_deny_bare(rctx->parent, rctx->deny_status);
+        return;
+    }
 
     rc = ngx_http_xngin_resp_fail(rctx, err);
 
@@ -3577,7 +3659,7 @@ ngx_http_xngin_resp_collect(ngx_http_request_t *r,
     size_t                     n;
     int64_t                    t0;
     ngx_int_t                  rc;
-    unsigned                   last = 0, send_last = 0;
+    unsigned                   last = 0, send_last = 0, dead, page_due;
 
     if (ctx->resp_pass) {
         return ngx_http_xngin_next_body(r, in);
@@ -3585,6 +3667,9 @@ ngx_http_xngin_resp_collect(ngx_http_request_t *r,
 
     lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
     rctx = ctx->resp_ctx;
+
+    page_due = (rctx != NULL && rctx->repl_deny && rctx->repl_wait);
+    dead = 0;
 
     if (ctx->resp_upstream_live && r->upstream->cleanup == NULL
         && !ctx->resp_body_done && !ngx_http_xngin_resp_from_cache(r)
@@ -3612,7 +3697,9 @@ ngx_http_xngin_resp_collect(ngx_http_request_t *r,
             }
         }
 
-        if (cl == NULL) {
+        dead = (cl == NULL);
+
+        if (dead && !page_due) {
             if (rctx != NULL) {
                 if (rctx->conn != NULL) {
                     ngx_http_xngin_conn_t *conn = rctx->conn;
@@ -3665,6 +3752,39 @@ ngx_http_xngin_resp_collect(ngx_http_request_t *r,
             return (rc == NGX_ERROR || rc >= NGX_HTTP_SPECIAL_RESPONSE)
                    ? NGX_ERROR : rc;
         }
+    }
+
+    if (page_due) {
+        /*
+         * a deny page is due (SPEC §6): the original is void and none
+         * of it reaches the client or the agent, so none of it is
+         * copied — swallow it as it arrives.  The hold stays (its ref,
+         * the stream and its timer): the page's LAST or its failure
+         * answers from event context.  Never finalize here: the pool
+         * would go under upstream's caller.  An upstream death fails
+         * nothing (the decision does not rest on the original): the
+         * hold's ref keeps the request for the page, and upstream's
+         * finalize on this stack (or the write handler's flush)
+         * consumes only its own ref.  Otherwise the end of the body
+         * still counts, so resp_finish ends the request as for a body
+         * seen to the end.  Never over the cap: nothing is held
+         */
+        if (dead) {
+            ctx->resp_hold = 0;
+            ctx->res_done = 1;
+
+        } else {
+            for (cl = in; cl; cl = cl->next) {
+                if (cl->buf
+                    && (cl->buf->last_buf || cl->buf->last_in_chain))
+                {
+                    ctx->resp_body_done = 1;
+                }
+            }
+        }
+
+        ngx_http_xngin_chain_consume(in);
+        return NGX_OK;
     }
 
     for (cl = in; cl; cl = cl->next) {
@@ -4421,14 +4541,7 @@ ngx_http_xngin_resp_fail(ngx_http_xngin_ctx_t *rctx, const char *err)
     /* not inspected, whatever the fail mode */
     ngx_http_xngin_resp_nostore(r);
 
-    if (rctx->timer && rctx->timer->timer_set) {
-        ngx_del_timer(rctx->timer);
-    }
-
-    rctx->state = XNAP_ST_DONE;
-    rctx->error.data = (u_char *) err;
-    rctx->error.len = ngx_strlen(err);
-    ctx->error = rctx->error;
+    ngx_http_xngin_resp_stream_end(rctx, err);
 
     /*
      * fail open passes the original only while no valid response
@@ -4498,7 +4611,6 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
     ngx_str_t               location = ngx_null_string;
     ngx_int_t               rc;
     ngx_chain_t            *out;
-    ngx_http_xngin_loc_conf_t *lcf;
     unsigned                 bstream = 0;
     unsigned                 nomem = 0;
     unsigned                 has_res_body = 0;
@@ -4732,23 +4844,36 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
         r->headers_out.status_line.len = 0;   /* regenerate status line */
         r->headers_out.status_line.data = NULL;
 
+        if (bstream) {
+            /*
+             * streamed deny page (SPEC §6): keep the stream registered
+             * and collect the agent's BODY frames up to LAST, as for a
+             * streamed replacement; the inline body is superseded.
+             * resp_repl_done answers with the page and the verdict's
+             * content-type (applied only then: a failed page answers
+             * nginx's page or the error_page, which it does not
+             * describe).  A page that fails answers the bare deny
+             * status (resp_fail_finish), never the fail policy.
+             * res_body_set stays set: a missed failure path answers
+             * the fail-close 503, never the original.  The rest of
+             * the original is swallowed as it arrives, not held
+             * (resp_collect), and no longer streamed to the agent
+             * (body_stream was cleared above)
+             */
+            rctx->deny_status = r->headers_out.status;
+            rctx->deny_ctype = ctype;
+            rctx->repl_deny = 1;
+            ngx_http_xngin_resp_repl_wait(c, rctx);
+            return NGX_OK;
+        }
+
         if (ctype.len) {
             ngx_str_t ctn = ngx_string("content-type");
             ngx_http_xngin_res_hdr_set_one(r, &ctn, &ctype);
         }
 
         if (body.len == 0) {
-            /* no supplied page — hand the status to nginx's
-               special-response machinery so error_page can answer.
-               Tear the hold down first: res_body_set must clear too
-               (verdict set it early for the scrub), else the body
-               filter swallows the generated page.  The finalize
-               consumes the hold's count ref. */
-            ctx->resp_hold = 0;
-            ctx->resp_sent = 1;
-            ctx->own_resp = 1;      /* also past an error_page hop */
-            ctx->res_body_set = 0;
-            ngx_http_xngin_resp_finalize(ctx, r->headers_out.status);
+            ngx_http_xngin_resp_deny_bare(ctx, r->headers_out.status);
             return NGX_OK;
         }
 
@@ -4833,14 +4958,7 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
          * stream: keep the stream registered (the early teardown above
          * is undone) and wait for BODY frames terminated by LAST.
          */
-        lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
-
-        ngx_http_xngin_stream_add(c, rctx->stream_id, rctx);
-        rctx->conn = c;
-        rctx->state = XNAP_ST_SENT;
-        rctx->repl_wait = 1;
-        rctx->retried = 1;   /* mid-replacement loss → fail, no retry */
-        ngx_add_timer(rctx->timer, lcf->timeout);
+        ngx_http_xngin_resp_repl_wait(c, rctx);
         return NGX_OK;
     }
 
@@ -4886,7 +5004,14 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
 }
 
 
-/* streamed replacement complete (BODY LAST arrived): emit it */
+/*
+ * streamed replacement or response deny page complete (BODY LAST
+ * arrived): emit it.  A deny page puts its content-type on here, and
+ * an empty one answers the bare deny status (resp_deny_bare).  The
+ * request side has its own ngx_http_xngin_req_deny_done; the response
+ * page is folded in here because it shares the release tail with a
+ * replacement (both are the held response's new body)
+ */
 void
 ngx_http_xngin_resp_repl_done(ngx_http_xngin_ctx_t *rctx)
 {
@@ -4894,6 +5019,23 @@ ngx_http_xngin_resp_repl_done(ngx_http_xngin_ctx_t *rctx)
     ngx_http_request_t   *r = ctx->r;
     ngx_chain_t          *cl;
     ngx_int_t             rc;
+
+    if (rctx->repl_deny) {
+        rctx->repl_deny = 0;
+
+        if (rctx->repl == NULL) {
+            /* an empty page: the bare deny status, as without one */
+            ngx_http_xngin_resp_deny_bare(ctx, rctx->deny_status);
+            return;
+        }
+
+        /* the page is due: its content-type goes on now */
+        if (rctx->deny_ctype.len) {
+            ngx_str_t  ctn = ngx_string("content-type");
+
+            ngx_http_xngin_res_hdr_set_one(r, &ctn, &rctx->deny_ctype);
+        }
+    }
 
     if (rctx->repl == NULL) {
         ngx_str_t empty = ngx_null_string;

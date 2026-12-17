@@ -3303,6 +3303,13 @@ ngx_http_xngin_body_post(ngx_http_request_t *r)
     ctx->body_track = 0;
     lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
 
+    if (!ctx->committed) {
+        /* a deny page that completed while the upload was in flight
+           kept the seal until now, so no error nginx raised from the
+           read could hop to an error_page meanwhile */
+        ngx_http_xngin_req_unseal(r, ctx);
+    }
+
     if (lcf->steps != ctx->steps) {
         /* request moved off its xngin location (error_page/internal
            redirect) — no chain to resolve here */
@@ -3396,7 +3403,7 @@ ngx_http_xngin_terminal(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
 {
     ngx_int_t  rc;
 
-    if (ctx->deny_body.len) {
+    if (ctx->deny_body.len || ctx->deny_page) {
         /* a page of the module's own, sent like a content handler's:
            the body the client still owes is discarded first, or the
            next keep-alive request desynchronizes.  It is never invited
