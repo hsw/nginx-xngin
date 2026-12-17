@@ -1,6 +1,7 @@
 package xngin
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"log"
 	"net"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -235,6 +237,11 @@ func TestNoEarlyHandlerWaitsForLast(t *testing.T) {
 
 // drainConn pushes every decoded frame to ch until the conn errors.
 func drainConn(a net.Conn, ch chan<- Frame) {
+	drainConnMax(a, ch, DefaultMaxFrame)
+}
+
+// drainConnMax is drainConn reading frames of up to maxFrame bytes.
+func drainConnMax(a net.Conn, ch chan<- Frame, maxFrame uint32) {
 	defer close(ch)
 	var buf []byte
 	tmp := make([]byte, 4096)
@@ -244,7 +251,7 @@ func drainConn(a net.Conn, ch chan<- Frame) {
 			return
 		}
 		buf = append(buf, tmp[:n]...)
-		frames, rest, err := ParseFrames(buf)
+		frames, rest, err := ParseFramesMax(buf, maxFrame)
 		if err != nil {
 			return
 		}
@@ -896,10 +903,7 @@ func TestPushControlTooDeep(t *testing.T) {
 func verdictOf(t *testing.T, f Frame) (action string, status int64,
 	reason string) {
 	t.Helper()
-	pairs, err := ParseKV(f.Payload)
-	if err != nil {
-		t.Fatal(err)
-	}
+	pairs := verdictPairs(t, f)
 	a, _ := PairsGet(pairs, "action")
 	st, _ := PairsGet(pairs, "status")
 	r, _ := PairsGet(pairs, "reason")
@@ -1432,6 +1436,53 @@ func readUntilClosed(a net.Conn) ([]Frame, error) {
 	}
 }
 
+// enqueueAll writes its frames in order: inline when the queue is idle,
+// queued behind a write in flight otherwise, ahead of a frame enqueued
+// after it; on a closed queue it drops them.
+func TestWriteQueueEnqueueAll(t *testing.T) {
+	a, b := net.Pipe()
+	q := newWriteQueue(b)
+	frame := func(sid uint64) []byte {
+		return marshalBuf(&Frame{Type: FramePong, SID: sid})
+	}
+	read := make(chan []Frame, 1)
+	go func() {
+		fs, _ := readUntilClosed(a)
+		read <- fs
+	}()
+	q.enqueueAll([][]byte{frame(1), frame(3)})
+	// sid 5 holds the writer claim while 7, 9 and 11 queue behind it
+	q.mu.Lock()
+	q.writing = true
+	q.mu.Unlock()
+	q.enqueueAll([][]byte{frame(7), frame(9)})
+	q.enqueue(frame(11))
+	q.write(frame(5), nil)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		q.mu.Lock()
+		idle := len(q.queue) == 0 && !q.writing
+		q.mu.Unlock()
+		if idle {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("queue not drained")
+		}
+		runtime.Gosched()
+	}
+	q.close()
+	q.enqueueAll([][]byte{frame(13), frame(15)})
+	b.Close()
+	var sids []uint64
+	for _, f := range <-read {
+		sids = append(sids, f.SID)
+	}
+	if fmt.Sprint(sids) != "[1 3 5 7 9 11]" {
+		t.Fatalf("sids %v, want [1 3 5 7 9 11]", sids)
+	}
+}
+
 // A Write that panics in the writer goroutine (frames queued behind a
 // write in flight, sent alone or as one batch) releases the writer
 // claim and closes the conn instead of crashing the agent; so do a nil
@@ -1703,6 +1754,540 @@ func TestStreamTaskCallbackFailure(t *testing.T) {
 	}
 }
 
+// ---------- body-stream replacements ----------
+
+// fixedVerdict answers every stream with a copy-free shared verdict, so
+// a test can check the SDK never mutates the handler's Verdict.
+func fixedVerdict(v *Verdict) Handler {
+	return HandlerFunc(func(context.Context, *Request) (*Verdict, error) {
+		return v, nil
+	})
+}
+
+// streamNotify is a blocking NOTIFY with no body, so Handle runs at once.
+func streamNotify(sid uint64, msg string, flags uint32) *Frame {
+	return &Frame{Type: FrameNotify, Flags: flags, SID: sid,
+		Payload: notifyPayload(msg, Pair{"status", uint32(200)})}
+}
+
+// sidFrames collects the frames of sid from ch until a PING sent after
+// the stream's last frame comes back: it reads up to and including the
+// frame that ends the stream (VERDICT with FIN, or BODY with LAST),
+// then proves no further frame for sid follows it.
+func sidFrames(t *testing.T, a net.Conn, ch <-chan Frame,
+	sid uint64) []Frame {
+	t.Helper()
+	var out []Frame
+	ended := false
+	for !ended {
+		select {
+		case f, ok := <-ch:
+			if !ok {
+				t.Fatalf("conn closed after %d frames of sid %d",
+					len(out), sid)
+			}
+			if f.SID != sid {
+				continue
+			}
+			out = append(out, f)
+			ended = (f.Type == FrameVerdict && f.Flags&FlagFin != 0) ||
+				(f.Type == FrameBody && f.Flags&FlagBodyLast != 0)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timeout after %d frames of sid %d", len(out), sid)
+		}
+	}
+	settle(t, a, ch, sid)
+	return out
+}
+
+// settle sends a PING and reads through its PONG, failing on any frame
+// of sids in between: every stream of sids has already ended.
+func settle(t *testing.T, a net.Conn, ch <-chan Frame, sids ...uint64) {
+	t.Helper()
+	send(t, a, &Frame{Type: FramePing, Payload: []byte("p")})
+	for _, f := range framesUntil(t, ch, FramePong) {
+		if slices.Contains(sids, f.SID) {
+			t.Fatalf("frame type %x for sid %d after its end", f.Type,
+				f.SID)
+		}
+	}
+}
+
+// verdictPairs decodes a VERDICT frame's fields, failing on any other
+// frame type.
+func verdictPairs(t *testing.T, f Frame) []Pair {
+	t.Helper()
+	if f.Type != FrameVerdict {
+		t.Fatalf("frame type %x, want VERDICT", f.Type)
+	}
+	pairs, err := ParseKV(f.Payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pairs
+}
+
+func hasField(pairs []Pair, name string) bool {
+	_, ok := PairsGet(pairs, name)
+	return ok
+}
+
+// checkStreamed asserts frames are a streamed replacement of body: a
+// VERDICT with flags 0 and fid 0 that carries body-stream and neither
+// req-body nor res-body, then BODY frames fid 1..n, flags 0 except
+// LAST|FIN on the last one, each within cap, concatenating to body.
+func checkStreamed(t *testing.T, frames []Frame, body []byte, limit int) {
+	t.Helper()
+	if len(frames) < 2 {
+		t.Fatalf("%d frames, want a VERDICT and BODY frames", len(frames))
+	}
+	vf := frames[0]
+	pairs := verdictPairs(t, vf)
+	if vf.Flags != 0 || vf.FID != 0 {
+		t.Fatalf("VERDICT flags %#x fid %d, want 0 and 0", vf.Flags, vf.FID)
+	}
+	if bs, _ := PairsGet(pairs, "body-stream"); bs != uint64(1) {
+		t.Fatalf("VERDICT body-stream = %v, want 1", bs)
+	}
+	if hasField(pairs, "req-body") || hasField(pairs, "res-body") {
+		t.Fatal("VERDICT inlines the streamed body")
+	}
+	if a, _ := PairsGet(pairs, "action"); a != "allow" {
+		t.Fatalf("VERDICT action %v", a)
+	}
+	if frameLen(vf) > limit {
+		t.Fatalf("VERDICT %d bytes > cap %d", frameLen(vf), limit)
+	}
+	var got []byte
+	for i, f := range frames[1:] {
+		if f.Type != FrameBody {
+			t.Fatalf("frame %d type %x, want BODY", i+1, f.Type)
+		}
+		if f.FID != uint64(i+1) {
+			t.Fatalf("BODY %d fid %d, want %d", i+1, f.FID, i+1)
+		}
+		want := uint32(0)
+		if i == len(frames)-2 {
+			want = FlagBodyLast | FlagFin
+		}
+		if f.Flags != want {
+			t.Fatalf("BODY %d flags %#x, want %#x", i+1, f.Flags, want)
+		}
+		if frameLen(f) > limit {
+			t.Fatalf("BODY %d is %d bytes > cap %d", i+1, frameLen(f),
+				limit)
+		}
+		got = append(got, f.Payload...)
+	}
+	if len(got) != len(body) {
+		t.Fatalf("streamed %d bytes, want %d", len(got), len(body))
+	}
+	for i := range got {
+		if got[i] != body[i] {
+			t.Fatalf("streamed byte %d is %#x, want %#x", i, got[i],
+				body[i])
+		}
+	}
+}
+
+func pattern(n int) []byte {
+	b := make([]byte, n)
+	for i := range b {
+		b[i] = byte(i*7 + i>>8)
+	}
+	return b
+}
+
+// An allow with BodyStream streams the stream kind's body field: ReqBody
+// on an http-request stream, ResBody on an http-response stream. The
+// first chunk budget is cap minus the BODY header of sid 1, fid 1.
+func TestBodyStreamSendsBodyFrames(t *testing.T) {
+	const limit = DefaultMaxFrame
+	budget := limit - frameLenOf(1, 1, 0)
+	for _, kind := range []string{"http-request", "http-response"} {
+		for _, n := range []int{0, 1, budget - 1, budget, budget + 1,
+			2 * budget, 1 << 20} {
+			t.Run(fmt.Sprintf("%s/%d", kind, n), func(t *testing.T) {
+				body := pattern(n)
+				v := &Verdict{Action: "allow", BodyStream: true,
+					Reason: "r"}
+				if kind == "http-request" {
+					v.ReqBody = body
+				} else {
+					v.ResBody = body
+				}
+				a, ch, _ := tapConn(t, &Server{Handler: fixedVerdict(v)})
+				send(t, a, streamNotify(1, kind, 0))
+				frames := sidFrames(t, a, ch, 1)
+				checkStreamed(t, frames, body, limit)
+				if n == budget && frameLen(frames[1]) != limit {
+					t.Fatalf("one-chunk BODY is %d bytes, want cap %d",
+						frameLen(frames[1]), limit)
+				}
+				if !v.BodyStream || (v.ReqBody == nil && v.ResBody == nil) {
+					t.Fatal("the handler's Verdict was mutated")
+				}
+			})
+		}
+	}
+}
+
+// Server.MaxFrame below the default lowers the chunk size: the agent
+// announced it, so the negotiated max-frame-size is that.
+func TestBodyStreamHonoursMaxFrame(t *testing.T) {
+	body := pattern(10000)
+	v := &Verdict{Action: "allow", BodyStream: true, ReqBody: body}
+	a, ch, _ := tapConn(t, &Server{Handler: fixedVerdict(v),
+		MaxFrame: 4096})
+	send(t, a, streamNotify(1, "http-request", 0))
+	frames := sidFrames(t, a, ch, 1)
+	checkStreamed(t, frames, body, 4096)
+	if len(frames) != 4 {
+		t.Fatalf("%d frames, want VERDICT + 3 BODY", len(frames))
+	}
+}
+
+// Server.MaxFrame above the default is clamped to the engine's
+// max-frame-size (here none announced: DefaultMaxFrame). A cap below
+// the SPEC minimum, minMaxFrame, is raised to it for the chunk budget:
+// the engine fails such a handshake, so no stream ever comes on it.
+func TestBodyStreamFrameCapBounds(t *testing.T) {
+	for _, tc := range []struct{ maxFrame, limit int }{
+		{65536, DefaultMaxFrame}, {512, minMaxFrame},
+	} {
+		t.Run(fmt.Sprint(tc.maxFrame), func(t *testing.T) {
+			// exactly two full frames at sid 1, fid 1 and 2
+			n := 2 * (tc.limit - frameLenOf(1, 1, 0))
+			body := pattern(n)
+			v := &Verdict{Action: "allow", BodyStream: true,
+				ReqBody: body}
+			a, ch, _ := tapConn(t, &Server{Handler: fixedVerdict(v),
+				MaxFrame: uint32(tc.maxFrame)})
+			send(t, a, streamNotify(1, "http-request", 0))
+			frames := sidFrames(t, a, ch, 1)
+			checkStreamed(t, frames, body, tc.limit)
+			if len(frames) != 3 {
+				t.Fatalf("%d frames, want VERDICT + 2 BODY", len(frames))
+			}
+			for _, f := range frames[1:] {
+				if frameLen(f) != tc.limit {
+					t.Fatalf("BODY fid %d is %d bytes, want cap %d",
+						f.FID, frameLen(f), tc.limit)
+				}
+			}
+		})
+	}
+}
+
+// The chunks follow the conn's negotiated max-frame-size, the smaller
+// of the ENGINE_HELLO value and Server.MaxFrame, below and above the
+// 16384 default alike: every BODY frame but the last is exactly that
+// cap, and none exceeds it.
+func TestBodyStreamNegotiatedCap(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		engine Value
+		own    uint32
+		limit  int
+	}{
+		{"engine-4096", uint64(4096), 0, 4096},
+		{"own-2048", uint64(65536), 2048, 2048},
+		{"engine-65536", uint64(65536), 65536, 65536},
+		{"engine-32768-own-65536", uint64(32768), 65536, 32768},
+		{"own-default", uint64(65536), 0, DefaultMaxFrame},
+		{"engine-absent", nil, 65536, DefaultMaxFrame},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// two full frames at fid 1 and 2, then one byte
+			body := pattern(2*(tc.limit-frameLenOf(1, 1, 0)) + 1)
+			srv := &Server{MaxFrame: tc.own, Handler: fixedVerdict(
+				&Verdict{Action: "allow", BodyStream: true,
+					ResBody: body})}
+			a, ch := capConnMax(t, srv, tc.engine, 1<<20)
+			send(t, a, streamNotify(1, "http-response", 0))
+			frames := sidFrames(t, a, ch, 1)
+			checkStreamed(t, frames, body, tc.limit)
+			if len(frames) != 4 {
+				t.Fatalf("%d frames, want VERDICT + 3 BODY", len(frames))
+			}
+			for _, f := range frames[1:3] {
+				if frameLen(f) != tc.limit {
+					t.Fatalf("BODY fid %d is %d bytes, want cap %d",
+						f.FID, frameLen(f), tc.limit)
+				}
+			}
+		})
+	}
+}
+
+// An oversize body-stream VERDICT degrades like any other: an allow
+// that fits once Reason is dropped still streams its body; one that
+// still does not fit becomes the agent-error deny, with FIN and no
+// BODY frames after it.
+func TestBodyStreamOversizeVerdict(t *testing.T) {
+	big := strings.Repeat("x", DefaultMaxFrame)
+	body := pattern(3 * DefaultMaxFrame)
+	t.Run("reason-dropped", func(t *testing.T) {
+		srv := &Server{Handler: fixedVerdict(&Verdict{Action: "allow",
+			BodyStream: true, ReqBody: body, Reason: big})}
+		a, ch, _ := tapConn(t, srv)
+		send(t, a, streamNotify(1, "http-request", 0))
+		frames := sidFrames(t, a, ch, 1)
+		checkStreamed(t, frames, body, DefaultMaxFrame)
+		if hasField(verdictPairs(t, frames[0]), "reason") {
+			t.Fatal("reason kept in the degraded VERDICT")
+		}
+		if srv.OversizeVerdicts() != 1 {
+			t.Fatalf("OversizeVerdicts = %d, want 1",
+				srv.OversizeVerdicts())
+		}
+	})
+	t.Run("agent-error", func(t *testing.T) {
+		srv := &Server{Handler: fixedVerdict(&Verdict{Action: "allow",
+			BodyStream: true, ReqBody: body,
+			SetHeaders: map[string]string{"x-big": big}})}
+		a, ch, _ := tapConn(t, srv)
+		send(t, a, streamNotify(1, "http-request", 0))
+		frames := sidFrames(t, a, ch, 1)
+		if len(frames) != 1 || frames[0].Flags != FlagFin ||
+			!isAgentError(t, frames[0]) {
+			t.Fatalf("%d frames, first flags %#x: want one agent-error "+
+				"VERDICT with FIN", len(frames), frames[0].Flags)
+		}
+		if srv.OversizeVerdicts() != 1 {
+			t.Fatalf("OversizeVerdicts = %d, want 1",
+				srv.OversizeVerdicts())
+		}
+	})
+}
+
+// The chunk budget counts the sid and fid varints: a sid of two or
+// three varint bytes (the engine's sids pass 127 after 64 streams on a
+// conn) leaves that much less room, so a body of exactly the budget is
+// one frame of exactly the cap, and one byte more is two frames.
+func TestBodyStreamBudgetCountsSidVarint(t *testing.T) {
+	const limit = DefaultMaxFrame
+	for _, sid := range []uint64{129, 16385} {
+		budget := limit - frameLenOf(sid, 1, 0)
+		for _, n := range []int{budget, budget + 1} {
+			t.Run(fmt.Sprintf("%d/%d", sid, n), func(t *testing.T) {
+				body := pattern(n)
+				v := &Verdict{Action: "allow", BodyStream: true,
+					ReqBody: body}
+				a, ch, _ := tapConn(t, &Server{Handler: fixedVerdict(v)})
+				send(t, a, streamNotify(sid, "http-request", 0))
+				frames := sidFrames(t, a, ch, sid)
+				checkStreamed(t, frames, body, limit)
+				if n == budget && (len(frames) != 2 ||
+					frameLen(frames[1]) != limit) {
+					t.Fatalf("%d frames, want one BODY of cap %d",
+						len(frames), limit)
+				}
+				if n == budget+1 && len(frames) != 3 {
+					t.Fatalf("%d frames, want 2 BODY", len(frames))
+				}
+			})
+		}
+	}
+}
+
+// The chunk budget shrinks by one byte once the fid needs a two-byte
+// varint (fid 128 on): with the smallest cap a body spans ~140 frames,
+// every one but the last exactly the cap.
+func TestBodyStreamBudgetCountsFidVarint(t *testing.T) {
+	const limit = minMaxFrame
+	body := pattern(140 * 1000)
+	v := &Verdict{Action: "allow", BodyStream: true, ReqBody: body}
+	a, ch, _ := tapConn(t, &Server{Handler: fixedVerdict(v),
+		MaxFrame: limit})
+	send(t, a, streamNotify(1, "http-request", 0))
+	frames := sidFrames(t, a, ch, 1)
+	checkStreamed(t, frames, body, limit)
+	if len(frames) < 130 {
+		t.Fatalf("%d frames, want fids past 127", len(frames))
+	}
+	for _, f := range frames[1 : len(frames)-1] {
+		want := limit - frameLenOf(1, f.FID, 0)
+		if len(f.Payload) != want {
+			t.Fatalf("BODY fid %d carries %d bytes, want %d", f.FID,
+				len(f.Payload), want)
+		}
+	}
+}
+
+// An early verdict streams the same way.
+func TestBodyStreamEarlyVerdict(t *testing.T) {
+	body := pattern(40000)
+	v := &Verdict{Action: "allow", BodyStream: true, ReqBody: body}
+	a, ch, _ := tapConn(t, &Server{Handler: earlyFixed{v}})
+	send(t, a, streamNotify(1, "http-request", FlagNotifyHasBody))
+	checkStreamed(t, sidFrames(t, a, ch, 1), body, DefaultMaxFrame)
+}
+
+type earlyFixed struct{ v *Verdict }
+
+func (earlyFixed) Handle(context.Context, *Request) (*Verdict, error) {
+	return Deny(500, "should not run"), nil
+}
+
+func (h earlyFixed) EarlyVerdict(context.Context, *Request) (*Verdict,
+	error) {
+	return h.v, nil
+}
+
+// Without BodyStream a verdict encodes as before: one VERDICT with FIN,
+// the body fields inline.
+func TestVerdictWithoutBodyStreamUnchanged(t *testing.T) {
+	args := ""
+	v := &Verdict{Action: "allow", ReqBody: []byte("rb"),
+		ResBody: []byte{}, ReqArgs: &args, Reason: "x", Score: 3,
+		SetHeaders: map[string]string{"a": "b"}}
+	want, err := v.marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, ch, _ := tapConn(t, &Server{Handler: fixedVerdict(v)})
+	send(t, a, streamNotify(1, "http-request", 0))
+	frames := sidFrames(t, a, ch, 1)
+	if len(frames) != 1 {
+		t.Fatalf("%d frames, want one VERDICT", len(frames))
+	}
+	f := frames[0]
+	if f.Type != FrameVerdict || f.Flags != FlagFin || f.FID != 0 ||
+		!bytes.Equal(f.Payload, want) {
+		t.Fatalf("VERDICT %+v differs from the plain encoding", f)
+	}
+}
+
+// BodyStream with a nil body field is a handler bug: answered like a
+// failed callback (deny 500, never ABORT) and logged.
+func TestBodyStreamNilBodyIsAgentError(t *testing.T) {
+	for _, kind := range []string{"http-request", "http-response"} {
+		t.Run(kind, func(t *testing.T) {
+			v := &Verdict{Action: "allow", BodyStream: true}
+			// the other kind's field does not count
+			if kind == "http-request" {
+				v.ResBody = []byte("x")
+			} else {
+				v.ReqBody = []byte("x")
+			}
+			logs := &lockedBuf{}
+			a, ch, _ := tapConn(t, &Server{Handler: fixedVerdict(v),
+				Logger: log.New(logs, "", 0)})
+			send(t, a, streamNotify(1, kind, 0))
+			frames := sidFrames(t, a, ch, 1)
+			if len(frames) != 1 || frames[0].Flags != FlagFin {
+				t.Fatalf("frames %+v, want one VERDICT with FIN", frames)
+			}
+			if !isAgentError(t, frames[0]) {
+				t.Fatal("not Deny(500, \"agent error\")")
+			}
+			if !strings.Contains(logs.String(), "body-stream") {
+				t.Fatalf("no log line: %q", logs.String())
+			}
+		})
+	}
+}
+
+// Where the engine reads no BODY frames — an async step, or a verdict
+// other than allow — the flag and the stream kind's body field are
+// dropped, so a large body never lands inline in the VERDICT.
+func TestBodyStreamDroppedWhereNotStreamed(t *testing.T) {
+	big := pattern(1 << 20)
+	for _, tc := range []struct {
+		name  string
+		kind  string
+		flags uint32
+		v     Verdict
+	}{
+		{"async request", "http-request", FlagNotifyAsync,
+			Verdict{Action: "allow", BodyStream: true, ReqBody: big}},
+		{"response tap", "http-response",
+			FlagNotifyAsync | FlagNotifyHasBody,
+			Verdict{Action: "allow", BodyStream: true, ResBody: big}},
+		{"deny request", "http-request", 0,
+			Verdict{Action: "deny", Status: 403, BodyStream: true,
+				ReqBody: big}},
+		{"redirect response", "http-response", 0,
+			Verdict{Action: "redirect", Location: "/x",
+				BodyStream: true, ResBody: big}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v := tc.v
+			a, ch, _ := tapConn(t, &Server{Handler: fixedVerdict(&v)})
+			send(t, a, streamNotify(1, tc.kind, tc.flags))
+			if tc.flags&FlagNotifyHasBody != 0 {
+				// a tap copies the body; Handle runs at LAST
+				send(t, a, &Frame{Type: FrameBody,
+					Flags: FlagBodyLast, SID: 1, Payload: []byte("b")})
+			}
+			frames := sidFrames(t, a, ch, 1)
+			if len(frames) != 1 || frames[0].Flags != FlagFin {
+				t.Fatalf("%d frames, want one VERDICT with FIN",
+					len(frames))
+			}
+			pairs := verdictPairs(t, frames[0])
+			for _, name := range []string{"body-stream", "req-body",
+				"res-body"} {
+				if hasField(pairs, name) {
+					t.Fatalf("VERDICT carries %s", name)
+				}
+			}
+			if a, _ := PairsGet(pairs, "action"); a != tc.v.Action {
+				t.Fatalf("action %v, want %s", a, tc.v.Action)
+			}
+			if frameLen(frames[0]) > DefaultMaxFrame {
+				t.Fatalf("VERDICT %d bytes > cap", frameLen(frames[0]))
+			}
+		})
+	}
+}
+
+// Two streams replacing at once on one conn: each verdict's frames go
+// out as one batch, so a sid's frames are contiguous, in order and
+// complete, and nothing follows them.
+func TestBodyStreamConcurrentStreams(t *testing.T) {
+	bodies := map[string][]byte{"a": pattern(300000),
+		"b": bytes.Repeat([]byte("z"), 200000)}
+	var ready sync.WaitGroup
+	ready.Add(2)
+	h := HandlerFunc(func(_ context.Context, r *Request) (*Verdict, error) {
+		ready.Done()
+		ready.Wait()
+		return &Verdict{Action: "allow", BodyStream: true,
+			ReqBody: bodies[r.Get("id")]}, nil
+	})
+	a, ch, _ := tapConn(t, &Server{Handler: h})
+	send(t, a, idNotify(1, 0, "a"))
+	send(t, a, idNotify(3, 0, "b"))
+	per := map[uint64][]Frame{}
+	var order []uint64 // sid of each run of frames
+	done := 0
+	for done < 2 {
+		select {
+		case f, ok := <-ch:
+			if !ok {
+				t.Fatal("conn closed")
+			}
+			per[f.SID] = append(per[f.SID], f)
+			if len(order) == 0 || order[len(order)-1] != f.SID {
+				order = append(order, f.SID)
+			}
+			if f.Type == FrameBody && f.Flags&FlagBodyLast != 0 {
+				done++
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timeout")
+		}
+	}
+	if len(order) != 2 {
+		t.Fatalf("frames of sids %v interleave", order)
+	}
+	settle(t, a, ch, 1, 3)
+	checkStreamed(t, per[1], bodies["a"], DefaultMaxFrame)
+	checkStreamed(t, per[3], bodies["b"], DefaultMaxFrame)
+}
+
 // ---------- frame cap: every agent frame fits the negotiated cap ----------
 
 // frameLen is a frame's frame-len as the engine measures it: the bytes
@@ -1720,6 +2305,14 @@ func frameLen(f Frame) int {
 func capConn(t *testing.T, srv *Server, engineMax Value) (net.Conn,
 	<-chan Frame) {
 	t.Helper()
+	return capConnMax(t, srv, engineMax, DefaultMaxFrame)
+}
+
+// capConnMax is capConn reading frames of up to readMax bytes: an
+// engine that announced a max-frame-size above 16384.
+func capConnMax(t *testing.T, srv *Server, engineMax Value,
+	readMax uint32) (net.Conn, <-chan Frame) {
+	t.Helper()
 	a, b := net.Pipe()
 	go srv.serveConn(b)
 	t.Cleanup(func() { a.Close() })
@@ -1732,7 +2325,7 @@ func capConn(t *testing.T, srv *Server, engineMax Value) (net.Conn,
 	readThrough(t, a, FrameAgentHello)
 	a.SetReadDeadline(time.Time{})
 	ch := make(chan Frame, 64)
-	go drainConn(a, ch)
+	go drainConnMax(a, ch, readMax)
 	return a, ch
 }
 
@@ -2050,7 +2643,7 @@ func TestVerdictFrameCapLogThrottled(t *testing.T) {
 		go drainConn(a, ch)
 		wq := newWriteQueue(b)
 		for _, sid := range sids {
-			srv.sendVerdict(wq, sid, vs[sid])
+			srv.sendVerdict(wq, sid, &Request{}, vs[sid])
 		}
 		wq.close()
 		b.Close()

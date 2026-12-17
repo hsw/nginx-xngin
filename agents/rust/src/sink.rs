@@ -48,9 +48,11 @@
 //! | async request step | logged by the engine (`$xngin_action`, `$xngin_reason`, ...); releases the stream, not enforced | an `allow` with reason `sink-failed`, so `$xngin_reason` tells it from a clean scan |
 //! | response tap | acts as [`Flow::Stop`]: the engine ignores a tap verdict's fields | see [Response taps](#response-taps) |
 //!
-//! A blocking or async-step sink ends with exactly one frame, a VERDICT
-//! or an ABORT, on whatever BODY frame it ends, `LAST` included, unless
-//! the engine or the connection ends the stream first:
+//! A blocking or async-step sink ends with one frame, a VERDICT or an
+//! ABORT, on whatever BODY frame it ends, `LAST` included, unless the
+//! engine or the connection ends the stream first; the one exception is
+//! a `body_stream` allow on a blocking stream, whose VERDICT is followed
+//! by the streamed body's BODY frames:
 //!
 //! | how the sink ends | frame sent | `finish` called |
 //! |---|---|---|
@@ -58,7 +60,7 @@
 //! | [`Flow::Stop`] | a plain `allow` | no |
 //! | [`Flow::Verdict`] | that verdict | no |
 //! | a panic in `body_sink`, `chunk`, `finish` or the sink's `Drop` | ABORT on a blocking stream, the `sink-failed` `allow` on an async step | - |
-//! | a verdict with `body_stream` set | ABORT on a blocking stream; on an async step that verdict without the flag | - |
+//! | a verdict with `body_stream` set | on a blocking stream an `allow` goes out, then its streamed body as BODY frames (deny 500 "agent error" when that body is `None`); any other action, and an async step, go out without the flag and the streamed field (`req_body`/`res_body`) | - |
 //! | engine ABORT, a repeated NOTIFY on the stream id, a closed connection, DISCON | nothing | no |
 //!
 //! The stream's later BODY frames are dropped. Put abort handling in
@@ -68,12 +70,16 @@
 //!   a panic in its `Drop` replaces the verdict it gave with a failed
 //!   sink's frame. On an ending that sends nothing, a `Drop` panic sends
 //!   nothing either.
-//! - **`body_stream` is unsupported.** A sink has no way to send the BODY
-//!   frames a `body_stream` verdict announces (SPEC §4.3), so on a
-//!   blocking stream the SDK fails the stream instead of leaving the
-//!   engine to wait for them until `xngin_timeout`. An async step's
-//!   engine reads no BODY frames: the SDK sends the verdict without the
-//!   flag, and its log fields are kept.
+//! - **`body_stream`.** A sink's `body_stream` verdict follows the
+//!   rules of [`Verdict::body_stream`](crate::Verdict::body_stream): on
+//!   a blocking stream the SDK sends an `allow` VERDICT, then `req_body`
+//!   (an `http-request`) or `res_body` (a held `http-response`) as BODY
+//!   frames, `LAST` on the final one; with that field `None` it answers
+//!   deny 500 "agent error", as the engine would otherwise wait for
+//!   frames that never come until `xngin_timeout`. Another action, and
+//!   any verdict on an async step, whose engine reads no BODY frames,
+//!   goes out without the flag and without the streamed field; its log
+//!   fields are kept.
 //! - **A panic may run twice.** After an agent ABORT the engine retries
 //!   the stream once, on any ready connection (the same one too), when
 //!   it already holds the whole body; mid-body it applies `xngin_fail`
