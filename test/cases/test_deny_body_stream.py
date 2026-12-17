@@ -1190,26 +1190,34 @@ def test_res_client_gone_mid_page(stack, raw_backend, up):
     upstream still sending, nginx sees the close: 499, the stream is
     ABORTed.  With the upstream done, nothing reads the client conn
     until the answer: the page (or its failure) goes out to the closed
-    conn.  Either way no crash and the worker serves on"""
+    conn.  Either way no crash and the worker serves on.
+
+    live: the close must be the only way out.  The page never ends (no
+    LAST, the timeout far off) and the upstream outlives any test
+    stall; a page that could end races the close: on a slow runner it
+    ended first and went out (403) before the client left"""
     if up == "live":
         pieces = 8
         be = raw_backend({"/r/cg": slow_handler(
             LIVE_RES_HEAD,
-            [b"z" * (LIVE_RES_TOTAL // pieces)] * pieces, 0.4)})
+            [b"z" * (LIVE_RES_TOTAL // pieces)] * pieces, 2.0)})
         blocks = xloc("/r/", f"proxy_pass http://{be.addr};",
-                      timeout="3s").replace("xngin_res_body_max 64k;",
-                                            "xngin_res_body_max 1m;")
+                      timeout="30s").replace("xngin_res_body_max 64k;",
+                                             "xngin_res_body_max 1m;")
         loc, uri = RES_BLOCKS + blocks, b"/r/cg"
+        behavior = {"stream_body_size": PAGE_LEN,
+                    "stream_stop_before_last": True}
     else:
         loc, uri = RES_BLOCKS, b"/r"
-    behavior = {"stream_body_size": PAGE_LEN, "stream_gap_ms": 600}
+        behavior = {"stream_body_size": PAGE_LEN, "stream_gap_ms": 600}
     s = stack(agents_rules=[_res_rules(behavior, early=True)],
               loglevel="info", loc_blocks=loc,
               loc_extra="xngin_response on;").start()
     a0 = s.agents[0].fresh_stats().get("aborts", 0)
     c = socket.create_connection(("127.0.0.1", s.listen_port), timeout=3)
     c.sendall(b"GET " + uri + b" HTTP/1.1\r\nHost: a\r\n\r\n")
-    _verdict_sent(s)
+    # the request's allow, then the response deny: the page is due
+    _verdict_sent(s, 2)
     c.close()
     if up == "live":
         _logged(s, 499, "")
