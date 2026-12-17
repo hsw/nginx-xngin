@@ -22,9 +22,6 @@
 
 #define XNAP_CH_CAP  65536
 
-/* rendered quic-tps id list, bytes (cut at a whole id) */
-#define XNAP_QUIC_TPS_CAP  512
-
 /* JA4one drops the "dynamic" extensions that vary between fresh and
    resumed handshakes: pre_shared_key (0x0029) and padding (0x0015) */
 #define XNAP_JA4_EXT_PSK   0x0029
@@ -1225,6 +1222,19 @@ ngx_http_xngin_quic_tp(ngx_connection_t *c, ngx_http_xngin_hello_t *h)
         p += n;
     }
 }
+
+
+#if (XNGIN_FUZZ)
+
+/* test/fuzz/module/fuzz_ja4.c: the transport-parameter walk over a
+   hello's ch_raw */
+void
+ngx_http_xngin_fuzz_quic_tp(ngx_connection_t *c, ngx_http_xngin_hello_t *h)
+{
+    ngx_http_xngin_quic_tp(c, h);
+}
+
+#endif
 
 
 #if (NGX_QUIC_OPENSSL_COMPAT)

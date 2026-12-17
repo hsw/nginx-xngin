@@ -77,6 +77,16 @@ def test_ipv6_unknown_nexthdr_declined():
     assert ja4t.compute_ja4t(pkt) is None
 
 
+def test_ipv6_direct_tcp_truncated_declined():
+    """next header TCP straight after the fixed header: a 40-59 byte
+    packet has no room for the 20-byte TCP header (the module declines)."""
+    pkt = ja4t.mk_syn(v6=True)
+    assert len(pkt) == 60
+    for n in (40, 50, 59):
+        assert ja4t.compute_ja4t(pkt[:n]) is None
+    assert ja4t.compute_ja4t(pkt) == "65535_00_00_00"
+
+
 def test_truncated():
     assert ja4t.compute_ja4t(b"\x45" + b"\x00" * 10) is None
     pkt = ja4t.mk_syn()

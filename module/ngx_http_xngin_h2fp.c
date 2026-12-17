@@ -47,7 +47,6 @@
 #define XNAP_FP_SET_CAP  512    /* settings "id:val,..." text */
 #define XNAP_FP_HBLK_CAP 65536  /* assembled header block cap */
 #define XNAP_FP_PRI_CAP  256    /* "sid:excl:dep:weight,..." text */
-#define XNAP_FP_ORD_CAP  128    /* "m,a,s,p" text */
 #define XNAP_FP_H3_CTRL_CAP 128 /* post-SETTINGS control frame types */
 #define XNAP_FP_H3_UNI_CAP  128 /* unidirectional stream types */
 #define XNAP_FP_MAX_SETTINGS   32
@@ -570,6 +569,8 @@ ngx_http_xngin_h3_agg_done(ngx_http_xngin_h2fp_t *agg)
     u_char             *p, *q;
     u_char              qpack[96], huff[16];
     size_t              len, qlen, hlen;
+    int64_t             base;
+    uint64_t            mag;
     ngx_connection_t   *c;
 
     if (agg->done || agg->agg_conn == NULL) {
@@ -582,9 +583,15 @@ ngx_http_xngin_h3_agg_done(ngx_http_xngin_h2fp_t *agg)
         qpack[0] = 'u';
         qlen = 1;
     } else {
+        /* the Base offset goes out as sign and magnitude: %L negates
+           a negative value, which overflows at INT64_MIN (where
+           ngx_http_xngin_qpack_delta_base saturates) */
+        base = agg->qpack_delta_base;
+        mag = base < 0 ? 0 - (uint64_t) base : (uint64_t) base;
+
         q = ngx_snprintf(qpack, sizeof(qpack),
-                         "%uL:%L:%uD:%uD:%uD:%uD:%uD:%uD",
-                         agg->qpack_eric, agg->qpack_delta_base,
+                         "%uL:%s%uL:%uD:%uD:%uD:%uD:%uD:%uD",
+                         agg->qpack_eric, base < 0 ? "-" : "", mag,
                          (uint32_t) agg->qpack_dyn,
                          agg->qpack_indexed, agg->qpack_name_ref,
                          agg->qpack_literal, agg->qpack_post_indexed,
@@ -1069,8 +1076,10 @@ ngx_http_xngin_h2fp_feed(ngx_connection_t *c, ngx_http_xngin_h2fp_t *f)
         return;
     }
 
-    while (f->pos < f->len && f->state != XFPS_DONE
-           && f->state != XFPS_BAD)
+    /* a zero-length payload is complete as soon as its frame header
+       is: run XFPS_PAY even when the read ended right at that header */
+    while ((f->pos < f->len || (f->state == XFPS_PAY && f->need == 0))
+           && f->state != XFPS_DONE && f->state != XFPS_BAD)
     {
         if (f->state == XFPS_PREFACE) {
             while (f->pos < f->len && f->pos < sizeof(preface) - 1) {
@@ -1448,6 +1457,113 @@ ngx_http_xngin_h3_stream(ngx_connection_t *c, ngx_http_xngin_h2fp_t *f)
 }
 
 
+#if (NGX_QUIC || XNGIN_FUZZ)
+
+/* tee QUIC stream conn `c` of session conn `pc`: the stream's
+   fingerprint state starts at `state` and aggregates on the session
+   conn's ctx.  NGX_DECLINED when the stream can add nothing: the
+   aggregate completed, or a request stream (`bidi`) after the first
+   HEADERS.  Uni streams stay tee'd until the aggregate completes:
+   stream-type ordering and post-SETTINGS control frames arrive exactly
+   there */
+static ngx_int_t
+ngx_http_xngin_h3_tee(ngx_connection_t *c, ngx_connection_t *pc,
+    ngx_uint_t bidi, ngx_uint_t state)
+{
+    ngx_http_xngin_h2fp_t  *f, *agg;
+
+    agg = ngx_http_xngin_h2fp_find(pc);
+    if (agg != NULL && (agg->done || (bidi && agg->seen_headers))) {
+        return NGX_DECLINED;
+    }
+
+    f = ngx_http_xngin_h2fp_new(c, XNFP_H3S);
+    agg = ngx_http_xngin_h2fp_new(pc, XNFP_H3A);
+    if (f == NULL || agg == NULL) {
+        return NGX_ERROR;
+    }
+
+    agg->agg_conn = pc;
+    f->agg = agg;
+    f->state = state;
+
+    if (ngx_http_xngin_h2fp_buf(c, f, XNAP_FP_H3_CAP) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
+    if (c->recv != ngx_http_xngin_h2fp_recv) {
+        f->saved = c->recv;
+        c->recv = ngx_http_xngin_h2fp_recv;
+    }
+
+    return NGX_OK;
+}
+
+#endif
+
+
+#if (XNGIN_FUZZ)
+
+/* ---------- test/fuzz/module/fuzz_h2fp.c entry points ---------- */
+
+/* HPACK-lite over one header block: the pseudo-header order */
+void
+ngx_http_xngin_fuzz_hpack(ngx_connection_t *c, u_char *p, size_t len,
+    ngx_str_t *ord)
+{
+    ngx_http_xngin_h2fp_t  *f;
+
+    ngx_str_null(ord);
+
+    f = ngx_pcalloc(c->pool, sizeof(ngx_http_xngin_h2fp_t));
+    if (f == NULL) {
+        return;
+    }
+
+    ngx_http_xngin_hpack(f, p, p + len);
+
+    ord->data = f->ord;
+    ord->len = f->ord_len;
+}
+
+
+/* QPACK-lite over one field section, rendered as an h3 fingerprint of
+   a session with no SETTINGS: "|||<qpack>|<order>|<huff>" */
+ngx_str_t *
+ngx_http_xngin_fuzz_qpack(ngx_connection_t *c, u_char *p, size_t len,
+    ngx_uint_t trunc)
+{
+    ngx_http_xngin_h2fp_t  *agg;
+
+    agg = ngx_pcalloc(c->pool, sizeof(ngx_http_xngin_h2fp_t));
+    if (agg == NULL) {
+        return NULL;
+    }
+
+    agg->agg_conn = c;
+
+    ngx_http_xngin_qpack(agg, p, p + len, trunc);
+    ngx_http_xngin_h3_agg_done(agg);
+
+    return &agg->fp;
+}
+
+
+/* the QUIC branch of ngx_http_xngin_ls_handler for stream conn `c` of
+   session conn `pc`, without a quic stream object: h3_stream cannot
+   tell a request stream from its id, so `bidi` starts at its frames,
+   a unidirectional one at its type */
+ngx_int_t
+ngx_http_xngin_fuzz_h3_attach(ngx_connection_t *c,
+    ngx_connection_t *pc, ngx_uint_t bidi)
+{
+    return ngx_http_xngin_h3_tee(c, pc, bidi,
+                                 bidi ? XFPS_HDR : XFPS_H3_TYPE);
+}
+
+#endif /* XNGIN_FUZZ */
+
+
 /* ---------- ls->handler swap ---------- */
 
 static void
@@ -1472,38 +1588,16 @@ ngx_http_xngin_ls_handler(ngx_connection_t *c)
     if (c->listening->quic) {
         if (c->quic && (w == NULL || w->tee)) {
             /* stream conn: tee the quic stream recv; the fingerprint
-               aggregates on the session conn's pool ctx */
-            ngx_http_xngin_h2fp_t  *f, *agg;
-            ngx_connection_t       *pc;
-            ngx_quic_stream_t      *qs = c->quic;
+               aggregates on the session conn's pool ctx.  h3_stream
+               sends a request stream from XFPS_H3_TYPE straight to its
+               frames */
+            ngx_uint_t          bidi;
+            ngx_quic_stream_t  *qs = c->quic;
 
-            pc = qs->parent;
-            agg = pc ? ngx_http_xngin_h2fp_find(pc) : NULL;
-
-            /* later request streams contribute nothing after the first
-               HEADERS.  Uni streams stay tee'd until the aggregate
-               completes: stream-type ordering and post-SETTINGS control
-               frames arrive exactly there */
-            if (agg != NULL
-                && (agg->done
-                    || (!(qs->id & NGX_QUIC_STREAM_UNIDIRECTIONAL)
-                        && agg->seen_headers)))
-            {
-                goto next;
-            }
-
-            f = ngx_http_xngin_h2fp_new(c, XNFP_H3S);
-            agg = pc ? ngx_http_xngin_h2fp_new(pc, XNFP_H3A) : NULL;
-            if (f && agg) {
-                agg->agg_conn = pc;
-                f->agg = agg;
-                f->state = XFPS_H3_TYPE;
-                if (ngx_http_xngin_h2fp_buf(c, f, XNAP_FP_H3_CAP) == NGX_OK
-                    && c->recv != ngx_http_xngin_h2fp_recv)
-                {
-                    f->saved = c->recv;
-                    c->recv = ngx_http_xngin_h2fp_recv;
-                }
+            if (qs->parent) {
+                bidi = !(qs->id & NGX_QUIC_STREAM_UNIDIRECTIONAL);
+                (void) ngx_http_xngin_h3_tee(c, qs->parent, bidi,
+                                             XFPS_H3_TYPE);
             }
         }
         /* c->quic == NULL: the session conn itself — datagram-level
@@ -1521,10 +1615,6 @@ ngx_http_xngin_ls_handler(ngx_connection_t *c)
         }
 #endif
     }
-
-#if (NGX_QUIC)
-next:
-#endif
 
     if (handler) {
         handler(c);

@@ -17,8 +17,6 @@
 
 #include <netinet/in.h>
 
-#define XNAP_JA4T_MAX_KINDS   40
-
 /* ipv6 extension header types we can step over */
 #ifndef IPPROTO_HOPOPTS
 #define IPPROTO_HOPOPTS   0
@@ -171,14 +169,13 @@ ngx_http_xngin_ja4t_parse(u_char *pkt, size_t len, ngx_pool_t *pool,
         opt += olen;
     }
 
-    /* win(5)+_+kinds(<=160)+_+mss(5)+_+wscale(3), slack for seps */
-    out->data = ngx_pnalloc(pool, 32 + XNAP_JA4T_MAX_KINDS * 4);
+    out->data = ngx_pnalloc(pool, XNAP_JA4T_CAP);
     if (out->data == NULL) {
         return NGX_ERROR;
     }
 
     p = out->data;
-    last = p + 32 + XNAP_JA4T_MAX_KINDS * 4;
+    last = p + XNAP_JA4T_CAP;
 
     p = ngx_slprintf(p, last, "%ud_", win);
 

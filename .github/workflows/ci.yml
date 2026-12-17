@@ -343,6 +343,35 @@ jobs:
                    | sed 's/-fno-sanitize=nonnull-attribute//')
           rm -f objs/addon/module/*.o objs/ngx_http_xngin_module.so
           make -f objs/Makefile modules CFLAGS="$cflags"
+      # Module parser fuzz harnesses (test/fuzz/README.md): replay the
+      # committed corpus and run the differential against the Python
+      # oracles, no mutation. libFuzzer needs clang, and gcc's
+      # sanitizer runtime does not mix with clang's: a separate clang
+      # tree. Before "ASan options": its log_path would hide a report.
+      - name: module fuzz harnesses (corpus replay, differential)
+        run: |
+          sudo apt-get install -y clang
+          v=$(clang -dumpversion | cut -d. -f1)
+          sudo apt-get install -y "libclang-rt-$v-dev"
+          mkdir nginx-fuzz
+          curl -fsSL https://nginx.org/download/nginx-1.31.8.tar.gz \
+            | tar xz -C nginx-fuzz --strip-components=1
+          cd nginx-fuzz
+          ./configure --with-cc=clang \
+                      --with-http_ssl_module --with-http_v2_module \
+                      --with-http_v3_module \
+                      --with-cc-opt='-fsanitize=address,undefined -fno-sanitize=alignment,nonnull-attribute -DNGX_DEBUG_PALLOC=1 -fno-omit-frame-pointer -g' \
+                      --with-ld-opt='-fsanitize=address,undefined'
+          make -j"$(nproc)" -f objs/Makefile binary
+          fz=$GITHUB_WORKSPACE/test/fuzz/module
+          "$fz/build.sh" .
+          # <target>:<rounds of generated inputs>
+          for tr in ja4t:5000 ja4:5000 h2fp:1000 xnap:5000; do
+            t=${tr%%:*}
+            objs/xngin-fuzz/fuzz_$t -runs=0 "$fz/seeds/$t"
+            python3 "$fz/${t}_diff.py" objs/xngin-fuzz/fuzz_$t \
+              --corpus "$fz/seeds/$t" --random "${tr#*:}"
+          done
       - run: pip install pytest pytest-xdist brotli zstandard h2
       # example agents: see the integration job
       - uses: ./.github/actions/example-agents
