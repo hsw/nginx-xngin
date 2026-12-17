@@ -50,9 +50,11 @@
 //!
 //! A blocking or async-step sink ends with one frame, a VERDICT or an
 //! ABORT, on whatever BODY frame it ends, `LAST` included, unless the
-//! engine or the connection ends the stream first; the one exception is
+//! engine or the connection ends the stream first; the exceptions are
 //! a `body_stream` allow on a blocking stream, whose VERDICT is followed
-//! by the streamed body's BODY frames:
+//! by the streamed body's BODY frames, and a deny on a blocking stream
+//! whose `body` does not fit the VERDICT frame, streamed the same way as
+//! the deny page (see [`Verdict`]):
 //!
 //! | how the sink ends | frame sent | `finish` called |
 //! |---|---|---|
@@ -61,6 +63,7 @@
 //! | [`Flow::Verdict`] | that verdict | no |
 //! | a panic in `body_sink`, `chunk`, `finish` or the sink's `Drop` | ABORT on a blocking stream, the `sink-failed` `allow` on an async step | - |
 //! | a verdict with `body_stream` set | on a blocking stream an `allow` goes out, then its streamed body as BODY frames (deny 500 "agent error" when that body is `None`); any other action, and an async step, go out without the flag and the streamed field (`req_body`/`res_body`) | - |
+//! | a deny whose `body` does not fit the VERDICT frame | on a blocking stream the deny goes out without `body`, flagged `body-stream`, then the `body` as BODY frames, `LAST` and FIN on the final one; on an async step, or when it still does not fit without its `body`, it is cut to its `action` and `status` | - |
 //! | engine ABORT, a repeated NOTIFY on the stream id, a closed connection, DISCON | nothing | no |
 //!
 //! The stream's later BODY frames are dropped. Put abort handling in

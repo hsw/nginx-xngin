@@ -1838,6 +1838,23 @@ func hasField(pairs []Pair, name string) bool {
 // LAST|FIN on the last one, each within cap, concatenating to body.
 func checkStreamed(t *testing.T, frames []Frame, body []byte, limit int) {
 	t.Helper()
+	checkStreamedAs(t, frames, body, limit, "allow")
+}
+
+// checkPage is checkStreamed for a streamed deny page: the VERDICT is a
+// deny and carries no body either.
+func checkPage(t *testing.T, frames []Frame, body []byte, limit int) {
+	t.Helper()
+	checkStreamedAs(t, frames, body, limit, "deny")
+	if hasField(verdictPairs(t, frames[0]), "body") {
+		t.Fatal("VERDICT inlines the streamed page")
+	}
+}
+
+// checkStreamedAs is checkStreamed for a VERDICT of action.
+func checkStreamedAs(t *testing.T, frames []Frame, body []byte, limit int,
+	action string) {
+	t.Helper()
 	if len(frames) < 2 {
 		t.Fatalf("%d frames, want a VERDICT and BODY frames", len(frames))
 	}
@@ -1852,8 +1869,8 @@ func checkStreamed(t *testing.T, frames []Frame, body []byte, limit int) {
 	if hasField(pairs, "req-body") || hasField(pairs, "res-body") {
 		t.Fatal("VERDICT inlines the streamed body")
 	}
-	if a, _ := PairsGet(pairs, "action"); a != "allow" {
-		t.Fatalf("VERDICT action %v", a)
+	if a, _ := PairsGet(pairs, "action"); a != action {
+		t.Fatalf("VERDICT action %v, want %s", a, action)
 	}
 	if frameLen(vf) > limit {
 		t.Fatalf("VERDICT %d bytes > cap %d", frameLen(vf), limit)
@@ -2176,9 +2193,7 @@ func TestBodyStreamNilBodyIsAgentError(t *testing.T) {
 				Logger: log.New(logs, "", 0)})
 			send(t, a, streamNotify(1, kind, 0))
 			frames := sidFrames(t, a, ch, 1)
-			if len(frames) != 1 || frames[0].Flags != FlagFin {
-				t.Fatalf("frames %+v, want one VERDICT with FIN", frames)
-			}
+			oneVerdict(t, frames)
 			if !isAgentError(t, frames[0]) {
 				t.Fatal("not Deny(500, \"agent error\")")
 			}
@@ -2189,9 +2204,11 @@ func TestBodyStreamNilBodyIsAgentError(t *testing.T) {
 	}
 }
 
-// Where the engine reads no BODY frames — an async step, or a verdict
+// Where the engine reads no replacement — an async step, or a verdict
 // other than allow — the flag and the stream kind's body field are
-// dropped, so a large body never lands inline in the VERDICT.
+// dropped, so a large body never lands inline in the VERDICT. A deny's
+// page is its Body, not that field: a deny with the flag and no Body
+// is a plain deny (TestDenyPageFlagWithoutBody).
 func TestBodyStreamDroppedWhereNotStreamed(t *testing.T) {
 	big := pattern(1 << 20)
 	for _, tc := range []struct {
@@ -2222,10 +2239,7 @@ func TestBodyStreamDroppedWhereNotStreamed(t *testing.T) {
 					Flags: FlagBodyLast, SID: 1, Payload: []byte("b")})
 			}
 			frames := sidFrames(t, a, ch, 1)
-			if len(frames) != 1 || frames[0].Flags != FlagFin {
-				t.Fatalf("%d frames, want one VERDICT with FIN",
-					len(frames))
-			}
+			oneVerdict(t, frames)
 			pairs := verdictPairs(t, frames[0])
 			for _, name := range []string{"body-stream", "req-body",
 				"res-body"} {
@@ -2286,6 +2300,285 @@ func TestBodyStreamConcurrentStreams(t *testing.T) {
 	settle(t, a, ch, 1, 3)
 	checkStreamed(t, per[1], bodies["a"], DefaultMaxFrame)
 	checkStreamed(t, per[3], bodies["b"], DefaultMaxFrame)
+}
+
+// ---------- deny page: an oversize deny streams its Body ----------
+
+// pageDeny is a deny whose Body is body, with every other field a deny
+// page keeps.
+func pageDeny(body []byte, flag bool) *Verdict {
+	return &Verdict{Action: "deny", Status: 451, Body: body,
+		ContentType: "text/html", Reason: "page", Score: 4,
+		Vars: map[string]string{"rule": "942100"}, CacheTTL: 30,
+		BodyStream: flag}
+}
+
+// wantPageVerdict fails unless the streamed page's VERDICT kept every
+// field of pageDeny but its body.
+func wantPageVerdict(t *testing.T, f Frame) {
+	t.Helper()
+	kv := verdictKV(t, f)
+	wantFields(t, "page", kv, "action", "status", "content-type",
+		"reason", "score", "vars", "cache-ttl", "body-stream")
+	if kv["status"] != int64(451) || kv["content-type"] != "text/html" ||
+		kv["reason"] != "page" || kv["cache-ttl"] != uint64(30) {
+		t.Fatalf("page VERDICT %v lost a field", kv)
+	}
+}
+
+// A deny whose VERDICT would exceed the conn's cap streams its Body as
+// the deny page (SPEC §6 body-stream) on a request and a response
+// stream alike: the VERDICT keeps every other field, carries
+// body-stream and no body, goes without FIN, and BODY frames within the
+// cap follow, LAST|FIN on the last. It is no degrade: OversizeVerdicts
+// stays 0 and nothing is logged. The flag changes nothing here.
+func TestDenyPageStreamsOversizeBody(t *testing.T) {
+	const limit = DefaultMaxFrame
+	for _, kind := range []string{"http-request", "http-response"} {
+		for _, flag := range []bool{false, true} {
+			for _, n := range []int{limit, 200 << 10} {
+				name := fmt.Sprintf("%s/flag=%v/%d", kind, flag, n)
+				t.Run(name, func(t *testing.T) {
+					body := pattern(n)
+					v := pageDeny(body, flag)
+					logs := &lockedBuf{}
+					srv := &Server{Handler: fixedVerdict(v),
+						Logger: log.New(logs, "", 0)}
+					a, ch, served := tapConn(t, srv)
+					send(t, a, streamNotify(1, kind, 0))
+					frames := sidFrames(t, a, ch, 1)
+					checkPage(t, frames, body, limit)
+					wantPageVerdict(t, frames[0])
+					if got := srv.OversizeVerdicts(); got != 0 {
+						t.Fatalf("OversizeVerdicts = %d, want 0", got)
+					}
+					// a degrade line is written after its frames are
+					// queued: serveConn returns only once every stream
+					// task has, so the log is complete then
+					a.Close()
+					select {
+					case <-served:
+					case <-time.After(2 * time.Second):
+						t.Fatal("serveConn did not return")
+					}
+					if logs.String() != "" {
+						t.Fatalf("logged %q", logs.String())
+					}
+					if len(v.Body) != n || v.BodyStream != flag {
+						t.Fatal("the handler's Verdict was mutated")
+					}
+				})
+			}
+		}
+	}
+}
+
+// The page's frames follow the conn's negotiated max-frame-size, below
+// the default too: a 5000-byte page is over a 4096 cap, so it streams.
+func TestDenyPageNegotiatedCap(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		engine Value
+		own    uint32
+		limit  int
+	}{
+		{"engine-4096", uint64(4096), 0, 4096},
+		{"own-2048", uint64(16384), 2048, 2048},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := pattern(5000)
+			srv := &Server{MaxFrame: tc.own,
+				Handler: fixedVerdict(pageDeny(body, false))}
+			a, ch := capConn(t, srv, tc.engine)
+			send(t, a, streamNotify(1, "http-response", 0))
+			frames := sidFrames(t, a, ch, 1)
+			checkPage(t, frames, body, tc.limit)
+			if len(frames) < 3 {
+				t.Fatalf("%d frames, want VERDICT + at least 2 BODY",
+					len(frames))
+			}
+		})
+	}
+}
+
+// An early verdict, and one from Handle after the body arrived, stream
+// a page the same way.
+func TestDenyPageEarlyAndAfterBody(t *testing.T) {
+	body := pattern(40000)
+	t.Run("early", func(t *testing.T) {
+		a, ch, _ := tapConn(t, &Server{Handler: earlyFixed{
+			pageDeny(body, false)}})
+		send(t, a, streamNotify(1, "http-request", FlagNotifyHasBody))
+		checkPage(t, sidFrames(t, a, ch, 1), body, DefaultMaxFrame)
+	})
+	for _, kind := range []string{"http-request", "http-response"} {
+		t.Run("after-body/"+kind, func(t *testing.T) {
+			a, ch, _ := tapConn(t, &Server{Handler: fixedVerdict(
+				pageDeny(body, true))})
+			send(t, a, streamNotify(1, kind, FlagNotifyHasBody))
+			send(t, a, &Frame{Type: FrameBody, Flags: FlagBodyLast,
+				SID: 1, Payload: []byte("b")})
+			checkPage(t, sidFrames(t, a, ch, 1), body, DefaultMaxFrame)
+		})
+	}
+}
+
+// A deny with BodyStream whose VERDICT fits one frame goes inline, the
+// flag dropped: an engine without deny pages would drop a streamed one.
+// The boundary is the engine's measure: a frame of exactly the cap is
+// inline, one byte more streams.
+func TestDenyPageFitsInline(t *testing.T) {
+	// the largest body whose inline frame at sid 1 still fits
+	at := DefaultMaxFrame
+	for {
+		p, _ := pageDeny(bytesOf(at), false).marshal()
+		if frameLen(Frame{SID: 1, Payload: p}) <= DefaultMaxFrame {
+			break
+		}
+		at--
+	}
+	for _, kind := range []string{"http-request", "http-response"} {
+		for _, n := range []int{0, 1000, at} {
+			t.Run(fmt.Sprintf("%s/%d", kind, n), func(t *testing.T) {
+				srv := &Server{Handler: fixedVerdict(
+					pageDeny(bytesOf(n), true))}
+				a, ch, _ := tapConn(t, srv)
+				send(t, a, streamNotify(1, kind, 0))
+				kv := oneVerdict(t, sidFrames(t, a, ch, 1))
+				if _, ok := kv["body-stream"]; ok {
+					t.Fatal("inline deny carries body-stream")
+				}
+				if b, _ := kv["body"].([]byte); len(b) != n {
+					t.Fatalf("inline body %d bytes, want %d", len(b), n)
+				}
+				if srv.OversizeVerdicts() != 0 {
+					t.Fatalf("OversizeVerdicts = %d, want 0",
+						srv.OversizeVerdicts())
+				}
+			})
+		}
+		t.Run(kind+"/over", func(t *testing.T) {
+			body := bytesOf(at + 1)
+			a, ch, _ := tapConn(t, &Server{Handler: fixedVerdict(
+				pageDeny(body, true))})
+			send(t, a, streamNotify(1, kind, 0))
+			checkPage(t, sidFrames(t, a, ch, 1), body, DefaultMaxFrame)
+		})
+	}
+}
+
+// A deny with BodyStream and no Body is a plain deny, the flag
+// dropped: a deny without a page is a valid deny, not a handler bug.
+func TestDenyPageFlagWithoutBody(t *testing.T) {
+	for _, kind := range []string{"http-request", "http-response"} {
+		t.Run(kind, func(t *testing.T) {
+			logs := &lockedBuf{}
+			srv := &Server{Logger: log.New(logs, "", 0),
+				Handler: fixedVerdict(&Verdict{Action: "deny",
+					Status: 403, BodyStream: true})}
+			a, ch, _ := tapConn(t, srv)
+			send(t, a, streamNotify(1, kind, 0))
+			kv := oneVerdict(t, sidFrames(t, a, ch, 1))
+			wantFields(t, kind, kv, "action", "status")
+			if kv["action"] != "deny" || kv["status"] != int64(403) {
+				t.Fatalf("verdict %v, want deny 403", kv)
+			}
+			if logs.String() != "" {
+				t.Fatalf("logged %q", logs.String())
+			}
+		})
+	}
+}
+
+// Where the engine reads no BODY frames — an async step or a response
+// tap — an oversize deny streams nothing, flag or not: it degrades to
+// action and status as any oversize deny did before deny pages.
+func TestDenyPageNotStreamedAsync(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		kind  string
+		flags uint32
+	}{
+		{"async request", "http-request", FlagNotifyAsync},
+		{"response tap", "http-response",
+			FlagNotifyAsync | FlagNotifyHasBody},
+	} {
+		for _, flag := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/flag=%v", tc.name, flag),
+				func(t *testing.T) {
+					srv := &Server{Handler: fixedVerdict(
+						pageDeny(pattern(20000), flag))}
+					a, ch, _ := tapConn(t, srv)
+					send(t, a, streamNotify(1, tc.kind, tc.flags))
+					if tc.flags&FlagNotifyHasBody != 0 {
+						send(t, a, &Frame{Type: FrameBody,
+							Flags: FlagBodyLast, SID: 1,
+							Payload: []byte("b")})
+					}
+					wantFields(t, tc.name,
+						oneVerdict(t, sidFrames(t, a, ch, 1)),
+						"action", "status")
+					if srv.OversizeVerdicts() != 1 {
+						t.Fatalf("OversizeVerdicts = %d, want 1",
+							srv.OversizeVerdicts())
+					}
+				})
+		}
+	}
+}
+
+// A deny still over the cap once its Body is moved out (a huge Reason,
+// or response headers) streams no page: it degrades to action and
+// status, counted and logged. A redirect never streams its Body.
+func TestDenyPageStillOversizeDegrades(t *testing.T) {
+	huge := strings.Repeat("r", 20000)
+	reason := pageDeny(pattern(20000), true)
+	reason.Reason = huge
+	hdrs := pageDeny(pattern(20000), false)
+	hdrs.ResHeaders = map[string]string{"x-echo": huge}
+	redirect := &Verdict{Action: "redirect", Status: 302, Location: "/x",
+		Body: pattern(20000), BodyStream: true}
+	for _, tc := range []struct {
+		name   string
+		kind   string
+		v      *Verdict
+		fields []string
+	}{
+		{"reason request", "http-request", reason,
+			[]string{"action", "status"}},
+		{"reason response", "http-response", reason,
+			[]string{"action", "status"}},
+		{"res-headers response", "http-response", hdrs,
+			[]string{"action", "status"}},
+		{"redirect request", "http-request", redirect,
+			[]string{"action", "status", "location"}},
+		{"redirect response", "http-response", redirect,
+			[]string{"action", "status", "location"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := &lockedBuf{}
+			srv := &Server{Handler: fixedVerdict(tc.v),
+				Logger: log.New(logs, "", 0)}
+			a, ch, _ := tapConn(t, srv)
+			send(t, a, streamNotify(1, tc.kind, 0))
+			wantFields(t, tc.name,
+				oneVerdict(t, sidFrames(t, a, ch, 1)), tc.fields...)
+			if srv.OversizeVerdicts() != 1 {
+				t.Fatalf("OversizeVerdicts = %d, want 1",
+					srv.OversizeVerdicts())
+			}
+			// the log line follows the verdict
+			const want = "exceeds max-frame-size"
+			deadline := time.Now().Add(2 * time.Second)
+			for !strings.Contains(logs.String(), want) &&
+				time.Now().Before(deadline) {
+				time.Sleep(5 * time.Millisecond)
+			}
+			if out := logs.String(); !strings.Contains(out, want) {
+				t.Fatalf("no degrade log line: %q", out)
+			}
+		})
+	}
 }
 
 // ---------- frame cap: every agent frame fits the negotiated cap ----------
@@ -2350,6 +2643,17 @@ func askVerdict(t *testing.T, a net.Conn, ch <-chan Frame, sid uint64,
 	return f
 }
 
+// oneVerdict fails unless a stream's frames are one VERDICT with FIN,
+// and returns its fields as verdictKV does.
+func oneVerdict(t *testing.T, frames []Frame) map[string]Value {
+	t.Helper()
+	if len(frames) != 1 || frames[0].Type != FrameVerdict ||
+		frames[0].Flags != FlagFin {
+		t.Fatalf("frames %+v, want one VERDICT with FIN", frames)
+	}
+	return verdictKV(t, frames[0])
+}
+
 // verdictKV decodes a VERDICT payload into a name -> value map.
 func verdictKV(t *testing.T, f Frame) map[string]Value {
 	t.Helper()
@@ -2387,11 +2691,27 @@ func denyBody(n int) *Verdict {
 	return v
 }
 
+// denyReason is a Deny(403) with an n-byte reason and no body: over the
+// cap it has no page to stream and degrades.
+func denyReason(n int) *Verdict {
+	return Deny(403, strings.Repeat("x", n))
+}
+
+// askPage sends a NOTIFY for id on sid and returns the frames of its
+// answer, checking the stream ends there.
+func askPage(t *testing.T, a net.Conn, ch <-chan Frame, sid uint64,
+	id string) []Frame {
+	t.Helper()
+	go a.Write(idNotify(sid, 0, id).Marshal())
+	return sidFrames(t, a, ch, sid)
+}
+
 // The boundary is the engine's own measure: at sid 1 a Deny(403, "x")
 // with a 16336-byte body is a 16384-byte frame and goes out unchanged;
-// one more byte and it degrades to a compact deny (action + status),
-// which drops body, content type, reason, vars and cache-ttl. At sid
-// 129 the sid takes two varint bytes, so the body that fits is one
+// one more byte and the body streams as the deny page: the VERDICT
+// keeps every other field (content type, reason, vars, cache-ttl,
+// score) and the body follows in BODY frames. That is no degrade. At
+// sid 129 the sid takes two varint bytes, so the body that fits is one
 // byte shorter.
 func TestVerdictFrameCapBoundary(t *testing.T) {
 	big := denyBody(20000)
@@ -2405,43 +2725,35 @@ func TestVerdictFrameCapBoundary(t *testing.T) {
 	a, ch := capConn(t, srv, nil)
 
 	f := askVerdict(t, a, ch, 1, "fit")
-	if frameLen(f) != DefaultMaxFrame {
-		t.Fatalf("fit: frame-len %d, want %d", frameLen(f), DefaultMaxFrame)
+	if frameLen(f) != DefaultMaxFrame || f.Flags != FlagFin {
+		t.Fatalf("fit: frame-len %d flags %#x, want %d and FIN",
+			frameLen(f), f.Flags, DefaultMaxFrame)
 	}
 	kv := verdictKV(t, f)
 	if b, _ := kv["body"].([]byte); len(b) != 16336 || kv["reason"] != "x" {
 		t.Fatalf("fit: verdict changed: body %d bytes, reason %v",
 			len(b), kv["reason"])
 	}
-	if got := srv.OversizeVerdicts(); got != 0 {
-		t.Fatalf("fit: OversizeVerdicts = %d, want 0", got)
-	}
 
-	for i, id := range []string{"over", "big"} {
-		f = askVerdict(t, a, ch, 1, id)
-		if frameLen(f) > DefaultMaxFrame {
-			t.Fatalf("%s: frame-len %d over the cap %d", id, frameLen(f),
-				DefaultMaxFrame)
-		}
-		kv = verdictKV(t, f)
-		wantFields(t, id, kv, "action", "status")
-		if kv["action"] != "deny" || kv["status"] != int64(403) {
-			t.Fatalf("%s: verdict %v, want deny 403", id, kv)
-		}
-		if got := srv.OversizeVerdicts(); got != uint64(i+1) {
-			t.Fatalf("%s: OversizeVerdicts = %d, want %d", id, got, i+1)
-		}
-	}
+	frames := askPage(t, a, ch, 1, "over")
+	checkPage(t, frames, bytesOf(16337), DefaultMaxFrame)
+	wantFields(t, "over", verdictKV(t, frames[0]), "action", "status",
+		"reason", "body-stream")
+	frames = askPage(t, a, ch, 1, "big")
+	checkPage(t, frames, bytesOf(20000), DefaultMaxFrame)
+	wantFields(t, "big", verdictKV(t, frames[0]), "action", "status",
+		"content-type", "reason", "vars", "cache-ttl", "score",
+		"body-stream")
 
 	f = askVerdict(t, a, ch, 129, "fit129")
 	if b, _ := verdictKV(t, f)["body"].([]byte); frameLen(f) !=
 		DefaultMaxFrame || len(b) != 16335 {
 		t.Fatalf("fit129: frame-len %d, body %d bytes", frameLen(f), len(b))
 	}
-	f = askVerdict(t, a, ch, 129, "over129")
-	wantFields(t, "over129", verdictKV(t, f), "action", "status")
-	if got := srv.OversizeVerdicts(); got != 3 {
-		t.Fatalf("over129: OversizeVerdicts = %d, want 3", got)
+	checkPage(t, askPage(t, a, ch, 129, "over129"), bytesOf(16336),
+		DefaultMaxFrame)
+	if got := srv.OversizeVerdicts(); got != 0 {
+		t.Fatalf("OversizeVerdicts = %d, want 0", got)
 	}
 }
 
@@ -2558,7 +2870,9 @@ func TestUsableLocation(t *testing.T) {
 
 // The send cap is min(engine HELLO max-frame-size, Server.MaxFrame);
 // an engine HELLO without the field, or with 0, means 16384 (the
-// other fallbacks: TestSendCapFallbacks).
+// other fallbacks: TestSendCapFallbacks). A deny whose body fits that
+// cap goes inline; one byte more and the body streams as the deny page
+// within it.
 func TestVerdictFrameCapNegotiated(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -2592,14 +2906,10 @@ func TestVerdictFrameCapNegotiated(t *testing.T) {
 			if _, ok := verdictKV(t, f)["body"]; !ok {
 				t.Fatal("at: body dropped below the cap")
 			}
-			f = askVerdict(t, a, ch, 1, "over")
-			if frameLen(f) > tc.wantLimit {
-				t.Fatalf("over: frame-len %d over the cap %d", frameLen(f),
-					tc.wantLimit)
-			}
-			wantFields(t, "over", verdictKV(t, f), "action", "status")
-			if srv.OversizeVerdicts() != 1 {
-				t.Fatalf("OversizeVerdicts = %d, want 1",
+			checkPage(t, askPage(t, a, ch, 1, "over"), bytesOf(at+1),
+				tc.wantLimit)
+			if srv.OversizeVerdicts() != 0 {
+				t.Fatalf("OversizeVerdicts = %d, want 0",
 					srv.OversizeVerdicts())
 			}
 		})
@@ -2607,10 +2917,11 @@ func TestVerdictFrameCapNegotiated(t *testing.T) {
 }
 
 // The early-verdict and failed-callback paths share the check: an
-// oversize early deny degrades like a final one.
+// early deny that does not fit even without its body degrades like a
+// final one.
 func TestVerdictFrameCapEarly(t *testing.T) {
-	v := Deny(403, "early")
-	v.Body = bytesOf(20000)
+	v := denyReason(20000)
+	v.Body = bytesOf(100)
 	srv := &Server{Handler: earlyTable{v}}
 	a, ch := capConn(t, srv, nil)
 	go a.Write(idNotify(1, FlagNotifyHasBody, "e").Marshal())
@@ -2656,15 +2967,15 @@ func TestVerdictFrameCapLogThrottled(t *testing.T) {
 
 	logs := &lockedBuf{}
 	srv := &Server{Logger: log.New(logs, "", 0)}
-	got := send(srv, map[uint64]*Verdict{5: denyBody(20000),
-		7: denyBody(20000), 9: denyBody(10)}, 5, 7, 9)
+	got := send(srv, map[uint64]*Verdict{5: denyReason(20000),
+		7: denyReason(20000), 9: denyBody(10)}, 5, 7, 9)
 	out := logs.String()
 	if strings.Count(out, "\n") != 1 {
 		t.Fatalf("want one log line, got %q", out)
 	}
 	for _, want := range []string{
 		"sid 5:",
-		"deny verdict frame of 20049 bytes",
+		"deny verdict frame of 20041 bytes",
 		"max-frame-size 16384",
 		"sent deny 403 instead",
 		"(1 oversize verdicts so far)",
@@ -2705,7 +3016,7 @@ func TestVerdictFrameCapLogThrottled(t *testing.T) {
 	srv = &Server{Logger: log.New(failingWriter{func() {
 		panic("writer")
 	}}, "", 0)}
-	got = send(srv, map[uint64]*Verdict{3: denyBody(20000)}, 3)
+	got = send(srv, map[uint64]*Verdict{3: denyReason(20000)}, 3)
 	if len(got) != 1 || got[0].SID != 3 {
 		t.Fatalf("frames: %+v, want one VERDICT for sid 3", got)
 	}
@@ -2751,7 +3062,7 @@ func TestVerdictFrameCapFailingLogger(t *testing.T) {
 			srv := &Server{Logger: log.New(failingWriter{tc.fail}, "", 0),
 				Handler: HandlerFunc(func(context.Context, *Request) (
 					*Verdict, error) {
-					return denyBody(20000), nil
+					return denyReason(20000), nil
 				})}
 			wg.Add(1)
 			// own goroutine: a Goexit ends the goroutine it runs in
@@ -2960,11 +3271,12 @@ func TestVerdictFrameCapAllowDropsReasonScore(t *testing.T) {
 	}
 }
 
-// An oversize deny without a status degrades to a bare deny: no status
-// field, so the engine answers its default 403.
+// An oversize deny without a status (here its reason does not fit)
+// degrades to a bare deny: no status field, so the engine answers its
+// default 403.
 func TestVerdictFrameCapDenyDefaultStatus(t *testing.T) {
 	srv := &Server{Handler: verdictTable{"d": {Action: "deny",
-		Body: bytesOf(20000)}}}
+		Reason: strings.Repeat("r", 20000)}}}
 	a, ch := capConn(t, srv, nil)
 	kv := verdictKV(t, askVerdict(t, a, ch, 1, "d"))
 	wantFields(t, "d", kv, "action")
@@ -2974,17 +3286,28 @@ func TestVerdictFrameCapDenyDefaultStatus(t *testing.T) {
 }
 
 // A body-carrying stream's verdict from Handle (after LAST) goes
-// through the same check.
+// through the same check: an oversize deny streams its page, one that
+// does not fit even without its body degrades.
 func TestVerdictFrameCapAfterBody(t *testing.T) {
-	srv := &Server{Handler: verdictTable{"b": denyBody(20000)}}
+	still := denyReason(20000)
+	still.Body = bytesOf(100)
+	srv := &Server{Handler: verdictTable{"b": denyBody(20000),
+		"s": still}}
 	a, ch := capConn(t, srv, nil)
-	go func() {
-		a.Write(idNotify(1, FlagNotifyHasBody, "b").Marshal())
-		a.Write((&Frame{Type: FrameBody, Flags: FlagBodyLast, SID: 1,
-			Payload: []byte("a")}).Marshal())
-	}()
-	f := awaitFrame(t, ch, FrameVerdict)
-	kv := verdictKV(t, f)
+	ask := func(sid uint64, id string) []Frame {
+		go func() {
+			a.Write(idNotify(sid, FlagNotifyHasBody, id).Marshal())
+			a.Write((&Frame{Type: FrameBody, Flags: FlagBodyLast,
+				SID: sid, Payload: []byte("a")}).Marshal())
+		}()
+		return sidFrames(t, a, ch, sid)
+	}
+	checkPage(t, ask(1, "b"), bytesOf(20000), DefaultMaxFrame)
+	frames := ask(3, "s")
+	if len(frames) != 1 {
+		t.Fatalf("%d frames, want one VERDICT", len(frames))
+	}
+	kv := verdictKV(t, frames[0])
 	wantFields(t, "after body", kv, "action", "status")
 	if kv["status"] != int64(403) || srv.OversizeVerdicts() != 1 {
 		t.Fatalf("verdict %v, OversizeVerdicts %d", kv,

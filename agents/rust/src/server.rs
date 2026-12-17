@@ -89,14 +89,26 @@ impl Request {
 /// A verdict goes out as one VERDICT frame, so its fields together
 /// (`body`, `req_body`, `res_body` above all) must fit the connection's
 /// negotiated `max-frame-size`: the smaller of the engine's and
-/// [`Server::max_frame`], 16384 by default. Over it the server sends a
-/// reduced verdict instead, as [`ServerStats::oversize_verdicts`]
-/// describes; serve large deny pages from nginx (`error_page`) and send
-/// a deny without `body`.
+/// [`Server::max_frame`], 16384 by default. A deny whose `body` makes it
+/// too big goes out without `body`, flagged `body-stream`, and the
+/// `body` follows as BODY frames within the cap: a streamed deny page
+/// (SPEC §6), on a blocking stream only, with
+/// [`body_stream`](Self::body_stream) set or not. A deny that fits goes
+/// inline. Any other verdict over the cap, and a deny still over it
+/// without its `body`, is sent reduced instead, as
+/// [`ServerStats::oversize_verdicts`] describes.
+///
+/// The engine answers the deny once the page's `LAST` lands; its caps,
+/// caching and failures are the engine's (SPEC §6). An engine without
+/// deny pages answers the status alone. A large static page is better
+/// served from nginx: a deny without `body` and an `error_page` for its
+/// status.
 #[derive(Debug, Default)]
 pub struct Verdict {
     pub action: String, // "allow" | "deny" | "redirect"
     pub status: Option<i32>,
+    /// deny body (page); streamed when it does not fit the VERDICT
+    /// frame (see [`Verdict`])
     pub body: Option<Vec<u8>>,
     pub content_type: Option<String>,
     pub location: Option<String>,
@@ -134,9 +146,11 @@ pub struct Verdict {
     /// [`Verdict`]), `LAST` on the final one (an empty body is one empty
     /// `LAST` frame). The body is copied once into the frames. With that field `None` the verdict is a handler bug: the
     /// SDK answers deny 500 with reason "agent error". On an async step
-    /// or a response tap, and on a verdict other than allow, the engine
-    /// reads no BODY frames: the SDK drops the flag and that field
-    /// there. A [`BodySink`]'s verdict follows the same rules.
+    /// or a response tap, and on a verdict other than allow, the SDK
+    /// drops the flag and that field: a deny's `body` streams by the
+    /// frame size alone (see [`Verdict`]), and the engine reads no BODY
+    /// frames for the rest. A [`BodySink`]'s verdict follows the same
+    /// rules.
     ///
     /// The engine applies the replacement only when it fits
     /// `xngin_body_max` (request) or `xngin_res_body_max` (response),
@@ -579,10 +593,11 @@ impl ServerStats {
     /// location, an allow without its `reason` and `score`, and
     /// anything else (or an allow still too big) replaced by a deny 500
     /// with reason "agent error". None of them carries a `cache-ttl`.
-    /// Counted before the verdict is queued. The first one, and then at
-    /// most one a minute, is also written to stderr, after the verdict
-    /// is queued and from a thread of its own, so a stderr that blocks
-    /// holds up no verdict.
+    /// A deny whose `body` went out as a streamed deny page instead
+    /// (see [`Verdict`]) is not counted. Counted before the verdict is
+    /// queued. The first one, and then at most one a minute, is also
+    /// written to stderr, after the verdict is queued and from a thread
+    /// of its own, so a stderr that blocks holds up no verdict.
     pub fn oversize_verdicts(&self) -> u64 {
         self.oversize_verdicts.load(Ordering::Relaxed)
     }
@@ -1145,17 +1160,22 @@ pub(crate) fn sent_label(v: &Verdict) -> String {
 
 /// Append the answer `v` for `sid` to `out`: a bare allow from its
 /// pre-encoded payload (its frame is far below any cap), anything else
-/// marshalled and, when its frame exceeds `max`, degraded by
-/// [`fit_verdict`] and counted in [`ServerStats::oversize_verdicts`].
+/// marshalled. When its frame exceeds `max`, a deny on a blocking
+/// stream streams its `body` as the deny page ([`deny_page`]); anything
+/// else, or a deny that still does not fit without its `body`, is
+/// degraded by [`fit_verdict`] and counted in
+/// [`ServerStats::oversize_verdicts`].
 ///
-/// A `body_stream` verdict for a blocking stream goes out as the
-/// VERDICT without FIN and without the streamed field, then that field
-/// as BODY frames within the same `max` ([`push_body`]); `to` says which
-/// field and whether the engine reads BODY frames at all. Elsewhere the
-/// flag and the field are dropped, and an allow without the field
-/// becomes [`agent_error`]: the wire never carries `body-stream`
-/// without the BODY frames after it. A degrade to anything but an
-/// allow drops the body too.
+/// A `body_stream` allow for a blocking stream goes out as the VERDICT
+/// without FIN and without the streamed field, then that field as BODY
+/// frames within the same `max` ([`push_body`]); `to` says which field
+/// and whether the engine reads BODY frames at all. Elsewhere, and on
+/// any other action, the flag and the field are dropped (whether a
+/// deny's `body` streams depends on the frame size alone), and an allow
+/// without the field becomes [`agent_error`]: the wire never carries
+/// `body-stream` without the BODY frames after it. A deny page goes out
+/// the same way. A degrade to anything but an allow drops the body
+/// too.
 ///
 /// The first degrade, and then at most one a minute, returns its log
 /// line, which the caller hands to [`VerdictTx::log`] once `out` is
@@ -1193,20 +1213,25 @@ pub(crate) fn push_verdict(
     let flen = frame_len(sid, 0, payload.len());
     let mut line = None;
     if flen > max as usize {
-        let n = stats.count_oversize();
-        let action = log_text(&v.action);
-        payload = fit_verdict(&mut v, sid, max);
-        if v.action != "allow" {
-            // only an allow keeps its `body_stream`
-            body = None;
+        if let Some((p, b)) = deny_page(&mut v, sid, to, max) {
+            payload = p;
+            body = Some(b);
+        } else {
+            let n = stats.count_oversize();
+            let action = log_text(&v.action);
+            payload = fit_verdict(&mut v, sid, max);
+            if v.action != "allow" {
+                // only an allow keeps its `body_stream`
+                body = None;
+            }
+            line = stats.oversize_log_due().then(|| {
+                format!(
+                    "xngin: sid {sid}: {action} verdict frame of {flen} bytes exceeds \
+                     max-frame-size {max}, sent {} instead ({n} oversize verdicts so far)",
+                    sent_label(&v),
+                )
+            });
         }
-        line = stats.oversize_log_due().then(|| {
-            format!(
-                "xngin: sid {sid}: {action} verdict frame of {flen} bytes exceeds \
-                 max-frame-size {max}, sent {} instead ({n} oversize verdicts so far)",
-                sent_label(&v),
-            )
-        });
     }
     match body {
         Some(b) => {
@@ -1220,6 +1245,31 @@ pub(crate) fn push_verdict(
         None => encode_frame_into(out, FT_VERDICT, FL_FIN, sid, 0, &payload),
     }
     line
+}
+
+/// The VERDICT of a deny page for `v`, a deny whose inline frame at
+/// `sid` exceeds `max`: `v` without its `body`, flagged `body-stream`,
+/// encoded, and the `body` to stream after it as BODY frames (SPEC §6
+/// body-stream). `None`, with `v` unchanged, when `v` is not a deny with
+/// a non-empty `body` on a blocking stream (the engine reads no BODY
+/// frames on an async step or a response tap) or still does not fit
+/// without its `body`: [`fit_verdict`] degrades it then. A deny that
+/// fits goes inline, flag or not: an engine without deny pages drops a
+/// streamed one and answers the status alone.
+fn deny_page(v: &mut Verdict, sid: u64, to: Answering, max: u32) -> Option<(Vec<u8>, Vec<u8>)> {
+    if v.action != "deny" || !to.blocking {
+        return None;
+    }
+    // an empty or absent `body` stays where it is: no page to stream
+    let page = v.body.take_if(|b| !b.is_empty())?;
+    v.body_stream = true;
+    let p = v.marshal();
+    if frame_len(sid, 0, p.len()) > max as usize {
+        v.body = Some(page);
+        v.body_stream = false;
+        return None;
+    }
+    Some((p, page))
 }
 
 /// Append an agent ABORT for `sid` to `out`: the engine fails the
@@ -1562,11 +1612,12 @@ enum Outcome {
 /// The frame that ends a sink stream before its `LAST` (a tap) or at
 /// any point (a blocking stream or an async step); the rules are the
 /// [`crate::sink`] tables. A verdict goes out as [`push_verdict`] says:
-/// a `body_stream` one on a blocking stream with its BODY frames after
-/// it, on an async step without the flag and `req_body`, as the engine
-/// reads no BODY frames there; it goes through [`push_verdict`]'s check
-/// against the conn's cap, and a degrade's log line waits in
-/// `out.logs` until the pass's frames are queued.
+/// a `body_stream` allow or a deny page on a blocking stream with its
+/// BODY frames after it, on an async step without the flag and
+/// `req_body`, as the engine reads no BODY frames there; it goes
+/// through [`push_verdict`]'s check against the conn's cap, and a
+/// degrade's log line waits in `out.logs` until the pass's frames are
+/// queued.
 fn sink_answer(out: &mut Out, sid: u64, kind: &SinkKind, o: Outcome) {
     let v = match (kind, o) {
         // its fields ignored: the allow only stops the copy

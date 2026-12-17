@@ -3985,6 +3985,18 @@ async fn sid_frames_max(c: &mut DuplexStream, sid: u64, max: u32) -> Vec<Frame> 
 /// `res-body`, then BODY frames fid 1..n, flags 0 but LAST|FIN on the
 /// last one, every frame within `limit`, the payloads `body`.
 fn check_streamed(frames: &[Frame], body: &[u8], limit: usize) {
+    check_streamed_as(frames, body, limit, "allow");
+}
+
+/// [`check_streamed`] for a streamed deny page: the VERDICT is a deny
+/// and carries no `body` either.
+fn check_page(frames: &[Frame], body: &[u8], limit: usize) {
+    check_streamed_as(frames, body, limit, "deny");
+    assert!(kv(&frames[0], "body").is_none(), "VERDICT inlines the page");
+}
+
+/// [`check_streamed`] for a VERDICT of `action`.
+fn check_streamed_as(frames: &[Frame], body: &[u8], limit: usize, action: &str) {
     assert!(
         frames.len() >= 2,
         "{} frames, want a VERDICT and BODY frames",
@@ -3994,7 +4006,7 @@ fn check_streamed(frames: &[Frame], body: &[u8], limit: usize) {
     assert_eq!(v.typ, FT_VERDICT);
     assert_eq!((v.flags, v.fid), (0, 0), "VERDICT flags and fid");
     assert_eq!(kv(v, "body-stream"), Some(Value::Uint(1)));
-    assert_eq!(kv(v, "action"), Some(Value::Str("allow".into())));
+    assert_eq!(kv(v, "action"), Some(Value::Str(action.into())));
     assert!(
         kv(v, "req-body").is_none() && kv(v, "res-body").is_none(),
         "VERDICT inlines the body"
@@ -4307,9 +4319,11 @@ async fn body_stream_without_body_is_agent_error() {
     }
 }
 
-/// Where the engine reads no BODY frames (an async step, a tap, or a
+/// Where the engine reads no replacement (an async step, a tap, or a
 /// verdict other than allow) the flag and the stream kind's body field
-/// are dropped, so a large body never lands inline in the VERDICT.
+/// are dropped, so a large body never lands inline in the VERDICT. A
+/// deny's page is its `body`, not that field: a deny with the flag and
+/// no `body` is a plain deny ([`deny_page_flag_without_body`]).
 #[tokio::test]
 async fn body_stream_dropped_where_not_streamed() {
     fn big() -> Vec<u8> {
@@ -4453,6 +4467,303 @@ async fn writer_sends_lone_messages_and_batches_in_order() {
     }
 }
 
+// ---------- deny page: an oversize deny streams its body ----------
+
+/// A deny whose body is `body`, with every other field a deny page
+/// keeps.
+fn page_deny(body: Vec<u8>, flag: bool) -> Verdict {
+    Verdict {
+        body: Some(body),
+        content_type: Some("text/html".into()),
+        score: Some(4),
+        vars: vec![("rule".into(), "942100".into())],
+        cache_ttl: Some(30),
+        body_stream: flag,
+        ..Verdict::deny(451, "page")
+    }
+}
+
+/// The streamed page's VERDICT kept every field of [`page_deny`] but
+/// its body.
+fn assert_page_verdict(f: &Frame) {
+    assert_eq!(
+        field_names(f),
+        [
+            "action",
+            "status",
+            "content-type",
+            "vars",
+            "cache-ttl",
+            "body-stream",
+            "reason",
+            "score"
+        ]
+    );
+    assert_eq!(kv(f, "status"), Some(Value::Int(451)));
+    assert_eq!(kv(f, "content-type"), Some(Value::Str("text/html".into())));
+    assert_eq!(kv(f, "reason"), Some(Value::Str("page".into())));
+    assert_eq!(kv(f, "cache-ttl"), Some(Value::Uint(30)));
+}
+
+/// A log sink that collects its lines.
+fn log_lines() -> (LogSink, Arc<std::sync::Mutex<Vec<String>>>) {
+    let lines: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let l = lines.clone();
+    (Arc::new(move |line| l.lock().unwrap().push(line)), lines)
+}
+
+/// A deny whose VERDICT would exceed the conn's cap streams its body as
+/// the deny page (SPEC §6 body-stream) on a request and a response
+/// stream alike: the VERDICT keeps every other field, carries
+/// `body-stream` and no `body`, goes without FIN, and BODY frames within
+/// the cap follow, LAST|FIN on the last. It is no degrade: nothing is
+/// counted in `oversize_verdicts` or logged. The flag changes nothing
+/// here.
+#[tokio::test]
+async fn deny_page_streams_oversize_body() {
+    for msg in BLOCKING {
+        for flag in [false, true] {
+            for n in [CAP, 200 << 10] {
+                let what = format!("{msg}/flag={flag}/{n}");
+                let (log, lines) = log_lines();
+                let (mut c, stats) = cap_conn_logged(
+                    Fixed(move |_: &Request| page_deny(pattern(n), flag)),
+                    DEFAULT_MAX_FRAME,
+                    None,
+                    Some(log),
+                )
+                .await;
+                send(&mut c, &open_notify(msg, 1, "/", 0, &[])).await;
+                let fs = sid_frames(&mut c, 1).await;
+                check_page(&fs, &pattern(n), CAP);
+                assert_page_verdict(&fs[0]);
+                // the counter is the deterministic check: a degrade line
+                // is only built where `push_verdict` counts, before the
+                // frames are queued, while the line itself is written on
+                // a detached thread after them that no barrier can join
+                assert_eq!(stats.oversize_verdicts(), 0, "{what}");
+                assert!(lines.lock().unwrap().is_empty(), "{what}: logged");
+            }
+        }
+    }
+}
+
+/// The page's frames follow the conn's negotiated max-frame-size, below
+/// the default too: a 5000-byte page is over a 4096 cap, so it streams.
+#[tokio::test]
+async fn deny_page_negotiated_cap() {
+    let cases: [(&str, Option<Value>, u32, usize); 2] = [
+        (
+            "engine-4096",
+            Some(Value::Uint(4096)),
+            DEFAULT_MAX_FRAME,
+            4096,
+        ),
+        ("own-2048", Some(Value::Uint(16384)), 2048, 2048),
+    ];
+    for (name, engine, own, limit) in cases {
+        let (mut c, _) = cap_conn(
+            Fixed(|_: &Request| page_deny(pattern(5000), false)),
+            own,
+            engine,
+        )
+        .await;
+        send(&mut c, &resp_notify(1, "/", 0)).await;
+        let fs = sid_frames(&mut c, 1).await;
+        check_page(&fs, &pattern(5000), limit);
+        assert!(fs.len() >= 3, "{name}: VERDICT + at least 2 BODY");
+    }
+}
+
+/// An early verdict, one from `handle` after the body arrived, and a
+/// body sink's verdict (before LAST and at it) stream a page the same
+/// way.
+#[tokio::test]
+async fn deny_page_early_after_body_and_sinks() {
+    let page = || pattern(40000);
+    let mut c = spawn_conn(EarlyFixed(move |_: &Request| page_deny(page(), false)));
+    handshake(&mut c).await;
+    send(&mut c, &req_notify(1, "/", FL_NOTIFY_HAS_BODY)).await;
+    check_page(&sid_frames(&mut c, 1).await, &page(), CAP);
+
+    for msg in BLOCKING {
+        let mut c = spawn_conn(Fixed(move |_: &Request| page_deny(page(), true)));
+        handshake(&mut c).await;
+        send(&mut c, &held(msg, 1, "/")).await;
+        send(&mut c, &body(1, FL_BODY_LAST, 0, b"b")).await;
+        check_page(&sid_frames(&mut c, 1).await, &page(), CAP);
+    }
+
+    let (mut c, stats) = cap_conn(
+        SinkByUri(Box::new(move |_| page_deny(page(), false))),
+        DEFAULT_MAX_FRAME,
+        None,
+    )
+    .await;
+    send(&mut c, &held("http-request", 1, "/chunk-deny")).await;
+    send(&mut c, &body(1, 0, 0, b"a")).await;
+    check_page(&sid_frames(&mut c, 1).await, &page(), CAP);
+    send(&mut c, &held("http-response", 3, "/finish-deny")).await;
+    send(&mut c, &body(3, FL_BODY_LAST, 0, b"a")).await;
+    check_page(&sid_frames(&mut c, 3).await, &page(), CAP);
+    assert_eq!(stats.oversize_verdicts(), 0);
+}
+
+/// A deny with `body_stream` whose VERDICT fits one frame goes inline,
+/// the flag dropped: an engine without deny pages would drop a streamed
+/// one. The boundary is the engine's measure: a frame of exactly the
+/// cap is inline, one byte more streams.
+#[tokio::test]
+async fn deny_page_fits_inline() {
+    // the largest body whose inline frame at sid 1 still fits
+    let fits = |n: usize| {
+        let p = page_deny(vec![b'b'; n], false).marshal();
+        wire_frame_len(&Frame::new(FT_VERDICT, 0, 1, 0, p)) <= CAP
+    };
+    let mut at = CAP;
+    while !fits(at) {
+        at -= 1;
+    }
+    for msg in BLOCKING {
+        for n in [0, 1000, at] {
+            let (mut c, stats) = cap_conn(
+                Fixed(move |_: &Request| page_deny(vec![b'b'; n], true)),
+                DEFAULT_MAX_FRAME,
+                None,
+            )
+            .await;
+            send(&mut c, &open_notify(msg, 1, "/", 0, &[])).await;
+            let fs = sid_frames(&mut c, 1).await;
+            assert_eq!(fs.len(), 1, "{msg}/{n}: one VERDICT");
+            assert_eq!(fs[0].flags, FL_FIN, "{msg}/{n}");
+            assert!(kv(&fs[0], "body-stream").is_none(), "{msg}/{n}: flag kept");
+            assert_eq!(kv(&fs[0], "body"), Some(Value::Bin(vec![b'b'; n])));
+            assert_eq!(stats.oversize_verdicts(), 0, "{msg}/{n}");
+        }
+        let mut c = spawn_conn(Fixed(move |_: &Request| {
+            page_deny(vec![b'b'; at + 1], true)
+        }));
+        handshake(&mut c).await;
+        send(&mut c, &open_notify(msg, 1, "/", 0, &[])).await;
+        check_page(&sid_frames(&mut c, 1).await, &vec![b'b'; at + 1], CAP);
+    }
+}
+
+/// A deny with `body_stream` and no body is a plain deny, the flag
+/// dropped: a deny without a page is a valid deny, not a handler bug.
+#[tokio::test]
+async fn deny_page_flag_without_body() {
+    for msg in BLOCKING {
+        let mut c = spawn_conn(Fixed(|_: &Request| Verdict {
+            action: "deny".into(),
+            status: Some(403),
+            body_stream: true,
+            ..Default::default()
+        }));
+        handshake(&mut c).await;
+        send(&mut c, &open_notify(msg, 1, "/", 0, &[])).await;
+        let fs = sid_frames(&mut c, 1).await;
+        assert_eq!(fs.len(), 1, "{msg}: one VERDICT");
+        assert_compact_deny(&fs[0], CAP, msg);
+        assert_eq!(fs[0].flags, FL_FIN, "{msg}");
+    }
+}
+
+/// Where the engine reads no BODY frames (an async step or a response
+/// tap) an oversize deny streams nothing, flag or not: it degrades to
+/// action and status as any oversize deny did before deny pages.
+#[tokio::test]
+async fn deny_page_not_streamed_async() {
+    let cases = [
+        ("async request", "http-request", FL_NOTIFY_ASYNC),
+        ("response tap", "http-response", TAP),
+    ];
+    for (name, msg, flags) in cases {
+        for flag in [false, true] {
+            let (mut c, stats) = cap_conn(
+                Fixed(move |_: &Request| Verdict {
+                    status: Some(403),
+                    ..page_deny(pattern(20000), flag)
+                }),
+                DEFAULT_MAX_FRAME,
+                None,
+            )
+            .await;
+            send(&mut c, &open_notify(msg, 1, "/", flags, &[])).await;
+            if flags & FL_NOTIFY_HAS_BODY != 0 {
+                send(&mut c, &body(1, FL_BODY_LAST, 0, b"b")).await;
+            }
+            let fs = sid_frames(&mut c, 1).await;
+            assert_eq!(fs.len(), 1, "{name}/flag={flag}: one VERDICT");
+            assert_eq!(fs[0].flags, FL_FIN, "{name}/flag={flag}");
+            assert_compact_deny(&fs[0], CAP, name);
+            assert_eq!(stats.oversize_verdicts(), 1, "{name}/flag={flag}");
+        }
+    }
+}
+
+/// A deny still over the cap once its body is moved out (a huge reason,
+/// or response headers) streams no page: it degrades to action and
+/// status, counted and logged. A redirect never streams its body.
+#[tokio::test]
+async fn deny_page_still_oversize_degrades() {
+    fn pick(uri: &str) -> Verdict {
+        let huge = "r".repeat(20000);
+        match uri {
+            "/reason" => Verdict {
+                reason: Some(huge),
+                ..page_deny(pattern(20000), true)
+            },
+            "/res-hdr" => Verdict {
+                res_set_headers: vec![("x-echo".into(), huge)],
+                ..page_deny(pattern(20000), false)
+            },
+            _ => Verdict {
+                action: "redirect".into(),
+                status: Some(302),
+                location: Some("/x".into()),
+                body: Some(pattern(20000)),
+                body_stream: true,
+                ..Default::default()
+            },
+        }
+    }
+    let cases: [(&str, &str, &[&str]); 5] = [
+        ("/reason", "http-request", &["action", "status"]),
+        ("/reason", "http-response", &["action", "status"]),
+        ("/res-hdr", "http-response", &["action", "status"]),
+        (
+            "/redirect",
+            "http-request",
+            &["action", "status", "location"],
+        ),
+        (
+            "/redirect",
+            "http-response",
+            &["action", "status", "location"],
+        ),
+    ];
+    for (uri, msg, fields) in cases {
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let tx = std::sync::Mutex::new(tx);
+        let log: LogSink = Arc::new(move |line| {
+            let _ = tx.lock().unwrap().send(line);
+        });
+        let (mut c, stats) =
+            cap_conn_logged(by_uri(pick), DEFAULT_MAX_FRAME, None, Some(log)).await;
+        send(&mut c, &open_notify(msg, 1, uri, 0, &[])).await;
+        let fs = sid_frames(&mut c, 1).await;
+        assert_eq!(fs.len(), 1, "{uri} {msg}: one VERDICT");
+        assert_eq!(fs[0].flags, FL_FIN, "{uri} {msg}");
+        assert!(wire_frame_len(&fs[0]) <= CAP, "{uri} {msg}");
+        assert_eq!(field_names(&fs[0]), fields, "{uri} {msg}");
+        assert_eq!(stats.oversize_verdicts(), 1, "{uri} {msg}");
+        // the log line follows the verdict
+        let line = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(line.contains("exceeds max-frame-size"), "{line}");
+    }
+}
+
 // ---------- frame cap: every agent frame fits the negotiated cap ----------
 
 /// Bytes of the varint for `v`.
@@ -4479,6 +4790,12 @@ fn deny_body(n: usize) -> Verdict {
         body: Some(vec![b'b'; n]),
         ..Verdict::deny(403, "x")
     }
+}
+
+/// A `Verdict::deny(403, ..)` with an `n`-byte reason and no body: over
+/// the cap it has no page to stream and degrades.
+fn deny_reason(n: usize) -> Verdict {
+    Verdict::deny(403, &"x".repeat(n))
 }
 
 /// The largest body of a [`deny_body`] whose frame at sid 1 fits `cap`.
@@ -4589,10 +4906,11 @@ const CAP: usize = DEFAULT_MAX_FRAME as usize;
 
 /// The boundary is the engine's own measure: at sid 1 the largest
 /// `deny(403, "x")` body whose frame is 16384 bytes goes out unchanged
-/// (16336 bytes, as in the Go SDK); one more byte and it degrades to a
-/// compact deny (action + status), which drops body, content type,
-/// reason, vars and cache-ttl. At sid 129 the sid takes two varint
-/// bytes, so the body that fits is one byte shorter.
+/// (16336 bytes, as in the Go SDK); one more byte and the body streams
+/// as the deny page: the VERDICT keeps every other field (content type,
+/// reason, vars, cache-ttl, score) and the body follows in BODY frames.
+/// That is no degrade. At sid 129 the sid takes two varint bytes, so
+/// the body that fits is one byte shorter.
 #[tokio::test]
 async fn verdict_frame_cap_boundary() {
     let at = deny_body_at(CAP);
@@ -4617,23 +4935,40 @@ async fn verdict_frame_cap_boundary() {
     .await;
 
     let f = ask(&mut c, 1, "/fit").await;
-    assert_eq!(wire_frame_len(&f), CAP);
+    assert_eq!((wire_frame_len(&f), f.flags), (CAP, FL_FIN));
     assert_eq!(kv(&f, "body"), Some(Value::Bin(vec![b'b'; at])));
     assert_eq!(kv(&f, "reason"), Some(Value::Str("x".into())));
-    assert_eq!(stats.oversize_verdicts(), 0);
 
-    for (n, uri) in ["/over", "/big"].into_iter().enumerate() {
-        let f = ask(&mut c, 1, uri).await;
-        assert_compact_deny(&f, CAP, uri);
-        assert_eq!(stats.oversize_verdicts(), n as u64 + 1, "{uri}");
-    }
+    send(&mut c, &req_notify(1, "/over", 0)).await;
+    let fs = sid_frames(&mut c, 1).await;
+    check_page(&fs, &vec![b'b'; at + 1], CAP);
+    assert_eq!(
+        field_names(&fs[0]),
+        ["action", "status", "body-stream", "reason"]
+    );
+    send(&mut c, &req_notify(1, "/big", 0)).await;
+    let fs = sid_frames(&mut c, 1).await;
+    check_page(&fs, &[b'b'; 20000], CAP);
+    assert_eq!(
+        field_names(&fs[0]),
+        [
+            "action",
+            "status",
+            "content-type",
+            "vars",
+            "cache-ttl",
+            "body-stream",
+            "reason",
+            "score"
+        ]
+    );
 
     let f = ask(&mut c, 129, "/fit129").await;
     assert_eq!(wire_frame_len(&f), CAP);
     assert_eq!(kv(&f, "body"), Some(Value::Bin(vec![b'b'; 16335])));
-    let f = ask(&mut c, 129, "/over129").await;
-    assert_compact_deny(&f, CAP, "/over129");
-    assert_eq!(stats.oversize_verdicts(), 3);
+    send(&mut c, &req_notify(129, "/over129", 0)).await;
+    check_page(&sid_frames(&mut c, 129).await, &[b'b'; 16336], CAP);
+    assert_eq!(stats.oversize_verdicts(), 0);
 }
 
 /// An oversize verdict that is not a deny or a redirect cannot be cut
@@ -4775,7 +5110,9 @@ fn usable_location_is_the_engines_test() {
 
 /// The send cap is min(engine HELLO max-frame-size, `Server::max_frame`);
 /// an engine HELLO without the field, or with 0, means 16384 (the other
-/// fallbacks: [`send_cap_fallbacks`]).
+/// fallbacks: [`send_cap_fallbacks`]). A deny whose body fits that cap
+/// goes inline; one byte more and the body streams as the deny page
+/// within it.
 #[tokio::test]
 async fn verdict_frame_cap_negotiated() {
     const OWN: u32 = DEFAULT_MAX_FRAME;
@@ -4797,19 +5134,22 @@ async fn verdict_frame_cap_negotiated() {
         assert_eq!(wire_frame_len(&f), limit, "{name}");
         assert!(kv(&f, "body").is_some(), "{name}: body dropped");
         assert_eq!(stats.oversize_verdicts(), 0, "{name}");
-        let f = ask(&mut c, 1, "/over").await;
-        assert_compact_deny(&f, limit, name);
-        assert_eq!(stats.oversize_verdicts(), 1, "{name}");
+        send(&mut c, &req_notify(1, "/over", 0)).await;
+        check_page(&sid_frames(&mut c, 1).await, &vec![b'b'; at + 1], limit);
+        assert_eq!(stats.oversize_verdicts(), 0, "{name}");
     }
 }
 
-/// The early-verdict path shares the check: an oversize early deny
-/// degrades like a final one.
+/// The early-verdict path shares the check: an early deny that does
+/// not fit even without its body degrades like a final one.
 #[tokio::test]
 async fn verdict_frame_cap_early() {
     let (mut c, stats) = cap_conn(
         ByUri {
-            pick: Box::new(|_| deny_body(20000)),
+            pick: Box::new(|_| Verdict {
+                body: Some(vec![b'b'; 100]),
+                ..deny_reason(20000)
+            }),
             early: true,
         },
         DEFAULT_MAX_FRAME,
@@ -4866,7 +5206,9 @@ impl AgentHandler for SinkByUri {
 }
 
 /// A sink's verdict goes through the same check: on a blocking stream
-/// (before LAST and at it) and on an async step.
+/// (before LAST and at it) and on an async step. Its denies here do not
+/// fit even without a body (a sink's deny page:
+/// [`deny_page_early_after_body_and_sinks`]).
 #[tokio::test]
 async fn verdict_frame_cap_sinks() {
     let (mut c, stats) = cap_conn(
@@ -4877,7 +5219,7 @@ async fn verdict_frame_cap_sinks() {
                     ..Verdict::allow()
                 }
             } else {
-                deny_body(20000)
+                deny_reason(20000)
             }
         })),
         DEFAULT_MAX_FRAME,
@@ -4971,14 +5313,15 @@ async fn verdict_frame_cap_allow_drops_reason_score() {
     assert_eq!(stats.oversize_verdicts(), 2);
 }
 
-/// An oversize deny without a status degrades to a bare deny: no
-/// status field, so the engine answers its default 403.
+/// An oversize deny without a status (here its reason does not fit)
+/// degrades to a bare deny: no status field, so the engine answers its
+/// default 403.
 #[tokio::test]
 async fn verdict_frame_cap_deny_default_status() {
     let (mut c, stats) = cap_conn(
         by_uri(|_| Verdict {
             action: "deny".into(),
-            body: Some(vec![b'b'; 20000]),
+            reason: Some("r".repeat(20000)),
             ..Default::default()
         }),
         DEFAULT_MAX_FRAME,
@@ -4992,14 +5335,31 @@ async fn verdict_frame_cap_deny_default_status() {
 }
 
 /// A body-carrying stream's verdict from `handle` (after LAST) goes
-/// through the same check.
+/// through the same check: an oversize deny streams its page, one that
+/// does not fit even without its body degrades.
 #[tokio::test]
 async fn verdict_frame_cap_after_body() {
-    let (mut c, stats) = cap_conn(by_uri(|_| deny_body(20000)), DEFAULT_MAX_FRAME, None).await;
+    let (mut c, stats) = cap_conn(
+        by_uri(|uri| match uri {
+            "/b" => deny_body(20000),
+            _ => Verdict {
+                body: Some(vec![b'b'; 100]),
+                ..deny_reason(20000)
+            },
+        }),
+        DEFAULT_MAX_FRAME,
+        None,
+    )
+    .await;
     send(&mut c, &req_notify(1, "/b", FL_NOTIFY_HAS_BODY)).await;
     send(&mut c, &body(1, FL_BODY_LAST, 0, b"a")).await;
-    let fs = read_through(&mut c, FT_VERDICT, 1).await;
-    assert_compact_deny(verdict_for(&fs, 1), CAP, "after body");
+    check_page(&sid_frames(&mut c, 1).await, &[b'b'; 20000], CAP);
+    assert_eq!(stats.oversize_verdicts(), 0);
+    send(&mut c, &req_notify(3, "/s", FL_NOTIFY_HAS_BODY)).await;
+    send(&mut c, &body(3, FL_BODY_LAST, 0, b"a")).await;
+    let fs = sid_frames(&mut c, 3).await;
+    assert_eq!(fs.len(), 1, "one VERDICT");
+    assert_compact_deny(&fs[0], CAP, "after body");
     assert_eq!(stats.oversize_verdicts(), 1);
 }
 
@@ -5058,7 +5418,7 @@ fn oversize_count_and_log_slot() {
     let stats = ServerStats::default();
     let mut lines = Vec::new();
     for sid in [5, 7] {
-        lines.push(push(&mut out, sid, deny_body(20000), &stats));
+        lines.push(push(&mut out, sid, deny_reason(20000), &stats));
     }
     assert!(lines[0].as_deref().is_some_and(|l| l.contains("sid 5")));
     assert_eq!(lines[1], None, "throttled");
@@ -5076,8 +5436,8 @@ fn oversize_count_and_log_slot() {
 /// sink would time out before the verdict went out.
 #[tokio::test]
 async fn verdict_frame_cap_log_after_queue() {
-    log_after_queue(by_uri(|_| deny_body(20000)), false).await;
-    log_after_queue(SinkByUri(Box::new(|_| deny_body(20000))), true).await;
+    log_after_queue(by_uri(|_| deny_reason(20000)), false).await;
+    log_after_queue(SinkByUri(Box::new(|_| deny_reason(20000))), true).await;
 }
 
 async fn log_after_queue<H: AgentHandler>(h: H, sink: bool) {
