@@ -841,6 +841,9 @@ struct ngx_http_xngin_ctx_s {
     unsigned                  deny_cacheable:1; /* the deny page's verdict
                                             may be cached once the page
                                             completes (ttl in cache_ttl) */
+    unsigned                  deny_bare:1;   /* streamed deny fell back to
+                                            bare status: skip entity res-hdr
+                                            sets on nginx's fallback page */
     unsigned                  sealed:1;      /* req_seal: no error_page
                                             hop while committed */
     unsigned                  seal_error_page:1;  /* r->error_page before */

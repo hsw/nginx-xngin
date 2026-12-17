@@ -1507,6 +1507,8 @@ ngx_http_xngin_resp_fail_finish(ngx_http_xngin_ctx_t *rctx,
                       "answering the deny status without it",
                       &rctx->error);
 
+        ngx_http_xngin_res_hdr_apply_ops(rctx->r, rctx, 1);
+        rctx->parent->deny_bare = 1;
         ngx_http_xngin_resp_deny_bare(rctx->parent, rctx->deny_status);
         return;
     }
@@ -2127,7 +2129,7 @@ ngx_http_xngin_header_filter(ngx_http_request_t *r)
         ngx_http_clear_last_modified(r);
     }
 
-    ngx_http_xngin_res_hdr_apply(r, ctx);
+    ngx_http_xngin_res_hdr_apply_ops(r, ctx, ctx->deny_bare);
 
     rc = ngx_http_xngin_next_header(r);
 
@@ -4913,8 +4915,12 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
     }
 
     /* resp verdict res-hdr ops apply first, parent's second (parent wins
-       on conflict — it was the request-time decision) */
-    ngx_http_xngin_res_hdr_apply(r, rctx);
+       on conflict — it was the request-time decision).  For a streamed
+       deny, defer until the page completes so a failed or empty page
+       skips entity headers (e.g. Content-Encoding) on nginx's fallback */
+    if (!(kind == XNAP_ACT_DENY && bstream)) {
+        ngx_http_xngin_res_hdr_apply(r, rctx);
+    }
 
     if (kind == XNAP_ACT_DENY) {
         r->headers_out.status = (status >= 400 && status < 600)
@@ -5102,10 +5108,15 @@ ngx_http_xngin_resp_repl_done(ngx_http_xngin_ctx_t *rctx)
         rctx->repl_deny = 0;
 
         if (rctx->repl == NULL) {
-            /* an empty page: the bare deny status, as without one */
+            /* an empty page: the bare deny status, as without one;
+               skip representation headers meant for the missing page */
+            ngx_http_xngin_res_hdr_apply_ops(r, rctx, 1);
+            ctx->deny_bare = 1;
             ngx_http_xngin_resp_deny_bare(ctx, rctx->deny_status);
             return;
         }
+
+        ngx_http_xngin_res_hdr_apply(r, rctx);
 
         /* the page is due: its content-type goes on now */
         if (rctx->deny_ctype.len) {
