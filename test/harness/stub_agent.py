@@ -109,6 +109,13 @@ class Stats:
         # after the stream's LAST or ABORT
         self.orphan_bodies = 0
         self.orphan_aborts = 0
+        # BODY/ABORT frames whose frame-id is not the stream's next
+        # one (SPEC 3.4: consecutive from the NOTIFY's 0), last 32:
+        # [sid, frame type, got, want]
+        self.fid_gaps = []
+        # BODY/ABORT frames whose frame-id was checked: every frame of
+        # an open stream (orphan ones after the stub decided are not)
+        self.fid_checked = 0
         # NOTIFY size fields (body-len, content-length) not tagged UINT64
         self.size_not_u64 = 0
         self.last_size_types = None   # {name: tag} of the last NOTIFY
@@ -456,6 +463,9 @@ class Conn:
             stats.pings += 1
             return xnap.enc_frame(xnap.FT_PONG, 0, fr.sid, fr.fid, fr.payload)
 
+        if fr.type in (xnap.FT_ABORT, xnap.FT_BODY):
+            self.check_fid(fr)
+
         if fr.type == xnap.FT_ABORT:
             stats.aborts += 1
             st = self.streams.pop(fr.sid, None)
@@ -558,9 +568,13 @@ class Conn:
                     "request-id": kd.get("request-id"),
                     "kvs": stats.last_notify,
                 }
+            # BODY/ABORT frames may follow (an ABORT on a stream with
+            # no body too): check_fid checks their ids
+            self.next_fid[fr.sid] = fr.fid + 1
             self.streams[fr.sid] = {
                 "msg": msg, "kvs": kvs, "headers": headers,
                 "bodies": [], "async": bool(fr.flags & xnap.FL_NOTIFY_ASYNC),
+                "has_body": bool(fr.flags & xnap.FL_NOTIFY_HAS_BODY),
             }
             if msg == "http-response":
                 lg = {"uri": kd.get("uri"),
@@ -594,6 +608,22 @@ class Conn:
             return None
 
         return None
+
+    def check_fid(self, fr):
+        """frame-id of an engine BODY/ABORT against the stream's next
+        one; the stream ends at its ABORT or BODY LAST, or, without
+        HAS_BODY, at the stub's verdict"""
+        want = self.next_fid.get(fr.sid)
+        if want is None:
+            return
+        stats.fid_checked += 1
+        if fr.fid != want:
+            stats.fid_gaps.append([fr.sid, fr.type, fr.fid, want])
+            del stats.fid_gaps[:-32]
+        if fr.type == xnap.FT_ABORT or fr.flags & xnap.FL_BODY_LAST:
+            del self.next_fid[fr.sid]
+        else:
+            self.next_fid[fr.sid] = fr.fid + 1
 
     async def decide_early(self, sid, on_body=False):
         """Speculative verdict on NOTIFY for rules marked
@@ -690,6 +720,9 @@ class Conn:
         st = self.streams.pop(sid, None)
         if st is None:
             return None
+        if not st["has_body"]:
+            # nothing more is checked on it: keep no entry per stream
+            self.next_fid.pop(sid, None)
 
         if st["msg"] == "http-response":
             return await self.decide_res(sid, st)

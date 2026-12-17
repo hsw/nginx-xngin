@@ -95,21 +95,37 @@ python3 -m pytest test/cases -q
   `rustfmt` only on the files you touch that are clean (it follows
   `mod`/`#[path]` into other files: check `git status` after), and
   keep edits to unclean files hand-formatted.
-- Coverage (CI `coverage` job: required, but failed tests there
-  only warn — it fails only when no report comes out):
-  `--coverage -O0 -g` with threads, file-aio, debug; v3 per the
-  runner's OpenSSL (QUIC bullet below), and without it a
-  `::warning::` and a step-summary line say h3 is not measured;
-  aioquic is in its pip install. `XNGIN_COVERAGE=1` makes
-  `Stack.stop()` wait for nginx to exit (counters are written at
-  a clean exit only). Locally: gcov counters accumulate per tree
-  across runs and stale `.gcda` survive a module source change,
-  so measure in a fresh tree; pass `<tree>/objs/addon/module` to
-  gcovr as its search path (`gcovr --root . --filter module/
-  <tree>/objs/addon/module`) — `--object-directory` alone still
-  scans all of `--root`, and other trees' `.gcda` under it get
-  merged in. `COVERAGE=1 test/awslc/build.sh` gives a gcov AWS-LC
-  build (own `XNGIN_AWSLC_WORK`, or it replaces the plain one).
+- Coverage (CI `coverage` job: required, but failed tests there only
+  warn — it fails only when no report comes out): `--coverage -O0 -g
+  -DXNGIN_FAULT` with threads, file-aio, debug; v3 per the runner's
+  OpenSSL (QUIC bullet below), and without it a `::warning::` and a
+  step-summary line say h3 is not measured; aioquic is in its pip
+  install. `XNGIN_COVERAGE=1` makes `Stack.stop()` wait for nginx to
+  exit (counters are written at a clean exit only). Locally: gcov
+  counters accumulate per tree across runs and stale `.gcda` survive a
+  module source change, so measure in a fresh tree; pass
+  `<tree>/objs/addon/module` to gcovr as its search path (`gcovr
+  --root . --filter module/ <tree>/objs/addon/module`) —
+  `--object-directory` alone still scans all of `--root`, and other
+  trees' `.gcda` under it get merged in. `COVERAGE=1
+  test/awslc/build.sh` gives a gcov AWS-LC build (own
+  `XNGIN_AWSLC_WORK`, or it replaces the plain one).
+- Fault hook (module.h comment block): `-DXNGIN_FAULT` compiles it in
+  (coverage and ASan CI cc-opt; release builds carry no hook symbol).
+  `XNGIN_FAULT=<site>[@<frame>]:<n>[,...]` read per worker at
+  init_process; each entry fires at its site's n-th hit only. Sites:
+  `pkt_reserve`, `conn_queue` (stream frames only; `@<frame>` = notify,
+  body, abort, tap-body or tap-abort), `conn_queue_ref` (the zero-copy
+  BODY data frames: a single-buffer request body, a held response;
+  same filter). Each fire logs WARN `xngin: fault <site> injected at
+  hit <n>`: assert it (`stacklib.assert_injected`), or a fault that
+  never fired passes; an invalid entry (an empty one too: `,,` or a
+  trailing comma) and any past the 8th in the list, valid or not, is
+  an ALERT and ignored. Tests
+  (`test/cases/test_fault_*.py`) gate on `stacklib.HAVE_FAULT` and pass
+  `Stack(nginx_env={"XNGIN_FAULT": ...})`: Stack then writes
+  `env XNGIN_FAULT;` into the main context — `main_extra` lands in
+  `http{}`, where `env` is not allowed.
 - `test_leak_watch.py::test_metrics_conns_match_engine` needs a module
   built from a tree with `xngin_status prometheus`; an older .so fails
   the config with "invalid number of arguments".
@@ -261,8 +277,10 @@ python3 -m pytest test/cases -q
   slots in place broke the probe chains, so such a del stopped at the
   cleared slot and left a slot pointing at the freed ctx.
   Local ASan lane: configure a second tree with
-  `--with-cc-opt='-fsanitize=address,undefined -fno-sanitize=alignment -fno-sanitize=nonnull-attribute -DNGX_DEBUG_PALLOC=1 -g'`
-  + `--with-ld-opt='-fsanitize=address,undefined'`, then
+  `--with-cc-opt='-fsanitize=address,undefined -fno-sanitize=alignment -fno-sanitize=nonnull-attribute -DNGX_DEBUG_PALLOC=1 -DXNGIN_FAULT -g'`
+  + `--with-ld-opt='-fsanitize=address,undefined'` (`-DXNGIN_FAULT`
+  goes in configure's cc-opt, not a make-time CFLAGS: `HAVE_FAULT`
+  reads it from `nginx -V`, and the fault tests skip without it), then
   `ASAN_OPTIONS=log_path=<dir>/asan:detect_leaks=0:detect_odr_violation=0`
   + pytest --basetemp=<dir>/pytest; works on macOS/Apple clang.
   nonnull-attribute is off because nginx core memcpy(dst,NULL,0)s empty
