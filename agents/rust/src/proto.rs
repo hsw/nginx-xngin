@@ -6,6 +6,8 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 pub const VERSION: u32 = 2;
 /// Default `max-frame-size` (SPEC.md §3).
 pub const DEFAULT_MAX_FRAME: u32 = 16384;
+/// Smallest `max-frame-size` the engine negotiates (SPEC.md §5).
+pub(crate) const MIN_MAX_FRAME: u32 = 1024;
 /// Deepest KVL nesting a decoder accepts (SPEC.md §3.2); a payload's
 /// KVL value is level 1. Bounds the decoder's recursion.
 pub const MAX_KVL_DEPTH: usize = 32;

@@ -71,6 +71,10 @@ const (
 // DefaultMaxFrame is the SPEC default max-frame-size.
 const DefaultMaxFrame = 16384
 
+// minMaxFrame is the smallest max-frame-size the engine negotiates
+// (SPEC §5).
+const minMaxFrame = 1024
+
 // MaxKVLDepth is the deepest KVL nesting the decoder accepts (SPEC
 // §3.2); a payload's KVL value is level 1. A deeper frame is
 // ErrProtocol.

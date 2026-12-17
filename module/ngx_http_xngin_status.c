@@ -12,7 +12,6 @@
  */
 
 
-#define XNAP_NELTS(a)  (sizeof(a) / sizeof((a)[0]))
 #define XNAP_NSTATS                                                           \
     (sizeof(ngx_http_xngin_group_stats_t) / sizeof(ngx_http_xngin_stat_t))
 
