@@ -1632,3 +1632,143 @@ def test_res_deny_page_not_in_proxy_cache(stack, raw_backend, tmp_path,
         assert got.get("res_notifies", 0) == 2, got
         assert [x[1] for x in be.hits] == ["/r/c"], be.hits
     _no_alerts(s)
+
+
+# ---- res-hdr entries on a deny whose page never completes ----
+
+# a deny verdict describing its streamed page: entity headers meant
+# for the page's own bytes (a Content-Encoding among them) next to
+# status-level ones.  When the page never completes the bare answer
+# must drop the entity entries — a leftover Content-Encoding would
+# make nginx's own page undecodable — and keep the rest
+MIXED_HDRS = {"Content-Encoding": "gzip",
+              "Content-Type": "application/x-block-page",
+              "ETag": '"blockpage-v1"',
+              "Cache-Control": "no-store",
+              "X-Block-Reason": "waf-rules"}
+
+
+def _deny_mixed():
+    return _deny({"res_hdr_set": dict(MIXED_HDRS)})
+
+
+def _entity_stripped(hdrs):
+    """none of the page's entity headers, the status-level ones kept"""
+    hl = _lower(hdrs)
+    assert "content-encoding" not in hl, hdrs
+    assert "etag" not in hl, hdrs
+    assert hl.get("content-type") != "application/x-block-page", hdrs
+    assert hl.get("cache-control") == "no-store", hdrs
+    assert hl.get("x-block-reason") == "waf-rules", hdrs
+
+
+def test_completed_deny_page_keeps_res_hdr_entries(stack):
+    """the control: every res-hdr entry reaches the client while the
+    page does"""
+    s = _stack(stack, {"stream_body_size": PAGE_LEN},
+               verdict=_deny_mixed())
+    st, hdrs, body = s.request("/p", method="POST", data=b"x",
+                               headers={"content-type": "text/plain"})
+    assert (st, body == PAGE) == (403, True), (st, body[:300])
+    hl = _lower(hdrs)
+    assert hl.get("etag") == '"blockpage-v1"', hdrs
+    assert hl.get("cache-control") == "no-store", hdrs
+    assert hl.get("x-block-reason") == "waf-rules", hdrs
+    _no_alerts(s)
+
+
+def test_failed_deny_page_strips_entity_headers(stack):
+    """the stream dies after the first frame: the bare deny answer
+    carries none of the page's entity headers (the Content-Encoding
+    would make it undecodable), the status-level entries still apply"""
+    s = _stack(stack, {"stream_body_size": PAGE_LEN,
+                       "stream_stop_before_last": True},
+               verdict=_deny_mixed(), timeout="500ms")
+    h0 = hits(s)
+    st, hdrs, body = s.request("/p", method="POST", data=b"x",
+                               headers={"content-type": "text/plain"})
+    _bare_deny(s, st, body, "timeout", h0)
+    _entity_stripped(hdrs)
+    _no_alerts(s)
+
+
+def test_empty_deny_page_strips_entity_headers(stack):
+    """an empty page is no failure but no page either: the bare status
+    answers without the entity headers, as a failed one does"""
+    s = _stack(stack, {"stream_body": ""}, verdict=_deny_mixed())
+    h0 = hits(s)
+    st, hdrs, body = s.request("/p", method="POST", data=b"x",
+                               headers={"content-type": "text/plain"})
+    _bare_deny(s, st, body, "", h0)
+    _entity_stripped(hdrs)
+    _no_alerts(s)
+
+
+def test_res_failed_deny_page_strips_entity_headers(stack):
+    """same on the response stream: a held response whose deny page
+    never completes answers the bare status without the page's entity
+    headers"""
+    s = _res_stack(stack, {"stream_body_size": PAGE_LEN,
+                           "stream_stop_before_last": True},
+                   verdict=_deny_mixed(), timeout="500ms")
+    st, hdrs, body = s.request("/r")
+    _res_bare(s, st, hdrs, body, "timeout")
+    _entity_stripped(hdrs)
+    _no_alerts(s)
+
+
+def test_res_empty_deny_page_strips_entity_headers(stack):
+    s = _res_stack(stack, {"stream_body": ""}, verdict=_deny_mixed())
+    st, hdrs, body = s.request("/r")
+    _res_bare(s, st, hdrs, body, "")
+    _entity_stripped(hdrs)
+    _no_alerts(s)
+
+
+def test_ssi_include_failed_deny_page_is_bare(stack, tmp_path):
+    """a failed deny page for an SSI include: the bare deny answer
+    stands in for the include.  The entity strip on a subrequest copies
+    the entries it keeps into a fresh array rather than compacting in
+    place — a shared array must survive unmutated"""
+    www = tmp_path / "www" / "page"
+    www.mkdir(parents=True)
+    (www / "s.html").write_text(
+        'before <!--# include virtual="/sec/x" --> after\n')
+    loc = (f"location /page/ {{ ssi on; root {tmp_path}/www; }}\n"
+           "location /sec/ { xngin_enable on; xngin_group waf; "
+           "xngin_internal on; proxy_pass http://backend; }\n")
+    r = rules(req_rules=[{"match": {"uri_contains": "/sec/"},
+                          "verdict": _deny_mixed(),
+                          "behavior": {"stream_body_size": PAGE_LEN,
+                                       "stream_stop_before_last": True}}])
+    s = stack(agents_rules=[r], loglevel="info", timeout="500ms",
+              loc_blocks=PLAIN + loc).start()
+    h0 = hits(s)
+    st, _, body = s.request("/page/s.html")
+    assert st == 200, body[:300]
+    assert body.startswith(b"before "), body[:300]
+    assert body.endswith(b" after\n"), body[-300:]
+    assert PAGE[:64] not in body
+    assert b"403 Forbidden" in body, body[:300]
+    assert hits(s) == h0
+    _no_alerts(s)
+    st, _, _ = s.request("/ok")
+    assert st == 200
+
+
+def test_cached_empty_deny_page_replays_without_entity_headers(stack):
+    """an empty page is cached as the bare deny it answered with; the
+    hit must not resurrect the entity headers the strip removed before
+    the verdict was stored"""
+    s = _cache_stack(stack, {"stream_body": ""},
+                     _deny({"cache_ttl": 60,
+                            "res_hdr_set": dict(MIXED_HDRS)}))
+    for expect in ("miss", "hit"):
+        h0 = hits(s)
+        st, hdrs, body = s.request("/p")
+        assert st == 403, (st, body[:300])
+        assert b"403 Forbidden" in body, body[:300]
+        _entity_stripped(hdrs)
+        assert hits(s) == h0
+    assert _caches(s, 403, 2) == ["miss", "hit"]
+    _no_alerts(s)
