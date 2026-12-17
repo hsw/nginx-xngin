@@ -204,10 +204,13 @@ on a remote Alpine Linux host):
 - **standalone** — the same vanilla binary plus our
   `ngx_http_ssl_fingerprint_module.so` via `load_module`
 
-Each lane serves two ports: **off** (`ja4 off`, fixed body — a plain
-handshake) and **on** (`return 200 "$http_ssl_ja4"` — forces CH capture,
-lazy JA4 parse, SHA256, emit per connection). The on−off delta isolates
-the fingerprinting cost.
+Each lane serves two ports. For phuslu, **off** is `ja4 off` (capture
+still happens inside its patched OpenSSL) and **on** is
+`return 200 "$http_ssl_ja4"`. For the standalone module, **off** now
+explicitly disables `xngin_tls_inspect`/`xngin_h2_inspect`; **on**
+enables TLS inspection and reads the legacy `$http_ssl_ja4` alias,
+forcing CH capture, lazy JA4 parse, SHA256, and emit per connection.
+The on−off delta isolates the fingerprinting cost.
 
 **Sequential mode** (single connection at a time, wall-clock handshake
 µs + worker CPU/conn from `/proc/<wpid>/stat`) has a ~±50µs noise floor
@@ -237,15 +240,18 @@ Reading it:
 - The structural difference is where the cost sits: phuslu's OpenSSL
   patch serializes `fp_ja_data` inside the client_hello callback on
   **every** handshake — even with `ja3 off; ja4 off` (the flags only
-  gate the lazy string compute at variable access). Ours pays only a
-  ~5µs raw-hello memcpy at handshake time; everything else is deferred
-  to first variable read, so `ja4 off` is ~free.
-- `test/bench/fp_parity.py` verifies the outputs, not just the cost:
-  6/6 byte-identical JA4/`greased`/h2-fingerprint strings vs the phuslu
-  lane across pyssl t13/t12, s_client, curl h1+h2, and a GREASE-led
-  ClientHello (`grease_tls12.py`, a pure-Python TLS 1.2 client — Go and
-  pyssl refuse to emit arbitrary codepoints, and wire-level injection
-  desyncs the TLS 1.3 transcript).
+  gate the lazy string compute at variable access). The standalone
+  module pays only a small raw-hello copy at handshake time when
+  `xngin_tls_inspect` is on; parsing, hashing, and formatting are
+  deferred to first variable read. With inspection off, capture is
+  absent rather than merely unused.
+- `test/bench/fp_parity.py` remains a legacy-output spot check, not a
+  canonical h2 contract: the common JA4/`greased`/curl-h2 strings match
+  the phuslu lane across pyssl t13/t12, s_client, curl h1+h2, and a
+  GREASE-led ClientHello. The standalone module now renders xngin's
+  canonical h2 format for edge cases phuslu does not implement (bare
+  GREASE setting ids, priority frames, and broader pseudo-header
+  ordering).
 
 ```sh
 python3 test/bench/bench_fp_compare.py \

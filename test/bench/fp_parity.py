@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
-"""Fingerprint output parity check: standalone ssl-fingerprint module
-vs phuslu/nginx-ssl-fingerprint, byte-for-byte.
+"""Legacy fingerprint output spot-check: standalone ssl-fingerprint
+module vs phuslu/nginx-ssl-fingerprint, byte-for-byte.
+
+This compares the legacy JA4/greased variables and the common curl
+h2 shape.  It is not a canonical h2-format contract: the standalone
+module now intentionally uses xngin's canonical h2 rendering (for
+example bare GREASE and priority frames), which phuslu does not
+implement.
 
 Spins each lane's nginx (phuslu patched binary; standalone = vanilla
 binary + load_module .so) on its own port with an identical server

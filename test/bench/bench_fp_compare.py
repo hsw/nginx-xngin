@@ -10,9 +10,9 @@ Lanes (each gets its own nginx conf, run sequentially on one worker):
            capture only, on port = capture + lazy compute.
   standalone our patch-free ssl-fingerprint/ dynamic module on the
            VANILLA binary via load_module + --fp-so; off port =
-           `ja4 off` (msg_cb ch_raw capture only), on port =
-           `return 200 "$http_ssl_ja4"` (lazy parse+emit — same
-           shape as phuslu's lazy model)
+           inspection disabled, on port = `xngin_tls_inspect on` and
+           `return 200 "$http_ssl_ja4"` (capture + lazy parse+emit —
+           same shape as phuslu's lazy model)
   xngin    our dynamic module; off port = plain, on port =
            `xngin_tls_inspect on` + `return 200 "$xngin_ja4"` —
            ch_raw capture at handshake + lazy JA4 compute on the
@@ -87,11 +87,16 @@ SRV_PHUSLU = """\
 SRV_STANDALONE = """\
     server {{
         listen {p1} ssl;
+        xngin_tls_inspect off;
+        xngin_h2_inspect off;
         ja4 off;
         location / {{ return 200 "ok\\n"; }}
     }}
     server {{
         listen {p2} ssl;
+        xngin_tls_inspect on;
+        xngin_h2_inspect off;
+        ja4 on;
         location / {{ return 200 "$http_ssl_ja4\\n"; }}
     }}
 """

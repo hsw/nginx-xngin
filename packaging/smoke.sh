@@ -64,6 +64,43 @@ CONF_EXTRA=""
 [ "$have_fp" = 1 ] && CONF_EXTRA="    ja4 on;"
 [ "$have_xngin" = 1 ] && CONF_EXTRA="$CONF_EXTRA
     xngin_tls_inspect on;"
+H2PORT=$((PORT + 1))
+FP_LOG_FORMAT=""
+FP_LOCS=""
+FP_H2_SERVER=""
+if [ "$have_fp" = 1 ]; then
+    FP_LOG_FORMAT="    log_format fp '\$uri \$status \$xngin_h2fp';"
+    FP_LOCS="        location = /postauth {
+            auth_request /auth;
+            return 200 \"ja4h=\$xngin_ja4h\\n\";
+        }
+        location = /auth {
+            return 200 \"auth=\$xngin_ja4h\";
+        }
+        location = /legacyoff {
+            ja4 off;
+            return 200 \"legacy=\$http2_fingerprint canonical=\$xngin_h2fp\\n\";
+        }
+        location = /legacyon {
+            return 200 \"legacy=\$http2_fingerprint canonical=\$xngin_h2fp\\n\";
+        }
+        location = /preoff {
+            ja4 off;
+            set \$fpprobe \$http2_fingerprint;
+            rewrite ^ /legacyon last;
+        }
+        location = /preon {
+            set \$fpprobe \$http2_fingerprint;
+            rewrite ^ /legacyoff last;
+        }"
+    FP_H2_SERVER="    server {
+        listen 127.0.0.1:$H2PORT proxy_protocol;
+        http2 on;
+        xngin_h2_inspect on;
+        access_log $WORKDIR/h2fp.log fp;
+        location / { return 200 \"h2=\$xngin_h2fp\\n\"; }
+    }"
+fi
 BODY="ok"
 [ "$have_fp" = 1 ] && BODY="$BODY ja4=\$http_ssl_ja4"
 [ "$have_xngin" = 1 ] && BODY="$BODY xja4=\$xngin_ja4"
@@ -75,6 +112,7 @@ $LOADS
 events { worker_connections 64; }
 http {
     access_log off;
+$FP_LOG_FORMAT
     server {
         listen 127.0.0.1:$PORT ssl;
         http2 on;
@@ -82,14 +120,19 @@ http {
         ssl_certificate_key $WORKDIR/key.pem;
 $CONF_EXTRA
         location / { return 200 "$BODY\n"; }
+$FP_LOCS
     }
+$FP_H2_SERVER
 }
 EOF
 
 # `http2 on;` exists only since 1.25.1 — if -t rejects it, fall back to
 # the old `listen ... http2;` syntax
 if ! "$NGINX" -t -q -c "$WORKDIR/nginx.conf" 2>/dev/null; then
-    sed -i.bak 's/^\( *listen .*\) ssl;/\1 ssl http2;/; /^ *http2 on;$/d' \
+    sed -i.bak \
+        -e 's/^\( *listen .*\) ssl;/\1 ssl http2;/' \
+        -e 's/^\( *listen .* proxy_protocol\);/\1 http2;/' \
+        -e '/^ *http2 on;$/d' \
         "$WORKDIR/nginx.conf"
 fi
 if ! "$NGINX" -t -q -c "$WORKDIR/nginx.conf" >"$WORKDIR/t.log" 2>&1; then
@@ -99,12 +142,90 @@ if ! "$NGINX" -t -q -c "$WORKDIR/nginx.conf" >"$WORKDIR/t.log" 2>&1; then
 fi
 echo "smoke: nginx -t OK ($(basename "$NGINX") $( "$NGINX" -v 2>&1 | sed 's/.*nginx\///'))"
 
+h2c_write() {
+    printf '%b' "$1" > "$WORKDIR/h2c-probe.bin"
+    cat "$WORKDIR/h2c-probe.bin" >&3
+}
+
+h2c_probe() {
+    local mode=$1 split=$2
+    local ppv1='PROXY TCP4 127.0.0.1 127.0.0.1 12345 80\r\n'
+    local ppv2='\r\n\r\n\000\r\nQUIT\n\041\021\000\014\177\000\000\001\177\000\000\001\060\071\000\120'
+    local h2open='PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\000\000\000\004\000\000\000\000\000\000\000\006\001\005\000\000\000\001\202\206\204\001\001x'
+    exec 3<>"/dev/tcp/127.0.0.1/$H2PORT" || return 1
+    if [ "$mode" = v1 ]; then
+        if [ "$split" = 1 ]; then
+            h2c_write "$ppv1"
+            sleep 0.2
+            h2c_write "$h2open"
+        else
+            h2c_write "$ppv1$h2open"
+        fi
+    else
+        if [ "$split" = 1 ]; then
+            h2c_write "$ppv2"
+            sleep 0.2
+            h2c_write "$h2open"
+        else
+            h2c_write "$ppv2$h2open"
+        fi
+    fi
+    sleep 0.3
+    exec 3>&-
+    exec 3<&-
+}
+
+rm -f "$WORKDIR/h2fp.log" "$WORKDIR/h2c-probe.bin"
 "$NGINX" -c "$WORKDIR/nginx.conf" || { echo "smoke: nginx start failed" >&2; exit 1; }
 ok=0
 for i in $(seq 1 40); do
     resp=$(curl -ks --max-time 2 "https://127.0.0.1:$PORT/" 2>/dev/null) && { ok=1; break; }
     sleep 0.25
 done
+if [ "$ok" = 1 ] && [ "$have_fp" = 1 ]; then
+    post=$(curl -ks --max-time 2 -X POST "https://127.0.0.1:$PORT/postauth" 2>/dev/null || true)
+    printf '%s' "$post" | grep -q '^ja4h=po' || {
+        echo "smoke: POST/auth_request JA4H regression failed: $post" >&2
+        ok=0
+    }
+
+    legacyoff=$(curl -ks --max-time 2 --http2 "https://127.0.0.1:$PORT/legacyoff" 2>/dev/null || true)
+    printf '%s' "$legacyoff" | grep -q '^legacy= canonical=[^ ]' || {
+        echo "smoke: ja4 off legacy h2 regression failed: $legacyoff" >&2
+        ok=0
+    }
+    preoff=$(curl -ks --max-time 2 --http2 "https://127.0.0.1:$PORT/preoff" 2>/dev/null || true)
+    printf '%s' "$preoff" | grep -q '^legacy=[^ ]' || {
+        echo "smoke: off-to-on redirect legacy h2 regression failed: $preoff" >&2
+        ok=0
+    }
+    preon=$(curl -ks --max-time 2 --http2 "https://127.0.0.1:$PORT/preon" 2>/dev/null || true)
+    printf '%s' "$preon" | grep -q '^legacy= canonical=[^ ]' || {
+        echo "smoke: on-to-off redirect legacy h2 regression failed: $preon" >&2
+        ok=0
+    }
+
+    h2c_probe v1 0 || {
+        echo "smoke: h2c PROXY v1 probe failed to connect/write" >&2
+        ok=0
+    }
+    h2c_probe v2 1 || {
+        echo "smoke: h2c PROXY v2 probe failed to connect/write" >&2
+        ok=0
+    }
+    h2lines=0
+    for _ in $(seq 1 20); do
+        h2lines=$(grep -Fxc '/ 200 |0|0|m,s,p,a' "$WORKDIR/h2fp.log" 2>/dev/null || true)
+        [ "$h2lines" = 2 ] && break
+        sleep 0.25
+    done
+    [ "$h2lines" = 2 ] || {
+        echo "smoke: h2c PROXY fingerprint regression failed; h2fp.log:" >&2
+        cat "$WORKDIR/h2fp.log" >&2 2>/dev/null || true
+        ok=0
+    }
+fi
+
 "$NGINX" -c "$WORKDIR/nginx.conf" -s stop >/dev/null 2>&1
 sleep 0.3
 [ "$ok" = 1 ] || { echo "smoke: no response; error.log:" >&2; cat "$WORKDIR/error.log" >&2; exit 1; }

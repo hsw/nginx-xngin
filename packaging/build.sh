@@ -210,6 +210,7 @@ configure_distro() {
 configure_org() {
     local dir="$1" v3="$2"
     local args=(--with-compat --with-http_ssl_module --with-http_v2_module
+                --with-http_auth_request_module
                 --with-stream --with-stream_ssl_module --with-stream_ssl_preread_module
                 --add-dynamic-module="$SRC/module" --add-dynamic-module="$SRC/ssl-fingerprint")
     [ "$v3" = 1 ] && args+=(--with-http_v3_module)
