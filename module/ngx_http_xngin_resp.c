@@ -664,6 +664,17 @@ ngx_http_xngin_resp_entity_name(ngx_str_t *name)
 
 
 static void
+ngx_http_xngin_resp_trailers_clear(ngx_http_request_t *r)
+{
+    /* upstream trailers announced or already collected */
+    r->headers_out.trailers.part.nelts = 0;
+    r->headers_out.trailers.part.next = NULL;
+    r->headers_out.trailers.last = &r->headers_out.trailers.part;
+    r->expect_trailers = 0;
+}
+
+
+static void
 ngx_http_xngin_resp_entity_scrub(ngx_http_request_t *r,
     ngx_http_xngin_ctx_t *ctx)
 {
@@ -716,11 +727,7 @@ ngx_http_xngin_resp_entity_scrub(ngx_http_request_t *r,
     r->headers_out.charset.data = NULL;
     r->headers_out.content_type_hash = 0;
 
-    /* upstream trailers announced or already collected */
-    r->headers_out.trailers.part.nelts = 0;
-    r->headers_out.trailers.part.next = NULL;
-    r->headers_out.trailers.last = &r->headers_out.trailers.part;
-    r->expect_trailers = 0;
+    ngx_http_xngin_resp_trailers_clear(r);
 }
 
 
@@ -829,8 +836,12 @@ ngx_http_xngin_resp_release_body(ngx_http_xngin_ctx_t *ctx,
 
     if (ctx->res_body_set) {
         /* module-generated body — upstream representation headers go
-           first so res-hdr ops below apply to the emitted response */
+           first so res-hdr ops below apply to the emitted response.
+           Clear trailers again even if entity_scrub already ran at an
+           early verdict: an upstream finishing while a streamed body
+           was in flight can still populate r->headers_out.trailers */
         ngx_http_xngin_resp_entity_scrub(r, ctx);
+        ngx_http_xngin_resp_trailers_clear(r);
         ngx_http_clear_content_length(r);
         ngx_http_clear_etag(r);
         ngx_http_clear_last_modified(r);
@@ -1426,6 +1437,7 @@ ngx_http_xngin_resp_deny_bare(ngx_http_xngin_ctx_t *ctx, ngx_int_t status)
     ctx->resp_sent = 1;
     ctx->own_resp = 1;      /* also past an error_page hop */
     ctx->res_body_set = 0;
+    ngx_http_xngin_resp_trailers_clear(ctx->r);
     ngx_http_xngin_resp_finalize(ctx, status);
 }
 
