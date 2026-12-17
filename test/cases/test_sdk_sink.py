@@ -135,16 +135,24 @@ def _noise(n, seed=7):
     return bytes(out)
 
 
-def _req(s, method, path, body=None, timeout=TIMEOUT_S * 2):
-    """(status, body) of one request on a fresh connection"""
+def _fetch(s, method, path, body=None, timeout=TIMEOUT_S * 2):
+    """(status, {lower name: value}, body) of one request on a fresh
+    connection"""
     c = http.client.HTTPConnection("127.0.0.1", s.listen_port,
                                    timeout=timeout)
     try:
         c.request(method, path, body, headers={"Host": HOST})
         r = c.getresponse()
-        return r.status, r.read()
+        got = r.read()
+        return r.status, {k.lower(): v for k, v in r.getheaders()}, got
     finally:
         c.close()
+
+
+def _req(s, method, path, body=None, timeout=TIMEOUT_S * 2):
+    """(status, body) of one request on a fresh connection"""
+    st, _, got = _fetch(s, method, path, body, timeout)
+    return st, got
 
 
 def _post_head(sock, path, length, first):

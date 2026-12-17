@@ -232,10 +232,16 @@ def check_tap(rs, body, cap):
     assert r["sha"] == sha(body[:n]), brief(rs)
 
 
-def no_alerts(s):
-    """the stack's error log has no [alert] and no [emerg]"""
-    log = s.error_log()
-    assert "[alert]" not in log and "[emerg]" not in log, log[-2000:]
+def no_alerts(s, crit=False):
+    """the stack's error log has no [alert] and no [emerg] (a worker
+    that died on a signal is logged at [alert]); with *crit*, no [crit]
+    either (a test whose agent or upstream is meant to be unreachable
+    gets [crit] connect errors)"""
+    bad = ("[alert]", "[emerg]", "exited on signal") + \
+        (("[crit]",) if crit else ())
+    lines = [ln for ln in s.error_log().splitlines()
+             if any(b in ln for b in bad)]
+    assert not lines, lines
 
 
 # the engine closed an agent conn whose stream's ABORT it could not
@@ -329,12 +335,11 @@ def nginx_built_with(flag):
 READ_SLACK = 16384
 
 
-def worker_rchar(s):
-    """bytes the nginx worker has read so far: /proc/<pid>/io rchar,
-    which read(), pread() and sendfile() add to (native file AIO does
-    not).  The test is skipped without a readable procfs"""
-    if not os.path.exists("/proc/self/io"):
-        pytest.skip("no /proc/<pid>/io")
+def worker_pid(s):
+    """the pid of the stack's one nginx worker process.  The test is
+    skipped without a readable procfs or unless there is exactly one"""
+    if not os.path.exists("/proc/self/cmdline"):
+        pytest.skip("no /proc/<pid>/cmdline")
 
     def worker(p):
         try:
@@ -347,8 +352,18 @@ def worker_rchar(s):
     pids = [p for p in s.worker_pids() if worker(p)]
     if len(pids) != 1:
         pytest.skip(f"no single readable worker: {pids}")
+    return pids[0]
+
+
+def worker_rchar(s):
+    """bytes the nginx worker has read so far: /proc/<pid>/io rchar,
+    which read(), pread() and sendfile() add to (native file AIO does
+    not).  The test is skipped without a readable procfs"""
+    if not os.path.exists("/proc/self/io"):
+        pytest.skip("no /proc/<pid>/io")
+    pid = worker_pid(s)
     try:
-        with open(f"/proc/{pids[0]}/io") as f:
+        with open(f"/proc/{pid}/io") as f:
             for ln in f:
                 k, v = ln.split(":")
                 if k == "rchar":

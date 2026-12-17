@@ -53,6 +53,7 @@ HAVE_SLICE = "http_slice_module" in _v  # slice directive
 HAVE_CACHE = "--without-http-cache" not in _v  # *_cache directives
 HAVE_JA4T = sys.platform == "linux"   # TCP_SAVE_SYN / TCP_SAVED_SYN
 HAVE_DEBUG = "--with-debug" in _v     # error_log ... debug logs debug lines
+HAVE_SANITIZER = "-fsanitize" in _v  # ASan/UBSan build: RSS is inflated
 # the module's fault hook (module.h comment block for the syntax):
 # XNGIN_FAULT=<site>[@<frame>]:<n> fails the n-th hit of a site;
 # Stack(nginx_env={"XNGIN_FAULT": ...}) passes it on to the workers
@@ -101,6 +102,7 @@ def _knows(directive, http=""):
 HAVE_EARLY_HINTS = _knows("early_hints 1;")  # not in freenginx
 HAVE_PROXY_TRAILERS = _knows("proxy_pass_trailers on;")  # not in freenginx
 HAVE_TUNNEL = _knows("tunnel_pass;")  # CONNECT; not in freenginx
+HAVE_GZIP = _knows("gzip on;")  # --without-http_gzip_module
 # Angie's API tree and its Prometheus renderer (both built by default);
 # the module's template matches paths by regex, which needs PCRE
 HAVE_API = IS_ANGIE and _knows("api /status/;")

@@ -113,7 +113,12 @@ client ──► nginx worker ──► [access phase] ngx_http_xngin_module
    (redirect), mutate `r->headers_in` (hdr-set/unset), swap the captured
    request body (req-body), rewrite the request target
    (req-uri/req-args), stash vars, and arm response mutations
-   (res-hdr-*, res-body) for the output filters.
+   (res-hdr-*, res-body) for the output filters. A `body-stream`
+   verdict keeps the stream registered (`repl_wait`) and collects the
+   agent's BODY frames in the `repl` chain up to `LAST`
+   (`ngx_http_xngin_repl_body`, capped at `xngin_body_max` /
+   `xngin_res_body_max`): a replacement body on `allow`, the deny page
+   on `deny` (see *Deny pages*).
 6. Optional second round-trip (`xngin_response on`): response
    headers/body held → `http-response` NOTIFY + BODY frames → response
    VERDICT → emit mutated/denied/held response. `xngin_response async`
@@ -128,10 +133,43 @@ client ──► nginx worker ──► [access phase] ngx_http_xngin_module
    timeout → one retry on another conn, then `xngin_fail open|close`
    (a streamed replacement under way: the 503, no retry); agent `ABORT`
    → same as conn death.
+   A streamed deny page under way is never retried and never takes
+   the fail policy: its failure answers the bare deny status.
    Request cleanup sends `ABORT` best-effort; a tap at the upstream
    input whose upstream body has ended gets `LAST` there instead (a
    client gone during a cacheable or stored fetch, a Range window, a
    filter-finalized response).
+
+## Deny pages
+
+A deny with `body-stream` (SPEC §6) sets `repl_deny` on the request
+or response ctx, the one predicate every failure choke point checks.
+The page also counts as `committed` (and seals the request against an
+`error_page` hop), so a path that missed `repl_deny` would answer the
+503, never a pass.
+
+- Request stream: the verdict saves `deny_status`, `content-type`
+  and the cache TTL, drops any inline `body`, and stops feeding the
+  agent the upload and counting it against `xngin_body_max`
+  (`body_stream`, `body_track`). At `LAST` `ngx_http_xngin_req_deny_done`
+  keeps the collected chain as `deny_page` (no flattened copy), stores
+  it in the cache when the verdict was cacheable, and resumes with the
+  deny status (`req_deny_answer`); the seal ends there once the upload
+  is in, else in `body_post`. `terminal` → `deny_content` sends the
+  chain. A failure (timeout, conn loss or agent `ABORT`, over the cap,
+  alloc, second VERDICT), mid-upload too, reaches
+  `ngx_http_xngin_fail`: with `body_stream` clear neither the timer
+  nor a conn loss defers to `body_post`. It calls `deny_bare` instead
+  of the fail policy, which clears the page state and the seal, so the
+  bare status answers like a plain deny (`error_page` applies).
+- Response stream: the verdict saves the status and content-type on
+  the response ctx and keeps the hold. `resp_collect` stops collecting
+  the original once the page is due and swallows the rest; an
+  upstream death mid-hold is swallowed in filter context too, so the
+  page or its failure answers from event context. At `LAST`
+  `resp_repl_done` applies the content-type and releases the page as
+  a replacement; failures funnel through `resp_fail_finish`, which
+  calls `resp_deny_bare` (shared with the plain no-body deny).
 
 ## Scaling
 

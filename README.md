@@ -78,8 +78,8 @@ or a FoxIO nginx patch (JA4T).
   verdict before `LAST` (headers-only decisions skip the body); the
   engine stops forwarding. Caps, truncation signalling, and chunked/
   undeclared-length bodies are all handled; `body-stream` lets an
-  agent stream a replacement body back for payloads bigger than one
-  frame.
+  agent stream a replacement body or a deny page back for payloads
+  bigger than one frame.
 - **Hold or tap responses.** `xngin_response on` holds the upstream
   response and runs a second `http-response` round-trip — the agent
   sees real status/headers/body and can rewrite or deny before

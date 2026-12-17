@@ -133,6 +133,12 @@ def enc_kv(name, val) -> bytes:
     return enc_varint(len(nb)) + nb + enc_val(val)
 
 
+def frame_len(sid, fid, n=0) -> int:
+    """frame-len of a frame with an n-byte payload: every byte after
+    the length varint (type, flags, sid, fid, payload)"""
+    return 1 + 4 + len(enc_varint(sid)) + len(enc_varint(fid)) + n
+
+
 def enc_frame(ftype, flags, sid, fid, payload=b"") -> bytes:
     body = bytes([ftype]) + struct.pack(">I", flags) \
         + enc_varint(sid) + enc_varint(fid) + payload

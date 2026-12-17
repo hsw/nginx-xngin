@@ -272,12 +272,15 @@ frame flags truncation discovered mid-stream. Agents with body rules
 SHOULD treat either as a deny signal.
 
 In the agent→engine direction, BODY frames carry a streamed replacement
-body after a `body-stream` VERDICT (§4.3): the stream stays open, the
-agent streams the new body, and `LAST` applies it. The `body-stream`
-VERDICT does not carry FIN (§3.3: more frames follow); the final BODY
-frame carries `LAST` (and FIN). The engine ignores FIN on agent frames.
+body after an `allow` `body-stream` VERDICT, or the deny page after a
+`deny` one (§4.3): the stream stays open, the agent streams the body,
+and `LAST` applies it; a deny answers only once its page's `LAST` lands.
+The `body-stream` VERDICT does not carry FIN (§3.3: more frames
+follow); the final BODY frame carries `LAST` (and FIN). The engine
+ignores FIN on agent frames.
 A replacement of a held response that never reaches `LAST` gets the
-fail-close `503`, whatever `xngin_fail` says (§6).
+fail-close `503`, whatever `xngin_fail` says; a deny page that never
+reaches `LAST` gets the deny `status` without a body (§6).
 
 With `xngin_body_inspect on` the engine dispatches the `http-request`
 NOTIFY as soon as the request headers are parsed — while the client
@@ -308,7 +311,7 @@ KV payload:
 | `vars`      | KVL     | exposed to nginx as `$xngin_<name>`          |
 | `cache-key` | STR/BIN | reserved (engine key is authoritative)       |
 | `cache-ttl` | UINT32/UINT64 | seconds; >0 lets engine cache this verdict |
-| `body-stream` | TRUE/FALSE/UINT | on `allow`: keep the stream open; agent streams a replacement body back via BODY frames ending with LAST (§4.2) |
+| `body-stream` | TRUE/FALSE/UINT | on `allow`: keep the stream open; agent streams a replacement body back via BODY frames ending with LAST (§4.2). On `deny`: the agent streams the deny page the same way (§6) |
 | `reason`    | STR/BIN | logged via `$xngin_reason`                   |
 | `score`     | INT32/INT64 | logged via `$xngin_score`                |
 
@@ -354,15 +357,22 @@ deny, and a held response is discarded for a response deny. If the client
 upload is still in flight when the terminal verdict lands, the engine
 either drains the remainder to keep the connection alive
 (`xngin_upload_drain on`, the default) or answers immediately and closes
-the connection (`xngin_upload_drain off`). Agents therefore cannot assume a
-body they saw reaches upstream only with their consent: under `fail open`
-a step whose inspection ends in the `xngin_fail` policy passes the request
-on with its body (to the next step or upstream). A stream lost or
+the connection (`xngin_upload_drain off`). A `deny` with `body-stream`
+answers once its page's `LAST` lands (§6): under `xngin_upload_drain on`
+the remainder is drained as before; under `off` the upload goes on being
+read until then, and the connection closes after the answer when the
+upload is still in flight at that `LAST` (an upload already read keeps
+the connection). Agents therefore cannot assume a body they saw
+reaches upstream only with their consent: under `fail open` a step
+whose inspection ends in the `xngin_fail` policy passes the request on
+with its body (to the next step or upstream). A stream lost or
 `ABORT`ed while the body still streams to the agent (before its `LAST`)
 gets the policy once the upload is in, without a retry, though the agent
 saw part of the body; an `xngin_timeout` or a later loss is retried once
 first (§7), and the retry's verdict decides. A streamed replacement under
-way is not retried either: its failure gets the `503` (§6).
+way is not retried either: its failure gets the `503` (§6). Nor is a
+streamed deny page under way: its failure gets the deny `status` without
+a body (§6).
 
 ### 4.4 HELLO / DISCON / PING
 
@@ -612,10 +622,11 @@ bytes — including for a compressed body.
 `xngin_res_oversize fail` replaces both releases with the
 `xngin_fail` policy — `503` under `fail close`, pass-through under
 `fail open` — for operators who want over-cap responses fail-closed.
-While a `body-stream` replacement is due (an early verdict before its
-`LAST`), neither applies: the original's over-cap rest is discarded
-and the replacement goes on; if the replacement then fails, the `503`
-answers under either `xngin_fail` mode (§6).
+While a `body-stream` replacement or deny page is due (an early verdict
+before its `LAST`), neither applies: the original's over-cap rest is
+discarded and the replacement or page goes on; if the replacement then
+fails, the `503` answers under either `xngin_fail` mode, and if the page
+fails, the deny `status` without a body (§6).
 
 The client's `Range` follows `xngin_res_range`. Under `strip` (default)
 the engine removes it from the upstream request, so a held body is the
@@ -674,7 +685,12 @@ The response VERDICT uses the same fields as §4.3 with these differences:
   Either answer carries none of the upstream's headers, as with
   `proxy_intercept_errors`: only the verdict's own `res-hdr-set` and
   that of the request verdict apply (the latter does not follow an
-  `error_page` hop).
+  `error_page` hop). With `body-stream` the agent streams the page
+  (§6): the held response is discarded all the same, the answer waits
+  for the page's `LAST`, and a page that fails gets the `status`
+  without a body (nginx's page or the location's `error_page`), never
+  the `503` or the original. An upstream that dies mid-hold while the
+  page is due does not fail it.
 - `hdr-set`/`hdr-unset`/`req-body`/`req-uri`/`req-args`/`cache-ttl`
   are meaningless here — the upstream exchange is over — and are
   ignored.
@@ -683,7 +699,8 @@ The response VERDICT uses the same fields as §4.3 with these differences:
 Timeout/error policy follows `xngin_fail`: `open` releases the buffered
 response while no valid response verdict voided it (a
 `body-stream` replacement that then fails gets the `503` under either
-mode, §6), `close` emits 503 (headers haven't been sent yet, so this
+mode, and a streamed deny page that fails the deny `status` without a
+body, §6), `close` emits 503 (headers haven't been sent yet, so this
 is still possible — unlike mid-stream failures). The 503 carries none
 of the upstream's headers, nor those of a response verdict whose
 answer failed; the request verdict's `res-hdr-set` still applies,
@@ -894,16 +911,53 @@ engine connect → ENGINE_HELLO → AGENT_HELLO → READY
   `http-response` stream the same holds for an early `body-stream`
   verdict whose upstream dies mid-hold before `LAST` while the held
   body is still at or below `xngin_res_body_max` (over it the hold has
-  stopped collecting, and the replacement or its failure answers). When the
-  engine drops a stream whose replacement is due (a replacement over
-  its cap or a second VERDICT, on either stream) it sends `ABORT` for
-  it, so the agent stops streaming. That
-  `ABORT` is best effort: when it cannot be queued none is sent, and
-  the agent's side of the stream stays open until the conn ends. After
-  a `deny`,
-  `redirect` or `res-body` verdict the answer goes out at once; only
-  an internal allocation failure while applying it can still fail, and
-  that gets the `503` too.
+  stopped collecting, and the replacement or its failure answers).
+  When the engine drops a stream whose replacement is due (a
+  replacement over its cap or a second VERDICT, on either stream) it
+  sends `ABORT` for it, so the agent stops streaming. That `ABORT` is
+  best effort: when it cannot be queued none is sent, and the agent's
+  side of the stream stays open until the conn ends. After a
+  `redirect`, a `res-body` verdict or a `deny` without `body-stream`
+  the answer goes out at once; only an internal allocation failure
+  while applying it can still fail, and that gets the `503` too.
+
+  On a `deny` verdict, on the request stream or an `http-response`
+  stream, `body-stream` streams the deny page the same way: the engine
+  keeps the stream, collects the BODY frames, and once the frame
+  carrying `LAST` lands answers the deny `status` with the page and the
+  verdict's `content-type`. This is the path for a page that does not
+  fit the VERDICT frame. The streamed page supersedes an inline `body`.
+  Its cap is a replacement's: `xngin_body_max` on the request stream
+  (under `xngin_body_max 0` no request page can stream),
+  `xngin_res_body_max` on the response. An empty page (`LAST` with no
+  bytes) answers the bare `status`. `xngin_body_replace off` gates
+  replacements only, not a deny page. An async step's verdict is only
+  logged: it ignores `body-stream` and its BODY frames are dropped.
+  A page that does not complete (`xngin_timeout` between frames, the
+  agent conn lost, the agent's `ABORT`, the page over its cap, a second
+  VERDICT on the stream before `LAST`, no memory for it) answers the
+  deny `status` without a body under either `xngin_fail` mode: nginx's
+  error page for the status, or the location's `error_page` for it.
+  Never the `503` and never a pass: the decision is the deny, only its
+  page is lost. No inline `body` the verdict carried is sent either.
+  `$xngin_action` reads `deny` and `$xngin_error` names the cause
+  (`timeout`, `down`, `proto`; for the page over its cap or no memory,
+  `repl-too-big` or `repl-alloc` on the request stream, `repl` on the
+  response). After an `error_page` hop `$xngin_error` keeps that cause,
+  while `$xngin_action`, like the other `$xngin_*` variables, reads the
+  new location alone, as after any deny. The page is not retried, and
+  the engine sends `ABORT` when it drops the stream, as for a
+  replacement. Until the page fails, or completes with the upload in
+  (or with the connection closing under `xngin_upload_drain off`), no
+  `error_page` hop runs on the request stream; an error nginx raises
+  from the body read meanwhile (`413`, `408`, `400`) answers as it is.
+  The rest of an upload is no longer inspected once the verdict lands:
+  a chunked one that grows past `xngin_body_max` then does not get the
+  `xngin_body_uninspectable deny` `413`. An engine without deny pages
+  ignores `body-stream` on a `deny` and answers the `status` alone (or
+  the inline `body`), dropping the BODY frames; under
+  `xngin_body_replace off` it also logs one warning per such request
+  deny.
 - `res-hdr-set` / `res-hdr-unset`: applied to the downstream response headers
   before they reach the client (works in both blocking and ASYNC modes).
   A `res-hdr-set` of `content-length` or `transfer-encoding` is ignored
@@ -919,7 +973,8 @@ engine connect → ENGINE_HELLO → AGENT_HELLO → READY
   with this value as it streams to the client (Content-Length/ETag cleared).
   For agent-driven *inspection* of the real response body, see `http-response`
   (§4.5).
-- `deny`: engine emits `status` (default 403) + optional `body`/`content-type`.
+- `deny`: engine emits `status` (default 403) + optional `body`/`content-type`
+  (or a streamed page: `body-stream` above).
 - `redirect`: engine emits 3xx with `Location`.
 - `cache-ttl`: the engine looks up a per-request key computed by its own
   `xngin_cache_key` config directive *before* dispatch. When a verdict carries
@@ -929,10 +984,15 @@ engine connect → ENGINE_HELLO → AGENT_HELLO → READY
   the engine MAY store the verdict in shared memory under that key —
   including the deny `status`, `body`/`content-type`, and
   `res-hdr-set`/`res-hdr-unset` response mutations, which replay without
-  an agent round-trip. Verdict `cache-key` is accepted but ignored; the
-  engine key is authoritative so lookups stay computable without an agent
-  round-trip. A cached entry can be evicted with the `cache-drop` CONTROL
-  op (§4.6).
+  an agent round-trip. A streamed deny page (`body-stream`) is stored
+  only once its `LAST` lands and only when the page is at most 64 KiB
+  (and the whole entry fits the cache node limit, as for an inline
+  `body`): a larger one is served but not cached (`$xngin_cache` logs
+  `miss`, as for any deny not stored), and a page that failed is never
+  stored (nor is its bare-status answer). Verdict `cache-key` is
+  accepted but ignored; the engine key is authoritative so lookups
+  stay computable without an agent round-trip. A cached entry can be
+  evicted with the `cache-drop` CONTROL op (§4.6).
 
 ## 7. Failure handling (engine side)
 
@@ -942,12 +1002,15 @@ engine connect → ENGINE_HELLO → AGENT_HELLO → READY
   `xngin_fail` policy applies to affected requests. A blocking request
   step whose body still streams to the agent (before its `LAST`) is not
   replayed: once the upload is in, the `xngin_fail` policy applies
-  (`$xngin_error` `down`), unless a streamed replacement is under way
-  (below); an error nginx raises from the body read answers as it is.
+  (`$xngin_error` `down`), unless a streamed replacement or deny page
+  is under way (below); an error nginx raises from the body read
+  answers as it is.
   A request or held response whose streamed replacement is under way is
-  not replayed: it gets the fail-close `503` whatever `xngin_fail` says
-  (§6). Async response taps (§4.5.1) are not replayed; their streams
-  just end.
+  not replayed: it gets the fail-close `503` whatever `xngin_fail` says.
+  One whose deny page is under way is not replayed either: it answers
+  the deny `status` without a body under either `xngin_fail` mode (§6).
+  Async response taps (§4.5.1) are not replayed; their streams just
+  end.
 - No conn of the group ready (either tier), but one still connecting
   (TCP/TLS handshake or HELLO sent: worker start, reload): a new dispatch of
   a blocking step, first or later in a chain, waits for it instead of
@@ -986,4 +1049,7 @@ engine connect → ENGINE_HELLO → AGENT_HELLO → READY
   (`$xngin_error` `down`); mid-body (a request body still streaming to
   the agent, before its `LAST`, or a held download still in flight) the
   policy applies at the body's end, without a retry; an async step or a
-  response tap just ends.
+  response tap just ends. A stream whose streamed replacement or deny
+  page is under way is not retried: a replacement gets the fail-close
+  `503` whatever `xngin_fail` says, a deny page the deny `status`
+  without a body under either mode (§6).

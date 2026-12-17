@@ -18,6 +18,12 @@ ngx_int_t    ngx_http_xngin_hdr_unset(ngx_http_request_t *r,
 static void  ngx_http_xngin_hdr_in_derive(ngx_http_request_t *r,
                 ngx_str_t *name, ngx_table_elt_t *new);
 static ngx_int_t ngx_http_xngin_hdr_own(ngx_http_request_t *r);
+static void  ngx_http_xngin_req_repl_wait(ngx_http_xngin_conn_t *c,
+                ngx_http_xngin_ctx_t *ctx, ngx_http_xngin_loc_conf_t *lcf);
+static void  ngx_http_xngin_req_deny_answer(ngx_http_request_t *r,
+                ngx_http_xngin_ctx_t *ctx, ngx_http_xngin_loc_conf_t *lcf);
+static void  ngx_http_xngin_deny_bare(ngx_http_xngin_ctx_t *ctx,
+                ngx_http_xngin_loc_conf_t *lcf);
 ngx_int_t    ngx_http_xngin_apply_req_body(ngx_http_request_t *r,
                 ngx_http_xngin_ctx_t *ctx);
 
@@ -2185,6 +2191,15 @@ ngx_http_xngin_fail(ngx_http_xngin_ctx_t *ctx, const char *err)
         return;
     }
 
+    if (ctx->repl_deny) {
+        /* a deny page that did not complete (timeout, conn lost or
+           ABORT, over its cap, no memory, a second VERDICT): the
+           decision stands, only the page is lost — under either fail
+           mode */
+        ngx_http_xngin_deny_bare(ctx, lcf);
+        return;
+    }
+
     if (ngx_http_xngin_fail_policy(lcf, ctx, err) == XNAP_FAIL_OPEN) {
         /* a mid-chain fail-open step doesn't block the request —
            later steps still apply */
@@ -2261,6 +2276,99 @@ ngx_http_xngin_req_repl_done(ngx_http_xngin_ctx_t *ctx)
 }
 
 
+/*
+ * streamed deny page complete (BODY LAST arrived): keep the collected
+ * chain as the page and answer the deny like a deny verdict with a
+ * body — terminal sends the chain as it is (no flattened second copy)
+ * with the verdict's content-type.  An empty page leaves no chain: the
+ * bare status, as without a page
+ */
+void
+ngx_http_xngin_req_deny_done(ngx_http_xngin_ctx_t *ctx)
+{
+    ngx_http_request_t        *r = ctx->r;
+    ngx_http_xngin_loc_conf_t *lcf;
+
+    lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
+    if (ngx_http_xngin_ctx_moved(r, ctx, lcf)) {
+        /* request left its xngin location — drop the page */
+        return;
+    }
+
+    /* repl_body links only bufs with data: no zero-size buf is ever
+       sent, and an empty page has no chain at all */
+    ctx->deny_page = ctx->repl_len ? ctx->repl : NULL;
+    ctx->deny_page_len = ctx->repl_len;
+    if (ctx->deny_page == NULL) {
+        ngx_http_xngin_res_hdr_strip_entity(ctx);
+    }
+
+    ngx_http_xngin_repl_reset(ctx);
+    ctx->repl_deny = 0;
+    ctx->committed = 0;
+
+    /* the verdict was cacheable (final step, ttl, nothing mutable):
+       store the completed page now.  cache_store refuses a page over
+       XNAP_CACHE_BODY_MAX whole; a failed page never gets here */
+    if (ctx->deny_cacheable) {
+        ctx->deny_cacheable = 0;
+        ngx_http_xngin_cache_store(r, ctx, &ctx->cache_key_val,
+                                   ctx->cache_ttl,
+                            &ngx_http_xngin_cur_step(lcf, ctx)->group->name);
+    }
+
+    ngx_http_xngin_req_deny_answer(r, ctx, lcf);
+}
+
+
+/* answer a deny: under xngin_upload_drain off at once, the conn closing
+   after it (the upload is still in flight), else once the upload is in
+   (resume stashes it for body_post).  A seal a completed deny page kept
+   ends only with the read (here or in body_post): no error nginx raises
+   from the read meanwhile may hop to an error_page */
+static void
+ngx_http_xngin_req_deny_answer(ngx_http_request_t *r,
+    ngx_http_xngin_ctx_t *ctx, ngx_http_xngin_loc_conf_t *lcf)
+{
+    if (!ctx->body_read && !lcf->upload_drain) {
+        ctx->early_close = 1;
+    }
+
+    if (ctx->body_read || ctx->early_close) {
+        ngx_http_xngin_req_unseal(r, ctx);
+    }
+
+    ngx_http_xngin_resume(r, ctx->deny_status);
+}
+
+
+/* a deny page that did not complete (event context: a verdict, timer
+   or agent conn event): no page and no inline body is sent, and never
+   the fail policy.  The committed decision and the seal end, so the
+   bare deny status answers as a plain deny does (error_page applies) */
+static void
+ngx_http_xngin_deny_bare(ngx_http_xngin_ctx_t *ctx,
+    ngx_http_xngin_loc_conf_t *lcf)
+{
+    ngx_http_request_t  *r = ctx->r;
+
+    ngx_http_xngin_repl_reset(ctx);
+    ctx->repl_wait = 0;
+    ctx->repl_deny = 0;
+    ctx->committed = 0;
+    ctx->deny_cacheable = 0;
+    ngx_http_xngin_res_hdr_strip_entity(ctx);
+    ngx_str_null(&ctx->deny_body);
+    ngx_http_xngin_req_unseal(r, ctx);
+
+    ngx_log_error(NGX_LOG_INFO, r->connection->log, 0,
+                  "xngin: deny page did not complete (%V), answering "
+                  "the deny status without it", &ctx->error);
+
+    ngx_http_xngin_req_deny_answer(r, ctx, lcf);
+}
+
+
 /* ---------- deny content handler (custom body) ---------- */
 
 ngx_int_t
@@ -2268,7 +2376,7 @@ ngx_http_xngin_deny_content(ngx_http_request_t *r)
 {
     ngx_http_xngin_ctx_t *ctx;
     ngx_buf_t            *b;
-    ngx_chain_t           out;
+    ngx_chain_t           out, *cl;
     ngx_int_t             rc;
 
     ctx = ngx_http_get_module_ctx(r, ngx_http_xngin_module);
@@ -2281,17 +2389,34 @@ ngx_http_xngin_deny_content(ngx_http_request_t *r)
 
     ctx->own_resp = 1;
     r->headers_out.status = ctx->deny_status;
-    r->headers_out.content_length_n = ctx->deny_body.len;
+    r->headers_out.content_length_n = ctx->deny_page
+                                      ? (off_t) ctx->deny_page_len
+                                      : (off_t) ctx->deny_body.len;
 
     if (ctx->deny_ctype.len) {
-        r->headers_out.content_type = ctx->deny_ctype;
-        r->headers_out.content_type_len = ctx->deny_ctype.len;
+        ngx_http_xngin_set_content_type(r, &ctx->deny_ctype);
     }
 
     rc = ngx_http_send_header(r);
 
     if (rc == NGX_ERROR || rc > NGX_OK || r->header_only) {
         return rc;
+    }
+
+    if (ctx->deny_page) {
+        /* a streamed page goes out as the chain its BODY frames were
+           collected in: every buf holds data, the last one ends the
+           response */
+        for (cl = ctx->deny_page; cl->next; cl = cl->next) { /* void */ }
+        cl->buf->last_buf = (r == r->main) ? 1 : 0;
+        cl->buf->last_in_chain = 1;
+
+        /* single use: the write filter consumes the bufs, and a second
+           pass would emit zero-size non-special ones */
+        cl = ctx->deny_page;
+        ctx->deny_page = NULL;
+
+        return ngx_http_output_filter(r, cl);
     }
 
     b = ngx_calloc_buf(r->pool);
@@ -3992,6 +4117,33 @@ ngx_http_xngin_req_unseal(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
 }
 
 
+/*
+ * a body-stream verdict accepted on the request stream (a replacement
+ * on allow, the deny page on deny): keep the stream registered (undoing
+ * the verdict's early teardown) and wait for the agent's BODY frames up
+ * to LAST.  The decision is committed: until the body is in place a
+ * failure answers the fail-close 503 whatever xngin_fail says
+ * (fail_policy; a deny page answers its bare status first), and no
+ * error_page hop may carry the request on (seal).  Each step's body
+ * stands alone: what an earlier step streamed (already applied to
+ * rb->bufs) is dropped.  No retry: a loss mid-body fails
+ */
+static void
+ngx_http_xngin_req_repl_wait(ngx_http_xngin_conn_t *c,
+    ngx_http_xngin_ctx_t *ctx, ngx_http_xngin_loc_conf_t *lcf)
+{
+    ngx_http_xngin_stream_add(c, ctx->stream_id, ctx);
+    ctx->conn = c;
+    ctx->state = XNAP_ST_SENT;
+    ctx->repl_wait = 1;
+    ctx->committed = 1;
+    ngx_http_xngin_req_seal(ctx->r, ctx);
+    ngx_http_xngin_repl_reset(ctx);
+    ctx->retried = 1;
+    ngx_add_timer(ctx->timer, ngx_http_xngin_step_timeout(lcf, ctx));
+}
+
+
 
 /* advance a sequential group chain past the just-allowed step: dispatch
    the next step while the request stays suspended.  Always consumes
@@ -4349,15 +4501,17 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
      */
     final_step = (ctx->step + 1 >= lcf->steps->nelts);
 
-    if (bstream && !lcf->body_replace) {
-        ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
-                      "xngin: agent sent body-stream despite "
-                      "xngin_body_replace off");
-        bstream = 0;
-    }
-
     /* apply */
     if (act == XNAP_ACT_ALLOW) {
+        /* xngin_body_replace gates replacements only: a deny's
+           streamed page replaces nothing upstream sees */
+        if (bstream && !lcf->body_replace) {
+            ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+                          "xngin: agent sent body-stream despite "
+                          "xngin_body_replace off");
+            bstream = 0;
+        }
+
         /* the URI rewrite goes in at verdict time: a later step's
            NOTIFY must carry it, and the resumed phases evaluate it for
            upstream — no connection, cache or output state depends on
@@ -4380,31 +4534,13 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
              * registered (undoing the early teardown above) and wait
              * for the agent's BODY frames, terminated by LAST.
              */
-            ngx_http_xngin_stream_add(c, ctx->stream_id, ctx);
-            ctx->conn = c;
-            ctx->state = XNAP_ST_SENT;
-            ctx->repl_wait = 1;
-            /* the verdict voided the original body: until the
-               replacement is in place a failure answers the fail-close
-               503, whatever xngin_fail says (fail_policy), and no
-               error_page hop may carry the original to an upstream
-               (seal) */
-            ctx->committed = 1;
-            ngx_http_xngin_req_seal(r, ctx);
             /* the streamed body supersedes a req-body of the same
                verdict: body_post must not apply it after a mid-upload
                verdict */
             if (req_body) {
                 ctx->req_body_set = 0;
             }
-            /* each step's replacement stands alone: drop what an
-               earlier step streamed (already applied to rb->bufs) */
-            ctx->repl = NULL;
-            ctx->repl_tail = NULL;
-            ctx->repl_len = 0;
-            ctx->retried = 1;   /* mid-replacement loss → fail */
-            ngx_add_timer(ctx->timer,
-                          ngx_http_xngin_step_timeout(lcf, ctx));
+            ngx_http_xngin_req_repl_wait(c, ctx, lcf);
             return NGX_OK;
         }
         if (!final_step) {
@@ -4438,14 +4574,49 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
     }
 
     if (act == XNAP_ACT_DENY) {
+        unsigned  cacheable;
+
         ctx->deny_status = (status >= 400 && status < 600)
                            ? status : NGX_HTTP_FORBIDDEN;
+        cacheable = (ctx->cache_key_val.len && cache_ttl && !mutable
+                     && final_step);
 
-        if (!ctx->body_read && !lcf->upload_drain) {
-            ctx->early_close = 1;
+        if (bstream) {
+            /*
+             * streamed deny page (SPEC §6): keep the stream registered
+             * and collect the agent's BODY frames up to LAST, as for a
+             * replacement.  ngx_http_xngin_req_deny_done answers with
+             * the page; a page that fails answers the bare deny status
+             * (ngx_http_xngin_deny_bare, from ngx_http_xngin_fail),
+             * never the fail policy: the decision is the deny.
+             */
+            ctx->repl_deny = 1;
+            /* the streamed page supersedes an inline body (also on its
+               failure), and a deny's req-body must not be put in place
+               by body_post (that would unseal) */
+            ngx_str_null(&ctx->deny_body);
+            ctx->req_body_set = 0;
+            /* the agent decided: stop feeding it the upload, so a
+               timeout or a lost conn takes ngx_http_xngin_fail, not
+               the stream_failed wait for the upload's end; and stop
+               counting it against xngin_body_max, so a chunked upload
+               growing past it while the page is due does not turn the
+               deny into a 413 */
+            ctx->body_stream = 0;
+            ctx->body_track = 0;
+            /* the cache stores the page once it completes, never at
+               the verdict (early_close is decided then too) */
+            ctx->cache_ttl = (uint32_t) cache_ttl;
+            ctx->deny_cacheable = cacheable;
+            /* committed is the safety net: a failure path that misses
+               repl_deny answers the fail-close 503, never a pass; and
+               a re-dispatch (retried) could turn the deny into an
+               allow */
+            ngx_http_xngin_req_repl_wait(c, ctx, lcf);
+            return NGX_OK;
         }
 
-        if (ctx->cache_key_val.len && cache_ttl && !mutable && final_step) {
+        if (cacheable) {
             ngx_http_xngin_cache_store(r, ctx, &ctx->cache_key_val,
                                        (uint32_t) cache_ttl,
                             &ngx_http_xngin_cur_step(lcf, ctx)->group->name);
@@ -4454,7 +4625,7 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
         /* deny is terminal: resume finalizes it directly (deny_content
            emits the custom body) — DECLINED through phases leaked it to
            try_files fallbacks, named locations and mirror subrequests */
-        ngx_http_xngin_resume(r, ctx->deny_status);
+        ngx_http_xngin_req_deny_answer(r, ctx, lcf);
         return NGX_OK;
     }
 

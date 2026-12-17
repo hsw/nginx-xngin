@@ -4,21 +4,21 @@ engine announces). The engine closes an agent conn that sends a frame
 over the cap (`bad frame len`): its in-flight streams are replayed
 once on another conn or fall to `xngin_fail`, and the worker is
 without that conn for the reconnect delay (1 s).
-The SDK must never send such a frame: it degrades the verdict on its
-own stream, fail-closed: a deny keeps its status and drops its body,
-an allow with a replacement becomes a deny 500. sink_gate's test
-helper flags make the verdicts: `--deny-body-bytes` gives the marker
-deny a body, `--allow-req-body-bytes` allows a clean request body with
-a `req-body` replacement."""
+The SDK must never send such a frame. A deny whose body (block page)
+does not fit is sent as a deny page: the VERDICT without the body, the
+page as BODY frames within the cap, LAST on the final one, and the
+client gets the page. Any other oversize verdict degrades on its own
+stream, fail-closed: an allow with a replacement becomes a deny 500.
+sink_gate's test helper flags make the verdicts: `--deny-body-bytes`
+gives the marker deny a text/plain body, `--allow-req-body-bytes`
+allows a clean request body with a `req-body` replacement."""
 
 import re
 import time
 
-import pytest
-
 from resp_tap_util import Backend
-from test_sdk_sink import (DENY, _agent_log, _loc, _noise, _req, _start,
-                           sink_gate_bin)
+from test_sdk_sink import (DENY, _agent_log, _fetch, _loc, _noise, _req,
+                           _start, sink_gate_bin)
 
 assert sink_gate_bin     # a fixture: imported for pytest to find
 
@@ -57,6 +57,36 @@ def _deny_body():
     return _noise(100, 3) + DENY.encode()
 
 
+def _no_degrade(s):
+    """the agent logged no oversize verdict: the page went as BODY
+    frames, not through the degrade.  The SDK writes that line after it
+    queued the degraded verdict, so one more verdict (the follow-up the
+    caller got) is not proof enough: give a late line a moment"""
+    log = _agent_log(s, "oversize verdicts so far", timeout=0.5)
+    assert "oversize verdicts so far" not in log, log
+
+
+def _page_then_next(s, be):
+    """the deny's 20 KiB page reaches the client; a clean request sent
+    right after, inside the 1 s reconnect window, is decided by the
+    agent (its conn survived)"""
+    st, hdrs, got = _fetch(s, "POST", "/q/deny", _deny_body())
+    ctype = hdrs.get("content-type")
+    t0 = time.monotonic()
+    st2, got2 = _req(s, "GET", "/q/next")
+    took = time.monotonic() - t0
+    assert (st, ctype, len(got)) == (STATUS, "text/plain", BIG), \
+        (st, ctype, got[:200])
+    assert got == b"D" * BIG
+    assert (st2, got2) == (200, b"ok")
+    assert took < 1.0, took
+    line = _fc_line(s, "/q/next")
+    assert "act=allow" in line and "agent=-" not in line, line
+    assert [(m, p) for m, p, _ in be.hits] == [("GET", "/next")]
+    assert BAD_FRAME not in s.error_log()
+    _no_degrade(s)
+
+
 def _agent_denied(s, uri):
     """the fc.log line of `uri` shows a deny the agent sent, not the
     fail policy's (which leaves `$xngin_agent` empty)"""
@@ -68,28 +98,17 @@ def _agent_denied(s, uri):
 
 def test_oversize_deny_keeps_conn_fail_close(stack, sink_gate_bin):
     """a deny with a 20 KiB body under `xngin_fail close`: the client
-    gets the deny's status (nginx's page, not the body), the agent conn
-    survives (no `bad frame len`), and a clean request sent right after,
-    inside the 1 s reconnect window, is decided by the agent. Without
-    the cap the conn dies: the deny turns into 503 and so does the next
-    request, with no agent (`agent=-`)"""
+    gets the deny's status with that body as its page, the agent conn
+    survives (no `bad frame len`), and a clean request sent right after
+    is decided by the agent. Without the cap the conn dies: the deny
+    turns into 503 and so does the next request, with no agent
+    (`agent=-`)"""
     be = Backend({"/next": {"body": b"ok"}})
     try:
         s = _gate(stack, sink_gate_bin,
                   _loc("/q/", be, fail="close", extra=FC_LOC),
                   ["--deny-body-bytes", str(BIG)])
-        st, got = _req(s, "POST", "/q/deny", _deny_body())
-        t0 = time.monotonic()
-        st2, got2 = _req(s, "GET", "/q/next")
-        took = time.monotonic() - t0
-        assert st == STATUS, (st, got[:200])
-        assert b"D" * 64 not in got
-        assert (st2, got2) == (200, b"ok")
-        assert took < 1.0, took
-        line = _fc_line(s, "/q/next")
-        assert "act=allow" in line and "agent=-" not in line, line
-        assert [(m, p) for m, p, _ in be.hits] == [("GET", "/next")]
-        assert BAD_FRAME not in s.error_log()
+        _page_then_next(s, be)
     finally:
         be.close()
 
@@ -98,18 +117,17 @@ def test_oversize_deny_keeps_conn_fail_close(stack, sink_gate_bin):
 
 def test_oversize_deny_holds_fail_open(stack, sink_gate_bin):
     """the same deny under `xngin_fail open`: the client gets its status
-    and the request never reaches the upstream. Without the cap the
-    conn dies and fail open passes the request the agent denied"""
-    be = Backend({"/deny": {"body": b"upstream"}})
+    and page, the request never reaches the upstream, and the next
+    request is decided by the agent. Without the cap the conn dies and
+    fail open passes the request the agent denied"""
+    be = Backend({"/deny": {"body": b"upstream"},
+                  "/next": {"body": b"ok"}})
     try:
         s = _gate(stack, sink_gate_bin,
                   _loc("/q/", be, fail="open", extra=FC_LOC),
                   ["--deny-body-bytes", str(BIG)])
-        st, got = _req(s, "POST", "/q/deny", _deny_body())
-        assert st == STATUS, (st, got[:200])
-        assert be.hits == []
+        _page_then_next(s, be)
         _agent_denied(s, "/q/deny")
-        assert BAD_FRAME not in s.error_log()
     finally:
         be.close()
 
@@ -170,29 +188,25 @@ def test_req_body_that_fits_is_forwarded(stack, sink_gate_bin):
 
 # ---- the SDK's own report of a degrade (post-fix only) ----
 
-@pytest.mark.parametrize("flag,path,sent", [
-    ("--deny-body-bytes", "/q/deny", f"deny {STATUS}"),
-    ("--allow-req-body-bytes", "/q/up", "deny 500"),
-])
-def test_sdk_logs_the_degrade(stack, sink_gate_bin, flag, path, sent):
+def test_sdk_logs_the_degrade(stack, sink_gate_bin):
     """the SDK's stderr line names the oversize frame, the cap the
     engine announced, what it sent instead and the count so far (the
-    once-a-minute limit lets a fresh agent's first degrade through)"""
+    once-a-minute limit lets a fresh agent's first degrade through).
+    An oversize deny page is streamed, not degraded: the deny tests
+    above check that it logs nothing"""
     be = Backend({"/up": {"body": b"upstream"}})
     try:
         s = _gate(stack, sink_gate_bin,
                   _loc("/q/", be, fail="open", body_max="64k"),
-                  [flag, str(BIG)])
-        body = _deny_body() if flag == "--deny-body-bytes" \
-            else _noise(3000, 13)
-        _req(s, "POST", path, body)
+                  ["--allow-req-body-bytes", str(BIG)])
+        _req(s, "POST", "/q/up", _noise(3000, 13))
         log = _agent_log(s, "oversize verdicts so far")
         m = re.search(r"verdict frame of (\d+) bytes exceeds "
                       r"max-frame-size 16384, sent (\w+ \d+) instead "
                       r"\((\d+) oversize verdicts so far\)", log)
         assert m, log
         assert int(m.group(1)) > 16384, m.group(0)
-        assert m.group(2) == sent, m.group(0)
+        assert m.group(2) == "deny 500", m.group(0)
         assert m.group(3) == "1", m.group(0)
     finally:
         be.close()

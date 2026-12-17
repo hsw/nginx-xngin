@@ -70,13 +70,22 @@ func (r *Request) GetIP(name string) net.IP {
 // A verdict goes out as one VERDICT frame, so its fields together
 // (Body, ReqBody, ResBody above all) must fit the conn's negotiated
 // max-frame-size: the smaller of the engine's and MaxFrame, 16384 by
-// default. Over it the Server sends a reduced verdict instead, as
-// OversizeVerdicts describes; serve large deny pages from nginx
-// (error_page) and send a deny without Body.
+// default. A deny whose Body makes it too big goes out without Body,
+// flagged body-stream, and the Body follows as BODY frames within the
+// cap: a streamed deny page (SPEC §6), on a blocking stream only, with
+// BodyStream set or not. A deny that fits goes inline. Any other
+// verdict over the cap, and a deny still over it without its Body, is
+// sent reduced instead, as OversizeVerdicts describes.
+//
+// The engine answers the deny once the page's LAST lands; its caps,
+// caching and failures are the engine's (SPEC §6). An engine without
+// deny pages answers the status alone. A large static page is better
+// served from nginx: a deny without Body and an error_page for its
+// status.
 type Verdict struct {
 	Action      string            // "allow" | "deny" | "redirect" (required)
 	Status      int               // deny status (0 -> engine default 403)
-	Body        []byte            // optional deny body
+	Body        []byte            // optional deny body (page)
 	ContentType string            // for Body
 	Location    string            // for redirect
 	SetHeaders  map[string]string // applied to upstream request
@@ -117,8 +126,9 @@ type Verdict struct {
 	// handler bug: the SDK logs it (Server.Logger) and answers
 	// Deny(500, "agent error"), as for a failed callback. On an async
 	// step or a response tap, and on a verdict other than allow, the
-	// engine reads no BODY frames: the SDK drops the flag and that
-	// field there.
+	// SDK drops the flag and that field: a deny's Body streams by the
+	// frame size alone (see Verdict), and the engine reads no BODY
+	// frames for the rest.
 	//
 	// The engine applies the replacement only when it fits
 	// xngin_body_max (request) or xngin_res_body_max (response), 64 KiB
@@ -298,9 +308,10 @@ type Server struct {
 // a deny cut to its action and status, a redirect to action, status
 // and location, an allow without its Reason and Score, and anything
 // else (or an allow still too big) replaced by the agent-error deny
-// 500. None of them carries a cache-ttl. The first one, and then at
-// most one a minute, is also written to Logger, after the verdict is
-// queued.
+// 500. None of them carries a cache-ttl. A deny whose Body went out
+// as a streamed deny page instead (see Verdict) is not counted. The
+// first one, and then at most one a minute, is also written to Logger,
+// after the verdict is queued.
 func (s *Server) OversizeVerdicts() uint64 { return s.oversize.Load() }
 
 // oversizeLogEvery spaces out the log lines of degraded verdicts: an
@@ -1131,14 +1142,17 @@ type oversizeLine struct {
 	args   []any
 }
 
-// queueVerdict encodes v for sid, whose NOTIFY was req, degraded by
-// fitVerdict when its frame exceeds the conn's cap, and queues it. A
-// BodyStream verdict goes out as the VERDICT without FIN, then its
-// body as BODY frames (bodyStream, bodyFrames), all queued as one
-// batch (enqueueAll): in order, back-to-back, with no other frame
-// between them; a degrade to anything but an allow drops the body. It
-// returns the degrade's log line when one is due, for the caller to
-// write once the verdict is on its way, else nil.
+// queueVerdict encodes v for sid, whose NOTIFY was req, and queues it.
+// When its frame exceeds the conn's cap, a deny on a blocking stream
+// streams its Body as the deny page (denyPage), and anything else, or
+// a deny that still does not fit without its Body, is degraded by
+// fitVerdict. A BodyStream allow or a deny page goes out as the
+// VERDICT without FIN, then the body as BODY frames (bodyStream,
+// bodyFrames), all queued as one batch (enqueueAll): in order,
+// back-to-back, with no other frame between them; a degrade to
+// anything but an allow drops the body. It returns the degrade's log
+// line when one is due, for the caller to write once the verdict is on
+// its way, else nil.
 func (s *Server) queueVerdict(wq *writeQueue, sid uint64, req *Request,
 	v *Verdict) *oversizeLine {
 	var body []byte
@@ -1155,18 +1169,24 @@ func (s *Server) queueVerdict(wq *writeQueue, sid uint64, req *Request,
 	var line *oversizeLine
 	limit := int(wq.sendCap.Load())
 	if flen := frameLenOf(sid, 0, len(payload)); flen > limit {
-		var sent *Verdict
-		payload, sent = fitVerdict(payload[:0], v, sid, limit)
-		if sent.Action != "allow" {
-			// only an allow keeps its BodyStream
-			body = nil
-		}
-		n := s.oversize.Add(1)
-		if s.Logger != nil && due(&s.oversizeLogAt, oversizeLogEvery) {
-			line = &oversizeLine{"xngin: sid %d: %s verdict frame of %d " +
-				"bytes exceeds max-frame-size %d, sent %s instead " +
-				"(%d oversize verdicts so far)", []any{sid,
-				logText(v.Action), flen, limit, sentLabel(sent), n}}
+		var page []byte
+		payload, page = denyPage(payload[:0], sid, req, v, limit)
+		if page != nil {
+			body = page
+		} else {
+			var sent *Verdict
+			payload, sent = fitVerdict(payload[:0], v, sid, limit)
+			if sent.Action != "allow" {
+				// only an allow keeps its BodyStream
+				body = nil
+			}
+			n := s.oversize.Add(1)
+			if s.Logger != nil && due(&s.oversizeLogAt, oversizeLogEvery) {
+				line = &oversizeLine{"xngin: sid %d: %s verdict frame " +
+					"of %d bytes exceeds max-frame-size %d, sent %s " +
+					"instead (%d oversize verdicts so far)", []any{sid,
+					logText(v.Action), flen, limit, sentLabel(sent), n}}
+			}
 		}
 	}
 	flags := uint32(FlagFin)
@@ -1194,7 +1214,8 @@ func (s *Server) queueVerdict(wq *writeQueue, sid uint64, req *Request,
 // Verdict may be shared), and the body to stream after it: nil when no
 // BODY frames follow. The streamed field is ReqBody on a request stream
 // and ResBody on an http-response stream; it never stays inline while
-// the flag is set.
+// the flag is set. On a deny the flag is dropped here: whether its Body
+// streams as the deny page depends on the frame size alone (denyPage).
 func (s *Server) bodyStream(sid uint64, req *Request, v *Verdict) (
 	*Verdict, []byte) {
 	cp := *v
@@ -1217,6 +1238,29 @@ func (s *Server) bodyStream(sid uint64, req *Request, v *Verdict) (
 		return agentError(), nil
 	}
 	return &cp, body
+}
+
+// denyPage encodes onto dst the VERDICT of a deny page for v, a deny
+// whose inline frame exceeds limit: v without its Body, flagged
+// body-stream, the Body to stream after it as BODY frames (SPEC §6
+// body-stream). It returns the payload and the page, or dst emptied
+// and a nil page when v is not a deny with a Body on a blocking stream
+// (the engine reads no BODY frames on an async step or a response tap)
+// or still does not fit without its Body: fitVerdict degrades it then.
+// A deny that fits goes inline, flag or not: an engine without deny
+// pages drops a streamed one and answers the status alone.
+func denyPage(dst []byte, sid uint64, req *Request, v *Verdict,
+	limit int) ([]byte, []byte) {
+	if v.Action != "deny" || req.Async || len(v.Body) == 0 {
+		return dst[:0], nil
+	}
+	cp := *v
+	cp.Body, cp.BodyStream = nil, true
+	out, err := cp.marshalInto(dst[:0])
+	if err != nil || frameLenOf(sid, 0, len(out)) > limit {
+		return out[:0], nil
+	}
+	return out, v.Body
 }
 
 // bodyFrames appends body to bufs as BODY frames on sid, fid 1..n,

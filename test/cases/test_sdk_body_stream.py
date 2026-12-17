@@ -7,6 +7,13 @@ Before the SDKs streamed it, the 200 KiB body went inline into the
 VERDICT, a frame over the engine's 16384 cap: the engine closed the
 conn (`bad frame len`) and the request failed closed.
 
+A deny whose 200 KiB page (`Body` / `body`) does not fit one VERDICT
+frame is streamed the same way, with or without the flag: the VERDICT
+carries the status and content-type, the page follows as BODY frames,
+and the client gets it byte-exact (the engine collects it until LAST,
+`xngin_body_max` / `xngin_res_body_max` caps it). Before, the SDK
+degraded such a deny to its bare status.
+
 A verdict with the flag but no body field is a handler bug: the SDK
 answers deny 500 at once instead of announcing BODY frames it never
 sends (the engine would wait for them until `xngin_timeout`).
@@ -15,7 +22,6 @@ The agents are test helpers: `agents/go/internal/bodystreamagent` and
 the Rust `body_stream_agent` example; both pick the verdict from the
 `uri` (see their doc comments)."""
 
-import http.client
 import os
 import subprocess
 import time
@@ -23,7 +29,8 @@ import time
 import pytest
 
 from resp_tap_util import Backend
-from test_sdk_sink import ALLOW, _cargo_target, _missing, _noise, _tail
+from test_sdk_sink import (ALLOW, _cargo_target, _fetch, _missing, _noise,
+                           _tail)
 
 GO = os.environ.get("XNGIN_GO", "go")
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -33,13 +40,13 @@ REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 N = 200 * 1024
 # well under it a deny is not the timeout
 TIMEOUT_S = 3
-HOST = "example.test"
 BAD_FRAME = "bad frame len"
 
 
 def _fill(n, seed):
     """the agents' replacement: byte i is (i*7 + seed) % 251, seed 1 on
-    a request and 2 on a response"""
+    a request and 2 on a response; their deny page: seed 3 on a request
+    and 4 on a response"""
     return bytes((i * 7 + seed) % 251 for i in range(n))
 
 
@@ -110,16 +117,9 @@ def _start(stack, binary, be):
 
 def _req(s, method, path, body=None):
     """(status, body, seconds) of one request on a fresh connection"""
-    c = http.client.HTTPConnection("127.0.0.1", s.listen_port,
-                                   timeout=TIMEOUT_S * 3)
-    try:
-        t0 = time.monotonic()
-        c.request(method, path, body, headers={"Host": HOST})
-        r = c.getresponse()
-        got = r.read()
-        return r.status, got, time.monotonic() - t0
-    finally:
-        c.close()
+    t0 = time.monotonic()
+    st, _, got = _fetch(s, method, path, body, timeout=TIMEOUT_S * 3)
+    return st, got, time.monotonic() - t0
 
 
 def _diff(got, want):
@@ -159,6 +159,36 @@ def test_response_replacement_reaches_client(stack, agent_bin):
         assert st == 200, (st, got[:200])
         want = _fill(N, 2)
         assert got == want, _diff(got, want)
+        assert BAD_FRAME not in s.error_log()
+    finally:
+        be.close()
+
+
+@pytest.mark.parametrize("method,path,seed", [
+    ("POST", "/q/deny", 3),
+    ("GET", "/r/deny", 4),
+], ids=["request", "response"])
+def test_deny_page_reaches_client(stack, agent_bin, method, path, seed):
+    """a deny 403 with a 200 KiB text/html page: the client gets the
+    status, the content-type and the page byte for byte; on the request
+    stream the upstream is never asked. The agent conn never sent an
+    oversize frame. Before, the SDK dropped the page (bare 403)"""
+    be = Backend({"/deny": {"headers": {"Content-Type": "text/plain"},
+                            "body": b"upstream"}})
+    try:
+        s = _start(stack, agent_bin, be)
+        body = _noise(1000, 11) if method == "POST" else None
+        st, hdrs, got = _fetch(s, method, path, body,
+                               timeout=TIMEOUT_S * 3)
+        assert st == 403, (st, got[:200])
+        assert hdrs.get("content-type") == "text/html", hdrs
+        want = _fill(N, seed)
+        assert got == want, _diff(got, want)
+        assert hdrs.get("content-length") == str(N), hdrs
+        if method == "POST":
+            assert be.hits == []
+        else:
+            assert [(m, p) for m, p, _ in be.hits] == [("GET", "/deny")]
         assert BAD_FRAME not in s.error_log()
     finally:
         be.close()
