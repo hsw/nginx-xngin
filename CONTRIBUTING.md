@@ -110,10 +110,14 @@ python3 -m pytest test/cases -q -m serial
 - **sanitizers** (recommended for C changes):
   `./configure --add-dynamic-module=... \
   --with-cc-opt="-fsanitize=address,undefined -fno-omit-frame-pointer \
-  -DNGX_DEBUG_PALLOC=1 -I/opt/homebrew/include" \
+  -DNGX_DEBUG_PALLOC=1 -DXNGIN_FAULT -I/opt/homebrew/include" \
   --with-ld-opt="-fsanitize=address,undefined -L/opt/homebrew/lib"`
   then run the full suite — pool violations (`NGX_DEBUG_PALLOC`
   poisons freed pool memory) and UB surface in the error log.
+  `-DXNGIN_FAULT` compiles in the module's fault hook, which the
+  `test_fault_*.py` failure-path tests need (they skip without it, as
+  CI's ASan job has it); pass it through configure's `--with-cc-opt`,
+  not a make-time `CFLAGS`: the tests read it from `nginx -V`.
 - **parser fuzz harnesses** (C changes to the ClientHello/JA4, JA4T,
   h2/h3/HPACK/QPACK/Huffman or XNAP decoders): build them per
   `test/fuzz/README.md` (clang and its libFuzzer runtime, a separate
@@ -134,12 +138,13 @@ python3 -m pytest test/cases -q -m serial
   `module/` in its job summary; the HTML report is in the `coverage`
   artifact. Locally: configure a fresh nginx tree like the CI
   `coverage` job (`--with-threads --with-file-aio --with-debug
-  --with-cc-opt='--coverage -O0 -g' --with-ld-opt='--coverage'`, plus
-  `--with-http_v3_module` on OpenSSL 3.5.1+), run `test/cases` with
-  `XNGIN_COVERAGE=1`, then `gcovr --root . --filter module/
-  <nginx>/objs/addon/module --html-details coverage/index.html` (the
-  object dir as a search path: `--object-directory` still scans all of
-  `--root` and merges in other trees' stale `.gcda`).
+  --with-cc-opt='--coverage -O0 -g -DXNGIN_FAULT'
+  --with-ld-opt='--coverage'`, plus `--with-http_v3_module` on OpenSSL
+  3.5.1+), run `test/cases` with `XNGIN_COVERAGE=1`, then `gcovr
+  --root . --filter module/ <nginx>/objs/addon/module --html-details
+  coverage/index.html` (the object dir as a search path:
+  `--object-directory` still scans all of `--root` and merges in other
+  trees' stale `.gcda`).
 - Never commit secrets, `.env` files, certs/keys, or `history_*.md`.
   `.gitignore` covers the usual cases — double-check `git status`
   before pushing.

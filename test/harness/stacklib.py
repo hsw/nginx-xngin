@@ -53,6 +53,10 @@ HAVE_SLICE = "http_slice_module" in _v  # slice directive
 HAVE_CACHE = "--without-http-cache" not in _v  # *_cache directives
 HAVE_JA4T = sys.platform == "linux"   # TCP_SAVE_SYN / TCP_SAVED_SYN
 HAVE_DEBUG = "--with-debug" in _v     # error_log ... debug logs debug lines
+# the module's fault hook (module.h comment block for the syntax):
+# XNGIN_FAULT=<site>[@<frame>]:<n> fails the n-th hit of a site;
+# Stack(nginx_env={"XNGIN_FAULT": ...}) passes it on to the workers
+HAVE_FAULT = "-DXNGIN_FAULT" in _v
 
 
 def _version(name):
@@ -116,6 +120,7 @@ NGINX_CONF = """\
 {load_module}
 error_log {root}/logs/error.log {loglevel};
 pid {root}/nginx.pid;
+{core_env}
 worker_processes {workers};
 daemon on;
 master_process on;
@@ -495,6 +500,24 @@ def uri_lines(log, uri):
     return [ln for ln in log.splitlines() if ln.split(" ", 1)[0] == uri]
 
 
+_FAULT_RE = re.compile(r"\[(\w+)\] .*xngin: fault (\S+) injected at hit (\d+)")
+
+
+def fault_injections(log):
+    """the fault hook's (-DXNGIN_FAULT) injections an error log names,
+    in order: [(level, site, hit), ...]; asserts that no worker died"""
+    assert "exited on signal" not in log, log[-600:]
+    return [(lv, site, int(n)) for lv, site, n in _FAULT_RE.findall(log)]
+
+
+def assert_injected(log, want):
+    """the fault hook fired exactly `want`, [(site, hit), ...] in
+    order, each a WARN line; no worker died and nothing logged an
+    [alert]"""
+    assert fault_injections(log) == [("warn", site, n) for site, n in want]
+    assert "[alert]" not in log, log[-600:]
+
+
 # how long Stack.stop() waits for nginx to exit under XNGIN_COVERAGE=1
 COVERAGE_EXIT_WAIT = 30
 
@@ -861,7 +884,9 @@ class Stack:
         self.module_so = MODULE_SO if module_so is None else module_so
         # nginx_env: extra environment for the nginx master (an
         # LD_PRELOAD shim, sanitizer options); workers are forked from
-        # it, so what it loads at start stays loaded in them
+        # it, so what it loads at start stays loaded in them.
+        # XNGIN_FAULT (the module's fault hook) also gets an `env`
+        # line, so the workers' cleared environment keeps it
         self.nginx_env = nginx_env
         if sub:
             root = os.path.join(root, sub)
@@ -989,6 +1014,12 @@ class Stack:
                 load_module=("load_module %s;" % self.module_so
                              if self.module_so else ""),
                 root=root, loglevel=loglevel,
+                # nginx clears the workers' environment but for the
+                # variables `env` names: the fault hook reads its
+                # spec in the worker
+                core_env=("env XNGIN_FAULT;"
+                          if "XNGIN_FAULT" in (self.nginx_env or {})
+                          else ""),
                 worker_connections=worker_connections,
                 backend_port=self.backend_port,
                 listen_port=self.listen_port,

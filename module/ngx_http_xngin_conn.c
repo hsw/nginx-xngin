@@ -907,6 +907,10 @@ ngx_http_xngin_conn_queue(ngx_http_xngin_conn_t *c, u_char type,
     flen += len;
     hlen = ngx_xnap_varint_len(flen);
 
+    if (sid && XNGIN_FAULT_HIT(CONN_QUEUE, type | tap)) {
+        return NGX_ERROR;
+    }
+
     pkt = ngx_http_xngin_pkt_get(c, hlen + flen);
     if (pkt == NULL) {
         return NGX_ERROR;
@@ -1077,6 +1081,10 @@ ngx_http_xngin_conn_queue_ref(ngx_http_xngin_conn_t *c, u_char type,
     flen += len;
     hlen = ngx_xnap_varint_len(flen);
 
+    if (sid && XNGIN_FAULT_HIT(CONN_QUEUE_REF, type)) {
+        return NGX_ERROR;
+    }
+
     pkt = ngx_http_xngin_pkt_get(c, hlen + flen - len);
     if (pkt == NULL) {
         return NGX_ERROR;
@@ -1228,6 +1236,10 @@ ngx_http_xngin_conn_pkt_reserve(ngx_http_xngin_conn_t *c, size_t cap,
     ngx_xnap_pkt_t *pkt;
 
     if (c->down || c->pc.connection == NULL) {
+        return NULL;
+    }
+
+    if (XNGIN_FAULT_HIT(PKT_RESERVE, 0)) {
         return NULL;
     }
 
@@ -1475,6 +1487,43 @@ ngx_http_xngin_conn_reset(ngx_http_xngin_conn_t *c)
 
     c->reset = 1;
     ngx_post_event(&c->post_ev, &ngx_posted_events);
+}
+
+
+/*
+ * End a stream whose slot the caller has freed: ABORT it (`type` is
+ * XNAP_FRAME_ABORT, with XNAP_FRAME_TAP for a tap) at the stream's next
+ * frame id, which advances only when the frame was queued.  `send`
+ * writes at once, for event context; otherwise the flush is posted, as
+ * the caller may be inside a request or response filter, where a
+ * failing write would close the conn and fail its other streams.  An
+ * ABORT that cannot be queued resets the conn (conn_reset): the agent
+ * would keep the stream until the conn ends, while the freed slot here
+ * takes the next stream.
+ */
+void
+ngx_http_xngin_stream_abort(ngx_http_xngin_conn_t *c, u_char type,
+    uint64_t sid, uint64_t *fid, ngx_uint_t send)
+{
+    ngx_int_t  rc;
+
+    if (send) {
+        rc = ngx_http_xngin_conn_send(c, type, 0, sid, *fid, NULL, 0);
+
+    } else {
+        rc = ngx_http_xngin_conn_queue(c, type, 0, sid, *fid, NULL, 0);
+    }
+
+    if (rc != NGX_OK) {
+        ngx_http_xngin_conn_reset(c);
+        return;
+    }
+
+    (*fid)++;
+
+    if (!send) {
+        ngx_http_xngin_conn_post(c);
+    }
 }
 
 

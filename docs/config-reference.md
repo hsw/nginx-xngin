@@ -642,7 +642,7 @@ follows the default server, which does not set it.
 | `res-body` | BIN/STR | replace the response body (C-L/ETag cleared) |
 | `vars` | KVL | exposed as `$xngin_<name>` |
 | `cache-ttl` | UINT32 | verdict cache seconds |
-| `body-stream` | UINT/TRUE | on `allow`: keep the decision stream open; the agent streams the replacement body back as BODY frames on the same sid ending with LAST (works on request and response streams; for payloads that don't fit one frame) |
+| `body-stream` | UINT/TRUE | on `allow`: keep the decision stream open; the agent streams the replacement body back as BODY frames on the same sid ending with LAST (works on request and response streams; for payloads that don't fit one frame). The Go and Rust SDKs send those frames themselves: set `BodyStream`/`body_stream` on the allow with the bytes in `ReqBody`/`req_body` (request) or `ResBody`/`res_body` (response) |
 | `reason` / `score` | STR / INT32 | `$xngin_reason` / `$xngin_score` |
 
 On `http-response` streams the `res-*` fields, `vars`, `reason`, `score`

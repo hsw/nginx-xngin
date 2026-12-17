@@ -8,6 +8,8 @@
 - `ssl-fingerprint/` — standalone patch-free JA4/h2 fingerprint .so
   pair (phuslu/nginx-ssl-fingerprint parity minus JA3); see gotchas
 - `agents/go/` — xngin-go SDK + `cmd/edge-guard` (ACL + rate-limit agent)
+  + `internal/bodystreamagent` (test helper for
+  `test/cases/test_sdk_body_stream.py`)
 - `agents/rust/` — xngin-rs SDK + `examples/mini_waf.rs` (regex WAF
   agent) + `examples/crs_waf/` (OWASP CRS agent via zentinel-modsec;
   per-vhost rulesets selected by `xngin_var waf_profile`) +
@@ -19,7 +21,10 @@
   `examples/sink_gate.rs` (body-sink deny/panic example; fixture for
   `test/cases/test_sdk_sink.py` and, with its test-helper flags
   `--deny-body-bytes`/`--allow-req-body-bytes`,
-  `test/cases/test_sdk_verdict_frame_cap.py`). Tests:
+  `test/cases/test_sdk_verdict_frame_cap.py`) +
+  `examples/body_stream_agent.rs` (test helper for
+  `test/cases/test_sdk_body_stream.py`, with the Go twin
+  `agents/go/internal/bodystreamagent`). Tests:
   `tests/leak_watch_*.rs` (include the example's modules by
   `#[path]`), `tests/server_stats.rs` (`ServerStats` through a real
   `Server::listen`), shared fixtures in `tests/common/` (`tls.rs`:
@@ -94,21 +99,37 @@ python3 -m pytest test/cases -q
   `rustfmt` only on the files you touch that are clean (it follows
   `mod`/`#[path]` into other files: check `git status` after), and
   keep edits to unclean files hand-formatted.
-- Coverage (CI `coverage` job: required, but failed tests there
-  only warn — it fails only when no report comes out):
-  `--coverage -O0 -g` with threads, file-aio, debug; v3 per the
-  runner's OpenSSL (QUIC bullet below), and without it a
-  `::warning::` and a step-summary line say h3 is not measured;
-  aioquic is in its pip install. `XNGIN_COVERAGE=1` makes
-  `Stack.stop()` wait for nginx to exit (counters are written at
-  a clean exit only). Locally: gcov counters accumulate per tree
-  across runs and stale `.gcda` survive a module source change,
-  so measure in a fresh tree; pass `<tree>/objs/addon/module` to
-  gcovr as its search path (`gcovr --root . --filter module/
-  <tree>/objs/addon/module`) — `--object-directory` alone still
-  scans all of `--root`, and other trees' `.gcda` under it get
-  merged in. `COVERAGE=1 test/awslc/build.sh` gives a gcov AWS-LC
-  build (own `XNGIN_AWSLC_WORK`, or it replaces the plain one).
+- Coverage (CI `coverage` job: required, but failed tests there only
+  warn — it fails only when no report comes out): `--coverage -O0 -g
+  -DXNGIN_FAULT` with threads, file-aio, debug; v3 per the runner's
+  OpenSSL (QUIC bullet below), and without it a `::warning::` and a
+  step-summary line say h3 is not measured; aioquic is in its pip
+  install. `XNGIN_COVERAGE=1` makes `Stack.stop()` wait for nginx to
+  exit (counters are written at a clean exit only). Locally: gcov
+  counters accumulate per tree across runs and stale `.gcda` survive a
+  module source change, so measure in a fresh tree; pass
+  `<tree>/objs/addon/module` to gcovr as its search path (`gcovr
+  --root . --filter module/ <tree>/objs/addon/module`) —
+  `--object-directory` alone still scans all of `--root`, and other
+  trees' `.gcda` under it get merged in. `COVERAGE=1
+  test/awslc/build.sh` gives a gcov AWS-LC build (own
+  `XNGIN_AWSLC_WORK`, or it replaces the plain one).
+- Fault hook (module.h comment block): `-DXNGIN_FAULT` compiles it in
+  (coverage and ASan CI cc-opt; release builds carry no hook symbol).
+  `XNGIN_FAULT=<site>[@<frame>]:<n>[,...]` read per worker at
+  init_process; each entry fires at its site's n-th hit only. Sites:
+  `pkt_reserve`, `conn_queue` (stream frames only; `@<frame>` = notify,
+  body, abort, tap-body or tap-abort), `conn_queue_ref` (the zero-copy
+  BODY data frames: a single-buffer request body, a held response;
+  same filter). Each fire logs WARN `xngin: fault <site> injected at
+  hit <n>`: assert it (`stacklib.assert_injected`), or a fault that
+  never fired passes; an invalid entry (an empty one too: `,,` or a
+  trailing comma) and any past the 8th in the list, valid or not, is
+  an ALERT and ignored. Tests
+  (`test/cases/test_fault_*.py`) gate on `stacklib.HAVE_FAULT` and pass
+  `Stack(nginx_env={"XNGIN_FAULT": ...})`: Stack then writes
+  `env XNGIN_FAULT;` into the main context — `main_extra` lands in
+  `http{}`, where `env` is not allowed.
 - `test_leak_watch.py::test_metrics_conns_match_engine` needs a module
   built from a tree with `xngin_status prometheus`; an older .so fails
   the config with "invalid number of arguments".
@@ -271,8 +292,10 @@ python3 -m pytest test/cases -q
   slots in place broke the probe chains, so such a del stopped at the
   cleared slot and left a slot pointing at the freed ctx.
   Local ASan lane: configure a second tree with
-  `--with-cc-opt='-fsanitize=address,undefined -fno-sanitize=alignment -fno-sanitize=nonnull-attribute -DNGX_DEBUG_PALLOC=1 -g'`
-  + `--with-ld-opt='-fsanitize=address,undefined'`, then
+  `--with-cc-opt='-fsanitize=address,undefined -fno-sanitize=alignment -fno-sanitize=nonnull-attribute -DNGX_DEBUG_PALLOC=1 -DXNGIN_FAULT -g'`
+  + `--with-ld-opt='-fsanitize=address,undefined'` (`-DXNGIN_FAULT`
+  goes in configure's cc-opt, not a make-time CFLAGS: `HAVE_FAULT`
+  reads it from `nginx -V`, and the fault tests skip without it), then
   `ASAN_OPTIONS=log_path=<dir>/asan:detect_leaks=0:detect_odr_violation=0`
   + pytest --basetemp=<dir>/pytest; works on macOS/Apple clang.
   nonnull-attribute is off because nginx core memcpy(dst,NULL,0)s empty
@@ -1015,6 +1038,16 @@ python3 -m pytest test/cases -q
   so the test hands tshark memfd fds. CI runs the runner image's distro tshark (its
   version is in the `tshark -v` log line): 4.2/Lua 5.2 is covered only
   while that image ships 4.2; past that, `luac -p` 5.2 is the guard.
+- A `body-stream` VERDICT goes out WITHOUT FIN — FIN means no more
+  frames on the stream (SPEC §3.3); the SDKs put `LAST|FIN` on the last
+  BODY frame. `stub_agent.py` sets FIN on the VERDICT and works only
+  because the engine ignores FIN: don't copy it. The BODY frames are
+  chunked to the conn's negotiated cap, the same one the VERDICT is
+  checked against (floored at 1024 only to keep the chunk budget
+  positive); an oversize body-stream VERDICT degraded to anything but
+  an allow sends no BODY frames. The Go SDK applies the rules to a
+  copy of the handler's verdict: a handler may return one shared
+  `*Verdict` from many goroutines.
 
 ## dist pipeline (packaging/)
 Local cell repro: `docker run --rm -v $PWD:/src:ro -v /tmp/out:/out
