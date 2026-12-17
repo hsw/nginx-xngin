@@ -102,3 +102,18 @@ def test_huffman_empty_string():
     assert fp_oracle.huffman_encode(b"") == b""
     assert fp_oracle.huffman_encode_len(b"") == 0
     assert fp_oracle.huffman_decode_len(b"") == 0
+
+
+def test_qpack_literal_pseudo_names():
+    """a pseudo header sent as a plain literal name joins the order, as
+    in the engine; a Huffman-coded name and a near miss do not"""
+    def line(name, huff):
+        wire = fp_oracle.huffman_encode(name) if huff else name
+        return (fp_oracle.enc_pfx_int(len(wire), 3, 0x28 if huff else 0x20)
+                + wire + fp_oracle.enc_string(b"v", 7, False))
+
+    sec = (b"\x00\x00" + line(b":method", False) + line(b":path", True)
+           + line(b":path ", False) + line(b":scheme", False))
+    parsed = fp_oracle.parse_qpack_field_section(sec)
+    assert parsed[5] == 4                  # literal-name lines
+    assert parsed[8] == "m,s"

@@ -400,3 +400,17 @@ ngx_http_xngin_hpack_huffman_decode_len(u_char *src, size_t len,
     *out = raw;
     return NGX_OK;
 }
+
+
+#if (XNGIN_FUZZ)
+
+/* test/fuzz/module/fuzz_h2fp.c: the code of symbol `sym` (0-256), for
+   the harness's encoder */
+void
+ngx_http_xngin_fuzz_huff_code(ngx_uint_t sym, uint32_t *code, ngx_uint_t *len)
+{
+    *code = ngx_http_xngin_huff_tab[sym].code;
+    *len = ngx_http_xngin_huff_tab[sym].len;
+}
+
+#endif

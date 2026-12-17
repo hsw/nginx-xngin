@@ -434,6 +434,9 @@ def enc_string(data, pfx, huffman):
 
 QPACK_STATIC_PSEUDO = {0: "a", 1: "p", 22: "s", 23: "s"}
 QPACK_STATIC_PSEUDO.update({i: "m" for i in range(15, 22)})
+# a literal field name that is a pseudo header, when not Huffman-coded
+QPACK_LITERAL_PSEUDO = {b":authority": "a", b":method": "m", b":path": "p",
+                        b":scheme": "s"}
 
 
 def pfx_int(buf, pos, pfx):
@@ -553,8 +556,13 @@ def parse_qpack_field_section(data):
             pos = qpack_lit(data, pos, 7, use)
         elif (b & 0xE0) == 0x20:           # literal, literal name
             counts["literal"] += 1
-            pos = qpack_lit(data, pos, 3, use)
-            pos = qpack_lit(data, pos, 7, use)
+            end = qpack_lit(data, pos, 3, use)
+            if not b & 0x08:
+                _, start = pfx_int(data, pos, 3)
+                letter = QPACK_LITERAL_PSEUDO.get(bytes(data[start:end]))
+                if letter:
+                    order.append(letter)
+            pos = qpack_lit(data, end, 7, use)
         elif (b & 0xF0) == 0x10:           # indexed post-base
             _, pos = pfx_int(data, pos, 4)
             counts["post_base_indexed"] += 1
