@@ -23,6 +23,11 @@
 #include "ngx_ssl_fingerprint.h"
 
 #include <ngx_http.h>
+#include <ngx_proxy_protocol.h>
+
+#ifndef NGX_PROXY_PROTOCOL_V1_MAX_HEADER
+#define NGX_PROXY_PROTOCOL_V1_MAX_HEADER  NGX_PROXY_PROTOCOL_MAX_HEADER
+#endif
 
 extern ngx_module_t ngx_http_ssl_fingerprint_module;
 
@@ -67,6 +72,7 @@ extern ngx_module_t ngx_http_ssl_fingerprint_module;
 #define XFPS_H3_TYPE  3
 #define XFPS_DONE     4
 #define XFPS_BAD      5
+#define XFPS_PROXY    6
 
 
 typedef struct ngx_ssl_fp_h2fp_s ngx_ssl_fp_h2fp_t;
@@ -168,6 +174,7 @@ static ssize_t  ngx_ssl_fp_h2fp_recv(ngx_connection_t *c, u_char *buf,
                     size_t size);
 static void     ngx_ssl_fp_h2fp_feed(ngx_connection_t *c,
                     ngx_ssl_fp_h2fp_t *f);
+static void     ngx_ssl_fp_h2fp_proxy_header(ngx_ssl_fp_h2fp_t *f);
 static void     ngx_ssl_fp_h2fp_frame(ngx_connection_t *c,
                     ngx_ssl_fp_h2fp_t *f, u_char *p, uint32_t n);
 static void     ngx_ssl_fp_hpack(ngx_ssl_fp_h2fp_t *f, u_char *p,
@@ -334,7 +341,7 @@ ngx_ssl_fp_h2fp_buf(ngx_connection_t *c, ngx_ssl_fp_h2fp_t *f,
 /* ---------- recv tee ---------- */
 
 void
-ngx_ssl_fp_h2fp_attach(ngx_connection_t *c)
+ngx_ssl_fp_h2fp_attach(ngx_connection_t *c, ngx_uint_t proxy)
 {
     ngx_ssl_fp_h2fp_t *f;
 
@@ -347,6 +354,9 @@ ngx_ssl_fp_h2fp_attach(ngx_connection_t *c)
         return;
     }
 
+    if (proxy) {
+        f->state = XFPS_PROXY;
+    }
     f->saved = c->recv;
     c->recv = ngx_ssl_fp_h2fp_recv;
 }
@@ -397,7 +407,7 @@ ngx_ssl_fp_ssl_wrap(ngx_connection_t *c)
 
     /* c->recv is ngx_ssl_recv now — tee the decrypted stream */
     if (f) {
-        ngx_ssl_fp_h2fp_attach(c);
+        ngx_ssl_fp_h2fp_attach(c, 0);
     }
 
     if (handler) {
@@ -1070,6 +1080,75 @@ ngx_ssl_fp_h2fp_frame(ngx_connection_t *c, ngx_ssl_fp_h2fp_t *f,
 
 
 static void
+ngx_ssl_fp_h2fp_proxy_header(ngx_ssl_fp_h2fp_t *f)
+{
+    static const u_char  v1[] = "PROXY ";
+    static const u_char  v2sig[] = "\r\n\r\n\0\r\nQUIT\n";
+
+    size_t  i, n, skip;
+
+    if (f->len == 0) {
+        return;
+    }
+
+    if (f->buf[0] == '\r') {
+        n = ngx_min(f->len, sizeof(v2sig) - 1);
+        if (ngx_memcmp(f->buf, v2sig, n) != 0) {
+            f->state = XFPS_BAD;
+            return;
+        }
+        if (f->len < sizeof(v2sig) - 1) {
+            return;
+        }
+        if (f->len < 16) {
+            return;
+        }
+        if ((f->buf[12] & 0xf0) != 0x20) {
+            f->state = XFPS_BAD;
+            return;
+        }
+
+        skip = 16 + ((size_t) f->buf[14] << 8) + f->buf[15];
+        if (f->len < skip) {
+            return;
+        }
+
+    } else {
+        n = ngx_min(f->len, sizeof(v1) - 1);
+        if (ngx_memcmp(f->buf, v1, n) != 0) {
+            f->state = XFPS_PREFACE;
+            return;
+        }
+        if (f->len < sizeof(v1) - 1) {
+            return;
+        }
+
+        skip = 0;
+        for (i = sizeof(v1) - 1; i + 1 < f->len
+              && i < NGX_PROXY_PROTOCOL_V1_MAX_HEADER; i++) {
+            if (f->buf[i] == '\r' && f->buf[i + 1] == '\n') {
+                skip = i + 2;
+                break;
+            }
+        }
+
+        if (skip == 0) {
+            if (f->len < NGX_PROXY_PROTOCOL_V1_MAX_HEADER) {
+                return;
+            }
+            f->state = XFPS_BAD;
+            return;
+        }
+    }
+
+    f->len -= skip;
+    ngx_memmove(f->buf, f->buf + skip, f->len);
+    f->pos = 0;
+    f->state = XFPS_PREFACE;
+}
+
+
+static void
 ngx_ssl_fp_h2fp_feed(ngx_connection_t *c, ngx_ssl_fp_h2fp_t *f)
 {
     static const u_char preface[] =
@@ -1085,6 +1164,14 @@ ngx_ssl_fp_h2fp_feed(ngx_connection_t *c, ngx_ssl_fp_h2fp_t *f)
     while ((f->pos < f->len || (f->state == XFPS_PAY && f->need == 0))
            && f->state != XFPS_DONE && f->state != XFPS_BAD)
     {
+        if (f->state == XFPS_PROXY) {
+            ngx_ssl_fp_h2fp_proxy_header(f);
+            if (f->state == XFPS_PROXY) {
+                return;
+            }
+            continue;
+        }
+
         if (f->state == XFPS_PREFACE) {
             while (f->pos < f->len && f->pos < sizeof(preface) - 1) {
                 if (f->buf[f->pos] != preface[f->pos]) {
@@ -1570,6 +1657,64 @@ ngx_ssl_fp_fuzz_h3_attach(ngx_connection_t *c,
 
 /* ---------- ls->handler swap ---------- */
 
+static ngx_http_addr_conf_t *
+ngx_ssl_fp_conn_addr_conf(ngx_connection_t *c)
+{
+    ngx_uint_t               i;
+    ngx_http_port_t         *port;
+    ngx_http_in_addr_t      *addr;
+    struct sockaddr_in      *sin;
+#if (NGX_HAVE_INET6)
+    ngx_http_in6_addr_t     *addr6;
+    struct sockaddr_in6     *sin6;
+#endif
+
+    port = c->listening->servers;
+    if (port == NULL || port->naddrs == 0) {
+        return NULL;
+    }
+
+    if (port->naddrs > 1
+        && ngx_connection_local_sockaddr(c, NULL, 0) != NGX_OK)
+    {
+        return NULL;
+    }
+
+    switch (c->local_sockaddr->sa_family) {
+
+#if (NGX_HAVE_INET6)
+    case AF_INET6:
+        addr6 = port->addrs;
+        if (port->naddrs == 1) {
+            return &addr6[0].conf;
+        }
+
+        sin6 = (struct sockaddr_in6 *) c->local_sockaddr;
+        for (i = 0; i < port->naddrs - 1; i++) {
+            if (ngx_memcmp(&addr6[i].addr6, &sin6->sin6_addr, 16) == 0) {
+                break;
+            }
+        }
+        return &addr6[i].conf;
+#endif
+
+    default:
+        addr = port->addrs;
+        if (port->naddrs == 1) {
+            return &addr[0].conf;
+        }
+
+        sin = (struct sockaddr_in *) c->local_sockaddr;
+        for (i = 0; i < port->naddrs - 1; i++) {
+            if (addr[i].addr == sin->sin_addr.s_addr) {
+                break;
+            }
+        }
+        return &addr[i].conf;
+    }
+}
+
+
 static void
 ngx_ssl_fp_ls_handler(ngx_connection_t *c)
 {
@@ -1610,7 +1755,10 @@ ngx_ssl_fp_ls_handler(ngx_connection_t *c)
 #endif
     {
         if (w == NULL || w->tee) {
-            ngx_ssl_fp_h2fp_attach(c);
+            ngx_http_addr_conf_t  *addr_conf;
+
+            addr_conf = ngx_ssl_fp_conn_addr_conf(c);
+            ngx_ssl_fp_h2fp_attach(c, addr_conf && addr_conf->proxy_protocol);
         }
 
 #if (NGX_LINUX)

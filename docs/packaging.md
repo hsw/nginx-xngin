@@ -59,7 +59,10 @@ Per lane, inside the distro container, against the *packaged* nginx
 2. Live server + `curl -k https://127.0.0.1/` asserting a JA4-shaped
    `$http_ssl_ja4` (ssl-fingerprint pass) or a populated `$xngin_ja4`
    under `xngin_tls_inspect on;` (xngin pass).
-3. Negative control: the mainline lane asserts the distro `.so`
+3. The ssl-fingerprint pass also exercises the POST/`auth_request`
+   JA4H attribution, `ja4 off` on the legacy h2 alias across internal
+   redirects, and live h2c fingerprints behind PROXY protocol v1/v2.
+4. Negative control: the mainline lane asserts the distro `.so`
    *fails* `nginx -t` (version signature check works).
 
 **The families are mutually exclusive.** `ngx_http_xngin` and the

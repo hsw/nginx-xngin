@@ -133,7 +133,7 @@ static ngx_http_variable_t ngx_http_ssl_fingerprint_variables_list[] = {
     {ngx_string("http_ssl_ja4"), NULL, ngx_http_ssl_ja4,
      0, 0, 0},
     {ngx_string("http2_fingerprint"), NULL, ngx_http_http2_fingerprint,
-     0, 0, 0},
+     0, NGX_HTTP_VAR_NOCACHEABLE, 0},
 
     {ngx_string("xngin_ja4"), NULL, ngx_http_ssl_ja4,
      1, NGX_HTTP_VAR_NOCACHEABLE, 0},
@@ -288,9 +288,15 @@ static ngx_int_t
 ngx_http_http2_fingerprint(ngx_http_request_t *r,
                  ngx_http_variable_value_t *v, uintptr_t data)
 {
-    ngx_str_t  fp;
+    ngx_http_ssl_fingerprint_conf_t  *lcf;
+    ngx_str_t                         fp;
 
     v->not_found = 1;
+
+    lcf = ngx_http_get_module_loc_conf(r, ngx_http_ssl_fingerprint_module);
+    if (lcf->ja4 == 0) {
+        return NGX_OK;
+    }
 
     if (r->stream == NULL) {
         return NGX_OK;
@@ -358,11 +364,13 @@ static ngx_int_t
 ngx_http_fp_ja4h_var(ngx_http_request_t *r,
                  ngx_http_variable_value_t *v, uintptr_t data)
 {
+    ngx_http_request_t            *mr;
     ngx_http_ssl_fp_ja4h_cache_t  *jc;
 
     v->not_found = 1;
 
-    jc = ngx_http_ssl_fp_ja4h_cache(r);
+    mr = r->main;
+    jc = ngx_http_ssl_fp_ja4h_cache(mr);
     if (jc == NULL) {
         return NGX_OK;
     }
@@ -370,7 +378,7 @@ ngx_http_fp_ja4h_var(ngx_http_request_t *r,
     if (data) {
         if (!jc->raw_done) {
             jc->raw_done = 1;
-            (void) ngx_ssl_fp_ja4h(r, &jc->fp, &jc->raw);
+            (void) ngx_ssl_fp_ja4h(mr, &jc->fp, &jc->raw);
             jc->fp_done = 1;
         }
         ngx_http_fp_value(v, &jc->raw);
@@ -379,7 +387,7 @@ ngx_http_fp_ja4h_var(ngx_http_request_t *r,
 
     if (!jc->fp_done) {
         jc->fp_done = 1;
-        (void) ngx_ssl_fp_ja4h(r, &jc->fp, NULL);
+        (void) ngx_ssl_fp_ja4h(mr, &jc->fp, NULL);
     }
     ngx_http_fp_value(v, &jc->fp);
     return NGX_OK;
