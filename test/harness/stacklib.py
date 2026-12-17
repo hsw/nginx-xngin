@@ -53,6 +53,7 @@ HAVE_SLICE = "http_slice_module" in _v  # slice directive
 HAVE_CACHE = "--without-http-cache" not in _v  # *_cache directives
 HAVE_JA4T = sys.platform == "linux"   # TCP_SAVE_SYN / TCP_SAVED_SYN
 HAVE_DEBUG = "--with-debug" in _v     # error_log ... debug logs debug lines
+HAVE_SANITIZER = "-fsanitize" in _v  # ASan/UBSan build: RSS is inflated
 
 
 def _version(name):

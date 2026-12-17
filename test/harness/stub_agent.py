@@ -37,10 +37,21 @@ after_hex: these exact bytes go out right after the verdict (and its
 controls), in the same write. then_held (with raw_hex): the verdicts
 held so far go out right after the raw bytes. held_after: the verdicts
 held so far go out after this one (and its after_hex), not before.
-body_delay_ms (with hold and stream_body): the BODY frame goes out
-that long after its held verdict is released, in a write of its own.
-verdict2 (request rules, early ones too): a second VERDICT on the
-same stream right after the first, before any stream_body frame.
+body_delay_ms (with hold and stream_body): the BODY frames go out
+that long after their held verdict is released, in a write of their own.
+verdict2 (request and response rules, early ones too): a second VERDICT
+on the same stream right after the first, before any stream_body frame.
+stream_body (a string) or stream_body_size (N bytes of stream_pattern)
+streams a body after the verdict, for any action (an allow's
+replacement, a deny's page): BODY frames of fids 1..n split at the
+conn's negotiated max-frame-size, LAST and FIN on the final one (an
+empty body is one empty LAST frame); the verdict then goes without FIN
+(SPEC §4.3: more frames follow). Knobs, not combined with hold:
+  stream_gap_ms: the frames after the first go out this far apart
+      (timers; the first goes with the verdict)
+  stream_stop_before_last: every byte goes out, LAST never does
+  stream_abort_after: k: k frames, then ABORT on the stream
+  stream_close_after: k: k frames, then the stub closes the conn
 early (NOTIFY with a body): the verdict goes out on the NOTIFY;
 early "body": on the first BODY frame that is not the last one.
 
@@ -308,6 +319,39 @@ def build_verdict(v):
     return bytes(payload)
 
 
+def stream_pattern(n):
+    """n bytes of 8-byte records "%07x\\n", each naming its own offset:
+    a lost, doubled or reordered chunk shows in the bytes"""
+    return b"".join(b"%07x\n" % off for off in range(0, n, 8))[:n]
+
+
+def verdict_fin(behavior):
+    """the flags of a rule's VERDICT: FIN, unless streamed BODY frames
+    follow on the stream (they end with LAST and FIN)"""
+    if (behavior.get("stream_body") is None
+            and behavior.get("stream_body_size") is None):
+        return xnap.FL_FIN
+    return 0
+
+
+def body_frames(sid, data, max_frame, last=True):
+    """BODY frames carrying data, fids 1..n, each frame-len (type..
+    payload) at most max_frame; LAST and FIN on the final frame when
+    last"""
+    frames = []
+    pos, fid = 0, 1
+    while True:
+        room = max_frame - xnap.frame_len(sid, fid)
+        chunk = data[pos:pos + room]
+        pos += len(chunk)
+        done = pos >= len(data)
+        flags = xnap.FL_BODY_LAST | xnap.FL_FIN if done and last else 0
+        frames.append(xnap.enc_frame(xnap.FT_BODY, flags, sid, fid, chunk))
+        if done:
+            return frames
+        fid += 1
+
+
 class Conn:
     def __init__(self, rules):
         self.rules = rules
@@ -317,9 +361,13 @@ class Conn:
         self.streams = {}   # sid -> {kvs, headers, bodies, msg}
         self.next_fid = {}
         self.w = None
-        self.close_after = False   # hello_seq "close"
+        # hello_seq "close", stream_close_after: close after the write
+        self.close_after = False
         self.held_later = []  # (delay_ms, bytes): held BODY frames
         self.held = b""     # behavior.hold: verdicts sent with the next
+        # the negotiated max-frame-size: the smaller of AGENT_HELLO's
+        # and ENGINE_HELLO's, set when the stub answers the hello
+        self.max_frame = 16384
 
     def hello_frame(self, max_frame=16384, max_streams=None):
         p = bytearray()
@@ -429,8 +477,11 @@ class Conn:
     async def handle(self, fr):
         if fr.type == xnap.FT_ENGINE_HELLO:
             stats.hellos += 1
+            engine_mf = None
             try:
-                stats.engine_hello = kvs_json(fr.kvs())
+                kvs = fr.kvs()
+                stats.engine_hello = kvs_json(kvs)
+                engine_mf = dict(kvs).get("max-frame-size")
             except Exception:
                 stats.engine_hello = {}
             # rules.hello_delay: answer late — the conn is not ready
@@ -441,6 +492,9 @@ class Conn:
             ov = seq[self.seq] if self.seq < len(seq) else {}
             hello = self.hello_frame(ov.get("max_frame", 16384),
                                      ov.get("max_streams"))
+            self.max_frame = ov.get("max_frame", 16384)
+            if isinstance(engine_mf, int):
+                self.max_frame = min(self.max_frame, engine_mf)
             if "hello_again" in ov:
                 ag = ov["hello_again"]
                 hello += self.hello_frame(ag.get("max_frame", 16384),
@@ -645,8 +699,8 @@ class Conn:
         if behavior.get("verdict2"):
             second = xnap.enc_frame(xnap.FT_VERDICT, xnap.FL_FIN, sid, 0,
                                     build_verdict(behavior["verdict2"]))
-        return (xnap.enc_frame(xnap.FT_VERDICT, xnap.FL_FIN, sid, 0,
-                               payload)
+        return (xnap.enc_frame(xnap.FT_VERDICT, verdict_fin(behavior),
+                               sid, 0, payload)
                 + second
                 + self.enc_stream_body(sid, behavior))
 
@@ -677,14 +731,41 @@ class Conn:
         return out
 
     def enc_stream_body(self, sid, behavior):
-        """behavior.stream_body → streamed replacement BODY frames on
-        the decision stream (terminated by BODY_LAST)."""
+        """behavior.stream_body / stream_body_size → streamed BODY
+        frames on the decision stream (see the module docstring).
+        Returns the bytes that go out with the verdict; with
+        stream_gap_ms timers write the later frames (and the ABORT or
+        the close)."""
         sb = behavior.get("stream_body")
-        if sb is None:
+        size = behavior.get("stream_body_size")
+        if sb is None and size is None:
             return b""
-        if isinstance(sb, str):
+        if size is not None:
+            sb = stream_pattern(int(size))
+        elif isinstance(sb, str):
             sb = sb.encode()
-        return xnap.enc_frame(xnap.FT_BODY, xnap.FL_BODY_LAST, sid, 1, sb)
+        frames = body_frames(
+            sid, sb, self.max_frame,
+            last=not behavior.get("stream_stop_before_last"))
+        close = False   # close the conn after the k-th frame
+        if behavior.get("stream_abort_after") is not None:
+            frames = frames[:int(behavior["stream_abort_after"])]
+            frames.append(xnap.enc_frame(xnap.FT_ABORT, 0, sid, 0, b""))
+        elif behavior.get("stream_close_after") is not None:
+            close = True
+            frames = frames[:int(behavior["stream_close_after"])]
+        gap = behavior.get("stream_gap_ms", 0) / 1000
+        if close and (not gap or not frames):
+            self.close_after = True     # run() closes after the write
+            close = False
+        if not gap:
+            return b"".join(frames)
+        loop = asyncio.get_running_loop()
+        for i, f in enumerate(frames[1:], 1):
+            loop.call_later(gap * i, self.write_late, f)
+        if close:
+            loop.call_later(gap * len(frames), self.close_late)
+        return frames[0] if frames else b""
 
     async def decide(self, sid):
         st = self.streams.pop(sid, None)
@@ -750,8 +831,8 @@ class Conn:
             payload2 = build_verdict(behavior["verdict2"])
             body = xnap.enc_frame(xnap.FT_VERDICT, xnap.FL_FIN, sid, 0,
                                   payload2) + body
-        out = (xnap.enc_frame(xnap.FT_VERDICT, xnap.FL_FIN, sid, 0,
-                              payload)
+        out = (xnap.enc_frame(xnap.FT_VERDICT, verdict_fin(behavior),
+                              sid, 0, payload)
                + body
                + self.enc_controls(controls)
                + bytes.fromhex(behavior.get("after_hex", "")))
@@ -776,6 +857,12 @@ class Conn:
     def write_late(self, data):
         if self.w is not None and not self.w.is_closing():
             self.w.write(data)
+
+    def close_late(self):
+        """stream_close_after with stream_gap_ms: close the conn (what
+        was written so far still goes out first)"""
+        if self.w is not None and not self.w.is_closing():
+            self.w.close()
 
     async def decide_res(self, sid, st):
         """Verdict for an http-response stream: rules under "res_rules",
@@ -845,8 +932,13 @@ class Conn:
 
         stats.verdicts += 1
         payload = build_verdict(verdict)
-        return (xnap.enc_frame(xnap.FT_VERDICT, xnap.FL_FIN, sid, 0,
-                               payload)
+        second = b""
+        if behavior.get("verdict2"):
+            second = xnap.enc_frame(xnap.FT_VERDICT, xnap.FL_FIN, sid, 0,
+                                    build_verdict(behavior["verdict2"]))
+        return (xnap.enc_frame(xnap.FT_VERDICT, verdict_fin(behavior),
+                               sid, 0, payload)
+                + second
                 + self.enc_stream_body(sid, behavior))
 
 
