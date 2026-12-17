@@ -771,23 +771,72 @@ ngx_http_xngin_res_hdr_apply(ngx_http_request_t *r,
 }
 
 
-/* drop representation res-hdr-set entries (Content-Encoding, etc.) from
-   ctx when a streamed deny falls back to a bare status, before either
-   header emission or verdict caching */
+/* headers describing a deny page's own body representation (not
+   status-level headers like WWW-Authenticate or Cache-Control) */
+static ngx_int_t
+ngx_http_xngin_resp_body_hdr_name(ngx_str_t *name)
+{
+    static const char *names[] = {
+        "content-encoding", "content-language", "content-location",
+        "content-md5", "content-range", "content-disposition",
+        "content-length", "content-type", "transfer-encoding",
+        "etag", "last-modified", NULL
+    };
+    ngx_uint_t i;
+
+    for (i = 0; names[i]; i++) {
+        size_t n = ngx_strlen(names[i]);
+        if (name->len == n
+            && ngx_strncasecmp(name->data, (u_char *) names[i], n) == 0)
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+
+/* drop body-representation res-hdr-set entries (Content-Encoding, etc.)
+   from ctx when a streamed deny falls back to a bare status, before
+   either header emission or verdict caching.  On a subrequest, copy
+   into a fresh array so r->main's persisted res_hdr_set is not mutated */
 void
 ngx_http_xngin_res_hdr_strip_entity(ngx_http_xngin_ctx_t *ctx)
 {
-    ngx_http_xngin_var_t  *kv;
+    ngx_http_xngin_var_t  *kv, *dst;
+    ngx_array_t           *out;
     ngx_uint_t             i, n;
 
-    if (ctx->res_hdr_set == NULL) {
+    if (ctx->res_hdr_set == NULL || ctx->res_hdr_set->nelts == 0) {
         return;
     }
 
     kv = ctx->res_hdr_set->elts;
+
+    if (ctx->r != ctx->r->main) {
+        out = ngx_array_create(ctx->r->pool, ctx->res_hdr_set->nelts,
+                               sizeof(ngx_http_xngin_var_t));
+        if (out == NULL) {
+            ctx->res_hdr_set = NULL;
+            return;
+        }
+        for (i = 0; i < ctx->res_hdr_set->nelts; i++) {
+            if (!ngx_http_xngin_resp_body_hdr_name(&kv[i].name)) {
+                dst = ngx_array_push(out);
+                if (dst == NULL) {
+                    ctx->res_hdr_set = NULL;
+                    return;
+                }
+                *dst = kv[i];
+            }
+        }
+        ctx->res_hdr_set = out;
+        return;
+    }
+
     n = 0;
     for (i = 0; i < ctx->res_hdr_set->nelts; i++) {
-        if (!ngx_http_xngin_resp_entity_name(&kv[i].name)) {
+        if (!ngx_http_xngin_resp_body_hdr_name(&kv[i].name)) {
             kv[n++] = kv[i];
         }
     }
@@ -1531,7 +1580,8 @@ ngx_http_xngin_resp_fail_finish(ngx_http_xngin_ctx_t *rctx,
                       "answering the deny status without it",
                       &rctx->error);
 
-        ngx_http_xngin_res_hdr_apply_ops(rctx->r, rctx, 1);
+        ngx_http_xngin_res_hdr_strip_entity(rctx);
+        ngx_http_xngin_res_hdr_apply(rctx->r, rctx);
         ngx_http_xngin_res_hdr_strip_entity(rctx->parent);
         ngx_http_xngin_resp_deny_bare(rctx->parent, rctx->deny_status);
         return;
@@ -5134,7 +5184,8 @@ ngx_http_xngin_resp_repl_done(ngx_http_xngin_ctx_t *rctx)
         if (rctx->repl == NULL) {
             /* an empty page: the bare deny status, as without one;
                skip representation headers meant for the missing page */
-            ngx_http_xngin_res_hdr_apply_ops(r, rctx, 1);
+            ngx_http_xngin_res_hdr_strip_entity(rctx);
+            ngx_http_xngin_res_hdr_apply(r, rctx);
             ngx_http_xngin_res_hdr_strip_entity(ctx);
             ngx_http_xngin_resp_deny_bare(ctx, rctx->deny_status);
             return;
