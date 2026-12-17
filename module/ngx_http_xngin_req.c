@@ -2300,7 +2300,7 @@ ngx_http_xngin_req_deny_done(ngx_http_xngin_ctx_t *ctx)
     ctx->deny_page = ctx->repl_len ? ctx->repl : NULL;
     ctx->deny_page_len = ctx->repl_len;
     if (ctx->deny_page == NULL) {
-        ctx->deny_bare = 1;
+        ngx_http_xngin_res_hdr_strip_entity(ctx);
     }
 
     ngx_http_xngin_repl_reset(ctx);
@@ -2357,7 +2357,7 @@ ngx_http_xngin_deny_bare(ngx_http_xngin_ctx_t *ctx,
     ctx->repl_deny = 0;
     ctx->committed = 0;
     ctx->deny_cacheable = 0;
-    ctx->deny_bare = 1;
+    ngx_http_xngin_res_hdr_strip_entity(ctx);
     ngx_str_null(&ctx->deny_body);
     ngx_http_xngin_req_unseal(r, ctx);
 

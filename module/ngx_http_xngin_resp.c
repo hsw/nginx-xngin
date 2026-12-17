@@ -771,6 +771,30 @@ ngx_http_xngin_res_hdr_apply(ngx_http_request_t *r,
 }
 
 
+/* drop representation res-hdr-set entries (Content-Encoding, etc.) from
+   ctx when a streamed deny falls back to a bare status, before either
+   header emission or verdict caching */
+void
+ngx_http_xngin_res_hdr_strip_entity(ngx_http_xngin_ctx_t *ctx)
+{
+    ngx_http_xngin_var_t  *kv;
+    ngx_uint_t             i, n;
+
+    if (ctx->res_hdr_set == NULL) {
+        return;
+    }
+
+    kv = ctx->res_hdr_set->elts;
+    n = 0;
+    for (i = 0; i < ctx->res_hdr_set->nelts; i++) {
+        if (!ngx_http_xngin_resp_entity_name(&kv[i].name)) {
+            kv[n++] = kv[i];
+        }
+    }
+    ctx->res_hdr_set->nelts = n;
+}
+
+
 /*
  * A module body complete in memory (it ends in last_buf) is framed by
  * its own Content-Length: left at -1, nginx chunks it, or with
@@ -1508,7 +1532,7 @@ ngx_http_xngin_resp_fail_finish(ngx_http_xngin_ctx_t *rctx,
                       &rctx->error);
 
         ngx_http_xngin_res_hdr_apply_ops(rctx->r, rctx, 1);
-        rctx->parent->deny_bare = 1;
+        ngx_http_xngin_res_hdr_strip_entity(rctx->parent);
         ngx_http_xngin_resp_deny_bare(rctx->parent, rctx->deny_status);
         return;
     }
@@ -2129,7 +2153,7 @@ ngx_http_xngin_header_filter(ngx_http_request_t *r)
         ngx_http_clear_last_modified(r);
     }
 
-    ngx_http_xngin_res_hdr_apply_ops(r, ctx, ctx->deny_bare);
+    ngx_http_xngin_res_hdr_apply(r, ctx);
 
     rc = ngx_http_xngin_next_header(r);
 
@@ -5111,7 +5135,7 @@ ngx_http_xngin_resp_repl_done(ngx_http_xngin_ctx_t *rctx)
             /* an empty page: the bare deny status, as without one;
                skip representation headers meant for the missing page */
             ngx_http_xngin_res_hdr_apply_ops(r, rctx, 1);
-            ctx->deny_bare = 1;
+            ngx_http_xngin_res_hdr_strip_entity(ctx);
             ngx_http_xngin_resp_deny_bare(ctx, rctx->deny_status);
             return;
         }
