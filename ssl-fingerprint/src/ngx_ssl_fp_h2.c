@@ -1,129 +1,249 @@
 /*
- * HTTP/2 (Akamai-format) connection fingerprint, without patching
- * nginx: the v2 parser discards the client SETTINGS / priority /
- * pseudo-header ordering, so we tee the cleartext byte stream off
- * c->recv and parse the fingerprint ourselves.
+ * HTTP/2 (Akamai-style) and HTTP/3 connection fingerprints, without
+ * patching nginx: the v2/v3 parsers discard the client SETTINGS /
+ * PRIORITY / pseudo-header ordering, so we tee the cleartext byte
+ * stream off c->recv and parse the fingerprint ourselves.
  *
- * Install seam: the client-Finished msg cb (ngx_ssl_fingerprint.c)
- * swaps c->ssl->handler — our swap runs right after nginx assigns
- * c->recv = ngx_ssl_recv and before the first app-data read, so we
- * wrap the recv fn there.  Per-conn state hangs off c->pool cleanups.
+ * Install seams:
+ *  - TLS h2: the ClientHello cb (tls.c) marks hello->h2fp; the msg
+ *    callback swaps c->ssl->handler on the client's Finished — our
+ *    swap runs right after nginx assigns c->recv = ngx_ssl_recv and
+ *    before the first app-data read, so we wrap the recv fn there.
+ *    ngx_ssl_fp_h2fp_defer() in tls.c makes the first handshake
+ *    call return before it reads the Finished, so nginx has assigned
+ *    c->ssl->handler by then.
+ *  - h2c / h3 streams: ls->handler swapped for inspected addrs.  Both
+ *    TCP accepts and QUIC stream conns dispatch through it; QUIC
+ *    stream conns already have c->recv = ngx_quic_stream_recv.
  *
- * Emit format matches phuslu/nginx-ssl-fingerprint:
- *     id:value;id:value|winupd|sid:excl:dep:weight|m,s,a,p
- *     - first 8 client SETTINGS pairs, GREASE ids filtered at emit
- *     - last conn-level WINDOW_UPDATE seen before the request
- *     - the request HEADERS' embedded priority (or "0"; standalone
- *       PRIORITY frames are not part of their fingerprint either)
- *     - first 4 pseudo-header letters: name[1] of ':'-names
+ * Per-conn state hangs off c->pool cleanups (no ex_data on
+ * ngx_connection_t); h3 pieces aggregate on the session conn's ctx.
  */
 
 #include "ngx_ssl_fingerprint.h"
 
-#if (NGX_SSL)
+#include <ngx_http.h>
+
+extern ngx_module_t ngx_http_ssl_fingerprint_module;
+
+#if (NGX_QUIC)
+#include <ngx_event_quic.h>
+#endif
+
+#if (NGX_LINUX)
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+
+/* stock nginx has no autoconf probe for these (FoxIO's lives in their
+   core patch) — the numbers are kernel ABI since 2.6.x */
+#ifndef TCP_SAVE_SYN
+#define TCP_SAVE_SYN    27
+#endif
+#ifndef TCP_SAVED_SYN
+#define TCP_SAVED_SYN   28
+#endif
+#endif
 
 
-#define NGX_SSL_FP_CAP        8192   /* buffered cleartext per conn */
-#define NGX_SSL_FP_HBLK_CAP   65536  /* assembled header block cap */
-#define NGX_SSL_FP_SET_MAX    8      /* phuslu NGX_FP_V2_SETTINGS_MAX */
-#define NGX_SSL_FP_ORD_MAX    4      /* phuslu fp_pseudoheaders cap */
+#define XNAP_FP_CAP      8192   /* buffered cleartext per conn */
+#define XNAP_FP_H3_CAP   2048   /* per h3 stream: SETTINGS / first HEADERS
+                                   prefix (pseudo-headers lead the block) */
+#define XNAP_FP_SET_CAP  512    /* settings "id:val,..." text */
+#define XNAP_FP_HBLK_CAP 65536  /* assembled header block cap */
+#define XNAP_FP_PRI_CAP  256    /* "sid:excl:dep:weight,..." text */
+#define XNAP_FP_H3_CTRL_CAP 128 /* post-SETTINGS control frame types */
+#define XNAP_FP_H3_UNI_CAP  128 /* unidirectional stream types */
+#define XNAP_FP_MAX_SETTINGS   32
+
+/* protos */
+#define XNFP_H2   0   /* h2-over-TLS conn or h2c conn */
+#define XNFP_H3S  1   /* quic stream conn */
+#define XNFP_H3A  2   /* quic session conn aggregate */
 
 /* parse states */
-#define NGXF_PREFACE  0
-#define NGXF_HDR      1
-#define NGXF_PAY      2
-#define NGXF_DONE     4
-#define NGXF_BAD      5
+#define XFPS_PREFACE  0
+#define XFPS_HDR      1
+#define XFPS_PAY      2
+#define XFPS_H3_TYPE  3
+#define XFPS_DONE     4
+#define XFPS_BAD      5
+
+
+typedef struct ngx_ssl_fp_h2fp_s ngx_ssl_fp_h2fp_t;
+
+struct ngx_ssl_fp_h2fp_s {
+    ngx_recv_pt               saved;
+    void                    (*saved_ssl)(ngx_connection_t *c);
+    ngx_ssl_fp_h2fp_t    *agg;      /* XNFP_H3S → session ctx */
+    ngx_connection_t         *agg_conn; /* XNFP_H3A → session conn */
+
+    u_char                   *buf;      /* captured stream prefix */
+    size_t                    cap;
+    size_t                    len;      /* bytes captured */
+    size_t                    pos;      /* bytes consumed by parser */
+    ngx_uint_t                state;
+    ngx_uint_t                proto;
+
+    uint64_t                  need;     /* payload bytes wanted */
+    uint64_t                  ftype, fflags, fsid;
+
+    u_char                    set[XNAP_FP_SET_CAP];
+    ngx_uint_t                set_len;
+    u_char                    pri[XNAP_FP_PRI_CAP];
+    ngx_uint_t                pri_len;
+    u_char                    ord[NGX_SSL_FP_ORD_CAP];
+    ngx_uint_t                ord_len;
+    u_char                    ctrl[XNAP_FP_H3_CTRL_CAP];
+    ngx_uint_t                ctrl_len;
+    u_char                    uni[XNAP_FP_H3_UNI_CAP];
+    ngx_uint_t                uni_len;
+    uint32_t                  winupd;
+
+    uint64_t                  qpack_eric;        /* encoded RIC */
+    int64_t                   qpack_delta_base;
+    uint32_t                  qpack_indexed;
+    uint32_t                  qpack_name_ref;
+    uint32_t                  qpack_literal;
+    uint32_t                  qpack_post_indexed;
+    uint32_t                  qpack_post_name_ref;
+    uint32_t                  qpack_huffman;
+    uint32_t                  qpack_raw;
+    uint32_t                  qpack_not_shortest;
+
+    unsigned                  winupd_seen:1;
+    unsigned                  seen_settings:1;
+    unsigned                  seen_headers:1;
+    unsigned                  cont_needed:1;
+    unsigned                  done:1;
+    unsigned                  h3_is_control:1;
+    unsigned                  trunc:1;  /* h3 HEADERS larger than buf */
+    unsigned                  fp_skip:1;  /* window exceeded → no fp;
+                                             on h3 stream ctxs set on
+                                             the session agg instead */
+    unsigned                  qpack_seen:1;
+    unsigned                  qpack_dyn:1;
+    unsigned                  qpack_trunc:1;
+    unsigned                  qpack_huff_bad:1;
+
+    ngx_str_t                 fp;       /* result */
+    ngx_str_t                 ja4t;     /* JA4T from the conn's SYN */
+    ngx_int_t                 syn_ttl;  /* TTL/hop-limit from the saved SYN */
+
+    u_char                    dyn[64];  /* dyn-table name letters, newest
+                                           first (HPACK idx 62 = dyn[0]) */
+    unsigned                  dyn_n;
+    u_char                   *hblk;     /* header block across fragments */
+    size_t                    hblk_len;
+    size_t                    hblk_cap;
+};
+
+
+typedef struct {
+    ngx_listening_t          *ls;
+    void                    (*handler)(ngx_connection_t *c);
+    unsigned                  tee:1;    /* wrap conns for the h2/h3 tee */
+    unsigned                  syn:1;    /* conn SYNs are being saved */
+} ngx_ssl_fp_ls_wrap_t;
+
+
+/* JA4T-only ctx: conns that save SYNs but never tee an h2 stream get
+   this slim node instead of a full ngx_ssl_fp_h2fp_t */
+typedef struct {
+    ngx_str_t                 ja4t;
+    ngx_int_t                 syn_ttl;
+} ngx_ssl_fp_syn_t;
+
+
+typedef struct {
+    u_char                 *data;
+    uint64_t                len;
+    unsigned                huffman:1;
+} ngx_ssl_fp_qpack_str_t;
+
+
+static ngx_array_t *ngx_ssl_fp_ls_wraps;   /* ngx_ssl_fp_ls_wrap_t */
+
+static void     ngx_ssl_fp_h2fp_cleanup(void *data);
+static ssize_t  ngx_ssl_fp_h2fp_recv(ngx_connection_t *c, u_char *buf,
+                    size_t size);
+static void     ngx_ssl_fp_h2fp_feed(ngx_connection_t *c,
+                    ngx_ssl_fp_h2fp_t *f);
+static void     ngx_ssl_fp_h2fp_frame(ngx_connection_t *c,
+                    ngx_ssl_fp_h2fp_t *f, u_char *p, uint32_t n);
+static void     ngx_ssl_fp_hpack(ngx_ssl_fp_h2fp_t *f, u_char *p,
+                    u_char *end);
+static void     ngx_ssl_fp_h3_stream(ngx_connection_t *c,
+                    ngx_ssl_fp_h2fp_t *f);
+static void     ngx_ssl_fp_qpack(ngx_ssl_fp_h2fp_t *agg, u_char *p,
+                    u_char *end, ngx_uint_t trunc);
+static void     ngx_ssl_fp_h3_list_add(u_char *dst, ngx_uint_t *len,
+                    size_t cap, uint64_t id);
+static void     ngx_ssl_fp_ls_handler(ngx_connection_t *c);
+#if (NGX_LINUX)
+static ngx_uint_t ngx_ssl_fp_syn_eligible(ngx_listening_t *ls);
+static void     ngx_ssl_fp_syn_read(ngx_connection_t *c);
+#endif
+#if (NGX_SSL)
+static void     ngx_ssl_fp_ssl_wrap(ngx_connection_t *c);
+#endif
+static ngx_ssl_fp_h2fp_t *ngx_ssl_fp_h2fp_new(ngx_connection_t *c,
+                    ngx_uint_t proto);
+static void     ngx_ssl_fp_h2fp_ord(ngx_ssl_fp_h2fp_t *f, u_char ch);
+static void     ngx_ssl_fp_h2fp_done(ngx_connection_t *c,
+                    ngx_ssl_fp_h2fp_t *f);
+static void     ngx_ssl_fp_h3_agg_done(ngx_ssl_fp_h2fp_t *agg);
+static ngx_uint_t ngx_ssl_fp_addr_wants(ngx_http_addr_conf_t *conf);
+static ngx_int_t ngx_ssl_fp_pfx_int(u_char **pp, u_char *end,
+                    unsigned pfx, uint64_t *out);
+static ngx_int_t ngx_ssl_fp_lit_skip(u_char **pp, u_char *end,
+                    unsigned pfx);
+static ngx_int_t ngx_ssl_fp_qpack_lit(ngx_ssl_fp_h2fp_t *agg,
+                    u_char **pp, u_char *end, unsigned pfx,
+                    ngx_ssl_fp_qpack_str_t *str);
+static ngx_int_t ngx_ssl_fp_lit_name(u_char **pp, u_char *end,
+                    unsigned pfx, u_char *letter);
+static u_char   ngx_ssl_fp_h2_letter(uint64_t idx);
+static u_char   ngx_ssl_fp_qpack_letter(uint64_t idx);
+static u_char   ngx_ssl_fp_name_letter(u_char *p, size_t n);
 
 
 /* h2 GREASE setting identifier: 0x?a?a (draft-bishop-httpbis-grease
    §4.2).  Unlike TLS GREASE the two high nibbles are independent —
    Chromium picks each at random (0x1a2a is GREASE) */
-static ngx_inline ngx_int_t
+static ngx_inline ngx_uint_t
 ngx_ssl_fp_h2_is_grease(uint16_t id)
 {
     return (id & 0x0f0f) == 0x0a0a;
 }
 
 
-typedef struct {
-    ngx_recv_pt   saved;
-    void        (*saved_ssl)(ngx_connection_t *c);
-
-    u_char       *buf;        /* captured stream prefix */
-    size_t        cap;
-    size_t        len;        /* bytes captured */
-    size_t        pos;        /* bytes consumed by parser */
-    ngx_uint_t    state;
-
-    uint64_t      need;       /* payload bytes wanted */
-    uint64_t      ftype, fflags, fsid;
-
-    uint16_t      set_ids[NGX_SSL_FP_SET_MAX];
-    uint32_t      set_val[NGX_SSL_FP_SET_MAX];
-    ngx_uint_t    set_n;
-
-    uint32_t      winupd;     /* last sid==0 WINDOW_UPDATE */
-
-    uint32_t      pri_sid, pri_dep;
-    u_char        pri_excl, pri_w;
-    unsigned      pri_set:1;
-
-    u_char        ord[NGX_SSL_FP_ORD_MAX];
-    ngx_uint_t    ord_n;
-
-    unsigned      seen_settings:1;
-    unsigned      seen_headers:1;
-    unsigned      cont_needed:1;
-    unsigned      done:1;
-    unsigned      fp_skip:1;  /* window exceeded → no fp */
-
-    ngx_str_t     fp;         /* result */
-
-    u_char        dyn[64];    /* dyn-table name letters, newest first
-                               (HPACK idx 62 = dyn[0]) */
-    unsigned      dyn_n;
-    u_char       *hblk;       /* header block across fragments */
-    size_t        hblk_len;
-    size_t        hblk_cap;
-} ngx_ssl_fp_h2_t;
-
-
-static void         ngx_ssl_fp_h2_cleanup(void *data);
-static ssize_t      ngx_ssl_fp_h2_recv(ngx_connection_t *c, u_char *buf,
-                        size_t size);
-static void         ngx_ssl_fp_h2_feed(ngx_connection_t *c,
-                        ngx_ssl_fp_h2_t *f);
-static void         ngx_ssl_fp_h2_frame(ngx_connection_t *c,
-                        ngx_ssl_fp_h2_t *f, u_char *p, uint32_t n);
-static void         ngx_ssl_fp_hpack(ngx_ssl_fp_h2_t *f, u_char *p,
-                        u_char *end);
-static void         ngx_ssl_fp_ssl_wrap(ngx_connection_t *c);
-static ngx_ssl_fp_h2_t *ngx_ssl_fp_h2_new(ngx_connection_t *c);
-static void         ngx_ssl_fp_h2_ord(ngx_ssl_fp_h2_t *f, u_char ch);
-static void         ngx_ssl_fp_h2_done(ngx_connection_t *c,
-                        ngx_ssl_fp_h2_t *f);
-static ngx_int_t    ngx_ssl_fp_pfx_int(u_char **pp, u_char *end,
-                        unsigned pfx, uint64_t *out);
-static ngx_int_t    ngx_ssl_fp_lit_skip(u_char **pp, u_char *end,
-                        unsigned pfx);
-static ngx_int_t    ngx_ssl_fp_lit_name(u_char **pp, u_char *end,
-                        unsigned pfx, u_char *letter);
-static u_char       ngx_ssl_fp_h2_letter(uint64_t idx);
+/* h3 GREASE setting identifier: 0x1f*N + 0x21 (RFC 9114 §7.2.4.1) */
+static ngx_inline ngx_uint_t
+ngx_ssl_fp_h3_is_grease(uint64_t id)
+{
+    return id >= 0x21 && (id - 0x21) % 0x1f == 0;
+}
 
 
 /* ---------- ctx storage: pool cleanup walk ---------- */
 
 static void
-ngx_ssl_fp_h2_cleanup(void *data)
+ngx_ssl_fp_h2fp_cleanup(void *data)
 {
     /* everything lives in the connection pool; nothing to free */
     (void) data;
 }
 
 
-static ngx_ssl_fp_h2_t *
-ngx_ssl_fp_h2_find(ngx_connection_t *c)
+static void
+ngx_ssl_fp_syn_cleanup(void *data)
+{
+    (void) data;
+}
+
+
+static ngx_ssl_fp_h2fp_t *
+ngx_ssl_fp_h2fp_find(ngx_connection_t *c)
 {
     ngx_pool_cleanup_t *cln;
 
@@ -132,7 +252,7 @@ ngx_ssl_fp_h2_find(ngx_connection_t *c)
     }
 
     for (cln = c->pool->cleanup; cln; cln = cln->next) {
-        if (cln->handler == ngx_ssl_fp_h2_cleanup) {
+        if (cln->handler == ngx_ssl_fp_h2fp_cleanup) {
             return cln->data;
         }
     }
@@ -141,83 +261,122 @@ ngx_ssl_fp_h2_find(ngx_connection_t *c)
 }
 
 
-static ngx_ssl_fp_h2_t *
-ngx_ssl_fp_h2_new(ngx_connection_t *c)
+static ngx_ssl_fp_syn_t *
+ngx_ssl_fp_syn_find(ngx_connection_t *c)
 {
     ngx_pool_cleanup_t *cln;
-    ngx_ssl_fp_h2_t    *f;
 
-    f = ngx_ssl_fp_h2_find(c);
+    if (c->pool == NULL) {
+        return NULL;
+    }
+
+    for (cln = c->pool->cleanup; cln; cln = cln->next) {
+        if (cln->handler == ngx_ssl_fp_syn_cleanup) {
+            return cln->data;
+        }
+    }
+
+    return NULL;
+}
+
+
+static ngx_ssl_fp_h2fp_t *
+ngx_ssl_fp_h2fp_new(ngx_connection_t *c, ngx_uint_t proto)
+{
+    ngx_pool_cleanup_t       *cln;
+    ngx_ssl_fp_h2fp_t    *f;
+    ngx_ssl_fp_syn_t     *syn;
+
+    f = ngx_ssl_fp_h2fp_find(c);
     if (f == NULL) {
         if (c->pool == NULL) {
             return NULL;
         }
 
-        cln = ngx_pool_cleanup_add(c->pool, sizeof(ngx_ssl_fp_h2_t));
+        cln = ngx_pool_cleanup_add(c->pool, sizeof(ngx_ssl_fp_h2fp_t));
         if (cln == NULL) {
             return NULL;
         }
 
         f = cln->data;
-        ngx_memzero(f, sizeof(ngx_ssl_fp_h2_t));
-        cln->handler = ngx_ssl_fp_h2_cleanup;
+        ngx_memzero(f, sizeof(ngx_ssl_fp_h2fp_t));
+        f->syn_ttl = -1;
+        cln->handler = ngx_ssl_fp_h2fp_cleanup;
+
+        /* a slim syn ctx from an earlier JA4T-only pass folds in */
+        syn = ngx_ssl_fp_syn_find(c);
+        if (syn) {
+            f->ja4t = syn->ja4t;
+            f->syn_ttl = syn->syn_ttl;
+        }
     }
 
+    f->proto = proto;
     return f;
+}
+
+
+static ngx_int_t
+ngx_ssl_fp_h2fp_buf(ngx_connection_t *c, ngx_ssl_fp_h2fp_t *f,
+    size_t cap)
+{
+    if (f->buf == NULL) {
+        f->buf = ngx_pnalloc(c->pool, cap);
+        if (f->buf == NULL) {
+            return NGX_ERROR;
+        }
+        f->cap = cap;
+    }
+    return NGX_OK;
 }
 
 
 /* ---------- recv tee ---------- */
 
-static void
-ngx_ssl_fp_h2_attach(ngx_connection_t *c)
+void
+ngx_ssl_fp_h2fp_attach(ngx_connection_t *c)
 {
-    ngx_ssl_fp_h2_t  *f;
+    ngx_ssl_fp_h2fp_t *f;
 
-    if (c->recv == ngx_ssl_fp_h2_recv) {
+    if (c->recv == ngx_ssl_fp_h2fp_recv) {
         return;
     }
 
-    f = ngx_ssl_fp_h2_new(c);
-    if (f == NULL) {
+    f = ngx_ssl_fp_h2fp_new(c, XNFP_H2);
+    if (f == NULL || ngx_ssl_fp_h2fp_buf(c, f, XNAP_FP_CAP) != NGX_OK) {
         return;
-    }
-
-    if (f->buf == NULL) {
-        f->buf = ngx_pnalloc(c->pool, NGX_SSL_FP_CAP);
-        if (f->buf == NULL) {
-            return;
-        }
-        f->cap = NGX_SSL_FP_CAP;
     }
 
     f->saved = c->recv;
-    c->recv = ngx_ssl_fp_h2_recv;
+    c->recv = ngx_ssl_fp_h2fp_recv;
 }
 
 
-/* the Finished inbound handshake msg is the earliest point where
-   c->ssl->handler is already assigned (the server flight arms a read
-   deferral that guarantees it) — swap it so we wrap c->recv once it
-   becomes ngx_ssl_recv */
+#if (NGX_SSL)
+
+/* ClientHello cb marked hello->h2fp; the Finished inbound handshake
+   msg is the earliest point where c->ssl->handler is already assigned
+   (nginx sets it once the first SSL_do_handshake returns WANT_READ,
+   which ngx_ssl_fp_h2fp_defer() in tls.c forces for ALPN h2) —
+   swap it so we wrap c->recv once it becomes ngx_ssl_recv */
 void
 ngx_ssl_fp_h2_hook(ngx_connection_t *c)
 {
-    ngx_ssl_fp_h2_t  *f;
+    ngx_ssl_fp_h2fp_t *f;
 
     if (c->ssl == NULL || c->ssl->handler == NULL) {
         return;
     }
 
 #if (NGX_QUIC)
-    /* QUIC session conns init streams through ssl->handler — h3 is
-       out of scope for this module */
+    /* QUIC session conns init streams through ssl->handler — the h3
+       path tees stream conns via the ls->handler swap instead */
     if (c->listening != NULL && c->listening->quic) {
         return;
     }
 #endif
 
-    f = ngx_ssl_fp_h2_new(c);
+    f = ngx_ssl_fp_h2fp_new(c, XNFP_H2);
     if (f == NULL || f->saved_ssl != NULL) {
         return;
     }
@@ -230,15 +389,15 @@ ngx_ssl_fp_h2_hook(ngx_connection_t *c)
 static void
 ngx_ssl_fp_ssl_wrap(ngx_connection_t *c)
 {
-    ngx_ssl_fp_h2_t    *f;
-    void              (*handler)(ngx_connection_t *c);
+    ngx_ssl_fp_h2fp_t   *f;
+    void                   (*handler)(ngx_connection_t *c);
 
-    f = ngx_ssl_fp_h2_find(c);
+    f = ngx_ssl_fp_h2fp_find(c);
     handler = f ? f->saved_ssl : NULL;
 
     /* c->recv is ngx_ssl_recv now — tee the decrypted stream */
     if (f) {
-        ngx_ssl_fp_h2_attach(c);
+        ngx_ssl_fp_h2fp_attach(c);
     }
 
     if (handler) {
@@ -246,16 +405,25 @@ ngx_ssl_fp_ssl_wrap(ngx_connection_t *c)
     }
 }
 
+#else  /* !(NGX_SSL) */
+
+void
+ngx_ssl_fp_h2_hook(ngx_connection_t *c)
+{
+}
+
+#endif /* NGX_SSL */
+
 
 static ssize_t
-ngx_ssl_fp_h2_recv(ngx_connection_t *c, u_char *buf, size_t size)
+ngx_ssl_fp_h2fp_recv(ngx_connection_t *c, u_char *buf, size_t size)
 {
-    size_t           m;
-    ssize_t          n;
-    ngx_recv_pt      saved;
-    ngx_ssl_fp_h2_t *f;
+    size_t                  m;
+    ssize_t                 n;
+    ngx_recv_pt             saved;
+    ngx_ssl_fp_h2fp_t  *f;
 
-    f = ngx_ssl_fp_h2_find(c);
+    f = ngx_ssl_fp_h2fp_find(c);
     if (f == NULL || f->saved == NULL) {
         return NGX_ERROR;
     }
@@ -263,27 +431,41 @@ ngx_ssl_fp_h2_recv(ngx_connection_t *c, u_char *buf, size_t size)
     saved = f->saved;
     n = saved(c, buf, size);
 
-    if (n > 0 && !f->done && f->state != NGXF_BAD
-        && f->state != NGXF_DONE)
+    if (n > 0 && !f->done && f->state != XFPS_BAD
+        && f->state != XFPS_DONE)
     {
+        /* copy what fits: an h3 HEADERS prefix is still parseable */
         m = ngx_min((size_t) n, f->cap - f->len);
         ngx_memcpy(f->buf + f->len, buf, m);
         f->len += m;
-        ngx_ssl_fp_h2_feed(c, f);
+        ngx_ssl_fp_h2fp_feed(c, f);
 
-        if (m < (size_t) n && f->state != NGXF_DONE) {
-            /* fingerprint window exceeded → no fp */
-            f->fp_skip = 1;
-            f->state = NGXF_BAD;
+        if (m < (size_t) n && f->state != XFPS_DONE) {
+            if (f->proto == XNFP_H3S && f->agg && f->agg->done) {
+                /* trailing h3 traffic after the aggregate completed is
+                   outside the fingerprint window, not an overflow */
+                f->state = XFPS_DONE;
+            } else {
+                /* fingerprint window exceeded → no fp: mark it on the
+                   durable ctx (h3 stream ctxs are transient — the agent
+                   learns about them through the session agg) */
+                if (f->agg) {
+                    f->agg->fp_skip = 1;
+                } else {
+                    f->fp_skip = 1;
+                }
+                f->state = XFPS_BAD;
+            }
         }
     }
 
-    /* nothing more to learn — drop the tee for the rest of the conn.
-       The capture buffer (up to 8k) and the header-block buffer are
-       large-pool allocs — free them now rather than pinning them until
-       the connection closes; this is the tee's last call */
-    if (f->state == NGXF_BAD || f->state == NGXF_DONE) {
-        if (c->recv == ngx_ssl_fp_h2_recv) {
+    /* nothing more to learn — drop the tee for the rest of the conn
+       (h2fp_done may have restored c->recv already).  The capture
+       buffer (up to 8k) and the header-block buffer are large-pool
+       allocs — free them now rather than pinning them until the
+       connection closes; this is the tee's last call */
+    if (f->state == XFPS_BAD || f->state == XFPS_DONE) {
+        if (c->recv == ngx_ssl_fp_h2fp_recv) {
             c->recv = saved;
             f->saved = NULL;
         }
@@ -307,29 +489,55 @@ ngx_ssl_fp_h2_recv(ngx_connection_t *c, u_char *buf, size_t size)
 /* ---------- shared fp assembly ---------- */
 
 static void
-ngx_ssl_fp_h2_ord(ngx_ssl_fp_h2_t *f, u_char ch)
+ngx_ssl_fp_h2fp_ord(ngx_ssl_fp_h2fp_t *f, u_char ch)
 {
-    if (f->ord_n < NGX_SSL_FP_ORD_MAX) {
-        f->ord[f->ord_n++] = ch;
+    if (f->ord_len + 2 <= NGX_SSL_FP_ORD_CAP) {
+        if (f->ord_len) {
+            f->ord[f->ord_len++] = ',';
+        }
+        f->ord[f->ord_len++] = ch;
     }
 }
 
 
-/* Akamai/phuslu format: settings|window_update|priority|pseudo order */
 static void
-ngx_ssl_fp_h2_done(ngx_connection_t *c, ngx_ssl_fp_h2_t *f)
+ngx_ssl_fp_h3_list_add(u_char *dst, ngx_uint_t *len, size_t cap,
+    uint64_t id)
 {
-    u_char   *p;
-    size_t    len, i, j;
+    u_char  tmp[24];
+    size_t  tl;
+
+    if (ngx_ssl_fp_h3_is_grease(id)) {
+        tl = ngx_snprintf(tmp, sizeof(tmp), "GREASE") - tmp;
+    } else {
+        tl = ngx_snprintf(tmp, sizeof(tmp), "%uL", id) - tmp;
+    }
+
+    if (*len + (*len ? 1 : 0) + tl > cap) {
+        return;
+    }
+    if (*len) {
+        dst[(*len)++] = ',';
+    }
+    ngx_memcpy(dst + *len, tmp, tl);
+    *len += tl;
+}
+
+
+/* Akamai format: settings|window_update|priorities|pseudo_header_order */
+static void
+ngx_ssl_fp_h2fp_done(ngx_connection_t *c, ngx_ssl_fp_h2fp_t *f)
+{
+    u_char *p;
+    size_t  len;
 
     if (f->done) {
         return;
     }
     f->done = 1;
 
-    /* 8 * "65535:4294967295;" + '|' + 10 + '|' + ~25 + '|' + "x,x,x,x" */
-    len = NGX_SSL_FP_SET_MAX * 17 + 1 + 10 + 1 + 30 + 1
-          + NGX_SSL_FP_ORD_MAX * 2;
+    len = f->set_len + 1 + 12 + 1 + (f->pri_len ? f->pri_len : 1) + 1
+          + f->ord_len;
 
     f->fp.data = ngx_pnalloc(c->pool, len);
     if (f->fp.data == NULL) {
@@ -337,68 +545,109 @@ ngx_ssl_fp_h2_done(ngx_connection_t *c, ngx_ssl_fp_h2_t *f)
     }
 
     p = f->fp.data;
-
-    /* settings — GREASE ids filtered at emit (phuslu semantics);
-       their buffer stores the first 8 raw pairs */
-    for (i = 0, j = 0; i < f->set_n; i++) {
-        if (ngx_ssl_fp_h2_is_grease(f->set_ids[i])) {
-            continue;
-        }
-        if (j++ > 0) {
-            *p++ = ';';
-        }
-        p = ngx_snprintf(p, 17, "%uD:%uD",
-                         (uint32_t) f->set_ids[i], f->set_val[i]);
-    }
+    p = ngx_cpymem(p, f->set, f->set_len);
     *p++ = '|';
-
     p = ngx_snprintf(p, 12, "%uD", f->winupd);
     *p++ = '|';
-
-    if (f->pri_set) {
-        p = ngx_snprintf(p, 30, "%uD:%d:%uD:%d",
-                         (uint32_t) f->pri_sid, f->pri_excl,
-                         f->pri_dep, f->pri_w);
+    if (f->pri_len) {
+        p = ngx_cpymem(p, f->pri, f->pri_len);
     } else {
         *p++ = '0';
     }
     *p++ = '|';
-
-    for (i = 0; i < f->ord_n; i++) {
-        if (i) {
-            *p++ = ',';
-        }
-        *p++ = f->ord[i];
-    }
+    p = ngx_cpymem(p, f->ord, f->ord_len);
 
     f->fp.len = p - f->fp.data;
 
     /* nothing left to see — restore the conn's original recv fn */
-    if (f->saved != NULL && c->recv == ngx_ssl_fp_h2_recv) {
+    if (f->saved != NULL && c->recv == ngx_ssl_fp_h2fp_recv) {
         c->recv = f->saved;
         f->saved = NULL;
     }
 }
 
 
-ngx_int_t
-ngx_ssl_fp_h2fp(ngx_connection_t *c, ngx_str_t *out)
+static void
+ngx_ssl_fp_h3_agg_done(ngx_ssl_fp_h2fp_t *agg)
 {
-    ngx_ssl_fp_h2_t  *f;
+    u_char             *p, *q;
+    u_char              qpack[96], huff[16];
+    size_t              len, qlen, hlen;
+    int64_t             base;
+    uint64_t            mag;
+    ngx_connection_t   *c;
 
-    f = ngx_ssl_fp_h2_find(c);
-    if (f == NULL || f->fp.data == NULL || f->fp.len == 0) {
-        return NGX_DECLINED;
+    if (agg->done || agg->agg_conn == NULL) {
+        return;
+    }
+    agg->done = 1;
+    c = agg->agg_conn;
+
+    if (!agg->qpack_seen || agg->qpack_trunc) {
+        qpack[0] = 'u';
+        qlen = 1;
+    } else {
+        /* the Base offset goes out as sign and magnitude: %L negates
+           a negative value, which overflows at INT64_MIN (where
+           ngx_ssl_fp_qpack_delta_base saturates) */
+        base = agg->qpack_delta_base;
+        mag = base < 0 ? 0 - (uint64_t) base : (uint64_t) base;
+
+        q = ngx_snprintf(qpack, sizeof(qpack),
+                         "%uL:%s%uL:%uD:%uD:%uD:%uD:%uD:%uD",
+                         agg->qpack_eric, base < 0 ? "-" : "", mag,
+                         (uint32_t) agg->qpack_dyn,
+                         agg->qpack_indexed, agg->qpack_name_ref,
+                         agg->qpack_literal, agg->qpack_post_indexed,
+                         agg->qpack_post_name_ref);
+        qlen = q - qpack;
     }
 
-    *out = f->fp;
-    return NGX_OK;
+    if (!agg->qpack_seen || agg->qpack_trunc || agg->qpack_huff_bad
+        || agg->qpack_huffman + agg->qpack_raw == 0)
+    {
+        huff[0] = 'u';
+        hlen = 1;
+    } else if (agg->qpack_raw == 0) {
+        ngx_memcpy(huff, "all", 3);
+        hlen = 3;
+    } else if (agg->qpack_huffman == 0) {
+        ngx_memcpy(huff, "none", 4);
+        hlen = 4;
+    } else if (agg->qpack_not_shortest == 0) {
+        ngx_memcpy(huff, "if_shorter", 10);
+        hlen = 10;
+    } else {
+        ngx_memcpy(huff, "mixed", 5);
+        hlen = 5;
+    }
+
+    len = agg->set_len + 1 + agg->ctrl_len + 1 + agg->uni_len + 1
+          + qlen + 1 + agg->ord_len + 1 + hlen;
+    agg->fp.data = ngx_pnalloc(c->pool, len);
+    if (agg->fp.data == NULL) {
+        return;
+    }
+
+    p = agg->fp.data;
+    p = ngx_cpymem(p, agg->set, agg->set_len);
+    *p++ = '|';
+    p = ngx_cpymem(p, agg->ctrl, agg->ctrl_len);
+    *p++ = '|';
+    p = ngx_cpymem(p, agg->uni, agg->uni_len);
+    *p++ = '|';
+    p = ngx_cpymem(p, qpack, qlen);
+    *p++ = '|';
+    p = ngx_cpymem(p, agg->ord, agg->ord_len);
+    *p++ = '|';
+    p = ngx_cpymem(p, huff, hlen);
+    agg->fp.len = p - agg->fp.data;
 }
 
 
 /* ---------- varint / prefix-int decoders ---------- */
 
-/* HPACK N-bit-prefix integer */
+/* HPACK/QPACK N-bit-prefix integer */
 static ngx_int_t
 ngx_ssl_fp_pfx_int(u_char **pp, u_char *end, unsigned pfx,
     uint64_t *out)
@@ -454,9 +703,59 @@ ngx_ssl_fp_lit_skip(u_char **pp, u_char *end, unsigned pfx)
 }
 
 
-/* read a literal field name: phuslu takes name[1] of ':'-prefixed
-   names; huffman-coded names are skipped (letter 0).  consumes name
-   bytes */
+/* read one QPACK string literal and count the encoder's Huffman choice:
+   H=1 is non-shortest when the coded form is longer than the decoded
+   string, H=0 when Huffman coding it would have been shorter.  Ties are
+   neutral.  The length-only decoder validates EOS/padding; a bad coded
+   string makes the fingerprint component unknown but does not disturb
+   the representation walk itself */
+static ngx_int_t
+ngx_ssl_fp_qpack_lit(ngx_ssl_fp_h2fp_t *agg, u_char **pp,
+    u_char *end, unsigned pfx, ngx_ssl_fp_qpack_str_t *str)
+{
+    uint64_t  n;
+    size_t    raw, coded;
+    u_char   *p = *pp;
+
+    if (p >= end) {
+        return NGX_ERROR;
+    }
+
+    str->huffman = (*p & (1u << pfx)) != 0;
+    if (ngx_ssl_fp_pfx_int(&p, end, pfx, &n) != NGX_OK) {
+        return NGX_ERROR;
+    }
+    if ((uint64_t) (end - p) < n) {
+        return NGX_ERROR;
+    }
+
+    str->data = p;
+    str->len = n;
+
+    if (str->huffman) {
+        agg->qpack_huffman++;
+        if (ngx_ssl_fp_hpack_huffman_decode_len(p, (size_t) n, &raw)
+            != NGX_OK)
+        {
+            agg->qpack_huff_bad = 1;
+        } else if (n > (uint64_t) raw) {
+            agg->qpack_not_shortest++;
+        }
+    } else {
+        agg->qpack_raw++;
+        coded = ngx_ssl_fp_hpack_huffman_encode_len(p, (size_t) n);
+        if ((uint64_t) coded < n) {
+            agg->qpack_not_shortest++;
+        }
+    }
+
+    *pp = p + n;
+    return NGX_OK;
+}
+
+
+/* read a literal field name: plain names map to pseudo letters,
+   huffman-coded names are skipped (letter 0).  consumes name bytes */
 static ngx_int_t
 ngx_ssl_fp_lit_name(u_char **pp, u_char *end, unsigned pfx,
     u_char *letter)
@@ -479,8 +778,8 @@ ngx_ssl_fp_lit_name(u_char **pp, u_char *end, unsigned pfx,
         return NGX_ERROR;
     }
 
-    if (!huff && n > 1 && p[0] == ':') {
-        *letter = p[1];
+    if (!huff && n && n <= 10) {
+        *letter = ngx_ssl_fp_name_letter(p, n);
     }
 
     *pp = p + n;
@@ -490,8 +789,7 @@ ngx_ssl_fp_lit_name(u_char **pp, u_char *end, unsigned pfx,
 
 /* ---------- h2 frame parser ---------- */
 
-/* HPACK static-table indices for the four pseudo headers; the letters
-   are name[1] of ":authority/:method/:path/:scheme" */
+/* HPACK static-table indices for the four pseudo headers */
 static u_char
 ngx_ssl_fp_h2_letter(uint64_t idx)
 {
@@ -505,16 +803,32 @@ ngx_ssl_fp_h2_letter(uint64_t idx)
 }
 
 
+static u_char
+ngx_ssl_fp_name_letter(u_char *p, size_t n)
+{
+    static const u_char an[] = ":authority";
+    static const u_char me[] = ":method";
+    static const u_char pa[] = ":path";
+    static const u_char sc[] = ":scheme";
+
+    if (n == sizeof(an) - 1 && ngx_memcmp(p, an, n) == 0) { return 'a'; }
+    if (n == sizeof(me) - 1 && ngx_memcmp(p, me, n) == 0) { return 'm'; }
+    if (n == sizeof(pa) - 1 && ngx_memcmp(p, pa, n) == 0) { return 'p'; }
+    if (n == sizeof(sc) - 1 && ngx_memcmp(p, sc, n) == 0) { return 's'; }
+    return 0;
+}
+
+
 /* assemble one header block across HEADERS/CONTINUATION fragments so a
    field line split at a fragment boundary parses whole */
 static ngx_int_t
-ngx_ssl_fp_hblk_add(ngx_connection_t *c, ngx_ssl_fp_h2_t *f,
+ngx_ssl_fp_hblk_add(ngx_connection_t *c, ngx_ssl_fp_h2fp_t *f,
     u_char *p, size_t n)
 {
     size_t   cap;
     u_char  *nb;
 
-    if (f->hblk_len + n > NGX_SSL_FP_HBLK_CAP) {
+    if (f->hblk_len + n > XNAP_FP_HBLK_CAP) {
         return NGX_ERROR;
     }
 
@@ -551,7 +865,7 @@ ngx_ssl_fp_hblk_add(ngx_connection_t *c, ngx_ssl_fp_h2_t *f,
    matters; everything else is skipped field-line by field-line.  The
    dynamic table (f->dyn, newest first) persists across fragments. */
 static void
-ngx_ssl_fp_hpack(ngx_ssl_fp_h2_t *f, u_char *p, u_char *end)
+ngx_ssl_fp_hpack(ngx_ssl_fp_h2fp_t *f, u_char *p, u_char *end)
 {
     uint64_t  idx, d;
     u_char    b, letter;
@@ -570,7 +884,7 @@ ngx_ssl_fp_hpack(ngx_ssl_fp_h2_t *f, u_char *p, u_char *end)
                 letter = ngx_ssl_fp_h2_letter(idx);
             }
             if (letter) {
-                ngx_ssl_fp_h2_ord(f, letter);
+                ngx_ssl_fp_h2fp_ord(f, letter);
             }
             continue;
         }
@@ -604,7 +918,7 @@ ngx_ssl_fp_hpack(ngx_ssl_fp_h2_t *f, u_char *p, u_char *end)
         }
 
         if (letter) {
-            ngx_ssl_fp_h2_ord(f, letter);
+            ngx_ssl_fp_h2fp_ord(f, letter);
         }
 
         /* literal-with-incremental-indexing prepends the name to the
@@ -626,7 +940,7 @@ ngx_ssl_fp_hpack(ngx_ssl_fp_h2_t *f, u_char *p, u_char *end)
 
 
 static void
-ngx_ssl_fp_h2_frame(ngx_connection_t *c, ngx_ssl_fp_h2_t *f,
+ngx_ssl_fp_h2fp_frame(ngx_connection_t *c, ngx_ssl_fp_h2fp_t *f,
     u_char *p, uint32_t n)
 {
     uint64_t  sid = f->fsid & 0x7fffffff;
@@ -635,11 +949,11 @@ ngx_ssl_fp_h2_frame(ngx_connection_t *c, ngx_ssl_fp_h2_t *f,
         /* only CONTINUATION payloads still matter */
         if (f->ftype == 0x9 && f->cont_needed) {
             if (ngx_ssl_fp_hblk_add(c, f, p, n) != NGX_OK) {
-                ngx_ssl_fp_h2_done(c, f);
+                ngx_ssl_fp_h2fp_done(c, f);
             } else if (f->fflags & 0x4) {
                 ngx_ssl_fp_hpack(f, f->hblk, f->hblk + f->hblk_len);
                 f->hblk_len = 0;
-                ngx_ssl_fp_h2_done(c, f);
+                ngx_ssl_fp_h2fp_done(c, f);
             }
         }
         return;
@@ -653,31 +967,71 @@ ngx_ssl_fp_h2_frame(ngx_connection_t *c, ngx_ssl_fp_h2_t *f,
         }
         f->seen_settings = 1;
         {
+            uint32_t  cnt = 0;
             u_char   *e = p + n;
 
-            while (p + 6 <= e && f->set_n < NGX_SSL_FP_SET_MAX) {
-                f->set_ids[f->set_n] = ((uint16_t) p[0] << 8) | p[1];
-                f->set_val[f->set_n] = ((uint32_t) p[2] << 24)
-                                       | ((uint32_t) p[3] << 16)
-                                       | ((uint32_t) p[4] << 8) | p[5];
-                f->set_n++;
+            while (p + 6 <= e && cnt++ < XNAP_FP_MAX_SETTINGS) {
+                uint16_t  id = ((uint16_t) p[0] << 8) | p[1];
+                uint32_t  v  = ((uint32_t) p[2] << 24) | (p[3] << 16)
+                               | (p[4] << 8) | p[5];
+                u_char    tmp[16];
+                size_t    tl;
+
+                /* 0x?a?a settings are GREASE (draft-bishop-httpbis-
+                   grease §4.2 — what Chromium sends): a bare token, not
+                   the per-connection id:value */
+                if (ngx_ssl_fp_h2_is_grease(id)) {
+                    tl = ngx_snprintf(tmp, sizeof(tmp), "GREASE") - tmp;
+                } else {
+                    tl = ngx_snprintf(tmp, sizeof(tmp), "%uD:%uD",
+                                      (uint32_t) id, v) - tmp;
+                }
+                if (f->set_len + 1 + tl <= XNAP_FP_SET_CAP) {
+                    if (f->set_len) {
+                        f->set[f->set_len++] = ';';
+                    }
+                    ngx_memcpy(f->set + f->set_len, tmp, tl);
+                    f->set_len += tl;
+                }
                 p += 6;
             }
         }
         break;
 
     case 0x8:                                    /* WINDOW_UPDATE */
-        /* phuslu overwrites on every conn-level update — the LAST
-           one before the request wins */
-        if (sid == 0 && n >= 4) {
+        if (sid == 0 && !f->winupd_seen && n >= 4) {
             f->winupd = (((uint32_t) p[0] & 0x7f) << 24) | (p[1] << 16)
                         | ((uint32_t) p[2] << 8) | p[3];
+            f->winupd_seen = 1;
+        }
+        break;
+
+    case 0x2:                                    /* PRIORITY */
+        if (n >= 5) {
+            u_char    tmp[32];
+            size_t    tl;
+            uint32_t  dep;
+
+            dep = ((uint32_t) p[0] << 24) | (p[1] << 16)
+                  | ((uint32_t) p[2] << 8) | p[3];
+            tl = ngx_snprintf(tmp, sizeof(tmp), "%uD:%d:%uD:%d",
+                              (uint32_t) sid, (dep & 0x80000000) ? 1 : 0,
+                              dep & 0x7fffffff, p[4] + 1) - tmp;
+            if (f->pri_len + (f->pri_len ? 1 : 0) + tl
+                <= XNAP_FP_PRI_CAP)
+            {
+                if (f->pri_len) {
+                    f->pri[f->pri_len++] = ',';
+                }
+                ngx_memcpy(f->pri + f->pri_len, tmp, tl);
+                f->pri_len += tl;
+            }
         }
         break;
 
     case 0x1:                                    /* HEADERS */
         {
-            uint64_t  pad = 0;
+            uint64_t pad = 0;
 
             f->seen_headers = 1;
             f->cont_needed = !(f->fflags & 0x4);
@@ -690,20 +1044,7 @@ ngx_ssl_fp_h2_frame(ngx_connection_t *c, ngx_ssl_fp_h2_t *f,
                 pad = *p++;
                 n--;
             }
-            if (f->fflags & 0x20 && !f->pri_set) {   /* PRIORITY */
-                if (n < 5) {
-                    break;
-                }
-                f->pri_dep = (((uint32_t) p[0] << 24) | (p[1] << 16)
-                              | ((uint32_t) p[2] << 8) | p[3])
-                             & 0x7fffffff;
-                f->pri_excl = (p[0] & 0x80) ? 1 : 0;
-                f->pri_w = p[4] + 1;
-                f->pri_sid = (uint32_t) sid;
-                f->pri_set = 1;
-                p += 5;
-                n -= 5;
-            } else if (f->fflags & 0x20) {
+            if (f->fflags & 0x20) {              /* PRIORITY section */
                 if (n < 5) {
                     break;
                 }
@@ -713,14 +1054,14 @@ ngx_ssl_fp_h2_frame(ngx_connection_t *c, ngx_ssl_fp_h2_t *f,
             if (pad < n) {
                 if (f->fflags & 0x4) {
                     ngx_ssl_fp_hpack(f, p, p + n - pad);
-                    ngx_ssl_fp_h2_done(c, f);
+                    ngx_ssl_fp_h2fp_done(c, f);
                 } else if (ngx_ssl_fp_hblk_add(c, f, p, n - pad)
                            != NGX_OK)
                 {
-                    ngx_ssl_fp_h2_done(c, f);
+                    ngx_ssl_fp_h2fp_done(c, f);
                 }
             } else if (f->fflags & 0x4) {
-                ngx_ssl_fp_h2_done(c, f);
+                ngx_ssl_fp_h2fp_done(c, f);
             }
         }
         break;
@@ -729,31 +1070,36 @@ ngx_ssl_fp_h2_frame(ngx_connection_t *c, ngx_ssl_fp_h2_t *f,
 
 
 static void
-ngx_ssl_fp_h2_feed(ngx_connection_t *c, ngx_ssl_fp_h2_t *f)
+ngx_ssl_fp_h2fp_feed(ngx_connection_t *c, ngx_ssl_fp_h2fp_t *f)
 {
     static const u_char preface[] =
         "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";          /* 24 bytes */
 
+    if (f->proto == XNFP_H3S) {
+        ngx_ssl_fp_h3_stream(c, f);
+        return;
+    }
+
     /* a zero-length payload is complete as soon as its frame header
-       is: run NGXF_PAY even when the read ended right at that header */
-    while ((f->pos < f->len || (f->state == NGXF_PAY && f->need == 0))
-           && f->state != NGXF_DONE && f->state != NGXF_BAD)
+       is: run XFPS_PAY even when the read ended right at that header */
+    while ((f->pos < f->len || (f->state == XFPS_PAY && f->need == 0))
+           && f->state != XFPS_DONE && f->state != XFPS_BAD)
     {
-        if (f->state == NGXF_PREFACE) {
+        if (f->state == XFPS_PREFACE) {
             while (f->pos < f->len && f->pos < sizeof(preface) - 1) {
                 if (f->buf[f->pos] != preface[f->pos]) {
-                    f->state = NGXF_BAD;
+                    f->state = XFPS_BAD;
                     return;
                 }
                 f->pos++;
             }
             if (f->pos == sizeof(preface) - 1) {
-                f->state = NGXF_HDR;
+                f->state = XFPS_HDR;
             }
             continue;
         }
 
-        if (f->state == NGXF_HDR) {
+        if (f->state == XFPS_HDR) {
             u_char *h;
 
             if (f->len - f->pos < 9) {
@@ -770,25 +1116,992 @@ ngx_ssl_fp_h2_feed(ngx_connection_t *c, ngx_ssl_fp_h2_t *f)
 
             if (f->need > f->cap - f->pos) {
                 /* a single frame bigger than the remaining window →
-                   no fp */
-                f->fp_skip = 1;
-                f->state = NGXF_BAD;
+                   no fp: same fp-skipped mark as byte overflow */
+                if (f->agg) {
+                    f->agg->fp_skip = 1;
+                } else {
+                    f->fp_skip = 1;
+                }
+                f->state = XFPS_BAD;   /* frame won't fit the window */
                 return;
             }
-
-            f->state = NGXF_PAY;
+            f->state = XFPS_PAY;
             continue;
         }
 
-        /* NGXF_PAY */
+        /* XFPS_PAY */
         if (f->len - f->pos < f->need) {
             return;
         }
-        ngx_ssl_fp_h2_frame(c, f, f->buf + f->pos, (uint32_t) f->need);
+        ngx_ssl_fp_h2fp_frame(c, f, f->buf + f->pos,
+                                (uint32_t) f->need);
         f->pos += f->need;
-        f->state = (f->done ? NGXF_DONE : NGXF_HDR);
+        f->state = (f->done ? XFPS_DONE : XFPS_HDR);
     }
 }
 
 
-#endif /* NGX_SSL */
+/* ---------- h3 stream parser (quic varint frames) ---------- */
+
+/* RFC 9204 static-table pseudo-header entries */
+static u_char
+ngx_ssl_fp_qpack_letter(uint64_t idx)
+{
+    if (idx == 0)               { return 'a'; }   /* :authority */
+    if (idx == 1)               { return 'p'; }   /* :path / */
+    if (idx >= 15 && idx <= 21) { return 'm'; }   /* :method */
+    if (idx == 22 || idx == 23) { return 's'; }   /* :scheme */
+    return 0;
+}
+
+
+/* QPACK-lite over one field section: pseudo-header order plus the
+   representation mix.  Dynamic/post-base refs can't be pseudo entries on
+   a first request (the dyn table starts empty), so they are skipped for
+   ordering but still counted */
+/* the field-section prefix as sent: decoding the Required Insert Count
+   (RFC 9204 §4.5.1.1) needs the decoder's table state, so the fp keeps
+   the encoded count and the signed Base offset — Base = decoded RIC +
+   delta_base (S=0: +DeltaBase, S=1: -(DeltaBase + 1), §4.5.1.2) */
+static int64_t
+ngx_ssl_fp_qpack_delta_base(uint64_t delta, unsigned sign)
+{
+    if (!sign) {
+        return delta > (uint64_t) INT64_MAX ? INT64_MAX : (int64_t) delta;
+    }
+
+    if (delta >= (uint64_t) INT64_MAX) {
+        return INT64_MIN;
+    }
+
+    return -(int64_t) delta - 1;
+}
+
+
+static void
+ngx_ssl_fp_qpack(ngx_ssl_fp_h2fp_t *agg, u_char *p, u_char *end,
+    ngx_uint_t trunc)
+{
+    uint64_t  ric, delta;
+    u_char    b, letter;
+    unsigned  sign;
+
+    agg->qpack_trunc = trunc ? 1 : 0;
+
+    /* field-section prefix: RequiredInsertCount(8), then the Base sign
+       bit packed above the Base delta's 7-bit prefix */
+    if (ngx_ssl_fp_pfx_int(&p, end, 8, &ric) != NGX_OK) {
+        return;
+    }
+    if (p >= end) {
+        return;
+    }
+    sign = *p & 0x80;
+    if (ngx_ssl_fp_pfx_int(&p, end, 7, &delta) != NGX_OK) {
+        return;
+    }
+
+    agg->qpack_seen = 1;
+    agg->qpack_eric = ric;
+    agg->qpack_delta_base = ngx_ssl_fp_qpack_delta_base(delta, sign);
+    if (ric) {
+        agg->qpack_dyn = 1;
+    }
+
+    while (p < end) {
+        uint64_t                    v;
+        ngx_ssl_fp_qpack_str_t  str;
+
+        b = *p;
+
+        if (b & 0x80) {                       /* indexed field line */
+            if (ngx_ssl_fp_pfx_int(&p, end, 6, &v) != NGX_OK) {
+                return;
+            }
+            agg->qpack_indexed++;
+            if (b & 0x40) {                   /* static */
+                letter = ngx_ssl_fp_qpack_letter(v);
+                if (letter) {
+                    ngx_ssl_fp_h2fp_ord(agg, letter);
+                }
+            } else {
+                agg->qpack_dyn = 1;
+            }
+            continue;
+        }
+
+        if (b & 0x40) {                       /* literal, name ref */
+            if (ngx_ssl_fp_pfx_int(&p, end, 4, &v) != NGX_OK) {
+                return;
+            }
+            agg->qpack_name_ref++;
+            if (b & 0x10) {                   /* static */
+                letter = ngx_ssl_fp_qpack_letter(v);
+                if (letter) {
+                    ngx_ssl_fp_h2fp_ord(agg, letter);
+                }
+            } else {
+                agg->qpack_dyn = 1;
+            }
+            if (ngx_ssl_fp_qpack_lit(agg, &p, end, 7, &str)
+                != NGX_OK)
+            {
+                return;
+            }
+            continue;
+        }
+
+        if ((b & 0xe0) == 0x20) {             /* literal, literal name */
+            agg->qpack_literal++;
+            if (ngx_ssl_fp_qpack_lit(agg, &p, end, 3, &str)
+                != NGX_OK)
+            {
+                return;
+            }
+            letter = 0;
+            if (!str.huffman && str.len && str.len <= 10) {
+                letter = ngx_ssl_fp_name_letter(str.data,
+                                                    (size_t) str.len);
+            }
+            if (letter) {
+                ngx_ssl_fp_h2fp_ord(agg, letter);
+            }
+            if (ngx_ssl_fp_qpack_lit(agg, &p, end, 7, &str)
+                != NGX_OK)
+            {
+                return;
+            }
+            continue;
+        }
+
+        if ((b & 0xf0) == 0x10) {             /* indexed post-base */
+            if (ngx_ssl_fp_pfx_int(&p, end, 4, &v) != NGX_OK) {
+                return;
+            }
+            agg->qpack_post_indexed++;
+            agg->qpack_dyn = 1;
+            continue;
+        }
+
+        /* 0000Nxxx literal with post-base name ref */
+        if (ngx_ssl_fp_pfx_int(&p, end, 3, &v) != NGX_OK) {
+            return;
+        }
+        agg->qpack_post_name_ref++;
+        agg->qpack_dyn = 1;
+        if (ngx_ssl_fp_qpack_lit(agg, &p, end, 7, &str) != NGX_OK) {
+            return;
+        }
+    }
+}
+
+static void
+ngx_ssl_fp_h3_stream(ngx_connection_t *c, ngx_ssl_fp_h2fp_t *f)
+{
+    ngx_ssl_fp_h2fp_t  *agg = f->agg;
+
+    /* a zero-length payload is complete as soon as its frame header
+       is: run XFPS_PAY even when the read ended right at that header */
+    while ((f->pos < f->len || (f->state == XFPS_PAY && f->need == 0))
+           && f->state != XFPS_DONE && f->state != XFPS_BAD)
+    {
+        if (f->state == XFPS_H3_TYPE) {
+            u_char   *p;
+            uint64_t  t;
+
+#if (NGX_QUIC)
+            {
+                ngx_quic_stream_t *qs = c->quic;
+
+                if (qs && !(qs->id & NGX_QUIC_STREAM_UNIDIRECTIONAL)) {
+                    /* request stream: no type varint, straight to frames */
+                    f->state = XFPS_HDR;
+                    continue;
+                }
+            }
+#endif
+            p = f->buf + f->pos;
+            t = ngx_ssl_fp_qvarint(&p, f->buf + f->len);
+            if (t == (uint64_t) -1) {
+                return;
+            }
+            f->pos = p - f->buf;
+            f->h3_is_control = (t == 0x00);
+            if (agg) {
+                ngx_ssl_fp_h3_list_add(agg->uni, &agg->uni_len,
+                                           XNAP_FP_H3_UNI_CAP, t);
+            }
+
+            /* encoder(0x02)/decoder(0x03)/push streams carry no fp data */
+            if (!f->h3_is_control) {
+                f->state = XFPS_DONE;
+                return;
+            }
+            f->state = XFPS_HDR;
+            continue;
+        }
+
+        if (f->state == XFPS_HDR) {
+            u_char   *p;
+            uint64_t  t, n;
+
+            p = f->buf + f->pos;
+            t = ngx_ssl_fp_qvarint(&p, f->buf + f->len);
+            if (t == (uint64_t) -1) {
+                return;
+            }
+            n = ngx_ssl_fp_qvarint(&p, f->buf + f->len);
+            if (n == (uint64_t) -1) {
+                return;
+            }
+            f->ftype = t;
+            f->need  = n;
+            f->pos   = p - f->buf;
+
+            if (f->need > f->cap - f->pos) {
+                if (f->h3_is_control || f->ftype != 0x01) {
+                    /* control SETTINGS / non-HEADERS over the stream
+                       window → no fp; mark the session agg so the
+                       agent gets an fp-skipped, not silence */
+                    if (agg) {
+                        agg->fp_skip = 1;
+                    }
+                    f->state = XFPS_BAD;
+                    return;
+                }
+                /* oversized first HEADERS: pseudo-headers lead the
+                   field section, so the buffered prefix suffices */
+                f->trunc = 1;
+            }
+            f->state = XFPS_PAY;
+            continue;
+        }
+
+        /* XFPS_PAY */
+        if (f->len - f->pos < f->need) {
+            if (!f->trunc || f->len < f->cap) {
+                return;
+            }
+            f->need = f->len - f->pos;
+        }
+
+        if (agg == NULL) {
+            f->state = XFPS_BAD;
+            return;
+        }
+
+        if (f->h3_is_control) {
+            if (f->ftype == 0x04 && !agg->seen_settings) {   /* SETTINGS */
+                u_char   *p, *e;
+                unsigned  cnt = 0;
+
+                agg->seen_settings = 1;
+                p = f->buf + f->pos;
+                e = p + f->need;
+                while (p < e && cnt++ < XNAP_FP_MAX_SETTINGS) {
+                    uint64_t  id, v;
+                    u_char    tmp[24];
+                    size_t    tl;
+
+                    id = ngx_ssl_fp_qvarint(&p, e);
+                    if (id == (uint64_t) -1) {
+                        break;
+                    }
+                    v = ngx_ssl_fp_qvarint(&p, e);
+                    if (v == (uint64_t) -1) {
+                        break;
+                    }
+                    /* GREASE settings normalize to a bare token —
+                       raw ids differ per connection (BrowserLeaks
+                       reference format) */
+                    if (ngx_ssl_fp_h3_is_grease(id)) {
+                        tl = ngx_snprintf(tmp, sizeof(tmp), "GREASE") - tmp;
+                    } else {
+                        tl = ngx_snprintf(tmp, sizeof(tmp), "%uL:%uL",
+                                          id, v) - tmp;
+                    }
+                    if (agg->set_len + 1 + tl <= XNAP_FP_SET_CAP) {
+                        if (agg->set_len) {
+                            agg->set[agg->set_len++] = ';';
+                        }
+                        ngx_memcpy(agg->set + agg->set_len, tmp, tl);
+                        agg->set_len += tl;
+                    }
+                }
+            }
+            if (agg->seen_settings && f->ftype != 0x04) {
+                ngx_ssl_fp_h3_list_add(agg->ctrl, &agg->ctrl_len,
+                                           XNAP_FP_H3_CTRL_CAP, f->ftype);
+            }
+        } else if (f->ftype == 0x01) {                       /* HEADERS */
+            if (!agg->seen_headers) {
+                agg->seen_headers = 1;
+                ngx_ssl_fp_qpack(agg, f->buf + f->pos,
+                                     f->buf + f->pos + f->need, f->trunc);
+            }
+        }
+
+        if (agg->seen_settings && agg->seen_headers) {
+            ngx_ssl_fp_h3_agg_done(agg);
+        }
+
+        f->pos += f->need;
+
+        /* request streams only contribute their first HEADERS; control
+           streams stay open until the aggregate completes at a HEADERS
+           frame so post-SETTINGS control frames are captured */
+        if ((!f->h3_is_control && f->ftype == 0x01)
+            || (f->h3_is_control && agg->done))
+        {
+            f->state = XFPS_DONE;
+            return;
+        }
+        f->state = XFPS_HDR;
+    }
+}
+
+
+#if (NGX_QUIC || NGX_SSL_FP_FUZZ)
+
+/* tee QUIC stream conn `c` of session conn `pc`: the stream's
+   fingerprint state starts at `state` and aggregates on the session
+   conn's ctx.  NGX_DECLINED when the stream can add nothing: the
+   aggregate completed, or a request stream (`bidi`) after the first
+   HEADERS.  Uni streams stay tee'd until the aggregate completes:
+   stream-type ordering and post-SETTINGS control frames arrive exactly
+   there */
+static ngx_int_t
+ngx_ssl_fp_h3_tee(ngx_connection_t *c, ngx_connection_t *pc,
+    ngx_uint_t bidi, ngx_uint_t state)
+{
+    ngx_ssl_fp_h2fp_t  *f, *agg;
+
+    agg = ngx_ssl_fp_h2fp_find(pc);
+    if (agg != NULL && (agg->done || (bidi && agg->seen_headers))) {
+        return NGX_DECLINED;
+    }
+
+    f = ngx_ssl_fp_h2fp_new(c, XNFP_H3S);
+    agg = ngx_ssl_fp_h2fp_new(pc, XNFP_H3A);
+    if (f == NULL || agg == NULL) {
+        return NGX_ERROR;
+    }
+
+    agg->agg_conn = pc;
+    f->agg = agg;
+    f->state = state;
+
+    if (ngx_ssl_fp_h2fp_buf(c, f, XNAP_FP_H3_CAP) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
+    if (c->recv != ngx_ssl_fp_h2fp_recv) {
+        f->saved = c->recv;
+        c->recv = ngx_ssl_fp_h2fp_recv;
+    }
+
+    return NGX_OK;
+}
+
+#endif
+
+
+#if (NGX_SSL_FP_FUZZ)
+
+/* ---------- test/fuzz/module/fuzz_h2fp.c entry points ---------- */
+
+/* HPACK-lite over one header block: the pseudo-header order */
+void
+ngx_ssl_fp_fuzz_hpack(ngx_connection_t *c, u_char *p, size_t len,
+    ngx_str_t *ord)
+{
+    ngx_ssl_fp_h2fp_t  *f;
+
+    ngx_str_null(ord);
+
+    f = ngx_pcalloc(c->pool, sizeof(ngx_ssl_fp_h2fp_t));
+    if (f == NULL) {
+        return;
+    }
+
+    ngx_ssl_fp_hpack(f, p, p + len);
+
+    ord->data = f->ord;
+    ord->len = f->ord_len;
+}
+
+
+/* QPACK-lite over one field section, rendered as an h3 fingerprint of
+   a session with no SETTINGS: "|||<qpack>|<order>|<huff>" */
+ngx_str_t *
+ngx_ssl_fp_fuzz_qpack(ngx_connection_t *c, u_char *p, size_t len,
+    ngx_uint_t trunc)
+{
+    ngx_ssl_fp_h2fp_t  *agg;
+
+    agg = ngx_pcalloc(c->pool, sizeof(ngx_ssl_fp_h2fp_t));
+    if (agg == NULL) {
+        return NULL;
+    }
+
+    agg->agg_conn = c;
+
+    ngx_ssl_fp_qpack(agg, p, p + len, trunc);
+    ngx_ssl_fp_h3_agg_done(agg);
+
+    return &agg->fp;
+}
+
+
+/* the QUIC branch of ngx_ssl_fp_ls_handler for stream conn `c` of
+   session conn `pc`, without a quic stream object: h3_stream cannot
+   tell a request stream from its id, so `bidi` starts at its frames,
+   a unidirectional one at its type */
+ngx_int_t
+ngx_ssl_fp_fuzz_h3_attach(ngx_connection_t *c,
+    ngx_connection_t *pc, ngx_uint_t bidi)
+{
+    return ngx_ssl_fp_h3_tee(c, pc, bidi,
+                                 bidi ? XFPS_HDR : XFPS_H3_TYPE);
+}
+
+#endif /* NGX_SSL_FP_FUZZ */
+
+
+/* ---------- ls->handler swap ---------- */
+
+static void
+ngx_ssl_fp_ls_handler(ngx_connection_t *c)
+{
+    ngx_uint_t                 i;
+    ngx_ssl_fp_ls_wrap_t  *w = NULL, *elts;
+    void                     (*handler)(ngx_connection_t *c) = NULL;
+
+    if (ngx_ssl_fp_ls_wraps) {
+        elts = ngx_ssl_fp_ls_wraps->elts;
+        for (i = 0; i < ngx_ssl_fp_ls_wraps->nelts; i++) {
+            if (elts[i].ls == c->listening) {
+                w = &elts[i];
+                handler = w->handler;
+                break;
+            }
+        }
+    }
+
+#if (NGX_QUIC)
+    if (c->listening->quic) {
+        if (c->quic && (w == NULL || w->tee)) {
+            /* stream conn: tee the quic stream recv; the fingerprint
+               aggregates on the session conn's pool ctx.  h3_stream
+               sends a request stream from XFPS_H3_TYPE straight to its
+               frames */
+            ngx_uint_t          bidi;
+            ngx_quic_stream_t  *qs = c->quic;
+
+            if (qs->parent) {
+                bidi = !(qs->id & NGX_QUIC_STREAM_UNIDIRECTIONAL);
+                (void) ngx_ssl_fp_h3_tee(c, qs->parent, bidi,
+                                             XFPS_H3_TYPE);
+            }
+        }
+        /* c->quic == NULL: the session conn itself — datagram-level
+           recv, nothing to fingerprint */
+    } else
+#endif
+    {
+        if (w == NULL || w->tee) {
+            ngx_ssl_fp_h2fp_attach(c);
+        }
+
+#if (NGX_LINUX)
+        if (w && w->syn) {
+            ngx_ssl_fp_syn_read(c);
+        }
+#endif
+    }
+
+    if (handler) {
+        handler(c);
+    }
+}
+
+
+#if (NGX_LINUX)
+
+/* the exclusions FoxIO's ngx_tcp_save_syn_eligible enumerates */
+static ngx_uint_t
+ngx_ssl_fp_syn_eligible(ngx_listening_t *ls)
+{
+    if (ls->type != SOCK_STREAM) {
+        return 0;
+    }
+
+    /* MPTCP ("listen ... multipath") rejects TCP_SAVE_SYN */
+#if (defined angie_version || defined freenginx)
+    if (ls->multipath) {
+        return 0;
+    }
+#elif (NGX_SSL_FP_NGX_API >= 1029007)
+    if (ls->protocol != 0) {
+        return 0;
+    }
+#endif
+
+#if (NGX_QUIC)
+    if (ls->quic) {
+        return 0;
+    }
+#endif
+
+    if (ls->sockaddr != NULL && ls->sockaddr->sa_family == AF_UNIX) {
+        return 0;
+    }
+
+    return 1;
+}
+
+
+/* the kernel hands back the client's raw SYN (IP header included) —
+   parse it onto the conn ctx; nothing is emitted when the SYN was
+   eaten by SYN cookies or never reached us (L4 proxy in front) */
+static void
+ngx_ssl_fp_syn_read(ngx_connection_t *c)
+{
+    u_char                   pkt[512];
+    socklen_t                n;
+    ngx_int_t                ttl;
+    ngx_pool_cleanup_t      *cln;
+    ngx_ssl_fp_h2fp_t   *f;
+    ngx_ssl_fp_syn_t    *syn;
+
+    if (c->fd == (ngx_socket_t) -1 || c->pool == NULL) {
+        return;
+    }
+
+    n = sizeof(pkt);
+    if (getsockopt(c->fd, IPPROTO_TCP, TCP_SAVED_SYN, pkt, &n) == -1
+        || n == 0)
+    {
+        return;
+    }
+
+    /* IP header TTL (v4) / hop limit (v6): JA4L's TTL comes only from
+       the saved SYN */
+    ttl = -1;
+    if (n > 0) {
+        switch (pkt[0] >> 4) {
+        case 4: if (n > 8) { ttl = pkt[8]; } break;
+        case 6: if (n > 7) { ttl = pkt[7]; } break;
+        }
+    }
+
+    /* the tee already parked a full ctx here when it ran — use it;
+       JA4T-only conns get the slim node instead */
+    f = ngx_ssl_fp_h2fp_find(c);
+    if (f == NULL) {
+        syn = ngx_ssl_fp_syn_find(c);
+        if (syn == NULL) {
+            cln = ngx_pool_cleanup_add(c->pool,
+                                       sizeof(ngx_ssl_fp_syn_t));
+            if (cln == NULL) {
+                return;
+            }
+            syn = cln->data;
+            syn->ja4t.data = NULL;
+            syn->ja4t.len = 0;
+            cln->handler = ngx_ssl_fp_syn_cleanup;
+        }
+
+        syn->syn_ttl = ttl;
+        (void) ngx_ssl_fp_ja4t_parse(pkt, n, c->pool, &syn->ja4t);
+        return;
+    }
+
+    f->syn_ttl = ttl;
+    (void) ngx_ssl_fp_ja4t_parse(pkt, n, c->pool, &f->ja4t);
+}
+
+#endif /* NGX_LINUX */
+
+
+/* OR one server's inspect flags into *flags */
+static void
+ngx_ssl_fp_srv_wants(ngx_http_core_srv_conf_t *cscf, unsigned *flags)
+{
+    ngx_ssl_fp_srv_conf_t  *xscf;
+
+    xscf = cscf->ctx->srv_conf[ngx_http_ssl_fingerprint_module.ctx_index];
+    if (xscf != NULL) {
+        if (xscf->h2_inspect) {
+            *flags |= 1;
+        }
+        if (xscf->tcp_inspect) {
+            *flags |= 2;
+        }
+    }
+}
+
+
+/* walk a server-name hash's packed buckets.  `wc` marks a wildcard
+   hash (ngx_hash_wildcard_init): its values carry a tag in the two
+   low bits — 0/1 a server conf, 2/3 a nested ngx_hash_wildcard_t
+   (ngx_hash_find_wc_head/_tail) whose own `value`, when set, is an
+   untagged server conf.  Exact-name hashes hold plain server confs */
+static void
+ngx_ssl_fp_each_hash(ngx_hash_t *hash, ngx_uint_t wc, unsigned *flags)
+{
+    void                 *value;
+    ngx_uint_t            i;
+    ngx_hash_elt_t       *e;
+    ngx_hash_wildcard_t  *nested;
+
+    if (hash == NULL || hash->buckets == NULL) {
+        return;
+    }
+
+    for (i = 0; i < hash->size; i++) {
+        e = hash->buckets[i];
+        if (e == NULL) {
+            continue;
+        }
+
+        while (e->value) {
+            value = e->value;
+
+            if (wc && ((uintptr_t) value & 2)) {
+                nested = (ngx_hash_wildcard_t *)
+                             ((uintptr_t) value & (uintptr_t) ~3);
+                if (nested->value) {
+                    ngx_ssl_fp_srv_wants(nested->value, flags);
+                }
+                ngx_ssl_fp_each_hash(&nested->hash, 1, flags);
+
+            } else {
+                if (wc) {
+                    value = (void *) ((uintptr_t) value & (uintptr_t) ~3);
+                }
+                ngx_ssl_fp_srv_wants(value, flags);
+            }
+
+            e = (ngx_hash_elt_t *)
+                ((u_char *) e
+                 + ngx_align(sizeof(void *) + sizeof(u_short) + e->len,
+                             sizeof(void *)));
+        }
+    }
+}
+
+
+/* bitmask of the inspect flags (bit0 h2_inspect, bit1 tcp_inspect)
+   wanted by ANY server bound to the addr — the runtime conf only
+   exposes default_server, so name/regex vhosts must be walked via
+   virtual_names or their flags are silently ignored */
+static ngx_uint_t
+ngx_ssl_fp_addr_wants(ngx_http_addr_conf_t *conf)
+{
+    unsigned                    flags = 0;
+    ngx_http_virtual_names_t   *vn;
+#if (NGX_PCRE)
+    ngx_uint_t                  i;
+#endif
+
+    ngx_ssl_fp_srv_wants(conf->default_server, &flags);
+
+    vn = conf->virtual_names;
+    if (vn == NULL || flags == 3) {
+        return flags;
+    }
+
+    ngx_ssl_fp_each_hash(&vn->names.hash, 0, &flags);
+    if (vn->names.wc_head) {
+        ngx_ssl_fp_each_hash(&vn->names.wc_head->hash, 1, &flags);
+    }
+    if (vn->names.wc_tail) {
+        ngx_ssl_fp_each_hash(&vn->names.wc_tail->hash, 1, &flags);
+    }
+
+#if (NGX_PCRE)
+    for (i = 0; i < vn->nregex; i++) {
+        ngx_ssl_fp_srv_wants(vn->regex[i].server, &flags);
+    }
+#endif
+
+    return flags;
+}
+
+
+/* init_module hook: listeners exist (ngx_http_optimize_servers runs
+   after http postconfig), ls->handler and ls->servers are populated */
+ngx_int_t
+ngx_ssl_fp_h2fp_init(ngx_cycle_t *cycle)
+{
+    ngx_listening_t               *ls;
+    ngx_http_port_t               *hport;
+    ngx_http_in_addr_t            *addr;
+#if (NGX_HAVE_INET6)
+    ngx_http_in6_addr_t           *addr6;
+#endif
+    ngx_ssl_fp_ls_wrap_t      *w;
+    ngx_uint_t                     i, a, want, clr, wsyn;
+
+    ngx_ssl_fp_ls_wraps = NULL;
+
+    ls = cycle->listening.elts;
+
+    for (i = 0; i < cycle->listening.nelts; i++) {
+        /* http listeners only — a stream{} ls->servers is a different
+           port struct type */
+        if (ls[i].handler != ngx_http_init_connection) {
+            continue;
+        }
+
+        hport = ls[i].servers;
+        if (hport == NULL || hport->naddrs == 0) {
+            continue;
+        }
+
+        want = 0;
+        clr = 0;
+        wsyn = 0;
+
+#if (NGX_HAVE_INET6)
+        if (ls[i].sockaddr->sa_family == AF_INET6) {
+            addr6 = hport->addrs;
+            for (a = 0; a < hport->naddrs; a++) {
+                unsigned f = ngx_ssl_fp_addr_wants(&addr6[a].conf);
+                if (f & 1) {
+                    want = 1;
+                }
+                if (f & 2) {
+                    wsyn = 1;
+                }
+#if (NGX_HTTP_SSL)
+                if (!addr6[a].conf.ssl) {
+                    clr = 1;
+                }
+#else
+                clr = 1;
+#endif
+            }
+        } else
+#endif
+        {
+            addr = hport->addrs;
+            for (a = 0; a < hport->naddrs; a++) {
+                unsigned f = ngx_ssl_fp_addr_wants(&addr[a].conf);
+                if (f & 1) {
+                    want = 1;
+                }
+                if (f & 2) {
+                    wsyn = 1;
+                }
+#if (NGX_HTTP_SSL)
+                if (!addr[a].conf.ssl) {
+                    clr = 1;
+                }
+#else
+                clr = 1;
+#endif
+            }
+        }
+
+        /* TLS addrs are covered by the ssl->handler swap instead —
+           wrapping ngx_recv at init would only see ciphertext; on QUIC
+           listeners the stream conns dispatch through ls->handler */
+#if (NGX_QUIC)
+        want = want && (ls[i].quic || clr);
+#else
+        want = want && clr;
+#endif
+
+#if (NGX_LINUX)
+        /* `nginx -t` runs init_module without opening the listen
+           sockets — ls[i].fd is -1 and the setsockopt would emit a
+           bogus WARN */
+        if (wsyn && !ngx_test_config
+            && ngx_ssl_fp_syn_eligible(&ls[i]))
+        {
+            int one = 1;
+
+            if (setsockopt(ls[i].fd, IPPROTO_TCP, TCP_SAVE_SYN,
+                           &one, sizeof(one))
+                == -1)
+            {
+                ngx_log_error(NGX_LOG_WARN, cycle->log, ngx_errno,
+                              "xngin: setsockopt(TCP_SAVE_SYN) %V "
+                              "failed, ignored", &ls[i].addr_text);
+                wsyn = 0;
+            }
+        } else {
+            int zero = 0;
+
+            /* TCP_SAVE_SYN survives reload on the inherited listen
+               fd — clear it when tcp_inspect went away (harmless
+               when it was never set) */
+            if (!ngx_test_config
+                && ngx_ssl_fp_syn_eligible(&ls[i]))
+            {
+                (void) setsockopt(ls[i].fd, IPPROTO_TCP, TCP_SAVE_SYN,
+                                  &zero, sizeof(zero));
+            }
+            wsyn = 0;
+        }
+#else
+        wsyn = 0;
+#endif
+
+        if (!want && !wsyn) {
+            continue;
+        }
+
+        if (ngx_ssl_fp_ls_wraps == NULL) {
+            ngx_ssl_fp_ls_wraps =
+                ngx_array_create(cycle->pool, 4,
+                                 sizeof(ngx_ssl_fp_ls_wrap_t));
+            if (ngx_ssl_fp_ls_wraps == NULL) {
+                return NGX_ERROR;
+            }
+        }
+
+        w = ngx_array_push(ngx_ssl_fp_ls_wraps);
+        if (w == NULL) {
+            return NGX_ERROR;
+        }
+
+        w->ls = &ls[i];
+        w->handler = ls[i].handler;
+        w->tee = want;
+        w->syn = wsyn;
+        ls[i].handler = ngx_ssl_fp_ls_handler;
+    }
+
+    return NGX_OK;
+}
+
+
+/* ---------- accessors ---------- */
+
+ngx_str_t *
+ngx_ssl_fp_h2fp_get(ngx_connection_t *c)
+{
+    ngx_ssl_fp_h2fp_t *f;
+
+    f = ngx_ssl_fp_h2fp_find(c);
+    if (f == NULL || f->fp.len == 0) {
+        return NULL;
+    }
+    return &f->fp;
+}
+
+
+ngx_str_t *
+ngx_ssl_fp_ja4t_get(ngx_connection_t *c)
+{
+    ngx_ssl_fp_h2fp_t  *f;
+    ngx_ssl_fp_syn_t   *syn;
+
+    f = ngx_ssl_fp_h2fp_find(c);
+    if (f) {
+        return f->ja4t.len ? &f->ja4t : NULL;
+    }
+
+    syn = ngx_ssl_fp_syn_find(c);
+    if (syn == NULL || syn->ja4t.len == 0) {
+        return NULL;
+    }
+    return &syn->ja4t;
+}
+
+
+ngx_int_t
+ngx_ssl_fp_syn_ttl(ngx_connection_t *c)
+{
+    ngx_ssl_fp_h2fp_t  *f;
+    ngx_ssl_fp_syn_t   *syn;
+
+    f = ngx_ssl_fp_h2fp_find(c);
+    if (f) {
+        return f->syn_ttl;
+    }
+
+    syn = ngx_ssl_fp_syn_find(c);
+    return syn ? syn->syn_ttl : -1;
+}
+
+
+ngx_str_t *
+ngx_ssl_fp_h3fp_get(ngx_connection_t *c)
+{
+#if (NGX_QUIC)
+    ngx_connection_t       *pc;
+    ngx_ssl_fp_h2fp_t  *agg;
+
+    if (c->quic == NULL) {
+        return NULL;
+    }
+
+    pc = ((ngx_quic_stream_t *) c->quic)->parent;
+    if (pc == NULL) {
+        return NULL;
+    }
+
+    agg = ngx_ssl_fp_h2fp_find(pc);
+    if (agg == NULL || agg->fp.len == 0) {
+        return NULL;
+    }
+    return &agg->fp;
+#else
+    return NULL;
+#endif
+}
+
+
+/* fp was asked for (xngin_h2_inspect on the ctx owner) but the capture
+   window overflowed before it could be produced — the notify should
+   carry an fp-skipped signal rather than silent absence */
+ngx_uint_t
+ngx_ssl_fp_h2fp_skipped(ngx_connection_t *c)
+{
+    ngx_ssl_fp_h2fp_t *f = ngx_ssl_fp_h2fp_find(c);
+    return (f && f->fp_skip) ? 1 : 0;
+}
+
+
+ngx_uint_t
+ngx_ssl_fp_h3fp_skipped(ngx_connection_t *c)
+{
+#if (NGX_QUIC)
+    ngx_connection_t       *pc;
+    ngx_ssl_fp_h2fp_t  *agg;
+
+    if (c->quic == NULL) {
+        return 0;
+    }
+
+    pc = ((ngx_quic_stream_t *) c->quic)->parent;
+    if (pc == NULL) {
+        return 0;
+    }
+
+    agg = ngx_ssl_fp_h2fp_find(pc);
+    return (agg && agg->fp_skip) ? 1 : 0;
+#else
+    return 0;
+#endif
+}
+
+
+/* legacy standalone accessor: completed h2 fingerprint or DECLINED */
+ngx_int_t
+ngx_ssl_fp_h2fp(ngx_connection_t *c, ngx_str_t *out)
+{
+    ngx_str_t  *fp;
+
+    fp = ngx_ssl_fp_h2fp_get(c);
+    if (fp == NULL) {
+        return NGX_DECLINED;
+    }
+
+    *out = *fp;
+    return NGX_OK;
+}

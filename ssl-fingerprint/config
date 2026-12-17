@@ -1,14 +1,15 @@
 #
-# Standalone SSL fingerprint modules — JA4 + HTTP/2 fingerprint,
-# no nginx/OpenSSL source patches required.
+# Standalone fingerprint modules — xngin-format TLS/TCP/HTTP/2/HTTP/3
+# fingerprints, no nginx/OpenSSL source patches required.
 #
 #   dynamic: ./configure --add-dynamic-module=<dir>
 #   static:  ./configure --add-module=<dir>
 #
 # Produces:
-#   ngx_http_ssl_fingerprint_module           ($http_ssl_greased,
-#                                              $http_ssl_ja4,
-#                                              $http2_fingerprint)
+#   ngx_http_ssl_fingerprint_module           ($xngin_ja4*, $xngin_h2fp,
+#                                              $xngin_h3fp, $xngin_ja4t,
+#                                              $xngin_ja4h*, plus legacy
+#                                              $http_ssl_* aliases)
 #   ngx_stream_ssl_fingerprint_preread_module ($stream_ssl_greased,
 #                                              $stream_ssl_ja4;
 #                                              only when built
@@ -24,6 +25,9 @@ if test -n "$ngx_module_link"; then
     ngx_module_name=ngx_http_ssl_fingerprint_module
     ngx_module_srcs="$ngx_addon_dir/src/ngx_ssl_fingerprint.c \
                      $ngx_addon_dir/src/ngx_ssl_fp_h2.c \
+                     $ngx_addon_dir/src/ngx_ssl_fp_huffman.c \
+                     $ngx_addon_dir/src/ngx_ssl_fp_ja4t.c \
+                     $ngx_addon_dir/src/ngx_ssl_fp_ja4h.c \
                      $ngx_addon_dir/src/ngx_http_ssl_fingerprint_module.c"
     ngx_module_deps="$ngx_addon_dir/src/ngx_ssl_fingerprint.h"
     . auto/module
@@ -44,6 +48,9 @@ else
     NGX_ADDON_SRCS="$NGX_ADDON_SRCS \
         $ngx_addon_dir/src/ngx_ssl_fingerprint.c \
         $ngx_addon_dir/src/ngx_ssl_fp_h2.c \
+        $ngx_addon_dir/src/ngx_ssl_fp_huffman.c \
+        $ngx_addon_dir/src/ngx_ssl_fp_ja4t.c \
+        $ngx_addon_dir/src/ngx_ssl_fp_ja4h.c \
         $ngx_addon_dir/src/ngx_http_ssl_fingerprint_module.c"
 
     NGX_ADDON_DEPS="$NGX_ADDON_DEPS \

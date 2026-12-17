@@ -42,7 +42,7 @@ plus vendored `packaging/keys/mdounin.key` for pre-1.23 releases).
 
 | module | floor | note |
 |---|---|---|
-| `ngx_http_ssl_fingerprint` | ≤ 1.18 + OpenSSL ≥ 1.1.1 | no `nginx_version` gates |
+| `ngx_http_ssl_fingerprint` | ≤ 1.18 + OpenSSL ≥ 1.1.1 | compile-tested back to 1.18; small `nginx_version` compatibility branches cover the h2 directive and cookie representations |
 | `ngx_stream_ssl_fingerprint_preread` | ~1.26 | needs `ngx_stream_ssl_srv_conf_t` (1.25.x) — skipped with a warning below floor |
 | `ngx_http_xngin` | ≥ 1.29/1.30 | hard compile floor: `ngx_http_top_early_hints_filter`, `headers_out.proxy_authenticate` |
 

@@ -342,41 +342,83 @@ instance. Lane model, floors, and reproduce-locally instructions:
 
 ## Standalone TLS fingerprinting (`ssl-fingerprint/`)
 
-A self-contained, **patch-free** alternative to
-[phuslu/nginx-ssl-fingerprint](https://github.com/phuslu/nginx-ssl-fingerprint)
-for anyone who only wants JA4 / HTTP2 fingerprints as nginx
-variables: no nginx or OpenSSL source patches, no agent machinery —
-loads into a stock nginx binary with `load_module`.
+A self-contained, **patch-free** fingerprinting module pair for anyone
+who wants the xngin fingerprint suite as nginx variables without the
+agent machinery: no nginx or OpenSSL source patches — loads into a
+stock nginx binary with `load_module`.
 
-- `$http_ssl_ja4`, `$http_ssl_greased`, `$http2_fingerprint` (Akamai
-  `settings|window_update|priorities|pseudo_header_order`) behind a
-  `ja4` directive; stream flavor provides `$stream_ssl_ja4` and
-  `$stream_ssl_greased`
-- Feature parity with phuslu's build **except JA3**; output verified
-  byte-identical across TLS 1.2/1.3, h1/h2, and GREASE ClientHellos by
-  `test/bench/fp_parity.py` (6/6 matches)
-- Same-or-lower CPU cost under saturation (~1–2% of handshake CPU):
-  phuslu's patch serializes fingerprint data on every handshake even
-  when disabled — this module defers everything but a single memcpy to
-  the first variable read, so `ja4 off` is ~free. Numbers and
-  methodology in `docs/benchmarks.md`
+The HTTP module provides:
+
+- TLS ClientHello fingerprints: `$xngin_ja4`, `$xngin_ja4one`,
+  `$xngin_ja4l`, `$xngin_quic_tps` (ordered QUIC transport-parameter
+  ids), and `$xngin_quic_gir` (Google initial RTT, when present)
+- HTTP/2 and HTTP/3 fingerprints: `$xngin_h2fp` and `$xngin_h3fp`,
+  using the same canonical rendering as the xngin module (bare
+  `GREASE`, priority frames, and pseudo-header order)
+- TCP SYN fingerprints: `$xngin_ja4t` (Linux; uses the kernel-saved SYN)
+- Per-request HTTP fingerprints: `$xngin_ja4h` and `$xngin_ja4h_raw`;
+  the raw form includes cookie names **and values**, so treat it as
+  sensitive
+- `$xngin_fp_skipped`: comma-separated capture-loss reasons for the
+  connection (`ch-raw`, `ja4`, `ja4l`, `quic-tp`, `h2-fp`, `h3-fp`)
+- Legacy compatibility aliases `$http_ssl_ja4`, `$http_ssl_greased`,
+  and `$http2_fingerprint` behind the original `ja4` location directive
+
+`xngin_tls_inspect` and `xngin_h2_inspect` default to `on` and are
+independent; `xngin_tcp_inspect` defaults to `off`. On TLS listeners
+the TLS and HTTP/2 inspection settings act through the `listen`
+address's default server: ClientHello callbacks run before SNI
+selects a virtual server. On cleartext h2c, QUIC, and TCP listeners,
+inspection enabled on any server sharing the address covers that
+listener. TLS ClientHello capture requires OpenSSL ≥ 1.1.1. HTTP/3
+capture requires an nginx
+QUIC/HTTP/3 build. On QUIC builds using nginx's OpenSSL compatibility
+layer, transport parameters are still captured through the ClientHello
+callback while unavailable ClientHello-backed fingerprints are reported
+in `$xngin_fp_skipped`. JA4T and the SYN-derived TTL half of JA4L
+require Linux `TCP_SAVE_SYN`/`TCP_SAVED_SYN`; elsewhere JA4L falls back
+to the ClientHello→Finished span with TTL `00`.
 
 ```sh
 # build against nginx source (stock ./configure args plus:)
 ./configure --add-dynamic-module=$PWD/ssl-fingerprint \
             --with-http_ssl_module --with-http_v2_module && make modules
+# add --with-http_v3_module for h3/QUIC capture where supported
 # add --with-stream --with-stream_ssl_module for the stream .so
+```
 
+```nginx
 load_module objs/ngx_http_ssl_fingerprint_module.so;
+
 http {
+    log_format fp "ja4=$xngin_ja4 ja4l=$xngin_ja4l ja4t=$xngin_ja4t "
+                  "h2=$xngin_h2fp h3=$xngin_h3fp ja4h=$xngin_ja4h "
+                  "skipped=$xngin_fp_skipped";
+
     server {
         listen 443 ssl;
         http2 on;
-        ja4 on;
-        location / { return 200 "$http_ssl_ja4 $http2_fingerprint\n"; }
+        # Optional, Linux only: enables JA4T and SYN TTLs for JA4L.
+        xngin_tcp_inspect on;
+        access_log /var/log/nginx/fingerprints.log fp;
     }
 }
 ```
+
+The stream preread flavor remains the smaller TLS-only module:
+`$stream_ssl_ja4` and `$stream_ssl_greased` behind its `ja4` directive.
+
+Do not load the standalone fingerprint modules together with the main
+`ngx_http_xngin` module in one nginx instance: the families share nginx's
+single ClientHello/msg-callback storage seam and are mutually exclusive.
+
+The module keeps the lazy-cost model of the original standalone
+implementation: capture is a small handshake-time copy, while JA4/JA4H
+hashing and formatting are deferred to the first variable read.
+Disabling `xngin_tls_inspect` removes TLS capture; disabling
+`xngin_h2_inspect` removes h2/h3 listener and TLS tees. Historical
+phuslu cost comparisons are in `docs/benchmarks.md`; output is no
+longer phuslu's h2 dialect.
 
 ## Prior art
 
@@ -411,7 +453,7 @@ and patch-free TLS/TCP/h2/h3 fingerprint visibility.
 |---|---|
 | `SPEC.md` | XNAP wire protocol (v1) |
 | `module/` | the nginx module (C) and `prometheus_xngin.conf` (Angie Prometheus template) |
-| `ssl-fingerprint/` | standalone patch-free JA4/h2 fingerprint module pair — phuslu/nginx-ssl-fingerprint parity without source patches |
+| `ssl-fingerprint/` | standalone patch-free fingerprint module pair — xngin-format JA4/TCP/h2/h3/HTTP fingerprints without source patches |
 | `agents/go/` | `xngin-go` SDK + **edge-guard** (IP ACL + rate limit) and **ja4-fp** (JA4 fingerprint → headers + vars) agents |
 | `agents/rust/` | `xngin-rs` SDK + **mini-waf** (regex rules + anomaly score), **crs-waf** (OWASP CRS via `zentinel-modsec`, per-vhost rulesets), **leak-watch** (phrase/regex search in response taps and held responses, JSONL events, Prometheus `/metrics`; logs by default, `--action deny` blocks held responses) and **sink-gate** (body-sink example: denies on a marker before the body ends) agents |
 | `test/` | pytest harness, scriptable stub agent (3rd impl), conformance vectors, benches, fuzz targets |

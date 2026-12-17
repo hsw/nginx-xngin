@@ -5,8 +5,9 @@
 - `module/` — ngx_http_xngin_module (C, no external deps), plus
   `prometheus_xngin.conf` (Angie `prometheus_template`, not compiled);
   a new counter or gauge also gets its row in `docs/metrics.md`
-- `ssl-fingerprint/` — standalone patch-free JA4/h2 fingerprint .so
-  pair (phuslu/nginx-ssl-fingerprint parity minus JA3); see gotchas
+- `ssl-fingerprint/` — standalone patch-free xngin-format fingerprint
+  .so pair (TLS/TCP/h2/h3/HTTP fingerprints; no agent machinery); see
+  gotchas
 - `agents/go/` — xngin-go SDK + `cmd/edge-guard` (ACL + rate-limit agent)
   + `internal/bodystreamagent` (test helper for
   `test/cases/test_sdk_body_stream.py`)
@@ -540,40 +541,52 @@ python3 -m pytest test/cases -q
   walk as h3fp_get). Note: musl lacks linux/mman.h — ~/linuxhdr +
   ~/gccwrap/gcc (ABSOLUTE /usr/bin/gcc, never bare `gcc`: wrapper
   on PATH would self-recurse) inject -I for in-tree openssl builds.
-- `ssl-fingerprint/` — standalone, patch-free .so pair with phuslu
-  feature parity minus JA3: ngx_http_ssl_fingerprint_module
-  (`ja4` directive, `$http_ssl_{ja4,greased}`, `$http2_fingerprint`)
-  + ngx_stream_ssl_fingerprint_preread_module (`ja4`,
-  `$stream_ssl_{ja4,greased}`; `#if (NGX_STREAM_SSL)` guarded).
+- `ssl-fingerprint/` — standalone, patch-free .so pair using xngin's
+  canonical fingerprint rendering rather than phuslu's h2 dialect.
+  HTTP: `xngin_tls_inspect`/`xngin_h2_inspect` (both default on,
+  independent) and `xngin_tcp_inspect` (default off); vars
+  `$xngin_{ja4,ja4one,ja4l,h2fp,h3fp,ja4h,ja4h_raw,ja4t,quic_tps,quic_gir,fp_skipped}`.
+  Legacy aliases `$http_ssl_{ja4,greased}` and `$http2_fingerprint`
+  remain behind the loc-level `ja4` directive. Stream preread stays
+  TLS-only (`ja4`, `$stream_ssl_{ja4,greased}`; `#if (NGX_STREAM_SSL)`).
   Core (`ngx_ssl_fingerprint.c`): msg_cb captures first raw CH into
   c->pool via SSL app_data slot 0; lazy JA4 parse+SHA256 (EVP_MD_CTX
-  reuse) on first var read. `ngx_ssl_fp_h2.c` (h2 recv tee + emit,
-  http .so only). Build: repeat vanilla ./configure args exactly +
-  `--add-dynamic-module=<repo>/ssl-fingerprint`; stream .so needs
-  `--with-stream --with-stream_ssl_module`. `make modules` after
+  reuse) on first var read. It also parses QUIC TPs, computes JA4L at
+  client Finished, and reports fp-skipped bits. `ngx_ssl_fp_h2.c` is a
+  near-port of `module/ngx_http_xngin_h2fp.c` (listener wrappers,
+  h2c/h3 tees, canonical emit, saved-SYN JA4T hooks); h3/QUIC requires
+  an nginx v3 build. JA4H handles both nginx >=1.23 linked-list cookies
+  and <1.23 array cookies. Build: repeat vanilla ./configure args
+  exactly + `--add-dynamic-module=<repo>/ssl-fingerprint`; stream .so
+  needs `--with-stream --with-stream_ssl_module`. `make modules` after
   re-configure descends into in-tree openssl because
   .openssl/include/openssl/ssl.h depends on objs/Makefile —
   `find ../openssl-*/.openssl -exec touch {} +` skips the rebuild
   (musl's missing linux/mman.h workaround then isn't even needed).
   Cross-.so trap: shared ngx_ssl_fingerprint.o calls
   ngx_ssl_fp_h2_hook which lives only in the http .so — declare it
-  `extern ... __attribute__((weak))` so the stream .so resolves NULL,
-  and split the cb into ngx_ssl_fp_msg_cb / _h2 variants chosen per
-  setter (msg_cb_set vs msg_cb_set_h2) so a stream ctx can NEVER
-  install the h2 tee even if -Wl,-E interposition binds the weak ref
-  to the http .so's def when both are loaded.
-- `test/bench/fp_parity.py` — byte-identical check vs phuslu lanes
-  (pyssl t13/t12, s_client -quiet, curl h1/h2, greased-ch): PASS 6/6,
-  incl. h2fp `3:100;4:65536;2:0|1048510465|0|m,s,a,p`. GREASE probe
+  `extern ... __attribute__((weak))` so the stream .so resolves NULL.
+  The msg callback has TLS-only, TLS+h2, and h2-only variants chosen
+  per setter so `xngin_tls_inspect off` does not capture JA4 while
+  h2-only TLS still gets its Finished hook/deferral, and a stream ctx
+  can NEVER install the h2 tee even if -Wl,-E interposition binds the
+  weak ref to the http .so's def when both are loaded.
+- `test/bench/fp_parity.py` — legacy-output spot check vs phuslu lanes
+  only, NOT a canonical h2 contract (standalone now deliberately emits
+  xngin h2 edge-case rendering: bare `GREASE`, priorities, broader
+  pseudo-header order). Common vectors still match, incl. h2fp
+  `3:100;4:65536;2:0|1048510465|0|m,s,a,p`. GREASE probe
   (`grease_tls12.py`) is a ~370-line pure-Python TLS 1.2 client
   (RSA kx + inline AES-128-CBC) that GENERATES a CH leading with
   GREASE 0x0a0a cipher + 0x1a1a group — wire-level CH injection can
   never work (modified hello desyncs the TLS1.3 transcript →
   bad_record_mac), and Go/pyssl refuse to emit arbitrary codepoints.
 - Standalone-vs-phuslu stress (48thr 15s x2 runs, ~1020 c/s
-  saturated): phuslu on-off +15/+26us cpu/conn (-16/-26 c/s),
-  standalone +3/+17us (-3/-19 c/s), vanilla baseline ±7us —
-  equivalent output at equal-or-lower cost, no source patches.
+  saturated; historical JA4-only measurement): phuslu on-off +15/+26us
+  cpu/conn (-16/-26 c/s), standalone +3/+17us (-3/-19 c/s), vanilla
+  baseline ±7us. `bench_fp_compare.py` now disables both standalone
+  inspections on its off port because `ja4 off` only gates legacy
+  aliases, not xngin capture.
 - A stalled agent reader still absorbs ~290KB on Linux before the
   engine sees EAGAIN (asyncio's 64KB userspace drain + peer rcvbuf +
   the SENDER's unix-socket sk_sndbuf ~220KB — Linux AF_UNIX has a real
