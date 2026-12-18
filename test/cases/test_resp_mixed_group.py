@@ -127,8 +127,14 @@ def test_mixed_resp_group_saturated_runs_fail_policy(stack, tmp_path,
               loc_blocks=_loc(up, fail=fail, extra=cache,
                               timeout="8s")).start()
     r1 = {}
-    t = threading.Thread(
-        target=lambda: r1.setdefault("rc", s.request("/u/slow?nc=1")))
+
+    def slow():
+        try:
+            r1["rc"] = s.request("/u/slow?nc=1", timeout=12)
+        except Exception as e:          # reported by the assert below
+            r1["rc"] = (repr(e),)
+
+    t = threading.Thread(target=slow)
     t.start()
     try:
         # the RESP agent holds /u/slow's stream for 5 s
@@ -140,8 +146,8 @@ def test_mixed_resp_group_saturated_runs_fail_policy(stack, tmp_path,
         st, _, body = s.request("/u/small")
         assert time.monotonic() - t0 < 4.0, "window missed"
     finally:
-        t.join(timeout=9)
-    assert r1["rc"][0] == 403                   # inspected and denied
+        t.join(timeout=14)
+    assert r1.get("rc", ("unfinished",))[0] == 403  # inspected, denied
     # /u/small never reached the RESP agent
     assert s.agents[1].fresh_stats().get("res_notifies") == 1
     if fail == "close":
