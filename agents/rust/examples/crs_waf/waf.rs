@@ -140,6 +140,11 @@ impl CrsWaf {
         if let Some(i) = tx.intervention() {
             return self.deny_of(i, &tx, profile);
         }
+        if req.headers_truncated {
+            // the engine dropped headers to fit the frame cap: rules
+            // on them never saw them — deny fail-closed
+            return Verdict::deny(403, "crs-waf: request headers truncated");
+        }
         if req.body_truncated {
             // phase-2 rules can't be fully evaluated on a truncated
             // body — deny fail-closed instead of scoring a prefix
@@ -222,6 +227,10 @@ impl AgentHandler for CrsWaf {
     async fn early_verdict(&self, req: &Request) -> Option<Verdict> {
         if req.msg != "http-request" {
             return None;
+        }
+        if req.headers_truncated {
+            return Some(Verdict::deny(403,
+                "crs-waf: request headers truncated"));
         }
         if req.body_truncated {
             return Some(Verdict::deny(403,

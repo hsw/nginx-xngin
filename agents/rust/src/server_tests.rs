@@ -2197,6 +2197,76 @@ async fn buffered_request_body_is_unchanged() {
     assert_eq!(reason_str(f), "http-request|/b|x|false|false");
 }
 
+/// Reports what `handle` saw of a trimmed head: `headers_truncated`,
+/// the raw `headers-dropped` field, and whether `headers-truncated`
+/// stayed out of `fields` (it is parsed, like `body-truncated`).
+struct HeadSeen;
+
+#[async_trait]
+impl AgentHandler for HeadSeen {
+    async fn handle(&self, req: &Request) -> Verdict {
+        let mut v = Verdict::allow();
+        v.reason = Some(format!(
+            "{}|{}|{}|{}",
+            req.headers_truncated,
+            req.get("headers-dropped").unwrap_or("-"),
+            req.fields.contains_key("headers-truncated"),
+            req.body_truncated
+        ));
+        v
+    }
+}
+
+/// A NOTIFY's `headers-truncated` sets [`Request::headers_truncated`]
+/// as `body-truncated` sets `body_truncated`: the last such field
+/// counts and only a `true` BOOL sets it, with or without a body;
+/// `headers-dropped` stays a raw field.
+#[tokio::test]
+async fn notify_headers_truncated_sets_the_flag() {
+    let mut c = spawn_conn(HeadSeen);
+    handshake(&mut c).await;
+
+    let ht = |v: Value| ("headers-truncated", v);
+    let hd = ("headers-dropped", Value::Str("cookie,x-pad".into()));
+    let cases: [(&[(&str, Value)], &str); 6] = [
+        (&[], "false|-|false|false"),
+        (
+            &[ht(Value::Bool(true)), hd.clone()],
+            "true|cookie,x-pad|false|false",
+        ),
+        (
+            &[ht(Value::Bool(true)), ht(Value::Bool(false))],
+            "false|-|false|false",
+        ),
+        (
+            &[ht(Value::Bool(false)), ht(Value::Bool(true))],
+            "true|-|false|false",
+        ),
+        (&[ht(Value::Int(1))], "false|-|false|false"),
+        (&[ht(Value::Str("true".into()))], "false|-|false|false"),
+    ];
+    for (i, (extra, want)) in cases.iter().enumerate() {
+        let sid = 1 + 2 * i as u64;
+        send(&mut c, &open_notify("http-request", sid, "/h", 0, extra)).await;
+        let fs = read_through(&mut c, FT_VERDICT, sid).await;
+        assert_eq!(reason_str(verdict_for(&fs, sid)), *want, "case {i}");
+    }
+
+    // a buffered body keeps it, and the two flags stay apart
+    let extra = [ht(Value::Bool(true)), hd];
+    send(
+        &mut c,
+        &open_notify("http-request", 21, "/b", FL_NOTIFY_HAS_BODY, &extra),
+    )
+    .await;
+    send(&mut c, &body(21, FL_BODY_LAST, 0, b"x")).await;
+    let fs = read_through(&mut c, FT_VERDICT, 21).await;
+    assert_eq!(
+        reason_str(verdict_for(&fs, 21)),
+        "true|cookie,x-pad|false|false"
+    );
+}
+
 #[tokio::test]
 async fn buffered_response_tap_is_unchanged() {
     // a handler without a sink: the tap's body is buffered and `handle`

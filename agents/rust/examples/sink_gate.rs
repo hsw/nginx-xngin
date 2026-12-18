@@ -4,8 +4,12 @@
 //! body ends. A body that ends truncated (over `xngin_body_max` under
 //! `xngin_body_uninspectable pass`, or flagged `body-truncated`) is
 //! denied too, with the same status: its unseen part may hold the
-//! marker. Response taps and streams without a body go to `handle`,
-//! which allows.
+//! marker. So is a request whose NOTIFY carried `headers-truncated`
+//! (`xngin_head_uninspectable trim` dropped headers), with or without a
+//! body: the gate fails closed on input the engine cut short. It takes
+//! no sink: `early_verdict` denies it before any body, `handle` when it
+//! has none. Response taps and other streams without a body go to
+//! `handle`, which allows.
 //!
 //!   sink_gate --listen unix:/tmp/xngin-gate.sock --deny-marker EVIL \
 //!             [--status 403] [--panic-marker BOOM] \
@@ -62,6 +66,8 @@ struct GateSink {
     /// a request body, not a held response
     request: bool,
 }
+
+const HEAD_TRUNCATED: &str = "sink-gate: headers truncated";
 
 fn contains(hay: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && hay.windows(needle.len()).any(|w| w == needle)
@@ -134,14 +140,24 @@ impl BodySink for GateSink {
 
 #[async_trait]
 impl AgentHandler for Gate {
-    async fn handle(&self, _req: &Request) -> Verdict {
+    async fn handle(&self, req: &Request) -> Verdict {
+        if req.headers_truncated {
+            return Verdict::deny(self.0.status, HEAD_TRUNCATED);
+        }
         Verdict::allow()
+    }
+
+    async fn early_verdict(&self, req: &Request) -> Option<Verdict> {
+        // a trimmed head with a body: no sink took it (below)
+        req.headers_truncated
+            .then(|| Verdict::deny(self.0.status, HEAD_TRUNCATED))
     }
 
     fn body_sink(&self, view: &NotifyView) -> Option<Box<dyn BodySink>> {
         // requests (blocking or an async step) and held responses; a
-        // response tap is left to `handle`
-        if view.msg() == "http-response" && view.is_async() {
+        // response tap is left to `handle`, a trimmed head to
+        // `early_verdict`
+        if (view.msg() == "http-response" && view.is_async()) || view.headers_truncated() {
             return None;
         }
         let cfg = &self.0;

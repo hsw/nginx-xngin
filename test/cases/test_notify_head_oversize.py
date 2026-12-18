@@ -26,6 +26,10 @@ import xnap
 from resp_path_util import hits, raw_exchange, req_notifies
 from test_deny_body_stream import MIXED_HDRS, _H2c
 from test_deny_fallback_headers import _fail_stripped
+from test_integration import miniwaf_bin
+from test_sdk_sink import sink_gate_bin
+
+assert miniwaf_bin and sink_gate_bin   # fixtures: imported for pytest
 
 ALLOW = {"default": {"action": "allow"}, "rules": []}
 
@@ -49,6 +53,7 @@ PAD3 = {"x-pad0": "p" * 6000, "x-pad1": "p" * 8000, "x-pad2": "p" * 7000,
 
 HITS = "location = /__hits__ { proxy_pass http://backend; }\n"
 LOG_FORMAT = ("log_format hlog '$request_uri $status err=$xngin_error';"
+              " log_format rlog '$request_uri $xngin_reason';"
               " log_format clog '$request_uri cache=$xngin_cache';")
 LOG = "access_log logs/head.log hlog;"
 OVER = "over the max-frame-size"
@@ -831,6 +836,43 @@ def test_trim_leaves_response_notify_alone(stack, pad):
         req = [h[0] for h in kvs["req-headers"]]
         for k in ("host", "x-one", "x-two"):
             assert k in req, req
+
+
+# ---------- the shipped Rust example agents deny a trimmed head ----------
+
+GATE_STATUS = 451     # sink_gate's deny status here: no other path uses it
+
+
+@pytest.mark.parametrize("agent", ["mini_waf", "sink_gate"])
+def test_example_agents_deny_trimmed_head(stack, agent, request):
+    """mini_waf and sink_gate deny a NOTIFY flagged `headers-truncated`
+    as they deny a truncated body, with or without a body (sink_gate:
+    the body sink and `handle`); the same request untrimmed passes"""
+    binary = request.getfixturevalue(
+        {"mini_waf": "miniwaf_bin", "sink_gate": "sink_gate_bin"}[agent])
+    if agent == "mini_waf":
+        argv, want = [binary, "--listen", "{listen}"], 403
+    else:
+        argv = [binary, "--listen", "{listen}", "--deny-marker", "EVIL",
+                "--status", str(GATE_STATUS)]
+        want = GATE_STATUS
+    s = _stack(stack, [ALLOW], go_agent=argv, fail="close",
+               srv_extra="access_log logs/reason.log rlog;",
+               loc_extra=TRIM + " xngin_body_inspect on; "
+                         "xngin_upload_drain off;")
+    h0 = hits(s)
+    assert s.request("/eg", headers=PAD3)[0] == want
+    st, _, _ = s.request("/ep", method="POST", data=b"a=1", headers=PAD3)
+    assert st == want
+    assert hits(s) == h0
+    log = s.wait_log(lambda t: stacklib.uri_lines(t, "/ep"), name="reason.log")
+    for uri in ("/eg", "/ep"):
+        line = stacklib.uri_lines(log, uri)
+        assert len(line) == 1 and line[0].endswith("headers truncated"), line
+    small = {"x-keep": "k"}
+    assert s.request("/eg2", headers=small)[0] == 200
+    assert s.request("/ep2", method="POST", data=b"a=1",
+                     headers=small)[0] == 200
 
 
 def _raw_head(port, uri, lines):

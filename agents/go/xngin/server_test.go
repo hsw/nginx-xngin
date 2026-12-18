@@ -3330,3 +3330,66 @@ func TestOversizeSentLabel(t *testing.T) {
 		}
 	}
 }
+
+// A NOTIFY's headers-truncated sets HeadersTruncated as body-truncated
+// sets BodyTruncated: the last BOOL counts, other types are ignored,
+// and neither lands in Fields. headers-dropped stays a raw field.
+func TestParseNotifyHeadersTruncated(t *testing.T) {
+	ht := func(v Value) Pair { return Pair{"headers-truncated", v} }
+	hd := Pair{"headers-dropped", "cookie,x-pad"}
+	cases := []struct {
+		kvs     []Pair
+		want    bool
+		dropped string
+	}{
+		{nil, false, ""},
+		{[]Pair{ht(true), hd}, true, "cookie,x-pad"},
+		{[]Pair{ht(true), ht(false)}, false, ""},
+		{[]Pair{ht(false), ht(true)}, true, ""},
+		{[]Pair{ht(int64(1))}, false, ""},
+		{[]Pair{ht("true")}, false, ""},
+	}
+	for i, c := range cases {
+		kvs := append([]Pair{{"uri", "/h"}}, c.kvs...)
+		r, err := parseNotify(notifyPayload("http-request", kvs...))
+		if err != nil {
+			t.Fatalf("case %d: %v", i, err)
+		}
+		if r.HeadersTruncated != c.want || r.BodyTruncated {
+			t.Fatalf("case %d: HeadersTruncated %v BodyTruncated %v, want %v false",
+				i, r.HeadersTruncated, r.BodyTruncated, c.want)
+		}
+		if _, ok := r.Fields["headers-truncated"]; ok {
+			t.Fatalf("case %d: headers-truncated left in Fields", i)
+		}
+		if got := r.Get("headers-dropped"); got != c.dropped {
+			t.Fatalf("case %d: headers-dropped %q, want %q", i, got, c.dropped)
+		}
+	}
+}
+
+// The handler gets HeadersTruncated on a buffered request too.
+func TestHandlerSeesHeadersTruncated(t *testing.T) {
+	seen := make(chan *Request, 1)
+	h := HandlerFunc(func(_ context.Context, r *Request) (*Verdict, error) {
+		seen <- r
+		return Allow(), nil
+	})
+	a, ch, _ := tapConn(t, &Server{Handler: h})
+	send(t, a, &Frame{Type: FrameNotify, Flags: FlagNotifyHasBody, SID: 1,
+		Payload: notifyPayload("http-request", Pair{"uri", "/b"},
+			Pair{"headers-truncated", true},
+			Pair{"headers-dropped", "x-pad"})})
+	send(t, a, &Frame{Type: FrameBody, Flags: FlagBodyLast, SID: 1,
+		Payload: []byte("x")})
+	select {
+	case r := <-seen:
+		if !r.HeadersTruncated || r.BodyTruncated ||
+			r.Get("headers-dropped") != "x-pad" || string(r.Body) != "x" {
+			t.Fatalf("handler saw %+v", r)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("no handler call")
+	}
+	awaitFrame(t, ch, FrameVerdict)
+}

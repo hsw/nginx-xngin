@@ -3,7 +3,10 @@
 //!
 //!   mini_waf --listen unix:/tmp/xngin-waf.sock --threshold 100
 //!
-//! Rules ship with a score; exceeding --threshold denies with 403.
+//! Rules ship with a score; exceeding --threshold denies with 403. A
+//! request whose body (`body-truncated`) or head (`headers-truncated`)
+//! the engine cut short is denied with 403 too: a rule may miss what
+//! was cut.
 
 use std::env;
 use std::path::Path;
@@ -97,6 +100,11 @@ impl AgentHandler for MiniWaf {
     /// verdict can go out at NOTIFY time — body rules never run on that
     /// stream (the engine stops sending BODY after the verdict).
     async fn early_verdict(&self, req: &Request) -> Option<Verdict> {
+        if req.headers_truncated {
+            // the engine dropped headers to fit the frame cap — a
+            // header rule can't see what was dropped, deny
+            return Some(Verdict::deny(403, "waf-early: headers truncated"));
+        }
         if req.body_truncated {
             // engine already knows the capture is incomplete — a
             // truncated body can hide a payload past the cap, deny
@@ -117,6 +125,10 @@ impl AgentHandler for MiniWaf {
         let mut score: i64 = 0;
         let mut hits: Vec<&'static str> = Vec::new();
 
+        if req.headers_truncated {
+            // header rules can't be fully evaluated on a trimmed head
+            return Verdict::deny(403, "waf: headers truncated");
+        }
         if req.body_truncated {
             // body rules can't be fully evaluated on a partial body —
             // fail closed instead of scoring a prefix clean

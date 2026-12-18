@@ -319,7 +319,10 @@ Notes:
   ids), `waf_decode=capped` on an allow or rule verdict for a response
   body cut at the decode cap, and `score` (accumulated anomaly score) — under
   `SecRuleEngine DetectionOnly` requests are allowed but `waf_rules`
-  still lists what would have fired.
+  still lists what would have fired. A request flagged
+  `headers-truncated` or `body-truncated` is denied 403 (`crs-waf:
+  request headers truncated` / `... body truncated`), DetectionOnly
+  included: its rules could not see the whole request.
 - Response bodies arrive as wire bytes; the agent decodes
   `Content-Encoding` (gzip/deflate/br/zstd) itself, up to
   `--max-decoded BYTES` (default 1 MiB; 0 is refused). The cap applies
