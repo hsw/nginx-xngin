@@ -20,10 +20,10 @@ _NOCAP = {"default": {"action": "allow"}, "res_default": {"action": "allow"},
 _DENY_RES = {"default": {"action": "allow"},
              "res_default": {"action": "deny", "status": 403},
              "rules": [], "res_rules": []}
-# denies every response it inspects, /u/slow after 3 s: that response
+# denies every response it inspects, /u/slow after 5 s: that response
 # holds the agent's single stream
 _SLOW_DENY_RES = dict(_DENY_RES, res_rules=[
-    {"match": {"uri_contains": "/slow"}, "behavior": {"delay_ms": 3000},
+    {"match": {"uri_contains": "/slow"}, "behavior": {"delay_ms": 5000},
      "verdict": {"action": "deny", "status": 403}}])
 
 
@@ -50,6 +50,21 @@ def _cache(tmp_path):
 
 def _cached_files(d):
     return [os.path.join(p, f) for p, _, fs in os.walk(d) for f in fs]
+
+
+def _kill_and_wait_down(s, *idx):
+    """kill agents, then wait until no conn of theirs is ready"""
+    addrs = {s.agents[i].addr for i in idx}
+    for i in idx:
+        s.agents[i].kill()
+
+    def conns():
+        return [c for g in s.status()["groups"] for a in g["agents"]
+                if a["addr"] in addrs for c in a["conns"]]
+
+    cs = stacklib.poll(conns, lambda cs: not any(c["ready"] for c in cs),
+                       3.0)
+    assert cs and not any(c["ready"] for c in cs), cs
 
 
 def _loc(up, fail="close", extra="", timeout="2s"):
@@ -83,8 +98,7 @@ def test_mixed_resp_group_resp_agent_dead_fails_closed(stack, tmp_path,
     hdrs = {"Range": "bytes=0-2"} if ranged else {}
     if ranged:
         assert s.request("/u/small?nc=1", headers=hdrs)[0] == 503
-    s.agents[1].kill()
-    time.sleep(0.5)
+    _kill_and_wait_down(s, 1)
     st, _, body = s.request("/u/small", headers=hdrs)
     leak = b"sma" if ranged else b"small"
     assert leak not in body, f"uninspected body passed ({st})"
@@ -111,21 +125,22 @@ def test_mixed_resp_group_saturated_runs_fail_policy(stack, tmp_path,
                                      "extra": "max_streams 1;"}},
               main_extra=main,
               loc_blocks=_loc(up, fail=fail, extra=cache,
-                              timeout="5s")).start()
+                              timeout="8s")).start()
     r1 = {}
     t = threading.Thread(
         target=lambda: r1.setdefault("rc", s.request("/u/slow?nc=1")))
     t.start()
     try:
-        # the RESP agent holds /u/slow's stream for 3 s
-        deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline \
-                and not s.agents[1].fresh_stats().get("res_notifies"):
+        # the RESP agent holds /u/slow's stream for 5 s
+        t0 = time.monotonic()
+        while not s.agents[1].stats().get("res_notifies") \
+                and time.monotonic() - t0 < 3.0:
             time.sleep(0.05)
-        assert s.agents[1].fresh_stats().get("res_notifies") == 1
+        assert s.agents[1].stats().get("res_notifies") == 1
         st, _, body = s.request("/u/small")
+        assert time.monotonic() - t0 < 4.0, "window missed"
     finally:
-        t.join(timeout=6)
+        t.join(timeout=9)
     assert r1["rc"][0] == 403                   # inspected and denied
     # /u/small never reached the RESP agent
     assert s.agents[1].fresh_stats().get("res_notifies") == 1
@@ -143,7 +158,8 @@ def test_mixed_resp_group_agent_never_ready_fails_closed(stack, tmp_path):
     RESP: next to a RESP-less agent it is a down agent, so fail close
     answers 503"""
     up, upstream = _upstream(tmp_path)
-    # free_port holds the port until the test ends: nothing listens
+    # nothing listens (on Linux free_port holds the port until the
+    # test ends)
     dead = f"127.0.0.1:{stacklib.free_port()}"
     s = stack(agents_rules=[_NOCAP], server_blocks=upstream,
               extra_groups={"req": [0], "resp": [0, dead]},
@@ -162,12 +178,27 @@ def test_resp_less_group_agent_down_passes_and_caches(stack, tmp_path):
     s = stack(agents_rules=[_NOCAP, _NOCAP], server_blocks=upstream,
               extra_groups={"req": [0], "resp": [0, 1]}, main_extra=main,
               loc_blocks=_loc(up, extra=cache)).start()
-    s.agents[1].kill()
-    time.sleep(0.5)
-    assert s.request("/u/small")[:3:2] == (200, b"small\n")
+    _kill_and_wait_down(s, 1)
+    st, _, body = s.request("/u/small")
+    assert (st, body) == (200, b"small\n")
     deadline = time.monotonic() + 2.0
     while time.monotonic() < deadline and not _cached_files(cdir):
         time.sleep(0.05)
     assert _cached_files(cdir), "pass-through response not stored"
-    time.sleep(0.7)                       # room for a stray NOTIFY
     assert s.agents[0].fresh_stats().get("res_notifies", 0) == 0
+
+
+def test_resp_less_group_all_down_fails_closed(stack, tmp_path):
+    """Every conn of the response group is down: an agent that comes
+    back may negotiate RESP, so fail close answers 503 even though all
+    of them last negotiated without it"""
+    up, upstream = _upstream(tmp_path)
+    s = stack(agents_rules=[_NOCAP, _NOCAP, _NOCAP], server_blocks=upstream,
+              extra_groups={"req": [2], "resp": [0, 1]},
+              loc_blocks=_loc(up)).start()
+    st, _, body = s.request("/u/small")
+    assert (st, body) == (200, b"small\n")
+    _kill_and_wait_down(s, 0, 1)
+    st, _, body = s.request("/u/small")
+    assert b"small" not in body, f"uninspected body passed ({st})"
+    assert st == 503, st
