@@ -859,7 +859,7 @@ fz_h2(u_char *p, size_t n, ngx_uint_t chunk, ngx_str_t *res, u_char *out)
 
     fz_conn(&c, &fd, p, n, chunk);
 
-    ngx_http_xngin_h2fp_attach(&c);
+    ngx_http_xngin_h2fp_attach(&c, 0);
     fz_drain(&c);
 
     fp = ngx_http_xngin_h2fp_get(&c);

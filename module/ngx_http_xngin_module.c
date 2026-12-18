@@ -4463,23 +4463,25 @@ ngx_http_xngin_var_ja4h(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, uintptr_t data)
 {
     ngx_str_t                    fp;
+    ngx_http_request_t          *mr;
     ngx_http_xngin_ctx_t        *ctx;
     ngx_http_xngin_ja4h_cache_t *jc;
 
-    ctx = ngx_http_get_module_ctx(r, ngx_http_xngin_module);
+    mr = r->main;
+    ctx = ngx_http_get_module_ctx(mr, ngx_http_xngin_module);
 
     if (ctx != NULL) {
-        ngx_http_xngin_req_ja4h(r, ctx);
+        ngx_http_xngin_req_ja4h(mr, ctx);
         fp = ctx->ja4h;
     } else {
-        jc = ngx_http_xngin_ja4h_cache(r);
+        jc = ngx_http_xngin_ja4h_cache(mr);
         if (jc == NULL) {
             v->not_found = 1;
             return NGX_OK;
         }
         if (!jc->done) {
             jc->done = 1;
-            (void) ngx_http_xngin_ja4h(r, &jc->fp, NULL);
+            (void) ngx_http_xngin_ja4h(mr, &jc->fp, NULL);
         }
         fp = jc->fp;
     }
