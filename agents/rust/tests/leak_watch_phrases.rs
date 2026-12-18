@@ -8,7 +8,7 @@ mod common;
 mod phrases;
 
 use common::{chunk_cycle, lcg};
-use phrases::{load, ListOpts, Matcher, RE_WINDOW, RE_WINDOW_MAX};
+use phrases::{load, Hit, ListOpts, Matcher, MAX_HITS, RE_WINDOW, RE_WINDOW_MAX};
 use regex::bytes::RegexSet;
 
 /// No suffix of one phrase is a prefix of another (ASCII case folded):
@@ -45,6 +45,21 @@ fn pm_file_parsing() {
     );
     assert!(Matcher::pm("# only comments\n\n   \n", false).is_err());
     assert!(Matcher::pm("", true).is_err());
+}
+
+#[test]
+fn line_no_counts_comments_and_blank_lines() {
+    // LIST: line 1 a comment, 3 blank, 5 the last phrase
+    let m = pm(false);
+    assert_eq!((0..3).map(|i| m.line_no(i)).collect::<Vec<_>>(), [2, 4, 5]);
+    assert_eq!(pm(true).line_no(1), 4);
+    let m = Matcher::re(RE_LIST, false, RE_WINDOW).unwrap();
+    assert_eq!((0..3).map(|i| m.line_no(i)).collect::<Vec<_>>(), [2, 4, 5]);
+    // a clone keeps them; a CRLF file counts lines the same
+    assert_eq!(m.clone().line_no(2), 5);
+    let m = Matcher::re("\r\n# c\r\n  a\\d  \r\n\r\nb\r\n", true, RE_WINDOW).unwrap();
+    assert_eq!(m.patterns(), ["a\\d", "b"]);
+    assert_eq!((m.line_no(0), m.line_no(1)), (3, 5));
 }
 
 #[test]
@@ -677,6 +692,239 @@ fn re_chunked_scan_agrees_with_the_whole_buffer() {
         }
     }
     assert!(hits > 100 && misses > 100, "{hits} hits, {misses} misses");
+}
+
+// ---------- hits: the lines and spans of a hit ----------
+
+/// Feed `data` in pieces of `sizes` (cycled) up to the first hit; its
+/// hits as (line, start, end) in `data`'s coordinates, mapped back from
+/// the window through `piece_at`.
+fn hit_spans(m: &Matcher, data: &[u8], sizes: &[usize]) -> Option<Vec<(usize, usize, usize)>> {
+    let mut s = m.stream();
+    let mut fed = 0;
+    for piece in chunk_cycle(data, sizes) {
+        if let Some(i) = s.feed(m, piece) {
+            assert_eq!(s.hits()[0].pattern, i, "the reported line first");
+            assert!(s.hits().len() <= MAX_HITS);
+            // window offset piece_at is data offset `fed`
+            let base = fed - s.piece_at();
+            return Some(
+                s.hits()
+                    .iter()
+                    .map(|h| (h.pattern, base + h.start, base + h.end))
+                    .collect(),
+            );
+        }
+        assert!(s.hits().is_empty());
+        fed += piece.len();
+    }
+    None
+}
+
+fn hit(pattern: usize, start: usize, end: usize) -> Hit {
+    Hit {
+        pattern,
+        start,
+        end,
+    }
+}
+
+#[test]
+fn hits_single_span() {
+    let body = b"xx Fatal error yy";
+    assert_eq!(hit_spans(&pm(false), body, &[64]), Some(vec![(2, 3, 14)]));
+    // --pm-icase: the window is lowercased, the spans index it, and
+    // they cut the original case from the body
+    let body = b"xx FATAL ERROR yy";
+    let m = pm(true);
+    let mut s = m.stream();
+    assert_eq!(s.feed(&m, body), Some(2));
+    assert_eq!(s.hits(), [hit(2, 3, 14)]);
+    assert_eq!(s.piece_at(), 0);
+    assert_eq!(&body[3..14], b"FATAL ERROR");
+    let m = Matcher::re(RE_LIST, false, RE_WINDOW).unwrap();
+    assert_eq!(
+        hit_spans(&m, b"ab ORA-12345 c", &[64]),
+        Some(vec![(0, 3, 12)])
+    );
+    // one line: no matches_at, the line's own regex
+    let m = Matcher::re("ORA-\\d+\n", false, RE_WINDOW).unwrap();
+    assert_eq!(
+        hit_spans(&m, b"ab ORA-12345 c", &[64]),
+        Some(vec![(0, 3, 12)])
+    );
+}
+
+#[test]
+fn hits_several_lines_in_one_window() {
+    // phrases: by first occurrence, the leftmost (reported) one first,
+    // a repeated phrase once
+    let body =
+        b"a Traceback (most recent call last) b Fatal error c SQL syntax error d Fatal error";
+    let got = hit_spans(&pm(false), body, &[body.len()]).unwrap();
+    assert_eq!(got.iter().map(|h| h.0).collect::<Vec<_>>(), [1, 2, 0]);
+    for (line, start, end) in &got {
+        assert_eq!(&body[*start..*end], pm(false).patterns()[*line].as_bytes());
+    }
+    assert_eq!(got[1], (2, 38, 49));
+    // regexes: in line order, each line's leftmost match
+    let m = Matcher::re(RE_LIST, false, RE_WINDOW).unwrap();
+    let body = b"Traceback (most recent call last) x FATAL error ORA-12345 ORA-99999";
+    assert_eq!(
+        hit_spans(&m, body, &[body.len()]),
+        Some(vec![(0, 48, 57), (1, 36, 47), (2, 0, 33)])
+    );
+    // a line that does not match is left out
+    assert_eq!(
+        hit_spans(&m, b"ORA-12345 Fatal Error", &[64]),
+        Some(vec![(0, 0, 9), (1, 10, 21)])
+    );
+}
+
+#[test]
+fn hits_under_icase_and_on_the_automaton() {
+    // --re-icase: each line's own regex is case-insensitive too, one
+    // line (no matches_at) or several
+    let m = Matcher::re("ora-\\d+\n", true, RE_WINDOW).unwrap();
+    assert_eq!(
+        hit_spans(&m, b"ab ORA-12345 c", &[64]),
+        Some(vec![(0, 3, 12)])
+    );
+    let m = Matcher::re("ora-\\d+\nfatal error\n", true, RE_WINDOW).unwrap();
+    assert_eq!(
+        hit_spans(&m, b"x FATAL ERROR ORA-1 y", &[64]),
+        Some(vec![(0, 14, 19), (1, 2, 13)])
+    );
+    // a phrase past PACKED_MAX_PHRASE keeps a list of several on the
+    // automaton: each phrase once, by first occurrence
+    let long = format!("{}!", "L".repeat(64));
+    let m = Matcher::pm(&format!("Fatal error\n{long}\nSQL syntax error\n"), false).unwrap();
+    let body = format!("a {long} b Fatal error c Fatal error d");
+    assert_eq!(
+        hit_spans(&m, body.as_bytes(), &[body.len()]),
+        Some(vec![(1, 2, 67), (0, 70, 81)])
+    );
+}
+
+#[test]
+fn hits_leave_out_a_phrase_inside_another_match() {
+    // leftmost-first, non-overlapping: `cd` occurs only inside the
+    // `abcdefgh` match, so its line is never listed (a known limit)
+    let m = Matcher::pm("abcdefgh\ncd\n", false).unwrap();
+    assert_eq!(
+        hit_spans(&m, b"xx abcdefgh yy", &[64]),
+        Some(vec![(0, 3, 11)])
+    );
+}
+
+#[test]
+fn hits_at_most_max_hits() {
+    // 20 phrases, all in the body, in reverse order
+    let list: String = (0..20).map(|i| format!("p{i:02}x\n")).collect();
+    let body: String = (0..20).rev().map(|i| format!(" p{i:02}x")).collect();
+    let m = Matcher::pm(&list, false).unwrap();
+    let got = hit_spans(&m, body.as_bytes(), &[body.len()]).unwrap();
+    assert_eq!(got.len(), MAX_HITS);
+    assert_eq!(
+        got.iter().map(|h| h.0).collect::<Vec<_>>(),
+        (4..20).rev().collect::<Vec<_>>()
+    );
+    // 20 regexes: the first 16 lines
+    let list: String = (0..20).map(|i| format!("r{i:02}\\d\n")).collect();
+    let body: String = (0..20).rev().map(|i| format!(" r{i:02}7")).collect();
+    let m = Matcher::re(&list, false, RE_WINDOW).unwrap();
+    let got = hit_spans(&m, body.as_bytes(), &[body.len()]).unwrap();
+    assert_eq!(
+        got.iter().map(|h| h.0).collect::<Vec<_>>(),
+        (0..16).collect::<Vec<_>>()
+    );
+    for (line, start, end) in got {
+        assert_eq!(
+            &body.as_bytes()[start..end],
+            format!("r{line:02}7").as_bytes()
+        );
+    }
+}
+
+#[test]
+fn hits_phrase_split_across_pieces() {
+    for icase in [false, true] {
+        let m = pm(icase);
+        // long enough before the phrase that the window drops bytes
+        let body = [b"q".repeat(100), b"PHP Fatal error: x".to_vec()].concat();
+        for cut in 1..body.len() {
+            assert_eq!(
+                hit_spans(&m, &body, &[cut, body.len()]),
+                Some(vec![(2, 104, 115)]),
+                "cut {cut}"
+            );
+        }
+        for sizes in [&[1usize][..], &[3, 7], &[33]] {
+            assert_eq!(
+                hit_spans(&m, &body, sizes),
+                Some(vec![(2, 104, 115)]),
+                "{sizes:?}"
+            );
+        }
+    }
+    // a regex split across pieces, within the window
+    let m = Matcher::re(RE_LIST, false, RE_WINDOW).unwrap();
+    let body = b"xxxx java.sql.SQLException: ORA-00933 yyyy";
+    for sizes in [&[1usize][..], &[30, 64], &[33, 64]] {
+        assert_eq!(
+            hit_spans(&m, body, sizes),
+            Some(vec![(0, 28, 37)]),
+            "{sizes:?}"
+        );
+    }
+}
+
+#[test]
+fn hits_regex_look_behind_and_piece_end() {
+    // \b at the window start: the look-behind byte is before the span
+    let m = Matcher::re("\\bkey=\\w+\n", false, 3).unwrap();
+    let mut s = m.stream();
+    assert_eq!(s.feed(&m, b"aa key"), None);
+    assert_eq!(s.feed(&m, b"=v"), Some(0));
+    // the window is " key=v": one byte of context, then the window
+    assert_eq!(s.hits(), [hit(0, 1, 6)]);
+    assert_eq!(s.piece_at(), 4);
+    assert_eq!(hit_spans(&m, b"aa key=v", &[6, 2]), Some(vec![(0, 3, 8)]));
+    // ^ after a newline in the look-behind byte
+    let m = Matcher::re("(?m)^ORA\\d\n", false, 3).unwrap();
+    let mut s = m.stream();
+    assert_eq!(s.feed(&m, b"xx\nORA"), None);
+    assert_eq!(s.feed(&m, b"1"), Some(0));
+    assert_eq!(s.hits(), [hit(0, 1, 5)]);
+    assert_eq!(hit_spans(&m, b"xx\nORA1", &[6, 1]), Some(vec![(0, 3, 7)]));
+    // $ at the piece end: the span ends at the window's end
+    let m = Matcher::re("END$\n", false, RE_WINDOW).unwrap();
+    let mut s = m.stream();
+    assert_eq!(s.feed(&m, b"qqqq"), None);
+    assert_eq!(s.feed(&m, b"xx END"), Some(0));
+    assert_eq!(s.piece_at(), 4);
+    assert_eq!(s.hits(), [hit(0, 7, 10)]);
+    assert_eq!(
+        hit_spans(&m, b"qqqqxx END", &[4, 6]),
+        Some(vec![(0, 7, 10)])
+    );
+}
+
+#[test]
+fn hits_empty_without_a_hit() {
+    for m in [
+        pm(false),
+        pm(true),
+        Matcher::re(RE_LIST, false, RE_WINDOW).unwrap(),
+    ] {
+        let mut s = m.stream();
+        assert!(s.hits().is_empty());
+        assert_eq!(s.feed(&m, b"nothing to see here"), None);
+        assert_eq!(s.feed(&m, b" still nothing"), None);
+        assert!(s.hits().is_empty());
+        assert_eq!(s.piece_at(), 0);
+        assert_eq!(hit_spans(&m, b"no leak", &[1]), None);
+    }
 }
 
 // ---------- load: exactly one list ----------
