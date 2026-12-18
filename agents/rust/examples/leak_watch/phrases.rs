@@ -14,7 +14,7 @@
 //! regex match only when it fits the `--re-window` (see [`Scan::feed`]).
 
 use aho_corasick::{packed, AhoCorasick, AhoCorasickBuilder, MatchKind};
-use regex::bytes::{RegexBuilder, RegexSet, RegexSetBuilder};
+use regex::bytes::{Regex, RegexBuilder, RegexSet, RegexSetBuilder};
 
 /// Default `--re-window`: bytes before a new piece that a regex match
 /// crossing into it may start in.
@@ -71,6 +71,9 @@ enum Engine {
     },
     Re {
         set: RegexSet,
+        /// each line alone, built as the set builds it: where a line's
+        /// match lies, after the set said it matched
+        each: Vec<Regex>,
         window: usize,
     },
 }
@@ -80,6 +83,8 @@ enum Engine {
 pub struct Matcher {
     engine: Engine,
     pats: Vec<String>,
+    /// 1-based line in the file of each pattern
+    lines: Vec<usize>,
 }
 
 /// The list's lines with their 1-based line numbers.
@@ -91,13 +96,19 @@ fn lines(text: &str) -> Vec<(usize, &str)> {
         .collect()
 }
 
+/// The patterns of `ls` (from [`lines`]) and their 1-based file lines.
+fn split(ls: &[(usize, &str)]) -> (Vec<String>, Vec<usize>) {
+    ls.iter().map(|(n, l)| (l.to_string(), *n)).unzip()
+}
+
 impl Matcher {
     /// A `--pm-file` list; `icase`: `--pm-icase`.
     pub fn pm(text: &str, icase: bool) -> Result<Matcher, String> {
-        let pats: Vec<String> = lines(text).iter().map(|(_, l)| l.to_string()).collect();
-        if pats.is_empty() {
+        let ls = lines(text);
+        if ls.is_empty() {
             return Err("no phrases in the list".into());
         }
+        let (pats, lines) = split(&ls);
         let keys: Vec<String> = if icase {
             pats.iter().map(|p| p.to_ascii_lowercase()).collect()
         } else {
@@ -134,6 +145,7 @@ impl Matcher {
                 max_len,
             },
             pats,
+            lines,
         })
     }
 
@@ -144,14 +156,18 @@ impl Matcher {
         if ls.is_empty() {
             return Err("no regexes in the list".into());
         }
-        // one by one first, to name the line of a bad one
-        for (n, l) in &ls {
-            RegexBuilder::new(l)
-                .case_insensitive(icase)
-                .build()
-                .map_err(|e| format!("line {n}: {e}"))?;
-        }
-        let pats: Vec<String> = ls.iter().map(|(_, l)| l.to_string()).collect();
+        // one by one first, to name the line of a bad one; kept to find
+        // each line's match on a hit
+        let each = ls
+            .iter()
+            .map(|(n, l)| {
+                RegexBuilder::new(l)
+                    .case_insensitive(icase)
+                    .build()
+                    .map_err(|e| format!("line {n}: {e}"))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let (pats, lines) = split(&ls);
         let set = RegexSetBuilder::new(&pats)
             .case_insensitive(icase)
             .build()
@@ -161,8 +177,9 @@ impl Matcher {
             None => window,
         };
         Ok(Matcher {
-            engine: Engine::Re { set, window },
+            engine: Engine::Re { set, each, window },
             pats,
+            lines,
         })
     }
 
@@ -182,6 +199,12 @@ impl Matcher {
     /// The list's lines, as written in the file.
     pub fn patterns(&self) -> &[String] {
         &self.pats
+    }
+
+    /// The 1-based line in the list file of pattern `i` (comments and
+    /// blank lines count).
+    pub fn line_no(&self, i: usize) -> usize {
+        self.lines[i]
     }
 
     /// A phrase list searched by the packed searcher, not the
@@ -238,6 +261,41 @@ impl Matcher {
         }
     }
 
+    /// Up to [`MAX_HITS`] lines that match in `win[from..]` into `out`,
+    /// with their spans in `win`: the line [`Matcher::find`] reports
+    /// first, then phrases by first occurrence, regexes in line order.
+    /// Called on a hit only.
+    fn hits(&self, win: &[u8], from: usize, out: &mut Vec<Hit>) {
+        out.clear();
+        match &self.engine {
+            Engine::Pm { search, .. } => match search {
+                PmSearch::Packed(p) => first_each(p.find_iter(&win[from..]), from, out),
+                PmSearch::Ac(ac) => first_each(ac.find_iter(&win[from..]), from, out),
+            },
+            // the same window and look-behind as the set saw: the same
+            // match; one line needs no matches_at
+            Engine::Re { set, each, .. } => {
+                let mut push = |pattern: usize| {
+                    if let Some(s) = each[pattern].find_at(win, from) {
+                        out.push(Hit {
+                            pattern,
+                            start: s.start(),
+                            end: s.end(),
+                        })
+                    }
+                };
+                if set.len() == 1 {
+                    push(0)
+                } else {
+                    set.matches_at(win, from)
+                        .iter()
+                        .take(MAX_HITS)
+                        .for_each(push)
+                }
+            }
+        }
+    }
+
     /// `hay` scanned as one piece: for phrases the leftmost hit (at one
     /// start, the earlier line); for regexes the lowest line that
     /// matches anywhere. A [`Scan`] fed in pieces reports the first
@@ -262,6 +320,41 @@ impl Matcher {
             win: Vec::new(),
             ctx: 0,
             max,
+            hits: Vec::new(),
+            piece_at: 0,
+        }
+    }
+}
+
+/// Most lines a hit reports (`Scan::hits`).
+pub const MAX_HITS: usize = 16;
+
+/// A line that matched in the window of a hit, and where.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Hit {
+    /// the pattern's index
+    pub pattern: usize,
+    /// the match in window coordinates (lowercased for `--pm-icase`:
+    /// the same length as the original)
+    pub start: usize,
+    pub end: usize,
+}
+
+/// The first occurrence of each phrase in `it` (matches in `win[from..]`),
+/// shifted to window coordinates, up to [`MAX_HITS`].
+fn first_each(it: impl Iterator<Item = aho_corasick::Match>, from: usize, out: &mut Vec<Hit>) {
+    for m in it {
+        let pattern = m.pattern().as_usize();
+        if out.iter().any(|h| h.pattern == pattern) {
+            continue;
+        }
+        out.push(Hit {
+            pattern,
+            start: from + m.start(),
+            end: from + m.end(),
+        });
+        if out.len() == MAX_HITS {
+            break;
         }
     }
 }
@@ -278,6 +371,10 @@ pub struct Scan {
     ctx: usize,
     /// most bytes fed in all
     max: usize,
+    /// the lines that matched in the window of the hit; empty before
+    hits: Vec<Hit>,
+    /// where the last piece fed starts in `win`, at the hit
+    piece_at: usize,
 }
 
 /// Most bytes of look-behind context: one UTF-8 character.
@@ -329,6 +426,8 @@ impl Scan {
             _ => win.extend_from_slice(data),
         }
         if let Some(i) = m.find(win, self.ctx) {
+            self.piece_at = win.len() - data.len();
+            m.hits(win, self.ctx, &mut self.hits);
             return Some(i);
         }
         let keep = m.keep();
@@ -347,6 +446,20 @@ impl Scan {
             self.ctx = ctx;
         }
         None
+    }
+
+    /// The lines that matched in the window of the hit, the one `feed`
+    /// returned first, at most [`MAX_HITS`]; spans in window
+    /// coordinates (see [`Scan::piece_at`]). Empty until a hit.
+    pub fn hits(&self) -> &[Hit] {
+        &self.hits
+    }
+
+    /// Where the last piece fed starts in the window, at the hit: a
+    /// window offset `w` is byte `w - piece_at()` of that piece
+    /// (negative: in the bytes before it).
+    pub fn piece_at(&self) -> usize {
+        self.piece_at
     }
 
     /// The buffer's capacity, for tests.
@@ -370,6 +483,15 @@ impl ListKind {
         match self {
             ListKind::Pm => "pm",
             ListKind::Re => "re",
+        }
+    }
+
+    /// The ModSecurity operator of the list: `PmFromFile` or `Rx`, as an
+    /// event's `details.match` names it.
+    pub fn operator(self) -> &'static str {
+        match self {
+            ListKind::Pm => "PmFromFile",
+            ListKind::Re => "Rx",
         }
     }
 }

@@ -456,6 +456,19 @@ impl NotifyView {
             .filter_map(|(_, v)| v.as_bytes())
     }
 
+    /// Every STR/BIN (name, value) of the KVL field `field`, in wire
+    /// order; entries of another type are skipped. A repeated field
+    /// reads as one list, as in [`kvl_values`](Self::kvl_values).
+    pub fn kvl_entries<'s>(
+        &'s self,
+        field: &'s str,
+    ) -> impl Iterator<Item = (&'s [u8], &'s [u8])> + 's {
+        self.kvls()
+            .filter(move |(f, _)| *f == field.as_bytes())
+            .flat_map(|(_, b)| kvs(b))
+            .filter_map(|(k, v)| v.as_bytes().map(|v| (k, v)))
+    }
+
     /// First STR/BIN value under `key` (ASCII case-insensitive) in the
     /// KVL field `field` (e.g. `("req-headers", "host")`), a repeated
     /// field read as one list.

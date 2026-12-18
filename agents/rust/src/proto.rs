@@ -76,7 +76,8 @@ pub enum Value {
 /// A KVL or STRLIST is kept as its encoded bytes; there is no borrowed
 /// walker over them. Decode one with [`to_value`](Self::to_value), or
 /// look up a KVL field of a NOTIFY with
-/// [`NotifyView::kvl_values`](crate::NotifyView::kvl_values).
+/// [`NotifyView::kvl_values`](crate::NotifyView::kvl_values) or walk it
+/// with [`NotifyView::kvl_entries`](crate::NotifyView::kvl_entries).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ValueRef<'a> {
     Null,

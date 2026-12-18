@@ -13,27 +13,34 @@ use xngin_rs::{
 
 use crate::common::MAX_DECODED;
 use crate::phrases::Matcher;
-use crate::watch::{json_line, Action, Watch};
+use crate::watch::{Action, Watch};
 
 /// An `http-response` NOTIFY of a tap, in the engine's shape:
-/// `content-type` is a top-level field (never in `headers`), the host is
-/// only in `req-headers`.
+/// `content-type` and `content-length` are top-level fields (never in
+/// `headers`), the host is only in `req-headers`.
 #[derive(Clone)]
 pub struct Notify {
     pub status: u64,
+    pub http_version: Option<String>,
     pub method: String,
     pub uri: String,
     pub request_id: Option<String>,
     pub src_ip: Option<IpAddr>,
     /// the top-level `content-type` field
     pub ct: Option<String>,
+    /// the top-level `content-length` field
+    pub content_length: Option<u64>,
+    /// `headers` entries other than `content-encoding`, in order, before
+    /// those
+    pub res_headers: Vec<(String, String)>,
     /// one `content-encoding` header entry each
     pub ces: Vec<String>,
     /// each `content-encoding` entry in a `headers` field of its own (a
     /// repeated KVL field)
     pub ces_split: bool,
-    /// `req-headers`, in order
-    pub req_headers: Vec<(String, String)>,
+    /// `req-headers`, in order; None: no such field (filtered out, or
+    /// dropped by the engine to fit the frame)
+    pub req_headers: Option<Vec<(String, String)>>,
     /// the frame's flags
     pub flags: u32,
 }
@@ -42,14 +49,17 @@ impl Default for Notify {
     fn default() -> Self {
         Notify {
             status: 500,
+            http_version: Some("1.1".into()),
             method: "GET".into(),
             uri: "/p?x=1".into(),
             request_id: Some("rid-1".into()),
             src_ip: None,
             ct: Some("text/html".into()),
+            content_length: None,
+            res_headers: Vec::new(),
             ces: Vec::new(),
             ces_split: false,
-            req_headers: vec![("host".into(), "shop.example".into())],
+            req_headers: Some(vec![("host".into(), "shop.example".into())]),
             flags: FL_NOTIFY_ASYNC | FL_NOTIFY_HAS_BODY,
         }
     }
@@ -71,6 +81,9 @@ impl Notify {
         enc_varint(&mut p, "http-response".len() as u64);
         p.extend_from_slice(b"http-response");
         enc_kv(&mut p, "status", &Value::Uint(self.status));
+        if let Some(v) = &self.http_version {
+            enc_kv(&mut p, "http-version", &Value::Str(v.clone()));
+        }
         enc_kv(&mut p, "method", &Value::Str(self.method.clone()));
         enc_kv(&mut p, "uri", &Value::Str(self.uri.clone()));
         if let Some(r) = &self.request_id {
@@ -81,28 +94,33 @@ impl Notify {
             Some(IpAddr::V6(a)) => enc_kv(&mut p, "src-ip", &Value::Ipv6(a)),
             None => {}
         }
-        let ce = |e: &String| ("content-encoding".to_string(), Value::Str(e.clone()));
+        let kvl = |h: &[(String, String)]| {
+            let e = h.iter().map(|(k, v)| (k.clone(), Value::Str(v.clone())));
+            Value::Kvl(e.collect())
+        };
+        let ce = |e: &String| ("content-encoding".to_string(), e.clone());
+        let ces: Vec<(String, String)> = self.ces.iter().map(ce).collect();
         if self.ces_split {
-            enc_kv(&mut p, "headers", &Value::Kvl(Vec::new()));
-            for e in &self.ces {
-                enc_kv(&mut p, "headers", &Value::Kvl(vec![ce(e)]));
+            enc_kv(&mut p, "headers", &kvl(&self.res_headers));
+            for e in &ces {
+                enc_kv(&mut p, "headers", &kvl(std::slice::from_ref(e)));
             }
         } else {
             enc_kv(
                 &mut p,
                 "headers",
-                &Value::Kvl(self.ces.iter().map(ce).collect()),
+                &kvl(&[&self.res_headers[..], &ces].concat()),
             );
         }
         if let Some(ct) = &self.ct {
             enc_kv(&mut p, "content-type", &Value::Str(ct.clone()));
         }
-        let rh = self
-            .req_headers
-            .iter()
-            .map(|(k, v)| (k.clone(), Value::Str(v.clone())))
-            .collect();
-        enc_kv(&mut p, "req-headers", &Value::Kvl(rh));
+        if let Some(n) = self.content_length {
+            enc_kv(&mut p, "content-length", &Value::Uint(n));
+        }
+        if let Some(rh) = &self.req_headers {
+            enc_kv(&mut p, "req-headers", &kvl(rh));
+        }
         p
     }
 
@@ -155,27 +173,50 @@ pub fn pm_watch_action(action: Action) -> (Watch, Receiver<String>) {
     (w.with_action(action), rx)
 }
 
-/// The next event: one line, valid JSON.
+/// The next event: one line, valid JSON, a `transaction` object.
 pub fn event(rx: &Receiver<String>) -> serde_json::Value {
-    let line = rx.try_recv().expect("event");
+    event_of(&rx.try_recv().expect("event"))
+}
+
+/// Event `line` parsed, after checking it is one line (no raw U+0085,
+/// U+2028 or U+2029 either: some JSON-lines readers split on them).
+pub fn event_of(line: &str) -> serde_json::Value {
     assert!(
-        !line.contains('\n') && !line.contains('\r'),
+        !line.contains(['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}']),
         "one line: {line:?}"
     );
-    let v = serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line:?}"));
-    // the line is what serializing its own parse writes: keys sorted, the
-    // same escapes (ts aside: parsing a float may round its last digit)
-    assert_eq!(ts_masked(&json_line(&v)), ts_masked(&line));
+    let v: serde_json::Value =
+        serde_json::from_str(line).unwrap_or_else(|e| panic!("{e}: {line:?}"));
+    assert!(v["transaction"].is_object(), "{line}");
+    assert_eq!(v.as_object().unwrap().len(), 1, "{line}");
     v
 }
 
-/// An event `line` with the value of `ts` replaced by `TS`, after
-/// checking it is a number.
-pub fn ts_masked(line: &str) -> String {
-    let at = line.find(",\"ts\":").expect("ts") + 6;
-    let end = at + line[at..].find(',').expect("a key after ts");
-    assert!(line[at..end].parse::<f64>().unwrap() > 1.0e9, "{line}");
-    format!("{}TS{}", &line[..at], &line[end..])
+/// The value at `path` (`/`-separated, array indexes as numbers) under
+/// the event's `transaction`; `Null` when absent.
+pub fn at<'a>(e: &'a serde_json::Value, path: &str) -> &'a serde_json::Value {
+    static NULL: serde_json::Value = serde_json::Value::Null;
+    e.pointer(&format!("/transaction/{path}")).unwrap_or(&NULL)
+}
+
+/// The first line that matched: `messages[0].message`.
+pub fn matched(e: &serde_json::Value) -> &serde_json::Value {
+    at(e, "messages/0/message")
+}
+
+/// Assert event `e`'s `time_stamp` has ctime's form
+/// (`Tue Dec 15 13:27:25 2026`).
+pub fn assert_time_stamp(e: &serde_json::Value) {
+    let ts = at(e, "time_stamp").as_str().expect("time_stamp");
+    let f: Vec<&str> = ts.split_whitespace().collect();
+    assert!(
+        ts.len() == 24
+            && f.len() == 5
+            && f[3].len() == 8
+            && f[3].split(':').count() == 3
+            && f[4].parse::<u32>().is_ok_and(|y| y > 2000),
+        "{ts}"
+    );
 }
 
 /// Drive a sink like the SDK: BODY frames of `size`, then finish with the
@@ -267,11 +308,27 @@ fn drive_held_iter<'a>(
     (n, Held::Finish(s.finish(false)))
 }
 
-/// Assert event `e`'s `mode` and `action`.
+/// Assert event `e`'s `mode` and `action`, and the ModSecurity fields
+/// that go with them: a deny (a held response under `--action deny`)
+/// is `secrules_engine` `On` and `is_interrupted`; anything else, a tap
+/// under `--action deny` included, is `DetectionOnly` and not
+/// interrupted.
 pub fn assert_mode_action(e: &serde_json::Value, mode: &str, action: &str) {
     assert_eq!(
-        (e["mode"].as_str(), e["action"].as_str()),
+        (
+            at(e, "leak_watch/mode").as_str(),
+            at(e, "leak_watch/action").as_str()
+        ),
         (Some(mode), Some(action)),
+        "{e}"
+    );
+    let deny = action == "deny";
+    assert_eq!(
+        (
+            at(e, "producer/secrules_engine").as_str(),
+            at(e, "is_interrupted").as_bool()
+        ),
+        (Some(if deny { "On" } else { "DetectionOnly" }), Some(deny)),
         "{e}"
     );
 }

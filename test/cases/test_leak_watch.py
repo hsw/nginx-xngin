@@ -208,14 +208,56 @@ def _start(stack, tmp_path, binary, be, flag, text, extra=(), wrap=(),
     return s, ev
 
 
+def _header(headers, name):
+    """the value of `name` (lower case) in an event's headers object,
+    whose names keep the spelling nginx sent; None without it"""
+    for k, v in (headers or {}).items():
+        if k.lower() == name:
+            return v
+    return None
+
+
+def _event(rec):
+    """the fields of an event the tests check, read from its ModSecurity
+    v3 audit-log record (the leak_watch README, "Events"), whose shape
+    is checked on the way: `matched` is the first matched list line,
+    `rules` the ruleIds of every one; `host`, `ct` and
+    `encoding` are "" without one, `x_request_id` and `client_ip`
+    absent; the `transaction.leak_watch` fields as they are"""
+    assert list(rec) == ["transaction"], rec
+    t = rec["transaction"]
+    req, res, lw, msgs = (t["request"], t["response"], t["leak_watch"],
+                          t["messages"])
+    assert msgs and t["producer"]["connector"] == "xngin", t
+    for m in msgs:
+        d = m["details"]
+        assert d["ruleId"] == d["lineNumber"] and d["ruleId"].isdigit(), m
+    deny = lw["action"] == "deny"
+    assert t["is_interrupted"] is deny, t
+    assert t["producer"]["secrules_engine"] == \
+        ("On" if deny else "DetectionOnly"), t
+    e = {"uri": req["uri"], "method": req["method"],
+         "host": req.get("hostname", ""), "status": res["http_code"],
+         "ct": _header(res.get("headers"), "content-type") or "",
+         "matched": msgs[0]["message"],
+         "rules": [m["details"]["ruleId"] for m in msgs], **lw}
+    if "client_ip" in t:
+        e["client_ip"] = t["client_ip"]
+    rid = _header(req.get("headers"), "x-request-id")
+    if rid is not None:
+        e["x_request_id"] = rid
+    return e
+
+
 def _events(ev, n, timeout=5.0):
     """the complete event lines (ending in a newline) once there are `n`
-    (or at the timeout), each one parsed: a line that is not JSON fails"""
+    (or at the timeout), each one read with _event: a line that is not
+    JSON, or not an event record, fails"""
     end = time.time() + timeout
     out = []
     while time.time() < end:
         if ev.exists():
-            out = [json.loads(line) for line in
+            out = [_event(json.loads(line)) for line in
                    ev.read_text().splitlines(keepends=True)
                    if line.endswith("\n")]
             if len(out) >= n:
@@ -319,7 +361,8 @@ def test_pm_hits_in_every_encoding(stack, tmp_path, leak_watch_bin,
             assert e["client_ip"] == "127.0.0.1"
             assert e["status"] == 200
             assert e["method"] == "GET"
-            assert "rule" not in e and "msg" not in e
+            # the list's lines 2 and 3 (line 1 is a comment)
+            assert e["rules"] == [{sql: "2", tb: "3"}[e["matched"]]], e
             if e["uri"] == "/w/plain":
                 assert "x_request_id" not in e, e
             else:
@@ -587,6 +630,7 @@ def _check(sock_dir, binary, *args, **kw):
 
 _CHECK_OK = re.compile(r"leak_watch: config ok: (\d+) (pm|re) patterns, "
                        r"window (\d+)(, (packed|automaton) searcher)?"
+                       r", context (\d+)"
                        r"(; events: a FIFO, a start waits for a reader)?\n")
 
 
@@ -611,7 +655,8 @@ def test_check_config(tmp_path, sock_dir, leak_watch_bin):
     # the packed searcher depends on the CPU
     assert m.group(1, 2, 3) == ("2", "pm", str(len(
         "Traceback (most recent call last)") - 1)), m.group(0)
-    assert m.group(5) in ("packed", "automaton") and not m.group(6), m[0]
+    assert m.group(5) in ("packed", "automaton") and not m.group(7), m[0]
+    assert m.group(6) == "4096", m[0]
     m = _check_ok(_check(sock_dir, leak_watch_bin, "--re-file", str(re_ok),
                          "--re-icase", "--threads", "3"))
     assert m.group(1, 2) == ("2", "re") and not m.group(4), m.group(0)
@@ -650,7 +695,7 @@ def test_check_config(tmp_path, sock_dir, leak_watch_bin):
     t0 = time.monotonic()
     m = _check_ok(_check(sock_dir, leak_watch_bin, "--pm-file", str(pm),
                          "--events", str(fifo)))
-    assert m.group(6) and time.monotonic() - t0 < 3, m.group(0)
+    assert m.group(7) and time.monotonic() - t0 < 3, m.group(0)
     # nor opens it: a reader waiting in its open for a writer (a
     # shipper's `cat`) goes on waiting, and would read an end of file
     # after a write end opened and closed
@@ -945,7 +990,7 @@ def test_stop_writes_every_queued_event(stack, tmp_path, leak_watch_bin,
         lines = _read_all(rd).decode().splitlines()
         assert proc.wait(timeout=10) == 0
         assert len(lines) == n, len(lines)
-        assert all(json.loads(x)["matched"] == "SQL syntax error"
+        assert all(_event(json.loads(x))["matched"] == "SQL syntax error"
                    for x in lines)
         # nothing lost: no warning
         assert "events lost" not in _log(s), _log(s)
@@ -1119,7 +1164,7 @@ def test_sighup_reopens_events(stack, tmp_path, leak_watch_bin):
         assert ev.exists(), "no new events file after SIGHUP"
         assert raw_get(s.listen_port, "/w/b", headers=HOST)[0] == 200
         assert [e["uri"] for e in _events(ev, 1)] == ["/w/b"]
-        assert [json.loads(x)["uri"] for x in
+        assert [_event(json.loads(x))["uri"] for x in
                 old.read_text().splitlines()] == ["/w/a"]
         assert s.agents[0].proc.poll() is None
         assert "metrics on " not in _log(s), _log(s)
@@ -1197,7 +1242,7 @@ def test_sighup_moves_events_a_flush_could_not_write(stack, tmp_path,
         line = head + ev.read_bytes()
         assert line.count(b"\n") == 1 and line.endswith(b"\n"), \
             (line[:300], _log(s)[-2000:])
-        assert json.loads(line)["uri"] == "/w/a"
+        assert _event(json.loads(line))["uri"] == "/w/a"
         st = _wait_stats(s, {"write_errors": 2})
         assert st["write_errors"] == 2, st
         assert "did not flush; writing them to the new file" in \
@@ -1210,7 +1255,7 @@ def test_sighup_moves_events_a_flush_could_not_write(stack, tmp_path,
         while time.time() < end and ev.read_bytes().count(b"\n") < 2:
             time.sleep(0.05)
         rest = ev.read_bytes()[len(line) - room:]
-        assert json.loads(rest)["uri"] == "/w/b", rest[:300]
+        assert _event(json.loads(rest))["uri"] == "/w/b", rest[:300]
         st = _wait_stats(s, {"hits": 2})
         assert (st["write_errors"], st["hits"]) == (2, 2), st
         assert proc.poll() is None
@@ -1500,7 +1545,7 @@ def test_sighup_reloads_the_list(stack, tmp_path, leak_watch_bin):
         assert (st["responses"], st["hits"]) == (4, 2), st
         assert [(e["uri"], e["matched"]) for e in _events(ev, 1)] \
             == [("/w/new", "new leak phrase")]
-        assert [json.loads(x)["uri"] for x in
+        assert [_event(json.loads(x))["uri"] for x in
                 old.read_text().splitlines()] == ["/w/sql"]
         log = _log(s)
         assert log.count("leak_watch: reloaded") == 1, log
@@ -1686,7 +1731,8 @@ def test_event_write_fails_with_stderr_broken(stack, tmp_path,
     file takes writes again the next hit's event lands there. A stop
     while writes fail again exits 0 at once: a failed write is counted,
     it does not hold the writer up"""
-    cap = 4096
+    # room for two events: each holds the ~3 KB page as --context
+    cap = 16384
     routes = {u: _route("text/html", _page(b"SQL syntax error"))
               for u in ("/a", "/b", "/c")}
     be = Backend(routes)
