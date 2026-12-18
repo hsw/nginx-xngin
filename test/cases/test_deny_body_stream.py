@@ -52,11 +52,12 @@ def _rules(behavior, verdict=None, early=False):
 
 
 def _stack(stack, behavior, verdict=None, fail="close", extra="",
-           loc_blocks=PLAIN, early=False, **kw):
+           loc_blocks=PLAIN, early=False, body_inspect=True, **kw):
+    if body_inspect:
+        extra = "xngin_body_inspect on; " + extra
     return stack(agents_rules=[_rules(behavior, verdict, early)],
                  fail=fail, loglevel="info", loc_blocks=loc_blocks,
-                 loc_extra="xngin_body_inspect on; " + extra,
-                 **kw).start()
+                 loc_extra=extra, **kw).start()
 
 
 def _send(s, method):
@@ -178,10 +179,12 @@ FAILS = {
 @pytest.mark.parametrize("how", list(FAILS))
 def test_failed_deny_page_answers_bare_status(stack, how, fail):
     behavior, err, kw, extra = FAILS[how]
-    s = _stack(stack, behavior, fail=fail, extra=extra, **kw)
+    s = _stack(stack, behavior, verdict=_deny_mixed(), fail=fail,
+               extra=extra, **kw)
     h0 = hits(s)
-    st, _, body = _send(s, "POST")
+    st, hdrs, body = _send(s, "POST")
     _bare_deny(s, st, body, err, h0)
+    _entity_stripped(hdrs)
     if how == "verdict2":
         assert "during a streamed replacement" in s.error_log()
     _no_alerts(s)
@@ -612,7 +615,8 @@ def _h2_mods():
 
 class _H2c:
     """an h2c client conn to 127.0.0.1:port; pump() collects each
-    stream's response in resp[sid] = {headers, body, done}"""
+    stream's response in resp[sid] = {headers, body, done} (and
+    trailers, when a stream has them)"""
 
     def __init__(self, port):
         h2c, h2cfg, self.ev = _h2_mods()
@@ -644,6 +648,8 @@ class _H2c:
                                          {"body": b"", "done": False})
                 if isinstance(ev, ev_.ResponseReceived):
                     r["headers"] = dict(ev.headers)
+                elif isinstance(ev, ev_.TrailersReceived):
+                    r["trailers"] = dict(ev.headers)
                 elif isinstance(ev, ev_.DataReceived):
                     r["body"] += ev.data
                     self.conn.acknowledge_received_data(
@@ -789,19 +795,21 @@ RES_BLOCKS = (PLAIN
               + 'location = /next { return 200 "SECOND\\n"; }\n')
 
 
-def _res_rules(behavior, verdict=None, early=False):
+def _res_rules(behavior, verdict=None, early=False, default=None):
     """a response deny (page) for /r; *early*: the stub answers on the
-    NOTIFY, before the body"""
+    NOTIFY, before the body; *default*: the request verdict"""
     if early:
         behavior = dict(behavior, early=True)
-    return rules(res_rules=[{"match": {"uri_contains": "/r"},
+    return rules(default=default,
+                 res_rules=[{"match": {"uri_contains": "/r"},
                              "verdict": verdict or _deny(),
                              "behavior": behavior}])
 
 
 def _res_stack(stack, behavior, verdict=None, fail="close", extra="",
-               loc_blocks=RES_BLOCKS, **kw):
-    return stack(agents_rules=[_res_rules(behavior, verdict)], fail=fail,
+               loc_blocks=RES_BLOCKS, default=None, **kw):
+    return stack(agents_rules=[_res_rules(behavior, verdict,
+                                          default=default)], fail=fail,
                  loglevel="info", loc_blocks=loc_blocks,
                  loc_extra="xngin_response on; " + extra, **kw).start()
 
@@ -969,9 +977,11 @@ RES_FAILS["over-cap"] = ({"stream_body_size": PAGE_LEN}, "repl", {},
 @pytest.mark.parametrize("how", list(RES_FAILS))
 def test_res_failed_deny_page_answers_bare_status(stack, how, fail):
     behavior, err, kw, extra = RES_FAILS[how]
-    s = _res_stack(stack, behavior, fail=fail, extra=extra, **kw)
+    s = _res_stack(stack, behavior, verdict=_deny_mixed(), fail=fail,
+                   extra=extra, **kw)
     st, hdrs, body = s.request("/r")
     _res_bare(s, st, hdrs, body, err)
+    _entity_stripped(hdrs)
     if how == "verdict2":
         assert "during a streamed replacement" in s.error_log()
     _no_alerts(s)
@@ -1645,6 +1655,8 @@ MIXED_HDRS = {"Content-Encoding": "gzip",
               "Content-Type": "application/x-block-page",
               "ETag": '"blockpage-v1"',
               "Cache-Control": "no-store",
+              "WWW-Authenticate": 'Basic realm="xngin"',
+              "Set-Cookie": "sid=deadbeef",
               "X-Block-Reason": "waf-rules"}
 
 
@@ -1659,6 +1671,8 @@ def _entity_stripped(hdrs):
     assert "etag" not in hl, hdrs
     assert hl.get("content-type") != "application/x-block-page", hdrs
     assert hl.get("cache-control") == "no-store", hdrs
+    assert hl.get("www-authenticate") == 'Basic realm="xngin"', hdrs
+    assert hl.get("set-cookie") == "sid=deadbeef", hdrs
     assert hl.get("x-block-reason") == "waf-rules", hdrs
 
 
@@ -1727,9 +1741,7 @@ def test_res_empty_deny_page_strips_entity_headers(stack):
 
 def test_ssi_include_failed_deny_page_is_bare(stack, tmp_path):
     """a failed deny page for an SSI include: the bare deny answer
-    stands in for the include.  The entity strip on a subrequest copies
-    the entries it keeps into a fresh array rather than compacting in
-    place — a shared array must survive unmutated"""
+    stands in for the include"""
     www = tmp_path / "www" / "page"
     www.mkdir(parents=True)
     (www / "s.html").write_text(
