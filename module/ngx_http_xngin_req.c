@@ -299,6 +299,30 @@ ngx_http_xngin_req_ja4h(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
 }
 
 
+/* the host nginx routed the request by, as $host returns it: the
+   absolute-form authority or the Host header (headers_in.server is
+   lower-cased, without port and trailing dot), else the matched
+   server's first server_name as nginx stores it (the default one is
+   ""), so the agent rules on the key nginx matched server names
+   against — not necessarily a name of the server that serves it (no
+   match: the default server; xngin_var $server_name names that one).
+   An earlier chain step's hdr-set host rewrote headers_in.server.
+   Subrequests share headers_in: they report the main request's host */
+static void
+ngx_http_xngin_routed_host(ngx_http_request_t *r, ngx_str_t *host)
+{
+    ngx_http_core_srv_conf_t  *cscf;
+
+    if (r->headers_in.server.len) {
+        *host = r->headers_in.server;
+        return;
+    }
+
+    cscf = ngx_http_get_module_srv_conf(r, ngx_http_core_module);
+    *host = cscf->server_name;
+}
+
+
 static ngx_uint_t
 ngx_http_xngin_notify_has_h3fp(ngx_http_request_t *r)
 {
@@ -316,7 +340,7 @@ ngx_http_xngin_build_notify(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
 {
     struct sockaddr        *sa;
     ngx_http_xngin_loc_conf_t *lcf;
-    ngx_str_t                  scheme;
+    ngx_str_t                  scheme, host;
     unsigned                   h3fp_dropped = 0;
 
     /* message name */
@@ -348,10 +372,9 @@ ngx_http_xngin_build_notify(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
                        r->method_name.data, r->method_name.len);
     ngx_xnap_wbuf_kv_str(wb, "scheme", scheme.data, scheme.len);
 
-    if (r->headers_in.host) {
-        ngx_xnap_wbuf_kv_str(wb, "host",
-                             r->headers_in.host->value.data,
-                             r->headers_in.host->value.len);
+    ngx_http_xngin_routed_host(r, &host);
+    if (host.len) {
+        ngx_xnap_wbuf_kv_str(wb, "host", host.data, host.len);
     }
 
     if (r != r->main || r->internal || !r->valid_unparsed_uri) {
@@ -998,7 +1021,7 @@ ngx_http_xngin_notify_bound(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
     ngx_uint_t                 i;
     ngx_http_xngin_loc_conf_t *lcf;
     ngx_http_xngin_named_cv_t *v;
-    ngx_str_t                 *vals;
+    ngx_str_t                 *vals, host;
     size_t                     bound = 1024;   /* fixed fields + TLS strings */
     size_t                     opt = 0;
 
@@ -1027,10 +1050,8 @@ ngx_http_xngin_notify_bound(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
     } else {
         bound += r->unparsed_uri.len;
     }
-    bound += r->method_name.len + r->schema.len;
-    if (r->headers_in.host) {
-        bound += r->headers_in.host->value.len;
-    }
+    ngx_http_xngin_routed_host(r, &host);
+    bound += r->method_name.len + r->schema.len + host.len;
 
     bound += ngx_http_xngin_headers_bound(&r->headers_in.headers, lcf,
                  resp ? 0 : ngx_http_xngin_req_hdr_coding(lcf));

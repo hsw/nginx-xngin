@@ -88,11 +88,11 @@ defaults.
 
 ## Telling the agent which policy applies
 
-Every NOTIFY already carries `method`, `scheme`, `host` (the client
-Host header), `uri`, `http-version`, `headers`, `src-ip`/`src-port`,
-`dst-ip`/`dst-port`, `tls`, `tls-version`, `sni`, `alpn`, `ja4`,
-`ch-raw`, `request-id`, and `body-len`/`body-truncated`. Two ways for
-the agent to pick a ruleset:
+Every NOTIFY already carries `method`, `scheme`, `host` (the host
+nginx routes by, `$host`), `uri`, `http-version`, `headers`,
+`src-ip`/`src-port`, `dst-ip`/`dst-port`, `tls`, `tls-version`, `sni`,
+`alpn`, `ja4`, `ch-raw`, `request-id`, and `body-len`/`body-truncated`.
+Two ways for the agent to pick a ruleset:
 
 1. **Key off `host`/`sni` directly.** Works out of the box, but both
    are client-controlled wire values — fine for routing, weak as a
@@ -235,10 +235,14 @@ xngin_agent_group tenant-c {
   one `xngin_var` replaces the parent's whole var list; same for
   `xngin_group` steps and the header include/exclude lists. Repeat the
   shared bits in the child or factor them into an `include` file.
-- **`host` is the client's Host header**, not the matched
-  `server_name` — a request with `Host: a.example.com` lands on the
-  default server if no vhost matches. Use an `xngin_var` token, not the
-  wire `host`, when the policy choice must be trustworthy.
+- **`host` is the client's name for the vhost**, not the matched
+  `server_name`: the value of `$host` (the absolute-form authority,
+  else the Host header, lower-cased, without port and trailing dot;
+  the server's first `server_name` only when the request has neither).
+  A request with `Host: a.example.com` lands on the default server if
+  no vhost matches, and the agent still sees `a.example.com`. Use an
+  `xngin_var` token, not the wire `host`, when the policy choice must
+  be trustworthy.
 - **Slow-agent blast radius is per-group, not per-vhost.** Vhosts
   sharing a group share its conns; a stalled agent affects them all.
   `xngin_timeout`/`xngin_fail` bound the decision-side damage.
