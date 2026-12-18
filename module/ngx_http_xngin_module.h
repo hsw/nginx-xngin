@@ -1255,7 +1255,8 @@ void        ngx_http_xngin_ja4_ensure(ngx_connection_t *c,
 /* ---------- h2/h3 fingerprint ---------- */
 
 ngx_int_t   ngx_http_xngin_h2fp_init(ngx_cycle_t *cycle);
-void        ngx_http_xngin_h2fp_attach(ngx_connection_t *c);
+void        ngx_http_xngin_h2fp_attach(ngx_connection_t *c,
+                ngx_uint_t proxy);
 void        ngx_http_xngin_h2fp_ssl_hook(ngx_connection_t *c);
 ngx_str_t  *ngx_http_xngin_h2fp_get(ngx_connection_t *c);
 ngx_str_t  *ngx_http_xngin_h3fp_get(ngx_connection_t *c);

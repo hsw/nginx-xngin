@@ -197,3 +197,70 @@ def test_header_block_over_4k_across_continuation(stack):
     assert cut < 4096 < len(head) and len(flight) < 8192
     out = _exchange(s, [flight])
     _check(s, out, "/big", order=order, args=args)
+
+
+PPV1 = b"PROXY TCP4 127.0.0.1 127.0.0.1 12345 80\r\n"
+
+
+def _ppv2():
+    src = socket.inet_aton("127.0.0.1")
+    dst = socket.inet_aton("127.0.0.1")
+    addrs = src + dst + (12345).to_bytes(2, "big") + (80).to_bytes(2, "big")
+    return (b"\r\n\r\n\0\r\nQUIT\n" + b"\x21\x11"
+            + len(addrs).to_bytes(2, "big") + addrs)
+
+
+def _proxy_exchange(port, header, path, split):
+    """one h2c request behind a PROXY header; `split` separates the
+    transport header and the h2 opening flight by a short delay"""
+    sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        flight = _opening([h2.frame(h2.HEADERS, 0x5, 3, _block(path))])
+        if split:
+            sock.sendall(header)
+            time.sleep(0.1)
+            sock.sendall(flight)
+        else:
+            sock.sendall(header + flight)
+        return h2.read_answer(sock)
+    finally:
+        sock.close()
+
+
+def test_h2c_proxy_protocol(stack):
+    """h2c prior-knowledge behind PROXY protocol v1/v2: the transport
+    header is not part of the h2 fingerprint preface, whether nginx's
+    first application read also carries h2 bytes or not"""
+    port = stacklib.free_port()
+
+    def blocks(s):
+        return (f"\n    server {{\n"
+                f"        listen 127.0.0.1:{port} proxy_protocol;\n"
+                f"        http2 on;\n"
+                f"        xngin_h2_inspect on;\n"
+                f"        access_log logs/h2proxy.log h2fp;\n"
+                f"        location / {{ return 200; }}\n"
+                f"    }}\n")
+
+    s = stack(agents_rules=[ALLOW],
+              main_extra="log_format h2fp '$uri $status $xngin_h2fp';",
+              server_blocks=blocks).start()
+
+    cases = [
+        ("/v1-combined", PPV1, False),
+        ("/v1-split", PPV1, True),
+        ("/v2-combined", _ppv2(), False),
+        ("/v2-split", _ppv2(), True),
+    ]
+    for path, header, split in cases:
+        out = _proxy_exchange(port, header, path, split)
+        assert _served(out), (path, out[:200])
+
+    want = h2.akamai_fp(SETTINGS, WINDOW, [], ORDER)
+    log = s.wait_log(
+        lambda text: all(stacklib.uri_lines(text, path)
+                         for path, _, _ in cases),
+        name="h2proxy.log")
+    for path, _, _ in cases:
+        assert stacklib.uri_lines(log, path) == [f"{path} 200 {want}"], log

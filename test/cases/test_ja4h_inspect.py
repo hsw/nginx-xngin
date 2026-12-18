@@ -7,6 +7,8 @@ both; $xngin_ja4h computes on read either way.
 import socket
 import time
 
+import pytest
+
 import ja4h
 import stacklib
 
@@ -168,3 +170,29 @@ def test_ja4h_var_without_xngin_ctx(stack):
     status, _ = get("/x")
     assert status == "HTTP/1.1 200 OK", status
     assert _notify_for(s.agents[0], "/x").get("ja4h") == want
+
+
+@pytest.mark.skipif(not stacklib.HAVE_AUTH,
+                    reason="nginx built without auth_request")
+def test_ja4h_var_auth_request_uses_main_request(stack):
+    """an auth_request subrequest reading $xngin_ja4h first must not
+    leave its synthetic GET in the main POST's cached fingerprint"""
+    s = stack(agents_rules=[ALLOW],
+              main_extra="log_format ja4hlog '$xngin_ja4h';",
+              loc_blocks="""
+        location = /auth {
+            internal;
+            set $sub $xngin_ja4h;
+            return 204;
+        }
+        location = /authed {
+            auth_request /auth;
+            access_log logs/ja4h.log ja4hlog;
+            proxy_pass http://backend;
+        }
+    """).start()
+
+    st, _, _ = s.request("/authed", method="POST", data=b"x")
+    assert st == 200
+    log = s.wait_log(lambda text: bool(text.strip()), name="ja4h.log")
+    assert log.strip().startswith("po11"), log
