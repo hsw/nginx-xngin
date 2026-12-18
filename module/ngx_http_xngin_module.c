@@ -2476,7 +2476,8 @@ typedef struct {
 static ngx_str_t  ngx_http_xngin_fault_sites[] = {
     [XNGIN_FAULT_PKT_RESERVE] = ngx_string("pkt_reserve"),
     [XNGIN_FAULT_CONN_QUEUE] = ngx_string("conn_queue"),
-    [XNGIN_FAULT_CONN_QUEUE_REF] = ngx_string("conn_queue_ref")
+    [XNGIN_FAULT_CONN_QUEUE_REF] = ngx_string("conn_queue_ref"),
+    [XNGIN_FAULT_CACHE_TAIL] = ngx_string("cache_tail")
 };
 
 
@@ -2751,8 +2752,12 @@ ngx_http_xngin_redirected_own_resp(ngx_http_request_t *r)
    ngx_http_internal_redirect() zeroes r->ctx, so a hop after the
    verdict (try_files, error_page) loses the agent's res-hdr ops and
    res-body.  The payloads themselves live on r->pool already — this
-   node only keeps a findable copy of the pointers. */
+   node only keeps a findable copy of the pointers.  Nodes key on the
+   request, not the pool: a subrequest shares its parent's pool but is
+   a distinct r, so it neither adopts nor overwrites the main request's
+   ops (a hop keeps the same r and finds its own node again). */
 typedef struct {
+    ngx_http_request_t       *r;
     ngx_array_t              *res_hdr_set;
     ngx_array_t              *res_hdr_unset;
     ngx_str_t                 res_body;
@@ -2770,11 +2775,15 @@ ngx_http_xngin_persist_noop(void *data)
 static ngx_http_xngin_persist_t *
 ngx_http_xngin_persist_find(ngx_http_request_t *r)
 {
-    ngx_pool_cleanup_t *cln;
+    ngx_pool_cleanup_t        *cln;
+    ngx_http_xngin_persist_t  *p;
 
     for (cln = r->pool->cleanup; cln; cln = cln->next) {
         if (cln->handler == ngx_http_xngin_persist_noop) {
-            return cln->data;
+            p = cln->data;
+            if (p->r == r) {
+                return p;
+            }
         }
     }
     return NULL;
@@ -2799,6 +2808,7 @@ ngx_http_xngin_persist_save(ngx_http_request_t *r,
         if (cln == NULL) {
             return;
         }
+        p->r = r;
         cln->handler = ngx_http_xngin_persist_noop;
         cln->data = p;
     }
@@ -2868,6 +2878,10 @@ ngx_http_xngin_ctx_new(ngx_http_request_t *r)
         if (p != NULL) {
             ctx->res_hdr_set = p->res_hdr_set;
             ctx->res_hdr_unset = p->res_hdr_unset;
+            ctx->res_hdr_set_adopted = p->res_hdr_set
+                                       ? p->res_hdr_set->nelts : 0;
+            ctx->res_hdr_unset_adopted = p->res_hdr_unset
+                                         ? p->res_hdr_unset->nelts : 0;
             ctx->res_body = p->res_body;
             ctx->res_body_set = p->res_body_set;
         }
@@ -2880,6 +2894,19 @@ ngx_http_xngin_ctx_new(ngx_http_request_t *r)
 /* a ctx with no request inspection behind it (a tap, a ban outside
    hold mode): it must not pick up response mutations an earlier hop
    persisted */
+static void
+ngx_http_xngin_ctx_tap_only(ngx_http_xngin_ctx_t *ctx)
+{
+    ctx->res_hdr_set = NULL;
+    ctx->res_hdr_unset = NULL;
+    ctx->res_hdr_set_adopted = 0;
+    ctx->res_hdr_unset_adopted = 0;
+    ngx_str_null(&ctx->res_body);
+    ctx->res_body_set = 0;
+    ctx->tap_only = 1;
+}
+
+
 ngx_http_xngin_ctx_t *
 ngx_http_xngin_tap_ctx_new(ngx_http_request_t *r)
 {
@@ -2890,13 +2917,51 @@ ngx_http_xngin_tap_ctx_new(ngx_http_request_t *r)
         return NULL;
     }
 
-    ctx->res_hdr_set = NULL;
-    ctx->res_hdr_unset = NULL;
-    ngx_str_null(&ctx->res_body);
-    ctx->res_body_set = 0;
-    ctx->tap_only = 1;
+    ngx_http_xngin_ctx_tap_only(ctx);
 
     return ctx;
+}
+
+
+/* the module answers the request itself: no upstream body exists for
+   a verdict's res-body to replace.  Also in the persisted node, so an
+   error_page hop for the answer does not get it back */
+static void
+ngx_http_xngin_res_body_drop(ngx_http_request_t *r,
+    ngx_http_xngin_ctx_t *ctx)
+{
+    ngx_http_xngin_persist_t  *p;
+
+    ngx_str_null(&ctx->res_body);
+    ctx->res_body_set = 0;
+
+    p = ngx_http_xngin_persist_find(r);
+    if (p != NULL) {
+        ngx_str_null(&p->res_body);
+        p->res_body_set = 0;
+    }
+}
+
+
+/* the module answers *status* with nginx's page (or an error_page hop
+   for it), which the header filter still applies ctx's res-hdr ops
+   to: a deny or a redirect keeps the status-level entries, any other
+   status (fail-close, a refusal) none of the representation.  In
+   place, so the persisted ops a hop restores are stripped too */
+void
+ngx_http_xngin_own_answer_strip(ngx_http_request_t *r,
+    ngx_http_xngin_ctx_t *ctx, ngx_int_t status)
+{
+    if (status == ctx->deny_status
+        || ngx_http_xngin_redirect_status(status))
+    {
+        ngx_http_xngin_res_hdr_strip_body(ctx);
+
+    } else {
+        ngx_http_xngin_res_hdr_strip_entity(ctx);
+    }
+
+    ngx_http_xngin_res_body_drop(r, ctx);
 }
 
 
@@ -3130,19 +3195,28 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
         && ngx_http_xngin_ban_check_ip(mmcf, r->connection->sockaddr,
                                        lcf->groups))
     {
+        unsigned  unheld;
+
         /* the 403 page is the module's own answer: never held or
            tapped, here or after an error_page hop (which finds own_resp
            on this ctx's cleanup).  Outside hold mode the ctx carries
            nothing else, like a tap's */
+        unheld = 0;
         if (ctx == NULL) {
-            ctx = (lcf->response == XNAP_RESP_ON)
-                  ? ngx_http_xngin_ctx_new(r)
-                  : ngx_http_xngin_tap_ctx_new(r);
+            ctx = ngx_http_xngin_ctx_new(r);
             if (ctx == NULL) {
                 return NGX_HTTP_INTERNAL_SERVER_ERROR;
             }
+            unheld = (lcf->response != XNAP_RESP_ON);
         }
         ctx->own_resp = 1;
+        /* ops an earlier hop's verdict persisted are not for it; in
+           place, so an error_page hop on from the 403 restores them
+           stripped too */
+        ngx_http_xngin_own_answer_strip(r, ctx, NGX_HTTP_FORBIDDEN);
+        if (unheld) {
+            ngx_http_xngin_ctx_tap_only(ctx);
+        }
         /* finalized as a stock deny is: the special response handler
            discards the unread body after any error_page hop */
         ngx_http_finalize_request(r, NGX_HTTP_FORBIDDEN);
@@ -3170,6 +3244,8 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
         && r->headers_in.content_length_n > (off_t) lcf->body_max)
     {
         ctx->own_resp = 1;
+        ngx_http_xngin_own_answer_strip(r, ctx,
+                                        NGX_HTTP_REQUEST_ENTITY_TOO_LARGE);
         /* as nginx's own 413 for client_max_body_size: the body is
            not invited (no 100 Continue) and is drained */
         r->expect_tested = 1;
@@ -3196,7 +3272,20 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
                location's own step group stored may replay here */
             rc = ngx_http_xngin_cache_lookup(r, ctx, &key,
                                              &lcf->group->name, &cstatus);
+            if (rc == NGX_ERROR) {
+                /* a cached deny that could not be read fails closed:
+                   the 500 is no deny, it keeps none of the
+                   representation an earlier hop's verdict set */
+                ngx_str_set(&ctx->error, "nomem");
+                ctx->own_resp = 1;
+                ctx->status = NGX_HTTP_INTERNAL_SERVER_ERROR;
+                return ngx_http_xngin_terminal(r, ctx);
+            }
             if (rc == NGX_OK) {
+                /* the replayed res-hdr ops survive a later hop as a
+                   live verdict's do (a deny strips them in place) */
+                ngx_http_xngin_persist_save(r, ctx);
+
                 if (cstatus == NGX_DECLINED) {
                     ngx_str_set(&ctx->action, "allow");
                     /* a chunked or undeclared body is read later, by
@@ -3215,15 +3304,11 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
                 ctx->deny_status = cstatus;
                 ctx->own_resp = 1;
                 ctx->status = cstatus;
-                if (ctx->deny_body.len) {
-                    /* cached deny carries its own body — emit and
-                       finalize here; DECLINED would expose it to
-                       try_files fallbacks */
-                    return ngx_http_xngin_terminal(r, ctx);
-                }
-                /* finalized as a live deny without a page is */
-                ngx_http_finalize_request(r, cstatus);
-                return NGX_DONE;
+                /* emit and finalize here as a live deny is, with its
+                   page or the bare status (its replayed body headers
+                   stripped); DECLINED would expose it to try_files
+                   fallbacks */
+                return ngx_http_xngin_terminal(r, ctx);
             }
         }
     }
@@ -3442,6 +3527,8 @@ ngx_http_xngin_advance(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
             }
             ctx->state = XNAP_ST_DONE;
             ctx->status = NGX_HTTP_SERVICE_UNAVAILABLE;
+            /* returned through the phase handler, not terminal */
+            ngx_http_xngin_own_answer_strip(r, ctx, ctx->status);
             return 0;
         }
 
@@ -3617,9 +3704,14 @@ ngx_http_xngin_terminal(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
         r->expect_tested = 1;
         rc = ngx_http_discard_request_body(r);
 
-        if (rc == NGX_OK) {
-            rc = ngx_http_xngin_deny_content(r);
+        if (rc != NGX_OK) {
+            ngx_http_xngin_own_answer_strip(r, ctx, rc);
+            ngx_http_finalize_request(r, rc);
+            return NGX_DONE;
         }
+
+        ngx_http_xngin_res_body_drop(r, ctx);
+        rc = ngx_http_xngin_deny_content(r);
 
     } else {
         /* a bare status is finalized as a stock deny is: the special
@@ -3637,6 +3729,8 @@ ngx_http_xngin_terminal(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
                           "xngin: terminal answer without a status");
             rc = NGX_HTTP_INTERNAL_SERVER_ERROR;
         }
+
+        ngx_http_xngin_own_answer_strip(r, ctx, rc);
     }
 
     ngx_http_finalize_request(r, rc);
@@ -4326,7 +4420,8 @@ ngx_http_xngin_var_h3fp(ngx_http_request_t *r,
 /* var eval without an xngin ctx still gets a per-request cache slot —
    a JA4H costs three SHA-256 digests and log_format can read the var
    several times per request.  Stashed as a marked pool-cleanup node,
-   same pattern as persist_save. */
+   keyed by pool, unlike persist_save's per-request nodes: a
+   subrequest shares the pool and reads the fingerprint cached there. */
 typedef struct {
     ngx_str_t  fp;
     unsigned   done:1;
