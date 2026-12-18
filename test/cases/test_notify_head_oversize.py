@@ -9,8 +9,8 @@ limit; pass skips the step and the request goes on uninspected; an
 async step is shed; trim drops whole `headers` entries, largest
 first, until the NOTIFY fits, flags it `headers-truncated` and names
 them in `headers-dropped` (deny when nothing droppable is left). Each
-case logs one info line naming the conn's cap and group and sets
-`$xngin_error` to `head-oversize`.
+case logs one info line naming the conn's cap, counts once in the
+group's `head_oversize` and sets `$xngin_error` to `head-oversize`.
 Covered in every dispatch caller: the access phase, a chain's next
 step (after a verdict), a request held for a connecting conn, and the
 retries after a timeout and after a lost conn."""
@@ -82,14 +82,21 @@ def _over_lines(s):
     return [ln for ln in s.error_log().splitlines() if OVER in ln]
 
 
+def _head_over(s):
+    """{group: its head_oversize counter}"""
+    return {g["name"]: g["head_oversize"] for g in s.status()["groups"]}
+
+
 def _one_over_line(s, cap, what, group="waf"):
-    """one info line, naming the group"""
+    """one info line, and the group's head_oversize counter at one (no
+    other group counts)"""
     lines = _over_lines(s)
     assert len(lines) == 1, lines
     assert "[info]" in lines[0], lines[0]
     assert f"{OVER} {cap}" in lines[0], lines[0]
     assert what in lines[0], lines[0]
-    assert f'in group "{group}"' in lines[0], lines[0]
+    ho = _head_over(s)
+    assert ho[group] == 1 and sum(ho.values()) == 1, ho
 
 
 def _too_large(st, body):
@@ -157,7 +164,8 @@ def test_async_step_is_shed(stack):
     assert st == 200
     assert _line(s, "/as") == "200 err=head-oversize"
     _one_over_line(s, 16384, "shed")
-    # not counted as a shed of a full or lost conn
+    # counted as a head oversize (its own counter), not as a shed of a
+    # full or lost conn
     assert s.status()["groups"][0]["shed"] == 0
     assert _req_notifies(a) == 0
 
@@ -504,10 +512,12 @@ def test_just_under_cap_is_unaffected(stack, cap, base):
     stacklib.poll(lambda: _req_notifies(a), lambda v: v >= 2, 3.0)
     assert a.fresh_stats()["last_notify_len"] == cap - 7
     assert _line(s, "/u2") == "200 err=-"
+    assert _head_over(s) == {"waf": 0}
     st, _, body = s.request("/u3",
                             headers={"x-pad": "p" * (base + room + 1)})
     _too_large(st, body)
     assert _req_notifies(a) == 2
+    assert _head_over(s) == {"waf": 1}
 
 
 def test_server_level_inherited(stack):
@@ -519,6 +529,31 @@ def test_server_level_inherited(stack):
     assert s.request("/inh", headers=PAD)[0] == 200
     st, _, body = s.request("/deny/x", headers=PAD)
     _too_large(st, body)
+
+
+@pytest.mark.parametrize("policy,want", [
+    ("deny", 400), ("pass", 200), ("trim", 200), ("async", 200)])
+def test_counter_once_per_over_cap_notify(stack, policy, want):
+    """head_oversize rises once per over-cap NOTIFY whatever the policy
+    (a trim that fits counts too); an async step is not also counted in
+    shed. In the status JSON, Prometheus and (on Angie) the API tree"""
+    extra = ("xngin_mode async;" if policy == "async"
+             else f"xngin_head_uninspectable {policy};")
+    s = _stack(stack, [ALLOW], loc_extra=extra, loc_blocks=(
+        "location = /metrics { xngin_status prometheus; }\n"
+        + ("location /api/ { api /status/http/xngin/; }\n"
+           if stacklib.HAVE_API else "")))
+    for i in range(3):
+        st, _, body = s.request(f"/c{i}", headers=PAD3)
+        assert st == want, body[:200]
+    g = s.status()["groups"][0]
+    assert (g["head_oversize"], g["shed"]) == (3, 0), g
+    st, _, body = s.request("/metrics")
+    assert st == 200
+    assert 'xngin_head_oversize_total{group="waf"} 3' in body.decode(), body
+    if stacklib.HAVE_API:
+        st, _, body = s.request("/api/groups/waf/head_oversize")
+        assert (st, json.loads(body)) == (200, 3), body
 
 
 @pytest.mark.parametrize("where,extra,msg", [
@@ -944,5 +979,6 @@ def test_auth_request_subrequest_over_cap(stack):
         "xngin_head_uninspectable pass; proxy_pass http://backend; }\n"))
     assert s.request("/sub/x", headers=SMALL_PAD)[0] == 500
     assert s.request("/subp/x", headers=SMALL_PAD)[0] == 200
-    assert len(_over_lines(s)) == 2, _over_lines(s)
+    ho = _head_over(s)
+    assert ho == {"waf": 2}, ho
     assert _req_notifies(s.agents[0]) == 0

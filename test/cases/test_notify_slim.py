@@ -150,7 +150,8 @@ def test_async_body_slim_over_cap_sends_no_body(stack):
                                   "application/x-www-form-urlencoded"})
     assert st == 200
     _conn_survived(s, a, conns)
-    assert s.status()["groups"][0]["shed"] == 0
+    g = s.status()["groups"][0]
+    assert (g["shed"], g["head_oversize"]) == (0, 1), g
     st = a.fresh_stats()
     assert st["notifies"] == 2                  # /before and /after
     assert st["bodies"] == 0 and st["orphan_bodies"] == 0, st

@@ -469,6 +469,7 @@ GROUP_FAMS = {
     "xngin_shed_total": {None: "shed"},
     "xngin_held_total": {None: "held"},
     "xngin_held_timeout_total": {None: "held_timeout"},
+    "xngin_head_oversize_total": {None: "head_oversize"},
     "xngin_control_dropped_total": {None: "control_dropped"},
     "xngin_tap_total": {("result", "sent"): "tap_sent",
                         ("result", "dropped"): "tap_dropped"},

@@ -75,6 +75,7 @@ COUNTERS = {
     "shed": "shed",
     "held": "held",
     "held_timeout": "held_timeout",
+    "head_oversize": "head_oversize",
     "control_dropped": "control_dropped",
     "taps": {"sent": "tap_sent", "dropped": "tap_dropped"},
     "taps_truncated": {r: f"tap_trunc_{r}"
@@ -992,7 +993,7 @@ def test_template_samples_match_status(stack):
     _, ref, text, ang = _p8s_compare(s, ok=lambda a: _sample(
         a, "xngin_agent_streams", group="waf", agent=addr) == 0)
     # every family has samples here
-    assert set(ang) == set(ref) and len(ref) == 12, text
+    assert set(ang) == set(ref) and len(ref) == 13, text
     assert _sample(ang, "xngin_tap_total", group="waf", result="sent") == 8
     assert _sample(ang, "xngin_tap_truncated_total", group="waf",
                    reason="cap") == 3
@@ -1028,7 +1029,7 @@ def test_template_families_match_status(stack):
         return out
 
     want = meta(ref)
-    assert len(want) == 12, before
+    assert len(want) == 13, before
     assert meta(ang) == want, text
     agents = {dict(k)["agent"] for f, v in ang.items()
               if f.startswith("xngin_agent_") for k in v["samples"]}
@@ -1039,7 +1040,7 @@ def test_template_families_match_status(stack):
     names = re.findall(r"^'?(xngin_\w+)", conf, re.M)
     assert sorted(names) == sorted(want), names
     paths = re.findall(r"path=~(.*?)'?$", conf, re.M)
-    assert len(paths) == 9, paths
+    assert len(paths) == 10, paths
     assert all(p == p.lower() for p in paths), paths
 
 
@@ -1153,7 +1154,7 @@ def test_template_name_limits(stack):
     assert _groups_of(ref) == shown | {*quoted, *slashed}, ref
     assert _groups_of(ang) == shown, text
     assert _groups_of(ang, "xngin_agent_") == shown, text
-    for g, n in ((LONG, 9), ("", 9)):
+    for g, n in ((LONG, 10), ("", 10)):
         fams = {f for f, v in ang.items()
                 for k in v["samples"] if dict(k)["group"] == g}
         assert len(fams) == n, (g, text)

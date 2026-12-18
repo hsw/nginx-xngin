@@ -567,11 +567,19 @@ typedef struct {
                                              conn ready with a free stream
                                              and send-queue room, or the
                                              NOTIFY failed to build or
-                                             queue */
+                                             queue (over the frame cap:
+                                             head_oversize only) */
     ngx_http_xngin_stat_t    held;        /* requests held while no conn
                                              was ready yet */
     ngx_http_xngin_stat_t    held_timeout; /* of them: xngin_timeout ran
                                              out while still held */
+    ngx_http_xngin_stat_t    head_oversize; /* request NOTIFYs still over
+                                             the conn's max-frame-size
+                                             after the slim drops, once
+                                             each whatever
+                                             xngin_head_uninspectable
+                                             did (a trim that fit
+                                             included) */
     ngx_http_xngin_stat_t    tap_sent;    /* async response taps opened */
     /* ... ended LAST|TRUNCATED, one reason each (status prints
        tap_trunc as their sum): */

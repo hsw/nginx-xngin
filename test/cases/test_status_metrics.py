@@ -1079,9 +1079,12 @@ def _metrics_and_json(s, path="/metrics", tries=100):
     pytest.fail("status never stable")
 
 
-GROUP_KEYS = ("shed", "held", "held_timeout", "tap_sent", "tap_dropped",
-              "tap_trunc_cap", "tap_trunc_file", "tap_trunc_queue",
-              "tap_trunc_timeout", "control_dropped")
+GROUP_KEYS = ("shed", "held", "held_timeout", "head_oversize", "tap_sent",
+              "tap_dropped", "tap_trunc_cap", "tap_trunc_file",
+              "tap_trunc_queue", "tap_trunc_timeout", "control_dropped")
+# request headers over a 16 KiB NOTIFY frame cap (within nginx's
+# default large_client_header_buffers)
+HEAD_PAD = {f"x-pad{i}": "p" * 7000 for i in range(3)}
 AGENT_KEYS = ("conns_ready", "conns_down", "streams", "queued_bytes")
 
 
@@ -1102,8 +1105,9 @@ def _busy_stack(stack, tmp_path, main_extra="", locs=""):
     traffic that moves every group counter but tap_trunc_queue, each
     to a value of its own in some group: waf taps sent and truncated
     at the cap, at a file-backed buffer and at xngin_tap_timeout,
-    CONTROL ops over control_rate; requests held in "slow", two of them
-    until xngin_timeout; steps shed and taps dropped in DEAD; "dup"
+    CONTROL ops over control_rate, request NOTIFYs over the frame cap
+    (passed); requests held in "slow", two of them until xngin_timeout;
+    steps shed and taps dropped in DEAD; "dup"
     lists one address twice; a verdict cache with hits 3, misses 4,
     entries 2. /status and /metrics serve xngin_status. Yields (the
     stack, the address "dup" lists)"""
@@ -1143,6 +1147,9 @@ def _busy_stack(stack, tmp_path, main_extra="", locs=""):
                       f"types {{ text/html html; }} {tap} }}\n"
                       f"location /ha/ {{ xngin_timeout 300ms; {held} }}\n"
                       f"location /hb/ {{ xngin_timeout 20s; {held} }}\n"
+                      "location /ho/ { xngin_enable on; xngin_group waf; "
+                      "xngin_head_uninspectable pass; "
+                      "proxy_pass http://backend; }\n"
                       "location /c/ { xngin_enable on; xngin_group waf; "
                       "xngin_cache_key $uri; proxy_pass http://backend; }\n"
                       f"location /shed/ {{ xngin_enable on; "
@@ -1172,6 +1179,10 @@ def _busy_stack(stack, tmp_path, main_extra="", locs=""):
                 + ["/flood"] + ["/c/k1"] * 4 + ["/c/k2"] + ["/c/n"] * 2)
         for p in reqs:
             assert raw_get(s.listen_port, p, timeout=10)[0] == 200, p
+        # ~21 KB of headers: over the waf agent's 16 KiB frame cap
+        for i in range(5):
+            assert raw_get(s.listen_port, "/ho/%d" % i, timeout=10,
+                           headers=HEAD_PAD)[0] == 200, i
         _until(lambda: group_stat(s),
                lambda g: g["tap_sent"] == 11 and g["tap_trunc"] == 6
                and g["control_dropped"] >= 30)
@@ -1197,7 +1208,7 @@ def test_prometheus_matches_json(stack, tmp_path):
 
         gs = _groups(doc)
         assert [gs["waf"][k] for k in GROUP_KEYS[:-1]] == [
-            0, 0, 0, 11, 0, 2, 3, 0, 1], gs["waf"]
+            0, 0, 0, 5, 11, 0, 2, 3, 0, 1], gs["waf"]
         assert (gs[DEAD]["shed"], gs[DEAD]["tap_dropped"]) == (3, 4)
         assert (gs["slow"]["held"], gs["slow"]["held_timeout"]) == (3, 2)
         _assert_tells_apart(list(gs.values()), GROUP_KEYS)

@@ -1510,8 +1510,8 @@ ngx_http_xngin_frame_fits(ngx_http_xngin_conn_t *conn, uint64_t sid,
 
 
 /* once per over-cap NOTIFY, whatever xngin_head_uninspectable did:
-   the info line (pre-trim frame size, the conn's cap, what happened)
-   and $xngin_error */
+   the info line (pre-trim frame size, the conn's cap, what happened),
+   the group's head_oversize counter and $xngin_error */
 static void
 ngx_http_xngin_head_note(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
     ngx_http_xngin_group_t *g, ngx_http_xngin_conn_t *conn, size_t len,
@@ -1524,6 +1524,8 @@ ngx_http_xngin_head_note(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
                   ngx_http_xngin_frame_hdr_len(ctx->stream_id, ctx->frame_id)
                   + len,
                   conn->max_frame, &conn->agent->url_text, &g->name, what);
+
+    (void) ngx_http_xngin_stat_inc(&g->stats->head_oversize);
 
     ngx_str_set(&ctx->error, "head-oversize");
 }
