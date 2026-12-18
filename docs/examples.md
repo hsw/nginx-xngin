@@ -504,7 +504,10 @@ http {
 ```
 
 The request step may use leak_watch's group too: it allows every
-request at its NOTIFY, unscanned, and takes no request body.
+request at its NOTIFY, unscanned, and takes no request body. A request
+head over that agent's frame cap is still denied 400 by default, as
+`xngin_fail open` does not cover it; add `xngin_head_uninspectable
+pass;` when the request step inspects nothing.
 
 Result: under `--action deny` a response whose decoded body contains a
 list entry within the first `--max-decoded` bytes gets the deny status

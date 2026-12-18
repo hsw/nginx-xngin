@@ -103,8 +103,11 @@ or a FoxIO nginx patch (JA4T).
   replay, and optional hash balancing for sticky agent affinity.
   `xngin_fail open|close` (default **closed** → 503) and per-step
   `timeout=`/`fail=`/`mode=` overrides put the degradation policy in
-  your hands. A shared-memory verdict cache (`xngin_cache_key` +
-  agent `cache-ttl`) removes repeat decisions from the wire entirely.
+  your hands; a request head too large for the agent's frame cap is
+  denied 400 whatever `xngin_fail` says (`xngin_head_uninspectable`
+  passes or trims it instead). A shared-memory verdict cache
+  (`xngin_cache_key` + agent `cache-ttl`) removes repeat decisions from
+  the wire entirely.
 - **Privacy controls built in.** `xngin_header_include` /
   `xngin_header_exclude` decide which headers ever cross to an agent
   — `cookie` and `authorization` stay inside nginx unless you say

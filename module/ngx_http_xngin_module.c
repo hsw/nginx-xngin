@@ -32,6 +32,8 @@ static char *ngx_http_xngin_fail_mode(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
 static char *ngx_http_xngin_body_uninspectable(ngx_conf_t *cf,
     ngx_command_t *cmd, void *conf);
+static char *ngx_http_xngin_head_uninspectable(ngx_conf_t *cf,
+    ngx_command_t *cmd, void *conf);
 static char *ngx_http_xngin_res_oversize(ngx_conf_t *cf,
     ngx_command_t *cmd, void *conf);
 static char *ngx_http_xngin_res_range(ngx_conf_t *cf,
@@ -226,6 +228,13 @@ static ngx_command_t ngx_http_xngin_commands[] = {
       ngx_http_xngin_body_uninspectable,
       NGX_HTTP_LOC_CONF_OFFSET,
       offsetof(ngx_http_xngin_loc_conf_t, body_uninspect),
+      NULL },
+
+    { ngx_string("xngin_head_uninspectable"),
+      NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_TAKE1,
+      ngx_http_xngin_head_uninspectable,
+      NGX_HTTP_LOC_CONF_OFFSET,
+      offsetof(ngx_http_xngin_loc_conf_t, head_uninspect),
       NULL },
 
     { ngx_string("xngin_body_replace"),
@@ -569,6 +578,7 @@ ngx_http_xngin_create_loc_conf(ngx_conf_t *cf)
     lcf->ja4h_inspect = NGX_CONF_UNSET;
     lcf->body_max = NGX_CONF_UNSET_SIZE;
     lcf->body_uninspect = NGX_CONF_UNSET_UINT;
+    lcf->head_uninspect = NGX_CONF_UNSET_UINT;
     lcf->body_replace = NGX_CONF_UNSET;
     lcf->upload_drain = NGX_CONF_UNSET;
     lcf->response = NGX_CONF_UNSET_UINT;
@@ -649,6 +659,8 @@ ngx_http_xngin_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
     ngx_conf_merge_size_value(conf->body_max, prev->body_max, 64 * 1024);
     ngx_conf_merge_uint_value(conf->body_uninspect, prev->body_uninspect,
                               XNAP_BODYUNSPEC_DENY);
+    ngx_conf_merge_uint_value(conf->head_uninspect, prev->head_uninspect,
+                              XNAP_HEADUNSPEC_DENY);
     ngx_conf_merge_value(conf->body_replace, prev->body_replace, 1);
     ngx_conf_merge_value(conf->upload_drain, prev->upload_drain, 1);
     ngx_conf_merge_uint_value(conf->response, prev->response,
@@ -1598,6 +1610,31 @@ ngx_http_xngin_body_uninspectable(ngx_conf_t *cf, ngx_command_t *cmd,
 
 
 static char *
+ngx_http_xngin_head_uninspectable(ngx_conf_t *cf, ngx_command_t *cmd,
+    void *conf)
+{
+    ngx_http_xngin_loc_conf_t *lcf = conf;
+    ngx_str_t                 *value = cf->args->elts;
+
+    if (lcf->head_uninspect != NGX_CONF_UNSET_UINT) {
+        return "is duplicate";
+    }
+
+    if (ngx_strcmp(value[1].data, "deny") == 0) {
+        lcf->head_uninspect = XNAP_HEADUNSPEC_DENY;
+    } else if (ngx_strcmp(value[1].data, "pass") == 0) {
+        lcf->head_uninspect = XNAP_HEADUNSPEC_PASS;
+    } else if (ngx_strcmp(value[1].data, "trim") == 0) {
+        lcf->head_uninspect = XNAP_HEADUNSPEC_TRIM;
+    } else {
+        return "expected deny|pass|trim";
+    }
+
+    return NGX_CONF_OK;
+}
+
+
+static char *
 ngx_http_xngin_res_oversize(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 {
     ngx_http_xngin_loc_conf_t *lcf = conf;
@@ -2477,7 +2514,8 @@ static ngx_str_t  ngx_http_xngin_fault_sites[] = {
     [XNGIN_FAULT_PKT_RESERVE] = ngx_string("pkt_reserve"),
     [XNGIN_FAULT_CONN_QUEUE] = ngx_string("conn_queue"),
     [XNGIN_FAULT_CONN_QUEUE_REF] = ngx_string("conn_queue_ref"),
-    [XNGIN_FAULT_CACHE_TAIL] = ngx_string("cache_tail")
+    [XNGIN_FAULT_CACHE_TAIL] = ngx_string("cache_tail"),
+    [XNGIN_FAULT_HEAD_TRIM] = ngx_string("head_trim")
 };
 
 
@@ -3243,15 +3281,7 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
         && !ctx->body_read && r == r->main && r->request_body == NULL
         && r->headers_in.content_length_n > (off_t) lcf->body_max)
     {
-        ctx->own_resp = 1;
-        ngx_http_xngin_own_answer_strip(r, ctx,
-                                        NGX_HTTP_REQUEST_ENTITY_TOO_LARGE);
-        /* as nginx's own 413 for client_max_body_size: the body is
-           not invited (no 100 Continue) and is drained */
-        r->expect_tested = 1;
-        if (ngx_http_discard_request_body(r) != NGX_OK) {
-            r->keepalive = 0;
-        }
+        ngx_http_xngin_own_refusal(r, ctx, NGX_HTTP_REQUEST_ENTITY_TOO_LARGE);
         return NGX_HTTP_REQUEST_ENTITY_TOO_LARGE;
     }
 
@@ -3449,6 +3479,28 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
 }
 
 
+/* the module refuses the request before inspecting it (the up-front
+   413 of xngin_body_uninspectable, the 494 of xngin_head_uninspectable
+   deny): never offered to xngin_response, stripped of the verdict's
+   response ops as every answer of the module's own, and, as nginx's
+   own 413 for client_max_body_size, the body is not invited (no 100
+   Continue) and an unread one is drained now, before the special
+   response handler can follow an error_page hop, so neither the
+   keep-alive conn nor the hop's location (a proxy_pass) gets it.  Also
+   from event context, ahead of resume */
+void
+ngx_http_xngin_own_refusal(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
+    ngx_int_t status)
+{
+    ctx->own_resp = 1;
+    ngx_http_xngin_own_answer_strip(r, ctx, status);
+    r->expect_tested = 1;
+    if (ngx_http_discard_request_body(r) != NGX_OK) {
+        r->keepalive = 0;
+    }
+}
+
+
 /* dispatch + suspend bookkeeping shared by phase handler and body post */
 
 /* walk the step chain from ctx->step: dispatch each step, skipping
@@ -3510,6 +3562,25 @@ ngx_http_xngin_advance(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
 
             ngx_http_xngin_park(ctx, g);
             (void) ngx_http_xngin_stat_inc(&g->stats->held);
+
+        } else if (rc == NGX_DECLINED) {
+            /* the NOTIFY is over the conn's frame cap (dispatch logged
+               it and set $xngin_error): xngin_head_uninspectable
+               decides, not xngin_fail — trim gets here only with
+               nothing droppable left, and denies.  An async step is
+               shed (never counted as a shed of a full or lost conn) */
+            if (ctx->async || lcf->head_uninspect == XNAP_HEADUNSPEC_PASS) {
+                ctx->step++;
+                continue;
+            }
+
+            /* 494 goes out as nginx's "400 Request Header Or Cookie
+               Too Large" */
+            ngx_http_xngin_own_refusal(r, ctx,
+                                       NGX_HTTP_REQUEST_HEADER_TOO_LARGE);
+            ctx->state = XNAP_ST_DONE;
+            ctx->status = NGX_HTTP_REQUEST_HEADER_TOO_LARGE;
+            return 0;
 
         } else if (rc != NGX_OK) {
             ngx_str_set(&ctx->error, "down");

@@ -123,7 +123,8 @@ python3 -m pytest test/cases -q
   body, abort, tap-body or tap-abort), `conn_queue_ref` (the zero-copy
   BODY data frames: a single-buffer request body, a held response;
   same filter), `cache_tail` (cache_lookup's grown staging buffer, an
-  entry tail over 512 bytes). Each fire logs WARN `xngin: fault <site> injected at
+  entry tail over 512 bytes), `head_trim` (the trim allocations of an
+  over-cap request NOTIFY under `xngin_head_uninspectable trim`). Each fire logs WARN `xngin: fault <site> injected at
   hit <n>`: assert it (`stacklib.assert_injected`), or a fault that
   never fired passes; an invalid entry (an empty one too: `,,` or a
   trailing comma) and any past the 8th in the list, valid or not, is
@@ -785,6 +786,12 @@ python3 -m pytest test/cases -q
   pass streams a body_max prefix + LAST|TRUNCATED. Agents with body
   rules must treat `body-truncated`/TRUNCATED as deny — engine-local
   refusals set `own_resp` so xngin_response doesn't re-inspect them.
+- `xngin_head_uninspectable` deny answers 494, not 431: 431 is past
+  `NGX_HTTP_LAST_4XX` (430), so nginx sends it without a reason
+  phrase or page. 494 goes out as nginx's own "400 Request Header Or
+  Cookie Too Large", but `error_page` matches the INTERNAL status:
+  `error_page 494` catches it, `error_page 400` does not (same as
+  nginx's native header limit). Tests assert the 400 status line.
 - stacklib `Stack(root, agents_rules, ...)` takes a list of RULE DICTS —
   a malformed spec (e.g. a tuple) lands in rules.json and the stub's
   `run()` crashes on `rules.get` right after `conns += 1`: stats then

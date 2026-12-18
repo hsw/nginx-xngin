@@ -135,6 +135,14 @@ client ──► nginx worker ──► [access phase] ngx_http_xngin_module
    → same as conn death.
    A streamed deny page under way is never retried and never takes
    the fail policy: its failure answers the bare deny status.
+   A request NOTIFY still over the conn's `max-frame-size` after the
+   slim drops is never sent and never takes the fail policy either:
+   `xngin_head_uninspectable` denies (494), passes, or trims headers
+   (`ngx_http_xngin_head_trim`); dispatch returns `NGX_DECLINED`
+   unless a trim made it fit, in the access phase and on the held and
+   retry paths alike. A deny drains a still-unread body before the
+   answer (`ngx_http_xngin_own_refusal`), so an `error_page` hop never
+   reads it from the client; one already read for inspection stays.
    Request cleanup sends `ABORT` best-effort; a tap at the upstream
    input whose upstream body has ended gets `LAST` there instead (a
    client gone during a cacheable or stored fetch, a Range window, a

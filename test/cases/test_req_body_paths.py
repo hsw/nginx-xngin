@@ -1850,29 +1850,32 @@ def _same_conns(a, before):
     assert after == before, (before, after)
 
 
-def _chain_stack(stack, step1):
+def _chain_stack(stack, step1, extra=""):
     return stack(agents_rules=[CAPPED, DENY_EVIL],
                  extra_groups={"s1": [0], "s2": [1]},
                  loc_group=f"xngin_group s1 {step1};\n"
                            "            xngin_group s2;",
                  timeout="5s", fail="close", loc_blocks=PLAIN,
-                 loc_extra="xngin_body_inspect on; " + BIG_VARS).start()
+                 loc_extra="xngin_body_inspect on; " + BIG_VARS + extra
+                 ).start()
 
 
-def test_chain_step_over_frame_cap_fails_close(stack):
+def test_chain_step_over_frame_cap_denied(stack):
     """Step 1's NOTIFY cannot fit its agent's 4 KiB frame cap, even
-    slim: the step fails locally, inside the phase handler, without
-    sending anything.  Under fail close the request is answered 503 at
-    once, step 2 is never asked, the upstream never sees the request,
-    and step 1's agent conn stays up."""
-    s = _chain_stack(stack, "fail=close")
+    slim: it is resolved locally, inside the phase handler, without
+    sending anything.  xngin_head_uninspectable deny (the default)
+    decides, not the step's fail=open: the request is answered 494
+    (nginx's 400) at once, step 2 is never asked, the upstream never
+    sees the request, and step 1's agent conn stays up."""
+    s = _chain_stack(stack, "fail=open")
     h0 = hits(s)
     conns = [_conn_ids(a) for a in s.agents]
     st, _, _ = _post_inline(s.listen_port, b"harmless")
-    assert st == 503
-    log = s.wait_log("err=down")
+    assert st == 400
+    log = s.wait_log("err=head-oversize")
     assert [ln.split(" rtt=")[0] for ln in log.splitlines()
-            if "err=down" in ln] == ["503 act=- score=0 err=down"], log
+            if "err=head-oversize" in ln] == \
+        ["400 act=- score=0 err=head-oversize"], log
     assert hits(s) == h0
     for a, before in zip(s.agents, conns):
         stats = a.fresh_stats()
@@ -1880,13 +1883,14 @@ def test_chain_step_over_frame_cap_fails_close(stack):
         _same_conns(a, before)
 
 
-def test_chain_step_over_frame_cap_fails_open(stack):
-    """Step 1 fails open the same way: step 2 decides alone.  Its
-    agent gets the NOTIFY (big vars intact) and the whole body, its
-    deny applies, and its allow passes the body upstream; step 1's
-    agent gets nothing and its conn stays up.  $xngin_error keeps the
-    failed step's down."""
-    s = _chain_stack(stack, "fail=open")
+def test_chain_step_over_frame_cap_passed(stack):
+    """xngin_head_uninspectable pass skips step 1 the same way, even
+    under its fail=close: step 2 decides alone.  Its agent gets the
+    NOTIFY (big vars intact) and the whole body, its deny applies, and
+    its allow passes the body upstream; step 1's agent gets nothing and
+    its conn stays up.  $xngin_error keeps step 1's head-oversize."""
+    s = _chain_stack(stack, "fail=close",
+                     " xngin_head_uninspectable pass;")
     h0 = hits(s)
     conns = _conn_ids(s.agents[0])
     st, _, _ = _post_inline(s.listen_port, b"evil")
@@ -1902,9 +1906,10 @@ def test_chain_step_over_frame_cap_fails_open(stack):
     a0 = s.agents[0].fresh_stats()
     assert a0.get("notifies", 0) == 0, a0
     _same_conns(s.agents[0], conns)
-    log = s.wait_log(lambda t: t.count("err=down") >= 2)
+    log = s.wait_log(lambda t: t.count("err=head-oversize") >= 2)
     assert [ln.split(" score=")[0] for ln in log.splitlines()
-            if "err=down" in ln] == ["403 act=deny", "200 act=allow"], log
+            if "err=head-oversize" in ln] == \
+        ["403 act=deny", "200 act=allow"], log
 
 
 # ---- a successful read: single buffer, body in a file, spilled ----

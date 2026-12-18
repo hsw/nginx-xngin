@@ -631,15 +631,17 @@ def test_limit_except_inherits_xngin(stack):
     assert st == 403
 
 
-def test_oversize_notify_fails_locally(stack):
+def test_oversize_notify_denied_locally(stack):
     """H-2 regression: a NOTIFY that can't fit the negotiated
-    max-frame-size even after dropping optional fields must fail the
-    step locally — emitting it would make the agent kill the conn and
-    every co-tenant stream on it."""
+    max-frame-size even after dropping optional fields must be resolved
+    locally — emitting it would make the agent kill the conn and every
+    co-tenant stream on it.  xngin_head_uninspectable deny (the
+    default) answers nginx's own 400 for an oversized head."""
     s = stack(agents_rules=[ALLOW],
               srv_extra="large_client_header_buffers 4 32k;").start()
-    st, _, _ = s.request("/", headers={"x-pad": "x" * 20000})
-    assert st == 503             # fail=close default; agent saw nothing
+    st, _, body = s.request("/", headers={"x-pad": "x" * 20000})
+    assert st == 400             # agent saw nothing
+    assert b"Request Header Or Cookie Too Large" in body
     st, _, _ = s.request("/")    # the agent conn survived
     assert st == 200
     # notifies: only the healthy second request — the 20KB one was

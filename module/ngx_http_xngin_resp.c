@@ -4232,7 +4232,7 @@ ngx_http_xngin_resp_notify(ngx_http_request_t *r,
        the filters, as in the request NOTIFY "headers" under body
        inspection */
     if (ngx_http_xngin_emit_headers(wb, "headers", &r->headers_out.headers,
-                                    lcf, 1) != NGX_OK)
+                                    lcf, 1, NULL) != NGX_OK)
     {
         return NGX_ERROR;
     }
@@ -4257,7 +4257,8 @@ ngx_http_xngin_resp_notify(ngx_http_request_t *r,
        first to go when the frame is over the negotiated cap */
     if (!slim
         && ngx_http_xngin_emit_headers(wb, "req-headers",
-                                       &r->headers_in.headers, lcf, 0)
+                                       &r->headers_in.headers, lcf, 0,
+                                       NULL)
            != NGX_OK)
     {
         return NGX_ERROR;

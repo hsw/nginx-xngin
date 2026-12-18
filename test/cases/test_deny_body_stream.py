@@ -628,11 +628,11 @@ class _H2c:
         self.sock.settimeout(5)
         self.resp = {}
 
-    def send_headers(self, sid, method, path, end_stream):
+    def send_headers(self, sid, method, path, end_stream, extra=()):
         self.conn.send_headers(sid, [(":method", method),
                                      (":scheme", "http"),
                                      (":authority", "x"),
-                                     (":path", path)],
+                                     (":path", path)] + list(extra),
                                end_stream=end_stream)
 
     def flush(self):
