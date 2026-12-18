@@ -200,6 +200,8 @@ def test_header_block_over_4k_across_continuation(stack):
 
 
 PPV1 = b"PROXY TCP4 127.0.0.1 127.0.0.1 12345 80\r\n"
+PPV1_LONG = (b"PROXY UNKNOWN"
+             + b"x" * (107 - len(b"PROXY UNKNOWN") - 2) + b"\r\n")
 
 
 def _ppv2(pad=0):
@@ -258,6 +260,7 @@ def test_h2c_proxy_protocol(stack):
     cases = [
         ("/v1-combined", PPV1, False, 0),
         ("/v1-split", PPV1, True, 0),
+        ("/v1-long", PPV1_LONG, False, 0),
         ("/v2-combined", _ppv2(), False, 0),
         ("/v2-split", _ppv2(), True, 0),
         # 8.1k of h2 behind a padded PROXY v2 header: the h2 part fits
