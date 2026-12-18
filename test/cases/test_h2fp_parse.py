@@ -202,21 +202,28 @@ def test_header_block_over_4k_across_continuation(stack):
 PPV1 = b"PROXY TCP4 127.0.0.1 127.0.0.1 12345 80\r\n"
 
 
-def _ppv2():
+def _ppv2(pad=0):
     src = socket.inet_aton("127.0.0.1")
     dst = socket.inet_aton("127.0.0.1")
     addrs = src + dst + (12345).to_bytes(2, "big") + (80).to_bytes(2, "big")
+    if pad:
+        addrs += b"\xe0" + pad.to_bytes(2, "big") + b"\0" * pad
     return (b"\r\n\r\n\0\r\nQUIT\n" + b"\x21\x11"
             + len(addrs).to_bytes(2, "big") + addrs)
 
 
-def _proxy_exchange(port, header, path, split):
+def _proxy_flight(path, pad=0):
+    extra = h2.lit_name("x-pad", "p" * pad) if pad else b""
+    block = _block(path, extra=extra)
+    return _opening([h2.frame(h2.HEADERS, 0x5, 3, block)])
+
+
+def _proxy_exchange(port, header, flight, split):
     """one h2c request behind a PROXY header; `split` separates the
     transport header and the h2 opening flight by a short delay"""
     sock = socket.create_connection(("127.0.0.1", port), timeout=5)
     try:
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        flight = _opening([h2.frame(h2.HEADERS, 0x5, 3, _block(path))])
         if split:
             sock.sendall(header)
             time.sleep(0.1)
@@ -238,6 +245,7 @@ def test_h2c_proxy_protocol(stack):
         return (f"\n    server {{\n"
                 f"        listen 127.0.0.1:{port} proxy_protocol;\n"
                 f"        http2 on;\n"
+                f"        client_header_buffer_size 16k;\n"
                 f"        xngin_h2_inspect on;\n"
                 f"        access_log logs/h2proxy.log h2fp;\n"
                 f"        location / {{ return 200; }}\n"
@@ -248,19 +256,27 @@ def test_h2c_proxy_protocol(stack):
               server_blocks=blocks).start()
 
     cases = [
-        ("/v1-combined", PPV1, False),
-        ("/v1-split", PPV1, True),
-        ("/v2-combined", _ppv2(), False),
-        ("/v2-split", _ppv2(), True),
+        ("/v1-combined", PPV1, False, 0),
+        ("/v1-split", PPV1, True, 0),
+        ("/v2-combined", _ppv2(), False, 0),
+        ("/v2-split", _ppv2(), True, 0),
+        # 8.1k of h2 behind a padded PROXY v2 header: the h2 part fits
+        # the fingerprint window, while one 16k client-header read holds
+        # more than 8k of transport and h2 bytes together
+        ("/v2-wide", _ppv2(180), False, 7992),
     ]
-    for path, header, split in cases:
-        out = _proxy_exchange(port, header, path, split)
+    for path, header, split, pad in cases:
+        flight = _proxy_flight(path, pad)
+        if pad:
+            assert len(flight) < 8192
+            assert len(header) + len(flight) > 8192
+        out = _proxy_exchange(port, header, flight, split)
         assert _served(out), (path, out[:200])
 
     want = h2.akamai_fp(SETTINGS, WINDOW, [], ORDER)
     log = s.wait_log(
         lambda text: all(stacklib.uri_lines(text, path)
-                         for path, _, _ in cases),
+                         for path, _, _, _ in cases),
         name="h2proxy.log")
-    for path, _, _ in cases:
+    for path, _, _, _ in cases:
         assert stacklib.uri_lines(log, path) == [f"{path} 200 {want}"], log

@@ -87,6 +87,10 @@ struct ngx_http_xngin_h2fp_s {
     ngx_uint_t                state;
     ngx_uint_t                proto;
 
+    u_char                    ppbuf[NGX_PROXY_PROTOCOL_V1_MAX_HEADER];
+    size_t                    pp_len;   /* partial PROXY prefix */
+    size_t                    pp_skip;  /* v2 header bytes left to drop */
+
     uint64_t                  need;     /* payload bytes wanted */
     uint64_t                  ftype, fflags, fsid;
 
@@ -171,7 +175,8 @@ static ssize_t  ngx_http_xngin_h2fp_recv(ngx_connection_t *c, u_char *buf,
                     size_t size);
 static void     ngx_http_xngin_h2fp_feed(ngx_connection_t *c,
                     ngx_http_xngin_h2fp_t *f);
-static void     ngx_http_xngin_h2fp_proxy_header(ngx_http_xngin_h2fp_t *f);
+static size_t   ngx_http_xngin_h2fp_proxy_input(ngx_http_xngin_h2fp_t *f,
+                    u_char *p, size_t n);
 static void     ngx_http_xngin_h2fp_frame(ngx_connection_t *c,
                     ngx_http_xngin_h2fp_t *f, u_char *p, uint32_t n);
 static void     ngx_http_xngin_hpack(ngx_http_xngin_h2fp_t *f, u_char *p,
@@ -422,10 +427,105 @@ ngx_http_xngin_h2fp_ssl_hook(ngx_connection_t *c)
 #endif /* NGX_SSL */
 
 
+static void
+ngx_http_xngin_h2fp_proxy_plain(ngx_http_xngin_h2fp_t *f)
+{
+    size_t  m;
+
+    m = ngx_min(f->pp_len, f->cap - f->len);
+    ngx_memcpy(f->buf + f->len, f->ppbuf, m);
+    f->len += m;
+
+    if (m < f->pp_len) {
+        f->fp_skip = 1;
+        f->state = XFPS_BAD;
+    } else {
+        f->state = XFPS_PREFACE;
+    }
+    f->pp_len = 0;
+}
+
+
+static size_t
+ngx_http_xngin_h2fp_proxy_input(ngx_http_xngin_h2fp_t *f,
+    u_char *p, size_t n)
+{
+    static const u_char  v1[] = "PROXY ";
+    static const u_char  v2sig[] = "\r\n\r\n\0\r\nQUIT\n";
+
+    size_t  idx, m, off = 0;
+
+    while (off < n && f->state == XFPS_PROXY) {
+        if (f->pp_skip) {
+            m = ngx_min(n - off, f->pp_skip);
+            f->pp_skip -= m;
+            off += m;
+            if (f->pp_skip == 0) {
+                f->state = XFPS_PREFACE;
+            }
+            continue;
+        }
+
+        if (f->pp_len == 0 && p[off] != 'P' && p[off] != '\r') {
+            f->state = XFPS_PREFACE;
+            continue;
+        }
+
+        idx = f->pp_len;
+        f->ppbuf[idx] = p[off++];
+        f->pp_len++;
+
+        if (f->ppbuf[0] == '\r') {
+            if (idx < sizeof(v2sig) - 1) {
+                if (f->ppbuf[idx] != v2sig[idx]) {
+                    f->state = XFPS_BAD;
+                }
+                continue;
+            }
+            if (idx < 15) {
+                continue;
+            }
+            if ((f->ppbuf[12] & 0xf0) != 0x20) {
+                f->state = XFPS_BAD;
+                continue;
+            }
+
+            f->pp_skip = ((size_t) f->ppbuf[14] << 8) + f->ppbuf[15];
+            f->pp_len = 0;
+            if (f->pp_skip == 0) {
+                f->state = XFPS_PREFACE;
+            }
+            continue;
+        }
+
+        if (idx < sizeof(v1) - 1) {
+            if (f->ppbuf[idx] != v1[idx]) {
+                ngx_http_xngin_h2fp_proxy_plain(f);
+            }
+            continue;
+        }
+
+        if (idx > 0 && f->ppbuf[idx - 1] == '\r'
+            && f->ppbuf[idx] == '\n')
+        {
+            f->pp_len = 0;
+            f->state = XFPS_PREFACE;
+            continue;
+        }
+
+        if (f->pp_len == NGX_PROXY_PROTOCOL_V1_MAX_HEADER) {
+            f->state = XFPS_BAD;
+        }
+    }
+
+    return off;
+}
+
+
 static ssize_t
 ngx_http_xngin_h2fp_recv(ngx_connection_t *c, u_char *buf, size_t size)
 {
-    size_t                  m;
+    size_t                  m, avail, off = 0;
     ssize_t                 n;
     ngx_recv_pt             saved;
     ngx_http_xngin_h2fp_t  *f;
@@ -441,13 +541,22 @@ ngx_http_xngin_h2fp_recv(ngx_connection_t *c, u_char *buf, size_t size)
     if (n > 0 && !f->done && f->state != XFPS_BAD
         && f->state != XFPS_DONE)
     {
-        /* copy what fits: an h3 HEADERS prefix is still parseable */
-        m = ngx_min((size_t) n, f->cap - f->len);
-        ngx_memcpy(f->buf + f->len, buf, m);
-        f->len += m;
-        ngx_http_xngin_h2fp_feed(c, f);
+        if (f->state == XFPS_PROXY) {
+            off = ngx_http_xngin_h2fp_proxy_input(f, buf, (size_t) n);
+        }
 
-        if (m < (size_t) n && f->state != XFPS_DONE) {
+        if (f->state != XFPS_BAD) {
+            /* copy what fits: an h3 HEADERS prefix is still parseable */
+            avail = (size_t) n - off;
+            m = ngx_min(avail, f->cap - f->len);
+            ngx_memcpy(f->buf + f->len, buf + off, m);
+            f->len += m;
+            ngx_http_xngin_h2fp_feed(c, f);
+        } else {
+            avail = m = 0;
+        }
+
+        if (m < avail && f->state != XFPS_DONE) {
             if (f->proto == XNFP_H3S && f->agg && f->agg->done) {
                 /* trailing h3 traffic after the aggregate completed is
                    outside the fingerprint window, not an overflow */
@@ -1077,75 +1186,6 @@ ngx_http_xngin_h2fp_frame(ngx_connection_t *c, ngx_http_xngin_h2fp_t *f,
 
 
 static void
-ngx_http_xngin_h2fp_proxy_header(ngx_http_xngin_h2fp_t *f)
-{
-    static const u_char  v1[] = "PROXY ";
-    static const u_char  v2sig[] = "\r\n\r\n\0\r\nQUIT\n";
-
-    size_t  i, n, skip;
-
-    if (f->len == 0) {
-        return;
-    }
-
-    if (f->buf[0] == '\r') {
-        n = ngx_min(f->len, sizeof(v2sig) - 1);
-        if (ngx_memcmp(f->buf, v2sig, n) != 0) {
-            f->state = XFPS_BAD;
-            return;
-        }
-        if (f->len < sizeof(v2sig) - 1) {
-            return;
-        }
-        if (f->len < 16) {
-            return;
-        }
-        if ((f->buf[12] & 0xf0) != 0x20) {
-            f->state = XFPS_BAD;
-            return;
-        }
-
-        skip = 16 + ((size_t) f->buf[14] << 8) + f->buf[15];
-        if (f->len < skip) {
-            return;
-        }
-
-    } else {
-        n = ngx_min(f->len, sizeof(v1) - 1);
-        if (ngx_memcmp(f->buf, v1, n) != 0) {
-            f->state = XFPS_PREFACE;
-            return;
-        }
-        if (f->len < sizeof(v1) - 1) {
-            return;
-        }
-
-        skip = 0;
-        for (i = sizeof(v1) - 1; i + 1 < f->len
-              && i < NGX_PROXY_PROTOCOL_V1_MAX_HEADER; i++) {
-            if (f->buf[i] == '\r' && f->buf[i + 1] == '\n') {
-                skip = i + 2;
-                break;
-            }
-        }
-
-        if (skip == 0) {
-            if (f->len < NGX_PROXY_PROTOCOL_V1_MAX_HEADER) {
-                return;
-            }
-            f->state = XFPS_BAD;
-            return;
-        }
-    }
-
-    f->len -= skip;
-    ngx_memmove(f->buf, f->buf + skip, f->len);
-    f->pos = 0;
-    f->state = XFPS_PREFACE;
-}
-
-
-static void
 ngx_http_xngin_h2fp_feed(ngx_connection_t *c, ngx_http_xngin_h2fp_t *f)
 {
     static const u_char preface[] =
@@ -1161,14 +1201,6 @@ ngx_http_xngin_h2fp_feed(ngx_connection_t *c, ngx_http_xngin_h2fp_t *f)
     while ((f->pos < f->len || (f->state == XFPS_PAY && f->need == 0))
            && f->state != XFPS_DONE && f->state != XFPS_BAD)
     {
-        if (f->state == XFPS_PROXY) {
-            ngx_http_xngin_h2fp_proxy_header(f);
-            if (f->state == XFPS_PROXY) {
-                return;
-            }
-            continue;
-        }
-
         if (f->state == XFPS_PREFACE) {
             while (f->pos < f->len && f->pos < sizeof(preface) - 1) {
                 if (f->buf[f->pos] != preface[f->pos]) {
