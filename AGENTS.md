@@ -122,7 +122,8 @@ python3 -m pytest test/cases -q
   `pkt_reserve`, `conn_queue` (stream frames only; `@<frame>` = notify,
   body, abort, tap-body or tap-abort), `conn_queue_ref` (the zero-copy
   BODY data frames: a single-buffer request body, a held response;
-  same filter). Each fire logs WARN `xngin: fault <site> injected at
+  same filter), `cache_tail` (cache_lookup's grown staging buffer, an
+  entry tail over 512 bytes). Each fire logs WARN `xngin: fault <site> injected at
   hit <n>`: assert it (`stacklib.assert_injected`), or a fault that
   never fired passes; an invalid entry (an empty one too: `,,` or a
   trailing comma) and any past the 8th in the list, valid or not, is
@@ -1001,6 +1002,15 @@ python3 -m pytest test/cases -q
   page's `content-type` goes on at LAST, not at the verdict: a failed
   page answers nginx's page or the `error_page`, which it does not
   describe.
+  The header filter applies ctx's res-hdr ops to nginx's own pages
+  too, and the body filter swaps in ctx's `res-body`: a request-side
+  answer of the module's own goes through
+  ngx_http_xngin_own_answer_strip (the deny or redirect status keeps
+  all but `resp_body_hdr_name`, any other status loses
+  `resp_entity_name`; `res-body` dropped, also from the persisted
+  node), the response side through resp_deny_bare (body list) or the
+  503's res_hdr_strip_entity. A 400/408/413 nginx raises from a body
+  read after a verdict gets the ops unstripped.
 - Two `stack()` calls in one test share `tmp_path`: the second nginx
   takes over the first's prefix and pid file, the first master is
   never signalled and conftest's session end kills it after 30 s
@@ -1034,8 +1044,14 @@ python3 -m pytest test/cases -q
   `r->internal` but keeps `r->ctx`. Internal redirects
   (`ngx_http_internal_redirect`, `ngx_http_named_location`: error_page,
   try_files, index, X-Accel-Redirect, post_action, njs) set it AND zero
-  `r->ctx`; a subrequest starts with a zeroed `ctx`. POST_READ runs
-  once per main request (internal ones enter at
+  `r->ctx`; a subrequest starts with a zeroed `ctx` but shares
+  `r->pool` with its parent, so state kept across hops in a pool
+  cleanup must match on `r` (persist_find), or a subrequest adopts
+  and overwrites the main request's. A hop's ctx shares the persisted
+  arrays: cache_store skips the adopted head (`res_hdr_*_adopted`,
+  kept in step by res_hdr_strip) or the key replays another location's
+  ops.
+  POST_READ runs once per main request (internal ones enter at
   `server_rewrite_index`). So `r->internal` alone cannot tell a rewrite
   from a hop: when some location has `xngin_internal off`
   (`mmcf->internal_off`, the one main-conf flag set in merge_loc_conf
