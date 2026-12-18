@@ -6,7 +6,8 @@
 //!   leak_watch --listen unix:/run/leak_watch.sock --pm-file phrases.txt \
 //!              [--pm-icase] [--events PATH|-] [--max-decoded N] \
 //!              [--metrics-listen IP:PORT] [--threads N] [--tap-max N] \
-//!              [--action log|deny] [--deny-status N] [--max-streams N]
+//!              [--action log|deny] [--deny-status N] [--max-streams N] \
+//!              [--context BYTES]
 //!   leak_watch --listen ADDR --re-file regexes.txt [--re-icase] \
 //!              [--re-window N] [...]
 //!   leak_watch --check-config [the flags of a start]
@@ -33,8 +34,13 @@
 //! body is decoded per Content-Encoding and searched as its BODY frames
 //! arrive, for any phrase of --pm-file or any regex of --re-file (see
 //! `phrases.rs`). The first hit writes one JSON line to --events
-//! (stdout by default) and ends the stream. Requests are allowed at
-//! their NOTIFY, unscanned.
+//! (stdout by default), in the shape of a ModSecurity v3 JSON audit
+//! record, and ends the stream. Requests are allowed at their NOTIFY,
+//! unscanned.
+//!
+//! --context: decoded bytes the event keeps each side of the first
+//! match, and the most it keeps of each line's matched bytes (default
+//! 4096, at most 65536); 0 writes no body byte to the event.
 //!
 //! Two sizes, independent of each other:
 //! - the engine's `xngin_res_body_max`: raw (still coded) bytes the
@@ -102,8 +108,13 @@ const DEFAULT_THREADS: usize = 2;
 /// Default --deny-status.
 const DEFAULT_DENY_STATUS: u16 = 403;
 
-/// Event lines queued for the writer thread; more are dropped.
-const EVENT_QUEUE: usize = 16 * 1024;
+/// Event lines queued for the writer thread; more are dropped. A bound
+/// on lines, not bytes. An event is a few KiB typically; with the
+/// default --context, one full of escaped control bytes matching 16
+/// long regexes is ~0.9 MiB with its headers, so a queue of such events
+/// ~0.9 GiB, plus the list lines in `messages[].message`, which are not
+/// capped.
+const EVENT_QUEUE: usize = 1024;
 
 /// Failed event write and flush attempts (disk full, closed pipe, ...):
 /// attempts, not lost events, since a failed flush may leave bytes
@@ -351,12 +362,13 @@ fn usage() -> ! {
          \x20      [--events PATH|-] [--max-decoded {}]\n\
          \x20      [--metrics-listen IP:PORT] [--threads {}] [--tap-max N]\n\
          \x20      [--action log|deny] [--deny-status {}] [--max-streams {}]\n\
-         \x20      [--check-config]",
+         \x20      [--context {}] [--check-config]",
         phrases::RE_WINDOW,
         DEFAULT_MAX_DECODED,
         DEFAULT_THREADS,
         DEFAULT_DENY_STATUS,
-        xngin_rs::DEFAULT_MAX_STREAMS
+        xngin_rs::DEFAULT_MAX_STREAMS,
+        watch::CONTEXT
     );
     std::process::exit(2);
 }
@@ -380,6 +392,7 @@ struct Opts {
     tap_max: Option<u32>,
     action: Action,
     max_streams: Option<u32>,
+    context: usize,
     check_config: bool,
 }
 
@@ -391,6 +404,7 @@ fn parse_args(args: &[String]) -> Opts {
     let (mut max_decoded, mut threads) = (DEFAULT_MAX_DECODED, DEFAULT_THREADS);
     let (mut tap_max, mut metrics_listen) = (None, None);
     let (mut max_streams, mut action, mut deny_status) = (None, None, None);
+    let mut context = watch::CONTEXT;
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let mut val = || it.next().unwrap_or_else(|| usage()).clone();
@@ -411,6 +425,7 @@ fn parse_args(args: &[String]) -> Opts {
             "--max-streams" => max_streams = Some(parsed(flag, &val())),
             "--action" => action = Some(val()),
             "--deny-status" => deny_status = Some(parsed(flag, &val())),
+            "--context" => context = watch::context_bytes(&val()).unwrap_or_else(|e| die(&e)),
             _ => usage(),
         }
     }
@@ -462,6 +477,7 @@ fn parse_args(args: &[String]) -> Opts {
         tap_max,
         action,
         max_streams,
+        context,
         check_config,
     }
 }
@@ -495,10 +511,11 @@ fn check_config(o: &Opts) -> ! {
     // a closed stdout loses the line, not the exit status
     let _ = writeln!(
         std::io::stdout(),
-        "leak_watch: config ok: {} {} patterns, window {}{searcher}{events}",
+        "leak_watch: config ok: {} {} patterns, window {}{searcher}, context {}{events}",
         m.patterns().len(),
         m.kind(),
-        m.kept()
+        m.kept(),
+        o.context
     );
     std::process::exit(0);
 }
@@ -722,18 +739,22 @@ fn main() {
         drop(w.into_parts());
     });
 
-    let watch = Watch::new(m, o.max_decoded, tx).with_action(o.action);
+    let list_path = o.pm_file.as_ref().or(o.re_file.as_ref());
+    let list_path = list_path.expect("load checked it");
+    let watch = Watch::new(m, o.max_decoded, tx)
+        .with_action(o.action)
+        .with_context(o.context)
+        .with_list_path(list_path);
     // the metrics and the reload thread need the counters and the list
     // only: a Watch kept here would keep the event queue open, and the
     // writer could never be joined
     let counts = watch.counters_handle();
     let lists = watch.list_handle();
-    let list_path = o.pm_file.as_ref().or(o.re_file.as_ref());
     reload_lists(
         reload_rx,
         Reloader::new(
             lists.clone(),
-            list_path.expect("load checked it").clone(),
+            list_path.clone(),
             o.lists.clone(),
             list_bytes,
         ),

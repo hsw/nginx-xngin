@@ -46,11 +46,12 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use serde::Serialize;
+use serde::ser::SerializeMap;
+use serde::{Serialize, Serializer};
 use xngin_rs::decode::{Outcome, Progress, StreamDecoder};
 use xngin_rs::{AgentHandler, BodySink, Flow, NotifyView, Request, ValueRef, Verdict};
 
-use crate::phrases::{compile, ListKind, ListOpts, Matcher, Scan};
+use crate::phrases::{compile, Hit, ListKind, ListOpts, Matcher, Scan};
 
 /// A snapshot of the counters (exported by `metrics.rs`).
 #[derive(Debug, Default, Clone, Copy)]
@@ -556,6 +557,12 @@ struct Inner {
     events: SyncSender<String>,
     c: Arc<Atomics>,
     action: Action,
+    /// decoded bytes kept each side of a match (`--context`)
+    context: usize,
+    /// the list file as given, `-` for none: the events' `file`
+    list_path: String,
+    /// the events' `server_id`
+    server_id: Option<String>,
 }
 
 /// The handler. Cheap to clone; every sink shares its state.
@@ -573,15 +580,37 @@ impl Watch {
             events,
             c: Arc::default(),
             action: Action::Log,
+            context: CONTEXT,
+            list_path: "-".into(),
+            server_id: hostname(),
         }))
+    }
+
+    /// The state the `with_*` setters change: only before the watch is
+    /// cloned (panics otherwise), since every clone and sink shares it.
+    fn inner_mut(&mut self) -> &mut Inner {
+        Arc::get_mut(&mut self.0).expect("set before any clone")
     }
 
     /// This watch with `action`. Set it before the watch is cloned
     /// (panics otherwise): every clone and sink shares one action.
     pub fn with_action(mut self, action: Action) -> Watch {
-        Arc::get_mut(&mut self.0)
-            .expect("with_action before any clone")
-            .action = action;
+        self.inner_mut().action = action;
+        self
+    }
+
+    /// This watch with `--context` `n` (0: no body bytes kept). Set it
+    /// before the watch is cloned, as [`Watch::with_action`].
+    pub fn with_context(mut self, n: usize) -> Watch {
+        self.inner_mut().context = n;
+        self
+    }
+
+    /// This watch with the list file's path, as the events name it (`-`
+    /// by default). Set it before the watch is cloned, as
+    /// [`Watch::with_action`].
+    pub fn with_list_path(mut self, path: &str) -> Watch {
+        self.inner_mut().list_path = path.into();
         self
     }
 
@@ -669,17 +698,49 @@ fn lossy(b: Option<&[u8]>) -> Cow<'_, str> {
     String::from_utf8_lossy(b.unwrap_or(b""))
 }
 
-fn now() -> f64 {
+/// Seconds since the epoch.
+fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0)
+        .map_or(0, |d| d.as_secs() as i64)
 }
 
-/// `v` as one JSON line: the tests' reference for [`Event::line`].
-#[cfg(test)]
-pub fn json_line(v: &serde_json::Value) -> String {
-    line_seps_escaped(v.to_string())
+/// The host's name, the events' `server_id`; None when unreadable or
+/// empty. Read once, when the watch is built.
+fn hostname() -> Option<String> {
+    let s = std::fs::read_to_string("/proc/sys/kernel/hostname").ok()?;
+    let s = s.trim();
+    (!s.is_empty()).then(|| s.to_string())
+}
+
+/// `t` (seconds since the epoch) in local time, as ModSecurity writes
+/// `time_stamp`: see [`ctime_of`].
+fn time_stamp(t: i64) -> String {
+    // SAFETY: an all-zero `tm` is valid (a null `tm_zone` included)
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let tt = t as libc::time_t;
+    // SAFETY: both pointers are to locals; on failure `tm` stays zeroed
+    unsafe { libc::localtime_r(&tt, &mut tm) };
+    ctime_of(&tm)
+}
+
+/// `tm` in ctime's form, `%a %b %e %H:%M:%S %Y`: `Tue Dec 15 13:27:25 2026`.
+fn ctime_of(tm: &libc::tm) -> String {
+    const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let name = |a: &[&'static str], i: libc::c_int| *a.get(i as usize).unwrap_or(&"???");
+    format!(
+        "{} {} {:>2} {:02}:{:02}:{:02} {}",
+        name(&DAYS, tm.tm_wday),
+        name(&MONTHS, tm.tm_mon),
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec,
+        i64::from(tm.tm_year) + 1900
+    )
 }
 
 /// `s`, serialized JSON, as one JSON line. serde_json escapes quotes,
@@ -694,49 +755,246 @@ fn line_seps_escaped(s: String) -> String {
         .replace('\u{2029}', "\\u2029")
 }
 
-/// The event of one hit, as one JSON object. The fields are declared
-/// sorted, as a `serde_json::Map` keeps its keys: the line reads as
-/// the same fields in a `json!` object would. Borrowed: no map, no
-/// owned keys or values.
+/// `producer.modsecurity`: this agent and its version.
+const PRODUCER: &str = concat!("leak_watch ", env!("CARGO_PKG_VERSION"));
+
+/// The event of one hit, in the shape of a ModSecurity v3 JSON audit-log
+/// record. A field leak_watch cannot know is left out, never written
+/// empty; keys come in declaration order. Borrowed from the view and
+/// the list where it can be.
 #[derive(Serialize)]
 struct Event<'a> {
-    action: &'static str,
+    transaction: Transaction<'a>,
+}
+
+#[derive(Serialize)]
+struct Transaction<'a> {
     /// absent for a unix-socket client
     #[serde(skip_serializing_if = "Option::is_none")]
     client_ip: Option<IpAddr>,
-    ct: Cow<'a, str>,
-    encoding: &'a str,
-    full_body: bool,
-    host: Cow<'a, str>,
-    kind: &'static str,
-    matched: &'a str,
-    method: Cow<'a, str>,
-    mode: &'static str,
-    request_id: Cow<'a, str>,
-    status: i64,
-    truncated: bool,
-    /// `null` when not finite, as `Value::from(ts)` writes it
-    ts: f64,
-    uri: Cow<'a, str>,
-    /// the client's own ID, first value; absent when the header was not
-    /// sent or filtered out of `req-headers`
+    /// the hit's local time, ctime's form
+    time_stamp: String,
+    /// the agent's hostname
     #[serde(skip_serializing_if = "Option::is_none")]
-    x_request_id: Option<Cow<'a, str>>,
+    server_id: Option<&'a str>,
+    /// `request-id`; absent when empty or not sent
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unique_id: Option<Cow<'a, str>>,
+    /// the hit denied the response (a held response under `--action
+    /// deny`): it never reached the client
+    is_interrupted: bool,
+    request: ReqPart<'a>,
+    response: ResPart<'a>,
+    producer: Producer,
+    /// the hit's lines, the first one (counted in the metrics) first
+    messages: Vec<Message<'a>>,
+    leak_watch: LeakWatch<'a>,
+}
+
+#[derive(Serialize)]
+struct ReqPart<'a> {
+    method: Cow<'a, str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    http_version: Option<Cow<'a, str>>,
+    /// the first `Host` of `req-headers`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hostname: Option<Cow<'a, str>>,
+    uri: Cow<'a, str>,
+    /// `req-headers`: absent when filtered out or dropped by the engine
+    #[serde(skip_serializing_if = "Headers::is_empty")]
+    headers: Headers<'a>,
+}
+
+#[derive(Serialize)]
+struct ResPart<'a> {
+    /// the fragment around the first match; absent under `--context 0`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    body: Option<Cow<'a, str>>,
+    /// `status`, 0 when absent
+    http_code: i64,
+    #[serde(skip_serializing_if = "Headers::is_empty")]
+    headers: Headers<'a>,
+}
+
+#[derive(Serialize)]
+struct Producer {
+    modsecurity: &'static str,
+    connector: &'static str,
+    /// `On` when the sink can deny, else `DetectionOnly`
+    secrules_engine: &'static str,
+}
+
+/// One line of the list that matched.
+#[derive(Serialize)]
+struct Message<'a> {
+    /// the line, as written
+    message: &'a str,
+    details: Details<'a>,
+}
+
+#[derive(Serialize)]
+struct Details<'a> {
+    #[serde(rename = "match")]
+    matched: String,
+    /// the line's number in the list file, as `lineNumber`
+    #[serde(rename = "ruleId")]
+    rule_id: String,
+    file: &'a str,
+    #[serde(rename = "lineNumber")]
+    line_number: String,
+    /// `Matched Data: <bytes>`; absent under `--context 0` or when no
+    /// byte of the match was kept
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data: Option<String>,
+}
+
+/// What a ModSecurity record has no place for.
+#[derive(Serialize)]
+struct LeakWatch<'a> {
+    mode: &'static str,
+    action: &'static str,
+    kind: &'static str,
+    encoding: &'a str,
+    truncated: bool,
+    full_body: bool,
 }
 
 impl Event<'_> {
+    /// One JSON line, no larger in memory than its length: it may wait
+    /// in the writer's queue.
     fn line(&self) -> String {
-        let cap = 256
-            + self.host.len()
-            + self.method.len()
-            + self.uri.len()
-            + self.request_id.len()
-            + self.ct.len()
-            + self.matched.len();
-        let mut buf = Vec::with_capacity(cap);
-        serde_json::to_writer(&mut buf, self).expect("into a Vec");
-        line_seps_escaped(String::from_utf8(buf).expect("serde_json writes UTF-8"))
+        let s = serde_json::to_string(self).expect("into a String");
+        let mut s = line_seps_escaped(s);
+        s.shrink_to_fit();
+        s
     }
+}
+
+/// A header object: name → value, in wire order of first occurrence,
+/// with that occurrence's spelling. Names are lossy UTF-8, grouped ASCII
+/// case-insensitively as written (two invalid names that both come out
+/// as `X-\u{fffd}` are one key); a repeated name's values are joined
+/// with ", " (`cookie`: "; ").
+#[derive(Default)]
+struct Headers<'a>(Vec<(Cow<'a, str>, Cow<'a, str>)>);
+
+impl<'a> Headers<'a> {
+    /// Linear in the entries: a client sends as many names as fit in
+    /// the frame, and the grouping runs inline on the connection.
+    fn of(entries: impl Iterator<Item = (&'a [u8], &'a [u8])>) -> Headers<'a> {
+        let mut h = Headers::default();
+        // ASCII-lowercased name → its entry in `h.0`
+        let mut at: HashMap<Cow<'a, str>, usize> = HashMap::new();
+        for (k, v) in entries {
+            let (name, v) = (String::from_utf8_lossy(k), String::from_utf8_lossy(v));
+            let key = match name {
+                // nginx sends names lower-cased: no copy for those
+                Cow::Borrowed(s) if !s.bytes().any(|b| b.is_ascii_uppercase()) => Cow::Borrowed(s),
+                _ => Cow::Owned(name.to_ascii_lowercase()),
+            };
+            match at.get(&key) {
+                Some(&i) => {
+                    let s = h.0[i].1.to_mut();
+                    s.push_str(if key == "cookie" { "; " } else { ", " });
+                    s.push_str(&v);
+                }
+                None => {
+                    at.insert(key, h.0.len());
+                    h.0.push((name, v));
+                }
+            }
+        }
+        h
+    }
+
+    /// `v` under `name`, unless a header of that name is there already.
+    fn add_missing(&mut self, name: &'static str, v: Cow<'a, str>) {
+        if !self.0.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)) {
+            self.0.push((name.into(), v));
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl Serialize for Headers<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut m = s.serialize_map(Some(self.0.len()))?;
+        for (k, v) in &self.0 {
+            m.serialize_entry(k, v)?;
+        }
+        m.end()
+    }
+}
+
+/// The response's headers, with `Content-Type` and `Content-Length`
+/// from the view's own fields where the headers lack them.
+fn res_headers(v: &NotifyView) -> Headers<'_> {
+    let mut h = Headers::of(v.kvl_entries("headers"));
+    if let Some(ct) = v.get_bytes("content-type") {
+        h.add_missing("Content-Type", String::from_utf8_lossy(ct));
+    }
+    if let Some(n) = v.get("content-length").and_then(|n| n.as_u64()) {
+        h.add_missing("Content-Length", n.to_string().into());
+    }
+    h
+}
+
+/// ` (N bytes omitted)` after a match cut at the context, as ModSecurity
+/// writes `(N characters omitted)`; empty for none.
+fn omitted_mark(n: usize) -> String {
+    match n {
+        0 => String::new(),
+        n => format!(" ({n} bytes omitted)"),
+    }
+}
+
+/// ModSecurity's `details.match`: the operator, its parameter (the list
+/// path) and, unless None, the matched value.
+fn match_text(op: &str, file: &str, value: Option<&str>) -> String {
+    let mut s = format!(
+        "Matched \"Operator `{op}' with parameter `{file}' against variable `RESPONSE_BODY'"
+    );
+    if let Some(v) = value {
+        s.push_str(&format!(" (Value: `{v}' )"));
+    }
+    s
+}
+
+/// `--context` by default: decoded bytes kept each side of a match.
+pub const CONTEXT: usize = 4096;
+
+/// Largest `--context` (64 KiB): an event holds up to three times that
+/// in its body, and twice that per matched line.
+pub const CONTEXT_MAX: usize = 64 * 1024;
+
+/// The value of `--context`: bytes, 0 to [`CONTEXT_MAX`]; the error
+/// is the message to exit with. A function here, not a range check in
+/// `parse_args` like `--re-window`'s, so that the test crates can call
+/// it.
+pub fn context_bytes(v: &str) -> Result<usize, String> {
+    match v.parse() {
+        Ok(n) if n <= CONTEXT_MAX => Ok(n),
+        Ok(_) => Err(format!(
+            "--context is at most {CONTEXT_MAX} ({} KiB)",
+            CONTEXT_MAX >> 10
+        )),
+        Err(_) => Err(format!("bad --context: {v}")),
+    }
+}
+
+/// The decoded bytes of a hit, as the body had them (not lowercased).
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Fragment {
+    /// up to context bytes before the first match, its first ≤ context
+    /// bytes (then ` (N bytes omitted)`), up to context bytes after it
+    body: Vec<u8>,
+    /// per hit, in hit order: the kept matched bytes (empty when the
+    /// match lies wholly before the tail) and how many were omitted
+    /// (past the context, or before the tail)
+    data: Vec<(Vec<u8>, usize)>,
 }
 
 /// The decoded side of one response: the scan and how far it got.
@@ -748,9 +1006,29 @@ struct Cursor {
     cut: bool,
     /// the pattern hit
     hit: Option<usize>,
+    /// `--context`
+    context: usize,
+    /// the last ≤ context bytes scanned before the current piece, in
+    /// their original case: the scan's window is lowercased for
+    /// `--pm-icase` and keeps less for phrases
+    tail: Vec<u8>,
+    /// cut on a hit, unless context is 0
+    frag: Option<Fragment>,
 }
 
 impl Cursor {
+    fn new(scan: Scan, context: usize) -> Cursor {
+        Cursor {
+            scan,
+            seen: 0,
+            cut: false,
+            hit: None,
+            context,
+            tail: Vec::new(),
+            frag: None,
+        }
+    }
+
     /// Scan one decoded piece up to the `max` bytes cap; false to stop
     /// (a hit, or output past the cap). Identity and decoded output alike:
     /// see [`decoder`].
@@ -759,9 +1037,76 @@ impl Cursor {
         self.seen += n;
         self.cut = n < b.len();
         if n > 0 {
-            self.hit = self.scan.feed(m, &b[..n]);
+            let p = &b[..n];
+            self.hit = self.scan.feed(m, p);
+            // the piece lives only for this call: cut now or keep its end
+            if self.context > 0 {
+                match self.hit {
+                    Some(_) => self.frag = Some(self.fragment(p)),
+                    None => self.keep_tail(p, max),
+                }
+            }
         }
         self.hit.is_none() && !self.cut
+    }
+
+    /// The tail after `p`: at most context bytes moved, and no
+    /// allocation past the first piece's exact reserve (never more than
+    /// the cap lets in).
+    fn keep_tail(&mut self, p: &[u8], max: usize) {
+        let (t, c) = (&mut self.tail, self.context);
+        if t.capacity() == 0 {
+            t.reserve_exact(c.min(max));
+        }
+        if p.len() >= c {
+            t.clear();
+            t.extend_from_slice(&p[p.len() - c..]);
+        } else {
+            let over = (t.len() + p.len()).saturating_sub(c);
+            t.drain(..over);
+            t.extend_from_slice(p);
+        }
+    }
+
+    /// The fragment of the hit in `p`, the scanned part of the piece:
+    /// the scan's window spans mapped onto the tail then `p`, read as
+    /// two slices (the piece is never copied whole). A span that began
+    /// before the tail keeps its part in it; the bytes before the tail
+    /// count as omitted, as the bytes past the context do.
+    fn fragment(&self, p: &[u8]) -> Fragment {
+        let (t, c) = (&self.tail[..], self.context);
+        let len = t.len() + p.len();
+        let shift = t.len() as isize - self.scan.piece_at() as isize;
+        let at = |w: usize| (w as isize + shift).clamp(0, len as isize) as usize;
+        let mut f = Fragment::default();
+        for (k, h) in self.scan.hits().iter().enumerate() {
+            let (s, e) = (at(h.start), at(h.end));
+            let keep = (e - s).min(c);
+            let mut d = Vec::new();
+            span(&mut d, t, p, s, s + keep);
+            let omitted = h.end - h.start - keep;
+            if k == 0 {
+                let (from, to) = (s.saturating_sub(c), (e + c).min(len));
+                let mark = omitted_mark(omitted);
+                span(&mut f.body, t, p, from, s);
+                f.body.extend_from_slice(&d);
+                f.body.extend_from_slice(mark.as_bytes());
+                span(&mut f.body, t, p, e, to);
+            }
+            f.data.push((d, omitted));
+        }
+        f
+    }
+}
+
+/// Bytes `a..b` of `t` then `p`, read as one buffer, onto `out`.
+fn span(out: &mut Vec<u8>, t: &[u8], p: &[u8], a: usize, b: usize) {
+    let tl = t.len();
+    if a < tl {
+        out.extend_from_slice(&t[a..b.min(tl)]);
+    }
+    if b > tl {
+        out.extend_from_slice(&p[a.max(tl) - tl..b - tl]);
     }
 }
 
@@ -779,7 +1124,7 @@ fn taker<'a>(
 struct Sink {
     w: Arc<Inner>,
     /// the list when the response started: the scan, the hit index, its
-    /// counter and the event's `kind` and `matched` all go by it
+    /// counter and the event's `kind` and `messages` all go by it
     list: Arc<List>,
     view: NotifyView,
     /// a held response (`xngin_response on`), not a tap
@@ -862,36 +1207,102 @@ impl Sink {
         if self.hold {
             inc(&w.c.held_hits);
         }
+        // the first line only: the others are in the event alone. The
+        // event's messages[0] is the same line: Scan::hits puts it first
         inc(&l.hits[i]);
-        let v = &self.view;
-        let ev = Event {
-            action: if self.deny.is_some() { "deny" } else { "log" },
-            client_ip: match v.get("src-ip") {
-                Some(ValueRef::Ipv4(a)) => Some(a.into()),
-                Some(ValueRef::Ipv6(a)) => Some(a.into()),
-                _ => None,
-            },
-            ct: lossy(v.get_bytes("content-type")),
-            encoding: &self.encoding,
-            full_body: v.full_body(),
-            host: lossy(v.kvl_bytes("req-headers", "host")),
-            kind: l.m.kind(),
-            matched: &l.m.patterns()[i],
-            method: lossy(v.get_bytes("method")),
-            mode: if self.hold { "hold" } else { "tap" },
-            request_id: lossy(v.get_bytes("request-id")),
-            status: v.get("status").and_then(|s| s.as_i64()).unwrap_or(0),
-            truncated,
-            ts: now(),
-            uri: lossy(v.get_bytes("uri")),
-            x_request_id: v
-                .kvl_bytes("req-headers", "x-request-id")
-                .map(String::from_utf8_lossy),
-        };
         // full or closed: the event is dropped, never waited for (a
         // deny still happens)
-        if w.events.try_send(ev.line()).is_err() {
+        if w.events.try_send(self.event(truncated).line()).is_err() {
             inc(&w.c.events_dropped);
+        }
+    }
+
+    /// The event of this sink's hit.
+    fn event(&self, truncated: bool) -> Event<'_> {
+        let (w, l, v) = (&self.w, &self.list, &self.view);
+        // a held response under --action deny: blocked on this hit
+        let deny = self.deny.is_some();
+        let messages = self
+            .cur
+            .scan
+            .hits()
+            .iter()
+            .enumerate()
+            .map(|(k, h)| self.message(k, h))
+            .collect();
+        Event {
+            transaction: Transaction {
+                client_ip: match v.get("src-ip") {
+                    Some(ValueRef::Ipv4(a)) => Some(a.into()),
+                    Some(ValueRef::Ipv6(a)) => Some(a.into()),
+                    _ => None,
+                },
+                time_stamp: time_stamp(now()),
+                server_id: w.server_id.as_deref(),
+                unique_id: v
+                    .get_bytes("request-id")
+                    .filter(|b| !b.is_empty())
+                    .map(String::from_utf8_lossy),
+                is_interrupted: deny,
+                request: ReqPart {
+                    method: lossy(v.get_bytes("method")),
+                    http_version: v.get_bytes("http-version").map(String::from_utf8_lossy),
+                    hostname: v
+                        .kvl_bytes("req-headers", "host")
+                        .map(String::from_utf8_lossy),
+                    uri: lossy(v.get_bytes("uri")),
+                    headers: Headers::of(v.kvl_entries("req-headers")),
+                },
+                response: ResPart {
+                    body: self
+                        .cur
+                        .frag
+                        .as_ref()
+                        .map(|f| String::from_utf8_lossy(&f.body)),
+                    http_code: v.get("status").and_then(|s| s.as_i64()).unwrap_or(0),
+                    headers: res_headers(v),
+                },
+                producer: Producer {
+                    modsecurity: PRODUCER,
+                    connector: "xngin",
+                    secrules_engine: if deny { "On" } else { "DetectionOnly" },
+                },
+                messages,
+                leak_watch: LeakWatch {
+                    mode: if self.hold { "hold" } else { "tap" },
+                    action: if deny { "deny" } else { "log" },
+                    kind: l.m.kind(),
+                    encoding: &self.encoding,
+                    truncated,
+                    full_body: v.full_body(),
+                },
+            },
+        }
+    }
+
+    /// The `messages` entry of hit `h`, the `k`th of the scan's hits.
+    fn message(&self, k: usize, h: &Hit) -> Message<'_> {
+        let (l, file) = (&self.list, self.w.list_path.as_str());
+        // None under --context 0: no body byte in the event; no data when
+        // no byte of the match was kept
+        let (value, data) = match self.cur.frag.as_ref().and_then(|f| f.data.get(k)) {
+            None => (None, None),
+            Some((d, o)) => {
+                let v = String::from_utf8_lossy(d).into_owned() + &omitted_mark(*o);
+                let data = (!d.is_empty()).then(|| format!("Matched Data: {v}"));
+                (Some(v), data)
+            }
+        };
+        let line = l.m.line_no(h.pattern).to_string();
+        Message {
+            message: &l.m.patterns()[h.pattern],
+            details: Details {
+                matched: match_text(l.m.list_kind().operator(), file, value.as_deref()),
+                rule_id: line.clone(),
+                file,
+                line_number: line,
+                data,
+            },
         }
     }
 
@@ -1037,12 +1448,7 @@ impl AgentHandler for Watch {
         let list = self.0.lists.current();
         Some(Box::new(Sink {
             w: Arc::clone(&self.0),
-            cur: Cursor {
-                scan: list.m.stream_capped(self.0.max_decoded),
-                seen: 0,
-                cut: false,
-                hit: None,
-            },
+            cur: Cursor::new(list.m.stream_capped(self.0.max_decoded), self.0.context),
             list,
             view: view.clone(),
             hold,
@@ -1081,31 +1487,371 @@ impl AgentHandler for Watch {
 mod tests {
     use super::*;
 
-    /// The derived line reads as `json_line` of the same fields in a
-    /// `serde_json::Map`: the fields are declared sorted.
+    /// An event with every field set.
+    fn full_event() -> Event<'static> {
+        Event {
+            transaction: Transaction {
+                client_ip: Some("2001:db8::1".parse().unwrap()),
+                time_stamp: "Tue Dec 15 13:27:25 2026".into(),
+                server_id: Some("lw1"),
+                unique_id: Some("rid\t1".into()),
+                is_interrupted: true,
+                request: ReqPart {
+                    method: "GET".into(),
+                    http_version: Some("1.1".into()),
+                    hostname: Some("h\u{e9}".into()),
+                    uri: "/p?x=\u{85}".into(),
+                    headers: Headers(vec![
+                        ("Host".into(), "h".into()),
+                        ("cookie".into(), "a=1; b=2".into()),
+                    ]),
+                },
+                response: ResPart {
+                    body: Some("x secret\u{2028}y".into()),
+                    http_code: 500,
+                    headers: Headers(vec![("Content-Type".into(), "text/html".into())]),
+                },
+                producer: Producer {
+                    modsecurity: PRODUCER,
+                    connector: "xngin",
+                    secrules_engine: "On",
+                },
+                messages: vec![Message {
+                    message: "secret",
+                    details: Details {
+                        matched: match_text("PmFromFile", "/l.txt", Some("secret")),
+                        rule_id: "4".into(),
+                        file: "/l.txt",
+                        line_number: "4".into(),
+                        data: Some("Matched Data: secret".into()),
+                    },
+                }],
+                leak_watch: LeakWatch {
+                    mode: "hold",
+                    action: "deny",
+                    kind: "pm",
+                    encoding: "gzip",
+                    truncated: true,
+                    full_body: false,
+                },
+            },
+        }
+    }
+
+    /// Keys in declaration order (a ModSecurity record's), one line, and
+    /// every optional field left out when unknown. (The fields never
+    /// written are checked on the events a sink writes, in
+    /// leak_watch_handler.)
     #[test]
-    fn event_fields_sorted() {
-        let mut ev = Event {
-            action: "deny",
-            client_ip: Some("2001:db8::1".parse().unwrap()),
-            ct: "text/html".into(),
-            encoding: "gzip",
-            full_body: true,
-            host: "h\u{e9}\"x".into(),
-            kind: "pm",
-            matched: "Fatal\u{2028}error",
-            method: "GET".into(),
-            mode: "hold",
-            request_id: "rid\t1".into(),
-            status: 500,
-            truncated: true,
-            ts: 1.5,
-            uri: "/p?x=\u{85}".into(),
-            x_request_id: Some("req-\u{2029}".into()),
+    fn event_keys_in_order_and_unknown_left_out() {
+        let mut ev = full_event();
+        let line = ev.line();
+        assert_eq!(
+            line,
+            concat!(
+                r#"{"transaction":{"client_ip":"2001:db8::1","time_stamp":"Tue Dec 15 13:27:25 2026","#,
+                r#""server_id":"lw1","unique_id":"rid\t1","is_interrupted":true,"#,
+                r#""request":{"method":"GET","http_version":"1.1","hostname":"h"#,
+                "\u{e9}",
+                r#"","uri":"/p?x=\u0085","headers":{"Host":"h","cookie":"a=1; b=2"}},"#,
+                r#""response":{"body":"x secret\u2028y","http_code":500,"#,
+                r#""headers":{"Content-Type":"text/html"}},"#,
+                r#""producer":{"modsecurity":"leak_watch "#,
+                env!("CARGO_PKG_VERSION"),
+                r#"","connector":"xngin","secrules_engine":"On"},"#,
+                r#""messages":[{"message":"secret","details":{"#,
+                r#""match":"Matched \"Operator `PmFromFile' with parameter `/l.txt' against "#,
+                r#"variable `RESPONSE_BODY' (Value: `secret' )","ruleId":"4","file":"/l.txt","#,
+                r#""lineNumber":"4","data":"Matched Data: secret"}}],"#,
+                r#""leak_watch":{"mode":"hold","action":"deny","kind":"pm","encoding":"gzip","#,
+                r#""truncated":true,"full_body":false}}}"#,
+            )
+        );
+        // every optional field absent: left out, never written empty
+        let t = &mut ev.transaction;
+        (t.client_ip, t.server_id, t.unique_id) = (None, None, None);
+        // written either way
+        t.is_interrupted = false;
+        (t.request.http_version, t.request.hostname) = (None, None);
+        (t.request.headers, t.response.headers) = (Headers::default(), Headers::default());
+        t.response.body = None;
+        t.messages[0].details.data = None;
+        t.messages[0].details.matched = match_text("Rx", "-", None);
+        let bare = ev.line();
+        assert_eq!(
+            bare,
+            concat!(
+                r#"{"transaction":{"time_stamp":"Tue Dec 15 13:27:25 2026","is_interrupted":false,"#,
+                r#""request":{"method":"GET","uri":"/p?x=\u0085"},"response":{"http_code":500},"#,
+                r#""producer":{"modsecurity":"leak_watch "#,
+                env!("CARGO_PKG_VERSION"),
+                r#"","connector":"xngin","secrules_engine":"On"},"#,
+                r#""messages":[{"message":"secret","details":{"#,
+                r#""match":"Matched \"Operator `Rx' with parameter `-' against "#,
+                r#"variable `RESPONSE_BODY'","ruleId":"4","file":"/l.txt","lineNumber":"4"}}],"#,
+                r#""leak_watch":{"mode":"hold","action":"deny","kind":"pm","encoding":"gzip","#,
+                r#""truncated":true,"full_body":false}}}"#,
+            )
+        );
+        for l in [&line, &bare] {
+            assert!(l.capacity() == l.len(), "no slack in a queued line");
+        }
+    }
+
+    #[test]
+    fn headers_grouped_and_joined() {
+        let e: [(&[u8], &[u8]); 7] = [
+            (b"Accept", b"a"),
+            (b"Cookie", b"x=1"),
+            (b"accept", b"b"),
+            (b"cookie", b"y=2"),
+            (b"X-\xff", b"\xfe"),
+            (b"ACCEPT", b"c"),
+            // another invalid name, the same once lossy: one key, never
+            // a duplicate one in the JSON object
+            (b"x-\xfe", b"d"),
+        ];
+        let mut h = Headers::of(e.into_iter());
+        h.add_missing("accept", "no".into());
+        h.add_missing("Content-Type", "text/html".into());
+        assert_eq!(
+            serde_json::to_string(&h).unwrap(),
+            "{\"Accept\":\"a, b, c\",\"Cookie\":\"x=1; y=2\",\"X-\u{fffd}\":\"\u{fffd}, d\",\
+             \"Content-Type\":\"text/html\"}"
+        );
+    }
+
+    #[test]
+    fn many_distinct_headers_grouped() {
+        // as many names as a frame holds, each seen twice in another
+        // case: one key per name, first-seen order and spelling
+        const N: usize = 5000;
+        let names: Vec<String> = (0..N).map(|i| format!("X-H{i}")).collect();
+        let lower: Vec<String> = names.iter().map(|n| n.to_ascii_lowercase()).collect();
+        let vals: Vec<String> = (0..N).map(|i| format!("v{i}")).collect();
+        let e = (names.iter().zip(&vals))
+            .chain(lower.iter().rev().zip(vals.iter().rev()))
+            .map(|(k, v)| (k.as_bytes(), v.as_bytes()));
+        let h = Headers::of(e);
+        assert_eq!(h.0.len(), N);
+        for (i, (k, v)) in h.0.iter().enumerate() {
+            assert_eq!(k, &names[i]);
+            assert_eq!(v, &format!("v{i}, v{i}"));
+        }
+    }
+
+    #[test]
+    fn time_stamp_in_ctime_form() {
+        // SAFETY: an all-zero `tm` is valid
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        (tm.tm_year, tm.tm_mon, tm.tm_mday, tm.tm_wday) = (126, 11, 15, 2);
+        (tm.tm_hour, tm.tm_min, tm.tm_sec) = (13, 7, 5);
+        assert_eq!(ctime_of(&tm), "Tue Dec 15 13:07:05 2026");
+        // %e: the day padded with a space
+        (tm.tm_mday, tm.tm_wday, tm.tm_mon) = (3, 6, 0);
+        assert_eq!(ctime_of(&tm), "Sat Jan  3 13:07:05 2026");
+        // local time, whatever the zone: libc's own ctime form of the
+        // same localtime (strftime in the C locale: Rust never calls
+        // setlocale) as the oracle
+        let oracle = |t: i64| {
+            let tt = t as libc::time_t;
+            // SAFETY: an all-zero `tm` is valid; pointers to locals
+            let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+            assert!(!unsafe { libc::localtime_r(&tt, &mut tm) }.is_null());
+            let mut buf = [0u8; 64];
+            // SAFETY: the buffer's own length; a NUL-terminated format
+            let n = unsafe {
+                libc::strftime(
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                    c"%a %b %e %H:%M:%S %Y".as_ptr(),
+                    &tm,
+                )
+            };
+            String::from_utf8(buf[..n].to_vec()).unwrap()
         };
-        let want = |ev: &Event| json_line(&serde_json::to_value(ev).unwrap());
-        assert_eq!(ev.line(), want(&ev));
-        (ev.client_ip, ev.x_request_id, ev.ts) = (None, None, f64::NAN);
-        assert_eq!(ev.line(), want(&ev));
+        // 2001-09-09, 2024-02-29 (a leap day), 2026-12-15, now
+        for t in [1_000_000_000, 1_709_208_000, 1_797_340_045, now()] {
+            assert_eq!(time_stamp(t), oracle(t), "{t}");
+            assert_eq!(time_stamp(t).len(), 24);
+        }
+    }
+
+    /// A cursor under `max` and `context` fed `pieces` until it stops.
+    fn fed(m: &Matcher, max: usize, context: usize, pieces: &[&[u8]]) -> Cursor {
+        let mut c = Cursor::new(m.stream_capped(max), context);
+        for p in pieces {
+            if !c.take(m, max, p) {
+                break;
+            }
+        }
+        c
+    }
+
+    /// The fragment as text: body, then each hit's data and omitted count.
+    fn frag(c: &Cursor) -> (String, Vec<(String, usize)>) {
+        let f = c.frag.as_ref().expect("a fragment");
+        let s = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        (s(&f.body), f.data.iter().map(|(d, o)| (s(d), *o)).collect())
+    }
+
+    fn d(v: &[(&str, usize)]) -> Vec<(String, usize)> {
+        v.iter().map(|(s, o)| (s.to_string(), *o)).collect()
+    }
+
+    #[test]
+    fn fragment_around_a_match_mid_piece() {
+        let body: &[u8] = b"0123456789secretABCDEFGHIJ";
+        let pm = Matcher::pm("secret", false).unwrap();
+        let re = Matcher::re("sec[a-z]+", false, 1024).unwrap();
+        for m in [&pm, &re] {
+            let c = fed(m, 1 << 20, 6, &[body]);
+            assert_eq!(c.hit, Some(0));
+            assert_eq!(frag(&c), ("456789secretABCDEF".into(), d(&[("secret", 0)])));
+        }
+        // several lines: the reported one first, each with its own bytes
+        let m = Matcher::pm("secret\ntoken", false).unwrap();
+        let c = fed(&m, 1 << 20, 6, &[b"..token..secret.."]);
+        assert_eq!(c.hit, Some(1));
+        assert_eq!(
+            frag(&c),
+            ("..token..secr".into(), d(&[("token", 0), ("secret", 0)]))
+        );
+    }
+
+    #[test]
+    fn fragment_keeps_the_original_case() {
+        let m = Matcher::pm("secret", true).unwrap();
+        let c = fed(&m, 1 << 20, 6, &[b"aXx", b"SeCrEtyYz"]);
+        assert_eq!(frag(&c), ("aXxSeCrEtyYz".into(), d(&[("SeCrEt", 0)])));
+    }
+
+    #[test]
+    fn fragment_at_a_piece_boundary() {
+        let m = Matcher::pm("secret", false).unwrap();
+        // split across pieces: its start comes from the tail
+        let c = fed(&m, 1 << 20, 8, &[b"0123sec", b"ret4567"]);
+        assert_eq!(frag(&c), ("0123secret4567".into(), d(&[("secret", 0)])));
+        // the tail is the last context bytes, the match's start included:
+        // fewer bytes before it
+        let c = fed(&m, 1 << 20, 6, &[b"0123sec", b"ret4567"]);
+        assert_eq!(frag(&c), ("123secret4567".into(), d(&[("secret", 0)])));
+        // right at the piece's start
+        let c = fed(&m, 1 << 20, 6, &[b"0123", b"secret45"]);
+        assert_eq!(frag(&c), ("0123secret45".into(), d(&[("secret", 0)])));
+    }
+
+    #[test]
+    fn fragment_of_a_match_that_began_before_the_tail() {
+        // no longest match: the scan keeps the whole --re-window, more
+        // than the context
+        let m = Matcher::re("a[0-9]+z", false, 1024).unwrap();
+        let c = fed(&m, 1 << 20, 4, &[b"a0123456789", b"0123456789z!!"]);
+        // the kept part: the tail "6789", the piece up to z (15 bytes);
+        // omitted: the 22-byte match less the 4 kept, the 7 bytes lost
+        // before the tail included
+        assert_eq!(
+            frag(&c),
+            ("6789 (18 bytes omitted)!!".into(), d(&[("6789", 18)]))
+        );
+    }
+
+    #[test]
+    fn fragment_of_a_later_hit_wholly_before_the_tail() {
+        // `ab\B` fails at the first piece's end (an incomplete character
+        // is no word character) and matches once the next piece completes
+        // `é`: its match lies before the 1-byte tail
+        let m = Matcher::re("Z\nab\\B", false, 1024).unwrap();
+        let c = fed(&m, 1 << 20, 1, &[b"ab\xc3", b"\xa9Z"]);
+        let f = c.frag.as_ref().unwrap();
+        assert_eq!(c.hit, Some(0));
+        assert_eq!(f.body, b"\xa9Z");
+        // nothing kept of `ab`: both its bytes omitted
+        assert_eq!(f.data, [(b"Z".to_vec(), 0), (Vec::new(), 2)]);
+    }
+
+    #[test]
+    fn fragment_cuts_a_long_match_at_context() {
+        let m = Matcher::re("secret[a-z]*", false, 1024).unwrap();
+        let c = fed(&m, 1 << 20, 4, &[b"xxsecretaaaaaaaaaaaaYY"]);
+        assert_eq!(
+            frag(&c),
+            ("xxsecr (14 bytes omitted)YY".into(), d(&[("secr", 14)]))
+        );
+    }
+
+    #[test]
+    fn fragment_stops_at_the_decoded_cap() {
+        let m = Matcher::pm("secret", false).unwrap();
+        let c = fed(&m, 16, 8, &[b"0123456secret789ABCDEF"]);
+        assert!(c.cut);
+        assert_eq!(frag(&c), ("0123456secret789".into(), d(&[("secret", 0)])));
+        // a tail under a cap below the context reserves no more than the cap
+        let c = fed(&m, 6, 8, &[b"abc", b"defghi"]);
+        assert!(c.tail.capacity() <= 6, "{}", c.tail.capacity());
+        assert!(c.frag.is_none());
+    }
+
+    #[test]
+    fn tail_rolls_over_small_pieces() {
+        let m = Matcher::pm("secret", false).unwrap();
+        let mut c = Cursor::new(m.stream(), 8);
+        for p in [&b"abc"[..], b"def", b"ghi", b"jkl", b"mno"] {
+            assert!(c.take(&m, usize::MAX, p));
+            assert!(c.tail.len() <= 8 && c.tail.capacity() <= 8);
+        }
+        assert_eq!(c.tail, b"hijklmno");
+        let cap = c.tail.capacity();
+        assert!(!c.take(&m, usize::MAX, b"Xsecret"));
+        assert_eq!(c.tail.capacity(), cap, "no growth");
+        assert_eq!(frag(&c), ("ijklmnoXsecret".into(), d(&[("secret", 0)])));
+        // pieces longer than the context: their last context bytes
+        let mut c = Cursor::new(m.stream(), 8);
+        for p in [[b'a'; 100], [b'b'; 100]] {
+            assert!(c.take(&m, usize::MAX, &p));
+            assert_eq!(c.tail.capacity(), 8);
+        }
+        assert_eq!(c.tail, b"bbbbbbbb");
+        // both ways mixed: small after large, large after small
+        let mut c = Cursor::new(m.stream(), 8);
+        let steps: [(&[u8], &[u8]); 5] = [
+            (b"abc", b"abc"),
+            (b"0123456789", b"23456789"),
+            (b"xy", b"456789xy"),
+            (b"z", b"56789xyz"),
+            (b"ABCDEFGHI", b"BCDEFGHI"),
+        ];
+        for (p, tail) in steps {
+            assert!(c.take(&m, usize::MAX, p));
+            assert_eq!(c.tail, tail);
+            assert_eq!(c.tail.capacity(), 8, "no growth");
+        }
+    }
+
+    #[test]
+    fn context_zero_keeps_nothing() {
+        let m = Matcher::pm("secret", false).unwrap();
+        let c = fed(&m, 1 << 20, 0, &[b"abc", b"xsecrety"]);
+        assert_eq!(c.hit, Some(0));
+        assert!(c.frag.is_none());
+        assert_eq!(c.tail.capacity(), 0);
+    }
+
+    #[test]
+    fn fragment_of_a_body_shorter_than_context() {
+        let m = Matcher::pm("secret", false).unwrap();
+        let c = fed(&m, 1 << 20, CONTEXT, &[b"ab ", b"secret", b" cd"]);
+        assert_eq!(frag(&c), ("ab secret".into(), d(&[("secret", 0)])));
+        let c = fed(&m, 1 << 20, CONTEXT, &[b"ab ", b"x secret cd"]);
+        assert_eq!(frag(&c), ("ab x secret cd".into(), d(&[("secret", 0)])));
+    }
+
+    #[test]
+    fn fragment_after_is_the_piece_of_the_hit() {
+        // the scan stops at the hit: the next piece is never read
+        let m = Matcher::pm("secret", false).unwrap();
+        let c = fed(&m, 1 << 20, 8, &[b"xxsecretyy", b"zzzz"]);
+        assert_eq!(c.seen, 10);
+        assert_eq!(frag(&c), ("xxsecretyy".into(), d(&[("secret", 0)])));
     }
 }

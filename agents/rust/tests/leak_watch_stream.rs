@@ -20,8 +20,8 @@ use common::{
 };
 use phrases::{Matcher, RE_WINDOW};
 use tap::{
-    assert_leak_deny, assert_mode_action, drive, drive_held, drive_held_pieces, drive_pieces,
-    event, held_view, pm, pm_watch, pm_watch_action, view, watch_with, Held, Notify, LIST,
+    assert_leak_deny, assert_mode_action, at, drive, drive_held, drive_held_pieces, drive_pieces,
+    event, held_view, matched, pm, pm_watch, pm_watch_action, view, watch_with, Held, Notify, LIST,
 };
 use watch::Action;
 use xngin_rs::decode::{Outcome, Progress, StreamDecoder};
@@ -218,16 +218,16 @@ fn sink_hit_stops_at_once_with_the_event() {
         assert!(stopped);
         assert_eq!(n, 2, "stops in the chunk that completes the match");
         let e = event(&rx);
-        assert_eq!(e["kind"], "pm");
-        assert_eq!(e["matched"], "Fatal error");
-        assert_eq!(e["host"], "shop.example");
-        assert_eq!(e["uri"], "/p?x=1");
-        assert_eq!(e["method"], "GET");
-        assert_eq!(e["status"], 500);
-        assert_eq!(e["request_id"], "rid-1");
-        assert_eq!(e["ct"], "text/html");
-        assert_eq!(e["encoding"], "");
-        assert_eq!(e["truncated"], false);
+        assert_eq!(at(&e, "leak_watch/kind"), "pm");
+        assert_eq!(matched(&e), "Fatal error");
+        assert_eq!(at(&e, "request/hostname"), "shop.example");
+        assert_eq!(at(&e, "request/uri"), "/p?x=1");
+        assert_eq!(at(&e, "request/method"), "GET");
+        assert_eq!(at(&e, "response/http_code"), 500);
+        assert_eq!(at(&e, "unique_id"), "rid-1");
+        assert_eq!(at(&e, "response/headers/Content-Type"), "text/html");
+        assert_eq!(at(&e, "leak_watch/encoding"), "");
+        assert_eq!(at(&e, "leak_watch/truncated"), false);
         let c = w.counters();
         // a Stop drops the sink without finish: counted, not aborted
         assert_eq!((c.responses, c.hits, c.truncated, c.aborted), (1, 1, 0, 0));
@@ -239,9 +239,9 @@ fn sink_hit_stops_at_once_with_the_event() {
         let (_, stopped) = drive(&w, &view("gzip"), &data, 333, false);
         assert!(stopped);
         let e = event(&rx);
-        assert_eq!(e["matched"], "Fatal error");
-        assert_eq!(e["encoding"], "gzip");
-        assert_eq!(e["truncated"], false);
+        assert_eq!(matched(&e), "Fatal error");
+        assert_eq!(at(&e, "leak_watch/encoding"), "gzip");
+        assert_eq!(at(&e, "leak_watch/truncated"), false);
     }
 }
 
@@ -259,7 +259,7 @@ fn sink_truncated_is_the_last_frame_flag_or_the_cap() {
     // a hit stops the tap before LAST: its flag is never seen
     let body = [page(3_000), b"Fatal error".to_vec(), page(3_000)].concat();
     assert!(drive(&w, &view(""), &body, 1000, true).1);
-    assert_eq!(event(&rx)["truncated"], false);
+    assert_eq!(at(&event(&rx), "leak_watch/truncated"), false);
     let c = w.counters();
     assert_eq!((c.responses, c.truncated, c.hits), (3, 1, 1));
 }
@@ -292,7 +292,7 @@ fn split_bodies(a: &[u8], b: &[u8]) -> Vec<(&'static str, Vec<u8>, usize)> {
 fn sink_phrase_across_a_frame_boundary_in_every_coding() {
     // the decoded boundary falls inside the phrase: the sink carries a
     // tail across frames, whatever the coding
-    for (m, kind, matched) in [
+    for (m, kind, line) in [
         (Matcher::pm(LIST, false).unwrap(), "pm", "SQL syntax error"),
         (Matcher::pm(LIST, true).unwrap(), "pm", "SQL syntax error"),
         (
@@ -303,8 +303,13 @@ fn sink_phrase_across_a_frame_boundary_in_every_coding() {
     ] {
         let a = [page(5_000), b"xx SQL syn".to_vec()].concat();
         let b = [b"tax error yy".to_vec(), page(3_000)].concat();
+        // the fragment: the tail of the earlier output (its last 64
+        // decoded bytes, the match's start included), the rest of the
+        // match and 64 bytes after it
+        let want = [&a[a.len() - 64..], &b[..9 + 64]].concat();
         for (enc, wire, cut) in split_bodies(&a, &b) {
             let (w, rx) = watch_with(m.clone(), MAX_DECODED);
+            let w = w.with_context(64);
             let (n, stopped) = drive_pieces(
                 &w,
                 &Notify::ce(header(enc)).view(),
@@ -314,11 +319,22 @@ fn sink_phrase_across_a_frame_boundary_in_every_coding() {
             assert_eq!((n, stopped), (2, true), "{kind} {enc:?}");
             let e = event(&rx);
             assert_eq!(
-                (e["kind"].as_str(), e["matched"].as_str()),
-                (Some(kind), Some(matched)),
+                (at(&e, "leak_watch/kind").as_str(), matched(&e).as_str()),
+                (Some(kind), Some(line)),
                 "{enc:?}"
             );
-            assert_eq!(e["encoding"], header(enc));
+            assert_eq!(at(&e, "leak_watch/encoding"), header(enc));
+            // the match's bytes span the frames: tail then piece
+            assert_eq!(
+                at(&e, "messages/0/details/data"),
+                "Matched Data: SQL syntax error",
+                "{kind} {enc:?}"
+            );
+            assert_eq!(
+                at(&e, "response/body").as_str().map(str::as_bytes),
+                Some(&want[..]),
+                "{kind} {enc:?}"
+            );
         }
     }
 }
@@ -346,7 +362,7 @@ fn sink_long_phrase_across_a_frame_boundary_in_every_coding() {
                 false,
             );
             assert_eq!((n, stopped), (2, true), "{} {enc:?}", m.kind());
-            assert_eq!(event(&rx)["matched"], m.patterns()[1].as_str());
+            assert_eq!(matched(&event(&rx)), m.patterns()[1].as_str());
         }
     }
 }
@@ -376,7 +392,7 @@ fn sink_identity_phrase_across_many_small_frames() {
                 "{} {size}: stops at the completing frame",
                 m.kind()
             );
-            assert!(event(&rx)["matched"].is_string());
+            assert!(matched(&event(&rx)).is_string());
         }
     }
 }
@@ -422,7 +438,7 @@ fn sink_one_event_per_response() {
     for enc in ["", "gzip", "br"] {
         let (_, stopped) = drive(&w, &view(header(enc)), &encode(enc, &body), 7, false);
         assert!(stopped);
-        assert_eq!(event(&rx)["matched"], "Fatal error");
+        assert_eq!(matched(&event(&rx)), "Fatal error");
         assert!(rx.try_recv().is_err(), "{enc:?}");
     }
     assert_eq!(w.counters().hits, 3);
@@ -439,15 +455,15 @@ fn sink_sniffs_a_body_without_content_encoding() {
             let (_, stopped) = drive(&w, &view(""), &data, 4096, false);
             assert!(stopped, "{enc}");
             let e = event(&rx);
-            assert_eq!(e["matched"], "SQL syntax error", "{enc}");
-            assert_eq!(e["encoding"], enc);
+            assert_eq!(matched(&e), "SQL syntax error", "{enc}");
+            assert_eq!(at(&e, "leak_watch/encoding"), enc);
         }
         // identity stays identity
         drive(&w, &view(""), &p, 4096, false);
-        assert_eq!(event(&rx)["encoding"], "");
+        assert_eq!(at(&event(&rx), "leak_watch/encoding"), "");
         // a declared encoding is never second-guessed
         drive(&w, &view("br"), &br(&p), 4096, false);
-        assert_eq!(event(&rx)["encoding"], "br");
+        assert_eq!(at(&event(&rx), "leak_watch/encoding"), "br");
         let c = w.counters();
         assert_eq!((c.sniffed, c.no_encoding, c.hits), (2, 3, 4));
     }
@@ -465,7 +481,7 @@ fn sink_sniffs_after_a_one_byte_first_frame() {
         assert_eq!((n, stopped), (2, true), "{enc}");
         let e = event(&rx);
         assert_eq!(
-            (e["matched"].as_str(), e["encoding"].as_str()),
+            (matched(&e).as_str(), at(&e, "leak_watch/encoding").as_str()),
             (Some("Fatal error"), Some(enc))
         );
     }
@@ -474,7 +490,7 @@ fn sink_sniffs_after_a_one_byte_first_frame() {
     q.extend_from_slice(b"atal error");
     let (n, stopped) = drive_pieces(&w, &view(""), &[&q[..1], &q[1..]], false);
     assert_eq!((n, stopped), (2, true));
-    assert_eq!(event(&rx)["encoding"], "");
+    assert_eq!(at(&event(&rx), "leak_watch/encoding"), "");
     let c = w.counters();
     assert_eq!((c.sniffed, c.hits, c.decode_error), (2, 3, 0));
 }
@@ -501,8 +517,8 @@ fn sink_sniffs_a_magic_split_across_frames() {
                     .any(|c| matches!(s.chunk(c), Flow::Stop));
                 assert!(stopped, "{enc} {first:?}");
                 let e = event(&rx);
-                assert_eq!(e["matched"], "SQL syntax error", "{enc} {first:?}");
-                assert_eq!(e["encoding"], enc, "{enc} {first:?}");
+                assert_eq!(matched(&e), "SQL syntax error", "{enc} {first:?}");
+                assert_eq!(at(&e, "leak_watch/encoding"), enc, "{enc} {first:?}");
                 n += 1;
             }
         }
@@ -516,7 +532,7 @@ fn sink_sniffs_a_magic_split_across_frames() {
         // a non-magic first byte decides at once
         let (k, stopped) = drive(&w, &view(""), b"zSQL syntax error", 1, false);
         assert!(stopped && k == 17);
-        assert_eq!(event(&rx)["encoding"], "");
+        assert_eq!(at(&event(&rx), "leak_watch/encoding"), "");
         let c = w.counters();
         assert_eq!(
             (c.sniffed, c.responses, c.decode_error, c.unsupported),
@@ -541,7 +557,7 @@ fn sink_hit_before_a_corrupt_block_is_found_in_any_split() {
             for size in [data.len(), data.len() - 1, 1000, 7, 1] {
                 let (_, stopped) = drive(&w, &view(header(enc)), &data, size, false);
                 assert!(stopped, "{enc} {size}");
-                assert_eq!(event(&rx)["matched"], "SQL syntax error", "{enc} {size}");
+                assert_eq!(matched(&event(&rx)), "SQL syntax error", "{enc} {size}");
                 n += 1;
             }
         }
@@ -604,7 +620,7 @@ fn sink_refuses_more_than_one_coding() {
     n.ces_split = true;
     let (_, stopped) = drive(&w, &n.view(), &gz(&p), 4096, false);
     assert!(stopped);
-    assert_eq!(event(&rx)["encoding"], "gzip");
+    assert_eq!(at(&event(&rx), "leak_watch/encoding"), "gzip");
 }
 
 #[test]
@@ -644,9 +660,9 @@ fn sink_hit_in_the_last_chunk_and_empty_body() {
     let (_, stopped) = drive(&w, &view(""), body, 5, true);
     assert!(stopped);
     let e = event(&rx);
-    assert_eq!(e["matched"], "Fatal error");
+    assert_eq!(matched(&e), "Fatal error");
     // a Stop never sees the LAST frame's TRUNCATED flag
-    assert_eq!(e["truncated"], false);
+    assert_eq!(at(&e, "leak_watch/truncated"), false);
     // empty body: finish only, nothing to find or decode; an
     // unsupported coding is counted as such, cut or not
     drive(&w, &view(""), b"", 5, false);
@@ -716,11 +732,11 @@ fn sink_identity_body_capped_at_max_decoded() {
     let (w, rx) = pm_watch();
     let exact = [vec![b'q'; MAX_DECODED - 11], b"Fatal error".to_vec()].concat();
     assert!(drive(&w, &view(""), &exact, 4096, false).1);
-    assert_eq!(event(&rx)["matched"], "Fatal error");
+    assert_eq!(matched(&event(&rx)), "Fatal error");
     // a larger cap finds the hit
     let (w, rx) = watch_with(pm(), 1 << 20);
     assert!(drive(&w, &view(""), &p, 4096, false).1);
-    assert_eq!(event(&rx)["matched"], "Fatal error");
+    assert_eq!(matched(&event(&rx)), "Fatal error");
 }
 
 /// Feed a raw tap to a sink in engine-sized BODY frames; at the end of
@@ -774,9 +790,9 @@ fn sink_small_raw_tap_inflates_past_the_default_cap() {
     let (_, stopped) = drive_tap(&w, &v, raw);
     assert!(stopped);
     let e = event(&rx);
-    assert_eq!(e["matched"], "Traceback (most recent call last)");
+    assert_eq!(matched(&e), "Traceback (most recent call last)");
     // the hit stops the tap before LAST and its TRUNCATED flag
-    assert_eq!(e["truncated"], false);
+    assert_eq!(at(&e, "leak_watch/truncated"), false);
     let c = w.counters();
     assert_eq!(
         (c.responses, c.hits, c.decode_partial, c.decode_error),
@@ -851,8 +867,8 @@ fn sink_hit_out_of_finish() {
     let (n, stopped) = drive(&w, &view("deflate"), &data[..200], 200, true);
     assert_eq!((n, stopped), (1, false), "no output before finish");
     let e = event(&rx);
-    assert_eq!(e["matched"], "Fatal error");
-    assert_eq!(e["truncated"], true);
+    assert_eq!(matched(&e), "Fatal error");
+    assert_eq!(at(&e, "leak_watch/truncated"), true);
     let c = w.counters();
     assert_eq!(
         (
@@ -875,8 +891,8 @@ fn sink_hit_in_a_held_magic_prefix_keeps_the_engine_cut() {
     let (n, stopped) = drive(&w, &view(""), b"(", 1, true);
     assert_eq!((n, stopped), (1, false), "held until finish");
     let e = event(&rx);
-    assert_eq!(e["matched"], "(");
-    assert_eq!(e["truncated"], true);
+    assert_eq!(matched(&e), "(");
+    assert_eq!(at(&e, "leak_watch/truncated"), true);
     let c = w.counters();
     assert_eq!((c.responses, c.truncated, c.hits), (1, 1, 1));
 }
@@ -925,9 +941,9 @@ fn sink_cap_is_the_same_for_identity_and_coded() {
         assert_eq!(w.counters().truncated, 1, "{enc:?}");
         assert!(rx.try_recv().is_err());
         assert!(whole(&hit_over));
-        assert_eq!(event(&rx)["truncated"], true, "{enc:?}");
+        assert_eq!(at(&event(&rx), "leak_watch/truncated"), true, "{enc:?}");
         assert!(whole(&hit_at_cap));
-        assert_eq!(event(&rx)["truncated"], false, "{enc:?}");
+        assert_eq!(at(&event(&rx), "leak_watch/truncated"), false, "{enc:?}");
         let c = w.counters();
         assert_eq!(
             (
@@ -983,7 +999,7 @@ fn held_log_hit_allows_before_last() {
     let frames = body.len().div_ceil(4096);
     assert!(n < frames, "before LAST: {n} of {frames}");
     let e = event(&rx);
-    assert_eq!(e["matched"], "Fatal error");
+    assert_eq!(matched(&e), "Fatal error");
     assert_mode_action(&e, "hold", "log");
     assert!(rx.try_recv().is_err(), "one event");
     let c = w.counters();
@@ -1006,8 +1022,8 @@ fn held_deny_hit_denies_at_once() {
         assert_leak_deny(end.verdict(), 451);
         assert!(n < data.len().div_ceil(1000), "{ce:?}: later BODY ignored");
         let e = event(&rx);
-        assert_eq!(e["matched"], "SQL syntax error", "{ce:?}");
-        assert_eq!(e["encoding"], ce);
+        assert_eq!(matched(&e), "SQL syntax error", "{ce:?}");
+        assert_eq!(at(&e, "leak_watch/encoding"), ce);
         assert_mode_action(&e, "hold", "deny");
         assert!(rx.try_recv().is_err(), "{ce:?}: one event");
         let c = w.counters();
@@ -1029,7 +1045,7 @@ fn held_deny_hit_in_the_last_frame() {
     assert_eq!(n, body.len().div_ceil(5));
     assert!(matches!(end, Held::Verdict(_)), "{end:?}");
     assert_leak_deny(end.verdict(), 403);
-    assert_eq!(event(&rx)["action"], "deny");
+    assert_eq!(at(&event(&rx), "leak_watch/action"), "deny");
     assert_eq!((w.counters().hits, w.counters().held_hits), (1, 1));
 }
 
@@ -1047,7 +1063,7 @@ fn held_deny_hit_in_the_decoder_flush() {
     assert_leak_deny(end.verdict(), 403);
     let e = event(&rx);
     assert_eq!(
-        (e["matched"].as_str(), e["action"].as_str()),
+        (matched(&e).as_str(), at(&e, "leak_watch/action").as_str()),
         (Some("Fatal error"), Some("deny"))
     );
     assert!(rx.try_recv().is_err(), "one event");
@@ -1062,7 +1078,7 @@ fn held_deny_hit_in_the_decoder_flush() {
         (1, false)
     );
     let e = event(&rx);
-    assert_eq!(e["matched"], "Fatal error");
+    assert_eq!(matched(&e), "Fatal error");
     assert_mode_action(&e, "tap", "log");
     assert!(rx.try_recv().is_err(), "one event");
     let c = w.counters();
@@ -1086,7 +1102,7 @@ fn held_deny_regex_across_a_frame_boundary() {
         assert_leak_deny(end.verdict(), 403);
         let e = event(&rx);
         assert_eq!(
-            (e["kind"].as_str(), e["matched"].as_str()),
+            (at(&e, "leak_watch/kind").as_str(), matched(&e).as_str()),
             (Some("re"), Some("ORA-\\d{5}")),
             "{enc:?}"
         );
@@ -1109,7 +1125,7 @@ fn held_hit_in_a_magic_prefix() {
     assert!(matches!(end, Held::Finish(None)), "{end:?}");
     let e = event(&rx);
     assert_eq!(
-        (e["matched"].as_str(), e["action"].as_str()),
+        (matched(&e).as_str(), at(&e, "leak_watch/action").as_str()),
         (Some("("), Some("log"))
     );
     assert!(rx.try_recv().is_err(), "one event");
@@ -1122,7 +1138,7 @@ fn held_hit_in_a_magic_prefix() {
     assert_eq!(n, 1);
     assert!(matches!(end, Held::Verdict(_)), "{end:?}");
     assert_leak_deny(end.verdict(), 403);
-    assert_eq!(event(&rx)["action"], "deny");
+    assert_eq!(at(&event(&rx), "leak_watch/action"), "deny");
     assert!(rx.try_recv().is_err(), "one event");
     let c = w.counters();
     assert_eq!((c.responses, c.hits, c.held, c.held_hits), (1, 1, 1, 1));
@@ -1220,14 +1236,17 @@ fn held_deny_does_not_sniff() {
     assert_eq!((c.sniffed, c.no_encoding, c.hits, c.held), (0, 1, 0, 1));
     // the same watch's taps still sniff
     assert!(drive(&w, &view(""), &data, 4096, false).1);
-    assert_eq!(event(&rx)["action"], "log");
+    assert_eq!(at(&event(&rx), "leak_watch/action"), "log");
 
     let (w, rx) = pm_watch_action(Action::Log);
     let (_, end) = drive_held(&w, &held_view(""), &data, 4096);
     assert!(matches!(end, Held::Stop), "{end:?}");
     let e = event(&rx);
     assert_eq!(
-        (e["encoding"].as_str(), e["mode"].as_str()),
+        (
+            at(&e, "leak_watch/encoding").as_str(),
+            at(&e, "leak_watch/mode").as_str()
+        ),
         (Some("gzip"), Some("hold"))
     );
     let c = w.counters();

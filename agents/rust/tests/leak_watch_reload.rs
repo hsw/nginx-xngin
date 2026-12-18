@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use common::MAX_DECODED;
 use phrases::{ListKind, ListOpts, Matcher};
-use tap::{drive, event, view, watch_with};
+use tap::{at, drive, event, event_of, matched, view, watch_with};
 use watch::{Reload, Reloader, Watch};
 use xngin_rs::{AgentHandler, Flow};
 
@@ -72,7 +72,7 @@ fn open_tap_finishes_on_its_list() {
     assert!(matches!(old1.chunk(A.as_bytes()), Flow::Stop));
     let e = event(&rx);
     assert_eq!(
-        (e["kind"].as_str(), e["matched"].as_str()),
+        (at(&e, "leak_watch/kind").as_str(), matched(&e).as_str()),
         (Some("pm"), Some(A))
     );
     drop(old1);
@@ -80,14 +80,14 @@ fn open_tap_finishes_on_its_list() {
     // an entry in both: index 1 on the old list, 0 on the new one; the
     // shared counter takes the hit
     assert!(matches!(old2.chunk(B.as_bytes()), Flow::Stop));
-    assert_eq!(event(&rx)["matched"], B);
+    assert_eq!(matched(&event(&rx)), B);
     drop(old2);
     assert_eq!(hits(&w), by_entry(&[(B, 1), (C, 0)]));
 
     // a tap that starts after the swap runs on the new list
     assert!(!hit(&w, A));
     assert!(hit(&w, C));
-    assert_eq!(event(&rx)["matched"], C);
+    assert_eq!(matched(&event(&rx)), C);
     assert_eq!(hits(&w), by_entry(&[(B, 1), (C, 1)]));
 
     // `hits` counts every hit; the dropped entry's one is in no counter
@@ -153,7 +153,7 @@ fn old_tap_hit_after_two_swaps_counts_where_the_entry_is() {
     w.list_handle().swap(pm(&[C, A]));
     w.list_handle().swap(pm(&[D, C, A]));
     assert!(matches!(old.chunk(A.as_bytes()), Flow::Stop));
-    assert_eq!(event(&rx)["matched"], A);
+    assert_eq!(matched(&event(&rx)), A);
     drop(old);
     assert_eq!(hits(&w), by_entry(&[(D, 0), (C, 0), (A, 1)]));
 }
@@ -247,9 +247,9 @@ fn reload_of_a_changed_list_swaps_it_in() {
     assert_eq!(hits(&w), by_entry(&[(B, 1), (C, 0)]));
     assert!(hit(&w, C));
     assert!(!hit(&w, A));
-    assert_eq!(event(&rx)["matched"], C);
+    assert_eq!(matched(&event(&rx)), C);
     assert!(matches!(old.chunk(A.as_bytes()), Flow::Stop));
-    assert_eq!(event(&rx)["matched"], A);
+    assert_eq!(matched(&event(&rx)), A);
 
     // read again: nothing new
     let before = w.list_handle().current();
@@ -275,7 +275,7 @@ fn reload_keeps_the_list_kind_and_options() {
     assert!(!hit(&w, "FATAL ERROR"));
     let e = event(&rx);
     assert_eq!(
-        (e["kind"].as_str(), e["matched"].as_str()),
+        (at(&e, "leak_watch/kind").as_str(), matched(&e).as_str()),
         (Some("re"), Some("other error"))
     );
 }
@@ -577,10 +577,7 @@ fn taps_take_a_whole_list_while_it_is_swapped() {
     let taps: u64 = taps.into_iter().map(|t| t.join().unwrap()).sum();
     let mut events = 0;
     while let Ok(line) = rx.try_recv() {
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&line).unwrap()["matched"],
-            A
-        );
+        assert_eq!(*matched(&event_of(&line)), A);
         events += 1;
     }
     let c = w.counters();
