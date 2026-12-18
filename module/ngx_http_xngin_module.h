@@ -444,6 +444,9 @@ struct ngx_http_xngin_conn_s {
                                             table, sent in ENGINE_HELLO */
     size_t                  max_frame;
     uint32_t                agent_caps;
+    uint32_t                hello_caps;  /* agent_caps of the last
+                                            AGENT_HELLO, kept while the
+                                            conn is down */
 
     ngx_xnap_pkt_t         *out;
     ngx_xnap_pkt_t        **out_tail;
@@ -501,6 +504,9 @@ struct ngx_http_xngin_conn_s {
                                              the last one ends */
     unsigned                reset:1;      /* close on the posted event
                                              (conn_reset) */
+    unsigned                hello_seen:1; /* hello_caps is set: some
+                                             attempt completed the
+                                             handshake */
     unsigned                gauge_ready:1;
     unsigned                gauge_down:1;
 };

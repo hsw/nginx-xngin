@@ -2120,6 +2120,8 @@ ngx_http_xngin_conn_frame(ngx_http_xngin_conn_t *c, u_char type,
             c->max_frame = (size_t) mf;
         }
         c->agent_caps = caps;
+        c->hello_caps = caps;
+        c->hello_seen = 1;
 
         c->ready = 1;
         c->down = 0;
