@@ -70,7 +70,7 @@ static void    ngx_http_xngin_resp_stop(ngx_http_xngin_ctx_t *ctx,
 static void    ngx_http_xngin_resp_settle(ngx_http_xngin_ctx_t *ctx,
                    ngx_int_t rc);
 static ngx_int_t ngx_http_xngin_resp_void_copied(ngx_http_xngin_ctx_t *ctx);
-static void    ngx_http_xngin_resp_deny_bare(ngx_http_xngin_ctx_t *ctx,
+static void    ngx_http_xngin_resp_deny_bare(ngx_http_xngin_ctx_t *rctx,
                    ngx_int_t status);
 static void    ngx_http_xngin_resp_stream_end(ngx_http_xngin_ctx_t *rctx,
                    const char *err);
@@ -631,25 +631,10 @@ ngx_http_xngin_res_hdr_set_one(ngx_http_request_t *r, ngx_str_t *name,
 }
 
 
-/*
- * Module-generated bodies (deny page, fail-close 503, res-body
- * replacement) carry none of the upstream's representation: its
- * encoding, cookies, cache policy, disposition, type, validators and
- * trailers describe bytes the client never receives.  Drop them once —
- * before any agent res-hdr ops, so verdict mutations still apply.
- */
 static ngx_int_t
-ngx_http_xngin_resp_entity_name(ngx_str_t *name)
+ngx_http_xngin_hdr_name_in(ngx_str_t *name, const char **names)
 {
-    static const char *names[] = {
-        "content-encoding", "content-language", "content-location",
-        "content-md5", "content-range", "content-disposition",
-        "content-length", "content-type", "etag", "last-modified",
-        "set-cookie", "cache-control", "expires", "pragma", "vary",
-        "trailer", "www-authenticate", "proxy-authenticate",
-        "accept-ranges", "link", "location", "refresh", NULL
-    };
-    ngx_uint_t i;
+    ngx_uint_t  i;
 
     for (i = 0; names[i]; i++) {
         size_t n = ngx_strlen(names[i]);
@@ -660,6 +645,59 @@ ngx_http_xngin_resp_entity_name(ngx_str_t *name)
         }
     }
     return 0;
+}
+
+
+/* headers describing a body's own representation: its encoding,
+   language, disposition, type, length, validators, digests, trailers */
+static const char  *ngx_http_xngin_repr_hdr_names[] = {
+    "content-encoding", "content-language", "content-location",
+    "content-md5", "content-range", "content-disposition",
+    "content-length", "content-type", "etag", "last-modified",
+    "content-digest", "repr-digest", "digest", "trailer", NULL
+};
+
+/* headers of the answer, not of its body: cookies, cache policy, auth
+   challenges, ranges, links, redirect targets */
+static const char  *ngx_http_xngin_status_hdr_names[] = {
+    "set-cookie", "cache-control", "expires", "pragma", "vary",
+    "www-authenticate", "proxy-authenticate", "accept-ranges", "link",
+    "location", "refresh", NULL
+};
+
+static const char  *ngx_http_xngin_framing_hdr_names[] = {
+    "transfer-encoding", NULL
+};
+
+
+/*
+ * Module-generated bodies (deny page, fail-close 503, res-body
+ * replacement) carry none of the upstream's representation: its
+ * encoding, cookies, cache policy, disposition, type, validators and
+ * trailers describe bytes the client never receives.  Drop them from
+ * the upstream headers once — before any agent res-hdr ops, so verdict
+ * mutations still apply.  The module's own fail-close and refusal
+ * answers (503/500, 413, 403) drop the verdict's res-hdr-set entries
+ * this list names too (ngx_http_xngin_res_hdr_strip_entity).
+ */
+static ngx_int_t
+ngx_http_xngin_resp_entity_name(ngx_str_t *name)
+{
+    return ngx_http_xngin_hdr_name_in(name, ngx_http_xngin_repr_hdr_names)
+           || ngx_http_xngin_hdr_name_in(name,
+                                         ngx_http_xngin_status_hdr_names);
+}
+
+
+/* headers describing a deny page's own body representation (not
+   status-level headers like WWW-Authenticate or Cache-Control), plus
+   a verdict-set Transfer-Encoding: the page's framing is nginx's */
+static ngx_int_t
+ngx_http_xngin_resp_body_hdr_name(ngx_str_t *name)
+{
+    return ngx_http_xngin_hdr_name_in(name, ngx_http_xngin_repr_hdr_names)
+           || ngx_http_xngin_hdr_name_in(name,
+                                         ngx_http_xngin_framing_hdr_names);
 }
 
 
@@ -731,11 +769,10 @@ ngx_http_xngin_resp_entity_scrub(ngx_http_request_t *r,
 }
 
 
-/* apply res_hdr_set + res_hdr_unset stored on ctx; skip_entity drops
-   the sets of names the entity scrub clears */
-static void
-ngx_http_xngin_res_hdr_apply_ops(ngx_http_request_t *r,
-    ngx_http_xngin_ctx_t *ctx, ngx_uint_t skip_entity)
+/* apply res_hdr_set + res_hdr_unset stored on ctx */
+ngx_int_t
+ngx_http_xngin_res_hdr_apply(ngx_http_request_t *r,
+    ngx_http_xngin_ctx_t *ctx)
 {
     ngx_http_xngin_var_t  *kv;
     ngx_str_t             *name;
@@ -751,61 +788,23 @@ ngx_http_xngin_res_hdr_apply_ops(ngx_http_request_t *r,
     if (ctx->res_hdr_set) {
         kv = ctx->res_hdr_set->elts;
         for (i = 0; i < ctx->res_hdr_set->nelts; i++) {
-            if (skip_entity
-                && ngx_http_xngin_resp_entity_name(&kv[i].name))
-            {
-                continue;
-            }
             ngx_http_xngin_res_hdr_set_one(r, &kv[i].name, &kv[i].value);
         }
     }
-}
 
-
-ngx_int_t
-ngx_http_xngin_res_hdr_apply(ngx_http_request_t *r,
-    ngx_http_xngin_ctx_t *ctx)
-{
-    ngx_http_xngin_res_hdr_apply_ops(r, ctx, 0);
     return NGX_OK;
 }
 
 
-/* headers describing a deny page's own body representation (not
-   status-level headers like WWW-Authenticate or Cache-Control) */
-static ngx_int_t
-ngx_http_xngin_resp_body_hdr_name(ngx_str_t *name)
+/* drop the res-hdr-set entries *drop* names from ctx, in place: the
+   array belongs to this request alone (persisted ops key on r, so a
+   subrequest never holds the main request's array) */
+static void
+ngx_http_xngin_res_hdr_strip(ngx_http_xngin_ctx_t *ctx,
+    ngx_int_t (*drop)(ngx_str_t *name))
 {
-    static const char *names[] = {
-        "content-encoding", "content-language", "content-location",
-        "content-md5", "content-range", "content-disposition",
-        "content-length", "content-type", "transfer-encoding",
-        "etag", "last-modified", NULL
-    };
-    ngx_uint_t i;
-
-    for (i = 0; names[i]; i++) {
-        size_t n = ngx_strlen(names[i]);
-        if (name->len == n
-            && ngx_strncasecmp(name->data, (u_char *) names[i], n) == 0)
-        {
-            return 1;
-        }
-    }
-    return 0;
-}
-
-
-/* drop body-representation res-hdr-set entries (Content-Encoding, etc.)
-   from ctx when a streamed deny falls back to a bare status, before
-   either header emission or verdict caching.  On a subrequest, copy
-   into a fresh array so r->main's persisted res_hdr_set is not mutated */
-void
-ngx_http_xngin_res_hdr_strip_entity(ngx_http_xngin_ctx_t *ctx)
-{
-    ngx_http_xngin_var_t  *kv, *dst;
-    ngx_array_t           *out;
-    ngx_uint_t             i, n;
+    ngx_http_xngin_var_t  *kv;
+    ngx_uint_t             i, n, adopted;
 
     if (ctx->res_hdr_set == NULL || ctx->res_hdr_set->nelts == 0) {
         return;
@@ -813,34 +812,40 @@ ngx_http_xngin_res_hdr_strip_entity(ngx_http_xngin_ctx_t *ctx)
 
     kv = ctx->res_hdr_set->elts;
 
-    if (ctx->r != ctx->r->main) {
-        out = ngx_array_create(ctx->r->pool, ctx->res_hdr_set->nelts,
-                               sizeof(ngx_http_xngin_var_t));
-        if (out == NULL) {
-            ctx->res_hdr_set = NULL;
-            return;
-        }
-        for (i = 0; i < ctx->res_hdr_set->nelts; i++) {
-            if (!ngx_http_xngin_resp_body_hdr_name(&kv[i].name)) {
-                dst = ngx_array_push(out);
-                if (dst == NULL) {
-                    ctx->res_hdr_set = NULL;
-                    return;
-                }
-                *dst = kv[i];
-            }
-        }
-        ctx->res_hdr_set = out;
-        return;
-    }
-
     n = 0;
+    adopted = 0;
     for (i = 0; i < ctx->res_hdr_set->nelts; i++) {
-        if (!ngx_http_xngin_resp_body_hdr_name(&kv[i].name)) {
+        if (!drop(&kv[i].name)) {
+            if (i < ctx->res_hdr_set_adopted) {
+                adopted++;
+            }
             kv[n++] = kv[i];
         }
     }
     ctx->res_hdr_set->nelts = n;
+    ctx->res_hdr_set_adopted = adopted;
+}
+
+
+/* a deny answered by its bare status (no page, an empty or failed
+   one): drop the body-representation res-hdr-set entries
+   (Content-Encoding, digests, ...) before either header emission or
+   verdict caching; status-level ones (WWW-Authenticate, Set-Cookie,
+   Cache-Control) are the decision's and stay */
+void
+ngx_http_xngin_res_hdr_strip_body(ngx_http_xngin_ctx_t *ctx)
+{
+    ngx_http_xngin_res_hdr_strip(ctx, ngx_http_xngin_resp_body_hdr_name);
+}
+
+
+/* a fail-close or refusal answer of the module's own (503/500, 413,
+   403) is no decision of the agent's: it takes none of the
+   representation the verdict described, status-level entries too */
+void
+ngx_http_xngin_res_hdr_strip_entity(ngx_http_xngin_ctx_t *ctx)
+{
+    ngx_http_xngin_res_hdr_strip(ctx, ngx_http_xngin_resp_entity_name);
 }
 
 
@@ -920,7 +925,10 @@ ngx_http_xngin_resp_release_body(ngx_http_xngin_ctx_t *ctx,
         ngx_http_clear_last_modified(r);
     }
 
-    ngx_http_xngin_res_hdr_apply_ops(r, ctx, fail_body);
+    if (fail_body) {
+        ngx_http_xngin_res_hdr_strip_entity(ctx);
+    }
+    ngx_http_xngin_res_hdr_apply(r, ctx);
 
     if (ctx->res_body_set) {
         /* the module frames its own body: a request-time res-hdr-set
@@ -1499,13 +1507,21 @@ ngx_http_xngin_resp_finish(ngx_http_xngin_ctx_t *ctx)
 
 /* EVENT-CONTEXT: a response deny answered with the bare status (no
    page, or a streamed page that failed): hand the status to nginx's
-   special-response machinery so error_page can answer.  Tear the hold
-   down first: res_body_set must clear too (the verdict set it early for
-   the scrub), else the body filter swallows the generated page.  The
-   finalize consumes the hold's count ref */
+   special-response machinery so error_page can answer.  Neither
+   verdict's body headers describe that page: the response verdict's
+   ops go on stripped, and the request verdict's (which the header
+   filter applies during the special response) are stripped too.  Tear
+   the hold down first: res_body_set must clear too (the verdict set it
+   early for the scrub), else the body filter swallows the generated
+   page.  The finalize consumes the hold's count ref */
 static void
-ngx_http_xngin_resp_deny_bare(ngx_http_xngin_ctx_t *ctx, ngx_int_t status)
+ngx_http_xngin_resp_deny_bare(ngx_http_xngin_ctx_t *rctx, ngx_int_t status)
 {
+    ngx_http_xngin_ctx_t  *ctx = rctx->parent;
+
+    ngx_http_xngin_res_hdr_strip_body(rctx);
+    ngx_http_xngin_res_hdr_apply(ctx->r, rctx);
+    ngx_http_xngin_res_hdr_strip_body(ctx);
     ctx->resp_hold = 0;
     ctx->resp_sent = 1;
     ctx->own_resp = 1;      /* also past an error_page hop */
@@ -1580,10 +1596,7 @@ ngx_http_xngin_resp_fail_finish(ngx_http_xngin_ctx_t *rctx,
                       "answering the deny status without it",
                       &rctx->error);
 
-        ngx_http_xngin_res_hdr_strip_entity(rctx);
-        ngx_http_xngin_res_hdr_apply(rctx->r, rctx);
-        ngx_http_xngin_res_hdr_strip_entity(rctx->parent);
-        ngx_http_xngin_resp_deny_bare(rctx->parent, rctx->deny_status);
+        ngx_http_xngin_resp_deny_bare(rctx, rctx->deny_status);
         return;
     }
 
@@ -4989,10 +5002,11 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
     }
 
     /* resp verdict res-hdr ops apply first, parent's second (parent wins
-       on conflict — it was the request-time decision).  For a streamed
-       deny, defer until the page completes so a failed or empty page
-       skips entity headers (e.g. Content-Encoding) on nginx's fallback */
-    if (!(kind == XNAP_ACT_DENY && bstream)) {
+       on conflict — it was the request-time decision).  A deny without
+       a body or with a streamed one defers them to resp_deny_bare or
+       the page's completion: nginx's page for the bare status takes
+       none of the body headers */
+    if (!(kind == XNAP_ACT_DENY && (bstream || body.len == 0))) {
         ngx_http_xngin_res_hdr_apply(r, rctx);
     }
 
@@ -5031,7 +5045,7 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
         }
 
         if (body.len == 0) {
-            ngx_http_xngin_resp_deny_bare(ctx, r->headers_out.status);
+            ngx_http_xngin_resp_deny_bare(rctx, r->headers_out.status);
             return NGX_OK;
         }
 
@@ -5073,11 +5087,7 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
         loch->next = NULL;
         r->headers_out.location = loch;
 
-        if (status != NGX_HTTP_MOVED_PERMANENTLY
-            && status != NGX_HTTP_MOVED_TEMPORARILY
-            && status != NGX_HTTP_SEE_OTHER
-            && status != NGX_HTTP_TEMPORARY_REDIRECT)
-        {
+        if (!ngx_http_xngin_redirect_status(status)) {
             status = NGX_HTTP_MOVED_TEMPORARILY;
         }
         r->headers_out.status = status;
@@ -5182,12 +5192,8 @@ ngx_http_xngin_resp_repl_done(ngx_http_xngin_ctx_t *rctx)
         rctx->repl_deny = 0;
 
         if (rctx->repl == NULL) {
-            /* an empty page: the bare deny status, as without one;
-               skip representation headers meant for the missing page */
-            ngx_http_xngin_res_hdr_strip_entity(rctx);
-            ngx_http_xngin_res_hdr_apply(r, rctx);
-            ngx_http_xngin_res_hdr_strip_entity(ctx);
-            ngx_http_xngin_resp_deny_bare(ctx, rctx->deny_status);
+            /* an empty page: the bare deny status, as without one */
+            ngx_http_xngin_resp_deny_bare(rctx, rctx->deny_status);
             return;
         }
 

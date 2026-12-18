@@ -1241,6 +1241,9 @@ ngx_http_xngin_request_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
             ctx->state = XNAP_ST_DONE;
             ctx->status = NGX_HTTP_REQUEST_ENTITY_TOO_LARGE;
             ctx->own_resp = 1;
+            /* not the answer an allow (or a deny) stashed meanwhile
+               described */
+            ngx_http_xngin_own_answer_strip(r, ctx, ctx->status);
             if (ctx->counted) {
                 r->main->count--;
                 ctx->counted = 0;
@@ -2300,7 +2303,7 @@ ngx_http_xngin_req_deny_done(ngx_http_xngin_ctx_t *ctx)
     ctx->deny_page = ctx->repl_len ? ctx->repl : NULL;
     ctx->deny_page_len = ctx->repl_len;
     if (ctx->deny_page == NULL) {
-        ngx_http_xngin_res_hdr_strip_entity(ctx);
+        ngx_http_xngin_res_hdr_strip_body(ctx);
     }
 
     ngx_http_xngin_repl_reset(ctx);
@@ -2357,7 +2360,7 @@ ngx_http_xngin_deny_bare(ngx_http_xngin_ctx_t *ctx,
     ctx->repl_deny = 0;
     ctx->committed = 0;
     ctx->deny_cacheable = 0;
-    ngx_http_xngin_res_hdr_strip_entity(ctx);
+    ngx_http_xngin_res_hdr_strip_body(ctx);
     ngx_str_null(&ctx->deny_body);
     ngx_http_xngin_req_unseal(r, ctx);
 
@@ -4646,11 +4649,7 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
         loch->next = NULL;
         r->headers_out.location = loch;
 
-        if (status != NGX_HTTP_MOVED_PERMANENTLY
-            && status != NGX_HTTP_MOVED_TEMPORARILY
-            && status != NGX_HTTP_SEE_OTHER
-            && status != NGX_HTTP_TEMPORARY_REDIRECT)
-        {
+        if (!ngx_http_xngin_redirect_status(status)) {
             status = NGX_HTTP_MOVED_TEMPORARILY;
         }
 

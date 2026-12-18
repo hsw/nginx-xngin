@@ -383,13 +383,13 @@ ngx_http_xngin_cache_lookup(ngx_http_request_t *r,
             /* grow outside the lock — a pool-growth malloc must not
                stall every worker's cache traffic */
             ngx_shmtx_unlock(&shpool->mutex);
-            tail = ngx_pnalloc(r->pool, tail_len);
+            tail = XNGIN_FAULT_HIT(CACHE_TAIL, 0)
+                   ? NULL : ngx_pnalloc(r->pool, tail_len);
             if (tail == NULL) {
                 /* a cached deny must fail closed; an allow can just
                    re-dispatch as a miss */
                 if (hn.action != NGX_DECLINED) {
-                    *out_status = NGX_HTTP_INTERNAL_SERVER_ERROR;
-                    return NGX_OK;
+                    return NGX_ERROR;
                 }
                 ctx->cache_status = XNAP_CACHE_MISS;
                 return NGX_DECLINED;
@@ -421,9 +421,10 @@ ngx_http_xngin_cache_lookup(ngx_http_request_t *r,
 }
 
 
-/* hdr-set blob length: u16 count + per entry u16 nlen + name + u16 vlen + val */
+/* hdr-set blob length: u16 count + per entry u16 nlen + name + u16 vlen + val;
+   entries from *from* on */
 static size_t
-ngx_http_xngin_kv_tail_len(ngx_array_t *a)
+ngx_http_xngin_kv_tail_len(ngx_array_t *a, ngx_uint_t from)
 {
     ngx_http_xngin_var_t  *kv;
     ngx_uint_t             i;
@@ -434,7 +435,7 @@ ngx_http_xngin_kv_tail_len(ngx_array_t *a)
     }
 
     kv = a->elts;
-    for (i = 0; i < a->nelts; i++) {
+    for (i = from; i < a->nelts; i++) {
         n += 2 + kv[i].name.len + 2 + kv[i].value.len;
     }
 
@@ -442,9 +443,10 @@ ngx_http_xngin_kv_tail_len(ngx_array_t *a)
 }
 
 
-/* hdr-unset blob length: u16 count + per entry u16 nlen + name */
+/* hdr-unset blob length: u16 count + per entry u16 nlen + name;
+   entries from *from* on */
 static size_t
-ngx_http_xngin_str_tail_len(ngx_array_t *a)
+ngx_http_xngin_str_tail_len(ngx_array_t *a, ngx_uint_t from)
 {
     ngx_str_t   *nm;
     ngx_uint_t   i;
@@ -455,7 +457,7 @@ ngx_http_xngin_str_tail_len(ngx_array_t *a)
     }
 
     nm = a->elts;
-    for (i = 0; i < a->nelts; i++) {
+    for (i = from; i < a->nelts; i++) {
         n += 2 + nm[i].len;
     }
 
@@ -472,7 +474,8 @@ ngx_http_xngin_cache_store(ngx_http_request_t *r,
     ngx_http_xngin_cache_shctx_t *sh;
     ngx_http_xngin_cache_node_t  *n;
     ngx_slab_pool_t              *shpool;
-    size_t                        size, tail_len, body_len;
+    size_t                        size, tail_len, body_len, set_len,
+                                  unset_len;
     uint64_t                      key_h;
     ngx_int_t                     action;
     u_short                       rlen, ctlen;
@@ -480,7 +483,7 @@ ngx_http_xngin_cache_store(ngx_http_request_t *r,
     ngx_http_xngin_var_t         *kv;
     ngx_str_t                    *nm;
     ngx_chain_t                  *cl;
-    ngx_uint_t                    i;
+    ngx_uint_t                    i, set_from, unset_from, nset, nunset;
 
     mmcf = ngx_http_get_module_main_conf(r, ngx_http_xngin_module);
     sh = ngx_http_xngin_cache_sh(mmcf);
@@ -502,13 +505,21 @@ ngx_http_xngin_cache_store(ngx_http_request_t *r,
     rlen = (u_short) ctx->reason.len;
     ctlen = (u_short) ctx->deny_ctype.len;
 
+    /* this verdict's ops only: the ones an earlier hop's verdict left
+       (persisted across try_files / error_page) are that request's,
+       not the key's */
+    set_from = ctx->res_hdr_set_adopted;
+    unset_from = ctx->res_hdr_unset_adopted;
+    nset = ctx->res_hdr_set ? ctx->res_hdr_set->nelts - set_from : 0;
+    nunset = ctx->res_hdr_unset ? ctx->res_hdr_unset->nelts - unset_from : 0;
+    set_len = ngx_http_xngin_kv_tail_len(ctx->res_hdr_set, set_from);
+    unset_len = ngx_http_xngin_str_tail_len(ctx->res_hdr_unset, unset_from);
+
     /* a streamed deny page is a chain of the BODY frames: the node
        takes the only copy of it */
     body_len = ctx->deny_page ? ctx->deny_page_len : ctx->deny_body.len;
 
-    tail_len = rlen + body_len + ctlen
-               + ngx_http_xngin_kv_tail_len(ctx->res_hdr_set)
-               + ngx_http_xngin_str_tail_len(ctx->res_hdr_unset);
+    tail_len = rlen + body_len + ctlen + set_len + unset_len;
 
     if (body_len > XNAP_CACHE_BODY_MAX
         || tail_len > XNAP_CACHE_NODE_MAX)
@@ -611,8 +622,8 @@ fill:
     n->reason_len = rlen;
     n->body_len = body_len;
     n->ctype_len = ctlen;
-    n->hdrset_len = ngx_http_xngin_kv_tail_len(ctx->res_hdr_set);
-    n->hdrunset_len = ngx_http_xngin_str_tail_len(ctx->res_hdr_unset);
+    n->hdrset_len = set_len;
+    n->hdrunset_len = unset_len;
 
     p = n->data + n->key_len + n->group_len;
 
@@ -632,13 +643,11 @@ fill:
     }
 
     /* res-hdr-set blob */
-    *p++ = (u_char) ((ctx->res_hdr_set ? ctx->res_hdr_set->nelts : 0)
-                     >> 8);
-    *p++ = (u_char) ((ctx->res_hdr_set ? ctx->res_hdr_set->nelts : 0)
-                     & 0xff);
+    *p++ = (u_char) (nset >> 8);
+    *p++ = (u_char) (nset & 0xff);
     if (ctx->res_hdr_set) {
         kv = ctx->res_hdr_set->elts;
-        for (i = 0; i < ctx->res_hdr_set->nelts; i++) {
+        for (i = set_from; i < ctx->res_hdr_set->nelts; i++) {
             *p++ = (u_char) (kv[i].name.len >> 8);
             *p++ = (u_char) (kv[i].name.len & 0xff);
             p = ngx_cpymem(p, kv[i].name.data, kv[i].name.len);
@@ -649,13 +658,11 @@ fill:
     }
 
     /* res-hdr-unset blob */
-    *p++ = (u_char) ((ctx->res_hdr_unset ? ctx->res_hdr_unset->nelts : 0)
-                     >> 8);
-    *p++ = (u_char) ((ctx->res_hdr_unset ? ctx->res_hdr_unset->nelts : 0)
-                     & 0xff);
+    *p++ = (u_char) (nunset >> 8);
+    *p++ = (u_char) (nunset & 0xff);
     if (ctx->res_hdr_unset) {
         nm = ctx->res_hdr_unset->elts;
-        for (i = 0; i < ctx->res_hdr_unset->nelts; i++) {
+        for (i = unset_from; i < ctx->res_hdr_unset->nelts; i++) {
             *p++ = (u_char) (nm[i].len >> 8);
             *p++ = (u_char) (nm[i].len & 0xff);
             p = ngx_cpymem(p, nm[i].data, nm[i].len);

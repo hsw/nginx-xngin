@@ -541,7 +541,11 @@ both modes). Main request only —
 subrequest output (SSI includes, addition-module bodies, `mirror`
 subrequests) passes to the client unseen, and the agent sees the pre-SSI
 template. Whether subrequests are inspected at the *request* (access)
-phase is governed by `xngin_internal` (default on).
+phase is governed by `xngin_internal` (default on). A subrequest's
+request VERDICT mutates no response headers or body: its
+`res-hdr-set`, `res-hdr-unset` and `res-body` apply neither to the
+subrequest's output nor to the main response (an `auth_request` agent
+cannot add `WWW-Authenticate` to the `401` this way).
 
 With a response cache (`proxy_cache` and the like) hold inspects a
 response when it is fetched and again every cached body it serves and
@@ -685,7 +689,8 @@ The response VERDICT uses the same fields as §4.3 with these differences:
   Either answer carries none of the upstream's headers, as with
   `proxy_intercept_errors`: only the verdict's own `res-hdr-set` and
   that of the request verdict apply (the latter does not follow an
-  `error_page` hop). With `body-stream` the agent streams the page
+  `error_page` hop); on the bare status, only those that do not
+  describe a body (§6). With `body-stream` the agent streams the page
   (§6): the held response is discarded all the same, the answer waits
   for the page's `LAST`, and a page that fails gets the `status`
   without a body (nginx's page or the location's `error_page`), never
@@ -704,7 +709,7 @@ body, §6), `close` emits 503 (headers haven't been sent yet, so this
 is still possible — unlike mid-stream failures). The 503 carries none
 of the upstream's headers, nor those of a response verdict whose
 answer failed; the request verdict's `res-hdr-set` still applies,
-except for the representation headers the 503 does not have. A
+except for the entries §6 drops from a fail-close `503`. A
 verdict the engine rejects (`$xngin_error` `proto`: a missing or
 unknown `action`, a `redirect` without a usable `location`) does not
 void the original: under `open` it passes, whatever `res-body` or `body-stream` the verdict
@@ -958,8 +963,21 @@ engine connect → ENGINE_HELLO → AGENT_HELLO → READY
   the inline `body`), dropping the BODY frames; under
   `xngin_body_replace off` it also logs one warning per such request
   deny.
+  nginx's page for a `deny` without a body (no `body`, an empty or
+  failed page; live or cached) or a request-stream `redirect` takes
+  only the `res-hdr-set` entries that do not describe a body
+  (challenges, cookies, cache policy, custom headers). The fail-close
+  `503`, the request stream's `500`, the `413` for an over-cap body
+  and the IP-ban `403` take none of the representation (cookies, cache
+  policy and challenges included), as the response `503` (§4.5). None
+  of them, nor a deny page, is replaced by a `res-body`; an
+  `error_page` hop for them gets the same entries. A `400`, `408` or
+  `413` nginx raises from the body read after a verdict is not
+  covered.
 - `res-hdr-set` / `res-hdr-unset`: applied to the downstream response headers
   before they reach the client (works in both blocking and ASYNC modes).
+  An answer of the module's own takes only some of them (deny pages
+  above); a subrequest's apply to no response (§4.5).
   A `res-hdr-set` of `content-length` or `transfer-encoding` is ignored
   and logged at `warn`, from any verdict and on a cached replay: nginx
   frames the body it sends, and an agent value would desync the
@@ -984,7 +1002,11 @@ engine connect → ENGINE_HELLO → AGENT_HELLO → READY
   the engine MAY store the verdict in shared memory under that key —
   including the deny `status`, `body`/`content-type`, and
   `res-hdr-set`/`res-hdr-unset` response mutations, which replay without
-  an agent round-trip. A streamed deny page (`body-stream`) is stored
+  an agent round-trip and, as a live verdict's, are kept across a
+  later `try_files` or `error_page` hop. Only this verdict's
+  mutations are stored: those an earlier location's verdict of the
+  same request left (kept across such a hop) still apply to its
+  response but stay out of the entry. A streamed deny page (`body-stream`) is stored
   only once its `LAST` lands and only when the page is at most 64 KiB
   (and the whole entry fits the cache node limit, as for an inline
   `body`): a larger one is served but not cached (`$xngin_cache` logs

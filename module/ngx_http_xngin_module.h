@@ -98,6 +98,9 @@ typedef ngx_http_core_loc_conf_t  ngx_http_xngin_loc_t;
  *                      and of a held response.  Stream frames only;
  *                      "@<frame>" as for conn_queue.  An empty frame
  *                      goes to conn_queue and counts there
+ *   cache_tail         cache_lookup()'s grown staging buffer is NULL:
+ *                      an entry whose reason, body and header ops are
+ *                      over 512 bytes.  A deny fails closed with 500
  */
 #if (XNGIN_FAULT)
 
@@ -105,6 +108,7 @@ typedef ngx_http_core_loc_conf_t  ngx_http_xngin_loc_t;
 #define XNGIN_FAULT_PKT_RESERVE        0
 #define XNGIN_FAULT_CONN_QUEUE         1
 #define XNGIN_FAULT_CONN_QUEUE_REF     2
+#define XNGIN_FAULT_CACHE_TAIL         3
 
 #define XNGIN_FAULT_HIT(site, frame)                                         \
     ngx_http_xngin_fault_hit(XNGIN_FAULT_ ## site, frame)
@@ -805,6 +809,10 @@ struct ngx_http_xngin_ctx_s {
     ngx_str_t                 req_args;
     ngx_array_t              *res_hdr_set;   /* ngx_http_xngin_var_t */
     ngx_array_t              *res_hdr_unset; /* ngx_str_t */
+    /* leading entries adopted from an earlier hop's verdict (persisted
+       ops): the verdict cache stores only the entries after them */
+    ngx_uint_t                res_hdr_set_adopted;
+    ngx_uint_t                res_hdr_unset_adopted;
 
     /* request-header relocation scratch, kept across a verdict's
        hdr-unsets: 2 * hdr_scratch_n pointers */
@@ -1153,6 +1161,8 @@ ngx_http_xngin_ctx_t *ngx_http_xngin_ctx_new(ngx_http_request_t *r);
 ngx_http_xngin_ctx_t *ngx_http_xngin_tap_ctx_new(ngx_http_request_t *r);
 void        ngx_http_xngin_persist_save(ngx_http_request_t *r,
                 ngx_http_xngin_ctx_t *ctx);
+void        ngx_http_xngin_own_answer_strip(ngx_http_request_t *r,
+                ngx_http_xngin_ctx_t *ctx, ngx_int_t status);
 void        ngx_http_xngin_timeout(ngx_event_t *ev);
 ngx_connection_t *ngx_http_xngin_h2_conn(ngx_http_request_t *r);
 void        ngx_http_xngin_h2_flush(ngx_connection_t *hc);
@@ -1228,6 +1238,7 @@ void        ngx_http_xngin_filters_init(void);
 void        ngx_http_xngin_stream_filter_init(void);
 ngx_int_t   ngx_http_xngin_res_hdr_apply(ngx_http_request_t *r,
                 ngx_http_xngin_ctx_t *ctx);
+void        ngx_http_xngin_res_hdr_strip_body(ngx_http_xngin_ctx_t *ctx);
 void        ngx_http_xngin_res_hdr_strip_entity(ngx_http_xngin_ctx_t *ctx);
 void        ngx_http_xngin_set_content_type(ngx_http_request_t *r,
                 ngx_str_t *value);
@@ -1306,6 +1317,8 @@ ngx_int_t   ngx_http_xngin_syn_ttl(ngx_connection_t *c);
 
 /* ---------- cache ---------- */
 
+/* NGX_OK: a hit, *out_status its action; NGX_DECLINED: a miss;
+   NGX_ERROR: a cached deny that could not be read (no memory) */
 ngx_int_t   ngx_http_xngin_cache_lookup(ngx_http_request_t *r,
                 ngx_http_xngin_ctx_t *ctx, ngx_str_t *key,
                 ngx_str_t *group, ngx_int_t *out_status);
@@ -1424,6 +1437,16 @@ ngx_http_xngin_pool_copy(ngx_pool_t *pool, ngx_str_t *dst,
     ngx_memcpy(dst->data, src, len);
     dst->len = len;
     return NGX_OK;
+}
+
+/* a status a redirect verdict answers with (others clamp to 302) */
+static ngx_inline ngx_int_t
+ngx_http_xngin_redirect_status(ngx_int_t status)
+{
+    return status == NGX_HTTP_MOVED_PERMANENTLY
+           || status == NGX_HTTP_MOVED_TEMPORARILY
+           || status == NGX_HTTP_SEE_OTHER
+           || status == NGX_HTTP_TEMPORARY_REDIRECT;
 }
 
 /* TLS GREASE value (RFC 8701): 0x?a?a with both bytes equal (0x0a0a,
