@@ -2,7 +2,8 @@
 
 An xngin agent that watches response bodies for data leaks: SQL errors,
 stack traces, keys, as the CRS "data leakages" response rules do. Each
-hit is one JSON line in an event log. By default it is a monitor and
+hit is one JSON line in an event log, in the shape of a ModSecurity v3
+JSON audit-log record. By default it is a monitor and
 answers `allow` to everything; with `--action deny` it also denies a
 held response that hits.
 
@@ -59,7 +60,7 @@ until the verdict. Under hold:
   that starts with the gzip or zstd magic is decoded under `log` and
   may log a hit that `deny` would not act on (or, if it fails to
   decode, count as `decode_error` where `deny` scans it as is). The
-  event does not say whether its `encoding` was sniffed; `sniffed`
+  event does not say whether its `leak_watch.encoding` was sniffed; `sniffed`
   bounds how many responses (taps included) this can concern;
 - a deny that comes while the upstream body is still downloading keeps
   the response out of `proxy_cache`; a deny that comes after nginx read
@@ -95,6 +96,7 @@ cargo run --release --example leak_watch -- \
 | `--action log\|deny` | `log` | what a hit on a held response does: `log` writes the event and allows, `deny` also denies the response. A tap only logs |
 | `--deny-status N` | 403 | the status of a deny, 400 to 599; only with `--action deny` |
 | `--max-streams N` | 4096 (the SDK's) | the `max-streams` the agent advertises (`Server::max_streams`): the engine keeps at most that many streams open per agent conn, held responses included. A held response (or a request step) that finds every conn full is not held: it gets nginx's `xngin_fail` (default `close`: a 503; `open`: it passes unscanned), under `--action log` too, and a tap is skipped, unscanned; so a low value trades memory for failed or unscanned responses (see [Scaling](#scaling)) |
+| `--context BYTES` | 4096 | decoded body bytes an event keeps each side of the first match, and the most it keeps of each line's matched bytes; `0` keeps no body byte; at most 65536 (see [Events](#body-bytes-and---context)). Each open response keeps up to this many decoded bytes for it (see [Scaling](#scaling)) |
 | `--check-config` | off | check the list and `--events`, print one line and exit (see [Checking a configuration](#checking-a-configuration)) |
 
 Exactly one of `--pm-file` and `--re-file` is required. A bad start
@@ -103,7 +105,8 @@ unreadable (named by its path), non-UTF-8 or empty list, a bad regex
 (named by its line number), a set of regexes over the regex crate's
 size limit, a switch of the other list kind (`--pm-icase` with
 `--re-file`, `--re-icase` or `--re-window` with `--pm-file`), a
-malformed number, `--re-window` above 1 MiB, `--max-decoded 0`, a
+malformed number, `--re-window` above 1 MiB, `--context` above 65536,
+`--max-decoded 0`, a
 `--metrics-listen` that is not an IP address with a port, an
 `--action` other than `log` or `deny`, a `--deny-status` outside 400
 to 599 or without `--action deny`, or `--max-streams 0`.
@@ -172,7 +175,7 @@ scan keeps only that many bytes plus 4 in front of a new piece, if that
 is less than `--re-window`, and finds the same matches as with the
 whole window.
 
-Regexes cost more than phrases, in two ways:
+Regexes cost more than phrases:
 
 - Each piece is searched again with the window in front of it,
   however small the piece: with a line that has no longest match
@@ -184,6 +187,12 @@ Regexes cost more than phrases, in two ways:
   one, many times slower per window, and this runs on the conn's read
   loop. Write `(?-u:\b)` (an ASCII word boundary) unless you need
   Unicode words.
+- Each line is compiled a second time on its own, which a hit uses
+  to find the bytes each line matched for the event, so a list takes about
+  twice the memory of the set alone. A reload holds the new list and
+  the running one at once (see
+  [Reloading the list](#reloading-the-list)): twice that again while it
+  runs. Size `MemoryMax` for a large `--re-file` with this in mind.
 
 ## Decoding and sizes
 
@@ -218,7 +227,7 @@ itself. The default, 256 KiB, covers a 64k copy that decodes to four
 times its size. The scan's CPU time per response grows roughly
 linearly with the decoded bytes it scans.
 
-`truncated` (in the event and as a counter) means the body was not
+`truncated` (`leak_watch.truncated` in the event, and a counter) means the body was not
 scanned whole: the engine cut the copy (BODY `LAST|TRUNCATED`, see
 [docs/examples.md §10](../../../../docs/examples.md#10-async-response-tap);
 taps only, the engine never cuts a held body)
@@ -237,65 +246,206 @@ magic prefix).
 
 ## Events
 
-One line per hit (keys are sorted):
+One JSON line per hit, in the shape of a ModSecurity v3 JSON audit-log
+record: a log pipeline that takes ModSecurity's records from nginx
+takes these too. Shown here indented; in the log it is one line:
 
 ```json
-{"action":"log","client_ip":"192.0.2.10","ct":"text/html","encoding":"gzip","full_body":false,"host":"www.example.com","kind":"pm","matched":"Traceback (most recent call last)","method":"GET","mode":"tap","request_id":"","status":500,"truncated":false,"ts":1764680000.123,"uri":"/orders?id=7","x_request_id":"4f6c1d2e9a0b"}
+{"transaction":{
+  "client_ip":"192.0.2.10",
+  "time_stamp":"Tue Dec 15 13:27:25 2026",
+  "server_id":"web1",
+  "unique_id":"5f0e4d3c2b1a09f8e7d6c5b4a3928170",
+  "is_interrupted":false,
+  "request":{"method":"GET","http_version":"1.1","hostname":"www.example.com","uri":"/orders?id=7",
+    "headers":{"host":"www.example.com","user-agent":"curl/8.5.0","x-request-id":"4f6c1d2e9a0b"}},
+  "response":{"body":"<pre>Traceback (most recent call last)\n  File \"/app/views.py\", line 12\n","http_code":500,
+    "headers":{"Content-Encoding":"gzip","Content-Type":"text/html","Content-Length":"1832"}},
+  "producer":{"modsecurity":"leak_watch 0.1.0","connector":"xngin","secrules_engine":"DetectionOnly"},
+  "messages":[{"message":"Traceback (most recent call last)","details":{
+    "match":"Matched \"Operator `PmFromFile' with parameter `/etc/leak_watch/leaks.txt' against variable `RESPONSE_BODY' (Value: `Traceback (most recent call last)' )",
+    "ruleId":"3","file":"/etc/leak_watch/leaks.txt","lineNumber":"3",
+    "data":"Matched Data: Traceback (most recent call last)"}}],
+  "leak_watch":{"mode":"tap","action":"log","kind":"pm","encoding":"gzip","truncated":false,"full_body":false}}}
 ```
 
-| field | value |
-|---|---|
-| `ts` | Unix time of the hit, in seconds |
-| `mode` | `tap` (`xngin_response async`) or `hold` (`xngin_response on`) |
-| `action` | what the hit did: `deny` (a held response under `--action deny`) or `log` (everything else, a tap under `--action deny` included) |
-| `kind` | `pm` (`--pm-file`) or `re` (`--re-file`) |
-| `matched` | the list entry that hit, as written in the file (a regex: its source); never body bytes |
-| `host` | the request's `Host` header from `req-headers`; `""` without one |
-| `method`, `uri` | the request's method, and its URI as the client sent it: with its full query string (tokens and personal data included), not normalized |
-| `status` | the response's status as nginx had it: on a tap, the one the client got; on a held response, the upstream's, also when a deny replaced it |
-| `request_id` | the engine's `request-id`, the same as in the request's NOTIFY; `""` where the location has no request inspection |
-| `x_request_id` | the first `X-Request-ID` request header; absent without one |
-| `client_ip` | the client address (`src-ip`); absent when the client connected over a unix socket |
-| `ct` | the response `Content-Type`; `""` without one |
-| `encoding` | the `Content-Encoding` as sent (e.g. `x-gzip`), or the sniffed coding; `""` for none |
-| `truncated` | the body was not scanned whole (see above) |
-| `full_body` | the NOTIFY carried `FULL_BODY`: the scanned body is the upstream body from byte 0, not the Range window of the client's 206, so the hit may lie outside the bytes the client got |
+Keys come in the order shown, not sorted. A field leak_watch cannot
+know is left out, never written empty. All fields are under
+`transaction`:
+
+| field | value | absent when |
+|---|---|---|
+| `client_ip` | the client address (`src-ip`) | the client connected over a unix socket |
+| `time_stamp` | local time of the hit, in ctime's form as ModSecurity writes it (`%a %b %e %H:%M:%S %Y`: a day below 10 is padded with a space) | never |
+| `server_id` | the agent host's name, read from `/proc/sys/kernel/hostname` once at start | it cannot be read |
+| `unique_id` | the engine's `request-id`, the same as in the request's NOTIFY | the location has no request inspection (the id is empty or not sent) |
+| `is_interrupted` | `true` when the hit denied the response (a held response under `--action deny`: the client never got it), else `false` | never |
+| `request.method`, `request.uri` | the request's method, and its URI as the client sent it: with its full query string (tokens and personal data included), not normalized | never (`""` when not sent) |
+| `request.http_version` | the request's HTTP version, as the engine sends it | not sent |
+| `request.hostname` | the first `Host` request header | no `Host` among the request headers |
+| `request.headers` | every request header nginx sent (`req-headers`) | none sent: filtered out, or dropped by the engine |
+| `response.body` | the decoded body around the first match (see below) | `--context 0` |
+| `response.http_code` | the response's status as nginx had it: on a tap, the one the client got; on a held response, the upstream's, also when a deny replaced it | never (`0` when not sent) |
+| `response.headers` | every response header nginx sent (`headers`), plus `Content-Type` and `Content-Length` from the NOTIFY's own fields when the headers lack them | nothing to write |
+| `producer.modsecurity` | `leak_watch` and its version | never |
+| `producer.connector` | `xngin` | never |
+| `producer.secrules_engine` | `On` for a held response under `--action deny` (the hit denies it), else `DetectionOnly` | never |
+| `messages[]` | one entry per list line that matched, at most 16 (see below) | never empty |
+| `messages[].message` | the list line, as written in the file (a regex: its source) | never |
+| `messages[].details.match` | ``Matched "Operator `OP' with parameter `LIST' against variable `RESPONSE_BODY' (Value: `BYTES' )``: OP is `PmFromFile` (`--pm-file`) or `Rx` (`--re-file`), LIST the list path, BYTES the matched bytes, cut at `--context`. Under `--context 0` the `(Value: ...)` part is left out | never |
+| `messages[].details.ruleId`, `lineNumber` | the line's number in the list file, from 1, comments and blank lines counted, as a string | never |
+| `messages[].details.file` | the list path as given on the command line | never |
+| `messages[].details.data` | `Matched Data: BYTES`, BYTES as in `match` | `--context 0`, or no byte of the match was kept (below) |
+| `leak_watch.mode` | `tap` (`xngin_response async`) or `hold` (`xngin_response on`) | never |
+| `leak_watch.action` | what the hit did: `deny` (a held response under `--action deny`) or `log` (everything else, a tap under `--action deny` included) | never |
+| `leak_watch.kind` | `pm` (`--pm-file`) or `re` (`--re-file`) | never |
+| `leak_watch.encoding` | the `Content-Encoding` as sent (e.g. `x-gzip`), or the sniffed coding; `""` for none | never |
+| `leak_watch.truncated` | the body was not scanned whole (see [Decoding and sizes](#decoding-and-sizes)) | never |
+| `leak_watch.full_body` | the NOTIFY carried `FULL_BODY`: the scanned body is the upstream body from byte 0, not the Range window of the client's 206, so the hit may lie outside the bytes the client got | never |
+
+How the fields map onto a ModSecurity record:
+
+- each list line is a rule: `ruleId` and `lineNumber` are its line
+  number, `file` the list, `message` the line itself;
+- a phrase list is ModSecurity's `@pmFromFile`, a regex list its `@rx`,
+  both against `RESPONSE_BODY`;
+- `secrules_engine` says whether the hit could block: `On` only where
+  it denies, `DetectionOnly` for every tap and for `--action log`;
+  `is_interrupted` is `true` for the same events, as ModSecurity marks
+  a transaction it blocked;
+- `leak_watch` has no place in a ModSecurity record. A pipeline that
+  expects the record's fields only can drop it.
+
+Never written, though a ModSecurity record has them: `client_port`,
+`host_ip`, `host_port`, `request.body`,
+`details.reference`, `ver`, `rev`, `tags`, `severity`, `maturity`,
+`accuracy` and `producer.components`. Nor is `X-Request-ID` a field of
+its own: it is in `request.headers` when nginx sends it, and
+`unique_id` never falls back to it.
+
+### Body bytes and `--context`
+
+`--context BYTES` (default 4096, at most 65536) sets how much of the
+decoded body an event keeps:
+
+- `response.body`: up to `--context` bytes before the first match, the
+  match, and up to `--context` bytes after it. The bytes before it may
+  come from earlier pieces of the body; the bytes after it come only
+  from the piece of the body the hit is in (a BODY frame, or one output
+  of the decoder), and never from past the `--max-decoded` cut;
+- each line's matched bytes (in `details.match` and `details.data`, and
+  the match in `response.body`): at most `--context` bytes, then
+  ` (N bytes omitted)`, as ModSecurity writes `(N characters omitted)`.
+  A phrase is never that long; a regex such as `secret.*` could
+  otherwise take the rest of the piece. N counts every byte of the
+  match not written, the ones lost before the kept tail included
+  (below).
+
+The bytes are the decoded ones, in their original case (also under
+`--pm-icase`), not the coded bytes of the wire. Of the bytes before
+the piece of the hit, only the last `--context` are kept: a match that
+began earlier (a long regex match, with `--re-window` above
+`--context`) keeps its part from there on, and a match that lies
+wholly before them has no `details.data` and a `Value` of the mark
+alone (`` ` (N bytes omitted)' ``). Either way N counts the bytes lost
+before the tail too.
+
+`--context 0` writes no body byte: no `response.body`, no
+`details.data` and no `(Value: ...)`.
+
+### Matched lines
+
+`messages[]` holds every list line that matched, up to 16, in the
+bytes the scan searched when it found the hit: the piece of body that
+hit and the window in front of it (see [Lists](#lists)). The scan stops
+at the first hit, so nothing after that piece is searched. The first
+entry is the line the scan reported, and the only one the metrics
+count (`hits`, `held_hits`, `pattern_hits`); the others are in the event
+alone. Then:
+
+- phrases: each phrase once, at its first occurrence, in body order
+  (the first entry is the leftmost match). Occurrences are taken
+  without overlap, so a phrase found only inside another one's match
+  is not listed;
+- regexes: in line order (the first entry is the lowest line that
+  matched), each with the leftmost match of its line.
+
+A line that matches only past the piece of the hit is not listed.
+
+### Headers
+
+`request.headers` and `response.headers` are objects of name to value,
+in the order nginx sent them. Names keep the spelling of their first
+occurrence and are grouped ASCII case-insensitively (`Cookie` and
+`cookie` are one); a repeated name's values are joined with `, `, those
+of `cookie` with `; `. `Content-Length` added from the NOTIFY is a
+decimal string.
+
+They hold what nginx sends after `xngin_header_include` and
+`xngin_header_exclude`, which filter both: with an include list only
+the names it lists are there (`content-encoding` of a response is sent
+listed or not). Without filters every header is there, credentials
+included: `Authorization`, `Cookie`, `Set-Cookie`. The request headers
+are also the first part the engine leaves out when a NOTIFY would not
+fit the frame size: then `request.headers` and `request.hostname` are
+absent. `X-Request-ID` reaches nginx only if the client or the proxy in
+front sends it; an edge nginx can set it with
+`proxy_set_header X-Request-ID $request_id;`.
+
+### Text and escaping
 
 The scanned bytes are the ones the engine copied, which are not always
 the ones the client got. Under `FULL_BODY` (a Range nginx answered from
 a live upstream's 200) they are the whole upstream body up to the cap,
-while `status` stays the client's 206. When the client goes away during
-a cacheable or `proxy_store` fetch, nginx completes the fetch, and the
-engine copies the body to its end: a hit may lie past what the client
-received.
+while `http_code` stays the client's 206. When the client goes away
+during a cacheable or `proxy_store` fetch, nginx completes the fetch,
+and the engine copies the body to its end: a hit may lie past what the
+client received.
 
-Fields from the client's bytes are JSON-escaped, invalid UTF-8 becomes
-U+FFFD, and U+0085, U+2028 and U+2029 are escaped too, so one event is
-always one line.
-
-`host` and `x_request_id` come from the NOTIFY's `req-headers`, which
-`xngin_header_include`/`xngin_header_exclude` filter: with an include
-list, name `host` and `x-request-id` in it. `req-headers` is also the
-first part the engine leaves out when a NOTIFY would not fit the
-frame size: then `host` is `""` and `x_request_id` absent.
-`X-Request-ID` reaches nginx only if the client or the proxy in front
-sends it; an edge nginx can set it with
-`proxy_set_header X-Request-ID $request_id;`.
+Body bytes, matched bytes, header names and values, the method and
+the URI are written as text: invalid UTF-8 becomes U+FFFD (a
+multi-byte character cut at the edge of `response.body` too). Header
+names are grouped after that, so two names that differ only in their
+invalid bytes are one key. They are JSON-escaped, and
+U+0085, U+2028 and U+2029 are escaped too, so one event is always one
+line.
 
 `client_ip` is the address of nginx's client. Behind a proxy or a load
 balancer that is the proxy, unless the realip module replaces it
 (`set_real_ip_from` + `real_ip_header`).
 
-An event has no rule id: `kind` and `matched` name the hit. If your log
-pipeline needs one, add a field in `Sink::emit` (`watch.rs`) or map
-`matched` to ids downstream.
+### Size and the queue
 
-Events go to a writer thread through a queue of 16384 lines. When it is
-full, or the writer thread is gone (it panicked; the agent then exits 1
-at its stop), the event is dropped (`events_dropped`); a scan never
-waits for the log. A deny still happens without its event, and still
-counts in `hits` and `held_hits`. The thread writes in batches of at
-most 256 lines and flushes after each one.
+An event is 3 to 20 KiB typically: the request and response headers,
+and with the default `--context` up to 12 KiB of body. The body bytes
+in an event are bounded by `--context`: `response.body` holds up to 3
+× context, and each of the 16 lines its matched bytes, up to context,
+twice (`Value` in `details.match` and `details.data`). That is 35 ×
+context bytes, which JSON writes as up to six bytes each when they are
+control bytes (`\u0001`): about 0.8 MiB with the default `--context`,
+about 13 MiB at 65536. The method, URI and headers come from a NOTIFY
+of at most 16 KiB: escaped, up to 96 KiB more. Only a body full of
+control bytes that matches 16 long regexes gets near these figures.
+The list lines are not bounded: each of the 16 `messages[].message` is
+a whole line of the list, and a regex line can be long (a `(?x)` regex
+with a long comment, say), so an event is as large as the list's
+longest 16 lines on top of the figures above.
+
+Events go to a writer thread through a queue of 1024 lines. The bound
+is fixed so that the worst case below is known; a larger queue would
+only put off the drops while the writer is stalled. The queue counts
+lines, not bytes: full of events of the size above, it holds
+about 0.9 GiB with the default `--context` (13 GiB at 65536), more
+with long list lines. `MemoryMax` has to cover it on top of the open
+responses (see [Scaling](#scaling)) if the writer can stall (a slow or
+full disk). When it is full, or the
+writer thread is gone (it panicked; the agent then exits 1 at its
+stop), the event is dropped (`events_dropped`); a scan never waits for
+the log. A deny still happens without its event, and still counts in
+`hits` and `held_hits`. The thread writes in batches of at most 256
+lines and flushes after each one.
+
+### Stop and rotation
 
 SIGTERM or SIGINT stops the agent cleanly: it stops listening, ends its
 conns (a response still open counts as `aborted`), writes every event
@@ -331,9 +481,34 @@ and send SIGHUP in `postrotate` rather than use `copytruncate`, which
 can lose lines written during the copy. The same SIGHUP also reloads
 the list, independently of the reopen (see below).
 
-Events hold client addresses and full URIs, query strings included.
+### Who can read the events
+
+Events hold client addresses, full URIs with their query strings,
+fragments of response bodies (the leak itself, and whatever surrounds
+it) and the request and response headers nginx sends, credentials
+included (`Authorization`, `Cookie`, `Set-Cookie`) unless
+`xngin_header_exclude` (or an include list) keeps them out. Treat the
+log as you treat the data the list looks for: `--context 0` keeps body
+bytes out.
+
+The agent redacts no header: it writes what it gets, and which headers
+it gets is nginx's choice, as for any agent. Keep credentials out in
+nginx, where the tap is configured:
+
+```nginx
+xngin_header_exclude authorization proxy-authorization cookie set-cookie;
+```
+
+or list the headers the events need with `xngin_header_include`, as
+[docs/examples.md §11](../../../../docs/examples.md#11-data-leak-monitoring-leak_watch-example)
+does. Both filter the request and the response headers. A level with
+a list of its own replaces the inherited one: a `location` with its
+own `xngin_header_exclude` has to name the credentials again.
+
 A file the agent creates gets mode 0640 (less the umask); an existing
-one keeps its mode. A default ACL on the directory replaces the umask
+one keeps its mode. Everyone in the file's group can read it, and in
+the [Service](#service) unit below, or the package's, the nginx workers
+are in that group. A default ACL on the directory replaces the umask
 for new files and can give others access: keep the events directory
 free of default ACLs (`getfacl -d DIR` lists none).
 
@@ -444,13 +619,14 @@ the events file in a directory of the service's own.
 On success it prints one line to stdout and exits 0:
 
 ```text
-leak_watch: config ok: 3 pm patterns, window 35, packed searcher
+leak_watch: config ok: 3 pm patterns, window 35, packed searcher, context 4096
 ```
 
 `window` is the bytes a scan keeps in front of a new piece of body:
 the longest phrase less one for `--pm-file`, `--re-window` or less for
 `--re-file` (see [Lists](#lists)). A phrase list names its searcher,
-`packed` or `automaton`, which depends on the CPU too. An events FIFO
+`packed` or `automaton`, which depends on the CPU too. `context` is
+`--context`. An events FIFO
 is not opened: a write end opened and closed would hand a reader
 waiting for one (a log shipper) an end of file. It passes with write
 permission and adds `; events: a FIFO, a start waits for a reader`.
@@ -488,7 +664,8 @@ ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 # a decoder's state is not bounded by --max-decoded (up to 16 MiB for a
 # brotli window): size this, and --tap-max (and --max-streams for held
-# responses), from a load test; a list
+# responses), from a load test, and count the event queue (see Size
+# and the queue); a list
 # reload compiles a new list while open responses keep the older ones
 MemoryMax=<from a load test>
 
@@ -546,10 +723,15 @@ them too: keep held and tapped responses in separate groups, and size
 `xngin_timeout` for that wait.
 
 Each open response keeps its decoder's state, which `--max-decoded`
-does not bound (up to 16 MiB for a brotli window). Taps are bounded
-per conn by `--tap-max`; held responses by `--max-streams`, the most
-the engine keeps open on one conn. Size memory for held responses as
-`--max-streams` × agent conns × decoder state. Do not lower
+does not bound (up to 16 MiB for a brotli window), and the last
+min(`--context`, `--max-decoded`) decoded bytes it scanned, for the
+event (4 KiB by default, 64 KiB at `--context 65536`). Taps are
+bounded per conn by `--tap-max`; held responses by `--max-streams`,
+the most the engine keeps open on one conn. Size memory for held
+responses as `--max-streams` × agent conns × (decoder state +
+`--context`), for taps as `--tap-max` × agent conns × the same, and
+add the event queue (see [Size and the queue](#size-and-the-queue)).
+Do not lower
 `--max-streams` to save memory without counting the streams a conn
 needs at peak: once every conn of the group is full, the engine does
 not hold a new response (or inspect a request) but runs `xngin_fail`
@@ -635,7 +817,9 @@ The other sections of this README name these counters without the
 `leak_watch_pattern_hits_total` has one series per entry of the
 current list that hit since the entry came into the list, with
 `matched` set to the entry as written in the file (a regex: its
-source), as in an event's `matched`. Until the first reload its series
+source), as in an event's `messages[].message`. A hit counts for the
+first line of its event only, not for the other lines in `messages[]`
+(see [Matched lines](#matched-lines)). Until the first reload its series
 sum to `leak_watch_hits_total` once the counts settle; a scrape taken
 while hits arrive may read the total before some of them. An entry
 that never hit has no series, so until the first hit the family is
@@ -697,9 +881,10 @@ at each scrape. On other systems these series are absent.
 - `process_resident_memory_bytes` is sampled at the scrape. It misses
   short peaks: a decoder's state is not bounded by `--max-decoded` (up
   to 16 MiB for a brotli window) and lives only as long as its
-  response. Size `MemoryMax`, `--tap-max` and `--max-streams` from a
-  load test, or from `max_over_time()` over a long busy period, not
-  from one scrape.
+  response, and a queue of events behind a stalled writer can hold
+  far more (see [Size and the queue](#size-and-the-queue)). Size
+  `MemoryMax`, `--tap-max` and `--max-streams` from a load test, or
+  from `max_over_time()` over a long busy period, not from one scrape.
 
 ## Build
 
@@ -726,14 +911,16 @@ noted:
 
 | Response | µs per tap |
 |---|---|
-| identity | 5.5 |
+| identity | 5.8 |
 | gzip | 21 |
 | br | 35 |
 | zstd | 36 |
-| identity, hit 1 KiB in | 2.2 |
+| identity, hit 1 KiB in | 15 |
 
 An identity body comes in BODY frames of 16 KiB less 32 bytes: two
-full ones and a 64-byte rest; the hit row stops in the first. The page
+full ones and a 64-byte rest; the hit row stops in the first, and
+its time includes the event, which keeps about 5 KiB of the body under
+the default `--context`. The page
 is synthetic text that compresses well, so each coded body is a few
 KiB in one frame and the time is mostly decoding; real pages differ.
 NOTIFY parsing and socket I/O are not included. A held response costs
