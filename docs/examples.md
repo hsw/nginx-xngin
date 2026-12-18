@@ -141,8 +141,12 @@ Semantics:
   routes them to the `xngin_fail` policy instead.
 - Timeout/agent-down follows `xngin_fail` (headers haven't been sent,
   so `close` still yields 503).
-- Requires the agent to negotiate capability bit 8 (`CAP_RESP`); agents
-  without it are skipped and responses pass through.
+- Requires the agent to negotiate capability bit 8 (`CAP_RESP`):
+  responses pass through when every agent of the response group
+  completed its handshake without it. An agent that negotiated it but
+  cannot take the response (down, saturated), or has not completed a
+  handshake since the worker started, follows `xngin_fail`, also next
+  to agents without it.
 - A replacement larger than one frame goes as a body stream (§2).
 
 ## 6. JA4 fingerprinting (ja4-fp agent)
