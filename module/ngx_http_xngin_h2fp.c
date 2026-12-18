@@ -22,6 +22,12 @@
 
 #include "ngx_http_xngin_module.h"
 
+#include <ngx_proxy_protocol.h>
+
+#ifndef NGX_PROXY_PROTOCOL_V1_MAX_HEADER
+#define NGX_PROXY_PROTOCOL_V1_MAX_HEADER  NGX_PROXY_PROTOCOL_MAX_HEADER
+#endif
+
 #if (NGX_QUIC)
 #include <ngx_event_quic.h>
 #endif
@@ -63,6 +69,7 @@
 #define XFPS_H3_TYPE  3
 #define XFPS_DONE     4
 #define XFPS_BAD      5
+#define XFPS_PROXY    6
 
 
 typedef struct ngx_http_xngin_h2fp_s ngx_http_xngin_h2fp_t;
@@ -79,6 +86,10 @@ struct ngx_http_xngin_h2fp_s {
     size_t                    pos;      /* bytes consumed by parser */
     ngx_uint_t                state;
     ngx_uint_t                proto;
+
+    u_char                    ppbuf[16]; /* partial v1/v2 prefix */
+    size_t                    pp_len;   /* prefix bytes held, then v1 len */
+    size_t                    pp_skip;  /* v2 header bytes left to drop */
 
     uint64_t                  need;     /* payload bytes wanted */
     uint64_t                  ftype, fflags, fsid;
@@ -120,6 +131,8 @@ struct ngx_http_xngin_h2fp_s {
     unsigned                  qpack_dyn:1;
     unsigned                  qpack_trunc:1;
     unsigned                  qpack_huff_bad:1;
+    unsigned                  pp_v1:1;    /* matched "PROXY " */
+    unsigned                  pp_cr:1;    /* previous v1 byte was CR */
 
     ngx_str_t                 fp;       /* result */
     ngx_str_t                 ja4t;     /* JA4T from the conn's SYN */
@@ -164,6 +177,8 @@ static ssize_t  ngx_http_xngin_h2fp_recv(ngx_connection_t *c, u_char *buf,
                     size_t size);
 static void     ngx_http_xngin_h2fp_feed(ngx_connection_t *c,
                     ngx_http_xngin_h2fp_t *f);
+static size_t   ngx_http_xngin_h2fp_proxy_input(ngx_http_xngin_h2fp_t *f,
+                    u_char *p, size_t n);
 static void     ngx_http_xngin_h2fp_frame(ngx_connection_t *c,
                     ngx_http_xngin_h2fp_t *f, u_char *p, uint32_t n);
 static void     ngx_http_xngin_hpack(ngx_http_xngin_h2fp_t *f, u_char *p,
@@ -330,7 +345,7 @@ ngx_http_xngin_h2fp_buf(ngx_connection_t *c, ngx_http_xngin_h2fp_t *f,
 /* ---------- recv tee ---------- */
 
 void
-ngx_http_xngin_h2fp_attach(ngx_connection_t *c)
+ngx_http_xngin_h2fp_attach(ngx_connection_t *c, ngx_uint_t proxy)
 {
     ngx_http_xngin_h2fp_t *f;
 
@@ -343,6 +358,9 @@ ngx_http_xngin_h2fp_attach(ngx_connection_t *c)
         return;
     }
 
+    if (proxy) {
+        f->state = XFPS_PROXY;
+    }
     f->saved = c->recv;
     c->recv = ngx_http_xngin_h2fp_recv;
 }
@@ -393,7 +411,7 @@ ngx_http_xngin_ssl_wrap(ngx_connection_t *c)
 
     /* c->recv is ngx_ssl_recv now — tee the decrypted stream */
     if (f) {
-        ngx_http_xngin_h2fp_attach(c);
+        ngx_http_xngin_h2fp_attach(c, 0);
     }
 
     if (handler) {
@@ -411,10 +429,116 @@ ngx_http_xngin_h2fp_ssl_hook(ngx_connection_t *c)
 #endif /* NGX_SSL */
 
 
+static void
+ngx_http_xngin_h2fp_proxy_plain(ngx_http_xngin_h2fp_t *f)
+{
+    size_t  m;
+
+    m = ngx_min(f->pp_len, f->cap - f->len);
+    ngx_memcpy(f->buf + f->len, f->ppbuf, m);
+    f->len += m;
+
+    if (m < f->pp_len) {
+        f->fp_skip = 1;
+        f->state = XFPS_BAD;
+    } else {
+        f->state = XFPS_PREFACE;
+    }
+    f->pp_len = 0;
+    f->pp_v1 = 0;
+    f->pp_cr = 0;
+}
+
+
+static size_t
+ngx_http_xngin_h2fp_proxy_input(ngx_http_xngin_h2fp_t *f,
+    u_char *p, size_t n)
+{
+    static const u_char  v1[] = "PROXY ";
+    static const u_char  v2sig[] = "\r\n\r\n\0\r\nQUIT\n";
+
+    size_t  idx, m, off = 0;
+
+    while (off < n && f->state == XFPS_PROXY) {
+        if (f->pp_skip) {
+            m = ngx_min(n - off, f->pp_skip);
+            f->pp_skip -= m;
+            off += m;
+            if (f->pp_skip == 0) {
+                f->state = XFPS_PREFACE;
+            }
+            continue;
+        }
+
+        if (f->pp_len == 0 && p[off] != 'P' && p[off] != '\r') {
+            f->state = XFPS_PREFACE;
+            continue;
+        }
+
+        if (f->pp_v1) {
+            u_char  ch = p[off++];
+
+            f->pp_len++;
+            if (f->pp_cr && ch == '\n') {
+                f->pp_len = 0;
+                f->pp_v1 = 0;
+                f->pp_cr = 0;
+                f->state = XFPS_PREFACE;
+                continue;
+            }
+
+            f->pp_cr = (ch == '\r');
+            if (f->pp_len == NGX_PROXY_PROTOCOL_V1_MAX_HEADER) {
+                f->state = XFPS_BAD;
+            }
+            continue;
+        }
+
+        idx = f->pp_len;
+        f->ppbuf[idx] = p[off++];
+        f->pp_len++;
+
+        if (f->ppbuf[0] == '\r') {
+            if (idx < sizeof(v2sig) - 1) {
+                if (f->ppbuf[idx] != v2sig[idx]) {
+                    f->state = XFPS_BAD;
+                }
+                continue;
+            }
+            if (idx < 15) {
+                continue;
+            }
+            if ((f->ppbuf[12] & 0xf0) != 0x20) {
+                f->state = XFPS_BAD;
+                continue;
+            }
+
+            f->pp_skip = ((size_t) f->ppbuf[14] << 8) + f->ppbuf[15];
+            f->pp_len = 0;
+            if (f->pp_skip == 0) {
+                f->state = XFPS_PREFACE;
+            }
+            continue;
+        }
+
+        if (f->ppbuf[idx] != v1[idx]) {
+            ngx_http_xngin_h2fp_proxy_plain(f);
+            continue;
+        }
+
+        if (f->pp_len == sizeof(v1) - 1) {
+            f->pp_v1 = 1;
+        }
+    }
+
+    return off;
+}
+
+
 static ssize_t
 ngx_http_xngin_h2fp_recv(ngx_connection_t *c, u_char *buf, size_t size)
 {
-    size_t                  m;
+    size_t                  m, avail, off = 0;
     ssize_t                 n;
     ngx_recv_pt             saved;
     ngx_http_xngin_h2fp_t  *f;
@@ -430,13 +554,22 @@ ngx_http_xngin_h2fp_recv(ngx_connection_t *c, u_char *buf, size_t size)
     if (n > 0 && !f->done && f->state != XFPS_BAD
         && f->state != XFPS_DONE)
     {
-        /* copy what fits: an h3 HEADERS prefix is still parseable */
-        m = ngx_min((size_t) n, f->cap - f->len);
-        ngx_memcpy(f->buf + f->len, buf, m);
-        f->len += m;
-        ngx_http_xngin_h2fp_feed(c, f);
+        if (f->state == XFPS_PROXY) {
+            off = ngx_http_xngin_h2fp_proxy_input(f, buf, (size_t) n);
+        }
 
-        if (m < (size_t) n && f->state != XFPS_DONE) {
+        if (f->state != XFPS_BAD) {
+            /* copy what fits: an h3 HEADERS prefix is still parseable */
+            avail = (size_t) n - off;
+            m = ngx_min(avail, f->cap - f->len);
+            ngx_memcpy(f->buf + f->len, buf + off, m);
+            f->len += m;
+            ngx_http_xngin_h2fp_feed(c, f);
+        } else {
+            avail = m = 0;
+        }
+
+        if (m < avail && f->state != XFPS_DONE) {
             if (f->proto == XNFP_H3S && f->agg && f->agg->done) {
                 /* trailing h3 traffic after the aggregate completed is
                    outside the fingerprint window, not an overflow */
@@ -1566,6 +1699,64 @@ ngx_http_xngin_fuzz_h3_attach(ngx_connection_t *c,
 
 /* ---------- ls->handler swap ---------- */
 
+static ngx_http_addr_conf_t *
+ngx_http_xngin_conn_addr_conf(ngx_connection_t *c)
+{
+    ngx_uint_t               i;
+    ngx_http_port_t         *port;
+    ngx_http_in_addr_t      *addr;
+    struct sockaddr_in      *sin;
+#if (NGX_HAVE_INET6)
+    ngx_http_in6_addr_t     *addr6;
+    struct sockaddr_in6     *sin6;
+#endif
+
+    port = c->listening->servers;
+    if (port == NULL || port->naddrs == 0) {
+        return NULL;
+    }
+
+    if (port->naddrs > 1
+        && ngx_connection_local_sockaddr(c, NULL, 0) != NGX_OK)
+    {
+        return NULL;
+    }
+
+    switch (c->local_sockaddr->sa_family) {
+
+#if (NGX_HAVE_INET6)
+    case AF_INET6:
+        addr6 = port->addrs;
+        if (port->naddrs == 1) {
+            return &addr6[0].conf;
+        }
+
+        sin6 = (struct sockaddr_in6 *) c->local_sockaddr;
+        for (i = 0; i < port->naddrs - 1; i++) {
+            if (ngx_memcmp(&addr6[i].addr6, &sin6->sin6_addr, 16) == 0) {
+                break;
+            }
+        }
+        return &addr6[i].conf;
+#endif
+
+    default:
+        addr = port->addrs;
+        if (port->naddrs == 1) {
+            return &addr[0].conf;
+        }
+
+        sin = (struct sockaddr_in *) c->local_sockaddr;
+        for (i = 0; i < port->naddrs - 1; i++) {
+            if (addr[i].addr == sin->sin_addr.s_addr) {
+                break;
+            }
+        }
+        return &addr[i].conf;
+    }
+}
+
+
 static void
 ngx_http_xngin_ls_handler(ngx_connection_t *c)
 {
@@ -1606,7 +1797,12 @@ ngx_http_xngin_ls_handler(ngx_connection_t *c)
 #endif
     {
         if (w == NULL || w->tee) {
-            ngx_http_xngin_h2fp_attach(c);
+            ngx_uint_t             proxy;
+            ngx_http_addr_conf_t  *addr_conf;
+
+            addr_conf = ngx_http_xngin_conn_addr_conf(c);
+            proxy = addr_conf && addr_conf->proxy_protocol;
+            ngx_http_xngin_h2fp_attach(c, proxy);
         }
 
 #if (NGX_LINUX)
