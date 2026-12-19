@@ -547,3 +547,104 @@ async fn response_block_follows_the_phase_default() {
     assert_eq!(v.action, "allow");
     assert_eq!(var(&v, "waf_rules"), Some("5"));
 }
+
+// ---- the anomaly score a verdict reports ----
+
+/// A rule set shaped like CRS v4: phase-1 init of the blocking scores
+/// (REQUEST-901), per-rule `inbound/outbound_anomaly_score_pl1`, the
+/// phase-2 inbound sum and check (REQUEST-949) and the phase-4
+/// outbound sum and check (RESPONSE-959). `TX:anomaly_score` stays
+/// unset: CRS fills it only in phase 5.
+const CRS_SHAPED: &str = r#"
+SecRuleEngine On
+SecResponseBodyAccess On
+SecAction "id:901,phase:1,pass,nolog,\
+setvar:tx.blocking_inbound_anomaly_score=0,\
+setvar:tx.blocking_outbound_anomaly_score=0,\
+setvar:tx.inbound_anomaly_score_pl1=0,\
+setvar:tx.outbound_anomaly_score_pl1=0"
+SecRule REQUEST_HEADERS:X-Evil "@streq yes" \
+    "id:2,phase:1,pass,log,msg:'evil header',setvar:tx.inbound_anomaly_score_pl1=+5"
+SecRule ARGS "@contains evil" \
+    "id:1,phase:2,pass,log,msg:'evil arg',setvar:tx.inbound_anomaly_score_pl1=+5"
+SecRule ARGS "@contains odd" \
+    "id:3,phase:2,pass,log,msg:'odd arg',setvar:tx.inbound_anomaly_score_pl1=+3"
+SecAction "id:949060,phase:2,pass,nolog,\
+setvar:tx.blocking_inbound_anomaly_score=+%{tx.inbound_anomaly_score_pl1}"
+SecRule TX:BLOCKING_INBOUND_ANOMALY_SCORE "@ge 5" \
+    "id:949110,phase:2,deny,status:403,msg:'Inbound Anomaly Score Exceeded'"
+SecRule RESPONSE_BODY "@contains secret" \
+    "id:5,phase:4,pass,log,msg:'leak',setvar:tx.outbound_anomaly_score_pl1=+4"
+SecRule RESPONSE_BODY "@contains notice" \
+    "id:6,phase:4,pass,log,msg:'notice',setvar:tx.outbound_anomaly_score_pl1=+2"
+SecAction "id:959060,phase:4,pass,nolog,\
+setvar:tx.blocking_outbound_anomaly_score=+%{tx.outbound_anomaly_score_pl1}"
+SecRule TX:BLOCKING_OUTBOUND_ANOMALY_SCORE "@ge 4" \
+    "id:959100,phase:4,deny,status:403,msg:'Outbound Anomaly Score Exceeded'"
+"#;
+
+#[tokio::test]
+async fn request_verdicts_report_the_blocking_inbound_score() {
+    let w = waf(&[("crs", CRS_SHAPED)], None);
+    // 949110 denies in phase 2: 5 (evil) + 3 (odd)
+    let d = w.handle(&req("/x?a=evil&b=odd", Some("crs"))).await;
+    assert_eq!(shape(&d), ("deny", Some(403),
+                           Some("Inbound Anomaly Score Exceeded"), Some(8),
+                           Some("949110")));
+    // under the threshold: the allow carries the inbound score
+    let a = w.handle(&req("/x?b=odd", Some("crs"))).await;
+    assert_eq!((a.action.as_str(), a.score), ("allow", Some(3)));
+    let a = w.handle(&req("/x", Some("crs"))).await;
+    assert_eq!((a.action.as_str(), a.score), ("allow", Some(0)));
+    // DetectionOnly: the same score on the allow
+    let detect = CRS_SHAPED.replace("SecRuleEngine On", "SecRuleEngine DetectionOnly");
+    let w = waf(&[("crs", &detect)], None);
+    let a = w.handle(&req("/x?a=evil&b=odd", Some("crs"))).await;
+    assert_eq!((a.action.as_str(), a.score), ("allow", Some(8)));
+}
+
+#[tokio::test]
+async fn response_verdicts_report_the_blocking_outbound_score() {
+    let w = waf(&[("resp", CRS_SHAPED)], None);
+    // 959100 denies in phase 4: 4 (secret) + 2 (notice); the request
+    // replay's inbound 3 is not the response's score
+    let mut r = coded(b"the secret notice", "");
+    r.fields.insert("uri".into(), Value::Str("/x?b=odd".into()));
+    let d = w.handle(&r).await;
+    assert_eq!(shape(&d), ("deny", Some(403),
+                           Some("Outbound Anomaly Score Exceeded"), Some(6),
+                           Some("959100")));
+    let a = w.handle(&coded(b"a notice", "")).await;
+    assert_eq!((a.action.as_str(), a.score), ("allow", Some(2)));
+    let a = w.handle(&coded(b"benign", "")).await;
+    assert_eq!((a.action.as_str(), a.score), ("allow", Some(0)));
+}
+
+#[tokio::test]
+async fn replay_denied_response_reports_the_inbound_score() {
+    // the replay's 949110 denies in phase 2: the inbound score decided
+    let w = waf(&[("resp", CRS_SHAPED)], None);
+    let d = w.handle(&replay_denied(b"the secret page", "")).await;
+    assert_eq!(shape(&d), ("deny", Some(403),
+                           Some("Inbound Anomaly Score Exceeded"), Some(5),
+                           Some("949110")));
+}
+
+#[tokio::test]
+async fn rules_without_the_crs_scores_report_tx_anomaly_score() {
+    // no TX:blocking_*_anomaly_score: TX:anomaly_score, on both streams
+    let w = waf(&[("resp", r#"
+SecRuleEngine On
+SecResponseBodyAccess On
+SecRule ARGS "@contains odd" "id:3,phase:2,pass,log,setvar:tx.anomaly_score=+3"
+SecRule RESPONSE_BODY "@contains notice" "id:6,phase:4,pass,log,setvar:tx.anomaly_score=+2"
+SecRule RESPONSE_BODY "@contains secret" \
+    "id:5,phase:4,deny,status:403,msg:'leak',setvar:tx.anomaly_score=+4"
+"#)], None);
+    let a = w.handle(&req("/x?b=odd", Some("resp"))).await;
+    assert_eq!(shape(&a), ("allow", None, None, Some(3), Some("3")));
+    let a = w.handle(&coded(b"a notice", "")).await;
+    assert_eq!(shape(&a), ("allow", None, None, Some(2), Some("6")));
+    let d = w.handle(&coded(b"the secret notice", "")).await;
+    assert_eq!(shape(&d), ("deny", Some(403), Some("leak"), Some(6), Some("5")));
+}

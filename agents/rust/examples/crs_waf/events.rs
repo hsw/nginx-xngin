@@ -734,6 +734,28 @@ pub struct Seen<'a> {
     pub reason: Option<&'a str>,
 }
 
+/// The anomaly score a decision reports, in its verdict and its record.
+/// CRS v4 fills `TX:anomaly_score` only in phase 5, which crs_waf does
+/// not run; what its blocking checks compare is
+/// `TX:blocking_inbound_anomaly_score` (REQUEST-949, phases 1 and 2) and
+/// `TX:blocking_outbound_anomaly_score` (RESPONSE-959, phases 3 and 4).
+/// A rule intervention takes the one of its `phase` (a response whose
+/// request replay denied: the inbound one); anything else the one of
+/// its stream. A rule set without it: `TX:anomaly_score`.
+pub fn score_of(tx: &Transaction, phase: Option<u8>, stream: Stream) -> i64 {
+    let inbound = phase.map_or(stream == Stream::Request, |p| p <= 2);
+    let name = if inbound {
+        "blocking_inbound_anomaly_score"
+    } else {
+        "blocking_outbound_anomaly_score"
+    };
+    tx.tx()
+        .values(name)
+        .first()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| i64::from(tx.anomaly_score()))
+}
+
 /// Whether ModSecurity v3 keeps a transaction in its audit log
 /// (`AuditLog::saveIfRelevant`): `ctl:auditEngine` decides when a rule
 /// set it, else crs_waf's `RelevantOnly`. Off: never. On: always.
@@ -896,7 +918,7 @@ fn record<'a>(
             crs_waf: CrsWafPart {
                 profile: s.at.profile,
                 stream: if response { "response" } else { "request" },
-                score: i64::from(tx.anomaly_score()),
+                score: score_of(tx, s.phase, s.at.stream),
                 phase: s.phase,
                 reason: s.reason,
             },
@@ -1041,7 +1063,8 @@ struct Details<'a> {
 struct CrsWafPart<'a> {
     profile: &'a str,
     stream: &'static str,
-    /// what the verdict carries: `TX:anomaly_score`
+    /// what the verdict carries: [`score_of`] (an own deny's verdict
+    /// has none)
     score: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     phase: Option<u8>,

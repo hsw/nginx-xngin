@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use xngin_rs::{AgentHandler, Request, Value, Verdict};
 use zentinel_modsec::{ModSecurity, Transaction};
 
-use crate::events::{At, Audit, Seen, Stream};
+use crate::events::{score_of, At, Audit, Seen, Stream};
 
 /// crs_waf's own deny of a request body it did not get in full.
 const TRUNCATED: &str = "crs-waf: request body truncated";
@@ -110,7 +110,7 @@ impl CrsWaf {
     /// A rule intervention's verdict, offered to the event log.
     fn rule_verdict(&self, itv: &zentinel_modsec::Intervention, at: At<'_>,
                     tx: &Transaction) -> Verdict {
-        let v = self.deny_of(itv, tx, at.profile);
+        let v = self.deny_of(itv, tx, at);
         self.offer(at, tx, &v, Some(itv.phase.number()), None);
         v
     }
@@ -124,7 +124,7 @@ impl CrsWaf {
 
     /// The allow verdict, offered to the event log.
     fn allow_verdict(&self, at: At<'_>, tx: &Transaction) -> Verdict {
-        let v = self.allow_of(tx, at.profile);
+        let v = self.allow_of(tx, at);
         self.offer(at, tx, &v, None, None);
         v
     }
@@ -132,7 +132,7 @@ impl CrsWaf {
     /// Turn a modsec intervention into a verdict. XNAP has no
     /// connection-drop action, so `drop_connection` collapses to deny.
     fn deny_of(&self, itv: &zentinel_modsec::Intervention,
-               tx: &Transaction, profile: &str) -> Verdict {
+               tx: &Transaction, at: At<'_>) -> Verdict {
         let mut v = if let Some(url) = &itv.url {
             let mut v = Verdict {
                 action: "redirect".into(),
@@ -148,18 +148,18 @@ impl CrsWaf {
             let status = if itv.status == 0 { 403 } else { itv.status as i32 };
             Verdict::deny(status, &reason)
         };
-        v.score = Some(tx.anomaly_score() as i64);
-        v.vars.push(("waf_profile".into(), profile.into()));
+        v.score = Some(score_of(tx, Some(itv.phase.number()), at.stream));
+        v.vars.push(("waf_profile".into(), at.profile.into()));
         v.vars.push(("waf_rules".into(), itv.rule_ids.join(",")));
         v
     }
 
-    /// Allow verdict annotated with score and any rules that matched
-    /// under DetectionOnly.
-    fn allow_of(&self, tx: &Transaction, profile: &str) -> Verdict {
+    /// Allow verdict annotated with the stream's score and any rules
+    /// that matched under DetectionOnly.
+    fn allow_of(&self, tx: &Transaction, at: At<'_>) -> Verdict {
         let mut v = Verdict::allow();
-        v.score = Some(tx.anomaly_score() as i64);
-        v.vars.push(("waf_profile".into(), profile.into()));
+        v.score = Some(score_of(tx, None, at.stream));
+        v.vars.push(("waf_profile".into(), at.profile.into()));
         if !tx.matched_rules().is_empty() {
             v.vars.push(("waf_rules".into(), tx.matched_rules().join(",")));
         }

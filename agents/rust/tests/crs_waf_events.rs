@@ -1374,6 +1374,87 @@ async fn detection_only_response_record_has_the_response_status() {
     has(&recs[0], r#""crs_waf":{"profile":"p","stream":"response","score":0}}}"#);
 }
 
+/// CRS v4's score variables, as `tests/crs_waf.rs` `CRS_SHAPED`: the
+/// blocking inbound sum and check in phase 2, the outbound ones in
+/// phase 4; `TX:anomaly_score` stays unset (CRS fills it in phase 5).
+const CRS_SHAPED: &str = r#"
+SecRuleEngine On
+SecResponseBodyAccess On
+SecAction "id:901,phase:1,pass,nolog,\
+setvar:tx.blocking_inbound_anomaly_score=0,\
+setvar:tx.blocking_outbound_anomaly_score=0,\
+setvar:tx.inbound_anomaly_score_pl1=0,\
+setvar:tx.outbound_anomaly_score_pl1=0"
+SecRule REQUEST_HEADERS:X-Evil "@streq yes" \
+    "id:2,phase:1,pass,log,msg:'evil header',setvar:tx.inbound_anomaly_score_pl1=+5"
+SecRule ARGS "@contains evil" \
+    "id:1,phase:2,pass,log,msg:'evil arg',setvar:tx.inbound_anomaly_score_pl1=+5"
+SecRule ARGS "@contains odd" \
+    "id:3,phase:2,pass,log,msg:'odd arg',setvar:tx.inbound_anomaly_score_pl1=+3"
+SecAction "id:949060,phase:2,pass,nolog,\
+setvar:tx.blocking_inbound_anomaly_score=+%{tx.inbound_anomaly_score_pl1}"
+SecRule TX:BLOCKING_INBOUND_ANOMALY_SCORE "@ge 5" \
+    "id:949110,phase:2,deny,status:403,msg:'Inbound Anomaly Score Exceeded'"
+SecRule RESPONSE_BODY "@contains secret" \
+    "id:5,phase:4,pass,log,msg:'leak',setvar:tx.outbound_anomaly_score_pl1=+4"
+SecRule RESPONSE_BODY "@contains notice" \
+    "id:6,phase:4,pass,log,msg:'notice',setvar:tx.outbound_anomaly_score_pl1=+2"
+SecAction "id:959060,phase:4,pass,nolog,\
+setvar:tx.blocking_outbound_anomaly_score=+%{tx.outbound_anomaly_score_pl1}"
+SecRule TX:BLOCKING_OUTBOUND_ANOMALY_SCORE "@ge 4" \
+    "id:959100,phase:4,deny,status:403,msg:'Outbound Anomaly Score Exceeded'"
+"#;
+
+/// The verdict of `r` and the `crs_waf.score` of its one record.
+async fn scored(w: &CrsWaf, rx: &Receiver<String>, r: &Request) -> (Option<i64>, i64) {
+    let v = w.handle(r).await;
+    let recs = records(rx);
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    let score = parse(&recs[0])["transaction"]["crs_waf"]["score"].as_i64().unwrap();
+    (v.score, score)
+}
+
+#[tokio::test]
+async fn record_score_is_the_verdicts() {
+    let (w, rx) = audited(CRS_SHAPED);
+    // request deny (949110, phase 2) and allow: the inbound score
+    assert_eq!(scored(&w, &rx, &bare_req("/x?a=evil&b=odd")).await, (Some(8), 8));
+    assert_eq!(scored(&w, &rx, &bare_req("/x?b=odd")).await, (Some(3), 3));
+    // response deny (959100, phase 4) and allow: the outbound score
+    assert_eq!(scored(&w, &rx, &resp_req(b"the secret notice")).await, (Some(6), 6));
+    assert_eq!(scored(&w, &rx, &resp_req(b"a notice")).await, (Some(2), 2));
+    // a response the request replay denied: the inbound score
+    assert_eq!(scored(&w, &rx, &evil_replay(b"the secret page")).await, (Some(5), 5));
+    // DetectionOnly: the allow carries what the deny would have
+    let (w, rx) = audited(&CRS_SHAPED.replace("SecRuleEngine On", "SecRuleEngine DetectionOnly"));
+    assert_eq!(scored(&w, &rx, &bare_req("/x?a=evil&b=odd")).await, (Some(8), 8));
+    assert_eq!(scored(&w, &rx, &resp_req(b"the secret notice")).await, (Some(6), 6));
+}
+
+#[tokio::test]
+async fn own_403_record_score_follows_the_stream() {
+    // crs_waf's own 403 carries no score; its record has the stream's
+    // blocking score so far: a truncated request body after phase 1,
+    // an undecodable response after phase 3 (the outbound sum is phase 4)
+    let (w, rx) = audited(CRS_SHAPED);
+    let mut r = bare_req("/upload");
+    r.headers.insert("x-evil".into(), vec!["yes".into()]);
+    r.body_truncated = true;
+    let v = w.handle(&r).await;
+    assert_eq!((v.status, v.score), (Some(403), None));
+    let recs = records(&rx);
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    // phase 2 never ran: the phase-1 init stands
+    assert_eq!(parse(&recs[0])["transaction"]["crs_waf"]["score"], 0);
+    let mut r = resp_req(b"not gzip at all");
+    r.headers.insert("content-encoding".into(), vec!["gzip".into()]);
+    let v = w.handle(&r).await;
+    assert_eq!((v.status, v.score), (Some(403), None));
+    let recs = records(&rx);
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    assert_eq!(parse(&recs[0])["transaction"]["crs_waf"]["score"], 0);
+}
+
 // --- records: caps ------------------------------------------------------
 
 #[test]
