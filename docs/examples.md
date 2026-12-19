@@ -321,14 +321,47 @@ Notes:
   arrives; without one an untagged request is denied 500 (fail-closed).
   A var naming an unloaded profile is denied 500 likewise.
 - The verdict carries `vars` `waf_profile` + `waf_rules` (matched rule
-  ids), `waf_decode=capped` on an allow or rule verdict for a response
-  body cut at the decode cap, and `score` (`TX:anomaly_score`; 0 with
-  stock CRS v4, see the last note) — under
-  `SecRuleEngine DetectionOnly` requests are allowed but `waf_rules`
-  still lists what would have fired. A request flagged
-  `headers-truncated` or `body-truncated` is denied 403 (`crs-waf:
-  request headers truncated` / `... body truncated`), DetectionOnly
-  included: its rules could not see the whole request.
+  ids), `waf_decode=capped` on an allow or rule verdict for a body cut
+  at the decode cap, and `score`: the anomaly score CRS v4's blocking
+  rules compare, `TX:blocking_inbound_anomaly_score` on the request
+  stream (phases 1 and 2) and `TX:blocking_outbound_anomaly_score` on
+  the response stream (phases 3 and 4; a response whose request replay
+  denied reports the inbound one). A rule set without these variables
+  reports `TX:anomaly_score`. Under `SecRuleEngine DetectionOnly`
+  requests are allowed but `waf_rules` still lists what would have
+  fired.
+- crs_waf's own fail-closed 403s apply only when the engine enforces:
+  the mode in force where the 403 would fire (`SecRuleEngine`, or a
+  `ctl:ruleEngine` of a rule run so far: after phase 1 for a request,
+  after phase 3 for a response) is `On`, or the body phase that ran
+  on what crs_waf got turned it `On` (below). A request flagged
+  `body-truncated` is then denied 403 (`crs-waf: request body
+  truncated`): its rules could not see the whole body. A request
+  flagged `headers-truncated` (`crs-waf: request headers truncated`)
+  follows the configured `SecRuleEngine` instead: phase 1 ran on the
+  head `xngin_head_uninspectable trim` left, and the client picks which
+  headers the trim drops, so nothing decided there (an `allow`, a
+  `ctl:ruleEngine` keyed on a header's absence) waives this 403. It is
+  denied under `On`, and under `DetectionOnly` in a profile where a
+  phase-1 or phase-2 rule carries `ctl:ruleEngine=On` (the header that
+  rule keys on may be one the trim dropped; fail closed, also where it
+  would not have matched). Under `DetectionOnly` or `Off`, where v3
+  denies nothing, crs_waf goes on with what it got: under
+  `DetectionOnly` phase 2 scores the body prefix (as
+  `SecRequestBodyLimitAction ProcessPartial` does), and the allow
+  carries the waived deny as its reason (`$xngin_reason`), under `Off`
+  too. A phase-1 rule's deny comes before the own 403. A body-side 403
+  waived this way (a truncated request body; with
+  `--decode-request-body` an over-cap or undecodable coded body; an
+  undecodable response body) stands after all when the body phase
+  (2, or 4 for a response) enforced: a rule there with
+  `ctl:ruleEngine=On` matched (also if a later `ctl:ruleEngine` took
+  the mode back) or the mode is `On` after it. Its rules then enforced
+  on a prefix or a fallback, not the body v3 sees, so a rule's deny
+  there comes first and otherwise the request or response gets the
+  own 403. crs_waf sees which rules matched by id, so a profile with
+  an id-less phase-2 (or phase-4) rule carrying `ctl:ruleEngine=On`
+  keeps every such 403 (fail closed).
 - Response bodies arrive as wire bytes; the agent decodes
   `Content-Encoding` (gzip/deflate/br/zstd) itself, up to
   `--max-decoded BYTES` (default 1 MiB; 0 is refused). The cap applies
@@ -341,10 +374,66 @@ Notes:
   `--max-decoded` inspects bodies whole, at the memory cost of holding
   the decoded body. An undecodable body
   (unsupported or stacked coding, corrupt, truncated, trailing bytes)
-  is denied 403.
-- Request bodies are scanned as received: a coded upload
-  (`Content-Encoding: gzip` and the like) is not decoded, so phase-2
-  rules see the compressed bytes (a known limitation).
+  is denied 403 when the engine enforces; otherwise phase 4 gets its
+  wire bytes, as v3 (which decodes nothing) does, and the allow carries
+  the reason (the 403 after all if phase 4 enforced, see above). A body phase 4 does not get is not decoded at all (no own
+  403, no `waf_decode=capped`): under `SecResponseBodyAccess Off`, for
+  a `Content-Type` outside `SecResponseBodyMimeType` (the last
+  `Content-Type` header, else the NOTIFY's `content-type`), when the
+  engine is `Off` after phase 3, after the request replay or a
+  phase-3 rule denied (below; no phase 4 runs then, and the rule's
+  verdict stands), and while an `allow` covering phase 4 is in force
+  (see the `allow` note below). With the body out of scope phase 4 still runs, with
+  `RESPONSE_BODY` empty, as in libmodsecurity v3.0.18 and 2.x: a
+  phase-4 rule on the response headers still matches (libmodsecurity
+  up to v3.0.17 ran no phase 4 there).
+- Request bodies reach phase 2 as received, as ModSecurity v3 behind
+  nginx sees them: nginx never decodes a request `Content-Encoding`, so
+  for a coded upload (`Content-Encoding: gzip`) phase-2 rules see the
+  compressed bytes. `--decode-request-body` (off by default) is
+  hardening beyond v3: crs_waf decodes a coded request body before
+  phase 2, bounded by the same `--max-decoded`. When the engine
+  enforces, a body that decodes past the cap (`crs-waf: decoded request
+  body over --max-decoded`: an attack could hide behind a little
+  compressed padding) or does not decode (an unknown, stacked or cut
+  coding: `crs-waf: ` and the error) is denied 403; otherwise phase 2
+  scores the decoded prefix (`waf_decode=capped`) or the wire bytes,
+  and the allow carries the reason (the 403 after all if phase 2
+  enforced, see above). No body is decoded when the engine
+  is `Off` after phase 1 (no rule would read it), nor under
+  `SecRequestBodyAccess Off` in a profile where no phase-1 rule carries
+  `ctl:requestBodyAccess=On` (phase 2 never gets the body there).
+  `SecRequestBodyLimit` and `SecRequestBodyLimitAction` apply to the
+  decoded body, not to the wire bytes v3 counts: keep the limit at or
+  above `--max-decoded` (ModSecurity's recommended 13107200 is), or a
+  body that v3 takes whole is cut (`ProcessPartial`) or denied
+  (`Reject`). With the flag, a client that sends a coding crs_waf
+  cannot decode is denied though the backend may take it:
+  `aws-chunked` (S3 SDK streaming uploads), `compress`. Serve such uploads through a crs_waf without the flag;
+  without the flag, a location whose backend decodes request bodies
+  itself can refuse coded uploads in nginx before xngin runs (`if ($http_content_encoding) {
+  return 415; }`). Whether a phase-1 `ctl:requestBodyAccess` ran is not
+  visible to crs_waf (zentinel-modsec keeps transaction controls
+  private), so with the flag it decides per profile and fails closed:
+  under `SecRequestBodyAccess On`, and under Off in a profile with a
+  phase-1 `ctl:requestBodyAccess=On`, every coded body is decoded and a
+  request whose body decodes past the cap or does not decode gets the
+  403 when the engine enforces, also where a `ctl:requestBodyAccess=Off`
+  ran or the `=On` did not (the library then drops the body).
+- A disruptive `allow` (it acts only under `On`) leaves the phases it
+  covers unevaluated, as in v3: plain `allow` every later phase,
+  `allow:request` phases 1 and 2, `allow:phase` none past its own. For
+  a phase it skips crs_waf decodes no body and issues none of its own
+  403s: a phase-1 `allow` or `allow:request` lets a truncated body and
+  (with `--decode-request-body`) an undecodable or over-cap coded
+  request body through (not a truncated head: the allow was decided on
+  the trimmed head, so the head's 403 stays and the body checks with
+  it), and a plain `allow` in phases 1 to 3 an
+  undecodable or over-cap response body, with no reason and no
+  `waf_decode=capped`. zentinel-modsec 0.19 keeps the allow private,
+  so crs_waf infers it from the last matched rule id; where that is
+  ambiguous (two rules share the id, or a rule without an id carries
+  `ctl:ruleEngine`) it takes no allow to be in force and keeps the 403.
 - `zentinel-modsec` (0.19) is young. Its gaps (operators that parse
   but never match, such as `@rbl`, `@geoLookup` and `@inspectFile`; no
   XPath: `XML:` targets resolve against the flattened body) are listed
@@ -354,21 +443,29 @@ Notes:
   warnings (unknown or skipped directives, a `SecRuleUpdateActionById`
   that takes a rule's blocking away, operators it cannot compile): the
   library's own CLI shows them (`zentinel-modsec check --rules
-  PROFILE.conf`). Two of the gaps show with stock CRS v4:
-  - a `block` with no `SecDefaultAction` for its phase denies, where
-    v3 passes. CRS's `crs-setup.conf` sets the defaults for phases 1
-    and 2 only, so a RESPONSE-95x rule denies on its own match
-    (`waf_rules` names the rule, e.g. 951230, not the outbound score
-    rule 959100), even one whose score stays below the outbound
-    threshold. With `xngin_response on`, set the defaults for phases 3
-    and 4 too, after the `crs-setup.conf` `Include`:
-    `SecDefaultAction "phase:3,log,auditlog,pass"` and
-    `SecDefaultAction "phase:4,log,auditlog,pass"`. A response rule's
-    `block` then only scores, and the outbound evaluation (959100,
-    an explicit `deny`) decides, as in v3;
-  - CRS v4 fills `TX:anomaly_score` only in phase 5, which crs_waf
-    does not run, so `score` is 0. The reason of a 949110 deny carries
-    the inbound score: `Inbound Anomaly Score Exceeded (Total Score: N)`.
+  PROFILE.conf`). One of the gaps shows with stock CRS v4: a `block`
+  with no `SecDefaultAction` for its phase denies, where v3 passes.
+  CRS's `crs-setup.conf` sets the defaults for phases 1 and 2 only, so
+  a RESPONSE-95x rule denies on its own match (`waf_rules` names the
+  rule, e.g. 951230, not the outbound score rule 959100), even one
+  whose score stays below the outbound threshold. With
+  `xngin_response on`, set the defaults for phases 3 and 4 too, after
+  the `crs-setup.conf` `Include`:
+  `SecDefaultAction "phase:3,log,auditlog,pass"` and
+  `SecDefaultAction "phase:4,log,auditlog,pass"`. A response rule's
+  `block` then only scores, and the outbound evaluation (959100, an
+  explicit `deny`) decides, as in v3.
+- `RESPONSE_STATUS` is the response's status (the NOTIFY `status`), so
+  status rules match on `http-response` streams. At paranoia level 2
+  and up, CRS 950100 scores a 5xx response and 959100 denies it in
+  phase 4 (with the phase-3 default above; without it 950100 denies on
+  its own). `RESPONSE_PROTOCOL` is set as the ModSecurity-nginx
+  connector sets it, but zentinel-modsec 0.19 does not support the
+  variable: a rule on it never matches.
+- crs_waf runs phases 1 to 4, no phase 5. CRS v4 sums
+  `TX:anomaly_score` there (RESPONSE-980), which is why `score` reports
+  the blocking scores instead; the 980170 correlation message of a v3
+  record, with that sum, has no counterpart in `--events`.
 
 ### Audit log (`--events`)
 
@@ -448,7 +545,7 @@ is left out, never written empty. All fields are under `transaction`:
 | `producer.connector` | `xngin` | never |
 | `producer.secrules_engine` | the transaction's engine mode: the profile's `SecRuleEngine`, or what a rule's `ctl:ruleEngine` set: `On`, `DetectionOnly` or `Off` | never |
 | `producer.components` | the profile's `SecComponentSignature`s (stock CRS: `OWASP_CRS/<version>`) | the profile has none |
-| `messages[]` | one entry per rule message in scope (see below) | never; `[]` when there is none (a record that `ctl:auditEngine=On` or crs_waf's own 403 made) |
+| `messages[]` | one entry per rule message in scope (see below) | never; `[]` when there is none (a record that `ctl:auditEngine=On`, crs_waf's own 403, or a `DetectionOnly` allow that waived one made) |
 | `messages[].message` | the rule's `msg`, macros expanded, capped (below) | the rule has no `msg` |
 | `messages[].details.match` | ``Matched variable `VAR' (Value: `VALUE')``: the variable the rule matched (`ARGS:q`) and its value after the rule's transformations (`t:`), not as the client sent it, each capped; the first match the library kept for the rule | the library kept no match for the rule |
 | `messages[].details.ruleId`, `rev`, `ver`, `tags` | the rule's `id`, `rev`, `ver` and `tag`s | the rule has none |
@@ -456,9 +553,9 @@ is left out, never written empty. All fields are under `transaction`:
 | `messages[].details.severity`, `maturity`, `accuracy` | the rule's numbers, as strings (as v3 writes them) | the rule has none |
 | `crs_waf.profile` | the profile that ran | never |
 | `crs_waf.stream` | `request` (phases 1 and 2) or `response` (phases 3 and 4) | never |
-| `crs_waf.score` | `TX:anomaly_score` when the record was made: what a rule verdict's `score` carries (crs_waf's own 403s send none) | never |
+| `crs_waf.score` | the score a verdict's `score` carries, when the record was made: `TX:blocking_inbound_anomaly_score` in a request record, `TX:blocking_outbound_anomaly_score` in a response record (the inbound one when the request replay denied), `TX:anomaly_score` in a rule set without them. crs_waf's own 403s send no score; their record has the stream's | never |
 | `crs_waf.phase` | the phase (1 to 4) of the rule that denied or redirected | the verdict is not a rule's |
-| `crs_waf.reason` | crs_waf's own deny reason: `crs-waf: request headers truncated`, `crs-waf: request body truncated`, or `crs-waf: ` and the error for a response body it cannot decode | the verdict is not crs_waf's own deny |
+| `crs_waf.reason` | crs_waf's own deny reason: `crs-waf: request headers truncated`, `crs-waf: request body truncated`, `crs-waf: decoded request body over --max-decoded`, or `crs-waf: ` and the error for a body it cannot decode; on an allow, the own deny `DetectionOnly` waived | the verdict is neither crs_waf's own deny nor an allow that waived one |
 
 How the record differs from ModSecurity v3's:
 
@@ -489,8 +586,12 @@ in a `SecAuditEngine RelevantOnly` audit log:
 - otherwise, a decision gets a record when the verdict is not `allow`
   (a rule's deny or redirect, or crs_waf's own 403 for request headers
   or a request body it did not get in full, `headers-truncated` or
-  `body-truncated`, when the request's profile resolves, or for a
-  response body it cannot decode), or when a
+  `body-truncated`, when the request's profile resolves and its phase 1
+  runs, or for a
+  body it cannot decode or that decodes past `--max-decoded`), when
+  `DetectionOnly` waived such a 403 (an allow with `crs_waf.reason`
+  and `is_interrupted` false; a crs_waf extension: v3 writes nothing
+  for it, and under `Off` neither does crs_waf), or when a
   message in scope is not marked `noauditlog`. v3 tells a relevant
   transaction by its response status (`SecAuditLogRelevantStatus`,
   which zentinel-modsec skips); the verdict stands in for it, a tap's
@@ -499,8 +600,8 @@ in a `SecAuditEngine RelevantOnly` audit log:
   get none: they are configuration or engine errors, and the verdict's
   reason names them. So does the 403 for a truncated body, or for
   truncated headers of a request with a body, whose profile does not
-  resolve, which has no profile to name (truncated headers without a
-  body and such a profile get the 500).
+  resolve or whose phase 1 fails, which has no transaction to record
+  (truncated headers without a body and such a profile get the 500).
 
 `SecAuditEngine`, `SecAuditLog`, `SecAuditLogParts` and the other
 `SecAudit*` directives in a profile do nothing: zentinel-modsec skips
@@ -525,14 +626,17 @@ One record per decision at most:
   headers nginx sends with the response (`req-headers`), then 3 and 4.
   The record holds the messages of phases 3 and 4 only, and there is
   one only when the response was denied (by a rule or by crs_waf's own
-  403) or phases 3 and 4 left a message or matched a rule, and the
-  rules above keep it. A response allowed with no phase-3 or phase-4
-  match gets no record, whatever the request phases logged. When the
-  replay of phases 1 and 2 denies (the request stream did not run
-  crs_waf, or failed open), phases 3 and 4 do not run: the response is
-  denied (by that rule, or by crs_waf's own 403 when the body does not
-  decode), and its record holds the replay's messages, the deciding one
-  among them.
+  403), `DetectionOnly` waived crs_waf's own 403 (an allow with
+  `crs_waf.reason`), or phases 3 and 4 left a message or matched a
+  rule, and the rules above keep it. A response allowed with no
+  phase-3 or phase-4 match gets no record, whatever the request phases
+  logged. When the replay of phases 1 and 2 denies (the request stream
+  did not run crs_waf, or failed open), phases 3 and 4 do not run and
+  the body is not decoded: the response is denied by that rule, and its
+  record holds the replay's messages, the deciding one among them. When
+  a phase-3 rule denies, phase 4 does not run and the body is not
+  decoded either: the response is denied by that rule (its status,
+  message and id, no `waf_decode`), and its record names it, phase 3.
 
 The request record and the response record of one request carry the
 same `unique_id`, the engine's `request-id`. When the engine sends
