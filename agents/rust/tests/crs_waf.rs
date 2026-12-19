@@ -153,6 +153,45 @@ async fn response_body_rules_deny() {
     assert_eq!(w.handle(&resp(b"benign")).await.action, "allow");
 }
 
+/// The response NOTIFY carries Content-Type as its own `content-type`
+/// field, not in `headers`: phase 3 must see it, and so must
+/// SecResponseBodyMimeType, or no body of a listed type is inspected.
+#[tokio::test]
+async fn response_content_type_field_reaches_the_rules() {
+    const RULES: &str = r#"
+SecRuleEngine On
+SecResponseBodyAccess On
+SecResponseBodyMimeType text/plain
+SecRule RESPONSE_BODY "@contains secret" "id:5,phase:4,deny,status:403"
+SecRule RESPONSE_HEADERS:Content-Type "@contains x-evil" "id:6,phase:3,deny,status:403"
+"#;
+    let w = waf(&[("resp", RULES)], None);
+    let resp = |ct: Option<&str>, body: &[u8]| {
+        let mut r = Request {
+            msg: "http-response".into(),
+            body: body.to_vec(),
+            ..Default::default()
+        };
+        r.fields.insert(
+            "vars".into(),
+            Value::Kvl(vec![("waf_profile".into(), Value::Str("resp".into()))]),
+        );
+        if let Some(ct) = ct {
+            r.fields.insert("content-type".into(), Value::Str(ct.into()));
+        }
+        r
+    };
+    let d = w.handle(&resp(Some("text/plain; charset=utf-8"), b"a secret")).await;
+    let s = shape(&d);
+    assert_eq!((s.0, s.1, s.4), ("deny", Some(403), Some("5")));
+    let d = w.handle(&resp(Some("application/x-evil"), b"benign")).await;
+    let s = shape(&d);
+    assert_eq!((s.0, s.4), ("deny", Some("6")));
+    // a type the list leaves out, or none at all: the body is not seen
+    assert_eq!(w.handle(&resp(Some("image/png"), b"a secret")).await.action, "allow");
+    assert_eq!(w.handle(&resp(None, b"a secret")).await.action, "allow");
+}
+
 // ---- coded response bodies past the decode cap ----
 
 /// 1 MiB: the decode cap of `waf()`.

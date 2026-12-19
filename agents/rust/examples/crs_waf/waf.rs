@@ -179,6 +179,15 @@ impl CrsWaf {
                 }
             }
         }
+        // Content-Type rides its own NOTIFY field, not `headers`:
+        // phase 3 and SecResponseBodyMimeType read it from the header
+        if !req.headers.contains_key("content-type") {
+            if let Some(ct) = req.get("content-type") {
+                if tx.add_response_header("Content-Type", ct).is_err() {
+                    return Verdict::deny(500, "crs-waf: response header error");
+                }
+            }
+        }
         if tx.process_response_headers().is_err() {
             return Verdict::deny(500, "crs-waf: response phase error");
         }
