@@ -25,6 +25,15 @@ BAN = xnap.enc_frame(
     xnap.enc_kv("op", "ban-ip") + xnap.enc_kv("ip", "127.0.0.1")
     + xnap.enc_kv("ttl", xnap.Raw(xnap.VT_UINT32, xnap.enc_varint(60))))
 
+# tells whether the ban is stored without a NOTIFY: the ban check runs
+# before the refusal of a declared body over xngin_body_max, so a POST
+# over the cap gets the ban's 403 once it is in, the engine's 413 before
+# (the agent's conn is busy with the waiting request's delay: a probe
+# that reached it would wait out that delay)
+PROBE = ("location = /banprobe { xngin_enable on; xngin_group waf; "
+         "xngin_body_inspect on; xngin_body_max 1k; "
+         "proxy_pass http://backend; }")
+
 
 
 def _rules(verdict):
@@ -81,7 +90,7 @@ def test_ban_pushed_while_waiting_leaves_request_to_verdict(stack, tmp_path,
         f.write(b"x" * BIG)
 
     loc_blocks = (f"location = /big.bin {{ xngin_enable off; "
-                  f"root {html}; }}")
+                  f"root {html}; }} {PROBE}")
     loc_extra = ""
     if error_page:
         # a 403 hop: the ban's answer would leave this location, and the
@@ -113,7 +122,13 @@ def test_ban_pushed_while_waiting_leaves_request_to_verdict(stack, tmp_path,
         assert got.get("notifies", 0) >= 1, got
 
         os.kill(a.proc.pid, signal.SIGUSR1)
-        time.sleep(0.3)
+        # no fixed wait covers the ban's trip to the engine: poll for it,
+        # leaving the re-entry below time before the verdict
+        st = stacklib.poll(
+            lambda: s.request("/banprobe", method="POST",
+                              data=b"x" * 2048)[0],
+            lambda v: v != 413, t0 + DELAY_MS / 1000 - 0.7 - time.monotonic())
+        assert st == 403, st
         # the ban is in force: a new conn is refused before any NOTIFY
         assert s.request("/other")[0] == 403
 
