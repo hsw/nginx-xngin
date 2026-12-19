@@ -138,6 +138,14 @@
 //! sink saw a prefix of the body, or none of it. An agent with body
 //! rules SHOULD treat it as a deny signal (SPEC §4.2).
 //!
+//! A trimmed head (`headers-truncated`, SPEC §4.1) is not folded in:
+//! `handle` never runs for a stream a sink took, so
+//! [`Request::headers_truncated`](crate::Request::headers_truncated)
+//! never reaches a sink agent. Read
+//! [`NotifyView::headers_truncated`] in `body_sink`: an agent with rules
+//! on headers SHOULD deny it, or decline the sink and deny in
+//! `early_verdict`, as `examples/sink_gate.rs` does.
+//!
 //! # Known limit
 //!
 //! Sink callbacks run inline on the connection's read loop, so one
@@ -412,6 +420,23 @@ impl NotifyView {
     /// Every top-level (name, value), in wire order.
     pub fn fields(&self) -> impl Iterator<Item = (&[u8], ValueRef<'_>)> {
         kvs(&self.buf[self.kv_start..])
+    }
+
+    /// The NOTIFY carried `headers-truncated` (SPEC §4.1): the engine
+    /// dropped whole `headers` entries to fit the agent's max-frame-size
+    /// and names them in `headers-dropped`. Read as
+    /// [`Request::headers_truncated`](crate::Request::headers_truncated)
+    /// is: the last such field counts, and only a `true` BOOL sets it.
+    pub fn headers_truncated(&self) -> bool {
+        self.last_true(b"headers-truncated")
+    }
+
+    /// The last top-level field called `name` is a `true` BOOL.
+    pub(crate) fn last_true(&self, name: &[u8]) -> bool {
+        self.fields()
+            .filter(|(k, _)| *k == name)
+            .last()
+            .is_some_and(|(_, v)| matches!(v, ValueRef::Bool(true)))
     }
 
     /// First top-level field called `name`.

@@ -161,6 +161,48 @@ async fn phase1_denies_early() {
     assert!(w.early_verdict(&r2).await.is_none());
 }
 
+/// A trimmed head (`headers-truncated`) is denied as a truncated body
+/// is: early, and in `handle` unless a phase-1 rule denied first; a
+/// DetectionOnly ruleset denies it too, as it does a truncated body.
+#[tokio::test]
+async fn truncated_headers_deny() {
+    const WHY: &str = "crs-waf: request headers truncated";
+    let w = waf(&[("strict", STRICT), ("audit", DETECT)], None);
+    for profile in ["strict", "audit"] {
+        let mut r = req("/x?q=fine", Some(profile));
+        r.headers_truncated = true;
+        let e = w.early_verdict(&r).await.expect("early deny");
+        assert_eq!(
+            (e.action.as_str(), e.status),
+            ("deny", Some(403)),
+            "{profile}"
+        );
+        assert_eq!(e.reason.as_deref(), Some(WHY), "{profile}");
+        let d = w.handle(&r).await;
+        assert_eq!(
+            (d.action.as_str(), d.status),
+            ("deny", Some(403)),
+            "{profile}"
+        );
+        assert_eq!(d.reason.as_deref(), Some(WHY), "{profile}");
+        // the same head untrimmed passes
+        let a = w.handle(&req("/x?q=fine", Some(profile))).await;
+        assert_eq!(a.action, "allow", "{profile}");
+    }
+    // a phase-1 hit on what was sent still answers with its rule
+    let mut r = req("/x", Some("strict"));
+    r.headers_truncated = true;
+    r.headers
+        .insert("user-agent".into(), vec!["sqlmap/1.0".into()]);
+    let d = w.handle(&r).await;
+    assert_eq!(d.action, "deny");
+    assert!(
+        d.vars.iter().any(|(k, v)| k == "waf_rules" && v == "2"),
+        "{:?}",
+        d.vars
+    );
+}
+
 #[tokio::test]
 async fn detection_only_allows_and_reports() {
     let w = waf(&[("audit", DETECT)], None);

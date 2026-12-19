@@ -183,10 +183,12 @@ v1 is `http-request`:
 |---------------|--------------|-------------------------------------------|
 | `method`      | STR          |                                           |
 | `scheme`      | STR          | `http` or `https`                         |
-| `host`        | STR          | Host header value, may be empty           |
+| `host`        | STR          | the host nginx routes the request by, as `$host` returns it: the absolute-form authority of the request line, else the Host header (`:authority` on HTTP/2 and HTTP/3), lower-cased, without port and trailing dot; for a request with neither (HTTP/1.0) the matched server's first `server_name` as nginx stores it (lower-cased, a leading `.` dropped, `$hostname` resolved; a regex stays `~...` in its own case, a wildcard `*.example.com`); absent when that is empty too (the default `server_name ""`). After an earlier step's `hdr-set host`, the host it set, derived the same way (it wins over an absolute-form authority; a value nginx would reject leaves the `server_name` fallback). It is the key nginx matched server names against: a request no `server_name` matches is served by the default server and still carries the client's host (`xngin_var` `$server_name` names the serving server). The raw Host header stays in `headers`. A subrequest carries its main request's host |
 | `uri`         | STR          | the client's request target, path and query (an absolute-form target's scheme and authority are not included). In a subrequest, and after a `rewrite`, an internal redirect (`try_files`, `index`, `error_page`, a named location) or a `req-uri`/`req-args` rewrite applied by an earlier step's verdict, the request's current URI instead, re-encoded as upstream modules emit it (nginx keeps it percent-decoded — a decoded `?`, `#`, `%` or space must not corrupt the target an agent parses back out), then `?` and the current args when there are any. The `http-response` NOTIFY (§4.5) always carries the client's target |
 | `http-version`| STR          | `1.0`, `1.1`, `2.0`, `3.0`                |
 | `headers`     | KVL          | lower-cased names; one entry per value; filtered by `xngin_header_include`/`xngin_header_exclude`; with `xngin_body_inspect on` `content-encoding` is always sent when present |
+| `headers-truncated` | TRUE   | present when `xngin_head_uninspectable trim` dropped whole entries of `headers` to fit `max-frame-size` (below); a header a rule needs may be missing |
+| `headers-dropped` | STR      | with `headers-truncated`: the comma-joined lower-cased names of the dropped entries, each name once, in drop order. Informational: a name may itself contain `,` (nginx accepts one under `ignore_invalid_headers off`), so the list does not split unambiguously; `headers-truncated` is the signal |
 | `src-ip`      | IPV4 / IPV6  | client address (after `realip`); absent when it is not an IP address (a Unix-socket client) |
 | `src-port`    | UINT64       | present with `src-ip`                     |
 | `dst-ip`      | IPV4 / IPV6  | local address, best effort; absent on a Unix-socket listener, even when `realip` gives the client an IP address |
@@ -223,20 +225,49 @@ whatever the filters say, because the BODY frames carry the coded body
 (§4.2) and the agent decodes it by that header. Without body
 inspection no BODY frames follow and the filters apply to it as to any
 name. The exempt header counts toward `max-frame-size` like any header
-sent: a NOTIFY it pushes over the cap even without the optional bulk
-fields is not sent; a blocking step then gets the `xngin_fail` policy,
-an async step is shed and the request goes on. Under nginx's default
+sent, and `trim` (below) never drops it (nor, under body inspection,
+`content-type`, `content-length` and `transfer-encoding`, which the
+agent parses the body by). Under nginx's default
 `large_client_header_buffers 4 8k` one header line is at most 8 KiB,
-while `max-frame-size` (16 KiB by default) bounds the whole NOTIFY:
-one Content-Encoding line pushes it over when the other fields already
-take more than the rest, and the same buffers admit up to four such
-lines, two of which are over on their own. The `req-headers` copy in
-the `http-response` NOTIFY (§4.5) has no such exemption, so it can
+while `max-frame-size` (16 KiB unless the agent lowers it, §4.4) bounds
+the whole NOTIFY: one Content-Encoding line pushes it over when the
+other fields already take more than the rest, and the same buffers
+admit up to four such lines, two of which are over on their own. The
+`req-headers` copy in the `http-response` NOTIFY (§4.5) has no such exemption, so it can
 lack a `content-encoding` this NOTIFY carried. `ja4h-raw` follows the
 filters, also without the exemption (excluded names redact out;
 `cookie` excluded → the field is omitted); `ja4h` itself is a hash and
 is emitted whether or not `cookie` is excluded. Both fields are sent
 only with `xngin_ja4h_inspect on`.
+
+A NOTIFY over the conn's negotiated `max-frame-size` is encoded again
+without the optional bulk fields (`ch-raw`, `ja4h-raw`, `quic-tp`),
+then without `h3-fp` (listed in `fp-skipped`). One still over the cap
+is never sent (the agent would close the conn), and the engine's
+`xngin_head_uninspectable` decides, not `xngin_fail`:
+
+- `deny` (the default): the request is answered 494, which nginx sends
+  as its own "400 Request Header Or Cookie Too Large", the answer to
+  its native header limit.
+- `pass`: the step is skipped and the request goes on uninspected.
+- `trim`: whole `headers` entries are dropped one at a time, largest
+  encoded entry first, until the NOTIFY fits; it then carries
+  `headers-truncated` and `headers-dropped`; the rest of the slim
+  NOTIFY (method, uri, host, vars) and the BODY stream go as usual.
+  Under body inspection the headers the agent reads the BODY frames by
+  are never dropped: `content-encoding` (exempt above), `content-type`
+  (the body parser), `content-length` and `transfer-encoding`; a
+  padded one of them that does not fit alone gets the request denied.
+  Headers the filters leave out are not counted. With nothing left to
+  drop and the NOTIFY still over, the request is denied as under
+  `deny`.
+- An async step over the cap is shed under every mode (under `trim`
+  only when the trimmed NOTIFY still does not fit).
+
+The dropped headers are not inspected. An agent that ignores
+`headers-truncated` sees a request without them, so rules keyed on a
+header's absence are misled: an agent with header rules SHOULD treat
+`headers-truncated` as a deny signal, as it does `body-truncated`.
 
 ### 4.2 BODY
 
@@ -381,7 +412,7 @@ a body (§6).
 | name             | type   | notes                               |
 |------------------|--------|-------------------------------------|
 | `version`        | UINT64 | protocol version, currently 2       |
-| `max-frame-size` | UINT64 | receiver cap, bytes                 |
+| `max-frame-size` | UINT64 | receiver cap, bytes. The engine always offers 16384 |
 | `max-streams`    | UINT64 | max concurrent streams on this conn (a response tap's stream counts until its `LAST` is queued, §4.5.1). The engine sends its configured `max_streams` (default 4096) |
 | `engine-id`      | STR    | free-form, e.g. `nginx/1.27.2 w3`   |
 | `capabilities`   | UINT64 | bitmask: 1=BODY 2=ASYNC 4=VCACHE 8=RESP 16=PUSH |
@@ -390,8 +421,12 @@ a body (§6).
 agent MAY set `capabilities` lower than offered — the engine must honour the
 intersection. Version mismatch (agent cannot serve version 2) ⇒ DISCON.
 `max-frame-size` MUST be at least 1024: the engine fails a handshake whose
-AGENT_HELLO sets less (it closes the conn and reconnects). AGENT_HELLO is
-sent once per conn; the engine closes a conn that sends a second one.
+AGENT_HELLO sets less (it closes the conn and reconnects). The
+negotiated cap is the minimum of both values (§5), so an agent can only
+lower it, and a lower cap applies to the request NOTIFY too: at a few
+KiB, ordinary request heads (long cookies, many headers) no longer fit
+and fall to `xngin_head_uninspectable` (§4.1). AGENT_HELLO is sent
+once per conn; the engine closes a conn that sends a second one.
 
 `DISCON` KV: `code` UINT32 (0=normal, 1=protocol error, 2=overloaded),
 `reason` STR.
@@ -532,7 +567,8 @@ own stream, in one of two modes:
 
 Both upstream-proxied and nginx-generated (local) responses are covered.
 Not covered: the module's own answers (deny, redirect, fail-close, IP ban
-403, cached deny, 413 for an over-cap request body) and the page an
+403, cached deny, 413 for an over-cap request body, 494 for a request
+head over the agent's frame cap under `xngin_head_uninspectable`) and the page an
 `error_page` hop serves for them; responses whose body a request VERDICT
 replaced (`res-body`, `body-stream`); responses without a body (HEAD, 1xx,
 204, 304); responses assembled by the `slice` module; responses whose
@@ -1021,7 +1057,11 @@ engine connect → ENGINE_HELLO → AGENT_HELLO → READY
 - Connect/write/read failure on a conn: conn marked down; in-flight streams are
   replayed on another ready conn in the same group (new stream-id, frame-id
   reset), at most once per stream. If no conn is ready, the location's
-  `xngin_fail` policy applies to affected requests. A blocking request
+  `xngin_fail` policy applies to affected requests. A replay whose
+  NOTIFY is over the new conn's `max-frame-size` (a lower cap the
+  agent negotiated) gets `xngin_head_uninspectable` (§4.1), not
+  `xngin_fail`; so does a held request's first dispatch, below, and a
+  retry after a timeout or an ABORT. A blocking request
   step whose body still streams to the agent (before its `LAST`) is not
   replayed: once the upload is in, the `xngin_fail` policy applies
   (`$xngin_error` `down`), unless a streamed replacement or deny page

@@ -56,10 +56,13 @@ def test_cap_spans_cookie_headers(stack):
 
 def test_empty_fields_count_toward_the_cap(stack):
     """a Cookie of ';' is one empty field per byte: 300 of them fill
-    the cap, so a named field after them is not hashed"""
+    the cap, so a named field after them is not hashed. The 32 KiB
+    Cookie puts the NOTIFY over the 16 KiB frame cap: pass lets the
+    request through uninspected, $xngin_ja4h is still computed"""
     s = stack(agents_rules=[ALLOW],
-              srv_extra="large_client_header_buffers 4 64k;", fail="open",
-              loc_extra="add_header x-ja4h $xngin_ja4h;").start()
+              srv_extra="large_client_header_buffers 4 64k;",
+              loc_extra="add_header x-ja4h $xngin_ja4h;"
+                        " xngin_head_uninspectable pass;").start()
     fp = _ja4h(s, ";" * 255)                  # 256 empty fields
     assert fp == _ja4h(s, ";" * 300 + "a=1")
     assert fp == _ja4h(s, ";" * 32768 + "a=1")

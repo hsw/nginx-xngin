@@ -111,6 +111,25 @@ fn view_reads_every_repeated_headers_field() {
     assert_eq!(v.kvl_values("headers", "vary").count(), 1);
 }
 
+/// `headers_truncated` reads the NOTIFY as `Request::headers_truncated`
+/// does: the last `headers-truncated` counts, only a `true` BOOL sets it
+#[test]
+fn view_headers_truncated() {
+    let ht = |v: Value| ("headers-truncated", v);
+    let cases: [(&[(&str, Value)], bool); 6] = [
+        (&[], false),
+        (&[ht(Value::Bool(true))], true),
+        (&[ht(Value::Bool(true)), ht(Value::Bool(false))], false),
+        (&[ht(Value::Bool(false)), ht(Value::Bool(true))], true),
+        (&[ht(Value::Int(1))], false),
+        (&[ht(Value::Str("true".into()))], false),
+    ];
+    for (i, (fields, want)) in cases.iter().enumerate() {
+        let v = NotifyView::parse(&payload("http-request", fields), 0).unwrap();
+        assert_eq!(v.headers_truncated(), *want, "case {i}");
+    }
+}
+
 #[test]
 fn view_kvl_entries_in_wire_order() {
     let v = sample();

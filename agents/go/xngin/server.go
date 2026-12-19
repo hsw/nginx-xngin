@@ -49,6 +49,13 @@ type Request struct {
 	// tap, the copy stopped early, SPEC §4.5.1). An agent with body
 	// rules SHOULD treat it as a deny signal (SPEC §4.2).
 	BodyTruncated bool
+	// HeadersTruncated reports the NOTIFY carried headers-truncated:
+	// the engine dropped whole entries of Header to fit the frame cap
+	// (xngin_head_uninspectable trim). Fields["headers-dropped"] names
+	// them, comma-joined and lowercased. A header a rule needs may be
+	// missing: an agent with header rules SHOULD treat it as a deny
+	// signal, as it does BodyTruncated.
+	HeadersTruncated bool
 }
 
 // Get returns a string field or "".
@@ -276,7 +283,9 @@ type Server struct {
 	// MaxFrame is the AGENT_HELLO max-frame-size (0: DefaultMaxFrame):
 	// the largest frame the agent takes, and also a bound on what it
 	// sends, as a conn's send cap is the smaller of this and the
-	// engine's ENGINE_HELLO value.
+	// engine's ENGINE_HELLO value. A lower value also caps the engine's
+	// request NOTIFY: a head that no longer fits is denied 400 by
+	// default (xngin_head_uninspectable, SPEC §4.1, §4.4).
 	MaxFrame uint32
 	// TLSConfig enables TLS (optionally mutual) on the listener — the
 	// engine connects as the TLS client. Build it with TLSConfig().
@@ -840,7 +849,7 @@ func (s *Server) serveConn(c net.Conn) {
 				mu.Unlock()
 
 			case FrameNotify:
-				msg, fields, hdrs, trunc, err := parseNotify(fr.payload)
+				req, err := parseNotify(fr.payload)
 				if err != nil {
 					// malformed: no stream, no callback, no verdict;
 					// its BODY frames find no stream and are dropped
@@ -850,14 +859,11 @@ func (s *Server) serveConn(c net.Conn) {
 					}
 					continue
 				}
+				req.Async = fr.flags&FlagNotifyAsync != 0
+				req.FullBody = fr.flags&FlagNotifyFullBody != 0
 				ctx, cancel := context.WithCancel(connCtx)
 				st := &streamState{
-					req: &Request{
-						Msg: msg, Fields: fields, Header: hdrs,
-						Async:         fr.flags&FlagNotifyAsync != 0,
-						FullBody:      fr.flags&FlagNotifyFullBody != 0,
-						BodyTruncated: trunc,
-					},
+					req:    req,
 					ctx:    ctx,
 					cancel: cancel,
 					done:   make(chan struct{}),
@@ -1358,44 +1364,49 @@ func sentLabel(v *Verdict) string {
 	return fmt.Sprintf("%s %d", v.Action, v.Status)
 }
 
-// parseNotify decodes a NOTIFY payload. A malformed one (a KVL nested
-// past MaxKVLDepth included) is an error, not the fields read so far.
-func parseNotify(payload []byte) (string, map[string]Value,
-	map[string][]string, bool, error) {
+// parseNotify decodes a NOTIFY payload into a Request (Async and
+// FullBody, which are frame flags, left unset). A malformed one (a KVL
+// nested past MaxKVLDepth included) is an error, not the fields read
+// so far.
+func parseNotify(payload []byte) (*Request, error) {
 	d := &decoder{buf: payload}
 	b, err := d.lenBytes()
 	if err != nil {
-		return "", nil, nil, false, err
+		return nil, err
 	}
-	msg := string(b)
-	fields := make(map[string]Value, 16)
-	hdrs := make(map[string][]string, 8)
-	trunc := false
+	r := &Request{
+		Msg:    string(b),
+		Fields: make(map[string]Value, 16),
+		Header: make(map[string][]string, 8),
+	}
 	for {
 		name, v, err := d.kv()
 		if err != nil {
-			return "", nil, nil, false, err
+			return nil, err
 		}
 		if name == "" {
 			break
 		}
-		if name == "headers" {
+		switch name {
+		case "headers":
 			if pairs, ok := v.([]Pair); ok {
 				for _, p := range pairs {
 					if s, ok := p.Value.(string); ok {
-						hdrs[p.Name] = append(hdrs[p.Name], s)
+						r.Header[p.Name] = append(r.Header[p.Name], s)
 					}
 				}
 			}
-			continue
-		}
-		if name == "body-truncated" {
+		case "body-truncated":
 			if b, ok := v.(bool); ok {
-				trunc = b
+				r.BodyTruncated = b
 			}
-			continue
+		case "headers-truncated":
+			if b, ok := v.(bool); ok {
+				r.HeadersTruncated = b
+			}
+		default:
+			r.Fields[name] = v
 		}
-		fields[name] = v
 	}
-	return msg, fields, hdrs, trunc, nil
+	return r, nil
 }

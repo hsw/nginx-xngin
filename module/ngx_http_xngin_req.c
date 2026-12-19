@@ -24,10 +24,23 @@ static void  ngx_http_xngin_req_deny_answer(ngx_http_request_t *r,
                 ngx_http_xngin_ctx_t *ctx, ngx_http_xngin_loc_conf_t *lcf);
 static void  ngx_http_xngin_deny_bare(ngx_http_xngin_ctx_t *ctx,
                 ngx_http_xngin_loc_conf_t *lcf);
+static void  ngx_http_xngin_head_fail(ngx_http_xngin_ctx_t *ctx);
+static ngx_http_xngin_step_t *ngx_http_xngin_cur_step(
+                ngx_http_xngin_loc_conf_t *lcf, ngx_http_xngin_ctx_t *ctx);
+static void  ngx_http_xngin_fail_step(ngx_http_xngin_ctx_t *ctx,
+                const char *err, ngx_uint_t head);
 ngx_int_t    ngx_http_xngin_apply_req_body(ngx_http_request_t *r,
                 ngx_http_xngin_ctx_t *ctx);
 
 /* ---------- NOTIFY construction ---------- */
+
+/* the fields a trimmed NOTIFY adds (build_notify), sized by head_trim */
+#define XNGIN_HDRS_TRUNCATED  "headers-truncated"
+#define XNGIN_HDRS_DROPPED    "headers-dropped"
+
+/* head_trim's info-line text after the number of drops */
+#define XNGIN_TRIM_FITS                                                      \
+    "headers dropped to fit (xngin_head_uninspectable trim)"
 
 
 /* include/exclude gate for one header name (headers_in keys are already
@@ -70,6 +83,29 @@ ngx_http_xngin_hdr_pass(ngx_http_xngin_loc_conf_t *lcf, ngx_str_t *key)
 }
 
 
+/* hdr_emit sends it whatever the filters say where "coding" is set */
+static ngx_str_t  ngx_http_xngin_content_encoding =
+    ngx_string("content-encoding");
+
+/* the headers an agent reads BODY frames by: content-encoding, and for
+   a request body the framing and parser ones, which trim keeps under
+   body inspection */
+static ngx_str_t  ngx_http_xngin_body_hdrs[] = {
+    ngx_string("content-encoding"),
+    ngx_string("content-type"),
+    ngx_string("content-length"),
+    ngx_string("transfer-encoding")
+};
+
+
+static ngx_inline unsigned
+ngx_http_xngin_hdr_is(ngx_str_t *key, ngx_str_t *name)
+{
+    return key->len == name->len
+           && ngx_strncasecmp(key->data, name->data, key->len) == 0;
+}
+
+
 /* the filter gate for emit_headers: with "coding" set (the
    http-response "headers" KVL, and the http-request one in a location
    with xngin_body_inspect on) content-encoding always passes — BODY
@@ -80,10 +116,7 @@ static unsigned
 ngx_http_xngin_hdr_emit(ngx_http_xngin_loc_conf_t *lcf, ngx_str_t *key,
     ngx_uint_t coding)
 {
-    if (coding
-        && key->len == sizeof("content-encoding") - 1
-        && ngx_strncasecmp(key->data, (u_char *) "content-encoding",
-                           key->len) == 0)
+    if (coding && ngx_http_xngin_hdr_is(key, &ngx_http_xngin_content_encoding))
     {
         return 1;
     }
@@ -103,22 +136,76 @@ ngx_http_xngin_req_hdr_coding(ngx_http_xngin_loc_conf_t *lcf)
 }
 
 
+/* a list element emit_headers encodes with this "coding": a live entry
+   (nginx zeroes hash to delete one) the filters let through */
+static ngx_inline unsigned
+ngx_http_xngin_hdr_sent(ngx_http_xngin_loc_conf_t *lcf, ngx_table_elt_t *h,
+    ngx_uint_t coding)
+{
+    return h->hash != 0 && h->key.len != 0
+           && ngx_http_xngin_hdr_emit(lcf, &h->key, coding);
+}
+
+
+/* the encoded bytes of one "headers" KVL entry: name, STR type byte,
+   value */
+static ngx_inline size_t
+ngx_http_xngin_hdr_entry_len(ngx_table_elt_t *h)
+{
+    return ngx_xnap_varint_len(h->key.len) + h->key.len
+           + 1 + ngx_xnap_varint_len(h->value.len) + h->value.len;
+}
+
+
+/* a "headers" entry xngin_head_uninspectable trim may drop: one the
+   NOTIFY encodes, except under body inspection the ones the agent
+   reads the BODY frames by: content-encoding (it decodes them),
+   content-type (it picks the body parser), content-length and
+   transfer-encoding (its framing rules).  A padded Content-Type is
+   kept: if it alone does not fit, the request is denied */
+static unsigned
+ngx_http_xngin_trim_candidate(ngx_http_xngin_loc_conf_t *lcf,
+    ngx_table_elt_t *h, ngx_uint_t coding)
+{
+    ngx_uint_t  i;
+
+    if (!ngx_http_xngin_hdr_sent(lcf, h, coding)) {
+        return 0;
+    }
+
+    if (coding) {
+        for (i = 0; i < XNAP_NELTS(ngx_http_xngin_body_hdrs); i++) {
+            if (ngx_http_xngin_hdr_is(&h->key, &ngx_http_xngin_body_hdrs[i]))
+            {
+                return 0;
+            }
+        }
+    }
+
+    return 1;
+}
+
+
 /* shared two-pass KVL header emitter (http-request "headers" and
    http-response "headers"/"req-headers"): exact payload length first,
-   then entries straight into wb — no staging buffer, no copy */
+   then entries straight into wb — no staging buffer, no copy.  "skip"
+   (xngin_head_uninspectable trim, http-request "headers" only; NULL
+   everywhere else) leaves out the list elements it marks, indexed in
+   list order over every element */
 ngx_int_t
 ngx_http_xngin_emit_headers(ngx_xnap_wbuf_t *wb, const char *kvl_name,
-    ngx_list_t *list, ngx_http_xngin_loc_conf_t *lcf, ngx_uint_t coding)
+    ngx_list_t *list, ngx_http_xngin_loc_conf_t *lcf, ngx_uint_t coding,
+    const u_char *skip)
 {
     ngx_list_part_t  *part;
     ngx_table_elt_t  *h;
-    ngx_uint_t        i;
+    ngx_uint_t        i, n;
     size_t            kvl_len = 0;
 
     part = &list->part;
     h = part->elts;
 
-    for (i = 0; ; i++) {
+    for (i = 0, n = 0; ; i++, n++) {
         if (i >= part->nelts) {
             if (part->next == NULL) {
                 break;
@@ -128,17 +215,13 @@ ngx_http_xngin_emit_headers(ngx_xnap_wbuf_t *wb, const char *kvl_name,
             i = 0;
         }
 
-        if (h[i].hash == 0 || h[i].key.len == 0) {
+        if ((skip && skip[n])
+            || !ngx_http_xngin_hdr_sent(lcf, &h[i], coding))
+        {
             continue;
         }
 
-        if (!ngx_http_xngin_hdr_emit(lcf, &h[i].key, coding)) {
-            continue;
-        }
-
-        kvl_len += ngx_xnap_varint_len(h[i].key.len) + h[i].key.len
-                   + 1 + ngx_xnap_varint_len(h[i].value.len)
-                   + h[i].value.len;
+        kvl_len += ngx_http_xngin_hdr_entry_len(&h[i]);
     }
 
     if (ngx_xnap_wbuf_kv_name(wb, kvl_name) != NGX_OK
@@ -151,7 +234,7 @@ ngx_http_xngin_emit_headers(ngx_xnap_wbuf_t *wb, const char *kvl_name,
     part = &list->part;
     h = part->elts;
 
-    for (i = 0; ; i++) {
+    for (i = 0, n = 0; ; i++, n++) {
         if (i >= part->nelts) {
             if (part->next == NULL) {
                 break;
@@ -161,11 +244,9 @@ ngx_http_xngin_emit_headers(ngx_xnap_wbuf_t *wb, const char *kvl_name,
             i = 0;
         }
 
-        if (h[i].hash == 0 || h[i].key.len == 0) {
-            continue;
-        }
-
-        if (!ngx_http_xngin_hdr_emit(lcf, &h[i].key, coding)) {
+        if ((skip && skip[n])
+            || !ngx_http_xngin_hdr_sent(lcf, &h[i], coding))
+        {
             continue;
         }
 
@@ -299,6 +380,30 @@ ngx_http_xngin_req_ja4h(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
 }
 
 
+/* the host nginx routed the request by, as $host returns it: the
+   absolute-form authority or the Host header (headers_in.server is
+   lower-cased, without port and trailing dot), else the matched
+   server's first server_name as nginx stores it (the default one is
+   ""), so the agent rules on the key nginx matched server names
+   against — not necessarily a name of the server that serves it (no
+   match: the default server; xngin_var $server_name names that one).
+   An earlier chain step's hdr-set host rewrote headers_in.server.
+   Subrequests share headers_in: they report the main request's host */
+static void
+ngx_http_xngin_routed_host(ngx_http_request_t *r, ngx_str_t *host)
+{
+    ngx_http_core_srv_conf_t  *cscf;
+
+    if (r->headers_in.server.len) {
+        *host = r->headers_in.server;
+        return;
+    }
+
+    cscf = ngx_http_get_module_srv_conf(r, ngx_http_core_module);
+    *host = cscf->server_name;
+}
+
+
 static ngx_uint_t
 ngx_http_xngin_notify_has_h3fp(ngx_http_request_t *r)
 {
@@ -312,11 +417,11 @@ ngx_http_xngin_notify_has_h3fp(ngx_http_request_t *r)
 
 ngx_int_t
 ngx_http_xngin_build_notify(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
-    ngx_xnap_wbuf_t *wb, unsigned slim)
+    ngx_xnap_wbuf_t *wb, unsigned slim, ngx_http_xngin_hdr_trim_t *trim)
 {
     struct sockaddr        *sa;
     ngx_http_xngin_loc_conf_t *lcf;
-    ngx_str_t                  scheme;
+    ngx_str_t                  scheme, host;
     unsigned                   h3fp_dropped = 0;
 
     /* message name */
@@ -348,10 +453,9 @@ ngx_http_xngin_build_notify(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
                        r->method_name.data, r->method_name.len);
     ngx_xnap_wbuf_kv_str(wb, "scheme", scheme.data, scheme.len);
 
-    if (r->headers_in.host) {
-        ngx_xnap_wbuf_kv_str(wb, "host",
-                             r->headers_in.host->value.data,
-                             r->headers_in.host->value.len);
+    ngx_http_xngin_routed_host(r, &host);
+    if (host.len) {
+        ngx_xnap_wbuf_kv_str(wb, "host", host.data, host.len);
     }
 
     if (r != r->main || r->internal || !r->valid_unparsed_uri) {
@@ -404,12 +508,20 @@ ngx_http_xngin_build_notify(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
     }
 
     /* request headers as a filtered KVL (content-encoding exemption:
-       req_hdr_coding) */
+       req_hdr_coding); under xngin_head_uninspectable trim without the
+       entries head_trim dropped, flagged and named */
     if (ngx_http_xngin_emit_headers(wb, "headers", &r->headers_in.headers,
-                                    lcf, ngx_http_xngin_req_hdr_coding(lcf))
+                                    lcf, ngx_http_xngin_req_hdr_coding(lcf),
+                                    trim ? trim->skip : NULL)
         != NGX_OK)
     {
         return NGX_ERROR;
+    }
+
+    if (trim) {
+        ngx_xnap_wbuf_kv_bool(wb, XNGIN_HDRS_TRUNCATED, 1);
+        ngx_xnap_wbuf_kv_str(wb, XNGIN_HDRS_DROPPED, trim->dropped.data,
+                             trim->dropped.len);
     }
 
     /* connection info: each address with its port, both left out for
@@ -967,9 +1079,7 @@ ngx_http_xngin_headers_bound(ngx_list_t *list,
             h = part->elts;
             i = 0;
         }
-        if (h[i].hash == 0 || h[i].key.len == 0
-            || !ngx_http_xngin_hdr_emit(lcf, &h[i].key, coding))
-        {
+        if (!ngx_http_xngin_hdr_sent(lcf, &h[i], coding)) {
             continue;
         }
         bound += h[i].key.len + h[i].value.len + 24;
@@ -998,7 +1108,7 @@ ngx_http_xngin_notify_bound(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
     ngx_uint_t                 i;
     ngx_http_xngin_loc_conf_t *lcf;
     ngx_http_xngin_named_cv_t *v;
-    ngx_str_t                 *vals;
+    ngx_str_t                 *vals, host;
     size_t                     bound = 1024;   /* fixed fields + TLS strings */
     size_t                     opt = 0;
 
@@ -1027,10 +1137,8 @@ ngx_http_xngin_notify_bound(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
     } else {
         bound += r->unparsed_uri.len;
     }
-    bound += r->method_name.len + r->schema.len;
-    if (r->headers_in.host) {
-        bound += r->headers_in.host->value.len;
-    }
+    ngx_http_xngin_routed_host(r, &host);
+    bound += r->method_name.len + r->schema.len + host.len;
 
     bound += ngx_http_xngin_headers_bound(&r->headers_in.headers, lcf,
                  resp ? 0 : ngx_http_xngin_req_hdr_coding(lcf));
@@ -1382,6 +1490,13 @@ ngx_http_xngin_stream_filter_init(void)
 
 /* ---------- dispatch ---------- */
 
+static ngx_inline size_t
+ngx_http_xngin_frame_hdr_len(uint64_t sid, uint64_t fid)
+{
+    return 1 + 4 + ngx_xnap_varint_len(sid) + ngx_xnap_varint_len(fid);
+}
+
+
 /* receivers MUST reject frames over the negotiated max-frame-size —
    an over-cap NOTIFY kills the agent conn and every co-tenant stream
    on it, so a frame that doesn't fit is never emitted at all */
@@ -1389,11 +1504,293 @@ ngx_int_t
 ngx_http_xngin_frame_fits(ngx_http_xngin_conn_t *conn, uint64_t sid,
     uint64_t fid, size_t payload_len)
 {
-    size_t flen;
+    return (ngx_http_xngin_frame_hdr_len(sid, fid) + payload_len
+            <= conn->max_frame) ? NGX_OK : NGX_ERROR;
+}
 
-    flen = 1 + 4 + ngx_xnap_varint_len(sid) + ngx_xnap_varint_len(fid);
 
-    return (flen + payload_len <= conn->max_frame) ? NGX_OK : NGX_ERROR;
+/* once per over-cap NOTIFY, whatever xngin_head_uninspectable did:
+   the info line (pre-trim frame size, the conn's cap, what happened),
+   the group's head_oversize counter and $xngin_error */
+static void
+ngx_http_xngin_head_note(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
+    ngx_http_xngin_group_t *g, ngx_http_xngin_conn_t *conn, size_t len,
+    const char *what)
+{
+    ngx_log_error(NGX_LOG_INFO, r->connection->log, 0,
+                  "xngin: request NOTIFY frame of %uz bytes is over the "
+                  "max-frame-size %uz of agent \"%V\" in group \"%V\", "
+                  "%s",
+                  ngx_http_xngin_frame_hdr_len(ctx->stream_id, ctx->frame_id)
+                  + len,
+                  conn->max_frame, &conn->agent->url_text, &g->name, what);
+
+    (void) ngx_http_xngin_stat_inc(&g->stats->head_oversize);
+
+    ngx_str_set(&ctx->error, "head-oversize");
+}
+
+
+/*
+ * The NOTIFY is still over the picked conn's negotiated max-frame-size
+ * after the slim drops: it is never sent (the agent would kill the conn
+ * and every stream on it), and xngin_head_uninspectable decides what
+ * happens to the request, not xngin_fail — the caller applies it on
+ * NGX_DECLINED.  An agent that lowers its max-frame-size turns ordinary
+ * heads into these, so the info line (client-triggered, like nginx's
+ * own header-size errors) names the conn's cap
+ */
+static ngx_int_t
+ngx_http_xngin_head_oversize(ngx_http_request_t *r,
+    ngx_http_xngin_ctx_t *ctx, ngx_http_xngin_loc_conf_t *lcf,
+    ngx_http_xngin_group_t *g, ngx_http_xngin_conn_t *conn, size_t len,
+    unsigned nomem)
+{
+    const char  *what;
+
+    /* trim gets here once every droppable header is dropped, or with
+       no memory to trim (nomem): the request is denied either way */
+    if (nomem) {
+        what = ctx->async
+               ? "async step shed, no memory to trim "
+                 "(xngin_head_uninspectable trim)"
+               : "request denied, no memory to trim "
+                 "(xngin_head_uninspectable trim)";
+
+    } else if (ctx->async) {
+        what = (lcf->head_uninspect == XNAP_HEADUNSPEC_TRIM)
+               ? "async step shed, still over with every droppable "
+                 "header dropped (xngin_head_uninspectable trim)"
+               : "async step shed";
+
+    } else if (lcf->head_uninspect == XNAP_HEADUNSPEC_PASS) {
+        what = "step passed uninspected (xngin_head_uninspectable pass)";
+
+    } else if (lcf->head_uninspect == XNAP_HEADUNSPEC_TRIM) {
+        what = "request denied, still over with every droppable header "
+               "dropped (xngin_head_uninspectable trim)";
+
+    } else {
+        what = "request denied (xngin_head_uninspectable deny)";
+    }
+
+    ngx_http_xngin_head_note(r, ctx, g, conn, len, what);
+
+    ctx->cache_status = XNAP_CACHE_BYPASS;
+
+    /* no stream was added (see failed: in dispatch) */
+    ctx->conn = NULL;
+    return NGX_DECLINED;
+}
+
+
+/* one droppable "headers" entry of a NOTIFY head_trim shrinks */
+typedef struct {
+    ngx_table_elt_t  *h;
+    ngx_uint_t        pos;     /* list-order index: the skip mask slot */
+    ngx_uint_t        name;    /* same number for the same lower-cased
+                                  name: listed once in headers-dropped */
+    size_t            enc;     /* encoded entry bytes */
+} ngx_http_xngin_trim_ent_t;
+
+
+static int ngx_libc_cdecl
+ngx_http_xngin_trim_name_cmp(const void *one, const void *two)
+{
+    ngx_table_elt_t  *a = ((const ngx_http_xngin_trim_ent_t *) one)->h;
+    ngx_table_elt_t  *b = ((const ngx_http_xngin_trim_ent_t *) two)->h;
+    ngx_int_t         rc;
+
+    rc = ngx_strncasecmp(a->key.data, b->key.data,
+                         ngx_min(a->key.len, b->key.len));
+    if (rc) {
+        return rc < 0 ? -1 : 1;
+    }
+
+    return (a->key.len > b->key.len) - (a->key.len < b->key.len);
+}
+
+
+/* largest encoded entry first; equal sizes in list order */
+static int ngx_libc_cdecl
+ngx_http_xngin_trim_size_cmp(const void *one, const void *two)
+{
+    const ngx_http_xngin_trim_ent_t  *a = one;
+    const ngx_http_xngin_trim_ent_t  *b = two;
+
+    if (a->enc != b->enc) {
+        return a->enc > b->enc ? -1 : 1;
+    }
+
+    return (a->pos > b->pos) - (a->pos < b->pos);
+}
+
+
+/*
+ * xngin_head_uninspectable trim: the slim NOTIFY in *wb is still over
+ * the conn's frame cap.  Drop whole "headers" entries, largest encoded
+ * entry first, one at a time, until it fits.  Each drop also lists its
+ * name (once per name) in headers-dropped, so a long name with a short
+ * value saves little: the drops are counted one by one, never picked
+ * in one pass.  Not candidates: entries the filters never encode, and
+ * under body inspection the headers the agent reads the BODY frames by
+ * (trim_candidate).  A re-encode runs only once the drops so far could
+ * possibly fit: the length lower bound counts the dropped entries
+ * whole (the KVL length varint shrinks by at most 4 bytes) and the
+ * added fields and names at their minimum.  The re-encode reuses
+ * *wb's memory.  NGX_OK: *wb holds a NOTIFY that fits; NGX_DECLINED:
+ * still over with every candidate dropped; NGX_ERROR: no memory (the
+ * caller denies both, each with its own info line).  The head_trim
+ * fault site fails the allocations
+ */
+static ngx_int_t
+ngx_http_xngin_head_trim(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
+    ngx_http_xngin_loc_conf_t *lcf, ngx_http_xngin_group_t *g,
+    ngx_http_xngin_conn_t *conn, ngx_xnap_wbuf_t *wb, unsigned slim)
+{
+    size_t                       len, room, saved, cost, names_len;
+    u_char                      *p, *named;
+    u_char                       what[NGX_INT_T_LEN
+                                      + sizeof(" " XNGIN_TRIM_FITS)];
+    ngx_uint_t                   i, k, n, total, cand, coding;
+    ngx_list_part_t             *part;
+    ngx_table_elt_t             *h;
+    ngx_http_xngin_trim_ent_t   *ents;
+    ngx_http_xngin_hdr_trim_t    trim;
+
+    coding = ngx_http_xngin_req_hdr_coding(lcf);
+
+    /* count the list elements (the mask) and the candidates */
+    total = 0;
+    cand = 0;
+    names_len = 0;
+
+    part = &r->headers_in.headers.part;
+    h = part->elts;
+
+    for (i = 0; ; i++, total++) {
+        if (i >= part->nelts) {
+            if (part->next == NULL) {
+                break;
+            }
+            part = part->next;
+            h = part->elts;
+            i = 0;
+        }
+
+        if (ngx_http_xngin_trim_candidate(lcf, &h[i], coding)) {
+            cand++;
+            names_len += h[i].key.len + 1;
+        }
+    }
+
+    if (cand == 0) {
+        return NGX_DECLINED;
+    }
+
+    trim.skip = ngx_pcalloc(r->pool, total);
+    ents = ngx_palloc(r->pool, cand * sizeof(ngx_http_xngin_trim_ent_t));
+    named = ngx_pcalloc(r->pool, cand);
+    trim.dropped.data = ngx_pnalloc(r->pool, names_len);
+    if (XNGIN_FAULT_HIT(HEAD_TRIM, 0)
+        || trim.skip == NULL || ents == NULL || named == NULL
+        || trim.dropped.data == NULL)
+    {
+        return NGX_ERROR;
+    }
+    trim.dropped.len = 0;
+
+    part = &r->headers_in.headers.part;
+    h = part->elts;
+    k = 0;
+
+    for (i = 0, n = 0; ; i++, n++) {
+        if (i >= part->nelts) {
+            if (part->next == NULL) {
+                break;
+            }
+            part = part->next;
+            h = part->elts;
+            i = 0;
+        }
+
+        if (!ngx_http_xngin_trim_candidate(lcf, &h[i], coding)) {
+            continue;
+        }
+
+        ents[k].h = &h[i];
+        ents[k].pos = n;
+        ents[k].enc = ngx_http_xngin_hdr_entry_len(&h[i]);
+        k++;
+    }
+
+    /* number the names in name order (equal caseless names share
+       one), then put the entries in drop order: pos keeps the mask
+       slot whatever the order */
+    ngx_qsort(ents, cand, sizeof(ngx_http_xngin_trim_ent_t),
+              ngx_http_xngin_trim_name_cmp);
+
+    for (k = 0, n = 0; k < cand; k++) {
+        if (k && ngx_http_xngin_trim_name_cmp(&ents[k - 1], &ents[k])) {
+            n++;
+        }
+        ents[k].name = n;
+    }
+
+    ngx_qsort(ents, cand, sizeof(ngx_http_xngin_trim_ent_t),
+              ngx_http_xngin_trim_size_cmp);
+
+    len = wb->pos - wb->start;
+    room = conn->max_frame
+           - ngx_http_xngin_frame_hdr_len(ctx->stream_id, ctx->frame_id);
+
+    /* headers-truncated (name length, name, TRUE type byte) and
+       headers-dropped before the names (name length, name, STR type
+       byte, a one-byte value length) */
+    cost = (1 + sizeof(XNGIN_HDRS_TRUNCATED) - 1 + 1)
+           + (1 + sizeof(XNGIN_HDRS_DROPPED) - 1 + 1 + 1);
+    saved = 0;
+    p = trim.dropped.data;
+
+    for (k = 0; k < cand; k++) {
+        trim.skip[ents[k].pos] = 1;
+        saved += ents[k].enc;
+
+        if (!named[ents[k].name]) {
+            named[ents[k].name] = 1;
+            if (p != trim.dropped.data) {
+                *p++ = ',';
+                cost++;
+            }
+            ngx_strlow(p, ents[k].h->key.data, ents[k].h->key.len);
+            p += ents[k].h->key.len;
+            cost += ents[k].h->key.len;
+        }
+
+        trim.dropped.len = p - trim.dropped.data;
+
+        if (len + cost > room + saved + 4) {
+            continue;   /* cannot fit yet: no re-encode */
+        }
+
+        wb->pos = wb->start;
+        wb->err = 0;
+        if (ngx_http_xngin_build_notify(r, ctx, wb, slim, &trim) != NGX_OK) {
+            return NGX_ERROR;
+        }
+
+        if (ngx_http_xngin_frame_fits(conn, ctx->stream_id, ctx->frame_id,
+                                      wb->pos - wb->start)
+            == NGX_OK)
+        {
+            (void) ngx_snprintf(what, sizeof(what),
+                                "%ui " XNGIN_TRIM_FITS "%Z", k + 1);
+            ngx_http_xngin_head_note(r, ctx, g, conn, len, (char *) what);
+            return NGX_OK;
+        }
+    }
+
+    return NGX_DECLINED;
 }
 
 
@@ -1403,6 +1800,7 @@ ngx_http_xngin_dispatch(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
     ngx_http_xngin_loc_conf_t  *lcf;
     ngx_xnap_wbuf_t             wb;
     ngx_http_xngin_conn_t      *conn;
+    ngx_http_xngin_group_t     *g;
     ngx_xnap_pkt_t             *pkt;
     u_char                     *buf;
     size_t                      bound, opt;
@@ -1417,11 +1815,8 @@ ngx_http_xngin_dispatch(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
 
     lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
 
-    {
-        ngx_http_xngin_step_t *st;
-        st = ((ngx_http_xngin_step_t *) lcf->steps->elts) + ctx->step;
-        conn = ngx_http_xngin_pick(st->group, 0, r, 0);
-    }
+    g = ngx_http_xngin_cur_step(lcf, ctx)->group;
+    conn = ngx_http_xngin_pick(g, 0, r, 0);
     if (conn == NULL) {
         return NGX_BUSY;
     }
@@ -1482,7 +1877,7 @@ ngx_http_xngin_dispatch(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
         }
 
         ngx_xnap_wbuf_init_fixed(&wb, buf, buf + bound);
-        if (ngx_http_xngin_build_notify(r, ctx, &wb, slim) != NGX_OK) {
+        if (ngx_http_xngin_build_notify(r, ctx, &wb, slim, NULL) != NGX_OK) {
             /* bound miss or encode error — the pool path re-encodes */
             ngx_http_xngin_pkt_discard(conn, pkt);
             break;
@@ -1512,12 +1907,16 @@ ngx_http_xngin_dispatch(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
         if (slim) {
             /* over the cap even without the optional fields: last
                resort drops h3-fp (reported in fp-skipped) — it fits
-               the same bound; else fail the step locally, emitting
-               it would get the conn killed by the agent */
+               the same bound; else the step can't be inspected,
+               emitting it would get the conn killed by the agent */
             if (slim == XNGIN_NOTIFY_NO_H3FP
                 || !ngx_http_xngin_notify_has_h3fp(r))
             {
-                goto failed;
+                if (lcf->head_uninspect == XNAP_HEADUNSPEC_TRIM) {
+                    break;   /* the pool path trims */
+                }
+                return ngx_http_xngin_head_oversize(r, ctx, lcf, g, conn,
+                                                    wb.pos - buf, 0);
             }
             slim = XNGIN_NOTIFY_NO_H3FP;
             continue;
@@ -1531,14 +1930,15 @@ ngx_http_xngin_dispatch(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
 
     if (!sent_notify) {
         ngx_xnap_wbuf_init(&wb, r->pool, 2048);
-        if (ngx_http_xngin_build_notify(r, ctx, &wb, slim) != NGX_OK) {
+        if (ngx_http_xngin_build_notify(r, ctx, &wb, slim, NULL) != NGX_OK) {
             goto failed;
         }
 
         /* over the negotiated frame cap: drop the optional bulk
            fields (ch-raw, ja4h-raw, quic-tp), then h3-fp (reported in
            fp-skipped), re-encoding each time; if it still doesn't
-           fit, fail the step locally — emitting it would get the conn
+           fit, xngin_head_uninspectable trim drops headers, else the
+           step can't be inspected — emitting it would get the conn
            killed by the agent */
         while (ngx_http_xngin_frame_fits(conn, ctx->stream_id,
                                          ctx->frame_id, wb.pos - wb.start)
@@ -1547,12 +1947,30 @@ ngx_http_xngin_dispatch(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
             if (slim == XNGIN_NOTIFY_NO_H3FP
                 || (slim && !ngx_http_xngin_notify_has_h3fp(r)))
             {
-                goto failed;
+                size_t  len = wb.pos - wb.start;
+
+                rc = NGX_DECLINED;
+
+                if (lcf->head_uninspect == XNAP_HEADUNSPEC_TRIM) {
+                    rc = ngx_http_xngin_head_trim(r, ctx, lcf, g, conn, &wb,
+                                                  slim);
+                    if (rc == NGX_OK) {
+                        break;
+                    }
+                }
+
+                /* still over: with nothing left to drop, or with no
+                   memory to trim — the policy denies either, never
+                   xngin_fail, whose open would pass the head */
+                return ngx_http_xngin_head_oversize(r, ctx, lcf, g, conn,
+                                                    len, rc == NGX_ERROR);
             }
             slim++;
 
             ngx_xnap_wbuf_init(&wb, r->pool, 2048);
-            if (ngx_http_xngin_build_notify(r, ctx, &wb, slim) != NGX_OK) {
+            if (ngx_http_xngin_build_notify(r, ctx, &wb, slim, NULL)
+                != NGX_OK)
+            {
                 goto failed;
             }
         }
@@ -2025,6 +2443,12 @@ ngx_http_xngin_group_wake_handler(ngx_event_t *ev)
             continue;
         }
 
+        if (rc == NGX_DECLINED) {
+            /* over the ready conn's frame cap */
+            ngx_http_xngin_head_fail(ctx);
+            continue;
+        }
+
         ngx_http_xngin_held_fail(ctx, rc == NGX_BUSY
                                       ? "every ready conn is full"
                                       : "dispatch failed");
@@ -2038,6 +2462,7 @@ ngx_http_xngin_timeout(ngx_event_t *ev)
     ngx_http_xngin_ctx_t      *ctx = ev->data;
     ngx_http_request_t        *r = ctx->r;
     ngx_http_xngin_loc_conf_t *lcf;
+    ngx_int_t                  rc;
 
     if (ctx->state != XNAP_ST_SENT) {
         /* stale timer: the verdict wait already resolved — re-running
@@ -2095,11 +2520,18 @@ ngx_http_xngin_timeout(ngx_event_t *ev)
 
     if (!ctx->retried) {
         ctx->retried = 1;
-        if (ngx_http_xngin_dispatch(r, ctx) == NGX_OK) {
+        rc = ngx_http_xngin_dispatch(r, ctx);
+        if (rc == NGX_OK) {
             if (!ctx->async) {
                 ngx_add_timer(ctx->timer,
                               ngx_http_xngin_step_timeout(lcf, ctx));
             }
+            return;
+        }
+
+        if (rc == NGX_DECLINED) {
+            /* the retry's conn negotiated a lower frame cap */
+            ngx_http_xngin_head_fail(ctx);
             return;
         }
     }
@@ -2155,9 +2587,18 @@ ngx_http_xngin_ctx_conn_failed(ngx_http_xngin_conn_t *c,
     }
 
     if (!ctx->retried) {
+        ngx_int_t  rc;
+
         ctx->retried = 1;
-        if (ngx_http_xngin_dispatch(r, ctx) == NGX_OK) {
+        rc = ngx_http_xngin_dispatch(r, ctx);
+        if (rc == NGX_OK) {
             return;   /* timer still armed from original dispatch */
+        }
+
+        if (rc == NGX_DECLINED) {
+            /* the retry's conn negotiated a lower frame cap */
+            ngx_http_xngin_head_fail(ctx);
+            return;
         }
     }
 
@@ -2169,8 +2610,28 @@ ngx_http_xngin_ctx_conn_failed(ngx_http_xngin_conn_t *c,
 void
 ngx_http_xngin_fail(ngx_http_xngin_ctx_t *ctx, const char *err)
 {
+    ngx_http_xngin_fail_step(ctx, err, 0);
+}
+
+
+/* the NOTIFY of a dispatch from an event (a held request's first one,
+   a retry onto a conn with a lower cap) is over the conn's frame cap:
+   xngin_head_uninspectable decides, not xngin_fail */
+static void
+ngx_http_xngin_head_fail(ngx_http_xngin_ctx_t *ctx)
+{
+    ngx_http_xngin_fail_step(ctx, "head-oversize", 1);
+}
+
+
+static void
+ngx_http_xngin_fail_step(ngx_http_xngin_ctx_t *ctx, const char *err,
+    ngx_uint_t head)
+{
     ngx_http_xngin_loc_conf_t *lcf;
     ngx_http_request_t        *r = ctx->r;
+    ngx_uint_t                 mode;
+    ngx_int_t                  status;
 
     lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
 
@@ -2203,7 +2664,32 @@ ngx_http_xngin_fail(ngx_http_xngin_ctx_t *ctx, const char *err)
         return;
     }
 
-    if (ngx_http_xngin_fail_policy(lcf, ctx, err) == XNAP_FAIL_OPEN) {
+    if (head && !ngx_http_xngin_committed(ctx)) {
+        /* deny answers 494 (nginx's "400 Request Header Or Cookie Too
+           Large") as advance() does: the body is drained before
+           resume, so the special response's error_page hop gets none;
+           trim gets here only with nothing droppable left, and
+           denies.  The committed test is defensive: a commit sets
+           retried (repl_wait), so no retry dispatch follows one, and
+           a held request's first dispatch has committed nothing; a
+           committed decision would answer the fail-close 503 below */
+        if (lcf->head_uninspect == XNAP_HEADUNSPEC_PASS) {
+            mode = XNAP_FAIL_OPEN;
+
+        } else {
+            mode = XNAP_FAIL_CLOSE;
+            ngx_http_xngin_own_refusal(r, ctx,
+                                       NGX_HTTP_REQUEST_HEADER_TOO_LARGE);
+        }
+
+        status = NGX_HTTP_REQUEST_HEADER_TOO_LARGE;
+
+    } else {
+        mode = ngx_http_xngin_fail_policy(lcf, ctx, err);
+        status = NGX_HTTP_SERVICE_UNAVAILABLE;
+    }
+
+    if (mode == XNAP_FAIL_OPEN) {
         /* a mid-chain fail-open step doesn't block the request —
            later steps still apply */
         if (ctx->step + 1 < lcf->steps->nelts) {
@@ -2212,7 +2698,7 @@ ngx_http_xngin_fail(ngx_http_xngin_ctx_t *ctx, const char *err)
         }
         ngx_http_xngin_resume(r, NGX_DECLINED);
     } else {
-        ngx_http_xngin_resume(r, NGX_HTTP_SERVICE_UNAVAILABLE);
+        ngx_http_xngin_resume(r, status);
     }
 }
 

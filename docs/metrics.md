@@ -120,9 +120,10 @@ Prometheus labels: `group`, plus the one shown.
 
 | JSON key | Prometheus | Angie API | value |
 |---|---|---|---|
-| `shed` | `xngin_shed_total` | `groups/<group>/shed` | async request inspections not sent: no conn of the group was ready, not draining, with a free stream and send-queue room (all down, connecting or draining, stream tables full, or send queues at their mark), or the NOTIFY could not be built or queued (over the agent's max frame size, no memory); also those whose buffered request body could not be read or queued after the NOTIFY (no memory, a temp-file read error): the agent may still get the NOTIFY, without the body's `LAST` |
+| `shed` | `xngin_shed_total` | `groups/<group>/shed` | async request inspections not sent: no conn of the group was ready, not draining, with a free stream and send-queue room (all down, connecting or draining, stream tables full, or send queues at their mark), or the NOTIFY could not be built or queued (no memory; a NOTIFY over the agent's max frame size counts in `head_oversize` instead); also those whose buffered request body could not be read or queued after the NOTIFY (no memory, a temp-file read error): the agent may still get the NOTIFY, without the body's `LAST` |
 | `held` | `xngin_held_total` | `groups/<group>/held` | requests held for a connecting conn while no conn of the group was ready (draining ones do not count) |
 | `held_timeout` | `xngin_held_timeout_total` | `groups/<group>/held_timeout` | held requests whose step timeout (`xngin_timeout`, or the step's `timeout=`) ran out while held |
+| `head_oversize` | `xngin_head_oversize_total` | `groups/<group>/head_oversize` | request NOTIFYs still over the picked conn's negotiated `max-frame-size` after the optional fields (`ch-raw`, `ja4h-raw`, `quic-tp`, `h3-fp`) were dropped, once per NOTIFY whatever `xngin_head_uninspectable` did: denied (494), passed uninspected, shed (async step), or trimmed (`trim`, also when the trimmed NOTIFY fit and went out). A retry onto a conn with a lower cap counts again. Steady growth: heads larger than the agent accepts, or an agent that lowered its `max-frame-size` |
 | `tap_sent` | `xngin_tap_total{result="sent"}` | `groups/<group>/taps/sent` | async response taps opened (NOTIFY queued); every truncated tap is one of them |
 | `tap_dropped` | `xngin_tap_total{result="dropped"}` | `groups/<group>/taps/dropped` | taps skipped, never opened (see [config-reference.md](config-reference.md), *Async response tap*) |
 | `tap_trunc_cap` | `xngin_tap_truncated_total{reason="cap"}` | `groups/<group>/taps_truncated/cap` | taps ended `LAST\|TRUNCATED` at `xngin_res_body_max`: expected |
@@ -195,7 +196,7 @@ instance-wide, plus this worker's own conns:
 ```json
 {"worker":4242,
  "groups":[{"name":"waf","shed":0,"held":2,"held_timeout":0,
-   "tap_sent":120,"tap_trunc":7,"tap_trunc_cap":5,"tap_trunc_file":0,
+   "head_oversize":0,"tap_sent":120,"tap_trunc":7,"tap_trunc_cap":5,"tap_trunc_file":0,
    "tap_trunc_queue":2,"tap_trunc_timeout":0,"tap_dropped":1,
    "control_dropped":0,
    "agents":[{"addr":"unix:/run/xngin/waf.sock","conns_ready":8,

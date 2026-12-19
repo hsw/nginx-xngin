@@ -101,6 +101,10 @@ typedef ngx_http_core_loc_conf_t  ngx_http_xngin_loc_t;
  *   cache_tail         cache_lookup()'s grown staging buffer is NULL:
  *                      an entry whose reason, body and header ops are
  *                      over 512 bytes.  A deny fails closed with 500
+ *   head_trim          head_trim()'s allocations fail, as on a full
+ *                      pool: an over-cap request NOTIFY under
+ *                      xngin_head_uninspectable trim, once it has
+ *                      candidates to drop
  */
 #if (XNGIN_FAULT)
 
@@ -109,6 +113,7 @@ typedef ngx_http_core_loc_conf_t  ngx_http_xngin_loc_t;
 #define XNGIN_FAULT_CONN_QUEUE         1
 #define XNGIN_FAULT_CONN_QUEUE_REF     2
 #define XNGIN_FAULT_CACHE_TAIL         3
+#define XNGIN_FAULT_HEAD_TRIM          4
 
 #define XNGIN_FAULT_HIT(site, frame)                                         \
     ngx_http_xngin_fault_hit(XNGIN_FAULT_ ## site, frame)
@@ -263,6 +268,12 @@ ngx_uint_t ngx_http_xngin_fault_hit(ngx_uint_t site, ngx_uint_t frame);
 /* xngin_body_uninspectable: bodies exceeding the capture cap */
 #define XNAP_BODYUNSPEC_DENY 0
 #define XNAP_BODYUNSPEC_PASS 1
+
+/* xngin_head_uninspectable: a request NOTIFY still over the conn's
+   negotiated max-frame-size after the slim drops */
+#define XNAP_HEADUNSPEC_DENY 0
+#define XNAP_HEADUNSPEC_PASS 1
+#define XNAP_HEADUNSPEC_TRIM 2
 
 /* xngin_res_oversize: response bodies exceeding xngin_res_body_max */
 #define XNAP_RESOVER_PASS 0
@@ -562,11 +573,19 @@ typedef struct {
                                              conn ready with a free stream
                                              and send-queue room, or the
                                              NOTIFY failed to build or
-                                             queue */
+                                             queue (over the frame cap:
+                                             head_oversize only) */
     ngx_http_xngin_stat_t    held;        /* requests held while no conn
                                              was ready yet */
     ngx_http_xngin_stat_t    held_timeout; /* of them: xngin_timeout ran
                                              out while still held */
+    ngx_http_xngin_stat_t    head_oversize; /* request NOTIFYs still over
+                                             the conn's max-frame-size
+                                             after the slim drops, once
+                                             each whatever
+                                             xngin_head_uninspectable
+                                             did (a trim that fit
+                                             included) */
     ngx_http_xngin_stat_t    tap_sent;    /* async response taps opened */
     /* ... ended LAST|TRUNCATED, one reason each (status prints
        tap_trunc as their sum): */
@@ -1032,6 +1051,7 @@ typedef struct {
     ngx_flag_t                ja4h_inspect;
     size_t                    body_max;
     ngx_uint_t                body_uninspect;  /* XNAP_BODYUNSPEC_* */
+    ngx_uint_t                head_uninspect;  /* XNAP_HEADUNSPEC_* */
     ngx_flag_t                body_replace;
     ngx_flag_t                upload_drain;
     ngx_uint_t                response;      /* XNAP_RESP_* */
@@ -1148,6 +1168,9 @@ void        ngx_http_xngin_stream_abort(ngx_http_xngin_conn_t *c,
 
 /* ---------- request layer ---------- */
 
+/* dispatch: NGX_OK sent; NGX_BUSY no usable conn; NGX_DECLINED the
+   NOTIFY is over the picked conn's frame cap (xngin_head_uninspectable
+   applies); NGX_ERROR any other failure */
 ngx_int_t   ngx_http_xngin_dispatch(ngx_http_request_t *r,
                 ngx_http_xngin_ctx_t *ctx);
 ngx_int_t   ngx_http_xngin_advance(ngx_http_request_t *r,
@@ -1193,9 +1216,18 @@ ngx_uint_t  ngx_http_xngin_step_mode(ngx_http_xngin_loc_conf_t *lcf,
 #define XNGIN_NOTIFY_SLIM      1
 #define XNGIN_NOTIFY_NO_H3FP   2
 
+/* xngin_head_uninspectable trim: the request "headers" entries a
+   NOTIFY leaves out (skip[i] for the i-th element of
+   headers_in.headers, in list order) and the comma-joined lower-cased
+   names it reports in headers-dropped */
+typedef struct {
+    u_char      *skip;
+    ngx_str_t    dropped;
+} ngx_http_xngin_hdr_trim_t;
+
 ngx_int_t   ngx_http_xngin_build_notify(ngx_http_request_t *r,
                 ngx_http_xngin_ctx_t *ctx, ngx_xnap_wbuf_t *wb,
-                unsigned slim);
+                unsigned slim, ngx_http_xngin_hdr_trim_t *trim);
 ngx_int_t   ngx_http_xngin_frame_fits(ngx_http_xngin_conn_t *conn,
                 uint64_t sid, uint64_t fid, size_t payload_len);
 size_t      ngx_http_xngin_notify_bound(ngx_http_request_t *r,
@@ -1207,7 +1239,8 @@ unsigned    ngx_http_xngin_hdr_pass(ngx_http_xngin_loc_conf_t *lcf,
                 ngx_str_t *key);
 ngx_int_t   ngx_http_xngin_emit_headers(ngx_xnap_wbuf_t *wb,
                 const char *kvl_name, ngx_list_t *list,
-                ngx_http_xngin_loc_conf_t *lcf, ngx_uint_t coding);
+                ngx_http_xngin_loc_conf_t *lcf, ngx_uint_t coding,
+                const u_char *skip);
 ngx_int_t   ngx_http_xngin_vars_prepare(ngx_http_request_t *r,
                 ngx_http_xngin_ctx_t *ctx);
 ngx_int_t   ngx_http_xngin_emit_vars(ngx_http_request_t *r,
@@ -1392,6 +1425,8 @@ ngx_int_t   ngx_http_xngin_api_init(ngx_conf_t *cf);
 
 extern ngx_str_t ngx_http_xngin_uri_arg_sep;
 void ngx_http_xngin_resume(ngx_http_request_t *r, ngx_int_t status);
+void ngx_http_xngin_own_refusal(ngx_http_request_t *r,
+    ngx_http_xngin_ctx_t *ctx, ngx_int_t status);
 ngx_uint_t  ngx_http_xngin_redirected_own_resp(ngx_http_request_t *r);
 
 /* wall-clock µs for agent-RTT measurement (cached time quantizes) */

@@ -134,8 +134,9 @@ def test_client_hello_under_cap_keeps_ch_raw(stack):
 
 def test_async_body_slim_over_cap_sends_no_body(stack):
     """async + body_inspect: the slim NOTIFY of a POST is still over the
-    cap (a big plain header), so the step fails locally and is shed.
-    No BODY frame may follow on the stream that never got a NOTIFY"""
+    cap (a big plain header), so the step is shed (a head oversize, not
+    counted as a shed of a full or lost conn).  No BODY frame may follow
+    on the stream that never got a NOTIFY"""
     rules = dict(ALLOW, hello_seq=[{"max_frame": 4096}] * 16)
     s = stack(agents_rules=[rules], srv_extra=BIG_HDRS,
               loc_extra="xngin_mode async; xngin_body_inspect on; "
@@ -149,7 +150,8 @@ def test_async_body_slim_over_cap_sends_no_body(stack):
                                   "application/x-www-form-urlencoded"})
     assert st == 200
     _conn_survived(s, a, conns)
-    assert s.status()["groups"][0]["shed"] == 1
+    g = s.status()["groups"][0]
+    assert (g["shed"], g["head_oversize"]) == (0, 1), g
     st = a.fresh_stats()
     assert st["notifies"] == 2                  # /before and /after
     assert st["bodies"] == 0 and st["orphan_bodies"] == 0, st
@@ -350,7 +352,8 @@ def test_content_encoding_at_default_header_limit(stack):
     bounds the whole NOTIFY, not one line: the buffers admit several
     such lines, and every one is forwarded, so two put the NOTIFY over
     the cap, and so does one next to an 8180-byte header that fits
-    alone; each time the step fails (503 under fail close) with no
+    alone; each time the head is uninspectable (nginx's own 400 under
+    xngin_head_uninspectable deny, whatever xngin_fail says) with no
     NOTIFY sent"""
     s = stack(agents_rules=[ALLOW],
               loc_extra="xngin_body_inspect on; "
@@ -367,14 +370,14 @@ def test_content_encoding_at_default_header_limit(stack):
     two = (f"GET /two HTTP/1.1\r\nHost: a\r\nContent-Encoding: {ce}\r\n"
            f"Content-Encoding: {ce}\r\nConnection: close\r\n\r\n")
     buf, _, _ = raw_exchange(s.listen_port, two.encode())
-    assert buf.startswith(b"HTTP/1.1 503 "), buf[:40]
+    assert buf.startswith(b"HTTP/1.1 400 "), buf[:40]
 
     pad = "p" * 8180
     assert s.request("/pad", headers={"X-Pad": pad})[0] == 200
     n = _notify_for(a, "/pad")
     assert [h[1] for h in n["headers"] if h[0] == "x-pad"] == [pad]
     assert s.request("/padce", headers={"X-Pad": pad,
-                                        "Content-Encoding": ce})[0] == 503
+                                        "Content-Encoding": ce})[0] == 400
     _conn_survived(s, a, conns)
     # /ce, /pad and /after: none for /two or /padce
     assert a.fresh_stats()["notifies"] == 3
@@ -386,8 +389,9 @@ def test_long_content_encoding_under_body_inspect(stack):
     other large field beside it, push a NOTIFY over the 16 KiB cap.  Under body inspection Content-Encoding passes
     `xngin_header_exclude content-encoding` and counts toward the cap
     like any header that is sent: a ~9 KiB one still reaches the agent,
-    a ~20 KiB one puts the NOTIFY over the cap, so the step fails
-    (503 under fail close) with no NOTIFY sent and the agent conn kept.
+    a ~20 KiB one puts the NOTIFY over the cap, so the head is
+    uninspectable (nginx's own 400 under xngin_head_uninspectable deny)
+    with no NOTIFY sent and the agent conn kept.
     Without body inspection the exclude applies and the same 20 KiB
     header never reaches the NOTIFY"""
     ex = "xngin_header_exclude content-encoding;"
@@ -408,7 +412,7 @@ def test_long_content_encoding_under_body_inspect(stack):
             if h[0] == "content-encoding"] == [ce9]
 
     ce20 = "g" * 20000
-    assert s.request("/ce20", headers={"Content-Encoding": ce20})[0] == 503
+    assert s.request("/ce20", headers={"Content-Encoding": ce20})[0] == 400
 
     assert s.request("/plain/ce20",
                      headers={"Content-Encoding": ce20})[0] == 200

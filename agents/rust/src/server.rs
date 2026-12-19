@@ -58,6 +58,13 @@ pub struct Request {
     /// response tap, the copy stopped early, SPEC §4.5.1). An agent with
     /// body rules SHOULD treat it as a deny signal (SPEC §4.2).
     pub body_truncated: bool,
+    /// The NOTIFY carried `headers-truncated`: the engine dropped whole
+    /// entries of `headers` to fit the frame cap
+    /// (`xngin_head_uninspectable trim`); the raw `headers-dropped`
+    /// field names them, comma-joined and lowercased. A header a rule
+    /// needs may be missing: an agent with header rules SHOULD treat it
+    /// as a deny signal, as it does [`body_truncated`](Self::body_truncated).
+    pub headers_truncated: bool,
 }
 
 impl Request {
@@ -402,6 +409,9 @@ pub struct Server<H> {
     /// The AGENT_HELLO `max-frame-size`: the largest frame the agent
     /// takes, and also a bound on what it sends, as a connection's send
     /// cap is the smaller of this and the engine's ENGINE_HELLO value.
+    /// A lower value also caps the engine's request NOTIFY: a head that
+    /// no longer fits is denied 400 by default
+    /// (`xngin_head_uninspectable`, SPEC §4.1, §4.4).
     pub max_frame: u32,
     /// TLS on the listener (engine connects as the TLS client).
     /// Build via [`crate::tls::server_config`]; with a client CA it
@@ -1725,15 +1735,6 @@ enum Pending {
     Counted(SinkKind),
 }
 
-/// The NOTIFY's `body-truncated`, read as [`build_request`] does: the
-/// last one counts, and only a `true` BOOL sets it.
-fn notify_says_truncated(view: &NotifyView) -> bool {
-    view.fields()
-        .filter(|(k, _)| *k == b"body-truncated")
-        .last()
-        .is_some_and(|(_, v)| matches!(v, ValueRef::Bool(true)))
-}
-
 /// Admit a NOTIFY (`notify` = its payload). A response tap takes a tap
 /// slot now, never waiting (the read loop must not block), or is
 /// skipped: a plain allow stops the engine's copy, and its BODY frames
@@ -1801,7 +1802,8 @@ fn admit<H: AgentHandler>(
             let open = OpenSink {
                 sink,
                 kind,
-                notify_truncated: notify_says_truncated(&view),
+                // read as `build_request` does: the last one counts
+                notify_truncated: view.last_true(b"body-truncated"),
             };
             sinks.open.insert(h.sid, open);
         }
@@ -2085,10 +2087,13 @@ fn build_request(msg: String, kvs: Vec<(String, Value)>,
                     }
                 }
             }
-            // keep in step with `notify_says_truncated`, which reads
-            // the same rule off a sink's NOTIFY
+            // both flags: keep in step with `NotifyView::last_true`,
+            // which reads the same rule off a sink's NOTIFY
             "body-truncated" => {
                 req.body_truncated = matches!(v, Value::Bool(true));
+            }
+            "headers-truncated" => {
+                req.headers_truncated = matches!(v, Value::Bool(true));
             }
             _ => {
                 req.fields.insert(k, v);

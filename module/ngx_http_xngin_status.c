@@ -1190,6 +1190,7 @@ ngx_http_xngin_status_handler(ngx_http_request_t *r)
                 ttimeout = st->tap_trunc_timeout.n;
                 p = ngx_sprintf(p, ",\"shed\":%uA,"
                                    "\"held\":%uA,\"held_timeout\":%uA,"
+                                   "\"head_oversize\":%uA,"
                                    "\"tap_sent\":%uA,\"tap_trunc\":%uA,"
                                    "\"tap_trunc_cap\":%uA,"
                                    "\"tap_trunc_file\":%uA,"
@@ -1198,7 +1199,8 @@ ngx_http_xngin_status_handler(ngx_http_request_t *r)
                                    "\"tap_dropped\":%uA,"
                                    "\"control_dropped\":%uA",
                                 st->shed.n, st->held.n,
-                                st->held_timeout.n, st->tap_sent.n,
+                                st->held_timeout.n, st->head_oversize.n,
+                                st->tap_sent.n,
                                 tcap + tfile + tqueue + ttimeout,
                                 tcap, tfile, tqueue, ttimeout,
                                 st->tap_dropped.n, st->control_dropped.n);
@@ -1310,6 +1312,14 @@ static ngx_http_xngin_prom_family_t  ngx_http_xngin_prom_groups[] = {
                  "held."),
       ngx_string("counter"), ngx_null_string, 1,
       { { ngx_null_string, XNAP_PROM_STAT(held_timeout) } } },
+
+    { ngx_string("xngin_head_oversize_total"),
+      ngx_string("Request NOTIFYs still over the max-frame-size of the "
+                 "agent connection after the optional fields were "
+                 "dropped: denied, passed, shed or trimmed by "
+                 "xngin_head_uninspectable."),
+      ngx_string("counter"), ngx_null_string, 1,
+      { { ngx_null_string, XNAP_PROM_STAT(head_oversize) } } },
 
     { ngx_string("xngin_control_dropped_total"),
       ngx_string("CONTROL ops from agents that were dropped: over "
@@ -1607,7 +1617,8 @@ ngx_http_xngin_status_prom_handler(ngx_http_request_t *r)
  * /status/http/xngin/ in Angie's API tree: the instance-wide part of
  * xngin_status, keyed by group name.
  *
- *   groups/<group>/   shed, held, held_timeout, control_dropped,
+ *   groups/<group>/   shed, held, held_timeout, head_oversize,
+ *                     control_dropped,
  *                     taps/{sent,dropped},
  *                     taps_truncated/{cap,file,queue,timeout},
  *                     agents/<address>/{conns/{ready,down},streams,
@@ -1722,6 +1733,7 @@ static ngx_api_entry_t  ngx_http_xngin_api_group[] = {
     XNAP_API_STAT("shed", shed),
     XNAP_API_STAT("held", held),
     XNAP_API_STAT("held_timeout", held_timeout),
+    XNAP_API_STAT("head_oversize", head_oversize),
     XNAP_API_STAT("control_dropped", control_dropped),
 
     {

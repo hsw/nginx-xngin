@@ -11,6 +11,7 @@ use crate::events::{At, Audit, Seen, Stream};
 
 /// crs_waf's own deny of a request body it did not get in full.
 const TRUNCATED: &str = "crs-waf: request body truncated";
+const HEADERS_TRUNCATED: &str = "crs-waf: request headers truncated";
 
 /// One xngin WAF agent: a map of named rulesets ("profiles"), each an
 /// independent ModSecurity engine built from its own conf file — a full
@@ -181,6 +182,11 @@ impl CrsWaf {
         if let Some(i) = tx.intervention() {
             return self.rule_verdict(i, at, &tx);
         }
+        if req.headers_truncated {
+            // the engine dropped headers to fit the frame cap: rules
+            // on them never saw them — deny fail-closed
+            return self.own_deny(at, &tx, HEADERS_TRUNCATED);
+        }
         if req.body_truncated {
             // phase-2 rules can't be fully evaluated on a truncated
             // body — deny fail-closed instead of scoring a prefix
@@ -283,16 +289,23 @@ impl AgentHandler for CrsWaf {
         if req.msg != "http-request" {
             return None;
         }
-        if req.body_truncated {
+        let truncated = if req.headers_truncated {
+            Some(HEADERS_TRUNCATED)
+        } else if req.body_truncated {
+            Some(TRUNCATED)
+        } else {
+            None
+        };
+        if let Some(reason) = truncated {
             // the record of a profile that resolves: no rule ran yet
             if self.audit.is_some() {
                 if let Ok((profile, waf)) = self.engine_for(req) {
                     let tx = waf.new_transaction();
                     let at = At::new(req, Stream::Request, &profile, waf);
-                    return Some(self.own_deny(at, &tx, TRUNCATED));
+                    return Some(self.own_deny(at, &tx, reason));
                 }
             }
-            return Some(Verdict::deny(403, TRUNCATED));
+            return Some(Verdict::deny(403, reason));
         }
         let (profile, waf) = self.engine_for(req).ok()?;
         let mut tx = self.tx_request(waf, req, false).ok()?;
