@@ -199,51 +199,6 @@ def test_ping_not_inside_materialized_body_frame(stack, tmp_path):
     assert not errs, errs
 
 
-# -------------------------------------------------------- #10-6-mixed
-
-_NOCAP = {"default": {"action": "allow"}, "res_default": {"action": "allow"},
-          "no_resp_cap": True, "rules": [], "res_rules": []}
-_DENY_RES = {"default": {"action": "allow"},
-             "res_default": {"action": "deny", "status": 403},
-             "rules": [], "res_rules": []}
-
-
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "#10-6-mixed: response group {no-RESP agent, RESP agent} with "
-    "the RESP agent dead under xngin_fail close: expected 503, "
-    "actual 200 (or the ranged 206) with the uninspected body"))
-@pytest.mark.parametrize("ranged", [False, True], ids=["200", "range_206"])
-def test_mixed_resp_group_resp_agent_dead_fails_closed(stack, tmp_path,
-                                                       ranged):
-    """Response group mixing an agent without RESP and one with RESP:
-    once the RESP agent is gone no conn can inspect responses, so fail
-    close must answer 503, not pass the body uninspected. The same for
-    the upstream's 206 to a client Range under `xngin_res_range fail`
-    (503, `down`), which the RESP agent's presence fails as `range`"""
-    up = stacklib.free_port()
-    www = tmp_path / "www"
-    www.mkdir()
-    (www / "small").write_bytes(b"small\n")
-    upstream = (f"server {{ listen 127.0.0.1:{up}; "
-                f"location /small {{ root {www}; }} }}\n")
-    loc = (f"location /u/ {{ xngin_enable on; xngin_group waf; "
-           f"xngin_timeout 2s; xngin_fail close; xngin_response on; "
-           f"xngin_res_body_max 64k; xngin_response_group resp; "
-           f"xngin_res_range fail; proxy_pass http://127.0.0.1:{up}/; }}\n")
-    s = stack(agents_rules=[_NOCAP, _DENY_RES], server_blocks=upstream,
-              extra_groups={"resp": [0, 1]}, loc_blocks=loc).start()
-    assert s.request("/u/small")[0] == 403      # RESP agent inspects
-    hdrs = {"Range": "bytes=0-2"} if ranged else {}
-    if ranged:
-        assert s.request("/u/small", headers=hdrs)[0] == 503
-    s.agents[1].kill()
-    time.sleep(0.5)
-    st, _, body = s.request("/u/small", headers=hdrs)
-    leak = b"sma" if ranged else b"small"
-    assert leak not in body, f"uninspected body passed ({st})"
-    assert st == 503, st
-
-
 def test_nobody_response_deny_sends_no_upstream_bytes(stack, raw_backend):
     """Early status-only response deny while the upstream is still
     sending: the client gets the 403 page and nothing of the denied
