@@ -120,17 +120,18 @@ def _confs(tmp_path):
     return args
 
 
-def _start(stack, tmp_path, binary, be=None, events="default", wrap=()):
+def _start(stack, tmp_path, binary, be=None, events="default", wrap=(),
+           blocks=""):
     """nginx with crs_waf: location / (the stack's, proxied to its echo
     backend) runs profile `enforce` with request bodies inspected;
     /detect/ runs `detect`; /r/ (with `be`, a resp_tap_util.Backend)
     holds text/plain responses for profile `enforce`. `events`: the
     --events argument ("default": events.jsonl in tmp_path), None for
-    no --events. `wrap`: argv in front of the agent's. (stack, the
-    events path or None)"""
+    no --events. `wrap`: argv in front of the agent's. `blocks`: more
+    location blocks. (stack, the events path or None)"""
     ev = tmp_path / "events.jsonl" if events == "default" else events
     ev_args = () if ev is None else ("--events", str(ev))
-    blocks = """location /detect/ { xngin_enable on; xngin_group waf;
+    blocks += """location /detect/ { xngin_enable on; xngin_group waf;
         xngin_var waf_profile "detect";
         proxy_pass http://backend; }
 """
@@ -326,6 +327,52 @@ def test_request_records(stack, tmp_path, crs_waf_bin):
     assert body["crs_waf"]["phase"] == 2, body
     assert body["messages"][0]["details"]["data"] == "q=attack-in-body"
     assert len({t["unique_id"] for t in _records(ev, 4, 0)}) == 4
+
+
+# a 1 KB inspection window that passes a longer body on, cut short
+CUT = """location /cut-{p}/ {{ xngin_enable on; xngin_group waf;
+        xngin_var waf_profile "{p}";
+        xngin_body_inspect on; xngin_body_max 1k;
+        xngin_body_uninspectable pass;
+        proxy_pass http://backend; }}
+"""
+
+
+def test_truncated_body_denied_only_when_enforced(stack, tmp_path,
+                                                  crs_waf_bin):
+    """a body over xngin_body_max reaches crs_waf cut short (pass): the
+    `enforce` profile denies it with crs_waf's own 403, the DetectionOnly
+    one lets it through and records the allow with that 403's reason,
+    a match in the prefix included"""
+    s, ev = _start(stack, tmp_path, crs_waf_bin,
+                   blocks=CUT.format(p="enforce") + CUT.format(p="detect"))
+    form = {"Content-Type": "application/x-www-form-urlencoded"}
+    pad = b"&pad=" + b"x" * 4000
+    st, _ = _req(s, "/cut-enforce/", "POST", headers=form,
+                 body=b"a=benign" + pad)
+    assert st == 403
+    t = _settled(ev, 1)[0]
+    assert t["is_interrupted"] is True, t
+    assert t["response"] == {"http_code": 403}, t
+    assert t["crs_waf"] == {"profile": "enforce", "stream": "request",
+                            "score": 0,
+                            "reason": "crs-waf: request body truncated"}, t
+    st, body = _req(s, "/cut-detect/", "POST", headers=form,
+                    body=b"a=benign" + pad)
+    assert st == 200, body
+    st, body = _req(s, "/cut-detect/", "POST", headers=form,
+                    body=b"q=attack-in-prefix" + pad)
+    assert st == 200, body
+    benign, hit = _settled(ev, 3)[1:]
+    for t in (benign, hit):
+        assert t["is_interrupted"] is False, t
+        assert t["producer"]["secrules_engine"] == "DetectionOnly", t
+        assert t["response"] == {"http_code": 0}, t
+        assert t["crs_waf"] == {"profile": "detect", "stream": "request",
+                                "score": 0,
+                                "reason": "crs-waf: request body truncated"}, t
+    assert benign["messages"] == [], benign
+    assert _rules(hit) == ["1001"], hit
 
 
 def test_response_records(stack, tmp_path, crs_waf_bin):

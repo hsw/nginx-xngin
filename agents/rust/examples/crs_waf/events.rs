@@ -730,7 +730,9 @@ pub struct Seen<'a> {
     pub verdict: &'a Verdict,
     /// The phase of the rule intervention that denied.
     pub phase: Option<u8>,
-    /// crs_waf's own deny reason (a truncated or undecodable body).
+    /// crs_waf's own deny reason (a truncated head or body, an
+    /// undecodable response body); on an allow, the own deny the engine
+    /// mode waived.
     pub reason: Option<&'a str>,
 }
 
@@ -759,14 +761,15 @@ pub fn score_of(tx: &Transaction, phase: Option<u8>, stream: Stream) -> i64 {
 /// Whether ModSecurity v3 keeps a transaction in its audit log
 /// (`AuditLog::saveIfRelevant`): `ctl:auditEngine` decides when a rule
 /// set it, else crs_waf's `RelevantOnly`. Off: never. On: always.
-/// RelevantOnly: a denied transaction (standing in for v3's relevant
-/// status codes, which the library cannot read), or one with a message
-/// not marked `noauditlog`.
-pub fn relevant(mode: Option<AuditEngineMode>, denied: bool, messages: &[RuleMessage]) -> bool {
+/// RelevantOnly: a `flagged` transaction — denied (standing in for v3's
+/// relevant status codes, which the library cannot read), or allowed
+/// with an own deny that DetectionOnly waived (a crs_waf extension) —
+/// or one with a message not marked `noauditlog`.
+pub fn relevant(mode: Option<AuditEngineMode>, flagged: bool, messages: &[RuleMessage]) -> bool {
     match mode.unwrap_or(AuditEngineMode::RelevantOnly) {
         AuditEngineMode::Off => false,
         AuditEngineMode::On => true,
-        AuditEngineMode::RelevantOnly => denied || messages.iter().any(|m| !m.no_audit_log),
+        AuditEngineMode::RelevantOnly => flagged || messages.iter().any(|m| !m.no_audit_log),
     }
 }
 
@@ -793,15 +796,19 @@ impl Audit {
         let all = s.tx.messages();
         let messages = all.get(s.at.skip..).unwrap_or_default();
         let denied = s.verdict.action != "allow";
+        // an allow with an own deny reason: DetectionOnly waived it (Off
+        // ran nothing, as in v3: no record)
+        let flagged = denied
+            || (s.reason.is_some() && s.tx.engine_mode() != RuleEngineMode::Off);
         // a response record says what phases 3 and 4 did
         if s.at.stream == Stream::Response
-            && !denied
+            && !flagged
             && messages.is_empty()
             && s.tx.matched_rules().len() <= s.at.skip_rules
         {
             return;
         }
-        if !relevant(s.tx.audit_engine_override(), denied, messages) {
+        if !relevant(s.tx.audit_engine_override(), flagged, messages) {
             return;
         }
         let r = record(s, messages, denied, self.server_id.as_deref());

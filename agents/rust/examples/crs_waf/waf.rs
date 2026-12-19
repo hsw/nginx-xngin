@@ -5,11 +5,13 @@
 use std::collections::HashMap;
 
 use xngin_rs::{AgentHandler, Request, Value, Verdict};
+use zentinel_modsec::engine::ruleset::RuleEngineMode;
 use zentinel_modsec::{ModSecurity, Transaction};
 
 use crate::events::{score_of, At, Audit, Seen, Stream};
 
-/// crs_waf's own deny of a request body it did not get in full.
+/// crs_waf's own deny of a request body it did not get in full (only
+/// when the engine enforces, see [`enforces`]).
 const TRUNCATED: &str = "crs-waf: request body truncated";
 const HEADERS_TRUNCATED: &str = "crs-waf: request headers truncated";
 
@@ -122,10 +124,14 @@ impl CrsWaf {
         v
     }
 
-    /// The allow verdict, offered to the event log.
-    fn allow_verdict(&self, at: At<'_>, tx: &Transaction) -> Verdict {
-        let v = self.allow_of(tx, at);
-        self.offer(at, tx, &v, None, None);
+    /// The allow verdict, offered to the event log; `reason`: the own
+    /// deny the engine mode waived (see [`enforces`]), carried as the
+    /// allow's reason (`$xngin_reason`) and in its record.
+    fn allow_verdict(&self, at: At<'_>, tx: &Transaction,
+                     reason: Option<&str>) -> Verdict {
+        let mut v = self.allow_of(tx, at);
+        v.reason = reason.map(str::to_string);
+        self.offer(at, tx, &v, None, reason);
         v
     }
 
@@ -182,15 +188,25 @@ impl CrsWaf {
         if let Some(i) = tx.intervention() {
             return self.rule_verdict(i, at, &tx);
         }
+        // read after phase 1: a ctl:ruleEngine there counts
+        let enforcing = enforces(&tx);
+        let mut waived = None;
         if req.headers_truncated {
             // the engine dropped headers to fit the frame cap: rules
             // on them never saw them — deny fail-closed
-            return self.own_deny(at, &tx, HEADERS_TRUNCATED);
+            if enforcing {
+                return self.own_deny(at, &tx, HEADERS_TRUNCATED);
+            }
+            waived = Some(HEADERS_TRUNCATED);
         }
         if req.body_truncated {
             // phase-2 rules can't be fully evaluated on a truncated
-            // body — deny fail-closed instead of scoring a prefix
-            return self.own_deny(at, &tx, TRUNCATED);
+            // body — deny fail-closed instead of scoring a prefix.
+            // Not enforcing: score the prefix, as v3's ProcessPartial
+            if enforcing {
+                return self.own_deny(at, &tx, TRUNCATED);
+            }
+            waived = waived.or(Some(TRUNCATED));
         }
         if !req.body.is_empty() {
             let _ = tx.append_request_body(&req.body);
@@ -200,7 +216,7 @@ impl CrsWaf {
         }
         match tx.intervention() {
             Some(i) => self.rule_verdict(i, at, &tx),
-            None => self.allow_verdict(at, &tx),
+            None => self.allow_verdict(at, &tx, waived),
         }
     }
 
@@ -240,29 +256,46 @@ impl CrsWaf {
         }
         // Content-Type rides its own NOTIFY field, not `headers`:
         // phase 3 and SecResponseBodyMimeType read it from the header
-        if !req.headers.contains_key("content-type") {
-            if let Some(ct) = req.get("content-type") {
-                if tx.add_response_header("Content-Type", ct).is_err() {
-                    return Verdict::deny(500, "crs-waf: response header error");
+        // (the last one added)
+        let ct = match req.headers.get("content-type") {
+            Some(vs) => vs.last().map(String::as_str),
+            None => {
+                let ct = req.get("content-type");
+                if let Some(ct) = ct {
+                    if tx.add_response_header("Content-Type", ct).is_err() {
+                        return Verdict::deny(500, "crs-waf: response header error");
+                    }
                 }
+                ct
             }
-        }
+        };
         if tx.process_response_headers().is_err() {
             return Verdict::deny(500, "crs-waf: response phase error");
         }
         let mut capped = false;
-        if !req.body.is_empty() {
+        let mut waived = None;
+        // a body the library does not keep is not decoded: phase 4 runs
+        // without it, and v3 never reads it to fail on it
+        if !req.body.is_empty() && keeps_response_body(waf, ct.unwrap_or("")) {
             // XNAP v2: body holds the wire bytes — decode per
             // content-encoding. A body that decodes past max_decoded is
             // inspected up to the cap (as SecResponseBodyLimitAction
             // ProcessPartial) and marked waf_decode=capped. Undecodable
-            // bodies fail closed.
+            // bodies fail closed when the engine enforces; else phase 4
+            // sees the wire bytes, as v3 (which decodes nothing) does.
             match req.decoded_prefix(self.max_decoded) {
                 Ok((plain, truncated)) => {
                     let _ = tx.append_response_body(&plain);
                     capped = truncated;
                 }
-                Err(e) => return self.own_deny(at, &tx, &format!("crs-waf: {e}")),
+                Err(e) => {
+                    let why = format!("crs-waf: {e}");
+                    if enforces(&tx) {
+                        return self.own_deny(at, &tx, &why);
+                    }
+                    let _ = tx.append_response_body(&req.body);
+                    waived = Some(why);
+                }
             }
         }
         if tx.process_response_body().is_err() {
@@ -270,7 +303,7 @@ impl CrsWaf {
         }
         let mut v = match tx.intervention() {
             Some(i) => self.rule_verdict(i, at, &tx),
-            None => self.allow_verdict(at, &tx),
+            None => self.allow_verdict(at, &tx, waived.as_deref()),
         };
         if capped {
             v.vars.push(("waf_decode".into(), "capped".into()));
@@ -284,7 +317,10 @@ impl AgentHandler for CrsWaf {
     /// Early deny: phase-1 rules (protocol enforcement, header rules)
     /// can answer at NOTIFY time — the body upload is cut short and
     /// `handle` never runs on that stream. Phase-2 (ARGS/body) rules
-    /// always wait for `handle`.
+    /// always wait for `handle`. A truncated head or body is crs_waf's
+    /// own 403 here when no phase-1 rule answered first and the engine
+    /// enforces; a profile that does not resolve (or a phase-1 error)
+    /// keeps that 403 without a record.
     async fn early_verdict(&self, req: &Request) -> Option<Verdict> {
         if req.msg != "http-request" {
             return None;
@@ -296,25 +332,25 @@ impl AgentHandler for CrsWaf {
         } else {
             None
         };
-        if let Some(reason) = truncated {
-            // the record of a profile that resolves: no rule ran yet
-            if self.audit.is_some() {
-                if let Ok((profile, waf)) = self.engine_for(req) {
-                    let tx = waf.new_transaction();
-                    let at = At::new(req, Stream::Request, &profile, waf);
-                    return Some(self.own_deny(at, &tx, reason));
-                }
-            }
-            return Some(Verdict::deny(403, reason));
-        }
-        let (profile, waf) = self.engine_for(req).ok()?;
-        let mut tx = self.tx_request(waf, req, false).ok()?;
+        let unchecked = || truncated.map(|reason| Verdict::deny(403, reason));
+        let Ok((profile, waf)) = self.engine_for(req) else {
+            return unchecked();
+        };
+        let Ok(mut tx) = self.tx_request(waf, req, false) else {
+            return unchecked();
+        };
         if tx.process_request_headers().is_err() {
-            return None;
+            return unchecked();
+        }
+        let at = At::new(req, Stream::Request, &profile, waf);
+        if let Some(i) = tx.intervention() {
+            return Some(self.rule_verdict(i, at, &tx));
         }
         // None: handle runs phase 1 again and decides (and records)
-        let at = At::new(req, Stream::Request, &profile, waf);
-        tx.intervention().map(|i| self.rule_verdict(i, at, &tx))
+        match truncated {
+            Some(reason) if enforces(&tx) => Some(self.own_deny(at, &tx, reason)),
+            _ => None,
+        }
     }
 
     async fn handle(&self, req: &Request) -> Verdict {
@@ -328,6 +364,28 @@ impl AgentHandler for CrsWaf {
             self.handle_request(waf, req, &profile)
         }
     }
+}
+
+/// Whether crs_waf's own fail-closed denies (a truncated head or body,
+/// an undecodable response body) apply: only when the engine mode in
+/// force — `SecRuleEngine`, or a `ctl:ruleEngine` of a rule run so far —
+/// is On. Under DetectionOnly v3 denies nothing, under Off it runs
+/// nothing; crs_waf then goes on with what it got.
+fn enforces(tx: &Transaction) -> bool {
+    tx.engine_mode() == RuleEngineMode::On
+}
+
+/// Whether phase 4 gets the response body of Content-Type `ct`: not
+/// under `SecResponseBodyAccess Off`, nor for a media type outside a
+/// `SecResponseBodyMimeType` list. Mirrors zentinel-modsec's own check
+/// in `append_response_body` (which drops such a body); phase 4 runs
+/// either way, as in libmodsecurity v3.0.18 and 2.x.
+fn keeps_response_body(waf: &ModSecurity, ct: &str) -> bool {
+    let c = waf.ruleset().body_config();
+    let media = ct.split(';').next().unwrap_or("").trim();
+    c.response_access
+        && (c.response_mime_types.is_empty()
+            || c.response_mime_types.iter().any(|t| t.eq_ignore_ascii_case(media)))
 }
 
 /// A `vars` KVL field lookup.

@@ -1084,6 +1084,103 @@ async fn own_403_for_an_undecodable_response_is_recorded() {
     assert_eq!(t["crs_waf"]["reason"], v.reason.as_deref().unwrap());
 }
 
+/// A request-body rule (7) and a response-body rule (5) under
+/// `SecRuleEngine {engine}`.
+const CUT: &str = r#"
+SecRuleEngine {engine}
+SecRequestBodyAccess On
+SecResponseBodyAccess On
+SecRule REQUEST_BODY "@contains evil" "id:7,phase:2,deny,status:403,msg:'evil body'"
+SecRule RESPONSE_BODY "@contains secret" "id:5,phase:4,deny,status:403,msg:'leak'"
+"#;
+
+/// A POST of `body` the engine cut short.
+fn cut_post(body: &[u8]) -> Request {
+    let mut r = bare_req("/upload");
+    r.fields.insert("method".into(), Value::Str("POST".into()));
+    r.headers.insert("content-type".into(), vec!["text/plain".into()]);
+    r.body = body.to_vec();
+    r.body_truncated = true;
+    r
+}
+
+/// What crs_waf would deny on its own under `SecRuleEngine On`: a cut
+/// body with a match in its prefix, a cut head, an undecodable response.
+async fn own_deny_cases(w: &CrsWaf) -> [xngin_rs::Verdict; 3] {
+    let r = cut_post(b"an evil prefix");
+    // at NOTIFY time: no verdict, no record
+    assert!(w.early_verdict(&r).await.is_none());
+    let body = w.handle(&r).await;
+    let mut r = bare_req("/x");
+    r.headers_truncated = true;
+    let head = w.handle(&r).await;
+    let mut r = resp_req(b"not gzip at all");
+    r.headers.insert("content-encoding".into(), vec!["gzip".into()]);
+    let resp = w.handle(&r).await;
+    for v in [&body, &head, &resp] {
+        assert_eq!((v.action.as_str(), v.status), ("allow", None), "{:?}", v.reason);
+    }
+    [body, head, resp]
+}
+
+#[tokio::test]
+async fn detection_only_records_the_allow_with_the_own_deny_reason() {
+    // a crs_waf extension: v3 writes nothing for a DetectionOnly
+    // body-limit overrun
+    let (w, rx) = audited(&CUT.replace("{engine}", "DetectionOnly"));
+    let [_, _, resp] = own_deny_cases(&w).await;
+    let recs = records(&rx);
+    assert_eq!(recs.len(), 3, "{recs:?}");
+    let ts: Vec<Json> = recs.iter().map(|l| parse(l)["transaction"].clone()).collect();
+    for t in &ts {
+        assert_eq!(t["is_interrupted"], false, "{t}");
+        assert_eq!(t["producer"]["secrules_engine"], "DetectionOnly", "{t}");
+        assert!(t["crs_waf"].get("phase").is_none(), "{t}");
+    }
+    // the match in the cut body's prefix is logged
+    assert_eq!(rule_ids(&ts[0]), ["7"]);
+    assert_eq!(ts[0]["response"], serde_json::json!({"http_code": 0}));
+    assert_eq!(
+        ts[0]["crs_waf"],
+        serde_json::json!({
+            "profile": "p", "stream": "request", "score": 0,
+            "reason": "crs-waf: request body truncated"
+        })
+    );
+    assert_eq!(ts[1]["messages"], serde_json::json!([]));
+    assert_eq!(ts[1]["response"], serde_json::json!({"http_code": 0}));
+    assert_eq!(ts[1]["crs_waf"]["reason"], "crs-waf: request headers truncated");
+    assert_eq!(ts[2]["response"]["http_code"], 200);
+    assert_eq!(ts[2]["crs_waf"]["stream"], "response");
+    assert_eq!(ts[2]["crs_waf"]["reason"], resp.reason.as_deref().unwrap());
+}
+
+#[tokio::test]
+async fn engine_off_records_no_own_deny_reason() {
+    // nothing runs in v3: no record
+    let (w, rx) = audited(&CUT.replace("{engine}", "Off"));
+    own_deny_cases(&w).await;
+    assert!(records(&rx).is_empty());
+}
+
+#[tokio::test]
+async fn phase1_ctl_rule_engine_records_the_truncated_body_as_an_allow() {
+    let (w, rx) = audited(&format!("{}{}", CUT.replace("{engine}", "On"), r#"
+SecRule REQUEST_URI "@beginsWith /upload" "id:50,phase:1,pass,nolog,ctl:ruleEngine=DetectionOnly"
+"#));
+    let r = cut_post(b"an evil prefix");
+    assert!(w.early_verdict(&r).await.is_none());
+    assert!(records(&rx).is_empty());
+    assert_eq!(w.handle(&r).await.action, "allow");
+    let recs = records(&rx);
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    let t = &parse(&recs[0])["transaction"];
+    assert_eq!(t["is_interrupted"], false);
+    assert_eq!(t["producer"]["secrules_engine"], "DetectionOnly");
+    assert_eq!(rule_ids(t), ["7"]);
+    assert_eq!(t["crs_waf"]["reason"], "crs-waf: request body truncated");
+}
+
 #[tokio::test]
 async fn own_500_is_not_recorded() {
     let (w, rx) = audited(TAGGED);

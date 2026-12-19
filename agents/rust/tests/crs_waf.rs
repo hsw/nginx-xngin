@@ -162,32 +162,35 @@ async fn phase1_denies_early() {
 }
 
 /// A trimmed head (`headers-truncated`) is denied as a truncated body
-/// is: early, and in `handle` unless a phase-1 rule denied first; a
-/// DetectionOnly ruleset denies it too, as it does a truncated body.
+/// is: early, and in `handle` unless a phase-1 rule denied first — when
+/// the engine enforces. A DetectionOnly ruleset lets it through with the
+/// would-deny reason (v3 never denies there).
 #[tokio::test]
 async fn truncated_headers_deny() {
     const WHY: &str = "crs-waf: request headers truncated";
     let w = waf(&[("strict", STRICT), ("audit", DETECT)], None);
+    let mut r = req("/x?q=fine", Some("strict"));
+    r.headers_truncated = true;
+    let e = w.early_verdict(&r).await.expect("early deny");
+    assert_eq!((e.action.as_str(), e.status), ("deny", Some(403)));
+    assert_eq!(e.reason.as_deref(), Some(WHY));
+    let d = w.handle(&r).await;
+    assert_eq!((d.action.as_str(), d.status), ("deny", Some(403)));
+    assert_eq!(d.reason.as_deref(), Some(WHY));
+    // DetectionOnly: no early verdict, an allow that says why it would
+    // have denied, and the phase-2 rules still run
+    let mut r = req("/x?q=evil", Some("audit"));
+    r.headers_truncated = true;
+    assert!(w.early_verdict(&r).await.is_none());
+    let a = w.handle(&r).await;
+    assert_eq!((a.action.as_str(), a.status), ("allow", None));
+    assert_eq!(a.reason.as_deref(), Some(WHY));
+    assert_eq!(var(&a, "waf_rules"), Some("1"));
     for profile in ["strict", "audit"] {
-        let mut r = req("/x?q=fine", Some(profile));
-        r.headers_truncated = true;
-        let e = w.early_verdict(&r).await.expect("early deny");
-        assert_eq!(
-            (e.action.as_str(), e.status),
-            ("deny", Some(403)),
-            "{profile}"
-        );
-        assert_eq!(e.reason.as_deref(), Some(WHY), "{profile}");
-        let d = w.handle(&r).await;
-        assert_eq!(
-            (d.action.as_str(), d.status),
-            ("deny", Some(403)),
-            "{profile}"
-        );
-        assert_eq!(d.reason.as_deref(), Some(WHY), "{profile}");
         // the same head untrimmed passes
         let a = w.handle(&req("/x?q=fine", Some(profile))).await;
         assert_eq!(a.action, "allow", "{profile}");
+        assert_eq!(a.reason, None, "{profile}");
     }
     // a phase-1 hit on what was sent still answers with its rule
     let mut r = req("/x", Some("strict"));
@@ -201,6 +204,10 @@ async fn truncated_headers_deny() {
         "{:?}",
         d.vars
     );
+    // and early, ahead of crs_waf's own deny
+    let e = w.early_verdict(&r).await.expect("early deny");
+    assert_eq!(var(&e, "waf_rules"), Some("2"));
+    assert_eq!(e.reason.as_deref(), Some("crs-waf: rules 2"));
 }
 
 #[tokio::test]
@@ -647,4 +654,202 @@ SecRule RESPONSE_BODY "@contains secret" \
     assert_eq!(shape(&a), ("allow", None, None, Some(2), Some("6")));
     let d = w.handle(&coded(b"the secret notice", "")).await;
     assert_eq!(shape(&d), ("deny", Some(403), Some("leak"), Some(6), Some("5")));
+}
+
+// ---- crs_waf's own denies only when the engine enforces ----
+
+const TRUNCATED: &str = "crs-waf: request body truncated";
+
+/// A request-body rule (rule 7) and a phase-1 rule (rule 2) under
+/// `SecRuleEngine {engine}`.
+const BODY_RULES: &str = r#"
+SecRuleEngine {engine}
+SecRequestBodyAccess On
+SecRule REQUEST_HEADERS:User-Agent "@contains sqlmap" "id:2,phase:1,deny,status:406"
+SecRule REQUEST_BODY "@contains evil" "id:7,phase:2,deny,status:403,msg:'evil body'"
+"#;
+
+/// [`BODY_RULES`] as profile `p` under `engine`.
+fn body_waf(engine: &str) -> CrsWaf {
+    waf(&[("p", &BODY_RULES.replace("{engine}", engine))], None)
+}
+
+/// A POST of `body` on profile `p`, cut short by the engine.
+fn cut_post(body: &[u8]) -> Request {
+    let mut r = req("/upload", Some("p"));
+    r.fields.insert("method".into(), Value::Str("POST".into()));
+    r.headers.insert("content-type".into(), vec!["text/plain".into()]);
+    r.body = body.to_vec();
+    r.body_truncated = true;
+    r
+}
+
+#[tokio::test]
+async fn truncated_body_denies_when_the_engine_enforces() {
+    let w = body_waf("On");
+    let r = cut_post(b"benign prefix");
+    let e = w.early_verdict(&r).await.expect("early deny");
+    assert_eq!(shape(&e), ("deny", Some(403), Some(TRUNCATED), None, None));
+    let d = w.handle(&r).await;
+    assert_eq!(shape(&d), ("deny", Some(403), Some(TRUNCATED), None, None));
+    // a phase-1 rule answers first, early and in handle
+    let mut r = cut_post(b"benign prefix");
+    r.headers.insert("user-agent".into(), vec!["sqlmap/1".into()]);
+    let e = w.early_verdict(&r).await.expect("early deny");
+    assert_eq!((e.status, var(&e, "waf_rules")), (Some(406), Some("2")));
+    let d = w.handle(&r).await;
+    assert_eq!((d.status, var(&d, "waf_rules")), (Some(406), Some("2")));
+}
+
+#[tokio::test]
+async fn detection_only_scores_a_truncated_body_prefix() {
+    // v3 ProcessPartial: the prefix goes through phase 2, nothing denies
+    let w = body_waf("DetectionOnly");
+    let r = cut_post(b"an evil prefix");
+    assert!(w.early_verdict(&r).await.is_none());
+    let a = w.handle(&r).await;
+    assert_eq!(shape(&a), ("allow", None, Some(TRUNCATED), Some(0), Some("7")));
+    let r = cut_post(b"benign prefix");
+    let a = w.handle(&r).await;
+    assert_eq!(shape(&a), ("allow", None, Some(TRUNCATED), Some(0), None));
+}
+
+#[tokio::test]
+async fn engine_off_lets_own_denies_through() {
+    let w = body_waf("Off");
+    let r = cut_post(b"an evil prefix");
+    assert!(w.early_verdict(&r).await.is_none());
+    assert_eq!(w.handle(&r).await.action, "allow");
+    let mut r = req("/x", Some("p"));
+    r.headers_truncated = true;
+    assert!(w.early_verdict(&r).await.is_none());
+    assert_eq!(w.handle(&r).await.action, "allow");
+    let w = waf(&[("resp", &RESP_RULES.replace("SecRuleEngine On", "SecRuleEngine Off"))], None);
+    let a = w.handle(&coded(b"the secret, not gzip", "gzip")).await;
+    assert_eq!((a.action.as_str(), var(&a, "waf_rules")), ("allow", None));
+}
+
+#[tokio::test]
+async fn phase1_ctl_rule_engine_lets_a_truncated_body_through() {
+    // an On ruleset turned DetectionOnly for one client in phase 1
+    let w = waf(&[("p", &format!("{}{}", BODY_RULES.replace("{engine}", "On"), r#"
+SecRule REMOTE_ADDR "@ipMatch 192.0.2.7" "id:50,phase:1,pass,nolog,ctl:ruleEngine=DetectionOnly"
+"#))], None);
+    let from = |ip: [u8; 4]| {
+        let mut r = cut_post(b"an evil prefix");
+        r.fields.insert("src-ip".into(), Value::Ipv4(ip.into()));
+        r
+    };
+    let r = from([192, 0, 2, 7]);
+    assert!(w.early_verdict(&r).await.is_none());
+    let a = w.handle(&r).await;
+    assert_eq!(shape(&a), ("allow", None, Some(TRUNCATED), Some(0), Some("50,7")));
+    // any other client: the 403 stays
+    let r = from([192, 0, 2, 8]);
+    let e = w.early_verdict(&r).await.expect("early deny");
+    assert_eq!(shape(&e), ("deny", Some(403), Some(TRUNCATED), None, None));
+    let d = w.handle(&r).await;
+    assert_eq!(shape(&d), ("deny", Some(403), Some(TRUNCATED), None, None));
+}
+
+#[tokio::test]
+async fn detection_only_inspects_an_undecodable_response_as_received() {
+    // phase 4 still runs, on the wire bytes (what v3 sees): the allow
+    // carries the decode error as its reason
+    let w = waf(&[("resp", &RESP_RULES.replace("SecRuleEngine On", "SecRuleEngine DetectionOnly"))], None);
+    let a = w.handle(&coded(b"the secret, not gzip", "gzip")).await;
+    assert_eq!((a.action.as_str(), a.status), ("allow", None));
+    assert!(a.reason.as_deref().unwrap_or("").starts_with("crs-waf: undecodable"),
+            "{:?}", a.reason);
+    assert_eq!(var(&a, "waf_rules"), Some("5"));
+    assert_eq!(var(&a, "waf_decode"), None);
+    let a = w.handle(&coded(b"benign, not gzip", "gzip")).await;
+    assert_eq!((a.action.as_str(), var(&a, "waf_rules")), ("allow", None));
+    assert!(a.reason.is_some());
+}
+
+// ---- phase 4 for a body out of scope (libmodsecurity v3.0.18) ----
+//
+// v3 runs phase 4 for every response, as 2.x does: under
+// SecResponseBodyAccess Off, or for a Content-Type that
+// SecResponseBodyMimeType does not list, the body is not kept and
+// RESPONSE_BODY stays empty, but the rules of the phase still run.
+
+/// Phase-4 rules of which only rule 5 reads the body.
+const PHASE4_RULES: &str = r#"
+SecRuleEngine On
+SecResponseBodyAccess On
+SecResponseBodyMimeType text/plain
+SecRule RESPONSE_BODY "@contains secret" "id:5,phase:4,deny,status:403"
+SecRule RESPONSE_HEADERS:X-Leak "@streq yes" "id:7,phase:4,deny,status:403"
+"#;
+
+/// A `text/plain` response NOTIFY of `body` (coded `ce`), with
+/// `x-leak: yes` when `leak`.
+fn plain_resp(body: &[u8], ce: &str, ct: &str, leak: bool) -> Request {
+    let mut r = coded(body, ce);
+    r.fields.insert("content-type".into(), Value::Str(ct.into()));
+    if leak {
+        r.headers.insert("x-leak".into(), vec!["yes".into()]);
+    }
+    r
+}
+
+/// The two ways a body leaves the scope of phase 4: access off, or a
+/// Content-Type outside the list.
+fn out_of_scope() -> [(&'static str, CrsWaf, &'static str); 2] {
+    let off = PHASE4_RULES.replace("SecResponseBodyAccess On", "SecResponseBodyAccess Off");
+    assert_ne!(off, PHASE4_RULES);
+    [
+        ("access off", waf(&[("resp", &off)], None), "text/plain"),
+        ("mime mismatch", waf(&[("resp", PHASE4_RULES)], None), "image/png"),
+    ]
+}
+
+#[tokio::test]
+async fn phase4_runs_for_a_body_out_of_scope() {
+    // in scope: both rules fire
+    let w = waf(&[("resp", PHASE4_RULES)], None);
+    let d = w.handle(&plain_resp(b"a secret", "", "text/plain", false)).await;
+    assert_eq!((d.action.as_str(), var(&d, "waf_rules")), ("deny", Some("5")));
+    let d = w.handle(&plain_resp(b"benign", "", "text/plain", true)).await;
+    assert_eq!((d.action.as_str(), var(&d, "waf_rules")), ("deny", Some("7")));
+    for (what, w, ct) in out_of_scope() {
+        // a rule that does not read the body still fires, as in v3
+        let d = w.handle(&plain_resp(b"benign", "", ct, true)).await;
+        assert_eq!((d.action.as_str(), d.status, var(&d, "waf_rules")),
+                   ("deny", Some(403), Some("7")), "{what}");
+        // the body is not seen
+        let a = w.handle(&plain_resp(b"a secret", "", ct, false)).await;
+        assert_eq!(shape(&a), ("allow", None, None, Some(0), None), "{what}");
+    }
+}
+
+#[tokio::test]
+async fn a_body_out_of_scope_is_not_decoded() {
+    // v3 never reads such a body: no own 403 for one that does not
+    // decode, no waf_decode for one past the cap
+    let p = page(16384, Some(1000));
+    for (what, mut w, ct) in out_of_scope() {
+        for wire in [b"not gzip at all".to_vec(), gz(&p)[..100].to_vec()] {
+            let a = w.handle(&plain_resp(&wire, "gzip", ct, false)).await;
+            assert_eq!(shape(&a), ("allow", None, None, Some(0), None), "{what}");
+        }
+        w.max_decoded = 4096;
+        let a = w.handle(&plain_resp(&gz(&p), "gzip", ct, false)).await;
+        assert_eq!(shape(&a), ("allow", None, None, Some(0), None), "{what}");
+        assert_eq!(var(&a, "waf_decode"), None, "{what}");
+        // phase 4 still runs
+        let d = w.handle(&plain_resp(b"not gzip at all", "gzip", ct, true)).await;
+        assert_eq!((d.action.as_str(), var(&d, "waf_rules")), ("deny", Some("7")), "{what}");
+    }
+    // in scope the same bodies keep their own 403 and the capped mark
+    let mut w = waf(&[("resp", PHASE4_RULES)], None);
+    let d = w.handle(&plain_resp(b"not gzip at all", "gzip", "text/plain", false)).await;
+    assert_eq!((d.action.as_str(), d.status), ("deny", Some(403)));
+    assert!(d.reason.as_deref().unwrap_or("").starts_with("crs-waf: undecodable"),
+            "{:?}", d.reason);
+    w.max_decoded = 4096;
+    let d = w.handle(&plain_resp(&gz(&p), "gzip", "text/plain", false)).await;
+    assert_eq!((var(&d, "waf_rules"), var(&d, "waf_decode")), (Some("5"), Some("capped")));
 }
