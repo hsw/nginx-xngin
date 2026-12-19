@@ -92,16 +92,17 @@ mod tests {
             rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         let ca_key = rcgen::KeyPair::generate().unwrap();
         let ca = ca_params.self_signed(&ca_key).unwrap();
+        let issuer = rcgen::Issuer::from_params(&ca_params, &ca_key);
 
         let srv_params =
             rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
         let srv_key = rcgen::KeyPair::generate().unwrap();
-        let srv = srv_params.signed_by(&srv_key, &ca, &ca_key).unwrap();
+        let srv = srv_params.signed_by(&srv_key, &issuer).unwrap();
 
         let cli_params =
             rcgen::CertificateParams::new(vec!["engine".into()]).unwrap();
         let cli_key = rcgen::KeyPair::generate().unwrap();
-        let cli = cli_params.signed_by(&cli_key, &ca, &ca_key).unwrap();
+        let cli = cli_params.signed_by(&cli_key, &issuer).unwrap();
 
         Pems {
             ca: ca.pem(),
