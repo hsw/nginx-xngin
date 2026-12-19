@@ -5,6 +5,7 @@ responses (phases 3+4), and the `--events` audit log: one ModSecurity
 v3 JSON record per relevant decision, one record per line, rotated on
 SIGHUP, written out in full on an ordered stop."""
 
+import gzip
 import http.client
 import json
 import os
@@ -42,6 +43,8 @@ SecRule REQUEST_HEADERS:X-Mark "@streq yes" \\
     "id:1003,phase:1,pass,log,msg:'marked request'"
 SecRule RESPONSE_BODY "@contains SECRET-LEAK" \\
     "id:1004,phase:4,deny,status:403,msg:'leak in response'"
+SecRule RESPONSE_STATUS "@streq 500" \\
+    "id:1005,phase:3,deny,status:502,msg:'upstream error'"
 """
 
 # the key order of a record, level by level (the docs' field table);
@@ -120,17 +123,19 @@ def _confs(tmp_path):
     return args
 
 
-def _start(stack, tmp_path, binary, be=None, events="default", wrap=()):
+def _start(stack, tmp_path, binary, be=None, events="default", wrap=(),
+           blocks="", extra=()):
     """nginx with crs_waf: location / (the stack's, proxied to its echo
     backend) runs profile `enforce` with request bodies inspected;
     /detect/ runs `detect`; /r/ (with `be`, a resp_tap_util.Backend)
     holds text/plain responses for profile `enforce`. `events`: the
     --events argument ("default": events.jsonl in tmp_path), None for
-    no --events. `wrap`: argv in front of the agent's. (stack, the
-    events path or None)"""
+    no --events. `wrap`: argv in front of the agent's. `blocks`: more
+    location blocks. `extra`: more agent args. (stack, the events path
+    or None)"""
     ev = tmp_path / "events.jsonl" if events == "default" else events
     ev_args = () if ev is None else ("--events", str(ev))
-    blocks = """location /detect/ { xngin_enable on; xngin_group waf;
+    blocks += """location /detect/ { xngin_enable on; xngin_group waf;
         xngin_var waf_profile "detect";
         proxy_pass http://backend; }
 """
@@ -142,7 +147,7 @@ def _start(stack, tmp_path, binary, be=None, events="default", wrap=()):
 """
     s = stack(agents_rules=[ALLOW],
               go_agent=[*wrap, binary, "--listen", "{listen}",
-                        *_confs(tmp_path), *ev_args],
+                        *_confs(tmp_path), *ev_args, *extra],
               loc_extra=('xngin_var waf_profile "enforce";\n'
                          "            xngin_body_inspect on; "
                          "xngin_body_max 1m;"),
@@ -328,6 +333,81 @@ def test_request_records(stack, tmp_path, crs_waf_bin):
     assert len({t["unique_id"] for t in _records(ev, 4, 0)}) == 4
 
 
+# a 1 KB inspection window that passes a longer body on, cut short
+CUT = """location /cut-{p}/ {{ xngin_enable on; xngin_group waf;
+        xngin_var waf_profile "{p}";
+        xngin_body_inspect on; xngin_body_max 1k;
+        xngin_body_uninspectable pass;
+        proxy_pass http://backend; }}
+"""
+
+
+def test_truncated_body_denied_only_when_enforced(stack, tmp_path,
+                                                  crs_waf_bin):
+    """a body over xngin_body_max reaches crs_waf cut short (pass): the
+    `enforce` profile denies it with crs_waf's own 403, the DetectionOnly
+    one lets it through and records the allow with that 403's reason,
+    a match in the prefix included"""
+    s, ev = _start(stack, tmp_path, crs_waf_bin,
+                   blocks=CUT.format(p="enforce") + CUT.format(p="detect"))
+    form = {"Content-Type": "application/x-www-form-urlencoded"}
+    pad = b"&pad=" + b"x" * 4000
+    st, _ = _req(s, "/cut-enforce/", "POST", headers=form,
+                 body=b"a=benign" + pad)
+    assert st == 403
+    t = _settled(ev, 1)[0]
+    assert t["is_interrupted"] is True, t
+    assert t["response"] == {"http_code": 403}, t
+    assert t["crs_waf"] == {"profile": "enforce", "stream": "request",
+                            "score": 0,
+                            "reason": "crs-waf: request body truncated"}, t
+    st, body = _req(s, "/cut-detect/", "POST", headers=form,
+                    body=b"a=benign" + pad)
+    assert st == 200, body
+    st, body = _req(s, "/cut-detect/", "POST", headers=form,
+                    body=b"q=attack-in-prefix" + pad)
+    assert st == 200, body
+    benign, hit = _settled(ev, 3)[1:]
+    for t in (benign, hit):
+        assert t["is_interrupted"] is False, t
+        assert t["producer"]["secrules_engine"] == "DetectionOnly", t
+        assert t["response"] == {"http_code": 0}, t
+        assert t["crs_waf"] == {"profile": "detect", "stream": "request",
+                                "score": 0,
+                                "reason": "crs-waf: request body truncated"}, t
+    assert benign["messages"] == [], benign
+    assert _rules(hit) == ["1001"], hit
+
+
+@pytest.mark.parametrize("decode", [True, False],
+                         ids=["decode", "wire-bytes"])
+def test_coded_request_body(stack, tmp_path, crs_waf_bin, decode):
+    """a gzip-coded form POST (xngin_body_inspect on) with an attack in
+    `q`: --decode-request-body hands phase 2 the decoded body, which
+    rule 1001 denies; without it phase 2 sees the wire bytes, as v3
+    behind nginx does, and the request passes"""
+    s, ev = _start(stack, tmp_path, crs_waf_bin,
+                   extra=("--decode-request-body",) if decode else ())
+    form = {"Content-Type": "application/x-www-form-urlencoded",
+            "Content-Encoding": "gzip"}
+    st, body = _req(s, "/", "POST", headers=form,
+                    body=gzip.compress(b"a=1&q=attack-in-gzip"))
+    if not decode:
+        assert st == 200, body
+        # nothing matched the wire bytes: no record
+        _settled(ev, 0)
+        return
+    assert st == 403, body
+    t = _settled(ev, 1)[0]
+    assert _rules(t) == ["1001"], t
+    assert t["messages"][0]["details"]["data"] == "q=attack-in-gzip", t
+    st, body = _req(s, "/", "POST", headers=form,
+                    body=gzip.compress(b"a=1&q=benign"))
+    assert st == 200, body
+    # the benign one adds no record
+    _settled(ev, 1)
+
+
 def test_response_records(stack, tmp_path, crs_waf_bin):
     """a held response denied by a phase-4 rule: its record holds the
     phase-4 message only (the request's phase-1 match is in the
@@ -379,6 +459,30 @@ def test_response_records(stack, tmp_path, crs_waf_bin):
     assert clean["crs_waf"]["stream"] == "request", clean
     assert clean["request"]["uri"] == "/r/clean"
     assert clean["unique_id"] != req["unique_id"]
+
+
+def test_response_status_rule(stack, tmp_path, crs_waf_bin):
+    """the response NOTIFY's status reaches RESPONSE_STATUS: a held
+    upstream 500 is replaced by the deny of a phase-3 status rule, a 200
+    of the same route passes"""
+    page = {"headers": {"Content-Type": "text/plain"},
+            "body": b"nothing here\n"}
+    be = Backend({"/err": dict(page, status=500), "/ok": page})
+    try:
+        s, ev = _start(stack, tmp_path, crs_waf_bin, be=be)
+        st, body = _req(s, "/r/err")
+        assert st == 502 and b"nothing here" not in body, (st, body)
+        res = _settled(ev, 1)[0]
+        st, body = _req(s, "/r/ok")
+        assert st == 200 and body == b"nothing here\n", (st, body)
+        _settled(ev, 1)
+    finally:
+        be.close()
+    assert res["crs_waf"] == {"profile": "enforce", "stream": "response",
+                              "score": 0, "phase": 3}, res
+    assert _rules(res) == ["1005"], res
+    assert res["is_interrupted"] is True, res
+    assert res["response"]["http_code"] == 502, res
 
 
 @pytest.mark.parametrize("sig", [signal.SIGHUP, signal.SIGTERM],

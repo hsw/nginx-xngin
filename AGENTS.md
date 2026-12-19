@@ -37,7 +37,8 @@
   `#[path]`), `tests/server_stats.rs` (`ServerStats` through a real
   `Server::listen`), shared fixtures in `tests/common/` (`tls.rs`:
   throwaway CA + client config; `listen.rs`: `Server::listen` on a
-  temp socket, XNAP handshake)
+  temp socket, XNAP handshake; `crs.rs`: the crs_waf crates' CRS-shaped
+  rule set and POSTs)
 - `test/harness/` — Python ref codec (`xnap.py`), scriptable `stub_agent.py`,
   `stacklib.py` test stack, codec unit tests, upstream responders
   `fcgi_backend.py` (FastCGI) and `scgi_backend.py` (SCGI/uwsgi, over
@@ -1115,9 +1116,45 @@ python3 -m pytest test/cases -q
   `no_audit_log == true` needs `noauditlog` before a later `log`, so a
   relevance test builds that pair. A `block` with no `SecDefaultAction`
   for its phase denies (v3: passes); CRS v4 sets defaults for phases
-  1-2 only, so its response rules deny per rule. `anomaly_score()`
-  reads `TX:anomaly_score`, which CRS v4 fills in phase 5 only: 0
-  under crs_waf.
+  1-2 only, so its response rules deny per rule. The library's
+  `anomaly_score()` reads `TX:anomaly_score`, which CRS v4 fills in
+  phase 5 only (crs_waf runs no phase 5): crs_waf's score is
+  `events::score_of` — `TX:blocking_inbound_anomaly_score` for
+  phases 1-2 / request streams, `..._outbound_...` for 3-4 /
+  response streams, `anomaly_score()` only when the CRS var is absent.
+  Other 0.19 facts crs_waf relies on: `RESPONSE_PROTOCOL` resolves
+  nothing (a rule on it never matches; `waf::response_protocol` is
+  pinned by a unit test); `append_*_body` drops a body under
+  `SecRequestBodyAccess`/`SecResponseBodyAccess Off` or a response
+  `Content-Type` outside `SecResponseBodyMimeType` (the last header),
+  but phase 4 still runs (as libmodsecurity v3.0.18 and 2.x; up to
+  v3.0.17 it did not), and `SecRequestBodyLimit` counts the appended
+  (decoded) bytes; `engine_mode()` honours a `ctl:ruleEngine` of a
+  rule run so far, so read it after the phase that may set it;
+  transaction controls are private with no getter, so whether a
+  phase-1 `ctl:requestBodyAccess` ran is invisible to
+  `keeps_request_body`: it reads the static `SecRequestBodyAccess` or,
+  under Off, a phase-1 rule carrying `ctl:requestBodyAccess=On`
+  (`rules_for_phase` + `on_match.control_ops`), and fails closed.
+  The `allow` in force is private too (set only under On, it ends its
+  phase; plain `allow` skips every later phase but logging,
+  `allow:request` phases 1-2, `allow:phase` none; no intervention):
+  `waf::allowed` infers it from the last `matched_rules()` id looked up
+  in the ruleset (a chain's starter holds the allow) and its last
+  disruptive action, and fails closed on a duplicate id or an id-less
+  rule carrying `ctl:ruleEngine` (id-less rules never reach
+  `matched_rules()`). A body-side own 403 waived before phase 2/4
+  (mode not On) is still due when that phase enforced:
+  `waf::enforced_in` = `engine_mode()` On after it, or a matched id
+  whose rule (or chain link: links act under the starter's id) in that
+  phase carries `ctl:ruleEngine=On` (a later ctl may switch back), or
+  any id-less such rule there (fail closed). Neither the allow nor
+  `engine_mode()` after phase 1 may waive the `headers-truncated`
+  403: the trim drops the headers the client picks, so phase 1
+  decided on a head it shaped;
+  `waf::head_enforced` reads the static `ruleset().engine_mode()`
+  (DetectionOnly counts as On when a phase-1/2 rule carries
+  `ctl:ruleEngine=On`).
 - A `body-stream` VERDICT goes out WITHOUT FIN — FIN means no more
   frames on the stream (SPEC §3.3); the SDKs put `LAST|FIN` on the last
   BODY frame. `stub_agent.py` does the same (`verdict_fin`,
