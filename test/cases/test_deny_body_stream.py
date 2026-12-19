@@ -826,17 +826,22 @@ def _res_live_stack(stack, raw_backend, path, handler, behavior,
                  loglevel="info", loc_blocks=RES_BLOCKS + blocks).start()
 
 
-def _page_then_next(s, path, gate=None, secs=8.0):
+def _page_then_next(s, path, gate=None, secs=8.0, stream_gate=None):
     """GET *path* and a pipelined /next on one conn: the deny answers
     the first (none of the upstream's bytes or headers), the conn then
     serves the second.  *gate* (the backend's) opens once the early
-    verdict is out.  Returns the deny's (status, headers, body)"""
+    response verdict is out (request allow, then the deny: two
+    verdicts).  *stream_gate* holds the page's later frames until that
+    body gate opens, so a slow stats poll cannot let the page finish
+    first.  Returns the deny's (status, headers, body)"""
     c = socket.create_connection(("127.0.0.1", s.listen_port), timeout=3)
     c.sendall(b"GET " + path.encode() + b" HTTP/1.1\r\nHost: a\r\n\r\n"
               b"GET /next HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
     if gate is not None:
-        _verdict_sent(s)
+        _verdict_sent(s, 2)
         gate.set()
+        if stream_gate is not None:
+            open(stream_gate, "w").close()
     buf = _read_all(c, secs)
     c.close()
     assert b"zzzz" not in buf
@@ -1066,7 +1071,7 @@ DIES_HEAD = (b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
 
 def _gated(head, pieces, gap):
     """slow_handler whose *pieces* wait for .gate: the test sets it once
-    the early page verdict is out (_verdict_sent), so the body never
+    the early page verdict is out (_verdict_sent n=2), so the body never
     races the verdict"""
     gate = threading.Event()
 
@@ -1084,9 +1089,10 @@ def _gated(head, pieces, gap):
 def _dying_upstream(how):
     """DIES_HEAD, then (once .gate is set: the early page verdict is
     out) 10000 of the 40000 declared bytes, then the upstream dies: a
-    FIN short of the end (close) or a reset.  .died is the
-    time.monotonic() of the death"""
+    FIN short of the end (close) or a reset.  .dead is set after the
+    socket is closed"""
     gate = threading.Event()
+    dead = threading.Event()
 
     def h(c, _req):
         c.sendall(DIES_HEAD)
@@ -1096,9 +1102,13 @@ def _dying_upstream(how):
             time.sleep(0.2)     # a reset discards what nginx has not read
             c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
                          struct.pack("ii", 1, 0))
-        h.died = time.monotonic()
-        # the backend closes the socket on return
-    h.died = None
+        try:
+            c.close()
+        except OSError:
+            pass
+        dead.set()
+        # RawBackend closes the socket again on return
+    h.dead = dead
     h.gate = gate
     return h
 
@@ -1115,36 +1125,50 @@ def _page_ends(behavior, ends):
 @pytest.mark.parametrize("fail", ["close", "open"])
 @pytest.mark.parametrize("ends", ["page", "no-last", "abort"])
 @pytest.mark.parametrize("how", ["close", "reset"])
-def test_res_page_due_upstream_dies_mid_hold(stack, raw_backend, how, ends,
-                                             fail):
+def test_res_page_due_upstream_dies_mid_hold(stack, raw_backend, tmp_path,
+                                             how, ends, fail):
     """an early deny page, then the upstream dies mid-body while the
-    page is still due (its frames 700 ms apart): the death neither
-    fails the page nor answers the 503.  The page answers once it
-    completes; a page that then fails (no LAST, ABORT) answers the
+    page is still due (later frames wait on stream_gate): the death
+    neither fails the page nor answers the 503.  The page answers once
+    it completes; a page that then fails (no LAST, ABORT) answers the
     bare deny status.  None of the upstream's bytes or headers"""
     h = _dying_upstream(how)
     be = raw_backend({"/r/d": h})
+    # later frames wait on stream_gate, so the step timer must outlast
+    # a slow verdict poll plus the upstream death
     blocks = xloc("/r/", f"proxy_pass http://{be.addr};",
-                  extra=f"xngin_fail {fail};", timeout="1500ms")
+                  extra=f"xngin_fail {fail};", timeout="10s")
+    stream_gate = tmp_path / "page-go"
     behavior = _page_ends({"stream_body_size": PAGE_LEN,
-                           "stream_gap_ms": 700}, ends)
+                           "stream_gate": str(stream_gate)}, ends)
     s = stack(agents_rules=[_res_rules(behavior, early=True)],
               loglevel="info", loc_blocks=RES_BLOCKS + blocks).start()
-    c = socket.create_connection(("127.0.0.1", s.listen_port), timeout=6)
+    c = socket.create_connection(("127.0.0.1", s.listen_port), timeout=15)
     c.sendall(b"GET /r/d HTTP/1.1\r\nHost: a\r\n\r\n")
-    _verdict_sent(s)
+    # request allow, then the response deny: the page is due
+    _verdict_sent(s, 2)
     h.gate.set()
+    assert h.dead.wait(5), "the upstream did not die"
+    if how == "close":
+        died = "upstream prematurely closed"
+    else:
+        died = "reset by peer"
+    log = stacklib.poll(s.error_log, lambda t: died in t, 3.0)
+    assert died in log, log
+    # death did not answer: the page is still due
+    c.settimeout(0.2)
+    try:
+        early = c.recv(65536)
+    except socket.timeout:
+        early = None
+    finally:
+        c.settimeout(15)
+    assert not early, f"answered while the page was still due: {early[:200]!r}"
+    open(stream_gate, "w").close()
     got = _read_resp(c)
-    answered = time.monotonic()
     c.close()
     assert got is not None, "no answer"
     st, hl, body = got
-    assert h.died is not None and h.died < answered, \
-        "the upstream did not die before the answer"
-    if how == "close":
-        assert "upstream prematurely closed" in s.error_log()
-    else:
-        assert "reset by peer" in s.error_log()
     assert st == 403, (st, body[:300])
     assert "x-upstream-secret" not in hl, hl
     assert b"zzzz" not in body
@@ -1170,8 +1194,8 @@ CHUNKED_HEAD = (b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
 @pytest.mark.parametrize("fail", ["close", "open"])
 @pytest.mark.parametrize("ends", ["page", "no-last"])
 @pytest.mark.parametrize("up", ["ends-first", "live"])
-def test_res_page_due_held_body_over_cap(stack, raw_backend, up, ends,
-                                         fail):
+def test_res_page_due_held_body_over_cap(stack, raw_backend, tmp_path, up,
+                                         ends, fail):
     """an early deny page while the held body (chunked: an undeclared
     length is held up to the cap) goes over xngin_res_body_max: the hold
     swallows the rest and the page answers, or the bare deny status when
@@ -1181,15 +1205,20 @@ def test_res_page_due_held_body_over_cap(stack, raw_backend, up, ends,
     sending (live); either way the conn serves the next request"""
     # the body starts once the early verdict is out; from then: over
     # the cap at the third piece, the page's LAST at 0.8 s, its timeout
-    # (no LAST) at 1.8 s; a live upstream sends until 2.4 s
+    # (no LAST) 5 s after the last frame; a live upstream sends until 2.4 s
     pieces = [chunk(b"z" * 30000)] * 16 + [b"0\r\n\r\n"]
     gap = 0.005 if up == "ends-first" else 0.15
     h = _gated(CHUNKED_HEAD, pieces, gap)
+    stream_gate = tmp_path / "page-go"
     behavior = _page_ends({"stream_body_size": PAGE_LEN,
-                           "stream_gap_ms": 400}, ends)
+                           "stream_gap_ms": 400,
+                           "stream_gate": str(stream_gate)}, ends)
+    # stream_gate holds later frames until the body starts: the step
+    # timer must outlast a slow verdict poll (no-LAST still fails
+    # once the frames resume and then stall)
     s = _res_live_stack(stack, raw_backend, "/r/oc", h, behavior,
-                        extra=f"xngin_fail {fail};", timeout="1s")
-    resp = _page_then_next(s, "/r/oc", gate=h.gate)
+                        extra=f"xngin_fail {fail};", timeout="5s")
+    resp = _page_then_next(s, "/r/oc", gate=h.gate, stream_gate=stream_gate)
     _page_or_bare(s, resp, ends, "timeout")
     _no_alerts(s)
 
@@ -1463,7 +1492,7 @@ def test_deny_page_held_once(stack):
 
 
 @pytest.mark.parametrize("cap", ["64k", "64m"])
-def test_res_page_due_original_not_held(stack, raw_backend, cap):
+def test_res_page_due_original_not_held(stack, raw_backend, tmp_path, cap):
     """an early deny page while a large original arrives (chunked: an
     undeclared length is held up to the cap; the page's frames 400 ms
     apart, so the upstream is done before the page).  None of the
@@ -1473,13 +1502,16 @@ def test_res_page_due_original_not_held(stack, raw_backend, cap):
     no release.  The page answers and the conn serves the next request"""
     pieces = [chunk(b"z" * (1 << 20))] * (BIG_ORIG >> 20) + [b"0\r\n\r\n"]
     h = _gated(CHUNKED_HEAD, pieces, 0)
-    behavior = {"stream_body_size": PAGE_LEN, "stream_gap_ms": 400}
+    stream_gate = tmp_path / "page-go"
+    behavior = {"stream_body_size": PAGE_LEN, "stream_gap_ms": 400,
+                "stream_gate": str(stream_gate)}
     s = _res_live_stack(stack, raw_backend, "/r/big", h, behavior,
-                        extra="xngin_res_oversize fail;", timeout="3s",
+                        extra="xngin_res_oversize fail;", timeout="10s",
                         res_max=cap)
     pid = worker_pid(s)
     base = _hwm_reset(pid)
-    resp = _page_then_next(s, "/r/big", gate=h.gate, secs=10.0)
+    resp = _page_then_next(s, "/r/big", gate=h.gate, secs=10.0,
+                           stream_gate=stream_gate)
     _page_or_bare(s, resp, "page", "")
     _grown_under(pid, base, BIG_ORIG // 4,
                  f"a {BIG_ORIG >> 20} MiB denied original")
@@ -1608,15 +1640,22 @@ def test_res_deny_page_not_in_proxy_cache(stack, raw_backend, tmp_path,
     else:
         h = head
     be = raw_backend({"/r/c": h, "/o/c": head})
-    blocks = (xloc("/r/", cache + f"proxy_pass http://{be.addr};")
+    blocks = (xloc("/r/", cache + f"proxy_pass http://{be.addr};",
+                   timeout="10s")
               + f"location /o/ {{ {cache} proxy_pass http://{be.addr}; }}\n")
+    stream_gate = tmp_path / "page-go"
     behavior = {"stream_body_size": PAGE_LEN}
+    if when == "early":
+        # hold later frames until the rest of the body is released, so
+        # a slow verdict poll cannot finish the page first
+        behavior["stream_gate"] = str(stream_gate)
     s = stack(agents_rules=[_res_rules(behavior, early=when == "early")],
               loglevel="info", loc_blocks=RES_BLOCKS + blocks,
               main_extra=f"proxy_cache_path {tmp_path}/cache "
                          "keys_zone=dc:1m;").start()
     if when == "early":
-        st, hl, body = _page_then_next(s, "/r/c", gate=h.gate)
+        st, hl, body = _page_then_next(s, "/r/c", gate=h.gate,
+                                       stream_gate=stream_gate)
         assert hl.get("content-type") == [CTYPE], hl
     else:
         st, hdrs, body = s.request("/r/c")
