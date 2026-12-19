@@ -44,7 +44,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with: { python-version: '3.12' }
       - uses: actions/setup-go@v6
         with: { go-version-file: agents/go/go.mod, cache: false }
@@ -70,7 +70,7 @@ jobs:
       XNGIN_FAILED_LOGS: ${{ github.workspace }}/failed-test-logs
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with: { python-version: '3.12' }
       - uses: actions/setup-go@v6
         with: { go-version-file: agents/go/go.mod, cache: true,
@@ -148,7 +148,7 @@ jobs:
       XNGIN_REQUIRE_CARGO: "1"
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with: { python-version: '3.12' }
       - uses: actions/setup-go@v6
         with: { go-version-file: agents/go/go.mod, cache: true,
@@ -208,7 +208,7 @@ jobs:
       XNGIN_REQUIRE_CARGO: "1"
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with: { python-version: '3.12' }
       - uses: actions/setup-go@v6
         with: { go-version-file: agents/go/go.mod, cache: true,
@@ -313,7 +313,7 @@ jobs:
       XNGIN_FAILED_LOGS: ${{ github.workspace }}/failed-test-logs
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with: { python-version: '3.12' }
       - uses: actions/setup-go@v6
         with: { go-version-file: agents/go/go.mod, cache: true,
@@ -480,7 +480,7 @@ jobs:
       XNGIN_FAILED_LOGS: ${{ github.workspace }}/failed-test-logs
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with: { python-version: '3.12' }
       # Go: AWS-LC codegen on a cache miss, and the suite builds the
       # Go example agents
