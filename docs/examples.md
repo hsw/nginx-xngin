@@ -458,7 +458,7 @@ is left out, never written empty. All fields are under `transaction`:
 | `crs_waf.stream` | `request` (phases 1 and 2) or `response` (phases 3 and 4) | never |
 | `crs_waf.score` | `TX:anomaly_score` when the record was made: what a rule verdict's `score` carries (crs_waf's own 403s send none) | never |
 | `crs_waf.phase` | the phase (1 to 4) of the rule that denied or redirected | the verdict is not a rule's |
-| `crs_waf.reason` | crs_waf's own deny reason: `crs-waf: request body truncated`, or `crs-waf: ` and the error for a response body it cannot decode | the verdict is not crs_waf's own deny |
+| `crs_waf.reason` | crs_waf's own deny reason: `crs-waf: request headers truncated`, `crs-waf: request body truncated`, or `crs-waf: ` and the error for a response body it cannot decode | the verdict is not crs_waf's own deny |
 
 How the record differs from ModSecurity v3's:
 
@@ -487,17 +487,20 @@ in a `SecAuditEngine RelevantOnly` audit log:
   `On` writes the record, `Off` drops it, `RelevantOnly` keeps the
   rule below;
 - otherwise, a decision gets a record when the verdict is not `allow`
-  (a rule's deny or redirect, or crs_waf's own 403 for a request body
-  it did not get in full, `body-truncated`, when the request's profile
-  resolves, or for a response body it cannot decode), or when a
+  (a rule's deny or redirect, or crs_waf's own 403 for request headers
+  or a request body it did not get in full, `headers-truncated` or
+  `body-truncated`, when the request's profile resolves, or for a
+  response body it cannot decode), or when a
   message in scope is not marked `noauditlog`. v3 tells a relevant
   transaction by its response status (`SecAuditLogRelevantStatus`,
   which zentinel-modsec skips); the verdict stands in for it, a tap's
   or an async step's deny too, though it is not enforced;
 - crs_waf's own 500s (no profile, an unknown profile, a phase error)
   get none: they are configuration or engine errors, and the verdict's
-  reason names them. So does the 403 for a truncated body whose
-  profile does not resolve, which has no profile to name.
+  reason names them. So does the 403 for a truncated body, or for
+  truncated headers of a request with a body, whose profile does not
+  resolve, which has no profile to name (truncated headers without a
+  body and such a profile get the 500).
 
 `SecAuditEngine`, `SecAuditLog`, `SecAuditLogParts` and the other
 `SecAudit*` directives in a profile do nothing: zentinel-modsec skips

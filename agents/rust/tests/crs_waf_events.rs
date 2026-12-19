@@ -1042,6 +1042,27 @@ async fn own_403_for_a_truncated_body_is_recorded() {
 }
 
 #[tokio::test]
+async fn own_403_for_truncated_headers_is_recorded() {
+    let (w, rx) = audited(TAGGED);
+    let mut r = bare_req("/x");
+    r.headers_truncated = true;
+    r.body_truncated = true;
+    let e = w.early_verdict(&r).await.expect("truncated denies early");
+    assert_eq!(e.reason.as_deref(), Some("crs-waf: request headers truncated"));
+    let h = w.handle(&r).await;
+    assert_eq!(h.status, Some(403));
+    assert_eq!(h.reason.as_deref(), Some("crs-waf: request headers truncated"));
+    let recs = records(&rx);
+    assert_eq!(recs.len(), 2, "{recs:?}");
+    for rec in &recs {
+        let t = &parse(rec)["transaction"];
+        assert_eq!(t["is_interrupted"], true);
+        assert_eq!(t["response"]["http_code"], 403);
+        assert_eq!(t["crs_waf"]["reason"], "crs-waf: request headers truncated");
+    }
+}
+
+#[tokio::test]
 async fn own_403_for_an_undecodable_response_is_recorded() {
     let (w, rx) = audited(RESP);
     let mut r = resp_req(b"not gzip at all");
