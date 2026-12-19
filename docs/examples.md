@@ -317,7 +317,8 @@ Notes:
   A var naming an unloaded profile is denied 500 likewise.
 - The verdict carries `vars` `waf_profile` + `waf_rules` (matched rule
   ids), `waf_decode=capped` on an allow or rule verdict for a response
-  body cut at the decode cap, and `score` (accumulated anomaly score) — under
+  body cut at the decode cap, and `score` (`TX:anomaly_score`; 0 with
+  stock CRS v4, see the last note) — under
   `SecRuleEngine DetectionOnly` requests are allowed but `waf_rules`
   still lists what would have fired.
 - Response bodies arrive as wire bytes; the agent decodes
@@ -336,9 +337,266 @@ Notes:
 - Request bodies are scanned as received: a coded upload
   (`Content-Encoding: gzip` and the like) is not decoded, so phase-2
   rules see the compressed bytes (a known limitation).
-- `zentinel-modsec` is young; its measured CRS gaps (a handful of inert
-  operators, `XML:` targets flattened) are documented in its README —
-  read them before relying on it for a boundary that matters.
+- `zentinel-modsec` (0.19) is young. Its gaps (operators that parse
+  but never match, such as `@rbl`, `@geoLookup` and `@inspectFile`; no
+  XPath: `XML:` targets resolve against the flattened body) are listed
+  in its README, and where it differs from ModSecurity v3 on purpose in
+  its `docs/v3-compatibility.md`. Read both before relying on it for a
+  boundary that matters. crs_waf prints none of the library's load
+  warnings (unknown or skipped directives, a `SecRuleUpdateActionById`
+  that takes a rule's blocking away, operators it cannot compile): the
+  library's own CLI shows them (`zentinel-modsec check --rules
+  PROFILE.conf`). Two of the gaps show with stock CRS v4:
+  - a `block` with no `SecDefaultAction` for its phase denies, where
+    v3 passes. CRS's `crs-setup.conf` sets the defaults for phases 1
+    and 2 only, so a RESPONSE-95x rule denies on its own match
+    (`waf_rules` names the rule, e.g. 951230, not the outbound score
+    rule 959100), even one whose score stays below the outbound
+    threshold. With `xngin_response on`, set the defaults for phases 3
+    and 4 too, after the `crs-setup.conf` `Include`:
+    `SecDefaultAction "phase:3,log,auditlog,pass"` and
+    `SecDefaultAction "phase:4,log,auditlog,pass"`. A response rule's
+    `block` then only scores, and the outbound evaluation (959100,
+    an explicit `deny`) decides, as in v3;
+  - CRS v4 fills `TX:anomaly_score` only in phase 5, which crs_waf
+    does not run, so `score` is 0. The reason of a 949110 deny carries
+    the inbound score: `Inbound Anomaly Score Exceeded (Total Score: N)`.
+
+### Audit log (`--events`)
+
+`--events PATH` makes crs_waf write one JSON line per relevant
+decision, in the shape of a ModSecurity v3 JSON audit-log record, as
+leak_watch's events (§11) are: a log pipeline that takes
+ModSecurity's records takes these too. `-` writes to stdout. Lines are
+appended; a file the agent creates gets mode 0640 (less the umask), an
+existing one keeps its mode. A path that cannot be opened fails the
+start with one line on stderr (`crs_waf: PATH: reason`, exit 1) before
+the agent listens. The rulesets and the `--tls-cert`/`--tls-key` pair
+load first, so a profile or a key pair that fails to load creates no
+file. A listen failure after that is one line too (`crs_waf: ADDR:
+reason`, exit 1); without `--events` it is Rust's `Error: reason`.
+
+```sh
+(cd agents/rust && cargo run --release --example crs_waf -- \
+    --listen unix:/run/xngin/crs-waf.sock \
+    --profile storefront=/etc/crs/storefront.conf \
+    --default-profile storefront \
+    --events /var/log/xngin/crs-waf.jsonl)
+```
+
+The record of `GET /?q=attack-xyz&n=1` denied by this rule (in a
+profile with `SecRuleEngine On` and
+`SecComponentSignature "e2e-rules/1.0"`):
+
+```
+SecRule ARGS:q "@contains attack" \
+    "id:1001,phase:2,deny,status:403,msg:'attack in q',\
+logdata:'q=%{MATCHED_VAR}',severity:2,rev:'3',ver:'e2e/1',\
+tag:'attack/q',tag:'e2e',maturity:9,accuracy:8"
+```
+
+Shown here indented; in the log it is one line:
+
+```json
+{"transaction":{
+  "client_ip":"127.0.0.1",
+  "time_stamp":"Sat Dec 19 12:07:29 2026",
+  "server_id":"web1",
+  "client_port":33170,
+  "host_ip":"0.0.0.0",
+  "host_port":80,
+  "unique_id":"18452-3071",
+  "is_interrupted":true,
+  "request":{"method":"GET","http_version":"1.1","hostname":"example.test","uri":"/?q=attack-xyz&n=1",
+    "headers":{"accept-encoding":"identity","host":"example.test","user-agent":"e2e","x-multi":"a"}},
+  "response":{"http_code":403},
+  "producer":{"modsecurity":"crs_waf 0.1.0","connector":"xngin","secrules_engine":"On","components":["e2e-rules/1.0"]},
+  "messages":[{"message":"attack in q","details":{
+    "match":"Matched variable `ARGS:q' (Value: `attack-xyz')",
+    "ruleId":"1001","rev":"3","ver":"e2e/1","tags":["attack/q","e2e"],
+    "data":"q=attack-xyz","severity":"2","maturity":"9","accuracy":"8"}}],
+  "crs_waf":{"profile":"enforce","stream":"request","score":0,"phase":2}}}
+```
+
+Keys come in the order shown, not sorted. A field crs_waf cannot know
+is left out, never written empty. All fields are under `transaction`:
+
+| field | value | absent when |
+|---|---|---|
+| `client_ip` | the client address (`src-ip`) | the client connected over a unix socket |
+| `time_stamp` | local time of the decision, in ctime's form as ModSecurity writes it (`%a %b %e %H:%M:%S %Y`: a day below 10 is padded with a space) | never |
+| `server_id` | the agent host's name, read from `/proc/sys/kernel/hostname` once at start | it cannot be read |
+| `client_port` | the client's port (`src-port`) | a unix-socket client; every response record (the `http-response` NOTIFY sends no port) |
+| `host_ip`, `host_port` | the address and port nginx took the connection on (`dst-ip`, `dst-port`), best effort: `0.0.0.0` on a wildcard `listen` | a unix-socket listener; every response record |
+| `unique_id` | the engine's `request-id`: the request record and the response record of one request carry the same one | never: without a `request-id` it is the id the library made for the transaction, which no other record shares |
+| `is_interrupted` | `true` when the verdict was not `allow` (a rule's deny or redirect, or crs_waf's own 403, below) and is enforced; `false` on a tap (`xngin_response async`) or an async request step (`xngin_mode async`), whose verdict never is | never |
+| `request.method`, `request.uri` | the request's method, and its URI with the query string as the NOTIFY sends it: the client's target (in a request record after a `rewrite` or an internal redirect, the current URI) | never (`GET` and `/` when not sent, what the rules then saw) |
+| `request.http_version` | the request's HTTP version, as the engine sends it | not sent |
+| `request.hostname` | the NOTIFY's `host`; in a response record, whose NOTIFY has none, the first `Host` in `req-headers` | not sent, or empty |
+| `request.headers` | the request headers nginx sent, names lowercased (as nginx sends them), a repeated name once with its values joined by `, ` (`cookie`: `; `): in a request record with names sorted (the SDK hands them over as a map, without their order); in a response record from `req-headers`, in the order nginx sent them | none sent |
+| `response.http_code` | when the verdict is not `allow` and is enforced, its status (403, a rule's `status:N`, a redirect's status); else in a response record the response's status (on a tap, the status the client got), in a request record `0` (no response yet) | never |
+| `response.headers` | response records only: the response headers nginx sent, names lowercased and sorted, a repeated name joined as in `request.headers`, then `Content-Type` and `Content-Length` from the NOTIFY's own fields when the headers lack them | a request record; nothing to write |
+| `producer.modsecurity` | `crs_waf` and its version | never |
+| `producer.connector` | `xngin` | never |
+| `producer.secrules_engine` | the transaction's engine mode: the profile's `SecRuleEngine`, or what a rule's `ctl:ruleEngine` set: `On`, `DetectionOnly` or `Off` | never |
+| `producer.components` | the profile's `SecComponentSignature`s (stock CRS: `OWASP_CRS/<version>`) | the profile has none |
+| `messages[]` | one entry per rule message in scope (see below) | never; `[]` when there is none (a record that `ctl:auditEngine=On` or crs_waf's own 403 made) |
+| `messages[].message` | the rule's `msg`, macros expanded, capped (below) | the rule has no `msg` |
+| `messages[].details.match` | ``Matched variable `VAR' (Value: `VALUE')``: the variable the rule matched (`ARGS:q`) and its value after the rule's transformations (`t:`), not as the client sent it, each capped; the first match the library kept for the rule | the library kept no match for the rule |
+| `messages[].details.ruleId`, `rev`, `ver`, `tags` | the rule's `id`, `rev`, `ver` and `tag`s | the rule has none |
+| `messages[].details.data` | the rule's `logdata`, macros expanded, capped | the rule has no `logdata` |
+| `messages[].details.severity`, `maturity`, `accuracy` | the rule's numbers, as strings (as v3 writes them) | the rule has none |
+| `crs_waf.profile` | the profile that ran | never |
+| `crs_waf.stream` | `request` (phases 1 and 2) or `response` (phases 3 and 4) | never |
+| `crs_waf.score` | `TX:anomaly_score` when the record was made: what a rule verdict's `score` carries (crs_waf's own 403s send none) | never |
+| `crs_waf.phase` | the phase (1 to 4) of the rule that denied or redirected | the verdict is not a rule's |
+| `crs_waf.reason` | crs_waf's own deny reason: `crs-waf: request body truncated`, or `crs-waf: ` and the error for a response body it cannot decode | the verdict is not crs_waf's own deny |
+
+How the record differs from ModSecurity v3's:
+
+- v3 writes one record per transaction. crs_waf runs the request and
+  a held or tapped response as two transactions, and writes up to two
+  records, joined by `unique_id`;
+- `secrules_engine` is `On`/`DetectionOnly`/`Off`, as leak_watch
+  writes it, where v3 writes `Enabled`/`DetectionOnly`/`Disabled`;
+- `match` names no operator: zentinel-modsec gives the matched
+  variable and value only. `details` keys come in another order than
+  v3's (JSON readers take them by name), and `components` is left out
+  when empty, where v3 writes `[]`;
+- never written, though a v3 record has them: `request.body`,
+  `response.body` (no body is written, whatever `ctl:auditLogParts`
+  says) and `details.file`, `lineNumber` and `reference`
+  (zentinel-modsec exposes no rule file or line);
+- `crs_waf` has no place in a ModSecurity record. A pipeline that
+  expects the record's fields only can drop it.
+
+### Which decisions get a record
+
+crs_waf keeps a decision the way ModSecurity v3 keeps a transaction
+in a `SecAuditEngine RelevantOnly` audit log:
+
+- a rule's `ctl:auditEngine` decides when one ran (the last one wins):
+  `On` writes the record, `Off` drops it, `RelevantOnly` keeps the
+  rule below;
+- otherwise, a decision gets a record when the verdict is not `allow`
+  (a rule's deny or redirect, or crs_waf's own 403 for a request body
+  it did not get in full, `body-truncated`, when the request's profile
+  resolves, or for a response body it cannot decode), or when a
+  message in scope is not marked `noauditlog`. v3 tells a relevant
+  transaction by its response status (`SecAuditLogRelevantStatus`,
+  which zentinel-modsec skips); the verdict stands in for it, a tap's
+  or an async step's deny too, though it is not enforced;
+- crs_waf's own 500s (no profile, an unknown profile, a phase error)
+  get none: they are configuration or engine errors, and the verdict's
+  reason names them. So does the 403 for a truncated body whose
+  profile does not resolve, which has no profile to name.
+
+`SecAuditEngine`, `SecAuditLog`, `SecAuditLogParts` and the other
+`SecAudit*` directives in a profile do nothing: zentinel-modsec skips
+them as unknown directives, without a word on stderr. `--events` turns
+the log on, and the mode is always the one above.
+
+A record holds every message in scope, `noauditlog` ones included;
+`noauditlog` only keeps a message from making a record by itself, as in
+v3. A rule leaves a message when it matches, unless the last of its
+`log`, `nolog`, `auditlog` and `noauditlog` (its phase's
+`SecDefaultAction` counted first) is `nolog` or `noauditlog`: such a
+rule is in no record (CRS 901450 and 980170 are). A rule with
+`noauditlog` before a later `log` leaves a message marked
+`noauditlog`.
+
+One record per decision at most:
+
+- request (`http-request`): one record once phase 1 denied or phase 2
+  is done. A request with a body that a phase-1 rule denies gets it at
+  NOTIFY time, before the body arrives;
+- response (`xngin_response`): phases 1 and 2 run again on the request
+  headers nginx sends with the response (`req-headers`), then 3 and 4.
+  The record holds the messages of phases 3 and 4 only, and there is
+  one only when the response was denied (by a rule or by crs_waf's own
+  403) or phases 3 and 4 left a message or matched a rule, and the
+  rules above keep it. A response allowed with no phase-3 or phase-4
+  match gets no record, whatever the request phases logged. When the
+  replay of phases 1 and 2 denies (the request stream did not run
+  crs_waf, or failed open), phases 3 and 4 do not run: the response is
+  denied (by that rule, or by crs_waf's own 403 when the body does not
+  decode), and its record holds the replay's messages, the deciding one
+  among them.
+
+The request record and the response record of one request carry the
+same `unique_id`, the engine's `request-id`. When the engine sends
+none, each record gets the library's own id, and the two cannot be
+joined.
+
+### Size, rotation and stop
+
+A record of the rule above is about 1 KiB; a record of a stock CRS v4
+deny with a browser's request headers was 1 to 3 KiB (up to five
+messages) over a corpus of attacks. The bounds:
+
+- the method, URI and headers come from one NOTIFY of at most 16 KiB
+  (crs_waf takes no larger frame): escaped, up to 96 KiB, since JSON
+  writes a control byte as six (`\u0001`);
+- each message adds its `msg`, `logdata`, matched variable and matched
+  value, each cut at 512 bytes and then marked ` (N characters
+  omitted)` (N counting the bytes left out, as v3 marks a cut): up to
+  about 13 KiB escaped. The variable is cut too because a body
+  argument's name (`ARGS:name`) is the client's, as long as the body.
+  The rule's own `rev`, `ver` and tags come on top;
+- a record has one message per rule that matched and logged, with no
+  limit.
+
+Records go to a writer thread through a queue of 1024 lines, as in
+leak_watch. The queue counts lines, not bytes: full of 3 KiB records it
+holds 3 MiB; full of records with 96 KiB of headers and ten messages at
+the caps, about 230 MiB. A decision never waits for the log: a record
+that finds the queue full (a stalled writer) or the writer gone is
+dropped. crs_waf has no metrics, so nothing reports these drops while
+it runs; a stop says how many there were (below). The thread writes
+in batches of at most 256 lines and flushes after each one.
+
+SIGHUP reopens `--events PATH`, as leak_watch's does: after a rotation
+renamed the file, the agent writes what it still buffers to the renamed
+one and goes on in a new file at the path. If that write fails, the
+bytes go to the new file instead (`crs_waf: reopen PATH: the old file's
+buffered events did not flush; writing them to the new file`); if the
+open fails, the agent keeps writing to the old file (`crs_waf: reopen
+PATH: reason; still writing to the old file`) and the next SIGHUP tries
+again. With `--events -` a SIGHUP does nothing. In logrotate, rename
+and send SIGHUP in `postrotate` rather than use `copytruncate`, which
+can lose lines written during the copy.
+
+SIGTERM or SIGINT stops the agent (`crs_waf: SIGTERM, stopping`): it
+stops listening, ends its conns, writes every record still queued and
+exits 0. It waits for the writer up to 5 s after the signal. A failed
+write (a full disk, a closed pipe) does not hold the writer up: the
+first one is reported on stderr (`crs_waf: event write failed: reason
+(further failures are counted at the stop)`), and the agent still
+exits 0. Before it exits, the stop says what went missing, one line
+each when there is any: `crs_waf: N events dropped: the queue was full
+or the writer gone` and `crs_waf: N event writes failed` (attempts,
+not events: a failed flush may leave bytes that a later one writes).
+When a write blocks instead (a FIFO
+nobody reads, a hung network mount), or on a second SIGTERM or SIGINT,
+the agent gives up and exits 1, after one line on stderr: `crs_waf:
+the event writer did not finish; at most N events lost` (an upper
+bound: the writer's last batch counts whole), or, with none waiting,
+`crs_waf: the event writer did not finish in time`. If stderr is stuck
+too, it still exits 1 half a second later. Records still queued when
+it is killed (SIGKILL) or crashes are lost uncounted.
+
+Without `--events` crs_waf handles no signal: SIGHUP, SIGTERM and
+SIGINT end it at once, as before.
+
+Records hold client addresses, full URIs with their query strings, the
+request headers nginx sends (credentials included: `Authorization`,
+`Cookie`) and, in a response record, the response headers
+(`Set-Cookie`), plus up to 512 bytes of each value a rule matched,
+which can be a password or a token a rule looked at. crs_waf redacts
+nothing. Keeping a header out with `xngin_header_exclude` keeps it out
+of the rules too (CRS inspects `Cookie`), so limit who can read the log
+instead: the file's group can, and so can anyone a default ACL on its
+directory lets in.
 
 ## 10. Async response tap
 

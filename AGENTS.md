@@ -13,7 +13,13 @@
   `test/cases/test_sdk_body_stream.py`)
 - `agents/rust/` — xngin-rs SDK + `examples/mini_waf.rs` (regex WAF
   agent) + `examples/crs_waf/` (OWASP CRS agent via zentinel-modsec;
-  per-vhost rulesets selected by `xngin_var waf_profile`) +
+  per-vhost rulesets selected by `xngin_var waf_profile`; `events.rs`
+  = the `--events` ModSecurity v3 audit log: its writer, signal
+  handling and record helpers are copies of leak_watch's (change one,
+  change the other), its record builder (`Audit`, `relevant`, the
+  record) is crs_waf's own; a test crate that `#[path]`-includes
+  `waf.rs` includes `events.rs` at its root too (`waf.rs` names
+  `crate::events`); e2e `test/cases/test_crs_waf.py`) +
   `examples/leak_watch/` (response-body agent for taps and held
   responses: phrase/regex list hits in decoded bodies logged as JSON
   lines, `--action deny` denies held hits; SIGHUP reloads the list,
@@ -26,7 +32,8 @@
   `examples/body_stream_agent.rs` (test helper for
   `test/cases/test_sdk_body_stream.py`, with the Go twin
   `agents/go/internal/bodystreamagent`). Tests:
-  `tests/leak_watch_*.rs` (include the example's modules by
+  `tests/leak_watch_*.rs`, `tests/crs_waf.rs` and
+  `tests/crs_waf_events.rs` (include the example's modules by
   `#[path]`), `tests/server_stats.rs` (`ServerStats` through a real
   `Server::listen`), shared fixtures in `tests/common/` (`tls.rs`:
   throwaway CA + client config; `listen.rs`: `Server::listen` on a
@@ -152,6 +159,7 @@ python3 -m pytest test/cases -q
 (cd agents/go && go run ./cmd/edge-guard -listen unix:/tmp/eg.sock -rate 50)
 (cd agents/rust && cargo run --example mini_waf -- --listen unix:/tmp/waf.sock)
 (cd agents/rust && cargo run --example crs_waf -- --profile default=/path/rules.conf)
+(cd agents/rust && cargo run --example crs_waf -- --profile default=/path/rules.conf --events /tmp/crs.jsonl)
 (cd agents/rust && cargo run --example leak_watch -- --listen unix:/tmp/lw.sock --pm-file /path/leaks.txt)
 (cd agents/rust && cargo run --example leak_watch -- --check-config --listen unix:/tmp/lw.sock --pm-file /path/leaks.txt)
 ```
@@ -771,8 +779,8 @@ python3 -m pytest test/cases -q
   real h1 chunked POST; hyper-h2 is pip-installed for h2c clients;
   `go_agent=[bin, "--listen", "{listen}"]` slots a foreign agent
   binary into a stack() lane (mini_waf fixture builds via
-  `cargo build --release --example mini_waf`). The mini_waf and
-  leak_watch fixtures look for the binary under `agents/rust/target`
+  `cargo build --release --example mini_waf`). The mini_waf,
+  leak_watch and crs_waf fixtures look for the binary under `agents/rust/target`
   whatever `CARGO_TARGET_DIR` says (sink_gate's honours it): with it
   set they skip, fail or run a stale binary, so unset it for pytest.
 - Held responses (`xngin_response on`) reach the agent per nginx body
@@ -1091,6 +1099,18 @@ python3 -m pytest test/cases -q
   so the test hands tshark memfd fds. CI runs the runner image's distro tshark (its
   version is in the `tshark -v` log line): 4.2/Lua 5.2 is covered only
   while that image ships 4.2; past that, `luac -p` 5.2 is the guard.
+- zentinel-modsec (crs_waf) writes no audit log: `SecAudit*` are
+  skipped as unknown directives (silently: crs_waf installs no
+  `tracing` subscriber), so `--events` relevance is crs_waf's own
+  (`events::relevant`, v3 `saveIfRelevant`). Since 0.18 a rule whose
+  last `log`/`nolog`/`auditlog`/`noauditlog` is `nolog` or `noauditlog`
+  leaves no `RuleMessage` at all (CRS 901450, 980170);
+  `no_audit_log == true` needs `noauditlog` before a later `log`, so a
+  relevance test builds that pair. A `block` with no `SecDefaultAction`
+  for its phase denies (v3: passes); CRS v4 sets defaults for phases
+  1-2 only, so its response rules deny per rule. `anomaly_score()`
+  reads `TX:anomaly_score`, which CRS v4 fills in phase 5 only: 0
+  under crs_waf.
 - A `body-stream` VERDICT goes out WITHOUT FIN — FIN means no more
   frames on the stream (SPEC §3.3); the SDKs put `LAST|FIN` on the last
   BODY frame. `stub_agent.py` does the same (`verdict_fin`,
