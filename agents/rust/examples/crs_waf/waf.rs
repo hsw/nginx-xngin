@@ -14,6 +14,10 @@ use crate::events::{score_of, At, Audit, Seen, Stream};
 /// when the engine enforces, see [`enforces`]).
 const TRUNCATED: &str = "crs-waf: request body truncated";
 const HEADERS_TRUNCATED: &str = "crs-waf: request headers truncated";
+/// crs_waf's own deny of a request body that decodes past
+/// `--max-decoded` (`--decode-request-body`, only when the engine
+/// enforces).
+const DECODED_OVER: &str = "crs-waf: decoded request body over --max-decoded";
 
 /// One xngin WAF agent: a map of named rulesets ("profiles"), each an
 /// independent ModSecurity engine built from its own conf file — a full
@@ -26,10 +30,17 @@ pub struct CrsWaf {
     pub policy_var: String,
     /// Profile used when the var is absent or empty.
     pub default_profile: Option<String>,
-    /// Decoded-size bound for coded response bodies (XNAP v2: BODY
+    /// Decoded-size bound for coded response bodies, and with
+    /// `decode_request_body` for coded request bodies (XNAP v2: BODY
     /// frames carry wire bytes — the decoded plaintext is unbounded
-    /// without this). Phase 4 sees at most this many decoded bytes.
+    /// without this). Phase 4 sees at most this many decoded bytes; a
+    /// request body that decodes past it is denied when the engine
+    /// enforces, else phase 2 sees this many.
     pub max_decoded: usize,
+    /// `--decode-request-body`: decode a coded request body before phase
+    /// 2, also bounded by `max_decoded` (off: phase 2 sees the wire
+    /// bytes, as v3 behind nginx does).
+    pub decode_request_body: bool,
     /// The event log (`--events`): a record per relevant decision. None:
     /// no record is built.
     pub audit: Option<Audit>,
@@ -190,14 +201,14 @@ impl CrsWaf {
         }
         // read after phase 1: a ctl:ruleEngine there counts
         let enforcing = enforces(&tx);
-        let mut waived = None;
+        let mut waived: Option<String> = None;
         if req.headers_truncated {
             // the engine dropped headers to fit the frame cap: rules
             // on them never saw them — deny fail-closed
             if enforcing {
                 return self.own_deny(at, &tx, HEADERS_TRUNCATED);
             }
-            waived = Some(HEADERS_TRUNCATED);
+            waived = Some(HEADERS_TRUNCATED.into());
         }
         if req.body_truncated {
             // phase-2 rules can't be fully evaluated on a truncated
@@ -206,18 +217,52 @@ impl CrsWaf {
             if enforcing {
                 return self.own_deny(at, &tx, TRUNCATED);
             }
-            waived = waived.or(Some(TRUNCATED));
+            waived = waived.or(Some(TRUNCATED.into()));
         }
+        let mut capped = false;
         if !req.body.is_empty() {
-            let _ = tx.append_request_body(&req.body);
+            if self.decode_request_body && coded(req) && keeps_request_body(waf) {
+                // --decode-request-body (beyond v3, which sees the wire
+                // bytes): phase 2 gets the decoded body. One that
+                // decodes past max_decoded or does not decode fails
+                // closed when the engine enforces — a cap alone would
+                // let ~1 KB of gzip padding hide an attack past it.
+                // Not enforcing: the decoded prefix, or the wire bytes
+                match req.decoded_prefix(self.max_decoded) {
+                    Ok((plain, cut)) => {
+                        if cut {
+                            if enforcing {
+                                return self.own_deny(at, &tx, DECODED_OVER);
+                            }
+                            waived = waived.or(Some(DECODED_OVER.into()));
+                            capped = true;
+                        }
+                        let _ = tx.append_request_body(&plain);
+                    }
+                    Err(e) => {
+                        let why = format!("crs-waf: {e}");
+                        if enforcing {
+                            return self.own_deny(at, &tx, &why);
+                        }
+                        waived = waived.or(Some(why));
+                        let _ = tx.append_request_body(&req.body);
+                    }
+                }
+            } else {
+                let _ = tx.append_request_body(&req.body);
+            }
         }
         if tx.process_request_body().is_err() {
             return Verdict::deny(500, "crs-waf: body phase error");
         }
-        match tx.intervention() {
+        let mut v = match tx.intervention() {
             Some(i) => self.rule_verdict(i, at, &tx),
-            None => self.allow_verdict(at, &tx, waived),
+            None => self.allow_verdict(at, &tx, waived.as_deref()),
+        };
+        if capped {
+            v.vars.push(("waf_decode".into(), "capped".into()));
         }
+        v
     }
 
     /// http-response (`xngin_response on`): rebuild request context
@@ -393,6 +438,28 @@ fn keeps_response_body(waf: &ModSecurity, ct: &str) -> bool {
     c.response_access
         && (c.response_mime_types.is_empty()
             || c.response_mime_types.iter().any(|t| t.eq_ignore_ascii_case(media)))
+}
+
+/// Whether phase 2 gets the request body: not under
+/// `SecRequestBodyAccess Off`, where zentinel-modsec drops it. A phase-1
+/// `ctl:requestBodyAccess` is not seen: zentinel-modsec 0.19 has no
+/// getter for it.
+fn keeps_request_body(waf: &ModSecurity) -> bool {
+    waf.ruleset().body_config().request_access
+}
+
+/// Whether the request names a `content-encoding` to decode: any value
+/// but none, an empty one or `identity` (a body with neither is
+/// appended as received, not copied).
+fn coded(req: &Request) -> bool {
+    match req.headers.get("content-encoding").map(Vec::as_slice) {
+        None | Some([]) => false,
+        Some([v]) => {
+            let t = v.trim();
+            !(t.is_empty() || t.eq_ignore_ascii_case("identity"))
+        }
+        Some(_) => true,
+    }
 }
 
 /// A `vars` KVL field lookup.

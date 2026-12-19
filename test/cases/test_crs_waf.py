@@ -5,6 +5,7 @@ responses (phases 3+4), and the `--events` audit log: one ModSecurity
 v3 JSON record per relevant decision, one record per line, rotated on
 SIGHUP, written out in full on an ordered stop."""
 
+import gzip
 import http.client
 import json
 import os
@@ -123,14 +124,15 @@ def _confs(tmp_path):
 
 
 def _start(stack, tmp_path, binary, be=None, events="default", wrap=(),
-           blocks=""):
+           blocks="", extra=()):
     """nginx with crs_waf: location / (the stack's, proxied to its echo
     backend) runs profile `enforce` with request bodies inspected;
     /detect/ runs `detect`; /r/ (with `be`, a resp_tap_util.Backend)
     holds text/plain responses for profile `enforce`. `events`: the
     --events argument ("default": events.jsonl in tmp_path), None for
     no --events. `wrap`: argv in front of the agent's. `blocks`: more
-    location blocks. (stack, the events path or None)"""
+    location blocks. `extra`: more agent args. (stack, the events path
+    or None)"""
     ev = tmp_path / "events.jsonl" if events == "default" else events
     ev_args = () if ev is None else ("--events", str(ev))
     blocks += """location /detect/ { xngin_enable on; xngin_group waf;
@@ -145,7 +147,7 @@ def _start(stack, tmp_path, binary, be=None, events="default", wrap=(),
 """
     s = stack(agents_rules=[ALLOW],
               go_agent=[*wrap, binary, "--listen", "{listen}",
-                        *_confs(tmp_path), *ev_args],
+                        *_confs(tmp_path), *ev_args, *extra],
               loc_extra=('xngin_var waf_profile "enforce";\n'
                          "            xngin_body_inspect on; "
                          "xngin_body_max 1m;"),
@@ -375,6 +377,31 @@ def test_truncated_body_denied_only_when_enforced(stack, tmp_path,
                                 "reason": "crs-waf: request body truncated"}, t
     assert benign["messages"] == [], benign
     assert _rules(hit) == ["1001"], hit
+
+
+@pytest.mark.parametrize("decode", [True, False],
+                         ids=["decode", "wire-bytes"])
+def test_coded_request_body(stack, tmp_path, crs_waf_bin, decode):
+    """a gzip-coded form POST (xngin_body_inspect on) with an attack in
+    `q`: --decode-request-body hands phase 2 the decoded body, which
+    rule 1001 denies; without it phase 2 sees the wire bytes, as v3
+    behind nginx does, and the request passes"""
+    s, ev = _start(stack, tmp_path, crs_waf_bin,
+                   extra=("--decode-request-body",) if decode else ())
+    form = {"Content-Type": "application/x-www-form-urlencoded",
+            "Content-Encoding": "gzip"}
+    st, body = _req(s, "/", "POST", headers=form,
+                    body=gzip.compress(b"a=1&q=attack-in-gzip"))
+    if not decode:
+        assert st == 200, body
+        return
+    assert st == 403, body
+    t = _settled(ev, 1)[0]
+    assert _rules(t) == ["1001"], t
+    assert t["messages"][0]["details"]["data"] == "q=attack-in-gzip", t
+    st, body = _req(s, "/", "POST", headers=form,
+                    body=gzip.compress(b"a=1&q=benign"))
+    assert st == 200, body
 
 
 def test_response_records(stack, tmp_path, crs_waf_bin):

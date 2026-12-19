@@ -54,6 +54,7 @@ fn waf(profiles: &[(&str, &str)], default: Option<&str>) -> CrsWaf {
         policy_var: "waf_profile".into(),
         default_profile: default.map(str::to_string),
         max_decoded: MIB,
+        decode_request_body: false,
         audit: None,
     }
 }
@@ -911,5 +912,162 @@ fn response_protocol_matches_the_nginx_connector() {
                         (Some("2.0"), "HTTP 2.0"), (Some("3.0"), "HTTP 3.0")] {
         let r = status_resp(Some(Value::Uint(200)), ver);
         assert_eq!(waf::response_protocol(&r), want, "{ver:?}");
+    }
+}
+
+// ---- --decode-request-body: a coded request body (beyond v3) ----
+
+const OVER_CAP: &str = "crs-waf: decoded request body over --max-decoded";
+
+/// [`body_waf`] with `--decode-request-body` and a 4 KiB decode cap.
+fn decoding(engine: &str) -> CrsWaf {
+    let mut w = body_waf(engine);
+    w.decode_request_body = true;
+    w.max_decoded = 4096;
+    w
+}
+
+/// A POST of `body` on profile `p`; no `content-encoding` header when
+/// `ce` is empty.
+fn coded_post(body: &[u8], ce: &str) -> Request {
+    let mut r = cut_post(body);
+    r.body_truncated = false;
+    if !ce.is_empty() {
+        r.headers.insert("content-encoding".into(), vec![ce.into()]);
+    }
+    r
+}
+
+/// `len` bytes of form-ish text, `evil` at byte offset `at`.
+fn evil_at(len: usize, at: Option<usize>) -> Vec<u8> {
+    let mut v = vec![b'a'; len];
+    if let Some(at) = at {
+        v[at..at + 4].copy_from_slice(b"evil");
+    }
+    v
+}
+
+fn zlib(d: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut e = flate2::write::ZlibEncoder::new(Vec::new(),
+                                                flate2::Compression::default());
+    e.write_all(d).unwrap();
+    e.finish().unwrap()
+}
+
+#[tokio::test]
+async fn decode_request_body_inspects_the_plain_body() {
+    let w = decoding("On");
+    for (what, wire, ce) in [("gzip", gz(b"an evil body"), "gzip"),
+                             ("x-gzip", gz(b"an evil body"), "X-Gzip"),
+                             ("deflate", zlib(b"an evil body"), "deflate")] {
+        let d = w.handle(&coded_post(&wire, ce)).await;
+        assert_eq!(shape(&d), ("deny", Some(403), Some("evil body"), Some(0), Some("7")),
+                   "{what}");
+        assert_eq!(var(&d, "waf_decode"), None, "{what}");
+        let a = w.handle(&coded_post(&gz(b"a benign body"), "gzip")).await;
+        assert_eq!(shape(&a), ("allow", None, None, Some(0), None), "{what}");
+    }
+    // identity or no coding: the body as received
+    for ce in ["", "identity", " Identity "] {
+        let d = w.handle(&coded_post(b"an evil body", ce)).await;
+        assert_eq!((d.action.as_str(), var(&d, "waf_rules")), ("deny", Some("7")), "{ce:?}");
+        let a = w.handle(&coded_post(b"a benign body", ce)).await;
+        assert_eq!(shape(&a), ("allow", None, None, Some(0), None), "{ce:?}");
+    }
+}
+
+#[tokio::test]
+async fn decode_request_body_skips_an_empty_body() {
+    // a GET, or a POST with no body, that names a coding
+    let w = decoding("On");
+    let mut r = req("/x", Some("p"));
+    r.headers.insert("content-encoding".into(), vec!["gzip".into()]);
+    assert_eq!(shape(&w.handle(&r).await), ("allow", None, None, Some(0), None));
+    let r = coded_post(b"", "gzip");
+    assert_eq!(shape(&w.handle(&r).await), ("allow", None, None, Some(0), None));
+    let r = coded_post(b"", "compress");
+    assert_eq!(shape(&w.handle(&r).await), ("allow", None, None, Some(0), None));
+}
+
+#[tokio::test]
+async fn decode_request_body_fails_closed_when_the_engine_enforces() {
+    let w = decoding("On");
+    // decodes past the cap: ~1 KB of gzip could hide the attack past it
+    let d = w.handle(&coded_post(&gz(&evil_at(65536, None)), "gzip")).await;
+    assert_eq!(shape(&d), ("deny", Some(403), Some(OVER_CAP), None, None));
+    assert_eq!(var(&d, "waf_decode"), None);
+    // a body of exactly the cap is not cut
+    let a = w.handle(&coded_post(&gz(&evil_at(4096, None)), "gzip")).await;
+    assert_eq!(shape(&a), ("allow", None, None, Some(0), None));
+    // undecodable: corrupt, cut, stacked, or a coding not decoded here
+    let cut = gz(b"an evil body");
+    for (what, wire, ce, why) in [
+        ("corrupt", b"an evil body, not gzip".to_vec(), "gzip", "crs-waf: undecodable"),
+        ("cut", cut[..cut.len() - 4].to_vec(), "gzip", "crs-waf: undecodable"),
+        ("stacked", gz(b"x"), "gzip, br", "crs-waf: undecodable: stacked"),
+        ("compress", b"x".to_vec(), "compress",
+         "crs-waf: undecodable: unsupported content-encoding: compress"),
+        ("aws-chunked", b"x".to_vec(), "aws-chunked",
+         "crs-waf: undecodable: unsupported content-encoding: aws-chunked"),
+    ] {
+        let d = w.handle(&coded_post(&wire, ce)).await;
+        assert_eq!((d.action.as_str(), d.status, var(&d, "waf_rules")),
+                   ("deny", Some(403), None), "{what}");
+        assert!(d.reason.as_deref().unwrap_or("").starts_with(why),
+                "{what}: {:?}", d.reason);
+    }
+}
+
+#[tokio::test]
+async fn decode_request_body_detection_only_inspects_what_it_can() {
+    let w = decoding("DetectionOnly");
+    // capped: the prefix is scored, a match past the cap is not seen
+    let a = w.handle(&coded_post(&gz(&evil_at(65536, Some(1000))), "gzip")).await;
+    assert_eq!(shape(&a), ("allow", None, Some(OVER_CAP), Some(0), Some("7")));
+    assert_eq!(var(&a, "waf_decode"), Some("capped"));
+    let a = w.handle(&coded_post(&gz(&evil_at(65536, Some(8000))), "gzip")).await;
+    assert_eq!(shape(&a), ("allow", None, Some(OVER_CAP), Some(0), None));
+    assert_eq!(var(&a, "waf_decode"), Some("capped"));
+    // undecodable: the wire bytes, as v3 sees them, reason kept
+    let a = w.handle(&coded_post(b"an evil body, not gzip", "gzip")).await;
+    assert_eq!((a.action.as_str(), a.status, var(&a, "waf_rules")),
+               ("allow", None, Some("7")));
+    assert!(a.reason.as_deref().unwrap_or("").starts_with("crs-waf: undecodable"),
+            "{:?}", a.reason);
+    assert_eq!(var(&a, "waf_decode"), None);
+    let a = w.handle(&coded_post(b"benign", "compress")).await;
+    assert_eq!((a.action.as_str(), var(&a, "waf_rules")), ("allow", None));
+    assert!(a.reason.is_some());
+}
+
+#[tokio::test]
+async fn request_body_is_wire_bytes_without_the_flag() {
+    // today's and v3's behaviour: nothing decoded, no own 403
+    let mut w = body_waf("On");
+    w.max_decoded = 4096;
+    let a = w.handle(&coded_post(&gz(b"an evil body"), "gzip")).await;
+    assert_eq!(shape(&a), ("allow", None, None, Some(0), None));
+    let a = w.handle(&coded_post(&gz(&evil_at(65536, None)), "gzip")).await;
+    assert_eq!(shape(&a), ("allow", None, None, Some(0), None));
+    assert_eq!(var(&a, "waf_decode"), None);
+    let d = w.handle(&coded_post(b"an evil body, not gzip", "gzip")).await;
+    assert_eq!(shape(&d), ("deny", Some(403), Some("evil body"), Some(0), Some("7")));
+    let a = w.handle(&coded_post(b"benign", "compress")).await;
+    assert_eq!(shape(&a), ("allow", None, None, Some(0), None));
+}
+
+#[tokio::test]
+async fn decode_request_body_skips_a_body_the_library_drops() {
+    // SecRequestBodyAccess Off: phase 2 gets no body, so none is decoded
+    // and none fails closed
+    let mut w = waf(&[("p", &BODY_RULES.replace("{engine}", "On")
+                       .replace("SecRequestBodyAccess On", "SecRequestBodyAccess Off"))], None);
+    w.decode_request_body = true;
+    w.max_decoded = 4096;
+    for wire in [b"an evil body, not gzip".to_vec(), gz(&evil_at(65536, Some(10)))] {
+        let a = w.handle(&coded_post(&wire, "gzip")).await;
+        assert_eq!(shape(&a), ("allow", None, None, Some(0), None));
+        assert_eq!(var(&a, "waf_decode"), None);
     }
 }

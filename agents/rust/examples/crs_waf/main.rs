@@ -21,6 +21,15 @@
 //! --max-decoded bytes (default 1 MiB): phase 4 sees that prefix, and
 //! the verdict on a body cut there carries `waf_decode=capped`.
 //!
+//! Request bodies reach phase 2 as received, `Content-Encoding` still
+//! applied, as ModSecurity v3 behind nginx sees them. With
+//! --decode-request-body (off by default; hardening beyond v3) a coded
+//! request body is decoded first, bounded by the same --max-decoded:
+//! when the engine enforces (`SecRuleEngine On`), one that decodes past
+//! the cap or does not decode (an unknown coding included) is denied
+//! 403; under DetectionOnly phase 2 scores the decoded prefix
+//! (`waf_decode=capped`) or the wire bytes.
+//!
 //! `--events PATH` (`-` for stdout) appends one ModSecurity v3 JSON
 //! audit-log record per relevant transaction (see events.rs). With it,
 //! SIGHUP reopens PATH (log rotation), and the first SIGTERM or SIGINT
@@ -46,14 +55,16 @@ use zentinel_modsec::ModSecurity;
 use events::{Audit, STOP};
 use waf::CrsWaf;
 
-/// Default --max-decoded: 1 MiB of decoded response body.
+/// Default --max-decoded: 1 MiB of decoded body (response, and request
+/// with --decode-request-body).
 const DEFAULT_MAX_DECODED: usize = 1 << 20;
 
 fn usage() -> ! {
     eprintln!(
         "usage: crs_waf --listen ADDR --profile NAME=CONF [--profile ...] \\\n\
          \x20      [--policy-var waf_profile] [--default-profile NAME] \\\n\
-         \x20      [--max-decoded BYTES] [--events PATH|-] \\\n\
+         \x20      [--max-decoded BYTES] [--decode-request-body] \\\n\
+         \x20      [--events PATH|-] \\\n\
          \x20      [--tls-cert P --tls-key P [--tls-client-ca P]]"
     );
     exit(2);
@@ -65,6 +76,7 @@ fn main() -> std::io::Result<()> {
     let mut policy_var = "waf_profile".to_string();
     let mut default_profile = None;
     let mut max_decoded = DEFAULT_MAX_DECODED;
+    let mut decode_request_body = false;
     let mut cert = None;
     let mut key = None;
     let mut client_ca = None;
@@ -111,6 +123,7 @@ fn main() -> std::io::Result<()> {
                 };
                 i += 1;
             }
+            "--decode-request-body" => decode_request_body = true,
             "--events" => {
                 let Some(v) = args.get(i + 1) else { usage() };
                 events_path = Some(v.clone());
@@ -203,6 +216,7 @@ fn main() -> std::io::Result<()> {
         policy_var,
         default_profile,
         max_decoded,
+        decode_request_body,
         audit,
     });
     srv.agent_id = "crs-waf/1.0".into();

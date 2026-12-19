@@ -767,6 +767,7 @@ fn crs_waf(conf: &str, audit: Option<Audit>) -> CrsWaf {
         policy_var: "waf_profile".into(),
         default_profile: Some("p".into()),
         max_decoded: MIB,
+        decode_request_body: false,
         audit,
     }
 }
@@ -1179,6 +1180,76 @@ SecRule REQUEST_URI "@beginsWith /upload" "id:50,phase:1,pass,nolog,ctl:ruleEngi
     assert_eq!(t["producer"]["secrules_engine"], "DetectionOnly");
     assert_eq!(rule_ids(t), ["7"]);
     assert_eq!(t["crs_waf"]["reason"], "crs-waf: request body truncated");
+}
+
+/// A `--decode-request-body` CrsWaf on [`CUT`] under `engine` with a
+/// 4 KiB decode cap, and its event log.
+fn decoding(engine: &str) -> (CrsWaf, Receiver<String>) {
+    let (mut w, rx) = audited(&CUT.replace("{engine}", engine));
+    w.decode_request_body = true;
+    w.max_decoded = 4096;
+    (w, rx)
+}
+
+/// A POST of `wire` coded `ce`.
+fn coded_post(wire: &[u8], ce: &str) -> Request {
+    let mut r = cut_post(wire);
+    r.body_truncated = false;
+    r.headers.insert("content-encoding".into(), vec![ce.into()]);
+    r
+}
+
+/// `len` bytes of gzip-coded text, `evil` at its start.
+fn gz_evil(len: usize) -> Vec<u8> {
+    let mut plain = vec![b'a'; len];
+    plain[..4].copy_from_slice(b"evil");
+    let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    e.write_all(&plain).unwrap();
+    e.finish().unwrap()
+}
+
+#[tokio::test]
+async fn own_403_for_an_undecodable_or_capped_request_body_is_recorded() {
+    let (w, rx) = decoding("On");
+    let over = w.handle(&coded_post(&gz_evil(65536), "gzip")).await;
+    let undec = w.handle(&coded_post(b"not gzip at all", "gzip")).await;
+    let recs = records(&rx);
+    assert_eq!(recs.len(), 2, "{recs:?}");
+    for (rec, v) in recs.iter().zip([&over, &undec]) {
+        assert_eq!(v.status, Some(403));
+        let t = &parse(rec)["transaction"];
+        assert_eq!(t["is_interrupted"], true);
+        assert_eq!(t["response"]["http_code"], 403);
+        assert_eq!(t["messages"], serde_json::json!([]));
+        assert_eq!(t["crs_waf"]["stream"], "request");
+        assert_eq!(t["crs_waf"]["reason"], v.reason.as_deref().unwrap());
+    }
+    assert_eq!(over.reason.as_deref(), Some("crs-waf: decoded request body over --max-decoded"));
+    assert!(undec.reason.as_deref().unwrap().starts_with("crs-waf: undecodable"));
+}
+
+#[tokio::test]
+async fn detection_only_records_the_request_decode_reason() {
+    let (w, rx) = decoding("DetectionOnly");
+    let over = w.handle(&coded_post(&gz_evil(65536), "gzip")).await;
+    let undec = w.handle(&coded_post(b"benign, not gzip", "gzip")).await;
+    let recs = records(&rx);
+    assert_eq!(recs.len(), 2, "{recs:?}");
+    let ts: Vec<Json> = recs.iter().map(|l| parse(l)["transaction"].clone()).collect();
+    for (t, v) in ts.iter().zip([&over, &undec]) {
+        assert_eq!(v.action, "allow");
+        assert_eq!(t["is_interrupted"], false, "{t}");
+        assert_eq!(t["response"], serde_json::json!({"http_code": 0}));
+        assert_eq!(t["crs_waf"]["reason"], v.reason.as_deref().unwrap());
+    }
+    // the decoded prefix is scored
+    assert_eq!(rule_ids(&ts[0]), ["7"]);
+    assert_eq!(ts[1]["messages"], serde_json::json!([]));
+    // Off: nothing runs, nothing recorded
+    let (w, rx) = decoding("Off");
+    w.handle(&coded_post(&gz_evil(65536), "gzip")).await;
+    w.handle(&coded_post(b"not gzip at all", "gzip")).await;
+    assert!(records(&rx).is_empty());
 }
 
 #[tokio::test]
