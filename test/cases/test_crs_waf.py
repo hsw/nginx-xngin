@@ -539,9 +539,11 @@ def test_write_failure_reported(stack, tmp_path, crs_waf_bin):
     assert said == ["crs_waf: event write failed: No space left on device "
                     "(os error 28) (further failures are counted at the "
                     "stop)"], log
-    # a failed flush per batch, and the last try at the stop
+    # a failed flush per batch, and the last try at the stop: the writer
+    # takes every record queued by then into one batch, so on a slow
+    # host the three records can share it (one flush, then the stop's)
     failed = re.findall(r"^crs_waf: (\d+) event writes failed$", log, re.M)
-    assert len(failed) == 1 and int(failed[0]) >= 3, log
+    assert len(failed) == 1 and int(failed[0]) >= 2, log
     assert "dropped" not in log and "lost" not in log, log
 
 

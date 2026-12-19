@@ -67,16 +67,17 @@ def _send(s, method):
                      headers={"content-type": "text/plain"})
 
 
-def _logged(s, status, err):
+def _logged(s, status, err, timeout=5.0):
     """the access log line of the denied request: status, act=deny and
-    $xngin_error *err* ("" for none, logged as -)"""
+    $xngin_error *err* ("" for none, logged as -), within *timeout*
+    seconds"""
     err = err or "-"
 
     def pred(log):
         return any(ln.startswith(f"{status} act=deny ")
                    and f" err={err} " in ln
                    for ln in log.splitlines())
-    log = s.wait_log(pred)
+    log = s.wait_log(pred, timeout=timeout)
     assert pred(log), log
 
 
@@ -580,21 +581,28 @@ def test_upload_past_body_max_while_page_pending(stack, drain, when):
 
 
 @pytest.mark.parametrize("ends", ["completes", "fails"])
-def test_client_gone_mid_page(stack, ends):
+def test_client_gone_mid_page(stack, tmp_path, ends):
     """the client leaves while the page is due: 499 logged, never the
     page or the deny status; a page that then fails is ABORTed"""
-    behavior = {"stream_body_size": PAGE_LEN, "stream_gap_ms": 400}
+    # the page's later frames wait on stream_gate until the client is
+    # gone, and the step timer (it runs from the verdict) outlasts the
+    # slowest _verdict_sent (a 3 s poll, a fresh_stats call up to 5 s):
+    # otherwise the page or its timeout could answer 403 before the close
+    stream_gate = tmp_path / "page-go"
+    behavior = {"stream_body_size": PAGE_LEN,
+                "stream_gate": str(stream_gate)}
     if ends == "fails":
-        behavior = {"stream_body_size": PAGE_LEN,
-                    "stream_stop_before_last": True}
-    s = _stack(stack, behavior, timeout="700ms")
+        behavior["stream_stop_before_last"] = True
+    s = _stack(stack, behavior, timeout="10s")
     h0 = hits(s)
     a0 = s.agents[0].fresh_stats().get("aborts", 0)
     sock = socket.create_connection(("127.0.0.1", s.listen_port), 5)
     sock.sendall(b"GET /p HTTP/1.1\r\nHost: x\r\n\r\n")
     _verdict_sent(s)
     sock.close()
-    _logged(s, 499, "" if ends == "completes" else "timeout")
+    open(stream_gate, "w").close()
+    # a failing page ends with the 10 s step timer
+    _logged(s, 499, "" if ends == "completes" else "timeout", timeout=15.0)
     assert hits(s) == h0
     if ends == "fails":
         st = stacklib.poll(lambda: s.agents[0].fresh_stats(),
