@@ -7,6 +7,11 @@ use std::collections::HashMap;
 use xngin_rs::{AgentHandler, Request, Value, Verdict};
 use zentinel_modsec::{ModSecurity, Transaction};
 
+use crate::events::{At, Audit, Seen, Stream};
+
+/// crs_waf's own deny of a request body it did not get in full.
+const TRUNCATED: &str = "crs-waf: request body truncated";
+
 /// One xngin WAF agent: a map of named rulesets ("profiles"), each an
 /// independent ModSecurity engine built from its own conf file — a full
 /// CRS tree or a tuned subset. nginx blocks pick a profile by shipping
@@ -22,6 +27,9 @@ pub struct CrsWaf {
     /// frames carry wire bytes — the decoded plaintext is unbounded
     /// without this). Phase 4 sees at most this many decoded bytes.
     pub max_decoded: usize,
+    /// The event log (`--events`): a record per relevant decision. None:
+    /// no record is built.
+    pub audit: Option<Audit>,
 }
 
 impl CrsWaf {
@@ -88,6 +96,38 @@ impl CrsWaf {
         Ok(tx)
     }
 
+    /// Offer the event log the record of a decision (see
+    /// `Audit::offer`); `rule_phase`: the phase of a rule intervention
+    /// that made `v`, `reason`: crs_waf's own deny reason.
+    fn offer(&self, at: At<'_>, tx: &Transaction, v: &Verdict,
+             rule_phase: Option<u8>, reason: Option<&str>) {
+        if let Some(a) = &self.audit {
+            a.offer(&Seen { at, tx, verdict: v, phase: rule_phase, reason });
+        }
+    }
+
+    /// A rule intervention's verdict, offered to the event log.
+    fn rule_verdict(&self, itv: &zentinel_modsec::Intervention, at: At<'_>,
+                    tx: &Transaction) -> Verdict {
+        let v = self.deny_of(itv, tx, at.profile);
+        self.offer(at, tx, &v, Some(itv.phase.number()), None);
+        v
+    }
+
+    /// crs_waf's own 403 (no rule made it), offered to the event log.
+    fn own_deny(&self, at: At<'_>, tx: &Transaction, reason: &str) -> Verdict {
+        let v = Verdict::deny(403, reason);
+        self.offer(at, tx, &v, None, Some(reason));
+        v
+    }
+
+    /// The allow verdict, offered to the event log.
+    fn allow_verdict(&self, at: At<'_>, tx: &Transaction) -> Verdict {
+        let v = self.allow_of(tx, at.profile);
+        self.offer(at, tx, &v, None, None);
+        v
+    }
+
     /// Turn a modsec intervention into a verdict. XNAP has no
     /// connection-drop action, so `drop_connection` collapses to deny.
     fn deny_of(&self, itv: &zentinel_modsec::Intervention,
@@ -137,13 +177,14 @@ impl CrsWaf {
         if tx.process_request_headers().is_err() {
             return Verdict::deny(500, "crs-waf: header phase error");
         }
+        let at = At::new(req, Stream::Request, profile, waf);
         if let Some(i) = tx.intervention() {
-            return self.deny_of(i, &tx, profile);
+            return self.rule_verdict(i, at, &tx);
         }
         if req.body_truncated {
             // phase-2 rules can't be fully evaluated on a truncated
             // body — deny fail-closed instead of scoring a prefix
-            return Verdict::deny(403, "crs-waf: request body truncated");
+            return self.own_deny(at, &tx, TRUNCATED);
         }
         if !req.body.is_empty() {
             let _ = tx.append_request_body(&req.body);
@@ -152,8 +193,8 @@ impl CrsWaf {
             return Verdict::deny(500, "crs-waf: body phase error");
         }
         match tx.intervention() {
-            Some(i) => self.deny_of(i, &tx, profile),
-            None => self.allow_of(&tx, profile),
+            Some(i) => self.rule_verdict(i, at, &tx),
+            None => self.allow_verdict(at, &tx),
         }
     }
 
@@ -172,9 +213,30 @@ impl CrsWaf {
         {
             return Verdict::deny(500, "crs-waf: request replay error");
         }
+        let mut at = At::new(req, Stream::Response, profile, waf);
+        // the response record's messages and matches come after these
+        // (read only for the event log: reading publishes them). A
+        // replay that denies (the request stream ran no crs_waf, or
+        // failed open) keeps its intervention: the library runs no phase
+        // 3 or 4 after it, the decode step still runs as without the
+        // log, and the record holds the replay's messages, the deciding
+        // one among them
+        if self.audit.is_some() && tx.intervention().is_none() {
+            at.skip = tx.messages().len();
+            at.skip_rules = tx.matched_rules().len();
+        }
         for (k, vs) in &req.headers {
             for v in vs {
                 if tx.add_response_header(k, v).is_err() {
+                    return Verdict::deny(500, "crs-waf: response header error");
+                }
+            }
+        }
+        // Content-Type rides its own NOTIFY field, not `headers`:
+        // phase 3 and SecResponseBodyMimeType read it from the header
+        if !req.headers.contains_key("content-type") {
+            if let Some(ct) = req.get("content-type") {
+                if tx.add_response_header("Content-Type", ct).is_err() {
                     return Verdict::deny(500, "crs-waf: response header error");
                 }
             }
@@ -194,17 +256,15 @@ impl CrsWaf {
                     let _ = tx.append_response_body(&plain);
                     capped = truncated;
                 }
-                Err(e) => {
-                    return Verdict::deny(403, &format!("crs-waf: {e}"));
-                }
+                Err(e) => return self.own_deny(at, &tx, &format!("crs-waf: {e}")),
             }
         }
         if tx.process_response_body().is_err() {
             return Verdict::deny(500, "crs-waf: response body phase error");
         }
         let mut v = match tx.intervention() {
-            Some(i) => self.deny_of(i, &tx, profile),
-            None => self.allow_of(&tx, profile),
+            Some(i) => self.rule_verdict(i, at, &tx),
+            None => self.allow_verdict(at, &tx),
         };
         if capped {
             v.vars.push(("waf_decode".into(), "capped".into()));
@@ -224,15 +284,24 @@ impl AgentHandler for CrsWaf {
             return None;
         }
         if req.body_truncated {
-            return Some(Verdict::deny(403,
-                "crs-waf: request body truncated"));
+            // the record of a profile that resolves: no rule ran yet
+            if self.audit.is_some() {
+                if let Ok((profile, waf)) = self.engine_for(req) {
+                    let tx = waf.new_transaction();
+                    let at = At::new(req, Stream::Request, &profile, waf);
+                    return Some(self.own_deny(at, &tx, TRUNCATED));
+                }
+            }
+            return Some(Verdict::deny(403, TRUNCATED));
         }
         let (profile, waf) = self.engine_for(req).ok()?;
         let mut tx = self.tx_request(waf, req, false).ok()?;
         if tx.process_request_headers().is_err() {
             return None;
         }
-        tx.intervention().map(|i| self.deny_of(i, &tx, &profile))
+        // None: handle runs phase 1 again and decides (and records)
+        let at = At::new(req, Stream::Request, &profile, waf);
+        tx.intervention().map(|i| self.rule_verdict(i, at, &tx))
     }
 
     async fn handle(&self, req: &Request) -> Verdict {
