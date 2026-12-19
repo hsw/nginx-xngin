@@ -291,3 +291,112 @@ async fn max_decoded_sets_the_cap() {
     assert_eq!(a.action, "allow", "{:?}", a.reason);
     assert_eq!(var(&a, "waf_decode"), None);
 }
+
+// ---- verdicts the zentinel-modsec upgrade must not move ----
+//
+// Each case pins the full verdict shape: action, status, reason,
+// score and the waf_* verdict vars.
+
+/// `(action, status, reason, score, waf_rules)` of a verdict.
+fn shape(v: &xngin_rs::Verdict)
+         -> (&str, Option<i32>, Option<&str>, Option<i64>, Option<&str>) {
+    (v.action.as_str(), v.status, v.reason.as_deref(), v.score,
+     var(v, "waf_rules"))
+}
+
+#[tokio::test]
+async fn noauditlog_rule_still_denies() {
+    // noauditlog only keeps a message out of the audit log: the rule
+    // still intervenes with its own status and message
+    let w = waf(&[("p", r#"
+SecRuleEngine On
+SecRule ARGS "@contains quiet" \
+    "id:10,phase:2,deny,status:403,noauditlog,msg:'quiet arg',setvar:tx.anomaly_score=+5"
+"#)], None);
+    let d = w.handle(&req("/x?q=quiet", Some("p"))).await;
+    assert_eq!(shape(&d),
+               ("deny", Some(403), Some("quiet arg"), Some(5), Some("10")));
+    assert_eq!(var(&d, "waf_profile"), Some("p"));
+}
+
+#[tokio::test]
+async fn chain_rule_denies() {
+    // both links must match; the starter carries id, msg and the deny
+    let w = waf(&[("p", r#"
+SecRuleEngine On
+SecRule REQUEST_URI "@beginsWith /admin" \
+    "id:20,phase:1,deny,status:403,msg:'admin probe',chain"
+    SecRule REQUEST_HEADERS:User-Agent "@contains curl" \
+        "setvar:tx.anomaly_score=+3"
+"#)], None);
+    let mut r = req("/admin/x", Some("p"));
+    r.headers.insert("user-agent".into(), vec!["curl/8".into()]);
+    let d = w.handle(&r).await;
+    assert_eq!(shape(&d),
+               ("deny", Some(403), Some("admin probe"), Some(3), Some("20")));
+    let e = w.early_verdict(&r).await.expect("phase-1 chain denies early");
+    assert_eq!(shape(&e),
+               ("deny", Some(403), Some("admin probe"), Some(3), Some("20")));
+
+    // one link alone does not match
+    let a = w.handle(&req("/admin/x", Some("p"))).await;
+    assert_eq!(shape(&a), ("allow", None, None, Some(0), None));
+    let mut r2 = req("/public", Some("p"));
+    r2.headers.insert("user-agent".into(), vec!["curl/8".into()]);
+    let a = w.handle(&r2).await;
+    assert_eq!(shape(&a), ("allow", None, None, Some(0), None));
+}
+
+#[tokio::test]
+async fn detection_only_reports_rules_and_score() {
+    let w = waf(&[("audit", r#"
+SecRuleEngine DetectionOnly
+SecRule ARGS "@contains evil" \
+    "id:1,phase:2,deny,status:403,msg:'evil arg',setvar:tx.anomaly_score=+5"
+SecRule REQUEST_HEADERS:User-Agent "@contains sqlmap" \
+    "id:2,phase:1,deny,status:403,msg:'scanner',setvar:tx.anomaly_score=+2"
+"#)], None);
+    let mut r = req("/x?q=evil", Some("audit"));
+    r.headers.insert("user-agent".into(), vec!["sqlmap/1.0".into()]);
+    assert!(w.early_verdict(&r).await.is_none(),
+            "DetectionOnly never denies early");
+    let v = w.handle(&r).await;
+    assert_eq!(shape(&v), ("allow", None, None, Some(7), Some("2,1")));
+    assert_eq!(var(&v, "waf_profile"), Some("audit"));
+}
+
+#[tokio::test]
+async fn phase1_header_rule_verdict_shape() {
+    let w = waf(&[("p", r#"
+SecRuleEngine On
+SecRule REQUEST_HEADERS:User-Agent "@contains sqlmap" \
+    "id:2,phase:1,deny,status:406,msg:'scanner %{MATCHED_VAR}',setvar:tx.anomaly_score=+5"
+"#)], None);
+    let mut r = req("/x", Some("p"));
+    r.headers.insert("user-agent".into(), vec!["sqlmap/1.0".into()]);
+    let want = ("deny", Some(406), Some("scanner sqlmap/1.0"), Some(5),
+                Some("2"));
+    let e = w.early_verdict(&r).await.expect("phase-1 rule denies early");
+    assert_eq!(shape(&e), want);
+    assert_eq!(shape(&w.handle(&r).await), want);
+}
+
+#[tokio::test]
+async fn response_body_rule_verdict_shape() {
+    let w = waf(&[("resp", r#"
+SecRuleEngine On
+SecResponseBodyAccess On
+SecRule RESPONSE_BODY "@contains secret" \
+    "id:5,phase:4,deny,status:403,msg:'leak',setvar:tx.anomaly_score=+4"
+"#)], None);
+    let mut r = coded(b"the secret payload", "");
+    r.headers.insert("content-type".into(), vec!["text/html".into()]);
+    let d = w.handle(&r).await;
+    assert_eq!(shape(&d),
+               ("deny", Some(403), Some("leak"), Some(4), Some("5")));
+    assert_eq!(var(&d, "waf_profile"), Some("resp"));
+    let mut r = coded(b"benign", "");
+    r.headers.insert("content-type".into(), vec!["text/html".into()]);
+    assert_eq!(shape(&w.handle(&r).await),
+               ("allow", None, None, Some(0), None));
+}
