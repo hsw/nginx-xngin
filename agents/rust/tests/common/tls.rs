@@ -18,9 +18,10 @@ pub fn pair(name: &str) -> (Arc<tls::rustls::ServerConfig>, Arc<ClientConfig>) {
     ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     let ca_key = rcgen::KeyPair::generate().unwrap();
     let ca = ca_params.self_signed(&ca_key).unwrap();
+    let issuer = rcgen::Issuer::from_params(&ca_params, &ca_key);
     let srv_params = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
     let srv_key = rcgen::KeyPair::generate().unwrap();
-    let srv = srv_params.signed_by(&srv_key, &ca, &ca_key).unwrap();
+    let srv = srv_params.signed_by(&srv_key, &issuer).unwrap();
 
     let dir = std::env::temp_dir().join(format!("xngin-tls-{}-{name}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
