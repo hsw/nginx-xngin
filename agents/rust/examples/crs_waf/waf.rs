@@ -269,6 +269,13 @@ impl CrsWaf {
                 ct
             }
         };
+        // RESPONSE_STATUS / RESPONSE_PROTOCOL; a NOTIFY without a
+        // usable status leaves RESPONSE_STATUS at "0"
+        if let Some(Value::Uint(s)) = req.fields.get("status") {
+            if let Ok(s) = u16::try_from(*s) {
+                tx.set_response_status(s, response_protocol(req));
+            }
+        }
         if tx.process_response_headers().is_err() {
             return Verdict::deny(500, "crs-waf: response phase error");
         }
@@ -407,6 +414,17 @@ fn u16_of(req: &Request, name: &str) -> u16 {
         Some(Value::Uint(u)) => *u as u16,
         Some(Value::Int(i)) => *i as u16,
         _ => 0,
+    }
+}
+
+/// RESPONSE_PROTOCOL as the ModSecurity-nginx connector passes it:
+/// nginx answers every HTTP/1.x request with HTTP/1.1, HTTP/2 and
+/// HTTP/3 requests with their own version.
+pub fn response_protocol(req: &Request) -> &'static str {
+    match req.get("http-version") {
+        Some("2.0") => "HTTP 2.0",
+        Some("3.0") => "HTTP 3.0",
+        _ => "HTTP 1.1",
     }
 }
 

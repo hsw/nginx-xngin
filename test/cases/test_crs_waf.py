@@ -42,6 +42,8 @@ SecRule REQUEST_HEADERS:X-Mark "@streq yes" \\
     "id:1003,phase:1,pass,log,msg:'marked request'"
 SecRule RESPONSE_BODY "@contains SECRET-LEAK" \\
     "id:1004,phase:4,deny,status:403,msg:'leak in response'"
+SecRule RESPONSE_STATUS "@streq 500" \\
+    "id:1005,phase:3,deny,status:502,msg:'upstream error'"
 """
 
 # the key order of a record, level by level (the docs' field table);
@@ -426,6 +428,30 @@ def test_response_records(stack, tmp_path, crs_waf_bin):
     assert clean["crs_waf"]["stream"] == "request", clean
     assert clean["request"]["uri"] == "/r/clean"
     assert clean["unique_id"] != req["unique_id"]
+
+
+def test_response_status_rule(stack, tmp_path, crs_waf_bin):
+    """the response NOTIFY's status reaches RESPONSE_STATUS: a held
+    upstream 500 is replaced by the deny of a phase-3 status rule, a 200
+    of the same route passes"""
+    page = {"headers": {"Content-Type": "text/plain"},
+            "body": b"nothing here\n"}
+    be = Backend({"/err": dict(page, status=500), "/ok": page})
+    try:
+        s, ev = _start(stack, tmp_path, crs_waf_bin, be=be)
+        st, body = _req(s, "/r/err")
+        assert st == 502 and b"nothing here" not in body, (st, body)
+        res = _settled(ev, 1)[0]
+        st, body = _req(s, "/r/ok")
+        assert st == 200 and body == b"nothing here\n", (st, body)
+        _settled(ev, 1)
+    finally:
+        be.close()
+    assert res["crs_waf"] == {"profile": "enforce", "stream": "response",
+                              "score": 0, "phase": 3}, res
+    assert _rules(res) == ["1005"], res
+    assert res["is_interrupted"] is True, res
+    assert res["response"]["http_code"] == 502, res
 
 
 @pytest.mark.parametrize("sig", [signal.SIGHUP, signal.SIGTERM],

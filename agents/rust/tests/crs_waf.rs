@@ -853,3 +853,63 @@ async fn a_body_out_of_scope_is_not_decoded() {
     let d = w.handle(&plain_resp(&gz(&p), "gzip", "text/plain", false)).await;
     assert_eq!((var(&d, "waf_rules"), var(&d, "waf_decode")), (Some("5"), Some("capped")));
 }
+
+// ---- RESPONSE_STATUS / RESPONSE_PROTOCOL from the response NOTIFY ----
+
+/// A response NOTIFY on `rules` with `status` (absent: None) and
+/// `http-version` (absent: None).
+fn status_resp(status: Option<Value>, version: Option<&str>) -> Request {
+    let mut r = coded(b"", "");
+    if let Some(s) = status {
+        r.fields.insert("status".into(), s);
+    }
+    if let Some(v) = version {
+        r.fields.insert("http-version".into(), Value::Str(v.into()));
+    }
+    r
+}
+
+#[tokio::test]
+async fn response_status_reaches_phase3_rules() {
+    const RULES: &str = r#"
+SecRuleEngine On
+SecRule RESPONSE_STATUS "@streq 503" "id:20,phase:3,deny,status:403"
+"#;
+    let w = waf(&[("resp", RULES)], None);
+    let d = w.handle(&status_resp(Some(Value::Uint(503)), Some("1.1"))).await;
+    assert_eq!((d.action.as_str(), d.status, var(&d, "waf_rules")),
+               ("deny", Some(403), Some("20")));
+    let a = w.handle(&status_resp(Some(Value::Uint(200)), Some("1.1"))).await;
+    assert_eq!(a.action, "allow");
+}
+
+#[tokio::test]
+async fn response_status_stays_zero_without_a_usable_status() {
+    const RULES: &str = r#"
+SecRuleEngine On
+SecRule RESPONSE_STATUS "@streq 0" "id:21,phase:3,deny,status:403"
+"#;
+    let w = waf(&[("resp", RULES)], None);
+    // absent, or past u16: not set, RESPONSE_STATUS keeps "0"
+    for s in [None, Some(Value::Uint(70000)), Some(Value::Str("503".into()))] {
+        let d = w.handle(&status_resp(s.clone(), Some("1.1"))).await;
+        assert_eq!((d.action.as_str(), var(&d, "waf_rules")), ("deny", Some("21")),
+                   "{s:?}");
+    }
+    let a = w.handle(&status_resp(Some(Value::Uint(200)), Some("1.1"))).await;
+    assert_eq!(a.action, "allow");
+}
+
+#[test]
+fn response_protocol_matches_the_nginx_connector() {
+    // ModSecurity-nginx passes "HTTP 1.1" for every HTTP/1.x request
+    // (nginx answers HTTP/1.1), "HTTP 2.0" and "HTTP 3.0" otherwise.
+    // zentinel-modsec 0.19 resolves no RESPONSE_PROTOCOL for rules, so
+    // the string is pinned here
+    for (ver, want) in [(Some("1.0"), "HTTP 1.1"), (Some("1.1"), "HTTP 1.1"),
+                        (Some("0.9"), "HTTP 1.1"), (None, "HTTP 1.1"),
+                        (Some("2.0"), "HTTP 2.0"), (Some("3.0"), "HTTP 3.0")] {
+        let r = status_resp(Some(Value::Uint(200)), ver);
+        assert_eq!(waf::response_protocol(&r), want, "{ver:?}");
+    }
+}
