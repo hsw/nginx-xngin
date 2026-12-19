@@ -394,6 +394,8 @@ def test_coded_request_body(stack, tmp_path, crs_waf_bin, decode):
                     body=gzip.compress(b"a=1&q=attack-in-gzip"))
     if not decode:
         assert st == 200, body
+        # nothing matched the wire bytes: no record
+        _settled(ev, 0)
         return
     assert st == 403, body
     t = _settled(ev, 1)[0]
@@ -402,6 +404,8 @@ def test_coded_request_body(stack, tmp_path, crs_waf_bin, decode):
     st, body = _req(s, "/", "POST", headers=form,
                     body=gzip.compress(b"a=1&q=benign"))
     assert st == 200, body
+    # the benign one adds no record
+    _settled(ev, 1)
 
 
 def test_response_records(stack, tmp_path, crs_waf_bin):

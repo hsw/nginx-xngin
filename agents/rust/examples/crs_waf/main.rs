@@ -25,10 +25,11 @@
 //! applied, as ModSecurity v3 behind nginx sees them. With
 //! --decode-request-body (off by default; hardening beyond v3) a coded
 //! request body is decoded first, bounded by the same --max-decoded:
-//! when the engine enforces (`SecRuleEngine On`), one that decodes past
-//! the cap or does not decode (an unknown coding included) is denied
-//! 403; under DetectionOnly phase 2 scores the decoded prefix
-//! (`waf_decode=capped`) or the wire bytes.
+//! when the engine enforces (mode `On` after phase 1, a
+//! `ctl:ruleEngine` counted), one that decodes past the cap or does not
+//! decode (an unknown coding included) is denied 403; under
+//! DetectionOnly phase 2 scores the decoded prefix (`waf_decode=capped`)
+//! or the wire bytes; under Off nothing is decoded.
 //!
 //! `--events PATH` (`-` for stdout) appends one ModSecurity v3 JSON
 //! audit-log record per relevant transaction (see events.rs). With it,
@@ -53,7 +54,7 @@ use xngin_rs::Server;
 use zentinel_modsec::ModSecurity;
 
 use events::{Audit, STOP};
-use waf::CrsWaf;
+use waf::{CrsWaf, Profile};
 
 /// Default --max-decoded: 1 MiB of decoded body (response, and request
 /// with --decode-request-body).
@@ -167,7 +168,7 @@ fn main() -> std::io::Result<()> {
             Ok(m) => {
                 eprintln!("profile '{name}': {} rules from {path}",
                           m.rule_count());
-                rulesets.insert(name.clone(), m);
+                rulesets.insert(name.clone(), Profile::new(m));
             }
             Err(e) => {
                 eprintln!("profile '{name}': {path}: {e}");

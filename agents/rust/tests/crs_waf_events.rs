@@ -16,6 +16,11 @@ mod events;
 #[allow(dead_code)]
 #[path = "../examples/crs_waf/waf.rs"]
 mod waf;
+#[allow(dead_code)]
+mod common;
+#[allow(dead_code)]
+#[path = "common/crs.rs"]
+mod crs;
 
 use std::collections::HashMap;
 use std::io::{BufWriter, Write};
@@ -31,8 +36,10 @@ use serde_json::Value as Json;
 use xngin_rs::{AgentHandler, Request, Value};
 use zentinel_modsec::ModSecurity;
 
+use common::gz;
+use crs::{coded_post, cut_post, CRS_SHAPED};
 use events::{Audit, Headers, EVENT_QUEUE, REOPEN, WRITER_BATCH, WRITE_ERRORS, WRITTEN};
-use waf::CrsWaf;
+use waf::{CrsWaf, Profile};
 
 /// Taken by every test that reads or sets the writer's process-wide
 /// statics (`WRITTEN`, `WRITE_ERRORS`, `REOPEN`): tests run in parallel.
@@ -761,7 +768,7 @@ fn rule_ids(t: &Json) -> Vec<String> {
 /// for its event log.
 fn crs_waf(conf: &str, audit: Option<Audit>) -> CrsWaf {
     let mut rulesets = HashMap::new();
-    rulesets.insert("p".to_string(), ModSecurity::from_string(conf).unwrap());
+    rulesets.insert("p".to_string(), Profile::new(ModSecurity::from_string(conf).unwrap()));
     CrsWaf {
         rulesets,
         policy_var: "waf_profile".into(),
@@ -1085,6 +1092,28 @@ async fn own_403_for_an_undecodable_response_is_recorded() {
     assert_eq!(t["crs_waf"]["reason"], v.reason.as_deref().unwrap());
 }
 
+#[tokio::test]
+async fn own_403_after_a_phase2_ctl_rule_engine_on_is_recorded() {
+    // DetectionOnly after phase 1 waived the truncated body's 403; a
+    // phase-2 ctl turned the engine On, so the 403 stands, recorded
+    let (w, rx) = audited(&format!("{}{}", CUT.replace("{engine}", "DetectionOnly"), r#"
+SecRule REQUEST_HEADERS:X-Enforce "@streq 1" "id:61,phase:2,pass,nolog,ctl:ruleEngine=On"
+"#));
+    let mut r = cut_post(b"benign prefix");
+    r.headers.insert("x-enforce".into(), vec!["1".into()]);
+    assert!(w.early_verdict(&r).await.is_none());
+    let v = w.handle(&r).await;
+    assert_eq!((v.status, v.reason.as_deref()),
+               (Some(403), Some("crs-waf: request body truncated")));
+    let recs = records(&rx);
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    let t = &parse(&recs[0])["transaction"];
+    assert_eq!(t["is_interrupted"], true);
+    assert_eq!(t["response"]["http_code"], 403);
+    assert_eq!(t["producer"]["secrules_engine"], "On");
+    assert_eq!(t["crs_waf"]["reason"], "crs-waf: request body truncated");
+}
+
 /// A request-body rule (7) and a response-body rule (5) under
 /// `SecRuleEngine {engine}`.
 const CUT: &str = r#"
@@ -1094,16 +1123,6 @@ SecResponseBodyAccess On
 SecRule REQUEST_BODY "@contains evil" "id:7,phase:2,deny,status:403,msg:'evil body'"
 SecRule RESPONSE_BODY "@contains secret" "id:5,phase:4,deny,status:403,msg:'leak'"
 "#;
-
-/// A POST of `body` the engine cut short.
-fn cut_post(body: &[u8]) -> Request {
-    let mut r = bare_req("/upload");
-    r.fields.insert("method".into(), Value::Str("POST".into()));
-    r.headers.insert("content-type".into(), vec!["text/plain".into()]);
-    r.body = body.to_vec();
-    r.body_truncated = true;
-    r
-}
 
 /// What crs_waf would deny on its own under `SecRuleEngine On`: a cut
 /// body with a match in its prefix, a cut head, an undecodable response.
@@ -1158,9 +1177,13 @@ async fn detection_only_records_the_allow_with_the_own_deny_reason() {
 
 #[tokio::test]
 async fn engine_off_records_no_own_deny_reason() {
-    // nothing runs in v3: no record
+    // nothing runs in v3: no record, though the allows of a truncated
+    // body or head say what was waived (nothing is decoded under Off)
     let (w, rx) = audited(&CUT.replace("{engine}", "Off"));
-    own_deny_cases(&w).await;
+    let [body, head, resp] = own_deny_cases(&w).await;
+    assert_eq!(body.reason.as_deref(), Some("crs-waf: request body truncated"));
+    assert_eq!(head.reason.as_deref(), Some("crs-waf: request headers truncated"));
+    assert_eq!(resp.reason, None);
     assert!(records(&rx).is_empty());
 }
 
@@ -1191,21 +1214,11 @@ fn decoding(engine: &str) -> (CrsWaf, Receiver<String>) {
     (w, rx)
 }
 
-/// A POST of `wire` coded `ce`.
-fn coded_post(wire: &[u8], ce: &str) -> Request {
-    let mut r = cut_post(wire);
-    r.body_truncated = false;
-    r.headers.insert("content-encoding".into(), vec![ce.into()]);
-    r
-}
-
 /// `len` bytes of gzip-coded text, `evil` at its start.
 fn gz_evil(len: usize) -> Vec<u8> {
     let mut plain = vec![b'a'; len];
     plain[..4].copy_from_slice(b"evil");
-    let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-    e.write_all(&plain).unwrap();
-    e.finish().unwrap()
+    gz(&plain)
 }
 
 #[tokio::test]
@@ -1542,37 +1555,6 @@ async fn detection_only_response_record_has_the_response_status() {
     has(&recs[0], r#""crs_waf":{"profile":"p","stream":"response","score":0}}}"#);
 }
 
-/// CRS v4's score variables, as `tests/crs_waf.rs` `CRS_SHAPED`: the
-/// blocking inbound sum and check in phase 2, the outbound ones in
-/// phase 4; `TX:anomaly_score` stays unset (CRS fills it in phase 5).
-const CRS_SHAPED: &str = r#"
-SecRuleEngine On
-SecResponseBodyAccess On
-SecAction "id:901,phase:1,pass,nolog,\
-setvar:tx.blocking_inbound_anomaly_score=0,\
-setvar:tx.blocking_outbound_anomaly_score=0,\
-setvar:tx.inbound_anomaly_score_pl1=0,\
-setvar:tx.outbound_anomaly_score_pl1=0"
-SecRule REQUEST_HEADERS:X-Evil "@streq yes" \
-    "id:2,phase:1,pass,log,msg:'evil header',setvar:tx.inbound_anomaly_score_pl1=+5"
-SecRule ARGS "@contains evil" \
-    "id:1,phase:2,pass,log,msg:'evil arg',setvar:tx.inbound_anomaly_score_pl1=+5"
-SecRule ARGS "@contains odd" \
-    "id:3,phase:2,pass,log,msg:'odd arg',setvar:tx.inbound_anomaly_score_pl1=+3"
-SecAction "id:949060,phase:2,pass,nolog,\
-setvar:tx.blocking_inbound_anomaly_score=+%{tx.inbound_anomaly_score_pl1}"
-SecRule TX:BLOCKING_INBOUND_ANOMALY_SCORE "@ge 5" \
-    "id:949110,phase:2,deny,status:403,msg:'Inbound Anomaly Score Exceeded'"
-SecRule RESPONSE_BODY "@contains secret" \
-    "id:5,phase:4,pass,log,msg:'leak',setvar:tx.outbound_anomaly_score_pl1=+4"
-SecRule RESPONSE_BODY "@contains notice" \
-    "id:6,phase:4,pass,log,msg:'notice',setvar:tx.outbound_anomaly_score_pl1=+2"
-SecAction "id:959060,phase:4,pass,nolog,\
-setvar:tx.blocking_outbound_anomaly_score=+%{tx.outbound_anomaly_score_pl1}"
-SecRule TX:BLOCKING_OUTBOUND_ANOMALY_SCORE "@ge 4" \
-    "id:959100,phase:4,deny,status:403,msg:'Outbound Anomaly Score Exceeded'"
-"#;
-
 /// The verdict of `r` and the `crs_waf.score` of its one record.
 async fn scored(w: &CrsWaf, rx: &Receiver<String>, r: &Request) -> (Option<i64>, i64) {
     let v = w.handle(r).await;
@@ -1602,25 +1584,27 @@ async fn record_score_is_the_verdicts() {
 #[tokio::test]
 async fn own_403_record_score_follows_the_stream() {
     // crs_waf's own 403 carries no score; its record has the stream's
-    // blocking score so far: a truncated request body after phase 1,
-    // an undecodable response after phase 3 (the outbound sum is phase 4)
+    // blocking score so far: the inbound sum of phase 1 for a truncated
+    // request body, the outbound sum of phase 3 for an undecodable
+    // response (not TX:anomaly_score, unset, nor the other stream's)
     let (w, rx) = audited(CRS_SHAPED);
-    let mut r = bare_req("/upload");
+    let mut r = cut_post(b"a prefix");
     r.headers.insert("x-evil".into(), vec!["yes".into()]);
-    r.body_truncated = true;
     let v = w.handle(&r).await;
-    assert_eq!((v.status, v.score), (Some(403), None));
+    assert_eq!((v.status, v.score, v.reason.as_deref()),
+               (Some(403), None, Some("crs-waf: request body truncated")));
     let recs = records(&rx);
     assert_eq!(recs.len(), 1, "{recs:?}");
-    // phase 2 never ran: the phase-1 init stands
-    assert_eq!(parse(&recs[0])["transaction"]["crs_waf"]["score"], 0);
+    assert_eq!(parse(&recs[0])["transaction"]["crs_waf"]["score"], 5);
     let mut r = resp_req(b"not gzip at all");
     r.headers.insert("content-encoding".into(), vec!["gzip".into()]);
+    r.headers.insert("x-leak".into(), vec!["yes".into()]);
     let v = w.handle(&r).await;
     assert_eq!((v.status, v.score), (Some(403), None));
+    assert!(v.reason.as_deref().unwrap().starts_with("crs-waf: undecodable"));
     let recs = records(&rx);
     assert_eq!(recs.len(), 1, "{recs:?}");
-    assert_eq!(parse(&recs[0])["transaction"]["crs_waf"]["score"], 0);
+    assert_eq!(parse(&recs[0])["transaction"]["crs_waf"]["score"], 1);
 }
 
 // --- records: caps ------------------------------------------------------
@@ -1723,10 +1707,9 @@ SecRule RESPONSE_BODY "@contains secret" "id:5,phase:4,deny,status:403,msg:'leak
 }
 
 #[tokio::test]
-async fn undecodable_response_after_a_replay_deny_keeps_its_rule() {
-    // the decode step still runs after the replay's deny (the verdict
-    // is crs_waf's own 403, as without --events): its record holds the
-    // replay's message too
+async fn undecodable_response_after_a_replay_deny_is_the_rules() {
+    // the body is not decoded after the replay's deny: the rule's
+    // verdict stands, and its record names the rule and its phase
     let (w, rx) = audited(r#"
 SecRuleEngine On
 SecRule REQUEST_HEADERS:X-Evil "@streq yes" "id:2,phase:1,deny,status:406,msg:'evil header'"
@@ -1734,16 +1717,46 @@ SecRule REQUEST_HEADERS:X-Evil "@streq yes" "id:2,phase:1,deny,status:406,msg:'e
     let mut r = evil_replay(b"not gzip at all");
     r.headers.insert("content-encoding".into(), vec!["gzip".into()]);
     let v = w.handle(&r).await;
-    assert_eq!((v.action.as_str(), v.status), ("deny", Some(403)));
+    assert_eq!((v.action.as_str(), v.status, v.reason.as_deref()),
+               ("deny", Some(406), Some("evil header")));
     let recs = records(&rx);
     assert_eq!(recs.len(), 1, "{recs:?}");
     let r = parse(&recs[0]);
     let t = &r["transaction"];
     assert_eq!(t["messages"][0]["details"]["ruleId"], "2");
     assert_eq!(t["messages"].as_array().unwrap().len(), 1);
-    assert_eq!(t["crs_waf"]["reason"], v.reason.as_deref().unwrap());
-    assert!(t["crs_waf"].get("phase").is_none(), "{t}");
-    assert_eq!(t["response"]["http_code"], 403);
+    assert!(t["crs_waf"].get("reason").is_none(), "{t}");
+    assert_eq!(t["crs_waf"]["phase"], 1);
+    assert_eq!(t["response"]["http_code"], 406);
+}
+
+#[tokio::test]
+async fn undecodable_response_after_a_phase3_deny_is_the_rules() {
+    // a phase-3 deny skips the decode step too: the record names the
+    // rule and its phase, with no decode reason
+    let (w, rx) = audited(r#"
+SecRuleEngine On
+SecResponseBodyAccess On
+SecRule REQUEST_URI "@beginsWith /" "id:10,phase:1,pass,log,msg:'request seen'"
+SecRule RESPONSE_STATUS "@streq 503" "id:9,phase:3,deny,status:502,msg:'upstream down'"
+SecRule RESPONSE_BODY "@contains secret" "id:5,phase:4,deny,status:403,msg:'leak'"
+"#);
+    let mut r = resp_req(b"not gzip at all");
+    r.fields.insert("status".into(), Value::Uint(503));
+    r.headers.insert("content-encoding".into(), vec!["gzip".into()]);
+    let v = w.handle(&r).await;
+    assert_eq!((v.action.as_str(), v.status, v.reason.as_deref()),
+               ("deny", Some(502), Some("upstream down")));
+    let recs = records(&rx);
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    let r = parse(&recs[0]);
+    let t = &r["transaction"];
+    assert_eq!(rule_ids(t), ["9"]);
+    assert!(t["crs_waf"].get("reason").is_none(), "{t}");
+    assert_eq!(t["crs_waf"]["phase"], 3);
+    assert_eq!(t["crs_waf"]["stream"], "response");
+    assert_eq!(t["is_interrupted"], true);
+    assert_eq!(t["response"]["http_code"], 502);
 }
 
 #[tokio::test]

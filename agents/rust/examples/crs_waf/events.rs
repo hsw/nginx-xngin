@@ -730,9 +730,10 @@ pub struct Seen<'a> {
     pub verdict: &'a Verdict,
     /// The phase of the rule intervention that denied.
     pub phase: Option<u8>,
-    /// crs_waf's own deny reason (a truncated head or body, an
-    /// undecodable response body); on an allow, the own deny the engine
-    /// mode waived.
+    /// crs_waf's own deny reason (a truncated head or body; with
+    /// `--decode-request-body` a request body that decodes past
+    /// `--max-decoded` or does not decode; an undecodable response
+    /// body); on an allow, the own deny the engine mode waived.
     pub reason: Option<&'a str>,
 }
 
