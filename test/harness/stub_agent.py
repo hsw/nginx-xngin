@@ -49,6 +49,9 @@ empty body is one empty LAST frame); the verdict then goes without FIN
 (SPEC §4.3: more frames follow). Knobs, not combined with hold:
   stream_gap_ms: the frames after the first go out this far apart
       (timers; the first goes with the verdict)
+  stream_gate: path; the first frame still goes with the verdict, later
+      frames (and the ABORT or the close) wait until this path exists.
+      Combined with stream_gap_ms, the gaps start once the path exists
   stream_stop_before_last: every byte goes out, LAST never does
   stream_abort_after: k: k frames, then ABORT on the stream
   stream_close_after: k: k frames, then the stub closes the conn
@@ -765,7 +768,9 @@ class Conn:
         frames on the decision stream (see the module docstring).
         Returns the bytes that go out with the verdict; with
         stream_gap_ms timers write the later frames (and the ABORT or
-        the close)."""
+        the close).  stream_gate holds those later frames until the
+        path exists, so a test can keep the page due across a slow
+        verdict observation."""
         sb = behavior.get("stream_body")
         size = behavior.get("stream_body_size")
         if sb is None and size is None:
@@ -785,16 +790,36 @@ class Conn:
             close = True
             frames = frames[:int(behavior["stream_close_after"])]
         gap = behavior.get("stream_gap_ms", 0) / 1000
-        if close and (not gap or not frames):
+        gate = behavior.get("stream_gate")
+        paced = bool(gap) or bool(gate)
+        if close and (not paced or not frames):
             self.close_after = True     # run() closes after the write
             close = False
-        if not gap:
+        if not paced:
             return b"".join(frames)
         loop = asyncio.get_running_loop()
-        for i, f in enumerate(frames[1:], 1):
-            loop.call_later(gap * i, self.write_late, f)
-        if close:
-            loop.call_later(gap * len(frames), self.close_late)
+
+        def send_rest():
+            rest = frames[1:]
+            if gap:
+                for i, f in enumerate(rest, 1):
+                    loop.call_later(gap * i, self.write_late, f)
+                if close:
+                    loop.call_later(gap * len(frames), self.close_late)
+            else:
+                for f in rest:
+                    self.write_late(f)
+                if close:
+                    self.close_late()
+
+        if gate:
+            async def wait_gate():
+                while not os.path.exists(gate):
+                    await asyncio.sleep(0.01)
+                send_rest()
+            loop.create_task(wait_gate())
+        else:
+            send_rest()
         return frames[0] if frames else b""
 
     async def decide(self, sid):

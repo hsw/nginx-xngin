@@ -1,10 +1,11 @@
 """Stub agent streamed bodies: behavior.stream_body / stream_body_size
 split at the conn's negotiated max-frame-size, plus the pacing and
-failure knobs (stream_gap_ms, stream_stop_before_last,
+failure knobs (stream_gap_ms, stream_gate, stream_stop_before_last,
 stream_abort_after, stream_close_after)."""
 
 import asyncio
 import socket
+import threading
 import time
 
 import pytest
@@ -224,6 +225,29 @@ def test_e2e_decide_gap_frames():
     assert times[1] - times[0] >= 0.075, times
     for prev, cur in zip(times, times[1:]):
         assert cur - prev >= 0.075, times
+
+
+def test_e2e_stream_gate_holds_later_frames(tmp_path):
+    """stream_gate: the first frame goes with the verdict, later frames
+    wait until the path exists"""
+    gate = tmp_path / "go"
+
+    def release():
+        time.sleep(0.25)
+        gate.write_text("1")
+
+    threading.Thread(target=release, daemon=True).start()
+    rules = {"rules": [{"match": {}, "verdict": DENY,
+                        "behavior": {"stream_body_size": 10000,
+                                     "stream_gate": str(gate)}}]}
+    got, eof = scenario(rules, notify(1), secs=1.5)
+    assert not eof
+    rest = _verdict_then_bodies(got)
+    frames = [fr for _, fr in rest]
+    check_body_frames(frames, 1, stub_agent.stream_pattern(10000), 4096)
+    times = [t for t, _ in rest]
+    assert times[0] < 0.2, times
+    assert times[1] >= 0.2, times
 
 
 def test_e2e_early_abort_after_gap():
