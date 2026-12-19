@@ -1,0 +1,67 @@
+# Weekly version updates. Semver-compatible updates are grouped into one
+# pull request per ecosystem; breaking ones arrive one per dependency.
+#
+# Not tracked here (pinned in scripts, not in a manifest): the nginx,
+# Angie, freenginx and AWS-LC source versions in .github/workflows/ci.yml,
+# test/Dockerfile and test/awslc/build.sh, the dist matrix images in
+# .github/workflows/dist.yml, and the Python test packages pip-installed
+# inline in CI.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /agents/rust
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      # x.y.z -> x.y.z' is compatible in Cargo, 0.x included
+      cargo-patch:
+        patterns: ["*"]
+        update-types: [patch]
+      # Dependabot calls 0.x -> 0.y "minor", but Cargo treats it as
+      # breaking: list the 0.x direct dependencies here so their bumps
+      # get their own pull requests, as majors do.
+      cargo-minor:
+        patterns: ["*"]
+        update-types: [minor]
+        exclude-patterns:
+          - async-trait
+          - libc
+          - prometheus
+          - rcgen
+          - regex-syntax
+          - tokio-rustls
+          - zentinel-modsec
+          - zstd
+
+  - package-ecosystem: gomod
+    directory: /agents/go
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      gomod-minor-patch:
+        patterns: ["*"]
+        update-types: [minor, patch]
+
+  - package-ecosystem: github-actions
+    directories:
+      - /
+      - /.github/actions/example-agents
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      actions-minor-patch:
+        patterns: ["*"]
+        update-types: [minor, patch]
+
+  - package-ecosystem: docker
+    directory: /test
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      docker-minor-patch:
+        patterns: ["*"]
+        update-types: [minor, patch]
