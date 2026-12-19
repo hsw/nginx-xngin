@@ -35,4 +35,4 @@ serde_json = "1"
 # process collector (Linux only; no protobuf)
 prometheus = { version = "0.14", default-features = false, features = ["process"] }
 rcgen = "0.13"
-zentinel-modsec = "0.5"
+zentinel-modsec = "0.19"

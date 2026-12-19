@@ -20,17 +20,30 @@
 //! On` in the profile conf. Coded response bodies are decoded up to
 //! --max-decoded bytes (default 1 MiB): phase 4 sees that prefix, and
 //! the verdict on a body cut there carries `waf_decode=capped`.
+//!
+//! `--events PATH` (`-` for stdout) appends one ModSecurity v3 JSON
+//! audit-log record per relevant transaction (see events.rs). With it,
+//! SIGHUP reopens PATH (log rotation), and the first SIGTERM or SIGINT
+//! stops the agent and waits a bounded time for the queued records; a
+//! second one stops waiting. Without it no signal is handled.
 
+#[macro_use]
+mod events;
 mod waf;
 
 use std::collections::HashMap;
 use std::env;
+use std::io::Write;
 use std::path::Path;
 use std::process::exit;
+use std::sync::Arc;
+
+use tokio::sync::Notify;
 
 use xngin_rs::Server;
 use zentinel_modsec::ModSecurity;
 
+use events::{Audit, STOP};
 use waf::CrsWaf;
 
 /// Default --max-decoded: 1 MiB of decoded response body.
@@ -40,14 +53,13 @@ fn usage() -> ! {
     eprintln!(
         "usage: crs_waf --listen ADDR --profile NAME=CONF [--profile ...] \\\n\
          \x20      [--policy-var waf_profile] [--default-profile NAME] \\\n\
-         \x20      [--max-decoded BYTES] \\\n\
+         \x20      [--max-decoded BYTES] [--events PATH|-] \\\n\
          \x20      [--tls-cert P --tls-key P [--tls-client-ca P]]"
     );
     exit(2);
 }
 
-#[tokio::main]
-async fn main() -> std::io::Result<()> {
+fn main() -> std::io::Result<()> {
     let mut listen = "unix:/tmp/xngin-waf.sock".to_string();
     let mut profiles: Vec<(String, String)> = Vec::new();
     let mut policy_var = "waf_profile".to_string();
@@ -56,6 +68,7 @@ async fn main() -> std::io::Result<()> {
     let mut cert = None;
     let mut key = None;
     let mut client_ca = None;
+    let mut events_path = None;
 
     let args: Vec<String> = env::args().collect();
     let mut i = 1;
@@ -98,6 +111,11 @@ async fn main() -> std::io::Result<()> {
                 };
                 i += 1;
             }
+            "--events" => {
+                let Some(v) = args.get(i + 1) else { usage() };
+                events_path = Some(v.clone());
+                i += 1;
+            }
             "--tls-cert" => {
                 cert = Some(args[i + 1].clone());
                 i += 1;
@@ -120,6 +138,16 @@ async fn main() -> std::io::Result<()> {
         usage();
     }
 
+    // with --events, the signals are handled from here on, before the
+    // rulesets load (slow with a full CRS tree): a rotation or a stop
+    // during startup does not kill the agent. Without it SIGHUP and
+    // SIGTERM keep their default actions.
+    let events_cfg = events_path.map(|p| {
+        let stop = Arc::new(Notify::new());
+        events::handle_signals(stop.clone());
+        (p, stop)
+    });
+
     let mut rulesets = HashMap::new();
     for (name, path) in &profiles {
         match ModSecurity::from_file(path) {
@@ -140,6 +168,31 @@ async fn main() -> std::io::Result<()> {
             exit(2);
         }
     }
+    let tls = match cert {
+        Some(c) => Some(xngin_rs::tls::server_config(
+            Path::new(&c),
+            Path::new(key.as_deref().expect("--tls-key")),
+            client_ca.as_deref().map(Path::new),
+        )?),
+        None => None,
+    };
+
+    // startup errors exit above, before --events is opened; then the
+    // writer thread: the handler only try_sends finished records. The
+    // handler (through the Server) holds the only sender, so dropping
+    // the runtime ends the writer once it drained the queue; main keeps
+    // the counts only.
+    let (audit, events_run) = match events_cfg {
+        Some((p, stop)) => {
+            let out = events::open(&p).unwrap_or_else(|e| events::fail(&e));
+            let (ev, rx) = events::channel();
+            let writer = events::start_writer(rx, out);
+            let audit = Audit::new(ev, events::hostname());
+            let counts = audit.counts();
+            (Some(audit), Some((stop, writer, counts)))
+        }
+        None => (None, None),
+    };
 
     eprintln!(
         "crs-waf listening on {listen} ({} profiles, policy var '{policy_var}')",
@@ -150,14 +203,35 @@ async fn main() -> std::io::Result<()> {
         policy_var,
         default_profile,
         max_decoded,
+        audit,
     });
     srv.agent_id = "crs-waf/1.0".into();
-    if let Some(c) = cert {
-        srv.tls = Some(xngin_rs::tls::server_config(
-            Path::new(&c),
-            Path::new(key.as_deref().expect("--tls-key")),
-            client_ca.as_deref().map(Path::new),
-        )?);
-    }
-    srv.listen(&listen).await
+    srv.tls = tls;
+    // the runtime #[tokio::main] builds
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let Some((stop, writer, counts)) = events_run else {
+        return rt.block_on(srv.listen(&listen));
+    };
+    rt.block_on(async move {
+        tokio::select! {
+            r = srv.listen(&listen) => {
+                if let Err(e) = r {
+                    events::fail(&format!("{listen}: {e}"));
+                }
+            }
+            // a diagnostic that blocks (stderr on a full pipe) is
+            // bounded by the signal thread's watchdog
+            _ = stop.notified() => say!(
+                "crs_waf: {}, stopping",
+                STOP.get().map_or("a signal", |s| s.1)
+            ),
+        }
+    });
+    // stops accepting and ends every conn and stream; with them goes
+    // the handler, the last event sender
+    drop(rt);
+    events::finish(writer, &counts);
+    Ok(())
 }

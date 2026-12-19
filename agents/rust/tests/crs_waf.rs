@@ -2,6 +2,9 @@
 //! the NOTIFY `vars` KVL, request/response phase wiring, and verdict
 //! shape — all against inline SecRule confs (no CRS download needed).
 
+#[allow(dead_code)]
+#[path = "../examples/crs_waf/events.rs"]
+mod events;
 #[path = "../examples/crs_waf/waf.rs"]
 mod waf;
 
@@ -35,6 +38,9 @@ SecResponseBodyAccess On
 SecRule RESPONSE_BODY "@contains secret" "id:5,phase:4,deny,status:403"
 "#;
 
+/// 1 MiB: the decode cap of `waf()`.
+const MIB: usize = 1 << 20;
+
 fn waf(profiles: &[(&str, &str)], default: Option<&str>) -> CrsWaf {
     let mut rulesets = HashMap::new();
     for (name, conf) in profiles {
@@ -48,6 +54,7 @@ fn waf(profiles: &[(&str, &str)], default: Option<&str>) -> CrsWaf {
         policy_var: "waf_profile".into(),
         default_profile: default.map(str::to_string),
         max_decoded: MIB,
+        audit: None,
     }
 }
 
@@ -65,6 +72,38 @@ fn req(uri: &str, profile: Option<&str>) -> Request {
         );
     }
     r
+}
+
+/// An `http-response` NOTIFY of `body` on `profile`.
+fn response(profile: &str, body: &[u8]) -> Request {
+    let mut r = req("/x", Some(profile));
+    r.msg = "http-response".into();
+    r.body = body.to_vec();
+    r
+}
+
+/// An `http-response` on the `resp` profile; no `content-encoding`
+/// header when `ce` is empty.
+fn coded(body: &[u8], ce: &str) -> Request {
+    let mut r = response("resp", body);
+    if !ce.is_empty() {
+        r.headers.insert("content-encoding".into(), vec![ce.into()]);
+    }
+    r
+}
+
+fn var<'a>(v: &'a xngin_rs::Verdict, name: &str) -> Option<&'a str> {
+    v.vars
+        .iter()
+        .find(|(k, _)| k == name)
+        .map(|(_, v)| v.as_str())
+}
+
+/// `(action, status, reason, score, waf_rules)` of a verdict.
+fn shape(v: &xngin_rs::Verdict)
+         -> (&str, Option<i32>, Option<&str>, Option<i64>, Option<&str>) {
+    (v.action.as_str(), v.status, v.reason.as_deref(), v.score,
+     var(v, "waf_rules"))
 }
 
 #[tokio::test]
@@ -153,10 +192,38 @@ async fn response_body_rules_deny() {
     assert_eq!(w.handle(&resp(b"benign")).await.action, "allow");
 }
 
-// ---- coded response bodies past the decode cap ----
+/// The response NOTIFY carries Content-Type as its own `content-type`
+/// field, not in `headers`: phase 3 must see it, and so must
+/// SecResponseBodyMimeType, or no body of a listed type is inspected.
+#[tokio::test]
+async fn response_content_type_field_reaches_the_rules() {
+    const RULES: &str = r#"
+SecRuleEngine On
+SecResponseBodyAccess On
+SecResponseBodyMimeType text/plain
+SecRule RESPONSE_BODY "@contains secret" "id:5,phase:4,deny,status:403"
+SecRule RESPONSE_HEADERS:Content-Type "@contains x-evil" "id:6,phase:3,deny,status:403"
+"#;
+    let w = waf(&[("resp", RULES)], None);
+    let resp = |ct: Option<&str>, body: &[u8]| {
+        let mut r = coded(body, "");
+        if let Some(ct) = ct {
+            r.fields.insert("content-type".into(), Value::Str(ct.into()));
+        }
+        r
+    };
+    let d = w.handle(&resp(Some("text/plain; charset=utf-8"), b"a secret")).await;
+    let s = shape(&d);
+    assert_eq!((s.0, s.1, s.4), ("deny", Some(403), Some("5")));
+    let d = w.handle(&resp(Some("application/x-evil"), b"benign")).await;
+    let s = shape(&d);
+    assert_eq!((s.0, s.4), ("deny", Some("6")));
+    // a type the list leaves out, or none at all: the body is not seen
+    assert_eq!(w.handle(&resp(Some("image/png"), b"a secret")).await.action, "allow");
+    assert_eq!(w.handle(&resp(None, b"a secret")).await.action, "allow");
+}
 
-/// 1 MiB: the decode cap of `waf()`.
-const MIB: usize = 1 << 20;
+// ---- coded response bodies past the decode cap ----
 
 fn gz(d: &[u8]) -> Vec<u8> {
     use std::io::Write;
@@ -180,25 +247,6 @@ fn page(len: usize, secret_at: Option<usize>) -> Vec<u8> {
         v[at..at + 6].copy_from_slice(b"secret");
     }
     v
-}
-
-/// An `http-response` on the `resp` profile; no `content-encoding`
-/// header when `ce` is empty.
-fn coded(body: &[u8], ce: &str) -> Request {
-    let mut r = req("/x", Some("resp"));
-    r.msg = "http-response".into();
-    r.body = body.to_vec();
-    if !ce.is_empty() {
-        r.headers.insert("content-encoding".into(), vec![ce.into()]);
-    }
-    r
-}
-
-fn var<'a>(v: &'a xngin_rs::Verdict, name: &str) -> Option<&'a str> {
-    v.vars
-        .iter()
-        .find(|(k, _)| k == name)
-        .map(|(_, v)| v.as_str())
 }
 
 #[tokio::test]
@@ -290,4 +338,170 @@ async fn max_decoded_sets_the_cap() {
     let a = w.handle(&coded(&gz(&page(4096, None)), "gzip")).await;
     assert_eq!(a.action, "allow", "{:?}", a.reason);
     assert_eq!(var(&a, "waf_decode"), None);
+}
+
+/// A phase-1 rule the response's request replay trips on `x-evil`.
+const REPLAY_RULES: &str = r#"
+SecRuleEngine On
+SecResponseBodyAccess On
+SecRule REQUEST_HEADERS:X-Evil "@streq yes" "id:2,phase:1,deny,status:406,msg:'evil header'"
+SecRule RESPONSE_BODY "@contains secret" "id:5,phase:4,deny,status:403"
+"#;
+
+/// [`coded`] for a request whose replay trips rule 2 of [`REPLAY_RULES`].
+fn replay_denied(body: &[u8], ce: &str) -> Request {
+    let mut r = coded(body, ce);
+    r.fields.insert(
+        "req-headers".into(),
+        Value::Kvl(vec![("x-evil".into(), Value::Str("yes".into()))]),
+    );
+    r
+}
+
+#[tokio::test]
+async fn replay_deny_keeps_the_decode_step() {
+    // the replay's intervention skips phases 3 and 4, but the body is
+    // still decoded: an undecodable one gets crs_waf's own 403, and a
+    // cut one marks the rule's verdict capped
+    let mut w = waf(&[("resp", REPLAY_RULES)], None);
+    let d = w.handle(&replay_denied(b"not gzip at all", "gzip")).await;
+    assert_eq!((d.action.as_str(), d.status), ("deny", Some(403)));
+    assert!(d.reason.as_deref().unwrap_or("").starts_with("crs-waf: undecodable"),
+            "{:?}", d.reason);
+    assert_eq!(var(&d, "waf_rules"), None);
+
+    w.max_decoded = 4096;
+    let d = w.handle(&replay_denied(&gz(&page(16384, None)), "gzip")).await;
+    assert_eq!((d.action.as_str(), d.status), ("deny", Some(406)));
+    assert_eq!(var(&d, "waf_rules"), Some("2"));
+    assert_eq!(var(&d, "waf_decode"), Some("capped"));
+
+    // a plain body: the rule's verdict, phase 4 never ran
+    let d = w.handle(&replay_denied(b"the secret page", "")).await;
+    assert_eq!((d.action.as_str(), d.status), ("deny", Some(406)));
+    assert_eq!(var(&d, "waf_rules"), Some("2"));
+    assert_eq!(var(&d, "waf_decode"), None);
+}
+
+// ---- verdicts the zentinel-modsec upgrade must not move ----
+//
+// Each case pins the full verdict shape: action, status, reason,
+// score and the waf_* verdict vars.
+
+#[tokio::test]
+async fn noauditlog_rule_still_denies() {
+    // noauditlog only keeps a message out of the audit log: the rule
+    // still intervenes with its own status and message
+    let w = waf(&[("p", r#"
+SecRuleEngine On
+SecRule ARGS "@contains quiet" \
+    "id:10,phase:2,deny,status:403,noauditlog,msg:'quiet arg',setvar:tx.anomaly_score=+5"
+"#)], None);
+    let d = w.handle(&req("/x?q=quiet", Some("p"))).await;
+    assert_eq!(shape(&d),
+               ("deny", Some(403), Some("quiet arg"), Some(5), Some("10")));
+    assert_eq!(var(&d, "waf_profile"), Some("p"));
+}
+
+#[tokio::test]
+async fn chain_rule_denies() {
+    // both links must match; the starter carries id, msg and the deny
+    let w = waf(&[("p", r#"
+SecRuleEngine On
+SecRule REQUEST_URI "@beginsWith /admin" \
+    "id:20,phase:1,deny,status:403,msg:'admin probe',chain"
+    SecRule REQUEST_HEADERS:User-Agent "@contains curl" \
+        "setvar:tx.anomaly_score=+3"
+"#)], None);
+    let mut r = req("/admin/x", Some("p"));
+    r.headers.insert("user-agent".into(), vec!["curl/8".into()]);
+    let d = w.handle(&r).await;
+    assert_eq!(shape(&d),
+               ("deny", Some(403), Some("admin probe"), Some(3), Some("20")));
+    let e = w.early_verdict(&r).await.expect("phase-1 chain denies early");
+    assert_eq!(shape(&e),
+               ("deny", Some(403), Some("admin probe"), Some(3), Some("20")));
+
+    // one link alone does not match
+    let a = w.handle(&req("/admin/x", Some("p"))).await;
+    assert_eq!(shape(&a), ("allow", None, None, Some(0), None));
+    let mut r2 = req("/public", Some("p"));
+    r2.headers.insert("user-agent".into(), vec!["curl/8".into()]);
+    let a = w.handle(&r2).await;
+    assert_eq!(shape(&a), ("allow", None, None, Some(0), None));
+}
+
+#[tokio::test]
+async fn detection_only_reports_rules_and_score() {
+    let w = waf(&[("audit", r#"
+SecRuleEngine DetectionOnly
+SecRule ARGS "@contains evil" \
+    "id:1,phase:2,deny,status:403,msg:'evil arg',setvar:tx.anomaly_score=+5"
+SecRule REQUEST_HEADERS:User-Agent "@contains sqlmap" \
+    "id:2,phase:1,deny,status:403,msg:'scanner',setvar:tx.anomaly_score=+2"
+"#)], None);
+    let mut r = req("/x?q=evil", Some("audit"));
+    r.headers.insert("user-agent".into(), vec!["sqlmap/1.0".into()]);
+    assert!(w.early_verdict(&r).await.is_none(),
+            "DetectionOnly never denies early");
+    let v = w.handle(&r).await;
+    assert_eq!(shape(&v), ("allow", None, None, Some(7), Some("2,1")));
+    assert_eq!(var(&v, "waf_profile"), Some("audit"));
+}
+
+#[tokio::test]
+async fn phase1_header_rule_verdict_shape() {
+    let w = waf(&[("p", r#"
+SecRuleEngine On
+SecRule REQUEST_HEADERS:User-Agent "@contains sqlmap" \
+    "id:2,phase:1,deny,status:406,msg:'scanner %{MATCHED_VAR}',setvar:tx.anomaly_score=+5"
+"#)], None);
+    let mut r = req("/x", Some("p"));
+    r.headers.insert("user-agent".into(), vec!["sqlmap/1.0".into()]);
+    let want = ("deny", Some(406), Some("scanner sqlmap/1.0"), Some(5),
+                Some("2"));
+    let e = w.early_verdict(&r).await.expect("phase-1 rule denies early");
+    assert_eq!(shape(&e), want);
+    assert_eq!(shape(&w.handle(&r).await), want);
+}
+
+#[tokio::test]
+async fn response_body_rule_verdict_shape() {
+    let w = waf(&[("resp", r#"
+SecRuleEngine On
+SecResponseBodyAccess On
+SecRule RESPONSE_BODY "@contains secret" \
+    "id:5,phase:4,deny,status:403,msg:'leak',setvar:tx.anomaly_score=+4"
+"#)], None);
+    let mut r = coded(b"the secret payload", "");
+    r.headers.insert("content-type".into(), vec!["text/html".into()]);
+    let d = w.handle(&r).await;
+    assert_eq!(shape(&d),
+               ("deny", Some(403), Some("leak"), Some(4), Some("5")));
+    assert_eq!(var(&d, "waf_profile"), Some("resp"));
+    let mut r = coded(b"benign", "");
+    r.headers.insert("content-type".into(), vec!["text/html".into()]);
+    assert_eq!(shape(&w.handle(&r).await),
+               ("allow", None, None, Some(0), None));
+}
+
+/// A `block` with no `SecDefaultAction` for its phase denies under
+/// zentinel-modsec (ModSecurity v3 passes); a profile that sets a
+/// passing default for phases 3 and 4, as docs/examples.md suggests
+/// for stock CRS, keeps a response rule's `block` to the scoring.
+#[tokio::test]
+async fn response_block_follows_the_phase_default() {
+    let rule = r#"SecRule RESPONSE_BODY "@contains secret" "id:5,phase:4,block,msg:'leak'""#;
+    let bare = format!("SecRuleEngine On\nSecResponseBodyAccess On\n{rule}\n");
+    let with_default = format!(
+        "SecRuleEngine On\nSecResponseBodyAccess On\n\
+         SecDefaultAction \"phase:3,log,auditlog,pass\"\n\
+         SecDefaultAction \"phase:4,log,auditlog,pass\"\n{rule}\n"
+    );
+    let w = waf(&[("bare", &bare), ("default", &with_default)], None);
+    let resp = |profile: &str| response(profile, b"the secret payload");
+    assert_eq!(w.handle(&resp("bare")).await.action, "deny");
+    let v = w.handle(&resp("default")).await;
+    assert_eq!(v.action, "allow");
+    assert_eq!(var(&v, "waf_rules"), Some("5"));
 }
