@@ -1,5 +1,5 @@
-# The example agents the suites run (Rust leak_watch and mini_waf, Go
-# ja4-fp), built before the tests: their fixtures then find them up to
+# The example agents the suites run (Rust leak_watch, mini_waf and
+# crs_waf, Go ja4-fp), built before the tests: their fixtures then find them up to
 # date (ja4-fp at XNGIN_JA4_BIN), and a build failure fails this step
 # instead of a test or a skip. A cold release build of the Rust agents with their dependencies
 # takes about a minute, so the cargo registry and target dir are
@@ -30,7 +30,7 @@ runs:
       run: |
         find agents/rust -path agents/rust/target -prune -o -type f \
           -exec touch {} +
-        (cd agents/rust && cargo build --release --example leak_watch --example mini_waf)
+        (cd agents/rust && cargo build --release --example leak_watch --example mini_waf --example crs_waf)
         (cd agents/go && go build -o "$RUNNER_TEMP/ja4-fp" ./cmd/ja4-fp)
         # the ja4 tests run this binary instead of building their own
         echo "XNGIN_JA4_BIN=$RUNNER_TEMP/ja4-fp" >> "$GITHUB_ENV"

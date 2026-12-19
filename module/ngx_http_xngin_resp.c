@@ -1647,27 +1647,38 @@ ngx_http_xngin_mem_chain(ngx_http_request_t *r, ngx_str_t *s)
 
 /* ---------- header filter ---------- */
 
-/* pick_caps failed: -2 = the group can't serve — conns that
-   negotiated RESP but are down/saturated, or agents that never
-   completed hello at all (a dead group is a down agent, not a
-   RESP-less one); 0 = some agent hello'd without RESP — it really
-   can't inspect */
+/* pick_caps failed: 0 = the group can't inspect responses — every
+   conn of every agent completed a handshake without RESP (at its last
+   hello, so one that is down counts too) and one of them is up; -2 =
+   an agent can't serve — a conn negotiated RESP at its last hello
+   (saturated, draining, over the send-queue hwm or down now) or never
+   completed a handshake, or no conn is up (a dead agent or group is a
+   down one, not a RESP-less one: it may come back with RESP).  Every
+   conn decides, not the first ready one.  Kept per conn, not per
+   agent: one server entry may front agents that differ (resolve, a
+   VIP) */
 static ngx_int_t
 ngx_http_xngin_resp_negotiated(ngx_http_xngin_group_t *g)
 {
-    ngx_uint_t              i;
+    ngx_uint_t              i, up;
     ngx_http_xngin_agent_t *a = g->agents.elts;
     ngx_http_xngin_conn_t  *c;
 
+    up = 0;
+
     for (i = 0; i < g->agents.nelts; i++) {
         for (c = a[i].conns; c; c = c->next) {
+            if (!c->hello_seen || (c->hello_caps & XNAP_CAP_RESP)) {
+                return -2;
+            }
+
             if (c->ready && !c->draining) {
-                return (c->agent_caps & XNAP_CAP_RESP) ? -2 : 0;
+                up = 1;
             }
         }
     }
 
-    return -2;
+    return up ? 0 : -2;
 }
 
 
@@ -1936,9 +1947,10 @@ ngx_http_xngin_resp_eligible(ngx_http_request_t *r,
 
     g = ngx_http_xngin_resp_group(lcf);
 
-    /* hold only if some ready conn negotiated RESP — conns that did
-       but can't serve (down, saturated, over the send-queue hwm) run
-       the fail policy instead of silently skipping inspection */
+    /* hold only if some conn can take the response — an agent that
+       negotiated RESP but can't serve (down, saturated, over the
+       send-queue hwm), or has not completed a handshake, runs the
+       fail policy instead of silently skipping inspection */
     if (ngx_http_xngin_conn_pick_caps(g, XNAP_CAP_RESP) == NULL) {
         rc = ngx_http_xngin_resp_negotiated(g);
 
@@ -1974,8 +1986,8 @@ ngx_http_xngin_resp_eligible(ngx_http_request_t *r,
 
     /* xngin_res_range fail: a ranged 206 runs the fail policy instead
        of the hold or the oversize pass; one that passes unheld above
-       for reasons independent of its size (no agent negotiated RESP)
-       still passes, and agents down or oversize fail run it with
+       for reasons independent of its size (every conn negotiated
+       without RESP) still passes, and agents down or oversize fail run it with
        their own error */
     if (ranged) {
         return -3;
@@ -2085,8 +2097,9 @@ ngx_http_xngin_header_filter(ngx_http_request_t *r)
 
     if (rc < 0) {
         /* never inspectable — rc -1: declared Content-Length over
-           res_body_max under xngin_res_oversize=fail; rc -2: RESP
-           conns exist but none usable; rc -3: upstream 206 to the
+           res_body_max under xngin_res_oversize=fail; rc -2: an
+           agent that negotiated RESP, or never completed a handshake,
+           can't serve, or no conn is up; rc -3: upstream 206 to the
            client's Range under xngin_res_range=fail.  Run the fail
            policy instead of releasing uninspected bytes */
         if (rc == -1) {

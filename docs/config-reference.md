@@ -54,7 +54,7 @@ xngin_ja4_bans shared:bans:1m;  # all workers, shared by both kinds
 | `xngin_body_replace on\|off` | on | contract that the agent may send `req-body`. `on` keeps the body in one contiguous buffer (`request_body_in_single_buf`) so it can be swapped; `off` skips that allocation and streams BODY frames as copies — a violating `req-body` is ignored with a warning (the original body goes upstream), and a `body-stream` allow is taken as a plain `allow`. A `body-stream` deny still streams its page |
 | `xngin_upload_drain on\|off` | on | `on` (default) reads the client upload to completion before answering a verdict, preserving keep-alive. `off` answers deny/redirect verdicts that arrive mid-upload immediately and closes the connection (keep-alive off + lingering close). A stream lost while the body still streams to the agent (agent conn closed or `ABORT`) waits for the upload under either setting; `xngin_fail` applies then. A deny with a streamed page answers once the page's `LAST` lands: under `off` the upload goes on being read until then, and the connection closes after the answer when the upload is still in flight at that `LAST` (an upload already read keeps it) |
 | `xngin_cache_key $expr` | — | engine-side cache key template (complex value, e.g. `$binary_remote_addr`) |
-| `xngin_response off\|on\|async` | off | send the response to the agent as a second `http-response` stream (status + headers + body). `on` (hold): hold the response until the agent's verdict, which may rewrite or deny it; needs `xngin_enable on` and `xngin_group`. `async` (tap): copy the first `xngin_res_body_max` body bytes to the agent while the response goes to the client unchanged; no verdict is awaited (see *Async response tap*). BODY frames carry the body undecoded, before nginx's own later output filters (`gzip`, `gunzip`, `sub_filter`, SSI, …) — agents decode `Content-Encoding` themselves and own the undecodable/over-decoded-size policy (SPEC §4.5). Requires the agent to negotiate `CAP_RESP` (a tap also `CAP_ASYNC`, and `CAP_BODY` for a body) — otherwise the response passes through (taps count `tap_dropped`). Main-request responses only: subrequest output (SSI includes, addition-module bodies, `mirror` subrequests) is not inspected — the agent sees the pre-SSI template. `nginx -t` warns in a location where it has no effect (no group; `on` without `xngin_enable on` or without `xngin_group`) |
+| `xngin_response off\|on\|async` | off | send the response to the agent as a second `http-response` stream (status + headers + body). `on` (hold): hold the response until the agent's verdict, which may rewrite or deny it; needs `xngin_enable on` and `xngin_group`. `async` (tap): copy the first `xngin_res_body_max` body bytes to the agent while the response goes to the client unchanged; no verdict is awaited (see *Async response tap*). BODY frames carry the body undecoded, before nginx's own later output filters (`gzip`, `gunzip`, `sub_filter`, SSI, …) — agents decode `Content-Encoding` themselves and own the undecodable/over-decoded-size policy (SPEC §4.5). Requires the agent to negotiate `CAP_RESP` (a tap also `CAP_ASYNC`, and `CAP_BODY` for a body). When no connection can take the response, a hold passes it through if every connection to every agent of the response group completed its last handshake without `CAP_RESP` and one of them is up; otherwise (a connection that negotiated it is down or saturated, one has not completed a handshake since the worker started — a backup agent that is never up, a slower agent right after a reload — or none is up) it runs `xngin_fail`, except for a body declared over `xngin_res_body_max` under `xngin_res_oversize pass`, which passes. A tap no agent can take counts `tap_dropped`. Main-request responses only: subrequest output (SSI includes, addition-module bodies, `mirror` subrequests) is not inspected — the agent sees the pre-SSI template. `nginx -t` warns in a location where it has no effect (no group; `on` without `xngin_enable on` or without `xngin_group`) |
 | `xngin_response_types mime …` | `*` | Content-Types sent to the agent in both modes (http, server, location). Matched on the media type: the bytes before the first `;`, trailing SP and HTAB trimmed, case-insensitive; parameters take no part (`application/json; profile=x` matches `application/json`). The type tested is the one the response has at xngin's header filter (the upstream's or the handler's), before a later `add_header Content-Type` (Angie), `image_filter` or `xslt` changes it. An entry is cut the same way, with a warning (`nginx -t` shows it): the parameters and the SP and HTAB before them or at the end go, leading whitespace stays. So `"application/json; profile=x"` lists `application/json` and matches it with any parameters or none, and `"*;x"` is `*`: every type, replacing the rest of the list at that level. An entry with no media type (`";x=y"`) or with a NUL byte in its media type fails the config. `*` (default) = every response, also one without Content-Type; a list never matches a response without Content-Type or with an empty media type (`;x=y`). A response of another type is neither held nor tapped. The upstream picks the Content-Type, so a list is a scope filter, not a boundary: a backend that echoes a client-chosen type takes its response out of inspection. Keep `*` where response rules enforce |
 | `xngin_tap_timeout <time>` | 10s | `xngin_response async`: a tap still open this long after its NOTIFY ends `LAST\|TRUNCATED` with the bytes already sent (`LAST` when it copies at the upstream input and the upstream body has ended), freeing its stream; the client response is not affected. 1ms–10m (server, location) |
 | `xngin_res_body_max 64k` | 64k | response body capture cap for `http-response`, applied to WIRE bytes (before any `Content-Encoding` decode — the decoded-size bound is the agent's job). Hold: larger bodies follow `xngin_res_oversize` (never truncated). Async: the bytes copied per response; a longer body ends the copy with `LAST\|TRUNCATED`. Also caps a streamed response deny page |
@@ -88,8 +88,9 @@ cannot be undone on `allow`: the pipe's `cacheable` flag is fixed when
 the response starts and the store decision is not revisited, so *no*
 held response is stored — allowed ones included. A one-time warning is
 logged per worker the first time this bites. Responses that are never
-held (agent unreachable under `xngin_fail open`, `CAP_RESP` not
-negotiated, `xngin_response` off or `async`) still store normally.
+held (agent unreachable under `xngin_fail open`, every agent of the
+response group negotiated without `CAP_RESP`, `xngin_response` off or
+`async`) still store normally.
 `proxy_cache` differs: see *Responses and `proxy_cache`*.
 
 **Uninspectable response shapes** (`xngin_response on`): some responses
@@ -106,11 +107,11 @@ structural uninspectability:
   `If-Match`), `image_filter` and `xslt` errors. Once the NOTIFY is
   sent, the agent has it headers-only, the page goes out without
   waiting, and the verdict is ignored, also under `xngin_fail close`.
-  Before that the page is checked like any response: no ready agent in
-  the response group, a NOTIFY that cannot be sent, or a declared
-  length over the cap under `xngin_res_oversize fail` runs the fail
-  policy (`fail close` answers 503 instead of the page, `fail open`
-  sends it)
+  Before that the page is checked like any response: an agent state
+  that fails a held response (see `xngin_response`), a NOTIFY that
+  cannot be sent, or a declared length over the cap under
+  `xngin_res_oversize fail` runs the fail policy (`fail close` answers
+  503 instead of the page, `fail open` sends it)
 - `text/event-stream` (SSE), `application/grpc` and its
   `application/grpc+…`/`application/grpc-…` variants (`+proto`, `-web`)
   bodies, whatever their parameters (matched on the media type, as
@@ -172,12 +173,13 @@ other answers without a body, streamed, SSE, gRPC and sliced
 responses, a type outside `xngin_response_types`) and before the agent
 and size checks, so it passes under every agent state. `fail` decides
 last: a `206` that would pass unheld for reasons independent of its
-size still passes (the shapes above, no agent negotiated `CAP_RESP`),
-and dead agents or `xngin_res_oversize fail` run the fail policy with
-their own error (`down`, `oversize`); every other `206` to the client's
-`Range` fails. Its size does not exempt it: the client picks the
-window's length (one window over `xngin_res_body_max`, or overlapping
-ranges whose `multipart/byteranges` body is over it), which says
+size still passes (the shapes above, every connection negotiated
+without `CAP_RESP` and one is up), and dead agents or
+`xngin_res_oversize fail` run the fail policy with their own error
+(`down`, `oversize`); every other `206` to the client's `Range` fails.
+Its size does not exempt it: the client picks the window's length (one
+window over `xngin_res_body_max`, or overlapping ranges whose
+`multipart/byteranges` body is over it), which says
 nothing about the entity, so `xngin_res_oversize pass` does not apply
 to it. Under `fail close` a `Range` on an entity that is itself over
 the cap gets `503` while the plain `200` passes uninspected. One
