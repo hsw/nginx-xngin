@@ -67,18 +67,19 @@
 //! `metrics.rs`). Off by default; no auth, so bind it to localhost.
 //! It runs on a thread of its own, not on the agent's runtime.
 
+mod events;
 mod metrics;
 mod phrases;
 mod watch;
 
 use std::fs::OpenOptions;
-use std::io::{BufWriter, Write};
+use std::io::Write;
 use std::net::{SocketAddr, TcpListener};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -116,43 +117,6 @@ const DEFAULT_DENY_STATUS: u16 = 403;
 /// capped.
 const EVENT_QUEUE: usize = 1024;
 
-/// Failed event write and flush attempts (disk full, closed pipe, ...):
-/// attempts, not lost events, since a failed flush may leave bytes
-/// buffered that a later flush writes. A SIGHUP moves them to the new
-/// file; at a stop the last flush is the last try.
-static WRITE_ERRORS: AtomicU64 = AtomicU64::new(0);
-
-/// Count a failed event write; the first failure is reported.
-fn write_failed(e: std::io::Error) {
-    if WRITE_ERRORS.fetch_add(1, Relaxed) == 0 {
-        say!("leak_watch: event write failed: {e} (further failures counted as write_errors)");
-    }
-}
-
-/// Write one event line, newline included, in one write: a failed
-/// write never leaves half a line for the next event to continue.
-fn put(w: &mut impl Write, mut line: String) {
-    line.push('\n');
-    if let Err(e) = w.write_all(line.as_bytes()) {
-        write_failed(e);
-    }
-}
-
-/// Open `--events` for appending. A file it creates gets mode 0640 (less
-/// the umask): events carry client addresses and full URIs. An existing
-/// file keeps its mode.
-fn open_events(path: &str) -> std::io::Result<std::fs::File> {
-    OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o640)
-        .open(path)
-}
-
-/// Events the writer has handed to the output in a batch it finished
-/// (or failed to: see `write_errors`).
-static WRITTEN: AtomicU64 = AtomicU64::new(0);
-
 /// How long a stop waits for the writer, from the first stop signal.
 const STOP_WAIT: Duration = Duration::from_secs(5);
 
@@ -166,23 +130,12 @@ static STOP: OnceLock<(Instant, &'static str)> = OnceLock::new();
 /// Set by a second SIGTERM or SIGINT: stop waiting for the writer.
 static HURRY: AtomicBool = AtomicBool::new(false);
 
-/// Set on SIGHUP: the writer reopens --events.
-static REOPEN: AtomicBool = AtomicBool::new(false);
-
-/// How often the idle writer looks at [`REOPEN`].
-const WRITER_TICK: Duration = Duration::from_millis(100);
-
-/// The most event lines the writer takes from the queue before it
-/// flushes and looks at [`REOPEN`]: a queue that never runs empty still
-/// lets a rotation through.
-const WRITER_BATCH: u64 = 256;
-
 /// Handle SIGTERM, SIGINT and SIGHUP from now on, on a thread of their
 /// own; called before anything slow, so a reload or a stop during
 /// startup does not kill the agent (SIGHUP's default action would).
-/// SIGHUP sets [`REOPEN`] and asks the list reload thread for a reload
-/// through `reload` (one slot: a burst of SIGHUPs is one more reload;
-/// one during startup waits for the thread). The first SIGTERM or
+/// SIGHUP sets [`events::REOPEN`] and asks the list reload thread for
+/// a reload through `reload` (one slot: a burst of SIGHUPs is one more
+/// reload; one during startup waits for the thread). The first SIGTERM or
 /// SIGINT sets [`STOP`] and wakes `stop`; a later one sets [`HURRY`].
 /// The thread writes nothing, so a stuck stderr cannot hold it, and it
 /// is the stop's watchdog: it exits 1 [`STOP_WAIT`] plus
@@ -222,7 +175,7 @@ fn handle_signals(stop: Arc<Notify>, reload: SyncSender<()>) {
             loop {
                 let name = tokio::select! {
                     _ = hup.recv() => {
-                        REOPEN.store(true, Relaxed);
+                        events::REOPEN.store(true, Relaxed);
                         let _ = reload.try_send(());
                         continue;
                     }
@@ -260,36 +213,6 @@ fn wait_for_writer(writer: &std::thread::JoinHandle<()>) -> bool {
         std::thread::sleep(Duration::from_millis(10));
     }
     true
-}
-
-/// SIGHUP: go on in a fresh open of `path` (a rotation renamed the old
-/// file), after writing to the old file what it still has buffered. If
-/// that flush fails (a full disk, a file at its size cap), the failure
-/// counts in `write_errors` and the bytes it left go to the new file
-/// instead, ahead of the next event: the old fd is closed either way,
-/// so a deleted or full old file cannot hold the agent. If the open
-/// fails, keep writing to the old file, buffered bytes included; the
-/// next SIGHUP tries again.
-fn reopen(w: &mut BufWriter<Box<dyn Write + Send>>, path: &str) {
-    let f = match open_events(path) {
-        Ok(f) => f,
-        Err(e) => {
-            say!("leak_watch: reopen {path}: {e}; still writing to the old file");
-            return;
-        }
-    };
-    let flushed = w.flush();
-    let old = std::mem::replace(w, BufWriter::new(Box::new(f)));
-    if let Err(e) = flushed {
-        write_failed(e);
-        say!("leak_watch: reopen {path}: the old file's buffered events did not flush; writing them to the new file");
-        // into_parts: dropping the old BufWriter would try its file once
-        // more, uncounted
-        let left = old.into_parts().1.unwrap_or_else(|p| p.into_inner());
-        if let Err(e) = w.write_all(&left).and_then(|()| w.flush()) {
-            write_failed(e);
-        }
-    }
 }
 
 /// Taken by a reload from the moment it checks for a stop to take
@@ -653,7 +576,7 @@ fn start_metrics(
     let registry = metrics::registry(metrics::Inputs {
         counters: Box::new(move || counts.counters()),
         server,
-        write_errors: Box::new(|| WRITE_ERRORS.load(Relaxed)),
+        write_errors: Box::new(|| events::WRITE_ERRORS.load(Relaxed)),
         reloads: Box::new(move || l1.reload_counts().0),
         reload_errors: Box::new(move || l2.reload_counts().1),
         // the current list's: a reload changes the entries
@@ -692,52 +615,13 @@ fn main() {
 
     // the writer thread: sinks only try_send, never wait on output
     let (tx, rx) = sync_channel::<String>(EVENT_QUEUE);
-    let out: Box<dyn Write + Send> = if o.events == "-" {
-        Box::new(std::io::stdout())
-    } else {
-        Box::new(open_events(&o.events).unwrap_or_else(|e| fail(&format!("{}: {e}", o.events))))
-    };
-    let path = (o.events != "-").then(|| o.events.clone());
+    let out = events::open(&o.events).unwrap_or_else(|e| fail(&e));
     // bound before the agent listens: a bad address exits before nginx
     // can connect
     let metrics_listener = o.metrics_listen.map(|a| {
         TcpListener::bind(a).unwrap_or_else(|e| fail(&format!("--metrics-listen {a}: {e}")))
     });
-    let writer = std::thread::spawn(move || {
-        let mut w = BufWriter::new(out);
-        loop {
-            match rx.recv_timeout(WRITER_TICK) {
-                Ok(line) => {
-                    put(&mut w, line);
-                    let mut n = 1;
-                    while n < WRITER_BATCH {
-                        let Ok(more) = rx.try_recv() else { break };
-                        put(&mut w, more);
-                        n += 1;
-                    }
-                    if let Err(e) = w.flush() {
-                        write_failed(e);
-                    }
-                    WRITTEN.fetch_add(n, Relaxed);
-                }
-                Err(RecvTimeoutError::Timeout) => {}
-                // every sender is gone: the queue is drained and flushed
-                Err(RecvTimeoutError::Disconnected) => break,
-            }
-            if REOPEN.swap(false, Relaxed) {
-                if let Some(p) = &path {
-                    reopen(&mut w, p);
-                }
-            }
-        }
-        // the last try for bytes an earlier flush left buffered, counted
-        // like any other; into_parts then drops them, where dropping the
-        // BufWriter would try once more uncounted
-        if let Err(e) = w.flush() {
-            write_failed(e);
-        }
-        drop(w.into_parts());
-    });
+    let writer = events::start_writer(rx, out);
 
     let list_path = o.pm_file.as_ref().or(o.re_file.as_ref());
     let list_path = list_path.expect("load checked it");
@@ -814,7 +698,7 @@ fn main() {
         // events possibly lost: the ones still queued, plus the
         // writer's unfinished batch (some of which may have reached
         // the output)
-        let lost = queued.saturating_sub(WRITTEN.load(Relaxed));
+        let lost = queued.saturating_sub(events::WRITTEN.load(Relaxed));
         // the one count /metrics cannot report: the process is ending
         if lost > 0 {
             say!("leak_watch: the event writer did not finish; at most {lost} events lost");

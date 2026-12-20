@@ -466,6 +466,14 @@ process is ending. If stderr is stuck too, the line may not get out,
 but the agent still exits 1 half a second later. Events still queued
 when it is killed (SIGKILL) or crashes are lost uncounted.
 
+A write that fails part way through an event longer than the writer's
+8 KiB buffer (a disk that fills up, a file at its size cap) leaves the
+part it wrote in the file: that line is cut, and the next event starts
+on a line of its own after it. A start or a SIGHUP on a file that ends
+inside a line (cut in an earlier run) does the same. A file whose last
+byte the agent cannot read (write-only to it) is taken for cut unless
+the agent itself wrote its end, at the cost of at most one empty line.
+
 SIGHUP reopens `--events PATH`: after a rotation renamed the file, the
 agent writes what it still buffers to the renamed one and goes on in a
 new file at the path. If that write fails (a full disk, a file at its

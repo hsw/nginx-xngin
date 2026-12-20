@@ -1,0 +1,461 @@
+//! Unit tests for the leak_watch example's event writer
+//! (examples/leak_watch/events.rs): `put`, `open`, `reopen` and the
+//! writer thread, and how a line cut by a failed write is kept apart
+//! from the next one.
+
+#[allow(dead_code)]
+#[path = "../examples/leak_watch/events.rs"]
+mod events;
+
+use std::io::{BufWriter, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::mpsc::sync_channel;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use events::{REOPEN, WRITE_ERRORS, WRITTEN};
+
+/// Taken by every test that reads or sets the writer's process-wide
+/// statics (`WRITTEN`, `WRITE_ERRORS`, `REOPEN`): tests run in parallel.
+static GLOBALS: Mutex<()> = Mutex::new(());
+
+fn globals() -> MutexGuard<'static, ()> {
+    GLOBALS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A fresh, empty directory of this test process.
+fn scratch(name: &str) -> PathBuf {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let d = std::env::temp_dir().join(format!(
+        "leak-watch-events-{}-{}-{name}",
+        std::process::id(),
+        N.fetch_add(1, Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+/// The writer thread's buffered output over `out`.
+fn writer(out: impl Write + Send + 'static) -> events::Writer {
+    BufWriter::new(events::Sink::new(Box::new(out)))
+}
+
+/// A sink that records each `write` call, or fails every one.
+#[derive(Clone, Default)]
+struct Calls {
+    writes: Arc<Mutex<Vec<Vec<u8>>>>,
+    fail: bool,
+}
+
+impl Write for Calls {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        if self.fail {
+            return Err(std::io::Error::other("refused"));
+        }
+        self.writes.lock().unwrap().push(b.to_vec());
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        if self.fail {
+            return Err(std::io::Error::other("refused"));
+        }
+        Ok(())
+    }
+}
+
+impl Calls {
+    fn bytes(&self) -> Vec<u8> {
+        self.writes.lock().unwrap().concat()
+    }
+}
+
+/// Poll `f` every 5 ms until it holds; false after 5 s.
+fn until(mut f: impl FnMut() -> bool) -> bool {
+    let t = Instant::now();
+    while !f() {
+        if t.elapsed() > Duration::from_secs(5) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    true
+}
+
+/// One line written to `path` through `open` and the writer thread.
+fn write_through(path: &str, line: &str) {
+    let (tx, rx) = sync_channel(1);
+    let writer = events::start_writer(rx, events::open(path).unwrap());
+    tx.send(line.to_string()).unwrap();
+    drop(tx);
+    writer.join().unwrap();
+}
+
+#[test]
+fn put_writes_line_and_newline_in_one_write() {
+    let c = Calls::default();
+    // no buffer: each write_all goes to the sink as it is
+    let mut w = BufWriter::with_capacity(0, events::Sink::new(c.clone()));
+    events::put(&mut w, "{\"a\":1}".into());
+    events::put(&mut w, String::new());
+    let writes = c.writes.lock().unwrap().clone();
+    assert_eq!(writes, vec![b"{\"a\":1}\n".to_vec(), b"\n".to_vec()]);
+}
+
+/// A sink that takes `budget` more bytes, then fails every write (a
+/// disk that fills up); `None` takes everything.
+#[derive(Clone, Default)]
+struct Partial {
+    took: Arc<Mutex<Vec<u8>>>,
+    budget: Arc<Mutex<Option<usize>>>,
+}
+
+impl Write for Partial {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        let mut budget = self.budget.lock().unwrap();
+        let n = budget.map_or(b.len(), |left| left.min(b.len()));
+        if n == 0 && !b.is_empty() {
+            return Err(std::io::Error::other("disk full"));
+        }
+        if let Some(left) = budget.as_mut() {
+            *left -= n;
+        }
+        self.took.lock().unwrap().extend_from_slice(&b[..n]);
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Partial {
+    fn set(&self, budget: Option<usize>) {
+        *self.budget.lock().unwrap() = budget;
+    }
+    fn lines(&self) -> Vec<String> {
+        let took = String::from_utf8(self.took.lock().unwrap().clone()).unwrap();
+        took.lines().map(String::from).collect()
+    }
+}
+
+#[test]
+fn a_line_cut_by_a_failed_write_does_not_take_the_next_one() {
+    let _g = globals();
+    let p = Partial::default();
+    let mut w = writer(p.clone());
+    // larger than the buffer: BufWriter hands it to the sink at once,
+    // which takes a prefix, then fails
+    let big = format!("{{\"big\":\"{}\"}}", "x".repeat(3 * w.capacity()));
+    p.set(Some(100));
+    events::put(&mut w, big.clone());
+    p.set(None);
+    events::put(&mut w, "{\"next\":1}".into());
+    w.flush().unwrap();
+    assert_eq!(p.lines(), [&big[..100], "{\"next\":1}"]);
+}
+
+#[test]
+fn a_failed_write_adds_no_line_break_where_none_is_cut() {
+    let _g = globals();
+    // nothing of the line taken: it is dropped whole, no empty line
+    let p = Partial::default();
+    let mut w = writer(p.clone());
+    let big = "y".repeat(3 * w.capacity());
+    events::put(&mut w, "{\"a\":1}".into());
+    w.flush().unwrap();
+    p.set(Some(0));
+    events::put(&mut w, big.clone());
+    p.set(None);
+    events::put(&mut w, "{\"b\":2}".into());
+    w.flush().unwrap();
+    assert_eq!(p.lines(), ["{\"a\":1}", "{\"b\":2}"]);
+    // a buffered line cut by a failed flush: the rest stays buffered
+    // and the next flush goes on with it
+    let p = Partial::default();
+    let mut w = writer(p.clone());
+    events::put(&mut w, "{\"c\":3}".into());
+    p.set(Some(4));
+    assert!(w.flush().is_err());
+    p.set(None);
+    events::put(&mut w, "{\"d\":4}".into());
+    w.flush().unwrap();
+    assert_eq!(p.lines(), ["{\"c\":3}", "{\"d\":4}"]);
+}
+
+/// A file that takes `left` more bytes, then fails every write (a disk
+/// that fills up).
+struct Capped {
+    f: std::fs::File,
+    left: usize,
+}
+
+impl Write for Capped {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        if self.left == 0 && !b.is_empty() {
+            return Err(std::io::Error::other("disk full"));
+        }
+        let n = self.f.write(&b[..b.len().min(self.left)])?;
+        self.left -= n;
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.f.flush()
+    }
+}
+
+#[test]
+fn a_reopen_of_the_same_file_keeps_its_cut_line_apart() {
+    let _g = globals();
+    let d = scratch("reopen-cut");
+    let p = d.join("events.log");
+    let ps = p.to_str().unwrap();
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&p)
+        .unwrap();
+    let mut w = writer(Capped { f, left: 100 });
+    let big = format!("{{\"big\":\"{}\"}}", "x".repeat(3 * w.capacity()));
+    events::put(&mut w, big.clone());
+    // a SIGHUP with no rotation: the same file again
+    events::reopen(&mut w, ps);
+    events::put(&mut w, "{\"next\":1}".into());
+    w.flush().unwrap();
+    let text = std::fs::read_to_string(&p).unwrap();
+    assert_eq!(text, format!("{}\n{{\"next\":1}}\n", &big[..100]));
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn a_start_on_a_file_left_cut_keeps_that_line_apart() {
+    let _g = globals();
+    let d = scratch("open-cut");
+    let p = d.join("events.log");
+    let ps = p.to_str().unwrap();
+    // an earlier run's last write, cut short
+    std::fs::write(&p, b"{\"a\":1}\n{\"cut").unwrap();
+    write_through(ps, "{\"b\":2}");
+    assert_eq!(
+        std::fs::read(&p).unwrap(),
+        b"{\"a\":1}\n{\"cut\n{\"b\":2}\n"
+    );
+    // a file that ends a line, or an empty one, gets no line break
+    std::fs::write(&p, b"").unwrap();
+    write_through(ps, "{\"c\":3}");
+    write_through(ps, "{\"d\":4}");
+    assert_eq!(std::fs::read(&p).unwrap(), b"{\"c\":3}\n{\"d\":4}\n");
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// Make `p` write-only (0200); false if this process can still read it
+/// (root can), and the test has nothing to show.
+fn write_only(p: &std::path::Path) -> bool {
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o200)).unwrap();
+    if std::fs::File::open(p).is_ok() {
+        eprintln!("skipped: {} is still readable (root?)", p.display());
+        return false;
+    }
+    true
+}
+
+#[test]
+fn a_reopen_of_a_write_only_file_keeps_its_cut_line_apart() {
+    let _g = globals();
+    let d = scratch("reopen-cut-wo");
+    let p = d.join("events.log");
+    let ps = p.to_str().unwrap();
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&p)
+        .unwrap();
+    if !write_only(&p) {
+        return std::fs::remove_dir_all(&d).unwrap();
+    }
+    let mut w = writer(Capped { f, left: 100 });
+    let big = format!("{{\"big\":\"{}\"}}", "x".repeat(3 * w.capacity()));
+    events::put(&mut w, big.clone());
+    // its last byte cannot be read: taken for cut
+    events::reopen(&mut w, ps);
+    events::put(&mut w, "{\"next\":1}".into());
+    w.flush().unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let text = std::fs::read_to_string(&p).unwrap();
+    assert_eq!(text, format!("{}\n{{\"next\":1}}\n", &big[..100]));
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn a_start_on_a_write_only_file_takes_it_for_cut() {
+    let _g = globals();
+    let d = scratch("open-cut-wo");
+    let p = d.join("events.log");
+    let ps = p.to_str().unwrap();
+    std::fs::write(&p, b"{\"a\":1}\n{\"cut").unwrap();
+    if !write_only(&p) {
+        return std::fs::remove_dir_all(&d).unwrap();
+    }
+    write_through(ps, "{\"b\":2}");
+    // one that ends a line gets an empty line: the price of not merging
+    write_through(ps, "{\"c\":3}");
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        std::fs::read(&p).unwrap(),
+        b"{\"a\":1}\n{\"cut\n{\"b\":2}\n\n{\"c\":3}\n"
+    );
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn a_reopen_of_the_same_write_only_file_keeps_what_the_writer_knew() {
+    let _g = globals();
+    let written = WRITTEN.load(Relaxed);
+    let d = scratch("reopen-same-wo");
+    let p = d.join("events.log");
+    std::fs::write(&p, b"").unwrap();
+    if !write_only(&p) {
+        return std::fs::remove_dir_all(&d).unwrap();
+    }
+    let (tx, rx) = sync_channel(4);
+    let writer = events::start_writer(rx, events::open(p.to_str().unwrap()).unwrap());
+    tx.send("a0".into()).unwrap();
+    assert!(until(|| WRITTEN.load(Relaxed) == written + 1));
+    // a SIGHUP with no rotation: the writer ended a line in this file
+    REOPEN.store(true, Relaxed);
+    assert!(until(|| !REOPEN.load(Relaxed)));
+    tx.send("b0".into()).unwrap();
+    drop(tx);
+    writer.join().unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), "a0\nb0\n");
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn open_creates_0640_appends_and_keeps_mode() {
+    // its writers count in WRITTEN, which other tests wait on
+    let _g = globals();
+    let d = scratch("open");
+    let p = d.join("events.log");
+    let ps = p.to_str().unwrap();
+    write_through(ps, "a");
+    // the process's umask, read without setting it (tests run in
+    // parallel): Linux has it in /proc
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let mask = status
+            .lines()
+            .find_map(|l| l.strip_prefix("Umask:"))
+            .map(|m| u32::from_str_radix(m.trim(), 8).unwrap())
+            .expect("Umask in /proc/self/status");
+        let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640 & !mask);
+    }
+    // an existing file keeps its mode and its bytes
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+    write_through(ps, "b");
+    assert_eq!(std::fs::read(&p).unwrap(), b"a\nb\n");
+    let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn open_failure_names_the_path() {
+    let d = scratch("open-fail");
+    let p = d.join("missing-dir/events.log");
+    let ps = p.to_str().unwrap();
+    let e = events::open(ps).err().expect("a missing directory fails");
+    assert!(e.starts_with(&format!("{ps}: ")), "{e}");
+    assert!(e.contains("No such file or directory"), "{e}");
+    assert!(!e.contains('\n'));
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn reopen_keeps_the_old_writer_when_the_open_fails() {
+    let c = Calls::default();
+    let mut w = writer(c.clone());
+    w.write_all(b"buffered\n").unwrap();
+    let d = scratch("reopen-fail");
+    let p = d.join("no-such-dir/events.log");
+    events::reopen(&mut w, p.to_str().unwrap());
+    // nothing flushed, nothing lost: the old writer still holds it
+    assert!(c.bytes().is_empty());
+    w.write_all(b"next\n").unwrap();
+    w.flush().unwrap();
+    assert_eq!(c.bytes(), b"buffered\nnext\n");
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn reopen_flushes_the_old_file_then_writes_the_new_one() {
+    let c = Calls::default();
+    let mut w = writer(c.clone());
+    w.write_all(b"old\n").unwrap();
+    let d = scratch("reopen");
+    let p = d.join("events.log");
+    events::reopen(&mut w, p.to_str().unwrap());
+    assert_eq!(c.bytes(), b"old\n");
+    w.write_all(b"new\n").unwrap();
+    w.flush().unwrap();
+    assert_eq!(std::fs::read(&p).unwrap(), b"new\n");
+    assert_eq!(c.bytes(), b"old\n");
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn reopen_carries_what_the_old_file_could_not_take() {
+    let _g = globals();
+    let before = WRITE_ERRORS.load(Relaxed);
+    let c = Calls {
+        fail: true,
+        ..Default::default()
+    };
+    let mut w = writer(c.clone());
+    w.write_all(b"stuck 1\nstuck 2\n").unwrap();
+    let d = scratch("reopen-carry");
+    let p = d.join("events.log");
+    std::fs::write(&p, b"earlier\n").unwrap();
+    events::reopen(&mut w, p.to_str().unwrap());
+    // the failed flush is counted; its bytes went to the new file,
+    // ahead of the next line
+    assert_eq!(WRITE_ERRORS.load(Relaxed), before + 1);
+    assert_eq!(std::fs::read(&p).unwrap(), b"earlier\nstuck 1\nstuck 2\n");
+    events::put(&mut w, "after".into());
+    w.flush().unwrap();
+    assert_eq!(
+        std::fs::read(&p).unwrap(),
+        b"earlier\nstuck 1\nstuck 2\nafter\n"
+    );
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn reopen_carries_onto_a_new_file_left_cut_on_a_line_of_its_own() {
+    let _g = globals();
+    let before = WRITE_ERRORS.load(Relaxed);
+    // the old file took none of the flush
+    let c = Calls {
+        fail: true,
+        ..Default::default()
+    };
+    let mut w = writer(c.clone());
+    events::put(&mut w, "stuck".into());
+    let d = scratch("reopen-carry-cut");
+    let p = d.join("events.log");
+    // a rotation onto a file that another run left cut
+    std::fs::write(&p, b"earlier\n{\"cut").unwrap();
+    events::reopen(&mut w, p.to_str().unwrap());
+    assert_eq!(WRITE_ERRORS.load(Relaxed), before + 1);
+    events::put(&mut w, "after".into());
+    w.flush().unwrap();
+    assert_eq!(
+        std::fs::read(&p).unwrap(),
+        b"earlier\n{\"cut\nstuck\nafter\n"
+    );
+    std::fs::remove_dir_all(&d).unwrap();
+}

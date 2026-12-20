@@ -2,10 +2,11 @@
 //! record, written by a thread of its own.
 //!
 //! Copied from examples/leak_watch, so that both agents write and rotate
-//! their logs the same way: the writer thread, `put`, `write_failed`,
-//! `open_events`, `reopen`, the stop accounting and the signal thread
-//! from its main.rs (less the list reload, `--check-config` and the
-//! `SAID` lock, which crs_waf has no use for), and the record helpers
+//! their logs the same way: the writer thread, `put`, `Sink`,
+//! `file_sink`, `write_failed`, `open_events` and `reopen` from its
+//! events.rs, the stop accounting and the signal thread from its main.rs
+//! (less the list reload, `--check-config` and the `SAID` lock, which
+//! crs_waf has no use for), and the record helpers
 //! (`hostname`, `time_stamp`/`ctime_of`, `line_seps_escaped`, `Headers`)
 //! from its watch.rs. Change one copy, change the other.
 //!
@@ -13,10 +14,10 @@
 //! - verdict paths only `try_send` a finished line (see [`Events`]);
 //!   a full queue or a gone writer drops it and counts the drop;
 //! - each line and its newline go out in one write ([`put`]);
-//! - not in leak_watch's copy: a line a failed write cut short is ended
-//!   before the next one ([`Sink`]), so it never runs into it, also when
-//!   a SIGHUP reopens the path, carried bytes included, or a start finds
-//!   the file cut ([`file_sink`], [`reopen`]);
+//! - a line a failed write cut short is ended before the next one
+//!   ([`Sink`]), so it never runs into it, also when a SIGHUP reopens
+//!   the path, carried bytes included, or a start finds the file cut
+//!   ([`file_sink`], [`reopen`]);
 //! - the writer flushes after each batch, looks at [`REOPEN`] between
 //!   batches and on an idle tick, and ends when the last sender is gone
 //!   and the queue drained;
@@ -83,7 +84,7 @@ pub fn write_failed(e: std::io::Error) {
 /// there (a disk that fills up) may leave a part of it: the next line
 /// then starts with a newline, so the cut line stays a line of its own.
 /// A line still buffered after a failed flush needs none: the next
-/// flush goes on with its rest. (leak_watch's `put` lacks this.)
+/// flush goes on with its rest.
 pub fn put<W: Write>(w: &mut BufWriter<Sink<W>>, mut line: String) {
     if w.buffer().is_empty() && w.get_ref().cut {
         line.insert(0, '\n');
@@ -95,7 +96,7 @@ pub fn put<W: Write>(w: &mut BufWriter<Sink<W>>, mut line: String) {
 }
 
 /// The output under the writer's buffer, which notes whether the last
-/// byte it took ended a line (see [`put`]). Not in leak_watch's copy.
+/// byte it took ended a line (see [`put`]).
 pub struct Sink<W> {
     out: W,
     /// the output ends inside a line
@@ -141,7 +142,6 @@ pub type Writer = BufWriter<Sink<Box<dyn Write + Send>>>;
 /// the sink it replaces, when that wrote to the same file, and is cut
 /// otherwise: taking a whole file for cut costs at most one empty line
 /// before the next record, taking a cut file for whole would merge two.
-/// Not in leak_watch's copy.
 fn file_sink(
     f: File,
     path: &str,
