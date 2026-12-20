@@ -676,6 +676,10 @@ struct ngx_http_xngin_group_s {
     ngx_uint_t               control_rate;  /* CONTROL ops a conn applies
                                              per second; 0: no limit */
     time_t                   control_log; /* last control_dropped log */
+    ngx_array_t             *peer_ctl;    /* upstream_control: ngx_str_t
+                                             names of the upstreams the
+                                             group's peer-down/peer-up
+                                             ops may touch (NULL: none) */
 
     unsigned                 blocking:1;  /* serves request inspection
                                              or hold: taps leave it half
@@ -958,6 +962,9 @@ typedef struct {
     ngx_array_t              *groups;     /* ngx_http_xngin_group_t *: a
                                              group never moves once parsed */
     ngx_shm_zone_t           *cache_zone;
+    ngx_shm_zone_t           *peer_zone;  /* peer-down marks: declared when
+                                             a group sets upstream_control
+                                             (peer.c) */
     ngx_http_xngin_bans_t     bans[XNAP_BAN_KINDS]; /* by XNAP_BAN_* */
     /* $request_id: a tap keeps it once generated */
     ngx_int_t                 request_id_index;
@@ -1381,6 +1388,35 @@ ngx_int_t   ngx_http_xngin_ban_check_ip(ngx_http_xngin_main_conf_t *mmcf,
                 struct sockaddr *sa, ngx_array_t *groups);
 ngx_int_t   ngx_http_xngin_control(ngx_http_xngin_conn_t *c,
                 u_char *payload, size_t len, ngx_uint_t malformed);
+void        ngx_http_xngin_control_drop(ngx_http_xngin_conn_t *c,
+                ngx_uint_t level, const char *why);
+
+/* ---------- peer marks (CONTROL peer-down / peer-up) ---------- */
+
+/* ngx_http_xngin_peer_op() results */
+#define XNGIN_PEER_OK            0
+#define XNGIN_PEER_NOT_ALLOWED   1   /* upstream not in the group's
+                                        upstream_control list */
+#define XNGIN_PEER_NO_SERVER     2   /* the upstream has no such server */
+#define XNGIN_PEER_ALREADY_DOWN  3   /* down by configuration, or held
+                                        down by another mark */
+#define XNGIN_PEER_FULL          4   /* the mark store has no room */
+#define XNGIN_PEER_ERROR         5   /* store not set up */
+
+#define XNGIN_PEER_NAME_MAX      255 /* upstream / server text */
+#define XNGIN_PEER_TTL_DEFAULT   30
+#define XNGIN_PEER_TTL_MAX       86400
+
+char       *ngx_http_xngin_peer_group_add(ngx_conf_t *cf,
+                ngx_http_xngin_group_t *g, ngx_str_t *name);
+ngx_int_t   ngx_http_xngin_peer_conf(ngx_conf_t *cf,
+                ngx_http_xngin_main_conf_t *mmcf);
+ngx_int_t   ngx_http_xngin_peer_zone_init(ngx_shm_zone_t *shm_zone,
+                void *data);
+void        ngx_http_xngin_peer_worker_init(ngx_http_xngin_main_conf_t *mmcf);
+ngx_int_t   ngx_http_xngin_peer_op(ngx_http_xngin_main_conf_t *mmcf,
+                ngx_http_xngin_group_t *group, ngx_uint_t down,
+                ngx_str_t *upstream, ngx_str_t *server, uint64_t ttl);
 
 /* ---------- streamed replacement ---------- */
 

@@ -1857,8 +1857,9 @@ ngx_http_xngin_ssl_check_name(ngx_connection_t *nc, ngx_str_t *name)
 
 
 /* PUSH only when a CONTROL op can take effect: some ban kind stores
-   bans, or a verdict cache exists for cache-drop.  A CONTROL frame
-   that arrives anyway is still read and dropped op by op */
+   bans, a verdict cache exists for cache-drop, or a group lists an
+   upstream for peer-down / peer-up.  A CONTROL frame that arrives
+   anyway is still read and dropped op by op */
 static ngx_uint_t
 ngx_http_xngin_conn_caps(void)
 {
@@ -1872,7 +1873,8 @@ ngx_http_xngin_conn_caps(void)
     if (mmcf == NULL
         || mmcf->bans[XNAP_BAN_IP].mode != XNGIN_BANS_OFF
         || mmcf->bans[XNAP_BAN_JA4].mode != XNGIN_BANS_OFF
-        || mmcf->cache_zone != NULL)
+        || mmcf->cache_zone != NULL
+        || mmcf->peer_zone != NULL)
     {
         caps |= XNAP_CAP_PUSH;
     }

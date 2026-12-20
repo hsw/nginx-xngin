@@ -191,4 +191,7 @@ The page also counts as `committed` (and seals the request against an
   shared zone is configured: `xngin_cache_zone` and `shared:` ban
   store (`xngin_ip_bans`, `xngin_ja4_bans`) lookups and stores take
   nginx's per-zone slab mutex briefly (expire-ordered queues keep the
-  hold O(1)).
+  hold O(1)). `upstream_control` adds the `xngin_peer_marks` zone: a
+  `peer-down` takes its mutex, then the upstream's peers write lock
+  (always in that order), and a 1 s timer per worker lifts expired
+  marks.

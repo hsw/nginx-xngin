@@ -51,6 +51,8 @@ HAVE_H3 = "http_v3_module" in _v      # listen quic / HTTP-3
 HAVE_AUTH = "http_auth_request_module" in _v  # auth_request directive
 HAVE_SLICE = "http_slice_module" in _v  # slice directive
 HAVE_CACHE = "--without-http-cache" not in _v  # *_cache directives
+# upstream `zone` (peers in shm): CONTROL peer-down / peer-up need it
+HAVE_UPSTREAM_ZONE = "--without-http_upstream_zone_module" not in _v
 HAVE_JA4T = sys.platform == "linux"   # TCP_SAVE_SYN / TCP_SAVED_SYN
 HAVE_DEBUG = "--with-debug" in _v     # error_log ... debug logs debug lines
 HAVE_SANITIZER = "-fsanitize" in _v  # ASan/UBSan build: RSS is inflated

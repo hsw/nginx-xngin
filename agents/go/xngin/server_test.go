@@ -867,6 +867,57 @@ func TestTooDeepNotifyRejected(t *testing.T) {
 	}
 }
 
+// peer-down / peer-up carry their upstream and server as STR fields and
+// the ttl as a UINT32 (the engine drops a ttl of any other type); a
+// ControlOp without them sends neither field.
+func TestPushControlPeerOps(t *testing.T) {
+	srv := &Server{Handler: HandlerFunc(
+		func(_ context.Context, _ *Request) (*Verdict, error) {
+			return Allow(), nil
+		})}
+	a, b := net.Pipe()
+	defer a.Close()
+	go srv.serveConn(b)
+	handshake(t, a)
+	ch := make(chan Frame, 64)
+	go drainConn(a, ch)
+
+	for _, op := range []ControlOp{
+		{Op: "peer-down", Upstream: "pool", Server: "app1:8080", TTL: 45},
+		{Op: "peer-up", Upstream: "pool", Server: "app1:8080"},
+	} {
+		if err := srv.PushControl(op); err != nil {
+			t.Fatal(err)
+		}
+		f := awaitFrame(t, ch, FrameControl)
+		pairs, err := ParseKV(f.Payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := PairsGet(pairs, "op"); got != op.Op {
+			t.Fatalf("op = %v, want %s", got, op.Op)
+		}
+		if got, _ := PairsGet(pairs, "upstream"); got != "pool" {
+			t.Fatalf("%s: upstream = %v", op.Op, got)
+		}
+		if got, _ := PairsGet(pairs, "server"); got != "app1:8080" {
+			t.Fatalf("%s: server = %v", op.Op, got)
+		}
+		got, ok := PairsGet(pairs, "ttl")
+		if op.TTL == 0 {
+			if ok {
+				t.Fatalf("%s: ttl sent as %v, want none", op.Op, got)
+			}
+			continue
+		}
+		// ParseKV widens every UINT to uint64
+		if v, isU := got.(uint64); !ok || !isU || v != uint64(op.TTL) {
+			t.Fatalf("%s: ttl = %#v (%T), want UINT %d",
+				op.Op, got, got, op.TTL)
+		}
+	}
+}
+
 // PushControl must refuse args nested past the cap before anything is
 // sent: every engine would reject the frame and close its conn.
 func TestPushControlTooDeep(t *testing.T) {
