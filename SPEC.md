@@ -549,7 +549,11 @@ group does not list, are dropped.
   whenever it sees a server healthy.
 - Only the engine's own marks are ever lifted. A server that is `down`
   in the configuration is not marked (`peer-down` is dropped) and no
-  `peer-up` or expiry brings it up.
+  `peer-up` or expiry brings it up, also when a `resolve` has moved it
+  onto an address a mark names.
+- A dropped op changes no mark: a `peer-down` for a server the upstream
+  no longer has (the resolver dropped it) leaves that server's mark to
+  expire.
 - A configuration reload drops every mark: nginx builds fresh peer
   lists from the new configuration, and the engine starts with an empty
   store. Servers that a `resolve` re-creates lose the flag the same

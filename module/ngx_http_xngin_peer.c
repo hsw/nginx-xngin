@@ -104,6 +104,36 @@ ngx_xngin_peer_names(ngx_http_upstream_rr_peer_t *peer, u_char *srv,
 }
 
 
+/* the peer comes from a `server ... down` line of `uscf`.  Peers carry
+   their line's text as `server` (a `resolve` peer its template's), so
+   this holds whatever addresses the resolver gives it since */
+static ngx_uint_t
+ngx_xngin_peer_conf_down(ngx_http_upstream_srv_conf_t *uscf,
+    ngx_http_upstream_rr_peer_t *peer)
+{
+    ngx_uint_t                   i;
+    ngx_http_upstream_server_t  *us;
+
+    if (uscf->servers == NULL) {
+        return 0;
+    }
+
+    us = uscf->servers->elts;
+
+    for (i = 0; i < uscf->servers->nelts; i++) {
+        if (us[i].down
+            && us[i].name.len == peer->server.len
+            && ngx_memcmp(us[i].name.data, peer->server.data,
+                          peer->server.len) == 0)
+        {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+
 /* a mark of upstream `ups` names the peer: the store's mutex is held */
 static ngx_uint_t
 ngx_xngin_peer_covered(ngx_xngin_peer_shctx_t *sh, ngx_str_t *ups,
@@ -134,7 +164,10 @@ ngx_xngin_peer_covered(ngx_xngin_peer_shctx_t *sh, ngx_str_t *ups,
    lists, each under its own list lock.  act: SET / CLEAR the down
    flag, or PEEK (count only).  *matched: servers named; *ndown: those
    that were down when seen, less (with `sh`) the ones a mark of `ups`
-   holds down: down in the configuration, or by someone else */
+   holds down: down in the configuration, or by someone else.  A peer
+   down in the configuration counts as down even under a mark (a
+   resolve may have moved it onto a marked address), and CLEAR never
+   brings it up */
 static void
 ngx_xngin_peer_scan(ngx_http_upstream_srv_conf_t *uscf, u_char *srv,
     size_t slen, ngx_uint_t act, ngx_uint_t *matched, ngx_uint_t *ndown,
@@ -161,7 +194,9 @@ ngx_xngin_peer_scan(ngx_http_upstream_srv_conf_t *uscf, u_char *srv,
             (*matched)++;
 
             if (peer->down
-                && (sh == NULL || !ngx_xngin_peer_covered(sh, ups, peer)))
+                && (sh == NULL
+                    || ngx_xngin_peer_conf_down(uscf, peer)
+                    || !ngx_xngin_peer_covered(sh, ups, peer)))
             {
                 (*ndown)++;
             }
@@ -169,7 +204,9 @@ ngx_xngin_peer_scan(ngx_http_upstream_srv_conf_t *uscf, u_char *srv,
             if (act == XNGIN_PEER_SET) {
                 peer->down = 1;
 
-            } else if (act == XNGIN_PEER_CLEAR) {
+            } else if (act == XNGIN_PEER_CLEAR
+                       && !ngx_xngin_peer_conf_down(uscf, peer))
+            {
                 peer->down = 0;
             }
         }
@@ -709,11 +746,9 @@ ngx_http_xngin_peer_op(ngx_http_xngin_main_conf_t *mmcf,
                         &matched, &ndown, sh, ups);
 
     if (matched == 0) {
-        if (m != NULL) {
-            /* the server left the upstream (the resolver dropped it) */
-            ngx_xngin_peer_free(sh, shpool, m);
-        }
-
+        /* a mark whose server left the upstream (the resolver dropped
+           it) stays until it expires: the server may come back, and a
+           dropped op changes no mark */
         rc = XNGIN_PEER_NO_SERVER;
         goto done;
     }
