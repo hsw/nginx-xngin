@@ -509,8 +509,10 @@ Semantics — every pushed state is scoped to the agent's own group:
 
 `peer-down` and `peer-up` act on an upstream only when the pushing
 group lists it in `upstream_control` (a group directive; every name
-must be an `upstream{}` block that has a `zone`, or the configuration
-is refused). The peer lists of a zone live in shared memory, so one op
+must be an `upstream{}` block that has a `zone` and no `service=`
+server, or the configuration is refused: the peers of a `service=`
+server are named by the SRV targets the resolver returns, not by the
+line as written). The peer lists of a zone live in shared memory, so one op
 reaches every worker; an upstream without a `zone` is per worker and
 is not offered. Another group's ops, and those on an upstream the
 group does not list, are dropped.
@@ -531,15 +533,23 @@ group does not list, are dropped.
   expires at the later of its old expiry and now + `ttl`. It also sets
   the flag again on servers the resolver has re-created since. `ttl 0`
   stores nothing: a new mark is not added and an existing one keeps its
-  expiry (it is not a lift; use `peer-up`).
-- `peer-up` clears the flag and forgets the mark. A server with no
-  mark is left as it is, and that is not an error: an agent may send
-  `peer-up` whenever it sees a server healthy.
+  expiry (it is not a lift; use `peer-up`). A `ttl 0` op is checked like
+  any other first: a server the upstream does not have, or one down in
+  the configuration, drops it.
+- A server has two spellings, its `server` text and its address, and
+  each takes a mark of its own: a `peer-down` under the second spelling
+  of a server already marked under the first adds a mark (not a drop)
+  that lasts its own `ttl`. The server stays down while any mark names
+  it: an expiry or lift sets the flag again on the servers the remaining
+  marks name.
+- `peer-up` lifts every mark of the upstream that names one of the
+  servers its `server` value names, under either spelling, clears the
+  flag on those servers and forgets the marks. A server with no mark is
+  left as it is, and that is not an error: an agent may send `peer-up`
+  whenever it sees a server healthy.
 - Only the engine's own marks are ever lifted. A server that is `down`
   in the configuration is not marked (`peer-down` is dropped) and no
-  `peer-up` or expiry brings it up. A server another mark already holds
-  down under a different spelling (its `server` text against its
-  address) counts as down the same way.
+  `peer-up` or expiry brings it up.
 - A configuration reload drops every mark: nginx builds fresh peer
   lists from the new configuration, and the engine starts with an empty
   store. Servers that a `resolve` re-creates lose the flag the same
@@ -606,10 +616,11 @@ level the table gives. The cases are checked in this order:
 | `peer-down` with a `ttl` not UINT32/UINT64 | `info` |
 | `peer-down` / `peer-up` for an upstream the group does not list in `upstream_control` | `warn` |
 | `peer-down` for a server the upstream does not have | `info` |
-| `peer-down` for a server that is already down (configuration, or another mark) | `info` |
+| `peer-down` for a server that is down in the configuration (no mark holds it) | `info` |
 | `peer-down` with the mark store full (1024 marks) | `warn` |
 
-A `ttl 0` ban or mark that passes these checks is not a drop, nor is a
+These apply to a `ttl 0` op as to any other. A `ttl 0` ban or mark
+that passes them is not a drop, nor is a
 `peer-up` for a server with no mark.
 
 ### 4.5 NOTIFY — `http-response`

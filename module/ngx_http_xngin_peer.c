@@ -90,14 +90,55 @@ ngx_xngin_peer_upstream(ngx_cycle_t *cycle, u_char *name, size_t len)
 }
 
 
-/* walk the servers of `uscf` that `srv` names (its `server` text as
-   written, or the address it resolved to), primary and backup lists,
-   each under its own list lock.  act: SET / CLEAR the down flag, or
-   PEEK (count only).  *matched: servers named; *ndown: those that were
-   down when seen */
+/* `srv` names the peer: its `server` text as written, or the address
+   it resolved to.  A server line that resolved to several addresses
+   names several peers by its text */
+static ngx_uint_t
+ngx_xngin_peer_names(ngx_http_upstream_rr_peer_t *peer, u_char *srv,
+    size_t slen)
+{
+    return (peer->server.len == slen
+            && ngx_memcmp(peer->server.data, srv, slen) == 0)
+           || (peer->name.len == slen
+               && ngx_memcmp(peer->name.data, srv, slen) == 0);
+}
+
+
+/* a mark of upstream `ups` names the peer: the store's mutex is held */
+static ngx_uint_t
+ngx_xngin_peer_covered(ngx_xngin_peer_shctx_t *sh, ngx_str_t *ups,
+    ngx_http_upstream_rr_peer_t *peer)
+{
+    ngx_queue_t            *q;
+    ngx_xngin_peer_mark_t  *m;
+
+    for (q = ngx_queue_head(&sh->marks);
+         q != ngx_queue_sentinel(&sh->marks);
+         q = ngx_queue_next(q))
+    {
+        m = ngx_queue_data(q, ngx_xngin_peer_mark_t, queue);
+
+        if (m->ulen == ups->len
+            && ngx_memcmp(m->data, ups->data, ups->len) == 0
+            && ngx_xngin_peer_names(peer, m->data + m->ulen, m->slen))
+        {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+
+/* walk the servers of `uscf` that `srv` names, primary and backup
+   lists, each under its own list lock.  act: SET / CLEAR the down
+   flag, or PEEK (count only).  *matched: servers named; *ndown: those
+   that were down when seen, less (with `sh`) the ones a mark of `ups`
+   holds down: down in the configuration, or by someone else */
 static void
 ngx_xngin_peer_scan(ngx_http_upstream_srv_conf_t *uscf, u_char *srv,
-    size_t slen, ngx_uint_t act, ngx_uint_t *matched, ngx_uint_t *ndown)
+    size_t slen, ngx_uint_t act, ngx_uint_t *matched, ngx_uint_t *ndown,
+    ngx_xngin_peer_shctx_t *sh, ngx_str_t *ups)
 {
     ngx_http_upstream_rr_peer_t   *peer;
     ngx_http_upstream_rr_peers_t  *peers, *list;
@@ -113,17 +154,15 @@ ngx_xngin_peer_scan(ngx_http_upstream_srv_conf_t *uscf, u_char *srv,
 
         for (peer = list->peer; peer; peer = peer->next) {
 
-            if (!((peer->server.len == slen
-                   && ngx_memcmp(peer->server.data, srv, slen) == 0)
-                  || (peer->name.len == slen
-                      && ngx_memcmp(peer->name.data, srv, slen) == 0)))
-            {
+            if (!ngx_xngin_peer_names(peer, srv, slen)) {
                 continue;
             }
 
             (*matched)++;
 
-            if (peer->down) {
+            if (peer->down
+                && (sh == NULL || !ngx_xngin_peer_covered(sh, ups, peer)))
+            {
                 (*ndown)++;
             }
 
@@ -136,6 +175,71 @@ ngx_xngin_peer_scan(ngx_http_upstream_srv_conf_t *uscf, u_char *srv,
         }
 
         ngx_http_upstream_rr_peers_unlock(list);
+    }
+}
+
+
+/* some server of `uscf` is named by both `a` and `b` (one by its text,
+   the other by its address, say) */
+static ngx_uint_t
+ngx_xngin_peer_overlap(ngx_http_upstream_srv_conf_t *uscf, u_char *a,
+    size_t alen, u_char *b, size_t blen)
+{
+    ngx_uint_t                     hit = 0;
+    ngx_http_upstream_rr_peer_t   *peer;
+    ngx_http_upstream_rr_peers_t  *list;
+
+    for (list = uscf->peer.data; list && !hit; list = list->next) {
+
+        ngx_http_upstream_rr_peers_rlock(list);
+
+        for (peer = list->peer; peer; peer = peer->next) {
+            if (ngx_xngin_peer_names(peer, a, alen)
+                && ngx_xngin_peer_names(peer, b, blen))
+            {
+                hit = 1;
+                break;
+            }
+        }
+
+        ngx_http_upstream_rr_peers_unlock(list);
+    }
+
+    return hit;
+}
+
+
+/* set the flag again for every live mark of `ups` (all upstreams when
+   NULL): a lift or an expiry cleared every server its spelling names,
+   and another mark may still hold one of them.  The store's mutex is
+   held */
+static void
+ngx_xngin_peer_reapply(ngx_xngin_peer_shctx_t *sh, ngx_str_t *ups)
+{
+    ngx_uint_t                      matched, ndown;
+    ngx_queue_t                    *q;
+    ngx_xngin_peer_mark_t          *m;
+    ngx_http_upstream_srv_conf_t   *uscf;
+
+    for (q = ngx_queue_head(&sh->marks);
+         q != ngx_queue_sentinel(&sh->marks);
+         q = ngx_queue_next(q))
+    {
+        m = ngx_queue_data(q, ngx_xngin_peer_mark_t, queue);
+
+        if (ups != NULL
+            && (m->ulen != ups->len
+                || ngx_memcmp(m->data, ups->data, ups->len) != 0))
+        {
+            continue;
+        }
+
+        uscf = ngx_xngin_peer_upstream((ngx_cycle_t *) ngx_cycle, m->data,
+                                       m->ulen);
+        if (uscf != NULL) {
+            ngx_xngin_peer_scan(uscf, m->data + m->ulen, m->slen,
+                                XNGIN_PEER_SET, &matched, &ndown, NULL, NULL);
+        }
     }
 }
 
@@ -202,18 +306,20 @@ static void
 ngx_xngin_peer_expire(ngx_xngin_peer_shctx_t *sh, ngx_slab_pool_t *shpool)
 {
     time_t                          now = ngx_time();
-    ngx_uint_t                      matched, ndown;
+    ngx_uint_t                      matched, ndown, expired;
     ngx_str_t                       ups, srv;
     ngx_queue_t                    *q;
     ngx_xngin_peer_mark_t          *m;
     ngx_http_upstream_srv_conf_t   *uscf;
+
+    expired = 0;
 
     while (!ngx_queue_empty(&sh->marks)) {
         q = ngx_queue_head(&sh->marks);
         m = ngx_queue_data(q, ngx_xngin_peer_mark_t, queue);
 
         if (m->expire > now) {
-            return;
+            break;
         }
 
         ups.data = m->data;
@@ -225,7 +331,7 @@ ngx_xngin_peer_expire(ngx_xngin_peer_shctx_t *sh, ngx_slab_pool_t *shpool)
                                        ups.len);
         if (uscf != NULL) {
             ngx_xngin_peer_scan(uscf, srv.data, srv.len, XNGIN_PEER_CLEAR,
-                                &matched, &ndown);
+                                &matched, &ndown, NULL, NULL);
 
             ngx_log_error(NGX_LOG_NOTICE, ngx_cycle->log, 0,
                           "xngin: server \"%V\" of upstream \"%V\" is back "
@@ -233,6 +339,11 @@ ngx_xngin_peer_expire(ngx_xngin_peer_shctx_t *sh, ngx_slab_pool_t *shpool)
         }
 
         ngx_xngin_peer_free(sh, shpool, m);
+        expired = 1;
+    }
+
+    if (expired) {
+        ngx_xngin_peer_reapply(sh, NULL);
     }
 }
 
@@ -275,6 +386,9 @@ ngx_http_xngin_peer_conf(ngx_conf_t *cf, ngx_http_xngin_main_conf_t *mmcf)
     ngx_http_xngin_group_t        **gp, *g;
     ngx_http_upstream_srv_conf_t   *u, **up;
     ngx_http_upstream_main_conf_t  *umcf;
+#if (XNGIN_NGX_API >= 1027003)
+    ngx_http_upstream_server_t     *us;
+#endif
 
     if (mmcf->groups == NULL) {
         return NGX_OK;
@@ -327,6 +441,25 @@ ngx_http_xngin_peer_conf(ngx_conf_t *cf, ngx_http_xngin_main_conf_t *mmcf)
                                    &g->name, &name[j]);
                 return NGX_ERROR;
             }
+
+#if (XNGIN_NGX_API >= 1027003)
+            /* a `service=` server's peers carry the SRV targets as their
+               server text, not the line as written: no name an agent
+               can know would match them */
+            us = u->servers->elts;
+
+            for (k = 0; k < u->servers->nelts; k++) {
+                if (us[k].service.len) {
+                    ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                                       "xngin: group \"%V\": "
+                                       "upstream_control names upstream "
+                                       "\"%V\", whose server \"%V\" uses "
+                                       "\"service=\"", &g->name, &name[j],
+                                       &us[k].name);
+                    return NGX_ERROR;
+                }
+            }
+#endif
         }
     }
 
@@ -472,8 +605,9 @@ ngx_http_xngin_peer_op(ngx_http_xngin_main_conf_t *mmcf,
 {
     size_t                          size;
     ngx_int_t                       rc;
-    ngx_uint_t                      i, matched, ndown, added = 0;
-    ngx_str_t                      *allowed;
+    ngx_uint_t                      i, matched, ndown, lifted, added = 0;
+    ngx_str_t                      *allowed, mtext;
+    ngx_queue_t                    *q, *next;
     ngx_slab_pool_t                *shpool;
     ngx_xngin_peer_mark_t          *m;
     ngx_xngin_peer_shctx_t         *sh;
@@ -510,12 +644,6 @@ ngx_http_xngin_peer_op(ngx_http_xngin_main_conf_t *mmcf,
         return XNGIN_PEER_ERROR;
     }
 
-    /* ttl 0 stores nothing: a mark that is born expired, and an existing
-       one keeps its expiry (a re-mark never shortens) */
-    if (down && ttl == 0) {
-        return XNGIN_PEER_OK;
-    }
-
     ttl = ngx_min(ttl, (uint64_t) XNGIN_PEER_TTL_MAX);
 
     shpool = (ngx_slab_pool_t *) mmcf->peer_zone->shm.addr;
@@ -525,27 +653,60 @@ ngx_http_xngin_peer_op(ngx_http_xngin_main_conf_t *mmcf,
 
     ngx_xngin_peer_expire(sh, shpool);
 
-    m = ngx_xngin_peer_find(sh, ups, srv);
-
     if (!down) {
-        /* lift: a server with no mark of ours is left as it is (no
-           error: an agent may say "up" every time it sees the server
-           healthy) */
-        if (m != NULL) {
-            ngx_xngin_peer_scan(uscf, srv->data, srv->len, XNGIN_PEER_CLEAR,
-                                &matched, &ndown);
-            ngx_xngin_peer_free(sh, shpool, m);
+        /* lift every mark that names one of the servers `srv` names,
+           under whichever spelling it was taken.  A server with no mark
+           of ours is left as it is (no error: an agent may say "up"
+           every time it sees the server healthy) */
+        lifted = 0;
+
+        for (q = ngx_queue_head(&sh->marks);
+             q != ngx_queue_sentinel(&sh->marks);
+             q = next)
+        {
+            next = ngx_queue_next(q);
+            m = ngx_queue_data(q, ngx_xngin_peer_mark_t, queue);
+
+            if (m->ulen != ups->len
+                || ngx_memcmp(m->data, ups->data, ups->len) != 0)
+            {
+                continue;
+            }
+
+            mtext.data = m->data + m->ulen;
+            mtext.len = m->slen;
+
+            if (!(mtext.len == srv->len
+                  && ngx_memcmp(mtext.data, srv->data, srv->len) == 0)
+                && !ngx_xngin_peer_overlap(uscf, mtext.data, mtext.len,
+                                           srv->data, srv->len))
+            {
+                continue;
+            }
+
+            ngx_xngin_peer_scan(uscf, mtext.data, mtext.len,
+                                XNGIN_PEER_CLEAR, &matched, &ndown,
+                                NULL, NULL);
 
             ngx_log_error(NGX_LOG_NOTICE, ngx_cycle->log, 0,
                           "xngin: server \"%V\" of upstream \"%V\" lifted "
-                          "by group \"%V\"", srv, ups, &group->name);
+                          "by group \"%V\"", &mtext, ups, &group->name);
+
+            ngx_xngin_peer_free(sh, shpool, m);
+            lifted = 1;
+        }
+
+        if (lifted) {
+            ngx_xngin_peer_reapply(sh, ups);
         }
 
         goto done;
     }
 
+    m = ngx_xngin_peer_find(sh, ups, srv);
+
     ngx_xngin_peer_scan(uscf, srv->data, srv->len, XNGIN_PEER_PEEK,
-                        &matched, &ndown);
+                        &matched, &ndown, sh, ups);
 
     if (matched == 0) {
         if (m != NULL) {
@@ -557,6 +718,19 @@ ngx_http_xngin_peer_op(ngx_http_xngin_main_conf_t *mmcf,
         goto done;
     }
 
+    if (ndown) {
+        /* down in the configuration, not by a mark: not the module's to
+           mark, nor to lift */
+        rc = XNGIN_PEER_ALREADY_DOWN;
+        goto done;
+    }
+
+    if (ttl == 0) {
+        /* stores nothing: a mark born expired, and an existing one
+           keeps its expiry (a re-mark never shortens) */
+        goto done;
+    }
+
     if (m != NULL) {
         /* a re-mark extends and never shortens, and puts the flag back
            on a server the resolver has re-created since */
@@ -565,16 +739,13 @@ ngx_http_xngin_peer_op(ngx_http_xngin_main_conf_t *mmcf,
         ngx_xngin_peer_insert(sh, m);
 
         ngx_xngin_peer_scan(uscf, srv->data, srv->len, XNGIN_PEER_SET,
-                            &matched, &ndown);
+                            &matched, &ndown, NULL, NULL);
         goto done;
     }
 
-    if (ndown) {
-        /* down in the configuration (or held down by a mark under
-           another spelling): not the module's to mark, nor to lift */
-        rc = XNGIN_PEER_ALREADY_DOWN;
-        goto done;
-    }
+    /* a server another spelling's mark holds down gets a mark of its
+       own here: each lasts its own ttl, and a peer-up under either
+       spelling lifts both */
 
     if (sh->n >= XNGIN_PEER_MARKS_MAX) {
         rc = XNGIN_PEER_FULL;
@@ -599,7 +770,7 @@ ngx_http_xngin_peer_op(ngx_http_xngin_main_conf_t *mmcf,
     sh->n++;
 
     ngx_xngin_peer_scan(uscf, srv->data, srv->len, XNGIN_PEER_SET,
-                        &matched, &ndown);
+                        &matched, &ndown, NULL, NULL);
     added = 1;
 
 done:

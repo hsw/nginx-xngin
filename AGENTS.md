@@ -921,7 +921,14 @@ python3 -m pytest test/cases -q
  empty store paired with fresh peers (marks are cleared, verified on
  nginx, Angie and freenginx); workers still draining keep the old
  store. A peer `down` in the config is never marked (drop), and
- `peer-up` without a mark is a silent no-op. A re-mark re-sets the
+ `peer-up` without a mark is a silent no-op. A server has two
+ spellings (`peer->server` text, `peer->name` address): each takes its
+ own mark, the already-down check skips peers a mark covers,
+ `peer-up` lifts every mark sharing a peer with its name, and a lift
+ or expiry re-applies the remaining marks. `ttl 0` runs the checks
+ before storing nothing. `service=` upstreams are refused (their
+ `peer->server` is the SRV target; field exists for XNGIN_NGX_API >=
+ 1027003, not in freenginx). A re-mark re-sets the
  flag (a `resolve` re-created server loses it). Sweep is a 1 s
  cancelable static timer armed in init_process and after a
  `peer-down`, resolving the upstream through the CURRENT `ngx_cycle`.

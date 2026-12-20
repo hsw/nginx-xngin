@@ -88,13 +88,15 @@ def _up(srv):
 
 
 def _pool(stack, backends, rules, up_extra=("", ""), workers=1,
-          upstream_control="upstream_control pool;", **kw):
+          upstream_control="upstream_control pool;", b1_text=None, **kw):
     """a stack with `upstream pool` (zone, two backends) behind
-    `location /peer/` (no xngin), the group allowed to control it.
+    `location /peer/` (no xngin), the group allowed to control it;
+    `b1_text(b1)` is b1's server text, its address by default.
     Returns (stack, [backend 1, backend 2])"""
     b1, b2 = backends("b1", "b2")
+    t1 = b1_text(b1) if b1_text else b1.addr()
     main_extra = (f"upstream pool {{ zone pool 128k; "
-                  f"server {b1.addr()}{up_extra[0]}; "
+                  f"server {t1}{up_extra[0]}; "
                   f"server {b2.addr()}{up_extra[1]}; }}")
     s = stack(agents_rules=[rules(b1, b2) if callable(rules) else rules],
               main_extra=main_extra, workers=workers,
@@ -180,6 +182,53 @@ def test_peer_up_lifts_early(stack, backends):
     assert _dropped(s) == 0
 
 
+def _localhost(b):
+    return f"localhost:{b.port}"
+
+
+@pytest.mark.parametrize("down_name,up_name", [
+    (_localhost, lambda b: b.addr()),
+    (lambda b: b.addr(), _localhost)])
+def test_peer_up_lifts_other_spelling(stack, backends, down_name, up_name):
+    """b1 is `server localhost:<port>`: its text and the address it
+    resolved to both name it, and a peer-up under either spelling lifts
+    a mark taken under the other. (localhost may resolve to ::1 too:
+    that peer refuses connections and nginx moves on, b1 or not.)"""
+    s, (b1, b2) = _pool(
+        stack, backends,
+        lambda b1, b2: _rules(("/down", [_down(down_name(b1), ttl=600)]),
+                              ("/up", [_up(up_name(b1))])),
+        b1_text=_localhost)
+    s.start()
+    assert s.request("/down")[0] == 200
+    _only(s, "b2")
+    assert s.request("/up")[0] == 200
+    _both(s)
+    assert _dropped(s) == 0
+
+
+def test_alias_marks_hold_each_other(stack, backends):
+    """a server held down by a mark under one spelling takes a second
+    mark under the other (no drop): the shorter one's expiry leaves the
+    server down while the longer holds, and a peer-up lifts both"""
+    s, (b1, b2) = _pool(
+        stack, backends,
+        lambda b1, b2: _rules(
+            ("/long", [_down(_localhost(b1), ttl=600)]),
+            ("/short", [_down(b1.addr(), ttl=1)]),
+            ("/up", [_up(_localhost(b1))])),
+        b1_text=_localhost, loglevel="info")
+    s.start()
+    assert s.request("/long")[0] == 200
+    _only(s, "b2")
+    assert s.request("/short")[0] == 200
+    stacklib.poll(s.error_log, lambda t: "back up (mark expired)" in t, 6)
+    assert _tags(s) == {"b2": 24}
+    assert s.request("/up")[0] == 200
+    _both(s)
+    assert _dropped(s) == 0
+
+
 def test_remark_never_shortens(stack, backends):
     """a second peer-down with a shorter ttl keeps the longer expiry"""
     s, (b1, b2) = _pool(
@@ -196,14 +245,20 @@ def test_remark_never_shortens(stack, backends):
 
 
 def test_ttl_zero_stores_nothing(stack, backends):
-    """ttl 0: no mark, both servers keep serving"""
+    """ttl 0: no mark, both servers keep serving, and no drop; an op
+    that fails the checks is still dropped with ttl 0"""
     s, (b1, b2) = _pool(
         stack, backends,
-        lambda b1, b2: _rules(("/down", [_down(b1.addr(), ttl=0)])))
+        lambda b1, b2: _rules(("/down", [_down(b1.addr(), ttl=0)]),
+                              ("/bad", [_down("127.0.0.1:1", ttl=0)])))
     s.start()
     assert s.request("/down")[0] == 200
     s.request("/sync")
     assert set(_tags(s)) == {"b1", "b2"}
+    assert _dropped(s) == 0
+    assert s.request("/bad")[0] == 200
+    stacklib.poll(lambda: _dropped(s), lambda n: n >= 1, 5)
+    assert _dropped(s) == 1
 
 
 def test_default_ttl_is_30s(stack, backends):
@@ -224,6 +279,7 @@ def test_config_down_server_is_never_touched(stack, backends):
     s, (b1, b2) = _pool(
         stack, backends,
         lambda b1, b2: _rules(("/down2", [_down(b2.addr(), ttl=600)]),
+                              ("/zero2", [_down(b2.addr(), ttl=0)]),
                               ("/up2", [_up(b2.addr())])),
         up_extra=("", " down"), loglevel="info")
     s.start()
@@ -233,10 +289,13 @@ def test_config_down_server_is_never_touched(stack, backends):
     assert _dropped(s) == 1
     log = s.error_log()
     assert "already down" in log, log
+    assert s.request("/zero2")[0] == 200     # ttl 0 is checked too
+    stacklib.poll(lambda: _dropped(s), lambda n: n >= 2, 5)
+    assert _dropped(s) == 2
     assert s.request("/up2")[0] == 200
     s.request("/sync")
     assert _tags(s) == {"b1": 24}
-    assert _dropped(s) == 1
+    assert _dropped(s) == 2
 
 
 def test_upstream_not_in_upstream_control(stack, backends):
@@ -379,6 +438,19 @@ def test_conf_upstream_twice(stack):
               main_extra="upstream z { zone z 128k; server 127.0.0.1:1; }",
               group_extra="upstream_control z z;")
     _fails(s, "names an upstream twice")
+
+
+@pytest.mark.skipif(stacklib.IS_FREENGINX,
+                    reason="freenginx has no service= servers")
+def test_conf_upstream_with_service(stack):
+    """a service= server's peers are named by their SRV targets, which
+    no agent can know: such an upstream is refused"""
+    s = stack(agents_rules=[ALLOW],
+              main_extra="resolver 127.0.0.1; upstream sv { zone sv 128k; "
+                         "server backends.example.com service=_http._tcp "
+                         "resolve; }",
+              group_extra="upstream_control sv;")
+    _fails(s, 'server "backends.example.com" uses "service="')
 
 
 def test_conf_accepted_and_push_offered(stack):
