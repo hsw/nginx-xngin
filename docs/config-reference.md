@@ -538,7 +538,8 @@ Angie's API tree are described in [metrics.md](metrics.md).
 | `balance hash <complex>` | — | sticky pick by a per-request key (e.g. `balance hash $binary_remote_addr;`): the key maps to an **agent**, then the least-loaded live conn on it. Weighted rendezvous (highest random weight) hashing over the agents of a tier: each agent gets `weight` / (sum of the tier's weights) of the keys, and a key stays on its agent while the set of agents and their weights do not change. When its agent is down or full, a key goes to the next agent in its own ranking (backup servers only when no primary can serve), so a downed agent only remaps its own keys, spread over the rest in proportion to their weights. The ranking hashes the `server` address as written: changing that text or a weight remaps keys. An empty key falls back to the least-loaded pick |
 | `resolve_interval <t>` | 30s | re-resolution period for `resolve` servers |
 | `keepalive n` | 2 | conns per worker per weight unit (1–64). Every worker opens `keepalive` × `weight` conns per server, summed over all groups; the sum must stay below `worker_connections` (`nginx -t` fails otherwise) |
-| `control_rate n\|off` | off | the most agent CONTROL frames (`ban-ip`, `ban-ja4`, `cache-drop`) a conn applies per second; the rest are dropped and counted in `xngin_status` `control_dropped`. A ban in a `shared` store is applied under its zone's mutex, which every worker's ban lookups in that zone share. The limit is per conn: an agent's total is `n` × its conns (`keepalive` × `weight` per worker) |
+| `control_rate n\|off` | off | the most agent CONTROL frames (`ban-ip`, `ban-ja4`, `cache-drop`, `peer-down`, `peer-up`) a conn applies per second; the rest are dropped and counted in `xngin_status` `control_dropped`. A ban in a `shared` store is applied under its zone's mutex, which every worker's ban lookups in that zone share. The limit is per conn: an agent's total is `n` × its conns (`keepalive` × `weight` per worker) |
+| `upstream_control <upstream> ...` | — | the `upstream{}` blocks this group's `peer-down` / `peer-up` CONTROL ops may act on (see *CONTROL ops* and [Taking a backend down from an agent](#taking-a-backend-down-from-an-agent)). Each name must be an `upstream{}` block with a `zone` and no `service=` server, or the configuration is refused; the directive may be repeated, but a name may not appear twice in a group. A group that lists none has its peer ops dropped. Needs nginx built with the upstream zone module (the default). Listing an upstream makes the engine advertise `CAP_PUSH` and declare a small shm zone `xngin_peer_marks` (512k) for the marks |
 | `ping_interval t` | 10s | health/RTT probe (min 1s) |
 | `max_streams n` | 4096 | per-conn cap on open streams, 1–65536. Sent in ENGINE_HELLO; the conn uses the smaller of it and the agent's AGENT_HELLO `max-streams`. Each conn's stream table has a power of two ≥ 2 × `max_streams` slots of 16 B: 128 KiB at 4096 |
 | `send_queue <size>` | 4 × max-frame-size × max_streams, at most 32 MiB | per-conn cap on memory held by queued frames (allocated packet size, not payload bytes): a conn over it takes no new stream (blocking requests run `xngin_fail`, async ones are shed) and answers no agent PING |
@@ -735,13 +736,16 @@ the configuration:
 When the engine advertises `CAP_PUSH`, agents may send CONTROL frames
 on even sid 2 — no stream, no reply, local enforcement. The engine
 advertises it unless both `xngin_ip_bans` and `xngin_ja4_bans` are
-`off` and there is no `xngin_cache_zone`:
+`off`, there is no `xngin_cache_zone` and no group sets
+`upstream_control`:
 
 | op | fields | effect |
 |---|---|---|
 | `ban-ip` | `ip`, `ttl` (s, default 300, max 86400) | requests are rejected with 403 — but only in locations whose `xngin_group` chain includes the pushing group. `ip` is a bare IPv4 or IPv6 address in text (STR), or an IPV4/IPV6 value; `::ffff:1.2.3.4` bans 1.2.3.4 |
 | `ban-ja4` | `ja4`, `ttl` | TLS ClientHello carrying the JA4 is aborted — only on servers whose locations use the pushing group, picked by the hello's SNI, and only on `listen` addresses whose default server sets at least one xngin TLS directive (`xngin_tls_inspect`, `xngin_h2_inspect` or `xngin_tls_deny`) — the server the ban binds needs none of them itself; see [TLS directives on vhosts](#tls-directives-on-vhosts) |
 | `cache-drop` | `key` | evicts the verdict-cache entry for the raw `xngin_cache_key` value — only when the entry was stored by the pushing group |
+| `peer-down` | `upstream`, `server`, `ttl` (s, default 30, max 86400) | takes one server of an nginx upstream out of rotation for `ttl` seconds, in every worker — only for an upstream the pushing group lists in `upstream_control`. `server` is the server's text as written in the `upstream{}` block (`app1:8080`) or the address it resolved to (`10.0.0.5:8080`); primary and `backup` servers both qualify. Each spelling takes its own mark, and the server stays down while any mark names it. A server that is `down` in the configuration is never marked |
+| `peer-up` | `upstream`, `server` | lifts every mark that names one of the servers `server` names, under either spelling. A server with no mark is left as it is (no error, no drop) |
 
 A CONTROL frame must fit the conn's negotiated `max-frame-size` like
 any other (the engine closes the conn otherwise). The Go SDK's
@@ -754,9 +758,10 @@ that bound.
 
 CONTROL frames are ignored until the conn's AGENT_HELLO completes. A
 ban expires at `ttl`, capped at one day; a re-ban extends a live ban and
-never shortens it, and `ttl 0` stores nothing (it does not lift a ban).
+never shortens it, and `ttl 0` stores nothing (it does not lift a ban;
+a `peer-down` mark works the same way, and `peer-up` is its lift).
 `ttl` is a UINT32 or UINT64; a signed integer (what an SDK's plain
-integer may encode to) or any other type drops the ban.
+integer may encode to) or any other type drops the ban or mark.
 
 Dropped ops count in `xngin_status` `control_dropped` and are logged at
 most once a second, at `warn`:
@@ -767,6 +772,9 @@ most once a second, at `warn`:
 - a ban a `shared` store has no room for after evicting up to four of
   the soonest-expiring bans of the same kind (a freed entry makes room
   only for a key of a similar size; the evicted bans stay gone);
+- a `peer-down` / `peer-up` for an upstream the group does not list in
+  `upstream_control`;
+- a `peer-down` with the mark store full (1024 live marks);
 
 and at `info`:
 
@@ -774,7 +782,10 @@ and at `info`:
 - an `ip` that is not a bare address (a port, brackets, a prefix
   length, a zone id or a host name);
 - a `ja4` over 256 bytes;
-- a `ttl` that is not a UINT32 or UINT64.
+- a `ttl` that is not a UINT32 or UINT64;
+- a `peer-down` / `peer-up` with no `upstream` or `server`, a
+  `peer-down` for a server the upstream does not have, or for one that
+  is down in the configuration (these apply with `ttl 0` too).
 
 Where bans live:
 
@@ -792,6 +803,72 @@ Where bans live:
   restart or a binary upgrade clears them.
 
 Use `shared` for every kind that agents push bans for.
+
+### Taking a backend down from an agent
+
+An agent that health-checks (or just judges) your backends can pull one
+out of nginx's rotation with a `peer-down` CONTROL op, and put it back
+with `peer-up` or by letting the `ttl` run out. nginx's own balancers
+then skip the server; no per-request agent round trip is involved.
+
+```nginx
+http {
+    upstream app {
+        zone app 128k;               # required: shared across workers
+        server 10.0.0.5:8080;
+        server 10.0.0.6:8080;
+        server 10.0.0.7:8080 backup;
+    }
+
+    xngin_agent_group health {
+        server unix:/run/health-agent.sock;
+        upstream_control app;        # this group may touch `app` only
+    }
+
+    server {
+        location / { proxy_pass http://app; }
+    }
+}
+```
+
+The agent then pushes (Go SDK):
+
+```go
+srv.PushControl(xngin.ControlOp{Op: "peer-down", Upstream: "app",
+    Server: "10.0.0.5:8080", TTL: 60})
+// ... the server recovers:
+srv.PushControl(xngin.ControlOp{Op: "peer-up", Upstream: "app",
+    Server: "10.0.0.5:8080"})
+```
+
+What to know:
+
+- The upstream needs a `zone`: its server list is then shared by all
+  workers, and one push reaches every one. `upstream_control` refuses an
+  upstream without one at `nginx -t`, and one with a `service=` server
+  (its servers are named by the SRV targets, which an agent cannot know
+  from the configuration).
+- `peer-down` with `app1:8080` and `peer-up` with `10.0.0.5:8080` (or
+  the other way round) work together: `peer-up` lifts every mark that
+  shares a server with the name it is given.
+- A mark is temporary by design: it ends at its `ttl` (default 30 s) and
+  the agent keeps a server down by repeating `peer-down` before it runs
+  out. A repeat extends the mark and never shortens it.
+- Only marks the engine set are lifted. A server with `down` in the
+  `upstream{}` block stays down: `peer-down` for it is dropped and
+  `peer-up` does not bring it up.
+- A reload clears every mark (nginx rebuilds the server lists from the
+  new configuration), and a server that a `resolve` parameter
+  re-creates loses its flag; an agent that repeats `peer-down` while
+  the server is bad restores both.
+- When every server of an upstream is down nginx answers 502, as it
+  does with all servers failed.
+- A group can act only on the upstreams it lists; two groups that list
+  the same upstream share its marks.
+- An applied mark, its lift and its expiry are logged at `notice`
+  (`xngin: server "10.0.0.5:8080" of upstream "app" marked down by group
+  "health" (ttl 60)`, `... lifted by group ...`, `... is back up (mark
+  expired)`); dropped ops count in `control_dropped`.
 
 ## nginx forks
 

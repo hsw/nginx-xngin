@@ -67,8 +67,9 @@ or a FoxIO nginx patch (JA4T).
   (verified across TLS 1.2/1.3, h1/h2, GREASE hellos).
 - **Push enforcement back to the edge.** Agents send CONTROL ops —
   `ban-ip` (403 at access phase), `ban-ja4` (**abort matching
-  ClientHellos mid-handshake**, no request ever forms), `cache-drop` —
-  scoped to the pushing agent group, with TTLs; each ban kind is kept
+  ClientHellos mid-handshake**, no request ever forms), `cache-drop`,
+  `peer-down`/`peer-up` (take a backend out of an nginx upstream's
+  rotation for a TTL) — scoped to the pushing agent group, with TTLs; each ban kind is kept
   per worker, in a cross-worker shm zone, or turned off
   (`xngin_ip_bans`, `xngin_ja4_bans`). Plus static `xngin_tls_deny <ja4>` for
   handshake-time denies with no agent round-trip.
@@ -210,7 +211,7 @@ func main() {
 [SPEC.md](SPEC.md)); `r.Header` is the filtered header multi-map and
 `r.Body` accumulates streamed BODY frames. `EarlyHandler` agents can
 verdict before the body finishes arriving, and `Server.PushControl`
-sends ban/cache-drop ops on the push channel. A panic in `Handle` or
+sends ban/cache-drop/peer ops on the push channel. A panic in `Handle` or
 `EarlyVerdict` fails only its stream: the agent answers it deny 500
 and logs it through `Server.Logger`; the conn and the agent stay up.
 What the deny does is the engine's usual: a blocking inspection

@@ -908,6 +908,33 @@ python3 -m pytest test/cases -q
   `01.2.3.4` as 1.2.3.4, a lone leading `:` in IPv6 is skipped; and
   255.255.255.255 is their error value `INADDR_NONE`, so that address
   (`::ffff:` form too) is not an address. Agents send well-formed text.
+- Agent-pushed peer marks (`peer-down`/`peer-up`, `upstream_control`;
+ module/ngx_http_xngin_peer.c): marks live in the `xngin_peer_marks`
+ shm zone, an expiry-sorted `ngx_queue` of slab records (cap 1024),
+ and the flag itself on the upstream's `ngx_http_upstream_rr_peer_t`
+ (`down`), which needs the upstream `zone` (peers shared across
+ workers; config check refuses a zoneless or non-explicit upstream;
+ stubs compile when `NGX_HTTP_UPSTREAM_ZONE` is undefined). Lock
+ order is store mutex, then `ngx_http_upstream_rr_peers_wlock` per
+ list (primary and `peers->next` backup each have their own). The
+ zone is `noreuse` like nginx's upstream zones, so a reload starts an
+ empty store paired with fresh peers (marks are cleared, verified on
+ nginx, Angie and freenginx); workers still draining keep the old
+ store. A peer `down` in the config is never marked (drop), and
+ `peer-up` without a mark is a silent no-op. A server has two
+ spellings (`peer->server` text, `peer->name` address): each takes its
+ own mark, the already-down check skips peers a mark covers,
+ `peer-up` lifts every mark sharing a peer with its name, and a lift
+ or expiry re-applies the remaining marks. `ttl 0` runs the checks
+ before storing nothing. `service=` upstreams are refused (their
+ `peer->server` is the SRV target; field exists for XNGIN_NGX_API >=
+ 1027003, not in freenginx). A re-mark re-sets the
+ flag (a `resolve` re-created server loses it). Sweep is a 1 s
+ cancelable static timer armed in init_process and after a
+ `peer-down`, resolving the upstream through the CURRENT `ngx_cycle`.
+ Upstream zones need >= 8 pages: 128k on macOS (16k pages), tests
+ use that; `HAVE_UPSTREAM_ZONE` gates them and the multi-worker test
+ is Linux-only (no reuseport on macOS).
 - Posted-events for agent conns use a module-owned `ngx_event_t`
   embedded in the conn struct (`post_ev`) — NEVER post `pc.connection
   ->write`: the posted queue calls `ev->handler` after the nginx

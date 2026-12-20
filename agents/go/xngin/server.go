@@ -1014,7 +1014,18 @@ func (s *Server) handleStream(st *streamState, sid uint64,
 // ControlOp is an agent-pushed engine control action (CONTROL frame,
 // agent-allocated even sid 2). It requires the engine's CAP_PUSH,
 // which the engine leaves out when no op can take effect: both ban
-// kinds off and no verdict cache.
+// kinds off, no verdict cache and no group `upstream_control`.
+//
+// "peer-down" takes the server named by Server (its `server` text in
+// the upstream block, e.g. "app1:8080", or the address it resolved to)
+// out of rotation in the nginx upstream Upstream for TTL seconds
+// (0 -> the engine's default, 30 s; capped at 86400); "peer-up" lifts
+// such a mark early (TTL is not read). The engine applies both only to
+// an upstream the agent's group lists in `upstream_control` (it needs a
+// `zone`, so the mark reaches every worker), only to servers that are
+// not down in the nginx configuration, and a reload drops all marks.
+// A re-mark never shortens a live one; a peer-up for a server with no
+// mark does nothing. Like every op it is broadcast to all conns.
 //
 // IP is a bare IPv4 or IPv6 address in text form: no brackets, port,
 // prefix length, zone id or host name (the engine drops such a ban).
@@ -1026,12 +1037,14 @@ func (s *Server) handleStream(st *streamState, sid uint64,
 // stores nothing and does not lift a ban. A re-ban never shortens a
 // live one; the engine caps the ttl at 86400 s.
 type ControlOp struct {
-	Op   string            // "ban-ip" | "ban-ja4" | "cache-drop"
-	IP   string            // for ban-ip: a bare IPv4/IPv6 address
-	JA4  string            // for ban-ja4
-	Key  string            // for cache-drop
-	TTL  uint32            // ban lifetime seconds (0 -> engine default)
-	Args map[string]Value  // extra/forward-compat fields
+	Op       string           // "ban-ip" | "ban-ja4" | "cache-drop" | "peer-down" | "peer-up"
+	IP       string           // for ban-ip: a bare IPv4/IPv6 address
+	JA4      string           // for ban-ja4
+	Key      string           // for cache-drop
+	Upstream string           // for peer-down / peer-up: the upstream block's name
+	Server   string           // for peer-down / peer-up: the server's text or address
+	TTL      uint32           // ban or mark lifetime seconds (0 -> engine default)
+	Args     map[string]Value // extra/forward-compat fields
 }
 
 // controlSID is the stream id of agent-initiated CONTROL frames (SPEC §3.4).
@@ -1061,6 +1074,12 @@ func (s *Server) PushControl(op ControlOp) error {
 	}
 	if op.Key != "" {
 		put("key", op.Key)
+	}
+	if op.Upstream != "" {
+		put("upstream", op.Upstream)
+	}
+	if op.Server != "" {
+		put("server", op.Server)
 	}
 	if op.TTL != 0 {
 		put("ttl", op.TTL)

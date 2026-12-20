@@ -1116,6 +1116,26 @@ ngx_http_xngin_agent_conf(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
         return NGX_CONF_OK;
     }
 
+    /* upstream_control <upstream> ...: the upstreams (each with a zone,
+       checked at postconfiguration) this group's peer-down / peer-up
+       CONTROL ops may touch */
+    if (ngx_strcmp(value[0].data, "upstream_control") == 0) {
+        char  *rv;
+
+        for (i = 1; i < cf->args->nelts; i++) {
+            if (!ngx_http_xngin_utf8_valid(&value[i])) {
+                return "upstream name is not valid UTF-8";
+            }
+
+            rv = ngx_http_xngin_peer_group_add(cf, g, &value[i]);
+            if (rv != NGX_CONF_OK) {
+                return rv;
+            }
+        }
+
+        return NGX_CONF_OK;
+    }
+
     if (ngx_strcmp(value[0].data, "ping_interval") == 0) {
         g->ping_interval = ngx_parse_time(&value[1], 0);
         if (g->ping_interval == (ngx_msec_t) NGX_ERROR
@@ -2227,6 +2247,10 @@ ngx_http_xngin_init(ngx_conf_t *cf)
         return NGX_ERROR;
     }
 
+    if (ngx_http_xngin_peer_conf(cf, mmcf) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
     /* a tap restores the variables it evaluated (tap_start), except
        $request_id: generated once, it must stay the id the NOTIFY
        carries */
@@ -2724,6 +2748,8 @@ ngx_http_xngin_init_process(ngx_cycle_t *cycle)
         cln->handler = ngx_http_xngin_running_cleanup;
         cln->data = mmcf;
     }
+
+    ngx_http_xngin_peer_worker_init(mmcf);
 
     return ngx_http_xngin_conn_init_worker(mmcf, cycle);
 }

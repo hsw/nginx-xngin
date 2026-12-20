@@ -1073,3 +1073,43 @@ client's args would carry over. Values are wire-format: escape `&`,
 become a parameter separator). A value that does not parse as a
 request-line URI is ignored with a warning and the original target
 stands.
+
+## 15. Take a backend out of rotation (peer-down / peer-up)
+
+An agent that health-checks or judges your backends pushes a CONTROL
+op and nginx stops picking the server, in every worker, until the mark
+expires or the agent lifts it. No request goes through the agent for
+this. The upstream needs a `zone`, and the group must list it:
+
+```nginx
+http {
+    upstream app {
+        zone app 128k;
+        server 10.0.0.5:8080;
+        server 10.0.0.6:8080;
+    }
+    xngin_agent_group health {
+        server unix:/run/xngin/health.sock;
+        upstream_control app;
+    }
+    server {
+        location / { proxy_pass http://app; }
+    }
+}
+```
+
+```go
+// in the agent, when 10.0.0.5 starts failing; repeat within the ttl to
+// keep it down
+srv.PushControl(xngin.ControlOp{Op: "peer-down", Upstream: "app",
+    Server: "10.0.0.5:8080", TTL: 30})
+// when it recovers
+srv.PushControl(xngin.ControlOp{Op: "peer-up", Upstream: "app",
+    Server: "10.0.0.5:8080"})
+```
+
+Result: requests go to `10.0.0.6` only; the error log shows
+`xngin: server "10.0.0.5:8080" of upstream "app" marked down by group
+"health" (ttl 30)`. With every server down nginx answers 502. A server
+that is `down` in the config is not touched, and a reload clears all
+marks. Details: [config-reference.md](config-reference.md#taking-a-backend-down-from-an-agent).

@@ -712,7 +712,7 @@ ngx_http_xngin_ban_check_ip(ngx_http_xngin_main_conf_t *mmcf,
 /* count a dropped CONTROL op; log at most once a second
    per group.  A line error_log filters out does not take the second's
    slot, so an info drop does not hide a warn one */
-static void
+void
 ngx_http_xngin_control_drop(ngx_http_xngin_conn_t *c, ngx_uint_t level,
     const char *why)
 {
@@ -744,6 +744,72 @@ ngx_http_xngin_control_drop(ngx_http_xngin_conn_t *c, ngx_uint_t level,
 }
 
 
+/* peer-down (down = 1) / peer-up: the drop cases in the order SPEC §4.6
+   lists them.  ttl is peer-down's alone (default 30 s), a peer-up's is
+   not read */
+static ngx_int_t
+ngx_http_xngin_control_peer(ngx_http_xngin_conn_t *c,
+    ngx_http_xngin_main_conf_t *mmcf, ngx_uint_t down, ngx_str_t *ups,
+    ngx_str_t *srv, ngx_uint_t ttl_bad, ngx_uint_t ttl_set, uint64_t ttl)
+{
+    if (ups->len == 0 || ups->len > XNGIN_PEER_NAME_MAX
+        || srv->len == 0 || srv->len > XNGIN_PEER_NAME_MAX)
+    {
+        ngx_http_xngin_control_drop(c, NGX_LOG_INFO,
+                                    "not applied: no upstream or server");
+        return NGX_OK;
+    }
+
+    if (down && ttl_bad) {
+        ngx_http_xngin_control_drop(c, NGX_LOG_INFO,
+                                    "not applied: ttl is not UINT32/UINT64");
+        return NGX_OK;
+    }
+
+    if (down && !ttl_set) {
+        ttl = XNGIN_PEER_TTL_DEFAULT;
+    }
+
+    switch (ngx_http_xngin_peer_op(mmcf, c->agent->group, down, ups, srv,
+                                   ttl))
+    {
+    case XNGIN_PEER_OK:
+        break;
+
+    case XNGIN_PEER_NOT_ALLOWED:
+        ngx_http_xngin_control_drop(c, NGX_LOG_WARN,
+                                    "not applied: upstream is not in the "
+                                    "group's upstream_control");
+        break;
+
+    case XNGIN_PEER_NO_SERVER:
+        ngx_http_xngin_control_drop(c, NGX_LOG_INFO,
+                                    "not applied: no such server in the "
+                                    "upstream");
+        break;
+
+    case XNGIN_PEER_ALREADY_DOWN:
+        ngx_http_xngin_control_drop(c, NGX_LOG_INFO,
+                                    "not applied: server is already down "
+                                    "(configuration, or another mark)");
+        break;
+
+    case XNGIN_PEER_FULL:
+        ngx_http_xngin_control_drop(c, NGX_LOG_WARN,
+                                    "not stored: no room for the mark");
+        break;
+
+    default:
+        ngx_http_xngin_control_drop(c, NGX_LOG_WARN,
+                                    "not applied: peer mark store is not "
+                                    "set up");
+        break;
+    }
+
+    return NGX_OK;
+}
+
+
 /* malformed: an entry of the frame does not decode (SPEC §2.2, §3.2);
    the frame is dropped as a whole, like a verdict that does not */
 ngx_int_t
@@ -758,9 +824,12 @@ ngx_http_xngin_control(ngx_http_xngin_conn_t *c, u_char *payload,
     ngx_str_t                   ip = ngx_null_string;
     ngx_str_t                   ja4 = ngx_null_string;
     ngx_str_t                   key = ngx_null_string;
+    ngx_str_t                   ups = ngx_null_string;
+    ngx_str_t                   srv = ngx_null_string;
     ngx_str_t                   bkey;
     ngx_uint_t                  ip_type = XNAP_VT_STR;
     ngx_uint_t                  ttl_bad = 0;
+    ngx_uint_t                  ttl_set = 0;
     ngx_uint_t                  kind;
     u_char                      ipbuf[XNAP_BAN_IP_KEY];
     uint64_t                    ttl = 300;
@@ -813,6 +882,17 @@ ngx_http_xngin_control(ngx_http_xngin_conn_t *c, u_char *payload,
             ttl_bad = (v.type != XNAP_VT_UINT32 && v.type != XNAP_VT_UINT64);
             if (!ttl_bad) {
                 ttl = v.u;
+                ttl_set = 1;
+            }
+        } else if (name.len == 8 && ngx_memcmp(name.data, "upstream", 8) == 0)
+        {
+            /* peer ops: a name is a STR or BIN, nothing else */
+            if (XNAP_VT_STRING(v.type)) {
+                ups = v.s;
+            }
+        } else if (name.len == 6 && ngx_memcmp(name.data, "server", 6) == 0) {
+            if (XNAP_VT_STRING(v.type)) {
+                srv = v.s;
             }
         }
     }
@@ -832,6 +912,12 @@ ngx_http_xngin_control(ngx_http_xngin_conn_t *c, u_char *payload,
     } else if (op.len == 10 && ngx_memcmp(op.data, "cache-drop", 10) == 0) {
         ngx_http_xngin_cache_drop(mmcf, &key, &c->agent->group->name);
         return NGX_OK;
+
+    } else if ((op.len == 9 && ngx_memcmp(op.data, "peer-down", 9) == 0)
+               || (op.len == 7 && ngx_memcmp(op.data, "peer-up", 7) == 0))
+    {
+        return ngx_http_xngin_control_peer(c, mmcf, op.len == 9, &ups, &srv,
+                                           ttl_bad, ttl_set, ttl);
 
     } else {
         ngx_log_error(NGX_LOG_WARN, ngx_cycle->log, 0,

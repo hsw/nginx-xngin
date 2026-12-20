@@ -150,6 +150,7 @@ rules (see `examples.md` §9).
 | verdict cache (`xngin_cache_zone`) | one shm zone; node identity is **(group-name, key)** — vhosts on the same group share entries for equal keys, vhosts on different groups never see each other's entries even for identical keys |
 | `cache-drop` CONTROL | evicts only entries stored by the pushing group |
 | `ban-ip` CONTROL | enforced only in locations whose `xngin_group` chain reaches the pushing group |
+| `peer-down` / `peer-up` CONTROL | acts only on upstreams the pushing group lists in `upstream_control`; groups that list the same upstream share its marks |
 | `ban-ja4` CONTROL / `xngin_tls_deny` | resolved per-server by SNI (below) |
 | ban stores (`xngin_ip_bans`, `xngin_ja4_bans`) | one per kind (both kinds may name one shared zone), per worker (`local`) or a shm zone (`shared`); scoping is by group reach, not by vhost |
 

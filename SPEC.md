@@ -458,20 +458,24 @@ gets no PONG.
 When the engine advertises PUSH (capability bit 16), an agent MAY send
 CONTROL frames on its own even sid (sid 2). They take effect locally and
 immediately — no stream is opened and no reply is sent. The engine
-advertises PUSH unless no op can take effect: both ban kinds are `off`
-and there is no `xngin_cache_zone`. A CONTROL frame that arrives anyway
-is read: a ban op is dropped as below (its kind is `off`) and a
-`cache-drop` does nothing; the conn is kept.
+advertises PUSH unless no op can take effect: both ban kinds are `off`,
+there is no `xngin_cache_zone` and no agent group sets
+`upstream_control`. A CONTROL frame that arrives anyway is read: a ban
+op is dropped as below (its kind is `off`), a `cache-drop` does nothing
+and a `peer-down` / `peer-up` is dropped as not allowed; the conn is
+kept.
 
 KV payload:
 
 | name    | type   | notes                                       |
 |---------|--------|---------------------------------------------|
-| `op`    | STR    | `ban-ip` / `ban-ja4` / `cache-drop`         |
+| `op`    | STR    | `ban-ip` / `ban-ja4` / `cache-drop` / `peer-down` / `peer-up` |
 | `ip`    | STR / IPV4 / IPV6 | client address, for `ban-ip`: a bare IPv4 or IPv6 address in text, or the address as an IPV4/IPV6 value |
 | `ja4`   | STR    | JA4 fingerprint, for `ban-ja4` (at most 256 bytes) |
 | `key`   | STR    | raw `xngin_cache_key` value, for `cache-drop` |
-| `ttl`   | UINT32 | ban lifetime seconds (default 300, max 86400); UINT64 is read too, any other type drops the ban |
+| `upstream` | STR / BIN | name of an nginx `upstream{}` block, for `peer-down` / `peer-up` (at most 255 bytes) |
+| `server` | STR / BIN | a server of that upstream, for `peer-down` / `peer-up`: its `server` text as written in the block (`app1:8080`) or the address it resolved to (`10.0.0.5:8080`); at most 255 bytes |
+| `ttl`   | UINT32 | ban lifetime seconds (default 300, max 86400); for `peer-down` the mark's lifetime (default 30, max 86400); UINT64 is read too, any other type drops the op. `peer-up` does not read it |
 
 CONTROL frames received before the conn's AGENT_HELLO completes are
 ignored.
@@ -492,6 +496,70 @@ Semantics — every pushed state is scoped to the agent's own group:
 - `cache-drop`: evicts the verdict-cache entry whose key equals the
   raw `xngin_cache_key` value, but only when the entry was stored by a
   verdict from the pushing group.
+- `peer-down`: takes the named server out of rotation in the named
+  upstream for `ttl` seconds: nginx's own balancers (round robin,
+  `least_conn`, `hash`, `ip_hash`, `random`, and `keepalive` on top of
+  them) skip a server flagged down, so no request is sent to it by
+  them; requests already in flight are not touched. When every server
+  of the upstream is down nginx answers its usual 502 ("no live
+  upstreams"). See *Peer marks* below.
+- `peer-up`: lifts such a mark before its `ttl` ends.
+
+#### Peer marks
+
+`peer-down` and `peer-up` act on an upstream only when the pushing
+group lists it in `upstream_control` (a group directive; every name
+must be an `upstream{}` block that has a `zone` and no `service=`
+server, or the configuration is refused: the peers of a `service=`
+server are named by the SRV targets the resolver returns, not by the
+line as written). The peer lists of a zone live in shared memory, so one op
+reaches every worker; an upstream without a `zone` is per worker and
+is not offered. Another group's ops, and those on an upstream the
+group does not list, are dropped.
+
+- A mark is the engine's own record of one (upstream, server) pair: the
+  op sets nginx's `down` flag on every server of the upstream that the
+  `server` value names (primary and `backup` lists; a host name that
+  resolved to several addresses names all of them), and the record
+  remembers that it did. At most 1024 marks live at once, in all groups.
+- A mark belongs to the pair, not to a group: two groups that list the
+  same upstream share its marks (one extends or lifts the other's). That
+  is the one place a pushed state is not scoped to the pushing group:
+  the allowlist is what keeps an agent off an upstream it was not given.
+- A mark expires `ttl` seconds after it is pushed (default 30, max
+  86400); the engine lifts expired marks about once a second, so a
+  server is back up within about a second after its `ttl`.
+- A re-mark of a live pair extends it and never shortens it: the mark
+  expires at the later of its old expiry and now + `ttl`. It also sets
+  the flag again on servers the resolver has re-created since. `ttl 0`
+  stores nothing: a new mark is not added and an existing one keeps its
+  expiry (it is not a lift; use `peer-up`). A `ttl 0` op is checked like
+  any other first: a server the upstream does not have, or one down in
+  the configuration, drops it.
+- A server has two spellings, its `server` text and its address, and
+  each takes a mark of its own: a `peer-down` under the second spelling
+  of a server already marked under the first adds a mark (not a drop)
+  that lasts its own `ttl`. The server stays down while any mark names
+  it: an expiry or lift sets the flag again on the servers the remaining
+  marks name.
+- `peer-up` lifts every mark of the upstream that names one of the
+  servers its `server` value names, under either spelling, clears the
+  flag on those servers and forgets the marks. A server with no mark is
+  left as it is, and that is not an error: an agent may send `peer-up`
+  whenever it sees a server healthy.
+- Only the engine's own marks are ever lifted. A server that is `down`
+  in the configuration is not marked (`peer-down` is dropped) and no
+  `peer-up` or expiry brings it up, also when a `resolve` has moved it
+  onto an address a mark names.
+- A dropped op changes no mark: a `peer-down` for a server the upstream
+  no longer has (the resolver dropped it) leaves that server's mark to
+  expire.
+- A configuration reload drops every mark: nginx builds fresh peer
+  lists from the new configuration, and the engine starts with an empty
+  store. Servers that a `resolve` re-creates lose the flag the same
+  way; a repeated `peer-down` restores it.
+- The ops ride the normal `control_rate` budget and are counted and
+  logged like the other CONTROL drops.
 
 `ip` is a dotted IPv4 quad or an IPv6 address in text form, the
 `::ffff:a.b.c.d` form included; brackets, a zone id (`%eth0`), a port,
@@ -548,8 +616,16 @@ level the table gives. The cases are checked in this order:
 | `ip` not an address, `ja4` over 256 bytes | `info` |
 | `ttl` not UINT32/UINT64 | `info` |
 | a shared store with no room for it after evicting up to four bans of the same kind | `warn` |
+| `peer-down` / `peer-up` with `upstream` or `server` absent, empty or over 255 bytes | `info` |
+| `peer-down` with a `ttl` not UINT32/UINT64 | `info` |
+| `peer-down` / `peer-up` for an upstream the group does not list in `upstream_control` | `warn` |
+| `peer-down` for a server the upstream does not have | `info` |
+| `peer-down` for a server that is down in the configuration (no mark holds it) | `info` |
+| `peer-down` with the mark store full (1024 marks) | `warn` |
 
-A `ttl 0` ban that passes these checks is not a drop.
+These apply to a `ttl 0` op as to any other. A `ttl 0` ban or mark
+that passes them is not a drop, nor is a
+`peer-up` for a server with no mark.
 
 ### 4.5 NOTIFY — `http-response`
 
