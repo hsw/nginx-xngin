@@ -56,7 +56,7 @@ pub struct Inputs {
     pub counters: CountersNow,
     /// the SDK's counters (`Server::stats`)
     pub server: Arc<ServerStats>,
-    /// failed event writes or flushes (main.rs `WRITE_ERRORS`)
+    /// failed event writes or flushes (events.rs `WRITE_ERRORS`)
     pub write_errors: CountNow,
     /// lists a reload swapped in (`ListHandle::reload_counts`)
     pub reloads: CountNow,
