@@ -412,6 +412,12 @@ build_target() {
 
     write_buildinfo "$lane" "$ver" "$confdesc" "$(basename -a "${sos[@]}" | tr '\n' ' ')" "$h3"
     package_target "$lane" "$ver" "$pkgver" "${sos[@]}"
+    # org lanes: nginx.org's nginx.conf includes no module directory, so
+    # there is no conf for `nginx -t` to check
+    if [ "$lane" = distro ]; then
+        install_check fp
+        install_check xngin
+    fi
 }
 
 # -------------------------------------------------------------- package --
@@ -497,6 +503,7 @@ mod_dep() {
     case "$FAMILY:$1" in
         deb:ngx_stream_ssl_fingerprint_preread_module) echo "libnginx-mod-stream" ;;
         rpm:ngx_stream_ssl_fingerprint_preread_module) echo "nginx-mod-stream" ;;
+        apk:ngx_stream_ssl_fingerprint_preread_module) echo "nginx-mod-stream" ;;
     esac
 }
 
@@ -515,8 +522,11 @@ mod_conflicts() {
     esac
 }
 
+PACKAGED=()  # "module base|package name|stage root|package file" per package
+
 package_target() {
     local lane="$1" ver="$2" pkgver="${3:-}"; shift 3
+    PACKAGED=()
     local so base pkg stage out
     for so in "$@"; do
         base=$(basename "$so" .so)
@@ -582,6 +592,7 @@ EOF
                 rpmbuild -bb --define "_topdir $top" "$top/SPECS/$pkg.spec" \
                     > "$top/build.log" 2>&1 || { cat "$top/build.log" >&2; die "rpmbuild $pkg"; }
                 find "$top/RPMS" -name '*.rpm' -exec cp {} "$OUT/" \;
+                out=$(find "$top/RPMS" -name '*.rpm')
                 ;;
             apk)
                 [ "$lane" != distro ] && continue
@@ -590,25 +601,42 @@ EOF
                 # $TARGET: Alpine releases can ship the same nginx version
                 # with incompatible module signatures (3.22 and 3.23)
                 out="$OUT/${pkg}-${VD}-r0.${TARGET}.${APKARCH}.apk"
-                local depargs=(--info "depends:nginx~=$VD")
-                [ -n "$xdep" ] && depargs+=(--info "depends:$xdep")
+                # one value: of a repeated depends: mkpkg keeps the last
+                local deps="nginx~=$VD${xdep:+ $xdep}"
                 while IFS= read -r cp; do
-                    depargs+=(--info "depends:!$cp")
+                    deps+=" !$cp"
                 done < <(mod_conflicts "$base")
                 if apk --version | grep -q "apk-tools 3"; then
-                    # apk3 (alpine >= 3.22): native package builder
+                    # apk3 (alpine >= 3.23): native package builder
                     apk mkpkg --files "$stage" -o "$out" \
                         --info name:"$pkg" --info version:"${VD}-r0" \
                         --info arch:"$APKARCH" \
                         --info description:"xngin $base dynamic module for nginx" \
                         --info license:"Apache-2.0 AND LicenseRef-Commons-Clause" \
                         --info url:https://github.com/ne4u/nginx-xngin \
-                        "${depargs[@]}" || die "apk mkpkg $pkg"
+                        --info depends:"$deps" || die "apk mkpkg $pkg"
                 else
-                    # apk2 fallback: tar.gz with .PKGINFO — entries must
-                    # be explicit paths ('.'-prefixed members are rejected)
+                    # apk2 (alpine 3.22): two concatenated gzip streams, as
+                    # abuild writes them: the control tar without its
+                    # end-of-archive blocks (--cut), then the data tar with
+                    # a checksum per file (--hash).  .PKGINFO names the
+                    # sha256 of the compressed data stream; without it apk
+                    # refuses the package ("BAD signature")
                     local sz=$(( $(du -sk "$stage" | cut -f1) * 1024 ))
-                    cat > "$stage/.PKGINFO" <<EOF
+                    local ctl="$stage.control" data="$stage.data.tar.gz"
+                    rm -rf "$ctl"; mkdir -p "$ctl"
+                    ( cd "$stage" \
+                        && tar --format=posix --owner=root:0 --group=root:0 \
+                               -cf - etc usr \
+                        | { abuild-tar --hash || [ $? = 1 ]; } \
+                        | gzip -n -9 > "$data" ) \
+                        || die "apk data tar $pkg"
+                    # abuild-tar --hash returns 1 at the end of its input
+                    # even on success, so look at what it wrote instead
+                    ( cd "$stage" && find etc usr -type f \
+                        | tar -dzf "$data" -T - ) \
+                        || die "apk data tar $pkg differs from its files"
+                    cat > "$ctl/.PKGINFO" <<EOF
 pkgname = $pkg
 pkgver = ${VD}-r0
 pkgdesc = xngin $base dynamic module for nginx
@@ -623,13 +651,66 @@ license = Apache-2.0 AND LicenseRef-Commons-Clause
 depend = nginx~=$VD${xdep:+
 depend = $xdep}
 $(mod_conflicts "$base" | sed 's/^/depend = !/')
+datahash = $(sha256sum "$data" | cut -d' ' -f1)
 EOF
-                    ( cd "$stage" && tar -cf - .PKGINFO usr etc \
-                        | gzip -1 > "$out" ) || die "apk tar $pkg"
+                    ( cd "$ctl" \
+                        && tar --format=posix --owner=root:0 --group=root:0 \
+                               -cf - .PKGINFO \
+                        | abuild-tar --cut | gzip -n -9 | cat - "$data" > "$out" ) \
+                        || die "apk control tar $pkg"
                 fi
                 ;;
         esac
+        PACKAGED+=("$base|$pkg|$stage|$out")
     done
+}
+
+# Install the packages of one family (the two conflict) with the distro's
+# package manager, check that every packaged file arrived unchanged and
+# that the distro's own nginx.conf loads the modules, then remove them.
+install_check() {  # $1 = fp|xngin; reads PACKAGED
+    [ "$SKIP_SMOKE" = 1 ] && { warn "install check skipped ($1)"; return 0; }
+    local e base pkg stage file f conf
+    local pkgs=() files=() bases=() stages=()
+    for e in "${PACKAGED[@]}"; do
+        IFS='|' read -r base pkg stage file <<<"$e"
+        case "$1:$base" in
+            xngin:*xngin*) ;;
+            xngin:*|fp:*xngin*) continue ;;
+        esac
+        pkgs+=("$pkg"); files+=("$file"); bases+=("$base"); stages+=("$stage")
+    done
+    [ "${#pkgs[@]}" -gt 0 ] || return 0
+
+    log "install check ($1): ${pkgs[*]}"
+    case "$FAMILY" in
+        deb) dpkg -i "${files[@]}" ;;
+        rpm) rpm -i "${files[@]}" ;;
+        apk)
+            # must come back as a dependency of the stream fp package
+            apk del -q nginx-mod-stream || true
+            apk add --allow-untrusted "${files[@]}" ;;
+    esac || die "package install failed ($1)"
+
+    for stage in "${stages[@]}"; do
+        while IFS= read -r f; do
+            cmp "$stage/$f" "/$f" || die "/$f missing or changed after install"
+        done < <(cd "$stage" && find . -type f ! -path './DEBIAN/*' | sed 's|^\./||')
+    done
+
+    # -T: also dump the config, to see that it really includes our conf
+    conf=$("$NGINX_BIN" -T 2>"$BUILD/install-$1.log") \
+        || { cat "$BUILD/install-$1.log" >&2; die "nginx -t with installed packages ($1)"; }
+    for base in "${bases[@]}"; do
+        grep -q "^load_module .*/$base\.so;" <<<"$conf" \
+            || die "$base is installed but nginx.conf does not load it"
+    done
+
+    case "$FAMILY" in
+        deb) dpkg --purge "${pkgs[@]}" ;;
+        rpm) rpm -e "${pkgs[@]}" ;;
+        apk) apk del "${pkgs[@]}" ;;
+    esac || die "package removal failed ($1)"
 }
 
 # ----------------------------------------------------------------- main --
