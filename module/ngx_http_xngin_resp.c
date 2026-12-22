@@ -3607,7 +3607,7 @@ ngx_http_xngin_resp_stream_send(ngx_http_xngin_ctx_t *rctx,
            cleanup, safe to borrow */
         if (ngx_http_xngin_conn_queue_ref(conn, XNAP_FRAME_BODY, flags,
                                           rctx->stream_id, rctx->frame_id,
-                                          pos, n, rctx->r->pool)
+                                          pos, n, rctx->parent)
             != NGX_OK)
         {
             ngx_http_xngin_resp_stream_lost(rctx);
@@ -4343,7 +4343,7 @@ ngx_http_xngin_resp_send_body(ngx_http_xngin_ctx_t *rctx,
             if (ngx_http_xngin_conn_queue_ref(rctx->conn, XNAP_FRAME_BODY,
                                               flags, rctx->stream_id,
                                               rctx->frame_id, pos, n,
-                                              rctx->r->pool)
+                                              rctx->parent)
                 != NGX_OK)
             {
                 return NGX_ERROR;

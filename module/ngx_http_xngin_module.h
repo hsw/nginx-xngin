@@ -416,10 +416,16 @@ typedef struct ngx_xnap_pkt_s {
                                         the head pkt is mid-write */
     size_t                 cap;      /* bytes allocated in data[] */
     size_t                 charge;   /* bytes charged to conn->out_mem */
-    ngx_pool_t            *owner;    /* non-NULL: pos..last is borrowed
-                                        memory owned by this pool and
-                                        must be materialized before the
-                                        pool dies (cap==0, never cached) */
+
+    /* set for the pkts of conn_queue_ref only (cap 0) */
+    ngx_http_xngin_conn_t *conn;     /* the conn it is queued on */
+    struct ngx_xnap_pkt_s *bnext;    /* ctx->borrowed list: pos..last is
+                                        memory of the request's pool */
+    struct ngx_xnap_pkt_s **bprev;   /* the link that points here; NULL:
+                                        not on a list */
+    unsigned               heap:1;    /* the request ended: `frame` is a
+                                         malloced copy of its bytes */
+
     unsigned               tap:1;     /* part of a tap frame */
     unsigned               cont:1;    /* continues the previous pkt's
                                          frame (not a frame start) */
@@ -468,7 +474,6 @@ struct ngx_http_xngin_conn_s {
                                             that must be resent as is */
     size_t                  out_bytes;   /* bytes still owed to the wire */
     size_t                  out_mem;     /* allocated bytes held by out */
-    ngx_uint_t              nborrowed;   /* queued pkts with owner set */
     size_t                  out_req;     /* out_bytes of non-tap frames */
     ngx_msec_t              write_progress; /* last write to the agent,
                                                or out_req went 0 -> non-0:
@@ -728,6 +733,10 @@ struct ngx_http_xngin_ctx_s {
     ngx_event_t              *atimer;     /* async step's stream: frees
                                              its slot if no verdict */
     ngx_msec_t                atimeout;
+
+    ngx_xnap_pkt_t           *borrowed;   /* queued pkts, on any conn,
+                                             that reference this
+                                             request's memory */
 
     ngx_int_t                 status;     /* rc returned when resumed */
     ngx_uint_t                state;
@@ -1125,20 +1134,14 @@ ngx_int_t   ngx_http_xngin_conn_queue_head(ngx_http_xngin_conn_t *c,
                 u_char type, uint32_t flags, uint64_t sid, uint64_t fid,
                 u_char *payload, size_t len);
 
-/* zero-copy variant: payload is borrowed memory owned by `owner` (a
-   request pool); queued pkts are materialized into owned copies by
-   conn_materialize() before that pool can die */
+/* zero-copy variant: payload is memory of ctx's request; what is still
+   queued when the request ends is copied by ctx_materialize().  `ctx`
+   is a request ctx (ctx_new registers its cleanup), never a response
+   one */
 ngx_int_t   ngx_http_xngin_conn_queue_ref(ngx_http_xngin_conn_t *c,
                 u_char type, uint32_t flags, uint64_t sid, uint64_t fid,
-                u_char *payload, size_t len, ngx_pool_t *owner);
-void        ngx_http_xngin_conn_materialize(ngx_http_xngin_conn_t *c,
-                ngx_pool_t *owner);
-void        ngx_http_xngin_group_materialize(ngx_http_xngin_group_t *g,
-                ngx_pool_t *owner);
-
-/* total borrowed pkts queued across all conns — request cleanup skips
-   the whole materialize sweep when this is 0 (the common case) */
-extern ngx_atomic_uint_t  ngx_http_xngin_borrowed_pkts;
+                u_char *payload, size_t len, ngx_http_xngin_ctx_t *ctx);
+void        ngx_http_xngin_ctx_materialize(ngx_http_xngin_ctx_t *ctx);
 
 /* BODY payload per frame: max_frame less slack for the frame header */
 static ngx_inline size_t

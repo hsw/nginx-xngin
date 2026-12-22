@@ -4,10 +4,6 @@
 #define XNAP_RBUF_MAX       (1024 * 1024)
 
 
-/* single-threaded worker: plain counter, no atomics needed */
-ngx_atomic_uint_t  ngx_http_xngin_borrowed_pkts = 0;
-
-
 static void ngx_http_xngin_conn_read(ngx_event_t *ev);
 static void ngx_http_xngin_conn_write(ngx_event_t *ev);
 static void ngx_http_xngin_conn_posted_flush(ngx_event_t *ev);
@@ -625,7 +621,6 @@ ngx_http_xngin_pkt_class_get(ngx_http_xngin_conn_t *c, ngx_uint_t i)
         pkt->cap = ngx_xnap_pkt_class_cap[i];
     }
 
-    pkt->owner = NULL;
     return pkt;
 }
 
@@ -642,7 +637,6 @@ ngx_http_xngin_pkt_get(ngx_http_xngin_conn_t *c, size_t cap)
         pkt = ngx_alloc(sizeof(ngx_xnap_pkt_t) + cap, ngx_cycle->log);
         if (pkt) {
             pkt->cap = cap;
-            pkt->owner = NULL;
         }
         return pkt;
     }
@@ -660,6 +654,35 @@ ngx_http_xngin_pkt_get(ngx_http_xngin_conn_t *c, size_t cap)
 }
 
 
+/* take a borrowed pkt off its ctx's list */
+static void
+ngx_http_xngin_pkt_unborrow(ngx_xnap_pkt_t *pkt)
+{
+    *pkt->bprev = pkt->bnext;
+
+    if (pkt->bnext) {
+        pkt->bnext->bprev = pkt->bprev;
+    }
+
+    pkt->bprev = NULL;
+}
+
+
+/* a pkt of conn_queue_ref (cap 0) leaves the out queue: off its ctx's
+   list, or, once that request ended, free the copy of its bytes */
+static void
+ngx_http_xngin_pkt_ref_done(ngx_xnap_pkt_t *pkt)
+{
+    if (pkt->bprev) {
+        ngx_http_xngin_pkt_unborrow(pkt);
+    }
+
+    if (pkt->heap) {
+        ngx_free(pkt->frame);
+    }
+}
+
+
 #define XNAP_EXT_FREE_MAX   32
 
 static void
@@ -668,6 +691,8 @@ ngx_http_xngin_pkt_put(ngx_http_xngin_conn_t *c, ngx_xnap_pkt_t *pkt)
     ngx_uint_t  i;
 
     if (pkt->cap == 0) {
+        ngx_http_xngin_pkt_ref_done(pkt);
+
         /* header-only descriptor pkt (zero-copy queue_ref): freelist
            it too — every BODY frame was a malloc+free otherwise */
         if (c->nfree_ext < XNAP_EXT_FREE_MAX) {
@@ -865,10 +890,6 @@ ngx_http_xngin_out_consume(ngx_http_xngin_conn_t *c, size_t n)
             }
         }
         c->out_mem -= pkt->charge;
-        if (pkt->owner) {
-            c->nborrowed--;
-            ngx_http_xngin_borrowed_pkts--;
-        }
         if (pkt == c->pong) {
             c->pong = NULL;
         }
@@ -1047,14 +1068,16 @@ ngx_http_xngin_conn_send(ngx_http_xngin_conn_t *c, u_char type,
 
 /* zero-copy queue: the frame is emitted as two pkts — an owned header
    pkt followed by a borrowed pkt that references `payload` directly.
-   The caller guarantees the memory stays valid until either the write
-   completes or ngx_http_xngin_conn_materialize() runs for `owner`
-   (request cleanup converts any still-queued borrowed pkts into owned
-   copies before the pool memory can be freed). */
+   The borrowed pkt is linked on ctx->borrowed until it is written or
+   the conn closes; the caller guarantees the memory stays valid until
+   then, or until ngx_http_xngin_ctx_materialize() runs for `ctx`
+   (ctx_abort, from the request cleanup: before the pool memory can be
+   freed).  So `ctx` is the one that has a cleanup: a response ctx has
+   none, its callers pass rctx->parent */
 ngx_int_t
 ngx_http_xngin_conn_queue_ref(ngx_http_xngin_conn_t *c, u_char type,
     uint32_t flags, uint64_t sid, uint64_t fid, u_char *payload,
-    size_t len, ngx_pool_t *owner)
+    size_t len, ngx_http_xngin_ctx_t *ctx)
 {
     ngx_xnap_pkt_t  *pkt, *ext;
     size_t           flen, hlen;
@@ -1103,7 +1126,6 @@ ngx_http_xngin_conn_queue_ref(ngx_http_xngin_conn_t *c, u_char type,
     pkt->pos = pkt->data;
     pkt->last = p;
     pkt->frame = pkt->data;
-    pkt->owner = NULL;
 
     ext = c->free_ext;
     if (ext) {
@@ -1121,15 +1143,21 @@ ngx_http_xngin_conn_queue_ref(ngx_http_xngin_conn_t *c, u_char type,
     ext->last = payload + len;
     ext->frame = payload;
     ext->cap = 0;
-    ext->owner = owner;
+    ext->heap = 0;
+    ext->conn = c;
+
+    ext->bnext = ctx->borrowed;
+    ext->bprev = &ctx->borrowed;
+    if (ext->bnext) {
+        ext->bnext->bprev = &ext->bnext;
+    }
+    ctx->borrowed = ext;
 
     c->out_bytes += (pkt->last - pkt->pos) + (ext->last - ext->pos);
     ngx_http_xngin_conn_gauge(c);
     pkt->charge = sizeof(ngx_xnap_pkt_t) + pkt->cap;
     ext->charge = sizeof(ngx_xnap_pkt_t) + len;
     c->out_mem += pkt->charge + ext->charge;
-    c->nborrowed++;
-    ngx_http_xngin_borrowed_pkts++;
 
     pkt->next = ext;
     ngx_http_xngin_out_link(c, pkt, ext, 0);
@@ -1138,93 +1166,45 @@ ngx_http_xngin_conn_queue_ref(ngx_http_xngin_conn_t *c, u_char type,
 }
 
 
-/* Convert queued pkts that borrow memory from `owner` into owned copies,
-   in place.  Runs from request cleanup while the pool is still valid
-   (cleanups precede block/large frees in ngx_destroy_pool).  O(1) when
-   nothing is borrowed — the common case skips the queue walk entirely */
+/*
+ * The request ends: give each of its borrowed pkts still queued, on
+ * whatever conn (a retry picks another one), its own copy of the bytes
+ * left to send.  In place: the pkt keeps its slot in the out queue and
+ * its charge, and no queue is walked, so the cost is the request's own
+ * pkts however long the backlog of a stalled agent is.  `cont` stays
+ * set: the copy of a partly sent pkt is still the middle of a frame
+ * (out_boundary)
+ */
 void
-ngx_http_xngin_conn_materialize(ngx_http_xngin_conn_t *c, ngx_pool_t *owner)
+ngx_http_xngin_ctx_materialize(ngx_http_xngin_ctx_t *ctx)
 {
-    ngx_xnap_pkt_t  **pp, *pkt, *np;
-    size_t            n;
+    size_t           n;
+    u_char          *p;
+    ngx_xnap_pkt_t  *pkt;
 
-    if (c->nborrowed == 0) {
-        return;
-    }
-
-    for (pp = &c->out; (pkt = *pp) != NULL; pp = &pkt->next) {
-
-        if (pkt->owner != owner) {
-            continue;
-        }
+    while (ctx->borrowed) {
+        pkt = ctx->borrowed;
+        ngx_http_xngin_pkt_unborrow(pkt);
 
         n = pkt->last - pkt->pos;
 
-        np = ngx_alloc(sizeof(ngx_xnap_pkt_t) + n, ngx_cycle->log);
-        if (np == NULL) {
+        p = ngx_alloc(n, ngx_cycle->log);
+        if (p == NULL) {
             /* can't preserve the bytes: truncate — the stream desyncs
                and the agent drops the conn; no silent wrong-body */
             ngx_log_error(NGX_LOG_CRIT, ngx_cycle->log, 0,
                           "xngin: materialize alloc failed (%uz), "
                           "truncating borrowed pkt", n);
-            c->out_mem -= pkt->charge - sizeof(ngx_xnap_pkt_t);
+            pkt->conn->out_mem -= pkt->charge - sizeof(ngx_xnap_pkt_t);
             pkt->charge = sizeof(ngx_xnap_pkt_t);
             pkt->pos = pkt->last;
-            pkt->owner = NULL;
-            c->nborrowed--;
-            ngx_http_xngin_borrowed_pkts--;
             continue;
         }
 
-        np->pos = np->data;
-        np->last = ngx_cpymem(np->data, pkt->pos, n);
-        np->frame = np->data;
-        np->cap = n;
-        np->charge = sizeof(ngx_xnap_pkt_t) + n;
-        np->owner = NULL;
-        np->tap = pkt->tap;
-        np->cont = pkt->cont;
-        np->next = pkt->next;
-
-        if (c->out_tail == &pkt->next) {
-            c->out_tail = &np->next;
-        }
-
-        if (c->tap_link == &pkt->next) {
-            c->tap_link = &np->next;
-        }
-
-        *pp = np;
-        c->out_mem += np->charge - pkt->charge;
-        c->nborrowed--;
-        ngx_http_xngin_borrowed_pkts--;
-        ngx_http_xngin_pkt_put(c, pkt);   /* cap==0 → free_ext */
-        pkt = np;
-    }
-}
-
-
-/* materialize borrowed pkts for `owner` across every conn of a group —
-   a request's frames may sit on any conn of its group (retry picked a
-   different conn, or ctx->conn was already detached) */
-void
-ngx_http_xngin_group_materialize(ngx_http_xngin_group_t *g,
-    ngx_pool_t *owner)
-{
-    ngx_uint_t              i;
-    ngx_http_xngin_agent_t *a;
-    ngx_http_xngin_conn_t  *c;
-
-    if (g == NULL) {
-        return;
-    }
-
-    a = g->agents.elts;
-
-    for (i = 0; i < g->agents.nelts; i++) {
-        for (c = a[i].conns; c; c = c->next) {
-            ngx_http_xngin_conn_materialize(c, owner);
-        }
+        pkt->last = ngx_cpymem(p, pkt->pos, n);
+        pkt->pos = p;
+        pkt->frame = p;
+        pkt->heap = 1;
     }
 }
 
@@ -1355,7 +1335,6 @@ ngx_http_xngin_conn_tap_pkt(ngx_http_xngin_conn_t *c, ngx_xnap_pkt_t **pkt,
         np = ngx_alloc(sizeof(ngx_xnap_pkt_t) + cap, ngx_cycle->log);
         if (np) {
             np->cap = cap;
-            np->owner = NULL;
         }
     }
 
@@ -2473,8 +2452,8 @@ ngx_http_xngin_conn_close(ngx_http_xngin_conn_t *c)
 
     for (pkt = c->out; pkt; pkt = next) {
         next = pkt->next;
-        if (pkt->owner) {
-            ngx_http_xngin_borrowed_pkts--;
+        if (pkt->cap == 0) {
+            ngx_http_xngin_pkt_ref_done(pkt);
         }
         ngx_free(pkt);
     }
@@ -2486,7 +2465,6 @@ ngx_http_xngin_conn_close(ngx_http_xngin_conn_t *c)
     c->out_bytes = 0;
     c->out_req = 0;
     c->out_mem = 0;
-    c->nborrowed = 0;
     c->write_progress = 0;
     c->pong = NULL;
 
