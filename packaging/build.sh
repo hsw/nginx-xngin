@@ -149,15 +149,15 @@ fetch_nginx() {
              -o "$BUILD/nginx-$v.tar.gz.asc" >&2 || return 1
     fi
     if [ ! -f "$BUILD/.keys-imported" ]; then
-        # release tarballs are signed by nginx's packaging + developer keys
-        # (nginx.org/keys/ publishes: nginx_signing arut sb pluknet thresh;
-        #  pre-1.23 releases used Maxim Dounin's personal key — vendored
-        #  at packaging/keys/mdounin.key since it's not on nginx.org)
-        for k in nginx_signing arut sb pluknet thresh; do
-            curl -fsSL "https://nginx.org/keys/$k.key" 2>/dev/null \
-                | gpg --import --batch 2>/dev/null || true
+        # release tarballs are signed by nginx's developer keys (pre-1.23:
+        # Maxim Dounin's).  Only the vendored copies are trusted: a key
+        # fetched from nginx.org could be replaced together with the
+        # tarball it signs.  gpg accepts a good signature of a key that
+        # has expired since, which old releases need (docs/packaging.md)
+        for k in "$SRC"/packaging/keys/*.key; do
+            gpg --import --batch "$k" >/dev/null 2>&1 \
+                || warn "cannot import $k"
         done
-        gpg --import --batch "$SRC/packaging/keys/mdounin.key" 2>/dev/null || true
         touch "$BUILD/.keys-imported"
     fi
     gpg --batch --verify "$BUILD/nginx-$v.tar.gz.asc" "$BUILD/nginx-$v.tar.gz" \
@@ -268,8 +268,8 @@ install_org_nginx() {
     case "$FAMILY" in
         deb)
             install -d -m 0755 /usr/share/keyrings
-            curl -fsSL https://nginx.org/keys/nginx_signing.key \
-                | gpg --dearmor -o /usr/share/keyrings/nginx.gpg
+            gpg --batch --yes --dearmor -o /usr/share/keyrings/nginx.gpg \
+                < "$SRC/packaging/keys/nginx_signing.key"
             echo "deb [signed-by=/usr/share/keyrings/nginx.gpg] $base $CODENAME nginx" \
                 > /etc/apt/sources.list.d/nginx-org.list
             apt-get update -qq
@@ -282,7 +282,7 @@ name=nginx.org $branch
 baseurl=$base/
 gpgcheck=1
 enabled=1
-gpgkey=https://nginx.org/keys/nginx_signing.key
+gpgkey=file://$SRC/packaging/keys/nginx_signing.key
 EOF
             # EPEL's nginx-core owns the same file paths — erase it first
             # (--allowerasing does not resolve file-level conflicts)
@@ -473,6 +473,22 @@ stage_files() {  # $1 stage root, $2 module base, $3 so path
     echo "load_module /$mdir/$2.so;" > "$1/$cdir/$(modconf_name "$2")"
 }
 
+# package description text, one line per output line.  nginx.org's
+# nginx.conf includes no module directory, so the installed load_module
+# conf has no effect there; the distros' own nginx.conf does include it.
+# $1 = module base
+pkg_notes() {
+    local mdir=/usr/lib/nginx/modules
+    [ "$FAMILY" = rpm ] && mdir=/usr/lib64/nginx/modules
+    if [ "$lane" != distro ]; then
+        echo "The nginx.conf of nginx.org's nginx does not load this module by"
+        echo "itself: add this line at the top of /etc/nginx/nginx.conf:"
+        echo "load_module $mdir/$1.so;"
+    fi
+    echo "Built and attested by CI; verify the package file with"
+    echo "gh attestation verify <file> --repo ne4u/nginx-xngin"
+}
+
 # extra runtime deps a module needs beyond the nginx core package;
 # $1 = module base.  Stream core is only a separate package on distro
 # builds (nginx.org links it statically).
@@ -525,7 +541,7 @@ Conflicts: $conflicts
 Section: httpd
 Priority: optional
 Description: xngin $base dynamic module for nginx $ver ($lane build)
- Built and attested by CI; verify with gh attestation verify.
+$(pkg_notes "$base" | sed 's/^/ /')
 EOF
                 out="$OUT/${pkg}_${v}_${DEBARCH}.deb"
                 dpkg-deb --root-owner-group -b "$stage" "$out" || die "dpkg-deb $pkg"
@@ -554,7 +570,8 @@ $(mod_conflicts "$base" | sed 's/^/Conflicts: /')
 %define debug_package %{nil}
 %global __os_install_post %{nil}
 %description
-xngin $base dynamic module for nginx ($lane build), built and attested by CI.
+xngin $base dynamic module for nginx ($lane build).
+$(pkg_notes "$base")
 %install
 mkdir -p %{buildroot}
 tar xf %{_sourcedir}/payload.tar -C %{buildroot}
@@ -570,7 +587,9 @@ EOF
                 [ "$lane" != distro ] && continue
                 stage="$BUILD/apk-$pkg"; rm -rf "$stage"; mkdir -p "$stage"
                 stage_files "$stage" "$base" "$so"
-                out="$OUT/${pkg}-${VD}-r0.${APKARCH}.apk"
+                # $TARGET: Alpine releases can ship the same nginx version
+                # with incompatible module signatures (3.22 and 3.23)
+                out="$OUT/${pkg}-${VD}-r0.${TARGET}.${APKARCH}.apk"
                 local depargs=(--info "depends:nginx~=$VD")
                 [ -n "$xdep" ] && depargs+=(--info "depends:$xdep")
                 while IFS= read -r cp; do

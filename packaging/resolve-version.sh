@@ -4,7 +4,7 @@
 #
 #   resolve_org_version <mainline|stable>
 #       prints "PKGVER NGINXVER" e.g. "1.31.10-1~bookworm 1.31.10" or
-#       "1.31.10-1.el9.ngx 1.31.10"; empty on failure.
+#       "1.31.10-1.el9.ngx 1.31.10"; fails on any other version format.
 #
 # FAMILY/OSREL/ARCH must be set by the caller (see build.sh detect_family).
 
@@ -17,6 +17,15 @@ org_repo_base() {
         rpm)  echo "https://nginx.org/packages/${sub}rhel/${ELVER}/${RPMARCH}" ;;
         *)    return 1 ;;
     esac
+}
+
+# The version comes from repository metadata nothing has verified yet and
+# goes into shell words, URLs and an RPM spec, where %(...) runs a command:
+# print it only in the plain <x.y.z>-<release> form.
+print_org_version() {
+    local LC_ALL=C re='^[0-9]+\.[0-9]+\.[0-9]+-[A-Za-z0-9.+~_]+$'
+    [[ "$1" =~ $re ]] || return 1
+    printf '%s %s\n' "$1" "${1%%-*}"
 }
 
 resolve_org_version() {
@@ -34,7 +43,7 @@ resolve_org_version() {
             ver=$(printf '%s\n' "$pkgs" \
                   | awk '/^Package: nginx$/{f=1;next} f&&/^Version:/{print $2; f=0}' \
                   | sort -V | tail -1)
-            [ -n "$ver" ] && printf '%s %s\n' "$ver" "${ver%%-*}"
+            print_org_version "$ver"
             ;;
         rpm)
             local repomd primary
@@ -58,7 +67,7 @@ resolve_org_version() {
                                        match($0,/rel="[^"]*"/); r=substr($0,RSTART+5,RLENGTH-6);
                                        print v"-"r; f=0}' \
                   | sort -V | tail -1)
-            [ -n "$ver" ] && printf '%s %s\n' "$ver" "${ver%%-*}"
+            print_org_version "$ver"
             ;;
     esac
 }
