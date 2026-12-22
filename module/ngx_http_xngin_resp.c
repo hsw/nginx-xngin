@@ -490,15 +490,53 @@ ngx_http_xngin_set_content_type(ngx_http_request_t *r, ngx_str_t *value)
 }
 
 
+/* the cookie name of a Set-Cookie value, as a client reads it: what
+   precedes the first '=' of the part before any ';', less the spaces
+   and tabs around it; empty for a value without '=' (a nameless
+   cookie) */
+static ngx_str_t
+ngx_http_xngin_cookie_name(ngx_str_t *value)
+{
+    u_char     *p, *end;
+    ngx_str_t   name;
+
+    p = value->data;
+    end = p + value->len;
+
+    while (p < end && (*p == ' ' || *p == '\t')) {
+        p++;
+    }
+
+    name.data = p;
+
+    while (p < end && *p != '=' && *p != ';') {
+        p++;
+    }
+
+    if (p == end || *p == ';') {
+        name.len = 0;
+        return name;
+    }
+
+    while (p > name.data && (*(p - 1) == ' ' || *(p - 1) == '\t')) {
+        p--;
+    }
+
+    name.len = p - name.data;
+
+    return name;
+}
+
+
 static ngx_int_t
 ngx_http_xngin_res_hdr_set_one(ngx_http_request_t *r, ngx_str_t *name,
     ngx_str_t *value)
 {
     ngx_list_part_t   *part;
-    ngx_table_elt_t   *h, *new;
-    ngx_uint_t         i;
+    ngx_table_elt_t   *h, *new, *first, **slot;
+    ngx_uint_t         i, cookie, dups;
     size_t             n;
-    ngx_str_t          nk, nv;
+    ngx_str_t          nk, nv, cname, other;
     u_char            *low, shown[64];
 
     /* every source ends here: request and response verdicts, held and
@@ -571,6 +609,32 @@ ngx_http_xngin_res_hdr_set_one(ngx_http_request_t *r, ngx_str_t *name,
         return NGX_OK;
     }
 
+    if (ngx_http_xngin_pool_copy(r->pool, &nv, value->data, value->len)
+        != NGX_OK)
+    {
+        return NGX_ERROR;
+    }
+
+    /*
+     * Replace: the first elt of the name takes the value and any others
+     * go, or the client would get the agent's X-Frame-Options and the
+     * upstream's.  A Set-Cookie replaces the ones of its cookie name
+     * (case-sensitive) only (SPEC 6): the others are cookies of their
+     * own, the application's among them, and stay.
+     */
+    cookie = (name->len == sizeof("set-cookie") - 1
+              && ngx_strncasecmp(name->data, (u_char *) "set-cookie",
+                                 name->len) == 0);
+    if (cookie) {
+        cname = ngx_http_xngin_cookie_name(&nv);
+
+    } else {
+        ngx_str_null(&cname);
+    }
+
+    first = NULL;
+    dups = 0;
+
     part = &r->headers_out.headers.part;
     h = part->elts;
 
@@ -584,20 +648,50 @@ ngx_http_xngin_res_hdr_set_one(ngx_http_request_t *r, ngx_str_t *name,
             i = 0;
         }
 
-        if (h[i].key.len == name->len
-            && ngx_strncasecmp(h[i].key.data, name->data, name->len) == 0)
+        if (h[i].key.len != name->len
+            || ngx_strncasecmp(h[i].key.data, name->data, name->len) != 0)
         {
-            if (ngx_http_xngin_pool_copy(r->pool, &nv,
-                                         value->data, value->len)
-                != NGX_OK)
-            {
-                return NGX_ERROR;
-            }
-            h[i].value = nv;
-            h[i].hash = 1;
-            ngx_http_xngin_res_slot_set(r, name, &h[i]);
-            return NGX_OK;
+            continue;
         }
+
+        if (cookie) {
+            other = ngx_http_xngin_cookie_name(&h[i].value);
+
+            if (other.len != cname.len
+                || ngx_strncmp(other.data, cname.data, cname.len) != 0)
+            {
+                continue;
+            }
+        }
+
+        if (first == NULL) {
+            first = &h[i];
+            continue;
+        }
+
+        h[i].hash = 0;
+        h[i].key.len = 0;
+        dups = 1;
+    }
+
+    if (first) {
+        first->value = nv;
+        first->hash = 1;
+
+        if (dups) {
+            /* the slot, or a ->next chain from it, may name an elt
+               just dropped */
+            first->next = NULL;
+
+            slot = ngx_http_xngin_res_slot(r, name);
+            if (slot) {
+                *slot = first;
+            }
+        }
+
+        ngx_http_xngin_res_slot_set(r, name, first);
+
+        return NGX_OK;
     }
 
     /* allocate everything before the entry is published: a half-filled
@@ -606,8 +700,6 @@ ngx_http_xngin_res_hdr_set_one(ngx_http_request_t *r, ngx_str_t *name,
     low = ngx_pnalloc(r->pool, name->len);
     if (low == NULL
         || ngx_http_xngin_pool_copy(r->pool, &nk, name->data, name->len)
-           != NGX_OK
-        || ngx_http_xngin_pool_copy(r->pool, &nv, value->data, value->len)
            != NGX_OK)
     {
         return NGX_ERROR;
@@ -5088,18 +5180,23 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
         ngx_table_elt_t  *loch;
 
         /* same terminal answer as the request-side redirect: 3xx +
-           Location; status is clamped to a real redirect code */
-        loch = ngx_list_push(&r->headers_out.headers);
-        if (loch == NULL) {
-            ngx_http_xngin_resp_fail_finish(rctx, "error");
-            return NGX_OK;
-        }
+           Location; status is clamped to a real redirect code.  The
+           upstream's Location went with its headers above, so one that
+           is here now is the verdict's own res-hdr-set: it wins over
+           location, as on the request stream (SPEC 6) */
+        if (r->headers_out.location == NULL) {
+            loch = ngx_list_push(&r->headers_out.headers);
+            if (loch == NULL) {
+                ngx_http_xngin_resp_fail_finish(rctx, "error");
+                return NGX_OK;
+            }
 
-        loch->hash = 1;
-        ngx_str_set(&loch->key, "Location");
-        loch->value = location;
-        loch->next = NULL;
-        r->headers_out.location = loch;
+            loch->hash = 1;
+            ngx_str_set(&loch->key, "Location");
+            loch->value = location;
+            loch->next = NULL;
+            r->headers_out.location = loch;
+        }
 
         if (!ngx_http_xngin_redirect_status(status)) {
             status = NGX_HTTP_MOVED_TEMPORARILY;

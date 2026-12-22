@@ -177,14 +177,17 @@ ngx_http_xngin_repl_body(ngx_http_xngin_conn_t *c,
     }
 
     if (!(flags & XNAP_FL_BODY_LAST)) {
-        /* xngin_timeout bounds the gap between replacement frames, not
-           the whole streamed body — re-arm per frame so a slow agent
-           isn't judged dead mid-replacement */
+        /* the timeout (on the request stream the step's, as at the
+           verdict) bounds the gap between replacement frames, not the
+           whole streamed body — re-arm per frame so a slow agent isn't
+           judged dead mid-replacement */
         if (ctx->timer) {
             if (ctx->timer->timer_set) {
                 ngx_del_timer(ctx->timer);
             }
-            ngx_add_timer(ctx->timer, lcf->timeout);
+            ngx_add_timer(ctx->timer, ctx->is_resp
+                          ? lcf->timeout
+                          : ngx_http_xngin_step_timeout(lcf, ctx));
         }
         return NGX_OK;
     }

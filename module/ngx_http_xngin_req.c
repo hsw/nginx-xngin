@@ -13,6 +13,13 @@ static ngx_uint_t ngx_http_xngin_body_replaced(ngx_http_request_body_t *rb);
 static ngx_uint_t ngx_http_xngin_body_present(ngx_http_request_t *r);
 static ngx_int_t ngx_http_xngin_hdr_set(ngx_http_request_t *r,
                 ngx_str_t *name, ngx_str_t *value);
+static ngx_uint_t ngx_http_xngin_hdr_count(ngx_http_request_t *r,
+                ngx_str_t *name, ngx_uint_t *gone);
+static void  ngx_http_xngin_hdr_remove(ngx_http_request_t *r,
+                ngx_str_t *name, ngx_uint_t n, ngx_uint_t gone,
+                ngx_uint_t keep, ngx_table_elt_t **map);
+static ngx_table_elt_t *ngx_http_xngin_hdr_first(ngx_http_request_t *r,
+                ngx_str_t *name);
 ngx_int_t    ngx_http_xngin_hdr_unset(ngx_http_request_t *r,
                 ngx_str_t *name);
 static void  ngx_http_xngin_hdr_in_derive(ngx_http_request_t *r,
@@ -3079,7 +3086,9 @@ ngx_http_xngin_hdr_framing(ngx_str_t *name)
 }
 
 
-static void
+/* NGX_ERROR: no memory for an entry, it and the later ones are not
+   applied; refused entries are only logged */
+static ngx_int_t
 ngx_http_xngin_parse_hdr_set(ngx_http_request_t *r,
     u_char *data, size_t len)
 {
@@ -3115,8 +3124,12 @@ ngx_http_xngin_parse_hdr_set(ngx_http_request_t *r,
                           "header %V", &name);
             continue;
         }
-        ngx_http_xngin_hdr_set(r, &name, &v.s);
+        if (ngx_http_xngin_hdr_set(r, &name, &v.s) == NGX_ERROR) {
+            return NGX_ERROR;
+        }
     }
+
+    return NGX_OK;
 }
 
 
@@ -3738,7 +3751,8 @@ ngx_http_xngin_hdr_copy(ngx_http_request_t *r)
 }
 
 
-static void
+/* as ngx_http_xngin_parse_hdr_set */
+static ngx_int_t
 ngx_http_xngin_parse_hdr_unset(ngx_http_request_t *r,
     u_char *data, size_t len, uint64_t count)
 {
@@ -3752,7 +3766,7 @@ ngx_http_xngin_parse_hdr_unset(ngx_http_request_t *r,
 
     for (i = 0; i < count; i++) {
         if (ngx_xnap_rbuf_strlist_next(&rb, &s) != NGX_OK) {
-            return;
+            break;
         }
         if (ngx_http_xngin_hdr_framing(&s)) {
             ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
@@ -3760,103 +3774,123 @@ ngx_http_xngin_parse_hdr_unset(ngx_http_request_t *r,
                           "header %V", &s);
             continue;
         }
-        ngx_http_xngin_hdr_unset(r, &s);
+        if (ngx_http_xngin_hdr_unset(r, &s) == NGX_ERROR) {
+            return NGX_ERROR;
+        }
     }
+
+    return NGX_OK;
 }
 
 
+/*
+ * Give the request header name the one value: the first elt of that
+ * name takes it and any others go (SPEC 4.3 "replaced": a copy left
+ * behind would carry the client's own value upstream), or a new elt is
+ * added.  Everything is allocated before the list is touched, so a
+ * failure leaves the header as it was.
+ *
+ * NGX_OK: set.  NGX_DECLINED: refused, an unsafe name or value.
+ * NGX_ERROR: no memory, the client's own header still stands
+ */
 static ngx_int_t
 ngx_http_xngin_hdr_set(ngx_http_request_t *r, ngx_str_t *name,
     ngx_str_t *value)
 {
-    ngx_list_part_t   *part;
-    ngx_table_elt_t   *h, *new;
-    ngx_uint_t         i;
     u_char            *low;
+    ngx_str_t          nk, nv;
+    ngx_uint_t         n, found;
+    ngx_table_elt_t   *h, **map;
+    ngx_table_elt_t   *stack_map[2 * NGX_HTTP_XNGIN_HDR_STACK];
 
     if (ngx_http_xngin_hdr_sane(name, value) != NGX_OK) {
         ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
                       "xngin: dropping unsafe agent hdr-set "
                       "(name %V)", name);
-        return NGX_ERROR;
+        return NGX_DECLINED;
     }
 
     if (ngx_http_xngin_hdr_own(r) != NGX_OK) {
         return NGX_ERROR;
     }
 
+    if (XNGIN_FAULT_HIT(HDR_EDIT, 0)
+        || ngx_http_xngin_pool_copy(r->pool, &nv, value->data, value->len)
+           != NGX_OK)
+    {
+        goto nomem;
+    }
+
+    n = ngx_http_xngin_hdr_count(r, name, &found);
+
+    if (found) {
+
+        if (found > 1) {
+            map = ngx_http_xngin_hdr_scratch(r, n, stack_map);
+            if (map == NULL) {
+                goto nomem;
+            }
+
+            ngx_http_xngin_hdr_remove(r, name, n, found, 1, map);
+        }
+
+        /* the removal may have moved it */
+        h = ngx_http_xngin_hdr_first(r, name);
+
+        h->value = nv;
+        h->next = NULL;
+        h->hash = ngx_hash_key_lc(h->lowcase_key ? h->lowcase_key
+                                                 : h->key.data,
+                                  h->key.len);
+        ngx_http_xngin_hdr_in_sync(r, name, h);
+
+        return NGX_OK;
+    }
+
     low = ngx_pnalloc(r->pool, name->len);
-    if (low == NULL) {
-        return NGX_ERROR;
+    if (low == NULL
+        || ngx_http_xngin_pool_copy(r->pool, &nk, name->data, name->len)
+           != NGX_OK)
+    {
+        goto nomem;
     }
 
-    /* find existing header by lowercased name */
-    part = &r->headers_in.headers.part;
-    h = part->elts;
-
-    for (i = 0; ; i++) {
-        if (i >= part->nelts) {
-            if (part->next == NULL) {
-                break;
-            }
-            part = part->next;
-            h = part->elts;
-            i = 0;
-        }
-
-        if (h[i].key.len == name->len
-            && ngx_strncasecmp(h[i].key.data, name->data, name->len) == 0)
-        {
-            h[i].value.data = ngx_pnalloc(r->pool, value->len);
-            if (h[i].value.data == NULL) {
-                return NGX_ERROR;
-            }
-            ngx_memcpy(h[i].value.data, value->data, value->len);
-            h[i].value.len = value->len;
-            h[i].hash = ngx_hash_key_lc(
-                h[i].lowcase_key ? h[i].lowcase_key : h[i].key.data,
-                h[i].key.len);
-            ngx_http_xngin_hdr_in_sync(r, name, &h[i]);
-            return NGX_OK;
-        }
+    h = ngx_list_push(&r->headers_in.headers);
+    if (h == NULL) {
+        goto nomem;
     }
-
-    new = ngx_list_push(&r->headers_in.headers);
-    if (new == NULL) {
-        return NGX_ERROR;
-    }
-
-    new->next = NULL;
 
     ngx_strlow(low, name->data, name->len);
-    if (ngx_http_xngin_pool_copy(r->pool, &new->key,
-                                 name->data, name->len) != NGX_OK
-        || ngx_http_xngin_pool_copy(r->pool, &new->value,
-                                    value->data, value->len) != NGX_OK)
-    {
-        new->hash = 0;   /* half-filled entry must be skipped */
-        new->key.len = 0;
-        return NGX_ERROR;
-    }
+
+    h->next = NULL;
+    h->key = nk;
+    h->value = nv;
     /* real lookup hash — headers_in consumers compare against
        ngx_hash_key_lc values, a placeholder 1 breaks them */
-    new->hash = ngx_hash_key_lc(low, name->len);
-    new->lowcase_key = low;
+    h->hash = ngx_hash_key_lc(low, name->len);
+    h->lowcase_key = low;
 
     /* a Range the client did not send: its 206 is no answer to the
        client (ngx_http_xngin_range_forwarded) */
     if (name->len == sizeof("range") - 1
         && ngx_strncmp(low, "range", name->len) == 0)
     {
-        new->lowcase_key = ngx_http_xngin_range_agent;
+        h->lowcase_key = ngx_http_xngin_range_agent;
     }
 #if (XNGIN_NGX_API >= 1029008)
     r->headers_in.count++;
 #endif
 
-    ngx_http_xngin_hdr_in_sync(r, name, new);
+    ngx_http_xngin_hdr_in_sync(r, name, h);
 
     return NGX_OK;
+
+nomem:
+
+    ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                  "xngin: no memory for agent hdr-set of %V", name);
+
+    return NGX_ERROR;
 }
 
 
@@ -3892,7 +3926,9 @@ ngx_http_xngin_hdr_count(ngx_http_request_t *r, ngx_str_t *name,
 /*
  * Remove every elt named name from a list the request owns (see
  * ngx_http_xngin_hdr_own), given n and gone from hdr_count and a
- * relocation scratch for at least n elts.  Cannot fail.
+ * relocation scratch for at least n elts.  Cannot fail.  With keep the
+ * first of them stays, for the caller to give its new value and derive
+ * from (ngx_http_xngin_hdr_set).
  *
  * The elts go outright: upstream request builders skip headers only
  * via their conf hide-hash — a mark-suppressed elt misses that lookup
@@ -3910,14 +3946,14 @@ ngx_http_xngin_hdr_count(ngx_http_request_t *r, ngx_str_t *name,
  */
 static void
 ngx_http_xngin_hdr_remove(ngx_http_request_t *r, ngx_str_t *name,
-    ngx_uint_t n, ngx_uint_t gone, ngx_table_elt_t **map)
+    ngx_uint_t n, ngx_uint_t gone, ngx_uint_t keep, ngx_table_elt_t **map)
 {
-    ngx_uint_t         i, k, g;
+    ngx_uint_t         i, k, g, seen;
     ngx_list_t        *list;
     ngx_list_part_t   *part, *dst;
     ngx_table_elt_t   *h, e, **nxt;
 
-    if (gone == 0) {
+    if (gone <= keep) {
         return;
     }
 
@@ -3927,13 +3963,15 @@ ngx_http_xngin_hdr_remove(ngx_http_request_t *r, ngx_str_t *name,
     dst = &list->part;
     k = 0;
     g = 0;
+    seen = 0;
 
     for (part = &list->part; part; part = part->next) {
         h = part->elts;
         for (i = 0; i < part->nelts; i++, g++) {
             if (h[i].key.len == name->len
                 && ngx_strncasecmp(h[i].key.data, name->data, name->len)
-                   == 0)
+                   == 0
+                && seen++ >= keep)
             {
                 map[g] = NULL;
                 continue;
@@ -3949,7 +3987,8 @@ ngx_http_xngin_hdr_remove(ngx_http_request_t *r, ngx_str_t *name,
     }
 
     /* a ->next chain links same-named elts only, so a removed elt's
-       whole chain goes with it: its slot becomes NULL */
+       whole chain goes with it: its slot becomes NULL (a kept first
+       elt stays in its slot, its ->next becomes NULL) */
     ngx_http_xngin_hdr_links(r, &list->part, map, nxt, n);
     ngx_http_xngin_hdr_reloc_slots(r, &list->part, map);
 
@@ -3979,15 +4018,17 @@ ngx_http_xngin_hdr_remove(ngx_http_request_t *r, ngx_str_t *name,
     list->last = dst;
 
 #if (XNGIN_NGX_API >= 1029008)
-    r->headers_in.count -= ngx_min(gone, r->headers_in.count);
+    r->headers_in.count -= ngx_min(gone - keep, r->headers_in.count);
 #endif
 
-    ngx_http_xngin_hdr_in_derive(r, name, NULL);
+    if (!keep) {
+        ngx_http_xngin_hdr_in_derive(r, name, NULL);
+    }
 }
 
 
-/* NGX_OK: no elt named name is left in the list; NGX_ERROR: some may
-   be (unsafe name, no memory) */
+/* NGX_OK: no elt named name is left in the list.  Otherwise some may
+   be: NGX_DECLINED: refused, an unsafe name; NGX_ERROR: no memory */
 ngx_int_t
 ngx_http_xngin_hdr_unset(ngx_http_request_t *r, ngx_str_t *name)
 {
@@ -4000,7 +4041,7 @@ ngx_http_xngin_hdr_unset(ngx_http_request_t *r, ngx_str_t *name)
         ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
                       "xngin: dropping unsafe agent hdr-unset "
                       "(name \"%*s\")", n, shown);
-        return NGX_ERROR;
+        return NGX_DECLINED;
     }
 
     n = ngx_http_xngin_hdr_count(r, name, &gone);
@@ -4013,14 +4054,15 @@ ngx_http_xngin_hdr_unset(ngx_http_request_t *r, ngx_str_t *name)
         return NGX_ERROR;
     }
 
-    map = ngx_http_xngin_hdr_scratch(r, n, stack_map);
+    map = XNGIN_FAULT_HIT(HDR_EDIT, 0)
+          ? NULL : ngx_http_xngin_hdr_scratch(r, n, stack_map);
     if (map == NULL) {
         ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
                       "xngin: no memory for agent hdr-unset of %V", name);
         return NGX_ERROR;
     }
 
-    ngx_http_xngin_hdr_remove(r, name, n, gone, map);
+    ngx_http_xngin_hdr_remove(r, name, n, gone, 0, map);
 
     return NGX_OK;
 }
@@ -4329,12 +4371,12 @@ ngx_http_xngin_apply_req_body(ngx_http_request_t *r,
     }
 
     n = ngx_http_xngin_hdr_count(r, &te_name, &gone);
-    ngx_http_xngin_hdr_remove(r, &te_name, n, gone, map);
+    ngx_http_xngin_hdr_remove(r, &te_name, n, gone, 0, map);
     r->headers_in.chunked = 0;
 
     if (ctx->req_body.len == 0) {
         n = ngx_http_xngin_hdr_count(r, &cl_name, &gone);
-        ngx_http_xngin_hdr_remove(r, &cl_name, n, gone, map);
+        ngx_http_xngin_hdr_remove(r, &cl_name, n, gone, 0, map);
         r->headers_in.content_length_n = -1;
 
     } else {
@@ -4735,6 +4777,7 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
     unsigned                   mutable = 0;   /* verdict has side effects */
     unsigned                   bstream = 0;
     unsigned                   req_body = 0;  /* this verdict's req-body */
+    unsigned                   nomem = 0;     /* a header edit was lost */
     unsigned                   final_step;
     ngx_int_t                  rc;
 
@@ -4862,12 +4905,20 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
             break;
 
         case XNAP_VF_HDR_SET:
-            ngx_http_xngin_parse_hdr_set(r, v.sub, v.sub_len);
+            if (ngx_http_xngin_parse_hdr_set(r, v.sub, v.sub_len)
+                != NGX_OK)
+            {
+                nomem = 1;
+            }
             mutable = 1;
             break;
 
         case XNAP_VF_HDR_UNSET:
-            ngx_http_xngin_parse_hdr_unset(r, v.sub, v.sub_len, v.u);
+            if (ngx_http_xngin_parse_hdr_unset(r, v.sub, v.sub_len, v.u)
+                != NGX_OK)
+            {
+                nomem = 1;
+            }
             mutable = 1;
             break;
 
@@ -4959,6 +5010,16 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
                       (act == XNAP_ACT_REDIRECT && location.len == 0)
                       ? XNAP_ACT_NONE : act);
 
+    /* body and content-type describe a deny's page and nothing else:
+       kept past an allow or a redirect they would turn this answer or
+       a later one (a next step's plain deny, a fail-close 503) into a
+       page, sent with no status of its own (ngx_http_xngin_terminal
+       takes the page path on deny_body alone) */
+    if (act != XNAP_ACT_DENY) {
+        ngx_str_null(&ctx->deny_body);
+        ngx_str_null(&ctx->deny_ctype);
+    }
+
     /* res-hdr ops / res-body must survive an internal redirect: the
        hop zeroes r->ctx but a later ctx still owes the client these
        mutations */
@@ -4979,6 +5040,23 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
 
     /* apply */
     if (act == XNAP_ACT_ALLOW) {
+        if (nomem) {
+            /* a lost hdr-set or hdr-unset: the request still carries
+               the client's own header where the agent wanted another
+               or none, so this is no allow.  Fail policy, as for the
+               URI rewrite below; the rest of the verdict's request
+               edits go with it.  A deny or redirect sends nothing
+               upstream and stands */
+            ctx->req_uri_set = 0;
+            ctx->req_args_set = 0;
+            if (req_body) {
+                ctx->req_body_set = 0;
+            }
+            ngx_str_set(&ctx->error, "nomem");
+            ngx_http_xngin_fail(ctx, "nomem");
+            return NGX_OK;
+        }
+
         /* xngin_body_replace gates replacements only: a deny's
            streamed page replaces nothing upstream sees */
         if (bstream && !lcf->body_replace) {

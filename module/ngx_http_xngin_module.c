@@ -2541,6 +2541,7 @@ static ngx_str_t  ngx_http_xngin_fault_sites[] = {
     [XNGIN_FAULT_CONN_QUEUE_REF] = ngx_string("conn_queue_ref"),
     [XNGIN_FAULT_CACHE_TAIL] = ngx_string("cache_tail"),
     [XNGIN_FAULT_HEAD_TRIM] = ngx_string("head_trim"),
+    [XNGIN_FAULT_HDR_EDIT] = ngx_string("hdr_edit"),
     [XNGIN_FAULT_MATERIALIZE] = ngx_string("materialize")
 };
 
@@ -3890,6 +3891,17 @@ ngx_http_xngin_client_gone(ngx_http_request_t *r)
     char               buf[1];
     ssize_t            n;
 
+#if (XNGIN_QUIC)
+    /* h3: rev->eof means that the request was read to its end, not that
+       the client left.  A client that gives a request up resets its
+       side of the stream (rev->error) or, when that has ended already,
+       only asks to stop ours (STOP_SENDING: nginx resets it,
+       c->write->error); a closed connection sets both */
+    if (c->quic) {
+        return c->error || rev->error || c->write->error;
+    }
+#endif
+
     if (c->error || rev->eof || rev->error) {
         return 1;
     }
@@ -3898,12 +3910,6 @@ ngx_http_xngin_client_gone(ngx_http_request_t *r)
        stream's bytes — only the conn-level checks above apply */
 #if (NGX_HTTP_V2)
     if (r->stream) {
-        return 0;
-    }
-#endif
-
-#if (XNGIN_QUIC)
-    if (c->quic) {
         return 0;
     }
 #endif
@@ -3974,7 +3980,14 @@ ngx_http_xngin_resume(ngx_http_request_t *r, ngx_int_t status)
         if (!ctx->early_close) {
             /* early verdict while the upload is still streaming: stash
                the outcome; ngx_http_xngin_body_post resumes when the
-               body read completes */
+               body read completes.  A terminal one is decided: the
+               rest of the upload is drained, no longer streamed or
+               counted against xngin_body_max, or a chunked one growing
+               past it would turn the answer into a 413 */
+            if (ctx->terminal) {
+                ctx->body_stream = 0;
+                ctx->body_track = 0;
+            }
             return;
         }
 
