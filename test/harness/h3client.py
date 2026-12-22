@@ -162,17 +162,26 @@ if HAVE_AIOQUIC:
                 done = ev.stream_ended
             return status, body.decode("latin-1")
 
-        async def request(self, path, end=True):
-            """(status, body), or (None, a "no response" text the
-            callers' asserts show next to the state of the worker). end:
-            end the request stream with the headers"""
+        def send(self, path, end=True, body=None):
+            """the stream id of a request sent now: a GET, or a POST with
+            `body`. end: end the request stream after it"""
             sid = self._quic.get_next_available_stream_id()
             self.h3.send_headers(
-                sid, [(b":method", b"GET"), (b":scheme", b"https"),
+                sid, [(b":method", b"GET" if body is None else b"POST"),
+                      (b":scheme", b"https"),
                       (b":authority", b"localhost"),
                       (b":path", path.encode())],
-                end_stream=end)
+                end_stream=end and body is None)
+            if body is not None:
+                self.h3.send_data(sid, body, end_stream=end)
             self.transmit()
+            return sid
+
+        async def request(self, path, end=True, body=None):
+            """(status, body), or (None, a "no response" text the
+            callers' asserts show next to the state of the worker);
+            end, body: see send()"""
+            sid = self.send(path, end, body)
             try:
                 return await asyncio.wait_for(self._response(sid), WAIT)
             except asyncio.TimeoutError:

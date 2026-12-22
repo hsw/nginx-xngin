@@ -458,12 +458,8 @@ if HAVE_AIOQUIC:
 @pytest.mark.parametrize("leg", TERMINAL_LEGS)
 def test_h3_mirror_terminal_after_main_done(stack, leg):
     """the same over HTTP/3: the mirror's outcome ends the request
-    stream (its own connection) while the QUIC connection lives on.
-    The module takes a request stream whose request side ended (FIN
-    read: rev->eof) for a client gone, so on h3 the outcome currently
-    takes the client-gone path (the mirror finalized 499, the main
-    request terminated, no mirror log line) instead of the terminal
-    one; either way nothing may touch the stream after it ends"""
+    stream (its own connection) while the QUIC connection lives on, and
+    nothing may touch the stream after it ends"""
     rules, target, status = _leg(leg)
     s = stack(agents_rules=[rules], main_extra=SUBLOG,
               ssl=True, quic=True,
@@ -475,12 +471,5 @@ def test_h3_mirror_terminal_after_main_done(stack, leg):
                                  H3_STREAMS * 6 + 10))
 
     assert _main_lines(s) == ["/m/x 200"] * H3_STREAMS
-    # every mirror reached the agent (the stub takes a conn's NOTIFYs
-    # one at a time, each after the leg's delay); those that ended on
-    # the terminal path logged its status
-    st = stacklib.poll(s.agents[0].stats,
-                       lambda v: v.get("notifies", 0) >= H3_STREAMS, 15)
-    assert st.get("notifies", 0) >= H3_STREAMS, st
-    lines = _sub_lines(s)
-    assert all(ln == f"/evil/m {status}" for ln in lines), lines[-5:]
+    assert _wait_lines(s, H3_STREAMS) == [f"/evil/m {status}"] * H3_STREAMS
     _assert_alive(s, master, workers)

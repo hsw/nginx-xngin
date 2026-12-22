@@ -471,6 +471,13 @@ python3 -m pytest test/cases -q
   ngx_quic_stream_t*, ->parent = session conn). Stream conns inherit
   `sc->ssl = c->ssl`, so a hello stored via SSL app_data is reachable
   from r->connection on h3 requests.
+- On an h3 request stream `rev->eof` means that the request was read to
+  its end, not that the client left. A client that gives a request up
+  sends RESET_STREAM (`rev->error`) or, after its FIN, only
+  STOP_SENDING (`c->write->error`). The verdict wait runs under
+  `ngx_http_block_reading`, so neither ends the request before the
+  verdict: `ngx_http_xngin_client_gone()` has to see both. A closed QUIC
+  connection ends its requests inside nginx (`c->close`, logged as 000).
 - NEVER allocate an ex_data index in the module (SSL_get_ex_new_index /
   SSL_CTX_get_ex_new_index): when nginx and the .so link separate copies
   of the TLS lib (e.g. static AWS-LC via --with-ld-opt .a paths on BOTH
