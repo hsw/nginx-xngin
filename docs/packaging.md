@@ -96,6 +96,14 @@ Per lane, inside the distro container, against the *packaged* nginx
 4. Negative control: the mainline lane asserts the distro `.so`
    *fails* `nginx -t` (version signature check works).
 
+The distro lane then installs the packages it built (`install_check` in
+`build.sh`) with `dpkg -i`, `rpm -i` or `apk add --allow-untrusted`, one
+family at a time, checks that every packaged file arrived unchanged and
+that the distro's own `nginx.conf` passes `nginx -t` and loads each
+module, and removes them again. nginx.org-lane packages get no such
+check: nginx.org's `nginx.conf` includes no module directory.
+`SKIP_SMOKE=1` skips this check too.
+
 **The families are mutually exclusive.** `ngx_http_xngin` and the
 `ssl-fingerprint` pair each claim `SSL` app_data slot 0 for their
 per-connection hello struct and each install the single per-ctx
@@ -128,7 +136,10 @@ module it depends on:
 |---|---|---|---|
 | deb | `libnginx-mod-{http-ssl-fingerprint,stream-ssl-fingerprint,http-xngin}` | `nginx-module-*` | `/etc/nginx/modules-enabled/` (`70-` prefix for stream fp) |
 | rpm | `nginx-module-*` (`Requires: nginx(abi)`) | `nginx-module-*` (`Requires: nginx = 2:<ver>`) | `/usr/share/nginx/modules/` |
-| apk | `nginx-mod-*` via `apk mkpkg` (apk3; `.PKGINFO` tar on apk2) | — | `/etc/nginx/modules/` |
+| apk | `nginx-mod-*` via `apk mkpkg` (apk3, Alpine ≥ 3.23; `abuild-tar` on apk2, Alpine 3.22) | — | `/etc/nginx/modules/` |
+
+The `.apk` files are not signed, so they install with
+`apk add --allow-untrusted <file>`.
 
 The conf file has an effect only where `nginx.conf` includes that
 directory. The distros' own `nginx.conf` does; the one from nginx.org's
