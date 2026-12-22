@@ -3889,6 +3889,17 @@ ngx_http_xngin_client_gone(ngx_http_request_t *r)
     char               buf[1];
     ssize_t            n;
 
+#if (XNGIN_QUIC)
+    /* h3: rev->eof is the end of the request, which every complete one
+       has, not a client that left.  A client that gives a request up
+       resets its side of the stream (rev->error) or, when that has
+       ended already, only asks to stop ours (STOP_SENDING: nginx resets
+       it, c->write->error); a closed connection sets both */
+    if (c->quic) {
+        return c->error || rev->error || c->write->error;
+    }
+#endif
+
     if (c->error || rev->eof || rev->error) {
         return 1;
     }
@@ -3897,12 +3908,6 @@ ngx_http_xngin_client_gone(ngx_http_request_t *r)
        stream's bytes — only the conn-level checks above apply */
 #if (NGX_HTTP_V2)
     if (r->stream) {
-        return 0;
-    }
-#endif
-
-#if (XNGIN_QUIC)
-    if (c->quic) {
         return 0;
     }
 #endif
