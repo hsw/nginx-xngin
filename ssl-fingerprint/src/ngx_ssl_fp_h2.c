@@ -31,10 +31,6 @@
 
 extern ngx_module_t ngx_http_ssl_fingerprint_module;
 
-#if (NGX_QUIC)
-#include <ngx_event_quic.h>
-#endif
-
 #if (NGX_LINUX)
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -378,7 +374,7 @@ ngx_ssl_fp_h2_hook(ngx_connection_t *c)
         return;
     }
 
-#if (NGX_QUIC)
+#if (NGX_SSL_FP_QUIC)
     /* QUIC session conns init streams through ssl->handler — the h3
        path tees stream conns via the ls->handler swap instead */
     if (c->listening != NULL && c->listening->quic) {
@@ -1396,7 +1392,7 @@ ngx_ssl_fp_h3_stream(ngx_connection_t *c, ngx_ssl_fp_h2fp_t *f)
             u_char   *p;
             uint64_t  t;
 
-#if (NGX_QUIC)
+#if (NGX_SSL_FP_QUIC)
             {
                 ngx_quic_stream_t *qs = c->quic;
 
@@ -1548,7 +1544,7 @@ ngx_ssl_fp_h3_stream(ngx_connection_t *c, ngx_ssl_fp_h2fp_t *f)
 }
 
 
-#if (NGX_QUIC || NGX_SSL_FP_FUZZ)
+#if (NGX_SSL_FP_QUIC || NGX_SSL_FP_FUZZ)
 
 /* tee QUIC stream conn `c` of session conn `pc`: the stream's
    fingerprint state starts at `state` and aggregates on the session
@@ -1733,7 +1729,7 @@ ngx_ssl_fp_ls_handler(ngx_connection_t *c)
         }
     }
 
-#if (NGX_QUIC)
+#if (NGX_SSL_FP_QUIC)
     if (c->listening->quic) {
         if (c->quic && (w == NULL || w->tee)) {
             /* stream conn: tee the quic stream recv; the fingerprint
@@ -1795,7 +1791,7 @@ ngx_ssl_fp_syn_eligible(ngx_listening_t *ls)
     }
 #endif
 
-#if (NGX_QUIC)
+#if (NGX_SSL_FP_QUIC)
     if (ls->quic) {
         return 0;
     }
@@ -2056,7 +2052,7 @@ ngx_ssl_fp_h2fp_init(ngx_cycle_t *cycle)
         /* TLS addrs are covered by the ssl->handler swap instead —
            wrapping ngx_recv at init would only see ciphertext; on QUIC
            listeners the stream conns dispatch through ls->handler */
-#if (NGX_QUIC)
+#if (NGX_SSL_FP_QUIC)
         want = want && (ls[i].quic || clr);
 #else
         want = want && clr;
@@ -2180,7 +2176,7 @@ ngx_ssl_fp_syn_ttl(ngx_connection_t *c)
 ngx_str_t *
 ngx_ssl_fp_h3fp_get(ngx_connection_t *c)
 {
-#if (NGX_QUIC)
+#if (NGX_SSL_FP_QUIC)
     ngx_connection_t       *pc;
     ngx_ssl_fp_h2fp_t  *agg;
 
@@ -2218,7 +2214,7 @@ ngx_ssl_fp_h2fp_skipped(ngx_connection_t *c)
 ngx_uint_t
 ngx_ssl_fp_h3fp_skipped(ngx_connection_t *c)
 {
-#if (NGX_QUIC)
+#if (NGX_SSL_FP_QUIC)
     ngx_connection_t       *pc;
     ngx_ssl_fp_h2fp_t  *agg;
 
