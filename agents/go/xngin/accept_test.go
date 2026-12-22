@@ -178,3 +178,25 @@ func TestServeReturnsAcceptTimeout(t *testing.T) {
 		t.Fatal("Serve still retries an accept past the deadline")
 	}
 }
+
+// A port alone is a listen address. The port is taken, so
+// ListenAndServe returns, and its error has the address it tried.
+func TestListenAndServePortAlone(t *testing.T) {
+	l, err := net.Listen("tcp", ":0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	_, port, err := net.SplitHostPort(l.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, addr := range []string{"tcp:" + port, port} {
+		err := (&Server{Handler: earlyHandler{}}).ListenAndServe(addr)
+		var op *net.OpError
+		if !errors.As(err, &op) || op.Addr == nil || op.Addr.String() != ":"+port {
+			t.Errorf("ListenAndServe(%q) = %v, want a failed bind of :%s",
+				addr, err, port)
+		}
+	}
+}
