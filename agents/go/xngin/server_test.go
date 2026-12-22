@@ -25,6 +25,11 @@ func notifyPayload(msg string, kvs ...Pair) []byte {
 	return append(p, KVPairs(kvs...)...)
 }
 
+func msgNotify(sid uint64, msg string, flags uint32, kvs ...Pair) *Frame {
+	return &Frame{Type: FrameNotify, Flags: flags, SID: sid,
+		Payload: notifyPayload(msg, kvs...)}
+}
+
 // readThrough reads frames until one of type typ arrives; it returns
 // every frame seen (the caller inspects ordering, e.g. "no VERDICT
 // preceded this PONG").
@@ -486,14 +491,14 @@ func send(t *testing.T, a net.Conn, f *Frame) {
 	}
 }
 
+// tapNotify opens a response tap whose id field is its sid.
 func tapNotify(sid uint64, hasBody bool) *Frame {
 	flags := uint32(FlagNotifyAsync)
 	if hasBody {
 		flags |= FlagNotifyHasBody
 	}
-	return &Frame{Type: FrameNotify, Flags: flags, SID: sid,
-		Payload: notifyPayload("http-response",
-			Pair{"status", uint32(200)})}
+	return msgNotify(sid, "http-response", flags,
+		Pair{"status", uint32(200)}, Pair{"id", fmt.Sprint(sid)})
 }
 
 // framesUntil collects frames from ch up to and including the first of
@@ -659,7 +664,7 @@ func TestAsyncResponseTapAbort(t *testing.T) {
 	}
 }
 
-// The Go server advertises MaxStreams but gates nothing on it: every
+// The Go server advertises MaxStreams but gates no request on it: every
 // stream gets its own goroutine. So taps parked in Handle, as many as
 // MaxStreams, cannot delay a request NOTIFY's verdict.
 func TestParkedTapsDoNotDelayRequestVerdict(t *testing.T) {
@@ -998,8 +1003,7 @@ func verdicts(t *testing.T, ch <-chan Frame, want int) map[uint64]Frame {
 }
 
 func idNotify(sid uint64, flags uint32, id string) *Frame {
-	return &Frame{Type: FrameNotify, Flags: flags, SID: sid,
-		Payload: notifyPayload("http-request", Pair{"id", id})}
+	return msgNotify(sid, "http-request", flags, Pair{"id", id})
 }
 
 // A Handle that panics fails only its own stream: the agent answers it
@@ -1194,6 +1198,17 @@ func goroutineAlive(id string) bool {
 	}
 }
 
+func awaitGoroutineEnd(t *testing.T, id string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for goroutineAlive(id) {
+		if time.Now().After(deadline) {
+			t.Fatalf("goroutine %s still runs", id)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 // Without a Logger the panic value is never formatted: its Error method
 // (the caller's code, which may block) is not called for a line nobody
 // logs, and the stream's goroutine ends once the deny is out.
@@ -1212,15 +1227,7 @@ func TestPanicNoLoggerNeverFormats(t *testing.T) {
 	if f := awaitFrame(t, ch, FrameVerdict); !isAgentError(t, f) {
 		t.Fatal("not agentError()")
 	}
-	id := <-gid
-	deadline := time.Now().Add(2 * time.Second)
-	for goroutineAlive(id) {
-		if time.Now().After(deadline) {
-			t.Fatalf("stream goroutine still running, Error called %d times",
-				calls.Load())
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	awaitGoroutineEnd(t, <-gid)
 	if n := calls.Load(); n != 0 {
 		t.Fatalf("Error called %d times without a Logger", n)
 	}
@@ -1737,58 +1744,59 @@ func (h failingCallbacks) EarlyVerdict(_ context.Context, r *Request) (
 	return nil, nil
 }
 
+// openStream is a request stream open on sid 1 of a conn of its own.
+func openStream(hasBody bool) *streamState {
+	st := newStream(context.Background(), newConnStreams(), 1,
+		&Request{Msg: "http-request"}, hasBody, false)
+	st.conn.add(st)
+	return st
+}
+
+// runStreamTask runs streamTask for st, waits for it to end and returns
+// the frames it sent.
+func runStreamTask(srv *Server, st *streamState) []Frame {
+	a, b := net.Pipe()
+	ch := make(chan Frame, 8)
+	go drainConn(a, ch)
+	wq := newWriteQueue(b)
+	early, _ := srv.Handler.(EarlyHandler)
+	// own goroutine: a Goexit ends the goroutine it runs in
+	go srv.streamTask(st, early, wq)
+	st.conn.wg.Wait()
+	wq.close()
+	b.Close()
+	var got []Frame
+	for f := range ch {
+		got = append(got, f)
+	}
+	return got
+}
+
 // streamTask answers a callback that panics or calls runtime.Goexit
 // with exactly one Deny(500, "agent error") and removes the stream
 // from the conn's map; a stream that ends normally gets its own
 // verdict alone.
 func TestStreamTaskCallbackFailure(t *testing.T) {
-	boom := func() { panic("boom") }
+	fail := func() { panic("boom") }
 	for _, tc := range []struct {
 		name    string
 		hasBody bool
 		h       failingCallbacks
 		action  string
 	}{
-		{"early panic", true, failingCallbacks{early: boom}, "deny"},
+		{"early panic", true, failingCallbacks{early: fail}, "deny"},
 		{"early goexit", true, failingCallbacks{early: runtime.Goexit},
 			"deny"},
-		{"handle panic", false, failingCallbacks{handle: boom}, "deny"},
+		{"handle panic", false, failingCallbacks{handle: fail}, "deny"},
 		{"handle goexit", false, failingCallbacks{handle: runtime.Goexit},
 			"deny"},
 		{"no failure", false, failingCallbacks{}, "allow"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			a, b := net.Pipe()
-			ch := make(chan Frame, 8)
-			go drainConn(a, ch)
-			wq := newWriteQueue(b)
-
-			ctx, cancel := context.WithCancel(context.Background())
-			st := &streamState{req: &Request{Msg: "http-request"},
-				ctx: ctx, cancel: cancel, done: make(chan struct{})}
-			streams := map[uint64]*streamState{1: st}
-			var (
-				mu sync.Mutex
-				wg sync.WaitGroup
-			)
-			srv := &Server{Handler: tc.h}
-			wg.Add(1)
-			// own goroutine: a Goexit ends the goroutine it runs in
-			go srv.streamTask(st, 1, tc.hasBody, tc.h, wq, &wg, &mu,
-				streams)
-			wg.Wait()
-
-			mu.Lock()
-			n := len(streams)
-			mu.Unlock()
-			if n != 0 {
+			st := openStream(tc.hasBody)
+			got := runStreamTask(&Server{Handler: tc.h}, st)
+			if n := len(st.conn.open); n != 0 {
 				t.Fatalf("%d streams left in the map", n)
-			}
-			wq.close()
-			b.Close()
-			var got []Frame
-			for f := range ch {
-				got = append(got, f)
 			}
 			if len(got) != 1 || got[0].Type != FrameVerdict ||
 				got[0].SID != 1 {
@@ -1803,6 +1811,180 @@ func TestStreamTaskCallbackFailure(t *testing.T) {
 			}
 		})
 	}
+}
+
+// callbacks is a Handler and EarlyHandler made of two functions.
+type callbacks struct{ early, handle HandlerFunc }
+
+func (h callbacks) Handle(ctx context.Context, r *Request) (*Verdict,
+	error) {
+	return h.handle(ctx, r)
+}
+
+func (h callbacks) EarlyVerdict(ctx context.Context, r *Request) (*Verdict,
+	error) {
+	return h.early(ctx, r)
+}
+
+// eachCallback runs test twice: with a stream whose Handle returns what
+// fn does, then with one whose EarlyVerdict does; prefix starts the
+// error's log line.
+func eachCallback(t *testing.T, fn HandlerFunc,
+	test func(t *testing.T, h Handler, st *streamState, prefix string)) {
+	t.Run("handle", func(t *testing.T) {
+		test(t, fn, openStream(false), "xngin: handler error: ")
+	})
+	t.Run("early", func(t *testing.T) {
+		test(t, callbacks{early: fn, handle: func(context.Context,
+			*Request) (*Verdict, error) {
+			t.Error("Handle ran after EarlyVerdict failed")
+			return nil, nil
+		}}, openStream(true), "xngin: early handler error: ")
+	})
+}
+
+// An error a callback returns is answered with exactly one agent error,
+// whatever verdict comes with it, and logged; context.Canceled too, when
+// it is not the stream's own ctx that ended.
+func TestCallbackErrorIsAnswered(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		v    *Verdict
+		err  error
+	}{
+		{"no verdict", nil, errors.New("no")},
+		{"with an allow", Allow(), errors.New("no")},
+		{"canceled", nil, context.Canceled},
+	} {
+		for _, logged := range []bool{true, false} {
+			name := tc.name + "/logger"
+			if !logged {
+				name = tc.name + "/no logger"
+			}
+			t.Run(name, func(t *testing.T) {
+				eachCallback(t, func(context.Context, *Request) (*Verdict,
+					error) {
+					return tc.v, tc.err
+				}, func(t *testing.T, h Handler, st *streamState,
+					prefix string) {
+					var logs lockedBuf
+					srv := &Server{Handler: h}
+					if logged {
+						srv.Logger = log.New(&logs, "", 0)
+					}
+					got := runStreamTask(srv, st)
+					if len(got) != 1 || got[0].Type != FrameVerdict ||
+						got[0].SID != 1 || !isAgentError(t, got[0]) {
+						t.Fatalf("frames %+v, want one agent error", got)
+					}
+					want := prefix + tc.err.Error() + "\n"
+					if out := logs.String(); logged && out != want {
+						t.Fatalf("logged %q, want %q", out, want)
+					}
+				})
+			})
+		}
+	}
+}
+
+// When the conn ended, a callback that returns ctx.Err() is not logged:
+// each stream open on the conn would add a line. Another error is.
+func TestCallbackErrorAtConnEnd(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		err    func(ctx context.Context) error
+		logged string
+	}{
+		{"ctx error", func(ctx context.Context) error {
+			return ctx.Err()
+		}, ""},
+		{"wrapped ctx error", func(ctx context.Context) error {
+			return fmt.Errorf("lookup: %w", ctx.Err())
+		}, ""},
+		{"other error", func(context.Context) error {
+			return errors.New("no")
+		}, "no\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			eachCallback(t, func(ctx context.Context, _ *Request) (*Verdict,
+				error) {
+				return nil, tc.err(ctx)
+			}, func(t *testing.T, h Handler, st *streamState,
+				prefix string) {
+				var logs lockedBuf
+				st.cancel()
+				runStreamTask(&Server{Handler: h,
+					Logger: log.New(&logs, "", 0)}, st)
+				want := tc.logged
+				if want != "" {
+					want = prefix + want
+				}
+				if out := logs.String(); out != want {
+					t.Fatalf("logged %q, want %q", out, want)
+				}
+			})
+		})
+	}
+}
+
+// A Logger that does not return from a line written before the verdict
+// is queued (a handler error, a body-stream verdict without its body)
+// must not leave the stream without a verdict: it gets the agent error,
+// once.
+func TestLoggerFailsBeforeVerdictQueued(t *testing.T) {
+	noBody := &Verdict{Action: "allow", BodyStream: true}
+	for _, lg := range []struct {
+		name string
+		fail func()
+	}{
+		{"panic", func() { panic("writer") }},
+		{"goexit", runtime.Goexit},
+	} {
+		for _, tc := range []struct {
+			name    string
+			hasBody bool
+			h       Handler
+		}{
+			{"handle", false, fixedVerdict(noBody)},
+			{"early", true, earlyFixed{noBody}},
+			{"handler error", false, HandlerFunc(func(context.Context,
+				*Request) (*Verdict, error) {
+				return nil, errors.New("no")
+			})},
+		} {
+			t.Run(lg.name+"/"+tc.name, func(t *testing.T) {
+				got := runStreamTask(&Server{Handler: tc.h,
+					Logger: log.New(failingWriter{lg.fail}, "", 0)},
+					openStream(tc.hasBody))
+				if len(got) != 1 || got[0].Type != FrameVerdict ||
+					!isAgentError(t, got[0]) {
+					t.Fatalf("frames %+v, want one agent error", got)
+				}
+			})
+		}
+	}
+}
+
+// wantBareAllow checks that f is an allow without any other field.
+func wantBareAllow(t *testing.T, f Frame) {
+	t.Helper()
+	allow, err := Allow().marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.Flags != FlagFin || !bytes.Equal(f.Payload, allow) {
+		t.Fatalf("verdict %+v, want a bare allow", f)
+	}
+}
+
+// A Handle that returns neither a verdict nor an error allows.
+func TestNilVerdictIsAllow(t *testing.T) {
+	got := runStreamTask(&Server{Handler: fixedVerdict(nil)},
+		openStream(false))
+	if len(got) != 1 || got[0].Type != FrameVerdict || got[0].SID != 1 {
+		t.Fatalf("frames %+v, want one verdict", got)
+	}
+	wantBareAllow(t, got[0])
 }
 
 // ---------- body-stream replacements ----------
@@ -3097,34 +3279,9 @@ func TestVerdictFrameCapFailingLogger(t *testing.T) {
 		{"goexit", runtime.Goexit},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			a, b := net.Pipe()
-			ch := make(chan Frame, 8)
-			go drainConn(a, ch)
-			wq := newWriteQueue(b)
-
-			ctx, cancel := context.WithCancel(context.Background())
-			st := &streamState{req: &Request{Msg: "http-request"},
-				ctx: ctx, cancel: cancel, done: make(chan struct{})}
-			streams := map[uint64]*streamState{1: st}
-			var (
-				mu sync.Mutex
-				wg sync.WaitGroup
-			)
 			srv := &Server{Logger: log.New(failingWriter{tc.fail}, "", 0),
-				Handler: HandlerFunc(func(context.Context, *Request) (
-					*Verdict, error) {
-					return denyReason(20000), nil
-				})}
-			wg.Add(1)
-			// own goroutine: a Goexit ends the goroutine it runs in
-			go srv.streamTask(st, 1, false, nil, wq, &wg, &mu, streams)
-			wg.Wait()
-			wq.close()
-			b.Close()
-			var got []Frame
-			for f := range ch {
-				got = append(got, f)
-			}
+				Handler: fixedVerdict(denyReason(20000))}
+			got := runStreamTask(srv, openStream(false))
 			if len(got) != 1 || got[0].Type != FrameVerdict ||
 				got[0].SID != 1 {
 				t.Fatalf("frames: %+v, want one VERDICT for sid 1", got)

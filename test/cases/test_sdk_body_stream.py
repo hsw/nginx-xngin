@@ -50,19 +50,19 @@ def _fill(n, seed):
     return bytes((i * 7 + seed) % 251 for i in range(n))
 
 
-def _build_go(out):
+def _build_go(out, agent="bodystreamagent"):
     try:
         r = subprocess.run(
-            [GO, "build", "-o", out, "./internal/bodystreamagent"],
+            [GO, "build", "-o", out, f"./internal/{agent}"],
             cwd=os.path.join(REPO, "agents", "go"),
             capture_output=True, text=True, timeout=300)
     except OSError:
         _missing("go")
     except subprocess.TimeoutExpired as e:
-        _missing("a working go build of bodystreamagent",
+        _missing(f"a working go build of {agent}",
                  "timed out after 300 s\n" + _tail(e.stderr))
     if r.returncode != 0:
-        _missing("a working go build of bodystreamagent", _tail(r.stderr))
+        _missing(f"a working go build of {agent}", _tail(r.stderr))
     return out
 
 
