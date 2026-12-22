@@ -509,8 +509,8 @@ def test_cached_allow_ops_survive_hop(stack, raw_backend, how):
                     reason="needs a build with -DXNGIN_FAULT (the fault hook)")
 def test_cached_deny_read_failure_500_drops_earlier_ops(stack):
     """location A allows with ops, try_files hops to @B whose deny is
-    cached with a page over the lookup's 512-byte staging buffer; on
-    the hit the grown buffer fails (cache_tail): the 500 is a failure,
+    cached with a page over 512 bytes; on the hit the request's copy of
+    it gets no memory (cache_tail): the 500 is a failure,
     not the cached deny, and keeps none of A's representation"""
     blocks = PLAIN + ("location /cf/ { xngin_enable on; xngin_group ga; "
                       "try_files /no-such-file @cfb; }\n"

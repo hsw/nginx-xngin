@@ -2,6 +2,8 @@
 the same status, body, Content-Type and $xngin_reason, however long
 they are."""
 
+import pytest
+
 import stacklib
 
 KB_LOG_FORMAT = "log_format kb '$uri $status cache=$xngin_cache';"
@@ -44,3 +46,53 @@ def test_cached_deny_replays_full_content_type_and_reason(stack):
     assert hit[1].get("Content-Type") == ct
     assert hit[1].get("x-reason") == reason
 
+
+
+# an entry's data is the body plus 4 bytes (the counts of its two empty
+# header op lists): the lookup copies up to 4096 bytes on the stack, more
+# in a second locked round
+@pytest.mark.parametrize("size", [508, 509, 4092, 4093, 12000])
+def test_cached_deny_replays_body_of_any_size(stack, size):
+    body = (b"0123456789abcdef" * (size // 16 + 1))[:size]
+    s = _stack(stack, {"action": "deny", "status": 403,
+                       "body": body.decode(), "cache_ttl": 60})
+    for _ in range(3):
+        st, _, got = s.request("/evil")
+        assert (st, got) == (403, body), (st, len(got))
+    assert _caches(s, 3) == ["miss", "hit", "hit"]
+
+
+@pytest.mark.skipif(not stacklib.HAVE_FAULT,
+                    reason="needs a build with -DXNGIN_FAULT (the fault hook)")
+@pytest.mark.parametrize("size", [1024, 8000])
+@pytest.mark.parametrize("action", ["deny", "allow"])
+def test_cached_entry_copy_nomem(stack, action, size):
+    """no memory for the copy of a cached entry, under and over the
+    lookup's stack buffer: a deny fails closed with 500, an allow goes
+    to the agent again.  The next lookup is a hit"""
+    big = "v" * size
+    if action == "deny":
+        verdict = {"action": "deny", "status": 403, "body": big,
+                   "cache_ttl": 60}
+    else:
+        verdict = {"action": "allow", "res_hdr_set": {"x-big": big},
+                   "cache_ttl": 60}
+    s = stack(agents_rules=[{"default": verdict, "rules": []}],
+              main_extra="xngin_cache_zone vc:1m;",
+              loc_extra="xngin_cache_key $uri;",
+              nginx_env={"XNGIN_FAULT": "cache_tail:1"}).start()
+    ok = 403 if action == "deny" else 200
+
+    def get():
+        st, hdrs, body = s.request("/k")
+        if st == ok:
+            assert (body.decode() if action == "deny"
+                    else hdrs.get("x-big")) == big
+        return st, s.agents[0].fresh_stats()["notifies"]
+
+    assert get() == (ok, 1)
+    assert get() == ((500, 1) if action == "deny" else (200, 2))
+    assert get()[0] == ok
+    assert s.agents[0].fresh_stats()["notifies"] == \
+        (1 if action == "deny" else 2)
+    stacklib.assert_injected(s.error_log(), [("cache_tail", 1)])

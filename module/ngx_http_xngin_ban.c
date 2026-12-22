@@ -291,27 +291,42 @@ ngx_xngin_ban_find(ngx_xngin_ban_store_t *st, uint32_t hash,
 
 
 /* insert keeping the queue sorted by expire ascending — the head is
-   always the soonest to expire.  Scanned from the TAIL: a fresh ban
-   almost always carries the latest expire, so the common case is
-   one comparison instead of an O(N) walk under the shm mutex */
+   always the soonest to expire — and behind the bans of the same
+   expire.  Scanned from both ends at once: a ban that outlasts the
+   others or expires before them is placed in one step, one in between
+   costs the walk to the nearer end, under the shm mutex */
 static void
 ngx_xngin_ban_queue_insert(ngx_xngin_ban_store_t *st,
     ngx_xngin_ban_node_t *n)
 {
-    ngx_queue_t           *q;
+    ngx_queue_t           *h, *t;
     ngx_xngin_ban_node_t  *o;
 
-    for (q = ngx_queue_last(&st->queue);
-         q != ngx_queue_sentinel(&st->queue);
-         q = ngx_queue_prev(q))
-    {
-        o = ngx_queue_data(q, ngx_xngin_ban_node_t, queue);
+    h = ngx_queue_head(&st->queue);
+    t = ngx_queue_last(&st->queue);
+
+    /* both ends look for the same gap, so one of them finds it before
+       either gets to the sentinel: only an empty queue ends the loop */
+    while (h != ngx_queue_sentinel(&st->queue)) {
+
+        o = ngx_queue_data(t, ngx_xngin_ban_node_t, queue);
         if (o->expire <= n->expire) {
-            break;
+            ngx_queue_insert_after(t, &n->queue);
+            return;
         }
+
+        o = ngx_queue_data(h, ngx_xngin_ban_node_t, queue);
+        if (o->expire > n->expire) {
+            /* insert_tail puts the node in front of h */
+            ngx_queue_insert_tail(h, &n->queue);
+            return;
+        }
+
+        t = ngx_queue_prev(t);
+        h = ngx_queue_next(h);
     }
 
-    ngx_queue_insert_after(q, &n->queue);
+    ngx_queue_insert_head(&st->queue, &n->queue);
 }
 
 
@@ -487,6 +502,7 @@ ngx_http_xngin_ban_add(ngx_http_xngin_main_conf_t *mmcf, ngx_uint_t kind,
     uint32_t               hash;
     size_t                 size;
     ngx_uint_t             i, added = 0;
+    time_t                 expire;
     ngx_int_t              rc = NGX_OK;
     u_char                 text[NGX_INET6_ADDRSTRLEN];
     ngx_str_t              shown;
@@ -524,15 +540,20 @@ ngx_http_xngin_ban_add(ngx_http_xngin_main_conf_t *mmcf, ngx_uint_t kind,
 
     ngx_xngin_ban_expire_zone(sh, shpool);
 
+    expire = ngx_time() + (time_t) ttl;
+
     n = ngx_xngin_ban_find(st, hash, key->data, key->len,
                            group->name.data, (uint16_t) group->name.len);
     if (n) {
         /* a re-ban extends, never shortens — an agent racing its own
-           refresh must not weaken an operator's longer ban */
-        n->expire = ngx_max(n->expire,
-                            ngx_time() + (time_t) ttl);
-        ngx_queue_remove(&n->queue);
-        ngx_xngin_ban_queue_insert(st, n);
+           refresh must not weaken an operator's longer ban.  One that
+           does not extend leaves the queue alone: an agent pushes an
+           op on all its conns, so in a shared store most are copies */
+        if (expire > n->expire) {
+            n->expire = expire;
+            ngx_queue_remove(&n->queue);
+            ngx_xngin_ban_queue_insert(st, n);
+        }
         goto done;
     }
 
@@ -573,7 +594,7 @@ ngx_http_xngin_ban_add(ngx_http_xngin_main_conf_t *mmcf, ngx_uint_t kind,
     }
 
     n->node.key = hash;
-    n->expire = ngx_time() + ttl;
+    n->expire = expire;
     n->key_len = (uint16_t) key->len;
     n->group_len = (uint16_t) group->name.len;
     ngx_memcpy(n->data, key->data, key->len);
