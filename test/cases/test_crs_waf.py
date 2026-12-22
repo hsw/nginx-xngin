@@ -379,6 +379,48 @@ def test_truncated_body_denied_only_when_enforced(stack, tmp_path,
     assert _rules(hit) == ["1001"], hit
 
 
+# bodies the engine stops parsing before `q`: over 64 levels, over 4096
+# values, a syntax error
+UNPARSED = {
+    "deep": '{"z":' + "[" * 70 + "]" * 70 + ',"q":"attack"}',
+    "many": '{"z":[' + "1," * 4096 + '1],"q":"attack"}',
+    "syntax": '{"z":1} "q":"attack"',
+}
+
+
+def _doc_body_errors():
+    """body-errors.conf as docs/examples.md gives it"""
+    doc = pathlib.Path(__file__).parents[2] / "docs" / "examples.md"
+    m = re.search(r"^cat > /etc/crs/body-errors\.conf <<'EOF'\n(.*?)^EOF$",
+                  doc.read_text(), re.M | re.S)
+    assert m, "no body-errors.conf in docs/examples.md"
+    return m[1]
+
+
+def test_unparsed_body_denied_by_documented_rules(stack, tmp_path,
+                                                  crs_waf_bin):
+    """a JSON body the engine parses only in part passes a profile that
+    has no rule on REQBODY_ERROR and is denied 400 by the documented
+    body-errors.conf; a whole one gets the rules' own verdict"""
+    conf = tmp_path / "errors.conf"
+    conf.write_text(RULES.format(engine="On").replace("ARGS:q", "ARGS")
+                    + _doc_body_errors())
+    s, ev = _start(stack, tmp_path, crs_waf_bin,
+                   extra=("--profile", f"errors={conf}"),
+                   blocks="""location /errors/ { xngin_enable on;
+        xngin_group waf; xngin_var waf_profile "errors";
+        xngin_body_inspect on; proxy_pass http://backend; }
+""")
+    js = {"Content-Type": "application/json"}
+    assert _req(s, "/errors/", "POST", js, '{"z":1}')[0] == 200
+    assert _req(s, "/errors/", "POST", js, '{"q":"attack"}')[0] == 403
+    for name, body in UNPARSED.items():
+        assert _req(s, "/", "POST", js, body)[0] == 200, name
+        assert _req(s, "/errors/", "POST", js, body)[0] == 400, name
+    recs = _settled(ev, 1 + len(UNPARSED))
+    assert [_rules(t) for t in recs[1:]] == [["200002"]] * len(UNPARSED)
+
+
 @pytest.mark.parametrize("decode", [True, False],
                          ids=["decode", "wire-bytes"])
 def test_coded_request_body(stack, tmp_path, crs_waf_bin, decode):

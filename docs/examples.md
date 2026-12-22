@@ -267,10 +267,28 @@ KVL — config-bound, so the client cannot spoof it (see
 git clone https://github.com/coreruleset/coreruleset /etc/crs/coreruleset
 cp /etc/crs/coreruleset/crs-setup.conf.example /etc/crs/coreruleset/crs-setup.conf
 
+# a body the engine could not parse whole: from ModSecurity's
+# modsecurity.conf-recommended, CRS does not ship these
+cat > /etc/crs/body-errors.conf <<'EOF'
+SecRule REQBODY_ERROR "!@eq 0" \
+    "id:200002,phase:2,t:none,log,deny,status:400,\
+msg:'Failed to parse request body',severity:2"
+SecRule MULTIPART_STRICT_ERROR "!@eq 0" \
+    "id:200003,phase:2,t:none,log,deny,status:400,\
+msg:'Multipart request body failed strict validation',severity:2"
+SecRule MULTIPART_UNMATCHED_BOUNDARY "@eq 1" \
+    "id:200004,phase:2,t:none,log,deny,status:400,\
+msg:'Multipart parser detected a possible unmatched boundary',severity:2"
+SecRule &ARGS "@ge 1000" \
+    "id:200007,phase:2,t:none,log,deny,status:400,\
+msg:'Too many request arguments',severity:2"
+EOF
+
 cat > /etc/crs/storefront.conf <<'EOF'
 SecRuleEngine On
 SecRequestBodyAccess On
 Include /etc/crs/coreruleset/crs-setup.conf
+Include /etc/crs/body-errors.conf
 Include /etc/crs/coreruleset/rules/*.conf
 SecRuleRemoveById 942100                        # tuned out for this vhost
 EOF
@@ -279,6 +297,7 @@ cat > /etc/crs/api-strict.conf <<'EOF'
 SecRuleEngine On
 SecRequestBodyAccess On
 Include /etc/crs/coreruleset/crs-setup.conf
+Include /etc/crs/body-errors.conf
 Include /etc/crs/coreruleset/rules/*.conf
 # strict-sibling rules + per-tenant exclusions go here
 EOF
@@ -317,6 +336,24 @@ Notes:
   `location /upload`.
 - Phase-1 rules (protocol enforcement, request-header rules) can deny
   at NOTIFY time — before the client body finishes uploading.
+- Keep `body-errors.conf` in every profile that inspects bodies. The
+  engine stops parsing a JSON body at 64 levels or 4096 values, an XML
+  one at 4096 values, and any body at a syntax error; it then sets
+  `REQBODY_ERROR` and runs phase 2 on what it has. No CRS rule reads
+  that variable, so without 200002 a body with its payload past that
+  point is allowed. 200002 and 200007 also refuse legitimate bodies
+  that large: exclude them by path for a bulk endpoint. Including the
+  whole `modsecurity.conf-recommended` works too, but it sets
+  `SecRuleEngine DetectionOnly` and a `SecResponseBodyMimeType` without
+  JSON: put it first and set both again after it.
+- Set `SecRequestBodyLimitAction` with `SecRequestBodyLimit` (and the
+  `SecResponseBodyLimit` pair alike): without an action a body over the
+  limit is dropped and allowed uninspected.
+- Rules cost CPU by body size: a 64 KB form of binary data takes on the
+  order of 100 ms with stock CRS, over the default `xngin_timeout` of
+  50 ms. Where clients may post bodies, keep `xngin_body_max` as small
+  as the application allows, put `limit_req` in front and size the
+  agent's cores for the largest body.
 - `--default-profile` picks the ruleset when no `waf_profile` var
   arrives; without one an untagged request is denied 500 (fail-closed).
   A var naming an unloaded profile is denied 500 likewise.
