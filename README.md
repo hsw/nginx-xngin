@@ -201,6 +201,7 @@ func main() {
 			v.Vars = map[string]string{"score": "0"} // → $xngin_score
 			return v, nil
 		}),
+		Logger: log.Default(), // nil: accept errors and panics are not logged
 	}
 	log.Fatal(srv.ListenAndServe("unix:/run/xngin/waf.sock"))
 }
