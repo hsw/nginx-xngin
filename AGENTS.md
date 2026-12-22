@@ -1270,7 +1270,8 @@ Local cell repro: `docker run --rm -v $PWD:/src:ro -v /tmp/out:/out
   streams, control (`abuild-tar --cut`) then data (`abuild-tar --hash`),
   and `datahash` in `.PKGINFO`; one plain tar.gz is refused as "BAD
   signature". `abuild-tar --hash` without `--cut` exits 1 even on
-  success (it treats the end of its input as an error).
+  success (it treats the end of its input as an error). `apk mkpkg`
+  keeps only the last `--info depends:`: pass one space-separated value.
 - Alpine `nginx -V` replay fails on `--with-file-aio` (probe can't run
   in-container) — when the distro build is `--with-compat`, fall back
   to the canonical compat configure; the signature is fixed per

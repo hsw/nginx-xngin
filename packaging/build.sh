@@ -503,6 +503,7 @@ mod_dep() {
     case "$FAMILY:$1" in
         deb:ngx_stream_ssl_fingerprint_preread_module) echo "libnginx-mod-stream" ;;
         rpm:ngx_stream_ssl_fingerprint_preread_module) echo "nginx-mod-stream" ;;
+        apk:ngx_stream_ssl_fingerprint_preread_module) echo "nginx-mod-stream" ;;
     esac
 }
 
@@ -600,10 +601,10 @@ EOF
                 # $TARGET: Alpine releases can ship the same nginx version
                 # with incompatible module signatures (3.22 and 3.23)
                 out="$OUT/${pkg}-${VD}-r0.${TARGET}.${APKARCH}.apk"
-                local depargs=(--info "depends:nginx~=$VD")
-                [ -n "$xdep" ] && depargs+=(--info "depends:$xdep")
+                # one value: of a repeated depends: mkpkg keeps the last
+                local deps="nginx~=$VD${xdep:+ $xdep}"
                 while IFS= read -r cp; do
-                    depargs+=(--info "depends:!$cp")
+                    deps+=" !$cp"
                 done < <(mod_conflicts "$base")
                 if apk --version | grep -q "apk-tools 3"; then
                     # apk3 (alpine >= 3.23): native package builder
@@ -613,7 +614,7 @@ EOF
                         --info description:"xngin $base dynamic module for nginx" \
                         --info license:"Apache-2.0 AND LicenseRef-Commons-Clause" \
                         --info url:https://github.com/ne4u/nginx-xngin \
-                        "${depargs[@]}" || die "apk mkpkg $pkg"
+                        --info depends:"$deps" || die "apk mkpkg $pkg"
                 else
                     # apk2 (alpine 3.22): two concatenated gzip streams, as
                     # abuild writes them: the control tar without its
@@ -685,7 +686,10 @@ install_check() {  # $1 = fp|xngin; reads PACKAGED
     case "$FAMILY" in
         deb) dpkg -i "${files[@]}" ;;
         rpm) rpm -i "${files[@]}" ;;
-        apk) apk add --allow-untrusted "${files[@]}" ;;
+        apk)
+            # must come back as a dependency of the stream fp package
+            apk del -q nginx-mod-stream || true
+            apk add --allow-untrusted "${files[@]}" ;;
     esac || die "package install failed ($1)"
 
     for stage in "${stages[@]}"; do
