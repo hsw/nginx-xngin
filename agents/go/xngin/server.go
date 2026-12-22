@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"os"
 	"runtime/debug"
 	"strings"
 	"sync"
@@ -418,14 +419,19 @@ const acceptPause = 100 * time.Millisecond
 // the error that ended it. A temporary accept error (one whose
 // Temporary method says so, as EMFILE and ENFILE do) does not end it:
 // the first of a run is logged, and Serve waits 100 ms before the next
-// accept, as net/http does. Any other error is returned.
+// accept, as net/http does. That log line is the only sign of it: with
+// a nil Logger an agent out of descriptors stops taking conns silently.
+// Any other error is returned, and so is os.ErrDeadlineExceeded (a
+// listener past its SetDeadline): it calls itself temporary, but every
+// later accept fails the same way.
 func (s *Server) Serve(l net.Listener) error {
 	failing := false
 	for {
 		c, err := l.Accept()
 		if err != nil {
 			var t interface{ Temporary() bool }
-			if errors.Is(err, net.ErrClosed) || !errors.As(err, &t) || !t.Temporary() {
+			if errors.Is(err, net.ErrClosed) || errors.Is(err, os.ErrDeadlineExceeded) ||
+				!errors.As(err, &t) || !t.Temporary() {
 				return err
 			}
 			if !failing && s.Logger != nil {
@@ -441,23 +447,44 @@ func (s *Server) Serve(l net.Listener) error {
 }
 
 // ListenAndServe is a convenience for "unix:/path", "tcp:port" or
-// "tcp:host:port" listen addresses.
+// "tcp:host:port" listen addresses ("tcp:" may be left out). A port
+// with no host listens on every address, IPv6 included (the Rust SDK:
+// 0.0.0.0, IPv4 only). ListenAndServe returns the error of the listen,
+// or the one that ended Serve with the listener closed: the caller may
+// call it again.
+//
+// A stale socket at a "unix:" path (left by an earlier run: a connect
+// to it is refused) is removed before binding. A socket a server still
+// accepts on, or anything else there, a symlink included, is left alone
+// and ListenAndServe returns an error naming the path: EADDRINUSE, or
+// that of the check itself (EACCES for a socket it may not connect to).
+// A path starting with "@" or NUL is a Linux abstract address and is
+// bound as is.
+//
+// Limits: two servers starting at once on the same stale path can still
+// race (there is no lock file), so run one instance per path. On macOS
+// and FreeBSD a live socket whose accept backlog is full refuses a
+// connect too, and looks stale there; Linux fails that connect with
+// EAGAIN, which counts as in use. On Windows a stale socket is not
+// recognized and stays: remove it before the start.
 func (s *Server) ListenAndServe(addr string) error {
 	var (
 		l   net.Listener
 		err error
 	)
-	switch {
-	case strings.HasPrefix(addr, "unix:"):
-		l, err = net.Listen("unix", addr[5:])
-	case strings.HasPrefix(addr, "tcp:"):
-		l, err = net.Listen("tcp", addr[4:])
-	default:
-		l, err = net.Listen("tcp", addr)
+	if path, ok := strings.CutPrefix(addr, "unix:"); ok {
+		l, err = listenUnix(path)
+	} else {
+		a := strings.TrimPrefix(addr, "tcp:")
+		if !strings.Contains(a, ":") {
+			a = ":" + a
+		}
+		l, err = net.Listen("tcp", a)
 	}
 	if err != nil {
 		return err
 	}
+	defer l.Close()
 	return s.Serve(l)
 }
 
