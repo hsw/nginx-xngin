@@ -679,6 +679,18 @@ ngx_ssl_fp_quic_tp_parse(ngx_connection_t *c, ngx_ssl_fp_hello_t *h,
     if (h->quic_tp_seen) {
         return;
     }
+
+#if (NGX_QUIC)
+    /* h lives on the SESSION ssl's app_data — an h3 stream conn's pool
+       dies with the stream (a 0-RTT request parses before the client's
+       Finished), so allocs must go to the parent conn's pool */
+    if (c->quic) {
+        c = ((ngx_quic_stream_t *) c->quic)->parent;
+    }
+#endif
+    if (c == NULL || c->pool == NULL) {
+        return;
+    }
     h->quic_tp_seen = 1;
 
     if (copy) {
