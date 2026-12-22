@@ -1,4 +1,5 @@
 #include "ngx_http_xngin_module.h"
+#include "ngx_http_xngin_quic.h"
 
 
 static void *ngx_http_xngin_create_main_conf(ngx_conf_t *cf);
@@ -3900,7 +3901,7 @@ ngx_http_xngin_client_gone(ngx_http_request_t *r)
     }
 #endif
 
-#if (NGX_HTTP_V3)
+#if (XNGIN_QUIC)
     if (c->quic) {
         return 0;
     }
