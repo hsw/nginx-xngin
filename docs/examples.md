@@ -348,10 +348,20 @@ Notes:
   inspected only up to the limit. 200004 is the permissive form
   ModSecurity recommends: a stray boundary-like line followed by a
   valid delimiter passes it.
-- Including the whole `modsecurity.conf-recommended` works too, but it
-  sets `SecRuleEngine DetectionOnly` and a `SecResponseBodyMimeType`
-  without JSON: put it first, then set the engine mode again and add
-  your response types after it.
+- Stock CRS scores every request `Content-Encoding` (920450). In a
+  profile that allows it, start the agent with `--decode-request-body`:
+  without it 200002 refuses a compressed JSON or multipart body, and a
+  compressed form or XML body can pass uninspected.
+- Including the whole `modsecurity.conf-recommended` works too. Copy
+  ModSecurity's `unicode.mapping` next to it: the profile does not load
+  if the engine does not find that file. Put the include first and
+  override after it what does not suit. It sets `SecRuleEngine
+  DetectionOnly`, a `SecResponseBodyMimeType` without JSON (a later one
+  adds types), and `SecResponseBodyLimit 524288` with `ProcessPartial`:
+  the rules do not see a decoded response body past 512 KiB
+  (`SecResponseBodyLimit 0` lifts that). The module's own cap comes
+  first: a response over `xngin_res_body_max` (64k by default, wire
+  bytes) passes uninspected unless `xngin_res_oversize fail` is set.
 - Set `SecRequestBodyLimitAction` with `SecRequestBodyLimit` (and the
   `SecResponseBodyLimit` pair alike): without an action a body over the
   limit is dropped and allowed uninspected.
