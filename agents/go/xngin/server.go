@@ -244,6 +244,18 @@ func anyMap(m map[string]string) map[string]Value {
 // up. The engine applies that verdict as any other: an async request
 // inspection only logs it, and a response tap only stops its copy.
 // Goroutines a handler starts itself are not covered.
+//
+// ctx is cancelled by an ABORT, when the conn ends, and once the verdict
+// is out. The engine aborts a blocking stream when xngin_timeout runs
+// out or the request ends, an async request only if it is still open at
+// xngin_timeout or ends mid-body, a response tap only before its LAST;
+// with no ABORT ctx stays live. A running handler cannot be stopped: one
+// that works long should watch ctx. Once the SDK has read the ABORT
+// (late, when short of CPU), a handler not yet started is skipped, and
+// what a running one returns is dropped, an error not even logged; a
+// panic is logged but not answered. The end of the conn skips no
+// handler of a stream that arrived whole. Work that must finish anyway
+// (an audit write) needs context.WithoutCancel(ctx).
 type Handler interface {
 	Handle(ctx context.Context, req *Request) (*Verdict, error)
 }
@@ -257,6 +269,10 @@ type Handler interface {
 // accumulating BODY frames and calls Handle at LAST, as today.
 // req.Body is always empty at this point. It also fires for a response
 // tap with a body, where a non-nil verdict stops the engine's copy.
+// ctx and an ABORT work as for Handle, but xngin_timeout does not run
+// while the body still streams to the agent, so a slow EarlyVerdict is
+// not aborted for it before the body has ended. An ABORT read while
+// EarlyVerdict runs also skips Handle.
 type EarlyHandler interface {
 	EarlyVerdict(ctx context.Context, req *Request) (*Verdict, error)
 }
@@ -461,16 +477,126 @@ func (s *Server) ListenAndServe(addr string) error {
 	return s.Serve(l)
 }
 
+// connStreams is what a conn's read loop shares with its stream tasks.
+type connStreams struct {
+	mu   sync.Mutex
+	open map[uint64]*streamState // by sid: what an ABORT can still end
+	wg   sync.WaitGroup          // stream tasks not yet released
+}
+
+func newConnStreams() *connStreams {
+	return &connStreams{open: map[uint64]*streamState{}}
+}
+
+// add opens st on its sid and takes the place in wg that its release
+// gives back. A sid reused while open: nobody waits for the stream it
+// replaces.
+func (c *connStreams) add(st *streamState) {
+	c.wg.Add(1)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if old := c.open[st.sid]; old != nil {
+		old.cancel()
+	}
+	c.open[st.sid] = st
+}
+
+// end ends the stream open on sid, if any: it gets no answer, and its
+// later BODY frames find no stream and are dropped.
+func (c *connStreams) end(sid uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if st := c.open[sid]; st != nil {
+		delete(c.open, sid)
+		st.cancel()
+	}
+}
+
+// body takes one BODY frame for the stream open on sid, if any. After
+// LAST the body is the handler's: later frames are dropped.
+func (c *connStreams) body(sid uint64, payload []byte, flags uint32) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	st := c.open[sid]
+	if st == nil || st.bodyDone {
+		return
+	}
+	st.body = append(st.body, payload...)
+	if flags&FlagBodyLast != 0 {
+		st.bodyDone = true
+		st.trunc = st.trunc || flags&FlagBodyTruncated != 0
+		close(st.done)
+	}
+}
+
 type streamState struct {
+	conn     *connStreams
+	sid      uint64
 	req      *Request
 	ctx      context.Context
 	cancel   context.CancelFunc
+	hasBody  bool
 	body     []byte // raw accumulation; lands in req.Body at LAST
 	trunc    bool
-	bodyDone bool          // LAST seen: body is now read-only
+	bodyDone bool          // LAST seen or no body: body is read-only
 	done     chan struct{} // closed at LAST; wakes the stream task
-	decided  bool          // early verdict sent; BODY is ignored
+	taken    bool          // take succeeded (stream task's own)
 	answered bool          // verdict queued (stream task's own)
+}
+
+// release gives back what add took and ends st's context, on every way
+// out of the stream task: the context is a child of the conn's and
+// would stay registered until the conn ends.
+func (st *streamState) release() {
+	st.cancel()
+	st.conn.wg.Done()
+}
+
+// newStream is the state of a stream just opened by a NOTIFY. Without a
+// body its bodyDone is set from the start: the stream stays in the map
+// while Handle runs, and stray BODY frames must not pile up in it.
+func newStream(connCtx context.Context, conn *connStreams, sid uint64,
+	req *Request, hasBody bool) *streamState {
+	ctx, cancel := context.WithCancel(connCtx)
+	return &streamState{
+		conn:     conn,
+		sid:      sid,
+		req:      req,
+		ctx:      ctx,
+		cancel:   cancel,
+		hasBody:  hasBody,
+		bodyDone: !hasBody,
+		done:     make(chan struct{}),
+	}
+}
+
+// take removes st from the conn's streams and reports whether it was
+// still there: only then may the stream task answer it. False means the
+// engine ended the stream, by an ABORT or by a new NOTIFY on its sid,
+// whose entry stays. An ABORT that comes after take finds nothing: the
+// verdict goes out, and the engine ignores it.
+func (st *streamState) take() bool {
+	c := st.conn
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.open[st.sid] != st {
+		return false
+	}
+	delete(c.open, st.sid)
+	st.taken = true
+	return true
+}
+
+// ended reports whether the engine ended the stream: then no callback
+// starts for it. A ctx cancelled by the end of the conn does not count:
+// an async request or a tap received by then still goes to its handler.
+func (st *streamState) ended() bool {
+	if st.ctx.Err() == nil {
+		return false // spares the lock: what ends a stream cancels it
+	}
+	st.conn.mu.Lock()
+	defer st.conn.mu.Unlock()
+	return st.conn.open[st.sid] != st
 }
 
 // marshalPool recycles VERDICT/PONG/HELLO wire buffers: the writer
@@ -755,18 +881,14 @@ func (s *Server) serveConn(c net.Conn) {
 
 	connCtx, connCancel := context.WithCancel(context.Background())
 
-	var (
-		streams = map[uint64]*streamState{}
-		mu      sync.Mutex
-		wg      sync.WaitGroup
-	)
+	streams := newConnStreams()
 	wq := newWriteQueue(c)
 	wq.sendCap.Store(min(DefaultMaxFrame, maxFrame))
 
 	// teardown order: cancel handlers -> stop writer -> wait for stream
 	// goroutines -> close the socket. Defers run LIFO, so they are
 	// listed in reverse.
-	defer wg.Wait()
+	defer streams.wg.Wait()
 	defer wq.close()
 	defer connCancel()
 	defer func() {
@@ -827,26 +949,10 @@ func (s *Server) serveConn(c net.Conn) {
 					SID: fr.sid, FID: fr.fid, Payload: fr.payload}))
 
 			case FrameAbort:
-				mu.Lock()
-				if st := streams[fr.sid]; st != nil {
-					delete(streams, fr.sid)
-					st.cancel()
-				}
-				mu.Unlock()
+				streams.end(fr.sid)
 
 			case FrameBody:
-				mu.Lock()
-				st := streams[fr.sid]
-				if st != nil && !st.decided && !st.bodyDone {
-					st.body = append(st.body, fr.payload...)
-					if fr.flags&FlagBodyLast != 0 {
-						st.bodyDone = true
-						st.trunc = st.trunc ||
-							fr.flags&FlagBodyTruncated != 0
-						close(st.done)
-					}
-				}
-				mu.Unlock()
+				streams.body(fr.sid, fr.payload, fr.flags)
 
 			case FrameNotify:
 				req, err := parseNotify(fr.payload)
@@ -861,20 +967,10 @@ func (s *Server) serveConn(c net.Conn) {
 				}
 				req.Async = fr.flags&FlagNotifyAsync != 0
 				req.FullBody = fr.flags&FlagNotifyFullBody != 0
-				ctx, cancel := context.WithCancel(connCtx)
-				st := &streamState{
-					req:    req,
-					ctx:    ctx,
-					cancel: cancel,
-					done:   make(chan struct{}),
-				}
-				mu.Lock()
-				streams[fr.sid] = st
-				mu.Unlock()
-				wg.Add(1)
-				go s.streamTask(st, fr.sid,
-					fr.flags&FlagNotifyHasBody != 0, early,
-					wq, &wg, &mu, streams)
+				hasBody := fr.flags&FlagNotifyHasBody != 0
+				st := newStream(connCtx, streams, fr.sid, req, hasBody)
+				streams.add(st)
+				go s.streamTask(st, early, wq)
 
 			case FrameDiscon:
 				return
@@ -891,10 +987,11 @@ func (s *Server) serveConn(c net.Conn) {
 // streamTask runs one stream to a verdict: the optional early callback
 // first, then (when the request has a body) the wait for LAST, then
 // Handle — all off the read loop so a slow handler stalls only its own
-// stream.
-func (s *Server) streamTask(st *streamState, sid uint64, hasBody bool,
-	early EarlyHandler, wq *writeQueue, wg *sync.WaitGroup,
-	mu *sync.Mutex, streams map[uint64]*streamState) {
+// stream. The stream stays in the map until take, so an ABORT cancels
+// the context of a running callback; an aborted stream gets no verdict,
+// whatever its callback does.
+func (s *Server) streamTask(st *streamState, early EarlyHandler,
+	wq *writeQueue) {
 	// finished is set once runStream returned, its verdict (if any)
 	// sent. Anything else is a callback that panicked or called
 	// runtime.Goexit: that fails only this stream, answered like a
@@ -908,19 +1005,13 @@ func (s *Server) streamTask(st *streamState, sid uint64, hasBody bool,
 		// runtime.Goexit (logOversize recovers a panic). A second
 		// verdict for the sid would follow the first.
 		if finished || st.answered {
-			// release the stream's context: it is a child of the
-			// conn's, and an uncancelled child stays registered until
-			// the conn ends
-			st.cancel()
-			wg.Done()
+			st.release()
 			return
 		}
 		r := recover()
-		mu.Lock()
-		if streams[sid] == st {
-			delete(streams, sid)
-		}
-		mu.Unlock()
+		// taken: a Logger called on the way to the verdict did not
+		// return; the stream still needs its answer
+		answer := st.taken || st.take()
 		// answer and release the stream before logging: a slow Logger
 		// must hold back neither the verdict nor the handler's context
 		// nor serveConn's teardown. The panicking frames stay on the
@@ -928,11 +1019,10 @@ func (s *Server) streamTask(st *streamState, sid uint64, hasBody bool,
 		// release is deferred around the send: a conn Write that calls
 		// runtime.Goexit ends this goroutine inside it.
 		func() {
-			defer func() {
-				st.cancel()
-				wg.Done()
-			}()
-			s.sendVerdict(wq, sid, st.req, agentError())
+			defer st.release()
+			if answer {
+				s.sendVerdict(wq, st.sid, st.req, agentError())
+			}
 		}()
 		if s.Logger == nil {
 			// panicText may call the panic value's Error method: not
@@ -940,75 +1030,86 @@ func (s *Server) streamTask(st *streamState, sid uint64, hasBody bool,
 			return
 		}
 		if r != nil {
-			s.logPanic("xngin: sid %d: panic: %s", sid, panicText(r))
+			s.logPanic("xngin: sid %d: panic: %s", st.sid, panicText(r))
 		} else {
 			// runtime.Goexit, or panic(nil) under GODEBUG=panicnil=1
 			s.logPanic("xngin: sid %d: callback did not return "+
-				"(runtime.Goexit or nil panic)", sid)
+				"(runtime.Goexit or nil panic)", st.sid)
 		}
 	}()
 
-	s.runStream(st, sid, hasBody, early, wq, mu, streams)
+	s.runStream(st, early, wq)
 	finished = true
 }
 
 // runStream is streamTask's work. Nothing but the verdict's own log
 // line may run after a verdict is sent: streamTask answers a stream
 // whose runStream did not return, unless answer marked it answered.
-func (s *Server) runStream(st *streamState, sid uint64, hasBody bool,
-	early EarlyHandler, wq *writeQueue, mu *sync.Mutex,
-	streams map[uint64]*streamState) {
-	if hasBody {
-		if early != nil {
+// Every verdict goes out after a successful take, and only then. A
+// stream the engine ended starts no callback.
+func (s *Server) runStream(st *streamState, early EarlyHandler,
+	wq *writeQueue) {
+	if st.hasBody {
+		if early != nil && !st.ended() {
 			v, err := early.EarlyVerdict(st.ctx, st.req)
-			if err != nil {
-				if s.Logger != nil {
-					s.Logger.Printf("xngin: early handler error: %v", err)
+			if v != nil || err != nil {
+				if !st.take() {
+					return
 				}
-				v = agentError()
-			}
-			if v != nil {
-				mu.Lock()
-				st.decided = true
-				delete(streams, sid)
-				mu.Unlock()
-				s.answer(st, wq, sid, v)
+				if err != nil {
+					s.logError(st, "early handler", err)
+					v = agentError()
+				}
+				s.answer(st, wq, v)
 				return
 			}
 		}
 		select {
 		case <-st.done:
 		case <-st.ctx.Done():
-			mu.Lock()
-			delete(streams, sid)
-			mu.Unlock()
-			return
+			select {
+			case <-st.done: // the conn ended, but the body is whole
+			default:
+				return
+			}
 		}
-		mu.Lock()
+		st.conn.mu.Lock()
 		st.req.Body = st.body
 		st.req.BodyTruncated = st.req.BodyTruncated || st.trunc
-		mu.Unlock()
+		st.conn.mu.Unlock()
 	}
-	s.handleStream(st, sid, wq, mu, streams)
+	s.handleStream(st, wq)
 }
 
-func (s *Server) handleStream(st *streamState, sid uint64,
-	wq *writeQueue, mu *sync.Mutex, streams map[uint64]*streamState) {
-	mu.Lock()
-	delete(streams, sid)
-	mu.Unlock()
-
+func (s *Server) handleStream(st *streamState, wq *writeQueue) {
+	if st.ended() {
+		return
+	}
 	v, err := s.Handler.Handle(st.ctx, st.req)
+	if !st.take() {
+		return
+	}
 	if err != nil {
-		if s.Logger != nil {
-			s.Logger.Printf("xngin: handler error: %v", err)
-		}
+		s.logError(st, "handler", err)
 		v = agentError()
 	}
 	if v == nil {
 		v = Allow()
 	}
-	s.answer(st, wq, sid, v)
+	s.answer(st, wq, v)
+}
+
+// logError logs the error a callback of st returned, unless it is only
+// ctx.Err() after the conn ended: a lost conn would log a line for every
+// stream open on it.
+func (s *Server) logError(st *streamState, callback string, err error) {
+	if s.Logger == nil {
+		return
+	}
+	if end := st.ctx.Err(); end != nil && errors.Is(err, end) {
+		return
+	}
+	s.Logger.Printf("xngin: %s error: %v", callback, err)
 }
 
 // ControlOp is an agent-pushed engine control action (CONTROL frame,
@@ -1153,9 +1254,8 @@ func (s *Server) sendVerdict(wq *writeQueue, sid uint64, req *Request,
 // the verdict is queued, before the log, so a Logger that calls
 // runtime.Goexit does not get the stream a second verdict from
 // streamTask.
-func (s *Server) answer(st *streamState, wq *writeQueue, sid uint64,
-	v *Verdict) {
-	line := s.queueVerdict(wq, sid, st.req, v)
+func (s *Server) answer(st *streamState, wq *writeQueue, v *Verdict) {
+	line := s.queueVerdict(wq, st.sid, st.req, v)
 	st.answered = true
 	s.logOversize(line)
 }
