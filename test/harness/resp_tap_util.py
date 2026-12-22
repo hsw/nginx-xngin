@@ -1,7 +1,8 @@
 """Helpers for the async response tap tests: a scriptable HTTP/1.1
 backend (Content-Length, chunked or close-delimited bodies, optional
 mid-body stall/close), stub-stats polling, the /status group view, how
-many file bytes the nginx worker read, and a strict parser of the
+many file bytes the nginx worker read, its CPU time and resident memory
+(and whether ASan makes the latter useless), and a strict parser of the
 Prometheus text format."""
 
 import functools
@@ -244,9 +245,9 @@ def no_alerts(s, crit=False):
     assert not lines, lines
 
 
-# the engine closed an agent conn whose stream's ABORT it could not
-# queue (conn_reset)
-CONN_RESET = "conn reset: a stream could not be ended"
+# the engine closed an agent conn: no memory to queue a stream's ABORT,
+# or to keep a frame whose request ended (conn_reset)
+CONN_RESET = "conn reset: no memory for its send queue"
 
 
 def conn_streams(s, name="waf"):
@@ -304,7 +305,8 @@ def raw_get(port, path, method="GET", headers=None, timeout=5):
 
 
 def group_stat(s, name="waf"):
-    """one agent group from the stack's `location = /status` endpoint"""
+    """one agent group from `location = /status`, which the test has to
+    configure (frame_agent.group_status needs no location)"""
     st, _, body = s.request("/status")
     assert st == 200
     return next(g for g in json.loads(body)["groups"] if g["name"] == name)
@@ -371,6 +373,39 @@ def worker_rchar(s):
     except (OSError, ValueError):
         pass
     pytest.skip("/proc/<pid>/io not readable")
+
+
+def worker_cpu(s):
+    """CPU seconds the nginx worker has used so far (user and system),
+    in clock ticks of 10 ms.  The test is skipped without a readable
+    procfs"""
+    pid = worker_pid(s)
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            stat = f.read()
+    except OSError:
+        pytest.skip("/proc/<pid>/stat not readable")
+    utime, stime = stat[stat.rindex(")") + 2:].split()[11:13]
+    return (int(utime) + int(stime)) / os.sysconf("SC_CLK_TCK")
+
+
+def rss_kib(pid):
+    """resident memory of a process, KiB"""
+    with open(f"/proc/{pid}/status") as f:
+        for line in f:
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1])
+    raise AssertionError("no VmRSS")
+
+
+def has_asan(pid):
+    """a sanitizer runtime in the process (libasan, libclang_rt.asan, or
+    linked in statically)"""
+    with open(f"/proc/{pid}/maps") as f:
+        if "asan" in f.read():
+            return True
+    with open(f"/proc/{pid}/exe", "rb") as f:
+        return b"__asan_init" in f.read()
 
 
 _READ_RE = re.compile(r" (thread )?read: (\d+), (\w+), (\d+), (\d+)$")

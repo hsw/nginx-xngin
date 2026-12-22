@@ -1,21 +1,28 @@
 """An agent conn that fails while two subrequests of one page wait on it,
 and the first one's failure tears the page down.
 
-The stream table probes linearly from home slot sid / 2 (mod the table
-size: 8 for max_streams 4). The conn's first stream (sid 1, home 0)
-stays open, 7 short requests take sids 3..15, and the page's two SSI
-includes then get sids 17 (home 0, so slot 1) and 19 (home 1, so slot
-2). When the agent dies, the conn fails its streams in slot order. The
-first include fails close, finds its client gone, and ends the page
-with 499: the terminate runs the cleanup of the second include, whose
-delete probes from slot 1. That slot was already cleared, and frees the
-page's pool while the second include's slot still points at its ctx.
+The stream table (8 slots for max_streams 4) probes linearly from a
+stream's home slot, a hash of its id. Sid 3 stays open in slot 4, short
+requests take the ids up to 33, and the page's SSI includes get sids 35
+(home 4, so slot 5), 37 (answered, its slot is free again) and 39 (home
+5, so slot 6). When the agent dies, the conn fails its streams in slot order.
+The first include fails close, finds its client gone, and ends the page
+with 499: the terminate runs the cleanup of the last include, whose
+delete probes from slot 5. An engine that had just cleared that slot in
+place would stop there and free the page's pool while slot 6 still
+points at the include's ctx.
+
+The ids are picked for the slots they get: with another hash the test
+would pass without testing anything. So it checks the slots, which a
+--with-debug build logs.
 """
 
+import re
 import socket
 import threading
 import time
 
+import stacklib
 from stacklib import poll
 
 
@@ -24,6 +31,13 @@ ROOT_RULES = {
     "rules": [{"match": {"uri_contains": "/wait/"},
                "behavior": {"drop": True}}],
 }
+
+
+def _slots(s):
+    """{sid: (home slot, slot)} of every stream the engine opened"""
+    return {int(sid): (int(home), int(slot)) for sid, home, slot in
+            re.findall(r"xngin: stream (\d+) home (\d+) slot (\d+)",
+                       s.error_log())}
 
 
 def _notifies(s):
@@ -41,7 +55,8 @@ def test_conn_fail_tears_down_sibling_subrequest(stack, tmp_path):
     (www / "wait").mkdir()
     (www / "page" / "p.html").write_text(
         'A <!--# include virtual="/wait/one.html" --> B '
-        '<!--# include virtual="/wait/two.html" --> C\n')
+        '<!--# include virtual="/mid.html" --> C '
+        '<!--# include virtual="/wait/two.html" --> D\n')
     (www / "wait" / "one.html").write_text("ONE")
     (www / "wait" / "two.html").write_text("TWO")
     (www / "wait" / "first.html").write_text("FIRST")
@@ -49,10 +64,15 @@ def test_conn_fail_tears_down_sibling_subrequest(stack, tmp_path):
            f"location /wait/ {{ xngin_enable on; xngin_group waf; "
            f"xngin_timeout 30s; xngin_fail close; root {www}; }}\n")
     s = stack(agents_rules=[ROOT_RULES], loc_blocks=loc,
-              group_extra="max_streams 4;").start()
+              group_extra="max_streams 4;",
+              loglevel="debug" if stacklib.HAVE_DEBUG else "warn").start()
     workers = s.worker_pids()
 
-    # sid 1: a main request whose verdict never comes
+    # sid 1: answered at once, its slot is free again
+    assert s.request("/")[0] == 200
+    _wait_notifies(s, 1)
+
+    # sid 3: a main request whose verdict never comes
     first = {}
 
     def wait_first():
@@ -60,19 +80,26 @@ def test_conn_fail_tears_down_sibling_subrequest(stack, tmp_path):
 
     t = threading.Thread(target=wait_first, daemon=True)
     t.start()
-    _wait_notifies(s, 1)
+    _wait_notifies(s, 2)
 
-    # sids 3..15: answered at once, their slots are free again
-    for _ in range(7):
+    # sids 5..33
+    for _ in range(15):
         assert s.request("/")[0] == 200
-    _wait_notifies(s, 8)
+    _wait_notifies(s, 17)
 
-    # sids 17 and 19: the page's includes, both left waiting
+    # sids 35, 37 and 39: the page's includes; 35 and 39 are left waiting
     page = socket.create_connection(("127.0.0.1", s.listen_port))
     page.sendall(b"GET /page/p.html HTTP/1.1\r\nHost: x\r\n\r\n")
-    _wait_notifies(s, 10)
+    _wait_notifies(s, 20)
     # the layout above holds only if no other stream took a sid
-    assert s.agents[0].fresh_stats()["notifies"] == 10
+    assert s.agents[0].fresh_stats()["notifies"] == 20
+    conn = poll(lambda: s.status()["groups"][0]["agents"][0]["conns"][0],
+                lambda c: c["streams"] == 3, 5.0)
+    assert conn["streams"] == 3, conn
+    if stacklib.HAVE_DEBUG:
+        slots = _slots(s)
+        assert (slots[3], slots[35], slots[39]) == \
+            ((4, 4), (4, 5), (5, 6)), slots
 
     # the page's client leaves; a waiting subrequest does not read, so
     # only the conn failure finds out

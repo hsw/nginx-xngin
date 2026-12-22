@@ -15,6 +15,7 @@ import pytest
 import ja4
 import stacklib
 from ja4 import build_ch, u16s
+from resp_tap_util import has_asan, rss_kib
 
 ALLOW = {"default": {"action": "allow"}, "rules": []}
 
@@ -67,24 +68,6 @@ def _open(port, data):
     return c
 
 
-def _rss_kib(pid):
-    with open(f"/proc/{pid}/status") as f:
-        for line in f:
-            if line.startswith("VmRSS:"):
-                return int(line.split()[1])
-    raise AssertionError("no VmRSS")
-
-
-def _asan(pid):
-    """a sanitizer runtime in the worker (libasan, libclang_rt.asan, or
-    linked in statically)"""
-    with open(f"/proc/{pid}/maps") as f:
-        if "asan" in f.read():
-            return True
-    with open(f"/proc/{pid}/exe", "rb") as f:
-        return b"__asan_init" in f.read()
-
-
 def _first_record(port, data):
     with socket.create_connection(("127.0.0.1", port), timeout=5) as c:
         c.sendall(data)
@@ -100,10 +83,10 @@ def _first_record(port, data):
 def _per_conn_kib(s, pid, hello):
     data = _records(hello)
     keep = [_open(s.listen_port, data) for _ in range(4)]     # warm up
-    before = _rss_kib(pid)
+    before = rss_kib(pid)
     keep += [_open(s.listen_port, data) for _ in range(CONNS)]
     time.sleep(0.2)
-    after = _rss_kib(pid)
+    after = rss_kib(pid)
     for c in keep:
         c.close()
     return (after - before) / CONNS
@@ -132,7 +115,7 @@ def test_large_hello_parse_scratch_freed(stack):
               srv_extra=f"xngin_tls_inspect on; xngin_tls_deny {DECOY}; "
                         f"xngin_tls_deny {probe_ja4};").start()
     pid = next(iter(s.worker_pids()))
-    if _asan(pid):
+    if has_asan(pid):
         pytest.skip("ASan keeps freed memory in quarantine: RSS shows "
                     "no free")
 
