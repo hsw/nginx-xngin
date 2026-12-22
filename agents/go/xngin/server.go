@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"os"
 	"runtime/debug"
 	"strings"
 	"sync"
@@ -418,14 +419,19 @@ const acceptPause = 100 * time.Millisecond
 // the error that ended it. A temporary accept error (one whose
 // Temporary method says so, as EMFILE and ENFILE do) does not end it:
 // the first of a run is logged, and Serve waits 100 ms before the next
-// accept, as net/http does. Any other error is returned.
+// accept, as net/http does. That log line is the only sign of it: with
+// a nil Logger an agent out of descriptors stops taking conns silently.
+// Any other error is returned, and so is os.ErrDeadlineExceeded (a
+// listener past its SetDeadline): it calls itself temporary, but every
+// later accept fails the same way.
 func (s *Server) Serve(l net.Listener) error {
 	failing := false
 	for {
 		c, err := l.Accept()
 		if err != nil {
 			var t interface{ Temporary() bool }
-			if errors.Is(err, net.ErrClosed) || !errors.As(err, &t) || !t.Temporary() {
+			if errors.Is(err, net.ErrClosed) || errors.Is(err, os.ErrDeadlineExceeded) ||
+				!errors.As(err, &t) || !t.Temporary() {
 				return err
 			}
 			if !failing && s.Logger != nil {

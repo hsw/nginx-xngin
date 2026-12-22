@@ -13,8 +13,9 @@ import (
 	"time"
 )
 
-// scriptListener returns its errs from Accept first, then the conns
-// sent on conns, until it is closed.
+// scriptListener returns its errs from Accept first (a nil one waits
+// for a conn instead), then the conns sent on conns, until it is
+// closed.
 type scriptListener struct {
 	errs  []error
 	conns chan net.Conn
@@ -31,7 +32,9 @@ func (l *scriptListener) Accept() (net.Conn, error) {
 	if len(l.errs) > 0 {
 		err := l.errs[0]
 		l.errs = l.errs[1:]
-		return nil, err
+		if err != nil {
+			return nil, err
+		}
 	}
 	select {
 	case c := <-l.conns:
@@ -71,13 +74,22 @@ func (w *lockedBuf) String() string {
 	return w.b.String()
 }
 
-// EMFILE (no descriptor for the next conn) does not end Serve: it logs
-// the first error of the run, waits, and serves the next conn. Closing
-// the listener still ends it.
+// shakeHands runs the XNAP handshake on a: a server serves the conn.
+func shakeHands(t *testing.T, a net.Conn) {
+	t.Helper()
+	go a.Write((&Frame{Type: FrameEngineHello,
+		Payload: KVPairs(Pair{"version", uint32(Version)})}).Marshal())
+	readThrough(t, a, FrameAgentHello)
+}
+
+// EMFILE (no descriptor for the next conn) does not end Serve, nor does
+// a timeout that is not the listener's deadline: it logs the first error
+// of the run, waits, and serves the next conn. Closing the listener
+// still ends it.
 func TestServeSurvivesTemporaryAcceptErrors(t *testing.T) {
 	emfile := &net.OpError{Op: "accept", Net: "unix",
 		Err: os.NewSyscallError("accept4", syscall.EMFILE)}
-	l := newScriptListener(emfile, emfile)
+	l := newScriptListener(emfile, os.NewSyscallError("accept4", syscall.ETIMEDOUT))
 	var logs lockedBuf
 	srv := &Server{Handler: earlyHandler{}, Logger: log.New(&logs, "", 0)}
 	served := make(chan error, 1)
@@ -87,9 +99,7 @@ func TestServeSurvivesTemporaryAcceptErrors(t *testing.T) {
 	a, b := net.Pipe()
 	defer a.Close()
 	l.conns <- b
-	go a.Write((&Frame{Type: FrameEngineHello,
-		Payload: KVPairs(Pair{"version", uint32(Version)})}).Marshal())
-	readThrough(t, a, FrameAgentHello)
+	shakeHands(t, a)
 	if d := time.Since(t0); d < 2*acceptPause {
 		t.Fatalf("served after %v: no pause after each accept error", d)
 	}
@@ -119,5 +129,52 @@ func TestServeReturnsPermanentAcceptError(t *testing.T) {
 	srv := &Server{Handler: earlyHandler{}}
 	if err := srv.Serve(newScriptListener(broken)); err != broken {
 		t.Fatalf("Serve returned %v, want %v", err, broken)
+	}
+}
+
+// Each run of temporary accept errors is logged, not only the first
+// one: a conn accepted in between ends a run.
+func TestServeLogsEachRunOfAcceptErrors(t *testing.T) {
+	emfile := os.NewSyscallError("accept4", syscall.EMFILE)
+	l := newScriptListener(emfile, nil, emfile)
+	defer l.Close()
+	var logs lockedBuf
+	srv := &Server{Handler: earlyHandler{}, Logger: log.New(&logs, "", 0)}
+	go srv.Serve(l)
+
+	for run := 1; run <= 2; run++ {
+		a, b := net.Pipe()
+		defer a.Close()
+		l.conns <- b
+		shakeHands(t, a)
+		if n := strings.Count(logs.String(), "xngin: accept:"); n < run {
+			t.Fatalf("%d accept lines logged after run %d:\n%s", n, run,
+				logs.String())
+		}
+	}
+}
+
+// A listener past its deadline fails every accept with an error that is
+// both a timeout and temporary: Serve returns it instead of retrying
+// forever.
+func TestServeReturnsAcceptTimeout(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	if err := l.(*net.TCPListener).SetDeadline(time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	srv := &Server{Handler: earlyHandler{}}
+	served := make(chan error, 1)
+	go func() { served <- srv.Serve(l) }()
+	select {
+	case err := <-served:
+		if !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("Serve returned %v, want the timeout", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Serve still retries an accept past the deadline")
 	}
 }
