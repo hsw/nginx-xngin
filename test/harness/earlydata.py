@@ -1,12 +1,19 @@
 """HTTP/2 over TLS with the first request as 0-RTT data. Python's ssl
 module cannot send early data, so `openssl s_client` is the TLS side:
 it sends a file as early data and then copies stdin and stdout.
+
+A relay between it and nginx holds back what follows the early data (the
+client's Finished) until the test releases it. nginx reads a connection
+until nothing is left: with the Finished already there, the handshake is
+complete before the request runs, and it is no 0-RTT request any more.
 """
 
 import os
 import select
+import socket
 import subprocess
 import tempfile
+import threading
 import time
 
 import h2fp as h2
@@ -49,14 +56,88 @@ def bodies(data, sid):
     return None
 
 
+class Relay:
+    """a TCP relay for one connection to `port`. From the client it lets
+    the TLS records through up to the first application_data one, the
+    early data, and the rest only after release()"""
+
+    def __init__(self, port):
+        self.lsn = socket.create_server(("127.0.0.1", 0))
+        self.port = self.lsn.getsockname()[1]
+        self.up = socket.create_connection(("127.0.0.1", port), timeout=WAIT)
+        self.up.settimeout(None)
+        self.down = None
+        self.released = threading.Event()
+        self.closed = False
+        self.threads = [threading.Thread(target=self._client, daemon=True)]
+        self.threads[0].start()
+
+    def _client(self):
+        try:
+            self.down, _ = self.lsn.accept()
+            t = threading.Thread(target=self._copy,
+                                 args=(self.up, self.down), daemon=True)
+            self.threads.append(t)
+            t.start()
+            f = self.down.makefile("rb")
+            while True:
+                head = f.read(5)
+                if len(head) < 5:
+                    return
+                body = f.read(int.from_bytes(head[3:5], "big"))
+                self.up.sendall(head + body)
+                if head[0] == 23:
+                    break
+            self.released.wait()
+            while not self.closed:
+                data = f.read1(65536)
+                if not data:
+                    return
+                self.up.sendall(data)
+        except OSError:
+            pass            # closed
+
+    @staticmethod
+    def _copy(src, dst):
+        try:
+            while True:
+                data = src.recv(65536)
+                if not data:
+                    dst.shutdown(socket.SHUT_WR)
+                    return
+                dst.sendall(data)
+        except OSError:
+            pass            # closed
+
+    def release(self):
+        self.released.set()
+
+    def close(self):
+        self.closed = True
+        self.released.set()
+        for s in (self.lsn, self.up, self.down):
+            if s is not None:
+                try:
+                    s.shutdown(socket.SHUT_RDWR)    # wakes a blocked recv
+                except OSError:
+                    pass
+                s.close()
+        for t in self.threads:
+            t.join(WAIT)
+
+
 class Client:
     """one s_client connection; `sess`: resume that session file, with
-    the GET of `path` as early data. Without it the GET follows the
+    the GET of `path` as early data; the client's Finished reaches nginx
+    only with the next get(). Without it the GET follows the
     handshake and the session is written to `save`"""
 
     def __init__(self, port, path, sess=None, save=None):
         self.data, self.sid = b"", 1
         self.tmp = tempfile.NamedTemporaryFile()
+        self.relay = Relay(port) if sess else None
+        if self.relay:
+            port = self.relay.port
         cmd = ["openssl", "s_client", "-connect", f"127.0.0.1:{port}",
                "-servername", "localhost", "-alpn", "h2", "-tls1_3",
                "-quiet"]
@@ -81,6 +162,8 @@ class Client:
         self.p.wait()
         self.p.stdin.close()
         self.p.stdout.close()
+        if self.relay:
+            self.relay.close()
         self.tmp.close()
 
     def answer(self):
@@ -99,6 +182,8 @@ class Client:
 
     def get(self, path):
         """one more request on the connection"""
+        if self.relay:
+            self.relay.release()
         self.sid += 2
         self.p.stdin.write(_request(self.sid, path))
         return self.answer()
