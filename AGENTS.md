@@ -46,7 +46,9 @@
   the test process: the test pauses its reading, checks every frame and
   picks when to answer), `resp_tap_util.py` (tap test helpers,
   read-volume probes `worker_rchar`/`debug_reads`, worker CPU and memory
-  probes, strict Prometheus parser `prom_parse` with an Angie mode), and
+  probes, strict Prometheus parser `prom_parse` with an Angie mode),
+  `h3client.py` (aioquic client for several h3 requests on one
+  connection), and
   `test_wireshark_xngin.py` (tshark runs the Wireshark dissector vs
   `xnap.py`; fails instead of skipping without tshark when `CI` is set)
 - `test/conformance/` — shared `vectors.json` consumed by all three codecs;
@@ -147,6 +149,14 @@ python3 -m pytest test/cases -q
   `Stack(nginx_env={"XNGIN_FAULT": ...})`: Stack then writes
   `env XNGIN_FAULT;` into the main context — `main_extra` lands in
   `http{}`, where `env` is not allowed.
+- Use after free without ASan: a plain build usually reads the stale
+  bytes back unchanged and the test passes. Have glibc fill freed
+  memory, `Stack(nginx_env={"GLIBC_TUNABLES":
+  "glibc.malloc.perturb=165:glibc.malloc.tcache_count=0"})`.
+  `MALLOC_PERTURB_` (or `perturb`) alone is not enough: a freed block
+  that goes to the tcache was not filled (checked on glibc 2.39 and
+  2.43). `malloc` fills too, with the inverted byte, so compare with
+  the expected value, never with a fill byte.
 - `test_leak_watch.py::test_metrics_conns_match_engine` needs a module
   built from a tree with `xngin_status prometheus`; an older .so fails
   the config with "invalid number of arguments".
@@ -495,7 +505,25 @@ python3 -m pytest test/cases -q
   SSL_client_hello_get0_legacy_version/get1_extensions_present →
   compile break; <1.56 stubs out all TLS fp). QUIC=0 drops v3,
   COVERAGE=1 builds with gcov. Lane is green: full suite passes incl.
-  h3fp (q-JA4, quic-tp).
+  h3fp (q-JA4, quic-tp). It also builds `ssl-fingerprint/` into the
+  same tree, for `test_fp_quic_0rtt.py` and `test_compat_nov3.py`: the
+  one CI job with that .so and h3. nginx is `--with-compat` here, and
+  unless QUIC=0 the script first builds both modules without v3 in the
+  same tree (`./configure --builddir=objs/nov3`), for the `nov3` cases
+  of those two tests. The job sets `XNGIN_REQUIRE_H3_MODULES=1`: a
+  missing .so, http_v3 or aioquic then fails them instead of a skip
+  (`h3client.skip_unless`).
+- QUIC guard: code that reads `c->quic` or `ls->quic` goes under
+  `XNGIN_QUIC` (`ngx_http_xngin_quic.h`) or, in `ssl-fingerprint/`,
+  `NGX_SSL_FP_QUIC`, never under plain `NGX_QUIC` or `NGX_HTTP_V3`.
+  `--with-compat` gives a module built without v3 the signature of one
+  built with it, so an nginx with HTTP/3 loads it; under `NGX_QUIC` such
+  a module took an h3 stream conn for an ordinary one and kept session
+  data in the stream's pool (use after free on the next request,
+  `t13...` JA4).
+  The macros also hold in an nginx without HTTP/3: only read fields
+  under them, a call to `ngx_quic_*()` or `ngx_http_v3_*()` would be an
+  undefined symbol there. Test: `test_compat_nov3.py`.
 - h3-fp SETTINGS pairs are `;`-separated (`6:123;1:0|m,s,a,p`), matching
   the Akamai h2 oracle in h2fp.py — a `,` regex in test_h3fp_quic was a
   latent bug (never ran; no QUIC build existed before these lanes).
@@ -569,10 +597,15 @@ python3 -m pytest test/cases -q
   Core (`ngx_ssl_fingerprint.c`): msg_cb captures first raw CH into
   c->pool via SSL app_data slot 0; lazy JA4 parse+SHA256 (EVP_MD_CTX
   reuse) on first var read. It also parses QUIC TPs, computes JA4L at
-  client Finished, and reports fp-skipped bits. `ngx_ssl_fp_h2.c` is a
+  client Finished, and reports fp-skipped bits. Pool rule: the hello
+  struct lives as long as the QUIC session, so anything stored on it
+  comes from the session conn's pool (`c->quic->parent`), never from the
+  h3 stream conn a variable getter is called with. A 0-RTT request
+  shows a breach: it runs before the client's Finished, so its getter is
+  the first to parse the QUIC TPs. `ngx_ssl_fp_h2.c` is a
   near-port of `module/ngx_http_xngin_h2fp.c` (listener wrappers,
   h2c/h3 tees, canonical emit, saved-SYN JA4T hooks); h3/QUIC requires
-  an nginx v3 build. JA4H handles both nginx >=1.23 linked-list cookies
+  an nginx with v3. JA4H handles both nginx >=1.23 linked-list cookies
   and <1.23 array cookies. Build: repeat vanilla ./configure args
   exactly + `--add-dynamic-module=<repo>/ssl-fingerprint`; stream .so
   needs `--with-stream --with-stream_ssl_module`. `make modules` after
@@ -588,6 +621,11 @@ python3 -m pytest test/cases -q
   h2-only TLS still gets its Finished hook/deferral, and a stream ctx
   can NEVER install the h2 tee even if -Wl,-E interposition binds the
   weak ref to the http .so's def when both are loaded.
+  Test: `test/cases/test_fp_quic_0rtt.py` (0-RTT over aioquic) loads
+  only the standalone http .so, from next to `XNGIN_MODULE_SO`;
+  without it, http_v3 or aioquic it skips (`-rs` shows why), and its
+  0-RTT cases skip on nginx's OpenSSL compat layer for QUIC, which has
+  no early data (`stacklib.QUIC_COMPAT`).
 - `test/bench/fp_parity.py` — legacy-output spot check vs phuslu lanes
   only, NOT a canonical h2 contract (standalone now deliberately emits
   xngin h2 edge-case rendering: bare `GREASE`, priorities, broader
@@ -727,9 +765,10 @@ python3 -m pytest test/cases -q
   build nginx without `--with-http_v3_module`; the coverage job adds
   it when the runner's OpenSSL is 3.5.1+, integration-awslc always
   has it. Any static
-  function whose call sites are all `#if (NGX_QUIC)`-guarded MUST have
-  its decl + definition guarded too — unused-function trips -Werror
-  on the no-QUIC build (this broke CI on the h2fp PR). fp tests gate
+  function whose call sites are all under `XNGIN_QUIC` or
+  `NGX_SSL_FP_QUIC` MUST have its decl + definition guarded by the same
+  macro — unused-function trips -Werror on a build with neither v3 nor
+  `--with-compat` (this broke CI on the h2fp PR). fp tests gate
   on `stacklib.HAVE_H2` / `HAVE_H3` / `HAVE_CURL_H3` (nginx -V +
   curl --version detection at harness import); tests that need
   `*_cache` gate on `stacklib.HAVE_CACHE` (`--without-http-cache`);
@@ -859,10 +898,14 @@ python3 -m pytest test/cases -q
 - `ngx_ssl_cleanup_ctx` is the pool-cleanup for an `ngx_ssl_t` created
   by `ngx_ssl_create` — without it each reload leaks the group's
   OpenSSL heap ctx.
-- QUIC + vanilla OpenSSL <3.5 (`NGX_QUIC_OPENSSL_COMPAT`, defined in
-  `ngx_event_quic.h` — include it under `#if (NGX_QUIC)` or the macro
-  is invisible): nginx installs `ngx_quic_compat_message_callback`
-  per-SSL (`ngx_event_quic_openssl_compat.c`), which SHADOWS our
+- QUIC + vanilla OpenSSL <3.5.1, or any version in nginx <1.29.1 and
+  freenginx (`NGX_QUIC_OPENSSL_COMPAT`, defined in `ngx_event_quic.h` —
+  include it through the header that defines the QUIC guard macro, or it
+  is invisible; in freenginx and nginx <1.29.0 configure defines it,
+  only with v3, so a no-v3 module has none of the handling below there;
+  no CI job runs HTTP/3 on this layer): nginx installs
+  `ngx_quic_compat_message_callback` per-SSL
+  (`ngx_event_quic_openssl_compat.c`), which SHADOWS our
   ctx-level `SSL_CTX_set_msg_callback` — and OpenSSL has no msg-cb
   getter to chain it. ch_raw/JA4/JA4L are unrecoverable there → the
   hello marks `fp_skip` (emitted as the `fp-skipped` NOTIFY field);

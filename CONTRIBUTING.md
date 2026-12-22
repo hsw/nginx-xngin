@@ -100,6 +100,31 @@ python3 -m pytest test/cases -q -m serial
 - **optional filter modules**: the image_filter and gunzip tap tests
   skip unless nginx is built `--with-http_image_filter_module` (libgd)
   and `--with-http_gunzip_module`; only the CI ASan job builds them.
+- **standalone `ssl-fingerprint/`**: `test_fp_quic_0rtt.py` skips
+  unless nginx is built `--with-http_v3_module`, aioquic is installed
+  and `ngx_http_ssl_fingerprint_module.so` is next to
+  `XNGIN_MODULE_SO`: add
+  `--add-dynamic-module=/path/to/repo/ssl-fingerprint` to the same
+  configure. Its 0-RTT cases also skip on nginx's OpenSSL
+  compatibility layer for QUIC (OpenSSL before 3.5.1; any version in
+  nginx before 1.29.1 and in freenginx), which has no early data. In
+  CI only `integration-awslc` runs it; `test/awslc/build.sh` builds
+  both modules.
+- **modules built without HTTP/3**: an nginx with HTTP/3 and
+  `--with-compat` also loads a `--with-compat` module built without
+  `--with-http_v3_module`. The `nov3` cases of `test_compat_nov3.py`
+  and `test_fp_quic_0rtt.py` test that; they need aioquic and such
+  builds of both modules in `nov3/` next to the ordinary `.so` files,
+  and skip without them. `test/awslc/build.sh` builds them, so in CI
+  they too run only in `integration-awslc`, where
+  `XNGIN_REQUIRE_H3_MODULES=1` makes these two files fail instead of
+  skip.
+- **HTTP/3 on nginx's OpenSSL compatibility layer** is not in CI. After
+  a change to the ClientHello hooks run `test_compat_nov3.py` and
+  `test_fp_quic_0rtt.py` against an nginx built with OpenSSL before
+  3.5.1 as well, and against nginx before 1.29.2 or freenginx, where
+  the module takes another hook (`ngx_http_xngin_ch_cb`). The `nov3`
+  cases skip there in freenginx and in nginx before 1.29.0.
 - **Angie**: the API tree (`#if (NGX_API)`) and
   `module/prometheus_xngin.conf` are tested only on Linux Angie with
   its default `api` and `prometheus` modules and PCRE (CI `integration

@@ -21,15 +21,12 @@
  */
 
 #include "ngx_http_xngin_module.h"
+#include "ngx_http_xngin_quic.h"
 
 #include <ngx_proxy_protocol.h>
 
 #ifndef NGX_PROXY_PROTOCOL_V1_MAX_HEADER
 #define NGX_PROXY_PROTOCOL_V1_MAX_HEADER  NGX_PROXY_PROTOCOL_MAX_HEADER
-#endif
-
-#if (NGX_QUIC)
-#include <ngx_event_quic.h>
 #endif
 
 #if (NGX_LINUX)
@@ -382,7 +379,7 @@ ngx_http_xngin_h2fp_ssl_hook(ngx_connection_t *c)
         return;
     }
 
-#if (NGX_QUIC)
+#if (XNGIN_QUIC)
     /* QUIC session conns init streams through ssl->handler — the h3
        path tees stream conns via the ls->handler swap instead */
     if (c->listening != NULL && c->listening->quic) {
@@ -1438,7 +1435,7 @@ ngx_http_xngin_h3_stream(ngx_connection_t *c, ngx_http_xngin_h2fp_t *f)
             u_char   *p;
             uint64_t  t;
 
-#if (NGX_QUIC)
+#if (XNGIN_QUIC)
             {
                 ngx_quic_stream_t *qs = c->quic;
 
@@ -1590,7 +1587,7 @@ ngx_http_xngin_h3_stream(ngx_connection_t *c, ngx_http_xngin_h2fp_t *f)
 }
 
 
-#if (NGX_QUIC || XNGIN_FUZZ)
+#if (XNGIN_QUIC || XNGIN_FUZZ)
 
 /* tee QUIC stream conn `c` of session conn `pc`: the stream's
    fingerprint state starts at `state` and aggregates on the session
@@ -1775,7 +1772,7 @@ ngx_http_xngin_ls_handler(ngx_connection_t *c)
         }
     }
 
-#if (NGX_QUIC)
+#if (XNGIN_QUIC)
     if (c->listening->quic) {
         if (c->quic && (w == NULL || w->tee)) {
             /* stream conn: tee the quic stream recv; the fingerprint
@@ -1839,7 +1836,7 @@ ngx_http_xngin_syn_eligible(ngx_listening_t *ls)
     }
 #endif
 
-#if (NGX_QUIC)
+#if (XNGIN_QUIC)
     if (ls->quic) {
         return 0;
     }
@@ -2100,7 +2097,7 @@ ngx_http_xngin_h2fp_init(ngx_cycle_t *cycle)
         /* TLS addrs are covered by the ssl->handler swap instead —
            wrapping ngx_recv at init would only see ciphertext; on QUIC
            listeners the stream conns dispatch through ls->handler */
-#if (NGX_QUIC)
+#if (XNGIN_QUIC)
         want = want && (ls[i].quic || clr);
 #else
         want = want && clr;
@@ -2224,7 +2221,7 @@ ngx_http_xngin_syn_ttl(ngx_connection_t *c)
 ngx_str_t *
 ngx_http_xngin_h3fp_get(ngx_connection_t *c)
 {
-#if (NGX_QUIC)
+#if (XNGIN_QUIC)
     ngx_connection_t       *pc;
     ngx_http_xngin_h2fp_t  *agg;
 
@@ -2262,7 +2259,7 @@ ngx_http_xngin_h2fp_skipped(ngx_connection_t *c)
 ngx_uint_t
 ngx_http_xngin_h3fp_skipped(ngx_connection_t *c)
 {
-#if (NGX_QUIC)
+#if (XNGIN_QUIC)
     ngx_connection_t       *pc;
     ngx_http_xngin_h2fp_t  *agg;
 
