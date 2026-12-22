@@ -295,18 +295,28 @@ same `./configure` arguments as the binary that loads it — re-running
 macOS, `rm` an already-loaded `.so` before copying a new build over
 it (overwriting in place invalidates the loaded code signature).
 
+`--with-http_v3_module` is an exception when both sides are built
+`--with-compat` (nginx 1.25+): an nginx with HTTP/3 also loads a module
+built without it, and the module captures QUIC/h3 there. Building the
+module with it is still recommended: with freenginx, or nginx before
+1.29.0, when HTTP/3 runs on nginx's OpenSSL compatibility layer, a
+module built without it reports neither the QUIC transport parameters
+nor that they and JA4 were skipped. Without `--with-compat` the module
+needs it for h3 capture.
+
 Then `load_module objs/ngx_http_xngin_module.so;` in `nginx.conf`.
 
 ### Building against AWS-LC
 
 AWS-LC is a fully supported TLS backend — CI builds nginx + module
 against a pinned AWS-LC tag with HTTP/3 enabled and runs the
-integration suite (the h3 tests need an HTTP/3-capable curl and
-skip on the runners) — and gets you FIPS-capable crypto for the
-agent links. Two requirements: AWS-LC **≥ v1.58.0** (earlier
-tags either fail to compile or silently stub out TLS fingerprinting)
-and a fresh nginx source tree (never reuse an OpenSSL-configured
-one — configure-arg mismatches break the module signature).
+integration suite (the h3 tests that use curl need an HTTP/3-capable
+one and skip on the runners; the aioquic-based ones run) — and gets
+you FIPS-capable crypto for the agent links. Two requirements: AWS-LC
+**≥ v1.58.0** (earlier tags either fail to compile or silently stub
+out TLS fingerprinting) and a fresh nginx source tree (never reuse an
+OpenSSL-configured one — configure-arg mismatches break the module
+signature).
 
 ```sh
 # 1. build AWS-LC (needs cmake, a C toolchain, Go and Perl for codegen)
@@ -327,7 +337,8 @@ make modules && make
 
 `test/awslc/build.sh` automates the whole lane — resolves and builds
 the latest AWS-LC release tag (`AWSLC_TAG` pins one; CI pins the
-tag in `.github/workflows/ci.yml`), builds nginx + module, and runs
+tag in `.github/workflows/ci.yml`), builds nginx + module (and the
+standalone `ssl-fingerprint/` http module, for its test), and runs
 the integration suite against it:
 
 ```sh
@@ -389,13 +400,13 @@ address's default server: ClientHello callbacks run before SNI
 selects a virtual server. On cleartext h2c, QUIC, and TCP listeners,
 inspection enabled on any server sharing the address covers that
 listener. TLS ClientHello capture requires OpenSSL ≥ 1.1.1. HTTP/3
-capture requires an nginx
-QUIC/HTTP/3 build. On QUIC builds using nginx's OpenSSL compatibility
-layer, transport parameters are still captured through the ClientHello
-callback while unavailable ClientHello-backed fingerprints are reported
-in `$xngin_fp_skipped`. JA4T and the SYN-derived TTL half of JA4L
-require Linux `TCP_SAVE_SYN`/`TCP_SAVED_SYN`; elsewhere JA4L falls back
-to the ClientHello→Finished span with TTL `00`.
+capture requires an nginx with HTTP/3 (for the module's own configure
+options see [Build](#build)). On QUIC builds using nginx's OpenSSL
+compatibility layer, transport parameters are still captured through the
+ClientHello callback while unavailable ClientHello-backed fingerprints
+are reported in `$xngin_fp_skipped`. JA4T and the SYN-derived TTL half
+of JA4L require Linux `TCP_SAVE_SYN`/`TCP_SAVED_SYN`; elsewhere JA4L
+falls back to the ClientHello→Finished span with TTL `00`.
 
 ```sh
 # build against nginx source (stock ./configure args plus:)

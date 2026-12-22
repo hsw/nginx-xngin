@@ -466,7 +466,13 @@ jobs:
   # test/awslc/build.sh, including --with-http_v3_module: AWS-LC has
   # the QUIC TLS API. The runner's curl has no HTTP/3, so the curl-h3
   # tests skip themselves (stacklib.HAVE_CURL_H3); the aioquic-based
-  # ones (test_h3fp_grease.py) do run.
+  # ones (test_h3fp_grease.py, test_h3fp_stream.py, ...) do run.
+  # build.sh also builds the standalone ssl-fingerprint http module:
+  # this is the only job that runs its test (test_fp_quic_0rtt.py).
+  # It builds both modules once more without HTTP/3, into objs/nov3/:
+  # the nov3 cases of test_compat_nov3.py and test_fp_quic_0rtt.py need
+  # them and skip in every other job. XNGIN_REQUIRE_H3_MODULES makes
+  # both files fail here when something they need is missing.
   # AWSLC_TAG is pinned for reproducible runs; to bump it, change the
   # tag here (the cache key follows). The script's default, used
   # locally, is the latest AWS-LC release tag.
@@ -477,6 +483,7 @@ jobs:
       NGINX_VER: 1.31.8
       XNGIN_AWSLC_WORK: ${{ github.workspace }}/awslc-work
       XNGIN_REQUIRE_CARGO: "1"
+      XNGIN_REQUIRE_H3_MODULES: "1"
       XNGIN_FAILED_LOGS: ${{ github.workspace }}/failed-test-logs
     steps:
       - uses: actions/checkout@v7

@@ -19,16 +19,10 @@
 #include "ngx_ssl_fingerprint.h"
 
 #if (NGX_SSL)
-#if (NGX_QUIC)
-#include <ngx_event_quic.h>
-#endif
 #include <openssl/sha.h>
 #include <openssl/evp.h>
 #include <ctype.h>
 #include <netinet/in.h>
-#if (NGX_QUIC)
-#include <ngx_event_quic.h>
-#endif
 #if (NGX_LINUX)
 #include <netinet/tcp.h>
 #include <stddef.h>
@@ -62,7 +56,8 @@
    transport-parameter extension remains visible there.  nginx >= 1.29.2
    owns the cb slot itself, so hook its ex_data servername arg instead
    and chain the saved arg, mirroring ngx_http_xngin_tls.c. */
-#if (NGX_QUIC) && (NGX_QUIC_OPENSSL_COMPAT)     && defined(SSL_CLIENT_HELLO_SUCCESS)
+#if (NGX_SSL_FP_QUIC) && (NGX_QUIC_OPENSSL_COMPAT) \
+    && defined(SSL_CLIENT_HELLO_SUCCESS)
 #define NGX_SSL_FP_QUIC_CH  1
 #if (NGX_SSL_FP_NGX_API >= 1029002)
 #define NGX_SSL_FP_TLS_ARG  1
@@ -322,7 +317,7 @@ ngx_ssl_fp_h2_defer(ngx_connection_t *c, SSL *ssl)
         return;
     }
 
-#if (NGX_QUIC)
+#if (NGX_SSL_FP_QUIC)
     if (c->listening != NULL && c->listening->quic) {
         return;
     }
@@ -543,7 +538,7 @@ ngx_ssl_fp_ch_common(SSL *s, ngx_connection_t *c,
     h->tlsfp = tls ? 1 : 0;
     h->h2fp = h2 ? 1 : 0;
 
-#if (NGX_QUIC)
+#if (NGX_SSL_FP_QUIC)
     if (c->listening != NULL && c->listening->quic) {
         if (h->ch_raw.data) {
             ngx_ssl_fp_quic_tp(c, h);
@@ -677,6 +672,18 @@ ngx_ssl_fp_quic_tp_parse(ngx_connection_t *c, ngx_ssl_fp_hello_t *h,
     ngx_uint_t   cut;
 
     if (h->quic_tp_seen) {
+        return;
+    }
+
+#if (NGX_SSL_FP_QUIC)
+    /* h lives on the SESSION ssl's app_data — an h3 stream conn's pool
+       dies with the stream (a 0-RTT request parses before the client's
+       Finished), so allocs must go to the parent conn's pool */
+    if (c->quic) {
+        c = ((ngx_quic_stream_t *) c->quic)->parent;
+    }
+#endif
+    if (c == NULL || c->pool == NULL) {
         return;
     }
     h->quic_tp_seen = 1;
@@ -1103,7 +1110,7 @@ ngx_ssl_fp_parse(ngx_connection_t *c, ngx_ssl_fp_hello_t *h)
 
     ngx_ssl_fp_map_version(highest_ver, ver_chars);
 
-#if (NGX_QUIC)
+#if (NGX_SSL_FP_QUIC)
     if (c->quic != NULL
         || (c->listening != NULL && c->listening->quic))
     {
@@ -1274,7 +1281,7 @@ ngx_ssl_fp_parse_ensure(ngx_connection_t *c, ngx_ssl_fp_hello_t *h)
     if (h->parse == NULL) {
         ngx_connection_t *pc = c;
 
-#if (NGX_QUIC)
+#if (NGX_SSL_FP_QUIC)
         /* h lives on the SESSION ssl's app_data — an h3 stream conn's
            pool dies with the stream, so allocs must go to the parent
            conn's pool */
@@ -1311,7 +1318,7 @@ ngx_ssl_fp_ja4(ngx_connection_t *c, ngx_str_t *out)
     if (h->ja4.data == NULL) {
         ngx_connection_t  *pc = c;
 
-#if (NGX_QUIC)
+#if (NGX_SSL_FP_QUIC)
         if (pc->quic) {
             pc = ((ngx_quic_stream_t *) pc->quic)->parent;
             if (pc == NULL) {
@@ -1351,7 +1358,7 @@ ngx_ssl_fp_ja4one(ngx_connection_t *c, ngx_str_t *out)
     if (h->ja4one.data == NULL) {
         ngx_connection_t  *pc = c;
 
-#if (NGX_QUIC)
+#if (NGX_SSL_FP_QUIC)
         if (pc->quic) {
             pc = ((ngx_quic_stream_t *) pc->quic)->parent;
             if (pc == NULL) {
