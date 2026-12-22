@@ -105,6 +105,12 @@ typedef ngx_http_core_loc_conf_t  ngx_http_xngin_loc_t;
  *                      pool: an over-cap request NOTIFY under
  *                      xngin_head_uninspectable trim, once it has
  *                      candidates to drop
+ *   materialize        ctx_materialize() gets no memory for the copy of
+ *                      a zero-copy BODY pkt whose request ends before
+ *                      it is sent; the conn it is queued on is reset.
+ *                      A hit per copy, the pkt queued last first; what
+ *                      the request has left on a conn that is reset is
+ *                      dropped without one
  */
 #if (XNGIN_FAULT)
 
@@ -114,6 +120,7 @@ typedef ngx_http_core_loc_conf_t  ngx_http_xngin_loc_t;
 #define XNGIN_FAULT_CONN_QUEUE_REF     2
 #define XNGIN_FAULT_CACHE_TAIL         3
 #define XNGIN_FAULT_HEAD_TRIM          4
+#define XNGIN_FAULT_MATERIALIZE        5
 
 #define XNGIN_FAULT_HIT(site, frame)                                         \
     ngx_http_xngin_fault_hit(XNGIN_FAULT_ ## site, frame)
@@ -518,8 +525,9 @@ struct ngx_http_xngin_conn_s {
     unsigned                draining:1;   /* the agent sent DISCON: no
                                              new streams; closed once
                                              the last one ends */
-    unsigned                reset:1;      /* close on the posted event
-                                             (conn_reset) */
+    unsigned                reset:1;      /* close on the posted event,
+                                             no writes and no picks
+                                             until then (conn_reset) */
     unsigned                hello_seen:1; /* hello_caps is set: some
                                              attempt completed the
                                              handshake */
@@ -1142,6 +1150,15 @@ ngx_int_t   ngx_http_xngin_conn_queue_ref(ngx_http_xngin_conn_t *c,
                 u_char type, uint32_t flags, uint64_t sid, uint64_t fid,
                 u_char *payload, size_t len, ngx_http_xngin_ctx_t *ctx);
 void        ngx_http_xngin_ctx_materialize(ngx_http_xngin_ctx_t *ctx);
+
+/* the conn takes new streams, limits aside: past its handshake, not
+   closed, not about to be (DISCON, conn_reset) */
+static ngx_inline ngx_uint_t
+ngx_http_xngin_conn_up(ngx_http_xngin_conn_t *c)
+{
+    return c->ready && !c->down && !c->draining && !c->reset;
+}
+
 
 /* BODY payload per frame: max_frame less slack for the frame header */
 static ngx_inline size_t

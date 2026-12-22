@@ -2539,7 +2539,8 @@ static ngx_str_t  ngx_http_xngin_fault_sites[] = {
     [XNGIN_FAULT_CONN_QUEUE] = ngx_string("conn_queue"),
     [XNGIN_FAULT_CONN_QUEUE_REF] = ngx_string("conn_queue_ref"),
     [XNGIN_FAULT_CACHE_TAIL] = ngx_string("cache_tail"),
-    [XNGIN_FAULT_HEAD_TRIM] = ngx_string("head_trim")
+    [XNGIN_FAULT_HEAD_TRIM] = ngx_string("head_trim"),
+    [XNGIN_FAULT_MATERIALIZE] = ngx_string("materialize")
 };
 
 

@@ -1651,12 +1651,12 @@ ngx_http_xngin_mem_chain(ngx_http_request_t *r, ngx_str_t *s)
    conn of every agent completed a handshake without RESP (at its last
    hello, so one that is down counts too) and one of them is up; -2 =
    an agent can't serve — a conn negotiated RESP at its last hello
-   (saturated, draining, over the send-queue hwm or down now) or never
-   completed a handshake, or no conn is up (a dead agent or group is a
-   down one, not a RESP-less one: it may come back with RESP).  Every
-   conn decides, not the first ready one.  Kept per conn, not per
-   agent: one server entry may front agents that differ (resolve, a
-   VIP) */
+   (saturated, draining, being reset, over the send-queue hwm or down
+   now) or never completed a handshake, or no conn is up (a dead agent
+   or group is a down one, not a RESP-less one: it may come back with
+   RESP).  Every conn decides, not the first ready one.  Kept per conn,
+   not per agent: one server entry may front agents that differ
+   (resolve, a VIP) */
 static ngx_int_t
 ngx_http_xngin_resp_negotiated(ngx_http_xngin_group_t *g)
 {
@@ -1672,7 +1672,7 @@ ngx_http_xngin_resp_negotiated(ngx_http_xngin_group_t *g)
                 return -2;
             }
 
-            if (c->ready && !c->draining) {
+            if (ngx_http_xngin_conn_up(c)) {
                 up = 1;
             }
         }

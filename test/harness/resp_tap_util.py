@@ -244,9 +244,9 @@ def no_alerts(s, crit=False):
     assert not lines, lines
 
 
-# the engine closed an agent conn whose stream's ABORT it could not
-# queue (conn_reset)
-CONN_RESET = "conn reset: a stream could not be ended"
+# the engine closed an agent conn: no memory to queue a stream's ABORT,
+# or to keep a frame whose request ended (conn_reset)
+CONN_RESET = "conn reset: no memory for its send queue"
 
 
 def conn_streams(s, name="waf"):

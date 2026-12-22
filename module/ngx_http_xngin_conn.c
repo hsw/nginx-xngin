@@ -128,8 +128,7 @@ ngx_http_xngin_conn_drained(ngx_event_t *ev)
     ngx_http_xngin_conn_t  *c = ev->data;
 
     if (!c->draining || c->down || c->reset || c->nstreams || c->out) {
-        /* reset: the posted flush closes it, with the warning that a
-           stream could not be ended */
+        /* reset: the posted flush closes it, with its own warning */
         return;
     }
 
@@ -1173,38 +1172,56 @@ ngx_http_xngin_conn_queue_ref(ngx_http_xngin_conn_t *c, u_char type,
  * its charge, and no queue is walked, so the cost is the request's own
  * pkts however long the backlog of a stalled agent is.  `cont` stays
  * set: the copy of a partly sent pkt is still the middle of a frame
- * (out_boundary)
+ * (out_boundary).
+ *
+ * No memory for a copy: the frame's header, queued ahead of it and
+ * maybe sent, promised the bytes, so nothing more can go out on that
+ * conn.  It is reset (conn_reset: closed on the posted event, as this
+ * can run under the conn's own parser or a request filter), and the
+ * request's other pkts on it are dropped with it.  A dropped pkt stays
+ * queued, empty: nothing is written before the close, which frees it
+ * and settles the counters
  */
 void
 ngx_http_xngin_ctx_materialize(ngx_http_xngin_ctx_t *ctx)
 {
-    size_t           n;
-    u_char          *p;
-    ngx_xnap_pkt_t  *pkt;
+    size_t                  n;
+    u_char                 *p;
+    ngx_xnap_pkt_t         *pkt;
+    ngx_http_xngin_conn_t  *c;
 
     while (ctx->borrowed) {
         pkt = ctx->borrowed;
         ngx_http_xngin_pkt_unborrow(pkt);
 
-        n = pkt->last - pkt->pos;
+        c = pkt->conn;
 
-        p = ngx_alloc(n, ngx_cycle->log);
-        if (p == NULL) {
-            /* can't preserve the bytes: truncate — the stream desyncs
-               and the agent drops the conn; no silent wrong-body */
+        if (!c->reset) {
+            n = pkt->last - pkt->pos;
+
+            p = XNGIN_FAULT_HIT(MATERIALIZE, 0)
+                ? NULL : ngx_alloc(n, ngx_cycle->log);
+
+            if (p) {
+                pkt->last = ngx_cpymem(p, pkt->pos, n);
+                pkt->pos = p;
+                pkt->frame = p;
+                pkt->heap = 1;
+                continue;
+            }
+
             ngx_log_error(NGX_LOG_CRIT, ngx_cycle->log, 0,
                           "xngin: materialize alloc failed (%uz), "
-                          "truncating borrowed pkt", n);
-            pkt->conn->out_mem -= pkt->charge - sizeof(ngx_xnap_pkt_t);
-            pkt->charge = sizeof(ngx_xnap_pkt_t);
-            pkt->pos = pkt->last;
-            continue;
+                          "resetting the conn to agent %V",
+                          n, &c->agent->url_text);
+
+            ngx_http_xngin_conn_reset(c);
         }
 
-        pkt->last = ngx_cpymem(p, pkt->pos, n);
-        pkt->pos = p;
-        pkt->frame = p;
-        pkt->heap = 1;
+        /* must not point at the request's memory any more */
+        pkt->pos = pkt->data;
+        pkt->last = pkt->data;
+        pkt->frame = pkt->data;
     }
 }
 
@@ -1432,8 +1449,8 @@ ngx_http_xngin_conn_posted_flush(ngx_event_t *ev)
     if (c->reset) {
         c->reset = 0;
         ngx_log_error(NGX_LOG_WARN, ngx_cycle->log, 0,
-                      "xngin: agent %V conn reset: a stream could not "
-                      "be ended", &c->agent->url_text);
+                      "xngin: agent %V conn reset: no memory for its "
+                      "send queue", &c->agent->url_text);
         ngx_http_xngin_conn_close(c);
         return;
     }
@@ -1453,10 +1470,13 @@ ngx_http_xngin_conn_post(ngx_http_xngin_conn_t *c)
 }
 
 
-/* a stream's ABORT could not be queued (no memory): the agent would
-   keep the half-sent stream until the conn ends.  Close the conn on the
-   posted event, not here — the caller may be inside a request filter,
-   and conn_close fails the other streams synchronously */
+/* no memory for the conn's send queue: a stream's ABORT could not be
+   queued (the agent would keep the half-sent stream until the conn
+   ends), or the bytes of a queued frame were lost with their request
+   (ctx_materialize).  Close the conn on the posted event, not here —
+   the caller may be inside a request filter, and conn_close fails the
+   other streams synchronously.  Until then nothing is written to it
+   (conn_write) and no pick returns it (conn_usable) */
 void
 ngx_http_xngin_conn_reset(ngx_http_xngin_conn_t *c)
 {
@@ -1868,7 +1888,9 @@ ngx_http_xngin_conn_write(ngx_event_t *ev)
     ngx_connection_t      *nc = ev->data;
     ngx_http_xngin_conn_t *c = nc->data;
 
-    if (c->down) {
+    if (c->down || c->reset) {
+        /* reset: a queued frame may be cut short, and the posted event
+           closes the conn */
         return;
     }
 
@@ -2654,7 +2676,7 @@ ngx_http_xngin_group_ready(ngx_http_xngin_group_t *g)
 
     for (i = 0; i < g->agents.nelts; i++) {
         for (c = a[i].conns; c; c = c->next) {
-            if (c->ready && !c->down && !c->draining) {
+            if (ngx_http_xngin_conn_up(c)) {
                 return 1;
             }
         }
@@ -2773,7 +2795,7 @@ ngx_http_xngin_conn_usable(ngx_http_xngin_conn_t *c, uint32_t caps,
         return 0;
     }
 
-    return c->ready && !c->down && !c->draining
+    return ngx_http_xngin_conn_up(c)
            && c->nstreams < c->max_streams
            && c->out_mem < ngx_http_xngin_out_hwm(c)
            && (c->agent_caps & caps) == caps;
