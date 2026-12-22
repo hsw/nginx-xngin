@@ -43,10 +43,13 @@
 - `test/harness/` — Python ref codec (`xnap.py`), scriptable `stub_agent.py`,
   `stacklib.py` test stack, codec unit tests, upstream responders
   `fcgi_backend.py` (FastCGI) and `scgi_backend.py` (SCGI/uwsgi, over
-  `RawBackend`) with their unit tests, `resp_tap_util.py` (tap test
-  helpers, read-volume probes `worker_rchar`/`debug_reads`, strict
-  Prometheus parser `prom_parse` with an Angie mode), `h3client.py`
-  (aioquic client for several h3 requests on one connection), and
+  `RawBackend`) with their unit tests, `frame_agent.py` (agent inside
+  the test process: the test pauses its reading, checks every frame and
+  picks when to answer), `resp_tap_util.py` (tap test helpers,
+  read-volume probes `worker_rchar`/`debug_reads`, worker CPU and memory
+  probes, strict Prometheus parser `prom_parse` with an Angie mode),
+  `h3client.py` (aioquic client for several h3 requests on one
+  connection), and
   `test_wireshark_xngin.py` (tshark runs the Wireshark dissector vs
   `xnap.py`; fails instead of skipping without tshark when `CI` is set)
 - `test/conformance/` — shared `vectors.json` consumed by all three codecs;
@@ -137,13 +140,17 @@ python3 -m pytest test/cases -q
   entry tail over 512 bytes), `head_trim` (the trim allocations of an
   over-cap request NOTIFY under `xngin_head_uninspectable trim`),
   `hdr_edit` (an hdr-set or hdr-unset entry's allocations; a held
-  response's Range removal counts too), `h2fp_block` (a fragment of a
-  first h2 header block split into CONTINUATIONs). Each fire logs WARN `xngin: fault <site> injected at
+  response's Range removal counts too), `materialize` (the copy of a
+  zero-copy BODY pkt still queued when its request ends), `h2fp_block`
+  (a fragment of a first h2 header block split into CONTINUATIONs). Each
+  fire logs WARN `xngin: fault <site> injected at
   hit <n>`: assert it (`stacklib.assert_injected`), or a fault that
   never fired passes; an invalid entry (an empty one too: `,,` or a
   trailing comma) and any past the 8th in the list, valid or not, is
   an ALERT and ignored. Tests
-  (`test/cases/test_fault_*.py`) gate on `stacklib.HAVE_FAULT` and pass
+  (`test/cases/test_fault_*.py` and single cases elsewhere, such as the
+  failed copies in `test_teardown_borrowed.py`: `grep -rl HAVE_FAULT
+  test/cases`) gate on `stacklib.HAVE_FAULT` and pass
   `Stack(nginx_env={"XNGIN_FAULT": ...})`: Stack then writes
   `env XNGIN_FAULT;` into the main context — `main_extra` lands in
   `http{}`, where `env` is not allowed.
@@ -671,11 +678,31 @@ python3 -m pytest test/cases -q
   read, set `r->keepalive = 0; r->lingering_close = 1;` directly
   (ngx_http_finalize_connection derives the same pair from
   reading_body).
-- Borrowed (zero-copy) pkts: `ngx_xnap_pkt_t.owner != NULL` means
-  pos..last references pool memory; `cap == 0` keeps it off the
-  freelist. `ngx_http_xngin_ctx_abort` (request cleanup, pool still
-  valid) sweeps ALL group conns via `ngx_http_xngin_group_materialize`
-  to convert still-queued borrowed pkts to owned copies.
+- Borrowed (zero-copy) pkts, `cap == 0`, reference the request's memory.
+  `conn_queue_ref` links each on `ctx->borrowed` (through the pkts:
+  `bnext`/`bprev`); `pkt_ref_done` unlinks it when it is sent (`pkt_put`)
+  and in `conn_close`, which frees the queue without `pkt_put`: a new
+  path that frees a queued pkt must call it too. The ctx passed is one
+  with a cleanup: response code passes `rctx->parent`, a response ctx
+  has none. `ctx_abort` (cleanup, pool still valid) ends with
+  `ctx_materialize`, after its ABORTs (they can close a conn, which frees
+  its pkts). It walks that list only, never a conn's out queue or the
+  groups: a stalled agent's queue grows with every request, and after a
+  `master_process off` reload `ngx_cycle` has the new config's groups,
+  not the conns in use. The list spans conns (a retry). The copy is made
+  in place, from `pos`: the pkt keeps its place, `charge` and `cont` (a
+  part-sent pkt is still mid-frame), `heap` marks `frame` as malloced.
+  A failed copy leaves the pkt queued but empty and marks the conn with
+  `conn_reset`: the frame's header, maybe sent, promised the bytes, so
+  the agent would read the next frames as body, and an empty last pkt
+  loops the plaintext flush. So until the close `conn_write` writes
+  nothing and `ngx_http_xngin_conn_up` is false: `conn_usable` refuses
+  the conn, `group_ready` does not count it (else a request fails by
+  policy instead of being held for a conn still connecting), nor does
+  `resp_negotiated` (else a response passes uninspected). The close
+  waits for the posted event: the caller may be inside the conn's own
+  frame parser or a request filter, and `conn_close` fails the other
+  streams synchronously.
 - macOS loopback TCP input delivery is kernel-coalesced under moderate
   concurrent load: one-way send->recv latency inflates ~15us -> ~370us
   even between two bare Python processes. Every XNAP round-trip pays it
@@ -1275,8 +1302,12 @@ Local cell repro: `docker run --rm -v $PWD:/src:ro -v /tmp/out:/out
   with ABSOLUTE load_module paths (no symlink), `nginx(abi) = V.R`
   provided by `nginx-core`, epoch `2:` on nginx.org Requires.
 - `apk info -v` prints an info dump not a version on apk3; use
-  `apk mkpkg` on apk3 (Alpine ≥3.22) else hand-rolled v2 tar (needs
-  explicit `./`-prefixed paths, not `./` glob entries).
+  `apk mkpkg` on apk3 (Alpine ≥3.23). apk2 (3.22) needs two gzip
+  streams, control (`abuild-tar --cut`) then data (`abuild-tar --hash`),
+  and `datahash` in `.PKGINFO`; one plain tar.gz is refused as "BAD
+  signature". `abuild-tar --hash` without `--cut` exits 1 even on
+  success (it treats the end of its input as an error). `apk mkpkg`
+  keeps only the last `--info depends:`: pass one space-separated value.
 - Alpine `nginx -V` replay fails on `--with-file-aio` (probe can't run
   in-container) — when the distro build is `--with-compat`, fall back
   to the canonical compat configure; the signature is fixed per

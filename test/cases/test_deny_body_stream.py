@@ -354,7 +354,7 @@ def _quiet(sock, secs):
         return
     finally:
         sock.settimeout(5)
-    pytest.fail(f"early answer while the upload is in flight: {got[:200]!r}")
+    pytest.fail(f"early answer: {got[:200]!r}")
 
 
 def _eof(sock):
@@ -390,13 +390,16 @@ def _followup_post(sock):
 # flight; "upload-first" = the upload is in before the page's LAST
 @pytest.mark.parametrize("order", ["last-first", "upload-first"])
 @pytest.mark.parametrize("drain", ["on", "off"])
-def test_mid_upload_deny_page(stack, drain, order):
-    behavior = {"stream_body_size": PAGE_LEN}
+def test_mid_upload_deny_page(stack, tmp_path, drain, order):
+    behavior, kw = {"stream_body_size": PAGE_LEN}, {}
+    stream_gate = tmp_path / "page-go"
     if order == "upload-first":
-        # LAST ~1.6 s after the verdict, each gap under xngin_timeout
-        behavior["stream_gap_ms"] = 800
+        # the page's later frames wait on stream_gate until the upload
+        # is in, and the step timer outlasts a slow _verdict_sent
+        behavior["stream_gate"] = str(stream_gate)
+        kw["timeout"] = "10s"
     s = _stack(stack, behavior, early=True,
-               extra=f"xngin_upload_drain {drain};")
+               extra=f"xngin_upload_drain {drain};", **kw)
     h0 = hits(s)
     sock = socket.create_connection(("127.0.0.1", s.listen_port), 5)
     sock.settimeout(5)
@@ -422,12 +425,13 @@ def test_mid_upload_deny_page(stack, drain, order):
             # drain on: the page is in, the answer waits for the upload
             _quiet(sock, 0.5)
         sock.sendall(chunk(b"b" * 1000) + b"0\r\n\r\n")
-        t0 = time.monotonic()
+        if order == "upload-first":
+            # the upload is in, the answer waits for the page's LAST
+            _quiet(sock, 0.5)
+            open(stream_gate, "w").close()
         got = _read_resp(sock)
         assert got is not None, "conn closed before the page"
         st, hdrs, body = got
-        if order == "upload-first":
-            assert time.monotonic() - t0 > 0.3, "answered before LAST"
         assert (st, hdrs["content-type"]) == (403, CTYPE)
         assert hdrs["content-length"] == str(PAGE_LEN)
         assert body == PAGE
@@ -541,18 +545,24 @@ def test_body_read_error_after_page_completes(stack):
 # page is still due, "done" = once it completed and waits for the upload
 @pytest.mark.parametrize("drain,when", [("on", "due"), ("off", "due"),
                                         ("on", "done")])
-def test_upload_past_body_max_while_page_pending(stack, drain, when):
+def test_upload_past_body_max_while_page_pending(stack, tmp_path, drain,
+                                                 when):
     """a chunked upload that grows past xngin_body_max after the deny
     page verdict: the deny answers with its page, not the 413 of
     xngin_body_uninspectable deny (the agent decided: nothing more is
     inspected).  Drain off answers at the page's LAST, the upload in
     flight, and closes; drain on answers once the upload is in"""
     size = 30000                # two frames
-    behavior = {"stream_body_size": size}
+    behavior, kw = {"stream_body_size": size}, {}
+    stream_gate = tmp_path / "page-go"
     if when == "due":
-        behavior["stream_gap_ms"] = 800     # LAST ~0.8 s after the verdict
+        # LAST 0.8 s after the upload crossed the cap; the step timer
+        # outlasts a slow _verdict_sent
+        behavior.update(stream_gate=str(stream_gate), stream_gap_ms=800)
+        kw["timeout"] = "10s"
     s = _stack(stack, behavior, early=True,
-               extra=f"xngin_body_max 32k; xngin_upload_drain {drain};")
+               extra=f"xngin_body_max 32k; xngin_upload_drain {drain};",
+               **kw)
     h0 = hits(s)
     sock = socket.create_connection(("127.0.0.1", s.listen_port), 5)
     sock.settimeout(5)
@@ -564,6 +574,7 @@ def test_upload_past_body_max_while_page_pending(stack, drain, when):
         sock.sendall(chunk(b"b" * 65536))
         if drain == "on":
             sock.sendall(b"0\r\n\r\n")
+        open(stream_gate, "w").close()
         got = _read_resp(sock)
         assert got is not None, "conn closed before the page"
         st, hdrs, body = got

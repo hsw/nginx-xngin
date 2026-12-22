@@ -1743,12 +1743,12 @@ ngx_http_xngin_mem_chain(ngx_http_request_t *r, ngx_str_t *s)
    conn of every agent completed a handshake without RESP (at its last
    hello, so one that is down counts too) and one of them is up; -2 =
    an agent can't serve — a conn negotiated RESP at its last hello
-   (saturated, draining, over the send-queue hwm or down now) or never
-   completed a handshake, or no conn is up (a dead agent or group is a
-   down one, not a RESP-less one: it may come back with RESP).  Every
-   conn decides, not the first ready one.  Kept per conn, not per
-   agent: one server entry may front agents that differ (resolve, a
-   VIP) */
+   (saturated, draining, being reset, over the send-queue hwm or down
+   now) or never completed a handshake, or no conn is up (a dead agent
+   or group is a down one, not a RESP-less one: it may come back with
+   RESP).  Every conn decides, not the first ready one.  Kept per conn,
+   not per agent: one server entry may front agents that differ
+   (resolve, a VIP) */
 static ngx_int_t
 ngx_http_xngin_resp_negotiated(ngx_http_xngin_group_t *g)
 {
@@ -1764,7 +1764,7 @@ ngx_http_xngin_resp_negotiated(ngx_http_xngin_group_t *g)
                 return -2;
             }
 
-            if (c->ready && !c->draining) {
+            if (ngx_http_xngin_conn_up(c)) {
                 up = 1;
             }
         }
@@ -3699,7 +3699,7 @@ ngx_http_xngin_resp_stream_send(ngx_http_xngin_ctx_t *rctx,
            cleanup, safe to borrow */
         if (ngx_http_xngin_conn_queue_ref(conn, XNAP_FRAME_BODY, flags,
                                           rctx->stream_id, rctx->frame_id,
-                                          pos, n, rctx->r->pool)
+                                          pos, n, rctx->parent)
             != NGX_OK)
         {
             ngx_http_xngin_resp_stream_lost(rctx);
@@ -4435,7 +4435,7 @@ ngx_http_xngin_resp_send_body(ngx_http_xngin_ctx_t *rctx,
             if (ngx_http_xngin_conn_queue_ref(rctx->conn, XNAP_FRAME_BODY,
                                               flags, rctx->stream_id,
                                               rctx->frame_id, pos, n,
-                                              rctx->r->pool)
+                                              rctx->parent)
                 != NGX_OK)
             {
                 return NGX_ERROR;

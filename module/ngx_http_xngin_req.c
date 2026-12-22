@@ -1067,7 +1067,7 @@ ngx_http_xngin_send_body(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
             if (ngx_http_xngin_conn_queue_ref(ctx->conn, XNAP_FRAME_BODY,
                                               flags, ctx->stream_id,
                                               ctx->frame_id, pos, n,
-                                              r->pool)
+                                              ctx)
                 != NGX_OK)
             {
                 return NGX_ERROR;
@@ -1448,7 +1448,7 @@ ngx_http_xngin_request_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
             if (r->request_body_in_single_buf) {
                 qrc = ngx_http_xngin_conn_queue_ref(
                     conn, XNAP_FRAME_BODY, flags, ctx->stream_id,
-                    ctx->frame_id, pos, n, r->pool);
+                    ctx->frame_id, pos, n, ctx);
             } else {
                 /* read buffer may be recycled mid-upload: copy */
                 qrc = ngx_http_xngin_conn_queue(
@@ -2210,10 +2210,6 @@ ngx_http_xngin_async_arm(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
 void
 ngx_http_xngin_ctx_abort(ngx_http_xngin_ctx_t *ctx)
 {
-    ngx_http_xngin_main_conf_t  *mmcf;
-    ngx_http_xngin_group_t     **g;
-    ngx_uint_t                   i;
-
     ngx_http_xngin_unpark(ctx);
 
     if (ctx->timer && ctx->timer->timer_set) {
@@ -2249,24 +2245,15 @@ ngx_http_xngin_ctx_abort(ngx_http_xngin_ctx_t *ctx)
     }
 
     /*
-     * Request teardown: any still-queued BODY pkts that borrow memory
-     * from this request's pool must become owned copies now — cleanup
-     * handlers run while the pool is still valid.  The frames may sit
-     * on any conn of any group (a retry may have picked another conn,
-     * or ctx->conn was already detached by a verdict), so sweep them
-     * all rather than just ctx->conn.  The global borrowed count
-     * keeps this O(1) in the common no-borrow case.
+     * Request teardown: BODY pkts of this ctx and of its response ctx
+     * that are still queued, on whatever conn, borrow memory of the
+     * request and must become owned copies now — cleanup handlers run
+     * while the pool is still valid.  Last, as the ABORTs above can
+     * close a conn, which frees its pkts.  Other ctxs on the pool
+     * (subrequests, those an internal redirect left behind) have a
+     * cleanup of their own.
      */
-    if (ctx->r && ngx_http_xngin_borrowed_pkts != 0) {
-        mmcf = ngx_http_cycle_get_module_main_conf(ngx_cycle,
-                                                 ngx_http_xngin_module);
-        if (mmcf->groups) {
-            g = mmcf->groups->elts;
-            for (i = 0; i < mmcf->groups->nelts; i++) {
-                ngx_http_xngin_group_materialize(g[i], ctx->r->pool);
-            }
-        }
-    }
+    ngx_http_xngin_ctx_materialize(ctx);
 
     ctx->state = XNAP_ST_ABORTED;
     ctx->conn = NULL;
