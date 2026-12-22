@@ -329,14 +329,14 @@ KV payload:
 | `action`    | STR/BIN | `allow` / `deny` / `redirect` (required)     |
 | `status`    | INT32/INT64 | HTTP status for `deny` (default 403)     |
 | `body`      | BIN/STR | optional deny response body                  |
-| `content-type` | STR/BIN | for deny `body`                           |
+| `content-type` | STR/BIN | for deny `body`; a request VERDICT's `body` and `content-type` count on a `deny` only |
 | `location`  | STR/BIN | URL for `redirect` (status 301/302/303/307)  |
-| `hdr-set`   | KVL     | request headers added/replaced upstream; a set of `content-length` or `transfer-encoding`, or of a name that is not an RFC 9110 token, is ignored and logged at `warn` |
+| `hdr-set`   | KVL     | request headers added/replaced upstream (every copy of the name, see §6); a set of `content-length` or `transfer-encoding`, or of a name that is not an RFC 9110 token, is ignored and logged at `warn` |
 | `hdr-unset` | STRLIST | request headers removed upstream             |
 | `req-body`  | BIN/STR | replace the request body forwarded upstream (see §6) |
 | `req-uri`   | STR/BIN | replace the request target forwarded upstream: `/path[?args]` (see §6) |
 | `req-args`  | STR/BIN | replace the query string alone — verbatim, no leading `?` (see §6) |
-| `res-hdr-set` | KVL   | response headers added/replaced toward the client |
+| `res-hdr-set` | KVL   | response headers added/replaced toward the client (every copy of the name; `set-cookie` by cookie name, see §6) |
 | `res-hdr-unset` | STRLIST | response headers removed                 |
 | `res-body`  | BIN/STR | replace the response body after upstream produces it |
 | `vars`      | KVL     | exposed to nginx as `$xngin_<name>`          |
@@ -388,7 +388,11 @@ deny, and a held response is discarded for a response deny. If the client
 upload is still in flight when the terminal verdict lands, the engine
 either drains the remainder to keep the connection alive
 (`xngin_upload_drain on`, the default) or answers immediately and closes
-the connection (`xngin_upload_drain off`). A `deny` with `body-stream`
+the connection (`xngin_upload_drain off`). The drained remainder is no
+longer inspected: a chunked upload that grows past `xngin_body_max` after
+the verdict still gets the deny or redirect, not the
+`xngin_body_uninspectable deny` `413` (nginx's own `client_max_body_size`
+still applies). A `deny` with `body-stream`
 answers once its page's `LAST` lands (§6): under `xngin_upload_drain on`
 the remainder is drained as before; under `off` the upload goes on being
 read until then, and the connection closes after the answer when the
@@ -953,6 +957,11 @@ engine connect → ENGINE_HELLO → AGENT_HELLO → READY
 
 - `allow`: request proceeds; `hdr-set`/`hdr-unset` applied to the upstream-bound
   request; `vars` visible for the rest of the request lifetime and access log.
+  An `hdr-set` leaves one header of the name, with the verdict's value,
+  however many the client sent; an `hdr-unset` leaves none. An `allow`
+  whose `hdr-set` or `hdr-unset` the engine has no memory to apply gets
+  the step's `xngin_fail` policy (`$xngin_error` `nomem`): the request
+  still carries the client's own header.
 - `req-body`: replaces the body forwarded upstream (Content-Length and
   Transfer-Encoding are rewritten to match). Honored only when the engine
   captured the request body (`xngin_body_inspect`); an unread body cannot be
@@ -1011,7 +1020,9 @@ engine connect → ENGINE_HELLO → AGENT_HELLO → READY
   So does a request replacement that completes but cannot be put in
   place (a body the engine did not capture, `xngin_body_inspect off`,
   or no memory to swap it in; `$xngin_error` `repl`).
-  `xngin_timeout` bounds the replacement from the verdict on, also
+  `xngin_timeout` (on the request stream the step's own `timeout=` when
+  it has one, here and for a deny page) bounds the replacement from the
+  verdict on, each gap between frames included, also
   while the upload is still in flight: the agent gets `ABORT` then and
   the `503` answers once the upload is in. That `503` is the engine's
   own answer, never offered to `xngin_response`. From the verdict
@@ -1090,6 +1101,11 @@ engine connect → ENGINE_HELLO → AGENT_HELLO → READY
   before they reach the client (works in both blocking and ASYNC modes).
   An answer of the module's own takes only some of them (deny pages
   above); a subrequest's apply to no response (§4.5).
+  A `res-hdr-set` leaves one header of the name, with the verdict's
+  value, however many the response had. `set-cookie` goes by the cookie's
+  name instead (what precedes its `=`, case-sensitive): it replaces every
+  `set-cookie` of that name, whatever its `Path` or `Domain`, is added
+  when there is none, and the response's other cookies stay.
   A `res-hdr-set` of `content-length` or `transfer-encoding` is ignored
   and logged at `warn`, from any verdict and on a cached replay: nginx
   frames the body it sends, and an agent value would desync the
@@ -1105,7 +1121,9 @@ engine connect → ENGINE_HELLO → AGENT_HELLO → READY
   (§4.5).
 - `deny`: engine emits `status` (default 403) + optional `body`/`content-type`
   (or a streamed page: `body-stream` above).
-- `redirect`: engine emits 3xx with `Location`.
+- `redirect`: engine emits 3xx with one `Location`: the verdict's
+  `location`, or its `res-hdr-set` of `location` when it carries both, on
+  either stream.
 - `cache-ttl`: the engine looks up a per-request key computed by its own
   `xngin_cache_key` config directive *before* dispatch. When a verdict carries
   `cache-ttl` > 0 (and no `hdr-set`, `hdr-unset`, `req-body`, `req-uri`,

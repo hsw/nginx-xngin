@@ -2540,7 +2540,8 @@ static ngx_str_t  ngx_http_xngin_fault_sites[] = {
     [XNGIN_FAULT_CONN_QUEUE] = ngx_string("conn_queue"),
     [XNGIN_FAULT_CONN_QUEUE_REF] = ngx_string("conn_queue_ref"),
     [XNGIN_FAULT_CACHE_TAIL] = ngx_string("cache_tail"),
-    [XNGIN_FAULT_HEAD_TRIM] = ngx_string("head_trim")
+    [XNGIN_FAULT_HEAD_TRIM] = ngx_string("head_trim"),
+    [XNGIN_FAULT_HDR_EDIT] = ngx_string("hdr_edit")
 };
 
 
@@ -3973,7 +3974,14 @@ ngx_http_xngin_resume(ngx_http_request_t *r, ngx_int_t status)
         if (!ctx->early_close) {
             /* early verdict while the upload is still streaming: stash
                the outcome; ngx_http_xngin_body_post resumes when the
-               body read completes */
+               body read completes.  A terminal one is decided: the
+               rest of the upload is drained, no longer streamed or
+               counted against xngin_body_max, or a chunked one growing
+               past it would turn the answer into a 413 */
+            if (ctx->terminal) {
+                ctx->body_stream = 0;
+                ctx->body_track = 0;
+            }
             return;
         }
 
