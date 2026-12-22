@@ -105,6 +105,12 @@ typedef ngx_http_core_loc_conf_t  ngx_http_xngin_loc_t;
  *                      pool: an over-cap request NOTIFY under
  *                      xngin_head_uninspectable trim, once it has
  *                      candidates to drop
+ *   hdr_edit           hdr_set()'s or hdr_unset()'s allocations fail:
+ *                      a request verdict's hdr-set or hdr-unset, one
+ *                      hit per entry that passed the name and value
+ *                      checks (an hdr-unset one only when the request
+ *                      has the header; the Range removal of a held
+ *                      response counts as one too)
  */
 #if (XNGIN_FAULT)
 
@@ -114,6 +120,7 @@ typedef ngx_http_core_loc_conf_t  ngx_http_xngin_loc_t;
 #define XNGIN_FAULT_CONN_QUEUE_REF     2
 #define XNGIN_FAULT_CACHE_TAIL         3
 #define XNGIN_FAULT_HEAD_TRIM          4
+#define XNGIN_FAULT_HDR_EDIT           5
 
 #define XNGIN_FAULT_HIT(site, frame)                                         \
     ngx_http_xngin_fault_hit(XNGIN_FAULT_ ## site, frame)

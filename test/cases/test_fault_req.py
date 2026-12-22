@@ -21,7 +21,10 @@ encode-in-place pkt failed, `pkt_reserve`) that cannot be queued
 fails the step before the agent hears of the stream; a buffered body's
 BODY frame that cannot be queued after the NOTIFY was ABORTs the
 stream, and when that ABORT cannot be queued either the engine resets
-the agent conn."""
+the agent conn.
+
+A verdict's hdr-set or hdr-unset without memory (`hdr_edit`) fails the
+step and leaves the client's headers as they came."""
 
 import re
 import socket
@@ -29,6 +32,7 @@ import time
 
 import pytest
 
+from resp_path_util import http_resp, raw_backend  # noqa: F401
 from resp_tap_util import (CONN_RESET, conn_streams, down_logged,
                            group_stat, wait_stats)
 import stacklib
@@ -309,3 +313,83 @@ def test_dispatch_abort_fault_resets_conn(stack, fail, want):
         assert st["req_last"] == st["verdicts"] == n, st
         assert st["aborts"] == 0 and st["fid_gaps"] == [], st
     stacklib.assert_injected(s.error_log(), [("conn_queue", 1)] * 2)
+
+
+# ---- a request header edit without memory (hdr_edit) ----
+
+def _edit_stack(stack, raw_backend, verdict, fault, fail="close"):
+    got = []
+
+    def h(c, req):
+        got.append(req)
+        c.sendall(http_resp(200, {"Content-Type": "text/plain"}, b"ok\n"))
+
+    be = raw_backend({"/": h})
+    s = stack(agents_rules=[{"default": verdict, "rules": []}], fail=fail,
+              loc_blocks=(f"location /t/ {{ xngin_enable on; "
+                          f"xngin_group waf; xngin_fail {fail}; "
+                          f"proxy_pass http://{be.addr}; }}\n"),
+              nginx_env={"XNGIN_FAULT": fault}).start()
+    return s, got
+
+
+def _edit_get(s, *hdrs):
+    return _send(s.listen_port, (
+        "GET /t/ HTTP/1.1\r\nHost: x\r\nConnection: close\r\n"
+        + "".join(f"{k}: {v}\r\n" for k, v in hdrs) + "\r\n").encode())
+
+
+def _seen(req):
+    return [(k, v) for k, v in req.lines if k not in ("host", "connection")]
+
+
+# the verdict's edit, the client's headers
+EDITS = {
+    "replace": ({"hdr_set": {"X-Tenant": "acme"}},
+                [("X-Tenant", "evil"), ("X-B", "b")]),
+    "replace-two": ({"hdr_set": {"X-Tenant": "acme"}},
+                    [("X-Tenant", "evil1"), ("X-B", "b"),
+                     ("X-Tenant", "evil2")]),
+    "add": ({"hdr_set": {"X-Tenant": "acme"}}, [("X-B", "b")]),
+    "unset": ({"hdr_unset": ["X-Tenant"]},
+              [("X-Tenant", "evil"), ("X-B", "b")]),
+}
+
+
+@pytest.mark.parametrize("fail,want", [("close", 503), ("open", 200)])
+@pytest.mark.parametrize("edit", list(EDITS))
+def test_hdr_edit_fault_fails_step(stack, raw_backend, edit, fail, want):
+    """no memory for a verdict's hdr-set or hdr-unset: the step fails by
+    policy, with the client's header list as it came (it once kept a
+    NULL value with a length, which proxy copied from, or an entry with
+    an empty name, sent as the line ": "). The next request gets the
+    edit"""
+    op, hdrs = EDITS[edit]
+    s, got = _edit_stack(stack, raw_backend, dict({"action": "allow"}, **op),
+                         "hdr_edit:1", fail)
+    lower = [(k.lower(), v) for k, v in hdrs]
+    assert _edit_get(s, *hdrs) == want
+    assert [_seen(r) for r in got] == ([lower] if want == 200 else [])
+    s.wait_log(lambda log: any(ln.startswith(f"{want} ")
+                               and " err=nomem " in ln
+                               for ln in log.splitlines()))
+
+    assert _edit_get(s, *hdrs) == 200
+    tenant = [v for k, v in _seen(got[-1]) if k == "x-tenant"]
+    assert tenant == ([] if edit == "unset" else ["acme"]), got[-1].lines
+    log = s.error_log()
+    assert "xngin: no memory for agent hdr-" in log
+    assert "exited on signal" not in log
+    stacklib.assert_injected(log, [("hdr_edit", 1)])
+
+
+def test_hdr_edit_fault_leaves_a_deny_alone(stack, raw_backend):
+    """a deny sends nothing upstream: a lost edit does not turn it into
+    the fail policy's pass"""
+    s, got = _edit_stack(stack, raw_backend,
+                         {"action": "deny", "status": 403,
+                          "hdr_set": {"X-Tenant": "acme"}},
+                         "hdr_edit:1", "open")
+    assert _edit_get(s, ("X-Tenant", "evil")) == 403
+    assert got == []
+    stacklib.assert_injected(s.error_log(), [("hdr_edit", 1)])

@@ -133,7 +133,9 @@ python3 -m pytest test/cases -q
   BODY data frames: a single-buffer request body, a held response;
   same filter), `cache_tail` (cache_lookup's grown staging buffer, an
   entry tail over 512 bytes), `head_trim` (the trim allocations of an
-  over-cap request NOTIFY under `xngin_head_uninspectable trim`). Each fire logs WARN `xngin: fault <site> injected at
+  over-cap request NOTIFY under `xngin_head_uninspectable trim`),
+  `hdr_edit` (an hdr-set or hdr-unset entry's allocations; a held
+  response's Range removal counts too). Each fire logs WARN `xngin: fault <site> injected at
   hit <n>`: assert it (`stacklib.assert_injected`), or a fault that
   never fired passes; an invalid entry (an empty one too: `,,` or a
   trailing comma) and any past the 8th in the list, valid or not, is
