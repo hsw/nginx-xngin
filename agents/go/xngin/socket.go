@@ -69,6 +69,8 @@ func removeStaleSocket(path string) error {
 			path, syscall.EADDRINUSE)
 	case errors.Is(err, syscall.ECONNREFUSED):
 		return removeProbed(path, probed)
+	case errors.Is(err, fs.ErrNotExist):
+		return nil // removed since the Lstat
 	}
 	return fmt.Errorf("unix:%s: %w", path, err)
 }
@@ -76,16 +78,22 @@ func removeStaleSocket(path string) error {
 // removeProbed removes path if it is still the socket probed describes:
 // the one that refused the connect. A file or socket put in its place
 // since the probe (a new server's) is left alone, unless it comes
-// between this check and the removal (see Limits at ListenAndServe).
+// between this check and the removal (see Limits at ListenAndServe). A
+// path already gone is fine: another server starting on the same stale
+// socket removed it first, and the bind decides between the two.
 func removeProbed(path string, probed fs.FileInfo) error {
 	now, err := os.Lstat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("unix:%s: %w", path, err)
 	}
 	if !os.SameFile(now, probed) {
 		return fmt.Errorf("unix:%s: replaced while it was checked", path)
 	}
-	if err := os.Remove(path); err != nil {
+	if err := os.Remove(path); err != nil &&
+		!errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("unix:%s: %w", path, err)
 	}
 	return nil

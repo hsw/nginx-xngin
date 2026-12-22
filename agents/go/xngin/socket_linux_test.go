@@ -285,6 +285,47 @@ func TestRemoveProbedKeepsReplacement(t *testing.T) {
 	}
 }
 
+// A probed socket that is gone by the time it is to be removed leaves
+// the path free for the bind.
+func TestRemoveProbedAlreadyGone(t *testing.T) {
+	path := filepath.Join(sockDir(t), "s")
+	staleSocket(t, path)
+	probed, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeProbed(path, probed); err != nil {
+		t.Errorf("removeProbed returned %v for a path already free", err)
+	}
+}
+
+// Servers starting at once on one stale path all clear it: the ones that
+// find the file already gone go on to the bind.
+func TestRemoveStaleSocketTogether(t *testing.T) {
+	path := filepath.Join(sockDir(t), "s")
+	const servers = 8
+	for range 100 {
+		staleSocket(t, path)
+		start := make(chan struct{})
+		errs := make(chan error, servers)
+		for range servers {
+			go func() {
+				<-start
+				errs <- removeStaleSocket(path)
+			}()
+		}
+		close(start)
+		for range servers {
+			if err := <-errs; err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+
 // An abstract address has no file: a file of that name does not matter,
 // and a leading NUL, no valid path, is taken.
 func TestListenAndServeAbstractAddress(t *testing.T) {
