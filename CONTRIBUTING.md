@@ -115,8 +115,9 @@ python3 -m pytest test/cases -q -m serial
   then run the full suite — pool violations (`NGX_DEBUG_PALLOC`
   poisons freed pool memory) and UB surface in the error log.
   `-DXNGIN_FAULT` compiles in the module's fault hook, which the
-  `test_fault_*.py` failure-path tests need (they skip without it, as
-  CI's ASan job has it); pass it through configure's `--with-cc-opt`,
+  `test_fault_*.py` failure-path tests and single cases elsewhere need
+  (`grep -rl HAVE_FAULT test/cases`; they skip without it, and CI's
+  ASan job has it); pass it through configure's `--with-cc-opt`,
   not a make-time `CFLAGS`: the tests read it from `nginx -V`.
 - **parser fuzz harnesses** (C changes to the ClientHello/JA4, JA4T,
   h2/h3/HPACK/QPACK/Huffman or XNAP decoders): build them per
