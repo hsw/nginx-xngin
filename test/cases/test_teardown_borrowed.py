@@ -10,35 +10,35 @@ the bytes of its own request.  Where there is no memory for a copy (the
 fault hook's `materialize`) the engine closes the conn instead: the
 agent sees a clean part of the stream, then its end.
 
-PausedAgent runs in the test process, so a test decides when the agent
-reads and sees every frame it got.
+The agents run in the test process (frame_agent.py), so a test decides
+when one reads and sees every frame it got.
 """
 
-import array
-import fcntl
-import itertools
+import contextlib
 import os
 import signal
 import socket
 import ssl
 import subprocess
-import termios
 import threading
-import time
 
 import pytest
 
 import stacklib
 import xnap
-from resp_tap_util import CONN_RESET
+from frame_agent import FrameAgent, conn_status, group_status, verdict
+from resp_tap_util import (CONN_RESET, Backend, has_asan, rss_kib,
+                           worker_cpu, worker_pid)
 from stacklib import poll
 
 ALLOW = {"default": {"action": "allow"}, "rules": []}
 N = 400 * 1024
+BODY_1M = 1024 * 1024
+BIG = 16 * 1024 * 1024
+ENDED = 300     # uploads per CPU sample
 needs_fault = pytest.mark.skipif(
     not stacklib.HAVE_FAULT,
     reason="needs a build with -DXNGIN_FAULT (the fault hook)")
-_seq = itertools.count()
 
 
 def _bytes(tag, n=N):
@@ -48,219 +48,12 @@ def _bytes(tag, n=N):
     return unit[:n]
 
 
-class _Conn:
-    """one conn of the engine: `frames` in arrival order, `end[i]` the
-    stream offset just past frames[i]"""
-
-    def __init__(self, agent, sock):
-        self.agent = agent
-        self.sock = sock
-        self.frames = []
-        self.end = []
-        self.rest = b""
-        self.nread = 0
-        self.error = None
-        self.eof = False
-        self.idle = threading.Event()
-        self.lock = threading.Lock()
-
-    def send(self, data):
-        with self.lock:
-            self.sock.sendall(data)
-
-    def run(self):
-        try:
-            if self.agent.tls:
-                self.sock = self.agent.tls.wrap_socket(self.sock,
-                                                       server_side=True)
-            self.sock.settimeout(0.05)
-            while not self.agent.stopped:
-                if not self.agent.reading.is_set():
-                    self.idle.set()
-                    self.agent.reading.wait(0.05)
-                    continue
-                self.idle.clear()
-                try:
-                    data = self.sock.recv(65536)
-                except (socket.timeout, ssl.SSLWantReadError):
-                    continue
-                except BrokenPipeError:
-                    # the end of a TLS conn without a close_notify:
-                    # OpenSSL answers it with an alert
-                    data = b""
-                if not data:
-                    self.eof = True
-                    break
-                self._feed(data)
-        except (OSError, xnap.ProtoError) as e:
-            self.error = repr(e)
-        self.idle.set()
-
-    def _feed(self, data):
-        self.nread += len(data)
-        frames, self.rest = xnap.feed(self.rest + data, max_frame=16384)
-        pos = self.nread - len(self.rest)
-        ends = []
-        for fr in reversed(frames):
-            ends.append(pos)
-            n = xnap.frame_len(fr.sid, fr.fid, len(fr.payload))
-            pos -= n + len(xnap.enc_varint(n))
-        for fr, end in zip(frames, reversed(ends)):
-            if not xnap.FT_ENGINE_HELLO <= fr.type <= xnap.FT_CONTROL:
-                raise xnap.ProtoError(f"frame type {fr.type}")
-            self.frames.append(fr)
-            self.end.append(end)
-            self._answer(fr)
-
-    def _answer(self, fr):
-        if fr.type == xnap.FT_ENGINE_HELLO:
-            self.agent.hello.wait()
-            caps = (xnap.CAP_BODY | xnap.CAP_ASYNC | xnap.CAP_VCACHE
-                    | xnap.CAP_RESP)
-            self.send(xnap.enc_frame(
-                xnap.FT_AGENT_HELLO, 0, 0, 0,
-                b"".join(xnap.enc_kv(k, xnap.Raw(
-                    xnap.VT_UINT32, xnap.enc_varint(v)))
-                    for k, v in (("version", xnap.VERSION),
-                                 ("max-frame-size", 16384),
-                                 ("max-streams", 4096),
-                                 ("capabilities", caps)))))
-        elif fr.type == xnap.FT_PING:
-            self.send(xnap.enc_frame(xnap.FT_PONG, 0, 0, fr.fid,
-                                     fr.payload))
-        elif (self.agent.allow and fr.type == xnap.FT_BODY
-              and fr.flags & xnap.FL_BODY_LAST):
-            self.send(xnap.enc_frame(xnap.FT_VERDICT, xnap.FL_FIN, fr.sid,
-                                     0, xnap.enc_kv("action", "allow")))
-
-    def unread(self):
-        """bytes the kernel holds for this conn (a unix socket)"""
-        n = array.array("i", [0])
-        fcntl.ioctl(self.sock, termios.FIONREAD, n)
-        return n[0]
-
-    def cut(self):
-        """while paused: what the kernel holds ends inside a frame's
-        payload (a unix socket)"""
-        data = self.sock.recv(self.unread(), socket.MSG_PEEK)
-        return len(xnap.feed(self.rest + data, max_frame=16384)[1]) > 16
-
-    def _cut_frame(self):
-        """the frame the conn's end cut, as [Frame] with the payload
-        bytes that arrived; [] when not even its header did"""
-        if len(self.rest) < 16:
-            return []
-        rd = xnap.Reader(self.rest)
-        flen = rd.varint()
-        missing = rd.pos + flen - len(self.rest)
-        (fr,), _ = xnap.feed(self.rest + bytes(missing), max_frame=16384)
-        assert fr.type == xnap.FT_BODY, fr.type
-        fr.payload = fr.payload[:-missing]
-        fr.flags = 0
-        return [fr]
-
-    def streams(self, ended=False):
-        """[{uri, msg, body, last, aborted}] by stream, in NOTIFY order;
-        checks the conn's framing and each stream's frame order.
-        ended: the engine closed the conn, so its last frame may be
-        cut"""
-        assert self.error is None, self.error
-        frames = list(self.frames)
-        if ended:
-            assert self.eof
-            frames += self._cut_frame()
-        else:
-            assert self.rest == b"", f"{len(self.rest)} bytes of a cut frame"
-        out = {}
-        for fr in frames:
-            if fr.type == xnap.FT_NOTIFY:
-                msg, kvs = fr.notify_msg()
-                assert fr.sid not in out and fr.fid == 0
-                out[fr.sid] = {"uri": dict(kvs)["uri"], "msg": msg,
-                               "body": b"", "last": False,
-                               "aborted": False, "fid": 0}
-            elif fr.type in (xnap.FT_BODY, xnap.FT_ABORT):
-                st = out[fr.sid]
-                st["fid"] += 1
-                assert fr.fid == st["fid"], (st["uri"], fr.fid, st["fid"])
-                assert not st["aborted"], st["uri"]
-                if fr.type == xnap.FT_ABORT:
-                    st["aborted"] = True
-                    continue
-                assert not st["last"], st["uri"]
-                st["body"] += fr.payload
-                st["last"] = bool(fr.flags & xnap.FL_BODY_LAST)
-        return list(out.values())
-
-
-class PausedAgent:
-    def __init__(self, tls=None, allow=False):
-        self.tls = tls
-        self.allow = allow      # answer each BODY LAST with an allow
-        self.conns = []
-        self.stopped = False
-        self.reading = threading.Event()
-        self.reading.set()
-        self.hello = threading.Event()      # clear: no AGENT_HELLO yet
-        self.hello.set()
-        self.path = f"/tmp/xngin-{os.getpid()}-paused-{next(_seq)}.sock"
-        self.addr = "unix:" + self.path
-        self.lsock = socket.socket(socket.AF_UNIX)
-        self.lsock.bind(self.path)
-        self.lsock.listen(16)
-        self.threads = [threading.Thread(target=self._accept, daemon=True)]
-        self.threads[0].start()
-
-    def _accept(self):
-        while True:
-            try:
-                sock, _ = self.lsock.accept()
-            except OSError:
-                return
-            if self.stopped:
-                sock.close()
-                return
-            c = _Conn(self, sock)
-            self.conns.append(c)
-            t = threading.Thread(target=c.run, daemon=True)
-            self.threads.append(t)
-            t.start()
-
-    def pause(self):
-        self.reading.clear()
-        for c in self.conns:
-            assert c.idle.wait(5)
-
-    def resume(self):
-        self.reading.set()
-
-    def refuse(self):
-        """no new conns; the open ones stay"""
-        try:
-            self.lsock.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
-        self.lsock.close()
-        if os.path.exists(self.path):
-            os.unlink(self.path)
-
-    def stop(self):
-        self.stopped = True
-        self.reading.set()
-        self.hello.set()
-        self.refuse()
-        for t in self.threads:
-            t.join(5)
-        for c in self.conns:
-            c.sock.close()
-
-
 @pytest.fixture
 def paused():
     made = []
 
     def make(**kw):
-        a = PausedAgent(**kw)
+        a = FrameAgent(**kw)
         made.append(a)
         return a
 
@@ -283,15 +76,8 @@ def _tls(tmp_path):
                  f"ssl_certificate_key {certs['engine_key']};")
 
 
-def _group(s):
-    return next(g for g in s.status()["groups"] if g["name"] == "pg")
-
-
 def _conn_status(s, agent):
-    """status of the worker's one conn to `agent`"""
-    a = next(a for a in _group(s)["agents"] if a["addr"] == agent.addr)
-    assert len(a["conns"]) == 1
-    return a["conns"][0]
+    return conn_status(s, "pg", agent)
 
 
 def _wait(fetch, pred, what, timeout=10):
@@ -312,11 +98,11 @@ def _start(stack, agents, blocks, servers=None, extra="", **kw):
     return s
 
 
-def _loc(path, extra="", timeout="300ms"):
+def _loc(path, extra="", timeout="300ms", body_max="1m"):
     return (f"location {path} {{ xngin_enable on; xngin_group pg; "
             f"xngin_timeout {timeout}; xngin_fail close; "
-            f"xngin_body_inspect on; xngin_body_max 1m; "
-            f"client_max_body_size 2m; proxy_pass http://backend; "
+            f"xngin_body_inspect on; xngin_body_max {body_max}; "
+            f"client_max_body_size 64m; proxy_pass http://backend; "
             f"{extra} }}\n")
 
 
@@ -347,11 +133,7 @@ def _drained(s, agent):
     _wait(lambda: _conn_status(s, agent)["out_bytes"], lambda n: n == 0,
           "queue drained")
     conn = agent.conns[0]
-    # out_bytes 0: written, not yet read
-    seen = -1
-    while seen != conn.nread:
-        seen = conn.nread
-        time.sleep(0.2)
+    conn.settle()       # out_bytes 0: written, not yet read
     assert len(agent.conns) == 1 and not conn.eof, conn.error
     return conn
 
@@ -366,31 +148,39 @@ def test_request_bodies_after_requests_end(stack, tmp_path, paused, tls):
     """Uploads queued on a conn whose agent does not read, ended in every
     way: the client leaves one byte short, the verdict wait runs out
     (twice: the retry queues the body again), and the 503 moves on to an
-    error_page location while the body is still queued."""
+    error_page location while the body is still queued.  And one of a
+    mirror subrequest, which sends the body its parent read."""
     ctx, extra = _tls(tmp_path) if tls else (None, "")
     a = paused(tls=ctx)
     s = _start(stack, [a],
                _loc("/left", timeout="20s") + _loc("/late")
                + _loc("/hop", "error_page 503 = @hop;")
                + "location @hop { client_max_body_size 2m; "
-                 "proxy_pass http://backend; }\n", extra=extra)
+                 "proxy_pass http://backend; }\n"
+               + "location /mirror { mirror /sub; "
+                 "client_body_buffer_size 1m; "
+                 "proxy_pass http://backend; }\n"
+               + _loc("= /sub", "internal;"), extra=extra)
     a.pause()
 
     left = [_post(s, f"/left{i}", _bytes(f"left{i}"), cut=1)
             for i in range(3)]
     late = [_post(s, f"/late{i}", _bytes(f"late{i}")) for i in range(2)]
     hop = _post(s, "/hop", _bytes("hop"))
+    # the parent is not inspected; it ends once the subrequest did
+    mirror = _post(s, "/mirror", _bytes("sub"))
 
     assert [_status_line(c) for c in late] == [503, 503]
     assert _status_line(hop) == 200
+    assert _status_line(mirror) == 200
     _wait(lambda: _conn_status(s, a)["streams"], lambda n: n == 3,
           "streams of the unfinished uploads")
     for c in left:
         c.close()
     _wait(lambda: _conn_status(s, a)["streams"], lambda n: n == 0,
           "every request ended")
-    # nearly all of the nine bodies: the socket took the first bytes only
-    assert _conn_status(s, a)["out_bytes"] > 7 * N
+    # nearly all of the 11 bodies: the socket took the first bytes only
+    assert _conn_status(s, a)["out_bytes"] > 9 * N
 
     # requests that take over the memory just freed
     for i in range(4):
@@ -400,7 +190,7 @@ def test_request_bodies_after_requests_end(stack, tmp_path, paused, tls):
     got = _drained(s, a).streams()
     assert sorted(st["uri"] for st in got) == [
         "/hop", "/hop", "/late0", "/late0", "/late1", "/late1",
-        "/left0", "/left1", "/left2"]
+        "/left0", "/left1", "/left2", "/sub", "/sub"]
     for st in got:
         want = _bytes(st["uri"][1:])
         if st["uri"].startswith("/left"):
@@ -413,9 +203,11 @@ def test_request_bodies_after_requests_end(stack, tmp_path, paused, tls):
 def test_retry_queued_on_two_conns(stack, paused):
     """The first agent's queue is over its send_queue mark when the
     verdict wait runs out, so the retry queues the body on the second
-    agent's conn: when the request ends, its frames sit on both."""
+    agent's conn: when the request ends, its frames sit on both.  What
+    was copied leaves the first conn's send-queue account in full: it
+    takes the next request, not the backup."""
     a, b = paused(), paused()
-    s = _start(stack, [a, b], _loc("/up"),
+    s = _start(stack, [a, b], _loc("/up") + _loc("/next", timeout="20s"),
                servers=[a.addr, b.addr + " backup"],
                extra="send_queue 64k;")
     a.pause()
@@ -429,6 +221,77 @@ def test_retry_queued_on_two_conns(stack, paused):
     for x in (a, b):
         (st,) = _drained(s, x).streams()
         assert st["body"] == body and st["last"] and st["aborted"]
+
+    a.allow = b.allow = True
+    assert s.request("/next", method="POST",
+                     data=_bytes("next"))[0] == 200
+    (_, st) = a.conns[0].streams()
+    assert st["uri"] == "/next" and st["body"] == _bytes("next")
+    _alive(s)
+
+
+def test_retry_answered_by_other_agent(stack, paused):
+    """The usual failover: the first agent does not read, the second one
+    gets the retry, reads it and allows.  Its frames leave the request's
+    list from the middle, oldest first, with the newer ones still queued
+    and the first agent's behind them; those outlive the request."""
+    a, b = paused(), paused(allow=True)
+    s = _start(stack, [a, b], _loc("/up", timeout="2s"),
+               servers=[a.addr, b.addr + " backup"],
+               extra="send_queue 64k;")
+    a.pause()
+    body = _bytes("up", 2 * N)
+    assert _status_line(_post(s, "/up", body)) == 200
+    assert _conn_status(s, a)["out_bytes"] > N
+    assert s.request("/churn", method="POST", data=b"#" * N)[0] == 200
+
+    (st,) = _drained(s, b).streams()
+    assert st["body"] == body and st["last"] and not st["aborted"]
+    (st,) = _drained(s, a).streams()
+    assert st["body"] == body and st["last"] and st["aborted"]
+    _alive(s)
+
+
+def test_teardown_cost_does_not_grow_with_the_queue(stack, paused):
+    """What the end of a request costs the worker does not depend on how
+    much the agent has not read yet: the same number of small uploads
+    ends behind a short queue and behind one of a hundred thousand pkts.
+    Compared by the worker's CPU time, not by the clock.  An engine that
+    walks the conn's queue once per request takes many times as long for
+    the second."""
+    a = paused(max_frame=1024)
+    s = _start(stack, [a],
+               _loc("/up", timeout="60s", body_max="32m"),
+               extra="send_queue 1000m; ping_interval 60s;",
+               worker_connections=1024)
+    a.pause()
+    open_ = 0
+
+    def end_uploads(n=ENDED):
+        clients = [_post(s, "/up/small", b"small", cut=1)
+                   for _ in range(n)]
+        _wait(lambda: _conn_status(s, a)["streams"],
+              lambda v: v == open_ + n, "the small uploads' streams")
+        cpu = worker_cpu(s)
+        for c in clients:
+            c.close()
+        _wait(lambda: _conn_status(s, a)["streams"],
+              lambda v: v == open_, "their end")
+        return worker_cpu(s) - cpu
+
+    end_uploads(50)                     # warm up
+    short = end_uploads()
+    # two pkts per frame
+    big = [_post(s, "/up/big", bytes(BIG), cut=1) for _ in range(3)]
+    open_ = len(big)
+    _wait(lambda: _conn_status(s, a)["out_bytes"],
+          lambda v: v > open_ * BIG, "the long queue", 60)
+    long = end_uploads()
+    print(f"worker CPU, {ENDED} ends: short queue {short:.2f} s, "
+          f"long queue {long:.2f} s")
+    for c in big:
+        c.close()
+    assert long < 5 * short + 0.1, (short, long)
     _alive(s)
 
 
@@ -493,8 +356,49 @@ def test_conn_closes_under_live_requests(stack, paused):
     (st,) = _drained(s, b).streams()
     assert st["uri"] == "/up/whole" and st["body"] == _bytes("whole")
     assert st["last"] and not st["aborted"]
-    _wait(lambda: sum(c["streams"] for x in _group(s)["agents"]
+    _wait(lambda: sum(c["streams"] for x in group_status(s, "pg")["agents"]
                       for c in x["conns"]), lambda n: n == 0, "no stream")
+    _alive(s)
+
+
+@pytest.mark.parametrize("end", ["drain", "close"])
+def test_copies_are_freed(stack, paused, end):
+    """Requests end with their frames queued, round after round; the
+    agent then reads all of it, or closes the conn with the copies still
+    queued.  Either way they are freed: the worker does not grow by a
+    round's bodies each time."""
+    a = paused()
+    s = _start(stack, [a], _loc("/up", timeout="20s"))
+    pid = worker_pid(s)
+    if has_asan(pid):
+        pytest.skip("ASan keeps freed memory in quarantine: RSS shows "
+                    "no free")
+    rss = []
+    for i in range(6):
+        conn = a.conns[-1]
+        a.pause()
+        up = [_post(s, "/up", bytes(BODY_1M), cut=1) for _ in range(4)]
+        _wait(lambda: _conn_status(s, a),
+              lambda c: c["streams"] == 4 and c["out_bytes"] > 3 * BODY_1M,
+              "four bodies queued")
+        for c in up:
+            c.close()
+        _wait(lambda: _conn_status(s, a)["streams"], lambda n: n == 0,
+              "the requests ended")
+        assert _conn_status(s, a)["out_bytes"] > 3 * BODY_1M
+        if end == "drain":
+            _drained(s, a)
+        else:
+            conn.close()
+            _wait(lambda: len(a.conns), lambda n: n == i + 2,
+                  "the next conn")
+            a.resume()
+            _wait(lambda: _conn_status(s, a)["ready"], bool, "it is ready")
+        rss.append(rss_kib(pid))
+    # what malloc keeps moves the level by about a round's bodies (4 MiB);
+    # copies never freed add as much in each of the five rounds
+    print("worker RSS, KiB:", rss)
+    assert rss[-1] - rss[0] < 10 * 1024, rss
     _alive(s)
 
 
@@ -537,6 +441,8 @@ def test_partly_sent_frame_stays_whole(stack, tmp_path, paused):
         # nginx read the body in pieces of a frame or less and wrote each
         # on its own: the kernel took whole frames only
         _drained(s, a)
+    else:
+        pytest.fail("the socket never cut a frame")
 
     n = queued()
     assert s.request("/tap/x")[0] == 200
@@ -607,6 +513,8 @@ def test_request_ends_after_single_process_reload(stack, paused):
     (st,) = conn.streams()
     assert st["body"] == _bytes("up")[:-1]
     assert st["aborted"] and not st["last"]
+    # the reload went through: a config that fails keeps the old one
+    assert "[emerg]" not in s.error_log(), s.error_log()[-2000:]
 
     proc.send_signal(signal.SIGQUIT)
     try:
@@ -618,27 +526,31 @@ def test_request_ends_after_single_process_reload(stack, paused):
 
 # ---- no memory for the copy ----
 
-DENY = (xnap.enc_kv("action", "deny")
-        + xnap.enc_kv("status", xnap.Raw(xnap.VT_INT32,
-                                         xnap.enc_svarint(403))))
-
-
 # the verdict's answer ends the request at once, inside the read of the
 # verdict: no wait for the client to close first
 AT_ONCE = "lingering_close off;"
 
 
-def _verdict(sid):
-    return xnap.enc_frame(xnap.FT_VERDICT, xnap.FL_FIN, sid, 0, DENY)
-
-
-def _reset_logged(s, faults=(1,)):
-    """the injected failure, its [crit] line and the conn's reset: one
-    each; the worker lives"""
+def _reset_logged(s, nth=1):
+    """the injected failure of the nth copy, its [crit] line and the
+    conn's reset: one each"""
     log = s.wait_log(CONN_RESET, name="error.log")
     assert log.count(CONN_RESET) == 1, log[-2000:]
-    assert log.count("materialize alloc failed") == len(faults)
-    stacklib.assert_injected(log, [("materialize", n) for n in faults])
+    assert log.count("materialize alloc failed") == 1
+    stacklib.assert_injected(log, [("materialize", nth)])
+
+
+@contextlib.contextmanager
+def _stopped(s):
+    """the worker (its pid) stands still: whatever is sent to it
+    meanwhile it finds in one batch of events, before the posted close
+    of a conn that a failed copy marks for reset"""
+    (worker,) = s.worker_pids()
+    os.kill(worker, signal.SIGSTOP)
+    try:
+        yield worker
+    finally:
+        os.kill(worker, signal.SIGCONT)
 
 
 def _ended(conn):
@@ -649,11 +561,14 @@ def _ended(conn):
 
 
 @needs_fault
-@pytest.mark.parametrize("ping", [False, True], ids=["quiet", "ping"])
-@pytest.mark.parametrize("tls", [False, True], ids=["plain", "tls"])
-def test_failed_copy_resets_conn(stack, tmp_path, paused, tls, ping):
+@pytest.mark.parametrize("tls,ping,nth", [
+    (False, False, 1), (False, True, 1), (True, False, 1), (True, True, 1),
+    (False, True, 3)],
+    ids=["plain-quiet", "plain-ping", "tls-quiet", "tls-ping", "third"])
+def test_failed_copy_resets_conn(stack, tmp_path, paused, tls, ping, nth):
     """An early deny ends the request with most of its body queued, and
-    the copy of the last frame fails.  The conn is writable at that very
+    the copy of the last frame fails, or, with the last two copied, that
+    of the one before them.  The conn is writable at that very
     moment, and the PING behind the verdict asks for a write: still
     nothing goes out after what was sent before.  The conn closes, comes
     back, and its next request gets a verdict.  The request's other
@@ -662,7 +577,8 @@ def test_failed_copy_resets_conn(stack, tmp_path, paused, tls, ping):
     ctx, extra = _tls(tmp_path) if tls else (None, "")
     a = paused(tls=ctx, allow=True)
     s = _start(stack, [a], _loc("/up", AT_ONCE, "20s"), extra=extra,
-               nginx_env={"XNGIN_FAULT": "materialize:1,materialize:2"})
+               nginx_env={"XNGIN_FAULT":
+                          f"materialize:{nth},materialize:{nth + 1}"})
     conn = a.conns[0]
     a.pause()
     c = _post(s, "/up", _bytes("up"))
@@ -670,26 +586,19 @@ def test_failed_copy_resets_conn(stack, tmp_path, paused, tls, ping):
           "the body queued")
 
     # the worker finds the verdict and room in the socket in one event
-    (worker,) = s.worker_pids()
-    os.kill(worker, signal.SIGSTOP)
-    try:
+    with _stopped(s) as worker:
         a.resume()
-        seen = -1
-        while seen != conn.nread or conn.unread():
-            seen = conn.nread
-            time.sleep(0.2)
-        conn.send(_verdict(1) + (xnap.enc_frame(
+        seen = conn.settle()
+        conn.send(verdict(1, "deny", 403) + (xnap.enc_frame(
             xnap.FT_PING, 0, 0, 7, xnap.enc_kv("data", b"x"))
             if ping else b""))
-    finally:
-        os.kill(worker, signal.SIGCONT)
     assert _status_line(c) == 403
 
     (st,) = _ended(conn)
     assert conn.nread == seen, "written to after the failed copy"
     assert _bytes("up").startswith(st["body"]) and st["body"]
     assert not st["last"] and not st["aborted"]
-    _reset_logged(s)
+    _reset_logged(s, nth)
 
     _wait(lambda: _conn_status(s, a)["ready"], bool, "the conn is back")
     assert s.request("/up/next", method="POST", data=b"next")[0] == 200
@@ -725,7 +634,9 @@ def test_failed_copy_fails_other_streams(stack, paused):
     slow.sendall(_bytes("slow")[-1:])
     assert _status_line(slow) == 503
 
-    for st in _ended(conn):
+    got = _ended(conn)
+    assert got[0]["uri"] == "/up/whole" and got[0]["body"], got
+    for st in got:
         want = _bytes(st["uri"].rsplit("/", 1)[1])
         assert want.startswith(st["body"]), st["uri"]
         assert not st["aborted"], st["uri"]
@@ -733,7 +644,7 @@ def test_failed_copy_fails_other_streams(stack, paused):
     assert st["uri"] == "/up/whole" and st["body"] == _bytes("whole")
     assert st["last"] and not st["aborted"]
     _wait(lambda: _conn_status(s, a)["ready"], bool, "the conn is back")
-    _wait(lambda: sum(c["streams"] for x in _group(s)["agents"]
+    _wait(lambda: sum(c["streams"] for x in group_status(s, "pg")["agents"]
                       for c in x["conns"]), lambda n: n == 0, "no stream")
     _alive(s)
 
@@ -784,18 +695,14 @@ def test_no_request_goes_to_a_conn_being_reset(stack, paused):
     late.sendall(b"GET /after HTTP/1.1\r\nHost: x\r\n\r\n")
     assert late.recv(4096).startswith(b"HTTP/1.1 200 ")
 
-    (worker,) = s.worker_pids()
-    os.kill(worker, signal.SIGSTOP)
-    try:
-        conn.send(_verdict(1))
+    with _stopped(s):
+        conn.send(verdict(1, "deny", 403))
         late.sendall(b"POST /up/late HTTP/1.1\r\nHost: x\r\n"
                      b"Connection: close\r\nContent-Length: 4\r\n\r\n"
                      b"late")
-    finally:
-        os.kill(worker, signal.SIGCONT)
     assert _status_line(first) == 403
     _reset_logged(s)
-    assert _group(s)["held"] == 1
+    assert group_status(s, "pg")["held"] == 1
     b.hello.set()
     assert _status_line(late) == 200
 
@@ -803,3 +710,45 @@ def test_no_request_goes_to_a_conn_being_reset(stack, paused):
     assert st["uri"] == "/up/late"
     assert [st["uri"] for st in _ended(conn)] == ["/up"]
     _alive(s)
+
+
+@needs_fault
+def test_no_response_passes_on_a_conn_being_reset(stack, paused):
+    """An upstream's response head arrives after the failed copy but
+    before the conn is closed.  The agent never offered to inspect
+    responses, so with its conn up they pass; a conn about to close is
+    not up, and the response is failed by policy, as it would be a
+    moment later."""
+    a = paused(caps=xnap.CAP_BODY)
+    gate = threading.Event()
+    be = Backend({"/res/ready": {"body": b"ready"},
+                  "/res/late": {"body": b"late", "head_gate": gate}})
+    try:
+        s = _start(stack, [a],
+                   _loc("/up", AT_ONCE, "20s")
+                   + "location /res/ { xngin_enable on; xngin_group waf; "
+                     "xngin_response_group pg; xngin_response on; "
+                     "xngin_timeout 20s; xngin_fail close; "
+                     f"proxy_pass http://127.0.0.1:{be.port}; }}\n",
+                   nginx_env={"XNGIN_FAULT": "materialize:1"})
+        assert s.request("/res/ready")[0] == 200
+
+        a.pause()
+        up = _post(s, "/up", _bytes("up"))
+        _wait(lambda: _conn_status(s, a)["out_bytes"], lambda n: n > N // 4,
+              "the body queued")
+        late = socket.create_connection(("127.0.0.1", s.listen_port), 10)
+        late.sendall(b"GET /res/late HTTP/1.1\r\nHost: x\r\n"
+                     b"Connection: close\r\n\r\n")
+        _wait(lambda: [h[1] for h in be.hits], lambda v: "/res/late" in v,
+              "the request upstream")
+        with _stopped(s):
+            a.conns[0].send(verdict(1, "deny", 403))
+            gate.set()
+            _wait(lambda: be.done, lambda v: "/res/late" in v, "its response")
+        assert _status_line(up) == 403
+        assert _status_line(late) == 503
+        _reset_logged(s)
+        _alive(s)
+    finally:
+        be.close()
