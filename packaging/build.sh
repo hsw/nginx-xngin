@@ -208,12 +208,11 @@ configure_distro() {
 }
 
 configure_org() {
-    local dir="$1" v3="$2"
+    local dir="$1"
     local args=(--with-compat --with-http_ssl_module --with-http_v2_module
-                --with-http_auth_request_module
+                --with-http_v3_module --with-http_auth_request_module
                 --with-stream --with-stream_ssl_module --with-stream_ssl_preread_module
                 --add-dynamic-module="$SRC/module" --add-dynamic-module="$SRC/ssl-fingerprint")
-    [ "$v3" = 1 ] && args+=(--with-http_v3_module)
     ( cd "$dir" && ./configure "${args[@]}" ) || return 1
 }
 
@@ -312,10 +311,11 @@ build_target() {
         confdesc="distro nginx -V args"
         grep -q 'with-http_v3_module' <<<"$CONFARGS" && h3=yes
     else
-        if configure_org "$dir" 1; then h3=yes
-        else warn "v3 configure failed — retrying without h3"; rm -rf "$dir/objs"
-             configure_org "$dir" 0 || die "configure (org) nginx-$ver"; fi
-        confdesc="--with-compat ssl v2 $([ "$h3" = yes ] && echo v3) stream+ssl"
+        # no retry without HTTP/3: the compat signature is the same either
+        # way, so nothing later would notice such a module
+        configure_org "$dir" || die "configure (org, with HTTP/3) nginx-$ver"
+        h3=yes
+        confdesc="--with-compat ssl v2 v3 stream+ssl"
     fi
 
     ( cd "$dir" && make -k modules -j"$(nproc)" ) || true
