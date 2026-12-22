@@ -142,13 +142,20 @@ ngx_http_xngin_conn_drained(ngx_event_t *ev)
 /* ---------- stream table (open addressing, backward-shift del) ---------- */
 
 /* the table is a power of two >= 2 x max_streams_conf, so it is never
-   more than half full.  Stream ids are odd (1, 3, 5, ...): their home
-   slot is sid / 2, which puts consecutive streams in consecutive slots
-   (sid itself would leave every even home slot unused) */
+   more than half full.  Stream ids are odd and consecutive (1, 3, 5,
+   ...), so sid / 2 as the home slot would put the open streams side by
+   side, in one run as long as their number: a delete in front of it
+   walks it to its end (the backward shift).  Fibonacci hashing (the
+   top bits of sid / 2 times 2^64 / golden ratio) spreads consecutive
+   ids evenly over the table, which keeps the runs short.
+   test_conn_fail_streams.py picks its ids for the slots they get and
+   reads those from stream_add's debug line: another hash needs other
+   ids there */
 static ngx_inline ngx_uint_t
 ngx_http_xngin_stream_home(ngx_http_xngin_conn_t *c, uint64_t sid)
 {
-    return (ngx_uint_t) ((sid >> 1) & (c->streams_cap - 1));
+    return (ngx_uint_t) (((sid >> 1) * 0x9E3779B97F4A7C15ULL)
+                         >> c->streams_shift);
 }
 
 
@@ -170,6 +177,9 @@ ngx_http_xngin_stream_add(ngx_http_xngin_conn_t *c, uint64_t sid,
             st->ctx = ctx;
             c->nstreams++;
             ngx_http_xngin_conn_gauge(c);
+            ngx_log_debug3(NGX_LOG_DEBUG_HTTP, ngx_cycle->log, 0,
+                           "xngin: stream %uL home %ui slot %ui",
+                           sid, home, (home + i) & mask);
             return;
         }
     }
@@ -288,7 +298,7 @@ ngx_int_t
 ngx_http_xngin_conn_init_worker(ngx_http_xngin_main_conf_t *mmcf,
     ngx_cycle_t *cycle)
 {
-    ngx_uint_t               i, j, k, cap;
+    ngx_uint_t               i, j, k, cap, shift;
     ngx_event_t             *rev;
     ngx_http_xngin_group_t  *g, **gp;
     ngx_http_xngin_agent_t  *a;
@@ -348,12 +358,15 @@ ngx_http_xngin_conn_init_worker(ngx_http_xngin_main_conf_t *mmcf,
                 c->max_streams = c->max_streams_conf;
 
                 /* a power of two >= 2 x max_streams: never over half
-                   full (stream_home) */
+                   full (stream_home).  At least 2 slots: the shift
+                   stays below 64 */
+                shift = 63;
                 for (cap = 2; cap < 2 * c->max_streams_conf; cap <<= 1) {
-                    /* void */
+                    shift--;
                 }
 
                 c->streams_cap = cap;
+                c->streams_shift = shift;
                 c->streams = ngx_pcalloc(cycle->pool,
                             c->streams_cap * sizeof(ngx_xnap_stream_t));
                 c->rbuf = ngx_alloc(XNAP_RBUF_SIZE, cycle->log);

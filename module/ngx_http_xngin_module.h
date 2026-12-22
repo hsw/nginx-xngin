@@ -459,6 +459,7 @@ struct ngx_http_xngin_conn_s {
 
     ngx_xnap_stream_t      *streams;
     ngx_uint_t              streams_cap;
+    ngx_uint_t              streams_shift; /* 64 - log2(streams_cap) */
     ngx_uint_t              nstreams;
     uint64_t                next_sid;   /* odd ids */
     ngx_uint_t              max_streams; /* negotiated: the smaller of
