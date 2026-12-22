@@ -547,11 +547,12 @@ ngx_http_xngin_build_notify(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
     {
         SSL *ssl = r->connection->ssl ? r->connection->ssl->connection : NULL;
 
-        ngx_xnap_wbuf_kv_bool(wb, "tls",
-                              r->connection->ssl != NULL
-                              && r->connection->ssl->handshaked);
+        /* not ssl->handshaked: QUIC sets it at the client's Finished,
+           after a 0-RTT request, and by then the version, SNI and ALPN
+           are long negotiated */
+        ngx_xnap_wbuf_kv_bool(wb, "tls", ssl != NULL);
 
-        if (ssl && r->connection->ssl->handshaked) {
+        if (ssl) {
             const char           *ver;
             const char           *sni;
             const unsigned char  *alpn = NULL;
@@ -650,9 +651,11 @@ ngx_http_xngin_build_notify(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
     }
 
     /* fp-skipped: fingerprints the operator asked for that could not
-       be produced (capture window overflow, CH over the cap, or a
-       shadowed msg cb under QUIC openssl-compat) — lets the agent
-       distinguish "absent" from "lost" */
+       be produced (capture window overflow, CH over the cap, a
+       shadowed msg cb under QUIC openssl-compat, or a request that
+       came before what the fingerprint is taken from: 0-RTT data, h3
+       SETTINGS still missing) — lets the agent distinguish "absent"
+       from "lost" */
     {
         u_char                     skb[64], *e = skb;
         ngx_http_xngin_hello_t    *hello = NULL;
@@ -665,14 +668,22 @@ ngx_http_xngin_build_notify(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
             { XFP_SKIP_JA4L,    ngx_string("ja4l") },
             { XFP_SKIP_QUIC_TP, ngx_string("quic-tp") },
         };
-        ngx_uint_t                 i;
+        ngx_uint_t                 i, skip, h2_lost = 0;
 
 #if (NGX_SSL)
         hello = ngx_http_xngin_tls_hello(r->connection);
 #endif
         if (hello && hello->tlsfp) {
+            skip = hello->fp_skip;
+
+            if (hello->ja4l.len == 0) {
+                /* computed at the client's Finished, which a 0-RTT
+                   request precedes */
+                skip |= XFP_SKIP_JA4L;
+            }
+
             for (i = 0; i < 4; i++) {
-                if (hello->fp_skip & skips[i].bit) {
+                if (skip & skips[i].bit) {
                     if (e != skb) {
                         *e++ = ',';
                     }
@@ -681,7 +692,15 @@ ngx_http_xngin_build_notify(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
                 }
             }
         }
-        if (ngx_http_xngin_h2fp_skipped(r->connection)) {
+        if (hello && hello->h2fp
+            && r->http_version == NGX_HTTP_VERSION_20
+            && ngx_http_xngin_h2fp_get(r->connection) == NULL)
+        {
+            /* no tee, for the whole connection: accepted 0-RTT over TCP
+               delivers the preface before the Finished installs it */
+            h2_lost = 1;
+        }
+        if (h2_lost || ngx_http_xngin_h2fp_skipped(r->connection)) {
             if (e != skb) {
                 *e++ = ',';
             }
@@ -1151,7 +1170,7 @@ ngx_http_xngin_notify_bound(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
                  resp ? 0 : ngx_http_xngin_req_hdr_coding(lcf));
 
 #if (NGX_SSL)
-    if (r->connection->ssl && r->connection->ssl->handshaked) {
+    if (r->connection->ssl) {
         ngx_http_xngin_hello_t *hello;
 
         bound += 256;   /* tls-version / sni / alpn strings */

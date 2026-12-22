@@ -336,7 +336,8 @@ ngx_ssl_fp_h2_defer(ngx_connection_t *c, SSL *ssl)
 
 #ifdef SSL_READ_EARLY_DATA_SUCCESS
     /* accepted 0-RTT delivers the preface before the Finished: the tee
-       cannot see it, a deferral would only delay the early data */
+       cannot see it, a deferral would only delay the early data.
+       $xngin_fp_skipped lists h2-fp */
     if (SSL_get_early_data_status(ssl) == SSL_EARLY_DATA_ACCEPTED) {
         return;
     }
@@ -1457,7 +1458,9 @@ ngx_ssl_fp_tls_skipped(ngx_connection_t *c)
         return 0;
     }
 
-    return h->fp_skip;
+    /* JA4L is computed at the client's Finished, which a 0-RTT request
+       precedes */
+    return h->fp_skip | (h->ja4l.len ? 0 : NGX_SSL_FP_SKIP_JA4L);
 }
 
 

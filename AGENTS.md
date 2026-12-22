@@ -137,7 +137,8 @@ python3 -m pytest test/cases -q
   entry tail over 512 bytes), `head_trim` (the trim allocations of an
   over-cap request NOTIFY under `xngin_head_uninspectable trim`),
   `hdr_edit` (an hdr-set or hdr-unset entry's allocations; a held
-  response's Range removal counts too). Each fire logs WARN `xngin: fault <site> injected at
+  response's Range removal counts too), `h2fp_block` (a fragment of a
+  first h2 header block split into CONTINUATIONs). Each fire logs WARN `xngin: fault <site> injected at
   hit <n>`: assert it (`stacklib.assert_injected`), or a fault that
   never fired passes; an invalid entry (an empty one too: `,,` or a
   trailing comma) and any past the 8th in the list, valid or not, is
@@ -901,6 +902,14 @@ python3 -m pytest test/cases -q
   `quic_tps` renders into a fixed 512-byte buffer: the list grows
   up to 3.5 bytes per input byte (`GREASE,` from a 2-byte
   zero-length param), and slim NOTIFYs keep it.
+- A 0-RTT request runs before the client's Finished. Over QUIC
+  `c->ssl->handshaked` is still 0 then (over TCP nginx sets it once early
+  data is accepted): test `c->ssl`, the version, SNI and ALPN are
+  negotiated. What the Finished hook makes is missing: `ja4l` for that
+  request, the h2 tee for the whole connection. `fp-skipped` derives both
+  from the empty value when it is read, no bit is set for them. Tests:
+  `test_0rtt_notify.py`, `test_fp_0rtt_skipped.py` (early data over TCP
+  from `openssl s_client`; Python's `ssl` cannot send any).
 - TLS msg cb is detached per-conn at client Finished
   (`SSL_set_msg_callback(ssl, NULL)`) — the ctx cb stays installed for
   future conns; only the per-SSL copy drops, so post-handshake records

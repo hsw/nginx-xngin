@@ -111,6 +111,9 @@ typedef ngx_http_core_loc_conf_t  ngx_http_xngin_loc_t;
  *                      checks (an hdr-unset one only when the request
  *                      has the header; the Range removal of a held
  *                      response counts as one too)
+ *   h2fp_block         hblk_add() fails: a fragment of a first HTTP/2
+ *                      header block split into CONTINUATION frames; the
+ *                      connection has no h2-fp and fp-skipped lists it
  */
 #if (XNGIN_FAULT)
 
@@ -121,6 +124,7 @@ typedef ngx_http_core_loc_conf_t  ngx_http_xngin_loc_t;
 #define XNGIN_FAULT_CACHE_TAIL         3
 #define XNGIN_FAULT_HEAD_TRIM          4
 #define XNGIN_FAULT_HDR_EDIT           5
+#define XNGIN_FAULT_H2FP_BLOCK         6
 
 #define XNGIN_FAULT_HIT(site, frame)                                         \
     ngx_http_xngin_fault_hit(XNGIN_FAULT_ ## site, frame)
@@ -1031,7 +1035,9 @@ typedef struct {
 #define XFP_SKIP_CH       0x01   /* ch-raw (and ja4): CH over capture cap,
                                     or msg cb shadowed (QUIC compat) */
 #define XFP_SKIP_JA4      0x02   /* ja4/ja4one: no ch_raw to parse */
-#define XFP_SKIP_JA4L     0x04   /* ja4l: Finished hook shadowed */
+#define XFP_SKIP_JA4L     0x04   /* ja4l: Finished hook shadowed; the
+                                    NOTIFY also adds it itself while
+                                    ja4l is empty (0-RTT) */
 #define XFP_SKIP_QUIC_TP  0x08   /* quic-tp/quic-tps: CH unavailable */
 
 /* want-mask bits for ngx_http_xngin_ja4_ensure: which fingerprints to
