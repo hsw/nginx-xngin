@@ -9,8 +9,9 @@
   .so pair (TLS/TCP/h2/h3/HTTP fingerprints; no agent machinery); see
   gotchas
 - `agents/go/` — xngin-go SDK + `cmd/edge-guard` (ACL + rate-limit agent)
-  + `internal/bodystreamagent` (test helper for
-  `test/cases/test_sdk_body_stream.py`)
+  + the test helpers `internal/bodystreamagent`
+  (`test/cases/test_sdk_body_stream.py`) and `internal/abortagent`
+  (`test/cases/test_sdk_abort.py`)
 - `agents/rust/` — xngin-rs SDK + `examples/mini_waf.rs` (regex WAF
   agent) + `examples/crs_waf/` (OWASP CRS agent via zentinel-modsec;
   per-vhost rulesets selected by `xngin_var waf_profile`; `events.rs`
