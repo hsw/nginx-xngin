@@ -399,26 +399,29 @@ def _doc_body_errors():
 
 def test_unparsed_body_denied_by_documented_rules(stack, tmp_path,
                                                   crs_waf_bin):
-    """a JSON body the engine parses only in part passes a profile that
-    has no rule on REQBODY_ERROR and is denied 400 by the documented
-    body-errors.conf; a whole one gets the rules' own verdict"""
-    conf = tmp_path / "errors.conf"
-    conf.write_text(RULES.format(engine="On").replace("ARGS:q", "ARGS")
-                    + _doc_body_errors())
+    """a JSON body the engine parses only in part passes a rule on ARGS
+    and is denied 400 once the documented body-errors.conf joins that
+    rule; a whole one gets the rule's own verdict in both profiles"""
+    rules = RULES.format(engine="On").replace("ARGS:q", "ARGS")
+    plain, errors = tmp_path / "plain.conf", tmp_path / "errors.conf"
+    plain.write_text(rules)
+    errors.write_text(rules + _doc_body_errors())
     s, ev = _start(stack, tmp_path, crs_waf_bin,
-                   extra=("--profile", f"errors={conf}"),
-                   blocks="""location /errors/ { xngin_enable on;
-        xngin_group waf; xngin_var waf_profile "errors";
-        xngin_body_inspect on; proxy_pass http://backend; }
-""")
+                   extra=("--profile", f"plain={plain}",
+                          "--profile", f"errors={errors}"),
+                   blocks="".join(f"""location /{name}/ {{ xngin_enable on;
+        xngin_group waf; xngin_var waf_profile "{name}";
+        xngin_body_inspect on; proxy_pass http://backend; }}
+""" for name in ("plain", "errors")))
     js = {"Content-Type": "application/json"}
-    assert _req(s, "/errors/", "POST", js, '{"z":1}')[0] == 200
-    assert _req(s, "/errors/", "POST", js, '{"q":"attack"}')[0] == 403
+    for uri in "/plain/", "/errors/":
+        assert _req(s, uri, "POST", js, '{"z":1}')[0] == 200, uri
+        assert _req(s, uri, "POST", js, '{"q":"attack"}')[0] == 403, uri
     for name, body in UNPARSED.items():
-        assert _req(s, "/", "POST", js, body)[0] == 200, name
+        assert _req(s, "/plain/", "POST", js, body)[0] == 200, name
         assert _req(s, "/errors/", "POST", js, body)[0] == 400, name
-    recs = _settled(ev, 1 + len(UNPARSED))
-    assert [_rules(t) for t in recs[1:]] == [["200002"]] * len(UNPARSED)
+    recs = _settled(ev, 2 + len(UNPARSED))
+    assert [_rules(t) for t in recs[2:]] == [["200002"]] * len(UNPARSED)
 
 
 @pytest.mark.parametrize("decode", [True, False],

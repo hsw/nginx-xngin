@@ -337,15 +337,21 @@ Notes:
 - Phase-1 rules (protocol enforcement, request-header rules) can deny
   at NOTIFY time — before the client body finishes uploading.
 - Keep `body-errors.conf` in every profile that inspects bodies. The
-  engine stops parsing a JSON body at 64 levels or 4096 values, an XML
-  one at 4096 values, and any body at a syntax error; it then sets
-  `REQBODY_ERROR` and runs phase 2 on what it has. No CRS rule reads
-  that variable, so without 200002 a body with its payload past that
-  point is allowed. 200002 and 200007 also refuse legitimate bodies
-  that large: exclude them by path for a bulk endpoint. Including the
-  whole `modsecurity.conf-recommended` works too, but it sets
-  `SecRuleEngine DetectionOnly` and a `SecResponseBodyMimeType` without
-  JSON: put it first and set both again after it.
+  engine stops parsing a JSON or XML body at 64 levels or 4096 values,
+  and a JSON, XML or multipart body at a syntax error; it then sets
+  `REQBODY_ERROR` and runs phase 2 on what it has. What follows is
+  missing from `ARGS`, which most CRS rules read, and no CRS rule reads
+  `REQBODY_ERROR`: without 200002 a payload past that point can pass.
+  200002 also refuses legitimate bodies that large, and 200007 any
+  request with 1000 arguments, query string included. Excluding them
+  for a bulk endpoint brings the gap back there: such a body is then
+  inspected only up to the limit. 200004 is the permissive form
+  ModSecurity recommends: a stray boundary-like line followed by a
+  valid delimiter passes it.
+- Including the whole `modsecurity.conf-recommended` works too, but it
+  sets `SecRuleEngine DetectionOnly` and a `SecResponseBodyMimeType`
+  without JSON: put it first, then set the engine mode again and add
+  your response types after it.
 - Set `SecRequestBodyLimitAction` with `SecRequestBodyLimit` (and the
   `SecResponseBodyLimit` pair alike): without an action a body over the
   limit is dropped and allowed uninspected.
