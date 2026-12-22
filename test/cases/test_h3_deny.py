@@ -1,10 +1,12 @@
-"""A deny or a fail-close 503 over HTTP/3, answered from an agent's event.
+"""A deny or a fail-close 503 over HTTP/3, answered from an agent's event
+or a timer.
 
-nginx sets rev->eof on a request stream once it has read the end of the
-request, which every complete request has. The module once took that for
-a client that had left: the stream was reset with no response and the
-access log said 499. A request that the client cancels must still give
-499, and one whose connection it closes 000.
+nginx sets rev->eof on a request stream once it has read the request to
+its end: a request with neither a body nor a Content-Length, or one whose
+body was read. The module once took that for a client that had left: the
+stream was reset with no response and the access log said 499. A request
+that the client cancels must still give 499, and one whose connection it
+closes 000.
 """
 
 import asyncio

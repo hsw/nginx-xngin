@@ -3890,11 +3890,11 @@ ngx_http_xngin_client_gone(ngx_http_request_t *r)
     ssize_t            n;
 
 #if (XNGIN_QUIC)
-    /* h3: rev->eof is the end of the request, which every complete one
-       has, not a client that left.  A client that gives a request up
-       resets its side of the stream (rev->error) or, when that has
-       ended already, only asks to stop ours (STOP_SENDING: nginx resets
-       it, c->write->error); a closed connection sets both */
+    /* h3: rev->eof means that the request was read to its end, not that
+       the client left.  A client that gives a request up resets its
+       side of the stream (rev->error) or, when that has ended already,
+       only asks to stop ours (STOP_SENDING: nginx resets it,
+       c->write->error); a closed connection sets both */
     if (c->quic) {
         return c->error || rev->error || c->write->error;
     }
