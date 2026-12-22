@@ -205,9 +205,14 @@ if HAVE_AIOQUIC:
         orig = aquic_tls.push_client_hello
 
         def patched(buf, hello):
-            start = buf.tell()
-            orig(buf, hello)
-            sent.append(buf.data_slice(start, buf.tell()))
+            if isinstance(buf, bytearray):      # aioquic 1.10 and later
+                start = len(buf)
+                orig(buf, hello)
+                sent.append(bytes(buf[start:]))
+            else:
+                start = buf.tell()
+                orig(buf, hello)
+                sent.append(buf.data_slice(start, buf.tell()))
 
         monkeypatch.setattr(aquic_tls, "push_client_hello", patched)
         return sent
