@@ -9,6 +9,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
 use tokio::sync::{Notify, Semaphore};
+use tokio::task::JoinHandle;
 
 use crate::proto::*;
 use crate::server::*;
@@ -94,6 +95,20 @@ fn spawn_server<H: AgentHandler>(srv: Server<H>) -> (DuplexStream, Arc<ServerSta
     let cfg = srv.conn_cfg();
     tokio::spawn(conn(Box::new(server), Arc::new(srv.handler), cfg));
     (client, stats)
+}
+
+/// [`conn_with_streams`], handing back the read loop's map of request
+/// streams as the conn's end left it.
+async fn conn_over<H: AgentHandler>(
+    sock: Box<dyn Io>,
+    handler: Arc<H>,
+    cfg: Arc<ConnCfg>,
+    streams: Streams,
+    tap_sem: Arc<Semaphore>,
+) -> Lives {
+    let mut lives = Lives::default();
+    conn_with_streams(sock, handler, cfg, streams, &mut lives, tap_sem).await;
+    lives
 }
 
 async fn handshake(c: &mut (impl AsyncRead + AsyncWrite + Unpin)) {
@@ -2713,10 +2728,584 @@ async fn request_streams_wait_for_a_request_slot() {
     assert_eq!(verdict_sids(&fs), vec![1, 3]);
 }
 
+// ---------- an ended request stream never reaches its handler ----------
+
+/// Records every call as "early:{uri}" or "handle:{uri}|{body}".
+/// `handle` waits on the gate for a uri starting "/hold",
+/// `early_verdict` for one starting "/park", and "/late" in either
+/// waits on a gate of its own; a call past its gate is recorded in
+/// `done`. `handle` panics for "/panic". `early_verdict` answers when
+/// the uri ends "/stop".
+struct Queue {
+    gate: Arc<Semaphore>,
+    late: Arc<Semaphore>,
+    calls: Entered,
+    done: Entered,
+}
+
+impl Queue {
+    /// Wait for `gate` to close: acquire fails at once then.
+    async fn wait(&self, gate: &Semaphore, call: String) {
+        let _ = gate.acquire().await;
+        self.done.lock().unwrap().push(call);
+    }
+}
+
+#[async_trait]
+impl AgentHandler for Queue {
+    async fn handle(&self, req: &Request) -> Verdict {
+        let uri = req.get("uri").unwrap_or("").to_string();
+        let seen = format!("{uri}|{}", String::from_utf8_lossy(&req.body));
+        let call = format!("handle:{seen}");
+        self.calls.lock().unwrap().push(call.clone());
+        assert!(uri != "/panic", "handle panics");
+        if uri.starts_with("/hold") {
+            self.wait(&self.gate, call).await;
+        } else if uri.starts_with("/late") {
+            self.wait(&self.late, call).await;
+        }
+        let mut v = Verdict::allow();
+        v.reason = Some(seen);
+        v
+    }
+
+    async fn early_verdict(&self, req: &Request) -> Option<Verdict> {
+        let uri = req.get("uri").unwrap_or("").to_string();
+        let call = format!("early:{uri}");
+        self.calls.lock().unwrap().push(call.clone());
+        if uri.starts_with("/park") {
+            self.wait(&self.gate, call).await;
+        }
+        uri.ends_with("/stop").then(|| {
+            let mut v = Verdict::allow();
+            v.reason = Some("early".into());
+            v
+        })
+    }
+}
+
+/// A conn over a [`Queue`] handler, with what the tests look at.
+struct Queued {
+    c: DuplexStream,
+    gate: Arc<Semaphore>,
+    late: Arc<Semaphore>,
+    calls: Entered,
+    done: Entered,
+    stats: Arc<ServerStats>,
+    conn: JoinHandle<Lives>,
+}
+
+impl Queued {
+    async fn new(max_streams: u32) -> Self {
+        let gate = Arc::new(Semaphore::new(0));
+        let late = Arc::new(Semaphore::new(0));
+        let calls: Entered = Default::default();
+        let done: Entered = Default::default();
+        let h = Queue {
+            gate: gate.clone(),
+            late: late.clone(),
+            calls: calls.clone(),
+            done: done.clone(),
+        };
+        let srv = server_with(h, max_streams, Some(4));
+        let (stats, cfg) = (srv.stats(), srv.conn_cfg());
+        let (mut c, server) = tokio::io::duplex(64 * 1024);
+        let conn = tokio::spawn(conn_over(
+            Box::new(server),
+            Arc::new(srv.handler),
+            cfg,
+            Streams::default(),
+            Arc::new(Semaphore::new(4)),
+        ));
+        handshake(&mut c).await;
+        Queued {
+            c,
+            gate,
+            late,
+            calls,
+            done,
+            stats,
+            conn,
+        }
+    }
+
+    /// Park a call for "/hold" on sid 1: it holds a request slot until
+    /// the gate closes.
+    async fn hold(&mut self) {
+        send(&mut self.c, &req_notify(1, "/hold", 0)).await;
+        wait_for("the parked call", || has(&self.calls, "handle:/hold|")).await;
+    }
+
+    async fn open(&self, n: u64) {
+        wait_for(&format!("{n} open requests"), || {
+            self.stats.requests_open() == n
+        })
+        .await;
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+
+    /// Queue the stream `at` says, its NOTIFY flagged `flags`, on sid 3
+    /// behind the parked "/hold" call, which has the only slot; the
+    /// calls made so far.
+    async fn queue(&mut self, at: At, flags: u32) -> Vec<String> {
+        let with_body = flags | FL_NOTIFY_HAS_BODY;
+        match at {
+            At::NoBody => {
+                self.hold().await;
+                send(&mut self.c, &req_notify(3, "/q", flags)).await;
+            }
+            At::Early => {
+                self.hold().await;
+                send(&mut self.c, &req_notify(3, "/q", with_body)).await;
+            }
+            At::AfterLast => {
+                send(&mut self.c, &req_notify(3, "/q", with_body)).await;
+                wait_for("its early_verdict", || has(&self.calls, "early:/q")).await;
+                self.hold().await;
+                send(&mut self.c, &body(3, FL_BODY_LAST, 0, b"x")).await;
+            }
+        }
+        settle(&mut self.c).await;
+        self.open(2).await;
+        self.calls()
+    }
+
+    /// Open sid 3 and wait until it is inside the call `at` says, which
+    /// waits on the gate; how the call is recorded.
+    async fn enter(&mut self, at: At) -> &'static str {
+        let (uri, flags, call) = match at {
+            At::NoBody => ("/hold", 0, "handle:/hold|"),
+            At::Early => ("/park/stop", FL_NOTIFY_HAS_BODY, "early:/park/stop"),
+            At::AfterLast => ("/hold", FL_NOTIFY_HAS_BODY, "handle:/hold|x"),
+        };
+        send(&mut self.c, &req_notify(3, uri, flags)).await;
+        if matches!(at, At::AfterLast) {
+            send(&mut self.c, &body(3, FL_BODY_LAST, 0, b"x")).await;
+        }
+        wait_for(call, || has(&self.calls, call)).await;
+        call
+    }
+}
+
+/// The call a request stream waits for its slot for, or is inside.
+#[derive(Clone, Copy, Debug)]
+enum At {
+    /// `handle`, without a body
+    NoBody,
+    /// `early_verdict`
+    Early,
+    /// `handle`, its body complete
+    AfterLast,
+}
+
+/// ABORT on a stream queued for a slot: it is gone while the slot is
+/// still held, its call is never made, and the stream queued behind it
+/// is answered once the slot is free.
+async fn abort_in_the_queue(at: At) {
+    let mut q = Queued::new(1).await;
+    let mut want = q.queue(at, 0).await;
+    send(&mut q.c, &req_notify(5, "/live", 0)).await;
+    send(&mut q.c, &abort(3)).await;
+    let fs = settle(&mut q.c).await;
+    assert_eq!(verdict_sids(&fs), Vec::<u64>::new());
+    q.open(2).await;
+    assert_eq!(q.calls(), want);
+
+    q.gate.close();
+    let mut fs = read_verdicts(&mut q.c, &[1, 5]).await;
+    q.open(0).await;
+    fs.extend(settle(&mut q.c).await);
+    assert_eq!(verdict_sids(&fs), vec![1, 5]);
+    want.push("handle:/live|".into());
+    assert_eq!(q.calls(), want);
+}
+
+#[tokio::test]
+async fn abort_ends_a_queued_request_without_a_body() {
+    abort_in_the_queue(At::NoBody).await;
+}
+
+#[tokio::test]
+async fn abort_ends_a_request_queued_for_early_verdict() {
+    abort_in_the_queue(At::Early).await;
+}
+
+#[tokio::test]
+async fn abort_after_last_ends_a_queued_request() {
+    abort_in_the_queue(At::AfterLast).await;
+}
+
+/// NOTIFY and ABORT in one read pass, slots free: the task first runs
+/// after the ABORT and makes no call.
+#[tokio::test]
+async fn abort_before_the_task_runs_makes_no_call() {
+    let mut q = Queued::new(256).await;
+    let mut w = req_notify(1, "/a", 0).marshal();
+    w.extend(abort(1).marshal());
+    w.extend(req_notify(3, "/b", FL_NOTIFY_HAS_BODY).marshal());
+    w.extend(abort(3).marshal());
+    w.extend(req_notify(5, "/c", FL_NOTIFY_HAS_BODY).marshal());
+    w.extend(body(5, FL_BODY_LAST, 0, b"x").marshal());
+    w.extend(abort(5).marshal());
+    w.extend(req_notify(7, "/live", 0).marshal());
+    q.c.write_all(&w).await.unwrap();
+    let mut fs = read_verdicts(&mut q.c, &[7]).await;
+    q.open(0).await;
+    fs.extend(settle(&mut q.c).await);
+    assert_eq!(verdict_sids(&fs), vec![7]);
+    assert_eq!(q.calls(), vec!["handle:/live|"]);
+    assert_eq!(q.stats.requests(), 4);
+}
+
+/// LAST and ABORT come while `early_verdict` runs, which declines: with
+/// a slot free too, `handle` is not called.
+#[tokio::test]
+async fn abort_after_last_during_early_verdict_makes_no_handle_call() {
+    let mut q = Queued::new(256).await;
+    send(&mut q.c, &req_notify(3, "/park", FL_NOTIFY_HAS_BODY)).await;
+    wait_for("early_verdict entered", || has(&q.calls, "early:/park")).await;
+    send(&mut q.c, &body(3, FL_BODY_LAST, 0, b"x")).await;
+    send(&mut q.c, &abort(3)).await;
+    settle(&mut q.c).await;
+    q.gate.close();
+    q.open(0).await;
+    assert_eq!(q.calls(), vec!["early:/park"]);
+    assert_eq!(verdict_sids(&settle(&mut q.c).await), Vec::<u64>::new());
+}
+
+/// A repeated NOTIFY that opens no stream itself, here one that does
+/// not parse, still ends the queued stream on its sid.
+#[tokio::test]
+async fn malformed_repeated_notify_ends_a_queued_request() {
+    for at in [At::NoBody, At::Early, At::AfterLast] {
+        let mut q = Queued::new(1).await;
+        let want = q.queue(at, 0).await;
+        send(&mut q.c, &Frame::new(FT_NOTIFY, 0, 3, 0, vec![0xff])).await;
+        settle(&mut q.c).await;
+        q.open(1).await;
+        q.gate.close();
+        q.open(0).await;
+        assert_eq!(q.calls(), want, "{at:?}");
+    }
+}
+
+/// A repeated NOTIFY on the sid of a queued stream: only the second
+/// stream is handled, with its own body, and answered once.
+#[tokio::test]
+async fn repeated_notify_replaces_a_queued_request() {
+    for at in [At::NoBody, At::Early, At::AfterLast] {
+        let mut q = Queued::new(1).await;
+        let mut want = q.queue(at, 0).await;
+        send(&mut q.c, &req_notify(3, "/new", FL_NOTIFY_HAS_BODY)).await;
+        send(&mut q.c, &body(3, FL_BODY_LAST, 0, b"y")).await;
+        settle(&mut q.c).await;
+        // the parked call and the new stream
+        q.open(2).await;
+        assert_eq!(q.stats.requests(), 3, "{at:?}");
+
+        q.gate.close();
+        let mut fs = read_verdicts(&mut q.c, &[1, 3]).await;
+        q.open(0).await;
+        fs.extend(settle(&mut q.c).await);
+        assert_eq!(verdict_sids(&fs), vec![1, 3], "{at:?}");
+        assert_eq!(reason_str(verdict_for(&fs, 3)), "/new|y", "{at:?}");
+        want.extend(["early:/new".into(), "handle:/new|y".into()]);
+        assert_eq!(q.calls(), want, "{at:?}");
+    }
+}
+
+/// The conn's end takes no request received whole: queued for a slot,
+/// blocking or async, it is handled once the slot is free. One whose
+/// body is incomplete ends with its conn, after `early_verdict`.
+#[tokio::test]
+async fn queued_requests_are_handled_after_the_conn_ended() {
+    for flags in [0, FL_NOTIFY_ASYNC] {
+        for (at, whole, then) in [
+            (At::NoBody, true, &["handle:/q|"][..]),
+            (At::AfterLast, true, &["handle:/q|x"]),
+            (At::Early, true, &["early:/q", "handle:/q|x"]),
+            (At::Early, false, &["early:/q"]),
+        ] {
+            let mut q = Queued::new(1).await;
+            let mut want = q.queue(at, flags).await;
+            if whole && matches!(at, At::Early) {
+                send(&mut q.c, &body(3, FL_BODY_LAST, 0, b"x")).await;
+            }
+            // read in order: every frame sent so far is taken before it
+            send(&mut q.c, &Frame::new(FT_DISCON, 0, 0, 0, Vec::new())).await;
+            wait_for("the conn's end", || q.stats.conns_open() == 0).await;
+            assert_eq!(q.stats.requests_open(), 2, "{at:?}");
+            assert_eq!(q.calls(), want, "{at:?}");
+
+            q.gate.close();
+            all_closed(&q.stats).await;
+            want.extend(then.iter().map(|c| c.to_string()));
+            assert_eq!(q.calls(), want, "{at:?} {flags} {whole}");
+        }
+    }
+}
+
+/// A complete tap is handled though its conn ended before the call: its
+/// copy is whole. One without a body, one at LAST, and one whose LAST
+/// came during `early_verdict`.
+#[tokio::test]
+async fn complete_taps_are_handled_after_the_conn_ended() {
+    let mut q = Queued::new(1).await;
+    send(&mut q.c, &resp_notify(1, "/park", TAP)).await;
+    wait_for("early_verdict entered", || has(&q.calls, "early:/park")).await;
+    // one read pass: neither new tap's task runs before the conn ended
+    let mut w = body(1, FL_BODY_LAST, 0, b"x").marshal();
+    w.extend(resp_notify(3, "/t3", FL_NOTIFY_ASYNC).marshal());
+    w.extend(resp_notify(5, "/t5", TAP).marshal());
+    w.extend(body(5, FL_BODY_LAST, 0, b"y").marshal());
+    w.extend(Frame::new(FT_DISCON, 0, 0, 0, Vec::new()).marshal());
+    q.c.write_all(&w).await.unwrap();
+    wait_for("the conn's end", || q.stats.conns_open() == 0).await;
+    q.gate.close();
+    all_closed(&q.stats).await;
+    let mut calls = q.calls();
+    calls.sort();
+    assert_eq!(
+        calls,
+        vec![
+            "early:/park",
+            "early:/t5",
+            "handle:/park|x",
+            "handle:/t3|",
+            "handle:/t5|y"
+        ]
+    );
+}
+
+// ---------- no verdict for a request stream that ended in a call ----------
+
+/// ABORT while a call of the stream runs: the call runs to its end, past
+/// the await it was in, and its verdict is not sent. Another stream is
+/// answered meanwhile.
+async fn abort_in_a_call(at: At) {
+    let mut q = Queued::new(256).await;
+    let call = q.enter(at).await;
+    send(&mut q.c, &abort(3)).await;
+    send(&mut q.c, &req_notify(5, "/live", 0)).await;
+    let mut fs = read_verdicts(&mut q.c, &[5]).await;
+    // the running call keeps its count
+    q.open(1).await;
+    assert!(!has(&q.done, call));
+
+    q.gate.close();
+    q.open(0).await;
+    assert!(has(&q.done, call), "the ABORT dropped the call");
+    fs.extend(settle(&mut q.c).await);
+    assert_eq!(verdict_sids(&fs), vec![5]);
+    // no `handle` after the ended stream's `early_verdict`
+    let early = usize::from(matches!(at, At::AfterLast));
+    assert_eq!(q.calls().len(), 2 + early);
+}
+
+#[tokio::test]
+async fn abort_during_handle_without_a_body_drops_the_verdict() {
+    abort_in_a_call(At::NoBody).await;
+}
+
+#[tokio::test]
+async fn abort_during_handle_after_last_drops_the_verdict() {
+    abort_in_a_call(At::AfterLast).await;
+}
+
+#[tokio::test]
+async fn abort_during_early_verdict_drops_the_verdict() {
+    abort_in_a_call(At::Early).await;
+}
+
+/// A repeated NOTIFY while a call of the sid's first stream runs: one
+/// verdict, the second stream's, whichever call returns first.
+#[tokio::test]
+async fn repeated_notify_during_a_call_gets_one_verdict() {
+    for at in [At::NoBody, At::Early, At::AfterLast] {
+        for old_first in [true, false] {
+            let mut q = Queued::new(256).await;
+            let call = q.enter(at).await;
+            send(&mut q.c, &req_notify(3, "/late", FL_NOTIFY_HAS_BODY)).await;
+            send(&mut q.c, &body(3, FL_BODY_LAST, 0, b"y")).await;
+            wait_for("the second call", || has(&q.calls, "handle:/late|y")).await;
+
+            let mut fs = Vec::new();
+            if old_first {
+                q.gate.close();
+                q.open(1).await;
+                fs.extend(settle(&mut q.c).await);
+                assert_eq!(verdict_sids(&fs), Vec::<u64>::new(), "{at:?}");
+                q.late.close();
+                fs.extend(read_verdicts(&mut q.c, &[3]).await);
+            } else {
+                q.late.close();
+                fs.extend(read_verdicts(&mut q.c, &[3]).await);
+                q.gate.close();
+            }
+            q.open(0).await;
+            fs.extend(settle(&mut q.c).await);
+            assert_eq!(verdict_sids(&fs), vec![3], "{at:?} {old_first}");
+            assert_eq!(reason_str(verdict_for(&fs, 3)), "/late|y", "{at:?}");
+            assert!(has(&q.done, call), "{at:?}");
+        }
+    }
+}
+
+/// The conn's end is no ABORT: a call that runs then still answers,
+/// into the write side it finds open.
+#[tokio::test]
+async fn conn_end_during_a_call_keeps_the_verdict() {
+    for at in [At::NoBody, At::Early, At::AfterLast] {
+        let mut q = Queued::new(256).await;
+        q.enter(at).await;
+        send(&mut q.c, &Frame::new(FT_DISCON, 0, 0, 0, Vec::new())).await;
+        wait_for("the conn's end", || q.stats.conns_open() == 0).await;
+        q.gate.close();
+        let fs = read_verdicts(&mut q.c, &[3]).await;
+        assert_eq!(verdict_sids(&fs), vec![3], "{at:?}");
+        all_closed(&q.stats).await;
+    }
+}
+
+/// An ABORT that comes after the stream's answer changes nothing: no
+/// frame, no other stream ended, and the sid can be used again.
+#[tokio::test]
+async fn abort_for_an_answered_sid_changes_nothing() {
+    let mut q = Queued::new(256).await;
+    q.hold().await;
+    for flags in [0, FL_NOTIFY_HAS_BODY] {
+        for uri in ["/a", "/b"] {
+            send(&mut q.c, &req_notify(3, uri, flags)).await;
+            if flags != 0 {
+                send(&mut q.c, &body(3, FL_BODY_LAST, 0, b"x")).await;
+            }
+            let fs = read_verdicts(&mut q.c, &[3]).await;
+            let want = if flags != 0 { "|x" } else { "|" };
+            assert_eq!(reason_str(verdict_for(&fs, 3)), format!("{uri}{want}"));
+            send(&mut q.c, &abort(3)).await;
+            assert_eq!(verdict_sids(&settle(&mut q.c).await), Vec::<u64>::new());
+        }
+    }
+    q.gate.close();
+    let fs = read_verdicts(&mut q.c, &[1]).await;
+    assert_eq!(verdict_sids(&fs), vec![1]);
+}
+
+/// The read loop's map of request streams holds no more than its floor
+/// when few are open, however many were answered, panicked or were
+/// aborted, before their answer or after it. The open ones stay in it:
+/// an ABORT still finds them.
+#[tokio::test]
+async fn the_map_of_request_streams_stays_bounded() {
+    for (uri, aborted) in [("/a", false), ("/panic", false), ("/a", true), ("/hold", true)] {
+        let mut q = Queued::new(256).await;
+        q.hold().await;
+        let mut fs = Vec::new();
+        for i in 0..5 * LIVES_FLOOR as u64 {
+            // half of them with a body
+            let (sid, with_body) = (2 * i + 3, i % 2 == 1);
+            let flags = if with_body { FL_NOTIFY_HAS_BODY } else { 0 };
+            send(&mut q.c, &req_notify(sid, uri, flags)).await;
+            if with_body {
+                send(&mut q.c, &body(sid, FL_BODY_LAST, 0, b"x")).await;
+            }
+            if aborted {
+                send(&mut q.c, &abort(sid)).await;
+            }
+            if i % 16 == 15 {
+                fs.extend(settle(&mut q.c).await);
+            }
+            if uri != "/hold" {
+                q.open(1).await;
+            }
+        }
+        send(&mut q.c, &abort(1)).await;
+        fs.extend(settle(&mut q.c).await);
+        q.gate.close();
+        q.open(0).await;
+        fs.extend(settle(&mut q.c).await);
+        let answered = verdict_sids(&fs);
+        assert!(!answered.contains(&1), "{uri} {aborted}");
+        if uri == "/a" && !aborted {
+            assert_eq!(answered.len(), 5 * LIVES_FLOOR);
+        }
+        drop(q.c);
+        let lives = q.conn.await.unwrap();
+        let left = lives.map.len() + lives.free.len();
+        assert!(left <= LIVES_FLOOR, "{uri} {aborted}: {left} entries");
+    }
+}
+
+/// A stream opened after sweeps over aborted ones is live: no entry of
+/// an ended stream is used again.
+#[tokio::test]
+async fn streams_after_aborted_ones_are_answered() {
+    let mut q = Queued::new(256).await;
+    let n = 3 * LIVES_FLOOR as u64;
+    for sid in 1..=n {
+        send(&mut q.c, &req_notify(sid, "/a", 0)).await;
+        send(&mut q.c, &abort(sid)).await;
+        settle(&mut q.c).await;
+        q.open(0).await;
+    }
+    for sid in n + 1..=2 * n {
+        send(&mut q.c, &req_notify(sid, "/live", 0)).await;
+        read_verdicts(&mut q.c, &[sid]).await;
+    }
+}
+
+/// With many streams open the map stays within twice their number, and
+/// a sweep drops none of them. Once they are gone, few entries stay.
+#[test]
+fn a_sweep_keeps_the_open_request_streams() {
+    let mut lives = Lives::default();
+    let n = 3 * LIVES_FLOOR as u64;
+    let open: Vec<_> = (0..n).map(|sid| lives.open(sid)).collect();
+    for sid in n..20 * n {
+        drop(lives.open(sid));
+        assert!(lives.map.len() + lives.free.len() <= 2 * open.len());
+    }
+    for (sid, life) in open.iter().enumerate() {
+        assert!(Arc::ptr_eq(&lives.map[&(sid as u64)], life));
+    }
+
+    drop(open);
+    for sid in 20 * n..30 * n {
+        drop(lives.open(sid));
+    }
+    assert!(lives.map.len() <= LIVES_FLOOR);
+    assert!(lives.free.len() <= 4 * LIVES_FLOOR);
+}
+
+/// A tap's verdict goes out though the tap ended during the call: an
+/// early one, and `handle`'s after LAST. The engine ignores both.
+#[tokio::test]
+async fn an_ended_taps_verdict_is_still_sent() {
+    let mut q = Queued::new(256).await;
+    send(&mut q.c, &resp_notify(1, "/park/stop", TAP)).await;
+    send(&mut q.c, &resp_notify(3, "/hold", TAP)).await;
+    send(&mut q.c, &body(3, FL_BODY_LAST, 0, b"x")).await;
+    wait_for("both calls", || {
+        has(&q.calls, "early:/park/stop") && has(&q.calls, "handle:/hold|x")
+    })
+    .await;
+    send(&mut q.c, &abort(1)).await;
+    send(&mut q.c, &abort(3)).await;
+    settle(&mut q.c).await;
+    q.gate.close();
+    let fs = read_verdicts(&mut q.c, &[1, 3]).await;
+    assert_eq!(reason_str(verdict_for(&fs, 1)), "early");
+    assert_eq!(reason_str(verdict_for(&fs, 3)), "/hold|x");
+}
+
 /// `early_verdict` for "/old" waits on a gate and answers; any other
 /// stream gets `handle` at LAST.
 struct LateEarly {
     gate: Arc<Semaphore>,
+    entered: Entered,
 }
 
 #[async_trait]
@@ -2735,6 +3324,7 @@ impl AgentHandler for LateEarly {
         if req.get("uri") != Some("/old") {
             return None;
         }
+        self.entered.lock().unwrap().push("/old".into());
         // closed gate: acquire fails at once
         let _ = self.gate.acquire().await;
         let mut v = Verdict::allow();
@@ -2743,24 +3333,29 @@ impl AgentHandler for LateEarly {
     }
 }
 
-/// A replaced stream's late early verdict leaves the stream that
-/// replaced it on the sid alone: it still gets its body and `handle`.
+/// A replaced request stream's late early verdict is not sent, and
+/// leaves the stream that replaced it on the sid alone: it still gets
+/// its body and `handle`.
 #[tokio::test]
 async fn late_early_verdict_leaves_the_replacing_stream() {
     let gate = Arc::new(Semaphore::new(0));
-    let mut c = spawn_conn(LateEarly { gate: gate.clone() });
+    let entered: Entered = Default::default();
+    let h = LateEarly {
+        gate: gate.clone(),
+        entered: entered.clone(),
+    };
+    let (mut c, stats) = spawn_server(server_with(h, 256, Some(4)));
     handshake(&mut c).await;
 
     send(&mut c, &req_notify(1, "/old", FL_NOTIFY_HAS_BODY)).await;
-    settle(&mut c).await;
+    wait_for("early_verdict entered", || has(&entered, "/old")).await;
     send(&mut c, &req_notify(1, "/new", FL_NOTIFY_HAS_BODY)).await;
     settle(&mut c).await;
+    assert_eq!(stats.requests_open(), 2);
     gate.close();
-    let fs = read_through(&mut c, FT_VERDICT, 1).await;
-    assert_eq!(
-        reason(verdict_for(&fs, 1)),
-        Some(Value::Str("early".into()))
-    );
+    wait_for("the replaced stream's end", || stats.requests_open() == 1).await;
+    let fs = settle(&mut c).await;
+    assert_eq!(verdict_sids(&fs), Vec::<u64>::new());
     send(&mut c, &body(1, FL_BODY_LAST, 0, b"x")).await;
     let fs = read_through(&mut c, FT_VERDICT, 1).await;
     assert_eq!(
@@ -2845,7 +3440,7 @@ async fn early_verdict_panic_drops_the_body_buffer() {
     let cfg = srv.conn_cfg();
     let streams = Streams::default();
     let (mut c, server) = tokio::io::duplex(64 * 1024);
-    tokio::spawn(conn_with_streams(
+    tokio::spawn(conn_over(
         Box::new(server),
         Arc::new(srv.handler),
         cfg,
@@ -3002,7 +3597,7 @@ async fn early_verdict_drops_the_body_buffer_before_the_slot() {
     let cfg = srv.conn_cfg();
     let streams = Streams::default();
     let (mut c, server) = tokio::io::duplex(64 * 1024);
-    tokio::spawn(conn_with_streams(
+    tokio::spawn(conn_over(
         Box::new(server),
         Arc::new(srv.handler),
         cfg,
@@ -3062,7 +3657,7 @@ async fn early_verdict_frees_the_tap_slot_after_the_body_buffer() {
     let streams = Streams::default();
     let tap_sem = Arc::new(Semaphore::new(1));
     let (mut c, server) = tokio::io::duplex(64 * 1024);
-    tokio::spawn(conn_with_streams(
+    tokio::spawn(conn_over(
         Box::new(server),
         Arc::new(srv.handler),
         cfg,
@@ -3597,10 +4192,10 @@ async fn stats_conn_eof_with_streams_buffered() {
 
 /// A request and a tap inside `handle` when the conn ends keep their
 /// counts until the calls return: the gauges can be non-zero with no
-/// conn open, and fall to 0 once the handlers finish. Requests queued
-/// for the request slot (`max_streams` 1, held by the parked call) stay
-/// counted through an ABORT and the conn's end, until each gets the
-/// slot, makes the calls it still has and exits.
+/// conn open, and fall to 0 once the handlers finish. Of the requests
+/// queued for the request slot (`max_streams` 1, held by the parked
+/// call), an ABORT takes one at once, and it is never handled; the rest
+/// stay counted through the conn's end until they are handled.
 #[tokio::test]
 async fn stats_handlers_outlive_their_conn() {
     let (h, gate, entered, _log) = parked();
@@ -3616,24 +4211,26 @@ async fn stats_handlers_outlive_their_conn() {
         has(&entered, "/req") && has(&entered, "/3")
     })
     .await;
-    // queued behind /req for the one request slot, then aborted: one
-    // without a body (`handle` waits) and one with (`early_verdict`)
+    // queued behind /req for the one request slot: two without a body
+    // (`handle` waits) and one with (`early_verdict`)
     send(&mut c, &req_notify(5, "/q5", 0)).await;
     send(&mut c, &req_notify(7, "/q7", FL_NOTIFY_HAS_BODY)).await;
+    send(&mut c, &req_notify(9, "/q9", 0)).await;
+    settle(&mut c).await;
+    assert_eq!((stats.requests(), stats.taps()), (4, 1));
+    assert_eq!((stats.requests_open(), stats.taps_open()), (4, 1));
     send(&mut c, &abort(5)).await;
     send(&mut c, &abort(7)).await;
-    settle(&mut c).await;
-    assert_eq!((stats.requests(), stats.taps()), (3, 1));
-    assert_eq!((stats.requests_open(), stats.taps_open()), (3, 1));
+    wait_for("the aborted streams' counts", || stats.requests_open() == 2).await;
     drop(c);
     wait_for("the conn's read loop ended", || stats.conns_open() == 0).await;
-    assert_eq!((stats.requests_open(), stats.taps_open()), (3, 1));
-    assert!(!has(&entered, "/q5") && !has(&entered, "/q7"));
-    // closed gate: both calls return, the queued ones get the slot
+    assert_eq!((stats.requests_open(), stats.taps_open()), (2, 1));
+    assert!(!has(&entered, "/q9"));
+    // closed gate: both parked calls return, the queued one gets the slot
     gate.close();
     all_closed(&stats).await;
-    // the aborted body stream ended after `early_verdict`
-    assert!(has(&entered, "/q5") && !has(&entered, "/q7"));
+    assert!(has(&entered, "/q9"));
+    assert!(!has(&entered, "/q5") && !has(&entered, "/q7"));
 }
 
 /// A panic in `handle` (a request with no body, a tap at LAST) or in

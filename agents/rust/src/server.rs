@@ -4,14 +4,14 @@ use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::oneshot::error::TryRecvError;
-use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore, SemaphorePermit};
+use tokio::sync::{mpsc, oneshot, Notify, OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::TlsAcceptor;
 
@@ -22,6 +22,16 @@ use crate::sink::{BodySink, Flow, NotifyView};
 /// with a body that a [`BodySink`] took (see
 /// [`AgentHandler::body_sink`]) never becomes a `Request`: its sink
 /// decides it instead.
+///
+/// The engine gives up on a request stream (any stream but a response
+/// tap) with an ABORT, as when `xngin_timeout` ran out. A handler call
+/// the stream still waited for is not made then, so an agent that
+/// records its decisions in `handle` has no record of that request. A
+/// call already running gets no sign of the ABORT and runs to its end;
+/// its verdict is not sent if the ABORT was read before the call
+/// returned. A NOTIFY that reuses the stream id does the same. The end
+/// of the connection does not: a request received whole by then is
+/// still handled.
 ///
 /// An `http-response` NOTIFY flagged ASYNC is a response tap (SPEC
 /// §4.5.1): the engine copies the body without waiting for the agent.
@@ -311,6 +321,11 @@ impl Verdict {
 /// Implement this to build an agent.
 #[async_trait::async_trait]
 pub trait AgentHandler: Send + Sync + 'static {
+    /// Decide one stream: called at its NOTIFY when it has no body, at
+    /// BODY `LAST` when it has one. A request stream aborted before the
+    /// call gets none, one aborted during it no verdict (see
+    /// [`Request`]). An ABORT never cuts a running call short: code
+    /// after an `.await` in it still runs.
     async fn handle(&self, req: &Request) -> Verdict;
 
     /// Opt-in early verdict (SPEC §4.2): called once per NOTIFY that
@@ -323,10 +338,11 @@ pub trait AgentHandler: Send + Sync + 'static {
     /// frames and calls [`handle`](Self::handle) at LAST. `req.body`
     /// is always empty at this point. It also runs for a buffered
     /// response tap with a body, where `Some` stops the engine's copy;
-    /// not for a tap that ended (ABORT, a repeated NOTIFY) before the
-    /// call. A verdict for a stream that ended meanwhile is still sent;
-    /// the engine ignores it. A panic here ends the stream with no
-    /// verdict: its BODY frames are dropped and `handle` never runs.
+    /// not for a stream that ended (ABORT, a repeated NOTIFY) before the
+    /// call. A request stream that ended during it gets no verdict and
+    /// no `handle`; a tap's verdict is still sent then, and the engine
+    /// ignores it. A panic here ends the stream with no verdict: its
+    /// BODY frames are dropped and `handle` never runs.
     async fn early_verdict(&self, _req: &Request) -> Option<Verdict> {
         None
     }
@@ -566,18 +582,19 @@ impl ServerStats {
 
     /// Request streams open now, a gauge: from dispatch until the
     /// stream's task ends (its verdict queued, its stream ended by an
-    /// ABORT, a repeated NOTIFY or the end of its connection, or a
-    /// handler panic). A stream a [`BodySink`] took has no task: it
-    /// counts from before `body_sink` is called until its sink ended
-    /// and the verdict or ABORT that ends it was queued (a `body_sink`
-    /// panic included), or until an ABORT, a repeated NOTIFY or the end
-    /// of its connection dropped the sink. A handler call already
-    /// running finishes after its connection closed, so this can be
-    /// non-zero with no connection open. So does a task still waiting
-    /// for a request slot (all `max_streams` taken by running calls): an
-    /// ABORT or the end of its connection does not wake it, it stays
-    /// counted until it gets the slot, makes the calls it still has and
-    /// exits (an aborted stream with a body: `early_verdict` only).
+    /// ABORT, a repeated NOTIFY or, with its body incomplete, the end of
+    /// its connection, or a handler panic). A stream a [`BodySink`] took
+    /// has no task: it counts from before `body_sink` is called until
+    /// its sink ended and the verdict or ABORT that ends it was queued
+    /// (a `body_sink` panic included), or until an ABORT, a repeated
+    /// NOTIFY or the end of its connection dropped the sink. A handler
+    /// call already running counts until it returns, aborted or not. A
+    /// stream waiting for a request slot (all `max_streams` taken by
+    /// running calls) leaves the queue and the count at once on an ABORT
+    /// or a repeated NOTIFY. The end of the connection stops neither: a
+    /// queued stream still gets its slot and makes its calls (one with an
+    /// incomplete body: `early_verdict` only), so this can be non-zero
+    /// with no connection open.
     pub fn requests_open(&self) -> u64 {
         self.requests_open.load(Ordering::Relaxed)
     }
@@ -729,12 +746,88 @@ impl Drop for TapSlot {
 }
 
 /// A request stream's hold, owned by its task: the request semaphore
-/// each handler call waits on, and its count in
-/// [`ServerStats::requests_open`]. A tap has none; it holds a
-/// [`TapSlot`].
+/// each handler call waits on, whether the engine ended the stream, and
+/// its count in [`ServerStats::requests_open`]. A tap has none; it holds
+/// a [`TapSlot`].
 struct ReqStream {
     sem: Arc<Semaphore>,
+    life: Arc<Life>,
     _open: Held,
+}
+
+/// Whether an ABORT or a repeated NOTIFY ended a buffered request
+/// stream. The read loop sets it, the stream's task looks at it: before
+/// each handler call, and before it sends a verdict.
+#[derive(Default)]
+pub(crate) struct Life {
+    ended: AtomicBool,
+    wake: Notify,
+}
+
+impl Life {
+    fn end(&self) {
+        self.ended.store(true, Ordering::Release);
+        // stored when the task does not wait yet
+        self.wake.notify_one();
+    }
+
+    fn has_ended(&self) -> bool {
+        self.ended.load(Ordering::Acquire)
+    }
+
+    async fn until_ended(&self) {
+        while !self.has_ended() {
+            self.wake.notified().await;
+        }
+    }
+}
+
+/// The [`Life`] of each buffered request stream of a conn, for the read
+/// loop alone (no lock). A task does not report its end here: an entry
+/// whose task is gone (answered, panicked) stays until its sid is ended
+/// or used again, or until a sweep.
+#[derive(Default)]
+pub(crate) struct Lives {
+    pub(crate) map: HashMap<u64, Arc<Life>>,
+    /// Entries at which the next sweep runs: twice what the last one
+    /// left, so a sweep costs each new stream O(1).
+    sweep_at: usize,
+    /// Swept ones to use again (none was ended: that takes the entry
+    /// out). Freeing a sweep's worth at once, and allocating one per
+    /// request, would contend for the allocator's locks.
+    pub(crate) free: Vec<Arc<Life>>,
+}
+
+/// The least [`Lives::sweep_at`].
+pub(crate) const LIVES_FLOOR: usize = 64;
+
+impl Lives {
+    pub(crate) fn open(&mut self, sid: u64) -> Arc<Life> {
+        if self.map.len() >= self.sweep_at {
+            self.map.retain(|_, l| {
+                // the task holds the only other reference
+                let open = Arc::get_mut(l).is_none();
+                if !open {
+                    self.free.push(l.clone());
+                }
+                open
+            });
+            self.sweep_at = (2 * self.map.len()).max(LIVES_FLOOR);
+            // after a burst of open streams, drop what it left. Not down
+            // to sweep_at: a count that moves a little would free some
+            // here and allocate them again
+            self.free.truncate(4 * self.sweep_at);
+        }
+        let life = self.free.pop().unwrap_or_default();
+        self.map.insert(sid, life.clone());
+        life
+    }
+
+    fn end(&mut self, sid: u64) {
+        if let Some(life) = self.map.remove(&sid) {
+            life.end();
+        }
+    }
 }
 
 /// What a connection needs from its [`Server`], tap budget resolved.
@@ -932,6 +1025,10 @@ pub(crate) type Streams = Arc<Mutex<HashMap<u64, Slot>>>;
 /// and frees the tap slot a buffered tap's Slot holds. A task inside
 /// `early_verdict` holds its tap slot itself: it finds its Slot gone
 /// when it would put the slot back, and exits.
+///
+/// A request received whole is not in the map and does not end with the
+/// conn: queued or running, it is still handled, so an agent that
+/// records its decisions keeps it when the engine reloads.
 struct EndStreams(Streams);
 
 impl Drop for EndStreams {
@@ -1363,18 +1460,43 @@ struct Out {
     tx: Arc<VerdictTx>,
 }
 
+/// A request stream ended before its handler call: no call is made.
+struct Ended;
+
 /// The request slot for one handler call: waited for on a request
 /// stream (`rs` set), so one slow handler stalls only itself; none
-/// for a tap, which holds its own tap slot.
-async fn request_slot(rs: Option<&ReqStream>) -> Option<SemaphorePermit<'_>> {
-    match rs {
-        Some(r) => Some(
-            r.sem
-                .acquire()
-                .await
-                .expect("the request semaphore is never closed"),
-        ),
-        None => None,
+/// for a tap, which holds its own tap slot. A request stream that ends
+/// leaves the queue at once.
+async fn request_slot(rs: Option<&ReqStream>) -> Result<Option<SemaphorePermit<'_>>, Ended> {
+    let Some(r) = rs else { return Ok(None) };
+    let slot = match r.sem.try_acquire() {
+        Ok(slot) => slot,
+        // boxed, or every task would carry the room for this wait
+        Err(_) => {
+            Box::pin(async {
+                tokio::select! {
+                    biased;
+                    _ = r.life.until_ended() => Err(Ended),
+                    slot = r.sem.acquire() => {
+                        Ok(slot.expect("the request semaphore is never closed"))
+                    }
+                }
+            })
+            .await?
+        }
+    };
+    // with a slot free too: the task may first run after its ABORT
+    if r.life.has_ended() {
+        return Err(Ended);
+    }
+    Ok(Some(slot))
+}
+
+/// Send a stream's verdict, unless its request stream ended. A tap's
+/// always goes out; the engine ignores a late one.
+fn answer(tx: &VerdictTx, rs: Option<&ReqStream>, sid: u64, req: &Request, v: Verdict) {
+    if !rs.is_some_and(|r| r.life.has_ended()) {
+        tx.send(sid, req, v);
     }
 }
 
@@ -1391,14 +1513,16 @@ async fn decide_task<H>(
     H: AgentHandler,
 {
     let v = {
-        let _slot = request_slot(rs.as_ref()).await;
+        let Ok(_slot) = request_slot(rs.as_ref()).await else {
+            return;
+        };
         handler.handle(&req).await
     };
     // free a tap's slot before the verdict goes out: whoever reads the
     // verdict finds it free. `rs` (requests_open) falls once the
     // verdict is queued
     drop(tap);
-    tx.send(sid, &req, v);
+    answer(&tx, rs.as_ref(), sid, &req, v);
 }
 
 /// End a body-carrying stream's Slot from its task. Closing the
@@ -1430,7 +1554,8 @@ impl Drop for UnwindSlot<'_> {
 }
 
 /// Body-carrying stream: the task owns the Request; the body arrives
-/// through the oneshot at LAST. `early_verdict` may answer first.
+/// through the oneshot at LAST. `early_verdict` may answer first. A
+/// request stream that ended gets no further call and no verdict.
 ///
 /// A tap (`rs` None) holds its tap slot through `early_verdict`: the
 /// task takes it out of the stream's Slot for the call, so an ABORT
@@ -1463,7 +1588,9 @@ async fn stream_task<H>(
         }
     }
     let early = {
-        let _slot = request_slot(rs.as_ref()).await;
+        let Ok(_slot) = request_slot(rs.as_ref()).await else {
+            return;
+        };
         // dropped before `tap`: on a panic the body buffer goes first
         let _unwind = UnwindSlot {
             streams: &streams,
@@ -1480,7 +1607,7 @@ async fn stream_task<H>(
         remove_own_slot(&streams, sid, &mut rx);
         drop(rx);
         drop((tap, last));
-        tx.send(sid, &req, v);
+        answer(&tx, rs.as_ref(), sid, &req, v);
         return;
     }
     if let Some(slot) = tap {
@@ -1512,12 +1639,14 @@ async fn stream_task<H>(
     req.body = b.data;
     req.body_truncated |= b.truncated;
     let v = {
-        let _slot = request_slot(rs.as_ref()).await;
+        let Ok(_slot) = request_slot(rs.as_ref()).await else {
+            return;
+        };
         handler.handle(&req).await
     };
     // as in decide_task: the tap's slot first, `rs` after the queueing
     drop(b.tap);
-    tx.send(sid, &req, v);
+    answer(&tx, rs.as_ref(), sid, &req, v);
 }
 
 /// What kind of stream a sink serves; it decides what the stream's end
@@ -1620,12 +1749,14 @@ fn end_sink(sink: OpenSink) {
 }
 
 /// End whatever `sid` had (ABORT, or a NOTIFY reusing the sid): an open
-/// sink is dropped, a buffered stream's task wakes to nothing. A tap
+/// sink is dropped, a buffered stream's task wakes to nothing, waiting
+/// for its body or, on a request stream, for a request slot. A tap
 /// slot either held is free when this returns. Sends nothing.
-fn end_stream(sinks: &mut Sinks, streams: &Streams, sid: u64) {
+fn end_stream(sinks: &mut Sinks, lives: &mut Lives, streams: &Streams, sid: u64) {
     if let Some(old) = sinks.open.remove(&sid) {
         end_sink(old);
     }
+    lives.end(sid);
     streams.lock().unwrap().remove(&sid);
 }
 
@@ -1842,16 +1973,18 @@ where
     H: AgentHandler,
 {
     let tap_sem = Arc::new(Semaphore::new(cfg.max_tap_streams.max(1) as usize));
-    conn_with_streams(sock, handler, cfg, Streams::default(), tap_sem).await
+    let mut lives = Lives::default();
+    conn_with_streams(sock, handler, cfg, Streams::default(), &mut lives, tap_sem).await
 }
 
-/// [`conn`] over a given map of buffered streams and tap slots, so a
-/// test can look at what the read loop holds.
+/// [`conn`] over a given map of buffered streams, given [`Lives`] and
+/// tap slots, so a test can look at what the read loop holds.
 pub(crate) async fn conn_with_streams<H>(
     sock: Box<dyn Io>,
     handler: Arc<H>,
     cfg: Arc<ConnCfg>,
     streams: Streams,
+    lives: &mut Lives,
     tap_sem: Arc<Semaphore>,
 ) where
     H: AgentHandler,
@@ -1971,7 +2104,7 @@ pub(crate) async fn conn_with_streams<H>(
                 FT_PING => {
                     encode_frame_into(&mut out.frames, FT_PONG, 0, h.sid, h.fid, payload);
                 }
-                FT_ABORT => end_stream(&mut sinks, &streams, h.sid),
+                FT_ABORT => end_stream(&mut sinks, lives, &streams, h.sid),
                 FT_BODY => {
                     if feed_sink(&mut sinks, &mut out, &mut answered, h.sid, h.flags, payload) {
                         continue;
@@ -1995,7 +2128,7 @@ pub(crate) async fn conn_with_streams<H>(
                 FT_NOTIFY => {
                     // a repeated NOTIFY replaces what the sid had, and
                     // its tap slot is free before this one takes one
-                    end_stream(&mut sinks, &streams, h.sid);
+                    end_stream(&mut sinks, lives, &streams, h.sid);
                     let pending = match admit(
                         &*handler,
                         &taps,
@@ -2034,6 +2167,7 @@ pub(crate) async fn conn_with_streams<H>(
                     };
                     let rs = open.map(|_open| ReqStream {
                         sem: sem.clone(),
+                        life: lives.open(h.sid),
                         _open,
                     });
                     if h.flags & FL_NOTIFY_HAS_BODY != 0 {

@@ -240,8 +240,12 @@ The Rust SDK (`agents/rust/`) exposes the same surface, plus
 streaming body sinks for every stream with a body (blocking requests,
 async steps, held responses and response taps; a sink can answer
 before the body ends) and `ServerStats` counters and gauges for its
-conns, streams and taps. Its tap budget is `Server::max_tap_streams`; a
-`handle` that already runs gets no sign of an ABORT. A
+conns, streams and taps. Its tap budget is `Server::max_tap_streams`.
+A request or held response whose ABORT the SDK read before its `handle`
+started is not handled. A `handle` that already runs gets no sign of an
+ABORT and runs to its end; its verdict is dropped if the SDK read the
+ABORT before `handle` returned. The end of the conn is no ABORT: a
+request received whole by then is still handled. A
 panicking Rust `handle` ends its stream with no verdict: under
 blocking inspection the engine's `xngin_fail` decides, an async
 request proceeds anyway; a panicking body sink ends a blocking stream

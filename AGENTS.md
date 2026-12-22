@@ -32,7 +32,9 @@
   `test/cases/test_sdk_verdict_frame_cap.py`) +
   `examples/body_stream_agent.rs` (test helper for
   `test/cases/test_sdk_body_stream.py`, with the Go twin
-  `agents/go/internal/bodystreamagent`). Tests:
+  `agents/go/internal/bodystreamagent`) + `examples/abort_agent.rs`
+  (test helper for `test/cases/test_sdk_abort.py`, with the Go twin
+  `agents/go/internal/abortagent`). Tests:
   `tests/leak_watch_*.rs`, `tests/crs_waf.rs` and
   `tests/crs_waf_events.rs` (include the example's modules by
   `#[path]`), `tests/server_stats.rs` (`ServerStats` through a real
@@ -1087,6 +1089,20 @@ python3 -m pytest test/cases -q
   `guardDecode`'s recover covers only its own goroutine: keep zstd at
   `WithDecoderConcurrency(1)` or a decoder panic escapes it. The Rust
   SDK sends no verdict on a handler panic.
+- Rust SDK (`server.rs`): an ABORT or a repeated NOTIFY ends a buffered
+  request stream (not a response tap) through its `Life`, which the read
+  loop sets. The stream's task checks the `Life` right before each
+  handler call (`request_slot`, which also stops waiting for a slot) and
+  before it sends a verdict (`answer`); a new call or send in a stream
+  task needs the same check. `Lives` (sid to `Life`) belongs to the read
+  loop alone (no lock): never reach it from a task. An answered stream
+  therefore stays in it until a sweep, which finds it by the `Arc` count
+  (so only the task may hold a second reference) and keeps the `Life`
+  for reuse: one more allocation per request, or a larger stream task,
+  shows in the direct bench. The `Streams` map holds a stream only while
+  its body is due. The end of the conn sets no `Life`: a request
+  received whole by then is still handled, as in the Go SDK. A tap has
+  no `Life`: its verdict is always sent.
 - A committed decision fails closed on both streams.
   `ngx_http_xngin_committed()` (repl.c) is the one notion: on a held
   response `res_body_set && !resp_sent` (res_body_set is set in

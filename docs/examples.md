@@ -654,7 +654,11 @@ in a `SecAuditEngine RelevantOnly` audit log:
   reason names them. So does the 403 for a truncated body, or for
   truncated headers of a request with a body, whose profile does not
   resolve or whose phase 1 fails, which has no transaction to record
-  (truncated headers without a body and such a profile get the 500).
+  (truncated headers without a body and such a profile get the 500);
+- a request or held response the engine gave up on (`xngin_timeout` ran
+  out, the client left) before crs_waf started on it gets none, also
+  when `xngin_fail open` let it pass. One given up on while the rules
+  ran can have a record, though its verdict was not applied.
 
 `SecAuditEngine`, `SecAuditLog`, `SecAuditLogParts` and the other
 `SecAudit*` directives in a profile do nothing: zentinel-modsec skips

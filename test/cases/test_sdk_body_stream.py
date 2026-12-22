@@ -66,23 +66,20 @@ def _build_go(out, agent="bodystreamagent"):
     return out
 
 
-def _build_rust():
+def _build_rust(agent="body_stream_agent"):
     d = os.path.join(REPO, "agents", "rust")
     try:
         r = subprocess.run(
-            ["cargo", "build", "--release", "--example",
-             "body_stream_agent"],
+            ["cargo", "build", "--release", "--example", agent],
             cwd=d, capture_output=True, text=True, timeout=900)
     except OSError:
         _missing("cargo")
     except subprocess.TimeoutExpired as e:
-        _missing("a working cargo build of body_stream_agent",
+        _missing(f"a working cargo build of {agent}",
                  "timed out after 900 s\n" + _tail(e.stderr))
     if r.returncode != 0:
-        _missing("a working cargo build of body_stream_agent",
-                 _tail(r.stderr))
-    b = os.path.join(_cargo_target(d), "release", "examples",
-                     "body_stream_agent")
+        _missing(f"a working cargo build of {agent}", _tail(r.stderr))
+    b = os.path.join(_cargo_target(d), "release", "examples", agent)
     assert os.path.exists(b), b
     return b
 
