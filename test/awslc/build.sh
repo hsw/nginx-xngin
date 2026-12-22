@@ -1,11 +1,17 @@
 #!/bin/bash
 # AWS-LC lane: build nginx + ngx_http_xngin_module against AWS-LC and run
-# the integration suite against that build.
+# the integration suite against that build. The standalone ssl-fingerprint
+# http module is built into the same tree for test_fp_quic_0rtt.py; the
+# two are never loaded together. Both modules are also built without
+# HTTP/3, into objs/nov3/ of that tree: nginx is configured
+# --with-compat, so it loads those too, and test_compat_nov3.py checks
+# that they work there.
 #
 #   test/awslc/build.sh            # latest AWS-LC release tag, build + test
 #   AWSLC_TAG=v5.15.0 ./build.sh   # pinned tag (CI pins one in ci.yml)
 #   RUN_TESTS=0 ./build.sh         # build only; prints env exports
-#   QUIC=0 ./build.sh              # drop --with-http_v3_module
+#   QUIC=0 ./build.sh              # drop --with-http_v3_module (and the
+#                                  # build into objs/nov3/)
 #   COVERAGE=1 ./build.sh          # gcov build (--coverage -O0 -g); the
 #                                  # suite runs with XNGIN_COVERAGE=1, then
 #                                  # gcovr --root <repo> --filter module/
@@ -29,6 +35,7 @@ QUIC="${QUIC:-1}"
 COVERAGE="${COVERAGE:-0}"
 RUN_TESTS="${RUN_TESTS:-1}"
 CMAKE="${CMAKE:-cmake}"
+JOBS="$(sysctl -n hw.ncpu 2>/dev/null || nproc)"
 
 mkdir -p "$WORK"
 
@@ -75,17 +82,20 @@ if [ ! -f "$WORK/awslc-install/lib/libssl.a" ] \
         -DBUILD_TESTING=OFF \
         -DCMAKE_INSTALL_PREFIX="$WORK/awslc-install"
     "$CMAKE" --build "$WORK/aws-lc-build" --target install \
-        -j"$(sysctl -n hw.ncpu 2>/dev/null || nproc)"
+        -j"$JOBS"
     echo "$AWSLC_TAG" > "$STAMP"
 fi
 
 # --- 3. fresh nginx tree — never reuse an OpenSSL-configured tree:
 #        ./configure args must be identical across rebuilds or the
 #        module .so signature mismatches and load_module fails.
-if [ ! -d "$WORK/nginx-$NGINX_VER" ]; then
+TREE="$WORK/nginx-$NGINX_VER"
+if [ ! -d "$TREE" ]; then
     curl -fsSL "https://nginx.org/download/nginx-$NGINX_VER.tar.gz" \
         | tar -xz -C "$WORK"
 fi
+# no .so of an earlier run may stand in for one this run does not build
+rm -rf "$TREE/objs/nov3"
 
 AWSLC_INC="$WORK/awslc-install/include"
 # static .a paths are linker-portable (ld64 has no -l:) and need no
@@ -107,22 +117,38 @@ if [ "$COVERAGE" = 1 ]; then
     LD_OPT="$LD_OPT --coverage"
 fi
 
+CONF_ARGS=(--add-dynamic-module="$REPO/module"
+    --add-dynamic-module="$REPO/ssl-fingerprint"
+    --with-compat
+    --with-http_ssl_module --with-http_v2_module
+    --with-http_slice_module --with-http_auth_request_module
+    --with-cc-opt="$CC_OPT"
+    --with-ld-opt="$LD_OPT"
+    --prefix="$WORK/install")
+
+cd "$TREE"
+
+# the modules without HTTP/3. First, because each configure rewrites the
+# tree's top-level Makefile, and that one must be the main build's.
+if [ "$QUIC" = 1 ]; then
+    ./configure "${CONF_ARGS[@]}" --builddir=objs/nov3
+    if grep -E 'define NGX_(QUIC|HTTP_V3)' objs/nov3/ngx_auto_config.h; then
+        echo "objs/nov3 is configured with HTTP/3" >&2
+        exit 1
+    fi
+    make -f objs/nov3/Makefile modules -j"$JOBS"
+fi
+
 V3_FLAG=--with-http_v3_module
 [ "$QUIC" = 1 ] || V3_FLAG=
 
-cd "$WORK/nginx-$NGINX_VER"
-./configure --add-dynamic-module="$REPO/module" \
-    --with-http_ssl_module --with-http_v2_module $V3_FLAG \
-    --with-http_slice_module --with-http_auth_request_module \
-    --with-cc-opt="$CC_OPT" \
-    --with-ld-opt="$LD_OPT" \
-    --prefix="$WORK/install"
-make modules -j"$(sysctl -n hw.ncpu 2>/dev/null || nproc)"
-make -j"$(sysctl -n hw.ncpu 2>/dev/null || nproc)"
+./configure "${CONF_ARGS[@]}" $V3_FLAG
+make modules -j"$JOBS"
+make -j"$JOBS"
 make install
 
 NGINX_BIN="$WORK/install/sbin/nginx"
-MODULE_SO="$WORK/nginx-$NGINX_VER/objs/ngx_http_xngin_module.so"
+MODULE_SO="$TREE/objs/ngx_http_xngin_module.so"
 # fail if the build fell back to another TLS library (a stray system
 # OpenSSL on the include/library path) or lost HTTP/3
 vout=$("$NGINX_BIN" -V 2>&1)
@@ -133,6 +159,13 @@ if ! grep -q '^built with .*AWS-LC' <<<"$vout"; then
 fi
 if [ "$QUIC" = 1 ] && ! grep -q -- '--with-http_v3_module' <<<"$vout"; then
     echo "nginx is built without http_v3_module (QUIC=1)" >&2
+    exit 1
+fi
+# test_fp_quic_0rtt.py and test_compat_nov3.py skip without the
+# standalone module, which they look for next to MODULE_SO
+FP_SO="$TREE/objs/ngx_http_ssl_fingerprint_module.so"
+if [ ! -f "$FP_SO" ]; then
+    echo "$FP_SO is not built" >&2
     exit 1
 fi
 

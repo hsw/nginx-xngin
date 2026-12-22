@@ -62,12 +62,34 @@ HAVE_SANITIZER = "-fsanitize" in _v  # ASan/UBSan build: RSS is inflated
 HAVE_FAULT = "-DXNGIN_FAULT" in _v
 
 
-def _version(name):
-    for line in _v.splitlines():
+def _version(name, v=_v):
+    for line in v.splitlines():
         if line.startswith("nginx version: " + name + "/"):
             return tuple(int(x) for x in
                          line.split("/", 1)[1].split()[0].split("."))
     return None
+
+
+def quic_compat(v=_v):
+    """`v` (nginx -V) is of a build whose QUIC runs on nginx's
+    compatibility layer for an OpenSSL without a QUIC API nginx can
+    use: no 0-RTT over HTTP/3, and modules see no ClientHello message.
+    nginx uses OpenSSL's own API from OpenSSL 3.5.1 and nginx 1.29.1 on
+    (Angie names the nginx version it is based on), freenginx never
+    does. AWS-LC and BoringSSL ("OpenSSL 1.1.1 (compatible; ...)"),
+    quictls ("+quic") and LibreSSL have another API, which all use."""
+    m = re.search(r"^built with OpenSSL (\d+)\.(\d+)\.(\d+)(.*)", v, re.M)
+    if m is None or "(compatible;" in m[4] or "+quic" in m[4]:
+        return False
+    return (tuple(int(x) for x in m.group(1, 2, 3)) < (3, 5, 1)
+            or (_version("nginx", v) or (0,)) < (1, 29, 1))
+
+
+QUIC_COMPAT = quic_compat()
+# there a module built without HTTP/3 has a ClientHello hook only if
+# nginx's header, not its configure, selects the layer: from nginx
+# 1.29.0 on, not in freenginx
+NOV3_COMPAT_HOOK = (_version("nginx") or (0,)) >= (1, 29, 0)
 
 
 # ngx_ssl_check_host() matches an IP address against the iPAddress SANs
