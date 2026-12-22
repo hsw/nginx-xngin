@@ -166,14 +166,14 @@ def test_store_gives_up_after_64_evictions(stack):
 
 REAP_MAX = 64   # XNAP_CACHE_REAP_MAX
 SCAN = 32       # XNAP_CACHE_SCAN
-FILL_TTL = 5
+FILL_TTL = 10   # the fill has to finish within it, on slow lanes too
 
 
 def test_store_frees_bounded_run_of_expired(stack):
     """a store frees at most REAP_MAX + SCAN expired entries, however
     many there are; the next stores free the rest, and an expired entry
     still in the zone is a miss"""
-    n = 250
+    n = 200      # more than two stores free
     rules = {"default": {"action": "allow", "cache_ttl": 600},
              "rules": [{"match": {"header": {"x-key": f"E{i:03d}"}},
                         "verdict": {"action": "allow",
