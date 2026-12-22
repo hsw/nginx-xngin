@@ -49,7 +49,8 @@
   read-volume probes `worker_rchar`/`debug_reads`, worker CPU and memory
   probes, strict Prometheus parser `prom_parse` with an Angie mode),
   `h3client.py` (aioquic client for several h3 requests on one
-  connection), and
+  connection), `earlydata.py` (h2 client whose first request is 0-RTT
+  data, over `openssl s_client`), and
   `test_wireshark_xngin.py` (tshark runs the Wireshark dissector vs
   `xnap.py`; fails instead of skipping without tshark when `CI` is set)
 - `test/conformance/` — shared `vectors.json` consumed by all three codecs;
@@ -142,8 +143,8 @@ python3 -m pytest test/cases -q
   `hdr_edit` (an hdr-set or hdr-unset entry's allocations; a held
   response's Range removal counts too), `materialize` (the copy of a
   zero-copy BODY pkt still queued when its request ends), `h2fp_block`
-  (a fragment of a first h2 header block split into CONTINUATIONs). Each
-  fire logs WARN `xngin: fault <site> injected at
+  (a non-empty fragment of a first h2 header block split into
+  CONTINUATIONs). Each fire logs WARN `xngin: fault <site> injected at
   hit <n>`: assert it (`stacklib.assert_injected`), or a fault that
   never fired passes; an invalid entry (an empty one too: `,,` or a
   trailing comma) and any past the 8th in the list, valid or not, is

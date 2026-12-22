@@ -966,14 +966,18 @@ ngx_http_xngin_hblk_add(ngx_connection_t *c, ngx_http_xngin_h2fp_t *f,
     size_t   cap;
     u_char  *nb;
 
-    if (f->hblk_len + n > XNAP_FP_HBLK_CAP
-        || XNGIN_FAULT_HIT(H2FP_BLOCK, 0))
-    {
+    if (f->hblk_len + n > XNAP_FP_HBLK_CAP) {
         return NGX_ERROR;
     }
 
     if (n == 0) {
         return NGX_OK;      /* empty fragment; hblk may still be NULL */
+    }
+
+    /* a hit per fragment, not per allocation: the buffer starts at 4k,
+       so a CONTINUATION would rarely reach one */
+    if (XNGIN_FAULT_HIT(H2FP_BLOCK, 0)) {
+        return NGX_ERROR;
     }
 
     if (f->hblk_cap < f->hblk_len + n) {

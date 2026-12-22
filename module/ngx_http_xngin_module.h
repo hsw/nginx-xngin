@@ -117,9 +117,10 @@ typedef ngx_http_core_loc_conf_t  ngx_http_xngin_loc_t;
  *                      A hit per copy, the pkt queued last first; what
  *                      the request has left on a conn that is reset is
  *                      dropped without one
- *   h2fp_block         hblk_add() fails: a fragment of a first HTTP/2
- *                      header block split into CONTINUATION frames; the
- *                      connection has no h2-fp and fp-skipped lists it
+ *   h2fp_block         hblk_add() fails: a non-empty fragment of a first
+ *                      HTTP/2 header block split into CONTINUATION
+ *                      frames, a hit each; the connection has no
+ *                      h2-fp and fp-skipped lists it
  */
 #if (XNGIN_FAULT)
 
