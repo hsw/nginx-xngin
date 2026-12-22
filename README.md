@@ -222,18 +222,28 @@ too big for one frame (the negotiated `max-frame-size`, 16 KiB by
 default) is sent reduced and fail-closed instead
 ([config-reference](docs/config-reference.md#verdict-fields)).
 
+`ctx` is cancelled when the engine aborts the stream, when the conn ends
+and once the verdict is out. A verdict returned after an ABORT is
+dropped, a panic after one only logged. A blocking stream is aborted
+when `xngin_timeout` (counted from the end of the body when it is
+inspected) runs out or the request ends; an async request that ends
+before the timeout usually gets no ABORT, and `ctx` stays live. Work
+that must finish anyway, such as an audit write, needs
+`context.WithoutCancel(ctx)`.
+
 The Rust SDK (`agents/rust/`) exposes the same surface, plus
 streaming body sinks for every stream with a body (blocking requests,
 async steps, held responses and response taps; a sink can answer
 before the body ends), a separate tap budget and `ServerStats`
-counters and gauges for its conns, streams and taps (a
+counters and gauges for its conns, streams and taps. A `handle` that
+already runs gets no sign of an ABORT. A
 panicking Rust `handle` ends its stream with no verdict: under
 blocking inspection the engine's `xngin_fail` decides, an async
 request proceeds anyway; a panicking body sink ends a blocking stream
 with ABORT (the engine retries it once when it holds the whole body,
 then `xngin_fail` decides), answers an async step `allow` with reason `sink-failed`, and stops
-a tap's copy with a plain `allow`);
-the Python stub (`test/harness/stub_agent.py`) is a readable minimal
+a tap's copy with a plain `allow`.
+The Python stub (`test/harness/stub_agent.py`) is a readable minimal
 implementation — XNAP is small enough to implement from the spec in
 an afternoon.
 

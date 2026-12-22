@@ -970,7 +970,14 @@ python3 -m pytest test/cases -q
   `Deny(500, "agent error")` — never ABORT (the engine retries, then
   applies `xngin_fail`: under fail open the request would pass).
   `runStream` must send nothing after its verdict, or the recover
-  could answer twice. Never format a recovered panic value with `%v`
+  could answer twice. A stream stays in the conn's map while its
+  callbacks run, so an ABORT finds it. The stream task takes it out only
+  through `streamState.take`, and only a successful take may answer: on
+  false the engine ended the stream (ABORT, or a new NOTIFY on its sid)
+  and nothing is sent, a panic is still logged. Skip a callback by
+  `streamState.ended`, never by the ctx: the end of the conn cancels
+  that too, and the async requests and taps received by then must still
+  reach `Handle`. Never format a recovered panic value with `%v`
   (`panicText`): a self-referential slice or a String method that
   formats its own type overflows the stack, a fatal error no recover
   stops. Recovery goes by a `finished` flag, not by `recover() != nil`:
@@ -982,7 +989,8 @@ python3 -m pytest test/cases -q
   frame must never be followed by another. Cleanup after a caller call
   goes in a defer, never after the call: a `runtime.Goexit` in `Write`
   skips the rest of the frame (the claim release, the queue shut, and in
-  `streamTask`'s recover the stream's `st.cancel`/`wg.Done`). A `Close`
+  `streamTask`'s recover `st.release`: the stream's cancel and
+  `wg.Done`). A `Close`
   that does not return may leave the transport open: `closeConn` then
   expires the deadline so serveConn's `Read` returns.
   `guardDecode`'s recover covers only its own goroutine: keep zstd at
