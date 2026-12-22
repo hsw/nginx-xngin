@@ -15,6 +15,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   changelog:
     # CHANGELOG.md is assembled at release from changelog.d/ fragments
@@ -27,7 +30,7 @@ jobs:
         with: { fetch-depth: 0 }
       - run: |
           set -e
-          files=$(git diff --name-only "origin/${{ github.base_ref }}...HEAD")
+          files=$(git diff --name-only "origin/$GITHUB_BASE_REF...HEAD")
           if printf '%s\n' "$files" | grep -qx 'CHANGELOG.md'; then
             echo '::error file=CHANGELOG.md::CHANGELOG.md is assembled at release; add changelog.d/<pr>.<breaking|added|changed|fixed>.md instead'
             exit 1

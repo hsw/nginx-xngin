@@ -72,7 +72,8 @@
 - `packaging/` — `dist` workflow driver: `build.sh` (in-distro-container
   orchestrator), `smoke.sh` (load + live TLS + negative control),
   `resolve-version.sh` (deb/rpm/apk repo version queries),
-  `keys/mdounin.key` (GPG for pre-1.23 tarballs); `docs/packaging.md`
+  `keys/` (the only GPG keys trusted for nginx.org tarballs and
+  packages; how to add one: `docs/packaging.md`)
 
 ## Build the module (macOS/Linux)
 Module has no external deps (XNAP v2: response decode is agent-side —
@@ -1277,8 +1278,12 @@ Local cell repro: `docker run --rm -v $PWD:/src:ro -v /tmp/out:/out
 - nginx <1.20 needs PCRE1 (--without-pcre2? no: `--with-pcre` picks
   pcre1 by default; just don't pass rewrite off) — ubuntu22.04 is
   the floor test cell (nginx 1.18).
-- Distro tarballs pre-1.23 are signed by Maxim Dounin's key —
-  vendored at `packaging/keys/mdounin.key`.
+- Distro tarballs pre-1.23 are signed by Maxim Dounin's key
+  (`packaging/keys/mdounin.key`), 1.22.1 and 1.24.0 by `thresh.key`:
+  never drop a key because it expired.
+- `hashFiles()` in a workflow ignores files outside `GITHUB_WORKSPACE`
+  (`runner.temp` too) and returns '': as a step condition it skipped the
+  attestation in every run without an error.
 - Compile floors (verified): http fp ≤1.18 (OpenSSL 1.1.1+ is the real
   dep), stream fp ~1.26 (`ngx_stream_ssl_srv_conf_t`), xngin ≥1.29/1.30
   (`ngx_http_top_early_hints_filter`, `headers_out.proxy_authenticate`).

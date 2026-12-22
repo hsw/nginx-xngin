@@ -360,7 +360,13 @@ for Debian 12/13, Ubuntu 22.04–26.10, AlmaLinux 9/10, and Alpine
   `ngx_http_xngin` requires the distro's nginx ≥ 1.29/1.30 (currently
   Ubuntu 26.10, Alpine 3.24+/edge).
 - **nginx.org packages** target `nginx.org` mainline+stable binary
-  packages (`--with-compat`) on deb/rpm distros.
+  packages (`--with-compat`) on deb/rpm distros. nginx.org's
+  `nginx.conf` includes no module directory, so installing the package
+  does not load the module: add its `load_module` line at the top of
+  `/etc/nginx/nginx.conf`, e.g.
+  `load_module /usr/lib/nginx/modules/ngx_http_xngin_module.so;`
+  (`/usr/lib64/nginx/modules/` on rpm distros). The distro packages
+  need no such line.
 
 Every module is `nginx -t` validated inside its distro container plus a
 live TLS smoke check and a wrong-version negative control. The xngin
@@ -368,7 +374,8 @@ and ssl-fingerprint packages are mutually exclusive (they conflict via
 package metadata — both claim the same per-connection SSL storage slot,
 so they must never be `load_module`'d together); pick one per nginx
 instance. Lane model, floors, and reproduce-locally instructions:
-`docs/packaging.md`. Verify artifacts with `gh attestation verify <file>`.
+`docs/packaging.md`. Verify artifacts with
+`gh attestation verify <file> --repo ne4u/nginx-xngin`.
 
 ## Standalone TLS fingerprinting (`ssl-fingerprint/`)
 

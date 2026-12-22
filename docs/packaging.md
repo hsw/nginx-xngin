@@ -40,8 +40,34 @@ verified against the installed binary's (`strings | grep '^8,'`); on
 mismatch it retries once with the compat-block ABI defines
 (`-DNGX_HTTP_HEADERS` et al.) injected via `--with-cc-opt` — covers
 distros like Alpine <3.23 that set compat-block bits without
-`--with-compat`. Distro tarballs are GPG-verified (`nginx.org/keys/*`
-plus vendored `packaging/keys/mdounin.key` for pre-1.23 releases).
+`--with-compat`.
+
+## Signing keys
+
+Source tarballs are GPG-verified, and nginx.org's packages installed for
+the smoke test are checked, against the keys in `packaging/keys/` only.
+Nothing is fetched from `nginx.org/keys/`: whoever could replace a
+tarball there could replace the key with it.
+
+| file | primary key fingerprint | signs |
+|---|---|---|
+| `nginx_signing.key` | `8540A6F18833A80E9C1653A42FD21310B49F6B46`, `573BFD6B3D8FBC641079A6ABABF5BD827BD9BF62`, `9E9BE90EACBCDE69FE9B204CBCDCD8A38D88A2B3` | nginx.org package repositories |
+| `arut.key` | `43387825DDB1BB97EC36BA5D007C8D7C15D87369` | tarballs, e.g. 1.28.3, 1.30.4 |
+| `pluknet.key` | `D6786CE303D9A9022998DC6CC8464D549AF75C0A` | tarballs, e.g. 1.26.3, 1.31.x |
+| `thresh.key` | `13C82A63B603576156E30A4EA0EA981B66B0D967` | tarballs, e.g. 1.22.1, 1.24.0 |
+| `sb.key` | `7338973069ED3F443F4D37DFA64FD5B17ADB39A8` | none of the versions built today |
+| `mdounin.key` | `B0F4253373F8F6F510D42178520A9993A1C052F8` | tarballs before 1.23 |
+
+Keep a key after it expires (`thresh.key` does on 2027-05-17): gpg still
+accepts its signatures, and the distros' older nginx versions need it.
+When a new nginx release is signed with a key that is not here, the build
+fails at "fetch/verify"; add the key from
+<https://nginx.org/en/pgp_keys.html> after comparing its fingerprint with
+a source other than nginx.org (e.g. `validpgpkeys` in Arch Linux's nginx
+`PKGBUILD`, or the official Docker image's `Dockerfile` for
+`nginx_signing.key`). When nginx.org changes its repository key, the
+package install fails with a warning and the smoke test runs against an
+nginx built from source until `nginx_signing.key` is updated.
 
 ## Version floors (verified empirically)
 
@@ -86,7 +112,13 @@ Per cell in `dist-<target>-<arch>`: bare `.so`s
 `buildinfo-<lane>-<target>-<arch>.txt` (confargs, tarball sha256,
 whether HTTP/3 is on, package versions), then `actions/attest`
 provenance per cell. `v*` tags additionally upload everything to a
-GitHub release with a `SHA256SUMS` (`gh release create --verify-tag`).
+GitHub release with a `SHA256SUMS` (`gh release create --verify-tag`);
+the release job fails if two cells built a file with the same name. Pull
+request builds are not attested. To verify a file:
+
+```sh
+gh attestation verify <file> --repo ne4u/nginx-xngin
+```
 
 Package naming follows each distro's convention, and conf files are
 ordered so the stream fingerprint loads after the distro's stream core
@@ -97,6 +129,24 @@ module it depends on:
 | deb | `libnginx-mod-{http-ssl-fingerprint,stream-ssl-fingerprint,http-xngin}` | `nginx-module-*` | `/etc/nginx/modules-enabled/` (`70-` prefix for stream fp) |
 | rpm | `nginx-module-*` (`Requires: nginx(abi)`) | `nginx-module-*` (`Requires: nginx = 2:<ver>`) | `/usr/share/nginx/modules/` |
 | apk | `nginx-mod-*` via `apk mkpkg` (apk3; `.PKGINFO` tar on apk2) | — | `/etc/nginx/modules/` |
+
+The conf file has an effect only where `nginx.conf` includes that
+directory. The distros' own `nginx.conf` does; the one from nginx.org's
+packages does not, so after installing an org-lane package the user adds
+the module's line at the top of `/etc/nginx/nginx.conf`:
+
+```nginx
+load_module /usr/lib/nginx/modules/ngx_http_xngin_module.so;    # deb
+load_module /usr/lib64/nginx/modules/ngx_http_xngin_module.so;  # rpm
+```
+
+The package description says so too. The smoke test loads the `.so` by
+its full path and does not cover this.
+
+The `.apk` file name carries the Alpine release
+(`nginx-mod-xngin-<ver>-r0.alpine3.24.x86_64.apk`): two releases can
+ship the same nginx version with different module signatures, as 3.22 and
+3.23 do.
 
 Dependencies are pinned: distro packages require the distro nginx
 package (deb `nginx-common (= ver)`, rpm `nginx(abi) = ver`, apk
