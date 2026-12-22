@@ -667,6 +667,7 @@ ngx_http_xngin_h2fp_done(ngx_connection_t *c, ngx_http_xngin_h2fp_t *f)
 
     f->fp.data = ngx_pnalloc(c->pool, len);
     if (f->fp.data == NULL) {
+        f->fp_skip = 1;
         return;
     }
 
@@ -690,6 +691,17 @@ ngx_http_xngin_h2fp_done(ngx_connection_t *c, ngx_http_xngin_h2fp_t *f)
         c->recv = f->saved;
         f->saved = NULL;
     }
+}
+
+
+/* the header block cannot be assembled: no fingerprint, and marked,
+   rather than one without its pseudo-header order.  The feed ends the
+   tee on `done` */
+static void
+ngx_http_xngin_h2fp_lost(ngx_http_xngin_h2fp_t *f)
+{
+    f->fp_skip = 1;
+    f->done = 1;
 }
 
 
@@ -962,6 +974,12 @@ ngx_http_xngin_hblk_add(ngx_connection_t *c, ngx_http_xngin_h2fp_t *f,
         return NGX_OK;      /* empty fragment; hblk may still be NULL */
     }
 
+    /* a hit per fragment, not per allocation: the buffer starts at 4k,
+       so a CONTINUATION would rarely reach one */
+    if (XNGIN_FAULT_HIT(H2FP_BLOCK, 0)) {
+        return NGX_ERROR;
+    }
+
     if (f->hblk_cap < f->hblk_len + n) {
         cap = f->hblk_cap ? f->hblk_cap : 4096;
         while (cap < f->hblk_len + n) {
@@ -1075,7 +1093,7 @@ ngx_http_xngin_h2fp_frame(ngx_connection_t *c, ngx_http_xngin_h2fp_t *f,
         /* only CONTINUATION payloads still matter */
         if (f->ftype == 0x9 && f->cont_needed) {
             if (ngx_http_xngin_hblk_add(c, f, p, n) != NGX_OK) {
-                ngx_http_xngin_h2fp_done(c, f);
+                ngx_http_xngin_h2fp_lost(f);
             } else if (f->fflags & 0x4) {
                 ngx_http_xngin_hpack(f, f->hblk, f->hblk + f->hblk_len);
                 f->hblk_len = 0;
@@ -1184,7 +1202,7 @@ ngx_http_xngin_h2fp_frame(ngx_connection_t *c, ngx_http_xngin_h2fp_t *f,
                 } else if (ngx_http_xngin_hblk_add(c, f, p, n - pad)
                            != NGX_OK)
                 {
-                    ngx_http_xngin_h2fp_done(c, f);
+                    ngx_http_xngin_h2fp_lost(f);
                 }
             } else if (f->fflags & 0x4) {
                 ngx_http_xngin_h2fp_done(c, f);
@@ -2256,6 +2274,9 @@ ngx_http_xngin_h2fp_skipped(ngx_connection_t *c)
 }
 
 
+/* as above, also while the aggregate has no fingerprint yet: it takes
+   the client's SETTINGS, and a request can come before them (0-RTT, a
+   lost packet, a client that sends none) */
 ngx_uint_t
 ngx_http_xngin_h3fp_skipped(ngx_connection_t *c)
 {
@@ -2273,7 +2294,7 @@ ngx_http_xngin_h3fp_skipped(ngx_connection_t *c)
     }
 
     agg = ngx_http_xngin_h2fp_find(pc);
-    return (agg && agg->fp_skip) ? 1 : 0;
+    return (agg && (agg->fp_skip || agg->fp.len == 0)) ? 1 : 0;
 #else
     return 0;
 #endif

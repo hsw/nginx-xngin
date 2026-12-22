@@ -445,9 +445,10 @@ ngx_http_fp_skipped_var(ngx_http_request_t *r,
                  ngx_http_variable_value_t *v, uintptr_t data)
 {
 #if (NGX_SSL)
-    u_char      buf[96], *p, *out;
-    ngx_uint_t  skip;
-    size_t      len;
+    u_char              buf[96], *p, *out;
+    ngx_uint_t          skip;
+    size_t              len;
+    ngx_ssl_fp_hello_t  *hello;
 
     p = buf;
     skip = ngx_ssl_fp_tls_skipped(r->connection);
@@ -465,7 +466,14 @@ ngx_http_fp_skipped_var(ngx_http_request_t *r,
 
 #undef NGX_HTTP_FP_SKIP_ADD
 
-    if (ngx_ssl_fp_h2fp_skipped(r->connection)) {
+    /* h2 without a tee, for the whole connection: accepted 0-RTT over
+       TCP delivers the preface before the Finished installs it */
+    hello = ngx_ssl_fp_hello(r->connection);
+    if ((hello && hello->h2fp
+         && r->http_version == NGX_HTTP_VERSION_20
+         && ngx_ssl_fp_h2fp_get(r->connection) == NULL)
+        || ngx_ssl_fp_h2fp_skipped(r->connection))
+    {
         if (p != buf) { *p++ = ','; }
         p = ngx_cpymem(p, "h2-fp", 5);
     }

@@ -272,7 +272,8 @@ ngx_http_xngin_h2fp_defer(ngx_connection_t *c, SSL *ssl)
 
 #ifdef SSL_READ_EARLY_DATA_SUCCESS
     /* accepted 0-RTT delivers the preface before the Finished: the tee
-       cannot see it, a deferral would only delay the early data */
+       cannot see it, a deferral would only delay the early data.  The
+       NOTIFY lists h2-fp in fp-skipped */
     if (SSL_get_early_data_status(ssl) == SSL_EARLY_DATA_ACCEPTED) {
         return;
     }

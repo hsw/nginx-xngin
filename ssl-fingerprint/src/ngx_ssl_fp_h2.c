@@ -547,6 +547,7 @@ ngx_ssl_fp_h2fp_done(ngx_connection_t *c, ngx_ssl_fp_h2fp_t *f)
 
     f->fp.data = ngx_pnalloc(c->pool, len);
     if (f->fp.data == NULL) {
+        f->fp_skip = 1;
         return;
     }
 
@@ -570,6 +571,17 @@ ngx_ssl_fp_h2fp_done(ngx_connection_t *c, ngx_ssl_fp_h2fp_t *f)
         c->recv = f->saved;
         f->saved = NULL;
     }
+}
+
+
+/* the header block cannot be assembled: no fingerprint, and marked,
+   rather than one without its pseudo-header order.  The feed ends the
+   tee on `done` */
+static void
+ngx_ssl_fp_h2fp_lost(ngx_ssl_fp_h2fp_t *f)
+{
+    f->fp_skip = 1;
+    f->done = 1;
 }
 
 
@@ -955,7 +967,7 @@ ngx_ssl_fp_h2fp_frame(ngx_connection_t *c, ngx_ssl_fp_h2fp_t *f,
         /* only CONTINUATION payloads still matter */
         if (f->ftype == 0x9 && f->cont_needed) {
             if (ngx_ssl_fp_hblk_add(c, f, p, n) != NGX_OK) {
-                ngx_ssl_fp_h2fp_done(c, f);
+                ngx_ssl_fp_h2fp_lost(f);
             } else if (f->fflags & 0x4) {
                 ngx_ssl_fp_hpack(f, f->hblk, f->hblk + f->hblk_len);
                 f->hblk_len = 0;
@@ -1064,7 +1076,7 @@ ngx_ssl_fp_h2fp_frame(ngx_connection_t *c, ngx_ssl_fp_h2fp_t *f,
                 } else if (ngx_ssl_fp_hblk_add(c, f, p, n - pad)
                            != NGX_OK)
                 {
-                    ngx_ssl_fp_h2fp_done(c, f);
+                    ngx_ssl_fp_h2fp_lost(f);
                 }
             } else if (f->fflags & 0x4) {
                 ngx_ssl_fp_h2fp_done(c, f);
@@ -2211,6 +2223,9 @@ ngx_ssl_fp_h2fp_skipped(ngx_connection_t *c)
 }
 
 
+/* as above, also while the aggregate has no fingerprint yet: it takes
+   the client's SETTINGS, and a request can come before them (0-RTT, a
+   lost packet, a client that sends none) */
 ngx_uint_t
 ngx_ssl_fp_h3fp_skipped(ngx_connection_t *c)
 {
@@ -2228,7 +2243,7 @@ ngx_ssl_fp_h3fp_skipped(ngx_connection_t *c)
     }
 
     agg = ngx_ssl_fp_h2fp_find(pc);
-    return (agg && agg->fp_skip) ? 1 : 0;
+    return (agg && (agg->fp_skip || agg->fp.len == 0)) ? 1 : 0;
 #else
     return 0;
 #endif

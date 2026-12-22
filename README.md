@@ -412,7 +412,10 @@ capture requires an nginx with HTTP/3 (for the module's own configure
 options see [Build](#build)). On QUIC builds using nginx's OpenSSL
 compatibility layer, transport parameters are still captured through the
 ClientHello callback while unavailable ClientHello-backed fingerprints
-are reported in `$xngin_fp_skipped`. JA4T and the SYN-derived TTL half
+are reported in `$xngin_fp_skipped`. So are the ones a request comes too
+early for: `ja4l` in a 0-RTT request, `h2-fp` on an HTTP/2 connection
+that began with accepted 0-RTT data, and `h3-fp` before the client's
+SETTINGS. JA4T and the SYN-derived TTL half
 of JA4L require Linux `TCP_SAVE_SYN`/`TCP_SAVED_SYN`; elsewhere JA4L
 falls back to the ClientHello→Finished span with TTL `00`.
 

@@ -2542,7 +2542,8 @@ static ngx_str_t  ngx_http_xngin_fault_sites[] = {
     [XNGIN_FAULT_CACHE_TAIL] = ngx_string("cache_tail"),
     [XNGIN_FAULT_HEAD_TRIM] = ngx_string("head_trim"),
     [XNGIN_FAULT_HDR_EDIT] = ngx_string("hdr_edit"),
-    [XNGIN_FAULT_MATERIALIZE] = ngx_string("materialize")
+    [XNGIN_FAULT_MATERIALIZE] = ngx_string("materialize"),
+    [XNGIN_FAULT_H2FP_BLOCK] = ngx_string("h2fp_block")
 };
 
 
