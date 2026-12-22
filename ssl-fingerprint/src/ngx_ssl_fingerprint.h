@@ -31,6 +31,17 @@
 #define NGX_SSL_FP_NGX_API  nginx_version
 #endif
 
+/* c->quic and ls->quic exist in every --with-compat build of nginx 1.25+,
+   and the module signature does not tell a build with HTTP/3 from one
+   without: a module built without it can be loaded by an nginx that has
+   it.  Code that reads these fields goes under NGX_SSL_FP_QUIC, never
+   under NGX_QUIC or NGX_HTTP_V3, and must not call ngx_quic_*() or
+   ngx_http_v3_*(): an nginx without HTTP/3 does not have them */
+#if (NGX_QUIC || (NGX_COMPAT && NGX_SSL_FP_NGX_API >= 1025000))
+#include <ngx_event_quic.h>
+#define NGX_SSL_FP_QUIC  1
+#endif
+
 #define NGX_SSL_FP_ORD_CAP       128   /* h2/h3 "m,a,s,p" text */
 #define NGX_SSL_FP_JA4T_MAX_KINDS 40   /* TCP options listed */
 #define NGX_SSL_FP_JA4T_CAP        (32 + NGX_SSL_FP_JA4T_MAX_KINDS * 4)

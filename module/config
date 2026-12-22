@@ -30,7 +30,8 @@ if test -n "$ngx_module_link"; then
                     $ngx_addon_dir/ngx_http_xngin_ja4h.c \
                     $ngx_addon_dir/ngx_http_xngin_ja4t.c \
                     $ngx_addon_dir/ngx_http_xngin_status.c"
-    ngx_module_deps="$ngx_addon_dir/ngx_http_xngin_module.h"
+    ngx_module_deps="$ngx_addon_dir/ngx_http_xngin_module.h \
+                    $ngx_addon_dir/ngx_http_xngin_quic.h"
     . auto/module
 else
     HTTP_MODULES="$HTTP_MODULES ngx_http_xngin_module"
@@ -52,5 +53,6 @@ else
         $ngx_addon_dir/ngx_http_xngin_ja4t.c \
         $ngx_addon_dir/ngx_http_xngin_status.c"
     NGX_ADDON_DEPS="$NGX_ADDON_DEPS \
-        $ngx_addon_dir/ngx_http_xngin_module.h"
+        $ngx_addon_dir/ngx_http_xngin_module.h \
+        $ngx_addon_dir/ngx_http_xngin_quic.h"
 fi

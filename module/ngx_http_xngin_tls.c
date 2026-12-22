@@ -7,9 +7,7 @@
 
 #include <ngx_event_openssl.h>
 #include <ngx_http_ssl_module.h>
-#if (NGX_QUIC)
-#include <ngx_event_quic.h>
-#endif
+#include "ngx_http_xngin_quic.h"
 #include <openssl/sha.h>
 #include <openssl/evp.h>
 #include <ctype.h>
@@ -102,7 +100,7 @@ static void ngx_http_xngin_ja4l(ngx_connection_t *c,
 static ngx_int_t ngx_http_xngin_denied(ngx_http_xngin_hello_t *h,
     ngx_array_t *deny, ngx_array_t *groups);
 static ngx_int_t ngx_http_xngin_hello_sni(SSL *s, ngx_str_t *host);
-#if (NGX_QUIC)
+#if (XNGIN_QUIC)
 static void ngx_http_xngin_quic_tp(ngx_connection_t *c,
     ngx_http_xngin_hello_t *h);
 #endif
@@ -255,7 +253,7 @@ ngx_http_xngin_h2fp_defer(ngx_connection_t *c, SSL *ssl)
         return;
     }
 
-#if (NGX_QUIC)
+#if (XNGIN_QUIC)
     if (c->listening != NULL && c->listening->quic) {
         return;
     }
@@ -919,7 +917,7 @@ parsed:
 
     ngx_http_xngin_map_version(highest_ver, ver_chars);
 
-#if (NGX_QUIC)
+#if (XNGIN_QUIC)
     if (c->listening != NULL && c->listening->quic) {
         tchar = 'q';
     }
@@ -1061,7 +1059,7 @@ ngx_http_xngin_ja4_ensure(ngx_connection_t *c, ngx_http_xngin_hello_t *h,
 
 compute:
 
-#if (NGX_QUIC)
+#if (XNGIN_QUIC)
     if (c->quic) {
         c = ((ngx_quic_stream_t *) c->quic)->parent;
         if (c == NULL) {
@@ -1078,7 +1076,7 @@ compute:
 }
 
 
-#if (NGX_QUIC)
+#if (XNGIN_QUIC)
 /* QUIC transport parameters live in TLS extension 0x0039 inside the
    ClientHello.  Wire params are {varint id, varint len, value} tuples —
    keep the raw ext body plus the ordered param-id list.  Caller paths:
@@ -1261,7 +1259,7 @@ ngx_http_xngin_quic_compat_hello(SSL *s, ngx_connection_t *c,
 }
 #endif /* NGX_QUIC_OPENSSL_COMPAT */
 
-#endif /* NGX_QUIC */
+#endif /* XNGIN_QUIC */
 
 
 /* pull the SNI hostname out of the ClientHello — same wire decode as
@@ -1496,7 +1494,7 @@ ngx_http_xngin_ssl_servername(ngx_ssl_conn_t *s, int *ad, void *arg)
                                "xngin: ja4 computed at hello time");
                 ngx_http_xngin_ja4_compute(s, c, h, XNAP_JA4_JA4);
             }
-#if (NGX_QUIC)
+#if (XNGIN_QUIC)
             if (c->listening != NULL && c->listening->quic) {
                 if (h->ch_raw.data) {
                     ngx_http_xngin_quic_tp(c, h);
@@ -1560,7 +1558,7 @@ ngx_http_xngin_ch_cb(SSL *s, int *al, void *arg)
                                "xngin: ja4 computed at hello time");
                 ngx_http_xngin_ja4_compute(s, c, h, XNAP_JA4_JA4);
             }
-#if (NGX_QUIC)
+#if (XNGIN_QUIC)
             if (c->listening != NULL && c->listening->quic) {
                 if (h->ch_raw.data) {
                     ngx_http_xngin_quic_tp(c, h);

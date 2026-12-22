@@ -23,6 +23,11 @@ Each cell builds up to three targets:
 | `mainline` | newest nginx.org mainline | `--with-compat` | all three `.so`, for nginx.org package users |
 | `stable` | newest nginx.org stable | `--with-compat` | all three `.so` (deb/rpm only — nginx.org has no apk repo) |
 
+Both nginx.org lanes always configure `--with-http_v3_module`, and the
+cell fails if that does not configure. There is no fallback without
+HTTP/3: with `--with-compat` the module signature would not show the
+difference.
+
 The distro lane replays the distro's `nginx -V` arguments verbatim so
 the module signature matches the packaged binary. When that can't run
 (flags whose feature probes need more than the container offers —
@@ -79,9 +84,9 @@ declares the opposing family as a conflict (`Conflicts:` on deb/rpm,
 Per cell in `dist-<target>-<arch>`: bare `.so`s
 (`<soname>-<nginxver>-<lane>-<target>-<arch>.so`), native packages,
 `buildinfo-<lane>-<target>-<arch>.txt` (confargs, tarball sha256,
-package versions), then `actions/attest` provenance per cell.
-`v*` tags additionally upload everything to a GitHub release with a
-`SHA256SUMS` (`gh release create --verify-tag`).
+whether HTTP/3 is on, package versions), then `actions/attest`
+provenance per cell. `v*` tags additionally upload everything to a
+GitHub release with a `SHA256SUMS` (`gh release create --verify-tag`).
 
 Package naming follows each distro's convention, and conf files are
 ordered so the stream fingerprint loads after the distro's stream core
