@@ -1266,8 +1266,11 @@ Local cell repro: `docker run --rm -v $PWD:/src:ro -v /tmp/out:/out
   with ABSOLUTE load_module paths (no symlink), `nginx(abi) = V.R`
   provided by `nginx-core`, epoch `2:` on nginx.org Requires.
 - `apk info -v` prints an info dump not a version on apk3; use
-  `apk mkpkg` on apk3 (Alpine ≥3.22) else hand-rolled v2 tar (needs
-  explicit `./`-prefixed paths, not `./` glob entries).
+  `apk mkpkg` on apk3 (Alpine ≥3.23). apk2 (3.22) needs two gzip
+  streams, control (`abuild-tar --cut`) then data (`abuild-tar --hash`),
+  and `datahash` in `.PKGINFO`; one plain tar.gz is refused as "BAD
+  signature". `abuild-tar --hash` without `--cut` exits 1 even on
+  success (it treats the end of its input as an error).
 - Alpine `nginx -V` replay fails on `--with-file-aio` (probe can't run
   in-container) — when the distro build is `--with-compat`, fall back
   to the canonical compat configure; the signature is fixed per
