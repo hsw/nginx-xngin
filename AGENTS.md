@@ -989,10 +989,11 @@ python3 -m pytest test/cases -q
   frame must never be followed by another. Cleanup after a caller call
   goes in a defer, never after the call: a `runtime.Goexit` in `Write`
   skips the rest of the frame (the claim release, the queue shut, and in
-  `streamTask`'s recover `st.release`: the stream's cancel and
-  `wg.Done`). A `Close`
-  that does not return may leave the transport open: `closeConn` then
-  expires the deadline so serveConn's `Read` returns.
+  `streamTask`'s recover `st.release`: the stream's cancel, a response
+  tap's slot of `MaxTapStreams`, `wg.Done`). An ABORT must not free that
+  slot: the budget counts handlers still running. A `Close` that does
+  not return may leave the transport open: `closeConn` then expires the
+  deadline so serveConn's `Read` returns.
   `guardDecode`'s recover covers only its own goroutine: keep zstd at
   `WithDecoderConcurrency(1)` or a decoder panic escapes it. The Rust
   SDK sends no verdict on a handler panic.
