@@ -1,13 +1,18 @@
 package xngin
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"fmt"
+	"io"
 	"log"
 	"net"
 	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -379,6 +384,26 @@ func TestRepeatedNotifyReplacesStream(t *testing.T) {
 	})
 }
 
+// A second tap on the sid of one whose handler still runs takes a slot of
+// its own: the first keeps its slot while its handler runs.
+func TestRepeatedTapKeepsBothSlots(t *testing.T) {
+	g := newGate()
+	a, ch, _ := tapConn(t, &Server{Handler: g, MaxTapStreams: 2})
+	send(t, a, tapNotify(1, false))
+	c1 := g.await(t, "handle")
+	send(t, a, tapNotify(1, false))
+	c2 := g.await(t, "handle")
+	c1.awaitCancel(t)
+	wantSkipped(t, a, ch, 3, false)
+
+	c1.end(t, allowed)
+	send(t, a, tapNotify(5, false))
+	c5 := g.await(t, "handle")
+	wantSkipped(t, a, ch, 7, false)
+	c2.end(t, allowed)
+	c5.end(t, allowed)
+}
+
 // A stream without a body stays in the map while Handle runs: stray
 // BODY frames are not kept, nor are those after LAST.
 func TestStreamKeepsNoStrayBody(t *testing.T) {
@@ -443,6 +468,406 @@ func TestStrayBodyWhileHandleRuns(t *testing.T) {
 			c.end(t, allowed)
 			if v := awaitFrame(t, ch, FrameVerdict); v.SID != 1 {
 				t.Fatalf("verdict sid = %d, want 1", v.SID)
+			}
+		})
+	}
+}
+
+// ---------- the budget for response taps ----------
+
+// wantSkipped sends a tap that must find no free slot: the next frame
+// is its verdict, a bare allow.
+func wantSkipped(t *testing.T, a net.Conn, ch <-chan Frame, sid uint64,
+	hasBody bool) {
+	t.Helper()
+	send(t, a, tapNotify(sid, hasBody))
+	fs := framesUntil(t, ch, FrameVerdict)
+	if len(fs) != 1 || fs[0].SID != sid {
+		t.Fatalf("frames %+v, want only the verdict of sid %d", fs, sid)
+	}
+	wantBareAllow(t, fs[0])
+}
+
+// wantNoCall checks that no callback is parked.
+func (g gate) wantNoCall(t *testing.T) {
+	t.Helper()
+	select {
+	case c := <-g.calls:
+		t.Fatalf("callback %q runs", c.name)
+	default:
+	}
+}
+
+// A tap over the budget is answered allow at once and counted. Its
+// handler never runs, whatever BODY frames follow, and the next tap
+// gets the slot a finished one gave back.
+func TestTapOverBudgetIsSkipped(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := newGate()
+		srv := &Server{Handler: g, MaxTapStreams: 2}
+		a, ch, _ := tapConn(t, srv)
+		await := func(sid uint64) *gateCall {
+			t.Helper()
+			c := g.await(t, "handle")
+			if id := c.req.Get("id"); id != fmt.Sprint(sid) {
+				t.Fatalf("Handle runs for sid %v, want %d", id, sid)
+			}
+			return c
+		}
+		allow := func(c *gateCall, sid uint64) {
+			t.Helper()
+			c.end(t, allowed)
+			if v := awaitFrame(t, ch, FrameVerdict); v.SID != sid {
+				t.Fatalf("verdict sid = %d, want %d", v.SID, sid)
+			}
+		}
+		send(t, a, tapNotify(1, false))
+		c1 := await(1)
+		send(t, a, tapNotify(3, true))
+		send(t, a, &Frame{Type: FrameBody, Flags: FlagBodyLast, SID: 3,
+			Payload: []byte("body")})
+		c3 := await(3)
+		if n := srv.TapsSkipped(); n != 0 {
+			t.Fatalf("TapsSkipped = %d within the budget", n)
+		}
+
+		wantSkipped(t, a, ch, 5, true)
+		wantSkipped(t, a, ch, 7, false)
+		if n := srv.TapsSkipped(); n != 2 {
+			t.Fatalf("TapsSkipped = %d, want 2", n)
+		}
+		send(t, a, &Frame{Type: FrameBody, SID: 5, Payload: []byte("bo")})
+		send(t, a, &Frame{Type: FrameBody, Flags: FlagBodyLast, SID: 5,
+			Payload: []byte("dy")})
+		settle(t, a, ch, 5, 7)
+
+		allow(c1, 1)
+		send(t, a, tapNotify(9, false))
+		allow(await(9), 9)
+		allow(c3, 3)
+		// on the fake clock a callback that starts late has run by now
+		time.Sleep(time.Minute)
+		g.wantNoCall(t)
+	})
+}
+
+// However a tap ends, its slot is free again: the one slot is taken
+// (the next tap is skipped), and once the stream task is over another
+// tap gets it.
+func TestTapSlotFreedOnEveryWayOut(t *testing.T) {
+	failed := func() (*Verdict, error) { return nil, errors.New("no") }
+	for _, tc := range []struct {
+		name, callback string
+		fn             func() (*Verdict, error)
+	}{
+		{"handle verdict", "handle", allowed},
+		{"handle error", "handle", failed},
+		{"handle panic", "handle", boom},
+		{"handle goexit", "handle", goexit},
+		{"early verdict", "early", allowed},
+		{"early error", "early", failed},
+		{"early panic", "early", boom},
+		{"early goexit", "early", goexit},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := newGate()
+			var h Handler = g
+			if tc.callback == "early" {
+				h = earlyGate{g}
+			}
+			srv := &Server{Handler: h, MaxTapStreams: 1}
+			a, ch, _ := tapConn(t, srv)
+			hasBody := tc.callback == "early"
+			send(t, a, tapNotify(1, hasBody))
+			c := g.await(t, tc.callback)
+			wantSkipped(t, a, ch, 3, hasBody)
+			c.end(t, tc.fn)
+			if v := awaitFrame(t, ch, FrameVerdict); v.SID != 1 {
+				t.Fatalf("verdict sid = %d, want 1", v.SID)
+			}
+
+			send(t, a, tapNotify(5, hasBody))
+			c = g.await(t, tc.callback)
+			// one slot, not two
+			wantSkipped(t, a, ch, 7, hasBody)
+			c.end(t, allowed)
+		})
+	}
+}
+
+// An ABORT does not free the slot of a tap whose handler still runs:
+// the budget counts handlers and bodies the agent holds, not the
+// engine's streams.
+func TestAbortedTapKeepsSlotUntilHandlerReturns(t *testing.T) {
+	g := newGate()
+	a, ch, _ := tapConn(t, &Server{Handler: g, MaxTapStreams: 1})
+	send(t, a, tapNotify(1, false))
+	c := g.await(t, "handle")
+	send(t, a, &Frame{Type: FrameAbort, SID: 1})
+	c.awaitCancel(t)
+	wantSkipped(t, a, ch, 3, false)
+
+	c.end(t, func() (*Verdict, error) { return nil, c.ctx.Err() })
+	settle(t, a, ch, 1)
+	send(t, a, tapNotify(5, false))
+	g.await(t, "handle").end(t, allowed)
+	if v := awaitFrame(t, ch, FrameVerdict); v.SID != 5 {
+		t.Fatalf("verdict sid = %d, want 5", v.SID)
+	}
+}
+
+// A tap aborted while it waits for its body gives the slot back too.
+func TestTapAbortedBeforeLastFreesSlot(t *testing.T) {
+	g := newGate()
+	a, ch, _ := tapConn(t, &Server{Handler: earlyGate{g}, MaxTapStreams: 1})
+	send(t, a, tapNotify(1, true))
+	c := g.await(t, "early")
+	c.leave <- undecided
+	wantSkipped(t, a, ch, 3, true)
+	send(t, a, &Frame{Type: FrameAbort, SID: 1})
+	c.awaitEnd(t)
+	send(t, a, tapNotify(5, true))
+	g.await(t, "early").end(t, allowed)
+}
+
+// The verdict of a skipped tap does not hold up the read loop: while its
+// Write blocks on a peer that does not read, an ABORT still cancels the
+// ctx of a running handler.
+func TestSkippedTapWriteDoesNotBlockReads(t *testing.T) {
+	g := newGate()
+	a, b := net.Pipe()
+	defer a.Close()
+	go (&Server{Handler: g, MaxTapStreams: 1}).serveConn(b)
+	handshake(t, a)
+	// a pipe has no buffer: a read loop that is stuck fails the sends
+	a.SetDeadline(time.Now().Add(2 * time.Second))
+	send(t, a, tapNotify(1, false))
+	c := g.await(t, "handle")
+
+	send(t, a, tapNotify(3, false))
+	want := (&Frame{Type: FrameVerdict, Flags: FlagFin, SID: 3,
+		Payload: KVPairs(Pair{"action", "allow"})}).Marshal()
+	got := make([]byte, len(want))
+	// one byte read: the Write has begun, and blocks on the rest
+	if _, err := io.ReadFull(a, got[:1]); err != nil {
+		t.Fatalf("no verdict for the skipped tap: %v", err)
+	}
+	send(t, a, &Frame{Type: FrameAbort, SID: 1})
+	c.awaitCancel(t)
+
+	if _, err := io.ReadFull(a, got[1:]); err != nil {
+		t.Fatalf("rest of the verdict: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("read %x, want the skipped tap's allow %x", got, want)
+	}
+	c.end(t, allowed)
+}
+
+// Only taps use the budget: a request, an async request and a blocking
+// response inspection neither take a slot nor need one.
+func TestTapBudgetIsForTapsOnly(t *testing.T) {
+	others := func(sid uint64, id string) []*Frame {
+		return []*Frame{
+			idNotify(sid, 0, id),
+			idNotify(sid+2, FlagNotifyAsync, id),
+			msgNotify(sid+4, "http-response", 0, Pair{"id", id}),
+		}
+	}
+	g := newGate()
+	srv := &Server{Handler: g, MaxTapStreams: 1}
+	a, ch, _ := tapConn(t, srv)
+	var parked []*gateCall
+	for _, f := range others(1, "slow") {
+		send(t, a, f)
+		parked = append(parked, g.await(t, "handle"))
+	}
+	send(t, a, tapNotify(7, false))
+	parked = append(parked, g.await(t, "handle"))
+
+	wantSkipped(t, a, ch, 9, false)
+	for _, f := range others(11, "ok") {
+		send(t, a, f)
+		if v := awaitFrame(t, ch, FrameVerdict); v.SID != f.SID {
+			t.Fatalf("verdict sid = %d, want %d", v.SID, f.SID)
+		}
+	}
+	if n := srv.TapsSkipped(); n != 1 {
+		t.Fatalf("TapsSkipped = %d, want 1", n)
+	}
+	for _, c := range parked {
+		c.end(t, allowed)
+	}
+}
+
+// Unset, the budget is twice MaxStreams (its default too), without an
+// overflow.
+func TestTapBudgetDefault(t *testing.T) {
+	for _, tc := range []struct {
+		taps, streams uint32
+		want          int64
+	}{
+		{0, 0, 2 * DefaultMaxStreams},
+		{0, 3, 6},
+		{0, 1 << 31, 1 << 32},
+		{5, 0, 5},
+		{5, 100, 5},
+	} {
+		srv := &Server{MaxTapStreams: tc.taps, MaxStreams: tc.streams}
+		if got := srv.tapSlots(); got != tc.want {
+			t.Errorf("MaxTapStreams %d, MaxStreams %d: %d slots, want %d",
+				tc.taps, tc.streams, got, tc.want)
+		}
+	}
+
+	g := newGate()
+	a, ch, _ := tapConn(t, &Server{Handler: g, MaxStreams: 1})
+	send(t, a, tapNotify(1, false))
+	c1 := g.await(t, "handle")
+	send(t, a, tapNotify(3, false))
+	c3 := g.await(t, "handle")
+	wantSkipped(t, a, ch, 5, false)
+	c1.end(t, allowed)
+	c3.end(t, allowed)
+}
+
+// Each conn has its own budget; TapsSkipped counts over all of them.
+func TestTapBudgetPerConn(t *testing.T) {
+	g := newGate()
+	srv := &Server{Handler: g, MaxTapStreams: 1}
+	a1, ch1, _ := tapConn(t, srv)
+	a2, ch2, _ := tapConn(t, srv)
+	send(t, a1, tapNotify(1, false))
+	c1 := g.await(t, "handle")
+	send(t, a2, tapNotify(1, false))
+	c2 := g.await(t, "handle")
+	wantSkipped(t, a1, ch1, 3, false)
+	wantSkipped(t, a2, ch2, 3, false)
+	if n := srv.TapsSkipped(); n != 2 {
+		t.Fatalf("TapsSkipped = %d, want 2", n)
+	}
+	c1.end(t, allowed)
+	c2.end(t, allowed)
+}
+
+// A skipped tap on a sid still open ends the stream it replaces, as any
+// NOTIFY does: its BODY frames must not land in that stream.
+func TestSkippedTapEndsStreamOnItsSid(t *testing.T) {
+	g := newGate()
+	a, ch, _ := tapConn(t, &Server{Handler: earlyGate{g}, MaxTapStreams: 1})
+	send(t, a, tapNotify(3, true))
+	tap := g.await(t, "early")
+	send(t, a, idNotify(1, FlagNotifyHasBody, "old"))
+	old := g.await(t, "early")
+
+	wantSkipped(t, a, ch, 1, true)
+	old.awaitCancel(t)
+	send(t, a, &Frame{Type: FrameBody, Flags: FlagBodyLast, SID: 1,
+		Payload: []byte("the tap's")})
+	old.end(t, func() (*Verdict, error) { return Deny(403, "old"), nil })
+	settle(t, a, ch, 1)
+	g.wantNoCall(t)
+	tap.end(t, allowed)
+}
+
+// tillCancel holds every stream until its ctx ends.
+var tillCancel = HandlerFunc(func(ctx context.Context, _ *Request) (
+	*Verdict, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+})
+
+// Skipped taps are logged at most once a minute, with the budget and
+// the total so far. Without a Logger they are only counted.
+func TestSkippedTapsLogThrottled(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var logs lockedBuf
+		srv := &Server{Handler: tillCancel, MaxTapStreams: 1,
+			Logger: log.New(&logs, "", 0)}
+		a, ch, _ := tapConn(t, srv)
+		send(t, a, tapNotify(1, false))
+		sid := uint64(3)
+		skip := func(n int) {
+			for ; n > 0; n-- {
+				wantSkipped(t, a, ch, sid, false)
+				sid += 2
+			}
+			synctest.Wait()
+		}
+		skip(5)
+		time.Sleep(time.Minute - time.Nanosecond)
+		skip(1)
+		lines := strings.Split(strings.TrimSuffix(logs.String(), "\n"), "\n")
+		if len(lines) != 1 || !strings.Contains(lines[0], "not inspected") ||
+			!strings.Contains(lines[0], "MaxTapStreams 1") ||
+			!strings.Contains(lines[0], "1 skipped so far") {
+			t.Fatalf("logged %q, want one line for the first skip", lines)
+		}
+		time.Sleep(time.Nanosecond)
+		skip(2)
+		lines = strings.Split(strings.TrimSuffix(logs.String(), "\n"), "\n")
+		if len(lines) != 2 ||
+			!strings.Contains(lines[1], "7 skipped so far") {
+			t.Fatalf("logged %q, want a second line for the 7th", lines)
+		}
+	})
+
+	srv := &Server{Handler: tillCancel, MaxTapStreams: 1}
+	a, ch, _ := tapConn(t, srv)
+	send(t, a, tapNotify(1, false))
+	wantSkipped(t, a, ch, 3, false)
+	if n := srv.TapsSkipped(); n != 1 {
+		t.Fatalf("TapsSkipped = %d, want 1", n)
+	}
+	// the read loop is past the skip, whose verdict goes out first
+	settle(t, a, ch)
+	if srv.tapSkipLogAt.Load() != 0 {
+		t.Fatal("a log line was due without a Logger")
+	}
+}
+
+// Whatever the Logger does with the line of a skipped tap (block, panic,
+// runtime.Goexit), the read loop goes on: the tap is answered, and so
+// are later streams. A blocked line does not hold up the conn's end.
+func TestSkippedTapFailingLogger(t *testing.T) {
+	release := make(chan struct{})
+	defer close(release)
+	for _, tc := range []struct {
+		name string
+		fail func()
+	}{
+		{"block", func() { <-release }},
+		{"panic", func() { panic("writer") }},
+		{"goexit", runtime.Goexit},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			entered := make(chan struct{}, 1)
+			srv := &Server{Handler: HandlerFunc(func(ctx context.Context,
+				r *Request) (*Verdict, error) {
+				if r.Msg == "http-response" {
+					<-ctx.Done()
+				}
+				return Allow(), nil
+			}), MaxTapStreams: 1,
+				Logger: log.New(failingWriter{func() {
+					entered <- struct{}{}
+					tc.fail()
+				}}, "", 0)}
+			a, ch, served := tapConn(t, srv)
+			send(t, a, tapNotify(1, false))
+			wantSkipped(t, a, ch, 3, false)
+			select {
+			case <-entered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("the skip was not logged")
+			}
+			wantOkVerdict(t, a, ch, 5)
+			wantSkipped(t, a, ch, 7, false)
+			a.Close()
+			select {
+			case <-served:
+			case <-time.After(2 * time.Second):
+				t.Fatal("serveConn did not return")
 			}
 		})
 	}

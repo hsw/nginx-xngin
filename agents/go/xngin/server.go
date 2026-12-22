@@ -24,7 +24,8 @@ import (
 // once), with ABORT (no Handle call), or with no further frame after
 // the agent's verdict or a conn failure. A verdict is optional and only
 // stops the copy: a non-nil EarlyVerdict does that; the verdict Handle
-// returns comes after the copy ended, and the engine ignores it.
+// returns comes after the copy ended, and the engine ignores it. A tap
+// over the conn's budget reaches no callback: see Server.MaxTapStreams.
 type Request struct {
 	// Msg is the NOTIFY message name: "http-request", or
 	// "http-response" (response inspection or a tap).
@@ -296,6 +297,28 @@ type Server struct {
 	// MaxStreams is the AGENT_HELLO max-streams (0: DefaultMaxStreams).
 	// The engine uses the smaller of this and its own max_streams.
 	MaxStreams uint32
+	// MaxTapStreams is how many response taps (see Request) a conn
+	// holds at once (0: twice the MaxStreams in effect). The engine
+	// frees its side of a tap once it queued LAST, or on an ABORT, so
+	// its own limit does not bound taps whose handler is slower than
+	// the responses. This one counts what the agent still holds: a tap
+	// takes a slot at its NOTIFY and gives it back once it is over and
+	// no callback of it runs; an ABORT alone does not free the slot of
+	// a running one.
+	//
+	// A tap that finds no slot free is skipped: its response is NOT
+	// inspected. No callback runs, a plain allow stops the engine's
+	// copy, BODY frames already on their way are dropped, and the
+	// engine does not send the tap again. Only TapsSkipped counts them:
+	// to the engine such a tap is an answered one.
+	//
+	// The default only stops a runaway: each slot can hold a body of up
+	// to xngin_res_body_max, so 8192 slots of 64 KiB are 512 MiB a conn.
+	// Set it lower to bound memory; raise it when TapsSkipped grows and
+	// the agent has the memory and the CPU, else make the handler
+	// faster or tap fewer responses.
+	// Requests and blocking response inspection never use the budget.
+	MaxTapStreams uint32
 	// MaxFrame is the AGENT_HELLO max-frame-size (0: DefaultMaxFrame):
 	// the largest frame the agent takes, and also a bound on what it
 	// sends, as a conn's send cap is the smaller of this and the
@@ -306,15 +329,17 @@ type Server struct {
 	// TLSConfig enables TLS (optionally mutual) on the listener — the
 	// engine connects as the TLS client. Build it with TLSConfig().
 	TLSConfig *tls.Config
-	// Logger gets errors, recovered panics and degraded oversize
-	// verdicts (the first, then at most one a minute; see
-	// OversizeVerdicts): one line per panic, with its stack at most
-	// once a minute. A panic value is logged by
-	// its text when it is a string or an error (line breaks escaped),
-	// else by its type only. Writes are synchronous, so a Logger must not block: one that does
-	// stalls the code that logs (a panicking stream logs after its
-	// verdict and its release, a degraded verdict after it is queued).
-	// One that panics while logging a degraded verdict is ignored.
+	// Logger gets errors, recovered panics, degraded oversize verdicts
+	// and skipped response taps (of these two the first, then at most
+	// one a minute each; see OversizeVerdicts and TapsSkipped): one
+	// line per panic, with its stack at most once a minute. A panic
+	// value is logged by its text when it is a string or an error (line
+	// breaks escaped), else by its type only. Writes are synchronous,
+	// so a Logger must not block: one that does stalls the code that
+	// logs (a panicking stream logs after its verdict and its release,
+	// a degraded verdict after it is queued). Only the line of a
+	// skipped tap has a goroutine of its own. A panic while logging a
+	// degraded verdict or a skipped tap is ignored.
 	// nil -> silent, panic logs included: a panic value's Error method
 	// is then never called.
 	Logger *log.Logger
@@ -326,6 +351,9 @@ type Server struct {
 
 	oversize      atomic.Uint64 // verdicts degraded to fit the frame cap
 	oversizeLogAt atomic.Int64  // unix ns of the last oversize log line
+
+	tapsSkipped  atomic.Uint64 // taps that found no free slot
+	tapSkipLogAt atomic.Int64  // unix ns of the last skipped-tap log line
 }
 
 // OversizeVerdicts is the number of verdicts sent in a degraded form
@@ -342,6 +370,57 @@ func (s *Server) OversizeVerdicts() uint64 { return s.oversize.Load() }
 // oversizeLogEvery spaces out the log lines of degraded verdicts: an
 // agent that echoes client data into its verdicts degrades on demand.
 const oversizeLogEvery = time.Minute
+
+// TapsSkipped is the number of response taps skipped because their conn
+// had no tap slot free (see MaxTapStreams), over all conns: responses
+// the agent did not inspect. The first one, and then at most one a
+// minute, is also written to Logger.
+func (s *Server) TapsSkipped() uint64 { return s.tapsSkipped.Load() }
+
+// tapSkipLogEvery spaces out the log lines of skipped taps: an
+// overloaded agent skips many a second.
+const tapSkipLogEvery = time.Minute
+
+// maxStreams is the MaxStreams in effect.
+func (s *Server) maxStreams() uint32 {
+	if s.MaxStreams == 0 {
+		return DefaultMaxStreams
+	}
+	return s.MaxStreams
+}
+
+// tapSlots is a conn's tap budget; an int64 holds twice any MaxStreams.
+func (s *Server) tapSlots() int64 {
+	if s.MaxTapStreams == 0 {
+		return 2 * int64(s.maxStreams())
+	}
+	return int64(s.MaxTapStreams)
+}
+
+// skipTap answers a response tap that found none of its conn's slots
+// free: a plain allow, which stops the engine's copy. It runs on the
+// read loop, so it leaves the write to the writer goroutine: skipped
+// taps come in a stream when the agent is overloaded, and an inline
+// write that blocks would keep the loop from reading the next ABORT.
+// The log line gets a goroutine of its own (due allows one a minute): a
+// Logger that blocks or calls runtime.Goexit must not stop the conn,
+// nor one that panics the process.
+func (s *Server) skipTap(wq *writeQueue, sid uint64, slots int64) {
+	n := s.tapsSkipped.Add(1)
+	// no check of the cap: a plain allow fits any the engine takes
+	wq.enqueueHeld(marshalBuf(&Frame{Type: FrameVerdict, Flags: FlagFin,
+		SID: sid, Payload: KVPairs(Pair{"action", "allow"})}))
+	wq.wakeWriter()
+	if s.Logger == nil || !due(&s.tapSkipLogAt, tapSkipLogEvery) {
+		return
+	}
+	go func() {
+		defer func() { _ = recover() }()
+		s.Logger.Printf("xngin: response tap not inspected: its "+
+			"connection has no tap slot free (MaxTapStreams %d, "+
+			"%d skipped so far)", slots, n)
+	}()
+}
 
 // due reports whether an event throttled to one per every may fire
 // now, and claims the slot when it may: at holds the unix ns of the
@@ -482,17 +561,23 @@ type connStreams struct {
 	mu   sync.Mutex
 	open map[uint64]*streamState // by sid: what an ABORT can still end
 	wg   sync.WaitGroup          // stream tasks not yet released
+	// taps counts the tap slots taken: only the read loop adds, so its
+	// check of the budget cannot be overtaken
+	taps atomic.Int64
 }
 
 func newConnStreams() *connStreams {
 	return &connStreams{open: map[uint64]*streamState{}}
 }
 
-// add opens st on its sid and takes the place in wg that its release
-// gives back. A sid reused while open: nobody waits for the stream it
-// replaces.
+// add opens st on its sid and takes what its release gives back: a
+// place in wg and a tap's slot. A sid reused while open: nobody waits
+// for the stream it replaces.
 func (c *connStreams) add(st *streamState) {
 	c.wg.Add(1)
+	if st.tap {
+		c.taps.Add(1)
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if old := c.open[st.sid]; old != nil {
@@ -536,6 +621,7 @@ type streamState struct {
 	ctx      context.Context
 	cancel   context.CancelFunc
 	hasBody  bool
+	tap      bool   // holds one of the conn's tap slots
 	body     []byte // raw accumulation; lands in req.Body at LAST
 	trunc    bool
 	bodyDone bool          // LAST seen or no body: body is read-only
@@ -549,6 +635,9 @@ type streamState struct {
 // would stay registered until the conn ends.
 func (st *streamState) release() {
 	st.cancel()
+	if st.tap {
+		st.conn.taps.Add(-1)
+	}
 	st.conn.wg.Done()
 }
 
@@ -556,7 +645,7 @@ func (st *streamState) release() {
 // body its bodyDone is set from the start: the stream stays in the map
 // while Handle runs, and stray BODY frames must not pile up in it.
 func newStream(connCtx context.Context, conn *connStreams, sid uint64,
-	req *Request, hasBody bool) *streamState {
+	req *Request, hasBody, tap bool) *streamState {
 	ctx, cancel := context.WithCancel(connCtx)
 	return &streamState{
 		conn:     conn,
@@ -565,6 +654,7 @@ func newStream(connCtx context.Context, conn *connStreams, sid uint64,
 		ctx:      ctx,
 		cancel:   cancel,
 		hasBody:  hasBody,
+		tap:      tap,
 		bodyDone: !hasBody,
 		done:     make(chan struct{}),
 	}
@@ -864,10 +954,8 @@ func (s *Server) serveConn(c net.Conn) {
 		c = tls.Server(c, s.TLSConfig)
 	}
 
-	maxStreams := s.MaxStreams
-	if maxStreams == 0 {
-		maxStreams = DefaultMaxStreams
-	}
+	maxStreams := s.maxStreams()
+	tapSlots := s.tapSlots()
 	maxFrame := s.MaxFrame
 	if maxFrame == 0 {
 		maxFrame = 16384
@@ -968,7 +1056,14 @@ func (s *Server) serveConn(c net.Conn) {
 				req.Async = fr.flags&FlagNotifyAsync != 0
 				req.FullBody = fr.flags&FlagNotifyFullBody != 0
 				hasBody := fr.flags&FlagNotifyHasBody != 0
-				st := newStream(connCtx, streams, fr.sid, req, hasBody)
+				tap := req.Async && req.Msg == "http-response"
+				if tap && streams.taps.Load() >= tapSlots {
+					streams.end(fr.sid) // as any NOTIFY on its sid
+					s.skipTap(wq, fr.sid, tapSlots)
+					continue
+				}
+				st := newStream(connCtx, streams, fr.sid, req, hasBody,
+					tap)
 				streams.add(st)
 				go s.streamTask(st, early, wq)
 

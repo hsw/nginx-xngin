@@ -25,6 +25,11 @@ func notifyPayload(msg string, kvs ...Pair) []byte {
 	return append(p, KVPairs(kvs...)...)
 }
 
+func msgNotify(sid uint64, msg string, flags uint32, kvs ...Pair) *Frame {
+	return &Frame{Type: FrameNotify, Flags: flags, SID: sid,
+		Payload: notifyPayload(msg, kvs...)}
+}
+
 // readThrough reads frames until one of type typ arrives; it returns
 // every frame seen (the caller inspects ordering, e.g. "no VERDICT
 // preceded this PONG").
@@ -486,14 +491,14 @@ func send(t *testing.T, a net.Conn, f *Frame) {
 	}
 }
 
+// tapNotify opens a response tap whose id field is its sid.
 func tapNotify(sid uint64, hasBody bool) *Frame {
 	flags := uint32(FlagNotifyAsync)
 	if hasBody {
 		flags |= FlagNotifyHasBody
 	}
-	return &Frame{Type: FrameNotify, Flags: flags, SID: sid,
-		Payload: notifyPayload("http-response",
-			Pair{"status", uint32(200)})}
+	return msgNotify(sid, "http-response", flags,
+		Pair{"status", uint32(200)}, Pair{"id", fmt.Sprint(sid)})
 }
 
 // framesUntil collects frames from ch up to and including the first of
@@ -659,7 +664,7 @@ func TestAsyncResponseTapAbort(t *testing.T) {
 	}
 }
 
-// The Go server advertises MaxStreams but gates nothing on it: every
+// The Go server advertises MaxStreams but gates no request on it: every
 // stream gets its own goroutine. So taps parked in Handle, as many as
 // MaxStreams, cannot delay a request NOTIFY's verdict.
 func TestParkedTapsDoNotDelayRequestVerdict(t *testing.T) {
@@ -998,8 +1003,7 @@ func verdicts(t *testing.T, ch <-chan Frame, want int) map[uint64]Frame {
 }
 
 func idNotify(sid uint64, flags uint32, id string) *Frame {
-	return &Frame{Type: FrameNotify, Flags: flags, SID: sid,
-		Payload: notifyPayload("http-request", Pair{"id", id})}
+	return msgNotify(sid, "http-request", flags, Pair{"id", id})
 }
 
 // A Handle that panics fails only its own stream: the agent answers it
@@ -1743,7 +1747,7 @@ func (h failingCallbacks) EarlyVerdict(_ context.Context, r *Request) (
 // openStream is a request stream open on sid 1 of a conn of its own.
 func openStream(hasBody bool) *streamState {
 	st := newStream(context.Background(), newConnStreams(), 1,
-		&Request{Msg: "http-request"}, hasBody)
+		&Request{Msg: "http-request"}, hasBody, false)
 	st.conn.add(st)
 	return st
 }

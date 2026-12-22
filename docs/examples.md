@@ -1021,7 +1021,9 @@ Taps that end without `LAST` (the request ended first, a frame could
 not be queued, the agent sent ABORT or a verdict, or its conn was lost)
 have no counter of their own: they stay in `result="sent"`, so they
 count as covered here; `$xngin_tap` shows them as `aborted`, or `done`
-when a verdict ended the tap.
+when a verdict ended the tap. A tap the agent skipped over its own
+budget counts as covered too: export `TapsSkipped()` (Go SDK) or
+`taps_skipped()` (Rust).
 
 `xngin_agent_conns{state="ready"}` at 0 means no worker has a ready
 conn to that agent; after a reload it can exceed the steady value while
