@@ -9,7 +9,13 @@
 #define XNAP_CACHE_TTL_MAX     86400
 #define XNAP_CACHE_TAG         0x786e6361  /* "xnca" */
 #define XNAP_CACHE_SCAN        32          /* expired-node probe window */
-#define XNAP_CACHE_EVICT_MAX   64          /* live evictions per store */
+#define XNAP_CACHE_REAP_MAX    64          /* expired tail nodes per store */
+#define XNAP_CACHE_EVICT_MAX   64          /* LRU evictions per store */
+#define XNAP_CACHE_STAGE       4096        /* lookup's stack buffer: a tail
+                                              up to this size is copied out
+                                              under one lock */
+#define XNAP_CACHE_FAULT_TAIL  512         /* cache_tail fault site: tails
+                                              over this size count a hit */
 
 
 /* node->data layout:
@@ -198,9 +204,16 @@ ngx_http_xngin_cache_expire_locked(ngx_http_xngin_cache_shctx_t *sh,
     ngx_http_xngin_cache_node_t *n;
     ngx_queue_t                 *q;
     time_t                       now = ngx_time();
+    ngx_uint_t                   i;
 
-    /* fast path: the LRU tail is the most likely to be expired */
-    while (!ngx_queue_empty(&sh->queue)) {
+    /* fast path: the LRU tail is the most likely to be expired.  At most
+       XNAP_CACHE_REAP_MAX nodes: after an idle spell the whole zone may
+       have expired, and freeing it in one go holds the mutex for
+       milliseconds.  The next stores free the rest, each more than it
+       adds, and a lookup checks the expiry itself */
+    for (i = 0; i < XNAP_CACHE_REAP_MAX && !ngx_queue_empty(&sh->queue);
+         i++)
+    {
         q = ngx_queue_last(&sh->queue);
         n = ngx_queue_data(q, ngx_http_xngin_cache_node_t, queue);
 
@@ -315,6 +328,18 @@ ngx_http_xngin_cache_unpack(ngx_http_request_t *r,
 }
 
 
+/* the request's own copy of an entry tail; never under the slab mutex */
+static u_char *
+ngx_http_xngin_cache_tail_alloc(ngx_http_request_t *r, size_t len)
+{
+    if (len > XNAP_CACHE_FAULT_TAIL && XNGIN_FAULT_HIT(CACHE_TAIL, 0)) {
+        return NULL;
+    }
+
+    return ngx_pnalloc(r->pool, len);
+}
+
+
 ngx_int_t
 ngx_http_xngin_cache_lookup(ngx_http_request_t *r,
     ngx_http_xngin_ctx_t *ctx, ngx_str_t *key, ngx_str_t *group,
@@ -329,6 +354,7 @@ ngx_http_xngin_cache_lookup(ngx_http_request_t *r,
     u_char                       *tail, *gdata;
     size_t                        glen;
     ngx_uint_t                    tries;
+    u_char                        stage[XNAP_CACHE_STAGE];
 
     mmcf = ngx_http_get_module_main_conf(r, ngx_http_xngin_module);
     sh = ngx_http_xngin_cache_sh(mmcf);
@@ -344,10 +370,9 @@ ngx_http_xngin_cache_lookup(ngx_http_request_t *r,
     gdata = (group != NULL) ? group->data : (u_char *) "";
     glen = (group != NULL) ? group->len : 0;
 
-    /* optimistic staging buffer — most entries fit in one locked
-       round instead of a grow-and-retry second pass */
-    tail = ngx_pnalloc(r->pool, 512);
-    tail_cap = (tail != NULL) ? 512 : 0;
+    /* the pool buffer of an entry too big for the stack one */
+    tail = NULL;
+    tail_cap = 0;
 
     for (tries = 0; tries < 3; tries++) {
 
@@ -379,31 +404,33 @@ ngx_http_xngin_cache_lookup(ngx_http_request_t *r,
         tail_len = (size_t) n->reason_len + n->body_len + n->ctype_len
                    + n->hdrset_len + n->hdrunset_len;
 
-        if (tail_len > tail_cap) {
-            /* grow outside the lock — a pool-growth malloc must not
-               stall every worker's cache traffic */
+        if (tail_len > ngx_max(tail_cap, sizeof(stage))) {
+            /* allocate outside the lock — a pool-growth malloc must not
+               stall every worker's cache traffic — and look up again */
             ngx_shmtx_unlock(&shpool->mutex);
-            tail = XNGIN_FAULT_HIT(CACHE_TAIL, 0)
-                   ? NULL : ngx_pnalloc(r->pool, tail_len);
+            tail = ngx_http_xngin_cache_tail_alloc(r, tail_len);
             if (tail == NULL) {
-                /* a cached deny must fail closed; an allow can just
-                   re-dispatch as a miss */
-                if (hn.action != NGX_DECLINED) {
-                    return NGX_ERROR;
-                }
-                ctx->cache_status = XNAP_CACHE_MISS;
-                return NGX_DECLINED;
+                goto nomem;
             }
             tail_cap = tail_len;
             continue;
         }
 
-        if (tail_len) {
-            ngx_memcpy(tail, n->data + n->key_len + n->group_len, tail_len);
-        }
+        ngx_memcpy(tail_len > tail_cap ? stage : tail,
+                   n->data + n->key_len + n->group_len, tail_len);
 
         sh->nhit++;
         ngx_shmtx_unlock(&shpool->mutex);
+
+        if (tail_len > tail_cap) {
+            /* ctx keeps pointers into the tail: off the stack with it,
+               allocated after the unlock for the same reason */
+            tail = ngx_http_xngin_cache_tail_alloc(r, tail_len);
+            if (tail == NULL) {
+                goto nomem;
+            }
+            ngx_memcpy(tail, stage, tail_len);
+        }
 
         *out_status = hn.action;
         ctx->score = hn.score;
@@ -416,6 +443,17 @@ ngx_http_xngin_cache_lookup(ngx_http_request_t *r,
 
     /* node kept mutating between rounds — treat as a miss rather than
        replaying a half-read entry */
+    ctx->cache_status = XNAP_CACHE_MISS;
+    return NGX_DECLINED;
+
+nomem:
+
+    /* a cached deny must fail closed; an allow can just re-dispatch as
+       a miss */
+    if (hn.action != NGX_DECLINED) {
+        return NGX_ERROR;
+    }
+
     ctx->cache_status = XNAP_CACHE_MISS;
     return NGX_DECLINED;
 }
@@ -576,8 +614,9 @@ ngx_http_xngin_cache_store(ngx_http_request_t *r,
         }
 
         /*
-         * the zone is full: expire_locked already freed the expired
-         * nodes near the tail, so the live LRU tail goes.  One node per
+         * the zone is full even after expire_locked freed what it may
+         * of the expired nodes near the tail: the LRU tail goes, live
+         * or (behind a long expired tail) expired.  One node per
          * round, no walk of the zone under the mutex.  A node in a size
          * class with no free slot needs a whole free page (or a run of
          * them), and freeing a small node frees its page only once all

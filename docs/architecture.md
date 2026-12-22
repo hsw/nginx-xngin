@@ -190,8 +190,15 @@ The page also counts as `committed` (and seals the request against an
 - Every nginx worker has its own pool — no locks on the hot path until a
   shared zone is configured: `xngin_cache_zone` and `shared:` ban
   store (`xngin_ip_bans`, `xngin_ja4_bans`) lookups and stores take
-  nginx's per-zone slab mutex briefly (expire-ordered queues keep the
-  hold O(1)). `upstream_control` adds the `xngin_peer_marks` zone: a
+  nginx's per-zone slab mutex. The cache queue is ordered by last use:
+  a store frees at most 64 expired entries at its tail, looks at 32 more
+  and evicts at most 64 for space. A hit copies the entry out under the
+  mutex, twice locked when its data is over 4 KiB. A ban queue is
+  ordered by expiry and searched from both ends: a ban that expires
+  before or after all the others is placed at once, one in between
+  walks to the nearer end, and a re-ban that does not extend the ban
+  moves nothing. Expired bans are all freed by the next ban or lookup.
+  `upstream_control` adds the `xngin_peer_marks` zone: a
   `peer-down` takes its mutex, then the upstream's peers write lock
   (always in that order), and a 1 s timer per worker lifts expired
   marks.

@@ -98,7 +98,7 @@ typedef ngx_http_core_loc_conf_t  ngx_http_xngin_loc_t;
  *                      and of a held response.  Stream frames only;
  *                      "@<frame>" as for conn_queue.  An empty frame
  *                      goes to conn_queue and counts there
- *   cache_tail         cache_lookup()'s grown staging buffer is NULL:
+ *   cache_tail         cache_lookup() gets no memory for its copy of
  *                      an entry whose reason, body and header ops are
  *                      over 512 bytes.  A deny fails closed with 500
  *   head_trim          head_trim()'s allocations fail, as on a full

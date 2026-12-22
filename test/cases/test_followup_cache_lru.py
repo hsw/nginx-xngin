@@ -162,3 +162,44 @@ def test_store_gives_up_after_64_evictions(stack):
     left = s.status()["cache"]["entries"]
     assert left >= full - 64, f"one store evicted {full - left} entries"
     assert not _hit(s, "BIG", 451), "BIG was cached"
+
+
+REAP_MAX = 64   # XNAP_CACHE_REAP_MAX
+SCAN = 32       # XNAP_CACHE_SCAN
+FILL_TTL = 10   # the fill has to finish within it, on slow lanes too
+
+
+def test_store_frees_bounded_run_of_expired(stack):
+    """a store frees at most REAP_MAX + SCAN expired entries, however
+    many there are; the next stores free the rest, and an expired entry
+    still in the zone is a miss"""
+    n = 200      # more than two stores free
+    rules = {"default": {"action": "allow", "cache_ttl": 600},
+             "rules": [{"match": {"header": {"x-key": f"E{i:03d}"}},
+                        "verdict": {"action": "allow",
+                                    "cache_ttl": FILL_TTL}}
+                       for i in range(n)]}
+    s = stack(agents_rules=[rules], timeout="1s",
+              main_extra="xngin_cache_zone vc:1m;",
+              loc_extra="xngin_cache_key $http_x_key;").start()
+
+    def entries():
+        return s.status()["cache"]["entries"]
+
+    for i in range(n):
+        assert s.request("/a", headers={"x-key": f"E{i:03d}"})[0] == 200
+    assert entries() == n, "entries expired during the fill"
+    time.sleep(FILL_TTL + 1.2)
+    left = n
+    assert not _hit(s, "N0", 200)
+    left += 1 - (REAP_MAX + SCAN)
+    assert entries() == left
+    # the newest expired entry is still there: a miss, freed by the
+    # lookup, then stored again by a store that frees its share
+    assert not _hit(s, f"E{n - 1:03d}", 200)
+    left += -1 + 1 - (REAP_MAX + SCAN)
+    assert entries() == left
+    assert not _hit(s, "N1", 200)
+    assert entries() == 3                # N0, N1 and the renewed entry
+    for k in ("N0", "N1"):
+        assert _hit(s, k, 200)

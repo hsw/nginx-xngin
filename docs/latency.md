@@ -31,7 +31,7 @@ blocking mode. Design goal: < 1 ms added p99 for a co-located agent.
   `keepalive N` escape hatch.
 - nginx workers are single-threaded: no locks, no atomics on the hot path.
   Exception: the optional shm zones take the slab mutex on every zone
-  op — kept short by expire-ordered queues and early-exit scans.
+  op, for a short time ([what bounds it](architecture.md#scaling)).
 
 ## Removing latency entirely
 

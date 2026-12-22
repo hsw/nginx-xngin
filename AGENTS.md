@@ -137,8 +137,8 @@ python3 -m pytest test/cases -q
   `pkt_reserve`, `conn_queue` (stream frames only; `@<frame>` = notify,
   body, abort, tap-body or tap-abort), `conn_queue_ref` (the zero-copy
   BODY data frames: a single-buffer request body, a held response;
-  same filter), `cache_tail` (cache_lookup's grown staging buffer, an
-  entry tail over 512 bytes), `head_trim` (the trim allocations of an
+  same filter), `cache_tail` (cache_lookup's pool copy of an entry
+  tail over 512 bytes), `head_trim` (the trim allocations of an
   over-cap request NOTIFY under `xngin_head_uninspectable trim`),
   `hdr_edit` (an hdr-set or hdr-unset entry's allocations; a held
   response's Range removal counts too), `materialize` (the copy of a

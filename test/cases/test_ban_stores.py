@@ -790,6 +790,58 @@ def test_shorter_reban_does_not_shorten(stack):
     assert s.request("/")[0] == 403
 
 
+
+@pytest.mark.parametrize("ttls", [
+    (900, 300, 800, 400, 700, 500, 600),
+    (300, 900, 400, 800, 500, 600, 700),
+    (900, 800, 700, 600, 500, 400, 300),
+    (300, 400, 500, 600, 700, 800, 900),
+], ids=["near-tail", "near-head", "falling", "rising"])
+@pytest.mark.parametrize("extra,banned", [(2, True), (3, False)])
+def test_eviction_order_any_insert_order(stack, ttls, extra, banned):
+    """bans pushed in any order of expiry are evicted soonest first: the
+    client's (ttl 500) is third of the seven, so a full store keeps it
+    over two more bans and loses it to the third"""
+    push = [_ban("127.0.0.1" if t == 500 else "10.0.0.%d" % (t // 100), t)
+            for t in ttls]
+    push += [_ban("10.0.1.%d" % i, 2000) for i in range(1, extra + 1)]
+    s = stack(agents_rules=[_rules(("/ban", push))],
+              main_extra="xngin_ip_bans local:7;", loglevel="info").start()
+    assert s.request("/ban")[0] == 200
+    last = f'ban added for "10.0.1.{extra}"'
+    assert last in s.wait_log(last, name="error.log")
+    assert s.request("/")[0] == (403 if banned else 200)
+
+
+def test_reban_without_later_expiry_keeps_place(stack):
+    """a re-ban that does not extend the ban leaves its place among the
+    bans of the same expiry: the client's, pushed first, is still the
+    first one evicted"""
+    s = stack(agents_rules=[_rules(("/ban", [_ban("127.0.0.1", 600),
+                                             _ban("10.0.0.1", 600),
+                                             _ban("127.0.0.1", 599),
+                                             _ban("10.0.0.2", 900)]))],
+              main_extra="xngin_ip_bans local:2;", loglevel="info").start()
+    assert s.request("/ban")[0] == 200
+    last = 'ban added for "10.0.0.2"'
+    assert last in s.wait_log(last, name="error.log")
+    assert s.request("/")[0] == 200
+
+
+def test_longer_reban_moves_back(stack):
+    """a re-ban that extends the ban moves it behind the bans that now
+    expire sooner: the other one is evicted"""
+    s = stack(agents_rules=[_rules(("/ban", [_ban("127.0.0.1", 300),
+                                             _ban("10.0.0.1", 600),
+                                             _ban("127.0.0.1", 900),
+                                             _ban("10.0.0.2", 900)]))],
+              main_extra="xngin_ip_bans local:2;", loglevel="info").start()
+    assert s.request("/ban")[0] == 200
+    last = 'ban added for "10.0.0.2"'
+    assert last in s.wait_log(last, name="error.log")
+    assert s.request("/")[0] == 403
+
+
 def _caps(s):
     s.request("/")
     st = stacklib.poll(s.agents[0].stats, lambda x: x["engine_hello"], 5)
