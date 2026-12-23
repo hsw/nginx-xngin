@@ -32,7 +32,8 @@ python3 -m pytest test/cases -q
 ### Parallel runs
 
 CI runs the integration suite with pytest-xdist
-(`pip install pytest-xdist`), in two steps:
+(`pip install pytest-xdist`), in two steps, with two workers per CPU in
+place of the `-n 4` shown here:
 
 ```sh
 python3 -m pytest test/cases -q -n 4 --dist load -m 'not serial'
