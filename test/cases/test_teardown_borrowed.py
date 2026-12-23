@@ -432,14 +432,18 @@ def test_partly_sent_frame_stays_whole(stack, tmp_path, paused):
         c = _post(s, "/up", _bytes("up"), cut=1)
         _wait(lambda: _conn_status(s, a), lambda x: x["streams"] == 1
               and x["out_bytes"] > N // 4, "the body queued")
+        # the body came in pieces, each written on its own, and the
+        # socket may have filled up at the end of one: take most of it,
+        # and what is queued goes out in one write that does not fit
+        n = queued()
+        conn.take(conn.unread() * 4 // 5)
+        _wait(queued, lambda v: v < n, "the queue moved on")
         cut = conn.cut()
         c.close()
         _wait(lambda: _conn_status(s, a)["streams"], lambda n: n == 0,
               "the request ended")
         if cut:
             break
-        # nginx read the body in pieces of a frame or less and wrote each
-        # on its own: the kernel took whole frames only
         _drained(s, a)
     else:
         pytest.fail("the socket never cut a frame")
