@@ -142,7 +142,7 @@ def test_cached_plain_deny_error_page_keeps_status_level(stack):
         _body_stripped(hdrs)
     # one request NOTIFY: the second deny was a cache hit (the access
     # log reads the error_page location, not the cache)
-    st_ = wait_stats(s.agents[0], lambda d: d.get("res_notifies", 0) >= 2)
+    st_ = s.agents[0].fresh_stats()
     assert st_.get("notifies") - st_.get("res_notifies") == 1, st_
 
 def test_res_plain_deny_drops_body_headers(stack):

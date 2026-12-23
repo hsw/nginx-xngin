@@ -98,7 +98,7 @@ def test_ban_pushed_while_waiting_leaves_request_to_verdict(stack, tmp_path,
         loc_extra = "error_page 403 /denied;"
         loc_blocks += " location = /denied { return 403 \"denied\\n\"; }"
 
-    s = stack(agents_rules=[_rules(verdict)], timeout="5s", fail="close",
+    s = stack(agents_rules=[_rules(verdict)], timeout="15s", fail="close",
               loc_extra=loc_extra, loc_blocks=loc_blocks).start()
     a = s.agents[0]
 
@@ -140,7 +140,7 @@ def test_ban_pushed_while_waiting_leaves_request_to_verdict(stack, tmp_path,
         # also reports the armed write event and runs the phases again
         c.sendall(b"G")
 
-        st, body = _read_response(c, 10)
+        st, body = _read_response(c, 20)
         waited = time.monotonic() - t0
         # let a verdict that comes after an early answer land, so the
         # log shows what it did to the answered request

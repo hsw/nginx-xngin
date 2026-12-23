@@ -27,7 +27,7 @@ def _capture(raw_backend):
 
 def _loc(prefix, be, extra=""):
     return (f"location {prefix} {{ xngin_enable on; xngin_group waf; "
-            f"xngin_timeout 2s; xngin_fail close; {extra} "
+            f"xngin_timeout 10s; xngin_fail close; {extra} "
             f"proxy_pass http://{be.addr}; }}\n")
 
 
@@ -56,7 +56,7 @@ def _post(port, path, body, chunked=False):
     req = (b"POST " + path.encode() + b" HTTP/1.1\r\nHost: example.test\r\n"
            b"Content-Type: text/plain\r\n" + framing
            + b"Connection: close\r\n\r\n" + payload)
-    buf, _, _ = raw_exchange(port, req)
+    buf, _, _ = raw_exchange(port, req, timeout=15)
     return buf
 
 

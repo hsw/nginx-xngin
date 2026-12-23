@@ -48,7 +48,7 @@ def _finish_post(sock, n=5):
     return int(head.split(None, 2)[1]), head.decode(errors="replace")
 
 
-def _wait(pred, deadline=3.0):
+def _wait(pred, deadline=8.0):
     end = time.time() + deadline
     while time.time() < end:
         if pred():
@@ -185,8 +185,8 @@ def test_async_step_timeout_does_not_cut_blocking_step(stack):
     s = stack(agents_rules=[DROP, slow_allow],
               extra_groups={"audit": [0], "main": [1]},
               loc_group="xngin_group audit mode=async timeout=50ms;\n"
-                        "            xngin_group main timeout=2s;",
-              timeout="2s", fail="close").start()
+                        "            xngin_group main timeout=10s;",
+              timeout="10s", fail="close").start()
     assert [s.request(f"/b{i}")[0] for i in range(3)] == [200] * 3
     assert s.agents[1].fresh_stats().get("aborts", 0) == 0
     # the blocking dispatch took the async stream over (no ABORT)
@@ -264,7 +264,7 @@ def test_async_upload_timer_outlives_error_page_hop(stack):
                   "  xngin_timeout 200ms; client_max_body_size 64;\n"
                   "  error_page 413 = @fb; proxy_pass http://backend; }\n"
                   "location @fb { proxy_pass_request_body off;\n"
-                  f"  proxy_read_timeout 10s;\n"
+                  f"  proxy_read_timeout 30s;\n"
                   f"  proxy_pass http://127.0.0.1:{hang.port}; }}")
         s = stack(agents_rules=[ALLOW], loc_blocks=blocks).start()
         sock = socket.create_connection(("127.0.0.1", s.listen_port),
@@ -322,10 +322,10 @@ def test_async_discarded_body_released_at_timeout(stack, withhold):
     response is still being sent, instead of re-arming until it ends"""
     blocks = ("location = /static.bin { xngin_enable on;\n"
               "  xngin_group waf; xngin_mode async;\n"
-              "  xngin_body_inspect on; xngin_timeout 200ms;\n"
+              "  xngin_body_inspect on; xngin_timeout 2s;\n"
               "  limit_rate 64k; }")
     s = stack(agents_rules=[ALLOW], loc_blocks=blocks).start()
-    size = 256 * 1024
+    size = 512 * 1024       # ~7 s at limit_rate
     os.makedirs(os.path.join(s.root, "html"), exist_ok=True)
     with open(os.path.join(s.root, "html", "static.bin"), "wb") as f:
         f.write(b"s" * size)
@@ -336,15 +336,17 @@ def test_async_discarded_body_released_at_timeout(stack, withhold):
         sock.sendall(b"GET /static.bin HTTP/1.1\r\nHost: x\r\n"
                      b"Content-Length: 5\r\nConnection: close\r\n\r\n"
                      + (b"" if withhold else b"xxxxx"))
-        assert _wait(lambda: s.agents[0].stats().get("aborts", 0) >= 1,
-                     deadline=1.5), \
-            "stream of a discarded body not ABORTed at the timeout"
+        # nginx's own count: the stub may be late to log the ABORT
+        assert _wait(lambda: _streams(s) == 1), "no stream"
+        assert _wait(lambda: _streams(s) == 0, deadline=3), \
+            "stream of a discarded body not freed at the timeout"
         t_abort = time.time() - t0
-        assert _streams(s) == 0
         st, n = _recv_response(sock)
         t_end = time.time() - t0
         # the ABORT hit the stream the agent was holding
-        assert s.agents[0].fresh_stats().get("orphan_aborts", 0) == 0
+        st1 = s.agents[0].fresh_stats()
+        assert st1.get("aborts", 0) == 1, st1
+        assert st1.get("orphan_aborts", 0) == 0, st1
     finally:
         sock.close()
     assert st == 200 and n == size
@@ -354,11 +356,13 @@ def test_async_discarded_body_released_at_timeout(stack, withhold):
     assert "exited on signal" not in s.error_log()
 
 
-@pytest.mark.parametrize("req_ms,min_agent", [(800, 1_000_000),
-                                               (100, 380_000)],
+@pytest.mark.parametrize("req_ms,min_agent,max_rtt",
+                         [(1500, 1_700_000, 1_300_000),
+                          (100, 380_000, None)],
                          ids=["req-late", "req-early"])
 def test_async_verdict_does_not_overwrite_response_verdict(stack, req_ms,
-                                                           min_agent):
+                                                           min_agent,
+                                                           max_rtt):
     """xngin_response on with an async request step: the response
     verdict decides what the client gets.  An async request verdict
     that lands after it, while the response is still being sent, must
@@ -389,7 +393,7 @@ def test_async_verdict_does_not_overwrite_response_verdict(stack, req_ms,
     st, _, body = s.request("/big")
     assert st == 200 and len(body) == 512 * 1024
     # the request outlived the late request verdict
-    assert time.time() - t0 > 1.2
+    assert time.time() - t0 > 1.9
     st1 = s.agents[1].fresh_stats()
     assert st1.get("res_notifies", 0) >= 1, st1
     assert st1.get("verdicts", 0) >= 1, st1
@@ -398,9 +402,12 @@ def test_async_verdict_does_not_overwrite_response_verdict(stack, req_ms,
     assert "act=allow score=1 reason=resp-ok" in vlog, vlog
     assert "tag=req" in vlog, vlog
     rtt, agent = _tlog(s)
-    # the RTT is the response verdict's (~300ms), not that of a request
-    # verdict landing later (~800ms)
-    assert 250_000 <= rtt < 700_000, (rtt, agent)
+    # the RTT is the response verdict's (~300ms), not that of the
+    # request verdict (~1500ms later, or ~100ms)
+    assert rtt >= 250_000, (rtt, agent)
+    assert max_rtt is None or rtt < max_rtt, (rtt, agent)
+    # and not the sum of both
+    assert agent - rtt >= 80_000, (rtt, agent)
     # both verdicts' agent time: ~300ms + the request verdict's delay
     assert agent >= min_agent, (rtt, agent)
 

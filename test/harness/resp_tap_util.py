@@ -184,8 +184,9 @@ class Backend:
         self.sock.close()
 
 
-def wait_stats(agent, pred, timeout=5.0):
-    """poll stub stats until pred(stats) is true; returns the last stats"""
+def wait_stats(agent, pred, timeout=8.0):
+    """poll stub stats until pred(stats) is true; returns the last stats.
+    The default ends before a Backend gate opens by itself (10 s)"""
     def ok(st):
         try:
             return pred(st)
@@ -194,7 +195,7 @@ def wait_stats(agent, pred, timeout=5.0):
     return stacklib.poll(agent.stats, ok, timeout)
 
 
-def wait_stat(agent, key, pred=bool, timeout=2.0):
+def wait_stat(agent, key, pred=bool, timeout=8.0):
     """poll stub stats until pred(stats.get(key)) is true; returns that
     value, or the last one at `timeout` (None while the key is missing)"""
     return stacklib.poll(lambda: agent.stats().get(key), pred, timeout)

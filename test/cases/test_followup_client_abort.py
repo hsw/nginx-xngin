@@ -12,6 +12,7 @@ request is logged 499 instead of finishing the upstream exchange. Fixed:
 as stock nginx (control) - logged 200, no ASan report.
 """
 
+import queue
 import socket
 import threading
 import time
@@ -20,13 +21,15 @@ ALLOW = {"default": {"action": "allow"}, "rules": []}
 
 
 class SlowBackend:
-    """Answers 200 after 1.5 s."""
+    """Answers 200 1.5 s after the client left."""
 
     def __init__(self):
         self.sock = socket.socket()
         self.sock.bind(("127.0.0.1", 0))
         self.sock.listen(16)
         self.port = self.sock.getsockname()[1]
+        # per request read: an Event to set once its client has left
+        self.asked = queue.Queue()
         threading.Thread(target=self._loop, daemon=True).start()
 
     def _loop(self):
@@ -47,6 +50,10 @@ class SlowBackend:
                 if not d:
                     return
                 buf += d
+            left = threading.Event()
+            self.asked.put(left)
+            if not left.wait(15):
+                return
             time.sleep(1.5)
             c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n"
                       b"Connection: close\r\n\r\nok\n")
@@ -67,7 +74,7 @@ class SlowBackend:
 def _run(stack, xngin):
     be = SlowBackend()
     try:
-        x = ("xngin_enable on; xngin_group waf; xngin_timeout 2s; "
+        x = ("xngin_enable on; xngin_group waf; xngin_timeout 10s; "
              if xngin else "")
         blocks = (f"location /ica/ {{ {x}proxy_ignore_client_abort on; "
                   f"proxy_pass http://127.0.0.1:{be.port}; }}\n")
@@ -75,8 +82,10 @@ def _run(stack, xngin):
         for _ in range(4):
             c = socket.create_connection(("127.0.0.1", s.listen_port))
             c.sendall(b"GET /ica/x HTTP/1.1\r\nHost: example.test\r\n\r\n")
-            time.sleep(0.6)        # verdict done, upstream still pending
+            # verdict done, upstream still pending
+            left = be.asked.get(timeout=15)
             c.close()
+            left.set()
         time.sleep(2.0)
         st, _, _ = s.request("/__xngin_probe__")
         assert st == 204

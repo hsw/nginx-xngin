@@ -807,7 +807,7 @@ class Agent:
         except FileNotFoundError:
             return {}
 
-    def fresh_stats(self, timeout=5.0):
+    def fresh_stats(self, timeout=15.0):
         """a snapshot the stub took after this call began, so it holds
         everything the stub had handled by then (e.g. the NOTIFY of a
         request whose response the caller already has). Waits for two

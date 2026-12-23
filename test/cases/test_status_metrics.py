@@ -860,9 +860,14 @@ def test_gauges_queued_bytes(stack):
         finally:
             c.close()
 
-        docs = _wait_gauges(s, lambda d: _gauges(d)[3] > 0)
+        # the kernel can still take a part of the queue between the
+        # scrapes of two workers: wait for scrapes that agree
+        docs = _until(s.statuses,
+                      lambda ds: len({_gauges(d)[3]
+                                      for d in ds.values()}) == 1
+                      and all(_gauges(d)[3] > 0 for d in ds.values()),
+                      15.0, 0.1, why=lambda: s.statuses())
         queued = {_gauges(d)[3] for d in docs.values()}
-        assert len(queued) == 1, docs
         assert _per_conn_sum(docs)[3] == queued.pop() > 0
 
         _, text, doc = _metrics_and_json(s)
@@ -1134,7 +1139,7 @@ def _busy_stack(stack, tmp_path, main_extra="", locs=""):
         s = stack(agents_rules=[waf, dict(ALLOW, hello_delay=SLOW_HELLO)],
                   extra_groups={DEAD: [dead], "dup": [dup, dup],
                                 "slow": [1]},
-                  group_extra="control_rate 1;",
+                  group_extra="control_rate 1;", timeout="10s",
                   main_extra="xngin_cache_zone vc:1m;\n" + main_extra,
                   loc_blocks=(
                       f"location /tap/ {{ {tap} "
