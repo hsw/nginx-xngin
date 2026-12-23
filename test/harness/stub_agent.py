@@ -1036,6 +1036,23 @@ class _StatsJSON:
         self.big = big
 
 
+STALL_TICK = 0.05
+STALL_MIN = 0.5
+
+
+async def stall_watch():
+    """Prints to the agent log when the event loop stood still: late
+    verdicts, PONGs and stats all come from it, and the log is kept
+    with a failed test's files."""
+    while True:
+        t0 = time.monotonic()
+        await asyncio.sleep(STALL_TICK)
+        late = time.monotonic() - t0 - STALL_TICK
+        if late > STALL_MIN:
+            print(f"stub: stood still for {late:.1f} s until "
+                  f"{time.strftime('%H:%M:%S')}", flush=True)
+
+
 async def stats_writer(path):
     """Rewrite the stats file every STATS_PERIOD through <path>.tmp and
     os.replace(), so a reader never sees a partial file; "seq" counts
@@ -1117,6 +1134,7 @@ async def main():
 
     if args.stats:
         asyncio.create_task(stats_writer(args.stats))
+        asyncio.create_task(stall_watch())
 
     if rules.get("ping_burst") or rules.get("usr1_hex"):
         import signal

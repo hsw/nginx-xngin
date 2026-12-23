@@ -5,6 +5,7 @@ import re
 import shutil
 import stat
 import sys
+import threading
 import time
 
 import pytest
@@ -37,9 +38,32 @@ FAILED_LOGS = os.environ.get("XNGIN_FAILED_LOGS")
 FAILED_LOG_MAX = 4 << 20
 FAILED_LOG_WAIT = 3.0
 _failed_phases = pytest.StashKey()
+_started = pytest.StashKey()
+
+# when this process stood still, too: a stub's log that says the same
+# for the same time ("stub: stood still") means the whole host paused,
+# without it only the stub was late
+STALL_TICK = 0.05
+STALL_MIN = 0.5
+_stalls = []
 
 
-def _save_failed_logs(item, phases):
+def _watch_stalls():
+    while True:
+        t0 = time.monotonic()
+        time.sleep(STALL_TICK)
+        end = time.monotonic()
+        late = end - t0 - STALL_TICK
+        if late > STALL_MIN:
+            _stalls.append((end, f"{late:.1f} s until "
+                                 f"{time.strftime('%H:%M:%S')}"))
+
+
+if FAILED_LOGS:
+    threading.Thread(target=_watch_stalls, daemon=True).start()
+
+
+def _save_failed_logs(item, phases, since):
     src = item.funcargs.get("tmp_path")
     if src is None or not os.path.isdir(src):
         return
@@ -63,6 +87,9 @@ def _save_failed_logs(item, phases):
         f.write(f"{item.nodeid}\nfailed in: {' '.join(phases)}\n")
         if running:
             f.write(f"nginx still running at the copy: {running}\n")
+        for end, what in list(_stalls):
+            if end >= since:
+                f.write(f"the test process stood still for {what}\n")
     for root, dirs, files in os.walk(src):
         dirs[:] = [d for d in dirs if not d.endswith("_temp")]
         for fn in files:
@@ -86,11 +113,13 @@ def pytest_runtest_makereport(item, call):
         return
     rep = outcome.get_result()
     failed = item.stash.setdefault(_failed_phases, [])
+    since = item.stash.setdefault(_started, time.monotonic()
+                                  - call.duration)
     if rep.failed:
         failed.append(rep.when)
     if rep.when == "teardown" and failed:
         try:
-            _save_failed_logs(item, failed)
+            _save_failed_logs(item, failed, since)
         except Exception as e:  # never turn a failure into INTERNALERROR
             sys.stderr.write(f"XNGIN_FAILED_LOGS: {item.nodeid}: {e!r}\n")
 
