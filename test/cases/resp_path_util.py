@@ -137,6 +137,11 @@ class RawBackend:
 
     def stop(self):
         self.stopped = True
+        # close() alone does not wake the accept() thread on Linux
+        try:
+            self.lsock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
         try:
             self.lsock.close()
         except OSError:
