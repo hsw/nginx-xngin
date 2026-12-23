@@ -540,6 +540,13 @@ def _reset_logged(s, nth=1):
     stacklib.assert_injected(log, [("materialize", nth)])
 
 
+def _state(pid):
+    """the process state ps shows, T for a stopped one"""
+    return subprocess.run(["ps", "-o", "state=", "-p", str(pid)],
+                          capture_output=True, text=True,
+                          timeout=10).stdout.strip()[:1]
+
+
 @contextlib.contextmanager
 def _stopped(s):
     """the worker (its pid) stands still: whatever is sent to it
@@ -548,6 +555,10 @@ def _stopped(s):
     (worker,) = s.worker_pids()
     os.kill(worker, signal.SIGSTOP)
     try:
+        # until it stands, its epoll_wait can still return a writable
+        # event alone, ahead of what is sent next
+        _wait(lambda: _state(worker), lambda st: st == "T",
+              "the worker stopped")
         yield worker
     finally:
         os.kill(worker, signal.SIGCONT)
