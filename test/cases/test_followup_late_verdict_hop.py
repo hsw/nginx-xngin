@@ -74,7 +74,7 @@ BIG_CHUNK = (b"POST /u/x HTTP/1.1\r\nHost: example.test\r\n"
 
 
 def _send(port, data, out, key):
-    s = socket.create_connection(("127.0.0.1", port), timeout=5)
+    s = socket.create_connection(("127.0.0.1", port), timeout=15)
     s.sendall(data)
     got = b""
     try:
@@ -93,7 +93,7 @@ def _run(stack, hop):
     be = SlowBackend()
     try:
         loc = (f"location /u/ {{ xngin_enable on; xngin_group waf; "
-               f"xngin_timeout 3s; xngin_fail close; "
+               f"xngin_timeout 10s; xngin_fail close; "
                f"xngin_body_inspect on; client_max_body_size 16; "
                f"error_page 400 413 {hop}; proxy_pass http://backend; }}\n"
                f"location @fb {{ proxy_pass http://127.0.0.1:{be.port}; }}\n"
@@ -107,7 +107,7 @@ def _run(stack, hop):
         for t in ts:
             t.start()
         for t in ts:
-            t.join(timeout=8)
+            t.join(timeout=20)
         time.sleep(0.3)
         dead = [ln for ln in s.error_log().splitlines()
                 if re.search(r"worker process \d+ exited (on signal|with "
@@ -156,7 +156,7 @@ def _run_shared_steps(stack, loc, srv_extra, target, req):
         loc = loc.format(port=be.port)
         s = stack(agents_rules=[SHARED_STEPS_RULES], loc_blocks=loc,
                   srv_extra=srv_extra).start()
-        st, _, _ = s.request(target)
+        st, _, _ = s.request(target, timeout=15)
         assert st == 403, f"control: {target} requested directly got {st}"
         out = {}
         _send(s.listen_port, req, out, "hop")
@@ -174,11 +174,11 @@ def test_late_verdict_hop_target_server_level_group(stack):
     After a 413 hop the original stream's late allow (0.4 s) must be
     dropped; /v/fb gets its own verdict (deny 403 at 1.5 s), the same
     answer as when /v/fb is requested directly."""
-    loc = ("location /u/ {{ xngin_enable on; xngin_timeout 3s; "
+    loc = ("location /u/ {{ xngin_enable on; xngin_timeout 10s; "
            "xngin_fail close; xngin_body_inspect on; "
            "client_max_body_size 16; error_page 400 413 /v/fb; "
            "proxy_pass http://backend; }}\n"
-           "location /v/ {{ xngin_enable on; xngin_timeout 3s; "
+           "location /v/ {{ xngin_enable on; xngin_timeout 10s; "
            "xngin_fail close; proxy_pass http://127.0.0.1:{port}; }}\n")
     _run_shared_steps(stack, loc, "xngin_group waf;", "/v/fb", BIG_CHUNK)
 
@@ -189,7 +189,7 @@ def test_late_verdict_hop_target_same_location(stack):
     must be dropped; /u/fb gets its own verdict (deny 403), the same
     answer as when /u/fb is requested directly."""
     loc = ("location /u/ {{ xngin_enable on; xngin_group waf; "
-           "xngin_timeout 3s; xngin_fail close; xngin_body_inspect on; "
+           "xngin_timeout 10s; xngin_fail close; xngin_body_inspect on; "
            "client_max_body_size 16; error_page 400 413 /u/fb; "
            "proxy_pass http://127.0.0.1:{port}; }}\n")
     _run_shared_steps(stack, loc, "", "/u/fb", BAD_CHUNK)

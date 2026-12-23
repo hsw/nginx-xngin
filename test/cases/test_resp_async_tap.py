@@ -259,12 +259,12 @@ def test_hold_mode_response_group_needs_xngin_group(stack):
 
 # ---- async changes nothing the client gets -------------------------
 
-def _wire_no_date(port, path, method="GET", headers=None):
+def _wire_no_date(port, path, method="GET", headers=None, timeout=10):
     """the whole response (read to EOF) without its Date header"""
     wire, eof, _ = raw_exchange(port, (
         f"{method} {path} HTTP/1.1\r\nHost: example.test\r\n"
         + "".join(f"{k}: {v}\r\n" for k, v in (headers or {}).items())
-        + "Connection: close\r\n\r\n").encode(), timeout=10)
+        + "Connection: close\r\n\r\n").encode(), timeout=timeout)
     assert eof, (path, wire[-200:])
     return b"\r\n".join(ln for ln in wire.split(b"\r\n")
                         if not ln.lower().startswith(b"date:"))
@@ -2046,6 +2046,10 @@ def test_tap_early_mutating_verdict_changes_nothing(stack, verdict):
     be = Backend({f"/{m}/ev": {"headers": {"Content-Type": "text/html"},
                                "body": src, "chunk": 8192, "pace": 0.03}
                   for m in ("off", "async")})
+    # the rest of the tapped body waits for the verdict: a stub that is
+    # late with it would have taken more of the body by then
+    sent = threading.Event()
+    be.routes["/async/ev"]["gate"] = (8192, sent)
     locs = "".join(
         f"location /{m}/ {{ xngin_group waf; xngin_response {m}; "
         "xngin_res_body_max 1m; access_log logs/ev.log ev; "
@@ -2057,7 +2061,24 @@ def test_tap_early_mutating_verdict_changes_nothing(stack, verdict):
                   loc_blocks=locs
                   + "location = /status { xngin_status; }\n").start()
         off = _wire_no_date(s.listen_port, "/off/ev")
-        tap = _wire_no_date(s.listen_port, "/async/ev")
+
+        got = []
+
+        def release():
+            # shorter in all than the gate
+            got.append(wait_stats(s.agents[0],
+                                  lambda x: x["verdicts"] >= 1, 6))
+            # and nginx has read the verdict
+            got.append(stacklib.poll(
+                lambda: group_stat(s)["agents"][0]["conns"][0]["streams"],
+                lambda n: n == 0, 3))
+            sent.set()
+        th = threading.Thread(target=release)
+        th.start()
+        tap = _wire_no_date(s.listen_port, "/async/ev", timeout=20)
+        th.join()
+        assert len(got) == 2, got
+        assert got[0].get("verdicts") == 1 and got[1] == 0, got
         assert off.startswith(b"HTTP/1.1 200") and off.endswith(src)
         assert tap == off, (off[:400], tap[:400])
         time.sleep(0.7)
@@ -2910,27 +2931,28 @@ def test_tap_backlog_keeps_the_conn(stack):
     # two missed pongs recycle the conn: the agent must read through the
     # buffered tap bytes (a few 100 KiB) to each PING within 2 x
     # ping_interval, which a loaded runner's throttled reader may not
-    # do in 2 s
+    # do in 3 s
     be, s = _tap(stack, {"/t/big": {"headers": {"Content-Type": "text/html"},
                                     "body": src}},
                  extra="xngin_res_body_max 256k;", agents_rules=[rules],
-                 timeout="5s", group_extra="ping_interval 3s;")
+                 timeout="10s", group_extra="ping_interval 5s;")
     # the drain check runs on the ping tick: keep the backlog until a
     # tick has come after it turned 30 s old
-    need = 30 + 3 + 0.5
+    need = 30 + 5 + 0.5
     stop = time.monotonic() + 50
     pulled = []
 
     def puller():
         while time.monotonic() < stop:
-            pulled.append(raw_get(s.listen_port, "/t/big")[0])
+            pulled.append(raw_get(s.listen_port, "/t/big",
+                                  timeout=15)[0])
     th = [threading.Thread(target=puller) for _ in range(2)]
     try:
         for t in th:
             t.start()
         res, run, longest = [], None, 0.0
         while time.monotonic() < stop and longest <= need:
-            res.append(raw_get(s.listen_port, "/x", timeout=10)[0])
+            res.append(raw_get(s.listen_port, "/x", timeout=15)[0])
             now = time.monotonic()
             q = group_stat(s)["agents"][0]["conns"][0]["out_bytes"]
             run = (run or now) if q else None

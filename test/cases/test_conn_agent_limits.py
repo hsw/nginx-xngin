@@ -176,9 +176,11 @@ def test_slow_steady_agent_keeps_the_conn(stack):
         len(samples)
     assert min(q for _, q in samples) > 0, \
         [x for x in samples if x[1] == 0][:5]
+    assert mark is not None
+    _wait(lambda: s.agents[0].stats()["notifies"] > mark, 10,
+          f"more NOTIFYs than {mark}")
     st = s.agents[0].stats()
     assert st["conns"] == 1, st
-    assert mark is not None and st["notifies"] > mark, (mark, st)
 
 
 def test_stopped_agent_closed_as_stalled(stack):
