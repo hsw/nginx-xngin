@@ -1036,6 +1036,24 @@ class _StatsJSON:
         self.big = big
 
 
+def _prof(cost):
+    d = os.environ.get("STUBPROF")
+    if d and cost > 0.05:
+        with open(os.path.join(d, "stall"), "a") as f:
+            f.write("%.3f write %.3f\n" % (time.time(), cost))
+
+
+async def _lag():
+    d = os.environ.get("STUBPROF")
+    while d:
+        t = time.monotonic()
+        await asyncio.sleep(0.05)
+        lag = time.monotonic() - t - 0.05
+        if lag > 0.1:
+            with open(os.path.join(d, "stall"), "a") as f:
+                f.write("%.3f lag %.3f\n" % (time.time(), lag))
+
+
 async def stats_writer(path):
     """Rewrite the stats file every STATS_PERIOD through <path>.tmp and
     os.replace(), so a reader never sees a partial file; "seq" counts
@@ -1046,6 +1064,7 @@ async def stats_writer(path):
     on a loaded host the process can lose the CPU mid-write, and 4x
     that wait could silence the writer for longer than fresh_stats()
     waits. A failed write is reported once per distinct error."""
+    asyncio.ensure_future(_lag())
     enc = _StatsJSON()
     tmp = path + ".tmp"
     seq = 0
@@ -1064,6 +1083,7 @@ async def stats_writer(path):
                 print(f"stats write failed: {last_err}", file=sys.stderr,
                       flush=True)
         cost = time.monotonic() - t0
+        _prof(cost)
         await asyncio.sleep(min(STATS_MAX_PERIOD,
                                 max(STATS_PERIOD, 4 * cost)))
 

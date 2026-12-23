@@ -1,0 +1,89 @@
+name: exp
+on:
+  push:
+    branches: [exp/test-io]
+permissions:
+  contents: read
+jobs:
+  integration:
+    runs-on: ubuntu-latest
+    name: ${{ matrix.tmp }}-n${{ matrix.n }}-${{ matrix.rep }}
+    strategy:
+      fail-fast: false
+      matrix:
+        tmp: [disk, shm]
+        n: [4, 8]
+        rep: [1, 2, 3]
+    env:
+      XNGIN_NGINX_BIN: ${{ github.workspace }}/install/sbin/nginx
+      XNGIN_MODULE_SO: ${{ github.workspace }}/nginx-1.31.8/objs/ngx_http_xngin_module.so
+      # tests that need cargo or an encoder fail here instead of
+      # skipping (test_leak_watch.py)
+      XNGIN_REQUIRE_CARGO: "1"
+      XNGIN_FAILED_LOGS: ${{ github.workspace }}/failed-test-logs
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with: { python-version: '3.12' }
+      - uses: actions/setup-go@v7
+        with: { go-version-file: agents/go/go.mod, cache: true,
+                cache-dependency-path: agents/go/go.sum }
+      - id: rust
+        uses: dtolnay/rust-toolchain@stable
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libpcre2-dev zlib1g-dev libssl-dev
+      - name: build nginx + module
+        run: |
+          curl -fsSL https://nginx.org/download/nginx-1.31.8.tar.gz | tar xz
+          cd nginx-1.31.8
+          # No --with-http_v3_module in this required job: h3 tests
+          # skip themselves (stacklib.HAVE_H3). The coverage job
+          # builds it when the runner's OpenSSL has the QUIC TLS API
+          # (3.5.1+), and integration-awslc always does.
+          # threads, file AIO and the debug log: the aio threads/on
+          # cases (they build their LD_PRELOAD shim with the runner's
+          # cc) and the tests that count file reads in the debug log
+          # skip without them.
+          ./configure --add-dynamic-module=$GITHUB_WORKSPACE/module \
+                      --with-http_ssl_module --with-http_v2_module \
+                      --with-http_slice_module \
+                      --with-http_auth_request_module \
+                      --with-threads --with-file-aio --with-debug \
+                      --prefix=$PWD/../install
+          make -j"$(nproc)" && make install
+          # a build without -DXNGIN_FAULT carries none of the fault hook
+          if grep -qa 'xngin: fault' objs/ngx_http_xngin_module.so; then
+            echo "::error::fault hook strings in a release build"
+            exit 1
+          fi
+      - run: pip install pytest pytest-xdist brotli zstandard h2
+      - uses: ./.github/actions/example-agents
+        with:
+          rust-cachekey: ${{ steps.rust.outputs.cachekey }}
+      - name: measure
+        run: |
+          B=/tmp/bt; [ ${{ matrix.tmp }} = shm ] && B=/dev/shm/bt
+          mkdir -p $PWD/prof; export STUBPROF=/dev/shm; df -hT /tmp /dev/shm
+          python3 - <<'P' &
+          import time
+          f=open('prof/psi','w')
+          while True:
+              r=[]
+              for k in ('cpu','io'):
+                  for l in open('/proc/pressure/'+k):
+                      p=l.split(); r.append(k+'.'+p[0]+'='+p[-1].split('=')[1])
+              d=[l.split() for l in open('/proc/diskstats')]
+              w=sum(int(x[9]) for x in d if x[2] in ('sda','sdb','nvme0n1','nvme1n1'))
+              print('%.1f'%time.time(),*r,'wsec=%d'%w,file=f,flush=True); time.sleep(1)
+          P
+          s=$(date +%s)
+          python3 -m pytest test/cases -q -rfE -n ${{ matrix.n }} --dist load -m 'not serial' --basetemp=$B --junitxml=prof/dur.xml || true
+          echo "RESULT seconds $(( $(date +%s) - s ))"
+          du -sh $B | sed 's/^/RESULT du /'; echo "RESULT psi-first $(head -1 prof/psi)"; echo "RESULT psi-last $(tail -1 prof/psi)"
+          cp /dev/shm/stall prof/stall 2>/dev/null || touch prof/stall
+          for k in write lag; do for t in 0.1 0.5 1 2 4; do echo "RESULT $k >$t: $(awk -v k=$k -v t=$t '$2==k && $3>t' prof/stall | wc -l)"; done; echo "RESULT $k max: $(awk -v k=$k '$2==k{print $3}' prof/stall | sort -n | tail -1)"; done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: prof-${{ matrix.tmp }}-n${{ matrix.n }}-${{ matrix.rep }}
+          path: prof
