@@ -2361,7 +2361,8 @@ def test_tap_needs_async_and_body_caps(stack):
     try:
         assert raw_get(s.listen_port, "/t/e")[0] == 200
         assert raw_get(s.listen_port, "/t/p")[0] == 200
-        _one(s, "/t/e")
+        # no BODY frames, so no LAST to wait for: the NOTIFY is the tap
+        wait_stats(s.agents[0], lambda x: x["res_notifies"] >= 1)
         time.sleep(0.7)
         assert [r["uri"] for r in s.agents[0].fresh_stats()["res_streams"]] \
             == ["/t/e"]
