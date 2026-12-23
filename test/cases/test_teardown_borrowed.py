@@ -432,14 +432,18 @@ def test_partly_sent_frame_stays_whole(stack, tmp_path, paused):
         c = _post(s, "/up", _bytes("up"), cut=1)
         _wait(lambda: _conn_status(s, a), lambda x: x["streams"] == 1
               and x["out_bytes"] > N // 4, "the body queued")
+        # the body came in pieces, each written on its own, and the
+        # socket may have filled up at the end of one: take most of it,
+        # and what is queued goes out in one write that does not fit
+        n = queued()
+        conn.take(conn.unread() * 4 // 5)
+        _wait(queued, lambda v: v < n, "the queue moved on")
         cut = conn.cut()
         c.close()
         _wait(lambda: _conn_status(s, a)["streams"], lambda n: n == 0,
               "the request ended")
         if cut:
             break
-        # nginx read the body in pieces of a frame or less and wrote each
-        # on its own: the kernel took whole frames only
         _drained(s, a)
     else:
         pytest.fail("the socket never cut a frame")
@@ -540,6 +544,13 @@ def _reset_logged(s, nth=1):
     stacklib.assert_injected(log, [("materialize", nth)])
 
 
+def _state(pid):
+    """the process state ps shows, T for a stopped one"""
+    return subprocess.run(["ps", "-o", "state=", "-p", str(pid)],
+                          capture_output=True, text=True,
+                          timeout=10).stdout.strip()[:1]
+
+
 @contextlib.contextmanager
 def _stopped(s):
     """the worker (its pid) stands still: whatever is sent to it
@@ -548,6 +559,10 @@ def _stopped(s):
     (worker,) = s.worker_pids()
     os.kill(worker, signal.SIGSTOP)
     try:
+        # until it stands, its epoll_wait can still return a writable
+        # event alone, ahead of what is sent next
+        _wait(lambda: _state(worker), lambda st: st == "T",
+              "the worker stopped")
         yield worker
     finally:
         os.kill(worker, signal.SIGCONT)

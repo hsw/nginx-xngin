@@ -21,7 +21,7 @@ def pytest_configure(config):
     config.addinivalue_line(
         "markers",
         "serial: needs the host to itself or tests the serial-only path; "
-        "a parallel run deselects it (-n 4 -m 'not serial') and runs it "
+        "a parallel run deselects it (-n N -m 'not serial') and runs it "
         "in a serial step (-m serial)")
 
 

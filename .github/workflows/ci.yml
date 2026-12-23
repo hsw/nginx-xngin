@@ -113,11 +113,13 @@ jobs:
       - uses: ./.github/actions/example-agents
         with:
           rust-cachekey: ${{ steps.rust.outputs.cachekey }}
+      # two workers per CPU: the tests mostly wait (timeouts, slow
+      # clients) rather than compute
       # tests marked serial need the host to themselves: they run
       # after the parallel step, also when its tests failed, but not
       # when an earlier step did and it never ran
       - id: par
-        run: python3 -m pytest test/cases -q -rfEsxX -n 4 --dist load -m 'not serial'
+        run: python3 -m pytest test/cases -q -rfEsxX -n "$(($(nproc) * 2))" --dist load -m 'not serial'
       - if: ${{ !cancelled() && (steps.par.outcome == 'success' || steps.par.outcome == 'failure') }}
         run: python3 -m pytest test/cases -q -rfEsxX -m serial
       - uses: actions/upload-artifact@v7
@@ -178,7 +180,7 @@ jobs:
         with:
           rust-cachekey: ${{ steps.rust.outputs.cachekey }}
       - id: par
-        run: python3 -m pytest test/cases -q -rfEsxX -n 4 --dist load -m 'not serial'
+        run: python3 -m pytest test/cases -q -rfEsxX -n "$(($(nproc) * 2))" --dist load -m 'not serial'
       - if: ${{ !cancelled() && (steps.par.outcome == 'success' || steps.par.outcome == 'failure') }}
         run: python3 -m pytest test/cases -q -rfEsxX -m serial
       - uses: actions/upload-artifact@v7
@@ -266,7 +268,7 @@ jobs:
       # .gcda files; gcov locks each file while it merges
       - name: integration tests (counters only)
         run: |
-          python3 -m pytest test/cases -q -rfEs -n 4 --dist load -m 'not serial' \
+          python3 -m pytest test/cases -q -rfEs -n "$(($(nproc) * 2))" --dist load -m 'not serial' \
             || echo "::warning::tests failed in the coverage build; the integration job gates them"
       - name: integration tests, serial (counters only)
         run: |
@@ -399,7 +401,7 @@ jobs:
       - id: par
         name: integration tests under ASan + UBSan
         run: |
-          python3 -m pytest test/cases -q -rfEsxX -n 4 --dist load -m 'not serial' \
+          python3 -m pytest test/cases -q -rfEsxX -n "$(($(nproc) * 2))" --dist load -m 'not serial' \
             --basetemp="$ASAN_LOG_DIR/pytest"
       # pytest empties --basetemp at start: its own directory, so the
       # parallel step's error.log files stay for the scan
@@ -537,7 +539,7 @@ jobs:
         with:
           rust-cachekey: ${{ steps.rust.outputs.cachekey }}
       - id: par
-        run: python3 -m pytest test/cases -q -rfEsxX -n 4 --dist load -m 'not serial'
+        run: python3 -m pytest test/cases -q -rfEsxX -n "$(($(nproc) * 2))" --dist load -m 'not serial'
       - if: ${{ !cancelled() && (steps.par.outcome == 'success' || steps.par.outcome == 'failure') }}
         run: python3 -m pytest test/cases -q -rfEsxX -m serial
       - uses: actions/upload-artifact@v7

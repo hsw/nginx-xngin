@@ -158,6 +158,14 @@ class FrameConn:
             time.sleep(0.2)
         return seen
 
+    def take(self, n):
+        """while paused: read n of the bytes the kernel holds"""
+        while n:
+            data = self.sock.recv(n)
+            assert data, "the conn ended"
+            n -= len(data)
+            self._feed(data)
+
     def cut(self):
         """while paused: what the kernel holds ends inside a frame's
         payload (a unix socket)"""
