@@ -56,6 +56,11 @@ class SlowBackend:
             c.close()
 
     def close(self):
+        # close() alone does not wake the accept() thread on Linux
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
         self.sock.close()
 
 
