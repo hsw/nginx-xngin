@@ -1,9 +1,9 @@
 /* xnap-echo — minimal XNAP agent for benchmarking.
  *
- * Speaks just enough of SPEC.md v1 to give the engine a verdict in ~1us
- * of agent CPU: AGENT_HELLO on handshake, a fixed allow VERDICT on the
- * first NOTIFY frame of each stream (verdict-before-BODY-LAST is legal),
- * PONG on PING.  One detached thread per connection, blocking I/O.
+ * Speaks just enough of SPEC.md version 2 to give the engine a verdict
+ * in ~1us of agent CPU: AGENT_HELLO on handshake, a fixed allow VERDICT
+ * on the first NOTIFY frame of each stream (verdict-before-BODY-LAST is
+ * legal), PONG on PING.  One detached thread per connection, blocking I/O.
  *
  * Cross-check on the engine-derived agent_us: each verdict carries
  * vars{agentus: <us>} = full service time of the *previous* request on
@@ -32,6 +32,10 @@
 
 #define RBUF_SIZE   (128 * 1024)
 #define MAX_FRAME   (1024 * 1024)    /* sanity bound, well above 16k */
+
+/* same as in module/ngx_http_xngin_module.h: the engine closes the
+   conn of an agent that announces another version */
+#define XNAP_VERSION 2
 
 #define FT_ENGINE_HELLO 0x01
 #define FT_AGENT_HELLO  0x02
@@ -194,7 +198,7 @@ build_hello(void)
 {
     u_char *p = hello_payload;
 
-    p = enc_kv_uint(p, "version", 1);
+    p = enc_kv_uint(p, "version", XNAP_VERSION);
     p = enc_kv_uint(p, "max-frame-size", 16384);
     p = enc_kv_uint(p, "max-streams", 256);
     p = enc_kv_uint(p, "capabilities", 0x0f);

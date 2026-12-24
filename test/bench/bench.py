@@ -35,6 +35,10 @@ Measures:
     -> engine CPU vs socket I/O vs agent-side time (access log)
   * $xngin_agentus         -> c-echo agent's self-reported svc time
 
+A lane in which a request got an unexpected status, serial or under
+load, is marked FAILED and gets no latency delta: its numbers time
+error answers.
+
 Usage:
   python3 test/bench/bench.py [--serial-n 300] [--k6-dur 4s]
                               [--k6-cap 4096] [--lanes a,b,c]
@@ -273,46 +277,52 @@ REPO = os.path.dirname(os.path.dirname(
     os.path.dirname(os.path.abspath(__file__))))
 
 
-def build_go_agent(root):
-    """Build edge-guard for the go lanes; None when go is missing."""
-    dst = os.path.join(root, "edge-guard")
-    r = subprocess.run(
-        ["go", "build", "-o", dst, "./cmd/edge-guard"],
-        cwd=os.path.join(REPO, "agents", "go"),
-        capture_output=True, text=True)
+def build(argv, lanes, cwd=None):
+    """Run a build command. False, with a note naming the lanes that
+    are skipped, when the tool is not installed or the build fails."""
+    if shutil.which(argv[0]) is None:
+        print(f"note: {argv[0]} not found, skipping {lanes}", flush=True)
+        return False
+    r = subprocess.run(argv, cwd=cwd, capture_output=True, text=True)
     if r.returncode != 0:
-        print(f"note: go build failed, skipping go lanes\n{r.stderr}",
+        print(f"note: {argv[0]} failed, skipping {lanes}\n{r.stderr}",
               flush=True)
+        return False
+    return True
+
+
+def build_go_agent(root):
+    """Build edge-guard for the go lanes; None when that is not
+    possible."""
+    dst = os.path.join(root, "edge-guard")
+    if not build(["go", "build", "-o", dst, "./cmd/edge-guard"],
+                 "go lanes", cwd=os.path.join(REPO, "agents", "go")):
         return None
     return dst
 
 
 def build_c_agent(root):
-    """Compile the C echo agent for the c-echo lane; None on failure."""
+    """Compile the C echo agent for the c-echo lane; None when that is
+    not possible."""
     dst = os.path.join(root, "xnap-echo")
-    r = subprocess.run(
-        ["cc", "-O2", "-pthread", "-o", dst,
-         os.path.join(REPO, "test", "bench", "echo_agent.c")],
-        capture_output=True, text=True)
-    if r.returncode != 0:
-        print(f"note: cc failed, skipping c-echo lane\n{r.stderr}",
-              flush=True)
+    if not build(["cc", "-O2", "-pthread", "-o", dst,
+                  os.path.join(REPO, "test", "bench", "echo_agent.c")],
+                 "c-echo lane"):
         return None
     return dst
 
 
 def build_rust_agent():
-    """Build mini_waf (release) for the rust-block lane; None on
-    failure. The binary stays under target/ — no copy needed."""
-    r = subprocess.run(
-        ["cargo", "build", "--release", "--example", "mini_waf"],
-        cwd=os.path.join(REPO, "agents", "rust"),
-        capture_output=True, text=True)
+    """Build mini_waf (release) for the rust lanes; None when that is
+    not possible. The binary stays under target/ — no copy needed."""
     dst = os.path.join(REPO, "agents", "rust", "target", "release",
                        "examples", "mini_waf")
-    if r.returncode != 0 or not os.path.exists(dst):
-        print(f"note: cargo build failed, skipping rust-block lane\n"
-              f"{r.stderr}", flush=True)
+    if not build(["cargo", "build", "--release", "--example", "mini_waf"],
+                 "rust lanes", cwd=os.path.join(REPO, "agents", "rust")):
+        return None
+    if not os.path.exists(dst):
+        print(f"note: cargo built no {dst}, skipping rust lanes",
+              flush=True)
         return None
     return dst
 
@@ -470,6 +480,17 @@ def ab_bench(port, path, method, body, n, c, tmpdir):
     return (float(rps.group(1)) if rps else 0.0,
             float(lat.group(1)) * 1e3 if lat else 0.0,
             int(fails.group(1)) if fails else -1)
+
+
+def log_bad_status(access_log, uri, want, start):
+    """(bad, all) of the requests for uri logged from offset start on;
+    a bad one got another status than want. ab does not tell: an error
+    answer is no "Failed request" to it."""
+    pat = re.compile(rf"uri={re.escape(uri)} st=(\d+) ")
+    with open(access_log) as f:
+        f.seek(start)
+        got = [int(m.group(1)) for m in map(pat.match, f) if m]
+    return sum(st != want for st in got), len(got)
 
 
 METRIC_KEYS = ("rtt", "enc", "sys", "agt", "aus")
@@ -661,19 +682,29 @@ def main():
             ts, bad = serial_bench(port, path, method, body, want,
                                    args.serial_n)
             log_end = os.path.getsize(log_path)
+            wrong = [f"{bad}/{len(ts)} serial"] if bad else []
             if have_k6:
                 rps, kres = k6_max_rps(port, path, method, body, want,
                                        args.k6_dur, args.k6_cap, root,
                                        name)
                 lat_us, fails = kres.get("lat_p99_us"), 0
+                if not kres["clean"]:
+                    wrong.append("k6")
             else:
                 rps, lat_us, fails = ab_bench(port, path, method, body,
                                               args.ab_n, args.ab_c,
                                               root)
                 kres = {}
+                ab_bad, ab_all = log_bad_status(log_path, path, want,
+                                                log_end)
+                if ab_bad:
+                    wrong.append(f"{ab_bad}/{ab_all} ab")
+            failed = (f"unexpected status on {', '.join(wrong)} requests"
+                      if wrong else None)
             met = log_metrics(log_path, path, log_off, log_end)
             rows.append({
-                "lane": name, "n": len(ts), "bad_status": bad,
+                "lane": name, "failed": failed,
+                "n": len(ts), "bad_status": bad,
                 "p50": pct(ts, 50), "p95": pct(ts, 95), "p99": pct(ts, 99),
                 "mean": statistics.fmean(ts),
                 "k6_max_rps": rps if have_k6 else None,
@@ -696,7 +727,7 @@ def main():
                   f"{tool}={rps:8.0f}rps rtt_p50={r['rtt_p50']} "
                   f"enc={r['enc_p50']} sys={r['sys_p50']} "
                   f"agt={r['agt_p50']}"
-                  + (f"  !! {bad} bad-status" if bad else ""),
+                  + (f"  !! FAILED: {failed}" if failed else ""),
                   flush=True)
 
         out = os.path.join(root, "bench.json")
@@ -704,18 +735,23 @@ def main():
             json.dump(rows, f, indent=2)
         print(f"\nresults: {out}")
 
-        base = rows[0]["mean"]
+        base = None if rows[0]["failed"] else rows[0]["mean"]
         thr = "k6_max_rps" if have_k6 else "ab_rps"
         print("\n=== summary (mean serial latency delta vs baseline) ===")
         for r in rows:
-            print(f"{r['lane']:10s} +{r['mean'] - base:7.0f}us  "
+            if r["failed"]:
+                print(f"{r['lane']:10s} FAILED: {r['failed']}")
+                continue
+            delta = (f"{'n/a':>10s}" if base is None
+                     else f"+{r['mean'] - base:7.0f}us")
+            print(f"{r['lane']:10s} {delta}  "
                   f"(mean {r['mean']:.0f}us, {r[thr]:.0f} rps max)")
 
         print("\n=== offload breakdown (log p50, us) ===")
         print(f"{'lane':10s} {'enc':>6s} {'sys':>6s} {'agent':>6s} "
               f"{'rtt':>6s} {'agentus':>7s}")
         for r in rows:
-            if r["enc_p50"] is None:
+            if r["failed"] or r["enc_p50"] is None:
                 continue
             aus = "-" if r["aus_p50"] is None else str(r["aus_p50"])
             print(f"{r['lane']:10s} {r['enc_p50']:6d} {r['sys_p50']:6d} "
