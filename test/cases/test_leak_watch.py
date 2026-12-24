@@ -26,6 +26,7 @@ import weakref
 import pytest
 
 import stacklib
+from event_receiver import NO_SOCKET, EventReceiver, socket_lines
 from resp_tap_util import FRAME, Backend, prom_parse, raw_get
 from stacklib import poll
 
@@ -631,7 +632,8 @@ def _check(sock_dir, binary, *args, **kw):
 _CHECK_OK = re.compile(r"leak_watch: config ok: (\d+) (pm|re) patterns, "
                        r"window (\d+)(, (packed|automaton) searcher)?"
                        r", context (\d+)"
-                       r"(; events: a FIFO, a start waits for a reader)?\n")
+                       r"(; events: a FIFO, a start waits for a reader)?"
+                       r"(; events: a unix socket, not connected to)?\n")
 
 
 def _check_ok(r):
@@ -1777,6 +1779,212 @@ def test_event_write_fails_with_stderr_broken(stack, tmp_path,
         assert ev.stat().st_size == cap
     finally:
         be.close()
+
+
+def test_events_socket(stack, tmp_path, sock_dir, leak_watch_bin):
+    """--events unix:PATH: each hit reaches the receiver as one JSON
+    line, all on one connection, which a SIGHUP leaves alone. The
+    receiver goes away: the next event waits, and reaches the one that
+    comes back, as do those after it. stderr says so without a byte of
+    an event, and nothing is written to a file"""
+    canary = "c4n4ry"
+    page = _page(b"SQL syntax error near 'c4n4ry'")
+    be = Backend({u: _route("text/html", page)
+                  for u in ("/a", "/b", "/c", "/d")})
+    path = sock_dir / "ev.sock"
+    rx = EventReceiver(path)
+
+    def hit(u):
+        st, _, body, _ = raw_get(
+            s.listen_port, f"/w/{u}?q={canary}",
+            headers={**HOST, "X-Request-ID": canary})
+        assert st == 200 and body == page, (u, st)
+
+    def uris(n):
+        got = [_event(json.loads(x)) for x in rx.lines(n)]
+        assert all(e["x_request_id"] == canary
+                   and e["matched"] == "SQL syntax error" for e in got), got
+        return [e["uri"] for e in got]
+    try:
+        s, ev = _start(stack, tmp_path, leak_watch_bin, be, "--pm-file", PM,
+                       extra=("--events", f"unix:{path}"))
+        hit("a")
+        assert uris(1) == [f"/w/a?q={canary}"]
+        s.agents[0].proc.send_signal(signal.SIGHUP)
+        hit("b")
+        assert uris(2) == [f"/w/a?q={canary}", f"/w/b?q={canary}"]
+        assert len(rx.got) == 1, "the agent connected again"
+        assert _stats(s)["write_errors"] == 0
+        assert socket_lines(_log(s)) == [], _log(s)
+        rx.close()
+        hit("c")
+        # the write fails, then the connects do
+        st = _wait_stats(s, {"write_errors": 2, "hits": 3})
+        assert st["write_errors"] >= 2 and st["events_dropped"] == 0, st
+        rx = EventReceiver(path)
+        assert uris(1) == [f"/w/c?q={canary}"]
+        hit("d")
+        assert uris(2) == [f"/w/c?q={canary}", f"/w/d?q={canary}"]
+        assert len(rx.got) == 1
+        _wait_log(s, f"event socket {path}: connected\n")
+        said = socket_lines(_log(s))
+        # the lost connection: EPIPE, or ECONNRESET
+        assert said[0].startswith(("Broken pipe", "Connection reset")), said
+        assert said[1:] == [NO_SOCKET, "connected"], said
+        _stop(s.agents[0].proc)
+        log = _log(s)
+        assert canary not in log and "transaction" not in log, log
+        assert "events lost" not in log, log
+        assert not ev.exists()
+        assert [p.name for p in sock_dir.iterdir()] == ["ev.sock"]
+    finally:
+        rx.close()
+        be.close()
+
+
+def test_events_socket_nobody_listens(stack, tmp_path, sock_dir,
+                                      leak_watch_bin):
+    """a start needs no receiver. With no event a stop exits 0; with
+    events queued it tries until the stop's limit, then exits 1 and
+    counts them as lost"""
+    pm = tmp_path / "pm.txt"
+    pm.write_text(PM)
+    path = sock_dir / "ev.sock"
+    log = tmp_path / "alone.log"
+    proc = _spawn(sock_dir, leak_watch_bin, log, "--pm-file", str(pm),
+                  "--events", f"unix:{path}")
+    try:
+        _wait_log(log, "listening on")
+        # to the end of the line: it is not written in one piece
+        _wait_log(log, "events wait in the queue\n")
+        assert socket_lines(_log(log)) == [NO_SOCKET], _log(log)
+        _stop(proc)
+    finally:
+        proc.kill()
+        proc.wait()
+    assert "did not finish" not in _log(log), _log(log)
+    assert not path.exists()
+
+    page = _page(b"SQL syntax error")
+    be = Backend({"/p": _route("text/html", page)})
+    try:
+        s, ev = _start(stack, tmp_path, leak_watch_bin, be, "--pm-file", PM,
+                       extra=("--events", f"unix:{path}"))
+        for _ in range(3):
+            st, _, body, _ = raw_get(s.listen_port, "/w/p", headers=HOST)
+            assert st == 200 and body == page
+        # the connect at the start, and one with an event at least
+        st = _wait_stats(s, {"hits": 3, "write_errors": 2})
+        assert (st["hits"], st["events_dropped"]) == (3, 0), st
+        assert st["write_errors"] >= 2, st
+        proc = s.agents[0].proc
+        t0 = time.monotonic()
+        proc.send_signal(signal.SIGTERM)
+        assert proc.wait(timeout=8) == 1
+        assert time.monotonic() - t0 > 4.5, "gave up early"
+        out = _log(s)
+        assert out.count("the event writer did not finish; "
+                         "at most 3 events lost\n") == 1, out
+        # said once, however often it tried
+        assert socket_lines(_log(s)) == [NO_SOCKET], out
+        assert not ev.exists() and not path.exists()
+    finally:
+        be.close()
+
+
+def test_events_socket_never_read(stack, tmp_path, sock_dir,
+                                  leak_watch_bin):
+    """the receiver takes the connection and never reads: the writer is
+    stuck inside the first event, larger than the socket's buffers, and
+    the queue fills up. Held responses still get their verdict (without
+    one, `xngin_fail close` answers 503) and their body; the events past
+    the queue are dropped and counted. A stop gives up at its limit"""
+    queue, more = 1024, 5           # EVENT_QUEUE in main.rs
+    # each control byte takes six in JSON, and an event has 64 KiB from
+    # before the hit: ~400 KB on one line
+    big = b"\x01" * 100_000 + b"SQL syntax error"
+    small = b"<p>SQL syntax error</p>"
+    be = Backend({"/big": _route("text/plain", big),
+                  "/p": _route("text/html", small)})
+    path = sock_dir / "ev.sock"
+    rx = EventReceiver(path, read=False)
+    try:
+        s, _ = _start(stack, tmp_path, leak_watch_bin, be, "--pm-file", PM,
+                      extra=("--events", f"unix:{path}",
+                             "--context", "65536"), loc=_hold())
+        st, _, body, _ = raw_get(s.listen_port, "/w/big", headers=HOST)
+        assert st == 200 and body == big, st
+        # the start of the event is there: the writer has taken it off
+        # the queue
+        assert poll(lambda: len(rx.conns), bool, 10) == 1
+        rx.conns[0].settimeout(10)
+        assert rx.conns[0].recv(1, socket.MSG_PEEK) == b"{"
+        for i in range(queue + more):
+            st, _, body, _ = raw_get(s.listen_port, "/w/p", headers=HOST)
+            assert st == 200 and body == small, (i, st)
+        n = 1 + queue + more
+        st = _wait_stats(s, {"hits": n, "events_dropped": more})
+        assert (st["hits"], st["held_hits"], st["events_dropped"],
+                st["write_errors"]) == (n, n, more, 0), st
+        proc = s.agents[0].proc
+        proc.send_signal(signal.SIGTERM)
+        assert proc.wait(timeout=8) == 1
+        log = _log(s)
+        assert log.count("the event writer did not finish; at most "
+                         f"{1 + queue} events lost\n") == 1, log
+        # it was stuck in the first event: what is left there is a part
+        # of a line
+        data = b""
+        while d := rx.conns[0].recv(65536):
+            data += d
+        assert data.startswith(b'{"transaction":') and b"\n" not in data, \
+            (len(data), data[:80])
+        assert socket_lines(_log(s)) == [] and "transaction" not in log, log
+    finally:
+        rx.close()
+        be.close()
+
+
+def test_events_address(tmp_path, sock_dir, leak_watch_bin):
+    """--events values that can never work: a start and --check-config
+    both exit 2 with the same message and create nothing. A good socket
+    path passes the check, a receiver there or not, and is not connected
+    to; ./ in front makes a file of any name"""
+    pm = tmp_path / "pm.txt"
+    pm.write_text(PM)
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+
+    def run(f, events):
+        r = f(sock_dir, leak_watch_bin, "--pm-file", str(pm),
+              "--events", events, cwd=cwd)
+        assert list(cwd.iterdir()) == [], (events, list(cwd.iterdir()))
+        return r
+    for events, why in [
+            ("unix:", "no socket path"),
+            ("unix:ev.sock", "the socket path is not absolute"),
+            ("unix:./ev.sock", "the socket path is not absolute"),
+            (f"unix:{cwd}/{'x' * 120}", ""),       # the system's words
+            ("tcp:127.0.0.1:9000", "not supported"),
+            ("tls:logs.example.com:9000", "not supported")]:
+        for f in (_run, _check):
+            r = run(f, events)
+            assert (r.returncode, r.stdout) == (2, ""), (events, r)
+            assert re.fullmatch("leak_watch: bad --events: "
+                                + re.escape(f"{events}: {why}") + ".*\n",
+                                r.stderr), (events, r.stderr)
+    path = sock_dir / "ev.sock"
+    assert _check_ok(run(_check, f"unix:{path}"))[8]
+    assert not path.exists()
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
+        srv.bind(str(path))
+        srv.listen(4)
+        assert _check_ok(run(_check, f"unix:{path}"))[8]
+        srv.setblocking(False)
+        with pytest.raises(BlockingIOError):
+            srv.accept()
+    for name in ("./unix:ev", "./tcp:ev"):
+        assert not _check_ok(run(_check, name))[8]
 
 
 def test_metrics_counters(stack, tmp_path, leak_watch_bin):

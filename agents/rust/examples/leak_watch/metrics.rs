@@ -56,7 +56,8 @@ pub struct Inputs {
     pub counters: CountersNow,
     /// the SDK's counters (`Server::stats`)
     pub server: Arc<ServerStats>,
-    /// failed event writes or flushes (event_log.rs `WRITE_ERRORS`)
+    /// failed event writes, flushes and connects (event_log.rs
+    /// `WRITE_ERRORS`)
     pub write_errors: CountNow,
     /// lists a reload swapped in (`ListHandle::reload_counts`)
     pub reloads: CountNow,
@@ -171,7 +172,7 @@ const FAMILIES: &[Family] = &[
     ),
     counter(
         "leak_watch_write_errors_total",
-        "Failed event write and flush attempts.",
+        "Failed attempts to write or flush events, or to connect to the events socket.",
         |n| n.write_errors,
     ),
     counter(

@@ -88,7 +88,7 @@ cargo run --release --example leak_watch -- \
 | `--pm-icase` | off | phrases match in any ASCII case |
 | `--re-icase` | off | every regex is case-insensitive unless it says `(?-i)` |
 | `--re-window N` | 4096 | bytes before a new piece of body that a regex match may start in (fewer when every line has a longest match); at most 1048576 (1 MiB) |
-| `--events PATH\|-` | `-` | event log, appended to (created with mode 0640, less the umask); `-` is stdout |
+| `--events PATH\|unix:PATH\|-` | `-` | event log, appended to (created with mode 0640, less the umask); `unix:PATH` sends the events to a unix socket instead (see [Events to a unix socket](#events-to-a-unix-socket)); `-` is stdout |
 | `--max-decoded N` | 262144 | decoded bytes scanned per response |
 | `--metrics-listen IP:PORT` | off | serve Prometheus metrics at `http://IP:PORT/metrics` (see Metrics); port `0` picks a free one |
 | `--threads N` | 2 | tokio worker threads |
@@ -109,7 +109,9 @@ malformed number, `--re-window` above 1 MiB, `--context` above 65536,
 `--max-decoded 0`, a
 `--metrics-listen` that is not an IP address with a port, an
 `--action` other than `log` or `deny`, a `--deny-status` outside 400
-to 599 or without `--action deny`, or `--max-streams 0`.
+to 599 or without `--action deny`, `--max-streams 0`, or an `--events`
+that starts with `tcp:` or `tls:` or names a unix socket by an empty,
+relative or too long path.
 An events file that cannot be opened, a runtime that cannot start or
 an address it cannot listen on (`--listen` or `--metrics-listen`)
 exits with status 1.
@@ -438,12 +440,51 @@ lines, not bytes: full of events of the size above, it holds
 about 0.9 GiB with the default `--context` (13 GiB at 65536), more
 with long list lines. `MemoryMax` has to cover it on top of the open
 responses (see [Scaling](#scaling)) if the writer can stall (a slow or
-full disk). When it is full, or the
-writer thread is gone (it panicked; the agent then exits 1 at its
+full disk, a socket's receiver that is away or slow). When it is full,
+or the writer thread is gone (it panicked; the agent then exits 1 at its
 stop), the event is dropped (`events_dropped`); a scan never waits for
 the log. A deny still happens without its event, and still counts in
 `hits` and `held_hits`. The thread writes in batches of at most 256
-lines and flushes after each one.
+lines and flushes after each one (to a socket, line by line).
+
+### Events to a unix socket
+
+`--events unix:/run/collector/events.sock` keeps the events out of any
+file: the agent connects to the unix stream socket at that path, where
+a log collector listens, and sends each event as one JSON line, the
+same line a file gets. The path has to be absolute. A file whose own
+name starts with `unix:`, `tcp:` or `tls:` is given with `./` in front.
+
+The agent needs no receiver to start or to scan. It connects at the
+start, and when a connect or a write fails, it tries again every second
+while an event waits: the event goes out whole on the new connection,
+then the queued ones, in order. (The receiver may find the cut start of
+that event at the end of the old connection: drop a last line without
+its newline.) With no event waiting a lost connection stays unnoticed
+until the next event, which is then sent on a new one.
+
+stderr gets one line when the socket fails, another only when the
+reason changes, and one when events go out again, none with any part of
+an event:
+
+```text
+event socket /run/collector/events.sock: No such file or directory (os error 2); events wait in the queue
+event socket /run/collector/events.sock: connected
+```
+
+Every failed connect and write counts in `write_errors`: while it
+rises, events wait. A receiver that is connected but does not read
+raises nothing until the queue is full: watch `events_dropped` too.
+Events are lost
+
+- when the queue is full: up to 1024 events wait behind the one being
+  sent, later ones are dropped and count in `events_dropped`, so a long
+  outage keeps the oldest;
+- when the agent stops while the receiver is away or does not read:
+  what it could not send in 5 s, counted on stderr (see
+  [Stop and rotation](#stop-and-rotation));
+- uncounted, when the receiver ends or crashes with events it had taken,
+  or the kernel still held for it: nothing acknowledges an event.
 
 ### Stop and rotation
 
@@ -453,18 +494,23 @@ still queued and exits 0. It waits for the writer up to 5 s after the
 signal. A write that fails (a full disk, `ENOSPC`; a closed pipe) does
 not hold the writer up: it counts in `write_errors`, the writer goes on
 and finishes (its last flush tries once more what earlier failed
-flushes left buffered, a failure counted too, and then drops it), and the agent still exits 0 without the lost-events line
-below (the first failed write was reported on stderr when it came). When a write blocks instead (a pipe or FIFO
-nobody reads, a hung network mount), or on a second SIGTERM or SIGINT,
-the agent gives up and exits 1.
-It says so on stderr first, in one line: if events may not have been
-written, `at most N events lost`, an upper bound, since the writer's
-last batch counts whole even if part of it went out; if none were
-waiting (the writer stuck reopening a FIFO nobody reads, say), `the
-event writer did not finish in time`. This count is not a metric: the
-process is ending. If stderr is stuck too, the line may not get out,
-but the agent still exits 1 half a second later. Events still queued
-when it is killed (SIGKILL) or crashes are lost uncounted.
+flushes left buffered, a failure counted too, and then drops it), and
+the agent still exits 0 without the lost-events line below (the first
+failed write was reported on stderr when it came). A unix socket is
+different: the writer tries its line again until the 5 s are over, so
+with an event still to send and no receiver the agent exits 1, and with
+none 0. When a write blocks (a pipe, FIFO or socket nobody reads, a
+hung network mount), or on a second SIGTERM or SIGINT, the agent gives
+up and exits 1. It says so on stderr first, in one line: if events may
+not have been written, `at most N events lost`, an upper bound, since
+the writer's last batch counts whole even if part of it went out; if
+none were waiting (the writer stuck reopening a FIFO nobody reads, or
+connecting to a socket whose receiver accepts no connection and has a
+full backlog), `the event writer did not finish in time`. This count is
+not a metric: the process is ending. If stderr is stuck too, the line
+may not get out, but the agent still exits 1 half a second later. Events
+still queued or being written when it is killed (SIGKILL) or crashes are
+lost uncounted.
 
 A write that fails part way through an event longer than the writer's
 8 KiB buffer (a disk that fills up, a file at its size cap) leaves the
@@ -474,7 +520,8 @@ inside a line (cut in an earlier run) does the same. A file whose last
 byte the agent cannot read (write-only to it) is taken for cut unless
 the agent itself wrote its end, at the cost of at most one empty line.
 
-SIGHUP reopens `--events PATH`: after a rotation renamed the file, the
+SIGHUP reopens an `--events` file (a unix socket has nothing to reopen
+and stays connected): after a rotation renamed the file, the
 agent writes what it still buffers to the renamed one and goes on in a
 new file at the path. If that write fails (a full disk, a file at its
 size cap), it counts in `write_errors` and the bytes the renamed file
@@ -519,6 +566,15 @@ the [Service](#service) unit below, or the package's, the nginx workers
 are in that group. A default ACL on the directory replaces the umask
 for new files and can give others access: keep the events directory
 free of default ACLs (`getfacl -d DIR` lists none).
+
+With `--events unix:PATH` the agent writes no event to a disk; who can
+read the events is then up to the receiver and where it sends them.
+Being allowed to connect to its socket lets a user send events, not
+read any. But the agent sends them to whatever listens at the path: let
+only the receiver's user, or root, write to the socket's directory. If
+the agent's user is to be the only sender, keep the nginx workers out
+of the socket's group. Root can still read events in the memory of
+nginx, the agent and the receiver.
 
 ## Reloading the list
 
@@ -602,14 +658,17 @@ checks a start makes before it listens:
 
 - the command line parses and the list loads and compiles, with a
   start's messages and exit status 2 when they do not;
-- `--events`, unless `-`: an existing path must open for appending
+- an `--events` file: an existing path must open for appending
   (a FIFO is only checked for write permission, see below), and a
   missing one needs a directory that this user may write and search
   to be created in (a bare name: the current directory; a symlink to
   a missing file: the directory of its target, where a start creates
   it). Otherwise, and for an empty path, one ending in `/` or whose
   last name is `.` or `..` (or a symlink to such a path), which a
-  start cannot create, it exits 1.
+  start cannot create, it exits 1;
+- `--events unix:PATH`: the path only (exit 2, as at a start). The check
+  does not connect, and a socket that is missing or refuses this user
+  is no error.
 
 It creates and changes nothing: no events file, no socket, no signal
 handler. The listen address is not checked, not even its syntax: the
@@ -637,7 +696,9 @@ the longest phrase less one for `--pm-file`, `--re-window` or less for
 `--context`. An events FIFO
 is not opened: a write end opened and closed would hand a reader
 waiting for one (a log shipper) an end of file. It passes with write
-permission and adds `; events: a FIFO, a start waits for a reader`.
+permission and adds `; events: a FIFO, a start waits for a reader`. For
+a unix socket the line ends in `; events: a unix socket, not connected
+to`.
 
 The checks run as the user that runs them: run it as the service user
 (`runuser -u leak-watch -- leak_watch --check-config ...`).
@@ -817,7 +878,7 @@ The other sections of this README name these counters without the
 | `leak_watch_aborted_total` | responses that ended before their last frame: the engine aborted them (a held body that grew past `xngin_res_body_max` among them) or sent a new NOTIFY on the stream, the conn was lost, or the agent stopped. Their bodies were not scanned whole and they are not in `responses` |
 | `leak_watch_held_total` | of `responses`, held ones (`xngin_response on`) |
 | `leak_watch_held_hits_total` | of `hits`, hits on held responses; under `--action deny` each one is a deny |
-| `leak_watch_write_errors_total` | failed event write and flush attempts (not lost events: a failed flush keeps its bytes for a later one, until the stop's last flush); the first is reported on stderr |
+| `leak_watch_write_errors_total` | failed attempts to write or flush events, or to connect to the events socket (not lost events: a failed flush keeps its bytes for a later one, until the stop's last flush, and a socket gets the event again); the first is reported on stderr, for a socket each change of the reason |
 | `leak_watch_reloads_total` | lists a SIGHUP swapped in (see [Reloading the list](#reloading-the-list)) |
 | `leak_watch_reload_errors_total` | reloads that kept the old list: its file could not be read or compiled. Alert on any rise |
 | `leak_watch_pattern_hits_total{matched="..."}` | hits per list entry (below) |
