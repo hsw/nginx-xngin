@@ -297,7 +297,12 @@ python3 test/bench/bench.py --serial-n 500 --ab-n 10000   # this run
 python3 test/bench/bench_fp.py --conns 60 --reqs 8        # fingerprint cost
 ```
 
-The Go lanes build `agents/go/cmd/edge-guard` on the fly (skipped when
-`go` isn't installed); the `c-echo` lane cc-compiles
-`test/bench/echo_agent.c` (skipped on compile failure). Results JSON is
-written under `/tmp/xngin-bench-*/bench.json`.
+The Go lanes build `agents/go/cmd/edge-guard` on the fly, the Rust lanes
+`agents/rust/examples/mini_waf.rs`, and the `c-echo` lane cc-compiles
+`test/bench/echo_agent.c`. Lanes whose compiler isn't installed, or whose
+build fails, are skipped with a note. Results JSON is written under
+`/tmp/xngin-bench-*/bench.json`.
+
+A lane in which a request got an unexpected status, in the serial run or
+under load, is marked `FAILED` in the summary and gets no latency delta;
+`failed` in its JSON row says how many requests (null for a good lane).
