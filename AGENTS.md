@@ -1032,6 +1032,11 @@ python3 -m pytest test/cases -q
   ->write`: the posted queue calls `ev->handler` after the nginx
   connection is freed on close (UAF). `conn_close` must
   `ngx_delete_posted_event` if `post_ev.posted`.
+- The `ngx_xnap_wbuf_*` writers (inline, module.h) check for room once
+  per entry, for its longest varints: name + value + `XNAP_KV_OVERHEAD`
+  (21). A size computed for `ngx_xnap_wbuf_init_fixed` has to leave that
+  for every entry (notify_bound adds 24): a miss is no error, the encode
+  silently takes the slower pool path.
 - `ngx_queue` expiry sweeps: the verdict-cache queue is recency-
   ordered (LRU), not expiry-ordered — tail-only early-stop strands
   expired nodes behind a live tail. Every 64th expire call walks the

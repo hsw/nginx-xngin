@@ -25,18 +25,16 @@ ngx_xnap_wbuf_init_fixed(ngx_xnap_wbuf_t *wb, u_char *start, u_char *end)
 }
 
 
-static ngx_int_t
-ngx_xnap_wbuf_ensure(ngx_xnap_wbuf_t *wb, size_t n)
+/* wbuf_ensure's slow path: no room for n bytes, or an earlier write
+   failed */
+ngx_int_t
+ngx_xnap_wbuf_grow(ngx_xnap_wbuf_t *wb, size_t n)
 {
     size_t   size, used;
     u_char  *p;
 
     if (wb->err) {
         return NGX_ERROR;
-    }
-
-    if ((size_t) (wb->end - wb->pos) >= n) {
-        return NGX_OK;
     }
 
     if (wb->pool == NULL) {
@@ -66,35 +64,6 @@ ngx_xnap_wbuf_ensure(ngx_xnap_wbuf_t *wb, size_t n)
 }
 
 
-ngx_int_t
-ngx_xnap_wbuf_u8(ngx_xnap_wbuf_t *wb, u_char b)
-{
-    if (ngx_xnap_wbuf_ensure(wb, 1) != NGX_OK) {
-        return NGX_ERROR;
-    }
-
-    *wb->pos++ = b;
-    return NGX_OK;
-}
-
-
-ngx_int_t
-ngx_xnap_wbuf_bytes(ngx_xnap_wbuf_t *wb, const void *p, size_t n)
-{
-    /* empty fields often have data == NULL; memcpy(NULL, 0) is UB */
-    if (n == 0) {
-        return NGX_OK;
-    }
-
-    if (ngx_xnap_wbuf_ensure(wb, n) != NGX_OK) {
-        return NGX_ERROR;
-    }
-
-    wb->pos = ngx_cpymem(wb->pos, p, n);
-    return NGX_OK;
-}
-
-
 size_t
 ngx_xnap_varint_len(uint64_t v)
 {
@@ -109,72 +78,57 @@ ngx_xnap_varint_len(uint64_t v)
 }
 
 
+/* bytes left free for a KVL's payload length: the length of 128 to
+   16383 bytes of payload, the usual size of a request's headers */
+#define XNAP_KVL_LEN_GUESS  2
+
+
+/* start a KVL whose payload length is only known once its entries are
+   written: the caller appends them, then calls kvl_close with *off (an
+   offset, as wb may be reallocated meanwhile) */
 ngx_int_t
-ngx_xnap_wbuf_varint(ngx_xnap_wbuf_t *wb, uint64_t v)
+ngx_xnap_wbuf_kvl_open(ngx_xnap_wbuf_t *wb, const char *name, size_t *off)
 {
-    if (ngx_xnap_wbuf_ensure(wb, 10) != NGX_OK) {
+    if (ngx_xnap_wbuf_kv_name(wb, name) != NGX_OK
+        || ngx_xnap_wbuf_ensure(wb, 1 + XNAP_KVL_LEN_GUESS) != NGX_OK)
+    {
         return NGX_ERROR;
     }
 
-    while (v >= 0x80) {
-        *wb->pos++ = (u_char) (v | 0x80);
-        v >>= 7;
-    }
+    *wb->pos++ = XNAP_VT_KVL;
+    *off = wb->pos - wb->start;
+    wb->pos += XNAP_KVL_LEN_GUESS;
 
-    *wb->pos++ = (u_char) v;
     return NGX_OK;
 }
 
 
+/* write the payload length; one of another size than the guess first
+   moves the entries */
 ngx_int_t
-ngx_xnap_wbuf_kv_name(ngx_xnap_wbuf_t *wb, const char *name)
+ngx_xnap_wbuf_kvl_close(ngx_xnap_wbuf_t *wb, size_t off)
 {
-    size_t len = ngx_strlen(name);
+    u_char  *p;
+    size_t   len, n;
 
-    if (ngx_xnap_wbuf_varint(wb, len) != NGX_OK) {
-        return NGX_ERROR;
+    len = wb->pos - wb->start - off - XNAP_KVL_LEN_GUESS;
+    n = ngx_xnap_varint_len(len);
+
+    if (n != XNAP_KVL_LEN_GUESS) {
+        if (n > XNAP_KVL_LEN_GUESS
+            && ngx_xnap_wbuf_ensure(wb, n - XNAP_KVL_LEN_GUESS) != NGX_OK)
+        {
+            return NGX_ERROR;
+        }
+
+        p = wb->start + off;
+        ngx_memmove(p + n, p + XNAP_KVL_LEN_GUESS, len);
+        wb->pos = p + n + len;
     }
 
-    return ngx_xnap_wbuf_bytes(wb, name, len);
-}
+    (void) xnap_enc_varint(wb->start + off, len);
 
-
-ngx_int_t
-ngx_xnap_wbuf_kv_str(ngx_xnap_wbuf_t *wb, const char *name,
-    const void *val, size_t len)
-{
-    if (ngx_xnap_wbuf_kv_name(wb, name) != NGX_OK
-        || ngx_xnap_wbuf_u8(wb, XNAP_VT_STR) != NGX_OK
-        || ngx_xnap_wbuf_varint(wb, len) != NGX_OK)
-    {
-        return NGX_ERROR;
-    }
-
-    return ngx_xnap_wbuf_bytes(wb, val, len);
-}
-
-
-ngx_int_t
-ngx_xnap_wbuf_kv_uint(ngx_xnap_wbuf_t *wb, const char *name, uint64_t v)
-{
-    if (ngx_xnap_wbuf_kv_name(wb, name) != NGX_OK
-        || ngx_xnap_wbuf_u8(wb, XNAP_VT_UINT64) != NGX_OK)
-    {
-        return NGX_ERROR;
-    }
-
-    return ngx_xnap_wbuf_varint(wb, v);
-}
-
-
-ngx_int_t
-ngx_xnap_wbuf_kv_bool(ngx_xnap_wbuf_t *wb, const char *name, unsigned v)
-{
-    if (ngx_xnap_wbuf_kv_name(wb, name) != NGX_OK) {
-        return NGX_ERROR;
-    }
-
-    return ngx_xnap_wbuf_u8(wb, v ? XNAP_VT_TRUE : XNAP_VT_FALSE);
+    return NGX_OK;
 }
 
 
