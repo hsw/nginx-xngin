@@ -27,18 +27,6 @@ void ngx_http_xngin_ctx_conn_failed(ngx_http_xngin_conn_t *c,
 /* ---------- raw stack encoders (handshake path) ---------- */
 
 static u_char *
-xnap_enc_varint(u_char *p, uint64_t v)
-{
-    while (v >= 0x80) {
-        *p++ = (u_char) (v | 0x80);
-        v >>= 7;
-    }
-    *p++ = (u_char) v;
-    return p;
-}
-
-
-static u_char *
 xnap_enc_kv_name(u_char *p, const char *name, size_t len)
 {
     p = xnap_enc_varint(p, len);

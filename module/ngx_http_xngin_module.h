@@ -361,18 +361,12 @@ typedef struct {
 void       ngx_xnap_wbuf_init(ngx_xnap_wbuf_t *wb, ngx_pool_t *pool, size_t cap);
 void       ngx_xnap_wbuf_init_fixed(ngx_xnap_wbuf_t *wb, u_char *start,
                 u_char *end);
-ngx_int_t  ngx_xnap_wbuf_u8(ngx_xnap_wbuf_t *wb, u_char b);
-ngx_int_t  ngx_xnap_wbuf_bytes(ngx_xnap_wbuf_t *wb, const void *p, size_t n);
-ngx_int_t  ngx_xnap_wbuf_varint(ngx_xnap_wbuf_t *wb, uint64_t v);
-ngx_int_t  ngx_xnap_wbuf_kv_name(ngx_xnap_wbuf_t *wb, const char *name);
-ngx_int_t  ngx_xnap_wbuf_kv_str(ngx_xnap_wbuf_t *wb, const char *name,
-            const void *val, size_t len);
-ngx_int_t  ngx_xnap_wbuf_kv_uint(ngx_xnap_wbuf_t *wb, const char *name,
-            uint64_t v);
-ngx_int_t  ngx_xnap_wbuf_kv_bool(ngx_xnap_wbuf_t *wb, const char *name,
-            unsigned v);
+ngx_int_t  ngx_xnap_wbuf_grow(ngx_xnap_wbuf_t *wb, size_t n);
 ngx_int_t  ngx_xnap_wbuf_kv_ip(ngx_xnap_wbuf_t *wb, const char *name,
             struct sockaddr *sa);
+ngx_int_t  ngx_xnap_wbuf_kvl_open(ngx_xnap_wbuf_t *wb, const char *name,
+            size_t *off);
+ngx_int_t  ngx_xnap_wbuf_kvl_close(ngx_xnap_wbuf_t *wb, size_t off);
 
 uint64_t   ngx_xnap_rbuf_varint(ngx_xnap_rbuf_t *rb);
 int64_t    ngx_xnap_rbuf_svarint(ngx_xnap_rbuf_t *rb);
@@ -418,6 +412,156 @@ ngx_uint_t ngx_xnap_action(ngx_str_t *a);
 ngx_str_t *ngx_xnap_action_name(ngx_uint_t act);
 
 size_t     ngx_xnap_varint_len(uint64_t v);
+
+/*
+ * The writers are inline: a NOTIFY is dozens of writes of a few bytes,
+ * and most names are literals, so a compiler folds their lengths and
+ * copies.  Each asks for room once, for all it writes at the longest
+ * varints: up to XNAP_KV_OVERHEAD bytes more than it then uses, which
+ * the NOTIFY bounds leave free.
+ */
+
+#define XNAP_VARINT_MAX         10
+
+/* around a name and its STR value: two lengths and the type byte */
+#define XNAP_KV_OVERHEAD        (2 * XNAP_VARINT_MAX + 1)
+
+
+static ngx_inline ngx_int_t
+ngx_xnap_wbuf_ensure(ngx_xnap_wbuf_t *wb, size_t n)
+{
+    if (!wb->err && (size_t) (wb->end - wb->pos) >= n) {
+        return NGX_OK;
+    }
+
+    return ngx_xnap_wbuf_grow(wb, n);
+}
+
+
+/* v at p, where the caller has XNAP_VARINT_MAX bytes of room */
+static ngx_inline u_char *
+xnap_enc_varint(u_char *p, uint64_t v)
+{
+    while (v >= 0x80) {
+        *p++ = (u_char) (v | 0x80);
+        v >>= 7;
+    }
+
+    *p++ = (u_char) v;
+
+    return p;
+}
+
+
+static ngx_inline ngx_int_t
+ngx_xnap_wbuf_u8(ngx_xnap_wbuf_t *wb, u_char b)
+{
+    if (ngx_xnap_wbuf_ensure(wb, 1) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
+    *wb->pos++ = b;
+
+    return NGX_OK;
+}
+
+
+static ngx_inline ngx_int_t
+ngx_xnap_wbuf_bytes(ngx_xnap_wbuf_t *wb, const void *p, size_t n)
+{
+    /* empty fields often have data == NULL; memcpy(NULL, 0) is UB */
+    if (n == 0) {
+        return NGX_OK;
+    }
+
+    if (ngx_xnap_wbuf_ensure(wb, n) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
+    wb->pos = ngx_cpymem(wb->pos, p, n);
+
+    return NGX_OK;
+}
+
+
+static ngx_inline ngx_int_t
+ngx_xnap_wbuf_varint(ngx_xnap_wbuf_t *wb, uint64_t v)
+{
+    if (ngx_xnap_wbuf_ensure(wb, XNAP_VARINT_MAX) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
+    wb->pos = xnap_enc_varint(wb->pos, v);
+
+    return NGX_OK;
+}
+
+
+static ngx_inline ngx_int_t
+ngx_xnap_wbuf_kv_name(ngx_xnap_wbuf_t *wb, const char *name)
+{
+    size_t  len = ngx_strlen(name);
+
+    if (ngx_xnap_wbuf_ensure(wb, XNAP_VARINT_MAX + len) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
+    wb->pos = xnap_enc_varint(wb->pos, len);
+    wb->pos = ngx_cpymem(wb->pos, name, len);
+
+    return NGX_OK;
+}
+
+
+static ngx_inline ngx_int_t
+ngx_xnap_wbuf_kv_str(ngx_xnap_wbuf_t *wb, const char *name,
+    const void *val, size_t len)
+{
+    u_char  *p;
+    size_t   nlen = ngx_strlen(name);
+
+    if (ngx_xnap_wbuf_ensure(wb, XNAP_KV_OVERHEAD + nlen + len) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
+    p = xnap_enc_varint(wb->pos, nlen);
+    p = ngx_cpymem(p, name, nlen);
+    *p++ = XNAP_VT_STR;
+    p = xnap_enc_varint(p, len);
+
+    /* as in wbuf_bytes: val may be NULL */
+    wb->pos = len ? ngx_cpymem(p, val, len) : p;
+
+    return NGX_OK;
+}
+
+
+static ngx_inline ngx_int_t
+ngx_xnap_wbuf_kv_uint(ngx_xnap_wbuf_t *wb, const char *name, uint64_t v)
+{
+    if (ngx_xnap_wbuf_kv_name(wb, name) != NGX_OK
+        || ngx_xnap_wbuf_ensure(wb, 1 + XNAP_VARINT_MAX) != NGX_OK)
+    {
+        return NGX_ERROR;
+    }
+
+    *wb->pos++ = XNAP_VT_UINT64;
+    wb->pos = xnap_enc_varint(wb->pos, v);
+
+    return NGX_OK;
+}
+
+
+static ngx_inline ngx_int_t
+ngx_xnap_wbuf_kv_bool(ngx_xnap_wbuf_t *wb, const char *name, unsigned v)
+{
+    if (ngx_xnap_wbuf_kv_name(wb, name) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
+    return ngx_xnap_wbuf_u8(wb, v ? XNAP_VT_TRUE : XNAP_VT_FALSE);
+}
+
 
 /* ---------- structures ---------- */
 
@@ -1279,10 +1423,12 @@ size_t      ngx_http_xngin_headers_bound(ngx_list_t *list,
                 ngx_http_xngin_loc_conf_t *lcf, ngx_uint_t coding);
 unsigned    ngx_http_xngin_hdr_pass(ngx_http_xngin_loc_conf_t *lcf,
                 ngx_str_t *key);
-ngx_int_t   ngx_http_xngin_emit_headers(ngx_xnap_wbuf_t *wb,
-                const char *kvl_name, ngx_list_t *list,
-                ngx_http_xngin_loc_conf_t *lcf, ngx_uint_t coding,
-                const u_char *skip);
+ngx_int_t   ngx_http_xngin_emit_headers(ngx_http_request_t *r,
+                ngx_xnap_wbuf_t *wb, const char *kvl_name,
+                ngx_list_t *list, ngx_http_xngin_loc_conf_t *lcf,
+                ngx_uint_t coding, const u_char *skip);
+void        ngx_http_xngin_emit_version(ngx_http_request_t *r,
+                ngx_xnap_wbuf_t *wb);
 ngx_int_t   ngx_http_xngin_vars_prepare(ngx_http_request_t *r,
                 ngx_http_xngin_ctx_t *ctx);
 ngx_int_t   ngx_http_xngin_emit_vars(ngx_http_request_t *r,

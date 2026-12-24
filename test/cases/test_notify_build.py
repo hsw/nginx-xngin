@@ -1,7 +1,9 @@
 """The http-request NOTIFY as the agent decodes it: xngin_var values
 too big for the precomputed NOTIFY size, the uri of a request that
-reached its xngin location by an internal redirect, and the address
-fields of an IPv6 client (in the http-response NOTIFY too).
+reached its xngin location by an internal redirect, the address
+fields of an IPv6 client (in the http-response NOTIFY too), the
+encoding of the "headers" and "vars" KVLs around the sizes where their
+length takes a byte more, and the http-version.
 
 The stub keeps only the last NOTIFY it decoded (last_notify), the
 last http-request one (last_request) and the last http-response one
@@ -9,12 +11,15 @@ last http-request one (last_request) and the last http-response one
 http-response NOTIFY after the http-request one.
 """
 
+import http.client
+import re
 import socket
 
 import pytest
 
 import stacklib
 import xnap
+from frame_agent import FrameAgent, conn_status, verdict
 
 ALLOW = {"default": {"action": "allow"}, "rules": []}
 
@@ -192,3 +197,152 @@ def test_ipv6_client_addresses(stack):
     # the http-response NOTIFY is the last one the stub decoded
     assert st["last_addr_types"]["src-ip"] == xnap.VT_IPV6, st
     assert "dst-ip" not in st["last_addr_types"], st
+
+
+# ---- the length of a KVL ----
+
+class AllowAgent(FrameAgent):
+    """allows every request; its NOTIFY frames are in conns[0].frames"""
+
+    def on_frame(self, conn, fr):
+        if fr.type == xnap.FT_NOTIFY:
+            conn.send(verdict(fr.sid, "allow"))
+
+    def notify(self, uri):
+        """the NOTIFY frame of the one request for uri"""
+        (fr,) = [fr for fr in self.conns[0].frames
+                 if fr.type == xnap.FT_NOTIFY
+                 and dict(fr.notify_msg()[1])["uri"] == uri]
+        return fr
+
+
+@pytest.fixture
+def allow_agent():
+    a = AllowAgent()
+    yield a
+    a.stop()
+
+
+def _kvl_stack(stack, agent, extra="", **kw):
+    s = stack(agents_rules=[ALLOW],
+              loc_blocks="location /kv/ { xngin_enable on; "
+                         "xngin_group kv; xngin_timeout 5s; "
+                         f"xngin_fail close; {extra} "
+                         "proxy_pass http://backend; }\n",
+              extra_groups={"kv": [agent.addr]}, **kw).start()
+    c = stacklib.poll(lambda: conn_status(s, "kv", agent),
+                      lambda c: c["ready"], 5)
+    assert c["ready"], c
+    return s
+
+
+def _get(c, target, headers):
+    """GET on the keep-alive connection c with these headers only"""
+    c.putrequest("GET", target, skip_host=True, skip_accept_encoding=True)
+    for k, v in headers:
+        c.putheader(k, v)
+    c.endheaders()
+    r = c.getresponse()
+    r.read()
+    return r.status
+
+
+def _size(entries):
+    """the KVL payload length of these entries"""
+    return sum(len(xnap.enc_kv(k, v)) for k, v in entries)
+
+
+def _headers(size):
+    """request headers whose KVL payload is `size` bytes long"""
+    out = [("Host", "x")]
+    while size - _size(out) > 8000:
+        out.append((f"X-Pad{len(out)}", "p" * 5000))
+    k = f"X-Pad{len(out)}"
+    rest = size - _size(out)
+    n = next(n for n in range(rest) if _size([(k, "p" * n)]) == rest)
+    return out + [(k, "p" * n)]
+
+
+def _lower(headers):
+    return [(k.lower(), v) for k, v in headers]
+
+
+def _check_kvl(fr, name, want):
+    """the NOTIFY's KVL `name` has these entries, in the bytes the
+    reference codec writes: the shortest length, no gap, no cut"""
+    assert dict(fr.notify_msg()[1])[name] == want
+    assert xnap.enc_kv(name, want) in fr.payload
+
+
+@pytest.mark.parametrize("size", [126, 127, 128, 129, 1000])
+def test_headers_kvl_length(stack, allow_agent, size):
+    """the engine writes the entries first and their length after them,
+    into two bytes it left free; a payload under 128 bytes has a length
+    of one"""
+    s = _kvl_stack(stack, allow_agent)
+    headers = _headers(size)
+    assert _size(headers) == size
+    c = http.client.HTTPConnection("127.0.0.1", s.listen_port, timeout=5)
+    # twice: the second one overwrites a recycled send buffer
+    for uri in ("/kv/a", "/kv/b"):
+        assert _get(c, uri, headers) == 200
+        _check_kvl(allow_agent.notify(uri), "headers", _lower(headers))
+    c.close()
+
+
+@pytest.mark.parametrize("size", [126, 127, 128, 129])
+def test_vars_kvl_length(stack, allow_agent, size):
+    """the same for "vars", with an entry after the one that grows"""
+    s = _kvl_stack(stack, allow_agent,
+                   'xngin_var v "$arg_v"; xngin_var end "e";')
+    rest = size - _size([("v", ""), ("end", "e")])
+    want = [("v", "p" * rest), ("end", "e")]
+    assert _size(want) == size
+    uri = "/kv/x?v=" + "p" * rest
+    assert s.request(uri)[0] == 200
+    _check_kvl(allow_agent.notify(uri), "vars", want)
+
+
+@pytest.mark.parametrize("size", [16383, 16384])
+def test_headers_kvl_length_over_the_frame_cap(stack, allow_agent, size):
+    """a length of three bytes (a payload from 16 KiB on) never fits a
+    frame, but the frame's size is in the log: what the reference codec
+    makes of the last request's NOTIFY with these headers in it"""
+    s = _kvl_stack(stack, allow_agent, "xngin_head_uninspectable pass;",
+                   loglevel="info")
+    small, big = _headers(200), _headers(size)
+    assert _size(big) == size
+    c = http.client.HTTPConnection("127.0.0.1", s.listen_port, timeout=5)
+    assert _get(c, "/kv/a", small) == 200
+    assert _get(c, "/kv/b", big) == 200
+    c.close()
+
+    fr = allow_agent.notify("/kv/a")
+    _check_kvl(fr, "headers", _lower(small))
+    want = (xnap.frame_len(fr.sid, 0, len(fr.payload))
+            - len(xnap.enc_kv("headers", _lower(small)))
+            + len(xnap.enc_kv("headers", _lower(big))))
+    got = re.findall(r"request NOTIFY frame of (\d+) bytes is over",
+                     s.error_log())
+    assert got == [str(want)], (got, want)
+
+
+@pytest.mark.parametrize("line,want", [
+    ("GET /kv/v", "0.9"), ("GET /kv/v HTTP/1.0", "1.0"),
+    ("GET /kv/v HTTP/1.1", "1.1"), ("GET /kv/v HTTP/1.2", "1.2")],
+    ids=["0.9", "1.0", "1.1", "1.2"])
+def test_http_version(stack, allow_agent, line, want):
+    """each version nginx takes on an HTTP/1 connection; HTTP/2's is in
+    test_integration.py. A request without headers has an empty KVL"""
+    s = _kvl_stack(stack, allow_agent)
+    headers = ([("Host", "x"), ("Connection", "close")]
+               if want > "1.0" else [])
+    with socket.create_connection(("127.0.0.1", s.listen_port), 5) as c:
+        c.sendall((line + "\r\n" + "".join(f"{k}: {v}\r\n"
+                                         for k, v in headers)
+                   + ("\r\n" if want != "0.9" else "")).encode())
+        while c.recv(65536):
+            pass
+    fr = allow_agent.notify("/kv/v")
+    assert dict(fr.notify_msg()[1])["http-version"] == want
+    _check_kvl(fr, "headers", _lower(headers))

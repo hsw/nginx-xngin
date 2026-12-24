@@ -4298,7 +4298,6 @@ ngx_http_xngin_resp_notify(ngx_http_request_t *r,
 {
     ngx_http_xngin_loc_conf_t *lcf;
     ngx_str_t                  msg = ngx_string("http-response");
-    u_char                     vbuf[8], *v;
 
     lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
 
@@ -4315,11 +4314,7 @@ ngx_http_xngin_resp_notify(ngx_http_request_t *r,
     ngx_xnap_wbuf_u8(wb, XNAP_VT_UINT32);
     ngx_xnap_wbuf_varint(wb, r->headers_out.status);
 
-    v = ngx_snprintf(vbuf, sizeof(vbuf), "%d.%d",
-                     (int) (r->http_version / 1000),
-                     (int) (r->http_version % 1000));
-    ngx_xnap_wbuf_kv_str(wb, "http-version", vbuf, v - vbuf);
-
+    ngx_http_xngin_emit_version(r, wb);
     ngx_xnap_wbuf_kv_str(wb, "method",
                        r->method_name.data, r->method_name.len);
     ngx_xnap_wbuf_kv_str(wb, "uri", r->unparsed_uri.data,
@@ -4336,8 +4331,9 @@ ngx_http_xngin_resp_notify(ngx_http_request_t *r,
     /* response headers as a filtered KVL; content-encoding bypasses
        the filters, as in the request NOTIFY "headers" under body
        inspection */
-    if (ngx_http_xngin_emit_headers(wb, "headers", &r->headers_out.headers,
-                                    lcf, 1, NULL) != NGX_OK)
+    if (ngx_http_xngin_emit_headers(r, wb, "headers",
+                                    &r->headers_out.headers, lcf, 1, NULL)
+        != NGX_OK)
     {
         return NGX_ERROR;
     }
@@ -4361,7 +4357,7 @@ ngx_http_xngin_resp_notify(ngx_http_request_t *r,
        agent correlate this response with the caller — optional bulk,
        first to go when the frame is over the negotiated cap */
     if (!slim
-        && ngx_http_xngin_emit_headers(wb, "req-headers",
+        && ngx_http_xngin_emit_headers(r, wb, "req-headers",
                                        &r->headers_in.headers, lcf, 0,
                                        NULL)
            != NGX_OK)

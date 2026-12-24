@@ -119,10 +119,14 @@ ngx_http_xngin_hdr_is(ngx_str_t *key, ngx_str_t *name)
    frames carry the coded bytes and the agent decodes them by it, so a
    filter hiding it would make the agent inspect compressed bytes as
    plaintext */
-static unsigned
+static ngx_inline unsigned
 ngx_http_xngin_hdr_emit(ngx_http_xngin_loc_conf_t *lcf, ngx_str_t *key,
     ngx_uint_t coding)
 {
+    if (lcf->hdr_include == NULL && lcf->hdr_exclude == NULL) {
+        return 1;
+    }
+
     if (coding && ngx_http_xngin_hdr_is(key, &ngx_http_xngin_content_encoding))
     {
         return 1;
@@ -193,51 +197,32 @@ ngx_http_xngin_trim_candidate(ngx_http_xngin_loc_conf_t *lcf,
 }
 
 
-/* shared two-pass KVL header emitter (http-request "headers" and
-   http-response "headers"/"req-headers"): exact payload length first,
-   then entries straight into wb — no staging buffer, no copy.  "skip"
-   (xngin_head_uninspectable trim, http-request "headers" only; NULL
-   everywhere else) leaves out the list elements it marks, indexed in
-   list order over every element */
+/* shared KVL header emitter (http-request "headers" and http-response
+   "headers"/"req-headers"): one pass straight into wb, no staging
+   buffer.  "skip" (xngin_head_uninspectable trim, http-request
+   "headers" only; NULL everywhere else) leaves out the list elements
+   it marks, indexed in list order over every element */
 ngx_int_t
-ngx_http_xngin_emit_headers(ngx_xnap_wbuf_t *wb, const char *kvl_name,
-    ngx_list_t *list, ngx_http_xngin_loc_conf_t *lcf, ngx_uint_t coding,
-    const u_char *skip)
+ngx_http_xngin_emit_headers(ngx_http_request_t *r, ngx_xnap_wbuf_t *wb,
+    const char *kvl_name, ngx_list_t *list, ngx_http_xngin_loc_conf_t *lcf,
+    ngx_uint_t coding, const u_char *skip)
 {
+    u_char           *p;
+    size_t            off;
+    ngx_uint_t        i, n, lowered;
     ngx_list_part_t  *part;
     ngx_table_elt_t  *h;
-    ngx_uint_t        i, n;
-    size_t            kvl_len = 0;
 
-    part = &list->part;
-    h = part->elts;
-
-    for (i = 0, n = 0; ; i++, n++) {
-        if (i >= part->nelts) {
-            if (part->next == NULL) {
-                break;
-            }
-            part = part->next;
-            h = part->elts;
-            i = 0;
-        }
-
-        if ((skip && skip[n])
-            || !ngx_http_xngin_hdr_sent(lcf, &h[i], coding))
-        {
-            continue;
-        }
-
-        kvl_len += ngx_http_xngin_hdr_entry_len(&h[i]);
-    }
-
-    if (ngx_xnap_wbuf_kv_name(wb, kvl_name) != NGX_OK
-        || ngx_xnap_wbuf_u8(wb, XNAP_VT_KVL) != NGX_OK
-        || ngx_xnap_wbuf_varint(wb, kvl_len) != NGX_OK)
-    {
+    if (ngx_xnap_wbuf_kvl_open(wb, kvl_name, &off) != NGX_OK) {
         return NGX_ERROR;
     }
 
+    /* a request header has its lower-cased name in lowcase_key (nginx's
+       proxy_pass looks each one up by it).  In headers_out the field is
+       garbage in entries nginx creates itself (ETag, Location,
+       WWW-Authenticate, ...): it does not set it */
+    lowered = (list == &r->headers_in.headers);
+
     part = &list->part;
     h = part->elts;
 
@@ -257,28 +242,32 @@ ngx_http_xngin_emit_headers(ngx_xnap_wbuf_t *wb, const char *kvl_name,
             continue;
         }
 
-        /* lowcase_key is not set on headers_out entries nginx creates
-           itself (ETag, WWW-Authenticate, ...): lower-case key in place */
-        if (ngx_xnap_wbuf_varint(wb, h[i].key.len) != NGX_OK
-            || ngx_xnap_wbuf_bytes(wb, h[i].key.data, h[i].key.len)
-               != NGX_OK)
+        if (ngx_xnap_wbuf_ensure(wb, XNAP_KV_OVERHEAD
+                                     + h[i].key.len + h[i].value.len)
+            != NGX_OK)
         {
             return NGX_ERROR;
         }
 
-        ngx_strlow(wb->pos - h[i].key.len, wb->pos - h[i].key.len,
-                   h[i].key.len);
+        p = xnap_enc_varint(wb->pos, h[i].key.len);
 
-        if (ngx_xnap_wbuf_u8(wb, XNAP_VT_STR) != NGX_OK
-            || ngx_xnap_wbuf_varint(wb, h[i].value.len) != NGX_OK
-            || ngx_xnap_wbuf_bytes(wb, h[i].value.data, h[i].value.len)
-               != NGX_OK)
-        {
-            return NGX_ERROR;
+        if (lowered && h[i].lowcase_key) {
+            p = ngx_cpymem(p, h[i].lowcase_key, h[i].key.len);
+
+        } else {
+            ngx_strlow(p, h[i].key.data, h[i].key.len);
+            p += h[i].key.len;
         }
+
+        *p++ = XNAP_VT_STR;
+        p = xnap_enc_varint(p, h[i].value.len);
+
+        /* an empty value may have data == NULL */
+        wb->pos = h[i].value.len
+                  ? ngx_cpymem(p, h[i].value.data, h[i].value.len) : p;
     }
 
-    return NGX_OK;
+    return ngx_xnap_wbuf_kvl_close(wb, off);
 }
 
 
@@ -330,7 +319,7 @@ ngx_http_xngin_emit_vars(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
     ngx_http_xngin_named_cv_t *v;
     ngx_str_t                 *vals;
     ngx_uint_t                 i;
-    size_t                     kvl_len = 0;
+    size_t                     off;
 
     if (lcf->vars == NULL || lcf->vars->nelts == 0) {
         return NGX_OK;
@@ -343,19 +332,11 @@ ngx_http_xngin_emit_vars(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
         return NGX_ERROR;
     }
 
-    v = lcf->vars->elts;
-
-    for (i = 0; i < lcf->vars->nelts; i++) {
-        kvl_len += ngx_xnap_varint_len(v[i].name.len) + v[i].name.len
-                   + 1 + ngx_xnap_varint_len(vals[i].len) + vals[i].len;
-    }
-
-    if (ngx_xnap_wbuf_kv_name(wb, "vars") != NGX_OK
-        || ngx_xnap_wbuf_u8(wb, XNAP_VT_KVL) != NGX_OK
-        || ngx_xnap_wbuf_varint(wb, kvl_len) != NGX_OK)
-    {
+    if (ngx_xnap_wbuf_kvl_open(wb, "vars", &off) != NGX_OK) {
         return NGX_ERROR;
     }
+
+    v = lcf->vars->elts;
 
     for (i = 0; i < lcf->vars->nelts; i++) {
         if (ngx_xnap_wbuf_varint(wb, v[i].name.len) != NGX_OK
@@ -363,15 +344,14 @@ ngx_http_xngin_emit_vars(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
                != NGX_OK
             || ngx_xnap_wbuf_u8(wb, XNAP_VT_STR) != NGX_OK
             || ngx_xnap_wbuf_varint(wb, vals[i].len) != NGX_OK
-            || (vals[i].len
-                && ngx_xnap_wbuf_bytes(wb, vals[i].data, vals[i].len)
-                   != NGX_OK))
+            || ngx_xnap_wbuf_bytes(wb, vals[i].data, vals[i].len)
+               != NGX_OK)
         {
             return NGX_ERROR;
         }
     }
 
-    return NGX_OK;
+    return ngx_xnap_wbuf_kvl_close(wb, off);
 }
 
 
@@ -408,6 +388,33 @@ ngx_http_xngin_routed_host(ngx_http_request_t *r, ngx_str_t *host)
 
     cscf = ngx_http_get_module_srv_conf(r, ngx_http_core_module);
     *host = cscf->server_name;
+}
+
+
+/* http-version: http_major/minor are 0/0 on h2/h3; http_version
+   carries the real version (1000/1001/2000/3000/9).  The two that make
+   up most traffic skip the formatter */
+void
+ngx_http_xngin_emit_version(ngx_http_request_t *r, ngx_xnap_wbuf_t *wb)
+{
+    u_char  buf[8], *p;
+
+    switch (r->http_version) {
+
+    case NGX_HTTP_VERSION_11:
+        ngx_xnap_wbuf_kv_str(wb, "http-version", "1.1", 3);
+        return;
+
+    case NGX_HTTP_VERSION_20:
+        ngx_xnap_wbuf_kv_str(wb, "http-version", "2.0", 3);
+        return;
+    }
+
+    p = ngx_snprintf(buf, sizeof(buf), "%d.%d",
+                     (int) (r->http_version / 1000),
+                     (int) (r->http_version % 1000));
+
+    ngx_xnap_wbuf_kv_str(wb, "http-version", buf, p - buf);
 }
 
 
@@ -504,21 +511,14 @@ ngx_http_xngin_build_notify(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
                            r->unparsed_uri.len);
     }
 
-    /* http-version — http_major/minor are 0/0 on h2/h3; http_version
-       carries the real version (1000/1001/2000/3000/9) */
-    {
-        u_char vbuf[8];
-        u_char *v = ngx_snprintf(vbuf, sizeof(vbuf), "%d.%d",
-                                 (int) (r->http_version / 1000),
-                                 (int) (r->http_version % 1000));
-        ngx_xnap_wbuf_kv_str(wb, "http-version", vbuf, v - vbuf);
-    }
+    ngx_http_xngin_emit_version(r, wb);
 
     /* request headers as a filtered KVL (content-encoding exemption:
        req_hdr_coding); under xngin_head_uninspectable trim without the
        entries head_trim dropped, flagged and named */
-    if (ngx_http_xngin_emit_headers(wb, "headers", &r->headers_in.headers,
-                                    lcf, ngx_http_xngin_req_hdr_coding(lcf),
+    if (ngx_http_xngin_emit_headers(r, wb, "headers",
+                                    &r->headers_in.headers, lcf,
+                                    ngx_http_xngin_req_hdr_coding(lcf),
                                     trim ? trim->skip : NULL)
         != NGX_OK)
     {
