@@ -796,6 +796,8 @@ def test_check_config_errors(tmp_path, sock_dir, leak_watch_bin):
                         (f"{nodir}/.", "No such file or directory"),
                         (f"{nodir}/./", "No such file or directory"),
                         (f"{nodir}/..", "No such file or directory"),
+                        # a line break does not split the message
+                        (f"{nodir}/e\r\nv", "No such file or directory"),
                         (dot_link, "No such file or directory"),
                         (f"{pm}/.", "Not a directory"),
                         (f"{tmp_path}/.", "Is a directory"),
@@ -806,7 +808,8 @@ def test_check_config_errors(tmp_path, sock_dir, leak_watch_bin):
             assert (start.returncode, r.returncode, r.stdout) == \
                 (1, 1, ""), (p, start.stderr, r.stderr)
             assert r.stderr == start.stderr, (p, start.stderr, r.stderr)
-            assert r.stderr.startswith(f"leak_watch: {p}: ") and \
+            shown = str(p).replace("\r\n", r"\r\n")
+            assert r.stderr.startswith(f"leak_watch: {shown}: ") and \
                 want in r.stderr, (p, r.stderr)
         assert not nodir.exists()
         assert not (sock_dir / "ev-missing").exists()

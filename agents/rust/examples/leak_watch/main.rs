@@ -431,7 +431,7 @@ fn check_config(o: &Opts) -> ! {
         Address::File(path) => match check_events(path) {
             Ok(true) => "; events: a FIFO, a start waits for a reader",
             Ok(false) => "",
-            Err(e) => fail(&format!("{path}: {e}")),
+            Err(e) => fail(&format!("{}: {e}", events::shown(path))),
         },
     };
     let searcher = match (m.list_kind(), m.is_packed()) {

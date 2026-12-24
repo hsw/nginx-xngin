@@ -555,8 +555,9 @@ fn messages_name_no_agent() {
         };
         let mut w = writer(c);
         w.write_all(b"stuck\n").unwrap();
-        events::reopen(&mut w, d.join("missing/ev").to_str().unwrap());
-        events::reopen(&mut w, d.join("ev").to_str().unwrap());
+        // a line break in the path does not split the line
+        events::reopen(&mut w, d.join("missing/e\nv").to_str().unwrap());
+        events::reopen(&mut w, d.join("e\r\nv").to_str().unwrap());
         // only the first failed write is said
         events::write_failed(std::io::Error::other("disk full"));
         // a failing put counts too, and does not panic
@@ -573,9 +574,13 @@ fn messages_name_no_agent() {
     let err = child_stderr("messages_name_no_agent", &d);
     let d_s = d.display();
     let want = [
-        format!("reopen {d_s}/missing/ev: No such file or directory (os error 2); still writing to the old file"),
+        format!(
+            r"reopen {d_s}/missing/e\nv: No such file or directory (os error 2); still writing to the old file"
+        ),
         "event write failed: refused (further failures are counted)".to_string(),
-        format!("reopen {d_s}/ev: the old file's buffered events did not flush; writing them to the new file"),
+        format!(
+            r"reopen {d_s}/e\r\nv: the old file's buffered events did not flush; writing them to the new file"
+        ),
     ];
     assert_eq!(err, want);
     std::fs::remove_dir_all(&d).unwrap();
@@ -696,6 +701,7 @@ fn a_bad_address_is_refused() {
         "unix:",
         "unix:ev.sock",
         "unix:./ev.sock",
+        "unix:ev\r\n.sock",
         &long,
         "tcp:",
         "tcp:127.0.0.1:5170",
@@ -703,7 +709,10 @@ fn a_bad_address_is_refused() {
         "tls:localhost:5170",
     ] {
         let e = events::address(a).unwrap_err();
-        let why = e.strip_prefix(&format!("{a}: ")).expect("ADDRESS: reason");
+        let shown = a.replace("\r\n", r"\r\n");
+        let why = e
+            .strip_prefix(&format!("{shown}: "))
+            .expect("ADDRESS: reason");
         assert!(!why.is_empty() && !why.contains('\n'), "{e}");
     }
 }
@@ -917,7 +926,9 @@ fn socket_messages() {
         return fail_and_recover(&p);
     }
     let s = Sock::new();
-    let err = child_stderr("socket_messages", &s.0);
+    // a line break in the path does not split the lines
+    let err = child_stderr("socket_messages", &s.0.with_file_name("s\r\n1"));
+    let shown = format!(r"{}\r\n1", s.0.display());
     let refused = format!("{}; events wait in the queue", refused());
     let mut want = vec![
         "No such file or directory (os error 2); events wait in the queue",
@@ -933,7 +944,7 @@ fn socket_messages() {
     }
     let want: Vec<String> = want
         .iter()
-        .map(|w| format!("event socket {}: {w}", s.0.display()))
+        .map(|w| format!("event socket {shown}: {w}"))
         .collect();
     assert_eq!(err, want);
 }

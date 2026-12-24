@@ -31,6 +31,12 @@ macro_rules! say {
     }};
 }
 
+/// `path` as the messages here name it: a line break in it would split
+/// the line.
+pub fn shown(path: &str) -> String {
+    path.replace('\n', "\\n").replace('\r', "\\r")
+}
+
 /// Failed event write and flush attempts (disk full, closed pipe, ...):
 /// attempts, not lost events, since a failed flush may leave bytes
 /// buffered that a later flush writes. A SIGHUP moves them to the new
@@ -182,7 +188,7 @@ pub fn reopen(w: &mut Writer, path: &str) {
     let f = match open_events(path) {
         Ok(f) => f,
         Err(e) => {
-            say!("reopen {path}: {e}; still writing to the old file");
+            say!("reopen {}: {e}; still writing to the old file", shown(path));
             return;
         }
     };
@@ -198,7 +204,10 @@ pub fn reopen(w: &mut Writer, path: &str) {
     let old = std::mem::replace(w, BufWriter::new(new));
     if let Err(e) = flushed {
         write_failed(e);
-        say!("reopen {path}: the old file's buffered events did not flush; writing them to the new file");
+        say!(
+            "reopen {}: the old file's buffered events did not flush; writing them to the new file",
+            shown(path)
+        );
         // into_parts: dropping the old BufWriter would try its file once
         // more, uncounted
         let left = old.into_parts().1.unwrap_or_else(|p| p.into_inner());
@@ -229,7 +238,7 @@ pub enum Address {
 /// front makes a file of any such name. The error, `ADDRESS: reason`, is
 /// a bad command line: such a value can never work.
 pub fn address(events: &str) -> Result<Address, String> {
-    let bad = |why: &str| Err(format!("{events}: {why}"));
+    let bad = |why: &str| Err(format!("{}: {why}", shown(events)));
     if events == "-" {
         return Ok(Address::Stdout);
     }
@@ -286,7 +295,7 @@ pub fn open(events: &Address) -> Result<Output, String> {
                 out: file_sink(f, path, None),
                 path: Some(path.clone()),
             }),
-            Err(e) => Err(format!("{path}: {e}")),
+            Err(e) => Err(format!("{}: {e}", shown(path))),
         },
         Address::Unix(path) => Ok(Output::Socket {
             path: path.clone(),
@@ -396,7 +405,8 @@ impl LinkState<'_> {
         WRITE_ERRORS.fetch_add(1, Relaxed);
         let e = e.to_string();
         if self.said.as_ref() != Some(&e) {
-            say!("event socket {}: {e}; events wait in the queue", self.path);
+            let path = shown(self.path);
+            say!("event socket {path}: {e}; events wait in the queue");
             self.said = Some(e);
         }
     }
@@ -407,7 +417,7 @@ impl LinkState<'_> {
     /// line first still gets them, at most once per `pause`.
     fn works(&mut self) {
         if self.said.take().is_some() {
-            say!("event socket {}: connected", self.path);
+            say!("event socket {}: connected", shown(self.path));
         }
     }
 }
