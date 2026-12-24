@@ -1,19 +1,23 @@
-//! The event log of an agent (`--events PATH|-`): one JSON line per
-//! event, written by a thread of its own ([`start_writer`]), reopened
-//! on SIGHUP ([`REOPEN`], [`reopen`]). Not an example of its own: an
-//! agent includes this file with `#[path]`.
+//! The event log of an agent (`--events PATH|unix:PATH|-`, see
+//! [`address`]): one JSON line per event, written by a thread of its own
+//! ([`start_writer`]) to a file, stdout or a unix socket. Not an example
+//! of its own: an agent includes this file with `#[path]`.
 //!
-//! Each line and its newline go out in one write ([`put`]). A line a
-//! failed write cut short is ended before the next one ([`Sink`]), so it
-//! never runs into it, also when a SIGHUP reopens the path, carried
-//! bytes included, or a start finds the file cut ([`file_sink`],
-//! [`reopen`]).
+//! Each line and its newline go out in one write ([`put`]). A file is
+//! reopened on SIGHUP ([`REOPEN`], [`reopen`]). A line a failed write cut
+//! short is ended before the next one ([`Sink`]), so it never runs into
+//! it, also when a SIGHUP reopens the path, carried bytes included, or a
+//! start finds the file cut ([`file_sink`], [`reopen`]). A lost
+//! connection to a socket is made again, and the line that failed is
+//! sent again whole ([`write_socket`]).
 //!
-//! What goes to stderr from here names no agent.
+//! What goes to stderr from here names no agent and holds no part of an
+//! event.
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::net::{SocketAddr, UnixStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::Duration;
@@ -30,7 +34,8 @@ macro_rules! say {
 /// Failed event write and flush attempts (disk full, closed pipe, ...):
 /// attempts, not lost events, since a failed flush may leave bytes
 /// buffered that a later flush writes. A SIGHUP moves them to the new
-/// file; at a stop the last flush is the last try.
+/// file; at a stop the last flush is the last try. For a socket, failed
+/// connects and writes: the line is sent again after each.
 pub static WRITE_ERRORS: AtomicU64 = AtomicU64::new(0);
 
 /// Count a failed event write; the first failure is reported.
@@ -144,11 +149,13 @@ fn open_events(path: &str) -> std::io::Result<File> {
         .open(path)
 }
 
-/// Events the writer has handed to the output in a batch it finished
-/// (or failed to: see [`WRITE_ERRORS`]).
+/// Events the writer has handed to the output: for a file in a batch it
+/// finished (or failed to: see [`WRITE_ERRORS`]), for a socket each line
+/// once it was written whole.
 pub static WRITTEN: AtomicU64 = AtomicU64::new(0);
 
-/// Set on SIGHUP: the writer reopens --events.
+/// Set on SIGHUP: the writer reopens --events. A socket's writer does
+/// not look at it.
 pub static REOPEN: AtomicBool = AtomicBool::new(false);
 
 /// How often the idle writer looks at [`REOPEN`].
@@ -205,70 +212,202 @@ pub fn reopen(w: &mut Writer, path: &str) {
     }
 }
 
-/// Where the writer writes: `--events` opened, or stdout for `-`.
-pub struct Output {
-    out: Sink<Box<dyn Write + Send>>,
-    /// the path a SIGHUP reopens; None for stdout
-    path: Option<String>,
+/// What `--events` names.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Address {
+    /// `-`
+    Stdout,
+    /// `unix:PATH`: the path of a unix stream socket to connect to
+    Unix(String),
+    /// anything else: the path of a file
+    File(String),
 }
 
-/// Open `--events` as a start does: `-` is stdout (never reopened),
-/// anything else a file opened for appending (see [`open_events`]). The
-/// error is the line to fail the start with: `PATH: reason`.
-pub fn open(path: &str) -> Result<Output, String> {
-    if path == "-" {
-        return Ok(Output {
+/// Tell what `--events` names; opens and connects to nothing. A socket's
+/// path has to be absolute and fit a socket address. `tcp:` and `tls:`
+/// are refused, or the events would go to a file of that name. `./` in
+/// front makes a file of any such name. The error, `ADDRESS: reason`, is
+/// a bad command line: such a value can never work.
+pub fn address(events: &str) -> Result<Address, String> {
+    let bad = |why: &str| Err(format!("{events}: {why}"));
+    if events == "-" {
+        return Ok(Address::Stdout);
+    }
+    if events.starts_with("tcp:") || events.starts_with("tls:") {
+        return bad("not supported (a file of that name: put ./ in front)");
+    }
+    let Some(path) = events.strip_prefix("unix:") else {
+        return Ok(Address::File(events.into()));
+    };
+    if path.is_empty() {
+        return bad("no socket path");
+    }
+    if !path.starts_with('/') {
+        return bad("the socket path is not absolute");
+    }
+    match SocketAddr::from_pathname(path) {
+        Ok(_) => Ok(Address::Unix(path.into())),
+        // too long
+        Err(e) => bad(&e.to_string()),
+    }
+}
+
+/// Where the writer writes.
+pub enum Output {
+    /// a file opened, or stdout
+    File {
+        out: Sink<Box<dyn Write + Send>>,
+        /// the path a SIGHUP reopens; None for stdout
+        path: Option<String>,
+    },
+    /// a unix socket, which the writer connects to
+    Socket {
+        path: String,
+        /// the wait after a failed connect or write
+        pause: Duration,
+    },
+}
+
+/// The [`Output::Socket`] `pause` of [`open`].
+const RETRY_PAUSE: Duration = Duration::from_secs(1);
+
+/// Open `--events` as a start does: `-` is stdout (never reopened), a
+/// file is opened for appending (see [`open_events`]), a unix socket is
+/// left to the writer to connect to, so one that is not there yet is no
+/// error. The error is the line to fail the start with: `PATH: reason`.
+pub fn open(events: &Address) -> Result<Output, String> {
+    match events {
+        Address::Stdout => Ok(Output::File {
             out: Sink::new(Box::new(std::io::stdout())),
             path: None,
-        });
-    }
-    match open_events(path) {
-        Ok(f) => Ok(Output {
-            out: file_sink(f, path, None),
-            path: Some(path.to_string()),
         }),
-        Err(e) => Err(format!("{path}: {e}")),
+        Address::File(path) => match open_events(path) {
+            Ok(f) => Ok(Output::File {
+                out: file_sink(f, path, None),
+                path: Some(path.clone()),
+            }),
+            Err(e) => Err(format!("{path}: {e}")),
+        },
+        Address::Unix(path) => Ok(Output::Socket {
+            path: path.clone(),
+            pause: RETRY_PAUSE,
+        }),
     }
 }
 
 /// The writer thread: takes lines from `rx` until every sender is gone
-/// and the queue is drained, writes them to `out` in batches and
-/// reopens its path on [`REOPEN`].
+/// and the queue is drained, and writes them to `out`.
 pub fn start_writer(rx: Receiver<String>, out: Output) -> std::thread::JoinHandle<()> {
-    let Output { out, path } = out;
-    std::thread::spawn(move || {
-        let mut w: Writer = BufWriter::new(out);
-        loop {
-            match rx.recv_timeout(WRITER_TICK) {
-                Ok(line) => {
-                    put(&mut w, line);
-                    let mut n = 1;
-                    while n < WRITER_BATCH {
-                        let Ok(more) = rx.try_recv() else { break };
-                        put(&mut w, more);
-                        n += 1;
-                    }
-                    if let Err(e) = w.flush() {
-                        write_failed(e);
-                    }
-                    WRITTEN.fetch_add(n, Relaxed);
-                }
-                Err(RecvTimeoutError::Timeout) => {}
-                // every sender is gone: the queue is drained and flushed
-                Err(RecvTimeoutError::Disconnected) => break,
-            }
-            if REOPEN.swap(false, Relaxed) {
-                if let Some(p) = &path {
-                    reopen(&mut w, p);
-                }
-            }
-        }
-        // the last try for bytes an earlier flush left buffered, counted
-        // like any other; into_parts then drops them, where dropping the
-        // BufWriter would try once more uncounted
-        if let Err(e) = w.flush() {
-            write_failed(e);
-        }
-        drop(w.into_parts());
+    std::thread::spawn(move || match out {
+        Output::File { out, path } => write_file(rx, out, path),
+        Output::Socket { path, pause } => write_socket(rx, &path, pause),
     })
+}
+
+/// The writer of a file or stdout: writes in batches and reopens `path`
+/// on [`REOPEN`].
+fn write_file(rx: Receiver<String>, out: Sink<Box<dyn Write + Send>>, path: Option<String>) {
+    let mut w: Writer = BufWriter::new(out);
+    loop {
+        match rx.recv_timeout(WRITER_TICK) {
+            Ok(line) => {
+                put(&mut w, line);
+                let mut n = 1;
+                while n < WRITER_BATCH {
+                    let Ok(more) = rx.try_recv() else { break };
+                    put(&mut w, more);
+                    n += 1;
+                }
+                if let Err(e) = w.flush() {
+                    write_failed(e);
+                }
+                WRITTEN.fetch_add(n, Relaxed);
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            // every sender is gone: the queue is drained and flushed
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+        if REOPEN.swap(false, Relaxed) {
+            if let Some(p) = &path {
+                reopen(&mut w, p);
+            }
+        }
+    }
+    // the last try for bytes an earlier flush left buffered, counted
+    // like any other; into_parts then drops them, where dropping the
+    // BufWriter would try once more uncounted
+    if let Err(e) = w.flush() {
+        write_failed(e);
+    }
+    drop(w.into_parts());
+}
+
+/// The writer of a unix socket. It connects at once, so that a wrong
+/// path shows on stderr at the start, and from then on only with a line
+/// to send: a connection lost while there is none is noticed, and made
+/// again, by the next line. Each line and its newline go out in one
+/// `write_all`, unbuffered. After a failure the writer waits `pause`,
+/// connects again and sends the same line from its first byte, however
+/// long that takes, so the receiver may see the cut start of a line at
+/// the end of the old connection. Meanwhile the queue fills, and its
+/// senders drop what does not fit. A SIGHUP changes nothing: a socket
+/// has nothing to reopen.
+///
+/// Nothing is acknowledged: what the receiver had not read, or lost
+/// itself, when it went away counts as written.
+fn write_socket(rx: Receiver<String>, path: &str, pause: Duration) {
+    let mut state = LinkState { path, said: None };
+    let mut conn = UnixStream::connect(path)
+        .inspect_err(|e| state.failed(e))
+        .ok();
+    // ends when every sender is gone and the queue is drained
+    for mut line in rx {
+        line.push('\n');
+        while let Err(e) = send(&mut conn, path, line.as_bytes()) {
+            conn = None;
+            state.failed(&e);
+            std::thread::sleep(pause);
+        }
+        WRITTEN.fetch_add(1, Relaxed);
+        state.works();
+    }
+}
+
+/// Write `line` to `conn`, connected to `path` first if it is not.
+fn send(conn: &mut Option<UnixStream>, path: &str, line: &[u8]) -> std::io::Result<()> {
+    let c = match conn {
+        Some(c) => c,
+        None => conn.insert(UnixStream::connect(path)?),
+    };
+    c.write_all(line)
+}
+
+/// What stderr was told about the connection to `path`.
+struct LinkState<'a> {
+    path: &'a str,
+    /// the last error said, None while it works
+    said: Option<String>,
+}
+
+impl LinkState<'_> {
+    /// Count a failed connect or write; it is reported unless the last
+    /// one reported was the same.
+    fn failed(&mut self, e: &std::io::Error) {
+        WRITE_ERRORS.fetch_add(1, Relaxed);
+        let e = e.to_string();
+        if self.said.as_ref() != Some(&e) {
+            say!("event socket {}: {e}; events wait in the queue", self.path);
+            self.said = Some(e);
+        }
+    }
+
+    /// A line was written: say so if a failure was reported before. Not
+    /// said for a mere connect: a receiver that accepts and closes at
+    /// once would get two stderr lines at each try. One that takes a
+    /// line first still gets them, at most once per `pause`.
+    fn works(&mut self) {
+        if self.said.take().is_some() {
+            say!("event socket {}: connected", self.path);
+        }
+    }
 }

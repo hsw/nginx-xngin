@@ -608,7 +608,9 @@ fn main() {
 
     // the writer thread: sinks only try_send, never wait on output
     let (tx, rx) = sync_channel::<String>(EVENT_QUEUE);
-    let out = events::open(&o.events).unwrap_or_else(|e| fail(&e));
+    let out = events::address(&o.events)
+        .and_then(|to| events::open(&to))
+        .unwrap_or_else(|e| fail(&e));
     // bound before the agent listens: a bad address exits before nginx
     // can connect
     let metrics_listener = o.metrics_listen.map(|a| {

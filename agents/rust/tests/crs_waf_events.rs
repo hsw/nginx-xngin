@@ -1354,7 +1354,8 @@ fn stop_counts_dropped_records_and_failed_writes() {
         for i in 0..EVENT_QUEUE + 2 {
             ev.send(format!("{i}"));
         }
-        let out = events::open(d.join("ev").to_str().unwrap()).unwrap();
+        let to = events::address(d.join("ev").to_str().unwrap()).unwrap();
+        let out = events::open(&to).unwrap();
         let writer = events::start_writer(rx, out);
         drop(ev);
         let e = || std::io::Error::other("disk full");
@@ -1382,7 +1383,8 @@ fn clean_stop_says_nothing() {
         let d = scratch("stop-clean");
         let (ev, rx) = events::channel();
         let counts = ev.counts();
-        let out = events::open(d.join("ev").to_str().unwrap()).unwrap();
+        let to = events::address(d.join("ev").to_str().unwrap()).unwrap();
+        let out = events::open(&to).unwrap();
         let writer = events::start_writer(rx, out);
         ev.send("x".into());
         drop(ev);

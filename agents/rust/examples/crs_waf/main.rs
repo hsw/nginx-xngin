@@ -198,7 +198,9 @@ fn main() -> std::io::Result<()> {
     // the counts only.
     let (audit, events_run) = match events_cfg {
         Some((p, stop)) => {
-            let out = events::open(&p).unwrap_or_else(|e| events::fail(&e));
+            let out = events::address(&p)
+                .and_then(|to| events::open(&to))
+                .unwrap_or_else(|e| events::fail(&e));
             let (ev, rx) = events::channel();
             let writer = events::start_writer(rx, out);
             let audit = Audit::new(ev, events::hostname());
