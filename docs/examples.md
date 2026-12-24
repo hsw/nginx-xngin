@@ -525,7 +525,8 @@ Notes:
 `--events PATH` makes crs_waf write one JSON line per relevant
 decision, in the shape of a ModSecurity v3 JSON audit-log record, as
 leak_watch's events (§11) are: a log pipeline that takes
-ModSecurity's records takes these too. `-` writes to stdout. Lines are
+ModSecurity's records takes these too. `-` writes to stdout,
+`unix:PATH` [to a unix socket](#records-to-a-unix-socket). Lines are
 appended; a file the agent creates gets mode 0640 (less the umask), an
 existing one keeps its mode. A path that cannot be opened fails the
 start with one line on stderr (`crs_waf: PATH: reason`, exit 1) before
@@ -725,9 +726,10 @@ the caps, about 230 MiB. A decision never waits for the log: a record
 that finds the queue full (a stalled writer) or the writer gone is
 dropped. crs_waf has no metrics, so nothing reports these drops while
 it runs; a stop says how many there were (below). The thread writes
-in batches of at most 256 lines and flushes after each one.
+in batches of at most 256 lines and flushes after each one (to a
+socket, line by line).
 
-SIGHUP reopens `--events PATH`, as leak_watch's does: after a rotation
+SIGHUP reopens an `--events` file, as leak_watch's does: after a rotation
 renamed the file, the agent writes what it still buffers to the renamed
 one and goes on in a new file at the path. If that write fails, the
 bytes go to the new file instead (`reopen PATH: the old file's buffered
@@ -741,7 +743,8 @@ written during the copy.
 SIGTERM or SIGINT stops the agent (`crs_waf: SIGTERM, stopping`): it
 stops listening, ends its conns, writes every record still queued and
 exits 0. It waits for the writer up to 5 s after the signal. A failed
-write (a full disk, a closed pipe) does not hold the writer up: the
+write (a full disk, a closed pipe; not a unix socket, see
+[below](#records-to-a-unix-socket)) does not hold the writer up: the
 first one is reported on stderr (`event write failed: reason (further
 failures are counted)`), and the agent still exits 0. Before it exits,
 the stop says what went missing, one line each when there is any:
@@ -753,8 +756,8 @@ SIGINT, the agent gives up and exits 1, after one line on stderr:
 `crs_waf: the event writer did not finish; at most N events lost` (an
 upper bound: the writer's last batch counts whole), or, with none waiting,
 `crs_waf: the event writer did not finish in time`. If stderr is stuck
-too, it still exits 1 half a second later. Records still queued when
-it is killed (SIGKILL) or crashes are lost uncounted.
+too, it still exits 1 half a second later. Records still queued or
+being written when it is killed (SIGKILL) or crashes are lost uncounted.
 
 Without `--events` crs_waf handles no signal: SIGHUP, SIGTERM and
 SIGINT end it at once, as before.
@@ -768,6 +771,33 @@ nothing. Keeping a header out with `xngin_header_exclude` keeps it out
 of the rules too (CRS inspects `Cookie`), so limit who can read the log
 instead: the file's group can, and so can anyone a default ACL on its
 directory lets in.
+
+### Records to a unix socket
+
+`--events unix:/run/collector/events.sock` writes no file: crs_waf
+connects to the unix stream socket at that absolute path, where a log
+collector listens, and sends each record there as the line a file would
+get. The writer is leak_watch's:
+[its README](../agents/rust/examples/leak_watch/README.md#events-to-a-unix-socket)
+says how it connects again, what it reports on stderr and which records
+can be lost uncounted. Let only the receiver's user, or root, write to
+the socket's directory: crs_waf sends the records to whatever listens
+at the path. What differs from a file:
+
+- it starts and decides without a receiver. Up to 1024 records wait in
+  the queue behind the one being sent, later ones are dropped;
+- while it runs, only stderr tells of a socket that fails (`event socket
+  PATH: reason; events wait in the queue`), and nothing tells of a
+  receiver that is connected but does not read;
+- a stop with records still to send tries for up to 5 s, then exits 1 with
+  the `at most N events lost` line; with none it exits 0. Its `N event
+  writes failed` counts failed connects too;
+- a SIGHUP changes nothing.
+
+A socket path that is empty, relative or too long, and any address that
+starts with `tcp:` or `tls:`, is refused at the start (`crs_waf: bad
+--events: ADDRESS: reason`, exit 2). A file whose own name starts with
+`unix:`, `tcp:` or `tls:` is given with `./` in front.
 
 ## 10. Async response tap
 

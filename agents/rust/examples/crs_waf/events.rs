@@ -1,20 +1,20 @@
-//! The event log of crs_waf (`--events PATH|-`): one JSON line per
-//! record, written by a thread of its own.
+//! The event log of crs_waf (`--events PATH|unix:PATH|-`): one JSON line
+//! per record, written by a thread of its own.
 //!
 //! The writer is the one leak_watch uses, examples/common/event_log.rs
-//! (included here as `event_log`): the writer thread, the open, the
-//! reopen on SIGHUP, a failed write. Copied from examples/leak_watch, so
-//! that both agents behave the same way: the stop accounting and the
-//! signal thread from its main.rs (less the list reload,
-//! `--check-config` and the `SAID` lock, which crs_waf has no use for),
-//! and the record helpers (`hostname`, `time_stamp`/`ctime_of`,
+//! (included here as `event_log`): the address, the writer thread, the
+//! open, the reopen on SIGHUP, the unix socket, a failed write. Copied
+//! from examples/leak_watch, so that both agents behave the same way:
+//! the stop accounting and the signal thread from its main.rs (less the
+//! list reload, `--check-config` and the `SAID` lock, which crs_waf has
+//! no use for), and the record helpers (`hostname`, `time_stamp`/`ctime_of`,
 //! `line_seps_escaped`, `Headers`) from its watch.rs. Change one copy,
 //! change the other.
 //!
 //! What the copy keeps:
 //! - verdict paths only `try_send` a finished line (see [`Events`]);
 //!   a full queue or a gone writer drops it and counts the drop;
-//! - a SIGHUP reopens the path ([`REOPEN`]); the first SIGTERM or SIGINT
+//! - a SIGHUP reopens a file ([`REOPEN`]); the first SIGTERM or SIGINT
 //!   stops the agent and waits up to [`STOP_WAIT`] for the writer, a
 //!   second one stops waiting ([`handle_signals`], [`finish`]).
 //!

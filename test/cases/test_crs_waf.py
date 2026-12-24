@@ -3,7 +3,8 @@ SecRule confs (no CRS tree): verdicts on the request (phases 1+2, a
 phase-1 deny at NOTIFY time for a request with a body) and on held
 responses (phases 3+4), and the `--events` audit log: one ModSecurity
 v3 JSON record per relevant decision, one record per line, rotated on
-SIGHUP, written out in full on an ordered stop."""
+SIGHUP, written out in full on an ordered stop, or sent to a unix
+socket."""
 
 import gzip
 import http.client
@@ -20,7 +21,9 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
+from event_receiver import NO_SOCKET, EventReceiver, socket_lines
 from resp_tap_util import Backend
+from stacklib import poll
 
 ALLOW = {"default": {"action": "allow"}, "rules": []}
 
@@ -826,4 +829,121 @@ def test_startup_errors(tmp_path, sock_dir, crs_waf_bin):
 
     r = run("--events")
     assert r.returncode == 2, (r.returncode, r.stderr)
-    assert "usage" in r.stderr and "--events PATH|-" in r.stderr, r.stderr
+    assert "usage" in r.stderr and \
+        "--events PATH|unix:PATH|-" in r.stderr, r.stderr
+
+
+def test_events_socket(stack, tmp_path, sock_dir, crs_waf_bin):
+    """--events unix:PATH: each record reaches the receiver as one JSON
+    line, all on one connection, which a SIGHUP leaves alone. A stop
+    exits 0; nothing goes to a file or to stderr"""
+    path = sock_dir / "ev.sock"
+    rx = EventReceiver(path)
+    try:
+        s, _ = _start(stack, tmp_path, crs_waf_bin, events=f"unix:{path}")
+        assert _req(s, "/?q=hello")[0] == 200
+        assert _req(s, "/?q=attack&n=1")[0] == 403
+        assert len(rx.lines(1)) == 1
+        proc = s.agents[0].proc
+        proc.send_signal(signal.SIGHUP)
+        assert _req(s, "/detect/?q=attack&n=2")[0] == 200
+        rx.lines(2)
+        proc.send_signal(signal.SIGTERM)
+        assert proc.wait(timeout=8) == 0
+        recs = [_record(x) for x in rx.lines(2)]
+        assert [(t["request"]["uri"], t["is_interrupted"], _rules(t))
+                for t in recs] == [
+            ("/?q=attack&n=1", True, ["1001"]),
+            ("/detect/?q=attack&n=2", False, ["1001"])], recs
+        assert len(rx.got) == 1, "the agent connected again"
+    finally:
+        rx.close()
+    log = _log(s)
+    # 2 profiles, listening, stopping
+    assert log.count("\n") == 4 and log.endswith(
+        "crs_waf: SIGTERM, stopping\n"), log
+    assert "{" not in log and "attack" not in log, log
+    assert not [x for x in os.listdir(tmp_path) if "events" in x]
+
+
+def test_events_socket_nobody_listens(stack, tmp_path, sock_dir,
+                                      crs_waf_bin):
+    """nobody listens at --events unix:PATH: the agent starts, says so
+    once and gives the same verdicts. A stop with records queued tries
+    for 5 s, then exits 1 and counts the records lost and the failed
+    tries"""
+    path = sock_dir / "ev.sock"
+    start = time.monotonic()
+    s, _ = _start(stack, tmp_path, crs_waf_bin, events=f"unix:{path}")
+    # to the end of the line: it is not written in one piece
+    waits = f"event socket {path}: {NO_SOCKET}; events wait in the queue\n"
+    assert waits in poll(lambda: _log(s), lambda x: waits in x, 5)
+    assert _req(s, "/?q=hello")[0] == 200
+    for i in range(3):
+        assert _req(s, f"/?q=attack&n={i}")[0] == 403
+    assert _req(s, "/", headers={"X-Evil": "yes"})[0] == 406
+    assert _req(s, "/detect/?q=attack")[0] == 200
+    proc = s.agents[0].proc
+    t0 = time.monotonic()
+    proc.send_signal(signal.SIGTERM)
+    assert proc.wait(timeout=8) == 1
+    end = time.monotonic()
+    assert end - t0 > 4.5, "gave up early"
+    log = _log(s)
+    assert log.count("crs_waf: the event writer did not finish; "
+                     "at most 5 events lost\n") == 1, log
+    # the connect at the start, then with a record waiting one at once
+    # and one a second
+    failed = re.findall(r"^crs_waf: (\d+) event writes failed$", log, re.M)
+    assert len(failed) == 1 and 3 <= int(failed[0]) <= end - start + 2, log
+    # said once, however often it tried
+    assert socket_lines(log) == [NO_SOCKET], log
+    assert "dropped" not in log and "attack" not in log, log
+    assert not path.exists()
+
+
+def test_events_socket_stop_with_none_queued(stack, tmp_path, sock_dir,
+                                             crs_waf_bin):
+    """nobody listens at --events unix:PATH and no record is queued: a
+    stop exits 0 and counts none as lost"""
+    path = sock_dir / "ev.sock"
+    s, _ = _start(stack, tmp_path, crs_waf_bin, events=f"unix:{path}")
+    waits = f"event socket {path}: {NO_SOCKET}; events wait in the queue\n"
+    assert waits in poll(lambda: _log(s), lambda x: waits in x, 5)
+    proc = s.agents[0].proc
+    proc.send_signal(signal.SIGTERM)
+    assert proc.wait(timeout=8) == 0
+    log = _log(s)
+    assert "did not finish" not in log and "lost" not in log, log
+
+
+def test_events_address(tmp_path, sock_dir, crs_waf_bin):
+    """--events values that can never work exit 2 with one line, before
+    a profile loads, and create nothing; ./ in front makes a file of any
+    name"""
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+
+    def run(events, listen, *args):
+        return subprocess.run(
+            [crs_waf_bin, "--listen", f"unix:{listen}", *args,
+             "--events", events],
+            capture_output=True, text=True, timeout=10, cwd=cwd)
+    sock = sock_dir / "crs.sock"
+    for events, why in [
+            ("unix:", "no socket path"),
+            ("unix:ev.sock", "the socket path is not absolute"),
+            (f"unix:{cwd}/{'x' * 120}", ""),       # the system's words
+            ("tcp:127.0.0.1:9000", "not supported"),
+            ("tls:logs.example.com:9000", "not supported")]:
+        r = run(events, sock, *_confs(tmp_path))
+        assert (r.returncode, r.stdout) == (2, ""), (events, r)
+        assert re.fullmatch("crs_waf: bad --events: "
+                            + re.escape(f"{events}: {why}") + ".*\n",
+                            r.stderr), (events, r.stderr)
+        assert list(cwd.iterdir()) == [] and not sock.exists(), events
+    # it opens its events file, then cannot listen
+    r = run("./tcp:ev", sock_dir / "no-such-dir" / "crs.sock",
+            *_confs(tmp_path))
+    assert r.returncode == 1, r
+    assert [p.name for p in cwd.iterdir()] == ["tcp:ev"], r.stderr

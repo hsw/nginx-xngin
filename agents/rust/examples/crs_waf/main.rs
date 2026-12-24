@@ -32,10 +32,13 @@
 //! or the wire bytes; under Off nothing is decoded.
 //!
 //! `--events PATH` (`-` for stdout) appends one ModSecurity v3 JSON
-//! audit-log record per relevant transaction (see events.rs). With it,
-//! SIGHUP reopens PATH (log rotation), and the first SIGTERM or SIGINT
-//! stops the agent and waits a bounded time for the queued records; a
-//! second one stops waiting. Without it no signal is handled.
+//! audit-log record per relevant transaction (see events.rs).
+//! `--events unix:PATH` sends the records to the unix stream socket at
+//! PATH (absolute) instead; it need not be there at the start. An
+//! address that can never work exits 2. With `--events`, SIGHUP reopens
+//! a file (log rotation), and the first SIGTERM or SIGINT stops the
+//! agent and waits a bounded time for the queued records; a second one
+//! stops waiting. Without it no signal is handled.
 
 #[macro_use]
 mod events;
@@ -65,7 +68,7 @@ fn usage() -> ! {
         "usage: crs_waf --listen ADDR --profile NAME=CONF [--profile ...] \\\n\
          \x20      [--policy-var waf_profile] [--default-profile NAME] \\\n\
          \x20      [--max-decoded BYTES] [--decode-request-body] \\\n\
-         \x20      [--events PATH|-] \\\n\
+         \x20      [--events PATH|unix:PATH|-] \\\n\
          \x20      [--tls-cert P --tls-key P [--tls-client-ca P]]"
     );
     exit(2);
@@ -81,7 +84,7 @@ fn main() -> std::io::Result<()> {
     let mut cert = None;
     let mut key = None;
     let mut client_ca = None;
-    let mut events_path = None;
+    let mut events_to = None;
 
     let args: Vec<String> = env::args().collect();
     let mut i = 1;
@@ -127,7 +130,10 @@ fn main() -> std::io::Result<()> {
             "--decode-request-body" => decode_request_body = true,
             "--events" => {
                 let Some(v) = args.get(i + 1) else { usage() };
-                events_path = Some(v.clone());
+                events_to = Some(events::address(v).unwrap_or_else(|e| {
+                    say!("crs_waf: bad --events: {e}");
+                    exit(2);
+                }));
                 i += 1;
             }
             "--tls-cert" => {
@@ -156,10 +162,10 @@ fn main() -> std::io::Result<()> {
     // rulesets load (slow with a full CRS tree): a rotation or a stop
     // during startup does not kill the agent. Without it SIGHUP and
     // SIGTERM keep their default actions.
-    let events_cfg = events_path.map(|p| {
+    let events_cfg = events_to.map(|to| {
         let stop = Arc::new(Notify::new());
         events::handle_signals(stop.clone());
-        (p, stop)
+        (to, stop)
     });
 
     let mut rulesets = HashMap::new();
@@ -197,10 +203,8 @@ fn main() -> std::io::Result<()> {
     // the runtime ends the writer once it drained the queue; main keeps
     // the counts only.
     let (audit, events_run) = match events_cfg {
-        Some((p, stop)) => {
-            let out = events::address(&p)
-                .and_then(|to| events::open(&to))
-                .unwrap_or_else(|e| events::fail(&e));
+        Some((to, stop)) => {
+            let out = events::open(&to).unwrap_or_else(|e| events::fail(&e));
             let (ev, rx) = events::channel();
             let writer = events::start_writer(rx, out);
             let audit = Audit::new(ev, events::hostname());
