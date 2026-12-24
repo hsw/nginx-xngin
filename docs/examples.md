@@ -730,29 +730,28 @@ in batches of at most 256 lines and flushes after each one.
 SIGHUP reopens `--events PATH`, as leak_watch's does: after a rotation
 renamed the file, the agent writes what it still buffers to the renamed
 one and goes on in a new file at the path. If that write fails, the
-bytes go to the new file instead (`crs_waf: reopen PATH: the old file's
-buffered events did not flush; writing them to the new file`); if the
-open fails, the agent keeps writing to the old file (`crs_waf: reopen
-PATH: reason; still writing to the old file`) and the next SIGHUP tries
-again. With `--events -` a SIGHUP does nothing. In logrotate, rename
-and send SIGHUP in `postrotate` rather than use `copytruncate`, which
-can lose lines written during the copy.
+bytes go to the new file instead (`reopen PATH: the old file's buffered
+events did not flush; writing them to the new file`); if the open fails,
+the agent keeps writing to the old file (`reopen PATH: reason; still
+writing to the old file`) and the next SIGHUP tries again. With
+`--events -` a SIGHUP does nothing. In logrotate, rename and send SIGHUP
+in `postrotate` rather than use `copytruncate`, which can lose lines
+written during the copy.
 
 SIGTERM or SIGINT stops the agent (`crs_waf: SIGTERM, stopping`): it
 stops listening, ends its conns, writes every record still queued and
 exits 0. It waits for the writer up to 5 s after the signal. A failed
 write (a full disk, a closed pipe) does not hold the writer up: the
-first one is reported on stderr (`crs_waf: event write failed: reason
-(further failures are counted at the stop)`), and the agent still
-exits 0. Before it exits, the stop says what went missing, one line
-each when there is any: `crs_waf: N events dropped: the queue was full
-or the writer gone` and `crs_waf: N event writes failed` (attempts,
-not events: a failed flush may leave bytes that a later one writes).
-When a write blocks instead (a FIFO
-nobody reads, a hung network mount), or on a second SIGTERM or SIGINT,
-the agent gives up and exits 1, after one line on stderr: `crs_waf:
-the event writer did not finish; at most N events lost` (an upper
-bound: the writer's last batch counts whole), or, with none waiting,
+first one is reported on stderr (`event write failed: reason (further
+failures are counted)`), and the agent still exits 0. Before it exits,
+the stop says what went missing, one line each when there is any:
+`crs_waf: N events dropped: the queue was full or the writer gone` and
+`crs_waf: N event writes failed` (attempts, not events: a failed flush
+may leave bytes that a later one writes). When a write blocks instead
+(a FIFO nobody reads, a hung network mount), or on a second SIGTERM or
+SIGINT, the agent gives up and exits 1, after one line on stderr:
+`crs_waf: the event writer did not finish; at most N events lost` (an
+upper bound: the writer's last batch counts whole), or, with none waiting,
 `crs_waf: the event writer did not finish in time`. If stderr is stuck
 too, it still exits 1 half a second later. Records still queued when
 it is killed (SIGKILL) or crashes are lost uncounted.

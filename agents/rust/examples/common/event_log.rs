@@ -1,6 +1,7 @@
-//! The event log of leak_watch (`--events PATH|-`): one JSON line per
+//! The event log of an agent (`--events PATH|-`): one JSON line per
 //! event, written by a thread of its own ([`start_writer`]), reopened
-//! on SIGHUP ([`REOPEN`], [`reopen`]).
+//! on SIGHUP ([`REOPEN`], [`reopen`]). Not an example of its own: an
+//! agent includes this file with `#[path]`.
 //!
 //! Each line and its newline go out in one write ([`put`]). A line a
 //! failed write cut short is ended before the next one ([`Sink`]), so it
@@ -8,8 +9,7 @@
 //! bytes included, or a start finds the file cut ([`file_sink`],
 //! [`reopen`]).
 //!
-//! crs_waf's events.rs carries a copy of this writer: change one copy,
-//! change the other.
+//! What goes to stderr from here names no agent.
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
@@ -36,7 +36,7 @@ pub static WRITE_ERRORS: AtomicU64 = AtomicU64::new(0);
 /// Count a failed event write; the first failure is reported.
 pub fn write_failed(e: std::io::Error) {
     if WRITE_ERRORS.fetch_add(1, Relaxed) == 0 {
-        say!("leak_watch: event write failed: {e} (further failures counted as write_errors)");
+        say!("event write failed: {e} (further failures are counted)");
     }
 }
 
@@ -145,7 +145,7 @@ fn open_events(path: &str) -> std::io::Result<File> {
 }
 
 /// Events the writer has handed to the output in a batch it finished
-/// (or failed to: see `write_errors`).
+/// (or failed to: see [`WRITE_ERRORS`]).
 pub static WRITTEN: AtomicU64 = AtomicU64::new(0);
 
 /// Set on SIGHUP: the writer reopens --events.
@@ -162,7 +162,7 @@ pub const WRITER_BATCH: u64 = 256;
 /// SIGHUP: go on in a fresh open of `path` (a rotation renamed the old
 /// file), after writing to the old file what it still has buffered. If
 /// that flush fails (a full disk, a file at its size cap), the failure
-/// counts in `write_errors` and the bytes it left go to the new file
+/// counts in [`WRITE_ERRORS`] and the bytes it left go to the new file
 /// instead, ahead of the next event: the old fd is closed either way,
 /// so a deleted or full old file cannot hold the agent. A `path` that
 /// still names the old file (no rotation) keeps a line cut there apart
@@ -175,7 +175,7 @@ pub fn reopen(w: &mut Writer, path: &str) {
     let f = match open_events(path) {
         Ok(f) => f,
         Err(e) => {
-            say!("leak_watch: reopen {path}: {e}; still writing to the old file");
+            say!("reopen {path}: {e}; still writing to the old file");
             return;
         }
     };
@@ -191,7 +191,7 @@ pub fn reopen(w: &mut Writer, path: &str) {
     let old = std::mem::replace(w, BufWriter::new(new));
     if let Err(e) = flushed {
         write_failed(e);
-        say!("leak_watch: reopen {path}: the old file's buffered events did not flush; writing them to the new file");
+        say!("reopen {path}: the old file's buffered events did not flush; writing them to the new file");
         // into_parts: dropping the old BufWriter would try its file once
         // more, uncounted
         let left = old.into_parts().1.unwrap_or_else(|p| p.into_inner());

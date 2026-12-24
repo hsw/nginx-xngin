@@ -67,6 +67,8 @@
 //! `metrics.rs`). Off by default; no auth, so bind it to localhost.
 //! It runs on a thread of its own, not on the agent's runtime.
 
+#[macro_use]
+#[path = "../common/event_log.rs"]
 mod events;
 mod metrics;
 mod phrases;
@@ -89,15 +91,6 @@ use xngin_rs::{Server, ServerStats};
 
 use phrases::{ListKind, ListOpts};
 use watch::{Action, CountersHandle, ListHandle, Reload, Reloader, Watch};
-
-/// `eprintln!` that ignores a failed write: with stderr gone (a closed
-/// pipe) a diagnostic is lost, but the event writer and list reload
-/// threads keep running instead of panicking.
-macro_rules! say {
-    ($($t:tt)*) => {{
-        let _ = writeln!(std::io::stderr(), $($t)*);
-    }};
-}
 
 /// Default --max-decoded: 256 KiB of decoded body per response (the
 /// README says how to size it).

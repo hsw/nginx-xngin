@@ -1,10 +1,10 @@
-//! Unit tests for the leak_watch example's event writer
-//! (examples/leak_watch/events.rs): `put`, `open`, `reopen` and the
-//! writer thread, and how a line cut by a failed write is kept apart
-//! from the next one.
+//! Unit tests for the example agents' event writer
+//! (examples/common/event_log.rs): `put`, `open`, `reopen` and the
+//! writer thread, how a line cut by a failed write is kept apart from
+//! the next one, and what goes to stderr.
 
 #[allow(dead_code)]
-#[path = "../examples/leak_watch/events.rs"]
+#[path = "../examples/common/event_log.rs"]
 mod events;
 
 use std::io::{BufWriter, Write};
@@ -15,7 +15,7 @@ use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use events::{REOPEN, WRITE_ERRORS, WRITTEN};
+use events::{REOPEN, WRITER_BATCH, WRITE_ERRORS, WRITTEN};
 
 /// Taken by every test that reads or sets the writer's process-wide
 /// statics (`WRITTEN`, `WRITE_ERRORS`, `REOPEN`): tests run in parallel.
@@ -29,7 +29,7 @@ fn globals() -> MutexGuard<'static, ()> {
 fn scratch(name: &str) -> PathBuf {
     static N: AtomicUsize = AtomicUsize::new(0);
     let d = std::env::temp_dir().join(format!(
-        "leak-watch-events-{}-{}-{name}",
+        "event-log-{}-{}-{name}",
         std::process::id(),
         N.fetch_add(1, Relaxed)
     ));
@@ -457,5 +457,107 @@ fn reopen_carries_onto_a_new_file_left_cut_on_a_line_of_its_own() {
         std::fs::read(&p).unwrap(),
         b"earlier\n{\"cut\nstuck\nafter\n"
     );
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn writer_writes_every_line_and_ends_with_the_sender() {
+    let _g = globals();
+    let written = WRITTEN.load(Relaxed);
+    let d = scratch("writer");
+    let p = d.join("events.log");
+    // more than two batches
+    let n = 2 * WRITER_BATCH as usize + 7;
+    let (tx, rx) = sync_channel(n);
+    let writer = events::start_writer(rx, events::open(p.to_str().unwrap()).unwrap());
+    for i in 0..n {
+        tx.send(format!("{{\"n\":{i}}}")).unwrap();
+    }
+    // dropping the only sender ends the writer once it drained
+    drop(tx);
+    writer.join().unwrap();
+    let text = std::fs::read_to_string(&p).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), n);
+    for (i, l) in lines.iter().enumerate() {
+        assert_eq!(*l, format!("{{\"n\":{i}}}"));
+    }
+    assert!(text.ends_with('\n'));
+    assert_eq!(WRITTEN.load(Relaxed), written + n as u64);
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn writer_reopens_on_request() {
+    let _g = globals();
+    let written = WRITTEN.load(Relaxed);
+    let d = scratch("writer-reopen");
+    let p = d.join("events.log");
+    let rotated = d.join("events.log.1");
+    let (tx, rx) = sync_channel(4);
+    let writer = events::start_writer(rx, events::open(p.to_str().unwrap()).unwrap());
+    for i in 0..3 {
+        tx.send(format!("a{i}")).unwrap();
+    }
+    assert!(until(|| WRITTEN.load(Relaxed) == written + 3));
+    std::fs::rename(&p, &rotated).unwrap();
+    REOPEN.store(true, Relaxed);
+    // the idle writer looks at REOPEN every tick and opens the path anew
+    assert!(until(|| p.exists() && !REOPEN.load(Relaxed)));
+    for i in 0..2 {
+        tx.send(format!("b{i}")).unwrap();
+    }
+    drop(tx);
+    writer.join().unwrap();
+    assert_eq!(std::fs::read_to_string(&rotated).unwrap(), "a0\na1\na2\n");
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), "b0\nb1\n");
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// Set in the child process of [`messages_name_no_agent`]: its scratch
+/// directory.
+const CHILD_DIR: &str = "EVENT_LOG_TEST_DIR";
+
+#[test]
+fn messages_name_no_agent() {
+    if let Some(d) = std::env::var_os(CHILD_DIR) {
+        let d = PathBuf::from(d);
+        let c = Calls {
+            fail: true,
+            ..Default::default()
+        };
+        let mut w = writer(c);
+        w.write_all(b"stuck\n").unwrap();
+        events::reopen(&mut w, d.join("missing/ev").to_str().unwrap());
+        events::reopen(&mut w, d.join("ev").to_str().unwrap());
+        // only the first failed write is said
+        events::write_failed(std::io::Error::other("disk full"));
+        // a failing put counts too, and does not panic
+        let c = Calls {
+            fail: true,
+            ..Default::default()
+        };
+        let mut w = BufWriter::with_capacity(0, events::Sink::new(c));
+        events::put(&mut w, "x".into());
+        assert_eq!(WRITE_ERRORS.load(Relaxed), 3);
+        return;
+    }
+    // a process of its own: the statics are fresh and stderr is only
+    // the writer's
+    let d = scratch("messages");
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "messages_name_no_agent", "--nocapture"])
+        .env(CHILD_DIR, &d)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    let d_s = d.display();
+    let want = [
+        format!("reopen {d_s}/missing/ev: No such file or directory (os error 2); still writing to the old file"),
+        "event write failed: refused (further failures are counted)".to_string(),
+        format!("reopen {d_s}/ev: the old file's buffered events did not flush; writing them to the new file"),
+    ];
+    assert_eq!(err.lines().collect::<Vec<_>>(), want);
     std::fs::remove_dir_all(&d).unwrap();
 }

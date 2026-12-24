@@ -15,17 +15,22 @@
 - `agents/rust/` — xngin-rs SDK + `examples/mini_waf.rs` (regex WAF
   agent) + `examples/crs_waf/` (OWASP CRS agent via zentinel-modsec;
   per-vhost rulesets selected by `xngin_var waf_profile`; `events.rs`
-  = the `--events` ModSecurity v3 audit log: its writer, signal
-  handling and record helpers are copies of leak_watch's (change one,
-  change the other), its record builder (`Audit`, `relevant`, the
-  record) is crs_waf's own; a test crate that `#[path]`-includes
-  `waf.rs` includes `events.rs` at its root too (`waf.rs` names
-  `crate::events`); e2e `test/cases/test_crs_waf.py`) +
+  = the `--events` ModSecurity v3 audit log: its writer is the shared
+  `examples/common/event_log.rs`, its stop accounting, signal handling
+  and record helpers are copies of leak_watch's (change one, change the
+  other), its record builder (`Audit`, `relevant`, the record) is
+  crs_waf's own; a test crate that `#[path]`-includes `waf.rs` includes
+  `events.rs` at its root too (`waf.rs` names `crate::events`); e2e
+  `test/cases/test_crs_waf.py`) +
   `examples/leak_watch/` (response-body agent for taps and held
   responses: phrase/regex list hits in decoded bodies logged as JSON
   lines, `--action deny` denies held hits; SIGHUP reloads the list,
   `--check-config` checks a start's flags; `metrics.rs` = Prometheus
   collector + blocking `/metrics` server; see its README) +
+  `examples/common/event_log.rs` (not an example: the `--events` writer
+  of leak_watch and crs_waf, which include it by `#[path]`: the writer
+  thread, the open, the reopen on SIGHUP; its stderr lines name no
+  agent) +
   `examples/sink_gate.rs` (body-sink deny/panic example; fixture for
   `test/cases/test_sdk_sink.py` and, with its test-helper flags
   `--deny-body-bytes`/`--allow-req-body-bytes`,
@@ -35,13 +40,13 @@
   `agents/go/internal/bodystreamagent`) + `examples/abort_agent.rs`
   (test helper for `test/cases/test_sdk_abort.py`, with the Go twin
   `agents/go/internal/abortagent`). Tests:
-  `tests/leak_watch_*.rs`, `tests/crs_waf.rs` and
-  `tests/crs_waf_events.rs` (include the example's modules by
-  `#[path]`), `tests/server_stats.rs` (`ServerStats` through a real
-  `Server::listen`), shared fixtures in `tests/common/` (`tls.rs`:
-  throwaway CA + client config; `listen.rs`: `Server::listen` on a
-  temp socket, XNAP handshake; `crs.rs`: the crs_waf crates' CRS-shaped
-  rule set and POSTs)
+  `tests/event_log.rs` (the shared writer), `tests/leak_watch_*.rs`,
+  `tests/crs_waf.rs` and `tests/crs_waf_events.rs` (all include the
+  examples' modules by `#[path]`), `tests/server_stats.rs`
+  (`ServerStats` through a real `Server::listen`), shared fixtures in
+  `tests/common/` (`tls.rs`: throwaway CA + client config;
+  `listen.rs`: `Server::listen` on a temp socket, XNAP handshake;
+  `crs.rs`: the crs_waf crates' CRS-shaped rule set and POSTs)
 - `test/harness/` — Python ref codec (`xnap.py`), scriptable `stub_agent.py`,
   `stacklib.py` test stack, codec unit tests, upstream responders
   `fcgi_backend.py` (FastCGI) and `scgi_backend.py` (SCGI/uwsgi, over

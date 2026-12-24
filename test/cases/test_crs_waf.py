@@ -580,10 +580,9 @@ def test_write_failure_reported(stack, tmp_path, crs_waf_bin):
     proc.send_signal(signal.SIGTERM)
     assert proc.wait(timeout=8) == 0
     log = _log(s)
-    said = re.findall(r"^crs_waf: event write failed: .*$", log, re.M)
-    assert said == ["crs_waf: event write failed: No space left on device "
-                    "(os error 28) (further failures are counted at the "
-                    "stop)"], log
+    said = re.findall(r"^.*event write failed: .*$", log, re.M)
+    assert said == ["event write failed: No space left on device "
+                    "(os error 28) (further failures are counted)"], log
     # a failed flush per batch, and the last try at the stop: the writer
     # takes every record queued by then into one batch, so on a slow
     # host the three records can share it (one flush, then the stop's)

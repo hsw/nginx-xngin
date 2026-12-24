@@ -1245,8 +1245,13 @@ def test_sighup_moves_events_a_flush_could_not_write(stack, tmp_path,
         assert _event(json.loads(line))["uri"] == "/w/a"
         st = _wait_stats(s, {"write_errors": 2})
         assert st["write_errors"] == 2, st
-        assert "did not flush; writing them to the new file" in \
-            _log(s), _log(s)[-2000:]
+        said = [x for x in _log(s).splitlines()
+                if "write failed" in x or "reopen" in x]
+        assert said == [
+            "event write failed: File too large (os error 27) "
+            "(further failures are counted)",
+            f"reopen {ev}: the old file's buffered events did not flush; "
+            "writing them to the new file"], _log(s)[-2000:]
         assert _held(proc, old) == []
         if how != "deleted":
             assert old.stat().st_size == cap
