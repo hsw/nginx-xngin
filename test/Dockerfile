@@ -1,6 +1,6 @@
 # xngin test image: nginx + module + both agents + harness
 # Go from the official image: Debian's golang-go is older than agents/go/go.mod
-FROM golang:1.26-bookworm AS gobuild
+FROM golang:1.27-bookworm AS gobuild
 COPY agents/go/ /xngin/agents/go/
 RUN cd /xngin/agents/go && go build -o /usr/local/bin/edge-guard ./cmd/edge-guard
 
