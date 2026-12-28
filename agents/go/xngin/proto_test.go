@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"net"
+	"reflect"
 	"testing"
 )
 
@@ -206,6 +207,127 @@ func TestKVLDepthCap(t *testing.T) {
 		if _, err := ParseKV(payload); (err == nil) != tc.ok ||
 			(err != nil && !errors.Is(err, ErrProtocol)) {
 			t.Fatalf("payload %d levels: err=%v", tc.levels, err)
+		}
+	}
+}
+
+// lenEntry is an entry whose value is tag, a byte-len and data: what a
+// KVL and a value of a reserved type look like on the wire.
+func lenEntry(name string, tag byte, data []byte) []byte {
+	b := append(appendVarint(nil, uint64(len(name))), name...)
+	b = appendVarint(append(b, tag), uint64(len(data)))
+	return append(b, data...)
+}
+
+// reservedEntry is an entry of the first reserved type.
+func reservedEntry(name string) []byte {
+	return lenEntry(name, 0x0D, []byte("xyz"))
+}
+
+// An entry of a reserved type is left out whatever its name, and the
+// rest of its list is read (SPEC 2.2).
+func TestReservedEntrySkipped(t *testing.T) {
+	x := reservedEntry("x")
+	a := KVPairs(Pair{"a", int64(1)})
+	b := KVPairs(Pair{"b", "s"})
+	onlyA := []Pair{{"a", int64(1)}}
+	both := []Pair{{"a", int64(1)}, {"b", "s"}}
+	for _, tc := range []struct {
+		name string
+		list []byte
+		want []Pair
+	}{
+		{"first", cat(x, a, b), both},
+		{"middle", cat(a, x, b), both},
+		{"last", cat(a, b, x), both},
+		{"in a row", cat(x, x, a), onlyA},
+		{"alone", x, nil},
+		{"no bytes", cat(lenEntry("x", 0x0D, nil), a), onlyA},
+		{"two-byte len", cat(lenEntry("x", 0x0D,
+			bytes.Repeat([]byte{0xff}, 200)), a), onlyA},
+		{"name not UTF-8", cat(reservedEntry("\xff\xfe"), a), onlyA},
+		// an empty name must not read as the end of the list
+		{"empty name", cat(reservedEntry(""), a, b), both},
+		{"empty name in the middle", cat(a, reservedEntry(""), b), both},
+		// neither sets nor clears the field it names
+		{"same name before", cat(reservedEntry("a"), a), onlyA},
+		{"same name after", cat(a, reservedEntry("a")), onlyA},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ParseKV(tc.list)
+			if err != nil || !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("top: %v (err=%v), want %v", got, err, tc.want)
+			}
+			got, err = ParseKV(cat(lenEntry("l", VTKVL, tc.list),
+				KVPairs(Pair{"after", true})))
+			want := []Pair{{"l", tc.want}, {"after", true}}
+			if err != nil || !reflect.DeepEqual(got, want) {
+				t.Errorf("nested: %v (err=%v), want %v", got, err, want)
+			}
+		})
+	}
+}
+
+func TestReservedEntryEveryTag(t *testing.T) {
+	want := []Pair{{"a", int64(1)}}
+	for tag := 0x0D; tag <= 0xFF; tag++ {
+		list := cat(lenEntry("x", byte(tag), []byte("xyz")), KVPairs(want...))
+		got, err := ParseKV(list)
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("tag %#x: %v (err=%v), want %v", tag, got, err, want)
+		}
+	}
+}
+
+// A skipped value is not looked into: in the deepest KVL allowed, one
+// whose bytes read as a further KVL is no nesting level.
+func TestReservedEntryAtKVLDepthCap(t *testing.T) {
+	list := cat(lenEntry("x", 0x0D, deepKVL(1)), KVPairs(Pair{"k", "v"}))
+	for range kvlDepth {
+		list = lenEntry("k", VTKVL, list)
+	}
+	got, err := ParseKV(list)
+	want := []Pair{{"k", nestedKVL(kvlDepth)}}
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("%v (err=%v), want %v", got, err, want)
+	}
+}
+
+// A reserved entry that is cut, or runs past the end of its own list,
+// is malformed.
+func TestReservedEntryCut(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cut  []byte
+	}{
+		{"no tag", []byte{1, 'x'}},
+		{"no byte-len", []byte{1, 'x', 0x0D}},
+		{"byte-len cut", []byte{1, 'x', 0x0D, 0x80}},
+		{"past the end", []byte{1, 'x', 0x0D, 3, 'a', 'b'}},
+		{"past the end, huge", cat([]byte{1, 'x', 0x0D}, hugeLen)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			list := cat(KVPairs(Pair{"a", int64(1)}), tc.cut)
+			if got, err := ParseKV(list); !errors.Is(err, ErrProtocol) {
+				t.Errorf("top: %v (err=%v), want ErrProtocol", got, err)
+			}
+			// the KVL's own end counts: the payload goes on after it
+			// with more bytes than "past the end" lacks
+			nested := cat(lenEntry("l", VTKVL, list),
+				KVPairs(Pair{"after", "0123456789"}))
+			if got, err := ParseKV(nested); !errors.Is(err, ErrProtocol) {
+				t.Errorf("nested: %v (err=%v), want ErrProtocol", got, err)
+			}
+		})
+	}
+}
+
+// A value alone has no entry to skip: a reserved type is an error.
+func TestReservedLoneValue(t *testing.T) {
+	for _, tag := range []byte{0x0D, 0xFF} {
+		d := &decoder{buf: []byte{tag, 1, 'x'}}
+		if v, err := d.value(); !errors.Is(err, ErrProtocol) {
+			t.Errorf("tag %#x: %v (err=%v), want ErrProtocol", tag, v, err)
 		}
 	}
 }
