@@ -90,8 +90,10 @@ tag for an unsigned field.
 
 Tags 0x0D–0xFF are reserved for later types. A value with a reserved tag is
 encoded as STR and BIN are, varint byte-len + that many bytes, so a decoder
-that does not know the type can step over it; the engine skips such an entry,
-whatever its name, and decodes the rest of the payload.
+that does not know the type can step over it. A receiver skips such an entry,
+whatever its name, in the payload and in a KVL at any depth, and decodes the
+rest. A byte-len that runs past the end of the payload or KVL that holds the
+entry is malformed.
 
 A STR or KV name that carries request or response data (e.g. header names
 and values, `host`, `uri`, `vars`) is passed as the engine received it and may

@@ -1198,6 +1198,18 @@ python3 -m pytest test/cases -q
   A stall test that needs the hold past the cap first keeps the
   replacement alive with frames (each re-arms `xngin_timeout`) until a
   `gate=` file the test creates once `worker_rchar` shows the read.
+- Assigning a value type (SPEC 2.2, reserved tags 0x0D and up): add its
+  decoding and move the reserved boundary in every codec. The SDKs and
+  the harness name the first reserved tag: `vtReserved` (proto.go),
+  `VT_RESERVED` (proto.rs), `FIRST_RESERVED_VT` (xnap.py). The engine and
+  the dissector compare with the last assigned type, STRLIST today: the
+  `XNAP_VT_RESERVED()` macro (ngx_http_xngin_module.h) and the
+  `<= VT.STRLIST` test in `dissect_kv_list` (xngin.lua, which also needs
+  the type in `value_types`). A codec left behind drops the type's
+  entries without an error, so add a `frame` vector that has one. In
+  xnap.py only assigned types get a `VT_` name:
+  `test_known_bugs_req.py::test_unknown_value_type_skipped` scans those
+  names to check that its tag is still reserved.
 - Verdict fields must gate on `v.type`: `ngx_xnap_rbuf_val` fills
   `v.s` for STR, BIN, KVL, IPV4 and IPV6, and `v.u` for UINT and for a
   STRLIST's item count (a STRLIST `body-stream` once committed a
