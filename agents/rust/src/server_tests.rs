@@ -996,6 +996,86 @@ async fn tap_nested_past_the_cap_reaches_no_sink() {
     );
 }
 
+/// `f`, a NOTIFY, with entries of a reserved value type around its
+/// fields, the first under the name `uri`, and in a `headers` KVL.
+fn with_reserved(mut f: Frame) -> Frame {
+    use crate::proto_tests::{entry, len_entry, reserved_entry};
+    let fields = f.payload.split_off(1 + f.payload[0] as usize);
+    let headers = [
+        reserved_entry(b"x-name"),
+        entry("x-name", Value::Str("v".into())),
+        reserved_entry(b"x"),
+    ]
+    .concat();
+    f.payload.extend(reserved_entry(b"uri"));
+    f.payload.extend(fields);
+    f.payload.extend(len_entry(b"headers", 0x0b, &headers));
+    f.payload.extend(reserved_entry(b"x"));
+    f
+}
+
+/// A request NOTIFY with entries of a reserved type gets the handler's
+/// verdict, without a body and with one; the handler reads the header
+/// that stands between two of them.
+#[tokio::test]
+async fn request_with_reserved_entries_is_served() {
+    let calls: Entered = Default::default();
+    let (mut c, stats) = spawn_server(server_with(Seen { calls }, 256, None));
+    handshake(&mut c).await;
+
+    send(&mut c, &with_reserved(req_notify(1, "/a", 0))).await;
+    let fs = read_through(&mut c, FT_VERDICT, 1).await;
+    let got = reason_str(verdict_for(&fs, 1));
+    assert_eq!(got, "http-request|/a||false|false");
+
+    let f = req_notify(3, "/b", FL_NOTIFY_HAS_BODY);
+    send(&mut c, &with_reserved(f)).await;
+    send(&mut c, &body(3, FL_BODY_LAST, 0, b"xy")).await;
+    let fs = read_through(&mut c, FT_VERDICT, 3).await;
+    let got = reason_str(verdict_for(&fs, 3));
+    assert_eq!(got, "http-request|/b|xy|false|false");
+    assert_eq!((stats.requests(), stats.notify_errors()), (2, 0));
+
+    let mut c = spawn_conn(EchoHeader);
+    handshake(&mut c).await;
+    send(&mut c, &with_reserved(req_notify(1, "/c", 0))).await;
+    let fs = read_through(&mut c, FT_VERDICT, 1).await;
+    assert_eq!(reason_str(verdict_for(&fs, 1)), "v");
+}
+
+/// A stream whose NOTIFY has entries of a reserved type is offered to
+/// `body_sink`: a blocking request and a tap.
+#[tokio::test]
+async fn sinks_open_for_notifies_with_reserved_entries() {
+    for f in [held(BLOCKING[0], 1, "/1"), tap(1)] {
+        let (h, log) = sinker_with(None, true);
+        let (mut c, stats) = spawn_server(server_with(h, 256, None));
+        handshake(&mut c).await;
+        let is_tap = f.flags == TAP;
+
+        send(&mut c, &with_reserved(f)).await;
+        send(&mut c, &body(1, FL_BODY_LAST, 0, b"ab")).await;
+        let fs = settle(&mut c).await;
+        assert_eq!(
+            *log.lock().unwrap(),
+            [
+                Ev::Open("/1".into()),
+                Ev::Chunk(b"ab".to_vec()),
+                Ev::Finish(false),
+                Ev::Drop
+            ],
+            "tap: {is_tap}"
+        );
+        if is_tap {
+            assert_eq!(answers(&fs), vec![]);
+        } else {
+            assert!(is_plain_allow(verdict_for(&fs, 1)));
+        }
+        let counts = (stats.requests(), stats.taps(), stats.notify_errors());
+        assert_eq!(counts, (!is_tap as u64, is_tap as u64, 0));
+    }
+}
+
 #[tokio::test]
 async fn sink_burst_keeps_frame_order() {
     // a burst of interleaved tap frames in large reads: every chunk
@@ -2552,7 +2632,7 @@ async fn malformed_tap_notify_frees_its_slot() {
     handshake(&mut c).await;
 
     let mut bad = notify_payload("http-response", &[]);
-    bad.extend_from_slice(&[1, b'k', 0x7f]); // unknown value type
+    bad.extend_from_slice(&[1, b'k', 0x7f]); // no byte-len
     send(&mut c, &Frame::new(FT_NOTIFY, TAP, 1, 0, bad)).await;
     send(&mut c, &body(1, FL_BODY_LAST, 0, b"x")).await;
     send(&mut c, &resp_notify(3, "/3", TAP)).await;
@@ -4398,7 +4478,7 @@ async fn stats_malformed_notifies_and_the_tap_sum() {
 
     let malformed = |msg: &str, flags: u32, sid: u64| {
         let mut p = notify_payload(msg, &[]);
-        p.extend_from_slice(&[1, b'k', 0x7f]); // unknown value type
+        p.extend_from_slice(&[1, b'k', 0x7f]); // no byte-len
         Frame::new(FT_NOTIFY, flags, sid, 0, p)
     };
     // tap NOTIFYs: two sinks (holding both slots), one malformed while a

@@ -278,8 +278,7 @@ fn validate(r: &mut Reader<'_>, depth: usize) -> Result<(), ProtoError> {
             return Err(ProtoError("kvl nested too deep"));
         }
         let mut inner = Reader::new(b);
-        while !inner.eof() {
-            inner.take_len()?;
+        while inner.entry_name()?.is_some() {
             validate(&mut inner, depth + 1)?;
         }
     }
@@ -287,16 +286,13 @@ fn validate(r: &mut Reader<'_>, depth: usize) -> Result<(), ProtoError> {
 }
 
 /// Iterate (name, value) over a validated KV list: shallow, a nested
-/// KVL is not walked again.
+/// KVL is not walked again. Entries of a reserved type are left out, as
+/// in the owned decoder.
 fn kvs(buf: &[u8]) -> impl Iterator<Item = (&[u8], ValueRef<'_>)> {
     let mut r = Reader::new(buf);
     std::iter::from_fn(move || {
-        if r.eof() {
-            return None;
-        }
-        let k = r.take_len().ok()?;
-        let v = r.value_ref().ok()?;
-        Some((k, v))
+        let k = r.entry_name().ok()??;
+        Some((k, r.value_ref().ok()?))
     })
 }
 
@@ -377,8 +373,7 @@ impl NotifyView {
         let msg = r.take_len()?;
         std::str::from_utf8(msg).map_err(|_| ProtoError("utf8"))?;
         let (msg_start, kv_start) = (r.pos - msg.len(), r.pos);
-        while !r.eof() {
-            r.take_len()?;
+        while r.entry_name()?.is_some() {
             validate(&mut r, 0)?;
         }
         Ok((msg_start, kv_start))
@@ -417,7 +412,8 @@ impl NotifyView {
         &self.buf
     }
 
-    /// Every top-level (name, value), in wire order.
+    /// Every top-level (name, value), in wire order. An entry of a
+    /// reserved type (SPEC §2.2) is left out, whatever its name.
     pub fn fields(&self) -> impl Iterator<Item = (&[u8], ValueRef<'_>)> {
         kvs(&self.buf[self.kv_start..])
     }
