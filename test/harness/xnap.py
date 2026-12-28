@@ -36,6 +36,9 @@ VT_STR = 0x09
 VT_BIN = 0x0A
 VT_KVL = 0x0B
 VT_STRLIST = 0x0C
+# first reserved tag: it and all above are framed as STR and BIN are;
+# no VT_ prefix, those names are the assigned types
+FIRST_RESERVED_VT = 0x0D
 
 # stream flags
 FL_FIN = 0x01
@@ -202,40 +205,46 @@ class Reader:
             self.pos += 16
             return a
         if t in (VT_STR, VT_BIN):
-            n = self.varint()
-            self.need(n)
-            b = self.data[self.pos:self.pos + n]
-            self.pos += n
+            b = self.bin()
             return b.decode() if t == VT_STR else bytes(b)
         if t == VT_KVL:
             if self.depth >= MAX_KVL_DEPTH:
                 raise ProtoError("kvl nested too deep")
-            n = self.varint()
-            self.need(n)
-            sub = Reader(self.data[self.pos:self.pos + n],
-                         depth=self.depth + 1)
-            self.pos += n
+            sub = Reader(self.bin(), depth=self.depth + 1)
             return list(sub.kv_iter())
         if t == VT_STRLIST:
-            n = self.varint()
-            out = []
-            for _ in range(n):
-                ln = self.varint()
-                self.need(ln)
-                out.append(self.data[self.pos:self.pos + ln].decode())
-                self.pos += ln
-            return out
+            return [self.bin().decode() for _ in range(self.varint())]
         raise ProtoError(f"unknown value type {t:#x}")
 
-    def kv(self):
-        """next (name, value) or None at end"""
-        if self.pos >= self.end:
-            return None
+    def bin(self):
+        """varint byte-len + that many bytes"""
         n = self.varint()
         self.need(n)
-        name = self.data[self.pos:self.pos + n].decode()
+        b = self.data[self.pos:self.pos + n]
         self.pos += n
-        return name, self.val()
+        return b
+
+    def entry(self):
+        """(name bytes, value type tag) of the next entry, pos left at
+        the tag, or None at end. Entries of a reserved type are skipped,
+        whatever their name (SPEC 2.2)."""
+        while self.pos < self.end:
+            name = self.bin()
+            self.need(1)
+            t = self.data[self.pos]
+            if t < FIRST_RESERVED_VT:
+                return name, t
+            self.pos += 1
+            self.bin()
+        return None
+
+    def kv(self):
+        """next (name, value) or None at end; entries of a reserved
+        type are left out"""
+        e = self.entry()
+        if e is None:
+            return None
+        return e[0].decode(), self.val()
 
     def kv_iter(self):
         while True:
@@ -264,25 +273,18 @@ class Frame:
     def notify_msg(self):
         """(msg-name, [(k,v), ...])"""
         r = Reader(self.payload)
-        n = r.varint()
-        r.need(n)
-        msg = r.data[r.pos:r.pos + n].decode()
-        r.pos += n
+        msg = r.bin().decode()
         return msg, list(r.kv_iter())
 
     def notify_types(self):
-        """{name: value type tag} of the NOTIFY's top-level fields"""
+        """{name: value type tag} of the NOTIFY's top-level fields;
+        entries of a reserved type are left out"""
         r = Reader(self.payload)
-        n = r.varint()
-        r.need(n)
-        r.pos += n
+        r.bin()   # msg name
         out = {}
-        while r.pos < r.end:
-            n = r.varint()
-            r.need(n + 1)
-            name = r.data[r.pos:r.pos + n].decode()
-            r.pos += n
-            out[name] = r.data[r.pos]   # the value's type tag
+        while (e := r.entry()) is not None:
+            name, tag = e
+            out[name.decode()] = tag
             r.val()
         return out
 

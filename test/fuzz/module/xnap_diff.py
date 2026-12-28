@@ -15,8 +15,10 @@
 The rendering (fuzz_xnap.c) is built here from xnap.Reader's varint and
 bounds checks with the engine's rules where the agent-side reader
 differs: varints are kept modulo 2^64 as the engine stores them, STR
-bytes need not be UTF-8, a reserved type is stepped over (SPEC 2.2),
-and an entry that does not decode ends its KVL, not the payload.
+bytes need not be UTF-8, an entry of a reserved type (SPEC 2.2) is
+rendered by its tag, as the engine's walk returns it, where Reader.kv
+leaves it out, and an entry that does not decode ends its KVL, not the
+payload.
 """
 
 import json

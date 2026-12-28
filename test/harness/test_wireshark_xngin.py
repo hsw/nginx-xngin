@@ -100,8 +100,9 @@ ERROR_EXPERTS = ("xngin.expert.bad_len", "xngin.expert.too_big",
 #
 # An entry is (name: bytes, tag, value). value: None for NULL/TRUE/
 # FALSE, int, ipaddress, bytes (STR, BIN, reserved), a list of entries
-# (KVL) or a list of bytes (STRLIST). Unlike xnap.Reader.val it keeps
-# STR and names as bytes and steps over reserved tags (SPEC 2.2).
+# (KVL) or a list of bytes (STRLIST). Unlike xnap.Reader.kv it keeps
+# STR and names as bytes, and it returns the entries of a reserved type
+# (SPEC 2.2), which Reader.kv leaves out.
 
 def walk_kvs(data, depth=0):
     r = xnap.Reader(data)
