@@ -65,7 +65,10 @@
   (tshark runs the Wireshark dissector vs `xnap.py`; fails instead of
   skipping without tshark when `CI` is set)
 - `test/conformance/` — shared `vectors.json` consumed by all three codecs;
-  regenerate with `python3 test/conformance/gen_vectors.py`
+  regenerate with `python3 test/conformance/gen_vectors.py`, then the
+  `xnap` fuzz seeds made from it with `python3
+  test/fuzz/module/xnap_diff.py --write-corpus
+  test/fuzz/module/seeds/xnap` (`test_fuzz_seeds.py` compares them)
 - `test/cases/` — pytest integration suite
 - `test/bench/` — `bench.py` lane harness + `echo_agent.c` (minimal C
   XNAP agent; bench.py cc-compiles it for the `c-echo` lane) +

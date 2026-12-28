@@ -156,7 +156,9 @@ python3 -m pytest test/cases -q -m serial
 
 - **`SPEC.md` is normative.** Any wire-format change updates the spec,
   all three codecs, and `test/conformance/vectors.json` — regenerate
-  with `python3 test/conformance/gen_vectors.py`.
+  with `python3 test/conformance/gen_vectors.py`, then the fuzz seeds
+  made from the vectors with `python3 test/fuzz/module/xnap_diff.py
+  --write-corpus test/fuzz/module/seeds/xnap`.
 - C module: nginx-style C, no external dependencies, no locks on the
   hot path.
 - All tests must pass; add coverage for new verdict fields,
