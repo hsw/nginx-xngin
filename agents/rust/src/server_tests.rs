@@ -5923,6 +5923,7 @@ fn plain_allow_frame_fits_1024() {
 /// The send cap falls back to 16384 on anything but a non-zero UINT64
 /// `max-frame-size` (SPEC types it so; the engine encodes a UINT), and
 /// on a HELLO that does not decode; the agent's own cap still bounds it.
+/// An entry of a reserved type counts as absent.
 #[test]
 fn send_cap_fallbacks() {
     let hello = |v: Value| {
@@ -5931,11 +5932,20 @@ fn send_cap_fallbacks() {
         enc_kv(&mut p, "max-frame-size", &v);
         p
     };
-    let cases: [(&str, Vec<u8>, u32, u32); 6] = [
+    let reserved = crate::proto_tests::reserved_entry(b"max-frame-size");
+    let before = [reserved.clone(), hello(Value::Uint(4096))].concat();
+    let after = [hello(Value::Uint(4096)), reserved.clone()].concat();
+    let mut only = Vec::new();
+    enc_kv(&mut only, "version", &Value::Uint(VERSION as u64));
+    only.extend_from_slice(&reserved);
+    let cases: [(&str, Vec<u8>, u32, u32); 9] = [
         ("uint", hello(Value::Uint(4096)), 16384, 4096),
         ("int", hello(Value::Int(1500)), 16384, 16384),
         ("negative int", hello(Value::Int(-1)), 16384, 16384),
         ("str", hello(Value::Str("x".into())), 16384, 16384),
+        ("reserved type before", before, 16384, 4096),
+        ("reserved type after", after, 16384, 4096),
+        ("reserved type only", only, 16384, 16384),
         ("malformed", vec![0xff, 0xff, 0xff], 16384, 16384),
         ("malformed, own 2048", vec![0xff, 0xff, 0xff], 2048, 2048),
     ];

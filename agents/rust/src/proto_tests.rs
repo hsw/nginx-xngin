@@ -258,6 +258,189 @@ fn kvl_depth_cap_payload() {
     }
 }
 
+/// An entry whose value is `tag`, a byte-len and `data`: what a KVL and
+/// a value of a reserved type look like on the wire.
+pub(crate) fn len_entry(name: &[u8], tag: u8, data: &[u8]) -> Vec<u8> {
+    let mut b = Vec::new();
+    enc_varint(&mut b, name.len() as u64);
+    b.extend_from_slice(name);
+    b.push(tag);
+    enc_varint(&mut b, data.len() as u64);
+    b.extend_from_slice(data);
+    b
+}
+
+/// An entry of the first reserved type.
+pub(crate) fn reserved_entry(name: &[u8]) -> Vec<u8> {
+    len_entry(name, 0x0d, b"xyz")
+}
+
+pub(crate) fn entry(name: &str, v: Value) -> Vec<u8> {
+    let mut b = Vec::new();
+    enc_kv(&mut b, name, &v);
+    b
+}
+
+/// An entry of a reserved type is left out whatever its name, and the
+/// rest of its list is read (SPEC 2.2).
+#[test]
+fn reserved_entry_skipped() {
+    let x = reserved_entry(b"x");
+    let empty = reserved_entry(b"");
+    let a = entry("a", Value::Int(1));
+    let b = entry("b", Value::Str("s".into()));
+    let only_a = vec![("a".to_string(), Value::Int(1))];
+    let mut both = only_a.clone();
+    both.push(("b".into(), Value::Str("s".into())));
+    let cases = [
+        ("first", [&x[..], &a, &b].concat(), &both),
+        ("middle", [&a[..], &x, &b].concat(), &both),
+        ("last", [&a[..], &b, &x].concat(), &both),
+        ("in a row", [&x[..], &x, &a].concat(), &only_a),
+        ("alone", x.clone(), &vec![]),
+        (
+            "no bytes",
+            [len_entry(b"x", 0x0d, b""), a.clone()].concat(),
+            &only_a,
+        ),
+        (
+            "two-byte len",
+            [len_entry(b"x", 0x0d, &[0xff; 200]), a.clone()].concat(),
+            &only_a,
+        ),
+        (
+            "name not UTF-8",
+            [reserved_entry(b"\xff\xfe"), a.clone()].concat(),
+            &only_a,
+        ),
+        ("empty name", [&empty[..], &a, &b].concat(), &both),
+        ("empty name, middle", [&a[..], &empty, &b].concat(), &both),
+        // neither sets nor clears the field it names
+        (
+            "same name before",
+            [reserved_entry(b"a"), a.clone()].concat(),
+            &only_a,
+        ),
+        (
+            "same name after",
+            [a.clone(), reserved_entry(b"a")].concat(),
+            &only_a,
+        ),
+    ];
+    for (name, list, want) in cases {
+        let got = Reader::new(&list).kv_list();
+        assert_eq!(&got.expect(name), want, "{name}");
+
+        let kvl = Value::Kvl(want.clone());
+        let nested = [
+            len_entry(b"l", 0x0b, &list),
+            entry("after", Value::Bool(true)),
+        ]
+        .concat();
+        let got = Reader::new(&nested).kv_list();
+        let want = [
+            ("l".into(), kvl.clone()),
+            ("after".into(), Value::Bool(true)),
+        ];
+        assert_eq!(got.expect(name), want, "{name}, nested");
+        // a borrowed KVL converts alike
+        let got = ValueRef::Kvl(&list).to_value();
+        assert_eq!(got.expect(name), kvl, "{name}, to_value");
+    }
+}
+
+#[test]
+fn reserved_entry_every_tag() {
+    for tag in 0x0d..=0xff {
+        let list = [len_entry(b"x", tag, b"xyz"), entry("a", Value::Int(1))].concat();
+        let got = Reader::new(&list).kv_list();
+        assert_eq!(got.unwrap(), [("a".into(), Value::Int(1))], "tag {tag:#x}");
+    }
+}
+
+/// A skipped value is not looked into: in the deepest KVL allowed, one
+/// whose bytes read as a further KVL is no nesting level.
+#[test]
+fn reserved_entry_at_kvl_depth_cap() {
+    let inner = len_entry(b"k", 0x0b, &entry("k", Value::Null));
+    let mut list = [
+        len_entry(b"x", 0x0d, &inner),
+        entry("k", Value::Str("v".into())),
+    ]
+    .concat();
+    for _ in 1..KVL_DEPTH {
+        list = len_entry(b"k", 0x0b, &list);
+    }
+    let v = ValueRef::Kvl(&list).to_value();
+    assert_eq!(v.unwrap(), nested_kvl(KVL_DEPTH));
+    let payload = len_entry(b"k", 0x0b, &list);
+    let got = Reader::new(&payload).kv_list();
+    assert_eq!(got.unwrap(), [("k".into(), nested_kvl(KVL_DEPTH))]);
+}
+
+/// Malformed KV lists: a reserved entry that is cut, or runs past the end
+/// of its own list, at the top level and in a KVL.
+pub(crate) fn cut_reserved_lists() -> Vec<(String, Vec<u8>)> {
+    let mut huge = vec![1, b'x', 0x0d];
+    enc_varint(&mut huge, u64::MAX);
+    let cases = [
+        ("no tag", vec![1, b'x']),
+        ("no byte-len", vec![1, b'x', 0x0d]),
+        ("byte-len cut", vec![1, b'x', 0x0d, 0x80]),
+        ("past the end", vec![1, b'x', 0x0d, 3, b'a', b'b']),
+        ("past the end, huge", huge),
+    ];
+    let mut out = Vec::new();
+    for (name, cut) in cases {
+        let list = [entry("a", Value::Int(1)), cut].concat();
+        // the KVL's own end counts: the payload goes on after it with
+        // more bytes than "past the end" lacks
+        let after = entry("after", Value::Str("0123456789".into()));
+        let nested = [len_entry(b"l", 0x0b, &list), after].concat();
+        out.push((name.to_string(), list));
+        out.push((format!("{name}, nested"), nested));
+    }
+    out
+}
+
+#[test]
+fn reserved_entry_cut() {
+    for (name, list) in cut_reserved_lists() {
+        assert!(Reader::new(&list).kv_list().is_err(), "{name}");
+        assert!(ValueRef::Kvl(&list).to_value().is_err(), "{name}, to_value");
+    }
+}
+
+/// A value alone has no entry to skip: a reserved type is an error.
+#[test]
+fn reserved_lone_value_is_err() {
+    for tag in [0x0d, 0xff] {
+        let wire = [tag, 1, b'x'];
+        assert!(Reader::new(&wire).value().is_err(), "tag {tag:#x}");
+        assert!(Reader::new(&wire).value_ref().is_err(), "tag {tag:#x}");
+    }
+}
+
+/// `kv` steps over reserved entries to the next real one and fails when
+/// none is left, so `!eof()` does not promise another entry.
+#[test]
+fn kv_steps_over_reserved_entries() {
+    let a = entry("a", Value::Int(1));
+    let x = reserved_entry(b"x");
+
+    let list = [&a[..], &x].concat();
+    let mut r = Reader::new(&list);
+    assert_eq!(r.kv().unwrap(), ("a".into(), Value::Int(1)));
+    assert!(!r.eof());
+    assert!(r.kv().is_err());
+
+    let list = [&x[..], &a].concat();
+    let mut r = Reader::new(&list);
+    assert_eq!(r.kv().unwrap(), ("a".into(), Value::Int(1)));
+    assert!(r.eof());
+    assert!(r.kv().is_err());
+}
+
 /// Stack guard: a NOTIFY nested exactly to the cap decodes on a small
 /// (2 MiB) thread even in a debug build, owned and as a tap's borrowed
 /// NotifyView.
