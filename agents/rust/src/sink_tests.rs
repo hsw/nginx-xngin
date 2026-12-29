@@ -1,6 +1,7 @@
 use std::net::Ipv4Addr;
 
 use crate::proto::*;
+use crate::proto_tests::{cut_reserved_lists, entry, len_entry, reserved_entry};
 use crate::server_tests::notify_payload as payload;
 use crate::sink::*;
 
@@ -215,13 +216,10 @@ fn view_owned_values_match_the_owned_codec() {
             ("kv", Value::Kvl(vec![("a".into(), Value::Uint(1))])),
         ],
     );
+    assert!(view_and_owned_accept("all types", &p));
+    // a lookup by name gives the same values
     let v = NotifyView::parse(&p, 0).unwrap();
-    // the owned codec agrees, value for value and in wire order
-    let (msg, kvs) = parse_notify(&p).unwrap();
-    assert_eq!(v.msg(), msg);
-    let names: Vec<&[u8]> = v.fields().map(|(k, _)| k).collect();
-    let want: Vec<&[u8]> = kvs.iter().map(|(k, _)| k.as_bytes()).collect();
-    assert_eq!(names, want);
+    let (_, kvs) = parse_notify(&p).unwrap();
     for (k, want) in kvs {
         assert_eq!(v.get(&k).map(|x| x.to_value().unwrap()), Some(want), "{k}");
     }
@@ -270,6 +268,79 @@ fn view_accepts_what_the_owned_codec_accepts() {
     assert!(parse_notify(&p).is_err());
 }
 
+/// True when both the view and the owned codec accept `p`, false when
+/// both refuse it. Panics when only one accepts it, or when the names
+/// and values they read differ, wire order included.
+pub(crate) fn view_and_owned_accept(name: &str, p: &[u8]) -> bool {
+    match (NotifyView::parse(p, 0), parse_notify(p)) {
+        (Ok(v), Ok((msg, want))) => {
+            assert_eq!(v.msg(), msg, "{name}");
+            let owned = |(k, x): (&[u8], ValueRef<'_>)| {
+                let k = String::from_utf8_lossy(k).into_owned();
+                (k, x.to_value().unwrap())
+            };
+            let got: Vec<(String, Value)> = v.fields().map(owned).collect();
+            assert_eq!(got, want, "{name}");
+            true
+        }
+        (Err(_), Err(_)) => false,
+        (v, o) => panic!("{name}: view {v:?}, owned codec {o:?}"),
+    }
+}
+
+/// Entries of a reserved type (SPEC 2.2) are left out of the view as of
+/// the owned codec's list; lookups find what stands around them and
+/// never one of them.
+#[test]
+fn view_skips_reserved_entries() {
+    let str = |k: &str, v: &str| entry(k, Value::Str(v.into()));
+    let headers = [
+        reserved_entry(b"host"),
+        str("host", "a"),
+        len_entry(b"\xff", 0xff, &[0xff; 200]),
+        str("vary", "b"),
+        len_entry(b"l", 0x0b, &[reserved_entry(b"x"), str("k", "v")].concat()),
+        reserved_entry(b"gone"),
+    ]
+    .concat();
+    let p = [
+        payload("http-response", &[]),
+        reserved_entry(b""),
+        reserved_entry(b"uri"),
+        str("uri", "/1"),
+        len_entry(b"headers", 0x0b, &headers),
+        len_entry(b"empty", 0x0b, &reserved_entry(b"x")),
+        entry("status", Value::Uint(200)),
+        reserved_entry(b"status"),
+        reserved_entry(b"gone"),
+    ]
+    .concat();
+    assert!(view_and_owned_accept("reserved", &p));
+
+    let v = NotifyView::parse(&p, 0).unwrap();
+    let names: Vec<&[u8]> = v.fields().map(|(k, _)| k).collect();
+    assert_eq!(names, [&b"uri"[..], b"headers", b"empty", b"status"]);
+    assert_eq!(v.get_str("uri"), Some("/1"));
+    assert_eq!(v.get("status"), Some(ValueRef::Uint(200)));
+    assert_eq!(v.get("gone"), None);
+    assert_eq!(v.header("host"), Some(&b"a"[..]));
+    assert_eq!(v.header("vary"), Some(&b"b"[..]));
+    assert_eq!(v.header("gone"), None);
+    let hosts: Vec<&[u8]> = v.kvl_values("headers", "host").collect();
+    assert_eq!(hosts, [b"a"]);
+    let all: Vec<(&[u8], &[u8])> = v.kvl_entries("headers").collect();
+    assert_eq!(all, [(&b"host"[..], &b"a"[..]), (b"vary", b"b")]);
+    assert_eq!(v.kvl_entries("empty").count(), 0);
+}
+
+#[test]
+fn view_refuses_cut_reserved_entries() {
+    for (name, list) in cut_reserved_lists() {
+        let p = [payload("m", &[]), list].concat();
+        assert!(!view_and_owned_accept(&name, &p), "{name}: accepted");
+    }
+}
+
 #[test]
 fn view_full_body_flag() {
     let p = payload("http-response", &[("status", Value::Uint(206))]);
@@ -305,7 +376,7 @@ fn view_rejects_malformed_payloads() {
     }
     assert!(NotifyView::parse(&[], 0).is_err());
     let mut bad = payload("m", &[]);
-    bad.extend_from_slice(&[1, b'k', 0x7f]); // unknown value type
+    bad.extend_from_slice(&[1, b'k', 0x7f]); // no byte-len
     assert!(NotifyView::parse(&bad, 0).is_err());
     let mut bad = payload("m", &[]);
     bad.extend_from_slice(&[1, b'k', 0x0b, 3, 1, b'x']); // kvl inner cut

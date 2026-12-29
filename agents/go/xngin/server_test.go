@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -3430,12 +3431,14 @@ func verdictFirst(t *testing.T, a net.Conn, ch <-chan Frame) {
 
 // The send cap falls back to 16384 on anything but a non-zero UINT64
 // max-frame-size (SPEC types it so; the engine encodes a UINT), and on
-// a HELLO that does not decode; the agent's own cap still bounds it.
+// a HELLO that does not decode; the agent's own cap still bounds it. An
+// entry of a reserved type counts as absent.
 func TestSendCapFallbacks(t *testing.T) {
 	hello := func(v Value) []byte {
 		return KVPairs(Pair{"version", uint32(Version)},
 			Pair{"max-frame-size", v})
 	}
+	reserved := reservedEntry("max-frame-size")
 	for _, tc := range []struct {
 		name  string
 		hello []byte
@@ -3446,6 +3449,12 @@ func TestSendCapFallbacks(t *testing.T) {
 		{"int", hello(int64(1500)), 16384, 16384},
 		{"negative int", hello(int64(-1)), 16384, 16384},
 		{"str", hello("x"), 16384, 16384},
+		{"reserved type before", cat(reserved, hello(uint64(4096))), 16384,
+			4096},
+		{"reserved type after", cat(hello(uint64(4096)), reserved), 16384,
+			4096},
+		{"reserved type only", cat(KVPairs(Pair{"version",
+			uint32(Version)}), reserved), 16384, 16384},
 		{"malformed", []byte{0xff, 0xff, 0xff}, 16384, 16384},
 		{"malformed, own 2048", []byte{0xff, 0xff, 0xff}, 2048, 2048},
 	} {
@@ -3600,4 +3609,37 @@ func TestHandlerSeesHeadersTruncated(t *testing.T) {
 		t.Fatal("no handler call")
 	}
 	awaitFrame(t, ch, FrameVerdict)
+}
+
+// A NOTIFY with entries of reserved types, top level and in headers, is
+// served: the handler gets every other field and its verdict goes out.
+func TestNotifyReservedTypesServed(t *testing.T) {
+	seen := make(chan *Request, 1)
+	h := HandlerFunc(func(_ context.Context, r *Request) (*Verdict, error) {
+		seen <- r
+		return &Verdict{Action: "deny", Status: 418}, nil
+	})
+	a, ch, _ := tapConn(t, &Server{Handler: h})
+	headers := cat(reservedEntry("x-a"), KVPairs(Pair{"x-a", "1"}),
+		reservedEntry(""), KVPairs(Pair{"x-b", "2"}), reservedEntry("x-c"))
+	send(t, a, &Frame{Type: FrameNotify, SID: 1, Payload: cat(
+		notifyPayload("http-request"), reservedEntry(""),
+		KVPairs(Pair{"uri", "/r"}), reservedEntry("uri"),
+		lenEntry("headers", VTKVL, headers),
+		KVPairs(Pair{"method", "GET"}), reservedEntry("later"))})
+
+	f := awaitFrame(t, ch, FrameVerdict)
+	if action, status, _ := verdictOf(t, f); f.SID != 1 ||
+		action != "deny" || status != 418 {
+		t.Fatalf("sid %d: verdict %s %d, want sid 1 deny 418", f.SID, action,
+			status)
+	}
+	r := <-seen
+	fields := map[string]Value{"uri": "/r", "method": "GET"}
+	header := map[string][]string{"x-a": {"1"}, "x-b": {"2"}}
+	if r.Msg != "http-request" || !reflect.DeepEqual(r.Fields, fields) ||
+		!reflect.DeepEqual(r.Header, header) {
+		t.Fatalf("handler saw %q %v %v, want fields %v header %v", r.Msg,
+			r.Fields, r.Header, fields, header)
+	}
 }

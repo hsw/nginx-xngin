@@ -42,6 +42,10 @@ const (
 	VTStrList = 0x0C
 )
 
+// vtReserved is the first reserved value type: a value of it or of any
+// type above is framed as STR and BIN are (SPEC §2.2).
+const vtReserved = 0x0D
+
 // Stream lifecycle flags.
 const (
 	FlagFin   = 0x01
@@ -389,21 +393,31 @@ func (d *decoder) value() (Value, error) {
 	return nil, ErrProtocol
 }
 
-// kv returns the next (name, value); name=="" signals end of list.
+// kv returns the next (name, value); name=="" signals end of list. An
+// entry of a reserved type is skipped, whatever its name (SPEC §2.2).
 func (d *decoder) kv() (string, Value, error) {
-	if d.pos >= len(d.buf) {
-		return "", nil, nil
+	for d.pos < len(d.buf) {
+		b, err := d.lenBytes()
+		if err != nil {
+			return "", nil, err
+		}
+		if d.remaining() > 0 && d.buf[d.pos] >= vtReserved {
+			d.pos++
+			if _, err := d.lenBytes(); err != nil {
+				return "", nil, err
+			}
+			continue
+		}
+		name := string(b)
+		v, err := d.value()
+		return name, v, err
 	}
-	b, err := d.lenBytes()
-	if err != nil {
-		return "", nil, err
-	}
-	name := string(b)
-	v, err := d.value()
-	return name, v, err
+	return "", nil, nil
 }
 
-// ParseKV decodes a KV payload into ordered pairs.
+// ParseKV decodes a KV payload into ordered pairs. Entries of a value
+// type this SDK does not know (the reserved tags of SPEC §2.2) are left
+// out, in nested KVLs too.
 func ParseKV(payload []byte) ([]Pair, error) {
 	d := &decoder{buf: payload}
 	var out []Pair

@@ -159,7 +159,7 @@ fn tap_frames(sid: u64, n: &Notify, body: &[u8]) -> Vec<u8> {
 /// A NOTIFY on `sid` with `flags` that does not parse.
 fn malformed(sid: u64, flags: u32) -> Vec<u8> {
     let mut p = Notify::default().payload();
-    p.extend_from_slice(&[1, b'k', 0x7f]); // unknown value type
+    p.extend_from_slice(&[1, b'k', 0x7f]); // no byte-len
     Frame::new(FT_NOTIFY, flags, sid, 0, p).marshal()
 }
 

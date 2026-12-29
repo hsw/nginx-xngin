@@ -4,6 +4,7 @@ use serde_json::Value as J;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use crate::proto::*;
+use crate::sink_tests::view_and_owned_accept;
 
 fn load() -> Vec<J> {
     let doc: J = serde_json::from_str(include_str!(
@@ -80,6 +81,11 @@ fn semantic_eq(got: &Value, want: &Value) -> bool {
     }
 }
 
+/// The payload of `f` as a NOTIFY: behind a msg name.
+fn as_notify(f: &Frame) -> Vec<u8> {
+    [&[1, b'm'], &f.payload[..]].concat()
+}
+
 #[test]
 fn conformance() {
     for v in load() {
@@ -137,6 +143,7 @@ fn conformance() {
                         ea[1]
                     );
                 }
+                assert!(view_and_owned_accept(name, &as_notify(f)), "{name}: refused as NOTIFY");
             }
             "malformed-frame" => {
                 let mut buf = wire.clone();
@@ -144,6 +151,8 @@ fn conformance() {
                 assert_eq!(frames.len(), 1, "{name}");
                 assert_eq!(frames[0].typ, v["ftype"].as_u64().unwrap() as u8, "{name}");
                 assert!(frames[0].kvs().is_err(), "{name}: payload accepted");
+                assert!(!view_and_owned_accept(name, &as_notify(&frames[0])),
+                        "{name}: accepted as NOTIFY");
             }
             _ => panic!("unknown kind {kind}"),
         }

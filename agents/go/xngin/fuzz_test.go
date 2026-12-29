@@ -26,7 +26,7 @@ func cat(parts ...[]byte) []byte {
 }
 
 // malformedLengths are inputs with attacker-controlled huge lengths in
-// frame, string, name and STRLIST positions.
+// frame, string, name, STRLIST and reserved-type positions.
 var malformedLengths = map[string][]byte{
 	"frame-len":     cat(hugeLen, []byte{0x08, 0, 0, 0, 0, 0, 0}),
 	"frame-len-big": cat(appendVarint(nil, DefaultMaxFrame+1), []byte{0x08}),
@@ -36,6 +36,7 @@ var malformedLengths = map[string][]byte{
 	"str-len":       frameWith(cat([]byte{1, 'a', VTStr}, hugeLen, []byte("x"))),
 	"bin-len":       frameWith(cat([]byte{1, 'a', VTBin}, hugeLen, []byte("x"))),
 	"kvl-len":       frameWith(cat([]byte{1, 'a', VTKVL}, hugeLen, []byte("x"))),
+	"reserved-len":  frameWith(cat([]byte{1, 'a', 0x0D}, hugeLen, []byte("x"))),
 	"strlist-count": frameWith(cat([]byte{1, 'a', VTStrList}, hugeLen, []byte{1, 'x'})),
 	"strlist-elem":  frameWith(cat([]byte{1, 'a', VTStrList, 1}, hugeLen, []byte("x"))),
 	"strlist-2^62":  frameWith(cat([]byte{1, 'a', VTStrList}, appendVarint(nil, 1<<62))),
@@ -82,6 +83,7 @@ func TestParseFramesMax(t *testing.T) {
 func FuzzFrames(f *testing.F) {
 	f.Add([]byte{0x0a, 0x08, 0, 0, 0, 0, 0, 0})
 	f.Add([]byte{})
+	f.Add(frameWith(cat(reservedEntry("x"), KVPairs(Pair{"a", "b"}))))
 	for _, data := range malformedLengths {
 		f.Add(data)
 	}

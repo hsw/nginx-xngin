@@ -83,7 +83,7 @@ The other harnesses run the same way: `fuzz_<target>` over
 | `ja4t` | `test/harness/ja4t.py` |
 | `ja4` | `test/harness/ja4.py` (JA4, JA4one) and `fp_oracle.py` (quic-tps), on well-formed ClientHellos; a malformed one only has to give no fingerprint exactly when it is too short or not a ClientHello |
 | `h2fp` | `test/harness/h2fp.py` (Akamai h2 fingerprint of the generated conns) and `fp_oracle.py` (QPACK field sections, h3 settings, Huffman lengths); in-process, the harness's own HPACK/QPACK/Huffman encoder for a round trip, and a canonical-code Huffman decoder |
-| `xnap` | `test/harness/xnap.py`'s reader, with the engine's rules where the agent side differs (varints modulo 2^64, STR bytes not UTF-8 checked, reserved types stepped over); in-process, `ngx_xnap_kv_check` against the recursive walk |
+| `xnap` | `test/harness/xnap.py`'s reader, with the engine's rules where the agent side differs (varints modulo 2^64, STR bytes not UTF-8 checked, an entry of a reserved type rendered by its tag where `Reader.kv` leaves it out); in-process, `ngx_xnap_kv_check` against the recursive walk |
 
 With `XNGIN_FUZZ_PRINT=1` a harness prints `<input hex>\t<result>` per
 input (`NONE` when the parser declines); the differential runs the

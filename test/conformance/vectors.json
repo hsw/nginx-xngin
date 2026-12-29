@@ -818,6 +818,353 @@
       "kind": "malformed-frame",
       "ftype": 5,
       "hex": "a30105000000011b0006616374696f6e0905616c6c6f7704766172730b8601016b0b8101016b0b7d016b0b79016b0b75016b0b71016b0b6d016b0b69016b0b65016b0b61016b0b5d016b0b59016b0b55016b0b51016b0b4d016b0b49016b0b45016b0b41016b0b3d016b0b39016b0b35016b0b31016b0b2d016b0b29016b0b25016b0b21016b0b1d016b0b19016b0b15016b0b11016b0b0d016b0b09016b0b05016b090176"
+    },
+    {
+      "name": "verdict-reserved-types",
+      "kind": "frame",
+      "ftype": 5,
+      "flags": 1,
+      "sid": 29,
+      "fid": 0,
+      "expect_kv": [
+        [
+          "action",
+          "deny"
+        ],
+        [
+          "status",
+          403
+        ]
+      ],
+      "hex": "880205000000011d00000d02010206616374696f6e090464656e7906616374696f6e0e05616c6c6f7702fffe80000673746174757303a60606782d6c617374ffc801ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+    },
+    {
+      "name": "verdict-reserved-types-kvl",
+      "kind": "frame",
+      "ftype": 5,
+      "flags": 1,
+      "sid": 31,
+      "fid": 0,
+      "expect_kv": [
+        [
+          "action",
+          "allow"
+        ],
+        [
+          "hdr-set",
+          {
+            "$pairs": [
+              [
+                "x-added",
+                "1"
+              ]
+            ]
+          }
+        ],
+        [
+          "vars",
+          {
+            "$pairs": [
+              [
+                "rule",
+                "acl-pass"
+              ],
+              [
+                "nested",
+                {
+                  "$pairs": [
+                    [
+                      "k",
+                      "v"
+                    ]
+                  ]
+                }
+              ]
+            ]
+          }
+        ],
+        [
+          "res-hdr-set",
+          {
+            "$pairs": []
+          }
+        ],
+        [
+          "reason",
+          "clean"
+        ]
+      ],
+      "hex": "950105000000011f0006616374696f6e0905616c6c6f77076864722d7365740b2307782d66697273740d02010207782d616464656409013106782d6c617374ff0378797a04766172730b240472756c65090861636c2d70617373066e65737465640b0c016b0d0378797a016b0901760b7265732d6864722d7365740b0c06782d6f6e6c790d0378797a06726561736f6e0905636c65616e"
+    },
+    {
+      "name": "engine-hello-reserved-types",
+      "kind": "frame",
+      "ftype": 1,
+      "flags": 0,
+      "sid": 0,
+      "fid": 0,
+      "expect_kv": [
+        [
+          "max-frame-size",
+          4096
+        ]
+      ],
+      "hex": "39010000000000000e6d61782d6672616d652d73697a650d038080010e6d61782d6672616d652d73697a6506802006782d6c617374ff0378797a"
+    },
+    {
+      "name": "verdict-reserved-kvl-depth-32",
+      "kind": "frame",
+      "ftype": 5,
+      "flags": 1,
+      "sid": 37,
+      "fid": 0,
+      "expect_kv": [
+        [
+          "action",
+          "allow"
+        ],
+        [
+          "vars",
+          {
+            "$pairs": [
+              [
+                "k",
+                {
+                  "$pairs": [
+                    [
+                      "k",
+                      {
+                        "$pairs": [
+                          [
+                            "k",
+                            {
+                              "$pairs": [
+                                [
+                                  "k",
+                                  {
+                                    "$pairs": [
+                                      [
+                                        "k",
+                                        {
+                                          "$pairs": [
+                                            [
+                                              "k",
+                                              {
+                                                "$pairs": [
+                                                  [
+                                                    "k",
+                                                    {
+                                                      "$pairs": [
+                                                        [
+                                                          "k",
+                                                          {
+                                                            "$pairs": [
+                                                              [
+                                                                "k",
+                                                                {
+                                                                  "$pairs": [
+                                                                    [
+                                                                      "k",
+                                                                      {
+                                                                        "$pairs": [
+                                                                          [
+                                                                            "k",
+                                                                            {
+                                                                              "$pairs": [
+                                                                                [
+                                                                                  "k",
+                                                                                  {
+                                                                                    "$pairs": [
+                                                                                      [
+                                                                                        "k",
+                                                                                        {
+                                                                                          "$pairs": [
+                                                                                            [
+                                                                                              "k",
+                                                                                              {
+                                                                                                "$pairs": [
+                                                                                                  [
+                                                                                                    "k",
+                                                                                                    {
+                                                                                                      "$pairs": [
+                                                                                                        [
+                                                                                                          "k",
+                                                                                                          {
+                                                                                                            "$pairs": [
+                                                                                                              [
+                                                                                                                "k",
+                                                                                                                {
+                                                                                                                  "$pairs": [
+                                                                                                                    [
+                                                                                                                      "k",
+                                                                                                                      {
+                                                                                                                        "$pairs": [
+                                                                                                                          [
+                                                                                                                            "k",
+                                                                                                                            {
+                                                                                                                              "$pairs": [
+                                                                                                                                [
+                                                                                                                                  "k",
+                                                                                                                                  {
+                                                                                                                                    "$pairs": [
+                                                                                                                                      [
+                                                                                                                                        "k",
+                                                                                                                                        {
+                                                                                                                                          "$pairs": [
+                                                                                                                                            [
+                                                                                                                                              "k",
+                                                                                                                                              {
+                                                                                                                                                "$pairs": [
+                                                                                                                                                  [
+                                                                                                                                                    "k",
+                                                                                                                                                    {
+                                                                                                                                                      "$pairs": [
+                                                                                                                                                        [
+                                                                                                                                                          "k",
+                                                                                                                                                          {
+                                                                                                                                                            "$pairs": [
+                                                                                                                                                              [
+                                                                                                                                                                "k",
+                                                                                                                                                                {
+                                                                                                                                                                  "$pairs": [
+                                                                                                                                                                    [
+                                                                                                                                                                      "k",
+                                                                                                                                                                      {
+                                                                                                                                                                        "$pairs": [
+                                                                                                                                                                          [
+                                                                                                                                                                            "k",
+                                                                                                                                                                            {
+                                                                                                                                                                              "$pairs": [
+                                                                                                                                                                                [
+                                                                                                                                                                                  "k",
+                                                                                                                                                                                  {
+                                                                                                                                                                                    "$pairs": [
+                                                                                                                                                                                      [
+                                                                                                                                                                                        "k",
+                                                                                                                                                                                        {
+                                                                                                                                                                                          "$pairs": [
+                                                                                                                                                                                            [
+                                                                                                                                                                                              "k",
+                                                                                                                                                                                              {
+                                                                                                                                                                                                "$pairs": [
+                                                                                                                                                                                                  [
+                                                                                                                                                                                                    "k",
+                                                                                                                                                                                                    {
+                                                                                                                                                                                                      "$pairs": [
+                                                                                                                                                                                                        [
+                                                                                                                                                                                                          "k",
+                                                                                                                                                                                                          "v"
+                                                                                                                                                                                                        ]
+                                                                                                                                                                                                      ]
+                                                                                                                                                                                                    }
+                                                                                                                                                                                                  ]
+                                                                                                                                                                                                ]
+                                                                                                                                                                                              }
+                                                                                                                                                                                            ]
+                                                                                                                                                                                          ]
+                                                                                                                                                                                        }
+                                                                                                                                                                                      ]
+                                                                                                                                                                                    ]
+                                                                                                                                                                                  }
+                                                                                                                                                                                ]
+                                                                                                                                                                              ]
+                                                                                                                                                                            }
+                                                                                                                                                                          ]
+                                                                                                                                                                        ]
+                                                                                                                                                                      }
+                                                                                                                                                                    ]
+                                                                                                                                                                  ]
+                                                                                                                                                                }
+                                                                                                                                                              ]
+                                                                                                                                                            ]
+                                                                                                                                                          }
+                                                                                                                                                        ]
+                                                                                                                                                      ]
+                                                                                                                                                    }
+                                                                                                                                                  ]
+                                                                                                                                                ]
+                                                                                                                                              }
+                                                                                                                                            ]
+                                                                                                                                          ]
+                                                                                                                                        }
+                                                                                                                                      ]
+                                                                                                                                    ]
+                                                                                                                                  }
+                                                                                                                                ]
+                                                                                                                              ]
+                                                                                                                            }
+                                                                                                                          ]
+                                                                                                                        ]
+                                                                                                                      }
+                                                                                                                    ]
+                                                                                                                  ]
+                                                                                                                }
+                                                                                                              ]
+                                                                                                            ]
+                                                                                                          }
+                                                                                                        ]
+                                                                                                      ]
+                                                                                                    }
+                                                                                                  ]
+                                                                                                ]
+                                                                                              }
+                                                                                            ]
+                                                                                          ]
+                                                                                        }
+                                                                                      ]
+                                                                                    ]
+                                                                                  }
+                                                                                ]
+                                                                              ]
+                                                                            }
+                                                                          ]
+                                                                        ]
+                                                                      }
+                                                                    ]
+                                                                  ]
+                                                                }
+                                                              ]
+                                                            ]
+                                                          }
+                                                        ]
+                                                      ]
+                                                    }
+                                                  ]
+                                                ]
+                                              }
+                                            ]
+                                          ]
+                                        }
+                                      ]
+                                    ]
+                                  }
+                                ]
+                              ]
+                            }
+                          ]
+                        ]
+                      }
+                    ]
+                  ]
+                }
+              ]
+            ]
+          }
+        ]
+      ],
+      "hex": "ae010500000001250006616374696f6e0905616c6c6f7704766172730b9101016b0b8c01016b0b8701016b0b8201016b0b7e016b0b7a016b0b76016b0b72016b0b6e016b0b6a016b0b66016b0b62016b0b5e016b0b5a016b0b56016b0b52016b0b4e016b0b4a016b0b46016b0b42016b0b3e016b0b3a016b0b36016b0b32016b0b2e016b0b2a016b0b26016b0b22016b0b1e016b0b1a016b0b16016b0b1201780d09016b0b05016b090176016b090176"
+    },
+    {
+      "name": "verdict-reserved-past-end",
+      "kind": "malformed-frame",
+      "ftype": 5,
+      "hex": "1c0500000001210006616374696f6e0905616c6c6f7701780d0478797a"
+    },
+    {
+      "name": "verdict-reserved-past-kvl-end",
+      "kind": "malformed-frame",
+      "ftype": 5,
+      "hex": "310500000001230006616374696f6e0905616c6c6f7704766172730b0701780d1178797a06726561736f6e0905636c65616e"
     }
   ],
   "fp": [

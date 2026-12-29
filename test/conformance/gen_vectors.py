@@ -210,12 +210,18 @@ def malformed_frame(name, ftype, flags, sid, fid, payload_kv):
     })
 
 
-def nested_kvl(levels):
-    """A KVL `levels` deep; as a payload value it is level 1."""
-    v = [("k", "v")]
+def nested_kvl(levels, deepest=(("k", "v"),)):
+    """A KVL `levels` deep; as a payload value it is level 1. `deepest`:
+       the entries of the innermost one."""
+    v = list(deepest)
     for _ in range(levels - 1):
         v = [("k", v)]
     return v
+
+
+def reserved(tag, data):
+    """A value of a reserved type (SPEC §2.2): varint byte-len + bytes."""
+    return xnap.Raw(tag, xnap.enc_varint(len(data)) + data)
 
 
 def varint(name, v):
@@ -339,6 +345,54 @@ frame("verdict-kvl-depth-32", xnap.FT_VERDICT, xnap.FL_FIN, 25, 0,
       [("action", "allow"), ("vars", nested_kvl(KVL_DEPTH))])
 malformed_frame("verdict-kvl-depth-33", xnap.FT_VERDICT, xnap.FL_FIN, 27, 0,
                 [("action", "allow"), ("vars", nested_kvl(KVL_DEPTH + 1))])
+
+# Entries of a reserved value type (SPEC §2.2) are left out of
+# 'expect_kv', whatever their name or bytes; the rest decodes.
+frame("verdict-reserved-types", xnap.FT_VERDICT, xnap.FL_FIN, 29, 0,
+      [("", reserved(0x0D, b"\x01\x02")),
+       ("action", "deny"),
+       ("action", reserved(0x0E, b"allow")),
+       (b"\xff\xfe", reserved(0x80, b"")),
+       ("status", xnap.Raw(xnap.VT_INT32, xnap.enc_svarint(403))),
+       ("x-last", reserved(0xFF, b"\xff" * 200))])
+frame("verdict-reserved-types-kvl", xnap.FT_VERDICT, xnap.FL_FIN, 31, 0,
+      [("action", "allow"),
+       ("hdr-set", [("x-first", reserved(0x0D, b"\x01\x02")),
+                    ("x-added", "1"),
+                    ("x-last", reserved(0xFF, b"xyz"))]),
+       ("vars", [("rule", "acl-pass"),
+                 ("nested", [("k", reserved(0x0D, b"xyz")), ("k", "v")])]),
+       ("res-hdr-set", [("x-only", reserved(0x0D, b"xyz"))]),
+       ("reason", "clean")])
+frame("engine-hello-reserved-types", xnap.FT_ENGINE_HELLO, 0, 0, 0,
+      [("max-frame-size", reserved(0x0D, b"\x80\x80\x01")),
+       ("max-frame-size", xnap.Raw(xnap.VT_UINT64, xnap.enc_varint(4096))),
+       ("x-last", reserved(0xFF, b"xyz"))])
+# In the deepest KVL allowed, a reserved value whose bytes read as a
+# further KVL is no nesting level: a skipped value is not looked into.
+frame("verdict-reserved-kvl-depth-32", xnap.FT_VERDICT, xnap.FL_FIN, 37, 0,
+      [("action", "allow"),
+       ("vars", nested_kvl(KVL_DEPTH, [
+           ("x", reserved(0x0D, xnap.enc_kv("k", nested_kvl(1)))),
+           ("k", "v")]))])
+
+# A reserved value that runs past the end of its list is malformed.
+malformed_frame("verdict-reserved-past-end", xnap.FT_VERDICT, xnap.FL_FIN,
+                33, 0,
+                [("action", "allow"),
+                 ("x", xnap.Raw(0x0D, xnap.enc_varint(4) + b"xyz"))])
+# Past the end of its KVL, but not of the payload: the byte-len covers
+# the entry after the KVL to its last byte, so a decoder that checks
+# against the payload's end finds nothing else wrong.
+after = ("reason", "clean")
+past_kvl = xnap.enc_kv("x", xnap.Raw(
+    0x0D, xnap.enc_varint(3 + len(xnap.enc_kv(*after))) + b"xyz"))
+malformed_frame("verdict-reserved-past-kvl-end", xnap.FT_VERDICT,
+                xnap.FL_FIN, 35, 0,
+                [("action", "allow"),
+                 ("vars", xnap.Raw(xnap.VT_KVL, xnap.enc_varint(len(past_kvl))
+                                   + past_kvl)),
+                 after])
 
 out = os.path.join(os.path.dirname(__file__), "vectors.json")
 with open(out, "w") as f:

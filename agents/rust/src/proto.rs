@@ -11,6 +11,9 @@ pub(crate) const MIN_MAX_FRAME: u32 = 1024;
 /// Deepest KVL nesting a decoder accepts (SPEC.md §3.2); a payload's
 /// KVL value is level 1. Bounds the decoder's recursion.
 pub const MAX_KVL_DEPTH: usize = 32;
+/// The first reserved value type: a value of it or of any type above is
+/// framed as STR and BIN are (SPEC.md §2.2).
+const VT_RESERVED: u8 = 0x0d;
 /// The NOTIFY message name of a response (SPEC.md §4.5).
 pub(crate) const MSG_HTTP_RESPONSE: &str = "http-response";
 
@@ -132,8 +135,9 @@ impl<'a> ValueRef<'a> {
 
     /// Owned copy, exactly what [`Reader::value`] returns: a STR,
     /// STRLIST item or KVL key that is not UTF-8 is decoded lossily
-    /// (U+FFFD); a KVL with a malformed entry, or nested past
-    /// [`MAX_KVL_DEPTH`] levels (this one counted as level 1), fails.
+    /// (U+FFFD); a KVL entry of a reserved type is left out; a KVL with a
+    /// malformed entry, or nested past [`MAX_KVL_DEPTH`] levels (this one
+    /// counted as level 1), fails.
     pub fn to_value(&self) -> Result<Value, ProtoError> {
         Ok(match *self {
             ValueRef::Null => Value::Null,
@@ -305,6 +309,8 @@ impl<'a> Reader<'a> {
     /// byte-ish values as slices of the buffer. The one XNAP type-tag
     /// decoder: [`value`](Self::value) is built on it. A STRLIST is
     /// walked to find its end; a KVL body is taken as is, unparsed.
+    /// A reserved type (SPEC.md §2.2) is an error, there is no value to
+    /// return: [`kv_list`](Self::kv_list) skips an entry of one.
     pub fn value_ref(&mut self) -> Result<ValueRef<'a>, ProtoError> {
         let t = self.take(1)?[0];
         Ok(match t {
@@ -337,6 +343,9 @@ impl<'a> Reader<'a> {
         })
     }
 
+    /// Decode one typed value into an owned [`Value`]. A reserved type is
+    /// an error, as in [`value_ref`](Self::value_ref); inside a KVL its
+    /// entry is skipped.
     pub fn value(&mut self) -> Result<Value, ProtoError> {
         self.value_in(0)
     }
@@ -352,8 +361,8 @@ impl<'a> Reader<'a> {
                 }
                 let mut r = Reader::new(b);
                 let mut out = Vec::new();
-                while !r.eof() {
-                    out.push(r.kv_in(depth + 1)?);
+                while let Some(kv) = r.kv_in(depth + 1)? {
+                    out.push(kv);
                 }
                 Ok(Value::Kvl(out))
             }
@@ -361,18 +370,46 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// Next (name, value) or None at end of payload.
+    /// The name of the next entry, the position left at its value; None
+    /// at the end of the list. Entries of a reserved type (SPEC.md §2.2)
+    /// are stepped over, whatever their name, the value's bytes unseen.
+    /// A missing tag is left for [`value_ref`](Self::value_ref) to refuse.
+    pub(crate) fn entry_name(&mut self) -> Result<Option<&'a [u8]>, ProtoError> {
+        while !self.eof() {
+            let name = self.take_len()?;
+            match self.buf.get(self.pos) {
+                Some(&t) if t >= VT_RESERVED => {
+                    self.pos += 1;
+                    self.take_len()?;
+                }
+                _ => return Ok(Some(name)),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Next (name, value), stepping over entries of a reserved type
+    /// (SPEC.md §2.2); an error when no entry is left. Only reserved
+    /// entries may be left while [`eof`](Self::eof) is false, so a loop
+    /// on `!eof()` can fail at the end of a valid payload: read a whole
+    /// list with [`kv_list`](Self::kv_list).
     pub fn kv(&mut self) -> Result<(String, Value), ProtoError> {
-        self.kv_in(0)
+        self.kv_in(0)?.ok_or(ProtoError("no entry left"))
     }
 
-    fn kv_in(&mut self, depth: usize) -> Result<(String, Value), ProtoError> {
+    /// The next entry not of a reserved type, None at the end of the list.
+    fn kv_in(&mut self, depth: usize) -> Result<Option<(String, Value)>, ProtoError> {
+        let Some(name) = self.entry_name()? else {
+            return Ok(None);
+        };
         // a header name inside a KVL is wire bytes too
-        let name = lossy(self.take_len()?);
-        let v = self.value_in(depth)?;
-        Ok((name, v))
+        let name = lossy(name);
+        Ok(Some((name, self.value_in(depth)?)))
     }
 
+    /// The (name, value) entries up to the end. An entry of a reserved
+    /// type (SPEC.md §2.2) is left out, whatever its name, in nested KVLs
+    /// too; one that is cut or runs past the end of its list is an error.
     pub fn kv_list(&mut self) -> Result<Vec<(String, Value)>, ProtoError> {
         self.kv_list_in(0)
     }
@@ -380,8 +417,8 @@ impl<'a> Reader<'a> {
     /// The KVs up to the end, each value inside `depth` enclosing KVLs.
     fn kv_list_in(&mut self, depth: usize) -> Result<Vec<(String, Value)>, ProtoError> {
         let mut out = Vec::new();
-        while !self.eof() {
-            out.push(self.kv_in(depth)?);
+        while let Some(kv) = self.kv_in(depth)? {
+            out.push(kv);
         }
         Ok(out)
     }
