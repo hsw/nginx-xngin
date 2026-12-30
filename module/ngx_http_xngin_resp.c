@@ -1771,12 +1771,196 @@ ngx_http_xngin_resp_negotiated(ngx_http_xngin_group_t *g)
 }
 
 
-/* the line this response goes to: the first one in effect; NULL when
-   none is */
-static ngx_http_xngin_resp_line_t *
-ngx_http_xngin_resp_select(ngx_http_xngin_loc_conf_t *lcf)
+/* request state that evaluating a variable can change: nginx caches
+   what it evaluates, and a regex map overwrites the captures ($1..).
+   vars_save keeps it, vars_restore puts it back (as often as needed),
+   vars_free ends it */
+typedef struct {
+    ngx_http_variable_value_t  *vars;      /* r->variables, then the
+                                              captures' contents; NULL:
+                                              nothing is saved */
+    size_t                      vlen;
+    size_t                      clen;
+#if (NGX_PCRE)
+    int                        *captures;
+    u_char                     *captures_data;
+    ngx_uint_t                  ncaptures;
+    unsigned                    realloc_captures:1;
+#endif
+} ngx_http_xngin_saved_vars_t;
+
+
+static ngx_int_t
+ngx_http_xngin_vars_save(ngx_http_request_t *r,
+    ngx_http_xngin_saved_vars_t *sv)
 {
-    return lcf->resp_lines ? lcf->resp_lines->elts : NULL;
+    ngx_http_core_main_conf_t  *cmcf;
+
+    cmcf = ngx_http_get_module_main_conf(r, ngx_http_core_module);
+
+    sv->vlen = cmcf->variables.nelts * sizeof(ngx_http_variable_value_t);
+    sv->clen = 0;
+
+#if (NGX_PCRE)
+    sv->captures = r->captures;
+    sv->captures_data = r->captures_data;
+    sv->ncaptures = r->ncaptures;
+    sv->realloc_captures = r->realloc_captures;
+
+    if (r->captures) {
+        sv->clen = cmcf->ncaptures * sizeof(int);
+    }
+#endif
+
+    sv->vars = ngx_alloc(sv->vlen + sv->clen, r->connection->log);
+    if (sv->vars == NULL) {
+        return NGX_ERROR;
+    }
+
+    ngx_memcpy(sv->vars, r->variables, sv->vlen);
+
+#if (NGX_PCRE)
+    if (sv->clen) {
+        ngx_memcpy((u_char *) sv->vars + sv->vlen, sv->captures, sv->clen);
+    }
+#endif
+
+    return NGX_OK;
+}
+
+
+static void
+ngx_http_xngin_vars_restore(ngx_http_request_t *r,
+    ngx_http_xngin_saved_vars_t *sv)
+{
+    ngx_int_t                    rid;
+    ngx_uint_t                   keep;
+    ngx_http_variable_value_t    ridv;
+    ngx_http_xngin_main_conf_t  *mmcf;
+
+    mmcf = ngx_http_get_module_main_conf(r, ngx_http_xngin_module);
+    rid = mmcf->request_id_index;
+
+    /* $request_id generated since the save stays: a NOTIFY may carry
+       it already, or will */
+    ridv = r->variables[rid];
+    keep = !sv->vars[rid].valid && ridv.valid;
+
+    ngx_memcpy(r->variables, sv->vars, sv->vlen);
+
+    if (keep) {
+        r->variables[rid] = ridv;
+    }
+
+#if (NGX_PCRE)
+    if (sv->clen) {
+        ngx_memcpy(sv->captures, (u_char *) sv->vars + sv->vlen, sv->clen);
+    }
+
+    r->captures = sv->captures;
+    r->captures_data = sv->captures_data;
+    r->ncaptures = sv->ncaptures;
+    r->realloc_captures = sv->realloc_captures;
+#endif
+}
+
+
+static void
+ngx_http_xngin_vars_free(ngx_http_xngin_saved_vars_t *sv)
+{
+    ngx_free(sv->vars);
+    sv->vars = NULL;
+}
+
+
+/* an if= condition: NGX_OK true, NGX_DECLINED false (an empty value or
+   "0"), NGX_ERROR not evaluated for lack of memory, also when `sv`
+   holds nothing.  A variable whose own handler fails, for lack of
+   memory too, is no NGX_ERROR: nginx takes an empty value for it.  The
+   variables are back as `sv` has them on return */
+static ngx_int_t
+ngx_http_xngin_cond_eval(ngx_http_request_t *r, ngx_http_complex_value_t *cv,
+    ngx_http_xngin_saved_vars_t *sv)
+{
+    ngx_int_t  rc;
+    ngx_str_t  val;
+
+    if (sv->vars == NULL) {
+        return NGX_ERROR;
+    }
+
+    if (XNGIN_FAULT_HIT(RESP_COND, 0)
+        || ngx_http_complex_value(r, cv, &val) != NGX_OK)
+    {
+        rc = NGX_ERROR;
+
+    } else if (val.len == 0 || (val.len == 1 && val.data[0] == '0')) {
+        rc = NGX_DECLINED;
+
+    } else {
+        rc = NGX_OK;
+    }
+
+    ngx_http_xngin_vars_restore(r, sv);
+
+    return rc;
+}
+
+
+/* the line this response goes to: the first one in effect without a
+   condition or with a true one; NULL when there is none.  A condition
+   that could not be evaluated is true for a blocking line, or a lack of
+   memory would end the hold, and false for an async one.  Without a
+   condition nothing is saved or evaluated */
+static ngx_http_xngin_resp_line_t *
+ngx_http_xngin_resp_select(ngx_http_request_t *r,
+    ngx_http_xngin_loc_conf_t *lcf)
+{
+    ngx_int_t                     rc;
+    ngx_uint_t                    i, tried;
+    ngx_http_xngin_resp_line_t   *ln, *found;
+    ngx_http_xngin_saved_vars_t   sv;
+
+    ln = lcf->resp_lines->elts;
+    found = NULL;
+    tried = 0;
+    sv.vars = NULL;
+
+    for (i = 0; i < lcf->resp_lines->nelts; i++) {
+        rc = NGX_OK;
+
+        if (ln[i].cond != NULL) {
+            if (!tried) {
+                tried = 1;
+
+                /* on failure sv stays empty: every condition fails */
+                if (!XNGIN_FAULT_HIT(RESP_COND, 0)) {
+                    (void) ngx_http_xngin_vars_save(r, &sv);
+                }
+            }
+
+            rc = ngx_http_xngin_cond_eval(r, ln[i].cond, &sv);
+        }
+
+        ngx_log_debug3(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                       "xngin: response line %ui \"%V\": %s",
+                       i, &ln[i].group->name,
+                       rc == NGX_OK ? "true"
+                       : rc == NGX_DECLINED ? "false" : "failed");
+
+        if (rc == NGX_OK
+            || (rc == NGX_ERROR && ln[i].mode == XNAP_MODE_BLOCKING))
+        {
+            /* the only one: without `break` the later lines that may
+               match name the same group (check_resp_lines) */
+            found = &ln[i];
+            break;
+        }
+    }
+
+    ngx_http_xngin_vars_free(&sv);
+
+    return found;
 }
 
 
@@ -1948,6 +2132,27 @@ ngx_http_xngin_test_type(ngx_http_request_t *r, ngx_hash_t *types_hash)
 }
 
 
+/* the upstream's own 206 to the client's Range (nginx ranges below
+   this filter): a window can't stand for the whole body.  Under strip,
+   or with no client Range forwarded (a local 206, an unprompted one,
+   Range stripped by an earlier location, added by an agent, a 206 after
+   an X-Accel-Redirect hop; under pass also a cacheable request or one
+   that passes no client headers), it is held as any other response; see
+   range_forwarded for what is assumed.  r->upstream outlives a hop: a
+   local 206 after an upstream's error still has one, its status is the
+   error's */
+static ngx_uint_t
+ngx_http_xngin_resp_ranged(ngx_http_request_t *r,
+    ngx_http_xngin_loc_conf_t *lcf)
+{
+    return r->headers_out.status == NGX_HTTP_PARTIAL_CONTENT
+           && lcf->res_range != XNAP_RESRANGE_STRIP
+           && ngx_http_xngin_range_forwarded(r,
+                  lcf->res_range == XNAP_RESRANGE_FAIL)
+           && r->upstream->headers_in.status_n == NGX_HTTP_PARTIAL_CONTENT;
+}
+
+
 /* the response goes to the blocking line `ln` and passed resp_skip and
    resp_sliced.
    1 = hold for inspection, 0 = pass through, -1 = declared length is
@@ -1989,21 +2194,7 @@ ngx_http_xngin_resp_eligible(ngx_http_request_t *r,
         return 0;
     }
 
-    /* the upstream's own 206 to the client's Range (nginx ranges
-       below this filter): a window can't stand for the whole body.
-       Under strip, or with no client Range forwarded (a local 206, an
-       unprompted one, Range stripped by an earlier location, added by
-       an agent, a 206 after an X-Accel-Redirect hop; under pass also
-       a cacheable request or one that passes no client headers), it
-       is held as any other response; see range_forwarded for what is
-       assumed.  r->upstream outlives a hop: a local 206 after an
-       upstream's error still has one, its status is the error's */
-    ranged = (r->headers_out.status == NGX_HTTP_PARTIAL_CONTENT
-              && lcf->res_range != XNAP_RESRANGE_STRIP
-              && ngx_http_xngin_range_forwarded(r,
-                     lcf->res_range == XNAP_RESRANGE_FAIL)
-              && r->upstream->headers_in.status_n
-                 == NGX_HTTP_PARTIAL_CONTENT);
+    ranged = ngx_http_xngin_resp_ranged(r, lcf);
 
     if (!ngx_http_xngin_test_type(r, &lcf->res_types)) {
         /* a multipart/byteranges 206 carries parts of the entity,
@@ -2081,7 +2272,8 @@ ngx_http_xngin_resp_ctx_new(ngx_http_request_t *r,
 {
     ngx_http_xngin_ctx_t *rctx;
 
-    rctx = ngx_pcalloc(r->pool, sizeof(ngx_http_xngin_ctx_t));
+    rctx = XNGIN_FAULT_HIT(RESP_STATE, 0)
+           ? NULL : ngx_pcalloc(r->pool, sizeof(ngx_http_xngin_ctx_t));
     if (rctx == NULL) {
         return NULL;
     }
@@ -2151,7 +2343,8 @@ ngx_http_xngin_header_filter(ngx_http_request_t *r)
                skipping the hold entirely.  Also when no line is in
                effect or a tap takes the response: the header ops an
                earlier hop persisted apply */
-            ctx = ngx_http_xngin_ctx_new(r);
+            ctx = XNGIN_FAULT_HIT(RESP_STATE, 0)
+                  ? NULL : ngx_http_xngin_ctx_new(r);
             if (ctx == NULL) {
                 /* no memory for the ctx: the response can be neither
                    held nor failed, so fail close ends the request with
@@ -2178,7 +2371,21 @@ ngx_http_xngin_header_filter(ngx_http_request_t *r)
     if (lcf->resp_lines && !ngx_http_xngin_resp_skip(r, ctx)
         && !ngx_http_xngin_resp_sliced(r))
     {
-        ln = ngx_http_xngin_resp_select(lcf);
+        ln = ngx_http_xngin_resp_select(r, lcf);
+
+        /* a multipart/byteranges 206 carries parts of the entity,
+           whatever the conditions say of it: under xngin_res_range fail
+           a multi-range Range must not slip past the blocking lines.
+           Such a response is never held: resp_eligible gives the fail
+           policy or lets it pass.  No async line gets it either */
+        if ((ln == NULL || ln->mode != XNAP_MODE_BLOCKING)
+            && lcf->range_line != NULL
+            && lcf->res_range == XNAP_RESRANGE_FAIL
+            && ngx_http_xngin_ct_byteranges(&r->headers_out.content_type)
+            && ngx_http_xngin_resp_ranged(r, lcf))
+        {
+            ln = lcf->range_line;
+        }
     }
 
     if (ln && ln->mode == XNAP_MODE_ASYNC) {
@@ -2453,98 +2660,6 @@ ngx_http_xngin_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
 
 /* ---------- async response tap (xngin_response async) ---------- */
 
-/* request state that evaluating the tap's xngin_var values and pick
-   key can change, kept by tap_vars_save for tap_vars_restore */
-typedef struct {
-    ngx_http_variable_value_t  *vars;      /* r->variables, then the
-                                              captures' contents */
-    size_t                      vlen;
-    size_t                      clen;
-#if (NGX_PCRE)
-    int                        *captures;
-    u_char                     *captures_data;
-    ngx_uint_t                  ncaptures;
-    unsigned                    realloc_captures:1;
-#endif
-} ngx_http_xngin_tap_vars_t;
-
-
-static ngx_int_t
-ngx_http_xngin_tap_vars_save(ngx_http_request_t *r,
-    ngx_http_xngin_tap_vars_t *sv)
-{
-    ngx_http_core_main_conf_t  *cmcf;
-
-    cmcf = ngx_http_get_module_main_conf(r, ngx_http_core_module);
-
-    sv->vlen = cmcf->variables.nelts * sizeof(ngx_http_variable_value_t);
-    sv->clen = 0;
-
-#if (NGX_PCRE)
-    sv->captures = r->captures;
-    sv->captures_data = r->captures_data;
-    sv->ncaptures = r->ncaptures;
-    sv->realloc_captures = r->realloc_captures;
-
-    if (r->captures) {
-        sv->clen = cmcf->ncaptures * sizeof(int);
-    }
-#endif
-
-    sv->vars = ngx_alloc(sv->vlen + sv->clen, r->connection->log);
-    if (sv->vars == NULL) {
-        return NGX_ERROR;
-    }
-
-    ngx_memcpy(sv->vars, r->variables, sv->vlen);
-
-#if (NGX_PCRE)
-    if (sv->clen) {
-        ngx_memcpy((u_char *) sv->vars + sv->vlen, sv->captures, sv->clen);
-    }
-#endif
-
-    return NGX_OK;
-}
-
-
-static void
-ngx_http_xngin_tap_vars_restore(ngx_http_request_t *r,
-    ngx_http_xngin_tap_vars_t *sv)
-{
-    ngx_int_t                    rid;
-    ngx_uint_t                   keep;
-    ngx_http_variable_value_t    ridv;
-    ngx_http_xngin_main_conf_t  *mmcf;
-
-    mmcf = ngx_http_get_module_main_conf(r, ngx_http_xngin_module);
-    rid = mmcf->request_id_index;
-
-    /* $request_id generated during the dispatch stays */
-    ridv = r->variables[rid];
-    keep = !sv->vars[rid].valid && ridv.valid;
-
-    ngx_memcpy(r->variables, sv->vars, sv->vlen);
-
-    if (keep) {
-        r->variables[rid] = ridv;
-    }
-
-#if (NGX_PCRE)
-    if (sv->clen) {
-        ngx_memcpy(sv->captures, (u_char *) sv->vars + sv->vlen, sv->clen);
-    }
-
-    r->captures = sv->captures;
-    r->captures_data = sv->captures_data;
-    r->ncaptures = sv->ncaptures;
-    r->realloc_captures = sv->realloc_captures;
-#endif
-
-    ngx_free(sv->vars);
-}
-
-
 /*
  * The tap sends the http-response NOTIFY (flag ASYNC) here and copies
  * the first res_body_max wire bytes as BODY frames: from the upstream
@@ -2561,7 +2676,7 @@ ngx_http_xngin_tap_start(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
 {
     ngx_int_t                   rc;
     ngx_http_xngin_ctx_t       *rctx;
-    ngx_http_xngin_tap_vars_t   sv;
+    ngx_http_xngin_saved_vars_t sv;
 
     /* no Content-Type never matches a type list (`*` taps it) */
     if (!ngx_http_xngin_test_type(r, &lcf->res_types)) {
@@ -2594,7 +2709,7 @@ ngx_http_xngin_tap_start(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
     sv.vars = NULL;
 
     if (((lcf->vars && lcf->vars->nelts) || ln->group->balance_cv)
-        && ngx_http_xngin_tap_vars_save(r, &sv) != NGX_OK)
+        && ngx_http_xngin_vars_save(r, &sv) != NGX_OK)
     {
         goto dropped;
     }
@@ -2602,7 +2717,8 @@ ngx_http_xngin_tap_start(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
     rc = ngx_http_xngin_resp_dispatch(rctx);
 
     if (sv.vars) {
-        ngx_http_xngin_tap_vars_restore(r, &sv);
+        ngx_http_xngin_vars_restore(r, &sv);
+        ngx_http_xngin_vars_free(&sv);
     }
 
     if (rc != NGX_OK) {

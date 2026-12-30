@@ -121,6 +121,21 @@ typedef ngx_http_core_loc_conf_t  ngx_http_xngin_loc_t;
  *                      HTTP/2 header block split into CONTINUATION
  *                      frames, a hit each; the connection has no
  *                      h2-fp and fp-skipped lists it
+ *   resp_cond          the conditions of the xngin_response_group lines:
+ *                      one hit for the copy of the variables made before
+ *                      the first condition of a response, then one per
+ *                      condition evaluated.  Without the copy no
+ *                      condition is evaluated, all of them fail
+ *   resp_state         no memory for the module's state of a response: a
+ *                      hit for the request's ctx where the header
+ *                      filter of a location that may hold makes one (no
+ *                      request step ran, such as before a `return`),
+ *                      then one for the ctx of the response's stream (a
+ *                      hold, a tap, the fail policy's answer).  A
+ *                      response that would be held, or answered by the
+ *                      fail policy, passes under the line's fail=open;
+ *                      close ends the request.  A response that would
+ *                      be tapped passes without a tap
  */
 #if (XNGIN_FAULT)
 
@@ -133,6 +148,8 @@ typedef ngx_http_core_loc_conf_t  ngx_http_xngin_loc_t;
 #define XNGIN_FAULT_HDR_EDIT           5
 #define XNGIN_FAULT_MATERIALIZE        6
 #define XNGIN_FAULT_H2FP_BLOCK         7
+#define XNGIN_FAULT_RESP_COND          8
+#define XNGIN_FAULT_RESP_STATE         9
 
 #define XNGIN_FAULT_HIT(site, frame)                                         \
     ngx_http_xngin_fault_hit(XNGIN_FAULT_ ## site, frame)
@@ -1235,6 +1252,7 @@ typedef struct {
                                             from xngin_response */
     ngx_msec_t                timeout;   /* NGX_CONF_UNSET_MSEC: inherit */
     ngx_uint_t                fail;      /* NGX_CONF_UNSET_UINT: inherit */
+    ngx_http_complex_value_t *cond;      /* if=; NULL: every response */
     ngx_uint_t                brk;       /* break */
 } ngx_http_xngin_resp_conf_t;
 
@@ -1245,6 +1263,7 @@ struct ngx_http_xngin_resp_line_s {
                                             async = tap */
     ngx_msec_t                timeout;   /* the hold's or the tap's */
     ngx_uint_t                fail;      /* XNAP_FAIL_*; hold only */
+    ngx_http_complex_value_t *cond;
     ngx_uint_t                brk;
 };
 

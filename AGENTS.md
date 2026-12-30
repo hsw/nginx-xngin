@@ -158,11 +158,16 @@ python3 -m pytest test/cases -q
   response's Range removal counts too), `materialize` (the copy of a
   zero-copy BODY pkt still queued when its request ends), `h2fp_block`
   (a non-empty fragment of a first h2 header block split into
-  CONTINUATIONs). Each fire logs WARN `xngin: fault <site> injected at
-  hit <n>`: assert it (`stacklib.assert_injected`), or a fault that
-  never fired passes; an invalid entry (an empty one too: `,,` or a
-  trailing comma) and any past the 8th in the list, valid or not, is
-  an ALERT and ignored. Tests
+  CONTINUATIONs), `resp_cond` (the `if=` conditions of the
+  `xngin_response_group` lines: the copy of the variables made before
+  the first one of a response, then each evaluation), `resp_state` (the
+  module's state of a response: the request ctx when the header filter
+  of a location that may hold makes it, then the ctx of each response
+  stream). Each fire logs WARN `xngin: fault <site> injected at hit
+  <n>`: assert it (`stacklib.assert_injected`), or a fault that never
+  fired passes; an invalid entry (an empty one too: `,,` or a trailing
+  comma) and any past the 8th in the list, valid or not, is an ALERT and
+  ignored. Tests
   (`test/cases/test_fault_*.py` and single cases elsewhere, such as the
   failed copies in `test_teardown_borrowed.py`: `grep -rl HAVE_FAULT
   test/cases`) gate on `stacklib.HAVE_FAULT` and pass

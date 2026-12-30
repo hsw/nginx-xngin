@@ -89,6 +89,8 @@ static ngx_int_t ngx_http_xngin_var_us(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, uintptr_t data);
 static ngx_int_t ngx_http_xngin_var_tap(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, uintptr_t data);
+static ngx_int_t ngx_http_xngin_var_res_media_type(ngx_http_request_t *r,
+    ngx_http_variable_value_t *v, uintptr_t data);
 static ngx_int_t ngx_http_xngin_var_cache(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, uintptr_t data);
 static ngx_int_t ngx_http_xngin_var_ja4(ngx_http_request_t *r,
@@ -448,6 +450,10 @@ static ngx_http_variable_t ngx_http_xngin_vars[] = {
       ngx_http_xngin_var_tap, 0,
       NGX_HTTP_VAR_NOCACHEABLE, 0 },
 
+    { ngx_string("xngin_response_media_type"), NULL,
+      ngx_http_xngin_var_res_media_type, 0,
+      NGX_HTTP_VAR_NOCACHEABLE, 0 },
+
     { ngx_string("xngin_ja4"), NULL,
       ngx_http_xngin_var_ja4, 0,
       NGX_HTTP_VAR_NOCACHEABLE, 0 },
@@ -653,12 +659,13 @@ static char *
 ngx_http_xngin_check_resp_lines(ngx_conf_t *cf, ngx_array_t *lines,
     ngx_uint_t here)
 {
-    ngx_uint_t                   i;
+    ngx_uint_t                   i, dead;
     ngx_http_xngin_group_t      *g;
     ngx_http_xngin_resp_line_t  *ln;
 
     ln = lines->elts;
     g = NULL;               /* the group of the lines without "break" */
+    dead = 0;               /* a line without a condition was seen */
 
     for (i = 0; i < lines->nelts; i++) {
         if (g != NULL && g != ln[i].group) {
@@ -672,7 +679,7 @@ ngx_http_xngin_check_resp_lines(ngx_conf_t *cf, ngx_array_t *lines,
             return NGX_CONF_ERROR;
         }
 
-        if (i != 0 && here) {
+        if (dead && here) {
             ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
                                "xngin: \"xngin_response_group %V\" never "
                                "matches: a line before it takes every "
@@ -684,6 +691,11 @@ ngx_http_xngin_check_resp_lines(ngx_conf_t *cf, ngx_array_t *lines,
 
         if (!ln[i].brk) {
             g = ln[i].group;
+        }
+
+        /* the later lines are all of its group, or it has "break" */
+        if (ln[i].cond == NULL) {
+            dead = 1;
         }
     }
 
@@ -736,6 +748,7 @@ ngx_http_xngin_add_resp_line(ngx_conf_t *cf, ngx_http_xngin_loc_conf_t *conf,
 
     ln->group = g;
     ln->mode = mode;
+    ln->cond = rc->cond;
     ln->brk = rc->brk;
     ln->timeout = rc->timeout;
     if (ln->timeout == NGX_CONF_UNSET_MSEC) {
@@ -2171,16 +2184,18 @@ ngx_http_xngin_response_set(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 
 
 /* xngin_response_group name [mode=blocking|async] [timeout=T]
-   [fail=open|close] [break] — repeatable: a response goes to the first
-   line in effect.  An empty name alone on its level drops the
-   inherited lines */
+   [fail=open|close] [if=condition] [break] — repeatable: a response
+   goes to the first line whose condition holds.  An empty name alone
+   on its level drops the inherited lines */
 static char *
 ngx_http_xngin_resp_group_set(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 {
-    ngx_http_xngin_loc_conf_t   *lcf = conf;
-    ngx_str_t                   *value = cf->args->elts;
-    ngx_http_xngin_resp_conf_t  *rc;
-    ngx_uint_t                   i;
+    ngx_http_xngin_loc_conf_t         *lcf = conf;
+    ngx_str_t                         *value = cf->args->elts;
+    ngx_http_xngin_resp_conf_t        *rc;
+    ngx_http_compile_complex_value_t   ccv;
+    ngx_str_t                          s;
+    ngx_uint_t                         i;
 
     if (lcf->resp_conf != NULL
         && (value[1].len == 0 || lcf->resp_conf->nelts == 0))
@@ -2241,6 +2256,30 @@ ngx_http_xngin_resp_group_set(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
             rc->mode = ngx_http_xngin_param_mode(&value[i]);
             if (rc->mode == NGX_CONF_UNSET_UINT) {
                 return "expected mode=blocking|async";
+            }
+
+        } else if (ngx_strncmp(value[i].data, "if=", 3) == 0) {
+            if (rc->cond != NULL) {
+                goto duplicate;
+            }
+            s.data = value[i].data + 3;
+            s.len = value[i].len - 3;
+            if (s.len == 0) {
+                return "has an empty \"if=\"";
+            }
+
+            rc->cond = ngx_palloc(cf->pool, sizeof(ngx_http_complex_value_t));
+            if (rc->cond == NULL) {
+                return NGX_CONF_ERROR;
+            }
+
+            ngx_memzero(&ccv, sizeof(ngx_http_compile_complex_value_t));
+            ccv.cf = cf;
+            ccv.value = &s;
+            ccv.complex_value = rc->cond;
+
+            if (ngx_http_compile_complex_value(&ccv) != NGX_OK) {
+                return NGX_CONF_ERROR;
             }
 
         } else if (ngx_strcmp(value[i].data, "break") == 0) {
@@ -2681,7 +2720,7 @@ ngx_http_xngin_init(ngx_conf_t *cf)
         return NGX_ERROR;
     }
 
-    /* a tap restores the variables it evaluated (tap_start), except
+    /* a tap and an if= restore the variables they evaluated, except
        $request_id: generated once, it must stay the id the NOTIFY
        carries */
     {
@@ -2972,7 +3011,9 @@ static ngx_str_t  ngx_http_xngin_fault_sites[] = {
     [XNGIN_FAULT_HEAD_TRIM] = ngx_string("head_trim"),
     [XNGIN_FAULT_HDR_EDIT] = ngx_string("hdr_edit"),
     [XNGIN_FAULT_MATERIALIZE] = ngx_string("materialize"),
-    [XNGIN_FAULT_H2FP_BLOCK] = ngx_string("h2fp_block")
+    [XNGIN_FAULT_H2FP_BLOCK] = ngx_string("h2fp_block"),
+    [XNGIN_FAULT_RESP_COND] = ngx_string("resp_cond"),
+    [XNGIN_FAULT_RESP_STATE] = ngx_string("resp_state")
 };
 
 
@@ -4809,6 +4850,51 @@ ngx_http_xngin_var_tap(ngx_http_request_t *r,
 
     v->data = s->data;
     v->len = s->len;
+    v->valid = 1;
+    v->no_cacheable = 0;
+    v->not_found = 0;
+    return NGX_OK;
+}
+
+
+/* $xngin_response_media_type: the media type of the response's
+   Content-Type, lowercase.  It is the response as it is now: not found
+   before there is one, and not cached, or a rewrite rule that reads it
+   would pin that */
+static ngx_int_t
+ngx_http_xngin_var_res_media_type(ngx_http_request_t *r,
+    ngx_http_variable_value_t *v, uintptr_t data)
+{
+    size_t     i;
+    ngx_str_t  mt;
+
+    if (r->headers_out.content_type.len == 0) {
+        v->not_found = 1;
+        return NGX_OK;
+    }
+
+    ngx_http_xngin_media_type(&r->headers_out.content_type, &mt);
+
+    for (i = 0; i < mt.len; i++) {
+        if (mt.data[i] != ngx_tolower(mt.data[i])) {
+            break;
+        }
+    }
+
+    if (i < mt.len) {
+        /* the header's own bytes go to the client as they are */
+        v->data = ngx_pnalloc(r->pool, mt.len);
+        if (v->data == NULL) {
+            return NGX_ERROR;
+        }
+
+        ngx_strlow(v->data, mt.data, mt.len);
+
+    } else {
+        v->data = mt.data;
+    }
+
+    v->len = mt.len;
     v->valid = 1;
     v->no_cacheable = 0;
     v->not_found = 0;

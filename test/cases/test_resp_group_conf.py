@@ -74,8 +74,8 @@ def _loc(*inner):
     "timeout=1ms", "timeout=600s",
     "fail=open", "fail=close",
     "mode=blocking fail=open", "mode=async timeout=5s",
-    "break",
-    "break fail=close timeout=20ms mode=blocking",
+    "if=$arg_x", "if=1", '"if=$arg_x$arg_y"', "break",
+    "break if=$arg_x fail=close timeout=20ms mode=blocking",
 ])
 @pytest.mark.parametrize("mode", ["on", "async"])
 def test_parameters_accepted(stack, mode, params):
@@ -96,11 +96,14 @@ BAD = {
     "timeout_empty": ("a timeout=", 'has an invalid "timeout="'),
     "timeout_junk": ("a timeout=x", 'has an invalid "timeout="'),
     "timeout_over": ("a timeout=601s", 'has an invalid "timeout="'),
+    "if_empty": ("a if=", 'has an empty "if="'),
+    "if_unknown_var": ("a if=$nosuchvar", 'unknown "nosuchvar" variable'),
     "dup_mode": ("a mode=async mode=async",
                  'duplicate parameter "mode=async"'),
     "dup_timeout": ("a timeout=1s timeout=2s",
                     'duplicate parameter "timeout=2s"'),
     "dup_fail": ("a fail=open fail=open", 'duplicate parameter "fail=open"'),
+    "dup_if": ("a if=$arg_x if=$arg_y", 'duplicate parameter "if=$arg_y"'),
     "dup_break": ("a break break", 'duplicate parameter "break"'),
     "async_fail": ("a mode=async fail=open",
                    'takes no "fail=" with "mode=async"'),
@@ -215,7 +218,7 @@ def test_unknown_group_of_a_cancelled_line_with_mode(stack, mode):
 
 
 @pytest.mark.parametrize("lines", [
-    ("a", "b"),                                # would overlap
+    ("a if=$arg_x", "b"),                      # would overlap
     ("a break", "b"),                          # b would never match
 ])
 @pytest.mark.parametrize("inner", ["xngin_response off;", ""])
@@ -423,16 +426,30 @@ OVERLAP = ('"xngin_response_group a" without "break" is followed by a '
 
 @pytest.mark.parametrize("lines", [
     ("a", "b"),
+    ("a if=$arg_x", "b"),
+    ("a if=$arg_x", "b if=$arg_y"),
     ("a mode=async", "b mode=async"),
     ("a mode=blocking", "b mode=async"),
-    ("c break", "a", "b"),
+    ("c break if=$arg_z", "a if=$arg_x", "b"),
     # not only the next line
-    ("a", "a break", "b"),
+    ("a if=$arg_x", "a if=$arg_y break", "b"),
 ])
 def test_two_groups_without_break_rejected(stack, lines):
     """a line without `break` before a line of another group: both could
     match one response"""
     _fails(stack, OVERLAP, _loc(ON, *map(_g, lines)))
+
+
+@pytest.mark.parametrize("lines", [
+    ("a break if=$arg_x", "b"),
+    ("a if=$arg_x break", "b if=$arg_y break", "c"),
+    ("a mode=async if=$arg_x break", "b mode=blocking"),
+    # one group on several lines needs none
+    ("a if=$arg_x timeout=1s", "a if=$arg_y", "a"),
+    ("a if=$arg_x mode=async", "a mode=blocking"),
+])
+def test_lines_that_do_not_overlap_load(stack, lines):
+    _loads(stack, _loc(ON, *map(_g, lines)))
 
 
 @pytest.mark.parametrize("level", ["http", "server"])
@@ -441,7 +458,7 @@ def test_overlap_of_inherited_lines(stack, level):
     they are in effect"""
     kw = {"http": "main_extra", "server": "srv_extra"}[level]
     _fails(stack, OVERLAP, _loc(ON),
-           **{kw: _g("a") + _g("b")})
+           **{kw: _g("a if=$arg_x") + _g("b")})
 
 
 @pytest.mark.parametrize("first", [f"a {BLK}", f"a {BLK} break"])
@@ -456,14 +473,15 @@ def test_line_not_in_effect_is_not_in_the_way(stack, first):
 
 @pytest.mark.parametrize("lines,dead", [
     (("a break", "b"), "b"),
-    (("a", "a break"), "a"),
+    (("a", "a if=$arg_x"), "a"),
+    (("a if=$arg_x break", "b break", "c"), "c"),
 ])
 def test_line_that_never_matches_warns_once(stack, lines, dead):
-    """a line after one with `break` or of the same group: one warning
-    where the lines are written, none in the nested location, `if` and
-    limit_except blocks that inherit them. It says that a blocking one
-    still counts for what is decided before there is a response (Range,
-    103)"""
+    """a line after an unconditional one with `break` or of the same
+    group: one warning where the lines are written, none in the nested
+    location, `if` and limit_except blocks that inherit them. It says
+    that a blocking one still counts for what is decided before there is
+    a response (Range, 103)"""
     _loads(stack, (
         f"location /l/ {{ {INSPECT} {ON} {' '.join(map(_g, lines))} {RET} "
         "if ($arg_q) { return 204; } limit_except GET { deny all; } "
@@ -553,22 +571,23 @@ def test_response_over_lines_with_own_mode_warns_once(stack, resp):
     """`xngin_response on|async` where every inherited line has `mode=`
     changes nothing"""
     _loads(stack, (
-        f"location /l/ {{ {INSPECT} {_g(f'a {BLK}')} {RET} "
+        f"location /l/ {{ {INSPECT} {_g(f'a {BLK} break if=$arg_x')} "
+        f"{_g(f'b {ASY}')} {RET} "
         f"location /l/in/ {{ {resp} {RET} if ($arg_q) {{ return 204; }} "
         f"location /l/in/deep/ {{ {RET} }} }} }}\n"),
         warns=['"xngin_response" ' + NO_EFFECT + ": every inherited"])
 
 
-@pytest.mark.parametrize("line,resp", [
-    # the line takes its mode from it
-    ("a", ON),
-    ("a", ASYNC),
+@pytest.mark.parametrize("lines,resp", [
+    # one line takes its mode from it
+    ((f"a {BLK} break if=$arg_x", "b"), ON),
+    ((f"a {BLK} break if=$arg_x", "b"), ASYNC),
     # off is never without effect
-    (f"a {BLK}", OFF),
+    ((f"a {BLK}",), OFF),
 ])
-def test_response_over_lines_with_effect_no_warning(stack, line, resp):
+def test_response_over_lines_with_effect_no_warning(stack, lines, resp):
     _loads(stack, (
-        f"location /l/ {{ {INSPECT} {_g(line)} {RET} "
+        f"location /l/ {{ {INSPECT} {' '.join(map(_g, lines))} {RET} "
         f"location /l/in/ {{ {resp} {RET} }} }}\n"))
 
 
