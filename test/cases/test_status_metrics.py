@@ -23,7 +23,7 @@ import pytest
 
 import stacklib
 from resp_tap_util import (Backend, group_stat, prom_expect, prom_parse,
-                           prom_samples, raw_get, wait_stats)
+                           prom_samples, raw_get, type_map, wait_stats)
 from stacklib import free_port
 
 ALLOW = {"default": {"action": "allow"}, "rules": []}
@@ -605,7 +605,7 @@ def test_trunc_reason_timeout(stack):
 
 def test_tap_var_outcomes(stack):
     """$xngin_tap holds the tap's outcome at log time; a request without
-    a tap (no xngin_response, or a type the location does not tap)
+    a tap (no xngin_response, or a type the line's condition leaves out)
     logs it not found ("-"); after an internal redirect it is the
     outcome of the tap made where the request landed"""
     small = b"<html>ok</html>"
@@ -629,11 +629,13 @@ def test_tap_var_outcomes(stack):
         "/plain/x": {"headers": CT, "body": small}})
     pp = f"proxy_pass http://127.0.0.1:{be.port};"
     try:
-        s = stack(agents_rules=[rules], main_extra=TAPLOG,
+        s = stack(agents_rules=[rules],
+                  main_extra=TAPLOG + "\n" + type_map("text/html"),
                   extra_groups={DEAD: [_dead_sock()]}, loc_blocks=(
                       "location /t/ { xngin_group waf; "
-                      "xngin_response async; xngin_response_types "
-                      f"text/html; xngin_res_body_max 1m; {pp} }}\n"
+                      "xngin_response async; "
+                      "xngin_response_group waf if=$listed; "
+                      f"xngin_res_body_max 1m; {pp} }}\n"
                       f"location /drop/ {{ xngin_group {DEAD}; "
                       f"xngin_response async; {pp} }}\n"
                       f"location /plain/ {{ {pp} }}\n"

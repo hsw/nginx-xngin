@@ -139,6 +139,13 @@ def test_response_still_one_per_level(stack):
            _loc("xngin_response on; xngin_response on;"))
 
 
+def test_response_types_is_unknown(stack):
+    """xngin_response_types is gone: a config that still has it does not
+    load, so its type list is never silently ignored"""
+    _fails(stack, 'unknown directive "xngin_response_types"',
+           _loc("xngin_response on; xngin_response_types text/html;"))
+
+
 def test_response_bad_value(stack):
     _fails(stack, 'invalid value "maybe"', _loc("xngin_response maybe;"))
 

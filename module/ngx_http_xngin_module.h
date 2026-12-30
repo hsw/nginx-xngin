@@ -1304,8 +1304,6 @@ typedef struct {
     ngx_flag_t                upload_drain;
     ngx_uint_t                response;      /* XNAP_RESP_* */
     ngx_msec_t                tap_timeout;   /* xngin_tap_timeout */
-    ngx_array_t              *res_types_keys;
-    ngx_hash_t                res_types;     /* empty: every type */
     size_t                    res_body_max;
     ngx_uint_t                res_oversize;  /* XNAP_RESOVER_* */
     ngx_uint_t                res_range;     /* XNAP_RESRANGE_* */

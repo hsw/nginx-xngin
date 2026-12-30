@@ -2033,9 +2033,10 @@ ngx_http_xngin_resp_sliced(ngx_http_request_t *r)
 
 /* a multipart/byteranges Content-Type: a prefix match on the whole
    value, not the media type.  It errs toward caution: under
-   xngin_res_range fail a 206 of an unlisted type stays subject to the
-   range fail policy, and a tap of a multi-range body is dropped rather
-   than misframed.  An exact media-type compare could only exempt more */
+   xngin_res_range fail such a 206 stays subject to the range fail
+   policy whatever the conditions say, and a tap of a multi-range body
+   is dropped rather than misframed.  An exact media-type compare could
+   only exempt more */
 static ngx_uint_t
 ngx_http_xngin_ct_byteranges(ngx_str_t *ct)
 {
@@ -2047,8 +2048,8 @@ ngx_http_xngin_ct_byteranges(ngx_str_t *ct)
 
 /* the media type of a Content-Type value: the bytes before the first
    `;`, trailing SP/HTAB trimmed (RFC 9110 8.3.1: parameters are not
-   part of it).  The type list, the SSE/gRPC skip and the config-time
-   normalization of xngin_response_types entries all use it */
+   part of it).  $xngin_response_media_type and the SSE/gRPC skip use
+   it */
 void
 ngx_http_xngin_media_type(ngx_str_t *ct, ngx_str_t *mt)
 {
@@ -2093,42 +2094,6 @@ ngx_http_xngin_ct_streamed(ngx_str_t *mt)
            && ngx_strncasecmp(mt->data, (u_char *) "application/grpc", n)
               == 0
            && (mt->len == n || mt->data[n] == '+' || mt->data[n] == '-');
-}
-
-
-/* the lowercase copy of a media type: larger than any key of a
-   types hash.  ngx_http_merge_types builds that hash with 64-byte
-   buckets, which refuse an entry over 46 bytes on 64-bit (54 on
-   32-bit); a longer media type can match none */
-#define NGX_HTTP_XNGIN_TYPE_MAX  128
-
-/* ngx_http_test_content_type on the lowercased media type: 1 = listed
-   (or the list is `*`), 0 = not.  nginx's own test hashes
-   content_type_len bytes, which the upstream copy cuts only at
-   `; charset=`, so any other parameter would miss the list.  It also
-   caches content_type_lowcase/hash for that length, which the filters
-   after this one (charset, gzip, sub, ssi, ...) read: this test
-   lowercases into a stack copy and never touches that cache */
-static ngx_uint_t
-ngx_http_xngin_test_type(ngx_http_request_t *r, ngx_hash_t *types_hash)
-{
-    u_char      lowcase[NGX_HTTP_XNGIN_TYPE_MAX];
-    ngx_str_t   mt;
-    ngx_uint_t  hash;
-
-    if (types_hash->size == 0) {
-        return 1;
-    }
-
-    ngx_http_xngin_media_type(&r->headers_out.content_type, &mt);
-
-    if (mt.len == 0 || mt.len > sizeof(lowcase)) {
-        return 0;
-    }
-
-    hash = ngx_hash_strlow(lowcase, mt.data, mt.len);
-
-    return ngx_hash_find(types_hash, hash, lowcase, mt.len) != NULL;
 }
 
 
@@ -2187,7 +2152,7 @@ ngx_http_xngin_resp_eligible(ngx_http_request_t *r,
        length-prefixed-message frames whose semantics complete only in
        the trailers — both are uninspectable as buffered entities, so
        pass through like !buffering rather than holding to EOF.  Matched
-       on the media type, whatever the parameters, as the type list */
+       on the media type, whatever the parameters */
     ngx_http_xngin_media_type(&r->headers_out.content_type, &mt);
 
     if (ngx_http_xngin_ct_streamed(&mt)) {
@@ -2195,17 +2160,6 @@ ngx_http_xngin_resp_eligible(ngx_http_request_t *r,
     }
 
     ranged = ngx_http_xngin_resp_ranged(r, lcf);
-
-    if (!ngx_http_xngin_test_type(r, &lcf->res_types)) {
-        /* a multipart/byteranges 206 carries parts of the entity,
-           whatever their type: fail must not let a multi-range Range
-           slip past a restricted xngin_response_types */
-        if (!ranged || lcf->res_range != XNAP_RESRANGE_FAIL
-            || !ngx_http_xngin_ct_byteranges(&r->headers_out.content_type))
-        {
-            return 0;
-        }
-    }
 
     /* xngin_res_range pass releases a ranged 206 uninspected under
        every fail mode and agent state, like a sliced response */
@@ -2677,11 +2631,6 @@ ngx_http_xngin_tap_start(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
     ngx_int_t                   rc;
     ngx_http_xngin_ctx_t       *rctx;
     ngx_http_xngin_saved_vars_t sv;
-
-    /* no Content-Type never matches a type list (`*` taps it) */
-    if (!ngx_http_xngin_test_type(r, &lcf->res_types)) {
-        return ctx;
-    }
 
     if (ctx == NULL) {
         ctx = ngx_http_xngin_tap_ctx_new(r);

@@ -23,6 +23,7 @@ import pytest
 from resp_path_util import (dead_sock, http_resp,  # noqa: F401
                             raw_backend, raw_exchange, rules,
                             slow_handler, split_responses, xloc)
+from resp_tap_util import type_map
 from stacklib import HAVE_SLICE
 
 ALLOW = {"default": {"action": "allow"},
@@ -145,7 +146,7 @@ def _loc(kind, be, www, mode_dirs):
 
 
 def _setup(stack, raw_backend, tmp_path, kind, body, mode_dirs,
-           ranges=True):
+           ranges=True, main_extra=""):
     www = tmp_path / "www"
     www.mkdir(exist_ok=True)
     (www / "f").write_bytes(body)
@@ -153,7 +154,7 @@ def _setup(stack, raw_backend, tmp_path, kind, body, mode_dirs,
                     ranges=ranges)
     main = (f"proxy_cache_path {tmp_path}/cache keys_zone=rc:1m;"
             if kind.startswith("cache") else "")
-    s = stack(agents_rules=[rules()], main_extra=main,
+    s = stack(agents_rules=[rules()], main_extra=main + main_extra,
               loc_blocks=_loc(kind, be, www, mode_dirs) + NEXT).start()
     if kind == "cache_hit":
         wire, _, _ = raw_exchange(s.listen_port, _pipe("/f", _hdrs("none")))
@@ -706,10 +707,15 @@ def test_res_range_fail_close_206_not_cached(stack, raw_backend, tmp_path):
     _no_alerts(s)
 
 
+# the response line takes text/html only: every backend type here is
+# another one
+HTML_ONLY = "xngin_response_group waf if=$listed;"
+HTML_MAP = type_map("text/html")
+
 CACHED = {
     # case -> (Range, extra /f directives, proxy_cache_valid, wait)
     "hit": ("bytes=0-4", "", "1m", 0),
-    "multipart": (MULTI, "xngin_response_types text/html;", "1m", 0),
+    "multipart": (MULTI, HTML_ONLY, "1m", 0),
     "stale": ("bytes=0-4", "proxy_cache_use_stale updating; "
               "proxy_cache_background_update on;", "1s", 2.2),
 }
@@ -723,9 +729,9 @@ def test_res_range_cached_206(stack, raw_backend, tmp_path, mode, case):
     """a 206 to the client's Range served from the cache (stored by a
     location without xngin, same key): nginx sends it before the
     upstream goes live. `fail` under fail close answers it with 503
-    as a live one (`$xngin_error` = range), also a multipart one
-    outside `xngin_response_types` and a stale entry served while a
-    background update runs. `pass` holds it and the agent inspects the
+    as a live one (`$xngin_error` = range), also a multipart one of a
+    type the line's condition leaves out and a stale entry served while
+    a background update runs. `pass` holds it and the agent inspects the
     window alone (a rule on the window's bytes denies it)"""
     rng, extra, valid, wait = CACHED[case]
     be = _ranged_be(raw_backend, INJECT)
@@ -735,7 +741,7 @@ def test_res_range_cached_206(stack, raw_backend, tmp_path, mode, case):
     dirs = f"xngin_res_range {mode}; xngin_fail close; {cache} {extra}"
     s = stack(agents_rules=[WINDOW_DENY],
               main_extra=f"proxy_cache_path {tmp_path}/cache "
-                         f"keys_zone=rc:1m;",
+                         f"keys_zone=rc:1m; {HTML_MAP}",
               loc_blocks=seed + _px_loc(be, dirs) + NEXT).start()
     wire, resps, tail = _exchange(s, "range_last", rng, path="/seed")
     _assert_next(wire, resps, tail, 206)
@@ -830,13 +836,13 @@ def test_res_range_agent_added_range_held(stack, raw_backend, mode):
 
 
 def test_res_range_fail_206_outside_types_passes(stack, raw_backend):
-    """a 206 of a type outside `xngin_response_types` is not inspected:
+    """a 206 of a type the line's condition leaves out is not inspected:
     `fail`, even under fail close, does not run the fail policy for
     it"""
     be = _ranged_be(raw_backend, INJECT)
-    s = stack(agents_rules=[DENY_ALL], loc_blocks=_px_loc(
-        be, "xngin_res_range fail; xngin_fail close; "
-            "xngin_response_types text/html;") + NEXT).start()
+    s = stack(agents_rules=[DENY_ALL], main_extra=HTML_MAP,
+              loc_blocks=_px_loc(be, "xngin_res_range fail; xngin_fail close; "
+                                 + HTML_ONLY) + NEXT).start()
     _assert_window_206(*_exchange(s, "range_last"), INJECT)
     assert _errs(s, 2) == ["-", "-"]
 
@@ -866,13 +872,14 @@ def test_res_range_fail_multipart_206_outside_types(stack, raw_backend,
                                                     fail):
     """a multi-range Range: the upstream answers one
     multipart/byteranges 206 that carries parts of the entity whatever
-    `xngin_response_types` lists, so `fail` runs the fail policy for it
-    (503 under close; the parts pass under open), `$xngin_error` =
+    types the line's condition takes, so `fail` runs the fail policy for
+    it (503 under close; the parts pass under open), `$xngin_error` =
     range"""
     be = _ranged_be(raw_backend, INJECT)
-    s = stack(agents_rules=[DENY_ALL], loc_blocks=_px_loc(
-        be, f"xngin_res_range fail; xngin_fail {fail}; "
-            "xngin_response_types text/html;") + NEXT).start()
+    s = stack(agents_rules=[DENY_ALL], main_extra=HTML_MAP,
+              loc_blocks=_px_loc(
+                  be, f"xngin_res_range fail; xngin_fail {fail}; "
+                      + HTML_ONLY) + NEXT).start()
     resp = _assert_fail_range(s, be, fail, MULTI, BOUNDARY.encode())
     if resp:
         _, hdrs, body = resp
@@ -1042,13 +1049,14 @@ def test_not_held_range_gets_window(stack, raw_backend, tmp_path, kind,
                                     why, order):
     """a response an `on` location passes uninspected (declared length
     over xngin_res_body_max under the default `xngin_res_oversize pass`,
-    or a Content-Type outside xngin_response_types) is ranged by nginx
-    as without xngin, whatever the Range header's position"""
+    or a Content-Type the line's condition leaves out) is ranged by
+    nginx as without xngin, whatever the Range header's position"""
     if why == "oversize_pass":
         body, dirs = OVER, HOLD
     else:
-        body, dirs = INJECT, HOLD + " xngin_response_types text/html;"
-    s, be = _setup(stack, raw_backend, tmp_path, kind, body, dirs)
+        body, dirs = INJECT, f"{HOLD} {HTML_ONLY}"
+    s, be = _setup(stack, raw_backend, tmp_path, kind, body, dirs,
+                   main_extra=HTML_MAP)
     _assert_window_206(*_exchange(s, order), body)
     _no_range_upstream(be)
 

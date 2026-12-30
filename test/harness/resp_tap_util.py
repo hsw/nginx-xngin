@@ -25,6 +25,14 @@ import stacklib
 FRAME = 16384 - 32
 
 
+def type_map(*types, var="$listed"):
+    """a map (for http{}) that a response line can use as `if=$listed`:
+    1 for a response of one of the media types, 0 for any other type
+    and for a response without a Content-Type"""
+    return (f"map $xngin_response_media_type {var} {{ volatile; default 0; "
+            + " ".join(f'"{t}" 1;' for t in types) + " }\n")
+
+
 class Backend:
     """routes: {path: dict(status=200, headers={...}, body=b"...",
     mode="cl"|"chunked"|"close", chunk=4096, head_delay=0.0, delay=0.0,

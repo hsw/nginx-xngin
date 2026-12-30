@@ -27,7 +27,7 @@ import pytest
 
 import stacklib
 from event_receiver import NO_SOCKET, EventReceiver, socket_lines
-from resp_tap_util import FRAME, Backend, prom_parse, raw_get
+from resp_tap_util import FRAME, Backend, prom_parse, raw_get, type_map
 from stacklib import poll
 
 ALLOW = {"default": {"action": "allow"}, "rules": []}
@@ -35,11 +35,16 @@ ALLOW = {"default": {"action": "allow"}, "rules": []}
 PM = "# leak phrases\nSQL syntax error\nTraceback (most recent call last)\n"
 RE = "# database errors\nORA-\\d{5}\n(?i)fatal error\n"
 
-LOC = """xngin_response async; xngin_response_group waf;
+LOC = """xngin_response async; xngin_response_group waf if=$tapped;
     xngin_res_body_max 64k;
-    xngin_response_types text/plain text/html application/json
-                         application/javascript text/javascript;
     xngin_header_include content-type host x-request-id;"""
+
+# the types the locations tap (LOC) and hold (_hold)
+TYPE_MAPS = (type_map("text/plain", "text/html", "application/json",
+                      "application/javascript", "text/javascript",
+                      var="$tapped")
+             + type_map("text/plain", "text/html", "application/json",
+                        var="$held"))
 
 HOST = {"Host": "www.example.com"}
 
@@ -165,9 +170,8 @@ def _hold(body_max="1m"):
     return f"""xngin_enable on; xngin_group waf;
     xngin_timeout 5s; xngin_fail close;
     xngin_body_inspect on; xngin_body_max 1m;
-    xngin_response on; xngin_response_group waf;
+    xngin_response on; xngin_response_group waf if=$held;
     xngin_res_body_max {body_max};
-    xngin_response_types text/plain text/html application/json;
     xngin_header_include content-type host x-request-id;
     access_log logs/access.log xnginlog;
     access_log logs/leak.log leaklog;"""
@@ -202,7 +206,7 @@ def _start(stack, tmp_path, binary, be, flag, text, extra=(), wrap=(),
               loc_blocks=(f"location /w/ {{ {loc}\n    "
                           f"proxy_pass http://127.0.0.1:{be.port}/; }}\n"
                           + loc_extra),
-              main_extra=LEAK_LOG)
+              main_extra=TYPE_MAPS + LEAK_LOG)
     s = s.start()
     if metrics:
         _GIVEN_PORT[s] = metrics

@@ -23,7 +23,7 @@ from resp_path_util import (assert_503_framed,  # noqa: F401
                             repl_agent_aborts, repl_agent_cmd, rules,
                             slow_handler, split_responses, wait_path,
                             wait_stat, wait_until, xloc)
-from resp_tap_util import worker_rchar
+from resp_tap_util import type_map, worker_rchar
 
 SSE_HEAD = (b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
             b"Cache-Control: no-cache\r\nConnection: close\r\n\r\n")
@@ -1122,19 +1122,21 @@ def test_grpc_content_type_not_held(stack, raw_backend):
 def test_streamed_types_with_parameters_not_held(stack, raw_backend, ct,
                                                  types, status):
     """Issue #11-9: SSE and gRPC are recognised on the media type, as
-    xngin_response_types matches it: a parameter or whitespace before
-    `;` does not make them held, also when the list names the type.
+    $xngin_response_media_type gives it: a parameter or whitespace
+    before `;` does not make them held, also when the line's condition
+    is true for the type.
     `application/grpcx` is no gRPC type and is held (denied here)."""
     body = b"data: e0\n\n" * 3
     resp = (b"HTTP/1.1 200 OK\r\nContent-Type: " + ct + b"\r\n"
             b"Content-Length: " + str(len(body)).encode() +
             b"\r\nConnection: close\r\n\r\n" + body)
     be = raw_backend({"/st": resp})
-    extra = f"xngin_response_types {types};" if types else ""
+    extra = "xngin_response_group waf if=$listed;" if types else ""
     r = rules(res_default={"action": "deny", "status": 403,
                            "body": "NOPE"})
-    s = stack(agents_rules=[r], loc_blocks=xloc(
-        "/st", f"proxy_pass http://{be.addr};", extra=extra)).start()
+    s = stack(agents_rules=[r], main_extra=type_map(types) if types else "",
+              loc_blocks=xloc("/st", f"proxy_pass http://{be.addr};",
+                              extra=extra)).start()
     buf, _, _ = raw_exchange(s.listen_port, _get("/st"), timeout=4.0)
     assert buf.startswith(b"HTTP/1.1 %d" % status), buf[:80]
     assert (body in buf) == (status == 200), buf[:300]

@@ -22,7 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 from event_receiver import NO_SOCKET, EventReceiver, socket_lines
-from resp_tap_util import Backend
+from resp_tap_util import Backend, type_map
 from stacklib import poll
 
 ALLOW = {"default": {"action": "allow"}, "rules": []}
@@ -145,7 +145,7 @@ def _start(stack, tmp_path, binary, be=None, events="default", wrap=(),
     if be is not None:
         blocks += f"""location /r/ {{ xngin_enable on; xngin_group waf;
         xngin_var waf_profile "enforce";
-        xngin_response on; xngin_response_types text/plain;
+        xngin_response on; xngin_response_group waf if=$listed;
         proxy_pass http://127.0.0.1:{be.port}/; }}
 """
     s = stack(agents_rules=[ALLOW],
@@ -154,7 +154,7 @@ def _start(stack, tmp_path, binary, be=None, events="default", wrap=(),
               loc_extra=('xngin_var waf_profile "enforce";\n'
                          "            xngin_body_inspect on; "
                          "xngin_body_max 1m;"),
-              loc_blocks=blocks)
+              loc_blocks=blocks, main_extra=type_map("text/plain"))
     return s.start(), ev
 
 
