@@ -812,12 +812,20 @@ http {
     xngin_agent_group waf     { server unix:/run/xngin/waf.sock; }
     xngin_agent_group monitor { server unix:/run/xngin/monitor.sock; }
 
+    # the types worth reading; `volatile`: decide on this response
+    map $xngin_response_media_type $is_text {
+        volatile;
+        default           0;
+        text/html         1;
+        text/plain        1;
+        application/json  1;
+    }
+
     server {
         location / {
             xngin_enable on; xngin_group waf;   # blocking request inspection
             xngin_response async;               # copy, never hold
-            xngin_response_group monitor;       # taps on their own conns
-            xngin_response_types text/html text/plain application/json;
+            xngin_response_group monitor if=$is_text;  # taps on their own conns
             xngin_res_body_max 256k;            # bytes copied per response
             proxy_pass http://backend;
         }
@@ -855,13 +863,11 @@ Notes:
   first), but an agent that reads its conn in order sees request frames
   behind the tap bytes it has already received.
 - `xngin_enable off` does not stop a tap; `xngin_response off` does.
-- `xngin_response_types` matches the media type before any parameter,
-  case-insensitive. A config entry with a parameter lists its media
-  type (`nginx -t` warns that the parameter is ignored); a config entry
-  with no media type, such as `";x=y"`, fails the config. A response
-  whose Content-Type is unlisted, missing or has no media type (the
-  header `Content-Type: ;x=y`) passes untapped; use `*` to tap every
-  type.
+- `$xngin_response_media_type` is the Content-Type before any
+  parameter, in lower case. A response whose type the `map` does not
+  list, or without a Content-Type, gets the `default` and passes
+  untapped; leave out `if=` to tap every type, as `/files/` above does.
+  More conditions, and several agents in one location: §16.
 - The module never reads a file for the tap. A buffered proxied body
   (a `proxy_cache` miss and a body that spills to a temp file
   included) is copied as nginx reads it from the upstream. With
@@ -902,6 +908,15 @@ to scan all of a compressed copy.
 http {
     xngin_agent_group leaks { server unix:/run/xngin/leak.sock; keepalive 4; }
 
+    # the types worth reading; `volatile`: decide on this response
+    map $xngin_response_media_type $is_text {
+        volatile;
+        default           0;
+        text/html         1;
+        text/plain        1;
+        application/json  1;
+    }
+
     server {
         server_name www.example.com;
         # realip (--with-http_realip_module): client_ip is the client,
@@ -911,8 +926,7 @@ http {
 
         location / {
             xngin_response async;               # copy, never hold
-            xngin_response_group leaks;
-            xngin_response_types text/html text/plain application/json;
+            xngin_response_group leaks if=$is_text;
             xngin_res_body_max 256k;            # raw bytes copied per response
             xngin_header_include host x-request-id;  # event host, x_request_id
             proxy_pass http://backend;
@@ -926,11 +940,10 @@ call last)` within the first `--max-decoded` bytes (of a copy of at
 most `xngin_res_body_max` raw bytes) goes to the client unchanged, and
 the agent appends one event line to `leaks.jsonl`.
 
-`xngin_response_types` matches the media type before any parameter;
-unlisted or missing types, and an empty media type such as `;x=y`, pass
-untapped, so a leak in a skipped type (`application/problem+json`, a
-backend that echoes a client-chosen type) goes unseen. Use `*` to tap
-every type.
+A response of a type the `map` does not list, or without a
+Content-Type, passes untapped, so a leak in a skipped type
+(`application/problem+json`, a backend that echoes a client-chosen
+type) goes unseen. Leave out `if=` to tap every type.
 
 To block leaks, hold the response and start the agent with
 `--action deny` (`--deny-status`, default 403). Run it with
@@ -947,12 +960,20 @@ http {
     xngin_agent_group waf       { server unix:/run/xngin/waf.sock; }
     xngin_agent_group leaks_on  { server unix:/run/xngin/leak.sock; keepalive 4; }
 
+    # the types worth reading; `volatile`: decide on this response
+    map $xngin_response_media_type $is_text {
+        volatile;
+        default           0;
+        text/html         1;
+        text/plain        1;
+        application/json  1;
+    }
+
     server {
         location /api/ {
             xngin_enable on; xngin_group waf;   # hold needs a request step
             xngin_response on;                  # hold: the client waits for the verdict
-            xngin_response_group leaks_on;      # held responses on conns of their own
-            xngin_response_types text/html text/plain application/json;
+            xngin_response_group leaks_on if=$is_text;  # held responses on conns of their own
             xngin_res_body_max 256k;            # larger bodies pass (see below)
             xngin_timeout 200ms;                # verdict wait; the waf step's too
             xngin_fail open;                    # default close: agent outage = 503
@@ -978,15 +999,17 @@ instead of its body, with `$xngin_reason` `leak`; the event says
 - `xngin_timeout` bounds the wait for the verdict from the body's last
   frame. It must cover the scan, and a verdict also waits behind the
   scans of the other responses on the same agent conn: give held
-  responses a group of their own. Set in the location, it is the
-  request step's timeout there too.
+  responses a group of their own.
+- Set in the location, `xngin_timeout` and `xngin_fail` apply to the
+  request step too; `timeout=` and `fail=` on the
+  `xngin_response_group` line set them for the held responses alone.
 - The agent's `--max-streams` bounds the streams open per conn: a
   response that finds every conn of `leaks_on` full is not held but
   gets `xngin_fail` (a 503 under `close`, unscanned under `open`), so
   size `keepalive` and `--max-streams` for the held responses open at
   peak.
-- List text types in `xngin_response_types`: a held body of another
-  type costs the client the hold and the agent a decode for nothing.
+- List text types only in the `map`: a held body of another type costs
+  the client the hold and the agent a decode for nothing.
 - A body declared over `xngin_res_body_max` is not scanned. One of
   unknown length is scanned until it grows past the cap; if the scan
   is still running then, the rest passes unscanned, or the response
@@ -1201,3 +1224,103 @@ Result: requests go to `10.0.0.6` only; the error log shows
 "health" (ttl 30)`. With every server down nginx answers 502. A server
 that is `down` in the config is not touched, and a reload clears all
 marks. Details: [config-reference.md](config-reference.md#taking-a-backend-down-from-an-agent).
+
+## 16. Choosing which agent gets a response
+
+`xngin_response_group` is repeatable, and each line can have a
+condition. A response goes to the first line whose `if=` is neither
+empty nor `0`. Here text for one client network is held for a scan by
+`leaks`, and `audit` gets a copy of every other 5xx and of a tenth of
+the other text responses; everything else reaches no agent.
+
+```nginx
+http {
+    xngin_agent_group waf   { server unix:/run/xngin/waf.sock; }
+    xngin_agent_group leaks { server unix:/run/xngin/leak.sock; }
+    xngin_agent_group audit { server unix:/run/xngin/audit.sock; }
+
+    # by media type and by status: `volatile`, as both belong to the
+    # response
+    map $xngin_response_media_type $is_text {
+        volatile;
+        default           0;
+        ~^text/           1;
+        application/json  1;
+    }
+    map $status $is_5xx {
+        volatile;
+        default  0;
+        ~^5      1;
+    }
+
+    # by client network
+    geo $from_partner {
+        default          0;
+        198.51.100.0/24  1;
+    }
+
+    # a sample: a tenth of the requests
+    split_clients $request_id $in_sample {
+        10%  1;
+        *    0;
+    }
+
+    # two conditions at once
+    map "$is_text:$from_partner" $partner_text {
+        volatile;
+        default  0;
+        "1:1"    1;
+    }
+    map "$is_text:$in_sample" $sampled_text {
+        volatile;
+        default  0;
+        "1:1"    1;
+    }
+
+    log_format resp '$remote_addr $status "$sent_http_content_type" '
+                    'tap=$xngin_tap reason=$xngin_reason';
+
+    server {
+        xngin_enable on; xngin_group waf;       # requests; a hold needs it
+
+        xngin_response_group leaks mode=blocking timeout=200ms fail=open
+                                   if=$partner_text break;
+        xngin_response_group audit mode=async if=$is_5xx;
+        xngin_response_group audit mode=async if=$sampled_text;
+
+        xngin_res_body_max 256k;                # for every line
+        access_log /var/log/nginx/resp.log resp;
+
+        location / {
+            proxy_pass http://backend;
+        }
+
+        location /static/ {
+            xngin_response off;                 # none of the lines here
+            root /srv;
+        }
+    }
+}
+```
+
+What goes where in `/`:
+
+| response | goes to |
+|---|---|
+| text to 198.51.100.0/24, any status | `leaks`, held. With that agent down it passes (`fail=open`); `audit` does not get it |
+| a 5xx, any type, to anyone else; a 5xx that is no text to 198.51.100.0/24 | `audit`, a copy |
+| other text to anyone else | `audit`, a copy, for a tenth of the requests |
+| the rest | no agent |
+
+- The first line needs `break`, since a line of another group follows.
+  The two `audit` lines name one group and need none: a response both
+  conditions hold for is copied once.
+- `xngin_response` is not set in the server: every line has its own
+  `mode=`. `xngin_response off` still ends them all in `/static/`.
+- `$sampled_text` takes a tenth of the requests, not of the clients. Use
+  `$remote_addr` in `split_clients` to follow whole clients.
+- The hold's side effects do not wait for the condition: `/` forwards no
+  client `Range` upstream and drops 103 Early Hints for everyone.
+- The rules, the inheritance and the reason for `volatile`: *Response
+  group lines* in the
+  [config reference](config-reference.md#response-group-lines).

@@ -79,7 +79,7 @@ defaults.
 | `xngin_group name [timeout=] [fail=] [mode=]` | pick the fleet; **repeatable** = sequential decision chain, each step with its own overrides |
 | `xngin_mode` / `xngin_timeout` / `xngin_fail` | enforce vs. observe posture, latency bound, blast radius when the agent is down |
 | `xngin_body_inspect` / `xngin_body_max` / `xngin_body_replace` | request-body capture per vhost |
-| `xngin_response off\|on\|async` / `xngin_response_group` / `xngin_response_types` / `xngin_res_body_max` / `xngin_res_oversize` / `xngin_res_range` | held response round-trip (`on`) or passive response tap (`async`), per content type; may use a different group than requests |
+| `xngin_response off\|on\|async` / `xngin_response_group name [mode=] [timeout=] [fail=] [if=] [break]` / `xngin_res_body_max` / `xngin_res_oversize` / `xngin_res_range` | held response round-trip (`on`) or passive response tap (`async`); may use a different group than requests. `xngin_response_group` is **repeatable**: each line has its own mode, timeout, fail policy and condition (`if=`, by media type or anything else), and a response goes to the first line whose condition holds. A vhost's or location's lines replace all the inherited ones. `xngin_response` and the lines may also be set in `http{}` |
 | `xngin_var <name> <complex>` | arbitrary KVs in the NOTIFY `vars` field — the policy-token mechanism below |
 | `xngin_cache_key` | engine-side verdict-cache key template |
 | `xngin_header_include` / `xngin_header_exclude` | per-vhost header hygiene toward the agent |

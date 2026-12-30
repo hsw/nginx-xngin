@@ -150,9 +150,9 @@ Traceback (most recent call last)
   `(?m)`, `(?x)`, `(?-u)`. `--re-icase` makes every line
   case-insensitive; a line's own `(?-i)` wins.
 
-A process runs one list. A location sends its responses (taps or
-held ones) to one `xngin_response_group`, and each response to one
-conn of it, so two agents would each see only part of the traffic. To
+A process runs one list. Each response (tapped or held) goes to one
+`xngin_response_group`, and to one conn of it, so two agents would each
+see only part of the traffic. To
 search phrases and regexes together, write the phrases as regexes
 (escape `.`, `(`, `[` and the like). Use `--re-file` with `(?i)` for non-ASCII case folding, or for
 a list where only some lines ignore case.
@@ -789,7 +789,8 @@ to match. Give the taps a group of their own, as
 A held response's verdict waits behind the scans of the other
 responses on its conn, so the client of a held response waits for
 them too: keep held and tapped responses in separate groups, and size
-`xngin_timeout` for that wait.
+`xngin_timeout` (or `timeout=` of the `xngin_response_group` line) for
+that wait.
 
 Each open response keeps its decoder's state, which `--max-decoded`
 does not bound (up to 16 MiB for a brotli window), and the last

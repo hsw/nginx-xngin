@@ -976,16 +976,33 @@ python3 -m pytest test/cases -q
   addition, gzip, ssi, sub and xslt read the cache later in the filter
   chain (autoindex, range, stub_status, image_filter, xslt reset it), so
   code here must never write the cache with a different length. xngin
-  matches `xngin_response_types` and the hold's SSE/gRPC skip on the
-  media type (`ngx_http_xngin_media_type` / `ngx_http_xngin_test_type`,
-  resp.c), lowercased into a stack copy: `ngx_http_merge_types` builds
-  the list hash with 64-byte buckets, so no entry is longer than 46
-  bytes on 64-bit (54 on 32-bit). Configured entries are cut to their
-  media type the same way before `ngx_http_types_slot`, which
-  lowercases and NUL-terminates the arg in place and only warns on a
-  duplicate (two entries equal after the cut load fine). Its duplicate
-  check is `ngx_strcmp`, so an entry with a NUL in its media type is
-  refused: `"a\0b"` would hide a later `a` the hash still tells apart.
+  itself uses neither: `$xngin_response_media_type` and the hold's
+  SSE/gRPC skip cut the media type out of the value
+  (`ngx_http_xngin_media_type`, resp.c). The variable lowercases into a
+  copy: the header's own bytes go to the client as they are.
+- `xngin_response_group` lines exist twice. `lcf->resp_conf` has them
+  raw: an inheriting level shares its parent's array and resolves it
+  again with its own defaults, so nothing may write to a raw line after
+  the parser. `lcf->resp_lines` has the lines in effect, with group,
+  mode, timeout and fail policy filled in. A response stream reads those
+  through `rctx->line`, never `lcf->timeout`, `lcf->fail` or
+  `lcf->response`: an async line can sit under `xngin_response on`, and
+  after a hop `r->loc_conf` is another location's. Merge traps:
+  `resp_conf` NULL inherits, an empty array is `xngin_response_group
+  "";`; `off` over inherited lines only sets `resp_cancelled`, as a
+  deeper `on` must find them again; a line without `mode=` under `off`
+  still has its group looked up, which may be the only resolver call
+  that group gets; `http` is only ever a merge parent, so a check that
+  has to see it belongs in the directive handler. `resp_may_hold` counts
+  blocking lines that lack `xngin_enable` or `xngin_group` too: the
+  header filter plants a ctx there, or header ops an earlier hop
+  persisted are lost.
+- A condition is evaluated ahead of other readers of the same variables:
+  nginx caches what it evaluates and a regex `map` overwrites `$1`. Save
+  the variables once per response and restore them after every
+  evaluation (`ngx_http_xngin_cond_eval`), also between two lines. A
+  test `map` over the response needs `volatile`, or one early read pins
+  the value it had before the response.
 - "Was a variable referenced in config?" → `cmcf->variables` (indexed
   vars — every `ngx_http_get_variable_index` caller lands there, incl.
   `ngx_http_compile_complex_value` inside `xngin_var`), NOT
@@ -1150,8 +1167,9 @@ python3 -m pytest test/cases -q
   own_resp + terminal like resume's.  Never key it on `repl_wait`
   (repl_drop clears that before failing) or on the request ctx's
   `res_body_set` (a request verdict's `res-body` sets it).
-  `ngx_http_xngin_fail_policy()` turns xngin_fail (the step's on the
-  request stream) into close while committed; ngx_http_xngin_fail,
+  `ngx_http_xngin_fail_policy()` turns the fail policy (the step's on
+  the request stream, the line's on a response stream) into close while
+  committed; ngx_http_xngin_fail,
   body_post's `stream_failed` branch (mid-upload conn loss never
   reaches ngx_http_xngin_fail) and resp_fail all go through it. A
   request chain stops at that 503. A streamed response replacement is

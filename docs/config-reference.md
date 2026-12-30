@@ -40,12 +40,12 @@ xngin_ja4_bans shared:bans:1m;  # all workers, shared by both kinds
 
 | directive | default | notes |
 |---|---|---|
-| `xngin_enable on\|off` | off | enable request inspection for this location; hold mode (`xngin_response on`) needs it, `xngin_response async` does not |
+| `xngin_enable on\|off` | off | enable request inspection for this location; holding a response (`xngin_response on`, `mode=blocking`) needs it, copying one (`async`) does not |
 | `xngin_group name [timeout=] [fail=] [mode=]` | — | which `xngin_agent_group` to use. **Repeatable**: sequential decision chain — each step runs in order, `allow` advances, `deny`/`redirect` is terminal. Per-step `timeout=` (1ms–10m), `fail=`, `mode=` override the location defaults |
-| `xngin_response_group name` | — | group used for `http-response` streams (defaults to the first `xngin_group`). Enough on its own for `xngin_response async`; `on` also needs `xngin_group` |
+| `xngin_response_group name [mode=] [timeout=] [fail=] [if=] [break]` | — | which `xngin_agent_group` gets a response, how and under which condition (http, server, location). **Repeatable**: a response goes to the first line whose condition holds. `mode=`, `timeout=` and `fail=` override `xngin_response`, `xngin_timeout` (a tap's: `xngin_tap_timeout`) and `xngin_fail`. Without a line the responses go to the first `xngin_group`, as `xngin_response` says. Holding a response also needs `xngin_enable on` and `xngin_group`, copying one does not. See [Response group lines](#response-group-lines) |
 | `xngin_mode blocking\|async` | blocking | async = fire-and-forget, verdict logged only: it fills `$xngin_action`, `$xngin_reason`, `$xngin_score` and the vars and frees the agent stream; its other fields (deny, headers, bodies) are ignored. An agent that does not answer within `xngin_timeout` (counted from the end of the upload when the body is inspected; a body nginx discards, as a static location does, is not waited for) gets an ABORT (`$xngin_error` = `timeout`). A verdict that arrives after the request has finished is not logged; if the request finishes first, its slot is freed at cleanup, with an ABORT only when the body was still streaming to the agent. In a chain, an async step's verdict counts only until the next step dispatches. With `xngin_response on`, a response verdict that has landed keeps its `$xngin_action`, `$xngin_reason`, `$xngin_score` and `$xngin_agent_rtt_us`; a later async verdict only adds vars. `$xngin_agent_us` sums both verdicts' agent time in either order. The variables fill whenever the verdict lands, so outside `log_format` (`add_header`, `proxy_set_header`, `map`) their value under async depends on timing. Its fields take the same types as a blocking verdict's (SPEC §4.3); an `action` other than `allow`, `deny` or `redirect` leaves `$xngin_action` empty, as on the blocking paths (an earlier step's action is not kept), and a verdict with no `action` leaves it as it was |
-| `xngin_timeout 50ms` | 50ms | verdict wait bound, 1ms–10m. Also bounds the wait for an agent conn that is still connecting when none of the group is ready (worker start, reload): a held request waits up to `xngin_timeout` for a conn, then the normal verdict timeout applies. With `xngin_body_inspect on` the wait does not fail or retry a request while its body still streams to the agent (before its `LAST`); `client_body_timeout` bounds the upload. A streamed request-body replacement or deny page (`body-stream` verdict) under way is the exception: `xngin_timeout` bounds it also while the upload is in flight (see `xngin_fail`) |
-| `xngin_fail open\|close` | close | timeout/down: open=proceed, close=503. Its triggers: the verdict wait running out (`timeout`, after one retry); no usable conn or a NOTIFY that cannot be queued (`down`: none ready, every one draining, at its stream limit or over its `send_queue` mark, no memory); the conn closed or the agent's `ABORT` before the verdict (`down`, after one retry); a buffered request body that cannot be read or queued after its NOTIFY (`down`: a temporary-file read error, no memory); a verdict the engine rejects (`proto`); an `allow` whose `hdr-set` or `hdr-unset` finds no memory (`nomem`); and the replacement failures below. A request NOTIFY over the agent's `max-frame-size` is not one: `xngin_head_uninspectable` decides it under either mode. A request that arrives while no conn of the group is ready and one is still connecting waits for it (up to `xngin_timeout`, at most the connecting conns' configured `max_streams` requests) before this applies; when no conn can become ready (agent refused, handshake failed) it applies at once. A blocking step's request stream lost (agent conn closed, or the agent's `ABORT`) while the body still streams to the agent (`xngin_body_inspect on`, before its `LAST`) is not retried: the policy applies once the upload is in (a streamed replacement under way gets the 503, below). Hold mode (`xngin_response on`): `open` passes the held original only until a valid response verdict voids it (deny, redirect, `res-body`, `body-stream`); when a `body-stream` replacement then fails (`xngin_timeout` between replacement frames, agent conn lost, a replacement over `xngin_res_body_max`, a second verdict before its `LAST`, the upstream dying mid-hold after an early `body-stream` verdict, before its `LAST`, while the held body is still at or below `xngin_res_body_max`; over it the hold has stopped collecting, and the replacement or its failure answers) the 503 answers under either mode. A deny without `body-stream`, a redirect or a `res-body` answer goes out at once; only an internal allocation failure while applying it can still end in the 503. A verdict the engine rejects (`$xngin_error` `proto`: missing or unknown `action`, `redirect` without a usable `location`: none, empty, or one with CR/LF/NUL) does not void the original: `open` passes it (the verdict's `res-hdr-set`/`res-hdr-unset` still apply) Request body replacement (`body-stream` on a request verdict): once the engine accepted the verdict, a replacement that fails (`xngin_timeout` between replacement frames, agent conn lost, also while the upload is in flight, a replacement over `xngin_body_max`, a second verdict before its `LAST`, a completed replacement that cannot be put in place, e.g. under `xngin_body_inspect off`) answers the 503 under either mode; `xngin_timeout` bounds the replacement also while the upload is in flight. The original body never goes upstream and a chain stops there: until the replacement is in place no `error_page` hop runs (the 503, or a 413/408/400 from the body read, answers as it is), and `xngin_response` does not inspect the 503. `post_action`, which runs after every request (a deny too), is not covered. Once the replacement is in place a later step's failure gets that step's mode again. A streamed deny page (`body-stream` on a `deny`, request or response) that fails answers the deny status without a body under either mode, never the 503 or a pass (see *Streamed deny pages*). |
+| `xngin_timeout 50ms` | 50ms | verdict wait bound, 1ms–10m; `timeout=` of an `xngin_group` step, or of an `xngin_response_group` line for the responses it holds, overrides it. Also bounds the wait for an agent conn that is still connecting when none of the group is ready (worker start, reload): a held request waits up to `xngin_timeout` for a conn, then the normal verdict timeout applies. With `xngin_body_inspect on` the wait does not fail or retry a request while its body still streams to the agent (before its `LAST`); `client_body_timeout` bounds the upload. A streamed request-body replacement or deny page (`body-stream` verdict) under way is the exception: `xngin_timeout` bounds it also while the upload is in flight (see `xngin_fail`) |
+| `xngin_fail open\|close` | close | timeout/down: open=proceed, close=503; `fail=` of an `xngin_group` step, or of an `xngin_response_group` line for the responses it holds, overrides it. Its triggers: the verdict wait running out (`timeout`, after one retry); no usable conn or a NOTIFY that cannot be queued (`down`: none ready, every one draining, at its stream limit or over its `send_queue` mark, no memory); the conn closed or the agent's `ABORT` before the verdict (`down`, after one retry); a buffered request body that cannot be read or queued after its NOTIFY (`down`: a temporary-file read error, no memory); a verdict the engine rejects (`proto`); an `allow` whose `hdr-set` or `hdr-unset` finds no memory (`nomem`); and the replacement failures below. A request NOTIFY over the agent's `max-frame-size` is not one: `xngin_head_uninspectable` decides it under either mode. A request that arrives while no conn of the group is ready and one is still connecting waits for it (up to `xngin_timeout`, at most the connecting conns' configured `max_streams` requests) before this applies; when no conn can become ready (agent refused, handshake failed) it applies at once. A blocking step's request stream lost (agent conn closed, or the agent's `ABORT`) while the body still streams to the agent (`xngin_body_inspect on`, before its `LAST`) is not retried: the policy applies once the upload is in (a streamed replacement under way gets the 503, below). Hold mode (`xngin_response on`): `open` passes the held original only until a valid response verdict voids it (deny, redirect, `res-body`, `body-stream`); when a `body-stream` replacement then fails (`xngin_timeout` between replacement frames, agent conn lost, a replacement over `xngin_res_body_max`, a second verdict before its `LAST`, the upstream dying mid-hold after an early `body-stream` verdict, before its `LAST`, while the held body is still at or below `xngin_res_body_max`; over it the hold has stopped collecting, and the replacement or its failure answers) the 503 answers under either mode. A deny without `body-stream`, a redirect or a `res-body` answer goes out at once; only an internal allocation failure while applying it can still end in the 503. A verdict the engine rejects (`$xngin_error` `proto`: missing or unknown `action`, `redirect` without a usable `location`: none, empty, or one with CR/LF/NUL) does not void the original: `open` passes it (the verdict's `res-hdr-set`/`res-hdr-unset` still apply) Request body replacement (`body-stream` on a request verdict): once the engine accepted the verdict, a replacement that fails (`xngin_timeout` between replacement frames, agent conn lost, also while the upload is in flight, a replacement over `xngin_body_max`, a second verdict before its `LAST`, a completed replacement that cannot be put in place, e.g. under `xngin_body_inspect off`) answers the 503 under either mode; `xngin_timeout` bounds the replacement also while the upload is in flight. The original body never goes upstream and a chain stops there: until the replacement is in place no `error_page` hop runs (the 503, or a 413/408/400 from the body read, answers as it is), and `xngin_response` does not inspect the 503. `post_action`, which runs after every request (a deny too), is not covered. Once the replacement is in place a later step's failure gets that step's mode again. A streamed deny page (`body-stream` on a `deny`, request or response) that fails answers the deny status without a body under either mode, never the 503 or a pass (see *Streamed deny pages*). |
 | `xngin_body_inspect on\|off` | off | capture request body for agent. BODY frames carry it with the transfer framing removed but not decoded: a `Content-Encoding: gzip` upload arrives gzip-coded, and the request NOTIFY `headers` then always carry its `content-encoding`, whatever `xngin_header_include`/`xngin_header_exclude` say (SPEC §4.1, §4.2). It counts toward `max-frame-size`, which bounds the whole NOTIFY: under nginx's default `large_client_header_buffers 4 8k` one Content-Encoding line is at most 8 KiB, but it pushes the NOTIFY past the default 16 KiB frame when the other fields already take more than the rest, and two such lines are over on their own; an over-cap NOTIFY follows `xngin_head_uninspectable`, whose `trim` never drops `content-encoding` here (nor `content-type`, `content-length` and `transfer-encoding`, which the agent parses the body by) |
 | `xngin_ja4h_inspect on\|off` | off | send the per-request JA4H fingerprint (`ja4h`, `ja4h-raw`) in the request NOTIFY. It costs three SHA-256 and a cookie sort per request, so it is off like the other inspections; `off` leaves both fields out, and `$xngin_ja4h` still computes when read. Leave it off behind another proxy, where the fingerprint describes that proxy. The cookie parts (JA4H_c/d) cover at most the first 256 cookie fields in wire order: the count is client-controlled and every field is sorted |
 | `xngin_body_max 64k` | 64k | capture cap, applied to declared and streamed (chunked/undeclared) bodies alike; counts the coded bytes as received, the decoded size is the agent's to bound; over-cap bodies follow `xngin_body_uninspectable`. Also raises `client_body_buffer_size` so the body stays in memory. Also caps a streamed request deny page (under `0` every non-empty page fails) |
@@ -54,9 +54,8 @@ xngin_ja4_bans shared:bans:1m;  # all workers, shared by both kinds
 | `xngin_body_replace on\|off` | on | contract that the agent may send `req-body`. `on` keeps the body in one contiguous buffer (`request_body_in_single_buf`) so it can be swapped; `off` skips that allocation and streams BODY frames as copies — a violating `req-body` is ignored with a warning (the original body goes upstream), and a `body-stream` allow is taken as a plain `allow`. A `body-stream` deny still streams its page |
 | `xngin_upload_drain on\|off` | on | `on` (default) reads the client upload to completion before answering a verdict, preserving keep-alive. `off` answers deny/redirect verdicts that arrive mid-upload immediately and closes the connection (keep-alive off + lingering close). A stream lost while the body still streams to the agent (agent conn closed or `ABORT`) waits for the upload under either setting; `xngin_fail` applies then. A deny with a streamed page answers once the page's `LAST` lands: under `off` the upload goes on being read until then, and the connection closes after the answer when the upload is still in flight at that `LAST` (an upload already read keeps it) |
 | `xngin_cache_key $expr` | — | engine-side cache key template (complex value, e.g. `$binary_remote_addr`) |
-| `xngin_response off\|on\|async` | off | send the response to the agent as a second `http-response` stream (status + headers + body). `on` (hold): hold the response until the agent's verdict, which may rewrite or deny it; needs `xngin_enable on` and `xngin_group`. `async` (tap): copy the first `xngin_res_body_max` body bytes to the agent while the response goes to the client unchanged; no verdict is awaited (see *Async response tap*). BODY frames carry the body undecoded, before nginx's own later output filters (`gzip`, `gunzip`, `sub_filter`, SSI, …) — agents decode `Content-Encoding` themselves and own the undecodable/over-decoded-size policy (SPEC §4.5). Requires the agent to negotiate `CAP_RESP` (a tap also `CAP_ASYNC`, and `CAP_BODY` for a body). When no connection can take the response, a hold passes it through if every connection to every agent of the response group completed its last handshake without `CAP_RESP` and one of them is up; otherwise (a connection that negotiated it is down or saturated, one has not completed a handshake since the worker started — a backup agent that is never up, a slower agent right after a reload — or none is up) it runs `xngin_fail`, except for a body declared over `xngin_res_body_max` under `xngin_res_oversize pass`, which passes. A tap no agent can take counts `tap_dropped`. Main-request responses only: subrequest output (SSI includes, addition-module bodies, `mirror` subrequests) is not inspected — the agent sees the pre-SSI template. `nginx -t` warns in a location where it has no effect (no group; `on` without `xngin_enable on` or without `xngin_group`) |
-| `xngin_response_types mime …` | `*` | Content-Types sent to the agent in both modes (http, server, location). Matched on the media type: the bytes before the first `;`, trailing SP and HTAB trimmed, case-insensitive; parameters take no part (`application/json; profile=x` matches `application/json`). The type tested is the one the response has at xngin's header filter (the upstream's or the handler's), before a later `add_header Content-Type` (Angie), `image_filter` or `xslt` changes it. An entry is cut the same way, with a warning (`nginx -t` shows it): the parameters and the SP and HTAB before them or at the end go, leading whitespace stays. So `"application/json; profile=x"` lists `application/json` and matches it with any parameters or none, and `"*;x"` is `*`: every type, replacing the rest of the list at that level. An entry with no media type (`";x=y"`) or with a NUL byte in its media type fails the config. `*` (default) = every response, also one without Content-Type; a list never matches a response without Content-Type or with an empty media type (`;x=y`). A response of another type is neither held nor tapped. The upstream picks the Content-Type, so a list is a scope filter, not a boundary: a backend that echoes a client-chosen type takes its response out of inspection. Keep `*` where response rules enforce |
-| `xngin_tap_timeout <time>` | 10s | `xngin_response async`: a tap still open this long after its NOTIFY ends `LAST\|TRUNCATED` with the bytes already sent (`LAST` when it copies at the upstream input and the upstream body has ended), freeing its stream; the client response is not affected. 1ms–10m (server, location) |
+| `xngin_response off\|on\|async` | off | send the response to the agent as a second `http-response` stream (status + headers + body) (http, server, location). It is the mode of the `xngin_response_group` lines without `mode=`, and of the first `xngin_group` where there is no line; `off` also ends the inherited lines with `mode=` (see [Response group lines](#response-group-lines)). `on` (hold): hold the response until the agent's verdict, which may rewrite or deny it; needs `xngin_enable on` and `xngin_group`. `async` (tap): copy the first `xngin_res_body_max` body bytes to the agent while the response goes to the client unchanged; no verdict is awaited (see *Async response tap*). BODY frames carry the body undecoded, before nginx's own later output filters (`gzip`, `gunzip`, `sub_filter`, SSI, …) — agents decode `Content-Encoding` themselves and own the undecodable/over-decoded-size policy (SPEC §4.5). Requires the agent to negotiate `CAP_RESP` (a tap also `CAP_ASYNC`, and `CAP_BODY` for a body). When no connection can take the response, a hold passes it through if every connection to every agent of the response group completed its last handshake without `CAP_RESP` and one of them is up; otherwise (a connection that negotiated it is down or saturated, one has not completed a handshake since the worker started — a backup agent that is never up, a slower agent right after a reload — or none is up) it runs `xngin_fail`, except for a body declared over `xngin_res_body_max` under `xngin_res_oversize pass`, which passes. A tap no agent can take counts `tap_dropped`. Main-request responses only: subrequest output (SSI includes, addition-module bodies, `mirror` subrequests) is not inspected — the agent sees the pre-SSI template. `nginx -t` warns in a location where it has no effect (no group; `on` without `xngin_enable on` or without `xngin_group`; every inherited line has its own `mode=`) |
+| `xngin_tap_timeout <time>` | 10s | `xngin_response async`: a tap still open this long after its NOTIFY ends `LAST\|TRUNCATED` with the bytes already sent (`LAST` when it copies at the upstream input and the upstream body has ended), freeing its stream; the client response is not affected. 1ms–10m; `timeout=` of an `xngin_response_group` line overrides it for the responses the line copies (server, location) |
 | `xngin_res_body_max 64k` | 64k | response body capture cap for `http-response`, applied to WIRE bytes (before any `Content-Encoding` decode — the decoded-size bound is the agent's job). Hold: larger bodies follow `xngin_res_oversize` (never truncated). Async: the bytes copied per response; a longer body ends the copy with `LAST\|TRUNCATED`. Also caps a streamed response deny page |
 | `xngin_res_oversize pass\|fail` | pass | hold mode: policy for responses over `xngin_res_body_max` — declared Content-Length and undeclared-length bodies growing past the cap mid-download. `pass`: release uninspected. `fail`: run the `xngin_fail` policy (503 under `fail close`, pass-through under `fail open`). While an early `body-stream` replacement is due, neither applies: the original's over-cap rest is discarded and the replacement goes on (a failure of the replacement gets the 503 under either `xngin_fail` mode). While an early deny page is due the rest of the original is discarded as it arrives, whatever its size |
 | `xngin_res_range strip\|pass\|fail` | strip | hold mode: the client's `Range`. `strip`: not forwarded upstream where a response can be held, so a held body is the whole body (unless the upstream answers `206` unasked). `pass`: forwarded; the upstream's `206` to it passes uninspected under every `xngin_fail` mode and agent state, so any client can skip response inspection (`Range: bytes=0-` gets the whole body as one `206`). `fail`: forwarded; the upstream's `206` to it runs the `xngin_fail` policy where it would be held or passes only for its declared length, with `$xngin_error` = `range` (`down` or `oversize` when dead agents or `xngin_res_oversize fail` decide first; 503 under `fail close`; under `fail open` it passes, as under `pass`). A held `200` ignores `Range` in all three; with `proxy_cache` nginx leaves `Range` out of a cacheable request unless `proxy_set_header Range` puts it back, and forwards one at or past `proxy_cache_max_range_offset`, which makes the request uncacheable (see *Hold side effects*). (server, location) |
@@ -115,9 +114,10 @@ structural uninspectability:
 - `text/event-stream` (SSE), `application/grpc` and its
   `application/grpc+…`/`application/grpc-…` variants (`+proto`, `-web`)
   bodies, whatever their parameters (matched on the media type, as
-  `xngin_response_types`); another type such as `application/grpcx` is
-  not exempt and stays eligible for hold under the normal checks
-  (`xngin_response_types` and the rest of this list)
+  `$xngin_response_media_type` gives it); another type such as
+  `application/grpcx` is not exempt and stays eligible for hold under
+  the normal checks (the conditions of the group lines and the rest of
+  this list)
 - responses assembled by the `slice` module: subrequest bodies re-enter
   the chain below the response filter, so only slice 1 could ever be
   held. A one-time warning is logged per worker when a sliced response
@@ -136,11 +136,13 @@ fail`, and the upstream's `206` to the client's `Range` under
 `xngin_res_range fail`.
 
 **Hold side effects** (`xngin_response on`): 103 Early Hints are
-dropped wherever `xngin_response on` is set. Under `xngin_res_range
+dropped wherever `xngin_response on` or a line with `mode=blocking`
+applies, also without `xngin_enable on`; not where every line has
+`mode=async`. Under `xngin_res_range
 strip` (default) the client's `Range` is not forwarded upstream where a
 response can be held (`xngin_enable on`, `xngin_group`, main request),
-`xngin_internal off` hops included. Both are decided before the
-response's Content-Type is known, so `xngin_response_types` narrows
+`xngin_internal off` hops included. Both are decided before there is a
+response, so the conditions of the group lines (`if=`) narrow
 neither. `async` does neither. Once a location strips `Range`, the
 header is gone for the rest of the request: a later location of an
 internal-redirect chain under `pass` or `fail` has nothing to forward. A
@@ -152,8 +154,8 @@ not add `Accept-Ranges` to a held response. This holds under `pass` and
 `fail` too: they forward `Range` and change only what happens to an
 upstream `206`; a `200` is still held and ignores `Range`. A
 response the location passes without holding (e.g. a declared length
-over `xngin_res_body_max` under `xngin_res_oversize pass`, a type
-outside `xngin_response_types`, or one the `xngin_fail open` policy
+over `xngin_res_body_max` under `xngin_res_oversize pass`, one no
+blocking line takes, or one the `xngin_fail open` policy
 releases at header time) is ranged by nginx as usual.
 
 Under `xngin_res_range pass` and `fail` the client's `Range` reaches
@@ -168,9 +170,9 @@ upstream's `206` to the client's
 policy (`fail`, `$xngin_error` = `range`, or the error of a check that
 decides first, see below); neither sends an
 `http-response` stream for it. `pass` decides after every check that
-passes a response unheld up to `xngin_response_types` (`HEAD` and
-other answers without a body, streamed, SSE, gRPC and sliced
-responses, a type outside `xngin_response_types`) and before the agent
+passes a response unheld for what it is (`HEAD` and
+other answers without a body, sliced responses, one no blocking line
+takes, streamed, SSE and gRPC responses) and before the agent
 and size checks, so it passes under every agent state. `fail` decides
 last: a `206` that would pass unheld for reasons independent of its
 size still passes (the shapes above, every connection negotiated
@@ -185,8 +187,11 @@ to it. Under `fail close` a `Range` on an entity that is itself over
 the cap gets `503` while the plain `200` passes uninspected. One
 exception: a `multipart/byteranges` `206`
 (the answer to a multi-range `Range`) carries parts of the entity
-whatever their type, so `fail` treats it as inspectable whatever
-`xngin_response_types` lists. `pass` and `fail` act on the active
+whatever the conditions of the group lines say of it, so under `fail`
+one that no blocking line takes is treated as if the first blocking
+line had taken it, with `fail=close` when any blocking line of the
+location has that policy; an `async` line whose condition holds gets
+no copy of it. `pass` and `fail` act on the active
 upstream's `206` to a request that carries the client's `Range` (not
 stripped by an earlier location of the same request), and assume the
 location forwards that `Range` upstream. A `206` the upstream sends to a
@@ -220,12 +225,16 @@ window; `pass` lets the upstream send just the window.
 §4.5.1). The tap is passive: the client response, the upstream request
 (`Range` included), what nginx caches and the access-log `$xngin_*`
 variables are those of `xngin_response off` (`$xngin_tap` aside, which
-reports the tap), and no client byte waits for the agent.
+reports the tap), and no client byte waits for the agent. That holds for
+a location without a blocking line. One that has a blocking line too
+keeps the effects a hold has on every request, whichever line takes the
+response: see *What a condition cannot select* under
+[Conditions](#conditions).
 
 - Independent of `xngin_enable`, which controls request inspection
   only: a tap needs `xngin_response_group` or `xngin_group`, works under
   `xngin_enable off` (also inherited), and stops with
-  `xngin_response off`.
+  `xngin_response off`, whichever level the line is written on.
 - The stream ends `LAST`, or `LAST|TRUNCATED` when the agent has only a
   prefix: the body is longer than `xngin_res_body_max`, the tap was open
   `xngin_tap_timeout` (default 10s; `xngin_timeout` does not apply),
@@ -450,10 +459,11 @@ Hold reads the whole body before the client gets any of it.
 **Responses and `proxy_cache`** (`fastcgi_cache`, `uwsgi_cache` and
 `scgi_cache` alike).
 
-- `xngin_response async` never changes what nginx stores or serves. It
-  taps a cache miss where nginx reads it from the upstream, before
-  nginx writes it to the cache temp file, and an answer from the cache
-  file (`$upstream_cache_status` `HIT`, `STALE`, `UPDATING`,
+- `xngin_response async` never changes what nginx stores or serves (for
+  a location that has a blocking line too, see *What a condition cannot
+  select*). It taps a cache miss where nginx reads it from the
+  upstream, before nginx writes it to the cache temp file, and an answer
+  from the cache file (`$upstream_cache_status` `HIT`, `STALE`, `UPDATING`,
   `REVALIDATED`) as it goes to the client, like a static file: on a
   connection where nginx uses `sendfile` (no TLS, or kTLS) the agent
   gets the headers and an empty `LAST|TRUNCATED`, counted in
@@ -463,8 +473,8 @@ Hold reads the whole body before the client gets any of it.
   every hit through a held location that hold inspects is inspected
   again and gets a fresh verdict, which may differ from the one at
   fetch time when the request or the agent's policy differs. A hit hold does not inspect at all
-  (over the cap under `xngin_res_oversize pass`, a type outside
-  `xngin_response_types`) gets no verdict. nginx stores the upstream
+  (over the cap under `xngin_res_oversize pass`, or no blocking line
+  takes it) gets no verdict. nginx stores the upstream
   body once it has read all of it. A response the module passes
   uninspected or answers in place of before that point is not stored:
   a body over `xngin_res_body_max` under `xngin_res_oversize pass`
@@ -499,10 +509,11 @@ the general tap counters are the only trace.
   body, and the tap copies it from byte 0 (`FULL_BODY`), up to
   `xngin_res_body_max`; the stored body past the cap is not tapped,
   and neither is a client window past it.
-- Under async, a request verdict that replaces the body (`res-body`):
-  the upstream body is fetched and stored, but not tapped.
+- Under async, in a location without a blocking line, a request verdict
+  that replaces the body (`res-body`): the upstream body is fetched and
+  stored, but not tapped.
 - Responses a location does not inspect at all are stored and served
-  exactly as without xngin: types outside `xngin_response_types` and
+  exactly as without xngin: responses no group line takes and
   responses assembled by `slice` in both modes; under `xngin_response
   on` also SSE and gRPC bodies and responses of a group whose agents do
   not take response inspection, which pass through unheld.
@@ -524,6 +535,229 @@ the general tap counters are the only trace.
   the zone and key serves whatever is stored, a body a held location
   denies included, and stores what it fetches uninspected. Give
   inspected locations a zone or key of their own.
+
+### Response group lines
+
+```nginx
+xngin_response_group name [mode=blocking|async] [timeout=time]
+                          [fail=open|close] [if=condition] [break];
+```
+
+Context: http, server, location. Each line names one
+`xngin_agent_group`; the parameters come in any order, each at most
+once.
+
+| parameter | default | meaning |
+|---|---|---|
+| `mode=` | `xngin_response` | `blocking` holds the response, as `xngin_response on` does; `async` copies it, as `xngin_response async` does. Without it a line follows `xngin_response`, and does nothing under `off` |
+| `timeout=` | `xngin_timeout`; for `async` `xngin_tap_timeout` | 1ms–10m. `blocking`: the wait for the verdict. `async`: how long the copy may stay open |
+| `fail=` | `xngin_fail` | `blocking` only: an error next to `mode=async`, not used where `xngin_response async` makes the line `async` |
+| `if=` | every response | the line takes a response only when this value is neither empty nor `0`. The value may join several variables and text; `00` is true |
+| `break` | — | when the line takes a response, the lines below it are not checked |
+
+Everywhere else in this reference `xngin_response on` and *hold* stand
+for a response a blocking line takes, `xngin_response async` and *tap*
+for one an async line takes, and `xngin_timeout`, `xngin_fail` and
+`xngin_tap_timeout` for the line's own value where it has one.
+
+How a response gets its line:
+
+1. Some responses are passed on before any line is checked: those
+   without a body (HEAD, 1xx, 204, 304), the module's own answers and
+   the pages an `error_page` serves for them, a response whose body a
+   request verdict replaced, responses assembled by `slice`, and
+   subrequest output.
+2. The lines are checked from the top. A line whose condition is false
+   does not exist for this response. The first other line takes it, and
+   only that line's group gets it.
+3. A line without `break` may be followed only by lines of its own
+   group: nginx cannot tell that two conditions never hold together, so
+   a line of another group after it fails the configuration. Write
+   `break` on every line that another group follows. Of several lines
+   of one group, the first whose condition holds gives `mode=`,
+   `timeout=` and `fail=`.
+4. The choice is final. When the agent is down or the NOTIFY cannot be
+   sent, a blocking line runs its fail policy and an async line makes no
+   copy; the next line is not tried. The same goes for a response a
+   blocking line takes and then does not hold (*Uninspectable response
+   shapes*, a body over the cap): no other line gets it.
+5. The conditions come before the agent's state, the size and `Range`. A
+   response no line takes passes, also with every agent down under
+   `fail=close`.
+6. A `multipart/byteranges` answer to the client's `Range` under
+   `xngin_res_range fail` is the exception to 2 and 5: it gets the fail
+   policy whatever the conditions say (see *Hold side effects*).
+
+#### Inheritance
+
+The lines of a level replace all the lines of the outer levels.
+`xngin_response` and the lines may be written on different levels; the
+nearest level decides:
+
+| written on this level | result |
+|---|---|
+| `xngin_response off` alone | no response inspection, also for inherited lines with `mode=`, here and below, until a nested level writes `on`, `async` or lines of its own |
+| `xngin_response on` or `async` alone | the mode of the inherited lines without `mode=`; it also brings back lines that an outer `off` had ended. No line on any level: the first `xngin_group` gets the responses |
+| lines alone | lines with `mode=` work, also under an outer `off`; lines without it take the outer `xngin_response` |
+| `xngin_response off` and a line with `mode=` | an error |
+| `xngin_response_group "";` | drops the inherited lines: the first `xngin_group` gets the responses again, as `xngin_response` says. It must be the only line of its level |
+
+Without a line, the first `xngin_group` gets the responses with
+`xngin_timeout`, `xngin_fail` and `xngin_tap_timeout`; the `timeout=`,
+`fail=` and `mode=` of the `xngin_group` line are for requests only.
+
+A blocking line where `xngin_enable on` or `xngin_group` is missing is
+not in effect: it takes no response, and its `break` does not keep the
+lines below it from being checked. An async line works there.
+
+#### Checks at load
+
+Errors:
+
+- an unknown or repeated parameter, an empty `if=`, `fail=` next to
+  `mode=async`;
+- `xngin_response off` and a line with `mode=` on one level;
+- a line without `break` followed by a line of another group, among the
+  lines in effect;
+- an unknown group, in a line in effect. A line without `mode=` that
+  `xngin_response off` (or no `xngin_response` at all) keeps out of
+  effect is checked too where there are `xngin_enable on` and
+  `xngin_group`.
+
+Warnings; a level that only inherits the directives gets none:
+
+- `has no effect in this location`: a location writes `xngin_response`
+  or a line, and a hold lacks `xngin_enable on` or `xngin_group`, or
+  there is no group at all; or it writes `xngin_response on` or `async`
+  while every inherited line has its own `mode=` and works already;
+- `never matches`: a line after one without `if=` that has `break` or
+  names the same group. Only lines in effect on the level that writes
+  them are compared, and none written in `http`. Such a line takes no
+  response, but a blocking one still counts as a line that may hold: the
+  location keeps the effects of a hold (*What a condition cannot
+  select*), taps to its group get at most half of the agent's room, as
+  on any group that holds, and under `xngin_res_range fail` its fail
+  policy counts for a multi-range request no blocking line takes.
+
+#### Conditions
+
+A condition is evaluated once per response, when its status and headers
+are known and before the agent gets anything: as the upstream or the
+content handler set them, before `add_header` and nginx's later filters.
+A page that replaces a response (`error_page`, an internal redirect,
+`X-Accel-Redirect`) is a response of its own, checked against the lines
+of the location that serves it. Evaluating a condition changes no other
+variable: cached values and captures (`$1`) are put back, except that a
+`$request_id` generated on the way stays. What reading a variable does
+besides giving its value is not undone, such as a variable of another
+module that writes shared memory, or on freenginx a capture named after
+a writable builtin (see *freenginx ≥ 1.31.6, named captures* below).
+
+A condition nginx cannot evaluate for lack of memory counts as true for
+a blocking line, so that the hold does not end there, and as false for
+an async one. A failure inside a variable (a `map`,
+`$xngin_response_media_type`) does not count as one: nginx goes on with
+an empty value, which is false, or which a `map` on that variable turns
+into its `default`.
+
+Most conditions are the value of a `map`, `geo` or `split_clients`:
+
+```nginx
+map $xngin_response_media_type $is_text {
+    volatile;
+    default           0;
+    ~^text/           1;
+    application/json  1;
+}
+```
+
+**`volatile`.** nginx keeps the value of a `map` for the rest of the
+request once something has read it. If that was before the response
+(`set`, `if`, `proxy_set_header`, `limit_req_zone`, `xngin_var`,
+`xngin_cache_key`), a condition sees the value from then, computed
+without a response. `volatile` makes nginx compute the value on each
+read. A `map` needs it when its source changes with the response, such
+as `$status`, `$upstream_http_*` or `$xngin_response_media_type`, and
+so does each `map` that reads such a `map`. It has no use for a source
+that stays the same for the whole request, such as `$remote_addr`.
+`volatile` does not help where nginx caches the source itself:
+`$sent_http_content_type` read before the response stays empty. Use
+`$xngin_response_media_type`.
+
+To join conditions, map them together:
+`map "$is_text:$from_partner" $partner_text { volatile; default 0; "1:1" 1; }`.
+
+**What a condition cannot select.** Two effects of a hold come before
+there is a response, so they apply to every request of a location with
+a blocking line, whether or not the condition holds later, also when an
+async line takes the response: the client's `Range` is not forwarded
+(`xngin_res_range strip`), and 103 Early Hints are dropped (see *Hold
+side effects*). Two more do not depend on the line either: a response
+whose body a request verdict replaced (`res-body`) is not cached, and
+the response headers a verdict set before an internal redirect into the
+location are applied. `xngin_res_body_max`, `xngin_res_oversize`,
+`xngin_res_range`, `xngin_header_include`, `xngin_header_exclude` and
+`xngin_var` are the location's, the same for all its lines.
+
+**A condition is a filter, not a boundary.** A response no blocking line
+takes goes out uninspected, under `fail=close` too. The upstream picks
+the Content-Type: a backend that echoes a type the client chose takes
+its response out of a condition on the type. The same goes for a
+condition on anything the client sends. Under `xngin_res_range fail` a
+`$status` condition that lists 200 alone lets the `206` to a single
+range pass, which the fail policy would otherwise answer. Where response
+rules enforce, write the blocking line without `if=`.
+
+An example with several conditions:
+[examples.md §16](examples.md#16-choosing-which-agent-gets-a-response).
+
+#### Migration from `xngin_response_types`
+
+`xngin_response_types` is removed: `nginx -t` fails with `unknown
+directive "xngin_response_types"`. The list becomes a `map` in `http{}`
+and a condition on the group line. Before:
+
+```nginx
+# server{} or location{}
+xngin_response       on;
+xngin_response_group waf;
+xngin_response_types text/html application/json;
+```
+
+After:
+
+```nginx
+# http{}
+map $xngin_response_media_type $is_text {
+    volatile;
+    default           0;
+    text/html         1;
+    application/json  1;
+}
+
+# server{} or location{}
+xngin_response       on;
+xngin_response_group waf if=$is_text;
+```
+
+| before | after |
+|---|---|
+| a list, and no `xngin_response_group` | name the group the first `xngin_group` names: `xngin_response_group waf if=$is_text;` |
+| `*`, and no list on an outer level | delete the line |
+| `*` that lifts the list of an outer level | repeat the group line in that location, without `if=` |
+| a location that changes only the list | repeat the group line there, with another condition |
+| the list outside, no `xngin_response_group`, and a nested location with its own `xngin_group` | repeat the group line in that location with its group: the responses went to that group, and an inherited line names the outer one |
+| an entry with a parameter (`"text/html; charset=utf-8"`), read as its media type | the media type alone: the variable never has a parameter |
+
+What differs:
+
+- The list took whole types or `*` and had no prefix form: `text/*`
+  matched nothing. A `map` takes regular expressions (`~^text/ 1;`) and
+  exclusions (`default 1; image/png 0;`).
+- A list never matched a response without Content-Type. In a `map` it
+  gets the value of `""`, or `default` without such an entry.
+- The list applied to the whole location. A condition belongs to one
+  line, so two lines can select by different types.
 
 ## Status and metrics
 
@@ -626,7 +860,8 @@ follows the default server, which does not set it.
 | `$xngin_h2fp` | HTTP/2 connection fingerprint (Akamai format), when `xngin_h2_inspect` captured it |
 | `$xngin_h3fp` | HTTP/3 fingerprint, when `xngin_h2_inspect` captured it |
 | `$xngin_agent` | agent URL that served the last decision (failover-visible in access log) |
-| `$xngin_tap` | outcome of the request's async response tap (`xngin_response async`): `done` (the whole body went out with `LAST`; a response whose length is known to be zero is complete with the NOTIFY alone, no BODY frame, while an empty body of unknown length ends with an empty `LAST`; or the agent ended the tap with a verdict, without `LAST`); `trunc_cap`, `trunc_file`, `trunc_queue`, `trunc_timeout` (`LAST\|TRUNCATED` and why, as the `tap_trunc_*` counters); `dropped` (skipped, counted in `tap_dropped`); `aborted` (ended without `LAST`: the request ended first, a frame could not be queued, the agent sent ABORT or its conn was lost); `sent` (open; a log never shows it: a tap still open when the request ends is ended before the access log runs, `aborted`, or `done` when it copies at the upstream input and the upstream body has ended). Not found (`-` in a log) when the request had no tap: no `xngin_response async`, a type outside `xngin_response_types`, an untapped response (HEAD, 304, …), or a response whose header did not go out. Taps run on the main request only, so it is not found in a subrequest. Meant for `log_format`; read elsewhere, its value depends on when it is read |
+| `$xngin_tap` | outcome of the request's async response tap (`xngin_response async`): `done` (the whole body went out with `LAST`; a response whose length is known to be zero is complete with the NOTIFY alone, no BODY frame, while an empty body of unknown length ends with an empty `LAST`; or the agent ended the tap with a verdict, without `LAST`); `trunc_cap`, `trunc_file`, `trunc_queue`, `trunc_timeout` (`LAST\|TRUNCATED` and why, as the `tap_trunc_*` counters); `dropped` (skipped, counted in `tap_dropped`); `aborted` (ended without `LAST`: the request ended first, a frame could not be queued, the agent sent ABORT or its conn was lost); `sent` (open; a log never shows it: a tap still open when the request ends is ended before the access log runs, `aborted`, or `done` when it copies at the upstream input and the upstream body has ended). Not found (`-` in a log) when the request had no tap: no `async` line took the response, an untapped response (HEAD, 304, …), or a response whose header did not go out. Taps run on the main request only, so it is not found in a subrequest. Meant for `log_format`; read elsewhere, its value depends on when it is read |
+| `$xngin_response_media_type` | the media type of the response's Content-Type in lower case: the bytes before the first `;`, without the spaces and tabs at the end (`text/html` for `Text/HTML ; charset=utf-8`). Empty before there is a response and for one without Content-Type. Not cached: each read gives the type the response has then, in an `if=` condition the one the upstream or the content handler set, before `add_header` and nginx's later filters. Meant for `if=` of `xngin_response_group`, usually through a `map` (see [Conditions](#conditions)) |
 | `$xngin_<name>` | any key from verdict `vars` (e.g. vars `rule` → `$xngin_rule`); response-stream vars also land here |
 
 ## Verdict fields
@@ -906,8 +1141,10 @@ differently:
   sets that builtin through its setter. In a `map` evaluated by
   `xngin_var` under an async response tap, that setter runs when the
   tap evaluates the vars (for `limit_rate`: the client response is
-  throttled only because the tap is on). Do not name captures after
-  writable builtins in maps that `xngin_var` reads.
+  throttled only because the tap is on). In a `map` read by an `if=` of
+  `xngin_response_group` it runs for every response the condition is
+  checked for, also when it is false. Do not name captures after
+  writable builtins in maps that `xngin_var` or such an `if=` reads.
 - **freenginx.** No 103 Early Hints and no `proxy_pass_trailers`: the
   module's suppression of early hints under `xngin_response on` and
   of upstream trailers on a replaced response have nothing to act on.

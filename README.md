@@ -84,16 +84,20 @@ or a FoxIO nginx patch (JA4T).
 - **Hold or tap responses.** `xngin_response on` holds the upstream
   response and runs a second `http-response` round-trip — the agent
   sees real status/headers/body and can rewrite or deny before
-  anything reaches the client. `xngin_response async` copies the first
+  anything reaches the client. `xngin_response_group` lines pick the
+  responses and their agent by condition (`if=`: media type, status,
+  client address, a sample), each with its own mode, timeout and fail
+  policy. `xngin_response async` copies the first
   `xngin_res_body_max` bytes to the agent instead, without holding the
   response or changing anything the client gets (best effort: shed when
-  the agent has no room). A buffered proxied body (cache misses and
-  bodies that spill to a temp file included) is copied as nginx reads
-  it from the upstream. The module never reads a file: where nginx
-  sends a cache hit or a static file with `sendfile` (no TLS, or
-  kTLS), the tap ends `LAST|TRUNCATED` (counted in `tap_trunc_file`);
-  under TLS without kTLS, with `sendfile off` or in hold mode the
-  agent gets them. BODY frames carry the body undecoded — the
+  the agent has no room; a location that can also hold still drops the
+  client's `Range` and 103 Early Hints). A buffered proxied body
+  (cache misses and bodies that spill to a temp file included) is copied
+  as nginx reads it from the upstream. The module never reads a file:
+  where nginx sends a cache hit or a static file with `sendfile` (no
+  TLS, or kTLS), the tap ends `LAST|TRUNCATED` (counted in
+  `tap_trunc_file`); under TLS without kTLS, with `sendfile off` or in
+  hold mode the agent gets them. BODY frames carry the body undecoded — the
   upstream's encoding, before nginx's own
   `gzip`/`sub_filter`/SSI; SDK helpers decode gzip/deflate/br/zstd with
   a bounded output size, and agents own the undecodable policy. Oversize and uninspectable shapes

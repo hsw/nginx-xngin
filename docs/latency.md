@@ -45,8 +45,9 @@ blocking mode. Design goal: < 1 ms added p99 for a co-located agent.
 
 ## Failure latency
 
-- `xngin_timeout` (default 50 ms) bounds each verdict wait; a timeout
-  is retried once, so the worst case is about two `xngin_timeout`s
+- `xngin_timeout` (default 50 ms), or `timeout=` of the `xngin_group`
+  step or `xngin_response_group` line, bounds each verdict wait; a
+  timeout is retried once, so the worst case is about two such waits
   (with `xngin_body_inspect on`, after the upload).
 - Conn failure mid-flight replays the stream on another conn once —
   one extra dispatch, not a new connect. A stream lost while the

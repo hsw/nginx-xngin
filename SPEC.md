@@ -352,7 +352,7 @@ A request VERDICT with no `action`, or one other than `allow`, `deny` or
 `redirect`, is a protocol error and MUST be treated as `deny 500` in blocking
 mode (fail-closed semantics inside the agent decision itself), whatever
 `xngin_fail` says. A held response's VERDICT without a valid `action` is
-rejected instead and gets the step's `xngin_fail` policy (§4.5).
+rejected instead and gets the `xngin_fail` policy (§4.5).
 Every field has one set of types it counts as, the same in a request
 VERDICT, a response VERDICT and an async step's verdict (which is only
 logged): `action`, `body`, `content-type`, `location`, `req-body`,
@@ -638,14 +638,16 @@ that passes them is not a drop, nor is a
 Second defined message (requires capability bit 8, `RESP`). It runs on its
 own stream, in one of two modes:
 
-- **hold** (`xngin_response on`, with `xngin_enable on`): the engine holds
+- **hold** (`xngin_response on`, or `mode=blocking` on an
+  `xngin_response_group` line; with `xngin_enable on`): the engine holds
   the response headers and sends the NOTIFY as soon as they are available —
   before anything reaches the client. Body bytes then stream to the agent
   as BODY frames while the upstream download continues (the engine keeps a
   buffered copy for release/deny), and the stream gets its own VERDICT.
-- **tap** (`xngin_response async`): the NOTIFY carries `ASYNC`, the engine
-  copies a prefix of the body to the agent, and the response goes to the
-  client as it would without the tap (§4.5.1).
+- **tap** (`xngin_response async`, or `mode=async` on the line): the
+  NOTIFY carries `ASYNC`, the engine copies a prefix of the body to the
+  agent, and the response goes to the client as it would without the tap
+  (§4.5.1).
 
 Both upstream-proxied and nginx-generated (local) responses are covered.
 Not covered: the module's own answers (deny, redirect, fail-close, IP ban
@@ -653,9 +655,11 @@ Not covered: the module's own answers (deny, redirect, fail-close, IP ban
 head over the agent's frame cap under `xngin_head_uninspectable`) and the page an
 `error_page` hop serves for them; responses whose body a request VERDICT
 replaced (`res-body`, `body-stream`); responses without a body (HEAD, 1xx,
-204, 304); responses assembled by the `slice` module; responses whose
-Content-Type `xngin_response_types` excludes (default: every type, in
-both modes). Main request only —
+204, 304); responses assembled by the `slice` module; responses no
+`xngin_response_group` line takes. Each line may have a condition
+(`if=`), and a response goes to the group of the first line whose
+condition holds: one response, one `http-response` stream. Without
+conditions every response is taken. Main request only —
 subrequest output (SSI includes, addition-module bodies, `mirror`
 subrequests) passes to the client unseen, and the agent sees the pre-SSI
 template. Whether subrequests are inspected at the *request* (access)
@@ -668,7 +672,7 @@ cannot add `WWW-Authenticate` to the `401` this way).
 With a response cache (`proxy_cache` and the like) hold inspects a
 response when it is fetched and again every cached body it serves and
 would inspect when fetched (not one over the cap under
-`xngin_res_oversize pass` or outside `xngin_response_types`). A tap
+`xngin_res_oversize pass` or one that no blocking line takes). A tap
 copies a cache miss and a cached body (HIT, STALE, UPDATING,
 REVALIDATED) like any response: a miss as nginx reads it from the
 upstream, a cached body only as far as its bytes pass through memory
@@ -732,7 +736,10 @@ Response BODY frames follow with `LAST` on the final chunk (or a lone
 `http-request`, an agent MAY verdict before `LAST`; the engine then
 stops sending BODY frames.
 
-From here up to §4.5.1 the text applies to hold mode only.
+From here up to §4.5.1 the text applies to hold mode only. In both modes
+`xngin_timeout`, `xngin_tap_timeout` and `xngin_fail` stand for the
+`timeout=` and `fail=` of the `xngin_response_group` line that took the
+response, where it has them.
 
 A response whose declared Content-Length already exceeds
 `xngin_res_body_max` is never inspected — no `http-response` stream is
@@ -763,8 +770,8 @@ releases the `206` uninspected; it may hold the whole body
 (`Range: bytes=0-`), so under `pass` any client can skip response
 inspection. `fail` runs the `xngin_fail` policy (`503` under `fail
 close`, pass-through under `fail open`) for a `206` that would
-be held, a `multipart/byteranges` one whatever
-`xngin_response_types` lists, and for one over `xngin_res_body_max`
+be held, a `multipart/byteranges` one whatever the conditions of the
+lines say of it, and for one over `xngin_res_body_max`
 whatever `xngin_res_oversize` says (`pass` does not exempt it: the
 client picks the window's length; under `fail` the error is
 `oversize`); a `206` that would pass unheld for other reasons still
@@ -859,6 +866,13 @@ cache miss, `proxy_force_ranges`) is tapped from byte 0 instead: the
 NOTIFY carries `FULL_BODY`, `content-length` and `body-len` give the
 full upstream length (§4.5), and BODY frames carry the upstream body,
 not the client's window.
+
+A location that also has a blocking `xngin_response_group` line keeps
+what a hold does before there is a response, for the responses it taps
+too: `Range` is not forwarded under `xngin_res_range strip`, and 103
+Early Hints are dropped. A response whose body a request verdict
+replaced is not cached there, and response headers a verdict set before
+an internal redirect into the location are applied.
 
 The stream ends with:
 
@@ -1022,8 +1036,9 @@ engine connect → ENGINE_HELLO → AGENT_HELLO → READY
   So does a request replacement that completes but cannot be put in
   place (a body the engine did not capture, `xngin_body_inspect off`,
   or no memory to swap it in; `$xngin_error` `repl`).
-  `xngin_timeout` (on the request stream the step's own `timeout=` when
-  it has one, here and for a deny page) bounds the replacement from the
+  `xngin_timeout` (the own `timeout=` of the step or of the
+  `xngin_response_group` line when it has one, here and for a deny page)
+  bounds the replacement from the
   verdict on, each gap between frames included, also
   while the upload is still in flight: the agent gets `ABORT` then and
   the `503` answers once the upload is in. That `503` is the engine's

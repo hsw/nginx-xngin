@@ -37,7 +37,10 @@ client ──► nginx worker ──► [access phase] ngx_http_xngin_module
   frame parser over a per-conn 64 KB read buffer.
 - **Response filters** (`ngx_http_xngin_resp.c`) — a top header/body
   filter pair. Verdict-time `res-hdr-*`/`res-body` ops rewrite
-  `headers_out` and substitute the body inline. With
+  `headers_out` and substitute the body inline. The header filter
+  picks the `xngin_response_group` line the response goes to (the first
+  whose `if=` holds, `ngx_http_xngin_resp_select`); group, mode, timeout
+  and fail policy come from it. With
   `xngin_response on` the header filter instead *holds* the response:
   it returns `NGX_OK` without calling the next filter, sets our bit in
   `r->buffered` (so `ngx_http_finalize_request` diverts into
