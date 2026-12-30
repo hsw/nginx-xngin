@@ -1,25 +1,29 @@
 """Copies of a response for async lines (taps) next to a held response:
 what becomes of either when the request, the worker or the configuration
-goes away before the body is over.
+goes away before the body is over, and of the copies taken where the body
+arrives from the upstream when they, the client and the upstream's body
+end in different orders.
 
-The tests run with a copy taken where the body arrives from the upstream
-(input) and with one taken in the body filter (filter: proxy_buffering
-off); all of them but the one of a copy that ended before the body run
-with a held response (hold) too. The upstream sends the first half of the
-body and waits for the test, so whatever happens falls into the middle of
-the body.
+The tests of that part but the last run with a copy taken where the body
+arrives from the upstream (input) and with one taken in the body filter
+(filter: proxy_buffering off); all of them but the one of a copy that
+ended before the body run with a held response (hold) too. The upstream
+sends the first half of the body and waits for the test, so whatever
+happens falls into the middle of the body.
 """
 
 import os
 import re
 import signal
 import socket
+import struct
 import subprocess
 import threading
 
 import pytest
 
-from resp_path_util import wait_until
+import stacklib
+from resp_path_util import raw_backend, wait_until  # noqa: F401
 from resp_tap_util import (Backend, body_of, brief, check_tap, conn_streams,
                            group_stat, nginx_built_with, no_alerts, raw_get,
                            res_streams, sha, wait_stats)
@@ -65,6 +69,13 @@ def _ask(port, uri, *head, http="1.0"):
 def _rest(c):
     """what comes up to the close"""
     return b"".join(iter(lambda: c.recv(65536), b""))
+
+
+def _reset(c):
+    """close with a reset"""
+    c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                 struct.pack("ii", 1, 0))
+    c.close()
 
 
 def _log_line(s, uri):
@@ -353,3 +364,131 @@ def test_reload_in_mid_body(half, kind, process, then):
         h.quits()
     else:
         _quits_single(s)
+
+
+# ---- a copy at the upstream input, the client and the upstream ----
+
+CACHE = ("proxy_cache mc; proxy_cache_key $arg_k; "
+         "add_header X-Cache $upstream_cache_status always; ")
+MORE = 20000        # what a failing upstream still sends after the pause
+
+
+def _cache_path(tmp_path):
+    """the zone of CACHE"""
+    return f"proxy_cache_path {tmp_path}/cache keys_zone=mc:1m;\n"
+
+
+def _framed(mode, data):
+    return (b"%x\r\n%s\r\n" % (len(data), data) if mode == "chunked"
+            else data)
+
+
+def _upstream(mode, fails, go, head="", body=BODY, ctype="text/html"):
+    """a handler that sends the body declared by Content-Length (cl), chunked
+    or up to its close: the first half, then what follows once `go` is
+    set. fails: only MORE bytes of the rest, and then the end nginx takes
+    for an error: a close short of the declared length, an invalid chunk
+    (the pipe filter fails), a reset. head: more header lines"""
+    half = len(body) // 2
+
+    def serve(c, _req):
+        c.sendall(b"HTTP/1.1 200 OK\r\nCache-Control: max-age=600\r\n"
+                  + f"Content-Type: {ctype}\r\n{head}".encode()
+                  + {"cl": b"Content-Length: %d\r\n" % len(body),
+                     "chunked": b"Transfer-Encoding: chunked\r\n",
+                     "close": b"Connection: close\r\n"}[mode]
+                  + b"\r\n" + _framed(mode, body[:half]))
+        go.wait(30)
+        end = half + MORE if fails else len(body)
+        c.sendall(_framed(mode, body[half:end]))
+        if mode == "chunked":
+            c.sendall(b"zz\r\n" + b"x" * 8192 if fails else b"0\r\n\r\n")
+        elif mode == "close" and fails:
+            _reset(c)
+    return serve
+
+
+@pytest.mark.skipif(not stacklib.HAVE_CACHE,
+                    reason="nginx built without the http cache")
+@pytest.mark.parametrize("mode", ["cl", "chunked", "close"])
+@pytest.mark.parametrize("upstream", ["ends", "fails"])
+@pytest.mark.parametrize("client", ["stays", "gone"])
+@pytest.mark.parametrize("copy", ["open", "cap", "verdict"])
+def test_upstream_input_ends(stack, raw_backend, tmp_path, copy, client,
+                             upstream, mode):
+    """a cacheable MISS copied where it arrives, stopped in mid-body. By
+    then the copy is still open, ended inside the pipe filter (cap) or
+    between two of its calls (verdict), and the client is there or gone:
+    nginx reads the body to its end for the cache either way. An open copy
+    gets what the upstream sends and ends with it, LAST or ABORT; one that
+    ended gets nothing more, no ABORT either, and the rest of the body
+    passes through nginx's own pipe filter. The response is stored when
+    the upstream sent all of it"""
+    fails = upstream == "fails"
+    go = threading.Event()
+    be = raw_backend({"/t/": _upstream(mode, fails, go),
+                      "/o/": _upstream("cl", False, go)})
+    rules = dict(ALLOW)
+    if copy == "verdict":
+        rules["res_rules"] = [{"match": {"uri_contains": "/t/"},
+                               "behavior": {"early": "body"}}]
+    loc = f"{CACHE} proxy_pass http://{be.addr};"
+    try:
+        s = stack(
+            agents_rules=[rules], main_extra=_cache_path(tmp_path) + TAPS,
+            loc_blocks=(
+                f"location /t/ {{ {COPY} xngin_res_body_max "
+                f"{10000 if copy == 'cap' else 1 << 20}; {loc} }}\n"
+                f"location /o/ {{ {loc} }}\n"
+                "location = /status { xngin_status; }\n")).start()
+        a = s.agents[0]
+        c = _ask(s.listen_port, "/t/a?k=a")
+        wait_stats(a, lambda x: x["res_streams"][0]["len"])
+        want = [1] if copy == "open" else [0]
+        assert wait_until(lambda: conn_streams(s) == want), conn_streams(s)
+
+        got = b""
+        if client == "gone":
+            _reset(c)
+        go.set()
+        if client == "stays":
+            head, _, got = _rest(c).partition(b"\r\n\r\n")
+            c.close()
+            assert head.startswith(b"HTTP/1.1 200 "), head
+            assert BODY.startswith(got), len(got)
+            assert fails or got == BODY, len(got)
+
+        # logged once the fetch is over
+        outcome = {"open": "aborted" if fails else "done",
+                   "cap": "trunc_cap", "verdict": "done"}[copy]
+        assert _log_line(s, "/t/a?k=a") == f"200 {outcome}"
+        assert wait_until(lambda: conn_streams(s) == [0]), conn_streams(s)
+
+        if copy == "open":
+            wait_stats(a, lambda x: x["res_streams"][0]["last"]
+                       or x["res_streams"][0]["aborted"])
+        st = a.fresh_stats()
+        (r,) = res_streams(a)
+        assert st["aborts"] == int(copy == "open" and fails), brief([r])
+        assert st["conns"] == 1
+        if copy == "verdict":
+            # the frames on their way when the agent answered at most
+            assert not r["last"], brief([r])
+            assert st["body_bytes"] <= HALF, st["body_bytes"]
+        elif copy == "open" and fails:
+            assert r["aborted"] and not r["last"], brief([r])
+            assert 0 < r["len"] <= HALF + MORE, brief([r])
+            assert r["sha"] == sha(BODY[:r["len"]]), brief([r])
+        else:
+            check_tap([r], BODY, 10000 if copy == "cap" else 1 << 20)
+            assert st["body_bytes"] == r["len"]
+        g = group_stat(s)
+        assert (g["tap_sent"], g["tap_trunc_cap"], g["tap_trunc"],
+                g["tap_dropped"]) == (1, *[int(copy == "cap")] * 2, 0), g
+
+        status, hdrs, body, _ = raw_get(s.listen_port, "/o/a?k=a")
+        assert status == 200 and body == BODY, (status, len(body))
+        assert hdrs["x-cache"] == ("MISS" if fails else "HIT"), hdrs
+        no_alerts(s)
+    finally:
+        go.set()

@@ -1117,13 +1117,18 @@ struct ngx_http_xngin_ctx_s {
     unsigned                  tap_input:1;   /* the body can be tapped at
                                                 the upstream input: a
                                                 live buffered upstream
-                                                (tap_start) */
+                                                (tap_input_ok, asked once
+                                                per response) */
     /* the copy runs at the upstream input (the pipe filter); the body
        filter only watches for the end */
     unsigned                  tap_src_pipe:1;
     /* NOTIFY FULL_BODY: a Range window nginx cut from the upstream
        body, tapped from byte 0 */
     unsigned                  tap_full_body:1;
+    unsigned                  tap_no_hook:1; /* req ctx: no memory for
+                                                the upstream-input hook of
+                                                this response: no tap of
+                                                it tries again */
     unsigned                  tap_outcome:4; /* ngx_http_xngin_tap_e
                                                 (req ctx, set via the
                                                 resp ctx's parent) */
@@ -1133,6 +1138,8 @@ struct ngx_http_xngin_ctx_s {
     ngx_http_xngin_tap_hook_t *tap_hook;     /* the upstream-input hook
                                                 feeding this tap, until
                                                 the tap ends */
+    ngx_queue_t               tap_q;         /* on tap_hook->taps, while
+                                                tap_hook is set */
     ngx_xnap_pkt_t           *tap_pkt;       /* not queued: the pending
                                                 NOTIFY until tap_open,
                                                 then the BODY frame being
