@@ -74,6 +74,11 @@ def http_resp(status=200, headers=None, body=b"", reason="OK",
     return ("\r\n".join(h) + "\r\n\r\n").encode() + body
 
 
+# an interim response an upstream sends before its answer
+EARLY_HINTS = (b"HTTP/1.1 103 Early Hints\r\n"
+               b"Link: </s.css>; rel=preload\r\n\r\n")
+
+
 class RawBackend:
     """routes: {prefix: handler(sock, req)} or {prefix: bytes} (sent as
     is). Longest prefix wins. proto="http" parses an HTTP request;

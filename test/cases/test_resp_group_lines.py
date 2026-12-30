@@ -1,25 +1,40 @@
 """Which responses are inspected, by which agent group, and under which
 timeout and fail policy.
 
-First the short form of the configuration: xngin_enable, xngin_group,
-xngin_response, xngin_timeout and xngin_fail on the server, no
-xngin_response_group, and locations that switch a part of it off. Then
-internal redirects into a location that inherits `xngin_response on`,
-multipart/byteranges responses, and the empty `xngin_response_group "";`.
+The first part is the short form of the configuration: xngin_enable,
+xngin_group, xngin_response, xngin_timeout and xngin_fail on the server,
+no xngin_response_group, and locations that switch a part of it off.
+Then internal redirects into a location that inherits
+`xngin_response on`, multipart/byteranges responses, and the empty
+`xngin_response_group "";`.
 
-See also test_resp_scope.py (Range strip per location) and
+Then `mode=`, `timeout=` and `fail=` of an xngin_response_group line, and
+the location's values where the line has none.
+
+The last part is what the levels around a location make of its lines, and
+a reload under a held response.
+
+See also test_resp_group_conf.py (which lines are in effect),
+test_resp_scope.py (Range strip per location) and
 test_resp_async_tap.py (the "has no effect" warnings).
 """
 
+import os
+import signal
+import subprocess
 import threading
+import time
 
 import pytest
 
-from resp_path_util import (http_resp, parse_head,  # noqa: F401
-                            raw_backend, raw_exchange, req_notifies,
-                            res_notifies, rules, split_responses,
-                            wait_until)
-from resp_tap_util import no_alerts, res_streams, wait_stats
+import xnap
+from resp_path_util import (EARLY_HINTS, http_resp,  # noqa: F401
+                            parse_head, raw_backend, raw_exchange,
+                            req_notifies, res_notifies, rules,
+                            split_responses, wait_until)
+from resp_tap_util import group_stat, no_alerts, res_streams, wait_stats
+from stacklib import HAVE_EARLY_HINTS, wait_gone
+from stub_agent import stream_pattern
 
 DENY = {"action": "deny", "status": 403}
 UP = b"UPSTREAM\n"
@@ -454,3 +469,508 @@ def test_empty_response_group_resets_to_first_group(stack, raw_backend,
         wait_stats(s.agents[i], lambda x: x["res_last"] >= 1)
         s.agents[i].fresh_stats()
         assert _res_uris(s.agents[i]) == [uri], i
+
+
+# ---- mode=, timeout= and fail= of a line ----
+
+# where a response's timeout and fail policy are written: on the line,
+# with other values in the location, or in the location alone
+SRC = ["line", "location"]
+FAILS = [("close", 503), ("open", 200)]
+OTHER = {"close": "open", "open": "close"}
+# the request step has its own values: only the response is measured
+STEP = "xngin_enable on; xngin_group waf timeout=15s fail=close;"
+DROP = rules(res_rules=[{"match": {}, "behavior": {"drop": True}}])
+# a value the test never reaches: each measured exchange is over in FAST
+LONG, FAST = "60s", 20
+
+
+def _held(src, timeout, fail, other="60s"):
+    """a holding location's directives: *timeout* and *fail* from *src*,
+    *other* and the other policy where they must not be read"""
+    if src == "line":
+        return (f"{STEP} xngin_timeout {other}; xngin_fail {OTHER[fail]}; "
+                f"xngin_tap_timeout {other}; xngin_response_group waf "
+                f"mode=blocking timeout={timeout} fail={fail};")
+    return (f"{STEP} xngin_timeout {timeout}; xngin_fail {fail}; "
+            f"xngin_tap_timeout {other}; "
+            "xngin_response_group waf mode=blocking;")
+
+
+def _at(be, conf):
+    return f"location /i/ {{ {conf} proxy_pass http://{be.addr}; }}\n"
+
+
+@pytest.mark.parametrize("fail,want", FAILS)
+@pytest.mark.parametrize("src", SRC)
+def test_line_slow_agent(stack, raw_backend, src, fail, want):
+    """an agent that never answers the held response: the timeout and
+    the fail policy of the line, else those of the location. The
+    response is offered twice, each time for one timeout"""
+    be = raw_backend({"/": PLAIN})
+    s = stack(agents_rules=[DROP],
+              loc_blocks=_at(be, _held(src, "1s", fail))).start()
+    st, body, took = _get(s)
+    assert st == want and (body == UP) == (fail == "open"), (st, body)
+    assert 1.8 <= took < FAST, took
+    _logged(s, want, "timeout")
+    assert res_notifies(s.agents[0].fresh_stats()) == 2
+
+
+@pytest.mark.parametrize("src", SRC)
+def test_line_timeout_longer_than_the_other(stack, raw_backend, src):
+    """the verdict comes later than the values not in use would allow
+    (300 ms, twice): it decides"""
+    be = raw_backend({"/": PLAIN})
+    r = rules(res_rules=[{"match": {}, "behavior": {"delay_ms": 1500},
+                          "verdict": DENY}])
+    s = stack(agents_rules=[r], loc_blocks=_at(
+        be, _held(src, "20s", "open", other="300ms"))).start()
+    st, body, _ = _get(s)
+    assert st == 403 and UP not in body, (st, body)
+    assert res_notifies(s.agents[0].fresh_stats()) == 1
+
+
+@pytest.mark.parametrize("fail,want", FAILS)
+@pytest.mark.parametrize("when", ["before", "held", "mid_body"])
+@pytest.mark.parametrize("src", SRC)
+def test_line_dead_agent(stack, raw_backend, src, when, fail, want):
+    """the agent is gone before the upstream answers, while the whole
+    response is held, or in the middle of its body: the fail policy of
+    the line, else that of the location"""
+    asked, head, tail = (threading.Event() for _ in range(3))
+
+    def h(c, _req):
+        asked.set()
+        head.wait(30)
+        c.sendall(PLAIN[:-4])
+        if when == "mid_body":
+            tail.wait(30)
+        c.sendall(PLAIN[-4:])
+    be = raw_backend({"/": h})
+    s = stack(agents_rules=[DROP],
+              loc_blocks=_at(be, _held(src, LONG, fail))).start()
+
+    def reached():
+        assert asked.wait(15), "the request never reached the upstream"
+        if when != "before":
+            head.set()
+            # the NOTIFY goes out with the header, LAST with the body
+            key = "res_last" if when == "held" else "res_notifies"
+            assert wait_stats(s.agents[0], lambda x: x[key])[key] == 1
+    st, body, _ = _get_with_agent_lost(s, reached, head, tail)
+    assert st == want and (body == UP) == (fail == "open"), (st, body)
+    _logged(s, want, "down")
+    no_alerts(s)
+
+
+@pytest.mark.parametrize("fail", ["close", "open"])
+@pytest.mark.parametrize("sent", ["nothing", "part"])
+@pytest.mark.parametrize("src", SRC)
+def test_line_replacement_not_finished(stack, raw_backend, src, sent, fail):
+    """an allow with body-stream whose replacement never comes, or stops
+    before its LAST: the timeout of the line, else that of the location,
+    ends the wait, once. The verdict voided the original, so `fail=open`
+    does not release it either"""
+    be = raw_backend({"/": PLAIN})
+    behavior = {} if sent == "nothing" else {
+        "stream_body": "PART\n", "stream_stop_before_last": True}
+    r = rules(res_rules=[{"match": {}, "behavior": behavior, "verdict": {
+        "action": "allow", "body_stream": 1}}])
+    s = stack(agents_rules=[r], loglevel="info",
+              loc_blocks=_at(be, _held(src, "1s", fail))).start()
+    st, body, took = _get(s)
+    assert st == 503 and UP not in body and b"PART" not in body, (st, body)
+    assert 0.9 <= took < FAST, took
+    _logged(s, 503, "timeout")
+    over = "fail open overridden" in s.error_log()
+    assert over == (fail == "open")
+    assert res_notifies(s.agents[0].fresh_stats()) == 1
+
+
+@pytest.mark.parametrize("src", SRC)
+def test_line_replacement_slower_than_the_other(stack, raw_backend, src):
+    """replacement frames further apart than the timeout not in use
+    (300 ms) all arrive"""
+    be = raw_backend({"/": PLAIN})
+    size = 40000                    # three frames of 16k at most
+    r = rules(res_rules=[{
+        "match": {}, "verdict": {"action": "allow", "body_stream": 1},
+        "behavior": {"stream_body_size": size, "stream_gap_ms": 900}}])
+    s = stack(agents_rules=[r], loc_blocks=_at(
+        be, _held(src, "20s", "close", other="300ms")
+        + " xngin_res_body_max 64k;")).start()
+    st, body, took = _get(s)
+    assert st == 200 and body == stream_pattern(size), (st, len(body))
+    assert took >= 1.7, took
+
+
+@pytest.mark.parametrize("fail,want", FAILS)
+def test_request_step_keeps_its_own_values(stack, raw_backend, fail, want):
+    """the line's timeout and fail policy are the response's alone: a
+    request without a verdict ends by xngin_timeout and xngin_fail of
+    the location"""
+    be = raw_backend({"/": PLAIN})
+    r = rules(req_rules=[{"match": {}, "behavior": {"drop": True}}])
+    s = stack(agents_rules=[r], loc_blocks=_at(
+        be, "xngin_enable on; xngin_group waf; xngin_timeout 1s; "
+            f"xngin_fail {fail}; xngin_response_group waf mode=blocking "
+            f"timeout={LONG} fail={OTHER[fail]};")).start()
+    st, body, took = _get(s)
+    assert st == want and (body == UP) == (fail == "open"), (st, body)
+    assert 0.9 <= took < FAST, took
+    # passed on, the response is held and allowed
+    held = 1 if fail == "open" else 0
+    assert res_notifies(s.agents[0].fresh_stats()) == held
+
+
+@pytest.mark.parametrize("src", SRC)
+def test_async_line_timeout_ends_the_copy(stack, raw_backend, src):
+    """the upstream stops in the middle of the body: the copy ends with
+    what the agent has after the line's timeout, else after
+    xngin_tap_timeout. xngin_timeout is not a tap's"""
+    go = threading.Event()
+
+    def h(c, _req):
+        c.sendall(PLAIN[:-4])
+        go.wait(40)
+        c.sendall(PLAIN[-4:])
+    be = raw_backend({"/": h})
+    tap, line = (LONG, "timeout=1s") if src == "line" else ("1s", "")
+    s = stack(agents_rules=[rules()], loc_blocks=_at(
+        be, f"{STEP} xngin_timeout {LONG}; xngin_tap_timeout {tap}; "
+            f"xngin_response_group waf mode=async {line};")
+        + "location = /status { xngin_status; }\n").start()
+    got = []
+    t = threading.Thread(target=lambda: got.append(_get(s, timeout=50)))
+    t.start()
+    try:
+        ended = wait_stats(s.agents[0], lambda x: x["res_last"], FAST)
+        assert ended["res_last"] == 1, "the copy did not end"
+        assert not got, got
+    finally:
+        go.set()
+        t.join(50)
+    assert got and got[0][:2] == (200, UP), got
+    r, = res_streams(s.agents[0])
+    assert (r["async"], r["last"], r["trunc"]) == (True, True, True), r
+    assert r["len"] < len(UP), r
+    assert group_stat(s)["tap_trunc_timeout"] == 1
+
+
+@pytest.mark.parametrize("src", SRC)
+def test_async_line_timeout_longer_than_the_other(stack, raw_backend, src):
+    """a body slower than the value not in use (300 ms) is copied to its
+    end"""
+    def h(c, _req):
+        c.sendall(PLAIN[:-4])
+        time.sleep(1.5)
+        c.sendall(PLAIN[-4:])
+    be = raw_backend({"/": h})
+    if src == "line":
+        conf = ("xngin_tap_timeout 300ms; "
+                "xngin_response_group waf mode=async timeout=30s;")
+    else:
+        conf = "xngin_tap_timeout 30s; xngin_response_group waf mode=async;"
+    s = stack(agents_rules=[rules()], loc_blocks=_at(
+        be, f"{STEP} xngin_timeout 300ms; {conf}")).start()
+    assert _get(s)[:2] == (200, UP)
+    wait_stats(s.agents[0], lambda x: x["res_last"])
+    r, = res_streams(s.agents[0])
+    assert (r["async"], r["last"], r["trunc"]) == (True, True, False), r
+    assert r["len"] == len(UP), r
+
+
+@pytest.mark.parametrize("hop", [False, True], ids=["direct", "internal"])
+@pytest.mark.parametrize("resp,mode,held", [
+    ("", "blocking", True),
+    ("", "async", False),
+    ("xngin_response async;", "blocking", True),
+    ("xngin_response on;", "async", False),
+])
+def test_line_mode_over_xngin_response(stack, raw_backend, resp, mode, held,
+                                       hop):
+    """`mode=` decides, whatever xngin_response says: a hold applies the
+    agent's deny and strips the client's Range from the upstream
+    request, a copy does neither. The same after an internal redirect
+    into a location with `xngin_internal off`, where the request is not
+    inspected"""
+    be = raw_backend({"/": PLAIN})
+    s = stack(agents_rules=[rules(res_default=DENY)], loc_blocks=_at(
+        be, f"{STEP} {resp} xngin_internal off; "
+            f"xngin_response_group waf mode={mode};")
+        + "location /h/ { try_files /none /i/a; }\n").start()
+    st, _, body = s.request("/h/a" if hop else "/i/a",
+                            headers={"Range": "bytes=0-3"})
+    assert st == (403 if held else 200) and (body == UP) != held, (st, body)
+    assert [h.get("range") for _, _, h in be.hits] == [
+        None if held else "bytes=0-3"]
+    wait_stats(s.agents[0], lambda x: x["res_last"])
+    assert [r["async"] for r in res_streams(s.agents[0])] == [not held]
+    assert req_notifies(s.agents[0].fresh_stats()) == (0 if hop else 1)
+
+
+@pytest.mark.parametrize("resp,may_hold", [
+    ("xngin_response on;", True),
+    ("xngin_response async;", False),
+    ("xngin_response async; xngin_response_group waf mode=blocking;", True),
+    ("xngin_response on; xngin_response_group waf mode=async;", False),
+])
+def test_line_mode_and_banned_address(stack, resp, may_hold):
+    """the 403 of a ban: the variables of a request step have values in
+    the access log where a line may hold, and none where every line
+    copies"""
+    r = rules(req_rules=[{"match": {"uri_contains": "/ban"}, "behavior": {
+        "control": {"op": "ban-ip", "ip": "127.0.0.1", "ttl": 60}}}])
+    s = stack(agents_rules=[r],
+              loc_blocks=f"location /i/ {{ {STEP} {resp} "
+                         "proxy_pass http://backend; }\n").start()
+    assert s.request("/i/ban")[0] == 200
+    assert wait_until(lambda: s.request("/i/a")[0] == 403)
+    log = s.wait_log(lambda t: "\n403 " in "\n" + t)
+    ln = next(x for x in log.splitlines() if x.startswith("403 "))
+    assert (" score=- " in ln) == (not may_hold), ln
+
+
+@pytest.mark.skipif(not HAVE_EARLY_HINTS,
+                    reason="no early hints in this server")
+@pytest.mark.parametrize("resp,mode,held", [
+    ("xngin_response async;", "blocking", True),
+    ("xngin_response on;", "async", False),
+])
+def test_line_mode_and_early_hints(stack, raw_backend, resp, mode, held):
+    """an upstream's 103 is suppressed where a line may hold and passes
+    where every line copies"""
+    be = raw_backend({"/": EARLY_HINTS + PLAIN})
+    s = stack(agents_rules=[rules()], loc_blocks=_at(
+        be, f"{STEP} {resp} early_hints 1; "
+            f"xngin_response_group waf mode={mode};")).start()
+    buf, _ = _raw_get(s, timeout=10)
+    assert buf.startswith(b"HTTP/1.1 103 ") != held, buf
+    assert b"HTTP/1.1 200 " in buf and buf.endswith(UP), buf
+
+
+@pytest.mark.parametrize("lines,ops,tapped", [
+    (("mode=async", "mode=blocking"), True, True),
+    (("mode=blocking",), True, False),
+    (("mode=async",), False, True),
+], ids=["copy_may_hold", "idle_blocking", "async_only"])
+def test_hop_verdict_headers_and_lines(stack, raw_backend, lines, ops,
+                                       tapped):
+    """a hop into a location without request inspection: the header a
+    verdict set before it goes on where a blocking line is written, also
+    when that line is not in effect or an async line before it takes the
+    response, and not where every line is async"""
+    be = raw_backend({"/": PLAIN})
+    r = rules(req_rules=[{"match": {}, "verdict": {
+        "action": "allow", "res_hdr_set": {"X-Hop": "1"}}}],
+        res_default=DENY)
+    lns = " ".join(f"xngin_response_group waf {ln};" for ln in lines)
+    s = stack(agents_rules=[r], loc_blocks=(
+        f"location /i/ {{ {STEP} try_files /none /t/a; }}\n"
+        f"location /t/ {{ {lns} proxy_pass http://{be.addr}; }}\n")).start()
+    st, hdrs, body = s.request("/i/a")
+    assert (st, body) == (200, UP)
+    assert hdrs.get("X-Hop") == ("1" if ops else None), hdrs
+    if tapped:
+        wait_stats(s.agents[0], lambda x: x["res_last"])
+    s.agents[0].fresh_stats()
+    assert [r["async"] for r in res_streams(s.agents[0])] == (
+        [True] if tapped else [])
+    no_alerts(s)
+
+
+@pytest.mark.parametrize("fail,want", FAILS)
+def test_hop_takes_the_line_of_the_target(stack, raw_backend, fail, want):
+    """X-Accel-Redirect between two holding locations: the response is
+    the target's, and so are the group, the timeout and the fail
+    policy"""
+    be = raw_backend({"/i/": http_resp(200, {"X-Accel-Redirect": "/t/a"}),
+                      "/t/": PLAIN})
+    pp = f"proxy_pass http://{be.addr};"
+    s = stack(agents_rules=[rules(), DROP],
+              extra_groups={"first": [0], "second": [1]}, loc_blocks=(
+        f"location /i/ {{ {STEP} xngin_response_group first mode=blocking "
+        f"timeout={LONG} fail={OTHER[fail]}; {pp} }}\n"
+        f"location /t/ {{ {STEP} xngin_response_group second mode=blocking "
+        f"timeout=1s fail={fail}; {pp} }}\n")).start()
+    st, body, took = _get(s)
+    assert st == want and (body == UP) == (fail == "open"), (st, body)
+    assert 1.8 <= took < FAST, took
+    assert res_notifies(s.agents[0].fresh_stats()) == 0
+    assert res_notifies(s.agents[1].fresh_stats()) == 2
+
+
+@pytest.mark.parametrize("capable,want", [("first", 200), ("other", 403)])
+def test_hold_asks_the_line_group_for_the_capability(stack, raw_backend,
+                                                     capable, want):
+    """a group whose agent cannot take responses passes them, also under
+    `fail=close`: it is the line's group that counts, not the one that
+    inspects the request"""
+    be = raw_backend({"/": PLAIN})
+    can = rules(res_default=DENY)
+    cannot = dict(can, drop_caps=xnap.CAP_RESP)
+    s = stack(agents_rules=[can if capable == g else cannot
+                            for g in ("first", "other")],
+              extra_groups={"first": [0], "other": [1]}, loc_blocks=_at(
+        be, "xngin_enable on; xngin_group first timeout=15s; "
+            "xngin_response_group other mode=blocking fail=close;")).start()
+    st, _, body = s.request("/i/a")
+    assert st == want and (body == UP) == (want == 200), (st, body)
+    stats = [a.fresh_stats() for a in s.agents]
+    assert [req_notifies(x) for x in stats] == [1, 0]
+    assert [res_notifies(x) for x in stats] == [0, 1 if want == 403 else 0]
+
+
+# ---- lines and xngin_response on different levels ----
+
+ON, OFF, ASYNC = (f"xngin_response {m};" for m in ("on", "off", "async"))
+HELD, COPIED = False, True          # the `async` of a response stream
+
+
+def _lns(*lines):
+    return " ".join(f"xngin_response_group {ln};" for ln in lines)
+
+
+# {name: (what each level writes, outermost first; the group that gets
+# the response; how)}. The outermost has `xngin_group first`
+NESTED = {
+    "off_over_on": ((ON + _lns("b"), OFF), None, None),
+    "off_over_blocking": ((_lns("b mode=blocking"), OFF), None, None),
+    "off_over_async": ((_lns("b mode=async"), OFF), None, None),
+    "off_two_levels_out": ((_lns("b mode=async"), OFF, ""), None, None),
+    "on_over_line": ((_lns("b"), ON), "b", HELD),
+    "async_over_line": ((_lns("b"), ASYNC), "b", COPIED),
+    "async_over_on": ((ON + _lns("b"), ASYNC), "b", COPIED),
+    "on_over_off": ((OFF + _lns("b"), ON), "b", HELD),
+    "on_after_off": ((_lns("b"), OFF, ON), "b", HELD),
+    "on_after_off_keeps_mode": ((_lns("b mode=async"), OFF, ON), "b",
+                                COPIED),
+    "async_after_off_keeps_mode": ((_lns("b mode=blocking"), OFF, ASYNC),
+                                   "b", HELD),
+    "on_without_lines": (("", ON), "first", HELD),
+    "line_under_on": ((ON, _lns("b")), "b", HELD),
+    "line_under_async": ((ASYNC, _lns("b")), "b", COPIED),
+    "line_under_off": ((OFF, _lns("b")), None, None),
+    "line_under_nothing": (("", _lns("b")), None, None),
+    "blocking_under_off": ((OFF, _lns("b mode=blocking")), "b", HELD),
+    "async_under_off": ((OFF, _lns("b mode=async")), "b", COPIED),
+    "async_under_on": ((ON, _lns("b mode=async")), "b", COPIED),
+    "line_replaces_blocking": ((_lns("c mode=blocking"), _lns("b")), None,
+                               None),
+    "line_replaces_lines": ((_lns("c mode=blocking break",
+                                  "b mode=async"),
+                             _lns("b mode=blocking")), "b", HELD),
+    "reset_under_nothing": ((_lns("b mode=blocking"), _lns('""')), None,
+                            None),
+    "reset_under_on": ((ON + _lns("b mode=async"), _lns('""')), "first",
+                       HELD),
+}
+
+
+@pytest.mark.parametrize("case", sorted(NESTED))
+def test_nested_levels_take_effect(stack, raw_backend, case):
+    """which group gets the response of the innermost location, and
+    whether it is held or copied: the nearest level that writes lines
+    has them all, the nearest `xngin_response` gives the mode of those
+    without `mode=`, and its `off` ends every inherited line"""
+    levels, group, how = NESTED[case]
+    be = raw_backend({"/": PLAIN})
+    path = "/i/" + "in/" * (len(levels) - 1)
+    locs = ""
+    for i in reversed(range(len(levels))):
+        locs = (f"location /i/{'in/' * i} {{ {levels[i]} "
+                f"proxy_pass http://{be.addr}; {locs} }}\n")
+    s = stack(agents_rules=[rules(res_default=DENY) for _ in range(3)],
+              extra_groups={"first": [0], "b": [1], "c": [2]},
+              srv_extra="xngin_enable on; xngin_group first;",
+              loc_blocks=locs).start()
+    st, _, body = s.request(path + "a")
+    assert st == (403 if how is HELD else 200), (st, body)
+    if group:
+        wait_stats(s.agents["first b c".split().index(group)],
+                   lambda x: x["res_last"])
+    for a, name in zip(s.agents, ("first", "b", "c")):
+        a.fresh_stats()
+        assert [r["async"] for r in res_streams(a)] == (
+            [how] if name == group else []), name
+
+
+@pytest.mark.parametrize("inspect", ["", "xngin_enable on;",
+                                     "xngin_enable off; xngin_group first;"],
+                         ids=["nothing", "no_group", "enable_off"])
+def test_break_of_a_line_not_in_effect(stack, raw_backend, inspect):
+    """a blocking line in a location without request inspection does not
+    end the check: the async line below its `break` gets the copy"""
+    be = raw_backend({"/": PLAIN})
+    s = stack(agents_rules=[rules(res_default=DENY)] * 2,
+              extra_groups={"first": [0], "second": [1]}, loc_blocks=_at(
+        be, inspect + _lns("first mode=blocking break",
+                       "second mode=async"))).start()
+    st, _, body = s.request("/i/a")
+    assert (st, body) == (200, UP)
+    wait_stats(s.agents[1], lambda x: x["res_last"])
+    s.agents[0].fresh_stats()
+    assert _res_uris(s.agents[0]) == []
+    assert _res_uris(s.agents[1]) == ["/i/a"]
+
+
+# ---- a reload under a held response ----
+
+@pytest.mark.parametrize("process", ["workers", "single"])
+def test_reload_keeps_the_line_of_a_held_response(stack, raw_backend,
+                                                  process):
+    """a response held while nginx reloads ends by the timeout and the
+    fail policy its line had, not by those of the new configuration: in
+    the old worker, and with `master_process off`, where the one process
+    goes on with both configurations. The old worker then exits without
+    an alert"""
+    be = raw_backend({"/": PLAIN})
+    old, new = "timeout=3s fail=open", f"timeout={LONG} fail=close"
+    s = stack(agents_rules=[DROP], loglevel="notice", loc_blocks=_at(
+        be, f"{STEP} xngin_timeout {LONG}; "
+            f"xngin_response_group waf mode=blocking {old};"))
+
+    def edit(*pairs):
+        with open(s.conf) as f:
+            conf = f.read()
+        for a, b in pairs:
+            assert conf.count(a) == 1, a
+            conf = conf.replace(a, b)
+        with open(s.conf, "w") as f:
+            f.write(conf)
+    if process == "single":
+        edit(("master_process on;", "master_process off;"),
+             ("daemon on;", "daemon off;"))
+    s.start()
+    got = []
+    t = threading.Thread(target=lambda: got.append(_get(s, timeout=50)))
+    t.start()
+    try:
+        assert wait_stats(s.agents[0],
+                          lambda x: x["res_last"])["res_last"] == 1
+        edit((old, new))
+        if process == "single":
+            proc = s.procs[-1]
+            proc.send_signal(signal.SIGHUP)
+            assert wait_until(lambda: "reconfiguring" in s.error_log())
+        else:
+            before = s.worker_pids()
+            os.kill(s.master_pid(), signal.SIGHUP)
+            assert wait_until(lambda: s.worker_pids() - before, 15)
+        assert not got, got             # the reload came in time
+    finally:
+        t.join(50)
+    assert got and got[0][:2] == (200, UP) and got[0][2] < FAST, got
+    assert "[emerg]" not in s.error_log(), s.error_log()[-2000:]
+    if process == "workers":
+        assert wait_gone(before, 15), "the old worker did not exit"
+        no_alerts(s)
+    else:
+        assert proc.poll() is None
+        proc.send_signal(signal.SIGQUIT)
+        try:
+            assert proc.wait(timeout=15) == 0
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            raise

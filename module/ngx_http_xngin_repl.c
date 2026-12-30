@@ -24,19 +24,26 @@ ngx_http_xngin_committed(ngx_http_xngin_ctx_t *ctx)
 
 
 /*
- * The fail mode a failed stream gets: xngin_fail (on the request
- * stream the step's), but close once the stream committed a decision.
+ * The fail mode a failed stream gets: that of the request step, or of
+ * the response stream's line, but close once the stream committed a
+ * decision.
  * Under fail open that answers the fail-close 503 instead of passing
  * the original; on the request stream a chain then stops there too
  * (a later step would pass the original body or inspect it)
  */
 ngx_uint_t
-ngx_http_xngin_fail_policy(ngx_http_xngin_loc_conf_t *lcf,
-    ngx_http_xngin_ctx_t *ctx, const char *err)
+ngx_http_xngin_fail_policy(ngx_http_xngin_ctx_t *ctx, const char *err)
 {
-    ngx_uint_t  mode;
+    ngx_uint_t                 mode;
+    ngx_http_xngin_loc_conf_t *lcf;
 
-    mode = ctx->is_resp ? lcf->fail : ngx_http_xngin_step_fail(lcf, ctx);
+    if (ctx->is_resp) {
+        mode = ctx->line->fail;
+
+    } else {
+        lcf = ngx_http_get_module_loc_conf(ctx->r, ngx_http_xngin_module);
+        mode = ngx_http_xngin_step_fail(lcf, ctx);
+    }
 
     if (mode == XNAP_FAIL_OPEN && ngx_http_xngin_committed(ctx)) {
         ngx_log_error(NGX_LOG_INFO, ctx->r->connection->log, 0,
@@ -177,8 +184,8 @@ ngx_http_xngin_repl_body(ngx_http_xngin_conn_t *c,
     }
 
     if (!(flags & XNAP_FL_BODY_LAST)) {
-        /* the timeout (on the request stream the step's, as at the
-           verdict) bounds the gap between replacement frames, not the
+        /* the timeout (the request step's or the response line's, as at
+           the verdict) bounds the gap between replacement frames, not the
            whole streamed body — re-arm per frame so a slow agent isn't
            judged dead mid-replacement */
         if (ctx->timer) {
@@ -186,7 +193,7 @@ ngx_http_xngin_repl_body(ngx_http_xngin_conn_t *c,
                 ngx_del_timer(ctx->timer);
             }
             ngx_add_timer(ctx->timer, ctx->is_resp
-                          ? lcf->timeout
+                          ? ctx->line->timeout
                           : ngx_http_xngin_step_timeout(lcf, ctx));
         }
         return NGX_OK;

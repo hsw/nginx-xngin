@@ -2698,7 +2698,7 @@ ngx_http_xngin_fail_step(ngx_http_xngin_ctx_t *ctx, const char *err,
         status = NGX_HTTP_REQUEST_HEADER_TOO_LARGE;
 
     } else {
-        mode = ngx_http_xngin_fail_policy(lcf, ctx, err);
+        mode = ngx_http_xngin_fail_policy(ctx, err);
         status = NGX_HTTP_SERVICE_UNAVAILABLE;
     }
 
