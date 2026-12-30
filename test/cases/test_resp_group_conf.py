@@ -427,24 +427,48 @@ def test_if_and_limit_except_inherit_the_lines(stack, raw_backend, mode):
 
 # ---- between the lines ----
 
-OVERLAP = ('"xngin_response_group a" without "break" is followed by a '
-           'line of group "b": add "break"')
+def _overlap(first, second):
+    return (f'"xngin_response_group {first}" without "break" is followed by '
+            f'a line of group "{second}": add "break" to the line of '
+            f'"{first}"')
+
+
+OVERLAP = _overlap("a", "b")
 
 
 @pytest.mark.parametrize("lines", [
     ("a", "b"),
     ("a if=$arg_x", "b"),
     ("a if=$arg_x", "b if=$arg_y"),
-    ("a mode=async", "b mode=async"),
+    ("a mode=async", "b mode=blocking"),
     ("a mode=blocking", "b mode=async"),
     ("c break if=$arg_z", "a if=$arg_x", "b"),
     # not only the next line
     ("a if=$arg_x", "a if=$arg_y break", "b"),
 ])
 def test_two_groups_without_break_rejected(stack, lines):
-    """a line without `break` before a line of another group: both could
-    match one response"""
+    """a line without `break` before a line of another group, one of
+    them blocking: both could match one response"""
     _fails(stack, OVERLAP, _loc(ON, *map(_g, lines)))
+
+
+@pytest.mark.parametrize("lines,first,second", [
+    # the two that overlap, not the async ones around them
+    (("a mode=async", "b mode=async", "c"), "a", "c"),
+    (("a mode=async break if=$arg_x", "b mode=async", "c"), "b", "c"),
+    (("a mode=async if=$arg_x", "b break", "c mode=async"), "a", "b"),
+    (("a if=$arg_x break", "b if=$arg_y", "c mode=async"), "b", "c"),
+    # a group with lines of both modes
+    (("a mode=async if=$arg_x", "a", "b mode=async"), "a", "b"),
+    (("a mode=async", "b mode=async", "a"), "b", "a"),
+    # the blocking line can never match, and is in effect all the same
+    (("a mode=async", "a", "b mode=async"), "a", "b"),
+])
+def test_overlap_names_the_two_lines(stack, lines, first, second):
+    """async lines of several groups with a blocking one among them: the
+    message names the groups of two lines that may match together and of
+    which one is blocking"""
+    _fails(stack, _overlap(first, second), _loc(ON, *map(_g, lines)))
 
 
 @pytest.mark.parametrize("lines", [
@@ -454,9 +478,27 @@ def test_two_groups_without_break_rejected(stack, lines):
     # one group on several lines needs none
     ("a if=$arg_x timeout=1s", "a if=$arg_y", "a"),
     ("a if=$arg_x mode=async", "a mode=blocking"),
+    # nor do async lines of several groups
+    ("a mode=async", "b mode=async"),
+    ("a mode=async", "b mode=async if=$arg_x", "c mode=async"),
+    ("a mode=async if=$arg_x", "b mode=async", "a mode=async"),
+    # a blocking line that ends the check, or that only follows `break`
+    ("a break if=$arg_x", "b mode=async", "c mode=async"),
+    ("a mode=async break if=$arg_x", "b mode=async break if=$arg_x", "c"),
 ])
 def test_lines_that_do_not_overlap_load(stack, lines):
     _loads(stack, _loc(ON, *map(_g, lines)))
+
+
+@pytest.mark.parametrize("level", ["http", "server"])
+def test_inherited_async_lines_of_two_groups_load(stack, level):
+    """the same lines further out: async under `xngin_response async`,
+    an overlap in the location that turns them into blocking ones"""
+    kw = {"http": "main_extra", "server": "srv_extra"}[level]
+    lines = {kw: _g("a if=$arg_x") + _g("b")}
+    _loads(stack, _loc(ASYNC), **lines)
+    _fails(stack, OVERLAP, _loc(ASYNC) + f"location /h/ {{ {INSPECT} {ON} "
+           f"{RET} }}\n", **lines)
 
 
 @pytest.mark.parametrize("level", ["http", "server"])
@@ -505,6 +547,72 @@ def test_line_that_never_matches_on_the_server(stack):
            srv_extra=_g(f"a {ASY} break") + _g(f"b {ASY}"),
            warns=[f'"xngin_response_group b" {NEVER}: a line before it '
                   "takes every response in "])
+
+
+DEAD = ('"xngin_response_group {}" ' + NEVER + ": a line before it takes "
+        "every response{}")
+
+
+@pytest.mark.parametrize("lines,dead", [
+    # an async line takes nothing from other groups
+    (("a", "b"), []),
+    (("a", "b if=$arg_x", "c break"), []),
+    # but everything from the later lines of its own
+    (("a", "b", "a if=$arg_x"), ["a"]),
+    # one with `break` has an effect still: it ends the check
+    (("a", "b", "a break", "c"), ["c"]),
+    (("a", "b", "a if=$arg_x break", "c"), []),
+    (("a", "b break", "c"), ["c"]),
+    (("a", "b", "b", "a"), ["b", "a"]),
+    # `a` has the response by either line, and nothing goes on to `b`
+    (("a if=$arg_x", "a break", "b"), ["b"]),
+    (("a if=$arg_x", "a break", "b", "a if=$arg_y"), ["b", "a"]),
+    (("a if=$arg_x break", "a break", "b"), ["b"]),
+    (("c if=$arg_x", "a break", "b"), ["b"]),
+])
+def test_async_lines_that_never_match_warn(stack, lines, dead):
+    """async lines of several groups: a warning for each line that
+    matches under no condition, and for no other"""
+    _loads(stack, f"location /l/ {{ {ASYNC} {' '.join(map(_g, lines))} "
+                  f"{RET} }}\n",
+           warns=[DEAD.format(g, " in ") for g in dead])
+
+
+NO_HOLD = ('"xngin_response_group {}" never holds a response: a line before '
+           "it takes every one{}")
+STILL = "; it still counts as a line that may hold one in "
+
+
+@pytest.mark.parametrize("lines,warns", [
+    # the check never gets to the line
+    ((f"a {ASY} break", f"b {ASY}"), [DEAD.format("b", " in ")]),
+    ((f"a {ASY} if=$arg_x", f"a {ASY} break", f"b {ASY}"),
+     [DEAD.format("b", " in ")]),
+    ((f"a {ASY} break", f"a {BLK} break"), [DEAD.format("a", STILL)]),
+    # ... nor past a blocking line, with or without `break`
+    ((f"a {BLK}", f"a {ASY} if=$arg_y break"), [DEAD.format("a", " in ")]),
+    ((f"a {BLK}", f"a {BLK} break"), [DEAD.format("a", STILL)]),
+    # the group has the response, and the line has no `break`
+    ((f"a {ASY}", f"a {ASY} if=$arg_x"), [DEAD.format("a", " in ")]),
+    ((f"a {ASY}", f"a {ASY}"), [DEAD.format("a", " in ")]),
+    ((f"a {ASY}", f"a {BLK}"), [DEAD.format("a", STILL)]),
+    # with `break` it keeps the response from the groups below
+    ((f"a {ASY}", f"a {ASY} if=$arg_y break", f"b {ASY}"), []),
+    ((f"a {ASY}", f"a {ASY} break", f"b {ASY}"), [DEAD.format("b", " in ")]),
+    # but a blocking one holds nothing
+    ((f"a {ASY}", f"a {BLK} break"), [NO_HOLD.format("a", STILL)]),
+    ((f"a {ASY}", f"a {BLK} break", f"b {ASY}"),
+     [NO_HOLD.format("a", STILL), DEAD.format("b", " in ")]),
+    ((f"a {ASY}", f"a {BLK} if=$arg_y break", f"b {ASY}"),
+     [NO_HOLD.format("a", STILL)]),
+    # it holds where the first line does not match
+    ((f"a {ASY} if=$arg_x", f"a {BLK} break"), []),
+])
+def test_line_without_effect_warns(stack, lines, warns):
+    """what a line is told that a line above leaves nothing to: that it
+    never matches, that it never holds, or nothing where its `break`
+    decides about other groups"""
+    _loads(stack, _loc(*map(_g, lines)), warns=warns)
 
 
 # ---- directives without effect ----

@@ -162,8 +162,11 @@ python3 -m pytest test/cases -q
   `xngin_response_group` lines: the copy of the variables made before
   the first one of a response, then each evaluation), `resp_state` (the
   module's state of a response: the request ctx when the header filter
-  of a location that may hold makes it, then the ctx of each response
-  stream). Each fire logs WARN `xngin: fault <site> injected at hit
+  of a location that may hold makes it, then, where a second async group
+  matches, the list of the lines after the first, then the ctx of each
+  response stream), `tap_hook` (the hook at the upstream input: one hit
+  per response whose taps would use it; the body filter feeds them all
+  then). Each fire logs WARN `xngin: fault <site> injected at hit
   <n>`: assert it (`stacklib.assert_injected`), or a fault that never
   fired passes; an invalid entry (an empty one too: `,,` or a trailing
   comma) and any past the 8th in the list, valid or not, is an ALERT and

@@ -640,52 +640,103 @@ ngx_http_xngin_group_resolver(ngx_conf_t *cf, ngx_http_xngin_group_t *g)
 }
 
 
+#define XNGIN_LINE_NO_MATCH  1
+#define XNGIN_LINE_NO_HOLD   2
+
+/* a line ln[i] without effect, whatever the conditions give, because of
+   one without a condition above it.  NO_MATCH: that one has "break", or
+   it is a blocking one of the same group, below which no other group may
+   stand, or its group has the response and ln[i] is passed over.  With
+   "break" ln[i] is not passed over and may keep the response from the
+   groups below, so there is nothing to warn about, but a blocking line
+   never holds one then (NO_HOLD) */
+static ngx_uint_t
+ngx_http_xngin_resp_line_dead(ngx_http_xngin_resp_line_t *ln, ngx_uint_t i)
+{
+    ngx_uint_t  j, taken;
+
+    taken = 0;
+
+    for (j = 0; j < i; j++) {
+        if (ln[j].cond != NULL) {
+            continue;
+        }
+
+        if (ln[j].brk) {
+            return XNGIN_LINE_NO_MATCH;
+        }
+
+        if (ln[j].group == ln[i].group) {
+            if (ln[j].mode == XNAP_MODE_BLOCKING) {
+                return XNGIN_LINE_NO_MATCH;
+            }
+
+            taken = 1;
+        }
+    }
+
+    if (!taken) {
+        return 0;
+    }
+
+    if (!ln[i].brk) {
+        return XNGIN_LINE_NO_MATCH;
+    }
+
+    return ln[i].mode == XNAP_MODE_BLOCKING ? XNGIN_LINE_NO_HOLD : 0;
+}
+
+
 /* the checks between the lines in effect.  A line without "break" may
-   match together with a later line: only one group takes a response,
-   so both must name the same one.  `here`: the lines are written on
-   this level, warn about those that can never match.  Such a line stays
-   in effect: a blocking one has set resp_may_hold and range_line */
+   match together with a later line of another group: both get the
+   response when both are async, but a held one goes to one group only.
+   This check is all that keeps a blocking line from matching together
+   with a line of another group (resp_select).  `here`: the lines are
+   written on this level, warn about those that can never match or never
+   hold.  Such a line stays in effect: a blocking one has set
+   resp_may_hold and range_line */
 static char *
 ngx_http_xngin_check_resp_lines(ngx_conf_t *cf, ngx_array_t *lines,
     ngx_uint_t here)
 {
-    ngx_uint_t                   i, dead;
-    ngx_http_xngin_group_t      *g;
+    ngx_uint_t                   i, j, dead;
     ngx_http_xngin_resp_line_t  *ln;
 
     ln = lines->elts;
-    g = NULL;               /* the group of the lines without "break" */
-    dead = 0;               /* a line without a condition was seen */
 
     for (i = 0; i < lines->nelts; i++) {
-        if (g != NULL && g != ln[i].group) {
+        for (j = 0; j < i; j++) {
+            if (ln[j].brk || ln[j].group == ln[i].group
+                || (ln[j].mode != XNAP_MODE_BLOCKING
+                    && ln[i].mode != XNAP_MODE_BLOCKING))
+            {
+                continue;
+            }
+
             ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
                                "xngin: \"xngin_response_group %V\" "
                                "without \"break\" is followed by a "
                                "line of group \"%V\": add \"break\" "
                                "to the line of \"%V\"",
-                               &g->name, &ln[i].group->name,
-                               &g->name);
+                               &ln[j].group->name, &ln[i].group->name,
+                               &ln[j].group->name);
             return NGX_CONF_ERROR;
         }
 
-        if (dead && here) {
+        dead = here ? ngx_http_xngin_resp_line_dead(ln, i) : 0;
+
+        if (dead) {
             ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
                                "xngin: \"xngin_response_group %V\" never "
-                               "matches: a line before it takes every "
-                               "response%s", &ln[i].group->name,
+                               "%s%s", &ln[i].group->name,
+                               dead == XNGIN_LINE_NO_HOLD
+                               ? "holds a response: a line before it takes "
+                                 "every one"
+                               : "matches: a line before it takes every "
+                                 "response",
                                ln[i].mode == XNAP_MODE_BLOCKING
                                ? "; it still counts as a line that may "
                                  "hold one" : "");
-        }
-
-        if (!ln[i].brk) {
-            g = ln[i].group;
-        }
-
-        /* the later lines are all of its group, or it has "break" */
-        if (ln[i].cond == NULL) {
-            dead = 1;
         }
     }
 
@@ -715,12 +766,14 @@ ngx_http_xngin_conf_group(ngx_conf_t *cf,
 
 
 /* a line in effect from the line as written, with this level's values
-   for what it leaves out; a blocking one also counts for range_line */
+   for what it leaves out; a blocking one also counts for range_line, an
+   async one for tap_groups */
 static ngx_int_t
 ngx_http_xngin_add_resp_line(ngx_conf_t *cf, ngx_http_xngin_loc_conf_t *conf,
     ngx_http_xngin_resp_conf_t *rc, ngx_http_xngin_group_t *g,
     ngx_uint_t mode)
 {
+    ngx_uint_t                   i;
     ngx_http_xngin_resp_line_t  *ln;
 
     if (conf->resp_lines == NULL) {
@@ -748,6 +801,17 @@ ngx_http_xngin_add_resp_line(ngx_conf_t *cf, ngx_http_xngin_loc_conf_t *conf,
     ln->fail = (rc->fail != NGX_CONF_UNSET_UINT) ? rc->fail : conf->fail;
 
     if (mode != XNAP_MODE_BLOCKING) {
+        /* counted already by an async line before this one? */
+        ln = conf->resp_lines->elts;
+
+        for (i = 0; i < conf->resp_lines->nelts - 1; i++) {
+            if (ln[i].group == g && ln[i].mode == mode) {
+                return NGX_OK;
+            }
+        }
+
+        conf->tap_groups++;
+
         return NGX_OK;
     }
 
@@ -2085,9 +2149,11 @@ ngx_http_xngin_response_set(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 
 
 /* xngin_response_group name [mode=blocking|async] [timeout=T]
-   [fail=open|close] [if=condition] [break] — repeatable: a response
-   goes to the first line whose condition holds.  An empty name alone
-   on its level drops the inherited lines */
+   [fail=open|close] [if=condition] [break] — repeatable: the first
+   line whose condition holds takes a response; after an async one each
+   further group with a matching async line gets a copy too, until a
+   matching line has `break` (resp_select).  An empty name alone on its
+   level drops the inherited lines */
 static char *
 ngx_http_xngin_resp_group_set(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 {
@@ -2914,7 +2980,8 @@ static ngx_str_t  ngx_http_xngin_fault_sites[] = {
     [XNGIN_FAULT_MATERIALIZE] = ngx_string("materialize"),
     [XNGIN_FAULT_H2FP_BLOCK] = ngx_string("h2fp_block"),
     [XNGIN_FAULT_RESP_COND] = ngx_string("resp_cond"),
-    [XNGIN_FAULT_RESP_STATE] = ngx_string("resp_state")
+    [XNGIN_FAULT_RESP_STATE] = ngx_string("resp_state"),
+    [XNGIN_FAULT_TAP_HOOK] = ngx_string("tap_hook")
 };
 
 

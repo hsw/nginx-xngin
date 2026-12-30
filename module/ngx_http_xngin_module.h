@@ -135,7 +135,15 @@ typedef ngx_http_core_loc_conf_t  ngx_http_xngin_loc_t;
  *                      response that would be held, or answered by the
  *                      fail policy, passes under the line's fail=open;
  *                      close ends the request.  A response that would
- *                      be tapped passes without a tap
+ *                      be tapped passes without a tap.  One that goes to
+ *                      several taps has a hit for the list of the lines
+ *                      after the first (a failure leaves the first tap
+ *                      only), then one for each tap's stream (a failure
+ *                      leaves out that tap)
+ *   tap_hook           no memory for the hook at the upstream input that
+ *                      feeds a response's taps, a hit per response that
+ *                      would have one: the body filter feeds all its
+ *                      taps instead
  */
 #if (XNGIN_FAULT)
 
@@ -150,6 +158,7 @@ typedef ngx_http_core_loc_conf_t  ngx_http_xngin_loc_t;
 #define XNGIN_FAULT_H2FP_BLOCK         7
 #define XNGIN_FAULT_RESP_COND          8
 #define XNGIN_FAULT_RESP_STATE         9
+#define XNGIN_FAULT_TAP_HOOK           10
 
 #define XNGIN_FAULT_HIT(site, frame)                                         \
     ngx_http_xngin_fault_hit(XNGIN_FAULT_ ## site, frame)
@@ -1131,7 +1140,9 @@ struct ngx_http_xngin_ctx_s {
                                                 it tries again */
     unsigned                  tap_outcome:4; /* ngx_http_xngin_tap_e
                                                 (req ctx, set via the
-                                                resp ctx's parent) */
+                                                resp ctx's parent; of
+                                                several taps the last one
+                                                that changed it) */
     size_t                    tap_len;       /* bytes copied to the agent */
     size_t                    tap_max;       /* xngin_res_body_max at
                                                 tap_start */
@@ -1161,9 +1172,10 @@ struct ngx_http_xngin_ctx_s {
                                                 when !is_resp; never a
                                                 tap's */
     ngx_http_xngin_ctx_t     *taps;          /* the resp ctxs of the taps
-                                                pending or open, when
-                                                !is_resp: a tap leaves the
-                                                list as it ends
+                                                pending or open, one per
+                                                group and in line order,
+                                                when !is_resp: a tap
+                                                leaves the list as it ends
                                                 (tap_finish) */
     ngx_http_xngin_ctx_t     *tap_next;      /* a tap's link in `taps`;
                                                 kept when the tap leaves
@@ -1308,6 +1320,9 @@ typedef struct {
     ngx_array_t              *resp_lines;  /* ngx_http_xngin_resp_line_t:
                                               the lines in effect; NULL:
                                               none */
+    ngx_uint_t                tap_groups;  /* how many groups the async
+                                              lines in effect name: the
+                                              most taps of one response */
     ngx_http_xngin_resp_line_t *range_line; /* the first blocking line in
                                               effect (a copy), fail close
                                               if any such line has it;

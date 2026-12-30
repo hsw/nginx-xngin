@@ -87,9 +87,9 @@ ngx_int_t      ngx_http_xngin_resp_fail(ngx_http_xngin_ctx_t *rctx,
                    const char *err);
 static ngx_int_t ngx_http_xngin_resp_collect(ngx_http_request_t *r,
                    ngx_http_xngin_ctx_t *ctx, ngx_chain_t *in);
-static ngx_http_xngin_ctx_t *ngx_http_xngin_tap_start(ngx_http_request_t *r,
+static ngx_http_xngin_ctx_t *ngx_http_xngin_taps_start(ngx_http_request_t *r,
                    ngx_http_xngin_ctx_t *ctx, ngx_http_xngin_loc_conf_t *lcf,
-                   ngx_http_xngin_resp_line_t *ln, ngx_uint_t input);
+                   ngx_http_xngin_resp_line_t *ln, ngx_array_t *more);
 static void ngx_http_xngin_tap_body(ngx_http_request_t *r,
                    ngx_http_xngin_ctx_t *rctx, ngx_chain_t *in);
 static void ngx_http_xngin_tap_drop(ngx_http_xngin_ctx_t *rctx);
@@ -1917,26 +1917,66 @@ ngx_http_xngin_cond_eval(ngx_http_request_t *r, ngx_http_complex_value_t *cv,
 }
 
 
-/* the line this response goes to: the first one in effect without a
-   condition or with a true one; NULL when there is none.  A condition
-   that could not be evaluated is true for a blocking line, or a lack of
-   memory would end the hold, and false for an async one.  Without a
-   condition nothing is saved or evaluated */
+/* is the group among the ones that take the response already: that of
+   the line `first` or of a line in `more`? */
+static ngx_uint_t
+ngx_http_xngin_resp_taken(ngx_http_xngin_group_t *g,
+    ngx_http_xngin_resp_line_t *first, ngx_array_t *more)
+{
+    ngx_uint_t                    i;
+    ngx_http_xngin_resp_line_t  **ln;
+
+    if (first->group == g) {
+        return 1;
+    }
+
+    ln = more->elts;
+    for (i = 0; i < more->nelts; i++) {
+        if (ln[i]->group == g) {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+
+/* the lines this response goes to, one per group: the first line of the
+   group in effect without a condition or with a true one.  Returns the
+   first such line, NULL when there is none, and puts the others into
+   `more` (ngx_http_xngin_resp_line_t *, in line order): async ones, next
+   to an async first one.  A matching line with `break` ends the check,
+   and so does a blocking one, which is alone.  A later line of a group
+   that has the response never takes it again: it is passed over, its
+   condition not evaluated, unless it has `break`, which ends the check
+   where the line matches.  A condition that could not be evaluated is
+   true for a blocking line, or a lack of memory would end the hold, and
+   false for an async one.  Without a condition nothing is saved or
+   evaluated */
 static ngx_http_xngin_resp_line_t *
 ngx_http_xngin_resp_select(ngx_http_request_t *r,
-    ngx_http_xngin_loc_conf_t *lcf)
+    ngx_http_xngin_loc_conf_t *lcf, ngx_array_t *more)
 {
     ngx_int_t                     rc;
-    ngx_uint_t                    i, tried;
-    ngx_http_xngin_resp_line_t   *ln, *found;
+    ngx_uint_t                    i, taken, tried;
+    ngx_http_xngin_resp_line_t   *ln, *found, **next;
     ngx_http_xngin_saved_vars_t   sv;
 
     ln = lcf->resp_lines->elts;
     found = NULL;
+    more->elts = NULL;
+    more->nelts = 0;
     tried = 0;
     sv.vars = NULL;
 
     for (i = 0; i < lcf->resp_lines->nelts; i++) {
+        taken = found != NULL
+                && ngx_http_xngin_resp_taken(ln[i].group, found, more);
+
+        if (taken && !ln[i].brk) {
+            continue;
+        }
+
         rc = NGX_OK;
 
         if (ln[i].cond != NULL) {
@@ -1958,12 +1998,53 @@ ngx_http_xngin_resp_select(ngx_http_request_t *r,
                        rc == NGX_OK ? "true"
                        : rc == NGX_DECLINED ? "false" : "failed");
 
-        if (rc == NGX_OK
-            || (rc == NGX_ERROR && ln[i].mode == XNAP_MODE_BLOCKING))
+        if (rc == NGX_DECLINED
+            || (rc == NGX_ERROR && ln[i].mode != XNAP_MODE_BLOCKING))
         {
-            /* the only one: without `break` the later lines that may
-               match name the same group (check_resp_lines) */
+            continue;
+        }
+
+        if (taken) {
+            /* only its `break` counts, also on a blocking line: the
+               group has its copy by the line that matched first */
+            break;
+        }
+
+        if (ln[i].mode == XNAP_MODE_BLOCKING) {
+            /* the only one: a line that matched before it would be of
+               another group and without `break`, which check_resp_lines
+               refuses, whatever the conditions */
             found = &ln[i];
+            break;
+        }
+
+        if (found == NULL) {
+            found = &ln[i];
+
+        } else {
+            /* memory only for a second group */
+            if (more->nelts == 0
+                && (XNGIN_FAULT_HIT(RESP_STATE, 0)
+                    || ngx_array_init(more, r->pool, lcf->tap_groups - 1,
+                                      sizeof(ngx_http_xngin_resp_line_t *))
+                       != NGX_OK))
+            {
+                /* the first group's tap goes on alone */
+                break;
+            }
+
+            /* cannot fail: there is room for every group */
+            next = ngx_array_push(more);
+            if (next == NULL) {
+                break;
+            }
+
+            *next = &ln[i];
+        }
+
+        /* no other async group, and no blocking line of another one
+           either (as above): nothing left that may take it */
+        if (ln[i].brk || more->nelts + 1 >= lcf->tap_groups) {
             break;
         }
     }
@@ -2289,6 +2370,7 @@ ngx_http_xngin_header_filter(ngx_http_request_t *r)
     ngx_http_xngin_ctx_t       *ctx, *rctx;
     ngx_http_xngin_loc_conf_t  *lcf;
     ngx_http_xngin_resp_line_t *ln;
+    ngx_array_t                 more;
     ngx_int_t                   rc;
 
     ctx = ngx_http_get_module_ctx(r, ngx_http_xngin_module);
@@ -2335,7 +2417,7 @@ ngx_http_xngin_header_filter(ngx_http_request_t *r)
     if (lcf->resp_lines && !ngx_http_xngin_resp_skip(r, ctx)
         && !ngx_http_xngin_resp_sliced(r))
     {
-        ln = ngx_http_xngin_resp_select(r, lcf);
+        ln = ngx_http_xngin_resp_select(r, lcf, &more);
 
         /* a multipart/byteranges 206 carries parts of the entity,
            whatever the conditions say of it: under xngin_res_range fail
@@ -2353,8 +2435,7 @@ ngx_http_xngin_header_filter(ngx_http_request_t *r)
     }
 
     if (ln && ln->mode == XNAP_MODE_ASYNC) {
-        ctx = ngx_http_xngin_tap_start(r, ctx, lcf, ln,
-                                       ngx_http_xngin_tap_input_ok(r, lcf));
+        ctx = ngx_http_xngin_taps_start(r, ctx, lcf, ln, &more);
     }
 
     if (ctx == NULL) {
@@ -2731,6 +2812,37 @@ dropped:
 
     ctx->tap_outcome = NGX_HTTP_XNGIN_TAP_DROPPED;
     (void) ngx_http_xngin_stat_inc(&ln->group->stats->tap_dropped);
+    return ctx;
+}
+
+
+/*
+ * Starts a tap for the line `ln` and for each one in `more`, in line
+ * order.  A tap that cannot start leaves the others alone.  Each NOTIFY
+ * is encoded with the request's variables as they were before the first
+ * (tap_start puts them back), and with the same request-id.  Returns the
+ * request's ctx (NULL when none).
+ */
+static ngx_http_xngin_ctx_t *
+ngx_http_xngin_taps_start(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
+    ngx_http_xngin_loc_conf_t *lcf, ngx_http_xngin_resp_line_t *ln,
+    ngx_array_t *more)
+{
+    ngx_uint_t                    i, input;
+    ngx_http_xngin_resp_line_t  **next;
+
+    input = ngx_http_xngin_tap_input_ok(r, lcf);
+
+    ctx = ngx_http_xngin_tap_start(r, ctx, lcf, ln, input);
+    if (ctx == NULL) {
+        return NULL;
+    }
+
+    next = more->elts;
+    for (i = 0; i < more->nelts; i++) {
+        (void) ngx_http_xngin_tap_start(r, ctx, lcf, next[i], input);
+    }
+
     return ctx;
 }
 
@@ -3475,8 +3587,9 @@ ngx_http_xngin_tap_hook_add(ngx_http_request_t *r, ngx_http_xngin_ctx_t *rctx)
     h = ngx_http_xngin_tap_hook_find(r, u, NULL);
 
     if (h == NULL) {
-        cln = ngx_pool_cleanup_add(r->pool,
-                                   sizeof(ngx_http_xngin_tap_hook_t));
+        cln = XNGIN_FAULT_HIT(TAP_HOOK, 0)
+              ? NULL : ngx_pool_cleanup_add(r->pool,
+                                            sizeof(ngx_http_xngin_tap_hook_t));
         if (cln == NULL) {
             rctx->parent->tap_no_hook = 1;
             return;
