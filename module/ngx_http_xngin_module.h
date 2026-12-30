@@ -1104,6 +1104,14 @@ struct ngx_http_xngin_ctx_s {
     unsigned                  tap:1;         /* resp ctx is an async tap */
     unsigned                  tap_only:1;    /* planted for a tap: no
                                                 request step decided */
+    unsigned                  tap_opened:1;  /* req ctx: a tap was
+                                                opened.  Never cleared, as
+                                                `taps` is empty again once
+                                                the taps ended: a second
+                                                header pass on this ctx
+                                                (a third-party module that
+                                                sends the header twice)
+                                                starts none */
     unsigned                  tap_pending:1; /* NOTIFY in tap_pkt, not
                                                 queued yet (tap_open) */
     unsigned                  tap_input:1;   /* the body can be tapped at
@@ -1142,7 +1150,18 @@ struct ngx_http_xngin_ctx_s {
                                                 its group, timeout and fail
                                                 policy (configuration
                                                 memory, never NULL) */
-    ngx_http_xngin_ctx_t     *resp_ctx;      /* resp ctx, when !is_resp */
+    ngx_http_xngin_ctx_t     *resp_ctx;      /* the resp ctx of a hold,
+                                                when !is_resp; never a
+                                                tap's */
+    ngx_http_xngin_ctx_t     *taps;          /* the resp ctxs of the taps
+                                                pending or open, when
+                                                !is_resp: a tap leaves the
+                                                list as it ends
+                                                (tap_finish) */
+    ngx_http_xngin_ctx_t     *tap_next;      /* a tap's link in `taps`;
+                                                kept when the tap leaves
+                                                the list, for a loop that
+                                                is at it */
     ngx_chain_t              *resp_held;
     ngx_chain_t             **resp_held_tail;
     size_t                    resp_held_len;

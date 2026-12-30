@@ -2220,7 +2220,7 @@ ngx_http_xngin_ctx_abort(ngx_http_xngin_ctx_t *ctx)
         ngx_del_timer(ctx->atimer);
     }
 
-    if (ctx->resp_ctx) {
+    if (ctx->resp_ctx || ctx->taps) {
         ngx_http_xngin_resp_abort(ctx);
     }
 
