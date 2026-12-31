@@ -178,6 +178,11 @@ frames.
 
 ### 4.1 NOTIFY — `http-request`
 
+The steps of a request are the `xngin_group` lines of its location that match
+it: a line may have a condition (`if=`), and `break` on one that matches leaves
+out those below. The steps run in order, and each one that runs sends a NOTIFY
+of its own; a request no line matches sends none.
+
 Payload: `msg-name: STR` then a flat KV entry list. The only defined message in
 v1 is `http-request`:
 
@@ -215,7 +220,7 @@ v1 is `http-request`:
 | `vars`        | KVL          | nginx variables captured via `xngin_var` (e.g. `$ssl_client_s_dn`, GeoIP, userid) |
 | `fp-skipped`  | STR          | comma-joined names of fingerprints that were configured but could not be produced — `ch-raw`, `ja4` (covers `ja4one`), `ja4l`, `quic-tp`, `h2-fp`, `h3-fp`. Causes: a capture window overflow (h2 >8KB, h3 >2KB, CH >64KB); no memory for the `h2-fp` header block; a 0-RTT request, which precedes the client Finished `ja4l` is computed at (later requests of the connection have it); accepted 0-RTT over TCP on an HTTP/2 connection, which can leave the whole connection without `h2-fp`; an HTTP/3 request read before the client's SETTINGS, or from a client that sends none (`h3-fp`; later requests have it once the SETTINGS arrived); or the ctx-level TLS message callback being shadowed by nginx's per-SSL QUIC openssl-compat callback (then `ch-raw,ja4,ja4l` are listed and `quic-tp` is still captured via the `SSL_client_hello` accessor). Lets agents distinguish "absent" from "lost". |
 | `body-len`    | UINT64       | declared Content-Length when known        |
-| `body-truncated` | TRUE      | present when the body was not — or will not be — captured in full: it exceeded `xngin_body_max`; no capture ran at all (e.g. a subrequest, which never reads a body; an `error_page` hop after an unbuffered upstream, `proxy_request_buffering off`, read the body or part of it; or a declared length over `xngin_body_max` under `xngin_body_uninspectable pass` in a location with more than one `xngin_group` step); or nginx failed the read part-way and `error_page` sent the request here. Over the cap, when a capture runs, BODY frames carry the first `xngin_body_max` bytes, from memory or a temporary file, ending `LAST\|TRUNCATED`. After a failed read they carry the decoded prefix nginx kept in memory, ending `LAST\|TRUNCATED`; when it kept no prefix in memory (nothing saved yet, part of the body already written to a temporary file, an unbuffered read, or freenginx, which keeps none after a failed read), and when no capture ran, the NOTIFY has no `HAS_BODY` and no BODY frame follows. A replacement an earlier step installed (`req-body`) counts as captured in full, and so does an empty chunked body read in full, `client_body_in_file_only` included (`HAS_BODY`, one empty BODY frame with `LAST`) |
+| `body-truncated` | TRUE      | present when the body was not — or will not be — captured in full: it exceeded `xngin_body_max`; no capture ran at all (e.g. a subrequest, which never reads a body; an `error_page` hop after an unbuffered upstream, `proxy_request_buffering off`, read the body or part of it; or a declared length over `xngin_body_max` under `xngin_body_uninspectable pass` for a request with more than one step); or nginx failed the read part-way and `error_page` sent the request here. Over the cap, when a capture runs, BODY frames carry the first `xngin_body_max` bytes, from memory or a temporary file, ending `LAST\|TRUNCATED`. After a failed read they carry the decoded prefix nginx kept in memory, ending `LAST\|TRUNCATED`; when it kept no prefix in memory (nothing saved yet, part of the body already written to a temporary file, an unbuffered read, or freenginx, which keeps none after a failed read), and when no capture ran, the NOTIFY has no `HAS_BODY` and no BODY frame follows. A replacement an earlier step installed (`req-body`) counts as captured in full, and so does an empty chunked body read in full, `client_body_in_file_only` included (`HAS_BODY`, one empty BODY frame with `LAST`) |
 
 `headers` is filtered by `xngin_header_include` /
 `xngin_header_exclude` when configured — sensitive values such as
@@ -297,8 +302,8 @@ refused up front, before the NOTIFY); under `pass` the engine forwards the
 first `body_max` bytes and closes the body with `LAST|TRUNCATED` (under
 `xngin_body_max 0`: one empty BODY frame), so the
 agent can decide on a partial body it is told about. A declared over-cap
-length under `pass` gets the same capped prefix in a single-step location;
-with more than one `xngin_group` step no capture runs, and each step gets a
+length under `pass` gets the same capped prefix when the request has one step;
+with more than one (async ones count) no capture runs, and each step gets a
 headers-only NOTIFY flagged `body-truncated`. `body-truncated` in
 the NOTIFY flags the cases known up front; `TRUNCATED` on the last BODY
 frame flags truncation discovered mid-stream. Agents with body rules
@@ -489,8 +494,8 @@ ignored.
 Semantics — every pushed state is scoped to the agent's own group:
 
 - `ban-ip`: subsequent requests from `ip` are refused (403) in the
-  ACCESS phase — only in locations whose `xngin_group` chain includes
-  the pushing group.
+  ACCESS phase — only in locations with an `xngin_group` line of the
+  pushing group, whatever the conditions of the lines say.
 - `ban-ja4`: subsequent ClientHellos carrying `ja4` are aborted during
   the handshake — the TLS equivalent of `xngin_tls_deny`, but dynamic —
   on servers whose locations use the pushing group, picked by the
@@ -720,7 +725,7 @@ engine used to enforce:
 | `http-version`| STR     | request HTTP version, as in `http-request`   |
 | `method`      | STR     | original request method                      |
 | `uri`         | STR     | the client's request target, path and query, as the `http-request` NOTIFY sends it without a rewrite or internal redirect (§4.1) |
-| `request-id`  | STR     | same id as the matching `http-request`; absent when the request had none |
+| `request-id`  | STR     | same id as the matching `http-request`; absent when no `http-request` was made in the location that serves the response (no step ran there, or a cached verdict answered) |
 | `src-ip`      | IPV4 / IPV6 | client address (after `realip`); absent when it is not an IP address (a Unix-socket client) |
 | `headers`     | KVL     | response headers, lower-cased names; filtered by `xngin_header_include`/`xngin_header_exclude` except `content-encoding`, which is always sent when present at capture |
 | `content-type`| STR     | response Content-Type, when set; not filtered |

@@ -284,7 +284,7 @@ know is left out, never written empty. All fields are under
 | `client_ip` | the client address (`src-ip`) | the client connected over a unix socket |
 | `time_stamp` | local time of the hit, in ctime's form as ModSecurity writes it (`%a %b %e %H:%M:%S %Y`: a day below 10 is padded with a space) | never |
 | `server_id` | the agent host's name, read from `/proc/sys/kernel/hostname` once at start | it cannot be read |
-| `unique_id` | the engine's `request-id`, the same as in the request's NOTIFY | the location has no request inspection (the id is empty or not sent) |
+| `unique_id` | the engine's `request-id`, the same as in the request's NOTIFY | no `http-request` was made for it in the location that serves the response (the id is empty or not sent): for example, the location has no request inspection, no `xngin_group` line matched, the verdict came from the cache, or no agent connection was usable |
 | `is_interrupted` | `true` when the hit denied the response (a held response under `--action deny`: the client never got it), else `false` | never |
 | `request.method`, `request.uri` | the request's method, and its URI as the client sent it: with its full query string (tokens and personal data included), not normalized | never (`""` when not sent) |
 | `request.http_version` | the request's HTTP version, as the engine sends it | not sent |

@@ -76,7 +76,7 @@ defaults.
 | knob | per-vhost use |
 |---|---|
 | `xngin_enable` | opt a vhost/location in or out — `on` at `server{}` covers all its locations |
-| `xngin_group name [timeout=] [fail=] [mode=]` | pick the fleet; **repeatable** = sequential decision chain, each step with its own overrides |
+| `xngin_group name [timeout=] [fail=] [mode=] [if=] [break]` | pick the fleet; **repeatable** = sequential decision chain, each step with its own overrides. `if=` limits a line to some requests: those no line matches are not inspected |
 | `xngin_mode` / `xngin_timeout` / `xngin_fail` | enforce vs. observe posture, latency bound, blast radius when the agent is down |
 | `xngin_body_inspect` / `xngin_body_max` / `xngin_body_replace` | request-body capture per vhost |
 | `xngin_response off\|on\|async` / `xngin_response_group name [mode=] [timeout=] [fail=] [if=] [break]` / `xngin_res_body_max` / `xngin_res_oversize` / `xngin_res_range` | held response round-trip (`on`) or passive response tap (`async`); may use a different group than requests. `xngin_response_group` is **repeatable**: each line has its own mode, timeout, fail policy and condition (`if=`, by media type or anything else), and the first line whose condition holds takes the response; where that line is `async`, further `async` groups can get a copy each. A vhost's or location's lines replace all the inherited ones. `xngin_response` and the lines may also be set in `http{}` |
@@ -149,15 +149,16 @@ rules (see `examples.md` §9).
 | agent conns (`xngin_agent_group`) | shared by every vhost referencing the group; streams multiplex freely across vhosts |
 | verdict cache (`xngin_cache_zone`) | one shm zone; node identity is **(group-name, key)** — vhosts on the same group share entries for equal keys, vhosts on different groups never see each other's entries even for identical keys |
 | `cache-drop` CONTROL | evicts only entries stored by the pushing group |
-| `ban-ip` CONTROL | enforced only in locations whose `xngin_group` chain reaches the pushing group |
+| `ban-ip` CONTROL | enforced only in locations with an `xngin_group` line of the pushing group, whatever its condition says |
 | `peer-down` / `peer-up` CONTROL | acts only on upstreams the pushing group lists in `upstream_control`; groups that list the same upstream share its marks |
 | `ban-ja4` CONTROL / `xngin_tls_deny` | resolved per-server by SNI (below) |
 | ban stores (`xngin_ip_bans`, `xngin_ja4_bans`) | one per kind (both kinds may name one shared zone), per worker (`local`) or a shm zone (`shared`); scoping is by group reach, not by vhost |
 
 ### Verdict cache
 
-Cache lookups only run for **single-step** locations (a chain's cached
-step would skip the earlier groups). When several vhosts share a group,
+Cache lookups only run in locations with **one `xngin_group` line** (a
+chain's cached step would skip the earlier groups), and only for the
+requests that line matches. When several vhosts share a group,
 their keys share one namespace — so bake the vhost or policy into the
 template:
 
@@ -234,7 +235,8 @@ xngin_agent_group tenant-c {
 
 - **Inheritance is all-or-nothing per directive.** A location that sets
   one `xngin_var` replaces the parent's whole var list; same for
-  `xngin_group` steps and the header include/exclude lists. Repeat the
+  `xngin_group` lines, conditions included, and the header
+  include/exclude lists. Repeat the
   shared bits in the child or factor them into an `include` file.
 - **`host` is the client's name for the vhost**, not the matched
   `server_name`: the value of `$host` (the absolute-form authority,
@@ -247,8 +249,10 @@ xngin_agent_group tenant-c {
 - **Slow-agent blast radius is per-group, not per-vhost.** Vhosts
   sharing a group share its conns; a stalled agent affects them all.
   `xngin_timeout`/`xngin_fail` bound the decision-side damage.
-- **`xngin_response_group` defaults to the request group** — set it
-  when response inspection should run on a different fleet.
+- **`xngin_response_group` defaults to the group of the first
+  `xngin_group` line**, whichever lines a request matches — set it when
+  response inspection should run on a different fleet. Where responses
+  are inspected, it must be set when that line has `if=`.
 - **`vars` in a verdict are marked mutable** and prevent that verdict
   from being cached — per-tenant verdict metadata is free, but such
   verdicts won't skip the wire on repeat traffic.

@@ -110,7 +110,10 @@ client ──► nginx worker ──► [access phase] ngx_http_xngin_module
 
 ## Request lifecycle
 
-1. Access phase: cache lookup (`xngin_cache_key`) → hit applies verdict.
+1. Access phase: in a location where an `xngin_group` line has `if=` or
+   `break`, `ngx_http_xngin_step_select` picks the lines that match the
+   request; when none does, the request is not inspected.
+   Cache lookup (`xngin_cache_key`) → hit applies verdict.
 2. Optional body read (flag-gated, capped) via
    `ngx_http_read_client_request_body`.
 3. Pick ready conn (least in-flight / max-streams ratio), assign odd

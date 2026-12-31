@@ -971,7 +971,7 @@ http {
 
     server {
         location /api/ {
-            xngin_enable on; xngin_group waf;   # hold needs a request step
+            xngin_enable on; xngin_group waf;   # hold needs an xngin_group line
             xngin_response on;                  # hold: the client waits for the verdict
             xngin_response_group leaks_on if=$is_text;  # held responses on conns of their own
             xngin_res_body_max 256k;            # larger bodies pass (see below)
@@ -1412,6 +1412,95 @@ too.
 - `$request_id` is the same in the log and in the `rid` variable of
   every copy, for an agent that records it. leak_watch and crs_waf do
   not: their records of one request share the `unique_id`, and only
-  where a request step ran (`xngin_enable on` and `xngin_group`).
+  where a request step ran (`xngin_enable on` and an `xngin_group` line
+  that matches).
 - The limits and the counters are per group: *Several copies* in the
   [config reference](config-reference.md#several-copies).
+
+## 18. Copying the traffic of some clients
+
+`if=` on an `xngin_group` line selects requests as §16 selects
+responses. Here `record` gets copies of requests, bodies included, and
+of responses of one client network; the table below says of which
+requests. Nothing waits for it, and for all other clients nothing is
+copied.
+
+```nginx
+http {
+    xngin_agent_group waf    { server unix:/run/xngin/waf.sock; }
+    xngin_agent_group strict { server unix:/run/xngin/strict.sock; }
+    xngin_agent_group record { server unix:/run/xngin/record.sock; }
+
+    # by client network
+    geo $watched {
+        default          0;
+        198.51.100.0/24  1;
+    }
+
+    server {
+        xngin_enable on;
+        xngin_body_inspect on;
+        xngin_body_max     256k;                # bytes copied per request
+        xngin_res_body_max 256k;                # and per response
+        xngin_response_group record mode=async if=$watched;
+
+        # copies only
+        location / {
+            xngin_group record mode=async if=$watched;
+            xngin_body_uninspectable pass;      # never refuse a request
+            proxy_pass http://backend;
+        }
+
+        # requests are inspected, and copied for the same clients
+        location /api/ {
+            xngin_group waf;
+            xngin_group record mode=async if=$watched;
+            proxy_pass http://backend;
+        }
+
+        # one agent or the other
+        location /login/ {
+            xngin_group strict if=$watched break;
+            xngin_group waf;
+            proxy_pass http://backend;
+        }
+    }
+}
+```
+
+Who gets the request:
+
+| request | from 198.51.100.0/24 | from anyone else |
+|---|---|---|
+| `/` | `record` | no agent |
+| `/api/` | `waf`, then `record` if it allowed | `waf` |
+| `/login/` | `strict` | `waf` |
+
+- `xngin_body_uninspectable pass` in `/` is needed: the default `deny`
+  answers 413 to a body over `xngin_body_max`, also when the only line
+  that matches is async. Under `pass` the agent gets the first 256 KiB,
+  the last frame flagged `TRUNCATED`, and the upstream the whole body.
+  nginx's own `client_max_body_size` still applies.
+- With one async line matching, the module does not read the body ahead
+  of the upstream. Add `proxy_request_buffering off` where the upstream
+  should get an upload as it comes.
+- `/api/` keeps the default `deny`. There a body over the cap is refused
+  whoever sends it, and `waf` gets every other body whole. So does
+  `record`, for a client in the network and once `waf` has allowed the
+  request. For such a client two lines match: the module reads the whole
+  body before `waf` is asked. Under `pass` neither agent would get any
+  byte of its bodies with a declared length over the cap, and `waf`
+  would have only the `body-truncated` flag to go by.
+- `/login/` needs the `break`, or a client in the network is sent to
+  `waf` as well once `strict` has allowed it.
+- `record` may be down or slow: no request waits for an async line or
+  fails with its agent. The copy is missing then, or ends early.
+- The request and the response of one exchange have the same
+  `request-id` in both NOTIFYs. In `/login/` the responses to the
+  network go to `record` too, by the server's `xngin_response_group`.
+- A client cannot choose its address. With a header or a cookie in the
+  condition any client decides whether its requests are copied. Do not
+  use one in `/login/`, where it would pick the agent that decides, nor
+  next to a blocking line as in `/api/`.
+- The rules in full: *Request group lines* in the
+  [config reference](config-reference.md#request-group-lines).

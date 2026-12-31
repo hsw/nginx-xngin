@@ -41,7 +41,7 @@ xngin_ja4_bans shared:bans:1m;  # all workers, shared by both kinds
 | directive | default | notes |
 |---|---|---|
 | `xngin_enable on\|off` | off | enable request inspection for this location; holding a response (`xngin_response on`, `mode=blocking`) needs it, copying one (`async`) does not |
-| `xngin_group name [timeout=] [fail=] [mode=]` | — | which `xngin_agent_group` to use. **Repeatable**: sequential decision chain — each step runs in order, `allow` advances, `deny`/`redirect` is terminal. Per-step `timeout=` (1ms–10m), `fail=`, `mode=` override the location defaults |
+| `xngin_group name [timeout=] [fail=] [mode=] [if=] [break]` | — | which `xngin_agent_group` to use. **Repeatable**: sequential decision chain — each step runs in order, `allow` advances, `deny`/`redirect` is terminal. Per-step `timeout=` (1ms–10m), `fail=`, `mode=` override the location defaults. The steps of a request are the lines without `if=` and those whose condition holds; `break` on one of them ends the check. A request no line matches is not inspected. See [Request group lines](#request-group-lines) |
 | `xngin_response_group name [mode=] [timeout=] [fail=] [if=] [break]` | — | which `xngin_agent_group` gets a response, how and under which condition (http, server, location). **Repeatable**: the first line whose condition holds takes the response, and where it is `async`, each further group with such an `async` line gets a copy too. `mode=`, `timeout=` and `fail=` override `xngin_response`, `xngin_timeout` (a tap's: `xngin_tap_timeout`) and `xngin_fail`. Without a line the responses go to the first `xngin_group`, as `xngin_response` says. Holding a response also needs `xngin_enable on` and `xngin_group`, copying one does not. See [Response group lines](#response-group-lines) |
 | `xngin_mode blocking\|async` | blocking | async = fire-and-forget, verdict logged only: it fills `$xngin_action`, `$xngin_reason`, `$xngin_score` and the vars and frees the agent stream; its other fields (deny, headers, bodies) are ignored. An agent that does not answer within `xngin_timeout` (counted from the end of the upload when the body is inspected; a body nginx discards, as a static location does, is not waited for) gets an ABORT (`$xngin_error` = `timeout`). A verdict that arrives after the request has finished is not logged; if the request finishes first, its slot is freed at cleanup, with an ABORT only when the body was still streaming to the agent. In a chain, an async step's verdict counts only until the next step dispatches. With `xngin_response on`, a response verdict that has landed keeps its `$xngin_action`, `$xngin_reason`, `$xngin_score` and `$xngin_agent_rtt_us`; a later async verdict only adds vars. `$xngin_agent_us` sums both verdicts' agent time in either order. The variables fill whenever the verdict lands, so outside `log_format` (`add_header`, `proxy_set_header`, `map`) their value under async depends on timing. Its fields take the same types as a blocking verdict's (SPEC §4.3); an `action` other than `allow`, `deny` or `redirect` leaves `$xngin_action` empty, as on the blocking paths (an earlier step's action is not kept), and a verdict with no `action` leaves it as it was |
 | `xngin_timeout 50ms` | 50ms | verdict wait bound, 1ms–10m; `timeout=` of an `xngin_group` step, or of an `xngin_response_group` line for the responses it holds, overrides it. Also bounds the wait for an agent conn that is still connecting when none of the group is ready (worker start, reload): a held request waits up to `xngin_timeout` for a conn, then the normal verdict timeout applies. With `xngin_body_inspect on` the wait does not fail or retry a request while its body still streams to the agent (before its `LAST`); `client_body_timeout` bounds the upload. A streamed request-body replacement or deny page (`body-stream` verdict) under way is the exception: `xngin_timeout` bounds it also while the upload is in flight (see `xngin_fail`) |
@@ -49,28 +49,33 @@ xngin_ja4_bans shared:bans:1m;  # all workers, shared by both kinds
 | `xngin_body_inspect on\|off` | off | capture request body for agent. BODY frames carry it with the transfer framing removed but not decoded: a `Content-Encoding: gzip` upload arrives gzip-coded, and the request NOTIFY `headers` then always carry its `content-encoding`, whatever `xngin_header_include`/`xngin_header_exclude` say (SPEC §4.1, §4.2). It counts toward `max-frame-size`, which bounds the whole NOTIFY: under nginx's default `large_client_header_buffers 4 8k` one Content-Encoding line is at most 8 KiB, but it pushes the NOTIFY past the default 16 KiB frame when the other fields already take more than the rest, and two such lines are over on their own; an over-cap NOTIFY follows `xngin_head_uninspectable`, whose `trim` never drops `content-encoding` here (nor `content-type`, `content-length` and `transfer-encoding`, which the agent parses the body by) |
 | `xngin_ja4h_inspect on\|off` | off | send the per-request JA4H fingerprint (`ja4h`, `ja4h-raw`) in the request NOTIFY. It costs three SHA-256 and a cookie sort per request, so it is off like the other inspections; `off` leaves both fields out, and `$xngin_ja4h` still computes when read. Leave it off behind another proxy, where the fingerprint describes that proxy. The cookie parts (JA4H_c/d) cover at most the first 256 cookie fields in wire order: the count is client-controlled and every field is sorted |
 | `xngin_body_max 64k` | 64k | capture cap, applied to declared and streamed (chunked/undeclared) bodies alike; counts the coded bytes as received, the decoded size is the agent's to bound; over-cap bodies follow `xngin_body_uninspectable`. Also raises `client_body_buffer_size` so the body stays in memory. Also caps a streamed request deny page (under `0` every non-empty page fails) |
-| `xngin_body_uninspectable deny\|pass` | deny | policy for request bodies that can't be captured in full. `deny`: declared-over-cap → 413 up front; a chunked/undeclared body that grows past `xngin_body_max` → 413 mid-upload. `pass`: the agent gets the first `xngin_body_max` bytes and a `body-truncated`/`BODY TRUNCATED` signal to decide on — except a declared over-cap length in a location with more than one `xngin_group` step: no capture runs, each step gets a headers-only NOTIFY flagged `body-truncated` |
+| `xngin_body_uninspectable deny\|pass` | deny | policy for request bodies that can't be captured in full. `deny`: declared-over-cap → 413 up front; a chunked/undeclared body that grows past `xngin_body_max` → 413 mid-upload. `pass`: the agent gets the first `xngin_body_max` bytes and a `body-truncated`/`BODY TRUNCATED` signal to decide on — except a declared over-cap length when more than one `xngin_group` line matches the request: no capture runs, each step gets a headers-only NOTIFY flagged `body-truncated`. Both apply also when only an async line matches, so a copy that must never refuse a request needs `pass`. A request no line matches has no such limit. See [Request bodies and several lines](#request-bodies-and-several-lines) |
 | `xngin_head_uninspectable deny\|pass\|trim` | deny | policy for a request NOTIFY still over the agent conn's negotiated `max-frame-size` after its optional fields are dropped (SPEC §4.1). The engine offers 16 KiB and an agent can only lower it, while nginx's default `large_client_header_buffers 4 8k` admits heads of about 32 KiB; an agent that lowers its cap makes ordinary heads over-cap. Such a NOTIFY is never sent, and this policy decides, not `xngin_fail` (`fail open` does not pass it). `deny`: the request is answered 494, which nginx sends as its own "400 Request Header Or Cookie Too Large" (`error_page 494` catches it, `error_page 400` does not); it is the module's own answer, like the up-front 413: no `100 Continue`, the body is discarded before an `error_page` hop (whose location gets none) unless it was already read for inspection (`xngin_body_inspect on`), in which case an `error_page` proxy hop gets it, as after nginx's own errors once a body is read; the discard happens also when the deny comes from an event (a held request's wake, a retry onto a conn with a lower cap), and `xngin_response` does not inspect it. In an `auth_request` subrequest the client gets auth_request's 500 instead (it accepts only 2xx, 401 and 403), as with the fail-close 503. `pass`: the step is skipped and the request goes on uninspected (a chain's later steps still run). `trim`: whole `headers` entries are dropped, largest first, until the NOTIFY fits; it goes out with `headers-truncated` and `headers-dropped` (the dropped names). Under `xngin_body_inspect on` the headers the agent parses the body by are never dropped (`content-encoding`, `content-type`, `content-length`, `transfer-encoding`; a padded one that does not fit alone gets the deny), and headers `xngin_header_include`/`xngin_header_exclude` leave out are not candidates; with nothing left to drop and the NOTIFY still over, the request is denied as under `deny`. The dropped headers are not inspected: an agent that ignores `headers-truncated` sees the request without them (for it `trim` works like `pass`, and rules keyed on a header's absence are misled), so an agent with header rules must treat `headers-truncated` as deny, as it does `body-truncated` (the Go SDK's `Request.HeadersTruncated`, the Rust SDK's `Request::headers_truncated`; the example agents do). An async step over the cap is shed under every mode (under `trim` only when the trimmed NOTIFY still does not fit). Every case logs one `info` line with the frame size, the cap and the agent, counts once in the group's `head_oversize` ([metrics](metrics.md)) and sets `$xngin_error` to `head-oversize`, a trim that fit included |
 | `xngin_body_replace on\|off` | on | contract that the agent may send `req-body`. `on` keeps the body in one contiguous buffer (`request_body_in_single_buf`) so it can be swapped; `off` skips that allocation and streams BODY frames as copies — a violating `req-body` is ignored with a warning (the original body goes upstream), and a `body-stream` allow is taken as a plain `allow`. A `body-stream` deny still streams its page |
 | `xngin_upload_drain on\|off` | on | `on` (default) reads the client upload to completion before answering a verdict, preserving keep-alive. `off` answers deny/redirect verdicts that arrive mid-upload immediately and closes the connection (keep-alive off + lingering close). A stream lost while the body still streams to the agent (agent conn closed or `ABORT`) waits for the upload under either setting; `xngin_fail` applies then. A deny with a streamed page answers once the page's `LAST` lands: under `off` the upload goes on being read until then, and the connection closes after the answer when the upload is still in flight at that `LAST` (an upload already read keeps it) |
-| `xngin_cache_key $expr` | — | engine-side cache key template (complex value, e.g. `$binary_remote_addr`) |
+| `xngin_cache_key $expr` | — | engine-side cache key template (complex value, e.g. `$binary_remote_addr`). Used only in a location with one `xngin_group` line, for the requests that line matches |
 | `xngin_response off\|on\|async` | off | send the response to the agent as a second `http-response` stream (status + headers + body) (http, server, location). It is the mode of the `xngin_response_group` lines without `mode=`, and of the first `xngin_group` where there is no line; `off` also ends the inherited lines with `mode=` (see [Response group lines](#response-group-lines)). `on` (hold): hold the response until the agent's verdict, which may rewrite or deny it; needs `xngin_enable on` and `xngin_group`. `async` (tap): copy the first `xngin_res_body_max` body bytes to the agent while the response goes to the client unchanged; no verdict is awaited (see *Async response tap*). BODY frames carry the body undecoded, before nginx's own later output filters (`gzip`, `gunzip`, `sub_filter`, SSI, …) — agents decode `Content-Encoding` themselves and own the undecodable/over-decoded-size policy (SPEC §4.5). Requires the agent to negotiate `CAP_RESP` (a tap also `CAP_ASYNC`, and `CAP_BODY` for a body). When no connection can take the response, a hold passes it through if every connection to every agent of the response group completed its last handshake without `CAP_RESP` and one of them is up; otherwise (a connection that negotiated it is down or saturated, one has not completed a handshake since the worker started — a backup agent that is never up, a slower agent right after a reload — or none is up) it runs `xngin_fail`, except for a body declared over `xngin_res_body_max` under `xngin_res_oversize pass`, which passes. A tap no agent can take counts `tap_dropped`. Main-request responses only: subrequest output (SSI includes, addition-module bodies, `mirror` subrequests) is not inspected — the agent sees the pre-SSI template. `nginx -t` warns in a location where it has no effect (no group; `on` without `xngin_enable on` or without `xngin_group`; every inherited line has its own `mode=`) |
 | `xngin_tap_timeout <time>` | 10s | `xngin_response async`: a tap still open this long after its NOTIFY ends `LAST\|TRUNCATED` with the bytes already sent (`LAST` when it copies at the upstream input and the upstream body has ended), freeing its stream; the client response is not affected. 1ms–10m; `timeout=` of an `xngin_response_group` line overrides it for the responses the line copies (server, location) |
 | `xngin_res_body_max 64k` | 64k | response body capture cap for `http-response`, applied to WIRE bytes (before any `Content-Encoding` decode — the decoded-size bound is the agent's job). Hold: larger bodies follow `xngin_res_oversize` (never truncated). Async: the bytes copied to each group that takes the response; a longer body ends the copy with `LAST\|TRUNCATED`. Also caps a streamed response deny page |
 | `xngin_res_oversize pass\|fail` | pass | hold mode: policy for responses over `xngin_res_body_max` — declared Content-Length and undeclared-length bodies growing past the cap mid-download. `pass`: release uninspected. `fail`: run the `xngin_fail` policy (503 under `fail close`, pass-through under `fail open`). While an early `body-stream` replacement is due, neither applies: the original's over-cap rest is discarded and the replacement goes on (a failure of the replacement gets the 503 under either `xngin_fail` mode). While an early deny page is due the rest of the original is discarded as it arrives, whatever its size |
 | `xngin_res_range strip\|pass\|fail` | strip | hold mode: the client's `Range`. `strip`: not forwarded upstream where a response can be held, so a held body is the whole body (unless the upstream answers `206` unasked). `pass`: forwarded; the upstream's `206` to it passes uninspected under every `xngin_fail` mode and agent state, so any client can skip response inspection (`Range: bytes=0-` gets the whole body as one `206`). `fail`: forwarded; the upstream's `206` to it runs the `xngin_fail` policy where it would be held or passes only for its declared length, with `$xngin_error` = `range` (`down` or `oversize` when dead agents or `xngin_res_oversize fail` decide first; 503 under `fail close`; under `fail open` it passes, as under `pass`). A held `200` ignores `Range` in all three; with `proxy_cache` nginx leaves `Range` out of a cacheable request unless `proxy_set_header Range` puts it back, and forwards one at or past `proxy_cache_max_range_offset`, which makes the request uncacheable (see *Hold side effects*). (server, location) |
-| `xngin_var <name> <complex>` | — | repeatable; evaluates an nginx variable/expression per request and ships it as `vars` in both NOTIFYs (e.g. `xngin_var tenant $ssl_client_s_dn;`). In a location without a request step, an async tap evaluates them when the response header is sent and does not keep the values for the rest of the request, except `$request_id`; a third-party variable that generates a new value on each evaluation can differ between the tap and the log, and between the copies of one response |
+| `xngin_var <name> <complex>` | — | repeatable; evaluates an nginx variable/expression per request and ships it as `vars` in both NOTIFYs (e.g. `xngin_var tenant $ssl_client_s_dn;`). For a request that no step inspects (a location without one, or no `xngin_group` line matches), an async tap evaluates them when the response header is sent and does not keep the values for the rest of the request, except `$request_id`; a third-party variable that generates a new value on each evaluation can differ between the tap and the log, and between the copies of one response |
 | `xngin_header_include <name> …` | — | header allowlist for NOTIFY `headers`/`req-headers` KVLs (several names per directive, repeatable; when set, only listed names are sent; a level with its own list replaces the inherited one). The response `headers` KVL always carries `content-encoding` when the response has one, listed or not, and so does the request `headers` KVL under `xngin_body_inspect on` — BODY frames carry the coded body and the agent needs it to decode them; on the response side one added by `add_header` or a filter after xngin is not seen (SPEC §4.1, §4.5). Without body inspection the request `headers` follow the list; `req-headers` in the response NOTIFY always does |
 | `xngin_header_exclude <name> …` | — | header blocklist (several names per directive, repeatable; a level with its own list replaces the inherited one); use to strip `cookie`, `authorization`, etc. before they cross to remote agents. Excluding `content-encoding` does not remove it from the response `headers` KVL when the response has one, nor from the request `headers` KVL under `xngin_body_inspect on`; it removes it from the request `headers` KVL without body inspection, from `req-headers` and from `ja4h-raw` (limits: SPEC §4.1, §4.5) |
-| `xngin_internal on\|off` | on | governs access-phase inspection of subrequests and internal redirects: `on` (default) inspects them like main requests; `off` skips them — prevents double-counting rate-limit decisions on `error_page`/`try_files` hops. Under `off` the main request is inspected, also after a `rewrite` that lets it reach the access phase (`last`, `break` or no flag, at server or location level); skipped are internal redirects of any origin (e.g. `error_page`, a `try_files` fallback, `index`, `X-Accel-Redirect`, a named location, `post_action`, njs `r.internalRedirect()`), also when the new location rewrites the request again, and subrequests (`auth_request`, `mirror`, SSI includes). Under either value a `rewrite … redirect\|permanent` or a rewrite-phase `return` answers before the access phase, so that request is not inspected. `off` assumes the location before the hop already inspected the request: one that reaches an xngin location only through a hop from a location without xngin is never inspected. `xngin_enable` at server level closes that gap only for requests that reach the access phase: an `error_page` hop out of a rewrite-phase `return` still leaves the request uninspected. A skipped hop keeps the response handling of its target location, as under `on`: the same hold eligibility (an `xngin_response on` target holds the response; a `post_action` response is header-only and never held) and `Range` handling per `xngin_res_range`. The main request is told from a hop by a mark set in the post-read phase; a third-party post-read handler that runs before it and ends the phase (returns `NGX_OK`) makes `off` skip rewritten requests too. Subrequest *output* is never response-inspected regardless (see `xngin_response`), and a subrequest's verdict `res-hdr-set`, `res-hdr-unset` and `res-body` apply to no response |
+| `xngin_internal on\|off` | on | governs access-phase inspection of subrequests and internal redirects: `on` (default) inspects them like main requests; `off` skips them — prevents double-counting rate-limit decisions on `error_page`/`try_files` hops. Under `off` the main request is inspected, also after a `rewrite` that lets it reach the access phase (`last`, `break` or no flag, at server or location level); skipped are internal redirects of any origin (e.g. `error_page`, a `try_files` fallback, `index`, `X-Accel-Redirect`, a named location, `post_action`, njs `r.internalRedirect()`), also when the new location rewrites the request again, and subrequests (`auth_request`, `mirror`, SSI includes). Under either value a `rewrite … redirect\|permanent` or a rewrite-phase `return` answers before the access phase, so that request is not inspected. `off` assumes the location before the hop already inspected the request: one that reaches an xngin location only through a hop from a location without xngin is never inspected. The same goes for a request that no `xngin_group` line of the location before the hop matched ([`if=`](#request-group-lines)): the hop's location does not check its own lines, blocking ones without `if=` included. `xngin_enable` at server level closes the first gap, and only for requests that reach the access phase: an `error_page` hop out of a rewrite-phase `return` still leaves the request uninspected. A skipped hop keeps the response handling of its target location, as under `on`: the same hold eligibility (an `xngin_response on` target holds the response; a `post_action` response is header-only and never held) and `Range` handling per `xngin_res_range`. The main request is told from a hop by a mark set in the post-read phase; a third-party post-read handler that runs before it and ends the phase (returns `NGX_OK`) makes `off` skip rewritten requests too. Subrequest *output* is never response-inspected regardless (see `xngin_response`), and a subrequest's verdict `res-hdr-set`, `res-hdr-unset` and `res-body` apply to no response |
 | `xngin_status [json\|prometheus]` | — | installs a status content handler on its location (server, location): the instance-wide group counters, agent gauges and verdict-cache counters, as JSON (no argument or `json`, also this worker's agent conns) or in the Prometheus text format (`prometheus`). See [metrics.md](metrics.md). Usage: `location = /xngin-status { xngin_status; }` |
 
 **`proxy_request_buffering` interaction**: when `xngin_body_inspect` is
-on, the engine performs its own buffered body read (the agent verdict
-must precede upstream delivery, so upstream streaming can't start
-early). `proxy_request_buffering off` therefore doesn't avoid the
-capture buffer on inspected locations — it only takes effect for
-uninspected requests, or after an `allow` releases the body upstream.
+on, the engine performs its own buffered body read for a blocking step
+(the agent verdict must precede upstream delivery, so upstream streaming
+can't start early) and for a request with several steps, async ones too
+(except a declared length over `xngin_body_max` under
+`xngin_body_uninspectable pass`, which it does not read, see
+[Request bodies and several lines](#request-bodies-and-several-lines)).
+`proxy_request_buffering off` therefore doesn't avoid the capture buffer
+there — it only takes effect for uninspected requests, for a request
+whose only step is async (its body is copied as nginx passes it on), or
+after an `allow` releases the body upstream.
 
 **`satisfy any` interaction**: deny/redirect verdicts are finalized by
 the module itself — they do not return 403 to the access-phase checker,
@@ -538,6 +543,160 @@ the general tap counters are the only trace.
   denies included, and stores what it fetches uninspected. Give
   inspected locations a zone or key of their own.
 
+### Request group lines
+
+```nginx
+xngin_group name [mode=blocking|async] [timeout=time]
+                 [fail=open|close] [if=condition] [break];
+```
+
+Context: server, location. The lines inspect requests only under
+`xngin_enable on`. Each line names one `xngin_agent_group`; the
+parameters come in any order. The lines of a level replace all the lines
+of the outer level; inherited lines keep their conditions.
+
+| parameter | default | meaning |
+|---|---|---|
+| `mode=` | `xngin_mode` | `blocking`: the request waits for the verdict. `async`: it does not, and the verdict is only logged |
+| `timeout=` | `xngin_timeout` | 1ms–10m, the wait for the verdict |
+| `fail=` | `xngin_fail` | what happens to the request when a blocking line gets no verdict. No effect on an async line |
+| `if=` | every request | the line is there only for requests for which this value is neither empty nor `0`. The value may join several variables and text; `00` is true |
+| `break` | — | when the line matches, the lines below it are not checked |
+
+How a request gets its lines:
+
+1. The lines are checked from the top, once, before the first agent is
+   asked and before the body is read. A line whose condition is false
+   does not exist for this request. `break` on a line that matches ends
+   the check, after that line; the one exception is a condition nginx
+   could not evaluate, see below.
+2. The lines that match are the chain: they run in their order, `allow`
+   goes on to the next one, `deny` and `redirect` end it. Unlike
+   response lines, several may match, in any mix of groups and modes. A
+   group on two lines that match is asked twice. What a verdict changes
+   in the request changes no condition.
+3. When no line matches, the request passes uninspected, under
+   `fail=close` and with every agent down too: its body is not captured,
+   and the module's own refusals (413 for the body, 494 for the head) do
+   not apply. `$xngin_cache` is `bypass` then, `$xngin_score` is `0`,
+   and `$xngin_action`, `$xngin_reason`, `$xngin_agent` and the `_us`
+   variables are empty. The verdict on a held response still sets action,
+   reason and score.
+4. Some things do not depend on the conditions. The bans an agent pushes
+   (`ban-ip`, `ban-ja4`) bind the groups of all the lines. The response
+   is held or copied as its own lines say, and the effects a hold has on
+   every request stay (*What a condition cannot select* under
+   [Conditions](#conditions)). A response NOTIFY has no `request-id` when
+   no line matched the request. What a verdict in an earlier location
+   did to the response (`res-hdr-set`, `res-hdr-unset`, `res-body`) stays
+   after an internal redirect, also when no line matches in the new one.
+5. The verdict cache (`xngin_cache_key`) works only in a location with
+   one `xngin_group` line, and only for the requests that line matches.
+   With more lines it is off, also when just one of them matches.
+
+**A false condition on a blocking line means no inspection.** The
+condition is a filter, not a boundary: one on a header, a cookie, an
+argument or the method lets the client choose whether it is inspected.
+Where request rules enforce, write the blocking line without `if=`, or
+with a condition the client does not control, such as its address.
+
+#### Conditions on a request
+
+A condition is evaluated as on a response line, see
+[Conditions](#conditions): cached values and captures are put back, and
+several conditions are joined with a `map`. One that nginx cannot
+evaluate for lack of memory runs a blocking line and leaves out an async
+one; its `break` does not count, so the lines below are checked. Without
+memory for the list of the lines that match, the request gets a 500
+(`$xngin_error` `nomem`).
+
+The conditions are evaluated in the access phase, after the rewrite
+rules. What nginx learns later is not there yet:
+
+- `$upstream_*`, `$request_body`, `$sent_http_*` (except
+  `$sent_http_connection` and `$sent_http_keep_alive`, which nginx
+  computes at any time), `$xngin_response_media_type`, and
+  `$xngin_action` and the others a verdict sets are empty or `0`, so a
+  condition on them is false. So are the variables of
+  `auth_request_set`: with `auth_request` built into nginx the module
+  runs first.
+- `$http_range` is empty where a location may hold a response and strips
+  `Range` (`xngin_res_range strip`).
+- `$status` is `000`, which is true.
+
+`$content_length` has its value, empty for a chunked body. In a location
+an internal redirect leads to (`error_page`, `X-Accel-Redirect`) some of
+these variables still have the values of the answer before it, and a
+`mirror` subrequest has the `$request_body` of its main request.
+
+The location a redirect leads to checks its own lines. Under
+`xngin_internal off` it does not, also when no line matched before the
+redirect: such a request passes uninspected, whatever lines the location
+has.
+
+A `map` that something has read earlier in the request (`set`, `if`, a
+server-level `rewrite`) keeps the value it had then. It needs `volatile`
+when its source can change in between, such as `$uri`.
+
+A condition is evaluated for each request of the location, also when it
+turns out false. The cost grows a little with the number of variables in
+the configuration. With `error_log ... debug` (nginx built
+`--with-debug`) each line checked is logged as `true`, `false` or
+`failed`.
+
+#### Request bodies and several lines
+
+With `xngin_body_inspect on` the number of lines that match decides how
+the body is read:
+
+- **One line matches**: as in a location with one line. The agent gets
+  the body while it is uploaded. An async line does not hold the upload
+  back: under `proxy_request_buffering off` the upstream gets each part
+  as it comes.
+- **Several lines match**, async ones too: the module reads the whole
+  body before the first step, so the upload is not passed on early. Each
+  agent that is asked gets the body, or the first `xngin_body_max` bytes
+  of one sent without a length under `xngin_body_uninspectable pass`.
+- **Several lines match, and the declared length is over
+  `xngin_body_max` under `xngin_body_uninspectable pass`**: the module
+  does not read the body. Each agent that is asked gets a NOTIFY without
+  a body, flagged `body-truncated`, and the upload goes to the upstream
+  once the blocking lines have allowed it. A body the blocking line alone
+  would have denied for its first bytes can pass then.
+
+So under `pass` a second line weakens the body inspection of the
+requests it matches. Do not put a line whose condition the client
+controls next to a blocking line.
+
+Under the default `xngin_body_uninspectable deny` a body over the limit
+is refused with 413 whatever the mode of the lines that match, see that
+directive.
+
+`client_body_buffer_size` is raised to `xngin_body_max` for the whole
+location, whatever matches.
+
+#### Checks of request lines at load
+
+Errors:
+
+- an unknown parameter, an empty or repeated `if=`, a repeated `break`.
+  `mode=`, `timeout=` and `fail=` may repeat, the last one counts;
+- an unknown group in a line in use, also when its condition is never
+  true;
+- `if=` on the first `xngin_group` where that line also names the group
+  of the responses: there is no `xngin_response_group`, and
+  `xngin_response async`, or `on` with `xngin_enable on`, is in effect.
+  It is not clear whether the condition is meant for the responses too,
+  so the message asks for an `xngin_response_group`. A server is checked
+  as well, even if each of its locations has such a line: a request that
+  comes to no location uses the server's.
+
+Warning: `never matches`, for a line after one that has `break` and no
+`if=`, on the level that writes them.
+
+Copies of the requests and responses of some clients:
+[examples.md §18](examples.md#18-copying-the-traffic-of-some-clients).
+
 ### Response group lines
 
 ```nginx
@@ -649,8 +808,11 @@ nearest level decides:
 | `xngin_response_group "";` | drops the inherited lines: the first `xngin_group` gets the responses again, as `xngin_response` says. It must be the only line of its level |
 
 Without a line, the first `xngin_group` gets the responses with
-`xngin_timeout`, `xngin_fail` and `xngin_tap_timeout`; the `timeout=`,
-`fail=` and `mode=` of the `xngin_group` line are for requests only.
+`xngin_timeout`, `xngin_fail` and `xngin_tap_timeout`, whichever
+`xngin_group` lines the request matched; the `timeout=`, `fail=` and
+`mode=` of the `xngin_group` line are for requests only. That line must
+have no `if=` then, see
+[Checks of request lines at load](#checks-of-request-lines-at-load).
 
 A blocking line where `xngin_enable on` or `xngin_group` is missing is
 not in effect: it takes no response, and its `break` does not keep the
@@ -900,7 +1062,7 @@ follows the default server, which does not set it.
 | `$xngin_action` | allow / deny / redirect (empty for a missing or unknown action) |
 | `$xngin_score` | agent score (int) |
 | `$xngin_reason` | agent reason string |
-| `$xngin_error` | timeout / down / proto / head-oversize (a request NOTIFY over the agent's `max-frame-size`, whatever `xngin_head_uninspectable` did with it, a trim that fit included) / oversize (hold: over `xngin_res_body_max` under `xngin_res_oversize fail`) / range (hold: the upstream's `206` to the client's `Range` under `xngin_res_range fail`) / repl (a response replacement body over `xngin_res_body_max`, or no memory for it) / repl-too-big, repl-alloc (a request replacement body over `xngin_body_max`, or no memory for it; `repl` when a completed one cannot be put in place: the body was not captured, or no memory to swap it in) / error (no memory to apply a response verdict or to hold a response) (empty when clean). A streamed deny page that fails names its cause the same way: `timeout`, `down`, `proto`, and `repl-too-big`/`repl-alloc` for a request page or `repl` for a response page over its cap or out of memory. After an internal redirect (`error_page`, `try_files`) it keeps the error of the step before the hop, unless the new location's own step sets one; the other `$xngin_*` variables read the new location alone |
+| `$xngin_error` | timeout / down / proto / head-oversize (a request NOTIFY over the agent's `max-frame-size`, whatever `xngin_head_uninspectable` did with it, a trim that fit included) / oversize (hold: over `xngin_res_body_max` under `xngin_res_oversize fail`) / range (hold: the upstream's `206` to the client's `Range` under `xngin_res_range fail`) / repl (a response replacement body over `xngin_res_body_max`, or no memory for it) / repl-too-big, repl-alloc (a request replacement body over `xngin_body_max`, or no memory for it; `repl` when a completed one cannot be put in place: the body was not captured, or no memory to swap it in) / error (no memory to apply a response verdict or to hold a response) / nomem (no memory for a request verdict's changes to the request, a cached deny or the list of the `xngin_group` lines that match) (empty when clean). A streamed deny page that fails names its cause the same way: `timeout`, `down`, `proto`, and `repl-too-big`/`repl-alloc` for a request page or `repl` for a response page over its cap or out of memory. After an internal redirect (`error_page`, `try_files`) it keeps the error of the step before the hop, unless the new location's own step sets one; the other `$xngin_*` variables read the new location alone |
 | `$xngin_agent_rtt_us` | engine↔agent round-trip, microseconds |
 | `$xngin_encode_us` | engine CPU: NOTIFY/BODY encode + queue, microseconds |
 | `$xngin_syscall_us` | time inside agent-conn send/recv calls (incl. TLS record I/O), microseconds |
@@ -1029,8 +1191,8 @@ advertises it unless both `xngin_ip_bans` and `xngin_ja4_bans` are
 
 | op | fields | effect |
 |---|---|---|
-| `ban-ip` | `ip`, `ttl` (s, default 300, max 86400) | requests are rejected with 403 — but only in locations whose `xngin_group` chain includes the pushing group. `ip` is a bare IPv4 or IPv6 address in text (STR), or an IPV4/IPV6 value; `::ffff:1.2.3.4` bans 1.2.3.4 |
-| `ban-ja4` | `ja4`, `ttl` | TLS ClientHello carrying the JA4 is aborted — only on servers whose locations use the pushing group, picked by the hello's SNI, and only on `listen` addresses whose default server sets at least one xngin TLS directive (`xngin_tls_inspect`, `xngin_h2_inspect` or `xngin_tls_deny`) — the server the ban binds needs none of them itself; see [TLS directives on vhosts](#tls-directives-on-vhosts) |
+| `ban-ip` | `ip`, `ttl` (s, default 300, max 86400) | requests are rejected with 403 — but only in locations with an `xngin_group` line of the pushing group, whatever the conditions of the lines say. `ip` is a bare IPv4 or IPv6 address in text (STR), or an IPV4/IPV6 value; `::ffff:1.2.3.4` bans 1.2.3.4 |
+| `ban-ja4` | `ja4`, `ttl` | TLS ClientHello carrying the JA4 is aborted — only on servers whose locations use the pushing group (whatever the conditions of their lines say), picked by the hello's SNI, and only on `listen` addresses whose default server sets at least one xngin TLS directive (`xngin_tls_inspect`, `xngin_h2_inspect` or `xngin_tls_deny`) — the server the ban binds needs none of them itself; see [TLS directives on vhosts](#tls-directives-on-vhosts) |
 | `cache-drop` | `key` | evicts the verdict-cache entry for the raw `xngin_cache_key` value — only when the entry was stored by the pushing group |
 | `peer-down` | `upstream`, `server`, `ttl` (s, default 30, max 86400) | takes one server of an nginx upstream out of rotation for `ttl` seconds, in every worker — only for an upstream the pushing group lists in `upstream_control`. `server` is the server's text as written in the `upstream{}` block (`app1:8080`) or the address it resolved to (`10.0.0.5:8080`); primary and `backup` servers both qualify. Each spelling takes its own mark, and the server stays down while any mark names it. A server that is `down` in the configuration is never marked |
 | `peer-up` | `upstream`, `server` | lifts every mark that names one of the servers `server` names, under either spelling. A server with no mark is left as it is (no error, no drop) |

@@ -159,8 +159,12 @@ python3 -m pytest test/cases -q
   zero-copy BODY pkt still queued when its request ends), `h2fp_block`
   (a non-empty fragment of a first h2 header block split into
   CONTINUATIONs), `resp_cond` (the `if=` conditions of the
-  `xngin_response_group` lines: the copy of the variables made before
-  the first one of a response, then each evaluation), `resp_state` (the
+  `xngin_group` and the `xngin_response_group` lines: the copy of the
+  variables made before the first one of a request or a response, then
+  each evaluation; a request's hits come before its response's),
+  `req_steps` (the list of the `xngin_group` lines that match a request,
+  where a line has `if=` or `break`: at the first match, answered 500),
+  `resp_state` (the
   module's state of a response: the request ctx when the header filter
   of a location that may hold makes it, then, where a second async group
   matches, the list of the lines after the first, then the ctx of each
@@ -1031,9 +1035,24 @@ python3 -m pytest test/cases -q
   other tap of the list. `resp_abort`, where an ABORT that cannot be sent
   does close the conn at once, pops from the head and does not depend on
   it.
+- `ctx->run` against `ctx->steps`: `run` holds the steps of this
+  request, and everything that walks the chain or asks "the only step?",
+  "the last one?" reads it. It is `lcf->steps` itself where no line has
+  `if=` or `break` (`lcf->steps_select` unset), else copies of the lines
+  that match (`ngx_http_xngin_step_select`, once per ctx). NULL: the ctx
+  has no chain and `cur_step` must not be reached, because no line
+  matches (or their list got no memory), or the ctx was made for a ban,
+  a tap, a hop `xngin_internal off` skips, the header filter or a
+  response stream. So never read it as "no line matched". `ctx->steps`
+  only tells that the request left the location (`ctx_moved`): compare
+  it, never walk it. By the configured lines on purpose: the
+  verdict cache (`lcf->steps->nelts == 1`), the bans (`lcf->groups`),
+  `group->blocking` and the implicit response group (`lcf->group`). A
+  level without lines of its own shares its parent's array: a flag per
+  location goes into the lcf, not into the steps.
 - A condition is evaluated ahead of other readers of the same variables:
   nginx caches what it evaluates and a regex `map` overwrites `$1`. Save
-  the variables once per response and restore them after every
+  the variables once per request or response and restore them after every
   evaluation (`ngx_http_xngin_cond_eval`), also between two lines. A
   test `map` over the response needs `volatile`, or one early read pins
   the value it had before the response.
