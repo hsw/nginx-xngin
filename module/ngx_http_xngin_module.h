@@ -1305,6 +1305,8 @@ typedef struct {
     ngx_msec_t                timeout;   /* NGX_CONF_UNSET_MSEC: inherit */
     ngx_uint_t                fail;      /* NGX_CONF_UNSET_UINT: inherit */
     ngx_uint_t                mode;      /* NGX_CONF_UNSET_UINT: inherit */
+    ngx_http_complex_value_t *cond;      /* if=; NULL: every request */
+    ngx_uint_t                brk;       /* break */
 } ngx_http_xngin_step_t;
 
 /* one `xngin_response_group name [params]` line as written.  A level
@@ -1336,6 +1338,8 @@ typedef struct {
     ngx_str_t                 group_name;
     ngx_http_xngin_group_t   *group;
     ngx_array_t              *steps;       /* ngx_http_xngin_step_t */
+    ngx_uint_t                steps_select; /* a line of steps has if= or
+                                              break */
     ngx_array_t              *groups;      /* ngx_http_xngin_group_t* —
                                               every group the steps can
                                               reach; scopes CONTROL bans */

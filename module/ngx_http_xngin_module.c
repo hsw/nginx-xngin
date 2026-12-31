@@ -744,6 +744,38 @@ ngx_http_xngin_check_resp_lines(ngx_conf_t *cf, ngx_array_t *lines,
 }
 
 
+/* the xngin_group lines of this level.  Sets conf->steps_select if one
+   has if= or break.  `here`: they are written on this level, warn about
+   those that can never match */
+static void
+ngx_http_xngin_check_steps(ngx_conf_t *cf, ngx_http_xngin_loc_conf_t *conf,
+    ngx_uint_t here)
+{
+    ngx_uint_t              i, dead;
+    ngx_http_xngin_step_t  *st;
+
+    st = conf->steps->elts;
+    dead = 0;               /* a "break" without a condition was seen */
+
+    for (i = 0; i < conf->steps->nelts; i++) {
+        if (dead && here) {
+            ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
+                               "xngin: \"xngin_group %V\" never matches: "
+                               "a line before it ends the check of every "
+                               "request", &st[i].group_name);
+        }
+
+        if (st[i].cond != NULL || st[i].brk) {
+            conf->steps_select = 1;
+        }
+
+        if (st[i].cond == NULL && st[i].brk) {
+            dead = 1;
+        }
+    }
+}
+
+
 /* the group an xngin_group or xngin_response_group line names, with the
    resolver of this level */
 static ngx_http_xngin_group_t *
@@ -844,6 +876,7 @@ ngx_http_xngin_merge_resp_lines(ngx_conf_t *cf,
     ngx_str_t                   *idle;
     ngx_uint_t                   i, n, mode, here, own_mode, first, idle_on;
     ngx_http_core_loc_conf_t    *clcf;
+    ngx_http_xngin_step_t       *st;
     ngx_http_xngin_group_t      *g;
     ngx_http_xngin_resp_conf_t  *rc, dflt;
 
@@ -928,6 +961,20 @@ ngx_http_xngin_merge_resp_lines(ngx_conf_t *cf,
                 continue;
             }
 
+            /* it is not clear whether the condition of a request line is
+               meant for the responses too */
+            st = conf->steps->elts;
+            if (st[0].cond != NULL) {
+                ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                                   "xngin: \"xngin_response\" without "
+                                   "\"xngin_response_group\" takes the group "
+                                   "of the first \"xngin_group\", but "
+                                   "\"xngin_group %V\" has \"if=\": add an "
+                                   "\"xngin_response_group\"",
+                                   &st[0].group_name);
+                return NGX_CONF_ERROR;
+            }
+
         } else {
             g = ngx_http_xngin_conf_group(cf, mmcf, &rc[i].group_name);
             if (g == NULL) {
@@ -1000,10 +1047,12 @@ ngx_http_xngin_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
     ngx_http_xngin_loc_conf_t  *conf = child;
     ngx_http_xngin_main_conf_t *mmcf;
     ngx_http_core_loc_conf_t   *clcf;
-    ngx_uint_t                  resp_here, tap;
+    ngx_uint_t                  resp_here, steps_here, tap;
 
-    /* before the merge: was xngin_response written on this level */
+    /* before the merge: were xngin_response and xngin_group written on
+       this level */
     resp_here = (conf->response != NGX_CONF_UNSET_UINT);
+    steps_here = (conf->steps != NGX_CONF_UNSET_PTR);
 
     ngx_conf_merge_value(conf->enable, prev->enable, 0);
     ngx_conf_merge_str_value(conf->group_name, prev->group_name, "");
@@ -1037,6 +1086,10 @@ ngx_http_xngin_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
     ngx_conf_merge_ptr_value(conf->hdr_exclude, prev->hdr_exclude, NULL);
     ngx_conf_merge_value(conf->internal_req, prev->internal_req, 1);
     ngx_conf_merge_ptr_value(conf->steps, prev->steps, NULL);
+
+    if (conf->steps != NULL) {
+        ngx_http_xngin_check_steps(cf, conf, steps_here);
+    }
 
     /* resolve group names → group pointers */
     mmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_xngin_module);
@@ -2051,8 +2104,52 @@ ngx_http_xngin_param_mode(ngx_str_t *value)
 }
 
 
+/* "if=condition" of a group line */
+static char *
+ngx_http_xngin_param_if(ngx_conf_t *cf, ngx_str_t *value,
+    ngx_http_complex_value_t **cond)
+{
+    ngx_str_t                          s;
+    ngx_http_compile_complex_value_t   ccv;
+
+    s.data = value->data + (sizeof("if=") - 1);
+    s.len = value->len - (sizeof("if=") - 1);
+    if (s.len == 0) {
+        return "has an empty \"if=\"";
+    }
+
+    *cond = ngx_palloc(cf->pool, sizeof(ngx_http_complex_value_t));
+    if (*cond == NULL) {
+        return NGX_CONF_ERROR;
+    }
+
+    ngx_memzero(&ccv, sizeof(ngx_http_compile_complex_value_t));
+    ccv.cf = cf;
+    ccv.value = &s;
+    ccv.complex_value = *cond;
+
+    if (ngx_http_compile_complex_value(&ccv) != NGX_OK) {
+        return NGX_CONF_ERROR;
+    }
+
+    return NGX_CONF_OK;
+}
+
+
+static char *
+ngx_http_xngin_param_duplicate(ngx_conf_t *cf, ngx_command_t *cmd,
+    ngx_str_t *value)
+{
+    ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                       "xngin: duplicate parameter \"%V\" of \"%V\"",
+                       value, &cmd->name);
+    return NGX_CONF_ERROR;
+}
+
+
 /* xngin_group name [timeout=T] [fail=open|close] [mode=blocking|async]
-   — repeatable: each line is one sequential step */
+   [if=condition] [break] — repeatable: each line is one sequential
+   step */
 static char *
 ngx_http_xngin_group_set(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 {
@@ -2060,6 +2157,7 @@ ngx_http_xngin_group_set(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     ngx_str_t                 *value = cf->args->elts;
     ngx_http_xngin_step_t     *st;
     ngx_uint_t                 i;
+    char                      *rv;
 
     if (lcf->steps == NULL || lcf->steps == NGX_CONF_UNSET_PTR) {
         lcf->steps = ngx_array_create(cf->pool, 2,
@@ -2096,6 +2194,19 @@ ngx_http_xngin_group_set(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
             if (st->mode == NGX_CONF_UNSET_UINT) {
                 return "expected mode=blocking|async";
             }
+        } else if (ngx_strncmp(value[i].data, "if=", 3) == 0) {
+            if (st->cond != NULL) {
+                return ngx_http_xngin_param_duplicate(cf, cmd, &value[i]);
+            }
+            rv = ngx_http_xngin_param_if(cf, &value[i], &st->cond);
+            if (rv != NGX_CONF_OK) {
+                return rv;
+            }
+        } else if (ngx_strcmp(value[i].data, "break") == 0) {
+            if (st->brk) {
+                return ngx_http_xngin_param_duplicate(cf, cmd, &value[i]);
+            }
+            st->brk = 1;
         } else {
             return "invalid step parameter";
         }
@@ -2157,12 +2268,11 @@ ngx_http_xngin_response_set(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 static char *
 ngx_http_xngin_resp_group_set(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 {
-    ngx_http_xngin_loc_conf_t         *lcf = conf;
-    ngx_str_t                         *value = cf->args->elts;
-    ngx_http_xngin_resp_conf_t        *rc;
-    ngx_http_compile_complex_value_t   ccv;
-    ngx_str_t                          s;
-    ngx_uint_t                         i;
+    ngx_http_xngin_loc_conf_t   *lcf = conf;
+    ngx_str_t                   *value = cf->args->elts;
+    ngx_http_xngin_resp_conf_t  *rc;
+    ngx_uint_t                   i;
+    char                        *rv;
 
     if (lcf->resp_conf != NULL
         && (value[1].len == 0 || lcf->resp_conf->nelts == 0))
@@ -2200,7 +2310,7 @@ ngx_http_xngin_resp_group_set(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     for (i = 2; i < cf->args->nelts; i++) {
         if (ngx_strncmp(value[i].data, "timeout=", 8) == 0) {
             if (rc->timeout != NGX_CONF_UNSET_MSEC) {
-                goto duplicate;
+                return ngx_http_xngin_param_duplicate(cf, cmd, &value[i]);
             }
             rc->timeout = ngx_http_xngin_param_timeout(&value[i]);
             if (rc->timeout == 0) {
@@ -2209,7 +2319,7 @@ ngx_http_xngin_resp_group_set(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 
         } else if (ngx_strncmp(value[i].data, "fail=", 5) == 0) {
             if (rc->fail != NGX_CONF_UNSET_UINT) {
-                goto duplicate;
+                return ngx_http_xngin_param_duplicate(cf, cmd, &value[i]);
             }
             rc->fail = ngx_http_xngin_param_fail(&value[i]);
             if (rc->fail == NGX_CONF_UNSET_UINT) {
@@ -2218,7 +2328,7 @@ ngx_http_xngin_resp_group_set(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 
         } else if (ngx_strncmp(value[i].data, "mode=", 5) == 0) {
             if (rc->mode != NGX_CONF_UNSET_UINT) {
-                goto duplicate;
+                return ngx_http_xngin_param_duplicate(cf, cmd, &value[i]);
             }
             rc->mode = ngx_http_xngin_param_mode(&value[i]);
             if (rc->mode == NGX_CONF_UNSET_UINT) {
@@ -2227,31 +2337,16 @@ ngx_http_xngin_resp_group_set(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 
         } else if (ngx_strncmp(value[i].data, "if=", 3) == 0) {
             if (rc->cond != NULL) {
-                goto duplicate;
+                return ngx_http_xngin_param_duplicate(cf, cmd, &value[i]);
             }
-            s.data = value[i].data + 3;
-            s.len = value[i].len - 3;
-            if (s.len == 0) {
-                return "has an empty \"if=\"";
-            }
-
-            rc->cond = ngx_palloc(cf->pool, sizeof(ngx_http_complex_value_t));
-            if (rc->cond == NULL) {
-                return NGX_CONF_ERROR;
-            }
-
-            ngx_memzero(&ccv, sizeof(ngx_http_compile_complex_value_t));
-            ccv.cf = cf;
-            ccv.value = &s;
-            ccv.complex_value = rc->cond;
-
-            if (ngx_http_compile_complex_value(&ccv) != NGX_OK) {
-                return NGX_CONF_ERROR;
+            rv = ngx_http_xngin_param_if(cf, &value[i], &rc->cond);
+            if (rv != NGX_CONF_OK) {
+                return rv;
             }
 
         } else if (ngx_strcmp(value[i].data, "break") == 0) {
             if (rc->brk) {
-                goto duplicate;
+                return ngx_http_xngin_param_duplicate(cf, cmd, &value[i]);
             }
             rc->brk = 1;
 
@@ -2268,13 +2363,6 @@ ngx_http_xngin_resp_group_set(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     }
 
     return ngx_http_xngin_resp_off_check(cf, lcf);
-
-duplicate:
-
-    ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
-                       "xngin: duplicate parameter \"%V\" of "
-                       "\"xngin_response_group\"", &value[i]);
-    return NGX_CONF_ERROR;
 }
 
 
