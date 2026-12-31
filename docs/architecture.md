@@ -38,9 +38,10 @@ client ──► nginx worker ──► [access phase] ngx_http_xngin_module
 - **Response filters** (`ngx_http_xngin_resp.c`) — a top header/body
   filter pair. Verdict-time `res-hdr-*`/`res-body` ops rewrite
   `headers_out` and substitute the body inline. The header filter
-  picks the `xngin_response_group` line the response goes to (the first
-  whose `if=` holds, `ngx_http_xngin_resp_select`); group, mode, timeout
-  and fail policy come from it. With
+  picks the `xngin_response_group` lines the response goes to
+  (`ngx_http_xngin_resp_select`): the first whose `if=` holds, and after
+  an async one the first such async line of each further group; group,
+  mode, timeout and fail policy come from the line. With
   `xngin_response on` the header filter instead *holds* the response:
   it returns `NGX_OK` without calling the next filter, sets our bit in
   `r->buffered` (so `ngx_http_finalize_request` diverts into
@@ -54,24 +55,28 @@ client ──► nginx worker ──► [access phase] ngx_http_xngin_module
   `xngin_fail` policy. With `xngin_response async` the filters hold
   nothing: the header filter sends an `ASYNC` NOTIFY and the first
   `xngin_res_body_max` bytes go out as BODY frames while every buffer
-  passes on unchanged (SPEC §4.5.1). For a buffered body from a live
-  upstream (`u->pipe->input_ctx == r`: proxy, fastcgi, uwsgi, scgi)
+  passes on unchanged (SPEC §4.5.1). Each group that takes the response
+  has a tap of its own on the request ctx's list `ctx->taps`, with its
+  own conn, stream, timer and staging buffer. For a buffered body from a
+  live upstream (`u->pipe->input_ctx == r`: proxy, fastcgi, uwsgi, scgi)
   `tap_open` wraps `u->input_filter_init`; that wrapper calls the
   original and then wraps the final `u->pipe->input_filter`, so the
   copy runs on the bytes nginx reads from the upstream, before any
   cache or temp-file write, at upstream pace. Both wrappers find their
-  hook by walking `r->pool->cleanup`, never `r->ctx`, and `tap_unhook`
-  puts the originals back when the tap ends. The pipe wrapper ends the
-  tap `LAST` once the upstream body ends (`upstream_done`,
-  `p->length` 0, or `upstream_eof` without `upstream_error` at
-  `p->length` -1, nginx's own test for a complete close-delimited
-  body), and `ABORT` when the original filter fails (nginx then aborts
-  the fetch without setting `upstream_error`); the body filter only
-  watches for `last_buf` (an end the wrapper did not see). The hook goes in only while the response
-  headers carry the upstream's `Content-Length` and
-  `Content-Encoding` (`tap_entity_same`): a filter module above
-  xngin's that changes either keeps the copy in the body filter.
-  Other responses are copied in the body filter.
+  hook by walking `r->pool->cleanup`, never `r->ctx`. One hook feeds
+  all taps of the response: the original filter runs once, then each tap
+  copies the new bytes, and `tap_unhook` puts the originals back when
+  the last tap ends. The pipe wrapper ends a tap `LAST` once the
+  upstream body ends (`upstream_done`, `p->length` 0, or `upstream_eof`
+  without `upstream_error` at `p->length` -1, nginx's own test for a
+  complete close-delimited body), and `ABORT` when the original filter
+  fails (nginx then aborts the fetch without setting `upstream_error`);
+  the body filter only watches for `last_buf` (an end the wrapper did
+  not see). The hook goes in only while the response headers carry the
+  upstream's `Content-Length` and `Content-Encoding`
+  (`tap_entity_same`): a filter module above xngin's that changes either
+  keeps the copy in the body filter. Other responses are copied in the
+  body filter.
 - **Verdict cache** (`ngx_http_xngin_cache.c`) — optional shm zone
   (`xngin_cache_zone`) rbtree + LRU queue keyed by an engine-side
   `xngin_cache_key` template; agents opt a verdict in with `cache-ttl`.

@@ -150,12 +150,16 @@ Traceback (most recent call last)
   `(?m)`, `(?x)`, `(?-u)`. `--re-icase` makes every line
   case-insensitive; a line's own `(?-i)` wins.
 
-A process runs one list. Each response (tapped or held) goes to one
-`xngin_response_group`, and to one conn of it, so two agents would each
-see only part of the traffic. To
-search phrases and regexes together, write the phrases as regexes
-(escape `.`, `(`, `[` and the like). Use `--re-file` with `(?i)` for non-ASCII case folding, or for
-a list where only some lines ignore case.
+A process runs one list. A group sends a response, tapped or held, to
+one of its agents, so two agents in one group would each see only part
+of the traffic. To search tapped responses with two lists, run two
+agents, each in a group of its own, with an `async`
+`xngin_response_group` line for each group: every group gets its own copy
+([docs/examples.md §17](../../../../docs/examples.md#17-one-response-to-several-agents)).
+A held response goes to one group only. To search phrases and regexes
+in one agent, write the phrases as regexes (escape `.`, `(`, `[` and the
+like). Use `--re-file` with `(?i)` for non-ASCII case folding, or for a
+list where only some lines ignore case.
 
 The body arrives in pieces (BODY frames, then decoder output). A phrase
 split across pieces is always found. A regex is matched against each

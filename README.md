@@ -88,7 +88,8 @@ or a FoxIO nginx patch (JA4T).
   responses and their agent by condition (`if=`: media type, status,
   client address, a sample), each with its own mode, timeout and fail
   policy. `xngin_response async` copies the first
-  `xngin_res_body_max` bytes to the agent instead, without holding the
+  `xngin_res_body_max` bytes to the agent instead, or a copy each to
+  several agents that do not affect one another, without holding the
   response or changing anything the client gets (best effort: shed when
   the agent has no room; a location that can also hold still drops the
   client's `Range` and 103 Early Hints). A buffered proxied body

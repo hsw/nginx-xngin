@@ -867,7 +867,7 @@ Notes:
   parameter, in lower case. A response whose type the `map` does not
   list, or without a Content-Type, gets the `default` and passes
   untapped; leave out `if=` to tap every type, as `/files/` above does.
-  More conditions, and several agents in one location: §16.
+  More conditions: §16. A copy for each of several agents: §17.
 - The module never reads a file for the tap. A buffered proxied body
   (a `proxy_cache` miss and a body that spills to a temp file
   included) is copied as nginx reads it from the upstream. With
@@ -1063,7 +1063,10 @@ http {
 
 The log line carries `tap=done`, `tap=trunc_queue`, `tap=dropped`,
 `tap=aborted`, … per response (`tap=-` without a tap), so truncation and
-drops can be counted by host or URI from the logs.
+drops can be counted by host or URI from the logs. In a location whose
+`async` lines name several groups the value is a list of `group:outcome`
+(§17). The list has spaces: quote it in the format then,
+`tap="$xngin_tap"`.
 
 Scrape config (one target per nginx instance; any worker answers for
 all):
@@ -1228,10 +1231,11 @@ marks. Details: [config-reference.md](config-reference.md#taking-a-backend-down-
 ## 16. Choosing which agent gets a response
 
 `xngin_response_group` is repeatable, and each line can have a
-condition. A response goes to the first line whose `if=` is neither
-empty nor `0`. Here text for one client network is held for a scan by
-`leaks`, and `audit` gets a copy of every other 5xx and of a tenth of
-the other text responses; everything else reaches no agent.
+condition, which holds when the value of `if=` is neither empty nor `0`.
+The lines are checked from the top. Here text for one client network is
+held for a scan by `leaks`, and `audit` gets a copy of every other 5xx
+and of a tenth of the other text responses; everything else reaches no
+agent.
 
 ```nginx
 http {
@@ -1312,9 +1316,9 @@ What goes where in `/`:
 | other text to anyone else | `audit`, a copy, for a tenth of the requests |
 | the rest | no agent |
 
-- The first line needs `break`, since a line of another group follows.
-  The two `audit` lines name one group and need none: a response both
-  conditions hold for is copied once.
+- The first line needs `break`: it holds the response, and a line of
+  another group follows. The two `audit` lines name one group and need
+  none: a response both conditions hold for is copied once.
 - `xngin_response` is not set in the server: every line has its own
   `mode=`. `xngin_response off` still ends them all in `/static/`.
 - `$sampled_text` takes a tenth of the requests, not of the clients. Use
@@ -1324,3 +1328,90 @@ What goes where in `/`:
 - The rules, the inheritance and the reason for `volatile`: *Response
   group lines* in the
   [config reference](config-reference.md#response-group-lines).
+
+## 17. One response to several agents
+
+Each group with an `async` line whose condition holds gets its own copy
+of the response. Here `leaks` searches text for leaked data (§11), `crs`
+runs the response rules of the CRS and only logs what they find (§9,
+with `SecResponseBodyAccess On`), and `audit` gets every 5xx and the
+responses to a tenth of the requests.
+
+```nginx
+http {
+    xngin_agent_group leaks { server unix:/run/xngin/leak.sock; }
+    xngin_agent_group crs   { server unix:/run/xngin/crs.sock; }
+    xngin_agent_group audit { server unix:/run/xngin/audit.sock; }
+
+    # `volatile`: both belong to the response
+    map $xngin_response_media_type $is_text {
+        volatile;
+        default           0;
+        ~^text/           1;
+        application/json  1;
+    }
+    map $status $is_5xx {
+        volatile;
+        default  0;
+        ~^5      1;
+    }
+
+    split_clients $request_id $in_sample {
+        10%  1;
+        *    0;
+    }
+
+    log_format copies '$request_id "$request" $status tap="$xngin_tap"';
+
+    server {
+        xngin_response_group leaks mode=async if=$is_text;
+        xngin_response_group crs   mode=async if=$is_text timeout=30s;
+        xngin_response_group audit mode=async if=$is_5xx;
+        xngin_response_group audit mode=async if=$in_sample;
+
+        xngin_res_body_max 256k;                # for every copy
+        xngin_var rid $request_id;              # the same id for every agent
+        access_log /var/log/nginx/copies.log copies;
+
+        location / {
+            proxy_pass http://backend;
+        }
+
+        location /reports/ {                    # a 5xx to audit alone
+            xngin_response_group audit mode=async if=$is_5xx break;
+            xngin_response_group leaks mode=async;
+            proxy_pass http://backend;
+        }
+    }
+}
+```
+
+What the log shows when every copy is complete:
+
+| response | `/` | `/reports/` |
+|---|---|---|
+| text, 200 | `leaks:done, crs:done` | `leaks:done` |
+| text, 503 | `leaks:done, crs:done, audit:done` | `audit:done` |
+| an image, 200 | `-` | `leaks:done` |
+| an image, 503 | `audit:done` | `audit:done` |
+
+In `/`, a request in the sample has `audit:done` in the first and third row
+too.
+
+- The copies do not depend on each other. While the `leaks` agent is
+  down, a text 503 in `/` logs `leaks:dropped, crs:done, audit:done`,
+  and the client gets the response as always.
+- No line needs `break` here: lines of different groups may follow each
+  other when all of them are `async`. In `/reports/` it keeps a 5xx from
+  `leaks`.
+- `audit` gets one copy of a 5xx that is in the sample too: a group
+  takes a response by its first line that matches.
+- Each copy costs worker CPU time, memory and traffic: a text 503 goes
+  to three agents, up to 256 KB to each. Name a group only for the
+  responses its agent reads.
+- `$request_id` is the same in the log and in the `rid` variable of
+  every copy, for an agent that records it. leak_watch and crs_waf do
+  not: their records of one request share the `unique_id`, and only
+  where a request step ran (`xngin_enable on` and `xngin_group`).
+- The limits and the counters are per group: *Several copies* in the
+  [config reference](config-reference.md#several-copies).

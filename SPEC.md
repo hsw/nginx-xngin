@@ -651,23 +651,23 @@ own stream, in one of two modes:
 
 Both upstream-proxied and nginx-generated (local) responses are covered.
 Not covered: the module's own answers (deny, redirect, fail-close, IP ban
-403, cached deny, 413 for an over-cap request body, 494 for a request
-head over the agent's frame cap under `xngin_head_uninspectable`) and the page an
-`error_page` hop serves for them; responses whose body a request VERDICT
+403, cached deny, 413 for an over-cap request body, 494 for a request head
+over the agent's frame cap under `xngin_head_uninspectable`) and the page
+an `error_page` hop serves for them; responses whose body a request VERDICT
 replaced (`res-body`, `body-stream`); responses without a body (HEAD, 1xx,
 204, 304); responses assembled by the `slice` module; responses no
-`xngin_response_group` line takes. Each line may have a condition
-(`if=`), and a response goes to the group of the first line whose
-condition holds: one response, one `http-response` stream. Without
-conditions every response is taken. Main request only —
-subrequest output (SSI includes, addition-module bodies, `mirror`
-subrequests) passes to the client unseen, and the agent sees the pre-SSI
-template. Whether subrequests are inspected at the *request* (access)
-phase is governed by `xngin_internal` (default on). A subrequest's
-request VERDICT mutates no response headers or body: its
-`res-hdr-set`, `res-hdr-unset` and `res-body` apply neither to the
-subrequest's output nor to the main response (an `auth_request` agent
-cannot add `WWW-Authenticate` to the `401` this way).
+`xngin_response_group` line takes. Each line may have a condition (`if=`).
+A held response goes to one group: one `http-response` stream. A tapped one
+goes to every group with an async line that takes it, one `http-response`
+stream to each (§4.5.1). Without conditions every response is taken. Main
+request only — subrequest output (SSI includes, addition-module bodies,
+`mirror` subrequests) passes to the client unseen, and the agent sees the
+pre-SSI template. Whether subrequests are inspected at the *request*
+(access) phase is governed by `xngin_internal` (default on). A subrequest's
+request VERDICT mutates no response headers or body: its `res-hdr-set`,
+`res-hdr-unset` and `res-body` apply neither to the subrequest's output nor
+to the main response (an `auth_request` agent cannot add `WWW-Authenticate`
+to the `401` this way).
 
 With a response cache (`proxy_cache` and the like) hold inspects a
 response when it is fetched and again every cached body it serves and
@@ -842,6 +842,11 @@ carries (its `res-hdr-set`/`res-hdr-unset` still apply). A missing
 `action` is no `deny 500` here, unlike on the request stream (§4.3).
 
 #### 4.5.1 Async response tap (`xngin_response async`)
+
+Several agent groups may tap one response. Each group then has a stream
+of its own, on a conn of its own, with its own NOTIFY, BODY frames and
+end. The streams are independent, nothing in one tells of the others,
+and this section describes each of them.
 
 The engine sends the NOTIFY with `ASYNC` (+`HAS_BODY` unless the response
 declares an empty body) once the response headers have passed nginx's

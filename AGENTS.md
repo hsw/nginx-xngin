@@ -228,7 +228,9 @@ python3 -m pytest test/cases -q
   directive. Stock nginx can't even accept client connections after a
   single-process reload ("worker_connections are not enough" — the event
   module's init_process never re-runs), so post-reload probes must check
-  liveness, not served requests.
+  liveness, not served requests. A test that needs its agent conns after
+  such a reload logs at notice: at debug, nginx core writes to the closed
+  old log, which overwrites errno, and closes them.
   A single-process reload that swaps `load_module` to a DIFFERENT file
   loads a second image — but what that means splits on the loader.
   Mach-O (macOS) binds symbols per-image: the new image's statics are
@@ -1000,6 +1002,24 @@ python3 -m pytest test/cases -q
   blocking lines that lack `xngin_enable` or `xngin_group` too: the
   header filter plants a ctx there, or header ops an earlier hop
   persisted are lost.
+- That a blocking line and a line of another group never take one
+  response together is refused at load (`check_resp_lines`) and not
+  tested at run time: `resp_select` relies on it. The two and
+  `resp_line_dead` (the `never matches`/`never holds` warnings) state one
+  set of rules: change them together.
+- `ctx->resp_ctx` is the response ctx of a hold, never of a tap. Taps are
+  on `ctx->taps`, one per group in line order, each with its own line,
+  conn, `streams[]` entry, timer and `tap_pkt`. A tap leaves the list at
+  every end (`tap_finish`), so an empty list does not mean that the
+  response had none: that is `tap_opened`, and the outcomes for
+  `$xngin_tap` are outside the taps (`tap_first`, `tap_more`; a tap
+  writes through `tap_out`). A tap that left keeps its `tap_next`: a loop
+  reads the next one first and skips a tap that is not SENT or has no
+  conn (a worker exit detaches it). A group's conns serve no other group,
+  so two taps of one response never share a conn: closing one ends no
+  other tap of the list. `resp_abort`, where an ABORT that cannot be sent
+  does close the conn at once, pops from the head and does not depend on
+  it.
 - A condition is evaluated ahead of other readers of the same variables:
   nginx caches what it evaluates and a regex `map` overwrites `$1`. Save
   the variables once per response and restore them after every
@@ -1099,6 +1119,20 @@ python3 -m pytest test/cases -q
   without setting `upstream_error`). On
   a client abort the event pipe of a cacheable or `*_store` fetch keeps
   reading, and upstream finalize skips `send_special(LAST)`.
+- One hook at the upstream input feeds all taps of a response
+  (`h->taps`). The original filter runs once per call, and each tap gets
+  the call's totals (`tin`) by value, as `tap_copy` counts them down. A
+  tap may end in its turn, so the walk reads the next element first: a
+  debug build clears the links of a removed `ngx_queue` element. Only
+  the tap whose turn it is can leave, as the walk queues and posts and
+  never writes to a conn; `h->next`, which `tap_unhook` moves on, is a
+  guard for a path that would end another one. The last tap to leave
+  puts the original init and filter back. No tap joins once the init
+  wrapper ran: it would start in mid-body, and without a declared length
+  end with a false `LAST`. No memory for the hook (`tap_no_hook`): the
+  body filter feeds every tap of that response. That an error of the
+  original filter ends all taps at once shows only with FastCGI: on a
+  proxied body the request cleanup sends the ABORTs anyway.
 - Go SDK panic containment: `streamTask` answers a stream whose
   callback panicked or called `runtime.Goexit` with
   `Deny(500, "agent error")` — never ABORT (the engine retries, then

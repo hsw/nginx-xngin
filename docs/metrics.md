@@ -133,17 +133,21 @@ Prometheus labels: `group`, plus the one shown.
 | `tap_trunc` | — | — | the sum of the four |
 | `control_dropped` | `xngin_control_dropped_total` | `groups/<group>/control_dropped` | agent CONTROL ops dropped: over `control_rate`, a frame with an entry that does not decode, a ban of a kind that is `off`, a ban with no `ip`/`ja4`, an `ip` that is not an address, a `ja4` over 256 bytes, a `ttl` that is not UINT32/UINT64, a ban a shared ban store had no room for, or a `peer-down`/`peer-up` for an upstream not in `upstream_control`, an unknown server or one down in the configuration, or with the mark store full |
 
+A response copied to several groups counts in each of them, with the
+outcome of that group's copy.
+
 A truncated tap counts one reason: the one that ended it, except that a
 final frame dropped for send-queue room counts as `queue` whatever cut
 the copy (the agent lost bytes it would have had). A tap whose `LAST`
 could not be queued ends with `ABORT` and counts no reason. A tap that
 ends without `LAST` (the request ended first, the agent sent ABORT or a
 verdict, or its conn was lost) stays in `tap_sent` and has no counter
-of its own; `$xngin_tap` shows it per request, as `aborted`, or as
-`done` when a verdict ended it. A tap of a response whose length is
-known to be zero is complete with its NOTIFY alone: no BODY frame, only
-`tap_sent` counts it, and `$xngin_tap` shows `done`. An empty body of
-unknown length (chunked) still ends with an empty `LAST`.
+of its own; `$xngin_tap` shows it per request (and per group, where the
+location names several), as `aborted`, or as `done` when a verdict ended
+it. A tap of a response whose length is known to be zero is complete
+with its NOTIFY alone: no BODY frame, only `tap_sent` counts it, and
+`$xngin_tap` shows `done`. An empty body of unknown length (chunked)
+still ends with an empty `LAST`.
 
 ### Agent gauges
 
