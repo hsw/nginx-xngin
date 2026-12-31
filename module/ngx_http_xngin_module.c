@@ -745,8 +745,10 @@ ngx_http_xngin_check_resp_lines(ngx_conf_t *cf, ngx_array_t *lines,
 
 
 /* the xngin_group lines of this level.  Sets conf->steps_select if one
-   has if= or break.  `here`: they are written on this level, warn about
-   those that can never match */
+   has if= or break: only then ngx_http_xngin_handler calls
+   ngx_http_xngin_step_select, else it takes every line as it is.
+   `here`: they are written on this level, warn about those that can
+   never match */
 static void
 ngx_http_xngin_check_steps(ngx_conf_t *cf, ngx_http_xngin_loc_conf_t *conf,
     ngx_uint_t here)
@@ -2149,7 +2151,7 @@ ngx_http_xngin_param_duplicate(ngx_conf_t *cf, ngx_command_t *cmd,
 
 /* xngin_group name [timeout=T] [fail=open|close] [mode=blocking|async]
    [if=condition] [break] — repeatable: each line is one sequential
-   step */
+   step of the requests it matches */
 static char *
 ngx_http_xngin_group_set(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 {
@@ -3069,7 +3071,8 @@ static ngx_str_t  ngx_http_xngin_fault_sites[] = {
     [XNGIN_FAULT_H2FP_BLOCK] = ngx_string("h2fp_block"),
     [XNGIN_FAULT_RESP_COND] = ngx_string("resp_cond"),
     [XNGIN_FAULT_RESP_STATE] = ngx_string("resp_state"),
-    [XNGIN_FAULT_TAP_HOOK] = ngx_string("tap_hook")
+    [XNGIN_FAULT_TAP_HOOK] = ngx_string("tap_hook"),
+    [XNGIN_FAULT_REQ_STEPS] = ngx_string("req_steps")
 };
 
 
@@ -3701,6 +3704,93 @@ ngx_http_xngin_range_forwarded(ngx_http_request_t *r, ngx_uint_t fail)
 }
 
 
+/* the lines of this request, for a location where one has if= or break:
+   ctx->run gets copies of those without a condition or with a true one,
+   up to the first match with `break`.  NGX_DECLINED: no line matches,
+   ctx->run stays NULL.  NGX_ERROR: no memory for the list.
+
+   A condition that could not be evaluated must not end an inspection:
+   a blocking line runs, and its `break` does not count, or it would
+   drop the blocking lines below that the request gets when the
+   condition is false.  An async line does not run */
+static ngx_int_t
+ngx_http_xngin_step_select(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
+    ngx_http_xngin_loc_conf_t *lcf)
+{
+    ngx_int_t                     rc;
+    ngx_uint_t                    i, mode, tried;
+    ngx_array_t                  *run;
+    ngx_http_xngin_step_t        *st, *to;
+    ngx_http_xngin_saved_vars_t   sv;
+
+    st = lcf->steps->elts;
+    run = NULL;
+    tried = 0;
+    sv.vars = NULL;
+
+    for (i = 0; i < lcf->steps->nelts; i++) {
+        rc = NGX_OK;
+
+        if (st[i].cond != NULL) {
+            if (!tried) {
+                tried = 1;
+
+                /* on failure sv stays empty: every condition fails */
+                if (!XNGIN_FAULT_HIT(RESP_COND, 0)) {
+                    (void) ngx_http_xngin_vars_save(r, &sv);
+                }
+            }
+
+            rc = ngx_http_xngin_cond_eval(r, st[i].cond, &sv);
+        }
+
+        ngx_log_debug3(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                       "xngin: request line %ui \"%V\": %s",
+                       i, &st[i].group_name,
+                       rc == NGX_OK ? "true"
+                       : rc == NGX_DECLINED ? "false" : "failed");
+
+        if (rc == NGX_DECLINED) {
+            continue;
+        }
+
+        if (rc == NGX_ERROR) {
+            /* the rule of ngx_http_xngin_step_mode, which takes the
+               step from ctx->run: not there yet */
+            mode = (st[i].mode != NGX_CONF_UNSET_UINT) ? st[i].mode
+                                                       : lcf->mode;
+            if (mode == XNAP_MODE_ASYNC) {
+                continue;
+            }
+        }
+
+        if (run == NULL) {
+            run = XNGIN_FAULT_HIT(REQ_STEPS, 0)
+                  ? NULL : ngx_array_create(r->pool, lcf->steps->nelts - i,
+                                            sizeof(ngx_http_xngin_step_t));
+            if (run == NULL) {
+                ngx_http_xngin_vars_free(&sv);
+                return NGX_ERROR;
+            }
+        }
+
+        /* room for every line left: the push allocates nothing */
+        to = ngx_array_push(run);
+        *to = st[i];
+
+        if (rc == NGX_OK && st[i].brk) {
+            break;
+        }
+    }
+
+    ngx_http_xngin_vars_free(&sv);
+
+    ctx->run = run;
+
+    return (run != NULL) ? NGX_OK : NGX_DECLINED;
+}
+
+
 static ngx_int_t
 ngx_http_xngin_handler(ngx_http_request_t *r)
 {
@@ -3824,9 +3914,40 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
         }
 
         ctx->steps = lcf->steps;
-        ctx->run = lcf->steps;
         ctx->async = (lcf->mode == XNAP_MODE_ASYNC);
         ctx->cache_status = XNAP_CACHE_BYPASS;
+
+        if (!lcf->steps_select) {
+            ctx->run = lcf->steps;
+
+        } else {
+            /* once per ctx (an internal redirect makes a new one, also
+               back into the same location), before the first step and
+               before the body is read: a verdict changes no condition */
+            rc = ngx_http_xngin_step_select(r, ctx, lcf);
+
+            if (rc == NGX_DECLINED) {
+                /* not inspected: resolved, so the response is still
+                   held or tapped, as under xngin_internal off above.
+                   Here the ctx is kept in every location, also without
+                   a hold: it carries the response edits an earlier
+                   hop's verdict persisted (ctx_new) */
+                ctx->state = XNAP_ST_DONE;
+                ctx->status = NGX_DECLINED;
+                return NGX_DECLINED;
+            }
+
+            if (rc == NGX_ERROR) {
+                /* which lines match is lost: no request passes then.
+                   Resolved too, for a run of this handler again */
+                ngx_str_set(&ctx->error, "nomem");
+                ctx->own_resp = 1;
+                ctx->state = XNAP_ST_DONE;
+                ctx->terminal = 1;
+                ctx->status = NGX_HTTP_INTERNAL_SERVER_ERROR;
+                return ngx_http_xngin_terminal(r, ctx);
+            }
+        }
     }
 
     /* a declared body already over the inspection cap is refused
@@ -3843,9 +3964,11 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
     }
 
     /*
-     * Engine-side verdict cache.  Only consulted for single-step
-     * locations: the entry replays one step's verdict, so on a chain it
-     * would let a trailing group's cache-ttl skip every earlier group.
+     * Engine-side verdict cache.  Only consulted in a location with
+     * one configured line, by requests that line matches: the entry
+     * replays one step's verdict, so on a chain it would let a trailing
+     * group's cache-ttl skip every earlier group.  Not ctx->run: with
+     * several lines the one that matches differs by request.
      */
     if (lcf->steps->nelts == 1
         && lcf->cache_key && lcf->cache_key != NGX_CONF_UNSET_PTR)
@@ -3917,10 +4040,11 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
         /* under deny a declared over-cap body was refused above */
         over_cap = r->headers_in.content_length_n > (off_t) lcf->body_max;
 
-        /* under pass, sequential steps can't stream a capped prefix
-           and a >cap body can never be captured in full: fall through
-           to a headers-only notify (body-truncated marks it) instead
-           of buffering a body the agent never sees */
+        /* under pass, several steps of one request can't stream a
+           capped prefix, async ones neither, and a >cap body can never
+           be captured in full: fall through to a headers-only notify
+           (body-truncated marks it) instead of buffering a body the
+           agent never sees */
         if (!over_cap || ctx->run->nelts == 1) {
 
             /* one contiguous capture buf is only needed when the agent
@@ -3952,9 +4076,10 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
              * filter as chunks arrive, overlapping the upload with
              * agent analysis.  If dispatch fails inline (state DONE)
              * the body is skipped entirely — same as any other early
-             * deny.  Sequential groups can't stream: each step needs
-             * the whole body, so the chain waits for the buffered read
-             * to finish.
+             * deny.  Several steps can't stream: each one needs the
+             * whole body, so the chain waits for the buffered read to
+             * finish.  What counts is the lines that match this
+             * request, not those of the location.
              */
             if (ctx->run->nelts == 1) {
                 ctx->body_stream = 1;

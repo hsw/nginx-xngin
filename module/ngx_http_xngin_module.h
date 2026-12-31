@@ -121,9 +121,10 @@ typedef ngx_http_core_loc_conf_t  ngx_http_xngin_loc_t;
  *                      HTTP/2 header block split into CONTINUATION
  *                      frames, a hit each; the connection has no
  *                      h2-fp and fp-skipped lists it
- *   resp_cond          the conditions of the xngin_response_group lines:
- *                      one hit for the copy of the variables made before
- *                      the first condition of a response, then one per
+ *   resp_cond          the conditions of the xngin_group and the
+ *                      xngin_response_group lines: one hit for the copy
+ *                      of the variables made before the first condition
+ *                      of a request or a response, then one per
  *                      condition evaluated.  Without the copy no
  *                      condition is evaluated, all of them fail
  *   resp_state         no memory for the module's state of a response: a
@@ -144,6 +145,10 @@ typedef ngx_http_core_loc_conf_t  ngx_http_xngin_loc_t;
  *                      feeds a response's taps, a hit per response that
  *                      would have one: the body filter feeds all its
  *                      taps instead
+ *   req_steps          no memory for the list of the xngin_group lines
+ *                      that match a request, in a location where one has
+ *                      if= or break: a hit when the first line matches.
+ *                      The request is answered 500
  */
 #if (XNGIN_FAULT)
 
@@ -159,6 +164,7 @@ typedef ngx_http_core_loc_conf_t  ngx_http_xngin_loc_t;
 #define XNGIN_FAULT_RESP_COND          8
 #define XNGIN_FAULT_RESP_STATE         9
 #define XNGIN_FAULT_TAP_HOOK           10
+#define XNGIN_FAULT_REQ_STEPS          11
 
 #define XNGIN_FAULT_HIT(site, frame)                                         \
     ngx_http_xngin_fault_hit(XNGIN_FAULT_ ## site, frame)
@@ -1005,7 +1011,18 @@ struct ngx_http_xngin_ctx_s {
     ngx_uint_t                step;      /* chain position in run */
     ngx_array_t              *run;       /* the steps of this request,
                                             ngx_http_xngin_step_t: what
-                                            the chain walks */
+                                            the chain walks.  The
+                                            location's own array, or,
+                                            when a line there has if= or
+                                            break, copies of the lines
+                                            that match.  NULL: this ctx
+                                            has no chain, as no line
+                                            matches (or their list got no
+                                            memory), or it was made for a
+                                            ban, a tap, a hop that
+                                            xngin_internal off skips, the
+                                            header filter or a response
+                                            stream */
     ngx_queue_t               wait_q;    /* on wait_group->waiting */
     ngx_http_xngin_group_t   *wait_group; /* held for a connecting conn
                                             of this group (NULL: not) */
@@ -1298,7 +1315,8 @@ typedef struct {
 #define XNAP_JA4_JA4      0x01
 #define XNAP_JA4_JA4ONE   0x02
 
-/* one leg of a sequential group chain: `xngin_group name [params]` */
+/* one `xngin_group name [params]` line: a leg of the sequential group
+   chain of the requests it matches */
 typedef struct {
     ngx_str_t                 group_name;
     ngx_http_xngin_group_t   *group;
@@ -1332,6 +1350,24 @@ struct ngx_http_xngin_resp_line_s {
     ngx_http_complex_value_t *cond;
     ngx_uint_t                brk;
 };
+
+/* request state that evaluating a variable can change: nginx caches
+   what it evaluates, and a regex map overwrites the captures ($1..).
+   vars_save keeps it, vars_restore (cond_eval calls it) puts it back,
+   as often as needed, vars_free ends it */
+typedef struct {
+    ngx_http_variable_value_t  *vars;      /* r->variables, then the
+                                              captures' contents; NULL:
+                                              nothing is saved */
+    size_t                      vlen;
+    size_t                      clen;
+#if (NGX_PCRE)
+    int                        *captures;
+    u_char                     *captures_data;
+    ngx_uint_t                  ncaptures;
+    unsigned                    realloc_captures:1;
+#endif
+} ngx_http_xngin_saved_vars_t;
 
 typedef struct {
     ngx_flag_t                enable;
@@ -1606,6 +1642,13 @@ void        ngx_http_xngin_set_content_type(ngx_http_request_t *r,
 ngx_int_t   ngx_http_xngin_header_filter(ngx_http_request_t *r);
 ngx_int_t   ngx_http_xngin_body_filter(ngx_http_request_t *r,
                 ngx_chain_t *in);
+/* the conditions of the xngin_group and the xngin_response_group lines */
+ngx_int_t   ngx_http_xngin_vars_save(ngx_http_request_t *r,
+                ngx_http_xngin_saved_vars_t *sv);
+void        ngx_http_xngin_vars_free(ngx_http_xngin_saved_vars_t *sv);
+ngx_int_t   ngx_http_xngin_cond_eval(ngx_http_request_t *r,
+                ngx_http_complex_value_t *cv,
+                ngx_http_xngin_saved_vars_t *sv);
 ngx_int_t   ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
                 ngx_http_xngin_ctx_t *ctx, uint64_t sid,
                 u_char *payload, size_t len, ngx_uint_t malformed);

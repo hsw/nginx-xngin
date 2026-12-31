@@ -1781,26 +1781,7 @@ ngx_http_xngin_resp_negotiated(ngx_http_xngin_group_t *g)
 }
 
 
-/* request state that evaluating a variable can change: nginx caches
-   what it evaluates, and a regex map overwrites the captures ($1..).
-   vars_save keeps it, vars_restore puts it back (as often as needed),
-   vars_free ends it */
-typedef struct {
-    ngx_http_variable_value_t  *vars;      /* r->variables, then the
-                                              captures' contents; NULL:
-                                              nothing is saved */
-    size_t                      vlen;
-    size_t                      clen;
-#if (NGX_PCRE)
-    int                        *captures;
-    u_char                     *captures_data;
-    ngx_uint_t                  ncaptures;
-    unsigned                    realloc_captures:1;
-#endif
-} ngx_http_xngin_saved_vars_t;
-
-
-static ngx_int_t
+ngx_int_t
 ngx_http_xngin_vars_save(ngx_http_request_t *r,
     ngx_http_xngin_saved_vars_t *sv)
 {
@@ -1875,7 +1856,7 @@ ngx_http_xngin_vars_restore(ngx_http_request_t *r,
 }
 
 
-static void
+void
 ngx_http_xngin_vars_free(ngx_http_xngin_saved_vars_t *sv)
 {
     ngx_free(sv->vars);
@@ -1888,7 +1869,7 @@ ngx_http_xngin_vars_free(ngx_http_xngin_saved_vars_t *sv)
    holds nothing.  A variable whose own handler fails, for lack of
    memory too, is no NGX_ERROR: nginx takes an empty value for it.  The
    variables are back as `sv` has them on return */
-static ngx_int_t
+ngx_int_t
 ngx_http_xngin_cond_eval(ngx_http_request_t *r, ngx_http_complex_value_t *cv,
     ngx_http_xngin_saved_vars_t *sv)
 {
