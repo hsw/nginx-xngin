@@ -112,6 +112,20 @@ def test_bad_parameter_rejected(stack, case):
     _fails(stack, msg, _loc(_g(args)))
 
 
+def test_line_not_allowed_outside_a_server(stack):
+    """as before: `server` and `location`, not http{} nor `if`"""
+    msg = '"xngin_group" directive is not allowed here'
+    _fails(stack, msg, main_extra=_g("a if=$arg_x break"))
+    _fails(stack, msg, _loc(
+        ENABLE, "if ($arg_q) { " + _g("a if=$arg_x") + " }"))
+
+
+@pytest.mark.parametrize("lines", [("nope if=0",), ("a break", "nope")])
+def test_unknown_group_of_a_line_that_never_runs(stack, lines):
+    """the group must exist whatever the conditions say"""
+    _fails(stack, 'unknown agent group "nope"', _loc(ENABLE, _g(*lines)))
+
+
 # ---- the implicit response group ----
 
 # {name: (the location, refused)}
@@ -134,6 +148,11 @@ FIRST = {
                     False),
     "explicit_mode": ((ENABLE, _g("a if=$arg_x"), _rg("b mode=async")),
                       False),
+    "explicit_several": ((ENABLE, _g("a if=$arg_x"), ASYNC, _rg("a"),
+                          _rg("b if=$arg_y"), _rg("c")), False),
+    "explicit_hold_and_copies": (
+        (ENABLE, _g("a if=$arg_x"), _rg("b mode=blocking if=$arg_y break"),
+         _rg("a mode=async"), _rg("c mode=async")), False),
     # no response inspection
     "off": ((ENABLE, _g("a if=$arg_x"), OFF), False),
     "unset": ((ENABLE, _g("a if=$arg_x")), False),
@@ -176,6 +195,10 @@ NESTED = {
     "line_inherited": (_rg("b") + _g("a if=$arg_x"), ON, False),
     "line_reset_inside": (ON + _rg("b") + _g("a if=$arg_x"), RESET, True),
     "all_inherited": (ON + _rg("b") + _g("a if=$arg_x"), "", False),
+    "several_inherited": (ASYNC + _rg("a") + _rg("b") + _g("a if=$arg_x"),
+                          "", False),
+    "several_reset_inside": (ASYNC + _rg("a") + _rg("b")
+                             + _g("a if=$arg_x"), RESET, True),
 }
 
 
