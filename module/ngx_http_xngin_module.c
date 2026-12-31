@@ -3449,6 +3449,7 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
                 return ctx->status;
             }
 
+            ctx->body_reader = 1;
             rc = ngx_http_read_client_request_body(r,
                                                  ngx_http_xngin_body_post);
             ctx->in_handler = 0;
@@ -3687,10 +3688,21 @@ ngx_http_xngin_body_post(ngx_http_request_t *r)
     ngx_http_xngin_loc_conf_t *lcf;
 
     ctx = ngx_http_get_module_ctx(r, ngx_http_xngin_module);
-    if (ctx == NULL || ctx->early_close) {
+
+    /*
+     * Only the ctx that started the read is resolved by its end.  nginx
+     * may go on reading after an error it raised from the body (the 413
+     * of one that grew past a limit) took the request to an error_page
+     * target.  r->ctx is the target's then, or one the header filter
+     * made there: that request is past the phases or waits for its own
+     * verdict, and no step of it counts on this call (the handler sets
+     * body_read before it launches a chain that reads no body)
+     */
+    if (ctx == NULL || !ctx->body_reader || ctx->early_close) {
         return;
     }
 
+    ctx->body_reader = 0;
     ctx->body_read = 1;
     ctx->body_stream = 0;
     ctx->body_track = 0;
@@ -3701,12 +3713,6 @@ ngx_http_xngin_body_post(ngx_http_request_t *r)
            kept the seal until now, so no error nginx raised from the
            read could hop to an error_page meanwhile */
         ngx_http_xngin_req_unseal(r, ctx);
-    }
-
-    if (lcf->steps != ctx->steps) {
-        /* request moved off its xngin location (error_page/internal
-           redirect) — no chain to resolve here */
-        return;
     }
 
     if (ctx->req_body_set && ctx->state == XNAP_ST_DONE

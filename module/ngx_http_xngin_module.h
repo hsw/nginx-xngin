@@ -909,6 +909,12 @@ struct ngx_http_xngin_ctx_s {
     unsigned                  async:1;
     unsigned                  body_wait:1;
     unsigned                  body_read:1;
+    unsigned                  body_reader:1;   /* this ctx started the
+                                                body read that is still
+                                                open: body_post is its
+                                                continuation, not that of
+                                                an error_page target's
+                                                ctx */
     unsigned                  body_track:1;    /* enforce body_max mid-read
                                                 (our read, or the content
                                                 handler's after a cached

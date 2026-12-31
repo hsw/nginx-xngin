@@ -296,6 +296,17 @@ python3 -m pytest test/cases -q
   the body, the replacement is dropped and the upstream gets the
   request with no body (no Content-Length, no body bytes). Stock nginx
   and Angie keep it and send it.
+- A body read outlives an `error_page` hop: after the 413 of a chunked or
+  HTTP/3 body that grows past a limit nginx and Angie keep the read
+  handler, freenginx only over HTTP/3 (HTTP/2 skips the rest of the
+  data). Where the target waits without a read handler of its own
+  (`proxy_ignore_client_abort on`, `proxy_store`), the end of the upload
+  runs `ngx_http_xngin_body_post` on the TARGET's ctx, which may be past
+  the phases or made by the header filter. So body_post acts only on a
+  ctx with `body_reader`, set right before the module's one
+  `ngx_http_read_client_request_body` call. Nothing in a target may wait
+  for body_post: its handler sets `body_read` before the launch, so a
+  verdict's `req-body` goes in place at once.
 - AF_UNIX sun_path is ~104 bytes on macOS — keep test socket paths in /tmp.
 - `ngx_str_set` with a ternary doesn't compile; branch explicitly.
 - Verdict cache uses engine-side `xngin_cache_key` — agent only supplies ttl.
