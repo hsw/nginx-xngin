@@ -33,7 +33,7 @@ static void  ngx_http_xngin_deny_bare(ngx_http_xngin_ctx_t *ctx,
                 ngx_http_xngin_loc_conf_t *lcf);
 static void  ngx_http_xngin_head_fail(ngx_http_xngin_ctx_t *ctx);
 static ngx_http_xngin_step_t *ngx_http_xngin_cur_step(
-                ngx_http_xngin_loc_conf_t *lcf, ngx_http_xngin_ctx_t *ctx);
+                ngx_http_xngin_ctx_t *ctx);
 static void  ngx_http_xngin_fail_step(ngx_http_xngin_ctx_t *ctx,
                 const char *err, ngx_uint_t head);
 ngx_int_t    ngx_http_xngin_apply_req_body(ngx_http_request_t *r,
@@ -1841,7 +1841,7 @@ ngx_http_xngin_dispatch(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx)
 
     lcf = ngx_http_get_module_loc_conf(r, ngx_http_xngin_module);
 
-    g = ngx_http_xngin_cur_step(lcf, ctx)->group;
+    g = ngx_http_xngin_cur_step(ctx)->group;
     conn = ngx_http_xngin_pick(g, 0, r, 0);
     if (conn == NULL) {
         return NGX_BUSY;
@@ -2263,13 +2263,12 @@ ngx_http_xngin_ctx_abort(ngx_http_xngin_ctx_t *ctx)
 /* ---------- sequential-step helpers ---------- */
 
 static ngx_http_xngin_step_t *
-ngx_http_xngin_cur_step(ngx_http_xngin_loc_conf_t *lcf,
-    ngx_http_xngin_ctx_t *ctx)
+ngx_http_xngin_cur_step(ngx_http_xngin_ctx_t *ctx)
 {
-    ngx_http_xngin_step_t *st = lcf->steps->elts;
+    ngx_http_xngin_step_t *st = ctx->run->elts;
 
-    if (ctx->step >= lcf->steps->nelts) {
-        return &st[lcf->steps->nelts - 1];
+    if (ctx->step >= ctx->run->nelts) {
+        return &st[ctx->run->nelts - 1];
     }
     return &st[ctx->step];
 }
@@ -2279,7 +2278,7 @@ ngx_msec_t
 ngx_http_xngin_step_timeout(ngx_http_xngin_loc_conf_t *lcf,
     ngx_http_xngin_ctx_t *ctx)
 {
-    ngx_http_xngin_step_t *st = ngx_http_xngin_cur_step(lcf, ctx);
+    ngx_http_xngin_step_t *st = ngx_http_xngin_cur_step(ctx);
 
     return (st->timeout != NGX_CONF_UNSET_MSEC) ? st->timeout
                                                 : lcf->timeout;
@@ -2290,7 +2289,7 @@ ngx_uint_t
 ngx_http_xngin_step_fail(ngx_http_xngin_loc_conf_t *lcf,
     ngx_http_xngin_ctx_t *ctx)
 {
-    ngx_http_xngin_step_t *st = ngx_http_xngin_cur_step(lcf, ctx);
+    ngx_http_xngin_step_t *st = ngx_http_xngin_cur_step(ctx);
 
     return (st->fail != NGX_CONF_UNSET_UINT) ? st->fail : lcf->fail;
 }
@@ -2300,7 +2299,7 @@ ngx_uint_t
 ngx_http_xngin_step_mode(ngx_http_xngin_loc_conf_t *lcf,
     ngx_http_xngin_ctx_t *ctx)
 {
-    ngx_http_xngin_step_t *st = ngx_http_xngin_cur_step(lcf, ctx);
+    ngx_http_xngin_step_t *st = ngx_http_xngin_cur_step(ctx);
 
     return (st->mode != NGX_CONF_UNSET_UINT) ? st->mode : lcf->mode;
 }
@@ -2705,7 +2704,7 @@ ngx_http_xngin_fail_step(ngx_http_xngin_ctx_t *ctx, const char *err,
     if (mode == XNAP_FAIL_OPEN) {
         /* a mid-chain fail-open step doesn't block the request —
            later steps still apply */
-        if (ctx->step + 1 < lcf->steps->nelts) {
+        if (ctx->step + 1 < ctx->run->nelts) {
             ngx_http_xngin_chain_next(r, ctx, lcf);
             return;
         }
@@ -2751,7 +2750,7 @@ ngx_http_xngin_req_repl_done(ngx_http_xngin_ctx_t *ctx)
         /* request left its xngin location — drop the replacement */
         return;
     }
-    final_step = (ctx->step + 1 >= lcf->steps->nelts);
+    final_step = (ctx->step + 1 >= ctx->run->nelts);
 
     /* the decision stays committed until the replacement is in place
        (req_body_put): a body the engine did not capture, or no memory
@@ -2816,7 +2815,7 @@ ngx_http_xngin_req_deny_done(ngx_http_xngin_ctx_t *ctx)
         ctx->deny_cacheable = 0;
         ngx_http_xngin_cache_store(r, ctx, &ctx->cache_key_val,
                                    ctx->cache_ttl,
-                            &ngx_http_xngin_cur_step(lcf, ctx)->group->name);
+                            &ngx_http_xngin_cur_step(ctx)->group->name);
     }
 
     ngx_http_xngin_req_deny_answer(r, ctx, lcf);
@@ -5055,7 +5054,7 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
      * and closes the connection instead of draining the body to keep it
      * alive.  Resume treats early_close as "run phases now".
      */
-    final_step = (ctx->step + 1 >= lcf->steps->nelts);
+    final_step = (ctx->step + 1 >= ctx->run->nelts);
 
     /* apply */
     if (act == XNAP_ACT_ALLOW) {
@@ -5140,7 +5139,7 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
         if (ctx->cache_key_val.len && cache_ttl && !mutable) {
             ngx_http_xngin_cache_store(r, ctx, &ctx->cache_key_val,
                                        (uint32_t) cache_ttl,
-                            &ngx_http_xngin_cur_step(lcf, ctx)->group->name);
+                            &ngx_http_xngin_cur_step(ctx)->group->name);
         }
         ngx_http_xngin_resume(r, NGX_DECLINED);
         return NGX_OK;
@@ -5192,7 +5191,7 @@ ngx_http_xngin_verdict(ngx_http_xngin_conn_t *c, ngx_http_xngin_ctx_t *ctx,
         if (cacheable) {
             ngx_http_xngin_cache_store(r, ctx, &ctx->cache_key_val,
                                        (uint32_t) cache_ttl,
-                            &ngx_http_xngin_cur_step(lcf, ctx)->group->name);
+                            &ngx_http_xngin_cur_step(ctx)->group->name);
         }
 
         /* deny is terminal: resume finalizes it directly (deny_content

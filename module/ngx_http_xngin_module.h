@@ -1002,11 +1002,15 @@ struct ngx_http_xngin_ctx_s {
     unsigned                  hdr_owned:1; /* a subrequest's header list
                                             is its own copy, see
                                             ngx_http_xngin_hdr_own */
-    ngx_uint_t                step;      /* chain position (lcf->steps) */
+    ngx_uint_t                step;      /* chain position in run */
+    ngx_array_t              *run;       /* the steps of this request,
+                                            ngx_http_xngin_step_t: what
+                                            the chain walks */
     ngx_queue_t               wait_q;    /* on wait_group->waiting */
     ngx_http_xngin_group_t   *wait_group; /* held for a connecting conn
                                             of this group (NULL: not) */
-    ngx_array_t              *steps;     /* the lcf->steps this chain was
+    ngx_array_t              *steps;     /* not the chain (that is run):
+                                            the lcf->steps it was
                                             dispatched under — a
                                             mismatch at verdict/timeout
                                             means the request moved off

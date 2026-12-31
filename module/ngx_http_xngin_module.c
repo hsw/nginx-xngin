@@ -3736,6 +3736,7 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
         }
 
         ctx->steps = lcf->steps;
+        ctx->run = lcf->steps;
         ctx->async = (lcf->mode == XNAP_MODE_ASYNC);
         ctx->cache_status = XNAP_CACHE_BYPASS;
     }
@@ -3832,7 +3833,7 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
            and a >cap body can never be captured in full: fall through
            to a headers-only notify (body-truncated marks it) instead
            of buffering a body the agent never sees */
-        if (!over_cap || lcf->steps->nelts == 1) {
+        if (!over_cap || ctx->run->nelts == 1) {
 
             /* one contiguous capture buf is only needed when the agent
                may replace the body upstream — and only when the whole
@@ -3867,7 +3868,7 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
              * the whole body, so the chain waits for the buffered read
              * to finish.
              */
-            if (lcf->steps->nelts == 1) {
+            if (ctx->run->nelts == 1) {
                 ctx->body_stream = 1;
                 ctx->in_handler = 1;
                 ngx_http_xngin_launch(r, ctx, lcf);
@@ -3985,7 +3986,7 @@ ngx_http_xngin_advance(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
     ngx_int_t                rc;
     ngx_http_xngin_group_t  *g;
 
-    while (ctx->step < lcf->steps->nelts) {
+    while (ctx->step < ctx->run->nelts) {
 
         ctx->retried = 0;
         ctx->stream_failed = 0;
@@ -4011,7 +4012,7 @@ ngx_http_xngin_advance(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
 
         rc = ngx_http_xngin_dispatch(r, ctx);
 
-        g = ((ngx_http_xngin_step_t *) lcf->steps->elts)[ctx->step].group;
+        g = ((ngx_http_xngin_step_t *) ctx->run->elts)[ctx->step].group;
 
         if (rc == NGX_BUSY && !ctx->async
             && ngx_http_xngin_group_can_hold(g))
