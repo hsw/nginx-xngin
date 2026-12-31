@@ -17,13 +17,14 @@ that a copy which ends early, or cannot be started, changes nothing for
 the others. Then the sources a body can come from, a frame, an ABORT or
 the hook at the upstream input there is no memory for, and the ends of a
 response whose copies are at different points, or that nginx replaces
-once they were started. The agents of these groups run in the test
-process, which compares the frames of a copy with those the group gets
-where it is alone. The checks `nginx -t` makes of such lines are in
-test_resp_group_conf.py.
+once they were started, and what $xngin_tap says of them. The agents of
+these groups run in the test process, which compares the frames of a copy
+with those the group gets where it is alone. The checks `nginx -t` makes
+of such lines are in test_resp_group_conf.py.
 """
 
 import gzip
+import json
 import os
 import random
 import re
@@ -43,9 +44,10 @@ from fcgi_backend import (STDOUT, FcgiResponder, encode_stdout,
 from frame_agent import FrameAgent, verdict
 from resp_path_util import (http_resp, raw_backend,  # noqa: F401
                             wait_until)
-from resp_tap_util import (Backend, body_of, brief, check_tap, conn_streams,
-                           group_stat, nginx_built_with, no_alerts, raw_get,
-                           res_streams, sha, wait_stats)
+from resp_tap_util import (CONN_RESET, Backend, body_of, brief, check_tap,
+                           conn_streams, group_stat, nginx_built_with,
+                           no_alerts, raw_get, res_streams, sha,
+                           wait_stats)
 from stacklib import assert_injected, wait_gone
 
 ALLOW = {"default": {"action": "allow"}, "rules": []}
@@ -717,6 +719,27 @@ def rig(stack):
         r.stop()
 
 
+def _logged(r, uri):
+    """$xngin_tap in the access log's line of the request"""
+    return _log_line(r.s, uri).partition(" ")[2]
+
+
+OUTCOMES = ["dropped", "trunc_cap", "trunc_file", "trunc_queue",
+            "trunc_timeout"]
+
+
+def _counted(r, *taps, more=()):
+    """the counters of each group are the sums of its outcomes in *taps*,
+    the lists of all requests so far, and in *more*, those of copies no
+    list names"""
+    got = [x for t in (*taps, *more) if t != "-" for x in t.split(", ")]
+    for g in GROUPS:
+        words = [x.partition(":")[2] for x in got if x.startswith(g + ":")]
+        want = [words.count(w) for w in OUTCOMES]
+        assert r.stats(g, "sent", *OUTCOMES) == (
+            len(words) - want[0], *want), (g, words)
+
+
 def _loc(be, *lines, path="/t/", extra=""):
     return (f"location {path} {{ {_lines(*lines)} {extra} "
             f"proxy_pass http://{be.addr}; }}\n")
@@ -834,14 +857,17 @@ def test_inherited_lines_of_several_groups(rig, raw_backend, level, mode):
     """lines written at http or server level, with `mode=async` or under
     an `xngin_response async` there: every group gets its copy in the
     locations that inherit them, a nested one too; lines of a location
-    replace them all"""
+    replace them all, and $xngin_tap has the form and the groups of the
+    lines in effect"""
     def lines(*groups):
         return _lines(*(g + " mode=async" * (mode == "line")
                         for g in groups))
     be = raw_backend({"/": http_resp(200, PLAIN, SMALL)})
     to = f"proxy_pass http://{be.addr};"
-    kw = {level: ("xngin_response async; " if mode == "level" else "")
-          + lines("g1 if=$arg_a", "g2", "g3")}
+    kw = {"main_extra": TAPS}
+    kw[level] = (kw.get(level, "") + (
+        "xngin_response async; " if mode == "level" else "")
+        + lines("g1 if=$arg_a", "g2", "g3"))
     r = rig(f"location /in/ {{ {to} location /in/deep/ {{ {to} }} }}\n"
             f"location /own/ {{ {lines('g3', 'g1')} {to} }}\n"
             f"location /one/ {{ {lines('g2')} {to} }}\n",
@@ -849,6 +875,7 @@ def test_inherited_lines_of_several_groups(rig, raw_backend, level, mode):
             edits=[(x, x + " xngin_response off;") for x in (
                 "location = /status {", "location = /__xngin_ready__ {")],
             **kw)
+    taps = []
     for uri, groups in {"/in/a?a=1": ["g1", "g2", "g3"],
                         "/in/b": ["g2", "g3"],
                         "/in/deep/a?a=1": ["g1", "g2", "g3"],
@@ -858,6 +885,10 @@ def test_inherited_lines_of_several_groups(rig, raw_backend, level, mode):
         for cs in r.took(dict.fromkeys(groups, 1), uri).values():
             for c in cs:
                 _whole(c, SMALL)
+        named = ", ".join(f"{g}:done" for g in groups)
+        assert _logged(r, uri) == (named if len(groups) > 1 else "done"), uri
+        taps.append(named)
+    _counted(r, *taps)
     no_alerts(r.s)
 
 
@@ -1258,8 +1289,9 @@ def test_conn_lost_with_copies_of_several_responses(rig, raw_backend, source,
                                                     who):
     """three responses in the middle of their bodies, each copied to
     every group, and the agent of one group closes the conn that carries
-    its copies of all three. The other groups, whose conns carry three
-    copies too, get each body whole, and so do the clients"""
+    its copies of all three: those are logged `aborted`. The other
+    groups, whose conns carry three copies too, get each body whole, and
+    so do the clients"""
     paths = ["/t/a", "/t/b", "/t/c"]
     bodies = {p: random.Random(p).randbytes(120000) for p in paths}
     go = threading.Event()
@@ -1267,7 +1299,8 @@ def test_conn_lost_with_copies_of_several_responses(rig, raw_backend, source,
         p: _upstream("cl", False, go, "Content-Encoding: x\r\n", bodies[p])
         for p in paths}})
     r = rig(_loc(be, *ALL_ASYNC,
-                 extra="xngin_res_body_max 1m; " + SOURCE_CONF[source]))
+                 extra="xngin_res_body_max 1m; " + SOURCE_CONF[source]),
+            main_extra=TAPS)
     clients = {}
     try:
         for p in paths:
@@ -1286,6 +1319,10 @@ def test_conn_lost_with_copies_of_several_responses(rig, raw_backend, source,
         go.set()
         for c in clients.values():
             c.close()
+    taps = [_logged(r, p) for p in paths]
+    assert taps == [", ".join(
+        f"{g}:{'aborted' if g == who else 'done'}" for g in GROUPS)] * 3
+    _counted(r, *taps)
     for p in paths:
         r.ended([g for g in GROUPS if g != who], p)
         for g in GROUPS:
@@ -1594,7 +1631,8 @@ def test_reload_with_copies_at_different_points(rig, raw_backend, process,
     # full socket buffer passes for a dead conn
     r = rig(_loc(be, *ALL_ASYNC, extra="xngin_res_body_max 1m;")
             + _loc(be, path="/o/"),
-            edits=SINGLE if process == "single" else (), loglevel="notice")
+            edits=SINGLE if process == "single" else (), main_extra=TAPS,
+            loglevel="notice")
     try:
         m = Middle(r, roles)
         # the old worker exits with its last request, and with what it
@@ -1626,6 +1664,9 @@ def test_reload_with_copies_at_different_points(rig, raw_backend, process,
     if process == "single":
         _quits_single(r.s)
         return
+    end = "done" if then == "rest" else "aborted"
+    assert _logged(r, "/t/a?k=a") == ", ".join(
+        f"{g}:{'done' if x == 'ended' else end}" for g, x in m.role.items())
     assert wait_gone(old, 15), "the old worker did not exit"
     _stops(r.s, signal.SIGQUIT)
 
@@ -1763,4 +1804,727 @@ def test_body_refused_below_with_open_copies(rig, raw_backend, tmp_path, how):
     _stops(r.s, signal.SIGQUIT)
 
 
+# ---- $xngin_tap ----
+
+@pytest.mark.parametrize("lines,extra", [
+    (["{g} mode=async if=$arg_a"], ""),
+    (["{g} mode=async if=$arg_no", "{g} mode=async if=$arg_a",
+      "{g} mode=async if=$arg_a break"], ""),
+    (["{g} mode=async if=$arg_a break",
+      "waf mode=blocking timeout=15s if=$arg_hold break"], INSPECT),
+    (["{g} mode=blocking timeout=15s if=$arg_hold",
+      "{g} mode=async if=$arg_a"], INSPECT),
+    # no `mode=` and no xngin_response: waf's line is not in effect
+    (["waf", "{g} mode=async if=$arg_a"], ""),
+], ids=["alone", "several_lines", "next_to_blocking", "own_blocking",
+        "next_to_idle"])
+def test_one_async_group_has_one_word(rig, raw_backend, tmp_path, lines,
+                                      extra):
+    """one group in the async lines of the location, on however many of
+    them, whatever lines may hold and whatever other group's line is not
+    in effect: the outcome alone, no name"""
+    be = raw_backend({"/": http_resp(200, PLAIN, BODY)})
+    (tmp_path / "a").write_bytes(BODY)
+    r = rig("".join(_loc(be, *(ln.format(g=g) for ln in lines), path=path,
+                         extra=f"{extra} xngin_res_body_max {cap}; ")
+                    for path, g, cap in (("/done/", "g1", "1m"),
+                                         ("/cap/", "g1", "1000"),
+                                         ("/dead/", "g3", "1m")))
+            + f"location /file/ {{ alias {tmp_path}/; sendfile on; {extra} "
+            + _lines(*(ln.format(g="g2") for ln in lines)) + " }\n",
+            dead=["g3"], main_extra=TAPS)
+    for uri, want in (("/done/a?a=1", "done"), ("/cap/a?a=1", "trunc_cap"),
+                      ("/file/a?a=1", "trunc_file"),
+                      ("/dead/a?a=1", "dropped"), ("/done/a?b=1", "-")):
+        st, _, body, _ = raw_get(r.s.listen_port, uri)
+        assert (st, body) == (200, BODY), uri
+        assert _logged(r, uri) == want, uri
+    _counted(r, "g1:done", "g1:trunc_cap", "g2:trunc_file", "g3:dropped")
+
+
+def test_only_the_groups_that_took_the_response_are_named(rig, raw_backend):
+    """several groups: each one whose line matched, in the order of the
+    lines that did; none for a false condition or below a `break`, and
+    nothing at all where no line matched or a blocking one held the
+    response. A single one is named too, also where `break` never lets
+    two groups take one response (/b/)"""
+    be = raw_backend({"/": http_resp(200, PLAIN, SMALL)})
+    r = rig(_loc(be, "g1 mode=async if=$arg_a", "g2 mode=async if=$arg_b",
+                 "g1 mode=async if=$arg_c",
+                 "g2 mode=async if=$arg_x break", "g3 mode=async if=$arg_d")
+            + _loc(be, *HOLD, path="/h/", extra=INSPECT)
+            + _loc(be, "g1 mode=async if=$arg_x break", "g2 mode=async",
+                   path="/b/"), main_extra=TAPS)
+    taps = []
+    for uri, groups in {
+            "/t/a?a=1&b=1&c=1&d=1": ["g1", "g2", "g3"],
+            "/t/a?b=1&c=1": ["g2", "g1"],
+            "/t/a?c=1": ["g1"],
+            "/t/a?b=1&x=1&d=1": ["g2"],
+            "/t/a?a=1&x=1&d=1": ["g1", "g2"],
+            "/t/a?d=1": ["g3"],
+            "/t/a?a=0": [],
+            "/h/a?a=1&hold=1": ["g1"],
+            "/h/a?hold=1": [],
+            "/h/a?a=0": ["g2", "g3"],
+            "/b/a?x=1": ["g1"],
+            "/b/a?x=0": ["g2"]}.items():
+        assert r.s.request(uri)[0] == 200, uri
+        taps.append(_logged(r, uri))
+        assert taps[-1] == (", ".join(f"{g}:done" for g in groups)
+                            or "-"), uri
+    _counted(r, *taps)
+    no_alerts(r.s)
+
+
+ENDS = {"whole": "done", "verdict": "done", "abort": "aborted",
+        "close": "aborted", "gone": "aborted", "absent": "dropped",
+        "cap": "trunc_cap", "queue": "trunc_queue",
+        "timeout": "trunc_timeout"}
+
+
+@pytest.mark.parametrize("source", ["input", "unbuffered"])
+@pytest.mark.parametrize("ends", [
+    ("whole", "abort", "absent"),
+    ("absent", "whole", "timeout"),
+    ("queue", "timeout", "whole"),
+    ("cap", "verdict", "close"),
+    ("queue", "gone", "verdict"),
+], ids="-".join)
+def test_each_group_has_its_own_outcome(rig, raw_backend, source, ends):
+    """copies of one response that end in different ways, some in the
+    middle of the body and some with it or with the client (gone): each
+    group is logged with how its own copy ended, whichever ended last,
+    and its counters say the same"""
+    order = ["g2", "g3", "g1"]
+    how = dict(zip(order, ends))
+    go = threading.Event()
+    be = raw_backend({"/": _upstream("cl", False, go, body=BIG)})
+    r = rig(_loc(be, *(f"{g} mode=async timeout="
+                       + ("300ms" if how[g] == "timeout" else "60s")
+                       for g in order),
+                 extra="xngin_res_body_max "
+                 + ("600000; " if "cap" in ends else "1m; ")
+                 + SOURCE_CONF[source]),
+            dead=[g for g in order if how[g] == "absent"],
+            extra={g: "send_queue 64k;" for g in order if how[g] == "queue"},
+            main_extra=TAPS)
+    for g in order:
+        if how[g] == "queue":
+            r[g].pause()
+        elif how[g] in ("verdict", "abort", "close"):
+            r[g].act = how[g]
+    c = _ask(r.s.listen_port, "/t/a")
+    try:
+        assert wait_until(lambda: all(
+            r.stats(g, "sent", "dropped") != (0, 0) for g in GROUPS))
+        assert wait_until(lambda: r.open() == [
+            int(how[g] in ("whole", "cap", "gone")) for g in GROUPS]), (
+                r.open())
+        if "gone" in ends:
+            _reset(c)
+        else:
+            go.set()
+            got = _rest(c)
+            assert got.partition(b"\r\n\r\n")[2] == BIG, len(got)
+        c.close()
+        tap = _logged(r, "/t/a")
+    finally:
+        go.set()
+        c.close()
+    assert tap == ", ".join(f"{g}:{ENDS[how[g]]}" for g in order)
+    _counted(r, tap)
+    no_alerts(r.s)
+
+
+def test_outcomes_the_groups_share(rig, raw_backend, tmp_path):
+    """what ends or refuses every copy of a response alike: the cap, a
+    body sent from a file, a multipart answer to a Range, no body at all;
+    and a response that is not copied"""
+    be = raw_backend({"/": http_resp(200, PLAIN, BODY),
+                      "/empty/": http_resp(200, PLAIN, b"")})
+    (tmp_path / "a").write_bytes(BODY)
+    r = rig(_loc(be, *ALL_ASYNC, path="/cap/",
+                 extra="xngin_res_body_max 1000;")
+            + _loc(be, *ALL_ASYNC, path="/empty/")
+            + "".join(f"location /{p}/ {{ alias {tmp_path}/; sendfile {v}; "
+                      f"{_lines(*ALL_ASYNC)} }}\n"
+                      for p, v in (("file", "on"), ("parts", "off"))),
+            main_extra=TAPS)
+    taps = []
+    for uri, hdrs, method, want in (
+            ("/cap/a", {}, "GET", "trunc_cap"),
+            ("/file/a", {}, "GET", "trunc_file"),
+            ("/parts/a", WINDOWS, "GET", "dropped"),
+            ("/empty/a", {}, "GET", "done"),
+            ("/cap/head", {}, "HEAD", None)):
+        st = r.s.request(uri, method=method, headers=hdrs)[0]
+        assert st == (206 if hdrs else 200), uri
+        taps.append(_logged(r, uri))
+        assert taps[-1] == (", ".join(f"{g}:{want}" for g in GROUPS)
+                            if want else "-"), uri
+    _counted(r, *taps)
+
+
+def test_header_too_big_for_one_agent(rig, raw_backend):
+    """a NOTIFY over the frame size of g2's agent: no copy for g2, the
+    others are not touched"""
+    be = raw_backend({"/": http_resp(200, {
+        **PLAIN, "X-Long": "x" * (FRAMES["g2"] + 1000)}, SMALL)})
+    r = rig(_loc(be, *ALL_ASYNC,
+                 extra="proxy_buffer_size 16k; proxy_buffers 4 16k; "
+                 "proxy_busy_buffers_size 16k;"), main_extra=TAPS)
+    assert r.s.request("/t/a")[0] == 200
+    tap = _logged(r, "/t/a")
+    assert tap == "g1:done, g2:dropped, g3:done"
+    _counted(r, tap)
+    r.took({"g1": 1, "g3": 1}, dropped={"g2": 1})
+    no_alerts(r.s)
+
+
+ONE = ["g1 mode=async"]
+TWO = ["g1 mode=async", "g2 mode=async"]
+
+
+@pytest.mark.parametrize("hop", ["error_page", "accel", "try_files",
+                                 "post_action"])
+@pytest.mark.parametrize("first,last", [
+    (ONE, TWO), (TWO, ONE), (TWO, []), ([], TWO)],
+    ids=["one_two", "two_one", "two_none", "none_two"])
+def test_form_is_of_the_location_that_copied(rig, raw_backend, tmp_path, hop,
+                                             first, last):
+    """an internal redirect between locations with one group, two and
+    none: the value is one word or a list as the lines say that took the
+    client's response. After a post_action, whose own response nobody
+    gets, there is none, though the client's was copied"""
+    be = raw_backend({"/s/": {
+        "error_page": http_resp(500, PLAIN, b"ERR\n", reason="Error"),
+        "accel": http_resp(200, {**PLAIN, "X-Accel-Redirect": "/t/a"}),
+        }.get(hop, http_resp(200, PLAIN, SMALL)),
+        "/t/": http_resp(200, PLAIN, SMALL)})
+    extra = {"error_page": "proxy_intercept_errors on; "
+                           "error_page 500 =200 /t/a;",
+             "post_action": "post_action /t/a;"}.get(hop, "")
+    r = rig((f"location /s/ {{ {_lines(*first)} root {tmp_path}; "
+             "try_files /none /t/a; }\n" if hop == "try_files" else
+             _loc(be, *first, path="/s/", extra=extra))
+            + _loc(be, *last), main_extra=TAPS)
+    st, _, body = r.s.request("/s/a")
+    assert (st, body) == (200, SMALL)
+    tap = _logged(r, "/s/a")
+    names = [ln[:2] for ln in (first if hop == "post_action" else last)]
+    each = [f"{g}:done" for g in names]
+    assert tap == ("-" if hop == "post_action" or not each else
+                   "done" if len(each) == 1 else ", ".join(each))
+    _counted(r, *each)
+    no_alerts(r.s)
+
+
+@pytest.mark.parametrize("lines,dead,want,also", [
+    # one group: the outcome stays until the page has its own
+    (["g1 mode=async if=$is_ok"], "g1", "dropped", []),
+    (["g1 mode=async"], "g1", "dropped", ["g1:dropped"]),
+    (["g1 mode=async if=$is_ok", "g1 mode=async if=$is_416"], "", "done",
+     []),
+    # several: the outcomes of the page's copies, once it has any
+    (["g1 mode=async if=$is_ok", "g2 mode=async if=$is_416"], "g1",
+     "g2:done", ["g1:dropped"]),
+    (["g1 mode=async if=$is_416", "g2 mode=async if=$is_ok",
+      "g3 mode=async"], "g2", "g1:done, g3:done", ["g2:dropped"]),
+    (["g1 mode=async if=$is_ok", "g2 mode=async if=$is_ok",
+      "g1 mode=async if=$is_416"], "g2", "g1:done", ["g2:dropped"]),
+    (["g1 mode=async if=$is_ok", "g2 mode=async if=$is_ok"], "g1",
+     "g1:dropped", []),
+    (["g1 mode=async if=$is_ok", "g2 mode=async if=$is_ok"], "", "-", []),
+    (TWO, "", "g1:done, g2:done", []),
+], ids=["one_kept", "one_again", "one", "replaced", "replaced_first",
+        "replaced_shorter", "kept", "none", "all"])
+def test_page_in_place_of_a_copied_response(rig, tmp_path, lines, dead, want,
+                                            also):
+    """a 416 takes the place of a file's 200 once its copies were
+    started, in the same location and without a redirect: a dead agent's
+    is counted as dropped by then, the others were not opened. also: the
+    outcomes the log does not name"""
+    (tmp_path / "a").write_bytes(SMALL)
+    r = rig(f"location /t/ {{ alias {tmp_path}/; {_lines(*lines)} }}\n",
+            dead=dead.split(), main_extra=TAPS + _status_maps(416))
+    st = raw_get(r.s.listen_port, "/t/a", headers={"Range": "bytes=100-"})[0]
+    assert st == 416
+    tap = _logged(r, "/t/a")
+    assert tap == want
+    _counted(r, tap if ":" in tap or tap == "-" else f"g1:{tap}", more=also)
+
+
+@image
+@pytest.mark.parametrize("lines,page", [
+    (["g1 mode=async if=$is_ok", "g2 mode=async if=$is_ok"], []),
+    (["g1 mode=async if=$is_ok", "g2 mode=async if=$is_ok",
+      "g3 mode=async if=$is_415"], ["g3"]),
+    (TWO, ["g1", "g2"]),
+], ids=["none", "another", "same"])
+def test_outcomes_of_a_page_after_open_copies(rig, raw_backend, lines, page):
+    """image_filter refuses the body with the copies open: the page is
+    logged with the outcomes of its own copies, if it has any. The first
+    ones end after that and change nothing of it"""
+    go = threading.Event()
+    be = raw_backend({"/": _upstream("cl", False, go, ctype="image/jpeg")})
+    r = rig(_loc(be, *lines, extra="image_filter test;"),
+            main_extra=TAPS + _status_maps(415))
+    try:
+        assert raw_get(r.s.listen_port, "/t/a")[0] == 415
+        tap = _logged(r, "/t/a")
+    finally:
+        go.set()
+    assert tap == (", ".join(f"{g}:done" for g in page) or "-")
+    _counted(r, tap, more=["g1:aborted", "g2:aborted"])
+
+
+@pytest.mark.parametrize("lines,mid,end", [
+    (["g1 mode=async"], "sent", "done"),
+    (["g1 mode=async", "g2 mode=async", "g3 mode=async"],
+     "g1:sent, g2:done, g3:dropped", "g1:done, g2:done, g3:dropped"),
+], ids=["one", "several"])
+def test_read_before_the_end(rig, raw_backend, lines, mid, end):
+    """the value is that of the moment, and reading it pins nothing: none
+    before there is a response, the open copy `sent` in the middle of the
+    body, none in a subrequest, and in the log what each came to"""
+    go = threading.Event()
+    head = b"<p>" + b"x" * 40000
+    page = (b'<!--# echo var="xngin_tap" -->|'
+            b'<!--# include virtual="/sub" -->|') + b"y" * 40000
+
+    def serve(c, _req):
+        c.sendall(b"HTTP/1.0 200 OK\r\nContent-Type: text/html\r\n\r\n"
+                  + head)
+        go.wait(30)
+        c.sendall(page)
+    be = raw_backend({"/": serve})
+    r = rig(_loc(be, *lines, extra="ssi on; set $early [$xngin_tap]; "
+                 "add_header X-Early $early; proxy_buffering off; "
+                 "xngin_res_body_max 1m;")
+            + "location = /sub { return 200 [$xngin_tap]; }\n",
+            dead=["g3"], main_extra=TAPS)
+    r["g2"].act = "verdict"
+    c = _ask(r.s.listen_port, "/t/a")
+    try:
+        assert wait_until(lambda: r.stats("g1", "sent") == (1,)
+                          and r.open() == [1, 0, 0]
+                          and (len(lines) == 1 or r["g2"].copies()))
+        go.set()
+        got = _rest(c)
+    finally:
+        go.set()
+        c.close()
+    hdrs, _, body = got.partition(b"\r\n\r\n")
+    assert b"\r\nX-Early: []\r\n" in hdrs + b"\r\n", hdrs
+    assert body == head + f"{mid}|[]|".encode() + b"y" * 40000, (
+        body.replace(b"x", b"").replace(b"y", b""))
+    tap = _logged(r, "/t/a")
+    assert tap == end
+    _counted(r, tap if ":" in tap else f"g1:{tap}")
+
+
+def test_long_and_odd_group_names(stack, raw_backend):
+    """the longest names, many of them, and ones with the characters the
+    list itself is made of: they stand in it as they are, and the escape=
+    of log_format makes the rest printable"""
+    be = raw_backend({"/": http_resp(200, PLAIN, SMALL)})
+    names = ["a:b, c:done", 'say "hi" \\ {;}', "tab\tline\nend",
+             "\u0444" * 128, *(f"{i:03}" + "n" * 253 for i in range(40))]
+    assert max(len(n.encode()) for n in names) == 256
+
+    def quoted(name):
+        for a, b in (("\\", r"\\"), ('"', r'\"'), ("\t", r"\t"),
+                     ("\n", r"\n")):
+            name = name.replace(a, b)
+        return f'"{name}"'
+    lines = [f"{quoted(n)} mode=async" for n in names]
+    lines.insert(20, "waf mode=async")
+    s = stack(agents_rules=[ALLOW], extra_groups={
+        quoted(n): [f"unix:/tmp/xngin-{os.getpid()}-none.sock"]
+        for n in names}, loc_blocks=_loc(be, *lines), main_extra=(
+            "log_format plain '$xngin_tap';\n"
+            "log_format js escape=json '\"$xngin_tap\"';\n")
+        + "access_log logs/tap.log plain; access_log logs/js.log js;\n")
+    s.start()
+    st, _, body = s.request("/t/a")
+    assert (st, body) == (200, SMALL)
+    want = [f"{n}:dropped" for n in names]
+    want.insert(20, "waf:done")
+    want = ", ".join(want)
+
+    def line(name):
+        return next(x for x in s.wait_log(
+            lambda t: "waf:done" in t, name=name).splitlines()
+            if "waf:done" in x)
+    assert json.loads(line("js.log")) == want
+    assert line("tap.log") == "".join(
+        chr(b) if 32 <= b < 127 and b not in b'"\\' else f"\\x{b:02X}"
+        for b in want.encode())
+    by = {g["name"]: (g["tap_sent"], g["tap_dropped"])
+          for g in s.status()["groups"]}
+    assert by == {"waf": (1, 0), **dict.fromkeys(names, (0, 1))}
+    no_alerts(s)
+
+
 # ---- no memory ----
+
+@fault
+@pytest.mark.parametrize("hit,want", [
+    # the list of the lines after the first, then the state of each copy
+    (1, ["g1"]),
+    (2, ["g2", "g3"]),
+    (3, ["g1", "g3"]),
+    (4, ["g1", "g2"]),
+])
+def test_no_memory_for_one_copy(rig, raw_backend, hit, want):
+    """no memory for a copy, while others were started before it or
+    follow: they go on, the client gets the response, and the next one
+    goes to every group again"""
+    be = raw_backend({"/": http_resp(200, PLAIN, BODY)})
+    r = rig(_loc(be, *ALL_ASYNC, extra="xngin_res_body_max 1m;"),
+            nginx_env={"XNGIN_FAULT": f"resp_state:{hit}"})
+    for path, groups in (("/t/a", want), ("/t/b", GROUPS)):
+        st, _, body, _ = raw_get(r.s.listen_port, path)
+        assert st == 200 and sha(body) == sha(BODY), (path, st, len(body))
+        cs = r.took({g: 1 for g in groups}, path)
+        for g in groups:
+            _whole(cs[g][0])
+        assert_injected(r.s.error_log(), [("resp_state", hit)])
+
+
+@fault
+@pytest.mark.parametrize("hit,want", [
+    # the copy of the variables: no condition is evaluated
+    (1, ["g2"]),
+    # one evaluation each
+    (2, ["g2", "g3"]),
+    (3, ["g1", "g2"]),
+])
+def test_failed_condition_leaves_the_other_lines(rig, raw_backend, hit, want):
+    """a condition that cannot be evaluated is false for an async line:
+    the other groups get their copies"""
+    be = raw_backend({"/": http_resp(200, PLAIN, SMALL)})
+    r = rig(_loc(be, "g1 mode=async if=$arg_a", "g2 mode=async",
+                 "g3 mode=async if=$arg_a"),
+            nginx_env={"XNGIN_FAULT": f"resp_cond:{hit}"})
+    assert r.s.request("/t/a?a=1")[0] == 200
+    r.took({g: 1 for g in want}, "/t/a")
+    assert r.s.request("/t/b?a=1")[0] == 200
+    r.took(dict.fromkeys(GROUPS, 1), "/t/b")
+    assert_injected(r.s.error_log(), [("resp_cond", hit)])
+
+
+@fault
+@pytest.mark.parametrize("line,hit,want", [
+    # the copy of the variables, then the condition of each line
+    ("waf mode=async", 1, ["g2"]),
+    ("waf mode=async", 2, ["g2"]),
+    ("waf mode=blocking", 1, []),
+    ("waf mode=blocking", 2, []),
+])
+def test_failed_condition_of_a_break_line(rig, raw_backend, line, hit, want):
+    """the group has the response, and the condition of its line with
+    `break` cannot be evaluated: false for an async line, the check goes
+    on; true for a blocking one, which ends it and holds nothing"""
+    be = raw_backend({"/": http_resp(200, PLAIN, SMALL)})
+    r = rig(_loc(be, "waf mode=async", f"{line} if=$arg_y break",
+                 "g2 mode=async", extra=INSPECT),
+            nginx_env={"XNGIN_FAULT": f"resp_cond:{hit}"})
+    # the result it would have had is the other one
+    st, _, body = r.s.request("/t/a" + ("?y=1" if want else ""))
+    assert (st, body) == (200, SMALL)
+    r.took({g: 1 for g in want})
+    wait_stats(r.s.agents[0], lambda x: x["res_last"] == 1)
+    assert [x["async"] for x in res_streams(r.s.agents[0])] == [True]
+    assert_injected(r.s.error_log(), [("resp_cond", hit)])
+
+
+@fault
+@pytest.mark.parametrize("hit,query,want", [
+    (1, "a=1", []),
+    (2, "a=1", ["g2", "g3"]),
+    (3, "", []),
+], ids=["snapshot", "async", "blocking"])
+def test_failed_condition_holds_alone(rig, raw_backend, hit, query, want):
+    """a condition that cannot be evaluated is true for a blocking line:
+    it holds the response, and no group gets a copy, also when the
+    conditions of all lines fail at once (no copy of the variables)"""
+    be = raw_backend({"/": http_resp(200, PLAIN, SMALL)})
+    r = rig(_loc(be, "g1 mode=async if=$arg_a break",
+                 "waf mode=blocking timeout=15s if=$arg_no break",
+                 "g2 mode=async", "g3 mode=async", extra=INSPECT),
+            nginx_env={"XNGIN_FAULT": f"resp_cond:{hit}"})
+    st, _, body = r.s.request(f"/t/a?{query}")
+    assert (st, body) == (200, SMALL)
+    r.took({g: 1 for g in want})
+    r.s.agents[0].fresh_stats()
+    assert len(res_streams(r.s.agents[0])) == (not want)
+    assert_injected(r.s.error_log(), [("resp_cond", hit)])
+
+
+def _ended_by_fault(r, who, reset, body):
+    """the copy of `who`: it has a prefix of the body, no LAST, and
+    ended with an ABORT, or with its conn when that failed too; the conn
+    was reset once"""
+    if reset:
+        assert wait_until(lambda: r[who].conns[0].eof), who
+        (c,) = r[who].conns[0].streams(ended=True)
+    else:
+        r.ended([who], "/t/a")
+        (c,) = r[who].conns[0].streams()
+    assert c["aborted"] == (not reset) and not c["last"], who
+    assert body.startswith(c["body"]) and c["body"], len(c["body"])
+    assert r.s.error_log().count(CONN_RESET) == int(reset)
+
+
+@fault
+@pytest.mark.parametrize("n", [1, 2, 3])
+@pytest.mark.parametrize("reset", [False, True], ids=["abort", "reset"])
+def test_no_memory_for_the_last_frame_of_one_copy(rig, raw_backend, n, reset):
+    """each copy has the whole body when the upstream closes, and needs
+    one more frame, an empty LAST. The n-th cannot be queued: that copy
+    ends with ABORT, or its conn is reset when the ABORT cannot be
+    queued either; the others end LAST"""
+    who = GROUPS[n - 1]
+    others = [g for g in GROUPS if g != who]
+    go = threading.Event()
+
+    def serve(c, _req):
+        c.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" + BODY)
+        go.wait(30)
+    be = raw_backend({"/t/a": serve, "/t/b": http_resp(200, PLAIN, BODY)})
+    fired = [("conn_queue", n)]
+    env = f"conn_queue@tap-body:{n}"
+    if reset:
+        env += ",conn_queue@tap-abort:1"
+        fired.append(("conn_queue", 1))
+    r = rig(_loc(be, *ALL_ASYNC, extra="xngin_res_body_max 1m; " + UNBUF),
+            nginx_env={"XNGIN_FAULT": env})
+    got = []
+    t = threading.Thread(target=lambda: got.append(
+        raw_get(r.s.listen_port, "/t/a", timeout=30)))
+    t.start()
+    try:
+        assert wait_until(lambda: all(
+            x and _data(x[0]) == BODY for x in (
+                r[g].copies() for g in GROUPS)))
+        assert r.open() == [1, 1, 1]
+    finally:
+        go.set()
+        t.join(30)
+    assert got[0][0] == 200 and got[0][2] == BODY
+
+    _ended_by_fault(r, who, reset, BODY)
+    r.ended(others, "/t/a")
+    for g in others:
+        _whole(r[g].copies()[0])
+    for g in GROUPS:
+        assert r.stats(g, "sent", "trunc", "dropped") == (1, 0, 0), g
+    r.next_works("/t/b", BODY, reset=[who] if reset else ())
+    assert_injected(r.s.error_log(), fired)
+
+
+@fault
+@pytest.mark.parametrize("who", ["g1", "g3"])
+@pytest.mark.parametrize("reset", [False, True], ids=["abort", "reset"])
+def test_no_memory_for_the_end_of_a_stalled_copy(rig, raw_backend, who, reset):
+    """an agent that does not read, its send queue full: the copy ends
+    inside the pipe filter, before or after the others had their share,
+    and its empty LAST|TRUNCATED cannot be queued. It counts no
+    truncation; the others get the whole body"""
+    go = threading.Event()
+
+    def serve(c, _req):
+        c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n"
+                  % len(BIG) + BIG[:30000])
+        go.wait(30)
+        c.sendall(BIG[30000:])
+    be = raw_backend({"/t/a": serve, "/t/b": http_resp(200, PLAIN, SMALL)})
+    fired = [("conn_queue", 1)] * (1 + reset)
+    r = rig(_loc(be, *ALL_ASYNC, extra="xngin_res_body_max 1m;"),
+            extra={who: "send_queue 64k;"},
+            nginx_env={"XNGIN_FAULT": "conn_queue@tap-body:1" + (
+                ",conn_queue@tap-abort:1" if reset else "")})
+    r[who].pause()
+    got = []
+    t = threading.Thread(target=lambda: got.append(
+        raw_get(r.s.listen_port, "/t/a", timeout=30)))
+    t.start()
+    try:
+        # a frame of the paused agent's copy is on its way too
+        assert wait_until(lambda: r.open() == [1, 1, 1] and all(
+            c.unread() > FRAMES[who] for c in r[who].conns))
+    finally:
+        go.set()
+        t.join(30)
+    assert got[0][0] == 200 and got[0][2] == BIG
+    assert wait_until(lambda: r.open() == [0, 0, 0]), r.open()
+    r[who].resume()
+    _ended_by_fault(r, who, reset, BIG)
+    others = [g for g in GROUPS if g != who]
+    r.ended(others, "/t/a")
+    for g in others:
+        _whole(r[g].copies()[0], BIG)
+    for g in GROUPS:
+        assert r.stats(g, "sent", "trunc", "dropped") == (1, 0, 0), g
+    r.next_works("/t/b", SMALL, reset=[who] if reset else ())
+    assert_injected(r.s.error_log(), fired)
+
+
+@fault
+@pytest.mark.parametrize("n", [1, 2, 3])
+@pytest.mark.parametrize("source", ["input", "filter"])
+def test_no_memory_for_the_abort_of_one_copy(rig, raw_backend, source, n):
+    """the client goes away with three copies open, and the ABORT of the
+    n-th cannot be queued: its agent's conn is reset, the others get
+    theirs"""
+    who = GROUPS[n - 1]
+    go = threading.Event()
+    be = raw_backend({"/t/a": _upstream("cl", False, go,
+                                        "Content-Encoding: x\r\n"),
+                      "/t/b": http_resp(200, PLAIN, BODY)})
+    r = rig(_loc(be, *ALL_ASYNC,
+                 extra="xngin_res_body_max 1m; " + SOURCE_CONF[source]),
+            nginx_env={"XNGIN_FAULT": f"conn_queue@tap-abort:{n}"})
+    try:
+        c = _ask(r.s.listen_port, "/t/a", http="1.1")
+        assert wait_until(lambda: all(
+            x and _data(x[0]) for x in (r[g].copies() for g in GROUPS)))
+        c.close()
+        _ended_by_fault(r, who, True, BODY)
+        others = [g for g in GROUPS if g != who]
+        r.ended(others, "/t/a")
+        for g in others:
+            (x,) = r[g].conns[0].streams()
+            assert x["aborted"] and not x["last"], g
+            assert BODY.startswith(x["body"]), g
+    finally:
+        go.set()
+    for g in GROUPS:
+        assert r.stats(g, "sent", "trunc", "dropped") == (1, 0, 0), g
+    r.next_works("/t/b", BODY, reset=[who])
+    assert_injected(r.s.error_log(), [("conn_queue", n)])
+
+
+@fault
+@pytest.mark.parametrize("window", [False, True], ids=["whole", "range"])
+def test_no_memory_for_the_hook(rig, raw_backend, window):
+    """no memory for the hook at the upstream input: the body filter
+    feeds every copy of the response, no other one tries again. They
+    are the copies the hook makes; where their NOTIFYs promised the
+    upstream's body while the client gets a Range, the body filter does
+    not have it, and each ends empty, TRUNCATED. The next response has
+    its hook"""
+    be = raw_backend({"/": http_resp(200, PLAIN, BODY)})
+    r = rig(_loc(be, *ALL_ASYNC, extra="xngin_res_body_max 1m; " + FORCE),
+            nginx_env={"XNGIN_FAULT": "tap_hook:1"})
+    for i, path in enumerate(("/t/a", "/t/b")):
+        st, _, body, _ = raw_get(r.s.listen_port, path,
+                                 headers=WINDOW if window else {})
+        assert (st, body) == ((206, CUT) if window
+                              else (200, BODY)), (st, len(body))
+        r.took(dict.fromkeys(GROUPS, 1), path)
+        assert_injected(r.s.error_log(), [("tap_hook", 1)])
+        if stacklib.HAVE_DEBUG:
+            assert r.s.error_log().count("xngin: tap hook installed") == i
+    for g in GROUPS:
+        failed, hooked = r[g].copies()
+        _whole(hooked)
+        if window:
+            _whole(failed, b"", cut=True)
+            assert failed["frames"][0] == hooked["frames"][0]
+            assert failed["frames"][0][1] & xnap.FL_NOTIFY_FULL_BODY
+        else:
+            assert failed["frames"] == hooked["frames"], g
+        assert r.stats(g, "sent", "trunc_file", "trunc", "dropped") == (
+            2, *[int(window)] * 2, 0), g
+
+
+@fault
+@pytest.mark.parametrize("hit,want", [
+    # the list of the lines after the first, then the state of each copy
+    (1, "g1:done"),
+    (2, "g2:done, g3:done"),
+    (3, "g1:done, g3:done"),
+    (4, "g1:done, g2:done"),
+])
+def test_group_without_memory_is_not_named(rig, raw_backend, hit, want):
+    """no memory for a copy's state, or for the list of further lines:
+    such a group has no outcome and no counter, as a copy alone in its
+    location; the others are logged as they ended"""
+    be = raw_backend({"/": http_resp(200, PLAIN, BODY)})
+    r = rig(_loc(be, *ALL_ASYNC, extra="xngin_res_body_max 1m;"),
+            main_extra=TAPS, nginx_env={"XNGIN_FAULT": f"resp_state:{hit}"})
+    taps = []
+    for uri in ("/t/a", "/t/b"):
+        st, _, body, _ = raw_get(r.s.listen_port, uri)
+        assert (st, body) == (200, BODY)
+        taps.append(_logged(r, uri))
+    assert taps == [want, "g1:done, g2:done, g3:done"]
+    _counted(r, *taps)
+    assert_injected(r.s.error_log(), [("resp_state", hit)])
+
+
+@fault
+@pytest.mark.parametrize("lines,hit,want,also", [
+    (ONE, 1, "done", []),
+    # alone, and no page: nothing to log
+    (ONE, 0, "-", []),
+    # the file's copies come first: a list and two, or one
+    (["g3 mode=async"], 2, "dropped", []),
+    (["g3 mode=async", "g2 mode=async"], 5, "g2:done", ["g3:dropped"]),
+    (["g3 mode=async", "g2 mode=async"], 6, "g3:dropped", ["g3:dropped"]),
+], ids=["page", "alone", "one_kept", "first", "second"])
+def test_page_without_memory_for_a_copy(rig, tmp_path, lines, hit, want,
+                                        also):
+    """a 416 in place of a file's 200, as above, g3's agent is dead, and
+    there is no memory for the state of a copy, of the file or the page:
+    with one group an earlier outcome stays, of several groups one
+    without a copy of the page is not named"""
+    (tmp_path / "a").write_bytes(SMALL)
+    r = rig(f"location /t/ {{ alias {tmp_path}/; {_lines(*lines)} }}\n",
+            dead=["g3"], main_extra=TAPS,
+            nginx_env={"XNGIN_FAULT": f"resp_state:{hit or 1}"})
+    st = raw_get(r.s.listen_port, "/t/a", headers={
+        "Range": "bytes=100-"} if hit else {})[0]
+    assert st == (416 if hit else 200)
+    tap = _logged(r, "/t/a")
+    assert tap == want
+    _counted(r, tap if ":" in tap or tap == "-" else
+             f"{lines[0][:2]}:{tap}", more=also)
+    assert_injected(r.s.error_log(), [("resp_state", hit or 1)])
+
+
+@fault
+@pytest.mark.parametrize("n", [1, 2, 3])
+def test_outcome_of_a_copy_without_its_last_frame(rig, raw_backend, n):
+    """the LAST of the n-th copy cannot be queued: `aborted`, and the
+    others `done`"""
+    go = threading.Event()
+
+    def serve(c, _req):
+        c.sendall(b"HTTP/1.0 200 OK\r\n\r\n" + BODY)
+        go.wait(30)
+    be = raw_backend({"/": serve})
+    r = rig(_loc(be, *ALL_ASYNC,
+                 extra="xngin_res_body_max 1m; " + UNBUF), main_extra=TAPS,
+            nginx_env={"XNGIN_FAULT": f"conn_queue@tap-body:{n}"})
+    c = _ask(r.s.listen_port, "/t/a")
+    try:
+        # nothing is left for the last frame to carry
+        assert wait_until(lambda: all(
+            x and _data(x[0]) == BODY for x in (
+                r[g].copies() for g in GROUPS)))
+        go.set()
+        got = _rest(c)
+    finally:
+        go.set()
+        c.close()
+    assert got.partition(b"\r\n\r\n")[2] == BODY, len(got)
+    tap = _logged(r, "/t/a")
+    assert tap == ", ".join(
+        f"{g}:{'aborted' if i == n else 'done'}"
+        for i, g in enumerate(GROUPS, 1))
+    _counted(r, tap)
+    assert_injected(r.s.error_log(), [("conn_queue", n)])

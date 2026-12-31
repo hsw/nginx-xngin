@@ -1918,21 +1918,21 @@ ngx_http_xngin_cond_eval(ngx_http_request_t *r, ngx_http_complex_value_t *cv,
 
 
 /* is the group among the ones that take the response already: that of
-   the line `first` or of a line in `more`? */
+   the line `first` or of one in `more`? */
 static ngx_uint_t
 ngx_http_xngin_resp_taken(ngx_http_xngin_group_t *g,
     ngx_http_xngin_resp_line_t *first, ngx_array_t *more)
 {
-    ngx_uint_t                    i;
-    ngx_http_xngin_resp_line_t  **ln;
+    ngx_uint_t                 i;
+    ngx_http_xngin_tap_out_t  *out;
 
     if (first->group == g) {
         return 1;
     }
 
-    ln = more->elts;
+    out = more->elts;
     for (i = 0; i < more->nelts; i++) {
-        if (ln[i]->group == g) {
+        if (out[i].line->group == g) {
             return 1;
         }
     }
@@ -1944,7 +1944,7 @@ ngx_http_xngin_resp_taken(ngx_http_xngin_group_t *g,
 /* the lines this response goes to, one per group: the first line of the
    group in effect without a condition or with a true one.  Returns the
    first such line, NULL when there is none, and puts the others into
-   `more` (ngx_http_xngin_resp_line_t *, in line order): async ones, next
+   `more` (ngx_http_xngin_tap_out_t, in line order): async ones, next
    to an async first one.  A matching line with `break` ends the check,
    and so does a blocking one, which is alone.  A later line of a group
    that has the response never takes it again: it is passed over, its
@@ -1959,7 +1959,8 @@ ngx_http_xngin_resp_select(ngx_http_request_t *r,
 {
     ngx_int_t                     rc;
     ngx_uint_t                    i, taken, tried;
-    ngx_http_xngin_resp_line_t   *ln, *found, **next;
+    ngx_http_xngin_resp_line_t   *ln, *found;
+    ngx_http_xngin_tap_out_t     *out;
     ngx_http_xngin_saved_vars_t   sv;
 
     ln = lcf->resp_lines->elts;
@@ -2026,7 +2027,7 @@ ngx_http_xngin_resp_select(ngx_http_request_t *r,
             if (more->nelts == 0
                 && (XNGIN_FAULT_HIT(RESP_STATE, 0)
                     || ngx_array_init(more, r->pool, lcf->tap_groups - 1,
-                                      sizeof(ngx_http_xngin_resp_line_t *))
+                                      sizeof(ngx_http_xngin_tap_out_t))
                        != NGX_OK))
             {
                 /* the first group's tap goes on alone */
@@ -2034,12 +2035,13 @@ ngx_http_xngin_resp_select(ngx_http_request_t *r,
             }
 
             /* cannot fail: there is room for every group */
-            next = ngx_array_push(more);
-            if (next == NULL) {
+            out = ngx_array_push(more);
+            if (out == NULL) {
                 break;
             }
 
-            *next = &ln[i];
+            out->line = &ln[i];
+            out->outcome = NGX_HTTP_XNGIN_TAP_NONE;
         }
 
         /* no other async group, and no blocking line of another one
@@ -2746,33 +2748,28 @@ ngx_http_xngin_tap_unlink(ngx_http_xngin_ctx_t *rctx)
  * input for a live buffered upstream (tap_input_ok), else from the body
  * filter; every buffer passes on unchanged.  A verdict only stops the
  * copy; there is no fail policy.  The response goes to the async line
- * `ln` and passed resp_skip and resp_sliced.  `input` is tap_input_ok,
- * asked once per response: the same for all its taps.  A request without
- * a ctx (no request step, and no line that may hold) gets a minimal one.
- * Returns the request's ctx (NULL when none).
+ * of `out`, which gets the tap's outcome, and passed resp_skip and
+ * resp_sliced.  `input` is tap_input_ok, asked once per response: the
+ * same for all its taps.  No memory for the tap's own state: no tap and
+ * no outcome, and tap_dropped does not count it.
  */
-static ngx_http_xngin_ctx_t *
+static void
 ngx_http_xngin_tap_start(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
-    ngx_http_xngin_loc_conf_t *lcf, ngx_http_xngin_resp_line_t *ln,
+    ngx_http_xngin_loc_conf_t *lcf, ngx_http_xngin_tap_out_t *out,
     ngx_uint_t input)
 {
     ngx_int_t                   rc;
     ngx_http_xngin_ctx_t       *rctx;
+    ngx_http_xngin_resp_line_t *ln = out->line;
     ngx_http_xngin_saved_vars_t sv;
-
-    if (ctx == NULL) {
-        ctx = ngx_http_xngin_tap_ctx_new(r);
-        if (ctx == NULL) {
-            return NULL;
-        }
-    }
 
     rctx = ngx_http_xngin_resp_ctx_new(r, ctx, ln);
     if (rctx == NULL) {
-        return ctx;
+        return;
     }
 
     rctx->tap = 1;
+    rctx->tap_out = out;
     rctx->body_stream = (r->headers_out.content_length_n != 0);
     rctx->tap_max = lcf->res_body_max;
     rctx->tap_input = input;
@@ -2806,13 +2803,12 @@ ngx_http_xngin_tap_start(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
 
     /* the NOTIFY waits in tap_pkt for tap_open */
     ngx_http_xngin_tap_link(ctx, rctx);
-    return ctx;
+    return;
 
 dropped:
 
-    ctx->tap_outcome = NGX_HTTP_XNGIN_TAP_DROPPED;
+    out->outcome = NGX_HTTP_XNGIN_TAP_DROPPED;
     (void) ngx_http_xngin_stat_inc(&ln->group->stats->tap_dropped);
-    return ctx;
 }
 
 
@@ -2820,27 +2816,44 @@ dropped:
  * Starts a tap for the line `ln` and for each one in `more`, in line
  * order.  A tap that cannot start leaves the others alone.  Each NOTIFY
  * is encoded with the request's variables as they were before the first
- * (tap_start puts them back), and with the same request-id.  Returns the
- * request's ctx (NULL when none).
+ * (tap_start puts them back), and with the same request-id.  The entries
+ * of `more` hold the outcomes from here on.  A request without a ctx (no
+ * request step, and no line that may hold) gets a minimal one.  Returns
+ * the request's ctx (NULL when none).
  */
 static ngx_http_xngin_ctx_t *
 ngx_http_xngin_taps_start(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
     ngx_http_xngin_loc_conf_t *lcf, ngx_http_xngin_resp_line_t *ln,
     ngx_array_t *more)
 {
-    ngx_uint_t                    i, input;
-    ngx_http_xngin_resp_line_t  **next;
+    ngx_uint_t  i, input;
 
     input = ngx_http_xngin_tap_input_ok(r, lcf);
 
-    ctx = ngx_http_xngin_tap_start(r, ctx, lcf, ln, input);
     if (ctx == NULL) {
-        return NULL;
+        ctx = ngx_http_xngin_tap_ctx_new(r);
+        if (ctx == NULL) {
+            return NULL;
+        }
     }
 
-    next = more->elts;
-    for (i = 0; i < more->nelts; i++) {
-        (void) ngx_http_xngin_tap_start(r, ctx, lcf, next[i], input);
+    /* the ctx may have the outcomes of a response whose header did not
+       go out, before this one took its place (a 416 of the range filter).
+       With one async group that outcome stays until this response's tap
+       sets one; a list is of one response */
+    ctx->tap_named = (lcf->tap_groups > 1);
+    if (ctx->tap_named) {
+        ctx->tap_first.outcome = NGX_HTTP_XNGIN_TAP_NONE;
+    }
+
+    ctx->tap_first.line = ln;
+    ctx->tap_more = more->elts;
+    ctx->tap_more_n = more->nelts;
+
+    ngx_http_xngin_tap_start(r, ctx, lcf, &ctx->tap_first, input);
+
+    for (i = 0; i < ctx->tap_more_n; i++) {
+        ngx_http_xngin_tap_start(r, ctx, lcf, &ctx->tap_more[i], input);
     }
 
     return ctx;
@@ -2929,7 +2942,7 @@ ngx_http_xngin_tap_open(ngx_http_request_t *r, ngx_http_xngin_ctx_t *rctx,
         || !ngx_http_xngin_conn_tap_room(conn, rctx->tap_pkt)
         || (!rctx->tap_full_body && ngx_http_xngin_tap_multirange(r)))
     {
-        ctx->tap_outcome = NGX_HTTP_XNGIN_TAP_DROPPED;
+        rctx->tap_out->outcome = NGX_HTTP_XNGIN_TAP_DROPPED;
         (void) ngx_http_xngin_stat_inc(
                                  &conn->agent->group->stats->tap_dropped);
         goto drop;
@@ -2959,7 +2972,7 @@ ngx_http_xngin_tap_open(ngx_http_request_t *r, ngx_http_xngin_ctx_t *rctx,
         != NGX_OK)
     {
         ngx_http_xngin_stream_del(conn, rctx->stream_id);
-        ctx->tap_outcome = NGX_HTTP_XNGIN_TAP_DROPPED;
+        rctx->tap_out->outcome = NGX_HTTP_XNGIN_TAP_DROPPED;
         (void) ngx_http_xngin_stat_inc(
                                  &conn->agent->group->stats->tap_dropped);
         goto drop;
@@ -2968,7 +2981,7 @@ ngx_http_xngin_tap_open(ngx_http_request_t *r, ngx_http_xngin_ctx_t *rctx,
     rctx->frame_id++;
     (void) ngx_http_xngin_stat_inc(&conn->agent->group->stats->tap_sent);
     ctx->tap_opened = 1;
-    ctx->tap_outcome = NGX_HTTP_XNGIN_TAP_SENT;
+    rctx->tap_out->outcome = NGX_HTTP_XNGIN_TAP_SENT;
     ngx_http_xngin_conn_post(conn);
 
     rctx->state = XNAP_ST_SENT;
@@ -2977,7 +2990,7 @@ ngx_http_xngin_tap_open(ngx_http_request_t *r, ngx_http_xngin_ctx_t *rctx,
 
     if (!rctx->body_stream) {
         /* no body: the NOTIFY is everything */
-        ctx->tap_outcome = NGX_HTTP_XNGIN_TAP_DONE;
+        rctx->tap_out->outcome = NGX_HTTP_XNGIN_TAP_DONE;
         ngx_http_xngin_tap_finish(rctx, 0);
         return;
     }
@@ -3057,7 +3070,7 @@ ngx_http_xngin_tap_finish(ngx_http_xngin_ctx_t *rctx, ngx_uint_t send_abort)
 static void
 ngx_http_xngin_tap_abort(ngx_http_xngin_ctx_t *rctx)
 {
-    rctx->parent->tap_outcome = NGX_HTTP_XNGIN_TAP_ABORTED;
+    rctx->tap_out->outcome = NGX_HTTP_XNGIN_TAP_ABORTED;
     ngx_http_xngin_tap_finish(rctx, 1);
 }
 
@@ -3125,7 +3138,7 @@ ngx_http_xngin_tap_last(ngx_http_xngin_ctx_t *rctx,
         break;
     }
 
-    rctx->parent->tap_outcome = NGX_HTTP_XNGIN_TAP_DONE + reason;
+    rctx->tap_out->outcome = NGX_HTTP_XNGIN_TAP_DONE + reason;
     ngx_http_xngin_tap_finish(rctx, 0);
     return;
 
@@ -5085,7 +5098,7 @@ ngx_http_xngin_resp_conn_failed(ngx_http_xngin_ctx_t *rctx)
 
     if (rctx->tap) {
         /* agent gone or agent ABORT: nothing to retry, nothing held */
-        rctx->parent->tap_outcome = NGX_HTTP_XNGIN_TAP_ABORTED;
+        rctx->tap_out->outcome = NGX_HTTP_XNGIN_TAP_ABORTED;
         ngx_http_xngin_tap_finish(rctx, 0);
         return;
     }
@@ -5224,7 +5237,7 @@ ngx_http_xngin_resp_verdict(ngx_http_xngin_conn_t *c,
                               &c->agent->url_text);
             }
             /* the agent ended it: nothing it wanted is missing */
-            rctx->parent->tap_outcome = NGX_HTTP_XNGIN_TAP_DONE;
+            rctx->tap_out->outcome = NGX_HTTP_XNGIN_TAP_DONE;
             ngx_http_xngin_tap_finish(rctx, 0);
         }
         return NGX_OK;
@@ -5714,7 +5727,7 @@ ngx_http_xngin_resp_stream_teardown(ngx_http_xngin_ctx_t *rctx)
            clears conn on every other end) */
         if (st == XNAP_ST_SENT) {
             if (rctx->tap) {
-                rctx->parent->tap_outcome = NGX_HTTP_XNGIN_TAP_ABORTED;
+                rctx->tap_out->outcome = NGX_HTTP_XNGIN_TAP_ABORTED;
             }
 
             ngx_http_xngin_stream_abort(conn, XNAP_FRAME_ABORT

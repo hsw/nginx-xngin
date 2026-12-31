@@ -737,7 +737,8 @@ typedef union {
 } ngx_http_xngin_stat_t;
 
 /* why a response tap ended LAST|TRUNCATED; keep the order:
-   NGX_HTTP_XNGIN_TAP_DONE + reason names the outcome */
+   NGX_HTTP_XNGIN_TAP_DONE + reason is the outcome, and a new reason
+   needs its word in names[] of ngx_http_xngin_tap_name() */
 typedef enum {
     NGX_HTTP_XNGIN_TRUNC_NONE = 0,      /* not truncated */
     NGX_HTTP_XNGIN_TRUNC_CAP,
@@ -746,7 +747,7 @@ typedef enum {
     NGX_HTTP_XNGIN_TRUNC_TIMEOUT
 } ngx_http_xngin_trunc_e;
 
-/* how the request's response tap went, for $xngin_tap */
+/* how a response tap went, for $xngin_tap */
 typedef enum {
     NGX_HTTP_XNGIN_TAP_NONE = 0,        /* no tap */
     NGX_HTTP_XNGIN_TAP_DROPPED,         /* never opened (tap_dropped) */
@@ -755,6 +756,13 @@ typedef enum {
     NGX_HTTP_XNGIN_TAP_DONE             /* LAST; + ngx_http_xngin_trunc_e:
                                            LAST|TRUNCATED by reason */
 } ngx_http_xngin_tap_e;
+
+/* a line of the location that took the response, and how its tap went */
+typedef struct {
+    ngx_http_xngin_resp_line_t  *line;
+    ngx_uint_t                   outcome;   /* ngx_http_xngin_tap_e, or
+                                               TAP_DONE + the reason */
+} ngx_http_xngin_tap_out_t;
 
 /* per group, shared by every worker; survives a reload while the
    group keeps its name.  A plain struct of ngx_atomic_t (field .n at
@@ -1138,11 +1146,19 @@ struct ngx_http_xngin_ctx_s {
                                                 the upstream-input hook of
                                                 this response: no tap of
                                                 it tries again */
-    unsigned                  tap_outcome:4; /* ngx_http_xngin_tap_e
-                                                (req ctx, set via the
-                                                resp ctx's parent; of
-                                                several taps the last one
-                                                that changed it) */
+    unsigned                  tap_named:1;   /* req ctx: $xngin_tap names
+                                                the groups: the location
+                                                the taps were started in
+                                                has several async ones */
+    /* req ctx: the outcomes of the taps started last, in line order, for
+       $xngin_tap.  Not in the taps themselves: one that ended is off
+       `taps`, one that did not start was never on it */
+    ngx_http_xngin_tap_out_t  tap_first;
+    ngx_http_xngin_tap_out_t *tap_more;      /* those after the first */
+    ngx_uint_t                tap_more_n;
+    ngx_http_xngin_tap_out_t *tap_out;       /* resp ctx of a tap: its
+                                                entry among them, never
+                                                NULL */
     size_t                    tap_len;       /* bytes copied to the agent */
     size_t                    tap_max;       /* xngin_res_body_max at
                                                 tap_start */

@@ -4784,17 +4784,12 @@ ngx_http_xngin_var_us(ngx_http_request_t *r,
 }
 
 
-/* the response tap's outcome so far (ngx_http_xngin_tap_e); not found
-   without a tap.  Read from the ctx of the request it is evaluated on:
-   taps run on the main request only, so a subrequest (or a request
-   whose ctx an internal redirect cleared) has none */
-static ngx_int_t
-ngx_http_xngin_var_tap(ngx_http_request_t *r,
-    ngx_http_variable_value_t *v, uintptr_t data)
+/* the word for a tap's outcome; NULL without one: the response was not
+   tapped, there was no memory for the tap, or its response's header did
+   not go out (yet) */
+static ngx_str_t *
+ngx_http_xngin_tap_name(ngx_uint_t outcome)
 {
-    ngx_http_xngin_ctx_t  *ctx = ngx_http_xngin_get_ctx(r, v);
-    ngx_str_t             *s;
-
     static ngx_str_t  names[] = {
         ngx_null_string,                /* NGX_HTTP_XNGIN_TAP_NONE */
         ngx_string("dropped"),
@@ -4807,17 +4802,92 @@ ngx_http_xngin_var_tap(ngx_http_request_t *r,
         ngx_string("trunc_timeout")
     };
 
-    if (ctx == NULL || ctx->tap_outcome == NGX_HTTP_XNGIN_TAP_NONE
-        || ctx->tap_outcome >= sizeof(names) / sizeof(names[0]))
+    if (outcome == NGX_HTTP_XNGIN_TAP_NONE
+        || outcome >= sizeof(names) / sizeof(names[0]))
     {
+        return NULL;
+    }
+
+    return &names[outcome];
+}
+
+
+/* the response taps' outcomes so far (ngx_http_xngin_tap_e): one word
+   where the location the response was tapped in has one async group,
+   else `group:outcome, ...` with each group whose line took the response;
+   not found without a tap.  Read from the ctx of the request it is
+   evaluated on: taps run on the main request only, so a subrequest (or a
+   request whose ctx an internal redirect cleared) has none */
+static ngx_int_t
+ngx_http_xngin_var_tap(ngx_http_request_t *r,
+    ngx_http_variable_value_t *v, uintptr_t data)
+{
+    ngx_http_xngin_ctx_t      *ctx = ngx_http_xngin_get_ctx(r, v);
+    size_t                     len;
+    u_char                    *p;
+    ngx_str_t                 *s;
+    ngx_uint_t                 i;
+    ngx_http_xngin_tap_out_t  *out;
+
+    if (ctx == NULL) {
         v->not_found = 1;
         return NGX_OK;
     }
 
-    s = &names[ctx->tap_outcome];
+    if (!ctx->tap_named) {
+        s = ngx_http_xngin_tap_name(ctx->tap_first.outcome);
 
-    v->data = s->data;
-    v->len = s->len;
+        if (s == NULL) {
+            v->not_found = 1;
+            return NGX_OK;
+        }
+
+        v->data = s->data;
+        v->len = s->len;
+
+    } else {
+        len = 0;
+
+        for (i = 0; i <= ctx->tap_more_n; i++) {
+            out = i ? &ctx->tap_more[i - 1] : &ctx->tap_first;
+            s = ngx_http_xngin_tap_name(out->outcome);
+
+            if (s != NULL) {
+                len += out->line->group->name.len + sizeof(":") - 1
+                       + s->len + sizeof(", ") - 1;
+            }
+        }
+
+        if (len == 0) {
+            v->not_found = 1;
+            return NGX_OK;
+        }
+
+        p = ngx_pnalloc(r->pool, len);
+        if (p == NULL) {
+            return NGX_ERROR;
+        }
+
+        v->data = p;
+
+        for (i = 0; i <= ctx->tap_more_n; i++) {
+            out = i ? &ctx->tap_more[i - 1] : &ctx->tap_first;
+            s = ngx_http_xngin_tap_name(out->outcome);
+
+            if (s != NULL) {
+                p = ngx_cpymem(p, out->line->group->name.data,
+                               out->line->group->name.len);
+                *p++ = ':';
+                p = ngx_cpymem(p, s->data, s->len);
+                *p++ = ',';
+                *p++ = ' ';
+            }
+        }
+
+        /* the last one has no separator after it */
+        v->len = p - v->data - (sizeof(", ") - 1);
+    }
+
     v->valid = 1;
     v->no_cacheable = 0;
     v->not_found = 0;
